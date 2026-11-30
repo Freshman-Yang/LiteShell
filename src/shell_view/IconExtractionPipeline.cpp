@@ -1,0 +1,4209 @@
+#include "shell_view/IconExtractionPipeline.h"
+#include "common/Hash.h"
+#include "common/I18n.h"
+#include "os/system/FileSystemUtils.h"
+#include "os/system/ProcessLauncher.h"
+#include "shell_view/OpenWithManager.h"
+
+#include <commoncontrols.h>
+#include <cwctype>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <thumbcache.h>
+
+#ifndef FILE_ATTRIBUTE_RECALL_ON_OPEN
+#define FILE_ATTRIBUTE_RECALL_ON_OPEN 0x00040000
+#endif
+
+#ifndef FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+#define FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS 0x00400000
+#endif
+
+#ifndef FILE_ATTRIBUTE_PINNED
+#define FILE_ATTRIBUTE_PINNED 0x00080000
+#endif
+
+namespace liteshell::shell_view {
+
+namespace {
+
+constexpr size_t kMaxUrlFileBytes = 64u * 1024u;        // 64 KB cap for .url INI files
+constexpr size_t kMaxUrlLineChars = 4096u;              // 4096 wchar cap per line
+constexpr size_t kMaxLnkFileBytes = 256u * 1024u;       // 256 KB cap for binary .lnk files
+constexpr size_t kMaxZoneIdBytes = 4096u;               // 4 KB cap for Zone.Identifier ADS
+constexpr size_t kMaxSlowIoWorkers = 1u;                // Single on-demand STA worker for slow SMB icons
+constexpr size_t kMaxSlowIoQueueDepth = 32u;            // Bounded queue for slow SMB icon tasks
+constexpr uint64_t kSlowIoQueueTimeoutMs = 1500u;       // Drop stale queued SMB icon tasks > 1500ms
+constexpr size_t kMaxFailedIconKeys = 4096u;            // Bounded negative cache for failed icon keys
+constexpr size_t kMaxTrackedExtensions = 512u;          // Bounded extension -> cached key map
+constexpr size_t kMaxKeysPerExtension = 256u;           // Max tracked texture keys per extension
+constexpr size_t kMaxTrackedPaths = 4096u;              // Bounded path -> cached key map
+constexpr size_t kMaxKeysPerPath = 16u;                 // Max tracked texture keys per path
+constexpr size_t kMaxDesktopIniBytes = 64u * 1024u;     // 64 KB cap for folder desktop.ini files
+
+[[nodiscard]] std::wstring NormalizeLowerExtWithDot(std::wstring_view raw_ext) {
+    std::wstring_view sv = raw_ext;
+    while (!sv.empty() && (sv.front() == L' ' || sv.front() == L'\t')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == L' ' || sv.back() == L'\t')) {
+        sv.remove_suffix(1);
+    }
+    if (sv.empty()) {
+        return {};
+    }
+    std::wstring out;
+    out.reserve(sv.size() + 1);
+    if (sv.front() != L'.') {
+        out.push_back(L'.');
+    }
+    for (wchar_t ch : sv) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        } else if (ch >= 128) {
+            ch = static_cast<wchar_t>(std::towlower(ch));
+        }
+        out.push_back(ch);
+    }
+    return (out.size() >= 2) ? out : std::wstring{};
+}
+
+struct ScopedComInit {
+    HRESULT hr = E_FAIL;
+    explicit ScopedComInit(DWORD coinit = COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE) noexcept {
+        hr = ::CoInitializeEx(nullptr, coinit);
+    }
+    ~ScopedComInit() noexcept {
+        if (SUCCEEDED(hr)) {
+            ::CoUninitialize();
+        }
+    }
+};
+
+[[nodiscard]] std::wstring ToLowerWide(std::wstring_view input) {
+    std::wstring out(input);
+    for (wchar_t& ch : out) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] std::wstring_view TrimWideView(std::wstring_view sv) noexcept {
+    while (!sv.empty() && (sv.front() == L' ' || sv.front() == L'\t' || sv.front() == L'\r' || sv.front() == L'\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == L' ' || sv.back() == L'\t' || sv.back() == L'\r' || sv.back() == L'\n')) {
+        sv.remove_suffix(1);
+    }
+    if (sv.size() >= 2 && sv.front() == L'"' && sv.back() == L'"') {
+        sv.remove_prefix(1);
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+[[nodiscard]] bool StartsWithIgnoreCaseW(std::wstring_view str, std::wstring_view prefix) noexcept {
+    if (str.size() < prefix.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        wchar_t a = str[i];
+        wchar_t b = prefix[i];
+        if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a - L'A' + L'a');
+        if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b - L'A' + L'a');
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool EndsWithIgnoreCaseW(std::wstring_view str, std::wstring_view suffix) noexcept {
+    if (str.size() < suffix.size()) {
+        return false;
+    }
+    return StartsWithIgnoreCaseW(str.substr(str.size() - suffix.size()), suffix);
+}
+
+[[nodiscard]] bool EqualsIgnoreCaseW(std::wstring_view a, std::wstring_view b) noexcept {
+    return a.size() == b.size() && StartsWithIgnoreCaseW(a, b);
+}
+
+[[nodiscard]] std::wstring_view ExtractPathExtensionView(std::wstring_view raw_path) noexcept {
+    while (!raw_path.empty() && (raw_path.back() == L'\\' || raw_path.back() == L'/')) {
+        raw_path.remove_suffix(1);
+    }
+    const size_t sep = raw_path.find_last_of(L"\\/:");
+    const std::wstring_view filename = (sep == std::wstring_view::npos)
+        ? raw_path
+        : raw_path.substr(sep + 1);
+    const size_t dot = filename.rfind(L'.');
+    if (dot == std::wstring_view::npos || dot + 1 >= filename.size()) {
+        return {};
+    }
+    return filename.substr(dot);
+}
+
+[[nodiscard]] bool IsDriveOrShareRootPath(std::wstring_view raw_path) noexcept {
+    std::wstring_view p = TrimWideView(raw_path);
+    if (StartsWithIgnoreCaseW(p, L"\\\\?\\UNC\\")) {
+        p.remove_prefix(7); // Leaves leading '\', treat alongside '\\' below
+        while (!p.empty() && (p.back() == L'\\' || p.back() == L'/')) {
+            p.remove_suffix(1);
+        }
+        if (!p.empty() && (p.front() == L'\\' || p.front() == L'/')) {
+            p.remove_prefix(1);
+        }
+        size_t slashes = 0;
+        for (wchar_t ch : p) {
+            if (ch == L'\\' || ch == L'/') {
+                ++slashes;
+            }
+        }
+        return slashes <= 1;
+    }
+    if (StartsWithIgnoreCaseW(p, L"\\\\?\\") || StartsWithIgnoreCaseW(p, L"\\\\.\\")) {
+        p.remove_prefix(4);
+    }
+    while (!p.empty() && (p.back() == L'\\' || p.back() == L'/')) {
+        p.remove_suffix(1);
+    }
+    if (p.size() == 2 && p[1] == L':') {
+        return true;
+    }
+    if (p.size() >= 2 && (p[0] == L'\\' || p[0] == L'/') && (p[1] == L'\\' || p[1] == L'/')) {
+        p.remove_prefix(2);
+        size_t slashes = 0;
+        for (wchar_t ch : p) {
+            if (ch == L'\\' || ch == L'/') {
+                ++slashes;
+            }
+        }
+        return slashes <= 1;
+    }
+    return false;
+}
+
+[[nodiscard]] bool IsPerInstanceIconExtension(std::wstring_view ext) noexcept {
+    if (ext.empty()) {
+        return false;
+    }
+    static constexpr std::array<std::wstring_view, 10> kPerInstanceExts = {
+        L".exe", L".lnk", L".ico", L".cur", L".ani",
+        L".url", L".scr", L".cpl", L".appref-ms", L".msc",
+    };
+    for (std::wstring_view candidate : kPerInstanceExts) {
+        if (EqualsIgnoreCaseW(ext, candidate)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool IsThumbnailCapableExtension(std::wstring_view ext) noexcept {
+    if (ext.empty()) {
+        return false;
+    }
+    static constexpr std::array<std::wstring_view, 61> kThumbnailExts = {
+        L".bmp", L".dib", L".png", L".jpg", L".jpeg", L".jpe", L".jfif", L".gif",
+        L".tif", L".tiff", L".webp", L".heic", L".heif", L".avif", L".jxl", L".jp2",
+        L".wdp", L".jxr", L".raw", L".cr2", L".nef", L".arw", L".dng", L".orf",
+        L".rw2", L".svg", L".psd", L".mp4", L".m4v", L".mov", L".avi", L".mkv",
+        L".wmv", L".webm", L".mpg", L".mpeg", L".3gp", L".3g2", L".flv", L".f4v",
+        L".ts", L".m2ts", L".mts", L".asf", L".ogv", L".vob", L".rmvb", L".mxf",
+        L".pdf", L".docx", L".pptx", L".xlsx", L".stl", L".3mf", L".glb", L".gltf",
+        L".blend", L".dds", L".tga", L".exr", L".hdr",
+    };
+    for (std::wstring_view candidate : kThumbnailExts) {
+        if (EqualsIgnoreCaseW(ext, candidate)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool IsEligibleForTypeIconFallback(
+    const IconExtractionRequest& req,
+    bool& out_is_dir,
+    std::wstring_view& out_ext_view) noexcept {
+    out_is_dir = false;
+    out_ext_view = {};
+
+    if (req.item_kind == ShellItemKind::VirtualThisPc ||
+        req.item_kind == ShellItemKind::VirtualRecycleBin ||
+        req.item_kind == ShellItemKind::VirtualControlPanel ||
+        req.item_kind == ShellItemKind::VirtualUserFolder ||
+        req.item_kind == ShellItemKind::VirtualNetwork ||
+        req.item_kind == ShellItemKind::ShortcutLnk ||
+        req.item_kind == ShellItemKind::ShortcutUrl) {
+        return false;
+    }
+    if (req.is_uwp_aumid || req.path_or_aumid.empty() ||
+        req.path_or_aumid.starts_with(L"::{") ||
+        StartsWithIgnoreCaseW(req.path_or_aumid, L"shell:") ||
+        IsControlPanelVirtualPath(req.path_or_aumid)) {
+        return false;
+    }
+    if (req.path_or_aumid.find(L'!') != std::wstring::npos &&
+        req.path_or_aumid.find(L":\\") == std::wstring::npos &&
+        !req.path_or_aumid.starts_with(L"\\\\")) {
+        return false;
+    }
+    if (IsDriveOrShareRootPath(req.path_or_aumid)) {
+        return false;
+    }
+
+    out_is_dir = (req.item_kind == ShellItemKind::Directory) ||
+                 (req.file_attributes != INVALID_FILE_ATTRIBUTES &&
+                  (req.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    if (!out_is_dir) {
+        out_ext_view = ExtractPathExtensionView(req.path_or_aumid);
+        if (EqualsIgnoreCaseW(out_ext_view, L".lnk") ||
+            EqualsIgnoreCaseW(out_ext_view, L".url")) {
+            out_ext_view = {};
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] uint16_t ReadLeU16(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>(
+        static_cast<uint16_t>(p[0]) |
+        (static_cast<uint16_t>(p[1]) << 8));
+}
+
+[[nodiscard]] uint32_t ReadLeU32(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+[[nodiscard]] std::wstring ReadBoundedAnsiZ(const uint8_t* base, size_t max_bytes) {
+    if (!base || max_bytes == 0) {
+        return {};
+    }
+    size_t len = 0;
+    while (len < max_bytes && base[len] != 0) {
+        ++len;
+    }
+    if (len == 0) {
+        return {};
+    }
+    const int needed = ::MultiByteToWideChar(
+        CP_ACP, 0, reinterpret_cast<const char*>(base), static_cast<int>(len), nullptr, 0);
+    if (needed <= 0) {
+        return {};
+    }
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    ::MultiByteToWideChar(
+        CP_ACP, 0, reinterpret_cast<const char*>(base), static_cast<int>(len), out.data(), needed);
+    return out;
+}
+
+[[nodiscard]] std::wstring ReadBoundedUtf16Z(const uint8_t* base, size_t max_bytes) {
+    if (!base || max_bytes < sizeof(wchar_t)) {
+        return {};
+    }
+    const size_t max_chars = max_bytes / sizeof(wchar_t);
+    std::wstring out;
+    for (size_t i = 0; i < max_chars; ++i) {
+        const auto ch = static_cast<wchar_t>(ReadLeU16(base + i * sizeof(wchar_t)));
+        if (ch == L'\0') {
+            break;
+        }
+        out.push_back(ch);
+    }
+    return out;
+}
+
+[[nodiscard]] bool IsSafeIdListPathComponent(std::wstring_view name) noexcept {
+    if (name.empty() || name == L"." || name == L"..") {
+        return false;
+    }
+    for (wchar_t ch : name) {
+        if (ch == L'\\' || ch == L'/' || ch == L'\0') {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::wstring ExtractFileEntryItemName(const uint8_t* item, size_t item_cb) {
+    if (!item || item_cb < 15u || (item[2] & 0x70u) != 0x30u) {
+        return {};
+    }
+
+    const uint16_t ext_off = ReadLeU16(item + item_cb - 2u);
+    if (ext_off >= 14u && static_cast<size_t>(ext_off) + 20u <= item_cb) {
+        const uint8_t* ext = item + ext_off;
+        const uint16_t ext_size = ReadLeU16(ext);
+        const uint16_t ext_ver = ReadLeU16(ext + 2u);
+        const uint32_t ext_sig = ReadLeU32(ext + 4u);
+        if (ext_sig == 0xBEEF0004u &&
+            ext_size >= 20u &&
+            static_cast<size_t>(ext_off) + ext_size <= item_cb &&
+            ext_size > 2u) {
+            size_t name_off = 0;
+            if (ext_ver == 3u) {
+                name_off = 0x14u;
+            } else if (ext_ver == 7u) {
+                name_off = 0x26u;
+            } else if (ext_ver == 8u) {
+                name_off = 0x2Au;
+            } else if (ext_ver == 9u) {
+                name_off = 0x2Eu;
+            } else if (ext_ver > 9u) {
+                const uint16_t hinted = ReadLeU16(ext + 0x10u);
+                name_off = (hinted >= 0x2Eu && static_cast<size_t>(hinted) + sizeof(wchar_t) <= ext_size - 2u)
+                    ? static_cast<size_t>(hinted)
+                    : 0x2Eu;
+            }
+            if (name_off != 0 && name_off + sizeof(wchar_t) <= static_cast<size_t>(ext_size) - 2u) {
+                std::wstring long_name =
+                    ReadBoundedUtf16Z(ext + name_off, static_cast<size_t>(ext_size) - 2u - name_off);
+                if (IsSafeIdListPathComponent(long_name)) {
+                    return long_name;
+                }
+            }
+        }
+    }
+
+    const size_t primary_end = (ext_off >= 14u && ext_off < item_cb) ? static_cast<size_t>(ext_off) : item_cb;
+    const size_t primary_max = primary_end - 14u;
+    const bool is_unicode_entry = (item[2] & 0x04u) != 0;
+    std::wstring primary = is_unicode_entry
+        ? ReadBoundedUtf16Z(item + 14u, primary_max)
+        : ReadBoundedAnsiZ(item + 14u, primary_max);
+    return IsSafeIdListPathComponent(primary) ? primary : std::wstring{};
+}
+
+[[nodiscard]] bool AppendFileEntryItemsFromOffset(
+    const uint8_t* idlist_base,
+    size_t idlist_size,
+    size_t start_off,
+    std::wstring& path) {
+    if (!idlist_base || start_off >= idlist_size) {
+        return false;
+    }
+
+    constexpr size_t kMaxIdListDepth = 64u;
+    size_t off = start_off;
+    size_t count = 0;
+    while (off + 2u <= idlist_size && count < kMaxIdListDepth) {
+        const uint16_t item_cb = ReadLeU16(idlist_base + off);
+        if (item_cb == 0) {
+            return count > 0;
+        }
+        if (item_cb < 15u || off + item_cb > idlist_size) {
+            return false;
+        }
+        if ((idlist_base[off + 2u] & 0x70u) != 0x30u) {
+            return false;
+        }
+        const std::wstring seg = ExtractFileEntryItemName(idlist_base + off, item_cb);
+        if (seg.empty()) {
+            return false;
+        }
+        if (!path.empty() && path.back() != L'\\') {
+            path.push_back(L'\\');
+        }
+        path += seg;
+        off += item_cb;
+        ++count;
+    }
+    return false;
+}
+
+[[nodiscard]] std::wstring TryExtractPathFromLinkTargetIdList(
+    const uint8_t* idlist_base,
+    size_t idlist_size) {
+    if (!idlist_base || idlist_size < 0x16u) {
+        return {};
+    }
+
+    const uint16_t item0_cb = ReadLeU16(idlist_base);
+    if (item0_cb < 0x14u || static_cast<size_t>(item0_cb) + 2u > idlist_size) {
+        return {};
+    }
+    if ((idlist_base[2] & 0x70u) != 0x10u) {
+        return {};
+    }
+    const size_t next_off = item0_cb;
+    if (ReadLeU16(idlist_base + next_off) == 0) {
+        return {};
+    }
+
+    GUID root_guid{};
+    std::memcpy(&root_guid, idlist_base + 4u, sizeof(GUID));
+    wchar_t guid_str[64]{};
+    if (::StringFromGUID2(root_guid, guid_str, static_cast<int>(std::size(guid_str))) <= 0) {
+        return {};
+    }
+    const std::wstring root_clsid = std::wstring(L"::") + guid_str;
+
+    // 1. This PC -> Drive Volume (0x2x) -> FileEntry (0x3x)*
+    if (EqualsIgnoreCaseW(root_clsid, kClsidThisPc)) {
+        const uint16_t item1_cb = ReadLeU16(idlist_base + next_off);
+        if (item1_cb < 6u || next_off + item1_cb > idlist_size) {
+            return {};
+        }
+        if ((idlist_base[next_off + 2u] & 0x70u) != 0x20u) {
+            return {};
+        }
+        const std::wstring drive = ReadBoundedAnsiZ(idlist_base + next_off + 3u, item1_cb - 3u);
+        if (drive.size() < 2u ||
+            !((drive[0] >= L'A' && drive[0] <= L'Z') || (drive[0] >= L'a' && drive[0] <= L'z')) ||
+            drive[1] != L':' ||
+            (drive.size() > 2u && (drive.size() != 3u || drive[2] != L'\\'))) {
+            return {};
+        }
+        std::wstring full_path;
+        full_path.push_back(drive[0]);
+        full_path.append(L":\\");
+        const size_t after_drive = next_off + item1_cb;
+        if (after_drive + 2u <= idlist_size && ReadLeU16(idlist_base + after_drive) == 0) {
+            return full_path;
+        }
+        return AppendFileEntryItemsFromOffset(idlist_base, idlist_size, after_drive, full_path)
+            ? full_path
+            : std::wstring{};
+    }
+
+    // 2. User Files (%USERPROFILE%) -> FileEntry (0x3x)*
+    if (EqualsIgnoreCaseW(root_clsid, kClsidUserFiles)) {
+        PWSTR kf_ptr = nullptr;
+        if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_Profile, KF_FLAG_DONT_VERIFY, nullptr, &kf_ptr)) &&
+            kf_ptr != nullptr) {
+            std::wstring full_path(kf_ptr);
+            ::CoTaskMemFree(kf_ptr);
+            if (!full_path.empty() &&
+                AppendFileEntryItemsFromOffset(idlist_base, idlist_size, next_off, full_path)) {
+                return full_path;
+            }
+        }
+        return {};
+    }
+
+    // 3. Network Root -> Network Server/Share (0x4x / 0xC3) -> FileEntry (0x3x)*
+    // Preserves remote UNC detection for IDList-only network shortcuts without probing the network.
+    constexpr std::wstring_view kClsidLegacyNetwork = L"::{208D2C60-3AEA-1069-A2D7-08002B30309D}";
+    if (EqualsIgnoreCaseW(root_clsid, kClsidNetwork) ||
+        EqualsIgnoreCaseW(root_clsid, kClsidLegacyNetwork)) {
+        std::wstring unc_path;
+        size_t off = next_off;
+        size_t steps = 0;
+        while (off + 2u <= idlist_size && steps < 16u) {
+            const uint16_t cb = ReadLeU16(idlist_base + off);
+            if (cb == 0) {
+                return unc_path;
+            }
+            if (cb < 4u || off + cb > idlist_size) {
+                return {};
+            }
+            const uint8_t type = idlist_base[off + 2u];
+            if ((type & 0x70u) == 0x40u || type == 0xC3u) {
+                if (cb > 5u) {
+                    const std::wstring loc = ReadBoundedAnsiZ(idlist_base + off + 5u, cb - 5u);
+                    if (loc.starts_with(L"\\\\")) {
+                        unc_path = loc;
+                    }
+                }
+                off += cb;
+                ++steps;
+                continue;
+            }
+            if ((type & 0x70u) == 0x30u && !unc_path.empty()) {
+                (void)AppendFileEntryItemsFromOffset(idlist_base, idlist_size, off, unc_path);
+                return unc_path;
+            }
+            break;
+        }
+        return unc_path;
+    }
+
+    return {};
+}
+
+[[nodiscard]] std::wstring DecodeTextBytesAuto(std::span<const uint8_t> raw) {
+    if (raw.empty()) {
+        return {};
+    }
+    // UTF-16LE BOM
+    if (raw.size() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+        const size_t char_count = (raw.size() - 2) / sizeof(wchar_t);
+        std::wstring out;
+        out.reserve(char_count);
+        for (size_t i = 0; i < char_count; ++i) {
+            const auto ch = static_cast<wchar_t>(ReadLeU16(raw.data() + 2 + i * 2));
+            if (ch == L'\0') {
+                break;
+            }
+            out.push_back(ch);
+        }
+        return out;
+    }
+
+    size_t offset = 0;
+    if (raw.size() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+        offset = 3;
+    }
+    size_t byte_len = 0;
+    while (offset + byte_len < raw.size() && raw[offset + byte_len] != 0) {
+        ++byte_len;
+    }
+    if (byte_len == 0) {
+        return {};
+    }
+
+    const char* src = reinterpret_cast<const char*>(raw.data() + offset);
+    int needed = ::MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, src, static_cast<int>(byte_len), nullptr, 0);
+    UINT code_page = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (needed <= 0) {
+        code_page = CP_ACP;
+        flags = 0;
+        needed = ::MultiByteToWideChar(CP_ACP, 0, src, static_cast<int>(byte_len), nullptr, 0);
+    }
+    if (needed <= 0) {
+        return {};
+    }
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    ::MultiByteToWideChar(code_page, flags, src, static_cast<int>(byte_len), out.data(), needed);
+    return out;
+}
+
+[[nodiscard]] bool ReadLocalFileBounded(
+    std::wstring_view file_path,
+    size_t max_bytes,
+    std::vector<uint8_t>& out_bytes,
+    bool allow_remote_source = false) {
+    out_bytes.clear();
+    if (file_path.empty() || max_bytes == 0) {
+        return false;
+    }
+
+    if (!allow_remote_source &&
+        IconExtractionPipeline::AnalyzePathRemoteCharacteristics(file_path).is_remote) {
+        return false;
+    }
+
+    const std::wstring ext_path = FileSystemUtils::ToExtendedLengthPath(file_path);
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!::GetFileAttributesExW(ext_path.c_str(), GetFileExInfoStandard, &fad)) {
+        return false;
+    }
+    if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false;
+    }
+    // Never read file streams of unhydrated OneDrive/iCloud placeholders
+    if (IconExtractionPipeline::IsCloudPlaceholderAttributes(fad.dwFileAttributes)) {
+        return false;
+    }
+
+    HANDLE h_file = ::CreateFileW(
+        ext_path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_SEQUENTIAL_SCAN,
+        nullptr);
+    if (h_file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    const uint64_t total_size =
+        (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | static_cast<uint64_t>(fad.nFileSizeLow);
+    const size_t to_read = static_cast<size_t>((std::min)(total_size, static_cast<uint64_t>(max_bytes)));
+    out_bytes.resize(to_read);
+
+    DWORD bytes_read = 0;
+    const BOOL ok = (to_read == 0) ? TRUE
+                                   : ::ReadFile(
+                                         h_file,
+                                         out_bytes.data(),
+                                         static_cast<DWORD>(to_read),
+                                         &bytes_read,
+                                         nullptr);
+    ::CloseHandle(h_file);
+    if (!ok) {
+        out_bytes.clear();
+        return false;
+    }
+    out_bytes.resize(bytes_read);
+    return true;
+}
+
+[[nodiscard]] bool IsIpLiteralHost(std::wstring_view host) noexcept {
+    if (host.empty()) {
+        return false;
+    }
+    if (host.find(L':') != std::wstring_view::npos ||
+        EndsWithIgnoreCaseW(host, L".ipv6-literal.net")) {
+        return true;
+    }
+    if (StartsWithIgnoreCaseW(host, L"0x")) {
+        for (size_t i = 2; i < host.size(); ++i) {
+            const wchar_t c = host[i];
+            const bool hex = (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') ||
+                             (c >= L'A' && c <= L'F') || c == L'.';
+            if (!hex) {
+                return false;
+            }
+        }
+        return host.size() > 2;
+    }
+    bool has_digit = false;
+    for (wchar_t c : host) {
+        if (c >= L'0' && c <= L'9') {
+            has_digit = true;
+        } else if (c != L'.') {
+            return false;
+        }
+    }
+    return has_digit;
+}
+
+[[nodiscard]] std::wstring CleanNormalizedHostToken(std::wstring_view raw_host) {
+    std::wstring host = ToLowerWide(TrimWideView(raw_host));
+    if (host.empty()) {
+        return {};
+    }
+    // Unwrap IPv6 bracket "[fe80::1]:445"
+    if (host.front() == L'[') {
+        const size_t close = host.find(L']');
+        if (close != std::wstring::npos && close > 1) {
+            host = host.substr(1, close - 1);
+            return host;
+        }
+    }
+    // Strip WebDAV "@ssl@443" or "@8080" suffix
+    if (const size_t at_pos = host.find(L'@'); at_pos != std::wstring::npos) {
+        host.erase(at_pos);
+    }
+    // Strip ":port" when single colon (not IPv6)
+    const size_t first_colon = host.find(L':');
+    if (first_colon != std::wstring::npos && host.find(L':', first_colon + 1) == std::wstring::npos) {
+        host.erase(first_colon);
+    }
+    while (!host.empty() && host.back() == L'.') {
+        host.pop_back();
+    }
+    return host;
+}
+
+// Queries NT Object Manager symlink for a mapped network drive (e.g. "Z:") with zero network I/O.
+[[nodiscard]] std::wstring QueryMappedDriveRemoteHostLocal(wchar_t drive_letter) {
+    wchar_t dos_dev[3] = {drive_letter, L':', L'\0'};
+    wchar_t target_buf[1024]{};
+    const DWORD len = ::QueryDosDeviceW(dos_dev, target_buf, static_cast<DWORD>(std::size(target_buf)));
+    if (len == 0) {
+        return {};
+    }
+    // Format examples:
+    // "\Device\LanmanRedirector\;Z:0000000000012345\ServerA\Share"
+    // "\Device\Mup\ServerA\Share"
+    const std::wstring_view sv(target_buf);
+    constexpr std::wstring_view kLanman = L"\\Device\\LanmanRedirector\\";
+    if (StartsWithIgnoreCaseW(sv, kLanman)) {
+        std::wstring_view rest = sv.substr(kLanman.size());
+        if (!rest.empty() && rest.front() == L';') {
+            const size_t next_slash = rest.find(L'\\');
+            if (next_slash == std::wstring_view::npos) {
+                return {};
+            }
+            rest.remove_prefix(next_slash + 1);
+        }
+        const size_t host_end = rest.find(L'\\');
+        return CleanNormalizedHostToken(rest.substr(0, host_end));
+    }
+    constexpr std::wstring_view kMup = L"\\Device\\Mup\\";
+    if (StartsWithIgnoreCaseW(sv, kMup)) {
+        std::wstring_view rest = sv.substr(kMup.size());
+        const size_t host_end = rest.find(L'\\');
+        return CleanNormalizedHostToken(rest.substr(0, host_end));
+    }
+    return {};
+}
+
+} // namespace
+
+IconExtractionPipeline::IconExtractionPipeline() = default;
+
+IconExtractionPipeline::~IconExtractionPipeline() {
+    Shutdown();
+}
+
+bool IconExtractionPipeline::Initialize(
+    core::TextureResourcePool* texture_pool,
+    core::ThreadPool* thread_pool,
+    core::ThemeManager* theme_manager,
+    core::EventBus* event_bus) {
+    if (texture_pool == nullptr) {
+        return false;
+    }
+
+    if (async_lifetime_) {
+        async_lifetime_->alive.store(false, std::memory_order_release);
+    }
+    async_lifetime_ = std::make_shared<AsyncLifetime>();
+
+    texture_pool_ = texture_pool;
+    thread_pool_ = thread_pool;
+    theme_manager_ = theme_manager;
+    event_bus_ = event_bus;
+
+    {
+        std::lock_guard lock(in_flight_mutex_);
+        in_flight_callbacks_.clear();
+        failed_keys_.clear();
+    }
+    {
+        std::lock_guard lock(ext_keys_mutex_);
+        ext_cached_keys_.clear();
+    }
+    {
+        std::lock_guard lock(path_keys_mutex_);
+        path_cached_keys_.clear();
+        path_last_folder_stamp_.clear();
+        path_fresh_folder_stamp_.clear();
+        path_force_fresh_.clear();
+    }
+
+    device_recovered_sub_.Reset();
+    assoc_changed_sub_.Reset();
+    StopShellNotifyWatcher();
+    if (event_bus_ != nullptr) {
+        device_recovered_sub_ = event_bus_->SubscribeScoped<events::D2DDeviceLostRecoveredEvent>(
+            [this](const events::D2DDeviceLostRecoveredEvent&) {
+                this->ClearCache();
+            });
+        assoc_changed_sub_ = event_bus_->SubscribeScoped<events::FileAssociationChangedEvent>(
+            [this](const events::FileAssociationChangedEvent& ev) {
+                this->InvalidateExtensionIcons(ev.extensionLower);
+            });
+        StartShellNotifyWatcherIfNeeded();
+    }
+
+    generation_token_.fetch_add(1, std::memory_order_acq_rel);
+    initialized_.store(true, std::memory_order_release);
+    return true;
+}
+
+void IconExtractionPipeline::Shutdown() noexcept {
+    initialized_.store(false, std::memory_order_release);
+    device_recovered_sub_.Reset();
+    assoc_changed_sub_.Reset();
+    StopShellNotifyWatcher();
+    if (async_lifetime_) {
+        async_lifetime_->alive.store(false, std::memory_order_release);
+    }
+    generation_token_.fetch_add(1, std::memory_order_acq_rel);
+    StopSlowIoWorkers();
+    {
+        std::lock_guard lock(in_flight_mutex_);
+        in_flight_callbacks_.clear();
+        failed_keys_.clear();
+    }
+    {
+        std::lock_guard lock(ext_keys_mutex_);
+        ext_cached_keys_.clear();
+    }
+    {
+        std::lock_guard lock(path_keys_mutex_);
+        path_cached_keys_.clear();
+        path_last_folder_stamp_.clear();
+        path_fresh_folder_stamp_.clear();
+        path_force_fresh_.clear();
+    }
+}
+
+void IconExtractionPipeline::ClearCache() noexcept {
+    {
+        std::lock_guard lock(in_flight_mutex_);
+        failed_keys_.clear();
+    }
+    {
+        std::lock_guard lock(ext_keys_mutex_);
+        ext_cached_keys_.clear();
+    }
+    {
+        std::lock_guard lock(path_keys_mutex_);
+        path_cached_keys_.clear();
+        path_last_folder_stamp_.clear();
+        path_fresh_folder_stamp_.clear();
+        path_force_fresh_.clear();
+    }
+}
+
+void IconExtractionPipeline::RecordExtensionCachedKey(
+    std::wstring_view ext_view,
+    uint64_t key_hash) noexcept {
+    if (ext_view.empty() || key_hash == 0) {
+        return;
+    }
+    try {
+        const std::wstring ext_lower = NormalizeLowerExtWithDot(ext_view);
+        if (ext_lower.empty()) {
+            return;
+        }
+        std::lock_guard lock(ext_keys_mutex_);
+        auto it = ext_cached_keys_.find(ext_lower);
+        if (it == ext_cached_keys_.end()) {
+            if (ext_cached_keys_.size() >= kMaxTrackedExtensions) {
+                ext_cached_keys_.erase(ext_cached_keys_.begin());
+            }
+            it = ext_cached_keys_.emplace(ext_lower, std::vector<uint64_t>{}).first;
+        }
+        auto& keys = it->second;
+        if (std::find(keys.begin(), keys.end(), key_hash) != keys.end()) {
+            return;
+        }
+        if (keys.size() >= kMaxKeysPerExtension) {
+            keys.erase(keys.begin());
+        }
+        keys.push_back(key_hash);
+    } catch (...) {
+    }
+}
+
+void IconExtractionPipeline::InvalidateExtensionIcons(std::wstring_view ext_with_dot) noexcept {
+    try {
+        const std::wstring ext_lower = NormalizeLowerExtWithDot(ext_with_dot);
+        if (ext_lower.empty()) {
+            return;
+        }
+
+        std::vector<uint64_t> recorded_keys;
+        {
+            std::lock_guard lock(ext_keys_mutex_);
+            if (auto it = ext_cached_keys_.find(ext_lower); it != ext_cached_keys_.end()) {
+                recorded_keys = std::move(it->second);
+                ext_cached_keys_.erase(it);
+            }
+        }
+
+        if (texture_pool_ != nullptr) {
+            for (uint64_t k : recorded_keys) {
+                texture_pool_->InvalidateKey(k);
+            }
+
+            IconExtractionRequest probe{};
+            probe.path_or_aumid = L"item" + ext_lower;
+            probe.item_kind = ShellItemKind::File;
+            probe.file_attributes = FILE_ATTRIBUTE_NORMAL;
+
+            static constexpr std::array<uint32_t, 10> kCommonSizes = {
+                16u, 20u, 24u, 32u, 40u, 48u, 64u, 96u, 128u, 256u};
+            for (uint32_t sz : kCommonSizes) {
+                probe.target_size_px = sz;
+                for (uint8_t ov = 0; ov < 16u; ++ov) {
+                    probe.overlay_flags = static_cast<IconOverlayFlags>(ov);
+                    const uint64_t type_key = ComputeSharedTypeIconKey(probe);
+                    if (type_key != 0) {
+                        texture_pool_->InvalidateKey(type_key);
+                    }
+                }
+            }
+        }
+
+        {
+            std::lock_guard lock(in_flight_mutex_);
+            failed_keys_.clear();
+        }
+    } catch (...) {
+    }
+}
+
+void IconExtractionPipeline::RecordPathCachedKey(
+    uint64_t path_hash,
+    uint64_t key_hash) noexcept {
+    if (path_hash == 0 || key_hash == 0) {
+        return;
+    }
+    try {
+        std::lock_guard lock(path_keys_mutex_);
+        auto it = path_cached_keys_.find(path_hash);
+        if (it == path_cached_keys_.end()) {
+            if (path_cached_keys_.size() >= kMaxTrackedPaths) {
+                path_cached_keys_.erase(path_cached_keys_.begin());
+            }
+            it = path_cached_keys_.emplace(path_hash, std::vector<uint64_t>{}).first;
+        }
+        auto& keys = it->second;
+        if (std::find(keys.begin(), keys.end(), key_hash) != keys.end()) {
+            return;
+        }
+        if (keys.size() >= kMaxKeysPerPath) {
+            keys.erase(keys.begin());
+        }
+        keys.push_back(key_hash);
+    } catch (...) {
+    }
+}
+
+void IconExtractionPipeline::InvalidatePath(std::wstring_view path) noexcept {
+    if (path.empty()) {
+        return;
+    }
+    try {
+        const std::wstring clean = FileSystemUtils::StripExtendedLengthPrefix(path);
+        if (clean.empty()) {
+            return;
+        }
+        const uint64_t path_hash = HashNormalizedPathFnv1a64(clean);
+        if (path_hash == 0) {
+            return;
+        }
+
+        std::vector<uint64_t> keys_to_evict;
+        {
+            std::lock_guard lock(path_keys_mutex_);
+            if (auto it = path_cached_keys_.find(path_hash); it != path_cached_keys_.end()) {
+                keys_to_evict = std::move(it->second);
+                path_cached_keys_.erase(it);
+            }
+            path_fresh_folder_stamp_.erase(path_hash);
+            if (path_force_fresh_.size() >= kMaxTrackedPaths) {
+                path_force_fresh_.clear();
+            }
+            path_force_fresh_.insert(path_hash);
+        }
+
+        if (texture_pool_ != nullptr) {
+            for (uint64_t k : keys_to_evict) {
+                texture_pool_->InvalidateKey(k);
+            }
+        }
+        if (!keys_to_evict.empty()) {
+            std::lock_guard lock(in_flight_mutex_);
+            for (uint64_t k : keys_to_evict) {
+                failed_keys_.erase(k);
+            }
+        }
+    } catch (...) {
+    }
+}
+
+void IconExtractionPipeline::InvalidatePaths(std::span<const std::wstring> paths) noexcept {
+    for (const auto& p : paths) {
+        InvalidatePath(p);
+    }
+}
+
+void IconExtractionPipeline::StartShellNotifyWatcherIfNeeded() {
+    if (shell_notify_thread_.joinable()) {
+        return;
+    }
+    shell_notify_stop_.store(false, std::memory_order_release);
+    if (shell_notify_stop_event_ == nullptr) {
+        shell_notify_stop_event_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    } else {
+        ::ResetEvent(shell_notify_stop_event_);
+    }
+    if (shell_notify_stop_event_ == nullptr) {
+        return;
+    }
+    shell_notify_thread_ = std::thread([this]() {
+        ShellNotifyWatcherLoop();
+    });
+}
+
+void IconExtractionPipeline::StopShellNotifyWatcher() noexcept {
+    shell_notify_stop_.store(true, std::memory_order_release);
+    if (shell_notify_stop_event_ != nullptr) {
+        ::SetEvent(shell_notify_stop_event_);
+    }
+    if (shell_notify_thread_.joinable()) {
+        try {
+            shell_notify_thread_.join();
+        } catch (...) {
+        }
+    }
+    if (shell_notify_stop_event_ != nullptr) {
+        ::CloseHandle(shell_notify_stop_event_);
+        shell_notify_stop_event_ = nullptr;
+    }
+}
+
+void IconExtractionPipeline::ShellNotifyWatcherLoop() {
+    const HRESULT com_hr = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool com_inited = SUCCEEDED(com_hr);
+
+    constexpr UINT kMsgShellChange = WM_APP + 0x53;
+    constexpr UINT_PTR kTimerDebounce = 1;
+    constexpr wchar_t kWatcherClassName[] = L"LiteShellIconNotifyWnd";
+
+    struct WatcherCtx {
+        IconExtractionPipeline* pipeline = nullptr;
+        std::shared_ptr<AsyncLifetime> lifetime;
+        bool timer_armed = false;
+        bool global_update = false;
+        std::vector<std::wstring> pending_paths;
+        std::unordered_set<uint64_t> pending_hashes;
+    } wctx{this, async_lifetime_, false, false, {}, {}};
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.hInstance = ::GetModuleHandleW(nullptr);
+    wc.lpszClassName = kWatcherClassName;
+    wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+        auto* ctx = reinterpret_cast<WatcherCtx*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (msg == WM_NCCREATE) {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+            ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            return TRUE;
+        }
+        if (msg == kMsgShellChange && ctx != nullptr) {
+            PIDLIST_ABSOLUTE* ppidl = nullptr;
+            LONG event_id = 0;
+            if (HANDLE lock = ::SHChangeNotification_Lock(
+                    reinterpret_cast<HANDLE>(wp), static_cast<DWORD>(lp), &ppidl, &event_id)) {
+                auto add_path = [ctx](std::wstring p) {
+                    if (p.empty() || ctx->pending_paths.size() >= 64u) {
+                        return;
+                    }
+                    const uint64_t h = HashNormalizedPathFnv1a64(p);
+                    if (h != 0 && ctx->pending_hashes.insert(h).second) {
+                        ctx->pending_paths.push_back(std::move(p));
+                    }
+                };
+
+                if ((event_id & SHCNE_UPDATEIMAGE) != 0) {
+                    ctx->global_update = true;
+                } else if (ppidl != nullptr && ppidl[0] != nullptr) {
+                    wchar_t path_buf[MAX_PATH]{};
+                    if (::SHGetPathFromIDListEx(ppidl[0], path_buf, MAX_PATH, GPFIDL_DEFAULT) != FALSE &&
+                        path_buf[0] != L'\0') {
+                        std::wstring changed_path(path_buf);
+                        if (EndsWithIgnoreCaseW(changed_path, L"\\desktop.ini")) {
+                            const size_t sep = changed_path.find_last_of(L"\\/");
+                            if (sep != std::wstring::npos && sep > 0) {
+                                add_path(changed_path.substr(0, sep));
+                            }
+                        } else {
+                            add_path(std::move(changed_path));
+                        }
+                    }
+                }
+                ::SHChangeNotification_Unlock(lock);
+            }
+
+            if ((ctx->global_update || !ctx->pending_paths.empty()) && !ctx->timer_armed) {
+                ctx->timer_armed = true;
+                ::SetTimer(hwnd, kTimerDebounce, 80, nullptr);
+            }
+            return 0;
+        }
+        if (msg == WM_TIMER && wp == kTimerDebounce && ctx != nullptr) {
+            ::KillTimer(hwnd, kTimerDebounce);
+            ctx->timer_armed = false;
+            const bool is_global = ctx->global_update;
+            std::vector<std::wstring> batch = std::move(ctx->pending_paths);
+            ctx->global_update = false;
+            ctx->pending_paths.clear();
+            ctx->pending_hashes.clear();
+
+            if (ctx->pipeline != nullptr &&
+                !ctx->pipeline->shell_notify_stop_.load(std::memory_order_acquire) &&
+                ctx->pipeline->event_bus_ != nullptr &&
+                (is_global || !batch.empty())) {
+                IconExtractionPipeline* pipe = ctx->pipeline;
+                auto lifetime = ctx->lifetime;
+                pipe->event_bus_->PostCallbackToMainThread(
+                    [pipe, lifetime, is_global, paths = std::move(batch)]() mutable {
+                        if (!lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
+                            !pipe->initialized_.load(std::memory_order_acquire)) {
+                            return;
+                        }
+                        if (is_global) {
+                            std::vector<uint64_t> all_keys;
+                            {
+                                std::lock_guard lock(pipe->path_keys_mutex_);
+                                for (auto& [ph, ks] : pipe->path_cached_keys_) {
+                                    (void)ph;
+                                    all_keys.insert(all_keys.end(), ks.begin(), ks.end());
+                                }
+                                pipe->path_cached_keys_.clear();
+                                pipe->path_fresh_folder_stamp_.clear();
+                            }
+                            if (pipe->texture_pool_ != nullptr) {
+                                for (uint64_t k : all_keys) {
+                                    pipe->texture_pool_->InvalidateKey(k);
+                                }
+                            }
+                            {
+                                std::lock_guard lock(pipe->in_flight_mutex_);
+                                pipe->failed_keys_.clear();
+                            }
+                            if (pipe->event_bus_ != nullptr) {
+                                pipe->event_bus_->Publish(events::ShellItemIconChangedEvent{});
+                            }
+                        } else {
+                            pipe->InvalidatePaths(paths);
+                            if (pipe->event_bus_ != nullptr) {
+                                pipe->event_bus_->Publish(events::ShellItemIconChangedEvent{std::move(paths)});
+                            }
+                        }
+                    });
+            }
+            return 0;
+        }
+        return ::DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    (void)::RegisterClassExW(&wc);
+
+    HWND msg_hwnd = ::CreateWindowExW(
+        0,
+        kWatcherClassName,
+        L"",
+        0,
+        0, 0, 0, 0,
+        HWND_MESSAGE,
+        nullptr,
+        wc.hInstance,
+        &wctx);
+
+    PIDLIST_ABSOLUTE root_pidl = nullptr;
+    ULONG notify_id = 0;
+    if (msg_hwnd != nullptr) {
+        (void)::SHGetSpecialFolderLocation(nullptr, CSIDL_DESKTOP, &root_pidl);
+        SHChangeNotifyEntry entry{};
+        entry.pidl = root_pidl;
+        entry.fRecursive = TRUE;
+        notify_id = ::SHChangeNotifyRegister(
+            msg_hwnd,
+            SHCNRF_ShellLevel | SHCNRF_NewDelivery,
+            SHCNE_UPDATEITEM | SHCNE_UPDATEDIR | SHCNE_ATTRIBUTES | SHCNE_UPDATEIMAGE,
+            kMsgShellChange,
+            1,
+            &entry);
+    }
+
+    if (notify_id != 0) {
+        while (!shell_notify_stop_.load(std::memory_order_acquire)) {
+            const DWORD wait_res = ::MsgWaitForMultipleObjects(
+                1, &shell_notify_stop_event_, FALSE, INFINITE, QS_ALLINPUT);
+            if (wait_res == WAIT_OBJECT_0) {
+                break;
+            }
+            MSG msg{};
+            while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) {
+                    break;
+                }
+                ::TranslateMessage(&msg);
+                ::DispatchMessageW(&msg);
+            }
+        }
+        ::SHChangeNotifyDeregister(notify_id);
+    }
+
+    if (root_pidl != nullptr) {
+        ::CoTaskMemFree(root_pidl);
+    }
+    if (msg_hwnd != nullptr) {
+        ::DestroyWindow(msg_hwnd);
+    }
+    if (com_inited) {
+        ::CoUninitialize();
+    }
+}
+
+uint64_t IconExtractionPipeline::ComputeRequestKey(const IconExtractionRequest& req) const noexcept {
+    uint64_t h = HashNormalizedPathFnv1a64(req.path_or_aumid);
+    h ^= static_cast<uint64_t>(req.target_size_px) * 0x9E3779B97F4A7C15ULL;
+    h *= kFnv1aPrime64;
+    h ^= static_cast<uint64_t>(req.overlay_flags) << 16;
+    h *= kFnv1aPrime64;
+    h ^= (req.allow_content_thumbnail ? 0xA5A5ULL : 0x5A5AULL);
+    h *= kFnv1aPrime64;
+    if (req.is_uwp_aumid) {
+        h ^= 0x7777ULL;
+        h *= kFnv1aPrime64;
+    }
+    if (req.item_kind == ShellItemKind::VirtualRecycleBin) {
+        h ^= req.is_recycle_bin_empty ? 0x1111ULL : 0x2222ULL;
+        h *= kFnv1aPrime64;
+    }
+    if (req.item_kind == ShellItemKind::Directory) {
+        const uint32_t dir_attr_sig = (req.file_attributes == INVALID_FILE_ATTRIBUTES)
+            ? 0u
+            : (req.file_attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT));
+        h ^= static_cast<uint64_t>(dir_attr_sig) * 0xBF58476D1CE4E5B9ULL;
+        h *= kFnv1aPrime64;
+        if (req.folder_content_stamp != 0) {
+            h ^= req.folder_content_stamp;
+            h *= kFnv1aPrime64;
+        }
+    }
+    return h;
+}
+
+ID2D1Bitmap1* IconExtractionPipeline::RequestNamespaceItemIcon(
+    const ShellNamespaceItem& item,
+    uint32_t target_size_px,
+    core::TextureCacheTier cache_tier,
+    IconReadyCallback on_ready) {
+    IconExtractionRequest req{};
+    req.path_or_aumid = item.full_path;
+    req.item_kind = item.kind;
+    req.target_size_px = (target_size_px > 0) ? target_size_px : 48;
+    req.file_attributes = item.is_virtual_node ? INVALID_FILE_ATTRIBUTES : item.file_attributes;
+    if (!item.is_virtual_node && item.kind == ShellItemKind::Directory) {
+        req.folder_content_stamp = item.last_write_time_100ns;
+    }
+    req.is_recycle_bin_empty = item.is_recycle_bin_empty;
+
+    const bool show_arrow = (theme_manager_ == nullptr) ||
+                            theme_manager_->GetResolvedTheme().show_shortcut_arrow;
+    if ((item.is_shortcut || item.is_reparse_link) && show_arrow) {
+        req.overlay_flags = req.overlay_flags | IconOverlayFlags::ShortcutArrow;
+    }
+
+    if (!item.is_virtual_node && item.file_attributes != INVALID_FILE_ATTRIBUTES) {
+        if (IsCloudPlaceholderAttributes(item.file_attributes)) {
+            req.overlay_flags = req.overlay_flags | IconOverlayFlags::CloudPending;
+        } else if ((item.file_attributes & FILE_ATTRIBUTE_PINNED) != 0) {
+            req.overlay_flags = req.overlay_flags | IconOverlayFlags::CloudSynced;
+        }
+    }
+
+    return RequestIconAsync(req, cache_tier, std::move(on_ready));
+}
+
+bool IconExtractionPipeline::CanUsePureSharedTypeIcon(const IconExtractionRequest& req) noexcept {
+    if (req.file_attributes == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    bool is_dir = false;
+    std::wstring_view ext_view;
+    if (!IsEligibleForTypeIconFallback(req, is_dir, ext_view)) {
+        return false;
+    }
+    if (is_dir) {
+        // Allow Win11 live folder content thumbnails on local non-cloud folders when
+        // content thumbnails are enabled and requested size is large enough (>= 32px).
+        if (req.allow_content_thumbnail && req.target_size_px >= 32 &&
+            !IsCloudPlaceholderAttributes(req.file_attributes) &&
+            !AnalyzePathRemoteCharacteristics(req.path_or_aumid).is_remote) {
+            return false;
+        }
+        // Folders only customize icons via desktop.ini when READONLY or SYSTEM is set,
+        // or via junction/symlink targets when REPARSE_POINT is set.
+        return (req.file_attributes &
+                (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+    }
+    if (req.item_kind != ShellItemKind::File) {
+        return false;
+    }
+    if (IsPerInstanceIconExtension(ext_view)) {
+        return false;
+    }
+    if (req.allow_content_thumbnail && IsThumbnailCapableExtension(ext_view)) {
+        return false;
+    }
+    return true;
+}
+
+uint64_t IconExtractionPipeline::ComputeSharedTypeIconKey(const IconExtractionRequest& req) noexcept {
+    bool is_dir = false;
+    std::wstring_view ext_view;
+    if (!IsEligibleForTypeIconFallback(req, is_dir, ext_view)) {
+        return 0;
+    }
+
+    const uint32_t size_px = (std::clamp)(req.target_size_px, 16u, 256u);
+    uint64_t h = 0x79FE1C0D55AA33CCULL;
+    h ^= is_dir ? 0xD1DF01DE55AA1122ULL : 0xF11EF11EAA553344ULL;
+    h *= kFnv1aPrime64;
+
+    if (!is_dir) {
+        for (wchar_t ch : ext_view) {
+            if (ch >= L'A' && ch <= L'Z') {
+                ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            } else if (ch >= 128) {
+                ch = static_cast<wchar_t>(std::towlower(ch));
+            }
+            h ^= static_cast<uint64_t>(static_cast<uint16_t>(ch));
+            h *= kFnv1aPrime64;
+        }
+    }
+
+    h ^= static_cast<uint64_t>(size_px) * 0x9E3779B97F4A7C15ULL;
+    h *= kFnv1aPrime64;
+    h ^= static_cast<uint64_t>(req.overlay_flags) << 24;
+    h *= kFnv1aPrime64;
+    return (h != 0) ? h : 1ULL;
+}
+
+ID2D1Bitmap1* IconExtractionPipeline::GetOrCreateFastTypeFallbackBitmap(
+    const IconExtractionRequest& req,
+    core::TextureCacheTier cache_tier) {
+    if (!initialized_.load(std::memory_order_acquire) || texture_pool_ == nullptr) {
+        return nullptr;
+    }
+
+    bool is_dir = false;
+    std::wstring_view ext_view;
+    if (!IsEligibleForTypeIconFallback(req, is_dir, ext_view)) {
+        return nullptr;
+    }
+
+    const uint64_t type_key = ComputeSharedTypeIconKey(req);
+    if (type_key == 0) {
+        return nullptr;
+    }
+
+    if (ID2D1Bitmap1* cached = texture_pool_->FindTexture(type_key); cached != nullptr) {
+        return cached;
+    }
+
+    const uint32_t size_px = (std::clamp)(req.target_size_px, 16u, 256u);
+    const uint32_t type_attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    auto cpu_res = ExtractCachedTypeIconByAttributes(
+        is_dir ? std::wstring_view{} : ext_view,
+        type_attrs,
+        size_px);
+    if (cpu_res.IsError() || !cpu_res.Value().IsValid()) {
+        return nullptr;
+    }
+
+    CompositeOverlaysInPlace(cpu_res.Value(), req.overlay_flags);
+    ID2D1Bitmap1* uploaded = texture_pool_->PutTextureFromPixels(type_key, cpu_res.Value(), cache_tier, false);
+    if (uploaded != nullptr && !is_dir && !ext_view.empty()) {
+        RecordExtensionCachedKey(ext_view, type_key);
+    }
+    return uploaded;
+}
+
+ID2D1Bitmap1* IconExtractionPipeline::RequestIconAsync(
+    const IconExtractionRequest& req,
+    core::TextureCacheTier cache_tier,
+    IconReadyCallback on_ready) {
+    if (!initialized_.load(std::memory_order_acquire) || texture_pool_ == nullptr) {
+        return nullptr;
+    }
+
+    const uint64_t key_hash = ComputeRequestKey(req);
+    if (ID2D1Bitmap1* cached = texture_pool_->FindTexture(key_hash); cached != nullptr) {
+        // Never invoke on_ready synchronously on cache hit: callers invoke RequestIconAsync
+        // inside OnPaint with [this]{ Invalidate(); }, which would re-dirty the HWND mid-paint!
+        return cached;
+    }
+
+    // Standard folders (no READONLY | SYSTEM | REPARSE_POINT) and generic non-thumbnail document
+    // extensions share a deterministic type icon across all paths of the same (is_dir, ext, size, overlay).
+    // Resolve synchronously from the shared type cache on Frame 1 with zero per-file MTA churn!
+    if (CanUsePureSharedTypeIcon(req)) {
+        if (ID2D1Bitmap1* shared_type_bmp = GetOrCreateFastTypeFallbackBitmap(req, cache_tier);
+            shared_type_bmp != nullptr) {
+            return shared_type_bmp;
+        }
+    }
+
+    auto resolve_inflight_fallback = [&]() -> ID2D1Bitmap1* {
+        if (ID2D1Bitmap1* fast_type_bmp = GetOrCreateFastTypeFallbackBitmap(req, cache_tier);
+            fast_type_bmp != nullptr) {
+            return fast_type_bmp;
+        }
+        return texture_pool_->GetPlaceholderBitmap();
+    };
+
+    // Deduplicate concurrent requests and check bounded negative cache for failed keys
+    {
+        std::lock_guard lock(in_flight_mutex_);
+        if (failed_keys_.contains(key_hash)) {
+            return texture_pool_->GetPlaceholderBitmap();
+        }
+        auto [it, inserted] = in_flight_callbacks_.try_emplace(key_hash);
+        if (on_ready) {
+            it->second.push_back(std::move(on_ready));
+        }
+        if (!inserted) {
+            return resolve_inflight_fallback();
+        }
+    }
+
+    const uint64_t gen = generation_token_.load(std::memory_order_acquire);
+    const std::shared_ptr<AsyncLifetime> lifetime = async_lifetime_;
+
+    std::wstring tracked_ext_lower;
+    {
+        bool req_is_dir = false;
+        std::wstring_view req_ext_view;
+        if (IsEligibleForTypeIconFallback(req, req_is_dir, req_ext_view) &&
+            !req_is_dir && !req_ext_view.empty()) {
+            tracked_ext_lower = NormalizeLowerExtWithDot(req_ext_view);
+        }
+    }
+
+    IconExtractionRequest worker_req = req;
+    uint64_t tracked_path_hash = 0;
+    if (!req.is_uwp_aumid &&
+        !req.path_or_aumid.empty() &&
+        !req.path_or_aumid.starts_with(L"shell:") &&
+        !req.path_or_aumid.starts_with(L"::{")) {
+        const std::wstring clean_track = FileSystemUtils::StripExtendedLengthPrefix(req.path_or_aumid);
+        tracked_path_hash = HashNormalizedPathFnv1a64(clean_track);
+    }
+
+    if (tracked_path_hash != 0 && req.item_kind == ShellItemKind::Directory) {
+        std::vector<uint64_t> stale_path_keys;
+        {
+            std::lock_guard lock(path_keys_mutex_);
+            if (req.folder_content_stamp != 0) {
+                auto stamp_it = path_last_folder_stamp_.find(tracked_path_hash);
+                if (stamp_it != path_last_folder_stamp_.end()) {
+                    if (stamp_it->second != 0 && stamp_it->second != req.folder_content_stamp) {
+                        if (auto pk_it = path_cached_keys_.find(tracked_path_hash);
+                            pk_it != path_cached_keys_.end()) {
+                            stale_path_keys = std::move(pk_it->second);
+                            path_cached_keys_.erase(pk_it);
+                        }
+                        if (path_fresh_folder_stamp_.size() >= kMaxTrackedPaths) {
+                            path_fresh_folder_stamp_.clear();
+                        }
+                        path_fresh_folder_stamp_[tracked_path_hash] = req.folder_content_stamp;
+                    }
+                    stamp_it->second = req.folder_content_stamp;
+                } else {
+                    if (path_last_folder_stamp_.size() >= kMaxTrackedPaths) {
+                        path_last_folder_stamp_.clear();
+                    }
+                    path_last_folder_stamp_.emplace(tracked_path_hash, req.folder_content_stamp);
+                }
+            }
+
+            if (path_force_fresh_.erase(tracked_path_hash) > 0) {
+                worker_req.force_fresh_folder_thumbnail = true;
+                if (req.folder_content_stamp != 0) {
+                    if (path_fresh_folder_stamp_.size() >= kMaxTrackedPaths) {
+                        path_fresh_folder_stamp_.clear();
+                    }
+                    path_fresh_folder_stamp_[tracked_path_hash] = req.folder_content_stamp;
+                }
+            } else if (req.folder_content_stamp != 0) {
+                if (auto fresh_it = path_fresh_folder_stamp_.find(tracked_path_hash);
+                    fresh_it != path_fresh_folder_stamp_.end() &&
+                    fresh_it->second == req.folder_content_stamp) {
+                    worker_req.force_fresh_folder_thumbnail = true;
+                }
+            }
+        }
+        if (!stale_path_keys.empty() && texture_pool_ != nullptr) {
+            for (uint64_t old_k : stale_path_keys) {
+                if (old_k != key_hash) {
+                    texture_pool_->InvalidateKey(old_k);
+                }
+            }
+        }
+    }
+
+    auto deliver_result = [this, lifetime, gen, key_hash, cache_tier, tracked_ext_lower, tracked_path_hash](
+                              Result<core::CpuBitmapData>&& extracted) {
+        auto complete_on_main = [this,
+                                 lifetime,
+                                 gen,
+                                 key_hash,
+                                 cache_tier,
+                                 tracked_ext_lower,
+                                 tracked_path_hash,
+                                 res = std::move(extracted)]() mutable {
+            if (!lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
+                generation_token_.load(std::memory_order_acquire) != gen ||
+                !initialized_.load(std::memory_order_acquire) ||
+                texture_pool_ == nullptr) {
+                return;
+            }
+
+            ID2D1Bitmap1* uploaded = nullptr;
+            const bool valid_cpu_bitmap = res.IsOk() && res.Value().IsValid();
+            if (valid_cpu_bitmap) {
+                uploaded = texture_pool_->PutTextureFromPixels(
+                    key_hash,
+                    res.Value(),
+                    cache_tier,
+                    false);
+                if (uploaded != nullptr) {
+                    if (!tracked_ext_lower.empty()) {
+                        RecordExtensionCachedKey(tracked_ext_lower, key_hash);
+                    }
+                    if (tracked_path_hash != 0) {
+                        RecordPathCachedKey(tracked_path_hash, key_hash);
+                    }
+                }
+            }
+
+            const bool extraction_failed = (uploaded == nullptr);
+            if (uploaded == nullptr) {
+                uploaded = texture_pool_->GetPlaceholderBitmap();
+            }
+
+            std::vector<IconReadyCallback> callbacks;
+            {
+                std::lock_guard lock(in_flight_mutex_);
+                if (extraction_failed) {
+                    if (failed_keys_.size() >= kMaxFailedIconKeys) {
+                        failed_keys_.clear();
+                    }
+                    failed_keys_.insert(key_hash);
+                } else {
+                    failed_keys_.erase(key_hash);
+                }
+                if (auto it = in_flight_callbacks_.find(key_hash); it != in_flight_callbacks_.end()) {
+                    callbacks = std::move(it->second);
+                    in_flight_callbacks_.erase(it);
+                }
+            }
+
+            for (auto& cb : callbacks) {
+                if (cb) {
+                    cb(key_hash, uploaded);
+                }
+            }
+        };
+
+        if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (event_bus_ != nullptr && !event_bus_->IsMainThread()) {
+            event_bus_->PostCallbackToMainThread(std::move(complete_on_main));
+        } else {
+            complete_on_main();
+        }
+    };
+
+    auto worker_fn = [this, lifetime, gen, worker_req, deliver_result]() mutable {
+        if (!lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
+            generation_token_.load(std::memory_order_acquire) != gen) {
+            return;
+        }
+        deliver_result(ExtractIconCpuBitmapSync(worker_req));
+    };
+
+    // Route remote SMB / network share paths to the bounded slow-I/O pool so slow/hung NAS drives
+    // can never starve the main MTA thread pool!
+    if (ShouldRouteToSlowRemotePool(req)) {
+        auto expired_fn = [req, deliver_result]() mutable {
+            const uint32_t size_px = (std::clamp)(req.target_size_px, 16u, 256u);
+            const uint32_t attrs = (req.item_kind == ShellItemKind::Directory)
+                                       ? FILE_ATTRIBUTE_DIRECTORY
+                                       : FILE_ATTRIBUTE_NORMAL;
+            auto fallback = ExtractCachedTypeIconByAttributes(req.path_or_aumid, attrs, size_px);
+            if (fallback.IsOk()) {
+                CompositeOverlaysInPlace(fallback.Value(), req.overlay_flags);
+            }
+            deliver_result(std::move(fallback));
+        };
+        SubmitSlowRemoteIconTask(std::move(worker_fn), std::move(expired_fn));
+        return resolve_inflight_fallback();
+    }
+
+    if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+        thread_pool_->SubmitMta(std::move(worker_fn));
+    } else {
+        worker_fn();
+    }
+
+    return resolve_inflight_fallback();
+}
+
+bool IconExtractionPipeline::ShouldRouteToSlowRemotePool(const IconExtractionRequest& req) {
+    if (req.is_uwp_aumid ||
+        req.path_or_aumid.starts_with(L"shell:") ||
+        req.path_or_aumid.starts_with(L"::{")) {
+        return false;
+    }
+    return AnalyzePathRemoteCharacteristics(req.path_or_aumid).is_remote;
+}
+
+void IconExtractionPipeline::StartSlowIoWorkersIfNeeded() {
+    if (!slow_io_threads_.empty() || slow_io_stop_) {
+        return;
+    }
+    slow_io_threads_.reserve(kMaxSlowIoWorkers);
+    for (size_t i = 0; i < kMaxSlowIoWorkers; ++i) {
+        slow_io_threads_.emplace_back(&IconExtractionPipeline::SlowIoWorkerLoop, this);
+    }
+}
+
+void IconExtractionPipeline::StopSlowIoWorkers() noexcept {
+    std::vector<std::thread> threads_to_join;
+    {
+        std::lock_guard lock(slow_io_mutex_);
+        slow_io_stop_ = true;
+        slow_io_queue_.clear();
+        threads_to_join = std::move(slow_io_threads_);
+    }
+    slow_io_cv_.notify_all();
+    for (auto& t : threads_to_join) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+    {
+        std::lock_guard lock(slow_io_mutex_);
+        slow_io_stop_ = false;
+    }
+}
+
+void IconExtractionPipeline::SubmitSlowRemoteIconTask(
+    std::function<void()> task,
+    std::function<void()> on_dropped) {
+    std::function<void()> evicted_expired;
+    {
+        std::lock_guard lock(slow_io_mutex_);
+        if (slow_io_stop_ || !initialized_.load(std::memory_order_acquire)) {
+            evicted_expired = std::move(on_dropped);
+        } else {
+            StartSlowIoWorkersIfNeeded();
+            if (slow_io_queue_.size() >= kMaxSlowIoQueueDepth) {
+                evicted_expired = std::move(slow_io_queue_.front().on_expired);
+                slow_io_queue_.pop_front();
+            }
+            SlowIoQueuedItem item{};
+            item.enqueue_tick_ms = ::GetTickCount64();
+            item.work = std::move(task);
+            item.on_expired = std::move(on_dropped);
+            slow_io_queue_.push_back(std::move(item));
+        }
+    }
+    slow_io_cv_.notify_one();
+    if (evicted_expired) {
+        evicted_expired();
+    }
+}
+
+void IconExtractionPipeline::SlowIoWorkerLoop() {
+    for (;;) {
+        SlowIoQueuedItem item{};
+        {
+            std::unique_lock lock(slow_io_mutex_);
+            slow_io_cv_.wait(lock, [this]() {
+                return slow_io_stop_ || !slow_io_queue_.empty();
+            });
+            if (slow_io_stop_ && slow_io_queue_.empty()) {
+                return;
+            }
+            item = std::move(slow_io_queue_.front());
+            slow_io_queue_.pop_front();
+        }
+
+        const uint64_t waited_ms = ::GetTickCount64() - item.enqueue_tick_ms;
+        if (waited_ms > kSlowIoQueueTimeoutMs) {
+            if (item.on_expired) {
+                item.on_expired();
+            }
+        } else if (item.work) {
+            item.work();
+        }
+    }
+}
+
+RemotePathAnalysis IconExtractionPipeline::AnalyzePathRemoteCharacteristics(
+    std::wstring_view raw_path) {
+    RemotePathAnalysis out{};
+    if (raw_path.empty()) {
+        return out;
+    }
+
+    const std::wstring expanded = ProcessLauncher::ExpandEnvStrings(raw_path);
+    std::wstring_view trimmed = TrimWideView(expanded);
+    if (trimmed.empty()) {
+        return out;
+    }
+
+    // 1. Network URI schemes (http, https, ftp, dav, davs)
+    for (std::wstring_view scheme :
+         {std::wstring_view{L"http://"},
+          std::wstring_view{L"https://"},
+          std::wstring_view{L"ftp://"},
+          std::wstring_view{L"dav://"},
+          std::wstring_view{L"davs://"}}) {
+        if (StartsWithIgnoreCaseW(trimmed, scheme)) {
+            out.is_remote = true;
+            std::wstring_view rest = trimmed.substr(scheme.size());
+            const size_t slash = rest.find_first_of(L"/\\?#");
+            out.normalized_host = CleanNormalizedHostToken(rest.substr(0, slash));
+            out.is_ip_literal = IsIpLiteralHost(out.normalized_host);
+            return out;
+        }
+    }
+
+    // 2. file: URI scheme ("file://server/share/..." or "file:///Z:/...")
+    if (StartsWithIgnoreCaseW(trimmed, L"file:")) {
+        std::wstring_view rest = trimmed.substr(5);
+        size_t slashes = 0;
+        while (slashes < rest.size() && (rest[slashes] == L'/' || rest[slashes] == L'\\')) {
+            ++slashes;
+        }
+        std::wstring_view body = rest.substr(slashes);
+        // Check local drive form "file:///C:/..." or "file://localhost/C:/..."
+        if (StartsWithIgnoreCaseW(body, L"localhost/") || StartsWithIgnoreCaseW(body, L"localhost\\")) {
+            body.remove_prefix(10);
+        }
+        if (body.size() >= 2 && std::iswalpha(body[0]) != 0 && (body[1] == L':' || body[1] == L'|')) {
+            std::wstring local_candidate(body);
+            local_candidate[1] = L':';
+            for (wchar_t& ch : local_candidate) {
+                if (ch == L'/') ch = L'\\';
+            }
+            return AnalyzePathRemoteCharacteristics(local_candidate);
+        }
+        out.is_remote = true;
+        const size_t sep = body.find_first_of(L"/\\");
+        out.normalized_host = CleanNormalizedHostToken(body.substr(0, sep));
+        out.is_ip_literal = IsIpLiteralHost(out.normalized_host);
+        return out;
+    }
+
+    // Normalize forward slashes to backslashes for unified UNC & WebDAV inspection
+    std::wstring norm(trimmed);
+    for (wchar_t& ch : norm) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+    }
+    const std::wstring norm_lower = ToLowerWide(norm);
+
+    // 3. WebDAV markers (@SSL or \DavWWWRoot)
+    const bool has_webdav_marker =
+        (norm_lower.find(L"@ssl") != std::wstring::npos) ||
+        (norm_lower.find(L"\\davwwwroot") != std::wstring::npos);
+
+    // 4. Extended-length UNC ("\\?\UNC\Server\Share" or "\\.\UNC\Server\Share")
+    if (StartsWithIgnoreCaseW(norm, L"\\\\?\\UNC\\") ||
+        StartsWithIgnoreCaseW(norm, L"\\\\.\\UNC\\")) {
+        out.is_remote = true;
+        const std::wstring_view rest = std::wstring_view(norm).substr(8);
+        const size_t sep = rest.find(L'\\');
+        out.normalized_host = CleanNormalizedHostToken(rest.substr(0, sep));
+        out.is_ip_literal = IsIpLiteralHost(out.normalized_host);
+        return out;
+    }
+
+    // 5. Unwrap "\\?\X:\..." so mapped network drives with extended-length prefix are still caught
+    std::wstring_view effective_view(norm);
+    if (StartsWithIgnoreCaseW(effective_view, L"\\\\?\\") ||
+        StartsWithIgnoreCaseW(effective_view, L"\\\\.\\")) {
+        const std::wstring_view after_prefix = effective_view.substr(4);
+        if (after_prefix.size() >= 2 && std::iswalpha(after_prefix[0]) != 0 && after_prefix[1] == L':') {
+            effective_view = after_prefix;
+        } else {
+            // Local volume/device path such as "\\?\Volume{GUID}\"
+            out.is_remote = has_webdav_marker;
+            return out;
+        }
+    }
+
+    // 6. Standard UNC ("\\Server\Share" or originally "//Server/Share")
+    if (effective_view.starts_with(L"\\\\")) {
+        out.is_remote = true;
+        std::wstring_view rest = effective_view.substr(2);
+        while (!rest.empty() && rest.front() == L'\\') {
+            rest.remove_prefix(1);
+        }
+        const size_t sep = rest.find(L'\\');
+        out.normalized_host = CleanNormalizedHostToken(rest.substr(0, sep));
+        out.is_ip_literal = IsIpLiteralHost(out.normalized_host);
+        return out;
+    }
+
+    if (has_webdav_marker) {
+        out.is_remote = true;
+        return out;
+    }
+
+    // 7. Mapped network drive letter ("Z:\..." where GetDriveTypeW == DRIVE_REMOTE)
+    if (effective_view.size() >= 2 && std::iswalpha(effective_view[0]) != 0 && effective_view[1] == L':') {
+        const wchar_t drv = static_cast<wchar_t>(std::towupper(effective_view[0]));
+        const wchar_t root_path[4] = {drv, L':', L'\\', L'\0'};
+        if (::GetDriveTypeW(root_path) == DRIVE_REMOTE) {
+            out.is_remote = true;
+            out.normalized_host = QueryMappedDriveRemoteHostLocal(drv);
+            out.is_ip_literal = IsIpLiteralHost(out.normalized_host);
+            return out;
+        }
+    }
+
+    return out;
+}
+
+bool IconExtractionPipeline::IsCloudPlaceholderAttributes(uint32_t file_attributes) noexcept {
+    if (file_attributes == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    constexpr uint32_t kCloudMask =
+        FILE_ATTRIBUTE_OFFLINE |
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS |
+        FILE_ATTRIBUTE_RECALL_ON_OPEN;
+    return (file_attributes & kCloudMask) != 0;
+}
+
+bool IconExtractionPipeline::ParseUrlFileBounded(
+    const std::wstring& url_file_path,
+    ParsedUrlShortcut& out_parsed) {
+    out_parsed = {};
+    std::vector<uint8_t> raw_bytes;
+    if (!ReadLocalFileBounded(url_file_path, kMaxUrlFileBytes, raw_bytes, true)) {
+        return false;
+    }
+
+    const std::wstring content = DecodeTextBytesAuto(raw_bytes);
+    if (content.empty()) {
+        return false;
+    }
+
+    bool in_internet_shortcut = false;
+    size_t i = 0;
+    const size_t n = content.size();
+
+    while (i < n) {
+        const size_t line_start = i;
+        size_t line_end = i;
+        while (line_end < n && content[line_end] != L'\r' && content[line_end] != L'\n') {
+            ++line_end;
+        }
+        i = line_end;
+        while (i < n && (content[i] == L'\r' || content[i] == L'\n')) {
+            ++i;
+        }
+
+        // Guard against malicious ultra-long lines (> 4096 chars)
+        const size_t line_len = line_end - line_start;
+        if (line_len == 0 || line_len > kMaxUrlLineChars) {
+            continue;
+        }
+
+        std::wstring_view line = TrimWideView(std::wstring_view(content).substr(line_start, line_len));
+        if (line.empty() || line.front() == L';' || line.front() == L'#') {
+            continue;
+        }
+
+        if (line.front() == L'[' && line.back() == L']') {
+            const std::wstring_view sec = TrimWideView(line.substr(1, line.size() - 2));
+            in_internet_shortcut = EqualsIgnoreCaseW(sec, L"InternetShortcut");
+            continue;
+        }
+
+        if (!in_internet_shortcut) {
+            continue;
+        }
+
+        const size_t eq_pos = line.find(L'=');
+        if (eq_pos == std::wstring_view::npos || eq_pos == 0) {
+            continue;
+        }
+
+        const std::wstring_view key = TrimWideView(line.substr(0, eq_pos));
+        const std::wstring_view val = TrimWideView(line.substr(eq_pos + 1));
+
+        if (EqualsIgnoreCaseW(key, L"URL")) {
+            out_parsed.url = std::wstring(val);
+        } else if (EqualsIgnoreCaseW(key, L"IconFile")) {
+            out_parsed.icon_file = std::wstring(TrimWideView(ProcessLauncher::ExpandEnvStrings(val)));
+            out_parsed.icon_is_remote = AnalyzePathRemoteCharacteristics(out_parsed.icon_file).is_remote;
+        } else if (EqualsIgnoreCaseW(key, L"IconIndex")) {
+            wchar_t* end_ptr = nullptr;
+            const std::wstring val_str(val);
+            const long parsed_idx = std::wcstol(val_str.c_str(), &end_ptr, 10);
+            if (end_ptr != val_str.c_str()) {
+                out_parsed.icon_index = static_cast<int>((std::clamp)(parsed_idx, -65535L, 65535L));
+            }
+        }
+    }
+
+    return !out_parsed.url.empty() || !out_parsed.icon_file.empty();
+}
+
+bool IconExtractionPipeline::ParseLnkBinaryInMemory(
+    const std::wstring& lnk_file_path,
+    ParsedBinaryLnk& out_parsed) {
+    out_parsed = {};
+    std::vector<uint8_t> buf;
+    if (!ReadLocalFileBounded(lnk_file_path, kMaxLnkFileBytes, buf, true)) {
+        return false;
+    }
+
+    // [MS-SHLLINK] 2.1 ShellLinkHeader (76 bytes = 0x4C)
+    if (buf.size() < 0x4Cu || ReadLeU32(buf.data()) != 0x0000004Cu) {
+        return false;
+    }
+
+    // Verify LinkCLSID == {00021401-0000-0000-C000-000000000046}
+    static constexpr uint8_t kExpectedClsid[16] = {
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46};
+    if (std::memcmp(buf.data() + 4, kExpectedClsid, 16) != 0) {
+        return false;
+    }
+
+    const uint32_t link_flags = ReadLeU32(buf.data() + 0x14);
+    out_parsed.link_flags = link_flags;
+    out_parsed.file_attributes = ReadLeU32(buf.data() + 0x18);
+    out_parsed.icon_index = static_cast<int>(static_cast<int32_t>(ReadLeU32(buf.data() + 0x38)));
+    out_parsed.show_cmd = static_cast<int>(ReadLeU32(buf.data() + 0x3C));
+    out_parsed.run_as_admin = (link_flags & 0x00002000u) != 0; // RunAsUser (SLDF_RUNAS_USER)
+
+    constexpr uint32_t kHasLinkTargetIDList = 0x00000001u;
+    constexpr uint32_t kHasLinkInfo         = 0x00000002u;
+    constexpr uint32_t kHasName             = 0x00000004u;
+    constexpr uint32_t kHasRelativePath     = 0x00000008u;
+    constexpr uint32_t kHasWorkingDir       = 0x00000010u;
+    constexpr uint32_t kHasArguments        = 0x00000020u;
+    constexpr uint32_t kHasIconLocation     = 0x00000040u;
+    constexpr uint32_t kIsUnicode           = 0x00000080u;
+
+    size_t pos = 0x4Cu;
+    size_t idlist_data_pos = 0;
+    size_t idlist_data_size = 0;
+    std::wstring idlist_target;
+    std::wstring virtual_clsid_fallback;
+
+    // 1. LinkTargetIDList
+    if ((link_flags & kHasLinkTargetIDList) != 0) {
+        if (pos + 2 > buf.size()) {
+            return false;
+        }
+        const uint16_t idlist_size = ReadLeU16(buf.data() + pos);
+        pos += 2;
+        if (pos + idlist_size > buf.size()) {
+            return false;
+        }
+        idlist_data_pos = pos;
+        idlist_data_size = idlist_size;
+        // Check if first SHITEMID is a root virtual folder CLSID (cb >= 0x14, SortIndex/Type == 0x1F)
+        if (idlist_size >= 0x14u) {
+            const uint16_t item_cb = ReadLeU16(buf.data() + pos);
+            if (item_cb >= 0x14u && item_cb <= idlist_size && (buf[pos + 2] & 0x70) == 0x10) {
+                GUID root_guid{};
+                std::memcpy(&root_guid, buf.data() + pos + 4, sizeof(GUID));
+                wchar_t guid_str[64]{};
+                if (::StringFromGUID2(root_guid, guid_str, static_cast<int>(std::size(guid_str))) > 0) {
+                    const std::wstring candidate = std::wstring(L"::") + guid_str;
+                    constexpr std::wstring_view kClsidFileExplorer =
+                        L"::{52205FD8-5DFB-447D-801A-D0B52F2E83E1}";
+                    constexpr std::wstring_view kClsidExplorerHome =
+                        L"::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}";
+                    constexpr std::wstring_view kClsidQuickAccess =
+                        L"::{679F85CB-0220-4080-B29B-5540CC05AAB6}";
+                    if (EqualsIgnoreCaseW(candidate, kClsidThisPc) ||
+                        EqualsIgnoreCaseW(candidate, kClsidFileExplorer) ||
+                        EqualsIgnoreCaseW(candidate, kClsidExplorerHome) ||
+                        EqualsIgnoreCaseW(candidate, kClsidQuickAccess) ||
+                        EqualsIgnoreCaseW(candidate, kClsidRecycleBin) ||
+                        EqualsIgnoreCaseW(candidate, kClsidUserFiles) ||
+                        EqualsIgnoreCaseW(candidate, kClsidNetwork) ||
+                        IsControlPanelVirtualPath(candidate)) {
+                        // Only treat as pure root virtual node if next item is terminal 0x0000
+                        if (pos + item_cb + 2 <= pos + idlist_size &&
+                            ReadLeU16(buf.data() + pos + item_cb) == 0) {
+                            virtual_clsid_fallback = candidate;
+                        }
+                    }
+                }
+            }
+        }
+        if (virtual_clsid_fallback.empty()) {
+            idlist_target = TryExtractPathFromLinkTargetIdList(buf.data() + pos, idlist_size);
+        }
+        pos += idlist_size;
+    }
+
+    // 2. LinkInfo ([MS-SHLLINK] 2.3)
+    std::wstring link_info_target;
+    if ((link_flags & kHasLinkInfo) != 0) {
+        if (pos + 0x1Cu > buf.size()) {
+            return false;
+        }
+        const uint32_t li_size = ReadLeU32(buf.data() + pos);
+        const uint32_t li_hdr_size = ReadLeU32(buf.data() + pos + 4);
+        const uint32_t li_flags = ReadLeU32(buf.data() + pos + 8);
+        if (li_size < 0x1Cu || pos + li_size > buf.size()) {
+            return false;
+        }
+
+        const uint8_t* li_base = buf.data() + pos;
+        std::wstring base_path;
+        std::wstring common_suffix;
+
+        // CommonPathSuffix
+        if (li_hdr_size >= 0x24u && 0x24u <= li_size) {
+            const uint32_t suf_uni_off = ReadLeU32(li_base + 0x20);
+            if (suf_uni_off > 0 && suf_uni_off < li_size) {
+                common_suffix = ReadBoundedUtf16Z(li_base + suf_uni_off, li_size - suf_uni_off);
+            }
+        }
+        if (common_suffix.empty()) {
+            const uint32_t suf_ansi_off = ReadLeU32(li_base + 0x18);
+            if (suf_ansi_off > 0 && suf_ansi_off < li_size) {
+                common_suffix = ReadBoundedAnsiZ(li_base + suf_ansi_off, li_size - suf_ansi_off);
+            }
+        }
+
+        // VolumeIDAndLocalBasePath (0x01)
+        if ((li_flags & 0x01u) != 0) {
+            if (li_hdr_size >= 0x24u && 0x24u <= li_size) {
+                const uint32_t loc_uni_off = ReadLeU32(li_base + 0x1C);
+                if (loc_uni_off > 0 && loc_uni_off < li_size) {
+                    base_path = ReadBoundedUtf16Z(li_base + loc_uni_off, li_size - loc_uni_off);
+                }
+            }
+            if (base_path.empty()) {
+                const uint32_t loc_ansi_off = ReadLeU32(li_base + 0x10);
+                if (loc_ansi_off > 0 && loc_ansi_off < li_size) {
+                    base_path = ReadBoundedAnsiZ(li_base + loc_ansi_off, li_size - loc_ansi_off);
+                }
+            }
+        }
+        // CommonNetworkRelativeLinkAndPathSuffix (0x02)
+        else if ((li_flags & 0x02u) != 0) {
+            const uint32_t cnrl_off = ReadLeU32(li_base + 0x14);
+            if (cnrl_off > 0 && cnrl_off + 0x14u <= li_size) {
+                const uint8_t* cnrl = li_base + cnrl_off;
+                const uint32_t cnrl_max = li_size - cnrl_off;
+                const uint32_t cnrl_size = ReadLeU32(cnrl);
+                if (cnrl_size >= 0x14u && cnrl_size <= cnrl_max) {
+                    const uint32_t net_ansi_off = ReadLeU32(cnrl + 0x08);
+                    if (net_ansi_off > 0x14u && 0x18u <= cnrl_size) {
+                        const uint32_t net_uni_off = ReadLeU32(cnrl + 0x14);
+                        if (net_uni_off > 0 && net_uni_off < cnrl_size) {
+                            base_path = ReadBoundedUtf16Z(cnrl + net_uni_off, cnrl_size - net_uni_off);
+                        }
+                    }
+                    if (base_path.empty() && net_ansi_off > 0 && net_ansi_off < cnrl_size) {
+                        base_path = ReadBoundedAnsiZ(cnrl + net_ansi_off, cnrl_size - net_ansi_off);
+                    }
+                }
+            }
+        }
+
+        if (!base_path.empty()) {
+            link_info_target = std::move(base_path);
+            if (!common_suffix.empty()) {
+                if (link_info_target.back() != L'\\' && common_suffix.front() != L'\\') {
+                    link_info_target.push_back(L'\\');
+                }
+                link_info_target += common_suffix;
+            }
+        }
+        pos += li_size;
+    }
+
+    // 3. StringData ([MS-SHLLINK] 2.4)
+    const bool is_unicode = (link_flags & kIsUnicode) != 0;
+    auto read_string_data = [&](std::wstring& out_str) -> bool {
+        out_str.clear();
+        if (pos + 2 > buf.size()) {
+            return false;
+        }
+        const uint16_t count_chars = ReadLeU16(buf.data() + pos);
+        pos += 2;
+        if (count_chars == 0) {
+            return true;
+        }
+        if (is_unicode) {
+            const size_t byte_len = static_cast<size_t>(count_chars) * sizeof(wchar_t);
+            if (pos + byte_len > buf.size()) {
+                return false;
+            }
+            out_str.reserve(count_chars);
+            for (uint16_t k = 0; k < count_chars; ++k) {
+                const auto ch = static_cast<wchar_t>(ReadLeU16(buf.data() + pos + static_cast<size_t>(k) * 2));
+                if (ch == L'\0') {
+                    break;
+                }
+                out_str.push_back(ch);
+            }
+            pos += byte_len;
+        } else {
+            if (pos + count_chars > buf.size()) {
+                return false;
+            }
+            out_str = ReadBoundedAnsiZ(buf.data() + pos, count_chars);
+            pos += count_chars;
+        }
+        return true;
+    };
+
+    std::wstring name_str;
+    std::wstring relative_path;
+    std::wstring working_dir;
+    std::wstring arguments;
+    std::wstring icon_location;
+
+    if ((link_flags & kHasName) != 0 && !read_string_data(name_str)) return false;
+    if ((link_flags & kHasRelativePath) != 0 && !read_string_data(relative_path)) return false;
+    if ((link_flags & kHasWorkingDir) != 0 && !read_string_data(working_dir)) return false;
+    if ((link_flags & kHasArguments) != 0 && !read_string_data(arguments)) return false;
+    if ((link_flags & kHasIconLocation) != 0 && !read_string_data(icon_location)) return false;
+
+    // 4. ExtraData Blocks ([MS-SHLLINK] 2.5)
+    std::wstring exp_target;
+    std::wstring exp_icon;
+    std::wstring known_folder_path;
+
+    static constexpr GUID kFmtIdAppUserModel = {
+        0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}};
+    static constexpr GUID kFmtIdStringNamedProps = {
+        0xD5CDD505, 0x2E9C, 0x101B, {0x93, 0x97, 0x08, 0x00, 0x2B, 0x2C, 0xF9, 0xAE}};
+
+    while (pos + 4 <= buf.size()) {
+        const uint32_t block_size = ReadLeU32(buf.data() + pos);
+        if (block_size < 8u || pos + block_size > buf.size()) {
+            break;
+        }
+        const uint32_t block_sig = ReadLeU32(buf.data() + pos + 4);
+        const uint8_t* block = buf.data() + pos;
+
+        if (block_sig == 0xA0000001u && block_size >= 0x00000314u) {
+            // EnvironmentVariableDataBlock
+            exp_target = ReadBoundedUtf16Z(block + 268, 520);
+            if (exp_target.empty()) {
+                exp_target = ReadBoundedAnsiZ(block + 8, 260);
+            }
+        } else if (block_sig == 0xA0000007u && block_size >= 0x00000314u) {
+            // IconEnvironmentDataBlock
+            exp_icon = ReadBoundedUtf16Z(block + 268, 520);
+            if (exp_icon.empty()) {
+                exp_icon = ReadBoundedAnsiZ(block + 8, 260);
+            }
+        } else if (block_sig == 0xA0000009u && block_size >= 12u) {
+            // PropertyStoreDataBlock ([MS-PROPSTORE]) -> extract PKEY_AppUserModel_ID (pid 5)
+            size_t ps_off = 8;
+            while (ps_off + 24u <= block_size) {
+                const uint32_t storage_size = ReadLeU32(block + ps_off);
+                if (storage_size < 24u || ps_off + storage_size > block_size) {
+                    break;
+                }
+                const uint32_t version = ReadLeU32(block + ps_off + 4);
+                if (version == 0x53505331u) {
+                    GUID fmt_id{};
+                    std::memcpy(&fmt_id, block + ps_off + 8, sizeof(GUID));
+                    if (::IsEqualGUID(fmt_id, kFmtIdAppUserModel) &&
+                        !::IsEqualGUID(fmt_id, kFmtIdStringNamedProps)) {
+                        size_t val_off = ps_off + 24u;
+                        const size_t storage_end = ps_off + storage_size;
+                        while (val_off + 4u <= storage_end) {
+                            const uint32_t val_size = ReadLeU32(block + val_off);
+                            if (val_size < 13u || val_off + val_size > storage_end) {
+                                break;
+                            }
+                            const uint32_t prop_id = ReadLeU32(block + val_off + 4);
+                            const uint16_t vt = ReadLeU16(block + val_off + 9);
+                            if (prop_id == 5u && vt == VT_LPWSTR && val_size >= 17u) {
+                                const uint32_t cch = ReadLeU32(block + val_off + 13);
+                                const size_t max_b = val_size - 17u;
+                                const size_t str_b = (std::min)(
+                                    max_b, static_cast<size_t>(cch) * sizeof(wchar_t));
+                                out_parsed.aumid = ReadBoundedUtf16Z(block + val_off + 17, str_b);
+                            }
+                            val_off += val_size;
+                        }
+                    }
+                }
+                ps_off += storage_size;
+            }
+        } else if (block_sig == 0xA000000Bu && block_size >= 28u) {
+            // KnownFolderDataBlock: resolve locally with KF_FLAG_DONT_VERIFY (zero disk/network I/O)
+            const uint32_t kf_offset = ReadLeU32(block + 24);
+            KNOWNFOLDERID kfid{};
+            std::memcpy(&kfid, block + 8, sizeof(KNOWNFOLDERID));
+            PWSTR kf_ptr = nullptr;
+            if (SUCCEEDED(::SHGetKnownFolderPath(kfid, KF_FLAG_DONT_VERIFY, nullptr, &kf_ptr)) &&
+                kf_ptr != nullptr) {
+                std::wstring kf_resolved(kf_ptr);
+                ::CoTaskMemFree(kf_ptr);
+                if (kf_offset == 0) {
+                    known_folder_path = std::move(kf_resolved);
+                } else if (idlist_target.empty() &&
+                           idlist_data_size > 0 &&
+                           kf_offset < idlist_data_size) {
+                    if (kf_offset + 2u <= idlist_data_size &&
+                        ReadLeU16(buf.data() + idlist_data_pos + kf_offset) == 0) {
+                        known_folder_path = std::move(kf_resolved);
+                    } else if (AppendFileEntryItemsFromOffset(
+                                   buf.data() + idlist_data_pos,
+                                   idlist_data_size,
+                                   kf_offset,
+                                   kf_resolved)) {
+                        idlist_target = std::move(kf_resolved);
+                    }
+                }
+            }
+        }
+
+        pos += block_size;
+    }
+
+    // Resolve final target_path (prefer EnvironmentVariableDataBlock -> LinkInfo -> RelativePath -> LinkTargetIDList -> KnownFolder/Virtual)
+    std::wstring raw_target = !exp_target.empty() ? exp_target : link_info_target;
+    if (raw_target.empty() && !relative_path.empty()) {
+        std::error_code ec;
+        const std::filesystem::path lnk_parent =
+            std::filesystem::path(FileSystemUtils::StripExtendedLengthPrefix(lnk_file_path)).parent_path();
+        if (!lnk_parent.empty()) {
+            raw_target = (lnk_parent / relative_path).lexically_normal().wstring();
+        } else {
+            raw_target = relative_path;
+        }
+        (void)ec;
+    }
+    if (raw_target.empty() && !idlist_target.empty()) {
+        raw_target = idlist_target;
+    }
+    if (raw_target.empty()) {
+        raw_target = !known_folder_path.empty() ? known_folder_path : virtual_clsid_fallback;
+    }
+
+    const std::wstring raw_icon = !exp_icon.empty() ? exp_icon : icon_location;
+
+    out_parsed.target_path = std::wstring(TrimWideView(ProcessLauncher::ExpandEnvStrings(raw_target)));
+    out_parsed.working_dir = std::wstring(TrimWideView(ProcessLauncher::ExpandEnvStrings(working_dir)));
+    out_parsed.arguments = std::move(arguments);
+    out_parsed.icon_location = std::wstring(TrimWideView(ProcessLauncher::ExpandEnvStrings(raw_icon)));
+
+    out_parsed.target_is_remote = AnalyzePathRemoteCharacteristics(out_parsed.target_path).is_remote;
+    out_parsed.icon_is_remote = AnalyzePathRemoteCharacteristics(out_parsed.icon_location).is_remote;
+    return true;
+}
+
+uint32_t IconExtractionPipeline::QueryZoneIdentifierId(const std::wstring& file_path) noexcept {
+    if (file_path.empty() || AnalyzePathRemoteCharacteristics(file_path).is_remote) {
+        return 0;
+    }
+
+    const std::wstring ext_base = FileSystemUtils::ToExtendedLengthPath(file_path);
+    const DWORD attrs = ::GetFileAttributesW(ext_base.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || IsCloudPlaceholderAttributes(attrs)) {
+        return 0;
+    }
+
+    const std::wstring ads_path = ext_base + L":Zone.Identifier";
+    HANDLE h_ads = ::CreateFileW(
+        ads_path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h_ads == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+
+    std::array<uint8_t, kMaxZoneIdBytes> buf{};
+    DWORD read_bytes = 0;
+    const BOOL ok = ::ReadFile(h_ads, buf.data(), static_cast<DWORD>(buf.size()), &read_bytes, nullptr);
+    ::CloseHandle(h_ads);
+    if (!ok || read_bytes == 0) {
+        return 0;
+    }
+
+    const std::wstring text = DecodeTextBytesAuto(std::span<const uint8_t>(buf.data(), read_bytes));
+    size_t i = 0;
+    while (i < text.size()) {
+        size_t end = i;
+        while (end < text.size() && text[end] != L'\r' && text[end] != L'\n') {
+            ++end;
+        }
+        const std::wstring_view line = TrimWideView(std::wstring_view(text).substr(i, end - i));
+        if (StartsWithIgnoreCaseW(line, L"ZoneId")) {
+            const size_t eq = line.find(L'=');
+            if (eq != std::wstring_view::npos) {
+                const std::wstring val_str(TrimWideView(line.substr(eq + 1)));
+                wchar_t* end_ptr = nullptr;
+                const unsigned long zid = std::wcstoul(val_str.c_str(), &end_ptr, 10);
+                if (end_ptr != val_str.c_str()) {
+                    return static_cast<uint32_t>(zid);
+                }
+            }
+        }
+        i = end + 1;
+    }
+    return 0;
+}
+
+bool IconExtractionPipeline::ConfirmOpenInternetRemoteShortcut(
+    const std::wstring& lnk_file_path,
+    const ParsedBinaryLnk& parsed,
+    HWND owner_hwnd) {
+    // Only applies to shortcuts stored on local drives
+    if (AnalyzePathRemoteCharacteristics(lnk_file_path).is_remote) {
+        return true;
+    }
+
+    const RemotePathAnalysis target_rem = AnalyzePathRemoteCharacteristics(parsed.target_path);
+    const RemotePathAnalysis icon_rem = AnalyzePathRemoteCharacteristics(parsed.icon_location);
+    const RemotePathAnalysis args_rem = AnalyzePathRemoteCharacteristics(parsed.arguments);
+    if (!target_rem.is_remote && !icon_rem.is_remote && !args_rem.is_remote) {
+        return true;
+    }
+
+    // URLZONE_INTERNET == 3, URLZONE_UNTRUSTED == 4
+    const uint32_t zone_id = QueryZoneIdentifierId(lnk_file_path);
+    if (zone_id < 3u) {
+        return true;
+    }
+
+    const bool has_ip = target_rem.is_ip_literal || icon_rem.is_ip_literal || args_rem.is_ip_literal;
+    const std::wstring& shown_remote = !parsed.target_path.empty()
+                                           ? parsed.target_path
+                                           : (!parsed.arguments.empty() ? parsed.arguments : parsed.icon_location);
+
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    std::wstring prompt;
+    if (is_en) {
+        prompt = L"Security Warning: This shortcut was downloaded from the Internet and attempts to connect to a remote network share";
+        if (has_ip) {
+            prompt += L" (direct IP address — high NTLM credential theft / malware risk)";
+        }
+        prompt += L":\n\n";
+        prompt += shown_remote;
+        prompt += L"\n\nOpening it may expose your Windows NTLM credentials or execute remote code. Open anyway?";
+    } else {
+        prompt = ZhUi(L"高危安全拦截：该快捷方式来自互联网下载，且试图连接远程网络共享路径");
+        if (has_ip) {
+            prompt += ZhUi(L"（直接指向纯 IP 地址，存在极高的 NTLM 凭据窃取或木马风险）");
+        }
+        prompt += L"：\n\n";
+        prompt += shown_remote;
+        prompt += ZhUi(L"\n\n继续打开可能导致本机登录哈希外泄或执行远程程序，确定仍要打开吗？");
+    }
+
+    const wchar_t* caption = is_en ? L"LiteShell Security Guard" : ZhUiC(L"LiteShell 安全防护");
+    const int ans = ::MessageBoxW(
+        owner_hwnd,
+        prompt.c_str(),
+        caption,
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND);
+    return ans == IDYES;
+}
+
+[[nodiscard]] bool IsDirectEmbeddedIconExtension(std::wstring_view ext_view) noexcept {
+    return EqualsIgnoreCaseW(ext_view, L".exe") ||
+           EqualsIgnoreCaseW(ext_view, L".ico") ||
+           EqualsIgnoreCaseW(ext_view, L".scr") ||
+           EqualsIgnoreCaseW(ext_view, L".cpl");
+}
+
+// Extracts the primary embedded icon directly from PE/ICO binaries via PrivateExtractIconsW.
+// Avoids Windows Shell's 256px/jumbo framed-card padding when an executable only ships 32-48px icons.
+[[nodiscard]] std::optional<core::CpuBitmapData> TryExtractDirectEmbeddedIconPixels(
+    const std::wstring& clean_path,
+    uint32_t size_px) {
+    if (size_px <= 48 || clean_path.empty()) {
+        return std::nullopt;
+    }
+    const std::wstring_view ext_view = ExtractPathExtensionView(clean_path);
+    if (!IsDirectEmbeddedIconExtension(ext_view)) {
+        return std::nullopt;
+    }
+    HICON hicon = nullptr;
+    UINT icon_id = 0;
+    const UINT extracted = ::PrivateExtractIconsW(
+        clean_path.c_str(),
+        0,
+        static_cast<int>(size_px),
+        static_cast<int>(size_px),
+        &hicon,
+        &icon_id,
+        1,
+        LR_DEFAULTCOLOR);
+    if (extracted == 0 || extracted == static_cast<UINT>(-1) || hicon == nullptr) {
+        return std::nullopt;
+    }
+    auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, size_px);
+    ::DestroyIcon(hicon);
+    if (conv.IsOk() && conv.Value().IsValid()) {
+        return std::move(conv.Value());
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::wstring DecodeIniBytesToWide(const std::vector<uint8_t>& raw) {
+    if (raw.empty()) {
+        return {};
+    }
+    if (raw.size() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+        const size_t wchar_count = (raw.size() - 2) / 2;
+        std::wstring out(wchar_count, L'\0');
+        if (wchar_count > 0) {
+            std::memcpy(out.data(), raw.data() + 2, wchar_count * 2);
+        }
+        return out;
+    }
+    if (raw.size() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF) {
+        const size_t wchar_count = (raw.size() - 2) / 2;
+        std::wstring out(wchar_count, L'\0');
+        for (size_t i = 0; i < wchar_count; ++i) {
+            out[i] = static_cast<wchar_t>(
+                (static_cast<uint16_t>(raw[2 + i * 2]) << 8) |
+                static_cast<uint16_t>(raw[2 + i * 2 + 1]));
+        }
+        return out;
+    }
+
+    size_t offset = 0;
+    bool utf8_bom = false;
+    if (raw.size() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+        offset = 3;
+        utf8_bom = true;
+    }
+    const char* src = reinterpret_cast<const char*>(raw.data() + offset);
+    const int src_len = static_cast<int>(raw.size() - offset);
+    if (src_len <= 0) {
+        return {};
+    }
+
+    const UINT first_cp = CP_UTF8;
+    const DWORD first_flags = utf8_bom ? 0u : MB_ERR_INVALID_CHARS;
+    int needed = ::MultiByteToWideChar(first_cp, first_flags, src, src_len, nullptr, 0);
+    UINT use_cp = first_cp;
+    DWORD use_flags = first_flags;
+    if (needed <= 0) {
+        use_cp = CP_ACP;
+        use_flags = 0;
+        needed = ::MultiByteToWideChar(use_cp, use_flags, src, src_len, nullptr, 0);
+    }
+    if (needed <= 0) {
+        return {};
+    }
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    ::MultiByteToWideChar(use_cp, use_flags, src, src_len, out.data(), needed);
+    return out;
+}
+
+[[nodiscard]] std::wstring_view TrimWideSv(std::wstring_view sv) noexcept {
+    while (!sv.empty() && (sv.front() == L' ' || sv.front() == L'\t' || sv.front() == L'\r' || sv.front() == L'\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == L' ' || sv.back() == L'\t' || sv.back() == L'\r' || sv.back() == L'\n')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+[[nodiscard]] bool ParseDesktopIniIconLocation(
+    const std::wstring& folder_path,
+    std::wstring& out_icon_file,
+    int& out_icon_index) {
+    out_icon_file.clear();
+    out_icon_index = 0;
+    if (folder_path.empty()) {
+        return false;
+    }
+
+    std::wstring ini_path = folder_path;
+    if (ini_path.back() != L'\\' && ini_path.back() != L'/') {
+        ini_path.push_back(L'\\');
+    }
+    ini_path.append(L"desktop.ini");
+
+    const std::wstring ext_ini = FileSystemUtils::ToExtendedLengthPath(ini_path);
+    const DWORD ini_attrs = ::GetFileAttributesW(ext_ini.c_str());
+    if (ini_attrs == INVALID_FILE_ATTRIBUTES ||
+        (ini_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        IconExtractionPipeline::IsCloudPlaceholderAttributes(ini_attrs)) {
+        return false;
+    }
+
+    HANDLE hFile = ::CreateFileW(
+        ext_ini.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    LARGE_INTEGER file_size{};
+    if (::GetFileSizeEx(hFile, &file_size) == FALSE ||
+        file_size.QuadPart <= 0 ||
+        static_cast<uint64_t>(file_size.QuadPart) > kMaxDesktopIniBytes) {
+        ::CloseHandle(hFile);
+        return false;
+    }
+
+    std::vector<uint8_t> raw(static_cast<size_t>(file_size.QuadPart));
+    DWORD bytes_read = 0;
+    const BOOL ok = ::ReadFile(hFile, raw.data(), static_cast<DWORD>(raw.size()), &bytes_read, nullptr);
+    ::CloseHandle(hFile);
+    if (ok == FALSE || bytes_read == 0) {
+        return false;
+    }
+    raw.resize(bytes_read);
+
+    const std::wstring content = DecodeIniBytesToWide(raw);
+    if (content.empty()) {
+        return false;
+    }
+
+    bool in_shell_class_info = false;
+    std::wstring icon_resource;
+    std::wstring icon_file;
+    std::wstring icon_index_str;
+
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t end = content.find(L'\n', pos);
+        if (end == std::wstring::npos) {
+            end = content.size();
+        }
+        std::wstring_view line = TrimWideSv(std::wstring_view(content).substr(pos, end - pos));
+        pos = (end < content.size()) ? (end + 1) : content.size();
+
+        if (line.empty() || line.front() == L';' || line.front() == L'#') {
+            continue;
+        }
+        if (line.front() == L'[' && line.back() == L']') {
+            const std::wstring_view sec = TrimWideSv(line.substr(1, line.size() - 2));
+            in_shell_class_info = EqualsIgnoreCaseW(sec, L".ShellClassInfo");
+            continue;
+        }
+        if (!in_shell_class_info) {
+            continue;
+        }
+        const size_t eq = line.find(L'=');
+        if (eq == std::wstring_view::npos) {
+            continue;
+        }
+        const std::wstring_view key = TrimWideSv(line.substr(0, eq));
+        const std::wstring_view val = TrimWideSv(line.substr(eq + 1));
+        if (EqualsIgnoreCaseW(key, L"IconResource")) {
+            icon_resource.assign(val);
+        } else if (EqualsIgnoreCaseW(key, L"IconFile")) {
+            icon_file.assign(val);
+        } else if (EqualsIgnoreCaseW(key, L"IconIndex")) {
+            icon_index_str.assign(val);
+        }
+    }
+
+    std::wstring raw_path;
+    int parsed_index = 0;
+    if (!icon_resource.empty()) {
+        std::wstring buf = icon_resource;
+        buf.push_back(L'\0');
+        parsed_index = ::PathParseIconLocationW(buf.data());
+        raw_path = std::wstring(TrimWideSv(buf.c_str()));
+    } else if (!icon_file.empty()) {
+        raw_path = icon_file;
+        if (raw_path.size() >= 2 && raw_path.front() == L'"' && raw_path.back() == L'"') {
+            raw_path = raw_path.substr(1, raw_path.size() - 2);
+        }
+        if (!icon_index_str.empty()) {
+            try {
+                parsed_index = std::stoi(icon_index_str);
+            } catch (...) {
+                parsed_index = 0;
+            }
+        }
+    } else {
+        return false;
+    }
+
+    if (raw_path.empty()) {
+        return false;
+    }
+
+    std::wstring expanded = raw_path;
+    if (expanded.find(L'%') != std::wstring::npos) {
+        const DWORD req_chars = ::ExpandEnvironmentStringsW(expanded.c_str(), nullptr, 0);
+        if (req_chars > 1 && req_chars <= 32768) {
+            std::wstring tmp(req_chars, L'\0');
+            const DWORD written = ::ExpandEnvironmentStringsW(expanded.c_str(), tmp.data(), req_chars);
+            if (written > 1 && written <= req_chars) {
+                tmp.resize(written - 1);
+                expanded = std::move(tmp);
+            }
+        }
+    }
+
+    // Resolve relative icon paths against the folder containing desktop.ini
+    const bool is_abs_drive = (expanded.size() >= 2 && expanded[1] == L':');
+    const bool is_unc = expanded.starts_with(L"\\\\");
+    if (!is_abs_drive && !is_unc) {
+        std::error_code ec;
+        const std::filesystem::path resolved = std::filesystem::path(folder_path) / expanded;
+        if (std::filesystem::exists(resolved, ec) && !ec) {
+            expanded = resolved.wstring();
+        }
+    }
+
+    if (IconExtractionPipeline::AnalyzePathRemoteCharacteristics(expanded).is_remote) {
+        return false;
+    }
+
+    out_icon_file = std::move(expanded);
+    out_icon_index = parsed_index;
+    return true;
+}
+
+[[nodiscard]] std::optional<core::CpuBitmapData> TryExtractCustomFolderDesktopIniIconPixels(
+    const std::wstring& folder_path,
+    uint32_t size_px) {
+    std::wstring icon_file;
+    int icon_index = 0;
+    if (!ParseDesktopIniIconLocation(folder_path, icon_file, icon_index) || icon_file.empty()) {
+        return std::nullopt;
+    }
+
+    const std::wstring ext_icon = FileSystemUtils::ToExtendedLengthPath(icon_file);
+    const DWORD icon_attrs = ::GetFileAttributesW(ext_icon.c_str());
+    if (icon_attrs == INVALID_FILE_ATTRIBUTES ||
+        IconExtractionPipeline::IsCloudPlaceholderAttributes(icon_attrs)) {
+        return std::nullopt;
+    }
+
+    if (icon_index != -1) {
+        HICON hicon = nullptr;
+        UINT icon_id = 0;
+        const UINT extracted = ::PrivateExtractIconsW(
+            icon_file.c_str(),
+            icon_index,
+            static_cast<int>(size_px),
+            static_cast<int>(size_px),
+            &hicon,
+            &icon_id,
+            1,
+            LR_DEFAULTCOLOR);
+        if (extracted > 0 && extracted != static_cast<UINT>(-1) && hicon != nullptr) {
+            auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, size_px);
+            ::DestroyIcon(hicon);
+            if (conv.IsOk() && conv.Value().IsValid()) {
+                return std::move(conv.Value());
+            }
+        }
+    }
+
+    if (icon_index == 0 &&
+        (EndsWithIgnoreCaseW(icon_file, L".ico") ||
+         EndsWithIgnoreCaseW(icon_file, L".png") ||
+         EndsWithIgnoreCaseW(icon_file, L".bmp"))) {
+        auto wic_res = core::TextureResourcePool::DecodeWicFileToCpuPixels(icon_file, size_px, size_px);
+        if (wic_res.IsOk() && wic_res.Value().IsValid()) {
+            return std::move(wic_res.Value());
+        }
+    }
+
+    HICON hicon = nullptr;
+    if (SUCCEEDED(::SHDefExtractIconW(
+            icon_file.c_str(),
+            icon_index,
+            0,
+            &hicon,
+            nullptr,
+            size_px)) &&
+        hicon != nullptr) {
+        auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, size_px);
+        ::DestroyIcon(hicon);
+        if (conv.IsOk() && conv.Value().IsValid()) {
+            return std::move(conv.Value());
+        }
+    }
+
+    return std::nullopt;
+}
+
+[[nodiscard]] bool HasFolderPreviewVisibleContent(const std::wstring& folder_path) noexcept {
+    if (folder_path.empty()) {
+        return false;
+    }
+    std::wstring pattern = FileSystemUtils::ToExtendedLengthPath(folder_path);
+    if (!pattern.empty() && pattern.back() != L'\\' && pattern.back() != L'/') {
+        pattern.push_back(L'\\');
+    }
+    pattern.push_back(L'*');
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = ::FindFirstFileExW(
+        pattern.c_str(),
+        FindExInfoBasic,
+        &fd,
+        FindExSearchNameMatch,
+        nullptr,
+        FIND_FIRST_EX_LARGE_FETCH);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    bool has_visible = false;
+    do {
+        const std::wstring_view name(fd.cFileName);
+        if (name == L"." || name == L"..") {
+            continue;
+        }
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0) {
+            continue;
+        }
+        if (EqualsIgnoreCaseW(name, L"desktop.ini") ||
+            EqualsIgnoreCaseW(name, L"thumbs.db")) {
+            continue;
+        }
+        has_visible = true;
+        break;
+    } while (::FindNextFileW(hFind, &fd) != FALSE);
+
+    ::FindClose(hFind);
+    return has_visible;
+}
+
+[[nodiscard]] std::optional<core::CpuBitmapData> TryExtractFreshFolderThumbnailViaThumbnailCache(
+    const std::wstring& folder_path,
+    uint32_t size_px) {
+    if (folder_path.empty()) {
+        return std::nullopt;
+    }
+    Microsoft::WRL::ComPtr<IShellItem> shell_item;
+    if (FAILED(::SHCreateItemFromParsingName(
+            folder_path.c_str(), nullptr, IID_PPV_ARGS(&shell_item))) ||
+        !shell_item) {
+        return std::nullopt;
+    }
+
+    Microsoft::WRL::ComPtr<IThumbnailCache> thumb_cache;
+    if (FAILED(::CoCreateInstance(
+            CLSID_LocalThumbnailCache,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&thumb_cache))) ||
+        !thumb_cache) {
+        return std::nullopt;
+    }
+
+    Microsoft::WRL::ComPtr<ISharedBitmap> shared_bmp;
+    WTS_CACHEFLAGS cache_flags = WTS_DEFAULT;
+    const HRESULT hr = thumb_cache->GetThumbnail(
+        shell_item.Get(),
+        size_px,
+        WTS_FORCEEXTRACTION | WTS_SCALETOREQUESTEDSIZE,
+        &shared_bmp,
+        &cache_flags,
+        nullptr);
+    if (FAILED(hr) || !shared_bmp) {
+        return std::nullopt;
+    }
+
+    HBITMAP hbmp = nullptr;
+    if (FAILED(shared_bmp->GetSharedBitmap(&hbmp)) || hbmp == nullptr) {
+        return std::nullopt;
+    }
+
+    auto conv = IconExtractionPipeline::ConvertHBitmapToCpuPixels(hbmp, size_px, false);
+    if (conv.IsOk() && conv.Value().IsValid()) {
+        return std::move(conv.Value());
+    }
+    return std::nullopt;
+}
+
+Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
+    const IconExtractionRequest& req) {
+    ScopedComInit com_init;
+    const uint32_t size_px = (std::clamp)(req.target_size_px, 16u, 256u);
+
+    // 1. Virtual Nodes (This PC, Recycle Bin Empty/Full, User's Files, Network)
+    if (req.item_kind == ShellItemKind::VirtualRecycleBin ||
+        req.path_or_aumid == kVirtualPathRecycleBin ||
+        req.path_or_aumid == kClsidRecycleBin) {
+        const SHSTOCKICONID stock_id =
+            req.is_recycle_bin_empty ? SIID_RECYCLER : SIID_RECYCLERFULL;
+        auto stock_res = ExtractStockIconPixels(stock_id, size_px);
+        if (stock_res.IsOk()) {
+            return stock_res;
+        }
+    } else if (req.item_kind == ShellItemKind::VirtualThisPc ||
+               req.path_or_aumid == kVirtualPathThisPc ||
+               req.path_or_aumid == kClsidThisPc) {
+        if (auto res = ExtractViaShellItemImageFactory(kClsidThisPc, size_px, false, false); res.IsOk()) {
+            return res;
+        }
+        if (auto res = ExtractStockIconPixels(SIID_DESKTOPPC, size_px); res.IsOk()) {
+            return res;
+        }
+    } else if (req.item_kind == ShellItemKind::VirtualNetwork ||
+               req.path_or_aumid == kVirtualPathNetwork ||
+               req.path_or_aumid == kClsidNetwork) {
+        if (auto res = ExtractViaShellItemImageFactory(kClsidNetwork, size_px, false, false); res.IsOk()) {
+            return res;
+        }
+        if (auto res = ExtractStockIconPixels(SIID_MYNETWORK, size_px); res.IsOk()) {
+            return res;
+        }
+    } else if (req.item_kind == ShellItemKind::VirtualUserFolder ||
+               req.path_or_aumid == kVirtualPathUserFiles ||
+               req.path_or_aumid == kClsidUserFiles) {
+        if (auto res = ExtractViaShellItemImageFactory(kClsidUserFiles, size_px, false, false); res.IsOk()) {
+            return res;
+        }
+        if (auto res = ExtractStockIconPixels(SIID_FOLDERFRONT, size_px); res.IsOk()) {
+            return res;
+        }
+    } else if (req.item_kind == ShellItemKind::VirtualControlPanel ||
+               IsControlPanelVirtualPath(req.path_or_aumid) ||
+               IsControlPanelExecutablePath(req.path_or_aumid)) {
+        if (auto res = ExtractViaShellItemImageFactory(kClsidControlPanel, size_px, false, false); res.IsOk()) {
+            return res;
+        }
+        if (auto res = ExtractViaShellItemImageFactory(kVirtualPathControlPanel, size_px, false, false);
+            res.IsOk()) {
+            return res;
+        }
+        wchar_t sys_dir[MAX_PATH]{};
+        const UINT sys_len = ::GetSystemDirectoryW(sys_dir, MAX_PATH);
+        const std::wstring ctrl_exe =
+            (sys_len > 0 && sys_len < MAX_PATH)
+                ? (std::wstring(sys_dir, sys_len) + L"\\control.exe")
+                : L"C:\\Windows\\System32\\control.exe";
+        HICON hicon = nullptr;
+        if (SUCCEEDED(::SHDefExtractIconW(ctrl_exe.c_str(), 0, 0, &hicon, nullptr, size_px)) &&
+            hicon != nullptr) {
+            auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, size_px);
+            ::DestroyIcon(hicon);
+            if (conv.IsOk()) {
+                return conv;
+            }
+        }
+    }
+
+    IconOverlayFlags effective_overlays = req.overlay_flags;
+
+    // Helper: detect URI scheme strings (e.g., "https://...", "ms-settings:...", "steam://..."),
+    // excluding "shell:" namespace paths, drive paths ("C:\..."), and UNC paths.
+    const auto is_non_shell_uri_scheme = [](std::wstring_view s) noexcept -> bool {
+        if (s.empty() || s.starts_with(L"\\\\") || s.starts_with(L"//") ||
+            StartsWithIgnoreCaseW(s, L"shell:")) {
+            return false;
+        }
+        if (s.size() >= 2 && std::iswalpha(s[0]) != 0 && s[1] == L':') {
+            return false;
+        }
+        const size_t colon = s.find(L':');
+        if (colon == std::wstring_view::npos || colon < 2 || !std::iswalpha(s[0])) {
+            return false;
+        }
+        for (size_t i = 1; i < colon; ++i) {
+            const wchar_t c = s[i];
+            if (!std::iswalnum(c) && c != L'+' && c != L'-' && c != L'.') {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // 2. UWP App / AppsFolder item by AUMID ("shell:AppsFolder\<AUMID>")
+    if (req.is_uwp_aumid ||
+        StartsWithIgnoreCaseW(req.path_or_aumid, L"shell:AppsFolder\\") ||
+        (!is_non_shell_uri_scheme(req.path_or_aumid) &&
+         req.path_or_aumid.find(L'!') != std::wstring::npos &&
+         req.path_or_aumid.find(L":\\") == std::wstring::npos &&
+         !req.path_or_aumid.starts_with(L"\\\\"))) {
+        std::wstring aumid_parsing = req.path_or_aumid;
+        if (!StartsWithIgnoreCaseW(aumid_parsing, L"shell:AppsFolder\\")) {
+            aumid_parsing = L"shell:AppsFolder\\" + aumid_parsing;
+        }
+        auto res = ExtractViaShellItemImageFactory(aumid_parsing, size_px, false, false);
+        if (!res.IsOk()) {
+            res = ExtractViaShellItemImageFactory(aumid_parsing, size_px, true, false);
+        }
+        if (res.IsOk()) {
+            CompositeOverlaysInPlace(res.Value(), effective_overlays);
+            return res;
+        }
+    }
+
+    // 2.5. Raw URI scheme (e.g., "https://...", "ms-settings:...", "steam://...")
+    if (is_non_shell_uri_scheme(req.path_or_aumid)) {
+        if (StartsWithIgnoreCaseW(req.path_or_aumid, L"ms-settings:")) {
+            auto settings_res = ExtractViaShellItemImageFactory(
+                L"shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+                size_px,
+                false,
+                false);
+            if (settings_res.IsOk()) {
+                CompositeOverlaysInPlace(settings_res.Value(), effective_overlays);
+                return settings_res;
+            }
+        }
+        auto url_fallback = ExtractCachedTypeIconByAttributes(L"shortcut.url", FILE_ATTRIBUTE_NORMAL, size_px);
+        if (url_fallback.IsOk()) {
+            CompositeOverlaysInPlace(url_fallback.Value(), effective_overlays);
+            return url_fallback;
+        }
+        auto stock_url = ExtractStockIconPixels(SIID_WORLD, size_px);
+        if (stock_url.IsOk()) {
+            CompositeOverlaysInPlace(stock_url.Value(), effective_overlays);
+        }
+        return stock_url;
+    }
+
+    // 3. .url Internet / Steam Game Shortcut: bounded 64KB in-memory parse; NEVER hand off to url.dll!
+    //    Any remote IconFile is 100% blocked and falls back directly to cached local .url icon.
+    if (req.item_kind == ShellItemKind::ShortcutUrl ||
+        EndsWithIgnoreCaseW(req.path_or_aumid, L".url")) {
+        ParsedUrlShortcut parsed_url{};
+        if (ParseUrlFileBounded(req.path_or_aumid, parsed_url) &&
+            !parsed_url.icon_file.empty() &&
+            !parsed_url.icon_is_remote) {
+            const std::wstring icon_ext = FileSystemUtils::ToExtendedLengthPath(parsed_url.icon_file);
+            const DWORD icon_attrs = ::GetFileAttributesW(icon_ext.c_str());
+            if (icon_attrs != INVALID_FILE_ATTRIBUTES && !IsCloudPlaceholderAttributes(icon_attrs)) {
+                if (EndsWithIgnoreCaseW(parsed_url.icon_file, L".ico") ||
+                    EndsWithIgnoreCaseW(parsed_url.icon_file, L".png") ||
+                    EndsWithIgnoreCaseW(parsed_url.icon_file, L".bmp")) {
+                    auto wic_res = core::TextureResourcePool::DecodeWicFileToCpuPixels(
+                        parsed_url.icon_file, size_px, size_px);
+                    if (wic_res.IsOk()) {
+                        CompositeOverlaysInPlace(wic_res.Value(), effective_overlays);
+                        return wic_res;
+                    }
+                }
+                HICON hicon_large = nullptr;
+                if (SUCCEEDED(::SHDefExtractIconW(
+                        parsed_url.icon_file.c_str(),
+                        parsed_url.icon_index,
+                        0,
+                        &hicon_large,
+                        nullptr,
+                        size_px)) &&
+                    hicon_large != nullptr) {
+                    auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon_large, size_px);
+                    ::DestroyIcon(hicon_large);
+                    if (conv.IsOk()) {
+                        CompositeOverlaysInPlace(conv.Value(), effective_overlays);
+                        return conv;
+                    }
+                }
+            }
+        }
+
+        // Safe zero-network fallback for .url (never calls SHCreateItemFromParsingName on the .url file)
+        auto url_fallback = ExtractCachedTypeIconByAttributes(L"shortcut.url", FILE_ATTRIBUTE_NORMAL, size_px);
+        if (url_fallback.IsOk()) {
+            CompositeOverlaysInPlace(url_fallback.Value(), effective_overlays);
+            return url_fallback;
+        }
+        auto stock_url = ExtractStockIconPixels(SIID_WORLD, size_px);
+        if (stock_url.IsOk()) {
+            CompositeOverlaysInPlace(stock_url.Value(), effective_overlays);
+        }
+        return stock_url;
+    }
+
+    // 4. .lnk Binary Shortcut: pure in-memory [MS-SHLLINK] parse (never calls IShellLink::Resolve or IExtractIcon)
+    if (req.item_kind == ShellItemKind::ShortcutLnk ||
+        EndsWithIgnoreCaseW(req.path_or_aumid, L".lnk")) {
+        ParsedBinaryLnk parsed_lnk{};
+        if (ParseLnkBinaryInMemory(req.path_or_aumid, parsed_lnk)) {
+            if (parsed_lnk.run_as_admin && !req.suppress_auto_overlays) {
+                effective_overlays = effective_overlays | IconOverlayFlags::UacShield;
+            }
+
+            const RemotePathAnalysis lnk_loc_rem = AnalyzePathRemoteCharacteristics(req.path_or_aumid);
+            const RemotePathAnalysis icon_rem = AnalyzePathRemoteCharacteristics(parsed_lnk.icon_location);
+            const RemotePathAnalysis target_rem = AnalyzePathRemoteCharacteristics(parsed_lnk.target_path);
+
+            auto return_cached_lnk_fallback = [&]() -> Result<core::CpuBitmapData> {
+                const bool target_is_dir = (parsed_lnk.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                const uint32_t fallback_attrs = target_is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+                std::wstring dummy_name = L"item.exe";
+                if (!parsed_lnk.target_path.empty()) {
+                    const std::wstring fname = std::filesystem::path(parsed_lnk.target_path).filename().wstring();
+                    if (!fname.empty()) {
+                        dummy_name = fname;
+                    }
+                }
+                auto cached_res = ExtractCachedTypeIconByAttributes(dummy_name, fallback_attrs, size_px);
+                if (cached_res.IsOk()) {
+                    CompositeOverlaysInPlace(cached_res.Value(), effective_overlays);
+                    return cached_res;
+                }
+                auto stock_res = ExtractStockIconPixels(target_is_dir ? SIID_FOLDER : SIID_APPLICATION, size_px);
+                if (stock_res.IsOk()) {
+                    CompositeOverlaysInPlace(stock_res.Value(), effective_overlays);
+                }
+                return stock_res;
+            };
+
+            // Enforce local vs same-host vs cross-host remote UNC policy:
+            if (!lnk_loc_rem.is_remote) {
+                // Local .lnk referencing any remote icon or remote target -> 100% skip network extraction!
+                if (icon_rem.is_remote || target_rem.is_remote) {
+                    return return_cached_lnk_fallback();
+                }
+            } else {
+                // Remote share .lnk (e.g. \\ServerA\Share\app.lnk): block any cross-host reference!
+                if ((icon_rem.is_remote &&
+                     (lnk_loc_rem.normalized_host.empty() || icon_rem.normalized_host != lnk_loc_rem.normalized_host)) ||
+                    (target_rem.is_remote &&
+                     (lnk_loc_rem.normalized_host.empty() || target_rem.normalized_host != lnk_loc_rem.normalized_host))) {
+                    return return_cached_lnk_fallback();
+                }
+            }
+
+            // Safe custom icon extraction from parsed_lnk.icon_location
+            if (!parsed_lnk.icon_location.empty()) {
+                bool icon_cloud_skip = false;
+                if (!icon_rem.is_remote) {
+                    const DWORD ia = ::GetFileAttributesW(
+                        FileSystemUtils::ToExtendedLengthPath(parsed_lnk.icon_location).c_str());
+                    icon_cloud_skip = (ia == INVALID_FILE_ATTRIBUTES) || IsCloudPlaceholderAttributes(ia);
+                }
+                if (!icon_cloud_skip) {
+                    if (!icon_rem.is_remote &&
+                        (EndsWithIgnoreCaseW(parsed_lnk.icon_location, L".ico") ||
+                         EndsWithIgnoreCaseW(parsed_lnk.icon_location, L".png"))) {
+                        auto wic_res = core::TextureResourcePool::DecodeWicFileToCpuPixels(
+                            parsed_lnk.icon_location, size_px, size_px);
+                        if (wic_res.IsOk()) {
+                            CompositeOverlaysInPlace(wic_res.Value(), effective_overlays);
+                            return wic_res;
+                        }
+                    }
+                    HICON hicon = nullptr;
+                    if (SUCCEEDED(::SHDefExtractIconW(
+                            parsed_lnk.icon_location.c_str(),
+                            parsed_lnk.icon_index,
+                            0,
+                            &hicon,
+                            nullptr,
+                            size_px)) &&
+                        hicon != nullptr) {
+                        auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, size_px);
+                        ::DestroyIcon(hicon);
+                        if (conv.IsOk()) {
+                            CompositeOverlaysInPlace(conv.Value(), effective_overlays);
+                            return conv;
+                        }
+                    }
+                }
+            }
+
+            // Safe UWP AUMID stored inside .lnk PropertyStore
+            if (!parsed_lnk.aumid.empty()) {
+                std::wstring aumid_parsing = parsed_lnk.aumid;
+                if (!StartsWithIgnoreCaseW(aumid_parsing, L"shell:AppsFolder\\")) {
+                    aumid_parsing = L"shell:AppsFolder\\" + aumid_parsing;
+                }
+                auto uwp_res = ExtractViaShellItemImageFactory(aumid_parsing, size_px, false, false);
+                if (!uwp_res.IsOk()) {
+                    uwp_res = ExtractViaShellItemImageFactory(aumid_parsing, size_px, true, false);
+                }
+                if (uwp_res.IsOk()) {
+                    CompositeOverlaysInPlace(uwp_res.Value(), effective_overlays);
+                    return uwp_res;
+                }
+            }
+
+            // Safe target extraction (never invokes IShellLink::Resolve on the .lnk itself)
+            if (!parsed_lnk.target_path.empty()) {
+                bool target_cloud = false;
+                if (!target_rem.is_remote && !parsed_lnk.target_path.starts_with(L"::{")) {
+                    const DWORD ta = ::GetFileAttributesW(
+                        FileSystemUtils::ToExtendedLengthPath(parsed_lnk.target_path).c_str());
+                    if (ta == INVALID_FILE_ATTRIBUTES) {
+                        return return_cached_lnk_fallback();
+                    }
+                    target_cloud = IsCloudPlaceholderAttributes(ta);
+                }
+                const std::wstring clean_lnk_target =
+                    FileSystemUtils::StripExtendedLengthPrefix(parsed_lnk.target_path);
+                if (!target_rem.is_remote && !target_cloud) {
+                    if (auto direct_bmp = TryExtractDirectEmbeddedIconPixels(clean_lnk_target, size_px);
+                        direct_bmp.has_value()) {
+                        CompositeOverlaysInPlace(*direct_bmp, effective_overlays);
+                        return Result<core::CpuBitmapData>::Ok(std::move(*direct_bmp));
+                    }
+                }
+                const bool lnk_allow_thumb =
+                    req.allow_content_thumbnail &&
+                    !target_rem.is_remote &&
+                    !target_cloud &&
+                    IsThumbnailCapableExtension(ExtractPathExtensionView(clean_lnk_target));
+                if (auto tgt_res = ExtractViaShellItemImageFactory(
+                        clean_lnk_target,
+                        size_px,
+                        lnk_allow_thumb,
+                        target_cloud,
+                        lnk_allow_thumb);
+                    tgt_res.IsOk()) {
+                    CompositeOverlaysInPlace(tgt_res.Value(), effective_overlays);
+                    return tgt_res;
+                }
+            }
+
+            return return_cached_lnk_fallback();
+        }
+
+        // Unreadable or cloud-placeholder .lnk -> zero-I/O link icon fallback
+        auto lnk_fallback = ExtractCachedTypeIconByAttributes(L"shortcut.lnk", FILE_ATTRIBUTE_NORMAL, size_px);
+        if (lnk_fallback.IsOk()) {
+            CompositeOverlaysInPlace(lnk_fallback.Value(), effective_overlays);
+            return lnk_fallback;
+        }
+    }
+
+    // 5. Primary high-DPI extraction via IShellItemImageFactory with Cloud Placeholder SIIGBF_INCACHEONLY Guard
+    const std::wstring clean_path = FileSystemUtils::StripExtendedLengthPrefix(req.path_or_aumid);
+    const bool is_remote_file = AnalyzePathRemoteCharacteristics(clean_path).is_remote;
+
+    uint32_t effective_attrs = req.file_attributes;
+    const bool is_local_physical_path =
+        !is_remote_file &&
+        !clean_path.starts_with(L"shell:") &&
+        !clean_path.starts_with(L"::{");
+    if (is_local_physical_path &&
+        (effective_attrs == INVALID_FILE_ATTRIBUTES || req.item_kind == ShellItemKind::Directory)) {
+        const DWORD live_attrs =
+            ::GetFileAttributesW(FileSystemUtils::ToExtendedLengthPath(clean_path).c_str());
+        if (live_attrs != INVALID_FILE_ATTRIBUTES) {
+            effective_attrs = live_attrs;
+        }
+    }
+
+    const bool is_cloud_placeholder = IsCloudPlaceholderAttributes(effective_attrs);
+    const bool is_physical_dir =
+        is_local_physical_path &&
+        !is_cloud_placeholder &&
+        !IsDriveOrShareRootPath(clean_path) &&
+        (req.item_kind == ShellItemKind::Directory ||
+         (effective_attrs != INVALID_FILE_ATTRIBUTES && (effective_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0));
+
+    // Direct desktop.ini custom folder icon extraction (bypasses stale SIIGBF_ICONONLY Shell cache in Details View)
+    if (is_physical_dir &&
+        effective_attrs != INVALID_FILE_ATTRIBUTES &&
+        (effective_attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM)) != 0) {
+        if (auto custom_dir_bmp = TryExtractCustomFolderDesktopIniIconPixels(clean_path, size_px);
+            custom_dir_bmp.has_value()) {
+            CompositeOverlaysInPlace(*custom_dir_bmp, effective_overlays);
+            return Result<core::CpuBitmapData>::Ok(std::move(*custom_dir_bmp));
+        }
+    }
+
+    const bool is_regular_file =
+        req.item_kind != ShellItemKind::Directory &&
+        (effective_attrs == INVALID_FILE_ATTRIBUTES || (effective_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) &&
+        !clean_path.starts_with(L"::{") &&
+        !StartsWithIgnoreCaseW(clean_path, L"shell:") &&
+        !IsDriveOrShareRootPath(clean_path);
+    const std::wstring_view ext_view = is_regular_file ? ExtractPathExtensionView(clean_path) : std::wstring_view{};
+    const bool wants_content_thumbnail =
+        is_regular_file &&
+        req.allow_content_thumbnail &&
+        !is_remote_file &&
+        !is_cloud_placeholder &&
+        IsThumbnailCapableExtension(ext_view);
+
+    // Check LiteShell user-bound "Always" override icon for regular non-per-instance files first,
+    // unless content thumbnail extraction (e.g. image/video cover) is requested.
+    if (is_regular_file && !wants_content_thumbnail) {
+        if (!ext_view.empty() &&
+            !EqualsIgnoreCaseW(ext_view, L".lnk") &&
+            !EqualsIgnoreCaseW(ext_view, L".url") &&
+            !IsPerInstanceIconExtension(ext_view)) {
+            if (auto override_bmp = OpenWithManager::TryExtractOverrideTypeIconPixels(ext_view, size_px);
+                override_bmp.has_value() && override_bmp->IsValid()) {
+                CompositeOverlaysInPlace(*override_bmp, effective_overlays);
+                return Result<core::CpuBitmapData>::Ok(std::move(*override_bmp));
+            }
+        }
+    }
+
+    if (!is_remote_file &&
+        !is_cloud_placeholder &&
+        req.item_kind != ShellItemKind::Directory &&
+        effective_attrs != INVALID_FILE_ATTRIBUTES &&
+        (effective_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+        !clean_path.starts_with(L"::{") &&
+        !StartsWithIgnoreCaseW(clean_path, L"shell:")) {
+        if (auto direct_bmp = TryExtractDirectEmbeddedIconPixels(clean_path, size_px);
+            direct_bmp.has_value()) {
+            CompositeOverlaysInPlace(*direct_bmp, effective_overlays);
+            return Result<core::CpuBitmapData>::Ok(std::move(*direct_bmp));
+        }
+    }
+
+    bool factory_allow_thumbnail = req.allow_content_thumbnail && !is_remote_file;
+    if (is_physical_dir && factory_allow_thumbnail) {
+        if (!HasFolderPreviewVisibleContent(clean_path)) {
+            // Empty folder: never request a content thumbnail from Windows thumbcache_*.db
+            factory_allow_thumbnail = false;
+        } else if (req.force_fresh_folder_thumbnail) {
+            if (auto fresh_thumb = TryExtractFreshFolderThumbnailViaThumbnailCache(clean_path, size_px);
+                fresh_thumb.has_value()) {
+                CompositeOverlaysInPlace(*fresh_thumb, effective_overlays);
+                return Result<core::CpuBitmapData>::Ok(std::move(*fresh_thumb));
+            }
+        }
+    }
+
+    if (effective_attrs != INVALID_FILE_ATTRIBUTES ||
+        clean_path.starts_with(L"::{") ||
+        StartsWithIgnoreCaseW(clean_path, L"shell:") ||
+        is_remote_file) {
+        if (auto factory_res = ExtractViaShellItemImageFactory(
+                clean_path,
+                size_px,
+                factory_allow_thumbnail,
+                is_cloud_placeholder,
+                wants_content_thumbnail);
+            factory_res.IsOk()) {
+            CompositeOverlaysInPlace(factory_res.Value(), effective_overlays);
+            return factory_res;
+        }
+    }
+
+    // 6. Fallback to System ImageList (always SHGFI_USEFILEATTRIBUTES for cloud placeholders or missing files)
+    const uint32_t fallback_attrs =
+        (req.item_kind == ShellItemKind::Directory ||
+         (effective_attrs != INVALID_FILE_ATTRIBUTES && (effective_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0))
+            ? FILE_ATTRIBUTE_DIRECTORY
+            : FILE_ATTRIBUTE_NORMAL;
+
+    if (is_cloud_placeholder || effective_attrs == INVALID_FILE_ATTRIBUTES || is_remote_file) {
+        if (auto cached_res = ExtractCachedTypeIconByAttributes(clean_path, fallback_attrs, size_px);
+            cached_res.IsOk()) {
+            CompositeOverlaysInPlace(cached_res.Value(), effective_overlays);
+            return cached_res;
+        }
+    } else {
+        SHFILEINFOW sfi{};
+        if (::SHGetFileInfoW(clean_path.c_str(), fallback_attrs, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX) != 0) {
+            auto conv = ExtractSystemImageListIconPixels(sfi.iIcon, size_px);
+            if (conv.IsOk()) {
+                CompositeOverlaysInPlace(conv.Value(), effective_overlays);
+                return conv;
+            }
+        }
+    }
+
+    // 7. Final fallback to stock document/folder icon
+    const SHSTOCKICONID fallback_stock =
+        (fallback_attrs == FILE_ATTRIBUTE_DIRECTORY) ? SIID_FOLDER : SIID_DOCNOASSOC;
+    auto stock_res = ExtractStockIconPixels(fallback_stock, size_px);
+    if (stock_res.IsOk()) {
+        CompositeOverlaysInPlace(stock_res.Value(), effective_overlays);
+    }
+    return stock_res;
+}
+
+Status IconExtractionPipeline::Bake256PngToCacheFile(
+    std::wstring_view target_or_aumid,
+    bool is_uwp_aumid,
+    const std::filesystem::path& output_png_path) {
+    if (target_or_aumid.empty() || output_png_path.empty()) {
+        return Status::Err(ErrorCode::InvalidArgument, L"Empty target or output PNG path");
+    }
+
+    IconExtractionRequest req{};
+    req.path_or_aumid = std::wstring(target_or_aumid);
+    req.target_size_px = 256;
+    req.is_uwp_aumid = is_uwp_aumid;
+    req.overlay_flags = IconOverlayFlags::None;
+    req.suppress_auto_overlays = true; // Never bake UAC shield or shortcut arrow into cached base PNG!
+
+    if (target_or_aumid == kVirtualPathThisPc || target_or_aumid == kClsidThisPc) {
+        req.item_kind = ShellItemKind::VirtualThisPc;
+    } else if (target_or_aumid == kVirtualPathRecycleBin || target_or_aumid == kClsidRecycleBin) {
+        req.item_kind = ShellItemKind::VirtualRecycleBin;
+    } else if (target_or_aumid == kVirtualPathUserFiles || target_or_aumid == kClsidUserFiles) {
+        req.item_kind = ShellItemKind::VirtualUserFolder;
+    } else if (target_or_aumid == kVirtualPathNetwork || target_or_aumid == kClsidNetwork) {
+        req.item_kind = ShellItemKind::VirtualNetwork;
+    } else if (IsControlPanelVirtualPath(target_or_aumid) ||
+               IsControlPanelExecutablePath(target_or_aumid)) {
+        req.item_kind = ShellItemKind::VirtualControlPanel;
+        req.path_or_aumid = std::wstring(kVirtualPathControlPanel);
+        req.is_uwp_aumid = false;
+    } else if (!is_uwp_aumid && !AnalyzePathRemoteCharacteristics(target_or_aumid).is_remote) {
+        const DWORD attrs = ::GetFileAttributesW(
+            FileSystemUtils::ToExtendedLengthPath(req.path_or_aumid).c_str());
+        req.file_attributes = attrs;
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            req.item_kind = ShellItemKind::Directory;
+        }
+    }
+
+    auto bitmap_res = ExtractIconCpuBitmapSync(req);
+    if (bitmap_res.IsError()) {
+        return Status::Err(bitmap_res.Error());
+    }
+
+    return core::TextureResourcePool::EncodeCpuPixelsToPngFile(bitmap_res.Value(), output_png_path);
+}
+
+bool IconExtractionPipeline::ParseUrlShortcutIconLocation(
+    const std::wstring& url_file_path,
+    std::wstring& out_icon_file,
+    int& out_icon_index) {
+    out_icon_file.clear();
+    out_icon_index = 0;
+
+    ParsedUrlShortcut parsed{};
+    if (!ParseUrlFileBounded(url_file_path, parsed) ||
+        parsed.icon_file.empty() ||
+        parsed.icon_is_remote) {
+        return false;
+    }
+
+    out_icon_file = std::move(parsed.icon_file);
+    out_icon_index = parsed.icon_index;
+    return true;
+}
+
+bool IconExtractionPipeline::QueryLnkRunAsAdminFlag(const std::wstring& lnk_file_path) noexcept {
+    try {
+        ParsedBinaryLnk parsed{};
+        if (!ParseLnkBinaryInMemory(lnk_file_path, parsed)) {
+            return false;
+        }
+        return parsed.run_as_admin;
+    } catch (...) {
+        return false;
+    }
+}
+
+namespace {
+
+[[nodiscard]] uint32_t SnapTopLeftLegacyIconCropDim(
+    uint32_t src_dim,
+    uint32_t min_x,
+    uint32_t min_y,
+    uint32_t max_x,
+    uint32_t max_y,
+    uint32_t reported_orig_dim) noexcept {
+    if (src_dim < 48u || max_x < min_x || max_y < min_y) {
+        return 0u;
+    }
+    const uint32_t max_coord = (std::max)(max_x, max_y);
+    // Prefer IImageList2::GetOriginalSize when valid and verified to enclose all visible pixels
+    // (bottom-left overlays such as SIID_LINK have max_y near src_dim - 1 and are naturally excluded).
+    if (reported_orig_dim >= 16u &&
+        reported_orig_dim < src_dim &&
+        max_coord < reported_orig_dim) {
+        return reported_orig_dim;
+    }
+    bool is_top_left_stamped = false;
+    if (src_dim >= 96u) {
+        is_top_left_stamped = (max_coord < src_dim / 2u);
+    } else if (src_dim == 48u) {
+        is_top_left_stamped = (max_coord < 32u) &&
+                              ((min_x + max_x) < 34u) &&
+                              ((min_y + max_y) < 34u);
+    }
+    if (!is_top_left_stamped) {
+        return 0u;
+    }
+    static constexpr std::array<uint32_t, 6> kStandardIconSlots = {16u, 32u, 48u, 64u, 96u, 128u};
+    for (uint32_t slot : kStandardIconSlots) {
+        if (slot < src_dim && max_coord < slot) {
+            return slot;
+        }
+    }
+    return 0u;
+}
+
+} // namespace
+
+Result<core::CpuBitmapData> IconExtractionPipeline::ExtractSystemImageListIconPixels(
+    int sys_icon_index,
+    uint32_t target_size_px) {
+    std::array<int, 3> tier_chain{};
+    size_t tier_count = 0;
+    if (target_size_px > 48u) {
+        tier_chain = {SHIL_JUMBO, SHIL_EXTRALARGE, SHIL_LARGE};
+        tier_count = 3;
+    } else if (target_size_px > 32u) {
+        tier_chain = {SHIL_EXTRALARGE, SHIL_LARGE, SHIL_LARGE};
+        tier_count = 2;
+    } else {
+        tier_chain = {SHIL_LARGE, SHIL_LARGE, SHIL_LARGE};
+        tier_count = 1;
+    }
+
+    auto fac_res = core::RenderEngine::CreateWorkerWicFactory();
+    if (fac_res.IsError()) {
+        return Result<core::CpuBitmapData>::Err(fac_res.Error());
+    }
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory = fac_res.Value();
+
+    constexpr uint32_t kMaxIconDimensionPx = 1024u;
+    HRESULT last_hr = E_FAIL;
+
+    for (size_t i = 0; i < tier_count; ++i) {
+        const int il_type = tier_chain[i];
+        Microsoft::WRL::ComPtr<IImageList> image_list;
+        last_hr = ::SHGetImageList(il_type, IID_PPV_ARGS(&image_list));
+        if (FAILED(last_hr) || !image_list) {
+            continue;
+        }
+
+        uint32_t reported_orig_dim = 0u;
+        if (il_type == SHIL_JUMBO || il_type == SHIL_EXTRALARGE) {
+            Microsoft::WRL::ComPtr<IImageList2> image_list2;
+            if (SUCCEEDED(image_list.As(&image_list2)) && image_list2) {
+                int orig_cx = 0;
+                int orig_cy = 0;
+                if (SUCCEEDED(image_list2->GetOriginalSize(sys_icon_index, ILGOS_ALWAYS, &orig_cx, &orig_cy)) &&
+                    orig_cx > 0 && orig_cy > 0) {
+                    reported_orig_dim = static_cast<uint32_t>((std::max)(orig_cx, orig_cy));
+                }
+            }
+        }
+
+        HICON hicon = nullptr;
+        last_hr = image_list->GetIcon(sys_icon_index, ILD_TRANSPARENT, &hicon);
+        if (FAILED(last_hr) || hicon == nullptr) {
+            continue;
+        }
+
+        Microsoft::WRL::ComPtr<IWICBitmap> wic_bitmap;
+        last_hr = factory->CreateBitmapFromHICON(hicon, &wic_bitmap);
+        ::DestroyIcon(hicon);
+        if (FAILED(last_hr) || !wic_bitmap) {
+            continue;
+        }
+
+        UINT src_w = 0;
+        UINT src_h = 0;
+        if (FAILED(wic_bitmap->GetSize(&src_w, &src_h)) ||
+            src_w == 0 || src_h == 0 || src_w > 8192u || src_h > 8192u) {
+            continue;
+        }
+
+        uint32_t crop_dim = 0u;
+        bool has_visible_pixels = true;
+        if ((il_type == SHIL_JUMBO || il_type == SHIL_EXTRALARGE) &&
+            src_w == src_h && src_w >= 48u) {
+            WICPixelFormatGUID src_fmt{};
+            if (SUCCEEDED(wic_bitmap->GetPixelFormat(&src_fmt)) &&
+                (src_fmt == GUID_WICPixelFormat32bppBGRA || src_fmt == GUID_WICPixelFormat32bppPBGRA)) {
+                WICRect lock_rc{0, 0, static_cast<INT>(src_w), static_cast<INT>(src_h)};
+                Microsoft::WRL::ComPtr<IWICBitmapLock> lock;
+                if (SUCCEEDED(wic_bitmap->Lock(&lock_rc, WICBitmapLockRead, &lock)) && lock) {
+                    UINT stride = 0;
+                    UINT buf_size = 0;
+                    BYTE* data = nullptr;
+                    if (SUCCEEDED(lock->GetStride(&stride)) &&
+                        SUCCEEDED(lock->GetDataPointer(&buf_size, &data)) &&
+                        data != nullptr && stride >= src_w * 4u) {
+                        uint32_t min_x = src_w;
+                        uint32_t min_y = src_h;
+                        uint32_t max_x = 0u;
+                        uint32_t max_y = 0u;
+                        bool any_alpha = false;
+                        for (UINT y = 0; y < src_h; ++y) {
+                            const BYTE* row = data + static_cast<size_t>(y) * stride;
+                            for (UINT x = 0; x < src_w; ++x) {
+                                if (row[x * 4u + 3u] != 0u) {
+                                    any_alpha = true;
+                                    if (x < min_x) min_x = x;
+                                    if (y < min_y) min_y = y;
+                                    if (x > max_x) max_x = x;
+                                    if (y > max_y) max_y = y;
+                                }
+                            }
+                        }
+                        has_visible_pixels = any_alpha;
+                        if (any_alpha) {
+                            crop_dim = SnapTopLeftLegacyIconCropDim(
+                                src_w, min_x, min_y, max_x, max_y, reported_orig_dim);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!has_visible_pixels && (i + 1u) < tier_count) {
+            continue;
+        }
+
+        Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+        last_hr = factory->CreateFormatConverter(&converter);
+        if (FAILED(last_hr) || !converter) {
+            continue;
+        }
+        last_hr = converter->Initialize(
+            wic_bitmap.Get(),
+            GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            nullptr,
+            0.0,
+            WICBitmapPaletteTypeMedianCut);
+        if (FAILED(last_hr)) {
+            continue;
+        }
+
+        Microsoft::WRL::ComPtr<IWICBitmapSource> source = converter;
+        uint32_t cur_w = src_w;
+        uint32_t cur_h = src_h;
+        if (crop_dim > 0u && crop_dim < src_w) {
+            Microsoft::WRL::ComPtr<IWICBitmapClipper> clipper;
+            WICRect clip_rc{0, 0, static_cast<INT>(crop_dim), static_cast<INT>(crop_dim)};
+            if (SUCCEEDED(factory->CreateBitmapClipper(&clipper)) && clipper &&
+                SUCCEEDED(clipper->Initialize(source.Get(), &clip_rc))) {
+                source = clipper;
+                cur_w = crop_dim;
+                cur_h = crop_dim;
+            }
+        }
+
+        const uint32_t out_w = (std::min)(
+            kMaxIconDimensionPx, (target_size_px > 0u) ? target_size_px : cur_w);
+        const uint32_t out_h = (std::min)(
+            kMaxIconDimensionPx, (target_size_px > 0u) ? target_size_px : cur_h);
+
+        if (cur_w != out_w || cur_h != out_h) {
+            Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+            if (SUCCEEDED(factory->CreateBitmapScaler(&scaler)) && scaler &&
+                SUCCEEDED(scaler->Initialize(
+                    source.Get(), out_w, out_h, WICBitmapInterpolationModeHighQualityCubic))) {
+                source = scaler;
+            } else {
+                continue;
+            }
+        }
+
+        core::CpuBitmapData out{};
+        out.width = out_w;
+        out.height = out_h;
+        out.stride = out_w * 4u;
+        out.pixels_pbgra.resize(static_cast<size_t>(out.stride) * out_h);
+
+        last_hr = source->CopyPixels(
+            nullptr,
+            out.stride,
+            static_cast<UINT>(out.pixels_pbgra.size()),
+            out.pixels_pbgra.data());
+        if (SUCCEEDED(last_hr)) {
+            return Result<core::CpuBitmapData>::Ok(std::move(out));
+        }
+    }
+
+    return Result<core::CpuBitmapData>::Err(
+        ErrorCode::ComError, L"SHGetImageList icon extraction failed", static_cast<int32_t>(last_hr));
+}
+
+Result<core::CpuBitmapData> IconExtractionPipeline::ConvertHBitmapToCpuPixels(
+    HBITMAP hbmp,
+    uint32_t target_size_px,
+    bool unstamp_top_left_legacy_icon) {
+    if (hbmp == nullptr) {
+        return Result<core::CpuBitmapData>::Err(ErrorCode::InvalidArgument, L"Null HBITMAP");
+    }
+
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+    auto fac_res = core::RenderEngine::CreateWorkerWicFactory();
+    if (fac_res.IsError()) {
+        return Result<core::CpuBitmapData>::Err(fac_res.Error());
+    }
+    factory = fac_res.Value();
+
+    Microsoft::WRL::ComPtr<IWICBitmap> wic_bitmap;
+    HRESULT hr = factory->CreateBitmapFromHBITMAP(
+        hbmp, nullptr, WICBitmapUseAlpha, &wic_bitmap);
+    if (FAILED(hr) || !wic_bitmap) {
+        return Result<core::CpuBitmapData>::Err(
+            ErrorCode::ComError, L"CreateBitmapFromHBITMAP failed", static_cast<int32_t>(hr));
+    }
+
+    UINT src_w = 0;
+    UINT src_h = 0;
+    wic_bitmap->GetSize(&src_w, &src_h);
+    if (src_w == 0 || src_h == 0 || src_w > 8192u || src_h > 8192u) {
+        return Result<core::CpuBitmapData>::Err(ErrorCode::ComError, L"Invalid HBITMAP dimensions");
+    }
+
+    // Detect HBITMAP alpha semantics:
+    // - All-zero alpha with non-zero RGB (common in video/JPEG WTSAT_RGB 32bpp BGRX thumbnails):
+    //   re-wrap with WICBitmapIgnoreAlpha so pixels do not vanish to transparent.
+    // - Valid premultiplied alpha (all pixels satisfy R,G,B <= A, standard IShellItemImageFactory PARGB):
+    //   re-wrap with WICBitmapUsePremultipliedAlpha to avoid double-premultiplication darkening.
+    // - Straight alpha (some pixel has R/G/B > A): keep WICBitmapUseAlpha for proper premultiplication.
+    WICPixelFormatGUID src_fmt{};
+    uint32_t alpha_min_x = src_w;
+    uint32_t alpha_min_y = src_h;
+    uint32_t alpha_max_x = 0u;
+    uint32_t alpha_max_y = 0u;
+    bool scanned_alpha_bounds = false;
+    if (SUCCEEDED(wic_bitmap->GetPixelFormat(&src_fmt)) &&
+        src_fmt == GUID_WICPixelFormat32bppBGRA) {
+        bool any_nonzero_alpha = false;
+        bool any_nonzero_rgb = false;
+        bool any_rgb_exceeds_alpha = false;
+
+        WICRect lock_rc{0, 0, static_cast<INT>(src_w), static_cast<INT>(src_h)};
+        Microsoft::WRL::ComPtr<IWICBitmapLock> lock;
+        if (SUCCEEDED(wic_bitmap->Lock(&lock_rc, WICBitmapLockRead, &lock)) && lock) {
+            UINT stride = 0;
+            UINT buf_size = 0;
+            BYTE* data = nullptr;
+            if (SUCCEEDED(lock->GetStride(&stride)) &&
+                SUCCEEDED(lock->GetDataPointer(&buf_size, &data)) &&
+                data != nullptr &&
+                stride >= src_w * 4u) {
+                for (UINT y = 0; y < src_h; ++y) {
+                    const BYTE* row = data + static_cast<size_t>(y) * stride;
+                    for (UINT x = 0; x < src_w; ++x) {
+                        const BYTE b = row[x * 4u + 0u];
+                        const BYTE g = row[x * 4u + 1u];
+                        const BYTE r = row[x * 4u + 2u];
+                        const BYTE a = row[x * 4u + 3u];
+                        if (a != 0u) {
+                            any_nonzero_alpha = true;
+                            if (x < alpha_min_x) alpha_min_x = x;
+                            if (y < alpha_min_y) alpha_min_y = y;
+                            if (x > alpha_max_x) alpha_max_x = x;
+                            if (y > alpha_max_y) alpha_max_y = y;
+                        }
+                        if ((b | g | r) != 0u) {
+                            any_nonzero_rgb = true;
+                        }
+                        if (b > a || g > a || r > a) {
+                            any_rgb_exceeds_alpha = true;
+                        }
+                    }
+                }
+                scanned_alpha_bounds = any_nonzero_alpha;
+            }
+        }
+
+        if (!any_nonzero_alpha && any_nonzero_rgb) {
+            Microsoft::WRL::ComPtr<IWICBitmap> opaque_bmp;
+            if (SUCCEEDED(factory->CreateBitmapFromHBITMAP(
+                    hbmp, nullptr, WICBitmapIgnoreAlpha, &opaque_bmp)) &&
+                opaque_bmp) {
+                wic_bitmap = std::move(opaque_bmp);
+                src_fmt = GUID_WICPixelFormat32bppBGR;
+            }
+        } else if (any_nonzero_alpha && !any_rgb_exceeds_alpha) {
+            Microsoft::WRL::ComPtr<IWICBitmap> pargb_bmp;
+            if (SUCCEEDED(factory->CreateBitmapFromHBITMAP(
+                    hbmp, nullptr, WICBitmapUsePremultipliedAlpha, &pargb_bmp)) &&
+                pargb_bmp) {
+                wic_bitmap = std::move(pargb_bmp);
+                src_fmt = GUID_WICPixelFormat32bppPBGRA;
+            }
+        }
+    }
+
+    // Convert to 32bppPBGRA before scaling so cubic filtering operates on premultiplied channels.
+    Microsoft::WRL::ComPtr<IWICBitmapSource> source = wic_bitmap;
+    if (src_fmt != GUID_WICPixelFormat32bppPBGRA) {
+        Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+        hr = factory->CreateFormatConverter(&converter);
+        if (FAILED(hr) || !converter) {
+            return Result<core::CpuBitmapData>::Err(
+                ErrorCode::ComError, L"CreateFormatConverter failed", static_cast<int32_t>(hr));
+        }
+        hr = converter->Initialize(
+            source.Get(),
+            GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            nullptr,
+            0.0,
+            WICBitmapPaletteTypeCustom);
+        if (FAILED(hr)) {
+            return Result<core::CpuBitmapData>::Err(
+                ErrorCode::ComError, L"WICFormatConverter Initialize failed", static_cast<int32_t>(hr));
+        }
+        source = converter;
+    }
+
+    if (unstamp_top_left_legacy_icon && scanned_alpha_bounds && src_w == src_h) {
+        const uint32_t crop_dim = SnapTopLeftLegacyIconCropDim(
+            src_w, alpha_min_x, alpha_min_y, alpha_max_x, alpha_max_y, 0u);
+        if (crop_dim > 0u && crop_dim < src_w) {
+            Microsoft::WRL::ComPtr<IWICBitmapClipper> clipper;
+            WICRect clip_rc{0, 0, static_cast<INT>(crop_dim), static_cast<INT>(crop_dim)};
+            if (SUCCEEDED(factory->CreateBitmapClipper(&clipper)) && clipper &&
+                SUCCEEDED(clipper->Initialize(source.Get(), &clip_rc))) {
+                source = clipper;
+                src_w = crop_dim;
+                src_h = crop_dim;
+            }
+        }
+    }
+
+    // Preserve original aspect ratio while fitting longer edge to target_size_px (if > 0).
+    uint32_t out_w = src_w;
+    uint32_t out_h = src_h;
+    if (target_size_px > 0u) {
+        const uint32_t max_dim = (std::max)(src_w, src_h);
+        if (max_dim != target_size_px) {
+            const double scale = static_cast<double>(target_size_px) / static_cast<double>(max_dim);
+            out_w = (std::clamp)(
+                static_cast<uint32_t>(std::lround(static_cast<double>(src_w) * scale)),
+                1u,
+                target_size_px);
+            out_h = (std::clamp)(
+                static_cast<uint32_t>(std::lround(static_cast<double>(src_h) * scale)),
+                1u,
+                target_size_px);
+        }
+    }
+
+    if (out_w != src_w || out_h != src_h) {
+        Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+        if (SUCCEEDED(factory->CreateBitmapScaler(&scaler)) && scaler) {
+            if (SUCCEEDED(scaler->Initialize(
+                    source.Get(), out_w, out_h, WICBitmapInterpolationModeHighQualityCubic))) {
+                source = scaler;
+            }
+        }
+    }
+
+    UINT final_w = 0;
+    UINT final_h = 0;
+    hr = source->GetSize(&final_w, &final_h);
+    if (FAILED(hr) || final_w == 0 || final_h == 0) {
+        return Result<core::CpuBitmapData>::Err(
+            ErrorCode::ComError, L"Query final WIC bitmap size failed", static_cast<int32_t>(hr));
+    }
+
+    core::CpuBitmapData out{};
+    out.width = final_w;
+    out.height = final_h;
+    out.stride = final_w * 4u;
+    out.pixels_pbgra.resize(static_cast<size_t>(out.stride) * final_h);
+
+    hr = source->CopyPixels(
+        nullptr,
+        out.stride,
+        static_cast<UINT>(out.pixels_pbgra.size()),
+        out.pixels_pbgra.data());
+    if (FAILED(hr)) {
+        return Result<core::CpuBitmapData>::Err(
+            ErrorCode::ComError, L"CopyPixels failed", static_cast<int32_t>(hr));
+    }
+
+    return Result<core::CpuBitmapData>::Ok(std::move(out));
+}
+
+Result<core::CpuBitmapData> IconExtractionPipeline::ExtractViaShellItemImageFactory(
+    std::wstring_view parsing_name,
+    uint32_t target_size_px,
+    bool allow_thumbnail,
+    bool force_cache_only,
+    bool prefer_thumbnail_only) {
+    if (parsing_name.empty()) {
+        return Result<core::CpuBitmapData>::Err(ErrorCode::InvalidArgument, L"Empty parsing name");
+    }
+
+    // Double-check cloud placeholder attributes on local physical paths to guarantee SIIGBF_INCACHEONLY
+    if (!force_cache_only &&
+        !parsing_name.starts_with(L"shell:") &&
+        !parsing_name.starts_with(L"::{") &&
+        !AnalyzePathRemoteCharacteristics(parsing_name).is_remote) {
+        const DWORD attrs = ::GetFileAttributesW(FileSystemUtils::ToExtendedLengthPath(parsing_name).c_str());
+        if (IsCloudPlaceholderAttributes(attrs)) {
+            force_cache_only = true;
+        }
+    }
+
+    const std::wstring name_str(parsing_name);
+    Microsoft::WRL::ComPtr<IShellItemImageFactory> image_factory;
+    HRESULT hr = ::SHCreateItemFromParsingName(
+        name_str.c_str(), nullptr, IID_PPV_ARGS(&image_factory));
+    if (FAILED(hr) || !image_factory) {
+        return Result<core::CpuBitmapData>::Err(
+            ErrorCode::NotFound, L"SHCreateItemFromParsingName failed", static_cast<int32_t>(hr));
+    }
+
+    const SIZE desired_size{
+        static_cast<LONG>(target_size_px),
+        static_cast<LONG>(target_size_px)};
+    SIIGBF flags = SIIGBF_BIGGERSIZEOK;
+    if (!allow_thumbnail) {
+        flags |= SIIGBF_ICONONLY;
+    } else if (prefer_thumbnail_only) {
+        flags |= SIIGBF_THUMBNAILONLY;
+    }
+    if (force_cache_only) {
+        flags |= SIIGBF_INCACHEONLY;
+    }
+
+    HBITMAP hbmp = nullptr;
+    bool extracted_icon_only = !allow_thumbnail;
+    hr = image_factory->GetImage(desired_size, flags, &hbmp);
+    if ((FAILED(hr) || hbmp == nullptr) && allow_thumbnail) {
+        if (hbmp != nullptr) {
+            ::DeleteObject(hbmp);
+            hbmp = nullptr;
+        }
+        SIIGBF fallback_flags = SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK;
+        if (force_cache_only) {
+            fallback_flags |= SIIGBF_INCACHEONLY;
+        }
+        extracted_icon_only = true;
+        hr = image_factory->GetImage(desired_size, fallback_flags, &hbmp);
+    }
+    if (FAILED(hr) || hbmp == nullptr) {
+        if (hbmp != nullptr) {
+            ::DeleteObject(hbmp);
+        }
+        return Result<core::CpuBitmapData>::Err(
+            ErrorCode::ComError, L"IShellItemImageFactory::GetImage failed", static_cast<int32_t>(hr));
+    }
+
+    auto res = ConvertHBitmapToCpuPixels(hbmp, target_size_px, extracted_icon_only);
+    ::DeleteObject(hbmp);
+    return res;
+}
+
+Result<core::CpuBitmapData> IconExtractionPipeline::ExtractCachedTypeIconByAttributes(
+    std::wstring_view file_name_or_ext,
+    uint32_t file_attributes,
+    uint32_t target_size_px) {
+    std::wstring dummy_name = L"item";
+    if ((file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 && !file_name_or_ext.empty()) {
+        const std::wstring_view ext_view =
+            (file_name_or_ext.front() == L'.')
+                ? file_name_or_ext
+                : ExtractPathExtensionView(file_name_or_ext);
+        if (!ext_view.empty()) {
+            if (!EqualsIgnoreCaseW(ext_view, L".lnk") &&
+                !EqualsIgnoreCaseW(ext_view, L".url") &&
+                !IsPerInstanceIconExtension(ext_view)) {
+                if (auto override_bmp =
+                        OpenWithManager::TryExtractOverrideTypeIconPixels(ext_view, target_size_px);
+                    override_bmp.has_value() && override_bmp->IsValid()) {
+                    return Result<core::CpuBitmapData>::Ok(std::move(*override_bmp));
+                }
+            }
+            dummy_name.append(ext_view);
+        }
+    }
+
+    SHFILEINFOW sfi{};
+    if (::SHGetFileInfoW(
+            dummy_name.c_str(),
+            file_attributes,
+            &sfi,
+            sizeof(sfi),
+            SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) != 0) {
+        auto conv = ExtractSystemImageListIconPixels(sfi.iIcon, target_size_px);
+        if (conv.IsOk()) {
+            return conv;
+        }
+    }
+
+    sfi = {};
+    const UINT icon_size_flag = (target_size_px <= 20) ? SHGFI_SMALLICON : SHGFI_LARGEICON;
+    if (::SHGetFileInfoW(
+            dummy_name.c_str(),
+            file_attributes,
+            &sfi,
+            sizeof(sfi),
+            SHGFI_ICON | icon_size_flag | SHGFI_USEFILEATTRIBUTES) != 0 &&
+        sfi.hIcon != nullptr) {
+        auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(sfi.hIcon, target_size_px);
+        ::DestroyIcon(sfi.hIcon);
+        if (conv.IsOk()) {
+            return conv;
+        }
+    }
+
+    return ExtractStockIconPixels(
+        (file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ? SIID_FOLDER : SIID_DOCNOASSOC,
+        target_size_px);
+}
+
+Result<core::CpuBitmapData> IconExtractionPipeline::ExtractStockIconPixels(
+    SHSTOCKICONID stock_id,
+    uint32_t target_size_px) {
+    SHSTOCKICONINFO sii{};
+    sii.cbSize = sizeof(sii);
+    HRESULT hr = ::SHGetStockIconInfo(stock_id, SHGSI_SYSICONINDEX, &sii);
+    if (SUCCEEDED(hr)) {
+        auto conv = ExtractSystemImageListIconPixels(sii.iSysImageIndex, target_size_px);
+        if (conv.IsOk()) {
+            return conv;
+        }
+    }
+
+    sii = {};
+    sii.cbSize = sizeof(sii);
+    hr = ::SHGetStockIconInfo(stock_id, SHGSI_ICON | SHGSI_LARGEICON, &sii);
+    if (SUCCEEDED(hr) && sii.hIcon != nullptr) {
+        auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(sii.hIcon, target_size_px);
+        ::DestroyIcon(sii.hIcon);
+        return conv;
+    }
+
+    return Result<core::CpuBitmapData>::Err(
+        ErrorCode::ComError, L"SHGetStockIconInfo failed", static_cast<int32_t>(hr));
+}
+
+void IconExtractionPipeline::CompositeOverlaysInPlace(
+    core::CpuBitmapData& base_bitmap,
+    IconOverlayFlags overlays) {
+    if (!base_bitmap.IsValid() || overlays == IconOverlayFlags::None) {
+        return;
+    }
+
+    const uint32_t min_dim = (std::min)(base_bitmap.width, base_bitmap.height);
+    const uint32_t max_dim = (std::max)(base_bitmap.width, base_bitmap.height);
+    if (min_dim < 8u) {
+        return;
+    }
+    const uint32_t badge_size = (std::min)(min_dim, (std::max)(12u, max_dim / 3u));
+
+    if (HasIconOverlay(overlays, IconOverlayFlags::ShortcutArrow)) {
+        bool blended_stock_arrow = false;
+        // Native Windows SIID_LINK is a full-canvas overlay icon whose arrow badge sits in the
+        // bottom-left ~32% of the frame; size against min_dim so non-square thumbnails never
+        // drop or clip the overlay.
+        if (auto full_arrow = ExtractStockIconPixels(SIID_LINK, min_dim);
+            full_arrow.IsOk() && full_arrow.Value().IsValid()) {
+            const auto& abmp = full_arrow.Value();
+            uint32_t min_x = abmp.width, min_y = abmp.height, max_x = 0, max_y = 0;
+            bool any_opaque = false;
+            for (uint32_t y = 0; y < abmp.height; ++y) {
+                const uint8_t* row = abmp.pixels_pbgra.data() + static_cast<size_t>(y) * abmp.stride;
+                for (uint32_t x = 0; x < abmp.width; ++x) {
+                    if (row[x * 4 + 3] > 12u) {
+                        any_opaque = true;
+                        min_x = (std::min)(min_x, x);
+                        min_y = (std::min)(min_y, y);
+                        max_x = (std::max)(max_x, x);
+                        max_y = (std::max)(max_y, y);
+                    }
+                }
+            }
+            if (any_opaque) {
+                const uint32_t bbox_w = max_x - min_x + 1u;
+                const uint32_t bbox_h = max_y - min_y + 1u;
+                if (bbox_w <= (abmp.width * 3u) / 5u && bbox_h <= (abmp.height * 3u) / 5u) {
+                    AlphaBlendOverlayBottomRight(base_bitmap, abmp, true);
+                    blended_stock_arrow = true;
+                } else if (auto scaled_arrow = ExtractStockIconPixels(SIID_LINK, badge_size);
+                           scaled_arrow.IsOk() && scaled_arrow.Value().IsValid()) {
+                    AlphaBlendOverlayBottomRight(base_bitmap, scaled_arrow.Value(), true);
+                    blended_stock_arrow = true;
+                }
+            }
+        }
+
+        if (!blended_stock_arrow) {
+            // Clean vector-SDF Win11 shortcut badge fallback when Shell Icons\29 was blanked
+            const uint32_t d = (std::min)(min_dim, (std::clamp)(max_dim / 3u, 12u, 64u));
+            core::CpuBitmapData badge{};
+            badge.width = d;
+            badge.height = d;
+            badge.stride = d * 4u;
+            badge.pixels_pbgra.assign(static_cast<size_t>(badge.stride) * d, 0);
+
+            const float pad = static_cast<float>(d) * 0.08f;
+            const float rad = (std::max)(2.0f, static_cast<float>(d) * 0.22f);
+            const float stroke_w = (std::max)(1.05f, static_cast<float>(d) * 0.085f);
+
+            auto seg_dist = [](float px, float py, float ax, float ay, float bx, float by) noexcept {
+                const float vx = bx - ax, vy = by - ay;
+                const float len2 = vx * vx + vy * vy;
+                const float t = (len2 > 1e-5f)
+                    ? std::clamp(((px - ax) * vx + (py - ay) * vy) / len2, 0.0f, 1.0f)
+                    : 0.0f;
+                const float dx = px - (ax + t * vx);
+                const float dy = py - (ay + t * vy);
+                return std::sqrt(dx * dx + dy * dy);
+            };
+
+            const float x0 = pad, y0 = pad;
+            const float x1 = static_cast<float>(d) - 1.0f - pad;
+            const float y1 = static_cast<float>(d) - 1.0f - pad;
+
+            for (uint32_t y = 0; y < d; ++y) {
+                uint8_t* row = badge.pixels_pbgra.data() + static_cast<size_t>(y) * badge.stride;
+                for (uint32_t x = 0; x < d; ++x) {
+                    const float px = static_cast<float>(x);
+                    const float py = static_cast<float>(y);
+                    const float qx = (std::max)({x0 + rad - px, 0.0f, px - (x1 - rad)});
+                    const float qy = (std::max)({y0 + rad - py, 0.0f, py - (y1 - rad)});
+                    const float sdf = std::sqrt(qx * qx + qy * qy) - rad;
+                    const float box_cov = std::clamp(0.5f - sdf, 0.0f, 1.0f);
+                    if (box_cov <= 0.0f) continue;
+
+                    // Crisp dark subtle border + white plate + #0067C0 arrow pointing top-right
+                    const float border_cov = std::clamp(sdf + 1.1f, 0.0f, 1.0f);
+                    float r = 250.0f * (1.0f - border_cov * 0.22f);
+                    float g = 250.0f * (1.0f - border_cov * 0.22f);
+                    float b = 252.0f * (1.0f - border_cov * 0.20f);
+
+                    const float sx = static_cast<float>(d) * 0.30f;
+                    const float sy = static_cast<float>(d) * 0.70f;
+                    const float tx = static_cast<float>(d) * 0.70f;
+                    const float ty = static_cast<float>(d) * 0.30f;
+                    const float d_diag = seg_dist(px, py, sx, sy, tx, ty);
+                    const float d_top = seg_dist(px, py, static_cast<float>(d) * 0.42f, ty, tx, ty);
+                    const float d_right = seg_dist(px, py, tx, ty, tx, static_cast<float>(d) * 0.58f);
+                    const float arrow_cov = std::clamp(
+                        stroke_w + 0.5f - (std::min)({d_diag, d_top, d_right}), 0.0f, 1.0f);
+
+                    r = r * (1.0f - arrow_cov) + 0.0f * arrow_cov;
+                    g = g * (1.0f - arrow_cov) + 103.0f * arrow_cov;
+                    b = b * (1.0f - arrow_cov) + 192.0f * arrow_cov;
+
+                    const uint8_t a = static_cast<uint8_t>(std::lround(box_cov * 255.0f));
+                    row[x * 4 + 0] = static_cast<uint8_t>(std::lround(b * box_cov));
+                    row[x * 4 + 1] = static_cast<uint8_t>(std::lround(g * box_cov));
+                    row[x * 4 + 2] = static_cast<uint8_t>(std::lround(r * box_cov));
+                    row[x * 4 + 3] = a;
+                }
+            }
+            AlphaBlendOverlayBottomRight(base_bitmap, badge, true);
+        }
+    }
+
+    if (HasIconOverlay(overlays, IconOverlayFlags::UacShield)) {
+        auto shield_res = ExtractStockIconPixels(SIID_SHIELD, badge_size);
+        if (shield_res.IsOk() && shield_res.Value().IsValid()) {
+            AlphaBlendOverlayBottomRight(base_bitmap, shield_res.Value(), false);
+        }
+    } else if (HasIconOverlay(overlays, IconOverlayFlags::CloudPending)) {
+        RenderCloudStatusBadge(base_bitmap, false);
+    } else if (HasIconOverlay(overlays, IconOverlayFlags::CloudSynced)) {
+        RenderCloudStatusBadge(base_bitmap, true);
+    }
+}
+
+void IconExtractionPipeline::RenderCloudStatusBadge(
+    core::CpuBitmapData& dest,
+    bool is_synced) {
+    const uint32_t min_dim = (std::min)(dest.width, dest.height);
+    const uint32_t max_dim = (std::max)(dest.width, dest.height);
+    if (min_dim < 8u) {
+        return;
+    }
+    const uint32_t d = (std::min)(min_dim, (std::clamp)(max_dim / 3u, 12u, 64u));
+    core::CpuBitmapData badge{};
+    badge.width = d;
+    badge.height = d;
+    badge.stride = d * 4;
+    badge.pixels_pbgra.assign(static_cast<size_t>(badge.stride) * d, 0);
+
+    const float cx = (static_cast<float>(d) - 1.0f) * 0.5f;
+    const float cy = (static_cast<float>(d) - 1.0f) * 0.5f;
+    const float outer_r = static_cast<float>(d) * 0.46f;
+    const float inner_r = outer_r * 0.80f;
+    const float glyph_thickness = (std::max)(1.1f, static_cast<float>(d) * 0.095f);
+
+    // Fill color: green (#389E0D) for synced, cloud blue (#0078D4) for online-only pending
+    const uint8_t fill_r = is_synced ? 0x38 : 0x00;
+    const uint8_t fill_g = is_synced ? 0x9E : 0x78;
+    const uint8_t fill_b = is_synced ? 0x0D : 0xD4;
+
+    auto dist_to_segment = [](float px, float py, float ax, float ay, float bx, float by) noexcept -> float {
+        const float vx = bx - ax;
+        const float vy = by - ay;
+        const float wx = px - ax;
+        const float wy = py - ay;
+        const float len2 = vx * vx + vy * vy;
+        const float t = (len2 > 1e-5f) ? (std::clamp)((wx * vx + wy * vy) / len2, 0.0f, 1.0f) : 0.0f;
+        const float dx = px - (ax + t * vx);
+        const float dy = py - (ay + t * vy);
+        return std::sqrt(dx * dx + dy * dy);
+    };
+
+    for (uint32_t y = 0; y < d; ++y) {
+        uint8_t* row = badge.pixels_pbgra.data() + static_cast<size_t>(y) * badge.stride;
+        for (uint32_t x = 0; x < d; ++x) {
+            const float px = static_cast<float>(x);
+            const float py = static_cast<float>(y);
+            const float dist = std::sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy));
+            const float outer_cov = (std::clamp)(outer_r + 0.5f - dist, 0.0f, 1.0f);
+            if (outer_cov <= 0.0f) {
+                continue;
+            }
+
+            // White crisp outer ring + colored interior disc
+            const float inner_cov = (std::clamp)(inner_r + 0.5f - dist, 0.0f, 1.0f);
+            float r = 255.0f * (1.0f - inner_cov) + static_cast<float>(fill_r) * inner_cov;
+            float g = 255.0f * (1.0f - inner_cov) + static_cast<float>(fill_g) * inner_cov;
+            float b = 255.0f * (1.0f - inner_cov) + static_cast<float>(fill_b) * inner_cov;
+
+            // Foreground white glyph inside disc
+            float glyph_cov = 0.0f;
+            if (is_synced) {
+                // Checkmark glyph
+                const float x1 = cx - outer_r * 0.36f, y1 = cy + outer_r * 0.02f;
+                const float x2 = cx - outer_r * 0.08f, y2 = cy + outer_r * 0.30f;
+                const float x3 = cx + outer_r * 0.40f, y3 = cy - outer_r * 0.26f;
+                const float seg_d = (std::min)(
+                    dist_to_segment(px, py, x1, y1, x2, y2),
+                    dist_to_segment(px, py, x2, y2, x3, y3));
+                glyph_cov = (std::clamp)(glyph_thickness + 0.5f - seg_d, 0.0f, 1.0f);
+            } else {
+                // Downward cloud-arrow / clock-like online-only indicator
+                const float stem_d = dist_to_segment(
+                    px, py, cx, cy - outer_r * 0.36f, cx, cy + outer_r * 0.26f);
+                const float left_d = dist_to_segment(
+                    px, py, cx - outer_r * 0.28f, cy + outer_r * 0.02f, cx, cy + outer_r * 0.30f);
+                const float right_d = dist_to_segment(
+                    px, py, cx + outer_r * 0.28f, cy + outer_r * 0.02f, cx, cy + outer_r * 0.30f);
+                const float min_d = (std::min)({stem_d, left_d, right_d});
+                glyph_cov = (std::clamp)(glyph_thickness + 0.5f - min_d, 0.0f, 1.0f);
+            }
+
+            r = r * (1.0f - glyph_cov) + 255.0f * glyph_cov;
+            g = g * (1.0f - glyph_cov) + 255.0f * glyph_cov;
+            b = b * (1.0f - glyph_cov) + 255.0f * glyph_cov;
+
+            const uint8_t alpha = static_cast<uint8_t>(std::lround(outer_cov * 255.0f));
+            row[x * 4 + 0] = static_cast<uint8_t>(std::lround(b * outer_cov));
+            row[x * 4 + 1] = static_cast<uint8_t>(std::lround(g * outer_cov));
+            row[x * 4 + 2] = static_cast<uint8_t>(std::lround(r * outer_cov));
+            row[x * 4 + 3] = alpha;
+        }
+    }
+
+    AlphaBlendOverlayBottomRight(dest, badge, false);
+}
+
+void IconExtractionPipeline::AlphaBlendOverlayBottomRight(
+    core::CpuBitmapData& dest,
+    const core::CpuBitmapData& badge,
+    bool bottom_left) {
+    if (!dest.IsValid() || !badge.IsValid() ||
+        badge.width > dest.width || badge.height > dest.height) {
+        return;
+    }
+
+    const uint32_t offset_x = bottom_left ? 0u : (dest.width - badge.width);
+    const uint32_t offset_y = dest.height - badge.height;
+
+    for (uint32_t y = 0; y < badge.height; ++y) {
+        uint8_t* dst_row = dest.pixels_pbgra.data() +
+                           static_cast<size_t>(offset_y + y) * dest.stride +
+                           static_cast<size_t>(offset_x) * 4;
+        const uint8_t* src_row = badge.pixels_pbgra.data() +
+                                 static_cast<size_t>(y) * badge.stride;
+
+        for (uint32_t x = 0; x < badge.width; ++x) {
+            const uint32_t sb = src_row[x * 4 + 0];
+            const uint32_t sg = src_row[x * 4 + 1];
+            const uint32_t sr = src_row[x * 4 + 2];
+            const uint32_t sa = src_row[x * 4 + 3];
+            if (sa == 0) {
+                continue;
+            }
+
+            const uint32_t inv_sa = 255u - sa;
+            dst_row[x * 4 + 0] = static_cast<uint8_t>((std::min)(255u, sb + (dst_row[x * 4 + 0] * inv_sa + 127u) / 255u));
+            dst_row[x * 4 + 1] = static_cast<uint8_t>((std::min)(255u, sg + (dst_row[x * 4 + 1] * inv_sa + 127u) / 255u));
+            dst_row[x * 4 + 2] = static_cast<uint8_t>((std::min)(255u, sr + (dst_row[x * 4 + 2] * inv_sa + 127u) / 255u));
+            dst_row[x * 4 + 3] = static_cast<uint8_t>((std::min)(255u, sa + (dst_row[x * 4 + 3] * inv_sa + 127u) / 255u));
+        }
+    }
+}
+
+} // namespace liteshell::shell_view

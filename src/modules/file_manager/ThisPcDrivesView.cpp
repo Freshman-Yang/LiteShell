@@ -1,0 +1,2447 @@
+#include "os/pch.h"
+#include "modules/file_manager/ThisPcDrivesView.h"
+#include "common/I18n.h"
+#include "os/system/ProcessLauncher.h"
+#include "ui/controls/PopupMenuWindow.h"
+
+#include <cfgmgr32.h>
+#include <dbt.h>
+#include <restartmanager.h>
+#include <setupapi.h>
+#include <shlobj.h>
+#include <winioctl.h>
+#include <winnetwk.h>
+
+#pragma comment(lib, "cfgmgr32.lib")
+#pragma comment(lib, "mpr.lib")
+#pragma comment(lib, "rstrtmgr.lib")
+#pragma comment(lib, "setupapi.lib")
+
+namespace liteshell::modules::file_manager {
+
+namespace {
+
+// Guards per-drive detached network probes so repeated refreshes on an unreachable SMB share
+// never accumulate unbounded kernel-blocked threads.
+std::array<std::atomic<bool>, 26> g_remote_drive_probe_inflight{};
+
+[[nodiscard]] std::wstring FormatBytesUnit(uint64_t bytes) {
+    constexpr double kKB = 1024.0;
+    constexpr double kMB = kKB * 1024.0;
+    constexpr double kGB = kMB * 1024.0;
+    constexpr double kTB = kGB * 1024.0;
+
+    wchar_t buf[64]{};
+    const double val = static_cast<double>(bytes);
+    if (val >= kTB) {
+        std::swprintf(buf, std::size(buf), L"%.2f TB", val / kTB);
+    } else if (val >= kGB) {
+        std::swprintf(buf, std::size(buf), L"%.1f GB", val / kGB);
+    } else if (val >= kMB) {
+        std::swprintf(buf, std::size(buf), L"%.1f MB", val / kMB);
+    } else if (val >= kKB) {
+        std::swprintf(buf, std::size(buf), L"%.0f KB", val / kKB);
+    } else {
+        std::swprintf(buf, std::size(buf), L"%llu B", static_cast<unsigned long long>(bytes));
+    }
+    return buf;
+}
+
+[[nodiscard]] std::wstring DefaultVolumeTypeLabel(UINT drive_type) {
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    switch (drive_type) {
+        case DRIVE_REMOVABLE:
+            return is_en ? L"USB Drive" : ZhUiC(L"可移动磁盘");
+        case DRIVE_REMOTE:
+            return is_en ? L"Network Drive" : ZhUiC(L"网络驱动器");
+        case DRIVE_CDROM:
+            return is_en ? L"CD/DVD Drive" : ZhUiC(L"DVD 驱动器");
+        case DRIVE_RAMDISK:
+            return is_en ? L"RAM Disk" : ZhUiC(L"内存盘");
+        case DRIVE_FIXED:
+        default:
+            return is_en ? L"Local Disk" : ZhUiC(L"本地磁盘");
+    }
+}
+
+// Queries whether a fixed drive is actually on a USB / removable bus (e.g., USB SSD enclosure)
+// and resolves its physical device number for CM_Request_Device_EjectW.
+[[nodiscard]] bool QueryStorageDeviceInfo(
+    wchar_t drive_letter,
+    bool* out_is_usb_or_removable_bus,
+    DWORD* out_device_number,
+    DEVINST* out_devinst) noexcept {
+    if (out_is_usb_or_removable_bus) *out_is_usb_or_removable_bus = false;
+    if (out_device_number) *out_device_number = MAXDWORD;
+    if (out_devinst) *out_devinst = 0;
+
+    wchar_t volume_access[16]{};
+    std::swprintf(volume_access, std::size(volume_access), L"\\\\.\\%c:", drive_letter);
+
+    HANDLE hvol = ::CreateFileW(
+        volume_access,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        0,
+        nullptr);
+    if (hvol == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    STORAGE_PROPERTY_QUERY query{};
+    query.PropertyId = StorageDeviceProperty;
+    query.QueryType = PropertyStandardQuery;
+
+    uint8_t prop_buf[512]{};
+    DWORD bytes_returned = 0;
+    if (::DeviceIoControl(
+            hvol,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &query,
+            sizeof(query),
+            prop_buf,
+            sizeof(prop_buf),
+            &bytes_returned,
+            nullptr) &&
+        bytes_returned >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
+        const auto* desc = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(prop_buf);
+        if (desc->RemovableMedia || desc->BusType == BusTypeUsb || desc->BusType == BusTypeSd ||
+            desc->BusType == BusTypeMmc || desc->BusType == BusType1394) {
+            if (out_is_usb_or_removable_bus) {
+                *out_is_usb_or_removable_bus = true;
+            }
+        }
+    }
+
+    STORAGE_DEVICE_NUMBER sdn{};
+    const BOOL got_sdn = ::DeviceIoControl(
+        hvol,
+        IOCTL_STORAGE_GET_DEVICE_NUMBER,
+        nullptr,
+        0,
+        &sdn,
+        sizeof(sdn),
+        &bytes_returned,
+        nullptr);
+    ::CloseHandle(hvol);
+
+    if (!got_sdn || sdn.DeviceNumber == MAXDWORD) {
+        return false;
+    }
+    if (out_device_number) {
+        *out_device_number = sdn.DeviceNumber;
+    }
+
+    if (out_devinst != nullptr) {
+        const GUID* iface_guid = (sdn.DeviceType == FILE_DEVICE_CD_ROM)
+                                     ? &GUID_DEVINTERFACE_CDROM
+                                     : &GUID_DEVINTERFACE_DISK;
+        HDEVINFO dev_info = ::SetupDiGetClassDevsW(
+            iface_guid,
+            nullptr,
+            nullptr,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if (dev_info != INVALID_HANDLE_VALUE) {
+            SP_DEVICE_INTERFACE_DATA if_data{};
+            if_data.cbSize = sizeof(if_data);
+            for (DWORD member_idx = 0;
+                 ::SetupDiEnumDeviceInterfaces(dev_info, nullptr, iface_guid, member_idx, &if_data);
+                 ++member_idx) {
+                DWORD req_size = 0;
+                ::SetupDiGetDeviceInterfaceDetailW(dev_info, &if_data, nullptr, 0, &req_size, nullptr);
+                if (req_size == 0 || req_size > 4096) {
+                    continue;
+                }
+                std::vector<uint8_t> detail_buf(req_size, 0);
+                auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(detail_buf.data());
+                detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+
+                SP_DEVINFO_DATA dev_data{};
+                dev_data.cbSize = sizeof(dev_data);
+                if (!::SetupDiGetDeviceInterfaceDetailW(
+                        dev_info, &if_data, detail, req_size, nullptr, &dev_data)) {
+                    continue;
+                }
+
+                HANDLE hdisk = ::CreateFileW(
+                    detail->DevicePath,
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr,
+                    OPEN_EXISTING,
+                    0,
+                    nullptr);
+                if (hdisk != INVALID_HANDLE_VALUE) {
+                    STORAGE_DEVICE_NUMBER disk_sdn{};
+                    DWORD disk_bytes = 0;
+                    const BOOL ok = ::DeviceIoControl(
+                        hdisk,
+                        IOCTL_STORAGE_GET_DEVICE_NUMBER,
+                        nullptr,
+                        0,
+                        &disk_sdn,
+                        sizeof(disk_sdn),
+                        &disk_bytes,
+                        nullptr);
+                    ::CloseHandle(hdisk);
+                    if (ok && disk_sdn.DeviceNumber == sdn.DeviceNumber) {
+                        *out_devinst = dev_data.DevInst;
+                        break;
+                    }
+                }
+            }
+            ::SetupDiDestroyDeviceInfoList(dev_info);
+        }
+    }
+
+    return true;
+}
+
+[[nodiscard]] bool IsSystemDriveLetter(wchar_t drive_letter) noexcept {
+    const wchar_t upper = static_cast<wchar_t>(::towupper(drive_letter));
+    wchar_t win_dir[MAX_PATH]{};
+    const UINT len = ::GetSystemWindowsDirectoryW(win_dir, static_cast<UINT>(std::size(win_dir)));
+    const wchar_t sys_letter =
+        (len >= 2 && win_dir[1] == L':')
+            ? static_cast<wchar_t>(::towupper(win_dir[0]))
+            : L'C';
+    return upper == sys_letter;
+}
+
+[[nodiscard]] bool TryEjectCdRomDrive(wchar_t drive_letter) noexcept {
+    wchar_t volume_access[16]{};
+    std::swprintf(volume_access, std::size(volume_access), L"\\\\.\\%c:", drive_letter);
+    HANDLE hvol = ::CreateFileW(
+        volume_access,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        0,
+        nullptr);
+    if (hvol == INVALID_HANDLE_VALUE) {
+        hvol = ::CreateFileW(
+            volume_access,
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            0,
+            nullptr);
+    }
+    if (hvol == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    DWORD bytes_ret = 0;
+    const bool locked =
+        (::DeviceIoControl(hvol, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &bytes_ret, nullptr) != FALSE);
+    if (locked) {
+        (void)::DeviceIoControl(hvol, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &bytes_ret, nullptr);
+    }
+    PREVENT_MEDIA_REMOVAL pmr{};
+    pmr.PreventMediaRemoval = FALSE;
+    (void)::DeviceIoControl(
+        hvol,
+        IOCTL_STORAGE_MEDIA_REMOVAL,
+        &pmr,
+        sizeof(pmr),
+        nullptr,
+        0,
+        &bytes_ret,
+        nullptr);
+    const BOOL ejected = ::DeviceIoControl(
+        hvol,
+        IOCTL_STORAGE_EJECT_MEDIA,
+        nullptr,
+        0,
+        nullptr,
+        0,
+        &bytes_ret,
+        nullptr);
+    if (locked) {
+        (void)::DeviceIoControl(hvol, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &bytes_ret, nullptr);
+    }
+    ::CloseHandle(hvol);
+    return ejected != FALSE;
+}
+
+// Performs hardware safe eject: first attempts CM_Request_Device_EjectW on the USB parent devnode,
+// and falls back to FSCTL_LOCK_VOLUME + FSCTL_DISMOUNT_VOLUME + IOCTL_STORAGE_EJECT_MEDIA.
+// For optical/virtual ISO drives (DRIVE_CDROM), issues IOCTL_STORAGE_EJECT_MEDIA directly.
+[[nodiscard]] bool TryEjectDriveHardware(wchar_t drive_letter) noexcept {
+    const wchar_t root[4]{drive_letter, L':', L'\\', L'\0'};
+    if (::GetDriveTypeW(root) == DRIVE_CDROM) {
+        return TryEjectCdRomDrive(drive_letter);
+    }
+
+    bool is_usb = false;
+    DWORD dev_num = MAXDWORD;
+    DEVINST devinst = 0;
+    (void)QueryStorageDeviceInfo(drive_letter, &is_usb, &dev_num, &devinst);
+
+    if (devinst != 0) {
+        DEVINST parent_inst = 0;
+        DEVINST target_inst = devinst;
+        if (::CM_Get_Parent(&parent_inst, devinst, 0) == CR_SUCCESS && parent_inst != 0) {
+            target_inst = parent_inst;
+        }
+
+        PNP_VETO_TYPE veto_type = PNP_VetoTypeUnknown;
+        wchar_t veto_name[MAX_PATH]{};
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const CONFIGRET cr = ::CM_Request_Device_EjectW(
+                target_inst,
+                &veto_type,
+                veto_name,
+                MAX_PATH,
+                0);
+            if (cr == CR_SUCCESS && veto_type == PNP_VetoTypeUnknown) {
+                return true;
+            }
+            // Also try on the disk node directly if parent wasn't ejectable
+            const CONFIGRET cr_self = ::CM_Request_Device_EjectW(
+                devinst,
+                &veto_type,
+                veto_name,
+                MAX_PATH,
+                0);
+            if (cr_self == CR_SUCCESS && veto_type == PNP_VetoTypeUnknown) {
+                return true;
+            }
+            ::Sleep(80);
+        }
+    }
+
+    // Fallback: Volume Lock + Dismount + Storage Eject Media
+    wchar_t volume_access[16]{};
+    std::swprintf(volume_access, std::size(volume_access), L"\\\\.\\%c:", drive_letter);
+    HANDLE hvol = ::CreateFileW(
+        volume_access,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        0,
+        nullptr);
+    if (hvol == INVALID_HANDLE_VALUE) {
+        hvol = ::CreateFileW(
+            volume_access,
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            0,
+            nullptr);
+    }
+    if (hvol == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    DWORD bytes_ret = 0;
+    bool locked = false;
+    for (int i = 0; i < 4; ++i) {
+        if (::DeviceIoControl(hvol, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &bytes_ret, nullptr)) {
+            locked = true;
+            break;
+        }
+        ::Sleep(50);
+    }
+
+    if (!locked) {
+        ::CloseHandle(hvol);
+        return false;
+    }
+
+    ::DeviceIoControl(hvol, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &bytes_ret, nullptr);
+    PREVENT_MEDIA_REMOVAL pmr{};
+    pmr.PreventMediaRemoval = FALSE;
+    ::DeviceIoControl(
+        hvol,
+        IOCTL_STORAGE_MEDIA_REMOVAL,
+        &pmr,
+        sizeof(pmr),
+        nullptr,
+        0,
+        &bytes_ret,
+        nullptr);
+    const BOOL ejected = ::DeviceIoControl(
+        hvol,
+        IOCTL_STORAGE_EJECT_MEDIA,
+        nullptr,
+        0,
+        nullptr,
+        0,
+        &bytes_ret,
+        nullptr);
+    ::DeviceIoControl(hvol, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &bytes_ret, nullptr);
+    ::CloseHandle(hvol);
+    return ejected != FALSE;
+}
+
+} // namespace
+
+ThisPcDrivesView::ThisPcDrivesView()
+    : alive_token_(std::make_shared<std::atomic<bool>>(true)),
+      refresh_gen_token_(std::make_shared<std::atomic<uint64_t>>(0)) {
+    SetId("this_pc_drives_view");
+    SetFocusable(true);
+    SetClipToBounds(true);
+
+    v_scrollbar_ = std::make_shared<ui::ScrollBarControl>(ui::ScrollOrientation::Vertical);
+    v_scrollbar_->SetOnScrollOffsetChanged([this](float new_offset) {
+        if (rename_controller_.IsRenaming()) {
+            rename_controller_.CommitCurrentRename();
+        }
+        scroll_offset_y_dip_ = new_offset;
+        Invalidate();
+    });
+    AddChild(v_scrollbar_);
+    if (auto edit_widget = rename_controller_.GetEditBoxWidget()) {
+        AddChild(edit_widget);
+    }
+}
+
+ThisPcDrivesView::~ThisPcDrivesView() {
+    Shutdown();
+}
+
+void ThisPcDrivesView::Initialize(
+    core::ConfigCenter* config_center,
+    core::EventBus* event_bus,
+    core::ThreadPool* thread_pool,
+    shell_view::IconExtractionPipeline* icon_pipeline,
+    shell_view::NativeContextMenuHost* context_menu_host,
+    shell_view::FileOperationEngine* file_op_engine) {
+    config_center_ = config_center;
+    event_bus_ = event_bus;
+    thread_pool_ = thread_pool;
+    icon_pipeline_ = icon_pipeline;
+    context_menu_host_ = context_menu_host;
+    file_op_engine_ = file_op_engine;
+    if (!alive_token_ || !alive_token_->load(std::memory_order_acquire)) {
+        alive_token_ = std::make_shared<std::atomic<bool>>(true);
+    }
+    if (!refresh_gen_token_) {
+        refresh_gen_token_ = std::make_shared<std::atomic<uint64_t>>(
+            refresh_generation_.load(std::memory_order_acquire));
+    }
+
+    rename_controller_.BindServices(file_op_engine_, config_center_, event_bus_, nullptr);
+    rename_controller_.SetOnCommitRename(
+        [this](const shell_view::InlineRenameTarget& target, const std::wstring& new_label) -> bool {
+            if (!file_op_engine_) {
+                return false;
+            }
+            HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+            const auto alive = alive_token_;
+            std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+            file_op_engine_->RenameItemAsync(
+                target.full_path_or_id,
+                new_label,
+                hwnd,
+                [weak_self, alive](const Result<shell_view::FileOperationOutcome>&) {
+                    if (alive && alive->load(std::memory_order_acquire)) {
+                        if (auto locked = weak_self.lock()) {
+                            static_cast<ThisPcDrivesView*>(locked.get())->RefreshDrivesAsync();
+                        }
+                    }
+                },
+                false);
+            return true;
+        });
+}
+
+void ThisPcDrivesView::Shutdown() noexcept {
+    if (alive_token_) {
+        alive_token_->store(false, std::memory_order_release);
+    }
+    rename_controller_.CancelRename();
+    const uint64_t next_gen = refresh_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (refresh_gen_token_) {
+        refresh_gen_token_->store(next_gen, std::memory_order_release);
+    }
+    on_navigate_drive_ = nullptr;
+    on_selection_summary_ = nullptr;
+    on_prepare_eject_ = nullptr;
+}
+
+std::wstring ThisPcDrivesView::FormatCapacitySummaryText(
+    uint64_t free_bytes,
+    uint64_t total_bytes) {
+    const std::wstring free_str = FormatBytesUnit(free_bytes);
+    const std::wstring total_str = FormatBytesUnit(total_bytes);
+    if (I18n::GetLanguage() == Language::EnUS) {
+        return free_str + L" free of " + total_str;
+    }
+    return free_str + ZhUiC(L" 可用，共 ") + total_str;
+}
+
+void ThisPcDrivesView::PopulateQuickFolders() {
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    if (!quick_folders_.empty()) {
+        for (auto& entry : quick_folders_) {
+            if (entry.zh_title != nullptr && entry.en_title != nullptr) {
+                entry.display_title = is_en ? entry.en_title : ZhUiC(entry.zh_title);
+            }
+        }
+        return;
+    }
+    auto query_kf = [](const KNOWNFOLDERID& rfid) -> std::wstring {
+        PWSTR raw = nullptr;
+        std::wstring res;
+        if (SUCCEEDED(::SHGetKnownFolderPath(rfid, KF_FLAG_DONT_VERIFY, nullptr, &raw)) &&
+            raw != nullptr) {
+            res = raw;
+        }
+        if (raw != nullptr) {
+            ::CoTaskMemFree(raw);
+        }
+        return res;
+    };
+
+    struct Spec {
+        const wchar_t* zh;
+        const wchar_t* en;
+        std::wstring path;
+        FluentIconGlyph glyph;
+        const char* dark_hex;
+        const char* light_hex;
+    };
+    const std::array<Spec, 6> specs = {{
+        {L"桌面", L"Desktop", std::wstring(shell_view::kVirtualPathDesktop), FluentIconGlyph::DesktopMonitor, "#4CC2FF", "#0078D4"},
+        {L"下载", L"Downloads", query_kf(FOLDERID_Downloads), FluentIconGlyph::Download, "#24C6DC", "#0097A7"},
+        {L"文档", L"Documents", query_kf(FOLDERID_Documents), FluentIconGlyph::Document, "#6EA8FE", "#2B6CB0"},
+        {L"图片", L"Pictures", query_kf(FOLDERID_Pictures), FluentIconGlyph::Pictures, "#B784FF", "#7B2CBF"},
+        {L"音乐", L"Music", query_kf(FOLDERID_Music), FluentIconGlyph::MusicNote, "#FF7B89", "#D6336C"},
+        {L"视频", L"Videos", query_kf(FOLDERID_Videos), FluentIconGlyph::Video, "#FF9E5E", "#D9531E"},
+    }};
+
+    for (const auto& s : specs) {
+        if (s.path.empty()) {
+            continue;
+        }
+        QuickFolderTileEntry entry{};
+        entry.zh_title = s.zh;
+        entry.en_title = s.en;
+        entry.display_title = is_en ? s.en : ZhUiC(s.zh);
+        entry.target_path = s.path;
+        entry.icon_glyph = s.glyph;
+        entry.icon_color_dark = ColorRgba::FromHex(s.dark_hex);
+        entry.icon_color_light = ColorRgba::FromHex(s.light_hex);
+        quick_folders_.push_back(std::move(entry));
+    }
+}
+
+void ThisPcDrivesView::RefreshDrivesAsync() {
+    PopulateQuickFolders();
+    const uint64_t gen = refresh_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (!refresh_gen_token_) {
+        refresh_gen_token_ = std::make_shared<std::atomic<uint64_t>>(gen);
+    } else {
+        refresh_gen_token_->store(gen, std::memory_order_release);
+    }
+    const DWORD mask = ::GetLogicalDrives();
+
+    std::vector<DriveTileEntry> initial_drives;
+    initial_drives.reserve(8);
+
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+
+    for (wchar_t letter = L'A'; letter <= L'Z'; ++letter) {
+        if ((mask & (1u << (letter - L'A'))) == 0) {
+            continue;
+        }
+
+        std::wstring root = {letter, L':', L'\\'};
+        const UINT dtype = ::GetDriveTypeW(root.c_str());
+        if (dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR) {
+            continue;
+        }
+
+        DriveTileEntry tile;
+        tile.drive_letter = letter;
+        tile.root_path = root;
+        tile.drive_type = dtype;
+        tile.volume_label = DefaultVolumeTypeLabel(dtype);
+        tile.display_title = tile.volume_label + L" (" + std::wstring(1, letter) + L":)";
+        tile.capacity_text = is_en ? L"Querying capacity..." : ZhUiC(L"正在读取容量...");
+        tile.is_removable_ejectable = (dtype == DRIVE_REMOVABLE || dtype == DRIVE_CDROM);
+        initial_drives.push_back(std::move(tile));
+    }
+
+    drives_ = std::move(initial_drives);
+    if (selected_index_.has_value() && *selected_index_ >= drives_.size()) {
+        selected_index_.reset();
+    }
+    LayoutDriveCards();
+    NotifySelectionSummary();
+    Invalidate();
+
+    if (!thread_pool_ || !event_bus_) {
+        return;
+    }
+
+    // Dispatch independent asynchronous capacity + BitLocker queries per drive with timeout guard
+    // so an offline network drive or sleeping HDD never blocks other drives.
+    const auto alive = alive_token_;
+    const auto gen_token = refresh_gen_token_;
+    std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+    core::EventBus* const ev_bus = event_bus_;
+
+    for (size_t idx = 0; idx < drives_.size(); ++idx) {
+        const wchar_t letter = drives_[idx].drive_letter;
+        const std::wstring root = drives_[idx].root_path;
+        const UINT dtype = drives_[idx].drive_type;
+
+        thread_pool_->SubmitMta([weak_self, alive, gen_token, ev_bus, gen, idx, letter, root, dtype]() {
+            if (!alive || !gen_token || !alive->load(std::memory_order_acquire) ||
+                gen_token->load(std::memory_order_acquire) != gen || !ev_bus) {
+                return;
+            }
+
+            struct DriveProbeResult {
+                std::wstring volume_label;
+                std::wstring fs_name;
+                uint64_t total_bytes = 0;
+                uint64_t free_bytes = 0;
+                bool space_ok = false;
+                bool is_locked_bitlocker = false;
+                bool is_usb_ejectable = false;
+            };
+
+            auto probe_promise = std::make_shared<std::promise<DriveProbeResult>>();
+            std::future<DriveProbeResult> probe_future = probe_promise->get_future();
+
+            const size_t drv_slot =
+                (letter >= L'A' && letter <= L'Z') ? static_cast<size_t>(letter - L'A') : 0;
+
+            auto probe_task = [letter, root, dtype, drv_slot, probe_promise]() {
+                struct InflightResetGuard {
+                    size_t slot = 0;
+                    bool active = false;
+                    ~InflightResetGuard() {
+                        if (active && slot < g_remote_drive_probe_inflight.size()) {
+                            g_remote_drive_probe_inflight[slot].store(false, std::memory_order_release);
+                        }
+                    }
+                } reset_guard{drv_slot, dtype == DRIVE_REMOTE};
+
+                DriveProbeResult res;
+                res.is_usb_ejectable = (dtype == DRIVE_REMOVABLE || dtype == DRIVE_CDROM);
+
+                if (dtype == DRIVE_FIXED && letter != L'C') {
+                    bool is_usb_bus = false;
+                    if (QueryStorageDeviceInfo(letter, &is_usb_bus, nullptr, nullptr) && is_usb_bus) {
+                        res.is_usb_ejectable = true;
+                    }
+                }
+
+                const UINT prev_err_mode = ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+
+                wchar_t vol_name[MAX_PATH + 1]{};
+                wchar_t fs_name[MAX_PATH + 1]{};
+                DWORD serial = 0;
+                DWORD max_comp = 0;
+                DWORD fs_flags = 0;
+                if (::GetVolumeInformationW(
+                        root.c_str(),
+                        vol_name,
+                        MAX_PATH,
+                        &serial,
+                        &max_comp,
+                        &fs_flags,
+                        fs_name,
+                        MAX_PATH)) {
+                    res.volume_label = vol_name;
+                    res.fs_name = fs_name;
+                } else {
+                    const DWORD err = ::GetLastError();
+                    if (err == static_cast<DWORD>(0x80310000u)) { // FVE_E_LOCKED_VOLUME
+                        res.is_locked_bitlocker = true;
+                    }
+                }
+
+                ULARGE_INTEGER free_avail{};
+                ULARGE_INTEGER total_num{};
+                ULARGE_INTEGER total_free{};
+                if (::GetDiskFreeSpaceExW(root.c_str(), &free_avail, &total_num, &total_free)) {
+                    res.total_bytes = total_num.QuadPart;
+                    res.free_bytes = free_avail.QuadPart;
+                    res.space_ok = (res.total_bytes > 0);
+                } else {
+                    const DWORD err = ::GetLastError();
+                    if (err == static_cast<DWORD>(0x80310000u)) { // FVE_E_LOCKED_VOLUME
+                        res.is_locked_bitlocker = true;
+                    }
+                }
+
+                ::SetErrorMode(prev_err_mode);
+                try {
+                    probe_promise->set_value(std::move(res));
+                } catch (...) {
+                }
+            };
+
+            DriveProbeResult final_res;
+            bool timed_out = false;
+            if (dtype == DRIVE_REMOTE) {
+                // Network drives may hang on unreachable SMB servers; guard against duplicate
+                // detached threads on the same letter and run with strict timeout.
+                bool expected = false;
+                if (g_remote_drive_probe_inflight[drv_slot].compare_exchange_strong(
+                        expected,
+                        true,
+                        std::memory_order_acq_rel)) {
+                    std::thread(std::move(probe_task)).detach();
+                    if (probe_future.wait_for(std::chrono::milliseconds(kDriveSpaceTimeoutMs)) ==
+                        std::future_status::ready) {
+                        final_res = probe_future.get();
+                    } else {
+                        timed_out = true;
+                    }
+                } else {
+                    timed_out = true;
+                }
+            } else {
+                probe_task();
+                if (probe_future.wait_for(std::chrono::milliseconds(kDriveSpaceTimeoutMs)) ==
+                    std::future_status::ready) {
+                    final_res = probe_future.get();
+                } else {
+                    timed_out = true;
+                }
+            }
+
+            if (!alive->load(std::memory_order_acquire) ||
+                gen_token->load(std::memory_order_acquire) != gen) {
+                return;
+            }
+
+            ev_bus->PostCallbackToMainThread(
+                [weak_self, alive, gen_token, gen, idx, letter, dtype, final_res, timed_out]() {
+                    auto locked = weak_self.lock();
+                    if (!locked || !alive || !gen_token ||
+                        !alive->load(std::memory_order_acquire) ||
+                        gen_token->load(std::memory_order_acquire) != gen) {
+                        return;
+                    }
+                    auto* self = static_cast<ThisPcDrivesView*>(locked.get());
+                    if (idx >= self->drives_.size() || self->drives_[idx].drive_letter != letter) {
+                        return;
+                    }
+
+                    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+                    auto& entry = self->drives_[idx];
+                    entry.is_removable_ejectable = final_res.is_usb_ejectable;
+                    entry.file_system_name = final_res.fs_name;
+
+                    if (!final_res.volume_label.empty()) {
+                        entry.volume_label = final_res.volume_label;
+                    } else {
+                        entry.volume_label = DefaultVolumeTypeLabel(dtype);
+                    }
+                    entry.display_title = entry.volume_label + L" (" + std::wstring(1, letter) + L":)";
+
+                    if (final_res.is_locked_bitlocker) {
+                        entry.bitlocker_state = DriveBitLockerState::Locked;
+                        entry.capacity_ready = false;
+                        entry.capacity_text = is_en
+                                                  ? L"BitLocker Encrypted (Double-click to unlock)"
+                                                  : ZhUiC(L"BitLocker 已锁定（双击解锁）");
+                    } else if (timed_out || !final_res.space_ok) {
+                        entry.is_offline_or_timeout = true;
+                        entry.capacity_ready = false;
+                        entry.capacity_text = (dtype == DRIVE_CDROM)
+                                                  ? (is_en ? L"Insert disc" : ZhUiC(L"请插入光盘"))
+                                                  : (is_en ? L"Offline or unavailable" : ZhUiC(L"已断开连接或不可用"));
+                    } else {
+                        entry.total_bytes = final_res.total_bytes;
+                        entry.free_bytes = final_res.free_bytes;
+                        entry.capacity_ready = true;
+                        entry.is_offline_or_timeout = false;
+
+                        const double free_ratio =
+                            (entry.total_bytes > 0)
+                                ? (static_cast<double>(entry.free_bytes) /
+                                   static_cast<double>(entry.total_bytes))
+                                : 1.0;
+                        entry.used_ratio = static_cast<float>(std::clamp(1.0 - free_ratio, 0.0, 1.0));
+                        entry.is_low_space_danger = (free_ratio < static_cast<double>(kLowSpaceWarningThreshold));
+                        entry.capacity_text = FormatCapacitySummaryText(entry.free_bytes, entry.total_bytes);
+                    }
+
+                    self->NotifySelectionSummary();
+                    self->Invalidate();
+                });
+        });
+    }
+}
+
+void ThisPcDrivesView::OnDeviceChange(WPARAM wparam, LPARAM lparam) {
+    (void)lparam;
+    if (wparam == DBT_DEVICEARRIVAL ||
+        wparam == DBT_DEVICEREMOVECOMPLETE ||
+        wparam == DBT_DEVNODES_CHANGED) {
+        RefreshDrivesAsync();
+    }
+}
+
+ViewportSelectionSummary ThisPcDrivesView::ComputeSelectionSummary() const {
+    ViewportSelectionSummary summary;
+    summary.total_items = quick_folders_.size() + drives_.size();
+    if (selected_index_.has_value() && *selected_index_ < drives_.size()) {
+        summary.selected_count = 1;
+        summary.single_selected_path = drives_[*selected_index_].root_path;
+    } else if (selected_quick_folder_index_.has_value() &&
+               *selected_quick_folder_index_ < quick_folders_.size()) {
+        summary.selected_count = 1;
+        summary.single_selected_path = quick_folders_[*selected_quick_folder_index_].target_path;
+    }
+    return summary;
+}
+
+bool ThisPcDrivesView::CanRenameSelectedDrive() const noexcept {
+    if (!selected_index_.has_value() || *selected_index_ >= drives_.size()) {
+        return false;
+    }
+    const auto& drv = drives_[*selected_index_];
+    return drv.drive_type != DRIVE_REMOTE && drv.drive_type != DRIVE_CDROM &&
+           drv.bitlocker_state != DriveBitLockerState::Locked;
+}
+
+std::vector<std::wstring> ThisPcDrivesView::DiagnoseLockingProcessesWithRestartManager(
+    wchar_t drive_letter) {
+    std::vector<std::wstring> process_names;
+
+    DWORD session_handle = 0;
+    wchar_t session_key[CCH_RM_SESSION_KEY + 1]{};
+    if (::RmStartSession(&session_handle, 0, session_key) != ERROR_SUCCESS) {
+        return process_names;
+    }
+
+    // Collect candidate file paths on the drive to register with Restart Manager
+    std::vector<std::wstring> candidate_paths;
+    const std::wstring root_path = {drive_letter, L':', L'\\'};
+    candidate_paths.push_back(root_path);
+
+    // Also sample top-level openable files in case RmRegisterResources needs concrete file paths
+    WIN32_FIND_DATAW ffd{};
+    const std::wstring pattern = root_path + L"*";
+    HANDLE hfind = ::FindFirstFileExW(
+        pattern.c_str(),
+        FindExInfoBasic,
+        &ffd,
+        FindExSearchNameMatch,
+        nullptr,
+        FIND_FIRST_EX_LARGE_FETCH);
+    if (hfind != INVALID_HANDLE_VALUE) {
+        do {
+            const std::wstring_view name(ffd.cFileName);
+            if (name == L"." || name == L"..") {
+                continue;
+            }
+            if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                candidate_paths.push_back(root_path + std::wstring(name));
+            } else if (candidate_paths.size() < 48) {
+                // Check immediate child files of top-level folder
+                const std::wstring sub_dir = root_path + std::wstring(name) + L"\\";
+                WIN32_FIND_DATAW sub_ffd{};
+                HANDLE hsub = ::FindFirstFileExW(
+                    (sub_dir + L"*").c_str(),
+                    FindExInfoBasic,
+                    &sub_ffd,
+                    FindExSearchNameMatch,
+                    nullptr,
+                    0);
+                if (hsub != INVALID_HANDLE_VALUE) {
+                    do {
+                        const std::wstring_view sname(sub_ffd.cFileName);
+                        if (sname != L"." && sname != L".." &&
+                            (sub_ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                            candidate_paths.push_back(sub_dir + std::wstring(sname));
+                        }
+                    } while (candidate_paths.size() < 64 && ::FindNextFileW(hsub, &sub_ffd));
+                    ::FindClose(hsub);
+                }
+            }
+        } while (candidate_paths.size() < 64 && ::FindNextFileW(hfind, &ffd));
+        ::FindClose(hfind);
+    }
+
+    std::vector<LPCWSTR> raw_ptrs;
+    raw_ptrs.reserve(candidate_paths.size());
+    for (const auto& p : candidate_paths) {
+        raw_ptrs.push_back(p.c_str());
+    }
+
+    if (::RmRegisterResources(
+            session_handle,
+            static_cast<UINT>(raw_ptrs.size()),
+            raw_ptrs.data(),
+            0,
+            nullptr,
+            0,
+            nullptr) == ERROR_SUCCESS) {
+        UINT proc_info_needed = 0;
+        UINT proc_info_count = 16;
+        DWORD reboot_reasons = RmRebootReasonNone;
+        std::vector<RM_PROCESS_INFO> proc_infos(proc_info_count);
+
+        DWORD rm_res = ::RmGetList(
+            session_handle,
+            &proc_info_needed,
+            &proc_info_count,
+            proc_infos.data(),
+            &reboot_reasons);
+        if (rm_res == ERROR_MORE_DATA && proc_info_needed > 0) {
+            proc_info_count = proc_info_needed;
+            proc_infos.resize(proc_info_count);
+            rm_res = ::RmGetList(
+                session_handle,
+                &proc_info_needed,
+                &proc_info_count,
+                proc_infos.data(),
+                &reboot_reasons);
+        }
+
+        if (rm_res == ERROR_SUCCESS) {
+            const DWORD self_pid = ::GetCurrentProcessId();
+            for (UINT i = 0; i < proc_info_count; ++i) {
+                if (proc_infos[i].Process.dwProcessId == self_pid) {
+                    continue;
+                }
+                std::wstring app_name = proc_infos[i].strAppName;
+                // Try to resolve EXE image name (e.g. WINWORD.EXE) for clear diagnostic output
+                HANDLE hproc = ::OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION,
+                    FALSE,
+                    proc_infos[i].Process.dwProcessId);
+                if (hproc) {
+                    wchar_t exe_path[MAX_PATH]{};
+                    DWORD cch = MAX_PATH;
+                    if (::QueryFullProcessImageNameW(hproc, 0, exe_path, &cch)) {
+                        std::filesystem::path p(exe_path);
+                        std::wstring fname = p.filename().wstring();
+                        if (!fname.empty()) {
+                            if (!app_name.empty() && app_name != fname) {
+                                app_name += L" (" + fname + L")";
+                            } else {
+                                app_name = std::move(fname);
+                            }
+                        }
+                    }
+                    ::CloseHandle(hproc);
+                }
+
+                if (!app_name.empty() &&
+                    std::find(process_names.begin(), process_names.end(), app_name) ==
+                        process_names.end()) {
+                    process_names.push_back(std::move(app_name));
+                }
+            }
+        }
+    }
+
+    ::RmEndSession(session_handle);
+    return process_names;
+}
+
+void ThisPcDrivesView::EjectDriveSafelyAsync(wchar_t drive_letter) {
+    const wchar_t upper_letter = static_cast<wchar_t>(::towupper(drive_letter));
+
+    // Step 1: Internal Handle Automatic Yielding
+    // Redirect all tabs on this removable drive back to "This PC", stop directory watchers,
+    // and unload any active preview handler before requesting hardware eject.
+    if (on_prepare_eject_) {
+        on_prepare_eject_(upper_letter);
+    }
+
+    if (!thread_pool_ || !event_bus_) {
+        return;
+    }
+
+    // Step 2: Hardware Eject & Restart Manager Occupation Diagnostics
+    const auto alive = alive_token_;
+    std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+    core::EventBus* const ev_bus = event_bus_;
+    thread_pool_->SubmitMta([weak_self, alive, ev_bus, upper_letter]() {
+        if (!alive || !alive->load(std::memory_order_acquire) || !ev_bus) {
+            return;
+        }
+        const wchar_t root[4]{upper_letter, L':', L'\\', L'\0'};
+        const bool is_cdrom = (::GetDriveTypeW(root) == DRIVE_CDROM);
+        const bool ejected = TryEjectDriveHardware(upper_letter);
+        const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+
+        if (ejected) {
+            events::ShowMiniOsdEvent osd{};
+            osd.kind = events::MiniOsdKind::ToastWarning;
+            osd.durationMs = 1500;
+            if (is_cdrom) {
+                osd.messageText = is_en
+                                      ? (std::wstring(L"Ejected drive (") + upper_letter + L":)")
+                                      : (std::wstring(ZhUi(L"已弹出驱动器 (")) + upper_letter + L":)");
+            } else {
+                osd.messageText = is_en
+                                      ? (std::wstring(L"Safe to Remove Hardware (") + upper_letter + L":)")
+                                      : (std::wstring(ZhUi(L"已安全弹出可移动磁盘 (")) + upper_letter + L":)");
+            }
+            ev_bus->PostToMainThread(std::move(osd));
+            ev_bus->PostCallbackToMainThread([weak_self, alive]() {
+                if (alive && alive->load(std::memory_order_acquire)) {
+                    if (auto locked = weak_self.lock()) {
+                        static_cast<ThisPcDrivesView*>(locked.get())->RefreshDrivesAsync();
+                    }
+                }
+            });
+            return;
+        }
+
+        // Eject failed -> Run Restart Manager API to pinpoint locking third-party processes
+        const std::vector<std::wstring> locking_procs =
+            DiagnoseLockingProcessesWithRestartManager(upper_letter);
+
+        std::wstring proc_list_str;
+        for (size_t i = 0; i < locking_procs.size() && i < 3; ++i) {
+            if (i > 0) {
+                proc_list_str += L"、";
+            }
+            proc_list_str += locking_procs[i];
+        }
+
+        events::ShowMiniOsdEvent osd{};
+        osd.kind = events::MiniOsdKind::ToastWarning;
+        osd.durationMs = 3000;
+        if (!proc_list_str.empty()) {
+            osd.messageText = is_en
+                                  ? (L"Cannot eject: Device is in use by " + proc_list_str)
+                                  : (std::wstring(ZhUi(L"无法弹出：设备正被 ")) + proc_list_str + std::wstring(ZhUi(L" 占用")));
+        } else {
+            osd.messageText = is_en
+                                  ? (std::wstring(L"Cannot eject: Drive (") + upper_letter +
+                                     L":) is currently in use by another program")
+                                  : (std::wstring(ZhUi(L"无法弹出：设备 (")) + upper_letter +
+                                     std::wstring(ZhUi(L":) 正被其他程序占用")));
+        }
+        ev_bus->PostToMainThread(std::move(osd));
+    });
+}
+
+void ThisPcDrivesView::DisconnectNetworkDriveAsync(wchar_t drive_letter) {
+    const wchar_t upper_letter = static_cast<wchar_t>(::towupper(drive_letter));
+    if (upper_letter < L'A' || upper_letter > L'Z') {
+        return;
+    }
+
+    if (on_prepare_eject_) {
+        on_prepare_eject_(upper_letter);
+    }
+
+    if (!thread_pool_ || !event_bus_) {
+        return;
+    }
+
+    const auto alive = alive_token_;
+    std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+    core::EventBus* const ev_bus = event_bus_;
+    thread_pool_->SubmitSta([weak_self, alive, ev_bus, upper_letter]() {
+        if (!alive || !alive->load(std::memory_order_acquire) || !ev_bus) {
+            return;
+        }
+        const wchar_t local_name[3]{upper_letter, L':', L'\0'};
+        const DWORD rc = ::WNetCancelConnection2W(local_name, CONNECT_UPDATE_PROFILE, FALSE);
+        const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+
+        events::ShowMiniOsdEvent osd{};
+        osd.kind = (rc == NO_ERROR) ? events::MiniOsdKind::ToastWarning : events::MiniOsdKind::ToastError;
+        osd.durationMs = (rc == NO_ERROR) ? 1500 : 3000;
+        if (rc == NO_ERROR) {
+            osd.messageText = is_en
+                                  ? (std::wstring(L"Disconnected network drive (") + upper_letter + L":)")
+                                  : (std::wstring(ZhUi(L"已断开网络驱动器 (")) + upper_letter + L":)");
+        } else if (rc == ERROR_OPEN_FILES) {
+            osd.messageText = is_en
+                                  ? (std::wstring(L"Cannot disconnect: Drive (") + upper_letter + L":) has open files")
+                                  : (std::wstring(ZhUi(L"无法断开：驱动器 (")) + upper_letter +
+                                     std::wstring(ZhUi(L":) 存在正在使用的文件")));
+        } else {
+            osd.messageText = is_en
+                                  ? (std::wstring(L"Failed to disconnect network drive (") + upper_letter + L":)")
+                                  : (std::wstring(ZhUi(L"断开网络驱动器失败 (")) + upper_letter + L":)");
+        }
+        ev_bus->PostToMainThread(std::move(osd));
+        if (rc == NO_ERROR) {
+            ev_bus->PostCallbackToMainThread([weak_self, alive]() {
+                if (alive && alive->load(std::memory_order_acquire)) {
+                    if (auto locked = weak_self.lock()) {
+                        static_cast<ThisPcDrivesView*>(locked.get())->RefreshDrivesAsync();
+                    }
+                }
+            });
+        }
+    });
+}
+
+shell_view::DropTargetHitResult ThisPcDrivesView::HitTestOleDropTarget(PointF window_pos_dip) {
+    shell_view::DropTargetHitResult result{};
+    const PointF local_pt = WindowToLocal(window_pos_dip);
+    if (!ContainsLocalPoint(local_pt)) {
+        ClearOleDragHover();
+        return result;
+    }
+
+    std::optional<size_t> next_qf_hov;
+    std::optional<size_t> next_drv_hov;
+
+    const auto qf_idx = HitTestQuickFolderIndex(local_pt);
+    if (qf_idx.has_value() && *qf_idx < quick_folders_.size()) {
+        next_qf_hov = qf_idx;
+        result.kind = shell_view::DropEntityKind::SubFolderItem;
+        result.target_path = quick_folders_[*qf_idx].target_path;
+        result.target_display_name = quick_folders_[*qf_idx].display_title;
+    } else {
+        const auto hit_idx = HitTestCardIndex(local_pt);
+        if (hit_idx.has_value() && *hit_idx < drives_.size()) {
+            const auto& drv = drives_[*hit_idx];
+            if (drv.bitlocker_state != DriveBitLockerState::Locked && !drv.is_offline_or_timeout) {
+                next_drv_hov = hit_idx;
+                result.kind = shell_view::DropEntityKind::SubFolderItem;
+                result.target_path = drv.root_path;
+                result.target_display_name = drv.display_title;
+            }
+        }
+    }
+
+    if (hovered_quick_folder_index_ != next_qf_hov ||
+        hovered_index_ != next_drv_hov ||
+        hovered_eject_index_.has_value()) {
+        hovered_quick_folder_index_ = next_qf_hov;
+        hovered_index_ = next_drv_hov;
+        hovered_eject_index_.reset();
+        Invalidate();
+    }
+    return result;
+}
+
+void ThisPcDrivesView::ClearOleDragHover() noexcept {
+    if (hovered_quick_folder_index_.has_value() ||
+        hovered_index_.has_value() ||
+        hovered_eject_index_.has_value()) {
+        hovered_quick_folder_index_.reset();
+        hovered_index_.reset();
+        hovered_eject_index_.reset();
+        Invalidate();
+    }
+}
+
+void ThisPcDrivesView::Arrange(const RectF& final_rect_dip) {
+    Widget::Arrange(final_rect_dip);
+    PopulateQuickFolders();
+    LayoutDriveCards();
+
+    if (v_scrollbar_) {
+        const float sb_w = ui::ScrollBarControl::kTrackSlotThicknessDip;
+        v_scrollbar_->Arrange(RectF::FromXYWH(
+             (std::max)(0.0f, final_rect_dip.Width() - sb_w),
+            0.0f,
+            sb_w,
+            final_rect_dip.Height()));
+        v_scrollbar_->SetMetrics(total_content_height_dip_, final_rect_dip.Height(), scroll_offset_y_dip_);
+        scroll_offset_y_dip_ = v_scrollbar_->GetScrollOffset();
+        v_scrollbar_->SetVisible(v_scrollbar_->IsScrollable());
+    }
+}
+
+void ThisPcDrivesView::LayoutDriveCards() {
+    const float view_w = GetBounds().Width();
+    const float avail_w = (std::max)(
+        kTileWidthDip,
+        view_w - kContentPaddingDip * 2.0f - ui::ScrollBarControl::kTrackSlotThicknessDip);
+
+    const float start_x = kContentPaddingDip;
+    float cur_y = 14.0f;
+
+    // 1. Quick Folders Section ("文件夹 (6)")
+    if (!quick_folders_.empty()) {
+        folders_header_rect_doc_ = RectF::FromXYWH(start_x, cur_y, avail_w, 30.0f);
+        cur_y += kSectionHeaderHeightDip;
+
+        if (folders_section_expanded_) {
+            const int32_t qf_cols = (std::max)(
+                1,
+                static_cast<int32_t>((avail_w + 10.0f) / (kQuickFolderTileWidthDip + 10.0f)));
+            for (size_t i = 0; i < quick_folders_.size(); ++i) {
+                const int32_t col = static_cast<int32_t>(i) % qf_cols;
+                const int32_t row = static_cast<int32_t>(i) / qf_cols;
+                const float x = start_x + static_cast<float>(col) * (kQuickFolderTileWidthDip + 10.0f);
+                const float y = cur_y + static_cast<float>(row) * (kQuickFolderTileHeightDip + 10.0f);
+                quick_folders_[i].card_rect_local =
+                    RectF::FromXYWH(x, y, kQuickFolderTileWidthDip, kQuickFolderTileHeightDip);
+            }
+            const int32_t qf_rows =
+                (static_cast<int32_t>(quick_folders_.size()) + qf_cols - 1) / qf_cols;
+            cur_y += static_cast<float>(qf_rows) * (kQuickFolderTileHeightDip + 10.0f) + 10.0f;
+        } else {
+            for (auto& qf : quick_folders_) {
+                qf.card_rect_local = {};
+            }
+            cur_y += 6.0f;
+        }
+    } else {
+        folders_header_rect_doc_ = {};
+    }
+
+    // 2. Devices and Drives Section ("设备和驱动器 (N)")
+    drives_header_rect_doc_ = RectF::FromXYWH(start_x, cur_y, avail_w, 30.0f);
+    cur_y += kSectionHeaderHeightDip;
+
+    if (drives_section_expanded_) {
+        const int32_t cols = (std::max)(
+            1,
+            static_cast<int32_t>((avail_w + kTileGapDip) / (kTileWidthDip + kTileGapDip)));
+
+        for (size_t i = 0; i < drives_.size(); ++i) {
+            const int32_t col = static_cast<int32_t>(i) % cols;
+            const int32_t row = static_cast<int32_t>(i) / cols;
+
+            const float x = start_x + static_cast<float>(col) * (kTileWidthDip + kTileGapDip);
+            const float y = cur_y + static_cast<float>(row) * (kTileHeightDip + kTileGapDip);
+            drives_[i].card_rect_local = RectF::FromXYWH(x, y, kTileWidthDip, kTileHeightDip);
+
+            if (drives_[i].is_removable_ejectable) {
+                drives_[i].eject_btn_rect_local = RectF::FromXYWH(
+                    drives_[i].card_rect_local.right - 32.0f,
+                    drives_[i].card_rect_local.top + 8.0f,
+                    24.0f,
+                    24.0f);
+            } else {
+                drives_[i].eject_btn_rect_local = {};
+            }
+        }
+
+        const int32_t total_rows =
+            drives_.empty()
+                ? 1
+                : ((static_cast<int32_t>(drives_.size()) + cols - 1) / cols);
+        cur_y += static_cast<float>(total_rows) * (kTileHeightDip + kTileGapDip);
+    } else {
+        for (auto& d : drives_) {
+            d.card_rect_local = {};
+            d.eject_btn_rect_local = {};
+        }
+    }
+
+    total_content_height_dip_ = cur_y + kContentPaddingDip;
+
+    if (v_scrollbar_) {
+        v_scrollbar_->SetMetrics(total_content_height_dip_, GetBounds().Height(), scroll_offset_y_dip_);
+        scroll_offset_y_dip_ = v_scrollbar_->GetScrollOffset();
+        v_scrollbar_->SetVisible(v_scrollbar_->IsScrollable());
+    }
+}
+
+std::optional<size_t> ThisPcDrivesView::HitTestQuickFolderIndex(PointF local_pos_dip) const noexcept {
+    if (!folders_section_expanded_) {
+        return std::nullopt;
+    }
+    const PointF doc_pt{local_pos_dip.x, local_pos_dip.y + scroll_offset_y_dip_};
+    for (size_t i = 0; i < quick_folders_.size(); ++i) {
+        if (quick_folders_[i].card_rect_local.Contains(doc_pt)) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<size_t> ThisPcDrivesView::HitTestCardIndex(PointF local_pos_dip) const noexcept {
+    if (!drives_section_expanded_) {
+        return std::nullopt;
+    }
+    const PointF doc_pt{local_pos_dip.x, local_pos_dip.y + scroll_offset_y_dip_};
+    for (size_t i = 0; i < drives_.size(); ++i) {
+        if (drives_[i].card_rect_local.Contains(doc_pt)) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+bool ThisPcDrivesView::HitTestCardEjectButton(size_t card_index, PointF local_pos_dip) const noexcept {
+    if (card_index >= drives_.size() || !drives_[card_index].is_removable_ejectable) {
+        return false;
+    }
+    const PointF doc_pt{local_pos_dip.x, local_pos_dip.y + scroll_offset_y_dip_};
+    return drives_[card_index].eject_btn_rect_local.Contains(doc_pt);
+}
+
+void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
+    if (!ctx.IsValid()) {
+        return;
+    }
+
+    const RectF local_bounds = GetLocalBounds();
+    const ColorRgba bg_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
+    const bool is_glass_mode = (bg_pri.a < 0.95f);
+    const bool is_dark_mode = (bg_pri.r < 0.5f);
+    const ColorRgba content_sheet = is_glass_mode
+        ? (is_dark_mode
+               ? ColorRgba{22.0f / 255.0f, 24.0f / 255.0f, 30.0f / 255.0f, 0.38f}
+               : ColorRgba{1.0f, 1.0f, 1.0f, 0.56f})
+        : bg_pri;
+    if (auto* bg = ctx.brushes->GetOrCreateSolidBrush(content_sheet)) {
+        ctx.dc->FillRectangle(
+            D2D1::RectF(local_bounds.left, local_bounds.top, local_bounds.right, local_bounds.bottom),
+            bg);
+    }
+
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    const ColorRgba txt_pri_col = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
+    const bool is_dark_theme = (txt_pri_col.r > 0.5f);
+
+    auto resolve_card_fill_brush = [&](bool is_sel, bool is_hov) -> ID2D1Brush* {
+        if (is_glass_mode) {
+            ColorRgba base = is_dark_theme
+                ? ColorRgba{1.0f, 1.0f, 1.0f, is_hov ? 0.095f : 0.058f}
+                : ColorRgba{1.0f, 1.0f, 1.0f, is_hov ? 0.82f : 0.68f};
+            if (is_sel) {
+                const ColorRgba sel = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+                const float mix = is_hov ? 0.24f : 0.18f;
+                base = ColorRgba{
+                    LerpFloat(base.r, sel.r, mix),
+                    LerpFloat(base.g, sel.g, mix),
+                    LerpFloat(base.b, sel.b, mix),
+                    is_dark_theme ? (is_hov ? 0.18f : 0.14f) : (is_hov ? 0.84f : 0.72f),
+                };
+            }
+            return ctx.brushes->GetOrCreateSolidBrush(base);
+        }
+
+        ColorRgba base = ctx.brushes->GetBrushColor(ThemeBrushRole::BgElevated);
+        if (is_sel) {
+            const ColorRgba sel = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+            const float mix = is_hov ? 0.24f : 0.18f;
+            base = ColorRgba{
+                LerpFloat(base.r, sel.r, mix),
+                LerpFloat(base.g, sel.g, mix),
+                LerpFloat(base.b, sel.b, mix),
+                (std::max)(base.a, 0.94f),
+            };
+        } else if (is_hov || !is_dark_theme) {
+            const ColorRgba target = is_dark_theme
+                ? ColorRgba{1.0f, 1.0f, 1.0f, 1.0f}
+                : ColorRgba{0.0f, 0.0f, 0.0f, 1.0f};
+            const float mix = is_dark_theme ? 0.055f : (is_hov ? 0.055f : 0.030f);
+            base = ColorRgba{
+                LerpFloat(base.r, target.r, mix),
+                LerpFloat(base.g, target.g, mix),
+                LerpFloat(base.b, target.b, mix),
+                (std::max)(base.a, 0.94f),
+            };
+        }
+        return ctx.brushes->GetOrCreateSolidBrush(base);
+    };
+
+    auto draw_section_header = [&](const RectF& doc_rc, const std::wstring& title, bool expanded) {
+        if (doc_rc.IsEmpty()) {
+            return;
+        }
+        const RectF hdr_rc = doc_rc.Offset(0.0f, -scroll_offset_y_dip_);
+        if (hdr_rc.bottom < 0.0f || hdr_rc.top > local_bounds.Height()) {
+            return;
+        }
+        const RectF chev_rc = RectF::FromXYWH(hdr_rc.left, hdr_rc.top + 5.0f, 20.0f, 20.0f);
+        ctx.brushes->DrawIconGlyph(
+            ctx.dc,
+            expanded ? FluentIconGlyph::ChevronDown : FluentIconGlyph::ChevronRight,
+            chev_rc,
+            ThemeBrushRole::TextSecondary,
+            10.5f);
+
+        float text_end_x = hdr_rc.left + 26.0f;
+        if (auto layout = ctx.brushes->CreateTextLayout(
+                title,
+                TextFormatRole::BodyStrong,
+                (std::max)(80.0f, hdr_rc.Width() - 32.0f),
+                hdr_rc.Height(),
+                true)) {
+            ctx.dc->DrawTextLayout(
+                D2D1::Point2F(hdr_rc.left + 24.0f, hdr_rc.top),
+                layout.Get(),
+                ctx.brushes->GetBrush(ThemeBrushRole::TextPrimary),
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            DWRITE_TEXT_METRICS tm{};
+            if (SUCCEEDED(layout->GetMetrics(&tm))) {
+                text_end_x = hdr_rc.left + 24.0f + tm.widthIncludingTrailingWhitespace + 12.0f;
+            }
+        }
+
+        if (text_end_x < hdr_rc.right - 8.0f) {
+            if (auto* border = ctx.brushes->GetBrush(ThemeBrushRole::BorderSubtle)) {
+                ctx.dc->DrawLine(
+                    D2D1::Point2F(text_end_x, hdr_rc.Center().y),
+                    D2D1::Point2F(hdr_rc.right - 4.0f, hdr_rc.Center().y),
+                    border,
+                    1.0f);
+            }
+        }
+    };
+
+    // 1. Paint Quick Folders Section ("文件夹 (6)")
+    if (!quick_folders_.empty()) {
+        const std::wstring qf_header =
+            (is_en ? L"Folders (" : ZhUiC(L"文件夹 (")) + std::to_wstring(quick_folders_.size()) + L")";
+        draw_section_header(folders_header_rect_doc_, qf_header, folders_section_expanded_);
+
+        if (folders_section_expanded_) {
+            // Keep single-frame curved primitives strictly below Adreno's ~20-curve VB cliff.
+            const bool use_rounded_resting_cards = (drives_.size() <= 2);
+            for (size_t i = 0; i < quick_folders_.size(); ++i) {
+                const auto& qf = quick_folders_[i];
+                const RectF rc = qf.card_rect_local.Offset(0.0f, -scroll_offset_y_dip_);
+                if (rc.IsEmpty() || rc.bottom < 0.0f || rc.top > local_bounds.Height()) {
+                    continue;
+                }
+                const bool is_sel =
+                    (selected_quick_folder_index_.has_value() && *selected_quick_folder_index_ == i);
+                const bool is_hov =
+                    (hovered_quick_folder_index_.has_value() && *hovered_quick_folder_index_ == i);
+
+                const D2D1_RECT_F card_d2d_rc = D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom);
+                if (ID2D1Brush* fill = resolve_card_fill_brush(is_sel, is_hov)) {
+                    if (use_rounded_resting_cards || is_sel || is_hov) {
+                        ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(card_d2d_rc, 8.0f, 8.0f), fill);
+                    } else {
+                        ctx.dc->FillRectangle(card_d2d_rc, fill);
+                    }
+                }
+                // Use translucent fill contrast for resting/hovered grid cards;
+                // stroke only the single selected card to avoid overflowing UMA GPU inline geometry pools.
+                if (is_sel) {
+                    if (ID2D1Brush* border_b = ctx.brushes->GetBrush(ThemeBrushRole::Accent)) {
+                        const D2D1_ROUNDED_RECT rr_stroke = D2D1::RoundedRect(
+                            D2D1::RectF(rc.left + 0.5f, rc.top + 0.5f, rc.right - 0.5f, rc.bottom - 0.5f),
+                            7.5f,
+                            7.5f);
+                        ctx.dc->DrawRoundedRectangle(rr_stroke, border_b, 1.5f);
+                    }
+                }
+
+                // Tinted icon plate (FillRectangle: zero extra curve tessellation) + crisp Fluent glyph
+                const ColorRgba ico_col = is_dark_theme ? qf.icon_color_dark : qf.icon_color_light;
+                const RectF badge_rc = RectF::FromXYWH(rc.left + 10.0f, rc.top + 10.0f, 32.0f, 32.0f);
+                if (auto* plate_b = ctx.brushes->GetOrCreateSolidBrush(ico_col.WithAlpha(0.14f))) {
+                    ctx.dc->FillRectangle(
+                        D2D1::RectF(badge_rc.left, badge_rc.top, badge_rc.right, badge_rc.bottom),
+                        plate_b);
+                }
+                if (auto* ico_b = ctx.brushes->GetOrCreateSolidBrush(ico_col)) {
+                    ctx.brushes->DrawIconGlyph(ctx.dc, qf.icon_glyph, badge_rc, ico_b, 18.0f);
+                }
+
+                const float txt_x = badge_rc.right + 10.0f;
+                const float txt_w = (std::max)(24.0f, rc.right - 10.0f - txt_x);
+                const std::wstring_view qf_title =
+                    (qf.zh_title != nullptr && qf.en_title != nullptr)
+                        ? TrZhEn(qf.zh_title, qf.en_title)
+                        : std::wstring_view(qf.display_title);
+                if (auto layout = ctx.brushes->CreateTextLayout(
+                        qf_title,
+                        TextFormatRole::BodyStrong,
+                        txt_w,
+                        rc.Height(),
+                        true)) {
+                    ctx.dc->DrawTextLayout(
+                        D2D1::Point2F(txt_x, rc.top),
+                        layout.Get(),
+                        ctx.brushes->GetBrush(ThemeBrushRole::TextPrimary),
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                }
+            }
+        }
+    }
+
+    // 2. Paint Section Header: "设备和驱动器 (N)"
+    const std::wstring header_text =
+        (is_en ? L"Devices and drives (" : ZhUiC(L"设备和驱动器 (")) +
+        std::to_wstring(drives_.size()) + L")";
+    draw_section_header(drives_header_rect_doc_, header_text, drives_section_expanded_);
+
+    if (!drives_section_expanded_) {
+        return;
+    }
+
+    // 3. Paint Grouped Win11 Drive Capacity Cards
+    const uint32_t icon_px = shell_view::ResolveTierPhysicalSizePx(
+        shell_view::IconSizeTier::Medium,
+        ctx.dpi);
+
+    for (size_t i = 0; i < drives_.size(); ++i) {
+        const auto& drv = drives_[i];
+        const RectF card_rc = drv.card_rect_local.Offset(0.0f, -scroll_offset_y_dip_);
+        if (card_rc.IsEmpty() || card_rc.bottom < 0.0f || card_rc.top > local_bounds.Height()) {
+            continue;
+        }
+
+        const bool is_sel = (selected_index_.has_value() && *selected_index_ == i);
+        const bool is_hov = (hovered_index_.has_value() && *hovered_index_ == i);
+
+        const D2D1_ROUNDED_RECT rrect = D2D1::RoundedRect(
+            D2D1::RectF(card_rc.left, card_rc.top, card_rc.right, card_rc.bottom),
+            8.0f,
+            8.0f);
+
+        if (ID2D1Brush* bg_brush = resolve_card_fill_brush(is_sel, is_hov)) {
+            ctx.dc->FillRoundedRectangle(rrect, bg_brush);
+        }
+
+        if (is_sel) {
+            if (ID2D1Brush* border_brush = ctx.brushes->GetBrush(ThemeBrushRole::Accent)) {
+                const D2D1_ROUNDED_RECT stroke_rr = D2D1::RoundedRect(
+                    D2D1::RectF(card_rc.left + 0.5f, card_rc.top + 0.5f, card_rc.right - 0.5f, card_rc.bottom - 0.5f),
+                    7.5f,
+                    7.5f);
+                ctx.dc->DrawRoundedRectangle(stroke_rr, border_brush, 1.5f);
+            }
+        }
+
+        // Crisp 40x40 DIP Drive Icon
+        const RectF icon_rc = RectF::FromXYWH(
+            card_rc.left + 14.0f,
+            card_rc.top + (card_rc.Height() - 40.0f) * 0.5f,
+            40.0f,
+            40.0f);
+        ID2D1Bitmap1* icon_bmp = nullptr;
+        if (icon_pipeline_ && !drv.is_offline_or_timeout) {
+            shell_view::IconExtractionRequest req{};
+            req.path_or_aumid = drv.root_path;
+            req.item_kind = shell_view::ShellItemKind::Directory;
+            req.target_size_px = icon_px;
+            req.allow_content_thumbnail = false;
+            std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+            const auto alive = alive_token_;
+            icon_bmp = icon_pipeline_->RequestIconAsync(
+                req,
+                core::TextureCacheTier::DynamicLru,
+                [weak_self, alive](uint64_t, ID2D1Bitmap1*) {
+                    if (alive && alive->load(std::memory_order_acquire)) {
+                        if (auto locked = weak_self.lock()) {
+                            locked->Invalidate();
+                        }
+                    }
+                });
+        }
+
+        if (icon_bmp) {
+            const D2D1_SIZE_F bmp_sz = icon_bmp->GetSize();
+            const RectF draw_rc = ui::LayoutEngine::FitBitmapRectInSlot(
+                icon_rc, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Center, ctx.dpi);
+            const D2D1_RECT_F d2d_rc = D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom);
+            ctx.dc->DrawBitmap(
+                icon_bmp,
+                &d2d_rc,
+                drv.is_offline_or_timeout ? 0.5f : 1.0f,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                nullptr);
+        } else {
+            const FluentIconGlyph fallback = (drv.drive_type == DRIVE_REMOTE)
+                                                 ? FluentIconGlyph::NetworkGlobe
+                                                 : FluentIconGlyph::HardDrive;
+            ctx.brushes->DrawIconGlyph(
+                ctx.dc,
+                fallback,
+                icon_rc,
+                ThemeBrushRole::Accent,
+                34.0f);
+        }
+
+        // BitLocker Lock Badge on bottom-right of drive icon
+        if (drv.bitlocker_state == DriveBitLockerState::Locked) {
+            const RectF badge_rc = RectF::FromXYWH(icon_rc.right - 16.0f, icon_rc.bottom - 16.0f, 16.0f, 16.0f);
+            ctx.dc->FillEllipse(
+                D2D1::Ellipse(
+                    D2D1::Point2F(badge_rc.Center().x, badge_rc.Center().y),
+                    9.0f,
+                    9.0f),
+                ctx.brushes->GetBrush(ThemeBrushRole::BgElevated));
+            ctx.brushes->DrawIconGlyph(
+                ctx.dc,
+                FluentIconGlyph::Lock,
+                badge_rc,
+                ThemeBrushRole::Warning,
+                11.0f);
+        }
+
+        // Right-side content zone
+        const float text_left = icon_rc.right + 14.0f;
+        const float text_right = drv.is_removable_ejectable
+                                     ? (card_rc.right - 36.0f)
+                                     : (card_rc.right - 14.0f);
+        const float text_w = (std::max)(40.0f, text_right - text_left);
+
+        // Bold Drive Title: "本地磁盘 (C:)" (suppress underneath InlineRenameController edit box when actively renaming)
+        const bool is_renaming_drive =
+            rename_controller_.IsRenaming() &&
+            _wcsicmp(rename_controller_.GetActiveTarget().full_path_or_id.c_str(), drv.root_path.c_str()) == 0;
+        if (!is_renaming_drive) {
+            if (auto title_layout = ctx.brushes->CreateTextLayout(
+                    drv.display_title,
+                    TextFormatRole::BodyStrong,
+                    text_w,
+                    20.0f,
+                    true)) {
+                ctx.dc->DrawTextLayout(
+                    D2D1::Point2F(text_left, card_rc.top + 13.0f),
+                    title_layout.Get(),
+                    ctx.brushes->GetBrush(ThemeBrushRole::TextPrimary),
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            }
+        }
+
+        // Crisp 7 DIP Usage Bar (FillRectangle: Win11-style flat capacity bar, zero curve tessellation)
+        const RectF bar_track_rc = RectF::FromXYWH(
+            text_left,
+            card_rc.top + 39.0f,
+            card_rc.right - 14.0f - text_left,
+            7.0f);
+        const ColorRgba track_col = is_dark_theme
+            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.14f}
+            : ColorRgba{0.0f, 0.0f, 0.0f, 0.10f};
+        if (auto* track_b = ctx.brushes->GetOrCreateSolidBrush(track_col)) {
+            ctx.dc->FillRectangle(
+                D2D1::RectF(bar_track_rc.left, bar_track_rc.top, bar_track_rc.right, bar_track_rc.bottom),
+                track_b);
+        }
+
+        if (drv.capacity_ready && drv.used_ratio > 0.0f) {
+            const float fill_w = (std::max)(4.0f, bar_track_rc.Width() * drv.used_ratio);
+            const ThemeBrushRole fill_role = drv.is_low_space_danger
+                                                 ? ThemeBrushRole::Danger
+                                                 : ThemeBrushRole::Accent;
+            if (auto* fill_b = ctx.brushes->GetBrush(fill_role)) {
+                ctx.dc->FillRectangle(
+                    D2D1::RectF(
+                        bar_track_rc.left,
+                        bar_track_rc.top,
+                        (std::min)(bar_track_rc.right, bar_track_rc.left + fill_w),
+                        bar_track_rc.bottom),
+                    fill_b);
+            }
+        }
+
+        // Secondary Label: "XX.X GB 可用，共 XXX GB"
+        if (auto cap_layout = ctx.brushes->CreateTextLayout(
+                drv.capacity_text,
+                TextFormatRole::Caption,
+                bar_track_rc.Width(),
+                18.0f,
+                true)) {
+            ctx.dc->DrawTextLayout(
+                D2D1::Point2F(text_left, card_rc.top + 51.0f),
+                cap_layout.Get(),
+                ctx.brushes->GetBrush(ThemeBrushRole::TextSecondary),
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        }
+
+        // Inline Eject Button for Removable / USB Drives
+        if (drv.is_removable_ejectable) {
+            const RectF ej_rc = drv.eject_btn_rect_local.Offset(0.0f, -scroll_offset_y_dip_);
+            const bool ej_hov = (hovered_eject_index_.has_value() && *hovered_eject_index_ == i);
+            if (ej_hov) {
+                ctx.dc->FillRoundedRectangle(
+                    D2D1::RoundedRect(
+                        D2D1::RectF(ej_rc.left, ej_rc.top, ej_rc.right, ej_rc.bottom),
+                        5.0f,
+                        5.0f),
+                    ctx.brushes->GetBrush(ThemeBrushRole::HoverOverlay));
+            }
+            ctx.brushes->DrawIconGlyph(
+                ctx.dc,
+                FluentIconGlyph::ArrowUp,
+                ej_rc,
+                ej_hov ? ThemeBrushRole::Accent : ThemeBrushRole::TextSecondary,
+                13.0f);
+        }
+    }
+}
+
+void ThisPcDrivesView::OnMouseMove(ui::MouseEvent& event) {
+    if (v_scrollbar_) {
+        const bool near_sb =
+            (GetBounds().Width() - event.local_pos_dip.x) <= 28.0f;
+        v_scrollbar_->SetProximityExpanded(near_sb);
+    }
+
+    const auto qf_hit = HitTestQuickFolderIndex(event.local_pos_dip);
+    const auto hit = qf_hit.has_value() ? std::nullopt : HitTestCardIndex(event.local_pos_dip);
+    std::optional<size_t> ej_hit;
+    if (hit.has_value() && HitTestCardEjectButton(*hit, event.local_pos_dip)) {
+        ej_hit = *hit;
+    }
+
+    if (qf_hit != hovered_quick_folder_index_ ||
+        hit != hovered_index_ ||
+        ej_hit != hovered_eject_index_) {
+        hovered_quick_folder_index_ = qf_hit;
+        hovered_index_ = hit;
+        hovered_eject_index_ = ej_hit;
+        if (ej_hit.has_value()) {
+            SetTooltipText(TrZhEnC(L"安全弹出", L"Safe Eject"));
+        } else {
+            SetTooltipText(L"");
+        }
+        Invalidate();
+    }
+}
+
+void ThisPcDrivesView::OnMouseLeave(ui::MouseEvent& event) {
+    (void)event;
+    if (v_scrollbar_) {
+        v_scrollbar_->SetProximityExpanded(false);
+    }
+    if (hovered_quick_folder_index_.has_value() ||
+        hovered_index_.has_value() ||
+        hovered_eject_index_.has_value()) {
+        hovered_quick_folder_index_.reset();
+        hovered_index_.reset();
+        hovered_eject_index_.reset();
+        Invalidate();
+    }
+}
+
+void ThisPcDrivesView::OnMouseDown(ui::MouseEvent& event) {
+    RequestFocus();
+    const PointF doc_pt{event.local_pos_dip.x, event.local_pos_dip.y + scroll_offset_y_dip_};
+
+    if (event.button == ui::MouseButton::Left) {
+        if (!folders_header_rect_doc_.IsEmpty() && folders_header_rect_doc_.Contains(doc_pt)) {
+            folders_section_expanded_ = !folders_section_expanded_;
+            LayoutDriveCards();
+            Invalidate();
+            event.handled = true;
+            return;
+        }
+        if (!drives_header_rect_doc_.IsEmpty() && drives_header_rect_doc_.Contains(doc_pt)) {
+            drives_section_expanded_ = !drives_section_expanded_;
+            LayoutDriveCards();
+            Invalidate();
+            event.handled = true;
+            return;
+        }
+    }
+
+    const auto qf_hit = HitTestQuickFolderIndex(event.local_pos_dip);
+    if (qf_hit.has_value()) {
+        if (event.button == ui::MouseButton::Left) {
+            if (selected_quick_folder_index_ != qf_hit || selected_index_.has_value()) {
+                selected_quick_folder_index_ = qf_hit;
+                selected_index_.reset();
+                NotifySelectionSummary();
+                Invalidate();
+            }
+            event.handled = true;
+            return;
+        }
+        if (event.button == ui::MouseButton::Middle) {
+            selected_quick_folder_index_ = qf_hit;
+            selected_index_.reset();
+            NotifySelectionSummary();
+            if (on_navigate_drive_) {
+                on_navigate_drive_(
+                    quick_folders_[*qf_hit].target_path,
+                    SidebarOpenDisposition::NewBackgroundTab);
+            }
+            event.handled = true;
+            return;
+        }
+    }
+
+    const auto hit = HitTestCardIndex(event.local_pos_dip);
+
+    if (event.button == ui::MouseButton::Left) {
+        if (hit.has_value() && HitTestCardEjectButton(*hit, event.local_pos_dip)) {
+            EjectDriveSafelyAsync(drives_[*hit].drive_letter);
+            event.handled = true;
+            return;
+        }
+        if (selected_index_ != hit || selected_quick_folder_index_.has_value()) {
+            selected_index_ = hit;
+            selected_quick_folder_index_.reset();
+            NotifySelectionSummary();
+            Invalidate();
+        }
+        event.handled = true;
+    } else if (event.button == ui::MouseButton::Middle && hit.has_value()) {
+        selected_index_ = hit;
+        selected_quick_folder_index_.reset();
+        NotifySelectionSummary();
+        ActivateDriveAtIndex(*hit, SidebarOpenDisposition::NewBackgroundTab);
+        event.handled = true;
+    }
+}
+
+void ThisPcDrivesView::OnMouseUp(ui::MouseEvent& event) {
+    if (event.button == ui::MouseButton::Right) {
+        POINT pt{
+            static_cast<LONG>(event.window_pos_dip.x),
+            static_cast<LONG>(event.window_pos_dip.y)};
+        if (GetHost() && GetHost()->GetHwnd()) {
+            const uint32_t dpi = GetHost()->GetDpi();
+            pt.x = DipToPhysical(event.window_pos_dip.x, dpi);
+            pt.y = DipToPhysical(event.window_pos_dip.y, dpi);
+            ::ClientToScreen(GetHost()->GetHwnd(), &pt);
+        }
+
+        const auto hit = HitTestCardIndex(event.local_pos_dip);
+        if (hit.has_value()) {
+            selected_index_ = hit;
+            selected_quick_folder_index_.reset();
+            NotifySelectionSummary();
+            Invalidate();
+            ShowDriveContextMenu(*hit, PointI{pt.x, pt.y}, nullptr);
+        } else {
+            if (selected_index_.has_value() || selected_quick_folder_index_.has_value()) {
+                selected_index_.reset();
+                selected_quick_folder_index_.reset();
+                NotifySelectionSummary();
+                Invalidate();
+            }
+            ShowBackgroundContextMenu(PointI{pt.x, pt.y}, nullptr);
+        }
+        event.handled = true;
+    }
+}
+
+void ThisPcDrivesView::OnMouseDoubleClick(ui::MouseEvent& event) {
+    if (event.button != ui::MouseButton::Left) {
+        return;
+    }
+
+    SidebarOpenDisposition disp = SidebarOpenDisposition::CurrentTab;
+    if (ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl)) {
+        disp = SidebarOpenDisposition::NewBackgroundTab;
+    } else if (ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift)) {
+        disp = SidebarOpenDisposition::NewWindow;
+    }
+
+    const auto qf_hit = HitTestQuickFolderIndex(event.local_pos_dip);
+    if (qf_hit.has_value() && *qf_hit < quick_folders_.size()) {
+        if (on_navigate_drive_) {
+            on_navigate_drive_(quick_folders_[*qf_hit].target_path, disp);
+        }
+        event.handled = true;
+        return;
+    }
+
+    const auto hit = HitTestCardIndex(event.local_pos_dip);
+    if (!hit.has_value()) {
+        return;
+    }
+    if (HitTestCardEjectButton(*hit, event.local_pos_dip)) {
+        return;
+    }
+
+    ActivateDriveAtIndex(*hit, disp);
+    event.handled = true;
+}
+
+void ThisPcDrivesView::OnMouseWheel(ui::MouseEvent& event) {
+    if (!v_scrollbar_ || !v_scrollbar_->IsScrollable()) {
+        return;
+    }
+    const float next_y = std::clamp(
+        scroll_offset_y_dip_ - event.wheel_delta * 48.0f,
+        0.0f,
+        v_scrollbar_->GetMaxScrollOffset());
+    if (std::abs(next_y - scroll_offset_y_dip_) > 0.1f) {
+        scroll_offset_y_dip_ = next_y;
+        v_scrollbar_->SetScrollOffset(scroll_offset_y_dip_);
+        Invalidate();
+    }
+    event.handled = true;
+}
+
+void ThisPcDrivesView::OnKeyDown(ui::KeyEvent& event) {
+    if (rename_controller_.IsRenaming() && rename_controller_.HandleKeyDown(event)) {
+        return;
+    }
+
+    const bool ctrl = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl);
+    const bool shift = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+    const bool alt = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Alt);
+
+    if (event.virtual_key == VK_F5) {
+        RefreshDrivesAsync();
+        event.handled = true;
+        return;
+    }
+
+    if (event.virtual_key == VK_RETURN && alt && !ctrl && !shift) {
+        OpenPropertiesForSelectionOrThisPc();
+        event.handled = true;
+        return;
+    }
+
+    if (event.virtual_key == VK_APPS || (event.virtual_key == VK_F10 && shift && !ctrl && !alt)) {
+        if (GetHost() != nullptr && GetHost()->GetHwnd() != nullptr) {
+            const uint32_t dpi = GetHost()->GetDpi();
+            PointF target_win_pt = LocalToWindow(PointF{24.0f, 24.0f});
+            if (selected_index_.has_value() && *selected_index_ < drives_.size()) {
+                const RectF card_local = drives_[*selected_index_].card_rect_local.Offset(0.0f, -scroll_offset_y_dip_);
+                target_win_pt = LocalToWindow(PointF{card_local.left + 36.0f, card_local.top + 36.0f});
+            }
+            POINT pt{DipToPhysical(target_win_pt.x, dpi), DipToPhysical(target_win_pt.y, dpi)};
+            ::ClientToScreen(GetHost()->GetHwnd(), &pt);
+            if (selected_index_.has_value() && *selected_index_ < drives_.size()) {
+                ShowDriveContextMenu(*selected_index_, PointI{pt.x, pt.y}, nullptr);
+            } else {
+                ShowBackgroundContextMenu(PointI{pt.x, pt.y}, nullptr);
+            }
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (drives_.empty()) {
+        return;
+    }
+
+    if (event.virtual_key == VK_F2 && selected_index_.has_value() &&
+        *selected_index_ < drives_.size()) {
+        if (BeginInlineRenameDrive(*selected_index_)) {
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (ctrl && !alt && !shift && event.virtual_key == 'V' &&
+        selected_index_.has_value() && *selected_index_ < drives_.size()) {
+        const auto& drv = drives_[*selected_index_];
+        if (drv.bitlocker_state != DriveBitLockerState::Locked && !drv.is_offline_or_timeout &&
+            drv.drive_type != DRIVE_CDROM && file_op_engine_ != nullptr &&
+            shell_view::FileOperationEngine::CanPasteFilesFromClipboard()) {
+            const HWND hwnd = (GetHost() != nullptr) ? GetHost()->GetHwnd() : nullptr;
+            const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+            std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+            (void)file_op_engine_->PasteFilesFromClipboardAsync(
+                drv.root_path,
+                valid_owner,
+                [weak_self](Result<shell_view::FileOperationOutcome> res) {
+                    if (res.IsOk()) {
+                        if (auto locked = weak_self.lock()) {
+                            static_cast<ThisPcDrivesView*>(locked.get())->RefreshDrivesAsync();
+                        }
+                    }
+                });
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (event.virtual_key == VK_RETURN && selected_index_.has_value() &&
+        *selected_index_ < drives_.size()) {
+        const SidebarOpenDisposition disp =
+            ctrl ? SidebarOpenDisposition::NewBackgroundTab
+                 : (shift ? SidebarOpenDisposition::NewWindow : SidebarOpenDisposition::CurrentTab);
+        ActivateDriveAtIndex(*selected_index_, disp);
+        event.handled = true;
+        return;
+    }
+
+    if (event.virtual_key == VK_LEFT || event.virtual_key == VK_UP) {
+        const size_t cur = selected_index_.value_or(0);
+        selected_index_ = (cur > 0) ? (cur - 1) : 0;
+        NotifySelectionSummary();
+        Invalidate();
+        event.handled = true;
+    } else if (event.virtual_key == VK_RIGHT || event.virtual_key == VK_DOWN) {
+        const size_t cur = selected_index_.value_or(0);
+        selected_index_ = (std::min)(drives_.size() - 1, cur + 1);
+        NotifySelectionSummary();
+        Invalidate();
+        event.handled = true;
+    }
+}
+
+void ThisPcDrivesView::ActivateDriveAtIndex(size_t index, SidebarOpenDisposition disposition) {
+    if (index >= drives_.size()) {
+        return;
+    }
+    const auto& drv = drives_[index];
+    if (drv.bitlocker_state == DriveBitLockerState::Locked) {
+        LaunchBitLockerUnlockUi(drv.drive_letter);
+        return;
+    }
+    if (on_navigate_drive_) {
+        on_navigate_drive_(drv.root_path, disposition);
+    }
+}
+
+bool ThisPcDrivesView::BeginInlineRenameDrive(size_t index) {
+    if (index >= drives_.size() || !file_op_engine_) {
+        return false;
+    }
+    const auto& drv = drives_[index];
+    if (drv.drive_type == DRIVE_CDROM || drv.drive_type == DRIVE_REMOTE ||
+        drv.bitlocker_state == DriveBitLockerState::Locked || drv.is_offline_or_timeout) {
+        return false;
+    }
+
+    const RectF card_rc = drv.card_rect_local.Offset(0.0f, -scroll_offset_y_dip_);
+    const float edit_left = card_rc.left + 72.0f;
+    const float edit_right = drv.is_removable_ejectable
+                                 ? (card_rc.right - 38.0f)
+                                 : (card_rc.right - 12.0f);
+
+    shell_view::InlineRenameTarget target{};
+    target.full_path_or_id = drv.root_path;
+    target.raw_file_name = drv.volume_label;
+    target.edit_bounds_dip = RectF::FromXYWH(
+        edit_left,
+        card_rc.top + 8.0f,
+        (std::max)(80.0f, edit_right - edit_left),
+        26.0f);
+    target.is_directory = true;
+    return rename_controller_.BeginRename(target, this);
+}
+
+void ThisPcDrivesView::LaunchBitLockerUnlockUi(wchar_t drive_letter) {
+    // Double-clicking a locked BitLocker volume opens the native unlock UI
+    const std::wstring drive_arg = {drive_letter, L':'};
+    os::LaunchRequest req{};
+    req.target = L"bdeunlock.exe";
+    req.arguments = drive_arg;
+    req.kind = os::LaunchTargetKind::Win32App;
+    os::ProcessLauncher::LaunchAsync(std::move(req));
+}
+
+void ThisPcDrivesView::ShowDriveContextMenu(
+    size_t index,
+    PointI screen_pt,
+    const ui::PopupMenuPlacement* custom_placement) {
+    if (index >= drives_.size() || GetHost() == nullptr || GetHost()->GetHwnd() == nullptr) {
+        return;
+    }
+
+    auto& popup = ui::PopupMenuWindow::Shared();
+    popup.BindServicesFromHostIfUnset(GetHost());
+
+    const HWND hwnd = GetHost()->GetHwnd();
+    const DriveTileEntry drv = drives_[index];
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+
+    shell_view::PinnedItemsManager* pinned_mgr =
+        context_menu_host_ ? context_menu_host_->GetPinnedManager() : nullptr;
+    shell_view::FileOperationEngine* file_op = file_op_engine_;
+    core::ThreadPool* thread_pool = thread_pool_;
+
+    auto find_drive_idx = [](ThisPcDrivesView* self, wchar_t letter) -> std::optional<size_t> {
+        for (size_t i = 0; i < self->drives_.size(); ++i) {
+            if (self->drives_[i].drive_letter == letter) {
+                return i;
+            }
+        }
+        return std::nullopt;
+    };
+
+    std::vector<ui::PopupMenuItem> items;
+
+    {
+        ui::PopupMenuItem open_it{};
+        open_it.label = is_en ? L"Open" : ZhUiC(L"打开");
+        open_it.shortcut_hint = L"Enter";
+        open_it.icon = core::FluentIconGlyph::HardDrive;
+        open_it.on_invoke = [weak_self, find_drive_idx, letter = drv.drive_letter]() {
+            if (auto locked = weak_self.lock()) {
+                auto* self = static_cast<ThisPcDrivesView*>(locked.get());
+                if (auto idx = find_drive_idx(self, letter)) {
+                    self->ActivateDriveAtIndex(*idx, SidebarOpenDisposition::CurrentTab);
+                }
+            }
+        };
+        items.push_back(std::move(open_it));
+    }
+    {
+        ui::PopupMenuItem open_tab{};
+        open_tab.label = is_en ? L"Open in new tab" : ZhUiC(L"在新标签页中打开");
+        open_tab.icon = core::FluentIconGlyph::Add;
+        open_tab.on_invoke = [weak_self, find_drive_idx, letter = drv.drive_letter]() {
+            if (auto locked = weak_self.lock()) {
+                auto* self = static_cast<ThisPcDrivesView*>(locked.get());
+                if (auto idx = find_drive_idx(self, letter)) {
+                    self->ActivateDriveAtIndex(*idx, SidebarOpenDisposition::NewForegroundTab);
+                }
+            }
+        };
+        items.push_back(std::move(open_tab));
+    }
+    {
+        ui::PopupMenuItem open_win{};
+        open_win.label = is_en ? L"Open in new window" : ZhUiC(L"在新窗口中打开");
+        open_win.icon = core::FluentIconGlyph::OpenInNewWindow;
+        open_win.on_invoke = [weak_self, find_drive_idx, letter = drv.drive_letter]() {
+            if (auto locked = weak_self.lock()) {
+                auto* self = static_cast<ThisPcDrivesView*>(locked.get());
+                if (auto idx = find_drive_idx(self, letter)) {
+                    self->ActivateDriveAtIndex(*idx, SidebarOpenDisposition::NewWindow);
+                }
+            }
+        };
+        items.push_back(std::move(open_win));
+    }
+
+    items.push_back(ui::PopupMenuItem::Separator());
+
+    if (drv.is_removable_ejectable) {
+        ui::PopupMenuItem eject_it{};
+        eject_it.label = is_en ? L"Eject" : ZhUiC(L"安全弹出");
+        eject_it.icon = core::FluentIconGlyph::ArrowUp;
+        eject_it.on_invoke = [weak_self, letter = drv.drive_letter]() {
+            if (auto locked = weak_self.lock()) {
+                static_cast<ThisPcDrivesView*>(locked.get())->EjectDriveSafelyAsync(letter);
+            }
+        };
+        items.push_back(std::move(eject_it));
+    } else if (drv.drive_type == DRIVE_CDROM) {
+        ui::PopupMenuItem eject_it{};
+        eject_it.label = is_en ? L"Eject" : ZhUiC(L"弹出");
+        eject_it.icon = core::FluentIconGlyph::ArrowUp;
+        eject_it.on_invoke = [weak_self, letter = drv.drive_letter]() {
+            if (auto locked = weak_self.lock()) {
+                static_cast<ThisPcDrivesView*>(locked.get())->EjectDriveSafelyAsync(letter);
+            }
+        };
+        items.push_back(std::move(eject_it));
+    }
+
+    if (drv.drive_type == DRIVE_REMOTE) {
+        ui::PopupMenuItem disc_it{};
+        disc_it.label = is_en ? L"Disconnect" : ZhUiC(L"断开");
+        disc_it.icon = core::FluentIconGlyph::NetworkOffline;
+        disc_it.on_invoke = [weak_self, letter = drv.drive_letter]() {
+            if (auto locked = weak_self.lock()) {
+                static_cast<ThisPcDrivesView*>(locked.get())->DisconnectNetworkDriveAsync(letter);
+            }
+        };
+        items.push_back(std::move(disc_it));
+    }
+
+    if (drv.bitlocker_state == DriveBitLockerState::Locked) {
+        ui::PopupMenuItem unlock_it{};
+        unlock_it.label = is_en ? L"Unlock Drive..." : ZhUiC(L"解锁驱动器...");
+        unlock_it.icon = core::FluentIconGlyph::Lock;
+        unlock_it.on_invoke = [weak_self, letter = drv.drive_letter]() {
+            if (auto locked = weak_self.lock()) {
+                static_cast<ThisPcDrivesView*>(locked.get())->LaunchBitLockerUnlockUi(letter);
+            }
+        };
+        items.push_back(std::move(unlock_it));
+    } else if (!drv.is_offline_or_timeout) {
+        if (drv.drive_type != DRIVE_CDROM &&
+            file_op != nullptr &&
+            shell_view::FileOperationEngine::CanPasteFilesFromClipboard()) {
+            ui::PopupMenuItem paste_it{};
+            paste_it.label = is_en ? L"Paste" : ZhUiC(L"粘贴");
+            paste_it.shortcut_hint = L"Ctrl+V";
+            paste_it.icon = core::FluentIconGlyph::Paste;
+            paste_it.on_invoke = [weak_self, file_op, root = drv.root_path, hwnd]() {
+                const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                (void)file_op->PasteFilesFromClipboardAsync(
+                    root,
+                    valid_owner,
+                    [weak_self](Result<shell_view::FileOperationOutcome> res) {
+                        if (res.IsOk()) {
+                            if (auto locked = weak_self.lock()) {
+                                static_cast<ThisPcDrivesView*>(locked.get())->RefreshDrivesAsync();
+                            }
+                        }
+                    });
+            };
+            items.push_back(std::move(paste_it));
+        }
+
+        ui::PopupMenuItem term_it{};
+        term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
+        term_it.icon = core::FluentIconGlyph::Terminal;
+        term_it.on_invoke = [root = drv.root_path]() {
+            shell_view::NativeContextMenuHost::LaunchTerminalInDirectory(root);
+        };
+        items.push_back(std::move(term_it));
+    }
+
+    if (drv.drive_type == DRIVE_FIXED || drv.drive_type == DRIVE_REMOVABLE) {
+        ui::PopupMenuItem cleanup_it{};
+        cleanup_it.label = is_en ? L"Disk Cleanup" : ZhUiC(L"磁盘清理");
+        cleanup_it.icon = core::FluentIconGlyph::Settings;
+        cleanup_it.on_invoke = [letter = drv.drive_letter]() {
+            os::LaunchRequest req{};
+            req.kind = os::LaunchTargetKind::Win32App;
+            req.target = L"cleanmgr.exe";
+            req.arguments = std::wstring(L"/d ") + letter + L":";
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+        };
+        items.push_back(std::move(cleanup_it));
+
+        if (drv.bitlocker_state != DriveBitLockerState::Locked) {
+            ui::PopupMenuItem ren_it{};
+            ren_it.label = is_en ? L"Rename" : ZhUiC(L"重命名");
+            ren_it.shortcut_hint = L"F2";
+            ren_it.icon = core::FluentIconGlyph::Rename;
+            ren_it.on_invoke = [weak_self, find_drive_idx, letter = drv.drive_letter]() {
+                if (auto locked = weak_self.lock()) {
+                    auto* self = static_cast<ThisPcDrivesView*>(locked.get());
+                    if (auto idx = find_drive_idx(self, letter)) {
+                        (void)self->BeginInlineRenameDrive(*idx);
+                    }
+                }
+            };
+            items.push_back(std::move(ren_it));
+        }
+    }
+
+    if (pinned_mgr != nullptr && !drv.root_path.empty()) {
+        const bool in_qa = pinned_mgr->IsPinned(events::PinTargetArea::QuickAccess, drv.root_path);
+        ui::PopupMenuItem qa_it{};
+        qa_it.label = in_qa ? (is_en ? L"Unpin from Quick access" : ZhUiC(L"从快速访问取消固定"))
+                            : (is_en ? L"Pin to Quick access" : ZhUiC(L"固定到快速访问"));
+        qa_it.icon = in_qa ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin;
+        qa_it.on_invoke = [pinned_mgr, root = drv.root_path, title = drv.display_title]() {
+            (void)pinned_mgr->TogglePinItem(events::PinTargetArea::QuickAccess, root, title);
+        };
+        items.push_back(std::move(qa_it));
+
+        const bool in_start = pinned_mgr->IsPinned(events::PinTargetArea::StartMenu, drv.root_path);
+        ui::PopupMenuItem start_it{};
+        start_it.label = in_start ? (is_en ? L"Unpin from Start" : ZhUiC(L"从开始菜单取消固定"))
+                                  : (is_en ? L"Pin to Start" : ZhUiC(L"固定到开始菜单"));
+        start_it.icon = in_start ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin;
+        start_it.on_invoke = [pinned_mgr, root = drv.root_path, title = drv.display_title]() {
+            (void)pinned_mgr->TogglePinItem(events::PinTargetArea::StartMenu, root, title);
+        };
+        items.push_back(std::move(start_it));
+    }
+
+    items.push_back(ui::PopupMenuItem::Separator());
+
+    if (drv.drive_type != DRIVE_REMOTE &&
+        drv.drive_type != DRIVE_CDROM &&
+        !IsSystemDriveLetter(drv.drive_letter)) {
+        ui::PopupMenuItem fmt_it{};
+        fmt_it.label = is_en ? L"Format..." : ZhUiC(L"格式化...");
+        fmt_it.icon = core::FluentIconGlyph::Delete;
+        fmt_it.is_danger = false;
+        fmt_it.on_invoke = [thread_pool, hwnd, letter = drv.drive_letter]() {
+            const UINT drive_num = static_cast<UINT>(letter - L'A');
+            auto fn = [hwnd, drive_num]() {
+                const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                (void)::SHFormatDrive(valid_owner, drive_num, SHFMT_ID_DEFAULT, 0);
+            };
+            if (thread_pool != nullptr && thread_pool->IsRunning()) {
+                thread_pool->SubmitSta(std::move(fn));
+            } else {
+                fn();
+            }
+        };
+        items.push_back(std::move(fmt_it));
+    }
+
+    {
+        ui::PopupMenuItem prop_it{};
+        prop_it.label = is_en ? L"Properties" : ZhUiC(L"属性");
+        prop_it.shortcut_hint = L"Alt+Enter";
+        prop_it.icon = core::FluentIconGlyph::Properties;
+        prop_it.on_invoke = [file_op, root = drv.root_path, hwnd]() {
+            const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+            if (file_op != nullptr) {
+                file_op->ShowNativePropertiesDialogAsync({root}, valid_owner);
+            } else {
+                ::SHObjectProperties(valid_owner, SHOP_FILEPATH, root.c_str(), nullptr);
+            }
+        };
+        items.push_back(std::move(prop_it));
+    }
+
+    if (custom_placement != nullptr) {
+        (void)popup.ShowWithPlacement(hwnd, *custom_placement, std::move(items));
+    } else {
+        (void)popup.ShowAtScreenPoint(hwnd, screen_pt, std::move(items));
+    }
+}
+
+void ThisPcDrivesView::ShowBackgroundContextMenu(
+    PointI screen_pt,
+    const ui::PopupMenuPlacement* custom_placement) {
+    if (GetHost() == nullptr || GetHost()->GetHwnd() == nullptr) {
+        return;
+    }
+
+    auto& popup = ui::PopupMenuWindow::Shared();
+    popup.BindServicesFromHostIfUnset(GetHost());
+
+    const HWND hwnd = GetHost()->GetHwnd();
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+    core::ThreadPool* thread_pool = thread_pool_;
+
+    std::vector<ui::PopupMenuItem> items;
+
+    {
+        ui::PopupMenuItem ref_it{};
+        ref_it.label = is_en ? L"Refresh" : ZhUiC(L"刷新");
+        ref_it.shortcut_hint = L"F5";
+        ref_it.icon = core::FluentIconGlyph::Refresh;
+        ref_it.on_invoke = [weak_self]() {
+            if (auto locked = weak_self.lock()) {
+                static_cast<ThisPcDrivesView*>(locked.get())->RefreshDrivesAsync();
+            }
+        };
+        items.push_back(std::move(ref_it));
+    }
+
+    items.push_back(ui::PopupMenuItem::Separator());
+
+    {
+        ui::PopupMenuItem map_it{};
+        map_it.label = is_en ? L"Map network drive..." : ZhUiC(L"映射网络驱动器...");
+        map_it.icon = core::FluentIconGlyph::NetworkGlobe;
+        map_it.on_invoke = [thread_pool, hwnd]() {
+            auto fn = [hwnd]() {
+                const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                (void)::WNetConnectionDialog(valid_owner, RESOURCETYPE_DISK);
+            };
+            if (thread_pool != nullptr && thread_pool->IsRunning()) {
+                thread_pool->SubmitSta(std::move(fn));
+            } else {
+                fn();
+            }
+        };
+        items.push_back(std::move(map_it));
+    }
+    {
+        ui::PopupMenuItem disc_it{};
+        disc_it.label = is_en ? L"Disconnect network drive..." : ZhUiC(L"断开网络驱动器...");
+        disc_it.icon = core::FluentIconGlyph::NetworkGlobe;
+        disc_it.on_invoke = [thread_pool, hwnd]() {
+            auto fn = [hwnd]() {
+                const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                (void)::WNetDisconnectDialog(valid_owner, RESOURCETYPE_DISK);
+            };
+            if (thread_pool != nullptr && thread_pool->IsRunning()) {
+                thread_pool->SubmitSta(std::move(fn));
+            } else {
+                fn();
+            }
+        };
+        items.push_back(std::move(disc_it));
+    }
+
+    items.push_back(ui::PopupMenuItem::Separator());
+
+    {
+        ui::PopupMenuItem mgmt_it{};
+        mgmt_it.label = is_en ? L"Manage" : ZhUiC(L"管理");
+        mgmt_it.icon = core::FluentIconGlyph::ShieldAdmin;
+        mgmt_it.on_invoke = []() {
+            os::LaunchRequest req{};
+            req.target = L"compmgmt.msc";
+            req.kind = os::LaunchTargetKind::Win32App;
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+        };
+        items.push_back(std::move(mgmt_it));
+    }
+    {
+        ui::PopupMenuItem disk_it{};
+        disk_it.label = is_en ? L"Disk Management" : ZhUiC(L"磁盘管理");
+        disk_it.icon = core::FluentIconGlyph::HardDrive;
+        disk_it.on_invoke = []() {
+            os::LaunchRequest req{};
+            req.target = L"diskmgmt.msc";
+            req.kind = os::LaunchTargetKind::Win32App;
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+        };
+        items.push_back(std::move(disk_it));
+    }
+    {
+        ui::PopupMenuItem dev_it{};
+        dev_it.label = is_en ? L"Device Manager" : ZhUiC(L"设备管理器");
+        dev_it.icon = core::FluentIconGlyph::Devices;
+        dev_it.on_invoke = []() {
+            os::LaunchRequest req{};
+            req.target = L"devmgmt.msc";
+            req.kind = os::LaunchTargetKind::Win32App;
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+        };
+        items.push_back(std::move(dev_it));
+    }
+    {
+        ui::PopupMenuItem term_it{};
+        term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
+        term_it.icon = core::FluentIconGlyph::Terminal;
+        term_it.on_invoke = []() {
+            shell_view::NativeContextMenuHost::LaunchTerminalInDirectory(
+                os::ProcessLauncher::ExpandEnvStrings(L"%USERPROFILE%"), false);
+        };
+        items.push_back(std::move(term_it));
+    }
+
+    items.push_back(ui::PopupMenuItem::Separator());
+
+    {
+        ui::PopupMenuItem prop_it{};
+        prop_it.label = is_en ? L"Properties" : ZhUiC(L"属性");
+        prop_it.shortcut_hint = L"Alt+Enter";
+        prop_it.icon = core::FluentIconGlyph::Properties;
+        prop_it.on_invoke = []() {
+            os::ProcessLauncher::OpenUriAsync(L"ms-settings:about");
+        };
+        items.push_back(std::move(prop_it));
+    }
+
+    if (custom_placement != nullptr) {
+        (void)popup.ShowWithPlacement(hwnd, *custom_placement, std::move(items));
+    } else {
+        (void)popup.ShowAtScreenPoint(hwnd, screen_pt, std::move(items));
+    }
+}
+
+void ThisPcDrivesView::OpenToolbarActionsMenu(const ui::PopupMenuPlacement& placement) {
+    if (selected_index_.has_value() && *selected_index_ < drives_.size()) {
+        ShowDriveContextMenu(*selected_index_, placement.anchor_pt, &placement);
+    } else {
+        ShowBackgroundContextMenu(placement.anchor_pt, &placement);
+    }
+}
+
+void ThisPcDrivesView::OpenPropertiesForSelectionOrThisPc() {
+    if (selected_index_.has_value() && *selected_index_ < drives_.size()) {
+        const auto& drv = drives_[*selected_index_];
+        const HWND hwnd = (GetHost() && GetHost()->GetHwnd() && ::IsWindow(GetHost()->GetHwnd()))
+                              ? GetHost()->GetHwnd()
+                              : nullptr;
+        if (file_op_engine_ != nullptr) {
+            file_op_engine_->ShowNativePropertiesDialogAsync({drv.root_path}, hwnd);
+        } else {
+            ::SHObjectProperties(hwnd, SHOP_FILEPATH, drv.root_path.c_str(), nullptr);
+        }
+    } else {
+        os::ProcessLauncher::OpenUriAsync(L"ms-settings:about");
+    }
+}
+
+bool ThisPcDrivesView::BeginInlineRenameSelectedDrive() {
+    if (selected_index_.has_value() && *selected_index_ < drives_.size()) {
+        return BeginInlineRenameDrive(*selected_index_);
+    }
+    return false;
+}
+
+void ThisPcDrivesView::NotifySelectionSummary() {
+    if (on_selection_summary_) {
+        on_selection_summary_(ComputeSelectionSummary());
+    }
+}
+
+} // namespace liteshell::modules::file_manager

@@ -1,0 +1,2704 @@
+#include "os/pch.h"
+#include "modules/file_manager/FileExplorerWindow.h"
+#include "modules/file_manager/ThisPcDrivesView.h"
+#include "modules/file_manager/RecycleBinView.h"
+#include "common/Constants.h"
+#include "common/Hash.h"
+#include "common/I18n.h"
+#include "os/system/FileSystemUtils.h"
+#include "os/window/ShellHooks.h"
+#include "ui/controls/PopupMenuWindow.h"
+#include <cwctype>
+#include <dwmapi.h>
+#include <propsys.h>
+#include <propkey.h>
+#include <uxtheme.h>
+#include <windowsx.h>
+
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "propsys.lib")
+#pragma comment(lib, "uxtheme.lib")
+
+namespace liteshell::modules::file_manager {
+
+namespace {
+
+constexpr UINT_PTR kTimerIdStateFlushDebounce = 0x5102;
+constexpr UINT_PTR kTimerIdNavTransitionFallback = 0x5103;
+constexpr UINT kStateDebounceTimerMs = 520;
+constexpr UINT kNavTransitionFallbackMs = 45;
+constexpr float kAutoCollapsePreviewWindowWidthDip = 640.0f;
+
+[[nodiscard]] bool NormalizedFolderPathsEqual(std::wstring_view a, std::wstring_view b) {
+    return HashNormalizedPathFnv1a64(DirectoryEnumerator::NormalizeDirectoryPath(a)) ==
+           HashNormalizedPathFnv1a64(DirectoryEnumerator::NormalizeDirectoryPath(b));
+}
+
+[[nodiscard]] bool HasNonWhitespace(std::wstring_view sv) noexcept {
+    for (wchar_t ch : sv) {
+        if (std::iswspace(static_cast<wint_t>(ch)) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool IsSpecialVirtualViewPath(std::wstring_view path) noexcept {
+    return path == shell_view::kVirtualPathThisPc ||
+           path == shell_view::kClsidThisPc ||
+           path == L"shell:ThisPCDesktopFolder" ||
+           path == L"此电脑" ||
+           path == L"本機" ||
+           path == L"此電腦" ||
+           path == L"This PC" ||
+           path == shell_view::kVirtualPathRecycleBin ||
+           path == shell_view::kClsidRecycleBin ||
+           path == L"回收站" ||
+           path == L"資源回收筒" ||
+           path == L"Recycle Bin";
+}
+
+void StampWindowAumid(HWND hwnd) noexcept {
+    if (hwnd == nullptr) {
+        return;
+    }
+    Microsoft::WRL::ComPtr<IPropertyStore> store;
+    if (SUCCEEDED(::SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&store))) && store != nullptr) {
+        PROPVARIANT pv{};
+        pv.vt = VT_LPWSTR;
+        pv.pwszVal = const_cast<PWSTR>(kFileManagerAumid);
+        (void)store->SetValue(PKEY_AppUserModel_ID, pv);
+        (void)store->Commit();
+    }
+
+    static HICON s_big_icon = nullptr;
+    static HICON s_small_icon = nullptr;
+    static std::once_flag s_icon_once;
+    std::call_once(s_icon_once, []() {
+        wchar_t win_dir[MAX_PATH]{};
+        const UINT len = ::GetWindowsDirectoryW(win_dir, MAX_PATH);
+        const std::wstring explorer_exe = (len > 0 && len < MAX_PATH)
+                                              ? (std::wstring(win_dir) + L"\\explorer.exe")
+                                              : L"C:\\Windows\\explorer.exe";
+        ::ExtractIconExW(explorer_exe.c_str(), 0, &s_big_icon, &s_small_icon, 1);
+    });
+    if (s_big_icon != nullptr) {
+        ::SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(s_big_icon));
+    }
+    if (s_small_icon != nullptr) {
+        ::SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(s_small_icon));
+    }
+}
+
+} // namespace
+
+// ============================================================================
+// ExplorerRootWidget: Root Container Handling 6 DIP Splitters & Status Bar
+// ============================================================================
+
+class FileExplorerWindow::ExplorerRootWidget : public ui::Widget {
+public:
+    explicit ExplorerRootWidget(FileExplorerWindow* owner) : owner_(owner) {
+        SetId("filemgr.root");
+    }
+
+    [[nodiscard]] ui::Widget* HitTest(PointF window_pos_dip) override {
+        if (!IsVisible() || GetOpacity() <= 0.0f) {
+            return nullptr;
+        }
+        const PointF local_pt = WindowToLocal(window_pos_dip);
+        if (owner_ != nullptr && ContainsLocalPoint(local_pt)) {
+            const bool popup_open =
+                owner_->address_bar_ && owner_->address_bar_->IsSubfolderPopupOpen();
+            if (!popup_open) {
+                if (owner_->left_splitter_rect_dip_.Contains(local_pt) ||
+                    (owner_->IsPreviewEffectivelyVisible() &&
+                     owner_->right_splitter_rect_dip_.Contains(local_pt))) {
+                    return this;
+                }
+            }
+        }
+        return Widget::HitTest(window_pos_dip);
+    }
+
+    [[nodiscard]] ui::CursorType GetCursorAt(PointF local_pos_dip) const noexcept override {
+        if (owner_ != nullptr) {
+            if (owner_->active_splitter_drag_ != ActiveSplitterDrag::None ||
+                owner_->left_splitter_rect_dip_.Contains(local_pos_dip) ||
+                (owner_->IsPreviewEffectivelyVisible() &&
+                 owner_->right_splitter_rect_dip_.Contains(local_pos_dip))) {
+                return ui::CursorType::SizeWE;
+            }
+        }
+        return ui::CursorType::Arrow;
+    }
+
+    void OnPaint(const ui::PaintContext& ctx) override {
+        if (!ctx.IsValid() || owner_ == nullptr) {
+            return;
+        }
+
+        // Paint root surface:
+        // - In "blur" style: full-window frosted-glass tint across TabBar, Sidebar, and StatusBar.
+        // - In "win11" style (or solid fallback): Acrylic-tinted Top Tab Strip + crisp opaque body below.
+        ColorRgba root_tint = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
+        bool is_dark_mode = (ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary).r > 0.5f);
+        bool glass_active = (root_tint.a < 0.95f);
+        if (owner_->host_ctx_.themeManager != nullptr) {
+            const auto theme = owner_->host_ctx_.themeManager->GetResolvedTheme();
+            is_dark_mode = theme.is_dark_mode;
+            glass_active = core::ThemeManager::IsGlassStyleActive(theme, owner_->backdrop_active_);
+            root_tint = core::ThemeManager::ResolveWindowSurfaceTint(
+                theme, core::ShellSurfaceKind::FileManager, owner_->backdrop_active_, false);
+        }
+        {
+            const RectF local = GetLocalBounds();
+            if (!local.IsEmpty()) {
+                if (glass_active) {
+                    if (auto* root_br = ctx.brushes->GetOrCreateSolidBrush(root_tint)) {
+                        ctx.dc->FillRectangle(
+                            D2D1::RectF(local.left, local.top, local.right, local.bottom),
+                            root_br);
+                    }
+                } else {
+                    const float tab_bottom =
+                        (owner_->tab_bar_ && !owner_->tab_bar_->GetBounds().IsEmpty())
+                            ? std::clamp(owner_->tab_bar_->GetBounds().bottom, 0.0f, local.bottom)
+                            : (std::min)(42.0f, local.bottom);
+                    if (tab_bottom > local.top) {
+                        if (auto* tab_br = ctx.brushes->GetOrCreateSolidBrush(root_tint)) {
+                            ctx.dc->FillRectangle(
+                                D2D1::RectF(local.left, local.top, local.right, tab_bottom),
+                                tab_br);
+                        }
+                    }
+                    if (local.bottom > tab_bottom) {
+                        if (auto* body_br = ctx.brushes->GetBrush(ThemeBrushRole::BgPrimary)) {
+                            ctx.dc->FillRectangle(
+                                D2D1::RectF(local.left, tab_bottom, local.right, local.bottom),
+                                body_br);
+                        }
+                    }
+
+                    // Subtle depth tint for left sidebar in Dark Mode; Light Mode stays crisp #FFFFFF like Win11
+                    if (is_dark_mode && (!owner_->nav_sidebar_ || owner_->nav_sidebar_->IsVisible())) {
+                        const RectF nav_rc = (owner_->nav_sidebar_ && !owner_->nav_sidebar_->GetBounds().IsEmpty())
+                            ? owner_->nav_sidebar_->GetBounds()
+                            : RectF{0.0f, 86.0f, 200.0f, (std::max)(86.0f, local.bottom - 28.0f)};
+                        if (!nav_rc.IsEmpty()) {
+                            if (auto* sb_br = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{1.0f, 1.0f, 1.0f, 0.016f})) {
+                                ctx.dc->FillRectangle(
+                                    D2D1::RectF(nav_rc.left, nav_rc.top, nav_rc.right, nav_rc.bottom),
+                                    sb_br);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Paint right preview pane placeholder if open and no Part B preview widget is attached yet
+        if (owner_->IsPreviewEffectivelyVisible() &&
+            (!owner_->preview_pane_widget_ || !owner_->preview_pane_widget_->IsVisible())) {
+            const RectF& prc = owner_->preview_zone_rect_dip_;
+            if (!prc.IsEmpty()) {
+                const ColorRgba prc_col = glass_active
+                    ? (is_dark_mode
+                           ? ColorRgba{20.0f / 255.0f, 22.0f / 255.0f, 26.0f / 255.0f, 0.36f}
+                           : ColorRgba{1.0f, 1.0f, 1.0f, 0.48f})
+                    : ctx.brushes->GetBrushColor(ThemeBrushRole::BgSurface);
+                if (auto* surf = ctx.brushes->GetOrCreateSolidBrush(prc_col)) {
+                    ctx.dc->FillRectangle(
+                        D2D1::RectF(prc.left, prc.top, prc.right, prc.bottom),
+                        surf);
+                }
+                if (auto* border = ctx.brushes->GetBrush(ThemeBrushRole::BorderSubtle)) {
+                    ctx.dc->DrawLine(
+                        D2D1::Point2F(prc.left, prc.top),
+                        D2D1::Point2F(prc.left, prc.bottom),
+                        border,
+                        1.0f);
+                }
+                const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+                const std::wstring hint = is_en ? L"Select a file to preview" : ZhUiC(L"选择一个文件以预览");
+                auto layout = ctx.brushes->CreateTextLayout(
+                    hint,
+                    TextFormatRole::Caption,
+                    (std::max)(40.0f, prc.Width() - 24.0f),
+                    32.0f,
+                    true);
+                if (layout) {
+                    layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    if (auto* sec = ctx.brushes->GetBrush(ThemeBrushRole::TextSecondary)) {
+                        ctx.dc->DrawTextLayout(
+                            D2D1::Point2F(prc.left + 12.0f, prc.Center().y - 16.0f),
+                            layout.Get(),
+                            sec);
+                    }
+                }
+            }
+        }
+
+        // Paint Bottom Status Bar
+        const RectF& sb_rc = owner_->status_bar_rect_dip_;
+        if (!sb_rc.IsEmpty()) {
+            if (!glass_active) {
+                const ColorRgba sb_col = is_dark_mode
+                    ? ColorRgba::FromHex("#1D1E22")
+                    : ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
+                if (auto* surf = ctx.brushes->GetOrCreateSolidBrush(sb_col)) {
+                    ctx.dc->FillRectangle(
+                        D2D1::RectF(sb_rc.left, sb_rc.top, sb_rc.right, sb_rc.bottom),
+                        surf);
+                }
+            }
+            if (auto* border = ctx.brushes->GetBrush(ThemeBrushRole::BorderSubtle)) {
+                ctx.dc->DrawLine(
+                    D2D1::Point2F(sb_rc.left, sb_rc.top),
+                    D2D1::Point2F(sb_rc.right, sb_rc.top),
+                    border,
+                    1.0f);
+            }
+            if (!owner_->status_bar_left_text_.empty()) {
+                const float max_w = (std::max)(0.0f, sb_rc.Width() - 128.0f);
+                if (max_w > 16.0f) {
+                    auto layout = ctx.brushes->CreateTextLayout(
+                        owner_->status_bar_left_text_,
+                        TextFormatRole::Caption,
+                        max_w,
+                        sb_rc.Height(),
+                        true);
+                    if (layout) {
+                        if (auto* sec = ctx.brushes->GetBrush(ThemeBrushRole::TextSecondary)) {
+                            ctx.dc->DrawTextLayout(
+                                D2D1::Point2F(sb_rc.left + 12.0f, sb_rc.top),
+                                layout.Get(),
+                                sec);
+                        }
+                    }
+                }
+            }
+            // Subtle divider between View Mode buttons and Preview Pane toggle button on Status Bar right
+            if (owner_->btn_status_preview_pane_ && owner_->btn_status_grid_view_) {
+                const RectF grc = owner_->btn_status_grid_view_->GetBounds();
+                const RectF prc = owner_->btn_status_preview_pane_->GetBounds();
+                if (!grc.IsEmpty() && !prc.IsEmpty()) {
+                    const float div_x = (grc.right + prc.left) * 0.5f;
+                    const float div_top = sb_rc.top + (sb_rc.Height() - 14.0f) * 0.5f;
+                    if (auto* border = ctx.brushes->GetBrush(ThemeBrushRole::BorderSubtle)) {
+                        ctx.dc->DrawLine(
+                            D2D1::Point2F(div_x, div_top),
+                            D2D1::Point2F(div_x, div_top + 14.0f),
+                            border,
+                            1.0f);
+                    }
+                }
+            }
+        }
+    }
+
+    void OnPaintOverlay(const ui::PaintContext& ctx) override {
+        if (!ctx.IsValid() || owner_ == nullptr) {
+            return;
+        }
+        // Highlight hovered or active resize splitter cleanly on top of child edges
+        const ActiveSplitterDrag sp_kind =
+            (owner_->active_splitter_drag_ != ActiveSplitterDrag::None)
+                ? owner_->active_splitter_drag_
+                : hovered_splitter_;
+        if (sp_kind != ActiveSplitterDrag::None) {
+            const RectF& sp_rc = (sp_kind == ActiveSplitterDrag::LeftNavSplitter)
+                ? owner_->left_splitter_rect_dip_
+                : owner_->right_splitter_rect_dip_;
+            if (!sp_rc.IsEmpty()) {
+                ColorRgba col = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+                if (owner_->active_splitter_drag_ == ActiveSplitterDrag::None) {
+                    col.a *= 0.55f;
+                }
+                if (auto* br = ctx.brushes->GetOrCreateSolidBrush(col)) {
+                    ctx.dc->FillRectangle(
+                        D2D1::RectF(sp_rc.Center().x - 1.0f, sp_rc.top, sp_rc.Center().x + 1.0f, sp_rc.bottom),
+                        br);
+                }
+            }
+        }
+    }
+
+    void OnMouseDown(ui::MouseEvent& event) override {
+        if (owner_ == nullptr || event.button != ui::MouseButton::Left) {
+            return;
+        }
+        const PointF pt = event.local_pos_dip;
+        if (owner_->left_splitter_rect_dip_.Contains(pt)) {
+            owner_->active_splitter_drag_ = ActiveSplitterDrag::LeftNavSplitter;
+            owner_->splitter_drag_start_x_dip_ = pt.x;
+            owner_->splitter_drag_start_width_dip_ = owner_->nav_sidebar_width_dip_;
+            CaptureMouse();
+            Invalidate();
+            event.handled = true;
+            return;
+        }
+        if (owner_->IsPreviewEffectivelyVisible() && owner_->right_splitter_rect_dip_.Contains(pt)) {
+            owner_->active_splitter_drag_ = ActiveSplitterDrag::RightPreviewSplitter;
+            owner_->splitter_drag_start_x_dip_ = pt.x;
+            owner_->splitter_drag_start_width_dip_ = owner_->preview_pane_width_dip_;
+            CaptureMouse();
+            Invalidate();
+            event.handled = true;
+        }
+    }
+
+    void OnMouseMove(ui::MouseEvent& event) override {
+        if (owner_ == nullptr) {
+            return;
+        }
+        if (owner_->active_splitter_drag_ == ActiveSplitterDrag::None) {
+            ActiveSplitterDrag next_hov = ActiveSplitterDrag::None;
+            if (owner_->left_splitter_rect_dip_.Contains(event.local_pos_dip)) {
+                next_hov = ActiveSplitterDrag::LeftNavSplitter;
+            } else if (owner_->IsPreviewEffectivelyVisible() &&
+                       owner_->right_splitter_rect_dip_.Contains(event.local_pos_dip)) {
+                next_hov = ActiveSplitterDrag::RightPreviewSplitter;
+            }
+            if (next_hov != hovered_splitter_) {
+                hovered_splitter_ = next_hov;
+                Invalidate();
+            }
+            return;
+        }
+        const float dx = event.local_pos_dip.x - owner_->splitter_drag_start_x_dip_;
+        if (owner_->active_splitter_drag_ == ActiveSplitterDrag::LeftNavSplitter) {
+            owner_->nav_sidebar_width_dip_ = std::clamp(
+                owner_->splitter_drag_start_width_dip_ + dx,
+                FileManagerLayoutState::kMinNavSidebarWidthDip,
+                FileManagerLayoutState::kMaxNavSidebarWidthDip);
+            if (owner_->state_store_ != nullptr) {
+                owner_->state_store_->SetNavSidebarWidthDip(owner_->nav_sidebar_width_dip_);
+            }
+        } else if (owner_->active_splitter_drag_ == ActiveSplitterDrag::RightPreviewSplitter) {
+            owner_->preview_pane_width_dip_ = std::clamp(
+                owner_->splitter_drag_start_width_dip_ - dx,
+                FileManagerLayoutState::kMinPreviewPaneWidthDip,
+                FileManagerLayoutState::kMaxPreviewPaneWidthDip);
+            if (owner_->state_store_ != nullptr) {
+                owner_->state_store_->SetPreviewPaneWidthDip(owner_->preview_pane_width_dip_);
+            }
+        }
+        owner_->ArrangeFiveZones();
+        owner_->widget_host_.InvalidateAll();
+        event.handled = true;
+    }
+
+    void OnMouseUp(ui::MouseEvent& event) override {
+        if (owner_ != nullptr &&
+            owner_->active_splitter_drag_ != ActiveSplitterDrag::None &&
+            event.button == ui::MouseButton::Left) {
+            owner_->active_splitter_drag_ = ActiveSplitterDrag::None;
+            ReleaseMouseCapture();
+            Invalidate();
+            event.handled = true;
+        }
+    }
+
+    void OnMouseDoubleClick(ui::MouseEvent& event) override {
+        if (owner_ == nullptr || event.button != ui::MouseButton::Left) {
+            return;
+        }
+        const PointF pt = event.local_pos_dip;
+        // Double-click left splitter -> reset to 220 DIP;
+        // Double-click right splitter -> reset to 300 DIP.
+        if (owner_->left_splitter_rect_dip_.Contains(pt)) {
+            owner_->nav_sidebar_width_dip_ = FileManagerLayoutState::kDefaultNavSidebarWidthDip;
+            if (owner_->state_store_ != nullptr) {
+                owner_->state_store_->SetNavSidebarWidthDip(owner_->nav_sidebar_width_dip_);
+            }
+            owner_->ArrangeFiveZones();
+            owner_->widget_host_.InvalidateAll();
+            event.handled = true;
+            return;
+        }
+        if (owner_->preview_pane_open_ && owner_->right_splitter_rect_dip_.Contains(pt)) {
+            owner_->preview_pane_width_dip_ = FileManagerLayoutState::kDefaultPreviewPaneWidthDip;
+            if (owner_->state_store_ != nullptr) {
+                owner_->state_store_->SetPreviewPaneWidthDip(owner_->preview_pane_width_dip_);
+            }
+            owner_->ArrangeFiveZones();
+            owner_->widget_host_.InvalidateAll();
+            event.handled = true;
+        }
+    }
+
+    void OnMouseLeave(ui::MouseEvent& event) override {
+        (void)event;
+        if (hovered_splitter_ != ActiveSplitterDrag::None) {
+            hovered_splitter_ = ActiveSplitterDrag::None;
+            Invalidate();
+        }
+    }
+
+    void DetachOwner() noexcept {
+        owner_ = nullptr;
+    }
+
+private:
+    FileExplorerWindow* owner_ = nullptr;
+    ActiveSplitterDrag hovered_splitter_ = ActiveSplitterDrag::None;
+};
+
+// ============================================================================
+// FileExplorerWindow Implementation
+// ============================================================================
+
+FileExplorerWindow::FileExplorerWindow() = default;
+
+FileExplorerWindow::~FileExplorerWindow() noexcept {
+    CloseAndDestroy();
+}
+
+void FileExplorerWindow::LockProcessWorkingDirectoryToSystem32() noexcept {
+    // Lock process current working directory to %SystemRoot%\System32
+    // so File Manager never holds an open CWD handle on any browsed folder.
+    wchar_t sys_dir[MAX_PATH + 1]{};
+    if (::GetSystemDirectoryW(sys_dir, MAX_PATH) > 0) {
+        ::SetCurrentDirectoryW(sys_dir);
+    }
+}
+
+bool FileExplorerWindow::InitializeAndShow(
+    const ShellHostContext& host_ctx,
+    FileManagerStateStore* state_store,
+    shell_view::OleDragDropEngine* drag_drop_engine,
+    std::wstring initial_path,
+    std::vector<std::wstring> select_items,
+    std::optional<ExplorerTabState> transferred_tab,
+    std::optional<RectI> explicit_normal_bounds_px,
+    std::optional<bool> explicit_maximized) {
+    LockProcessWorkingDirectoryToSystem32();
+
+    alive_token_ = std::make_shared<std::atomic<bool>>(true);
+    is_closed_ = false;
+    const auto alive = alive_token_;
+
+    host_ctx_ = host_ctx;
+    state_store_ = state_store;
+    drag_drop_engine_ = drag_drop_engine;
+
+    FileManagerWindowState win_state{};
+    FileManagerLayoutState layout_state{};
+    if (state_store_ != nullptr) {
+        win_state = state_store_->GetWindowState();
+        layout_state = state_store_->GetLayoutState();
+    }
+    nav_sidebar_width_dip_ = layout_state.nav_sidebar_width_dip;
+    preview_pane_width_dip_ = layout_state.preview_pane_width_dip;
+    preview_pane_open_ = layout_state.preview_pane_open;
+
+    const bool has_explicit_bounds =
+        explicit_normal_bounds_px.has_value() && !explicit_normal_bounds_px->IsEmpty();
+    if (has_explicit_bounds) {
+        win_state.is_maximized = explicit_maximized.value_or(false);
+        win_state.pos_x = explicit_normal_bounds_px->left;
+        win_state.pos_y = explicit_normal_bounds_px->top;
+    } else if (explicit_maximized.has_value()) {
+        win_state.is_maximized = *explicit_maximized;
+    }
+
+    const HMONITOR target_mon = ::MonitorFromPoint(
+        POINT{win_state.pos_x, win_state.pos_y},
+        MONITOR_DEFAULTTONEAREST);
+    const uint32_t init_dpi = GetDpiForMonitorSafe(target_mon);
+    int32_t w_px = has_explicit_bounds
+        ? explicit_normal_bounds_px->Width()
+        : DipToPhysical(win_state.width_dip, init_dpi);
+    int32_t h_px = has_explicit_bounds
+        ? explicit_normal_bounds_px->Height()
+        : DipToPhysical(win_state.height_dip, init_dpi);
+    int32_t pos_x = win_state.pos_x;
+    int32_t pos_y = win_state.pos_y;
+
+    if (!win_state.is_maximized || has_explicit_bounds) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (target_mon != nullptr && ::GetMonitorInfoW(target_mon, &mi) != FALSE) {
+            const int32_t work_w = (std::max)(320, static_cast<int32_t>(mi.rcWork.right - mi.rcWork.left));
+            const int32_t work_h = (std::max)(240, static_cast<int32_t>(mi.rcWork.bottom - mi.rcWork.top));
+            w_px = std::clamp(w_px, 320, work_w);
+            h_px = std::clamp(h_px, 240, work_h);
+            if (has_explicit_bounds && !win_state.is_maximized) {
+                const int32_t min_vis_x = (std::min)(w_px, DipToPhysical(120.0f, init_dpi));
+                const int32_t min_vis_y = (std::min)(
+                    h_px,
+                    DipToPhysical(TabBarController::kTabBarHeightDip, init_dpi));
+                pos_x = std::clamp(
+                    pos_x,
+                    static_cast<int32_t>(mi.rcWork.left) - w_px + min_vis_x,
+                    static_cast<int32_t>(mi.rcWork.right) - min_vis_x);
+                pos_y = std::clamp(
+                    pos_y,
+                    static_cast<int32_t>(mi.rcWork.top),
+                    static_cast<int32_t>(mi.rcWork.bottom) - min_vis_y);
+            } else {
+                pos_x = std::clamp(
+                    pos_x,
+                    static_cast<int32_t>(mi.rcWork.left),
+                    static_cast<int32_t>(mi.rcWork.right) - w_px);
+                pos_y = std::clamp(
+                    pos_y,
+                    static_cast<int32_t>(mi.rcWork.top),
+                    static_cast<int32_t>(mi.rcWork.bottom) - h_px);
+            }
+
+            // Cascade new window slightly when another open FileExplorerWindow occupies the same top-left
+            std::vector<POINT> existing_origins;
+            if (!has_explicit_bounds) {
+                ::EnumThreadWindows(
+                    ::GetCurrentThreadId(),
+                    [](HWND h, LPARAM lp) -> BOOL {
+                        if (!::IsWindowVisible(h) || ::IsIconic(h) || ::IsZoomed(h)) {
+                            return TRUE;
+                        }
+                        wchar_t cls[64]{};
+                        if (::GetClassNameW(h, cls, static_cast<int>(std::size(cls))) > 0 &&
+                            std::wstring_view(cls) == kExplorerWindowClassName) {
+                            RECT rc{};
+                            if (::GetWindowRect(h, &rc) != FALSE) {
+                                reinterpret_cast<std::vector<POINT>*>(lp)->push_back(POINT{rc.left, rc.top});
+                            }
+                        }
+                        return TRUE;
+                    },
+                    reinterpret_cast<LPARAM>(&existing_origins));
+            }
+
+            if (!existing_origins.empty()) {
+                const int32_t step_px = (std::max)(16, DipToPhysical(28.0f, init_dpi));
+                const int32_t snap_tol_px = (std::max)(8, DipToPhysical(12.0f, init_dpi));
+                const int32_t wrap_margin_px = (std::max)(16, DipToPhysical(32.0f, init_dpi));
+
+                for (int attempt = 0; attempt < 12; ++attempt) {
+                    bool collides = false;
+                    for (const POINT& pt : existing_origins) {
+                        if (std::abs(pt.x - pos_x) <= snap_tol_px &&
+                            std::abs(pt.y - pos_y) <= snap_tol_px) {
+                            collides = true;
+                            break;
+                        }
+                    }
+                    if (!collides) {
+                        break;
+                    }
+                    pos_x += step_px;
+                    pos_y += step_px;
+                    if (pos_x + w_px > mi.rcWork.right || pos_y + h_px > mi.rcWork.bottom) {
+                        const int32_t stagger = ((attempt + 1) % 4) * (step_px / 2);
+                        pos_x = std::clamp(
+                            static_cast<int32_t>(mi.rcWork.left) + wrap_margin_px + stagger,
+                            static_cast<int32_t>(mi.rcWork.left),
+                            static_cast<int32_t>(mi.rcWork.right) - w_px);
+                        pos_y = std::clamp(
+                            static_cast<int32_t>(mi.rcWork.top) + wrap_margin_px,
+                            static_cast<int32_t>(mi.rcWork.top),
+                            static_cast<int32_t>(mi.rcWork.bottom) - h_px);
+                    }
+                }
+            }
+        }
+    }
+
+    os::WindowCreateParams create_params{};
+    create_params.class_name = kExplorerWindowClassName;
+    create_params.window_name = std::wstring(Tr(StringId::FileMgrThisPc));
+    create_params.style =
+        (WS_OVERLAPPEDWINDOW & ~WS_SYSMENU) | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+    create_params.ex_style = WS_EX_APPWINDOW;
+    create_params.bounds = RectI::FromXYWH(pos_x, pos_y, w_px, h_px);
+
+    if (!Create(create_params)) {
+        return false;
+    }
+
+    HWND hwnd = GetHwnd();
+    StampWindowAumid(hwnd);
+
+    // Disable Win11 DWM default top-level open/close/min/max transition animations
+    // (preserves rounded corners, shadow, and Snap Layouts while making window open instant).
+    const BOOL disable_dwm_transitions = TRUE;
+    (void)::DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_TRANSITIONS_FORCEDISABLED,
+        &disable_dwm_transitions,
+        sizeof(disable_dwm_transitions));
+
+    // Suppress all native Win32/DWM titlebar caption text, system icon, and min/max/close buttons
+    // while retaining WS_OVERLAPPEDWINDOW + DWM rounded corners + shadow + Win11 Snap Layouts.
+    const DWORD wtnca_flags =
+        WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP;
+    (void)::SetWindowThemeNonClientAttributes(hwnd, wtnca_flags, WTNCA_VALIDBITS);
+
+    const MARGINS dwm_margins{0, 0, 0, 1};
+    (void)::DwmExtendFrameIntoClientArea(hwnd, &dwm_margins);
+
+    ::SetWindowPos(
+        hwnd,
+        nullptr,
+        0,
+        0,
+        0,
+        0,
+        SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+
+    const SizeI client_px = GetClientSizePx();
+    if (!surface_.Initialize(
+            host_ctx_.renderEngine,
+            hwnd,
+            (std::max)(1, client_px.width),
+            (std::max)(1, client_px.height),
+            GetDpi())) {
+        Destroy();
+        return false;
+    }
+
+    widget_host_.BindWindowAndSurface(
+        hwnd,
+        &surface_,
+        host_ctx_.renderEngine,
+        host_ctx_.brushFontCache,
+        host_ctx_.texturePool);
+    widget_host_.SetDpi(GetDpi());
+    widget_host_.SetInvalidateCallback([this, alive](const RectF&) {
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        if (IsValid()) {
+            ::InvalidateRect(GetHwnd(), nullptr, FALSE);
+        }
+    });
+
+    enumerator_.Initialize(
+        host_ctx_.threadPool,
+        host_ctx_.eventBus,
+        host_ctx_.configCenter,
+        host_ctx_.desktopModel);
+
+    enumerator_.SetSnapshotReadyCallback(
+        [this, alive](std::shared_ptr<const DirectorySnapshot> snapshot) {
+            if (!alive || !alive->load(std::memory_order_acquire) || !snapshot) {
+                return;
+            }
+            if (pending_directory_transition_) {
+                pending_directory_transition_ = false;
+                if (IsValid()) {
+                    ::KillTimer(GetHwnd(), kTimerIdNavTransitionFallback);
+                }
+                if (custom_center_view_) {
+                    custom_center_view_->SetVisible(false);
+                }
+                if (file_list_viewport_) {
+                    file_list_viewport_->SetVisible(true);
+                }
+                ArrangeFiveZones();
+            }
+            if (tab_bar_) {
+                tab_bar_->UpdateActiveTabSnapshot(snapshot);
+            }
+            if (const auto* active_tab = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
+                active_tab != nullptr &&
+                HasNonWhitespace(active_tab->search_query) &&
+                !IsSpecialVirtualViewPath(active_tab->current_path) &&
+                NormalizedFolderPathsEqual(snapshot->folder_path, active_tab->current_path) &&
+                on_search_dispatched_) {
+                if (!snapshot->is_partial_progressive) {
+                    CancelSearchTrack2DebounceTimer();
+                    pending_restore_anchor_ = false;
+                    pending_scroll_y_dip_ = 0.0f;
+                    pending_select_paths_.clear();
+                    pending_focused_path_.clear();
+                    pending_center_selection_ = false;
+                }
+                on_search_dispatched_(
+                    active_tab->current_path,
+                    active_tab->search_query,
+                    !snapshot->is_partial_progressive,
+                    snapshot->is_incremental_watcher_update);
+                RenderFrame();
+                return;
+            }
+            if (file_list_viewport_) {
+                const bool restore = pending_restore_anchor_ || snapshot->is_incremental_watcher_update;
+                const bool should_focus_after_center =
+                    pending_center_selection_ && !snapshot->is_partial_progressive;
+                file_list_viewport_->BindSnapshot(
+                    snapshot,
+                    restore,
+                    pending_scroll_y_dip_,
+                    pending_select_paths_,
+                    pending_focused_path_,
+                    pending_center_selection_);
+                if (!snapshot->is_partial_progressive) {
+                    pending_restore_anchor_ = false;
+                    pending_scroll_y_dip_ = 0.0f;
+                    pending_select_paths_.clear();
+                    pending_focused_path_.clear();
+                    pending_center_selection_ = false;
+                }
+                if (should_focus_after_center) {
+                    file_list_viewport_->RequestFocus();
+                }
+            }
+            RenderFrame();
+        });
+
+    BuildUiTree();
+    ApplyThemeAndMaterial();
+    RegisterWindowOleDropTarget();
+
+    // Zero-Idle Overhead: arm one-shot 520ms trailing debounce timer ONLY when state_store_ mutates!
+    if (state_store_ != nullptr) {
+        state_dirty_listener_id_ = state_store_->AddDirtyListener([this, alive]() {
+            if (!alive || !alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            if (IsValid()) {
+                ::SetTimer(GetHwnd(), kTimerIdStateFlushDebounce, kStateDebounceTimerMs, nullptr);
+            }
+        });
+    }
+
+    if (host_ctx_.eventBus != nullptr) {
+        view_options_sub_ = host_ctx_.eventBus->SubscribeScoped<events::ShellViewOptionsChangedEvent>(
+            [this, alive](const events::ShellViewOptionsChangedEvent&) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (tab_bar_) {
+                    tab_bar_->InvalidateInactiveTabSnapshots();
+                }
+                enumerator_.RefreshCurrentDirectoryAsync(true);
+            });
+
+        desktop_changed_sub_ = host_ctx_.eventBus->SubscribeScoped<events::DesktopNamespaceChangedEvent>(
+            [this, alive](const events::DesktopNamespaceChangedEvent&) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (const auto* active = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr) {
+                    if (active->current_path == shell_view::kVirtualPathDesktop ||
+                        (host_ctx_.desktopModel != nullptr &&
+                         host_ctx_.desktopModel->IsDesktopFolderPath(active->current_path))) {
+                        enumerator_.RefreshCurrentDirectoryAsync(true);
+                    }
+                }
+            });
+
+        assoc_changed_sub_ = host_ctx_.eventBus->SubscribeScoped<events::FileAssociationChangedEvent>(
+            [this, alive](const events::FileAssociationChangedEvent&) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (tab_bar_) {
+                    tab_bar_->InvalidateInactiveTabSnapshots();
+                }
+                enumerator_.RefreshCurrentDirectoryAsync(true);
+                if (HWND hwnd = GetHwnd(); hwnd != nullptr && ::IsWindow(hwnd)) {
+                    ::InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            });
+
+        icon_changed_sub_ = host_ctx_.eventBus->SubscribeScoped<events::ShellItemIconChangedEvent>(
+            [this, alive](const events::ShellItemIconChangedEvent& ev) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (tab_bar_) {
+                    tab_bar_->InvalidateInactiveTabSnapshots();
+                }
+
+                bool affects_active = ev.paths.empty();
+                if (!affects_active && tab_bar_ != nullptr) {
+                    if (const ExplorerTabState* active_tab = tab_bar_->GetActiveTab()) {
+                        std::vector<std::wstring> active_roots;
+                        if (active_tab->current_path == shell_view::kVirtualPathDesktop &&
+                            host_ctx_.desktopModel != nullptr) {
+                            if (!host_ctx_.desktopModel->GetPersonalDesktopPath().empty()) {
+                                active_roots.push_back(host_ctx_.desktopModel->GetPersonalDesktopPath().wstring());
+                            }
+                            if (!host_ctx_.desktopModel->GetPublicDesktopPath().empty()) {
+                                active_roots.push_back(host_ctx_.desktopModel->GetPublicDesktopPath().wstring());
+                            }
+                        } else if (!active_tab->current_path.empty()) {
+                            active_roots.push_back(
+                                os::FileSystemUtils::StripExtendedLengthPrefix(active_tab->current_path));
+                        }
+
+                        auto path_matches_dir_or_child =
+                            [](const std::wstring& dir, const std::wstring& raw_p) -> bool {
+                            if (dir.empty() || raw_p.empty()) {
+                                return false;
+                            }
+                            std::wstring p = os::FileSystemUtils::StripExtendedLengthPrefix(raw_p);
+                            if (NormalizedFolderPathsEqual(dir, p)) {
+                                return true;
+                            }
+                            const size_t sep = p.find_last_of(L"\\/");
+                            if (sep != std::wstring::npos && sep > 0) {
+                                std::wstring parent = p.substr(0, sep);
+                                if (parent.size() == 2 && parent[1] == L':') {
+                                    parent.push_back(L'\\');
+                                }
+                                if (NormalizedFolderPathsEqual(dir, parent)) {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        };
+
+                        for (const auto& root : active_roots) {
+                            for (const auto& changed : ev.paths) {
+                                if (path_matches_dir_or_child(root, changed)) {
+                                    affects_active = true;
+                                    break;
+                                }
+                            }
+                            if (affects_active) {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (affects_active) {
+                    enumerator_.RefreshCurrentDirectoryAsync(true);
+                    if (HWND hwnd = GetHwnd(); hwnd != nullptr && ::IsWindow(hwnd)) {
+                        ::InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                }
+            });
+    }
+
+    if (!counted_open_window_) {
+        s_open_explorer_windows_.fetch_add(1, std::memory_order_acq_rel);
+        counted_open_window_ = true;
+    }
+
+    // Open initial tab or adopt transferred tab ("Move Tab to New Window")
+    if (transferred_tab.has_value()) {
+        tab_bar_->AdoptTransferredTab(std::move(*transferred_tab), true);
+    } else {
+        if (initial_path.empty()) {
+            initial_path = shell_view::kVirtualPathThisPc;
+            if (host_ctx_.configCenter != nullptr) {
+                const auto fm_cfg = host_ctx_.configCenter->GetConfig().file_manager;
+                if (fm_cfg.default_start_page == "desktop") {
+                    initial_path = shell_view::kVirtualPathDesktop;
+                } else if (fm_cfg.default_start_page == "custom_path" &&
+                           !fm_cfg.custom_start_path.empty()) {
+                    initial_path = fm_cfg.custom_start_path;
+                }
+            }
+        }
+        if (!select_items.empty()) {
+            pending_restore_anchor_ = true;
+            pending_select_paths_ = std::move(select_items);
+            pending_focused_path_ = pending_select_paths_.front();
+            pending_center_selection_ = true;
+        }
+        tab_bar_->AddNewTab(std::move(initial_path), true);
+    }
+
+    ArrangeFiveZones();
+
+    if (win_state.is_maximized) {
+        (void)SetCloaked(true);
+        Show(SW_SHOWMAXIMIZED);
+        RenderFrame();
+        (void)SetCloaked(false);
+        (void)ForceActivateWindow();
+    } else {
+        RenderFrame();
+        Show(SW_SHOWNORMAL);
+    }
+    ::SetForegroundWindow(hwnd);
+    return true;
+}
+
+void FileExplorerWindow::CloseAndDestroy() noexcept {
+    if (alive_token_) {
+        alive_token_->store(false, std::memory_order_release);
+    }
+    if (is_closed_) {
+        return;
+    }
+    is_closed_ = true;
+
+    view_options_sub_.Reset();
+    desktop_changed_sub_.Reset();
+    assoc_changed_sub_.Reset();
+
+    if (state_store_ != nullptr && state_dirty_listener_id_ != 0) {
+        state_store_->RemoveDirtyListener(state_dirty_listener_id_);
+        state_dirty_listener_id_ = 0;
+    }
+
+    HWND hwnd = GetHwnd();
+    if (hwnd != nullptr && ::IsWindow(hwnd)) {
+        ui::PopupMenuWindow::Shared().DismissIfOwnedBy(hwnd);
+        SaveWindowGeometryToStateStore();
+        if (IsValid()) {
+            ::ShowWindow(GetHwnd(), SW_HIDE);
+        }
+        ::KillTimer(hwnd, kTimerIdStateFlushDebounce);
+        ::KillTimer(hwnd, kTimerIdNavTransitionFallback);
+        ::KillTimer(hwnd, kSearchTrack2DebounceTimerId);
+        ::KillTimer(hwnd, kSlowRenameTimerId);
+        search_track2_debounce_armed_ = false;
+        if (drag_drop_engine_ != nullptr) {
+            drag_drop_engine_->RevokeWindowDropTarget(hwnd);
+        }
+    }
+
+    if (address_bar_) {
+        address_bar_->DismissSubfolderPopup();
+        address_bar_->BindPopupOverlayContainer(nullptr);
+        address_bar_->BindEnumerator(nullptr);
+    }
+    if (nav_sidebar_) {
+        nav_sidebar_->Shutdown();
+    }
+    if (file_list_viewport_) {
+        file_list_viewport_->Shutdown();
+    }
+    enumerator_.Shutdown();
+
+    if (root_widget_) {
+        root_widget_->DetachOwner();
+    }
+    widget_host_.SetRootWidget(nullptr);
+    widget_host_.SetInvalidateCallback(nullptr);
+
+    if (custom_center_view_ && root_widget_) {
+        root_widget_->RemoveChild(custom_center_view_);
+    }
+    if (preview_pane_widget_ && root_widget_) {
+        root_widget_->RemoveChild(preview_pane_widget_);
+    }
+
+    preview_pane_widget_.reset();
+    custom_center_view_.reset();
+    file_list_viewport_.reset();
+    nav_sidebar_.reset();
+    command_bar_.reset();
+    address_bar_.reset();
+    tab_bar_.reset();
+    root_widget_.reset();
+    btn_status_details_view_.reset();
+    btn_status_grid_view_.reset();
+    btn_status_preview_pane_.reset();
+
+    on_preview_target_changed_ = nullptr;
+    special_view_router_ = nullptr;
+    on_search_dispatched_ = nullptr;
+    on_device_change_ = nullptr;
+    on_custom_view_refresh_ = nullptr;
+    on_custom_view_actions_menu_ = nullptr;
+    on_custom_view_properties_ = nullptr;
+    on_custom_view_rename_ = nullptr;
+    on_custom_view_ole_drop_hit_test_ = nullptr;
+    on_open_new_window_ = nullptr;
+    on_window_closed_ = nullptr;
+
+    if (state_store_ != nullptr) {
+        (void)state_store_->FlushNow(false);
+    }
+
+    surface_.Shutdown();
+    if (IsValid()) {
+        Destroy();
+    }
+
+    if (counted_open_window_) {
+        counted_open_window_ = false;
+        s_open_explorer_windows_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+}
+
+// ============================================================================
+// Five-Zone UI Tree Construction & Layout
+// ============================================================================
+
+void FileExplorerWindow::BuildUiTree() {
+    root_widget_ = std::make_shared<ExplorerRootWidget>(this);
+    tab_bar_ = std::make_shared<TabBarController>();
+    address_bar_ = std::make_shared<AddressBreadcrumbBar>();
+    nav_sidebar_ = std::make_shared<NavigationSidebarView>();
+    file_list_viewport_ = std::make_shared<FileListViewport>();
+
+    address_bar_->BindEnumerator(&enumerator_);
+    address_bar_->SetPreviewPaneOpen(preview_pane_open_);
+
+    nav_sidebar_->Initialize(
+        host_ctx_.configCenter,
+        host_ctx_.eventBus,
+        host_ctx_.threadPool,
+        host_ctx_.pinnedMgr,
+        host_ctx_.desktopModel,
+        host_ctx_.fileOpEngine,
+        host_ctx_.contextMenuHost);
+
+    file_list_viewport_->Initialize(
+        host_ctx_.configCenter,
+        host_ctx_.eventBus,
+        host_ctx_.threadPool,
+        state_store_,
+        host_ctx_.iconPipeline,
+        host_ctx_.fileOpEngine,
+        host_ctx_.contextMenuHost,
+        host_ctx_.pinnedMgr,
+        host_ctx_.desktopModel,
+        host_ctx_.brushFontCache);
+
+    // Status Bar right-side view mode & preview pane toggle buttons
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    auto make_sb_btn = [](FluentIconGlyph glyph, std::wstring tip) {
+        auto b = std::make_shared<ui::ButtonControl>(L"", ui::ButtonVisualStyle::Subtle);
+        b->SetContentLayout(ui::ButtonContentLayout::IconOnly);
+        b->SetIconGlyph(glyph, 13.0f);
+        b->SetCornerRadius(4.0f);
+        b->SetFocusable(false);
+        b->SetTooltipText(std::move(tip));
+        return b;
+    };
+
+    btn_status_details_view_ = make_sb_btn(
+        FluentIconGlyph::ViewList,
+        is_en ? L"Details view" : ZhUiC(L"详细信息视图"));
+    btn_status_grid_view_ = make_sb_btn(
+        FluentIconGlyph::ViewGrid,
+        is_en ? L"Grid icons view" : ZhUiC(L"网格图标视图"));
+    btn_status_preview_pane_ = make_sb_btn(
+        FluentIconGlyph::PreviewPane,
+        is_en ? L"Preview pane (Alt+P)" : ZhUiC(L"预览窗格 (Alt+P)"));
+    btn_status_preview_pane_->SetToggleMode(true);
+    btn_status_preview_pane_->SetChecked(preview_pane_open_);
+
+    const bool is_details = (file_list_viewport_->GetViewMode() == FileExplorerViewMode::Details);
+    btn_status_details_view_->SetChecked(is_details);
+    btn_status_grid_view_->SetChecked(!is_details);
+
+    btn_status_details_view_->SetOnClick([this](ui::ButtonControl*, const ui::MouseEvent&) {
+        file_list_viewport_->SetViewMode(FileExplorerViewMode::Details, true);
+    });
+    btn_status_grid_view_->SetOnClick([this](ui::ButtonControl*, const ui::MouseEvent&) {
+        file_list_viewport_->SetViewMode(FileExplorerViewMode::LargeIcons, true);
+    });
+    btn_status_preview_pane_->SetOnClick([this](ui::ButtonControl* sender, const ui::MouseEvent&) {
+        SetPreviewPaneOpen(sender->IsChecked());
+    });
+
+    // Wire TabBarController callbacks
+    tab_bar_->SetOnCaptureViewportState([this](ExplorerTabState& tab) {
+        if (file_list_viewport_ && file_list_viewport_->IsVisible()) {
+            file_list_viewport_->CaptureViewportAnchor(
+                tab.scroll_offset_y_dip,
+                tab.selected_item_paths,
+                tab.focused_item_path);
+        }
+    });
+
+    tab_bar_->SetOnActiveTabChanged([this](const ExplorerTabState& active_tab, bool restore_anchor) {
+        OnActiveTabSwitched(active_tab, restore_anchor);
+    });
+
+    tab_bar_->SetOnMoveTabToNewWindow([this](ExplorerTabState detached_tab) {
+        if (on_open_new_window_) {
+            on_open_new_window_(detached_tab.current_path, std::move(detached_tab));
+        }
+    });
+
+    tab_bar_->SetOnDetachedTabDragUpdate([this](const TabDragPreviewInfo& info) {
+        if (on_detached_tab_drag_update_) {
+            on_detached_tab_drag_update_(this, info);
+        }
+    });
+
+    tab_bar_->SetOnDetachedTabDragEnd(
+        [this](
+            size_t tab_index,
+            PointI cursor_screen_px,
+            float anchor_ratio_x,
+            float anchor_ratio_y,
+            bool cancelled) {
+            if (on_detached_tab_drag_end_) {
+                on_detached_tab_drag_end_(
+                    this,
+                    tab_index,
+                    cursor_screen_px,
+                    anchor_ratio_x,
+                    anchor_ratio_y,
+                    cancelled);
+            }
+        });
+
+    tab_bar_->SetOnLastTabClosed([this]() {
+        if (IsValid()) {
+            ::PostMessageW(GetHwnd(), WM_CLOSE, 0, 0);
+        }
+    });
+
+    tab_bar_->SetOnWindowCommand([this](uint32_t sys_cmd) {
+        if (!IsValid()) {
+            return;
+        }
+        if (sys_cmd == SC_MINIMIZE) {
+            ::ShowWindow(GetHwnd(), SW_MINIMIZE);
+        } else if (sys_cmd == SC_MAXIMIZE) {
+            ::ShowWindow(GetHwnd(), SW_MAXIMIZE);
+        } else if (sys_cmd == SC_RESTORE) {
+            ::ShowWindow(GetHwnd(), SW_RESTORE);
+        } else if (sys_cmd == SC_CLOSE) {
+            ::PostMessageW(GetHwnd(), WM_CLOSE, 0, 0);
+        }
+    });
+
+    // Wire AddressBreadcrumbBar callbacks
+    address_bar_->SetOnBackClicked([this]() { (void)tab_bar_->GoBack(); });
+    address_bar_->SetOnForwardClicked([this]() { (void)tab_bar_->GoForward(); });
+    address_bar_->SetOnUpClicked([this]() { (void)tab_bar_->GoUp(); });
+    address_bar_->SetOnRefreshClicked([this]() { RefreshActiveView(); });
+    address_bar_->SetOnNavigateRequested([this](const std::wstring& path) {
+        HandleNavigationRequest(path, SidebarOpenDisposition::CurrentTab);
+    });
+    address_bar_->SetOnNavigateNewTabRequested([this](const std::wstring& path) {
+        HandleNavigationRequest(path, SidebarOpenDisposition::NewBackgroundTab);
+    });
+    address_bar_->SetOnActionsClicked([this](const ui::PopupMenuPlacement& placement) {
+        OpenToolbarActionsMenu(placement);
+    });
+    address_bar_->SetOnPreviewPaneToggled([this](bool open) {
+        SetPreviewPaneOpen(open);
+    });
+    address_bar_->SetOnSearchQueryChanged([this](const std::wstring& query, bool committed) {
+        CancelSearchTrack2DebounceTimer();
+        auto* active = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
+        if (active == nullptr) {
+            return;
+        }
+        active->search_query = query;
+
+        const bool has_query = HasNonWhitespace(query);
+        if (has_query && pending_directory_transition_ &&
+            !IsSpecialVirtualViewPath(active->current_path)) {
+            pending_directory_transition_ = false;
+            if (IsValid()) {
+                ::KillTimer(GetHwnd(), kTimerIdNavTransitionFallback);
+            }
+        }
+
+        if (!has_query) {
+            if (on_search_dispatched_) {
+                on_search_dispatched_(active->current_path, L"", false, false);
+            }
+            return;
+        }
+
+        if (committed) {
+            if (on_search_dispatched_) {
+                on_search_dispatched_(active->current_path, active->search_query, true, false);
+            }
+            return;
+        }
+
+        if (on_search_dispatched_) {
+            on_search_dispatched_(active->current_path, query, false, false);
+        }
+        if (IsValid() && !IsSpecialVirtualViewPath(active->current_path)) {
+            if (::SetTimer(
+                    GetHwnd(),
+                    kSearchTrack2DebounceTimerId,
+                    kSearchTrack2DebounceMs,
+                    nullptr) != 0) {
+                search_track2_debounce_armed_ = true;
+            }
+        }
+    });
+
+    // Wire NavigationSidebarView callbacks
+    nav_sidebar_->SetOnNavigate([this](const std::wstring& path, SidebarOpenDisposition disp) {
+        HandleNavigationRequest(path, disp);
+    });
+    nav_sidebar_->SetOnBeforeEjectDrive([this](wchar_t drive_letter) {
+        if (tab_bar_ && tab_bar_->EvacuateTabsOnDrive(drive_letter)) {
+            enumerator_.StopWatchingAndCancel();
+        }
+    });
+
+    // Wire FileListViewport callbacks
+    file_list_viewport_->SetOnNavigateFolder(
+        [this](const std::wstring& path, SidebarOpenDisposition disp) {
+            if (disp == SidebarOpenDisposition::CurrentTab &&
+                host_ctx_.configCenter != nullptr &&
+                host_ctx_.configCenter->GetConfig().file_manager.open_folder_in_new_window) {
+                disp = SidebarOpenDisposition::NewWindow;
+            }
+            HandleNavigationRequest(path, disp);
+        });
+
+    file_list_viewport_->SetOnSelectionSummaryChanged(
+        [this](const ViewportSelectionSummary& sum) {
+            UpdateStatusBarSummary(sum);
+            if (on_preview_target_changed_) {
+                on_preview_target_changed_(sum.single_selected_path, preview_pane_open_);
+            }
+        });
+
+    file_list_viewport_->SetOnSortChanged(
+        [this](shell_view::ShellSortField field, bool asc) {
+            if (file_list_viewport_) {
+                const auto cur_snap = file_list_viewport_->GetSnapshot();
+                if (cur_snap && cur_snap->is_search_result) {
+                    auto next_snap = std::make_shared<DirectorySnapshot>();
+                    next_snap->generation_id = cur_snap->generation_id + 1;
+                    next_snap->folder_path = cur_snap->folder_path;
+                    next_snap->status = cur_snap->status;
+                    next_snap->win32_error_code = cur_snap->win32_error_code;
+                    next_snap->is_search_result = true;
+                    next_snap->is_downloads_root = cur_snap->is_downloads_root;
+                    next_snap->is_incremental_watcher_update = true;
+                    next_snap->backing_arena_owner =
+                        (cur_snap->string_arena.GetTotalAllocatedChars() > 0 ||
+                         !cur_snap->backing_arena_owner)
+                            ? cur_snap
+                            : cur_snap->backing_arena_owner;
+                    next_snap->entries = cur_snap->entries;
+                    const bool folders_first =
+                        (field != shell_view::ShellSortField::DateAdded) &&
+                        !(cur_snap->is_downloads_root && field == shell_view::ShellSortField::DateModified);
+                    DirectoryEnumerator::SortEntryIndices(
+                        next_snap->entries, next_snap->sorted_indices, field, asc, folders_first);
+                    next_snap->sort_field = field;
+                    next_snap->sort_ascending = asc;
+                    file_list_viewport_->BindSnapshot(next_snap, true);
+                    RenderFrame();
+                    return;
+                }
+            }
+            if (state_store_ != nullptr) {
+                std::wstring active_path;
+                if (const auto* active_tab = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
+                    active_tab != nullptr && !active_tab->current_path.empty()) {
+                    active_path = active_tab->current_path;
+                } else if (file_list_viewport_) {
+                    if (const auto cur_snap = file_list_viewport_->GetSnapshot()) {
+                        active_path = cur_snap->folder_path;
+                    }
+                }
+                state_store_->SetSortOrderForFolder(active_path, field, asc);
+            }
+            enumerator_.ResortCurrentSnapshotAsync(field, asc);
+        });
+
+    file_list_viewport_->SetOnViewModeChanged([this](FileExplorerViewMode new_mode) {
+        const bool details = (new_mode == FileExplorerViewMode::Details);
+        if (btn_status_details_view_) btn_status_details_view_->SetChecked(details);
+        if (btn_status_grid_view_) btn_status_grid_view_->SetChecked(!details);
+    });
+
+    file_list_viewport_->SetOnRefreshRequested([this]() { RefreshActiveView(); });
+    file_list_viewport_->SetOnOutboundDragCompleted([this](DWORD) {
+        if (tab_bar_) {
+            tab_bar_->InvalidateInactiveTabSnapshots();
+        }
+    });
+
+    root_widget_->AddChild(tab_bar_);
+    root_widget_->AddChild(address_bar_);
+    root_widget_->AddChild(nav_sidebar_);
+    root_widget_->AddChild(file_list_viewport_);
+    if (custom_center_view_) {
+        root_widget_->AddChild(custom_center_view_);
+    }
+    if (preview_pane_widget_) {
+        root_widget_->AddChild(preview_pane_widget_);
+    }
+    root_widget_->AddChild(btn_status_details_view_);
+    root_widget_->AddChild(btn_status_grid_view_);
+    root_widget_->AddChild(btn_status_preview_pane_);
+    EnsureBreadcrumbOverlayTopmost();
+
+    widget_host_.SetRootWidget(root_widget_);
+}
+
+void FileExplorerWindow::EnsureBreadcrumbOverlayTopmost() {
+    if (address_bar_ && root_widget_) {
+        address_bar_->BindPopupOverlayContainer(nullptr);
+        address_bar_->BindPopupOverlayContainer(root_widget_.get());
+    }
+}
+
+bool FileExplorerWindow::IsPreviewEffectivelyVisible() const noexcept {
+    // Auto-collapse right preview pane in Surface portrait / narrow split (< 640 DIP)
+    return preview_pane_open_ && (GetClientSizeDip().width >= kAutoCollapsePreviewWindowWidthDip);
+}
+
+void FileExplorerWindow::ArrangeFiveZones() {
+    if (!root_widget_) {
+        return;
+    }
+
+    const SizeF win_dip = GetClientSizeDip();
+    root_widget_->Arrange(RectF::FromXYWH(0.0f, 0.0f, win_dip.width, win_dip.height));
+
+    // Zone 1: Top Tab Bar (40 DIP) + Address/Breadcrumb Bar (44 DIP)
+    const float tab_h = TabBarController::kTabBarHeightDip;
+    const float addr_h = AddressBreadcrumbBar::kBarHeightDip;
+    if (tab_bar_) {
+        tab_bar_->Arrange(RectF::FromXYWH(0.0f, 0.0f, win_dip.width, tab_h));
+    }
+    if (address_bar_) {
+        address_bar_->Arrange(RectF::FromXYWH(0.0f, tab_h, win_dip.width, addr_h));
+    }
+
+    // Zone 5: Bottom Status Bar (28 DIP)
+    const float body_top = tab_h + addr_h;
+    const float status_top = (std::max)(body_top, win_dip.height - kStatusBarHeightDip);
+    const float body_h = (std::max)(0.0f, status_top - body_top);
+    status_bar_rect_dip_ = RectF::FromXYWH(0.0f, status_top, win_dip.width, kStatusBarHeightDip);
+
+    constexpr float kSbBtnSize = 24.0f;
+    const float sb_btn_y = status_top + (kStatusBarHeightDip - kSbBtnSize) * 0.5f;
+    float sb_btn_x = win_dip.width - 8.0f - kSbBtnSize;
+    if (btn_status_preview_pane_) {
+        btn_status_preview_pane_->Arrange(RectF::FromXYWH(sb_btn_x, sb_btn_y, kSbBtnSize, kSbBtnSize));
+        sb_btn_x -= (kSbBtnSize + 4.0f);
+    }
+    if (btn_status_grid_view_) {
+        btn_status_grid_view_->Arrange(RectF::FromXYWH(sb_btn_x, sb_btn_y, kSbBtnSize, kSbBtnSize));
+        sb_btn_x -= (kSbBtnSize + 4.0f);
+    }
+    if (btn_status_details_view_) {
+        btn_status_details_view_->Arrange(RectF::FromXYWH(sb_btn_x, sb_btn_y, kSbBtnSize, kSbBtnSize));
+    }
+
+    // Zone 2: Left Flat Navigation Sidebar + 6 DIP Splitter
+    const float left_w = std::clamp(
+        nav_sidebar_width_dip_,
+        FileManagerLayoutState::kMinNavSidebarWidthDip,
+        (std::max)(FileManagerLayoutState::kMinNavSidebarWidthDip, win_dip.width - 240.0f));
+    if (nav_sidebar_) {
+        nav_sidebar_->Arrange(RectF::FromXYWH(0.0f, body_top, left_w, body_h));
+    }
+    left_splitter_rect_dip_ = RectF::FromXYWH(
+        left_w - kSplitterHitWidthDip * 0.5f,
+        body_top,
+        kSplitterHitWidthDip,
+        body_h);
+
+    // Zone 4: Right On-Demand Preview Pane (Alt+P, auto-collapsed when width < 640 DIP)
+    float right_w = 0.0f;
+    const bool custom_view_active = (custom_center_view_ && custom_center_view_->IsVisible());
+    const bool effective_preview_vis =
+        preview_pane_open_ && !custom_view_active &&
+        (win_dip.width >= kAutoCollapsePreviewWindowWidthDip);
+
+    if (effective_preview_vis) {
+        right_w = std::clamp(
+            preview_pane_width_dip_,
+            FileManagerLayoutState::kMinPreviewPaneWidthDip,
+            (std::max)(FileManagerLayoutState::kMinPreviewPaneWidthDip, win_dip.width - left_w - 200.0f));
+        const float preview_left = win_dip.width - right_w;
+        preview_zone_rect_dip_ = RectF::FromXYWH(preview_left, body_top, right_w, body_h);
+        right_splitter_rect_dip_ = RectF::FromXYWH(
+            preview_left - kSplitterHitWidthDip * 0.5f,
+            body_top,
+            kSplitterHitWidthDip,
+            body_h);
+        if (preview_pane_widget_) {
+            preview_pane_widget_->SetVisible(true);
+            preview_pane_widget_->Arrange(preview_zone_rect_dip_);
+        }
+    } else {
+        preview_zone_rect_dip_ = {};
+        right_splitter_rect_dip_ = {};
+        if (preview_pane_widget_) {
+            preview_pane_widget_->SetVisible(false);
+        }
+    }
+
+    // Sync native WS_CHILD preview host visibility & resource lifecycle when crossing 640 DIP or custom views!
+    if (effective_preview_vis != last_effective_preview_visible_) {
+        last_effective_preview_visible_ = effective_preview_vis;
+        if (on_preview_target_changed_) {
+            std::wstring sel_path;
+            if (effective_preview_vis && file_list_viewport_) {
+                const auto paths = file_list_viewport_->GetSelectedPaths();
+                if (!paths.empty()) {
+                    sel_path = paths.front();
+                }
+            }
+            on_preview_target_changed_(sel_path, effective_preview_vis);
+        }
+    }
+
+    // Zone 3: Center Main Viewport (FileListViewport or Part B Special View)
+    const float center_w = (std::max)(0.0f, win_dip.width - left_w - right_w);
+    center_zone_rect_dip_ = RectF::FromXYWH(left_w, body_top, center_w, body_h);
+
+    if (custom_center_view_ && custom_center_view_->IsVisible()) {
+        custom_center_view_->Arrange(center_zone_rect_dip_);
+        if (file_list_viewport_) {
+            file_list_viewport_->SetVisible(false);
+        }
+    } else if (file_list_viewport_) {
+        file_list_viewport_->SetVisible(true);
+        file_list_viewport_->Arrange(center_zone_rect_dip_);
+    }
+}
+
+// ============================================================================
+// Navigation, Tab Switching & Status Bar Formatting
+// ============================================================================
+
+void FileExplorerWindow::OnActiveTabSwitched(
+    const ExplorerTabState& active_tab,
+    bool restore_viewport_anchor) {
+    LockProcessWorkingDirectoryToSystem32();
+    CancelSearchTrack2DebounceTimer();
+    if (file_list_viewport_) {
+        file_list_viewport_->CancelSlowRenameTimer();
+    }
+
+    if (IsValid()) {
+        ::SetWindowTextW(GetHwnd(), active_tab.title.c_str());
+    }
+
+    if (address_bar_) {
+        address_bar_->SetCurrentPath(active_tab.current_path, active_tab.title);
+        address_bar_->SetNavigationCapabilities(
+            tab_bar_->CanGoBack(),
+            tab_bar_->CanGoForward(),
+            tab_bar_->CanGoUp());
+        address_bar_->SetSearchQueryText(active_tab.search_query, false);
+    }
+
+    if (nav_sidebar_) {
+        nav_sidebar_->SetActivePath(active_tab.current_path);
+    }
+
+    pending_directory_transition_ = false;
+    if (IsValid()) {
+        ::KillTimer(GetHwnd(), kTimerIdNavTransitionFallback);
+    }
+
+    // Check if Part B special view router (This PC / Recycle Bin) handles this path
+    if (special_view_router_ && special_view_router_(this, active_tab.current_path)) {
+        enumerator_.StopWatchingAndCancel();
+        if (file_list_viewport_) {
+            file_list_viewport_->BindSnapshot(nullptr, false);
+        }
+        ArrangeFiveZones();
+        RenderFrame();
+        return;
+    }
+
+    if (restore_viewport_anchor && !pending_center_selection_) {
+        pending_restore_anchor_ = true;
+        pending_scroll_y_dip_ = active_tab.scroll_offset_y_dip;
+        pending_select_paths_ = active_tab.selected_item_paths;
+        pending_focused_path_ = active_tab.focused_item_path;
+    }
+
+    shell_view::ShellSortField sort_by = shell_view::ShellSortField::Name;
+    bool sort_asc = true;
+    if (state_store_ != nullptr) {
+        const auto sort_pref = state_store_->GetSortOrderForFolder(active_tab.current_path);
+        sort_by = sort_pref.sort_by;
+        sort_asc = sort_pref.sort_ascending;
+    }
+
+    auto ensure_file_list_center_visible = [this]() {
+        if (custom_center_view_) {
+            custom_center_view_->SetVisible(false);
+        }
+        if (file_list_viewport_) {
+            file_list_viewport_->SetVisible(true);
+        }
+        ArrangeFiveZones();
+    };
+
+    // If the tab already has a complete cached snapshot matching active_tab.current_path
+    // (tab switch or "Move Tab to New Window"), bind immediately with 0 disk enumeration I/O!
+    if (active_tab.cached_snapshot &&
+        !active_tab.cached_snapshot->is_partial_progressive &&
+        !active_tab.cached_snapshot->is_search_result &&
+        NormalizedFolderPathsEqual(active_tab.cached_snapshot->folder_path, active_tab.current_path)) {
+        ensure_file_list_center_visible();
+        file_list_viewport_->BindSnapshot(
+            active_tab.cached_snapshot,
+            pending_restore_anchor_,
+            pending_scroll_y_dip_,
+            pending_select_paths_,
+            pending_focused_path_,
+            pending_center_selection_);
+        const bool focus_after_center = pending_center_selection_;
+        pending_restore_anchor_ = false;
+        pending_scroll_y_dip_ = 0.0f;
+        pending_select_paths_.clear();
+        pending_focused_path_.clear();
+        pending_center_selection_ = false;
+        if (focus_after_center) {
+            file_list_viewport_->RequestFocus();
+        }
+
+        enumerator_.AdoptCachedSnapshotAndWatch(active_tab.cached_snapshot);
+        if (active_tab.cached_snapshot->sort_field != sort_by ||
+            active_tab.cached_snapshot->sort_ascending != sort_asc) {
+            enumerator_.ResortCurrentSnapshotAsync(sort_by, sort_asc);
+        }
+        if (HasNonWhitespace(active_tab.search_query) &&
+            !IsSpecialVirtualViewPath(active_tab.current_path) &&
+            on_search_dispatched_) {
+            on_search_dispatched_(active_tab.current_path, active_tab.search_query, true, false);
+        }
+        RenderFrame();
+        return;
+    }
+
+    // For virtual pages ("This PC" / "Recycle Bin") when Part B router is not yet installed,
+    // clear file_list_viewport_ or enumerate physical directory.
+    if (active_tab.current_path == shell_view::kVirtualPathThisPc ||
+        active_tab.current_path == shell_view::kClsidThisPc ||
+        active_tab.current_path == shell_view::kVirtualPathRecycleBin ||
+        active_tab.current_path == shell_view::kClsidRecycleBin) {
+        ensure_file_list_center_visible();
+        enumerator_.StopWatchingAndCancel();
+        auto empty_snap = std::make_shared<DirectorySnapshot>();
+        empty_snap->folder_path = active_tab.current_path;
+        empty_snap->status = EnumerationStatus::Empty;
+        file_list_viewport_->BindSnapshot(empty_snap, false);
+        RenderFrame();
+        return;
+    }
+
+    // Flicker-free directory transition: keep current center view intact until the first
+    // enumerated batch arrives (typically 0.5-3ms on local SSD), falling back to a clean
+    // loading surface only if a slow network/disk directory takes longer than 45ms.
+    if (!(custom_center_view_ && custom_center_view_->IsVisible())) {
+        ensure_file_list_center_visible();
+    } else {
+        ArrangeFiveZones();
+    }
+
+    pending_directory_transition_ = true;
+    if (IsValid()) {
+        ::SetTimer(GetHwnd(), kTimerIdNavTransitionFallback, kNavTransitionFallbackMs, nullptr);
+    }
+
+    enumerator_.NavigateAndEnumerateAsync(
+        active_tab.current_path,
+        sort_by,
+        sort_asc,
+        GetHwnd());
+}
+
+void FileExplorerWindow::HandleNavigationRequest(
+    const std::wstring& target_path,
+    SidebarOpenDisposition disposition) {
+    if (target_path.empty()) {
+        return;
+    }
+    if (disposition == SidebarOpenDisposition::NewWindow) {
+        if (on_open_new_window_) {
+            on_open_new_window_(target_path, std::nullopt);
+            return;
+        }
+    }
+    if (disposition == SidebarOpenDisposition::NewForegroundTab) {
+        if (tab_bar_) {
+            tab_bar_->AddNewTab(target_path, true);
+            return;
+        }
+    }
+    if (disposition == SidebarOpenDisposition::NewBackgroundTab) {
+        if (tab_bar_) {
+            tab_bar_->AddNewTab(target_path, false);
+            return;
+        }
+    }
+    if (tab_bar_) {
+        tab_bar_->NavigateActiveTabTo(target_path);
+    }
+}
+
+void FileExplorerWindow::NavigateAndSelect(
+    const std::wstring& folder_or_virtual_path,
+    std::span<const std::wstring> select_item_paths,
+    bool open_in_new_tab) {
+    if (!tab_bar_) {
+        return;
+    }
+
+    std::vector<std::wstring> sel_vec(select_item_paths.begin(), select_item_paths.end());
+    const std::wstring norm_target = DirectoryEnumerator::NormalizeDirectoryPath(folder_or_virtual_path);
+    const uint64_t target_hash = HashNormalizedPathFnv1a64(norm_target);
+
+    // Check if any existing non-search tab is already at folder_or_virtual_path
+    const auto& tabs = tab_bar_->GetTabs();
+    for (size_t i = 0; i < tabs.size(); ++i) {
+        if (HasNonWhitespace(tabs[i].search_query)) {
+            continue;
+        }
+        const std::wstring norm_tab = DirectoryEnumerator::NormalizeDirectoryPath(tabs[i].current_path);
+        if (HashNormalizedPathFnv1a64(norm_tab) == target_hash) {
+            if (!sel_vec.empty()) {
+                pending_restore_anchor_ = true;
+                pending_select_paths_ = sel_vec;
+                pending_focused_path_ = sel_vec.front();
+                pending_center_selection_ = true;
+            }
+            tab_bar_->ActivateTabByIndex(i);
+
+            // If tab_bar_ stayed on an already-active tab (ActivateTabByIndex was a no-op) or bound
+            // a synchronous cached snapshot, apply centered highlight & keyboard focus immediately!
+            if (!sel_vec.empty() && file_list_viewport_) {
+                const auto cur_snap = file_list_viewport_->GetSnapshot();
+                if (cur_snap && !cur_snap->is_partial_progressive &&
+                    NormalizedFolderPathsEqual(cur_snap->folder_path, folder_or_virtual_path)) {
+                    pending_restore_anchor_ = false;
+                    pending_scroll_y_dip_ = 0.0f;
+                    pending_select_paths_.clear();
+                    pending_focused_path_.clear();
+                    pending_center_selection_ = false;
+                    file_list_viewport_->SelectAndScrollToPaths(sel_vec, true);
+                    file_list_viewport_->RequestFocus();
+                }
+            }
+            os::ShellHooks::ActivateWindowWithModalFallback(GetHwnd());
+            RenderFrame();
+            return;
+        }
+    }
+
+    if (!sel_vec.empty()) {
+        pending_restore_anchor_ = true;
+        pending_select_paths_ = sel_vec;
+        pending_focused_path_ = sel_vec.front();
+        pending_center_selection_ = true;
+    }
+
+    if (open_in_new_tab && tab_bar_->GetTabCount() > 0) {
+        tab_bar_->AddNewTab(folder_or_virtual_path, true);
+    } else {
+        tab_bar_->NavigateActiveTabTo(folder_or_virtual_path, std::move(sel_vec));
+    }
+
+    os::ShellHooks::ActivateWindowWithModalFallback(GetHwnd());
+    RenderFrame();
+}
+
+void FileExplorerWindow::RefreshActiveView() {
+    if (address_bar_) {
+        address_bar_->RefreshLocalizedText();
+    }
+    if (nav_sidebar_) {
+        nav_sidebar_->RefreshSidebarEntries();
+    }
+    if (custom_center_view_ && custom_center_view_->IsVisible() && on_custom_view_refresh_) {
+        if (on_custom_view_refresh_(custom_center_view_)) {
+            return;
+        }
+    }
+    if (host_ctx_.iconPipeline != nullptr && file_list_viewport_) {
+        if (auto snap = file_list_viewport_->GetSnapshot()) {
+            size_t invalidated_dirs = 0;
+            const size_t total = snap->GetVisibleCount();
+            for (size_t i = 0; i < total && invalidated_dirs < 512u; ++i) {
+                const DirectoryEntry& entry = snap->GetSortedEntry(i);
+                if (entry.is_directory && !entry.full_path.empty()) {
+                    host_ctx_.iconPipeline->InvalidatePath(entry.full_path);
+                    ++invalidated_dirs;
+                }
+            }
+            if (auto* inner = file_list_viewport_->GetInnerViewport()) {
+                const ui::VisibleIndexRange vis = inner->ComputeVisibleIndexRange();
+                for (size_t i = vis.first_index; i < vis.end_index && i < total; ++i) {
+                    const DirectoryEntry& entry = snap->GetSortedEntry(i);
+                    if (!entry.is_directory && !entry.full_path.empty()) {
+                        host_ctx_.iconPipeline->InvalidatePath(entry.full_path);
+                    }
+                }
+            }
+        }
+    }
+    enumerator_.RefreshCurrentDirectoryAsync(false);
+}
+
+void FileExplorerWindow::OpenToolbarActionsMenu(const ui::PopupMenuPlacement& placement) {
+    ui::PopupMenuWindow::Shared().BindServicesFromHostIfUnset(&widget_host_);
+    if (custom_center_view_ && custom_center_view_->IsVisible() && on_custom_view_actions_menu_) {
+        if (on_custom_view_actions_menu_(custom_center_view_, placement)) {
+            return;
+        }
+    }
+    if (file_list_viewport_) {
+        file_list_viewport_->OpenToolbarActionsMenu(placement);
+    }
+}
+
+void FileExplorerWindow::ShowPropertiesForActiveView() {
+    if (custom_center_view_ && custom_center_view_->IsVisible() && on_custom_view_properties_) {
+        if (on_custom_view_properties_(custom_center_view_)) {
+            return;
+        }
+    }
+    if (file_list_viewport_ && file_list_viewport_->IsVisible()) {
+        file_list_viewport_->ShowPropertiesForSelectedOrFolder();
+    }
+}
+
+void FileExplorerWindow::UpdateStatusBarSummary(const ViewportSelectionSummary& summary) {
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    wchar_t buf[160]{};
+    if (summary.selected_count == 0) {
+        std::swprintf(
+            buf,
+            std::size(buf),
+            is_en ? L"%zu items" : ZhUiC(L"%zu 个项目"),
+            summary.total_items);
+    } else if (summary.selected_files_bytes > 0) {
+        const std::wstring size_str =
+            DirectoryEnumerator::FormatFileSizeForDisplay(summary.selected_files_bytes, false);
+        std::swprintf(
+            buf,
+            std::size(buf),
+            is_en ? L"%zu items  |  %zu item(s) selected (%ls)"
+                  : ZhUiC(L"%zu 个项目  |  已选择 %zu 个项目 (%ls)"),
+            summary.total_items,
+            summary.selected_count,
+            size_str.c_str());
+    } else {
+        std::swprintf(
+            buf,
+            std::size(buf),
+            is_en ? L"%zu items  |  %zu item(s) selected"
+                  : ZhUiC(L"%zu 个项目  |  已选择 %zu 个项目"),
+            summary.total_items,
+            summary.selected_count);
+    }
+    status_bar_left_text_ = buf;
+    if (root_widget_) {
+        root_widget_->InvalidateLocalRect(status_bar_rect_dip_);
+    }
+}
+
+void FileExplorerWindow::SetCustomCenterViewWidget(const ui::Widget::Ptr& custom_view) {
+    if (custom_center_view_ == custom_view) {
+        if (custom_center_view_ && !custom_center_view_->IsVisible()) {
+            custom_center_view_->SetVisible(true);
+            ArrangeFiveZones();
+            widget_host_.InvalidateAll();
+        }
+        return;
+    }
+    if (custom_center_view_) {
+        custom_center_view_->SetVisible(false);
+        if (root_widget_) {
+            root_widget_->RemoveChild(custom_center_view_);
+        }
+    }
+    custom_center_view_ = custom_view;
+    if (custom_center_view_) {
+        custom_center_view_->SetVisible(true);
+        if (root_widget_) {
+            root_widget_->AddChild(custom_center_view_);
+            EnsureBreadcrumbOverlayTopmost();
+        }
+    }
+    ArrangeFiveZones();
+    widget_host_.InvalidateAll();
+}
+
+void FileExplorerWindow::SetPreviewPaneWidget(const ui::Widget::Ptr& preview_widget) {
+    if (preview_pane_widget_ == preview_widget) {
+        return;
+    }
+    if (preview_pane_widget_ && root_widget_) {
+        root_widget_->RemoveChild(preview_pane_widget_);
+    }
+    preview_pane_widget_ = preview_widget;
+    if (preview_pane_widget_ && root_widget_) {
+        root_widget_->AddChild(preview_pane_widget_);
+        EnsureBreadcrumbOverlayTopmost();
+    }
+    ArrangeFiveZones();
+    widget_host_.InvalidateAll();
+}
+
+void FileExplorerWindow::SetPreviewPaneOpen(bool open) {
+    if (preview_pane_open_ == open) {
+        return;
+    }
+    preview_pane_open_ = open;
+    if (state_store_ != nullptr) {
+        state_store_->SetPreviewPaneOpen(open);
+    }
+    if (address_bar_) {
+        address_bar_->SetPreviewPaneOpen(open);
+    }
+    if (btn_status_preview_pane_) {
+        btn_status_preview_pane_->SetChecked(open);
+    }
+    ArrangeFiveZones();
+    widget_host_.InvalidateAll();
+
+    if (on_preview_target_changed_ && file_list_viewport_) {
+        const auto sum = file_list_viewport_->ComputeSelectionSummary();
+        on_preview_target_changed_(sum.single_selected_path, preview_pane_open_);
+    }
+}
+
+void FileExplorerWindow::SetExternalTabMergePreview(
+    std::optional<ExternalTabMergePreview> preview) {
+    if (!tab_bar_) {
+        return;
+    }
+    tab_bar_->SetExternalMergePreview(std::move(preview));
+    if (IsValid() && surface_.HasDirtyRegion()) {
+        RenderFrame();
+    }
+}
+
+// ============================================================================
+// Theme, Material & D2D Device Recovery
+// ============================================================================
+
+void FileExplorerWindow::ApplyThemeAndMaterial() {
+    if (!IsValid()) {
+        return;
+    }
+    const DWORD wtnca_flags =
+        WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP;
+    (void)::SetWindowThemeNonClientAttributes(GetHwnd(), wtnca_flags, WTNCA_VALIDBITS);
+    if (host_ctx_.themeManager != nullptr) {
+        backdrop_active_ = host_ctx_.themeManager->ApplyWindowMaterial(
+            GetHwnd(),
+            core::ShellSurfaceKind::FileManager,
+            true);
+    } else {
+        (void)SetDarkModeAttribute(true);
+        (void)SetCornerPreference(os::WindowCornerMode::Round);
+        backdrop_active_ = ApplyBackdropMaterial(os::WindowBackdropMode::Blur);
+    }
+    (void)::SetWindowThemeNonClientAttributes(GetHwnd(), wtnca_flags, WTNCA_VALIDBITS);
+    widget_host_.InvalidateAll();
+    if (IsVisible()) {
+        RenderFrame();
+    }
+}
+
+void FileExplorerWindow::OnDeviceLostRecovered() {
+    if (surface_.RecreateSurfaceResources()) {
+        widget_host_.InvalidateAll();
+        RenderFrame();
+    }
+}
+
+// ============================================================================
+// Win32 Message Handling, WM_NCHITTEST & Keyboard Accelerators
+// ============================================================================
+
+LRESULT FileExplorerWindow::PerformNcHitTest(POINT screen_pt) const noexcept {
+    HWND hwnd = GetHwnd();
+    if (hwnd == nullptr) {
+        return HTCLIENT;
+    }
+
+    RECT win_rc{};
+    ::GetWindowRect(hwnd, &win_rc);
+    if (!::PtInRect(&win_rc, screen_pt)) {
+        return HTNOWHERE;
+    }
+
+    const bool is_zoomed = (::IsZoomed(hwnd) != FALSE);
+    if (!is_zoomed) {
+        const int32_t side_border_px = DipToPx(6.0f);
+        const int32_t right_body_border_px = DipToPx(4.0f);
+        const int32_t top_border_px = DipToPx(4.0f);
+        const bool top = (screen_pt.y < win_rc.top + top_border_px);
+        const bool bottom = (screen_pt.y >= win_rc.bottom - side_border_px);
+        const bool corner_y = (screen_pt.y < win_rc.top + side_border_px) || bottom;
+        const bool left = (screen_pt.x < win_rc.left + side_border_px);
+        const bool right =
+            (screen_pt.x >= win_rc.right - (corner_y ? side_border_px : right_body_border_px));
+
+        if (top && left) return HTTOPLEFT;
+        if (top && right) return HTTOPRIGHT;
+        if (bottom && left) return HTBOTTOMLEFT;
+        if (bottom && right) return HTBOTTOMRIGHT;
+        if (left) return HTLEFT;
+        if (right) return HTRIGHT;
+        if (top) return HTTOP;
+        if (bottom) return HTBOTTOM;
+    }
+
+    POINT client_pt = screen_pt;
+    ::ScreenToClient(hwnd, &client_pt);
+    const PointF win_dip{PxToDip(client_pt.x), PxToDip(client_pt.y)};
+
+    if (tab_bar_ && win_dip.y < TabBarController::kTabBarHeightDip) {
+        return tab_bar_->HitTestNonClientZone(win_dip);
+    }
+    return HTCLIENT;
+}
+
+bool FileExplorerWindow::HandleWindowAcceleratorKey(uint32_t vk, ui::KeyModifiers mods) {
+    const bool ctrl = ui::HasKeyModifier(mods, ui::KeyModifiers::Ctrl);
+    const bool shift = ui::HasKeyModifier(mods, ui::KeyModifiers::Shift);
+    const bool alt = ui::HasKeyModifier(mods, ui::KeyModifiers::Alt);
+    const bool editing_text =
+        (dynamic_cast<ui::InlineEditBox*>(widget_host_.GetFocusedWidget()) != nullptr);
+
+    // Tab management & folder creation shortcuts
+    if (ctrl && !alt) {
+        if (vk == 'T' && !shift) {
+            if (tab_bar_) tab_bar_->AddNewTab(shell_view::kVirtualPathThisPc, true);
+            return true;
+        }
+        if ((vk == 'W' || vk == VK_F4) && !shift) {
+            if (tab_bar_) tab_bar_->CloseTabByIndex(tab_bar_->GetActiveTabIndex());
+            return true;
+        }
+        if (vk == VK_TAB) {
+            if (tab_bar_) tab_bar_->CycleNextTab(!shift);
+            return true;
+        }
+        if (vk == 'N' && !shift) {
+            if (on_open_new_window_) {
+                const auto* active = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
+                on_open_new_window_(
+                    active ? active->current_path : std::wstring(shell_view::kVirtualPathThisPc),
+                    std::nullopt);
+            }
+            return true;
+        }
+        if (vk == 'N' && shift && !editing_text) {
+            if (file_list_viewport_ && file_list_viewport_->IsVisible()) {
+                file_list_viewport_->CreateNewFolderInCurrentDirectory();
+            }
+            return true;
+        }
+        if (vk == 'L' && !shift) {
+            if (address_bar_) address_bar_->EnterAddressEditMode();
+            return true;
+        }
+        if (vk == 'F' && !shift) {
+            if (address_bar_) address_bar_->FocusSearchBox();
+            return true;
+        }
+        if (vk == 'R' && !shift) {
+            RefreshActiveView();
+            return true;
+        }
+        // Window-level Ctrl+Shift+E (extensions) & Ctrl+Shift+H (hidden items)
+        if (shift && (vk == 'E' || vk == 'H') && host_ctx_.configCenter != nullptr) {
+            const auto cfg = host_ctx_.configCenter->GetConfig().file_manager;
+            const bool next_ext = (vk == 'E') ? !cfg.show_file_extensions : cfg.show_file_extensions;
+            const bool next_hid = (vk == 'H') ? !cfg.show_hidden_files : cfg.show_hidden_files;
+            (void)host_ctx_.configCenter->UpdateShellViewOptions(
+                next_ext,
+                next_hid,
+                cfg.show_super_hidden_files);
+            return true;
+        }
+    }
+
+    // Navigation, Properties & Preview Pane shortcuts
+    if (alt && !ctrl && !shift) {
+        if (vk == VK_LEFT) {
+            if (tab_bar_) (void)tab_bar_->GoBack();
+            return true;
+        }
+        if (vk == VK_RIGHT) {
+            if (tab_bar_) (void)tab_bar_->GoForward();
+            return true;
+        }
+        if (vk == VK_UP) {
+            if (tab_bar_) (void)tab_bar_->GoUp();
+            return true;
+        }
+        if (vk == 'D') {
+            if (address_bar_) address_bar_->EnterAddressEditMode();
+            return true;
+        }
+        if (vk == 'P') {
+            SetPreviewPaneOpen(!preview_pane_open_);
+            return true;
+        }
+        if (vk == VK_RETURN && !editing_text) {
+            if (widget_host_.GetFocusedWidget() == nav_sidebar_.get() && nav_sidebar_ &&
+                nav_sidebar_->OpenPropertiesForActiveEntry()) {
+                return true;
+            }
+            ShowPropertiesForActiveView();
+            return true;
+        }
+        if (vk == VK_F4) {
+            ::PostMessageW(GetHwnd(), WM_CLOSE, 0, 0);
+            return true;
+        }
+    }
+
+    if (!ctrl && !alt && !shift) {
+        if (vk == VK_F2 && !editing_text &&
+            widget_host_.GetFocusedWidget() != nav_sidebar_.get()) {
+            if (custom_center_view_ && custom_center_view_->IsVisible() && on_custom_view_rename_) {
+                if (on_custom_view_rename_(custom_center_view_)) {
+                    return true;
+                }
+            } else if (file_list_viewport_ && file_list_viewport_->IsVisible()) {
+                if (file_list_viewport_->BeginInlineRenameFocusedItem()) {
+                    return true;
+                }
+            }
+        }
+        if (vk == VK_F4) {
+            if (address_bar_) address_bar_->EnterAddressEditMode();
+            return true;
+        }
+        if (vk == VK_F5) {
+            RefreshActiveView();
+            return true;
+        }
+        if (vk == VK_F3) {
+            if (address_bar_) address_bar_->FocusSearchBox();
+            return true;
+        }
+        // Backspace goes up one level when no text edit box has focus
+        if (vk == VK_BACK) {
+            if (!editing_text) {
+                if (tab_bar_) (void)tab_bar_->GoUp();
+                return true;
+            }
+        }
+        if (vk == VK_ESCAPE) {
+            if (tab_bar_ && tab_bar_->CancelActiveTabDrag()) {
+                ::ReleaseCapture();
+                return true;
+            }
+            if (nav_sidebar_ && nav_sidebar_->CancelActiveReorder()) {
+                return true;
+            }
+            if (address_bar_ && address_bar_->IsSubfolderPopupOpen()) {
+                address_bar_->DismissSubfolderPopup();
+                return true;
+            }
+            if (address_bar_ && address_bar_->IsInAddressEditMode()) {
+                address_bar_->ExitAddressEditMode(false);
+                return true;
+            }
+        }
+        // Pressing Space when preview pane is closed opens the preview pane
+        if (vk == VK_SPACE && !preview_pane_open_) {
+            if (dynamic_cast<ui::InlineEditBox*>(widget_host_.GetFocusedWidget()) == nullptr &&
+                file_list_viewport_ && file_list_viewport_->IsVisible() &&
+                file_list_viewport_->ComputeSelectionSummary().selected_count > 0) {
+                SetPreviewPaneOpen(true);
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+std::optional<LRESULT> FileExplorerWindow::HandleMessage(
+    UINT msg,
+    WPARAM wparam,
+    LPARAM lparam) {
+    // 1. Forward owner-draw context menu messages to NativeContextMenuHost
+    if (host_ctx_.contextMenuHost != nullptr) {
+        if (auto menu_res = host_ctx_.contextMenuHost->HandleMenuMessage(GetHwnd(), msg, wparam, lparam)) {
+            return menu_res;
+        }
+    }
+
+    switch (msg) {
+        case WM_NCCALCSIZE: {
+            if (wparam == FALSE) {
+                return 0;
+            }
+            if (lparam != 0) {
+                if (::IsZoomed(GetHwnd())) {
+                    auto* ncp = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+                    const uint32_t dpi = GetDpi();
+                    const int frame_x = ::GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) +
+                                        ::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    const int frame_y = ::GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) +
+                                        ::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    ncp->rgrc[0].left += frame_x;
+                    ncp->rgrc[0].top += frame_y;
+                    ncp->rgrc[0].right -= frame_x;
+                    ncp->rgrc[0].bottom -= frame_y;
+
+                    if (HMONITOR hmon = ::MonitorFromWindow(GetHwnd(), MONITOR_DEFAULTTONEAREST)) {
+                        MONITORINFO mi{};
+                        mi.cbSize = sizeof(mi);
+                        if (::GetMonitorInfoW(hmon, &mi) != FALSE) {
+                            ncp->rgrc[0].left = (std::max)(ncp->rgrc[0].left, mi.rcWork.left);
+                            ncp->rgrc[0].top = (std::max)(ncp->rgrc[0].top, mi.rcWork.top);
+                            ncp->rgrc[0].right = (std::min)(ncp->rgrc[0].right, mi.rcWork.right);
+                            ncp->rgrc[0].bottom = (std::min)(ncp->rgrc[0].bottom, mi.rcWork.bottom);
+                        }
+                    }
+                }
+                return 0;
+            }
+            return 0;
+        }
+
+        case WM_NCACTIVATE: {
+            // Pass lparam = -1 so Win32 never repaints a classic non-client caption bar on focus toggle.
+            return ::DefWindowProcW(GetHwnd(), WM_NCACTIVATE, wparam, static_cast<LPARAM>(-1));
+        }
+
+        case WM_NCHITTEST: {
+            const POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            return PerformNcHitTest(pt);
+        }
+
+        case WM_NCMOUSEMOVE: {
+            if (!tracking_nc_mouse_leave_ && GetHwnd() != nullptr) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE | TME_NONCLIENT;
+                tme.hwndTrack = GetHwnd();
+                if (::TrackMouseEvent(&tme) != FALSE) {
+                    tracking_nc_mouse_leave_ = true;
+                }
+            }
+            const bool over_max = (wparam == HTMAXBUTTON);
+            if (!over_max) {
+                nc_max_btn_pressed_ = false;
+            }
+            if (tab_bar_) {
+                tab_bar_->SetMaximizeButtonNcState(over_max, over_max && nc_max_btn_pressed_);
+                if (surface_.HasDirtyRegion()) {
+                    RenderFrame();
+                }
+            }
+            if (over_max) {
+                return 0;
+            }
+            break;
+        }
+
+        case WM_NCMOUSELEAVE: {
+            tracking_nc_mouse_leave_ = false;
+            nc_max_btn_pressed_ = false;
+            if (tab_bar_) {
+                tab_bar_->SetMaximizeButtonNcState(false, false);
+                if (surface_.HasDirtyRegion()) {
+                    RenderFrame();
+                }
+            }
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            if (tab_bar_) {
+                nc_max_btn_pressed_ = false;
+                tab_bar_->SetMaximizeButtonNcState(false, false);
+            }
+            break;
+        }
+
+        case WM_NCLBUTTONDOWN:
+        case WM_NCRBUTTONDOWN: {
+            if (address_bar_ != nullptr && address_bar_->IsInAddressEditMode()) {
+                address_bar_->ExitAddressEditMode(false);
+                widget_host_.SetFocusedWidget(nullptr);
+                RenderFrame();
+            }
+            if (msg == WM_NCLBUTTONDOWN && wparam == HTMAXBUTTON) {
+                nc_max_btn_pressed_ = true;
+                if (tab_bar_) {
+                    tab_bar_->SetMaximizeButtonNcState(true, true);
+                    RenderFrame();
+                }
+                return 0;
+            }
+            break;
+        }
+
+        case WM_NCLBUTTONUP: {
+            if (wparam == HTMAXBUTTON) {
+                nc_max_btn_pressed_ = false;
+                if (tab_bar_) {
+                    tab_bar_->SetMaximizeButtonNcState(true, false);
+                }
+                ::ShowWindow(GetHwnd(), ::IsZoomed(GetHwnd()) ? SW_RESTORE : SW_MAXIMIZE);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+            if (mmi != nullptr) {
+                mmi->ptMinTrackSize.x = DipToPx(560.0f);
+                mmi->ptMinTrackSize.y = DipToPx(360.0f);
+            }
+            return 0;
+        }
+
+        case WM_SIZE: {
+            const int32_t w_px = (std::max)(1, static_cast<int32_t>(LOWORD(lparam)));
+            const int32_t h_px = (std::max)(1, static_cast<int32_t>(HIWORD(lparam)));
+            const bool is_max = (wparam == SIZE_MAXIMIZED);
+            if (address_bar_ && address_bar_->IsSubfolderPopupOpen()) {
+                address_bar_->DismissSubfolderPopup();
+            }
+            if (tab_bar_) {
+                tab_bar_->SetWindowMaximizedState(is_max);
+            }
+            if (wparam == SIZE_MINIMIZED) {
+                surface_.SuspendSurfaceResources();
+            } else {
+                surface_.Resize(w_px, h_px, GetDpi());
+                ArrangeFiveZones();
+                SaveWindowGeometryToStateStore();
+                RenderFrame();
+            }
+            return 0;
+        }
+
+        case WM_MOVE: {
+            SaveWindowGeometryToStateStore();
+            break;
+        }
+
+        case WM_TIMER: {
+            if (wparam == kTimerIdStateFlushDebounce) {
+                ::KillTimer(GetHwnd(), kTimerIdStateFlushDebounce);
+                if (state_store_ != nullptr) {
+                    if (!state_store_->FlushIfDue() && state_store_->IsDirty()) {
+                        ::SetTimer(GetHwnd(), kTimerIdStateFlushDebounce, 120, nullptr);
+                    }
+                }
+                return 0;
+            }
+            if (wparam == kTimerIdNavTransitionFallback) {
+                ::KillTimer(GetHwnd(), kTimerIdNavTransitionFallback);
+                if (pending_directory_transition_) {
+                    pending_directory_transition_ = false;
+                    if (custom_center_view_) {
+                        custom_center_view_->SetVisible(false);
+                    }
+                    if (file_list_viewport_) {
+                        file_list_viewport_->SetVisible(true);
+                        file_list_viewport_->BindSnapshot(nullptr, false);
+                    }
+                    ArrangeFiveZones();
+                    RenderFrame();
+                }
+                return 0;
+            }
+            if (wparam == kSearchTrack2DebounceTimerId) {
+                CancelSearchTrack2DebounceTimer();
+                if (const auto* active = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
+                    active != nullptr &&
+                    HasNonWhitespace(active->search_query) &&
+                    !IsSpecialVirtualViewPath(active->current_path) &&
+                    on_search_dispatched_) {
+                    on_search_dispatched_(
+                        active->current_path,
+                        active->search_query,
+                        true,
+                        false);
+                    RenderFrame();
+                }
+                return 0;
+            }
+            if (wparam == kSlowRenameTimerId) {
+                ::KillTimer(GetHwnd(), kSlowRenameTimerId);
+                if (file_list_viewport_) {
+                    file_list_viewport_->HandleSlowRenameTimer();
+                    RenderFrame();
+                }
+                return 0;
+            }
+            break;
+        }
+
+        case WM_DEVICECHANGE: {
+            if (on_device_change_) {
+                on_device_change_(wparam, lparam);
+            }
+            // DBT_DEVICEARRIVAL (0x8000) / DBT_DEVICEREMOVECOMPLETE (0x8004)
+            if (wparam == 0x8000 || wparam == 0x8004) {
+                if (wparam == 0x8004 && tab_bar_) {
+                    const DWORD present_mask = ::GetLogicalDrives();
+                    for (int i = 0; i < 26; ++i) {
+                        if ((present_mask & (1u << i)) == 0) {
+                            (void)tab_bar_->EvacuateTabsOnDrive(static_cast<wchar_t>(L'A' + i));
+                        }
+                    }
+                }
+                if (nav_sidebar_) {
+                    nav_sidebar_->RefreshSidebarEntries();
+                }
+                if (tab_bar_) {
+                    tab_bar_->RefreshTabTitles();
+                }
+                RenderFrame();
+            }
+            break;
+        }
+
+        case WM_XBUTTONDOWN:
+        case WM_NCXBUTTONDOWN: {
+            // Mouse side buttons XBUTTON1 (Back) & XBUTTON2 (Forward)
+            const WORD xbtn = GET_XBUTTON_WPARAM(wparam);
+            if (xbtn == XBUTTON1 && tab_bar_) {
+                (void)tab_bar_->GoBack();
+                RenderFrame();
+                return TRUE;
+            }
+            if (xbtn == XBUTTON2 && tab_bar_) {
+                (void)tab_bar_->GoForward();
+                RenderFrame();
+                return TRUE;
+            }
+            break;
+        }
+
+        case WM_XBUTTONUP:
+        case WM_NCXBUTTONUP: {
+            // Consume XBUTTONUP so DefWindowProcW does not synthesize a duplicate WM_APPCOMMAND!
+            const WORD xbtn = GET_XBUTTON_WPARAM(wparam);
+            if (xbtn == XBUTTON1 || xbtn == XBUTTON2) {
+                return TRUE;
+            }
+            break;
+        }
+
+        case WM_APPCOMMAND: {
+            const short cmd = GET_APPCOMMAND_LPARAM(lparam);
+            if (cmd == APPCOMMAND_BROWSER_BACKWARD && tab_bar_) {
+                (void)tab_bar_->GoBack();
+                RenderFrame();
+                return TRUE;
+            }
+            if (cmd == APPCOMMAND_BROWSER_FORWARD && tab_bar_) {
+                (void)tab_bar_->GoForward();
+                RenderFrame();
+                return TRUE;
+            }
+            if (cmd == APPCOMMAND_BROWSER_REFRESH) {
+                RefreshActiveView();
+                return TRUE;
+            }
+            if (cmd == APPCOMMAND_BROWSER_SEARCH && address_bar_) {
+                address_bar_->FocusSearchBox();
+                RenderFrame();
+                return TRUE;
+            }
+            break;
+        }
+
+        case WM_SYSCHAR: {
+            const wchar_t ch = static_cast<wchar_t>(wparam);
+            if (ch == L'd' || ch == L'D' || ch == L'p' || ch == L'P' || ch == L'\r') {
+                return 0; // Suppress Win32 DefWindowProcW MessageBeep on handled Alt shortcuts
+            }
+            break;
+        }
+
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN: {
+            const uint32_t vk = static_cast<uint32_t>(wparam);
+            const ui::KeyModifiers mods = ui::QueryCurrentKeyModifiers();
+            if (HandleWindowAcceleratorKey(vk, mods)) {
+                RenderFrame();
+                return 0;
+            }
+            break;
+        }
+
+        case WM_CLOSE: {
+            SaveWindowGeometryToStateStore();
+            if (on_window_closed_) {
+                auto cb = std::move(on_window_closed_);
+                on_window_closed_ = nullptr;
+                cb(this);
+            } else {
+                CloseAndDestroy();
+            }
+            return 0;
+        }
+
+        default:
+            break;
+    }
+
+    if (msg == WM_LBUTTONDOWN && file_list_viewport_ != nullptr &&
+        !file_list_viewport_->IsMarqueeActive()) {
+        file_list_viewport_->NotifyHostPointerSessionEnded();
+    }
+
+    const bool was_list_inline_renaming =
+        (msg == WM_KEYDOWN) &&
+        file_list_viewport_ != nullptr &&
+        file_list_viewport_->IsVisible() &&
+        file_list_viewport_->IsInlineRenaming();
+
+    if (auto res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam)) {
+        if (was_list_inline_renaming &&
+            file_list_viewport_ != nullptr &&
+            !file_list_viewport_->IsInlineRenaming() &&
+            widget_host_.GetFocusedWidget() == nullptr) {
+            file_list_viewport_->OnInlineRenameFinishedFromKeyboard();
+        }
+        if ((msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) && file_list_viewport_ != nullptr) {
+            file_list_viewport_->NotifyHostPointerSessionEnded();
+        }
+        if (GetHwnd() != nullptr && ::IsWindow(GetHwnd()) && surface_.IsValid() &&
+            surface_.HasDirtyRegion()) {
+            const bool pure_hover_move =
+                (msg == WM_MOUSEMOVE) &&
+                ((wparam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0);
+            if (!pure_hover_move) {
+                RenderFrame();
+            }
+        }
+        return res;
+    }
+
+    if (msg == WM_CONTEXTMENU && lparam == static_cast<LPARAM>(-1)) {
+        if (dynamic_cast<ui::InlineEditBox*>(widget_host_.GetFocusedWidget()) == nullptr &&
+            !ui::PopupMenuWindow::Shared().IsMenuOpen()) {
+            const uint32_t dpi = GetDpi();
+            POINT pt{
+                DipToPhysical(center_zone_rect_dip_.left + 32.0f, dpi),
+                DipToPhysical(center_zone_rect_dip_.top + 48.0f, dpi)};
+            ::ClientToScreen(GetHwnd(), &pt);
+            ui::PopupMenuPlacement placement{};
+            placement.anchor_pt = PointI{pt.x, pt.y};
+            placement.monitor = ::MonitorFromWindow(GetHwnd(), MONITOR_DEFAULTTONEAREST);
+            OpenToolbarActionsMenu(placement);
+            return 0;
+        }
+    }
+
+    return Win32Window::HandleMessage(msg, wparam, lparam);
+}
+
+void FileExplorerWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
+    Win32Window::OnDpiChanged(new_dpi, suggested_rect);
+    widget_host_.SetDpi(new_dpi);
+    const SizeI client_px = GetClientSizePx();
+    surface_.Resize((std::max)(1, client_px.width), (std::max)(1, client_px.height), new_dpi);
+    ArrangeFiveZones();
+    RenderFrame();
+}
+
+void FileExplorerWindow::OnPaint() {
+    PAINTSTRUCT ps{};
+    ::BeginPaint(GetHwnd(), &ps);
+    RenderFrame();
+    ::EndPaint(GetHwnd(), &ps);
+}
+
+void FileExplorerWindow::RenderFrame() {
+    if (!IsValid() || !surface_.IsValid()) {
+        return;
+    }
+    if (widget_host_.RenderToSurface(ColorRgba{0.0f, 0.0f, 0.0f, 0.0f}, false)) {
+        ::ValidateRect(GetHwnd(), nullptr);
+    }
+}
+
+void FileExplorerWindow::CancelSearchTrack2DebounceTimer() noexcept {
+    if (search_track2_debounce_armed_) {
+        search_track2_debounce_armed_ = false;
+        if (IsValid()) {
+            ::KillTimer(GetHwnd(), kSearchTrack2DebounceTimerId);
+        }
+    }
+}
+
+void FileExplorerWindow::SaveWindowGeometryToStateStore() {
+    if (state_store_ == nullptr || !IsValid() || ::IsIconic(GetHwnd())) {
+        return;
+    }
+    FileManagerWindowState ws = state_store_->GetWindowState();
+    ws.is_maximized = (::IsZoomed(GetHwnd()) != FALSE);
+    if (!ws.is_maximized) {
+        const RectI bounds = GetWindowBounds();
+        ws.pos_x = bounds.left;
+        ws.pos_y = bounds.top;
+        ws.width_dip = PxToDip(bounds.Width());
+        ws.height_dip = PxToDip(bounds.Height());
+    }
+    state_store_->UpdateWindowState(ws);
+}
+
+// ============================================================================
+// Inbound Window OLE Drag-and-Drop Routing
+// ============================================================================
+
+void FileExplorerWindow::RegisterWindowOleDropTarget() {
+    if (drag_drop_engine_ == nullptr || !IsValid()) {
+        return;
+    }
+
+    const auto alive = alive_token_;
+    shell_view::WindowDropTargetCallbacks cbs{};
+    cbs.on_hit_test = [this, alive](PointI screen_pt, std::span<const std::wstring> dragged_files) {
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return shell_view::DropTargetHitResult{};
+        }
+        return HitTestWindowOleDrop(screen_pt, dragged_files);
+    };
+    cbs.on_drag_over = [this, alive](PointI, std::span<const std::wstring>, const shell_view::DropTargetHitResult&) {
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        RenderFrame();
+    };
+    cbs.on_drag_enter = cbs.on_drag_over;
+    cbs.on_custom_drop = [this, alive](
+                             PointI,
+                             std::span<const std::wstring> dropped_files,
+                             const shell_view::DropTargetHitResult& hit,
+                             DWORD,
+                             DWORD* inout_effect) -> bool {
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (inout_effect != nullptr && *inout_effect != DROPEFFECT_NONE &&
+            hit.kind != shell_view::DropEntityKind::None && !dropped_files.empty()) {
+            if (file_list_viewport_) {
+                file_list_viewport_->NotifyBeforeFileMutation(dropped_files);
+            }
+            if (tab_bar_) {
+                tab_bar_->InvalidateInactiveTabSnapshots();
+            }
+        }
+        return false;
+    };
+    cbs.on_drag_leave = [this, alive]() {
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        if (tab_bar_) {
+            tab_bar_->ClearOleDragHover();
+        }
+        if (file_list_viewport_) {
+            file_list_viewport_->StopOleDragEdgeAutoScroll();
+        }
+        if (nav_sidebar_) {
+            nav_sidebar_->ClearDropIndicator();
+        }
+        if (custom_center_view_ && on_custom_view_ole_drop_hit_test_) {
+            (void)on_custom_view_ole_drop_hit_test_(
+                custom_center_view_, PointF{-10000.0f, -10000.0f}, {});
+        }
+        RenderFrame();
+    };
+    cbs.on_hover_dwell = [this, alive](uint64_t hover_dwell_id, PointI) {
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        if (nav_sidebar_ && nav_sidebar_->HandleHoverDwellTrigger(hover_dwell_id)) {
+            RenderFrame();
+        }
+    };
+
+    (void)drag_drop_engine_->RegisterWindowDropTarget(GetHwnd(), std::move(cbs));
+}
+
+shell_view::DropTargetHitResult FileExplorerWindow::HitTestWindowOleDrop(
+    PointI screen_pt,
+    std::span<const std::wstring> dragged_files) {
+    shell_view::DropTargetHitResult res{};
+    if (!IsValid()) {
+        return res;
+    }
+
+    POINT client_pt{screen_pt.x, screen_pt.y};
+    ::ScreenToClient(GetHwnd(), &client_pt);
+    const PointF win_dip{PxToDip(client_pt.x), PxToDip(client_pt.y)};
+
+    if (tab_bar_ && !tab_bar_->GetBounds().Contains(win_dip)) {
+        tab_bar_->ClearOleDragHover();
+    }
+    if (nav_sidebar_ && !nav_sidebar_->GetBounds().Contains(win_dip)) {
+        nav_sidebar_->ClearDropIndicator();
+    }
+    if (custom_center_view_ && custom_center_view_->IsVisible() &&
+        !custom_center_view_->GetBounds().Contains(win_dip) && on_custom_view_ole_drop_hit_test_) {
+        (void)on_custom_view_ole_drop_hit_test_(
+            custom_center_view_, PointF{-10000.0f, -10000.0f}, {});
+    }
+
+    // 1. Check Tab Bar (drop onto any ordinary directory tab header moves/copies into that tab's folder)
+    if (tab_bar_ && tab_bar_->GetBounds().Contains(win_dip)) {
+        if (file_list_viewport_) file_list_viewport_->StopOleDragEdgeAutoScroll();
+        return tab_bar_->HitTestOleDropTarget(win_dip);
+    }
+
+    // 2. Check Address Breadcrumb Bar (drop onto any parent capsule moves/copies into ancestor!)
+    if (address_bar_ && address_bar_->GetBounds().Contains(win_dip)) {
+        if (file_list_viewport_) file_list_viewport_->StopOleDragEdgeAutoScroll();
+        if (auto target_folder = address_bar_->HitTestBreadcrumbDropTarget(win_dip)) {
+            res.kind = shell_view::DropEntityKind::SubFolderItem;
+            res.target_display_name = TabBarController::ResolvePathDisplayTitle(*target_folder);
+            res.target_path = std::move(*target_folder);
+        }
+        return res;
+    }
+
+    // 3. Check Left Navigation Sidebar (Quick Access pin, Drive/Folder drop, Recycle Bin delete)
+    if (nav_sidebar_ && nav_sidebar_->GetBounds().Contains(win_dip)) {
+        if (file_list_viewport_) file_list_viewport_->StopOleDragEdgeAutoScroll();
+        return nav_sidebar_->HitTestDropTarget(win_dip, dragged_files);
+    }
+
+    // 4. Check Active Custom Center View ("This PC" Drive Cards or "Recycle Bin" View)
+    if (custom_center_view_ && custom_center_view_->IsVisible() &&
+        custom_center_view_->GetBounds().Contains(win_dip) && on_custom_view_ole_drop_hit_test_) {
+        if (file_list_viewport_) file_list_viewport_->StopOleDragEdgeAutoScroll();
+        if (auto custom_hit = on_custom_view_ole_drop_hit_test_(
+                custom_center_view_, win_dip, dragged_files)) {
+            return *custom_hit;
+        }
+        return res;
+    }
+
+    // 5. Check Center FileListViewport (Subfolder, .exe, or folder background + 32 DIP edge auto-scroll)
+    if (file_list_viewport_ && file_list_viewport_->IsVisible() &&
+        file_list_viewport_->GetBounds().Contains(win_dip)) {
+        // Guard async tab/folder transition so a mid-switch viewport never hit-tests the previous tab's snapshot
+        if (pending_directory_transition_ || !file_list_viewport_->GetSnapshot()) {
+            file_list_viewport_->StopOleDragEdgeAutoScroll();
+            if (const auto* active = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
+                active != nullptr && !active->current_path.empty() &&
+                !IsSpecialVirtualViewPath(active->current_path) &&
+                active->current_path != shell_view::kVirtualPathNetwork &&
+                active->current_path != shell_view::kClsidNetwork &&
+                !shell_view::IsControlPanelVirtualPath(active->current_path)) {
+                res.kind = shell_view::DropEntityKind::FolderOrBlankBackground;
+                res.target_path = active->current_path;
+                res.target_display_name = active->title;
+            }
+            return res;
+        }
+        return file_list_viewport_->HitTestOleDropTarget(win_dip, dragged_files);
+    }
+
+    if (file_list_viewport_) {
+        file_list_viewport_->StopOleDragEdgeAutoScroll();
+    }
+    return res;
+}
+
+} // namespace liteshell::modules::file_manager

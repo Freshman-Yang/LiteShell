@@ -1,0 +1,1908 @@
+#include "os/pch.h"
+#include "modules/file_manager/DirectoryEnumerator.h"
+#include "modules/file_manager/ZipArchiveReader.h"
+#include "common/Hash.h"
+#include "common/I18n.h"
+#include "os/system/FileSystemUtils.h"
+#include "shell_view/NativeContextMenuHost.h"
+#include <cwctype>
+#include <knownfolders.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <winnetwk.h>
+
+#pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "mpr.lib")
+
+namespace liteshell::modules::file_manager {
+
+namespace {
+
+struct ProcessExtensionTypeCache {
+    std::shared_mutex mutex;
+    ContiguousStringArena arena;
+    std::unordered_map<std::wstring, std::wstring_view> ext_to_type;
+    std::wstring_view directory_type_name;
+};
+
+ProcessExtensionTypeCache& GetGlobalTypeCache() {
+    static ProcessExtensionTypeCache s_cache;
+    return s_cache;
+}
+
+struct ProcessDriveLabelCache {
+    std::shared_mutex mutex;
+    std::array<std::wstring, 26> raw_labels{};
+    std::array<bool, 26> populated{};
+    std::atomic<bool> refresh_in_flight{false};
+};
+
+ProcessDriveLabelCache& GetGlobalDriveLabelCache() {
+    static ProcessDriveLabelCache s_drive_cache;
+    return s_drive_cache;
+}
+
+[[nodiscard]] std::wstring QueryMappedDriveShareLabelFromRegistry(wchar_t upper_letter) {
+    wchar_t subkey[32]{};
+    std::swprintf(subkey, std::size(subkey), L"Network\\%c", upper_letter);
+    wchar_t remote_path[MAX_PATH + 1]{};
+    DWORD cb_data = sizeof(remote_path) - sizeof(wchar_t);
+    DWORD reg_type = 0;
+    if (::RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            L"RemotePath",
+            RRF_RT_REG_SZ,
+            &reg_type,
+            remote_path,
+            &cb_data) == ERROR_SUCCESS &&
+        remote_path[0] != L'\0') {
+        std::wstring_view sv(remote_path);
+        while (!sv.empty() && (sv.back() == L'\\' || sv.back() == L'/')) {
+            sv.remove_suffix(1);
+        }
+        const size_t last_sep = sv.find_last_of(L"\\/");
+        if (last_sep != std::wstring_view::npos && last_sep + 1 < sv.size()) {
+            return std::wstring(sv.substr(last_sep + 1));
+        }
+        return std::wstring(sv);
+    }
+    return {};
+}
+
+[[nodiscard]] std::wstring ExtractLowercaseExtension(std::wstring_view file_name, bool is_directory) {
+    if (is_directory) {
+        return {};
+    }
+    const size_t dot_pos = file_name.find_last_of(L'.');
+    if (dot_pos == std::wstring_view::npos || dot_pos == 0 || dot_pos + 1 >= file_name.size()) {
+        return {};
+    }
+    std::wstring ext(file_name.substr(dot_pos));
+    for (wchar_t& ch : ext) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+    }
+    return ext;
+}
+
+[[nodiscard]] bool IsExecutableExt(std::wstring_view lowercase_ext) noexcept {
+    return lowercase_ext == L".exe" ||
+           lowercase_ext == L".bat" ||
+           lowercase_ext == L".cmd" ||
+           lowercase_ext == L".msi" ||
+           lowercase_ext == L".com";
+}
+
+[[nodiscard]] std::wstring ExtractUncShareRoot(std::wstring_view unc_path) {
+    if (unc_path.size() < 3 || unc_path[0] != L'\\' || unc_path[1] != L'\\') {
+        return std::wstring(unc_path);
+    }
+    const size_t server_end = unc_path.find(L'\\', 2);
+    if (server_end == std::wstring_view::npos) {
+        return std::wstring(unc_path);
+    }
+    const size_t share_end = unc_path.find(L'\\', server_end + 1);
+    if (share_end == std::wstring_view::npos) {
+        return std::wstring(unc_path);
+    }
+    return std::wstring(unc_path.substr(0, share_end));
+}
+
+template <typename LifetimePtr>
+struct ScopedMtaTaskGuard {
+    LifetimePtr token;
+    bool entered{false};
+
+    explicit ScopedMtaTaskGuard(LifetimePtr t) noexcept : token(std::move(t)) {
+        if (!token) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(token->task_mutex);
+        if (!token->alive.load(std::memory_order_acquire)) {
+            entered = false;
+            return;
+        }
+        ++token->active_tasks;
+        entered = true;
+    }
+
+    ~ScopedMtaTaskGuard() noexcept {
+        if (!entered || !token) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(token->task_mutex);
+        if (--token->active_tasks == 0) {
+            token->task_cv.notify_all();
+        }
+    }
+
+    ScopedMtaTaskGuard(const ScopedMtaTaskGuard&) = delete;
+    ScopedMtaTaskGuard& operator=(const ScopedMtaTaskGuard&) = delete;
+};
+
+} // namespace
+
+// ============================================================================
+// ContiguousStringArena Implementation
+// ============================================================================
+
+ContiguousStringArena::ContiguousStringArena(size_t initial_slab_chars) noexcept
+    : initial_slab_chars_((std::clamp)(initial_slab_chars, kMinSlabChars, kDefaultSlabChars)) {}
+
+std::wstring_view ContiguousStringArena::Allocate(std::wstring_view text) {
+    if (text.empty()) {
+        static constexpr wchar_t kEmptyStr[] = L"";
+        return std::wstring_view(kEmptyStr, 0);
+    }
+
+    const size_t required = text.size() + 1; // Include null terminator
+    if (slabs_.empty() || (slabs_.back().used + required > slabs_.back().capacity)) {
+        const size_t target_cap = slabs_.empty()
+            ? initial_slab_chars_
+            : (std::min)(slabs_.back().capacity * 4, kDefaultSlabChars);
+        const size_t slab_cap = (std::max)(target_cap, required * 2);
+        Slab new_slab{};
+        new_slab.buffer = std::make_unique<wchar_t[]>(slab_cap);
+        new_slab.capacity = slab_cap;
+        new_slab.used = 0;
+        slabs_.push_back(std::move(new_slab));
+    }
+
+    Slab& active = slabs_.back();
+    wchar_t* dest = active.buffer.get() + active.used;
+    std::char_traits<wchar_t>::copy(dest, text.data(), text.size());
+    dest[text.size()] = L'\0';
+    active.used += required;
+    total_chars_ += required;
+
+    return std::wstring_view(dest, text.size());
+}
+
+void ContiguousStringArena::Clear() noexcept {
+    slabs_.clear();
+    total_chars_ = 0;
+}
+
+// ============================================================================
+// DirectoryEnumerator Static Helpers & Process-Wide Type Cache
+// ============================================================================
+
+std::wstring DirectoryEnumerator::NormalizeDirectoryPath(std::wstring_view raw_path) {
+    std::wstring stripped = os::FileSystemUtils::StripExtendedLengthPrefix(raw_path);
+    for (wchar_t& ch : stripped) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+    }
+    while (stripped.size() > 3 && stripped.back() == L'\\') {
+        stripped.pop_back();
+    }
+    if (stripped.size() == 2 && stripped[1] == L':') {
+        stripped.push_back(L'\\');
+    }
+    return stripped;
+}
+
+std::wstring_view DirectoryEnumerator::GetCachedExtensionTypeName(
+    std::wstring_view lowercase_extension_with_dot,
+    bool is_directory) {
+    auto& cache = GetGlobalTypeCache();
+
+    if (is_directory) {
+        {
+            std::shared_lock read_lock(cache.mutex);
+            if (!cache.directory_type_name.empty()) {
+                return cache.directory_type_name;
+            }
+        }
+        SHFILEINFOW sfi{};
+        if (::SHGetFileInfoW(
+                L"Directory",
+                FILE_ATTRIBUTE_DIRECTORY,
+                &sfi,
+                sizeof(sfi),
+                SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) != 0 &&
+            sfi.szTypeName[0] != L'\0') {
+            std::unique_lock write_lock(cache.mutex);
+            if (cache.directory_type_name.empty()) {
+                cache.directory_type_name = cache.arena.Allocate(sfi.szTypeName);
+            }
+            return cache.directory_type_name;
+        }
+        return TrZhEn(L"文件夹", L"File folder");
+    }
+
+    const std::wstring key(lowercase_extension_with_dot);
+    {
+        std::shared_lock read_lock(cache.mutex);
+        const auto it = cache.ext_to_type.find(key);
+        if (it != cache.ext_to_type.end()) {
+            return it->second;
+        }
+    }
+
+    SHFILEINFOW sfi{};
+    std::wstring dummy_name = key.empty() ? L"File" : (L" dummy" + key);
+    if (::SHGetFileInfoW(
+            dummy_name.c_str(),
+            FILE_ATTRIBUTE_NORMAL,
+            &sfi,
+            sizeof(sfi),
+            SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) != 0 &&
+        sfi.szTypeName[0] != L'\0') {
+        std::unique_lock write_lock(cache.mutex);
+        const auto [it, inserted] = cache.ext_to_type.try_emplace(key, std::wstring_view{});
+        if (inserted) {
+            it->second = cache.arena.Allocate(sfi.szTypeName);
+        }
+        return it->second;
+    }
+
+    if (key.empty() || key.size() <= 1) {
+        return TrZhEn(L"文件", L"File");
+    }
+
+    const Language lang = I18n::GetLanguage();
+    const wchar_t* lang_tag = (lang == Language::EnUS)
+                                  ? L"\x01E"
+                                  : ((lang == Language::ZhTW) ? L"\x01T" : L"\x01C");
+    const std::wstring fallback_key = std::wstring(lang_tag) + key;
+    {
+        std::shared_lock read_lock(cache.mutex);
+        const auto it = cache.ext_to_type.find(fallback_key);
+        if (it != cache.ext_to_type.end()) {
+            return it->second;
+        }
+    }
+
+    std::wstring upper_ext(key.substr(1));
+    for (wchar_t& ch : upper_ext) {
+        if (ch >= L'a' && ch <= L'z') {
+            ch = static_cast<wchar_t>(ch - L'a' + L'A');
+        }
+    }
+    const std::wstring resolved =
+        I18n::IsEnglish() ? (upper_ext + L" File") : ZhUiStr(upper_ext + L" 文件");
+
+    std::unique_lock write_lock(cache.mutex);
+    const auto [it, inserted] = cache.ext_to_type.try_emplace(fallback_key, std::wstring_view{});
+    if (inserted) {
+        it->second = cache.arena.Allocate(resolved);
+    }
+    return it->second;
+}
+
+std::wstring DirectoryEnumerator::GetCachedDriveDisplayLabel(
+    wchar_t drive_letter,
+    UINT drive_type) {
+    const wchar_t upper = static_cast<wchar_t>(std::towupper(drive_letter));
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    if (upper < L'A' || upper > L'Z') {
+        return is_en ? L"Local Disk" : ZhUiC(L"本地磁盘");
+    }
+
+    if (drive_type == DRIVE_UNKNOWN) {
+        const wchar_t root_path[4] = {upper, L':', L'\\', L'\0'};
+        drive_type = ::GetDriveTypeW(root_path);
+    }
+
+    const size_t slot = static_cast<size_t>(upper - L'A');
+    auto& dcache = GetGlobalDriveLabelCache();
+    std::wstring base_label;
+    bool has_cached = false;
+    {
+        std::shared_lock read_lock(dcache.mutex);
+        if (dcache.populated[slot]) {
+            base_label = dcache.raw_labels[slot];
+            has_cached = true;
+        }
+    }
+
+    if (!has_cached && drive_type == DRIVE_REMOTE) {
+        base_label = QueryMappedDriveShareLabelFromRegistry(upper);
+        std::unique_lock write_lock(dcache.mutex);
+        if (!dcache.populated[slot]) {
+            dcache.raw_labels[slot] = base_label;
+            dcache.populated[slot] = true;
+        }
+    }
+
+    if (base_label.empty()) {
+        if (drive_type == DRIVE_REMOTE) {
+            base_label = is_en ? L"Network Drive" : ZhUiC(L"网络驱动器");
+        } else if (drive_type == DRIVE_REMOVABLE) {
+            base_label = is_en ? L"USB Drive" : ZhUiC(L"可移动磁盘");
+        } else if (drive_type == DRIVE_CDROM) {
+            base_label = is_en ? L"CD/DVD Drive" : ZhUiC(L"光驱");
+        } else {
+            base_label = is_en ? L"Local Disk" : ZhUiC(L"本地磁盘");
+        }
+    }
+
+    base_label += L" (";
+    base_label.push_back(upper);
+    base_label += L":)";
+    return base_label;
+}
+
+void DirectoryEnumerator::UpdateCachedDriveLabel(
+    wchar_t drive_letter,
+    std::wstring_view raw_volume_name) {
+    const wchar_t upper = static_cast<wchar_t>(std::towupper(drive_letter));
+    if (upper < L'A' || upper > L'Z') {
+        return;
+    }
+    const size_t slot = static_cast<size_t>(upper - L'A');
+    auto& dcache = GetGlobalDriveLabelCache();
+    std::unique_lock write_lock(dcache.mutex);
+    dcache.raw_labels[slot] = std::wstring(raw_volume_name);
+    dcache.populated[slot] = true;
+}
+
+void DirectoryEnumerator::RefreshDriveLabelsAsync(
+    core::ThreadPool* thread_pool,
+    core::EventBus* event_bus,
+    std::function<void()> on_updated) {
+    if (thread_pool == nullptr || !thread_pool->IsRunning()) {
+        return;
+    }
+
+    auto& dcache = GetGlobalDriveLabelCache();
+    if (dcache.refresh_in_flight.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    thread_pool->SubmitMta([event_bus, on_updated = std::move(on_updated)]() mutable {
+        auto& cache = GetGlobalDriveLabelCache();
+        bool any_changed = false;
+        const DWORD drive_mask = ::GetLogicalDrives();
+
+        for (int i = 0; i < 26; ++i) {
+            const wchar_t upper = static_cast<wchar_t>(L'A' + i);
+            if ((drive_mask & (1u << i)) == 0) {
+                std::unique_lock write_lock(cache.mutex);
+                if (cache.populated[static_cast<size_t>(i)]) {
+                    cache.populated[static_cast<size_t>(i)] = false;
+                    cache.raw_labels[static_cast<size_t>(i)].clear();
+                    any_changed = true;
+                }
+                continue;
+            }
+
+            const wchar_t root_path[4] = {upper, L':', L'\\', L'\0'};
+            const UINT dtype = ::GetDriveTypeW(root_path);
+            if (dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR) {
+                continue;
+            }
+
+            std::wstring new_raw_label;
+            if (dtype == DRIVE_REMOTE) {
+                new_raw_label = QueryMappedDriveShareLabelFromRegistry(upper);
+            } else if (dtype != DRIVE_CDROM) {
+                // Only query local non-CDROM drives on background thread, with error popups suppressed
+                const UINT prev_err_mode = ::SetThreadErrorMode(
+                    SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX,
+                    nullptr);
+                wchar_t vol_name[MAX_PATH + 1]{};
+                if (::GetVolumeInformationW(
+                        root_path,
+                        vol_name,
+                        MAX_PATH,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        0) != FALSE &&
+                    vol_name[0] != L'\0') {
+                    new_raw_label = vol_name;
+                }
+                ::SetThreadErrorMode(prev_err_mode, nullptr);
+            }
+
+            {
+                std::unique_lock write_lock(cache.mutex);
+                const size_t slot = static_cast<size_t>(i);
+                if (!cache.populated[slot] || cache.raw_labels[slot] != new_raw_label) {
+                    cache.raw_labels[slot] = std::move(new_raw_label);
+                    cache.populated[slot] = true;
+                    any_changed = true;
+                }
+            }
+        }
+
+        cache.refresh_in_flight.store(false, std::memory_order_release);
+
+        if (any_changed && on_updated) {
+            if (event_bus != nullptr && !event_bus->IsMainThread()) {
+                event_bus->PostCallbackToMainThread(std::move(on_updated));
+            } else {
+                on_updated();
+            }
+        }
+    });
+}
+
+std::wstring DirectoryEnumerator::FormatFileSizeForDisplay(
+    uint64_t size_bytes,
+    bool is_directory) {
+    // Iron Rule: Folder size column is strictly blank (never 0 KB).
+    if (is_directory) {
+        return {};
+    }
+
+    wchar_t buf[64]{};
+    constexpr uint64_t kOneKB = 1024ULL;
+    constexpr uint64_t kOneMB = 1024ULL * 1024ULL;
+    constexpr uint64_t kOneGB = 1024ULL * 1024ULL * 1024ULL;
+
+    if (size_bytes < kOneKB) {
+        std::swprintf(buf, std::size(buf), L"%llu B", static_cast<unsigned long long>(size_bytes));
+    } else if (size_bytes < kOneMB) {
+        const uint64_t kb = (size_bytes + 1023ULL) / kOneKB;
+        std::swprintf(buf, std::size(buf), L"%llu KB", static_cast<unsigned long long>(kb));
+    } else if (size_bytes < kOneGB) {
+        const double mb = static_cast<double>(size_bytes) / static_cast<double>(kOneMB);
+        std::swprintf(buf, std::size(buf), L"%.1f MB", mb);
+    } else {
+        const double gb = static_cast<double>(size_bytes) / static_cast<double>(kOneGB);
+        std::swprintf(buf, std::size(buf), L"%.2f GB", gb);
+    }
+    return std::wstring(buf);
+}
+
+std::wstring DirectoryEnumerator::FormatFileTimeForDisplay(uint64_t filetime_100ns) {
+    if (filetime_100ns == 0) {
+        return {};
+    }
+    FILETIME ft{};
+    ft.dwLowDateTime = static_cast<DWORD>(filetime_100ns & 0xFFFFFFFFULL);
+    ft.dwHighDateTime = static_cast<DWORD>((filetime_100ns >> 32) & 0xFFFFFFFFULL);
+
+    FILETIME local_ft{};
+    SYSTEMTIME st{};
+    if (!::FileTimeToLocalFileTime(&ft, &local_ft) ||
+        !::FileTimeToSystemTime(&local_ft, &st)) {
+        return {};
+    }
+
+    wchar_t buf[64]{};
+    std::swprintf(
+        buf,
+        std::size(buf),
+        L"%04u/%02u/%02u %02u:%02u",
+        st.wYear,
+        st.wMonth,
+        st.wDay,
+        st.wHour,
+        st.wMinute);
+    return std::wstring(buf);
+}
+
+bool DirectoryEnumerator::IsArchiveExtension(std::wstring_view lowercase_ext) noexcept {
+    // Reject entering .zip / .7z / .rar as slow zipfldr.dll virtual folders.
+    return lowercase_ext == L".zip" ||
+           lowercase_ext == L".7z" ||
+           lowercase_ext == L".rar";
+}
+
+std::wstring DirectoryEnumerator::GetKnownDownloadsPath() {
+    struct CachedDownloadsPath {
+        std::mutex mutex;
+        std::wstring normalized_path;
+        uint64_t last_refresh_tick_ms = 0;
+        bool initialized = false;
+    };
+    static CachedDownloadsPath s_cache;
+    constexpr uint64_t kRefreshIntervalMs = 5000;
+
+    const uint64_t now_ms = ::GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lock(s_cache.mutex);
+        if (s_cache.initialized && (now_ms - s_cache.last_refresh_tick_ms) < kRefreshIntervalMs) {
+            return s_cache.normalized_path;
+        }
+    }
+
+    std::wstring resolved;
+    PWSTR raw = nullptr;
+    if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_DEFAULT, nullptr, &raw)) && raw != nullptr) {
+        resolved = NormalizeDirectoryPath(raw);
+        ::CoTaskMemFree(raw);
+    }
+
+    std::lock_guard<std::mutex> lock(s_cache.mutex);
+    s_cache.normalized_path = resolved;
+    s_cache.last_refresh_tick_ms = now_ms;
+    s_cache.initialized = true;
+    return s_cache.normalized_path;
+}
+
+bool DirectoryEnumerator::IsDownloadsRootPath(std::wstring_view raw_path) {
+    if (raw_path.empty()) {
+        return false;
+    }
+    if (::CompareStringOrdinal(
+            raw_path.data(),
+            static_cast<int>(raw_path.size()),
+            L"shell:Downloads",
+            -1,
+            TRUE) == CSTR_EQUAL) {
+        return true;
+    }
+    const std::wstring downloads = GetKnownDownloadsPath();
+    if (downloads.empty()) {
+        return false;
+    }
+    const std::wstring normalized = NormalizeDirectoryPath(raw_path);
+    return normalized.size() == downloads.size() &&
+           ::CompareStringOrdinal(
+               normalized.data(),
+               static_cast<int>(normalized.size()),
+               downloads.data(),
+               static_cast<int>(downloads.size()),
+               TRUE) == CSTR_EQUAL;
+}
+
+bool DirectoryEnumerator::ShouldSortFoldersFirst(
+    std::wstring_view folder_path,
+    shell_view::ShellSortField sort_field) {
+    if (sort_field == shell_view::ShellSortField::DateAdded) {
+        return false;
+    }
+    if (sort_field == shell_view::ShellSortField::DateModified && IsDownloadsRootPath(folder_path)) {
+        return false;
+    }
+    return true;
+}
+
+void DirectoryEnumerator::SortEntryIndices(
+    std::span<const DirectoryEntry> entries,
+    std::vector<uint32_t>& inout_indices,
+    shell_view::ShellSortField sort_field,
+    bool ascending,
+    bool folders_first) {
+    inout_indices.resize(entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        inout_indices[i] = static_cast<uint32_t>(i);
+    }
+
+    std::sort(inout_indices.begin(), inout_indices.end(), [&](uint32_t idx_a, uint32_t idx_b) {
+        const DirectoryEntry& a = entries[idx_a];
+        const DirectoryEntry& b = entries[idx_b];
+
+        // Folders first unless chronological timeline mixing is active.
+        if (folders_first && a.is_directory != b.is_directory) {
+            return a.is_directory;
+        }
+
+        int cmp = 0;
+        switch (sort_field) {
+            case shell_view::ShellSortField::Size:
+                if (a.is_directory && b.is_directory) {
+                    // When sorting by Size, top folders secondary-sort by Name.
+                    cmp = ::StrCmpLogicalW(a.display_name.data(), b.display_name.data());
+                    return cmp < 0;
+                }
+                if (a.file_size != b.file_size) {
+                    cmp = (a.file_size < b.file_size) ? -1 : 1;
+                }
+                break;
+
+            case shell_view::ShellSortField::DateModified:
+                if (a.last_write_time_100ns != b.last_write_time_100ns) {
+                    cmp = (a.last_write_time_100ns < b.last_write_time_100ns) ? -1 : 1;
+                }
+                break;
+
+            case shell_view::ShellSortField::DateAdded:
+                if (a.added_time_100ns != b.added_time_100ns) {
+                    cmp = (a.added_time_100ns < b.added_time_100ns) ? -1 : 1;
+                }
+                break;
+
+            case shell_view::ShellSortField::ItemType:
+                cmp = ::StrCmpLogicalW(a.type_name.data(), b.type_name.data());
+                break;
+
+            case shell_view::ShellSortField::Name:
+            default:
+                break;
+        }
+
+        if (cmp == 0) {
+            cmp = ::StrCmpLogicalW(a.display_name.data(), b.display_name.data());
+            if (cmp == 0) {
+                cmp = ::StrCmpLogicalW(a.raw_name.data(), b.raw_name.data());
+            }
+        }
+
+        return ascending ? (cmp < 0) : (cmp > 0);
+    });
+}
+
+// ============================================================================
+// DirectoryEnumerator Lifecycle & Asynchronous Operations
+// ============================================================================
+
+DirectoryEnumerator::DirectoryEnumerator()
+    : alive_token_(std::make_shared<std::atomic<bool>>(true)),
+      async_lifetime_(std::make_shared<AsyncLifetimeState>()) {
+    watcher_stop_event_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+}
+
+DirectoryEnumerator::~DirectoryEnumerator() {
+    if (alive_token_) {
+        alive_token_->store(false, std::memory_order_release);
+    }
+    Shutdown();
+    if (watcher_stop_event_ != nullptr) {
+        ::CloseHandle(watcher_stop_event_);
+        watcher_stop_event_ = nullptr;
+    }
+}
+
+bool DirectoryEnumerator::Initialize(
+    core::ThreadPool* thread_pool,
+    core::EventBus* event_bus,
+    core::ConfigCenter* config_center,
+    shell_view::DesktopNamespaceModel* desktop_model) {
+    thread_pool_ = thread_pool;
+    event_bus_ = event_bus;
+    config_center_ = config_center;
+    desktop_model_ = desktop_model;
+    alive_token_ = std::make_shared<std::atomic<bool>>(true);
+    if (!async_lifetime_ || !async_lifetime_->alive.load(std::memory_order_acquire)) {
+        async_lifetime_ = std::make_shared<AsyncLifetimeState>();
+    }
+    initialized_.store(true, std::memory_order_release);
+    return true;
+}
+
+void DirectoryEnumerator::Shutdown() noexcept {
+    if (alive_token_) {
+        alive_token_->store(false, std::memory_order_release);
+    }
+    initialized_.store(false, std::memory_order_release);
+    if (const auto lifetime = async_lifetime_) {
+        std::unique_lock<std::mutex> lock(lifetime->task_mutex);
+        lifetime->alive.store(false, std::memory_order_release);
+        lifetime->active_request_token.fetch_add(1, std::memory_order_acq_rel);
+        watcher_stop_requested_.store(true, std::memory_order_release);
+        if (watcher_stop_event_ != nullptr) {
+            ::SetEvent(watcher_stop_event_);
+        }
+        lifetime->task_cv.wait(lock, [&lifetime]() {
+            return lifetime->active_tasks == 0;
+        });
+    } else {
+        watcher_stop_requested_.store(true, std::memory_order_release);
+        if (watcher_stop_event_ != nullptr) {
+            ::SetEvent(watcher_stop_event_);
+        }
+    }
+    StopWatchingAndCancel();
+    {
+        std::unique_lock lock(snapshot_mutex_);
+        snapshot_ready_cb_ = nullptr;
+        current_snapshot_.reset();
+    }
+    async_lifetime_.reset();
+}
+
+void DirectoryEnumerator::SetSnapshotReadyCallback(SnapshotReadyCallback callback) {
+    std::unique_lock lock(snapshot_mutex_);
+    snapshot_ready_cb_ = std::move(callback);
+}
+
+std::shared_ptr<const DirectorySnapshot> DirectoryEnumerator::GetCurrentSnapshot() const {
+    std::shared_lock lock(snapshot_mutex_);
+    return current_snapshot_;
+}
+
+std::wstring DirectoryEnumerator::GetCurrentFolderPath() const {
+    std::shared_lock lock(snapshot_mutex_);
+    return current_folder_path_;
+}
+
+void DirectoryEnumerator::StopWatchingAndCancel() noexcept {
+    if (async_lifetime_) {
+        async_lifetime_->active_request_token.fetch_add(1, std::memory_order_acq_rel);
+    }
+    StopDirectoryWatcher();
+    std::unique_lock lock(snapshot_mutex_);
+    current_snapshot_.reset();
+}
+
+void DirectoryEnumerator::NavigateAndEnumerateAsync(
+    std::wstring folder_path,
+    shell_view::ShellSortField sort_field,
+    bool sort_ascending,
+    HWND auth_owner_hwnd) {
+    const auto alive = alive_token_;
+    const auto lifetime = async_lifetime_;
+    if (!alive || !alive->load(std::memory_order_acquire) ||
+        !lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    const uint64_t token =
+        lifetime->active_request_token.fetch_add(1, std::memory_order_acq_rel) + 1;
+    std::wstring normalized_path = NormalizeDirectoryPath(folder_path);
+
+    {
+        std::unique_lock lock(snapshot_mutex_);
+        current_folder_path_ = normalized_path;
+        current_sort_field_ = sort_field;
+        current_sort_ascending_ = sort_ascending;
+    }
+
+    if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+        thread_pool_->SubmitMta([this,
+                                 alive,
+                                 lifetime,
+                                 token,
+                                 path = std::move(normalized_path),
+                                 sort_field,
+                                 sort_ascending,
+                                 auth_owner_hwnd]() mutable {
+            if (!alive || !alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            ScopedMtaTaskGuard task_guard(lifetime);
+            if (!task_guard.entered) {
+                return;
+            }
+            if (!alive->load(std::memory_order_acquire) ||
+                !lifetime->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            ExecuteScanOnMta(
+                lifetime,
+                token,
+                std::move(path),
+                sort_field,
+                sort_ascending,
+                false,
+                auth_owner_hwnd);
+        });
+    } else {
+        ExecuteScanOnMta(
+            lifetime,
+            token,
+            std::move(normalized_path),
+            sort_field,
+            sort_ascending,
+            false,
+            auth_owner_hwnd);
+    }
+}
+
+void DirectoryEnumerator::RefreshCurrentDirectoryAsync(bool incremental_watcher_update) {
+    const auto alive = alive_token_;
+    const auto lifetime = async_lifetime_;
+    if (!alive || !alive->load(std::memory_order_acquire) ||
+        !lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    std::wstring folder_path;
+    shell_view::ShellSortField sort_field = shell_view::ShellSortField::Name;
+    bool sort_ascending = true;
+    {
+        std::shared_lock lock(snapshot_mutex_);
+        folder_path = current_folder_path_;
+        sort_field = current_sort_field_;
+        sort_ascending = current_sort_ascending_;
+    }
+    if (folder_path.empty()) {
+        return;
+    }
+
+    const uint64_t token =
+        lifetime->active_request_token.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+        thread_pool_->SubmitMta([this,
+                                 alive,
+                                 lifetime,
+                                 token,
+                                 path = std::move(folder_path),
+                                 sort_field,
+                                 sort_ascending,
+                                 incremental_watcher_update]() mutable {
+            if (!alive || !alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            ScopedMtaTaskGuard task_guard(lifetime);
+            if (!task_guard.entered) {
+                return;
+            }
+            if (!alive->load(std::memory_order_acquire) ||
+                !lifetime->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            ExecuteScanOnMta(
+                lifetime,
+                token,
+                std::move(path),
+                sort_field,
+                sort_ascending,
+                incremental_watcher_update,
+                nullptr);
+        });
+    } else {
+        ExecuteScanOnMta(
+            lifetime,
+            token,
+            std::move(folder_path),
+            sort_field,
+            sort_ascending,
+            incremental_watcher_update,
+            nullptr);
+    }
+}
+
+void DirectoryEnumerator::ResortCurrentSnapshotAsync(
+    shell_view::ShellSortField sort_field,
+    bool sort_ascending) {
+    const auto alive = alive_token_;
+    const auto lifetime = async_lifetime_;
+    if (!alive || !alive->load(std::memory_order_acquire) ||
+        !lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    std::shared_ptr<const DirectorySnapshot> base_snapshot;
+    {
+        std::unique_lock lock(snapshot_mutex_);
+        current_sort_field_ = sort_field;
+        current_sort_ascending_ = sort_ascending;
+        base_snapshot = current_snapshot_;
+    }
+
+    if (!base_snapshot) {
+        return;
+    }
+
+    core::EventBus* const ev_bus = event_bus_;
+    const uint64_t token =
+        lifetime->active_request_token.fetch_add(1, std::memory_order_acq_rel) + 1;
+    auto resort_task = [this, alive, ev_bus, lifetime, token, base_snapshot, sort_field, sort_ascending]() {
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        ScopedMtaTaskGuard task_guard(lifetime);
+        if (!task_guard.entered) {
+            return;
+        }
+        if (!alive->load(std::memory_order_acquire) ||
+            !lifetime->alive.load(std::memory_order_acquire) ||
+            lifetime->active_request_token.load(std::memory_order_acquire) != token) {
+            return;
+        }
+
+        // Compute new sorted_indices on MTA worker thread without re-enumerating disk!
+        const bool folders_first =
+            (sort_field != shell_view::ShellSortField::DateAdded) &&
+            !(base_snapshot->is_downloads_root && sort_field == shell_view::ShellSortField::DateModified);
+        std::vector<uint32_t> new_indices;
+        SortEntryIndices(base_snapshot->entries, new_indices, sort_field, sort_ascending, folders_first);
+
+        if (!alive->load(std::memory_order_acquire) ||
+            !lifetime->alive.load(std::memory_order_acquire) ||
+            lifetime->active_request_token.load(std::memory_order_acquire) != token) {
+            return;
+        }
+
+        // Build a brand-new immutable DirectorySnapshot pinning the root ContiguousStringArena
+        // via backing_arena_owner (zero string copies, zero const_cast data race!).
+        auto next_snap = std::make_shared<DirectorySnapshot>();
+        next_snap->generation_id = token;
+        next_snap->folder_path = base_snapshot->folder_path;
+        next_snap->status = base_snapshot->status;
+        next_snap->win32_error_code = base_snapshot->win32_error_code;
+        next_snap->is_search_result = base_snapshot->is_search_result;
+        next_snap->is_downloads_root = base_snapshot->is_downloads_root;
+        next_snap->is_incremental_watcher_update = true;
+        next_snap->backing_arena_owner = base_snapshot->backing_arena_owner
+            ? base_snapshot->backing_arena_owner
+            : base_snapshot;
+        next_snap->entries = base_snapshot->entries;
+        next_snap->sorted_indices = std::move(new_indices);
+        next_snap->sort_field = sort_field;
+        next_snap->sort_ascending = sort_ascending;
+
+        std::shared_ptr<const DirectorySnapshot> const_next = std::move(next_snap);
+        auto deliver_fn = [this, alive, lifetime, token, snap = std::move(const_next)]() {
+            if (!alive || !alive->load(std::memory_order_acquire) ||
+                !lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
+                lifetime->active_request_token.load(std::memory_order_acquire) != token) {
+                return;
+            }
+            SnapshotReadyCallback cb;
+            {
+                std::unique_lock lock(snapshot_mutex_);
+                current_snapshot_ = snap;
+                cb = snapshot_ready_cb_;
+            }
+            if (cb) {
+                cb(snap);
+            }
+        };
+
+        if (!alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        if (ev_bus != nullptr && !ev_bus->IsMainThread()) {
+            ev_bus->PostCallbackToMainThread(std::move(deliver_fn));
+        } else {
+            deliver_fn();
+        }
+    };
+
+    if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+        thread_pool_->SubmitMta(std::move(resort_task));
+    } else {
+        resort_task();
+    }
+}
+
+void DirectoryEnumerator::AdoptCachedSnapshotAndWatch(
+    std::shared_ptr<const DirectorySnapshot> cached_snapshot) {
+    const auto alive = alive_token_;
+    const auto lifetime = async_lifetime_;
+    if (!alive || !alive->load(std::memory_order_acquire) ||
+        !lifetime || !lifetime->alive.load(std::memory_order_acquire) || !cached_snapshot) {
+        return;
+    }
+
+    const uint64_t token =
+        lifetime->active_request_token.fetch_add(1, std::memory_order_acq_rel) + 1;
+    std::wstring norm_folder = NormalizeDirectoryPath(cached_snapshot->folder_path);
+
+    {
+        std::unique_lock lock(snapshot_mutex_);
+        current_snapshot_ = cached_snapshot;
+        current_folder_path_ = norm_folder;
+        current_sort_field_ = cached_snapshot->sort_field;
+        current_sort_ascending_ = cached_snapshot->sort_ascending;
+    }
+
+    std::wstring watch_dir = norm_folder;
+    if (watch_dir == shell_view::kVirtualPathDesktop ||
+        (desktop_model_ != nullptr && desktop_model_->IsDesktopFolderPath(watch_dir))) {
+        watch_dir = desktop_model_ != nullptr
+            ? desktop_model_->GetPersonalDesktopPath().wstring()
+            : std::wstring{};
+    } else if (watch_dir.starts_with(L"shell:") || watch_dir.starts_with(L"::{")) {
+        watch_dir.clear();
+    }
+
+    auto arm_watcher_fn = [this, alive, lifetime, token, watch_dir = std::move(watch_dir)]() {
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        ScopedMtaTaskGuard task_guard(lifetime);
+        if (!task_guard.entered) {
+            return;
+        }
+        if (!alive->load(std::memory_order_acquire) ||
+            !lifetime->alive.load(std::memory_order_acquire) ||
+            lifetime->active_request_token.load(std::memory_order_acquire) != token) {
+            return;
+        }
+        if (watch_dir.empty()) {
+            StopDirectoryWatcher();
+        } else {
+            StartDirectoryWatcher(watch_dir, token);
+        }
+    };
+
+    if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+        thread_pool_->SubmitMta(std::move(arm_watcher_fn));
+    } else {
+        arm_watcher_fn();
+    }
+}
+
+void DirectoryEnumerator::PopulateDesktopVirtualSnapshot(
+    DirectorySnapshot& snapshot,
+    bool show_extensions,
+    bool show_hidden,
+    bool show_super_hidden) {
+    auto append_dir = [&](const std::filesystem::path& dir_path, bool is_public) {
+        if (dir_path.empty()) {
+            return;
+        }
+        std::wstring search_pattern = os::FileSystemUtils::ToExtendedLengthPath(dir_path.wstring());
+        if (!search_pattern.empty() && search_pattern.back() != L'\\') {
+            search_pattern.push_back(L'\\');
+        }
+        search_pattern.push_back(L'*');
+
+        WIN32_FIND_DATAW fd{};
+        HANDLE hFind = ::FindFirstFileExW(
+            search_pattern.c_str(),
+            FindExInfoBasic,
+            &fd,
+            FindExSearchNameMatch,
+            nullptr,
+            FIND_FIRST_EX_LARGE_FETCH);
+        if (hFind == INVALID_HANDLE_VALUE) {
+            return;
+        }
+
+        const std::wstring base_dir = NormalizeDirectoryPath(dir_path.wstring());
+        do {
+            const std::wstring_view raw_name(fd.cFileName);
+            if (raw_name == L"." || raw_name == L"..") {
+                continue;
+            }
+
+            const uint32_t attrs = fd.dwFileAttributes;
+            if (shell_view::DesktopNamespaceModel::IsSuperHiddenFile(raw_name, attrs)) {
+                if (!show_super_hidden) {
+                    continue;
+                }
+            } else if ((attrs & FILE_ATTRIBUTE_HIDDEN) != 0 && !show_hidden) {
+                continue;
+            }
+
+            const bool is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            const std::wstring lower_ext = ExtractLowercaseExtension(raw_name, is_dir);
+            const std::wstring disp_name =
+                shell_view::DesktopNamespaceModel::ComputeDisplayName(raw_name, is_dir, show_extensions);
+
+            std::wstring full_item_path = base_dir;
+            if (!full_item_path.empty() && full_item_path.back() != L'\\') {
+                full_item_path.push_back(L'\\');
+            }
+            full_item_path.append(raw_name);
+
+            const uint64_t size_bytes = is_dir
+                ? 0ULL
+                : ((static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow);
+            const uint64_t write_time =
+                (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                fd.ftLastWriteTime.dwLowDateTime;
+            const uint64_t create_time =
+                (static_cast<uint64_t>(fd.ftCreationTime.dwHighDateTime) << 32) |
+                fd.ftCreationTime.dwLowDateTime;
+            const uint64_t added_time = (std::max)(create_time, write_time);
+
+            DirectoryEntry entry{};
+            entry.id_hash = HashNormalizedPathFnv1a64(full_item_path);
+            entry.full_path = snapshot.string_arena.Allocate(full_item_path);
+            entry.raw_name = snapshot.string_arena.Allocate(raw_name);
+            entry.display_name = snapshot.string_arena.Allocate(disp_name);
+            entry.extension = snapshot.string_arena.Allocate(lower_ext);
+            entry.type_name = GetCachedExtensionTypeName(lower_ext, is_dir);
+            entry.formatted_date = snapshot.string_arena.Allocate(FormatFileTimeForDisplay(write_time));
+            entry.formatted_added_date = (added_time == write_time)
+                ? entry.formatted_date
+                : snapshot.string_arena.Allocate(FormatFileTimeForDisplay(added_time));
+            entry.formatted_size = is_dir
+                ? std::wstring_view{}
+                : snapshot.string_arena.Allocate(FormatFileSizeForDisplay(size_bytes, false));
+
+            entry.file_size = size_bytes;
+            entry.last_write_time_100ns = write_time;
+            entry.added_time_100ns = added_time;
+            entry.file_attributes = attrs;
+            entry.visual_name_weight = ComputeVisualLengthWeight(entry.display_name);
+            entry.is_directory = is_dir;
+            entry.is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
+            entry.is_reparse_point = IsNameSurrogateReparsePoint(attrs, fd.dwReserved0);
+            entry.is_cloud_placeholder = IsCloudPlaceholderAttributes(attrs);
+            entry.is_archive = !is_dir && IsArchiveExtension(lower_ext);
+            entry.is_shortcut = !is_dir && (lower_ext == L".lnk" || lower_ext == L".url");
+            entry.is_executable = !is_dir && IsExecutableExt(lower_ext);
+            entry.is_public_desktop = is_public;
+
+            if (is_dir) {
+                entry.kind = shell_view::ShellItemKind::Directory;
+            } else if (lower_ext == L".lnk") {
+                entry.kind = shell_view::ShellItemKind::ShortcutLnk;
+            } else if (lower_ext == L".url") {
+                entry.kind = shell_view::ShellItemKind::ShortcutUrl;
+            } else {
+                entry.kind = shell_view::ShellItemKind::File;
+            }
+
+            snapshot.entries.push_back(entry);
+        } while (::FindNextFileW(hFind, &fd) != FALSE);
+
+        ::FindClose(hFind);
+    };
+
+    if (desktop_model_ != nullptr) {
+        // Include enabled Desktop system virtual icons (This PC, Recycle Bin,
+        // User's Files, Network) from the shared DesktopNamespaceModel alongside Personal & Public Desktop.
+        const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+        const std::wstring sys_folder_type = is_en ? L"System Folder" : ZhUiC(L"系统文件夹");
+        const auto model_items = desktop_model_->GetItemsSnapshot();
+        for (const auto& vitem : model_items) {
+            if (!vitem.is_virtual_node) {
+                continue;
+            }
+            std::wstring nav_target = vitem.full_path;
+            if (vitem.kind == shell_view::ShellItemKind::VirtualThisPc) {
+                nav_target = std::wstring(shell_view::kVirtualPathThisPc);
+            } else if (vitem.kind == shell_view::ShellItemKind::VirtualRecycleBin) {
+                nav_target = std::wstring(shell_view::kVirtualPathRecycleBin);
+            }
+
+            DirectoryEntry ventry{};
+            ventry.id_hash = HashNormalizedPathFnv1a64(nav_target);
+            ventry.full_path = snapshot.string_arena.Allocate(nav_target);
+            ventry.raw_name = snapshot.string_arena.Allocate(vitem.display_name);
+            ventry.display_name = ventry.raw_name;
+            ventry.extension = std::wstring_view{};
+            ventry.type_name = snapshot.string_arena.Allocate(sys_folder_type);
+            ventry.formatted_date = std::wstring_view{};
+            ventry.formatted_size = std::wstring_view{};
+            ventry.visual_name_weight = ComputeVisualLengthWeight(ventry.display_name);
+            ventry.kind = vitem.kind;
+            ventry.is_directory = true;
+            ventry.is_virtual_node = true;
+            snapshot.entries.push_back(ventry);
+        }
+
+        append_dir(desktop_model_->GetPersonalDesktopPath(), false);
+        append_dir(desktop_model_->GetPublicDesktopPath(), true);
+    } else {
+        PWSTR known_path = nullptr;
+        if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &known_path)) && known_path) {
+            append_dir(std::filesystem::path(known_path), false);
+            ::CoTaskMemFree(known_path);
+        }
+        PWSTR pub_path = nullptr;
+        if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_PublicDesktop, 0, nullptr, &pub_path)) && pub_path) {
+            append_dir(std::filesystem::path(pub_path), true);
+            ::CoTaskMemFree(pub_path);
+        }
+    }
+}
+
+void DirectoryEnumerator::ExecuteScanOnMta(
+    std::shared_ptr<AsyncLifetimeState> lifetime,
+    uint64_t request_token,
+    std::wstring folder_path,
+    shell_view::ShellSortField sort_field,
+    bool sort_ascending,
+    bool is_incremental_update,
+    HWND auth_owner_hwnd) {
+    const auto alive = alive_token_;
+    if (!alive ||
+        !alive->load(std::memory_order_acquire) ||
+        !lifetime ||
+        !lifetime->alive.load(std::memory_order_acquire) ||
+        lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
+        return;
+    }
+
+    core::EventBus* const ev_bus = event_bus_;
+    bool show_extensions = true;
+    bool show_hidden = false;
+    bool show_super_hidden = false;
+    if (config_center_ != nullptr) {
+        const auto cfg = config_center_->GetConfig();
+        show_extensions = cfg.file_manager.show_file_extensions;
+        show_hidden = cfg.file_manager.show_hidden_files;
+        show_super_hidden = cfg.file_manager.show_super_hidden_files;
+    }
+
+    auto snapshot = std::make_shared<DirectorySnapshot>();
+    snapshot->generation_id = request_token;
+    snapshot->folder_path = folder_path;
+    snapshot->sort_field = sort_field;
+    snapshot->sort_ascending = sort_ascending;
+    snapshot->is_incremental_watcher_update = is_incremental_update;
+    snapshot->is_downloads_root = IsDownloadsRootPath(folder_path);
+    const bool folders_first =
+        (sort_field != shell_view::ShellSortField::DateAdded) &&
+        !(snapshot->is_downloads_root && sort_field == shell_view::ShellSortField::DateModified);
+
+    auto deliver_to_main = [this, alive, ev_bus, lifetime, request_token](std::shared_ptr<const DirectorySnapshot> snap) {
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        auto main_task = [this, alive, lifetime, request_token, snap = std::move(snap)]() {
+            if (!alive || !alive->load(std::memory_order_acquire) ||
+                !lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
+                lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
+                return;
+            }
+            SnapshotReadyCallback cb;
+            {
+                std::unique_lock lock(snapshot_mutex_);
+                current_snapshot_ = snap;
+                cb = snapshot_ready_cb_;
+            }
+            if (cb) {
+                cb(snap);
+            }
+        };
+        if (ev_bus != nullptr && !ev_bus->IsMainThread()) {
+            ev_bus->PostCallbackToMainThread(std::move(main_task));
+        } else {
+            main_task();
+        }
+    };
+
+    // Check if folder_path is the Desktop namespace ("shell:Desktop" or PersonalDesktop)
+    const bool is_desktop_ns =
+        (folder_path == shell_view::kVirtualPathDesktop) ||
+        (desktop_model_ != nullptr && desktop_model_->IsDesktopFolderPath(folder_path));
+
+    if (is_desktop_ns) {
+        PopulateDesktopVirtualSnapshot(*snapshot, show_extensions, show_hidden, show_super_hidden);
+        SortEntryIndices(snapshot->entries, snapshot->sorted_indices, sort_field, sort_ascending, folders_first);
+        snapshot->status = snapshot->entries.empty() ? EnumerationStatus::Empty : EnumerationStatus::Ok;
+        if (!lifetime->alive.load(std::memory_order_acquire) ||
+            lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
+            return;
+        }
+        if (!is_incremental_update && desktop_model_ != nullptr) {
+            StartDirectoryWatcher(desktop_model_->GetPersonalDesktopPath().wstring(), request_token);
+        }
+        deliver_to_main(snapshot);
+        return;
+    }
+
+    // Virtual .zip archive folder browsing (archive root or inner subfolder)
+    if (const auto zip_split = ZipArchiveReader::SplitZipVirtualPath(folder_path); zip_split.has_value()) {
+        snapshot->is_zip_archive_view = true;
+        std::vector<ZipDirectoryItem> zip_items;
+        const bool ok = ZipArchiveReader::ListDirectory(
+            zip_split->archive_path,
+            zip_split->inner_path,
+            zip_items);
+        if (!lifetime->alive.load(std::memory_order_acquire) ||
+            lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
+            return;
+        }
+        StopDirectoryWatcher();
+        if (!ok) {
+            snapshot->status = EnumerationStatus::IoError;
+            deliver_to_main(snapshot);
+            return;
+        }
+        snapshot->entries.reserve(zip_items.size());
+        std::wstring base_dir = folder_path;
+        if (!base_dir.empty() && base_dir.back() != L'\\') {
+            base_dir.push_back(L'\\');
+        }
+        for (const auto& zi : zip_items) {
+            const std::wstring full_item_path = base_dir + zi.name;
+            const std::wstring lower_ext = ExtractLowercaseExtension(zi.name, zi.is_directory);
+            std::wstring disp_name = zi.name;
+            if (!zi.is_directory && !show_extensions && !lower_ext.empty() &&
+                zi.name.size() > lower_ext.size()) {
+                disp_name = zi.name.substr(0, zi.name.size() - lower_ext.size());
+            }
+
+            DirectoryEntry entry{};
+            entry.id_hash = HashNormalizedPathFnv1a64(full_item_path);
+            entry.full_path = snapshot->string_arena.Allocate(full_item_path);
+            entry.raw_name = snapshot->string_arena.Allocate(zi.name);
+            entry.display_name = snapshot->string_arena.Allocate(disp_name);
+            entry.extension = snapshot->string_arena.Allocate(lower_ext);
+            entry.type_name = GetCachedExtensionTypeName(lower_ext, zi.is_directory);
+            entry.formatted_date = snapshot->string_arena.Allocate(FormatFileTimeForDisplay(zi.last_write_time_100ns));
+            entry.formatted_added_date = entry.formatted_date;
+            entry.formatted_size = zi.is_directory
+                ? std::wstring_view{}
+                : snapshot->string_arena.Allocate(FormatFileSizeForDisplay(zi.uncompressed_size, false));
+            entry.file_size = zi.uncompressed_size;
+            entry.last_write_time_100ns = zi.last_write_time_100ns;
+            entry.added_time_100ns = zi.last_write_time_100ns;
+            entry.file_attributes = zi.is_directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+            entry.visual_name_weight = ComputeVisualLengthWeight(entry.display_name);
+            entry.is_directory = zi.is_directory;
+            entry.is_archive = !zi.is_directory && IsArchiveExtension(lower_ext);
+            entry.is_shortcut = !zi.is_directory && (lower_ext == L".lnk" || lower_ext == L".url");
+            entry.is_executable = !zi.is_directory && IsExecutableExt(lower_ext);
+            entry.kind = zi.is_directory
+                ? shell_view::ShellItemKind::Directory
+                : shell_view::ShellItemKind::File;
+            snapshot->entries.push_back(entry);
+        }
+        SortEntryIndices(snapshot->entries, snapshot->sorted_indices, sort_field, sort_ascending, folders_first);
+        snapshot->status = snapshot->entries.empty() ? EnumerationStatus::Empty : EnumerationStatus::Ok;
+        deliver_to_main(snapshot);
+        return;
+    }
+
+    // Standard or Extended-Length Physical / UNC Directory Scan
+    std::wstring extended_dir = os::FileSystemUtils::ToExtendedLengthPath(folder_path);
+    if (!extended_dir.empty() && extended_dir.back() != L'\\') {
+        extended_dir.push_back(L'\\');
+    }
+    const std::wstring search_pattern = extended_dir + L"*";
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = ::FindFirstFileExW(
+        search_pattern.c_str(),
+        FindExInfoBasic,
+        &fd,
+        FindExSearchNameMatch,
+        nullptr,
+        FIND_FIRST_EX_LARGE_FETCH);
+
+    if (hFind == INVALID_HANDLE_VALUE) {
+        DWORD err = ::GetLastError();
+
+        // Deep-Water Guard 4: SMB/NAS Interactive Credential Authentication
+        if (shell_view::NativeContextMenuHost::IsNetworkUncPath(folder_path) &&
+            (err == ERROR_ACCESS_DENIED ||
+             err == ERROR_LOGON_FAILURE ||
+             err == ERROR_INVALID_PASSWORD ||
+             err == ERROR_BAD_NETPATH ||
+             err == ERROR_SESSION_CREDENTIAL_CONFLICT ||
+             err == ERROR_NO_SUCH_LOGON_SESSION)) {
+            if (!lifetime->alive.load(std::memory_order_acquire) ||
+                lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
+                return;
+            }
+            std::wstring share_root = ExtractUncShareRoot(folder_path);
+            NETRESOURCEW nr{};
+            nr.dwType = RESOURCETYPE_DISK;
+            nr.lpRemoteName = share_root.data();
+
+            const DWORD net_res = ::WNetAddConnection2W(
+                &nr,
+                nullptr,
+                nullptr,
+                CONNECT_INTERACTIVE | CONNECT_PROMPT);
+            (void)auth_owner_hwnd;
+            if (net_res == NO_ERROR) {
+                hFind = ::FindFirstFileExW(
+                    search_pattern.c_str(),
+                    FindExInfoBasic,
+                    &fd,
+                    FindExSearchNameMatch,
+                    nullptr,
+                    FIND_FIRST_EX_LARGE_FETCH);
+                if (hFind == INVALID_HANDLE_VALUE) {
+                    err = ::GetLastError();
+                }
+            }
+        }
+
+        if (hFind == INVALID_HANDLE_VALUE) {
+            if (!lifetime->alive.load(std::memory_order_acquire) ||
+                lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
+                return;
+            }
+            StopDirectoryWatcher();
+            snapshot->win32_error_code = static_cast<int32_t>(err);
+            if (err == ERROR_ACCESS_DENIED || err == ERROR_PRIVILEGE_NOT_HELD) {
+                snapshot->status = EnumerationStatus::AccessDenied;
+            } else if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                snapshot->status = EnumerationStatus::PathNotFound;
+            } else {
+                snapshot->status = EnumerationStatus::IoError;
+            }
+            deliver_to_main(snapshot);
+            return;
+        }
+    }
+
+    const bool is_slow_unc = shell_view::NativeContextMenuHost::IsNetworkUncPath(folder_path);
+    const uint64_t scan_start_tick = ::GetTickCount64();
+    bool progressive_first_screen_sent = false;
+
+    std::wstring base_prefix = folder_path;
+    if (!base_prefix.empty() && base_prefix.back() != L'\\') {
+        base_prefix.push_back(L'\\');
+    }
+
+    snapshot->entries.reserve(256);
+
+    do {
+        if ((snapshot->entries.size() & 0x3Fu) == 0 &&
+            (!lifetime->alive.load(std::memory_order_acquire) ||
+             lifetime->active_request_token.load(std::memory_order_acquire) != request_token)) {
+            ::FindClose(hFind);
+            return;
+        }
+
+        const std::wstring_view raw_name(fd.cFileName);
+        if (raw_name == L"." || raw_name == L"..") {
+            continue;
+        }
+
+        const uint32_t attrs = fd.dwFileAttributes;
+        if (shell_view::DesktopNamespaceModel::IsSuperHiddenFile(raw_name, attrs)) {
+            if (!show_super_hidden) {
+                continue;
+            }
+        } else if ((attrs & FILE_ATTRIBUTE_HIDDEN) != 0 && !show_hidden) {
+            continue;
+        }
+
+        const bool is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const std::wstring lower_ext = ExtractLowercaseExtension(raw_name, is_dir);
+        const std::wstring disp_name =
+            shell_view::DesktopNamespaceModel::ComputeDisplayName(raw_name, is_dir, show_extensions);
+
+        std::wstring full_item_path;
+        full_item_path.reserve(base_prefix.size() + raw_name.size());
+        full_item_path.append(base_prefix);
+        full_item_path.append(raw_name);
+
+        const uint64_t size_bytes = is_dir
+            ? 0ULL
+            : ((static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow);
+        const uint64_t write_time =
+            (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+            fd.ftLastWriteTime.dwLowDateTime;
+        const uint64_t create_time =
+            (static_cast<uint64_t>(fd.ftCreationTime.dwHighDateTime) << 32) |
+            fd.ftCreationTime.dwLowDateTime;
+        const uint64_t added_time = (std::max)(create_time, write_time);
+
+        DirectoryEntry entry{};
+        entry.id_hash = HashNormalizedPathFnv1a64(full_item_path);
+        entry.full_path = snapshot.get()->string_arena.Allocate(full_item_path);
+        entry.raw_name = snapshot.get()->string_arena.Allocate(raw_name);
+        entry.display_name = snapshot.get()->string_arena.Allocate(disp_name);
+        entry.extension = snapshot.get()->string_arena.Allocate(lower_ext);
+        entry.type_name = GetCachedExtensionTypeName(lower_ext, is_dir);
+        entry.formatted_date = snapshot.get()->string_arena.Allocate(FormatFileTimeForDisplay(write_time));
+        entry.formatted_added_date = (added_time == write_time)
+            ? entry.formatted_date
+            : snapshot.get()->string_arena.Allocate(FormatFileTimeForDisplay(added_time));
+        // Folder size is strictly blank (never 0 KB).
+        entry.formatted_size = is_dir
+            ? std::wstring_view{}
+            : snapshot.get()->string_arena.Allocate(FormatFileSizeForDisplay(size_bytes, false));
+
+        entry.file_size = size_bytes;
+        entry.last_write_time_100ns = write_time;
+        entry.added_time_100ns = added_time;
+        entry.file_attributes = attrs;
+        entry.visual_name_weight = ComputeVisualLengthWeight(entry.display_name);
+        entry.is_directory = is_dir;
+        entry.is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
+        entry.is_reparse_point = IsNameSurrogateReparsePoint(attrs, fd.dwReserved0);
+        entry.is_cloud_placeholder = IsCloudPlaceholderAttributes(attrs);
+        entry.is_archive = !is_dir && IsArchiveExtension(lower_ext);
+        entry.is_shortcut = !is_dir && (lower_ext == L".lnk" || lower_ext == L".url");
+        entry.is_executable = !is_dir && IsExecutableExt(lower_ext);
+
+        if (is_dir) {
+            entry.kind = shell_view::ShellItemKind::Directory;
+        } else if (lower_ext == L".lnk") {
+            entry.kind = shell_view::ShellItemKind::ShortcutLnk;
+        } else if (lower_ext == L".url") {
+            entry.kind = shell_view::ShellItemKind::ShortcutUrl;
+        } else {
+            entry.kind = shell_view::ShellItemKind::File;
+        }
+
+        snapshot->entries.push_back(entry);
+
+        // Slow network share >100ms progressive first-screen delivery
+        if (is_slow_unc && !is_incremental_update && !progressive_first_screen_sent &&
+            snapshot->entries.size() >= 64) {
+            const uint64_t elapsed_ms = ::GetTickCount64() - scan_start_tick;
+            if (elapsed_ms >= kProgressiveNetworkTimeoutMs) {
+                progressive_first_screen_sent = true;
+                auto first_screen = std::make_shared<DirectorySnapshot>();
+                first_screen->generation_id = request_token;
+                first_screen->folder_path = folder_path;
+                first_screen->status = EnumerationStatus::Ok;
+                first_screen->is_partial_progressive = true;
+                first_screen->is_downloads_root = snapshot->is_downloads_root;
+                first_screen->sort_field = sort_field;
+                first_screen->sort_ascending = sort_ascending;
+                first_screen->entries.reserve(snapshot->entries.size());
+                for (const auto& src_e : snapshot->entries) {
+                    DirectoryEntry cloned = src_e;
+                    cloned.full_path = first_screen->string_arena.Allocate(src_e.full_path);
+                    cloned.raw_name = first_screen->string_arena.Allocate(src_e.raw_name);
+                    cloned.display_name = first_screen->string_arena.Allocate(src_e.display_name);
+                    cloned.extension = first_screen->string_arena.Allocate(src_e.extension);
+                    cloned.formatted_date = first_screen->string_arena.Allocate(src_e.formatted_date);
+                    cloned.formatted_added_date =
+                        (src_e.formatted_added_date == src_e.formatted_date)
+                            ? cloned.formatted_date
+                            : first_screen->string_arena.Allocate(src_e.formatted_added_date);
+                    cloned.formatted_size = src_e.is_directory
+                        ? std::wstring_view{}
+                        : first_screen->string_arena.Allocate(src_e.formatted_size);
+                    first_screen->entries.push_back(cloned);
+                }
+                SortEntryIndices(
+                    first_screen->entries,
+                    first_screen->sorted_indices,
+                    sort_field,
+                    sort_ascending,
+                    folders_first);
+                deliver_to_main(first_screen);
+            }
+        }
+    } while (::FindNextFileW(hFind, &fd) != FALSE);
+
+    ::FindClose(hFind);
+
+    if (!lifetime->alive.load(std::memory_order_acquire) ||
+        lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
+        return;
+    }
+
+    SortEntryIndices(snapshot->entries, snapshot->sorted_indices, sort_field, sort_ascending, folders_first);
+    snapshot->status = snapshot->entries.empty() ? EnumerationStatus::Empty : EnumerationStatus::Ok;
+
+    if (!lifetime->alive.load(std::memory_order_acquire) ||
+        lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
+        return;
+    }
+
+    if (!is_incremental_update) {
+        StartDirectoryWatcher(folder_path, request_token);
+    }
+
+    deliver_to_main(snapshot);
+}
+
+// ============================================================================
+// Asynchronous Subfolder Enumeration (for Breadcrumb '>' Chevron Popup)
+// ============================================================================
+
+void DirectoryEnumerator::EnumerateSubfoldersAsync(
+    std::wstring parent_folder_path,
+    SubfolderListCallback on_complete,
+    uint32_t timeout_ms,
+    size_t max_subfolders) {
+    const auto alive = alive_token_;
+    const auto lifetime = async_lifetime_;
+    if (!on_complete ||
+        !alive || !alive->load(std::memory_order_acquire) ||
+        !lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    core::ConfigCenter* const cfg_center = config_center_;
+    core::EventBus* const ev_bus = event_bus_;
+    shell_view::DesktopNamespaceModel* const desk_model = desktop_model_;
+
+    auto task = [alive,
+                 lifetime,
+                 cfg_center,
+                 ev_bus,
+                 desk_model,
+                 parent_path = std::move(parent_folder_path),
+                 cb = std::move(on_complete),
+                 timeout_ms,
+                 max_subfolders]() mutable {
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        ScopedMtaTaskGuard task_guard(lifetime);
+        if (!task_guard.entered) {
+            return;
+        }
+        if (!alive->load(std::memory_order_acquire) ||
+            !lifetime->alive.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        std::vector<std::pair<std::wstring, std::wstring>> subfolders;
+        const uint64_t start_tick = ::GetTickCount64();
+
+        bool show_hidden = false;
+        bool show_super_hidden = false;
+        if (cfg_center != nullptr) {
+            const auto cfg = cfg_center->GetConfig();
+            show_hidden = cfg.file_manager.show_hidden_files;
+            show_super_hidden = cfg.file_manager.show_super_hidden_files;
+        }
+
+        if (parent_path == shell_view::kVirtualPathThisPc ||
+            parent_path == shell_view::kClsidThisPc) {
+            const DWORD drive_mask = ::GetLogicalDrives();
+            for (int i = 0; i < 26; ++i) {
+                if ((drive_mask & (1u << i)) == 0) {
+                    continue;
+                }
+                const wchar_t letter = static_cast<wchar_t>(L'A' + i);
+                wchar_t root_path[4] = {letter, L':', L'\\', L'\0'};
+                const UINT dtype = ::GetDriveTypeW(root_path);
+                if (dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR) {
+                    continue;
+                }
+                if (dtype != DRIVE_REMOTE && dtype != DRIVE_CDROM &&
+                    (::GetTickCount64() - start_tick) < timeout_ms) {
+                    const UINT prev_err_mode = ::SetThreadErrorMode(
+                        SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX,
+                        nullptr);
+                    wchar_t vol_name[MAX_PATH + 1]{};
+                    if (::GetVolumeInformationW(
+                            root_path,
+                            vol_name,
+                            MAX_PATH,
+                            nullptr,
+                            nullptr,
+                            nullptr,
+                            nullptr,
+                            0) != FALSE &&
+                        vol_name[0] != L'\0') {
+                        UpdateCachedDriveLabel(letter, vol_name);
+                    }
+                    ::SetThreadErrorMode(prev_err_mode, nullptr);
+                }
+                subfolders.emplace_back(
+                    GetCachedDriveDisplayLabel(letter, dtype),
+                    std::wstring(root_path));
+            }
+        } else {
+            std::wstring actual_dir = parent_path;
+            if (actual_dir == shell_view::kVirtualPathDesktop && desk_model != nullptr) {
+                actual_dir = desk_model->GetPersonalDesktopPath().wstring();
+            }
+            std::wstring norm_dir = NormalizeDirectoryPath(actual_dir);
+            if (const auto zip_split = ZipArchiveReader::SplitZipVirtualPath(norm_dir); zip_split.has_value()) {
+                std::vector<ZipDirectoryItem> zip_items;
+                if (ZipArchiveReader::ListDirectory(zip_split->archive_path, zip_split->inner_path, zip_items)) {
+                    std::wstring base = norm_dir;
+                    if (!base.empty() && base.back() != L'\\') {
+                        base.push_back(L'\\');
+                    }
+                    for (const auto& zi : zip_items) {
+                        if (zi.is_directory) {
+                            subfolders.emplace_back(zi.name, base + zi.name);
+                        }
+                    }
+                }
+            } else {
+            std::wstring ext_dir = os::FileSystemUtils::ToExtendedLengthPath(norm_dir);
+            if (!ext_dir.empty() && ext_dir.back() != L'\\') {
+                ext_dir.push_back(L'\\');
+            }
+            const std::wstring pattern = ext_dir + L"*";
+
+            WIN32_FIND_DATAW fd{};
+            HANDLE hFind = ::FindFirstFileExW(
+                pattern.c_str(),
+                FindExInfoBasic,
+                &fd,
+                FindExSearchLimitToDirectories,
+                nullptr,
+                FIND_FIRST_EX_LARGE_FETCH);
+            if (hFind != INVALID_HANDLE_VALUE) {
+                do {
+                    if (!alive->load(std::memory_order_acquire) ||
+                        !lifetime->alive.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                        continue;
+                    }
+                    const std::wstring_view name(fd.cFileName);
+                    if (name == L"." || name == L"..") {
+                        continue;
+                    }
+                    if (shell_view::DesktopNamespaceModel::IsSuperHiddenFile(name, fd.dwFileAttributes)) {
+                        if (!show_super_hidden) {
+                            continue;
+                        }
+                    } else if ((fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0 && !show_hidden) {
+                        continue;
+                    }
+
+                    std::wstring full = norm_dir;
+                    if (!full.empty() && full.back() != L'\\') {
+                        full.push_back(L'\\');
+                    }
+                    full.append(name);
+                    subfolders.emplace_back(std::wstring(name), std::move(full));
+
+                    if (subfolders.size() >= max_subfolders ||
+                        (::GetTickCount64() - start_tick) >= timeout_ms) {
+                        break;
+                    }
+                } while (::FindNextFileW(hFind, &fd) != FALSE);
+                ::FindClose(hFind);
+            }
+            }
+
+            std::sort(subfolders.begin(), subfolders.end(), [](const auto& a, const auto& b) {
+                return ::StrCmpLogicalW(a.first.c_str(), b.first.c_str()) < 0;
+            });
+        }
+
+        if (!alive->load(std::memory_order_acquire) ||
+            !lifetime->alive.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        auto deliver = [alive,
+                        lifetime,
+                        parent_path = std::move(parent_path),
+                        subfolders = std::move(subfolders),
+                        cb = std::move(cb)]() mutable {
+            if (!alive || !alive->load(std::memory_order_acquire) ||
+                !lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            cb(parent_path, std::move(subfolders));
+        };
+
+        if (ev_bus != nullptr && !ev_bus->IsMainThread()) {
+            ev_bus->PostCallbackToMainThread(std::move(deliver));
+        } else {
+            deliver();
+        }
+    };
+
+    if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+        thread_pool_->SubmitMta(std::move(task));
+    } else {
+        task();
+    }
+}
+
+// ============================================================================
+// ReadDirectoryChangesW Incremental Directory Watcher (100ms Debounce)
+// ============================================================================
+
+void DirectoryEnumerator::StartDirectoryWatcher(
+    const std::wstring& physical_folder_path,
+    uint64_t watch_token) {
+    {
+        std::lock_guard lock(watcher_mutex_);
+        if (!alive_token_ ||
+            !alive_token_->load(std::memory_order_acquire) ||
+            !async_lifetime_ ||
+            !async_lifetime_->alive.load(std::memory_order_acquire) ||
+            async_lifetime_->active_request_token.load(std::memory_order_acquire) != watch_token) {
+            return;
+        }
+        if (watched_path_ == physical_folder_path && watcher_thread_.joinable()) {
+            return;
+        }
+    }
+    StopDirectoryWatcher();
+
+    std::lock_guard lock(watcher_mutex_);
+    if (!alive_token_ ||
+        !alive_token_->load(std::memory_order_acquire) ||
+        !async_lifetime_ ||
+        !async_lifetime_->alive.load(std::memory_order_acquire) ||
+        async_lifetime_->active_request_token.load(std::memory_order_acquire) != watch_token) {
+        return;
+    }
+    watched_path_ = physical_folder_path;
+    watcher_stop_requested_.store(false, std::memory_order_release);
+    if (watcher_stop_event_ != nullptr) {
+        ::ResetEvent(watcher_stop_event_);
+    }
+    watcher_thread_ = std::thread(
+        &DirectoryEnumerator::WatcherThreadLoop,
+        this,
+        physical_folder_path,
+        watch_token);
+}
+
+void DirectoryEnumerator::StopDirectoryWatcher() noexcept {
+    std::thread to_join;
+    {
+        std::lock_guard lock(watcher_mutex_);
+        watcher_stop_requested_.store(true, std::memory_order_release);
+        if (watcher_stop_event_ != nullptr) {
+            ::SetEvent(watcher_stop_event_);
+        }
+        watched_path_.clear();
+        if (watcher_thread_.joinable()) {
+            to_join = std::move(watcher_thread_);
+        }
+    }
+    if (to_join.joinable()) {
+        to_join.join();
+    }
+}
+
+void DirectoryEnumerator::WatcherThreadLoop(
+    std::wstring physical_folder_path,
+    uint64_t watch_token) {
+    (void)watch_token;
+    const std::wstring ext_path = os::FileSystemUtils::ToExtendedLengthPath(physical_folder_path);
+
+    // Open with full FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    // so the watched directory can be freely renamed or deleted by other processes or tabs.
+    HANDLE hDir = ::CreateFileW(
+        ext_path.c_str(),
+        FILE_LIST_DIRECTORY,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+        nullptr);
+    if (hDir == INVALID_HANDLE_VALUE) {
+        return;
+    }
+
+    HANDLE hIoEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (hIoEvent == nullptr) {
+        ::CloseHandle(hDir);
+        return;
+    }
+
+    alignas(DWORD) std::array<uint8_t, 32768> change_buf{};
+    constexpr DWORD kNotifyFilter =
+        FILE_NOTIFY_CHANGE_FILE_NAME |
+        FILE_NOTIFY_CHANGE_DIR_NAME |
+        FILE_NOTIFY_CHANGE_ATTRIBUTES |
+        FILE_NOTIFY_CHANGE_SIZE |
+        FILE_NOTIFY_CHANGE_LAST_WRITE;
+
+    while (!watcher_stop_requested_.load(std::memory_order_acquire)) {
+        ::ResetEvent(hIoEvent);
+        OVERLAPPED ov{};
+        ov.hEvent = hIoEvent;
+        DWORD bytes_returned = 0;
+
+        const BOOL issued = ::ReadDirectoryChangesW(
+            hDir,
+            change_buf.data(),
+            static_cast<DWORD>(change_buf.size()),
+            FALSE,
+            kNotifyFilter,
+            &bytes_returned,
+            &ov,
+            nullptr);
+        if (!issued) {
+            break;
+        }
+
+        HANDLE wait_handles[2] = {watcher_stop_event_, hIoEvent};
+        const DWORD wait_res = ::WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
+        if (wait_res != WAIT_OBJECT_0 + 1) {
+            ::CancelIoEx(hDir, &ov);
+            ::GetOverlappedResult(hDir, &ov, &bytes_returned, TRUE);
+            break;
+        }
+
+        if (!::GetOverlappedResult(hDir, &ov, &bytes_returned, FALSE)) {
+            break;
+        }
+
+        // Debounce over 100ms window before triggering incremental refresh
+        if (::WaitForSingleObject(watcher_stop_event_, kWatcherDebounceWindowMs) == WAIT_OBJECT_0) {
+            break;
+        }
+
+        if (!watcher_stop_requested_.load(std::memory_order_acquire)) {
+            RefreshCurrentDirectoryAsync(true);
+        }
+    }
+
+    ::CloseHandle(hIoEvent);
+    ::CloseHandle(hDir);
+}
+
+} // namespace liteshell::modules::file_manager

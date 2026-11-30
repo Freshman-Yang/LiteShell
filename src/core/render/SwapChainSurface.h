@@ -1,0 +1,151 @@
+#pragma once
+
+#include "os/pch.h"
+#include "core/render/RenderEngine.h"
+
+namespace liteshell::core {
+
+// ============================================================================
+// 4.1.1 Per-Window DirectComposition Transparent SwapChain Surface
+// Wraps IDXGISwapChain1 (premultiplied alpha), IDCompositionTarget/Visual,
+// ID2D1DeviceContext, and Event-Driven Dirty-Rectangle Present1 submission.
+// ============================================================================
+
+class SwapChainSurface {
+public:
+    SwapChainSurface();
+    ~SwapChainSurface();
+
+    SwapChainSurface(const SwapChainSurface&) = delete;
+    SwapChainSurface& operator=(const SwapChainSurface&) = delete;
+
+    // Attaches the surface to an HWND and creates the underlying DComp visual tree,
+    // transparent flip-model swap chain, and D2D1 target bitmap.
+    bool Initialize(
+        RenderEngine* render_engine,
+        HWND hwnd,
+        int32_t width_px = 0,
+        int32_t height_px = 0,
+        uint32_t dpi = kDefaultSystemDpi);
+
+    void Shutdown() noexcept;
+
+    // Releases heavy GPU/DComp surface resources (swap chain, target bitmap, D2D context)
+    // when a popup/panel window is hidden, while retaining HWND, RenderEngine, size, and DPI
+    // bindings so subsequent BeginDraw() or Resize() calls transparently recreate them.
+    void SuspendSurfaceResources() noexcept;
+    void DiscardSurfaceResources() noexcept { SuspendSurfaceResources(); }
+
+    [[nodiscard]] bool IsSuspended() const noexcept { return is_suspended_; }
+
+    [[nodiscard]] bool IsValid() const noexcept {
+        return render_engine_ != nullptr && hwnd_ != nullptr;
+    }
+
+    [[nodiscard]] HWND GetHwnd() const noexcept { return hwnd_; }
+    [[nodiscard]] uint32_t GetDpi() const noexcept { return dpi_; }
+    [[nodiscard]] float GetScaleFactor() const noexcept { return GetDpiScaleFactor(dpi_); }
+    [[nodiscard]] SizeI GetSizePx() const noexcept { return SizeI{width_px_, height_px_}; }
+    [[nodiscard]] SizeF GetSizeDip() const noexcept {
+        return SizeF{
+            PhysicalToDip(width_px_, dpi_),
+            PhysicalToDip(height_px_, dpi_),
+        };
+    }
+
+    [[nodiscard]] ID2D1DeviceContext* GetDeviceContext() const noexcept {
+        return d2d_context_.Get();
+    }
+
+    [[nodiscard]] ID2D1RenderTarget* GetRenderTarget() const noexcept {
+        return d2d_context_.Get();
+    }
+
+    [[nodiscard]] IDXGISwapChain1* GetSwapChain() const noexcept {
+        return swap_chain_.Get();
+    }
+
+    [[nodiscard]] ID2D1Bitmap1* GetTargetBitmap() const noexcept {
+        return target_bitmap_.Get();
+    }
+
+    // ------------------------------------------------------------------------
+    // Resize, DPI Updates & Device Lost Recreation
+    // ------------------------------------------------------------------------
+
+    bool Resize(int32_t width_px, int32_t height_px, uint32_t dpi = 0);
+    void SetDpi(uint32_t dpi) noexcept;
+
+    // Explicitly recreates swap chain and D2D target bitmap after D2DDeviceLostRecoveredEvent.
+    bool RecreateSurfaceResources();
+
+    // ------------------------------------------------------------------------
+    // Dirty-Rectangle Tracking (Event-Driven Present)
+    // ------------------------------------------------------------------------
+
+    // Marks the entire window surface dirty.
+    void Invalidate() noexcept;
+
+    // Accumulates a dirty rectangle in DIP coordinates.
+    void InvalidateRect(const RectF& dip_rect) noexcept;
+
+    // Accumulates a dirty rectangle in physical pixel coordinates.
+    void InvalidateRectPx(const RectI& px_rect) noexcept;
+
+    [[nodiscard]] bool HasDirtyRegion() const noexcept {
+        return full_surface_dirty_ || !dirty_rects_px_.empty();
+    }
+
+    [[nodiscard]] bool IsFullSurfaceDirty() const noexcept {
+        return full_surface_dirty_ || first_present_after_resize_;
+    }
+
+    [[nodiscard]] RectI GetDirtyBoundsPx() const noexcept;
+    [[nodiscard]] RectF GetDirtyBoundsDip() const noexcept;
+
+    // ------------------------------------------------------------------------
+    // Frame Drawing & Dirty-Rect Present1 Pipeline
+    // ------------------------------------------------------------------------
+
+    // Begins drawing on the window's D2D1DeviceContext.
+    // Automatically checks for device generation changes, applies dirty-rect clip
+    // if partial redraw is active, and clears the active region if clear_color is set.
+    bool BeginDraw(
+        std::optional<ColorRgba> clear_color = ColorRgba{0.0f, 0.0f, 0.0f, 0.0f});
+
+    // Ends D2D drawing and submits the swap chain via Present1 with dirty rectangles.
+    // If a GPU device reset is detected, automatically invokes RenderEngine::HandleDeviceLost.
+    bool EndDrawAndPresent(bool wait_for_vblank = false);
+
+private:
+    bool CreateBackBufferTargetBitmap();
+    void ReleaseSurfaceResources() noexcept;
+    [[nodiscard]] RectI ClampToSurfacePx(const RectI& rect) const noexcept;
+
+    RenderEngine* render_engine_{nullptr};
+    HWND hwnd_{nullptr};
+    int32_t width_px_{1};
+    int32_t height_px_{1};
+    uint32_t dpi_{kDefaultSystemDpi};
+    uint64_t bound_generation_id_{0};
+
+    bool using_dcomp_{false};
+    bool is_suspended_{false};
+    bool is_drawing_{false};
+    bool clip_pushed_in_draw_{false};
+    bool first_present_after_resize_{true};
+    bool full_surface_dirty_{true};
+    std::vector<RECT> dirty_rects_px_;
+
+    Microsoft::WRL::ComPtr<ID2D1DeviceContext> d2d_context_;
+    Microsoft::WRL::ComPtr<IDXGISwapChain1> swap_chain_;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> target_bitmap_;
+    Microsoft::WRL::ComPtr<IDCompositionTarget> dcomp_target_;
+    Microsoft::WRL::ComPtr<IDCompositionVisual> dcomp_visual_;
+};
+
+} // namespace liteshell::core
+
+namespace liteshell {
+using core::SwapChainSurface;
+} // namespace liteshell

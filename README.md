@@ -1,0 +1,95 @@
+<div align="center">
+
+<img src="resources/icons/app.png" alt="LiteShell" width="100" height="100" />
+
+<h1>LiteShell</h1>
+
+<p>A lightweight custom shell replacement for Windows 11 24H2+ (Build 26100+, x64 / ARM64).</p>
+
+<p>
+  <img src="https://img.shields.io/badge/C%2B%2B20-00599C?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20" />
+  <img src="https://img.shields.io/badge/Win32%20%2F%20WinRT-0078D4?style=flat-square" alt="Win32 / WinRT" />
+  <img src="https://img.shields.io/badge/Direct2D%20%2F%20D3D11%20%2F%20DComp-0284C7?style=flat-square" alt="Direct2D / D3D11 / DirectComposition" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-14B8A6?style=flat-square" alt="MIT License" /></a>
+</p>
+
+<p>
+  <strong>English</strong> &nbsp;|&nbsp; <a href="README_zh.md">简体中文</a>
+</p>
+
+</div>
+
+## Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Win` | Toggle Start Menu |
+| `Win + S` / `Win + Q` | Toggle Quick Search / Launcher |
+| `Win + V` | Toggle Clipboard History |
+| `Win + E` | Open File Manager |
+| `Win + A` | Toggle Quick Settings |
+| `Win + N` | Toggle Calendar & Clock |
+| `Win + X` | Open Quick Link Menu (WinX) |
+| `Win + R` | Open Run Dialog |
+| `Win + I` | Open Control Panel (`control.exe`) |
+| `Win + P` / `Win + K` | Open Project / Cast in Quick Settings |
+| `Win + Shift + S` / `PrintScreen` | Screen Snip |
+| `Win + Shift + R` | Screen Recording |
+| `Win + Shift + T` | OCR Text Extractor |
+| `Win + D` | Toggle Show Desktop |
+| `Win + M` / `Win + Shift + M` | Minimize All / Restore All Windows |
+| `Win + Home` | Minimize Other Windows |
+| `Win + ←` / `→` / `↑` / `↓` | Snap Window / Maximize / Minimize |
+| `Win + Shift + ←` / `→` | Move Window to Adjacent Monitor |
+| `Win + 1`–`9`, `0` | Focus / Launch Taskbar Slot 1–10 (`+Shift` new instance, `+Ctrl` cycle, `+Alt` menu) |
+| `Ctrl + Alt + Shift + R` | Force Restart `LiteShell.Host.exe` |
+| `Ctrl + Alt + Shift + E` | Exit LiteShell & Restore `explorer.exe` |
+
+Shortcuts can be customized in `%APPDATA%\LiteShell\config\hotkeys.toml`.
+
+## Installation
+
+**Requirements**: Windows 11 24H2 or later (Build 26100+, x64 / ARM64).
+
+1. Download `LiteShell-win-x64.zip` or `LiteShell-win-arm64.zip` from [Releases](https://github.com/Freshman-Yang/LiteShell/releases).
+2. Extract the entire archive to a regular folder.
+3. Run the deployment script in PowerShell and confirm to continue (switching from Explorer for the first time requires signing out and back in; save your work first):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Deploy.ps1
+```
+
+## Restore & Uninstall
+
+- **Quick exit to Explorer**: Press `Ctrl + Alt + Shift + E`.
+- **Full uninstall**: Run the installed uninstall script (reverts registry/policy changes, removes the local UIAccess certificate, and restores `explorer.exe`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "C:\Program Files\LiteShell\Uninstall.ps1"
+```
+
+Add `-KeepUserConfig` to preserve configuration files under `%APPDATA%\LiteShell`.
+
+## Known Limitations
+
+- Replacing `explorer.exe` disables Windows components that depend on the Explorer shell host, including **Windows Settings**, the **Windows Security (Defender) UI**, **Microsoft Store**, and **some UWP apps**. Complete common system settings before deploying.
+- Built-in **Windows 11 Microsoft IME** (Simplified Chinese Pinyin/Wubi) automatically falls back to **Windows 10 compatibility mode** while LiteShell is active, and is restored upon clean exit or uninstallation.
+- Production deployment installs a local self-signed code-signing certificate for `uiAccess` and disables `AutoRestartShell`. All changes are reverted by `Uninstall.ps1`.
+
+## Build from Source
+
+Requires Visual Studio 2022+ (with C++ build tools), CMake 3.24+, and Ninja:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Package.ps1
+```
+
+Build outputs and ZIP packages are written to `out\packages\`.
+
+## Disclaimer
+
+This software is primarily tested and verified on Windows 11 24H2+ (Germanium platform) and is provided "as is", without warranty of any kind. Replacing the Windows shell modifies system configuration and registry settings; use at your own risk.
+
+## License
+
+Licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for third-party open-source attributions.

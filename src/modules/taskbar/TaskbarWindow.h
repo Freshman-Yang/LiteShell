@@ -1,0 +1,239 @@
+#pragma once
+
+#include "os/pch.h"
+#include "os/window/Win32Window.h"
+#include "os/window/WorkAreaManager.h"
+#include "core/bus/EventBus.h"
+#include "core/config/ConfigCenter.h"
+#include "core/config/ThemeManager.h"
+#include "core/render/SwapChainSurface.h"
+#include "ui/Widget.h"
+#include "AppButtonsStripView.h"
+#include "StatusAreaStripView.h"
+#include "WindowTracker.h"
+
+namespace liteshell::modules::taskbar {
+
+// ============================================================================
+// 3.2.1 TaskbarWindow: Per-Monitor Docked Host, Three-State & Pin-Open Machine
+// ============================================================================
+
+class TaskbarWindow : public os::Win32Window {
+public:
+    using ExternalMessageHandler =
+        std::function<std::optional<LRESULT>(HWND, UINT, WPARAM, LPARAM)>;
+
+    using BlankAreaContextMenuCallback =
+        std::function<void(HMONITOR monitor, PointI screen_pt)>;
+
+    using GeometryChangedCallback = std::function<void()>;
+    using HoverTooltipCallback = std::function<void(const TaskbarHoverTooltipTarget& target)>;
+
+    struct PinOpenStateInputs {
+        os::TaskbarVisibilityMode visibility_mode = os::TaskbarVisibilityMode::AlwaysVisible;
+        bool cursor_inside_taskbar = false;
+        bool associated_flyout_open_or_hovered = false;
+        uint32_t active_shell_flyout_mask = 0;
+        bool ole_dragging = false;
+        bool tray_dragging = false;
+        bool app_reordering = false;
+        bool has_flashing_window = false;
+        bool has_no_visible_normal_windows = false;
+    };
+
+    [[nodiscard]] static constexpr bool ShouldFlyoutPinOpenTaskbar(
+        events::FlyoutKind kind) noexcept {
+        switch (kind) {
+            case events::FlyoutKind::StartMenu:
+            case events::FlyoutKind::Calendar:
+            case events::FlyoutKind::QuickSettings:
+            case events::FlyoutKind::WinXMenu:
+            case events::FlyoutKind::TrayOverflow:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    [[nodiscard]] static constexpr bool EvaluateShouldPinOpen(
+        const PinOpenStateInputs& in) noexcept {
+        if (in.visibility_mode == os::TaskbarVisibilityMode::AlwaysVisible) {
+            return true;
+        }
+        return in.has_no_visible_normal_windows ||
+               in.cursor_inside_taskbar ||
+               in.associated_flyout_open_or_hovered ||
+               (in.active_shell_flyout_mask != 0) ||
+               in.ole_dragging ||
+               in.tray_dragging ||
+               in.app_reordering ||
+               in.has_flashing_window;
+    }
+
+    inline static constexpr float kPillHandleWidthNormalDip = 56.0f;
+    inline static constexpr float kPillHandleWidthHoverDip = 72.0f;
+    inline static constexpr float kPillHandleHeightDip = 4.0f;
+    inline static constexpr float kPillHandleCornerRadiusDip = 2.0f;
+    inline static constexpr float kShowDesktopSliceWidthDip = 0.0f;
+    inline static constexpr float kPrimaryStatusReservedDip = 236.0f;
+    inline static constexpr float kSecondaryStatusReservedDip = 98.0f;
+    inline static constexpr int32_t kAutoHideWakeStripHeightPx = 3;
+
+    TaskbarWindow();
+    ~TaskbarWindow() noexcept override;
+
+    bool Initialize(
+        const ShellHostContext& ctx,
+        WindowTracker* window_tracker,
+        const os::MonitorInfo& monitor_info,
+        const core::TaskbarConfig& config,
+        ExternalMessageHandler primary_msg_handler = nullptr);
+
+    void Shutdown() noexcept;
+
+    // Updates monitor geometry (e.g. after resolution/DPI/work-area change).
+    void UpdateMonitorGeometry(const os::MonitorInfo& monitor_info);
+
+    // Applies updated [taskbar] configuration (visibility mode, alignment, heights, delay).
+    void ApplyTaskbarConfig(const core::TaskbarConfig& config);
+
+    // Applies updated theme & DWM backdrop material (Acrylic / Blur / Opaque).
+    void ApplyThemeAndMaterial();
+
+    // Recreates SwapChainSurface after GPU Device Lost recovery.
+    void OnDeviceLostRecovered();
+
+    // Refreshes the app button groups from WindowTracker and re-evaluates Pin-Open state.
+    void RefreshAppGroups();
+
+    // Updates Pin-Open state when a shell flyout opens or closes.
+    void OnFlyoutVisibilityChanged(const events::FlyoutVisibilityChangedEvent& ev);
+
+    // Updates fullscreen retreat state when monitor occlusion changes.
+    void OnMonitorOcclusionChanged(events::OcclusionState state);
+
+    // Evaluates the 4 Pin-Open conditions and transitions between
+    // Expanded (48 DIP) and Collapsed (24 DIP Half-Hidden / 2px Auto-Hide).
+    void EvaluatePinOpenStateMachine();
+
+    [[nodiscard]] HMONITOR GetMonitorHandle() const noexcept { return monitor_info_.handle; }
+    [[nodiscard]] bool IsPrimaryMonitor() const noexcept { return monitor_info_.is_primary; }
+    [[nodiscard]] bool IsExpanded() const noexcept { return is_expanded_; }
+    [[nodiscard]] int32_t GetExpandedTopScreenY() const noexcept;
+    [[nodiscard]] float GetStatusReservedWidthDip() const noexcept;
+    [[nodiscard]] os::TaskbarVisibilityMode GetVisibilityMode() const noexcept {
+        return visibility_mode_;
+    }
+
+    [[nodiscard]] AppButtonsStripView* GetAppButtonsStrip() const noexcept {
+        return app_strip_.get();
+    }
+
+    [[nodiscard]] StatusAreaStripView* GetStatusAreaStrip() const noexcept {
+        return status_strip_.get();
+    }
+
+    // Allows Part B to attach StatusAreaStripView into the right status slot.
+    void AttachStatusAreaWidget(const ui::Widget::Ptr& status_widget);
+    void ArmMinuteAlignedClockTimer() noexcept;
+    void ScheduleDebouncedImeProbes() noexcept;
+    void SetAssociatedFlyoutHovered(bool hovered);
+    void SetTrayDragActive(bool active);
+    void SetHoverTooltipCallback(HoverTooltipCallback cb);
+    void SetBlankAreaContextMenuCallback(BlankAreaContextMenuCallback cb) {
+        blank_context_menu_cb_ = std::move(cb);
+    }
+    void SetGeometryChangedCallback(GeometryChangedCallback cb) {
+        geometry_changed_cb_ = std::move(cb);
+    }
+
+    // Returns the right-side notification area rectangle in client physical pixels (for TrayNotifyWnd).
+    [[nodiscard]] RectI GetNotificationAreaClientRectPx() const noexcept;
+
+protected:
+    std::optional<LRESULT> HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) override;
+    void OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) override;
+    void OnPaint() override;
+
+private:
+    class TaskbarRootWidget;
+    class TaskbarDropTarget;
+
+    void ConfigureUipiMessageFilters() noexcept;
+    void SyncBackdropMaterialForCollapseState();
+    void SyncAutoHideEdgePollTimer() noexcept;
+    void OnAutoHideEdgePollTick();
+    void UpdateWindowBoundsForState(bool animate = true);
+    void StartOrStopFrameTimer();
+    void OnFrameTimerTick();
+
+    [[nodiscard]] bool IsCursorPhysicallyInsideTaskbar() const noexcept;
+    [[nodiscard]] bool ShouldPinOpen() const noexcept;
+    void ExpandTaskbarOverlay();
+    void CollapseTaskbarIfAllowed();
+
+    void PaintTaskbarFrame();
+    void PaintHalfHiddenCollapsedContent(const ui::PaintContext& paint_ctx);
+    void PaintBuiltInStatusFallback(const ui::PaintContext& paint_ctx);
+
+    void HandleOleDragEnterOrOver(POINTL pt_screen);
+    void HandleOleDragLeave() noexcept;
+    void HandleOleDropFiles(const std::vector<std::wstring>& dropped_paths, POINTL pt_screen);
+
+    ShellHostContext ctx_{};
+    WindowTracker* window_tracker_ = nullptr;
+    os::MonitorInfo monitor_info_{};
+    ExternalMessageHandler primary_msg_handler_;
+    BlankAreaContextMenuCallback blank_context_menu_cb_;
+    GeometryChangedCallback geometry_changed_cb_;
+    HoverTooltipCallback hover_tooltip_cb_;
+
+    os::TaskbarVisibilityMode visibility_mode_ = os::TaskbarVisibilityMode::AlwaysVisible;
+    bool center_aligned_ = true;
+    bool filter_current_monitor_only_ = false;
+    float full_height_dip_ = os::WorkAreaManager::kDefaultFullTaskbarHeightDip;
+    float half_height_dip_ = os::WorkAreaManager::kDefaultHalfTaskbarHeightDip;
+    uint32_t auto_hide_delay_ms_ = 400;
+
+    // Three-state & Pin-Open state machine fields
+    bool is_expanded_ = true;
+    bool is_fullscreen_retreated_ = false;
+    bool is_display_off_ = false;
+    bool is_mouse_inside_ = false;
+    bool mouse_leave_tracked_ = false;
+    bool backdrop_active_ = false;
+    bool backdrop_suppressed_for_autohide_ = false;
+    bool is_associated_flyout_hovered_ = false;
+    bool is_ole_dragging_ = false;
+    bool is_tray_dragging_ = false;
+    bool is_collapse_timer_armed_ = false;
+    bool edge_poll_timer_running_ = false;
+    uint32_t active_flyout_mask_ = 0;
+    events::OcclusionState occlusion_state_ = events::OcclusionState::Normal;
+    HPOWERNOTIFY power_notify_handle_ = nullptr;
+    HPOWERNOTIFY power_saving_notify_handle_ = nullptr;
+
+    // Touch swipe-up & Pill Handle hover state
+    bool pill_handle_hovered_ = false;
+    bool pill_handle_pressed_ = false;
+    float pill_handle_width_dip_ = kPillHandleWidthNormalDip;
+    uint32_t active_pointer_id_ = 0;
+    PointI pointer_down_screen_pt_{};
+
+    // Show Desktop slice hover state
+    bool show_desktop_slice_hovered_ = false;
+
+    // Rendering & UI tree
+    core::SwapChainSurface surface_;
+    ui::WidgetHost widget_host_;
+    std::shared_ptr<TaskbarRootWidget> root_widget_;
+    std::shared_ptr<AppButtonsStripView> app_strip_;
+    std::shared_ptr<StatusAreaStripView> status_strip_;
+    ui::Widget::Ptr status_area_widget_;
+    Microsoft::WRL::ComPtr<IDropTarget> ole_drop_target_;
+
+    bool frame_timer_running_ = false;
+    uint64_t last_frame_tick_ms_ = 0;
+};
+
+} // namespace liteshell::modules::taskbar

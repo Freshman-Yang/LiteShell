@@ -1,0 +1,2205 @@
+#include "TaskbarContextMenus.h"
+
+#include "common/I18n.h"
+#include "os/system/PowerAndSession.h"
+#include "os/system/ProcessLauncher.h"
+#include "shell_view/PinnedItemsManager.h"
+#include "ui/controls/PopupMenuWindow.h"
+
+namespace liteshell::modules::taskbar {
+
+namespace {
+
+constexpr wchar_t kTaskbarContextMenuWindowClass[] = L"LiteShell_TaskbarContextMenuWnd";
+constexpr wchar_t kTaskbarSubmenuWindowClass[] = L"LiteShell_TaskbarSubmenuWnd";
+constexpr UINT_PTR kTimerIdOutsideWatch = 0x3301;
+
+[[nodiscard]] constexpr int32_t ClampMenuIntSafe(int32_t val, int32_t lo, int32_t hi) noexcept {
+    return (hi < lo) ? lo : std::clamp(val, lo, hi);
+}
+
+[[nodiscard]] std::wstring SelectZhEn(std::wstring_view zh, std::wstring_view en) {
+    return std::wstring(TrZhEn(zh, en));
+}
+
+[[nodiscard]] float EstimateMenuLabelWidthDip(std::wstring_view text) noexcept {
+    float w = 0.0f;
+    for (const wchar_t ch : text) {
+        if (ch >= 0x2E80) {
+            w += 14.0f;
+        } else if (ch == L'W' || ch == L'M' || ch == L'w' || ch == L'm') {
+            w += 11.5f;
+        } else if (ch == L'i' || ch == L'l' || ch == L'I' || ch == L'1' ||
+                   ch == L't' || ch == L'f' || ch == L'r' || ch == L'j' ||
+                   ch == L' ' || ch == L'.' || ch == L',' || ch == L'(' || ch == L')') {
+            w += 4.8f;
+        } else if (ch >= L'A' && ch <= L'Z') {
+            w += 9.2f;
+        } else {
+            w += 7.6f;
+        }
+    }
+    return std::ceil(w);
+}
+
+[[nodiscard]] bool EndsWithCaseInsensitiveMenu(
+    std::wstring_view str,
+    std::wstring_view suffix) noexcept {
+    if (str.size() < suffix.size()) {
+        return false;
+    }
+    return EqualsCaseInsensitiveAsciiW(str.substr(str.size() - suffix.size()), suffix);
+}
+
+[[nodiscard]] bool IsExplorerBinaryTargetMenu(std::wstring_view target) noexcept {
+    return EndsWithCaseInsensitiveMenu(target, L"\\explorer.exe") ||
+           EndsWithCaseInsensitiveMenu(target, L"/explorer.exe") ||
+           EqualsCaseInsensitiveAsciiW(target, L"explorer.exe");
+}
+
+[[nodiscard]] bool IsHostBinaryTargetMenu(std::wstring_view target) noexcept {
+    if (EqualsCaseInsensitiveAsciiW(target, kHostExecutableName)) {
+        return true;
+    }
+    const size_t suffix_len = std::wstring_view(kHostExecutableName).size();
+    return target.size() > suffix_len &&
+           (target[target.size() - suffix_len - 1] == L'\\' ||
+            target[target.size() - suffix_len - 1] == L'/') &&
+           EndsWithCaseInsensitiveMenu(target, kHostExecutableName);
+}
+
+[[nodiscard]] bool IsControlPanelGroupMenu(const TaskbarAppGroup& group) noexcept {
+    if (IsControlPanelAumid(group.aumid) ||
+        IsControlPanelAumid(group.pinned_item.aumid) ||
+        shell_view::IsControlPanelVirtualPath(group.pinned_item.target) ||
+        shell_view::IsControlPanelVirtualPath(group.exe_or_target_path) ||
+        (shell_view::IsControlPanelExecutablePath(group.pinned_item.target) &&
+         group.pinned_item.args.empty()) ||
+        (shell_view::IsControlPanelExecutablePath(group.exe_or_target_path) &&
+         group.pinned_item.args.empty())) {
+        return true;
+    }
+    if (const auto* primary = group.GetPrimaryInstance()) {
+        if (IsControlPanelAumid(primary->aumid)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] std::wstring ResolveGroupTargetOrAumid(const TaskbarAppGroup& group) {
+    if (IsControlPanelGroupMenu(group)) {
+        if (group.is_pinned && !group.pinned_item.target.empty() &&
+            !IsExplorerBinaryTargetMenu(group.pinned_item.target)) {
+            return group.pinned_item.target;
+        }
+        return std::wstring(shell_view::kVirtualPathControlPanel);
+    }
+    if (group.aumid == kFileManagerAumid ||
+        group.pinned_item.aumid == kFileManagerAumid ||
+        (group.is_pinned && IsHostBinaryTargetMenu(group.pinned_item.target))) {
+        if (group.is_pinned && !group.pinned_item.target.empty() &&
+            group.pinned_item.type == "folder" &&
+            !IsHostBinaryTargetMenu(group.pinned_item.target) &&
+            !IsExplorerBinaryTargetMenu(group.pinned_item.target)) {
+            return group.pinned_item.target;
+        }
+        return std::wstring(shell_view::kVirtualPathThisPc);
+    }
+    if (group.is_pinned) {
+        if (group.is_uwp && !group.pinned_item.aumid.empty()) {
+            return group.pinned_item.aumid;
+        }
+        if (!group.pinned_item.target.empty()) {
+            return group.pinned_item.target;
+        }
+        if (!group.pinned_item.aumid.empty()) {
+            return group.pinned_item.aumid;
+        }
+    }
+    if (group.is_uwp && !group.aumid.empty()) {
+        return group.aumid;
+    }
+    if (!group.exe_or_target_path.empty()) {
+        return group.exe_or_target_path;
+    }
+    if (!group.aumid.empty()) {
+        return group.aumid;
+    }
+    if (const auto* primary = group.GetPrimaryInstance()) {
+        if (group.is_uwp && !primary->aumid.empty()) {
+            return primary->aumid;
+        }
+        if (!primary->exe_path.empty()) {
+            return primary->exe_path;
+        }
+        if (!primary->aumid.empty()) {
+            return primary->aumid;
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+// ============================================================================
+// TaskbarContextMenus::MenuListWidget
+// ============================================================================
+
+class TaskbarContextMenus::MenuListWidget : public ui::Widget {
+public:
+    explicit MenuListWidget(TaskbarContextMenus* owner) : owner_(owner) {
+        SetId("taskbar.context_menu_list");
+    }
+
+    void OnPaint(const ui::PaintContext& ctx) override {
+        if (!ctx.IsValid() || !owner_) {
+            return;
+        }
+
+        const RectF local = GetLocalBounds();
+        const float op = ctx.accumulated_opacity;
+
+        {
+            ColorRgba bg_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::BgElevated);
+            float radius = 8.0f;
+            if (owner_->ctx_.themeManager != nullptr) {
+                const auto theme = owner_->ctx_.themeManager->GetResolvedTheme();
+                radius = theme.corner_radius_dip;
+                bg_col = core::ThemeManager::ResolveWindowSurfaceTint(
+                    theme, core::ShellSurfaceKind::Flyout, owner_->backdrop_active_, true);
+            }
+            bg_col.a *= op;
+            if (auto* bg_br = ctx.brushes->GetOrCreateSolidBrush(bg_col)) {
+                const D2D1_ROUNDED_RECT bg_rr = D2D1::RoundedRect(
+                    D2D1::RectF(0.0f, 0.0f, local.Width(), local.Height()),
+                    radius,
+                    radius);
+                ctx.dc->FillRoundedRectangle(bg_rr, bg_br);
+            }
+        }
+
+        ColorRgba border_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::BorderSubtle);
+        border_col.a *= op;
+        if (auto* border_br = ctx.brushes->GetOrCreateSolidBrush(border_col)) {
+            const D2D1_ROUNDED_RECT outer_rr = D2D1::RoundedRect(
+                D2D1::RectF(0.5f, 0.5f, local.Width() - 0.5f, local.Height() - 0.5f),
+                8.0f,
+                8.0f);
+            ctx.dc->DrawRoundedRectangle(outer_rr, border_br, 1.0f);
+        }
+
+        for (size_t i = 0; i < owner_->items_.size(); ++i) {
+            const auto& item = owner_->items_[i];
+            const RectF& rc = item.item_rect_dip;
+
+            if (item.is_separator) {
+                if (auto* sep_br = ctx.brushes->GetBrush(core::ThemeBrushRole::BorderSubtle)) {
+                    const float y = std::floor(rc.Center().y) + 0.5f;
+                    ctx.dc->DrawLine(
+                        D2D1::Point2F(rc.left + 8.0f, y),
+                        D2D1::Point2F(rc.right - 8.0f, y),
+                        sep_br,
+                        1.0f);
+                }
+                continue;
+            }
+
+            const bool has_submenu = !item.submenu_items.empty();
+            const bool submenu_open_here =
+                has_submenu && owner_->open_submenu_parent_index_.has_value() &&
+                *owner_->open_submenu_parent_index_ == i;
+            const bool hovered =
+                (owner_->hovered_index_.has_value() && *owner_->hovered_index_ == i) ||
+                submenu_open_here;
+            const bool pressed =
+                (owner_->pressed_index_.has_value() && *owner_->pressed_index_ == i);
+
+            if (hovered || pressed) {
+                auto* plate_br = ctx.brushes->GetBrush(
+                    pressed ? core::ThemeBrushRole::PressedOverlay
+                            : core::ThemeBrushRole::HoverOverlay);
+                if (plate_br) {
+                    const D2D1_ROUNDED_RECT item_rr = D2D1::RoundedRect(
+                        D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom),
+                        kItemCornerRadiusDip,
+                        kItemCornerRadiusDip);
+                    ctx.dc->FillRoundedRectangle(item_rr, plate_br);
+                }
+            }
+
+            const core::ThemeBrushRole fg_role =
+                item.is_danger ? core::ThemeBrushRole::Danger
+                               : core::ThemeBrushRole::TextPrimary;
+
+            // Left icon or checkmark column (28 DIP wide)
+            const RectF icon_col_rc{rc.left + 4.0f, rc.top, rc.left + 30.0f, rc.bottom};
+            if (item.is_checked) {
+                ctx.brushes->DrawIconGlyph(
+                    ctx.dc,
+                    core::FluentIconGlyph::CheckMark,
+                    icon_col_rc,
+                    core::ThemeBrushRole::Accent,
+                    14.0f);
+            } else if (item.has_icon) {
+                ctx.brushes->DrawIconGlyph(
+                    ctx.dc,
+                    item.icon,
+                    icon_col_rc,
+                    fg_role,
+                    14.0f);
+            }
+
+            // Label text
+            const float right_reserve = has_submenu
+                                            ? 28.0f
+                                            : (item.shortcut_hint.empty() ? 10.0f : 52.0f);
+            const float text_left = rc.left + 34.0f;
+            const float text_right = rc.right - right_reserve;
+            if (text_right > text_left) {
+                if (auto layout = ctx.brushes->CreateTextLayout(
+                        item.label,
+                        core::TextFormatRole::Body,
+                        text_right - text_left,
+                        rc.Height(),
+                        true)) {
+                    layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    if (auto* fg_br = ctx.brushes->GetBrush(fg_role)) {
+                        ctx.dc->DrawTextLayout(
+                            D2D1::Point2F(text_left, rc.top),
+                            layout.Get(),
+                            fg_br);
+                    }
+                }
+            }
+
+            // Submenu indicator chevron or shortcut hint on the right
+            if (has_submenu) {
+                const RectF chev_rc{rc.right - 24.0f, rc.top, rc.right - 6.0f, rc.bottom};
+                ctx.brushes->DrawIconGlyph(
+                    ctx.dc,
+                    core::FluentIconGlyph::ChevronRight,
+                    chev_rc,
+                    core::ThemeBrushRole::TextSecondary,
+                    11.0f);
+            } else if (!item.shortcut_hint.empty()) {
+                const RectF hint_rc{rc.right - 50.0f, rc.top, rc.right - 10.0f, rc.bottom};
+                if (auto hint_layout = ctx.brushes->CreateTextLayout(
+                        item.shortcut_hint,
+                        core::TextFormatRole::Caption,
+                        hint_rc.Width(),
+                        hint_rc.Height(),
+                        false)) {
+                    hint_layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    hint_layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    if (auto* sec_br = ctx.brushes->GetBrush(core::ThemeBrushRole::TextSecondary)) {
+                        ctx.dc->DrawTextLayout(
+                            D2D1::Point2F(hint_rc.left, hint_rc.top),
+                            hint_layout.Get(),
+                            sec_br);
+                    }
+                }
+            }
+        }
+    }
+
+    void OnMouseMove(ui::MouseEvent& event) override {
+        if (!owner_) {
+            return;
+        }
+        std::optional<size_t> hit;
+        for (size_t i = 0; i < owner_->items_.size(); ++i) {
+            if (!owner_->items_[i].is_separator &&
+                owner_->items_[i].item_rect_dip.Contains(event.local_pos_dip)) {
+                hit = i;
+                break;
+            }
+        }
+        if (hit != owner_->hovered_index_) {
+            owner_->hovered_index_ = hit;
+            if (hit.has_value() && *hit < owner_->items_.size()) {
+                if (!owner_->items_[*hit].submenu_items.empty()) {
+                    owner_->OpenSubmenuForIndex(*hit);
+                } else {
+                    owner_->CloseSubmenu();
+                }
+            } else if (owner_->open_submenu_parent_index_.has_value()) {
+                POINT cur_pt{};
+                if (::GetCursorPos(&cur_pt) != FALSE) {
+                    if (!owner_->IsScreenPointInOpenSubmenuKeepAliveRegion(PointI{cur_pt.x, cur_pt.y})) {
+                        owner_->CloseSubmenu();
+                    } else {
+                        owner_->hovered_index_ = owner_->open_submenu_parent_index_;
+                    }
+                } else {
+                    owner_->CloseSubmenu();
+                }
+            }
+            Invalidate();
+        } else if (!hit.has_value() && owner_->open_submenu_parent_index_.has_value()) {
+            POINT cur_pt{};
+            if (::GetCursorPos(&cur_pt) != FALSE &&
+                !owner_->IsScreenPointInOpenSubmenuKeepAliveRegion(PointI{cur_pt.x, cur_pt.y})) {
+                owner_->CloseSubmenu();
+                Invalidate();
+            }
+        }
+        event.handled = true;
+    }
+
+    void OnMouseLeave(ui::MouseEvent& event) override {
+        if (!owner_) {
+            return;
+        }
+        owner_->pressed_index_.reset();
+        POINT cur_pt{};
+        const bool has_cursor = (::GetCursorPos(&cur_pt) != FALSE);
+        const PointI screen_pt = has_cursor ? PointI{cur_pt.x, cur_pt.y} : PointI{-32000, -32000};
+
+        if (owner_->open_submenu_parent_index_.has_value()) {
+            if (has_cursor && owner_->IsScreenPointInOpenSubmenuKeepAliveRegion(screen_pt)) {
+                owner_->hovered_index_ = owner_->open_submenu_parent_index_;
+                Invalidate();
+            } else {
+                owner_->hovered_index_.reset();
+                owner_->CloseSubmenu();
+                Invalidate();
+            }
+        } else if (owner_->hovered_index_.has_value()) {
+            owner_->hovered_index_.reset();
+            Invalidate();
+        }
+        event.handled = true;
+    }
+
+    void OnMouseDown(ui::MouseEvent& event) override {
+        if (!owner_) {
+            return;
+        }
+        if (event.button == ui::MouseButton::Left || event.button == ui::MouseButton::Right) {
+            owner_->pressed_index_ = owner_->hovered_index_;
+            Invalidate();
+        }
+        event.handled = true;
+    }
+
+    void OnMouseUp(ui::MouseEvent& event) override {
+        if (!owner_) {
+            return;
+        }
+        const auto down_idx = owner_->pressed_index_;
+        owner_->pressed_index_.reset();
+        Invalidate();
+
+        if ((event.button == ui::MouseButton::Left || event.button == ui::MouseButton::Right) &&
+            owner_->hovered_index_.has_value() &&
+            owner_->hovered_index_ == down_idx) {
+            const size_t idx = *owner_->hovered_index_;
+            if (idx < owner_->items_.size() && !owner_->items_[idx].is_separator) {
+                if (!owner_->items_[idx].submenu_items.empty()) {
+                    owner_->OpenSubmenuForIndex(idx);
+                } else {
+                    auto action = owner_->items_[idx].on_invoke;
+                    owner_->DismissMenu();
+                    if (action) {
+                        action();
+                    }
+                }
+            }
+        }
+        event.handled = true;
+    }
+
+private:
+    TaskbarContextMenus* owner_ = nullptr;
+};
+
+// ============================================================================
+// TaskbarContextMenus::SubmenuPopupWindow (Secondary Cascading Submenu)
+// ============================================================================
+
+class TaskbarContextMenus::SubmenuPopupWindow : public os::Win32Window {
+public:
+    explicit SubmenuPopupWindow(TaskbarContextMenus* owner) : owner_(owner) {}
+    ~SubmenuPopupWindow() noexcept override {
+        Shutdown();
+    }
+
+    bool Initialize(const ShellHostContext& ctx) {
+        ctx_ = ctx;
+
+        os::WindowCreateParams params{};
+        params.class_name = kTaskbarSubmenuWindowClass;
+        params.window_name = L"LiteShell Taskbar Submenu";
+        params.style = WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+        params.ex_style =
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        params.bounds = RectI{0, 0, 184, 140};
+
+        if (!Create(params)) {
+            return false;
+        }
+        if (!surface_.Initialize(ctx_.renderEngine, GetHwnd(), 184, 140, GetDpi())) {
+            Destroy();
+            return false;
+        }
+
+        widget_host_.BindWindowAndSurface(
+            GetHwnd(),
+            &surface_,
+            ctx_.renderEngine,
+            ctx_.brushFontCache,
+            ctx_.texturePool);
+        widget_host_.SetDpi(GetDpi());
+        widget_host_.SetInvalidateCallback([this](const RectF&) {
+            if (is_open_) {
+                PaintFrame();
+            }
+        });
+
+        widget_ = std::make_shared<SubmenuListWidget>(this);
+        widget_host_.SetRootWidget(widget_);
+        ApplyMaterial();
+        return true;
+    }
+
+    void Shutdown() noexcept {
+        Close();
+        widget_host_.SetRootWidget(nullptr);
+        widget_.reset();
+        items_.clear();
+        surface_.Shutdown();
+        Destroy();
+        owner_ = nullptr;
+        ctx_ = {};
+    }
+
+    void ApplyMaterial() {
+        if (!IsValid()) {
+            return;
+        }
+        if (ctx_.themeManager) {
+            backdrop_active_ = ctx_.themeManager->ApplyWindowMaterial(
+                GetHwnd(), core::ShellSurfaceKind::Flyout, true);
+        } else {
+            backdrop_active_ = ApplyBackdropMaterial(os::WindowBackdropMode::Blur);
+            SetCornerPreference(os::WindowCornerMode::Round);
+        }
+        if (is_open_) {
+            widget_host_.InvalidateAll();
+            PaintFrame();
+        }
+    }
+
+    void OnDeviceLostRecovered() {
+        if (surface_.RecreateSurfaceResources() && is_open_) {
+            widget_host_.InvalidateAll();
+            PaintFrame();
+        }
+    }
+
+    void ShowSubmenu(
+        std::vector<MenuItemEntry> items,
+        const RectI& parent_menu_bounds,
+        const RectI& parent_item_screen_rect,
+        HMONITOR monitor) {
+        if (!IsValid() || items.empty()) {
+            return;
+        }
+
+        items_ = std::move(items);
+        hovered_idx_.reset();
+        pressed_idx_.reset();
+
+        const HMONITOR mon =
+            monitor ? monitor
+                    : ::MonitorFromPoint(
+                          POINT{parent_menu_bounds.left, parent_menu_bounds.top},
+                          MONITOR_DEFAULTTOPRIMARY);
+        const uint32_t dpi = os::Win32Window::GetDpiForMonitorSafe(mon);
+        widget_host_.SetDpi(dpi);
+
+        float sub_width_dip = kMenuWidthSubmenuDip;
+        for (const auto& item : items_) {
+            if (item.is_separator) {
+                continue;
+            }
+            const float label_w = EstimateMenuLabelWidthDip(item.label);
+            const float row_needed = kOuterPaddingDip * 2.0f + 34.0f + label_w + 16.0f;
+            sub_width_dip = (std::max)(sub_width_dip, row_needed);
+        }
+        sub_width_dip = std::clamp(sub_width_dip, kMenuWidthSubmenuDip, 260.0f);
+
+        float y_dip = kOuterPaddingDip;
+        for (auto& item : items_) {
+            const float h_dip = item.is_separator ? kSeparatorHeightDip : kItemHeightDip;
+            item.item_rect_dip = RectF::FromXYWH(
+                kOuterPaddingDip,
+                y_dip,
+                sub_width_dip - kOuterPaddingDip * 2.0f,
+                h_dip);
+            y_dip += h_dip;
+        }
+        const float total_h_dip = y_dip + kOuterPaddingDip;
+
+        const int32_t w_px = (std::max)(112, DipToPhysical(sub_width_dip, dpi));
+        const int32_t h_px = (std::max)(44, DipToPhysical(total_h_dip, dpi));
+        const int32_t gap_px = DipToPhysical(4.0f, dpi);
+
+        int32_t x_px = parent_menu_bounds.right + gap_px;
+        int32_t y_px = parent_item_screen_rect.bottom - h_px;
+
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (::GetMonitorInfoW(mon, &mi)) {
+            const int32_t margin_px = DipToPhysical(6.0f, dpi);
+            if (x_px + w_px > mi.rcMonitor.right - margin_px) {
+                x_px = parent_menu_bounds.left - w_px - gap_px;
+            }
+            x_px = ClampMenuIntSafe(
+                x_px,
+                static_cast<int32_t>(mi.rcMonitor.left) + margin_px,
+                static_cast<int32_t>(mi.rcMonitor.right) - w_px - margin_px);
+            y_px = ClampMenuIntSafe(
+                y_px,
+                static_cast<int32_t>(mi.rcMonitor.top) + margin_px,
+                static_cast<int32_t>(mi.rcWork.bottom) - h_px - margin_px);
+        }
+
+        static constexpr uint64_t kSubmenuAnimTag = 0x5B4D0001ULL;
+        widget_host_.GetAnimations().CancelByOwnerTag(kSubmenuAnimTag, false);
+
+        const RectI target_bounds = RectI::FromXYWH(x_px, y_px, w_px, h_px);
+        target_bounds_px_ = target_bounds;
+
+        SetBounds(target_bounds, SWP_NOACTIVATE);
+        surface_.Resize(w_px, h_px, dpi);
+        const SizeF size_dip = surface_.GetSizeDip();
+        if (widget_) {
+            widget_->SetBounds(RectF{0.0f, 0.0f, size_dip.width, size_dip.height});
+            widget_->SetOpacity(1.0f);
+        }
+        widget_host_.UpdateLayout(size_dip);
+        widget_host_.InvalidateAll();
+
+        is_open_ = true;
+        PaintFrame();
+        Show(SW_SHOWNOACTIVATE);
+        SetZOrder(HWND_TOPMOST);
+    }
+
+    void Close() noexcept {
+        if (!is_open_ && !IsVisible()) {
+            return;
+        }
+        widget_host_.GetAnimations().CancelAll(false);
+        if (widget_) {
+            widget_->SetOpacity(1.0f);
+        }
+        is_open_ = false;
+        is_mouse_inside_ = false;
+        hovered_idx_.reset();
+        pressed_idx_.reset();
+        if (IsValid() && IsVisible()) {
+            Hide();
+        }
+        surface_.SuspendSurfaceResources();
+    }
+
+    [[nodiscard]] bool IsOpen() const noexcept { return is_open_ && IsVisible(); }
+    [[nodiscard]] RectI GetTargetOrWindowBounds() const noexcept {
+        return !target_bounds_px_.IsEmpty() ? target_bounds_px_ : GetWindowBounds();
+    }
+
+protected:
+    std::optional<LRESULT> HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) override {
+        if (msg == WM_MOUSEACTIVATE) {
+            return MA_NOACTIVATE;
+        }
+        if (msg == WM_MOUSEMOVE) {
+            if (!is_mouse_inside_) {
+                is_mouse_inside_ = true;
+                if (owner_) {
+                    owner_->is_submenu_hovered_ = true;
+                    owner_->NotifyCombinedHoverState();
+                }
+            }
+        } else if (msg == WM_MOUSELEAVE) {
+            if (is_mouse_inside_) {
+                is_mouse_inside_ = false;
+                if (owner_) {
+                    owner_->is_submenu_hovered_ = false;
+                    owner_->NotifyCombinedHoverState();
+                    POINT cur_pt{};
+                    if (::GetCursorPos(&cur_pt) != FALSE) {
+                        owner_->ReconcileSubmenuWithCursorScreenPoint(PointI{cur_pt.x, cur_pt.y});
+                    }
+                }
+            }
+        } else if (msg == WM_KEYDOWN && wparam == VK_ESCAPE) {
+            if (owner_) {
+                owner_->CloseSubmenu();
+            }
+            return 0;
+        }
+
+        if (auto ui_res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam);
+            ui_res.has_value()) {
+            if (is_open_ && surface_.HasDirtyRegion()) {
+                PaintFrame();
+            }
+            return ui_res;
+        }
+        return os::Win32Window::HandleMessage(msg, wparam, lparam);
+    }
+
+    void OnPaint() override {
+        PAINTSTRUCT ps{};
+        ::BeginPaint(GetHwnd(), &ps);
+        if (is_open_) {
+            PaintFrame();
+        }
+        ::EndPaint(GetHwnd(), &ps);
+    }
+
+private:
+    class SubmenuListWidget : public ui::Widget {
+    public:
+        explicit SubmenuListWidget(SubmenuPopupWindow* sub) : sub_(sub) {
+            SetId("taskbar.context_submenu_list");
+        }
+
+        void OnPaint(const ui::PaintContext& ctx) override {
+            if (!ctx.IsValid() || !sub_) {
+                return;
+            }
+            const RectF local = GetLocalBounds();
+            const float op = ctx.accumulated_opacity;
+            {
+                ColorRgba bg_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::BgElevated);
+                float radius = 8.0f;
+                if (sub_->ctx_.themeManager != nullptr) {
+                    const auto theme = sub_->ctx_.themeManager->GetResolvedTheme();
+                    radius = theme.corner_radius_dip;
+                    bg_col = core::ThemeManager::ResolveWindowSurfaceTint(
+                        theme, core::ShellSurfaceKind::Flyout, sub_->backdrop_active_, true);
+                }
+                bg_col.a *= op;
+                if (auto* bg_br = ctx.brushes->GetOrCreateSolidBrush(bg_col)) {
+                    const D2D1_ROUNDED_RECT bg_rr = D2D1::RoundedRect(
+                        D2D1::RectF(0.0f, 0.0f, local.Width(), local.Height()),
+                        radius,
+                        radius);
+                    ctx.dc->FillRoundedRectangle(bg_rr, bg_br);
+                }
+            }
+            ColorRgba border_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::BorderSubtle);
+            border_col.a *= op;
+            if (auto* border_br = ctx.brushes->GetOrCreateSolidBrush(border_col)) {
+                const D2D1_ROUNDED_RECT outer_rr = D2D1::RoundedRect(
+                    D2D1::RectF(0.5f, 0.5f, local.Width() - 0.5f, local.Height() - 0.5f),
+                    8.0f,
+                    8.0f);
+                ctx.dc->DrawRoundedRectangle(outer_rr, border_br, 1.0f);
+            }
+
+            for (size_t i = 0; i < sub_->items_.size(); ++i) {
+                const auto& item = sub_->items_[i];
+                const RectF& rc = item.item_rect_dip;
+                const bool hovered = (sub_->hovered_idx_.has_value() && *sub_->hovered_idx_ == i);
+                const bool pressed = (sub_->pressed_idx_.has_value() && *sub_->pressed_idx_ == i);
+
+                if (hovered || pressed) {
+                    if (auto* plate_br = ctx.brushes->GetBrush(
+                            pressed ? core::ThemeBrushRole::PressedOverlay
+                                    : core::ThemeBrushRole::HoverOverlay)) {
+                        const D2D1_ROUNDED_RECT item_rr = D2D1::RoundedRect(
+                            D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom),
+                            kItemCornerRadiusDip,
+                            kItemCornerRadiusDip);
+                        ctx.dc->FillRoundedRectangle(item_rr, plate_br);
+                    }
+                }
+
+                const RectF icon_col_rc{rc.left + 4.0f, rc.top, rc.left + 30.0f, rc.bottom};
+                if (item.has_icon) {
+                    ctx.brushes->DrawIconGlyph(
+                        ctx.dc,
+                        item.icon,
+                        icon_col_rc,
+                        core::ThemeBrushRole::TextPrimary,
+                        14.0f);
+                }
+
+                const float text_left = rc.left + 34.0f;
+                const float text_right = rc.right - 10.0f;
+                if (text_right > text_left) {
+                    if (auto layout = ctx.brushes->CreateTextLayout(
+                            item.label,
+                            core::TextFormatRole::Body,
+                            text_right - text_left,
+                            rc.Height(),
+                            true)) {
+                        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        if (auto* fg_br = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
+                            ctx.dc->DrawTextLayout(
+                                D2D1::Point2F(text_left, rc.top),
+                                layout.Get(),
+                                fg_br);
+                        }
+                    }
+                }
+            }
+        }
+
+        void OnMouseMove(ui::MouseEvent& event) override {
+            if (!sub_) return;
+            std::optional<size_t> hit;
+            for (size_t i = 0; i < sub_->items_.size(); ++i) {
+                if (!sub_->items_[i].is_separator &&
+                    sub_->items_[i].item_rect_dip.Contains(event.local_pos_dip)) {
+                    hit = i;
+                    break;
+                }
+            }
+            if (hit != sub_->hovered_idx_) {
+                sub_->hovered_idx_ = hit;
+                Invalidate();
+            }
+            event.handled = true;
+        }
+
+        void OnMouseLeave(ui::MouseEvent& event) override {
+            if (!sub_) return;
+            if (sub_->hovered_idx_.has_value() || sub_->pressed_idx_.has_value()) {
+                sub_->hovered_idx_.reset();
+                sub_->pressed_idx_.reset();
+                Invalidate();
+            }
+            event.handled = true;
+        }
+
+        void OnMouseDown(ui::MouseEvent& event) override {
+            if (!sub_) return;
+            if (event.button == ui::MouseButton::Left || event.button == ui::MouseButton::Right) {
+                sub_->pressed_idx_ = sub_->hovered_idx_;
+                Invalidate();
+            }
+            event.handled = true;
+        }
+
+        void OnMouseUp(ui::MouseEvent& event) override {
+            if (!sub_ || !sub_->owner_) return;
+            const auto down_idx = sub_->pressed_idx_;
+            sub_->pressed_idx_.reset();
+            Invalidate();
+
+            if ((event.button == ui::MouseButton::Left || event.button == ui::MouseButton::Right) &&
+                sub_->hovered_idx_.has_value() && sub_->hovered_idx_ == down_idx) {
+                const size_t idx = *sub_->hovered_idx_;
+                if (idx < sub_->items_.size() && !sub_->items_[idx].is_separator) {
+                    auto action = sub_->items_[idx].on_invoke;
+                    sub_->owner_->DismissMenu();
+                    if (action) {
+                        action();
+                    }
+                }
+            }
+            event.handled = true;
+        }
+
+    private:
+        SubmenuPopupWindow* sub_ = nullptr;
+    };
+
+    void PaintFrame() {
+        if (!IsValid() || !is_open_) {
+            return;
+        }
+        (void)widget_host_.RenderToSurface(ColorRgba{0.0f, 0.0f, 0.0f, 0.0f}, false);
+    }
+
+    TaskbarContextMenus* owner_ = nullptr;
+    ShellHostContext ctx_{};
+    bool is_open_ = false;
+    bool backdrop_active_ = false;
+    bool is_mouse_inside_ = false;
+    RectI target_bounds_px_{};
+    std::vector<MenuItemEntry> items_;
+    std::optional<size_t> hovered_idx_;
+    std::optional<size_t> pressed_idx_;
+    core::SwapChainSurface surface_;
+    ui::WidgetHost widget_host_;
+    std::shared_ptr<SubmenuListWidget> widget_;
+};
+
+// ============================================================================
+// TaskbarContextMenus Implementation
+// ============================================================================
+
+TaskbarContextMenus::TaskbarContextMenus() = default;
+
+TaskbarContextMenus::~TaskbarContextMenus() noexcept {
+    Shutdown();
+}
+
+bool TaskbarContextMenus::Initialize(
+    const ShellHostContext& ctx,
+    WindowTracker* window_tracker) {
+    ctx_ = ctx;
+    window_tracker_ = window_tracker;
+
+    // Defer HWND, SwapChainSurface, MenuListWidget, and SubmenuPopupWindow creation
+    // until a context menu or Win+X menu is first opened!
+    if (ctx_.eventBus) {
+        dismiss_all_sub_ = ctx_.eventBus->SubscribeScoped<events::RequestDismissAllFlyoutsEvent>(
+            [this](const events::RequestDismissAllFlyoutsEvent& ev) {
+                if (is_open_ && ev.except != events::FlyoutKind::WinXMenu) {
+                    DismissMenu();
+                }
+            });
+
+        toggle_flyout_sub_ = ctx_.eventBus->SubscribeScoped<events::RequestToggleFlyoutEvent>(
+            [this](const events::RequestToggleFlyoutEvent& ev) {
+                if (ev.target != events::FlyoutKind::WinXMenu) {
+                    if (is_open_) {
+                        DismissMenu();
+                    }
+                    return;
+                }
+
+                if (ev.mode == events::FlyoutToggleMode::CloseOnly) {
+                    DismissMenu();
+                    return;
+                }
+
+                RectI btn_rc = os::Win32Window::FromWin32Rect(ev.anchorButtonRect);
+                HMONITOR mon = ev.anchorMonitor;
+                if (btn_rc.IsEmpty() && start_anchor_provider_cb_) {
+                    btn_rc = start_anchor_provider_cb_(&mon);
+                }
+                const PointI pt{btn_rc.left, btn_rc.top};
+                ShowStartWinXMenu(
+                    btn_rc,
+                    pt,
+                    mon,
+                    ev.mode == events::FlyoutToggleMode::Toggle);
+            });
+    }
+
+    return true;
+}
+
+bool TaskbarContextMenus::EnsureWindowAndSurface() {
+    if (IsValid() && surface_.IsValid()) {
+        return true;
+    }
+
+    if (!IsValid()) {
+        os::WindowCreateParams params{};
+        params.class_name = kTaskbarContextMenuWindowClass;
+        params.window_name = L"LiteShell Taskbar Context Menu";
+        params.style = WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+        params.ex_style =
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        params.bounds = RectI{0, 0, 240, 200};
+
+        if (!Create(params)) {
+            return false;
+        }
+    }
+
+    if (!surface_.IsValid()) {
+        if (!surface_.Initialize(ctx_.renderEngine, GetHwnd(), 240, 200, GetDpi())) {
+            Destroy();
+            return false;
+        }
+
+        widget_host_.BindWindowAndSurface(
+            GetHwnd(),
+            &surface_,
+            ctx_.renderEngine,
+            ctx_.brushFontCache,
+            ctx_.texturePool);
+        widget_host_.SetDpi(GetDpi());
+        widget_host_.SetInvalidateCallback([this](const RectF&) {
+            if (is_open_ && surface_.IsValid()) {
+                PaintMenuFrame();
+            }
+        });
+
+        if (!list_widget_) {
+            list_widget_ = std::make_shared<MenuListWidget>(this);
+        }
+        widget_host_.SetRootWidget(list_widget_);
+        ApplyThemeAndMaterial();
+    }
+
+    return true;
+}
+
+bool TaskbarContextMenus::EnsureSubmenuWindow() {
+    if (submenu_window_ && submenu_window_->IsValid()) {
+        return true;
+    }
+    submenu_window_ = std::make_unique<SubmenuPopupWindow>(this);
+    if (!submenu_window_->Initialize(ctx_)) {
+        submenu_window_.reset();
+        return false;
+    }
+    submenu_window_->ApplyMaterial();
+    return true;
+}
+
+void TaskbarContextMenus::Shutdown() noexcept {
+    vis_mode_changed_cb_ = nullptr;
+    visibility_changed_cb_ = nullptr;
+    hover_changed_cb_ = nullptr;
+    start_anchor_provider_cb_ = nullptr;
+
+    DismissMenu();
+    dismiss_all_sub_.Reset();
+    toggle_flyout_sub_.Reset();
+
+    if (submenu_window_) {
+        submenu_window_->Shutdown();
+        submenu_window_.reset();
+    }
+
+    widget_host_.SetRootWidget(nullptr);
+    list_widget_.reset();
+    items_.clear();
+    surface_.Shutdown();
+    Destroy();
+    window_tracker_ = nullptr;
+    ctx_ = {};
+}
+
+// ============================================================================
+// 1. Start Button Right-Click / Win+X Super Menu
+// ============================================================================
+
+void TaskbarContextMenus::ShowStartWinXMenu(
+    const RectI& start_button_screen_rect,
+    PointI screen_pt,
+    HMONITOR monitor,
+    bool toggle_if_open) {
+    if (toggle_if_open && is_open_ && active_kind_ == ActiveMenuKind::WinXMenu) {
+        DismissMenu();
+        return;
+    }
+
+    items_.clear();
+
+    auto add_item = [&](std::wstring label,
+                        core::FluentIconGlyph icon,
+                        std::function<void()> action) {
+        MenuItemEntry entry{};
+        entry.label = std::move(label);
+        entry.icon = icon;
+        entry.has_icon = true;
+        entry.shortcut_hint.clear();
+        entry.on_invoke = std::move(action);
+        items_.push_back(std::move(entry));
+    };
+
+    auto add_separator = [&]() {
+        MenuItemEntry sep{};
+        sep.is_separator = true;
+        items_.push_back(std::move(sep));
+    };
+
+    // Group 1: System Management & Terminal (系统管理与终端)
+    add_item(
+        SelectZhEn(L"程序和功能", L"Programs and Features"),
+        core::FluentIconGlyph::ViewGrid,
+        []() {
+            os::LaunchRequest req{};
+            req.target = L"appwiz.cpl";
+            req.kind = os::LaunchTargetKind::Win32App;
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+        });
+
+    add_item(
+        SelectZhEn(L"电源选项", L"Power Options"),
+        core::FluentIconGlyph::PowerButton,
+        []() {
+            os::LaunchRequest req{};
+            req.target = L"powercfg.cpl";
+            req.kind = os::LaunchTargetKind::Win32App;
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+        });
+
+    add_item(
+        SelectZhEn(L"事件查看器", L"Event Viewer"),
+        core::FluentIconGlyph::Document,
+        []() {
+            os::LaunchRequest req{};
+            req.target = L"eventvwr.msc";
+            req.kind = os::LaunchTargetKind::Win32App;
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+        });
+
+    add_item(
+        SelectZhEn(L"系统属性", L"System Properties"),
+        core::FluentIconGlyph::Info,
+        []() {
+            os::LaunchRequest req{};
+            req.target = L"sysdm.cpl";
+            req.kind = os::LaunchTargetKind::Win32App;
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+        });
+
+    add_item(
+        SelectZhEn(L"设备管理器", L"Device Manager"),
+        core::FluentIconGlyph::Devices,
+        []() {
+            os::LaunchRequest req{};
+            req.target = L"devmgmt.msc";
+            req.kind = os::LaunchTargetKind::Win32App;
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+        });
+
+    add_item(
+        SelectZhEn(L"网络连接", L"Network Connections"),
+        core::FluentIconGlyph::NetworkEthernet,
+        []() {
+            os::LaunchRequest req{};
+            req.target = L"ncpa.cpl";
+            req.kind = os::LaunchTargetKind::Win32App;
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+        });
+
+    add_item(
+        SelectZhEn(L"磁盘管理", L"Disk Management"),
+        core::FluentIconGlyph::HardDrive,
+        []() {
+            os::LaunchRequest req{};
+            req.target = L"diskmgmt.msc";
+            req.kind = os::LaunchTargetKind::Win32App;
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+        });
+
+    add_item(
+        SelectZhEn(L"计算机管理", L"Computer Management"),
+        core::FluentIconGlyph::ThisPC,
+        []() {
+            os::LaunchRequest req{};
+            req.target = L"compmgmt.msc";
+            req.kind = os::LaunchTargetKind::Win32App;
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+        });
+
+    add_item(
+        SelectZhEn(L"终端", L"Terminal"),
+        core::FluentIconGlyph::Terminal,
+        [this]() { LaunchPreferredTerminal(false); });
+
+    add_item(
+        SelectZhEn(L"终端 (管理员)", L"Terminal (Admin)"),
+        core::FluentIconGlyph::ShieldAdmin,
+        [this]() { LaunchPreferredTerminal(true); });
+
+    add_separator();
+
+    // Group 2: System Tools & Quick Entry (高频工具)
+    add_item(
+        std::wstring(Tr(StringId::TaskbarManager)),
+        core::FluentIconGlyph::TaskView,
+        []() {
+            os::LaunchRequest req{};
+            req.target = L"Taskmgr.exe";
+            req.kind = os::LaunchTargetKind::Win32App;
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+        });
+
+    add_item(
+        SelectZhEn(L"控制面板", L"Control Panel"),
+        core::FluentIconGlyph::Settings,
+        []() {
+            os::LaunchRequest req{};
+            req.target = L"control.exe";
+            req.kind = os::LaunchTargetKind::Win32App;
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+        });
+
+    add_item(
+        SelectZhEn(L"文件资源管理器", L"File Explorer"),
+        core::FluentIconGlyph::FolderOpen,
+        [this]() {
+            if (ctx_.eventBus) {
+                events::RequestNavigateAndSelectEvent nav_ev{};
+                nav_ev.folderOrVirtualPath.clear(); // Routes to FileManager default_start_page
+                nav_ev.forceNewWindow = false;
+                nav_ev.openInNewTab = false;
+                ctx_.eventBus->Publish(nav_ev);
+            }
+        });
+
+    add_item(
+        SelectZhEn(L"搜索", L"Search"),
+        core::FluentIconGlyph::Search,
+        [this, monitor]() {
+            if (ctx_.eventBus) {
+                events::RequestToggleFlyoutEvent ev{};
+                ev.target = events::FlyoutKind::Launcher;
+                ev.mode = events::FlyoutToggleMode::OpenOnly;
+                ev.anchorMonitor = monitor;
+                ctx_.eventBus->Publish(ev);
+            }
+        });
+
+    add_item(
+        SelectZhEn(L"运行", L"Run"),
+        core::FluentIconGlyph::MediaPlay,
+        [this, monitor]() {
+            if (ctx_.eventBus) {
+                events::RequestToggleFlyoutEvent ev{};
+                ev.target = events::FlyoutKind::RunDialog;
+                ev.mode = events::FlyoutToggleMode::OpenOnly;
+                ev.anchorMonitor = monitor;
+                ctx_.eventBus->Publish(ev);
+            }
+        });
+
+    add_separator();
+
+    // Group 3: Session & Desktop — cascading secondary submenu "关机或注销 ▸" + "桌面"
+    {
+        MenuItemEntry power_group{};
+        power_group.label = SelectZhEn(L"关机或注销", L"Shut down or sign out");
+        power_group.icon = core::FluentIconGlyph::PowerButton;
+        power_group.has_icon = true;
+
+        auto make_sub = [](std::wstring lbl, core::FluentIconGlyph ic, std::function<void()> fn) {
+            MenuItemEntry sub{};
+            sub.label = std::move(lbl);
+            sub.icon = ic;
+            sub.has_icon = true;
+            sub.on_invoke = std::move(fn);
+            return sub;
+        };
+
+        power_group.submenu_items.push_back(make_sub(
+            std::wstring(Tr(StringId::StartMenuSignOut)),
+            core::FluentIconGlyph::SignOut,
+            []() { (void)os::PowerAndSession::SignOutSession(); }));
+
+        power_group.submenu_items.push_back(make_sub(
+            std::wstring(Tr(StringId::StartMenuSleep)),
+            core::FluentIconGlyph::Sleep,
+            []() { (void)os::PowerAndSession::EnterSleep(); }));
+
+        power_group.submenu_items.push_back(make_sub(
+            std::wstring(Tr(StringId::StartMenuShutdown)),
+            core::FluentIconGlyph::PowerButton,
+            []() {
+                (void)os::PowerAndSession::ShutdownSystem(
+                    os::PowerAndSession::IsShiftKeyPressed());
+            }));
+
+        power_group.submenu_items.push_back(make_sub(
+            std::wstring(Tr(StringId::StartMenuRestart)),
+            core::FluentIconGlyph::Restart,
+            []() {
+                (void)os::PowerAndSession::RestartSystem(
+                    os::PowerAndSession::IsShiftKeyPressed());
+            }));
+
+        items_.push_back(std::move(power_group));
+    }
+
+    add_item(
+        SelectZhEn(L"桌面", L"Desktop"),
+        core::FluentIconGlyph::DesktopMonitor,
+        [this]() {
+            if (ctx_.eventBus) {
+                events::RequestShowDesktopToggleEvent ev{};
+                ev.mode = events::WindowBatchArrangeMode::ToggleShowDesktop;
+                ctx_.eventBus->Publish(ev);
+            }
+        });
+
+    OpenMenuInternal(
+        ActiveMenuKind::WinXMenu,
+        kMenuWidthWinXDip,
+        screen_pt,
+        start_button_screen_rect,
+        monitor);
+}
+
+// ============================================================================
+// 2. Application Icon Right-Click Menu
+// ============================================================================
+
+void TaskbarContextMenus::ShowAppGroupMenu(
+    const TaskbarAppGroup& group,
+    const RectI& button_screen_rect,
+    PointI screen_pt,
+    HMONITOR monitor) {
+    items_.clear();
+
+    const std::wstring target_or_aumid = ResolveGroupTargetOrAumid(group);
+    const bool pinned_to_start =
+        ctx_.pinnedMgr &&
+        ((!target_or_aumid.empty() &&
+          ctx_.pinnedMgr->IsPinned(events::PinTargetArea::StartMenu, target_or_aumid)) ||
+         (!group.aumid.empty() &&
+          ctx_.pinnedMgr->IsPinned(events::PinTargetArea::StartMenu, group.aumid)));
+    const bool pinned_to_taskbar =
+        group.is_pinned ||
+        (ctx_.pinnedMgr &&
+         ((!target_or_aumid.empty() &&
+           ctx_.pinnedMgr->IsPinned(events::PinTargetArea::Taskbar, target_or_aumid)) ||
+          (!group.aumid.empty() &&
+           ctx_.pinnedMgr->IsPinned(events::PinTargetArea::Taskbar, group.aumid))));
+
+    const bool is_inproc_file_manager = (group.aumid == kFileManagerAumid);
+    const bool is_control_panel_group = IsControlPanelGroupMenu(group);
+    const std::wstring raw_file_target =
+        !group.exe_or_target_path.empty()
+            ? group.exe_or_target_path
+            : (group.is_pinned ? group.pinned_item.target : std::wstring{});
+    const bool is_shell_virtual_uri =
+        is_control_panel_group ||
+        raw_file_target.starts_with(L"shell:") ||
+        raw_file_target.starts_with(L"::{") ||
+        raw_file_target.starts_with(L"ms-");
+    const bool has_file_location =
+        !is_inproc_file_manager && !group.is_uwp && !raw_file_target.empty() &&
+        !is_shell_virtual_uri;
+
+    auto add_item = [&](std::wstring label,
+                        core::FluentIconGlyph icon,
+                        std::function<void()> action,
+                        bool is_danger = false) {
+        MenuItemEntry entry{};
+        entry.label = std::move(label);
+        entry.icon = icon;
+        entry.has_icon = true;
+        entry.is_danger = is_danger;
+        entry.on_invoke = std::move(action);
+        items_.push_back(std::move(entry));
+    };
+
+    auto add_separator = [&]() {
+        MenuItemEntry sep{};
+        sep.is_separator = true;
+        items_.push_back(std::move(sep));
+    };
+
+    if (!group.IsRunning()) {
+        // --------------------------------------------------------------------
+        // Case A: No running instances (Pinned, unlaunched app)
+        // --------------------------------------------------------------------
+        add_item(
+            SelectZhEn(L"打开", L"Open"),
+            core::FluentIconGlyph::ArrowRight,
+            [this, group]() { LaunchGroupInstance(group, false); });
+
+        if (!group.is_uwp && !is_inproc_file_manager) {
+            add_item(
+                SelectZhEn(L"以管理员身份运行", L"Run as administrator"),
+                core::FluentIconGlyph::ShieldAdmin,
+                [this, group]() { LaunchGroupInstance(group, true); });
+        }
+
+        if (has_file_location) {
+            add_item(
+                SelectZhEn(L"打开文件所在的位置", L"Open file location"),
+                core::FluentIconGlyph::FolderOpen,
+                [this, group]() { OpenGroupFileLocation(group); });
+        }
+
+        add_separator();
+
+        add_item(
+            pinned_to_start ? SelectZhEn(L"从开始菜单取消固定", L"Unpin from Start")
+                            : SelectZhEn(L"固定到开始菜单", L"Pin to Start"),
+            pinned_to_start ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin,
+            [this, group]() { TogglePinGroupToStartMenu(group); });
+
+        add_item(
+            SelectZhEn(L"从任务栏取消固定", L"Unpin from taskbar"),
+            core::FluentIconGlyph::Unpin,
+            [this, group]() { TogglePinGroupToTaskbar(group); });
+    } else {
+        // --------------------------------------------------------------------
+        // Case B: Has running instance(s) (Single or multi-instance active app)
+        // --------------------------------------------------------------------
+        add_item(
+            SelectZhEn(L"打开新窗口", L"Open new window"),
+            core::FluentIconGlyph::Add,
+            [this, group]() { LaunchGroupInstance(group, false); });
+
+        if (!group.is_uwp && !is_inproc_file_manager) {
+            add_item(
+                SelectZhEn(L"以管理员身份运行", L"Run as administrator"),
+                core::FluentIconGlyph::ShieldAdmin,
+                [this, group]() { LaunchGroupInstance(group, true); });
+        }
+
+        if (has_file_location) {
+            add_item(
+                SelectZhEn(L"打开文件所在的位置", L"Open file location"),
+                core::FluentIconGlyph::FolderOpen,
+                [this, group]() { OpenGroupFileLocation(group); });
+        }
+
+        add_separator();
+
+        add_item(
+            pinned_to_start ? SelectZhEn(L"从开始菜单取消固定", L"Unpin from Start")
+                            : SelectZhEn(L"固定到开始菜单", L"Pin to Start"),
+            pinned_to_start ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin,
+            [this, group]() { TogglePinGroupToStartMenu(group); });
+
+        add_item(
+            pinned_to_taskbar ? SelectZhEn(L"从任务栏取消固定", L"Unpin from taskbar")
+                              : SelectZhEn(L"固定到任务栏", L"Pin to taskbar"),
+            pinned_to_taskbar ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin,
+            [this, group]() { TogglePinGroupToTaskbar(group); });
+
+        add_separator();
+
+        const bool multi_instances = (group.GetInstanceCount() > 1);
+        add_item(
+            multi_instances ? SelectZhEn(L"关闭所有窗口", L"Close all windows")
+                            : SelectZhEn(L"关闭窗口", L"Close window"),
+            static_cast<core::FluentIconGlyph>(0xE711) /* Cancel (standard menu-sized X) */,
+            [group]() { CloseAllGroupWindowsGracefully(group); });
+
+        if (!is_inproc_file_manager) {
+            add_item(
+                SelectZhEn(L"结束任务", L"End task"),
+                static_cast<core::FluentIconGlyph>(0xE71A) /* Stop */,
+                [group]() { ForceTerminateGroupProcesses(group); },
+                false /* is_danger */);
+        }
+    }
+
+    OpenMenuInternal(
+        ActiveMenuKind::AppGroupMenu,
+        kMenuWidthAppDip,
+        screen_pt,
+        button_screen_rect,
+        monitor);
+}
+
+// ============================================================================
+// 3. Taskbar Blank Area Right-Click Menu
+// ============================================================================
+
+void TaskbarContextMenus::ShowBlankAreaMenu(
+    PointI screen_pt,
+    HMONITOR monitor,
+    [[maybe_unused]] events::TaskbarVisibilityMode current_mode) {
+    items_.clear();
+
+    // Item 1: Task Manager (任务管理器)
+    {
+        MenuItemEntry tm_entry{};
+        tm_entry.label = std::wstring(Tr(StringId::TaskbarManager));
+        tm_entry.icon = core::FluentIconGlyph::TaskView;
+        tm_entry.has_icon = true;
+        tm_entry.on_invoke = []() {
+            os::LaunchRequest req{};
+            req.target = L"Taskmgr.exe";
+            req.kind = os::LaunchTargetKind::Win32App;
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+        };
+        items_.push_back(std::move(tm_entry));
+    }
+
+    {
+        MenuItemEntry sep{};
+        sep.is_separator = true;
+        items_.push_back(std::move(sep));
+    }
+
+    // Item 2: LiteShell Settings (LiteShell 设置)
+    {
+        MenuItemEntry settings_entry{};
+        settings_entry.label = SelectZhEn(L"LiteShell 设置", L"LiteShell Settings");
+        settings_entry.icon = core::FluentIconGlyph::Settings;
+        settings_entry.has_icon = true;
+        settings_entry.on_invoke = [this, monitor]() {
+            if (ctx_.eventBus != nullptr) {
+                events::RequestToggleFlyoutEvent ev{};
+                ev.target = events::FlyoutKind::SettingsDialog;
+                ev.mode = events::FlyoutToggleMode::OpenOnly;
+                ev.anchorMonitor = monitor;
+                ctx_.eventBus->Publish(ev);
+            }
+        };
+        items_.push_back(std::move(settings_entry));
+    }
+
+    const RectI anchor_rect = RectI::FromXYWH(screen_pt.x, screen_pt.y, 1, 1);
+    OpenMenuInternal(
+        ActiveMenuKind::BlankAreaMenu,
+        kMenuWidthBlankDip,
+        screen_pt,
+        anchor_rect,
+        monitor);
+}
+
+// ============================================================================
+// 4. Status Area Right-Click Menu (Network / Volume / Battery / Clock)
+// ============================================================================
+
+void TaskbarContextMenus::ShowStatusAreaMenu(
+    StatusAreaMenuTarget target,
+    const RectI& anchor_screen_rect,
+    PointI screen_pt,
+    HMONITOR monitor) {
+    items_.clear();
+
+    auto launch_cpl = [](const wchar_t* cpl_target) {
+        os::LaunchRequest req{};
+        req.target = cpl_target;
+        req.kind = os::LaunchTargetKind::Win32App;
+        os::ProcessLauncher::LaunchAsync(std::move(req));
+    };
+
+    auto add_item = [&](std::wstring label, core::FluentIconGlyph icon, std::function<void()> action) {
+        MenuItemEntry entry{};
+        entry.label = std::move(label);
+        entry.icon = icon;
+        entry.has_icon = true;
+        entry.on_invoke = std::move(action);
+        items_.push_back(std::move(entry));
+    };
+
+    const RectI resolved_anchor =
+        !anchor_screen_rect.IsEmpty()
+            ? anchor_screen_rect
+            : RectI::FromXYWH(screen_pt.x, screen_pt.y, 1, 1);
+
+    switch (target) {
+        case StatusAreaMenuTarget::Network:
+            add_item(
+                SelectZhEn(L"网络和 Internet 设置", L"Network & Internet settings"),
+                core::FluentIconGlyph::NetworkEthernet,
+                [launch_cpl]() { launch_cpl(L"ncpa.cpl"); });
+            break;
+
+        case StatusAreaMenuTarget::Volume:
+            add_item(
+                SelectZhEn(L"声音设置", L"Sound settings"),
+                core::FluentIconGlyph::Volume2,
+                [launch_cpl]() { launch_cpl(L"mmsys.cpl"); });
+            add_item(
+                SelectZhEn(L"打开音量合成器", L"Open volume mixer"),
+                core::FluentIconGlyph::VolumeMixer,
+                [this, monitor, resolved_anchor]() {
+                    if (ctx_.eventBus != nullptr) {
+                        events::RequestToggleFlyoutEvent ev{};
+                        ev.target = events::FlyoutKind::QuickSettings;
+                        ev.mode = events::FlyoutToggleMode::OpenOnly;
+                        ev.anchorMonitor = monitor;
+                        ev.anchorButtonRect = os::Win32Window::ToWin32Rect(resolved_anchor);
+                        ev.fromKeyboard = false;
+                        ev.quickSettingsPage = events::QuickSettingsTargetPage::AudioOutput;
+                        ctx_.eventBus->Publish(ev);
+                    }
+                });
+            break;
+
+        case StatusAreaMenuTarget::Battery:
+            add_item(
+                SelectZhEn(L"电源选项", L"Power Options"),
+                core::FluentIconGlyph::PowerButton,
+                [launch_cpl]() { launch_cpl(L"powercfg.cpl"); });
+            break;
+
+        case StatusAreaMenuTarget::Clock:
+            add_item(
+                SelectZhEn(L"调整日期和时间", L"Adjust date and time"),
+                core::FluentIconGlyph::Clock,
+                [launch_cpl]() { launch_cpl(L"timedate.cpl"); });
+            break;
+    }
+
+    if (items_.empty()) {
+        return;
+    }
+
+    OpenMenuInternal(
+        ActiveMenuKind::StatusAreaMenu,
+        kMenuWidthBlankDip,
+        screen_pt,
+        resolved_anchor,
+        monitor);
+}
+
+// ============================================================================
+// Menu Placement, Rendering & Dismissal
+// ============================================================================
+
+void TaskbarContextMenus::OpenSubmenuForIndex(size_t parent_index) {
+    if (!is_open_ || parent_index >= items_.size() || items_[parent_index].submenu_items.empty()) {
+        CloseSubmenu();
+        return;
+    }
+    if (open_submenu_parent_index_.has_value() && *open_submenu_parent_index_ == parent_index &&
+        submenu_window_ && submenu_window_->IsOpen()) {
+        return;
+    }
+
+    open_submenu_parent_index_ = parent_index;
+    POINT cur_pt{};
+    if (::GetCursorPos(&cur_pt) != FALSE) {
+        last_observed_cursor_pt_ = PointI{cur_pt.x, cur_pt.y};
+    }
+    if (EnsureSubmenuWindow() && submenu_window_) {
+        const RectI parent_bounds =
+            !target_bounds_px_.IsEmpty() ? target_bounds_px_ : GetWindowBounds();
+        const RectI item_px = DipToPxRect(items_[parent_index].item_rect_dip)
+                                  .Offset(parent_bounds.left, parent_bounds.top);
+        submenu_window_->ShowSubmenu(
+            items_[parent_index].submenu_items,
+            parent_bounds,
+            item_px,
+            active_monitor_);
+    }
+    if (list_widget_) {
+        list_widget_->Invalidate();
+    }
+}
+
+void TaskbarContextMenus::CloseSubmenu() noexcept {
+    open_submenu_parent_index_.reset();
+    is_submenu_hovered_ = false;
+    if (submenu_window_) {
+        submenu_window_->Close();
+    }
+    if (list_widget_) {
+        list_widget_->Invalidate();
+    }
+}
+
+bool TaskbarContextMenus::IsScreenPointInOpenSubmenuKeepAliveRegion(PointI screen_pt) const noexcept {
+    if (!open_submenu_parent_index_.has_value() ||
+        *open_submenu_parent_index_ >= items_.size() ||
+        !submenu_window_ ||
+        !submenu_window_->IsOpen()) {
+        return false;
+    }
+    const RectI parent_bounds =
+        !target_bounds_px_.IsEmpty() ? target_bounds_px_ : GetWindowBounds();
+    const RectI item_px = DipToPxRect(items_[*open_submenu_parent_index_].item_rect_dip)
+                              .Offset(parent_bounds.left, parent_bounds.top);
+    const RectI sub_bounds = submenu_window_->GetTargetOrWindowBounds();
+    if (ui::PopupMenuWindow::IsScreenPointInSubmenuConnectedRegion(
+            parent_bounds, item_px, sub_bounds, screen_pt)) {
+        return true;
+    }
+    return submenu_window_->GetWindowBounds().Contains(screen_pt);
+}
+
+void TaskbarContextMenus::ReconcileSubmenuWithCursorScreenPoint(PointI screen_pt) {
+    if (!is_open_ || !open_submenu_parent_index_.has_value() ||
+        !submenu_window_ || !submenu_window_->IsOpen()) {
+        return;
+    }
+    if (!IsScreenPointInOpenSubmenuKeepAliveRegion(screen_pt)) {
+        CloseSubmenu();
+        const RectI bounds = !target_bounds_px_.IsEmpty() ? target_bounds_px_ : GetWindowBounds();
+        if (bounds.Contains(screen_pt)) {
+            const uint32_t dpi = GetDpi() > 0 ? GetDpi() : kDefaultSystemDpi;
+            const PointF local_dip{
+                PhysicalToDip(screen_pt.x - bounds.left, dpi),
+                PhysicalToDip(screen_pt.y - bounds.top, dpi),
+            };
+            std::optional<size_t> hit;
+            for (size_t i = 0; i < items_.size(); ++i) {
+                if (!items_[i].is_separator && items_[i].item_rect_dip.Contains(local_dip)) {
+                    hit = i;
+                    break;
+                }
+            }
+            hovered_index_ = hit;
+        } else {
+            hovered_index_.reset();
+        }
+        if (list_widget_) {
+            list_widget_->Invalidate();
+        }
+        PaintMenuFrame();
+    }
+}
+
+void TaskbarContextMenus::NotifyCombinedHoverState() {
+    if (hover_changed_cb_) {
+        hover_changed_cb_(is_mouse_inside_ || is_submenu_hovered_);
+    }
+}
+
+void TaskbarContextMenus::OpenMenuInternal(
+    ActiveMenuKind kind,
+    float menu_width_dip,
+    PointI anchor_pt,
+    const RectI& anchor_rect,
+    HMONITOR monitor) {
+    if (items_.empty() || !EnsureWindowAndSurface()) {
+        return;
+    }
+
+    CloseSubmenu();
+
+    if (ctx_.eventBus) {
+        events::RequestDismissAllFlyoutsEvent dismiss_ev{};
+        dismiss_ev.except = events::FlyoutKind::WinXMenu;
+        ctx_.eventBus->Publish(dismiss_ev);
+    }
+
+    active_kind_ = kind;
+    active_monitor_ = monitor;
+    active_anchor_rect_ = anchor_rect;
+    hovered_index_.reset();
+    pressed_index_.reset();
+
+    static constexpr uint64_t kContextMenuAnimTag = 0x7BC70001ULL;
+    widget_host_.GetAnimations().CancelByOwnerTag(kContextMenuAnimTag, false);
+
+    LayoutItemsAndPositionWindow(menu_width_dip, anchor_pt, anchor_rect, monitor);
+
+    SetBounds(target_bounds_px_, SWP_NOACTIVATE);
+    if (list_widget_) {
+        list_widget_->SetOpacity(1.0f);
+    }
+
+    is_open_ = true;
+    PaintMenuFrame();
+    Show(SW_SHOWNOACTIVATE);
+    SetZOrder(HWND_TOPMOST);
+
+    ::SetTimer(GetHwnd(), kTimerIdOutsideWatch, 50, nullptr);
+
+    if (visibility_changed_cb_) {
+        visibility_changed_cb_(true);
+    }
+
+    if (ctx_.eventBus) {
+        events::FlyoutVisibilityChangedEvent vis_ev{};
+        vis_ev.source = events::FlyoutKind::WinXMenu;
+        vis_ev.isVisible = true;
+        vis_ev.monitor = monitor;
+        vis_ev.timestampMs = ::GetTickCount64();
+        ctx_.eventBus->Publish(vis_ev);
+    }
+}
+
+void TaskbarContextMenus::DismissMenu() noexcept {
+    CloseSubmenu();
+    widget_host_.GetAnimations().CancelAll(false);
+    if (list_widget_) {
+        list_widget_->SetOpacity(1.0f);
+    }
+
+    if (!is_open_ && !IsVisible()) {
+        return;
+    }
+
+    const HMONITOR prev_monitor = active_monitor_;
+    is_open_ = false;
+    is_mouse_inside_ = false;
+    is_submenu_hovered_ = false;
+    active_kind_ = ActiveMenuKind::None;
+    hovered_index_.reset();
+    pressed_index_.reset();
+
+    if (IsValid()) {
+        ::KillTimer(GetHwnd(), kTimerIdOutsideWatch);
+        Hide();
+    }
+    surface_.SuspendSurfaceResources();
+
+    if (hover_changed_cb_) {
+        hover_changed_cb_(false);
+    }
+    if (visibility_changed_cb_) {
+        visibility_changed_cb_(false);
+    }
+
+    if (ctx_.eventBus) {
+        events::FlyoutVisibilityChangedEvent vis_ev{};
+        vis_ev.source = events::FlyoutKind::WinXMenu;
+        vis_ev.isVisible = false;
+        vis_ev.monitor = prev_monitor;
+        vis_ev.timestampMs = ::GetTickCount64();
+        ctx_.eventBus->Publish(vis_ev);
+    }
+}
+
+void TaskbarContextMenus::LayoutItemsAndPositionWindow(
+    float menu_width_dip,
+    PointI anchor_pt,
+    const RectI& anchor_rect,
+    HMONITOR monitor) {
+    const HMONITOR target_mon =
+        (monitor != nullptr)
+            ? monitor
+            : ::MonitorFromPoint(POINT{anchor_pt.x, anchor_pt.y}, MONITOR_DEFAULTTOPRIMARY);
+    const uint32_t dpi = os::Win32Window::GetDpiForMonitorSafe(target_mon);
+    widget_host_.SetDpi(dpi);
+
+    float effective_width_dip = menu_width_dip;
+    for (const auto& item : items_) {
+        if (item.is_separator) {
+            continue;
+        }
+        const float label_w = EstimateMenuLabelWidthDip(item.label);
+        const float right_reserve = !item.submenu_items.empty()
+                                        ? 28.0f
+                                        : (item.shortcut_hint.empty() ? 10.0f : 52.0f);
+        const float row_needed =
+            kOuterPaddingDip * 2.0f + 34.0f + label_w + right_reserve + 6.0f;
+        effective_width_dip = (std::max)(effective_width_dip, row_needed);
+    }
+    effective_width_dip = std::clamp(effective_width_dip, menu_width_dip, 300.0f);
+
+    float y_cursor_dip = kOuterPaddingDip;
+    for (auto& item : items_) {
+        const float h_dip = item.is_separator ? kSeparatorHeightDip : kItemHeightDip;
+        item.item_rect_dip = RectF::FromXYWH(
+            kOuterPaddingDip,
+            y_cursor_dip,
+            effective_width_dip - kOuterPaddingDip * 2.0f,
+            h_dip);
+        y_cursor_dip += h_dip;
+    }
+    const float total_h_dip = y_cursor_dip + kOuterPaddingDip;
+
+    const int32_t w_px = (std::max)(120, DipToPhysical(effective_width_dip, dpi));
+    const int32_t h_px = (std::max)(48, DipToPhysical(total_h_dip, dpi));
+    const int32_t gap_px = DipToPhysical(kFlyoutGapFromTaskbarDip, dpi);
+
+    int32_t x_px = anchor_pt.x;
+    int32_t y_px = anchor_pt.y - h_px - gap_px;
+
+    if (!anchor_rect.IsEmpty() && anchor_rect.Height() > 4) {
+        // Center horizontally over the anchor button (both AppGroupMenu and Start/Win+X Menu)
+        x_px = anchor_rect.Center().x - w_px / 2;
+        y_px = anchor_rect.top - h_px - gap_px;
+    }
+
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (::GetMonitorInfoW(target_mon, &mi)) {
+        const int32_t margin_px = DipToPhysical(6.0f, dpi);
+        const RECT work_or_mon =
+            (mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top)
+                ? mi.rcWork
+                : mi.rcMonitor;
+        x_px = ClampMenuIntSafe(
+            x_px,
+            static_cast<int32_t>(work_or_mon.left) + margin_px,
+            static_cast<int32_t>(work_or_mon.right) - w_px - margin_px);
+        y_px = ClampMenuIntSafe(
+            y_px,
+            static_cast<int32_t>(work_or_mon.top) + margin_px,
+            static_cast<int32_t>(mi.rcMonitor.bottom) - h_px - margin_px);
+    }
+
+    const RectI bounds = RectI::FromXYWH(x_px, y_px, w_px, h_px);
+    target_bounds_px_ = bounds;
+    SetBounds(bounds, SWP_NOACTIVATE);
+
+    surface_.Resize(w_px, h_px, dpi);
+    const SizeF size_dip = surface_.GetSizeDip();
+    if (list_widget_) {
+        list_widget_->SetBounds(RectF{0.0f, 0.0f, size_dip.width, size_dip.height});
+    }
+    widget_host_.UpdateLayout(size_dip);
+    widget_host_.InvalidateAll();
+}
+
+void TaskbarContextMenus::PaintMenuFrame() {
+    if (!IsValid() || !is_open_ || !surface_.IsValid()) {
+        return;
+    }
+    (void)widget_host_.RenderToSurface(ColorRgba{0.0f, 0.0f, 0.0f, 0.0f}, false);
+}
+
+void TaskbarContextMenus::ApplyThemeAndMaterial() {
+    if (!IsValid()) {
+        return;
+    }
+
+    if (ctx_.themeManager) {
+        backdrop_active_ = ctx_.themeManager->ApplyWindowMaterial(
+            GetHwnd(),
+            core::ShellSurfaceKind::Flyout,
+            true /* Rounded corners */);
+    } else {
+        backdrop_active_ = ApplyBackdropMaterial(os::WindowBackdropMode::Blur);
+        SetCornerPreference(os::WindowCornerMode::Round);
+    }
+
+    if (submenu_window_) {
+        submenu_window_->ApplyMaterial();
+    }
+
+    if (is_open_) {
+        widget_host_.InvalidateAll();
+        PaintMenuFrame();
+    }
+}
+
+void TaskbarContextMenus::OnDeviceLostRecovered() {
+    if (submenu_window_) {
+        submenu_window_->OnDeviceLostRecovered();
+    }
+    if (surface_.IsValid() && surface_.RecreateSurfaceResources() && is_open_) {
+        widget_host_.InvalidateAll();
+        PaintMenuFrame();
+    }
+}
+
+// ============================================================================
+// Action Executors (Win+X, App Group, Process Termination)
+// ============================================================================
+
+void TaskbarContextMenus::LaunchPreferredTerminal(bool as_admin) {
+    // Prefer Windows Terminal (wt.exe) if available in LocalAppData\Microsoft\WindowsApps, else PowerShell
+    std::wstring wt_path = os::ProcessLauncher::ExpandEnvStrings(
+        L"%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe");
+    const bool has_wt = os::ProcessLauncher::TargetExists(wt_path, os::LaunchTargetKind::Win32App);
+    const std::wstring default_wd = os::ProcessLauncher::ExpandEnvStrings(
+        as_admin ? L"%SystemRoot%\\System32" : L"%USERPROFILE%");
+
+    os::LaunchRequest req{};
+    req.target = has_wt ? std::move(wt_path) : L"powershell.exe";
+    req.working_dir = default_wd;
+    req.kind = os::LaunchTargetKind::Win32App;
+    req.run_as_admin = as_admin;
+
+    if (has_wt) {
+        os::ProcessLauncher::LaunchAsync(
+            std::move(req),
+            [as_admin, default_wd](const Result<os::LaunchOutcome>& res) {
+                if (res.IsError() && res.Code() != ErrorCode::Cancelled) {
+                    os::LaunchRequest fallback{};
+                    fallback.target = L"powershell.exe";
+                    fallback.working_dir = default_wd;
+                    fallback.kind = os::LaunchTargetKind::Win32App;
+                    fallback.run_as_admin = as_admin;
+                    os::ProcessLauncher::LaunchAsync(std::move(fallback));
+                }
+            });
+    } else {
+        os::ProcessLauncher::LaunchAsync(std::move(req));
+    }
+}
+
+void TaskbarContextMenus::LaunchGroupInstance(const TaskbarAppGroup& group, bool as_admin) {
+    const bool is_file_manager_group =
+        (group.aumid == kFileManagerAumid) ||
+        (group.pinned_item.aumid == kFileManagerAumid) ||
+        (group.is_pinned && IsHostBinaryTargetMenu(group.pinned_item.target));
+    if (is_file_manager_group && ctx_.eventBus && !as_admin) {
+        std::wstring start_folder = shell_view::kVirtualPathThisPc;
+        if (ctx_.configCenter) {
+            const auto fm_cfg = ctx_.configCenter->GetConfig().file_manager;
+            if (fm_cfg.default_start_page == "desktop") {
+                start_folder = shell_view::kVirtualPathDesktop;
+            } else if (fm_cfg.default_start_page == "custom_path" &&
+                       !fm_cfg.custom_start_path.empty()) {
+                start_folder = os::ProcessLauncher::ExpandEnvStrings(fm_cfg.custom_start_path);
+            }
+        }
+        events::RequestNavigateAndSelectEvent nav{};
+        nav.folderOrVirtualPath = std::move(start_folder);
+        nav.forceNewWindow = true;
+        ctx_.eventBus->Publish(nav);
+        return;
+    }
+
+    if (group.is_pinned && ctx_.pinnedMgr) {
+        if (IsControlPanelGroupMenu(group) &&
+            IsExplorerBinaryTargetMenu(group.pinned_item.target) &&
+            group.pinned_item.args.empty()) {
+            os::LaunchRequest req{};
+            if (as_admin || group.pinned_item.run_as_admin) {
+                req.target = L"control.exe";
+                req.kind = os::LaunchTargetKind::Win32App;
+                req.run_as_admin = true;
+            } else {
+                req.target = std::wstring(shell_view::kVirtualPathControlPanel);
+            }
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+            return;
+        }
+        ctx_.pinnedMgr->LaunchPinnedItem(group.pinned_item, as_admin);
+        return;
+    }
+
+    if (group.is_uwp && !group.aumid.empty() && !as_admin) {
+        os::ProcessLauncher::LaunchUwpByAumidAsync(group.aumid);
+        return;
+    }
+
+    const std::wstring target = ResolveGroupTargetOrAumid(group);
+    if (target.empty()) {
+        return;
+    }
+
+    os::LaunchRequest req{};
+    if (as_admin && shell_view::IsControlPanelVirtualPath(target)) {
+        req.target = L"control.exe";
+        req.kind = os::LaunchTargetKind::Win32App;
+    } else {
+        req.target = target;
+        req.kind = group.is_uwp ? os::LaunchTargetKind::UwpApp : os::LaunchTargetKind::AutoDetect;
+    }
+    req.run_as_admin = as_admin;
+    os::ProcessLauncher::LaunchAsync(std::move(req));
+}
+
+void TaskbarContextMenus::OpenGroupFileLocation(const TaskbarAppGroup& group) {
+    std::wstring target_path = group.exe_or_target_path;
+    if (target_path.empty() && group.is_pinned) {
+        target_path = group.pinned_item.target;
+    }
+    if (target_path.empty()) {
+        if (const auto* primary = group.GetPrimaryInstance()) {
+            target_path = primary->exe_path;
+        }
+    }
+    if (target_path.empty()) {
+        return;
+    }
+
+    const std::wstring expanded = os::ProcessLauncher::ExpandEnvStrings(target_path);
+    const std::filesystem::path fs_path(expanded);
+    const std::wstring parent_dir = fs_path.parent_path().wstring();
+
+    // Publish RequestNavigateAndSelectEvent to wake LiteShell File Manager
+    // and scroll/highlight the target executable in the center of the viewport!
+    if (ctx_.eventBus && !parent_dir.empty()) {
+        events::RequestNavigateAndSelectEvent nav_ev{};
+        nav_ev.folderOrVirtualPath = parent_dir;
+        nav_ev.selectItemPaths.push_back(expanded);
+        nav_ev.forceNewWindow = false;
+        nav_ev.openInNewTab = true;
+        ctx_.eventBus->Publish(nav_ev);
+        return;
+    }
+
+    os::ProcessLauncher::OpenFileLocationAsync(expanded);
+}
+
+void TaskbarContextMenus::TogglePinGroupToStartMenu(const TaskbarAppGroup& group) {
+    if (!ctx_.pinnedMgr) {
+        return;
+    }
+
+    const std::wstring target = ResolveGroupTargetOrAumid(group);
+    if (!target.empty() &&
+        ctx_.pinnedMgr->IsPinned(events::PinTargetArea::StartMenu, target)) {
+        (void)ctx_.pinnedMgr->UnpinItem(events::PinTargetArea::StartMenu, target);
+        return;
+    }
+    if (!group.aumid.empty() &&
+        ctx_.pinnedMgr->IsPinned(events::PinTargetArea::StartMenu, group.aumid)) {
+        (void)ctx_.pinnedMgr->UnpinItem(events::PinTargetArea::StartMenu, group.aumid);
+        return;
+    }
+
+    // Support pinning running portable apps or UWP apps directly from HWND
+    if (const auto* primary = group.GetPrimaryInstance();
+        primary != nullptr && primary->hwnd != nullptr) {
+        (void)ctx_.pinnedMgr->PinRunningWindow(
+            events::PinTargetArea::StartMenu,
+            primary->hwnd,
+            group.display_name);
+        return;
+    }
+
+    if (!target.empty()) {
+        (void)ctx_.pinnedMgr->PinItem(
+            events::PinTargetArea::StartMenu,
+            target,
+            group.display_name);
+    }
+}
+
+void TaskbarContextMenus::TogglePinGroupToTaskbar(const TaskbarAppGroup& group) {
+    if (!ctx_.pinnedMgr) {
+        return;
+    }
+
+    const std::wstring target = ResolveGroupTargetOrAumid(group);
+    if (group.is_pinned && !group.pinned_item.id.empty()) {
+        (void)ctx_.pinnedMgr->UnpinItem(
+            events::PinTargetArea::Taskbar,
+            os::FileSystemUtils::Utf8ToWide(group.pinned_item.id));
+        return;
+    }
+    if (!target.empty() &&
+        ctx_.pinnedMgr->IsPinned(events::PinTargetArea::Taskbar, target)) {
+        (void)ctx_.pinnedMgr->UnpinItem(events::PinTargetArea::Taskbar, target);
+        return;
+    }
+    if (!group.aumid.empty() &&
+        ctx_.pinnedMgr->IsPinned(events::PinTargetArea::Taskbar, group.aumid)) {
+        (void)ctx_.pinnedMgr->UnpinItem(events::PinTargetArea::Taskbar, group.aumid);
+        return;
+    }
+
+    if (const auto* primary = group.GetPrimaryInstance();
+        primary != nullptr && primary->hwnd != nullptr) {
+        (void)ctx_.pinnedMgr->PinRunningWindow(
+            events::PinTargetArea::Taskbar,
+            primary->hwnd,
+            group.display_name);
+        return;
+    }
+
+    if (!target.empty()) {
+        (void)ctx_.pinnedMgr->PinItem(
+            events::PinTargetArea::Taskbar,
+            target,
+            group.display_name);
+    }
+}
+
+void TaskbarContextMenus::CloseAllGroupWindowsGracefully(const TaskbarAppGroup& group) noexcept {
+    for (const auto& inst : group.instances) {
+        if (inst.hwnd && ::IsWindow(inst.hwnd)) {
+            DWORD_PTR res = 0;
+            if (::SendMessageTimeoutW(
+                    inst.hwnd,
+                    WM_SYSCOMMAND,
+                    SC_CLOSE,
+                    0,
+                    SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                    120,
+                    &res) == 0) {
+                ::PostMessageW(inst.hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+}
+
+void TaskbarContextMenus::ForceTerminateGroupProcesses(const TaskbarAppGroup& group) noexcept {
+    // Force end task for unresponsive / hung processes.
+    // Penetrate ApplicationFrameHost.exe to the hosted UWP child CoreWindow PID so shared UWP host
+    // is never killed!
+    std::unordered_set<DWORD> terminated_pids;
+    for (const auto& inst : group.instances) {
+        const DWORD pid = WindowTracker::QueryEffectiveTargetProcessId(inst.hwnd, inst.process_id);
+        if (pid == 0 || pid == ::GetCurrentProcessId() || terminated_pids.contains(pid)) {
+            continue;
+        }
+
+        // Guard against killing ApplicationFrameHost.exe if a UWP child CoreWindow already exited
+        const std::wstring img_path = WindowTracker::QueryProcessImagePath(pid, nullptr);
+        if (img_path.ends_with(L"ApplicationFrameHost.exe") ||
+            img_path.ends_with(L"applicationframehost.exe")) {
+            if (inst.hwnd && ::IsWindow(inst.hwnd)) {
+                ::PostMessageW(inst.hwnd, WM_CLOSE, 0, 0);
+            }
+            continue;
+        }
+
+        terminated_pids.insert(pid);
+
+        HANDLE h_proc = ::OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+        if (h_proc != nullptr) {
+            (void)::TerminateProcess(h_proc, 1);
+            ::CloseHandle(h_proc);
+        }
+    }
+}
+
+// ============================================================================
+// Win32 Message Handling
+// ============================================================================
+
+void TaskbarContextMenus::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
+    os::Win32Window::OnDpiChanged(new_dpi, suggested_rect);
+    widget_host_.SetDpi(new_dpi);
+    if (is_open_) {
+        PaintMenuFrame();
+    }
+}
+
+void TaskbarContextMenus::OnPaint() {
+    PAINTSTRUCT ps{};
+    ::BeginPaint(GetHwnd(), &ps);
+    if (is_open_) {
+        PaintMenuFrame();
+    }
+    ::EndPaint(GetHwnd(), &ps);
+}
+
+std::optional<LRESULT> TaskbarContextMenus::HandleMessage(
+    UINT msg,
+    WPARAM wparam,
+    LPARAM lparam) {
+    if (msg == WM_MOUSEACTIVATE) {
+        return MA_NOACTIVATE;
+    }
+
+    if (msg == WM_MOUSEMOVE) {
+        if (!is_mouse_inside_) {
+            is_mouse_inside_ = true;
+            NotifyCombinedHoverState();
+        }
+    } else if (msg == WM_MOUSELEAVE) {
+        if (is_mouse_inside_) {
+            is_mouse_inside_ = false;
+            NotifyCombinedHoverState();
+        }
+    } else if (msg == WM_KEYDOWN && wparam == VK_ESCAPE) {
+        if (submenu_window_ && submenu_window_->IsOpen()) {
+            CloseSubmenu();
+        } else {
+            DismissMenu();
+        }
+        return 0;
+    } else if (msg == WM_TIMER && wparam == kTimerIdOutsideWatch && is_open_) {
+        const bool lbtn_down = (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        const bool rbtn_down = (::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+        const bool mbtn_down = (::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+        POINT pt{};
+        const bool has_cursor = (::GetCursorPos(&pt) != FALSE);
+        const PointI screen_pt{pt.x, pt.y};
+
+        if ((lbtn_down || rbtn_down || mbtn_down) && has_cursor) {
+            const bool in_parent = GetWindowBounds().Contains(screen_pt);
+            const bool in_sub =
+                (submenu_window_ && submenu_window_->IsOpen() &&
+                 submenu_window_->GetWindowBounds().Contains(screen_pt));
+            const bool in_winx_anchor =
+                (active_kind_ == ActiveMenuKind::WinXMenu &&
+                 active_anchor_rect_.Height() > 4 &&
+                 active_anchor_rect_.Contains(screen_pt));
+            if (!in_parent && !in_sub && !in_winx_anchor) {
+                DismissMenu();
+                return 0;
+            }
+        }
+
+        if (has_cursor && screen_pt != last_observed_cursor_pt_) {
+            last_observed_cursor_pt_ = screen_pt;
+            ReconcileSubmenuWithCursorScreenPoint(screen_pt);
+        }
+        return 0;
+    }
+
+    if (auto ui_res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam);
+        ui_res.has_value()) {
+        if (is_open_ && surface_.HasDirtyRegion()) {
+            PaintMenuFrame();
+        }
+        return ui_res;
+    }
+
+    return os::Win32Window::HandleMessage(msg, wparam, lparam);
+}
+
+} // namespace liteshell::modules::taskbar

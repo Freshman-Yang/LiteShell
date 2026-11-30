@@ -1,0 +1,1902 @@
+#include "os/pch.h"
+#include "modules/file_manager/AddressBreadcrumbBar.h"
+#include "modules/file_manager/TabBarController.h"
+#include "modules/file_manager/ZipArchiveReader.h"
+#include "common/Hash.h"
+#include "common/I18n.h"
+#include "os/system/FileSystemUtils.h"
+#include "os/system/ProcessLauncher.h"
+#include <cwctype>
+#include <shlobj.h>
+
+namespace liteshell::modules::file_manager {
+
+namespace {
+
+[[nodiscard]] std::wstring TrimWideWhitespace(std::wstring_view sv) {
+    while (!sv.empty() && (sv.front() == L' ' || sv.front() == L'\t' || sv.front() == L'\r' || sv.front() == L'\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == L' ' || sv.back() == L'\t' || sv.back() == L'\r' || sv.back() == L'\n')) {
+        sv.remove_suffix(1);
+    }
+    return std::wstring(sv);
+}
+
+[[nodiscard]] std::wstring ToLowerWide(std::wstring_view sv) {
+    std::wstring res(sv);
+    for (wchar_t& ch : res) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+    }
+    return res;
+}
+
+[[nodiscard]] bool ContainsControlChars(std::wstring_view sv) noexcept {
+    for (wchar_t ch : sv) {
+        if (ch < 0x20 && ch != L'\t') {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] std::wstring ResolvePhysicalWorkingDirectoryForTerminal(std::wstring_view current_path) {
+    if (current_path == shell_view::kVirtualPathDesktop) {
+        PWSTR desk_ptr = nullptr;
+        if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_Desktop, KF_FLAG_DEFAULT, nullptr, &desk_ptr)) &&
+            desk_ptr != nullptr) {
+            std::wstring resolved(desk_ptr);
+            ::CoTaskMemFree(desk_ptr);
+            if (!resolved.empty()) {
+                return resolved;
+            }
+        }
+        return os::ProcessLauncher::ExpandEnvStrings(L"%USERPROFILE%\\Desktop");
+    }
+
+    std::wstring work_dir = os::FileSystemUtils::StripExtendedLengthPrefix(current_path);
+    if (work_dir.empty() || work_dir.starts_with(L"shell:") || work_dir.starts_with(L"::{")) {
+        return os::ProcessLauncher::ExpandEnvStrings(L"%USERPROFILE%");
+    }
+    return work_dir;
+}
+
+[[nodiscard]] bool HasArchiveFileExtension(std::wstring_view path) {
+    const size_t dot = path.find_last_of(L'.');
+    const size_t sep = path.find_last_of(L"\\/");
+    if (dot == std::wstring_view::npos || (sep != std::wstring_view::npos && dot < sep)) {
+        return false;
+    }
+    const std::wstring ext = ToLowerWide(path.substr(dot));
+    return ext == L".zip" || ext == L".7z" || ext == L".rar";
+}
+
+[[nodiscard]] bool StartsWithCaseInsensitiveAsciiW(
+    std::wstring_view str,
+    std::wstring_view prefix) noexcept {
+    if (str.size() < prefix.size()) {
+        return false;
+    }
+    return EqualsCaseInsensitiveAsciiW(str.substr(0, prefix.size()), prefix);
+}
+
+[[nodiscard]] bool IsExternalShellAddressPath(std::wstring_view raw_path) noexcept {
+    std::wstring_view path = raw_path;
+    while (!path.empty() &&
+           (path.front() == L' ' || path.front() == L'\t' || path.front() == L'"')) {
+        path.remove_prefix(1);
+    }
+    while (!path.empty() &&
+           (path.back() == L' ' || path.back() == L'\t' || path.back() == L'"')) {
+        path.remove_suffix(1);
+    }
+    if (path.empty()) {
+        return false;
+    }
+    return shell_view::IsControlPanelVirtualPath(path) ||
+           StartsWithCaseInsensitiveAsciiW(path, L"shell:AppsFolder") ||
+           StartsWithCaseInsensitiveAsciiW(path, L"shell:ControlPanelFolder") ||
+           StartsWithCaseInsensitiveAsciiW(path, shell_view::kClsidControlPanel) ||
+           StartsWithCaseInsensitiveAsciiW(path, shell_view::kClsidControlPanelIcons) ||
+           StartsWithCaseInsensitiveAsciiW(path, shell_view::kClsidControlPanelCategory) ||
+           StartsWithCaseInsensitiveAsciiW(path, L"shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}") ||
+           StartsWithCaseInsensitiveAsciiW(path, L"shell:::{21EC2020-3AEA-1069-A2DD-08002B30309D}") ||
+           StartsWithCaseInsensitiveAsciiW(path, L"shell:::{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}");
+}
+
+} // namespace
+
+// ============================================================================
+// Lightweight Self-Drawn Virtualized '>' Subfolder Dropdown Overlay
+// ============================================================================
+
+class AddressBreadcrumbBar::SubfolderDropdownOverlay final : public ui::Widget {
+public:
+    using SelectCallback = std::function<void(const std::wstring& folder_path, bool open_in_new_tab)>;
+
+    SubfolderDropdownOverlay() {
+        SetId("filemgr.breadcrumb_subfolder_popup");
+        SetFocusable(true);
+        SetVisible(false);
+
+        viewport_ = std::make_shared<ui::VirtualizedViewport>();
+        viewport_->SetViewMode(ui::VirtualizedViewMode::List);
+        viewport_->SetListRowHeight(kRowHeightDip, 0.0f);
+        viewport_->SetOverscanRows(2);
+        viewport_->SetItemPaintCallback(
+            [this](const ui::PaintContext& ctx, size_t idx, const RectF& item_rc, ui::WidgetStateFlags state) {
+                PaintSubfolderRow(ctx, idx, item_rc, state);
+            });
+        viewport_->SetItemClickCallback(
+            [this](size_t idx, const ui::MouseEvent& ev) {
+                if ((ev.button == ui::MouseButton::Left || ev.button == ui::MouseButton::Middle) &&
+                    idx < items_.size()) {
+                    const std::wstring target = items_[idx].second;
+                    const bool open_in_new_tab =
+                        (ev.button == ui::MouseButton::Middle) ||
+                        ui::HasKeyModifier(ev.modifiers, ui::KeyModifiers::Ctrl);
+                    Dismiss();
+                    if (on_select_) {
+                        on_select_(target, open_in_new_tab);
+                    }
+                }
+            });
+        AddChild(viewport_);
+    }
+
+    void SetOnSelect(SelectCallback cb) {
+        on_select_ = std::move(cb);
+    }
+
+    void OpenAtAnchor(
+        PointF anchor_window_dip,
+        std::vector<std::pair<std::wstring, std::wstring>> subfolders) {
+        if (subfolders.empty() || GetParent() == nullptr) {
+            Dismiss();
+            return;
+        }
+
+        items_ = std::move(subfolders);
+        const RectF host_rc = GetParent()->GetLocalBounds();
+        Arrange(host_rc);
+
+        const float desired_h =
+            static_cast<float>(items_.size()) * kRowHeightDip + kCardPaddingDip * 2.0f;
+        const float max_avail_h =
+            (std::max)(80.0f, (std::min)(kMaxCardHeightDip, host_rc.Height() - anchor_window_dip.y - 10.0f));
+        const float card_h = std::clamp(desired_h, kRowHeightDip + kCardPaddingDip * 2.0f, max_avail_h);
+        const float card_w = (std::min)(kCardWidthDip, (std::max)(160.0f, host_rc.Width() - 16.0f));
+        const float card_x = std::clamp(anchor_window_dip.x, 8.0f, (std::max)(8.0f, host_rc.Width() - card_w - 8.0f));
+        const float card_y = std::clamp(anchor_window_dip.y, 8.0f, (std::max)(8.0f, host_rc.Height() - card_h - 8.0f));
+
+        card_rect_local_ = RectF::FromXYWH(card_x, card_y, card_w, card_h);
+        viewport_->Arrange(RectF::FromXYWH(
+            card_rect_local_.left + kCardPaddingDip,
+            card_rect_local_.top + kCardPaddingDip,
+            card_rect_local_.Width() - kCardPaddingDip * 2.0f,
+            card_rect_local_.Height() - kCardPaddingDip * 2.0f));
+        viewport_->SetItemCount(items_.size());
+        viewport_->ScrollToOffset(0.0f, false);
+
+        SetVisible(true);
+        RequestFocus();
+        Invalidate();
+    }
+
+    void Dismiss() noexcept {
+        if (IsVisible()) {
+            SetVisible(false);
+            items_.clear();
+            viewport_->SetItemCount(0);
+            if (GetParent() != nullptr) {
+                GetParent()->Invalidate();
+            }
+        }
+    }
+
+    void OnPaint(const ui::PaintContext& ctx) override {
+        if (!IsVisible() || ctx.dc == nullptr || ctx.brushes == nullptr || card_rect_local_.IsEmpty()) {
+            return;
+        }
+        const D2D1_ROUNDED_RECT rrect = D2D1::RoundedRect(
+            D2D1::RectF(
+                card_rect_local_.left,
+                card_rect_local_.top,
+                card_rect_local_.right,
+                card_rect_local_.bottom),
+            8.0f,
+            8.0f);
+
+        if (auto* base_bg = ctx.brushes->GetBrush(ThemeBrushRole::BgPrimary)) {
+            const D2D1_PRIMITIVE_BLEND prev_blend = ctx.dc->GetPrimitiveBlend();
+            ctx.dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            ctx.dc->FillRoundedRectangle(rrect, base_bg);
+            ctx.dc->SetPrimitiveBlend(prev_blend);
+        }
+
+        const ColorRgba bg_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
+        const bool is_dark_theme = (ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary).r > 0.5f);
+        const bool is_glass_mode = (bg_pri.a < 0.95f);
+        const ColorRgba bar_fill = is_glass_mode
+            ? (is_dark_theme ? ColorRgba{1.0f, 1.0f, 1.0f, 0.06f} : ColorRgba{1.0f, 1.0f, 1.0f, 0.44f})
+            : ctx.brushes->GetBrushColor(ThemeBrushRole::BgSurface);
+        const ColorRgba box_fill = is_glass_mode
+            ? (is_dark_theme ? ColorRgba{0.0f, 0.0f, 0.0f, 0.20f} : ColorRgba{1.0f, 1.0f, 1.0f, 0.54f})
+            : ctx.brushes->GetBrushColor(ThemeBrushRole::BgElevated);
+        if (auto* bar_br = ctx.brushes->GetOrCreateSolidBrush(bar_fill)) {
+            ctx.dc->FillRoundedRectangle(rrect, bar_br);
+        }
+        if (auto* box_br = ctx.brushes->GetOrCreateSolidBrush(box_fill)) {
+            ctx.dc->FillRoundedRectangle(rrect, box_br);
+        }
+
+        if (auto* border = ctx.brushes->GetBrush(ThemeBrushRole::BorderSubtle)) {
+            const RectF stroke_rc = card_rect_local_.Deflate(ThicknessF{0.5f, 0.5f, 0.5f, 0.5f});
+            const D2D1_ROUNDED_RECT stroke_rr = D2D1::RoundedRect(
+                D2D1::RectF(stroke_rc.left, stroke_rc.top, stroke_rc.right, stroke_rc.bottom),
+                7.5f,
+                7.5f);
+            ctx.dc->DrawRoundedRectangle(stroke_rr, border, 1.0f);
+        }
+    }
+
+    void OnMouseDown(ui::MouseEvent& event) override {
+        if (!card_rect_local_.Contains(event.local_pos_dip)) {
+            Dismiss();
+            event.handled = true;
+        }
+    }
+
+    void OnKeyDown(ui::KeyEvent& event) override {
+        if (event.virtual_key == VK_ESCAPE) {
+            Dismiss();
+            event.handled = true;
+        }
+    }
+
+private:
+    inline static constexpr float kRowHeightDip = 30.0f;
+    inline static constexpr float kCardWidthDip = 248.0f;
+    inline static constexpr float kMaxCardHeightDip = 320.0f;
+    inline static constexpr float kCardPaddingDip = 4.0f;
+
+    void PaintSubfolderRow(
+        const ui::PaintContext& ctx,
+        size_t idx,
+        const RectF& item_rc,
+        ui::WidgetStateFlags state) {
+        if (idx >= items_.size() || ctx.dc == nullptr || ctx.brushes == nullptr) {
+            return;
+        }
+        const bool hovered = ui::HasWidgetState(state, ui::WidgetStateFlags::Hovered);
+        const bool pressed = ui::HasWidgetState(state, ui::WidgetStateFlags::Pressed);
+        if (hovered || pressed) {
+            const D2D1_ROUNDED_RECT pill = D2D1::RoundedRect(
+                D2D1::RectF(item_rc.left + 2.0f, item_rc.top + 1.0f, item_rc.right - 2.0f, item_rc.bottom - 1.0f),
+                5.0f,
+                5.0f);
+            if (auto* b = ctx.brushes->GetBrush(
+                    pressed ? ThemeBrushRole::PressedOverlay : ThemeBrushRole::HoverOverlay)) {
+                ctx.dc->FillRoundedRectangle(pill, b);
+            }
+        }
+
+        const RectF icon_rc = RectF::FromXYWH(
+            item_rc.left + 8.0f,
+            item_rc.top + (item_rc.Height() - 16.0f) * 0.5f,
+            16.0f,
+            16.0f);
+        const std::wstring_view target_path = items_[idx].second;
+        FluentIconGlyph icon_glyph = FluentIconGlyph::Folder;
+        if (target_path == shell_view::kVirtualPathDesktop) {
+            icon_glyph = FluentIconGlyph::DesktopMonitor;
+        } else if (target_path.starts_with(L"\\\\?\\")) {
+            const std::wstring stripped = os::FileSystemUtils::StripExtendedLengthPrefix(target_path);
+            icon_glyph = (stripped == shell_view::kVirtualPathDesktop)
+                ? FluentIconGlyph::DesktopMonitor
+                : TabBarController::ResolvePathIconGlyph(stripped);
+        } else {
+            icon_glyph = TabBarController::ResolvePathIconGlyph(target_path);
+        }
+        const ThemeBrushRole icon_role =
+            (icon_glyph == FluentIconGlyph::Folder || icon_glyph == FluentIconGlyph::FolderOpen)
+                ? ThemeBrushRole::Accent
+                : (hovered ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextSecondary);
+        ctx.brushes->DrawIconGlyph(ctx.dc, icon_glyph, icon_rc, icon_role, 14.0f);
+
+        const float text_x = icon_rc.right + 8.0f;
+        const float text_w = (std::max)(8.0f, item_rc.right - 8.0f - text_x);
+        auto layout = ctx.brushes->CreateTextLayout(
+            items_[idx].first,
+            TextFormatRole::Body,
+            text_w,
+            item_rc.Height(),
+            true);
+        if (layout) {
+            if (auto* tb = ctx.brushes->GetBrush(ThemeBrushRole::TextPrimary)) {
+                ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, item_rc.top), layout.Get(), tb);
+            }
+        }
+    }
+
+    RectF card_rect_local_{};
+    std::shared_ptr<ui::VirtualizedViewport> viewport_;
+    std::vector<std::pair<std::wstring, std::wstring>> items_;
+    SelectCallback on_select_;
+};
+
+AddressBreadcrumbBar::AddressBreadcrumbBar()
+    : alive_token_(std::make_shared<std::atomic<bool>>(true)) {
+    SetId("filemgr.address_bar");
+    MutableLayoutConstraint().preferred_height_dip = kBarHeightDip;
+
+    auto make_nav_btn = [](FluentIconGlyph glyph, std::wstring tooltip) {
+        auto btn = std::make_shared<ui::ButtonControl>(L"", ui::ButtonVisualStyle::Subtle);
+        btn->SetContentLayout(ui::ButtonContentLayout::IconOnly);
+        btn->SetIconGlyph(glyph, 15.0f);
+        btn->SetCornerRadius(6.0f);
+        btn->SetFocusable(false);
+        btn->SetTooltipText(std::move(tooltip));
+        return btn;
+    };
+
+    last_applied_lang_ = I18n::GetLanguage();
+    const bool is_en = (last_applied_lang_ == Language::EnUS);
+    btn_back_ = make_nav_btn(FluentIconGlyph::ArrowLeft, is_en ? L"Back (Alt+Left)" : ZhUiC(L"后退 (Alt+←)"));
+    btn_forward_ = make_nav_btn(FluentIconGlyph::ArrowRight, is_en ? L"Forward (Alt+Right)" : ZhUiC(L"前进 (Alt+→)"));
+    btn_up_ = make_nav_btn(FluentIconGlyph::ArrowUp, is_en ? L"Up one level (Alt+Up)" : ZhUiC(L"向上一级 (Alt+↑)"));
+    btn_refresh_ = make_nav_btn(FluentIconGlyph::Refresh, is_en ? L"Refresh (F5)" : ZhUiC(L"刷新 (F5)"));
+
+    btn_back_->SetOnClick([this](ui::ButtonControl*, const ui::MouseEvent&) {
+        if (on_back_) {
+            on_back_();
+        }
+    });
+    btn_forward_->SetOnClick([this](ui::ButtonControl*, const ui::MouseEvent&) {
+        if (on_forward_) {
+            on_forward_();
+        }
+    });
+    btn_up_->SetOnClick([this](ui::ButtonControl*, const ui::MouseEvent&) {
+        if (on_up_) {
+            on_up_();
+        }
+    });
+    btn_refresh_->SetOnClick([this](ui::ButtonControl*, const ui::MouseEvent&) {
+        if (on_refresh_) {
+            on_refresh_();
+        }
+    });
+
+    address_edit_box_ = std::make_shared<ui::InlineEditBox>(L"", is_en ? L"Enter path or command..." : ZhUiC(L"输入路径或终端命令..."));
+    address_edit_box_->SetCornerRadius(6.0f);
+    address_edit_box_->SetVisible(false);
+    address_edit_box_->SetCommitOnFocusLost(false);
+    address_edit_box_->SetOnCommit([this](ui::InlineEditBox*, const std::wstring& committed) {
+        CommitAddressInput(committed);
+    });
+    address_edit_box_->SetOnCancel([this](ui::InlineEditBox*) {
+        ExitAddressEditMode(false);
+    });
+
+    search_edit_box_ = std::make_shared<ui::InlineEditBox>(
+        L"",
+        std::wstring(Tr(StringId::FileMgrSearchPlaceholder)));
+    search_edit_box_->SetLeadingIcon(FluentIconGlyph::Search);
+    search_edit_box_->SetShowClearButton(true);
+    search_edit_box_->SetCornerRadius(6.0f);
+    search_edit_box_->SetCancelOnFocusLost(false);
+    search_edit_box_->SetOnTextChanged([this](ui::InlineEditBox*, const std::wstring& text) {
+        if (on_search_changed_) {
+            on_search_changed_(text, false);
+        }
+    });
+    search_edit_box_->SetOnCommit([this](ui::InlineEditBox*, const std::wstring& text) {
+        if (on_search_changed_) {
+            on_search_changed_(text, true);
+        }
+    });
+    search_edit_box_->SetOnCancel([this](ui::InlineEditBox* sender) {
+        sender->CancelActiveImeComposition();
+        sender->SetText(L"", true);
+    });
+
+    btn_actions_ = std::make_shared<ui::ButtonControl>(
+        is_en ? L"Actions" : ZhUiC(L"操作"),
+        ui::ButtonVisualStyle::Subtle);
+    btn_actions_->SetContentLayout(ui::ButtonContentLayout::IconAndTextHorizontal);
+    btn_actions_->SetIconGlyph(FluentIconGlyph::More, 13.0f);
+    btn_actions_->SetCornerRadius(6.0f);
+    btn_actions_->SetFocusable(false);
+    btn_actions_->SetTooltipText(is_en ? L"Actions (Shift+F10)" : ZhUiC(L"操作菜单 (Shift+F10)"));
+    btn_actions_->SetOnClick([this](ui::ButtonControl* sender, const ui::MouseEvent&) {
+        if (!on_actions_clicked_ || sender == nullptr || GetHost() == nullptr ||
+            GetHost()->GetHwnd() == nullptr) {
+            return;
+        }
+        const HWND hwnd = GetHost()->GetHwnd();
+        const uint32_t dpi = GetHost()->GetDpi();
+        const RectF local_b = sender->GetLocalBounds();
+        const PointF win_tl = sender->LocalToWindow(PointF{local_b.left, local_b.top});
+        const PointF win_br = sender->LocalToWindow(PointF{local_b.right, local_b.bottom});
+        POINT tl{DipToPhysical(win_tl.x, dpi), DipToPhysical(win_tl.y, dpi)};
+        POINT br{DipToPhysical(win_br.x, dpi), DipToPhysical(win_br.y, dpi)};
+        ::ClientToScreen(hwnd, &tl);
+        ::ClientToScreen(hwnd, &br);
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{br.x, br.y + 4};
+        placement.exclude_rect = RectI{tl.x, tl.y, br.x, br.y};
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.v_align = ui::PopupMenuAlignVertical::TopAlign;
+        placement.monitor = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        on_actions_clicked_(placement);
+    });
+
+    btn_preview_toggle_ = make_nav_btn(
+        FluentIconGlyph::PreviewPane,
+        is_en ? L"Toggle preview pane (Alt+P)" : ZhUiC(L"预览窗格开关 (Alt+P)"));
+    btn_preview_toggle_->SetToggleMode(true);
+    btn_preview_toggle_->SetOnClick([this](ui::ButtonControl* sender, const ui::MouseEvent&) {
+        preview_pane_open_ = sender->IsChecked();
+        if (on_preview_toggled_) {
+            on_preview_toggled_(preview_pane_open_);
+        }
+    });
+
+    btn_recycle_empty_ = std::make_shared<ui::ButtonControl>(
+        L"",
+        ui::ButtonVisualStyle::Subtle);
+    btn_recycle_empty_->SetContentLayout(ui::ButtonContentLayout::IconAndTextHorizontal);
+    btn_recycle_empty_->SetIconGlyph(FluentIconGlyph::Delete, 13.5f);
+    btn_recycle_empty_->SetPadding(ThicknessF{10.0f, 6.0f});
+    btn_recycle_empty_->SetIconTextGap(6.0f);
+    btn_recycle_empty_->SetCornerRadius(6.0f);
+    btn_recycle_empty_->SetFocusable(false);
+    btn_recycle_empty_->SetOnClick([this](ui::ButtonControl*, const ui::MouseEvent&) {
+        if (on_recycle_empty_) {
+            on_recycle_empty_();
+        }
+    });
+
+    btn_recycle_restore_ = std::make_shared<ui::ButtonControl>(
+        L"",
+        ui::ButtonVisualStyle::Subtle);
+    btn_recycle_restore_->SetContentLayout(ui::ButtonContentLayout::IconAndTextHorizontal);
+    btn_recycle_restore_->SetIconGlyph(FluentIconGlyph::Refresh, 13.5f);
+    btn_recycle_restore_->SetPadding(ThicknessF{10.0f, 6.0f});
+    btn_recycle_restore_->SetIconTextGap(6.0f);
+    btn_recycle_restore_->SetCornerRadius(6.0f);
+    btn_recycle_restore_->SetFocusable(false);
+    btn_recycle_restore_->SetOnClick([this](ui::ButtonControl*, const ui::MouseEvent&) {
+        if (on_recycle_restore_) {
+            on_recycle_restore_();
+        }
+    });
+    UpdateRecycleBinActionTexts();
+
+    AddChild(btn_back_);
+    AddChild(btn_forward_);
+    AddChild(btn_up_);
+    AddChild(btn_refresh_);
+    AddChild(btn_recycle_empty_);
+    AddChild(btn_recycle_restore_);
+    AddChild(address_edit_box_);
+    AddChild(search_edit_box_);
+    AddChild(btn_actions_);
+    AddChild(btn_preview_toggle_);
+
+    btn_recycle_restore_->SetVisible(false);
+    btn_recycle_empty_->SetVisible(false);
+    btn_actions_->SetVisible(show_inline_actions_);
+    btn_preview_toggle_->SetVisible(show_inline_actions_);
+
+    SetNavigationCapabilities(false, false, false);
+}
+
+AddressBreadcrumbBar::~AddressBreadcrumbBar() {
+    if (alive_token_) {
+        alive_token_->store(false, std::memory_order_release);
+    }
+    if (overlay_container_ != nullptr && subfolder_overlay_) {
+        overlay_container_->RemoveChild(subfolder_overlay_);
+    }
+}
+
+void AddressBreadcrumbBar::BindPopupOverlayContainer(ui::Widget* root_overlay_container) {
+    if (overlay_container_ == root_overlay_container) {
+        return;
+    }
+    if (overlay_container_ != nullptr && subfolder_overlay_) {
+        overlay_container_->RemoveChild(subfolder_overlay_);
+    }
+    overlay_container_ = root_overlay_container;
+    if (overlay_container_ != nullptr) {
+        if (!subfolder_overlay_) {
+            subfolder_overlay_ = std::make_shared<SubfolderDropdownOverlay>();
+            subfolder_overlay_->SetOnSelect([this](const std::wstring& path, bool open_in_new_tab) {
+                if (open_in_new_tab && on_navigate_new_tab_) {
+                    on_navigate_new_tab_(path);
+                } else if (on_navigate_) {
+                    on_navigate_(path);
+                }
+            });
+        }
+        overlay_container_->AddChild(subfolder_overlay_);
+    }
+}
+
+void AddressBreadcrumbBar::DismissSubfolderPopup() noexcept {
+    if (subfolder_overlay_) {
+        subfolder_overlay_->Dismiss();
+    }
+}
+
+bool AddressBreadcrumbBar::IsSubfolderPopupOpen() const noexcept {
+    return subfolder_overlay_ && subfolder_overlay_->IsVisible();
+}
+
+void AddressBreadcrumbBar::SetCurrentPath(
+    std::wstring path,
+    std::wstring folder_display_title) {
+    ++pending_chevron_request_id_;
+    DismissSubfolderPopup();
+    current_path_ = std::move(path);
+    current_title_ = folder_display_title.empty()
+        ? TabBarController::ResolvePathDisplayTitle(current_path_)
+        : std::move(folder_display_title);
+
+    if (address_edit_mode_) {
+        ExitAddressEditMode(false);
+    }
+
+    const std::wstring search_prefix = std::wstring(Tr(StringId::FileMgrSearchPlaceholder));
+    search_edit_box_->SetPlaceholderText(search_prefix + L" " + current_title_);
+
+    if (recycle_actions_visible_ &&
+        current_path_ != shell_view::kVirtualPathRecycleBin &&
+        current_path_ != shell_view::kClsidRecycleBin) {
+        SetRecycleBinActionsState(false, false, false);
+    }
+
+    hovered_segment_index_.reset();
+    hovered_segment_chevron_ = false;
+    hovered_overflow_capsule_ = false;
+    segments_ = BuildBreadcrumbSegments(current_path_);
+    RebuildSegmentLayout((GetHost() != nullptr) ? GetHost()->GetBrushes() : nullptr);
+    Invalidate();
+}
+
+void AddressBreadcrumbBar::SetNavigationCapabilities(
+    bool can_back,
+    bool can_forward,
+    bool can_up) {
+    can_go_back_ = can_back;
+    can_go_forward_ = can_forward;
+    can_go_up_ = can_up;
+    if (btn_back_) {
+        btn_back_->SetEnabled(can_back);
+    }
+    if (btn_forward_) {
+        btn_forward_->SetEnabled(can_forward);
+    }
+    if (btn_up_) {
+        btn_up_->SetEnabled(can_up);
+    }
+}
+
+void AddressBreadcrumbBar::SetPreviewPaneOpen(bool is_open) {
+    preview_pane_open_ = is_open;
+    if (btn_preview_toggle_) {
+        btn_preview_toggle_->SetChecked(is_open);
+    }
+}
+
+void AddressBreadcrumbBar::SetShowInlineActionsControls(bool show) {
+    if (show_inline_actions_ == show) {
+        return;
+    }
+    show_inline_actions_ = show;
+    if (btn_actions_) {
+        btn_actions_->SetVisible(show);
+    }
+    if (btn_preview_toggle_) {
+        btn_preview_toggle_->SetVisible(show);
+    }
+    if (!GetLocalBounds().IsEmpty()) {
+        Arrange(GetBounds());
+    }
+    Invalidate();
+}
+
+void AddressBreadcrumbBar::UpdateRecycleBinActionTexts() {
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    if (btn_recycle_empty_) {
+        btn_recycle_empty_->SetText(std::wstring(Tr(StringId::FileMgrEmptyRecycleBin)));
+        btn_recycle_empty_->SetTooltipText(
+            is_en ? L"Permanently delete all items in the Recycle Bin"
+                  : ZhUiC(L"永久清空回收站中的所有项目"));
+    }
+    if (btn_recycle_restore_) {
+        btn_recycle_restore_->SetText(
+            recycle_has_selection_
+                ? (is_en ? L"Restore selected" : ZhUiC(L"还原选定项"))
+                : (is_en ? L"Restore all items" : ZhUiC(L"还原所有项目")));
+        btn_recycle_restore_->SetTooltipText(
+            recycle_has_selection_
+                ? (is_en ? L"Restore the selected items to their original locations"
+                         : ZhUiC(L"将选定项目还原到原始位置"))
+                : (is_en ? L"Restore all items to their original locations"
+                         : ZhUiC(L"将所有项目还原到原始位置")));
+    }
+}
+
+void AddressBreadcrumbBar::RefreshLocalizedText() {
+    last_applied_lang_ = I18n::GetLanguage();
+    const bool is_en = (last_applied_lang_ == Language::EnUS);
+
+    if (btn_back_) {
+        btn_back_->SetTooltipText(is_en ? L"Back (Alt+Left)" : ZhUiC(L"后退 (Alt+←)"));
+    }
+    if (btn_forward_) {
+        btn_forward_->SetTooltipText(is_en ? L"Forward (Alt+Right)" : ZhUiC(L"前进 (Alt+→)"));
+    }
+    if (btn_up_) {
+        btn_up_->SetTooltipText(is_en ? L"Up one level (Alt+Up)" : ZhUiC(L"向上一级 (Alt+↑)"));
+    }
+    if (btn_refresh_) {
+        btn_refresh_->SetTooltipText(is_en ? L"Refresh (F5)" : ZhUiC(L"刷新 (F5)"));
+    }
+    if (address_edit_box_) {
+        address_edit_box_->SetPlaceholderText(
+            is_en ? L"Enter path or command..." : ZhUiC(L"输入路径或终端命令..."));
+    }
+    if (btn_actions_) {
+        btn_actions_->SetText(is_en ? L"Actions" : ZhUiC(L"操作"));
+        btn_actions_->SetTooltipText(is_en ? L"Actions (Shift+F10)" : ZhUiC(L"操作菜单 (Shift+F10)"));
+    }
+    if (btn_preview_toggle_) {
+        btn_preview_toggle_->SetTooltipText(
+            is_en ? L"Toggle preview pane (Alt+P)" : ZhUiC(L"预览窗格开关 (Alt+P)"));
+    }
+
+    UpdateRecycleBinActionTexts();
+
+    if (!current_path_.empty()) {
+        current_title_ = TabBarController::ResolvePathDisplayTitle(current_path_);
+        segments_ = BuildBreadcrumbSegments(current_path_);
+    }
+    if (search_edit_box_) {
+        const std::wstring search_prefix = std::wstring(Tr(StringId::FileMgrSearchPlaceholder));
+        search_edit_box_->SetPlaceholderText(
+            current_title_.empty() ? search_prefix : (search_prefix + L" " + current_title_));
+    }
+
+    if (!GetLocalBounds().IsEmpty()) {
+        Arrange(GetBounds());
+    }
+    Invalidate();
+}
+
+void AddressBreadcrumbBar::SetRecycleBinActionsState(
+    bool visible,
+    bool has_items,
+    bool has_selection) {
+    const bool is_recycle_path =
+        (current_path_ == shell_view::kVirtualPathRecycleBin ||
+         current_path_ == shell_view::kClsidRecycleBin);
+    if (visible && !is_recycle_path) {
+        visible = false;
+        has_items = false;
+        has_selection = false;
+    }
+
+    const Language cur_lang = I18n::GetLanguage();
+    const bool lang_changed = (last_applied_lang_ != cur_lang);
+    const bool visibility_changed = (recycle_actions_visible_ != visible);
+    const bool state_changed =
+        visibility_changed ||
+        lang_changed ||
+        (recycle_has_items_ != has_items) ||
+        (recycle_has_selection_ != has_selection);
+    if (!state_changed) {
+        return;
+    }
+
+    recycle_actions_visible_ = visible;
+    recycle_has_items_ = has_items;
+    recycle_has_selection_ = has_selection;
+    last_applied_lang_ = cur_lang;
+
+    UpdateRecycleBinActionTexts();
+    if (btn_recycle_restore_) {
+        btn_recycle_restore_->SetEnabled(visible && has_items);
+        btn_recycle_restore_->SetVisible(visible);
+    }
+    if (btn_recycle_empty_) {
+        btn_recycle_empty_->SetEnabled(visible && has_items);
+        btn_recycle_empty_->SetVisible(visible);
+    }
+
+    if ((visibility_changed || visible || lang_changed) && !GetLocalBounds().IsEmpty()) {
+        Arrange(GetBounds());
+    }
+    Invalidate();
+}
+
+void AddressBreadcrumbBar::EnterAddressEditMode() {
+    ++pending_chevron_request_id_;
+    DismissSubfolderPopup();
+    hovered_segment_index_.reset();
+    hovered_segment_chevron_ = false;
+    hovered_overflow_capsule_ = false;
+    if (address_edit_mode_) {
+        address_edit_box_->RequestFocus();
+        address_edit_box_->SelectAll();
+        return;
+    }
+
+    address_edit_mode_ = true;
+    std::wstring editable_text = os::FileSystemUtils::StripExtendedLengthPrefix(current_path_);
+    if (editable_text == shell_view::kVirtualPathThisPc ||
+        editable_text == shell_view::kClsidThisPc) {
+        editable_text = std::wstring(Tr(StringId::FileMgrThisPc));
+    } else if (editable_text == shell_view::kVirtualPathRecycleBin ||
+               editable_text == shell_view::kClsidRecycleBin) {
+        editable_text = std::wstring(Tr(StringId::FileMgrRecycleBin));
+    }
+
+    address_edit_box_->SetBounds(breadcrumb_box_rect_local_);
+    address_edit_box_->SetText(std::move(editable_text), false);
+    address_edit_box_->SetVisible(true);
+    address_edit_box_->RequestFocus();
+    address_edit_box_->SelectAll();
+    Invalidate();
+}
+
+void AddressBreadcrumbBar::ExitAddressEditMode(bool commit_input) {
+    if (!address_edit_mode_) {
+        return;
+    }
+    const std::wstring text_copy = address_edit_box_->GetText();
+    address_edit_mode_ = false;
+    address_edit_box_->SetVisible(false);
+    Invalidate();
+
+    if (commit_input) {
+        CommitAddressInput(text_copy);
+    }
+}
+
+void AddressBreadcrumbBar::FocusSearchBox() {
+    if (search_edit_box_) {
+        search_edit_box_->RequestFocus();
+        search_edit_box_->SelectAll();
+    }
+}
+
+void AddressBreadcrumbBar::SetSearchQueryText(std::wstring query, bool notify) {
+    if (search_edit_box_) {
+        search_edit_box_->SetText(std::move(query), notify);
+    }
+}
+
+std::wstring AddressBreadcrumbBar::GetSearchQueryText() const {
+    return search_edit_box_ ? search_edit_box_->GetText() : std::wstring{};
+}
+
+// ============================================================================
+// Breadcrumb Path Decomposition & Terminal Command Detection
+// ============================================================================
+
+std::vector<BreadcrumbSegment> AddressBreadcrumbBar::BuildBreadcrumbSegments(
+    std::wstring_view path) {
+    std::vector<BreadcrumbSegment> out;
+    const std::wstring stripped = os::FileSystemUtils::StripExtendedLengthPrefix(path);
+
+    BreadcrumbSegment root_seg{};
+    root_seg.label = std::wstring(Tr(StringId::FileMgrThisPc));
+    root_seg.target_path = shell_view::kVirtualPathThisPc;
+    root_seg.has_chevron = true;
+
+    if (stripped.empty() ||
+        stripped == shell_view::kVirtualPathThisPc ||
+        stripped == shell_view::kClsidThisPc) {
+        out.push_back(std::move(root_seg));
+        return out;
+    }
+
+    if (stripped == shell_view::kVirtualPathRecycleBin ||
+        stripped == shell_view::kClsidRecycleBin) {
+        BreadcrumbSegment rb_seg{};
+        rb_seg.label = std::wstring(Tr(StringId::FileMgrRecycleBin));
+        rb_seg.target_path = shell_view::kVirtualPathRecycleBin;
+        rb_seg.has_chevron = false;
+        out.push_back(std::move(rb_seg));
+        return out;
+    }
+
+    if (stripped == shell_view::kVirtualPathDesktop) {
+        BreadcrumbSegment desk_seg{};
+        desk_seg.label = TrZhEn(L"桌面", L"Desktop");
+        desk_seg.target_path = shell_view::kVirtualPathDesktop;
+        desk_seg.has_chevron = true;
+        out.push_back(std::move(desk_seg));
+        return out;
+    }
+
+    // Physical drive path (e.g. "C:\Users\Downloads")
+    if (stripped.size() >= 2 && stripped[1] == L':') {
+        out.push_back(root_seg);
+
+        const wchar_t drive_letter = static_cast<wchar_t>(std::towupper(stripped[0]));
+        std::wstring drive_root = {drive_letter, L':', L'\\'};
+
+        BreadcrumbSegment drive_seg{};
+        drive_seg.label = TabBarController::ResolvePathDisplayTitle(drive_root);
+        drive_seg.target_path = drive_root;
+        drive_seg.has_chevron = true;
+        out.push_back(std::move(drive_seg));
+
+        size_t pos = 2;
+        while (pos < stripped.size() && (stripped[pos] == L'\\' || stripped[pos] == L'/')) {
+            ++pos;
+        }
+
+        std::wstring accum = drive_root;
+        while (pos < stripped.size()) {
+            size_t next_sep = stripped.find_first_of(L"\\/", pos);
+            if (next_sep == std::wstring::npos) {
+                next_sep = stripped.size();
+            }
+            const std::wstring part = stripped.substr(pos, next_sep - pos);
+            if (!part.empty()) {
+                if (!accum.empty() && accum.back() != L'\\') {
+                    accum.push_back(L'\\');
+                }
+                accum.append(part);
+
+                BreadcrumbSegment folder_seg{};
+                folder_seg.label = part;
+                folder_seg.target_path = accum;
+                folder_seg.has_chevron = true;
+                out.push_back(std::move(folder_seg));
+            }
+            pos = next_sep + 1;
+        }
+        return out;
+    }
+
+    // UNC Share Path ("\\Server\Share\Folder")
+    if (stripped.size() >= 2 && stripped[0] == L'\\' && stripped[1] == L'\\') {
+        size_t pos = 2;
+        std::wstring accum = L"\\";
+        while (pos < stripped.size()) {
+            size_t next_sep = stripped.find_first_of(L"\\/", pos);
+            if (next_sep == std::wstring::npos) {
+                next_sep = stripped.size();
+            }
+            const std::wstring part = stripped.substr(pos, next_sep - pos);
+            if (!part.empty()) {
+                accum.push_back(L'\\');
+                accum.append(part);
+
+                BreadcrumbSegment seg{};
+                seg.label = part;
+                seg.target_path = accum;
+                seg.has_chevron = true;
+                out.push_back(std::move(seg));
+            }
+            pos = next_sep + 1;
+        }
+        return out;
+    }
+
+    // Fallback single segment
+    BreadcrumbSegment single{};
+    single.label = TabBarController::ResolvePathDisplayTitle(stripped);
+    single.target_path = stripped;
+    single.has_chevron = false;
+    out.push_back(std::move(single));
+    return out;
+}
+
+bool AddressBreadcrumbBar::IsTerminalLaunchCommand(
+    std::wstring_view trimmed_input,
+    std::wstring* out_executable) {
+    if (trimmed_input.empty() || ContainsControlChars(trimmed_input)) {
+        return false;
+    }
+    // Strictly allowlist bare terminal executable tokens only (zero extra arguments/metacharacters).
+    const std::wstring lower = ToLowerWide(trimmed_input);
+    if (lower == L"cmd" || lower == L"cmd.exe") {
+        if (out_executable) *out_executable = L"cmd.exe";
+        return true;
+    }
+    if (lower == L"powershell" || lower == L"powershell.exe") {
+        if (out_executable) *out_executable = L"powershell.exe";
+        return true;
+    }
+    if (lower == L"pwsh" || lower == L"pwsh.exe") {
+        if (out_executable) *out_executable = L"pwsh.exe";
+        return true;
+    }
+    if (lower == L"wt" || lower == L"wt.exe") {
+        if (out_executable) *out_executable = L"wt.exe";
+        return true;
+    }
+    return false;
+}
+
+void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
+    ExitAddressEditMode(false);
+    DismissSubfolderPopup();
+
+    std::wstring trimmed = TrimWideWhitespace(raw_input);
+    if (trimmed.empty() || trimmed.size() > 32767 || ContainsControlChars(trimmed)) {
+        return;
+    }
+
+    // 1. Check Strict Bare-Command Terminal Launch (cmd / powershell / pwsh / wt)
+    std::wstring term_exe;
+    if (IsTerminalLaunchCommand(trimmed, &term_exe)) {
+        std::wstring work_dir = ResolvePhysicalWorkingDirectoryForTerminal(current_path_);
+        // Guard against embedded quotes or control chars in working directory
+        if (work_dir.find(L'"') != std::wstring::npos || ContainsControlChars(work_dir)) {
+            work_dir = os::ProcessLauncher::ExpandEnvStrings(L"%USERPROFILE%");
+        }
+
+        os::LaunchRequest req{};
+        req.target = term_exe;
+        req.kind = os::LaunchTargetKind::Win32App;
+
+        if (term_exe == L"wt.exe") {
+            // Escape ';' as '\;' (wt.exe splits subcommands on ';' even inside quotes) and
+            // append '.' if work_dir ends with '\' so CommandLineToArgvW won't escape '\"'.
+            std::wstring wt_dir;
+            wt_dir.reserve(work_dir.size() + 4);
+            for (const wchar_t ch : work_dir) {
+                if (ch == L';') {
+                    wt_dir += L"\\;";
+                } else {
+                    wt_dir.push_back(ch);
+                }
+            }
+            if (wt_dir.ends_with(L'\\')) {
+                wt_dir.push_back(L'.');
+            }
+            req.working_dir = work_dir;
+            req.arguments = L"-d \"" + wt_dir + L"\"";
+        } else if (term_exe == L"cmd.exe" && work_dir.starts_with(L"\\\\")) {
+            // cmd.exe rejects UNC paths as lpCurrentDirectory; mount safely via pushd.
+            // Skip pushd if UNC path contains '%' to prevent cmd.exe %VAR% expansion.
+            std::wstring unc_dir = work_dir;
+            while (unc_dir.size() > 2 && unc_dir.back() == L'\\') {
+                unc_dir.pop_back();
+            }
+            if (unc_dir.find(L'%') == std::wstring::npos) {
+                req.working_dir = os::ProcessLauncher::ExpandEnvStrings(L"%SystemRoot%\\System32");
+                req.arguments = L"/k pushd \"" + unc_dir + L"\"";
+            } else {
+                req.working_dir = os::ProcessLauncher::ExpandEnvStrings(L"%USERPROFILE%");
+            }
+        } else {
+            req.working_dir = std::move(work_dir);
+        }
+
+        os::ProcessLauncher::LaunchAsync(std::move(req));
+        return;
+    }
+
+    // Strip matching outer double quotes (e.g. paths copied via Ctrl+Shift+C and pasted here)
+    if (trimmed.size() >= 2 && trimmed.front() == L'"' && trimmed.back() == L'"') {
+        trimmed = TrimWideWhitespace(std::wstring_view(trimmed).substr(1, trimmed.size() - 2));
+        if (trimmed.empty()) {
+            return;
+        }
+    }
+
+    // 2. Check Virtual Aliases & Known Shell Paths
+    const std::wstring lower = ToLowerWide(trimmed);
+    if (lower == L"此电脑" || lower == L"本機" || lower == L"此電腦" ||
+        lower == L"this pc" || lower == L"shell:mycomputerfolder" ||
+        lower == L"shell:thispcdesktopfolder" ||
+        EqualsCaseInsensitiveAsciiW(trimmed, shell_view::kClsidThisPc)) {
+        if (on_navigate_) on_navigate_(shell_view::kVirtualPathThisPc);
+        return;
+    }
+    if (lower == L"回收站" || lower == L"資源回收筒" ||
+        lower == L"recycle bin" || lower == L"shell:recyclebinfolder" ||
+        EqualsCaseInsensitiveAsciiW(trimmed, shell_view::kClsidRecycleBin)) {
+        if (on_navigate_) on_navigate_(shell_view::kVirtualPathRecycleBin);
+        return;
+    }
+    if (lower == L"桌面" || lower == L"desktop" || lower == L"shell:desktop") {
+        if (on_navigate_) on_navigate_(shell_view::kVirtualPathDesktop);
+        return;
+    }
+
+    // 3. Expand Environment Variables (%appdata%, %temp%, %userprofile%, etc.)
+    std::wstring expanded = os::ProcessLauncher::ExpandEnvStrings(trimmed);
+    if (expanded.size() == 2 && expanded[1] == L':') {
+        expanded.push_back(L'\\');
+    }
+
+    // 4. Resolve general shell:* / ::{...} namespace aliases & external system hosts
+    if (IsExternalShellAddressPath(expanded)) {
+        os::ProcessLauncher::OpenUriAsync(expanded);
+        return;
+    }
+
+    if (StartsWithCaseInsensitiveAsciiW(expanded, L"shell:") || expanded.starts_with(L"::{")) {
+        if (EqualsCaseInsensitiveAsciiW(expanded, shell_view::kVirtualPathDesktop)) {
+            if (on_navigate_) on_navigate_(shell_view::kVirtualPathDesktop);
+            return;
+        }
+        if (EqualsCaseInsensitiveAsciiW(expanded, shell_view::kVirtualPathThisPc) ||
+            EqualsCaseInsensitiveAsciiW(expanded, L"shell:ThisPCDesktopFolder") ||
+            EqualsCaseInsensitiveAsciiW(expanded, shell_view::kClsidThisPc) ||
+            EqualsCaseInsensitiveAsciiW(expanded, L"shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")) {
+            if (on_navigate_) on_navigate_(shell_view::kVirtualPathThisPc);
+            return;
+        }
+        if (EqualsCaseInsensitiveAsciiW(expanded, shell_view::kVirtualPathRecycleBin) ||
+            EqualsCaseInsensitiveAsciiW(expanded, shell_view::kClsidRecycleBin) ||
+            EqualsCaseInsensitiveAsciiW(expanded, L"shell:::{645FF040-5081-101B-9F08-00AA002F954E}")) {
+            if (on_navigate_) on_navigate_(shell_view::kVirtualPathRecycleBin);
+            return;
+        }
+        if (EqualsCaseInsensitiveAsciiW(expanded, shell_view::kVirtualPathNetwork) ||
+            EqualsCaseInsensitiveAsciiW(expanded, shell_view::kClsidNetwork) ||
+            EqualsCaseInsensitiveAsciiW(expanded, L"shell:::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}")) {
+            if (on_navigate_) on_navigate_(shell_view::kVirtualPathNetwork);
+            return;
+        }
+
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        if (SUCCEEDED(::SHParseDisplayName(expanded.c_str(), nullptr, &pidl, 0, nullptr)) &&
+            pidl != nullptr) {
+            PWSTR psz_parsing = nullptr;
+            std::wstring parsing_name;
+            if (SUCCEEDED(::SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING, &psz_parsing)) &&
+                psz_parsing != nullptr) {
+                parsing_name.assign(psz_parsing);
+                ::CoTaskMemFree(psz_parsing);
+            }
+
+            if (EqualsCaseInsensitiveAsciiW(parsing_name, shell_view::kClsidThisPc)) {
+                ::CoTaskMemFree(pidl);
+                if (on_navigate_) on_navigate_(shell_view::kVirtualPathThisPc);
+                return;
+            }
+            if (EqualsCaseInsensitiveAsciiW(parsing_name, shell_view::kClsidRecycleBin)) {
+                ::CoTaskMemFree(pidl);
+                if (on_navigate_) on_navigate_(shell_view::kVirtualPathRecycleBin);
+                return;
+            }
+            if (EqualsCaseInsensitiveAsciiW(parsing_name, shell_view::kClsidNetwork)) {
+                ::CoTaskMemFree(pidl);
+                if (on_navigate_) on_navigate_(shell_view::kVirtualPathNetwork);
+                return;
+            }
+            if (IsExternalShellAddressPath(parsing_name)) {
+                ::CoTaskMemFree(pidl);
+                os::ProcessLauncher::OpenUriAsync(expanded);
+                return;
+            }
+
+            PWSTR psz_fs_path = nullptr;
+            std::wstring fs_path;
+            if (SUCCEEDED(::SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH, &psz_fs_path)) &&
+                psz_fs_path != nullptr) {
+                fs_path.assign(psz_fs_path);
+                ::CoTaskMemFree(psz_fs_path);
+            }
+            ::CoTaskMemFree(pidl);
+
+            if (!fs_path.empty()) {
+                PWSTR desk_ptr = nullptr;
+                if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_Desktop, KF_FLAG_DEFAULT, nullptr, &desk_ptr)) &&
+                    desk_ptr != nullptr) {
+                    const std::wstring personal_desk(desk_ptr);
+                    ::CoTaskMemFree(desk_ptr);
+                    if (!personal_desk.empty() &&
+                        HashNormalizedPathFnv1a64(DirectoryEnumerator::NormalizeDirectoryPath(fs_path)) ==
+                            HashNormalizedPathFnv1a64(DirectoryEnumerator::NormalizeDirectoryPath(personal_desk))) {
+                        if (on_navigate_) {
+                            on_navigate_(shell_view::kVirtualPathDesktop);
+                        }
+                        return;
+                    }
+                }
+                expanded = std::move(fs_path);
+            }
+        }
+    }
+
+    // Browse .zip natively inside LiteShell when enabled; launch non-zip archives externally.
+    if (HasArchiveFileExtension(expanded)) {
+        const bool browse_zip = ZipArchiveReader::HasZipExtension(expanded) &&
+                                ZipArchiveReader::ShouldBrowseZipInLiteShell();
+        if (!browse_zip) {
+            os::LaunchRequest req{};
+            req.target = expanded;
+            req.kind = os::LaunchTargetKind::AutoDetect;
+            os::ProcessLauncher::LaunchAsync(std::move(req));
+            return;
+        }
+    }
+
+    if (on_navigate_) {
+        on_navigate_(expanded);
+    }
+}
+
+std::optional<std::wstring> AddressBreadcrumbBar::HitTestBreadcrumbDropTarget(
+    PointF window_pos_dip) const {
+    if (address_edit_mode_) {
+        return std::nullopt;
+    }
+    const PointF local_pt = WindowToLocal(window_pos_dip);
+    if (breadcrumb_box_rect_local_.IsEmpty() || !breadcrumb_box_rect_local_.Contains(local_pt)) {
+        return std::nullopt;
+    }
+
+    for (size_t i = first_visible_segment_index_; i < segments_.size(); ++i) {
+        const auto& seg = segments_[i];
+        if (!seg.capsule_rect_local.IsEmpty() && seg.capsule_rect_local.Contains(local_pt)) {
+            if (!seg.target_path.empty() &&
+                seg.target_path != shell_view::kVirtualPathThisPc &&
+                seg.target_path != shell_view::kClsidThisPc &&
+                seg.target_path != shell_view::kVirtualPathRecycleBin &&
+                !ZipArchiveReader::SplitZipVirtualPath(seg.target_path).has_value()) {
+                return seg.target_path;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// ============================================================================
+// Layout & Rendering
+// ============================================================================
+
+void AddressBreadcrumbBar::Arrange(const RectF& final_rect_dip) {
+    Widget::Arrange(final_rect_dip);
+
+    const RectF local = GetLocalBounds();
+    const float nav_y = (local.Height() - kNavButtonSizeDip) * 0.5f;
+    const float box_y = (local.Height() - kInnerControlHeightDip) * 0.5f;
+
+    float x = 10.0f;
+    auto place_btn = [&](const std::shared_ptr<ui::ButtonControl>& btn) {
+        if (btn) {
+            btn->Arrange(RectF::FromXYWH(x, nav_y, kNavButtonSizeDip, kNavButtonSizeDip));
+            x += kNavButtonSizeDip + 4.0f;
+        }
+    };
+
+    place_btn(btn_back_);
+    place_btn(btn_forward_);
+    place_btn(btn_up_);
+    place_btn(btn_refresh_);
+
+    float right_cursor = local.Width() - 10.0f;
+    if (show_inline_actions_) {
+        const float right_preview_x = right_cursor - kNavButtonSizeDip;
+        if (btn_preview_toggle_) {
+            btn_preview_toggle_->Arrange(
+                RectF::FromXYWH(right_preview_x, nav_y, kNavButtonSizeDip, kNavButtonSizeDip));
+        }
+        const float actions_w =
+            (I18n::GetLanguage() == Language::EnUS) ? 78.0f : kActionsButtonWidthDip;
+        const float actions_x = right_preview_x - 4.0f - actions_w;
+        if (btn_actions_) {
+            btn_actions_->Arrange(
+                RectF::FromXYWH(actions_x, box_y, actions_w, kInnerControlHeightDip));
+        }
+        right_cursor = actions_x - 8.0f;
+    }
+
+    const float search_w = std::clamp(local.Width() * 0.24f, 176.0f, 280.0f);
+    const float search_x = right_cursor - search_w;
+    if (search_edit_box_) {
+        search_edit_box_->Arrange(
+            RectF::FromXYWH(search_x, box_y, search_w, kInnerControlHeightDip));
+    }
+
+    const float bc_right_limit = search_x - 8.0f;
+    recycle_divider_x_ = 0.0f;
+    BrushAndFontCache* brushes = (GetHost() != nullptr) ? GetHost()->GetBrushes() : nullptr;
+
+    if (recycle_actions_visible_ && btn_recycle_empty_ && btn_recycle_restore_) {
+        auto measure_action_btn_w = [&](const std::shared_ptr<ui::ButtonControl>& btn) -> float {
+            const std::wstring& text = btn->GetText();
+            float text_w = 0.0f;
+            if (brushes != nullptr && !text.empty()) {
+                auto layout = brushes->CreateTextLayout(
+                    text,
+                    btn->GetTextFormatRole(),
+                    600.0f,
+                    kInnerControlHeightDip,
+                    false);
+                if (layout) {
+                    DWRITE_TEXT_METRICS tm{};
+                    if (SUCCEEDED(layout->GetMetrics(&tm))) {
+                        text_w = std::ceil(tm.widthIncludingTrailingWhitespace);
+                    }
+                }
+            }
+            if (text_w <= 1.0f && !text.empty()) {
+                text_w = static_cast<float>(DirectoryEnumerator::ComputeVisualLengthWeight(text)) * 8.0f + 6.0f;
+            }
+            constexpr float kRecycleIconDip = 13.5f;
+            return btn->GetPadding().Horizontal() + kRecycleIconDip + btn->GetIconTextGap() + text_w + 4.0f;
+        };
+
+        const float empty_full_w = measure_action_btn_w(btn_recycle_empty_);
+        const float restore_full_w = measure_action_btn_w(btn_recycle_restore_);
+        constexpr float kDividerLead = 2.0f;
+        constexpr float kDividerTrail = 6.0f;
+        constexpr float kBtnGap = 4.0f;
+        constexpr float kAfterActionsGap = 8.0f;
+        constexpr float kMinBreadcrumbForActions = 104.0f;
+        const float avail_for_actions = bc_right_limit - (x + kMinBreadcrumbForActions);
+        const float full_group_w =
+            kDividerLead + kDividerTrail + empty_full_w + kBtnGap + restore_full_w + kAfterActionsGap;
+        const float compact_group_w =
+            kDividerLead + kDividerTrail + kNavButtonSizeDip * 2.0f + kBtnGap + kAfterActionsGap;
+
+        if (avail_for_actions >= full_group_w) {
+            recycle_divider_x_ = x + kDividerLead;
+            float act_x = recycle_divider_x_ + kDividerTrail;
+            btn_recycle_empty_->SetContentLayout(ui::ButtonContentLayout::IconAndTextHorizontal);
+            btn_recycle_restore_->SetContentLayout(ui::ButtonContentLayout::IconAndTextHorizontal);
+            btn_recycle_empty_->SetVisible(true);
+            btn_recycle_restore_->SetVisible(true);
+
+            btn_recycle_empty_->Arrange(
+                RectF::FromXYWH(act_x, box_y, empty_full_w, kInnerControlHeightDip));
+            act_x += empty_full_w + kBtnGap;
+            btn_recycle_restore_->Arrange(
+                RectF::FromXYWH(act_x, box_y, restore_full_w, kInnerControlHeightDip));
+            x = act_x + restore_full_w + kAfterActionsGap;
+        } else if (avail_for_actions >= compact_group_w) {
+            recycle_divider_x_ = x + kDividerLead;
+            float act_x = recycle_divider_x_ + kDividerTrail;
+            btn_recycle_empty_->SetContentLayout(ui::ButtonContentLayout::IconOnly);
+            btn_recycle_restore_->SetContentLayout(ui::ButtonContentLayout::IconOnly);
+            btn_recycle_empty_->SetVisible(true);
+            btn_recycle_restore_->SetVisible(true);
+
+            btn_recycle_empty_->Arrange(
+                RectF::FromXYWH(act_x, nav_y, kNavButtonSizeDip, kNavButtonSizeDip));
+            act_x += kNavButtonSizeDip + kBtnGap;
+            btn_recycle_restore_->Arrange(
+                RectF::FromXYWH(act_x, nav_y, kNavButtonSizeDip, kNavButtonSizeDip));
+            x = act_x + kNavButtonSizeDip + kAfterActionsGap;
+        } else {
+            btn_recycle_empty_->SetVisible(false);
+            btn_recycle_restore_->SetVisible(false);
+            x += 6.0f;
+        }
+    } else {
+        if (btn_recycle_empty_) {
+            btn_recycle_empty_->SetVisible(false);
+        }
+        if (btn_recycle_restore_) {
+            btn_recycle_restore_->SetVisible(false);
+        }
+        x += 6.0f;
+    }
+
+    const float bc_right = (std::max)(x + 88.0f, bc_right_limit);
+    breadcrumb_box_rect_local_ = RectF::FromXYWH(x, box_y, bc_right - x, kInnerControlHeightDip);
+
+    if (address_edit_box_) {
+        address_edit_box_->Arrange(breadcrumb_box_rect_local_);
+    }
+
+    RebuildSegmentLayout(brushes);
+}
+
+void AddressBreadcrumbBar::RebuildSegmentLayout(BrushAndFontCache* brushes) {
+    overflow_capsule_rect_local_ = {};
+    overflow_separator_rect_local_ = {};
+    first_visible_segment_index_ = 0;
+
+    if (segments_.empty() || breadcrumb_box_rect_local_.IsEmpty()) {
+        for (auto& seg : segments_) {
+            seg.capsule_rect_local = {};
+            seg.chevron_rect_local = {};
+        }
+        hovered_segment_index_.reset();
+        hovered_segment_chevron_ = false;
+        hovered_overflow_capsule_ = false;
+        return;
+    }
+
+    constexpr float kLeftPad = 32.0f; // Leave space for leading 16 DIP folder/location icon
+    constexpr float kChevronWidth = 18.0f;
+    constexpr float kOverflowCapsuleWidth = 28.0f;
+    constexpr float kMinSingleCapsuleWidth = 24.0f;
+
+    const float start_x = breadcrumb_box_rect_local_.left + kLeftPad;
+    const float top_y = breadcrumb_box_rect_local_.top + 3.0f;
+    const float pill_h = (std::max)(0.0f, breadcrumb_box_rect_local_.Height() - 6.0f);
+    const float max_right = breadcrumb_box_rect_local_.right - 22.0f;
+    const float hard_right = breadcrumb_box_rect_local_.right - 6.0f;
+
+    const size_t n = segments_.size();
+    std::vector<float> cap_widths(n, 28.0f);
+    for (size_t i = 0; i < n; ++i) {
+        float text_w = 0.0f;
+        if (brushes != nullptr) {
+            auto layout = brushes->CreateTextLayout(
+                segments_[i].label,
+                TextFormatRole::Body,
+                400.0f,
+                (std::max)(1.0f, pill_h),
+                false);
+            if (layout) {
+                DWRITE_TEXT_METRICS tm{};
+                if (SUCCEEDED(layout->GetMetrics(&tm))) {
+                    text_w = tm.widthIncludingTrailingWhitespace;
+                }
+            }
+        }
+        if (text_w <= 1.0f) {
+            text_w = static_cast<float>(
+                         DirectoryEnumerator::ComputeVisualLengthWeight(segments_[i].label)) *
+                     7.2f;
+        }
+        cap_widths[i] = std::clamp(text_w + 16.0f, 28.0f, 210.0f);
+    }
+
+    auto compute_suffix_width = [&](size_t first_idx) noexcept -> float {
+        float w = 0.0f;
+        for (size_t i = first_idx; i < n; ++i) {
+            w += cap_widths[i];
+            if (i + 1 < n && segments_[i].has_chevron) {
+                w += kChevronWidth;
+            }
+        }
+        return w;
+    };
+
+    float cur_x = start_x;
+    if (n > 1 && start_x + compute_suffix_width(0) > max_right) {
+        const float full_prefix_end_x = start_x + kOverflowCapsuleWidth + kChevronWidth;
+        size_t first_visible = n - 1;
+        for (size_t k = n - 1; k >= 1; --k) {
+            if (full_prefix_end_x + compute_suffix_width(k) <= max_right) {
+                first_visible = k;
+            } else {
+                break;
+            }
+        }
+        first_visible_segment_index_ = first_visible;
+
+        for (size_t i = 0; i < first_visible; ++i) {
+            segments_[i].capsule_rect_local = {};
+            segments_[i].chevron_rect_local = {};
+        }
+
+        if (max_right - full_prefix_end_x >= kMinSingleCapsuleWidth) {
+            overflow_capsule_rect_local_ =
+                RectF::FromXYWH(cur_x, top_y, kOverflowCapsuleWidth, pill_h);
+            cur_x += kOverflowCapsuleWidth;
+            overflow_separator_rect_local_ =
+                RectF::FromXYWH(cur_x, top_y, kChevronWidth, pill_h);
+            cur_x += kChevronWidth;
+        } else {
+            const float compact_overflow_w = std::clamp(
+                hard_right - cur_x - kMinSingleCapsuleWidth,
+                18.0f,
+                kOverflowCapsuleWidth);
+            overflow_capsule_rect_local_ =
+                RectF::FromXYWH(cur_x, top_y, compact_overflow_w, pill_h);
+            cur_x += compact_overflow_w;
+            overflow_separator_rect_local_ = {};
+        }
+    }
+
+    for (size_t i = first_visible_segment_index_; i < n; ++i) {
+        auto& seg = segments_[i];
+        float cap_w = cap_widths[i];
+
+        if (i == first_visible_segment_index_ && i + 1 == n) {
+            if (cur_x + cap_w > max_right) {
+                cap_w = (std::max)(kMinSingleCapsuleWidth, max_right - cur_x);
+            }
+            if (cur_x + cap_w > hard_right) {
+                cap_w = (std::max)(0.0f, hard_right - cur_x);
+            }
+        }
+
+        if (cap_w <= 0.0f) {
+            seg.capsule_rect_local = {};
+            seg.chevron_rect_local = {};
+            continue;
+        }
+
+        seg.capsule_rect_local = RectF::FromXYWH(cur_x, top_y, cap_w, pill_h);
+        cur_x += cap_w;
+
+        if (seg.has_chevron && cur_x + kChevronWidth <= hard_right) {
+            seg.chevron_rect_local = RectF::FromXYWH(cur_x, top_y, kChevronWidth, pill_h);
+            cur_x += kChevronWidth;
+        } else {
+            seg.chevron_rect_local = {};
+        }
+    }
+
+    if (overflow_capsule_rect_local_.IsEmpty()) {
+        hovered_overflow_capsule_ = false;
+    }
+    if (hovered_segment_index_.has_value()) {
+        const size_t hov_idx = *hovered_segment_index_;
+        if (hov_idx < first_visible_segment_index_ ||
+            hov_idx >= n ||
+            segments_[hov_idx].capsule_rect_local.IsEmpty()) {
+            hovered_segment_index_.reset();
+            hovered_segment_chevron_ = false;
+        } else if (hovered_segment_chevron_ &&
+                   segments_[hov_idx].chevron_rect_local.IsEmpty()) {
+            hovered_segment_index_.reset();
+            hovered_segment_chevron_ = false;
+        }
+    }
+}
+
+void AddressBreadcrumbBar::OnPaint(const ui::PaintContext& ctx) {
+    if (!ctx.IsValid()) {
+        return;
+    }
+
+    const RectF local_bounds = GetLocalBounds();
+    const ColorRgba bg_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
+    const ColorRgba txt_pri_col = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
+    const bool is_dark_theme = (txt_pri_col.r > 0.5f);
+    const bool is_glass_mode = (bg_pri.a < 0.95f);
+
+    // Unified navigation deck surface matching the active tab in TabBarController above,
+    // finished with a crisp 1px BorderSubtle bottom separator before the main workspace body.
+    const ColorRgba bar_fill = is_glass_mode
+        ? (is_dark_theme ? ColorRgba{1.0f, 1.0f, 1.0f, 0.06f} : ColorRgba{1.0f, 1.0f, 1.0f, 0.44f})
+        : ctx.brushes->GetBrushColor(ThemeBrushRole::BgSurface);
+    if (auto* elev_brush = ctx.brushes->GetOrCreateSolidBrush(bar_fill)) {
+        ctx.dc->FillRectangle(
+            D2D1::RectF(local_bounds.left, local_bounds.top, local_bounds.right, local_bounds.bottom),
+            elev_brush);
+    }
+    if (auto* border_brush = ctx.brushes->GetBrush(ThemeBrushRole::BorderSubtle)) {
+        ctx.dc->DrawLine(
+            D2D1::Point2F(local_bounds.left, local_bounds.bottom - 0.5f),
+            D2D1::Point2F(local_bounds.right, local_bounds.bottom - 0.5f),
+            border_brush,
+            1.0f);
+        if (recycle_divider_x_ > 0.0f) {
+            constexpr float kDividerH = 18.0f;
+            const float div_top = (local_bounds.Height() - kDividerH) * 0.5f;
+            ctx.dc->DrawLine(
+                D2D1::Point2F(recycle_divider_x_, div_top),
+                D2D1::Point2F(recycle_divider_x_, div_top + kDividerH),
+                border_brush,
+                1.0f);
+        }
+    }
+
+    if (address_edit_mode_) {
+        return;
+    }
+
+    RebuildSegmentLayout(ctx.brushes);
+
+    // Draw sleek 34 DIP-tall rounded (6 DIP) Breadcrumb Address Box (translucent glass well + 1px BorderSubtle stroke)
+    const D2D1_ROUNDED_RECT box_rr = D2D1::RoundedRect(
+        D2D1::RectF(
+            breadcrumb_box_rect_local_.left,
+            breadcrumb_box_rect_local_.top,
+            breadcrumb_box_rect_local_.right,
+            breadcrumb_box_rect_local_.bottom),
+        6.0f,
+        6.0f);
+
+    ColorRgba box_fill = is_glass_mode
+        ? (is_dark_theme ? ColorRgba{0.0f, 0.0f, 0.0f, 0.20f} : ColorRgba{1.0f, 1.0f, 1.0f, 0.54f})
+        : ctx.brushes->GetBrushColor(ThemeBrushRole::BgElevated);
+    if (breadcrumb_box_hovered_) {
+        if (is_glass_mode) {
+            box_fill = is_dark_theme
+                ? ColorRgba{1.0f, 1.0f, 1.0f, 0.055f}
+                : ColorRgba{1.0f, 1.0f, 1.0f, 0.68f};
+        } else {
+            const ColorRgba hov = ctx.brushes->GetBrushColor(ThemeBrushRole::HoverOverlay);
+            box_fill = ColorRgba{
+                LerpFloat(box_fill.r, hov.r, std::clamp(hov.a * 0.5f, 0.0f, 0.08f)),
+                LerpFloat(box_fill.g, hov.g, std::clamp(hov.a * 0.5f, 0.0f, 0.08f)),
+                LerpFloat(box_fill.b, hov.b, std::clamp(hov.a * 0.5f, 0.0f, 0.08f)),
+                box_fill.a,
+            };
+        }
+    }
+    if (auto* bg_brush = ctx.brushes->GetOrCreateSolidBrush(box_fill)) {
+        ctx.dc->FillRoundedRectangle(box_rr, bg_brush);
+    }
+    if (auto* border_brush = ctx.brushes->GetBrush(ThemeBrushRole::BorderSubtle)) {
+        const RectF stroke_rc = breadcrumb_box_rect_local_.Deflate(ThicknessF{0.5f, 0.5f, 0.5f, 0.5f});
+        const D2D1_ROUNDED_RECT stroke_rr = D2D1::RoundedRect(
+            D2D1::RectF(stroke_rc.left, stroke_rc.top, stroke_rc.right, stroke_rc.bottom),
+            5.5f,
+            5.5f);
+        ctx.dc->DrawRoundedRectangle(stroke_rr, border_brush, 1.0f);
+    }
+
+    // Draw crisp leading 16 DIP path icon inside breadcrumb box
+    const RectF lead_icon_rc = RectF::FromXYWH(
+        breadcrumb_box_rect_local_.left + 8.0f,
+        breadcrumb_box_rect_local_.top,
+        20.0f,
+        breadcrumb_box_rect_local_.Height());
+    const FluentIconGlyph lead_glyph = TabBarController::ResolvePathIconGlyph(current_path_);
+    ID2D1Brush* lead_icon_brush = ctx.brushes->GetBrush(ThemeBrushRole::Accent);
+    if (lead_glyph == FluentIconGlyph::Folder || lead_glyph == FluentIconGlyph::FolderOpen) {
+        lead_icon_brush = ctx.brushes->GetOrCreateSolidBrush(
+            is_dark_theme ? ColorRgba::FromHex("#F5BA45") : ColorRgba::FromHex("#D9961A"));
+    }
+    if (lead_icon_brush != nullptr) {
+        ctx.brushes->DrawIconGlyph(ctx.dc, lead_glyph, lead_icon_rc, lead_icon_brush, 15.0f);
+    }
+
+    // Draw leading '...' overflow capsule and '>' separator when ancestor segments are elided
+    if (!overflow_capsule_rect_local_.IsEmpty()) {
+        if (hovered_overflow_capsule_) {
+            if (auto* hov_brush = ctx.brushes->GetBrush(ThemeBrushRole::HoverOverlay)) {
+                ctx.dc->FillRoundedRectangle(
+                    D2D1::RoundedRect(
+                        D2D1::RectF(
+                            overflow_capsule_rect_local_.left,
+                            overflow_capsule_rect_local_.top,
+                            overflow_capsule_rect_local_.right,
+                            overflow_capsule_rect_local_.bottom),
+                        5.0f,
+                        5.0f),
+                    hov_brush);
+            }
+        }
+        ctx.brushes->DrawIconGlyph(
+            ctx.dc,
+            FluentIconGlyph::More,
+            overflow_capsule_rect_local_,
+            hovered_overflow_capsule_ ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextSecondary,
+            13.5f);
+    }
+    if (!overflow_separator_rect_local_.IsEmpty()) {
+        ctx.brushes->DrawIconGlyph(
+            ctx.dc,
+            FluentIconGlyph::ChevronRight,
+            overflow_separator_rect_local_,
+            ThemeBrushRole::TextSecondary,
+            9.5f);
+    }
+
+    // Draw each visible breadcrumb capsule and '>' chevron
+    for (size_t i = first_visible_segment_index_; i < segments_.size(); ++i) {
+        const auto& seg = segments_[i];
+        if (seg.capsule_rect_local.IsEmpty()) {
+            continue;
+        }
+
+        const bool is_seg_hov = (hovered_segment_index_.has_value() && *hovered_segment_index_ == i);
+        if (is_seg_hov && !hovered_segment_chevron_) {
+            if (auto* hov_brush = ctx.brushes->GetBrush(ThemeBrushRole::HoverOverlay)) {
+                ctx.dc->FillRoundedRectangle(
+                    D2D1::RoundedRect(
+                        D2D1::RectF(
+                            seg.capsule_rect_local.left,
+                            seg.capsule_rect_local.top,
+                            seg.capsule_rect_local.right,
+                            seg.capsule_rect_local.bottom),
+                        5.0f,
+                        5.0f),
+                    hov_brush);
+            }
+        }
+
+        const bool is_last = (i + 1 == segments_.size());
+        auto layout = ctx.brushes->CreateTextLayout(
+            seg.label,
+            TextFormatRole::Body,
+            (std::max)(8.0f, seg.capsule_rect_local.Width() - 14.0f),
+            seg.capsule_rect_local.Height(),
+            true);
+        if (layout) {
+            if (auto* txt_brush = ctx.brushes->GetBrush(
+                    (is_last || (is_seg_hov && !hovered_segment_chevron_))
+                        ? ThemeBrushRole::TextPrimary
+                        : ThemeBrushRole::TextSecondary)) {
+                ctx.dc->DrawTextLayout(
+                    D2D1::Point2F(seg.capsule_rect_local.left + 8.0f, seg.capsule_rect_local.top),
+                    layout.Get(),
+                    txt_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
+
+        if (!seg.chevron_rect_local.IsEmpty()) {
+            if (is_seg_hov && hovered_segment_chevron_) {
+                if (auto* hov_brush = ctx.brushes->GetBrush(ThemeBrushRole::HoverOverlay)) {
+                    ctx.dc->FillRoundedRectangle(
+                        D2D1::RoundedRect(
+                            D2D1::RectF(
+                                seg.chevron_rect_local.left,
+                                seg.chevron_rect_local.top,
+                                seg.chevron_rect_local.right,
+                                seg.chevron_rect_local.bottom),
+                            5.0f,
+                            5.0f),
+                        hov_brush);
+                }
+            }
+            ctx.brushes->DrawIconGlyph(
+                ctx.dc,
+                FluentIconGlyph::ChevronRight,
+                seg.chevron_rect_local,
+                (is_seg_hov && hovered_segment_chevron_)
+                    ? ThemeBrushRole::TextPrimary
+                    : ThemeBrushRole::TextSecondary,
+                9.5f);
+        }
+    }
+}
+
+void AddressBreadcrumbBar::OnPaintOverlay(const ui::PaintContext& ctx) {
+    if (!ctx.IsValid()) {
+        return;
+    }
+
+    auto draw_win11_focus_bottom_bar = [&](const RectF& box_rc) {
+        if (box_rc.Width() <= 12.0f) {
+            return;
+        }
+        if (auto* accent = ctx.brushes->GetBrush(ThemeBrushRole::Accent)) {
+            const D2D1_ROUNDED_RECT focus_pill = D2D1::RoundedRect(
+                D2D1::RectF(
+                    box_rc.left + 3.0f,
+                    box_rc.bottom - 2.0f,
+                    box_rc.right - 3.0f,
+                    box_rc.bottom),
+                1.0f,
+                1.0f);
+            ctx.dc->FillRoundedRectangle(focus_pill, accent);
+        }
+    };
+
+    if (address_edit_mode_ && address_edit_box_ && address_edit_box_->IsVisible()) {
+        draw_win11_focus_bottom_bar(breadcrumb_box_rect_local_);
+    }
+    if (search_edit_box_ && search_edit_box_->IsVisible() && search_edit_box_->IsFocused()) {
+        draw_win11_focus_bottom_bar(search_edit_box_->GetBounds());
+    }
+}
+
+void AddressBreadcrumbBar::OnMouseMove(ui::MouseEvent& event) {
+    if (address_edit_mode_) {
+        return;
+    }
+
+    const PointF pt = event.local_pos_dip;
+    std::optional<size_t> new_hov_idx;
+    bool new_hov_chev = false;
+    bool new_hov_overflow = false;
+    const bool new_box_hov =
+        !breadcrumb_box_rect_local_.IsEmpty() && breadcrumb_box_rect_local_.Contains(pt);
+
+    if (new_box_hov) {
+        if (!overflow_capsule_rect_local_.IsEmpty() &&
+            overflow_capsule_rect_local_.Contains(pt)) {
+            new_hov_overflow = true;
+        } else {
+            for (size_t i = first_visible_segment_index_; i < segments_.size(); ++i) {
+                if (!segments_[i].capsule_rect_local.IsEmpty() &&
+                    segments_[i].capsule_rect_local.Contains(pt)) {
+                    new_hov_idx = i;
+                    new_hov_chev = false;
+                    break;
+                }
+                if (!segments_[i].chevron_rect_local.IsEmpty() &&
+                    segments_[i].chevron_rect_local.Contains(pt)) {
+                    new_hov_idx = i;
+                    new_hov_chev = true;
+                    break;
+                }
+            }
+        }
+
+        const bool over_non_edit_zone =
+            new_hov_overflow ||
+            new_hov_idx.has_value() ||
+            (!overflow_separator_rect_local_.IsEmpty() &&
+             overflow_separator_rect_local_.Contains(pt));
+        SetCursor(over_non_edit_zone ? ui::CursorType::Arrow : ui::CursorType::IBeam);
+    } else {
+        SetCursor(ui::CursorType::Arrow);
+    }
+
+    if (new_hov_idx != hovered_segment_index_ ||
+        new_hov_chev != hovered_segment_chevron_ ||
+        new_hov_overflow != hovered_overflow_capsule_ ||
+        new_box_hov != breadcrumb_box_hovered_) {
+        hovered_segment_index_ = new_hov_idx;
+        hovered_segment_chevron_ = new_hov_chev;
+        hovered_overflow_capsule_ = new_hov_overflow;
+        breadcrumb_box_hovered_ = new_box_hov;
+        Invalidate();
+    }
+}
+
+void AddressBreadcrumbBar::OnMouseLeave(ui::MouseEvent& event) {
+    (void)event;
+    if (hovered_segment_index_.has_value() ||
+        hovered_overflow_capsule_ ||
+        breadcrumb_box_hovered_) {
+        hovered_segment_index_.reset();
+        hovered_segment_chevron_ = false;
+        hovered_overflow_capsule_ = false;
+        breadcrumb_box_hovered_ = false;
+        Invalidate();
+    }
+    SetCursor(ui::CursorType::Arrow);
+}
+
+void AddressBreadcrumbBar::OnMouseDown(ui::MouseEvent& event) {
+    if (address_edit_mode_ ||
+        (event.button != ui::MouseButton::Left && event.button != ui::MouseButton::Middle)) {
+        return;
+    }
+
+    const PointF pt = event.local_pos_dip;
+    if (breadcrumb_box_rect_local_.IsEmpty() || !breadcrumb_box_rect_local_.Contains(pt)) {
+        return;
+    }
+
+    if (!overflow_capsule_rect_local_.IsEmpty() && overflow_capsule_rect_local_.Contains(pt)) {
+        if (event.button == ui::MouseButton::Left) {
+            OpenOverflowPopup();
+        }
+        event.handled = true;
+        return;
+    }
+
+    if (!overflow_separator_rect_local_.IsEmpty() && overflow_separator_rect_local_.Contains(pt)) {
+        event.handled = true;
+        return;
+    }
+
+    const bool open_in_new_tab =
+        (event.button == ui::MouseButton::Middle) ||
+        ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl);
+
+    for (size_t i = first_visible_segment_index_; i < segments_.size(); ++i) {
+        if (!segments_[i].capsule_rect_local.IsEmpty() &&
+            segments_[i].capsule_rect_local.Contains(pt)) {
+            if (!segments_[i].target_path.empty()) {
+                if (open_in_new_tab && on_navigate_new_tab_) {
+                    on_navigate_new_tab_(segments_[i].target_path);
+                } else if (on_navigate_) {
+                    on_navigate_(segments_[i].target_path);
+                }
+            }
+            event.handled = true;
+            return;
+        }
+        if (event.button == ui::MouseButton::Left &&
+            !segments_[i].chevron_rect_local.IsEmpty() &&
+            segments_[i].chevron_rect_local.Contains(pt)) {
+            RequestChevronSubfolderPopup(i);
+            event.handled = true;
+            return;
+        }
+    }
+
+    if (event.button == ui::MouseButton::Left) {
+        // Clicked blank space inside the breadcrumb box -> switch to text edit mode
+        EnterAddressEditMode();
+        event.handled = true;
+    }
+}
+
+void AddressBreadcrumbBar::OnMouseUp(ui::MouseEvent& event) {
+    (void)event;
+}
+
+void AddressBreadcrumbBar::OpenOverflowPopup() {
+    ++pending_chevron_request_id_;
+    if (first_visible_segment_index_ == 0 ||
+        segments_.empty() ||
+        overflow_capsule_rect_local_.IsEmpty()) {
+        DismissSubfolderPopup();
+        return;
+    }
+
+    const size_t omitted_count = (std::min)(first_visible_segment_index_, segments_.size());
+    std::vector<std::pair<std::wstring, std::wstring>> omitted_items;
+    omitted_items.reserve(omitted_count);
+    for (size_t i = 0; i < omitted_count; ++i) {
+        if (!segments_[i].target_path.empty()) {
+            omitted_items.emplace_back(segments_[i].label, segments_[i].target_path);
+        }
+    }
+    if (omitted_items.empty()) {
+        DismissSubfolderPopup();
+        return;
+    }
+
+    if (overlay_container_ == nullptr && GetParent() != nullptr) {
+        BindPopupOverlayContainer(GetParent());
+    }
+    if (!subfolder_overlay_ || overlay_container_ == nullptr) {
+        return;
+    }
+
+    const RectF window_bounds = GetWindowBounds();
+    const PointF anchor_win{
+        window_bounds.left + overflow_capsule_rect_local_.left,
+        window_bounds.bottom + 2.0f,
+    };
+    subfolder_overlay_->OpenAtAnchor(anchor_win, std::move(omitted_items));
+}
+
+void AddressBreadcrumbBar::RequestChevronSubfolderPopup(size_t segment_index) {
+    if (segment_index < first_visible_segment_index_ ||
+        segment_index >= segments_.size() ||
+        segments_[segment_index].chevron_rect_local.IsEmpty() ||
+        enumerator_ == nullptr) {
+        return;
+    }
+    const std::wstring parent_path = segments_[segment_index].target_path;
+    const uint64_t req_id = ++pending_chevron_request_id_;
+    const auto alive = alive_token_;
+
+    enumerator_->EnumerateSubfoldersAsync(
+        parent_path,
+        [this, alive, req_id, segment_index](
+            const std::wstring&,
+            std::vector<std::pair<std::wstring, std::wstring>> subfolders) {
+            if (!alive || !alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            if (req_id != pending_chevron_request_id_) {
+                return;
+            }
+            ShowSubfolderPopupOverlay(segment_index, std::move(subfolders));
+        });
+}
+
+void AddressBreadcrumbBar::ShowSubfolderPopupOverlay(
+    size_t segment_index,
+    std::vector<std::pair<std::wstring, std::wstring>> subfolders) {
+    if (segment_index < first_visible_segment_index_ ||
+        segment_index >= segments_.size() ||
+        segments_[segment_index].chevron_rect_local.IsEmpty() ||
+        subfolders.empty()) {
+        DismissSubfolderPopup();
+        return;
+    }
+
+    if (overlay_container_ == nullptr && GetParent() != nullptr) {
+        BindPopupOverlayContainer(GetParent());
+    }
+    if (!subfolder_overlay_ || overlay_container_ == nullptr) {
+        return;
+    }
+
+    const RectF chev_rc = segments_[segment_index].chevron_rect_local;
+    const PointF anchor_win = LocalToWindow(PointF{chev_rc.left, chev_rc.bottom + 4.0f});
+    subfolder_overlay_->OpenAtAnchor(anchor_win, std::move(subfolders));
+}
+
+} // namespace liteshell::modules::file_manager

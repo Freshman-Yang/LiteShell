@@ -1,0 +1,1935 @@
+#include "shell_view/PinnedItemsManager.h"
+#include "common/Hash.h"
+#include "common/I18n.h"
+#include "os/system/FileSystemUtils.h"
+#include "os/system/ProcessLauncher.h"
+#include "shell_view/DesktopNamespaceModel.h"
+#include "shell_view/Win11StartMenuMigrator.h"
+
+#include <appmodel.h>
+#include <cwctype>
+#include <propkey.h>
+#include <propsys.h>
+#include <shlobj.h>
+
+namespace liteshell::shell_view {
+
+namespace {
+
+[[nodiscard]] bool EndsWithIgnoreCase(std::wstring_view str, std::wstring_view suffix) noexcept {
+    if (str.size() < suffix.size()) {
+        return false;
+    }
+    const std::wstring_view tail = str.substr(str.size() - suffix.size());
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        wchar_t a = tail[i];
+        wchar_t b = suffix[i];
+        if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a - L'A' + L'a');
+        if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b - L'A' + L'a');
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool StartsWithIgnoreCase(std::wstring_view str, std::wstring_view prefix) noexcept {
+    if (str.size() < prefix.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        wchar_t a = str[i];
+        wchar_t b = prefix[i];
+        if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a - L'A' + L'a');
+        if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b - L'A' + L'a');
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool IsHostExecutablePath(std::wstring_view path) noexcept {
+    while (!path.empty() && (path.front() == L' ' || path.front() == L'\t' || path.front() == L'"')) {
+        path.remove_prefix(1);
+    }
+    while (!path.empty() && (path.back() == L' ' || path.back() == L'\t' || path.back() == L'"')) {
+        path.remove_suffix(1);
+    }
+    if (path.empty()) {
+        return false;
+    }
+    if (EqualsCaseInsensitiveAsciiW(path, kHostExecutableName)) {
+        return true;
+    }
+    const size_t suffix_len = std::wstring_view(kHostExecutableName).size();
+    if (path.size() > suffix_len &&
+        (path[path.size() - suffix_len - 1] == L'\\' ||
+         path[path.size() - suffix_len - 1] == L'/') &&
+        EndsWithIgnoreCase(path, kHostExecutableName)) {
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool IsExplorerExecutablePath(std::wstring_view path) noexcept {
+    while (!path.empty() && (path.front() == L' ' || path.front() == L'\t' || path.front() == L'"')) {
+        path.remove_prefix(1);
+    }
+    while (!path.empty() && (path.back() == L' ' || path.back() == L'\t' || path.back() == L'"')) {
+        path.remove_suffix(1);
+    }
+    return EqualsCaseInsensitiveAsciiW(path, L"explorer.exe") ||
+           EndsWithIgnoreCase(path, L"\\explorer.exe") ||
+           EndsWithIgnoreCase(path, L"/explorer.exe");
+}
+
+[[nodiscard]] bool IsFileManagerAumid(std::wstring_view aumid) noexcept {
+    return EqualsCaseInsensitiveAsciiW(aumid, kFileManagerAumid) ||
+           EqualsCaseInsensitiveAsciiW(aumid, L"Microsoft.Windows.Explorer");
+}
+
+[[nodiscard]] std::wstring TrimQuotesAndSpaces(std::wstring_view input) {
+    while (!input.empty() &&
+           (input.front() == L' ' || input.front() == L'\t' || input.front() == L'"')) {
+        input.remove_prefix(1);
+    }
+    while (!input.empty() &&
+           (input.back() == L' ' || input.back() == L'\t' || input.back() == L'"')) {
+        input.remove_suffix(1);
+    }
+    return std::wstring(input);
+}
+
+[[nodiscard]] std::wstring TryExtractAppsFolderAumid(std::wstring_view candidate) {
+    const std::wstring trimmed = TrimQuotesAndSpaces(candidate);
+    constexpr std::wstring_view kAppsFolderBackslash = L"shell:AppsFolder\\";
+    constexpr std::wstring_view kAppsFolderSlash = L"shell:AppsFolder/";
+    if (StartsWithIgnoreCase(trimmed, kAppsFolderBackslash)) {
+        return TrimQuotesAndSpaces(
+            std::wstring_view(trimmed).substr(kAppsFolderBackslash.size()));
+    }
+    if (StartsWithIgnoreCase(trimmed, kAppsFolderSlash)) {
+        return TrimQuotesAndSpaces(
+            std::wstring_view(trimmed).substr(kAppsFolderSlash.size()));
+    }
+    return {};
+}
+
+[[nodiscard]] std::string SanitizeCacheFileStem(std::string_view raw_id) {
+    std::string out;
+    out.reserve(raw_id.size());
+    for (const char ch : raw_id) {
+        const bool safe = (ch >= 'a' && ch <= 'z') ||
+                          (ch >= 'A' && ch <= 'Z') ||
+                          (ch >= '0' && ch <= '9') ||
+                          ch == '_' || ch == '-';
+        if (safe) {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] std::wstring ReadWindowTitleNonBlocking(HWND hwnd) {
+    if (!hwnd || !::IsWindow(hwnd)) {
+        return {};
+    }
+    wchar_t wnd_title[256]{};
+    // InternalGetWindowText reads the kernel window title directly without sending WM_GETTEXT
+    // across processes, preventing UI hangs if the target window is frozen/unresponsive.
+    const int len = ::InternalGetWindowText(hwnd, wnd_title, static_cast<int>(std::size(wnd_title)));
+    if (len > 0 && wnd_title[0] != L'\0') {
+        return std::wstring(wnd_title, static_cast<size_t>(len));
+    }
+    DWORD_PTR result = 0;
+    if (::SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXT,
+            std::size(wnd_title),
+            reinterpret_cast<LPARAM>(wnd_title),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            60,
+            &result) != 0 &&
+        wnd_title[0] != L'\0') {
+        return wnd_title;
+    }
+    return {};
+}
+
+[[nodiscard]] std::wstring CanonicalizeVirtualShellPath(std::wstring_view raw) {
+    constexpr std::wstring_view kClsidFileExplorer = L"::{52205FD8-5DFB-447D-801A-D0B52F2E83E1}";
+    constexpr std::wstring_view kClsidExplorerHome = L"::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}";
+    constexpr std::wstring_view kClsidQuickAccess = L"::{679F85CB-0220-4080-B29B-5540CC05AAB6}";
+    if (EqualsCaseInsensitiveAsciiW(raw, kClsidThisPc) ||
+        EqualsCaseInsensitiveAsciiW(raw, kVirtualPathThisPc) ||
+        EqualsCaseInsensitiveAsciiW(raw, kClsidFileExplorer) ||
+        EqualsCaseInsensitiveAsciiW(raw, kClsidExplorerHome) ||
+        EqualsCaseInsensitiveAsciiW(raw, kClsidQuickAccess)) {
+        return std::wstring(kVirtualPathThisPc);
+    }
+    if (raw == kClsidRecycleBin || raw == kVirtualPathRecycleBin) {
+        return std::wstring(kVirtualPathRecycleBin);
+    }
+    if (raw == kClsidUserFiles || raw == kVirtualPathUserFiles) {
+        return std::wstring(kVirtualPathUserFiles);
+    }
+    if (raw == kClsidNetwork || raw == kVirtualPathNetwork) {
+        return std::wstring(kVirtualPathNetwork);
+    }
+    if (IsControlPanelVirtualPath(raw)) {
+        return std::wstring(kVirtualPathControlPanel);
+    }
+    if (raw.size() == 2 && std::iswalpha(raw[0]) != 0 && raw[1] == L':') {
+        return std::wstring{static_cast<wchar_t>(::towupper(raw[0])), L':', L'\\'};
+    }
+    return std::wstring(raw);
+}
+
+[[nodiscard]] std::wstring ExtractStemDisplayName(std::wstring_view path_or_name) {
+    if (path_or_name.empty()) {
+        return L"App";
+    }
+    const std::wstring stripped = FileSystemUtils::StripExtendedLengthPrefix(path_or_name);
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+
+    if (stripped == kVirtualPathThisPc || stripped == kClsidThisPc) {
+        return std::wstring(Tr(StringId::DesktopThisPc));
+    }
+    if (stripped == kVirtualPathRecycleBin || stripped == kClsidRecycleBin) {
+        return std::wstring(Tr(StringId::DesktopRecycleBin));
+    }
+    if (stripped == kVirtualPathUserFiles || stripped == kClsidUserFiles) {
+        return std::wstring(Tr(StringId::DesktopUserFolder));
+    }
+    if (stripped == kVirtualPathNetwork || stripped == kClsidNetwork) {
+        return std::wstring(Tr(StringId::DesktopNetwork));
+    }
+    if (stripped == kVirtualPathDesktop) {
+        return is_en ? L"Desktop" : ZhUiC(L"桌面");
+    }
+    if (IsControlPanelVirtualPath(stripped) || IsControlPanelExecutablePath(stripped)) {
+        return is_en ? L"Control Panel" : ZhUiC(L"控制面板");
+    }
+
+    // Drive root ("C:" or "C:\" or "C:/")
+    if (stripped.size() >= 2 && stripped.size() <= 3 &&
+        std::iswalpha(stripped[0]) != 0 && stripped[1] == L':' &&
+        (stripped.size() == 2 || stripped[2] == L'\\' || stripped[2] == L'/')) {
+        const wchar_t letter = static_cast<wchar_t>(::towupper(stripped[0]));
+        const std::wstring root{letter, L':', L'\\'};
+        const UINT dtype = ::GetDriveTypeW(root.c_str());
+        if (dtype == DRIVE_FIXED || dtype == DRIVE_REMOVABLE) {
+            wchar_t vol_label[MAX_PATH + 1]{};
+            if (::GetVolumeInformationW(
+                    root.c_str(),
+                    vol_label,
+                    MAX_PATH,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    0) != FALSE &&
+                vol_label[0] != L'\0') {
+                return std::wstring(vol_label) + L" (" + letter + L":)";
+            }
+        }
+        return (is_en ? L"Local Disk (" : ZhUiC(L"本地磁盘 (")) + std::wstring{letter} + L":)";
+    }
+
+    std::filesystem::path p(stripped);
+    std::wstring ext = p.extension().wstring();
+    for (wchar_t& ch : ext) {
+        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    }
+    const bool strip_ext =
+        ext == L".lnk" || ext == L".url" || ext == L".exe" || ext == L".bat" ||
+        ext == L".cmd" || ext == L".msi" || ext == L".msc" || ext == L".com";
+    if (!strip_ext && !ext.empty()) {
+        std::wstring filename = p.filename().wstring();
+        if (!filename.empty()) {
+            return filename;
+        }
+    }
+    std::wstring stem = p.stem().wstring();
+    if (!stem.empty()) {
+        return stem;
+    }
+    std::wstring filename = p.filename().wstring();
+    if (!filename.empty()) {
+        return filename;
+    }
+    return stripped;
+}
+
+[[nodiscard]] std::wstring QueryWindowProcessPackageAumid(HWND hwnd) {
+    if (!hwnd || !::IsWindow(hwnd)) {
+        return {};
+    }
+    DWORD pid = 0;
+    ::GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) {
+        return {};
+    }
+    HANDLE proc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) {
+        return {};
+    }
+    UINT32 length = 0;
+    LONG rc = ::GetApplicationUserModelId(proc, &length, nullptr);
+    std::wstring result;
+    if (rc == ERROR_INSUFFICIENT_BUFFER && length > 0) {
+        std::vector<wchar_t> buf(length, L'\0');
+        if (::GetApplicationUserModelId(proc, &length, buf.data()) == ERROR_SUCCESS) {
+            result.assign(buf.data());
+        }
+    }
+    ::CloseHandle(proc);
+    return result;
+}
+
+[[nodiscard]] std::wstring QueryWindowAumid(HWND hwnd) {
+    if (!hwnd || !::IsWindow(hwnd)) {
+        return {};
+    }
+    Microsoft::WRL::ComPtr<IPropertyStore> prop_store;
+    if (SUCCEEDED(::SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&prop_store))) && prop_store) {
+        PROPVARIANT pv{};
+        ::PropVariantInit(&pv);
+        std::wstring result;
+        if (SUCCEEDED(prop_store->GetValue(PKEY_AppUserModel_ID, &pv))) {
+            if (pv.vt == VT_LPWSTR && pv.pwszVal != nullptr) {
+                result = pv.pwszVal;
+            }
+        }
+        ::PropVariantClear(&pv);
+        if (!result.empty()) {
+            return result;
+        }
+    }
+    return QueryWindowProcessPackageAumid(hwnd);
+}
+
+[[nodiscard]] std::wstring QueryWindowProcessImagePath(HWND hwnd) {
+    if (!hwnd || !::IsWindow(hwnd)) {
+        return {};
+    }
+    DWORD pid = 0;
+    ::GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) {
+        return {};
+    }
+    HANDLE proc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) {
+        return {};
+    }
+    wchar_t buf[MAX_PATH * 4]{};
+    DWORD len = static_cast<DWORD>(std::size(buf));
+    std::wstring path;
+    if (::QueryFullProcessImageNameW(proc, 0, buf, &len) != FALSE && len > 0) {
+        path.assign(buf, len);
+    }
+    ::CloseHandle(proc);
+    return path;
+}
+
+[[nodiscard]] std::wstring QueryKnownFolderForQuickAccess(const KNOWNFOLDERID& rfid) {
+    PWSTR raw_path = nullptr;
+    if (SUCCEEDED(::SHGetKnownFolderPath(rfid, KF_FLAG_DONT_VERIFY, nullptr, &raw_path)) &&
+        raw_path != nullptr) {
+        std::wstring result(raw_path);
+        ::CoTaskMemFree(raw_path);
+        return FileSystemUtils::StripExtendedLengthPrefix(result);
+    }
+    if (raw_path != nullptr) {
+        ::CoTaskMemFree(raw_path);
+    }
+    return {};
+}
+
+[[nodiscard]] std::wstring NormalizePathForKnownFolderMatch(std::wstring_view raw) {
+    std::wstring s = FileSystemUtils::StripExtendedLengthPrefix(TrimQuotesAndSpaces(raw));
+    for (wchar_t& ch : s) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+    }
+    if (s.size() == 2 && std::iswalpha(s[0]) != 0 && s[1] == L':') {
+        s[0] = static_cast<wchar_t>(::towupper(s[0]));
+        s.push_back(L'\\');
+    } else if (s.size() >= 3 && std::iswalpha(s[0]) != 0 && s[1] == L':' && s[2] == L'\\') {
+        s[0] = static_cast<wchar_t>(::towupper(s[0]));
+    }
+    while (s.size() > 3 && s.back() == L'\\') {
+        s.pop_back();
+    }
+    return s;
+}
+
+[[nodiscard]] bool IsValidQuickAccessDirectoryTarget(std::wstring_view clean_dir) noexcept {
+    if (clean_dir.empty()) {
+        return false;
+    }
+    if (clean_dir == kVirtualPathDesktop ||
+        clean_dir == kVirtualPathUserFiles ||
+        clean_dir == kClsidUserFiles) {
+        return true;
+    }
+    if (clean_dir.starts_with(L"shell:") ||
+        clean_dir.starts_with(L"::{") ||
+        IsControlPanelVirtualPath(clean_dir)) {
+        return false;
+    }
+    const DWORD attrs =
+        ::GetFileAttributesW(FileSystemUtils::ToExtendedLengthPath(clean_dir).c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+bool SeedDefaultQuickAccessIfEmpty(core::PinnedConfig& cfg) {
+    if (!cfg.quick_access_items.empty()) {
+        return false;
+    }
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    struct DefaultQa {
+        const wchar_t* zh;
+        const wchar_t* en;
+        std::wstring path;
+    };
+    const std::array<DefaultQa, 4> defaults = {{
+        {L"桌面", L"Desktop", std::wstring(kVirtualPathDesktop)},
+        {L"下载", L"Downloads", QueryKnownFolderForQuickAccess(FOLDERID_Downloads)},
+        {L"文档", L"Documents", QueryKnownFolderForQuickAccess(FOLDERID_Documents)},
+        {L"图片", L"Pictures", QueryKnownFolderForQuickAccess(FOLDERID_Pictures)},
+    }};
+
+    for (const auto& d : defaults) {
+        if (d.path.empty()) {
+            continue;
+        }
+        core::QuickAccessItem qa{};
+        qa.id = ComputeShortHashId(d.path);
+        qa.name = is_en ? d.en : ZhUiC(d.zh);
+        qa.target_path = d.path;
+        cfg.quick_access_items.push_back(std::move(qa));
+    }
+    return !cfg.quick_access_items.empty();
+}
+
+} // namespace
+
+PinnedItemsManager::PinnedItemsManager() = default;
+
+PinnedItemsManager::~PinnedItemsManager() {
+    Shutdown();
+}
+
+bool PinnedItemsManager::Initialize(
+    core::ConfigCenter* config_center,
+    core::EventBus* event_bus,
+    core::ThreadPool* thread_pool,
+    core::TextureResourcePool* texture_pool,
+    IconExtractionPipeline* icon_pipeline) {
+    if (config_center == nullptr) {
+        return false;
+    }
+
+    config_center_ = config_center;
+    event_bus_ = event_bus;
+    thread_pool_ = thread_pool;
+    texture_pool_ = texture_pool;
+    icon_pipeline_ = icon_pipeline;
+    async_lifetime_ = std::make_shared<AsyncLifetime>();
+
+    if (event_bus_ != nullptr) {
+        mutation_sub_ = event_bus_->SubscribeScoped<events::RequestPinItemMutationEvent>(
+            [this](const events::RequestPinItemMutationEvent& ev) {
+                HandlePinMutationEvent(ev);
+            });
+
+        config_reload_sub_ = event_bus_->SubscribeScoped<events::ConfigReloadedEvent>(
+            [this](const events::ConfigReloadedEvent& ev) {
+                if (HasReloadDomain(ev.domainMask, ConfigReloadDomain::Pinned)) {
+                    EnsureMissingIconCachesBakedAsync();
+                }
+            });
+    }
+
+    initialized_.store(true, std::memory_order_release);
+
+    // Repair any legacy pinned entries where in-proc FileManager was saved as LiteShell.Host.exe
+    RepairLegacyFileManagerPinnedItems();
+
+    // One-time migration from Windows 11 Start Menu pinned items when Start Menu is empty
+    ScheduleOneTimeStartMenuMigrationIfNeeded();
+
+    // Backfill any missing cache/icons/{id}.png files on disk in the background
+    // (Note: does NOT upload Start Menu GPU textures at startup).
+    EnsureMissingIconCachesBakedAsync();
+    return true;
+}
+
+void PinnedItemsManager::Shutdown() noexcept {
+    initialized_.store(false, std::memory_order_release);
+    if (async_lifetime_) {
+        async_lifetime_->alive.store(false, std::memory_order_release);
+        async_lifetime_.reset();
+    }
+    mutation_sub_.Reset();
+    config_reload_sub_.Reset();
+}
+
+core::PinnedConfig PinnedItemsManager::GetPinnedConfigSnapshot() const {
+    if (config_center_ == nullptr) {
+        return {};
+    }
+    return config_center_->GetPinnedConfig();
+}
+
+std::vector<core::PinnedAppItem> PinnedItemsManager::GetStartMenuItems() const {
+    return GetPinnedConfigSnapshot().start_menu_items;
+}
+
+std::vector<core::PinnedAppItem> PinnedItemsManager::GetTaskbarItems() const {
+    return GetPinnedConfigSnapshot().taskbar_items;
+}
+
+std::vector<core::QuickAccessItem> PinnedItemsManager::GetQuickAccessItems() const {
+    return GetPinnedConfigSnapshot().quick_access_items;
+}
+
+bool PinnedItemsManager::IsPinned(
+    events::PinTargetArea area,
+    std::wstring_view path_or_aumid) const {
+    if (path_or_aumid.empty() || config_center_ == nullptr) {
+        return false;
+    }
+
+    const core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+    const std::string raw_utf8 = FileSystemUtils::WideToUtf8(path_or_aumid);
+    const std::wstring canon_query = CanonicalizeVirtualShellPath(
+        FileSystemUtils::StripExtendedLengthPrefix(path_or_aumid));
+    const std::string direct_id = ComputeShortHashId(path_or_aumid);
+    const std::string canon_id = ComputeShortHashId(canon_query);
+    const uint64_t query_hash = HashNormalizedPathFnv1a64(path_or_aumid);
+    const uint64_t canon_query_hash = HashNormalizedPathFnv1a64(canon_query);
+
+    auto matches_app_list_in_memory = [&](const std::vector<core::PinnedAppItem>& list) -> bool {
+        for (const auto& item : list) {
+            if (item.id == raw_utf8 || item.id == direct_id || item.id == canon_id) {
+                return true;
+            }
+            if (!item.aumid.empty() &&
+                HashNormalizedPathFnv1a64(item.aumid) == query_hash) {
+                return true;
+            }
+            if (!item.target.empty()) {
+                const std::wstring item_canon = CanonicalizeVirtualShellPath(item.target);
+                if (HashNormalizedPathFnv1a64(item.target) == query_hash ||
+                    HashNormalizedPathFnv1a64(item_canon) == canon_query_hash) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    if (area == events::PinTargetArea::StartMenu &&
+        matches_app_list_in_memory(cfg.start_menu_items)) {
+        return true;
+    }
+    if (area == events::PinTargetArea::Taskbar &&
+        matches_app_list_in_memory(cfg.taskbar_items)) {
+        return true;
+    }
+    if (area == events::PinTargetArea::QuickAccess) {
+        for (const auto& qa : cfg.quick_access_items) {
+            const std::wstring qa_canon = CanonicalizeVirtualShellPath(qa.target_path);
+            if (qa.id == raw_utf8 || qa.id == direct_id || qa.id == canon_id ||
+                HashNormalizedPathFnv1a64(qa.target_path) == query_hash ||
+                HashNormalizedPathFnv1a64(qa_canon) == canon_query_hash) {
+                return true;
+            }
+        }
+    }
+
+    // Only unpack .lnk or .url on disk/COM if in-memory match did not succeed
+    if (!EndsWithIgnoreCase(path_or_aumid, L".lnk") &&
+        !EndsWithIgnoreCase(path_or_aumid, L".url")) {
+        return false;
+    }
+
+    const core::PinnedAppItem unpacked = UnpackAndDecoupleTarget(path_or_aumid);
+    if (unpacked.id.empty()) {
+        return false;
+    }
+
+    auto matches_unpacked = [&](const std::vector<core::PinnedAppItem>& list) -> bool {
+        for (const auto& item : list) {
+            if (item.id == unpacked.id) {
+                return true;
+            }
+            if (!unpacked.aumid.empty() && !item.aumid.empty() &&
+                HashNormalizedPathFnv1a64(item.aumid) == HashNormalizedPathFnv1a64(unpacked.aumid)) {
+                return true;
+            }
+            if (!unpacked.target.empty() && !item.target.empty() && item.args.empty()) {
+                const std::wstring item_canon = CanonicalizeVirtualShellPath(item.target);
+                const std::wstring unpacked_canon = CanonicalizeVirtualShellPath(unpacked.target);
+                if (HashNormalizedPathFnv1a64(item_canon) == HashNormalizedPathFnv1a64(unpacked_canon)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    if (area == events::PinTargetArea::StartMenu) {
+        return matches_unpacked(cfg.start_menu_items);
+    }
+    if (area == events::PinTargetArea::Taskbar) {
+        return matches_unpacked(cfg.taskbar_items);
+    }
+    if (area == events::PinTargetArea::QuickAccess) {
+        for (const auto& qa : cfg.quick_access_items) {
+            if (qa.id == unpacked.id) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::optional<core::PinnedAppItem> PinnedItemsManager::FindPinnedAppById(
+    events::PinTargetArea area,
+    std::string_view id) const {
+    if (id.empty() || config_center_ == nullptr) {
+        return std::nullopt;
+    }
+    const core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+    const auto& list = (area == events::PinTargetArea::Taskbar)
+                           ? cfg.taskbar_items
+                           : cfg.start_menu_items;
+    for (const auto& item : list) {
+        if (item.id == id) {
+            return item;
+        }
+    }
+    return std::nullopt;
+}
+
+std::filesystem::path PinnedItemsManager::ResolveCachedIconFullPath(
+    const core::PinnedAppItem& item) const {
+    if (config_center_ == nullptr) {
+        return {};
+    }
+    const std::filesystem::path icons_dir = config_center_->GetIconsCacheDir();
+    if (!item.icon_cache.empty()) {
+        // Guard against UNC/WebDAV/path-traversal via edited pinned.toml:
+        // always confine cached PNG lookups strictly inside GetIconsCacheDir().
+        if (!IconExtractionPipeline::AnalyzePathRemoteCharacteristics(item.icon_cache).is_remote) {
+            const std::filesystem::path leaf = std::filesystem::path(item.icon_cache).filename();
+            const std::wstring leaf_str = leaf.wstring();
+            if (!leaf_str.empty() && leaf_str != L"." && leaf_str != L".." &&
+                EndsWithIgnoreCase(leaf_str, L".png")) {
+                return icons_dir / leaf;
+            }
+        }
+    }
+    const std::string safe_id = SanitizeCacheFileStem(item.id);
+    if (!safe_id.empty()) {
+        return icons_dir / (safe_id + ".png");
+    }
+    return {};
+}
+
+bool PinnedItemsManager::PinItem(
+    events::PinTargetArea area,
+    std::wstring_view target_path_or_aumid,
+    std::wstring_view custom_display_name) {
+    if (target_path_or_aumid.empty() || config_center_ == nullptr) {
+        return false;
+    }
+
+    core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+
+    if (area == events::PinTargetArea::QuickAccess) {
+        (void)SeedDefaultQuickAccessIfEmpty(cfg);
+        std::wstring clean_dir = FileSystemUtils::StripExtendedLengthPrefix(target_path_or_aumid);
+        if (EndsWithIgnoreCase(clean_dir, L".lnk")) {
+            const core::PinnedAppItem unpacked = UnpackAndDecoupleTarget(clean_dir, custom_display_name);
+            if (!unpacked.target.empty()) {
+                clean_dir = unpacked.target;
+            }
+        }
+        if (!IsValidQuickAccessDirectoryTarget(clean_dir)) {
+            return false;
+        }
+
+        const std::string qa_id = ComputeShortHashId(clean_dir);
+        for (const auto& existing : cfg.quick_access_items) {
+            if (existing.id == qa_id ||
+                HashNormalizedPathFnv1a64(existing.target_path) == HashNormalizedPathFnv1a64(clean_dir)) {
+                return true; // Already pinned
+            }
+        }
+
+        core::QuickAccessItem qa{};
+        qa.id = qa_id;
+        qa.target_path = clean_dir;
+        if (auto known_name = TryResolveKnownFolderLocalizedName(clean_dir)) {
+            qa.name = std::move(*known_name);
+        } else {
+            qa.name = ExtractStemDisplayName(clean_dir);
+        }
+
+        cfg.quick_access_items.push_back(std::move(qa));
+        if (!config_center_->SavePinnedConfig(cfg)) {
+            return false;
+        }
+        BroadcastPinnedChanged(static_cast<uint32_t>(events::PinTargetArea::QuickAccess));
+        return true;
+    }
+
+    // Start Menu or Taskbar: perform deep unpacking & decoupling
+    core::PinnedAppItem unpacked = UnpackAndDecoupleTarget(target_path_or_aumid, custom_display_name);
+    if (unpacked.id.empty()) {
+        return false;
+    }
+
+    auto& target_list = (area == events::PinTargetArea::Taskbar)
+                            ? cfg.taskbar_items
+                            : cfg.start_menu_items;
+    for (const auto& existing : target_list) {
+        if (existing.id == unpacked.id) {
+            return true; // Already pinned
+        }
+    }
+
+    const std::string item_id = unpacked.id;
+    const bool is_uwp = (unpacked.type == "uwp_app");
+    // Prefer extracting the 256px icon from the original shortcut/path before the user deletes it,
+    // except for UWP shortcuts where shell:AppsFolder\<AUMID> avoids grabbing explorer.exe's icon.
+    const std::wstring icon_source =
+        (unpacked.target == kVirtualPathControlPanel)
+            ? unpacked.target
+            : (is_uwp && !unpacked.aumid.empty()
+                   ? unpacked.aumid
+                   : (!target_path_or_aumid.empty()
+                          ? std::wstring(target_path_or_aumid)
+                          : unpacked.target));
+
+    target_list.push_back(std::move(unpacked));
+    if (!config_center_->SavePinnedConfig(cfg)) {
+        return false;
+    }
+
+    const uint32_t area_mask = static_cast<uint32_t>(area);
+    BroadcastPinnedChanged(area_mask);
+    BakeSingleItemIconAsync(item_id, icon_source, is_uwp, area_mask);
+    return true;
+}
+
+bool PinnedItemsManager::UnpinItem(
+    events::PinTargetArea area,
+    std::wstring_view id_or_target_path) {
+    if (id_or_target_path.empty() || config_center_ == nullptr) {
+        return false;
+    }
+
+    core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+    const std::wstring canon_query = CanonicalizeVirtualShellPath(
+        FileSystemUtils::StripExtendedLengthPrefix(id_or_target_path));
+    const std::string ascii_candidate = FileSystemUtils::WideToUtf8(id_or_target_path);
+    const std::string hash_candidate = ComputeShortHashId(id_or_target_path);
+    const std::string canon_hash_candidate = ComputeShortHashId(canon_query);
+
+    std::string unpacked_hash_candidate = canon_hash_candidate;
+    const core::PinnedAppItem unpacked = UnpackAndDecoupleTarget(id_or_target_path);
+    if (!unpacked.id.empty()) {
+        unpacked_hash_candidate = unpacked.id;
+    }
+
+    if (area == events::PinTargetArea::QuickAccess) {
+        const size_t before = cfg.quick_access_items.size();
+        std::erase_if(cfg.quick_access_items, [&](const core::QuickAccessItem& qa) {
+            const std::wstring qa_canon = CanonicalizeVirtualShellPath(qa.target_path);
+            return qa.id == ascii_candidate ||
+                   qa.id == hash_candidate ||
+                   qa.id == canon_hash_candidate ||
+                   qa.id == unpacked_hash_candidate ||
+                   HashNormalizedPathFnv1a64(qa_canon) == HashNormalizedPathFnv1a64(canon_query);
+        });
+        if (cfg.quick_access_items.size() == before) {
+            return false;
+        }
+        if (!config_center_->SavePinnedConfig(cfg)) {
+            return false;
+        }
+        BroadcastPinnedChanged(static_cast<uint32_t>(events::PinTargetArea::QuickAccess));
+        return true;
+    }
+
+    auto& target_list = (area == events::PinTargetArea::Taskbar)
+                            ? cfg.taskbar_items
+                            : cfg.start_menu_items;
+    std::vector<std::string> removed_ids;
+    std::erase_if(target_list, [&](const core::PinnedAppItem& item) {
+        const std::wstring item_canon = CanonicalizeVirtualShellPath(item.target);
+        const bool match =
+            item.id == ascii_candidate ||
+            item.id == hash_candidate ||
+            item.id == canon_hash_candidate ||
+            item.id == unpacked_hash_candidate ||
+            (!item.target.empty() &&
+             HashNormalizedPathFnv1a64(item_canon) == HashNormalizedPathFnv1a64(canon_query)) ||
+            (!item.aumid.empty() &&
+             HashNormalizedPathFnv1a64(item.aumid) == HashNormalizedPathFnv1a64(id_or_target_path));
+        if (match) {
+            removed_ids.push_back(item.id);
+        }
+        return match;
+    });
+
+    if (removed_ids.empty()) {
+        return false;
+    }
+
+    if (!config_center_->SavePinnedConfig(cfg)) {
+        return false;
+    }
+
+    for (const auto& rem_id : removed_ids) {
+        RemoveOrphanedIconCacheIfUnused(cfg, rem_id);
+    }
+
+    BroadcastPinnedChanged(static_cast<uint32_t>(area));
+    return true;
+}
+
+bool PinnedItemsManager::TogglePinItem(
+    events::PinTargetArea area,
+    std::wstring_view target_path_or_aumid,
+    std::wstring_view custom_display_name) {
+    if (IsPinned(area, target_path_or_aumid)) {
+        return UnpinItem(area, target_path_or_aumid);
+    }
+    return PinItem(area, target_path_or_aumid, custom_display_name);
+}
+
+bool PinnedItemsManager::PinRunningWindow(
+    events::PinTargetArea area,
+    HWND hwnd,
+    std::wstring_view fallback_title) {
+    if (!hwnd || !::IsWindow(hwnd) || config_center_ == nullptr) {
+        return false;
+    }
+
+    const std::wstring aumid = QueryWindowAumid(hwnd);
+    const std::wstring exe_path = QueryWindowProcessImagePath(hwnd);
+
+    std::wstring title(fallback_title);
+    if (title.empty()) {
+        title = ReadWindowTitleNonBlocking(hwnd);
+    }
+
+    if (IsControlPanelAumid(aumid)) {
+        return PinItem(area, kVirtualPathControlPanel, ExtractStemDisplayName(kVirtualPathControlPanel));
+    }
+
+    if (IsFileManagerAumid(aumid)) {
+        return PinItem(area, kVirtualPathThisPc, ExtractStemDisplayName(kVirtualPathThisPc));
+    }
+
+    if (IsHostExecutablePath(exe_path)) {
+        wchar_t cls_buf[128]{};
+        const int cls_len = ::GetClassNameW(hwnd, cls_buf, static_cast<int>(std::size(cls_buf)));
+        const std::wstring_view cls(cls_buf, cls_len > 0 ? static_cast<size_t>(cls_len) : 0);
+        if (cls.find(L"FileExplorer") != std::wstring_view::npos ||
+            cls.find(L"FileManager") != std::wstring_view::npos) {
+            return PinItem(area, kVirtualPathThisPc, ExtractStemDisplayName(kVirtualPathThisPc));
+        }
+        return false;
+    }
+
+    const std::wstring pkg_aumid = QueryWindowProcessPackageAumid(hwnd);
+    if (!pkg_aumid.empty()) {
+        return PinItem(area, pkg_aumid, title);
+    }
+
+    // UWP ApplicationFrameWindow or explicit AUMID without standard Win32 exe
+    if (!aumid.empty() &&
+        (exe_path.empty() || EndsWithIgnoreCase(exe_path, L"ApplicationFrameHost.exe"))) {
+        return PinItem(area, aumid, title);
+    }
+
+    if (!exe_path.empty()) {
+        if (title.empty()) {
+            title = ExtractStemDisplayName(exe_path);
+        }
+        core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+        core::PinnedAppItem item = UnpackAndDecoupleTarget(exe_path, title);
+        if (!aumid.empty()) {
+            item.aumid = aumid;
+        }
+
+        auto& list = (area == events::PinTargetArea::Taskbar)
+                         ? cfg.taskbar_items
+                         : cfg.start_menu_items;
+        for (const auto& existing : list) {
+            if (existing.id == item.id) {
+                return true;
+            }
+        }
+
+        const std::string item_id = item.id;
+        list.push_back(std::move(item));
+        if (!config_center_->SavePinnedConfig(cfg)) {
+            return false;
+        }
+        const uint32_t area_mask = static_cast<uint32_t>(area);
+        BroadcastPinnedChanged(area_mask);
+        BakeSingleItemIconAsync(item_id, exe_path, false, area_mask);
+        return true;
+    }
+
+    return false;
+}
+
+bool PinnedItemsManager::RenamePinnedItem(
+    events::PinTargetArea area,
+    std::string_view item_id,
+    std::wstring_view new_display_name) {
+    if (item_id.empty() || new_display_name.empty() || config_center_ == nullptr) {
+        return false;
+    }
+
+    core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+    bool modified = false;
+
+    if (area == events::PinTargetArea::QuickAccess) {
+        for (auto& qa : cfg.quick_access_items) {
+            if (qa.id == item_id) {
+                qa.name = std::wstring(new_display_name);
+                modified = true;
+                break;
+            }
+        }
+    } else {
+        auto& list = (area == events::PinTargetArea::Taskbar)
+                         ? cfg.taskbar_items
+                         : cfg.start_menu_items;
+        for (auto& item : list) {
+            if (item.id == item_id) {
+                item.name = std::wstring(new_display_name);
+                modified = true;
+                break;
+            }
+        }
+    }
+
+    if (!modified || !config_center_->SavePinnedConfig(cfg)) {
+        return false;
+    }
+
+    BroadcastPinnedChanged(static_cast<uint32_t>(area));
+    return true;
+}
+
+bool PinnedItemsManager::ReorderPinnedItem(
+    events::PinTargetArea area,
+    size_t from_index,
+    size_t to_index) {
+    if (from_index == to_index || config_center_ == nullptr) {
+        return false;
+    }
+
+    core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+
+    auto reorder_vec = [from_index, to_index](auto& vec) -> bool {
+        if (from_index >= vec.size() || to_index >= vec.size()) {
+            return false;
+        }
+        auto elem = std::move(vec[from_index]);
+        vec.erase(vec.begin() + static_cast<ptrdiff_t>(from_index));
+        vec.insert(vec.begin() + static_cast<ptrdiff_t>(to_index), std::move(elem));
+        return true;
+    };
+
+    bool ok = false;
+    if (area == events::PinTargetArea::QuickAccess) {
+        (void)SeedDefaultQuickAccessIfEmpty(cfg);
+        ok = reorder_vec(cfg.quick_access_items);
+    } else if (area == events::PinTargetArea::Taskbar) {
+        ok = reorder_vec(cfg.taskbar_items);
+    } else {
+        ok = reorder_vec(cfg.start_menu_items);
+    }
+
+    if (!ok || !config_center_->SavePinnedConfig(cfg)) {
+        return false;
+    }
+
+    BroadcastPinnedChanged(static_cast<uint32_t>(area));
+    return true;
+}
+
+void PinnedItemsManager::EnsureDefaultQuickAccessSeeded() {
+    if (config_center_ == nullptr) {
+        return;
+    }
+    core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+    if (SeedDefaultQuickAccessIfEmpty(cfg)) {
+        (void)config_center_->SavePinnedConfig(cfg);
+    }
+}
+
+bool PinnedItemsManager::InsertOrMoveQuickAccessItem(
+    std::wstring_view folder_path,
+    size_t insert_index,
+    std::wstring_view custom_display_name) {
+    if (folder_path.empty() || config_center_ == nullptr) {
+        return false;
+    }
+
+    core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+    (void)SeedDefaultQuickAccessIfEmpty(cfg);
+
+    std::wstring clean_dir = FileSystemUtils::StripExtendedLengthPrefix(folder_path);
+    if (EndsWithIgnoreCase(clean_dir, L".lnk")) {
+        const core::PinnedAppItem unpacked = UnpackAndDecoupleTarget(clean_dir, custom_display_name);
+        if (!unpacked.target.empty()) {
+            clean_dir = unpacked.target;
+        }
+    }
+
+    const std::string qa_id = ComputeShortHashId(clean_dir);
+    const uint64_t clean_hash = HashNormalizedPathFnv1a64(CanonicalizeVirtualShellPath(clean_dir));
+
+    for (size_t old_idx = 0; old_idx < cfg.quick_access_items.size(); ++old_idx) {
+        const auto& existing = cfg.quick_access_items[old_idx];
+        const uint64_t existing_hash =
+            HashNormalizedPathFnv1a64(CanonicalizeVirtualShellPath(existing.target_path));
+        if (existing.id == qa_id || existing_hash == clean_hash) {
+            size_t target_idx = (std::min)(insert_index, cfg.quick_access_items.size());
+            if (old_idx < target_idx && target_idx > 0) {
+                --target_idx;
+            }
+            if (target_idx == old_idx) {
+                return true;
+            }
+            auto elem = std::move(cfg.quick_access_items[old_idx]);
+            cfg.quick_access_items.erase(
+                cfg.quick_access_items.begin() + static_cast<ptrdiff_t>(old_idx));
+            cfg.quick_access_items.insert(
+                cfg.quick_access_items.begin() + static_cast<ptrdiff_t>(target_idx),
+                std::move(elem));
+            if (!config_center_->SavePinnedConfig(cfg)) {
+                return false;
+            }
+            BroadcastPinnedChanged(static_cast<uint32_t>(events::PinTargetArea::QuickAccess));
+            return true;
+        }
+    }
+
+    // Verify clean_dir is a valid directory or allowed folder virtual path before inserting into Quick Access
+    if (!IsValidQuickAccessDirectoryTarget(clean_dir)) {
+        return false;
+    }
+
+    core::QuickAccessItem qa{};
+    qa.id = qa_id;
+    qa.target_path = clean_dir;
+    if (auto known_name = TryResolveKnownFolderLocalizedName(clean_dir)) {
+        qa.name = std::move(*known_name);
+    } else {
+        qa.name = ExtractStemDisplayName(clean_dir);
+    }
+
+    const size_t clamped_idx = (std::min)(insert_index, cfg.quick_access_items.size());
+    cfg.quick_access_items.insert(
+        cfg.quick_access_items.begin() + static_cast<ptrdiff_t>(clamped_idx),
+        std::move(qa));
+    if (!config_center_->SavePinnedConfig(cfg)) {
+        return false;
+    }
+    BroadcastPinnedChanged(static_cast<uint32_t>(events::PinTargetArea::QuickAccess));
+    return true;
+}
+
+bool PinnedItemsManager::SetPinnedItemRunAsAdmin(
+    events::PinTargetArea area,
+    std::string_view item_id,
+    bool run_as_admin) {
+    if (item_id.empty() || config_center_ == nullptr) {
+        return false;
+    }
+
+    core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+    auto& list = (area == events::PinTargetArea::Taskbar)
+                     ? cfg.taskbar_items
+                     : cfg.start_menu_items;
+    bool found = false;
+    for (auto& item : list) {
+        if (item.id == item_id) {
+            item.run_as_admin = run_as_admin;
+            found = true;
+            break;
+        }
+    }
+
+    if (!found || !config_center_->SavePinnedConfig(cfg)) {
+        return false;
+    }
+
+    BroadcastPinnedChanged(static_cast<uint32_t>(area));
+    return true;
+}
+
+bool PinnedItemsManager::LaunchPinnedItem(const core::PinnedAppItem& item, bool force_admin) {
+    if (IsControlPanelVirtualPath(item.target) ||
+        (IsControlPanelAumid(item.aumid) &&
+         (item.target.empty() ||
+          EndsWithIgnoreCase(item.target, L"\\explorer.exe") ||
+          EndsWithIgnoreCase(item.target, L"/explorer.exe") ||
+          EqualsCaseInsensitiveAsciiW(item.target, L"explorer.exe")))) {
+        LaunchRequest req{};
+        req.kind = LaunchTargetKind::Win32App;
+        req.target = L"control.exe";
+        req.arguments = item.args;
+        req.run_as_admin = force_admin || item.run_as_admin;
+        ProcessLauncher::LaunchAsync(std::move(req));
+        return true;
+    }
+
+    if (IsFileManagerAumid(item.aumid) || IsHostExecutablePath(item.target)) {
+        if (event_bus_ != nullptr) {
+            events::RequestNavigateAndSelectEvent nav{};
+            if (item.type == "folder" && !item.target.empty() &&
+                !IsHostExecutablePath(item.target) && !IsExplorerExecutablePath(item.target)) {
+                if (item.target == kVirtualPathUserFiles || item.target == kClsidUserFiles) {
+                    nav.folderOrVirtualPath = ProcessLauncher::ExpandEnvStrings(L"%USERPROFILE%");
+                } else {
+                    nav.folderOrVirtualPath = item.target;
+                }
+            }
+            nav.openInNewTab = true;
+            if (event_bus_->IsMainThread()) {
+                event_bus_->Publish(nav);
+            } else {
+                event_bus_->PostToMainThread(std::move(nav));
+            }
+            return true;
+        }
+        return false;
+    }
+
+    if (item.type == "folder") {
+        if (event_bus_ != nullptr) {
+            events::RequestNavigateAndSelectEvent nav{};
+            if (item.target == kVirtualPathUserFiles || item.target == kClsidUserFiles) {
+                nav.folderOrVirtualPath = ProcessLauncher::ExpandEnvStrings(L"%USERPROFILE%");
+            } else {
+                nav.folderOrVirtualPath = item.target;
+            }
+            nav.openInNewTab = true;
+            if (event_bus_->IsMainThread()) {
+                event_bus_->Publish(nav);
+            } else {
+                event_bus_->PostToMainThread(std::move(nav));
+            }
+            return true;
+        }
+        return false;
+    }
+
+    LaunchRequest req{};
+    req.kind = ParseLaunchTargetKind(item.type);
+    req.target = (req.kind == LaunchTargetKind::UwpApp && !item.aumid.empty())
+                     ? item.aumid
+                     : item.target;
+    req.arguments = item.args;
+    req.working_dir = item.working_dir;
+    req.run_as_admin = force_admin || item.run_as_admin;
+
+    ProcessLauncher::LaunchAsync(std::move(req));
+    return true;
+}
+
+void PinnedItemsManager::RequestStartMenuTexturesOnDemand(
+    uint32_t target_size_px,
+    core::TextureResourcePool::TextureReadyCallback on_each_ready) {
+    if (texture_pool_ == nullptr || config_center_ == nullptr) {
+        return;
+    }
+
+    const auto items = GetStartMenuItems();
+    if (items.empty()) {
+        return;
+    }
+
+    std::vector<std::pair<uint64_t, std::filesystem::path>> batch;
+    batch.reserve(items.size());
+
+    for (const auto& item : items) {
+        if (EqualsCaseInsensitiveAsciiW(item.target, kVirtualPathRecycleBin) ||
+            EqualsCaseInsensitiveAsciiW(item.target, kClsidRecycleBin)) {
+            continue; // Recycle Bin renders dynamically based on live empty/full state
+        }
+        std::filesystem::path png_path = ResolveCachedIconFullPath(item);
+        if (png_path.empty()) {
+            continue;
+        }
+        const uint64_t key = core::TextureResourcePool::ComputeTextureKey(
+            FileSystemUtils::Utf8ToWide(item.id), target_size_px);
+        batch.emplace_back(key, std::move(png_path));
+    }
+
+    for (const auto& [key, png_path] : batch) {
+        if (key == 0 || png_path.empty() || texture_pool_->FindTexture(key) != nullptr) {
+            continue;
+        }
+        (void)texture_pool_->RequestFileTextureAsync(
+            key,
+            png_path,
+            target_size_px,
+            target_size_px,
+            core::TextureCacheTier::DynamicLru,
+            on_each_ready);
+    }
+}
+
+void PinnedItemsManager::EnsureMissingIconCachesBakedAsync() {
+    if (config_center_ == nullptr) {
+        return;
+    }
+
+    const core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+    const std::filesystem::path icons_dir = config_center_->GetIconsCacheDir();
+
+    struct MissingTask {
+        std::string id;
+        std::wstring target_or_aumid;
+        bool is_uwp = false;
+        std::filesystem::path output_png;
+        uint32_t area_mask = 0;
+    };
+
+    std::vector<MissingTask> missing_tasks;
+
+    auto collect_missing = [&](const std::vector<core::PinnedAppItem>& list, events::PinTargetArea area) {
+        for (const auto& item : list) {
+            if (item.id.empty()) {
+                continue;
+            }
+            const std::filesystem::path png_path = ResolveCachedIconFullPath(item);
+            if (png_path.empty()) {
+                continue;
+            }
+            std::error_code ec;
+            if (!std::filesystem::exists(png_path, ec)) {
+                MissingTask task{};
+                task.id = item.id;
+                task.is_uwp = (item.type == "uwp_app");
+                task.target_or_aumid = (task.is_uwp && !item.aumid.empty()) ? item.aumid : item.target;
+                task.output_png = png_path;
+                task.area_mask = static_cast<uint32_t>(area);
+                if (!task.target_or_aumid.empty()) {
+                    missing_tasks.push_back(std::move(task));
+                }
+            }
+        }
+    };
+
+    collect_missing(cfg.start_menu_items, events::PinTargetArea::StartMenu);
+    collect_missing(cfg.taskbar_items, events::PinTargetArea::Taskbar);
+
+    if (missing_tasks.empty()) {
+        return;
+    }
+
+    auto lifetime = async_lifetime_;
+    auto worker = [this, lifetime, icons_dir, tasks = std::move(missing_tasks)]() {
+        if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+            return;
+        }
+        (void)FileSystemUtils::EnsureDirectoryExists(icons_dir);
+        uint32_t baked_mask = 0;
+        for (const auto& t : tasks) {
+            if (!lifetime->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (IconExtractionPipeline::Bake256PngToCacheFile(
+                    t.target_or_aumid, t.is_uwp, t.output_png)
+                    .IsOk()) {
+                baked_mask |= t.area_mask;
+            }
+        }
+        if (baked_mask != 0 && lifetime->alive.load(std::memory_order_acquire)) {
+            BroadcastPinnedChanged(baked_mask);
+        }
+    };
+
+    if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+        thread_pool_->SubmitMta(std::move(worker));
+    } else {
+        worker();
+    }
+}
+
+std::optional<std::wstring> PinnedItemsManager::TryResolveKnownFolderLocalizedName(
+    std::wstring_view folder_path) {
+    const std::wstring trimmed = TrimQuotesAndSpaces(folder_path);
+    if (trimmed.empty()) {
+        return std::nullopt;
+    }
+    const std::wstring stripped = FileSystemUtils::StripExtendedLengthPrefix(trimmed);
+    if (EqualsCaseInsensitiveAsciiW(stripped, kVirtualPathDesktop)) {
+        return std::wstring(TrZhEn(L"桌面", L"Desktop"));
+    }
+    if (StartsWithIgnoreCase(stripped, L"shell:") || stripped.starts_with(L"::{")) {
+        return std::nullopt;
+    }
+
+    const std::wstring norm_query = NormalizePathForKnownFolderMatch(stripped);
+    if (norm_query.size() <= 3) {
+        // Never treat bare drive roots (e.g. "D:\") as a localized Known Folder alias.
+        return std::nullopt;
+    }
+
+    struct KnownFolderEntry {
+        std::wstring norm_path;
+        uint64_t path_hash = 0;
+        std::wstring_view zh_cn;
+        std::wstring_view en_us;
+    };
+
+    static const std::array<KnownFolderEntry, 6> s_known_folders = []() {
+        auto make_entry = [](const KNOWNFOLDERID& rfid,
+                             std::wstring_view zh,
+                             std::wstring_view en) -> KnownFolderEntry {
+            KnownFolderEntry e{};
+            e.zh_cn = zh;
+            e.en_us = en;
+            std::wstring norm =
+                NormalizePathForKnownFolderMatch(QueryKnownFolderForQuickAccess(rfid));
+            if (norm.size() > 3) {
+                e.path_hash = HashNormalizedPathFnv1a64(norm);
+                e.norm_path = std::move(norm);
+            }
+            return e;
+        };
+        return std::array<KnownFolderEntry, 6>{{
+            make_entry(FOLDERID_Desktop, L"桌面", L"Desktop"),
+            make_entry(FOLDERID_Downloads, L"下载", L"Downloads"),
+            make_entry(FOLDERID_Documents, L"文档", L"Documents"),
+            make_entry(FOLDERID_Pictures, L"图片", L"Pictures"),
+            make_entry(FOLDERID_Music, L"音乐", L"Music"),
+            make_entry(FOLDERID_Videos, L"视频", L"Videos"),
+        }};
+    }();
+
+    const uint64_t query_hash = HashNormalizedPathFnv1a64(norm_query);
+    for (const auto& kf : s_known_folders) {
+        if (!kf.norm_path.empty() &&
+            kf.path_hash == query_hash &&
+            kf.norm_path.size() == norm_query.size() &&
+            ::_wcsicmp(kf.norm_path.c_str(), norm_query.c_str()) == 0) {
+            return std::wstring(TrZhEn(kf.zh_cn, kf.en_us));
+        }
+    }
+    return std::nullopt;
+}
+
+core::PinnedAppItem PinnedItemsManager::UnpackAndDecoupleTarget(
+    std::wstring_view raw_path_or_aumid,
+    std::wstring_view explicit_display_name) {
+    core::PinnedAppItem item{};
+    if (raw_path_or_aumid.empty()) {
+        return item;
+    }
+
+    std::wstring clean_input = TrimQuotesAndSpaces(
+        FileSystemUtils::StripExtendedLengthPrefix(raw_path_or_aumid));
+    if (clean_input.find(L'%') != std::wstring::npos) {
+        clean_input = TrimQuotesAndSpaces(
+            FileSystemUtils::StripExtendedLengthPrefix(
+                ProcessLauncher::ExpandEnvStrings(clean_input)));
+    }
+    if (clean_input.empty()) {
+        return item;
+    }
+    item.name = explicit_display_name.empty()
+                    ? ExtractStemDisplayName(clean_input)
+                    : std::wstring(explicit_display_name);
+
+    if (IsFileManagerAumid(clean_input)) {
+        item.type = "folder";
+        item.target = std::wstring(kVirtualPathThisPc);
+        item.aumid = kFileManagerAumid;
+        if (explicit_display_name.empty()) {
+            item.name = ExtractStemDisplayName(kVirtualPathThisPc);
+        }
+        item.id = ComputeShortHashId(item.target);
+        item.icon_cache = L"cache/icons/" + FileSystemUtils::Utf8ToWide(item.id) + L".png";
+        return item;
+    }
+
+    // 1. .lnk binary shortcut -> pure in-memory [MS-SHLLINK] unpacking (zero COM / zero SMB touch)
+    if (EndsWithIgnoreCase(clean_input, L".lnk")) {
+        ParsedBinaryLnk parsed{};
+        if (IconExtractionPipeline::ParseLnkBinaryInMemory(clean_input, parsed)) {
+            item.target = TrimQuotesAndSpaces(parsed.target_path);
+            if (item.target.find(L'%') != std::wstring::npos) {
+                item.target = TrimQuotesAndSpaces(ProcessLauncher::ExpandEnvStrings(item.target));
+            }
+            item.args = parsed.arguments;
+            item.working_dir = TrimQuotesAndSpaces(parsed.working_dir);
+            if (item.working_dir.find(L'%') != std::wstring::npos) {
+                item.working_dir = TrimQuotesAndSpaces(ProcessLauncher::ExpandEnvStrings(item.working_dir));
+            }
+            item.aumid = parsed.aumid;
+            item.run_as_admin = parsed.run_as_admin;
+        }
+
+        // Detect UWP shortcuts disguised as "explorer.exe shell:AppsFolder\<AUMID>" or "shell:AppsFolder\<AUMID>"
+        if (item.aumid.empty()) {
+            const std::wstring direct_apps_aumid = TryExtractAppsFolderAumid(item.target);
+            if (!direct_apps_aumid.empty()) {
+                item.aumid = direct_apps_aumid;
+                item.target.clear();
+            } else if (EndsWithIgnoreCase(item.target, L"explorer.exe")) {
+                const std::wstring arg_apps_aumid = TryExtractAppsFolderAumid(item.args);
+                if (!arg_apps_aumid.empty()) {
+                    item.aumid = arg_apps_aumid;
+                    item.target.clear();
+                    item.args.clear();
+                }
+            }
+        }
+
+        if (item.target.empty() && !item.aumid.empty()) {
+            if (IsControlPanelAumid(item.aumid)) {
+                item.type = "win32_app";
+                item.target = std::wstring(kVirtualPathControlPanel);
+                item.aumid = kControlPanelAumid;
+            } else if (IsFileManagerAumid(item.aumid)) {
+                item.type = "folder";
+                item.target = std::wstring(kVirtualPathThisPc);
+                item.aumid = kFileManagerAumid;
+            } else {
+                item.type = "uwp_app";
+                item.target = item.aumid;
+            }
+        } else if (!item.target.empty()) {
+            item.target = CanonicalizeVirtualShellPath(item.target);
+            if (IsControlPanelVirtualPath(item.target) ||
+                (IsControlPanelExecutablePath(item.target) && item.args.empty())) {
+                item.type = "win32_app";
+                item.target = std::wstring(kVirtualPathControlPanel);
+                item.aumid = kControlPanelAumid;
+            } else if (StartsWithIgnoreCase(item.target, L"shell:") || item.target.starts_with(L"::{")) {
+                item.type = "folder";
+                if (item.target == kVirtualPathThisPc || item.target == kClsidThisPc) {
+                    item.aumid = kFileManagerAumid;
+                }
+            } else {
+                const bool is_remote =
+                    parsed.target_is_remote ||
+                    IconExtractionPipeline::AnalyzePathRemoteCharacteristics(item.target).is_remote;
+                bool is_dir = (parsed.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                if (!is_dir && !is_remote && parsed.file_attributes == 0) {
+                    const DWORD attrs = ::GetFileAttributesW(
+                        FileSystemUtils::ToExtendedLengthPath(item.target).c_str());
+                    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                        is_dir = true;
+                    }
+                }
+                if (is_dir) {
+                    item.type = "folder";
+                } else {
+                    item.type = "win32_app";
+                    if (item.working_dir.empty() && !is_remote) {
+                        item.working_dir = ProcessLauncher::ResolveWorkingDirectory(item.target, L"");
+                    }
+                }
+            }
+        } else {
+            item.type = "win32_app";
+            item.target = clean_input;
+        }
+    }
+    // 2. .url internet / Steam shortcut -> bounded 64KB in-memory INI parser (never invokes url.dll)
+    else if (EndsWithIgnoreCase(clean_input, L".url")) {
+        ParsedUrlShortcut parsed_url{};
+        const bool ok = IconExtractionPipeline::ParseUrlFileBounded(clean_input, parsed_url);
+        item.type = "uri";
+        item.target = (ok && !parsed_url.url.empty()) ? parsed_url.url : clean_input;
+    }
+    // 3. Check if input is shell:AppsFolder\<AUMID> or virtual shell folder / CLSID
+    else if (StartsWithIgnoreCase(clean_input, L"shell:") || clean_input.starts_with(L"::{")) {
+        const std::wstring apps_aumid = TryExtractAppsFolderAumid(clean_input);
+        if (!apps_aumid.empty()) {
+            if (IsControlPanelAumid(apps_aumid)) {
+                item.type = "win32_app";
+                item.target = std::wstring(kVirtualPathControlPanel);
+                item.aumid = kControlPanelAumid;
+            } else {
+                item.type = "uwp_app";
+                item.aumid = apps_aumid;
+                item.target = apps_aumid;
+            }
+        } else {
+            const std::wstring canon_virtual = CanonicalizeVirtualShellPath(clean_input);
+            item.target = canon_virtual;
+            if (IsControlPanelVirtualPath(canon_virtual)) {
+                item.type = "win32_app";
+                item.target = std::wstring(kVirtualPathControlPanel);
+                item.aumid = kControlPanelAumid;
+            } else {
+                item.type = "folder";
+                if (canon_virtual == kVirtualPathThisPc || canon_virtual == kClsidThisPc) {
+                    item.aumid = kFileManagerAumid;
+                }
+            }
+        }
+    }
+    // 4. Check if input is a URI scheme (e.g., "ms-settings:...", "https://...", "steam://..."),
+    //    evaluated before UWP '!' check so URLs containing '#!' stay typed as "uri".
+    else if (clean_input.find(L':') != std::wstring::npos &&
+             clean_input.find(L":\\") == std::wstring::npos &&
+             !(clean_input.size() >= 2 && std::iswalpha(clean_input[0]) != 0 && clean_input[1] == L':' &&
+               (clean_input.size() == 2 || clean_input[2] == L'/')) &&
+             !clean_input.starts_with(L"\\\\") &&
+             !clean_input.starts_with(L"//")) {
+        item.type = "uri";
+        item.target = clean_input;
+    }
+    // 5. Check if input is a UWP AUMID (contains '!')
+    else if (clean_input.find(L'!') != std::wstring::npos &&
+             clean_input.find(L":\\") == std::wstring::npos &&
+             !clean_input.starts_with(L"\\\\")) {
+        item.type = "uwp_app";
+        item.aumid = clean_input;
+        item.target = clean_input;
+    }
+    // 6. Physical file or folder on disk (including drive roots like "C:\" or "C:")
+    else {
+        item.target = CanonicalizeVirtualShellPath(ProcessLauncher::ExpandEnvStrings(clean_input));
+        if (IsControlPanelVirtualPath(item.target) ||
+            (IsControlPanelExecutablePath(item.target) && item.args.empty())) {
+            item.target = std::wstring(kVirtualPathControlPanel);
+            item.type = "win32_app";
+            item.aumid = kControlPanelAumid;
+        } else {
+            const bool is_drive_root =
+                item.target.size() == 3 && std::iswalpha(item.target[0]) != 0 &&
+                item.target[1] == L':' && (item.target[2] == L'\\' || item.target[2] == L'/');
+            const bool is_remote =
+                IconExtractionPipeline::AnalyzePathRemoteCharacteristics(item.target).is_remote;
+            bool is_dir = is_drive_root;
+            if (!is_dir && !is_remote) {
+                const DWORD attrs = ::GetFileAttributesW(
+                    FileSystemUtils::ToExtendedLengthPath(item.target).c_str());
+                is_dir = (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+            }
+            if (is_dir) {
+                item.type = "folder";
+            } else {
+                item.type = "win32_app";
+                if (!is_remote) {
+                    item.working_dir = ProcessLauncher::ResolveWorkingDirectory(item.target, L"");
+                }
+            }
+        }
+    }
+
+    const std::wstring& primary_basis = !item.target.empty() ? item.target : item.aumid;
+    const std::wstring hash_basis =
+        item.args.empty() ? primary_basis : (primary_basis + L"|" + item.args);
+    item.id = ComputeShortHashId(hash_basis);
+    item.icon_cache = L"cache/icons/" + FileSystemUtils::Utf8ToWide(item.id) + L".png";
+    return item;
+}
+
+void PinnedItemsManager::RepairLegacyFileManagerPinnedItems() {
+    if (config_center_ == nullptr) {
+        return;
+    }
+
+    core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+    const std::string canonical_id = ComputeShortHashId(kVirtualPathThisPc);
+    const std::wstring canonical_icon_cache =
+        L"cache/icons/" + FileSystemUtils::Utf8ToWide(canonical_id) + L".png";
+    std::vector<std::string> replaced_old_ids;
+    bool modified = false;
+
+    auto repair_list = [&](std::vector<core::PinnedAppItem>& list) {
+        bool has_canonical = false;
+        for (const auto& item : list) {
+            if (item.id == canonical_id ||
+                (item.type == "folder" &&
+                 (item.target == kVirtualPathThisPc || item.target == kClsidThisPc))) {
+                has_canonical = true;
+                break;
+            }
+        }
+
+        for (auto it = list.begin(); it != list.end();) {
+            const bool is_broken_fm =
+                (IsFileManagerAumid(it->aumid) &&
+                 (it->type != "folder" ||
+                  IsHostExecutablePath(it->target) ||
+                  IsExplorerExecutablePath(it->target))) ||
+                (IsHostExecutablePath(it->target) && it->args.empty());
+            if (!is_broken_fm) {
+                ++it;
+                continue;
+            }
+
+            if (!it->id.empty() && it->id != canonical_id) {
+                replaced_old_ids.push_back(it->id);
+            }
+            modified = true;
+
+            if (has_canonical) {
+                it = list.erase(it);
+                continue;
+            }
+
+            it->id = canonical_id;
+            it->type = "folder";
+            it->aumid = kFileManagerAumid;
+            it->target = std::wstring(kVirtualPathThisPc);
+            it->args.clear();
+            it->working_dir.clear();
+            it->icon_cache = canonical_icon_cache;
+            if (it->name.empty() ||
+                EqualsCaseInsensitiveAsciiW(it->name, L"LiteShell") ||
+                EqualsCaseInsensitiveAsciiW(it->name, L"LiteShell.Host")) {
+                it->name = ExtractStemDisplayName(kVirtualPathThisPc);
+            }
+            has_canonical = true;
+            ++it;
+        }
+    };
+
+    repair_list(cfg.taskbar_items);
+    repair_list(cfg.start_menu_items);
+
+    if (!modified) {
+        return;
+    }
+
+    if (config_center_->SavePinnedConfig(cfg)) {
+        for (const auto& old_id : replaced_old_ids) {
+            RemoveOrphanedIconCacheIfUnused(cfg, old_id);
+        }
+    }
+}
+
+void PinnedItemsManager::ScheduleOneTimeStartMenuMigrationIfNeeded() {
+    if (config_center_ == nullptr) {
+        return;
+    }
+
+    const std::filesystem::path state_dir = config_center_->GetStateDir();
+    if (state_dir.empty()) {
+        return;
+    }
+
+    const std::filesystem::path sm_flag_path = state_dir / kStartMenuMigratedFlagFileName;
+    const std::filesystem::path tb_flag_path = state_dir / kTaskbarMigratedFlagFileName;
+    const std::filesystem::path snapshot_path = state_dir / kWin11StartLayoutSnapshotFileName;
+
+    std::error_code ec;
+    const bool sm_flag_exists = std::filesystem::exists(sm_flag_path, ec);
+    if (sm_flag_exists && std::filesystem::exists(snapshot_path, ec)) {
+        std::filesystem::remove(snapshot_path, ec);
+    }
+    const bool tb_flag_exists = std::filesystem::exists(tb_flag_path, ec);
+
+    const core::PinnedConfig existing_cfg = config_center_->GetPinnedConfig();
+
+    bool need_start_menu = false;
+    if (!sm_flag_exists) {
+        if (!existing_cfg.start_menu_items.empty()) {
+            (void)FileSystemUtils::EnsureDirectoryExists(state_dir);
+            (void)FileSystemUtils::WriteTextFileAtomic(sm_flag_path, "1\n");
+            if (std::filesystem::exists(snapshot_path, ec)) {
+                std::filesystem::remove(snapshot_path, ec);
+            }
+        } else {
+            need_start_menu = true;
+        }
+    }
+
+    bool need_taskbar = false;
+    if (!tb_flag_exists) {
+        if (!existing_cfg.taskbar_items.empty()) {
+            (void)FileSystemUtils::EnsureDirectoryExists(state_dir);
+            (void)FileSystemUtils::WriteTextFileAtomic(tb_flag_path, "1\n");
+        } else {
+            need_taskbar = true;
+        }
+    }
+
+    if (!need_start_menu && !need_taskbar) {
+        return;
+    }
+
+    const std::filesystem::path icons_dir = config_center_->GetIconsCacheDir();
+    auto lifetime = async_lifetime_;
+
+    auto worker = [this,
+                   lifetime,
+                   state_dir,
+                   sm_flag_path,
+                   tb_flag_path,
+                   snapshot_path,
+                   icons_dir,
+                   need_start_menu,
+                   need_taskbar]() {
+        if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        std::vector<MigratedPinnedEntry> migrated_sm;
+        if (need_start_menu) {
+            migrated_sm = Win11StartMenuMigrator::CollectPinnedItems(snapshot_path);
+        }
+
+        if (!lifetime->alive.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        std::vector<MigratedPinnedEntry> migrated_tb;
+        if (need_taskbar) {
+            migrated_tb = Win11StartMenuMigrator::CollectTaskbarPinnedItems();
+        }
+
+        if (!lifetime->alive.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        // Apply both Start Menu and Taskbar migrations in a single atomic SavePinnedConfig
+        // to avoid any read-modify-write race on pinned.toml.
+        uint32_t saved_area_mask = 0u;
+        bool saved_sm = false;
+        bool saved_tb = false;
+        if (!migrated_sm.empty() || !migrated_tb.empty()) {
+            core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+            bool modified = false;
+            if (need_start_menu && !migrated_sm.empty() && cfg.start_menu_items.empty()) {
+                cfg.start_menu_items.reserve(migrated_sm.size());
+                for (const auto& entry : migrated_sm) {
+                    cfg.start_menu_items.push_back(entry.item);
+                }
+                saved_sm = true;
+                modified = true;
+            }
+            if (need_taskbar && !migrated_tb.empty() && cfg.taskbar_items.empty()) {
+                cfg.taskbar_items.reserve(migrated_tb.size());
+                for (const auto& entry : migrated_tb) {
+                    cfg.taskbar_items.push_back(entry.item);
+                }
+                saved_tb = true;
+                modified = true;
+            }
+            if (modified && config_center_->SavePinnedConfig(cfg)) {
+                if (saved_sm) {
+                    saved_area_mask |= static_cast<uint32_t>(events::PinTargetArea::StartMenu);
+                }
+                if (saved_tb) {
+                    saved_area_mask |= static_cast<uint32_t>(events::PinTargetArea::Taskbar);
+                }
+            } else {
+                saved_sm = false;
+                saved_tb = false;
+            }
+        }
+
+        (void)FileSystemUtils::EnsureDirectoryExists(state_dir);
+        if (need_start_menu) {
+            (void)FileSystemUtils::WriteTextFileAtomic(sm_flag_path, "1\n");
+        }
+        if (need_taskbar) {
+            (void)FileSystemUtils::WriteTextFileAtomic(tb_flag_path, "1\n");
+        }
+
+        if (saved_area_mask == 0u || !lifetime->alive.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        // Notify UI immediately so migrated Taskbar/Start Menu items appear before icon baking finishes.
+        BroadcastPinnedChanged(saved_area_mask);
+
+        (void)FileSystemUtils::EnsureDirectoryExists(icons_dir);
+        std::unordered_set<std::string> baked_ids;
+        bool baked_any = false;
+
+        auto bake_entries = [&](const std::vector<MigratedPinnedEntry>& entries) {
+            for (const auto& entry : entries) {
+                if (!lifetime->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (entry.item.id.empty() || !baked_ids.insert(entry.item.id).second) {
+                    continue;
+                }
+                const std::filesystem::path output_png = ResolveCachedIconFullPath(entry.item);
+                if (output_png.empty()) {
+                    continue;
+                }
+                std::error_code f_ec;
+                if (std::filesystem::exists(output_png, f_ec)) {
+                    continue;
+                }
+
+                bool ok = false;
+                if (!entry.preferred_icon_source.empty()) {
+                    ok = IconExtractionPipeline::Bake256PngToCacheFile(
+                             entry.preferred_icon_source,
+                             entry.preferred_icon_is_uwp,
+                             output_png)
+                             .IsOk();
+                }
+                if (!ok) {
+                    const bool fallback_uwp = (entry.item.type == "uwp_app");
+                    const std::wstring& fallback_src =
+                        (fallback_uwp && !entry.item.aumid.empty()) ? entry.item.aumid : entry.item.target;
+                    if (!fallback_src.empty() && fallback_src != entry.preferred_icon_source) {
+                        ok = IconExtractionPipeline::Bake256PngToCacheFile(
+                                 fallback_src, fallback_uwp, output_png)
+                                 .IsOk();
+                    }
+                }
+                if (ok) {
+                    baked_any = true;
+                }
+            }
+        };
+
+        if (saved_tb) {
+            bake_entries(migrated_tb);
+        }
+        if (saved_sm) {
+            bake_entries(migrated_sm);
+        }
+
+        if (baked_any && lifetime->alive.load(std::memory_order_acquire)) {
+            BroadcastPinnedChanged(saved_area_mask);
+        }
+    };
+
+    if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+        thread_pool_->SubmitMta(std::move(worker));
+    } else {
+        worker();
+    }
+}
+
+void PinnedItemsManager::HandlePinMutationEvent(const events::RequestPinItemMutationEvent& ev) {
+    switch (ev.action) {
+        case events::PinAction::Pin:
+            (void)PinItem(ev.area, ev.targetPathOrAumid, ev.displayName);
+            break;
+        case events::PinAction::Unpin:
+            (void)UnpinItem(ev.area, ev.targetPathOrAumid);
+            break;
+        case events::PinAction::Toggle:
+            (void)TogglePinItem(ev.area, ev.targetPathOrAumid, ev.displayName);
+            break;
+        case events::PinAction::Reorder:
+        default:
+            break;
+    }
+}
+
+void PinnedItemsManager::BakeSingleItemIconAsync(
+    std::string item_id,
+    std::wstring source_for_icon,
+    bool is_uwp,
+    uint32_t notify_area_mask) {
+    const std::string safe_id = SanitizeCacheFileStem(item_id);
+    if (config_center_ == nullptr || safe_id.empty() || source_for_icon.empty()) {
+        return;
+    }
+
+    const std::filesystem::path icons_dir = config_center_->GetIconsCacheDir();
+    const std::filesystem::path output_png = icons_dir / (safe_id + ".png");
+    auto lifetime = async_lifetime_;
+
+    auto worker = [this, lifetime, safe_id, icons_dir, output_png, source = std::move(source_for_icon), is_uwp, notify_area_mask]() {
+        if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+            return;
+        }
+        (void)FileSystemUtils::EnsureDirectoryExists(icons_dir);
+        if (IconExtractionPipeline::Bake256PngToCacheFile(source, is_uwp, output_png).IsOk()) {
+            if (!lifetime->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (texture_pool_ != nullptr) {
+                const std::wstring wide_id = FileSystemUtils::Utf8ToWide(safe_id);
+                for (uint32_t sz : {32u, 48u, 64u, 96u, 128u, 256u}) {
+                    const uint64_t key = core::TextureResourcePool::ComputeTextureKey(wide_id, sz);
+                    (void)texture_pool_->UnpinTexture(key, false);
+                }
+            }
+            BroadcastPinnedChanged(notify_area_mask);
+        }
+    };
+
+    if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+        thread_pool_->SubmitMta(std::move(worker));
+    } else {
+        worker();
+    }
+}
+
+void PinnedItemsManager::RemoveOrphanedIconCacheIfUnused(
+    const core::PinnedConfig& cfg,
+    std::string_view removed_id) {
+    const std::string safe_id = SanitizeCacheFileStem(removed_id);
+    if (safe_id.empty() || config_center_ == nullptr) {
+        return;
+    }
+
+    // Check if the ID is still referenced by Start Menu or Taskbar
+    for (const auto& item : cfg.start_menu_items) {
+        if (item.id == removed_id || item.id == safe_id) {
+            return;
+        }
+    }
+    for (const auto& item : cfg.taskbar_items) {
+        if (item.id == removed_id || item.id == safe_id) {
+            return;
+        }
+    }
+
+    const std::filesystem::path png_path =
+        config_center_->GetIconsCacheDir() / (safe_id + ".png");
+    std::error_code ec;
+    std::filesystem::remove(png_path, ec);
+
+    if (texture_pool_ != nullptr) {
+        const std::wstring wide_id = FileSystemUtils::Utf8ToWide(safe_id);
+        for (uint32_t sz : {32u, 48u, 64u, 96u, 128u, 256u}) {
+            const uint64_t key = core::TextureResourcePool::ComputeTextureKey(wide_id, sz);
+            (void)texture_pool_->UnpinTexture(key, false);
+        }
+    }
+}
+
+void PinnedItemsManager::BroadcastPinnedChanged(uint32_t area_mask) {
+    if (event_bus_ == nullptr || area_mask == 0) {
+        return;
+    }
+    events::PinnedItemsChangedEvent ev{};
+    ev.affectedAreasMask = area_mask;
+    if ( event_bus_->IsMainThread()) {
+        event_bus_->Publish(ev);
+    } else {
+        event_bus_->PostToMainThread(std::move(ev));
+    }
+}
+
+} // namespace liteshell::shell_view

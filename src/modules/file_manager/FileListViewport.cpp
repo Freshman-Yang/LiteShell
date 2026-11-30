@@ -1,0 +1,3967 @@
+#include "os/pch.h"
+#include "modules/file_manager/FileListViewport.h"
+#include "modules/file_manager/TabBarController.h"
+#include "modules/file_manager/ZipArchiveReader.h"
+#include "common/Hash.h"
+#include "common/I18n.h"
+#include "os/system/FileSystemUtils.h"
+#include "os/system/ProcessLauncher.h"
+#include <aclapi.h>
+#include <sddl.h>
+
+#pragma comment(lib, "advapi32.lib")
+
+namespace liteshell::modules::file_manager {
+
+namespace {
+
+struct ViewportAuxState {
+    PointF last_marquee_anchor_doc_dip{-1e9f, -1e9f};
+    FileListViewport::CustomOleDragHandler custom_ole_drag_cb;
+};
+
+std::mutex g_viewport_aux_mutex;
+std::unordered_map<const FileListViewport*, ViewportAuxState> g_viewport_aux_map;
+
+constexpr float kDetailsRowIconSizeDip = 18.0f;
+constexpr float kDetailsTextLeftOffsetDip =
+    ui::MarqueeSelectionBox::kDetailsLeftMarqueeMarginDip + kDetailsRowIconSizeDip + 8.0f; // 34 DIP
+
+[[nodiscard]] constexpr os::FolderViewSortField ToLauncherSortField(
+    shell_view::ShellSortField field) noexcept {
+    switch (field) {
+        case shell_view::ShellSortField::Size:         return os::FolderViewSortField::Size;
+        case shell_view::ShellSortField::ItemType:     return os::FolderViewSortField::ItemType;
+        case shell_view::ShellSortField::DateModified: return os::FolderViewSortField::DateModified;
+        case shell_view::ShellSortField::DateAdded:    return os::FolderViewSortField::DateCreated;
+        case shell_view::ShellSortField::Name:
+        default:                                       return os::FolderViewSortField::Name;
+    }
+}
+
+[[nodiscard]] shell_view::IconSizeTier MapViewModeToIconTier(FileExplorerViewMode mode) noexcept {
+    switch (mode) {
+        case FileExplorerViewMode::SmallIcons:
+            return shell_view::IconSizeTier::Small;
+        case FileExplorerViewMode::MediumIcons:
+            return shell_view::IconSizeTier::Medium;
+        case FileExplorerViewMode::LargeIcons:
+            return shell_view::IconSizeTier::Large;
+        case FileExplorerViewMode::ExtraLargeIcons:
+            return shell_view::IconSizeTier::ExtraLarge;
+        case FileExplorerViewMode::Details:
+        default:
+            return shell_view::IconSizeTier::Small;
+    }
+}
+
+[[nodiscard]] ui::GridParams MakeGridParamsForMode(FileExplorerViewMode mode) noexcept {
+    ui::GridParams gp{};
+    gp.flow = ui::GridFlowDirection::RowMajor;
+    gp.stretch_columns_to_fill = false;
+    switch (mode) {
+        case FileExplorerViewMode::SmallIcons:
+            gp.cell_width_dip = 76.0f;
+            gp.cell_height_dip = 88.0f;
+            gp.column_gap_dip = 6.0f;
+            gp.row_gap_dip = 6.0f;
+            break;
+        case FileExplorerViewMode::LargeIcons:
+            gp.cell_width_dip = 116.0f;
+            gp.cell_height_dip = 132.0f;
+            gp.column_gap_dip = 8.0f;
+            gp.row_gap_dip = 8.0f;
+            break;
+        case FileExplorerViewMode::ExtraLargeIcons:
+            gp.cell_width_dip = 220.0f;
+            gp.cell_height_dip = 248.0f;
+            gp.column_gap_dip = 12.0f;
+            gp.row_gap_dip = 12.0f;
+            break;
+        case FileExplorerViewMode::MediumIcons:
+        default:
+            gp.cell_width_dip = 88.0f;
+            gp.cell_height_dip = 100.0f;
+            gp.column_gap_dip = 6.0f;
+            gp.row_gap_dip = 6.0f;
+            break;
+    }
+    return gp;
+}
+
+[[nodiscard]] bool ShouldUseDateAddedColumn(const DirectorySnapshot* snap) noexcept {
+    if (snap == nullptr) {
+        return false;
+    }
+    return snap->sort_field == shell_view::ShellSortField::DateAdded ||
+           (snap->is_downloads_root && snap->sort_field != shell_view::ShellSortField::DateModified);
+}
+
+[[nodiscard]] shell_view::ShellSortField ColumnIndexToSortField(
+    size_t col_idx,
+    bool use_date_added = false) noexcept {
+    switch (col_idx) {
+        case 1:
+            return use_date_added
+                ? shell_view::ShellSortField::DateAdded
+                : shell_view::ShellSortField::DateModified;
+        case 2:
+            return shell_view::ShellSortField::ItemType;
+        case 3:
+            return shell_view::ShellSortField::Size;
+        case 0:
+        default:
+            return shell_view::ShellSortField::Name;
+    }
+}
+
+[[nodiscard]] std::wstring_view GetEntryColumnText(
+    const DirectoryEntry& entry,
+    size_t col_idx,
+    bool use_date_added = false) noexcept {
+    switch (col_idx) {
+        case 0:
+            return entry.display_name;
+        case 1:
+            if (use_date_added && !entry.formatted_added_date.empty()) {
+                return entry.formatted_added_date;
+            }
+            return entry.formatted_date;
+        case 2:
+            return entry.type_name;
+        case 3:
+            return entry.formatted_size;
+        default:
+            return {};
+    }
+}
+
+void ApplySearchHighlightToLayout(
+    IDWriteTextLayout* layout,
+    std::wstring_view display_text,
+    uint16_t highlight_start,
+    uint16_t highlight_length,
+    core::BrushAndFontCache* brushes,
+    float content_opacity) {
+    if (layout == nullptr || brushes == nullptr || highlight_length == 0 ||
+        static_cast<size_t>(highlight_start) >= display_text.size()) {
+        return;
+    }
+    const size_t clamped_len = (std::min)(
+        static_cast<size_t>(highlight_length),
+        display_text.size() - static_cast<size_t>(highlight_start));
+    if (clamped_len == 0) {
+        return;
+    }
+    const DWRITE_TEXT_RANGE range{
+        static_cast<UINT32>(highlight_start),
+        static_cast<UINT32>(clamped_len)};
+    (void)layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
+    ColorRgba accent_color = brushes->GetBrushColor(ThemeBrushRole::Accent);
+    accent_color.a *= content_opacity;
+    if (auto* accent_brush = brushes->GetOrCreateSolidBrush(accent_color)) {
+        (void)layout->SetDrawingEffect(accent_brush, range);
+    }
+}
+
+[[nodiscard]] std::wstring QueryCurrentProcessUserSidString() {
+    HANDLE hToken = nullptr;
+    if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &hToken) || hToken == nullptr) {
+        return {};
+    }
+    DWORD req_bytes = 0;
+    (void)::GetTokenInformation(hToken, TokenUser, nullptr, 0, &req_bytes);
+    std::wstring result;
+    if (req_bytes > 0 && req_bytes <= 4096) {
+        std::vector<uint8_t> buf(req_bytes, 0);
+        if (::GetTokenInformation(hToken, TokenUser, buf.data(), req_bytes, &req_bytes)) {
+            const auto* token_user = reinterpret_cast<const TOKEN_USER*>(buf.data());
+            LPWSTR raw_sid = nullptr;
+            if (token_user->User.Sid != nullptr &&
+                ::ConvertSidToStringSidW(token_user->User.Sid, &raw_sid) &&
+                raw_sid != nullptr) {
+                result = raw_sid;
+                ::LocalFree(raw_sid);
+            }
+        }
+    }
+    ::CloseHandle(hToken);
+    return result;
+}
+
+[[nodiscard]] bool IsFolderOwnedByTrustedInstaller(const std::wstring& physical_folder) {
+    const std::wstring ext_path = os::FileSystemUtils::ToExtendedLengthPath(physical_folder);
+    PSID owner_sid = nullptr;
+    PSECURITY_DESCRIPTOR p_sd = nullptr;
+    const DWORD err = ::GetNamedSecurityInfoW(
+        ext_path.c_str(),
+        SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION,
+        &owner_sid,
+        nullptr,
+        nullptr,
+        nullptr,
+        &p_sd);
+    if (err != ERROR_SUCCESS || owner_sid == nullptr) {
+        if (p_sd != nullptr) {
+            ::LocalFree(p_sd);
+        }
+        return false;
+    }
+
+    // Well-known SID for NT SERVICE\TrustedInstaller
+    PSID ti_sid = nullptr;
+    bool is_ti = false;
+    if (::ConvertStringSidToSidW(
+            L"S-1-5-80-956008885-3418522649-1831038044-185329263-1227672826",
+            &ti_sid) &&
+        ti_sid != nullptr) {
+        is_ti = (::EqualSid(owner_sid, ti_sid) != FALSE);
+        ::LocalFree(ti_sid);
+    }
+    if (p_sd != nullptr) {
+        ::LocalFree(p_sd);
+    }
+    return is_ti;
+}
+
+[[nodiscard]] bool IsNonRenamableEntry(const DirectoryEntry& entry) noexcept {
+    return entry.raw_name.empty() ||
+           entry.full_path.empty() ||
+           entry.full_path.starts_with(L"shell:") ||
+           entry.full_path.starts_with(L"::{") ||
+           entry.kind == shell_view::ShellItemKind::VirtualThisPc ||
+           entry.kind == shell_view::ShellItemKind::VirtualRecycleBin ||
+           entry.kind == shell_view::ShellItemKind::VirtualUserFolder ||
+           entry.kind == shell_view::ShellItemKind::VirtualNetwork;
+}
+
+[[nodiscard]] std::wstring ExtractLowercaseExtensionWithDot(
+    std::wstring_view raw_name,
+    bool is_directory) {
+    if (is_directory) {
+        return {};
+    }
+    const size_t dot_pos = raw_name.find_last_of(L'.');
+    if (dot_pos == std::wstring_view::npos || dot_pos == 0) {
+        return {};
+    }
+    std::wstring ext(raw_name.substr(dot_pos));
+    for (wchar_t& ch : ext) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+    }
+    return ext;
+}
+
+[[nodiscard]] bool IsExecutableExtLower(std::wstring_view lower_ext) noexcept {
+    return lower_ext == L".exe" || lower_ext == L".bat" ||
+           lower_ext == L".cmd" || lower_ext == L".msi";
+}
+
+[[nodiscard]] bool StartsWithOrdinalIgnoreCase(
+    std::wstring_view text,
+    std::wstring_view prefix) noexcept {
+    if (prefix.empty() || text.size() < prefix.size()) {
+        return false;
+    }
+    return ::CompareStringOrdinal(
+               text.data(),
+               static_cast<int>(prefix.size()),
+               prefix.data(),
+               static_cast<int>(prefix.size()),
+               TRUE) == CSTR_EQUAL;
+}
+
+} // namespace
+
+class FileListViewport::FileListInnerViewport final : public ui::VirtualizedViewport {
+public:
+    explicit FileListInnerViewport(FileListViewport* owner) noexcept
+        : owner_(owner) {}
+
+    void OnFocusGained() override {
+        if (owner_ != nullptr) {
+            owner_->last_focus_gain_msg_time_ = ::GetMessageTime();
+        }
+    }
+
+    void OnFocusLost() override {
+        if (owner_ != nullptr) {
+            owner_->CancelSlowRenameTimer();
+        }
+    }
+
+    bool ShouldAllowItemHoverAtViewportPoint(PointF local_pt_dip) const noexcept override {
+        return !(owner_ != nullptr && owner_->IsPointInDetailsRightBlankZone(local_pt_dip));
+    }
+
+    void OnMouseMove(ui::MouseEvent& event) override {
+        ui::VirtualizedViewport::OnMouseMove(event);
+        if (owner_ != nullptr && GetMarqueeBox().IsActive()) {
+            owner_->CancelSlowRenameTimer();
+        }
+    }
+
+    void OnMouseDown(ui::MouseEvent& event) override {
+        if (owner_ != nullptr) {
+            owner_->CancelSlowRenameTimer();
+            const uint64_t now_tick = ::GetTickCount64();
+            owner_->last_mouse_down_tick_ms_ = now_tick;
+
+            if (event.button == ui::MouseButton::Left &&
+                event.local_pos_dip.y >= GetHeaderHeight() &&
+                !owner_->IsPointInDetailsRightBlankZone(event.local_pos_dip)) {
+                const auto hit_idx = HitTestItemAtViewportLocalPoint(event.local_pos_dip);
+                if (hit_idx.has_value() &&
+                    owner_->snapshot_ &&
+                    *hit_idx < owner_->snapshot_->GetVisibleCount()) {
+                    const DirectoryEntry& entry = owner_->snapshot_->GetSortedEntry(*hit_idx);
+                    if (owner_->selected_id_hashes_.size() == 1 &&
+                        owner_->selected_id_hashes_.contains(entry.id_hash)) {
+                        if (!IsNonRenamableEntry(entry) &&
+                            owner_->CanArmSlowRenameOnMouseDown(event, entry.id_hash, now_tick) &&
+                            owner_->IsPointOnEntryLabel(*hit_idx, event.local_pos_dip)) {
+                            owner_->pending_slow_rename_hash_ = entry.id_hash;
+                            owner_->pending_slow_rename_down_tick_ms_ = now_tick;
+                        }
+                        if (event.click_count == 1 &&
+                            !ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl) &&
+                            !ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift) &&
+                            !ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Alt)) {
+                            owner_->last_selected_click_hash_ = entry.id_hash;
+                            owner_->last_selected_click_down_tick_ms_ = now_tick;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (owner_ != nullptr &&
+            event.local_pos_dip.y >= GetHeaderHeight() &&
+            owner_->IsPointInDetailsRightBlankZone(event.local_pos_dip)) {
+            SetHoveredItemIndex(std::nullopt);
+            if (event.button == ui::MouseButton::Right) {
+                owner_->HandleBlankAreaContextMenu(event);
+                event.handled = true;
+                return;
+            }
+            if (event.button == ui::MouseButton::Middle) {
+                event.handled = true;
+                return;
+            }
+            if (event.button == ui::MouseButton::Left) {
+                ui::MouseEvent blank_ev = event;
+                blank_ev.local_pos_dip.y =
+                    GetHeaderHeight() + GetViewportContentLocalRect().Height() + GetTotalDocumentHeight() + 1024.0f;
+                ui::VirtualizedViewport::OnMouseDown(blank_ev);
+                GetMarqueeBox().ArmAtDocumentPoint(
+                    ViewportLocalToDocument(event.local_pos_dip),
+                    event.modifiers,
+                    false);
+                UpdateExternalDragPointer(event.local_pos_dip);
+                StopEdgeAutoScroll();
+                event.handled = true;
+                return;
+            }
+        }
+        ui::VirtualizedViewport::OnMouseDown(event);
+    }
+
+    void OnMouseUp(ui::MouseEvent& event) override {
+        if (owner_ != nullptr &&
+            event.button == ui::MouseButton::Left &&
+            !GetMarqueeBox().IsActive() &&
+            owner_->IsPointInDetailsRightBlankZone(event.local_pos_dip)) {
+            owner_->pending_slow_rename_hash_ = 0;
+            owner_->pending_slow_rename_down_tick_ms_ = 0;
+            ui::MouseEvent blank_ev = event;
+            blank_ev.local_pos_dip.y =
+                GetHeaderHeight() + GetViewportContentLocalRect().Height() + GetTotalDocumentHeight() + 1024.0f;
+            ui::VirtualizedViewport::OnMouseUp(blank_ev);
+            event.handled = blank_ev.handled;
+            return;
+        }
+        ui::VirtualizedViewport::OnMouseUp(event);
+        if (owner_ != nullptr) {
+            owner_->pending_slow_rename_hash_ = 0;
+            owner_->pending_slow_rename_down_tick_ms_ = 0;
+        }
+    }
+
+    void OnMouseDoubleClick(ui::MouseEvent& event) override {
+        if (owner_ != nullptr) {
+            owner_->CancelSlowRenameTimer();
+        }
+        if (owner_ != nullptr &&
+            event.local_pos_dip.y >= GetHeaderHeight() &&
+            owner_->IsPointInDetailsRightBlankZone(event.local_pos_dip)) {
+            event.handled = true;
+            return;
+        }
+        ui::VirtualizedViewport::OnMouseDoubleClick(event);
+    }
+
+    void OnMouseWheel(ui::MouseEvent& event) override {
+        if (owner_ != nullptr) {
+            owner_->CancelSlowRenameTimer();
+        }
+        ui::VirtualizedViewport::OnMouseWheel(event);
+    }
+
+    void OnMouseCaptureLost() override {
+        if (owner_ != nullptr) {
+            owner_->CancelSlowRenameTimer();
+        }
+        ui::VirtualizedViewport::OnMouseCaptureLost();
+    }
+
+private:
+    FileListViewport* owner_ = nullptr;
+};
+
+FileListViewport::FileListViewport()
+    : alive_token_(std::make_shared<std::atomic<bool>>(true)) {
+    SetId("filemgr.file_list_viewport");
+    SetClipToBounds(true);
+    SetFocusable(true);
+
+    viewport_ = std::make_shared<FileListInnerViewport>(this);
+    viewport_->SetFocusable(false);
+    viewport_->SetHeaderHeight(kDetailsHeaderHeightDip);
+    viewport_->SetListRowHeight(kDetailsRowHeightDip, 0.0f);
+    if (auto* v_sb = viewport_->GetVerticalScrollBar()) {
+        v_sb->SetOnScrollOffsetChanged([this](float new_offset) {
+            CancelSlowRenameTimer();
+            if (viewport_) {
+                viewport_->ScrollToOffset(new_offset, false);
+            }
+        });
+    }
+
+    viewport_->SetItemPaintCallback(
+        [this](const ui::PaintContext& ctx, size_t idx, const RectF& rc, ui::WidgetStateFlags st) {
+            PaintListOrGridItem(ctx, idx, rc, st);
+        });
+
+    viewport_->SetItemStateQueryCallback([this](size_t idx) -> ui::WidgetStateFlags {
+        ui::WidgetStateFlags flags = ui::WidgetStateFlags::None;
+        if (!snapshot_ || idx >= snapshot_->GetVisibleCount()) {
+            return flags;
+        }
+        const DirectoryEntry& entry = snapshot_->GetSortedEntry(idx);
+        if (selected_id_hashes_.contains(entry.id_hash)) {
+            flags = flags | ui::WidgetStateFlags::Selected;
+        }
+        if (focused_display_index_.has_value() && *focused_display_index_ == idx) {
+            flags = flags | ui::WidgetStateFlags::Focused;
+        }
+        if (drop_highlighted_index_.has_value() && *drop_highlighted_index_ == idx) {
+            flags = flags | ui::WidgetStateFlags::Hovered | ui::WidgetStateFlags::Selected;
+        }
+        if (entry.is_hidden ||
+            (file_op_engine_ != nullptr && file_op_engine_->IsPathInCutGhostState(entry.full_path))) {
+            flags = flags | ui::WidgetStateFlags::CutGhost;
+        }
+        return flags;
+    });
+
+    viewport_->SetItemDragHitTestCallback([this](size_t idx, PointF local_item_pos) -> bool {
+        return ShouldStartOleDragOnItem(idx, local_item_pos);
+    });
+
+    viewport_->SetItemClickCallback([this](size_t idx, const ui::MouseEvent& ev) {
+        HandleItemClick(idx, ev);
+    });
+
+    viewport_->SetItemDoubleClickCallback([this](size_t idx, const ui::MouseEvent& ev) {
+        HandleItemDoubleClick(idx, ev);
+    });
+
+    viewport_->SetItemContextMenuCallback(
+        [this](std::optional<size_t> idx, const ui::MouseEvent& ev) {
+            HandleItemContextMenu(idx, ev);
+        });
+
+    viewport_->SetOleDragStartCallback([this](size_t anchor_idx, const ui::MouseEvent&) {
+        StartOutboundOleDrag(anchor_idx);
+    });
+
+    viewport_->SetMarqueeSelectionCallback(
+        [this](const RectF& doc_rect, ui::MarqueeCombineMode mode) {
+            HandleMarqueeSelection(doc_rect, mode);
+        });
+
+    h_scrollbar_ = std::make_shared<ui::ScrollBarControl>(ui::ScrollOrientation::Horizontal);
+    h_scrollbar_->SetVisible(false);
+    h_scrollbar_->SetOnScrollOffsetChanged([this](float new_x) {
+        CancelSlowRenameTimer();
+        horizontal_scroll_dip_ = new_x;
+        Invalidate();
+    });
+
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    btn_request_admin_ = std::make_shared<ui::ButtonControl>(
+        is_en ? L"Request Administrator Access" : ZhUiC(L"获取管理员权限"),
+        ui::ButtonVisualStyle::Accent);
+    btn_request_admin_->SetContentLayout(ui::ButtonContentLayout::IconAndTextHorizontal);
+    btn_request_admin_->SetIconGlyph(FluentIconGlyph::ShieldAdmin, 16.0f);
+    btn_request_admin_->SetCornerRadius(6.0f);
+    btn_request_admin_->SetVisible(false);
+    btn_request_admin_->SetOnClick([this](ui::ButtonControl*, const ui::MouseEvent&) {
+        RequestRestrictedFolderAccessAsync();
+    });
+
+    AddChild(viewport_);
+    AddChild(h_scrollbar_);
+    AddChild(btn_request_admin_);
+    if (auto edit_widget = rename_controller_.GetEditBoxWidget()) {
+        AddChild(edit_widget);
+    }
+}
+
+FileListViewport::~FileListViewport() {
+    Shutdown();
+}
+
+void FileListViewport::Initialize(
+    core::ConfigCenter* config_center,
+    core::EventBus* event_bus,
+    core::ThreadPool* thread_pool,
+    FileManagerStateStore* state_store,
+    shell_view::IconExtractionPipeline* icon_pipeline,
+    shell_view::FileOperationEngine* file_op_engine,
+    shell_view::NativeContextMenuHost* context_menu_host,
+    shell_view::PinnedItemsManager* pinned_mgr,
+    shell_view::DesktopNamespaceModel* desktop_model,
+    core::BrushAndFontCache* brush_cache) {
+    config_center_ = config_center;
+    event_bus_ = event_bus;
+    thread_pool_ = thread_pool;
+    state_store_ = state_store;
+    icon_pipeline_ = icon_pipeline;
+    file_op_engine_ = file_op_engine;
+    context_menu_host_ = context_menu_host;
+    pinned_mgr_ = pinned_mgr;
+    desktop_model_ = desktop_model;
+    if (brush_cache != nullptr) {
+        brush_cache_ = brush_cache;
+    }
+    if (!alive_token_ || !alive_token_->load(std::memory_order_acquire)) {
+        alive_token_ = std::make_shared<std::atomic<bool>>(true);
+    }
+
+    if (state_store_ != nullptr) {
+        columns_ = state_store_->GetColumnsState();
+        view_mode_ = state_store_->GetLayoutState().view_mode;
+    }
+
+    rename_controller_.BindServices(file_op_engine_, config_center_, event_bus_, nullptr);
+    rename_controller_.SetAdjacentTargetResolver(
+        [this, alive = alive_token_](const std::wstring& current_path, int32_t delta)
+            -> std::optional<shell_view::InlineRenameTarget> {
+            if (!alive || !alive->load(std::memory_order_acquire)) {
+                return std::nullopt;
+            }
+            if (!snapshot_ || snapshot_->GetVisibleCount() == 0) {
+                return std::nullopt;
+            }
+            const uint64_t cur_hash = HashNormalizedPathFnv1a64(current_path);
+            std::optional<size_t> cur_idx;
+            for (size_t i = 0; i < snapshot_->GetVisibleCount(); ++i) {
+                if (snapshot_->GetSortedEntry(i).id_hash == cur_hash) {
+                    cur_idx = i;
+                    break;
+                }
+            }
+            if (!cur_idx.has_value()) {
+                return std::nullopt;
+            }
+            int64_t next_signed = static_cast<int64_t>(*cur_idx) + delta;
+            while (next_signed >= 0 &&
+                   next_signed < static_cast<int64_t>(snapshot_->GetVisibleCount())) {
+                const DirectoryEntry& cand =
+                    snapshot_->GetSortedEntry(static_cast<size_t>(next_signed));
+                if (!cand.full_path.starts_with(L"shell:") &&
+                    !cand.full_path.starts_with(L"::{")) {
+                    break;
+                }
+                next_signed += (delta >= 0) ? 1 : -1;
+            }
+            if (next_signed < 0 ||
+                next_signed >= static_cast<int64_t>(snapshot_->GetVisibleCount())) {
+                return std::nullopt;
+            }
+            const size_t next_idx = static_cast<size_t>(next_signed);
+            focused_display_index_ = next_idx;
+            selection_anchor_index_ = next_idx;
+            selected_id_hashes_.clear();
+            const DirectoryEntry& next_entry = snapshot_->GetSortedEntry(next_idx);
+            selected_id_hashes_.insert(next_entry.id_hash);
+            viewport_->EnsureItemVisible(next_idx, false);
+            NotifySelectionChanged();
+
+            const std::wstring next_full(next_entry.full_path);
+            if (on_before_file_mutation_) {
+                on_before_file_mutation_(std::span<const std::wstring>(&next_full, 1));
+            }
+
+            shell_view::InlineRenameTarget target{};
+            target.full_path_or_id = next_full;
+            target.raw_file_name = std::wstring(next_entry.raw_name);
+            target.edit_bounds_dip = ComputeInlineRenameEditBoundsLocal(next_idx);
+            target.is_directory = next_entry.is_directory;
+            if (view_mode_ != FileExplorerViewMode::Details) {
+                const float vp_bottom =
+                    viewport_ ? viewport_->GetBounds().bottom : GetLocalBounds().bottom;
+                const float avail_h = (vp_bottom > target.edit_bounds_dip.top + 22.0f)
+                    ? (vp_bottom - target.edit_bounds_dip.top - 4.0f)
+                    : 118.0f;
+                target.max_edit_height_dip = std::clamp(avail_h, 22.0f, 118.0f);
+                target.multiline_icon_mode = true;
+            }
+            return target;
+        });
+
+    rename_controller_.SetOnCommitRename(
+        [this, alive = alive_token_](
+            const shell_view::InlineRenameTarget& target,
+            const std::wstring& new_raw_name) -> bool {
+            if (!alive || !alive->load(std::memory_order_acquire)) {
+                return false;
+            }
+            last_rename_end_msg_time_ = ::GetMessageTime();
+            CancelSlowRenameTimer();
+            // Ensure IPreviewHandler::Unload() releases file lock before rename!
+            if (on_before_file_mutation_ && !target.full_path_or_id.empty()) {
+                on_before_file_mutation_(
+                    std::span<const std::wstring>(&target.full_path_or_id, 1));
+            }
+            if (target.is_pinned_item_only || file_op_engine_ == nullptr ||
+                target.full_path_or_id.empty()) {
+                return false;
+            }
+
+            HWND parent_hwnd = (GetHost() != nullptr) ? GetHost()->GetHwnd() : nullptr;
+            file_op_engine_->RenameItemAsync(
+                target.full_path_or_id,
+                new_raw_name,
+                parent_hwnd,
+                [this, alive, old_path = target.full_path_or_id, new_raw_name](
+                    const Result<shell_view::FileOperationOutcome>& res) {
+                    if (!alive || !alive->load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    if (!res.IsOk() || !res.Value().succeeded) {
+                        return;
+                    }
+                    std::wstring resolved_new_path;
+                    if (!res.Value().created_or_affected_paths.empty()) {
+                        resolved_new_path = res.Value().created_or_affected_paths.front();
+                    } else {
+                        const std::wstring clean_old =
+                            os::FileSystemUtils::StripExtendedLengthPrefix(old_path);
+                        resolved_new_path =
+                            (std::filesystem::path(clean_old).parent_path() / new_raw_name)
+                                .wstring();
+                    }
+                    ApplyPostRenameSnapshotUpdate(old_path, resolved_new_path, new_raw_name);
+                });
+            return true;
+        });
+
+    SyncViewportModeAndMetrics();
+}
+
+void FileListViewport::Shutdown() noexcept {
+    if (alive_token_) {
+        alive_token_->store(false, std::memory_order_release);
+    }
+    CancelSlowRenameTimer();
+    icon_repaint_queued_ = false;
+    marquee_base_captured_ = false;
+    marquee_base_selected_hashes_.clear();
+    if (rename_controller_.IsRenaming()) {
+        last_rename_end_msg_time_ = ::GetMessageTime();
+    }
+    rename_controller_.CancelRename();
+    snapshot_.reset();
+    on_navigate_folder_ = nullptr;
+    on_selection_summary_ = nullptr;
+    on_sort_changed_ = nullptr;
+    on_view_mode_changed_ = nullptr;
+    on_refresh_requested_ = nullptr;
+    on_before_file_mutation_ = nullptr;
+    on_outbound_drag_completed_ = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_viewport_aux_mutex);
+        g_viewport_aux_map.erase(this);
+    }
+}
+
+void FileListViewport::OnFocusGained() {
+    last_focus_gain_msg_time_ = ::GetMessageTime();
+}
+
+void FileListViewport::OnFocusLost() {
+    CancelSlowRenameTimer();
+}
+
+void FileListViewport::OnInlineRenameFinishedFromKeyboard() {
+    last_rename_end_msg_time_ = ::GetMessageTime();
+    CancelSlowRenameTimer();
+    RequestFocus();
+}
+
+void FileListViewport::CancelSlowRenameTimer() noexcept {
+    if (slow_rename_timer_running_) {
+        slow_rename_timer_running_ = false;
+        HWND hwnd = (GetHost() != nullptr) ? GetHost()->GetHwnd() : nullptr;
+        if (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) {
+            ::KillTimer(hwnd, kSlowRenameTimerId);
+        }
+    }
+    pending_slow_rename_hash_ = 0;
+    pending_slow_rename_down_tick_ms_ = 0;
+    armed_slow_rename_hash_ = 0;
+}
+
+bool FileListViewport::IsPointOnEntryLabel(
+    size_t display_index,
+    PointF viewport_local_pos_dip) const {
+    if (!snapshot_ || !viewport_ || display_index >= snapshot_->GetVisibleCount()) {
+        return false;
+    }
+
+    const DirectoryEntry& entry = snapshot_->GetSortedEntry(display_index);
+    if (entry.display_name.empty()) {
+        return false;
+    }
+
+    const RectF item_rc = viewport_->GetItemViewportLocalRect(display_index);
+    if (item_rc.IsEmpty()) {
+        return false;
+    }
+
+    if (view_mode_ == FileExplorerViewMode::Details) {
+        if (viewport_local_pos_dip.y < item_rc.top || viewport_local_pos_dip.y > item_rc.bottom) {
+            return false;
+        }
+
+        const float col_x = item_rc.left - horizontal_scroll_dip_;
+        const float hit_left = col_x + kDetailsTextLeftOffsetDip - 2.0f;
+        const float hit_right = col_x + columns_.col_name_width_dip - 2.0f;
+        return hit_right > hit_left &&
+               viewport_local_pos_dip.x >= hit_left &&
+               viewport_local_pos_dip.x <= hit_right;
+    }
+
+    // Grid modes (SmallIcons / MediumIcons / LargeIcons / ExtraLargeIcons)
+    const float icon_sz = shell_view::GetIconTierBaseDip(MapViewModeToIconTier(view_mode_));
+    const float label_top = item_rc.top + 6.0f + icon_sz + 4.0f;
+    const float hit_top = label_top - 2.0f;
+    if (viewport_local_pos_dip.y < hit_top || viewport_local_pos_dip.y > item_rc.bottom) {
+        return false;
+    }
+
+    constexpr float kSidePadding = 4.0f;
+    const float text_max_w = (std::max)(16.0f, item_rc.Width() - kSidePadding * 2.0f);
+    const float text_origin_x = item_rc.left + kSidePadding;
+
+    float hit_left = text_origin_x;
+    float hit_right = text_origin_x + text_max_w;
+    float hit_bottom = item_rc.bottom;
+
+    if (brush_cache_ != nullptr) {
+        auto* fmt = brush_cache_->GetOrCreateTextFormat(
+            L"Segoe UI Variable Text",
+            12.0f,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            DWRITE_WORD_WRAPPING_WRAP);
+        if (fmt != nullptr) {
+            if (auto layout = brush_cache_->CreateTextLayout(
+                    entry.display_name,
+                    fmt,
+                    text_max_w,
+                    160.0f,
+                    false)) {
+                DWRITE_TEXT_METRICS tm{};
+                if (SUCCEEDED(layout->GetMetrics(&tm))) {
+                    const float center_x = text_origin_x + tm.left + tm.width * 0.5f;
+                    const float half_w = (std::max)(10.0f, tm.width * 0.5f + 4.0f);
+                    hit_left = (std::max)(item_rc.left + 2.0f, center_x - half_w);
+                    hit_right = (std::min)(item_rc.right - 2.0f, center_x + half_w);
+                    hit_bottom = (std::min)(
+                        item_rc.bottom,
+                        label_top + (std::max)(16.5f, std::ceil(tm.height)) + 3.0f);
+                }
+            }
+        }
+    }
+
+    return viewport_local_pos_dip.x >= hit_left &&
+           viewport_local_pos_dip.x <= hit_right &&
+           viewport_local_pos_dip.y >= hit_top &&
+           viewport_local_pos_dip.y <= hit_bottom;
+}
+
+bool FileListViewport::CanArmSlowRenameOnMouseDown(
+    const ui::MouseEvent& event,
+    uint64_t hit_hash,
+    uint64_t now_tick_ms) const noexcept {
+    if (event.button != ui::MouseButton::Left || event.click_count != 1) {
+        return false;
+    }
+    if (ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl) ||
+        ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift) ||
+        ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Alt)) {
+        return false;
+    }
+    if (!IsFocused() || rename_controller_.IsRenaming()) {
+        return false;
+    }
+    const LONG msg_time = ::GetMessageTime();
+    if (last_focus_gain_msg_time_.has_value() && msg_time == *last_focus_gain_msg_time_) {
+        return false;
+    }
+    if (last_rename_end_msg_time_.has_value() && msg_time == *last_rename_end_msg_time_) {
+        return false;
+    }
+    const uint64_t dbl_ms = static_cast<uint64_t>(std::clamp(::GetDoubleClickTime(), 100u, 5000u));
+    if (last_selected_click_hash_ == hit_hash &&
+        last_selected_click_down_tick_ms_ != 0 &&
+        now_tick_ms >= last_selected_click_down_tick_ms_ &&
+        (now_tick_ms - last_selected_click_down_tick_ms_) < dbl_ms) {
+        return false;
+    }
+    return true;
+}
+
+void FileListViewport::HandleSlowRenameTimer() {
+    const uint64_t target_hash = armed_slow_rename_hash_;
+    const float armed_scroll_y = armed_slow_rename_scroll_y_dip_;
+    const float armed_scroll_x = armed_slow_rename_scroll_x_dip_;
+    CancelSlowRenameTimer();
+
+    if (target_hash == 0 || !IsEffectivelyVisible() || !IsFocused() ||
+        rename_controller_.IsRenaming() || !snapshot_ || !viewport_) {
+        return;
+    }
+    HWND hwnd = (GetHost() != nullptr) ? GetHost()->GetHwnd() : nullptr;
+    if (hwnd == nullptr || ::IsWindow(hwnd) == FALSE || ::GetForegroundWindow() != hwnd) {
+        return;
+    }
+    if (ui::PopupMenuWindow::Shared().IsMenuOpen()) {
+        return;
+    }
+    if (std::abs(viewport_->GetScrollOffsetY() - armed_scroll_y) >= 0.5f ||
+        std::abs(horizontal_scroll_dip_ - armed_scroll_x) >= 0.5f) {
+        return;
+    }
+    if (selected_id_hashes_.size() != 1 || !selected_id_hashes_.contains(target_hash)) {
+        return;
+    }
+
+    for (size_t idx = 0; idx < snapshot_->GetVisibleCount(); ++idx) {
+        const DirectoryEntry& entry = snapshot_->GetSortedEntry(idx);
+        if (entry.id_hash == target_hash) {
+            if (!IsNonRenamableEntry(entry)) {
+                focused_display_index_ = idx;
+                selection_anchor_index_ = idx;
+                (void)BeginInlineRenameFocusedItem();
+            }
+            break;
+        }
+    }
+}
+
+void FileListViewport::ApplyPostRenameSnapshotUpdate(
+    const std::wstring& old_path,
+    const std::wstring& new_full_path,
+    const std::wstring& fallback_new_raw_name) {
+    const std::wstring clean_old_path = os::FileSystemUtils::StripExtendedLengthPrefix(old_path);
+    const std::wstring clean_new_path = os::FileSystemUtils::StripExtendedLengthPrefix(new_full_path);
+    if (clean_old_path.empty() || clean_new_path.empty()) {
+        return;
+    }
+
+    const uint64_t old_hash = HashNormalizedPathFnv1a64(clean_old_path);
+    const uint64_t new_hash = HashNormalizedPathFnv1a64(clean_new_path);
+
+    if (!snapshot_) {
+        if (selected_id_hashes_.erase(old_hash) > 0) {
+            selected_id_hashes_.insert(new_hash);
+        }
+        return;
+    }
+
+    std::optional<size_t> matched_entry_idx;
+    for (size_t i = 0; i < snapshot_->entries.size(); ++i) {
+        if (snapshot_->entries[i].id_hash == old_hash) {
+            matched_entry_idx = i;
+            break;
+        }
+    }
+    if (!matched_entry_idx.has_value()) {
+        if (selected_id_hashes_.erase(old_hash) > 0) {
+            selected_id_hashes_.insert(new_hash);
+        }
+        return;
+    }
+
+    auto next_snap = std::make_shared<DirectorySnapshot>();
+    next_snap->generation_id = snapshot_->generation_id + 1;
+    next_snap->folder_path = snapshot_->folder_path;
+    next_snap->status = snapshot_->status;
+    next_snap->win32_error_code = snapshot_->win32_error_code;
+    next_snap->is_partial_progressive = snapshot_->is_partial_progressive;
+    next_snap->is_search_result = snapshot_->is_search_result;
+    next_snap->is_downloads_root = snapshot_->is_downloads_root;
+    next_snap->is_incremental_watcher_update = true;
+    next_snap->backing_arena_owner =
+        (snapshot_->string_arena.GetTotalAllocatedChars() > 0 || !snapshot_->backing_arena_owner)
+            ? snapshot_
+            : snapshot_->backing_arena_owner;
+    next_snap->entries = snapshot_->entries;
+    next_snap->sorted_indices = snapshot_->sorted_indices;
+    next_snap->sort_field = snapshot_->sort_field;
+    next_snap->sort_ascending = snapshot_->sort_ascending;
+
+    DirectoryEntry& updated = next_snap->entries[*matched_entry_idx];
+    std::wstring actual_raw_name = std::filesystem::path(clean_new_path).filename().wstring();
+    if (actual_raw_name.empty()) {
+        actual_raw_name = fallback_new_raw_name;
+    }
+
+    const bool show_extensions =
+        (config_center_ != nullptr) ? config_center_->GetConfig().file_manager.show_file_extensions : true;
+    const std::wstring lower_ext =
+        ExtractLowercaseExtensionWithDot(actual_raw_name, updated.is_directory);
+    const std::wstring disp_name = shell_view::DesktopNamespaceModel::ComputeDisplayName(
+        actual_raw_name, updated.is_directory, show_extensions);
+
+    updated.id_hash = new_hash;
+    updated.full_path = next_snap->string_arena.Allocate(clean_new_path);
+    updated.raw_name = next_snap->string_arena.Allocate(actual_raw_name);
+    updated.display_name = next_snap->string_arena.Allocate(disp_name);
+    updated.extension = next_snap->string_arena.Allocate(lower_ext);
+    updated.type_name =
+        DirectoryEnumerator::GetCachedExtensionTypeName(lower_ext, updated.is_directory);
+    updated.visual_name_weight =
+        DirectoryEnumerator::ComputeVisualLengthWeight(updated.display_name);
+    updated.highlight_start = 0;
+    updated.highlight_length = 0;
+    updated.is_archive = !updated.is_directory && DirectoryEnumerator::IsArchiveExtension(lower_ext);
+    updated.is_shortcut = !updated.is_directory && (lower_ext == L".lnk" || lower_ext == L".url");
+    updated.is_executable = !updated.is_directory && IsExecutableExtLower(lower_ext);
+
+    // If a subfolder was renamed while displaying recursive search results, update descendant paths too
+    if (updated.is_directory && next_snap->is_search_result) {
+        std::wstring old_dir_prefix = clean_old_path;
+        if (!old_dir_prefix.ends_with(L'\\')) {
+            old_dir_prefix.push_back(L'\\');
+        }
+        std::wstring new_dir_prefix = clean_new_path;
+        if (!new_dir_prefix.ends_with(L'\\')) {
+            new_dir_prefix.push_back(L'\\');
+        }
+        for (size_t i = 0; i < next_snap->entries.size(); ++i) {
+            if (i == *matched_entry_idx) {
+                continue;
+            }
+            DirectoryEntry& child = next_snap->entries[i];
+            if (StartsWithOrdinalIgnoreCase(child.full_path, old_dir_prefix)) {
+                const uint64_t prev_child_hash = child.id_hash;
+                std::wstring rebased_child = new_dir_prefix;
+                rebased_child.append(child.full_path.substr(old_dir_prefix.size()));
+                const uint64_t next_child_hash = HashNormalizedPathFnv1a64(rebased_child);
+                child.id_hash = next_child_hash;
+                child.full_path = next_snap->string_arena.Allocate(rebased_child);
+                if (selected_id_hashes_.erase(prev_child_hash) > 0) {
+                    selected_id_hashes_.insert(next_child_hash);
+                }
+            }
+        }
+    }
+
+    if (selected_id_hashes_.erase(old_hash) > 0 || selected_id_hashes_.empty()) {
+        selected_id_hashes_.insert(new_hash);
+    }
+
+    BindSnapshot(std::move(next_snap), true, 0.0f, {}, clean_new_path, false);
+}
+
+void FileListViewport::SetCustomOleDragHandler(CustomOleDragHandler cb) {
+    std::lock_guard<std::mutex> lock(g_viewport_aux_mutex);
+    g_viewport_aux_map[this].custom_ole_drag_cb = std::move(cb);
+}
+
+// ============================================================================
+// Snapshot Binding & Viewport Anchor Preservation
+// ============================================================================
+
+void FileListViewport::BindSnapshot(
+    std::shared_ptr<const DirectorySnapshot> snapshot,
+    bool preserve_or_restore_anchor,
+    float target_scroll_y_dip,
+    std::span<const std::wstring> select_paths,
+    std::wstring_view focused_path,
+    bool center_selected_item) {
+    const bool is_incremental = snapshot && snapshot->is_incremental_watcher_update;
+    const float prev_scroll_y = viewport_ ? viewport_->GetScrollOffsetY() : 0.0f;
+
+    uint64_t prev_focused_hash = 0;
+    if (is_incremental && snapshot_ && focused_display_index_.has_value() &&
+        *focused_display_index_ < snapshot_->GetVisibleCount()) {
+        prev_focused_hash = snapshot_->GetSortedEntry(*focused_display_index_).id_hash;
+    }
+
+    if (!is_incremental) {
+        CancelSlowRenameTimer();
+        last_selected_click_hash_ = 0;
+        last_selected_click_down_tick_ms_ = 0;
+        drop_highlighted_index_.reset();
+        shortcut_drop_cache_.clear();
+        if (rename_controller_.IsRenaming()) {
+            last_rename_end_msg_time_ = ::GetMessageTime();
+            rename_controller_.CancelRename();
+        }
+    }
+
+    icon_repaint_queued_ = false;
+    if (!is_incremental) {
+        marquee_base_captured_ = false;
+        marquee_base_selected_hashes_.clear();
+        if (viewport_ && viewport_->GetMarqueeBox().IsArmed()) {
+            viewport_->GetMarqueeBox().End();
+        }
+    }
+    snapshot_ = std::move(snapshot);
+    const size_t visible_count = snapshot_ ? snapshot_->GetVisibleCount() : 0;
+
+    if (btn_request_admin_) {
+        btn_request_admin_->SetVisible(
+            snapshot_ && snapshot_->status == EnumerationStatus::AccessDenied);
+    }
+
+    if (!is_incremental) {
+        selected_id_hashes_.clear();
+        focused_display_index_.reset();
+        selection_anchor_index_.reset();
+
+        for (const auto& sp : select_paths) {
+            if (!sp.empty()) {
+                selected_id_hashes_.insert(HashNormalizedPathFnv1a64(sp));
+            }
+        }
+    }
+
+    if (viewport_) {
+        viewport_->SetItemCount(visible_count);
+    }
+
+    // Resolve focused_display_index_ from focused_path, select_paths, or prev_focused_hash
+    const uint64_t target_focus_hash = !focused_path.empty()
+        ? HashNormalizedPathFnv1a64(focused_path)
+        : (!select_paths.empty() ? HashNormalizedPathFnv1a64(select_paths.front()) : prev_focused_hash);
+
+    if (snapshot_ && visible_count > 0) {
+        std::unordered_set<uint64_t> valid_selected;
+        for (size_t i = 0; i < visible_count; ++i) {
+            const DirectoryEntry& e = snapshot_->GetSortedEntry(i);
+            if (selected_id_hashes_.contains(e.id_hash)) {
+                valid_selected.insert(e.id_hash);
+                if (!focused_display_index_.has_value()) {
+                    focused_display_index_ = i;
+                }
+            }
+            if (target_focus_hash != 0 && e.id_hash == target_focus_hash) {
+                focused_display_index_ = i;
+            }
+        }
+        selected_id_hashes_ = std::move(valid_selected);
+        selection_anchor_index_ = focused_display_index_;
+    } else {
+        selected_id_hashes_.clear();
+        focused_display_index_.reset();
+        selection_anchor_index_.reset();
+    }
+
+    if (armed_slow_rename_hash_ != 0 &&
+        (selected_id_hashes_.size() != 1 || !selected_id_hashes_.contains(armed_slow_rename_hash_))) {
+        CancelSlowRenameTimer();
+    }
+
+    // Restore or center scroll position
+    if (viewport_) {
+        if (is_incremental) {
+            viewport_->ScrollToOffset(prev_scroll_y, false);
+        } else if (center_selected_item && focused_display_index_.has_value()) {
+            const RectF item_doc_rc = viewport_->GetItemDocumentRect(*focused_display_index_);
+            const float vp_h = viewport_->GetViewportContentLocalRect().Height();
+            const float centered_y = (std::max)(
+                0.0f,
+                item_doc_rc.Center().y - vp_h * 0.5f);
+            viewport_->ScrollToOffset(centered_y, false);
+        } else if (preserve_or_restore_anchor) {
+            viewport_->ScrollToOffset(target_scroll_y_dip, false);
+            if (target_scroll_y_dip <= 0.5f && focused_display_index_.has_value()) {
+                viewport_->EnsureItemVisible(*focused_display_index_, false);
+            }
+        } else {
+            viewport_->ScrollToOffset(0.0f, false);
+        }
+    }
+
+    // Auto-activate inline rename if a newly created folder is awaiting rename (Ctrl+Shift+N)
+    if (!pending_auto_rename_created_path_.empty() && snapshot_ && visible_count > 0) {
+        const uint64_t created_hash = HashNormalizedPathFnv1a64(pending_auto_rename_created_path_);
+        for (size_t i = 0; i < visible_count; ++i) {
+            if (snapshot_->GetSortedEntry(i).id_hash == created_hash) {
+                pending_auto_rename_created_path_.clear();
+                selected_id_hashes_ = {created_hash};
+                focused_display_index_ = i;
+                selection_anchor_index_ = i;
+                if (viewport_) {
+                    viewport_->EnsureItemVisible(i, false);
+                }
+                (void)BeginInlineRenameFocusedItem();
+                break;
+            }
+        }
+    }
+
+    SyncHorizontalScrollBar();
+    NotifySelectionChanged();
+    Invalidate();
+}
+
+void FileListViewport::SelectAndScrollToPaths(
+    std::span<const std::wstring> target_paths,
+    bool center_vertically) {
+    if (!snapshot_ || snapshot_->GetVisibleCount() == 0) {
+        return;
+    }
+
+    selected_id_hashes_.clear();
+    focused_display_index_.reset();
+
+    for (const auto& p : target_paths) {
+        if (!p.empty()) {
+            selected_id_hashes_.insert(HashNormalizedPathFnv1a64(p));
+        }
+    }
+
+    for (size_t i = 0; i < snapshot_->GetVisibleCount(); ++i) {
+        if (selected_id_hashes_.contains(snapshot_->GetSortedEntry(i).id_hash)) {
+            focused_display_index_ = i;
+            selection_anchor_index_ = i;
+            break;
+        }
+    }
+
+    if (focused_display_index_.has_value() && viewport_) {
+        if (center_vertically) {
+            const RectF item_doc_rc = viewport_->GetItemDocumentRect(*focused_display_index_);
+            const float vp_h = viewport_->GetViewportContentLocalRect().Height();
+            const float centered_y = (std::max)(0.0f, item_doc_rc.Center().y - vp_h * 0.5f);
+            viewport_->ScrollToOffset(centered_y, true);
+        } else {
+            viewport_->EnsureItemVisible(*focused_display_index_, true);
+        }
+    }
+
+    NotifySelectionChanged();
+    Invalidate();
+}
+
+void FileListViewport::CaptureViewportAnchor(
+    float& out_scroll_y_dip,
+    std::vector<std::wstring>& out_selected_paths,
+    std::wstring& out_focused_path) const {
+    out_scroll_y_dip = viewport_ ? viewport_->GetScrollOffsetY() : 0.0f;
+    out_selected_paths = GetSelectedPaths();
+    out_focused_path.clear();
+    if (snapshot_ && focused_display_index_.has_value() &&
+        *focused_display_index_ < snapshot_->GetVisibleCount()) {
+        out_focused_path = std::wstring(snapshot_->GetSortedEntry(*focused_display_index_).full_path);
+    }
+}
+
+// ============================================================================
+// View Mode, Columns & Sampled Top-32 Column Auto-Fit
+// ============================================================================
+
+void FileListViewport::SetViewMode(FileExplorerViewMode mode, bool notify_callback) {
+    CancelSlowRenameTimer();
+    if (view_mode_ == mode) {
+        return;
+    }
+    if (rename_controller_.IsRenaming()) {
+        last_rename_end_msg_time_ = ::GetMessageTime();
+        rename_controller_.CommitCurrentRename();
+    }
+    view_mode_ = mode;
+    if (state_store_ != nullptr) {
+        state_store_->SetViewMode(mode);
+    }
+    SyncViewportModeAndMetrics();
+    SyncHorizontalScrollBar();
+    Invalidate();
+
+    if (notify_callback && on_view_mode_changed_) {
+        on_view_mode_changed_(mode);
+    }
+}
+
+void FileListViewport::SetColumnWidths(const FileManagerColumnsState& cols) {
+    columns_ = cols;
+    columns_.ClampAll();
+    SyncHorizontalScrollBar();
+    Invalidate();
+}
+
+float FileListViewport::GetTotalColumnsWidthDip() const noexcept {
+    return columns_.col_name_width_dip +
+           columns_.col_date_width_dip +
+           columns_.col_type_width_dip +
+           columns_.col_size_width_dip;
+}
+
+float FileListViewport::GetDetailsContentRightEdgeDip() const noexcept {
+    return (std::max)(0.0f, GetTotalColumnsWidthDip() - horizontal_scroll_dip_);
+}
+
+bool FileListViewport::IsPointInDetailsRightBlankZone(PointF local_pos_dip) const noexcept {
+    return view_mode_ == FileExplorerViewMode::Details &&
+           local_pos_dip.x > GetDetailsContentRightEdgeDip();
+}
+
+void FileListViewport::HandleBlankAreaContextMenu(const ui::MouseEvent& event) {
+    CancelSlowRenameTimer();
+    if (rename_controller_.IsRenaming()) {
+        last_rename_end_msg_time_ = ::GetMessageTime();
+        rename_controller_.CommitCurrentRename();
+    }
+    if (!rename_controller_.IsRenaming()) {
+        RequestFocus();
+    }
+    HandleItemContextMenu(std::nullopt, event);
+}
+
+std::array<float, 4> FileListViewport::GetColumnWidthsArray() const noexcept {
+    return {
+        columns_.col_name_width_dip,
+        columns_.col_date_width_dip,
+        columns_.col_type_width_dip,
+        columns_.col_size_width_dip,
+    };
+}
+
+void FileListViewport::SetColumnWidthByIndex(size_t col_index, float width_dip) {
+    const float clamped = (std::max)(FileManagerColumnsState::kMinColumnWidthDip, width_dip);
+    switch (col_index) {
+        case 0:
+            columns_.col_name_width_dip = clamped;
+            break;
+        case 1:
+            columns_.col_date_width_dip = clamped;
+            break;
+        case 2:
+            columns_.col_type_width_dip = clamped;
+            break;
+        case 3:
+            columns_.col_size_width_dip = clamped;
+            break;
+        default:
+            return;
+    }
+    if (state_store_ != nullptr) {
+        state_store_->SetDetailsColumnWidths(
+            columns_.col_name_width_dip,
+            columns_.col_date_width_dip,
+            columns_.col_type_width_dip,
+            columns_.col_size_width_dip);
+    }
+    SyncHorizontalScrollBar();
+    Invalidate();
+}
+
+void FileListViewport::AutoFitColumnWidthSampled(size_t column_index) {
+    if (column_index >= 4 || !snapshot_) {
+        return;
+    }
+
+    // Collect candidate display indices:
+    // 1. All currently visible rows in the viewport
+    // 2. Top-32 longest candidates across the entire snapshot by visual character weight
+    std::vector<size_t> candidates;
+    candidates.reserve(96);
+
+    if (viewport_) {
+        const ui::VisibleIndexRange vis = viewport_->ComputeVisibleIndexRange();
+        for (size_t i = vis.first_index; i < vis.end_index && i < snapshot_->GetVisibleCount(); ++i) {
+            candidates.push_back(i);
+        }
+    }
+
+    const size_t total = snapshot_->GetVisibleCount();
+    struct WeightedCandidate {
+        uint16_t weight = 0;
+        size_t display_index = 0;
+    };
+    std::array<WeightedCandidate, kTopSampledAutoFitCandidates> top_k{};
+    size_t top_k_count = 0;
+    uint16_t min_weight_in_top_k = 0;
+    size_t min_slot_in_top_k = 0;
+
+    const bool use_date_added = ShouldUseDateAddedColumn(snapshot_.get());
+    for (size_t i = 0; i < total; ++i) {
+        const DirectoryEntry& e = snapshot_->GetSortedEntry(i);
+        const uint16_t w = (column_index == 0)
+            ? e.visual_name_weight
+            : DirectoryEnumerator::ComputeVisualLengthWeight(GetEntryColumnText(e, column_index, use_date_added));
+        if (w == 0) {
+            continue;
+        }
+        if (top_k_count < kTopSampledAutoFitCandidates) {
+            top_k[top_k_count++] = WeightedCandidate{w, i};
+            if (top_k_count == kTopSampledAutoFitCandidates) {
+                min_weight_in_top_k = top_k[0].weight;
+                min_slot_in_top_k = 0;
+                for (size_t s = 1; s < kTopSampledAutoFitCandidates; ++s) {
+                    if (top_k[s].weight < min_weight_in_top_k) {
+                        min_weight_in_top_k = top_k[s].weight;
+                        min_slot_in_top_k = s;
+                    }
+                }
+            }
+        } else if (w > min_weight_in_top_k) {
+            top_k[min_slot_in_top_k] = WeightedCandidate{w, i};
+            min_weight_in_top_k = top_k[0].weight;
+            min_slot_in_top_k = 0;
+            for (size_t s = 1; s < kTopSampledAutoFitCandidates; ++s) {
+                if (top_k[s].weight < min_weight_in_top_k) {
+                    min_weight_in_top_k = top_k[s].weight;
+                    min_slot_in_top_k = s;
+                }
+            }
+        }
+    }
+
+    for (size_t s = 0; s < top_k_count; ++s) {
+        candidates.push_back(top_k[s].display_index);
+    }
+    std::sort(candidates.begin(), candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+
+    // Exact DirectWrite pixel width measurement over ONLY:
+    //   1. Column header title (+ sort indicator space)
+    //   2. Currently visible viewport rows + Top-32 visual-weight candidates (< 0.3ms on 100K items)
+    const std::array<StringId, 4> kHeaderTitleIds = {
+        StringId::FileMgrColName,
+        use_date_added ? StringId::FileMgrColDateAdded : StringId::FileMgrColDateModified,
+        StringId::FileMgrColType,
+        StringId::FileMgrColSize};
+
+    float max_text_width_dip = 48.0f;
+    if (brush_cache_ != nullptr) {
+        if (auto hdr_layout = brush_cache_->CreateTextLayout(
+                Tr(kHeaderTitleIds[column_index]),
+                TextFormatRole::BodyStrong,
+                4096.0f,
+                kDetailsHeaderHeightDip,
+                false)) {
+            DWRITE_TEXT_METRICS hdr_tm{};
+            if (SUCCEEDED(hdr_layout->GetMetrics(&hdr_tm))) {
+                max_text_width_dip = (std::max)(
+                    max_text_width_dip,
+                    std::ceil(hdr_tm.widthIncludingTrailingWhitespace) + 20.0f);
+            }
+        }
+    }
+
+    const TextFormatRole cell_role =
+        (column_index == 0) ? TextFormatRole::Body : TextFormatRole::Caption;
+    for (size_t idx : candidates) {
+        const DirectoryEntry& e = snapshot_->GetSortedEntry(idx);
+        const std::wstring_view text = GetEntryColumnText(e, column_index, use_date_added);
+        if (text.empty()) {
+            continue;
+        }
+        float measured_w = 0.0f;
+        if (brush_cache_ != nullptr) {
+            if (auto layout = brush_cache_->CreateTextLayout(
+                    text,
+                    cell_role,
+                    8192.0f,
+                    kDetailsRowHeightDip,
+                    false)) {
+                DWRITE_TEXT_METRICS tm{};
+                if (SUCCEEDED(layout->GetMetrics(&tm))) {
+                    measured_w = std::ceil(tm.widthIncludingTrailingWhitespace);
+                }
+            }
+        }
+        if (measured_w <= 0.0f) {
+            measured_w = static_cast<float>(DirectoryEnumerator::ComputeVisualLengthWeight(text)) * 7.6f;
+        }
+        max_text_width_dip = (std::max)(max_text_width_dip, measured_w);
+    }
+
+    const float padding_dip = (column_index == 0) ? (kDetailsTextLeftOffsetDip + 20.0f) : 24.0f;
+    const float final_width = std::clamp(
+        max_text_width_dip + padding_dip,
+        FileManagerColumnsState::kMinColumnWidthDip,
+        1280.0f);
+    SetColumnWidthByIndex(column_index, final_width);
+}
+
+void FileListViewport::SyncViewportModeAndMetrics() {
+    if (!viewport_) {
+        return;
+    }
+    if (view_mode_ == FileExplorerViewMode::Details) {
+        viewport_->SetViewMode(ui::VirtualizedViewMode::List);
+        viewport_->SetHeaderHeight(kDetailsHeaderHeightDip);
+        viewport_->SetListRowHeight(kDetailsRowHeightDip, 0.0f);
+    } else {
+        viewport_->SetViewMode(ui::VirtualizedViewMode::Grid);
+        viewport_->SetHeaderHeight(0.0f);
+        viewport_->SetGridCellParams(MakeGridParamsForMode(view_mode_));
+    }
+}
+
+void FileListViewport::SyncHorizontalScrollBar() {
+    if (!h_scrollbar_) {
+        return;
+    }
+    const RectF local = GetLocalBounds();
+    if (view_mode_ != FileExplorerViewMode::Details) {
+        horizontal_scroll_dip_ = 0.0f;
+        h_scrollbar_->SetVisible(false);
+        return;
+    }
+
+    const float total_cols_w = GetTotalColumnsWidthDip();
+    h_scrollbar_->SetMetrics(total_cols_w, local.Width(), horizontal_scroll_dip_);
+    horizontal_scroll_dip_ = h_scrollbar_->GetScrollOffset();
+    h_scrollbar_->SetVisible(h_scrollbar_->IsScrollable());
+}
+
+void FileListViewport::Arrange(const RectF& final_rect_dip) {
+    Widget::Arrange(final_rect_dip);
+
+    const RectF local = GetLocalBounds();
+    SyncHorizontalScrollBar();
+
+    const float h_sb_height =
+        (h_scrollbar_ && h_scrollbar_->IsVisible()) ? ui::ScrollBarControl::kTrackSlotThicknessDip : 0.0f;
+
+    if (viewport_) {
+        viewport_->Arrange(
+            RectF::FromXYWH(0.0f, 0.0f, local.Width(), (std::max)(0.0f, local.Height() - h_sb_height)));
+    }
+    if (h_scrollbar_) {
+        h_scrollbar_->Arrange(
+            RectF::FromXYWH(
+                0.0f,
+                local.Height() - ui::ScrollBarControl::kTrackSlotThicknessDip,
+                local.Width(),
+                ui::ScrollBarControl::kTrackSlotThicknessDip));
+    }
+    if (btn_request_admin_) {
+        constexpr float kBtnW = 190.0f;
+        constexpr float kBtnH = 36.0f;
+        btn_request_admin_->Arrange(RectF::FromXYWH(
+            (local.Width() - kBtnW) * 0.5f,
+            local.Height() * 0.5f + 16.0f,
+            kBtnW,
+            kBtnH));
+    }
+}
+
+// ============================================================================
+// Painting (Details Header, 4-Column Rows, Grid Cells & Empty/AccessDenied Hint)
+// ============================================================================
+
+void FileListViewport::NotifyHostPointerSessionEnded() noexcept {
+    marquee_base_captured_ = false;
+    marquee_base_selected_hashes_.clear();
+}
+
+void FileListViewport::RequestCoalescedIconRepaint() {
+    if (icon_repaint_queued_) {
+        return;
+    }
+    icon_repaint_queued_ = true;
+    Invalidate();
+}
+
+void FileListViewport::OnPaint(const ui::PaintContext& ctx) {
+    icon_repaint_queued_ = false;
+    if (marquee_base_captured_ && viewport_ != nullptr && !viewport_->GetMarqueeBox().IsArmed()) {
+        marquee_base_captured_ = false;
+        marquee_base_selected_hashes_.clear();
+    }
+    if (!ctx.IsValid()) {
+        return;
+    }
+    if (brush_cache_ == nullptr) {
+        brush_cache_ = ctx.brushes;
+    }
+    const RectF local = GetLocalBounds();
+    const ColorRgba bg_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
+    const bool is_glass_mode = (bg_pri.a < 0.95f);
+    const bool is_dark_mode = (bg_pri.r < 0.5f);
+    const ColorRgba content_sheet = is_glass_mode
+        ? (is_dark_mode
+               ? ColorRgba{22.0f / 255.0f, 24.0f / 255.0f, 30.0f / 255.0f, 0.38f}
+               : ColorRgba{1.0f, 1.0f, 1.0f, 0.56f})
+        : bg_pri;
+    if (auto* bg = ctx.brushes->GetOrCreateSolidBrush(content_sheet)) {
+        ctx.dc->FillRectangle(D2D1::RectF(local.left, local.top, local.right, local.bottom), bg);
+    }
+}
+
+void FileListViewport::OnPaintOverlay(const ui::PaintContext& ctx) {
+    if (!ctx.IsValid()) {
+        return;
+    }
+
+    if (view_mode_ == FileExplorerViewMode::Details) {
+        PaintDetailsHeaderBar(ctx);
+    }
+
+    // Empty folder, Empty search result, or Access Denied centered hint
+    if (!snapshot_ || snapshot_->GetVisibleCount() == 0) {
+        const RectF local = GetLocalBounds();
+        const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+        std::wstring hint_text;
+        FluentIconGlyph hint_glyph = FluentIconGlyph::FolderOpen;
+        ThemeBrushRole glyph_role = ThemeBrushRole::TextDisabled;
+
+        if (snapshot_ && snapshot_->status == EnumerationStatus::AccessDenied) {
+            hint_text = is_en
+                ? L"You don't currently have permission to access this folder."
+                : ZhUiC(L"当前无权访问此文件夹");
+            hint_glyph = FluentIconGlyph::ShieldAdmin;
+            glyph_role = ThemeBrushRole::Warning;
+        } else if (snapshot_ && snapshot_->status == EnumerationStatus::PathNotFound) {
+            hint_text = is_en ? L"The specified folder does not exist." : ZhUiC(L"无法找到指定的路径");
+            hint_glyph = FluentIconGlyph::ErrorBadge;
+            glyph_role = ThemeBrushRole::Danger;
+        } else if (snapshot_ && snapshot_->is_search_result) {
+            hint_text = is_en ? L"No items match your search." : ZhUiC(L"未找到匹配项");
+            hint_glyph = FluentIconGlyph::Search;
+        } else if (snapshot_) {
+            hint_text = is_en ? L"This folder is empty." : ZhUiC(L"此文件夹为空");
+            hint_glyph = FluentIconGlyph::FolderOpen;
+        }
+
+        if (!hint_text.empty() && local.Width() > 64.0f && local.Height() > 80.0f) {
+            const float center_y = (snapshot_ && snapshot_->status == EnumerationStatus::AccessDenied)
+                ? (local.Height() * 0.5f - 28.0f)
+                : (local.Height() * 0.5f);
+            const RectF glyph_rc = RectF::FromXYWH(
+                local.Center().x - 24.0f,
+                center_y - 44.0f,
+                48.0f,
+                40.0f);
+            ctx.brushes->DrawIconGlyph(ctx.dc, hint_glyph, glyph_rc, glyph_role, 34.0f);
+
+            const float box_w = (std::min)(440.0f, local.Width() - 32.0f);
+            auto layout = ctx.brushes->CreateTextLayout(
+                hint_text,
+                TextFormatRole::Body,
+                box_w,
+                32.0f,
+                true);
+            if (layout) {
+                layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                if (auto* sec = ctx.brushes->GetBrush(ThemeBrushRole::TextSecondary)) {
+                    ctx.dc->DrawTextLayout(
+                        D2D1::Point2F((local.Width() - box_w) * 0.5f, center_y + 2.0f),
+                        layout.Get(),
+                        sec,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                }
+            }
+        }
+    }
+}
+
+void FileListViewport::PaintDetailsHeaderBar(const ui::PaintContext& ctx) {
+    const RectF local = GetLocalBounds();
+    const RectF hdr_rect = RectF::FromXYWH(0.0f, 0.0f, local.Width(), kDetailsHeaderHeightDip);
+
+    const ColorRgba bg_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
+    const bool is_glass_mode = (bg_pri.a < 0.95f);
+    const bool is_dark_mode = (bg_pri.r < 0.5f);
+    const ColorRgba hdr_tint = is_glass_mode
+        ? (is_dark_mode
+               ? ColorRgba{1.0f, 1.0f, 1.0f, 0.025f}
+               : ColorRgba{1.0f, 1.0f, 1.0f, 0.24f})
+        : (is_dark_mode
+               ? ColorRgba{1.0f, 1.0f, 1.0f, 0.02f}
+               : ColorRgba{0.0f, 0.0f, 0.0f, 0.018f});
+    if (auto* surf = ctx.brushes->GetOrCreateSolidBrush(hdr_tint)) {
+        ctx.dc->FillRectangle(
+            D2D1::RectF(hdr_rect.left, hdr_rect.top, hdr_rect.right, hdr_rect.bottom),
+            surf);
+    }
+    if (auto* border = ctx.brushes->GetBrush(ThemeBrushRole::BorderSubtle)) {
+        ctx.dc->DrawLine(
+            D2D1::Point2F(hdr_rect.left, hdr_rect.bottom - 0.5f),
+            D2D1::Point2F(hdr_rect.right, hdr_rect.bottom - 0.5f),
+            border,
+            1.0f);
+    }
+
+    const bool use_date_added = ShouldUseDateAddedColumn(snapshot_.get());
+    const std::array<StringId, 4> col_titles = {
+        StringId::FileMgrColName,
+        use_date_added ? StringId::FileMgrColDateAdded : StringId::FileMgrColDateModified,
+        StringId::FileMgrColType,
+        StringId::FileMgrColSize,
+    };
+    const auto col_widths = GetColumnWidthsArray();
+    const shell_view::ShellSortField active_sort =
+        snapshot_ ? snapshot_->sort_field : shell_view::ShellSortField::Name;
+    const bool sort_asc = snapshot_ ? snapshot_->sort_ascending : true;
+
+    float x = -horizontal_scroll_dip_;
+    for (size_t i = 0; i < 4; ++i) {
+        const float w = col_widths[i];
+        const RectF col_rc = RectF::FromXYWH(x, 0.0f, w, kDetailsHeaderHeightDip);
+        x += w;
+
+        if (col_rc.right < -kColumnDividerHitRadiusDip || col_rc.left > local.Width() + kColumnDividerHitRadiusDip) {
+            continue;
+        }
+
+        if (hovered_header_col_.has_value() && *hovered_header_col_ == i &&
+            !hovered_divider_col_.has_value() && !dragging_divider_col_.has_value()) {
+            if (auto* hov = ctx.brushes->GetBrush(ThemeBrushRole::HoverOverlay)) {
+                ctx.dc->FillRoundedRectangle(
+                    D2D1::RoundedRect(
+                        D2D1::RectF(col_rc.left + 2.0f, col_rc.top + 3.0f, col_rc.right - 2.0f, col_rc.bottom - 3.0f),
+                        4.0f,
+                        4.0f),
+                    hov);
+            }
+        }
+
+        const bool is_sorted_col = (ColumnIndexToSortField(i, use_date_added) == active_sort);
+        const float text_pad_left = (i == 0) ? kDetailsTextLeftOffsetDip : 8.0f;
+        const float text_max_w = (std::max)(0.0f, w - text_pad_left - (is_sorted_col ? 22.0f : 8.0f));
+
+        if (text_max_w > 4.0f) {
+            auto layout = ctx.brushes->CreateTextLayout(
+                Tr(col_titles[i]),
+                TextFormatRole::Caption,
+                text_max_w,
+                kDetailsHeaderHeightDip,
+                true);
+            if (layout) {
+                (void)layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                if (i == 3) {
+                    (void)layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                }
+                const ThemeBrushRole title_role =
+                    is_sorted_col ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextSecondary;
+                if (auto* fg = ctx.brushes->GetBrush(title_role)) {
+                    ctx.dc->DrawTextLayout(
+                        D2D1::Point2F(col_rc.left + text_pad_left, 0.0f),
+                        layout.Get(),
+                        fg,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+            }
+        }
+
+        if (is_sorted_col) {
+            const RectF sort_icon_rc = RectF::FromXYWH(col_rc.right - 20.0f, 0.0f, 16.0f, kDetailsHeaderHeightDip);
+            ctx.brushes->DrawIconGlyph(
+                ctx.dc,
+                sort_asc ? FluentIconGlyph::ChevronUp : FluentIconGlyph::ChevronDown,
+                sort_icon_rc,
+                ThemeBrushRole::Accent,
+                10.5f);
+        }
+
+        // Column divider tick & interactive resize handle highlight (including "Size" right boundary i == 3)
+        const bool is_div_active =
+            (dragging_divider_col_.has_value() && *dragging_divider_col_ == i) ||
+            (hovered_divider_col_.has_value() && *hovered_divider_col_ == i);
+        const float div_x = std::clamp(col_rc.right, 0.5f, (std::max)(0.5f, local.Width() - 0.5f));
+        if (is_div_active) {
+            if (auto* accent = ctx.brushes->GetBrush(ThemeBrushRole::Accent)) {
+                ctx.dc->DrawLine(
+                    D2D1::Point2F(div_x, 4.0f),
+                    D2D1::Point2F(div_x, kDetailsHeaderHeightDip - 4.0f),
+                    accent,
+                    1.5f);
+            }
+            if (dragging_divider_col_.has_value() && *dragging_divider_col_ == i) {
+                const ColorRgba guide_col = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent).WithAlpha(0.32f);
+                if (auto* guide_br = ctx.brushes->GetOrCreateSolidBrush(guide_col)) {
+                    ctx.dc->DrawLine(
+                        D2D1::Point2F(div_x, kDetailsHeaderHeightDip),
+                        D2D1::Point2F(div_x, local.Height()),
+                        guide_br,
+                        1.0f);
+                }
+            }
+        } else if (auto* border = ctx.brushes->GetBrush(ThemeBrushRole::BorderSubtle)) {
+            const float tick_h = (i == 3) ? 18.0f : 14.0f;
+            const float tick_top = (kDetailsHeaderHeightDip - tick_h) * 0.5f;
+            ctx.dc->DrawLine(
+                D2D1::Point2F(div_x, tick_top),
+                D2D1::Point2F(div_x, tick_top + tick_h),
+                border,
+                1.0f);
+        }
+    }
+}
+
+void FileListViewport::PaintListOrGridItem(
+    const ui::PaintContext& ctx,
+    size_t display_index,
+    const RectF& item_local_rect_dip,
+    ui::WidgetStateFlags item_state) {
+    if (!snapshot_ || display_index >= snapshot_->GetVisibleCount()) {
+        return;
+    }
+
+    const DirectoryEntry& entry = snapshot_->GetSortedEntry(display_index);
+
+    // Viewport-only asynchronous icon/thumbnail request
+    ID2D1Bitmap1* icon_bmp = nullptr;
+    if (icon_pipeline_ != nullptr) {
+        shell_view::IconExtractionRequest req{};
+        req.path_or_aumid = std::wstring(entry.full_path);
+        req.item_kind = entry.kind;
+        if (view_mode_ == FileExplorerViewMode::Details) {
+            const int32_t raw_px = DipToPhysical(kDetailsRowIconSizeDip, ctx.dpi);
+            req.target_size_px = (raw_px <= 32) ? 32u : ((raw_px <= 48) ? 48u : 64u);
+        } else {
+            const shell_view::IconSizeTier tier = MapViewModeToIconTier(view_mode_);
+            req.target_size_px = shell_view::ResolveTierPhysicalSizePx(tier, ctx.dpi);
+        }
+        req.file_attributes = entry.file_attributes;
+        if (entry.kind == shell_view::ShellItemKind::Directory) {
+            req.folder_content_stamp = entry.last_write_time_100ns;
+        }
+        if (entry.kind == shell_view::ShellItemKind::VirtualRecycleBin) {
+            if (desktop_model_ != nullptr) {
+                req.is_recycle_bin_empty = desktop_model_->IsRecycleBinEmpty();
+            } else {
+                SHQUERYRBINFO rb_info{};
+                rb_info.cbSize = sizeof(rb_info);
+                if (SUCCEEDED(::SHQueryRecycleBinW(nullptr, &rb_info))) {
+                    req.is_recycle_bin_empty = (rb_info.i64NumItems <= 0 && rb_info.i64Size <= 0);
+                }
+            }
+        }
+        if (entry.is_shortcut || entry.is_reparse_point) {
+            req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::ShortcutArrow;
+        }
+        if (entry.is_cloud_placeholder) {
+            req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::CloudPending;
+        } else if (entry.file_attributes != INVALID_FILE_ATTRIBUTES &&
+                   (entry.file_attributes & 0x00080000u) != 0) { // FILE_ATTRIBUTE_PINNED
+            req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::CloudSynced;
+        }
+        // Deep-Water Guard 1: Never read file stream for cloud placeholders or virtual .zip entries!
+        req.allow_content_thumbnail =
+            (view_mode_ != FileExplorerViewMode::Details) &&
+            !entry.is_cloud_placeholder &&
+            !(snapshot_ && snapshot_->is_zip_archive_view);
+
+        const auto alive = alive_token_;
+        const uint64_t snap_gen = snapshot_->generation_id;
+        icon_bmp = icon_pipeline_->RequestIconAsync(
+            req,
+            core::TextureCacheTier::DynamicLru,
+            [this, alive, snap_gen, display_index](uint64_t, ID2D1Bitmap1*) {
+                if (!alive || !alive->load(std::memory_order_acquire) || !snapshot_ || !viewport_) {
+                    return;
+                }
+                if (snapshot_->generation_id != snap_gen) {
+                    return;
+                }
+                const ui::VisibleIndexRange vis = viewport_->ComputeVisibleIndexRange();
+                if (display_index >= vis.first_index && display_index < vis.end_index) {
+                    RequestCoalescedIconRepaint();
+                }
+            });
+    }
+
+    const FluentIconGlyph fallback_glyph = entry.is_directory
+        ? FluentIconGlyph::Folder
+        : FluentIconGlyph::Document;
+
+    const bool is_being_renamed =
+        rename_controller_.IsRenaming() &&
+        rename_controller_.GetActiveTarget().full_path_or_id.size() == entry.full_path.size() &&
+        ::CompareStringOrdinal(
+            rename_controller_.GetActiveTarget().full_path_or_id.data(),
+            static_cast<int>(rename_controller_.GetActiveTarget().full_path_or_id.size()),
+            entry.full_path.data(),
+            static_cast<int>(entry.full_path.size()),
+            TRUE) == CSTR_EQUAL;
+
+    // ------------------------------------------------------------------------
+    // Grid Modes (Medium / Large / ExtraLarge Icons)
+    // ------------------------------------------------------------------------
+    if (view_mode_ != FileExplorerViewMode::Details) {
+        const float icon_sz = shell_view::GetIconTierBaseDip(MapViewModeToIconTier(view_mode_));
+        const bool has_search_hl = !is_being_renamed &&
+                                   (entry.highlight_length > 0 &&
+                                    static_cast<size_t>(entry.highlight_start) < entry.display_name.size());
+        ui::IconLabelRenderParams params{};
+        params.cell_bounds_dip = item_local_rect_dip;
+        params.icon_bitmap = icon_bmp;
+        params.fallback_glyph = fallback_glyph;
+        params.show_shortcut_arrow = (entry.is_shortcut || entry.is_reparse_point) && icon_bmp == nullptr;
+        params.label_text = (is_being_renamed || has_search_hl)
+                                ? std::wstring_view{}
+                                : std::wstring_view{entry.display_name};
+        params.state_flags = is_being_renamed
+                                 ? (item_state & ~(ui::WidgetStateFlags::Selected |
+                                                   ui::WidgetStateFlags::Hovered |
+                                                   ui::WidgetStateFlags::Focused |
+                                                   ui::WidgetStateFlags::Pressed))
+                                 : item_state;
+        params.draw_desktop_text_shadow = false;
+        params.icon_size_dip = icon_sz;
+        params.corner_radius_dip = 5.0f;
+        params.collapsed_max_lines = 2;
+        (void)ui::Widget::DrawExpandableIconLabelCell(ctx, params);
+
+        if (has_search_hl) {
+            const float content_opacity =
+                ui::HasWidgetState(item_state, ui::WidgetStateFlags::CutGhost) ? 0.5f : 1.0f;
+            const RectF text_rc = RectF::FromXYWH(
+                item_local_rect_dip.left + 4.0f,
+                item_local_rect_dip.top + icon_sz + 8.0f,
+                (std::max)(8.0f, item_local_rect_dip.Width() - 8.0f),
+                (std::max)(18.0f, item_local_rect_dip.Height() - icon_sz - 10.0f));
+            if (auto* base_fmt = ctx.brushes->GetTextFormat(TextFormatRole::Caption)) {
+                auto grid_layout = ctx.brushes->CreateTextLayout(
+                    entry.display_name,
+                    base_fmt,
+                    text_rc.Width(),
+                    text_rc.Height(),
+                    true);
+                if (grid_layout) {
+                    (void)grid_layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                    (void)grid_layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    (void)grid_layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                    ApplySearchHighlightToLayout(
+                        grid_layout.Get(),
+                        entry.display_name,
+                        entry.highlight_start,
+                        entry.highlight_length,
+                        ctx.brushes,
+                        content_opacity);
+                    ColorRgba txt_color = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
+                    txt_color.a *= content_opacity;
+                    if (auto* fg = ctx.brushes->GetOrCreateSolidBrush(txt_color)) {
+                        ctx.dc->DrawTextLayout(
+                            D2D1::Point2F(text_rc.left, text_rc.top),
+                            grid_layout.Get(),
+                            fg,
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // Details Mode (4-Column Layout: Name, Date Modified, Type, Size)
+    // ------------------------------------------------------------------------
+    const bool is_selected = ui::HasWidgetState(item_state, ui::WidgetStateFlags::Selected);
+    const bool is_hovered = ui::HasWidgetState(item_state, ui::WidgetStateFlags::Hovered);
+    const bool is_focused = ui::HasWidgetState(item_state, ui::WidgetStateFlags::Focused);
+    const bool is_ghost = ui::HasWidgetState(item_state, ui::WidgetStateFlags::CutGhost);
+
+    // Clamp the row plate right boundary to the right edge of the "Size" column so the space
+    // to the right of "Size" visually and interactively remains blank folder area.
+    const float size_col_right_dip = item_local_rect_dip.left + GetDetailsContentRightEdgeDip();
+    RectF bounded_row_rect = item_local_rect_dip;
+    bounded_row_rect.right = (std::min)(bounded_row_rect.right, size_col_right_dip);
+    const RectF row_plate = bounded_row_rect.Deflate(ThicknessF{4.0f, 1.0f, 4.0f, 1.0f});
+    if (row_plate.Width() > 2.0f && row_plate.Height() > 2.0f) {
+        if ((is_selected || is_hovered) && !is_being_renamed) {
+            const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+                D2D1::RectF(row_plate.left, row_plate.top, row_plate.right, row_plate.bottom),
+                5.0f,
+                5.0f);
+            if (is_selected) {
+                const ColorRgba accent_col = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+                const ColorRgba txt_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
+                const bool is_dark = (txt_pri.r > 0.5f);
+                const float fill_alpha = is_hovered
+                    ? (is_dark ? 0.30f : 0.22f)
+                    : (is_dark ? 0.24f : 0.16f);
+                if (auto* sel_b = ctx.brushes->GetOrCreateSolidBrush(accent_col.WithAlpha(fill_alpha))) {
+                    ctx.dc->FillRoundedRectangle(rr, sel_b);
+                }
+                if (!is_focused && selected_id_hashes_.size() <= 1) {
+                    if (auto* sel_border = ctx.brushes->GetOrCreateSolidBrush(
+                            accent_col.WithAlpha(is_dark ? 0.42f : 0.34f))) {
+                        const D2D1_ROUNDED_RECT rr_s = D2D1::RoundedRect(
+                            D2D1::RectF(row_plate.left + 0.5f, row_plate.top + 0.5f, row_plate.right - 0.5f, row_plate.bottom - 0.5f),
+                            4.5f,
+                            4.5f);
+                        ctx.dc->DrawRoundedRectangle(rr_s, sel_border, 1.0f);
+                    }
+                }
+            } else if (auto* hov_b = ctx.brushes->GetBrush(ThemeBrushRole::HoverOverlay)) {
+                ctx.dc->FillRoundedRectangle(rr, hov_b);
+            }
+        }
+        if (is_focused && !is_being_renamed) {
+            if (auto* focus_b = ctx.brushes->GetBrush(ThemeBrushRole::BorderFocus)) {
+                const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+                    D2D1::RectF(row_plate.left + 0.5f, row_plate.top + 0.5f, row_plate.right - 0.5f, row_plate.bottom - 0.5f),
+                    4.5f,
+                    4.5f);
+                ctx.dc->DrawRoundedRectangle(rr, focus_b, 1.0f);
+            }
+        }
+    }
+
+    const float content_opacity = is_ghost ? 0.5f : 1.0f;
+    const auto col_widths = GetColumnWidthsArray();
+    float col_x = item_local_rect_dip.left - horizontal_scroll_dip_;
+
+    // Column 0: Icon + Display Name
+    {
+        const float col0_w = col_widths[0];
+        const RectF icon_rc = RectF::FromXYWH(
+            col_x + ui::MarqueeSelectionBox::kDetailsLeftMarqueeMarginDip,
+            item_local_rect_dip.top + (item_local_rect_dip.Height() - kDetailsRowIconSizeDip) * 0.5f,
+            kDetailsRowIconSizeDip,
+            kDetailsRowIconSizeDip);
+
+        if (icon_bmp != nullptr) {
+            const D2D1_SIZE_F bmp_sz = icon_bmp->GetSize();
+            const RectF draw_rc = ui::LayoutEngine::FitBitmapRectInSlot(
+                icon_rc, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Center, ctx.dpi);
+            const D2D1_RECT_F d2d_rc = D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom);
+            ctx.dc->DrawBitmap(
+                icon_bmp,
+                &d2d_rc,
+                content_opacity,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                nullptr);
+        } else {
+            const ColorRgba txt_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
+            const bool is_dark = (txt_pri.r > 0.5f);
+            ID2D1Brush* fb_brush = entry.is_directory
+                ? ctx.brushes->GetOrCreateSolidBrush(
+                      (is_dark ? ColorRgba::FromHex("#F5BA45") : ColorRgba::FromHex("#D9961A"))
+                          .WithAlpha(content_opacity))
+                : ctx.brushes->GetBrush(ThemeBrushRole::TextSecondary);
+            if (fb_brush != nullptr) {
+                ctx.brushes->DrawIconGlyph(
+                    ctx.dc,
+                    fallback_glyph,
+                    icon_rc,
+                    fb_brush,
+                    16.0f);
+            }
+        }
+
+        const float name_left = col_x + kDetailsTextLeftOffsetDip;
+        const float name_w = (std::max)(0.0f, (col_x + col0_w) - name_left - 8.0f);
+        if (name_w > 4.0f && !is_being_renamed) {
+            auto layout = ctx.brushes->CreateTextLayout(
+                entry.display_name,
+                TextFormatRole::Body,
+                name_w,
+                item_local_rect_dip.Height(),
+                true);
+            if (layout) {
+                ApplySearchHighlightToLayout(
+                    layout.Get(),
+                    entry.display_name,
+                    entry.highlight_start,
+                    entry.highlight_length,
+                    ctx.brushes,
+                    content_opacity);
+                ColorRgba txt_color = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
+                txt_color.a *= content_opacity;
+                if (auto* fg = ctx.brushes->GetOrCreateSolidBrush(txt_color)) {
+                    ctx.dc->DrawTextLayout(
+                        D2D1::Point2F(name_left, item_local_rect_dip.top),
+                        layout.Get(),
+                        fg,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+            }
+        }
+        col_x += col0_w;
+    }
+
+    // Columns 1..3: Date Modified, Type, Size (Size right-aligned, folders strictly empty!)
+    ColorRgba sec_color = ctx.brushes->GetBrushColor(ThemeBrushRole::TextSecondary);
+    sec_color.a *= content_opacity;
+    ID2D1SolidColorBrush* sec_brush = ctx.brushes->GetOrCreateSolidBrush(sec_color);
+
+    const bool use_date_added = ShouldUseDateAddedColumn(snapshot_.get());
+    for (size_t c = 1; c < 4; ++c) {
+        const float cw = col_widths[c];
+        const std::wstring_view col_text = GetEntryColumnText(entry, c, use_date_added);
+        if (!col_text.empty() && cw > 16.0f && sec_brush != nullptr) {
+            auto layout = ctx.brushes->CreateTextLayout(
+                col_text,
+                TextFormatRole::Caption,
+                cw - 16.0f,
+                item_local_rect_dip.Height(),
+                true);
+            if (layout) {
+                if (c == 3) {
+                    layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                }
+                ctx.dc->DrawTextLayout(
+                    D2D1::Point2F(col_x + 8.0f, item_local_rect_dip.top),
+                    layout.Get(),
+                    sec_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
+        col_x += cw;
+    }
+}
+
+// ============================================================================
+// Conflict-Free Hit Zone Arbitration
+// ============================================================================
+
+bool FileListViewport::ShouldStartOleDragOnItem(
+    size_t display_index,
+    PointF local_item_pos_dip) const {
+    if (!snapshot_ || display_index >= snapshot_->GetVisibleCount()) {
+        return false;
+    }
+    const DirectoryEntry& entry = snapshot_->GetSortedEntry(display_index);
+    const bool already_selected = selected_id_hashes_.contains(entry.id_hash);
+
+    if (view_mode_ != FileExplorerViewMode::Details) {
+        return true;
+    }
+
+    // Exact DirectWrite pixel width of [Icon + Filename Text] on the clicked row!
+    // Leftmost 8 DIP margin and any area right of the "Size" column ALWAYS start MarqueeSelection.
+    if (local_item_pos_dip.x < ui::MarqueeSelectionBox::kDetailsLeftMarqueeMarginDip ||
+        local_item_pos_dip.x > GetDetailsContentRightEdgeDip()) {
+        return false;
+    }
+    if (already_selected) {
+        return true;
+    }
+
+    float exact_text_w = 0.0f;
+    if (brush_cache_ != nullptr && !entry.display_name.empty()) {
+        if (auto layout = brush_cache_->CreateTextLayout(
+                entry.display_name,
+                TextFormatRole::Body,
+                8192.0f,
+                kDetailsRowHeightDip,
+                false)) {
+            DWRITE_TEXT_METRICS tm{};
+            if (SUCCEEDED(layout->GetMetrics(&tm))) {
+                exact_text_w = std::ceil(tm.widthIncludingTrailingWhitespace);
+            }
+        }
+    }
+    if (exact_text_w <= 0.0f) {
+        exact_text_w = static_cast<float>(entry.visual_name_weight) * 7.5f;
+    }
+
+    const float raw_icon_left_dip = ui::MarqueeSelectionBox::kDetailsLeftMarqueeMarginDip;
+    const float raw_right_dip = (std::min)(
+        columns_.col_name_width_dip - 4.0f,
+        kDetailsTextLeftOffsetDip + exact_text_w + 4.0f);
+    const float scrolled_left_dip = raw_icon_left_dip - horizontal_scroll_dip_;
+    const float scrolled_right_dip = raw_right_dip - horizontal_scroll_dip_;
+
+    if (local_item_pos_dip.x < scrolled_left_dip) {
+        return false;
+    }
+    const ui::DetailsRowDragZone zone = ui::MarqueeSelectionBox::ClassifyDetailsRowHitZone(
+        local_item_pos_dip.x,
+        scrolled_right_dip,
+        false);
+    return zone == ui::DetailsRowDragZone::OleItemDrag;
+}
+
+// ============================================================================
+// Header Divider Hit-Testing & Mouse Events
+// ============================================================================
+
+ui::Widget* FileListViewport::HitTest(PointF window_pos_dip) {
+    if (!IsVisible() || !IsEnabled()) {
+        return nullptr;
+    }
+    const PointF local_pt = WindowToLocal(window_pos_dip);
+    if (!ContainsLocalPoint(local_pt)) {
+        return nullptr;
+    }
+    if (view_mode_ == FileExplorerViewMode::Details &&
+        local_pt.y >= 0.0f &&
+        local_pt.y <= kDetailsHeaderHeightDip) {
+        return this;
+    }
+    return Widget::HitTest(window_pos_dip);
+}
+
+ui::CursorType FileListViewport::GetCursorAt(PointF local_pos_dip) const noexcept {
+    if (dragging_divider_col_.has_value() || HitTestHeaderDividerIndex(local_pos_dip).has_value()) {
+        return ui::CursorType::SizeWE;
+    }
+    return Widget::GetCursorAt(local_pos_dip);
+}
+
+std::optional<size_t> FileListViewport::HitTestHeaderDividerIndex(
+    PointF local_pos_dip) const noexcept {
+    if (view_mode_ != FileExplorerViewMode::Details ||
+        local_pos_dip.y < 0.0f ||
+        local_pos_dip.y > kDetailsHeaderHeightDip) {
+        return std::nullopt;
+    }
+    const auto widths = GetColumnWidthsArray();
+    float div_x = -horizontal_scroll_dip_;
+    for (size_t i = 0; i < 4; ++i) {
+        div_x += widths[i];
+        if (std::abs(local_pos_dip.x - div_x) <= kColumnDividerHitRadiusDip) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<size_t> FileListViewport::HitTestHeaderColumnIndex(
+    PointF local_pos_dip) const noexcept {
+    if (view_mode_ != FileExplorerViewMode::Details ||
+        local_pos_dip.y < 0.0f ||
+        local_pos_dip.y > kDetailsHeaderHeightDip) {
+        return std::nullopt;
+    }
+    const auto widths = GetColumnWidthsArray();
+    float x = -horizontal_scroll_dip_;
+    for (size_t i = 0; i < 4; ++i) {
+        if (local_pos_dip.x >= x && local_pos_dip.x < x + widths[i]) {
+            return i;
+        }
+        x += widths[i];
+    }
+    return std::nullopt;
+}
+
+void FileListViewport::OnMouseMove(ui::MouseEvent& event) {
+    const PointF pt = event.local_pos_dip;
+
+    if (dragging_divider_col_.has_value()) {
+        const float delta_x = pt.x - divider_drag_start_x_dip_;
+        SetColumnWidthByIndex(*dragging_divider_col_, divider_drag_start_width_dip_ + delta_x);
+        event.handled = true;
+        return;
+    }
+
+    if (view_mode_ == FileExplorerViewMode::Details && pt.y <= kDetailsHeaderHeightDip) {
+        const auto div_idx = HitTestHeaderDividerIndex(pt);
+        if (div_idx != hovered_divider_col_) {
+            hovered_divider_col_ = div_idx;
+            Invalidate();
+        }
+        if (div_idx.has_value()) {
+            SetCursor(ui::CursorType::SizeWE);
+            if (hovered_header_col_.has_value()) {
+                hovered_header_col_.reset();
+                Invalidate();
+            }
+            event.handled = true;
+            return;
+        }
+
+        SetCursor(ui::CursorType::Arrow);
+        const auto col_idx = HitTestHeaderColumnIndex(pt);
+        if (col_idx != hovered_header_col_) {
+            hovered_header_col_ = col_idx;
+            Invalidate();
+        }
+        event.handled = true;
+        return;
+    }
+
+    if (hovered_header_col_.has_value() || hovered_divider_col_.has_value()) {
+        hovered_header_col_.reset();
+        hovered_divider_col_.reset();
+        Invalidate();
+    }
+    SetCursor(ui::CursorType::Arrow);
+
+    if (GetHost() == nullptr && viewport_ != nullptr && !event.handled) {
+        ui::MouseEvent child_ev = event;
+        child_ev.local_pos_dip = PointF{
+            pt.x - viewport_->GetBounds().left,
+            pt.y - viewport_->GetBounds().top};
+        viewport_->OnMouseMove(child_ev);
+        event.handled = child_ev.handled;
+    }
+}
+
+void FileListViewport::OnMouseLeave(ui::MouseEvent& event) {
+    (void)event;
+    if (hovered_header_col_.has_value() || hovered_divider_col_.has_value()) {
+        hovered_header_col_.reset();
+        hovered_divider_col_.reset();
+        Invalidate();
+    }
+    SetCursor(ui::CursorType::Arrow);
+}
+
+void FileListViewport::OnMouseDown(ui::MouseEvent& event) {
+    CancelSlowRenameTimer();
+    if (rename_controller_.IsRenaming()) {
+        last_rename_end_msg_time_ = ::GetMessageTime();
+        rename_controller_.CommitCurrentRename();
+    }
+    if (!rename_controller_.IsRenaming()) {
+        RequestFocus();
+    }
+
+    const PointF pt = event.local_pos_dip;
+    if (view_mode_ == FileExplorerViewMode::Details &&
+        pt.y <= kDetailsHeaderHeightDip &&
+        event.button == ui::MouseButton::Left) {
+        const auto div_idx = HitTestHeaderDividerIndex(pt);
+        if (div_idx.has_value()) {
+            dragging_divider_col_ = *div_idx;
+            divider_drag_start_x_dip_ = pt.x;
+            divider_drag_start_width_dip_ = GetColumnWidthsArray()[*div_idx];
+            CaptureMouse();
+            event.handled = true;
+            return;
+        }
+
+        const auto col_idx = HitTestHeaderColumnIndex(pt);
+        if (col_idx.has_value() && on_sort_changed_) {
+            const bool use_date_added = ShouldUseDateAddedColumn(snapshot_.get());
+            const shell_view::ShellSortField target_field = ColumnIndexToSortField(*col_idx, use_date_added);
+            const shell_view::ShellSortField cur_field =
+                snapshot_ ? snapshot_->sort_field : shell_view::ShellSortField::Name;
+            const bool cur_asc = snapshot_ ? snapshot_->sort_ascending : true;
+            const bool next_asc = (target_field == cur_field)
+                ? !cur_asc
+                : shell_view::DefaultSortAscendingForField(target_field);
+            on_sort_changed_(target_field, next_asc);
+            event.handled = true;
+            return;
+        }
+    }
+
+    if (GetHost() == nullptr && viewport_ != nullptr && !event.handled) {
+        ui::MouseEvent child_ev = event;
+        child_ev.local_pos_dip = PointF{
+            pt.x - viewport_->GetBounds().left,
+            pt.y - viewport_->GetBounds().top};
+        viewport_->OnMouseDown(child_ev);
+        event.handled = child_ev.handled;
+    }
+}
+
+void FileListViewport::OnMouseUp(ui::MouseEvent& event) {
+    if (dragging_divider_col_.has_value() && event.button == ui::MouseButton::Left) {
+        dragging_divider_col_.reset();
+        ReleaseMouseCapture();
+        event.handled = true;
+        return;
+    }
+    marquee_base_captured_ = false;
+    marquee_base_selected_hashes_.clear();
+
+    if (GetHost() == nullptr && viewport_ != nullptr && !event.handled) {
+        ui::MouseEvent child_ev = event;
+        child_ev.local_pos_dip = PointF{
+            event.local_pos_dip.x - viewport_->GetBounds().left,
+            event.local_pos_dip.y - viewport_->GetBounds().top};
+        viewport_->OnMouseUp(child_ev);
+        event.handled = child_ev.handled;
+    }
+}
+
+void FileListViewport::OnMouseDoubleClick(ui::MouseEvent& event) {
+    CancelSlowRenameTimer();
+    const PointF pt = event.local_pos_dip;
+    if (view_mode_ == FileExplorerViewMode::Details &&
+        pt.y <= kDetailsHeaderHeightDip &&
+        event.button == ui::MouseButton::Left) {
+        const auto div_idx = HitTestHeaderDividerIndex(pt);
+        if (div_idx.has_value()) {
+            // Double-clicking column divider runs Sampled Top-32 Auto-Fit!
+            AutoFitColumnWidthSampled(*div_idx);
+            event.handled = true;
+            return;
+        }
+    }
+
+    if (GetHost() == nullptr && viewport_ != nullptr && !event.handled) {
+        ui::MouseEvent child_ev = event;
+        child_ev.local_pos_dip = PointF{
+            pt.x - viewport_->GetBounds().left,
+            pt.y - viewport_->GetBounds().top};
+        viewport_->OnMouseDoubleClick(child_ev);
+        event.handled = child_ev.handled;
+    }
+}
+
+void FileListViewport::OnMouseWheel(ui::MouseEvent& event) {
+    CancelSlowRenameTimer();
+    // Ctrl+MouseWheel smoothly steps view modes:
+    // Details <-> SmallIcons <-> MediumIcons <-> LargeIcons <-> ExtraLargeIcons!
+    if (ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl)) {
+        ctrl_wheel_accum_ += event.wheel_delta;
+        int steps = 0;
+        if (ctrl_wheel_accum_ >= 1.0f) {
+            steps = static_cast<int>(std::floor(ctrl_wheel_accum_));
+            ctrl_wheel_accum_ -= static_cast<float>(steps);
+        } else if (ctrl_wheel_accum_ <= -1.0f) {
+            steps = static_cast<int>(std::ceil(ctrl_wheel_accum_));
+            ctrl_wheel_accum_ -= static_cast<float>(steps);
+        }
+        if (steps != 0) {
+            const int cur = static_cast<int>(view_mode_);
+            const int next = std::clamp(cur + (steps > 0 ? 1 : -1), 0, 4);
+            SetViewMode(static_cast<FileExplorerViewMode>(next), true);
+        }
+        event.handled = true;
+        return;
+    }
+    ctrl_wheel_accum_ = 0.0f;
+
+    // Shift + MouseWheel scrolls horizontally when columns overflow
+    if ((ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift) || event.is_horizontal_wheel) &&
+        h_scrollbar_ && h_scrollbar_->IsVisible()) {
+        const float next_x = std::clamp(
+            horizontal_scroll_dip_ - event.wheel_delta * 64.0f,
+            0.0f,
+            h_scrollbar_->GetMaxScrollOffset());
+        horizontal_scroll_dip_ = next_x;
+        h_scrollbar_->SetScrollOffset(next_x);
+        Invalidate();
+        event.handled = true;
+    }
+}
+
+// ============================================================================
+// Item Click, Double-Click, Marquee Selection & Keyboard Shortcuts
+// ============================================================================
+
+void FileListViewport::HandleItemClick(size_t display_index, const ui::MouseEvent& event) {
+    const uint64_t pending_rename_candidate = pending_slow_rename_hash_;
+    const uint64_t pending_down_tick = pending_slow_rename_down_tick_ms_;
+    pending_slow_rename_hash_ = 0;
+    pending_slow_rename_down_tick_ms_ = 0;
+
+    if (!snapshot_ || display_index >= snapshot_->GetVisibleCount()) {
+        return;
+    }
+    if (rename_controller_.IsRenaming()) {
+        last_rename_end_msg_time_ = ::GetMessageTime();
+        rename_controller_.CommitCurrentRename();
+    }
+    if (!rename_controller_.IsRenaming()) {
+        RequestFocus();
+    }
+    marquee_base_captured_ = false;
+
+    const DirectoryEntry& entry = snapshot_->GetSortedEntry(display_index);
+
+    // Middle-click on a folder opens it directly in a new background tab!
+    if (event.button == ui::MouseButton::Middle) {
+        if (entry.is_directory) {
+            ActivateEntryAtIndex(display_index, SidebarOpenDisposition::NewBackgroundTab);
+        }
+        return;
+    }
+
+    if (event.button != ui::MouseButton::Left) {
+        return;
+    }
+
+    const bool has_ctrl = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl);
+    const bool has_shift = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+    const bool has_alt = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Alt);
+
+    if (has_shift && selection_anchor_index_.has_value()) {
+        if (!has_ctrl) {
+            selected_id_hashes_.clear();
+        }
+        const size_t lo = (std::min)(*selection_anchor_index_, display_index);
+        const size_t hi = (std::max)(*selection_anchor_index_, display_index);
+        for (size_t i = lo; i <= hi && i < snapshot_->GetVisibleCount(); ++i) {
+            selected_id_hashes_.insert(snapshot_->GetSortedEntry(i).id_hash);
+        }
+        focused_display_index_ = display_index;
+    } else if (has_ctrl) {
+        if (selected_id_hashes_.contains(entry.id_hash)) {
+            selected_id_hashes_.erase(entry.id_hash);
+        } else {
+            selected_id_hashes_.insert(entry.id_hash);
+        }
+        focused_display_index_ = display_index;
+        selection_anchor_index_ = display_index;
+    } else {
+        const bool was_sole_selected =
+            (selected_id_hashes_.size() == 1 && selected_id_hashes_.contains(entry.id_hash));
+        selected_id_hashes_.clear();
+        selected_id_hashes_.insert(entry.id_hash);
+        focused_display_index_ = display_index;
+        selection_anchor_index_ = display_index;
+
+        if (!was_sole_selected) {
+            last_selected_click_hash_ = entry.id_hash;
+            last_selected_click_down_tick_ms_ =
+                (last_mouse_down_tick_ms_ != 0) ? last_mouse_down_tick_ms_ : ::GetTickCount64();
+        } else if (!has_alt &&
+                   pending_rename_candidate != 0 &&
+                   pending_rename_candidate == entry.id_hash &&
+                   !IsNonRenamableEntry(entry) &&
+                   !rename_controller_.IsRenaming()) {
+            HWND hwnd = (GetHost() != nullptr) ? GetHost()->GetHwnd() : nullptr;
+            if (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) {
+                const uint64_t now_tick = ::GetTickCount64();
+                const uint64_t dbl_ms =
+                    static_cast<uint64_t>(std::clamp(::GetDoubleClickTime(), 100u, 5000u));
+                const uint64_t held_ms = (pending_down_tick != 0 && now_tick >= pending_down_tick)
+                    ? (now_tick - pending_down_tick)
+                    : 0;
+
+                armed_slow_rename_hash_ = entry.id_hash;
+                armed_slow_rename_scroll_y_dip_ = viewport_ ? viewport_->GetScrollOffsetY() : 0.0f;
+                armed_slow_rename_scroll_x_dip_ = horizontal_scroll_dip_;
+
+                if (held_ms >= dbl_ms) {
+                    NotifySelectionChanged();
+                    Invalidate();
+                    HandleSlowRenameTimer();
+                    return;
+                }
+
+                const UINT remaining_ms =
+                    static_cast<UINT>((std::max)(uint64_t{10}, dbl_ms - held_ms));
+                if (::SetTimer(hwnd, kSlowRenameTimerId, remaining_ms, nullptr) != 0) {
+                    slow_rename_timer_running_ = true;
+                } else {
+                    armed_slow_rename_hash_ = 0;
+                }
+            }
+        }
+    }
+
+    NotifySelectionChanged();
+    Invalidate();
+}
+
+void FileListViewport::HandleItemDoubleClick(size_t display_index, const ui::MouseEvent& event) {
+    CancelSlowRenameTimer();
+    last_selected_click_hash_ = 0;
+    last_selected_click_down_tick_ms_ = 0;
+    if (event.button != ui::MouseButton::Left || !snapshot_ ||
+        display_index >= snapshot_->GetVisibleCount()) {
+        return;
+    }
+
+    const DirectoryEntry& entry = snapshot_->GetSortedEntry(display_index);
+    if (!selected_id_hashes_.contains(entry.id_hash)) {
+        selected_id_hashes_.clear();
+        selected_id_hashes_.insert(entry.id_hash);
+        focused_display_index_ = display_index;
+        selection_anchor_index_ = display_index;
+        NotifySelectionChanged();
+        Invalidate();
+    }
+
+    // Alt + DoubleClick opens native Properties dialog
+    if (ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Alt)) {
+        ShowPropertiesForSelectedOrFolder();
+        return;
+    }
+
+    SidebarOpenDisposition disp = SidebarOpenDisposition::CurrentTab;
+    if (ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift)) {
+        disp = SidebarOpenDisposition::NewWindow; // Shift+DoubleClick -> New Window
+    } else if (ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl)) {
+        disp = SidebarOpenDisposition::NewBackgroundTab; // Ctrl+DoubleClick -> New Tab
+    }
+
+    ActivateEntryAtIndex(display_index, disp);
+}
+
+void FileListViewport::ActivateEntryAtIndex(
+    size_t display_index,
+    SidebarOpenDisposition disposition) {
+    if (!snapshot_ || display_index >= snapshot_->GetVisibleCount()) {
+        return;
+    }
+    const DirectoryEntry& entry = snapshot_->GetSortedEntry(display_index);
+
+    if (entry.is_directory) {
+        if (entry.kind == shell_view::ShellItemKind::VirtualNetwork && desktop_model_ != nullptr) {
+            (void)desktop_model_->OpenPathOrVirtualNode(
+                entry.full_path,
+                disposition == SidebarOpenDisposition::NewWindow);
+            return;
+        }
+        if (on_navigate_folder_) {
+            on_navigate_folder_(std::wstring(entry.full_path), disposition);
+        }
+        return;
+    }
+
+    if (snapshot_->is_zip_archive_view) {
+        const auto split = ZipArchiveReader::SplitZipVirtualPath(entry.full_path);
+        if (split && !split->inner_path.empty()) {
+            const auto sort_field = ToLauncherSortField(snapshot_->sort_field);
+            const bool sort_asc = snapshot_->sort_ascending;
+            std::thread([archive = split->archive_path, inner = split->inner_path, sort_field, sort_asc]() {
+                const std::wstring extracted = ZipArchiveReader::ExtractVirtualFileToTemp(archive, inner);
+                if (!extracted.empty()) {
+                    os::LaunchRequest req{};
+                    req.target = extracted;
+                    req.working_dir = std::filesystem::path(extracted).parent_path().wstring();
+                    req.kind = os::LaunchTargetKind::Win32App;
+                    req.folder_sort_field = sort_field;
+                    req.folder_sort_ascending = sort_asc;
+                    os::ProcessLauncher::LaunchAsync(std::move(req));
+                }
+            }).detach();
+        }
+        return;
+    }
+
+    if (entry.extension == L".zip" && ZipArchiveReader::ShouldBrowseZipInLiteShell()) {
+        if (on_navigate_folder_) {
+            on_navigate_folder_(std::wstring(entry.full_path), disposition);
+        }
+        return;
+    }
+
+    if (desktop_model_ != nullptr && entry.is_shortcut) {
+        (void)desktop_model_->OpenPathOrVirtualNode(
+            entry.full_path,
+            disposition == SidebarOpenDisposition::NewWindow);
+        return;
+    }
+
+    os::LaunchRequest req{};
+    req.target = std::wstring(entry.full_path);
+    req.working_dir = snapshot_->folder_path;
+    req.kind = os::LaunchTargetKind::Win32App;
+    req.folder_sort_field = ToLauncherSortField(snapshot_->sort_field);
+    req.folder_sort_ascending = snapshot_->sort_ascending;
+    os::ProcessLauncher::LaunchAsync(std::move(req));
+}
+
+void FileListViewport::HandleMarqueeSelection(
+    const RectF& document_rect_dip,
+    ui::MarqueeCombineMode mode) {
+    CancelSlowRenameTimer();
+    if (!snapshot_ || !viewport_) {
+        return;
+    }
+    if (rename_controller_.IsRenaming()) {
+        last_rename_end_msg_time_ = ::GetMessageTime();
+        rename_controller_.CommitCurrentRename();
+    }
+    if (!rename_controller_.IsRenaming()) {
+        RequestFocus();
+    }
+
+    const PointF cur_anchor = viewport_->GetMarqueeBox().GetAnchorDocumentPoint();
+    PointF last_anchor{-1e9f, -1e9f};
+    {
+        std::lock_guard<std::mutex> lock(g_viewport_aux_mutex);
+        last_anchor = g_viewport_aux_map[this].last_marquee_anchor_doc_dip;
+    }
+    if (!marquee_base_captured_ ||
+        std::abs(cur_anchor.x - last_anchor.x) > 1e-4f ||
+        std::abs(cur_anchor.y - last_anchor.y) > 1e-4f) {
+        marquee_base_selected_hashes_ = selected_id_hashes_;
+        marquee_base_captured_ = true;
+        std::lock_guard<std::mutex> lock(g_viewport_aux_mutex);
+        g_viewport_aux_map[this].last_marquee_anchor_doc_dip = cur_anchor;
+    }
+
+    std::vector<size_t> hit_indices;
+    if (view_mode_ == FileExplorerViewMode::Details && !document_rect_dip.IsEmpty()) {
+        const float max_item_doc_x = GetDetailsContentRightEdgeDip();
+        if (document_rect_dip.left < max_item_doc_x && document_rect_dip.right > 0.0f) {
+            RectF clamped_doc_rect = document_rect_dip;
+            clamped_doc_rect.right = (std::min)(clamped_doc_rect.right, max_item_doc_x);
+            viewport_->QueryItemsIntersectingDocumentRect(clamped_doc_rect, hit_indices);
+        }
+    } else {
+        viewport_->QueryItemsIntersectingDocumentRect(document_rect_dip, hit_indices);
+    }
+
+    if (mode == ui::MarqueeCombineMode::Replace) {
+        selected_id_hashes_.clear();
+        for (size_t idx : hit_indices) {
+            if (idx < snapshot_->GetVisibleCount()) {
+                selected_id_hashes_.insert(snapshot_->GetSortedEntry(idx).id_hash);
+            }
+        }
+    } else if (mode == ui::MarqueeCombineMode::Append) {
+        selected_id_hashes_ = marquee_base_selected_hashes_;
+        for (size_t idx : hit_indices) {
+            if (idx < snapshot_->GetVisibleCount()) {
+                selected_id_hashes_.insert(snapshot_->GetSortedEntry(idx).id_hash);
+            }
+        }
+    } else if (mode == ui::MarqueeCombineMode::Invert) {
+        selected_id_hashes_ = marquee_base_selected_hashes_;
+        for (size_t idx : hit_indices) {
+            if (idx < snapshot_->GetVisibleCount()) {
+                const uint64_t h = snapshot_->GetSortedEntry(idx).id_hash;
+                if (selected_id_hashes_.contains(h)) {
+                    selected_id_hashes_.erase(h);
+                } else {
+                    selected_id_hashes_.insert(h);
+                }
+            }
+        }
+    }
+
+    if (!hit_indices.empty()) {
+        focused_display_index_ = hit_indices.back();
+    }
+    NotifySelectionChanged();
+    Invalidate();
+}
+
+void FileListViewport::StartOutboundOleDrag(size_t anchor_display_index) {
+    CancelSlowRenameTimer();
+    if (!snapshot_ || anchor_display_index >= snapshot_->GetVisibleCount()) {
+        return;
+    }
+    if (rename_controller_.IsRenaming()) {
+        last_rename_end_msg_time_ = ::GetMessageTime();
+        rename_controller_.CommitCurrentRename();
+    }
+    if (!rename_controller_.IsRenaming()) {
+        RequestFocus();
+    }
+    marquee_base_captured_ = false;
+    marquee_base_selected_hashes_.clear();
+
+    const DirectoryEntry& anchor_entry = snapshot_->GetSortedEntry(anchor_display_index);
+    if (!selected_id_hashes_.contains(anchor_entry.id_hash)) {
+        selected_id_hashes_.clear();
+        selected_id_hashes_.insert(anchor_entry.id_hash);
+        focused_display_index_ = anchor_display_index;
+        selection_anchor_index_ = anchor_display_index;
+        NotifySelectionChanged();
+        Invalidate();
+    } else if (focused_display_index_ != anchor_display_index) {
+        focused_display_index_ = anchor_display_index;
+        Invalidate();
+    }
+
+    // Place grabbed anchor entry first so the drag thumbnail matches the grabbed item
+    std::vector<std::wstring> drag_paths;
+    drag_paths.reserve(selected_id_hashes_.size());
+    bool any_virtual = anchor_entry.is_virtual_node ||
+                       anchor_entry.full_path.starts_with(L"shell:") ||
+                       anchor_entry.full_path.starts_with(L"::{");
+    drag_paths.emplace_back(anchor_entry.full_path);
+    for (size_t i = 0; i < snapshot_->GetVisibleCount(); ++i) {
+        if (i == anchor_display_index) {
+            continue;
+        }
+        const DirectoryEntry& e = snapshot_->GetSortedEntry(i);
+        if (selected_id_hashes_.contains(e.id_hash)) {
+            if (e.is_virtual_node || e.full_path.starts_with(L"shell:") || e.full_path.starts_with(L"::{")) {
+                any_virtual = true;
+            }
+            drag_paths.emplace_back(e.full_path);
+        }
+    }
+
+    if (!drag_paths.empty()) {
+        CustomOleDragHandler custom_cb;
+        {
+            std::lock_guard<std::mutex> lock(g_viewport_aux_mutex);
+            if (auto it = g_viewport_aux_map.find(this); it != g_viewport_aux_map.end()) {
+                custom_cb = it->second.custom_ole_drag_cb;
+            }
+        }
+        if (custom_cb) {
+            custom_cb(drag_paths);
+        } else if (snapshot_ && snapshot_->is_zip_archive_view) {
+            const std::vector<std::wstring> staged =
+                ZipArchiveReader::ExtractVirtualPathsToTempStage(drag_paths);
+            if (!staged.empty()) {
+                (void)shell_view::OleDragDropEngine::PerformFileDragDrop(staged, DROPEFFECT_COPY);
+            }
+        } else {
+            const auto alive = alive_token_;
+            const DWORD allowed_effects = any_virtual
+                ? DROPEFFECT_LINK
+                : (DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+            const DWORD performed =
+                shell_view::OleDragDropEngine::PerformFileDragDrop(drag_paths, allowed_effects);
+            if (performed != DROPEFFECT_NONE &&
+                alive && alive->load(std::memory_order_acquire) &&
+                on_outbound_drag_completed_) {
+                on_outbound_drag_completed_(performed);
+            }
+        }
+    }
+}
+
+shell_view::ContextMenuCallbacks FileListViewport::BuildViewportContextMenuCallbacks() {
+    shell_view::ContextMenuCallbacks cbs{};
+    cbs.is_in_file_manager = true;
+    std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+
+    cbs.on_open_folder_in_host = [weak_self](const std::wstring& folder_path, int disposition) {
+        if (auto locked = weak_self.lock()) {
+            auto* self = static_cast<FileListViewport*>(locked.get());
+            if (self->on_navigate_folder_) {
+                SidebarOpenDisposition disp = SidebarOpenDisposition::CurrentTab;
+                if (disposition == 1) {
+                    disp = SidebarOpenDisposition::NewForegroundTab;
+                } else if (disposition == 2) {
+                    disp = SidebarOpenDisposition::NewWindow;
+                }
+                self->on_navigate_folder_(folder_path, disp);
+            }
+        }
+    };
+    cbs.on_before_file_mutation = [weak_self](std::span<const std::wstring> paths) {
+        if (auto locked = weak_self.lock()) {
+            auto* self = static_cast<FileListViewport*>(locked.get());
+            if (self->on_before_file_mutation_) {
+                self->on_before_file_mutation_(paths);
+            }
+        }
+    };
+    cbs.on_request_inline_rename = [weak_self](const std::wstring&) {
+        if (auto locked = weak_self.lock()) {
+            auto* self = static_cast<FileListViewport*>(locked.get());
+            (void)self->BeginInlineRenameFocusedItem();
+        }
+    };
+    cbs.on_select_details_view = [weak_self]() {
+        if (auto locked = weak_self.lock()) {
+            auto* self = static_cast<FileListViewport*>(locked.get());
+            self->SetViewMode(FileExplorerViewMode::Details, true);
+        }
+    };
+    cbs.on_change_icon_size_tier = [weak_self](shell_view::IconSizeTier new_tier) {
+        if (auto locked = weak_self.lock()) {
+            auto* self = static_cast<FileListViewport*>(locked.get());
+            switch (new_tier) {
+                case shell_view::IconSizeTier::Small:
+                    self->SetViewMode(FileExplorerViewMode::SmallIcons, true);
+                    break;
+                case shell_view::IconSizeTier::Medium:
+                    self->SetViewMode(FileExplorerViewMode::MediumIcons, true);
+                    break;
+                case shell_view::IconSizeTier::Large:
+                    self->SetViewMode(FileExplorerViewMode::LargeIcons, true);
+                    break;
+                case shell_view::IconSizeTier::ExtraLarge:
+                    self->SetViewMode(FileExplorerViewMode::ExtraLargeIcons, true);
+                    break;
+            }
+        }
+    };
+    cbs.on_change_sort = [weak_self](shell_view::ShellSortField field, bool asc) {
+        if (auto locked = weak_self.lock()) {
+            auto* self = static_cast<FileListViewport*>(locked.get());
+            if (self->on_sort_changed_) {
+                self->on_sort_changed_(field, asc);
+            }
+        }
+    };
+    cbs.on_refresh = [weak_self]() {
+        if (auto locked = weak_self.lock()) {
+            auto* self = static_cast<FileListViewport*>(locked.get());
+            if (self->on_refresh_requested_) {
+                self->on_refresh_requested_();
+            }
+        }
+    };
+    cbs.on_new_item_created = [weak_self](const std::wstring& created_path) {
+        if (auto locked = weak_self.lock()) {
+            auto* self = static_cast<FileListViewport*>(locked.get());
+            self->pending_auto_rename_created_path_ = created_path;
+            if (self->on_refresh_requested_) {
+                self->on_refresh_requested_();
+            }
+        }
+    };
+    return cbs;
+}
+
+void FileListViewport::HandleItemContextMenu(
+    std::optional<size_t> display_index,
+    const ui::MouseEvent& event,
+    const ui::PopupMenuPlacement* custom_placement) {
+    CancelSlowRenameTimer();
+    if (GetHost() == nullptr || GetHost()->GetHwnd() == nullptr || !snapshot_) {
+        return;
+    }
+
+    auto& popup = ui::PopupMenuWindow::Shared();
+    popup.BindServicesFromHostIfUnset(GetHost());
+
+    HWND hwnd = GetHost()->GetHwnd();
+    PointI screen_pt{};
+    if (custom_placement != nullptr) {
+        screen_pt = custom_placement->anchor_pt;
+    } else {
+        POINT pt{
+            DipToPhysical(event.window_pos_dip.x, GetHost()->GetDpi()),
+            DipToPhysical(event.window_pos_dip.y, GetHost()->GetDpi())};
+        ::ClientToScreen(hwnd, &pt);
+        screen_pt = PointI{pt.x, pt.y};
+    }
+
+    shell_view::ContextMenuCallbacks cbs = BuildViewportContextMenuCallbacks();
+
+    if (snapshot_->is_zip_archive_view) {
+        const auto zip_split = ZipArchiveReader::SplitZipVirtualPath(snapshot_->folder_path);
+        const std::wstring archive_path = zip_split ? zip_split->archive_path : std::wstring{};
+        const std::filesystem::path archive_fs(archive_path);
+        const std::wstring parent_dir = archive_fs.parent_path().wstring();
+        const std::wstring extract_named_dir =
+            (archive_fs.parent_path() / archive_fs.stem()).wstring();
+        const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+
+        std::vector<ui::PopupMenuItem> items;
+        if (display_index.has_value() && *display_index < snapshot_->GetVisibleCount()) {
+            const DirectoryEntry& clicked = snapshot_->GetSortedEntry(*display_index);
+            if (!selected_id_hashes_.contains(clicked.id_hash)) {
+                selected_id_hashes_.clear();
+                selected_id_hashes_.insert(clicked.id_hash);
+                focused_display_index_ = *display_index;
+                selection_anchor_index_ = *display_index;
+                NotifySelectionChanged();
+                Invalidate();
+            }
+            const size_t target_idx = *display_index;
+            const std::vector<std::wstring> selected_paths = GetSelectedPaths();
+            std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+
+            ui::PopupMenuItem open_item{};
+            open_item.label = is_en ? L"Open" : ZhUiC(L"打开");
+            open_item.is_default = true;
+            open_item.on_invoke = [weak_self, target_idx]() {
+                if (auto locked = weak_self.lock()) {
+                    static_cast<FileListViewport*>(locked.get())->ActivateEntryAtIndex(
+                        target_idx, SidebarOpenDisposition::CurrentTab);
+                }
+            };
+            items.push_back(std::move(open_item));
+
+            ui::PopupMenuItem copy_item{};
+            copy_item.label = is_en ? L"Copy" : ZhUiC(L"复制");
+            copy_item.on_invoke = [weak_self]() {
+                if (auto locked = weak_self.lock()) {
+                    static_cast<FileListViewport*>(locked.get())->CopySelectedToClipboard(false);
+                }
+            };
+            items.push_back(std::move(copy_item));
+
+            if (!parent_dir.empty() && !selected_paths.empty()) {
+                items.push_back(ui::PopupMenuItem::Separator());
+                ui::PopupMenuItem extract_sel{};
+                extract_sel.label = is_en ? L"Extract selected here" : ZhUiC(L"解压选中项到此处");
+                extract_sel.on_invoke = [selected_paths, parent_dir]() {
+                    std::thread([selected_paths, parent_dir]() {
+                        for (const auto& vp : selected_paths) {
+                            if (const auto sp = ZipArchiveReader::SplitZipVirtualPath(vp);
+                                sp && !sp->inner_path.empty()) {
+                                (void)ZipArchiveReader::ExtractToDirectory(
+                                    sp->archive_path, sp->inner_path, parent_dir, true);
+                            }
+                        }
+                    }).detach();
+                };
+                items.push_back(std::move(extract_sel));
+            }
+        } else {
+            if (custom_placement == nullptr) {
+                ClearSelection();
+            }
+        }
+
+        if (!archive_path.empty() && !parent_dir.empty()) {
+            if (!items.empty()) {
+                items.push_back(ui::PopupMenuItem::Separator());
+            }
+            ui::PopupMenuItem extract_all_sub{};
+            extract_all_sub.label = is_en
+                ? (L"Extract all to \"" + archive_fs.stem().wstring() + L"\\\"")
+                : (ZhUiC(L"全部解压到 \"") + archive_fs.stem().wstring() + L"\\\"");
+            extract_all_sub.on_invoke = [archive_path, extract_named_dir, on_nav = on_navigate_folder_]() {
+                std::thread([archive_path, extract_named_dir]() {
+                    (void)ZipArchiveReader::ExtractToDirectory(archive_path, L"", extract_named_dir, false);
+                }).detach();
+                (void)on_nav;
+            };
+            items.push_back(std::move(extract_all_sub));
+
+            ui::PopupMenuItem extract_all_here{};
+            extract_all_here.label = is_en ? L"Extract all to parent folder" : ZhUiC(L"全部解压到当前目录");
+            extract_all_here.on_invoke = [archive_path, parent_dir]() {
+                std::thread([archive_path, parent_dir]() {
+                    (void)ZipArchiveReader::ExtractToDirectory(archive_path, L"", parent_dir, false);
+                }).detach();
+            };
+            items.push_back(std::move(extract_all_here));
+        }
+
+        if (!items.empty()) {
+            if (custom_placement != nullptr) {
+                (void)popup.ShowWithPlacement(hwnd, *custom_placement, std::move(items));
+            } else {
+                (void)popup.ShowAtScreenPoint(hwnd, screen_pt, std::move(items));
+            }
+        }
+        return;
+    }
+
+    if (display_index.has_value() && *display_index < snapshot_->GetVisibleCount()) {
+        const DirectoryEntry& clicked = snapshot_->GetSortedEntry(*display_index);
+        if (!selected_id_hashes_.contains(clicked.id_hash)) {
+            selected_id_hashes_.clear();
+            selected_id_hashes_.insert(clicked.id_hash);
+            focused_display_index_ = *display_index;
+            selection_anchor_index_ = *display_index;
+            NotifySelectionChanged();
+            Invalidate();
+        }
+
+        const std::vector<std::wstring> selected_paths = GetSelectedPaths();
+        if (context_menu_host_ != nullptr && !selected_paths.empty()) {
+            if (custom_placement != nullptr) {
+                auto items = context_menu_host_->BuildItemContextMenuItems(
+                    hwnd, screen_pt, selected_paths, cbs);
+                if (!items.empty()) {
+                    (void)popup.ShowWithPlacement(hwnd, *custom_placement, std::move(items));
+                }
+            } else {
+                context_menu_host_->ShowItemContextMenu(
+                    hwnd,
+                    screen_pt,
+                    selected_paths,
+                    cbs);
+            }
+        }
+    } else {
+        // Blank folder background right-click menu
+        if (custom_placement == nullptr) {
+            ClearSelection();
+        }
+        if (context_menu_host_ != nullptr) {
+            shell_view::BackgroundViewMenuState bg_state{};
+            bg_state.is_desktop_background = false;
+            bg_state.is_details_view = (view_mode_ == FileExplorerViewMode::Details);
+            bg_state.icon_size_tier = MapViewModeToIconTier(view_mode_);
+            bg_state.sort_field = snapshot_->sort_field;
+            bg_state.sort_ascending = snapshot_->sort_ascending;
+
+            std::wstring physical_dir = snapshot_->folder_path;
+            if (physical_dir == shell_view::kVirtualPathDesktop && desktop_model_ != nullptr) {
+                physical_dir = desktop_model_->GetPersonalDesktopPath().wstring();
+            }
+
+            if (custom_placement != nullptr) {
+                auto items = context_menu_host_->BuildBackgroundContextMenuItems(
+                    hwnd, screen_pt, physical_dir, bg_state, cbs);
+                if (!items.empty()) {
+                    (void)popup.ShowWithPlacement(hwnd, *custom_placement, std::move(items));
+                }
+            } else {
+                context_menu_host_->ShowBackgroundContextMenu(
+                    hwnd,
+                    screen_pt,
+                    physical_dir,
+                    bg_state,
+                    cbs);
+            }
+        }
+    }
+}
+
+void FileListViewport::OpenToolbarActionsMenu(const ui::PopupMenuPlacement& placement) {
+    if (GetHost() == nullptr || GetHost()->GetHwnd() == nullptr) {
+        return;
+    }
+    if (!snapshot_) {
+        auto empty_snap = std::make_shared<DirectorySnapshot>();
+        empty_snap->status = EnumerationStatus::Empty;
+        snapshot_ = std::move(empty_snap);
+    }
+
+    std::optional<size_t> target_idx;
+    if (!selected_id_hashes_.empty()) {
+        if (focused_display_index_.has_value() &&
+            *focused_display_index_ < snapshot_->GetVisibleCount() &&
+            selected_id_hashes_.contains(snapshot_->GetSortedEntry(*focused_display_index_).id_hash)) {
+            target_idx = *focused_display_index_;
+        } else {
+            for (size_t i = 0; i < snapshot_->GetVisibleCount(); ++i) {
+                if (selected_id_hashes_.contains(snapshot_->GetSortedEntry(i).id_hash)) {
+                    target_idx = i;
+                    break;
+                }
+            }
+        }
+    }
+    ui::MouseEvent dummy_ev{};
+    HandleItemContextMenu(target_idx, dummy_ev, &placement);
+}
+
+// ============================================================================
+// Selection, File Operations & Keyboard Navigation
+// ============================================================================
+
+void FileListViewport::SelectAll() {
+    CancelSlowRenameTimer();
+    if (!snapshot_) {
+        return;
+    }
+    selected_id_hashes_.clear();
+    for (size_t i = 0; i < snapshot_->GetVisibleCount(); ++i) {
+        selected_id_hashes_.insert(snapshot_->GetSortedEntry(i).id_hash);
+    }
+    if (snapshot_->GetVisibleCount() > 0 && !focused_display_index_.has_value()) {
+        focused_display_index_ = 0;
+    }
+    NotifySelectionChanged();
+    Invalidate();
+}
+
+void FileListViewport::ClearSelection() {
+    CancelSlowRenameTimer();
+    last_selected_click_hash_ = 0;
+    last_selected_click_down_tick_ms_ = 0;
+    if (!selected_id_hashes_.empty()) {
+        selected_id_hashes_.clear();
+        NotifySelectionChanged();
+        Invalidate();
+    }
+}
+
+std::vector<std::wstring> FileListViewport::GetSelectedPaths() const {
+    std::vector<std::wstring> out;
+    if (!snapshot_ || selected_id_hashes_.empty()) {
+        return out;
+    }
+    out.reserve(selected_id_hashes_.size());
+    for (size_t i = 0; i < snapshot_->GetVisibleCount(); ++i) {
+        const DirectoryEntry& e = snapshot_->GetSortedEntry(i);
+        if (selected_id_hashes_.contains(e.id_hash)) {
+            out.emplace_back(e.full_path);
+        }
+    }
+    return out;
+}
+
+ViewportSelectionSummary FileListViewport::ComputeSelectionSummary() const {
+    ViewportSelectionSummary sum{};
+    if (!snapshot_) {
+        return sum;
+    }
+    sum.total_items = snapshot_->GetVisibleCount();
+    for (size_t i = 0; i < snapshot_->GetVisibleCount(); ++i) {
+        const DirectoryEntry& e = snapshot_->GetSortedEntry(i);
+        if (selected_id_hashes_.contains(e.id_hash)) {
+            ++sum.selected_count;
+            // Sum only selected files' bytes, never recursively scan folders!
+            if (!e.is_directory) {
+                sum.selected_files_bytes += e.file_size;
+            }
+            if (sum.selected_count == 1) {
+                sum.single_selected_path = std::wstring(e.full_path);
+            } else {
+                sum.single_selected_path.clear();
+            }
+        }
+    }
+    return sum;
+}
+
+void FileListViewport::NotifySelectionChanged() {
+    if (on_selection_summary_) {
+        on_selection_summary_(ComputeSelectionSummary());
+    }
+}
+
+RectF FileListViewport::ComputeInlineRenameEditBoundsLocal(size_t display_index) const noexcept {
+    if (!viewport_) {
+        return {};
+    }
+    const RectF item_rc = viewport_->GetItemViewportLocalRect(display_index);
+    if (view_mode_ == FileExplorerViewMode::Details) {
+        const float left = (std::max)(8.0f, kDetailsTextLeftOffsetDip - horizontal_scroll_dip_ - 4.0f);
+        const float right = (std::min)(
+            GetBounds().Width() - 16.0f,
+            columns_.col_name_width_dip - horizontal_scroll_dip_ - 4.0f);
+        return RectF::FromXYWH(
+            left,
+            item_rc.top + 2.0f,
+            (std::max)(120.0f, right - left),
+            item_rc.Height() - 4.0f);
+    }
+    const float icon_h = shell_view::GetIconTierBaseDip(MapViewModeToIconTier(view_mode_));
+    return RectF::FromXYWH(
+        item_rc.left,
+        item_rc.top + icon_h + 7.0f,
+        item_rc.Width(),
+        22.0f);
+}
+
+bool FileListViewport::BeginInlineRenameFocusedItem() {
+    CancelSlowRenameTimer();
+    if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->GetVisibleCount() == 0) {
+        return false;
+    }
+    if ((!focused_display_index_.has_value() ||
+         *focused_display_index_ >= snapshot_->GetVisibleCount() ||
+         (!selected_id_hashes_.empty() &&
+          !selected_id_hashes_.contains(snapshot_->GetSortedEntry(*focused_display_index_).id_hash))) &&
+        !selected_id_hashes_.empty()) {
+        for (size_t i = 0; i < snapshot_->GetVisibleCount(); ++i) {
+            if (selected_id_hashes_.contains(snapshot_->GetSortedEntry(i).id_hash)) {
+                focused_display_index_ = i;
+                break;
+            }
+        }
+    }
+    if (!focused_display_index_.has_value() ||
+        *focused_display_index_ >= snapshot_->GetVisibleCount()) {
+        return false;
+    }
+    const size_t idx = *focused_display_index_;
+    if (viewport_) {
+        viewport_->EnsureItemVisible(idx, false);
+    }
+    const DirectoryEntry& entry = snapshot_->GetSortedEntry(idx);
+    if (entry.full_path.starts_with(L"shell:") || entry.full_path.starts_with(L"::{")) {
+        return false;
+    }
+
+    // Force PreviewPaneHost::Unload() before starting F2 rename!
+    const std::wstring full_p(entry.full_path);
+    if (on_before_file_mutation_) {
+        on_before_file_mutation_(std::span<const std::wstring>(&full_p, 1));
+    }
+
+    shell_view::InlineRenameTarget target{};
+    target.full_path_or_id = full_p;
+    target.raw_file_name = std::wstring(entry.raw_name);
+    target.edit_bounds_dip = ComputeInlineRenameEditBoundsLocal(idx);
+    target.is_directory = entry.is_directory;
+    if (view_mode_ != FileExplorerViewMode::Details) {
+        const float vp_bottom =
+            viewport_ ? viewport_->GetBounds().bottom : GetLocalBounds().bottom;
+        const float avail_h = (vp_bottom > target.edit_bounds_dip.top + 22.0f)
+            ? (vp_bottom - target.edit_bounds_dip.top - 4.0f)
+            : 118.0f;
+        target.max_edit_height_dip = std::clamp(avail_h, 22.0f, 118.0f);
+        target.multiline_icon_mode = true;
+    }
+    return rename_controller_.BeginRename(target, this);
+}
+
+void FileListViewport::CreateNewFolderInCurrentDirectory() {
+    if (!snapshot_ || snapshot_->is_zip_archive_view || file_op_engine_ == nullptr) {
+        return;
+    }
+    std::wstring dir = snapshot_->folder_path;
+    if (dir == shell_view::kVirtualPathDesktop && desktop_model_ != nullptr) {
+        dir = desktop_model_->GetPersonalDesktopPath().wstring();
+    }
+    if (dir.empty() || dir.starts_with(L"shell:") || dir.starts_with(L"::{")) {
+        return;
+    }
+
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    const std::wstring default_name = is_en ? L"New folder" : ZhUiC(L"新建文件夹");
+    HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+
+    const auto alive = alive_token_;
+    file_op_engine_->CreateNewItemAsync(
+        dir,
+        default_name,
+        true,
+        hwnd,
+        [this, alive](const Result<shell_view::FileOperationOutcome>& res) {
+            if (!alive || !alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            if (res.IsOk() && !res.Value().created_or_affected_paths.empty()) {
+                pending_auto_rename_created_path_ = res.Value().created_or_affected_paths.front();
+                if (on_refresh_requested_) {
+                    on_refresh_requested_();
+                }
+            }
+        });
+}
+
+void FileListViewport::CreateNewFileInCurrentDirectory(std::wstring default_file_name) {
+    if (!snapshot_ || snapshot_->is_zip_archive_view || file_op_engine_ == nullptr || default_file_name.empty()) {
+        return;
+    }
+    std::wstring dir = snapshot_->folder_path;
+    if (dir == shell_view::kVirtualPathDesktop && desktop_model_ != nullptr) {
+        dir = desktop_model_->GetPersonalDesktopPath().wstring();
+    }
+    if (dir.empty() || dir.starts_with(L"shell:") || dir.starts_with(L"::{")) {
+        return;
+    }
+
+    HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+    const auto alive = alive_token_;
+    file_op_engine_->CreateNewItemAsync(
+        dir,
+        std::move(default_file_name),
+        false,
+        hwnd,
+        [this, alive](const Result<shell_view::FileOperationOutcome>& res) {
+            if (!alive || !alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            if (res.IsOk() && !res.Value().created_or_affected_paths.empty()) {
+                pending_auto_rename_created_path_ = res.Value().created_or_affected_paths.front();
+                if (on_refresh_requested_) {
+                    on_refresh_requested_();
+                }
+            }
+        });
+}
+
+void FileListViewport::LaunchNewShortcutWizardInCurrentDirectory() {
+    if (!snapshot_ || snapshot_->is_zip_archive_view) {
+        return;
+    }
+    std::wstring dir = os::FileSystemUtils::StripExtendedLengthPrefix(snapshot_->folder_path);
+    if (dir == shell_view::kVirtualPathDesktop && desktop_model_ != nullptr) {
+        dir = desktop_model_->GetPersonalDesktopPath().wstring();
+    }
+    if (dir.empty() || dir.starts_with(L"shell:") || dir.starts_with(L"::{")) {
+        return;
+    }
+    std::wstring wizard_target = dir;
+    if (wizard_target.back() != L'\\') {
+        wizard_target.push_back(L'\\');
+    }
+    os::LaunchRequest req{};
+    req.kind = os::LaunchTargetKind::Win32App;
+    req.target = L"rundll32.exe";
+    req.arguments = L"appwiz.cpl,NewLinkHere " + wizard_target;
+    req.working_dir = dir;
+    os::ProcessLauncher::LaunchAsync(std::move(req));
+}
+
+void FileListViewport::CopySelectedToClipboard(bool is_cut) {
+    if (file_op_engine_ == nullptr) {
+        return;
+    }
+    const auto paths = GetSelectedPaths();
+    if (!paths.empty()) {
+        if (snapshot_ && snapshot_->is_zip_archive_view) {
+            const std::vector<std::wstring> staged =
+                ZipArchiveReader::ExtractVirtualPathsToTempStage(paths);
+            if (!staged.empty()) {
+                HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+                (void)file_op_engine_->WriteFilesToClipboard(staged, false, hwnd);
+                Invalidate();
+            }
+            return;
+        }
+        if (is_cut && on_before_file_mutation_) {
+            on_before_file_mutation_(paths);
+        }
+        HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+        (void)file_op_engine_->WriteFilesToClipboard(paths, is_cut, hwnd);
+        Invalidate();
+    }
+}
+
+void FileListViewport::PasteFromClipboardIntoCurrentDirectory() {
+    if (!snapshot_ || snapshot_->is_zip_archive_view || file_op_engine_ == nullptr) {
+        return;
+    }
+    std::wstring dir = snapshot_->folder_path;
+    if (dir == shell_view::kVirtualPathDesktop && desktop_model_ != nullptr) {
+        dir = desktop_model_->GetPersonalDesktopPath().wstring();
+    }
+    if (dir.empty() || dir.starts_with(L"shell:") || dir.starts_with(L"::{")) {
+        return;
+    }
+    HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+    const auto alive = alive_token_;
+    (void)file_op_engine_->PasteFilesFromClipboardAsync(
+        dir,
+        hwnd,
+        [this, alive](const Result<shell_view::FileOperationOutcome>& res) {
+            if (!alive || !alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            if (res.IsOk() && !res.Value().created_or_affected_paths.empty()) {
+                SelectAndScrollToPaths(res.Value().created_or_affected_paths, false);
+            }
+            if (on_refresh_requested_) {
+                on_refresh_requested_();
+            }
+        });
+}
+
+void FileListViewport::CopySelectedPathsAsQuotedText() {
+    const auto paths = GetSelectedPaths();
+    if (!paths.empty()) {
+        HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+        (void)shell_view::FileOperationEngine::CopyQuotedPathsToClipboard(paths, hwnd);
+    }
+}
+
+void FileListViewport::DeleteSelectedItems(bool permanent) {
+    if (!snapshot_ || snapshot_->is_zip_archive_view || file_op_engine_ == nullptr) {
+        return;
+    }
+    const auto paths = GetSelectedPaths();
+    if (paths.empty()) {
+        return;
+    }
+    // Synchronously unload IPreviewHandler file lock BEFORE deleting!
+    if (on_before_file_mutation_) {
+        on_before_file_mutation_(paths);
+    }
+    HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+    const auto alive = alive_token_;
+    file_op_engine_->DeleteItemsAsync(
+        paths,
+        permanent,
+        hwnd,
+        [this, alive](const Result<shell_view::FileOperationOutcome>& res) {
+            if (!alive || !alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            if (snapshot_ && snapshot_->is_search_result && res.IsOk() &&
+                !res.Value().created_or_affected_paths.empty()) {
+                std::unordered_set<uint64_t> deleted_hashes;
+                deleted_hashes.reserve(res.Value().created_or_affected_paths.size());
+                for (const auto& dp : res.Value().created_or_affected_paths) {
+                    if (!dp.empty()) {
+                        deleted_hashes.insert(HashNormalizedPathFnv1a64(dp));
+                    }
+                }
+                if (!deleted_hashes.empty()) {
+                    auto next_snap = std::make_shared<DirectorySnapshot>();
+                    next_snap->generation_id = snapshot_->generation_id + 1;
+                    next_snap->folder_path = snapshot_->folder_path;
+                    next_snap->status = snapshot_->status;
+                    next_snap->win32_error_code = snapshot_->win32_error_code;
+                    next_snap->is_partial_progressive = snapshot_->is_partial_progressive;
+                    next_snap->is_search_result = true;
+                    next_snap->is_downloads_root = snapshot_->is_downloads_root;
+                    next_snap->is_incremental_watcher_update = true;
+                    next_snap->backing_arena_owner =
+                        (snapshot_->string_arena.GetTotalAllocatedChars() > 0 ||
+                         !snapshot_->backing_arena_owner)
+                            ? snapshot_
+                            : snapshot_->backing_arena_owner;
+                    next_snap->entries = snapshot_->entries;
+                    next_snap->sorted_indices.reserve(snapshot_->sorted_indices.size());
+                    for (uint32_t raw_idx : snapshot_->sorted_indices) {
+                        if (raw_idx < next_snap->entries.size() &&
+                            !deleted_hashes.contains(next_snap->entries[raw_idx].id_hash)) {
+                            next_snap->sorted_indices.push_back(raw_idx);
+                        }
+                    }
+                    next_snap->sort_field = snapshot_->sort_field;
+                    next_snap->sort_ascending = snapshot_->sort_ascending;
+                    BindSnapshot(std::move(next_snap), true);
+                }
+            }
+            if (on_refresh_requested_) {
+                on_refresh_requested_();
+            }
+        });
+}
+
+void FileListViewport::ShowPropertiesForSelectedOrFolder() {
+    if (file_op_engine_ == nullptr || !snapshot_) {
+        return;
+    }
+    HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+    auto paths = GetSelectedPaths();
+    if (paths.empty()) {
+        std::wstring dir = snapshot_->folder_path;
+        if (dir == shell_view::kVirtualPathDesktop && desktop_model_ != nullptr) {
+            dir = desktop_model_->GetPersonalDesktopPath().wstring();
+        }
+        if (!dir.empty()) {
+            paths.push_back(std::move(dir));
+        }
+    }
+    if (!paths.empty()) {
+        file_op_engine_->ShowNativePropertiesDialogAsync(std::move(paths), hwnd);
+    }
+}
+
+void FileListViewport::RequestRestrictedFolderAccessAsync() {
+    if (!snapshot_ || snapshot_->folder_path.empty()) {
+        return;
+    }
+
+    std::wstring folder = os::FileSystemUtils::StripExtendedLengthPrefix(snapshot_->folder_path);
+    if (folder.empty() || folder.starts_with(L"shell:") || folder.starts_with(L"::{")) {
+        return;
+    }
+
+    // Reject embedded quotes or control characters for strict command-line safety
+    for (wchar_t ch : folder) {
+        if (ch < 0x20 || ch == L'"') {
+            return;
+        }
+    }
+
+    HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+    const auto alive = alive_token_;
+    core::EventBus* const ev_bus = event_bus_;
+    shell_view::FileOperationEngine* const file_op = file_op_engine_;
+
+    auto inspect_and_grant = [this, alive, ev_bus, file_op, hwnd, folder = std::move(folder)]() {
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        // 1. Protect TrustedInstaller-owned system folders (e.g. WindowsApps):
+        // never tamper with TrustedInstaller ownership or ACLs; open native Security properties instead!
+        if (IsFolderOwnedByTrustedInstaller(folder)) {
+            if (!alive || !alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            if (ev_bus != nullptr) {
+                const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+                events::ShowMiniOsdEvent osd{};
+                osd.kind = events::MiniOsdKind::ToastWarning;
+                osd.durationMs = 3500;
+                osd.messageText = is_en
+                    ? L"Protected by TrustedInstaller; opening Security properties."
+                    : ZhUiC(L"系统受保护目录（TrustedInstaller），已打开安全属性页");
+                ev_bus->PostToMainThread(std::move(osd));
+            }
+            if (file_op != nullptr) {
+                file_op->ShowNativePropertiesDialogAsync({folder}, hwnd);
+            }
+            return;
+        }
+
+        // 2. Grant Read & Execute (OI)(CI)(RX) directly to the current interactive user's SID
+        // via icacls.exe (zero cmd.exe shell parsing, zero ownership modification!).
+        const std::wstring user_sid = QueryCurrentProcessUserSidString();
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        if (user_sid.empty()) {
+            if (file_op != nullptr) {
+                file_op->ShowNativePropertiesDialogAsync({folder}, hwnd);
+            }
+            return;
+        }
+
+        std::wstring safe_target = folder;
+        while (safe_target.size() > 3 && safe_target.back() == L'\\') {
+            safe_target.pop_back();
+        }
+        if (safe_target.ends_with(L'\\')) {
+            safe_target.push_back(L'.');
+        }
+
+        const std::wstring icacls_exe =
+            os::ProcessLauncher::ExpandEnvStrings(L"%SystemRoot%\\System32\\icacls.exe");
+        const std::wstring icacls_args =
+            L"\"" + safe_target + L"\" /grant *" + user_sid + L":(OI)(CI)(RX) /q";
+
+        os::ProcessLauncher::RunAsAdminAsync(
+            icacls_exe,
+            icacls_args,
+            [this, alive, ev_bus](const Result<os::LaunchOutcome>& res) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (!res.IsOk() || ev_bus == nullptr) {
+                    return;
+                }
+                ev_bus->PostCallbackToMainThread([this, alive]() {
+                    if (!alive || !alive->load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    if (on_refresh_requested_) {
+                        on_refresh_requested_();
+                    }
+                });
+            });
+    };
+
+    if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+        thread_pool_->SubmitMta(std::move(inspect_and_grant));
+    } else {
+        inspect_and_grant();
+    }
+}
+
+void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
+    CancelSlowRenameTimer();
+    if (rename_controller_.IsRenaming() && rename_controller_.HandleKeyDown(event)) {
+        if (!rename_controller_.IsRenaming()) {
+            last_rename_end_msg_time_ = ::GetMessageTime();
+        }
+        return;
+    }
+
+    const bool ctrl = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl);
+    const bool shift = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+    const bool alt = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Alt);
+
+    if (event.virtual_key == VK_F2 && !ctrl && !alt) {
+        if (BeginInlineRenameFocusedItem()) {
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (event.virtual_key == VK_APPS || (event.virtual_key == VK_F10 && shift && !ctrl && !alt)) {
+        if (GetHost() != nullptr && GetHost()->GetHwnd() != nullptr && snapshot_) {
+            const uint32_t dpi = GetHost()->GetDpi();
+            std::optional<size_t> target_idx;
+            PointF target_local_pt{24.0f, (view_mode_ == FileExplorerViewMode::Details) ? (kDetailsHeaderHeightDip + 16.0f) : 24.0f};
+            if (!selected_id_hashes_.empty()) {
+                if (focused_display_index_.has_value() &&
+                    *focused_display_index_ < snapshot_->GetVisibleCount() &&
+                    selected_id_hashes_.contains(snapshot_->GetSortedEntry(*focused_display_index_).id_hash)) {
+                    target_idx = *focused_display_index_;
+                } else {
+                    for (size_t i = 0; i < snapshot_->GetVisibleCount(); ++i) {
+                        if (selected_id_hashes_.contains(snapshot_->GetSortedEntry(i).id_hash)) {
+                            target_idx = i;
+                            break;
+                        }
+                    }
+                }
+                if (target_idx.has_value() && viewport_) {
+                    const RectF item_rc = viewport_->GetItemViewportLocalRect(*target_idx);
+                    target_local_pt = PointF{item_rc.left + 32.0f, item_rc.bottom - 4.0f};
+                }
+            }
+            const PointF win_pt = LocalToWindow(target_local_pt);
+            ui::MouseEvent menu_ev{};
+            menu_ev.window_pos_dip = win_pt;
+            menu_ev.local_pos_dip = target_local_pt;
+            (void)dpi;
+            HandleItemContextMenu(target_idx, menu_ev, nullptr);
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (event.virtual_key == VK_RETURN) {
+        if (alt) {
+            ShowPropertiesForSelectedOrFolder();
+            event.handled = true;
+            return;
+        }
+        SidebarOpenDisposition disp = SidebarOpenDisposition::CurrentTab;
+        if (shift) disp = SidebarOpenDisposition::NewWindow;
+        else if (ctrl) disp = SidebarOpenDisposition::NewBackgroundTab;
+
+        if (snapshot_ && selected_id_hashes_.size() > 1) {
+            std::vector<size_t> selected_indices;
+            selected_indices.reserve((std::min)(selected_id_hashes_.size(), size_t{16}));
+            for (size_t i = 0; i < snapshot_->GetVisibleCount() && selected_indices.size() < 16; ++i) {
+                if (selected_id_hashes_.contains(snapshot_->GetSortedEntry(i).id_hash)) {
+                    selected_indices.push_back(i);
+                }
+            }
+            if (!selected_indices.empty()) {
+                // Capture entries before invoking so navigating a folder does not invalidate snapshot_
+                struct PendingActivate {
+                    std::wstring path;
+                    bool is_dir = false;
+                    bool is_shortcut = false;
+                    shell_view::ShellItemKind kind = shell_view::ShellItemKind::File;
+                };
+                std::vector<PendingActivate> pending;
+                pending.reserve(selected_indices.size());
+                const std::wstring work_dir = snapshot_->folder_path;
+                for (size_t idx : selected_indices) {
+                    const DirectoryEntry& e = snapshot_->GetSortedEntry(idx);
+                    pending.push_back(PendingActivate{
+                        std::wstring(e.full_path), e.is_directory, e.is_shortcut, e.kind});
+                }
+                bool opened_first_dir = false;
+                for (const auto& item : pending) {
+                    if (item.is_dir) {
+                        const SidebarOpenDisposition dir_disp =
+                            (opened_first_dir && disp == SidebarOpenDisposition::CurrentTab)
+                                ? SidebarOpenDisposition::NewBackgroundTab
+                                : disp;
+                        opened_first_dir = true;
+                        if (item.kind == shell_view::ShellItemKind::VirtualNetwork && desktop_model_ != nullptr) {
+                            (void)desktop_model_->OpenPathOrVirtualNode(
+                                item.path, dir_disp == SidebarOpenDisposition::NewWindow);
+                        } else if (on_navigate_folder_) {
+                            on_navigate_folder_(item.path, dir_disp);
+                        }
+                    } else if (snapshot_ && snapshot_->is_zip_archive_view) {
+                        if (const auto sp = ZipArchiveReader::SplitZipVirtualPath(item.path);
+                            sp && !sp->inner_path.empty()) {
+                            const auto sort_field = ToLauncherSortField(snapshot_->sort_field);
+                            const bool sort_asc = snapshot_->sort_ascending;
+                            std::thread([archive = sp->archive_path, inner = sp->inner_path, sort_field, sort_asc]() {
+                                const std::wstring extracted =
+                                    ZipArchiveReader::ExtractVirtualFileToTemp(archive, inner);
+                                if (!extracted.empty()) {
+                                    os::LaunchRequest req{};
+                                    req.target = extracted;
+                                    req.working_dir = std::filesystem::path(extracted).parent_path().wstring();
+                                    req.kind = os::LaunchTargetKind::Win32App;
+                                    req.folder_sort_field = sort_field;
+                                    req.folder_sort_ascending = sort_asc;
+                                    os::ProcessLauncher::LaunchAsync(std::move(req));
+                                }
+                            }).detach();
+                        }
+                    } else if (ZipArchiveReader::HasZipExtension(item.path) &&
+                               ZipArchiveReader::ShouldBrowseZipInLiteShell()) {
+                        const SidebarOpenDisposition dir_disp =
+                            (opened_first_dir && disp == SidebarOpenDisposition::CurrentTab)
+                                ? SidebarOpenDisposition::NewBackgroundTab
+                                : disp;
+                        opened_first_dir = true;
+                        if (on_navigate_folder_) {
+                            on_navigate_folder_(item.path, dir_disp);
+                        }
+                    } else if (desktop_model_ != nullptr && item.is_shortcut) {
+                        (void)desktop_model_->OpenPathOrVirtualNode(
+                            item.path, disp == SidebarOpenDisposition::NewWindow);
+                    } else {
+                        os::LaunchRequest req{};
+                        req.target = item.path;
+                        req.working_dir = work_dir;
+                        req.kind = os::LaunchTargetKind::Win32App;
+                        if (snapshot_) {
+                            req.folder_sort_field = ToLauncherSortField(snapshot_->sort_field);
+                            req.folder_sort_ascending = snapshot_->sort_ascending;
+                        }
+                        os::ProcessLauncher::LaunchAsync(std::move(req));
+                    }
+                }
+                event.handled = true;
+            }
+            return;
+        }
+
+        if (focused_display_index_.has_value()) {
+            ActivateEntryAtIndex(*focused_display_index_, disp);
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (event.virtual_key == VK_DELETE) {
+        DeleteSelectedItems(shift);
+        event.handled = true;
+        return;
+    }
+
+    if (ctrl && shift) {
+        if (event.virtual_key == 'N') {
+            CreateNewFolderInCurrentDirectory();
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == 'C') {
+            CopySelectedPathsAsQuotedText();
+            event.handled = true;
+            return;
+        }
+        // Ctrl+Shift+E toggles file extensions; Ctrl+Shift+H toggles hidden files
+        if ((event.virtual_key == 'E' || event.virtual_key == 'H') && config_center_ != nullptr) {
+            const auto cfg = config_center_->GetConfig().file_manager;
+            const bool next_ext = (event.virtual_key == 'E') ? !cfg.show_file_extensions : cfg.show_file_extensions;
+            const bool next_hid = (event.virtual_key == 'H') ? !cfg.show_hidden_files : cfg.show_hidden_files;
+            (void)config_center_->UpdateShellViewOptions(next_ext, next_hid, cfg.show_super_hidden_files);
+            event.handled = true;
+            return;
+        }
+    }
+
+    if (ctrl && !shift && !alt) {
+        if (event.virtual_key == 'A') {
+            SelectAll();
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == 'C') {
+            CopySelectedToClipboard(false);
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == 'X') {
+            CopySelectedToClipboard(true);
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == 'V') {
+            PasteFromClipboardIntoCurrentDirectory();
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == 'Z' && file_op_engine_ != nullptr) {
+            HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+            file_op_engine_->UndoLastAsync(hwnd);
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == 'Y' && file_op_engine_ != nullptr) {
+            HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+            file_op_engine_->RedoLastAsync(hwnd);
+            event.handled = true;
+            return;
+        }
+    }
+
+    // Arrow key navigation within list/grid (supports 2D Left/Right/Up/Down in Icon Grid views!)
+    const bool is_grid = (view_mode_ != FileExplorerViewMode::Details);
+    if (!alt && !ctrl && snapshot_ && snapshot_->GetVisibleCount() > 0 &&
+        (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
+         (is_grid && (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT)) ||
+         event.virtual_key == VK_HOME || event.virtual_key == VK_END ||
+         event.virtual_key == VK_PRIOR || event.virtual_key == VK_NEXT)) {
+        const size_t count = snapshot_->GetVisibleCount();
+        size_t cur = focused_display_index_.value_or(0);
+        size_t next = cur;
+
+        size_t row_step = 1;
+        if (is_grid && viewport_) {
+            const ui::GridParams gp = MakeGridParamsForMode(view_mode_);
+            const float avail_w =
+                (std::max)(gp.cell_width_dip, viewport_->GetViewportContentLocalRect().Width() - 8.0f);
+            const float stride = (std::max)(1.0f, gp.cell_width_dip + gp.column_gap_dip);
+            const int32_t cols = (std::max)(
+                1,
+                static_cast<int32_t>(std::floor((avail_w + gp.column_gap_dip) / stride)));
+            row_step = static_cast<size_t>(cols);
+        }
+
+        if (event.virtual_key == VK_LEFT) {
+            next = (cur > 0) ? (cur - 1) : 0;
+        } else if (event.virtual_key == VK_RIGHT) {
+            next = (cur + 1 < count) ? (cur + 1) : (count - 1);
+        } else if (event.virtual_key == VK_UP) {
+            next = (cur >= row_step) ? (cur - row_step) : 0;
+        } else if (event.virtual_key == VK_DOWN) {
+            next = (cur + row_step < count) ? (cur + row_step) : (count - 1);
+        } else if (event.virtual_key == VK_HOME) {
+            next = 0;
+        } else if (event.virtual_key == VK_END) {
+            next = count - 1;
+        } else if (event.virtual_key == VK_PRIOR) {
+            const size_t page_step = row_step * 10;
+            next = (cur > page_step) ? (cur - page_step) : 0;
+        } else if (event.virtual_key == VK_NEXT) {
+            const size_t page_step = row_step * 10;
+            next = (std::min)(count - 1, cur + page_step);
+        }
+
+        focused_display_index_ = next;
+        if (!shift) {
+            selection_anchor_index_ = next;
+            selected_id_hashes_.clear();
+            selected_id_hashes_.insert(snapshot_->GetSortedEntry(next).id_hash);
+        } else {
+            const size_t anchor = selection_anchor_index_.value_or(0);
+            selected_id_hashes_.clear();
+            const size_t lo = (std::min)(anchor, next);
+            const size_t hi = (std::max)(anchor, next);
+            for (size_t i = lo; i <= hi; ++i) {
+                selected_id_hashes_.insert(snapshot_->GetSortedEntry(i).id_hash);
+            }
+        }
+
+        if (viewport_) {
+            viewport_->EnsureItemVisible(next, false);
+        }
+        NotifySelectionChanged();
+        Invalidate();
+        event.handled = true;
+    }
+}
+
+// ============================================================================
+// Inbound OLE Drag-and-Drop Hit-Testing & Edge Auto-Scroll
+// ============================================================================
+
+shell_view::DropTargetHitResult FileListViewport::HitTestOleDropTarget(
+    PointF window_pos_dip,
+    std::span<const std::wstring> dragged_files) {
+    shell_view::DropTargetHitResult res{};
+    if (!snapshot_ || !viewport_) {
+        return res;
+    }
+    if (snapshot_->is_zip_archive_view) {
+        if (drop_highlighted_index_.has_value()) {
+            drop_highlighted_index_.reset();
+            Invalidate();
+        }
+        return res;
+    }
+
+    const PointF local_pt = WindowToLocal(window_pos_dip);
+    if (!GetLocalBounds().Contains(local_pt)) {
+        StopOleDragEdgeAutoScroll();
+        return res;
+    }
+
+    // Drive 32 DIP top/bottom edge linear auto-scroll during OLE drag over!
+    viewport_->UpdateExternalDragPointer(local_pt);
+
+    auto hit_idx = viewport_->HitTestItemAtViewportLocalPoint(local_pt);
+    if (IsPointInDetailsRightBlankZone(local_pt)) {
+        hit_idx.reset();
+    }
+
+    std::optional<size_t> next_highlight;
+    if (hit_idx.has_value() && *hit_idx < snapshot_->GetVisibleCount()) {
+        const DirectoryEntry& item = snapshot_->GetSortedEntry(*hit_idx);
+        const uint64_t item_hash = HashNormalizedPathFnv1a64(item.full_path);
+        bool is_self_dragged = false;
+        for (const auto& df : dragged_files) {
+            if (HashNormalizedPathFnv1a64(os::FileSystemUtils::StripExtendedLengthPrefix(df)) == item_hash) {
+                is_self_dragged = true;
+                break;
+            }
+        }
+
+        if (!is_self_dragged) {
+            if (item.is_virtual_node) {
+                if (item.kind == shell_view::ShellItemKind::VirtualRecycleBin) {
+                    next_highlight = hit_idx;
+                    res.kind = shell_view::DropEntityKind::RecycleBinItem;
+                    res.target_path = std::wstring(shell_view::kVirtualPathRecycleBin);
+                    res.target_display_name = std::wstring(item.display_name);
+                } else if (item.kind == shell_view::ShellItemKind::VirtualUserFolder &&
+                           desktop_model_ != nullptr) {
+                    next_highlight = hit_idx;
+                    res.kind = shell_view::DropEntityKind::SubFolderItem;
+                    res.target_path = desktop_model_->GetUserProfilePath().wstring();
+                    res.target_display_name = std::wstring(item.display_name);
+                }
+                if (next_highlight != drop_highlighted_index_) {
+                    drop_highlighted_index_ = next_highlight;
+                    Invalidate();
+                }
+                return res;
+            }
+
+            if (item.is_directory) {
+                next_highlight = hit_idx;
+                res.kind = shell_view::DropEntityKind::SubFolderItem;
+                res.target_path = std::wstring(item.full_path);
+                res.target_display_name = std::wstring(item.display_name);
+                if (next_highlight != drop_highlighted_index_) {
+                    drop_highlighted_index_ = next_highlight;
+                    Invalidate();
+                }
+                return res;
+            }
+            if (item.is_shortcut) {
+                CachedShortcutDropTarget resolved{};
+                if (const auto it = shortcut_drop_cache_.find(item.id_hash);
+                    it != shortcut_drop_cache_.end()) {
+                    resolved = it->second;
+                } else {
+                    shell_view::OleDragDropEngine::ClassifyShortcutDropTarget(
+                        item.full_path,
+                        resolved.kind,
+                        resolved.resolved_target);
+                    shortcut_drop_cache_.emplace(item.id_hash, resolved);
+                }
+                if (resolved.kind == shell_view::DropEntityKind::SubFolderItem ||
+                    resolved.kind == shell_view::DropEntityKind::ExecutableOrShortcutItem) {
+                    next_highlight = hit_idx;
+                    res.kind = resolved.kind;
+                    res.target_path = resolved.resolved_target.empty()
+                        ? std::wstring(item.full_path)
+                        : resolved.resolved_target;
+                    res.target_display_name = std::wstring(item.display_name);
+                    if (next_highlight != drop_highlighted_index_) {
+                        drop_highlighted_index_ = next_highlight;
+                        Invalidate();
+                    }
+                    return res;
+                }
+                // Non-folder / non-exe shortcuts (.url or document .lnk) fall through to current folder
+            } else if (item.is_executable) {
+                next_highlight = hit_idx;
+                res.kind = shell_view::DropEntityKind::ExecutableOrShortcutItem;
+                res.target_path = std::wstring(item.full_path);
+                res.target_display_name = std::wstring(item.display_name);
+                if (next_highlight != drop_highlighted_index_) {
+                    drop_highlighted_index_ = next_highlight;
+                    Invalidate();
+                }
+                return res;
+            }
+        }
+    }
+
+    if (drop_highlighted_index_.has_value()) {
+        drop_highlighted_index_.reset();
+        Invalidate();
+    }
+
+    res.kind = shell_view::DropEntityKind::FolderOrBlankBackground;
+    if (snapshot_->folder_path == shell_view::kVirtualPathDesktop) {
+        res.target_path = std::wstring(shell_view::kVirtualPathDesktop);
+        res.target_display_name = TrZhEn(L"桌面", L"Desktop");
+    } else {
+        res.target_path = snapshot_->folder_path;
+        res.target_display_name = TabBarController::ResolvePathDisplayTitle(snapshot_->folder_path);
+    }
+    return res;
+}
+
+void FileListViewport::StopOleDragEdgeAutoScroll() noexcept {
+    if (viewport_) {
+        viewport_->StopEdgeAutoScroll();
+    }
+    shortcut_drop_cache_.clear();
+    if (drop_highlighted_index_.has_value()) {
+        drop_highlighted_index_.reset();
+        Invalidate();
+    }
+}
+
+} // namespace liteshell::modules::file_manager

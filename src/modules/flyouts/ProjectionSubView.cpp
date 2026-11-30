@@ -1,0 +1,493 @@
+#include "os/pch.h"
+#include "ProjectionSubView.h"
+#include "QuickSettingsStyle.h"
+
+namespace liteshell::modules {
+
+namespace {
+
+struct ProjectionOptionSpec {
+    ProjectionTopologyMode mode;
+    FluentIconGlyph glyph;
+    const wchar_t* title_zh;
+    const wchar_t* desc_zh;
+    const wchar_t* title_en;
+    const wchar_t* desc_en;
+};
+
+constexpr std::array<ProjectionOptionSpec, 4> kProjectionOptions = {{
+    {
+        ProjectionTopologyMode::Internal,
+        FluentIconGlyph::ThisPC,
+        L"仅电脑屏幕",
+        L"仅在主显示器上显示画面",
+        L"PC screen only",
+        L"Show only on primary display",
+    },
+    {
+        ProjectionTopologyMode::Clone,
+        FluentIconGlyph::DuplicateScreen,
+        L"复制",
+        L"在所有显示器上显示相同画面",
+        L"Duplicate",
+        L"Show the same desktop on all displays",
+    },
+    {
+        ProjectionTopologyMode::Extend,
+        FluentIconGlyph::ProjectScreen,
+        L"扩展",
+        L"将桌面扩展跨越到所有显示器",
+        L"Extend",
+        L"Extend desktop across all displays",
+    },
+    {
+        ProjectionTopologyMode::External,
+        FluentIconGlyph::SecondScreen,
+        L"仅第二屏幕",
+        L"仅在外接显示器或投影仪上显示",
+        L"Second screen only",
+        L"Show only on external display",
+    },
+}};
+
+} // namespace
+
+ProjectionSubView::ProjectionSubView() {
+    SetFocusable(true);
+
+    back_btn_ = std::make_shared<ButtonControl>(L"", ButtonVisualStyle::Subtle);
+    back_btn_->SetContentLayout(ButtonContentLayout::IconOnly);
+    back_btn_->SetIconGlyph(FluentIconGlyph::ArrowLeft, 15.0f);
+    back_btn_->SetCornerRadius(6.0f);
+    back_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
+        if (on_back_requested_) {
+            on_back_requested_();
+        }
+    });
+
+    AddChild(back_btn_);
+}
+
+void ProjectionSubView::Initialize(const ShellHostContext& ctx) {
+    ctx_ = ctx;
+    RefreshCurrentTopology();
+}
+
+void ProjectionSubView::OnSubViewShown() noexcept {
+    scroll_offset_y_ = 0.0f;
+    hovered_index_.reset();
+    pressed_index_.reset();
+    RefreshCurrentTopology();
+}
+
+uint32_t ProjectionSubView::CountAvailableDisplayTargets() noexcept {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        UINT32 path_count = 0;
+        UINT32 mode_count = 0;
+        if (::GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &path_count, &mode_count) != ERROR_SUCCESS ||
+            path_count == 0) {
+            return 0;
+        }
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+        const LONG qret = ::QueryDisplayConfig(
+            QDC_ALL_PATHS,
+            &path_count,
+            paths.data(),
+            &mode_count,
+            modes.data(),
+            nullptr);
+        if (qret == ERROR_INSUFFICIENT_BUFFER) {
+            continue;
+        }
+        if (qret != ERROR_SUCCESS) {
+            return 0;
+        }
+
+        struct TargetKey {
+            LONG high;
+            DWORD low;
+            UINT32 id;
+            bool operator==(const TargetKey&) const noexcept = default;
+        };
+        std::vector<TargetKey> unique_targets;
+        unique_targets.reserve(4);
+        for (UINT32 i = 0; i < path_count; ++i) {
+            const auto& ti = paths[i].targetInfo;
+            if (!ti.targetAvailable) {
+                continue;
+            }
+            const TargetKey key{ti.adapterId.HighPart, ti.adapterId.LowPart, ti.id};
+            if (std::find(unique_targets.begin(), unique_targets.end(), key) == unique_targets.end()) {
+                unique_targets.push_back(key);
+            }
+        }
+        return static_cast<uint32_t>(unique_targets.size());
+    }
+    return 0;
+}
+
+ProjectionTopologyMode ProjectionSubView::QuerySystemTopologyMode() noexcept {
+    if (CountAvailableDisplayTargets() == 1) {
+        return ProjectionTopologyMode::Internal;
+    }
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        UINT32 path_count = 0;
+        UINT32 mode_count = 0;
+        if (::GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &path_count, &mode_count) != ERROR_SUCCESS ||
+            path_count == 0) {
+            break;
+        }
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+        DISPLAYCONFIG_TOPOLOGY_ID current_topology = DISPLAYCONFIG_TOPOLOGY_INTERNAL;
+        const LONG qret = ::QueryDisplayConfig(
+            QDC_DATABASE_CURRENT,
+            &path_count,
+            paths.data(),
+            &mode_count,
+            modes.data(),
+            &current_topology);
+        if (qret == ERROR_INSUFFICIENT_BUFFER) {
+            continue;
+        }
+        if (qret == ERROR_SUCCESS) {
+            switch (current_topology) {
+                case DISPLAYCONFIG_TOPOLOGY_CLONE:
+                    return ProjectionTopologyMode::Clone;
+                case DISPLAYCONFIG_TOPOLOGY_EXTEND:
+                    return ProjectionTopologyMode::Extend;
+                case DISPLAYCONFIG_TOPOLOGY_EXTERNAL:
+                    return ProjectionTopologyMode::External;
+                case DISPLAYCONFIG_TOPOLOGY_INTERNAL:
+                default:
+                    return ProjectionTopologyMode::Internal;
+            }
+        }
+        break;
+    }
+    return ProjectionTopologyMode::Internal;
+}
+
+UINT32 ProjectionSubView::ToSetDisplayConfigFlag(ProjectionTopologyMode mode) noexcept {
+    switch (mode) {
+        case ProjectionTopologyMode::Clone:
+            return SDC_APPLY | SDC_TOPOLOGY_CLONE;
+        case ProjectionTopologyMode::Extend:
+            return SDC_APPLY | SDC_TOPOLOGY_EXTEND;
+        case ProjectionTopologyMode::External:
+            return SDC_APPLY | SDC_TOPOLOGY_EXTERNAL;
+        case ProjectionTopologyMode::Internal:
+        default:
+            return SDC_APPLY | SDC_TOPOLOGY_INTERNAL;
+    }
+}
+
+void ProjectionSubView::RefreshCurrentTopology() noexcept {
+    active_mode_ = QuerySystemTopologyMode();
+    status_text_.clear();
+    Invalidate();
+}
+
+bool ProjectionSubView::ApplyTopologyMode(ProjectionTopologyMode mode) noexcept {
+    if (mode != ProjectionTopologyMode::Internal && CountAvailableDisplayTargets() == 1) {
+        active_mode_ = ProjectionTopologyMode::Internal;
+        status_text_ = TrZhEnC(L"未检测到外接显示器", L"No secondary display detected");
+        if (on_topology_changed_) {
+            on_topology_changed_(active_mode_);
+        }
+        Invalidate();
+        return false;
+    }
+
+    if (mode == active_mode_) {
+        status_text_.clear();
+        Invalidate();
+        return true;
+    }
+
+    const LONG ret = ::SetDisplayConfig(0, nullptr, 0, nullptr, ToSetDisplayConfigFlag(mode));
+    if (ret == ERROR_SUCCESS) {
+        active_mode_ = mode;
+        status_text_.clear();
+        if (on_topology_changed_) {
+            on_topology_changed_(active_mode_);
+        }
+        Invalidate();
+        return true;
+    }
+
+    active_mode_ = QuerySystemTopologyMode();
+    status_text_ = TrZhEnC(L"未检测到外接显示器", L"No secondary display detected");
+    if (on_topology_changed_) {
+        on_topology_changed_(active_mode_);
+    }
+    Invalidate();
+    return false;
+}
+
+RectF ProjectionSubView::GetListViewportRectLocal() const noexcept {
+    const RectF local = GetLocalBounds();
+    const float top = kHeaderHeightDip + 10.0f;
+    const float bottom = (std::max)(top + 40.0f, local.Height() - 12.0f);
+    return RectF{
+        kHorizontalPaddingDip,
+        top,
+        (std::max)(kHorizontalPaddingDip + 80.0f, local.Width() - kHorizontalPaddingDip),
+        bottom,
+    };
+}
+
+float ProjectionSubView::GetMaxScrollY() const noexcept {
+    constexpr float kTotalContentH = 4.0f * kOptionRowHeightDip + 3.0f * kOptionRowGapDip;
+    const RectF vp = GetListViewportRectLocal();
+    return (std::max)(0.0f, kTotalContentH - vp.Height());
+}
+
+std::optional<size_t> ProjectionSubView::HitTestOptionRow(PointF local_pt) const noexcept {
+    const RectF vp = GetListViewportRectLocal();
+    if (!vp.Contains(local_pt)) {
+        return std::nullopt;
+    }
+    const float rel_y = local_pt.y - vp.top + scroll_offset_y_;
+    if (rel_y < 0.0f) {
+        return std::nullopt;
+    }
+    const float step = kOptionRowHeightDip + kOptionRowGapDip;
+    const size_t idx = static_cast<size_t>(rel_y / step);
+    if (idx >= kProjectionOptions.size()) {
+        return std::nullopt;
+    }
+    if ((rel_y - static_cast<float>(idx) * step) > kOptionRowHeightDip) {
+        return std::nullopt;
+    }
+    return idx;
+}
+
+SizeF ProjectionSubView::Measure(const SizeF& available_size_dip) {
+    const float w = (available_size_dip.width > 0.0f && std::isfinite(available_size_dip.width))
+        ? available_size_dip.width
+        : 360.0f;
+    const float h = (available_size_dip.height > 0.0f && std::isfinite(available_size_dip.height))
+        ? available_size_dip.height
+        : 360.0f;
+    desired_size_dip_ = SizeF{w, h};
+    return desired_size_dip_;
+}
+
+void ProjectionSubView::Arrange(const RectF& final_rect_dip) {
+    SetBounds(final_rect_dip);
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+
+    if (back_btn_) {
+        back_btn_->Arrange(RectF::FromXYWH(
+            kHorizontalPaddingDip - 4.0f,
+            (kHeaderHeightDip - 32.0f) * 0.5f,
+            32.0f,
+            32.0f));
+    }
+}
+
+void ProjectionSubView::OnPaint(const PaintContext& ctx) {
+    if (!ctx.IsValid()) {
+        return;
+    }
+
+    const RectF local = GetLocalBounds();
+    const float op = ctx.accumulated_opacity;
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+
+    auto mod_brush = [&](ThemeBrushRole role, float extra_a = 1.0f) -> ID2D1SolidColorBrush* {
+        if (op >= 0.999f && extra_a >= 0.999f) {
+            return ctx.brushes->GetBrush(role);
+        }
+        ColorRgba c = ctx.brushes->GetBrushColor(role);
+        c.a *= (op * extra_a);
+        return ctx.brushes->GetOrCreateSolidBrush(c);
+    };
+
+    ID2D1SolidColorBrush* text_primary = mod_brush(ThemeBrushRole::TextPrimary);
+    ID2D1SolidColorBrush* text_secondary = mod_brush(ThemeBrushRole::TextSecondary);
+    ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::Accent);
+    ID2D1SolidColorBrush* divider_brush = mod_brush(ThemeBrushRole::BorderSubtle);
+
+    // Header Title ("投影" / "Project")
+    const float title_x = kHorizontalPaddingDip + 34.0f;
+    if (text_primary != nullptr) {
+        if (auto tl = ctx.brushes->CreateTextLayout(
+                TrZhEn(L"投影", L"Project"),
+                TextFormatRole::Body,
+                120.0f,
+                kHeaderHeightDip,
+                true)) {
+            ctx.dc->DrawTextLayout(D2D1::Point2F(title_x, 0.0f), tl.Get(), text_primary);
+        }
+    }
+
+    if (!status_text_.empty() && text_secondary != nullptr) {
+        const float st_x = title_x + (is_en ? 64.0f : 44.0f);
+        const float st_w = (std::max)(40.0f, local.Width() - kHorizontalPaddingDip - st_x);
+        if (auto sl = ctx.brushes->CreateTextLayout(status_text_, TextFormatRole::Caption, st_w, kHeaderHeightDip, true)) {
+            sl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            ctx.dc->DrawTextLayout(D2D1::Point2F(st_x, 0.0f), sl.Get(), text_secondary);
+        }
+    }
+
+    // 1px Header Divider
+    if (divider_brush != nullptr) {
+        const float hdr_y = LayoutEngine::SnapDipToPixel(kHeaderHeightDip, ctx.dpi);
+        ctx.dc->DrawLine(D2D1::Point2F(0.0f, hdr_y), D2D1::Point2F(local.right, hdr_y), divider_brush, 1.0f);
+    }
+
+    const RectF vp = GetListViewportRectLocal();
+    core::PushPixelSnappedClip(ctx.dc, vp, ctx.scale_factor);
+
+    for (size_t i = 0; i < kProjectionOptions.size(); ++i) {
+        const ProjectionOptionSpec& opt = kProjectionOptions[i];
+        const float row_y = vp.top - scroll_offset_y_ +
+                            static_cast<float>(i) * (kOptionRowHeightDip + kOptionRowGapDip);
+        const RectF row_rc = RectF::FromXYWH(vp.left, row_y, vp.Width(), kOptionRowHeightDip);
+        if (row_rc.bottom < vp.top - 2.0f || row_rc.top > vp.bottom + 2.0f) {
+            continue;
+        }
+
+        const bool is_active = (opt.mode == active_mode_);
+        const bool is_hovered = (hovered_index_.has_value() && *hovered_index_ == i);
+        const bool is_pressed = (pressed_index_.has_value() && *pressed_index_ == i);
+
+        qs_style::PaintFramelessRowBackground(
+            ctx.dc, ctx.brushes, row_rc, is_active, is_hovered, is_pressed, op, 6.0f);
+        if (is_active) {
+            qs_style::PaintRowAccentIndicator(ctx.dc, ctx.brushes, row_rc, op);
+        }
+
+        // Option Icon
+        const RectF icon_rc = RectF::FromXYWH(row_rc.left + 12.0f, row_rc.top, 26.0f, row_rc.Height());
+        ID2D1SolidColorBrush* icon_br = is_active && accent_brush != nullptr ? accent_brush : text_primary;
+        if (icon_br != nullptr) {
+            ctx.brushes->DrawIconGlyph(ctx.dc, opt.glyph, icon_rc, icon_br, 18.0f);
+        }
+
+        // Option Title & Description (keep regular Body weight even when active)
+        const float text_x = icon_rc.right + 10.0f;
+        const float text_w = (std::max)(60.0f, row_rc.right - (is_active ? 34.0f : 12.0f) - text_x);
+        if (text_primary != nullptr) {
+            if (auto tl = ctx.brushes->CreateTextLayout(
+                    is_en ? std::wstring_view(opt.title_en) : ZhUi(opt.title_zh),
+                    TextFormatRole::Body,
+                    text_w,
+                    22.0f,
+                    true)) {
+                ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 6.0f), tl.Get(), text_primary);
+            }
+        }
+        if (text_secondary != nullptr) {
+            if (auto dl = ctx.brushes->CreateTextLayout(
+                    is_en ? std::wstring_view(opt.desc_en) : ZhUi(opt.desc_zh),
+                    TextFormatRole::Caption,
+                    text_w,
+                    18.0f,
+                    true)) {
+                ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 27.0f), dl.Get(), text_secondary);
+            }
+        }
+
+        // Trailing CheckMark on Active Topology
+        if (is_active && accent_brush != nullptr) {
+            const RectF check_rc = RectF::FromXYWH(row_rc.right - 30.0f, row_rc.top, 24.0f, row_rc.Height());
+            ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::CheckMark, check_rc, accent_brush, 14.0f);
+        }
+    }
+
+    ctx.dc->PopAxisAlignedClip();
+}
+
+void ProjectionSubView::OnMouseMove(MouseEvent& event) {
+    const auto hit = HitTestOptionRow(event.local_pos_dip);
+    if (hit != hovered_index_) {
+        hovered_index_ = hit;
+        Invalidate();
+    }
+}
+
+void ProjectionSubView::OnMouseLeave(MouseEvent& event) {
+    (void)event;
+    if (hovered_index_.has_value() || pressed_index_.has_value()) {
+        hovered_index_.reset();
+        pressed_index_.reset();
+        Invalidate();
+    }
+}
+
+void ProjectionSubView::OnMouseDown(MouseEvent& event) {
+    if (event.button == MouseButton::Left) {
+        const auto hit = HitTestOptionRow(event.local_pos_dip);
+        if (hit.has_value()) {
+            pressed_index_ = hit;
+            CaptureMouse();
+            Invalidate();
+            event.handled = true;
+        }
+    }
+}
+
+void ProjectionSubView::OnMouseUp(MouseEvent& event) {
+    if (event.button == MouseButton::Left && pressed_index_.has_value()) {
+        const size_t idx = *pressed_index_;
+        pressed_index_.reset();
+        ReleaseMouseCapture();
+
+        const auto released = HitTestOptionRow(event.local_pos_dip);
+        if (released.has_value() && *released == idx && idx < kProjectionOptions.size()) {
+            (void)ApplyTopologyMode(kProjectionOptions[idx].mode);
+        } else {
+            Invalidate();
+        }
+        event.handled = true;
+    }
+}
+
+void ProjectionSubView::OnMouseWheel(MouseEvent& event) {
+    const float max_scroll = GetMaxScrollY();
+    if (max_scroll > 0.5f && std::abs(event.wheel_delta) > 0.01f) {
+        const float next = std::clamp(scroll_offset_y_ - event.wheel_delta * 34.0f, 0.0f, max_scroll);
+        if (std::abs(next - scroll_offset_y_) > 0.1f) {
+            scroll_offset_y_ = next;
+            Invalidate();
+        }
+        event.handled = true;
+    }
+}
+
+void ProjectionSubView::OnKeyDown(KeyEvent& event) {
+    if (event.virtual_key == VK_ESCAPE || event.virtual_key == VK_BACK) {
+        if (on_back_requested_) {
+            on_back_requested_();
+        }
+        event.handled = true;
+        return;
+    }
+
+    if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
+        const size_t cur = hovered_index_.value_or(static_cast<size_t>(active_mode_));
+        const size_t count = kProjectionOptions.size();
+        const size_t next = (event.virtual_key == VK_UP)
+            ? ((cur + count - 1) % count)
+            : ((cur + 1) % count);
+        hovered_index_ = next;
+        Invalidate();
+        event.handled = true;
+        return;
+    }
+
+    if (event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) {
+        const size_t idx = hovered_index_.value_or(static_cast<size_t>(active_mode_));
+        if (idx < kProjectionOptions.size()) {
+            (void)ApplyTopologyMode(kProjectionOptions[idx].mode);
+        }
+        event.handled = true;
+    }
+}
+
+} // namespace liteshell::modules

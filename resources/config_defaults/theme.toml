@@ -1,0 +1,38 @@
+[mode]
+color_mode = "system"                           # 色彩模式: "system" (跟随系统) | "dark" | "light"
+use_system_accent = true                        # 是否跟随系统主题强调色
+custom_accent_color = "#0078D4"                 # 当 use_system_accent = false 时生效的自定义强调色
+
+[wallpaper]
+mode = "image"                                  # 壁纸模式: "image" (静态图片) | "solid" (纯色背景)
+fit_mode = "fill"                               # 图片适应方式: "fill" (填充) | "fit" (适应) | "stretch" (拉伸) | "tile" (平铺) | "center" (居中)
+wallpaper_landscape = ""                        # 横屏静态壁纸绝对路径 (留空则回退读取系统注册表壁纸)
+wallpaper_portrait = ""                         # 竖屏静态壁纸绝对路径 (留空则对横屏壁纸做居中裁剪)
+fallback_solid_color = "#1E1E2E"                # 壁纸文件缺失或损坏时的三级兜底纯色 (或纯色模式背景色)
+show_shortcut_arrow = true                      # 桌面与文件管理器快捷方式是否叠加小箭头角标
+
+[materials]
+style = "blur"                                  # 壳层材质风格: "blur" (现代毛玻璃) | "win11" (原生 Win11 亚克力与实心组合)
+corner_radius_dip = 8.0                         # 悬浮面板与卡片统一圆角半径 (DIP)
+
+[typography]
+font_family = "Segoe UI Variable Text"          # 主西文字体族
+cjk_fallback_font = "Microsoft YaHei UI"        # 中日韩回退字体族
+icon_font_family = "Segoe Fluent Icons"         # 系统级 UI 矢量字形字体 (自动回退 "Segoe MDL2 Assets")
+base_font_size_dip = 14.0                       # 标准正文字号 (DIP)
+
+[palette.dark]
+text_primary = "#FFFFFF"                        # 主文本色
+text_secondary = "#B4B4B4"                      # 次级说明文本色
+border_subtle = "#FFFFFF1E"                     # 1px 细分割线与描边色
+danger_color = "#FF4D4F"                        # 磁盘空间不足 (<10%) / 错误警示红
+warning_color = "#FAAD14"                       # 暂停/警告黄
+success_color = "#52C41A"                       # 正常进度绿
+
+[palette.light]
+text_primary = "#1A1A1A"
+text_secondary = "#5C5C5C"
+border_subtle = "#00000018"
+danger_color = "#D9363E"
+warning_color = "#D48806"
+success_color = "#389E0D"

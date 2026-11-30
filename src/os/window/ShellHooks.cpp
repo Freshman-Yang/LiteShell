@@ -1,0 +1,1296 @@
+#include "os/pch.h"
+#include "os/window/ShellHooks.h"
+
+namespace liteshell::os {
+
+namespace {
+
+using SetShellWindowFn = BOOL(WINAPI*)(HWND);
+using SetTaskmanWindowFn = BOOL(WINAPI*)(HWND);
+using RegisterShellHookFn = BOOL(WINAPI*)(HWND, DWORD);
+
+RegisterShellHookFn GetRegisterShellHookFn() noexcept {
+    static const auto fn = []() noexcept -> RegisterShellHookFn {
+        HMODULE shell32 = ::GetModuleHandleW(L"shell32.dll");
+        if (!shell32) {
+            shell32 = ::LoadLibraryW(L"shell32.dll");
+        }
+        if (!shell32) {
+            return nullptr;
+        }
+        return reinterpret_cast<RegisterShellHookFn>(
+            ::GetProcAddress(shell32, MAKEINTRESOURCEA(181)));
+    }();
+    return fn;
+}
+
+struct ShellHookGetMinRectInfo {
+    HWND hwnd;
+    SHORT left;
+    SHORT top;
+    SHORT right;
+    SHORT bottom;
+};
+
+std::atomic<HWND> g_suppress_min_rect_hwnd{nullptr};
+
+SetShellWindowFn GetSetShellWindowFn() noexcept {
+    static const auto fn = []() noexcept -> SetShellWindowFn {
+        HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
+        if (!user32) {
+            return nullptr;
+        }
+        return reinterpret_cast<SetShellWindowFn>(
+            ::GetProcAddress(user32, "SetShellWindow"));
+    }();
+    return fn;
+}
+
+SetTaskmanWindowFn GetSetTaskmanWindowFn() noexcept {
+    static const auto fn = []() noexcept -> SetTaskmanWindowFn {
+        HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
+        if (!user32) {
+            return nullptr;
+        }
+        return reinterpret_cast<SetTaskmanWindowFn>(
+            ::GetProcAddress(user32, "SetTaskmanWindow"));
+    }();
+    return fn;
+}
+
+using GhostWindowFromHungWindowFn = HWND(WINAPI*)(HWND);
+
+GhostWindowFromHungWindowFn GetGhostWindowFromHungWindowFn() noexcept {
+    static const auto fn = []() noexcept -> GhostWindowFromHungWindowFn {
+        HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
+        if (!user32) {
+            return nullptr;
+        }
+        return reinterpret_cast<GhostWindowFromHungWindowFn>(
+            ::GetProcAddress(user32, "GhostWindowFromHungWindow"));
+    }();
+    return fn;
+}
+
+[[nodiscard]] HWND TryGetGhostWindowForHungWindow(HWND hwnd) noexcept {
+    if (hwnd == nullptr) {
+        return nullptr;
+    }
+    if (auto fn = GetGhostWindowFromHungWindowFn()) {
+        const HWND ghost = fn(hwnd);
+        if (ghost != nullptr && ::IsWindow(ghost)) {
+            return ghost;
+        }
+    }
+    return nullptr;
+}
+
+std::mutex g_active_instances_mutex;
+std::vector<ShellHooks*> g_active_instances;
+
+struct ChildWindowCheckContext {
+    bool has_active_uwp_child = false;
+};
+
+BOOL CALLBACK CheckUwpFrameChildProc(HWND child_hwnd, LPARAM lparam) noexcept {
+    auto* ctx = reinterpret_cast<ChildWindowCheckContext*>(lparam);
+    if (!ctx) {
+        return FALSE;
+    }
+    wchar_t cls[128]{};
+    const int len = ::GetClassNameW(child_hwnd, cls, static_cast<int>(std::size(cls)));
+    if (len > 0) {
+        std::wstring_view view(cls, static_cast<size_t>(len));
+        if (view == L"Windows.UI.Core.CoreWindow") {
+            if (::IsWindowVisible(child_hwnd) && !ShellHooks::IsWindowCloaked(child_hwnd)) {
+                ctx->has_active_uwp_child = true;
+                return FALSE;
+            }
+        }
+    }
+    return TRUE;
+}
+
+void ClampMisplacedOpenWithDialog(HWND hwnd) noexcept {
+    if (hwnd == nullptr || !::IsWindow(hwnd)) {
+        return;
+    }
+    wchar_t cls[64]{};
+    const int len = ::GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+    if (len <= 0 || cls[0] != L'O') {
+        return;
+    }
+    const std::wstring_view view(cls, static_cast<size_t>(len));
+    if (view != L"Open With" && view != L"Open With Dummy Window Class For Interim Dialog") {
+        return;
+    }
+
+    RECT rc{};
+    if (::GetWindowRect(hwnd, &rc) == FALSE) {
+        return;
+    }
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    if (w <= 200) {
+        return;
+    }
+
+    const int cur_center_x = rc.left + w / 2;
+    const int cur_center_y = rc.top + h / 2;
+
+    HMONITOR wnd_mon = ::MonitorFromPoint(
+        POINT{cur_center_x, cur_center_y}, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO wnd_mi{sizeof(wnd_mi)};
+    if (h >= 200 && wnd_mon != nullptr && ::GetMonitorInfoW(wnd_mon, &wnd_mi) != FALSE) {
+        const RECT& work = wnd_mi.rcWork;
+        const bool jumped_to_origin =
+            (std::abs(cur_center_x) <= 24 && std::abs(cur_center_y) <= 24);
+        const bool out_of_work_area =
+            (rc.left < work.left - 16) ||
+            (rc.top < work.top - 16) ||
+            (rc.right > work.right + 16) ||
+            (rc.bottom > work.bottom + 16);
+        if (!jumped_to_origin && !out_of_work_area) {
+            return;
+        }
+    }
+
+    POINT cursor_pt{};
+    ::GetCursorPos(&cursor_pt);
+    HMONITOR target_mon = ::MonitorFromPoint(cursor_pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO target_mi{sizeof(target_mi)};
+    RECT work_rc{0, 0, 1920, 1080};
+    if (target_mon != nullptr && ::GetMonitorInfoW(target_mon, &target_mi) != FALSE) {
+        work_rc = target_mi.rcWork;
+    } else if (wnd_mon != nullptr && wnd_mi.rcWork.right > wnd_mi.rcWork.left) {
+        work_rc = wnd_mi.rcWork;
+    }
+
+    const int work_w = (std::max)(1, static_cast<int>(work_rc.right - work_rc.left));
+    const int work_h = (std::max)(1, static_cast<int>(work_rc.bottom - work_rc.top));
+
+    if (h < 200) {
+        const UINT dpi = ::GetDpiForWindow(hwnd);
+        const float dpi_scale = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+        const int init_w = (std::max)(w, static_cast<int>(std::lround(448.0f * dpi_scale)));
+        const int init_h = (std::min)(
+            static_cast<int>(std::lround(624.0f * dpi_scale)),
+            (std::max)(320, work_h - static_cast<int>(std::lround(50.0f * dpi_scale))));
+
+        const int min_x = static_cast<int>(work_rc.left) + 8;
+        const int min_y = static_cast<int>(work_rc.top) + 8;
+        const int max_x = (std::max)(min_x, static_cast<int>(work_rc.right) - init_w - 8);
+        const int max_y = (std::max)(min_y, static_cast<int>(work_rc.bottom) - init_h - 8);
+        const int target_x = std::clamp(static_cast<int>(work_rc.left) + (work_w - init_w) / 2, min_x, max_x);
+        const int target_y = std::clamp(static_cast<int>(work_rc.top) + (work_h - init_h) / 2, min_y, max_y);
+
+        ::SetWindowPos(
+            hwnd,
+            nullptr,
+            target_x,
+            target_y,
+            init_w,
+            init_h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        return;
+    }
+
+    const int min_x = static_cast<int>(work_rc.left) + 8;
+    const int min_y = static_cast<int>(work_rc.top) + 8;
+    const int max_x = (std::max)(min_x, static_cast<int>(work_rc.right) - w - 8);
+    const int max_y = (std::max)(min_y, static_cast<int>(work_rc.bottom) - h - 8);
+    const int target_x = std::clamp(static_cast<int>(work_rc.left) + (work_w - w) / 2, min_x, max_x);
+    const int target_y = std::clamp(static_cast<int>(work_rc.top) + (work_h - h) / 2, min_y, max_y);
+
+    ::SetWindowPos(
+        hwnd,
+        nullptr,
+        target_x,
+        target_y,
+        0,
+        0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+}
+
+} // namespace
+
+ShellHooks::~ShellHooks() noexcept {
+    Shutdown();
+}
+
+bool ShellHooks::Initialize(HWND host_hwnd, EventCallback callback) {
+    if (initialized_) {
+        Shutdown();
+    }
+    if (host_hwnd == nullptr || !::IsWindow(host_hwnd)) {
+        return false;
+    }
+
+    host_hwnd_ = host_hwnd;
+    callback_ = std::move(callback);
+
+    shell_hook_msg_id_ = ::RegisterWindowMessageW(L"SHELLHOOK");
+    taskbar_button_created_msg_id_ = ::RegisterWindowMessageW(L"TaskbarButtonCreated");
+
+    // Hide minimized window boxes so Windows never parks minimized windows
+    // as small white title boxes at the bottom-left corner of the desktop.
+    {
+        MINIMIZEDMETRICS mm{};
+        mm.cbSize = sizeof(MINIMIZEDMETRICS);
+        if (::SystemParametersInfoW(SPI_GETMINIMIZEDMETRICS, sizeof(mm), &mm, 0)) {
+            if ((mm.iArrange & ARW_HIDE) == 0) {
+                mm.iArrange |= ARW_HIDE;
+                (void)::SystemParametersInfoW(SPI_SETMINIMIZEDMETRICS, sizeof(mm), &mm, 0);
+            }
+        }
+    }
+
+    // Claim system Taskman window sovereignty before registering ShellHook
+    RegisterAsTaskmanWindow(host_hwnd_);
+
+    shell_hook_registered_ = (::RegisterShellHookWindow(host_hwnd_) != FALSE);
+    if (auto reg_shell_hook = GetRegisterShellHookFn()) {
+        if (reg_shell_hook(host_hwnd_, 3u) != FALSE) {
+            shell_hook_registered_ = true;
+        }
+    }
+
+    {
+        std::scoped_lock lock(g_active_instances_mutex);
+        if (std::find(g_active_instances.begin(), g_active_instances.end(), this) ==
+            g_active_instances.end()) {
+            g_active_instances.push_back(this);
+        }
+    }
+
+    // Omit WINEVENT_SKIPOWNPROCESS so in-process top-level app windows (such as
+    // FileExplorerWindow / LiteShell_FileExplorerWnd with WS_EX_APPWINDOW) receive full
+    // show/hide/minimize/title/location/foreground events; own-process shell chrome
+    // windows are fast-rejected at the top of WinEventProc.
+    constexpr DWORD kHookFlags = WINEVENT_OUTOFCONTEXT;
+
+    const auto add_hook = [&](DWORD event_min, DWORD event_max) {
+        HWINEVENTHOOK hook = ::SetWinEventHook(
+            event_min,
+            event_max,
+            nullptr,
+            &ShellHooks::WinEventProc,
+            0,
+            0,
+            kHookFlags);
+        if (hook != nullptr) {
+            win_event_hooks_.push_back(hook);
+        }
+    };
+
+    // System foreground, move/size & minimize state events
+    add_hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
+    add_hook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND);
+    add_hook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND);
+
+    // Object lifecycle, visibility, location, title & DWM cloak events
+    add_hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE);
+    add_hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE);
+    add_hook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED);
+
+    initialized_ = true;
+    return shell_hook_registered_ || !win_event_hooks_.empty();
+}
+
+void ShellHooks::Shutdown() noexcept {
+    {
+        std::scoped_lock lock(g_active_instances_mutex);
+        std::erase(g_active_instances, this);
+    }
+
+    for (HWINEVENTHOOK hook : win_event_hooks_) {
+        if (hook != nullptr) {
+            ::UnhookWinEvent(hook);
+        }
+    }
+    win_event_hooks_.clear();
+
+    if (host_hwnd_ != nullptr && ::IsWindow(host_hwnd_)) {
+        if (location_timer_armed_) {
+            ::KillTimer(host_hwnd_, kTimerIdCoalescedLocation);
+        }
+        if (title_timer_armed_) {
+            ::KillTimer(host_hwnd_, kTimerIdCoalescedTitle);
+        }
+        if (shell_hook_registered_) {
+            if (auto reg_shell_hook = GetRegisterShellHookFn()) {
+                (void)reg_shell_hook(host_hwnd_, 0u);
+            }
+            ::DeregisterShellHookWindow(host_hwnd_);
+        }
+    }
+    location_timer_armed_ = false;
+    title_timer_armed_ = false;
+    active_move_size_hwnd_ = nullptr;
+    pending_location_hwnds_.clear();
+    pending_title_hwnds_.clear();
+    shell_hook_registered_ = false;
+
+    if (host_hwnd_ != nullptr) {
+        RegisterAsTaskmanWindow(nullptr);
+    }
+
+    host_hwnd_ = nullptr;
+    callback_ = nullptr;
+    get_min_rect_callback_ = nullptr;
+    initialized_ = false;
+}
+
+bool ShellHooks::ProcessWindowMessage(
+    HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) noexcept {
+    if (!initialized_) {
+        return false;
+    }
+
+    if (msg == WM_TIMER) {
+        if (wparam == kTimerIdCoalescedLocation) {
+            if (location_timer_armed_ && hwnd != nullptr) {
+                ::KillTimer(hwnd, kTimerIdCoalescedLocation);
+            }
+            location_timer_armed_ = false;
+            FlushCoalescedLocationEvents();
+            return true;
+        }
+        if (wparam == kTimerIdCoalescedTitle) {
+            if (title_timer_armed_ && hwnd != nullptr) {
+                ::KillTimer(hwnd, kTimerIdCoalescedTitle);
+            }
+            title_timer_armed_ = false;
+            FlushCoalescedTitleEvents();
+            return true;
+        }
+        return false;
+    }
+
+    if (shell_hook_msg_id_ == 0 || msg != shell_hook_msg_id_) {
+        return false;
+    }
+
+    const UINT raw_code = static_cast<UINT>(wparam & 0x7FFFu);
+    if (raw_code != 0x0005 /* HSHELL_GETMINRECT */ &&
+        raw_code != HSHELL_APPCOMMAND &&
+        (::InSendMessageEx(nullptr) & ISMEX_SEND) != 0) {
+        // Unblock cross-process synchronous SendMessageW callers (e.g. ExplorerFrame.dll!CITaskbarList::AddTab /
+        // DeleteTab / ActivateTab) immediately and defer handling to the posted queue so we never
+        // synchronously re-enter a caller's locked WndProc via KiUserCallbackDispatcher.
+        (void)::ReplyMessage(0);
+        if (hwnd != nullptr && ::PostMessageW(hwnd, msg, wparam, lparam) != FALSE) {
+            return true;
+        }
+    }
+
+    const bool high_bit = (wparam & 0x8000u) != 0;
+    HWND target_hwnd = reinterpret_cast<HWND>(lparam);
+
+    ShellWindowEvent ev{};
+    ev.hwnd = target_hwnd;
+
+    switch (raw_code) {
+        case HSHELL_WINDOWCREATED:
+            ev.type = ShellWindowEventType::WindowCreated;
+            EmitEvent(ev);
+            return true;
+
+        case HSHELL_WINDOWDESTROYED:
+            ev.type = ShellWindowEventType::WindowDestroyed;
+            EmitEvent(ev);
+            return true;
+
+        case HSHELL_WINDOWACTIVATED:
+            ev.type = ShellWindowEventType::WindowActivated;
+            ev.is_rude_activation = high_bit;
+            EmitEvent(ev);
+            return true;
+
+        case HSHELL_REDRAW:
+            if (high_bit) {
+                ev.type = ShellWindowEventType::WindowFlash;
+                ev.is_flashing = true;
+            } else {
+                ev.type = ShellWindowEventType::WindowRedraw;
+            }
+            EmitEvent(ev);
+            return true;
+
+        case 0x0005: { // HSHELL_GETMINRECT
+            if (lparam == 0) {
+                return false;
+            }
+            auto* min_info = reinterpret_cast<ShellHookGetMinRectInfo*>(lparam);
+            if (min_info->hwnd != nullptr &&
+                min_info->hwnd == g_suppress_min_rect_hwnd.load(std::memory_order_acquire)) {
+                return false;
+            }
+            RECT btn_rc{};
+            bool resolved = false;
+            if (get_min_rect_callback_ && min_info->hwnd != nullptr) {
+                resolved = get_min_rect_callback_(min_info->hwnd, btn_rc);
+            }
+            if (!resolved && host_hwnd_ != nullptr && ::IsWindow(host_hwnd_)) {
+                RECT tb_rc{};
+                if (::GetWindowRect(host_hwnd_, &tb_rc)) {
+                    const LONG cx = (tb_rc.left + tb_rc.right) / 2;
+                    const LONG cy = (tb_rc.top + tb_rc.bottom) / 2;
+                    btn_rc.left = cx - 20;
+                    btn_rc.top = cy - 20;
+                    btn_rc.right = cx + 20;
+                    btn_rc.bottom = cy + 20;
+                    resolved = true;
+                }
+            }
+            if (resolved) {
+                min_info->left = static_cast<SHORT>(std::clamp<LONG>(btn_rc.left, SHRT_MIN, SHRT_MAX));
+                min_info->top = static_cast<SHORT>(std::clamp<LONG>(btn_rc.top, SHRT_MIN, SHRT_MAX));
+                min_info->right = static_cast<SHORT>(std::clamp<LONG>(btn_rc.right, SHRT_MIN, SHRT_MAX));
+                min_info->bottom = static_cast<SHORT>(std::clamp<LONG>(btn_rc.bottom, SHRT_MIN, SHRT_MAX));
+                return true;
+            }
+            return false;
+        }
+
+        case HSHELL_APPCOMMAND: {
+            const int app_cmd = GET_APPCOMMAND_LPARAM(lparam);
+            if (app_cmd != APPCOMMAND_VOLUME_UP &&
+                app_cmd != APPCOMMAND_VOLUME_DOWN &&
+                app_cmd != APPCOMMAND_VOLUME_MUTE) {
+                return false;
+            }
+            ev.type = ShellWindowEventType::AppCommand;
+            ev.hwnd = nullptr;
+            ev.app_command = app_cmd;
+            EmitEvent(ev);
+            return true;
+        }
+
+        case 16: // HSHELL_MONITORCHANGED
+            ev.type = ShellWindowEventType::MonitorChanged;
+            EmitEvent(ev);
+            return true;
+
+        default:
+            return false;
+    }
+}
+
+bool ShellHooks::DismissForeignExplorerShell(uint32_t timeout_ms) noexcept {
+    constexpr UINT kWmExitExplorer = WM_USER + 436; // 0x05B4 official Explorer clean shell exit
+    const DWORD self_pid = ::GetCurrentProcessId();
+    DWORD self_session = 0;
+    (void)::ProcessIdToSessionId(self_pid, &self_session);
+
+    auto is_foreign_session_window = [&](HWND hwnd, DWORD* out_pid = nullptr) noexcept -> bool {
+        if (hwnd == nullptr || !::IsWindow(hwnd)) {
+            return false;
+        }
+        DWORD pid = 0;
+        ::GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == 0 || pid == self_pid) {
+            return false;
+        }
+        DWORD wnd_session = 0;
+        if (::ProcessIdToSessionId(pid, &wnd_session) != FALSE && wnd_session != self_session) {
+            return false;
+        }
+        if (out_pid != nullptr) {
+            *out_pid = pid;
+        }
+        return true;
+    };
+
+    auto is_explorer_process = [&](DWORD pid) noexcept -> bool {
+        if (pid == 0 || pid == self_pid) {
+            return false;
+        }
+        HANDLE hp = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hp == nullptr) {
+            return false;
+        }
+        wchar_t img[MAX_PATH * 2]{};
+        DWORD len = static_cast<DWORD>(std::size(img));
+        bool match = false;
+        if (::QueryFullProcessImageNameW(hp, 0, img, &len) != FALSE && len > 0) {
+            const std::wstring base =
+                std::filesystem::path(std::wstring_view(img, len)).filename().wstring();
+            match = (::_wcsicmp(base.c_str(), L"explorer.exe") == 0);
+        }
+        ::CloseHandle(hp);
+        return match;
+    };
+
+    auto collect_foreign_shell_state = [&](std::vector<HWND>& out_trays,
+                                           std::vector<HWND>& out_progmans,
+                                           std::vector<DWORD>& out_pids) noexcept {
+        out_trays.clear();
+        out_progmans.clear();
+        out_pids.clear();
+
+        auto add_unique_pid = [&](DWORD pid) {
+            if (pid != 0 && pid != self_pid &&
+                std::find(out_pids.begin(), out_pids.end(), pid) == out_pids.end()) {
+                out_pids.push_back(pid);
+            }
+        };
+
+        for (HWND h = ::FindWindowExW(nullptr, nullptr, kSystemTrayWindowClass, nullptr);
+             h != nullptr;
+             h = ::FindWindowExW(nullptr, h, kSystemTrayWindowClass, nullptr)) {
+            DWORD pid = 0;
+            if (is_foreign_session_window(h, &pid)) {
+                out_trays.push_back(h);
+                if (is_explorer_process(pid)) {
+                    add_unique_pid(pid);
+                }
+            }
+        }
+
+        for (HWND h = ::FindWindowExW(nullptr, nullptr, L"Progman", nullptr);
+             h != nullptr;
+             h = ::FindWindowExW(nullptr, h, L"Progman", nullptr)) {
+            DWORD pid = 0;
+            if (is_foreign_session_window(h, &pid)) {
+                out_progmans.push_back(h);
+                if (is_explorer_process(pid)) {
+                    add_unique_pid(pid);
+                }
+            }
+        }
+
+        const HWND shell_wnd = ::GetShellWindow();
+        DWORD shell_pid = 0;
+        if (is_foreign_session_window(shell_wnd, &shell_pid) && is_explorer_process(shell_pid)) {
+            add_unique_pid(shell_pid);
+        }
+    };
+
+    std::vector<HWND> foreign_trays;
+    std::vector<HWND> foreign_progmans;
+    std::vector<DWORD> explorer_pids;
+    collect_foreign_shell_state(foreign_trays, foreign_progmans, explorer_pids);
+
+    const HWND initial_shell = ::GetShellWindow();
+    if (foreign_trays.empty() && foreign_progmans.empty() &&
+        !is_foreign_session_window(initial_shell)) {
+        return true;
+    }
+
+    // 1. Polite clean shell exit via WM_USER + 436 (0x05B4) to Explorer's Shell_TrayWnd
+    for (HWND tray : foreign_trays) {
+        (void)::PostMessageW(tray, kWmExitExplorer, 0, 0);
+    }
+
+    // If Explorer holds Progman without a Shell_TrayWnd (split-ownership recovery), nudge Progman too
+    if (foreign_trays.empty()) {
+        for (HWND pm : foreign_progmans) {
+            (void)::PostMessageW(pm, WM_CLOSE, 0, 0);
+        }
+    }
+
+    const uint64_t start_tick = ::GetTickCount64();
+    const uint64_t polite_deadline = start_tick + timeout_ms;
+    bool sent_close_fallback = false;
+
+    while (::GetTickCount64() < polite_deadline) {
+        collect_foreign_shell_state(foreign_trays, foreign_progmans, explorer_pids);
+        if (foreign_trays.empty() && foreign_progmans.empty() &&
+            !is_foreign_session_window(::GetShellWindow())) {
+            return true;
+        }
+
+        if (!sent_close_fallback && (::GetTickCount64() - start_tick) >= (timeout_ms / 2)) {
+            for (HWND tray : foreign_trays) {
+                (void)::PostMessageW(tray, WM_CLOSE, 0, 0);
+            }
+            for (HWND pm : foreign_progmans) {
+                (void)::PostMessageW(pm, WM_CLOSE, 0, 0);
+            }
+            sent_close_fallback = true;
+        }
+        ::Sleep(40);
+    }
+
+    // 2. Fallback: terminate remaining Explorer PIDs owning Progman / Shell_TrayWnd / GetShellWindow
+    //    with exit code 0 so Winlogon treats termination as an intentional clean exit.
+    collect_foreign_shell_state(foreign_trays, foreign_progmans, explorer_pids);
+    for (DWORD pid : explorer_pids) {
+        HANDLE hp = ::OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+        if (hp != nullptr) {
+            if (::TerminateProcess(hp, 0) != FALSE) {
+                ::WaitForSingleObject(hp, 800);
+            }
+            ::CloseHandle(hp);
+        }
+    }
+
+    const uint64_t teardown_deadline = ::GetTickCount64() + 1000ULL;
+    while (::GetTickCount64() < teardown_deadline) {
+        collect_foreign_shell_state(foreign_trays, foreign_progmans, explorer_pids);
+        if (foreign_trays.empty() && foreign_progmans.empty() &&
+            !is_foreign_session_window(::GetShellWindow())) {
+            return true;
+        }
+        ::Sleep(30);
+    }
+
+    return !is_foreign_session_window(::GetShellWindow());
+}
+
+bool ShellHooks::RegisterAsDesktopShellWindow(HWND desktop_hwnd) noexcept {
+    auto fn = GetSetShellWindowFn();
+    if (!fn) {
+        return false;
+    }
+
+    if (desktop_hwnd == nullptr) {
+        return fn(nullptr) != FALSE;
+    }
+
+    // win32kfull!xxxSetShellWindow unconditionally returns FALSE if GetShellWindow() is non-null.
+    // If a foreign shell (e.g. Explorer's Progman) currently holds GetShellWindow(), dismiss it first.
+    const HWND current_shell = ::GetShellWindow();
+    if (current_shell == desktop_hwnd) {
+        return true;
+    }
+    if (current_shell != nullptr) {
+        DWORD owner_pid = 0;
+        ::GetWindowThreadProcessId(current_shell, &owner_pid);
+        if (owner_pid != 0 && owner_pid != ::GetCurrentProcessId()) {
+            (void)DismissForeignExplorerShell(2000);
+        } else if (owner_pid == ::GetCurrentProcessId()) {
+            (void)fn(nullptr);
+        }
+    }
+
+    for (int attempt = 0; attempt < 12; ++attempt) {
+        if (fn(desktop_hwnd) != FALSE) {
+            return true;
+        }
+        if (::GetShellWindow() == desktop_hwnd) {
+            return true;
+        }
+        ::Sleep(35);
+    }
+    return false;
+}
+
+bool ShellHooks::RegisterAsTaskmanWindow(HWND taskbar_hwnd) noexcept {
+    auto fn = GetSetTaskmanWindowFn();
+    if (!fn) {
+        return false;
+    }
+    return fn(taskbar_hwnd) != FALSE;
+}
+
+void ShellHooks::SignalShellDesktopSwitchEvent() noexcept {
+    // Signals Winlogon's session-scoped "ShellDesktopSwitchEvent" (when HandlesShellDesktopSwitchEvent=1
+    // is registered under HKLM\...\Winlogon\ShellPrograms) so LogonUI transitions directly onto
+    // LiteShell's already-painted desktop & taskbar instead of exposing uDWM's #141414 placeholder.
+    HANDLE switch_event = ::OpenEventW(EVENT_MODIFY_STATE, FALSE, L"ShellDesktopSwitchEvent");
+    if (switch_event != nullptr) {
+        ::SetEvent(switch_event);
+        ::CloseHandle(switch_event);
+    }
+}
+
+bool ShellHooks::BroadcastTaskbarCreated() noexcept {
+    const UINT msg = ::RegisterWindowMessageW(L"TaskbarCreated");
+    if (msg == 0) {
+        return false;
+    }
+    return ::PostMessageW(HWND_BROADCAST, msg, 0, 0) != FALSE;
+}
+
+bool ShellHooks::NotifyTaskbarButtonCreated(HWND target_hwnd) noexcept {
+    if (target_hwnd == nullptr || !::IsWindow(target_hwnd)) {
+        return false;
+    }
+    static const UINT msg = ::RegisterWindowMessageW(L"TaskbarButtonCreated");
+    if (msg == 0) {
+        return false;
+    }
+    return ::PostMessageW(target_hwnd, msg, 0, 0) != FALSE;
+}
+
+bool ShellHooks::IsWindowCloaked(HWND hwnd) noexcept {
+    if (hwnd == nullptr || !::IsWindow(hwnd)) {
+        return false;
+    }
+    DWORD cloaked = 0;
+    const HRESULT hr = ::DwmGetWindowAttribute(
+        hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    return SUCCEEDED(hr) && (cloaked != 0);
+}
+
+bool ShellHooks::IsTaskListDeleted(HWND hwnd) noexcept {
+    if (hwnd == nullptr || !::IsWindow(hwnd)) {
+        return false;
+    }
+    return ::GetPropW(hwnd, L"ITaskList_Deleted") != nullptr;
+}
+
+bool ShellHooks::IsShellOwnedClass(std::wstring_view class_name) noexcept {
+    if (class_name == kDesktopWindowClass ||
+        class_name == kSystemTrayWindowClass ||
+        class_name == kSecondaryTaskbarWindowClass ||
+        class_name == kTrayNotifyWindowClass ||
+        class_name == L"Progman" ||
+        class_name == L"WorkerW" ||
+        class_name == L"Ghost" ||
+        class_name == L"Windows.UI.Core.CoreWindow" ||
+        class_name == L"XamlExplorerHostIslandWindow") {
+        return true;
+    }
+
+    // Treat LiteShell's own non-app shell chrome / flyout / tooltip / drag-ghost windows as shell-owned,
+    // while keeping FileExplorerWindow / FileManager top-level app windows eligible.
+    constexpr std::wstring_view kLiteShellPrefix = L"LiteShell_";
+    if (class_name.size() > kLiteShellPrefix.size() &&
+        class_name.substr(0, kLiteShellPrefix.size()) == kLiteShellPrefix) {
+        if (class_name.find(L"FileExplorer") == std::wstring_view::npos &&
+            class_name.find(L"FileManager") == std::wstring_view::npos &&
+            class_name.find(L"Test") == std::wstring_view::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ShellHooks::IsEligibleTaskbarWindow(HWND hwnd) noexcept {
+    if (hwnd == nullptr || !::IsWindow(hwnd)) {
+        return false;
+    }
+    if (!::IsWindowVisible(hwnd)) {
+        const HWND ghost = TryGetGhostWindowForHungWindow(hwnd);
+        if (ghost == nullptr || !::IsWindowVisible(ghost)) {
+            return false;
+        }
+    }
+
+    // Must be a top-level root window
+    if (::GetAncestor(hwnd, GA_ROOT) != hwnd) {
+        return false;
+    }
+
+    const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
+    const LONG_PTR ex_style = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+
+    if ((style & WS_CHILD) != 0) {
+        return false;
+    }
+
+    const bool has_app_window = (ex_style & WS_EX_APPWINDOW) != 0;
+    const bool is_tool_window = (ex_style & WS_EX_TOOLWINDOW) != 0;
+    const bool is_no_activate = (ex_style & WS_EX_NOACTIVATE) != 0;
+
+    if (!has_app_window) {
+        if (is_tool_window || is_no_activate) {
+            return false;
+        }
+        if (::GetWindow(hwnd, GW_OWNER) != nullptr) {
+            return false;
+        }
+    }
+
+    if (IsTaskListDeleted(hwnd) || IsWindowCloaked(hwnd)) {
+        return false;
+    }
+
+    wchar_t class_buf[256]{};
+    const int class_len = ::GetClassNameW(
+        hwnd, class_buf, static_cast<int>(std::size(class_buf)));
+    if (class_len > 0) {
+        std::wstring_view class_name(class_buf, static_cast<size_t>(class_len));
+        if (IsShellOwnedClass(class_name)) {
+            return false;
+        }
+
+        // Filter UWP ApplicationFrameWindow shells that have no active uncloaked CoreWindow.
+        // Note: when a UWP app is minimized (IsIconic == TRUE) while uncloaked at the frame
+        // level, DWM may hide/cloak the inner CoreWindow; retain it if it has a title/frame bar.
+        if (class_name == L"ApplicationFrameWindow") {
+            if (::IsIconic(hwnd)) {
+                const bool has_frame_child =
+                    ::FindWindowExW(hwnd, nullptr, L"Windows.UI.Core.CoreWindow", nullptr) != nullptr ||
+                    ::FindWindowExW(hwnd, nullptr, L"ApplicationFrameTitleBarWindow", nullptr) != nullptr;
+                if (!has_frame_child && ::GetWindowTextLengthW(hwnd) <= 0) {
+                    return false;
+                }
+            } else {
+                ChildWindowCheckContext ctx{};
+                ::EnumChildWindows(
+                    hwnd, &CheckUwpFrameChildProc, reinterpret_cast<LPARAM>(&ctx));
+                if (!ctx.has_active_uwp_child) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Ignore zero-sized invisible stub windows unless minimized
+    if (!::IsIconic(hwnd)) {
+        RECT rc{};
+        if (::GetWindowRect(hwnd, &rc)) {
+            if ((rc.right - rc.left) <= 0 || (rc.bottom - rc.top) <= 0) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+std::vector<HWND> ShellHooks::EnumerateTaskbarWindows() {
+    std::vector<HWND> result;
+    result.reserve(32);
+
+    ::EnumWindows(
+        [](HWND hwnd, LPARAM lparam) noexcept -> BOOL {
+            auto* out = reinterpret_cast<std::vector<HWND>*>(lparam);
+            if (out && ShellHooks::IsEligibleTaskbarWindow(hwnd)) {
+                out->push_back(hwnd);
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&result));
+
+    return result;
+}
+
+namespace {
+
+[[nodiscard]] bool IsValidModalPopupTarget(HWND owner_hwnd, HWND candidate) noexcept {
+    if (candidate == nullptr || candidate == owner_hwnd || !::IsWindow(candidate)) {
+        return false;
+    }
+    if (!::IsWindowVisible(candidate) ||
+        ShellHooks::IsWindowCloaked(candidate) ||
+        ShellHooks::IsTaskListDeleted(candidate)) {
+        return false;
+    }
+
+    const LONG_PTR style = ::GetWindowLongPtrW(candidate, GWL_STYLE);
+    const LONG_PTR ex_style = ::GetWindowLongPtrW(candidate, GWL_EXSTYLE);
+    if ((style & (WS_CHILD | WS_DISABLED)) != 0) {
+        return false;
+    }
+    if ((ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) {
+        return false;
+    }
+
+    wchar_t cls[128]{};
+    const int cls_len = ::GetClassNameW(candidate, cls, static_cast<int>(std::size(cls)));
+    if (cls_len > 0 &&
+        ShellHooks::IsShellOwnedClass(std::wstring_view(cls, static_cast<size_t>(cls_len)))) {
+        return false;
+    }
+
+    if (!::IsIconic(candidate)) {
+        RECT rc{};
+        if (!::GetWindowRect(candidate, &rc) ||
+            (rc.right - rc.left) <= 0 ||
+            (rc.bottom - rc.top) <= 0) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+} // namespace
+
+void ShellHooks::ActivateWindowWithModalFallback(HWND hwnd) noexcept {
+    ActivateWindowWithModalFallback(hwnd, false);
+}
+
+void ShellHooks::ActivateWindowWithModalFallback(
+    HWND hwnd,
+    bool skip_restore_animation) noexcept {
+    if (hwnd == nullptr || !::IsWindow(hwnd)) {
+        return;
+    }
+
+    if (const HWND ghost = TryGetGhostWindowForHungWindow(hwnd);
+        ghost != nullptr && ::IsWindowVisible(ghost)) {
+        if (::IsIconic(ghost)) {
+            ::ShowWindowAsync(ghost, SW_RESTORE);
+        }
+        DWORD ghost_pid = 0;
+        ::GetWindowThreadProcessId(ghost, &ghost_pid);
+        if (ghost_pid != 0) {
+            ::AllowSetForegroundWindow(ghost_pid);
+        }
+        if (!::SetForegroundWindow(ghost)) {
+            ::SwitchToThisWindow(ghost, TRUE);
+        }
+        return;
+    }
+
+    // Check if the target window owns a valid modal popup dialog
+    const HWND candidate = ::GetLastActivePopup(hwnd);
+    const HWND target = IsValidModalPopupTarget(hwnd, candidate) ? candidate : hwnd;
+
+    const bool hwnd_iconic = (::IsIconic(hwnd) != FALSE);
+    const bool target_iconic = (target != hwnd && ::IsIconic(target) != FALSE);
+    const bool suppress_transitions = skip_restore_animation && (hwnd_iconic || target_iconic);
+
+    DWORD target_pid = 0;
+    ::GetWindowThreadProcessId(target, &target_pid);
+    if (target_pid != 0) {
+        ::AllowSetForegroundWindow(target_pid);
+    }
+
+    if (suppress_transitions) {
+        g_suppress_min_rect_hwnd.store(hwnd, std::memory_order_release);
+        BOOL disable_transitions = TRUE;
+        const HRESULT dwm_hr = ::DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &disable_transitions,
+            sizeof(disable_transitions));
+        HRESULT target_dwm_hr = S_OK;
+        if (target != hwnd) {
+            target_dwm_hr = ::DwmSetWindowAttribute(
+                target,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &disable_transitions,
+                sizeof(disable_transitions));
+        }
+
+        if (SUCCEEDED(dwm_hr)) {
+            // When skipping restore animation (e.g. clicking a preview card after Live Peek),
+            // restore responsive windows synchronously while DWMWA_TRANSITIONS_FORCEDISABLED
+            // is active so DWM does not play the taskbar fly-out animation.
+            auto restore_sync_if_responsive = [](HWND w) noexcept {
+                DWORD_PTR probe_res = 0;
+                const bool is_responsive =
+                    !::IsHungAppWindow(w) &&
+                    (::SendMessageTimeoutW(
+                         w,
+                         WM_NULL,
+                         0,
+                         0,
+                         SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                         50,
+                         &probe_res) != 0);
+                if (is_responsive) {
+                    ::ShowWindow(w, SW_RESTORE);
+                }
+            };
+
+            if (hwnd_iconic) {
+                restore_sync_if_responsive(hwnd);
+            }
+            if (target_iconic) {
+                restore_sync_if_responsive(target);
+            }
+        }
+
+        const bool still_hwnd_iconic = (::IsIconic(hwnd) != FALSE);
+        const bool still_target_iconic = (::IsIconic(target) != FALSE);
+        if (still_hwnd_iconic && target != hwnd) {
+            ::PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+        }
+        if (still_target_iconic || still_hwnd_iconic) {
+            ::SwitchToThisWindow(target, TRUE);
+        } else if (!::SetForegroundWindow(target)) {
+            ::SwitchToThisWindow(target, TRUE);
+        }
+
+        BOOL disable_transitions_off = FALSE;
+        if (SUCCEEDED(dwm_hr)) {
+            (void)::DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &disable_transitions_off,
+                sizeof(disable_transitions_off));
+        }
+        if (target != hwnd && SUCCEEDED(target_dwm_hr)) {
+            (void)::DwmSetWindowAttribute(
+                target,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &disable_transitions_off,
+                sizeof(disable_transitions_off));
+        }
+        g_suppress_min_rect_hwnd.store(nullptr, std::memory_order_release);
+        return;
+    }
+
+    if (hwnd_iconic || target_iconic) {
+        // Use standard shell/Alt+Tab restoration (SwitchToThisWindow(..., TRUE) / SC_RESTORE)
+        // rather than ShowWindowAsync(SW_RESTORE) + SetForegroundWindow, because windows such
+        // as consent.exe's minimized UAC placeholder rely on WM_SYSCOMMAND(SC_RESTORE) and
+        // SwitchToThisWindow to wake up and transition to the Secure Desktop.
+        if (hwnd_iconic && target != hwnd) {
+            ::PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+        }
+        ::SwitchToThisWindow(target, TRUE);
+        return;
+    }
+
+    if (!::SetForegroundWindow(target)) {
+        ::SwitchToThisWindow(target, TRUE);
+    }
+}
+
+void ShellHooks::ActivateOrToggleWindow(HWND hwnd) noexcept {
+    ActivateOrToggleWindow(hwnd, false);
+}
+
+void ShellHooks::ActivateOrToggleWindow(
+    HWND hwnd,
+    bool skip_restore_animation) noexcept {
+    if (hwnd == nullptr || !::IsWindow(hwnd)) {
+        return;
+    }
+
+    const HWND foreground = ::GetForegroundWindow();
+    if (const HWND ghost = TryGetGhostWindowForHungWindow(hwnd);
+        ghost != nullptr && ::IsWindowVisible(ghost)) {
+        if (!::IsIconic(ghost) && foreground == ghost) {
+            ::PostMessageW(ghost, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+            return;
+        }
+        ActivateWindowWithModalFallback(hwnd, skip_restore_animation);
+        return;
+    }
+
+    const HWND candidate_popup = ::GetLastActivePopup(hwnd);
+    const HWND active_popup =
+        IsValidModalPopupTarget(hwnd, candidate_popup) ? candidate_popup : nullptr;
+    const bool is_already_foreground =
+        (foreground == hwnd) || (active_popup != nullptr && foreground == active_popup);
+
+    if (!::IsIconic(hwnd) && is_already_foreground) {
+        // Minimize when clicking an already active foreground window
+        ::PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+        return;
+    }
+
+    ActivateWindowWithModalFallback(hwnd, skip_restore_animation);
+}
+
+void CALLBACK ShellHooks::WinEventProc(
+    HWINEVENTHOOK /*hook*/,
+    DWORD event,
+    HWND hwnd,
+    LONG id_object,
+    LONG id_child,
+    DWORD /*id_event_thread*/,
+    DWORD /*time_ms*/) noexcept {
+    // Immediate fast bailout: reject cursor/caret/child/accessibility objects before any lock or call
+    if (id_object != OBJID_WINDOW || id_child != CHILDID_SELF || hwnd == nullptr) {
+        return;
+    }
+    if (event != EVENT_OBJECT_DESTROY) {
+        if ((::GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD) != 0 ||
+            ::GetAncestor(hwnd, GA_ROOT) != hwnd) {
+            return;
+        }
+        // Fast-reject own-process shell chrome / flyout / tool windows while allowing
+        // real in-process app windows (e.g., FileExplorerWindow with WS_EX_APPWINDOW)
+        // and EVENT_SYSTEM_FOREGROUND deactivation notifications through cleanly.
+        DWORD wnd_pid = 0;
+        ::GetWindowThreadProcessId(hwnd, &wnd_pid);
+        if (wnd_pid == ::GetCurrentProcessId() && event != EVENT_SYSTEM_FOREGROUND) {
+            const LONG_PTR ex_style = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if ((ex_style & WS_EX_APPWINDOW) == 0 &&
+                ((ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0)) {
+                return;
+            }
+            wchar_t cls[128]{};
+            const int cls_len = ::GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+            if (cls_len > 0 &&
+                IsShellOwnedClass(std::wstring_view(cls, static_cast<size_t>(cls_len)))) {
+                return;
+            }
+        }
+    } else if (::IsWindow(hwnd)) {
+        if ((::GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD) != 0 ||
+            ::GetAncestor(hwnd, GA_ROOT) != hwnd) {
+            return;
+        }
+    }
+
+    std::vector<ShellHooks*> snapshot;
+    {
+        std::scoped_lock lock(g_active_instances_mutex);
+        snapshot = g_active_instances;
+    }
+
+    for (ShellHooks* instance : snapshot) {
+        if (instance) {
+            instance->DispatchWinEvent(event, hwnd);
+        }
+    }
+}
+
+void ShellHooks::DispatchWinEvent(DWORD event, HWND hwnd) noexcept {
+    if (hwnd == nullptr) {
+        return;
+    }
+    if (event != EVENT_OBJECT_DESTROY) {
+        if ((::GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD) != 0 ||
+            ::GetAncestor(hwnd, GA_ROOT) != hwnd) {
+            return;
+        }
+    }
+
+    ShellWindowEvent ev{};
+    ev.hwnd = hwnd;
+
+    switch (event) {
+        case EVENT_SYSTEM_FOREGROUND:
+            ev.type = ShellWindowEventType::WindowActivated;
+            EmitEvent(ev);
+            break;
+
+        case EVENT_SYSTEM_MOVESIZESTART:
+            active_move_size_hwnd_ = hwnd;
+            ev.type = ShellWindowEventType::WindowMoveSizeStart;
+            EmitEvent(ev);
+            break;
+
+        case EVENT_SYSTEM_MOVESIZEEND:
+            if (active_move_size_hwnd_ == hwnd) {
+                active_move_size_hwnd_ = nullptr;
+            }
+            if (std::find(pending_location_hwnds_.begin(), pending_location_hwnds_.end(), hwnd) ==
+                pending_location_hwnds_.end()) {
+                pending_location_hwnds_.push_back(hwnd);
+            }
+            ev.type = ShellWindowEventType::WindowMoveSizeEnd;
+            EmitEvent(ev);
+            if (location_timer_armed_ && host_hwnd_ != nullptr && ::IsWindow(host_hwnd_)) {
+                ::KillTimer(host_hwnd_, kTimerIdCoalescedLocation);
+                location_timer_armed_ = false;
+            }
+            FlushCoalescedLocationEvents();
+            break;
+
+        case EVENT_SYSTEM_MINIMIZESTART:
+            ev.type = ShellWindowEventType::WindowMinimizeStart;
+            EmitEvent(ev);
+            break;
+
+        case EVENT_SYSTEM_MINIMIZEEND:
+            ev.type = ShellWindowEventType::WindowMinimizeEnd;
+            EmitEvent(ev);
+            break;
+
+        case EVENT_OBJECT_SHOW:
+            ClampMisplacedOpenWithDialog(hwnd);
+            ev.type = ShellWindowEventType::WindowShown;
+            EmitEvent(ev);
+            break;
+
+        case EVENT_OBJECT_HIDE:
+            ev.type = ShellWindowEventType::WindowHidden;
+            EmitEvent(ev);
+            break;
+
+        case EVENT_OBJECT_DESTROY:
+            if (active_move_size_hwnd_ == hwnd) {
+                active_move_size_hwnd_ = nullptr;
+            }
+            std::erase(pending_location_hwnds_, hwnd);
+            std::erase(pending_title_hwnds_, hwnd);
+            ev.type = ShellWindowEventType::WindowDestroyed;
+            EmitEvent(ev);
+            break;
+
+        case EVENT_OBJECT_CLOAKED:
+            ClampMisplacedOpenWithDialog(hwnd);
+            ev.type = ShellWindowEventType::WindowCloaked;
+            EmitEvent(ev);
+            break;
+
+        case EVENT_OBJECT_UNCLOAKED:
+            ClampMisplacedOpenWithDialog(hwnd);
+            ev.type = ShellWindowEventType::WindowUncloaked;
+            EmitEvent(ev);
+            break;
+
+        case EVENT_OBJECT_NAMECHANGE:
+            if (std::find(pending_title_hwnds_.begin(), pending_title_hwnds_.end(), hwnd) ==
+                pending_title_hwnds_.end()) {
+                pending_title_hwnds_.push_back(hwnd);
+            }
+            if (!title_timer_armed_ && host_hwnd_ != nullptr && ::IsWindow(host_hwnd_)) {
+                if (::SetTimer(host_hwnd_, kTimerIdCoalescedTitle, kCoalesceIntervalMs, nullptr) != 0) {
+                    title_timer_armed_ = true;
+                } else {
+                    FlushCoalescedTitleEvents();
+                }
+            }
+            break;
+
+        case EVENT_OBJECT_LOCATIONCHANGE:
+            if (std::find(pending_location_hwnds_.begin(), pending_location_hwnds_.end(), hwnd) ==
+                pending_location_hwnds_.end()) {
+                pending_location_hwnds_.push_back(hwnd);
+            }
+            // While user is actively dragging/resizing this window, defer until MOVESIZEEND!
+            if (active_move_size_hwnd_ == hwnd) {
+                break;
+            }
+            ClampMisplacedOpenWithDialog(hwnd);
+            if (!location_timer_armed_ && host_hwnd_ != nullptr && ::IsWindow(host_hwnd_)) {
+                if (::SetTimer(host_hwnd_, kTimerIdCoalescedLocation, kCoalesceIntervalMs, nullptr) != 0) {
+                    location_timer_armed_ = true;
+                } else {
+                    FlushCoalescedLocationEvents();
+                }
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+void ShellHooks::FlushCoalescedLocationEvents() noexcept {
+    if (pending_location_hwnds_.empty()) {
+        return;
+    }
+    std::vector<HWND> batch;
+    batch.swap(pending_location_hwnds_);
+    for (HWND hwnd : batch) {
+        if (hwnd != nullptr && ::IsWindow(hwnd)) {
+            ShellWindowEvent ev{};
+            ev.type = ShellWindowEventType::WindowLocationChanged;
+            ev.hwnd = hwnd;
+            EmitEvent(ev);
+        }
+    }
+}
+
+void ShellHooks::FlushCoalescedTitleEvents() noexcept {
+    if (pending_title_hwnds_.empty()) {
+        return;
+    }
+    std::vector<HWND> batch;
+    batch.swap(pending_title_hwnds_);
+    for (HWND hwnd : batch) {
+        if (hwnd != nullptr && ::IsWindow(hwnd)) {
+            ShellWindowEvent ev{};
+            ev.type = ShellWindowEventType::WindowTitleChanged;
+            ev.hwnd = hwnd;
+            EmitEvent(ev);
+        }
+    }
+}
+
+void ShellHooks::EmitEvent(const ShellWindowEvent& ev) noexcept {
+    if (callback_) {
+        try {
+            callback_(ev);
+        } catch (...) {
+        }
+    }
+}
+
+} // namespace liteshell::os

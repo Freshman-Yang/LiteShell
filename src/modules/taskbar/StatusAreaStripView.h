@@ -1,0 +1,365 @@
+#pragma once
+
+#include "os/pch.h"
+#include "os/protocol/TrayProtocolParser.h"
+#include "os/services/AudioEndpointService.h"
+#include "os/services/RadioNetworkService.h"
+#include "os/system/PowerAndSession.h"
+#include "core/bus/EventBus.h"
+#include "core/bus/IShellModule.h"
+#include "ui/Widget.h"
+#include "PinnedTrayStateStore.h"
+#include "TaskbarTooltipPopup.h"
+#include "WindowTracker.h"
+
+namespace liteshell::modules::taskbar {
+
+// ============================================================================
+// 3.2.5 StatusAreaStripView: Right-Side Resident System Status Strip
+// Layout: [Chevron ^] [Pinned Tray Icons] [IME 中/英]
+//         [Wi-Fi + Volume + Battery Pill] [Clock HH:mm / yyyy-MM-dd] [Show Desktop Slice]
+// ============================================================================
+
+class StatusAreaStripView : public ui::Widget {
+public:
+    enum class StatusContextTarget : uint8_t {
+        Network = 0,
+        Volume,
+        Battery,
+        Clock,
+    };
+
+    using ToggleTrayOverflowCallback = std::function<void(const RectI& chevron_screen_rect)>;
+    using PreferredWidthChangedCallback = std::function<void()>;
+    using HoverTooltipCallback = std::function<void(const TaskbarHoverTooltipTarget& target)>;
+    using PinnedTrayDragMoveCallback =
+        std::function<void(const os::TrayIconEntry& entry, PointI screen_pt)>;
+    using PinnedTrayDragEndCallback =
+        std::function<void(const os::TrayIconEntry& entry, PointI screen_pt, bool unpin_requested)>;
+    using StatusContextMenuCallback =
+        std::function<void(StatusContextTarget target, const RectI& anchor_screen_rect, PointI screen_pt)>;
+
+    inline static constexpr float kLeadingMarginDip = 6.0f;
+    inline static constexpr float kCompactLeadingMarginDip = 6.0f;
+    inline static constexpr float kTrailingMarginDip = 8.0f;
+    inline static constexpr float kCompactTrailingMarginDip = 8.0f;
+    // Full-height Show Desktop hit slice reuses kTrailingMarginDip without shifting existing items.
+    inline static constexpr float kShowDesktopSliceWidthDip = kTrailingMarginDip;
+    inline static constexpr float kChevronWidthDip = 24.0f;
+    inline static constexpr float kCompactChevronWidthDip = 0.0f;
+    inline static constexpr float kPinnedTrayCellWidthDip = 24.0f;
+    inline static constexpr float kPinnedTrayCellGapDip = 4.0f;
+    inline static constexpr float kPinnedTrayIconSizeDip = 16.0f;
+    inline static constexpr float kPinnedTrayDropSlotWidthDip = 24.0f;
+    inline static constexpr float kTouchKeyboardWidthDip = 24.0f;
+    inline static constexpr float kCompactTouchKeyboardWidthDip = 20.0f;
+    inline static constexpr float kImeWidthDip = 24.0f;
+    inline static constexpr float kCompactImeWidthDip = 20.0f;
+    inline static constexpr float kImeLangCodeWidthDip = 32.0f;
+    inline static constexpr float kCompactImeLangCodeWidthDip = 28.0f;
+    inline static constexpr float kImeIndicatorWidthCompactDip = kCompactImeWidthDip;
+    inline static constexpr float kSystemPillPadXDip = 3.0f;
+    inline static constexpr float kCompactSystemPillPadXDip = 4.0f;
+    inline static constexpr float kSystemPillIconCellDip = 20.0f;
+    inline static constexpr float kCompactSystemPillIconCellDip = 18.0f;
+    inline static constexpr float kBatteryIconCellWidthDip = 21.0f;
+    inline static constexpr float kCompactBatteryIconCellWidthDip = 20.0f;
+    inline static constexpr float kSystemPillIconGapDip = 8.0f;
+    inline static constexpr float kCompactSystemPillIconGapDip = 8.5f;
+    inline static constexpr float kClockWidthPrimaryDip = 74.0f;
+    inline static constexpr float kClockWidthSecondaryDip = 74.0f;
+    inline static constexpr float kClockWidthCompactDip = 40.0f;
+    inline static constexpr float kBatteryIconFontSizeDip = 16.5f;
+    inline static constexpr float kCompactClockFontSizeDip = 13.6f;
+    inline static constexpr float kCompactClockOpticalOffsetYDip = -0.25f;
+    inline static constexpr float kSlotGapDip = 3.0f;
+    inline static constexpr float kCompactSlotGapDip = 3.0f;
+    inline static constexpr float kButtonCornerRadiusDip = 5.0f;
+    inline static constexpr float kButtonVerticalMarginDip = 4.0f;
+    inline static constexpr float kVolumeWheelPopupDurationMs = 1200.0f;
+    inline static constexpr float kTrayHoverPreviewDebounceMs = 160.0f;
+    inline static constexpr float kHoverMovementResetThresholdDip = 1.0f;
+
+    StatusAreaStripView();
+    ~StatusAreaStripView() override = default;
+
+    void Initialize(
+        const ShellHostContext& ctx,
+        WindowTracker* window_tracker,
+        HWND host_hwnd,
+        HMONITOR monitor,
+        bool is_primary_monitor);
+
+    void SetPinnedTrayStateStore(PinnedTrayStateStore* store) noexcept {
+        pinned_tray_store_ = store;
+    }
+
+    void UpdatePinnedTrayEntries(std::vector<os::TrayIconEntry> entries);
+    [[nodiscard]] const std::vector<os::TrayIconEntry>& GetPinnedTrayEntries() const noexcept {
+        return pinned_tray_entries_;
+    }
+
+    // Queries screen RECT for an inline pinned tray icon (used by Shell_NotifyIconGetRect).
+    [[nodiscard]] std::optional<RectI> QueryPinnedTrayIconScreenRect(
+        const os::TrayIconEntry& entry) const noexcept;
+
+    // External drag-to-pin from TrayOverflowFlyout onto StatusAreaStripView
+    [[nodiscard]] bool OnExternalTrayDragOver(
+        const os::TrayIconEntry& entry,
+        PointI screen_pt);
+    [[nodiscard]] std::optional<size_t> OnExternalTrayDragDrop(
+        const os::TrayIconEntry& entry,
+        PointI screen_pt);
+    void OnExternalTrayDragLeave() noexcept;
+    [[nodiscard]] bool IsDraggingPinnedTray() const noexcept { return is_dragging_pinned_tray_; }
+
+    void SetMonitor(HMONITOR monitor, bool is_primary_monitor) noexcept {
+        monitor_ = monitor;
+        is_primary_monitor_ = is_primary_monitor;
+        RecalculateSlotRects();
+    }
+
+    void SetCompactMode(bool compact) noexcept {
+        if (is_half_hidden_mode_ != compact) {
+            is_half_hidden_mode_ = compact;
+            RecalculateSlotRects();
+        }
+    }
+
+    [[nodiscard]] float GetPreferredWidthDip() const noexcept;
+
+    void SetPreferredWidthChangedCallback(PreferredWidthChangedCallback cb) {
+        preferred_width_changed_cb_ = std::move(cb);
+    }
+
+    void SetChevronExpanded(bool expanded);
+    [[nodiscard]] bool IsChevronExpanded() const noexcept { return chevron_expanded_; }
+    [[nodiscard]] uint64_t GetLastTrayClickTickMs() const noexcept { return last_tray_click_tick_ms_; }
+
+    void SetToggleTrayOverflowCallback(ToggleTrayOverflowCallback cb) {
+        toggle_overflow_cb_ = std::move(cb);
+    }
+
+    void SetHoverTooltipCallback(HoverTooltipCallback cb) {
+        hover_tooltip_cb_ = std::move(cb);
+    }
+
+    void SetPinnedTrayDragCallbacks(
+        PinnedTrayDragMoveCallback move_cb,
+        PinnedTrayDragEndCallback end_cb) {
+        pinned_tray_drag_move_cb_ = std::move(move_cb);
+        pinned_tray_drag_end_cb_ = std::move(end_cb);
+    }
+
+    void SetStatusContextMenuCallback(StatusContextMenuCallback cb) {
+        status_context_menu_cb_ = std::move(cb);
+    }
+
+    [[nodiscard]] RectI GetChevronScreenRect() const noexcept;
+    [[nodiscard]] RectI GetSystemPillScreenRect() const noexcept;
+    [[nodiscard]] RectI GetClockScreenRect() const noexcept;
+
+    void RefreshStatusSnapshots();
+    bool RefreshImeState(bool notify_width_change = true) noexcept;
+    void SetShowTouchKeyboardButton(bool show) noexcept;
+    void RefreshBatteryState() noexcept;
+    void RefreshClockText() noexcept;
+
+    // Testable snapshot overrides & rich hover summary formatters
+    void SetSnapshotsForTesting(
+        const os::RadioNetworkSnapshot& net,
+        const os::AudioEndpointSnapshot& audio,
+        bool has_battery,
+        uint8_t battery_percent,
+        bool battery_charging,
+        bool ime_is_chinese);
+
+    [[nodiscard]] static std::wstring FormatNetworkTooltip(
+        const os::RadioNetworkSnapshot& net,
+        Language lang = I18n::GetLanguage());
+    [[nodiscard]] static std::wstring FormatVolumeTooltip(
+        const os::AudioEndpointSnapshot& audio,
+        Language lang = I18n::GetLanguage());
+    [[nodiscard]] static std::wstring FormatBatteryTooltip(
+        const os::BatteryStatusSnapshot& bat,
+        Language lang = I18n::GetLanguage());
+    [[nodiscard]] static std::wstring FormatBatteryTooltip(
+        bool has_battery,
+        uint8_t battery_percent,
+        bool battery_charging,
+        Language lang = I18n::GetLanguage());
+    [[nodiscard]] static std::wstring FormatClockTooltip(
+        const SYSTEMTIME& st,
+        Language lang = I18n::GetLanguage());
+    [[nodiscard]] static std::wstring FormatImeTooltip(
+        bool ime_is_chinese,
+        Language lang = I18n::GetLanguage());
+
+    [[nodiscard]] TaskbarHoverTooltipTarget QueryHoverTooltipTargetAt(PointF local_pos_dip) const;
+
+    [[nodiscard]] bool NeedsFrameTick() const noexcept {
+        return volume_wheel_overlay_timer_ms_ > 0.0f ||
+               (hovered_zone_ == HitZone::PinnedTrayIcon &&
+                hovered_tray_index_.has_value() &&
+                !tray_hover_dispatched_);
+    }
+
+    bool TickTimers(float delta_ms);
+    void ClearIconCache() noexcept { tray_icon_cache_.clear(); }
+    void PruneStaleIconCache() noexcept;
+
+    [[nodiscard]] static uint32_t ComputeMsUntilNextMinuteBoundary() noexcept;
+    static void SuppressSystemFloatingLanguageBar() noexcept;
+    static void DrawVolumeIconWithWaves(
+        const ui::PaintContext& ctx,
+        const RectF& bounds_dip,
+        int32_t volume_percent,
+        bool is_muted,
+        bool has_endpoint = true);
+
+    // Widget overrides
+    void Arrange(const RectF& final_rect_dip) override;
+    void OnPaint(const ui::PaintContext& ctx) override;
+    void OnMouseMove(ui::MouseEvent& event) override;
+    void OnMouseLeave(ui::MouseEvent& event) override;
+    void OnMouseDown(ui::MouseEvent& event) override;
+    void OnMouseUp(ui::MouseEvent& event) override;
+    void OnMouseDoubleClick(ui::MouseEvent& event) override;
+    void OnMouseWheel(ui::MouseEvent& event) override;
+    [[nodiscard]] std::wstring GetTooltipTextAt(PointF local_pos_dip) const override;
+
+private:
+    enum class HitZone : uint8_t {
+        None = 0,
+        Chevron,
+        PinnedTrayIcon,
+        TouchKeyboard,
+        ImeIndicator,
+        SystemPill,
+        ClockBox,
+        ShowDesktopSlice,
+    };
+
+    enum class PillSubZone : uint8_t {
+        None = 0,
+        Network,
+        Volume,
+        Battery,
+    };
+
+    enum class ImeSlotMode : uint8_t {
+        Hidden = 0,
+        ChineseIme,
+        EnglishKeyboard,
+    };
+
+    [[nodiscard]] float GetImeSlotWidthDip(bool is_compact) const noexcept;
+    void RecalculateSlotRects() noexcept;
+    [[nodiscard]] HitZone HitTestZone(
+        PointF local_pos_dip,
+        std::optional<size_t>* out_tray_index = nullptr,
+        PillSubZone* out_pill_sub = nullptr) const noexcept;
+    [[nodiscard]] RectI LocalDipToScreenPx(const RectF& local_rc_dip) const noexcept;
+    [[nodiscard]] size_t ComputeTrayPinInsertIndex(float local_x_dip) const noexcept;
+    ID2D1Bitmap1* ResolvePinnedTrayBitmap(const os::TrayIconEntry& entry);
+
+    void ToggleForegroundImeMode() noexcept;
+    void InvokeTouchKeyboardToggle() noexcept;
+    void InvokeQuickSettingsFlyout();
+    void InvokeCalendarFlyout();
+    void AdjustVolumeByWheel(float wheel_delta);
+
+    [[nodiscard]] core::FluentIconGlyph ResolveNetworkGlyph() const noexcept;
+    [[nodiscard]] core::FluentIconGlyph ResolveVolumeGlyph() const noexcept;
+    [[nodiscard]] core::FluentIconGlyph ResolveBatteryGlyph() const noexcept;
+    [[nodiscard]] core::ThemeBrushRole ResolveBatteryColorRole() const noexcept;
+    void EnsureClockTextLayouts(core::BrushAndFontCache* brushes, bool is_compact);
+
+    ShellHostContext ctx_{};
+    WindowTracker* window_tracker_ = nullptr;
+    PinnedTrayStateStore* pinned_tray_store_ = nullptr;
+    HWND host_hwnd_ = nullptr;
+    HMONITOR monitor_ = nullptr;
+    bool is_primary_monitor_ = true;
+    bool is_half_hidden_mode_ = false;
+
+    // Sub-slot rectangles in local DIP coordinates
+    RectF chevron_rect_dip_{};
+    RectF chevron_anchor_rect_dip_{};
+    RectF pinned_tray_strip_rect_dip_{};
+    std::vector<RectF> pinned_tray_rects_dip_;
+    RectF touch_kbd_rect_dip_{};
+    RectF ime_rect_dip_{};
+    RectF system_pill_rect_dip_{};
+    RectF net_icon_rect_dip_{};
+    RectF vol_icon_rect_dip_{};
+    RectF bat_icon_rect_dip_{};
+    RectF clock_rect_dip_{};
+    RectF show_desktop_rect_dip_{};
+
+    std::vector<os::TrayIconEntry> pinned_tray_entries_;
+    std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID2D1Bitmap1>> tray_icon_cache_;
+
+    HitZone hovered_zone_ = HitZone::None;
+    PillSubZone hovered_pill_sub_ = PillSubZone::None;
+    std::optional<size_t> hovered_tray_index_;
+    float tray_hover_elapsed_ms_ = 0.0f;
+    bool tray_hover_dispatched_ = false;
+    PointF last_hover_move_pos_dip_{-10000.0f, -10000.0f};
+    HitZone pressed_zone_ = HitZone::None;
+    std::optional<size_t> pressed_tray_index_;
+    PointF press_down_pos_dip_{};
+    bool chevron_expanded_ = false;
+
+    // Pinned tray drag / external pin drop state
+    bool is_dragging_pinned_tray_ = false;
+    size_t drag_source_tray_index_ = 0;
+    size_t drag_current_tray_index_ = 0;
+    bool drag_outside_to_unpin_ = false;
+    bool external_tray_drag_active_ = false;
+    size_t external_drop_insert_index_ = 0;
+
+    // Win11-aligned Chinese / English input indicator state
+    ImeSlotMode ime_slot_mode_ = ImeSlotMode::Hidden;
+    bool ime_is_chinese_ = false;
+    bool show_touch_keyboard_button_ = false;
+
+    // Hardware status snapshots
+    os::RadioNetworkSnapshot net_snapshot_{};
+    os::AudioEndpointSnapshot audio_snapshot_{};
+    os::BatteryStatusSnapshot battery_snapshot_{};
+
+    // Inline volume wheel feedback state
+    float volume_wheel_overlay_timer_ms_ = 0.0f;
+    int32_t last_wheel_volume_percent_ = 0;
+    uint64_t last_tray_click_tick_ms_ = 0;
+
+    // Cached clock strings & once-per-minute DirectWrite text layouts
+    uint16_t cached_year_ = 0xFFFF;
+    uint16_t cached_month_ = 0xFFFF;
+    uint16_t cached_day_ = 0xFFFF;
+    uint16_t cached_hour_ = 0xFFFF;
+    uint16_t cached_minute_ = 0xFFFF;
+    Language cached_clock_lang_ = Language::ZhCN;
+    std::wstring time_text_;
+    std::wstring date_text_;
+    std::wstring full_clock_tooltip_;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> cached_time_layout_;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> cached_date_layout_;
+    std::wstring layout_time_key_;
+    std::wstring layout_date_key_;
+    IDWriteTextFormat* layout_time_fmt_ = nullptr;
+    IDWriteTextFormat* layout_date_fmt_ = nullptr;
+    float layout_clock_w_ = 0.0f;
+    float layout_clock_h_ = 0.0f;
+    bool layout_is_compact_ = false;
+
+    ToggleTrayOverflowCallback toggle_overflow_cb_;
+    PreferredWidthChangedCallback preferred_width_changed_cb_;
+    HoverTooltipCallback hover_tooltip_cb_;
+    PinnedTrayDragMoveCallback pinned_tray_drag_move_cb_;
+    PinnedTrayDragEndCallback pinned_tray_drag_end_cb_;
+    StatusContextMenuCallback status_context_menu_cb_;
+};
+
+} // namespace liteshell::modules::taskbar

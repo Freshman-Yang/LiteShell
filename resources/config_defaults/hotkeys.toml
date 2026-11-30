@@ -1,0 +1,47 @@
+[options]
+suppress_lone_win_in_fullscreen_game = true     # 全屏独占游戏时屏蔽单键 Win 误触弹出开始菜单
+passthrough_in_fullscreen_remote_vm = true      # 全屏远程桌面 (mstsc/msrdc) 或虚拟机窗口时原样放行 Win 组合键
+enable_taskbar_num_hotkeys = true               # 是否启用 Win + 1~9/0 (+Shift/Ctrl/Alt) 任务栏前 10 个槽位快捷键
+fullscreen_whitelist = [                        # 全屏透传自定义进程名白名单（与内置默认列表合并生效）
+  "mstsc.exe",
+  "msrdc.exe",
+  "vmconnect.exe",
+  "vmware-vmx.exe",
+  "VirtualBoxVM.exe"
+]
+
+[bindings]
+# 核心面板与内聚插件呼出 (设为空字符串 "" 即禁用该快捷键)
+toggle_start_menu = "Win"                       # 专用输入线程 Tap-Only Release 纯抬起触发
+toggle_launcher = "Win+S"                       # 唤醒快捷搜索/启动器插件
+toggle_clipboard = "Win+V"                      # 唤醒剪贴板历史插件
+open_file_manager = "Win+E"                     # 打开自定义文件管理器
+toggle_quick_settings = "Win+A"                 # 切换快捷控制面板
+toggle_calendar = "Win+N"                       # 切换日历与时钟面板
+open_winx_menu = "Win+X"                        # 弹出开始按钮超级快捷菜单
+
+# 系统工具与截屏插件
+open_run_dialog = "Win+R"                       # 切换内建运行对话框
+open_system_settings = "Win+I"                  # 打开控制面板 (control.exe)
+screen_snip = "Win+Shift+S"                     # 唤起内建区域截图
+screen_snip_alt = "PrintScreen"                 # PrtSc 键同样唤起内建区域截图
+# 说明：未被上方自定义占用的内置快捷组合还会自动生效：
+#   Win+Q (启动器别名)、Win+P (投影)、Win+K (投放)、Win+Shift+R (屏幕录制)、Win+Shift+T (OCR 文本提取)
+
+# 桌面与任务栏窗口调度
+show_desktop = "Win+D"                          # 切换显示桌面快照栈
+minimize_all = "Win+M"                          # 最小化所有可见普通窗口
+restore_all = "Win+Shift+M"                     # 还原已最小化窗口
+minimize_others = "Win+Home"                    # 最小化除当前焦点窗口外的所有窗口
+
+# 键盘窗口分屏 (含 DWM 隐形阴影零缝隙补偿) 与跨显示器迁移
+snap_left = "Win+Left"                          # 左半屏贴靠 / 跨屏接力流转
+snap_right = "Win+Right"                        # 右半屏贴靠 / 跨屏接力流转
+snap_up_or_maximize = "Win+Up"                  # 最大化 / 还原 / 上半象限 (1/4 屏) 切分
+snap_down_or_minimize = "Win+Down"              # 还原 / 最小化 / 下半象限 (1/4 屏) 切分
+move_monitor_left = "Win+Shift+Left"            # 将当前窗口自适应 DPI 迁移至左侧相邻显示器
+move_monitor_right = "Win+Shift+Right"          # 将当前窗口自适应 DPI 迁移至右侧相邻显示器
+
+# Watchdog 进程级独立紧急救援热键 (由 LiteShell.Watchdog.exe 直接通过内核 RegisterHotKey 监听)
+watchdog_restart_host = "Ctrl+Alt+Shift+R"      # 强制重启 LiteShell.Host.exe
+watchdog_fallback_explorer = "Ctrl+Alt+Shift+E" # 紧急熔断终止宿主并回退拉起系统原生 explorer.exe

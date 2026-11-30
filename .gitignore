@@ -1,0 +1,87 @@
+# =============================================================================
+# LiteShell .gitignore
+# =============================================================================
+
+# CMake & Ninja Build / Package Outputs
+/out/
+/build/
+/cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+CMakeUserPresets.json
+cmake_install.cmake
+CTestTestfile.cmake
+compile_commands.json
+install_manifest.txt
+.ninja_deps
+.ninja_log
+build.ninja
+rules.ninja
+
+# Compiled Binaries, Objects & Precompiled Headers
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+*.o
+*.pch
+*.ipch
+*.iobj
+*.ipdb
+*.pdb
+*.ilk
+*.idb
+*.res
+*.aps
+*.tlog
+
+# Archives & Packaged Artifacts
+*.zip
+*.7z
+*.tar.gz
+*.nupkg
+
+# Code Signing Certificates & Private Keys (NEVER commit)
+*.pfx
+*.p12
+*.cer
+*.crt
+*.der
+*.key
+*.pem
+
+# Crash Dumps, Traces & Runtime Logs
+*.dmp
+*.mdmp
+*.hdmp
+*.etl
+*.log
+
+# Visual Studio / VS Code / JetBrains / Clangd
+.vs/
+.vscode/
+.idea/
+.cache/
+.clangd/
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.opensdf
+*.sdf
+
+# OS & Temporary Files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+*~
+*.tmp
+*.bak
+*.swp

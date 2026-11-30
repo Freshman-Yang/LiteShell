@@ -1,0 +1,312 @@
+#pragma once
+
+#include "os/pch.h"
+#include "core/bus/EventBus.h"
+#include "core/config/ConfigCenter.h"
+#include "ui/VirtualizedViewport.h"
+#include "ui/controls/ButtonControl.h"
+#include "ui/controls/ScrollBarControl.h"
+#include "shell_view/DesktopNamespaceModel.h"
+#include "shell_view/FileOperationEngine.h"
+#include "shell_view/IconExtractionPipeline.h"
+#include "shell_view/InlineRenameController.h"
+#include "shell_view/NativeContextMenuHost.h"
+#include "shell_view/OleDragDropEngine.h"
+#include "shell_view/PinnedItemsManager.h"
+#include "modules/file_manager/DirectoryEnumerator.h"
+#include "modules/file_manager/FileManagerStateStore.h"
+#include "modules/file_manager/NavigationSidebarView.h"
+
+namespace liteshell::modules::file_manager {
+
+struct ViewportSelectionSummary {
+    size_t total_items = 0;
+    size_t selected_count = 0;
+    uint64_t selected_files_bytes = 0; // Strictly sums selected files only, 0 for folders
+    std::wstring single_selected_path;
+};
+
+// ============================================================================
+// 3.5.3 FileListViewport: 100K+ Virtualized Details (4-Column) & Icon Grid View,
+// Sampled Top-32 Column Auto-Fit, Conflict-Free Marquee/Drag Zones & File Ops
+// ============================================================================
+
+class FileListViewport : public ui::Widget {
+public:
+    using NavigateFolderCallback = std::function<void(
+        const std::wstring& folder_path,
+        SidebarOpenDisposition disposition)>;
+    using SelectionSummaryCallback = std::function<void(const ViewportSelectionSummary& summary)>;
+    using SortChangedCallback = std::function<void(
+        shell_view::ShellSortField sort_field,
+        bool ascending)>;
+    using ViewModeChangedCallback = std::function<void(FileExplorerViewMode new_mode)>;
+    using RefreshRequestedCallback = std::function<void()>;
+    using PreFileMutationCallback = std::function<void(std::span<const std::wstring> target_paths)>;
+    using OutboundDragCompletedCallback = std::function<void(DWORD performed_effect)>;
+    using CustomOleDragHandler = std::function<void(const std::vector<std::wstring>& drag_paths)>;
+
+    inline static constexpr float kDetailsHeaderHeightDip = 32.0f;
+    inline static constexpr float kDetailsRowHeightDip = 30.0f;
+    inline static constexpr float kColumnDividerHitRadiusDip = 4.0f; // ±4 DIP
+    inline static constexpr size_t kTopSampledAutoFitCandidates = 32; // Top-32 sampled auto-fit
+    inline static constexpr UINT_PTR kSlowRenameTimerId = 0x4C534652u; // 'LSFR'
+
+    FileListViewport();
+    ~FileListViewport() override;
+
+    void Initialize(
+        core::ConfigCenter* config_center,
+        core::EventBus* event_bus,
+        core::ThreadPool* thread_pool,
+        FileManagerStateStore* state_store,
+        shell_view::IconExtractionPipeline* icon_pipeline,
+        shell_view::FileOperationEngine* file_op_engine,
+        shell_view::NativeContextMenuHost* context_menu_host,
+        shell_view::PinnedItemsManager* pinned_mgr,
+        shell_view::DesktopNamespaceModel* desktop_model,
+        core::BrushAndFontCache* brush_cache = nullptr);
+
+    void Shutdown() noexcept;
+
+    // ------------------------------------------------------------------------
+    // Snapshot Binding, Anchor Restoration & /select Centered Highlighting
+    // ------------------------------------------------------------------------
+
+    void BindSnapshot(
+        std::shared_ptr<const DirectorySnapshot> snapshot,
+        bool preserve_or_restore_anchor = false,
+        float target_scroll_y_dip = 0.0f,
+        std::span<const std::wstring> select_paths = {},
+        std::wstring_view focused_path = {},
+        bool center_selected_item = false);
+
+    [[nodiscard]] std::shared_ptr<const DirectorySnapshot> GetSnapshot() const noexcept {
+        return snapshot_;
+    }
+
+    // Selects the specified paths and scrolls the viewport so the primary item is vertically centered.
+    void SelectAndScrollToPaths(
+        std::span<const std::wstring> target_paths,
+        bool center_vertically = true);
+
+    // Captures current scroll offset, selected paths, and focused path into out parameters.
+    void CaptureViewportAnchor(
+        float& out_scroll_y_dip,
+        std::vector<std::wstring>& out_selected_paths,
+        std::wstring& out_focused_path) const;
+
+    // ------------------------------------------------------------------------
+    // View Mode, Column Widths & Sampled Top-32 Column Auto-Fit
+    // ------------------------------------------------------------------------
+
+    void SetViewMode(FileExplorerViewMode mode, bool notify_callback = false);
+    [[nodiscard]] FileExplorerViewMode GetViewMode() const noexcept { return view_mode_; }
+
+    void SetColumnWidths(const FileManagerColumnsState& cols);
+    [[nodiscard]] const FileManagerColumnsState& GetColumnWidths() const noexcept { return columns_; }
+
+    // Measures only visible rows + Top-32 visual-weight candidates (<0.3ms on 100K items).
+    void AutoFitColumnWidthSampled(size_t column_index);
+
+    // ------------------------------------------------------------------------
+    // Selection, File Operations & Inline Rename
+    // ------------------------------------------------------------------------
+
+    void SelectAll();
+    void ClearSelection();
+    [[nodiscard]] std::vector<std::wstring> GetSelectedPaths() const;
+    [[nodiscard]] ViewportSelectionSummary ComputeSelectionSummary() const;
+    [[nodiscard]] bool IsMarqueeActive() const noexcept {
+        return viewport_ != nullptr && viewport_->GetMarqueeBox().IsActive();
+    }
+    [[nodiscard]] ui::VirtualizedViewport* GetInnerViewport() const noexcept {
+        return viewport_.get();
+    }
+    void NotifyHostPointerSessionEnded() noexcept;
+
+    bool BeginInlineRenameFocusedItem();
+    [[nodiscard]] bool IsInlineRenaming() const noexcept { return rename_controller_.IsRenaming(); }
+    void OnInlineRenameFinishedFromKeyboard();
+    void CancelSlowRenameTimer() noexcept;
+    void HandleSlowRenameTimer();
+
+    void CreateNewFolderInCurrentDirectory();
+    void CreateNewFileInCurrentDirectory(std::wstring default_file_name);
+    void LaunchNewShortcutWizardInCurrentDirectory();
+    void CopySelectedToClipboard(bool is_cut);
+    void PasteFromClipboardIntoCurrentDirectory();
+    void CopySelectedPathsAsQuotedText();
+    void DeleteSelectedItems(bool permanent);
+    void ShowPropertiesForSelectedOrFolder();
+
+    // ------------------------------------------------------------------------
+    // Inbound OLE Drag-and-Drop Hit-Testing & Edge Auto-Scroll
+    // ------------------------------------------------------------------------
+
+    [[nodiscard]] shell_view::DropTargetHitResult HitTestOleDropTarget(
+        PointF window_pos_dip,
+        std::span<const std::wstring> dragged_files);
+
+    void StopOleDragEdgeAutoScroll() noexcept;
+
+    // Callbacks
+    void SetOnNavigateFolder(NavigateFolderCallback cb) { on_navigate_folder_ = std::move(cb); }
+    void SetOnSelectionSummaryChanged(SelectionSummaryCallback cb) { on_selection_summary_ = std::move(cb); }
+    void SetOnSortChanged(SortChangedCallback cb) { on_sort_changed_ = std::move(cb); }
+    void SetOnViewModeChanged(ViewModeChangedCallback cb) { on_view_mode_changed_ = std::move(cb); }
+    void SetOnRefreshRequested(RefreshRequestedCallback cb) { on_refresh_requested_ = std::move(cb); }
+    void SetOnBeforeFileMutation(PreFileMutationCallback cb) { on_before_file_mutation_ = std::move(cb); }
+    void SetOnOutboundDragCompleted(OutboundDragCompletedCallback cb) {
+        on_outbound_drag_completed_ = std::move(cb);
+    }
+    void NotifyBeforeFileMutation(std::span<const std::wstring> target_paths) {
+        if (on_before_file_mutation_) {
+            on_before_file_mutation_(target_paths);
+        }
+    }
+    void SetCustomOleDragHandler(CustomOleDragHandler cb);
+
+    void OpenToolbarActionsMenu(const ui::PopupMenuPlacement& placement);
+
+    // Widget overrides
+    [[nodiscard]] ui::Widget* HitTest(PointF window_pos_dip) override;
+    [[nodiscard]] ui::CursorType GetCursorAt(PointF local_pos_dip) const noexcept override;
+    void Arrange(const RectF& final_rect_dip) override;
+    void OnPaint(const ui::PaintContext& ctx) override;
+    void OnPaintOverlay(const ui::PaintContext& ctx) override;
+    void OnMouseMove(ui::MouseEvent& event) override;
+    void OnMouseLeave(ui::MouseEvent& event) override;
+    void OnMouseDown(ui::MouseEvent& event) override;
+    void OnMouseUp(ui::MouseEvent& event) override;
+    void OnMouseDoubleClick(ui::MouseEvent& event) override;
+    void OnMouseWheel(ui::MouseEvent& event) override;
+    void OnKeyDown(ui::KeyEvent& event) override;
+    void OnFocusGained() override;
+    void OnFocusLost() override;
+
+    [[nodiscard]] float GetDetailsContentRightEdgeDip() const noexcept;
+    [[nodiscard]] bool IsPointInDetailsRightBlankZone(PointF local_pos_dip) const noexcept;
+    void HandleBlankAreaContextMenu(const ui::MouseEvent& event);
+
+private:
+    class FileListInnerViewport;
+    friend class FileListInnerViewport;
+
+    [[nodiscard]] bool IsPointOnEntryLabel(
+        size_t display_index,
+        PointF viewport_local_pos_dip) const;
+    [[nodiscard]] bool CanArmSlowRenameOnMouseDown(
+        const ui::MouseEvent& event,
+        uint64_t hit_hash,
+        uint64_t now_tick_ms) const noexcept;
+    void ApplyPostRenameSnapshotUpdate(
+        const std::wstring& old_path,
+        const std::wstring& new_full_path,
+        const std::wstring& fallback_new_raw_name);
+
+    [[nodiscard]] float GetTotalColumnsWidthDip() const noexcept;
+    [[nodiscard]] std::array<float, 4> GetColumnWidthsArray() const noexcept;
+    void SetColumnWidthByIndex(size_t col_index, float width_dip);
+    [[nodiscard]] std::optional<size_t> HitTestHeaderDividerIndex(PointF local_pos_dip) const noexcept;
+    [[nodiscard]] std::optional<size_t> HitTestHeaderColumnIndex(PointF local_pos_dip) const noexcept;
+
+    void SyncViewportModeAndMetrics();
+    void SyncHorizontalScrollBar();
+
+    void PaintDetailsHeaderBar(const ui::PaintContext& ctx);
+    void PaintListOrGridItem(
+        const ui::PaintContext& ctx,
+        size_t display_index,
+        const RectF& item_local_rect_dip,
+        ui::WidgetStateFlags item_state);
+
+    [[nodiscard]] bool ShouldStartOleDragOnItem(
+        size_t display_index,
+        PointF local_item_pos_dip) const;
+
+    void HandleItemClick(size_t display_index, const ui::MouseEvent& event);
+    void HandleItemDoubleClick(size_t display_index, const ui::MouseEvent& event);
+    void HandleItemContextMenu(
+        std::optional<size_t> display_index,
+        const ui::MouseEvent& event,
+        const ui::PopupMenuPlacement* custom_placement = nullptr);
+    [[nodiscard]] shell_view::ContextMenuCallbacks BuildViewportContextMenuCallbacks();
+    void HandleMarqueeSelection(const RectF& document_rect_dip, ui::MarqueeCombineMode mode);
+    void StartOutboundOleDrag(size_t anchor_display_index);
+
+    void ActivateEntryAtIndex(size_t display_index, SidebarOpenDisposition disposition);
+    void RequestRestrictedFolderAccessAsync();
+    [[nodiscard]] RectF ComputeInlineRenameEditBoundsLocal(size_t display_index) const noexcept;
+    void NotifySelectionChanged();
+    void RequestCoalescedIconRepaint();
+
+    std::shared_ptr<std::atomic<bool>> alive_token_;
+    core::ConfigCenter* config_center_ = nullptr;
+    core::EventBus* event_bus_ = nullptr;
+    core::ThreadPool* thread_pool_ = nullptr;
+    core::BrushAndFontCache* brush_cache_ = nullptr;
+    FileManagerStateStore* state_store_ = nullptr;
+    shell_view::IconExtractionPipeline* icon_pipeline_ = nullptr;
+    shell_view::FileOperationEngine* file_op_engine_ = nullptr;
+    shell_view::NativeContextMenuHost* context_menu_host_ = nullptr;
+    shell_view::PinnedItemsManager* pinned_mgr_ = nullptr;
+    shell_view::DesktopNamespaceModel* desktop_model_ = nullptr;
+
+    std::shared_ptr<ui::VirtualizedViewport> viewport_;
+    std::shared_ptr<ui::ScrollBarControl> h_scrollbar_;
+    std::shared_ptr<ui::ButtonControl> btn_request_admin_;
+    shell_view::InlineRenameController rename_controller_;
+
+    std::shared_ptr<const DirectorySnapshot> snapshot_;
+    FileExplorerViewMode view_mode_ = FileExplorerViewMode::Details;
+    FileManagerColumnsState columns_{};
+    float horizontal_scroll_dip_ = 0.0f;
+
+    // Selection state keyed by deterministic id_hash (survives incremental refresh & re-sorting!)
+    std::unordered_set<uint64_t> selected_id_hashes_;
+    std::unordered_set<uint64_t> marquee_base_selected_hashes_;
+    bool marquee_base_captured_ = false;
+    bool icon_repaint_queued_ = false;
+    struct CachedShortcutDropTarget {
+        shell_view::DropEntityKind kind = shell_view::DropEntityKind::None;
+        std::wstring resolved_target;
+    };
+
+    std::optional<size_t> focused_display_index_;
+    std::optional<size_t> selection_anchor_index_;
+    std::optional<size_t> drop_highlighted_index_;
+    std::unordered_map<uint64_t, CachedShortcutDropTarget> shortcut_drop_cache_;
+    std::wstring pending_auto_rename_created_path_;
+
+    // Desktop-consistent slow-click inline rename state (armed only on an already single-selected item)
+    std::optional<LONG> last_focus_gain_msg_time_;
+    std::optional<LONG> last_rename_end_msg_time_;
+    uint64_t last_selected_click_hash_ = 0;
+    uint64_t last_selected_click_down_tick_ms_ = 0;
+    uint64_t last_mouse_down_tick_ms_ = 0;
+    uint64_t pending_slow_rename_hash_ = 0;
+    uint64_t pending_slow_rename_down_tick_ms_ = 0;
+    uint64_t armed_slow_rename_hash_ = 0;
+    float armed_slow_rename_scroll_y_dip_ = 0.0f;
+    float armed_slow_rename_scroll_x_dip_ = 0.0f;
+    bool slow_rename_timer_running_ = false;
+
+    // Column header interaction state
+    std::optional<size_t> hovered_header_col_;
+    std::optional<size_t> hovered_divider_col_;
+    std::optional<size_t> dragging_divider_col_;
+    float divider_drag_start_x_dip_ = 0.0f;
+    float divider_drag_start_width_dip_ = 0.0f;
+    float ctrl_wheel_accum_ = 0.0f;
+
+    NavigateFolderCallback on_navigate_folder_;
+    SelectionSummaryCallback on_selection_summary_;
+    SortChangedCallback on_sort_changed_;
+    ViewModeChangedCallback on_view_mode_changed_;
+    RefreshRequestedCallback on_refresh_requested_;
+    PreFileMutationCallback on_before_file_mutation_;
+    OutboundDragCompletedCallback on_outbound_drag_completed_;
+};
+
+} // namespace liteshell::modules::file_manager

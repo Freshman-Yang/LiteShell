@@ -1,0 +1,394 @@
+#pragma once
+
+#include "os/pch.h"
+#include "core/async/ThreadPool.h"
+#include "core/bus/EventBus.h"
+#include "core/config/ConfigCenter.h"
+
+namespace liteshell::shell_view {
+
+// ============================================================================
+// 3.1.2 Shared Desktop Root Namespace Model & Virtual Nodes
+// Aggregates User\Desktop + Public\Desktop + System Virtual Nodes (This PC,
+// Recycle Bin, User's Files, Network) for both Desktop and File Manager.
+// ============================================================================
+
+enum class ShellItemKind : uint8_t {
+    File = 0,
+    Directory,
+    ShortcutLnk,
+    ShortcutUrl,
+    VirtualThisPc,
+    VirtualRecycleBin,
+    VirtualControlPanel,
+    VirtualUserFolder,
+    VirtualNetwork,
+};
+
+enum class ShellSortField : uint8_t {
+    Name = 0,
+    Size,
+    ItemType,
+    DateModified,
+    DateAdded,
+};
+
+[[nodiscard]] constexpr ShellSortField ParseShellSortField(std::string_view str) noexcept {
+    if (str == "size") {
+        return ShellSortField::Size;
+    }
+    if (str == "type") {
+        return ShellSortField::ItemType;
+    }
+    if (str == "date_modified") {
+        return ShellSortField::DateModified;
+    }
+    if (str == "date_added") {
+        return ShellSortField::DateAdded;
+    }
+    return ShellSortField::Name;
+}
+
+[[nodiscard]] constexpr std::string_view ToShellSortFieldString(ShellSortField field) noexcept {
+    switch (field) {
+        case ShellSortField::Size:
+            return "size";
+        case ShellSortField::ItemType:
+            return "type";
+        case ShellSortField::DateModified:
+            return "date_modified";
+        case ShellSortField::DateAdded:
+            return "date_added";
+        case ShellSortField::Name:
+        default:
+            return "name";
+    }
+}
+
+[[nodiscard]] constexpr bool DefaultSortAscendingForField(ShellSortField field) noexcept {
+    switch (field) {
+        case ShellSortField::DateModified:
+        case ShellSortField::DateAdded:
+        case ShellSortField::Size:
+            return false;
+        case ShellSortField::Name:
+        case ShellSortField::ItemType:
+        default:
+            return true;
+    }
+}
+
+// Well-known virtual shell paths & CLSIDs
+inline constexpr wchar_t kVirtualPathDesktop[] = L"shell:Desktop";
+inline constexpr wchar_t kVirtualPathThisPc[] = L"shell:MyComputerFolder";
+inline constexpr wchar_t kVirtualPathRecycleBin[] = L"shell:RecycleBinFolder";
+inline constexpr wchar_t kVirtualPathUserFiles[] = L"shell:UsersFilesFolder";
+inline constexpr wchar_t kVirtualPathNetwork[] = L"shell:NetworkPlacesFolder";
+inline constexpr wchar_t kVirtualPathControlPanel[] = L"shell:ControlPanelFolder";
+
+inline constexpr wchar_t kClsidThisPc[] = L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+inline constexpr wchar_t kClsidRecycleBin[] = L"::{645FF040-5081-101B-9F08-00AA002F954E}";
+inline constexpr wchar_t kClsidUserFiles[] = L"::{59031A47-3F72-44A7-89C5-5595FE6B30EE}";
+inline constexpr wchar_t kClsidNetwork[] = L"::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
+inline constexpr wchar_t kClsidControlPanel[] = L"::{26EE0668-A00A-44D7-9371-BEB064C98683}";
+inline constexpr wchar_t kClsidControlPanelIcons[] = L"::{21EC2020-3AEA-1069-A2DD-08002B30309D}";
+inline constexpr wchar_t kClsidControlPanelCategory[] = L"::{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}";
+
+[[nodiscard]] inline bool IsRecycleBinVirtualPath(std::wstring_view path) noexcept {
+    while (!path.empty() &&
+           (path.front() == L' ' || path.front() == L'\t' || path.front() == L'"')) {
+        path.remove_prefix(1);
+    }
+    while (!path.empty() &&
+           (path.back() == L' ' || path.back() == L'\t' || path.back() == L'"')) {
+        path.remove_suffix(1);
+    }
+    if (path.empty()) {
+        return false;
+    }
+    return EqualsCaseInsensitiveAsciiW(path, kVirtualPathRecycleBin) ||
+           EqualsCaseInsensitiveAsciiW(path, kClsidRecycleBin) ||
+           EqualsCaseInsensitiveAsciiW(path, L"shell:::{645FF040-5081-101B-9F08-00AA002F954E}") ||
+           EqualsCaseInsensitiveAsciiW(path, L"{645FF040-5081-101B-9F08-00AA002F954E}");
+}
+
+[[nodiscard]] inline bool IsControlPanelVirtualPath(std::wstring_view path) noexcept {
+    while (!path.empty() &&
+           (path.front() == L' ' || path.front() == L'\t' || path.front() == L'"')) {
+        path.remove_prefix(1);
+    }
+    while (!path.empty() &&
+           (path.back() == L' ' || path.back() == L'\t' || path.back() == L'"')) {
+        path.remove_suffix(1);
+    }
+    if (path.empty()) {
+        return false;
+    }
+    return EqualsCaseInsensitiveAsciiW(path, kVirtualPathControlPanel) ||
+           EqualsCaseInsensitiveAsciiW(path, kControlPanelAumid) ||
+           EqualsCaseInsensitiveAsciiW(path, kClsidControlPanel) ||
+           EqualsCaseInsensitiveAsciiW(path, kClsidControlPanelIcons) ||
+           EqualsCaseInsensitiveAsciiW(path, kClsidControlPanelCategory) ||
+           EqualsCaseInsensitiveAsciiW(path, L"shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}") ||
+           EqualsCaseInsensitiveAsciiW(path, L"shell:::{21EC2020-3AEA-1069-A2DD-08002B30309D}") ||
+           EqualsCaseInsensitiveAsciiW(path, L"shell:::{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}") ||
+           EqualsCaseInsensitiveAsciiW(path, L"{26EE0668-A00A-44D7-9371-BEB064C98683}") ||
+           EqualsCaseInsensitiveAsciiW(path, L"{21EC2020-3AEA-1069-A2DD-08002B30309D}") ||
+           EqualsCaseInsensitiveAsciiW(path, L"{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}");
+}
+
+[[nodiscard]] inline bool IsControlPanelExecutablePath(std::wstring_view path) noexcept {
+    while (!path.empty() &&
+           (path.front() == L' ' || path.front() == L'\t' || path.front() == L'"')) {
+        path.remove_prefix(1);
+    }
+    while (!path.empty() &&
+           (path.back() == L' ' || path.back() == L'\t' || path.back() == L'"')) {
+        path.remove_suffix(1);
+    }
+    if (EqualsCaseInsensitiveAsciiW(path, L"control.exe")) {
+        return true;
+    }
+    constexpr std::wstring_view kBackslashSuffix = L"\\control.exe";
+    constexpr std::wstring_view kSlashSuffix = L"/control.exe";
+    if (path.size() >= kBackslashSuffix.size()) {
+        const std::wstring_view tail = path.substr(path.size() - kBackslashSuffix.size());
+        return EqualsCaseInsensitiveAsciiW(tail, kBackslashSuffix) ||
+               EqualsCaseInsensitiveAsciiW(tail, kSlashSuffix);
+    }
+    return false;
+}
+
+struct ShellNamespaceItem {
+    uint64_t id_hash = 0;                 // Deterministic normalized path/virtual hash
+    ShellItemKind kind = ShellItemKind::File;
+    std::wstring full_path;               // Physical path or canonical virtual path (shell:...)
+    std::wstring raw_name;                // On-disk filename including extension (e.g. "Note.txt")
+    std::wstring display_name;            // UI display name (respecting show_file_extensions & NeverShowExt)
+    std::wstring extension;               // Lowercase extension including dot (e.g. ".txt", ".lnk")
+    std::wstring type_description;        // Localized type description for sorting/columns
+    uint64_t file_size = 0;
+    uint64_t last_write_time_100ns = 0;   // FILETIME packed as uint64_t
+    uint32_t file_attributes = 0;
+    uint32_t reparse_tag = 0;             // Valid when (file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    bool is_public_desktop = false;       // True if sourced from Public\Desktop
+    bool is_virtual_node = false;         // True for This PC / Recycle Bin / User's Files / Network
+    bool is_hidden = false;               // True if FILE_ATTRIBUTE_HIDDEN (renders at 50% ghost opacity)
+    bool is_shortcut = false;             // True for .lnk / .url (NeverShowExt)
+    bool is_reparse_link = false;         // True for IO_REPARSE_TAG_SYMLINK / IO_REPARSE_TAG_MOUNT_POINT
+    bool is_executable = false;           // True for .exe / .bat / .cmd / .msi
+    bool is_recycle_bin_empty = true;     // Relevant when kind == VirtualRecycleBin
+};
+
+class DesktopNamespaceModel {
+public:
+    using ItemsChangedCallback = std::function<void(const std::vector<ShellNamespaceItem>&)>;
+
+    DesktopNamespaceModel();
+    ~DesktopNamespaceModel();
+
+    DesktopNamespaceModel(const DesktopNamespaceModel&) = delete;
+    DesktopNamespaceModel& operator=(const DesktopNamespaceModel&) = delete;
+
+    // Initializes personal/public desktop folder paths, binds ConfigCenter & EventBus,
+    // performs initial synchronous or async scan, and starts ReadDirectoryChangesW watchers.
+    bool Initialize(
+        core::ConfigCenter* config_center,
+        core::EventBus* event_bus,
+        core::ThreadPool* thread_pool = nullptr,
+        bool start_directory_watchers = true);
+
+    void Shutdown() noexcept;
+
+    [[nodiscard]] bool IsInitialized() const noexcept {
+        return initialized_.load(std::memory_order_acquire);
+    }
+
+    // ------------------------------------------------------------------------
+    // Directory Paths & Identification Helpers
+    // ------------------------------------------------------------------------
+
+    // Default write destination for new/pasted items inside the Desktop view.
+    [[nodiscard]] std::filesystem::path GetPersonalDesktopPath() const;
+    [[nodiscard]] std::filesystem::path GetPublicDesktopPath() const;
+    [[nodiscard]] std::filesystem::path GetUserProfilePath() const;
+
+    // Overrides desktop scan directories (used for isolated testing without touching OS Desktop).
+    void SetDesktopDirectoryOverrides(
+        std::filesystem::path personal_desktop,
+        std::filesystem::path public_desktop = {},
+        std::filesystem::path user_profile = {});
+
+    // Checks whether a path refers to the Desktop namespace (shell:Desktop, User\Desktop, or Public\Desktop).
+    [[nodiscard]] bool IsDesktopFolderPath(std::wstring_view folder_path) const;
+    [[nodiscard]] bool IsPathUnderPublicDesktop(std::wstring_view item_path) const;
+
+    // ------------------------------------------------------------------------
+    // Snapshot Access, Sorting & Refresh
+    // ------------------------------------------------------------------------
+
+    [[nodiscard]] std::vector<ShellNamespaceItem> GetItemsSnapshot() const;
+
+    // Returns items sorted by the specified field and direction (virtual nodes always grouped first).
+    [[nodiscard]] std::vector<ShellNamespaceItem> GetSortedItems(
+        ShellSortField sort_field,
+        bool ascending = true) const;
+
+    [[nodiscard]] std::optional<ShellNamespaceItem> FindItemByPath(std::wstring_view path) const;
+    [[nodiscard]] std::optional<ShellNamespaceItem> FindItemByHash(uint64_t id_hash) const;
+
+    // Synchronously rescans User\Desktop + Public\Desktop + virtual nodes and updates snapshot.
+    void RefreshNow(bool broadcast_event = true);
+
+    // Asynchronously rescans on the MTA thread pool and posts DesktopNamespaceChangedEvent on completion.
+    void RequestRefreshAsync();
+
+    // Queries OS Recycle Bin item count/size and broadcasts RecycleBinStateChangedEvent if changed.
+    void RefreshRecycleBinState(bool force_broadcast = false);
+    [[nodiscard]] bool IsRecycleBinEmpty() const noexcept {
+        return recycle_bin_empty_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t GetRecycleBinItemCount() const noexcept {
+        return recycle_bin_count_.load(std::memory_order_acquire);
+    }
+
+    // Synchronizes virtual desktop icon visibility (This PC, Recycle Bin, User's Files, Network)
+    // between config.toml and Windows NewStartPanel registry key; returns true if visibility changed.
+    bool RefreshVirtualIconConfig();
+    [[nodiscard]] bool ShowThisPc() const noexcept {
+        return show_this_pc_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool ShowRecycleBin() const noexcept {
+        return show_recycle_bin_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool ShowControlPanel() const noexcept {
+        return show_control_panel_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool ShowUserFolder() const noexcept {
+        return show_user_folder_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool ShowNetwork() const noexcept {
+        return show_network_.load(std::memory_order_acquire);
+    }
+
+    // ------------------------------------------------------------------------
+    // Open / Navigation Interception (Never launch explorer.exe)
+    // ------------------------------------------------------------------------
+
+    // Opens a desktop item:
+    // - Folders, folder .lnk targets, and virtual nodes (This PC / Recycle Bin / UserFolder / Network)
+    //   are routed via RequestNavigateAndSelectEvent to the custom File Manager.
+    // - Executables, documents, .lnk to apps, and .url shortcuts are launched via ProcessLauncher.
+    bool OpenItem(const ShellNamespaceItem& item, bool force_new_window = false);
+    bool OpenPathOrVirtualNode(std::wstring_view path_or_virtual, bool force_new_window = false);
+
+    // ------------------------------------------------------------------------
+    // Static Naming & Filtering Rules (Global Extension & Hidden Contract)
+    // ------------------------------------------------------------------------
+
+    // Returns true for .lnk, .url, .pif, etc. that permanently hide extensions (NeverShowExt).
+    [[nodiscard]] static bool IsNeverShowExtension(std::wstring_view extension_with_dot) noexcept;
+
+    // Returns true if the file has both FILE_ATTRIBUTE_HIDDEN and FILE_ATTRIBUTE_SYSTEM
+    // (or is desktop.ini / thumbs.db / $RECYCLE.BIN) and should be hidden unless show_super_hidden is on.
+    [[nodiscard]] static bool IsSuperHiddenFile(
+        std::wstring_view file_name,
+        uint32_t file_attributes) noexcept;
+
+    // Formats the UI display name according to show_file_extensions and NeverShowExt rules.
+    [[nodiscard]] static std::wstring ComputeDisplayName(
+        std::wstring_view raw_file_name,
+        bool is_directory,
+        bool show_file_extensions);
+
+    // Sorts an arbitrary list of ShellNamespaceItems in-place.
+    static void SortItemsInPlace(
+        std::vector<ShellNamespaceItem>& items,
+        ShellSortField sort_field,
+        bool ascending);
+
+private:
+    void ResolveDesktopDirectories();
+    std::vector<ShellNamespaceItem> ScanAllItemsSnapshot() const;
+    void ScanPhysicalDesktopDirectory(
+        const std::filesystem::path& dir_path,
+        bool is_public_desktop,
+        bool show_extensions,
+        bool show_hidden,
+        bool show_super_hidden,
+        std::vector<ShellNamespaceItem>& out_items) const;
+
+    void StartWatchers();
+    void StopWatchers() noexcept;
+    void WatcherLoop(std::filesystem::path dir_path, bool is_public_desktop);
+    void RegistryWatcherLoop();
+    void RecycleBinWatcherLoop();
+
+    core::ConfigCenter* config_center_{nullptr};
+    core::EventBus* event_bus_{nullptr};
+    core::ThreadPool* thread_pool_{nullptr};
+
+    EventBus::ScopedSubscription view_options_sub_;
+    EventBus::ScopedSubscription config_reload_sub_;
+    EventBus::ScopedSubscription recycle_bin_sub_;
+
+    struct AsyncLifetime {
+        std::atomic<bool> alive{true};
+    };
+    std::shared_ptr<AsyncLifetime> async_lifetime_;
+
+    std::atomic<bool> initialized_{false};
+    bool has_directory_overrides_{false};
+    std::filesystem::path personal_desktop_path_;
+    std::filesystem::path public_desktop_path_;
+    std::filesystem::path user_profile_path_;
+
+    mutable std::shared_mutex items_mutex_;
+    std::vector<ShellNamespaceItem> items_;
+
+    std::atomic<bool> recycle_bin_empty_{true};
+    std::atomic<uint64_t> recycle_bin_count_{0};
+
+    mutable std::mutex virtual_icon_sync_mutex_;
+    bool virtual_icon_sync_initialized_{false};
+    bool last_cfg_show_this_pc_{false};
+    bool last_cfg_show_recycle_bin_{false};
+    bool last_cfg_show_control_panel_{false};
+    bool last_cfg_show_user_folder_{false};
+    bool last_cfg_show_network_{false};
+    std::optional<DWORD> last_reg_this_pc_;
+    std::optional<DWORD> last_reg_recycle_bin_;
+    std::optional<DWORD> last_reg_control_panel_;
+    std::optional<DWORD> last_reg_user_folder_;
+    std::optional<DWORD> last_reg_network_;
+
+    std::atomic<bool> show_this_pc_{false};
+    std::atomic<bool> show_recycle_bin_{false};
+    std::atomic<bool> show_control_panel_{false};
+    std::atomic<bool> show_user_folder_{false};
+    std::atomic<bool> show_network_{false};
+
+    std::atomic<bool> watcher_stop_requested_{false};
+    HANDLE watcher_stop_event_{nullptr};
+    std::vector<std::thread> watcher_threads_;
+};
+
+} // namespace liteshell::shell_view
+
+namespace liteshell {
+using shell_view::DesktopNamespaceModel;
+using shell_view::kClsidNetwork;
+using shell_view::kClsidRecycleBin;
+using shell_view::kClsidThisPc;
+using shell_view::kClsidUserFiles;
+using shell_view::kVirtualPathDesktop;
+using shell_view::kVirtualPathNetwork;
+using shell_view::kVirtualPathRecycleBin;
+using shell_view::kVirtualPathThisPc;
+using shell_view::kVirtualPathUserFiles;
+using shell_view::ParseShellSortField;
+using shell_view::ShellItemKind;
+using shell_view::ShellNamespaceItem;
+using shell_view::ShellSortField;
+using shell_view::ToShellSortFieldString;
+} // namespace liteshell

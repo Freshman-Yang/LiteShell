@@ -1,0 +1,1642 @@
+#include "os/pch.h"
+#include "DesktopModule.h"
+#include "common/Constants.h"
+#include "common/I18n.h"
+#include "core/bus/EventBus.h"
+#include "core/config/ConfigCenter.h"
+#include "core/config/ThemeManager.h"
+#include "core/render/BrushAndFontCache.h"
+#include "core/render/RenderEngine.h"
+#include "core/render/SwapChainSurface.h"
+#include "core/render/TextureResourcePool.h"
+#include "os/window/ShellHooks.h"
+#include "os/window/Win32Window.h"
+#define TaskbarVisibilityMode OsTaskbarVisibilityMode
+#include "os/window/WorkAreaManager.h"
+#undef TaskbarVisibilityMode
+#include "shell_view/DesktopNamespaceModel.h"
+#include "shell_view/FileOperationEngine.h"
+#include "shell_view/IconExtractionPipeline.h"
+#include "shell_view/NativeContextMenuHost.h"
+#include "shell_view/OleDragDropEngine.h"
+#include "shell_view/PinnedItemsManager.h"
+#include "DesktopGridView.h"
+#include "DesktopStateStore.h"
+#include "WallpaperRenderer.h"
+#include <windowsx.h>
+
+namespace liteshell::modules {
+
+namespace desktop {
+
+// ============================================================================
+// Per-Monitor Desktop Host Window (Locked at HWND_BOTTOM + Occlusion Sleep)
+// ============================================================================
+
+class DesktopHostWindow final : public os::Win32Window {
+public:
+    DesktopHostWindow(
+        const ShellHostContext& ctx,
+        DesktopStateStore* state_store,
+        WallpaperRenderer* wallpaper_renderer,
+        shell_view::OleDragDropEngine* drag_drop_engine,
+        const os::MonitorInfo& mon_info,
+        ResolvedMonitorHardwareId hw_id,
+        DesktopGridView::ViewMutationCallback on_view_mutation,
+        DesktopGridView::ZoomTierStepCallback on_zoom_step,
+        DesktopGridView::SortReassignCallback on_sort_reassign,
+        DesktopGridView::ExclusiveActivateCallback on_exclusive_activate)
+        : ctx_(ctx),
+          state_store_(state_store),
+          wallpaper_renderer_(wallpaper_renderer),
+          drag_drop_engine_(drag_drop_engine),
+          monitor_info_(mon_info),
+          hw_id_(std::move(hw_id)) {
+        grid_view_ = std::make_shared<DesktopGridView>(
+            ctx_,
+            state_store_,
+            wallpaper_renderer_,
+            drag_drop_engine_,
+            mon_info.handle,
+            hw_id_.monitor_id);
+        grid_view_->SetOnViewMutation(std::move(on_view_mutation));
+        grid_view_->SetOnZoomTierStep(std::move(on_zoom_step));
+        grid_view_->SetOnSortReassign(std::move(on_sort_reassign));
+        grid_view_->SetOnExclusiveActivate(std::move(on_exclusive_activate));
+    }
+
+    ~DesktopHostWindow() noexcept override {
+        ShutdownWindow();
+    }
+
+    bool CreateAndBind(
+        bool register_as_shell_window = false,
+        HWND* out_registered_shell_hwnd = nullptr) {
+        os::WindowCreateParams params{};
+        params.class_name = kDesktopWindowClass;
+        params.window_name = L"LiteShell Desktop Host";
+        params.style = WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+        params.ex_style = WS_EX_TOOLWINDOW;
+        params.bounds = monitor_info_.monitor_rect;
+
+        if (!Create(params)) {
+            return false;
+        }
+
+        const HWND hwnd = GetHwnd();
+        grid_view_->AttachHostWindow(hwnd);
+        grid_view_->UpdateMonitorGeometry(
+            monitor_info_.handle,
+            hw_id_,
+            monitor_info_.device_name,
+            monitor_info_.monitor_rect,
+            monitor_info_.work_area_rect,
+            monitor_info_.dpi,
+            monitor_info_.is_primary,
+            monitor_info_.is_portrait);
+
+        widget_host_.BindWindowAndSurface(
+            hwnd,
+            nullptr,
+            ctx_.renderEngine,
+            ctx_.brushFontCache,
+            ctx_.texturePool);
+        widget_host_.SetDpi(monitor_info_.dpi);
+        widget_host_.SetRootWidget(grid_view_);
+        widget_host_.SetInvalidateCallback([this](const RectF& dirty_dip) {
+            InvalidateDipRect(dirty_dip);
+        });
+
+        widget_host_.UpdateLayout(GetViewSizeDip());
+
+        if (drag_drop_engine_ != nullptr) {
+            (void)drag_drop_engine_->RegisterWindowDropTarget(
+                hwnd,
+                grid_view_->BuildDropTargetCallbacks());
+            drop_target_registered_ = true;
+        }
+
+        if (wallpaper_renderer_ != nullptr) {
+            wallpaper_renderer_->EnsureMonitorWallpaper(
+                monitor_info_.handle,
+                monitor_info_.monitor_rect.Width(),
+                monitor_info_.monitor_rect.Height(),
+                monitor_info_.is_portrait,
+                true);
+        }
+
+        RequestRepaint(true);
+
+        // Lock at absolute bottom Z-order and claim SetShellWindow BEFORE showing and painting
+        // so uDWM!CWindowList::UpdateDesktopWindowReplacement sees GetShellWindowForDesktop() +
+        // visibility + committed GDI redirection bitmap on the very first composition pass,
+        // tearing down the #141414 CDesktopWindowReplacement without an intermediate dark frame.
+        allow_bottom_zorder_change_ = true;
+        SetZOrder(HWND_BOTTOM);
+        if (register_as_shell_window) {
+            if (os::ShellHooks::RegisterAsDesktopShellWindow(hwnd) &&
+                out_registered_shell_hwnd != nullptr) {
+                *out_registered_shell_hwnd = hwnd;
+            }
+        }
+        Show(SW_SHOWNOACTIVATE);
+        allow_bottom_zorder_change_ = false;
+        ::UpdateWindow(hwnd);
+        ::GdiFlush();
+
+        if (register_as_shell_window &&
+            (out_registered_shell_hwnd == nullptr || *out_registered_shell_hwnd == nullptr)) {
+            if (os::ShellHooks::RegisterAsDesktopShellWindow(hwnd) &&
+                out_registered_shell_hwnd != nullptr) {
+                *out_registered_shell_hwnd = hwnd;
+            }
+        }
+
+        return true;
+    }
+
+    void ShutdownWindow() noexcept {
+        if (grid_view_ != nullptr) {
+            grid_view_->CancelInlineRenameIfActive();
+        }
+        if (drop_target_registered_ && drag_drop_engine_ != nullptr && GetHwnd() != nullptr) {
+            drag_drop_engine_->RevokeWindowDropTarget(GetHwnd());
+            drop_target_registered_ = false;
+        }
+        ReleaseTileRenderResources();
+        Destroy();
+    }
+
+    void UpdateMonitorTopology(const os::MonitorInfo& new_info, const ResolvedMonitorHardwareId& new_hw_id) {
+        const bool pos_changed =
+            (new_info.monitor_rect != monitor_info_.monitor_rect);
+
+        monitor_info_ = new_info;
+        hw_id_ = new_hw_id;
+
+        if (pos_changed) {
+            PlaceAtBottomZOrder();
+            SetBounds(
+                monitor_info_.monitor_rect,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+        }
+
+        widget_host_.SetDpi(monitor_info_.dpi);
+
+        grid_view_->UpdateMonitorGeometry(
+            monitor_info_.handle,
+            hw_id_,
+            monitor_info_.device_name,
+            monitor_info_.monitor_rect,
+            monitor_info_.work_area_rect,
+            monitor_info_.dpi,
+            monitor_info_.is_primary,
+            monitor_info_.is_portrait);
+        widget_host_.UpdateLayout(GetViewSizeDip());
+
+        if (wallpaper_renderer_ != nullptr) {
+            wallpaper_renderer_->EnsureMonitorWallpaper(
+                monitor_info_.handle,
+                monitor_info_.monitor_rect.Width(),
+                monitor_info_.monitor_rect.Height(),
+                monitor_info_.is_portrait);
+        }
+
+        RequestRepaint(true);
+    }
+
+    void UpdateWorkArea(const RectI& new_work_area_px) {
+        monitor_info_.work_area_rect = new_work_area_px;
+        grid_view_->UpdateMonitorGeometry(
+            monitor_info_.handle,
+            hw_id_,
+            monitor_info_.device_name,
+            monitor_info_.monitor_rect,
+            monitor_info_.work_area_rect,
+            monitor_info_.dpi,
+            monitor_info_.is_primary,
+            monitor_info_.is_portrait);
+        RequestRepaint(true);
+    }
+
+    // Suspend hit-testing, timers, and repainting when monitor is covered by
+    // a maximized window or fullscreen exclusive game / remote desktop.
+    void SetOcclusionState(events::OcclusionState state) {
+        const bool now_occluded = (state != events::OcclusionState::Normal);
+        if (is_occluded_ == now_occluded) {
+            occlusion_state_ = state;
+            if (!now_occluded && dirty_while_occluded_) {
+                dirty_while_occluded_ = false;
+                RequestRepaint(true);
+            }
+            return;
+        }
+        occlusion_state_ = state;
+        is_occluded_ = now_occluded;
+
+        if (is_occluded_) {
+            if (grid_view_ != nullptr) {
+                grid_view_->ClearTransientInteractionStates();
+            }
+            widget_host_.ReleaseCapturedWidget();
+            widget_host_.GetAnimations().CancelAll();
+            // Stop WidgetHost's internal VSync timer cleanly so internal_timer_running_ stays in sync
+            widget_host_.SuspendAnimationTimer();
+            ReleaseTileRenderResources();
+        } else {
+            dirty_while_occluded_ = false;
+            RequestRepaint(true);
+        }
+    }
+
+    void OnWallpaperReady() {
+        const int32_t win_w = (std::max)(1, monitor_info_.monitor_rect.Width());
+        const int32_t win_h = (std::max)(1, monitor_info_.monitor_rect.Height());
+        AccumulateDirtyRectPx(RectI{0, 0, win_w, win_h});
+        if (occlusion_state_ == events::OcclusionState::FullscreenExclusiveGame) {
+            dirty_while_occluded_ = true;
+            return;
+        }
+        if (IsValid()) {
+            ::InvalidateRect(GetHwnd(), nullptr, FALSE);
+        }
+    }
+
+    [[nodiscard]] bool IsOccluded() const noexcept { return is_occluded_; }
+    [[nodiscard]] HMONITOR GetMonitorHandle() const noexcept { return monitor_info_.handle; }
+    [[nodiscard]] const os::MonitorInfo& GetMonitorInfo() const noexcept { return monitor_info_; }
+    [[nodiscard]] DesktopGridView* GetGridView() const noexcept { return grid_view_.get(); }
+
+    void RecreateAfterDeviceLost() {
+        ReleaseTileRenderResources();
+        RequestRepaint(true);
+    }
+
+    void InvalidateDipRect(const RectF& dirty_dip) {
+        const int32_t win_w = (std::max)(1, monitor_info_.monitor_rect.Width());
+        const int32_t win_h = (std::max)(1, monitor_info_.monitor_rect.Height());
+        if (dirty_dip.IsEmpty()) {
+            return;
+        }
+
+        const uint32_t dpi = monitor_info_.dpi > 0 ? monitor_info_.dpi : kDefaultSystemDpi;
+        const float scale = GetDpiScaleFactor(dpi);
+        const RectI dirty_px{
+            std::clamp(static_cast<int32_t>(std::floor(dirty_dip.left * scale)), 0, win_w),
+            std::clamp(static_cast<int32_t>(std::floor(dirty_dip.top * scale)), 0, win_h),
+            std::clamp(static_cast<int32_t>(std::ceil(dirty_dip.right * scale)), 0, win_w),
+            std::clamp(static_cast<int32_t>(std::ceil(dirty_dip.bottom * scale)), 0, win_h),
+        };
+        if (dirty_px.IsEmpty()) {
+            return;
+        }
+
+        AccumulateDirtyRectPx(dirty_px);
+        if (is_occluded_) {
+            dirty_while_occluded_ = true;
+            return;
+        }
+        if (IsValid()) {
+            const RECT win_rc{dirty_px.left, dirty_px.top, dirty_px.right, dirty_px.bottom};
+            ::InvalidateRect(GetHwnd(), &win_rc, FALSE);
+        }
+    }
+
+    void RequestRepaint(bool full_surface = false) {
+        const int32_t win_w = (std::max)(1, monitor_info_.monitor_rect.Width());
+        const int32_t win_h = (std::max)(1, monitor_info_.monitor_rect.Height());
+        if (full_surface) {
+            AccumulateDirtyRectPx(RectI{0, 0, win_w, win_h});
+        }
+        if (is_occluded_) {
+            dirty_while_occluded_ = true;
+            return;
+        }
+        if (!IsValid()) {
+            return;
+        }
+        if (full_surface) {
+            ::InvalidateRect(GetHwnd(), nullptr, FALSE);
+        } else if (!pending_dirty_rect_px_.IsEmpty()) {
+            const RECT win_rc{
+                pending_dirty_rect_px_.left,
+                pending_dirty_rect_px_.top,
+                pending_dirty_rect_px_.right,
+                pending_dirty_rect_px_.bottom,
+            };
+            ::InvalidateRect(GetHwnd(), &win_rc, FALSE);
+        }
+    }
+
+    void RenderFrameIfNeeded(bool force_full = false) {
+        if (is_occluded_) {
+            if (force_full || !pending_dirty_rect_px_.IsEmpty()) {
+                dirty_while_occluded_ = true;
+            }
+            return;
+        }
+        (void)widget_host_.TickVSyncFrame();
+        if (force_full) {
+            RequestRepaint(true);
+        } else if (!pending_dirty_rect_px_.IsEmpty() && IsValid()) {
+            const RECT win_rc{
+                pending_dirty_rect_px_.left,
+                pending_dirty_rect_px_.top,
+                pending_dirty_rect_px_.right,
+                pending_dirty_rect_px_.bottom,
+            };
+            ::InvalidateRect(GetHwnd(), &win_rc, FALSE);
+        }
+    }
+
+    void TrimTileResources() noexcept {
+        if (widget_host_.HasActiveFrameWork()) {
+            return;
+        }
+        if (grid_view_ != nullptr &&
+            (grid_view_->IsMarqueeActive() || grid_view_->IsInternalDragActive())) {
+            return;
+        }
+        ReleaseTileRenderResources();
+    }
+
+protected:
+    std::optional<LRESULT> HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) override {
+        // 1. Forward Win10 Owner-Draw Context Menu messages
+        if (ctx_.contextMenuHost != nullptr) {
+            if (msg == WM_INITMENUPOPUP || msg == WM_DRAWITEM ||
+                msg == WM_MEASUREITEM || msg == WM_MENUCHAR) {
+                if (auto res = ctx_.contextMenuHost->HandleMenuMessage(GetHwnd(), msg, wparam, lparam)) {
+                    return res;
+                }
+            }
+        }
+
+        switch (msg) {
+            case WM_ERASEBKGND:
+                return 1;
+
+            case 0x0034: {
+                // Windows 10/11 consent.exe (UAC Secure Desktop) queries GetShellWindow() with
+                // msg=0x0034, wParam=6, lParam=width*height*4 after creating the named section
+                // "Local\Microsoft-Windows-DesktopBackground". Populate it directly from our
+                // cached wallpaper GDI DIBSection (zero steady-state overhead / zero GPU readback)
+                // so UAC keeps PromptOnSecureDesktop=1 without a solid-black background.
+                if (wparam == 6u) {
+                    return HandleUacDesktopBackgroundRequest(static_cast<size_t>(lparam));
+                }
+                break;
+            }
+
+            case WM_WINDOWPOSCHANGING: {
+                // Strictly lock Desktop Host window at bottom of Z-order.
+                // Once positioned at bottom, block OS-initiated Z-order promotions (e.g. on desktop click,
+                // focus change, last-window minimize, or file rename completion) with SWP_NOZORDER so DWM
+                // never executes a redundant full-screen Z-order recomposition or drops MPO planes.
+                auto* wp = reinterpret_cast<WINDOWPOS*>(lparam);
+                if (wp != nullptr) {
+                    wp->hwndInsertAfter = HWND_BOTTOM;
+                    wp->flags |= SWP_NOOWNERZORDER;
+                    if (allow_bottom_zorder_change_) {
+                        wp->flags &= ~static_cast<UINT>(SWP_NOZORDER);
+                    } else {
+                        wp->flags |= SWP_NOZORDER;
+                    }
+                }
+                return 0;
+            }
+
+            case WM_ACTIVATE: {
+                if (LOWORD(wparam) != WA_INACTIVE) {
+                    if (is_occluded_) {
+                        SetOcclusionState(events::OcclusionState::Normal);
+                    } else if (dirty_while_occluded_) {
+                        dirty_while_occluded_ = false;
+                        RequestRepaint(true);
+                    }
+                    if (LOWORD(wparam) == WA_CLICKACTIVE && ctx_.eventBus != nullptr) {
+                        POINT pt{0, 0};
+                        ::GetCursorPos(&pt);
+                        if (!os::Win32Window::IsCursorOnTaskbarWindow(pt)) {
+                            ctx_.eventBus->Publish(events::RequestDismissAllFlyoutsEvent{});
+                        }
+                    }
+                }
+                break;
+            }
+
+            case WM_NCHITTEST: {
+                if (is_occluded_) {
+                    return HTNOWHERE;
+                }
+                break;
+            }
+
+            case WM_SYSCHAR: {
+                if (static_cast<wchar_t>(wparam) == L'\r') {
+                    return 0; // Suppress Win32 DefWindowProcW MessageBeep on Alt+Enter
+                }
+                break;
+            }
+
+            case WM_CONTEXTMENU: {
+                if (is_occluded_ || grid_view_ == nullptr) {
+                    return 0;
+                }
+                const int32_t x = GET_X_LPARAM(lparam);
+                const int32_t y = GET_Y_LPARAM(lparam);
+                const bool from_kb = (x == -1 && y == -1);
+                if (grid_view_->HandleContextMenuMessage(PointI{x, y}, from_kb)) {
+                    return 0;
+                }
+                break;
+            }
+
+            case WM_SETTINGCHANGE: {
+                if (wparam == SPI_SETDESKWALLPAPER) {
+                    if (wallpaper_renderer_ == nullptr || !wallpaper_renderer_->IsApplyingSystemWallpaper()) {
+                        if (ctx_.themeManager != nullptr) {
+                            (void)ctx_.themeManager->HandleSystemBroadcastMessage(msg, wparam, lparam);
+                        }
+                        if (wallpaper_renderer_ != nullptr) {
+                            wallpaper_renderer_->RefreshAllMonitors();
+                        }
+                    }
+                }
+                if (ctx_.desktopModel != nullptr) {
+                    const bool prev_pc = ctx_.desktopModel->ShowThisPc();
+                    const bool prev_rb = ctx_.desktopModel->ShowRecycleBin();
+                    const bool prev_cp = ctx_.desktopModel->ShowControlPanel();
+                    const bool prev_uf = ctx_.desktopModel->ShowUserFolder();
+                    const bool prev_net = ctx_.desktopModel->ShowNetwork();
+                    const bool changed = ctx_.desktopModel->RefreshVirtualIconConfig();
+                    if (changed ||
+                        prev_pc != ctx_.desktopModel->ShowThisPc() ||
+                        prev_rb != ctx_.desktopModel->ShowRecycleBin() ||
+                        prev_cp != ctx_.desktopModel->ShowControlPanel() ||
+                        prev_uf != ctx_.desktopModel->ShowUserFolder() ||
+                        prev_net != ctx_.desktopModel->ShowNetwork()) {
+                        ctx_.desktopModel->RefreshNow(true);
+                    }
+                }
+                break;
+            }
+
+            default:
+                break;
+        }
+
+        if (is_occluded_) {
+            if (msg == WM_TIMER) {
+                ::KillTimer(GetHwnd(), wparam);
+                return 0;
+            }
+            if ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) ||
+                (msg >= WM_KEYFIRST && msg <= WM_KEYLAST) ||
+                msg == WM_POINTERDOWN || msg == WM_POINTERUPDATE || msg == WM_POINTERUP) {
+                return 0;
+            }
+        }
+
+        if (msg == WM_TIMER && wparam == kIdleTileTrimTimerId) {
+            ::KillTimer(GetHwnd(), kIdleTileTrimTimerId);
+            idle_tile_trim_armed_ = false;
+            const ui::Widget* focused = widget_host_.GetFocusedWidget();
+            const bool active_rename = (focused != nullptr && focused->GetImeCaretRectDip().has_value());
+            if (!widget_host_.HasActiveFrameWork() && !active_rename && pending_dirty_rect_px_.IsEmpty()) {
+                ReleaseTileRenderResources();
+                if (ctx_.renderEngine != nullptr) {
+                    ctx_.renderEngine->TrimDxgiDevice();
+                }
+            }
+            return 0;
+        }
+
+        if (msg == WM_TIMER && wparam == DesktopGridView::kSlowRenameTimerId) {
+            if (is_occluded_) {
+                ::KillTimer(GetHwnd(), wparam);
+            } else if (grid_view_ != nullptr) {
+                grid_view_->HandleSlowRenameTimer();
+                if (!pending_dirty_rect_px_.IsEmpty()) {
+                    RenderFrameIfNeeded(false);
+                    ::UpdateWindow(GetHwnd());
+                }
+            }
+            return 0;
+        }
+
+        const auto res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam);
+        if (!pending_dirty_rect_px_.IsEmpty()) {
+            RenderFrameIfNeeded(false);
+        }
+        if (res.has_value()) {
+            return res;
+        }
+
+        return os::Win32Window::HandleMessage(msg, wparam, lparam);
+    }
+
+    void OnPaint() override {
+        PAINTSTRUCT ps{};
+        HDC hdc_paint = ::BeginPaint(GetHwnd(), &ps);
+        dirty_while_occluded_ = false;
+
+        const int32_t win_w = (std::max)(1, monitor_info_.monitor_rect.Width());
+        const int32_t win_h = (std::max)(1, monitor_info_.monitor_rect.Height());
+        RectI paint_rc_px{
+            ps.rcPaint.left,
+            ps.rcPaint.top,
+            ps.rcPaint.right,
+            ps.rcPaint.bottom,
+        };
+        if (!pending_dirty_rect_px_.IsEmpty()) {
+            if (paint_rc_px.IsEmpty()) {
+                paint_rc_px = pending_dirty_rect_px_;
+            } else {
+                paint_rc_px.left = (std::min)(paint_rc_px.left, pending_dirty_rect_px_.left);
+                paint_rc_px.top = (std::min)(paint_rc_px.top, pending_dirty_rect_px_.top);
+                paint_rc_px.right = (std::max)(paint_rc_px.right, pending_dirty_rect_px_.right);
+                paint_rc_px.bottom = (std::max)(paint_rc_px.bottom, pending_dirty_rect_px_.bottom);
+            }
+            pending_dirty_rect_px_ = {};
+        }
+
+        paint_rc_px = paint_rc_px.Intersect(RectI{0, 0, win_w, win_h});
+        if (hdc_paint != nullptr && !paint_rc_px.IsEmpty()) {
+            PaintDirtyRegionToDc(hdc_paint, paint_rc_px);
+        }
+
+        ::EndPaint(GetHwnd(), &ps);
+    }
+
+    void OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) override {
+        monitor_info_.dpi = new_dpi;
+        monitor_info_.monitor_rect = suggested_rect;
+        UpdateMonitorTopology(monitor_info_, hw_id_);
+    }
+
+private:
+    inline static constexpr int32_t kMaxDesktopPaintTileDimPx = 512;
+    inline static constexpr UINT_PTR kIdleTileTrimTimerId = 0x4454524Du; // 'DTRM'
+
+    void PlaceAtBottomZOrder() noexcept {
+        allow_bottom_zorder_change_ = true;
+        SetZOrder(HWND_BOTTOM);
+        allow_bottom_zorder_change_ = false;
+    }
+
+    [[nodiscard]] SizeF GetViewSizeDip() const noexcept {
+        const uint32_t dpi = monitor_info_.dpi > 0 ? monitor_info_.dpi : kDefaultSystemDpi;
+        return SizeF{
+            PhysicalToDip((std::max)(1, monitor_info_.monitor_rect.Width()), dpi),
+            PhysicalToDip((std::max)(1, monitor_info_.monitor_rect.Height()), dpi),
+        };
+    }
+
+    void AccumulateDirtyRectPx(const RectI& rc_px) noexcept {
+        if (rc_px.IsEmpty()) {
+            return;
+        }
+        if (pending_dirty_rect_px_.IsEmpty()) {
+            pending_dirty_rect_px_ = rc_px;
+        } else {
+            pending_dirty_rect_px_.left = (std::min)(pending_dirty_rect_px_.left, rc_px.left);
+            pending_dirty_rect_px_.top = (std::min)(pending_dirty_rect_px_.top, rc_px.top);
+            pending_dirty_rect_px_.right = (std::max)(pending_dirty_rect_px_.right, rc_px.right);
+            pending_dirty_rect_px_.bottom = (std::max)(pending_dirty_rect_px_.bottom, rc_px.bottom);
+        }
+    }
+
+    void ReleaseTileRenderResources() noexcept {
+        if (idle_tile_trim_armed_ && IsValid()) {
+            ::KillTimer(GetHwnd(), kIdleTileTrimTimerId);
+        }
+        idle_tile_trim_armed_ = false;
+        if (tile_d2d_context_ != nullptr) {
+            tile_d2d_context_->SetTarget(nullptr);
+        }
+        tile_gdi_interop_.Reset();
+        tile_cpu_read_bitmap_.Reset();
+        tile_target_bitmap_.Reset();
+        tile_d2d_context_.Reset();
+        tile_device_generation_ = 0;
+    }
+
+    bool EnsureTileRenderResources() noexcept {
+        if (ctx_.renderEngine == nullptr || !ctx_.renderEngine->IsInitialized()) {
+            return false;
+        }
+
+        const uint64_t cur_gen = ctx_.renderEngine->GetDeviceGenerationId();
+        if (tile_d2d_context_ != nullptr &&
+            tile_target_bitmap_ != nullptr &&
+            tile_device_generation_ == cur_gen) {
+            return true;
+        }
+
+        ReleaseTileRenderResources();
+
+        auto dc_res = ctx_.renderEngine->CreateDeviceContext();
+        if (dc_res.IsError() || dc_res.Value() == nullptr) {
+            return false;
+        }
+        tile_d2d_context_ = dc_res.Value();
+        tile_d2d_context_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+        const D2D1_SIZE_U tile_size = D2D1::SizeU(
+            static_cast<UINT32>(kMaxDesktopPaintTileDimPx),
+            static_cast<UINT32>(kMaxDesktopPaintTileDimPx));
+
+        // Prefer GDI-compatible D2D target bitmap so ID2D1GdiInteropRenderTarget::GetDC can BitBlt
+        // directly to ps.hdc with zero GPU->CPU readback stall, all within the shared ID2D1Device2 domain.
+        D2D1_BITMAP_PROPERTIES1 gdi_props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            static_cast<float>(kDefaultSystemDpi),
+            static_cast<float>(kDefaultSystemDpi));
+
+        HRESULT hr = tile_d2d_context_->CreateBitmap(tile_size, nullptr, 0, &gdi_props, &tile_target_bitmap_);
+        if (SUCCEEDED(hr) && tile_target_bitmap_ != nullptr) {
+            (void)tile_d2d_context_.As(&tile_gdi_interop_);
+        }
+
+        if (tile_target_bitmap_ == nullptr || tile_gdi_interop_ == nullptr) {
+            tile_gdi_interop_.Reset();
+            tile_target_bitmap_.Reset();
+
+            D2D1_BITMAP_PROPERTIES1 target_props = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_TARGET,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                static_cast<float>(kDefaultSystemDpi),
+                static_cast<float>(kDefaultSystemDpi));
+            hr = tile_d2d_context_->CreateBitmap(tile_size, nullptr, 0, &target_props, &tile_target_bitmap_);
+            if (FAILED(hr) || tile_target_bitmap_ == nullptr) {
+                ReleaseTileRenderResources();
+                return false;
+            }
+
+            D2D1_BITMAP_PROPERTIES1 cpu_props = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                static_cast<float>(kDefaultSystemDpi),
+                static_cast<float>(kDefaultSystemDpi));
+            (void)tile_d2d_context_->CreateBitmap(tile_size, nullptr, 0, &cpu_props, &tile_cpu_read_bitmap_);
+        }
+
+        tile_device_generation_ = cur_gen;
+        return true;
+    }
+
+    bool EnsureCpuReadFallbackBitmap() noexcept {
+        if (tile_cpu_read_bitmap_ != nullptr) {
+            return true;
+        }
+        if (tile_d2d_context_ == nullptr) {
+            return false;
+        }
+        const D2D1_SIZE_U tile_size = D2D1::SizeU(
+            static_cast<UINT32>(kMaxDesktopPaintTileDimPx),
+            static_cast<UINT32>(kMaxDesktopPaintTileDimPx));
+        D2D1_BITMAP_PROPERTIES1 cpu_props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            static_cast<float>(kDefaultSystemDpi),
+            static_cast<float>(kDefaultSystemDpi));
+        return SUCCEEDED(tile_d2d_context_->CreateBitmap(
+                   tile_size,
+                   nullptr,
+                   0,
+                   &cpu_props,
+                   &tile_cpu_read_bitmap_)) &&
+               tile_cpu_read_bitmap_ != nullptr;
+    }
+
+    void PaintDirtyRegionToDc(HDC hdc_paint, const RectI& dirty_rc_px) {
+        if (hdc_paint == nullptr || dirty_rc_px.IsEmpty()) {
+            return;
+        }
+
+        (void)widget_host_.TickVSyncFrame();
+        widget_host_.UpdateLayout(GetViewSizeDip());
+
+        const uint32_t dpi = monitor_info_.dpi > 0 ? monitor_info_.dpi : kDefaultSystemDpi;
+        const float scale = GetDpiScaleFactor(dpi);
+        const bool has_active_overlay = widget_host_.HasActiveFrameWork();
+
+        ColorRgba fallback_color{0.118f, 0.118f, 0.180f, 1.0f};
+        if (wallpaper_renderer_ != nullptr) {
+            fallback_color = wallpaper_renderer_->GetFallbackSolidColor();
+        } else if (ctx_.themeManager != nullptr) {
+            fallback_color = ctx_.themeManager->GetResolvedTheme().fallback_solid_color;
+        }
+
+        for (int32_t tile_top = dirty_rc_px.top;
+             tile_top < dirty_rc_px.bottom;
+             tile_top += kMaxDesktopPaintTileDimPx) {
+            const int32_t tile_bottom = (std::min)(dirty_rc_px.bottom, tile_top + kMaxDesktopPaintTileDimPx);
+
+            for (int32_t tile_left = dirty_rc_px.left;
+                 tile_left < dirty_rc_px.right;
+                 tile_left += kMaxDesktopPaintTileDimPx) {
+                const int32_t tile_right = (std::min)(dirty_rc_px.right, tile_left + kMaxDesktopPaintTileDimPx);
+                const RectI tile_rc_px{tile_left, tile_top, tile_right, tile_bottom};
+                const int32_t tile_w = tile_rc_px.Width();
+                const int32_t tile_h = tile_rc_px.Height();
+                if (tile_w <= 0 || tile_h <= 0) {
+                    continue;
+                }
+
+                const RectF tile_rc_dip{
+                    static_cast<float>(tile_rc_px.left) / scale,
+                    static_cast<float>(tile_rc_px.top) / scale,
+                    static_cast<float>(tile_rc_px.right) / scale,
+                    static_cast<float>(tile_rc_px.bottom) / scale,
+                };
+
+                const bool has_fg =
+                    has_active_overlay ||
+                    (grid_view_ != nullptr && grid_view_->HasForegroundContentInRect(tile_rc_dip));
+
+                // Fast Path: 0 D2D overhead & 0 GPU texture upload when tile only covers wallpaper
+                if (!has_fg && wallpaper_renderer_ != nullptr) {
+                    (void)wallpaper_renderer_->BlitMonitorWallpaperToDc(
+                        hdc_paint,
+                        monitor_info_.handle,
+                        tile_rc_px,
+                        tile_rc_px.TopLeft());
+                    continue;
+                }
+
+                if (!EnsureTileRenderResources() || ctx_.brushFontCache == nullptr) {
+                    if (wallpaper_renderer_ != nullptr) {
+                        (void)wallpaper_renderer_->BlitMonitorWallpaperToDc(
+                            hdc_paint,
+                            monitor_info_.handle,
+                            tile_rc_px,
+                            tile_rc_px.TopLeft());
+                    }
+                    continue;
+                }
+
+                // Prefer GDI BitBlt directly into the GDI-compatible 512x512 D2D target inside BeginDraw()
+                // so desktop tile wallpaper fills avoid repeated 1 MB CopyFromMemory/UpdateSubresource
+                // staging bursts that permanently expand GPU driver Write-Combine upload pools.
+                bool copied_wallpaper = false;
+                if (tile_gdi_interop_ == nullptr && wallpaper_renderer_ != nullptr) {
+                    copied_wallpaper = wallpaper_renderer_->CopyMonitorWallpaperRegionToBitmap(
+                        monitor_info_.handle,
+                        tile_rc_px,
+                        tile_target_bitmap_.Get(),
+                        PointI{0, 0});
+                }
+
+                tile_d2d_context_->SetTarget(tile_target_bitmap_.Get());
+                tile_d2d_context_->SetDpi(
+                    static_cast<float>(kDefaultSystemDpi),
+                    static_cast<float>(kDefaultSystemDpi));
+                tile_d2d_context_->BeginDraw();
+                tile_d2d_context_->SetTransform(D2D1::Matrix3x2F::Identity());
+
+                if (tile_gdi_interop_ != nullptr && wallpaper_renderer_ != nullptr) {
+                    HDC bg_hdc = nullptr;
+                    if (SUCCEEDED(tile_gdi_interop_->GetDC(D2D1_DC_INITIALIZE_MODE_CLEAR, &bg_hdc)) &&
+                        bg_hdc != nullptr) {
+                        copied_wallpaper = wallpaper_renderer_->BlitMonitorWallpaperToDc(
+                            bg_hdc,
+                            monitor_info_.handle,
+                            RectI{0, 0, tile_w, tile_h},
+                            tile_rc_px.TopLeft());
+                        RECT update_rc = copied_wallpaper
+                            ? RECT{0, 0, tile_w, tile_h}
+                            : RECT{0, 0, 0, 0};
+                        (void)tile_gdi_interop_->ReleaseDC(&update_rc);
+                    }
+                }
+
+                if (!copied_wallpaper) {
+                    tile_d2d_context_->Clear(D2D1::ColorF(
+                        fallback_color.r,
+                        fallback_color.g,
+                        fallback_color.b,
+                        fallback_color.a));
+                }
+
+                const D2D1_RECT_F clip_px = D2D1::RectF(
+                    0.0f,
+                    0.0f,
+                    static_cast<float>(tile_w),
+                    static_cast<float>(tile_h));
+                tile_d2d_context_->PushAxisAlignedClip(clip_px, D2D1_ANTIALIAS_MODE_ALIASED);
+
+                // Map DIPs directly to tile physical pixels: p_px = p_dip * scale - tile_origin_px.
+                // Subtracting exact integer pixel origins avoids `/ scale` binary float rounding drift
+                // between full-surface 512px tiles and partial per-item dirty rects (e.g. at 125% DPI).
+                tile_d2d_context_->SetTransform(D2D1::Matrix3x2F(
+                    scale,
+                    0.0f,
+                    0.0f,
+                    scale,
+                    -static_cast<float>(tile_rc_px.left),
+                    -static_cast<float>(tile_rc_px.top)));
+
+                {
+                    WallpaperRenderer::ScopedPrecompositedPass precomp_guard(wallpaper_renderer_);
+                    ui::PaintContext paint_ctx{};
+                    paint_ctx.dc = tile_d2d_context_.Get();
+                    paint_ctx.brushes = ctx_.brushFontCache;
+                    paint_ctx.textures = ctx_.texturePool;
+                    paint_ctx.engine = ctx_.renderEngine;
+                    paint_ctx.dpi = dpi;
+                    paint_ctx.scale_factor = scale;
+                    paint_ctx.clip_rect_dip = tile_rc_dip;
+                    paint_ctx.accumulated_opacity = 1.0f;
+
+                    widget_host_.PaintTree(paint_ctx);
+                }
+
+                tile_d2d_context_->SetTransform(D2D1::Matrix3x2F::Identity());
+                tile_d2d_context_->PopAxisAlignedClip();
+
+                bool blitted_to_window = false;
+                if (tile_gdi_interop_ != nullptr) {
+                    HDC d2d_hdc = nullptr;
+                    if (SUCCEEDED(tile_gdi_interop_->GetDC(D2D1_DC_INITIALIZE_MODE_COPY, &d2d_hdc)) &&
+                        d2d_hdc != nullptr) {
+                        blitted_to_window = ::BitBlt(
+                                                hdc_paint,
+                                                tile_rc_px.left,
+                                                tile_rc_px.top,
+                                                tile_w,
+                                                tile_h,
+                                                d2d_hdc,
+                                                0,
+                                                0,
+                                                SRCCOPY) != FALSE;
+                        RECT empty_sub_rc{0, 0, 0, 0};
+                        (void)tile_gdi_interop_->ReleaseDC(&empty_sub_rc);
+                    }
+                }
+
+                const HRESULT end_hr = tile_d2d_context_->EndDraw();
+                tile_d2d_context_->SetTarget(nullptr);
+
+                if (end_hr == D2DERR_RECREATE_TARGET ||
+                    end_hr == DXGI_ERROR_DEVICE_REMOVED ||
+                    end_hr == DXGI_ERROR_DEVICE_RESET) {
+                    ReleaseTileRenderResources();
+                    if (ctx_.renderEngine != nullptr) {
+                        (void)ctx_.renderEngine->HandleDeviceLost();
+                    }
+                    return;
+                }
+
+                if (!blitted_to_window && SUCCEEDED(end_hr) && EnsureCpuReadFallbackBitmap()) {
+                    const D2D1_POINT_2U dst_pt = D2D1::Point2U(0, 0);
+                    const D2D1_RECT_U src_rc = D2D1::RectU(
+                        0,
+                        0,
+                        static_cast<UINT32>(tile_w),
+                        static_cast<UINT32>(tile_h));
+                    if (SUCCEEDED(tile_cpu_read_bitmap_->CopyFromBitmap(
+                            &dst_pt,
+                            tile_target_bitmap_.Get(),
+                            &src_rc))) {
+                        D2D1_MAPPED_RECT mapped{};
+                        if (SUCCEEDED(tile_cpu_read_bitmap_->Map(D2D1_MAP_OPTIONS_READ, &mapped)) &&
+                            mapped.bits != nullptr && mapped.pitch >= static_cast<UINT32>(tile_w * 4)) {
+                            BITMAPINFO bmi{};
+                            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                            bmi.bmiHeader.biWidth = static_cast<LONG>(mapped.pitch / 4u);
+                            bmi.bmiHeader.biHeight = -static_cast<LONG>(tile_h);
+                            bmi.bmiHeader.biPlanes = 1;
+                            bmi.bmiHeader.biBitCount = 32;
+                            bmi.bmiHeader.biCompression = BI_RGB;
+                            (void)::SetDIBitsToDevice(
+                                hdc_paint,
+                                tile_rc_px.left,
+                                tile_rc_px.top,
+                                static_cast<DWORD>(tile_w),
+                                static_cast<DWORD>(tile_h),
+                                0,
+                                0,
+                                0,
+                                static_cast<UINT>(tile_h),
+                                mapped.bits,
+                                &bmi,
+                                DIB_RGB_COLORS);
+                            (void)tile_cpu_read_bitmap_->Unmap();
+                        }
+                    }
+                }
+            }
+        }
+
+        if (tile_d2d_context_ != nullptr && IsValid()) {
+            ::SetTimer(GetHwnd(), kIdleTileTrimTimerId, 1500u, nullptr);
+            idle_tile_trim_armed_ = true;
+        }
+    }
+
+    LRESULT HandleUacDesktopBackgroundRequest(size_t requested_bytes) noexcept {
+        if (wallpaper_renderer_ == nullptr || !IsValid()) {
+            return 0;
+        }
+
+        RECT rc{};
+        if (!::GetWindowRect(GetHwnd(), &rc)) {
+            return 0;
+        }
+        const int32_t w = rc.right - rc.left;
+        const int32_t h = rc.bottom - rc.top;
+        if (w <= 0 || h <= 0) {
+            return 0;
+        }
+
+        const uint64_t expected_bytes =
+            static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ull;
+        if (requested_bytes == 0 || static_cast<uint64_t>(requested_bytes) != expected_bytes) {
+            return 0;
+        }
+
+        HANDLE section = ::OpenFileMappingW(
+            FILE_MAP_READ | FILE_MAP_WRITE,
+            FALSE,
+            L"Local\\Microsoft-Windows-DesktopBackground");
+        if (section == nullptr) {
+            return 0;
+        }
+
+        HDC mem_dc = ::CreateCompatibleDC(nullptr);
+        if (mem_dc == nullptr) {
+            ::CloseHandle(section);
+            return 0;
+        }
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = h; // Positive = bottom-up 32bpp BI_RGB, matching consent.exe
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* bits = nullptr;
+        HBITMAP dib = ::CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, section, 0);
+        bool blitted = false;
+        if (dib != nullptr && bits != nullptr) {
+            HGDIOBJ old_bmp = ::SelectObject(mem_dc, dib);
+            if (old_bmp != nullptr && old_bmp != HGDI_ERROR) {
+                blitted = wallpaper_renderer_->BlitMonitorWallpaperToDc(
+                    mem_dc,
+                    monitor_info_.handle,
+                    RectI{0, 0, w, h},
+                    PointI{0, 0});
+                ::GdiFlush();
+                ::SelectObject(mem_dc, old_bmp);
+            }
+            ::DeleteObject(dib);
+        }
+
+        ::DeleteDC(mem_dc);
+        ::CloseHandle(section);
+        return blitted ? 1 : 0;
+    }
+
+    ShellHostContext ctx_{};
+    DesktopStateStore* state_store_{nullptr};
+    WallpaperRenderer* wallpaper_renderer_{nullptr};
+    shell_view::OleDragDropEngine* drag_drop_engine_{nullptr};
+    os::MonitorInfo monitor_info_{};
+    ResolvedMonitorHardwareId hw_id_{};
+
+    ui::WidgetHost widget_host_;
+    std::shared_ptr<DesktopGridView> grid_view_;
+
+    Microsoft::WRL::ComPtr<ID2D1DeviceContext> tile_d2d_context_;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> tile_target_bitmap_;
+    Microsoft::WRL::ComPtr<ID2D1GdiInteropRenderTarget> tile_gdi_interop_;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> tile_cpu_read_bitmap_;
+    uint64_t tile_device_generation_{0};
+    RectI pending_dirty_rect_px_{};
+
+    events::OcclusionState occlusion_state_{events::OcclusionState::Normal};
+    bool is_occluded_{false};
+    bool dirty_while_occluded_{false};
+    bool drop_target_registered_{false};
+    bool allow_bottom_zorder_change_{true};
+    bool idle_tile_trim_armed_{false};
+};
+
+// ============================================================================
+// DesktopModule: L4 IShellModule Implementation
+// ============================================================================
+
+class DesktopModule final : public IShellModule {
+public:
+    DesktopModule() = default;
+    ~DesktopModule() override {
+        Shutdown();
+    }
+
+    std::string_view GetModuleId() const noexcept override {
+        return "LiteShell.Module.Desktop";
+    }
+
+    bool Initialize(const ShellHostContext& ctx) override {
+        if (initialized_) {
+            return true;
+        }
+        ctx_ = ctx;
+
+        if (ctx_.configCenter != nullptr) {
+            I18n::SetLanguageByCode(ctx_.configCenter->GetConfig().general.language);
+        }
+
+        if (!state_store_.Initialize(ctx_.configCenter, ctx_.threadPool)) {
+            return false;
+        }
+
+        std::filesystem::path wp_cache_dir;
+        if (ctx_.configCenter != nullptr && !ctx_.configCenter->GetCacheDir().empty()) {
+            wp_cache_dir = ctx_.configCenter->GetCacheDir() / L"wallpaper";
+        }
+
+        if (!wallpaper_renderer_.Initialize(
+                ctx_.renderEngine,
+                ctx_.themeManager,
+                ctx_.threadPool,
+                ctx_.eventBus,
+                [this](HMONITOR ready_monitor) {
+                    OnWallpaperTextureReady(ready_monitor);
+                },
+                true,
+                std::move(wp_cache_dir))) {
+            return false;
+        }
+
+        (void)drag_drop_engine_.Initialize(
+            ctx_.fileOpEngine,
+            ctx_.pinnedMgr,
+            ctx_.eventBus);
+
+        if (ctx_.fileOpEngine != nullptr) {
+            ctx_.fileOpEngine->SetDesktopLayoutRestoreCallback(
+                [this](const std::vector<shell_view::DesktopGridCoordDelta>& deltas, bool is_undo) {
+                    OnRestoreDesktopLayoutCoordinates(deltas, is_undo);
+                });
+        }
+
+        SubscribeEvents();
+        initialized_ = true;
+        return true;
+    }
+
+    void Start() override {
+        if (!initialized_ || started_) {
+            return;
+        }
+        started_ = true;
+
+        std::vector<os::MonitorInfo> monitors = QueryInitialMonitors();
+        RebuildOrUpdateMonitorWindows(monitors);
+        ReconcileAndDistributeDesktopItems();
+    }
+
+    void OnConfigReloaded(ConfigReloadDomain domainMask) override {
+        if (!initialized_) {
+            return;
+        }
+
+        if (HasReloadDomain(domainMask, ConfigReloadDomain::Config)) {
+            if (ctx_.configCenter != nullptr) {
+                I18n::SetLanguageByCode(ctx_.configCenter->GetConfig().general.language);
+            }
+            for (auto& [mon, win] : monitor_windows_) {
+                (void)mon;
+                if (win != nullptr && win->GetGridView() != nullptr) {
+                    win->GetGridView()->RefreshCellGeometry();
+                }
+            }
+            ReconcileAndDistributeDesktopItems();
+            if (ctx_.desktopModel != nullptr) {
+                ctx_.desktopModel->RequestRefreshAsync();
+            }
+        }
+
+        if (HasReloadDomain(domainMask, ConfigReloadDomain::Theme)) {
+            for (auto& [mon, win] : monitor_windows_) {
+                (void)mon;
+                if (win != nullptr && win->GetGridView() != nullptr) {
+                    win->GetGridView()->RefreshCellGeometry();
+                }
+            }
+            wallpaper_renderer_.RefreshAllMonitors();
+            RepaintAllMonitorWindows(true);
+        }
+    }
+
+    void TrimResources() override {
+        wallpaper_renderer_.TrimInactiveTextures();
+        for (auto& [mon, win] : monitor_windows_) {
+            (void)mon;
+            if (win != nullptr) {
+                win->TrimTileResources();
+            }
+        }
+    }
+
+    void Shutdown() noexcept override {
+        if (!initialized_) {
+            return;
+        }
+
+        topology_sub_.Reset();
+        work_area_sub_.Reset();
+        occlusion_sub_.Reset();
+        namespace_sub_.Reset();
+        recycle_bin_sub_.Reset();
+        view_options_sub_.Reset();
+        theme_sub_.Reset();
+        device_lost_sub_.Reset();
+        assoc_changed_sub_.Reset();
+
+        if (ctx_.fileOpEngine != nullptr) {
+            ctx_.fileOpEngine->SetDesktopLayoutRestoreCallback(nullptr);
+        }
+
+        if (registered_shell_hwnd_ != nullptr) {
+            (void)os::ShellHooks::RegisterAsDesktopShellWindow(nullptr);
+            registered_shell_hwnd_ = nullptr;
+        }
+
+        for (auto& [mon, host_win] : monitor_windows_) {
+            (void)mon;
+            if (host_win != nullptr) {
+                host_win->ShutdownWindow();
+            }
+        }
+        monitor_windows_.clear();
+        registered_shell_hwnd_ = nullptr;
+
+        drag_drop_engine_.Shutdown();
+        wallpaper_renderer_.Shutdown();
+        state_store_.Shutdown();
+
+        started_ = false;
+        initialized_ = false;
+    }
+
+private:
+    void SubscribeEvents() {
+        if (ctx_.eventBus == nullptr) {
+            return;
+        }
+
+        topology_sub_ = ctx_.eventBus->SubscribeScoped<events::DisplayTopologyChangedEvent>(
+            [this](const events::DisplayTopologyChangedEvent& ev) {
+                OnDisplayTopologyChanged(ev);
+            });
+
+        work_area_sub_ = ctx_.eventBus->SubscribeScoped<events::WorkAreaChangedEvent>(
+            [this](const events::WorkAreaChangedEvent& ev) {
+                OnWorkAreaChanged(ev);
+            });
+
+        occlusion_sub_ = ctx_.eventBus->SubscribeScoped<events::MonitorOcclusionChangedEvent>(
+            [this](const events::MonitorOcclusionChangedEvent& ev) {
+                OnMonitorOcclusionChanged(ev);
+            });
+
+        namespace_sub_ = ctx_.eventBus->SubscribeScoped<events::DesktopNamespaceChangedEvent>(
+            [this](const events::DesktopNamespaceChangedEvent& ev) {
+                OnDesktopNamespaceChanged(ev);
+            });
+
+        recycle_bin_sub_ = ctx_.eventBus->SubscribeScoped<events::RecycleBinStateChangedEvent>(
+            [this](const events::RecycleBinStateChangedEvent& /*ev*/) {
+                ReconcileAndDistributeDesktopItems();
+            });
+
+        view_options_sub_ = ctx_.eventBus->SubscribeScoped<events::ShellViewOptionsChangedEvent>(
+            [this](const events::ShellViewOptionsChangedEvent& /*ev*/) {
+                ReconcileAndDistributeDesktopItems();
+            });
+
+        theme_sub_ = ctx_.eventBus->SubscribeScoped<events::ThemeAndMaterialChangedEvent>(
+            [this](const events::ThemeAndMaterialChangedEvent& ev) {
+                for (auto& [mon, win] : monitor_windows_) {
+                    (void)mon;
+                    if (win != nullptr && win->GetGridView() != nullptr) {
+                        win->GetGridView()->RefreshCellGeometry();
+                    }
+                }
+                if (ev.wallpaperChanged) {
+                    wallpaper_renderer_.RefreshAllMonitors();
+                }
+                RepaintAllMonitorWindows(true);
+            });
+
+        device_lost_sub_ = ctx_.eventBus->SubscribeScoped<events::D2DDeviceLostRecoveredEvent>(
+            [this](const events::D2DDeviceLostRecoveredEvent& /*ev*/) {
+                wallpaper_renderer_.OnDeviceLostRecovered();
+                for (auto& [mon, win] : monitor_windows_) {
+                    (void)mon;
+                    if (win != nullptr) {
+                        win->RecreateAfterDeviceLost();
+                    }
+                }
+            });
+
+        assoc_changed_sub_ = ctx_.eventBus->SubscribeScoped<events::FileAssociationChangedEvent>(
+            [this](const events::FileAssociationChangedEvent& /*ev*/) {
+                RepaintAllMonitorWindows(true);
+            });
+
+        icon_changed_sub_ = ctx_.eventBus->SubscribeScoped<events::ShellItemIconChangedEvent>(
+            [this](const events::ShellItemIconChangedEvent& ev) {
+                bool affects_desktop = ev.paths.empty();
+                if (!affects_desktop && ctx_.desktopModel != nullptr) {
+                    const std::wstring personal = ctx_.desktopModel->GetPersonalDesktopPath().wstring();
+                    const std::wstring pub = ctx_.desktopModel->GetPublicDesktopPath().wstring();
+                    auto is_desktop_or_child = [](const std::wstring& root, const std::wstring& candidate) -> bool {
+                        if (root.empty() || candidate.size() < root.size()) {
+                            return false;
+                        }
+                        if (::CompareStringOrdinal(
+                                candidate.data(),
+                                static_cast<int>(root.size()),
+                                root.data(),
+                                static_cast<int>(root.size()),
+                                TRUE) != CSTR_EQUAL) {
+                            return false;
+                        }
+                        if (candidate.size() == root.size()) {
+                            return true;
+                        }
+                        const wchar_t sep = candidate[root.size()];
+                        return sep == L'\\' || sep == L'/';
+                    };
+                    for (const auto& p : ev.paths) {
+                        if (is_desktop_or_child(personal, p) || is_desktop_or_child(pub, p)) {
+                            affects_desktop = true;
+                            break;
+                        }
+                    }
+                }
+                if (affects_desktop) {
+                    if (ctx_.desktopModel != nullptr) {
+                        ctx_.desktopModel->RequestRefreshAsync();
+                    }
+                    RepaintAllMonitorWindows(true);
+                }
+            });
+    }
+
+    [[nodiscard]] std::vector<os::MonitorInfo> QueryInitialMonitors() const {
+        if (ctx_.workAreaMgr != nullptr) {
+            const auto& mons = ctx_.workAreaMgr->GetMonitors();
+            if (!mons.empty()) {
+                return mons;
+            }
+        }
+
+        // Fallback single primary monitor descriptor if WorkAreaManager hasn't enumerated yet
+        os::MonitorInfo fallback{};
+        const POINT pt_zero{0, 0};
+        fallback.handle = ::MonitorFromPoint(pt_zero, MONITOR_DEFAULTTOPRIMARY);
+        fallback.device_name = L"PRIMARY_DISPLAY";
+        fallback.dpi = os::Win32Window::GetDpiForMonitorSafe(fallback.handle);
+        fallback.is_primary = true;
+
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (fallback.handle != nullptr && ::GetMonitorInfoW(fallback.handle, &mi)) {
+            fallback.device_name = mi.szDevice;
+            fallback.monitor_rect = os::Win32Window::FromWin32Rect(mi.rcMonitor);
+            fallback.work_area_rect = os::Win32Window::FromWin32Rect(mi.rcWork);
+            fallback.is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        } else {
+            const int32_t cx = ::GetSystemMetrics(SM_CXSCREEN);
+            const int32_t cy = ::GetSystemMetrics(SM_CYSCREEN);
+            fallback.monitor_rect = RectI{0, 0, cx, cy};
+            fallback.work_area_rect = fallback.monitor_rect;
+        }
+        fallback.is_portrait = fallback.monitor_rect.Height() > fallback.monitor_rect.Width();
+        return {fallback};
+    }
+
+    void RebuildOrUpdateMonitorWindows(const std::vector<os::MonitorInfo>& monitors) {
+        if (monitors.empty()) {
+            return;
+        }
+
+        std::vector<std::wstring> gdi_names;
+        gdi_names.reserve(monitors.size());
+        std::unordered_set<HMONITOR> active_handles;
+        active_handles.reserve(monitors.size());
+        for (const auto& m : monitors) {
+            gdi_names.push_back(m.device_name);
+            active_handles.insert(m.handle);
+        }
+
+        const std::vector<ResolvedMonitorHardwareId> resolved_hw_ids =
+            DesktopStateStore::ResolveMonitorHardwareIds(gdi_names);
+
+        // Destroy windows for disconnected monitors
+        for (auto it = monitor_windows_.begin(); it != monitor_windows_.end();) {
+            if (!active_handles.contains(it->first)) {
+                if (it->second != nullptr) {
+                    if (it->second->GetHwnd() == registered_shell_hwnd_) {
+                        registered_shell_hwnd_ = nullptr;
+                    }
+                    it->second->ShutdownWindow();
+                }
+                it = monitor_windows_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        if (registered_shell_hwnd_ != nullptr && !::IsWindow(registered_shell_hwnd_)) {
+            registered_shell_hwnd_ = nullptr;
+        }
+
+        // Create or update windows for active monitors
+        for (size_t idx = 0; idx < monitors.size(); ++idx) {
+            const auto& m = monitors[idx];
+            const ResolvedMonitorHardwareId hw_id = (idx < resolved_hw_ids.size())
+                ? resolved_hw_ids[idx]
+                : ResolvedMonitorHardwareId{.monitor_id = m.device_name, .hardware_instance_id = m.device_name};
+
+            auto it = monitor_windows_.find(m.handle);
+            if (it != monitor_windows_.end() && it->second != nullptr) {
+                it->second->UpdateMonitorTopology(m, hw_id);
+                if (m.is_primary && registered_shell_hwnd_ == nullptr) {
+                    const HWND existing_shell = ::GetShellWindow();
+                    if (existing_shell != nullptr && existing_shell != it->second->GetHwnd()) {
+                        DWORD shell_pid = 0;
+                        ::GetWindowThreadProcessId(existing_shell, &shell_pid);
+                        if (shell_pid != 0 && shell_pid != ::GetCurrentProcessId()) {
+                            (void)os::ShellHooks::DismissForeignExplorerShell(2000);
+                        }
+                    }
+                    if (os::ShellHooks::RegisterAsDesktopShellWindow(it->second->GetHwnd())) {
+                        registered_shell_hwnd_ = it->second->GetHwnd();
+                    }
+                }
+            } else {
+                auto host_win = std::make_unique<DesktopHostWindow>(
+                    ctx_,
+                    &state_store_,
+                    &wallpaper_renderer_,
+                    &drag_drop_engine_,
+                    m,
+                    hw_id,
+                    [this]() { ReconcileAndDistributeDesktopItems(); },
+                    [this](int32_t dir) { OnZoomTierStep(dir); },
+                    [this](shell_view::ShellSortField field, bool asc) { OnExplicitSortItems(field, asc); },
+                    [this](HMONITOR active_mon) { ClearSelectionExceptMonitor(active_mon); });
+
+                const bool should_claim_shell_window =
+                    m.is_primary && (registered_shell_hwnd_ == nullptr);
+                if (host_win->CreateAndBind(should_claim_shell_window, &registered_shell_hwnd_)) {
+                    monitor_windows_[m.handle] = std::move(host_win);
+                }
+            }
+        }
+    }
+
+    void ClearSelectionExceptMonitor(HMONITOR active_monitor) {
+        for (auto& [mon, win] : monitor_windows_) {
+            if (mon != active_monitor && win != nullptr && win->GetGridView() != nullptr) {
+                win->GetGridView()->ClearSelection();
+            }
+        }
+    }
+
+    [[nodiscard]] std::vector<MonitorGridCapacity> CollectActiveMonitorCapacities(
+        const DesktopViewState& view_state) {
+        std::vector<MonitorGridCapacity> capacities;
+        capacities.reserve(monitor_windows_.size());
+        for (auto& [mon, win] : monitor_windows_) {
+            (void)mon;
+            if (win != nullptr && win->GetGridView() != nullptr) {
+                win->GetGridView()->SyncViewMetricsForCapacity(view_state);
+                capacities.push_back(win->GetGridView()->GetGridCapacity());
+            }
+        }
+        return capacities;
+    }
+
+    void ReconcileAndDistributeDesktopItems() {
+        if (ctx_.desktopModel == nullptr || monitor_windows_.empty()) {
+            return;
+        }
+
+        const DesktopViewState view_state = state_store_.GetViewState();
+        std::vector<shell_view::ShellNamespaceItem> raw_items =
+            ctx_.desktopModel->GetSortedItems(view_state.sort_by, view_state.sort_ascending);
+
+        const std::vector<MonitorGridCapacity> capacities = CollectActiveMonitorCapacities(view_state);
+        if (capacities.empty()) {
+            return;
+        }
+
+        std::vector<ResolvedDesktopItemPlacement> placements =
+            state_store_.ResolvePlacementsForMonitors(raw_items, capacities);
+
+        std::unordered_map<HMONITOR, std::vector<DesktopCellVisualItem>> per_monitor_items;
+        for (size_t i = 0; i < raw_items.size() && i < placements.size(); ++i) {
+            DesktopCellVisualItem cell_item{};
+            cell_item.item = std::move(raw_items[i]);
+            cell_item.placement = std::move(placements[i]);
+            const HMONITOR target_mon = cell_item.placement.active_monitor;
+            per_monitor_items[target_mon].push_back(std::move(cell_item));
+        }
+
+        for (auto& [mon, win] : monitor_windows_) {
+            if (win == nullptr || win->GetGridView() == nullptr) {
+                continue;
+            }
+            auto it = per_monitor_items.find(mon);
+            if (it != per_monitor_items.end()) {
+                win->GetGridView()->SetMonitorItems(std::move(it->second), view_state);
+            } else {
+                win->GetGridView()->SetMonitorItems({}, view_state);
+            }
+            win->RenderFrameIfNeeded(false);
+        }
+    }
+
+    void OnZoomTierStep(int32_t direction) {
+        if (state_store_.StepIconSizeTier(direction)) {
+            ReconcileAndDistributeDesktopItems();
+        }
+    }
+
+    void OnExplicitSortItems(shell_view::ShellSortField field, bool ascending) {
+        if (ctx_.desktopModel == nullptr || monitor_windows_.empty()) {
+            return;
+        }
+
+        const DesktopViewState view_state = state_store_.GetViewState();
+        const std::vector<MonitorGridCapacity> capacities = CollectActiveMonitorCapacities(view_state);
+        if (!capacities.empty()) {
+            const auto sorted = ctx_.desktopModel->GetSortedItems(field, ascending);
+            state_store_.ReassignSortedOrderAcrossMonitors(sorted, capacities);
+        }
+        ReconcileAndDistributeDesktopItems();
+    }
+
+    void OnRestoreDesktopLayoutCoordinates(
+        const std::vector<shell_view::DesktopGridCoordDelta>& deltas,
+        bool is_undo) {
+        if (ctx_.desktopModel == nullptr) {
+            return;
+        }
+        const DesktopViewState view_state = state_store_.GetViewState();
+        const std::vector<MonitorGridCapacity> capacities = CollectActiveMonitorCapacities(view_state);
+        const auto items = ctx_.desktopModel->GetItemsSnapshot();
+        state_store_.ApplyLayoutCoordinateDeltas(deltas, is_undo, items, capacities);
+        ReconcileAndDistributeDesktopItems();
+    }
+
+    void OnWallpaperTextureReady(HMONITOR ready_monitor) {
+        auto it = monitor_windows_.find(ready_monitor);
+        if (it != monitor_windows_.end() && it->second != nullptr) {
+            it->second->OnWallpaperReady();
+        } else {
+            for (auto& [mon, win] : monitor_windows_) {
+                (void)mon;
+                if (win != nullptr) {
+                    win->OnWallpaperReady();
+                }
+            }
+        }
+    }
+
+    void RepaintAllMonitorWindows(bool full_surface) {
+        for (auto& [mon, win] : monitor_windows_) {
+            (void)mon;
+            if (win != nullptr) {
+                win->RequestRepaint(full_surface);
+                win->RenderFrameIfNeeded(full_surface);
+            }
+        }
+    }
+
+    void OnDisplayTopologyChanged(const events::DisplayTopologyChangedEvent& ev) {
+        if (!started_) {
+            return;
+        }
+
+        std::vector<os::MonitorInfo> monitors;
+        if (ctx_.workAreaMgr != nullptr && !ctx_.workAreaMgr->GetMonitors().empty()) {
+            monitors = ctx_.workAreaMgr->GetMonitors();
+        } else {
+            monitors.reserve(ev.monitors.size());
+            for (const auto& desc : ev.monitors) {
+                os::MonitorInfo info{};
+                info.handle = desc.monitor;
+                info.device_name = desc.deviceId;
+                info.monitor_rect = os::Win32Window::FromWin32Rect(desc.physicalRect);
+                info.work_area_rect = os::Win32Window::FromWin32Rect(desc.workAreaRect);
+                info.dpi = desc.dpi;
+                info.is_primary = desc.isPrimary;
+                info.is_portrait = desc.isPortrait;
+                monitors.push_back(std::move(info));
+            }
+        }
+
+        RebuildOrUpdateMonitorWindows(monitors);
+        ReconcileAndDistributeDesktopItems();
+    }
+
+    void OnWorkAreaChanged(const events::WorkAreaChangedEvent& ev) {
+        if (!started_) {
+            return;
+        }
+        const RectI new_wa = os::Win32Window::FromWin32Rect(ev.newWorkArea);
+        if (ev.monitor != nullptr) {
+            auto it = monitor_windows_.find(ev.monitor);
+            if (it != monitor_windows_.end() && it->second != nullptr) {
+                it->second->UpdateWorkArea(new_wa);
+            }
+        } else if (ctx_.workAreaMgr != nullptr) {
+            for (const auto& m : ctx_.workAreaMgr->GetMonitors()) {
+                auto it = monitor_windows_.find(m.handle);
+                if (it != monitor_windows_.end() && it->second != nullptr) {
+                    it->second->UpdateWorkArea(m.work_area_rect);
+                }
+            }
+        }
+        ReconcileAndDistributeDesktopItems();
+    }
+
+    void OnMonitorOcclusionChanged(const events::MonitorOcclusionChangedEvent& ev) {
+        if (ev.monitor == nullptr) {
+            return;
+        }
+        auto it = monitor_windows_.find(ev.monitor);
+        if (it != monitor_windows_.end() && it->second != nullptr) {
+            it->second->SetOcclusionState(ev.state);
+        }
+    }
+
+    void OnDesktopNamespaceChanged(const events::DesktopNamespaceChangedEvent& ev) {
+        switch (ev.kind) {
+            case events::DesktopChangeKind::ItemRenamed:
+                // In-place coordinate key migration on rename
+                // (including renames performed inside the File Manager's "Desktop" view!)
+                (void)state_store_.MigrateItemKeyOnRename(
+                    ev.isPublicDesktop,
+                    ev.oldName,
+                    ev.newName);
+                break;
+
+            case events::DesktopChangeKind::ItemRemoved:
+                // Record short-lived tombstone so Office / code editor atomic
+                // save (delete old + rename temp to original name) reclaims exact coordinates!
+                state_store_.RecordRemovedItemTombstone(
+                    ev.isPublicDesktop,
+                    ev.oldName);
+                break;
+
+            default:
+                break;
+        }
+
+        if ( started_ ) {
+            ReconcileAndDistributeDesktopItems();
+        }
+    }
+
+    ShellHostContext ctx_{};
+    bool initialized_{false};
+    bool started_{false};
+    HWND registered_shell_hwnd_{nullptr};
+
+    DesktopStateStore state_store_;
+    WallpaperRenderer wallpaper_renderer_;
+    shell_view::OleDragDropEngine drag_drop_engine_;
+    std::unordered_map<HMONITOR, std::unique_ptr<DesktopHostWindow>> monitor_windows_;
+
+    core::EventBus::ScopedSubscription topology_sub_;
+    core::EventBus::ScopedSubscription work_area_sub_;
+    core::EventBus::ScopedSubscription occlusion_sub_;
+    core::EventBus::ScopedSubscription namespace_sub_;
+    core::EventBus::ScopedSubscription recycle_bin_sub_;
+    core::EventBus::ScopedSubscription view_options_sub_;
+    core::EventBus::ScopedSubscription theme_sub_;
+    core::EventBus::ScopedSubscription device_lost_sub_;
+    core::EventBus::ScopedSubscription assoc_changed_sub_;
+    core::EventBus::ScopedSubscription icon_changed_sub_;
+};
+
+} // namespace desktop
+
+std::unique_ptr<IShellModule> CreateDesktopModule() {
+    return std::make_unique<desktop::DesktopModule>();
+}
+
+} // namespace liteshell::modules

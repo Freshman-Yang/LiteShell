@@ -1,0 +1,209 @@
+#pragma once
+
+#include "os/pch.h"
+#include "os/window/Win32Window.h"
+#include "core/bus/EventBus.h"
+#include "core/bus/IShellModule.h"
+#include "core/render/SwapChainSurface.h"
+#include "ui/Widget.h"
+#include "WindowTracker.h"
+
+namespace liteshell::modules::taskbar {
+
+// ============================================================================
+// 3.2.4 TaskbarContextMenus: Four-Area Taskbar Context Menu System
+// 1. Start Button Right-Click / Win+X Super Menu (3 groups + Power/Session)
+// 2. App Icon Right-Click Menu (Strictly distinguishes Running vs Not-Running)
+// 3. Taskbar Blank Area Right-Click Menu (Task Manager + 3-State Mutual Exclusion)
+// ============================================================================
+
+class TaskbarContextMenus : public os::Win32Window {
+public:
+    using VisibilityModeChangedCallback =
+        std::function<void(events::TaskbarVisibilityMode new_mode)>;
+    using VisibilityChangedCallback = std::function<void(bool visible)>;
+    using HoverStateChangedCallback = std::function<void(bool hovered)>;
+    using StartAnchorProviderCallback = std::function<RectI(HMONITOR* out_monitor)>;
+
+    inline static constexpr float kMenuWidthWinXDip = 156.0f;
+    inline static constexpr float kMenuWidthSubmenuDip = 104.0f;
+    inline static constexpr float kMenuWidthAppDip = 160.0f;
+    inline static constexpr float kMenuWidthBlankDip = 148.0f;
+    inline static constexpr float kItemHeightDip = 32.0f;
+    inline static constexpr float kSeparatorHeightDip = 9.0f;
+    inline static constexpr float kOuterPaddingDip = 6.0f;
+    inline static constexpr float kItemCornerRadiusDip = 5.0f;
+    inline static constexpr float kFlyoutGapFromTaskbarDip = 8.0f;
+
+    TaskbarContextMenus();
+    ~TaskbarContextMenus() noexcept override;
+
+    bool Initialize(
+        const ShellHostContext& ctx,
+        WindowTracker* window_tracker);
+
+    void Shutdown() noexcept;
+
+    // 1. Start Button Right-Click / Win+X Super Menu
+    void ShowStartWinXMenu(
+        const RectI& start_button_screen_rect,
+        PointI screen_pt,
+        HMONITOR monitor,
+        bool toggle_if_open = false);
+
+    // 2. Application Icon Right-Click Menu
+    void ShowAppGroupMenu(
+        const TaskbarAppGroup& group,
+        const RectI& button_screen_rect,
+        PointI screen_pt,
+        HMONITOR monitor);
+
+    enum class StatusAreaMenuTarget : uint8_t {
+        Network = 0,
+        Volume,
+        Battery,
+        Clock,
+    };
+
+    // 3. Taskbar Blank Area Right-Click Menu
+    void ShowBlankAreaMenu(
+        PointI screen_pt,
+        HMONITOR monitor,
+        events::TaskbarVisibilityMode current_mode);
+
+    // 4. Status Area Right-Click Menu (Network / Volume / Battery / Clock)
+    void ShowStatusAreaMenu(
+        StatusAreaMenuTarget target,
+        const RectI& anchor_screen_rect,
+        PointI screen_pt,
+        HMONITOR monitor);
+
+    void DismissMenu() noexcept;
+    [[nodiscard]] bool IsMenuOpen() const noexcept { return is_open_ && IsVisible(); }
+
+    // Pure helper implementing the 3-state mutually exclusive checkbox logic
+    [[nodiscard]] static constexpr events::TaskbarVisibilityMode ComputeNextVisibilityMode(
+        events::TaskbarVisibilityMode current_mode,
+        events::TaskbarVisibilityMode clicked_toggle) noexcept {
+        if (clicked_toggle == events::TaskbarVisibilityMode::AutoHide) {
+            return (current_mode == events::TaskbarVisibilityMode::AutoHide)
+                       ? events::TaskbarVisibilityMode::AlwaysVisible
+                       : events::TaskbarVisibilityMode::AutoHide;
+        }
+        if (clicked_toggle == events::TaskbarVisibilityMode::HalfHidden) {
+            return (current_mode == events::TaskbarVisibilityMode::HalfHidden)
+                       ? events::TaskbarVisibilityMode::AlwaysVisible
+                       : events::TaskbarVisibilityMode::HalfHidden;
+        }
+        return events::TaskbarVisibilityMode::AlwaysVisible;
+    }
+
+    void ApplyThemeAndMaterial();
+    void OnDeviceLostRecovered();
+
+    void SetVisibilityModeChangedCallback(VisibilityModeChangedCallback cb) {
+        vis_mode_changed_cb_ = std::move(cb);
+    }
+    void SetVisibilityChangedCallback(VisibilityChangedCallback cb) {
+        visibility_changed_cb_ = std::move(cb);
+    }
+    void SetHoverStateChangedCallback(HoverStateChangedCallback cb) {
+        hover_changed_cb_ = std::move(cb);
+    }
+    void SetStartAnchorProviderCallback(StartAnchorProviderCallback cb) {
+        start_anchor_provider_cb_ = std::move(cb);
+    }
+
+protected:
+    std::optional<LRESULT> HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) override;
+    void OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) override;
+    void OnPaint() override;
+
+private:
+    enum class ActiveMenuKind : uint8_t {
+        None = 0,
+        WinXMenu,
+        AppGroupMenu,
+        BlankAreaMenu,
+        StatusAreaMenu,
+    };
+
+    struct MenuItemEntry {
+        bool is_separator = false;
+        std::wstring label;
+        std::wstring shortcut_hint;
+        core::FluentIconGlyph icon = core::FluentIconGlyph::Document;
+        bool has_icon = false;
+        bool is_checked = false;
+        bool is_danger = false;
+        RectF item_rect_dip{};
+        std::function<void()> on_invoke;
+        std::vector<MenuItemEntry> submenu_items;
+    };
+
+    class MenuListWidget;
+    class SubmenuPopupWindow;
+
+    bool EnsureWindowAndSurface();
+    bool EnsureSubmenuWindow();
+    void OpenSubmenuForIndex(size_t parent_index);
+    void CloseSubmenu() noexcept;
+    [[nodiscard]] bool IsScreenPointInOpenSubmenuKeepAliveRegion(PointI screen_pt) const noexcept;
+    void ReconcileSubmenuWithCursorScreenPoint(PointI screen_pt);
+    void NotifyCombinedHoverState();
+
+    void OpenMenuInternal(
+        ActiveMenuKind kind,
+        float menu_width_dip,
+        PointI anchor_pt,
+        const RectI& anchor_rect,
+        HMONITOR monitor);
+    void LayoutItemsAndPositionWindow(
+        float menu_width_dip,
+        PointI anchor_pt,
+        const RectI& anchor_rect,
+        HMONITOR monitor);
+    void PaintMenuFrame();
+
+    // Action executors
+    void LaunchPreferredTerminal(bool as_admin);
+    void LaunchGroupInstance(const TaskbarAppGroup& group, bool as_admin);
+    void OpenGroupFileLocation(const TaskbarAppGroup& group);
+    void TogglePinGroupToStartMenu(const TaskbarAppGroup& group);
+    void TogglePinGroupToTaskbar(const TaskbarAppGroup& group);
+    static void CloseAllGroupWindowsGracefully(const TaskbarAppGroup& group) noexcept;
+    static void ForceTerminateGroupProcesses(const TaskbarAppGroup& group) noexcept;
+
+    ShellHostContext ctx_{};
+    WindowTracker* window_tracker_ = nullptr;
+
+    bool is_open_ = false;
+    bool backdrop_active_ = false;
+    bool is_mouse_inside_ = false;
+    bool is_submenu_hovered_ = false;
+    ActiveMenuKind active_kind_ = ActiveMenuKind::None;
+    HMONITOR active_monitor_ = nullptr;
+    RectI active_anchor_rect_{};
+    RectI target_bounds_px_{};
+
+    std::vector<MenuItemEntry> items_;
+    std::optional<size_t> hovered_index_;
+    std::optional<size_t> pressed_index_;
+    std::optional<size_t> open_submenu_parent_index_;
+    PointI last_observed_cursor_pt_{-32000, -32000};
+    std::unique_ptr<SubmenuPopupWindow> submenu_window_;
+
+    core::SwapChainSurface surface_;
+    ui::WidgetHost widget_host_;
+    std::shared_ptr<MenuListWidget> list_widget_;
+
+    EventBus::ScopedSubscription dismiss_all_sub_;
+    EventBus::ScopedSubscription toggle_flyout_sub_;
+
+    VisibilityModeChangedCallback vis_mode_changed_cb_;
+    VisibilityChangedCallback visibility_changed_cb_;
+    HoverStateChangedCallback hover_changed_cb_;
+    StartAnchorProviderCallback start_anchor_provider_cb_;
+};
+
+} // namespace liteshell::modules::taskbar

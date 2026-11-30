@@ -1,0 +1,475 @@
+#pragma once
+
+#include "os/pch.h"
+#include "os/system/PowerAndSession.h"
+#include "core/config/ThemeManager.h"
+#include "core/render/RenderEngine.h"
+
+namespace liteshell::core {
+
+// ============================================================================
+// 4.1.2 Semantic Theme Brush Roles (Updated In-Place on Theme Change)
+// ============================================================================
+
+enum class ThemeBrushRole : uint8_t {
+    BgPrimary = 0,
+    BgSurface,
+    BgElevated,
+    TextPrimary,
+    TextSecondary,
+    TextDisabled,
+    BorderSubtle,
+    BorderFocus,
+    Accent,
+    AccentLight,
+    AccentDark,
+    AccentSubtle,
+    AccentText,
+    Danger,
+    Warning,
+    Success,
+    WallpaperFallback,
+    HoverOverlay,
+    PressedOverlay,
+    SelectionFill,
+    Transparent,
+    White,
+    Black,
+    Count
+};
+
+// ============================================================================
+// 4.1.2 Semantic Typography Format Roles
+// ============================================================================
+
+enum class TextFormatRole : uint8_t {
+    Caption = 0,     // 12 DIP Regular
+    Body,            // 14 DIP Regular (base_font_size_dip)
+    BodyStrong,      // 14 DIP SemiBold
+    Subtitle,        // 16 DIP SemiBold
+    Title,           // 20 DIP SemiBold
+    Header,          // 24 DIP Bold
+    Monospace,       // 13 DIP Consolas
+    IconSmall,       // 12 DIP Centered Segoe Fluent Icons
+    IconRegular,     // 16 DIP Centered Segoe Fluent Icons
+    IconMedium,      // 20 DIP Centered Segoe Fluent Icons
+    IconLarge,       // 24 DIP Centered Segoe Fluent Icons
+    Count
+};
+
+// ============================================================================
+// 4.1.2 System Native Vector Icon Glyphs (Segoe Fluent Icons / MDL2 Assets)
+// ============================================================================
+
+enum class FluentIconGlyph : wchar_t {
+    None               = 0x0000,
+
+    // Taskbar & Start Menu
+    WindowsLogo        = 0xE782,
+    GlobalNavButton    = 0xE700,
+    Search             = 0xE721,
+    TaskView           = 0xE7C4,
+    Settings           = 0xE713,
+    PowerButton        = 0xE7E8,
+    Lock               = 0xE72E,
+    SignOut            = 0xF3B1,
+    Sleep              = 0xE708,
+    Hibernate          = 0xE823,
+    Restart            = 0xE777,
+    Pin                = 0xE718,
+    Unpin              = 0xE77A,
+    Pinned             = 0xE840,
+    ShieldAdmin        = 0xEA18,
+
+    // Chevrons & Window Chrome
+    ChevronUp          = 0xE70E,
+    ChevronDown        = 0xE70D,
+    ChevronLeft        = 0xE76B,
+    ChevronRight       = 0xE76C,
+    ArrowUp            = 0xE74A,
+    ArrowDown          = 0xE74B,
+    ArrowLeft          = 0xE72B,
+    ArrowRight         = 0xE72A,
+    ChromeMinimize     = 0xE921,
+    ChromeMaximize     = 0xE922,
+    ChromeRestore      = 0xE923,
+    ChromeClose        = 0xE8BB,
+    Cancel             = 0xE711,
+    Add                = 0xE710,
+    More               = 0xE712,
+    CheckMark          = 0xE73E,
+
+    // Quick Settings, Status Area & OSD
+    Wifi               = 0xE701,
+    WifiOff            = 0xEB5E,
+    NetworkEthernet    = 0xE839,
+    NetworkOffline     = 0xEB55,
+    Bluetooth          = 0xE702,
+    MobileHotspot      = 0xE88A,
+    AirplaneMode       = 0xE709,
+    VolumeMute         = 0xE74F,
+    Volume0            = 0xE992,
+    Volume1            = 0xE993,
+    Volume2            = 0xE994,
+    Volume3            = 0xE995,
+    AudioOutput        = 0xE7F5,
+    Brightness         = 0xE706,
+    Battery0            = 0xE850,
+    Battery5            = 0xE855,
+    Battery10           = 0xE83F,
+    BatteryCharging     = 0xE85E,
+    LightningBolt       = 0xE945,
+    BatterySaver        = 0xEC0A, // Sustainable (two leaves, Win11 24H2 Energy Saver)
+    MobBattery0         = 0xEBA0, // 0xEBA0..0xEBAA: Full-width taskbar battery 0%..100% (11 steps)
+    MobBattery10        = 0xEBAA,
+    MobBatteryCharging0 = 0xEBAB, // 0xEBAB..0xEBB5: Full-width taskbar charging battery 0%..100%
+    MobBatteryCharging10= 0xEBB5,
+    MobBatterySaver0    = 0xEBB6, // 0xEBB6..0xEBC0: Full-width taskbar saver battery 0%..100%
+    MobBatterySaver10   = 0xEBC0,
+    RotationLock        = 0xE755, // Circular rotation arrow with padlock
+    Calendar           = 0xE787,
+    Clock              = 0xE823,
+
+    // Media SMTC Controls
+    MediaPlay          = 0xE768,
+    MediaPause         = 0xE769,
+    MediaPrevious      = 0xE892,
+    MediaNext          = 0xE893,
+    MusicNote          = 0xEC4F,
+
+    // File Manager, Desktop & Context Menu
+    Folder             = 0xE8B7,
+    FolderOpen         = 0xE838,
+    OpenInNewWindow    = 0xE8A7,
+    Document           = 0xE8A5,
+    DesktopMonitor     = 0xE7F4,
+    Download           = 0xE896,
+    Pictures           = 0xEB9F,
+    Video              = 0xE714,
+    ThisPC             = 0xEC4E,
+    HardDrive          = 0xEDA2,
+    RecycleBinEmpty    = 0xE74D,
+    RecycleBinFull     = 0xE74D,
+    UserFolder         = 0xE77B,
+    NetworkGlobe       = 0xE774,
+    ShortcutArrow      = 0xE71B,
+    Refresh            = 0xE72C,
+    Copy               = 0xE8C8,
+    Cut                = 0xE8C6,
+    Paste              = 0xE77F,
+    Delete             = 0xE74D,
+    Rename             = 0xE8AC,
+    NewFolder          = 0xE8F4,
+    Properties         = 0xE946,
+    Sort               = 0xE8CB,
+    ViewGrid           = 0xF0E2,
+    ViewList           = 0xE8FD,
+    PreviewPane        = 0xE89F,
+    Terminal           = 0xE756,
+
+    // Plugins & Status Badges
+    ClipboardList      = 0xF0E3,
+    Calculator         = 0xE8EF,
+    Info               = 0xE946,
+    Warning            = 0xE7BA,
+    ErrorBadge         = 0xEA39,
+    Ringer             = 0xEA8F,
+    RingerSilent       = 0xE7ED,
+    RedEye             = 0xE7B3,
+    Hide               = 0xED1A,
+    Headphone          = 0xE7F6,
+    Keyboard           = 0xE765,
+    Mouse              = 0xE962,
+    CellPhone          = 0xE8EA,
+    Print              = 0xE749,
+    Devices            = 0xE772,
+    ProjectScreen      = 0xEBC6,
+    SecondScreen       = 0xE7F4, // External display monitor
+    DuplicateScreen    = 0xF57D,
+    CastConnect        = 0xEC15, // Wireless cast screen with broadcast waves
+    NightLight         = 0xF08C, // Win11 native half-warm sun (distinct from Dark/Light moon)
+    KeepAwake          = 0xEC32, // Coffee cup (modern keep-awake glyph)
+    Microphone         = 0xE720,
+    MicOff             = 0xEC54,
+    VolumeMixer        = 0xE9E9,
+    ThemeContrast      = 0xE7A1,
+    Personalize        = 0xE771, // Win11 native Personalize brush icon
+    ThemeSun           = 0xE706, // Light mode sun
+    ThemeMoon          = 0xEC46, // Dark mode soft crescent moon
+};
+
+[[nodiscard]] constexpr FluentIconGlyph ResolveBatteryIconGlyph(
+    const os::BatteryStatusSnapshot& bat) noexcept {
+    const uint32_t pct = (bat.percent <= 100u) ? bat.percent : 100u;
+    uint32_t level = 10u;
+    if (pct <= 3u) {
+        level = 0u;
+    } else if (pct >= 96u) {
+        level = 10u;
+    } else {
+        level = std::clamp<uint32_t>((pct + 5u) / 10u, 1u, 9u);
+    }
+
+    if (bat.ac_online || bat.is_charging ||
+        bat.visual_state == os::BatteryVisualState::Charging ||
+        bat.visual_state == os::BatteryVisualState::PluggedInNotCharging ||
+        bat.visual_state == os::BatteryVisualState::PluggedInFull) {
+        return static_cast<FluentIconGlyph>(
+            static_cast<wchar_t>(FluentIconGlyph::MobBatteryCharging0) +
+            static_cast<wchar_t>(level));
+    }
+
+    if (bat.battery_saver || bat.visual_state == os::BatteryVisualState::DischargingSaver) {
+        return static_cast<FluentIconGlyph>(
+            static_cast<wchar_t>(FluentIconGlyph::MobBatterySaver0) +
+            static_cast<wchar_t>(level));
+    }
+
+    return static_cast<FluentIconGlyph>(
+        static_cast<wchar_t>(FluentIconGlyph::MobBattery0) +
+        static_cast<wchar_t>(level));
+}
+
+[[nodiscard]] constexpr ThemeBrushRole ResolveBatteryBrushRole(
+    const os::BatteryStatusSnapshot& bat) noexcept {
+    if (bat.visual_state == os::BatteryVisualState::DischargingCritical ||
+        bat.visual_state == os::BatteryVisualState::DischargingLow) {
+        return ThemeBrushRole::Danger;
+    }
+    if (bat.battery_saver || bat.visual_state == os::BatteryVisualState::DischargingSaver) {
+        return ThemeBrushRole::Warning;
+    }
+    if (bat.visual_state == os::BatteryVisualState::Charging) {
+        return ThemeBrushRole::Success;
+    }
+    return ThemeBrushRole::TextPrimary;
+}
+
+// ============================================================================
+// BrushAndFontCache: In-Place Theme Brush Pool, DWrite Format Cache & Fluent Icons
+// ============================================================================
+
+class BrushAndFontCache {
+public:
+    static constexpr size_t kMaxCustomSolidBrushes = 256;
+    static constexpr size_t kMaxCustomTextFormats = 128;
+
+    BrushAndFontCache();
+    ~BrushAndFontCache();
+
+    BrushAndFontCache(const BrushAndFontCache&) = delete;
+    BrushAndFontCache& operator=(const BrushAndFontCache&) = delete;
+
+    // Binds to RenderEngine and ThemeManager, creates all semantic brushes and
+    // text formats, and hooks ThemeManager::SetBrushUpdateCallback for in-place updates.
+    bool Initialize(RenderEngine* render_engine, ThemeManager* theme_manager = nullptr);
+
+    void Shutdown() noexcept;
+
+    [[nodiscard]] bool IsInitialized() const noexcept {
+        return initialized_.load(std::memory_order_acquire);
+    }
+
+    // ------------------------------------------------------------------------
+    // In-Place Theme Update & Device Lost Recovery
+    // ------------------------------------------------------------------------
+
+    // Updates all semantic solid-color brushes in-place via ID2D1SolidColorBrush::SetColor.
+    // Rebuilds typography formats only if font families or base font size changed.
+    void UpdateFromTheme(const ResolvedTheme& theme);
+
+    // Rebuilds CJK font fallback chain, locale-bound text formats, and clears cached layouts on UI language switch.
+    void RefreshForLanguageChange();
+
+    // Recreates all GPU brushes on the new D2D device after Device Lost recovery.
+    bool RecreateDeviceResources();
+
+    // ------------------------------------------------------------------------
+    // Semantic & Custom Brush Accessors
+    // ------------------------------------------------------------------------
+
+    [[nodiscard]] ID2D1SolidColorBrush* GetBrush(ThemeBrushRole role) const noexcept;
+    [[nodiscard]] ColorRgba GetBrushColor(ThemeBrushRole role) const noexcept;
+
+    // Retrieves or creates a cached solid-color brush for an arbitrary RGBA color.
+    [[nodiscard]] ID2D1SolidColorBrush* GetOrCreateSolidBrush(const ColorRgba& color);
+
+    // Creates a linear gradient brush on the shared D2D context.
+    [[nodiscard]] Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> CreateLinearGradientBrush(
+        const PointF& start_point,
+        const PointF& end_point,
+        const ColorRgba& start_color,
+        const ColorRgba& end_color) const;
+
+    // ------------------------------------------------------------------------
+    // Typography & TextFormat / TextLayout Accessors
+    // ------------------------------------------------------------------------
+
+    [[nodiscard]] IDWriteTextFormat* GetTextFormat(TextFormatRole role) const noexcept;
+
+    // Returns the resolved vector icon font family ("Segoe Fluent Icons" or fallback "Segoe MDL2 Assets").
+    [[nodiscard]] std::wstring GetResolvedIconFontFamily() const;
+
+    // Returns the shared controlled CJK font fallback chain (or nullptr if unavailable).
+    [[nodiscard]] Microsoft::WRL::ComPtr<IDWriteFontFallback> GetCjkFontFallback() const noexcept;
+
+    [[nodiscard]] IDWriteTextFormat* GetOrCreateTextFormat(
+        std::wstring_view font_family,
+        float font_size_dip,
+        DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT text_align = DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT para_align = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING wrapping = DWRITE_WORD_WRAPPING_NO_WRAP);
+
+    [[nodiscard]] IDWriteTextFormat* GetOrCreateIconFormat(float icon_size_dip);
+
+    // Creates a DirectWrite text layout with optional single-line ellipsis trimming.
+    [[nodiscard]] Microsoft::WRL::ComPtr<IDWriteTextLayout> CreateTextLayout(
+        std::wstring_view text,
+        IDWriteTextFormat* format,
+        float max_width_dip,
+        float max_height_dip,
+        bool enable_ellipsis_trimming = true) const;
+
+    [[nodiscard]] Microsoft::WRL::ComPtr<IDWriteTextLayout> CreateTextLayout(
+        std::wstring_view text,
+        TextFormatRole role,
+        float max_width_dip,
+        float max_height_dip,
+        bool enable_ellipsis_trimming = true) const;
+
+    // Retrieves or creates a cached read-only DirectWrite text layout (LRU-bounded).
+    // Callers must NOT mutate the returned IDWriteTextLayout (use CreateTextLayout if mutating ranges/alignment).
+    [[nodiscard]] Microsoft::WRL::ComPtr<IDWriteTextLayout> GetOrCreateTextLayout(
+        std::wstring_view text,
+        IDWriteTextFormat* format,
+        float max_width_dip,
+        float max_height_dip,
+        bool enable_ellipsis_trimming = true);
+
+    [[nodiscard]] Microsoft::WRL::ComPtr<IDWriteTextLayout> GetOrCreateTextLayout(
+        std::wstring_view text,
+        TextFormatRole role,
+        float max_width_dip,
+        float max_height_dip,
+        bool enable_ellipsis_trimming = true);
+
+    void ClearTextLayoutCache() noexcept;
+    [[nodiscard]] size_t GetCachedTextLayoutCount() const noexcept;
+
+    // ------------------------------------------------------------------------
+    // Segoe Fluent Icons Vector Glyph Rendering Helpers
+    // ------------------------------------------------------------------------
+
+    void DrawWindowsStartLogo(
+        ID2D1RenderTarget* render_target,
+        const RectF& bounds_dip,
+        ID2D1Brush* brush,
+        float logo_size_dip = 18.0f) const noexcept;
+
+    void DrawWindowsStartLogo(
+        ID2D1RenderTarget* render_target,
+        const RectF& bounds_dip,
+        ThemeBrushRole color_role,
+        float logo_size_dip = 18.0f) const noexcept {
+        DrawWindowsStartLogo(render_target, bounds_dip, GetBrush(color_role), logo_size_dip);
+    }
+
+    // Draws the authentic 4-quadrant shaded Windows 11 Start Menu logo using cached accent brushes.
+    void DrawWindowsStartLogoShaded(
+        ID2D1RenderTarget* render_target,
+        const RectF& bounds_dip,
+        float logo_size_dip = 18.5f,
+        bool brighten_active = false);
+
+    // Draws a modern Windows 11 24H2 horizontal pill vector battery (~23.5 x 11.0 DIP)
+    // with translucent inner track, proportional rounded fill bar, and crisp AC bolt badge.
+    void DrawModernBatteryIcon(
+        ID2D1RenderTarget* render_target,
+        const RectF& bounds_dip,
+        const os::BatteryStatusSnapshot& bat,
+        uint32_t dpi = 96,
+        float opacity = 1.0f,
+        float target_width_dip = 18.75f);
+
+    void DrawIconGlyph(
+        ID2D1RenderTarget* render_target,
+        wchar_t glyph_code,
+        const RectF& bounds_dip,
+        ID2D1Brush* brush,
+        float icon_size_dip = 16.0f);
+
+    void DrawIconGlyph(
+        ID2D1RenderTarget* render_target,
+        FluentIconGlyph glyph,
+        const RectF& bounds_dip,
+        ID2D1Brush* brush,
+        float icon_size_dip = 16.0f) {
+        DrawIconGlyph(render_target, static_cast<wchar_t>(glyph), bounds_dip, brush, icon_size_dip);
+    }
+
+    void DrawIconGlyph(
+        ID2D1RenderTarget* render_target,
+        FluentIconGlyph glyph,
+        const RectF& bounds_dip,
+        ThemeBrushRole brush_role,
+        float icon_size_dip = 16.0f) {
+        DrawIconGlyph(render_target, static_cast<wchar_t>(glyph), bounds_dip, GetBrush(brush_role), icon_size_dip);
+    }
+
+private:
+    void ComputeRoleColors(const ResolvedTheme& theme, std::array<ColorRgba, static_cast<size_t>(ThemeBrushRole::Count)>& out_colors) const noexcept;
+    bool RebuildSemanticTextFormats(const ResolvedTheme& theme);
+    [[nodiscard]] std::wstring ResolveInstalledPrimaryFontFamily(std::wstring_view preferred_family) const;
+    [[nodiscard]] std::wstring ResolveInstalledIconFontFamily(std::wstring_view preferred_family) const;
+    [[nodiscard]] Microsoft::WRL::ComPtr<IDWriteFontFallback> BuildCjkFontFallback(
+        std::wstring_view preferred_cjk_family) const;
+
+    RenderEngine* render_engine_{nullptr};
+    ThemeManager* theme_manager_{nullptr};
+    uint64_t recovery_listener_id_{0};
+    std::atomic<bool> initialized_{false};
+
+    mutable std::shared_mutex cache_mutex_;
+    ResolvedTheme active_theme_;
+    std::wstring resolved_primary_font_family_{L"Segoe UI Variable Text"};
+    std::wstring resolved_icon_font_family_{L"Segoe Fluent Icons"};
+    Microsoft::WRL::ComPtr<IDWriteFontFallback> cjk_font_fallback_;
+
+    std::array<ColorRgba, static_cast<size_t>(ThemeBrushRole::Count)> role_colors_{};
+    std::array<Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>, static_cast<size_t>(ThemeBrushRole::Count)> semantic_brushes_{};
+    std::unordered_map<uint32_t, Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>> custom_solid_brushes_;
+    std::unordered_map<uint32_t, Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>> previous_solid_brushes_;
+
+    std::array<Microsoft::WRL::ComPtr<IDWriteTextFormat>, static_cast<size_t>(TextFormatRole::Count)> semantic_formats_{};
+    std::array<Microsoft::WRL::ComPtr<IDWriteTextFormat>, static_cast<size_t>(TextFormatRole::Count)> previous_semantic_formats_{};
+    std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<IDWriteTextFormat>> custom_formats_;
+    std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<IDWriteTextFormat>> previous_formats_;
+
+    inline static constexpr size_t kMaxCachedTextLayouts = 512;
+    struct CachedTextLayoutEntry {
+        uint64_t key_hash{0};
+        std::wstring text;
+        Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
+        int32_t quantized_width{0};
+        int32_t quantized_height{0};
+        bool enable_ellipsis_trimming{false};
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+        std::list<uint64_t>::iterator lru_iterator;
+    };
+    std::list<uint64_t> text_layout_lru_;
+    std::unordered_map<uint64_t, CachedTextLayoutEntry> text_layout_cache_;
+
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> battery_bolt_geometry_;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> battery_bolt_cutout_geometry_;
+};
+
+} // namespace liteshell::core
+
+namespace liteshell {
+using core::BrushAndFontCache;
+using core::FluentIconGlyph;
+using core::TextFormatRole;
+using core::ThemeBrushRole;
+} // namespace liteshell

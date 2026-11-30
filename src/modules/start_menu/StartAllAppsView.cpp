@@ -1,0 +1,1842 @@
+#include "os/pch.h"
+#include "StartAllAppsView.h"
+
+#include "common/Hash.h"
+#include "common/I18n.h"
+#include "core/render/BrushAndFontCache.h"
+#include "core/text/PinyinMatcher.h"
+#include "shell_view/IconExtractionPipeline.h"
+
+#include <KnownFolders.h>
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <shlobj.h>
+#include <unordered_map>
+
+namespace liteshell::modules {
+
+namespace {
+
+[[nodiscard]] wchar_t ToLowerAsciiFast(wchar_t ch) noexcept {
+    return (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch + 32) : ch;
+}
+
+[[nodiscard]] std::wstring ToLowerPath(std::wstring_view path) {
+    std::wstring out(path);
+    for (wchar_t& ch : out) {
+        if (ch == L'/') {
+            ch = L'\\';
+        } else if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch + 32);
+        }
+    }
+    while (out.size() > 3 && out.back() == L'\\') {
+        out.pop_back();
+    }
+    return out;
+}
+
+[[nodiscard]] std::wstring ToLowerUnicode(std::wstring_view text) {
+    std::wstring out(text);
+    for (wchar_t& ch : out) {
+        if (ch < 0x80) {
+            ch = ToLowerAsciiFast(ch);
+        } else if (ch < 0x3000) {
+            ch = static_cast<wchar_t>(reinterpret_cast<uintptr_t>(
+                ::CharLowerW(reinterpret_cast<LPWSTR>(static_cast<uintptr_t>(ch)))));
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] wchar_t ResolveBucketLetter(
+    std::wstring_view display_name,
+    std::wstring_view pinyin) noexcept {
+    size_t pos = 0;
+    while (pos < display_name.size() && display_name[pos] == L' ') {
+        ++pos;
+    }
+    if (pos < display_name.size()) {
+        const wchar_t first = display_name[pos];
+        if (first >= L'A' && first <= L'Z') {
+            return first;
+        }
+        if (first >= L'a' && first <= L'z') {
+            return static_cast<wchar_t>(first - 32);
+        }
+        if (!pinyin.empty()) {
+            const wchar_t p0 = pinyin[0];
+            if (p0 >= L'A' && p0 <= L'Z') {
+                return p0;
+            }
+            if (p0 >= L'a' && p0 <= L'z') {
+                return static_cast<wchar_t>(p0 - 32);
+            }
+        }
+        if (const char* syl = core::PinyinMatcher::GetHanziSyllable(first);
+            syl != nullptr && syl[0] != '\0') {
+            const char c0 = syl[0];
+            if (c0 >= 'A' && c0 <= 'Z') {
+                return static_cast<wchar_t>(c0);
+            }
+            if (c0 >= 'a' && c0 <= 'z') {
+                return static_cast<wchar_t>(c0 - 32);
+            }
+        }
+    }
+    return L'#';
+}
+
+[[nodiscard]] constexpr int32_t BucketToIndex(wchar_t bucket) noexcept {
+    if (bucket >= L'A' && bucket <= L'Z') {
+        return 1 + static_cast<int32_t>(bucket - L'A');
+    }
+    return 0;
+}
+
+[[nodiscard]] constexpr wchar_t IndexToBucket(int32_t index) noexcept {
+    if (index >= 1 && index <= 26) {
+        return static_cast<wchar_t>(L'A' + (index - 1));
+    }
+    return L'#';
+}
+
+[[nodiscard]] std::wstring ResolveKnownFolderLower(REFKNOWNFOLDERID id) {
+    PWSTR raw = nullptr;
+    if (FAILED(::SHGetKnownFolderPath(id, 0, nullptr, &raw)) || raw == nullptr) {
+        return {};
+    }
+    std::wstring res = ToLowerPath(raw);
+    ::CoTaskMemFree(raw);
+    return res;
+}
+
+[[nodiscard]] std::wstring BuildSortKeyLower(
+    std::wstring_view name,
+    std::wstring_view pinyin) {
+    if (!pinyin.empty()) {
+        return ToLowerUnicode(pinyin);
+    }
+    std::wstring generated = core::PinyinMatcher::GetCamelPinyin(name);
+    if (!generated.empty()) {
+        return ToLowerUnicode(generated);
+    }
+    return ToLowerUnicode(name);
+}
+
+[[nodiscard]] bool IsWordChar(wchar_t ch) noexcept {
+    return (ch >= L'a' && ch <= L'z') ||
+           (ch >= L'A' && ch <= L'Z') ||
+           (ch >= L'0' && ch <= L'9') ||
+           ch >= 0x00C0;
+}
+
+[[nodiscard]] bool IsNumericToken(std::wstring_view tok) noexcept {
+    if (tok.empty()) {
+        return false;
+    }
+    for (wchar_t ch : tok) {
+        if (ch < L'0' || ch > L'9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Extracts lowercase tokens (splitting on punctuation & camelCase boundaries) and compact alnum/CJK form.
+void TokenizeNameForHeuristic(
+    std::wstring_view raw,
+    std::vector<std::wstring>& out_tokens,
+    std::wstring& out_compact) {
+    out_tokens.clear();
+    out_compact.clear();
+
+    std::wstring cur;
+    wchar_t prev_raw = 0;
+    for (wchar_t ch : raw) {
+        if (!IsWordChar(ch)) {
+            if (!cur.empty()) {
+                out_tokens.push_back(std::move(cur));
+                cur.clear();
+            }
+            prev_raw = 0;
+            continue;
+        }
+
+        // Split camelCase boundary (e.g. "OriginPro" -> "origin", "pro"; "FileManager" -> "file", "manager")
+        const bool is_upper = (ch >= L'A' && ch <= L'Z');
+        const bool prev_lower = (prev_raw >= L'a' && prev_raw <= L'z');
+        if (is_upper && prev_lower && !cur.empty()) {
+            out_tokens.push_back(std::move(cur));
+            cur.clear();
+        }
+
+        const wchar_t lower = (ch < 0x80) ? ToLowerAsciiFast(ch) : ch;
+        cur.push_back(lower);
+        out_compact.push_back(lower);
+        prev_raw = ch;
+    }
+    if (!cur.empty()) {
+        out_tokens.push_back(std::move(cur));
+    }
+}
+
+[[nodiscard]] std::wstring ExtractExeStemLower(const shell_view::CatalogAppEntry& entry) {
+    const std::wstring& src = !entry.target_exe_path.empty() ? entry.target_exe_path : entry.action_path;
+    if (src.empty()) {
+        return {};
+    }
+    const size_t slash = src.find_last_of(L"\\/");
+    const std::wstring_view file = (slash == std::wstring::npos) ? std::wstring_view(src) : std::wstring_view(src).substr(slash + 1);
+    const size_t dot = file.find_last_of(L'.');
+    const std::wstring_view stem = (dot == std::wstring_view::npos) ? file : file.substr(0, dot);
+    return ToLowerUnicode(stem);
+}
+
+[[nodiscard]] bool HasExeExtension(std::wstring_view path) noexcept {
+    if (path.size() < 4) {
+        return false;
+    }
+    const std::wstring_view tail = path.substr(path.size() - 4);
+    return ToLowerAsciiFast(tail[0]) == L'.' &&
+           ToLowerAsciiFast(tail[1]) == L'e' &&
+           ToLowerAsciiFast(tail[2]) == L'x' &&
+           ToLowerAsciiFast(tail[3]) == L'e';
+}
+
+[[nodiscard]] bool ContainsToken(
+    const std::vector<std::wstring>& tokens,
+    std::wstring_view needle) noexcept {
+    for (const auto& t : tokens) {
+        if (t == needle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] size_t SelectPrimaryFolderChildIndex(
+    std::wstring_view folder_name,
+    const std::vector<shell_view::CatalogAppEntry>& children,
+    const std::vector<size_t>& child_subdepths) {
+    if (children.size() <= 1) {
+        return 0;
+    }
+
+    static constexpr std::wstring_view kFolderFillerTokens[] = {
+        L"lab", L"labs", L"inc", L"corp", L"corporation", L"software",
+        L"technologies", L"technology", L"systems", L"system", L"studio",
+        L"studios", L"group", L"ltd", L"llc", L"co", L"company", L"suite",
+        L"tools", L"utilities", L"utility", L"apps", L"applications",
+        L"programs", L"windows", L"microsoft",
+    };
+
+    static constexpr std::wstring_view kHeavyPenaltyTokens[] = {
+        L"uninstall", L"uninstaller", L"remove", L"updater", L"update", L"updates",
+        L"help", L"manual", L"manuals", L"doc", L"docs", L"documentation",
+        L"readme", L"changelog", L"faq", L"faqs", L"license", L"licensing",
+        L"activate", L"activation", L"register", L"registration", L"repair",
+        L"troubleshoot", L"feedback", L"bug", L"crash", L"diagnostic",
+        L"diagnostics", L"safemode", L"benchmark", L"sample", L"samples",
+        L"demo", L"tutorial", L"website", L"homepage", L"online", L"support",
+        L"forum",
+    };
+    static constexpr std::wstring_view kHeavyPenaltySubstrings[] = {
+        L"check for update", L"release notes", L"what's new", L"whats new",
+        L"safe mode", L"report a bug",
+        L"卸载", L"卸載", L"更新", L"升级", L"升級", L"帮助", L"幫助",
+        L"手册", L"手冊", L"文档", L"文檔", L"说明", L"說明", L"许可", L"許可",
+        L"激活", L"注册", L"註冊", L"修复", L"修復", L"反馈", L"反饋",
+        L"诊断", L"診斷", L"安全模式", L"示例", L"教程", L"官网", L"官網",
+        L"主页", L"主頁", L"支持",
+    };
+
+    static constexpr std::wstring_view kModeratePenaltyTokens[] = {
+        L"powershell", L"terminal", L"console", L"cmd", L"shell", L"bash",
+        L"prompt", L"config", L"configure", L"configuration", L"settings",
+        L"setting", L"setup", L"installer", L"wizard", L"manager", L"monitor",
+        L"service", L"services", L"server", L"daemon", L"agent", L"helper",
+        L"utility", L"utilities", L"tool", L"tools", L"viewer", L"inspector",
+        L"debugger", L"profiler", L"compiler", L"sdk", L"cli", L"idle", L"pip",
+        L"env", L"environment", L"reset", L"clean", L"cleaner", L"migration",
+        L"import", L"export", L"converter",
+    };
+    static constexpr std::wstring_view kModeratePenaltySubstrings[] = {
+        L"command prompt", L"developer command", L"developer powershell",
+        L"命令行", L"终端", L"終端", L"配置", L"设置", L"設置",
+        L"向导", L"嚮導", L"管理器", L"服务", L"服務", L"助手",
+        L"工具", L"清理", L"重置",
+    };
+
+    static constexpr std::wstring_view kGenericHostExeStems[] = {
+        L"cmd", L"powershell", L"pwsh", L"explorer", L"rundll32", L"mmc",
+        L"wscript", L"cscript", L"mshta", L"hh", L"notepad", L"wordpad",
+        L"control", L"conhost", L"msiexec",
+    };
+
+    const std::wstring folder_lower = ToLowerUnicode(folder_name);
+    std::vector<std::wstring> folder_tokens;
+    std::wstring folder_compact;
+    TokenizeNameForHeuristic(folder_name, folder_tokens, folder_compact);
+
+    std::vector<std::wstring> core_folder_tokens;
+    for (const auto& t : folder_tokens) {
+        if (t.size() < 2 || IsNumericToken(t)) {
+            continue;
+        }
+        bool is_filler = false;
+        for (const auto f : kFolderFillerTokens) {
+            if (t == f) {
+                is_filler = true;
+                break;
+            }
+        }
+        if (!is_filler) {
+            core_folder_tokens.push_back(t);
+        }
+    }
+    if (core_folder_tokens.empty()) {
+        for (const auto& t : folder_tokens) {
+            if (!t.empty() && !IsNumericToken(t)) {
+                core_folder_tokens.push_back(t);
+            }
+        }
+    }
+    if (core_folder_tokens.empty()) {
+        core_folder_tokens = folder_tokens;
+    }
+
+    size_t best_index = 0;
+    int best_score = INT_MIN;
+
+    std::vector<std::wstring> child_tokens;
+    std::wstring child_compact;
+
+    for (size_t i = 0; i < children.size(); ++i) {
+        const auto& child = children[i];
+        const std::wstring child_lower = ToLowerUnicode(child.name);
+        TokenizeNameForHeuristic(child.name, child_tokens, child_compact);
+        const std::wstring exe_stem = ExtractExeStemLower(child);
+
+        int score = 0;
+
+        // A. Similarity to folder name / brand tokens
+        if (!folder_compact.empty() && !child_compact.empty()) {
+            if (child_compact == folder_compact) {
+                score += 120;
+            } else if (child_compact.starts_with(folder_compact)) {
+                score += 95;
+            } else if (folder_compact.starts_with(child_compact) && child_compact.size() >= 3) {
+                score += 90;
+            }
+        }
+
+        int core_matches = 0;
+        bool first_token_exact = false;
+        bool first_token_prefix = false;
+        for (const auto& core : core_folder_tokens) {
+            bool matched_this_core = false;
+            if (!child_tokens.empty()) {
+                const auto& c0 = child_tokens[0];
+                if (c0 == core) {
+                    first_token_exact = true;
+                    matched_this_core = true;
+                } else if (core.size() >= 3 && (c0.starts_with(core) || core.starts_with(c0))) {
+                    first_token_prefix = true;
+                    matched_this_core = true;
+                }
+            }
+            if (!matched_this_core) {
+                for (const auto& ct : child_tokens) {
+                    if (ct == core || (core.size() >= 3 && ct.starts_with(core))) {
+                        matched_this_core = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched_this_core && core.size() >= 3 && child_compact.find(core) != std::wstring::npos) {
+                matched_this_core = true;
+            }
+            if (matched_this_core) {
+                ++core_matches;
+            }
+        }
+
+        if (first_token_exact) {
+            score += 85;
+        } else if (first_token_prefix) {
+            score += 75;
+        } else if (core_matches > 0) {
+            score += 55;
+        }
+        if (core_matches > 1) {
+            score += (std::min)(core_matches - 1, 3) * 15;
+        }
+
+        // Target executable stem matching folder core token
+        bool is_generic_host_exe = false;
+        if (!exe_stem.empty()) {
+            for (const auto g : kGenericHostExeStems) {
+                if (exe_stem == g) {
+                    is_generic_host_exe = true;
+                    break;
+                }
+            }
+            if (is_generic_host_exe) {
+                score -= 40;
+            } else {
+                for (const auto& core : core_folder_tokens) {
+                    if (core.size() >= 3 &&
+                        (exe_stem == core || exe_stem.starts_with(core))) {
+                        score += 45;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (HasExeExtension(child.target_exe_path) || HasExeExtension(child.action_path)) {
+            score += 15;
+        }
+
+        // B. Auxiliary / secondary tool penalties (skip if folder name itself contains the word)
+        bool heavy_hit = false;
+        for (const auto kw : kHeavyPenaltyTokens) {
+            if (!ContainsToken(folder_tokens, kw) &&
+                (ContainsToken(child_tokens, kw) || (!exe_stem.empty() && exe_stem.find(kw) != std::wstring::npos))) {
+                heavy_hit = true;
+                break;
+            }
+        }
+        if (!heavy_hit) {
+            for (const auto sub : kHeavyPenaltySubstrings) {
+                if (folder_lower.find(sub) == std::wstring::npos &&
+                    child_lower.find(sub) != std::wstring::npos) {
+                    heavy_hit = true;
+                    break;
+                }
+            }
+        }
+        if (heavy_hit) {
+            score -= 110;
+        }
+
+        bool mod_hit = false;
+        for (const auto kw : kModeratePenaltyTokens) {
+            if (!ContainsToken(folder_tokens, kw) && ContainsToken(child_tokens, kw)) {
+                mod_hit = true;
+                break;
+            }
+        }
+        if (!mod_hit) {
+            for (const auto sub : kModeratePenaltySubstrings) {
+                if (folder_lower.find(sub) == std::wstring::npos &&
+                    child_lower.find(sub) != std::wstring::npos) {
+                    mod_hit = true;
+                    break;
+                }
+            }
+        }
+        if (mod_hit) {
+            score -= 55;
+        }
+
+        // C. Folder depth & name conciseness tie-breakers
+        if (i < child_subdepths.size() && child_subdepths[i] == 0) {
+            score += 15;
+        }
+        if (child_tokens.size() > 2) {
+            score -= static_cast<int>((std::min)(child_tokens.size() - 2, static_cast<size_t>(8))) * 2;
+        }
+        if (child.name.find(L'(') != std::wstring::npos || child.name.find(L'[') != std::wstring::npos) {
+            const bool is_arch_paren =
+                child_lower.find(L"64-bit") != std::wstring::npos ||
+                child_lower.find(L"32-bit") != std::wstring::npos ||
+                child_lower.find(L"x64") != std::wstring::npos ||
+                child_lower.find(L"arm64") != std::wstring::npos;
+            score -= is_arch_paren ? 2 : 6;
+        }
+
+        if (score > best_score) {
+            best_score = score;
+            best_index = i;
+        }
+    }
+
+    return best_index;
+}
+
+} // namespace
+
+// ============================================================================
+// StartHeaderBarView
+// ============================================================================
+
+StartHeaderBarView::StartHeaderBarView() {
+    SetId("start.header");
+    SetFocusable(false);
+}
+
+void StartHeaderBarView::SetActiveView(StartMenuSubView view) {
+    if (active_view_ != view) {
+        active_view_ = view;
+        button_hovered_ = false;
+        button_pressed_ = false;
+        Invalidate();
+    }
+}
+
+RectF StartHeaderBarView::ComputeButtonRectLocal() const noexcept {
+    const RectF local = GetLocalBounds();
+    if (local.IsEmpty()) {
+        return RectF{};
+    }
+    const float btn_w = (active_view_ == StartMenuSubView::Pinned) ? 88.0f : 72.0f;
+    const float btn_h = kButtonHeightDip;
+    const float right = (std::max)(local.left + btn_w, local.right - (kHorizontalPaddingDip - 10.0f));
+    const float left = right - btn_w;
+    const float top = (std::max)(local.top + 8.0f, local.bottom - btn_h - 8.0f);
+    return RectF::FromXYWH(left, top, btn_w, btn_h);
+}
+
+void StartHeaderBarView::OnPaint(const ui::PaintContext& ctx) {
+    if (!ctx.IsValid()) {
+        return;
+    }
+    const RectF local = GetLocalBounds();
+    if (local.IsEmpty()) {
+        return;
+    }
+
+    const std::wstring_view title_text = (active_view_ == StartMenuSubView::Pinned)
+        ? TrZhEn(L"已固定", L"Pinned")
+        : TrZhEn(L"全部应用", L"All apps");
+
+    const RectF btn_rc = ComputeButtonRectLocal();
+    const float row_top = btn_rc.IsEmpty()
+        ? (std::max)(local.top + 8.0f, local.bottom - kButtonHeightDip - 8.0f)
+        : btn_rc.top;
+    const float row_h = btn_rc.IsEmpty() ? kButtonHeightDip : btn_rc.Height();
+
+    // 1. Left Title (aligned cleanly with grid & All Apps content column)
+    if (auto* title_brush = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
+        if (auto fmt = ctx.brushes->GetOrCreateTextFormat(
+                L"Segoe UI Variable Text",
+                14.5f,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                DWRITE_WORD_WRAPPING_NO_WRAP)) {
+            const float title_left = local.left + kHorizontalPaddingDip;
+            const float title_w = (std::max)(40.0f, btn_rc.left - title_left - 12.0f);
+            if (auto layout = ctx.brushes->GetOrCreateTextLayout(
+                    title_text, fmt, title_w, row_h, false)) {
+                ctx.dc->DrawTextLayout(
+                    D2D1::Point2F(title_left, row_top),
+                    layout.Get(),
+                    title_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+        }
+    }
+
+    // 2. Right Borderless Ghost Action ("全部应用 >" / "< 返回")
+    //    Resting state has no background box or border; hover/press shows a soft rounded pill.
+    if (!btn_rc.IsEmpty()) {
+        if (button_pressed_ || button_hovered_) {
+            ID2D1Brush* pill_br = ctx.brushes->GetBrush(
+                button_pressed_ ? core::ThemeBrushRole::PressedOverlay : core::ThemeBrushRole::HoverOverlay);
+            if (pill_br != nullptr) {
+                const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+                    D2D1::RectF(btn_rc.left, btn_rc.top, btn_rc.right, btn_rc.bottom),
+                    6.0f,
+                    6.0f);
+                ctx.dc->FillRoundedRectangle(rr, pill_br);
+            }
+        }
+
+        ColorRgba fg_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::TextPrimary);
+        fg_col.a *= (button_pressed_ ? 0.68f : (button_hovered_ ? 1.0f : 0.80f)) * ctx.accumulated_opacity;
+        auto* fg_brush = ctx.brushes->GetOrCreateSolidBrush(fg_col);
+        if (fg_brush != nullptr) {
+            if (active_view_ == StartMenuSubView::Pinned) {
+                const std::wstring_view btn_label = TrZhEn(L"全部应用", L"All apps");
+                if (auto fmt = ctx.brushes->GetOrCreateTextFormat(
+                        L"Segoe UI Variable Text",
+                        12.5f,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_TEXT_ALIGNMENT_TRAILING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                        DWRITE_WORD_WRAPPING_NO_WRAP)) {
+                    const float text_w = (std::max)(20.0f, btn_rc.Width() - 26.0f);
+                    if (auto layout = ctx.brushes->GetOrCreateTextLayout(
+                            btn_label, fmt, text_w, btn_rc.Height(), false)) {
+                        ctx.dc->DrawTextLayout(
+                            D2D1::Point2F(btn_rc.left + 4.0f, btn_rc.top),
+                            layout.Get(),
+                            fg_brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    }
+                }
+                const RectF icon_rc = RectF::FromXYWH(btn_rc.right - 20.0f, btn_rc.top, 12.0f, btn_rc.Height());
+                ctx.brushes->DrawIconGlyph(
+                    ctx.dc, core::FluentIconGlyph::ChevronRight, icon_rc, fg_brush, 10.0f);
+            } else {
+                const RectF icon_rc = RectF::FromXYWH(btn_rc.left + 8.0f, btn_rc.top, 12.0f, btn_rc.Height());
+                ctx.brushes->DrawIconGlyph(
+                    ctx.dc, core::FluentIconGlyph::ChevronLeft, icon_rc, fg_brush, 10.0f);
+
+                const std::wstring_view btn_label = TrZhEn(L"返回", L"Back");
+                if (auto fmt = ctx.brushes->GetOrCreateTextFormat(
+                        L"Segoe UI Variable Text",
+                        12.5f,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                        DWRITE_WORD_WRAPPING_NO_WRAP)) {
+                    const float text_w = (std::max)(20.0f, btn_rc.Width() - 26.0f);
+                    if (auto layout = ctx.brushes->GetOrCreateTextLayout(
+                            btn_label, fmt, text_w, btn_rc.Height(), false)) {
+                        ctx.dc->DrawTextLayout(
+                            D2D1::Point2F(btn_rc.left + 24.0f, btn_rc.top),
+                            layout.Get(),
+                            fg_brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void StartHeaderBarView::OnMouseMove(ui::MouseEvent& event) {
+    const bool hit = ComputeButtonRectLocal().Contains(event.local_pos_dip);
+    if (hit != button_hovered_) {
+        button_hovered_ = hit;
+        Invalidate();
+    }
+}
+
+void StartHeaderBarView::OnMouseLeave(ui::MouseEvent& event) {
+    (void)event;
+    if (button_hovered_ || button_pressed_) {
+        button_hovered_ = false;
+        button_pressed_ = false;
+        Invalidate();
+    }
+}
+
+void StartHeaderBarView::OnMouseDown(ui::MouseEvent& event) {
+    if (event.button != ui::MouseButton::Left) {
+        return;
+    }
+    if (ComputeButtonRectLocal().Contains(event.local_pos_dip)) {
+        button_pressed_ = true;
+        CaptureMouse();
+        Invalidate();
+        event.handled = true;
+    }
+}
+
+void StartHeaderBarView::OnMouseUp(ui::MouseEvent& event) {
+    if (event.button != ui::MouseButton::Left || !button_pressed_) {
+        return;
+    }
+    const bool inside = ComputeButtonRectLocal().Contains(event.local_pos_dip);
+    button_pressed_ = false;
+    ReleaseMouseCapture();
+    Invalidate();
+    event.handled = true;
+    if (inside && on_toggle_subview_) {
+        on_toggle_subview_();
+    }
+}
+
+void StartHeaderBarView::OnMouseCaptureLost() {
+    if (button_pressed_) {
+        button_pressed_ = false;
+        Invalidate();
+    }
+}
+
+// ============================================================================
+// StartAllAppsView
+// ============================================================================
+
+StartAllAppsView::StartAllAppsView() {
+    SetId("start.all_apps");
+    SetFocusable(true);
+    bucket_row_index_.fill(-1);
+}
+
+StartAllAppsView::~StartAllAppsView() {
+    ReleaseAllMemory();
+}
+
+void StartAllAppsView::BindServices(
+    shell_view::AppCatalogBridge* app_catalog,
+    shell_view::IconExtractionPipeline* icon_pipeline,
+    core::TextureResourcePool* texture_pool,
+    core::ConfigCenter* config_center) {
+    app_catalog_ = app_catalog;
+    icon_pipeline_ = icon_pipeline;
+    texture_pool_ = texture_pool;
+    config_center_ = config_center;
+}
+
+void StartAllAppsView::EnsureLoaded() {
+    if (!is_loaded_ || catalog_dirty_) {
+        LoadFromCatalog(false);
+    }
+}
+
+void StartAllAppsView::LoadFromCatalog(bool preserve_state) {
+    if (!preserve_state) {
+        expanded_folder_keys_.clear();
+        scroll_offset_dip_ = 0.0f;
+        jump_overlay_active_ = false;
+        hovered_row_ = -1;
+        pressed_row_ = -1;
+        selected_row_ = -1;
+        hovered_jump_tile_ = -1;
+        pressed_jump_tile_ = -1;
+    }
+
+    pending_icon_keys_.clear();
+
+    std::vector<shell_view::CatalogAppEntry> raw_entries;
+    bool indexing = false;
+    if (app_catalog_ != nullptr) {
+        (void)app_catalog_->QueryInstalledApps(raw_entries, indexing);
+    }
+    is_indexing_ = indexing;
+    is_loaded_ = true;
+    catalog_dirty_ = false;
+
+    // Resolve eligible root prefixes for Scheme I subfolder aggregation:
+    // CommonPrograms + Programs + active custom scan roots (excluding Desktop/PublicDesktop).
+    std::vector<std::wstring> group_roots;
+    const std::wstring common_programs = ResolveKnownFolderLower(FOLDERID_CommonPrograms);
+    const std::wstring user_programs = ResolveKnownFolderLower(FOLDERID_Programs);
+    const std::wstring public_desktop = ResolveKnownFolderLower(FOLDERID_PublicDesktop);
+    const std::wstring user_desktop = ResolveKnownFolderLower(FOLDERID_Desktop);
+
+    auto add_group_root = [&](const std::wstring& norm) {
+        if (norm.empty() || norm == public_desktop || norm == user_desktop) {
+            return;
+        }
+        if (std::find(group_roots.begin(), group_roots.end(), norm) == group_roots.end()) {
+            group_roots.push_back(norm);
+        }
+    };
+    add_group_root(common_programs);
+    add_group_root(user_programs);
+    if (config_center_ != nullptr) {
+        const auto scan_roots =
+            core::ResolveEffectiveLauncherScanRoots(config_center_->GetConfig().launcher_plugin);
+        for (const auto& r : scan_roots) {
+            add_group_root(ToLowerPath(r.path));
+        }
+    }
+    std::sort(group_roots.begin(), group_roots.end(),
+              [](const std::wstring& a, const std::wstring& b) { return a.size() > b.size(); });
+
+    struct FolderChildCandidate {
+        shell_view::CatalogAppEntry entry;
+        std::wstring sort_key_lower;
+        std::wstring name_lower;
+        size_t subdepth = 0; // 0 = directly under <root>\<Folder>\file.lnk
+    };
+    struct FolderBucket {
+        std::wstring display_name;
+        std::vector<FolderChildCandidate> items;
+    };
+    std::unordered_map<std::wstring, FolderBucket> folder_buckets;
+    std::vector<shell_view::CatalogAppEntry> standalone_apps;
+    standalone_apps.reserve(raw_entries.size());
+
+    for (auto& entry : raw_entries) {
+        std::wstring matched_folder_name;
+        size_t matched_subdepth = 0;
+        if (entry.kind == shell_view::CatalogAppKind::Win32) {
+            const std::wstring norm_action = ToLowerPath(entry.action_path);
+            for (const auto& root : group_roots) {
+                if (norm_action.size() > root.size() + 1 &&
+                    norm_action.compare(0, root.size(), root) == 0 &&
+                    norm_action[root.size()] == L'\\') {
+                    const size_t rel_start = root.size() + 1;
+                    const size_t next_slash = norm_action.find(L'\\', rel_start);
+                    if (next_slash != std::wstring::npos && next_slash > rel_start) {
+                        // Preserve original casing from entry.action_path
+                        std::wstring orig_norm = entry.action_path;
+                        for (wchar_t& ch : orig_norm) {
+                            if (ch == L'/') ch = L'\\';
+                        }
+                        if (next_slash <= orig_norm.size()) {
+                            matched_folder_name =
+                                orig_norm.substr(rel_start, next_slash - rel_start);
+                        }
+                        for (size_t k = next_slash + 1; k < norm_action.size(); ++k) {
+                            if (norm_action[k] == L'\\') {
+                                ++matched_subdepth;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        if (!matched_folder_name.empty()) {
+            std::wstring key = ToLowerUnicode(matched_folder_name);
+            auto& bucket = folder_buckets[key];
+            if (bucket.display_name.empty()) {
+                bucket.display_name = std::move(matched_folder_name);
+            }
+            FolderChildCandidate cand{};
+            cand.sort_key_lower = BuildSortKeyLower(entry.name, entry.pinyin);
+            cand.name_lower = ToLowerUnicode(entry.name);
+            cand.subdepth = matched_subdepth;
+            cand.entry = std::move(entry);
+            bucket.items.push_back(std::move(cand));
+        } else {
+            standalone_apps.push_back(std::move(entry));
+        }
+    }
+
+    folders_.clear();
+    top_entries_.clear();
+    top_entries_.reserve(standalone_apps.size() + folder_buckets.size());
+
+    // Auto-flatten 1-item subfolders; fold >=2-item subfolders into FolderNode.
+    for (auto& [key_lower, bucket] : folder_buckets) {
+        if (bucket.items.size() <= 1) {
+            if (!bucket.items.empty()) {
+                standalone_apps.push_back(std::move(bucket.items[0].entry));
+            }
+            continue;
+        }
+
+        std::sort(bucket.items.begin(), bucket.items.end(),
+                  [](const FolderChildCandidate& a, const FolderChildCandidate& b) {
+                      if (a.sort_key_lower != b.sort_key_lower) {
+                          return a.sort_key_lower < b.sort_key_lower;
+                      }
+                      return a.name_lower < b.name_lower;
+                  });
+
+        FolderNode node;
+        node.key_lower = key_lower;
+        node.name = std::move(bucket.display_name);
+        node.expanded = preserve_state && expanded_folder_keys_.contains(node.key_lower);
+        node.children.reserve(bucket.items.size());
+        std::vector<size_t> subdepths;
+        subdepths.reserve(bucket.items.size());
+        for (auto& cand : bucket.items) {
+            node.children.push_back(std::move(cand.entry));
+            subdepths.push_back(cand.subdepth);
+        }
+        node.primary_child_index =
+            SelectPrimaryFolderChildIndex(node.name, node.children, subdepths);
+
+        const size_t folder_idx = folders_.size();
+        const std::wstring folder_pinyin = core::PinyinMatcher::GetCamelPinyin(node.name);
+        TopEntry top;
+        top.is_folder = true;
+        top.bucket = ResolveBucketLetter(node.name, folder_pinyin);
+        top.sort_key_lower = BuildSortKeyLower(node.name, folder_pinyin);
+        top.name_lower = ToLowerUnicode(node.name);
+        top.folder_index = folder_idx;
+
+        folders_.push_back(std::move(node));
+        top_entries_.push_back(std::move(top));
+    }
+
+    for (auto& app : standalone_apps) {
+        TopEntry top;
+        top.is_folder = false;
+        top.bucket = ResolveBucketLetter(app.name, app.pinyin);
+        top.sort_key_lower = BuildSortKeyLower(app.name, app.pinyin);
+        top.name_lower = ToLowerUnicode(app.name);
+        top.app = std::move(app);
+        top_entries_.push_back(std::move(top));
+    }
+
+    std::sort(top_entries_.begin(), top_entries_.end(),
+              [](const TopEntry& a, const TopEntry& b) {
+                  const int32_t ba = BucketToIndex(a.bucket);
+                  const int32_t bb = BucketToIndex(b.bucket);
+                  if (ba != bb) return ba < bb;
+                  if (a.sort_key_lower != b.sort_key_lower) {
+                      return a.sort_key_lower < b.sort_key_lower;
+                  }
+                  return a.name_lower < b.name_lower;
+              });
+
+    RebuildDisplayRows();
+    ClampScrollOffset();
+    Invalidate();
+}
+
+void StartAllAppsView::ResetTransientUiState() noexcept {
+    pending_icon_keys_.clear();
+    if (!expanded_folder_keys_.empty()) {
+        expanded_folder_keys_.clear();
+        for (auto& folder : folders_) {
+            folder.expanded = false;
+        }
+        if (is_loaded_) {
+            RebuildDisplayRows();
+        }
+    }
+
+    scroll_offset_dip_ = 0.0f;
+    hovered_row_ = -1;
+    pressed_row_ = -1;
+    selected_row_ = -1;
+    last_visible_first_ = 0;
+    last_visible_last_ = 0;
+    jump_overlay_active_ = false;
+    hovered_jump_tile_ = -1;
+    pressed_jump_tile_ = -1;
+    scrollbar_hovered_ = false;
+    scrollbar_dragging_ = false;
+}
+
+void StartAllAppsView::ReleaseAllMemory() noexcept {
+    is_loaded_ = false;
+    catalog_dirty_ = true;
+    is_indexing_ = false;
+
+    folders_.clear();
+    folders_.shrink_to_fit();
+    top_entries_.clear();
+    top_entries_.shrink_to_fit();
+    rows_.clear();
+    rows_.shrink_to_fit();
+    expanded_folder_keys_.clear();
+    bucket_row_index_.fill(-1);
+
+    pending_icon_keys_.clear();
+
+    total_content_height_dip_ = 0.0f;
+    scroll_offset_dip_ = 0.0f;
+    hovered_row_ = -1;
+    pressed_row_ = -1;
+    selected_row_ = -1;
+    last_visible_first_ = 0;
+    last_visible_last_ = 0;
+    jump_overlay_active_ = false;
+    hovered_jump_tile_ = -1;
+    pressed_jump_tile_ = -1;
+    scrollbar_hovered_ = false;
+    scrollbar_dragging_ = false;
+}
+
+void StartAllAppsView::OnDeviceLost() noexcept {
+    pending_icon_keys_.clear();
+}
+
+void StartAllAppsView::CloseJumpOverlay() {
+    if (jump_overlay_active_) {
+        jump_overlay_active_ = false;
+        hovered_jump_tile_ = -1;
+        pressed_jump_tile_ = -1;
+        Invalidate();
+    }
+}
+
+void StartAllAppsView::RebuildDisplayRows() {
+    rows_.clear();
+    bucket_row_index_.fill(-1);
+
+    float y = 4.0f;
+    wchar_t cur_bucket = 0;
+    for (size_t i = 0; i < top_entries_.size(); ++i) {
+        const auto& top = top_entries_[i];
+        if (top.bucket != cur_bucket) {
+            cur_bucket = top.bucket;
+            const int32_t b_idx = BucketToIndex(cur_bucket);
+            if (b_idx >= 0 && b_idx < 27 && bucket_row_index_[static_cast<size_t>(b_idx)] < 0) {
+                bucket_row_index_[static_cast<size_t>(b_idx)] = static_cast<int32_t>(rows_.size());
+            }
+            DisplayRow hdr{};
+            hdr.kind = RowKind::SectionHeader;
+            hdr.bucket = cur_bucket;
+            hdr.top_dip = y;
+            hdr.height_dip = kSectionHeaderHeightDip;
+            rows_.push_back(hdr);
+            y += hdr.height_dip;
+        }
+
+        if (top.is_folder) {
+            DisplayRow frow{};
+            frow.kind = RowKind::FolderItem;
+            frow.bucket = cur_bucket;
+            frow.top_index = i;
+            frow.top_dip = y;
+            frow.height_dip = kItemRowHeightDip;
+            rows_.push_back(frow);
+            y += frow.height_dip;
+
+            const auto& folder = folders_[top.folder_index];
+            if (folder.expanded) {
+                for (size_t c = 0; c < folder.children.size(); ++c) {
+                    DisplayRow crow{};
+                    crow.kind = RowKind::AppItem;
+                    crow.bucket = cur_bucket;
+                    crow.top_index = i;
+                    crow.child_index = c;
+                    crow.top_dip = y;
+                    crow.height_dip = kItemRowHeightDip;
+                    crow.is_folder_child = true;
+                    rows_.push_back(crow);
+                    y += crow.height_dip;
+                }
+            }
+        } else {
+            DisplayRow arow{};
+            arow.kind = RowKind::AppItem;
+            arow.bucket = cur_bucket;
+            arow.top_index = i;
+            arow.top_dip = y;
+            arow.height_dip = kItemRowHeightDip;
+            rows_.push_back(arow);
+            y += arow.height_dip;
+        }
+    }
+
+    total_content_height_dip_ = y + 8.0f;
+}
+
+const shell_view::CatalogAppEntry* StartAllAppsView::GetRowAppEntry(
+    const DisplayRow& row) const noexcept {
+    if (row.kind != RowKind::AppItem || row.top_index >= top_entries_.size()) {
+        return nullptr;
+    }
+    const auto& top = top_entries_[row.top_index];
+    if (row.is_folder_child) {
+        if (!top.is_folder || top.folder_index >= folders_.size()) {
+            return nullptr;
+        }
+        const auto& children = folders_[top.folder_index].children;
+        if (row.child_index >= children.size()) {
+            return nullptr;
+        }
+        return &children[row.child_index];
+    }
+    return &top.app;
+}
+
+const shell_view::CatalogAppEntry* StartAllAppsView::GetRowIconSourceApp(
+    const DisplayRow& row) const noexcept {
+    if (row.kind == RowKind::FolderItem) {
+        if (row.top_index >= top_entries_.size()) {
+            return nullptr;
+        }
+        const auto& top = top_entries_[row.top_index];
+        if (!top.is_folder || top.folder_index >= folders_.size()) {
+            return nullptr;
+        }
+        const auto& folder = folders_[top.folder_index];
+        // Expanded folders render FluentIconGlyph::FolderOpen to avoid duplicating child icons.
+        if (folder.expanded || folder.children.empty()) {
+            return nullptr;
+        }
+        const size_t primary_idx =
+            (folder.primary_child_index < folder.children.size()) ? folder.primary_child_index : 0;
+        return &folder.children[primary_idx];
+    }
+    return GetRowAppEntry(row);
+}
+
+float StartAllAppsView::GetMaxScrollDip() const noexcept {
+    const float vp_h = GetLocalBounds().Height();
+    return (std::max)(0.0f, total_content_height_dip_ - vp_h);
+}
+
+void StartAllAppsView::ClampScrollOffset() noexcept {
+    scroll_offset_dip_ = std::clamp(scroll_offset_dip_, 0.0f, GetMaxScrollDip());
+}
+
+int32_t StartAllAppsView::HitTestRowAt(PointF local_pos_dip) const noexcept {
+    const RectF local = GetLocalBounds();
+    if (!local.Contains(local_pos_dip) || rows_.empty()) {
+        return -1;
+    }
+    const float content_y = local_pos_dip.y + scroll_offset_dip_;
+    // Binary search by row top_dip
+    auto it = std::upper_bound(
+        rows_.begin(), rows_.end(), content_y,
+        [](float y, const DisplayRow& r) { return y < r.top_dip; });
+    if (it == rows_.begin()) {
+        return -1;
+    }
+    --it;
+    if (content_y >= it->top_dip && content_y < it->top_dip + it->height_dip) {
+        return static_cast<int32_t>(std::distance(rows_.begin(), it));
+    }
+    return -1;
+}
+
+RectF StartAllAppsView::GetJumpTileRect(int32_t tile_index) const noexcept {
+    const RectF local = GetLocalBounds();
+    if (tile_index < 0 || tile_index >= 27 || local.IsEmpty()) {
+        return RectF{};
+    }
+    constexpr int32_t kCols = 4;
+    constexpr int32_t kRows = 7;
+    constexpr float kTileW = 72.0f;
+    constexpr float kTileH = 48.0f;
+    constexpr float kGap = 8.0f;
+
+    const float grid_w = kCols * kTileW + (kCols - 1) * kGap;
+    const float grid_h = kRows * kTileH + (kRows - 1) * kGap;
+    const float origin_x = local.left + (local.Width() - grid_w) * 0.5f;
+    const float origin_y = local.top + (local.Height() - grid_h) * 0.5f;
+
+    const int32_t col = tile_index % kCols;
+    const int32_t row = tile_index / kCols;
+    return RectF::FromXYWH(
+        origin_x + col * (kTileW + kGap),
+        origin_y + row * (kTileH + kGap),
+        kTileW,
+        kTileH);
+}
+
+int32_t StartAllAppsView::HitTestJumpTileAt(PointF local_pos_dip) const noexcept {
+    for (int32_t i = 0; i < 27; ++i) {
+        if (GetJumpTileRect(i).Contains(local_pos_dip)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+RectF StartAllAppsView::GetScrollTrackRect() const noexcept {
+    const RectF local = GetLocalBounds();
+    if (local.IsEmpty()) {
+        return RectF{};
+    }
+    return RectF::FromXYWH(local.right - 14.0f, local.top + 6.0f, 10.0f, (std::max)(0.0f, local.Height() - 12.0f));
+}
+
+RectF StartAllAppsView::GetScrollThumbRect() const noexcept {
+    const float max_scroll = GetMaxScrollDip();
+    if (max_scroll <= 0.5f) {
+        return RectF{};
+    }
+    const RectF track = GetScrollTrackRect();
+    const float vp_h = GetLocalBounds().Height();
+    const float ratio = std::clamp(vp_h / (std::max)(1.0f, total_content_height_dip_), 0.08f, 1.0f);
+    const float thumb_h = (std::max)(28.0f, track.Height() * ratio);
+    const float scroll_frac = std::clamp(scroll_offset_dip_ / max_scroll, 0.0f, 1.0f);
+    const float thumb_y = track.top + (track.Height() - thumb_h) * scroll_frac;
+    const float thumb_w = (scrollbar_hovered_ || scrollbar_dragging_) ? 6.0f : 4.0f;
+    return RectF::FromXYWH(track.right - thumb_w - 2.0f, thumb_y, thumb_w, thumb_h);
+}
+
+void StartAllAppsView::EnsureRowVisible(int32_t row_index) {
+    if (row_index < 0 || static_cast<size_t>(row_index) >= rows_.size()) {
+        return;
+    }
+    const auto& row = rows_[static_cast<size_t>(row_index)];
+    const float vp_h = GetLocalBounds().Height();
+    if (row.top_dip < scroll_offset_dip_) {
+        scroll_offset_dip_ = row.top_dip;
+    } else if (row.top_dip + row.height_dip > scroll_offset_dip_ + vp_h) {
+        scroll_offset_dip_ = row.top_dip + row.height_dip - vp_h;
+    }
+    ClampScrollOffset();
+}
+
+ID2D1Bitmap1* StartAllAppsView::FindCachedIcon(
+    const shell_view::CatalogAppEntry& app) const noexcept {
+    if (icon_pipeline_ == nullptr || texture_pool_ == nullptr || app.action_path.empty()) {
+        return nullptr;
+    }
+    const auto req = shell_view::BuildSharedAppIconRequest(
+        app.action_path, app.kind == shell_view::CatalogAppKind::Uwp);
+    const uint64_t key = icon_pipeline_->ComputeRequestKey(req);
+    return texture_pool_->FindTexture(key);
+}
+
+void StartAllAppsView::ScheduleVisibleIcons(size_t first_row, size_t last_row) {
+    if (icon_pipeline_ == nullptr || texture_pool_ == nullptr || rows_.empty()) {
+        return;
+    }
+
+    constexpr size_t kPrefetchRows = 6;
+    const size_t start = (first_row > kPrefetchRows) ? (first_row - kPrefetchRows) : 0;
+    const size_t end = (std::min)(rows_.size() - 1, last_row + kPrefetchRows);
+
+    std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+    core::TextureResourcePool* pool_ptr = texture_pool_;
+
+    for (size_t i = start; i <= end; ++i) {
+        const auto* app = GetRowIconSourceApp(rows_[i]);
+        if (app == nullptr || app->action_path.empty()) {
+            continue;
+        }
+        const auto req = shell_view::BuildSharedAppIconRequest(
+            app->action_path, app->kind == shell_view::CatalogAppKind::Uwp);
+        const uint64_t key = icon_pipeline_->ComputeRequestKey(req);
+        if (texture_pool_->FindTexture(key) != nullptr) {
+            continue;
+        }
+        if (!pending_icon_keys_.insert(key).second) {
+            continue;
+        }
+
+        (void)icon_pipeline_->RequestIconAsync(
+            req,
+            core::TextureCacheTier::AppIconLru,
+            [weak_self, pool_ptr](uint64_t ready_key, ID2D1Bitmap1* bmp) {
+                if (auto locked = weak_self.lock()) {
+                    auto* self = static_cast<StartAllAppsView*>(locked.get());
+                    self->pending_icon_keys_.erase(ready_key);
+                    ID2D1Bitmap1* placeholder =
+                        (pool_ptr != nullptr) ? pool_ptr->GetPlaceholderBitmap() : nullptr;
+                    if (self->IsVisible() && !self->in_paint_pass_ &&
+                        bmp != nullptr && bmp != placeholder) {
+                        self->Invalidate();
+                    }
+                }
+            });
+    }
+}
+
+void StartAllAppsView::OnPaint(const ui::PaintContext& ctx) {
+    if (!ctx.IsValid()) {
+        return;
+    }
+    if (jump_overlay_active_) {
+        PaintJumpOverlay(ctx);
+    } else {
+        PaintListView(ctx);
+    }
+}
+
+void StartAllAppsView::PaintListView(const ui::PaintContext& ctx) {
+    const RectF local = GetLocalBounds();
+    if (local.IsEmpty()) {
+        return;
+    }
+
+    struct PaintPassGuard {
+        bool& flag;
+        explicit PaintPassGuard(bool& f) noexcept : flag(f) { flag = true; }
+        ~PaintPassGuard() noexcept { flag = false; }
+    } paint_guard(in_paint_pass_);
+
+    // Empty or initial indexing placeholder
+    if (rows_.empty()) {
+        if (auto* text_br = ctx.brushes->GetBrush(core::ThemeBrushRole::TextSecondary)) {
+            const std::wstring_view msg = is_indexing_
+                ? TrZhEn(L"正在加载应用...", L"Loading apps...")
+                : TrZhEn(L"暂无应用", L"No apps found");
+            if (auto fmt = ctx.brushes->GetOrCreateTextFormat(
+                    L"Segoe UI Variable Text",
+                    13.0f,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    DWRITE_WORD_WRAPPING_NO_WRAP)) {
+                if (auto layout = ctx.brushes->GetOrCreateTextLayout(
+                        msg, fmt, local.Width(), local.Height(), false)) {
+                    ctx.dc->DrawTextLayout(
+                        D2D1::Point2F(local.left, local.top),
+                        layout.Get(),
+                        text_br,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+            }
+        }
+        return;
+    }
+
+    ClampScrollOffset();
+
+    // Compute visible row range [first_row, last_row] via binary search
+    auto it_first = std::upper_bound(
+        rows_.begin(), rows_.end(), scroll_offset_dip_,
+        [](float y, const DisplayRow& r) { return y < r.top_dip + r.height_dip; });
+    const size_t first_row = static_cast<size_t>(std::distance(rows_.begin(), it_first));
+    if (first_row >= rows_.size()) {
+        return;
+    }
+
+    const float view_bottom = scroll_offset_dip_ + local.Height();
+    size_t last_row = first_row;
+    while (last_row + 1 < rows_.size() && rows_[last_row + 1].top_dip < view_bottom) {
+        ++last_row;
+    }
+    last_visible_first_ = first_row;
+    last_visible_last_ = last_row;
+
+    core::PushPixelSnappedClip(
+        ctx.dc,
+        D2D1::RectF(local.left, local.top, local.right, local.bottom),
+        ctx.scale_factor);
+
+    auto fmt_header = ctx.brushes->GetOrCreateTextFormat(
+        L"Segoe UI Variable Text",
+        14.0f,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP);
+    auto fmt_item = ctx.brushes->GetOrCreateTextFormat(
+        L"Segoe UI Variable Text",
+        13.0f,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP);
+
+    auto* primary_br = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary);
+    auto* secondary_br = ctx.brushes->GetBrush(core::ThemeBrushRole::TextSecondary);
+    auto* hover_br = ctx.brushes->GetBrush(core::ThemeBrushRole::HoverOverlay);
+    auto* press_br = ctx.brushes->GetBrush(core::ThemeBrushRole::PressedOverlay);
+    auto* sel_br = ctx.brushes->GetBrush(core::ThemeBrushRole::SelectionFill);
+    auto* guide_br = ctx.brushes->GetBrush(core::ThemeBrushRole::BorderSubtle);
+
+    const float row_left = local.left + kHorizontalPaddingDip;
+    const float row_right = local.right - kHorizontalPaddingDip;
+
+    for (size_t i = first_row; i <= last_row; ++i) {
+        const auto& row = rows_[i];
+        const float y = local.top + (row.top_dip - scroll_offset_dip_);
+        const RectF row_rc = RectF::FromXYWH(row_left, y, (std::max)(0.0f, row_right - row_left), row.height_dip);
+
+        const bool is_hovered = (static_cast<int32_t>(i) == hovered_row_);
+        const bool is_pressed = (static_cast<int32_t>(i) == pressed_row_);
+        const bool is_selected = (static_cast<int32_t>(i) == selected_row_);
+
+        if (row.kind == RowKind::SectionHeader) {
+            // Compact clickable letter pill on left side of section row
+            const RectF hdr_pill = RectF::FromXYWH(row_rc.left, row_rc.top + 2.0f, 34.0f, row_rc.Height() - 4.0f);
+            if (is_pressed && press_br != nullptr) {
+                ctx.dc->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(hdr_pill.left, hdr_pill.top, hdr_pill.right, hdr_pill.bottom), 4.0f, 4.0f),
+                    press_br);
+            } else if (is_hovered && hover_br != nullptr) {
+                ctx.dc->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(hdr_pill.left, hdr_pill.top, hdr_pill.right, hdr_pill.bottom), 4.0f, 4.0f),
+                    hover_br);
+            }
+
+            if (fmt_header && primary_br != nullptr) {
+                const wchar_t label[2] = {row.bucket, L'\0'};
+                if (auto layout = ctx.brushes->GetOrCreateTextLayout(
+                        std::wstring_view(label, 1), fmt_header, hdr_pill.Width(), hdr_pill.Height(), false)) {
+                    ctx.dc->DrawTextLayout(
+                        D2D1::Point2F(hdr_pill.left + 10.0f, hdr_pill.top),
+                        layout.Get(),
+                        primary_br,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+            }
+            continue;
+        }
+
+        // Row hover / press / selection background
+        const RectF bg_rc = RectF::FromXYWH(row_rc.left, row_rc.top + 1.0f, row_rc.Width(), row_rc.Height() - 2.0f);
+        ID2D1Brush* row_bg = nullptr;
+        if (is_pressed) {
+            row_bg = press_br;
+        } else if (is_hovered) {
+            row_bg = hover_br;
+        } else if (is_selected) {
+            row_bg = sel_br;
+        }
+        if (row_bg != nullptr) {
+            ctx.dc->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(bg_rc.left, bg_rc.top, bg_rc.right, bg_rc.bottom), 5.0f, 5.0f),
+                row_bg);
+        }
+
+        const float indent = row.is_folder_child ? kFolderIndentDip : 0.0f;
+        if (row.is_folder_child && guide_br != nullptr) {
+            const float gx = row_rc.left + 19.0f;
+            ctx.dc->DrawLine(
+                D2D1::Point2F(gx, row_rc.top),
+                D2D1::Point2F(gx, row_rc.bottom),
+                guide_br,
+                1.0f);
+        }
+
+        const float icon_x = row_rc.left + 10.0f + indent;
+        const float icon_y = row_rc.top + (row_rc.Height() - kIconSizeDip) * 0.5f;
+        const RectF icon_rc = RectF::FromXYWH(icon_x, icon_y, kIconSizeDip, kIconSizeDip);
+
+        if (row.kind == RowKind::FolderItem) {
+            const auto& folder = folders_[top_entries_[row.top_index].folder_index];
+            ID2D1Bitmap1* folder_bmp = nullptr;
+            if (!folder.expanded && !folder.children.empty()) {
+                const size_t primary_idx =
+                    (folder.primary_child_index < folder.children.size()) ? folder.primary_child_index : 0;
+                folder_bmp = FindCachedIcon(folder.children[primary_idx]);
+            }
+            if (folder_bmp != nullptr) {
+                ctx.dc->DrawBitmap(
+                    folder_bmp,
+                    D2D1::RectF(icon_rc.left, icon_rc.top, icon_rc.right, icon_rc.bottom),
+                    ctx.accumulated_opacity,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            } else {
+                ctx.brushes->DrawIconGlyph(
+                    ctx.dc,
+                    folder.expanded ? core::FluentIconGlyph::FolderOpen : core::FluentIconGlyph::Folder,
+                    icon_rc,
+                    secondary_br != nullptr ? secondary_br : primary_br,
+                    18.0f);
+            }
+
+            const float text_x = icon_rc.right + 12.0f;
+            const float text_w = (std::max)(20.0f, row_rc.right - text_x - 32.0f);
+            if (fmt_item && primary_br != nullptr) {
+                if (auto layout = ctx.brushes->GetOrCreateTextLayout(
+                        folder.name, fmt_item, text_w, row_rc.Height(), true)) {
+                    ctx.dc->DrawTextLayout(
+                        D2D1::Point2F(text_x, row_rc.top),
+                        layout.Get(),
+                        primary_br,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                }
+            }
+
+            const RectF chev_rc = RectF::FromXYWH(row_rc.right - 26.0f, row_rc.top, 18.0f, row_rc.Height());
+            ctx.brushes->DrawIconGlyph(
+                ctx.dc,
+                folder.expanded ? core::FluentIconGlyph::ChevronDown : core::FluentIconGlyph::ChevronRight,
+                chev_rc,
+                secondary_br != nullptr ? secondary_br : primary_br,
+                10.0f);
+        } else if (const auto* app = GetRowAppEntry(row); app != nullptr) {
+            if (ID2D1Bitmap1* bmp = FindCachedIcon(*app); bmp != nullptr) {
+                ctx.dc->DrawBitmap(
+                    bmp,
+                    D2D1::RectF(icon_rc.left, icon_rc.top, icon_rc.right, icon_rc.bottom),
+                    ctx.accumulated_opacity,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            } else {
+                ctx.brushes->DrawIconGlyph(
+                    ctx.dc,
+                    core::FluentIconGlyph::ViewGrid,
+                    icon_rc,
+                    secondary_br != nullptr ? secondary_br : primary_br,
+                    16.0f);
+            }
+
+            const float text_x = icon_rc.right + 12.0f;
+            const float text_w = (std::max)(20.0f, row_rc.right - text_x - 10.0f);
+            if (fmt_item && primary_br != nullptr) {
+                if (auto layout = ctx.brushes->GetOrCreateTextLayout(
+                        app->name, fmt_item, text_w, row_rc.Height(), true)) {
+                    ctx.dc->DrawTextLayout(
+                        D2D1::Point2F(text_x, row_rc.top),
+                        layout.Get(),
+                        primary_br,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                }
+            }
+        }
+    }
+
+    ctx.dc->PopAxisAlignedClip();
+
+    PaintScrollBar(ctx);
+    ScheduleVisibleIcons(first_row, last_row);
+}
+
+void StartAllAppsView::PaintJumpOverlay(const ui::PaintContext& ctx) {
+    auto fmt = ctx.brushes->GetOrCreateTextFormat(
+        L"Segoe UI Variable Text",
+        18.0f,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP);
+    auto* primary_br = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary);
+    auto* disabled_br = ctx.brushes->GetBrush(core::ThemeBrushRole::TextDisabled);
+    auto* hover_br = ctx.brushes->GetBrush(core::ThemeBrushRole::HoverOverlay);
+    auto* press_br = ctx.brushes->GetBrush(core::ThemeBrushRole::PressedOverlay);
+
+    for (int32_t i = 0; i < 27; ++i) {
+        const RectF tile_rc = GetJumpTileRect(i);
+        const bool available = (bucket_row_index_[static_cast<size_t>(i)] >= 0);
+
+        if (available) {
+            ID2D1Brush* bg = nullptr;
+            if (i == pressed_jump_tile_) {
+                bg = press_br;
+            } else if (i == hovered_jump_tile_) {
+                bg = hover_br;
+            }
+            if (bg != nullptr) {
+                ctx.dc->FillRoundedRectangle(
+                    D2D1::RoundedRect(
+                        D2D1::RectF(tile_rc.left, tile_rc.top, tile_rc.right, tile_rc.bottom),
+                        6.0f, 6.0f),
+                    bg);
+            }
+        }
+
+        if (fmt) {
+            ID2D1Brush* fg = available ? primary_br : disabled_br;
+            if (fg != nullptr) {
+                const wchar_t ch = IndexToBucket(i);
+                if (auto layout = ctx.brushes->GetOrCreateTextLayout(
+                        std::wstring_view(&ch, 1), fmt, tile_rc.Width(), tile_rc.Height(), false)) {
+                    ctx.dc->DrawTextLayout(
+                        D2D1::Point2F(tile_rc.left, tile_rc.top),
+                        layout.Get(),
+                        fg,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+            }
+        }
+    }
+}
+
+void StartAllAppsView::PaintScrollBar(const ui::PaintContext& ctx) {
+    const RectF thumb = GetScrollThumbRect();
+    if (thumb.IsEmpty()) {
+        return;
+    }
+    ColorRgba col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::TextSecondary);
+    col.a = (scrollbar_hovered_ || scrollbar_dragging_) ? 0.65f : 0.32f;
+    col.a *= ctx.accumulated_opacity;
+    if (auto* br = ctx.brushes->GetOrCreateSolidBrush(col)) {
+        const float r = thumb.Width() * 0.5f;
+        ctx.dc->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(thumb.left, thumb.top, thumb.right, thumb.bottom), r, r),
+            br);
+    }
+}
+
+void StartAllAppsView::OnMouseMove(ui::MouseEvent& event) {
+    if (jump_overlay_active_) {
+        const int32_t hit = HitTestJumpTileAt(event.local_pos_dip);
+        if (hit != hovered_jump_tile_) {
+            hovered_jump_tile_ = hit;
+            Invalidate();
+        }
+        return;
+    }
+
+    if (scrollbar_dragging_) {
+        const RectF track = GetScrollTrackRect();
+        const RectF thumb = GetScrollThumbRect();
+        const float travel = (std::max)(1.0f, track.Height() - thumb.Height());
+        const float thumb_top = event.local_pos_dip.y - scrollbar_drag_grab_y_;
+        const float frac = std::clamp((thumb_top - track.top) / travel, 0.0f, 1.0f);
+        scroll_offset_dip_ = frac * GetMaxScrollDip();
+        ClampScrollOffset();
+        Invalidate();
+        event.handled = true;
+        return;
+    }
+
+    const bool sb_hover = GetScrollTrackRect().Contains(event.local_pos_dip) && GetMaxScrollDip() > 0.5f;
+    const int32_t row_hit = sb_hover ? -1 : HitTestRowAt(event.local_pos_dip);
+    if (sb_hover != scrollbar_hovered_ || row_hit != hovered_row_) {
+        scrollbar_hovered_ = sb_hover;
+        hovered_row_ = row_hit;
+        Invalidate();
+    }
+}
+
+void StartAllAppsView::OnMouseLeave(ui::MouseEvent& event) {
+    (void)event;
+    if (!scrollbar_dragging_ &&
+        (hovered_row_ != -1 || hovered_jump_tile_ != -1 || scrollbar_hovered_)) {
+        hovered_row_ = -1;
+        hovered_jump_tile_ = -1;
+        scrollbar_hovered_ = false;
+        Invalidate();
+    }
+}
+
+void StartAllAppsView::OnMouseDown(ui::MouseEvent& event) {
+    if (jump_overlay_active_) {
+        if (event.button == ui::MouseButton::Left) {
+            const int32_t hit = HitTestJumpTileAt(event.local_pos_dip);
+            if (hit >= 0 && bucket_row_index_[static_cast<size_t>(hit)] >= 0) {
+                pressed_jump_tile_ = hit;
+                CaptureMouse();
+                Invalidate();
+            } else {
+                CloseJumpOverlay();
+            }
+            event.handled = true;
+        } else if (event.button == ui::MouseButton::Right) {
+            CloseJumpOverlay();
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (event.button == ui::MouseButton::Left) {
+        if (GetMaxScrollDip() > 0.5f && GetScrollTrackRect().Contains(event.local_pos_dip)) {
+            const RectF thumb = GetScrollThumbRect();
+            if (thumb.Contains(event.local_pos_dip)) {
+                scrollbar_dragging_ = true;
+                scrollbar_drag_grab_y_ = event.local_pos_dip.y - thumb.top;
+                CaptureMouse();
+            } else {
+                const RectF track = GetScrollTrackRect();
+                const float frac = std::clamp(
+                    (event.local_pos_dip.y - track.top - thumb.Height() * 0.5f) /
+                        (std::max)(1.0f, track.Height() - thumb.Height()),
+                    0.0f, 1.0f);
+                scroll_offset_dip_ = frac * GetMaxScrollDip();
+                ClampScrollOffset();
+                scrollbar_dragging_ = true;
+                scrollbar_drag_grab_y_ = thumb.Height() * 0.5f;
+                CaptureMouse();
+            }
+            Invalidate();
+            event.handled = true;
+            return;
+        }
+
+        const int32_t hit = HitTestRowAt(event.local_pos_dip);
+        if (hit >= 0) {
+            pressed_row_ = hit;
+            CaptureMouse();
+            Invalidate();
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (event.button == ui::MouseButton::Right) {
+        const int32_t hit = HitTestRowAt(event.local_pos_dip);
+        if (hit >= 0 && static_cast<size_t>(hit) < rows_.size()) {
+            const auto* app = GetRowAppEntry(rows_[static_cast<size_t>(hit)]);
+            if (app != nullptr && on_app_context_menu_) {
+                PointI screen_pt{};
+                if (GetHost() != nullptr && GetHost()->GetHwnd() != nullptr) {
+                    const uint32_t dpi = GetHost()->GetDpi();
+                    POINT pt{
+                        DipToPhysical(event.window_pos_dip.x, dpi),
+                        DipToPhysical(event.window_pos_dip.y, dpi),
+                    };
+                    ::ClientToScreen(GetHost()->GetHwnd(), &pt);
+                    screen_pt = PointI{pt.x, pt.y};
+                }
+                on_app_context_menu_(*app, screen_pt);
+                event.handled = true;
+            }
+        }
+    }
+}
+
+void StartAllAppsView::OnMouseUp(ui::MouseEvent& event) {
+    if (event.button != ui::MouseButton::Left) {
+        return;
+    }
+
+    if (scrollbar_dragging_) {
+        scrollbar_dragging_ = false;
+        ReleaseMouseCapture();
+        Invalidate();
+        event.handled = true;
+        return;
+    }
+
+    if (jump_overlay_active_ && pressed_jump_tile_ >= 0) {
+        const int32_t target = pressed_jump_tile_;
+        const int32_t hit = HitTestJumpTileAt(event.local_pos_dip);
+        pressed_jump_tile_ = -1;
+        ReleaseMouseCapture();
+        event.handled = true;
+        if (hit == target && target < 27) {
+            const int32_t row_idx = bucket_row_index_[static_cast<size_t>(target)];
+            jump_overlay_active_ = false;
+            hovered_jump_tile_ = -1;
+            if (row_idx >= 0 && static_cast<size_t>(row_idx) < rows_.size()) {
+                scroll_offset_dip_ = rows_[static_cast<size_t>(row_idx)].top_dip;
+                ClampScrollOffset();
+            }
+        }
+        Invalidate();
+        return;
+    }
+
+    if (pressed_row_ >= 0) {
+        const int32_t target = pressed_row_;
+        const int32_t hit = HitTestRowAt(event.local_pos_dip);
+        pressed_row_ = -1;
+        ReleaseMouseCapture();
+        event.handled = true;
+
+        if (hit == target && static_cast<size_t>(target) < rows_.size()) {
+            const DisplayRow row = rows_[static_cast<size_t>(target)];
+            if (row.kind == RowKind::SectionHeader) {
+                jump_overlay_active_ = true;
+                hovered_jump_tile_ = -1;
+                pressed_jump_tile_ = -1;
+            } else if (row.kind == RowKind::FolderItem) {
+                auto& folder = folders_[top_entries_[row.top_index].folder_index];
+                folder.expanded = !folder.expanded;
+                if (folder.expanded) {
+                    expanded_folder_keys_.insert(folder.key_lower);
+                } else {
+                    expanded_folder_keys_.erase(folder.key_lower);
+                }
+                RebuildDisplayRows();
+                ClampScrollOffset();
+            } else if (const auto* app = GetRowAppEntry(row); app != nullptr) {
+                const shell_view::CatalogAppEntry app_copy = *app;
+                const bool run_admin =
+                    ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl) &&
+                    ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+                if (on_activate_app_) {
+                    on_activate_app_(app_copy, run_admin);
+                }
+            }
+        }
+        Invalidate();
+    }
+}
+
+void StartAllAppsView::OnMouseWheel(ui::MouseEvent& event) {
+    if (jump_overlay_active_ || event.is_horizontal_wheel || std::abs(event.wheel_delta) < 1e-4f) {
+        return;
+    }
+    const float step = 3.0f * kItemRowHeightDip;
+    const float old_scroll = scroll_offset_dip_;
+    scroll_offset_dip_ -= event.wheel_delta * step;
+    ClampScrollOffset();
+    if (std::abs(scroll_offset_dip_ - old_scroll) > 0.01f) {
+        hovered_row_ = HitTestRowAt(event.local_pos_dip);
+        Invalidate();
+    }
+    event.handled = true;
+}
+
+void StartAllAppsView::OnMouseCaptureLost() {
+    scrollbar_dragging_ = false;
+    pressed_row_ = -1;
+    pressed_jump_tile_ = -1;
+    Invalidate();
+}
+
+void StartAllAppsView::OnKeyDown(ui::KeyEvent& event) {
+    if (jump_overlay_active_) {
+        if (event.virtual_key == VK_ESCAPE) {
+            CloseJumpOverlay();
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (rows_.empty()) {
+        return;
+    }
+
+    auto find_next_selectable = [&](int32_t start, int32_t delta) -> int32_t {
+        int32_t cur = start;
+        while (true) {
+            cur += delta;
+            if (cur < 0 || static_cast<size_t>(cur) >= rows_.size()) {
+                return -1;
+            }
+            if (rows_[static_cast<size_t>(cur)].kind != RowKind::SectionHeader) {
+                return cur;
+            }
+        }
+    };
+
+    switch (event.virtual_key) {
+        case VK_DOWN: {
+            const int32_t next = find_next_selectable(selected_row_, +1);
+            if (next >= 0) {
+                selected_row_ = next;
+                EnsureRowVisible(selected_row_);
+                Invalidate();
+            }
+            event.handled = true;
+            break;
+        }
+        case VK_UP: {
+            const int32_t prev = (selected_row_ < 0)
+                ? find_next_selectable(static_cast<int32_t>(rows_.size()), -1)
+                : find_next_selectable(selected_row_, -1);
+            if (prev >= 0) {
+                selected_row_ = prev;
+                EnsureRowVisible(selected_row_);
+                Invalidate();
+            }
+            event.handled = true;
+            break;
+        }
+        case VK_NEXT: {
+            scroll_offset_dip_ += (std::max)(kItemRowHeightDip, GetLocalBounds().Height() - kItemRowHeightDip);
+            ClampScrollOffset();
+            Invalidate();
+            event.handled = true;
+            break;
+        }
+        case VK_PRIOR: {
+            scroll_offset_dip_ -= (std::max)(kItemRowHeightDip, GetLocalBounds().Height() - kItemRowHeightDip);
+            ClampScrollOffset();
+            Invalidate();
+            event.handled = true;
+            break;
+        }
+        case VK_HOME: {
+            scroll_offset_dip_ = 0.0f;
+            Invalidate();
+            event.handled = true;
+            break;
+        }
+        case VK_END: {
+            scroll_offset_dip_ = GetMaxScrollDip();
+            Invalidate();
+            event.handled = true;
+            break;
+        }
+        case VK_RETURN:
+        case VK_SPACE: {
+            if (selected_row_ >= 0 && static_cast<size_t>(selected_row_) < rows_.size()) {
+                const DisplayRow row = rows_[static_cast<size_t>(selected_row_)];
+                if (row.kind == RowKind::FolderItem) {
+                    auto& folder = folders_[top_entries_[row.top_index].folder_index];
+                    folder.expanded = !folder.expanded;
+                    if (folder.expanded) {
+                        expanded_folder_keys_.insert(folder.key_lower);
+                    } else {
+                        expanded_folder_keys_.erase(folder.key_lower);
+                    }
+                    RebuildDisplayRows();
+                    ClampScrollOffset();
+                    Invalidate();
+                } else if (const auto* app = GetRowAppEntry(row); app != nullptr && on_activate_app_) {
+                    const shell_view::CatalogAppEntry app_copy = *app;
+                    const bool run_admin =
+                        ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl) &&
+                        ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+                    on_activate_app_(app_copy, run_admin);
+                }
+                event.handled = true;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+} // namespace liteshell::modules

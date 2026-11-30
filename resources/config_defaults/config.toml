@@ -1,0 +1,70 @@
+[general]
+language = "zh-CN"                              # 界面语言: "zh-CN" | "zh-TW" | "en-US" (首次部署自动扫描系统语言写入)
+log_level = "info"                              # 日志级别: "debug" | "info" | "warn" | "error"
+
+[desktop]
+# 注：桌面图标尺寸/排序/对齐等高频交互开关在首次启动时由此处初始化，运行期动态变更独立持久化于 state/desktop_state.toml [view]
+default_show_icons = true                       # 初始默认是否显示桌面图标
+default_auto_arrange = false                    # 初始默认是否自动排列图标
+default_align_to_grid = true                    # 初始默认是否将图标与网格对齐
+default_icon_size_tier = "medium"               # 初始默认图标档位: "small" (32) | "medium" (48) | "large" (64) | "extra_large" (96)
+default_sort_by = "name"                        # 初始默认排序字段: "name" | "size" | "type" | "date_modified"
+default_sort_ascending = true                   # 初始默认排序方向: true = 递增, false = 递减
+show_this_pc = false                            # 桌面显示“此电脑”虚拟节点
+show_recycle_bin = false                        # 桌面显示“回收站”虚拟节点
+show_control_panel = false                      # 桌面显示“控制面板”虚拟节点
+show_user_folder = false                        # 桌面显示“用户个人文件夹”虚拟节点
+show_network = false                            # 桌面显示“网络”虚拟节点
+
+[taskbar]
+visibility_mode = "always_visible"              # 可见性三态: "always_visible" (常驻48DIP) | "half_hidden" (Surface半隐藏24DIP) | "auto_hide" (全隐藏)
+alignment = "center"                            # 应用图标对齐: "center" | "left"
+height_dip = 48                                 # 常驻/展开态任务栏高度 (DIP)
+half_hidden_height_dip = 24                     # 自动半隐藏态折叠高度 (DIP)
+auto_hide_delay_ms = 400                        # 鼠标离开后延迟折叠/隐藏毫秒数
+show_on_secondary_monitors = true               # 是否在副屏显示任务栏
+multi_monitor_filter = "all_monitors"           # 多屏任务栏图标范围: "all_monitors" | "current_monitor_only"
+
+[start_menu]
+grid_columns = 6                                # 固定项网格列数 (锁定 6)
+grid_rows = 6                                   # 固定项网格行数 (锁定 6，单页 36 项)
+hide_user_avatar = false                        # 隐藏开始菜单底栏个人头像圆标
+hide_user_name = false                          # 隐藏开始菜单底栏用户名文本
+
+[flyouts]
+quick_settings_style = "win11"                  # 快捷控制面板布局风格: "win11" (经典 Win11 网格) | "bento" (现代模块卡片)
+calendar_first_day_of_week = "monday"           # 日历首列星期: "monday" | "sunday"
+osd_timeout_ms = 1500                           # 音量/亮度迷你 OSD 胶囊停留毫秒数
+osd_toast_timeout_ms = 3000                     # 壳层状态/报错提示 OSD 停留毫秒数
+notifications_enabled = true                    # 是否显示系统/应用弹窗通知 (Toast + 托盘气泡)
+notification_timeout_ms = 5000                  # 弹窗通知默认自动消失毫秒数 (1500..30000)
+notification_muted_apps = []                    # 已静音屏蔽通知的应用标识 (AUMID 或进程名)
+quick_settings_tile_order = ["wlan", "bluetooth", "hotspot", "airplane", "night_light", "keep_awake", "project", "cast", "energy_saver", "rotation_lock"]
+
+[file_manager]
+default_start_page = "this_pc"                  # Win+E 默认起始页: "this_pc" | "desktop" | "custom_path"
+custom_start_path = ""                          # 当 default_start_page = "custom_path" 时的目标路径
+open_folder_in_new_window = false               # 窗口内双击子文件夹是否强制新建独立窗口 (默认 false 在当前标签页打开；外部打开不同文件夹始终独立窗口)
+show_file_extensions = true                     # 全局显示文件扩展名 (与桌面双向同步)
+show_hidden_files = false                       # 全局显示普通隐藏文件 (FILE_ATTRIBUTE_HIDDEN，与桌面双向同步)
+show_super_hidden_files = false                 # 是否显示受保护系统隐藏文件 (HIDDEN | SYSTEM)
+enable_third_party_context_menu = true          # 是否加载第三方 IContextMenu 扩展
+large_selection_threshold = 64                  # 选中项超过此阈值时附加 CMF_OPTIMIZEFORINVOKE 跳过慢速扩展
+slow_extension_timeout_ms = 200                 # 判定慢速右键扩展告警的耗时阈值 (ms)
+blocked_context_menu_clsids = []                # 显式屏蔽的劣质右键扩展 CLSID 字符串数组
+
+[plugins.launcher]
+enabled = true                                  # 是否启用 Win+S 快捷搜索/启动器插件
+scan_roots_customized = false                   # 是否使用自定义扫描路径列表 (false 时默认扫描系统/个人开始菜单程序组与桌面)
+disabled_default_sources = []                   # 兼容旧版：已移除的默认扫描源标识列表
+custom_paths = []                               # 兼容旧版：自定义扫描目录列表
+
+[plugins.clipboard]
+enabled = true                                  # 是否启用 Win+V 剪贴板历史插件
+max_history_items = 0                           # 最大保留历史条数 (0 表示无上限)
+max_image_size_mb = 10                          # 单张位图采集上限 (MB)
+ignore_office_delay_render_over_mb = 16         # Office 延迟渲染豁免阈值 (MB)
+
+[startup]
+enabled = true                                  # 是否在生产模式首次进入登录会话时执行 Windows 11 开机自启动项（单应用开关遵循系统设置 ms-settings:startupapps）
+delay_ms = 300                                  # 任务栏与托盘就绪后延迟触发毫秒数 (0..10000)

@@ -1,0 +1,1589 @@
+#include "os/pch.h"
+#include "core/render/BrushAndFontCache.h"
+
+namespace liteshell::core {
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+[[nodiscard]] D2D1_COLOR_F ToD2DColor(const ColorRgba& c) noexcept {
+    return D2D1::ColorF(c.r, c.g, c.b, c.a);
+}
+
+[[nodiscard]] ColorRgba LightenColor(const ColorRgba& c, float factor) noexcept {
+    return ColorRgba{
+        std::clamp(c.r + (1.0f - c.r) * factor, 0.0f, 1.0f),
+        std::clamp(c.g + (1.0f - c.g) * factor, 0.0f, 1.0f),
+        std::clamp(c.b + (1.0f - c.b) * factor, 0.0f, 1.0f),
+        c.a,
+    };
+}
+
+[[nodiscard]] ColorRgba DarkenColor(const ColorRgba& c, float factor) noexcept {
+    return ColorRgba{
+        std::clamp(c.r * (1.0f - factor), 0.0f, 1.0f),
+        std::clamp(c.g * (1.0f - factor), 0.0f, 1.0f),
+        std::clamp(c.b * (1.0f - factor), 0.0f, 1.0f),
+        c.a,
+    };
+}
+
+[[nodiscard]] uint32_t PackColorKey(const ColorRgba& c) noexcept {
+    const auto r = static_cast<uint32_t>(std::clamp(std::lround(c.r * 255.0f), 0L, 255L));
+    const auto g = static_cast<uint32_t>(std::clamp(std::lround(c.g * 255.0f), 0L, 255L));
+    const auto b = static_cast<uint32_t>(std::clamp(std::lround(c.b * 255.0f), 0L, 255L));
+    const auto a = static_cast<uint32_t>(std::clamp(std::lround(c.a * 255.0f), 0L, 255L));
+    return (r << 24) | (g << 16) | (b << 8) | a;
+}
+
+[[nodiscard]] ColorRgba UnpackColorKey(uint32_t packed) noexcept {
+    return ColorRgba::FromBytes(
+        static_cast<uint8_t>((packed >> 24) & 0xFFu),
+        static_cast<uint8_t>((packed >> 16) & 0xFFu),
+        static_cast<uint8_t>((packed >> 8) & 0xFFu),
+        static_cast<uint8_t>(packed & 0xFFu));
+}
+
+[[nodiscard]] bool EqualsIgnoreCaseWide(std::wstring_view a, std::wstring_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (::towlower(a[i]) != ::towlower(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool IsIconFontFamilyName(
+    std::wstring_view family,
+    std::wstring_view resolved_icon_family) noexcept {
+    return (!resolved_icon_family.empty() && EqualsIgnoreCaseWide(family, resolved_icon_family)) ||
+           EqualsIgnoreCaseWide(family, L"Segoe Fluent Icons") ||
+           EqualsIgnoreCaseWide(family, L"Segoe MDL2 Assets") ||
+           EqualsIgnoreCaseWide(family, L"Segoe UI Symbol");
+}
+
+[[nodiscard]] float SanitizeFontSizeDip(float size_dip, float fallback = 14.0f) noexcept {
+    if (!std::isfinite(size_dip)) {
+        return fallback;
+    }
+    return std::clamp(size_dip, 6.0f, 128.0f);
+}
+
+[[nodiscard]] uint64_t ComputeTextFormatHash(
+    std::wstring_view font_family,
+    float font_size_dip,
+    DWRITE_FONT_WEIGHT weight,
+    DWRITE_FONT_STYLE style,
+    DWRITE_TEXT_ALIGNMENT text_align,
+    DWRITE_PARAGRAPH_ALIGNMENT para_align,
+    DWRITE_WORD_WRAPPING wrapping) noexcept {
+    uint64_t hash = HashFnv1a64(font_family);
+    const float safe_size = SanitizeFontSizeDip(font_size_dip);
+    const auto size_centi = static_cast<uint32_t>(std::lround(safe_size * 100.0f));
+    hash ^= static_cast<uint64_t>(size_centi);
+    hash *= kFnv1aPrime64;
+    hash ^= static_cast<uint64_t>(weight);
+    hash *= kFnv1aPrime64;
+    hash ^= static_cast<uint64_t>(style);
+    hash *= kFnv1aPrime64;
+    hash ^= static_cast<uint64_t>(text_align);
+    hash *= kFnv1aPrime64;
+    hash ^= static_cast<uint64_t>(para_align);
+    hash *= kFnv1aPrime64;
+    hash ^= static_cast<uint64_t>(wrapping);
+    hash *= kFnv1aPrime64;
+    return hash;
+}
+
+[[nodiscard]] ComPtr<IDWriteTextFormat> CreateDWriteFormatInternal(
+    IDWriteFactory* dwrite,
+    const std::wstring& family,
+    float size_dip,
+    DWRITE_FONT_WEIGHT weight,
+    DWRITE_FONT_STYLE style,
+    DWRITE_TEXT_ALIGNMENT text_align,
+    DWRITE_PARAGRAPH_ALIGNMENT para_align,
+    DWRITE_WORD_WRAPPING wrapping,
+    IDWriteFontFallback* cjk_fallback = nullptr) {
+    if (dwrite == nullptr) {
+        return nullptr;
+    }
+
+    ComPtr<IDWriteTextFormat> format;
+    const float clamped_size = SanitizeFontSizeDip(size_dip);
+    const wchar_t* locale_name = ToWideLocaleName(I18n::GetLanguage());
+
+    HRESULT hr = dwrite->CreateTextFormat(
+        family.empty() ? L"Segoe UI" : family.c_str(),
+        nullptr,
+        weight,
+        style,
+        DWRITE_FONT_STRETCH_NORMAL,
+        clamped_size,
+        locale_name,
+        &format);
+    if (FAILED(hr) || !format) {
+        hr = dwrite->CreateTextFormat(
+            L"Segoe UI",
+            nullptr,
+            weight,
+            style,
+            DWRITE_FONT_STRETCH_NORMAL,
+            clamped_size,
+            locale_name,
+            &format);
+        if (FAILED(hr) || !format) {
+            return nullptr;
+        }
+    }
+
+    if (cjk_fallback != nullptr) {
+        ComPtr<IDWriteTextFormat1> format1;
+        if (SUCCEEDED(format.As(&format1)) && format1) {
+            (void)format1->SetFontFallback(cjk_fallback);
+        }
+    }
+
+    (void)format->SetTextAlignment(text_align);
+    (void)format->SetParagraphAlignment(para_align);
+    (void)format->SetWordWrapping(wrapping);
+    return format;
+}
+
+} // namespace
+
+BrushAndFontCache::BrushAndFontCache() = default;
+
+BrushAndFontCache::~BrushAndFontCache() {
+    Shutdown();
+}
+
+bool BrushAndFontCache::Initialize(RenderEngine* render_engine, ThemeManager* theme_manager) {
+    Shutdown();
+
+    if (render_engine == nullptr || !render_engine->IsInitialized()) {
+        return false;
+    }
+
+    render_engine_ = render_engine;
+    theme_manager_ = theme_manager;
+
+    const ResolvedTheme initial_theme =
+        (theme_manager_ != nullptr) ? theme_manager_->GetResolvedTheme() : ResolvedTheme{};
+
+    {
+        std::unique_lock lock(cache_mutex_);
+        active_theme_ = initial_theme;
+        ComputeRoleColors(active_theme_, role_colors_);
+        if (!RebuildSemanticTextFormats(active_theme_)) {
+            render_engine_ = nullptr;
+            theme_manager_ = nullptr;
+            return false;
+        }
+    }
+
+    if (!RecreateDeviceResources()) {
+        render_engine_ = nullptr;
+        theme_manager_ = nullptr;
+        return false;
+    }
+
+    recovery_listener_id_ = render_engine_->AddDeviceRecoveredListener(
+        [this](uint64_t /*generation_id*/) {
+            (void)this->RecreateDeviceResources();
+        });
+
+    if (theme_manager_ != nullptr) {
+        theme_manager_->SetBrushUpdateCallback([this](const ResolvedTheme& updated_theme) {
+            this->UpdateFromTheme(updated_theme);
+        });
+    }
+
+    initialized_.store(true, std::memory_order_release);
+    return true;
+}
+
+void BrushAndFontCache::Shutdown() noexcept {
+    initialized_.store(false, std::memory_order_release);
+
+    if (theme_manager_ != nullptr) {
+        theme_manager_->SetBrushUpdateCallback(nullptr);
+        theme_manager_ = nullptr;
+    }
+
+    if (render_engine_ != nullptr && recovery_listener_id_ != 0) {
+        render_engine_->RemoveDeviceRecoveredListener(recovery_listener_id_);
+        recovery_listener_id_ = 0;
+    }
+    render_engine_ = nullptr;
+
+    std::unique_lock lock(cache_mutex_);
+    for (auto& brush : semantic_brushes_) {
+        brush.Reset();
+    }
+    custom_solid_brushes_.clear();
+    previous_solid_brushes_.clear();
+    for (auto& fmt : semantic_formats_) {
+        fmt.Reset();
+    }
+    for (auto& fmt : previous_semantic_formats_) {
+        fmt.Reset();
+    }
+    custom_formats_.clear();
+    previous_formats_.clear();
+    text_layout_lru_.clear();
+    text_layout_cache_.clear();
+    cjk_font_fallback_.Reset();
+    battery_bolt_geometry_.Reset();
+    battery_bolt_cutout_geometry_.Reset();
+}
+
+void BrushAndFontCache::ComputeRoleColors(
+    const ResolvedTheme& theme,
+    std::array<ColorRgba, static_cast<size_t>(ThemeBrushRole::Count)>& out_colors) const noexcept {
+    const ThemePalette& pal = theme.palette;
+    const ColorRgba accent = theme.accent_color;
+    const ColorRgba accent_light = (theme.accent_light.a > 0.01f)
+        ? theme.accent_light
+        : LightenColor(accent, 0.22f);
+    const ColorRgba accent_dark = (theme.accent_dark.a > 0.01f)
+        ? theme.accent_dark
+        : DarkenColor(accent, 0.22f);
+
+    if (ThemeManager::IsGlassStyleActive(theme)) {
+        // Preset 1 ("blur"): Translucent frosted-glass semantic surfaces
+        ColorRgba bg_primary = ThemeManager::ResolveWindowSurfaceTint(
+            theme,
+            ShellSurfaceKind::Flyout,
+            /*backdrop_succeeded=*/true,
+            /*elevated_flyout=*/false);
+        bg_primary.a = (std::min)(bg_primary.a, theme.is_dark_mode ? 0.16f : 0.18f);
+        out_colors[static_cast<size_t>(ThemeBrushRole::BgPrimary)] = bg_primary;
+
+        if (theme.is_dark_mode) {
+            out_colors[static_cast<size_t>(ThemeBrushRole::BgSurface)] = ColorRgba{0.165f, 0.165f, 0.180f, 0.24f};
+            out_colors[static_cast<size_t>(ThemeBrushRole::BgElevated)] = ColorRgba{0.173f, 0.173f, 0.188f, 0.34f};
+        } else {
+            out_colors[static_cast<size_t>(ThemeBrushRole::BgSurface)] = ColorRgba{1.0f, 1.0f, 1.0f, 0.36f};
+            out_colors[static_cast<size_t>(ThemeBrushRole::BgElevated)] = ColorRgba{0.976f, 0.976f, 0.984f, 0.48f};
+        }
+    } else {
+        // Preset 2 ("win11") & solid fallback: Crisp opaque Fluent 2 layered surfaces
+        // (BgPrimary = Explorer content canvas, BgSurface = Active Tab + Address Bar / Standard Buttons,
+        //  BgElevated = Breadcrumb/Search wells & elevated cards)
+        if (theme.is_dark_mode) {
+            out_colors[static_cast<size_t>(ThemeBrushRole::BgPrimary)] = ColorRgba::FromHex("#191919");
+            out_colors[static_cast<size_t>(ThemeBrushRole::BgSurface)] = ColorRgba::FromHex("#2C2C2C");
+            out_colors[static_cast<size_t>(ThemeBrushRole::BgElevated)] = ColorRgba::FromHex("#353535");
+        } else {
+            out_colors[static_cast<size_t>(ThemeBrushRole::BgPrimary)] = ColorRgba::FromHex("#FFFFFF");
+            out_colors[static_cast<size_t>(ThemeBrushRole::BgSurface)] = ColorRgba::FromHex("#F8F8F8");
+            out_colors[static_cast<size_t>(ThemeBrushRole::BgElevated)] = ColorRgba::FromHex("#FDFDFD");
+        }
+    }
+    out_colors[static_cast<size_t>(ThemeBrushRole::TextPrimary)] = pal.text_primary;
+    out_colors[static_cast<size_t>(ThemeBrushRole::TextSecondary)] = pal.text_secondary;
+    out_colors[static_cast<size_t>(ThemeBrushRole::TextDisabled)] = pal.text_secondary.WithAlpha(0.45f);
+    out_colors[static_cast<size_t>(ThemeBrushRole::BorderSubtle)] = pal.border_subtle;
+    out_colors[static_cast<size_t>(ThemeBrushRole::BorderFocus)] =
+        theme.is_dark_mode ? accent_light : accent;
+    out_colors[static_cast<size_t>(ThemeBrushRole::Accent)] = accent;
+    out_colors[static_cast<size_t>(ThemeBrushRole::AccentLight)] = accent_light;
+    out_colors[static_cast<size_t>(ThemeBrushRole::AccentDark)] = accent_dark;
+    out_colors[static_cast<size_t>(ThemeBrushRole::AccentSubtle)] = accent.WithAlpha(0.20f);
+
+    // Compute readable foreground on top of accent button fill
+    const float luminance = 0.2126f * accent.r + 0.7152f * accent.g + 0.0722f * accent.b;
+    out_colors[static_cast<size_t>(ThemeBrushRole::AccentText)] =
+        (luminance > 0.58f) ? ColorRgba{0.08f, 0.08f, 0.08f, 1.0f} : ColorRgba{1.0f, 1.0f, 1.0f, 1.0f};
+
+    out_colors[static_cast<size_t>(ThemeBrushRole::Danger)] = pal.danger_color;
+    out_colors[static_cast<size_t>(ThemeBrushRole::Warning)] = pal.warning_color;
+    out_colors[static_cast<size_t>(ThemeBrushRole::Success)] = pal.success_color;
+    out_colors[static_cast<size_t>(ThemeBrushRole::WallpaperFallback)] = theme.fallback_solid_color;
+
+    if (theme.is_dark_mode) {
+        out_colors[static_cast<size_t>(ThemeBrushRole::HoverOverlay)] = ColorRgba{1.0f, 1.0f, 1.0f, 0.07f};
+        out_colors[static_cast<size_t>(ThemeBrushRole::PressedOverlay)] = ColorRgba{1.0f, 1.0f, 1.0f, 0.12f};
+    } else {
+        out_colors[static_cast<size_t>(ThemeBrushRole::HoverOverlay)] = ColorRgba{0.0f, 0.0f, 0.0f, 0.05f};
+        out_colors[static_cast<size_t>(ThemeBrushRole::PressedOverlay)] = ColorRgba{0.0f, 0.0f, 0.0f, 0.09f};
+    }
+    out_colors[static_cast<size_t>(ThemeBrushRole::SelectionFill)] = accent.WithAlpha(0.28f);
+    out_colors[static_cast<size_t>(ThemeBrushRole::Transparent)] = ColorRgba{0.0f, 0.0f, 0.0f, 0.0f};
+    out_colors[static_cast<size_t>(ThemeBrushRole::White)] = ColorRgba{1.0f, 1.0f, 1.0f, 1.0f};
+    out_colors[static_cast<size_t>(ThemeBrushRole::Black)] = ColorRgba{0.0f, 0.0f, 0.0f, 1.0f};
+}
+
+void BrushAndFontCache::UpdateFromTheme(const ResolvedTheme& theme) {
+    std::unique_lock lock(cache_mutex_);
+
+    const bool typography_changed =
+        active_theme_.font_family != theme.font_family ||
+        active_theme_.cjk_fallback_font != theme.cjk_fallback_font ||
+        active_theme_.icon_font_family != theme.icon_font_family ||
+        std::fabs(active_theme_.base_font_size_dip - theme.base_font_size_dip) > 0.01f;
+
+    active_theme_ = theme;
+    ComputeRoleColors(active_theme_, role_colors_);
+
+    // Update all semantic brushes IN-PLACE so existing pointers held by views immediately reflect new colors.
+    for (size_t i = 0; i < semantic_brushes_.size(); ++i) {
+        if (semantic_brushes_[i]) {
+            semantic_brushes_[i]->SetColor(ToD2DColor(role_colors_[i]));
+        }
+    }
+
+    if (!custom_solid_brushes_.empty()) {
+        previous_solid_brushes_ = std::move(custom_solid_brushes_);
+        custom_solid_brushes_.clear();
+    } else {
+        previous_solid_brushes_.clear();
+    }
+
+    if (typography_changed) {
+        previous_semantic_formats_ = semantic_formats_;
+        if (!custom_formats_.empty()) {
+            previous_formats_ = std::move(custom_formats_);
+            custom_formats_.clear();
+        } else {
+            previous_formats_.clear();
+        }
+        text_layout_lru_.clear();
+        text_layout_cache_.clear();
+        (void)RebuildSemanticTextFormats(active_theme_);
+    }
+}
+
+void BrushAndFontCache::RefreshForLanguageChange() {
+    if (!initialized_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::unique_lock lock(cache_mutex_);
+    previous_semantic_formats_ = semantic_formats_;
+    if (!custom_formats_.empty()) {
+        previous_formats_ = std::move(custom_formats_);
+        custom_formats_.clear();
+    } else {
+        previous_formats_.clear();
+    }
+    text_layout_lru_.clear();
+    text_layout_cache_.clear();
+    (void)RebuildSemanticTextFormats(active_theme_);
+}
+
+bool BrushAndFontCache::RecreateDeviceResources() {
+    if (render_engine_ == nullptr || !render_engine_->IsInitialized()) {
+        return false;
+    }
+
+    std::unique_lock lock(cache_mutex_);
+    auto device_lock = render_engine_->AcquireDeviceLock();
+
+    ID2D1DeviceContext* shared_ctx = device_lock.GetSharedD2DContext();
+    if (shared_ctx == nullptr) {
+        return false;
+    }
+
+    for (size_t i = 0; i < semantic_brushes_.size(); ++i) {
+        semantic_brushes_[i].Reset();
+        const HRESULT hr = shared_ctx->CreateSolidColorBrush(
+            ToD2DColor(role_colors_[i]),
+            &semantic_brushes_[i]);
+        if (FAILED(hr) || !semantic_brushes_[i]) {
+            return false;
+        }
+    }
+
+    // Recreate active custom cached brushes on the new D2D device context; drop retired generation.
+    previous_solid_brushes_.clear();
+    for (auto& [packed_key, brush_ptr] : custom_solid_brushes_) {
+        brush_ptr.Reset();
+        const ColorRgba color = UnpackColorKey(packed_key);
+        (void)shared_ctx->CreateSolidColorBrush(ToD2DColor(color), &brush_ptr);
+    }
+
+    return true;
+}
+
+std::wstring BrushAndFontCache::ResolveInstalledPrimaryFontFamily(
+    std::wstring_view preferred_family) const {
+    if (render_engine_ == nullptr || render_engine_->GetDWriteFactoryBase() == nullptr) {
+        return std::wstring(preferred_family.empty() ? L"Segoe UI" : preferred_family);
+    }
+
+    IDWriteFactory* dwrite = render_engine_->GetDWriteFactoryBase();
+    ComPtr<IDWriteFontCollection> collection;
+    if (FAILED(dwrite->GetSystemFontCollection(&collection, FALSE)) || !collection) {
+        return std::wstring(preferred_family.empty() ? L"Segoe UI" : preferred_family);
+    }
+
+    auto has_font = [&](const wchar_t* name) noexcept -> bool {
+        if (name == nullptr || *name == L'\0') {
+            return false;
+        }
+        UINT32 index = 0;
+        BOOL exists = FALSE;
+        return SUCCEEDED(collection->FindFamilyName(name, &index, &exists)) && exists != FALSE;
+    };
+
+    const std::wstring preferred(preferred_family);
+    if (!preferred.empty() && has_font(preferred.c_str())) {
+        return preferred;
+    }
+    if (has_font(L"Segoe UI Variable Text")) {
+        return L"Segoe UI Variable Text";
+    }
+    return L"Segoe UI";
+}
+
+std::wstring BrushAndFontCache::ResolveInstalledIconFontFamily(std::wstring_view preferred_family) const {
+    if (render_engine_ == nullptr || render_engine_->GetDWriteFactoryBase() == nullptr) {
+        return std::wstring(preferred_family.empty() ? L"Segoe Fluent Icons" : preferred_family);
+    }
+
+    IDWriteFactory* dwrite = render_engine_->GetDWriteFactoryBase();
+    ComPtr<IDWriteFontCollection> collection;
+    if (FAILED(dwrite->GetSystemFontCollection(&collection, FALSE)) || !collection) {
+        return std::wstring(preferred_family.empty() ? L"Segoe Fluent Icons" : preferred_family);
+    }
+
+    auto has_font = [&](const wchar_t* name) noexcept -> bool {
+        if (name == nullptr || *name == L'\0') {
+            return false;
+        }
+        UINT32 index = 0;
+        BOOL exists = FALSE;
+        return SUCCEEDED(collection->FindFamilyName(name, &index, &exists)) && exists != FALSE;
+    };
+
+    const std::wstring preferred(preferred_family);
+    if (!preferred.empty() && has_font(preferred.c_str())) {
+        return preferred;
+    }
+    if (has_font(L"Segoe Fluent Icons")) {
+        return L"Segoe Fluent Icons";
+    }
+    if (has_font(L"Segoe MDL2 Assets")) {
+        return L"Segoe MDL2 Assets";
+    }
+    return L"Segoe UI Symbol";
+}
+
+ComPtr<IDWriteFontFallback> BrushAndFontCache::BuildCjkFontFallback(
+    std::wstring_view preferred_cjk_family) const {
+    if (render_engine_ == nullptr || render_engine_->GetDWriteFactory() == nullptr) {
+        return nullptr;
+    }
+
+    IDWriteFactory3* dwrite3 = render_engine_->GetDWriteFactory();
+    ComPtr<IDWriteFontFallbackBuilder> builder;
+    if (FAILED(dwrite3->CreateFontFallbackBuilder(&builder)) || !builder) {
+        return nullptr;
+    }
+
+    std::vector<std::wstring> candidate_families;
+    auto push_unique = [&](std::wstring_view name) {
+        if (name.empty()) {
+            return;
+        }
+        for (const auto& existing : candidate_families) {
+            if (EqualsIgnoreCaseWide(existing, name)) {
+                return;
+            }
+        }
+        candidate_families.emplace_back(name);
+    };
+
+    const bool prefer_trad_cjk =
+        (I18n::GetLanguage() == Language::ZhTW) &&
+        (preferred_cjk_family.empty() || EqualsIgnoreCaseWide(preferred_cjk_family, L"Microsoft YaHei UI"));
+    if (prefer_trad_cjk) {
+        push_unique(L"Microsoft JhengHei UI");
+        push_unique(L"Microsoft JhengHei");
+    }
+    push_unique(preferred_cjk_family);
+    if (I18n::GetLanguage() == Language::ZhTW) {
+        push_unique(L"Microsoft JhengHei UI");
+        push_unique(L"Microsoft JhengHei");
+    }
+    push_unique(L"Microsoft YaHei UI");
+    push_unique(L"Microsoft YaHei");
+    push_unique(L"SimSun");
+
+    std::vector<const wchar_t*> family_ptrs;
+    family_ptrs.reserve(candidate_families.size());
+    for (const auto& fam : candidate_families) {
+        family_ptrs.push_back(fam.c_str());
+    }
+
+    // Complete CJK Ideographs, Radicals, Punctuation, Extensions A..F & Fullwidth blocks.
+    static constexpr DWRITE_UNICODE_RANGE kCjkRanges[] = {
+        {0x2E80u, 0x2FD5u},
+        {0x3000u, 0x303Fu},
+        {0x3400u, 0x4DBFu},
+        {0x4E00u, 0x9FFFu},
+        {0xF900u, 0xFAFFu},
+        {0xFE30u, 0xFE4Fu},
+        {0xFF00u, 0xFFEFu},
+        {0x20000u, 0x2FA1Fu},
+    };
+
+    if (!family_ptrs.empty()) {
+        (void)builder->AddMapping(
+            kCjkRanges,
+            static_cast<UINT32>(std::size(kCjkRanges)),
+            family_ptrs.data(),
+            static_cast<UINT32>(family_ptrs.size()));
+    }
+
+    // Chain OS system fallback after preferred CJK families for Emoji, math & non-CJK scripts.
+    ComPtr<IDWriteFontFallback> sys_fallback;
+    if (SUCCEEDED(dwrite3->GetSystemFontFallback(&sys_fallback)) && sys_fallback) {
+        (void)builder->AddMappings(sys_fallback.Get());
+    }
+
+    ComPtr<IDWriteFontFallback> fallback;
+    if (FAILED(builder->CreateFontFallback(&fallback))) {
+        return nullptr;
+    }
+    return fallback;
+}
+
+bool BrushAndFontCache::RebuildSemanticTextFormats(const ResolvedTheme& theme) {
+    if (render_engine_ == nullptr || render_engine_->GetDWriteFactoryBase() == nullptr) {
+        return false;
+    }
+
+    IDWriteFactory* dwrite = render_engine_->GetDWriteFactoryBase();
+    resolved_primary_font_family_ = ResolveInstalledPrimaryFontFamily(theme.font_family);
+    resolved_icon_font_family_ = ResolveInstalledIconFontFamily(theme.icon_font_family);
+    cjk_font_fallback_ = BuildCjkFontFallback(theme.cjk_fallback_font);
+
+    const std::wstring& primary_font = resolved_primary_font_family_;
+    const float base = SanitizeFontSizeDip(theme.base_font_size_dip, 14.0f);
+    const float clamped_base = std::clamp(base, 10.0f, 32.0f);
+    IDWriteFontFallback* cjk_fb = cjk_font_fallback_.Get();
+
+    semantic_formats_[static_cast<size_t>(TextFormatRole::Caption)] = CreateDWriteFormatInternal(
+        dwrite,
+        primary_font,
+        (std::max)(10.0f, clamped_base - 2.0f),
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+        cjk_fb);
+
+    semantic_formats_[static_cast<size_t>(TextFormatRole::Body)] = CreateDWriteFormatInternal(
+        dwrite,
+        primary_font,
+        clamped_base,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+        cjk_fb);
+
+    semantic_formats_[static_cast<size_t>(TextFormatRole::BodyStrong)] = CreateDWriteFormatInternal(
+        dwrite,
+        primary_font,
+        clamped_base,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+        cjk_fb);
+
+    semantic_formats_[static_cast<size_t>(TextFormatRole::Subtitle)] = CreateDWriteFormatInternal(
+        dwrite,
+        primary_font,
+        clamped_base + 2.0f,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+        cjk_fb);
+
+    semantic_formats_[static_cast<size_t>(TextFormatRole::Title)] = CreateDWriteFormatInternal(
+        dwrite,
+        primary_font,
+        clamped_base + 6.0f,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+        cjk_fb);
+
+    semantic_formats_[static_cast<size_t>(TextFormatRole::Header)] = CreateDWriteFormatInternal(
+        dwrite,
+        primary_font,
+        clamped_base + 10.0f,
+        DWRITE_FONT_WEIGHT_BOLD,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+        cjk_fb);
+
+    semantic_formats_[static_cast<size_t>(TextFormatRole::Monospace)] = CreateDWriteFormatInternal(
+        dwrite,
+        L"Consolas",
+        (std::max)(10.0f, clamped_base - 1.0f),
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+        cjk_fb);
+
+    semantic_formats_[static_cast<size_t>(TextFormatRole::IconSmall)] = CreateDWriteFormatInternal(
+        dwrite,
+        resolved_icon_font_family_,
+        12.0f,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+        nullptr);
+
+    semantic_formats_[static_cast<size_t>(TextFormatRole::IconRegular)] = CreateDWriteFormatInternal(
+        dwrite,
+        resolved_icon_font_family_,
+        16.0f,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+        nullptr);
+
+    semantic_formats_[static_cast<size_t>(TextFormatRole::IconMedium)] = CreateDWriteFormatInternal(
+        dwrite,
+        resolved_icon_font_family_,
+        20.0f,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+        nullptr);
+
+    semantic_formats_[static_cast<size_t>(TextFormatRole::IconLarge)] = CreateDWriteFormatInternal(
+        dwrite,
+        resolved_icon_font_family_,
+        24.0f,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+        nullptr);
+
+    for (const auto& fmt : semantic_formats_) {
+        if (!fmt) {
+            return false;
+        }
+    }
+    return true;
+}
+
+ID2D1SolidColorBrush* BrushAndFontCache::GetBrush(ThemeBrushRole role) const noexcept {
+    const auto index = static_cast<size_t>(role);
+    if (index >= semantic_brushes_.size()) {
+        return nullptr;
+    }
+    std::shared_lock lock(cache_mutex_);
+    return semantic_brushes_[index].Get();
+}
+
+ColorRgba BrushAndFontCache::GetBrushColor(ThemeBrushRole role) const noexcept {
+    const auto index = static_cast<size_t>(role);
+    if (index >= role_colors_.size()) {
+        return {};
+    }
+    std::shared_lock lock(cache_mutex_);
+    return role_colors_[index];
+}
+
+ID2D1SolidColorBrush* BrushAndFontCache::GetOrCreateSolidBrush(const ColorRgba& color) {
+    const uint32_t key = PackColorKey(color);
+    bool may_exist_in_previous = false;
+    {
+        std::shared_lock lock(cache_mutex_);
+        auto it = custom_solid_brushes_.find(key);
+        if (it != custom_solid_brushes_.end() && it->second) {
+            return it->second.Get();
+        }
+        may_exist_in_previous = (previous_solid_brushes_.find(key) != previous_solid_brushes_.end());
+    }
+
+    auto promote_or_find_locked = [this, key]() -> ID2D1SolidColorBrush* {
+        if (auto it = custom_solid_brushes_.find(key);
+            it != custom_solid_brushes_.end() && it->second) {
+            return it->second.Get();
+        }
+        if (auto prev_it = previous_solid_brushes_.find(key);
+            prev_it != previous_solid_brushes_.end() && prev_it->second) {
+            ComPtr<ID2D1SolidColorBrush> promoted = std::move(prev_it->second);
+            previous_solid_brushes_.erase(prev_it);
+            if (custom_solid_brushes_.size() >= kMaxCustomSolidBrushes) {
+                previous_solid_brushes_ = std::move(custom_solid_brushes_);
+                custom_solid_brushes_.clear();
+            }
+            auto [ins_it, inserted] = custom_solid_brushes_.emplace(key, std::move(promoted));
+            return ins_it->second.Get();
+        }
+        return nullptr;
+    };
+
+    if (may_exist_in_previous) {
+        std::unique_lock lock(cache_mutex_);
+        if (ID2D1SolidColorBrush* existing = promote_or_find_locked()) {
+            return existing;
+        }
+    }
+
+    if (render_engine_ == nullptr) {
+        return nullptr;
+    }
+
+    ComPtr<ID2D1SolidColorBrush> new_brush;
+    {
+        auto device_lock = render_engine_->AcquireDeviceLock();
+        ID2D1DeviceContext* shared_ctx = device_lock.GetSharedD2DContext();
+        if (shared_ctx == nullptr) {
+            return nullptr;
+        }
+        if (FAILED(shared_ctx->CreateSolidColorBrush(ToD2DColor(color), &new_brush)) || !new_brush) {
+            return nullptr;
+        }
+    }
+
+    std::unique_lock lock(cache_mutex_);
+    if (ID2D1SolidColorBrush* existing = promote_or_find_locked()) {
+        return existing;
+    }
+    if (custom_solid_brushes_.size() >= kMaxCustomSolidBrushes) {
+        previous_solid_brushes_ = std::move(custom_solid_brushes_);
+        custom_solid_brushes_.clear();
+    }
+    auto [it, inserted] = custom_solid_brushes_.emplace(key, std::move(new_brush));
+    return it->second.Get();
+}
+
+ComPtr<ID2D1LinearGradientBrush> BrushAndFontCache::CreateLinearGradientBrush(
+    const PointF& start_point,
+    const PointF& end_point,
+    const ColorRgba& start_color,
+    const ColorRgba& end_color) const {
+    if (render_engine_ == nullptr) {
+        return nullptr;
+    }
+
+    auto device_lock = render_engine_->AcquireDeviceLock();
+    ID2D1DeviceContext* shared_ctx = device_lock.GetSharedD2DContext();
+    if (shared_ctx == nullptr) {
+        return nullptr;
+    }
+
+    const D2D1_GRADIENT_STOP stops[2] = {
+        {0.0f, ToD2DColor(start_color)},
+        {1.0f, ToD2DColor(end_color)},
+    };
+
+    ComPtr<ID2D1GradientStopCollection> stop_collection;
+    HRESULT hr = shared_ctx->CreateGradientStopCollection(
+        stops,
+        2,
+        D2D1_GAMMA_2_2,
+        D2D1_EXTEND_MODE_CLAMP,
+        &stop_collection);
+    if (FAILED(hr) || !stop_collection) {
+        return nullptr;
+    }
+
+    ComPtr<ID2D1LinearGradientBrush> gradient_brush;
+    hr = shared_ctx->CreateLinearGradientBrush(
+        D2D1::LinearGradientBrushProperties(
+            D2D1::Point2F(start_point.x, start_point.y),
+            D2D1::Point2F(end_point.x, end_point.y)),
+        stop_collection.Get(),
+        &gradient_brush);
+    if (FAILED(hr)) {
+        return nullptr;
+    }
+    return gradient_brush;
+}
+
+IDWriteTextFormat* BrushAndFontCache::GetTextFormat(TextFormatRole role) const noexcept {
+    const auto index = static_cast<size_t>(role);
+    if (index >= semantic_formats_.size()) {
+        return nullptr;
+    }
+    std::shared_lock lock(cache_mutex_);
+    return semantic_formats_[index].Get();
+}
+
+std::wstring BrushAndFontCache::GetResolvedIconFontFamily() const {
+    std::shared_lock lock(cache_mutex_);
+    return resolved_icon_font_family_;
+}
+
+ComPtr<IDWriteFontFallback> BrushAndFontCache::GetCjkFontFallback() const noexcept {
+    std::shared_lock lock(cache_mutex_);
+    return cjk_font_fallback_;
+}
+
+IDWriteTextFormat* BrushAndFontCache::GetOrCreateTextFormat(
+    std::wstring_view font_family,
+    float font_size_dip,
+    DWRITE_FONT_WEIGHT weight,
+    DWRITE_FONT_STYLE style,
+    DWRITE_TEXT_ALIGNMENT text_align,
+    DWRITE_PARAGRAPH_ALIGNMENT para_align,
+    DWRITE_WORD_WRAPPING wrapping) {
+    std::wstring effective_family(font_family);
+    ComPtr<IDWriteFontFallback> cjk_fb;
+    bool use_cjk_fallback = true;
+    {
+        std::shared_lock lock(cache_mutex_);
+        if (effective_family.empty()) {
+            effective_family = resolved_primary_font_family_;
+        }
+        use_cjk_fallback = !IsIconFontFamilyName(effective_family, resolved_icon_font_family_);
+        if (use_cjk_fallback) {
+            cjk_fb = cjk_font_fallback_;
+        }
+    }
+
+    const uint64_t key = ComputeTextFormatHash(
+        effective_family,
+        font_size_dip,
+        weight,
+        style,
+        text_align,
+        para_align,
+        wrapping);
+
+    bool may_exist_in_previous = false;
+    {
+        std::shared_lock lock(cache_mutex_);
+        auto it = custom_formats_.find(key);
+        if (it != custom_formats_.end() && it->second) {
+            return it->second.Get();
+        }
+        may_exist_in_previous = (previous_formats_.find(key) != previous_formats_.end());
+    }
+
+    auto promote_or_find_locked = [this, key]() -> IDWriteTextFormat* {
+        if (auto it = custom_formats_.find(key);
+            it != custom_formats_.end() && it->second) {
+            return it->second.Get();
+        }
+        if (auto prev_it = previous_formats_.find(key);
+            prev_it != previous_formats_.end() && prev_it->second) {
+            ComPtr<IDWriteTextFormat> promoted = std::move(prev_it->second);
+            previous_formats_.erase(prev_it);
+            if (custom_formats_.size() >= kMaxCustomTextFormats) {
+                previous_formats_ = std::move(custom_formats_);
+                custom_formats_.clear();
+            }
+            auto [ins_it, inserted] = custom_formats_.emplace(key, std::move(promoted));
+            return ins_it->second.Get();
+        }
+        return nullptr;
+    };
+
+    if (may_exist_in_previous) {
+        std::unique_lock lock(cache_mutex_);
+        if (IDWriteTextFormat* existing = promote_or_find_locked()) {
+            return existing;
+        }
+    }
+
+    if (render_engine_ == nullptr) {
+        return nullptr;
+    }
+
+    ComPtr<IDWriteTextFormat> format = CreateDWriteFormatInternal(
+        render_engine_->GetDWriteFactoryBase(),
+        effective_family,
+        font_size_dip,
+        weight,
+        style,
+        text_align,
+        para_align,
+        wrapping,
+        use_cjk_fallback ? cjk_fb.Get() : nullptr);
+    if (!format) {
+        return nullptr;
+    }
+
+    std::unique_lock lock(cache_mutex_);
+    if (IDWriteTextFormat* existing = promote_or_find_locked()) {
+        return existing;
+    }
+    if (custom_formats_.size() >= kMaxCustomTextFormats) {
+        previous_formats_ = std::move(custom_formats_);
+        custom_formats_.clear();
+    }
+    auto [it, inserted] = custom_formats_.emplace(key, std::move(format));
+    return it->second.Get();
+}
+
+IDWriteTextFormat* BrushAndFontCache::GetOrCreateIconFormat(float icon_size_dip) {
+    if (std::fabs(icon_size_dip - 12.0f) < 0.05f) {
+        return GetTextFormat(TextFormatRole::IconSmall);
+    }
+    if (std::fabs(icon_size_dip - 16.0f) < 0.05f) {
+        return GetTextFormat(TextFormatRole::IconRegular);
+    }
+    if (std::fabs(icon_size_dip - 20.0f) < 0.05f) {
+        return GetTextFormat(TextFormatRole::IconMedium);
+    }
+    if (std::fabs(icon_size_dip - 24.0f) < 0.05f) {
+        return GetTextFormat(TextFormatRole::IconLarge);
+    }
+
+    const std::wstring icon_family = GetResolvedIconFontFamily();
+    return GetOrCreateTextFormat(
+        icon_family,
+        icon_size_dip,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP);
+}
+
+ComPtr<IDWriteTextLayout> BrushAndFontCache::CreateTextLayout(
+    std::wstring_view text,
+    IDWriteTextFormat* format,
+    float max_width_dip,
+    float max_height_dip,
+    bool enable_ellipsis_trimming) const {
+    if (render_engine_ == nullptr || format == nullptr) {
+        return nullptr;
+    }
+
+    IDWriteFactory* dwrite = render_engine_->GetDWriteFactoryBase();
+    if (dwrite == nullptr) {
+        return nullptr;
+    }
+
+    ComPtr<IDWriteTextLayout> layout;
+    const HRESULT hr = dwrite->CreateTextLayout(
+        text.data(),
+        static_cast<UINT32>(text.size()),
+        format,
+        (std::max)(1.0f, max_width_dip),
+        (std::max)(1.0f, max_height_dip),
+        &layout);
+    if (FAILED(hr) || !layout) {
+        return nullptr;
+    }
+
+    if (enable_ellipsis_trimming) {
+        ComPtr<IDWriteInlineObject> ellipsis_sign;
+        if (SUCCEEDED(dwrite->CreateEllipsisTrimmingSign(format, &ellipsis_sign)) && ellipsis_sign) {
+            DWRITE_TRIMMING trimming{};
+            trimming.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+            (void)layout->SetTrimming(&trimming, ellipsis_sign.Get());
+        }
+    }
+
+    return layout;
+}
+
+ComPtr<IDWriteTextLayout> BrushAndFontCache::CreateTextLayout(
+    std::wstring_view text,
+    TextFormatRole role,
+    float max_width_dip,
+    float max_height_dip,
+    bool enable_ellipsis_trimming) const {
+    return CreateTextLayout(
+        text,
+        GetTextFormat(role),
+        max_width_dip,
+        max_height_dip,
+        enable_ellipsis_trimming);
+}
+
+ComPtr<IDWriteTextLayout> BrushAndFontCache::GetOrCreateTextLayout(
+    std::wstring_view text,
+    IDWriteTextFormat* format,
+    float max_width_dip,
+    float max_height_dip,
+    bool enable_ellipsis_trimming) {
+    if (render_engine_ == nullptr || format == nullptr) {
+        return nullptr;
+    }
+
+    const float clamped_w = (std::max)(1.0f, max_width_dip);
+    const float clamped_h = (std::max)(1.0f, max_height_dip);
+    const int32_t quantized_w = static_cast<int32_t>(std::lround(clamped_w * 4.0f));
+    const int32_t quantized_h = static_cast<int32_t>(std::lround(clamped_h * 4.0f));
+
+    uint64_t key = ComputeFnv1aHash(text.data(), text.size() * sizeof(wchar_t));
+    auto mix_u64 = [&key](uint64_t val) noexcept {
+        key ^= val;
+        key *= kFnv1aPrime64;
+    };
+    mix_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(format)));
+    mix_u64(static_cast<uint64_t>(static_cast<uint32_t>(quantized_w)));
+    mix_u64(static_cast<uint64_t>(static_cast<uint32_t>(quantized_h)));
+    mix_u64(enable_ellipsis_trimming ? 1ULL : 0ULL);
+
+    {
+        std::unique_lock lock(cache_mutex_);
+        auto it = text_layout_cache_.find(key);
+        if (it != text_layout_cache_.end()) {
+            const auto& entry = it->second;
+            if (entry.layout &&
+                entry.format.Get() == format &&
+                entry.quantized_width == quantized_w &&
+                entry.quantized_height == quantized_h &&
+                entry.enable_ellipsis_trimming == enable_ellipsis_trimming &&
+                entry.text == text) {
+                text_layout_lru_.splice(text_layout_lru_.begin(), text_layout_lru_, entry.lru_iterator);
+                return entry.layout;
+            }
+        }
+    }
+
+    ComPtr<IDWriteTextLayout> created = CreateTextLayout(
+        text,
+        format,
+        static_cast<float>(quantized_w) * 0.25f,
+        static_cast<float>(quantized_h) * 0.25f,
+        enable_ellipsis_trimming);
+    if (!created) {
+        return nullptr;
+    }
+
+    {
+        std::unique_lock lock(cache_mutex_);
+        auto existing = text_layout_cache_.find(key);
+        if (existing != text_layout_cache_.end()) {
+            text_layout_lru_.erase(existing->second.lru_iterator);
+            text_layout_cache_.erase(existing);
+        }
+
+        while (text_layout_cache_.size() >= kMaxCachedTextLayouts && !text_layout_lru_.empty()) {
+            const uint64_t oldest_key = text_layout_lru_.back();
+            text_layout_lru_.pop_back();
+            text_layout_cache_.erase(oldest_key);
+        }
+
+        text_layout_lru_.push_front(key);
+        CachedTextLayoutEntry entry{};
+        entry.key_hash = key;
+        entry.text.assign(text);
+        entry.format = format;
+        entry.quantized_width = quantized_w;
+        entry.quantized_height = quantized_h;
+        entry.enable_ellipsis_trimming = enable_ellipsis_trimming;
+        entry.layout = created;
+        entry.lru_iterator = text_layout_lru_.begin();
+        text_layout_cache_.emplace(key, std::move(entry));
+    }
+
+    return created;
+}
+
+ComPtr<IDWriteTextLayout> BrushAndFontCache::GetOrCreateTextLayout(
+    std::wstring_view text,
+    TextFormatRole role,
+    float max_width_dip,
+    float max_height_dip,
+    bool enable_ellipsis_trimming) {
+    return GetOrCreateTextLayout(
+        text,
+        GetTextFormat(role),
+        max_width_dip,
+        max_height_dip,
+        enable_ellipsis_trimming);
+}
+
+void BrushAndFontCache::ClearTextLayoutCache() noexcept {
+    std::unique_lock lock(cache_mutex_);
+    text_layout_lru_.clear();
+    text_layout_cache_.clear();
+}
+
+size_t BrushAndFontCache::GetCachedTextLayoutCount() const noexcept {
+    std::shared_lock lock(cache_mutex_);
+    return text_layout_cache_.size();
+}
+
+void BrushAndFontCache::DrawWindowsStartLogo(
+    ID2D1RenderTarget* render_target,
+    const RectF& bounds_dip,
+    ID2D1Brush* brush,
+    float logo_size_dip) const noexcept {
+    if (render_target == nullptr || brush == nullptr || bounds_dip.IsEmpty()) {
+        return;
+    }
+
+    const float total_size = std::clamp(logo_size_dip, 6.0f, 96.0f);
+    const float gap = (std::max)(1.5f, total_size * 0.10f);
+    const float pane = (std::max)(2.0f, (total_size - gap) * 0.5f);
+    const float radius = std::clamp(total_size * 0.085f, 0.9f, 2.5f);
+
+    const PointF center = bounds_dip.Center();
+    const float x0 = center.x - total_size * 0.5f;
+    const float y0 = center.y - total_size * 0.5f;
+    const float x1 = x0 + pane + gap;
+    const float y1 = y0 + pane + gap;
+
+    render_target->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(x0, y0, x0 + pane, y0 + pane), radius, radius),
+        brush);
+    render_target->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(x1, y0, x1 + pane, y0 + pane), radius, radius),
+        brush);
+    render_target->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(x0, y1, x0 + pane, y1 + pane), radius, radius),
+        brush);
+    render_target->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(x1, y1, x1 + pane, y1 + pane), radius, radius),
+        brush);
+}
+
+void BrushAndFontCache::DrawWindowsStartLogoShaded(
+    ID2D1RenderTarget* render_target,
+    const RectF& bounds_dip,
+    float logo_size_dip,
+    bool brighten_active) {
+    if (render_target == nullptr || bounds_dip.IsEmpty()) {
+        return;
+    }
+
+    ColorRgba base_accent = GetBrushColor(ThemeBrushRole::Accent);
+    if (base_accent.a <= 0.01f) {
+        base_accent = ColorRgba::FromBytes(0, 120, 212, 255);
+    }
+    if (brighten_active) {
+        base_accent = LightenColor(base_accent, 0.10f);
+    }
+
+    // Authentic Win11 4-quadrant tonal shading (top-left sky cyan-blue -> bottom-right deep accent)
+    const ColorRgba tl_col = LightenColor(base_accent, 0.34f);
+    const ColorRgba tr_col = LightenColor(base_accent, 0.18f);
+    const ColorRgba bl_col = LightenColor(base_accent, 0.14f);
+    const ColorRgba br_col = base_accent;
+
+    ID2D1SolidColorBrush* tl_br = GetOrCreateSolidBrush(tl_col);
+    ID2D1SolidColorBrush* tr_br = GetOrCreateSolidBrush(tr_col);
+    ID2D1SolidColorBrush* bl_br = GetOrCreateSolidBrush(bl_col);
+    ID2D1SolidColorBrush* br_br = GetOrCreateSolidBrush(br_col);
+    if (!tl_br || !tr_br || !bl_br || !br_br) {
+        DrawWindowsStartLogo(render_target, bounds_dip, GetBrush(ThemeBrushRole::Accent), logo_size_dip);
+        return;
+    }
+
+    const float total_size = std::clamp(logo_size_dip, 6.0f, 96.0f);
+    const float gap = (std::max)(1.5f, total_size * 0.10f);
+    const float pane = (std::max)(2.0f, (total_size - gap) * 0.5f);
+    const float radius = std::clamp(total_size * 0.085f, 0.9f, 2.5f);
+
+    const PointF center = bounds_dip.Center();
+    const float x0 = center.x - total_size * 0.5f;
+    const float y0 = center.y - total_size * 0.5f;
+    const float x1 = x0 + pane + gap;
+    const float y1 = y0 + pane + gap;
+
+    render_target->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(x0, y0, x0 + pane, y0 + pane), radius, radius),
+        tl_br);
+    render_target->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(x1, y0, x1 + pane, y0 + pane), radius, radius),
+        tr_br);
+    render_target->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(x0, y1, x0 + pane, y1 + pane), radius, radius),
+        bl_br);
+    render_target->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(x1, y1, x1 + pane, y1 + pane), radius, radius),
+        br_br);
+}
+
+void BrushAndFontCache::DrawModernBatteryIcon(
+    ID2D1RenderTarget* render_target,
+    const RectF& bounds_dip,
+    const os::BatteryStatusSnapshot& bat,
+    uint32_t dpi,
+    float opacity,
+    float target_width_dip) {
+    if (render_target == nullptr || bounds_dip.IsEmpty() || opacity <= 0.005f) {
+        return;
+    }
+
+    const float clamped_alpha = std::clamp(opacity, 0.0f, 1.0f);
+    const float px_per_dip = (dpi > 0u) ? (static_cast<float>(dpi) / 96.0f) : 1.0f;
+    const float inv_px = 1.0f / px_per_dip;
+    const float scale = std::clamp(target_width_dip / 18.75f, 0.70f, 2.0f);
+
+    // Minimalist pixel-snapped capsule (~16.5 x 8.8 DIP body + 1.0 gap + 1.25 x 3.6 terminal = 18.75 x 8.8 DIP)
+    const float stroke_px = (std::max)(1.0f, std::round(1.0f * scale * px_per_dip));
+    const float stroke_dip = stroke_px * inv_px;
+    const float half_stroke_dip = stroke_dip * 0.5f;
+
+    const float body_w_px = (std::max)(11.0f, std::round(16.5f * scale * px_per_dip));
+    const float body_h_px = (std::max)(7.0f, std::round(8.8f * scale * px_per_dip));
+
+    const float cap_gap_px = (std::max)(1.0f, std::round(1.0f * scale * px_per_dip));
+    const float cap_w_px = (std::max)(1.0f, std::round(1.25f * scale * px_per_dip));
+    float cap_h_px = (std::max)(3.0f, std::round(3.6f * scale * px_per_dip));
+    if ((static_cast<int32_t>(cap_h_px) & 1) != (static_cast<int32_t>(body_h_px) & 1)) {
+        cap_h_px += 1.0f;
+    }
+
+    const float total_w_px = body_w_px + cap_gap_px + cap_w_px;
+    const PointF center = bounds_dip.Center();
+    const float left_px = std::round(center.x * px_per_dip - total_w_px * 0.5f);
+    const float top_px = std::round(center.y * px_per_dip - body_h_px * 0.5f);
+
+    const float body_left = left_px * inv_px;
+    const float body_top = top_px * inv_px;
+    const float body_right = (left_px + body_w_px) * inv_px;
+    const float body_bottom = (top_px + body_h_px) * inv_px;
+    const float body_radius = 2.4f * scale;
+    const float inner_radius = (std::max)(0.8f, body_radius - stroke_dip);
+
+    bool is_dark_mode = true;
+    {
+        std::shared_lock lock(cache_mutex_);
+        is_dark_mode = active_theme_.is_dark_mode;
+    }
+
+    const ColorRgba primary_col = GetBrushColor(ThemeBrushRole::TextPrimary);
+    const ThemeBrushRole state_role = ResolveBatteryBrushRole(bat);
+    const ColorRgba fill_base_col = GetBrushColor(state_role);
+
+    const bool urgent_empty =
+        (bat.visual_state == os::BatteryVisualState::DischargingCritical && bat.percent <= 5u);
+    ColorRgba border_col = urgent_empty ? fill_base_col : primary_col;
+    border_col.a *= 0.92f * clamped_alpha;
+
+    ColorRgba track_col = primary_col;
+    track_col.a *= (is_dark_mode ? 0.10f : 0.08f) * clamped_alpha;
+
+    ColorRgba cap_col = primary_col;
+    cap_col.a *= 0.82f * clamped_alpha;
+
+    const bool show_ac_bolt =
+        bat.ac_online || bat.is_charging ||
+        bat.visual_state == os::BatteryVisualState::Charging ||
+        bat.visual_state == os::BatteryVisualState::PluggedInNotCharging ||
+        bat.visual_state == os::BatteryVisualState::PluggedInFull;
+
+    ID2D1Factory3* factory = (render_engine_ != nullptr) ? render_engine_->GetD2DFactory() : nullptr;
+    ID2D1PathGeometry* bolt_geom = nullptr;
+    ID2D1PathGeometry* cutout_geom = nullptr;
+
+    if (show_ac_bolt && factory != nullptr) {
+        {
+            std::shared_lock lock(cache_mutex_);
+            bolt_geom = battery_bolt_geometry_.Get();
+            cutout_geom = battery_bolt_cutout_geometry_.Get();
+        }
+
+        if (bolt_geom == nullptr || cutout_geom == nullptr) {
+            ComPtr<ID2D1PathGeometry> raw_bolt;
+            if (SUCCEEDED(factory->CreatePathGeometry(&raw_bolt)) && raw_bolt) {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(raw_bolt->Open(&sink)) && sink) {
+                    // Sleek minimalist two-blade lightning bolt centered at (0, 0)
+                    sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+                    sink->BeginFigure(D2D1::Point2F(0.52f, -3.15f), D2D1_FIGURE_BEGIN_FILLED);
+                    const D2D1_POINT_2F pts[5] = {
+                        D2D1::Point2F(0.14f, -0.16f),
+                        D2D1::Point2F(1.50f, -0.16f),
+                        D2D1::Point2F(-0.52f, 3.15f),
+                        D2D1::Point2F(-0.14f, 0.16f),
+                        D2D1::Point2F(-1.50f, 0.16f),
+                    };
+                    sink->AddLines(pts, 5);
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    (void)sink->Close();
+                }
+            }
+
+            ComPtr<ID2D1StrokeStyle> round_stroke;
+            const D2D1_STROKE_STYLE_PROPERTIES stroke_props = D2D1::StrokeStyleProperties(
+                D2D1_CAP_STYLE_ROUND,
+                D2D1_CAP_STYLE_ROUND,
+                D2D1_CAP_STYLE_ROUND,
+                D2D1_LINE_JOIN_ROUND,
+                2.0f);
+            (void)factory->CreateStrokeStyle(stroke_props, nullptr, 0, &round_stroke);
+
+            auto build_widened_union = [&](float width) -> ComPtr<ID2D1PathGeometry> {
+                if (!raw_bolt || !round_stroke) {
+                    return nullptr;
+                }
+                ComPtr<ID2D1PathGeometry> widened;
+                if (FAILED(factory->CreatePathGeometry(&widened)) || !widened) {
+                    return nullptr;
+                }
+                ComPtr<ID2D1GeometrySink> wsink;
+                if (FAILED(widened->Open(&wsink)) || !wsink) {
+                    return nullptr;
+                }
+                wsink->SetFillMode(D2D1_FILL_MODE_WINDING);
+                const HRESULT whr = raw_bolt->Widen(width, round_stroke.Get(), nullptr, wsink.Get());
+                (void)wsink->Close();
+                if (FAILED(whr)) {
+                    return nullptr;
+                }
+
+                ComPtr<ID2D1PathGeometry> combined;
+                if (FAILED(factory->CreatePathGeometry(&combined)) || !combined) {
+                    return nullptr;
+                }
+                ComPtr<ID2D1GeometrySink> csink;
+                if (FAILED(combined->Open(&csink)) || !csink) {
+                    return nullptr;
+                }
+                csink->SetFillMode(D2D1_FILL_MODE_WINDING);
+                const HRESULT chr = raw_bolt->CombineWithGeometry(
+                    widened.Get(),
+                    D2D1_COMBINE_MODE_UNION,
+                    nullptr,
+                    csink.Get());
+                (void)csink->Close();
+                return SUCCEEDED(chr) ? combined : nullptr;
+            };
+
+            ComPtr<ID2D1PathGeometry> built_bolt = build_widened_union(0.24f);
+            ComPtr<ID2D1PathGeometry> built_cutout = build_widened_union(2.30f);
+
+            std::unique_lock lock(cache_mutex_);
+            if (!battery_bolt_geometry_ && built_bolt) {
+                battery_bolt_geometry_ = std::move(built_bolt);
+            }
+            if (!battery_bolt_cutout_geometry_ && built_cutout) {
+                battery_bolt_cutout_geometry_ = std::move(built_cutout);
+            }
+            bolt_geom = battery_bolt_geometry_.Get();
+            cutout_geom = battery_bolt_cutout_geometry_.Get();
+        }
+    }
+
+    const bool has_top_left_bolt = (show_ac_bolt && factory != nullptr && bolt_geom != nullptr && cutout_geom != nullptr);
+    const D2D1_MATRIX_3X2_F bolt_to_dip =
+        D2D1::Matrix3x2F::Scale(scale, scale) *
+        D2D1::Matrix3x2F::Translation(body_left + 1.45f * scale, body_top + 1.15f * scale);
+
+    auto fill_rrect_with_cutout = [&](const D2D1_ROUNDED_RECT& rr, ID2D1Brush* br) {
+        if (br == nullptr) {
+            return;
+        }
+        if (!has_top_left_bolt) {
+            render_target->FillRoundedRectangle(rr, br);
+            return;
+        }
+        ComPtr<ID2D1RoundedRectangleGeometry> rr_geom;
+        if (FAILED(factory->CreateRoundedRectangleGeometry(rr, &rr_geom)) || !rr_geom) {
+            render_target->FillRoundedRectangle(rr, br);
+            return;
+        }
+        ComPtr<ID2D1PathGeometry> clipped;
+        if (FAILED(factory->CreatePathGeometry(&clipped)) || !clipped) {
+            render_target->FillRoundedRectangle(rr, br);
+            return;
+        }
+        ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(clipped->Open(&sink)) || !sink) {
+            render_target->FillRoundedRectangle(rr, br);
+            return;
+        }
+        sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+        const HRESULT hr = rr_geom->CombineWithGeometry(
+            cutout_geom,
+            D2D1_COMBINE_MODE_EXCLUDE,
+            &bolt_to_dip,
+            sink.Get());
+        (void)sink->Close();
+        if (SUCCEEDED(hr)) {
+            render_target->FillGeometry(clipped.Get(), br);
+        } else {
+            render_target->FillRoundedRectangle(rr, br);
+        }
+    };
+
+    const D2D1_ROUNDED_RECT outer_body_rr = D2D1::RoundedRect(
+        D2D1::RectF(body_left, body_top, body_right, body_bottom),
+        body_radius,
+        body_radius);
+    const D2D1_ROUNDED_RECT inner_body_rr = D2D1::RoundedRect(
+        D2D1::RectF(
+            body_left + stroke_dip,
+            body_top + stroke_dip,
+            body_right - stroke_dip,
+            body_bottom - stroke_dip),
+        inner_radius,
+        inner_radius);
+
+    // 1. Subtle translucent capsule track + crisp pixel-snapped rounded border (with top-left bolt cutout when plugged in)
+    fill_rrect_with_cutout(inner_body_rr, GetOrCreateSolidBrush(track_col));
+
+    if (ID2D1SolidColorBrush* border_br = GetOrCreateSolidBrush(border_col)) {
+        if (!has_top_left_bolt) {
+            render_target->DrawRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(
+                        body_left + half_stroke_dip,
+                        body_top + half_stroke_dip,
+                        body_right - half_stroke_dip,
+                        body_bottom - half_stroke_dip),
+                    (std::max)(0.8f, body_radius - half_stroke_dip),
+                    (std::max)(0.8f, body_radius - half_stroke_dip)),
+                border_br,
+                stroke_dip);
+        } else {
+            ComPtr<ID2D1RoundedRectangleGeometry> outer_geom;
+            ComPtr<ID2D1RoundedRectangleGeometry> inner_geom;
+            ComPtr<ID2D1PathGeometry> ring_geom;
+            if (SUCCEEDED(factory->CreateRoundedRectangleGeometry(outer_body_rr, &outer_geom)) &&
+                SUCCEEDED(factory->CreateRoundedRectangleGeometry(inner_body_rr, &inner_geom)) &&
+                SUCCEEDED(factory->CreatePathGeometry(&ring_geom)) &&
+                outer_geom && inner_geom && ring_geom) {
+                ComPtr<ID2D1GeometrySink> rsink;
+                if (SUCCEEDED(ring_geom->Open(&rsink)) && rsink) {
+                    rsink->SetFillMode(D2D1_FILL_MODE_WINDING);
+                    const HRESULT rhr = outer_geom->CombineWithGeometry(
+                        inner_geom.Get(),
+                        D2D1_COMBINE_MODE_EXCLUDE,
+                        nullptr,
+                        rsink.Get());
+                    (void)rsink->Close();
+                    if (SUCCEEDED(rhr)) {
+                        ComPtr<ID2D1PathGeometry> clipped_ring;
+                        if (SUCCEEDED(factory->CreatePathGeometry(&clipped_ring)) && clipped_ring) {
+                            ComPtr<ID2D1GeometrySink> csink;
+                            if (SUCCEEDED(clipped_ring->Open(&csink)) && csink) {
+                                csink->SetFillMode(D2D1_FILL_MODE_WINDING);
+                                const HRESULT chr = ring_geom->CombineWithGeometry(
+                                    cutout_geom,
+                                    D2D1_COMBINE_MODE_EXCLUDE,
+                                    &bolt_to_dip,
+                                    csink.Get());
+                                (void)csink->Close();
+                                if (SUCCEEDED(chr)) {
+                                    render_target->FillGeometry(clipped_ring.Get(), border_br);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Detached rounded positive terminal cap on the right
+    if (ID2D1SolidColorBrush* cap_br = GetOrCreateSolidBrush(cap_col)) {
+        const float cap_left = (left_px + body_w_px + cap_gap_px) * inv_px;
+        const float cap_right = (left_px + total_w_px) * inv_px;
+        const float cap_top_px = top_px + (body_h_px - cap_h_px) * 0.5f;
+        const float cap_top = cap_top_px * inv_px;
+        const float cap_bottom = (cap_top_px + cap_h_px) * inv_px;
+        const float cap_r = (cap_right - cap_left) * 0.5f;
+        render_target->FillRoundedRectangle(
+            D2D1::RoundedRect(
+                D2D1::RectF(cap_left, cap_top, cap_right, cap_bottom),
+                cap_r,
+                cap_r),
+            cap_br);
+    }
+
+    // 3. Continuous proportional inner fill bar (pixel-snapped inset, clipped cleanly around top-left bolt)
+    const uint32_t pct = (std::min<uint32_t>)(100u, bat.percent);
+    if (pct > 0u) {
+        const float pad_px = stroke_px + (std::max)(1.0f, std::round(0.95f * scale * px_per_dip));
+        const float fill_left = (left_px + pad_px) * inv_px;
+        const float fill_top = (top_px + pad_px) * inv_px;
+        const float fill_bottom = (top_px + body_h_px - pad_px) * inv_px;
+        const float max_fill_w = (std::max)(0.0f, (body_w_px - pad_px * 2.0f) * inv_px);
+        if (max_fill_w > 0.5f && fill_bottom > fill_top) {
+            const float raw_fill_w = max_fill_w * (static_cast<float>(pct) / 100.0f);
+            const float min_sliver = (std::min)(max_fill_w, 1.8f * scale);
+            const float fill_w = std::clamp(raw_fill_w, min_sliver, max_fill_w);
+            const float fill_r = (std::min)(1.2f * scale, fill_w * 0.5f);
+
+            ColorRgba fill_col = fill_base_col;
+            fill_col.a *= 0.96f * clamped_alpha;
+            fill_rrect_with_cutout(
+                D2D1::RoundedRect(
+                    D2D1::RectF(fill_left, fill_top, fill_left + fill_w, fill_bottom),
+                    fill_r,
+                    fill_r),
+                GetOrCreateSolidBrush(fill_col));
+        }
+    }
+
+    // 4. Minimalist top-left AC lightning bolt badge
+    if (!has_top_left_bolt) {
+        return;
+    }
+
+    ColorRgba bolt_col = primary_col;
+    bolt_col.a *= clamped_alpha;
+    if (ID2D1SolidColorBrush* bolt_br = GetOrCreateSolidBrush(bolt_col)) {
+        D2D1_MATRIX_3X2_F prev_transform{};
+        render_target->GetTransform(&prev_transform);
+        render_target->SetTransform(bolt_to_dip * prev_transform);
+        render_target->FillGeometry(bolt_geom, bolt_br);
+        render_target->SetTransform(prev_transform);
+    }
+}
+
+void BrushAndFontCache::DrawIconGlyph(
+    ID2D1RenderTarget* render_target,
+    wchar_t glyph_code,
+    const RectF& bounds_dip,
+    ID2D1Brush* brush,
+    float icon_size_dip) {
+    if (render_target == nullptr || brush == nullptr || glyph_code == 0 || bounds_dip.IsEmpty()) {
+        return;
+    }
+
+    // 0xE782 is unassigned in Segoe Fluent Icons / Segoe MDL2 Assets; render crisp vector Win11 Start logo.
+    if (glyph_code == static_cast<wchar_t>(FluentIconGlyph::WindowsLogo)) {
+        DrawWindowsStartLogo(render_target, bounds_dip, brush, icon_size_dip);
+        return;
+    }
+
+    IDWriteTextFormat* icon_format = GetOrCreateIconFormat(icon_size_dip);
+    if (icon_format == nullptr) {
+        return;
+    }
+
+    const wchar_t glyph_str[2] = {glyph_code, L'\0'};
+    const D2D1_RECT_F layout_rect = D2D1::RectF(
+        bounds_dip.left,
+        bounds_dip.top,
+        bounds_dip.right,
+        bounds_dip.bottom);
+
+    render_target->DrawText(
+        glyph_str,
+        1,
+        icon_format,
+        layout_rect,
+        brush,
+        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+} // namespace liteshell::core

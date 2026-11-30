@@ -1,0 +1,207 @@
+#pragma once
+
+#include "os/pch.h"
+#include "core/async/ThreadPool.h"
+#include "core/bus/EventBus.h"
+#include "core/config/ConfigCenter.h"
+#include "ui/Widget.h"
+#include "ui/controls/ScrollBarControl.h"
+#include "shell_view/FileOperationEngine.h"
+#include "shell_view/IconExtractionPipeline.h"
+#include "shell_view/InlineRenameController.h"
+#include "shell_view/NativeContextMenuHost.h"
+#include "shell_view/OleDragDropEngine.h"
+#include "modules/file_manager/FileListViewport.h"
+#include "modules/file_manager/NavigationSidebarView.h"
+
+namespace liteshell::modules::file_manager {
+
+enum class DriveBitLockerState : uint8_t {
+    Unencrypted = 0,
+    Unlocked = 1,
+    Locked = 2, // Shows lock badge; double-click launches native BitLocker unlock UI
+};
+
+struct QuickFolderTileEntry {
+    const wchar_t* zh_title = nullptr;
+    const wchar_t* en_title = nullptr;
+    std::wstring display_title;
+    std::wstring target_path;
+    FluentIconGlyph icon_glyph = FluentIconGlyph::Folder;
+    ColorRgba icon_color_dark{ColorRgba::FromHex("#4CC2FF")};
+    ColorRgba icon_color_light{ColorRgba::FromHex("#0078D4")};
+    RectF card_rect_local{};
+};
+
+struct DriveTileEntry {
+    wchar_t drive_letter = L'C';
+    std::wstring root_path;        // e.g. L"C:\\"
+    std::wstring display_title;    // e.g. L"Local Disk (C:)"
+    std::wstring volume_label;
+    std::wstring file_system_name; // e.g. L"NTFS", L"exFAT"
+    std::wstring capacity_text;    // e.g. L"可用空间 128.4 GB，共 512.0 GB"
+
+    UINT drive_type = DRIVE_FIXED; // DRIVE_FIXED / DRIVE_REMOVABLE / DRIVE_REMOTE / DRIVE_CDROM
+    uint64_t total_bytes = 0;
+    uint64_t free_bytes = 0;
+    float used_ratio = 0.0f;       // [0.0, 1.0]
+
+    bool capacity_ready = false;
+    bool is_offline_or_timeout = false;
+    bool is_low_space_danger = false; // True when free space < 10%
+    bool is_removable_ejectable = false;
+    DriveBitLockerState bitlocker_state = DriveBitLockerState::Unencrypted;
+
+    RectF card_rect_local{};
+    RectF eject_btn_rect_local{};
+};
+
+// ============================================================================
+// 3.5.2 ThisPcDrivesView: "This PC" Grouped Capacity Tiles, Async Non-Blocking
+// Space Query, BitLocker Unlock Bridge, USB Hotplug & Safe Eject with
+// Internal Handle Yield + Restart Manager Occupation Diagnostics
+// ============================================================================
+
+class ThisPcDrivesView : public ui::Widget {
+public:
+    using NavigateDriveCallback = std::function<void(
+        const std::wstring& drive_root_path,
+        SidebarOpenDisposition disposition)>;
+    using SelectionSummaryCallback = std::function<void(const ViewportSelectionSummary& summary)>;
+    using PrepareDriveEjectCallback = std::function<void(wchar_t drive_letter)>;
+
+    inline static constexpr float kSectionHeaderHeightDip = 36.0f;
+    inline static constexpr float kQuickFolderTileWidthDip = 186.0f;
+    inline static constexpr float kQuickFolderTileHeightDip = 52.0f;
+    inline static constexpr float kTileWidthDip = 276.0f;
+    inline static constexpr float kTileHeightDip = 84.0f;
+    inline static constexpr float kTileGapDip = 12.0f;
+    inline static constexpr float kContentPaddingDip = 20.0f;
+    inline static constexpr float kLowSpaceWarningThreshold = 0.10f; // Free space < 10% -> Danger red
+    inline static constexpr uint32_t kDriveSpaceTimeoutMs = 1500;    // Offline network drive guard
+
+    ThisPcDrivesView();
+    ~ThisPcDrivesView() override;
+
+    void Initialize(
+        core::ConfigCenter* config_center,
+        core::EventBus* event_bus,
+        core::ThreadPool* thread_pool,
+        shell_view::IconExtractionPipeline* icon_pipeline,
+        shell_view::NativeContextMenuHost* context_menu_host,
+        shell_view::FileOperationEngine* file_op_engine = nullptr);
+
+    void Shutdown() noexcept;
+
+    // ------------------------------------------------------------------------
+    // Drive Discovery, Hotplug & Non-Blocking Capacity Queries
+    // ------------------------------------------------------------------------
+
+    // Immediately populates logical drive skeletons and dispatches per-drive asynchronous
+    // capacity/BitLocker queries with independent timeout protection on the MTA pool.
+    void RefreshDrivesAsync();
+
+    // Handles WM_DEVICECHANGE (DBT_DEVICEARRIVAL / DBT_DEVICEREMOVECOMPLETE) for USB hotplug.
+    void OnDeviceChange(WPARAM wparam, LPARAM lparam);
+
+    [[nodiscard]] const std::vector<DriveTileEntry>& GetDrives() const noexcept { return drives_; }
+    [[nodiscard]] const std::vector<QuickFolderTileEntry>& GetQuickFolders() const noexcept { return quick_folders_; }
+    [[nodiscard]] ViewportSelectionSummary ComputeSelectionSummary() const;
+    [[nodiscard]] bool CanRenameSelectedDrive() const noexcept;
+
+    void OpenToolbarActionsMenu(const ui::PopupMenuPlacement& placement);
+    void OpenPropertiesForSelectionOrThisPc();
+    bool BeginInlineRenameSelectedDrive();
+
+    // ------------------------------------------------------------------------
+    // Safe Eject Pipeline (Internal Handle Yield + CM_Request_Device_EjectW +
+    // Restart Manager Process Occupation Diagnostics)
+    // ------------------------------------------------------------------------
+
+    void EjectDriveSafelyAsync(wchar_t drive_letter);
+    void DisconnectNetworkDriveAsync(wchar_t drive_letter);
+
+    // Queries Windows Restart Manager API (RmStartSession -> RmRegisterResources -> RmGetList)
+    // to identify third-party processes holding open handles on the specified drive.
+    [[nodiscard]] static std::vector<std::wstring> DiagnoseLockingProcessesWithRestartManager(
+        wchar_t drive_letter);
+
+    // Formats capacity text ("可用空间 XX GB，共 XX GB" / "XX GB free of XX GB").
+    [[nodiscard]] static std::wstring FormatCapacitySummaryText(
+        uint64_t free_bytes,
+        uint64_t total_bytes);
+
+    // Inbound OLE Drop Target Hit-Testing (dropping files onto a drive card copies/moves to drive root)
+    [[nodiscard]] shell_view::DropTargetHitResult HitTestOleDropTarget(PointF window_pos_dip);
+    void ClearOleDragHover() noexcept;
+
+    // Callbacks
+    void SetOnNavigateDrive(NavigateDriveCallback cb) { on_navigate_drive_ = std::move(cb); }
+    void SetOnSelectionSummaryChanged(SelectionSummaryCallback cb) { on_selection_summary_ = std::move(cb); }
+    void SetOnPrepareDriveEject(PrepareDriveEjectCallback cb) { on_prepare_eject_ = std::move(cb); }
+
+    // Widget overrides
+    void Arrange(const RectF& final_rect_dip) override;
+    void OnPaint(const ui::PaintContext& ctx) override;
+    void OnMouseMove(ui::MouseEvent& event) override;
+    void OnMouseLeave(ui::MouseEvent& event) override;
+    void OnMouseDown(ui::MouseEvent& event) override;
+    void OnMouseUp(ui::MouseEvent& event) override;
+    void OnMouseDoubleClick(ui::MouseEvent& event) override;
+    void OnMouseWheel(ui::MouseEvent& event) override;
+    void OnKeyDown(ui::KeyEvent& event) override;
+
+private:
+    void PopulateQuickFolders();
+    void LayoutDriveCards();
+    [[nodiscard]] std::optional<size_t> HitTestQuickFolderIndex(PointF local_pos_dip) const noexcept;
+    [[nodiscard]] std::optional<size_t> HitTestCardIndex(PointF local_pos_dip) const noexcept;
+    [[nodiscard]] bool HitTestCardEjectButton(size_t card_index, PointF local_pos_dip) const noexcept;
+
+    void ActivateDriveAtIndex(size_t index, SidebarOpenDisposition disposition);
+    bool BeginInlineRenameDrive(size_t index);
+    void ShowDriveContextMenu(
+        size_t index,
+        PointI screen_pt,
+        const ui::PopupMenuPlacement* custom_placement = nullptr);
+    void ShowBackgroundContextMenu(
+        PointI screen_pt,
+        const ui::PopupMenuPlacement* custom_placement = nullptr);
+    void LaunchBitLockerUnlockUi(wchar_t drive_letter);
+    void NotifySelectionSummary();
+
+    std::shared_ptr<std::atomic<bool>> alive_token_;
+    std::shared_ptr<std::atomic<uint64_t>> refresh_gen_token_;
+    core::ConfigCenter* config_center_ = nullptr;
+    core::EventBus* event_bus_ = nullptr;
+    core::ThreadPool* thread_pool_ = nullptr;
+    shell_view::IconExtractionPipeline* icon_pipeline_ = nullptr;
+    shell_view::NativeContextMenuHost* context_menu_host_ = nullptr;
+    shell_view::FileOperationEngine* file_op_engine_ = nullptr;
+    shell_view::InlineRenameController rename_controller_;
+
+    std::atomic<uint64_t> refresh_generation_{0};
+    std::vector<QuickFolderTileEntry> quick_folders_;
+    std::vector<DriveTileEntry> drives_;
+
+    bool folders_section_expanded_ = true;
+    bool drives_section_expanded_ = true;
+    RectF folders_header_rect_doc_{};
+    RectF drives_header_rect_doc_{};
+
+    std::optional<size_t> selected_quick_folder_index_;
+    std::optional<size_t> hovered_quick_folder_index_;
+    std::optional<size_t> selected_index_;
+    std::optional<size_t> hovered_index_;
+    std::optional<size_t> hovered_eject_index_;
+
+    float scroll_offset_y_dip_ = 0.0f;
+    float total_content_height_dip_ = 0.0f;
+    std::shared_ptr<ui::ScrollBarControl> v_scrollbar_;
+
+    NavigateDriveCallback on_navigate_drive_;
+    SelectionSummaryCallback on_selection_summary_;
+    PrepareDriveEjectCallback on_prepare_eject_;
+};
+
+} // namespace liteshell::modules::file_manager

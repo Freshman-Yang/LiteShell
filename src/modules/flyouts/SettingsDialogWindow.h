@@ -1,0 +1,223 @@
+#pragma once
+
+#include "os/pch.h"
+#include "os/services/SystemSettingsService.h"
+#include "os/system/FileSystemUtils.h"
+#include "os/system/ProcessLauncher.h"
+#include "os/window/Win32Window.h"
+#include "os/window/WorkAreaManager.h"
+#include "core/async/ThreadPool.h"
+#include "core/bus/EventBus.h"
+#include "core/bus/IShellModule.h"
+#include "core/config/ConfigCenter.h"
+#include "core/config/ThemeManager.h"
+#include "core/render/BrushAndFontCache.h"
+#include "core/render/RenderEngine.h"
+#include "core/render/SwapChainSurface.h"
+#include "ui/Widget.h"
+#include "ui/controls/PopupMenuWindow.h"
+
+namespace liteshell::modules {
+
+// ============================================================================
+// Modern Fluent D2D LiteShell Settings & Uninstall Confirmation Window
+// - Zero boot footprint: HWND, SwapChainSurface, and Widget tree are created
+//   strictly on demand and completely destroyed on close (Destroy-on-Close).
+// - Real-time linkage across Language, Theme/Material, Wallpaper, Desktop Icons,
+//   Taskbar, Start Menu privacy, Launcher scan roots/depths, and Display Hz.
+// ============================================================================
+
+class SettingsDialogWindow : public os::Win32Window {
+public:
+    using VisibilityChangedCallback = std::function<void(bool visible, HMONITOR monitor)>;
+
+    enum class DialogMode : uint8_t {
+        FullSettings = 0,
+        StandaloneUninstall = 1,
+    };
+
+    enum class NavTab : uint8_t {
+        Personalization = 0,
+        TaskbarAndPanels = 1,
+        Launcher = 2,
+        Display = 3,
+        System = 4,
+        Count = 5,
+    };
+
+    inline static constexpr float kSettingsWidthDip = 720.0f;
+    inline static constexpr float kSettingsHeightDip = 508.0f;
+    inline static constexpr float kMinSettingsWidthDip = 560.0f;
+    inline static constexpr float kMinSettingsHeightDip = 380.0f;
+
+    inline static constexpr float kUninstallWidthDip = 420.0f;
+    inline static constexpr float kUninstallHeightDip = 228.0f;
+
+    inline static constexpr float kWorkAreaMarginDip = 24.0f;
+    inline static constexpr float kCornerRadiusDip = 8.0f;
+
+    SettingsDialogWindow();
+    ~SettingsDialogWindow() noexcept override;
+
+    bool Initialize(const ShellHostContext& ctx);
+    void Shutdown() noexcept;
+
+    void ShowSettings(
+        HMONITOR preferred_monitor = nullptr,
+        std::optional<NavTab> target_tab = std::nullopt);
+    void ShowUninstallConfirm(HMONITOR preferred_monitor = nullptr);
+    void HideDialog(bool notify_bus = true);
+    void ToggleSettings(
+        HMONITOR preferred_monitor = nullptr,
+        std::optional<NavTab> target_tab = std::nullopt);
+
+    [[nodiscard]] bool IsFlyoutVisible() const noexcept { return is_visible_; }
+    [[nodiscard]] bool IsBrowseModalOpen() const noexcept { return browse_modal_open_; }
+    [[nodiscard]] HMONITOR GetActiveMonitor() const noexcept { return active_monitor_; }
+    [[nodiscard]] NavTab GetActiveTab() const noexcept { return active_tab_; }
+
+    void OnConfigReloaded(ConfigReloadDomain domain_mask);
+    void RefreshThemeAndMaterial();
+    void OnDeviceLostRecovered();
+    void OnDisplayTopologyChanged();
+    void RepositionOnActiveMonitor();
+    void TrimResources();
+
+    void SetVisibilityChangedCallback(VisibilityChangedCallback callback) {
+        visibility_changed_cb_ = std::move(callback);
+    }
+
+protected:
+    std::optional<LRESULT> HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) override;
+    void OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) override;
+    void OnPaint() override;
+
+private:
+    class SettingsRootWidget;
+    friend class SettingsRootWidget;
+
+    enum class OverlayModalKind : uint8_t {
+        None = 0,
+        UninstallConfirm,
+        RestoreDefaultsConfirm,
+        ResolutionRevertConfirm,
+        ColorPicker,
+    };
+
+    enum class ColorPickerTarget : uint8_t {
+        AccentColor = 0,
+        SolidWallpaper = 1,
+    };
+
+    struct AsyncLifetime {
+        std::atomic<bool> alive{true};
+    };
+
+    struct DisplayResolutionOption {
+        uint32_t width = 0;
+        uint32_t height = 0;
+
+        bool operator==(const DisplayResolutionOption&) const noexcept = default;
+    };
+
+    struct DisplayAdapterSnapshot {
+        std::wstring device_name;   // e.g. L"\\\\.\\DISPLAY1"
+        std::wstring friendly_name; // e.g. L"1: Surface Display"
+        bool is_primary = false;
+        uint32_t current_width = 0;
+        uint32_t current_height = 0;
+        uint32_t current_hz = 60;
+        std::vector<uint32_t> supported_hz;
+        std::vector<DisplayResolutionOption> supported_resolutions;
+        os::DisplayAdvancedInfo adv{};
+    };
+
+    bool OpenInternal(
+        DialogMode mode,
+        HMONITOR preferred_monitor,
+        std::optional<NavTab> target_tab = std::nullopt);
+    bool EnsureWindowAndSurface(const RectI& initial_bounds_px, uint32_t initial_dpi);
+    void ReleaseIdleWindowAndWidgets() noexcept;
+    void ScheduleIdleTeardown() noexcept;
+
+    [[nodiscard]] HMONITOR ResolveTargetMonitor(HMONITOR preferred_monitor) const noexcept;
+    [[nodiscard]] RectI ComputeCenteredBounds(
+        HMONITOR target_monitor,
+        DialogMode mode,
+        uint32_t& out_dpi) const noexcept;
+    void ApplyWindowGeometryForCurrentState();
+
+    // Display hardware queries & live mode switching
+    void RefreshDisplaySnapshots();
+    void RefreshSystemAndPowerSnapshots();
+    bool ApplySelectedDisplayRefreshRate(uint32_t new_hz);
+    bool ApplySelectedDisplayResolution(uint32_t width, uint32_t height);
+    bool ApplySelectedDisplayOrientation(uint32_t new_orientation);
+    void ArmDisplayRevertConfirmation(std::wstring dev_name, const DEVMODEW& prev_dm);
+    void ConfirmPendingResolutionChange();
+    void RevertPendingResolutionChange();
+
+    // In-app Fluent D2D color picker commit handler
+    void ApplyColorPickerResult(ColorPickerTarget target, ColorRgba chosen);
+
+    // OS Personalize registry helpers (for Explorer-less Windows 11 environment)
+    [[nodiscard]] static bool QuerySystemAppsDarkMode() noexcept;
+    static bool SetSystemAppsAndShellDarkMode(bool dark_mode) noexcept;
+    static bool SetSystemTransparencyEnabled(bool enabled) noexcept;
+    static void SetSystemDesktopWallpaper(std::wstring_view wallpaper_path) noexcept;
+
+    // File / Folder pickers & actions
+    void BrowseWallpaperPath(bool is_portrait);
+    void BrowseAndAddCustomScanFolder();
+    void OpenConfigFolderInFileManager();
+    void ExecuteConfirmedRestoreDefaults();
+    void RequestHostRestart();
+    void ExecuteConfirmedUninstall();
+    void ShowToastWarning(std::wstring message);
+    void ShowToastInfo(std::wstring message);
+
+    ShellHostContext ctx_{};
+    core::SwapChainSurface surface_;
+    ui::WidgetHost widget_host_;
+    std::shared_ptr<AsyncLifetime> alive_token_;
+
+    DialogMode mode_ = DialogMode::FullSettings;
+    NavTab active_tab_ = NavTab::Personalization;
+
+    bool is_visible_ = false;
+    bool is_opening_ = false;
+    bool is_dragging_window_ = false;
+    bool user_dragged_position_ = false;
+    bool in_paint_ = false;
+    bool backdrop_active_ = false;
+    bool browse_modal_open_ = false;
+    bool used_shell_file_dialog_ = false;
+    OverlayModalKind active_modal_ = OverlayModalKind::None;
+    ColorPickerTarget color_picker_target_ = ColorPickerTarget::AccentColor;
+    bool keep_user_config_ = false;
+    bool uninstall_launched_ = false;
+
+    bool has_pending_resolution_revert_ = false;
+    int32_t resolution_revert_seconds_ = 15;
+    std::wstring revert_display_device_;
+    DEVMODEW revert_display_devmode_{};
+
+    POINT drag_start_cursor_screen_{0, 0};
+    RectI drag_start_window_bounds_{};
+
+    float corner_radius_dip_ = kCornerRadiusDip;
+    uint64_t lifecycle_seq_ = 0;
+    uint64_t pending_teardown_seq_ = 0;
+    HMONITOR active_monitor_ = nullptr;
+    RectI target_bounds_px_{};
+
+    std::vector<DisplayAdapterSnapshot> displays_;
+    size_t selected_display_index_ = 0;
+    os::PowerSettingsSnapshot power_snapshot_{};
+    bool system_power_snapshots_loaded_ = false;
+
+    std::shared_ptr<SettingsRootWidget> root_widget_;
+    VisibilityChangedCallback visibility_changed_cb_;
+};
+
+} // namespace liteshell::modules

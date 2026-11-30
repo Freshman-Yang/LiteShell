@@ -1,0 +1,1241 @@
+#include "os/pch.h"
+#include "core/config/ThemeManager.h"
+#include "os/window/Win32Window.h"
+
+namespace liteshell::core {
+
+namespace {
+
+inline constexpr wchar_t kThemeBroadcastWndClass[] = L"LiteShell_ThemeBroadcastListenerWnd";
+
+#ifndef DWMWA_SYSTEMBACKDROP_TYPE
+#define DWMWA_SYSTEMBACKDROP_TYPE 38
+#endif
+
+std::once_flag g_register_theme_broadcast_class_once;
+
+void EnsureThemeBroadcastClassRegistered() noexcept {
+    std::call_once(g_register_theme_broadcast_class_once, []() {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(WNDCLASSEXW);
+        wc.lpfnWndProc = &ThemeManager::BroadcastWndProc;
+        wc.hInstance = ::GetModuleHandleW(nullptr);
+        wc.lpszClassName = kThemeBroadcastWndClass;
+        ::RegisterClassExW(&wc);
+    });
+}
+
+struct HsvColor {
+    float h = 0.0f; // [0, 360)
+    float s = 0.0f; // [0, 1]
+    float v = 0.0f; // [0, 1]
+};
+
+[[nodiscard]] HsvColor RgbToHsv(const ColorRgba& c) noexcept {
+    const float r = std::clamp(c.r, 0.0f, 1.0f);
+    const float g = std::clamp(c.g, 0.0f, 1.0f);
+    const float b = std::clamp(c.b, 0.0f, 1.0f);
+
+    const float cmax = (std::max)({r, g, b});
+    const float cmin = (std::min)({r, g, b});
+    const float delta = cmax - cmin;
+
+    HsvColor out{};
+    out.v = cmax;
+    out.s = (cmax > 1e-5f) ? (delta / cmax) : 0.0f;
+    if (delta <= 1e-5f) {
+        out.h = 0.0f;
+        return out;
+    }
+
+    if (cmax == r) {
+        out.h = 60.0f * std::fmod(((g - b) / delta) + 6.0f, 6.0f);
+    } else if (cmax == g) {
+        out.h = 60.0f * (((b - r) / delta) + 2.0f);
+    } else {
+        out.h = 60.0f * (((r - g) / delta) + 4.0f);
+    }
+    if (out.h < 0.0f) {
+        out.h += 360.0f;
+    }
+    return out;
+}
+
+[[nodiscard]] ColorRgba HsvToRgb(HsvColor hsv, float alpha = 1.0f) noexcept {
+    float h = std::fmod(hsv.h, 360.0f);
+    if (h < 0.0f) {
+        h += 360.0f;
+    }
+    const float s = std::clamp(hsv.s, 0.0f, 1.0f);
+    const float v = std::clamp(hsv.v, 0.0f, 1.0f);
+
+    const float chroma = v * s;
+    const float x = chroma * (1.0f - std::fabs(std::fmod(h / 60.0f, 2.0f) - 1.0f));
+    const float m = v - chroma;
+
+    float r1 = 0.0f;
+    float g1 = 0.0f;
+    float b1 = 0.0f;
+    if (h < 60.0f) {
+        r1 = chroma; g1 = x;      b1 = 0.0f;
+    } else if (h < 120.0f) {
+        r1 = x;      g1 = chroma; b1 = 0.0f;
+    } else if (h < 180.0f) {
+        r1 = 0.0f;   g1 = chroma; b1 = x;
+    } else if (h < 240.0f) {
+        r1 = 0.0f;   g1 = x;      b1 = chroma;
+    } else if (h < 300.0f) {
+        r1 = x;      g1 = 0.0f;   b1 = chroma;
+    } else {
+        r1 = chroma; g1 = 0.0f;   b1 = x;
+    }
+    return ColorRgba{
+        std::clamp(r1 + m, 0.0f, 1.0f),
+        std::clamp(g1 + m, 0.0f, 1.0f),
+        std::clamp(b1 + m, 0.0f, 1.0f),
+        std::clamp(alpha, 0.0f, 1.0f),
+    };
+}
+
+[[nodiscard]] bool ColorsApproximatelyEqual(const ColorRgba& a, const ColorRgba& b, float eps = 4.0f / 255.0f) noexcept {
+    return std::fabs(a.r - b.r) <= eps &&
+           std::fabs(a.g - b.g) <= eps &&
+           std::fabs(a.b - b.b) <= eps;
+}
+
+[[nodiscard]] uint8_t ColorChannelToByte(float v) noexcept {
+    return static_cast<uint8_t>(std::clamp(std::lround(v * 255.0f), 0L, 255L));
+}
+
+[[nodiscard]] DWORD EncodeDwmAbgrColor(const ColorRgba& c) noexcept {
+    const DWORD r = ColorChannelToByte(c.r);
+    const DWORD g = ColorChannelToByte(c.g);
+    const DWORD b = ColorChannelToByte(c.b);
+    return 0xFF000000u | (b << 16) | (g << 8) | r;
+}
+
+[[nodiscard]] DWORD EncodeDwmColorizationArgb(const ColorRgba& c) noexcept {
+    const DWORD r = ColorChannelToByte(c.r);
+    const DWORD g = ColorChannelToByte(c.g);
+    const DWORD b = ColorChannelToByte(c.b);
+    return 0xC4000000u | (r << 16) | (g << 8) | b;
+}
+
+[[nodiscard]] bool WriteRegistryDwordValue(
+    HKEY hkey,
+    const wchar_t* value_name,
+    DWORD value) noexcept {
+    return ::RegSetValueExW(
+               hkey,
+               value_name,
+               0,
+               REG_DWORD,
+               reinterpret_cast<const BYTE*>(&value),
+               sizeof(value)) == ERROR_SUCCESS;
+}
+
+[[nodiscard]] bool WriteRegistrySzValue(
+    HKEY hkey,
+    const wchar_t* value_name,
+    const wchar_t* value) noexcept {
+    if (value == nullptr) {
+        return false;
+    }
+    const DWORD cb_data = static_cast<DWORD>((std::wcslen(value) + 1u) * sizeof(wchar_t));
+    return ::RegSetValueExW(
+               hkey,
+               value_name,
+               0,
+               REG_SZ,
+               reinterpret_cast<const BYTE*>(value),
+               cb_data) == ERROR_SUCCESS;
+}
+
+struct WnfStateName {
+    ULONG data[2];
+};
+
+// Session-scoped WNF state subscribed by uDWM.dll!CWindowList::RegisterTransparencySystemPolicyChangeEvent.
+// Normally published by explorer.exe (twinui.pcshell.dll) at logon; without it on cold boot,
+// uDWM's CWindowList+0x2BA (m_fTransparencyPolicyEnabled) stays 0 and forces #FF000000 solid black
+// behind all WCA_ACCENT_POLICY Blur / Acrylic / SystemBackdrop windows.
+inline constexpr WnfStateName kWnfImsnTransparencyPolicy{0xA3BC4035u, 0x0F950324u};
+
+using NtQueryWnfStateDataFn = LONG(NTAPI*)(
+    const WnfStateName* state_name,
+    const void* type_id,
+    const void* explicit_scope,
+    ULONG* change_stamp,
+    void* buffer,
+    ULONG* buffer_size);
+
+using NtUpdateWnfStateDataFn = LONG(NTAPI*)(
+    const WnfStateName* state_name,
+    const void* buffer,
+    ULONG length,
+    const void* type_id,
+    const void* explicit_scope,
+    ULONG matching_change_stamp,
+    ULONG check_stamp);
+
+} // namespace
+
+ThemeManager::ThemeManager() = default;
+
+ThemeManager::~ThemeManager() {
+    Shutdown();
+}
+
+bool ThemeManager::Initialize(
+    ConfigCenter* config_center,
+    EventBus* event_bus,
+    bool create_broadcast_window) {
+    Shutdown();
+
+    config_center_ = config_center;
+    event_bus_ = event_bus;
+
+    const ThemeConfig initial_cfg =
+        (config_center_ != nullptr) ? config_center_->GetThemeConfig() : ThemeConfig{};
+
+    bool initial_transparency = true;
+    {
+        std::unique_lock<std::shared_mutex> lock(theme_mutex_);
+        resolved_theme_ = ComputeResolvedTheme(initial_cfg);
+        initial_transparency = resolved_theme_.system_transparency_enabled;
+    }
+
+    // Publish WNF_IMSN_TRANSPARENCYPOLICY immediately so uDWM enables CWindowList+0x2BA
+    // on cold boot before any LiteShell window applies Blur / Acrylic / Mica backdrops.
+    (void)PublishSystemTransparencyPolicy(initial_transparency);
+
+    if (event_bus_ != nullptr) {
+        config_reload_sub_ = event_bus_->SubscribeScoped<events::ConfigReloadedEvent>(
+            [this](const events::ConfigReloadedEvent& evt) {
+                if (HasReloadDomain(evt.domainMask, ConfigReloadDomain::Theme)) {
+                    RefreshTheme(/*force_broadcast=*/false);
+                }
+            });
+    }
+
+    if (create_broadcast_window) {
+        (void)CreateBroadcastListenerWindow();
+    }
+
+    return true;
+}
+
+void ThemeManager::Shutdown() noexcept {
+    config_reload_sub_.Reset();
+    DestroyBroadcastListenerWindow();
+
+    std::unique_lock<std::shared_mutex> lock(theme_mutex_);
+    brush_update_callback_ = nullptr;
+    config_center_ = nullptr;
+    event_bus_ = nullptr;
+}
+
+void ThemeManager::SetBrushUpdateCallback(BrushUpdateCallback callback) {
+    ResolvedTheme snapshot;
+    {
+        std::unique_lock<std::shared_mutex> lock(theme_mutex_);
+        brush_update_callback_ = callback;
+        snapshot = resolved_theme_;
+    }
+
+    if (callback) {
+        try {
+            callback(snapshot);
+        } catch (...) {
+        }
+    }
+}
+
+ResolvedTheme ThemeManager::GetResolvedTheme() const {
+    std::shared_lock<std::shared_mutex> lock(theme_mutex_);
+    return resolved_theme_;
+}
+
+bool ThemeManager::IsDarkMode() const noexcept {
+    std::shared_lock<std::shared_mutex> lock(theme_mutex_);
+    return resolved_theme_.is_dark_mode;
+}
+
+ColorRgba ThemeManager::GetAccentColor() const noexcept {
+    std::shared_lock<std::shared_mutex> lock(theme_mutex_);
+    return resolved_theme_.accent_color;
+}
+
+uint32_t ThemeManager::GetAccentColorRgba() const noexcept {
+    std::shared_lock<std::shared_mutex> lock(theme_mutex_);
+    return resolved_theme_.accent_color_rgba;
+}
+
+ThemePalette ThemeManager::GetActivePalette() const noexcept {
+    std::shared_lock<std::shared_mutex> lock(theme_mutex_);
+    return resolved_theme_.palette;
+}
+
+bool ThemeManager::RefreshTheme(bool force_broadcast) {
+    const ThemeConfig cfg =
+        (config_center_ != nullptr) ? config_center_->GetThemeConfig() : ThemeConfig{};
+    const ResolvedTheme next_theme = ComputeResolvedTheme(cfg);
+
+    BrushUpdateCallback brush_cb;
+    bool changed = false;
+    bool wallpaper_changed = false;
+
+    {
+        std::unique_lock<std::shared_mutex> lock(theme_mutex_);
+        wallpaper_changed =
+            (next_theme.wallpaper_mode != resolved_theme_.wallpaper_mode) ||
+            (next_theme.wallpaper_fit_mode != resolved_theme_.wallpaper_fit_mode) ||
+            (next_theme.landscape_wallpaper_path != resolved_theme_.landscape_wallpaper_path) ||
+            (next_theme.portrait_wallpaper_path != resolved_theme_.portrait_wallpaper_path) ||
+            (next_theme.fallback_solid_color != resolved_theme_.fallback_solid_color) ||
+            (next_theme.show_shortcut_arrow != resolved_theme_.show_shortcut_arrow);
+
+        changed = (next_theme != resolved_theme_);
+        if (changed) {
+            resolved_theme_ = next_theme;
+        }
+        brush_cb = brush_update_callback_;
+    }
+
+    // Keep uDWM's session WNF_IMSN_TRANSPARENCYPOLICY synchronized with OS Personalize\EnableTransparency
+    // (critical when explorer.exe is not running in Production shell replacement mode).
+    (void)PublishSystemTransparencyPolicy(next_theme.system_transparency_enabled);
+
+    if (!changed && !force_broadcast) {
+        return false;
+    }
+
+    // 1. Update global BrushAndFontCache in-place first.
+    if (brush_cb) {
+        try {
+            brush_cb(next_theme);
+        } catch (...) {
+        }
+    }
+
+    // 2. Broadcast ThemeAndMaterialChangedEvent to all top-level windows and modules.
+    if (event_bus_ != nullptr) {
+        events::ThemeAndMaterialChangedEvent evt{};
+        evt.isDarkMode = next_theme.is_dark_mode;
+        evt.accentColorRgba = next_theme.accent_color_rgba;
+        evt.wallpaperChanged = wallpaper_changed;
+
+        if (event_bus_->IsMainThread()) {
+            event_bus_->Publish(evt);
+        } else {
+            event_bus_->PostToMainThread(evt);
+        }
+    }
+
+    return true;
+}
+
+bool ThemeManager::HandleSystemBroadcastMessage(
+    UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_DWMCOLORIZATIONCOLORCHANGED ||
+        msg == WM_THEMECHANGED ||
+        msg == WM_SYSCOLORCHANGE) {
+        return RefreshTheme(/*force_broadcast=*/false);
+    }
+
+    if (msg == WM_SETTINGCHANGE) {
+        if (wParam == SPI_SETDESKWALLPAPER || wParam == SPI_SETHIGHCONTRAST) {
+            return RefreshTheme(/*force_broadcast=*/false);
+        }
+        if (lParam != 0) {
+            const auto* setting_name = reinterpret_cast<const wchar_t*>(lParam);
+            if (::_wcsicmp(setting_name, L"ImmersiveColorSet") == 0 ||
+                ::_wcsicmp(setting_name, L"WindowsThemeElement") == 0 ||
+                ::_wcsicmp(setting_name, L"ColorPrevalence") == 0 ||
+                ::_wcsicmp(setting_name, L"WindowMetrics") == 0) {
+                return RefreshTheme(/*force_broadcast=*/false);
+            }
+        }
+    }
+
+    return false;
+}
+
+bool ThemeManager::ApplyWindowMaterial(
+    HWND hwnd,
+    ShellSurfaceKind surface_kind,
+    bool apply_rounded_corners) const noexcept {
+    if (hwnd == nullptr || !::IsWindow(hwnd)) {
+        return false;
+    }
+
+    ResolvedTheme theme_snapshot;
+    {
+        std::shared_lock<std::shared_mutex> lock(theme_mutex_);
+        theme_snapshot = resolved_theme_;
+    }
+
+    (void)os::Win32Window::SetWindowDarkMode(hwnd, theme_snapshot.is_dark_mode);
+
+    const os::WindowCornerMode corner_mode =
+        (apply_rounded_corners && theme_snapshot.corner_radius_dip > 0.5f)
+            ? os::WindowCornerMode::Round
+            : os::WindowCornerMode::DoNotRound;
+    (void)os::Win32Window::SetWindowCornerPreference(hwnd, corner_mode);
+
+    os::WindowBackdropMode os_mode = os::WindowBackdropMode::Opaque;
+    if (theme_snapshot.system_transparency_enabled) {
+        if (theme_snapshot.material_style == ShellMaterialStyle::Win11) {
+            // Native Win11 File Explorer uses opaque-to-windows Mica rather than translucent glass;
+            // keep FileManager Opaque in "win11" mode so icons/windows behind never bleed through,
+            // while Taskbar / StartMenu / Flyouts / Plugins use wide-radius diffuse Acrylic.
+            os_mode = (surface_kind == ShellSurfaceKind::FileManager)
+                ? os::WindowBackdropMode::Opaque
+                : os::WindowBackdropMode::Acrylic;
+        } else {
+            os_mode = os::WindowBackdropMode::Blur;
+        }
+    }
+
+    const ColorRgba surface_tint = ResolveWindowSurfaceTint(
+        theme_snapshot,
+        surface_kind,
+        /*backdrop_succeeded=*/os_mode != os::WindowBackdropMode::Opaque,
+        /*elevated_flyout=*/false);
+
+    return os::Win32Window::ApplyWindowBackdrop(hwnd, os_mode, surface_tint);
+}
+
+ColorRgba ThemeManager::ResolveWindowSurfaceTint(
+    const ResolvedTheme& theme,
+    ShellSurfaceKind surface_kind,
+    bool backdrop_succeeded,
+    bool elevated_flyout) noexcept {
+    if (surface_kind == ShellSurfaceKind::FileManager &&
+        theme.material_style == ShellMaterialStyle::Win11) {
+        return theme.is_dark_mode
+            ? ColorRgba{0.125f, 0.125f, 0.125f, 1.0f}  // #202020 Win11 dark tab strip
+            : ColorRgba{0.910f, 0.910f, 0.910f, 1.0f}; // #E8E8E8 Win11 light tab strip
+    }
+
+    if (!IsBackdropTranslucent(theme, backdrop_succeeded)) {
+        // High-opacity solid fallback when OS transparency is disabled or DWM backdrop failed
+        if (theme.is_dark_mode) {
+            if (surface_kind == ShellSurfaceKind::FileManager) {
+                return ColorRgba{0.125f, 0.125f, 0.125f, 1.0f}; // #202020
+            }
+            const float ch = elevated_flyout ? 0.145f : 0.125f;
+            return ColorRgba{ch, ch, ch + 0.015f, 0.98f};
+        }
+        if (surface_kind == ShellSurfaceKind::FileManager) {
+            return ColorRgba{0.910f, 0.910f, 0.910f, 1.0f}; // #E8E8E8
+        }
+        return elevated_flyout
+            ? ColorRgba{0.976f, 0.980f, 0.988f, 0.98f}
+            : ColorRgba{0.957f, 0.961f, 0.973f, 0.98f};
+    }
+
+    if (theme.material_style == ShellMaterialStyle::Win11) {
+        // Preset 2 ("win11"): uDWM's EnableAcrylicBlurBehind (4) already supplies Win11's ~80%
+        // Luminosity + Color-Bleed Acrylic base; D2D adds only a light 0.06..0.32 hierarchy veil.
+        if (theme.is_dark_mode) {
+            if (surface_kind == ShellSurfaceKind::Taskbar) {
+                return ColorRgba{0.110f, 0.114f, 0.133f, 0.12f}; // #1C1D22 Taskbar
+            }
+            if (elevated_flyout) {
+                return ColorRgba{0.180f, 0.184f, 0.208f, 0.30f}; // #2E2F35 Menus / OSD / Launcher
+            }
+            return ColorRgba{0.145f, 0.149f, 0.169f, 0.16f};     // #25262B Start / QuickSettings / Flyouts
+        }
+
+        if (surface_kind == ShellSurfaceKind::Taskbar) {
+            return ColorRgba{0.945f, 0.945f, 0.957f, 0.06f};     // #F1F1F4 Taskbar
+        }
+        if (elevated_flyout) {
+            return ColorRgba{0.976f, 0.976f, 0.984f, 0.32f};     // #F9F9FB Menus / OSD / Launcher
+        }
+        return ColorRgba{0.961f, 0.961f, 0.973f, 0.14f};         // #F5F5F8 Start / QuickSettings / Flyouts
+    }
+
+    // Preset 1 ("blur"): Signature LiteShell frosted glass
+    // Taskbar keeps ultra-low tint; floating panels/flyouts add clean luminosity diffusion
+    // so sharp dark wallpaper creases do not muddy light-mode cards or text.
+    if (theme.is_dark_mode) {
+        if (surface_kind == ShellSurfaceKind::Taskbar) {
+            return ColorRgba{0.118f, 0.118f, 0.133f, 0.16f}; // #1E1E22 Taskbar
+        }
+        return elevated_flyout
+            ? ColorRgba{0.133f, 0.137f, 0.157f, 0.38f}       // #222328 Menus / OSD / Launcher
+            : ColorRgba{0.118f, 0.122f, 0.141f, 0.24f};      // #1E1F24 Start / QuickSettings / Flyouts
+    }
+    if (surface_kind == ShellSurfaceKind::Taskbar) {
+        return ColorRgba{0.953f, 0.953f, 0.965f, 0.20f};     // #F3F3F6 Taskbar
+    }
+    return elevated_flyout
+        ? ColorRgba{0.976f, 0.980f, 0.988f, 0.62f}           // #F9FAFC Menus / OSD / Launcher
+        : ColorRgba{0.965f, 0.969f, 0.980f, 0.38f};          // #F6F7FA Start / QuickSettings / Flyouts
+}
+
+bool ThemeManager::QuerySystemTransparencyEnabled() noexcept {
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    if (::SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) != FALSE &&
+        (hc.dwFlags & HCF_HIGHCONTRASTON) != 0) {
+        return false;
+    }
+
+    DWORD value = 1;
+    DWORD cb_data = sizeof(value);
+    if (::RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"EnableTransparency",
+            RRF_RT_REG_DWORD,
+            nullptr,
+            &value,
+            &cb_data) == ERROR_SUCCESS) {
+        return value != 0;
+    }
+    return true;
+}
+
+bool ThemeManager::QuerySystemColorPrevalence() noexcept {
+    DWORD value = 0;
+    DWORD cb_data = sizeof(value);
+    if (::RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\DWM",
+            L"ColorPrevalence",
+            RRF_RT_REG_DWORD,
+            nullptr,
+            &value,
+            &cb_data) == ERROR_SUCCESS) {
+        return value != 0;
+    }
+    return false;
+}
+
+bool ThemeManager::ApplySystemAccentColor(
+    ColorRgba accent_color,
+    std::optional<bool> show_on_titlebars) noexcept {
+    const SystemAccentPalette pal = BuildSyntheticAccentPalette(accent_color);
+    const DWORD base_abgr = EncodeDwmAbgrColor(pal.base);
+    const DWORD dark1_abgr = EncodeDwmAbgrColor(pal.dark1);
+    const DWORD argb = EncodeDwmColorizationArgb(pal.base);
+    const DWORD prevalence_val = show_on_titlebars.has_value()
+        ? (*show_on_titlebars ? 1u : 0u)
+        : (QuerySystemColorPrevalence() ? 1u : 0u);
+
+    std::array<uint8_t, 32> palette_bytes{};
+    const std::array<ColorRgba, 7> slots{
+        pal.light3, pal.light2, pal.light1, pal.base, pal.dark1, pal.dark2, pal.dark3,
+    };
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const size_t off = i * 4u;
+        palette_bytes[off + 0] = ColorChannelToByte(slots[i].r);
+        palette_bytes[off + 1] = ColorChannelToByte(slots[i].g);
+        palette_bytes[off + 2] = ColorChannelToByte(slots[i].b);
+        palette_bytes[off + 3] = 0x00u;
+    }
+    palette_bytes[28] = 0x88u;
+    palette_bytes[29] = 0x17u;
+    palette_bytes[30] = 0x98u;
+    palette_bytes[31] = 0x00u;
+
+    bool dwm_ok = false;
+    HKEY dwm_key = nullptr;
+    if (::RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\DWM",
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            nullptr,
+            &dwm_key,
+            nullptr) == ERROR_SUCCESS &&
+        dwm_key != nullptr) {
+        dwm_ok = WriteRegistryDwordValue(dwm_key, L"AccentColor", base_abgr) &&
+                 WriteRegistryDwordValue(dwm_key, L"ColorizationColor", argb) &&
+                 WriteRegistryDwordValue(dwm_key, L"ColorizationAfterglow", argb);
+        if (show_on_titlebars.has_value()) {
+            dwm_ok = WriteRegistryDwordValue(dwm_key, L"ColorPrevalence", prevalence_val) && dwm_ok;
+        }
+        ::RegCloseKey(dwm_key);
+    }
+
+    bool accent_ok = false;
+    HKEY accent_key = nullptr;
+    if (::RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            nullptr,
+            &accent_key,
+            nullptr) == ERROR_SUCCESS &&
+        accent_key != nullptr) {
+        accent_ok = WriteRegistryDwordValue(accent_key, L"AccentColorMenu", base_abgr) &&
+                    WriteRegistryDwordValue(accent_key, L"StartColorMenu", dark1_abgr) &&
+                    (::RegSetValueExW(
+                         accent_key,
+                         L"AccentPalette",
+                         0,
+                         REG_BINARY,
+                         palette_bytes.data(),
+                         static_cast<DWORD>(palette_bytes.size())) == ERROR_SUCCESS);
+        ::RegCloseKey(accent_key);
+    }
+
+    (void)::SendNotifyMessageW(
+        HWND_BROADCAST,
+        WM_SETTINGCHANGE,
+        0,
+        reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+    (void)::SendNotifyMessageW(
+        HWND_BROADCAST,
+        WM_DWMCOLORIZATIONCOLORCHANGED,
+        static_cast<WPARAM>(argb),
+        static_cast<LPARAM>(prevalence_val));
+
+    return dwm_ok && accent_ok;
+}
+
+bool ThemeManager::ApplySystemColorPrevalence(bool show_on_titlebars) noexcept {
+    const DWORD val = show_on_titlebars ? 1u : 0u;
+
+    bool dwm_ok = false;
+    HKEY dwm_key = nullptr;
+    if (::RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\DWM",
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            nullptr,
+            &dwm_key,
+            nullptr) == ERROR_SUCCESS &&
+        dwm_key != nullptr) {
+        dwm_ok = WriteRegistryDwordValue(dwm_key, L"ColorPrevalence", val);
+        ::RegCloseKey(dwm_key);
+    }
+
+    bool personalize_ok = false;
+    HKEY personalize_key = nullptr;
+    if (::RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            nullptr,
+            &personalize_key,
+            nullptr) == ERROR_SUCCESS &&
+        personalize_key != nullptr) {
+        personalize_ok = WriteRegistryDwordValue(personalize_key, L"ColorPrevalence", val);
+        ::RegCloseKey(personalize_key);
+    }
+
+    (void)::SendNotifyMessageW(
+        HWND_BROADCAST,
+        WM_SETTINGCHANGE,
+        0,
+        reinterpret_cast<LPARAM>(L"ColorPrevalence"));
+    (void)::SendNotifyMessageW(
+        HWND_BROADCAST,
+        WM_SETTINGCHANGE,
+        0,
+        reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+
+    return dwm_ok && personalize_ok;
+}
+
+bool ThemeManager::ApplySystemSolidColorWallpaper(ColorRgba color, bool persist_to_registry) noexcept {
+    const uint8_t r = ColorChannelToByte(color.r);
+    const uint8_t g = ColorChannelToByte(color.g);
+    const uint8_t b = ColorChannelToByte(color.b);
+
+    bool reg_ok = true;
+    if (persist_to_registry) {
+        wchar_t rgb_buf[32]{};
+        std::swprintf(
+            rgb_buf,
+            std::size(rgb_buf),
+            L"%u %u %u",
+            static_cast<unsigned int>(r),
+            static_cast<unsigned int>(g),
+            static_cast<unsigned int>(b));
+
+        reg_ok = false;
+        HKEY colors_key = nullptr;
+        if (::RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                L"Control Panel\\Colors",
+                0,
+                nullptr,
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                nullptr,
+                &colors_key,
+                nullptr) == ERROR_SUCCESS &&
+            colors_key != nullptr) {
+            reg_ok = WriteRegistrySzValue(colors_key, L"Background", rgb_buf);
+            ::RegCloseKey(colors_key);
+        }
+    }
+
+    COLORREF cr = RGB(r, g, b);
+    int idx = COLOR_DESKTOP;
+    (void)::SetSysColors(1, &idx, &cr);
+
+    const UINT win_ini = persist_to_registry ? (SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) : 0u;
+    const BOOL spi_ok = ::SystemParametersInfoW(
+        SPI_SETDESKWALLPAPER,
+        0,
+        const_cast<wchar_t*>(L""),
+        win_ini);
+
+    return reg_ok && (spi_ok != FALSE);
+}
+
+bool ThemeManager::ApplySystemWallpaperFitStyle(WallpaperFitMode fit_mode) noexcept {
+    const wchar_t* wallpaper_style = L"10";
+    const wchar_t* tile_wallpaper = L"0";
+    switch (fit_mode) {
+        case WallpaperFitMode::Fill:
+            wallpaper_style = L"10";
+            tile_wallpaper = L"0";
+            break;
+        case WallpaperFitMode::Fit:
+            wallpaper_style = L"6";
+            tile_wallpaper = L"0";
+            break;
+        case WallpaperFitMode::Stretch:
+            wallpaper_style = L"2";
+            tile_wallpaper = L"0";
+            break;
+        case WallpaperFitMode::Tile:
+            wallpaper_style = L"0";
+            tile_wallpaper = L"1";
+            break;
+        case WallpaperFitMode::Center:
+            wallpaper_style = L"0";
+            tile_wallpaper = L"0";
+            break;
+    }
+
+    bool ok = false;
+    HKEY desktop_key = nullptr;
+    if (::RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            L"Control Panel\\Desktop",
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            nullptr,
+            &desktop_key,
+            nullptr) == ERROR_SUCCESS &&
+        desktop_key != nullptr) {
+        ok = WriteRegistrySzValue(desktop_key, L"WallpaperStyle", wallpaper_style) &&
+             WriteRegistrySzValue(desktop_key, L"TileWallpaper", tile_wallpaper);
+        ::RegCloseKey(desktop_key);
+    }
+    return ok;
+}
+
+bool ThemeManager::PublishSystemTransparencyPolicy(bool enabled) noexcept {
+    static const auto query_fn = []() noexcept -> NtQueryWnfStateDataFn {
+        HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+        if (ntdll == nullptr) {
+            return nullptr;
+        }
+        return reinterpret_cast<NtQueryWnfStateDataFn>(
+            ::GetProcAddress(ntdll, "NtQueryWnfStateData"));
+    }();
+
+    static const auto update_fn = []() noexcept -> NtUpdateWnfStateDataFn {
+        HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+        if (ntdll == nullptr) {
+            return nullptr;
+        }
+        return reinterpret_cast<NtUpdateWnfStateDataFn>(
+            ::GetProcAddress(ntdll, "NtUpdateWnfStateData"));
+    }();
+
+    if (update_fn == nullptr) {
+        return false;
+    }
+
+    const int32_t desired_policy = enabled ? 1 : 0;
+
+    if (query_fn != nullptr) {
+        ULONG change_stamp = 0;
+        int32_t current_policy = 0;
+        ULONG buffer_size = sizeof(current_policy);
+        const LONG query_status = query_fn(
+            &kWnfImsnTransparencyPolicy,
+            nullptr,
+            nullptr,
+            &change_stamp,
+            &current_policy,
+            &buffer_size);
+        if (query_status >= 0 &&
+            change_stamp != 0 &&
+            buffer_size == sizeof(current_policy) &&
+            ((current_policy != 0) == enabled)) {
+            return true;
+        }
+    }
+
+    const LONG update_status = update_fn(
+        &kWnfImsnTransparencyPolicy,
+        &desired_policy,
+        static_cast<ULONG>(sizeof(desired_policy)),
+        nullptr,
+        nullptr,
+        0u,
+        0u);
+    return update_status >= 0;
+}
+
+ColorRgba ThemeManager::DecodeDwmAbgrColor(uint32_t abgr) noexcept {
+    const auto r = static_cast<uint8_t>(abgr & 0xFFu);
+    const auto g = static_cast<uint8_t>((abgr >> 8) & 0xFFu);
+    const auto b = static_cast<uint8_t>((abgr >> 16) & 0xFFu);
+    return ColorRgba::FromBytes(r, g, b, 255);
+}
+
+std::optional<ColorRgba> ThemeManager::ParseWin32RgbTripletString(std::wstring_view rgb_text) noexcept {
+    size_t pos = 0;
+    const size_t len = rgb_text.size();
+    std::array<int32_t, 3> channels{};
+
+    for (size_t c = 0; c < 3; ++c) {
+        while (pos < len && (rgb_text[pos] == L' ' || rgb_text[pos] == L'\t')) {
+            ++pos;
+        }
+        if (pos >= len || rgb_text[pos] < L'0' || rgb_text[pos] > L'9') {
+            return std::nullopt;
+        }
+        int32_t val = 0;
+        while (pos < len && rgb_text[pos] >= L'0' && rgb_text[pos] <= L'9') {
+            val = val * 10 + static_cast<int32_t>(rgb_text[pos] - L'0');
+            if (val > 255) {
+                return std::nullopt;
+            }
+            ++pos;
+        }
+        channels[c] = val;
+    }
+
+    return ColorRgba::FromBytes(
+        static_cast<uint8_t>(channels[0]),
+        static_cast<uint8_t>(channels[1]),
+        static_cast<uint8_t>(channels[2]),
+        255);
+}
+
+ColorRgba ThemeManager::ResolveEffectiveSystemAccentColor(
+    ColorRgba dwm_accent,
+    [[maybe_unused]] uint32_t color_prevalence,
+    [[maybe_unused]] std::optional<ColorRgba> hilight_color) noexcept {
+    // Do NOT discard DWM\AccentColor when ColorPrevalence == 0: on Windows 11,
+    // ColorPrevalence ("Show accent color on Start and taskbar") is 0 by default even
+    // when the user explicitly selects a custom system accent color in Settings.
+    dwm_accent.a = 1.0f;
+    return dwm_accent;
+}
+
+std::optional<SystemAccentPalette> ThemeManager::DecodeExplorerAccentPalette(
+    std::span<const uint8_t> raw_bytes) noexcept {
+    // Windows Explorer AccentPalette stores 8 RGBA entries (32 bytes); entries 0..6 are
+    // [AccentLight3, AccentLight2, AccentLight1, Accent, AccentDark1, AccentDark2, AccentDark3].
+    // Entry 7 (bytes 28..31) is a fixed sentinel (#881798) and must never be used as UI accent.
+    if (raw_bytes.size() < 28) {
+        return std::nullopt;
+    }
+
+    auto read_rgba = [&](size_t slot) noexcept -> ColorRgba {
+        const size_t off = slot * 4;
+        return ColorRgba::FromBytes(
+            raw_bytes[off + 0],
+            raw_bytes[off + 1],
+            raw_bytes[off + 2],
+            255);
+    };
+
+    SystemAccentPalette pal{};
+    pal.light3 = read_rgba(0);
+    pal.light2 = read_rgba(1);
+    pal.light1 = read_rgba(2);
+    pal.base   = read_rgba(3);
+    pal.dark1  = read_rgba(4);
+    pal.dark2  = read_rgba(5);
+    pal.dark3  = read_rgba(6);
+    return pal;
+}
+
+SystemAccentPalette ThemeManager::BuildSyntheticAccentPalette(ColorRgba base_accent) noexcept {
+    base_accent.a = 1.0f;
+    const HsvColor hsv = RgbToHsv(base_accent);
+
+    // Preserve perceptual hue in HSV space (avoiding naive RGB white-mix lavender shift on blue!)
+    // For Windows Blue (#0078D4, H=206), Win11 shifts Light2 slightly toward sky-cyan (~200 deg).
+    const float cyan_shift = (hsv.h >= 195.0f && hsv.h <= 225.0f) ? -6.0f : 0.0f;
+
+    SystemAccentPalette pal{};
+    pal.base = base_accent;
+    pal.light1 = HsvToRgb(HsvColor{
+        hsv.h + cyan_shift * 0.5f,
+        std::clamp(hsv.s * 0.90f, 0.0f, 1.0f),
+        std::clamp((std::max)(hsv.v * 1.15f, hsv.v + 0.12f), 0.0f, 1.0f)});
+    pal.light2 = HsvToRgb(HsvColor{
+        hsv.h + cyan_shift,
+        std::clamp(hsv.s * 0.70f, 0.0f, 1.0f),
+        std::clamp((std::max)(hsv.v * 1.24f, 0.88f), 0.0f, 1.0f)});
+    pal.light3 = HsvToRgb(HsvColor{
+        hsv.h + cyan_shift,
+        std::clamp(hsv.s * 0.42f, 0.0f, 1.0f),
+        std::clamp((std::max)(hsv.v * 1.32f, 0.95f), 0.0f, 1.0f)});
+    pal.dark1 = HsvToRgb(HsvColor{
+        hsv.h,
+        std::clamp(hsv.s * 1.02f, 0.0f, 1.0f),
+        std::clamp(hsv.v * 0.90f, 0.12f, 1.0f)});
+    pal.dark2 = HsvToRgb(HsvColor{
+        hsv.h,
+        std::clamp(hsv.s * 1.05f, 0.0f, 1.0f),
+        std::clamp(hsv.v * 0.70f, 0.08f, 1.0f)});
+    pal.dark3 = HsvToRgb(HsvColor{
+        hsv.h,
+        std::clamp(hsv.s * 1.08f, 0.0f, 1.0f),
+        std::clamp(hsv.v * 0.48f, 0.04f, 1.0f)});
+    return pal;
+}
+
+SystemAccentPalette ThemeManager::QuerySystemAccentPalette() noexcept {
+    const ColorRgba dwm_base = QuerySystemAccentColor();
+
+    std::array<uint8_t, 32> raw_palette{};
+    DWORD cb_palette = static_cast<DWORD>(raw_palette.size());
+    if (::RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
+            L"AccentPalette",
+            RRF_RT_REG_BINARY,
+            nullptr,
+            raw_palette.data(),
+            &cb_palette) == ERROR_SUCCESS &&
+        cb_palette >= 28) {
+        if (auto decoded = DecodeExplorerAccentPalette(
+                std::span<const uint8_t>(raw_palette.data(), cb_palette))) {
+            if (ColorsApproximatelyEqual(decoded->base, dwm_base)) {
+                return *decoded;
+            }
+        }
+    }
+
+    if (ColorsApproximatelyEqual(dwm_base, ColorRgba::FromHex("#0078D4"), 2.0f / 255.0f)) {
+        return SystemAccentPalette{};
+    }
+
+    return BuildSyntheticAccentPalette(dwm_base);
+}
+
+bool ThemeManager::QuerySystemDarkMode() noexcept {
+    DWORD value = 0; // Default to Dark mode if key is missing
+    DWORD cb_data = sizeof(value);
+
+    // Check SystemUsesLightTheme first (for taskbar/shell surfaces), then AppsUseLightTheme.
+    if (::RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"SystemUsesLightTheme",
+            RRF_RT_REG_DWORD,
+            nullptr,
+            &value,
+            &cb_data) == ERROR_SUCCESS) {
+        return value == 0;
+    }
+
+    cb_data = sizeof(value);
+    if (::RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"AppsUseLightTheme",
+            RRF_RT_REG_DWORD,
+            nullptr,
+            &value,
+            &cb_data) == ERROR_SUCCESS) {
+        return value == 0;
+    }
+
+    return true;
+}
+
+ColorRgba ThemeManager::QuerySystemAccentColor() noexcept {
+    DWORD abgr = 0;
+    DWORD cb_data = sizeof(abgr);
+    if (::RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\DWM",
+            L"AccentColor",
+            RRF_RT_REG_DWORD,
+            nullptr,
+            &abgr,
+            &cb_data) == ERROR_SUCCESS) {
+        return DecodeDwmAbgrColor(abgr);
+    }
+
+    std::array<uint8_t, 32> raw_palette{};
+    DWORD cb_palette = static_cast<DWORD>(raw_palette.size());
+    if (::RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
+            L"AccentPalette",
+            RRF_RT_REG_BINARY,
+            nullptr,
+            raw_palette.data(),
+            &cb_palette) == ERROR_SUCCESS &&
+        cb_palette >= 28) {
+        if (auto decoded = DecodeExplorerAccentPalette(
+                std::span<const uint8_t>(raw_palette.data(), cb_palette))) {
+            return decoded->base;
+        }
+    }
+
+    DWORD argb = 0;
+    BOOL opaque_blend = FALSE;
+    if (SUCCEEDED(::DwmGetColorizationColor(&argb, &opaque_blend))) {
+        const auto r = static_cast<uint8_t>((argb >> 16) & 0xFFu);
+        const auto g = static_cast<uint8_t>((argb >> 8) & 0xFFu);
+        const auto b = static_cast<uint8_t>(argb & 0xFFu);
+        return ColorRgba::FromBytes(r, g, b, 255);
+    }
+
+    return ColorRgba::FromHex("#0078D4");
+}
+
+std::wstring ThemeManager::QuerySystemDesktopWallpaperPath() {
+    auto is_existing_regular_file = [](std::wstring_view candidate) noexcept -> bool {
+        if (candidate.empty()) {
+            return false;
+        }
+        std::wstring path_str(candidate);
+        const DWORD attrs = ::GetFileAttributesW(path_str.c_str());
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    };
+
+    std::wstring first_non_empty;
+
+    wchar_t buf[MAX_PATH * 2]{};
+    if (::SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            static_cast<UINT>(std::size(buf)),
+            buf,
+            0) &&
+        buf[0] != L'\0') {
+        if (is_existing_regular_file(buf)) {
+            return std::wstring(buf);
+        }
+        first_non_empty = buf;
+    }
+
+    DWORD cb_data = sizeof(buf);
+    if (::RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Control Panel\\Desktop",
+            L"WallPaper",
+            RRF_RT_REG_SZ,
+            nullptr,
+            buf,
+            &cb_data) == ERROR_SUCCESS &&
+        buf[0] != L'\0') {
+        if (is_existing_regular_file(buf)) {
+            return std::wstring(buf);
+        }
+        if (first_non_empty.empty()) {
+            first_non_empty = buf;
+        }
+    }
+
+    // Fallback 1: Windows 10/11 TranscodedImageCache (24-byte header + UTF-16LE source path)
+    // Preserves the user's wallpaper when WallPaper/SPI_GETDESKWALLPAPER is empty (e.g. Slideshow/Spotlight/shell handoff).
+    BYTE tic_buf[4096]{};
+    DWORD tic_cb = sizeof(tic_buf);
+    if (::RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Control Panel\\Desktop",
+            L"TranscodedImageCache",
+            RRF_RT_REG_BINARY,
+            nullptr,
+            tic_buf,
+            &tic_cb) == ERROR_SUCCESS &&
+        tic_cb > 24u) {
+        const size_t max_chars = (tic_cb - 24u) / sizeof(wchar_t);
+        std::wstring cached_path;
+        cached_path.reserve(max_chars);
+        for (size_t i = 0; i < max_chars; ++i) {
+            wchar_t ch = L'\0';
+            std::memcpy(&ch, tic_buf + 24u + i * sizeof(wchar_t), sizeof(wchar_t));
+            if (ch == L'\0') {
+                break;
+            }
+            cached_path.push_back(ch);
+        }
+        if (is_existing_regular_file(cached_path)) {
+            return cached_path;
+        }
+    }
+
+    // Fallback 2: Windows transcoded wallpaper cache file
+    wchar_t transcoded_buf[MAX_PATH * 2]{};
+    const DWORD expanded_len = ::ExpandEnvironmentStringsW(
+        L"%APPDATA%\\Microsoft\\Windows\\Themes\\TranscodedWallpaper",
+        transcoded_buf,
+        static_cast<DWORD>(std::size(transcoded_buf)));
+    if (expanded_len > 0 && expanded_len < std::size(transcoded_buf) &&
+        is_existing_regular_file(transcoded_buf)) {
+        return std::wstring(transcoded_buf);
+    }
+
+    return first_non_empty;
+}
+
+uint32_t ThemeManager::PackColorRgbaToUint32(const ColorRgba& color) noexcept {
+    const auto r = static_cast<uint32_t>(std::clamp(std::lround(color.r * 255.0f), 0L, 255L));
+    const auto g = static_cast<uint32_t>(std::clamp(std::lround(color.g * 255.0f), 0L, 255L));
+    const auto b = static_cast<uint32_t>(std::clamp(std::lround(color.b * 255.0f), 0L, 255L));
+    const auto a = static_cast<uint32_t>(std::clamp(std::lround(color.a * 255.0f), 0L, 255L));
+    return (r << 24) | (g << 16) | (b << 8) | a;
+}
+
+ResolvedTheme ThemeManager::ComputeResolvedTheme(const ThemeConfig& cfg) const {
+    ResolvedTheme resolved{};
+
+    // 1. Resolve Dark/Light mode & OS Transparency state
+    const ThemeColorMode mode_enum = cfg.mode.GetColorModeEnum();
+    if (mode_enum == ThemeColorMode::Dark) {
+        resolved.is_dark_mode = true;
+    } else if (mode_enum == ThemeColorMode::Light) {
+        resolved.is_dark_mode = false;
+    } else {
+        resolved.is_dark_mode = QuerySystemDarkMode();
+    }
+    resolved.system_transparency_enabled = QuerySystemTransparencyEnabled();
+
+    // 2. Resolve Accent Color & Win11 Dark/Light Tonal Shades
+    const SystemAccentPalette accent_pal = cfg.mode.use_system_accent
+        ? QuerySystemAccentPalette()
+        : BuildSyntheticAccentPalette(cfg.mode.custom_accent_color);
+
+    resolved.accent_base  = accent_pal.base;
+    resolved.accent_color = accent_pal.base;
+    resolved.accent_light = accent_pal.light2;
+    resolved.accent_dark  = accent_pal.dark1;
+    resolved.accent_color_rgba = PackColorRgbaToUint32(resolved.accent_color);
+
+    // 3. Select Active Palette
+    resolved.palette = resolved.is_dark_mode ? cfg.dark_palette : cfg.light_palette;
+
+    // 4. Resolve Wallpaper Mode, Fit Style & Paths (fallback to system wallpaper if landscape path is empty)
+    resolved.wallpaper_mode = cfg.wallpaper.GetModeEnum();
+    resolved.wallpaper_fit_mode = cfg.wallpaper.GetFitModeEnum();
+    if (!cfg.wallpaper.wallpaper_landscape.empty()) {
+        resolved.landscape_wallpaper_path = cfg.wallpaper.wallpaper_landscape;
+    } else {
+        resolved.landscape_wallpaper_path = QuerySystemDesktopWallpaperPath();
+    }
+    resolved.portrait_wallpaper_path = cfg.wallpaper.wallpaper_portrait;
+    resolved.fallback_solid_color = cfg.wallpaper.fallback_solid_color;
+    resolved.show_shortcut_arrow = cfg.wallpaper.show_shortcut_arrow;
+
+    // 5. Resolve Unified Shell Material Style & Corner Radius
+    resolved.material_style = cfg.materials.GetStyleEnum();
+    resolved.corner_radius_dip = cfg.materials.corner_radius_dip;
+
+    // 6. Typography
+    resolved.font_family = cfg.typography.font_family;
+    resolved.cjk_fallback_font = cfg.typography.cjk_fallback_font;
+    resolved.icon_font_family = cfg.typography.icon_font_family;
+    resolved.base_font_size_dip = cfg.typography.base_font_size_dip;
+
+    return resolved;
+}
+
+bool ThemeManager::CreateBroadcastListenerWindow() noexcept {
+    if (broadcast_hwnd_ != nullptr && ::IsWindow(broadcast_hwnd_)) {
+        return true;
+    }
+
+    EnsureThemeBroadcastClassRegistered();
+
+    // Hidden top-level WS_POPUP window (NOT HWND_MESSAGE) so it receives top-level
+    // HWND_BROADCAST messages like WM_SETTINGCHANGE and WM_DWMCOLORIZATIONCOLORCHANGED.
+    broadcast_hwnd_ = ::CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        kThemeBroadcastWndClass,
+        L"LiteShell_ThemeBroadcastListener",
+        WS_POPUP,
+        0,
+        0,
+        0,
+        0,
+        nullptr,
+        nullptr,
+        ::GetModuleHandleW(nullptr),
+        this);
+
+    return broadcast_hwnd_ != nullptr;
+}
+
+void ThemeManager::DestroyBroadcastListenerWindow() noexcept {
+    if (broadcast_hwnd_ != nullptr) {
+        HWND hwnd = std::exchange(broadcast_hwnd_, nullptr);
+        if (::IsWindow(hwnd)) {
+            if (::GetCurrentThreadId() == ::GetWindowThreadProcessId(hwnd, nullptr)) {
+                ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                ::DestroyWindow(hwnd);
+            } else {
+                ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+}
+
+LRESULT CALLBACK ThemeManager::BroadcastWndProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept {
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        if (cs != nullptr) {
+            ::SetWindowLongPtrW(
+                hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        }
+        return TRUE;
+    }
+
+    auto* self = reinterpret_cast<ThemeManager*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (self != nullptr) {
+        if (msg == WM_SETTINGCHANGE ||
+            msg == WM_DWMCOLORIZATIONCOLORCHANGED ||
+            msg == WM_THEMECHANGED ||
+            msg == WM_SYSCOLORCHANGE) {
+            self->HandleSystemBroadcastMessage(msg, wParam, lParam);
+            return 0;
+        }
+    }
+
+    if (msg == WM_CLOSE) {
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        ::DestroyWindow(hwnd);
+        return 0;
+    }
+
+    return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace liteshell::core

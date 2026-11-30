@@ -1,0 +1,890 @@
+#include <windows.h>
+#include <dbghelp.h>
+#include <objbase.h>
+#include <shellapi.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "common/Constants.h"
+#include "common/Types.h"
+#include "watchdog/EmergencyHotkeys.h"
+#include "watchdog/MediumShellBridgeServer.h"
+#include "watchdog/MsixExtBridgeServer.h"
+#include "watchdog/ShellInstaller.h"
+
+namespace {
+
+using liteshell::HostExitCode;
+using liteshell::IsUnhandledCrashExitCode;
+using liteshell::ToExitCodeValue;
+using liteshell::watchdog::EmergencyHotkeyAction;
+using liteshell::watchdog::EmergencyHotkeys;
+using liteshell::watchdog::ShellInstaller;
+
+void LockWorkingDirectoryToSystem32() noexcept {
+    wchar_t sys_dir[MAX_PATH]{};
+    const UINT len = ::GetSystemDirectoryW(sys_dir, static_cast<UINT>(std::size(sys_dir)));
+    if (len > 0 && len < std::size(sys_dir)) {
+        ::SetCurrentDirectoryW(sys_dir);
+    }
+}
+
+// Dynamically initializes STA COM (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) on
+// Watchdog's main thread as required by MSDN before calling ShellExecuteExW, while keeping
+// Watchdog.exe's static PE import table free of ole32.dll / shell32.dll.
+class ScopedDynamicComApartment {
+public:
+    ScopedDynamicComApartment() noexcept {
+        hole32_ = ::LoadLibraryExW(L"ole32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (hole32_ == nullptr) {
+            return;
+        }
+        using FnCoInitializeEx = HRESULT(WINAPI*)(LPVOID, DWORD);
+        fn_co_uninit_ = reinterpret_cast<FnCoUninitialize>(
+            ::GetProcAddress(hole32_, "CoUninitialize"));
+        const auto fn_co_init = reinterpret_cast<FnCoInitializeEx>(
+            ::GetProcAddress(hole32_, "CoInitializeEx"));
+        if (fn_co_init != nullptr) {
+            const HRESULT hr = fn_co_init(
+                nullptr,
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            initialized_ = SUCCEEDED(hr);
+        }
+    }
+
+    ~ScopedDynamicComApartment() noexcept {
+        if (initialized_ && fn_co_uninit_ != nullptr) {
+            fn_co_uninit_();
+        }
+        if (hole32_ != nullptr) {
+            ::FreeLibrary(hole32_);
+        }
+    }
+
+    ScopedDynamicComApartment(const ScopedDynamicComApartment&) = delete;
+    ScopedDynamicComApartment& operator=(const ScopedDynamicComApartment&) = delete;
+
+private:
+    using FnCoUninitialize = void(WINAPI*)();
+    HMODULE hole32_{nullptr};
+    FnCoUninitialize fn_co_uninit_{nullptr};
+    bool initialized_{false};
+};
+
+[[nodiscard]] BOOL InvokeShellExecuteExDynamic(SHELLEXECUTEINFOW* sei) noexcept {
+    if (!sei) {
+        return FALSE;
+    }
+    HMODULE hshell32 = ::LoadLibraryExW(L"shell32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!hshell32) {
+        return FALSE;
+    }
+    using FnShellExecuteExW = BOOL(WINAPI*)(SHELLEXECUTEINFOW*);
+    const auto fn = reinterpret_cast<FnShellExecuteExW>(
+        ::GetProcAddress(hshell32, "ShellExecuteExW"));
+    const BOOL ok = fn ? fn(sei) : FALSE;
+    const DWORD saved_err = ::GetLastError();
+    ::FreeLibrary(hshell32);
+    ::SetLastError(saved_err);
+    return ok;
+}
+
+void EnsureDumpsDirectoryExists(const std::filesystem::path& dumps_dir) noexcept {
+    std::error_code ec;
+    std::filesystem::create_directories(dumps_dir, ec);
+}
+
+void PruneOldMiniDumps(const std::filesystem::path& dumps_dir, size_t max_retained) noexcept {
+    std::error_code ec;
+    if (!std::filesystem::exists(dumps_dir, ec)) {
+        return;
+    }
+
+    using EntryPair = std::pair<std::filesystem::file_time_type, std::filesystem::path>;
+    std::vector<EntryPair> dump_files;
+
+    for (const auto& entry : std::filesystem::directory_iterator(dumps_dir, ec)) {
+        if (ec) {
+            break;
+        }
+        std::error_code entry_ec;
+        if (!entry.is_regular_file(entry_ec)) {
+            continue;
+        }
+        const std::wstring ext = entry.path().extension().wstring();
+        if (::_wcsicmp(ext.c_str(), L".dmp") != 0) {
+            continue;
+        }
+        const auto mtime = entry.last_write_time(entry_ec);
+        dump_files.emplace_back(mtime, entry.path());
+    }
+
+    if (dump_files.size() <= max_retained) {
+        return;
+    }
+
+    std::sort(
+        dump_files.begin(),
+        dump_files.end(),
+        [](const EntryPair& a, const EntryPair& b) {
+            if (a.first != b.first) {
+                return a.first < b.first;
+            }
+            return a.second.filename().wstring() < b.second.filename().wstring();
+        });
+
+    const size_t remove_count = dump_files.size() - max_retained;
+    for (size_t i = 0; i < remove_count; ++i) {
+        std::error_code rm_ec;
+        std::filesystem::remove(dump_files[i].second, rm_ec);
+    }
+}
+
+void RotateRecoveryLogIfOversized(const std::filesystem::path& log_path) noexcept {
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(log_path, ec);
+    if (!ec && sz >= liteshell::kMaxRecoveryLogBytes) {
+        std::filesystem::path old_log = log_path;
+        old_log += L".old";
+        std::filesystem::remove(old_log, ec);
+        std::filesystem::rename(log_path, old_log, ec);
+    }
+}
+
+void WriteWatchdogMiniDumpAndLog(
+    HANDLE hProcess,
+    DWORD process_id,
+    uint32_t exit_code,
+    const char* reason_tag) noexcept {
+    const std::filesystem::path data_root = ShellInstaller::ResolveDataRootDirectory();
+    const std::filesystem::path dumps_dir = data_root / liteshell::kDumpsSubDirName;
+    EnsureDumpsDirectoryExists(dumps_dir);
+
+    SYSTEMTIME st{};
+    ::GetLocalTime(&st);
+
+    // 1. Append diagnostic line to logs/dumps/watchdog_recovery.log (bounded to 1 MB)
+    {
+        const std::filesystem::path log_path = dumps_dir / L"watchdog_recovery.log";
+        RotateRecoveryLogIfOversized(log_path);
+        std::ofstream ofs(log_path, std::ios::binary | std::ios::app);
+        if (ofs.is_open()) {
+            char line[256]{};
+            const int len = std::snprintf(
+                line,
+                sizeof(line),
+                "[%04u-%02u-%02u %02u:%02u:%02u.%03u] pid=%lu exit_code=0x%08X (%u) reason=%s\r\n",
+                st.wYear,
+                st.wMonth,
+                st.wDay,
+                st.wHour,
+                st.wMinute,
+                st.wSecond,
+                st.wMilliseconds,
+                process_id,
+                exit_code,
+                exit_code,
+                reason_tag != nullptr ? reason_tag : "crash");
+            if (len > 0) {
+                ofs.write(line, len);
+            }
+        }
+    }
+
+    // 2. Capture process MiniDump via dbghelp!MiniDumpWriteDump if process handle is valid.
+    //    When Host was spawned via ShellExecuteExW (AIS), pi.hProcess only carries SYNCHRONIZE |
+    //    PROCESS_QUERY_LIMITED_INFORMATION; re-open with VM_READ if possible.
+    if (hProcess == nullptr) {
+        return;
+    }
+
+    HANDLE opened_dump_proc = (process_id != 0)
+        ? ::OpenProcess(
+              PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE,
+              FALSE,
+              process_id)
+        : nullptr;
+    const HANDLE effective_proc = (opened_dump_proc != nullptr) ? opened_dump_proc : hProcess;
+
+    wchar_t dump_name[128]{};
+    ::swprintf_s(
+        dump_name,
+        L"LiteShell.WatchdogCapture_%04u%02u%02u_%02u%02u%02u_pid%lu_0x%08X.dmp",
+        st.wYear,
+        st.wMonth,
+        st.wDay,
+        st.wHour,
+        st.wMinute,
+        st.wSecond,
+        process_id,
+        exit_code);
+
+    const std::filesystem::path dump_path = dumps_dir / dump_name;
+    HANDLE hFile = ::CreateFileW(
+        dump_path.c_str(),
+        GENERIC_WRITE,
+        FILE_SHARE_READ,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+
+    if (hFile != INVALID_HANDLE_VALUE) {
+        const BOOL dumped = ::MiniDumpWriteDump(
+            effective_proc,
+            process_id,
+            hFile,
+            static_cast<MINIDUMP_TYPE>(
+                MiniDumpNormal | MiniDumpWithHandleData | MiniDumpWithUnloadedModules),
+            nullptr,
+            nullptr,
+            nullptr);
+        ::CloseHandle(hFile);
+
+        if (dumped == FALSE) {
+            // If process address space was already torn down by kernel at exit, remove 0-byte file
+            std::error_code ec;
+            if (std::filesystem::file_size(dump_path, ec) == 0) {
+                std::filesystem::remove(dump_path, ec);
+            }
+        } else {
+            PruneOldMiniDumps(dumps_dir, liteshell::kMaxRetainedMiniDumps);
+        }
+    }
+
+    if (opened_dump_proc != nullptr) {
+        ::CloseHandle(opened_dump_proc);
+    }
+}
+
+[[nodiscard]] std::string_view TrimAsciiView(std::string_view sv) noexcept {
+    while (!sv.empty() &&
+           (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() &&
+           (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+void ReadCustomWatchdogHotkeysIfPresent(
+    std::string& out_restart_chord,
+    std::string& out_fallback_chord) noexcept {
+    out_restart_chord = "Ctrl+Alt+Shift+R";
+    out_fallback_chord = "Ctrl+Alt+Shift+E";
+
+    const std::filesystem::path hotkeys_path =
+        ShellInstaller::ResolveConfigRootDirectory() / liteshell::kConfigSubDirName /
+        liteshell::kHotkeysTomlFileName;
+
+    std::ifstream ifs(hotkeys_path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return;
+    }
+
+    std::string line;
+    bool first_line = true;
+    auto extract_quoted = [](std::string_view sv) -> std::string {
+        const size_t q1 = sv.find('"');
+        if (q1 == std::string_view::npos) {
+            return {};
+        }
+        const size_t q2 = sv.find('"', q1 + 1);
+        if (q2 == std::string_view::npos || q2 <= q1 + 1) {
+            return {};
+        }
+        return std::string(sv.substr(q1 + 1, q2 - q1 - 1));
+    };
+
+    while (std::getline(ifs, line)) {
+        std::string_view sv(line);
+        if (first_line) {
+            first_line = false;
+            if (sv.size() >= 3 &&
+                static_cast<unsigned char>(sv[0]) == 0xEF &&
+                static_cast<unsigned char>(sv[1]) == 0xBB &&
+                static_cast<unsigned char>(sv[2]) == 0xBF) {
+                sv.remove_prefix(3);
+            }
+        }
+
+        const size_t comment_pos = sv.find('#');
+        if (comment_pos != std::string_view::npos) {
+            sv = sv.substr(0, comment_pos);
+        }
+        sv = TrimAsciiView(sv);
+        if (sv.empty() || sv.front() == '[') {
+            continue;
+        }
+
+        const size_t eq_pos = sv.find('=');
+        if (eq_pos == std::string_view::npos) {
+            continue;
+        }
+
+        const std::string_view key = TrimAsciiView(sv.substr(0, eq_pos));
+        const std::string_view rhs = TrimAsciiView(sv.substr(eq_pos + 1));
+
+        if (key == "watchdog_restart_host") {
+            std::string val = extract_quoted(rhs);
+            if (!val.empty()) {
+                out_restart_chord = std::move(val);
+            }
+        } else if (key == "watchdog_fallback_explorer") {
+            std::string val = extract_quoted(rhs);
+            if (!val.empty()) {
+                out_fallback_chord = std::move(val);
+            }
+        }
+    }
+}
+
+void TriggerCircuitBreakerFallbackToExplorer(bool clear_winlogon_shell_permanently) noexcept {
+    if (clear_winlogon_shell_permanently) {
+        ShellInstaller::ClearWinlogonShellIfManaged();
+    }
+    ShellInstaller::RestoreDirectoryVerbsOnly();
+    ShellInstaller::RestoreManagedWin11ImeSettings();
+    ShellInstaller::WaitForLiteShellWindowsTeardown(2000);
+    ShellInstaller::RestoreDefaultMonitorWorkAreas();
+    (void)ShellInstaller::LaunchSystemExplorer(!clear_winlogon_shell_permanently);
+}
+
+void StopSupervisedHostGracefullyOrForce(
+    HANDLE hProcess,
+    DWORD process_id,
+    const wchar_t* ipc_command,
+    uint32_t fallback_exit_code,
+    const char* hung_reason_tag,
+    bool host_known_hung = false) noexcept {
+    if (!host_known_hung) {
+        // 1. Send polite Named Pipe IPC command so Host.exe cleanly tears down Shell_TrayWnd,
+        //    SetTaskmanWindow(nullptr), SetShellWindow(nullptr), and WorkAreaManager.
+        (void)ShellInstaller::SendHostIpcCommand(ipc_command);
+
+        // 2. Wait up to 3000ms on hProcess (SYNCHRONIZE is granted even when spawned via ShellExecuteExW)
+        if (hProcess != nullptr && ::WaitForSingleObject(hProcess, 3000) == WAIT_OBJECT_0) {
+            ShellInstaller::WaitForLiteShellWindowsTeardown(1500);
+            return;
+        }
+    }
+
+    // 3. Host is already hung or did not exit within 3000ms -> capture diagnostic dump and force-terminate
+    if (hung_reason_tag != nullptr) {
+        WriteWatchdogMiniDumpAndLog(hProcess, process_id, fallback_exit_code, hung_reason_tag);
+    }
+
+    if (hProcess != nullptr && ::TerminateProcess(hProcess, fallback_exit_code) != FALSE) {
+        if (::WaitForSingleObject(hProcess, 800) == WAIT_OBJECT_0) {
+            ShellInstaller::WaitForLiteShellWindowsTeardown(1500);
+            return;
+        }
+    }
+
+    ShellInstaller::ForceTerminateProcessByPid(process_id, fallback_exit_code);
+    if (hProcess != nullptr) {
+        ::WaitForSingleObject(hProcess, 1000);
+    }
+    ShellInstaller::WaitForLiteShellWindowsTeardown(2000);
+}
+
+struct ScopedKernelSecurityAttributes {
+    PSECURITY_DESCRIPTOR sd{nullptr};
+    PSECURITY_DESCRIPTOR dacl_only_sd{nullptr};
+    SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
+    SECURITY_ATTRIBUTES dacl_only_sa{sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
+
+    ScopedKernelSecurityAttributes() noexcept {
+        if (ShellInstaller::BuildSameUserSecurityDescriptor(&sd, true)) {
+            sa.lpSecurityDescriptor = sd;
+        }
+        if (ShellInstaller::BuildSameUserSecurityDescriptor(&dacl_only_sd, false)) {
+            dacl_only_sa.lpSecurityDescriptor = dacl_only_sd;
+        }
+    }
+
+    ~ScopedKernelSecurityAttributes() noexcept {
+        if (sd != nullptr) {
+            ::LocalFree(sd);
+        }
+        if (dacl_only_sd != nullptr) {
+            ::LocalFree(dacl_only_sd);
+        }
+    }
+
+    ScopedKernelSecurityAttributes(const ScopedKernelSecurityAttributes&) = delete;
+    ScopedKernelSecurityAttributes& operator=(const ScopedKernelSecurityAttributes&) = delete;
+};
+
+[[nodiscard]] HANDLE CreateMutexSameUser(
+    const ScopedKernelSecurityAttributes& sec,
+    BOOL initial_owner,
+    const wchar_t* name,
+    DWORD& out_last_error) noexcept {
+    if (sec.sa.lpSecurityDescriptor != nullptr) {
+        HANDLE h = ::CreateMutexW(const_cast<SECURITY_ATTRIBUTES*>(&sec.sa), initial_owner, name);
+        out_last_error = ::GetLastError();
+        if (h != nullptr || out_last_error == ERROR_ACCESS_DENIED) {
+            return h;
+        }
+    }
+    if (sec.dacl_only_sa.lpSecurityDescriptor != nullptr) {
+        HANDLE h = ::CreateMutexW(
+            const_cast<SECURITY_ATTRIBUTES*>(&sec.dacl_only_sa), initial_owner, name);
+        out_last_error = ::GetLastError();
+        if (h != nullptr || out_last_error == ERROR_ACCESS_DENIED) {
+            return h;
+        }
+    }
+    HANDLE h = ::CreateMutexW(nullptr, initial_owner, name);
+    out_last_error = ::GetLastError();
+    return h;
+}
+
+[[nodiscard]] HANDLE CreateEventSameUser(
+    const ScopedKernelSecurityAttributes& sec,
+    BOOL manual_reset,
+    BOOL initial_state,
+    const wchar_t* name) noexcept {
+    if (sec.sa.lpSecurityDescriptor != nullptr) {
+        HANDLE h = ::CreateEventW(
+            const_cast<SECURITY_ATTRIBUTES*>(&sec.sa), manual_reset, initial_state, name);
+        if (h != nullptr) {
+            return h;
+        }
+    }
+    if (sec.dacl_only_sa.lpSecurityDescriptor != nullptr) {
+        HANDLE h = ::CreateEventW(
+            const_cast<SECURITY_ATTRIBUTES*>(&sec.dacl_only_sa), manual_reset, initial_state, name);
+        if (h != nullptr) {
+            return h;
+        }
+    }
+    return ::CreateEventW(nullptr, manual_reset, initial_state, name);
+}
+
+} // namespace
+
+int WINAPI wWinMain(
+    _In_ HINSTANCE /*hInstance*/,
+    _In_opt_ HINSTANCE /*hPrevInstance*/,
+    _In_ LPWSTR /*lpCmdLine*/,
+    _In_ int /*nShowCmd*/) {
+    // 0. Harden process-wide DLL search order against CWD / binary planting hijacks
+    ::SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
+    // 1. Lock working directory to System32
+    LockWorkingDirectoryToSystem32();
+    ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+
+    // 2. Parse CLI management switches (--install / --uninstall / --restore-explorer / --no-launch)
+    bool req_install = false;
+    bool req_dismiss_explorer = false;
+    bool req_restore = false;
+    bool no_launch_explorer = false;
+    const std::vector<std::wstring> args =
+        ShellInstaller::SplitCommandLineArgs(::GetCommandLineW());
+    for (size_t i = 1; i < args.size(); ++i) {
+        const wchar_t* arg = args[i].c_str();
+        if (::_wcsicmp(arg, liteshell::kArgInstall) == 0) {
+            req_install = true;
+        } else if (::_wcsicmp(arg, L"--dismiss-explorer") == 0) {
+            req_dismiss_explorer = true;
+        } else if (::_wcsicmp(arg, liteshell::kArgUninstall) == 0 ||
+                   ::_wcsicmp(arg, liteshell::kArgRestoreExplorer) == 0) {
+            req_restore = true;
+        } else if (::_wcsicmp(arg, liteshell::kArgNoLaunch) == 0) {
+            no_launch_explorer = true;
+        }
+    }
+
+    if (req_install) {
+        std::wstring err_msg;
+        const bool ok = ShellInstaller::InstallShell(&err_msg, req_dismiss_explorer);
+        return ok ? 0 : 1;
+    }
+    if (req_restore) {
+        const bool ok = ShellInstaller::UninstallOrRestoreExplorer(!no_launch_explorer);
+        return ok ? 0 : 1;
+    }
+
+    // 3. Session-scoped Single-Instance Guard with Same-User + Medium-IL DACL/SACL
+    ScopedKernelSecurityAttributes kernel_sec;
+    DWORD mutex_err = 0;
+    HANDLE watchdog_mutex =
+        CreateMutexSameUser(kernel_sec, TRUE, liteshell::kWatchdogMutexName, mutex_err);
+    if ((watchdog_mutex != nullptr && mutex_err == ERROR_ALREADY_EXISTS) ||
+        (watchdog_mutex == nullptr && mutex_err == ERROR_ACCESS_DENIED)) {
+        if (watchdog_mutex != nullptr) {
+            ::CloseHandle(watchdog_mutex);
+        }
+        return 0;
+    }
+
+    // 4. Verify co-located LiteShell.Host.exe exists; fallback immediately if missing
+    const std::filesystem::path host_exe = ShellInstaller::GetCoLocatedHostExecutablePath();
+    std::error_code ec;
+    if (host_exe.empty() || !std::filesystem::exists(host_exe, ec)) {
+        TriggerCircuitBreakerFallbackToExplorer(false);
+        if (watchdog_mutex != nullptr) {
+            ::ReleaseMutex(watchdog_mutex);
+            ::CloseHandle(watchdog_mutex);
+        }
+        return static_cast<int>(HostExitCode::FallbackToExplorer);
+    }
+
+    // Ensure Directory/Drive open verbs are synchronized if this Watchdog is the active
+    // Winlogon\Shell (recovers verbs cleared during a prior session-only fallback),
+    // and ensure enabled Win11 Microsoft IMEs fall back to Win10 compatibility mode.
+    ShellInstaller::EnsureDirectoryVerbsIfActiveWinlogonShell();
+    ShellInstaller::ApplyWin11ImeCompatibilityFallback();
+
+    // 5. Create Heartbeat Auto-Reset Event & Register Kernel Emergency Hotkeys
+    HANDLE heartbeat_event =
+        CreateEventSameUser(kernel_sec, FALSE, FALSE, liteshell::kHeartbeatEventName);
+
+    std::string restart_chord;
+    std::string fallback_chord;
+    ReadCustomWatchdogHotkeysIfPresent(restart_chord, fallback_chord);
+
+    EmergencyHotkeys emergency_hotkeys;
+    emergency_hotkeys.Initialize(restart_chord, fallback_chord);
+
+    // Initialize STA COM apartment on Watchdog's main thread BEFORE any ShellExecuteExW call
+    // (required by MSDN for ShellExecuteExW and UIAccess AppInfo activation at early boot).
+    ScopedDynamicComApartment com_apartment;
+
+    // Start isolated Medium-IL CLSCTX_LOCAL_SERVER MSIX COM RPC bridge for UIAccess Host.
+    liteshell::watchdog::MsixExtBridgeServer msix_ext_bridge;
+    msix_ext_bridge.Start();
+
+    // Start Medium-IL CLSID_ShellWindows & cross-UIPI OLE Drop Proxy bridge for UIAccess Host.
+    liteshell::watchdog::MediumShellBridgeServer shell_bridge;
+    shell_bridge.Start();
+
+    // 6. Supervisor Loop with Bounded Logon Retry & 10s / 3-Crash Sliding Window Circuit Breaker
+    std::deque<uint64_t> crash_timestamps_ms;
+    bool keep_supervising = true;
+
+    wchar_t sys_dir[MAX_PATH]{};
+    ::GetSystemDirectoryW(sys_dir, static_cast<UINT>(std::size(sys_dir)));
+
+    auto signal_desktop_switch_failsafe = []() noexcept {
+        HANDLE switch_ev = ::OpenEventW(EVENT_MODIFY_STATE, FALSE, L"ShellDesktopSwitchEvent");
+        if (switch_ev != nullptr) {
+            ::SetEvent(switch_ev);
+            ::CloseHandle(switch_ev);
+        }
+    };
+
+    auto sleep_with_hotkey_poll = [&](uint32_t delay_ms) noexcept -> EmergencyHotkeyAction {
+        const uint64_t deadline = ::GetTickCount64() + delay_ms;
+        while (::GetTickCount64() < deadline) {
+            const uint64_t now = ::GetTickCount64();
+            const DWORD slice = static_cast<DWORD>(
+                (std::min<uint64_t>)(50ULL, (deadline > now) ? (deadline - now) : 1ULL));
+            (void)::MsgWaitForMultipleObjectsEx(
+                0,
+                nullptr,
+                slice,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE);
+            const EmergencyHotkeyAction act = emergency_hotkeys.PollPendingAction();
+            if (act != EmergencyHotkeyAction::None) {
+                return act;
+            }
+        }
+        return EmergencyHotkeyAction::None;
+    };
+
+    while (keep_supervising) {
+        // Gracefully dismiss any running Explorer desktop/taskbar shell (posting 0x05B4 to
+        // Shell_TrayWnd and waiting for Progman / GetShellWindow teardown) so LiteShell.Host.exe
+        // exclusively owns SetShellWindow and Shell_TrayWnd.
+        (void)ShellInstaller::GracefullyDismissExplorerShell(2500, 0);
+
+        PROCESS_INFORMATION pi{};
+        BOOL launched = FALSE;
+        DWORD last_launch_err = 0;
+        bool aborted_by_fallback_hotkey = false;
+
+        // Bounded retry loop (up to 8 attempts over ~4s) around CreateProcessW + ShellExecuteExW.
+        // During early Windows boot/logon, the AppInfo (AIS) RPC service that mints uiAccess="true"
+        // tokens may still be starting; retrying avoids prematurely falling back to explorer.exe.
+        for (uint32_t attempt = 0;
+             attempt < ShellInstaller::kHostLaunchMaxAttempts && !launched;
+             ++attempt) {
+            std::wstring host_cmd = L"\"" + host_exe.wstring() + L"\"";
+
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+
+            launched = ::CreateProcessW(
+                host_exe.c_str(),
+                host_cmd.data(),
+                nullptr,
+                nullptr,
+                FALSE,
+                0,
+                nullptr,
+                sys_dir[0] != L'\0' ? sys_dir : nullptr,
+                &si,
+                &pi);
+
+            if (launched == FALSE) {
+                last_launch_err = ::GetLastError();
+
+                // Production Host embeds uiAccess="true". When Watchdog runs as a standard user
+                // (uiAccess="false"), CreateProcessW returns ERROR_ELEVATION_REQUIRED (740);
+                // dynamically invoke ShellExecuteExW (with STA COM initialized) so AppInfo mints
+                // the Medium+UIAccess token while keeping Watchdog's PE imports free of shell32.dll.
+                SHELLEXECUTEINFOW sei{};
+                sei.cbSize = sizeof(sei);
+                sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+                sei.lpVerb = L"open";
+                sei.lpFile = host_exe.c_str();
+                sei.lpParameters = nullptr;
+                sei.lpDirectory = sys_dir[0] != L'\0' ? sys_dir : nullptr;
+                sei.nShow = SW_SHOWNORMAL;
+
+                if (InvokeShellExecuteExDynamic(&sei) != FALSE && sei.hProcess != nullptr) {
+                    pi.hProcess = sei.hProcess;
+                    pi.dwProcessId = ::GetProcessId(sei.hProcess);
+                    launched = TRUE;
+                } else {
+                    last_launch_err = ::GetLastError();
+                    if (sei.hProcess != nullptr) {
+                        ::CloseHandle(sei.hProcess);
+                    }
+                }
+            }
+
+            if (!launched && (attempt + 1) < ShellInstaller::kHostLaunchMaxAttempts) {
+                WriteWatchdogMiniDumpAndLog(
+                    nullptr,
+                    0,
+                    last_launch_err,
+                    "host_launch_retry_backoff");
+                const uint32_t wait_ms = ShellInstaller::ComputeLaunchRetryBackoffMs(attempt);
+                if (sleep_with_hotkey_poll(wait_ms) == EmergencyHotkeyAction::FallbackToExplorer) {
+                    aborted_by_fallback_hotkey = true;
+                    break;
+                }
+            }
+        }
+
+        if (launched == FALSE) {
+            signal_desktop_switch_failsafe();
+            WriteWatchdogMiniDumpAndLog(
+                nullptr,
+                0,
+                last_launch_err,
+                aborted_by_fallback_hotkey
+                    ? "host_launch_aborted_hotkey_fallback"
+                    : "host_launch_exhausted_fallback_explorer");
+            TriggerCircuitBreakerFallbackToExplorer(aborted_by_fallback_hotkey);
+            break;
+        }
+
+        shell_bridge.SetHostProcessId(pi.dwProcessId);
+
+        const uint64_t launch_tick_ms = ::GetTickCount64();
+        uint64_t last_heartbeat_tick_ms = launch_tick_ms;
+        bool desktop_switch_failsafe_signaled = false;
+        bool hung_warning_logged = false;
+        bool forced_restart_by_hotkey = false;
+        bool forced_fallback_by_hotkey = false;
+
+        // Monitor Host process handle + Heartbeat event + Emergency Hotkey messages
+        while (true) {
+            HANDLE wait_handles[2] = {pi.hProcess, heartbeat_event};
+            const DWORD handle_count = (heartbeat_event != nullptr) ? 2u : 1u;
+
+            const DWORD wait_res = ::MsgWaitForMultipleObjectsEx(
+                handle_count,
+                wait_handles,
+                500,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE);
+
+            if (wait_res == WAIT_OBJECT_0) {
+                // LiteShell.Host.exe terminated; ensure LogonUI desktop switch is never blocked
+                signal_desktop_switch_failsafe();
+                // Drain any trailing WM_HOTKEY that arrived concurrently with Host exit so a
+                // healthy Ctrl+Alt+Shift+R never triggers a second restart on the next iteration.
+                if (emergency_hotkeys.PollPendingAction() == EmergencyHotkeyAction::FallbackToExplorer) {
+                    forced_fallback_by_hotkey = true;
+                }
+                break;
+            }
+
+            const uint64_t now_ms = ::GetTickCount64();
+            if (!desktop_switch_failsafe_signaled && (now_ms - launch_tick_ms) >= 3000ULL) {
+                signal_desktop_switch_failsafe();
+                desktop_switch_failsafe_signaled = true;
+            }
+
+            if (heartbeat_event != nullptr && wait_res == WAIT_OBJECT_0 + 1) {
+                // Received 2000ms heartbeat signal from LiteShell.Host.exe main UI thread
+                last_heartbeat_tick_ms = now_ms;
+                if (hung_warning_logged) {
+                    WriteWatchdogMiniDumpAndLog(
+                        nullptr,
+                        pi.dwProcessId,
+                        0,
+                        "heartbeat_recovered");
+                    hung_warning_logged = false;
+                }
+            } else if (heartbeat_event != nullptr && !hung_warning_logged &&
+                       (now_ms - last_heartbeat_tick_ms) > liteshell::kHeartbeatTimeoutMs) {
+                // Passive timeout monitoring: log a single diagnostic warning without auto-killing
+                // Host (avoids false kills during resume from sleep, heavy GPU/IO stall, or debugger).
+                WriteWatchdogMiniDumpAndLog(
+                    nullptr,
+                    pi.dwProcessId,
+                    0,
+                    "heartbeat_timeout_detected_passive");
+                hung_warning_logged = true;
+            }
+
+            const bool host_heartbeat_stalled =
+                (heartbeat_event != nullptr) &&
+                ((now_ms - last_heartbeat_tick_ms) > liteshell::kHeartbeatTimeoutMs);
+
+            const EmergencyHotkeyAction hk_action = emergency_hotkeys.PollPendingAction();
+            if (hk_action == EmergencyHotkeyAction::RestartHost) {
+                // Ctrl+Alt+Shift+R: Request clean restart over IPC, falling back to force-kill if hung
+                StopSupervisedHostGracefullyOrForce(
+                    pi.hProcess,
+                    pi.dwProcessId,
+                    L"LiteShell.Host.exe --restart",
+                    ToExitCodeValue(HostExitCode::RestartRequested),
+                    "emergency_restart_hung_host",
+                    host_heartbeat_stalled);
+                forced_restart_by_hotkey = true;
+                break;
+            }
+
+            if (hk_action == EmergencyHotkeyAction::FallbackToExplorer) {
+                // Ctrl+Alt+Shift+E: Clear Winlogon\Shell first, gracefully stop Host, and fallback to Explorer
+                ShellInstaller::ClearWinlogonShellIfManaged();
+                ShellInstaller::RestoreDirectoryVerbsOnly();
+                WriteWatchdogMiniDumpAndLog(
+                    nullptr,
+                    pi.dwProcessId,
+                    ToExitCodeValue(HostExitCode::FallbackToExplorer),
+                    "emergency_hotkey_fallback");
+                StopSupervisedHostGracefullyOrForce(
+                    pi.hProcess,
+                    pi.dwProcessId,
+                    L"LiteShell.Host.exe --fallback-explorer",
+                    ToExitCodeValue(HostExitCode::FallbackToExplorer),
+                    "emergency_fallback_hung_host",
+                    host_heartbeat_stalled);
+                forced_fallback_by_hotkey = true;
+                break;
+            }
+        }
+
+        DWORD raw_exit_code = 0;
+        if (::GetExitCodeProcess(pi.hProcess, &raw_exit_code) == FALSE) {
+            raw_exit_code = ToExitCodeValue(HostExitCode::UnhandledCrash);
+        }
+
+        if (forced_fallback_by_hotkey) {
+            raw_exit_code = ToExitCodeValue(HostExitCode::FallbackToExplorer);
+        } else if (forced_restart_by_hotkey) {
+            raw_exit_code = ToExitCodeValue(HostExitCode::RestartRequested);
+        }
+
+        // Dispatch according to 7.2.1 (2) HostExitCode Contract
+        if (raw_exit_code == ToExitCodeValue(HostExitCode::CleanExit)) {
+            // 0 = CleanExit: Restore any LiteShell-managed IME/TouchKeyboard settings and exit cleanly
+            ShellInstaller::RestoreManagedWin11ImeSettings();
+            keep_supervising = false;
+        } else if (raw_exit_code == ToExitCodeValue(HostExitCode::RestartRequested)) {
+            // 100 = RestartRequested: Reset sliding crash counter and immediately relaunch Host.exe
+            crash_timestamps_ms.clear();
+            keep_supervising = true;
+        } else if (raw_exit_code == ToExitCodeValue(HostExitCode::FallbackToExplorer)) {
+            // 101 = FallbackToExplorer (Ctrl+Alt+Shift+E or explicit user request):
+            // Permanently clear Winlogon\Shell + Directory/Drive verbs and launch explorer.exe
+            TriggerCircuitBreakerFallbackToExplorer(true);
+            keep_supervising = false;
+        } else if (IsUnhandledCrashExitCode(raw_exit_code)) {
+            // Any other non-zero exit code: UnhandledCrash sliding window self-healing (10s / 3 times)
+            WriteWatchdogMiniDumpAndLog(
+                pi.hProcess,
+                pi.dwProcessId,
+                raw_exit_code,
+                "unhandled_crash");
+
+            const uint64_t now_ms = ::GetTickCount64();
+            while (!crash_timestamps_ms.empty() &&
+                   (now_ms - crash_timestamps_ms.front()) > liteshell::kWatchdogCrashWindowMs) {
+                crash_timestamps_ms.pop_front();
+            }
+            crash_timestamps_ms.push_back(now_ms);
+
+            if (crash_timestamps_ms.size() < liteshell::kWatchdogMaxCrashCount) {
+                // Level 2: Fewer than 3 crashes within 10s -> backoff briefly so transient logon
+                // DWM/DXGI readiness issues cannot burn all 3 retries within milliseconds, then relaunch.
+                const uint32_t backoff_ms =
+                    ShellInstaller::ComputeCrashRestartBackoffMs(crash_timestamps_ms.size());
+                if (sleep_with_hotkey_poll(backoff_ms) ==
+                    EmergencyHotkeyAction::FallbackToExplorer) {
+                    TriggerCircuitBreakerFallbackToExplorer(true);
+                    keep_supervising = false;
+                } else {
+                    keep_supervising = true;
+                }
+            } else {
+                // Level 3: >= 3 crashes within 10s -> Session-only circuit breaker fallback to explorer.exe
+                // (preserves Winlogon\Shell; next logon restores Directory/Drive verbs automatically)
+                WriteWatchdogMiniDumpAndLog(
+                    nullptr,
+                    pi.dwProcessId,
+                    raw_exit_code,
+                    "circuit_breaker_tripped_fallback_explorer");
+                TriggerCircuitBreakerFallbackToExplorer(false);
+                keep_supervising = false;
+            }
+        }
+
+        shell_bridge.SetHostProcessId(0);
+
+        if (pi.hThread != nullptr) {
+            ::CloseHandle(pi.hThread);
+        }
+        if (pi.hProcess != nullptr) {
+            ::CloseHandle(pi.hProcess);
+        }
+    }
+
+    shell_bridge.Stop();
+    msix_ext_bridge.Stop();
+    signal_desktop_switch_failsafe();
+    emergency_hotkeys.Shutdown();
+
+    if (heartbeat_event != nullptr) {
+        ::CloseHandle(heartbeat_event);
+    }
+
+    if (watchdog_mutex != nullptr) {
+        ::ReleaseMutex(watchdog_mutex);
+        ::CloseHandle(watchdog_mutex);
+    }
+
+    return 0;
+}

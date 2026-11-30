@@ -1,0 +1,5990 @@
+#include "os/pch.h"
+#include "SettingsDialogWindow.h"
+#include "common/I18n.h"
+#include "shell_view/ShellContextExtensionManager.h"
+#include "ui/controls/InlineEditBox.h"
+#include "ui/controls/ScrollBarControl.h"
+
+#include <shobjidl.h>
+#include <winrt/base.h>
+
+namespace liteshell::modules {
+
+namespace {
+
+constexpr wchar_t kSettingsDialogWindowClass[] = L"LiteShell_SettingsDialogWnd";
+constexpr wchar_t kPersonalizeRegSubKey[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+constexpr UINT_PTR kResolutionRevertTimerId = 0x5101;
+constexpr int32_t kResolutionRevertTimeoutSeconds = 15;
+
+constexpr float kHeaderHeightDip = 46.0f;
+constexpr float kSidebarWidthDip = 186.0f;
+constexpr float kCloseBtnWidthDip = 44.0f;
+constexpr float kCloseBtnHeightDip = 32.0f;
+
+constexpr float kNavRowHeightDip = 38.0f;
+constexpr float kNavRowGapDip = 4.0f;
+constexpr float kNavHorzInsetDip = 10.0f;
+
+constexpr float kContentPadHorzDip = 18.0f;
+constexpr float kContentPadTopDip = 6.0f;
+constexpr float kContentPadBottomDip = 18.0f;
+constexpr float kSectionHeaderHeightDip = 32.0f;
+constexpr float kCardRowCompactHeightDip = 48.0f;
+constexpr float kCardRowHeightDip = 54.0f;
+constexpr float kCardRowTallHeightDip = 60.0f;
+constexpr float kCardGapDip = 6.0f;
+constexpr float kCardRadiusDip = 6.0f;
+
+struct ScopedFlagGuard final {
+    bool& flag;
+    bool prev;
+    explicit ScopedFlagGuard(bool& target) noexcept : flag(target), prev(target) {
+        flag = true;
+    }
+    ~ScopedFlagGuard() noexcept {
+        flag = prev;
+    }
+    ScopedFlagGuard(const ScopedFlagGuard&) = delete;
+    ScopedFlagGuard& operator=(const ScopedFlagGuard&) = delete;
+};
+
+[[nodiscard]] bool EqualsIgnoreCaseAsciiLocal(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] std::wstring ExtractFolderLeafName(std::wstring_view path) {
+    while (path.size() > 3 && (path.back() == L'\\' || path.back() == L'/')) {
+        path.remove_suffix(1);
+    }
+    const size_t sep = path.find_last_of(L"\\/");
+    if (sep != std::wstring_view::npos && sep + 1 < path.size()) {
+        return std::wstring(path.substr(sep + 1));
+    }
+    return std::wstring(path);
+}
+
+[[nodiscard]] std::wstring ResolveScanRootDisplayTitle(
+    const std::wstring& path,
+    const std::vector<core::LauncherDefaultScanSource>& defaults) {
+    for (const auto& def : defaults) {
+        if (::_wcsicmp(def.path.c_str(), path.c_str()) == 0) {
+            if (EqualsIgnoreCaseAsciiLocal(def.id, "common_programs")) {
+                return std::wstring(TrZhEn(L"系统开始菜单程序组", L"System Start Menu Programs"));
+            }
+            if (EqualsIgnoreCaseAsciiLocal(def.id, "user_programs")) {
+                return std::wstring(TrZhEn(L"个人开始菜单程序组", L"User Start Menu Programs"));
+            }
+            if (EqualsIgnoreCaseAsciiLocal(def.id, "public_desktop")) {
+                return std::wstring(TrZhEn(L"公共桌面", L"Public Desktop"));
+            }
+            if (EqualsIgnoreCaseAsciiLocal(def.id, "user_desktop")) {
+                return std::wstring(TrZhEn(L"个人桌面", L"Personal Desktop"));
+            }
+        }
+    }
+    return ExtractFolderLeafName(path);
+}
+
+[[nodiscard]] std::optional<std::wstring> RunShellFileOrFolderDialog(
+    HWND owner_hwnd,
+    bool pick_folder,
+    const std::wstring& title,
+    const std::wstring& initial_path) {
+    std::optional<std::wstring> chosen;
+    Microsoft::WRL::ComPtr<IFileOpenDialog> dlg;
+    if (FAILED(::CoCreateInstance(
+            CLSID_FileOpenDialog,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&dlg))) ||
+        dlg == nullptr) {
+        return std::nullopt;
+    }
+
+    DWORD opts = 0;
+    if (SUCCEEDED(dlg->GetOptions(&opts))) {
+        DWORD desired = opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_DONTADDTORECENT;
+        if (pick_folder) {
+            desired |= FOS_PICKFOLDERS;
+        } else {
+            desired |= FOS_FILEMUSTEXIST;
+        }
+        (void)dlg->SetOptions(desired);
+    }
+
+    if (!title.empty()) {
+        (void)dlg->SetTitle(title.c_str());
+    }
+
+    if (!pick_folder) {
+        const std::wstring img_label(TrZhEn(L"图片文件", L"Image Files"));
+        const std::wstring all_label(TrZhEn(L"所有文件", L"All Files"));
+        const COMDLG_FILTERSPEC filters[2] = {
+            {img_label.c_str(), L"*.jpg;*.jpeg;*.png;*.bmp;*.webp;*.jfif"},
+            {all_label.c_str(), L"*.*"},
+        };
+        (void)dlg->SetFileTypes(2, filters);
+        (void)dlg->SetFileTypeIndex(1);
+    }
+
+    if (!initial_path.empty()) {
+        std::error_code ec;
+        std::filesystem::path init_fs(initial_path);
+        if (!std::filesystem::is_directory(init_fs, ec)) {
+            init_fs = init_fs.parent_path();
+        }
+        if (!init_fs.empty() && std::filesystem::exists(init_fs, ec)) {
+            Microsoft::WRL::ComPtr<IShellItem> folder_item;
+            if (SUCCEEDED(::SHCreateItemFromParsingName(
+                    init_fs.c_str(), nullptr, IID_PPV_ARGS(&folder_item))) &&
+                folder_item != nullptr) {
+                (void)dlg->SetDefaultFolder(folder_item.Get());
+            }
+        }
+    }
+
+    ::AllowSetForegroundWindow(ASFW_ANY);
+    const HWND modal_parent =
+        (owner_hwnd != nullptr && ::IsWindow(owner_hwnd) != FALSE) ? owner_hwnd : nullptr;
+    if (SUCCEEDED(dlg->Show(modal_parent))) {
+        Microsoft::WRL::ComPtr<IShellItem> result_item;
+        if (SUCCEEDED(dlg->GetResult(&result_item)) && result_item != nullptr) {
+            PWSTR psz_path = nullptr;
+            if (SUCCEEDED(result_item->GetDisplayName(SIGDN_FILESYSPATH, &psz_path)) &&
+                psz_path != nullptr) {
+                chosen.emplace(psz_path);
+                ::CoTaskMemFree(psz_path);
+            }
+        }
+    }
+
+    return chosen;
+}
+
+[[nodiscard]] uint8_t FloatChannelToByte(float c) noexcept {
+    const int val = static_cast<int>(std::lround(std::clamp(c, 0.0f, 1.0f) * 255.0f));
+    return static_cast<uint8_t>(std::clamp(val, 0, 255));
+}
+
+[[nodiscard]] std::string FormatColorHex(ColorRgba color) {
+    return std::format(
+        "#{:02X}{:02X}{:02X}",
+        static_cast<unsigned int>(FloatChannelToByte(color.r)),
+        static_cast<unsigned int>(FloatChannelToByte(color.g)),
+        static_cast<unsigned int>(FloatChannelToByte(color.b)));
+}
+
+[[nodiscard]] std::wstring FormatColorHexW(ColorRgba color) {
+    return std::format(
+        L"#{:02X}{:02X}{:02X}",
+        static_cast<unsigned int>(FloatChannelToByte(color.r)),
+        static_cast<unsigned int>(FloatChannelToByte(color.g)),
+        static_cast<unsigned int>(FloatChannelToByte(color.b)));
+}
+
+[[nodiscard]] bool SameRgbBytes(ColorRgba a, ColorRgba b) noexcept {
+    return FloatChannelToByte(a.r) == FloatChannelToByte(b.r) &&
+           FloatChannelToByte(a.g) == FloatChannelToByte(b.g) &&
+           FloatChannelToByte(a.b) == FloatChannelToByte(b.b);
+}
+
+struct HsvColor {
+    float h = 0.0f; // [0, 360)
+    float s = 0.0f; // [0, 1]
+    float v = 0.0f; // [0, 1]
+};
+
+[[nodiscard]] HsvColor RgbToHsv(ColorRgba color) noexcept {
+    const float r = std::clamp(color.r, 0.0f, 1.0f);
+    const float g = std::clamp(color.g, 0.0f, 1.0f);
+    const float b = std::clamp(color.b, 0.0f, 1.0f);
+
+    const float max_c = (std::max)(r, (std::max)(g, b));
+    const float min_c = (std::min)(r, (std::min)(g, b));
+    const float delta = max_c - min_c;
+
+    HsvColor out{};
+    out.v = max_c;
+    out.s = (max_c > 1e-6f) ? (delta / max_c) : 0.0f;
+    if (delta <= 1e-6f) {
+        out.h = 0.0f;
+    } else if (max_c == r) {
+        out.h = 60.0f * std::fmod(((g - b) / delta), 6.0f);
+        if (out.h < 0.0f) {
+            out.h += 360.0f;
+        }
+    } else if (max_c == g) {
+        out.h = 60.0f * (((b - r) / delta) + 2.0f);
+    } else {
+        out.h = 60.0f * (((r - g) / delta) + 4.0f);
+    }
+    return out;
+}
+
+[[nodiscard]] ColorRgba HsvToRgb(float h, float s, float v) noexcept {
+    float hue = std::fmod(h, 360.0f);
+    if (hue < 0.0f) {
+        hue += 360.0f;
+    }
+    const float sat = std::clamp(s, 0.0f, 1.0f);
+    const float val = std::clamp(v, 0.0f, 1.0f);
+
+    const float c = val * sat;
+    const float h_sector = hue / 60.0f;
+    const float x = c * (1.0f - std::fabs(std::fmod(h_sector, 2.0f) - 1.0f));
+    const float m = val - c;
+
+    float r1 = 0.0f;
+    float g1 = 0.0f;
+    float b1 = 0.0f;
+    if (h_sector < 1.0f) {
+        r1 = c; g1 = x; b1 = 0.0f;
+    } else if (h_sector < 2.0f) {
+        r1 = x; g1 = c; b1 = 0.0f;
+    } else if (h_sector < 3.0f) {
+        r1 = 0.0f; g1 = c; b1 = x;
+    } else if (h_sector < 4.0f) {
+        r1 = 0.0f; g1 = x; b1 = c;
+    } else if (h_sector < 5.0f) {
+        r1 = x; g1 = 0.0f; b1 = c;
+    } else {
+        r1 = c; g1 = 0.0f; b1 = x;
+    }
+    return ColorRgba{r1 + m, g1 + m, b1 + m, 1.0f};
+}
+
+[[nodiscard]] std::optional<ColorRgba> ParseHexColorW(std::wstring_view raw) noexcept {
+    while (!raw.empty() && (raw.front() == L' ' || raw.front() == L'\t')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && (raw.back() == L' ' || raw.back() == L'\t')) {
+        raw.remove_suffix(1);
+    }
+    if (!raw.empty() && raw.front() == L'#') {
+        raw.remove_prefix(1);
+    }
+    if (raw.size() != 6) {
+        return std::nullopt;
+    }
+    auto nibble = [](wchar_t ch) noexcept -> int {
+        if (ch >= L'0' && ch <= L'9') return ch - L'0';
+        if (ch >= L'a' && ch <= L'f') return 10 + (ch - L'a');
+        if (ch >= L'A' && ch <= L'F') return 10 + (ch - L'A');
+        return -1;
+    };
+    int d[6]{};
+    for (size_t i = 0; i < 6; ++i) {
+        d[i] = nibble(raw[i]);
+        if (d[i] < 0) {
+            return std::nullopt;
+        }
+    }
+    const uint8_t r = static_cast<uint8_t>((d[0] << 4) | d[1]);
+    const uint8_t g = static_cast<uint8_t>((d[2] << 4) | d[3]);
+    const uint8_t b = static_cast<uint8_t>((d[4] << 4) | d[5]);
+    return ColorRgba::FromBytes(r, g, b, 255);
+}
+
+[[nodiscard]] std::optional<uint8_t> ParseByteChannelW(std::wstring_view raw) noexcept {
+    while (!raw.empty() && (raw.front() == L' ' || raw.front() == L'\t')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && (raw.back() == L' ' || raw.back() == L'\t')) {
+        raw.remove_suffix(1);
+    }
+    if (raw.empty() || raw.size() > 3) {
+        return std::nullopt;
+    }
+    int acc = 0;
+    for (wchar_t ch : raw) {
+        if (ch < L'0' || ch > L'9') {
+            return std::nullopt;
+        }
+        acc = acc * 10 + static_cast<int>(ch - L'0');
+    }
+    if (acc < 0 || acc > 255) {
+        return std::nullopt;
+    }
+    return static_cast<uint8_t>(acc);
+}
+
+constexpr size_t kColorPickerPresetCount = 8;
+
+[[nodiscard]] const std::array<ColorRgba, kColorPickerPresetCount>& GetAccentColorPresets() noexcept {
+    static const std::array<ColorRgba, kColorPickerPresetCount> kPresets = {
+        ColorRgba::FromHex("#0078D4"),
+        ColorRgba::FromHex("#0099BC"),
+        ColorRgba::FromHex("#107C10"),
+        ColorRgba::FromHex("#FFB900"),
+        ColorRgba::FromHex("#F7630C"),
+        ColorRgba::FromHex("#E74856"),
+        ColorRgba::FromHex("#E3008C"),
+        ColorRgba::FromHex("#744DA9"),
+    };
+    return kPresets;
+}
+
+[[nodiscard]] const std::array<ColorRgba, kColorPickerPresetCount>& GetSolidWallpaperPresets() noexcept {
+    static const std::array<ColorRgba, kColorPickerPresetCount> kPresets = {
+        ColorRgba::FromHex("#1E1E2E"),
+        ColorRgba::FromHex("#0F172A"),
+        ColorRgba::FromHex("#18181B"),
+        ColorRgba::FromHex("#0F292E"),
+        ColorRgba::FromHex("#172554"),
+        ColorRgba::FromHex("#2E1065"),
+        ColorRgba::FromHex("#14532D"),
+        ColorRgba::FromHex("#E2E8F0"),
+    };
+    return kPresets;
+}
+
+[[nodiscard]] std::wstring_view FormatWallpaperFitLabel(core::WallpaperFitMode fit) noexcept {
+    switch (fit) {
+        case core::WallpaperFitMode::Fit:
+            return TrZhEn(L"适应", L"Fit");
+        case core::WallpaperFitMode::Stretch:
+            return TrZhEn(L"拉伸", L"Stretch");
+        case core::WallpaperFitMode::Tile:
+            return TrZhEn(L"平铺", L"Tile");
+        case core::WallpaperFitMode::Center:
+            return TrZhEn(L"居中", L"Center");
+        case core::WallpaperFitMode::Fill:
+        default:
+            return TrZhEn(L"填充", L"Fill");
+    }
+}
+
+[[nodiscard]] const char* WallpaperFitModeToConfigString(core::WallpaperFitMode fit) noexcept {
+    switch (fit) {
+        case core::WallpaperFitMode::Fit:
+            return "fit";
+        case core::WallpaperFitMode::Stretch:
+            return "stretch";
+        case core::WallpaperFitMode::Tile:
+            return "tile";
+        case core::WallpaperFitMode::Center:
+            return "center";
+        case core::WallpaperFitMode::Fill:
+        default:
+            return "fill";
+    }
+}
+
+[[nodiscard]] std::wstring_view FormatOrientationLabel(uint32_t orientation) noexcept {
+    switch (orientation) {
+        case DMDO_90:
+            return TrZhEn(L"纵向", L"Portrait");
+        case DMDO_180:
+            return TrZhEn(L"横向（翻转）", L"Landscape (flipped)");
+        case DMDO_270:
+            return TrZhEn(L"纵向（翻转）", L"Portrait (flipped)");
+        case DMDO_DEFAULT:
+        default:
+            return TrZhEn(L"横向", L"Landscape");
+    }
+}
+
+[[nodiscard]] std::wstring FormatTimeoutSecondsLabel(uint32_t seconds) {
+    if (seconds == 0u) {
+        return std::wstring(TrZhEn(L"从不", L"Never"));
+    }
+    if (seconds < 60u) {
+        return I18n::IsEnglish()
+            ? std::format(L"{} sec", seconds)
+            : ZhUiStr(std::format(L"{} 秒", seconds));
+    }
+    if (seconds % 3600u == 0u) {
+        const uint32_t hours = seconds / 3600u;
+        return I18n::IsEnglish()
+            ? std::format(L"{} hr", hours)
+            : ZhUiStr(std::format(L"{} 小时", hours));
+    }
+    if (seconds % 60u == 0u) {
+        const uint32_t mins = seconds / 60u;
+        return I18n::IsEnglish()
+            ? std::format(L"{} min", mins)
+            : ZhUiStr(std::format(L"{} 分钟", mins));
+    }
+    const uint32_t mins = seconds / 60u;
+    const uint32_t rem = seconds % 60u;
+    return I18n::IsEnglish()
+        ? std::format(L"{}m {}s", mins, rem)
+        : ZhUiStr(std::format(L"{} 分 {} 秒", mins, rem));
+}
+
+[[nodiscard]] std::filesystem::path ResolveDeployedUninstallScriptPath() {
+    std::error_code ec;
+    const std::filesystem::path exe_dir = os::FileSystemUtils::GetExecutableDirectory();
+    if (!exe_dir.empty()) {
+        const std::filesystem::path beside_exe = exe_dir / L"Uninstall.ps1";
+        if (std::filesystem::is_regular_file(beside_exe, ec)) {
+            return beside_exe;
+        }
+    }
+
+    wchar_t pf_buf[MAX_PATH]{};
+    DWORD len = ::GetEnvironmentVariableW(
+        L"ProgramW6432", pf_buf, static_cast<DWORD>(std::size(pf_buf)));
+    if (len == 0 || len >= std::size(pf_buf)) {
+        len = ::GetEnvironmentVariableW(
+            L"ProgramFiles", pf_buf, static_cast<DWORD>(std::size(pf_buf)));
+    }
+    const std::filesystem::path pf_root =
+        (len > 0 && len < std::size(pf_buf))
+            ? std::filesystem::path(std::wstring_view(pf_buf, len))
+            : std::filesystem::path(L"C:\\Program Files");
+    const std::filesystem::path standard_deploy = pf_root / L"LiteShell" / L"Uninstall.ps1";
+    if (std::filesystem::is_regular_file(standard_deploy, ec)) {
+        return standard_deploy;
+    }
+
+    return {};
+}
+
+} // namespace
+
+// ============================================================================
+// SettingsRootWidget: Custom Fluent Navigation + Declarative Card Viewport
+// ============================================================================
+
+class SettingsDialogWindow::SettingsRootWidget final : public ui::Widget {
+public:
+    enum class RowKind : uint8_t {
+        SectionHeader = 0,
+        Segmented,
+        Toggle,
+        Dropdown,
+        ActionPair,
+        ColorButton,
+        PowerTimeoutGrid,
+        DefaultScanRoot,
+        CustomScanRoot,
+        ButtonStrip,
+        TagChips,
+        EmptyHint,
+    };
+
+    struct InlineActionBtn {
+        std::wstring label;
+        core::FluentIconGlyph icon = core::FluentIconGlyph::None;
+        bool enabled = true;
+        bool danger = false;
+        bool accent = false;
+        bool has_color_preview = false;
+        ColorRgba preview_color{};
+        float min_width_dip = 0.0f;
+        std::function<void(const RectI& screen_rect)> on_click;
+        RectF hit_rect_dip{}; // In content-scroll coordinates (y includes row.top_dip)
+    };
+
+    struct TimeoutGridCell {
+        std::wstring group_label;
+        std::wstring label;
+        std::wstring value_label;
+        core::FluentIconGlyph group_icon = core::FluentIconGlyph::None;
+        std::function<void(const RectI& screen_rect)> on_click;
+        RectF card_rect_dip{}; // In content-scroll coordinates
+        RectF btn_rect_dip{};  // In content-scroll coordinates
+    };
+
+    struct SettingRow {
+        RowKind kind = RowKind::Toggle;
+        std::wstring title;
+        std::wstring subtitle;
+        std::wstring badge_text;
+        float top_dip = 0.0f;
+        float height_dip = kCardRowHeightDip;
+
+        // Segmented options
+        std::vector<std::wstring> segments;
+        size_t active_segment = 0;
+        std::function<void(size_t)> on_segment_selected;
+        std::vector<RectF> segment_rects_dip;
+
+        // Toggle state
+        bool enabled = true;
+        bool toggle_on = false;
+        std::function<void(bool)> on_toggle;
+        RectF toggle_rect_dip{};
+
+        // Power timeout matrix (with battery: headers + 2x2 dropdowns)
+        std::vector<TimeoutGridCell> grid_cells;
+
+        // Inline buttons / dropdowns / color pill buttons
+        std::vector<InlineActionBtn> buttons;
+    };
+
+    struct HitTarget {
+        enum class Zone : uint8_t {
+            None = 0,
+            CloseButton,
+            NavItem,
+            RowSegment,
+            RowToggle,
+            RowButton,
+            GridCellButton,
+            ScrollbarThumb,
+            ModalKeepConfigToggle,
+            ModalCancelBtn,
+            ModalConfirmBtn,
+            ModalBackdrop,
+            ColorPickerSvArea,
+            ColorPickerHueBar,
+            ColorPickerPreset,
+        };
+
+        Zone zone = Zone::None;
+        size_t primary_index = 0;
+        size_t secondary_index = 0;
+
+        bool operator==(const HitTarget&) const noexcept = default;
+    };
+
+    explicit SettingsRootWidget(SettingsDialogWindow* owner)
+        : owner_(owner) {
+        SetId("flyouts.settings_root");
+        SetFocusable(true);
+        InitColorPickerInputs();
+    }
+
+    void SetColorPickerInputsVisible(bool visible) {
+        const std::array<ui::InlineEditBox*, 4> edits = {
+            picker_hex_edit_.get(),
+            picker_r_edit_.get(),
+            picker_g_edit_.get(),
+            picker_b_edit_.get(),
+        };
+        for (auto* edit : edits) {
+            if (edit != nullptr) {
+                edit->SetVisible(visible);
+            }
+        }
+        if (!visible) {
+            dragging_sv_ = false;
+            dragging_hue_ = false;
+        }
+    }
+
+    void OpenColorPickerModal(ColorPickerTarget target, ColorRgba initial_color) {
+        if (owner_ == nullptr) {
+            return;
+        }
+        owner_->color_picker_target_ = target;
+        owner_->active_modal_ = OverlayModalKind::ColorPicker;
+
+        picker_initial_color_ = ColorRgba{initial_color.r, initial_color.g, initial_color.b, 1.0f};
+        picker_current_color_ = picker_initial_color_;
+        const HsvColor hsv = RgbToHsv(picker_current_color_);
+        picker_h_ = hsv.h;
+        picker_s_ = hsv.s;
+        picker_v_ = hsv.v;
+        dragging_sv_ = false;
+        dragging_hue_ = false;
+
+        LayoutColorPickerInputs();
+        SyncColorPickerInputs(nullptr);
+        SetColorPickerInputsVisible(true);
+        RequestFocus();
+        Invalidate();
+    }
+
+    void ReleaseColorPickerGradientCaches() noexcept {
+        picker_v_stops_.Reset();
+        picker_hue_stops_.Reset();
+    }
+
+    void CloseActiveModal() {
+        if (owner_ == nullptr) {
+            return;
+        }
+        SetColorPickerInputsVisible(false);
+        ReleaseColorPickerGradientCaches();
+        owner_->active_modal_ = OverlayModalKind::None;
+        RequestFocus();
+        Invalidate();
+    }
+
+    void CommitColorPickerModal() {
+        if (owner_ == nullptr) {
+            return;
+        }
+        const ColorPickerTarget target = owner_->color_picker_target_;
+        const ColorRgba chosen = picker_current_color_;
+        SetColorPickerInputsVisible(false);
+        ReleaseColorPickerGradientCaches();
+        owner_->active_modal_ = OverlayModalKind::None;
+        RequestFocus();
+        owner_->ApplyColorPickerResult(target, chosen);
+    }
+
+    void ClearAllRows() noexcept {
+        ReleaseColorPickerGradientCaches();
+        rows_.clear();
+        rows_.shrink_to_fit();
+        content_height_dip_ = 0.0f;
+        scroll_y_dip_ = 0.0f;
+        hovered_ = {};
+        pressed_ = {};
+        dragging_sv_ = false;
+        dragging_hue_ = false;
+        scrollbar_.Reset();
+        SetColorPickerInputsVisible(false);
+    }
+
+    void ResetScroll() noexcept {
+        scroll_y_dip_ = 0.0f;
+    }
+
+    void RebuildRows() {
+        rows_.clear();
+        content_height_dip_ = 0.0f;
+        if (owner_ == nullptr || owner_->mode_ == DialogMode::StandaloneUninstall) {
+            Invalidate();
+            return;
+        }
+
+        const core::AppConfig app_cfg =
+            (owner_->ctx_.configCenter != nullptr)
+                ? owner_->ctx_.configCenter->GetConfig()
+                : core::AppConfig{};
+        const core::ThemeConfig theme_cfg =
+            (owner_->ctx_.configCenter != nullptr)
+                ? owner_->ctx_.configCenter->GetThemeConfig()
+                : core::ThemeConfig{};
+
+        switch (owner_->active_tab_) {
+            case NavTab::Personalization:
+                BuildPersonalizationTab(app_cfg, theme_cfg);
+                break;
+            case NavTab::TaskbarAndPanels:
+                BuildTaskbarAndPanelsTab(app_cfg);
+                break;
+            case NavTab::Launcher:
+                BuildLauncherTab(app_cfg);
+                break;
+            case NavTab::Display:
+                BuildDisplayTab();
+                break;
+            case NavTab::System:
+            default:
+                BuildSystemTab(app_cfg);
+                break;
+        }
+
+        LayoutRowCoordinates();
+        ClampScroll();
+        Invalidate();
+    }
+
+    void Arrange(const RectF& final_rect_dip) override {
+        ui::Widget::Arrange(final_rect_dip);
+        LayoutRowCoordinates();
+        ClampScroll();
+        LayoutColorPickerInputs();
+    }
+
+    [[nodiscard]] RectF GetCloseButtonRectLocal() const noexcept {
+        const RectF b = GetLocalBounds();
+        const float top = (kHeaderHeightDip - kCloseBtnHeightDip) * 0.5f;
+        return RectF::FromXYWH(
+            b.right - 8.0f - kCloseBtnWidthDip,
+            top,
+            kCloseBtnWidthDip,
+            kCloseBtnHeightDip);
+    }
+
+    [[nodiscard]] bool IsHeaderDragPoint(PointF pt_dip) const noexcept {
+        if (pt_dip.y < 0.0f || pt_dip.y >= kHeaderHeightDip) {
+            return false;
+        }
+        return !GetCloseButtonRectLocal().Contains(pt_dip);
+    }
+
+    void OnPaint(const ui::PaintContext& ctx) override {
+        if (!ctx.IsValid() || owner_ == nullptr) {
+            return;
+        }
+
+        const RectF local = GetLocalBounds();
+        const float op = ctx.accumulated_opacity;
+        const float radius = owner_->corner_radius_dip_;
+
+        // 1. Window base tint over DWM Blur / Acrylic backdrop
+        ColorRgba win_tint{0.12f, 0.12f, 0.14f, 0.92f};
+        bool is_dark = true;
+        if (owner_->ctx_.themeManager != nullptr) {
+            const auto theme = owner_->ctx_.themeManager->GetResolvedTheme();
+            is_dark = theme.is_dark_mode;
+            win_tint = core::ThemeManager::ResolveWindowSurfaceTint(
+                theme,
+                core::ShellSurfaceKind::Flyout,
+                owner_->backdrop_active_,
+                true);
+        }
+        win_tint.a *= op;
+        if (auto* bg_br = ctx.brushes->GetOrCreateSolidBrush(win_tint)) {
+            // DWM DWMWCP_ROUND clips outer window corners; FillRectangle avoids spending 1 curve primitive
+            ctx.dc->FillRectangle(D2D1::RectF(0.0f, 0.0f, local.Width(), local.Height()), bg_br);
+        }
+
+        if (owner_->mode_ == DialogMode::StandaloneUninstall) {
+            PaintHeaderBar(
+                ctx,
+                local,
+                TrZhEn(L"卸载 LiteShell", L"Uninstall LiteShell"),
+                core::FluentIconGlyph::Delete);
+            const RectF body_rc{18.0f, kHeaderHeightDip + 2.0f, local.Width() - 18.0f, local.Height() - 14.0f};
+            PaintUninstallCardBody(ctx, body_rc, is_dark);
+        } else {
+            PaintHeaderBar(
+                ctx,
+                local,
+                TrZhEn(L"LiteShell 设置", L"LiteShell Settings"),
+                core::FluentIconGlyph::Settings);
+            PaintNavigationSidebar(ctx, local, is_dark);
+            PaintContentViewport(ctx, local, is_dark);
+
+            if (owner_->active_modal_ != OverlayModalKind::None) {
+                PaintModalOverlay(ctx, local, is_dark);
+            }
+        }
+
+        // Outer 1px subtle window frame border (sole DrawRoundedRectangle in window)
+        ColorRgba border_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::BorderSubtle);
+        border_col.a *= op;
+        if (auto* border_br = ctx.brushes->GetOrCreateSolidBrush(border_col)) {
+            const float stroke_r = (std::max)(0.0f, radius - 0.5f);
+            ctx.dc->DrawRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(0.5f, 0.5f, local.Width() - 0.5f, local.Height() - 0.5f),
+                    stroke_r,
+                    stroke_r),
+                border_br,
+                1.0f);
+        }
+    }
+
+    void OnMouseMove(ui::MouseEvent& event) override {
+        if (owner_ == nullptr) {
+            return;
+        }
+
+        if (owner_->active_modal_ == OverlayModalKind::ColorPicker) {
+            if (dragging_sv_) {
+                UpdateColorPickerFromSvPoint(event.local_pos_dip);
+                event.handled = true;
+                return;
+            }
+            if (dragging_hue_) {
+                UpdateColorPickerFromHuePoint(event.local_pos_dip);
+                event.handled = true;
+                return;
+            }
+        }
+
+        const RectF vp = GetContentViewportRect();
+        const RectF sb_track = GetScrollbarTrackRect(vp);
+        bool sb_changed = false;
+        if (owner_->active_modal_ == OverlayModalKind::None &&
+            scrollbar_.HandleMouseMove(
+                sb_track, content_height_dip_, vp.Height(), event.local_pos_dip, scroll_y_dip_, &sb_changed, 28.0f)) {
+            if (sb_changed) {
+                ClampScroll();
+                Invalidate();
+            }
+            event.handled = true;
+            return;
+        }
+
+        const bool sb_hov_changed =
+            (owner_->active_modal_ == OverlayModalKind::None) &&
+            scrollbar_.UpdateHover(HasScrollbar(), sb_track, event.local_pos_dip);
+        const HitTarget hit = HitTestAt(event.local_pos_dip);
+        if (hit != hovered_ || sb_hov_changed) {
+            hovered_ = hit;
+            SetCursor(IsInteractiveZone(hit.zone) ? ui::CursorType::Hand : ui::CursorType::Arrow);
+            Invalidate();
+        }
+        event.handled = true;
+    }
+
+    void OnMouseLeave(ui::MouseEvent& event) override {
+        if (hovered_.zone != HitTarget::Zone::None || scrollbar_.hovered) {
+            hovered_ = {};
+            scrollbar_.hovered = false;
+            Invalidate();
+        }
+        event.handled = true;
+    }
+
+    void OnMouseDown(ui::MouseEvent& event) override {
+        if (event.button != ui::MouseButton::Left || owner_ == nullptr) {
+            return;
+        }
+
+        RequestFocus();
+
+        if (owner_->active_modal_ == OverlayModalKind::ColorPicker) {
+            const ColorPickerLayout cp = ComputeColorPickerLayout(GetLocalBounds());
+            const RectF sv_hit = cp.sv_rect.Inflate(4.0f, 4.0f);
+            const RectF hue_hit = cp.hue_rect.Inflate(4.0f, 6.0f);
+            if (sv_hit.Contains(event.local_pos_dip)) {
+                dragging_sv_ = true;
+                dragging_hue_ = false;
+                pressed_ = {};
+                CaptureMouse();
+                UpdateColorPickerFromSvPoint(event.local_pos_dip);
+                event.handled = true;
+                return;
+            }
+            if (hue_hit.Contains(event.local_pos_dip)) {
+                dragging_hue_ = true;
+                dragging_sv_ = false;
+                pressed_ = {};
+                CaptureMouse();
+                UpdateColorPickerFromHuePoint(event.local_pos_dip);
+                event.handled = true;
+                return;
+            }
+        }
+
+        if (owner_->active_modal_ == OverlayModalKind::None) {
+            const RectF vp = GetContentViewportRect();
+            const RectF sb_track = GetScrollbarTrackRect(vp);
+            if (HasScrollbar() &&
+                scrollbar_.HandleMouseDown(
+                    sb_track, content_height_dip_, vp.Height(), event.local_pos_dip, scroll_y_dip_, 28.0f)) {
+                ClampScroll();
+                pressed_ = {};
+                CaptureMouse();
+                Invalidate();
+                event.handled = true;
+                return;
+            }
+        }
+
+        const HitTarget hit = HitTestAt(event.local_pos_dip);
+        if (hit.zone != HitTarget::Zone::None) {
+            pressed_ = hit;
+            CaptureMouse();
+            Invalidate();
+            event.handled = true;
+        }
+    }
+
+    void OnMouseUp(ui::MouseEvent& event) override {
+        if (event.button != ui::MouseButton::Left || owner_ == nullptr) {
+            return;
+        }
+
+        if (dragging_sv_ || dragging_hue_) {
+            dragging_sv_ = false;
+            dragging_hue_ = false;
+            ReleaseMouseCapture();
+            hovered_ = HitTestAt(event.local_pos_dip);
+            Invalidate();
+            event.handled = true;
+            return;
+        }
+
+        const RectF vp = GetContentViewportRect();
+        if (scrollbar_.HandleMouseUp(HasScrollbar(), GetScrollbarTrackRect(vp), event.local_pos_dip)) {
+            ReleaseMouseCapture();
+            Invalidate();
+            event.handled = true;
+            return;
+        }
+
+        const HitTarget down_hit = pressed_;
+        pressed_ = {};
+        ReleaseMouseCapture();
+
+        const HitTarget up_hit = HitTestAt(event.local_pos_dip);
+        hovered_ = up_hit;
+        Invalidate();
+
+        if (down_hit.zone != HitTarget::Zone::None && down_hit == up_hit) {
+            ActivateHitTarget(up_hit);
+            event.handled = true;
+        }
+    }
+
+    void OnMouseCaptureLost() override {
+        scrollbar_.dragging = false;
+        dragging_sv_ = false;
+        dragging_hue_ = false;
+        pressed_ = {};
+        Invalidate();
+    }
+
+    void OnMouseWheel(ui::MouseEvent& event) override {
+        if (owner_ == nullptr || owner_->mode_ == DialogMode::StandaloneUninstall ||
+            owner_->active_modal_ != OverlayModalKind::None || event.is_horizontal_wheel) {
+            return;
+        }
+        if (GetMaxScrollDip() <= 0.5f) {
+            return;
+        }
+        UINT wheel_lines = 3;
+        (void)::SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &wheel_lines, 0);
+        const float step_dip = (wheel_lines == WHEEL_PAGESCROLL)
+            ? (std::max)(120.0f, GetContentViewportRect().Height() * 0.85f)
+            : static_cast<float>(std::clamp<UINT>(wheel_lines, 1u, 12u)) * 32.0f;
+        scroll_y_dip_ -= event.wheel_delta * step_dip;
+        ClampScroll();
+        hovered_ = HitTestAt(event.local_pos_dip);
+        Invalidate();
+        event.handled = true;
+    }
+
+    void OnKeyDown(ui::KeyEvent& event) override {
+        if (owner_ == nullptr) {
+            return;
+        }
+        if (event.virtual_key == VK_RETURN &&
+            owner_->mode_ == DialogMode::FullSettings &&
+            owner_->active_modal_ == OverlayModalKind::ColorPicker) {
+            CommitColorPickerModal();
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_ESCAPE) {
+            if (owner_->mode_ == DialogMode::FullSettings &&
+                owner_->active_modal_ != OverlayModalKind::None) {
+                if (owner_->active_modal_ == OverlayModalKind::ResolutionRevertConfirm) {
+                    owner_->RevertPendingResolutionChange();
+                } else {
+                    CloseActiveModal();
+                }
+            } else {
+                owner_->HideDialog(true);
+            }
+            event.handled = true;
+        }
+    }
+
+private:
+    struct ColorPickerLayout {
+        RectF card_rc{};
+        RectF title_rc{};
+        RectF preview_rc{};
+        RectF sv_rect{};
+        RectF hue_rect{};
+        RectF hex_label_rc{};
+        RectF r_label_rc{};
+        RectF g_label_rc{};
+        RectF b_label_rc{};
+        RectF hex_edit_rc{};
+        RectF r_edit_rc{};
+        RectF g_edit_rc{};
+        RectF b_edit_rc{};
+        std::array<RectF, kColorPickerPresetCount> preset_rects{};
+        RectF cancel_btn_rc{};
+        RectF apply_btn_rc{};
+    };
+
+    [[nodiscard]] ColorPickerLayout ComputeColorPickerLayout(const RectF& local) const noexcept {
+        ColorPickerLayout out{};
+        const float card_w = (std::min)(380.0f, (std::max)(310.0f, local.Width() - 32.0f));
+        const float card_h = (std::min)(386.0f, (std::max)(326.0f, local.Height() - 28.0f));
+        out.card_rc = RectF::FromXYWH(
+            std::round((local.Width() - card_w) * 0.5f),
+            std::round((local.Height() - card_h) * 0.5f),
+            card_w,
+            card_h);
+
+        const float pad_x = 18.0f;
+        const float ix = out.card_rc.left + pad_x;
+        const float ir = out.card_rc.right - pad_x;
+        const float iw = (std::max)(120.0f, ir - ix);
+
+        // Header
+        out.preview_rc = RectF::FromXYWH(ir - 44.0f, out.card_rc.top + 15.0f, 44.0f, 24.0f);
+        out.title_rc = RectF::FromXYWH(ix, out.card_rc.top + 14.0f, (std::max)(60.0f, iw - 54.0f), 26.0f);
+
+        // SV square height adapts gracefully if window is compact
+        const float sv_h = std::clamp(card_h - 234.0f, 92.0f, 152.0f);
+        const float sv_y = out.card_rc.top + 50.0f;
+        out.sv_rect = RectF::FromXYWH(ix, sv_y, iw, sv_h);
+
+        // Hue spectrum bar
+        const float hue_y = out.sv_rect.bottom + 12.0f;
+        out.hue_rect = RectF::FromXYWH(ix, hue_y, iw, 14.0f);
+
+        // Input row (HEX | R | G | B)
+        const float lbl_y = out.hue_rect.bottom + 12.0f;
+        const float lbl_h = 15.0f;
+        const float edit_y = lbl_y + lbl_h + 3.0f;
+        const float edit_h = 30.0f;
+        const float col_gap = 8.0f;
+        const float avail_cols = (std::max)(160.0f, iw - col_gap * 3.0f);
+        const float rgb_w = std::floor(avail_cols * 0.21f);
+        const float hex_w = (std::max)(84.0f, avail_cols - rgb_w * 3.0f);
+
+        float cx = ix;
+        out.hex_label_rc = RectF::FromXYWH(cx, lbl_y, hex_w, lbl_h);
+        out.hex_edit_rc = RectF::FromXYWH(cx, edit_y, hex_w, edit_h);
+        cx += hex_w + col_gap;
+
+        out.r_label_rc = RectF::FromXYWH(cx, lbl_y, rgb_w, lbl_h);
+        out.r_edit_rc = RectF::FromXYWH(cx, edit_y, rgb_w, edit_h);
+        cx += rgb_w + col_gap;
+
+        out.g_label_rc = RectF::FromXYWH(cx, lbl_y, rgb_w, lbl_h);
+        out.g_edit_rc = RectF::FromXYWH(cx, edit_y, rgb_w, edit_h);
+        cx += rgb_w + col_gap;
+
+        out.b_label_rc = RectF::FromXYWH(cx, lbl_y, rgb_w, lbl_h);
+        out.b_edit_rc = RectF::FromXYWH(cx, edit_y, rgb_w, edit_h);
+
+        // Compact 8-preset strip
+        const float preset_size = 24.0f;
+        const float preset_y = out.hex_edit_rc.bottom + 14.0f;
+        const float preset_gap = (kColorPickerPresetCount > 1)
+            ? (std::max)(6.0f, (iw - preset_size * static_cast<float>(kColorPickerPresetCount)) /
+                                   static_cast<float>(kColorPickerPresetCount - 1))
+            : 0.0f;
+        for (size_t i = 0; i < kColorPickerPresetCount; ++i) {
+            const float px = ix + static_cast<float>(i) * (preset_size + preset_gap);
+            out.preset_rects[i] = RectF::FromXYWH(px, preset_y, preset_size, preset_size);
+        }
+
+        // Footer buttons
+        const float btn_h = 32.0f;
+        const float btn_y = out.card_rc.bottom - 14.0f - btn_h;
+        const float apply_w = 104.0f;
+        const float cancel_w = 88.0f;
+        out.apply_btn_rc = RectF::FromXYWH(ir - apply_w, btn_y, apply_w, btn_h);
+        out.cancel_btn_rc = RectF::FromXYWH(out.apply_btn_rc.left - 10.0f - cancel_w, btn_y, cancel_w, btn_h);
+        return out;
+    }
+
+    void InitColorPickerInputs() {
+        auto configure_edit = [this](
+                                  const char* id,
+                                  size_t max_len,
+                                  DWRITE_TEXT_ALIGNMENT align) -> std::shared_ptr<ui::InlineEditBox> {
+            auto box = std::make_shared<ui::InlineEditBox>();
+            box->SetId(id);
+            box->SetMaxLength(max_len);
+            box->SetTextFormatRole(core::TextFormatRole::Monospace);
+            box->SetTextAlignment(align);
+            box->SetFillOnlyBorder(true);
+            box->SetCancelOnFocusLost(false);
+            box->SetCommitOnFocusLost(true);
+            box->SetVisible(false);
+            box->SetOnCancel([this](ui::InlineEditBox*) {
+                CloseActiveModal();
+            });
+            AddChild(box);
+            return box;
+        };
+
+        picker_hex_edit_ = configure_edit(
+            "flyouts.settings_color_hex", 7, DWRITE_TEXT_ALIGNMENT_LEADING);
+        picker_r_edit_ = configure_edit(
+            "flyouts.settings_color_r", 3, DWRITE_TEXT_ALIGNMENT_CENTER);
+        picker_g_edit_ = configure_edit(
+            "flyouts.settings_color_g", 3, DWRITE_TEXT_ALIGNMENT_CENTER);
+        picker_b_edit_ = configure_edit(
+            "flyouts.settings_color_b", 3, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        picker_hex_edit_->SetOnTextChanged([this](ui::InlineEditBox* sender, const std::wstring& text) {
+            if (syncing_picker_inputs_) {
+                return;
+            }
+            if (const auto parsed = ParseHexColorW(text); parsed.has_value()) {
+                ApplyRgbFromPickerInput(*parsed, sender);
+            }
+        });
+        picker_hex_edit_->SetOnCommit([this](ui::InlineEditBox* sender, const std::wstring& text) {
+            if (syncing_picker_inputs_) {
+                return;
+            }
+            if (const auto parsed = ParseHexColorW(text); parsed.has_value()) {
+                ApplyRgbFromPickerInput(*parsed, nullptr);
+            } else {
+                SyncColorPickerInputs(nullptr);
+            }
+            if (sender != nullptr && sender->IsFocused()) {
+                CommitColorPickerModal();
+            }
+        });
+
+        auto bind_rgb_channel = [this](ui::InlineEditBox* box, int channel_idx) {
+            box->SetOnTextChanged([this, channel_idx](ui::InlineEditBox* sender, const std::wstring& text) {
+                if (syncing_picker_inputs_) {
+                    return;
+                }
+                const auto ch = ParseByteChannelW(text);
+                if (!ch.has_value()) {
+                    return;
+                }
+                uint8_t r = FloatChannelToByte(picker_current_color_.r);
+                uint8_t g = FloatChannelToByte(picker_current_color_.g);
+                uint8_t b = FloatChannelToByte(picker_current_color_.b);
+                if (channel_idx == 0) r = *ch;
+                else if (channel_idx == 1) g = *ch;
+                else b = *ch;
+                ApplyRgbFromPickerInput(ColorRgba::FromBytes(r, g, b, 255), sender);
+            });
+            box->SetOnCommit([this, channel_idx](ui::InlineEditBox* sender, const std::wstring& text) {
+                if (syncing_picker_inputs_) {
+                    return;
+                }
+                if (const auto ch = ParseByteChannelW(text); ch.has_value()) {
+                    uint8_t r = FloatChannelToByte(picker_current_color_.r);
+                    uint8_t g = FloatChannelToByte(picker_current_color_.g);
+                    uint8_t b = FloatChannelToByte(picker_current_color_.b);
+                    if (channel_idx == 0) r = *ch;
+                    else if (channel_idx == 1) g = *ch;
+                    else b = *ch;
+                    ApplyRgbFromPickerInput(ColorRgba::FromBytes(r, g, b, 255), nullptr);
+                } else {
+                    SyncColorPickerInputs(nullptr);
+                }
+                if (sender != nullptr && sender->IsFocused()) {
+                    CommitColorPickerModal();
+                }
+            });
+        };
+
+        bind_rgb_channel(picker_r_edit_.get(), 0);
+        bind_rgb_channel(picker_g_edit_.get(), 1);
+        bind_rgb_channel(picker_b_edit_.get(), 2);
+    }
+
+    void LayoutColorPickerInputs() {
+        const RectF local = GetLocalBounds();
+        if (local.IsEmpty()) {
+            return;
+        }
+        const ColorPickerLayout cp = ComputeColorPickerLayout(local);
+        if (picker_hex_edit_) picker_hex_edit_->SetBounds(cp.hex_edit_rc);
+        if (picker_r_edit_) picker_r_edit_->SetBounds(cp.r_edit_rc);
+        if (picker_g_edit_) picker_g_edit_->SetBounds(cp.g_edit_rc);
+        if (picker_b_edit_) picker_b_edit_->SetBounds(cp.b_edit_rc);
+    }
+
+    void SyncColorPickerInputs(const ui::InlineEditBox* skip_box) {
+        ScopedFlagGuard sync_guard(syncing_picker_inputs_);
+        const uint8_t r = FloatChannelToByte(picker_current_color_.r);
+        const uint8_t g = FloatChannelToByte(picker_current_color_.g);
+        const uint8_t b = FloatChannelToByte(picker_current_color_.b);
+
+        if (picker_hex_edit_ && picker_hex_edit_.get() != skip_box) {
+            picker_hex_edit_->SetText(FormatColorHexW(picker_current_color_), false);
+        }
+        if (picker_r_edit_ && picker_r_edit_.get() != skip_box) {
+            picker_r_edit_->SetText(std::to_wstring(r), false);
+        }
+        if (picker_g_edit_ && picker_g_edit_.get() != skip_box) {
+            picker_g_edit_->SetText(std::to_wstring(g), false);
+        }
+        if (picker_b_edit_ && picker_b_edit_.get() != skip_box) {
+            picker_b_edit_->SetText(std::to_wstring(b), false);
+        }
+    }
+
+    void ApplyRgbFromPickerInput(ColorRgba color, const ui::InlineEditBox* skip_box) {
+        picker_current_color_ = ColorRgba{color.r, color.g, color.b, 1.0f};
+        const HsvColor hsv = RgbToHsv(picker_current_color_);
+        if (hsv.s > 1e-4f) {
+            picker_h_ = hsv.h;
+        }
+        picker_s_ = hsv.s;
+        picker_v_ = hsv.v;
+        SyncColorPickerInputs(skip_box);
+        Invalidate();
+    }
+
+    void UpdateColorPickerFromSvPoint(PointF pt_dip) {
+        const ColorPickerLayout cp = ComputeColorPickerLayout(GetLocalBounds());
+        if (cp.sv_rect.Width() <= 1.0f || cp.sv_rect.Height() <= 1.0f) {
+            return;
+        }
+        picker_s_ = std::clamp((pt_dip.x - cp.sv_rect.left) / cp.sv_rect.Width(), 0.0f, 1.0f);
+        picker_v_ = std::clamp(1.0f - (pt_dip.y - cp.sv_rect.top) / cp.sv_rect.Height(), 0.0f, 1.0f);
+        picker_current_color_ = HsvToRgb(picker_h_, picker_s_, picker_v_);
+        SyncColorPickerInputs(nullptr);
+        Invalidate();
+    }
+
+    void UpdateColorPickerFromHuePoint(PointF pt_dip) {
+        const ColorPickerLayout cp = ComputeColorPickerLayout(GetLocalBounds());
+        if (cp.hue_rect.Width() <= 1.0f) {
+            return;
+        }
+        const float t = std::clamp((pt_dip.x - cp.hue_rect.left) / cp.hue_rect.Width(), 0.0f, 1.0f);
+        picker_h_ = t * 359.99f;
+        picker_current_color_ = HsvToRgb(picker_h_, picker_s_, picker_v_);
+        SyncColorPickerInputs(nullptr);
+        Invalidate();
+    }
+
+    [[nodiscard]] static bool IsInteractiveZone(HitTarget::Zone z) noexcept {
+        return z != HitTarget::Zone::None && z != HitTarget::Zone::ModalBackdrop;
+    }
+
+    [[nodiscard]] RectF GetContentViewportRect() const noexcept {
+        const RectF b = GetLocalBounds();
+        return RectF{
+            kSidebarWidthDip,
+            kHeaderHeightDip,
+            (std::max)(kSidebarWidthDip + 1.0f, b.right - 2.0f),
+            (std::max)(kHeaderHeightDip + 1.0f, b.bottom - 2.0f),
+        };
+    }
+
+    [[nodiscard]] float GetMaxScrollDip() const noexcept {
+        const RectF vp = GetContentViewportRect();
+        return (std::max)(0.0f, content_height_dip_ - vp.Height());
+    }
+
+    void ClampScroll() noexcept {
+        scroll_y_dip_ = std::clamp(scroll_y_dip_, 0.0f, GetMaxScrollDip());
+    }
+
+    [[nodiscard]] bool HasScrollbar() const noexcept {
+        return GetMaxScrollDip() > 1.0f;
+    }
+
+    [[nodiscard]] RectF GetScrollbarTrackRect(const RectF& vp) const noexcept {
+        return ui::InlineVerticalScrollbar::MakeRightTrackRect(vp.right, vp.top + 6.0f, vp.bottom - 6.0f);
+    }
+
+    [[nodiscard]] RectF GetScrollbarThumbRect(const RectF& track) const noexcept {
+        if (content_height_dip_ <= 1.0f || track.IsEmpty()) {
+            return {};
+        }
+        const RectF vp = GetContentViewportRect();
+        const float ratio = std::clamp(vp.Height() / content_height_dip_, 0.08f, 1.0f);
+        const float thumb_h = (std::max)(28.0f, track.Height() * ratio);
+        const float max_sc = GetMaxScrollDip();
+        const float t = (max_sc > 0.5f) ? std::clamp(scroll_y_dip_ / max_sc, 0.0f, 1.0f) : 0.0f;
+        const float top = track.top + (track.Height() - thumb_h) * t;
+        return RectF{track.left, top, track.right, top + thumb_h};
+    }
+
+    [[nodiscard]] RectF GetNavItemRect(size_t nav_idx) const noexcept {
+        const float y = kHeaderHeightDip + 8.0f +
+                        static_cast<float>(nav_idx) * (kNavRowHeightDip + kNavRowGapDip);
+        return RectF::FromXYWH(
+            kNavHorzInsetDip,
+            y,
+            kSidebarWidthDip - kNavHorzInsetDip * 2.0f,
+            kNavRowHeightDip);
+    }
+
+    [[nodiscard]] RectF GetModalCardRect(const RectF& local) const noexcept {
+        if (owner_ && owner_->active_modal_ == OverlayModalKind::ColorPicker) {
+            return ComputeColorPickerLayout(local).card_rc;
+        }
+        const float w = (std::min)(416.0f, local.Width() - 32.0f);
+        const float h =
+            (owner_ && owner_->active_modal_ == OverlayModalKind::UninstallConfirm) ? 196.0f : 168.0f;
+        return RectF::FromXYWH(
+            (local.Width() - w) * 0.5f,
+            (local.Height() - h) * 0.5f,
+            w,
+            h);
+    }
+
+    struct SimpleConfirmLayout {
+        RectF cancel_btn_rc{};
+        RectF confirm_btn_rc{};
+    };
+
+    [[nodiscard]] static SimpleConfirmLayout ComputeSimpleConfirmLayout(const RectF& body_rc) noexcept {
+        SimpleConfirmLayout out{};
+        const float btn_h = 32.0f;
+        const float btn_w = 118.0f;
+        const float btn_y = body_rc.bottom - btn_h;
+        out.confirm_btn_rc = RectF::FromXYWH(body_rc.right - btn_w, btn_y, btn_w, btn_h);
+        out.cancel_btn_rc = RectF::FromXYWH(
+            out.confirm_btn_rc.left - 10.0f - 96.0f, btn_y, 96.0f, btn_h);
+        return out;
+    }
+
+    struct UninstallBodyLayout {
+        RectF toggle_row_rc{};
+        RectF toggle_pill_rc{};
+        RectF cancel_btn_rc{};
+        RectF confirm_btn_rc{};
+    };
+
+    [[nodiscard]] static UninstallBodyLayout ComputeUninstallBodyLayout(const RectF& body_rc) noexcept {
+        UninstallBodyLayout out{};
+        const float btn_h = 32.0f;
+        const float btn_w = 118.0f;
+        const float btn_y = body_rc.bottom - btn_h;
+        out.confirm_btn_rc = RectF::FromXYWH(body_rc.right - btn_w, btn_y, btn_w, btn_h);
+        out.cancel_btn_rc = RectF::FromXYWH(
+            out.confirm_btn_rc.left - 10.0f - 88.0f, btn_y, 88.0f, btn_h);
+
+        const float tog_h = 38.0f;
+        const float tog_y = btn_y - 12.0f - tog_h;
+        out.toggle_row_rc = RectF::FromXYWH(body_rc.left, tog_y, body_rc.Width(), tog_h);
+        out.toggle_pill_rc = RectF::FromXYWH(
+            out.toggle_row_rc.right - 48.0f,
+            out.toggle_row_rc.Center().y - 10.0f,
+            40.0f,
+            20.0f);
+        return out;
+    }
+
+    [[nodiscard]] RectI LocalDipToScreenPx(const RectF& local_rc_dip) const noexcept {
+        if (owner_ == nullptr || !owner_->IsValid()) {
+            return {};
+        }
+        const uint32_t dpi = owner_->GetDpi();
+        POINT tl{DipToPhysical(local_rc_dip.left, dpi), DipToPhysical(local_rc_dip.top, dpi)};
+        POINT br{DipToPhysical(local_rc_dip.right, dpi), DipToPhysical(local_rc_dip.bottom, dpi)};
+        ::ClientToScreen(owner_->GetHwnd(), &tl);
+        ::ClientToScreen(owner_->GetHwnd(), &br);
+        return RectI{tl.x, tl.y, br.x, br.y};
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab Builders
+    // ------------------------------------------------------------------------
+
+    void AddSectionHeader(
+        std::wstring title,
+        std::vector<InlineActionBtn> header_actions = {},
+        std::wstring subtitle = {}) {
+        SettingRow hdr{};
+        hdr.kind = RowKind::SectionHeader;
+        hdr.title = std::move(title);
+        hdr.subtitle = std::move(subtitle);
+        hdr.height_dip = hdr.subtitle.empty() ? kSectionHeaderHeightDip : 46.0f;
+        hdr.buttons = std::move(header_actions);
+        rows_.push_back(std::move(hdr));
+    }
+
+    void BuildPersonalizationTab(
+        const core::AppConfig& app_cfg,
+        const core::ThemeConfig& theme_cfg) {
+        // Group 1: Theme & appearance
+        AddSectionHeader(std::wstring(TrZhEn(L"外观与主题", L"Theme & appearance")));
+
+        // 1. Color Mode (Light / Dark)
+        {
+            SettingRow r{};
+            r.kind = RowKind::Segmented;
+            r.title = std::wstring(TrZhEn(L"颜色模式", L"Color mode"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.segments = {
+                std::wstring(TrZhEn(L"浅色", L"Light")),
+                std::wstring(TrZhEn(L"深色", L"Dark")),
+            };
+            bool is_dark_now = true;
+            if (owner_ && owner_->ctx_.themeManager != nullptr) {
+                is_dark_now = owner_->ctx_.themeManager->GetResolvedTheme().is_dark_mode;
+            } else {
+                const auto mode_enum = theme_cfg.mode.GetColorModeEnum();
+                is_dark_now = (mode_enum == core::ThemeColorMode::Light)
+                    ? false
+                    : ((mode_enum == core::ThemeColorMode::Dark)
+                           ? true
+                           : SettingsDialogWindow::QuerySystemAppsDarkMode());
+            }
+            r.active_segment = is_dark_now ? 1 : 0;
+            r.on_segment_selected = [this](size_t idx) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                const bool want_dark = (idx == 1);
+                (void)SettingsDialogWindow::SetSystemAppsAndShellDarkMode(want_dark);
+                auto th = owner_->ctx_.configCenter->GetThemeConfig();
+                th.mode.color_mode = want_dark ? "dark" : "light";
+                (void)owner_->ctx_.configCenter->SaveThemeConfig(th, true);
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        // 2. Window Material (Glass Blur / Win11)
+        {
+            SettingRow r{};
+            r.kind = RowKind::Segmented;
+            r.title = std::wstring(TrZhEn(L"窗口材质", L"Window material"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.segments = {
+                std::wstring(TrZhEn(L"毛玻璃", L"Glass blur")),
+                L"Win11",
+            };
+            r.active_segment =
+                (theme_cfg.materials.GetStyleEnum() == core::ShellMaterialStyle::Win11) ? 1 : 0;
+            r.on_segment_selected = [this](size_t idx) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto th = owner_->ctx_.configCenter->GetThemeConfig();
+                th.materials.style = (idx == 1) ? "win11" : "blur";
+                (void)owner_->ctx_.configCenter->SaveThemeConfig(th, true);
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        // 3. Transparency Effects
+        {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"透明效果", L"Transparency effects"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.toggle_on = core::ThemeManager::QuerySystemTransparencyEnabled();
+            r.on_toggle = [this](bool on) {
+                (void)SettingsDialogWindow::SetSystemTransparencyEnabled(on);
+                if (owner_ && owner_->ctx_.themeManager) {
+                    (void)owner_->ctx_.themeManager->RefreshTheme(true);
+                }
+                RebuildRows();
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        // 4. Accent Color (sleek color preview pill + in-app Fluent Color Picker modal)
+        {
+            const ColorRgba active_accent = (owner_ && owner_->ctx_.themeManager != nullptr)
+                ? owner_->ctx_.themeManager->GetResolvedTheme().accent_base
+                : theme_cfg.mode.custom_accent_color;
+
+            SettingRow r{};
+            r.kind = RowKind::ColorButton;
+            r.title = std::wstring(TrZhEn(L"主题色", L"Accent color"));
+            r.height_dip = kCardRowCompactHeightDip;
+
+            InlineActionBtn color_btn{};
+            color_btn.label = FormatColorHexW(active_accent);
+            color_btn.has_color_preview = true;
+            color_btn.preview_color = active_accent;
+            color_btn.on_click = [this, active_accent](const RectI&) {
+                OpenColorPickerModal(ColorPickerTarget::AccentColor, active_accent);
+            };
+            r.buttons.push_back(std::move(color_btn));
+            rows_.push_back(std::move(r));
+        }
+
+        // 5. Accent on title bars & borders
+        {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(
+                L"标题栏与窗口边框着色",
+                L"Accent on title bars & borders"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.toggle_on = core::ThemeManager::QuerySystemColorPrevalence();
+            r.on_toggle = [this](bool next) {
+                (void)core::ThemeManager::ApplySystemColorPrevalence(next);
+                if (owner_ && owner_->ctx_.themeManager) {
+                    (void)owner_->ctx_.themeManager->RefreshTheme(true);
+                }
+                RebuildRows();
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        // Group 2: Desktop background
+        AddSectionHeader(std::wstring(TrZhEn(L"桌面背景", L"Desktop background")));
+
+        const core::WallpaperMode wp_mode = theme_cfg.wallpaper.GetModeEnum();
+
+        // Background Type (Image / Solid — always preserves OS wallpaper path!)
+        {
+            SettingRow r{};
+            r.kind = RowKind::Segmented;
+            r.title = std::wstring(TrZhEn(L"背景类型", L"Background type"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.segments = {
+                std::wstring(TrZhEn(L"图片", L"Picture")),
+                std::wstring(TrZhEn(L"纯色", L"Solid color")),
+            };
+            r.active_segment = (wp_mode == core::WallpaperMode::Solid) ? 1 : 0;
+            r.on_segment_selected = [this](size_t idx) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto updated = owner_->ctx_.configCenter->GetThemeConfig();
+                if (idx == 1) {
+                    if (updated.wallpaper.wallpaper_landscape.empty()) {
+                        const std::wstring sys_wp = core::ThemeManager::QuerySystemDesktopWallpaperPath();
+                        if (!sys_wp.empty()) {
+                            updated.wallpaper.wallpaper_landscape = sys_wp;
+                        }
+                    }
+                    updated.wallpaper.mode = "solid";
+                    (void)core::ThemeManager::ApplySystemSolidColorWallpaper(
+                        updated.wallpaper.fallback_solid_color);
+                } else {
+                    updated.wallpaper.mode = "image";
+                    (void)core::ThemeManager::ApplySystemWallpaperFitStyle(
+                        updated.wallpaper.GetFitModeEnum());
+                    if (!updated.wallpaper.wallpaper_landscape.empty()) {
+                        SettingsDialogWindow::SetSystemDesktopWallpaper(
+                            updated.wallpaper.wallpaper_landscape);
+                    }
+                }
+                (void)owner_->ctx_.configCenter->SaveThemeConfig(updated, true);
+                if (owner_->ctx_.themeManager) {
+                    (void)owner_->ctx_.themeManager->RefreshTheme(true);
+                }
+                RebuildRows();
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        if (wp_mode == core::WallpaperMode::Image) {
+            {
+                std::wstring effective_landscape = theme_cfg.wallpaper.wallpaper_landscape;
+                if (effective_landscape.empty() && owner_ && owner_->ctx_.themeManager != nullptr) {
+                    effective_landscape = owner_->ctx_.themeManager->GetResolvedTheme().landscape_wallpaper_path;
+                }
+
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.title = std::wstring(TrZhEn(L"横屏壁纸", L"Landscape wallpaper"));
+                r.subtitle = effective_landscape.empty()
+                    ? std::wstring(TrZhEn(L"未指定图片，点击浏览选择桌面壁纸", L"No image selected, click Browse to choose one"))
+                    : effective_landscape;
+                r.height_dip = kCardRowTallHeightDip;
+
+                InlineActionBtn browse_btn{};
+                browse_btn.label = std::wstring(TrZhEn(L"浏览", L"Browse"));
+                browse_btn.icon = core::FluentIconGlyph::FolderOpen;
+                browse_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->BrowseWallpaperPath(false);
+                };
+                r.buttons.push_back(std::move(browse_btn));
+                rows_.push_back(std::move(r));
+            }
+
+            {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.title = std::wstring(TrZhEn(L"竖屏壁纸", L"Portrait wallpaper"));
+                r.subtitle = theme_cfg.wallpaper.wallpaper_portrait.empty()
+                    ? std::wstring(TrZhEn(L"未单独设置（自动居中裁剪横屏壁纸）", L"Auto center-crops landscape wallpaper"))
+                    : theme_cfg.wallpaper.wallpaper_portrait;
+                r.height_dip = kCardRowTallHeightDip;
+
+                InlineActionBtn browse_btn{};
+                browse_btn.label = std::wstring(TrZhEn(L"浏览", L"Browse"));
+                browse_btn.icon = core::FluentIconGlyph::FolderOpen;
+                browse_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->BrowseWallpaperPath(true);
+                };
+                r.buttons.push_back(std::move(browse_btn));
+                rows_.push_back(std::move(r));
+            }
+
+            {
+                const core::WallpaperFitMode cur_fit = theme_cfg.wallpaper.GetFitModeEnum();
+                SettingRow r{};
+                r.kind = RowKind::Dropdown;
+                r.title = std::wstring(TrZhEn(L"填充方式", L"Wallpaper fit"));
+                r.height_dip = kCardRowCompactHeightDip;
+
+                InlineActionBtn combo{};
+                combo.label = std::wstring(FormatWallpaperFitLabel(cur_fit)) + L"  \u25BE";
+                combo.on_click = [this, cur_fit](const RectI& anchor_px) {
+                    ShowWallpaperFitDropdownMenu(cur_fit, anchor_px);
+                };
+                r.buttons.push_back(std::move(combo));
+                rows_.push_back(std::move(r));
+            }
+        } else {
+            const ColorRgba active_solid = theme_cfg.wallpaper.fallback_solid_color;
+            SettingRow r{};
+            r.kind = RowKind::ColorButton;
+            r.title = std::wstring(TrZhEn(L"背景纯色", L"Background color"));
+            r.height_dip = kCardRowCompactHeightDip;
+
+            InlineActionBtn color_btn{};
+            color_btn.label = FormatColorHexW(active_solid);
+            color_btn.has_color_preview = true;
+            color_btn.preview_color = active_solid;
+            color_btn.on_click = [this, active_solid](const RectI&) {
+                OpenColorPickerModal(ColorPickerTarget::SolidWallpaper, active_solid);
+            };
+            r.buttons.push_back(std::move(color_btn));
+            rows_.push_back(std::move(r));
+        }
+
+        // Group 3: Desktop icons
+        AddSectionHeader(std::wstring(TrZhEn(L"桌面图标", L"Desktop icons")));
+
+        auto add_desktop_icon_toggle = [&](std::wstring label, bool current_val, auto mutator) {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::move(label);
+            r.height_dip = kCardRowCompactHeightDip;
+            r.toggle_on = current_val;
+            r.on_toggle = [this, mutator](bool on) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                mutator(cfg.desktop, on);
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            rows_.push_back(std::move(r));
+        };
+
+        add_desktop_icon_toggle(
+            std::wstring(Tr(StringId::DesktopThisPc)),
+            app_cfg.desktop.show_this_pc,
+            [](core::DesktopConfig& d, bool v) { d.show_this_pc = v; });
+
+        add_desktop_icon_toggle(
+            std::wstring(Tr(StringId::DesktopRecycleBin)),
+            app_cfg.desktop.show_recycle_bin,
+            [](core::DesktopConfig& d, bool v) { d.show_recycle_bin = v; });
+
+        add_desktop_icon_toggle(
+            std::wstring(Tr(StringId::DesktopControlPanel)),
+            app_cfg.desktop.show_control_panel,
+            [](core::DesktopConfig& d, bool v) { d.show_control_panel = v; });
+
+        add_desktop_icon_toggle(
+            std::wstring(Tr(StringId::DesktopUserFolder)),
+            app_cfg.desktop.show_user_folder,
+            [](core::DesktopConfig& d, bool v) { d.show_user_folder = v; });
+
+        add_desktop_icon_toggle(
+            std::wstring(Tr(StringId::DesktopNetwork)),
+            app_cfg.desktop.show_network,
+            [](core::DesktopConfig& d, bool v) { d.show_network = v; });
+
+        {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"快捷方式角标", L"Shortcut arrow overlay"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.toggle_on = theme_cfg.wallpaper.show_shortcut_arrow;
+            r.on_toggle = [this](bool on) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto th = owner_->ctx_.configCenter->GetThemeConfig();
+                th.wallpaper.show_shortcut_arrow = on;
+                (void)owner_->ctx_.configCenter->SaveThemeConfig(th, true);
+            };
+            rows_.push_back(std::move(r));
+        }
+    }
+
+    void BuildTaskbarAndPanelsTab(const core::AppConfig& app_cfg) {
+        // Group 1: Taskbar
+        AddSectionHeader(std::wstring(TrZhEn(L"任务栏", L"Taskbar")));
+
+        // 1. Taskbar alignment (Left / Center)
+        {
+            SettingRow r{};
+            r.kind = RowKind::Segmented;
+            r.title = std::wstring(TrZhEn(L"图标对齐", L"Icon alignment"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.segments = {
+                std::wstring(TrZhEn(L"靠左", L"Left")),
+                std::wstring(TrZhEn(L"居中", L"Center")),
+            };
+            r.active_segment = (app_cfg.taskbar.alignment == "left") ? 0 : 1;
+            r.on_segment_selected = [this](size_t idx) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.taskbar.alignment = (idx == 0) ? "left" : "center";
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        // 2. Taskbar visibility (Always / Half-hidden / Auto-hide)
+        {
+            SettingRow r{};
+            r.kind = RowKind::Segmented;
+            r.title = std::wstring(TrZhEn(L"显示模式", L"Visibility mode"));
+            r.subtitle = std::wstring(TrZhEn(
+                L"半隐藏保留 24 DIP 触控热区",
+                L"Half-hide keeps a 24 DIP touch strip"));
+            r.height_dip = kCardRowTallHeightDip;
+            r.segments = {
+                std::wstring(TrZhEn(L"始终显示", L"Always")),
+                std::wstring(TrZhEn(L"自动半隐藏", L"Half-hide")),
+                std::wstring(TrZhEn(L"自动隐藏", L"Auto-hide")),
+            };
+            const auto vis_mode = app_cfg.taskbar.GetVisibilityModeEnum();
+            r.active_segment = (vis_mode == events::TaskbarVisibilityMode::HalfHidden)
+                ? 1
+                : ((vis_mode == events::TaskbarVisibilityMode::AutoHide) ? 2 : 0);
+            r.on_segment_selected = [this](size_t idx) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.taskbar.visibility_mode = (idx == 1)
+                    ? "half_hidden"
+                    : ((idx == 2) ? "auto_hide" : "always_visible");
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        // 3. Secondary monitor taskbar
+        {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"副屏显示任务栏", L"Show taskbar on secondary monitors"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.toggle_on = app_cfg.taskbar.show_on_secondary_monitors;
+            r.on_toggle = [this](bool on) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.taskbar.show_on_secondary_monitors = on;
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        // Group 2: Start & Quick Settings
+        AddSectionHeader(std::wstring(TrZhEn(L"开始菜单与快捷设置", L"Start & Quick Settings")));
+
+        {
+            SettingRow r{};
+            r.kind = RowKind::Segmented;
+            r.title = std::wstring(TrZhEn(L"快捷设置布局风格", L"Quick Settings layout"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.segments = {
+                std::wstring(TrZhEn(L"现代卡片", L"Modern Bento")),
+                std::wstring(TrZhEn(L"Win11 经典", L"Win11 Grid")),
+            };
+            r.active_segment =
+                (app_cfg.flyouts.GetQuickSettingsStyleEnum() == core::QuickSettingsLayoutStyle::Win11) ? 1 : 0;
+            r.on_segment_selected = [this](size_t idx) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.flyouts.quick_settings_style = (idx == 1) ? "win11" : "bento";
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"隐藏用户头像", L"Hide user avatar"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.toggle_on = app_cfg.start_menu.hide_user_avatar;
+            r.on_toggle = [this](bool on) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.start_menu.hide_user_avatar = on;
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"隐藏用户名", L"Hide user name"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.toggle_on = app_cfg.start_menu.hide_user_name;
+            r.on_toggle = [this](bool on) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.start_menu.hide_user_name = on;
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        // Group 3: Notifications
+        {
+            std::vector<InlineActionBtn> notif_hdr_btns;
+            if (!app_cfg.flyouts.notification_muted_apps.empty()) {
+                InlineActionBtn clear_btn{};
+                clear_btn.label = std::wstring(TrZhEn(L"清空静音", L"Clear all"));
+                clear_btn.on_click = [this](const RectI&) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.flyouts.notification_muted_apps.clear();
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                    RebuildRows();
+                };
+                notif_hdr_btns.push_back(std::move(clear_btn));
+            }
+            AddSectionHeader(
+                std::wstring(TrZhEn(L"通知", L"Notifications")),
+                std::move(notif_hdr_btns));
+
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.title = std::wstring(TrZhEn(L"桌面弹窗通知", L"Desktop toast notifications"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"接管系统 Toast 与托盘气泡通知",
+                    L"Handle system toasts & tray balloons"));
+                r.height_dip = kCardRowTallHeightDip;
+                r.toggle_on = app_cfg.flyouts.notifications_enabled;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.flyouts.notifications_enabled = on;
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            {
+                SettingRow r{};
+                r.kind = RowKind::TagChips;
+                r.title = std::wstring(TrZhEn(L"已静音应用", L"Muted apps"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"暂无已静音应用（鼠标悬停通知卡片右上角可一键静音）",
+                    L"No muted apps (hover a toast card and click the mute icon)"));
+                r.height_dip = kCardRowTallHeightDip;
+                for (const auto& muted_utf8 : app_cfg.flyouts.notification_muted_apps) {
+                    if (muted_utf8.empty()) {
+                        continue;
+                    }
+                    InlineActionBtn chip{};
+                    chip.label = os::FileSystemUtils::Utf8ToWide(muted_utf8);
+                    chip.icon = core::FluentIconGlyph::Cancel;
+                    chip.on_click = [this, muted_utf8](const RectI&) {
+                        if (!owner_ || !owner_->ctx_.configCenter) return;
+                        auto cfg = owner_->ctx_.configCenter->GetConfig();
+                        auto& list = cfg.flyouts.notification_muted_apps;
+                        list.erase(
+                            std::remove(list.begin(), list.end(), muted_utf8),
+                            list.end());
+                        (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                        RebuildRows();
+                    };
+                    r.buttons.push_back(std::move(chip));
+                }
+                rows_.push_back(std::move(r));
+            }
+        }
+
+        // Group 4: Context Menu Extensions (Autoruns-style non-destructive manager)
+        {
+            std::vector<InlineActionBtn> ext_hdr_btns;
+            if (app_cfg.file_manager.enable_third_party_context_menu &&
+                !app_cfg.file_manager.blocked_context_menu_clsids.empty()) {
+                InlineActionBtn enable_all_btn{};
+                enable_all_btn.label = std::wstring(TrZhEn(L"全部启用", L"Enable all"));
+                enable_all_btn.on_click = [this](const RectI&) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.file_manager.blocked_context_menu_clsids.clear();
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                    RebuildRows();
+                };
+                ext_hdr_btns.push_back(std::move(enable_all_btn));
+            }
+            {
+                InlineActionBtn rescan_btn{};
+                rescan_btn.label = std::wstring(TrZhEn(L"重新扫描", L"Rescan"));
+                rescan_btn.icon = core::FluentIconGlyph::Refresh;
+                rescan_btn.on_click = [this](const RectI&) {
+                    shell_view::ShellContextExtensionManager::Instance().RefreshCatalog();
+                    RebuildRows();
+                };
+                ext_hdr_btns.push_back(std::move(rescan_btn));
+            }
+            AddSectionHeader(
+                std::wstring(TrZhEn(L"右键菜单扩展", L"Context menu extensions")),
+                std::move(ext_hdr_btns));
+
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.title = std::wstring(TrZhEn(L"启用第三方右键扩展", L"Enable third-party context menu extensions"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"自动识别静态命令、现代应用与 COM 扩展（仅在 LiteShell 内生效，不修改系统注册表）",
+                    L"Auto-detect static verbs, modern apps & COM handlers (non-destructive, LiteShell only)"));
+                r.height_dip = kCardRowTallHeightDip;
+                r.toggle_on = app_cfg.file_manager.enable_third_party_context_menu;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.file_manager.enable_third_party_context_menu = on;
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            if (app_cfg.file_manager.enable_third_party_context_menu) {
+                const auto extensions =
+                    shell_view::ShellContextExtensionManager::Instance().GetCatalogSnapshot(false);
+                if (extensions.empty()) {
+                    SettingRow r{};
+                    r.kind = RowKind::EmptyHint;
+                    r.title = std::wstring(TrZhEn(
+                        L"未检测到第三方右键扩展",
+                        L"No third-party context menu extensions detected"));
+                    r.height_dip = kCardRowHeightDip;
+                    rows_.push_back(std::move(r));
+                } else {
+                    for (const auto& ext : extensions) {
+                        SettingRow r{};
+                        r.kind = RowKind::Toggle;
+                        r.title = ext.display_name;
+                        r.subtitle = ext.source_detail;
+                        r.height_dip = kCardRowTallHeightDip;
+                        r.toggle_on = !shell_view::ShellContextExtensionManager::IsExtensionBlocked(
+                            app_cfg.file_manager.blocked_context_menu_clsids, ext.id);
+                        r.on_toggle = [this, ext_id = ext.id](bool on) {
+                            if (!owner_ || !owner_->ctx_.configCenter) return;
+                            auto cfg = owner_->ctx_.configCenter->GetConfig();
+                            shell_view::ShellContextExtensionManager::SetExtensionBlocked(
+                                cfg.file_manager.blocked_context_menu_clsids, ext_id, !on);
+                            (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                            RebuildRows();
+                        };
+                        rows_.push_back(std::move(r));
+                    }
+                }
+            }
+        }
+    }
+
+    void BuildLauncherTab(const core::AppConfig& app_cfg) {
+        const auto defaults = core::QueryDefaultLauncherScanSources();
+        const auto effective_roots = core::ResolveEffectiveLauncherScanRoots(app_cfg.launcher_plugin);
+        const bool is_default_state = core::AreLauncherScanRootsDefault(app_cfg.launcher_plugin);
+
+        std::vector<InlineActionBtn> hdr_btns;
+        if (!is_default_state) {
+            InlineActionBtn restore_btn{};
+            restore_btn.label = std::wstring(TrZhEn(L"恢复默认", L"Restore defaults"));
+            restore_btn.icon = core::FluentIconGlyph::Refresh;
+            restore_btn.on_click = [this](const RectI&) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.launcher_plugin.scan_roots_customized = false;
+                cfg.launcher_plugin.scan_roots.clear();
+                cfg.launcher_plugin.custom_roots.clear();
+                cfg.launcher_plugin.custom_paths.clear();
+                cfg.launcher_plugin.disabled_default_sources.clear();
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            hdr_btns.push_back(std::move(restore_btn));
+        }
+        {
+            InlineActionBtn add_btn{};
+            add_btn.label = std::wstring(TrZhEn(L"添加目录", L"Add folder"));
+            add_btn.icon = core::FluentIconGlyph::Add;
+            add_btn.accent = true;
+            add_btn.on_click = [this](const RectI&) {
+                if (owner_) owner_->BrowseAndAddCustomScanFolder();
+            };
+            hdr_btns.push_back(std::move(add_btn));
+        }
+
+        AddSectionHeader(
+            std::wstring(TrZhEn(L"搜索索引目录", L"Search index folders")),
+            std::move(hdr_btns),
+            std::wstring(TrZhEn(
+                L"配置 Win+S 启动器扫描的应用目录与递归深度（支持 .lnk 与 .exe）",
+                L"Configure folders and recursion depth indexed by Win+S launcher (.lnk & .exe)")));
+
+        if (effective_roots.empty()) {
+            SettingRow empty_r{};
+            empty_r.kind = RowKind::EmptyHint;
+            empty_r.title = std::wstring(TrZhEn(
+                L"当前没有索引目录，点击右上角“添加目录”或“恢复默认”开始扫描",
+                L"No index folders configured. Click 'Add folder' or 'Restore defaults' above."));
+            empty_r.height_dip = 48.0f;
+            rows_.push_back(std::move(empty_r));
+            return;
+        }
+
+        for (size_t i = 0; i < effective_roots.size(); ++i) {
+            const auto& root = effective_roots[i];
+            SettingRow r{};
+            r.kind = RowKind::CustomScanRoot;
+            r.title = ResolveScanRootDisplayTitle(root.path, defaults);
+            r.subtitle = root.path;
+            r.height_dip = 56.0f;
+
+            InlineActionBtn depth_btn{};
+            depth_btn.label = I18n::IsEnglish()
+                ? std::format(L"Depth {} \u25BE", root.max_depth)
+                : ZhUiStr(std::format(L"深度 {} 层 \u25BE", root.max_depth));
+            const int32_t cur_depth = root.max_depth;
+            depth_btn.on_click = [this, i, cur_depth](const RectI& anchor_px) {
+                ShowDepthDropdownMenu(i, cur_depth, anchor_px);
+            };
+            r.buttons.push_back(std::move(depth_btn));
+
+            InlineActionBtn del_btn{};
+            del_btn.icon = core::FluentIconGlyph::Delete;
+            del_btn.danger = true;
+            del_btn.on_click = [this, i](const RectI&) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                auto roots = core::ResolveEffectiveLauncherScanRoots(cfg.launcher_plugin);
+                if (i < roots.size()) {
+                    roots.erase(roots.begin() + static_cast<ptrdiff_t>(i));
+                    cfg.launcher_plugin.scan_roots_customized = true;
+                    cfg.launcher_plugin.scan_roots = std::move(roots);
+                    cfg.launcher_plugin.custom_roots.clear();
+                    cfg.launcher_plugin.custom_paths.clear();
+                    cfg.launcher_plugin.disabled_default_sources.clear();
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                }
+            };
+            r.buttons.push_back(std::move(del_btn));
+
+            rows_.push_back(std::move(r));
+        }
+    }
+
+    void BuildDisplayTab() {
+        if (owner_->displays_.empty()) {
+            owner_->RefreshDisplaySnapshots();
+        }
+
+        // Group 1: Display device
+        std::vector<InlineActionBtn> hdr_btns;
+        {
+            InlineActionBtn ref_btn{};
+            ref_btn.label = std::wstring(TrZhEn(L"刷新", L"Refresh"));
+            ref_btn.icon = core::FluentIconGlyph::Refresh;
+            ref_btn.on_click = [this](const RectI&) {
+                if (owner_) {
+                    owner_->RefreshDisplaySnapshots();
+                    RebuildRows();
+                }
+            };
+            hdr_btns.push_back(std::move(ref_btn));
+        }
+        AddSectionHeader(std::wstring(TrZhEn(L"显示设备", L"Display device")), std::move(hdr_btns));
+
+        if (owner_->displays_.empty()) {
+            SettingRow empty_r{};
+            empty_r.kind = RowKind::EmptyHint;
+            empty_r.title = std::wstring(TrZhEn(L"未检测到活动显示器", L"No active display detected"));
+            empty_r.height_dip = 48.0f;
+            rows_.push_back(std::move(empty_r));
+            return;
+        }
+
+        if (owner_->selected_display_index_ >= owner_->displays_.size()) {
+            owner_->selected_display_index_ = 0;
+        }
+        const auto& disp = owner_->displays_[owner_->selected_display_index_];
+
+        // 1. Target Monitor
+        {
+            SettingRow r{};
+            r.kind = RowKind::Dropdown;
+            r.title = std::wstring(TrZhEn(L"目标显示器", L"Target display"));
+            r.subtitle = disp.is_primary
+                ? std::wstring(TrZhEn(L"当前主显示器", L"Primary display"))
+                : disp.device_name;
+            r.height_dip = kCardRowTallHeightDip;
+
+            InlineActionBtn combo{};
+            combo.label = disp.friendly_name + (owner_->displays_.size() > 1 ? L"  \u25BE" : L"");
+            combo.enabled = (owner_->displays_.size() > 1);
+            combo.on_click = [this](const RectI& anchor_px) {
+                ShowMonitorDropdownMenu(anchor_px);
+            };
+            r.buttons.push_back(std::move(combo));
+            rows_.push_back(std::move(r));
+        }
+
+        // 2. Make this my main display (multi-monitor, non-primary)
+        if (owner_->displays_.size() > 1 && !disp.is_primary) {
+            const std::wstring dev_name = disp.device_name;
+            SettingRow r{};
+            r.kind = RowKind::ActionPair;
+            r.title = std::wstring(TrZhEn(L"设为主显示器", L"Make this my main display"));
+            r.height_dip = kCardRowCompactHeightDip;
+
+            InlineActionBtn primary_btn{};
+            primary_btn.label = std::wstring(TrZhEn(L"设为主屏", L"Make primary"));
+            primary_btn.icon = core::FluentIconGlyph::DesktopMonitor;
+            primary_btn.on_click = [this, dev_name](const RectI&) {
+                if (!owner_) return;
+                if (!os::SetPrimaryDisplay(dev_name)) {
+                    owner_->ShowToastWarning(std::wstring(TrZhEn(
+                        L"切换主显示器失败",
+                        L"Failed to set primary display")));
+                }
+                owner_->RefreshDisplaySnapshots();
+                RebuildRows();
+            };
+            r.buttons.push_back(std::move(primary_btn));
+            rows_.push_back(std::move(r));
+        }
+
+        // Group 2: Resolution & scale
+        AddSectionHeader(std::wstring(TrZhEn(L"分辨率与缩放", L"Resolution & scale")));
+
+        // 3. Resolution (with 15s revert confirmation)
+        {
+            SettingRow r{};
+            r.kind = RowKind::Dropdown;
+            r.title = std::wstring(TrZhEn(L"显示分辨率", L"Display resolution"));
+            r.height_dip = kCardRowCompactHeightDip;
+
+            InlineActionBtn combo{};
+            combo.label = std::format(L"{} \u00D7 {}  \u25BE", disp.current_width, disp.current_height);
+            combo.enabled = !disp.supported_resolutions.empty();
+            combo.on_click = [this](const RectI& anchor_px) {
+                ShowResolutionDropdownMenu(anchor_px);
+            };
+            r.buttons.push_back(std::move(combo));
+            rows_.push_back(std::move(r));
+        }
+
+        // 4. DPI Scale (when supported)
+        if (disp.adv.dpi_supported && !disp.adv.dpi_values.empty()) {
+            SettingRow r{};
+            r.kind = RowKind::Dropdown;
+            r.title = std::wstring(TrZhEn(L"缩放比例", L"Scale"));
+            r.height_dip = kCardRowCompactHeightDip;
+
+            InlineActionBtn combo{};
+            const bool is_rec = (disp.adv.current_dpi_percent == disp.adv.recommended_dpi_percent);
+            combo.label = std::format(
+                L"{}%{}  \u25BE",
+                disp.adv.current_dpi_percent,
+                is_rec ? TrZhEn(L" (推荐)", L" (Recommended)") : std::wstring_view{});
+            combo.on_click = [this](const RectI& anchor_px) {
+                ShowDpiScaleDropdownMenu(anchor_px);
+            };
+            r.buttons.push_back(std::move(combo));
+            rows_.push_back(std::move(r));
+        }
+
+        // 5. Display Orientation (with 15s revert confirmation)
+        {
+            SettingRow r{};
+            r.kind = RowKind::Dropdown;
+            r.title = std::wstring(TrZhEn(L"显示方向", L"Display orientation"));
+            r.height_dip = kCardRowCompactHeightDip;
+
+            InlineActionBtn combo{};
+            combo.label = std::wstring(FormatOrientationLabel(disp.adv.orientation)) + L"  \u25BE";
+            combo.on_click = [this](const RectI& anchor_px) {
+                ShowOrientationDropdownMenu(anchor_px);
+            };
+            r.buttons.push_back(std::move(combo));
+            rows_.push_back(std::move(r));
+        }
+
+        // Group 3: Refresh rate & color
+        AddSectionHeader(std::wstring(TrZhEn(L"刷新率与色彩", L"Refresh rate & color")));
+
+        // 6. Refresh Rate
+        {
+            SettingRow r{};
+            r.kind = RowKind::Dropdown;
+            r.title = std::wstring(TrZhEn(L"刷新率", L"Refresh rate"));
+            r.height_dip = kCardRowCompactHeightDip;
+
+            InlineActionBtn combo{};
+            if (disp.adv.drr_enabled) {
+                combo.label = std::format(
+                    L"{} ({}\u2013{} Hz)  \u25BE",
+                    TrZhEn(L"动态", L"Dynamic"),
+                    disp.adv.drr_virtual_hz,
+                    disp.adv.drr_physical_hz);
+            } else {
+                combo.label = std::format(L"{} Hz  \u25BE", disp.current_hz);
+            }
+            combo.enabled = !disp.supported_hz.empty();
+            combo.on_click = [this](const RectI& anchor_px) {
+                ShowRefreshRateDropdownMenu(anchor_px);
+            };
+            r.buttons.push_back(std::move(combo));
+            rows_.push_back(std::move(r));
+        }
+
+        // 7. Dynamic Refresh Rate (always shown; reflects current refresh rate and grays out when unsupported)
+        {
+            const std::wstring dev_name = disp.device_name;
+            const uint32_t cur_phys_hz =
+                (disp.adv.drr_physical_hz > 0u) ? disp.adv.drr_physical_hz : disp.current_hz;
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"动态刷新率", L"Dynamic refresh rate"));
+            r.enabled = disp.adv.drr_supported;
+            r.toggle_on = disp.adv.drr_supported && disp.adv.drr_enabled;
+            if (disp.adv.drr_supported && disp.adv.drr_virtual_hz > 0u && cur_phys_hz > 0u) {
+                r.subtitle = std::format(
+                    L"{} Hz \u2013 {} Hz",
+                    disp.adv.drr_virtual_hz,
+                    cur_phys_hz);
+            } else if (cur_phys_hz < 119u) {
+                r.subtitle = std::wstring(TrZhEn(
+                    L"不受支持（当前刷新率过低，需要至少 120 Hz）",
+                    L"Not supported (current refresh rate is too low; requires at least 120 Hz)"));
+            } else {
+                r.subtitle = std::wstring(TrZhEn(
+                    L"不受支持（显示器硬件或驱动未启用可变刷新率）",
+                    L"Not supported (VRR/DRR is not enabled on this display or driver)"));
+            }
+            r.height_dip = kCardRowTallHeightDip;
+            if (r.enabled) {
+                r.on_toggle = [this, dev_name](bool next) {
+                    if (!owner_) return;
+                    if (!os::SetDisplayDrrEnabled(dev_name, next)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"动态刷新率切换失败",
+                            L"Failed to update dynamic refresh rate")));
+                    }
+                    owner_->RefreshDisplaySnapshots();
+                    RebuildRows();
+                };
+            }
+            rows_.push_back(std::move(r));
+        }
+
+        // 8. HDR (always shown; grays out when unsupported)
+        {
+            const std::wstring dev_name = disp.device_name;
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"使用 HDR", L"Use HDR"));
+            r.enabled = disp.adv.hdr_supported;
+            r.toggle_on = disp.adv.hdr_supported && disp.adv.hdr_enabled;
+            if (!disp.adv.hdr_supported) {
+                r.subtitle = std::wstring(TrZhEn(
+                    L"不受支持（当前显示器不支持 HDR）",
+                    L"Not supported (HDR is not supported on this display)"));
+            }
+            r.height_dip = r.subtitle.empty() ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
+            if (r.enabled) {
+                r.on_toggle = [this, dev_name](bool next) {
+                    if (!owner_) return;
+                    if (!os::SetDisplayHdrEnabled(dev_name, next)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"HDR 状态切换失败",
+                            L"Failed to toggle HDR state")));
+                    }
+                    owner_->RefreshDisplaySnapshots();
+                    RebuildRows();
+                };
+            }
+            rows_.push_back(std::move(r));
+        }
+    }
+
+    void BuildSystemTab(const core::AppConfig& app_cfg) {
+        if (!owner_->system_power_snapshots_loaded_) {
+            owner_->RefreshSystemAndPowerSnapshots();
+        }
+
+        const auto& pwr = owner_->power_snapshot_;
+
+        // Group 1: Power & sleep
+        std::vector<InlineActionBtn> hdr_btns;
+        {
+            InlineActionBtn ref_btn{};
+            ref_btn.label = std::wstring(TrZhEn(L"刷新", L"Refresh"));
+            ref_btn.icon = core::FluentIconGlyph::Refresh;
+            ref_btn.on_click = [this](const RectI&) {
+                if (owner_) {
+                    owner_->RefreshSystemAndPowerSnapshots();
+                    RebuildRows();
+                }
+            };
+            hdr_btns.push_back(std::move(ref_btn));
+        }
+        AddSectionHeader(std::wstring(TrZhEn(L"电源与睡眠", L"Power & sleep")), std::move(hdr_btns));
+
+        if (pwr.overlay_supported) {
+            SettingRow r{};
+            r.kind = RowKind::Segmented;
+            r.title = std::wstring(TrZhEn(L"电源模式", L"Power mode"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.segments = {
+                std::wstring(TrZhEn(L"最佳能效", L"Best efficiency")),
+                std::wstring(TrZhEn(L"平衡", L"Balanced")),
+                std::wstring(TrZhEn(L"最佳性能", L"Best performance")),
+            };
+            const size_t mode_idx = static_cast<size_t>(pwr.mode);
+            r.active_segment = (mode_idx <= 2u) ? mode_idx : 1u;
+            r.on_segment_selected = [this](size_t idx) {
+                if (!owner_) return;
+                const os::PowerPerformanceMode target_mode = (idx == 0)
+                    ? os::PowerPerformanceMode::BestPowerEfficiency
+                    : ((idx == 2)
+                           ? os::PowerPerformanceMode::BestPerformance
+                           : os::PowerPerformanceMode::Balanced);
+                if (!os::SetPowerPerformanceMode(target_mode)) {
+                    owner_->ShowToastWarning(std::wstring(TrZhEn(
+                        L"电源模式切换失败",
+                        L"Failed to change power mode")));
+                }
+                owner_->RefreshSystemAndPowerSnapshots();
+                RebuildRows();
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        // Power Timeouts:
+        // With battery: 2x2 matrix ("在以下时间后关闭屏幕"/"在以下时间后进入睡眠") x ("使用电池"/"接通电源")
+        // Without battery: two standard Dropdown rows matching other settings cards
+        {
+            const std::wstring battery_lbl(TrZhEn(L"使用电池", L"On battery"));
+            const std::wstring plugged_lbl(TrZhEn(L"接通电源", L"Plugged in"));
+            const std::wstring screen_lbl(TrZhEn(L"在以下时间后关闭屏幕", L"Turn off screen after"));
+            const std::wstring sleep_lbl(TrZhEn(L"在以下时间后进入睡眠", L"Put device to sleep after"));
+
+            auto make_timeout_click = [this](uint32_t current_sec, bool is_sleep, bool on_battery) {
+                return [this, current_sec, is_sleep, on_battery](const RectI& anchor_px) {
+                    ShowPowerTimeoutDropdownMenu(
+                        current_sec,
+                        anchor_px,
+                        [this, is_sleep, on_battery](uint32_t sec) {
+                            if (!owner_) return;
+                            const bool ok = is_sleep
+                                ? os::SetSleepTimeoutSeconds(on_battery, sec)
+                                : os::SetScreenTimeoutSeconds(on_battery, sec);
+                            if (!ok) {
+                                owner_->ShowToastWarning(std::wstring(TrZhEn(
+                                    L"电源超时设置更新失败",
+                                    L"Failed to update power timeout setting")));
+                            }
+                            owner_->RefreshSystemAndPowerSnapshots();
+                            RebuildRows();
+                        });
+                };
+            };
+
+            if (pwr.has_battery) {
+                SettingRow grid_row{};
+                grid_row.kind = RowKind::PowerTimeoutGrid;
+
+                auto make_timeout_cell = [&](std::wstring group_label,
+                                             std::wstring label,
+                                             core::FluentIconGlyph icon,
+                                             uint32_t current_sec,
+                                             bool is_sleep,
+                                             bool on_battery) -> TimeoutGridCell {
+                    TimeoutGridCell cell{};
+                    cell.group_label = std::move(group_label);
+                    cell.label = std::move(label);
+                    cell.value_label = FormatTimeoutSecondsLabel(current_sec) + L"  \u25BE";
+                    cell.group_icon = icon;
+                    cell.on_click = make_timeout_click(current_sec, is_sleep, on_battery);
+                    return cell;
+                };
+
+                grid_row.grid_cells.push_back(make_timeout_cell(
+                    battery_lbl, screen_lbl, core::FluentIconGlyph::MobBattery10,
+                    pwr.dc_screen_timeout_sec, false, true));
+                grid_row.grid_cells.push_back(make_timeout_cell(
+                    plugged_lbl, screen_lbl, core::FluentIconGlyph::LightningBolt,
+                    pwr.ac_screen_timeout_sec, false, false));
+                grid_row.grid_cells.push_back(make_timeout_cell(
+                    battery_lbl, sleep_lbl, core::FluentIconGlyph::MobBattery10,
+                    pwr.dc_sleep_timeout_sec, true, true));
+                grid_row.grid_cells.push_back(make_timeout_cell(
+                    plugged_lbl, sleep_lbl, core::FluentIconGlyph::LightningBolt,
+                    pwr.ac_sleep_timeout_sec, true, false));
+
+                rows_.push_back(std::move(grid_row));
+            } else {
+                auto add_ac_timeout_row = [&](const std::wstring& title,
+                                              uint32_t current_sec,
+                                              bool is_sleep) {
+                    SettingRow r{};
+                    r.kind = RowKind::Dropdown;
+                    r.title = title;
+                    r.height_dip = kCardRowCompactHeightDip;
+
+                    InlineActionBtn combo{};
+                    combo.label = FormatTimeoutSecondsLabel(current_sec) + L"  \u25BE";
+                    combo.min_width_dip = 116.0f;
+                    combo.on_click = make_timeout_click(current_sec, is_sleep, false);
+                    r.buttons.push_back(std::move(combo));
+                    rows_.push_back(std::move(r));
+                };
+
+                add_ac_timeout_row(screen_lbl, pwr.ac_screen_timeout_sec, false);
+                add_ac_timeout_row(sleep_lbl, pwr.ac_sleep_timeout_sec, true);
+            }
+        }
+
+        // Group 2: Language & maintenance
+        AddSectionHeader(std::wstring(TrZhEn(L"语言与维护", L"Language & maintenance")));
+
+        // 1. Display Language (zh-CN / zh-TW / en-US)
+        {
+            SettingRow r{};
+            r.kind = RowKind::Segmented;
+            r.title = std::wstring(TrZhEn(L"显示语言", L"Display language"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.segments = {L"简体中文", L"繁體中文", L"English"};
+            const Language cur_lang = ParseLanguageCode(app_cfg.general.language);
+            r.active_segment = (cur_lang == Language::ZhTW) ? 1 : ((cur_lang == Language::EnUS) ? 2 : 0);
+            r.on_segment_selected = [this](size_t idx) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.general.language = (idx == 1) ? "zh-TW" : ((idx == 2) ? "en-US" : "zh-CN");
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        const std::wstring cfg_dir_str =
+            (owner_->ctx_.configCenter != nullptr)
+                ? owner_->ctx_.configCenter->GetConfigDir().wstring()
+                : std::wstring{};
+
+        // 2. Config Folder
+        {
+            SettingRow r{};
+            r.kind = RowKind::ActionPair;
+            r.title = std::wstring(TrZhEn(L"配置目录", L"Configuration folder"));
+            r.subtitle = cfg_dir_str;
+            r.height_dip = kCardRowTallHeightDip;
+
+            InlineActionBtn open_dir_btn{};
+            open_dir_btn.label = std::wstring(TrZhEn(L"打开目录", L"Open folder"));
+            open_dir_btn.icon = core::FluentIconGlyph::FolderOpen;
+            open_dir_btn.on_click = [this](const RectI&) {
+                if (owner_) owner_->OpenConfigFolderInFileManager();
+            };
+            r.buttons.push_back(std::move(open_dir_btn));
+            rows_.push_back(std::move(r));
+        }
+
+        // 3. Restore Default Settings
+        {
+            SettingRow r{};
+            r.kind = RowKind::ActionPair;
+            r.title = std::wstring(TrZhEn(L"恢复默认配置", L"Restore default settings"));
+            r.subtitle = std::wstring(TrZhEn(
+                L"保留壁纸与固定项",
+                L"Keeps wallpaper and pinned items"));
+            r.height_dip = kCardRowTallHeightDip;
+
+            InlineActionBtn reset_btn{};
+            reset_btn.label = std::wstring(TrZhEn(L"恢复默认", L"Reset"));
+            reset_btn.icon = core::FluentIconGlyph::Refresh;
+            reset_btn.on_click = [this](const RectI&) {
+                if (owner_) {
+                    SetColorPickerInputsVisible(false);
+                    owner_->active_modal_ = OverlayModalKind::RestoreDefaultsConfirm;
+                    Invalidate();
+                }
+            };
+            r.buttons.push_back(std::move(reset_btn));
+            rows_.push_back(std::move(r));
+        }
+
+        // 4. Restart LiteShell
+        {
+            SettingRow r{};
+            r.kind = RowKind::ActionPair;
+            r.title = std::wstring(TrZhEn(L"重启 LiteShell", L"Restart LiteShell"));
+            r.height_dip = kCardRowCompactHeightDip;
+
+            InlineActionBtn restart_btn{};
+            restart_btn.label = std::wstring(TrZhEn(L"重启 Shell", L"Restart"));
+            restart_btn.icon = core::FluentIconGlyph::Restart;
+            restart_btn.on_click = [this](const RectI&) {
+                if (owner_) owner_->RequestHostRestart();
+            };
+            r.buttons.push_back(std::move(restart_btn));
+            rows_.push_back(std::move(r));
+        }
+
+        // 5. Uninstall LiteShell
+        {
+            SettingRow r{};
+            r.kind = RowKind::ActionPair;
+            r.title = std::wstring(TrZhEn(L"卸载 LiteShell", L"Uninstall LiteShell"));
+            r.subtitle = std::wstring(TrZhEn(
+                L"恢复系统原生桌面 (explorer.exe)",
+                L"Restores Windows Explorer"));
+            r.height_dip = kCardRowTallHeightDip;
+
+            InlineActionBtn uninst_btn{};
+            uninst_btn.label = std::wstring(TrZhEn(L"卸载 Shell", L"Uninstall"));
+            uninst_btn.icon = core::FluentIconGlyph::Delete;
+            uninst_btn.danger = true;
+            uninst_btn.on_click = [this](const RectI&) {
+                if (owner_) {
+                    SetColorPickerInputsVisible(false);
+                    owner_->keep_user_config_ = false;
+                    owner_->active_modal_ = OverlayModalKind::UninstallConfirm;
+                    Invalidate();
+                }
+            };
+            r.buttons.push_back(std::move(uninst_btn));
+            rows_.push_back(std::move(r));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Dropdown Popup Helpers (reusing shared PopupMenuWindow)
+    // ------------------------------------------------------------------------
+
+    void EnsureSharedPopupReady() {
+        if (!owner_) return;
+        ui::PopupMenuWindow::Shared().Initialize(ui::PopupMenuServices{
+            owner_->ctx_.renderEngine,
+            owner_->ctx_.brushFontCache,
+            owner_->ctx_.texturePool,
+            owner_->ctx_.themeManager,
+            owner_->ctx_.eventBus,
+        });
+    }
+
+    void ShowDepthDropdownMenu(size_t root_idx, int32_t current_depth, const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(6);
+        auto alive = owner_->alive_token_;
+        for (int32_t d = 1; d <= 6; ++d) {
+            ui::PopupMenuItem item{};
+            item.label = I18n::IsEnglish()
+                ? std::format(L"Depth {} {}", d, d == 1 ? L"(Root only)" : L"levels")
+                : ZhUiStr(std::format(L"扫描深度 {} 层{}", d, d == 1 ? L" (仅当前层)" : L""));
+            item.is_checked = (d == current_depth);
+            item.is_radio_check = true;
+            item.on_invoke = [this, alive, root_idx, d]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) ||
+                    !owner_ || !owner_->ctx_.configCenter) {
+                    return;
+                }
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                auto roots = core::ResolveEffectiveLauncherScanRoots(cfg.launcher_plugin);
+                if (root_idx < roots.size()) {
+                    roots[root_idx].max_depth = d;
+                    cfg.launcher_plugin.scan_roots_customized = true;
+                    cfg.launcher_plugin.scan_roots = std::move(roots);
+                    cfg.launcher_plugin.custom_roots.clear();
+                    cfg.launcher_plugin.custom_paths.clear();
+                    cfg.launcher_plugin.disabled_default_sources.clear();
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                }
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.left, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.min_width_dip = 160.0f;
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowMonitorDropdownMenu(const RectI& anchor_px) {
+        if (!owner_ || owner_->displays_.size() <= 1) return;
+        EnsureSharedPopupReady();
+
+        std::vector<ui::PopupMenuItem> items;
+        auto alive = owner_->alive_token_;
+        for (size_t i = 0; i < owner_->displays_.size(); ++i) {
+            ui::PopupMenuItem item{};
+            item.label = owner_->displays_[i].friendly_name;
+            item.is_checked = (i == owner_->selected_display_index_);
+            item.is_radio_check = true;
+            item.on_invoke = [this, alive, i]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                owner_->selected_display_index_ = i;
+                RebuildRows();
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = 190.0f;
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowRefreshRateDropdownMenu(const RectI& anchor_px) {
+        if (!owner_ || owner_->selected_display_index_ >= owner_->displays_.size()) return;
+        EnsureSharedPopupReady();
+
+        const auto& disp = owner_->displays_[owner_->selected_display_index_];
+        std::vector<ui::PopupMenuItem> items;
+        auto alive = owner_->alive_token_;
+        for (uint32_t hz : disp.supported_hz) {
+            ui::PopupMenuItem item{};
+            item.label = std::format(L"{} Hz", hz);
+            item.is_checked = (!disp.adv.drr_enabled && hz == disp.current_hz);
+            item.is_radio_check = true;
+            item.on_invoke = [this, alive, hz]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                (void)owner_->ApplySelectedDisplayRefreshRate(hz);
+                RebuildRows();
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = 136.0f;
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowWallpaperFitDropdownMenu(core::WallpaperFitMode current_fit, const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        static constexpr std::array<core::WallpaperFitMode, 5> kFits = {
+            core::WallpaperFitMode::Fill,
+            core::WallpaperFitMode::Fit,
+            core::WallpaperFitMode::Stretch,
+            core::WallpaperFitMode::Tile,
+            core::WallpaperFitMode::Center,
+        };
+
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(kFits.size());
+        auto alive = owner_->alive_token_;
+        for (core::WallpaperFitMode fit : kFits) {
+            ui::PopupMenuItem item{};
+            item.label = std::wstring(FormatWallpaperFitLabel(fit));
+            item.is_checked = (fit == current_fit);
+            item.is_radio_check = true;
+            item.on_invoke = [this, alive, fit]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) ||
+                    !owner_ || !owner_->ctx_.configCenter) {
+                    return;
+                }
+                auto updated = owner_->ctx_.configCenter->GetThemeConfig();
+                updated.wallpaper.fit_mode = WallpaperFitModeToConfigString(fit);
+                (void)core::ThemeManager::ApplySystemWallpaperFitStyle(fit);
+                (void)owner_->ctx_.configCenter->SaveThemeConfig(updated, true);
+                if (owner_->ctx_.themeManager) {
+                    (void)owner_->ctx_.themeManager->RefreshTheme(true);
+                }
+                RebuildRows();
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = 148.0f;
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowDpiScaleDropdownMenu(const RectI& anchor_px) {
+        if (!owner_ || owner_->selected_display_index_ >= owner_->displays_.size()) return;
+        EnsureSharedPopupReady();
+
+        const auto& disp = owner_->displays_[owner_->selected_display_index_];
+        const std::wstring dev_name = disp.device_name;
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(disp.adv.dpi_values.size());
+        auto alive = owner_->alive_token_;
+        for (uint32_t dpi : disp.adv.dpi_values) {
+            ui::PopupMenuItem item{};
+            const bool is_rec = (dpi == disp.adv.recommended_dpi_percent);
+            item.label = std::format(
+                L"{}%{}",
+                dpi,
+                is_rec ? TrZhEn(L" (推荐)", L" (Recommended)") : std::wstring_view{});
+            item.is_checked = (dpi == disp.adv.current_dpi_percent);
+            item.is_radio_check = true;
+            item.on_invoke = [this, alive, dev_name, dpi]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                if (!os::SetDisplayDpiScale(dev_name, dpi)) {
+                    owner_->ShowToastWarning(std::wstring(TrZhEn(
+                        L"显示缩放比例切换失败",
+                        L"Failed to apply the selected display scale")));
+                }
+                owner_->RefreshDisplaySnapshots();
+                RebuildRows();
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = 168.0f;
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowOrientationDropdownMenu(const RectI& anchor_px) {
+        if (!owner_ || owner_->selected_display_index_ >= owner_->displays_.size()) return;
+        EnsureSharedPopupReady();
+
+        const auto& disp = owner_->displays_[owner_->selected_display_index_];
+        static constexpr std::array<uint32_t, 4> kOrientations = {
+            DMDO_DEFAULT,
+            DMDO_90,
+            DMDO_180,
+            DMDO_270,
+        };
+
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(kOrientations.size());
+        auto alive = owner_->alive_token_;
+        for (uint32_t orient : kOrientations) {
+            ui::PopupMenuItem item{};
+            item.label = std::wstring(FormatOrientationLabel(orient));
+            item.is_checked = (orient == disp.adv.orientation);
+            item.is_radio_check = true;
+            item.on_invoke = [this, alive, orient]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                (void)owner_->ApplySelectedDisplayOrientation(orient);
+                RebuildRows();
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = 176.0f;
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowPowerTimeoutDropdownMenu(
+        uint32_t current_sec,
+        const RectI& anchor_px,
+        std::function<void(uint32_t)> on_pick) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        static constexpr std::array<uint32_t, 9> kPresets = {
+            60u, 180u, 300u, 600u, 900u, 1800u, 3600u, 7200u, 0u,
+        };
+
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(kPresets.size());
+        auto alive = owner_->alive_token_;
+        for (uint32_t sec : kPresets) {
+            ui::PopupMenuItem item{};
+            item.label = FormatTimeoutSecondsLabel(sec);
+            item.is_checked = (sec == current_sec);
+            item.is_radio_check = true;
+            item.on_invoke = [alive, on_pick, sec]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire)) return;
+                if (on_pick) {
+                    on_pick(sec);
+                }
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = 148.0f;
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowResolutionDropdownMenu(const RectI& anchor_px) {
+        if (!owner_ || owner_->selected_display_index_ >= owner_->displays_.size()) return;
+        EnsureSharedPopupReady();
+
+        const auto& disp = owner_->displays_[owner_->selected_display_index_];
+        std::vector<ui::PopupMenuItem> items;
+        auto alive = owner_->alive_token_;
+        for (const auto& res : disp.supported_resolutions) {
+            ui::PopupMenuItem item{};
+            item.label = std::format(L"{} \u00D7 {}", res.width, res.height);
+            item.is_checked =
+                (res.width == disp.current_width && res.height == disp.current_height);
+            item.is_radio_check = true;
+            item.on_invoke = [this, alive, w = res.width, h = res.height]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                (void)owner_->ApplySelectedDisplayResolution(w, h);
+                RebuildRows();
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = 168.0f;
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    // ------------------------------------------------------------------------
+    // Row Coordinate Calculation & Hit Testing
+    // ------------------------------------------------------------------------
+
+    [[nodiscard]] float EstimateTextWidthDip(std::wstring_view text, float per_ascii_dip = 7.2f) const noexcept {
+        if (owner_ && owner_->ctx_.brushFontCache) {
+            if (auto layout = owner_->ctx_.brushFontCache->CreateTextLayout(
+                    text, core::TextFormatRole::Caption, 600.0f, 32.0f, false)) {
+                DWRITE_TEXT_METRICS tm{};
+                if (SUCCEEDED(layout->GetMetrics(&tm))) {
+                    return std::ceil(tm.widthIncludingTrailingWhitespace);
+                }
+            }
+        }
+        float w = 0.0f;
+        for (wchar_t ch : text) {
+            w += (ch >= 0x80) ? (per_ascii_dip * 1.85f) : per_ascii_dip;
+        }
+        return w;
+    }
+
+    struct PowerGridMetrics {
+        float label_col_w = 160.0f;
+        float col_gap = 12.0f;
+        float val_col_w = 120.0f;
+        float btn_w = 116.0f;
+    };
+
+    [[nodiscard]] static PowerGridMetrics ComputePowerGridMetrics(float inner_w) noexcept {
+        PowerGridMetrics m{};
+        m.col_gap = (inner_w < 360.0f) ? 8.0f : 12.0f;
+        m.label_col_w = std::clamp(inner_w * 0.40f, 128.0f, 200.0f);
+        m.val_col_w = (std::max)(80.0f, (inner_w - m.label_col_w - m.col_gap) * 0.5f);
+        m.btn_w = std::clamp(m.val_col_w - 8.0f, 76.0f, 136.0f);
+        return m;
+    }
+
+    [[nodiscard]] float ComputeInlineButtonWidthDip(const InlineActionBtn& btn) const noexcept {
+        float w = 0.0f;
+        if (btn.has_color_preview) {
+            const float text_w = EstimateTextWidthDip(btn.label, 7.6f);
+            w = (std::max)(104.0f, 10.0f + 14.0f + 8.0f + text_w + 12.0f);
+        } else if (btn.label.empty()) {
+            w = 32.0f;
+        } else {
+            const float icon_extra = (btn.icon != core::FluentIconGlyph::None) ? 20.0f : 0.0f;
+            w = (std::max)(66.0f, EstimateTextWidthDip(btn.label) + 26.0f + icon_extra);
+        }
+        return (std::max)(w, btn.min_width_dip);
+    }
+
+    void LayoutRowCoordinates() {
+        const RectF vp = GetContentViewportRect();
+        const float card_left = kContentPadHorzDip;
+        const float card_right = (std::max)(card_left + 120.0f, vp.Width() - kContentPadHorzDip);
+        const float max_action_pair_btn_w = (std::max)(66.0f, (card_right - card_left) - 140.0f);
+        float unified_action_pair_btn_w = 0.0f;
+        for (const auto& row : rows_) {
+            if (row.kind == RowKind::ActionPair && row.buttons.size() == 1 && !row.buttons[0].label.empty()) {
+                unified_action_pair_btn_w =
+                    (std::max)(unified_action_pair_btn_w, ComputeInlineButtonWidthDip(row.buttons[0]));
+            }
+        }
+        unified_action_pair_btn_w = (std::min)(unified_action_pair_btn_w, max_action_pair_btn_w);
+
+        float y = kContentPadTopDip;
+
+        for (size_t i = 0; i < rows_.size(); ++i) {
+            auto& row = rows_[i];
+            if (row.kind == RowKind::SectionHeader && i > 0) {
+                y += 10.0f;
+            }
+            row.top_dip = y;
+
+            if (row.kind == RowKind::Segmented && !row.segments.empty()) {
+                row.segment_rects_dip.clear();
+                row.segment_rects_dip.reserve(row.segments.size());
+                std::vector<float> seg_widths;
+                seg_widths.reserve(row.segments.size());
+                float total_w = 6.0f;
+                for (const auto& s : row.segments) {
+                    const float sw = (std::max)(54.0f, EstimateTextWidthDip(s) + 22.0f);
+                    seg_widths.push_back(sw);
+                    total_w += sw + 2.0f;
+                }
+                total_w += 2.0f;
+                const float seg_h = 28.0f;
+                const float seg_top = row.top_dip + (row.height_dip - seg_h) * 0.5f;
+                float sx = card_right - 12.0f - total_w + 4.0f;
+                for (float sw : seg_widths) {
+                    row.segment_rects_dip.push_back(RectF::FromXYWH(sx, seg_top, sw, seg_h));
+                    sx += sw + 2.0f;
+                }
+            } else if (row.kind == RowKind::Toggle) {
+                row.toggle_rect_dip = RectF::FromXYWH(
+                    card_right - 14.0f - 40.0f,
+                    row.top_dip + (row.height_dip - 20.0f) * 0.5f,
+                    40.0f,
+                    20.0f);
+            } else if (row.kind == RowKind::ButtonStrip && !row.buttons.empty()) {
+                const float btn_h = 28.0f;
+                const float btn_y = row.top_dip + row.height_dip - btn_h - 8.0f;
+                float bx = card_left + 14.0f;
+                for (auto& btn : row.buttons) {
+                    const float icon_extra = (btn.icon != core::FluentIconGlyph::None) ? 20.0f : 0.0f;
+                    const float bw = (std::max)(74.0f, EstimateTextWidthDip(btn.label) + 24.0f + icon_extra);
+                    btn.hit_rect_dip = RectF::FromXYWH(bx, btn_y, bw, btn_h);
+                    bx += bw + 8.0f;
+                }
+            } else if (row.kind == RowKind::TagChips) {
+                if (row.buttons.empty()) {
+                    row.height_dip = kCardRowTallHeightDip;
+                } else {
+                    const float content_left = card_left + 14.0f;
+                    const float content_right = (std::max)(content_left + 80.0f, card_right - 14.0f);
+                    const float max_chip_w = content_right - content_left;
+                    const float chip_h = 26.0f;
+                    const float gap_x = 8.0f;
+                    const float gap_y = 7.0f;
+
+                    float cx = content_left;
+                    float cy = row.top_dip + 34.0f;
+                    for (auto& chip : row.buttons) {
+                        const float cw = std::clamp(
+                            EstimateTextWidthDip(chip.label) + 34.0f,
+                            52.0f,
+                            max_chip_w);
+                        if (cx > content_left && cx + cw > content_right) {
+                            cx = content_left;
+                            cy += chip_h + gap_y;
+                        }
+                        chip.hit_rect_dip = RectF::FromXYWH(cx, cy, cw, chip_h);
+                        cx += cw + gap_x;
+                    }
+                    row.height_dip = (cy + chip_h + 12.0f) - row.top_dip;
+                }
+            } else if (row.kind == RowKind::PowerTimeoutGrid) {
+                const float pad_x = 14.0f;
+                const float pad_y = 8.0f;
+                const float inner_left = card_left + pad_x;
+                const float inner_right = card_right - pad_x;
+                const float inner_w = (std::max)(180.0f, inner_right - inner_left);
+                constexpr float kBtnH = 30.0f;
+
+                if (row.grid_cells.size() >= 4u) {
+                    constexpr float kHeaderH = 30.0f;
+                    constexpr float kDataRowH = 44.0f;
+                    const PowerGridMetrics gm = ComputePowerGridMetrics(inner_w);
+
+                    for (size_t c = 0; c < 4u; ++c) {
+                        const size_t r_idx = c / 2u;
+                        const size_t col_idx = c % 2u;
+                        const float col_left =
+                            inner_left + gm.label_col_w + static_cast<float>(col_idx) * (gm.val_col_w + gm.col_gap);
+                        const float row_y = row.top_dip + pad_y + kHeaderH + static_cast<float>(r_idx) * kDataRowH;
+                        const float btn_x = col_left + (gm.val_col_w - gm.btn_w) * 0.5f;
+                        const float btn_y = row_y + (kDataRowH - kBtnH) * 0.5f;
+                        auto& cell = row.grid_cells[c];
+                        cell.btn_rect_dip = RectF::FromXYWH(btn_x, btn_y, gm.btn_w, kBtnH);
+                        cell.card_rect_dip = cell.btn_rect_dip;
+                    }
+                    row.height_dip = pad_y * 2.0f + kHeaderH + kDataRowH * 2.0f;
+                } else {
+                    row.height_dip = kCardRowHeightDip;
+                }
+            } else if (!row.buttons.empty()) {
+                const float btn_h = (row.kind == RowKind::SectionHeader) ? 26.0f : 30.0f;
+                const float btn_y = (row.kind == RowKind::SectionHeader && !row.subtitle.empty())
+                    ? (row.top_dip + 2.0f)
+                    : (row.top_dip + (row.height_dip - btn_h) * 0.5f);
+                float right_cursor = (row.kind == RowKind::SectionHeader) ? card_right : (card_right - 12.0f);
+
+                for (size_t b = row.buttons.size(); b > 0; --b) {
+                    auto& btn = row.buttons[b - 1];
+                    float bw = ComputeInlineButtonWidthDip(btn);
+                    if (row.kind == RowKind::ActionPair && row.buttons.size() == 1 && !btn.label.empty()) {
+                        bw = std::clamp(bw, unified_action_pair_btn_w, max_action_pair_btn_w);
+                    }
+                    btn.hit_rect_dip = RectF::FromXYWH(right_cursor - bw, btn_y, bw, btn_h);
+                    right_cursor -= (bw + 6.0f);
+                }
+            }
+
+            const bool has_next_in_group =
+                (i + 1 < rows_.size()) &&
+                (row.kind != RowKind::SectionHeader) &&
+                (rows_[i + 1].kind != RowKind::SectionHeader);
+            y += row.height_dip +
+                 ((row.kind == RowKind::SectionHeader)
+                      ? 4.0f
+                      : (has_next_in_group ? 1.0f : kCardGapDip));
+        }
+
+        content_height_dip_ = y + kContentPadBottomDip;
+    }
+
+    [[nodiscard]] HitTarget HitTestAt(PointF pt) const noexcept {
+        if (!owner_) {
+            return {};
+        }
+
+        const RectF local = GetLocalBounds();
+
+        if (GetCloseButtonRectLocal().Contains(pt)) {
+            return {HitTarget::Zone::CloseButton, 0, 0};
+        }
+
+        if (owner_->mode_ == DialogMode::StandaloneUninstall) {
+            const RectF body_rc{18.0f, kHeaderHeightDip + 2.0f, local.Width() - 18.0f, local.Height() - 14.0f};
+            const auto ul = ComputeUninstallBodyLayout(body_rc);
+            if (ul.confirm_btn_rc.Contains(pt)) {
+                return {HitTarget::Zone::ModalConfirmBtn, 0, 0};
+            }
+            if (ul.cancel_btn_rc.Contains(pt)) {
+                return {HitTarget::Zone::ModalCancelBtn, 0, 0};
+            }
+            if (ul.toggle_row_rc.Contains(pt)) {
+                return {HitTarget::Zone::ModalKeepConfigToggle, 0, 0};
+            }
+            return {};
+        }
+
+        if (owner_->active_modal_ != OverlayModalKind::None) {
+            if (owner_->active_modal_ == OverlayModalKind::ColorPicker) {
+                const ColorPickerLayout cp = ComputeColorPickerLayout(local);
+                if (!cp.card_rc.Contains(pt)) {
+                    return {HitTarget::Zone::ModalBackdrop, 0, 0};
+                }
+                if (cp.apply_btn_rc.Contains(pt)) {
+                    return {HitTarget::Zone::ModalConfirmBtn, 0, 0};
+                }
+                if (cp.cancel_btn_rc.Contains(pt)) {
+                    return {HitTarget::Zone::ModalCancelBtn, 0, 0};
+                }
+                if (cp.sv_rect.Inflate(4.0f, 4.0f).Contains(pt)) {
+                    return {HitTarget::Zone::ColorPickerSvArea, 0, 0};
+                }
+                if (cp.hue_rect.Inflate(4.0f, 6.0f).Contains(pt)) {
+                    return {HitTarget::Zone::ColorPickerHueBar, 0, 0};
+                }
+                for (size_t p = 0; p < cp.preset_rects.size(); ++p) {
+                    if (cp.preset_rects[p].Inflate(2.0f, 2.0f).Contains(pt)) {
+                        return {HitTarget::Zone::ColorPickerPreset, p, 0};
+                    }
+                }
+                return {};
+            }
+
+            const RectF card_rc = GetModalCardRect(local);
+            if (!card_rc.Contains(pt)) {
+                return {HitTarget::Zone::ModalBackdrop, 0, 0};
+            }
+            const RectF inner{
+                card_rc.left + 18.0f,
+                card_rc.top + 44.0f,
+                card_rc.right - 18.0f,
+                card_rc.bottom - 16.0f};
+            if (owner_->active_modal_ == OverlayModalKind::UninstallConfirm) {
+                const auto ul = ComputeUninstallBodyLayout(inner);
+                if (ul.confirm_btn_rc.Contains(pt)) {
+                    return {HitTarget::Zone::ModalConfirmBtn, 0, 0};
+                }
+                if (ul.cancel_btn_rc.Contains(pt)) {
+                    return {HitTarget::Zone::ModalCancelBtn, 0, 0};
+                }
+                if (ul.toggle_row_rc.Contains(pt)) {
+                    return {HitTarget::Zone::ModalKeepConfigToggle, 0, 0};
+                }
+            } else {
+                const auto sl = ComputeSimpleConfirmLayout(inner);
+                if (sl.confirm_btn_rc.Contains(pt)) {
+                    return {HitTarget::Zone::ModalConfirmBtn, 0, 0};
+                }
+                if (sl.cancel_btn_rc.Contains(pt)) {
+                    return {HitTarget::Zone::ModalCancelBtn, 0, 0};
+                }
+            }
+            return {};
+        }
+
+        // Left navigation rail
+        if (pt.x < kSidebarWidthDip && pt.y >= kHeaderHeightDip) {
+            for (size_t i = 0; i < static_cast<size_t>(NavTab::Count); ++i) {
+                if (GetNavItemRect(i).Contains(pt)) {
+                    return {HitTarget::Zone::NavItem, i, 0};
+                }
+            }
+            return {};
+        }
+
+        // Right content viewport
+        const RectF vp = GetContentViewportRect();
+        if (!vp.Contains(pt)) {
+            return {};
+        }
+
+        if (HasScrollbar() && GetScrollbarTrackRect(vp).Contains(pt)) {
+            return {HitTarget::Zone::ScrollbarThumb, 0, 0};
+        }
+
+        const PointF content_pt{pt.x - vp.left, pt.y - vp.top + scroll_y_dip_};
+        for (size_t i = 0; i < rows_.size(); ++i) {
+            const auto& row = rows_[i];
+            if (content_pt.y < row.top_dip || content_pt.y > row.top_dip + row.height_dip) {
+                continue;
+            }
+
+            if (row.kind == RowKind::Segmented) {
+                for (size_t s = 0; s < row.segment_rects_dip.size(); ++s) {
+                    if (row.segment_rects_dip[s].Contains(content_pt)) {
+                        return {HitTarget::Zone::RowSegment, i, s};
+                    }
+                }
+            } else if (row.kind == RowKind::Toggle) {
+                if (!row.enabled) {
+                    continue;
+                }
+                const RectF card_rc{
+                    kContentPadHorzDip,
+                    row.top_dip,
+                    vp.Width() - kContentPadHorzDip,
+                    row.top_dip + row.height_dip};
+                if (card_rc.Contains(content_pt)) {
+                    return {HitTarget::Zone::RowToggle, i, 0};
+                }
+            } else if (row.kind == RowKind::PowerTimeoutGrid) {
+                for (size_t c = 0; c < row.grid_cells.size(); ++c) {
+                    if (row.grid_cells[c].card_rect_dip.Contains(content_pt)) {
+                        return {HitTarget::Zone::GridCellButton, i, c};
+                    }
+                }
+            } else {
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    if (row.buttons[b].enabled && row.buttons[b].hit_rect_dip.Contains(content_pt)) {
+                        return {HitTarget::Zone::RowButton, i, b};
+                    }
+                }
+            }
+        }
+
+        return {};
+    }
+
+    void ActivateHitTarget(const HitTarget& hit) {
+        if (!owner_) return;
+
+        switch (hit.zone) {
+            case HitTarget::Zone::CloseButton:
+                owner_->HideDialog(true);
+                return;
+
+            case HitTarget::Zone::NavItem: {
+                const auto next_tab = static_cast<NavTab>(hit.primary_index);
+                if (owner_->active_tab_ != next_tab) {
+                    owner_->active_tab_ = next_tab;
+                    scroll_y_dip_ = 0.0f;
+                    if (next_tab == NavTab::Display) {
+                        owner_->RefreshDisplaySnapshots();
+                    } else if (next_tab == NavTab::System) {
+                        owner_->RefreshSystemAndPowerSnapshots();
+                    }
+                    RebuildRows();
+                }
+                return;
+            }
+
+            case HitTarget::Zone::RowSegment:
+                if (hit.primary_index < rows_.size()) {
+                    const auto& row = rows_[hit.primary_index];
+                    if (hit.secondary_index < row.segments.size() &&
+                        hit.secondary_index != row.active_segment &&
+                        row.on_segment_selected) {
+                        auto cb = row.on_segment_selected;
+                        cb(hit.secondary_index);
+                    }
+                }
+                return;
+
+            case HitTarget::Zone::RowToggle:
+                if (hit.primary_index < rows_.size()) {
+                    const auto& row = rows_[hit.primary_index];
+                    if (row.enabled && row.on_toggle) {
+                        const bool next_val = !row.toggle_on;
+                        auto cb = row.on_toggle;
+                        cb(next_val);
+                    }
+                }
+                return;
+
+            case HitTarget::Zone::GridCellButton:
+                if (hit.primary_index < rows_.size()) {
+                    const auto& row = rows_[hit.primary_index];
+                    if (hit.secondary_index < row.grid_cells.size()) {
+                        const auto& cell = row.grid_cells[hit.secondary_index];
+                        if (cell.on_click) {
+                            const RectF vp = GetContentViewportRect();
+                            const RectF local_btn_rc = cell.btn_rect_dip.Offset(
+                                vp.left, vp.top - scroll_y_dip_);
+                            const RectI screen_rc = LocalDipToScreenPx(local_btn_rc);
+                            auto cb = cell.on_click;
+                            cb(screen_rc);
+                        }
+                    }
+                }
+                return;
+
+            case HitTarget::Zone::RowButton:
+                if (hit.primary_index < rows_.size()) {
+                    const auto& row = rows_[hit.primary_index];
+                    if (hit.secondary_index < row.buttons.size()) {
+                        const auto& btn = row.buttons[hit.secondary_index];
+                        if (btn.enabled && btn.on_click) {
+                            const RectF vp = GetContentViewportRect();
+                            const RectF local_btn_rc = btn.hit_rect_dip.Offset(
+                                vp.left, vp.top - scroll_y_dip_);
+                            const RectI screen_rc = LocalDipToScreenPx(local_btn_rc);
+                            auto cb = btn.on_click;
+                            cb(screen_rc);
+                        }
+                    }
+                }
+                return;
+
+            case HitTarget::Zone::ColorPickerPreset: {
+                const auto& presets = (owner_->color_picker_target_ == ColorPickerTarget::AccentColor)
+                    ? GetAccentColorPresets()
+                    : GetSolidWallpaperPresets();
+                if (hit.primary_index < presets.size()) {
+                    ApplyRgbFromPickerInput(presets[hit.primary_index], nullptr);
+                }
+                return;
+            }
+
+            case HitTarget::Zone::ModalKeepConfigToggle:
+                owner_->keep_user_config_ = !owner_->keep_user_config_;
+                Invalidate();
+                return;
+
+            case HitTarget::Zone::ModalCancelBtn:
+            case HitTarget::Zone::ModalBackdrop:
+                if (owner_->mode_ == DialogMode::StandaloneUninstall) {
+                    owner_->HideDialog(true);
+                } else if (owner_->active_modal_ == OverlayModalKind::ResolutionRevertConfirm) {
+                    owner_->RevertPendingResolutionChange();
+                } else {
+                    CloseActiveModal();
+                }
+                return;
+
+            case HitTarget::Zone::ModalConfirmBtn:
+                if (owner_->mode_ == DialogMode::StandaloneUninstall ||
+                    owner_->active_modal_ == OverlayModalKind::UninstallConfirm) {
+                    owner_->ExecuteConfirmedUninstall();
+                } else if (owner_->active_modal_ == OverlayModalKind::ResolutionRevertConfirm) {
+                    owner_->ConfirmPendingResolutionChange();
+                } else if (owner_->active_modal_ == OverlayModalKind::RestoreDefaultsConfirm) {
+                    owner_->ExecuteConfirmedRestoreDefaults();
+                } else if (owner_->active_modal_ == OverlayModalKind::ColorPicker) {
+                    CommitColorPickerModal();
+                }
+                return;
+
+            default:
+                return;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Painting Primitives
+    // ------------------------------------------------------------------------
+
+    void PaintHeaderBar(
+        const ui::PaintContext& ctx,
+        const RectF& local,
+        std::wstring_view title_text,
+        core::FluentIconGlyph icon_glyph) const {
+        const RectF icon_rc{18.0f, 0.0f, 38.0f, kHeaderHeightDip};
+        ctx.brushes->DrawIconGlyph(
+            ctx.dc, icon_glyph, icon_rc, core::ThemeBrushRole::Accent, 16.0f);
+
+        if (auto layout = ctx.brushes->CreateTextLayout(
+                title_text,
+                core::TextFormatRole::BodyStrong,
+                local.Width() - 100.0f,
+                kHeaderHeightDip,
+                true)) {
+            layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
+                ctx.dc->DrawTextLayout(D2D1::Point2F(44.0f, 0.0f), layout.Get(), fg);
+            }
+        }
+
+        // Top-right close button
+        const RectF close_rc = GetCloseButtonRectLocal();
+        const bool close_hov = (hovered_.zone == HitTarget::Zone::CloseButton);
+        const bool close_prs = (pressed_.zone == HitTarget::Zone::CloseButton);
+        if (close_hov || close_prs) {
+            const ColorRgba danger_fill = close_prs
+                ? ColorRgba::FromBytes(178, 38, 26, 240)
+                : ColorRgba::FromBytes(196, 43, 28, 255);
+            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(danger_fill)) {
+                ctx.dc->FillRoundedRectangle(
+                    D2D1::RoundedRect(
+                        D2D1::RectF(close_rc.left, close_rc.top, close_rc.right, close_rc.bottom),
+                        6.0f,
+                        6.0f),
+                    br);
+            }
+        }
+        ctx.brushes->DrawIconGlyph(
+            ctx.dc,
+            core::FluentIconGlyph::ChromeClose,
+            close_rc,
+            (close_hov || close_prs) ? core::ThemeBrushRole::White : core::ThemeBrushRole::TextPrimary,
+            11.0f);
+    }
+
+    void PaintNavigationSidebar(
+        const ui::PaintContext& ctx,
+        const RectF& local,
+        bool is_dark) const {
+        struct NavMeta {
+            core::FluentIconGlyph icon;
+            std::wstring_view zh;
+            std::wstring_view en;
+        };
+        static constexpr std::array<NavMeta, static_cast<size_t>(NavTab::Count)> kTabs = {{
+            {core::FluentIconGlyph::Personalize, L"个性化", L"Personalization"},
+            {core::FluentIconGlyph::WindowsLogo, L"任务栏与面板", L"Taskbar & panels"},
+            {core::FluentIconGlyph::Search, L"启动器", L"Launcher"},
+            {core::FluentIconGlyph::DesktopMonitor, L"显示器", L"Display"},
+            {core::FluentIconGlyph::Settings, L"系统", L"System"},
+        }};
+
+        for (size_t i = 0; i < kTabs.size(); ++i) {
+            const RectF rc = GetNavItemRect(i);
+            const bool selected = (static_cast<size_t>(owner_->active_tab_) == i);
+            const bool hovered =
+                (hovered_.zone == HitTarget::Zone::NavItem && hovered_.primary_index == i);
+            const bool pressed =
+                (pressed_.zone == HitTarget::Zone::NavItem && pressed_.primary_index == i);
+
+            if (selected || hovered || pressed) {
+                ColorRgba fill = is_dark
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, selected ? 0.09f : (pressed ? 0.05f : 0.06f)}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, selected ? 0.065f : (pressed ? 0.035f : 0.045f)};
+                if (auto* br = ctx.brushes->GetOrCreateSolidBrush(fill)) {
+                    ctx.dc->FillRoundedRectangle(
+                        D2D1::RoundedRect(
+                            D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom), 6.0f, 6.0f),
+                        br);
+                }
+            }
+
+            if (selected) {
+                if (auto* acc_br = ctx.brushes->GetBrush(core::ThemeBrushRole::Accent)) {
+                    const float ind_h = 16.0f;
+                    const float ind_top = rc.Center().y - ind_h * 0.5f;
+                    ctx.dc->FillRectangle(
+                        D2D1::RectF(rc.left + 2.0f, ind_top, rc.left + 5.0f, ind_top + ind_h),
+                        acc_br);
+                }
+            }
+
+            const RectF ic_rc{rc.left + 10.0f, rc.top, rc.left + 34.0f, rc.bottom};
+            ctx.brushes->DrawIconGlyph(
+                ctx.dc,
+                kTabs[i].icon,
+                ic_rc,
+                selected ? core::ThemeBrushRole::Accent : core::ThemeBrushRole::TextPrimary,
+                15.0f);
+
+            const std::wstring_view label = TrZhEn(kTabs[i].zh, kTabs[i].en);
+            if (auto layout = ctx.brushes->CreateTextLayout(
+                    label,
+                    selected ? core::TextFormatRole::BodyStrong : core::TextFormatRole::Body,
+                    rc.Width() - 42.0f,
+                    rc.Height(),
+                    true)) {
+                layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
+                    ctx.dc->DrawTextLayout(D2D1::Point2F(rc.left + 38.0f, rc.top), layout.Get(), fg);
+                }
+            }
+        }
+
+        // Subtle vertical divider between sidebar and right sheet
+        if (auto* sep_br = ctx.brushes->GetBrush(core::ThemeBrushRole::BorderSubtle)) {
+            ctx.dc->FillRectangle(
+                D2D1::RectF(kSidebarWidthDip - 1.0f, kHeaderHeightDip + 4.0f, kSidebarWidthDip, local.Height() - 8.0f),
+                sep_br);
+        }
+    }
+
+    void PaintToggleSwitch(
+        const ui::PaintContext& ctx,
+        const RectF& rc,
+        bool is_on,
+        bool is_hovered,
+        bool is_dark,
+        bool flat_rect = false,
+        bool is_enabled = true) const {
+        // Track uses FillRoundedRectangle (or FillRectangle when obscured under modal scrim);
+        // circular thumb uses Segoe Fluent Icons CircleFill (0xEA3B) glyph atlas mask so scrolling
+        // across 6+ toggles stays well below Adreno's ~20-curve dynamic vertex buffer cliff.
+        const D2D1_RECT_F track_rc = D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom);
+        const D2D1_ROUNDED_RECT track_rr = D2D1::RoundedRect(
+            track_rc,
+            rc.Height() * 0.5f,
+            rc.Height() * 0.5f);
+
+        if (!is_enabled) {
+            const ColorRgba track_fill = is_dark
+                ? ColorRgba{1.0f, 1.0f, 1.0f, 0.055f}
+                : ColorRgba{0.0f, 0.0f, 0.0f, 0.045f};
+            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(track_fill)) {
+                if (flat_rect) ctx.dc->FillRectangle(track_rc, br);
+                else ctx.dc->FillRoundedRectangle(track_rr, br);
+            }
+            const ColorRgba knob_col = is_dark
+                ? ColorRgba{1.0f, 1.0f, 1.0f, 0.28f}
+                : ColorRgba{0.0f, 0.0f, 0.0f, 0.24f};
+            const RectF krc = is_on
+                ? RectF{rc.right - 20.0f, rc.top, rc.right, rc.bottom}
+                : RectF{rc.left, rc.top, rc.left + 20.0f, rc.bottom};
+            if (auto* kbr = ctx.brushes->GetOrCreateSolidBrush(knob_col)) {
+                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, krc, kbr, 10.5f);
+            }
+            return;
+        }
+
+        if (is_on) {
+            ColorRgba fill = ctx.brushes->GetBrushColor(
+                is_hovered ? core::ThemeBrushRole::AccentLight : core::ThemeBrushRole::Accent);
+            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(fill)) {
+                if (flat_rect) ctx.dc->FillRectangle(track_rc, br);
+                else ctx.dc->FillRoundedRectangle(track_rr, br);
+            }
+            const RectF krc{rc.right - 20.0f, rc.top, rc.right, rc.bottom};
+            if (auto* kbr = ctx.brushes->GetBrush(core::ThemeBrushRole::AccentText)) {
+                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, krc, kbr, 11.5f);
+            }
+        } else {
+            const ColorRgba track_fill = is_dark
+                ? ColorRgba{1.0f, 1.0f, 1.0f, is_hovered ? 0.17f : 0.12f}
+                : ColorRgba{0.0f, 0.0f, 0.0f, is_hovered ? 0.145f : 0.10f};
+            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(track_fill)) {
+                if (flat_rect) ctx.dc->FillRectangle(track_rc, br);
+                else ctx.dc->FillRoundedRectangle(track_rr, br);
+            }
+            const ColorRgba knob_col = is_dark
+                ? ColorRgba{1.0f, 1.0f, 1.0f, is_hovered ? 0.92f : 0.80f}
+                : ColorRgba{1.0f, 1.0f, 1.0f, 0.98f};
+            const RectF krc{rc.left, rc.top, rc.left + 20.0f, rc.bottom};
+            if (auto* kbr = ctx.brushes->GetOrCreateSolidBrush(knob_col)) {
+                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, krc, kbr, 10.5f);
+            }
+        }
+    }
+
+    void PaintInlineButton(
+        const ui::PaintContext& ctx,
+        const InlineActionBtn& btn,
+        const RectF& rc,
+        bool hovered,
+        bool pressed,
+        bool is_dark,
+        bool flat_rect = false) const {
+        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+            D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom), 5.0f, 5.0f);
+
+        ColorRgba fill{};
+        ColorRgba fg = ctx.brushes->GetBrushColor(core::ThemeBrushRole::TextPrimary);
+
+        if (!btn.enabled) {
+            fill = is_dark ? ColorRgba{1.0f, 1.0f, 1.0f, 0.04f} : ColorRgba{0.0f, 0.0f, 0.0f, 0.035f};
+            fg = ctx.brushes->GetBrushColor(core::ThemeBrushRole::TextDisabled);
+        } else if (btn.danger && (hovered || pressed || !btn.label.empty())) {
+            if (btn.label.empty()) {
+                fill = hovered
+                    ? ColorRgba{0.85f, 0.21f, 0.24f, pressed ? 0.28f : 0.18f}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, 0.0f};
+                fg = ctx.brushes->GetBrushColor(
+                    hovered ? core::ThemeBrushRole::Danger : core::ThemeBrushRole::TextSecondary);
+            } else {
+                fill = hovered
+                    ? ColorRgba{0.85f, 0.21f, 0.24f, pressed ? 0.90f : 1.0f}
+                    : ColorRgba{0.85f, 0.21f, 0.24f, is_dark ? 0.22f : 0.14f};
+                fg = hovered
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, 1.0f}
+                    : ctx.brushes->GetBrushColor(core::ThemeBrushRole::Danger);
+            }
+        } else if (btn.accent) {
+            fill = ctx.brushes->GetBrushColor(
+                hovered ? core::ThemeBrushRole::AccentLight : core::ThemeBrushRole::Accent);
+            if (pressed) fill.a *= 0.85f;
+            fg = ctx.brushes->GetBrushColor(core::ThemeBrushRole::AccentText);
+        } else {
+            fill = is_dark
+                ? ColorRgba{1.0f, 1.0f, 1.0f, pressed ? 0.06f : (hovered ? 0.145f : 0.095f)}
+                : ColorRgba{0.0f, 0.0f, 0.0f, pressed ? 0.105f : (hovered ? 0.082f : 0.056f)};
+        }
+
+        if (fill.a > 0.005f) {
+            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(fill)) {
+                if (flat_rect) {
+                    ctx.dc->FillRectangle(D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom), br);
+                } else {
+                    ctx.dc->FillRoundedRectangle(rr, br);
+                }
+            }
+        }
+
+        auto* fg_br = ctx.brushes->GetOrCreateSolidBrush(fg);
+        if (!fg_br) return;
+
+        if (btn.has_color_preview) {
+            constexpr float kSwatchSizeDip = 14.0f;
+            constexpr float kSwatchGapDip = 8.0f;
+            const float sw_x = rc.left + 9.0f;
+            const float sw_y = rc.top + (rc.Height() - kSwatchSizeDip) * 0.5f;
+            // Crisp square swatch via FillRectangle (zero curved primitives)
+            const ColorRgba sw_bd = is_dark
+                ? ColorRgba{1.0f, 1.0f, 1.0f, 0.28f}
+                : ColorRgba{0.0f, 0.0f, 0.0f, 0.22f};
+            if (auto* bbr = ctx.brushes->GetOrCreateSolidBrush(sw_bd)) {
+                ctx.dc->FillRectangle(
+                    D2D1::RectF(sw_x - 1.0f, sw_y - 1.0f, sw_x + kSwatchSizeDip + 1.0f, sw_y + kSwatchSizeDip + 1.0f),
+                    bbr);
+            }
+            const ColorRgba sw_col{btn.preview_color.r, btn.preview_color.g, btn.preview_color.b, 1.0f};
+            if (auto* sbr = ctx.brushes->GetOrCreateSolidBrush(sw_col)) {
+                ctx.dc->FillRectangle(
+                    D2D1::RectF(sw_x, sw_y, sw_x + kSwatchSizeDip, sw_y + kSwatchSizeDip),
+                    sbr);
+            }
+            const float text_x = sw_x + kSwatchSizeDip + kSwatchGapDip;
+            const float text_w = (std::max)(8.0f, rc.right - text_x - 8.0f);
+            if (auto layout = ctx.brushes->CreateTextLayout(
+                    btn.label, core::TextFormatRole::Monospace, text_w, rc.Height(), true)) {
+                layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, rc.top), layout.Get(), fg_br);
+            }
+            return;
+        }
+
+        if (btn.label.empty()) {
+            if (btn.icon != core::FluentIconGlyph::None) {
+                ctx.brushes->DrawIconGlyph(ctx.dc, btn.icon, rc, fg_br, 14.0f);
+            }
+            return;
+        }
+
+        if (btn.icon == core::FluentIconGlyph::None) {
+            const float text_w = (std::max)(8.0f, rc.Width() - 8.0f);
+            if (auto layout = ctx.brushes->CreateTextLayout(
+                    btn.label, core::TextFormatRole::Caption, text_w, rc.Height(), true)) {
+                layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                ctx.dc->DrawTextLayout(D2D1::Point2F(rc.left + 4.0f, rc.top), layout.Get(), fg_br);
+            }
+            return;
+        }
+
+        constexpr float kIconBoxWidthDip = 16.0f;
+        constexpr float kIconTextGapDip = 4.0f;
+        const float max_text_w =
+            (std::max)(8.0f, rc.Width() - 12.0f - kIconBoxWidthDip - kIconTextGapDip);
+        if (auto layout = ctx.brushes->CreateTextLayout(
+                btn.label, core::TextFormatRole::Caption, max_text_w, rc.Height(), true)) {
+            layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            DWRITE_TEXT_METRICS tm{};
+            float measured_w = max_text_w;
+            if (SUCCEEDED(layout->GetMetrics(&tm))) {
+                measured_w = std::clamp(
+                    std::ceil(tm.widthIncludingTrailingWhitespace), 0.0f, max_text_w);
+            }
+            const float group_w = kIconBoxWidthDip + kIconTextGapDip + measured_w;
+            const float start_x =
+                rc.left + (std::max)(6.0f, std::round((rc.Width() - group_w) * 0.5f));
+            const RectF ic_rc{start_x, rc.top, start_x + kIconBoxWidthDip, rc.bottom};
+            ctx.brushes->DrawIconGlyph(ctx.dc, btn.icon, ic_rc, fg_br, 13.0f);
+            ctx.dc->DrawTextLayout(
+                D2D1::Point2F(ic_rc.right + kIconTextGapDip, rc.top), layout.Get(), fg_br);
+        }
+    }
+
+    void PaintContentViewport(
+        const ui::PaintContext& ctx,
+        const RectF& /*local*/,
+        bool is_dark) const {
+        const RectF vp = GetContentViewportRect();
+        const float scale = (ctx.scale_factor > 0.0f) ? ctx.scale_factor : 1.0f;
+        const auto snap_px = [scale](float dip) noexcept -> float {
+            return std::round(dip * scale) / scale;
+        };
+        const RectF clip_vp{
+            snap_px(vp.left),
+            snap_px(vp.top),
+            snap_px(vp.right),
+            snap_px(vp.bottom),
+        };
+        // Pixel-snapped hardware scissor clip (at fractional DPI scales like 225%, 46 DIP = 103.5 px
+        // would otherwise force Direct2D to allocate a 16 MB intermediate clip mask + 65 MB Adreno pool)
+        ctx.dc->PushAxisAlignedClip(
+            D2D1::RectF(clip_vp.left, clip_vp.top, clip_vp.right, clip_vp.bottom),
+            D2D1_ANTIALIAS_MODE_ALIASED);
+
+        const float ox = vp.left;
+        const float oy = vp.top - scroll_y_dip_;
+        const float card_left = ox + kContentPadHorzDip;
+        const float card_right = ox + vp.Width() - kContentPadHorzDip;
+
+        const bool glass = owner_->backdrop_active_;
+        const ColorRgba card_fill = is_dark
+            ? ColorRgba{1.0f, 1.0f, 1.0f, glass ? 0.062f : 0.052f}
+            : (glass ? ColorRgba{1.0f, 1.0f, 1.0f, 0.72f}
+                     : ColorRgba{0.0f, 0.0f, 0.0f, 0.036f});
+        ID2D1SolidColorBrush* card_br = ctx.brushes->GetOrCreateSolidBrush(card_fill);
+        ID2D1SolidColorBrush* text_pri = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary);
+        ID2D1SolidColorBrush* text_sec = ctx.brushes->GetBrush(core::ThemeBrushRole::TextSecondary);
+
+        const bool under_modal = (owner_ != nullptr && owner_->active_modal_ != OverlayModalKind::None);
+
+        // Render 1 grouped rounded card per contiguous section block (keeps per-frame
+        // curved primitive count well below Adreno's ~20-curve dynamic VB cliff).
+        {
+            size_t idx = 0;
+            while (idx < rows_.size()) {
+                if (rows_[idx].kind == RowKind::SectionHeader) {
+                    ++idx;
+                    continue;
+                }
+                size_t end_idx = idx;
+                while (end_idx + 1 < rows_.size() && rows_[end_idx + 1].kind != RowKind::SectionHeader) {
+                    ++end_idx;
+                }
+                const float g_top = oy + rows_[idx].top_dip;
+                const float g_bot = oy + rows_[end_idx].top_dip + rows_[end_idx].height_dip;
+                if (g_bot > vp.top && g_top < vp.bottom && card_br) {
+                    if (under_modal) {
+                        ctx.dc->FillRectangle(D2D1::RectF(card_left, g_top, card_right, g_bot), card_br);
+                    } else {
+                        ctx.dc->FillRoundedRectangle(
+                            D2D1::RoundedRect(
+                                D2D1::RectF(card_left, g_top, card_right, g_bot),
+                                kCardRadiusDip,
+                                kCardRadiusDip),
+                            card_br);
+                    }
+                }
+                idx = end_idx + 1;
+            }
+        }
+
+        const ColorRgba sep_col = is_dark
+            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.055f}
+            : ColorRgba{0.0f, 0.0f, 0.0f, 0.055f};
+        ID2D1SolidColorBrush* row_sep_br = ctx.brushes->GetOrCreateSolidBrush(sep_col);
+
+        for (size_t i = 0; i < rows_.size(); ++i) {
+            const auto& row = rows_[i];
+            const float row_top = oy + row.top_dip;
+            const float row_bot = row_top + row.height_dip;
+            if (row_bot <= vp.top || row_top >= vp.bottom) {
+                continue;
+            }
+
+            if (row.kind == RowKind::SectionHeader) {
+                float right_limit = card_right;
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    const RectF brc = row.buttons[b].hit_rect_dip.Offset(ox, oy);
+                    right_limit = (std::min)(right_limit, brc.left - 8.0f);
+                    const bool hov = (hovered_.zone == HitTarget::Zone::RowButton &&
+                                      hovered_.primary_index == i && hovered_.secondary_index == b);
+                    const bool prs = (pressed_.zone == HitTarget::Zone::RowButton &&
+                                      pressed_.primary_index == i && pressed_.secondary_index == b);
+                    PaintInlineButton(ctx, row.buttons[b], brc, hov, prs, is_dark, under_modal);
+                }
+
+                if (row.subtitle.empty()) {
+                    if (text_pri) {
+                        if (auto layout = ctx.brushes->CreateTextLayout(
+                                row.title,
+                                core::TextFormatRole::BodyStrong,
+                                (std::max)(40.0f, right_limit - card_left),
+                                row.height_dip,
+                                true)) {
+                            layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(card_left + 2.0f, row_top), layout.Get(), text_pri);
+                        }
+                    }
+                } else {
+                    if (text_pri) {
+                        if (auto layout = ctx.brushes->CreateTextLayout(
+                                row.title,
+                                core::TextFormatRole::BodyStrong,
+                                (std::max)(40.0f, right_limit - card_left),
+                                22.0f,
+                                true)) {
+                            layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(card_left + 2.0f, row_top + 2.0f), layout.Get(), text_pri);
+                        }
+                    }
+                    if (text_sec) {
+                        if (auto slayout = ctx.brushes->CreateTextLayout(
+                                row.subtitle,
+                                core::TextFormatRole::Caption,
+                                (std::max)(40.0f, card_right - card_left - 4.0f),
+                                18.0f,
+                                true)) {
+                            slayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(card_left + 2.0f, row_top + 24.0f), slayout.Get(), text_sec);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if (i > 0 && rows_[i - 1].kind != RowKind::SectionHeader && row_sep_br) {
+                ctx.dc->FillRectangle(
+                    D2D1::RectF(card_left + 14.0f, row_top - 1.0f, card_right - 14.0f, row_top),
+                    row_sep_br);
+            }
+
+            if (row.kind == RowKind::EmptyHint) {
+                if (text_sec) {
+                    if (auto layout = ctx.brushes->CreateTextLayout(
+                            row.title,
+                            core::TextFormatRole::Caption,
+                            (std::max)(40.0f, (card_right - card_left) - 28.0f),
+                            row.height_dip,
+                            true)) {
+                        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        ctx.dc->DrawTextLayout(D2D1::Point2F(card_left + 14.0f, row_top), layout.Get(), text_sec);
+                    }
+                }
+                continue;
+            }
+
+            if (row.kind == RowKind::ButtonStrip) {
+                if (text_pri) {
+                    if (auto layout = ctx.brushes->CreateTextLayout(
+                            row.title,
+                            core::TextFormatRole::Body,
+                            (std::max)(40.0f, (card_right - card_left) - 28.0f),
+                            24.0f,
+                            true)) {
+                        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        ctx.dc->DrawTextLayout(D2D1::Point2F(card_left + 14.0f, row_top + 4.0f), layout.Get(), text_pri);
+                    }
+                }
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    const RectF brc = row.buttons[b].hit_rect_dip.Offset(ox, oy);
+                    const bool hov = (hovered_.zone == HitTarget::Zone::RowButton &&
+                                      hovered_.primary_index == i && hovered_.secondary_index == b);
+                    const bool prs = (pressed_.zone == HitTarget::Zone::RowButton &&
+                                      pressed_.primary_index == i && pressed_.secondary_index == b);
+                    PaintInlineButton(ctx, row.buttons[b], brc, hov, prs, is_dark, under_modal);
+                }
+                continue;
+            }
+
+            if (row.kind == RowKind::TagChips) {
+                const float text_w = (std::max)(40.0f, (card_right - card_left) - 28.0f);
+                if (text_pri) {
+                    if (auto layout = ctx.brushes->CreateTextLayout(
+                            row.title, core::TextFormatRole::Body, text_w, 20.0f, true)) {
+                        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        ctx.dc->DrawTextLayout(
+                            D2D1::Point2F(card_left + 14.0f, row_top + 10.0f),
+                            layout.Get(),
+                            text_pri);
+                    }
+                }
+                if (row.buttons.empty()) {
+                    if (text_sec && !row.subtitle.empty()) {
+                        if (auto layout = ctx.brushes->CreateTextLayout(
+                                row.subtitle, core::TextFormatRole::Caption, text_w, 18.0f, true)) {
+                            layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                            ctx.dc->DrawTextLayout(
+                                D2D1::Point2F(card_left + 14.0f, row_top + 32.0f),
+                                layout.Get(),
+                                text_sec);
+                        }
+                    }
+                } else {
+                    for (size_t b = 0; b < row.buttons.size(); ++b) {
+                        const auto& chip = row.buttons[b];
+                        const RectF crc = chip.hit_rect_dip.Offset(ox, oy);
+                        const bool hov = (hovered_.zone == HitTarget::Zone::RowButton &&
+                                          hovered_.primary_index == i && hovered_.secondary_index == b);
+                        const bool prs = (pressed_.zone == HitTarget::Zone::RowButton &&
+                                          pressed_.primary_index == i && pressed_.secondary_index == b);
+
+                        const float r_pill = crc.Height() * 0.5f;
+                        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+                            D2D1::RectF(crc.left, crc.top, crc.right, crc.bottom),
+                            r_pill,
+                            r_pill);
+
+                        ColorRgba chip_bg = is_dark
+                            ? (prs ? ColorRgba{1.0f, 1.0f, 1.0f, 0.16f}
+                                   : (hov ? ColorRgba{1.0f, 1.0f, 1.0f, 0.12f}
+                                          : ColorRgba{1.0f, 1.0f, 1.0f, 0.07f}))
+                            : (prs ? ColorRgba{0.0f, 0.0f, 0.0f, 0.12f}
+                                   : (hov ? ColorRgba{0.0f, 0.0f, 0.0f, 0.08f}
+                                          : ColorRgba{0.0f, 0.0f, 0.0f, 0.045f}));
+                        if (auto* bg_br = ctx.brushes->GetOrCreateSolidBrush(chip_bg)) {
+                            if (under_modal) {
+                                ctx.dc->FillRectangle(D2D1::RectF(crc.left, crc.top, crc.right, crc.bottom), bg_br);
+                            } else {
+                                ctx.dc->FillRoundedRectangle(rr, bg_br);
+                            }
+                        }
+
+                        const float close_w = 18.0f;
+                        const float label_x = crc.left + 10.0f;
+                        const float label_w = (std::max)(12.0f, crc.Width() - 10.0f - close_w - 4.0f);
+                        if (text_pri) {
+                            if (auto layout = ctx.brushes->CreateTextLayout(
+                                    chip.label, core::TextFormatRole::Caption, label_w, crc.Height(), true)) {
+                                layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                                ctx.dc->DrawTextLayout(
+                                    D2D1::Point2F(label_x, crc.top),
+                                    layout.Get(),
+                                    text_pri);
+                            }
+                        }
+
+                        const RectF x_rc = RectF::FromXYWH(
+                            crc.right - close_w - 4.0f,
+                            crc.top,
+                            close_w,
+                            crc.Height());
+                        ID2D1SolidColorBrush* x_br = hov
+                            ? ctx.brushes->GetBrush(core::ThemeBrushRole::Danger)
+                            : text_sec;
+                        if (x_br) {
+                            ctx.brushes->DrawIconGlyph(
+                                ctx.dc,
+                                core::FluentIconGlyph::Cancel,
+                                x_rc,
+                                x_br,
+                                9.5f);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if (row.kind == RowKind::PowerTimeoutGrid) {
+                const float pad_x = 14.0f;
+                const float pad_y = 8.0f;
+                const float inner_left = card_left + pad_x;
+                const float inner_right = card_right - pad_x;
+                const float inner_w = (std::max)(180.0f, inner_right - inner_left);
+
+                if (row.grid_cells.size() >= 4u) {
+                    constexpr float kHeaderH = 30.0f;
+                    constexpr float kDataRowH = 44.0f;
+                    const PowerGridMetrics gm = ComputePowerGridMetrics(inner_w);
+                    const float header_y = row_top + pad_y;
+
+                    // Column headers: "使用电池" | "接通电源"
+                    if (text_sec) {
+                        constexpr float kIconBoxW = 18.0f;
+                        constexpr float kIconGap = 4.0f;
+                        for (size_t col_idx = 0; col_idx < 2u; ++col_idx) {
+                            const auto& hdr_cell = row.grid_cells[col_idx];
+                            const float col_left =
+                                inner_left + gm.label_col_w + static_cast<float>(col_idx) * (gm.val_col_w + gm.col_gap);
+                            const float text_est = EstimateTextWidthDip(hdr_cell.group_label);
+                            const bool has_icon = (hdr_cell.group_icon != core::FluentIconGlyph::None);
+                            const float icon_stride = has_icon ? (kIconBoxW + kIconGap) : 0.0f;
+                            const float group_w = (std::min)(gm.val_col_w, icon_stride + text_est);
+                            float cur_x = col_left + (std::max)(0.0f, (gm.val_col_w - group_w) * 0.5f);
+                            if (has_icon) {
+                                ctx.brushes->DrawIconGlyph(
+                                    ctx.dc,
+                                    hdr_cell.group_icon,
+                                    RectF::FromXYWH(cur_x, header_y, kIconBoxW, kHeaderH),
+                                    text_sec,
+                                    13.0f);
+                                cur_x += icon_stride;
+                            }
+                            const float lbl_w = (std::max)(24.0f, col_left + gm.val_col_w - cur_x);
+                            if (auto glayout = ctx.brushes->CreateTextLayout(
+                                    hdr_cell.group_label, core::TextFormatRole::Caption, lbl_w, kHeaderH, true)) {
+                                glayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                                ctx.dc->DrawTextLayout(D2D1::Point2F(cur_x, header_y), glayout.Get(), text_sec);
+                            }
+                        }
+                    }
+
+                    // Hairline dividers between header / row 0 / row 1 (FillRectangle: zero stroke tessellation)
+                    if (row_sep_br) {
+                        const float div0_y = header_y + kHeaderH;
+                        ctx.dc->FillRectangle(D2D1::RectF(inner_left, div0_y, inner_right, div0_y + 1.0f), row_sep_br);
+                        const float div1_y = div0_y + kDataRowH;
+                        ctx.dc->FillRectangle(D2D1::RectF(inner_left, div1_y, inner_right, div1_y + 1.0f), row_sep_br);
+                    }
+
+                    // Left row headers ("在以下时间后关闭屏幕" / "在以下时间后进入睡眠") + 4 aligned dropdown buttons
+                    for (size_t r_idx = 0; r_idx < 2u; ++r_idx) {
+                        const float r_y = header_y + kHeaderH + static_cast<float>(r_idx) * kDataRowH;
+                        const auto& row_hdr_cell = row.grid_cells[r_idx * 2u];
+                        if (text_pri) {
+                            if (auto rlayout = ctx.brushes->CreateTextLayout(
+                                    row_hdr_cell.label,
+                                    core::TextFormatRole::Body,
+                                    (std::max)(40.0f, gm.label_col_w - 10.0f),
+                                    kDataRowH,
+                                    true)) {
+                                rlayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                                ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, r_y), rlayout.Get(), text_pri);
+                            }
+                        }
+                        for (size_t col_idx = 0; col_idx < 2u; ++col_idx) {
+                            const size_t c = r_idx * 2u + col_idx;
+                            const auto& cell = row.grid_cells[c];
+                            const RectF brc = cell.btn_rect_dip.Offset(ox, oy);
+                            const bool hov = (hovered_.zone == HitTarget::Zone::GridCellButton &&
+                                              hovered_.primary_index == i && hovered_.secondary_index == c);
+                            const bool prs = (pressed_.zone == HitTarget::Zone::GridCellButton &&
+                                              pressed_.primary_index == i && pressed_.secondary_index == c);
+                            InlineActionBtn combo_visual{};
+                            combo_visual.label = cell.value_label;
+                            PaintInlineButton(ctx, combo_visual, brc, hov, prs, is_dark, under_modal);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Compute right-hand control left boundary so title/subtitle never overlap controls
+            float right_ctrl_left = card_right - 14.0f;
+            if (row.kind == RowKind::Segmented && !row.segment_rects_dip.empty()) {
+                const RectF first_seg = row.segment_rects_dip.front().Offset(ox, oy);
+                const RectF last_seg = row.segment_rects_dip.back().Offset(ox, oy);
+                right_ctrl_left = first_seg.left - 12.0f;
+
+                const D2D1_RECT_F track_rc = D2D1::RectF(
+                    first_seg.left - 3.0f,
+                    first_seg.top - 2.0f,
+                    last_seg.right + 3.0f,
+                    last_seg.bottom + 2.0f);
+                const D2D1_ROUNDED_RECT track_rr = D2D1::RoundedRect(track_rc, 6.0f, 6.0f);
+                const ColorRgba track_col = is_dark
+                    ? ColorRgba{0.0f, 0.0f, 0.0f, 0.26f}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, 0.055f};
+                if (auto* tbr = ctx.brushes->GetOrCreateSolidBrush(track_col)) {
+                    if (under_modal) ctx.dc->FillRectangle(track_rc, tbr);
+                    else ctx.dc->FillRoundedRectangle(track_rr, tbr);
+                }
+
+                for (size_t s = 0; s < row.segment_rects_dip.size(); ++s) {
+                    const RectF src = row.segment_rects_dip[s].Offset(ox, oy);
+                    const bool active = (s == row.active_segment);
+                    const bool hov = (hovered_.zone == HitTarget::Zone::RowSegment &&
+                                      hovered_.primary_index == i && hovered_.secondary_index == s);
+                    if (active || hov) {
+                        const ColorRgba seg_fill = active
+                            ? ctx.brushes->GetBrushColor(core::ThemeBrushRole::Accent)
+                            : (is_dark ? ColorRgba{1.0f, 1.0f, 1.0f, 0.08f}
+                                       : ColorRgba{0.0f, 0.0f, 0.0f, 0.06f});
+                        if (auto* sbr = ctx.brushes->GetOrCreateSolidBrush(seg_fill)) {
+                            const D2D1_RECT_F seg_rc = D2D1::RectF(src.left, src.top, src.right, src.bottom);
+                            if (under_modal) {
+                                ctx.dc->FillRectangle(seg_rc, sbr);
+                            } else {
+                                ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(seg_rc, 5.0f, 5.0f), sbr);
+                            }
+                        }
+                    }
+
+                    if (auto slayout = ctx.brushes->CreateTextLayout(
+                            row.segments[s],
+                            active ? core::TextFormatRole::Caption : core::TextFormatRole::Caption,
+                            src.Width(),
+                            src.Height(),
+                            true)) {
+                        slayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        slayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        auto* sfg = ctx.brushes->GetBrush(
+                            active ? core::ThemeBrushRole::AccentText : core::ThemeBrushRole::TextPrimary);
+                        if (sfg) {
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(src.left, src.top), slayout.Get(), sfg);
+                        }
+                    }
+                }
+            } else if (row.kind == RowKind::Toggle) {
+                const RectF trc = row.toggle_rect_dip.Offset(ox, oy);
+                right_ctrl_left = trc.left - 12.0f;
+                const bool hov = row.enabled &&
+                    (hovered_.zone == HitTarget::Zone::RowToggle && hovered_.primary_index == i);
+                PaintToggleSwitch(ctx, trc, row.toggle_on, hov, is_dark, under_modal, row.enabled);
+            } else if (!row.buttons.empty()) {
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    const RectF brc = row.buttons[b].hit_rect_dip.Offset(ox, oy);
+                    right_ctrl_left = (std::min)(right_ctrl_left, brc.left - 10.0f);
+                    const bool hov = (hovered_.zone == HitTarget::Zone::RowButton &&
+                                      hovered_.primary_index == i && hovered_.secondary_index == b);
+                    const bool prs = (pressed_.zone == HitTarget::Zone::RowButton &&
+                                      pressed_.primary_index == i && pressed_.secondary_index == b);
+                    PaintInlineButton(ctx, row.buttons[b], brc, hov, prs, is_dark, under_modal);
+                }
+            }
+
+            // Left title + optional badge + optional subtitle
+            const float text_x = card_left + 14.0f;
+            const float avail_text_w = (std::max)(40.0f, right_ctrl_left - text_x);
+            auto* text_dis = row.enabled ? nullptr : ctx.brushes->GetBrush(core::ThemeBrushRole::TextDisabled);
+            auto* row_title_br = row.enabled ? text_pri : (text_dis ? text_dis : text_sec);
+            auto* row_sub_br = row.enabled ? text_sec : (text_dis ? text_dis : text_sec);
+
+            if (row.subtitle.empty()) {
+                if (row_title_br) {
+                    if (auto tlayout = ctx.brushes->CreateTextLayout(
+                            row.title, core::TextFormatRole::Body, avail_text_w, row.height_dip, true)) {
+                        tlayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_top), tlayout.Get(), row_title_br);
+                    }
+                }
+            } else {
+                float title_used_w = 0.0f;
+                if (row_title_br) {
+                    if (auto tlayout = ctx.brushes->CreateTextLayout(
+                            row.title,
+                            core::TextFormatRole::Body,
+                            avail_text_w - (row.badge_text.empty() ? 0.0f : 74.0f),
+                            22.0f,
+                            true)) {
+                        tlayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_top + 8.0f), tlayout.Get(), row_title_br);
+                        DWRITE_TEXT_METRICS tm{};
+                        if (SUCCEEDED(tlayout->GetMetrics(&tm))) {
+                            title_used_w = tm.widthIncludingTrailingWhitespace;
+                        }
+                    }
+                }
+
+                if (!row.badge_text.empty()) {
+                    const float bx = text_x + title_used_w + 8.0f;
+                    const float bw = 64.0f;
+                    if (bx + bw <= right_ctrl_left) {
+                        const RectF badge_rc = RectF::FromXYWH(bx, row_top + 10.0f, bw, 18.0f);
+                        ColorRgba badge_bg = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Accent);
+                        badge_bg.a = is_dark ? 0.20f : 0.14f;
+                        if (auto* bbr = ctx.brushes->GetOrCreateSolidBrush(badge_bg)) {
+                            if (under_modal) {
+                                ctx.dc->FillRectangle(
+                                    D2D1::RectF(badge_rc.left, badge_rc.top, badge_rc.right, badge_rc.bottom),
+                                    bbr);
+                            } else {
+                                ctx.dc->FillRoundedRectangle(
+                                    D2D1::RoundedRect(
+                                        D2D1::RectF(badge_rc.left, badge_rc.top, badge_rc.right, badge_rc.bottom),
+                                        4.0f,
+                                        4.0f),
+                                    bbr);
+                            }
+                        }
+                        if (auto blayout = ctx.brushes->CreateTextLayout(
+                                row.badge_text, core::TextFormatRole::Caption, bw, 18.0f, false)) {
+                            blayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                            blayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                            if (auto* afg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
+                                ctx.dc->DrawTextLayout(
+                                    D2D1::Point2F(badge_rc.left, badge_rc.top), blayout.Get(), afg);
+                            }
+                        }
+                    }
+                }
+
+                if (row_sub_br) {
+                    if (auto slayout = ctx.brushes->CreateTextLayout(
+                            row.subtitle, core::TextFormatRole::Caption, avail_text_w, 18.0f, true)) {
+                        slayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_top + 31.0f), slayout.Get(), row_sub_br);
+                    }
+                }
+            }
+        }
+
+        // Right scrollbar thumb
+        if (HasScrollbar()) {
+            scrollbar_.Paint(
+                ctx,
+                GetScrollbarTrackRect(vp),
+                content_height_dip_,
+                vp.Height(),
+                scroll_y_dip_,
+                vp.right,
+                ui::ScrollbarStyle::kFlyoutRightInsetDip,
+                28.0f);
+        }
+
+        ctx.dc->PopAxisAlignedClip();
+    }
+
+    void PaintUninstallCardBody(
+        const ui::PaintContext& ctx,
+        const RectF& body_rc,
+        bool is_dark) const {
+        const auto ul = ComputeUninstallBodyLayout(body_rc);
+
+        const std::wstring_view desc = TrZhEn(
+            L"即将停止 LiteShell 并自动恢复 Windows 原生桌面与任务栏 (explorer.exe)。继续执行需要管理员提权。",
+            L"This will stop LiteShell and restore native Windows Explorer (explorer.exe). Administrator permission is required.");
+        if (auto dlayout = ctx.brushes->CreateTextLayout(
+                desc,
+                core::TextFormatRole::Body,
+                body_rc.Width(),
+                (std::max)(36.0f, ul.toggle_row_rc.top - body_rc.top - 6.0f),
+                false)) {
+            dlayout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextSecondary)) {
+                ctx.dc->DrawTextLayout(D2D1::Point2F(body_rc.left, body_rc.top), dlayout.Get(), fg);
+            }
+        }
+
+        // Keep user config row
+        const ColorRgba row_bg = is_dark
+            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.055f}
+            : ColorRgba{0.0f, 0.0f, 0.0f, 0.04f};
+        if (auto* rbr = ctx.brushes->GetOrCreateSolidBrush(row_bg)) {
+            ctx.dc->FillRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(
+                        ul.toggle_row_rc.left,
+                        ul.toggle_row_rc.top,
+                        ul.toggle_row_rc.right,
+                        ul.toggle_row_rc.bottom),
+                    6.0f,
+                    6.0f),
+                rbr);
+        }
+
+        const std::wstring_view keep_lbl = TrZhEn(
+            L"保留个人配置文件与固定项 (config / pinned)",
+            L"Keep personal TOML configs & pinned items");
+        if (auto klayout = ctx.brushes->CreateTextLayout(
+                keep_lbl,
+                core::TextFormatRole::Body,
+                (std::max)(40.0f, ul.toggle_pill_rc.left - ul.toggle_row_rc.left - 18.0f),
+                ul.toggle_row_rc.Height(),
+                true)) {
+            klayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
+                ctx.dc->DrawTextLayout(
+                    D2D1::Point2F(ul.toggle_row_rc.left + 12.0f, ul.toggle_row_rc.top),
+                    klayout.Get(),
+                    fg);
+            }
+        }
+
+        PaintToggleSwitch(
+            ctx,
+            ul.toggle_pill_rc,
+            owner_->keep_user_config_,
+            hovered_.zone == HitTarget::Zone::ModalKeepConfigToggle,
+            is_dark);
+
+        InlineActionBtn cancel_b{};
+        cancel_b.label = std::wstring(Tr(StringId::RunDialogCancel));
+        PaintInlineButton(
+            ctx,
+            cancel_b,
+            ul.cancel_btn_rc,
+            hovered_.zone == HitTarget::Zone::ModalCancelBtn,
+            pressed_.zone == HitTarget::Zone::ModalCancelBtn,
+            is_dark);
+
+        InlineActionBtn confirm_b{};
+        confirm_b.label = std::wstring(TrZhEn(L"确认卸载", L"Uninstall"));
+        confirm_b.icon = core::FluentIconGlyph::Delete;
+        confirm_b.danger = true;
+        PaintInlineButton(
+            ctx,
+            confirm_b,
+            ul.confirm_btn_rc,
+            hovered_.zone == HitTarget::Zone::ModalConfirmBtn,
+            pressed_.zone == HitTarget::Zone::ModalConfirmBtn,
+            is_dark);
+    }
+
+    void PaintSimpleConfirmBody(
+        const ui::PaintContext& ctx,
+        const RectF& body_rc,
+        std::wstring_view desc_text,
+        std::wstring_view cancel_label,
+        std::wstring_view confirm_label,
+        core::FluentIconGlyph confirm_icon,
+        bool confirm_danger,
+        bool confirm_accent,
+        bool is_dark) const {
+        const auto sl = ComputeSimpleConfirmLayout(body_rc);
+
+        if (auto dlayout = ctx.brushes->CreateTextLayout(
+                desc_text,
+                core::TextFormatRole::Body,
+                body_rc.Width(),
+                (std::max)(36.0f, sl.confirm_btn_rc.top - body_rc.top - 8.0f),
+                false)) {
+            dlayout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextSecondary)) {
+                ctx.dc->DrawTextLayout(D2D1::Point2F(body_rc.left, body_rc.top), dlayout.Get(), fg);
+            }
+        }
+
+        InlineActionBtn cancel_b{};
+        cancel_b.label.assign(cancel_label);
+        PaintInlineButton(
+            ctx,
+            cancel_b,
+            sl.cancel_btn_rc,
+            hovered_.zone == HitTarget::Zone::ModalCancelBtn,
+            pressed_.zone == HitTarget::Zone::ModalCancelBtn,
+            is_dark);
+
+        InlineActionBtn confirm_b{};
+        confirm_b.label.assign(confirm_label);
+        confirm_b.icon = confirm_icon;
+        confirm_b.danger = confirm_danger;
+        confirm_b.accent = confirm_accent;
+        PaintInlineButton(
+            ctx,
+            confirm_b,
+            sl.confirm_btn_rc,
+            hovered_.zone == HitTarget::Zone::ModalConfirmBtn,
+            pressed_.zone == HitTarget::Zone::ModalConfirmBtn,
+            is_dark);
+    }
+
+    void PaintColorPickerModal(
+        const ui::PaintContext& ctx,
+        const RectF& local,
+        bool is_dark) const {
+        const ColorPickerLayout cp = ComputeColorPickerLayout(local);
+        const RectF& card = cp.card_rc;
+
+        // 12 DIP rounded Fluent modal card (single FillRoundedRectangle; zero extra outer rim curve)
+        const ColorRgba card_bg = is_dark
+            ? ColorRgba{0.15f, 0.15f, 0.17f, 0.99f}
+            : ColorRgba{0.985f, 0.985f, 0.992f, 0.99f};
+        if (auto* cbr = ctx.brushes->GetOrCreateSolidBrush(card_bg)) {
+            ctx.dc->FillRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(card.left, card.top, card.right, card.bottom),
+                    12.0f,
+                    12.0f),
+                cbr);
+        }
+
+        // 1. Header title + live color preview swatch
+        const std::wstring_view title =
+            (owner_->color_picker_target_ == ColorPickerTarget::SolidWallpaper)
+                ? TrZhEn(L"选择背景纯色", L"Choose background color")
+                : TrZhEn(L"选择主题色", L"Choose accent color");
+        if (auto hlayout = ctx.brushes->CreateTextLayout(
+                title, core::TextFormatRole::Subtitle, cp.title_rc.Width(), cp.title_rc.Height(), true)) {
+            hlayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
+                ctx.dc->DrawTextLayout(D2D1::Point2F(cp.title_rc.left, cp.title_rc.top), hlayout.Get(), fg);
+            }
+        }
+
+        const ColorRgba cur_opaque{picker_current_color_.r, picker_current_color_.g, picker_current_color_.b, 1.0f};
+        const ColorRgba frame_bd = is_dark
+            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.22f}
+            : ColorRgba{0.0f, 0.0f, 0.0f, 0.16f};
+        // Crisp FillRectangle preview swatch (zero curved primitives)
+        if (auto* pbbr = ctx.brushes->GetOrCreateSolidBrush(frame_bd)) {
+            ctx.dc->FillRectangle(
+                D2D1::RectF(
+                    cp.preview_rc.left - 1.0f,
+                    cp.preview_rc.top - 1.0f,
+                    cp.preview_rc.right + 1.0f,
+                    cp.preview_rc.bottom + 1.0f),
+                pbbr);
+        }
+        if (auto* pbr = ctx.brushes->GetOrCreateSolidBrush(cur_opaque)) {
+            ctx.dc->FillRectangle(
+                D2D1::RectF(cp.preview_rc.left, cp.preview_rc.top, cp.preview_rc.right, cp.preview_rc.bottom),
+                pbr);
+        }
+
+        // 2. 2D Saturation x Value (SV) Gradient Square via pure FillRectangle GPU quad path
+        const D2D1_RECT_F sv_rc = D2D1::RectF(cp.sv_rect.left, cp.sv_rect.top, cp.sv_rect.right, cp.sv_rect.bottom);
+        {
+            if (auto* bbr = ctx.brushes->GetOrCreateSolidBrush(frame_bd)) {
+                ctx.dc->FillRectangle(
+                    D2D1::RectF(sv_rc.left - 1.0f, sv_rc.top - 1.0f, sv_rc.right + 1.0f, sv_rc.bottom + 1.0f),
+                    bbr);
+            }
+
+            const ColorRgba pure_hue = HsvToRgb(picker_h_, 1.0f, 1.0f);
+            const D2D1_GRADIENT_STOP h_stops[2] = {
+                {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)},
+                {1.0f, D2D1::ColorF(pure_hue.r, pure_hue.g, pure_hue.b, 1.0f)},
+            };
+            Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> h_col;
+            if (SUCCEEDED(ctx.dc->CreateGradientStopCollection(
+                    h_stops, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &h_col))) {
+                Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> h_br;
+                if (SUCCEEDED(ctx.dc->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(
+                            D2D1::Point2F(sv_rc.left, sv_rc.top),
+                            D2D1::Point2F(sv_rc.right, sv_rc.top)),
+                        h_col.Get(),
+                        &h_br))) {
+                    ctx.dc->FillRectangle(sv_rc, h_br.Get());
+                }
+            }
+
+            if (!picker_v_stops_) {
+                const D2D1_GRADIENT_STOP v_stops[2] = {
+                    {0.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f)},
+                    {1.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f)},
+                };
+                ctx.dc->CreateGradientStopCollection(
+                    v_stops, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &picker_v_stops_);
+            }
+            if (picker_v_stops_) {
+                Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> v_br;
+                if (SUCCEEDED(ctx.dc->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(
+                            D2D1::Point2F(sv_rc.left, sv_rc.top),
+                            D2D1::Point2F(sv_rc.left, sv_rc.bottom)),
+                        picker_v_stops_.Get(),
+                        &v_br))) {
+                    ctx.dc->FillRectangle(sv_rc, v_br.Get());
+                }
+            }
+
+            // SV circular thumb via Segoe Fluent Icons CircleFill (0xEA3B) glyph atlas (0 curved primitives)
+            const float tx = cp.sv_rect.left + std::clamp(picker_s_, 0.0f, 1.0f) * cp.sv_rect.Width();
+            const float ty = cp.sv_rect.top + (1.0f - std::clamp(picker_v_, 0.0f, 1.0f)) * cp.sv_rect.Height();
+            const RectF thumb_box = RectF::FromXYWH(tx - 12.0f, ty - 12.0f, 24.0f, 24.0f);
+            if (auto* sh_br = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{0.0f, 0.0f, 0.0f, 0.42f})) {
+                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, thumb_box, sh_br, 18.0f);
+            }
+            if (auto* ring_br = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{1.0f, 1.0f, 1.0f, 0.96f})) {
+                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, thumb_box, ring_br, 15.5f);
+            }
+            if (auto* fill_br = ctx.brushes->GetOrCreateSolidBrush(cur_opaque)) {
+                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, thumb_box, fill_br, 11.0f);
+            }
+        }
+
+        // 3. Hue Spectrum Bar (cached 7-stop rainbow gradient via FillRectangle GPU quad path)
+        {
+            const D2D1_RECT_F hue_rc = D2D1::RectF(
+                cp.hue_rect.left, cp.hue_rect.top, cp.hue_rect.right, cp.hue_rect.bottom);
+            if (auto* bbr = ctx.brushes->GetOrCreateSolidBrush(frame_bd)) {
+                ctx.dc->FillRectangle(
+                    D2D1::RectF(hue_rc.left - 1.0f, hue_rc.top - 1.0f, hue_rc.right + 1.0f, hue_rc.bottom + 1.0f),
+                    bbr);
+            }
+            if (!picker_hue_stops_) {
+                const D2D1_GRADIENT_STOP hue_stops[7] = {
+                    {0.0f / 6.0f, D2D1::ColorF(1.0f, 0.0f, 0.0f, 1.0f)},
+                    {1.0f / 6.0f, D2D1::ColorF(1.0f, 1.0f, 0.0f, 1.0f)},
+                    {2.0f / 6.0f, D2D1::ColorF(0.0f, 1.0f, 0.0f, 1.0f)},
+                    {3.0f / 6.0f, D2D1::ColorF(0.0f, 1.0f, 1.0f, 1.0f)},
+                    {4.0f / 6.0f, D2D1::ColorF(0.0f, 0.0f, 1.0f, 1.0f)},
+                    {5.0f / 6.0f, D2D1::ColorF(1.0f, 0.0f, 1.0f, 1.0f)},
+                    {6.0f / 6.0f, D2D1::ColorF(1.0f, 0.0f, 0.0f, 1.0f)},
+                };
+                ctx.dc->CreateGradientStopCollection(
+                    hue_stops, 7, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &picker_hue_stops_);
+            }
+            if (picker_hue_stops_) {
+                Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> hue_br;
+                if (SUCCEEDED(ctx.dc->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(
+                            D2D1::Point2F(hue_rc.left, hue_rc.top),
+                            D2D1::Point2F(hue_rc.right, hue_rc.top)),
+                        picker_hue_stops_.Get(),
+                        &hue_br))) {
+                    ctx.dc->FillRectangle(hue_rc, hue_br.Get());
+                }
+            }
+
+            // Hue draggable thumb via CircleFill (0xEA3B) glyph atlas (0 curved primitives)
+            const float hx = cp.hue_rect.left + std::clamp(picker_h_ / 360.0f, 0.0f, 1.0f) * cp.hue_rect.Width();
+            const float hy = cp.hue_rect.Center().y;
+            const RectF hbox = RectF::FromXYWH(hx - 12.0f, hy - 12.0f, 24.0f, 24.0f);
+            const ColorRgba pure_hue = HsvToRgb(picker_h_, 1.0f, 1.0f);
+            if (auto* sh_br = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{0.0f, 0.0f, 0.0f, 0.40f})) {
+                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, hbox, sh_br, 17.5f);
+            }
+            if (auto* ring_br = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{1.0f, 1.0f, 1.0f, 0.96f})) {
+                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, hbox, ring_br, 15.0f);
+            }
+            if (auto* fill_br = ctx.brushes->GetOrCreateSolidBrush(pure_hue)) {
+                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, hbox, fill_br, 10.5f);
+            }
+        }
+
+        // 4. Input labels above the 4 child InlineEditBox widgets (HEX | R | G | B)
+        if (auto* lbl_br = ctx.brushes->GetBrush(core::ThemeBrushRole::TextSecondary)) {
+            auto draw_lbl = [&](const RectF& lrc, std::wstring_view text, DWRITE_TEXT_ALIGNMENT align) {
+                if (auto layout = ctx.brushes->CreateTextLayout(
+                        text, core::TextFormatRole::Caption, lrc.Width(), lrc.Height(), false)) {
+                    layout->SetTextAlignment(align);
+                    layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    ctx.dc->DrawTextLayout(D2D1::Point2F(lrc.left, lrc.top), layout.Get(), lbl_br);
+                }
+            };
+            draw_lbl(cp.hex_label_rc, L"HEX", DWRITE_TEXT_ALIGNMENT_LEADING);
+            draw_lbl(cp.r_label_rc, L"R", DWRITE_TEXT_ALIGNMENT_CENTER);
+            draw_lbl(cp.g_label_rc, L"G", DWRITE_TEXT_ALIGNMENT_CENTER);
+            draw_lbl(cp.b_label_rc, L"B", DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+
+        // 5. Compact 8-preset strip via CircleFill (0xEA3B) glyph atlas (0 curved primitives)
+        const auto& presets = (owner_->color_picker_target_ == ColorPickerTarget::AccentColor)
+            ? GetAccentColorPresets()
+            : GetSolidWallpaperPresets();
+        for (size_t p = 0; p < presets.size(); ++p) {
+            const RectF prc = cp.preset_rects[p];
+            const ColorRgba sw = presets[p];
+            const bool active = SameRgbBytes(sw, picker_current_color_);
+            const bool hov = (hovered_.zone == HitTarget::Zone::ColorPickerPreset &&
+                              hovered_.primary_index == p);
+            const RectF pbox = RectF::FromXYWH(
+                prc.left - 4.0f, prc.top - 4.0f, prc.Width() + 8.0f, prc.Height() + 8.0f);
+            const float d_base = prc.Height();
+
+            if (active) {
+                const ColorRgba outer_col = is_dark
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, 0.92f}
+                    : ColorRgba{0.10f, 0.10f, 0.10f, 0.88f};
+                if (auto* obr = ctx.brushes->GetOrCreateSolidBrush(outer_col)) {
+                    ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, pbox, obr, d_base + 5.5f);
+                }
+                if (auto* cbr = ctx.brushes->GetOrCreateSolidBrush(card_bg)) {
+                    ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, pbox, cbr, d_base + 2.5f);
+                }
+            } else if (hov) {
+                const ColorRgba hov_col = is_dark
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, 0.45f}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, 0.32f};
+                if (auto* hbr = ctx.brushes->GetOrCreateSolidBrush(hov_col)) {
+                    ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, pbox, hbr, d_base + 3.0f);
+                }
+            }
+            if (auto* fbr = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{sw.r, sw.g, sw.b, 1.0f})) {
+                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, pbox, fbr, d_base);
+            }
+        }
+
+        // 6. Footer buttons (Cancel / Apply)
+        InlineActionBtn cancel_b{};
+        cancel_b.label = std::wstring(Tr(StringId::RunDialogCancel));
+        PaintInlineButton(
+            ctx,
+            cancel_b,
+            cp.cancel_btn_rc,
+            hovered_.zone == HitTarget::Zone::ModalCancelBtn,
+            pressed_.zone == HitTarget::Zone::ModalCancelBtn,
+            is_dark);
+
+        InlineActionBtn apply_b{};
+        apply_b.label = std::wstring(TrZhEn(L"应用", L"Apply"));
+        apply_b.icon = core::FluentIconGlyph::CheckMark;
+        apply_b.accent = true;
+        PaintInlineButton(
+            ctx,
+            apply_b,
+            cp.apply_btn_rc,
+            hovered_.zone == HitTarget::Zone::ModalConfirmBtn,
+            pressed_.zone == HitTarget::Zone::ModalConfirmBtn,
+            is_dark);
+    }
+
+    void PaintModalOverlay(
+        const ui::PaintContext& ctx,
+        const RectF& local,
+        bool is_dark) const {
+        // FillRectangle scrim (DWM clips outer window corners; zero extra curve primitive)
+        if (auto* scrim = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{0.0f, 0.0f, 0.0f, 0.46f})) {
+            ctx.dc->FillRectangle(D2D1::RectF(0.0f, 0.0f, local.Width(), local.Height()), scrim);
+        }
+
+        if (owner_->active_modal_ == OverlayModalKind::ColorPicker) {
+            PaintColorPickerModal(ctx, local, is_dark);
+            return;
+        }
+
+        const RectF card = GetModalCardRect(local);
+        const ColorRgba card_bg = is_dark
+            ? ColorRgba{0.16f, 0.16f, 0.18f, 0.98f}
+            : ColorRgba{0.98f, 0.98f, 0.99f, 0.98f};
+        const D2D1_ROUNDED_RECT crr = D2D1::RoundedRect(
+            D2D1::RectF(card.left, card.top, card.right, card.bottom), 8.0f, 8.0f);
+        if (auto* cbr = ctx.brushes->GetOrCreateSolidBrush(card_bg)) {
+            ctx.dc->FillRoundedRectangle(crr, cbr);
+        }
+
+        std::wstring_view hdr_text;
+        if (owner_->active_modal_ == OverlayModalKind::ResolutionRevertConfirm) {
+            hdr_text = TrZhEn(L"保留这些显示设置吗？", L"Keep these display settings?");
+        } else if (owner_->active_modal_ == OverlayModalKind::RestoreDefaultsConfirm) {
+            hdr_text = TrZhEn(L"确认恢复默认配置？", L"Restore default settings?");
+        } else {
+            hdr_text = TrZhEn(L"确认卸载 LiteShell？", L"Uninstall LiteShell?");
+        }
+
+        if (auto hlayout = ctx.brushes->CreateTextLayout(
+                hdr_text, core::TextFormatRole::Subtitle, card.Width() - 36.0f, 26.0f, true)) {
+            if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
+                ctx.dc->DrawTextLayout(D2D1::Point2F(card.left + 18.0f, card.top + 14.0f), hlayout.Get(), fg);
+            }
+        }
+
+        const RectF inner{card.left + 18.0f, card.top + 44.0f, card.right - 18.0f, card.bottom - 16.0f};
+        if (owner_->active_modal_ == OverlayModalKind::UninstallConfirm) {
+            PaintUninstallCardBody(ctx, inner, is_dark);
+        } else if (owner_->active_modal_ == OverlayModalKind::ResolutionRevertConfirm) {
+            const int32_t sec = (std::max)(1, owner_->resolution_revert_seconds_);
+            const std::wstring desc = I18n::IsEnglish()
+                ? std::format(
+                      L"Display settings have been updated. Click 'Keep changes' if the screen looks right, or they will automatically revert in {} seconds.",
+                      sec)
+                : ZhUiStr(std::format(
+                      L"显示设置已更新。如果画面显示正常请点击“保留更改”，否则将在 {} 秒后自动还原为原设置。",
+                      sec));
+            PaintSimpleConfirmBody(
+                ctx,
+                inner,
+                desc,
+                TrZhEn(L"还原设置", L"Revert"),
+                TrZhEn(L"保留更改", L"Keep changes"),
+                core::FluentIconGlyph::CheckMark,
+                false,
+                true,
+                is_dark);
+        } else if (owner_->active_modal_ == OverlayModalKind::RestoreDefaultsConfirm) {
+            const std::wstring_view desc = TrZhEn(
+                L"将常规与外观配置重置为初始默认值，同时保留当前壁纸与固定项，是否继续？",
+                L"Reset general and appearance settings to defaults while keeping your wallpaper and pinned items?");
+            PaintSimpleConfirmBody(
+                ctx,
+                inner,
+                desc,
+                Tr(StringId::RunDialogCancel),
+                TrZhEn(L"确认恢复", L"Restore"),
+                core::FluentIconGlyph::Refresh,
+                true,
+                false,
+                is_dark);
+        }
+    }
+
+    SettingsDialogWindow* owner_ = nullptr;
+    std::vector<SettingRow> rows_;
+    float content_height_dip_ = 0.0f;
+    float scroll_y_dip_ = 0.0f;
+
+    // In-app Fluent Color Picker modal state
+    float picker_h_ = 206.0f;
+    float picker_s_ = 1.0f;
+    float picker_v_ = 0.83f;
+    ColorRgba picker_initial_color_{};
+    ColorRgba picker_current_color_{};
+    bool dragging_sv_ = false;
+    bool dragging_hue_ = false;
+    bool syncing_picker_inputs_ = false;
+    std::shared_ptr<ui::InlineEditBox> picker_hex_edit_;
+    std::shared_ptr<ui::InlineEditBox> picker_r_edit_;
+    std::shared_ptr<ui::InlineEditBox> picker_g_edit_;
+    std::shared_ptr<ui::InlineEditBox> picker_b_edit_;
+    mutable Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> picker_v_stops_;
+    mutable Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> picker_hue_stops_;
+
+    HitTarget hovered_{};
+    HitTarget pressed_{};
+    ui::InlineVerticalScrollbar scrollbar_;
+};
+
+// ============================================================================
+// SettingsDialogWindow Implementation
+// ============================================================================
+
+SettingsDialogWindow::SettingsDialogWindow() = default;
+
+SettingsDialogWindow::~SettingsDialogWindow() noexcept {
+    Shutdown();
+}
+
+bool SettingsDialogWindow::Initialize(const ShellHostContext& ctx) {
+    ctx_ = ctx;
+    alive_token_ = std::make_shared<AsyncLifetime>();
+    return true;
+}
+
+void SettingsDialogWindow::Shutdown() noexcept {
+    if (has_pending_resolution_revert_) {
+        RevertPendingResolutionChange();
+    }
+
+    if (alive_token_) {
+        alive_token_->alive.store(false, std::memory_order_release);
+        alive_token_.reset();
+    }
+
+    ++lifecycle_seq_;
+    is_visible_ = false;
+    is_opening_ = false;
+    is_dragging_window_ = false;
+    browse_modal_open_ = false;
+    active_modal_ = OverlayModalKind::None;
+
+    if (IsValid()) {
+        ::KillTimer(GetHwnd(), kResolutionRevertTimerId);
+        ui::PopupMenuWindow::Shared().DismissIfOwnedBy(GetHwnd());
+        Hide();
+    }
+
+    displays_.clear();
+    displays_.shrink_to_fit();
+    ReleaseIdleWindowAndWidgets();
+}
+
+void SettingsDialogWindow::ShowSettings(
+    HMONITOR preferred_monitor,
+    std::optional<NavTab> target_tab) {
+    (void)OpenInternal(DialogMode::FullSettings, preferred_monitor, target_tab);
+}
+
+void SettingsDialogWindow::ShowUninstallConfirm(HMONITOR preferred_monitor) {
+    if (is_visible_ && IsValid() && mode_ == DialogMode::FullSettings) {
+        if (has_pending_resolution_revert_) {
+            RevertPendingResolutionChange();
+        }
+        keep_user_config_ = false;
+        active_modal_ = OverlayModalKind::UninstallConfirm;
+        if (root_widget_) {
+            root_widget_->SetColorPickerInputsVisible(false);
+            root_widget_->Invalidate();
+        }
+        if (surface_.IsValid()) {
+            widget_host_.RenderToSurface();
+        }
+        (void)ForceActivateWindow(GetHwnd());
+        return;
+    }
+
+    (void)OpenInternal(DialogMode::StandaloneUninstall, preferred_monitor);
+}
+
+void SettingsDialogWindow::ToggleSettings(
+    HMONITOR preferred_monitor,
+    std::optional<NavTab> target_tab) {
+    if (is_visible_ && mode_ == DialogMode::FullSettings &&
+        (!target_tab.has_value() || active_tab_ == *target_tab)) {
+        HideDialog(true);
+    } else {
+        ShowSettings(preferred_monitor, target_tab);
+    }
+}
+
+bool SettingsDialogWindow::OpenInternal(
+    DialogMode desired_mode,
+    HMONITOR preferred_monitor,
+    std::optional<NavTab> target_tab) {
+    if (browse_modal_open_) {
+        if (IsValid()) {
+            (void)ForceActivateWindow(GetHwnd());
+        }
+        return true;
+    }
+
+    ++lifecycle_seq_;
+    pending_teardown_seq_ = 0;
+    is_opening_ = true;
+    uninstall_launched_ = false;
+
+    const bool mode_changed = (mode_ != desired_mode);
+    const bool has_target_tab =
+        (desired_mode == DialogMode::FullSettings && target_tab.has_value());
+    const bool tab_changed = has_target_tab && (active_tab_ != *target_tab);
+    if ((mode_changed || tab_changed) && has_pending_resolution_revert_) {
+        RevertPendingResolutionChange();
+    }
+    mode_ = desired_mode;
+    if (tab_changed) {
+        active_tab_ = *target_tab;
+    }
+    if (mode_ == DialogMode::StandaloneUninstall) {
+        keep_user_config_ = false;
+        active_modal_ = OverlayModalKind::None;
+        if (root_widget_) {
+            root_widget_->SetColorPickerInputsVisible(false);
+        }
+    } else if (mode_changed || tab_changed ||
+               (has_target_tab && active_modal_ != OverlayModalKind::None &&
+                active_modal_ != OverlayModalKind::ResolutionRevertConfirm)) {
+        active_modal_ = OverlayModalKind::None;
+        if (root_widget_) {
+            root_widget_->SetColorPickerInputsVisible(false);
+        }
+    }
+
+    if (mode_changed || !is_visible_) {
+        user_dragged_position_ = false;
+    }
+
+    active_monitor_ = ResolveTargetMonitor(preferred_monitor);
+    uint32_t target_dpi = kDefaultSystemDpi;
+    const RectI centered_bounds = ComputeCenteredBounds(active_monitor_, mode_, target_dpi);
+
+    if (!EnsureWindowAndSurface(centered_bounds, target_dpi)) {
+        is_opening_ = false;
+        return false;
+    }
+
+    if (mode_ == DialogMode::FullSettings) {
+        if (active_tab_ == NavTab::Display) {
+            RefreshDisplaySnapshots();
+        } else if (active_tab_ == NavTab::System) {
+            RefreshSystemAndPowerSnapshots();
+        }
+    }
+
+    if (!user_dragged_position_ || mode_changed) {
+        ApplyWindowGeometryForCurrentState();
+    }
+
+    if (root_widget_) {
+        if (mode_changed || tab_changed) {
+            root_widget_->ResetScroll();
+        }
+        root_widget_->RebuildRows();
+    }
+
+    const wchar_t* win_title = (mode_ == DialogMode::StandaloneUninstall)
+        ? TrZhEnC(L"卸载 LiteShell", L"Uninstall LiteShell")
+        : TrZhEnC(L"LiteShell 设置", L"LiteShell Settings");
+    ::SetWindowTextW(GetHwnd(), win_title);
+
+    is_visible_ = true;
+    Show(SW_SHOW);
+    SetZOrder(HWND_TOPMOST);
+    (void)ForceActivateWindow(GetHwnd());
+    ::SetFocus(GetHwnd());
+
+    surface_.Invalidate();
+    widget_host_.RenderToSurface();
+
+    is_opening_ = false;
+
+    if (visibility_changed_cb_) {
+        visibility_changed_cb_(true, active_monitor_);
+    }
+    return true;
+}
+
+void SettingsDialogWindow::HideDialog(bool notify_bus) {
+    if (!is_visible_ && !IsValid()) {
+        return;
+    }
+
+    if (has_pending_resolution_revert_) {
+        RevertPendingResolutionChange();
+    }
+
+    if (is_dragging_window_) {
+        is_dragging_window_ = false;
+        if (::GetCapture() == GetHwnd()) {
+            ::ReleaseCapture();
+        }
+    }
+
+    is_visible_ = false;
+    is_opening_ = false;
+    active_modal_ = OverlayModalKind::None;
+    user_dragged_position_ = false;
+    if (root_widget_) {
+        root_widget_->SetColorPickerInputsVisible(false);
+    }
+
+    if (IsValid()) {
+        ::KillTimer(GetHwnd(), kResolutionRevertTimerId);
+        ui::PopupMenuWindow::Shared().DismissIfOwnedBy(GetHwnd());
+        Hide();
+    }
+
+    TrimResources();
+
+    if (notify_bus && visibility_changed_cb_) {
+        visibility_changed_cb_(false, active_monitor_);
+    }
+}
+
+bool SettingsDialogWindow::EnsureWindowAndSurface(
+    const RectI& initial_bounds_px,
+    uint32_t initial_dpi) {
+    if (IsValid() && surface_.IsValid() && root_widget_ != nullptr) {
+        return true;
+    }
+
+    const uint32_t fallback_dpi = (initial_dpi > 0) ? initial_dpi : kDefaultSystemDpi;
+
+    if (!IsValid()) {
+        os::WindowCreateParams params{};
+        params.class_name = kSettingsDialogWindowClass;
+        params.window_name = TrZhEnC(L"LiteShell 设置", L"LiteShell Settings");
+        params.style = WS_POPUP;
+        params.ex_style = WS_EX_TOPMOST | WS_EX_APPWINDOW;
+        params.bounds = !initial_bounds_px.IsEmpty()
+                            ? initial_bounds_px
+                            : RectI::FromXYWH(
+                                  0,
+                                  0,
+                                  DipToPhysical(kSettingsWidthDip, fallback_dpi),
+                                  DipToPhysical(kSettingsHeightDip, fallback_dpi));
+
+        if (!Create(params)) {
+            return false;
+        }
+        (void)SetCornerPreference(os::WindowCornerMode::Round);
+    }
+
+    if (!surface_.IsValid()) {
+        const SizeI client_px = GetClientSizePx();
+        const uint32_t surf_dpi = (initial_dpi > 0) ? initial_dpi : GetDpi();
+        if (!surface_.Initialize(
+                ctx_.renderEngine,
+                GetHwnd(),
+                (std::max)(1, client_px.width),
+                (std::max)(1, client_px.height),
+                surf_dpi)) {
+            Destroy();
+            return false;
+        }
+    }
+
+    widget_host_.BindWindowAndSurface(
+        GetHwnd(),
+        &surface_,
+        ctx_.renderEngine,
+        ctx_.brushFontCache,
+        ctx_.texturePool);
+    widget_host_.SetDpi(surface_.GetDpi());
+    widget_host_.SetInvalidateCallback([this](const RectF&) {
+        if (IsValid() && is_visible_) {
+            ::InvalidateRect(GetHwnd(), nullptr, FALSE);
+        }
+    });
+
+    if (!root_widget_) {
+        root_widget_ = std::make_shared<SettingsRootWidget>(this);
+        widget_host_.SetRootWidget(root_widget_);
+        widget_host_.UpdateLayout(surface_.GetSizeDip());
+    }
+
+    RefreshThemeAndMaterial();
+    return true;
+}
+
+void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
+    if (is_visible_ || is_opening_ || browse_modal_open_ || is_dragging_window_ || in_paint_) {
+        return;
+    }
+
+    widget_host_.SuspendAnimationTimer();
+    widget_host_.GetAnimations().CancelAll(false);
+    widget_host_.SetFocusedWidget(nullptr);
+    widget_host_.SetRootWidget(nullptr);
+    if (root_widget_) {
+        root_widget_->ClearAllRows();
+        root_widget_.reset();
+    }
+    widget_host_.SetInvalidateCallback(nullptr);
+    widget_host_.BindWindowAndSurface(nullptr, nullptr, nullptr, nullptr, nullptr);
+
+    displays_.clear();
+    displays_.shrink_to_fit();
+
+    surface_.Shutdown();
+    Destroy();
+    backdrop_active_ = false;
+
+    if (used_shell_file_dialog_) {
+        used_shell_file_dialog_ = false;
+        winrt::clear_factory_cache();
+        ::CoFreeUnusedLibrariesEx(0, 0);
+    }
+
+    if (ctx_.renderEngine != nullptr) {
+        ctx_.renderEngine->TrimDxgiDevice();
+    }
+}
+
+void SettingsDialogWindow::ScheduleIdleTeardown() noexcept {
+    if ((!IsValid() && root_widget_ == nullptr && !surface_.IsValid()) ||
+        ctx_.eventBus == nullptr || !alive_token_) {
+        return;
+    }
+    if (lifecycle_seq_ == 0) {
+        ++lifecycle_seq_;
+    }
+    if (pending_teardown_seq_ != lifecycle_seq_) {
+        const uint64_t expected_seq = lifecycle_seq_;
+        pending_teardown_seq_ = expected_seq;
+        ctx_.eventBus->PostCallbackToMainThread(
+            [this, alive = alive_token_, expected_seq]() noexcept {
+                if (alive && alive->alive.load(std::memory_order_acquire) &&
+                    expected_seq == lifecycle_seq_) {
+                    ReleaseIdleWindowAndWidgets();
+                }
+            });
+    }
+}
+
+void SettingsDialogWindow::TrimResources() {
+    if (is_visible_ || is_opening_ || browse_modal_open_) {
+        return;
+    }
+
+    widget_host_.SuspendAnimationTimer();
+    displays_.clear();
+    displays_.shrink_to_fit();
+    if (root_widget_) {
+        root_widget_->ClearAllRows();
+    }
+    if (!in_paint_) {
+        surface_.SuspendSurfaceResources();
+        if (ctx_.renderEngine != nullptr) {
+            ctx_.renderEngine->TrimDxgiDevice();
+        }
+    }
+    ScheduleIdleTeardown();
+}
+
+void SettingsDialogWindow::OnConfigReloaded(ConfigReloadDomain /*domain_mask*/) {
+    if (!is_visible_ || !IsValid()) {
+        return;
+    }
+    const wchar_t* win_title = (mode_ == DialogMode::StandaloneUninstall)
+        ? TrZhEnC(L"卸载 LiteShell", L"Uninstall LiteShell")
+        : TrZhEnC(L"LiteShell 设置", L"LiteShell Settings");
+    ::SetWindowTextW(GetHwnd(), win_title);
+
+    if (root_widget_) {
+        root_widget_->RebuildRows();
+    }
+    if (surface_.IsValid()) {
+        surface_.Invalidate();
+        widget_host_.RenderToSurface();
+    }
+}
+
+void SettingsDialogWindow::RefreshThemeAndMaterial() {
+    if (!IsValid()) {
+        return;
+    }
+
+    if (ctx_.themeManager != nullptr) {
+        const auto theme = ctx_.themeManager->GetResolvedTheme();
+        corner_radius_dip_ = std::clamp(theme.corner_radius_dip, 0.0f, 24.0f);
+        backdrop_active_ =
+            ctx_.themeManager->ApplyWindowMaterial(GetHwnd(), core::ShellSurfaceKind::Flyout, true);
+    } else {
+        (void)SetCornerPreference(os::WindowCornerMode::Round);
+    }
+
+    if (is_visible_ && root_widget_) {
+        root_widget_->RebuildRows();
+    }
+    if (is_visible_ && surface_.IsValid()) {
+        surface_.Invalidate();
+        widget_host_.RenderToSurface();
+    }
+}
+
+void SettingsDialogWindow::OnDeviceLostRecovered() {
+    if (!surface_.IsValid()) {
+        return;
+    }
+    surface_.RecreateSurfaceResources();
+    widget_host_.UpdateLayout(surface_.GetSizeDip());
+    if (root_widget_) {
+        root_widget_->Invalidate();
+    }
+    surface_.Invalidate();
+    if (is_visible_) {
+        widget_host_.RenderToSurface();
+    }
+}
+
+void SettingsDialogWindow::OnDisplayTopologyChanged() {
+    if (!is_visible_ || !IsValid()) {
+        return;
+    }
+    if (mode_ == DialogMode::FullSettings && active_tab_ == NavTab::Display) {
+        RefreshDisplaySnapshots();
+        if (root_widget_) {
+            root_widget_->RebuildRows();
+        }
+    }
+    RepositionOnActiveMonitor();
+}
+
+HMONITOR SettingsDialogWindow::ResolveTargetMonitor(HMONITOR preferred_monitor) const noexcept {
+    if (preferred_monitor != nullptr) {
+        MONITORINFO mi{sizeof(mi)};
+        if (::GetMonitorInfoW(preferred_monitor, &mi) != FALSE) {
+            return preferred_monitor;
+        }
+    }
+    POINT pt{0, 0};
+    ::GetCursorPos(&pt);
+    return ::MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+}
+
+RectI SettingsDialogWindow::ComputeCenteredBounds(
+    HMONITOR target_monitor,
+    DialogMode mode,
+    uint32_t& out_dpi) const noexcept {
+    RectI work_rect{};
+    out_dpi = GetDpiForMonitorSafe(target_monitor);
+
+    if (ctx_.workAreaMgr != nullptr && target_monitor != nullptr) {
+        if (const auto* mon = ctx_.workAreaMgr->FindMonitor(target_monitor)) {
+            work_rect = mon->work_area_rect;
+            out_dpi = mon->dpi;
+        }
+    }
+    if (work_rect.IsEmpty() && target_monitor != nullptr) {
+        MONITORINFO mi{sizeof(mi)};
+        if (::GetMonitorInfoW(target_monitor, &mi) != FALSE) {
+            work_rect = FromWin32Rect(mi.rcWork);
+        }
+    }
+    if (work_rect.IsEmpty()) {
+        work_rect = RectI{0, 0, 1920, 1080};
+    }
+
+    const int32_t margin_px = DipToPhysical(kWorkAreaMarginDip, out_dpi);
+    const int32_t avail_w = (std::max)(320, work_rect.Width() - margin_px * 2);
+    const int32_t avail_h = (std::max)(220, work_rect.Height() - margin_px * 2);
+
+    const float nom_w_dip =
+        (mode == DialogMode::StandaloneUninstall) ? kUninstallWidthDip : kSettingsWidthDip;
+    const float nom_h_dip =
+        (mode == DialogMode::StandaloneUninstall) ? kUninstallHeightDip : kSettingsHeightDip;
+
+    const int32_t w_px = (std::min)(DipToPhysical(nom_w_dip, out_dpi), avail_w);
+    const int32_t h_px = (std::min)(DipToPhysical(nom_h_dip, out_dpi), avail_h);
+
+    const int32_t x_px = work_rect.left + (work_rect.Width() - w_px) / 2;
+    const int32_t y_px = work_rect.top + (work_rect.Height() - h_px) / 2;
+    return RectI::FromXYWH(x_px, y_px, w_px, h_px);
+}
+
+void SettingsDialogWindow::ApplyWindowGeometryForCurrentState() {
+    if (!IsValid()) {
+        return;
+    }
+    uint32_t dpi = GetDpi();
+    const RectI bounds = ComputeCenteredBounds(active_monitor_, mode_, dpi);
+    target_bounds_px_ = bounds;
+    SetBounds(bounds, SWP_NOACTIVATE | SWP_NOZORDER);
+    surface_.Resize(bounds.Width(), bounds.Height(), dpi);
+    widget_host_.SetDpi(dpi);
+    widget_host_.UpdateLayout(surface_.GetSizeDip());
+}
+
+void SettingsDialogWindow::RepositionOnActiveMonitor() {
+    if (!is_visible_ || !IsValid() || is_dragging_window_) {
+        return;
+    }
+    active_monitor_ = ResolveTargetMonitor(active_monitor_);
+    if (!user_dragged_position_) {
+        ApplyWindowGeometryForCurrentState();
+    }
+    if (surface_.IsValid()) {
+        surface_.Invalidate();
+        widget_host_.RenderToSurface();
+    }
+}
+
+void SettingsDialogWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
+    os::Win32Window::OnDpiChanged(new_dpi, suggested_rect);
+    target_bounds_px_ = suggested_rect;
+    if (surface_.IsValid()) {
+        surface_.Resize(
+            (std::max)(1, suggested_rect.Width()),
+            (std::max)(1, suggested_rect.Height()),
+            new_dpi);
+        widget_host_.SetDpi(new_dpi);
+        widget_host_.UpdateLayout(surface_.GetSizeDip());
+        if (root_widget_) {
+            root_widget_->RebuildRows();
+        }
+        surface_.Invalidate();
+        if (is_visible_) {
+            widget_host_.RenderToSurface();
+        }
+    }
+}
+
+void SettingsDialogWindow::OnPaint() {
+    PAINTSTRUCT ps{};
+    ::BeginPaint(GetHwnd(), &ps);
+    if (is_visible_ && surface_.IsValid()) {
+        ScopedFlagGuard paint_guard(in_paint_);
+        widget_host_.RenderToSurface();
+    }
+    ::EndPaint(GetHwnd(), &ps);
+}
+
+std::optional<LRESULT> SettingsDialogWindow::HandleMessage(
+    UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == WM_ERASEBKGND) {
+        return 1;
+    }
+
+    if (msg == WM_DISPLAYCHANGE) {
+        OnDisplayTopologyChanged();
+        return 0;
+    }
+
+    if (msg == WM_TIMER && wparam == kResolutionRevertTimerId) {
+        if (active_modal_ == OverlayModalKind::ResolutionRevertConfirm &&
+            has_pending_resolution_revert_) {
+            --resolution_revert_seconds_;
+            if (resolution_revert_seconds_ <= 0) {
+                RevertPendingResolutionChange();
+            } else {
+                if (root_widget_) {
+                    root_widget_->Invalidate();
+                }
+                if (is_visible_ && surface_.IsValid()) {
+                    ScopedFlagGuard paint_guard(in_paint_);
+                    widget_host_.RenderToSurface();
+                }
+            }
+        } else if (IsValid()) {
+            ::KillTimer(GetHwnd(), kResolutionRevertTimerId);
+        }
+        return 0;
+    }
+
+    if (msg == WM_CLOSE) {
+        HideDialog(true);
+        return 0;
+    }
+
+    // Header bar drag support
+    if (msg == WM_LBUTTONDOWN && root_widget_ != nullptr) {
+        const PointF pt_dip{
+            PhysicalToDip(GET_X_LPARAM(lparam), GetDpi()),
+            PhysicalToDip(GET_Y_LPARAM(lparam), GetDpi()),
+        };
+        if (active_modal_ == OverlayModalKind::None && root_widget_->IsHeaderDragPoint(pt_dip)) {
+            is_dragging_window_ = true;
+            ::GetCursorPos(&drag_start_cursor_screen_);
+            drag_start_window_bounds_ = GetWindowBounds();
+            ::SetCapture(GetHwnd());
+            return 0;
+        }
+    } else if (msg == WM_MOUSEMOVE && is_dragging_window_) {
+        POINT cur_pt{};
+        if (::GetCursorPos(&cur_pt) != FALSE) {
+            const int32_t dx = cur_pt.x - drag_start_cursor_screen_.x;
+            const int32_t dy = cur_pt.y - drag_start_cursor_screen_.y;
+            if (std::abs(dx) > 1 || std::abs(dy) > 1) {
+                user_dragged_position_ = true;
+            }
+            const RectI moved = drag_start_window_bounds_.Offset(dx, dy);
+            target_bounds_px_ = moved;
+            SetBounds(
+                moved,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+            active_monitor_ = ::MonitorFromWindow(GetHwnd(), MONITOR_DEFAULTTONEAREST);
+        }
+        return 0;
+    } else if (msg == WM_LBUTTONUP && is_dragging_window_) {
+        is_dragging_window_ = false;
+        if (::GetCapture() == GetHwnd()) {
+            ::ReleaseCapture();
+        }
+        return 0;
+    } else if (msg == WM_CAPTURECHANGED && is_dragging_window_) {
+        is_dragging_window_ = false;
+    }
+
+    if (auto ui_res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam);
+        ui_res.has_value()) {
+        // Defer redraws to WM_PAINT (triggered via InvalidateRect in invalidate_callback_) so high-frequency
+        // wheel/touch-pan/mousemove bursts coalesce naturally instead of double-presenting per input message.
+        return ui_res;
+    }
+
+    return os::Win32Window::HandleMessage(msg, wparam, lparam);
+}
+
+// ============================================================================
+// Display Mode Enumeration & Switching (Pure Win32 Display APIs)
+// ============================================================================
+
+void SettingsDialogWindow::RefreshDisplaySnapshots() {
+    displays_.clear();
+
+    // Query friendly monitor names via QueryDisplayConfig
+    struct PathFriendlyInfo {
+        std::wstring friendly_name;
+        bool is_internal = false;
+    };
+    std::unordered_map<std::wstring, PathFriendlyInfo> gdi_to_friendly;
+
+    UINT32 path_count = 0;
+    UINT32 mode_count = 0;
+    if (::GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) == ERROR_SUCCESS &&
+        path_count > 0) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+        if (::QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr) ==
+            ERROR_SUCCESS) {
+            paths.resize(path_count);
+            for (const auto& p : paths) {
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{};
+                src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                src_name.header.size = sizeof(src_name);
+                src_name.header.adapterId = p.sourceInfo.adapterId;
+                src_name.header.id = p.sourceInfo.id;
+                if (::DisplayConfigGetDeviceInfo(&src_name.header) != ERROR_SUCCESS) {
+                    continue;
+                }
+
+                DISPLAYCONFIG_TARGET_DEVICE_NAME tgt_name{};
+                tgt_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+                tgt_name.header.size = sizeof(tgt_name);
+                tgt_name.header.adapterId = p.targetInfo.adapterId;
+                tgt_name.header.id = p.targetInfo.id;
+
+                PathFriendlyInfo info{};
+                info.is_internal =
+                    (p.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL) ||
+                    (p.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED);
+                if (::DisplayConfigGetDeviceInfo(&tgt_name.header) == ERROR_SUCCESS &&
+                    tgt_name.monitorFriendlyDeviceName[0] != L'\0') {
+                    info.friendly_name = tgt_name.monitorFriendlyDeviceName;
+                }
+                gdi_to_friendly[src_name.viewGdiDeviceName] = std::move(info);
+            }
+        }
+    }
+
+    for (DWORD dev_idx = 0;; ++dev_idx) {
+        DISPLAY_DEVICEW dd{};
+        dd.cb = sizeof(dd);
+        if (::EnumDisplayDevicesW(nullptr, dev_idx, &dd, 0) == FALSE) {
+            break;
+        }
+        if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0) {
+            continue;
+        }
+
+        DEVMODEW cur_dm{};
+        cur_dm.dmSize = sizeof(cur_dm);
+        if (::EnumDisplaySettingsExW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &cur_dm, 0) == FALSE) {
+            continue;
+        }
+
+        DisplayAdapterSnapshot snap{};
+        snap.device_name = dd.DeviceName;
+        snap.is_primary = ((dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0);
+        snap.current_width = cur_dm.dmPelsWidth;
+        snap.current_height = cur_dm.dmPelsHeight;
+        snap.current_hz = (cur_dm.dmDisplayFrequency > 1) ? cur_dm.dmDisplayFrequency : 60;
+
+        const size_t disp_num = displays_.size() + 1;
+        auto fit = gdi_to_friendly.find(snap.device_name);
+        if (fit != gdi_to_friendly.end() && !fit->second.friendly_name.empty()) {
+            snap.friendly_name = std::format(L"{}: {}", disp_num, fit->second.friendly_name);
+        } else if (fit != gdi_to_friendly.end() && fit->second.is_internal) {
+            snap.friendly_name = std::format(
+                L"{}: {}", disp_num, TrZhEn(L"内建显示器", L"Internal Display"));
+        } else {
+            snap.friendly_name = std::format(
+                L"{}: {}", disp_num, TrZhEn(L"外接显示器", L"External Display"));
+        }
+
+        const bool cur_landscape = (cur_dm.dmPelsWidth >= cur_dm.dmPelsHeight);
+        for (DWORD m_idx = 0;; ++m_idx) {
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (::EnumDisplaySettingsExW(dd.DeviceName, m_idx, &dm, 0) == FALSE) {
+                break;
+            }
+            if (dm.dmBitsPerPel < 24 || dm.dmPelsWidth < 800 || dm.dmPelsHeight < 600) {
+                continue;
+            }
+            const bool mode_landscape = (dm.dmPelsWidth >= dm.dmPelsHeight);
+            if (mode_landscape != cur_landscape) {
+                continue;
+            }
+
+            DisplayResolutionOption res_opt{dm.dmPelsWidth, dm.dmPelsHeight};
+            if (std::find(
+                    snap.supported_resolutions.begin(),
+                    snap.supported_resolutions.end(),
+                    res_opt) == snap.supported_resolutions.end()) {
+                snap.supported_resolutions.push_back(res_opt);
+            }
+
+            if (dm.dmPelsWidth == snap.current_width &&
+                dm.dmPelsHeight == snap.current_height &&
+                dm.dmDisplayFrequency > 1) {
+                if (std::find(
+                        snap.supported_hz.begin(),
+                        snap.supported_hz.end(),
+                        dm.dmDisplayFrequency) == snap.supported_hz.end()) {
+                    snap.supported_hz.push_back(dm.dmDisplayFrequency);
+                }
+            }
+        }
+
+        if (std::find(snap.supported_hz.begin(), snap.supported_hz.end(), snap.current_hz) ==
+            snap.supported_hz.end()) {
+            snap.supported_hz.push_back(snap.current_hz);
+        }
+        std::sort(snap.supported_hz.begin(), snap.supported_hz.end(), std::greater<uint32_t>());
+
+        const DisplayResolutionOption cur_res{snap.current_width, snap.current_height};
+        if (std::find(
+                snap.supported_resolutions.begin(),
+                snap.supported_resolutions.end(),
+                cur_res) == snap.supported_resolutions.end()) {
+            snap.supported_resolutions.push_back(cur_res);
+        }
+        std::sort(
+            snap.supported_resolutions.begin(),
+            snap.supported_resolutions.end(),
+            [](const DisplayResolutionOption& a, const DisplayResolutionOption& b) noexcept {
+                const uint64_t area_a = static_cast<uint64_t>(a.width) * a.height;
+                const uint64_t area_b = static_cast<uint64_t>(b.width) * b.height;
+                if (area_a != area_b) {
+                    return area_a > area_b;
+                }
+                return a.width > b.width;
+            });
+
+        snap.adv = os::QueryDisplayAdvancedInfo(snap.device_name);
+        displays_.push_back(std::move(snap));
+    }
+
+    if (selected_display_index_ >= displays_.size()) {
+        selected_display_index_ = 0;
+        for (size_t i = 0; i < displays_.size(); ++i) {
+            if (displays_[i].is_primary) {
+                selected_display_index_ = i;
+                break;
+            }
+        }
+    }
+}
+
+void SettingsDialogWindow::RefreshSystemAndPowerSnapshots() {
+    power_snapshot_ = os::QueryPowerSettings();
+    system_power_snapshots_loaded_ = true;
+}
+
+void SettingsDialogWindow::ApplyColorPickerResult(ColorPickerTarget target, ColorRgba chosen) {
+    if (ctx_.configCenter == nullptr) {
+        return;
+    }
+    const ColorRgba opaque{
+        std::clamp(chosen.r, 0.0f, 1.0f),
+        std::clamp(chosen.g, 0.0f, 1.0f),
+        std::clamp(chosen.b, 0.0f, 1.0f),
+        1.0f};
+    auto updated = ctx_.configCenter->GetThemeConfig();
+    if (target == ColorPickerTarget::AccentColor) {
+        (void)core::ThemeManager::ApplySystemAccentColor(opaque);
+        updated.mode.use_system_accent = true;
+        updated.mode.custom_accent_color = opaque;
+        updated.mode.custom_accent_color_hex = FormatColorHex(opaque);
+    } else {
+        if (updated.wallpaper.wallpaper_landscape.empty()) {
+            const std::wstring sys_wp = core::ThemeManager::QuerySystemDesktopWallpaperPath();
+            if (!sys_wp.empty()) {
+                updated.wallpaper.wallpaper_landscape = sys_wp;
+            }
+        }
+        updated.wallpaper.mode = "solid";
+        updated.wallpaper.fallback_solid_color = opaque;
+        updated.wallpaper.fallback_solid_color_hex = FormatColorHex(opaque);
+        (void)core::ThemeManager::ApplySystemSolidColorWallpaper(opaque);
+    }
+    (void)ctx_.configCenter->SaveThemeConfig(updated, true);
+    if (ctx_.themeManager != nullptr) {
+        (void)ctx_.themeManager->RefreshTheme(true);
+    }
+    if (root_widget_) {
+        root_widget_->RebuildRows();
+    }
+}
+
+bool SettingsDialogWindow::ApplySelectedDisplayRefreshRate(uint32_t new_hz) {
+    if (selected_display_index_ >= displays_.size()) {
+        return false;
+    }
+    const std::wstring dev_name = displays_[selected_display_index_].device_name;
+    const bool was_drr_enabled = displays_[selected_display_index_].adv.drr_enabled;
+    if (was_drr_enabled) {
+        (void)os::SetDisplayDrrEnabled(dev_name, false);
+    }
+
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (::EnumDisplaySettingsExW(dev_name.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0) == FALSE) {
+        RefreshDisplaySnapshots();
+        return false;
+    }
+    if (dm.dmDisplayFrequency == new_hz) {
+        if (was_drr_enabled) {
+            RefreshDisplaySnapshots();
+        }
+        return true;
+    }
+
+    dm.dmDisplayFrequency = new_hz;
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY |
+                  DM_DISPLAYORIENTATION;
+
+    LONG status = ::ChangeDisplaySettingsExW(dev_name.c_str(), &dm, nullptr, CDS_TEST, nullptr);
+    if (status == DISP_CHANGE_SUCCESSFUL) {
+        status = ::ChangeDisplaySettingsExW(
+            dev_name.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+    } else {
+        DEVMODEW freq_only{};
+        freq_only.dmSize = sizeof(freq_only);
+        freq_only.dmDisplayFrequency = new_hz;
+        freq_only.dmFields = DM_DISPLAYFREQUENCY;
+        status = ::ChangeDisplaySettingsExW(
+            dev_name.c_str(), &freq_only, nullptr, CDS_UPDATEREGISTRY, nullptr);
+    }
+
+    RefreshDisplaySnapshots();
+    if (status != DISP_CHANGE_SUCCESSFUL) {
+        ShowToastWarning(std::wstring(TrZhEn(
+            L"当前显示驱动不支持切换到该刷新率",
+            L"The display driver rejected the requested refresh rate")));
+        return false;
+    }
+    return true;
+}
+
+void SettingsDialogWindow::ArmDisplayRevertConfirmation(
+    std::wstring dev_name,
+    const DEVMODEW& prev_dm) {
+    revert_display_device_ = std::move(dev_name);
+    revert_display_devmode_ = prev_dm;
+    has_pending_resolution_revert_ = true;
+    resolution_revert_seconds_ = kResolutionRevertTimeoutSeconds;
+    active_modal_ = OverlayModalKind::ResolutionRevertConfirm;
+    if (root_widget_) {
+        root_widget_->SetColorPickerInputsVisible(false);
+    }
+
+    user_dragged_position_ = false;
+    if (IsValid()) {
+        active_monitor_ = ResolveTargetMonitor(active_monitor_);
+        ApplyWindowGeometryForCurrentState();
+        (void)::SetTimer(GetHwnd(), kResolutionRevertTimerId, 1000, nullptr);
+        (void)ForceActivateWindow(GetHwnd());
+        ::SetFocus(GetHwnd());
+    }
+    if (root_widget_) {
+        root_widget_->RebuildRows();
+    }
+    if (is_visible_ && surface_.IsValid() && !in_paint_) {
+        ScopedFlagGuard paint_guard(in_paint_);
+        surface_.Invalidate();
+        widget_host_.RenderToSurface();
+    }
+}
+
+bool SettingsDialogWindow::ApplySelectedDisplayOrientation(uint32_t new_orientation) {
+    if (selected_display_index_ >= displays_.size()) {
+        return false;
+    }
+    const auto& disp = displays_[selected_display_index_];
+    if (disp.adv.orientation == new_orientation) {
+        return true;
+    }
+    const std::wstring dev_name = disp.device_name;
+    DEVMODEW prev_dm{};
+    const bool ok = os::SetDisplayOrientation(dev_name, new_orientation, &prev_dm);
+    RefreshDisplaySnapshots();
+    if (!ok) {
+        ShowToastWarning(std::wstring(TrZhEn(
+            L"显示方向切换失败",
+            L"Failed to apply the selected display orientation")));
+        return false;
+    }
+
+    ArmDisplayRevertConfirmation(dev_name, prev_dm);
+    return true;
+}
+
+bool SettingsDialogWindow::ApplySelectedDisplayResolution(uint32_t width, uint32_t height) {
+    if (selected_display_index_ >= displays_.size()) {
+        return false;
+    }
+    const auto& disp = displays_[selected_display_index_];
+    if (disp.current_width == width && disp.current_height == height) {
+        return true;
+    }
+    const std::wstring dev_name = disp.device_name;
+    const uint32_t preferred_hz = disp.current_hz;
+
+    DEVMODEW prev_dm{};
+    prev_dm.dmSize = sizeof(prev_dm);
+    if (::EnumDisplaySettingsExW(dev_name.c_str(), ENUM_CURRENT_SETTINGS, &prev_dm, 0) == FALSE) {
+        return false;
+    }
+
+    DEVMODEW best_dm{};
+    bool found_mode = false;
+    for (DWORD m_idx = 0;; ++m_idx) {
+        DEVMODEW cand{};
+        cand.dmSize = sizeof(cand);
+        if (::EnumDisplaySettingsExW(dev_name.c_str(), m_idx, &cand, 0) == FALSE) {
+            break;
+        }
+        if (cand.dmPelsWidth == width && cand.dmPelsHeight == height && cand.dmBitsPerPel >= 24) {
+            if (!found_mode || cand.dmDisplayFrequency == preferred_hz ||
+                (best_dm.dmDisplayFrequency != preferred_hz &&
+                 cand.dmDisplayFrequency > best_dm.dmDisplayFrequency)) {
+                best_dm = cand;
+                found_mode = true;
+            }
+        }
+    }
+
+    if (!found_mode) {
+        best_dm = prev_dm;
+        best_dm.dmPelsWidth = width;
+        best_dm.dmPelsHeight = height;
+    }
+
+    best_dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+    LONG status = ::ChangeDisplaySettingsExW(dev_name.c_str(), &best_dm, nullptr, CDS_TEST, nullptr);
+    if (status == DISP_CHANGE_SUCCESSFUL) {
+        status = ::ChangeDisplaySettingsExW(
+            dev_name.c_str(), &best_dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+    }
+
+    RefreshDisplaySnapshots();
+    if (status != DISP_CHANGE_SUCCESSFUL) {
+        ShowToastWarning(std::wstring(TrZhEn(
+            L"显示器分辨率切换失败",
+            L"Failed to apply the selected display resolution")));
+        return false;
+    }
+
+    // Arm 15-second Windows-style revert confirmation overlay & recenter window on screen
+    ArmDisplayRevertConfirmation(dev_name, prev_dm);
+    return true;
+}
+
+void SettingsDialogWindow::ConfirmPendingResolutionChange() {
+    if (IsValid()) {
+        ::KillTimer(GetHwnd(), kResolutionRevertTimerId);
+    }
+    has_pending_resolution_revert_ = false;
+    revert_display_device_.clear();
+    if (active_modal_ == OverlayModalKind::ResolutionRevertConfirm) {
+        active_modal_ = OverlayModalKind::None;
+    }
+    if (root_widget_) {
+        root_widget_->Invalidate();
+    }
+    if (is_visible_ && surface_.IsValid() && !in_paint_) {
+        ScopedFlagGuard paint_guard(in_paint_);
+        widget_host_.RenderToSurface();
+    }
+}
+
+void SettingsDialogWindow::RevertPendingResolutionChange() {
+    if (IsValid()) {
+        ::KillTimer(GetHwnd(), kResolutionRevertTimerId);
+    }
+    if (has_pending_resolution_revert_ && !revert_display_device_.empty()) {
+        has_pending_resolution_revert_ = false;
+        DEVMODEW restore_dm = revert_display_devmode_;
+        restore_dm.dmSize = sizeof(restore_dm);
+        restore_dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL |
+                              DM_DISPLAYFREQUENCY | DM_DISPLAYORIENTATION;
+        LONG st = ::ChangeDisplaySettingsExW(
+            revert_display_device_.c_str(), &restore_dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+        if (st != DISP_CHANGE_SUCCESSFUL) {
+            restore_dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+            (void)::ChangeDisplaySettingsExW(
+                revert_display_device_.c_str(), &restore_dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+        }
+        revert_display_device_.clear();
+        RefreshDisplaySnapshots();
+    } else {
+        has_pending_resolution_revert_ = false;
+    }
+
+    if (active_modal_ == OverlayModalKind::ResolutionRevertConfirm) {
+        active_modal_ = OverlayModalKind::None;
+    }
+
+    if (is_visible_ && IsValid()) {
+        user_dragged_position_ = false;
+        active_monitor_ = ResolveTargetMonitor(active_monitor_);
+        ApplyWindowGeometryForCurrentState();
+        if (root_widget_) {
+            root_widget_->RebuildRows();
+        }
+        if (surface_.IsValid() && !in_paint_) {
+            ScopedFlagGuard paint_guard(in_paint_);
+            surface_.Invalidate();
+            widget_host_.RenderToSurface();
+        }
+    }
+}
+
+// ============================================================================
+// System Personalize Registry Sync & Shell Maintenance Actions
+// ============================================================================
+
+bool SettingsDialogWindow::QuerySystemAppsDarkMode() noexcept {
+    DWORD val = 0;
+    DWORD cb = sizeof(val);
+    if (::RegGetValueW(
+            HKEY_CURRENT_USER,
+            kPersonalizeRegSubKey,
+            L"AppsUseLightTheme",
+            RRF_RT_REG_DWORD,
+            nullptr,
+            &val,
+            &cb) == ERROR_SUCCESS) {
+        return val == 0;
+    }
+    return core::ThemeManager::QuerySystemDarkMode();
+}
+
+bool SettingsDialogWindow::SetSystemAppsAndShellDarkMode(bool dark_mode) noexcept {
+    HKEY hkey = nullptr;
+    if (::RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            kPersonalizeRegSubKey,
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            nullptr,
+            &hkey,
+            nullptr) != ERROR_SUCCESS ||
+        hkey == nullptr) {
+        return false;
+    }
+
+    const DWORD light_val = dark_mode ? 0u : 1u;
+    (void)::RegSetValueExW(
+        hkey,
+        L"AppsUseLightTheme",
+        0,
+        REG_DWORD,
+        reinterpret_cast<const BYTE*>(&light_val),
+        sizeof(light_val));
+    (void)::RegSetValueExW(
+        hkey,
+        L"SystemUsesLightTheme",
+        0,
+        REG_DWORD,
+        reinterpret_cast<const BYTE*>(&light_val),
+        sizeof(light_val));
+    ::RegCloseKey(hkey);
+
+    (void)::SendNotifyMessageW(
+        HWND_BROADCAST,
+        WM_SETTINGCHANGE,
+        0,
+        reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+    return true;
+}
+
+bool SettingsDialogWindow::SetSystemTransparencyEnabled(bool enabled) noexcept {
+    HKEY hkey = nullptr;
+    if (::RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            kPersonalizeRegSubKey,
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            nullptr,
+            &hkey,
+            nullptr) != ERROR_SUCCESS ||
+        hkey == nullptr) {
+        return false;
+    }
+
+    const DWORD trans_val = enabled ? 1u : 0u;
+    (void)::RegSetValueExW(
+        hkey,
+        L"EnableTransparency",
+        0,
+        REG_DWORD,
+        reinterpret_cast<const BYTE*>(&trans_val),
+        sizeof(trans_val));
+    ::RegCloseKey(hkey);
+
+    (void)core::ThemeManager::PublishSystemTransparencyPolicy(enabled);
+    (void)::SendNotifyMessageW(
+        HWND_BROADCAST,
+        WM_SETTINGCHANGE,
+        0,
+        reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+    return true;
+}
+
+void SettingsDialogWindow::SetSystemDesktopWallpaper(std::wstring_view wallpaper_path) noexcept {
+    const std::wstring path_str(wallpaper_path);
+    // Update both live win32k desktop wallpaper state and HKCU\Control Panel\Desktop\Wallpaper
+    // without SPIF_SENDWININICHANGE (avoids synchronous SendMessageTimeout stalls on hung 3rd-party windows).
+    (void)::SystemParametersInfoW(
+        SPI_SETDESKWALLPAPER,
+        0,
+        const_cast<wchar_t*>(path_str.c_str()),
+        SPIF_UPDATEINIFILE);
+}
+
+void SettingsDialogWindow::BrowseWallpaperPath(bool is_portrait) {
+    if (browse_modal_open_ || ctx_.configCenter == nullptr) {
+        return;
+    }
+
+    ScopedFlagGuard modal_guard(browse_modal_open_);
+    used_shell_file_dialog_ = true;
+
+    const auto cur_theme = ctx_.configCenter->GetThemeConfig();
+    std::wstring init_path = is_portrait
+        ? cur_theme.wallpaper.wallpaper_portrait
+        : cur_theme.wallpaper.wallpaper_landscape;
+    if (!is_portrait && init_path.empty() && ctx_.themeManager != nullptr) {
+        init_path = ctx_.themeManager->GetResolvedTheme().landscape_wallpaper_path;
+    }
+    const std::wstring title(
+        is_portrait
+            ? TrZhEn(L"选择竖屏桌面壁纸", L"Select Portrait Wallpaper")
+            : TrZhEn(L"选择横屏桌面壁纸", L"Select Landscape Wallpaper"));
+
+    const auto picked = RunShellFileOrFolderDialog(GetHwnd(), false, title, init_path);
+    ::CoFreeUnusedLibrariesEx(0, 0);
+
+    if (!picked.has_value() || picked->empty()) {
+        return;
+    }
+
+    auto updated = ctx_.configCenter->GetThemeConfig();
+    if (is_portrait) {
+        updated.wallpaper.wallpaper_portrait = *picked;
+    } else {
+        SetSystemDesktopWallpaper(*picked);
+        updated.wallpaper.wallpaper_landscape = *picked;
+    }
+    (void)ctx_.configCenter->SaveThemeConfig(updated, true);
+    if (ctx_.themeManager != nullptr) {
+        (void)ctx_.themeManager->RefreshTheme(true);
+    }
+    if (root_widget_) {
+        root_widget_->RebuildRows();
+    }
+}
+
+void SettingsDialogWindow::BrowseAndAddCustomScanFolder() {
+    if (browse_modal_open_ || ctx_.configCenter == nullptr) {
+        return;
+    }
+
+    ScopedFlagGuard modal_guard(browse_modal_open_);
+    used_shell_file_dialog_ = true;
+
+    const std::wstring title(
+        TrZhEn(L"选择启动器扫描目录 (支持 .lnk 与 .exe)", L"Select Launcher Scan Folder (.lnk & .exe)"));
+    const auto picked = RunShellFileOrFolderDialog(GetHwnd(), true, title, {});
+    ::CoFreeUnusedLibrariesEx(0, 0);
+
+    if (!picked.has_value() || picked->empty()) {
+        return;
+    }
+
+    auto cfg = ctx_.configCenter->GetConfig();
+    auto roots = core::ResolveEffectiveLauncherScanRoots(cfg.launcher_plugin);
+    for (const auto& existing : roots) {
+        if (::_wcsicmp(existing.path.c_str(), picked->c_str()) == 0) {
+            return;
+        }
+    }
+    roots.push_back(core::LauncherCustomRoot{*picked, 2});
+    cfg.launcher_plugin.scan_roots_customized = true;
+    cfg.launcher_plugin.scan_roots = std::move(roots);
+    cfg.launcher_plugin.custom_roots.clear();
+    cfg.launcher_plugin.custom_paths.clear();
+    cfg.launcher_plugin.disabled_default_sources.clear();
+    (void)ctx_.configCenter->SaveConfig(cfg, true);
+}
+
+void SettingsDialogWindow::OpenConfigFolderInFileManager() {
+    if (ctx_.configCenter == nullptr || ctx_.eventBus == nullptr) {
+        return;
+    }
+    events::RequestNavigateAndSelectEvent nav{};
+    nav.folderOrVirtualPath = ctx_.configCenter->GetConfigDir().wstring();
+    nav.forceNewWindow = false;
+    nav.openInNewTab = true;
+    ctx_.eventBus->Publish(nav);
+}
+
+void SettingsDialogWindow::ExecuteConfirmedRestoreDefaults() {
+    active_modal_ = OverlayModalKind::None;
+    if (root_widget_) {
+        root_widget_->SetColorPickerInputsVisible(false);
+    }
+    if (ctx_.configCenter == nullptr) {
+        return;
+    }
+
+    const bool ok = ctx_.configCenter->RestoreDefaultConfigs(true);
+    if (ctx_.themeManager != nullptr) {
+        (void)ctx_.themeManager->RefreshTheme(true);
+    }
+    if (root_widget_) {
+        root_widget_->RebuildRows();
+    }
+    if (is_visible_ && surface_.IsValid() && !in_paint_) {
+        ScopedFlagGuard paint_guard(in_paint_);
+        surface_.Invalidate();
+        widget_host_.RenderToSurface();
+    }
+
+    if (ok) {
+        ShowToastInfo(std::wstring(TrZhEn(
+            L"已恢复默认配置",
+            L"Default configuration restored")));
+    } else {
+        ShowToastWarning(std::wstring(TrZhEn(
+            L"恢复默认配置时部分文件写入失败",
+            L"Failed to write some default configuration files")));
+    }
+}
+
+void SettingsDialogWindow::RequestHostRestart() {
+    HideDialog(true);
+    if (ctx_.eventBus != nullptr) {
+        ctx_.eventBus->Publish(events::RequestHostExitEvent{HostExitCode::RestartRequested});
+    }
+}
+
+void SettingsDialogWindow::ExecuteConfirmedUninstall() {
+    if (uninstall_launched_) {
+        return;
+    }
+
+    const std::filesystem::path script_path = ResolveDeployedUninstallScriptPath();
+    if (script_path.empty()) {
+        if (mode_ == DialogMode::StandaloneUninstall) {
+            HideDialog(true);
+        } else {
+            active_modal_ = OverlayModalKind::None;
+            if (root_widget_) {
+                root_widget_->Invalidate();
+            }
+        }
+        ShowToastWarning(std::wstring(TrZhEn(
+            L"未在部署目录找到 Uninstall.ps1 卸载脚本",
+            L"Uninstall.ps1 was not found in the deployment directory")));
+        return;
+    }
+
+    uninstall_launched_ = true;
+    const bool keep_cfg = keep_user_config_;
+    HideDialog(true);
+
+    wchar_t sys_dir_buf[MAX_PATH]{};
+    const UINT sys_len = ::GetSystemDirectoryW(sys_dir_buf, MAX_PATH);
+    const std::filesystem::path sys_dir =
+        (sys_len > 0 && sys_len < MAX_PATH)
+            ? std::filesystem::path(std::wstring_view(sys_dir_buf, sys_len))
+            : std::filesystem::path(L"C:\\Windows\\System32");
+
+    std::filesystem::path ps_exe = sys_dir / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+    std::error_code ec;
+    if (!std::filesystem::exists(ps_exe, ec)) {
+        ps_exe = L"powershell.exe";
+    }
+
+    std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"";
+    args += script_path.wstring();
+    args += L"\"";
+    if (keep_cfg) {
+        args += L" -KeepUserConfig";
+    }
+
+    os::LaunchRequest req{};
+    req.target = ps_exe.wstring();
+    req.arguments = std::move(args);
+    req.working_dir = sys_dir.wstring();
+    req.kind = os::LaunchTargetKind::Win32App;
+    req.show_cmd = SW_SHOWNORMAL;
+    os::ProcessLauncher::LaunchAsync(std::move(req));
+}
+
+void SettingsDialogWindow::ShowToastWarning(std::wstring message) {
+    if (ctx_.eventBus == nullptr || message.empty()) {
+        return;
+    }
+    events::ShowMiniOsdEvent toast{};
+    toast.kind = events::MiniOsdKind::ToastWarning;
+    toast.messageText = std::move(message);
+    toast.durationMs = 3000;
+    ctx_.eventBus->Publish(toast);
+}
+
+void SettingsDialogWindow::ShowToastInfo(std::wstring message) {
+    if (ctx_.eventBus == nullptr || message.empty()) {
+        return;
+    }
+    events::ShowMiniOsdEvent toast{};
+    toast.kind = events::MiniOsdKind::ToastWarning;
+    toast.messageText = std::move(message);
+    toast.durationMs = 2600;
+    ctx_.eventBus->Publish(toast);
+}
+
+} // namespace liteshell::modules

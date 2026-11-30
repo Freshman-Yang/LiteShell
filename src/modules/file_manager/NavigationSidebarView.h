@@ -1,0 +1,221 @@
+#pragma once
+
+#include "os/pch.h"
+#include "core/bus/EventBus.h"
+#include "core/config/ConfigCenter.h"
+#include "ui/Widget.h"
+#include "ui/controls/ScrollBarControl.h"
+#include "shell_view/DesktopNamespaceModel.h"
+#include "shell_view/FileOperationEngine.h"
+#include "shell_view/InlineRenameController.h"
+#include "shell_view/NativeContextMenuHost.h"
+#include "shell_view/OleDragDropEngine.h"
+#include "shell_view/PinnedItemsManager.h"
+
+namespace liteshell::modules::file_manager {
+
+enum class SidebarItemKind : uint8_t {
+    QuickAccessRoot = 0,
+    QuickAccessFolder = 1,
+    ThisPcRoot = 2,
+    DriveVolume = 3,
+    TreeDirectory = 4,
+    RecycleBin = 5,
+};
+
+struct SidebarEntry {
+    SidebarItemKind kind = SidebarItemKind::QuickAccessFolder;
+    uint16_t depth = 0;              // 0 = root, 1 = QA item / Drive, 2..N = subfolder tree
+    bool has_chevron = false;
+    bool is_expanded = false;
+    bool is_loading = false;
+    std::string pinned_id;           // Non-empty for QuickAccessFolder from pinned.toml
+    std::wstring display_name;
+    std::wstring target_path;
+    FluentIconGlyph icon_glyph = FluentIconGlyph::Folder;
+    wchar_t drive_letter = 0;        // e.g. L'C' for DriveVolume
+    UINT drive_type = DRIVE_UNKNOWN; // DRIVE_FIXED / DRIVE_REMOVABLE / DRIVE_REMOTE
+    size_t quick_access_index = 0;
+    RectF row_rect_local{};
+    RectF chevron_rect_local{};
+    float text_left_local = 0.0f;
+};
+
+enum class SidebarOpenDisposition : uint8_t {
+    CurrentTab = 0,
+    NewBackgroundTab = 1, // Ctrl+Click or Middle-Click
+    NewWindow = 2,        // Shift+Click
+    NewForegroundTab = 3, // Context menu "Open in new tab" (open & switch)
+};
+
+// ============================================================================
+// 3.5.1 NavigationSidebarView: Hierarchical 3-Root Sidebar
+//   1. Quick Access (collapsible root -> pinned folders)
+//   2. This PC (collapsible root -> local/removable/network drives -> lazy async folder tree)
+//   3. Recycle Bin (root drop/navigation node)
+// ============================================================================
+
+class NavigationSidebarView : public ui::Widget {
+public:
+    using NavigateCallback = std::function<void(
+        const std::wstring& target_path,
+        SidebarOpenDisposition disposition)>;
+    using BeforeEjectDriveCallback = std::function<void(wchar_t drive_letter)>;
+
+    inline static constexpr float kRowHeightDip = 32.0f;
+    inline static constexpr float kHorizontalPaddingDip = 6.0f;
+    inline static constexpr float kTreeIndentStepDip = 14.0f;
+    inline static constexpr float kChevronBoxSizeDip = 20.0f;
+    inline static constexpr uint64_t kNavHoverDwellTagPrefix = 0x4E41560000000000ULL; // "NAV\0..."
+
+    NavigationSidebarView();
+    ~NavigationSidebarView() override;
+
+    void Initialize(
+        core::ConfigCenter* config_center,
+        core::EventBus* event_bus,
+        core::ThreadPool* thread_pool,
+        shell_view::PinnedItemsManager* pinned_mgr,
+        shell_view::DesktopNamespaceModel* desktop_model,
+        shell_view::FileOperationEngine* file_op_engine,
+        shell_view::NativeContextMenuHost* context_menu_host);
+
+    void Shutdown() noexcept;
+
+    // ------------------------------------------------------------------------
+    // State Synchronization & Refresh
+    // ------------------------------------------------------------------------
+
+    void SetActivePath(std::wstring path);
+    [[nodiscard]] const std::wstring& GetActivePath() const noexcept { return active_path_; }
+
+    // Rebuilds Quick Access items, drives under "This PC", and refreshes any expanded tree nodes
+    // asynchronously (strictly zero blocking I/O or GetDiskFreeSpaceExW on the UI thread).
+    void RefreshSidebarEntries();
+
+    // Begins F2 inline rename if a Drive or TreeDirectory is active.
+    bool BeginInlineRenameActiveItem();
+
+    // ------------------------------------------------------------------------
+    // OLE Drag-and-Drop Hit-Testing & 400ms Hover-Dwell Support
+    // ------------------------------------------------------------------------
+
+    [[nodiscard]] shell_view::DropTargetHitResult HitTestDropTarget(
+        PointF window_pos_dip,
+        std::span<const std::wstring> dragged_files = {}) const;
+    void ClearDropIndicator() noexcept;
+    bool CancelActiveReorder() noexcept;
+    bool OpenPropertiesForActiveEntry();
+    bool HandleHoverDwellTrigger(uint64_t hover_dwell_id);
+
+    void SetOnNavigate(NavigateCallback callback) { on_navigate_ = std::move(callback); }
+    void SetOnBeforeEjectDrive(BeforeEjectDriveCallback callback) {
+        on_before_eject_drive_ = std::move(callback);
+    }
+
+    // Widget overrides
+    [[nodiscard]] ui::CursorType GetCursorAt(PointF local_pos_dip) const noexcept override;
+    void Arrange(const RectF& final_rect_dip) override;
+    [[nodiscard]] std::wstring GetTooltipTextAt(PointF local_pos_dip) const override;
+    void OnPaint(const ui::PaintContext& ctx) override;
+    void OnMouseMove(ui::MouseEvent& event) override;
+    void OnMouseLeave(ui::MouseEvent& event) override;
+    void OnMouseDown(ui::MouseEvent& event) override;
+    void OnMouseUp(ui::MouseEvent& event) override;
+    void OnMouseDoubleClick(ui::MouseEvent& event) override;
+    void OnMouseWheel(ui::MouseEvent& event) override;
+    void OnMouseCaptureLost() override;
+    void OnKeyDown(ui::KeyEvent& event) override;
+
+private:
+    struct TreeChildFolder {
+        std::wstring name;
+        std::wstring full_path;
+    };
+
+    struct TreeNodeState {
+        std::wstring path;
+        bool is_expanded = false;
+        bool is_loading = false;
+        bool children_loaded = false;
+        uint64_t request_gen = 0;
+        std::vector<TreeChildFolder> children;
+    };
+
+    struct QuickAccessGapHit {
+        size_t insert_index = 0;
+        float indicator_y_dip = 0.0f;
+    };
+
+    void RebuildVisibleEntries();
+    void AppendExpandedSubtreeEntries(
+        const std::wstring& parent_path,
+        uint16_t child_depth,
+        uint32_t max_recursion_guard = 32);
+    void LayoutEntryRects();
+
+    void ToggleEntryExpanded(size_t entry_index);
+    void SetTreeNodeExpanded(const std::wstring& folder_path, bool expanded);
+    void RequestTreeSubfoldersAsync(const std::wstring& folder_path, bool force_reload = false);
+    void PruneRemovedDriveTreeNodes(DWORD present_drive_mask);
+    void RefreshParentTreeNodeOfPath(std::wstring_view child_path);
+
+    [[nodiscard]] RectF GetEntryRowRectDip(size_t entry_index) const noexcept;
+    [[nodiscard]] std::optional<QuickAccessGapHit> HitTestQuickAccessInsertGap(
+        PointF local_pt,
+        bool snap_nearest = false) const noexcept;
+    void UpdateQuickAccessInsertIndicator(
+        std::optional<size_t> index,
+        float y_dip = 0.0f) const noexcept;
+    [[nodiscard]] std::optional<size_t> HitTestEntryIndex(PointF local_pos_dip) const noexcept;
+    [[nodiscard]] bool BeginInlineRenameForEntry(const SidebarEntry& entry);
+    void ShowEntryContextMenu(size_t entry_index, PointI screen_pt);
+    void EjectRemovableDriveAsync(wchar_t drive_letter);
+    void DisconnectNetworkDriveAsync(wchar_t drive_letter);
+    void CommitDriveVolumeRenameAsync(wchar_t drive_letter, std::wstring new_label);
+
+    std::shared_ptr<std::atomic<bool>> alive_token_;
+    core::ConfigCenter* config_center_ = nullptr;
+    core::EventBus* event_bus_ = nullptr;
+    core::ThreadPool* thread_pool_ = nullptr;
+    shell_view::PinnedItemsManager* pinned_mgr_ = nullptr;
+    shell_view::DesktopNamespaceModel* desktop_model_ = nullptr;
+    shell_view::FileOperationEngine* file_op_engine_ = nullptr;
+    shell_view::NativeContextMenuHost* context_menu_host_ = nullptr;
+
+    core::EventBus::ScopedSubscription pinned_changed_sub_;
+    core::EventBus::ScopedSubscription recycle_bin_sub_;
+    core::EventBus::ScopedSubscription view_options_sub_;
+
+    bool quick_access_expanded_ = true;
+    bool this_pc_expanded_ = true;
+    std::unordered_map<uint64_t, TreeNodeState> tree_nodes_;
+
+    std::vector<SidebarEntry> entries_;
+    std::wstring active_path_;
+    bool recycle_bin_empty_ = true;
+
+    float scroll_offset_y_dip_ = 0.0f;
+    float total_content_height_dip_ = 0.0f;
+    std::shared_ptr<ui::ScrollBarControl> v_scrollbar_;
+    shell_view::InlineRenameController rename_controller_;
+
+    std::optional<size_t> hovered_index_;
+    bool hovered_chevron_ = false;
+    std::optional<size_t> pressed_index_;
+    bool pressed_on_chevron_ = false;
+    bool is_reordering_quick_access_ = false;
+    size_t reorder_source_entry_index_ = 0;
+    float press_down_local_y_dip_ = 0.0f;
+    mutable std::optional<size_t> qa_insert_indicator_index_;
+    mutable float qa_insert_indicator_y_dip_ = 0.0f;
+    mutable bool drag_pin_cache_valid_ = false;
+    mutable size_t drag_pin_cache_count_ = 0;
+    mutable std::wstring drag_pin_cache_first_;
+    mutable bool drag_pin_cache_result_ = false;
+
+    NavigateCallback on_navigate_;
+    BeforeEjectDriveCallback on_before_eject_drive_;
+};
+
+} // namespace liteshell::modules::file_manager

@@ -1,0 +1,1005 @@
+#include "os/pch.h"
+#include "os/services/BluetoothService.h"
+#include "os/services/NotificationListenerService.h"
+#include "FlyoutsModule.h"
+#include "CalendarFlyoutWindow.h"
+#include "MiniOsdOverlayWindow.h"
+#include "NotificationToastWindow.h"
+#include "QuickSettingsWindow.h"
+#include "RunDialogWindow.h"
+#include "OpenWithDialogWindow.h"
+#include "SettingsDialogWindow.h"
+#include "ui/controls/PopupMenuWindow.h"
+
+namespace liteshell::modules {
+
+namespace {
+
+[[nodiscard]] QuickSettingsSubView MapQuickSettingsTargetPage(events::QuickSettingsTargetPage page) noexcept {
+    switch (page) {
+        case events::QuickSettingsTargetPage::Wifi:
+            return QuickSettingsSubView::Wifi;
+        case events::QuickSettingsTargetPage::Bluetooth:
+            return QuickSettingsSubView::Bluetooth;
+        case events::QuickSettingsTargetPage::AudioOutput:
+            return QuickSettingsSubView::AudioOutput;
+        case events::QuickSettingsTargetPage::Projection:
+            return QuickSettingsSubView::Projection;
+        case events::QuickSettingsTargetPage::Hotspot:
+            return QuickSettingsSubView::Hotspot;
+        case events::QuickSettingsTargetPage::Cast:
+            return QuickSettingsSubView::Cast;
+        case events::QuickSettingsTargetPage::NightLight:
+            return QuickSettingsSubView::NightLight;
+        case events::QuickSettingsTargetPage::KeepAwake:
+            return QuickSettingsSubView::KeepAwake;
+        case events::QuickSettingsTargetPage::Main:
+        default:
+            return QuickSettingsSubView::Main;
+    }
+}
+
+class FlyoutsModuleImpl final : public IShellModule {
+public:
+    FlyoutsModuleImpl() = default;
+    ~FlyoutsModuleImpl() noexcept override {
+        Shutdown();
+    }
+
+    [[nodiscard]] std::string_view GetModuleId() const noexcept override {
+        return "LiteShell.Module.Flyouts";
+    }
+
+    bool Initialize(const ShellHostContext& ctx) override {
+        ctx_ = ctx;
+        shutting_down_.store(false, std::memory_order_release);
+
+        if (ctx_.configCenter != nullptr) {
+            const AppConfig cfg = ctx_.configCenter->GetConfig();
+            osd_timeout_ms_ = cfg.flyouts.osd_timeout_ms;
+            osd_toast_timeout_ms_ = cfg.flyouts.osd_toast_timeout_ms;
+        }
+
+        calendar_window_ = std::make_unique<CalendarFlyoutWindow>();
+        quick_settings_window_ = std::make_unique<QuickSettingsWindow>();
+        mini_osd_window_ = std::make_unique<MiniOsdOverlayWindow>();
+        notification_toast_window_ = std::make_unique<NotificationToastWindow>();
+        run_dialog_window_ = std::make_unique<RunDialogWindow>();
+        open_with_window_ = std::make_unique<OpenWithDialogWindow>();
+        settings_window_ = std::make_unique<SettingsDialogWindow>();
+
+        SubscribeEvents();
+        return true;
+    }
+
+    void Start() override {
+        if (started_) {
+            return;
+        }
+        started_ = true;
+
+        if (calendar_window_) {
+            calendar_window_->Initialize(ctx_);
+            calendar_window_->SetVisibilityChangedCallback([this](bool visible, HMONITOR mon) {
+                PublishVisibilityChanged(FlyoutKind::Calendar, visible, mon);
+            });
+        }
+
+        if (quick_settings_window_) {
+            quick_settings_window_->Initialize(ctx_);
+            quick_settings_window_->SetVisibilityChangedCallback([this](bool visible, HMONITOR mon) {
+                PublishVisibilityChanged(FlyoutKind::QuickSettings, visible, mon);
+            });
+        }
+
+        if (mini_osd_window_) {
+            mini_osd_window_->Initialize(ctx_);
+            mini_osd_window_->SetDefaultTimeouts(osd_timeout_ms_, osd_toast_timeout_ms_);
+        }
+
+        if (notification_toast_window_) {
+            notification_toast_window_->Initialize(ctx_);
+        }
+
+        if (run_dialog_window_) {
+            run_dialog_window_->Initialize(ctx_);
+            run_dialog_window_->SetVisibilityChangedCallback([this](bool visible, HMONITOR mon) {
+                PublishVisibilityChanged(FlyoutKind::RunDialog, visible, mon);
+            });
+        }
+
+        if (open_with_window_) {
+            open_with_window_->Initialize(ctx_);
+            open_with_window_->SetVisibilityChangedCallback([this](bool visible, HMONITOR mon) {
+                PublishVisibilityChanged(FlyoutKind::OpenWithDialog, visible, mon);
+            });
+        }
+
+        if (settings_window_) {
+            settings_window_->Initialize(ctx_);
+            settings_window_->SetVisibilityChangedCallback([this](bool visible, HMONITOR mon) {
+                PublishVisibilityChanged(FlyoutKind::SettingsDialog, visible, mon);
+            });
+        }
+
+        BindHardwareAndSystemServices();
+    }
+
+    void OnConfigReloaded(ConfigReloadDomain domainMask) override {
+        if (HasReloadDomain(domainMask, ConfigReloadDomain::Config) && ctx_.configCenter != nullptr) {
+            const AppConfig cfg = ctx_.configCenter->GetConfig();
+            osd_timeout_ms_ = cfg.flyouts.osd_timeout_ms;
+            osd_toast_timeout_ms_ = cfg.flyouts.osd_toast_timeout_ms;
+
+            if (mini_osd_window_) {
+                mini_osd_window_->SetDefaultTimeouts(osd_timeout_ms_, osd_toast_timeout_ms_);
+            }
+            if (notification_toast_window_) {
+                notification_toast_window_->ApplyConfig(cfg.flyouts);
+            }
+            if (ctx_.radioService != nullptr && ctx_.radioService->IsRunning()) {
+                ctx_.radioService->RequestRefreshAsync();
+            }
+            if (ctx_.bluetoothService != nullptr && ctx_.bluetoothService->IsRunning()) {
+                ctx_.bluetoothService->RequestRefreshAsync();
+            }
+            if (calendar_window_) {
+                calendar_window_->SetFirstDayOfWeekMonday(
+                    cfg.flyouts.calendar_first_day_of_week != "sunday");
+                calendar_window_->RefreshThemeAndMaterial();
+            }
+            if (quick_settings_window_) {
+                quick_settings_window_->OnConfigReloaded();
+            }
+            if (run_dialog_window_) {
+                run_dialog_window_->RefreshThemeAndMaterial();
+            }
+            if (open_with_window_) {
+                open_with_window_->RefreshThemeAndMaterial();
+            }
+            if (settings_window_) {
+                settings_window_->OnConfigReloaded(ConfigReloadDomain::Config);
+            }
+        }
+
+        if (HasReloadDomain(domainMask, ConfigReloadDomain::Theme)) {
+            if (calendar_window_) {
+                calendar_window_->RefreshThemeAndMaterial();
+            }
+            if (quick_settings_window_) {
+                quick_settings_window_->RefreshThemeAndMaterial();
+            }
+            if (mini_osd_window_) {
+                mini_osd_window_->RefreshThemeAndMaterial();
+            }
+            if (notification_toast_window_) {
+                notification_toast_window_->RefreshThemeAndMaterial();
+            }
+            if (run_dialog_window_) {
+                run_dialog_window_->RefreshThemeAndMaterial();
+            }
+            if (open_with_window_) {
+                open_with_window_->RefreshThemeAndMaterial();
+            }
+            if (settings_window_) {
+                settings_window_->RefreshThemeAndMaterial();
+            }
+        }
+    }
+
+    void TrimResources() override {
+        if (calendar_window_) {
+            calendar_window_->TrimResources();
+        }
+        if (quick_settings_window_) {
+            quick_settings_window_->TrimResources();
+        }
+        if (mini_osd_window_) {
+            mini_osd_window_->TrimResources();
+        }
+        if (notification_toast_window_) {
+            notification_toast_window_->TrimResources();
+        }
+        if (run_dialog_window_) {
+            run_dialog_window_->TrimResources();
+        }
+        if (open_with_window_) {
+            open_with_window_->TrimResources();
+        }
+        if (settings_window_) {
+            settings_window_->TrimResources();
+        }
+
+        const bool any_visible =
+            (calendar_window_ && calendar_window_->IsFlyoutVisible()) ||
+            (quick_settings_window_ && quick_settings_window_->IsFlyoutVisible()) ||
+            (run_dialog_window_ && run_dialog_window_->IsFlyoutVisible()) ||
+            (open_with_window_ && open_with_window_->IsFlyoutVisible()) ||
+            (settings_window_ && settings_window_->IsFlyoutVisible());
+        if (!any_visible && ctx_.renderEngine != nullptr) {
+            ctx_.renderEngine->TrimDxgiDevice();
+        }
+    }
+
+    void Shutdown() noexcept override {
+        shutting_down_.store(true, std::memory_order_release);
+
+        UnbindHardwareAndSystemServices();
+
+        toggle_flyout_sub_.Reset();
+        open_with_sub_.Reset();
+        uninstall_sub_.Reset();
+        visibility_changed_sub_.Reset();
+        dismiss_all_sub_.Reset();
+        show_osd_sub_.Reset();
+        show_notif_sub_.Reset();
+        dismiss_notif_sub_.Reset();
+        topology_changed_sub_.Reset();
+        workarea_changed_sub_.Reset();
+        theme_changed_sub_.Reset();
+        device_recovered_sub_.Reset();
+        config_reloaded_sub_.Reset();
+
+        if (settings_window_) {
+            settings_window_->Shutdown();
+            settings_window_.reset();
+        }
+        if (open_with_window_) {
+            open_with_window_->Shutdown();
+            open_with_window_.reset();
+        }
+        if (run_dialog_window_) {
+            run_dialog_window_->Shutdown();
+            run_dialog_window_.reset();
+        }
+        if (mini_osd_window_) {
+            mini_osd_window_->Shutdown();
+            mini_osd_window_.reset();
+        }
+        if (notification_toast_window_) {
+            notification_toast_window_->Shutdown();
+            notification_toast_window_.reset();
+        }
+        if (quick_settings_window_) {
+            quick_settings_window_->Shutdown();
+            quick_settings_window_.reset();
+        }
+        if (calendar_window_) {
+            calendar_window_->Shutdown();
+            calendar_window_.reset();
+        }
+
+        started_ = false;
+    }
+
+private:
+    void SubscribeEvents() {
+        if (ctx_.eventBus == nullptr) {
+            return;
+        }
+
+        toggle_flyout_sub_ = ctx_.eventBus->SubscribeScoped<RequestToggleFlyoutEvent>(
+            [this](const RequestToggleFlyoutEvent& ev) {
+                HandleToggleFlyoutEvent(ev);
+            });
+
+        open_with_sub_ = ctx_.eventBus->SubscribeScoped<RequestOpenWithDialogEvent>(
+            [this](const RequestOpenWithDialogEvent& ev) {
+                HandleOpenWithDialogEvent(ev);
+            });
+
+        uninstall_sub_ = ctx_.eventBus->SubscribeScoped<RequestShellUninstallEvent>(
+            [this](const RequestShellUninstallEvent& ev) {
+                if (!settings_window_) {
+                    return;
+                }
+                if (ctx_.eventBus != nullptr) {
+                    ctx_.eventBus->Publish(RequestDismissAllFlyoutsEvent{FlyoutKind::SettingsDialog});
+                }
+                settings_window_->ShowUninstallConfirm(ev.preferredMonitor);
+            });
+
+        visibility_changed_sub_ = ctx_.eventBus->SubscribeScoped<FlyoutVisibilityChangedEvent>(
+            [this](const FlyoutVisibilityChangedEvent& ev) {
+                if (!ev.isVisible) {
+                    return;
+                }
+                // Cross-panel mutual exclusion
+                if (ev.source != FlyoutKind::Calendar &&
+                    calendar_window_ && calendar_window_->IsFlyoutVisible()) {
+                    calendar_window_->HideFlyout(true);
+                }
+                if (ev.source != FlyoutKind::QuickSettings &&
+                    quick_settings_window_ && quick_settings_window_->IsFlyoutVisible()) {
+                    quick_settings_window_->HideFlyout(true);
+                }
+                if (ev.source != FlyoutKind::RunDialog &&
+                    run_dialog_window_ &&
+                    run_dialog_window_->IsFlyoutVisible() &&
+                    !run_dialog_window_->IsBrowseModalOpen()) {
+                    run_dialog_window_->HideFlyout(true);
+                }
+                if (ev.source != FlyoutKind::OpenWithDialog &&
+                    open_with_window_ &&
+                    open_with_window_->IsFlyoutVisible() &&
+                    !open_with_window_->IsBrowseModalOpen()) {
+                    open_with_window_->HideFlyout(true);
+                }
+            });
+
+        dismiss_all_sub_ = ctx_.eventBus->SubscribeScoped<RequestDismissAllFlyoutsEvent>(
+            [this](const RequestDismissAllFlyoutsEvent& ev) {
+                if (ev.except != FlyoutKind::Calendar &&
+                    calendar_window_ && calendar_window_->IsFlyoutVisible()) {
+                    calendar_window_->HideFlyout(true);
+                }
+                if (ev.except != FlyoutKind::QuickSettings &&
+                    quick_settings_window_ && quick_settings_window_->IsFlyoutVisible()) {
+                    quick_settings_window_->HideFlyout(true);
+                }
+                if (ev.except != FlyoutKind::RunDialog &&
+                    run_dialog_window_ &&
+                    run_dialog_window_->IsFlyoutVisible() &&
+                    !run_dialog_window_->IsBrowseModalOpen()) {
+                    run_dialog_window_->HideFlyout(true);
+                }
+                if (ev.except != FlyoutKind::OpenWithDialog &&
+                    open_with_window_ &&
+                    open_with_window_->IsFlyoutVisible() &&
+                    !open_with_window_->IsBrowseModalOpen()) {
+                    open_with_window_->HideFlyout(true);
+                }
+                // Note: SettingsDialogWindow is a persistent user utility window rather than a
+                // click-away popup, so ordinary flyout mutual exclusion (e.g. opening Start Menu,
+                // Quick Settings, or Launcher to preview live changes) keeps it open; only explicit
+                // global dismissals (ev.except == FlyoutKind::None on session lock/suspend/Desktop)
+                // when no modal file picker is open leave it untouched unless session/shutdown closes it.
+            });
+
+        show_osd_sub_ = ctx_.eventBus->SubscribeScoped<ShowMiniOsdEvent>(
+            [this](const ShowMiniOsdEvent& ev) {
+                if (mini_osd_window_) {
+                    mini_osd_window_->ShowOsd(ev);
+                }
+            });
+
+        show_notif_sub_ = ctx_.eventBus->SubscribeScoped<ShowNotificationToastEvent>(
+            [this](const ShowNotificationToastEvent& ev) {
+                if (notification_toast_window_) {
+                    notification_toast_window_->EnqueueNotification(ev);
+                }
+            });
+
+        dismiss_notif_sub_ = ctx_.eventBus->SubscribeScoped<DismissNotificationToastEvent>(
+            [this](const DismissNotificationToastEvent& ev) {
+                if (notification_toast_window_) {
+                    notification_toast_window_->DismissByWinRtId(ev.winrtId);
+                }
+            });
+
+        topology_changed_sub_ = ctx_.eventBus->SubscribeScoped<DisplayTopologyChangedEvent>(
+            [this](const DisplayTopologyChangedEvent&) {
+                if (ctx_.brightnessService != nullptr && ctx_.brightnessService->IsRunning()) {
+                    ctx_.brightnessService->OnDisplayChange();
+                }
+                if (calendar_window_) {
+                    calendar_window_->RepositionOnActiveMonitor();
+                }
+                if (quick_settings_window_ && quick_settings_window_->IsFlyoutVisible()) {
+                    quick_settings_window_->RefreshPowerAndRotationStates();
+                    quick_settings_window_->RepositionOnActiveMonitor();
+                }
+                if (mini_osd_window_) {
+                    mini_osd_window_->RepositionOnActiveMonitor();
+                }
+                if (notification_toast_window_) {
+                    notification_toast_window_->RepositionOnPrimaryMonitor();
+                }
+                if (run_dialog_window_) {
+                    run_dialog_window_->RepositionOnActiveMonitor();
+                }
+                if (open_with_window_) {
+                    open_with_window_->RepositionOnActiveMonitor();
+                }
+                if (settings_window_) {
+                    settings_window_->OnDisplayTopologyChanged();
+                }
+            });
+
+        workarea_changed_sub_ = ctx_.eventBus->SubscribeScoped<WorkAreaChangedEvent>(
+            [this](const WorkAreaChangedEvent&) {
+                if (calendar_window_) {
+                    calendar_window_->RepositionOnActiveMonitor();
+                }
+                if (quick_settings_window_) {
+                    quick_settings_window_->RepositionOnActiveMonitor();
+                }
+                if (mini_osd_window_) {
+                    mini_osd_window_->RepositionOnActiveMonitor();
+                }
+                if (notification_toast_window_) {
+                    notification_toast_window_->RepositionOnPrimaryMonitor();
+                }
+                if (run_dialog_window_) {
+                    run_dialog_window_->RepositionOnActiveMonitor();
+                }
+                if (open_with_window_) {
+                    open_with_window_->RepositionOnActiveMonitor();
+                }
+                if (settings_window_) {
+                    settings_window_->RepositionOnActiveMonitor();
+                }
+            });
+
+        theme_changed_sub_ = ctx_.eventBus->SubscribeScoped<ThemeAndMaterialChangedEvent>(
+            [this](const ThemeAndMaterialChangedEvent&) {
+                if (calendar_window_) {
+                    calendar_window_->RefreshThemeAndMaterial();
+                }
+                if (quick_settings_window_) {
+                    quick_settings_window_->RefreshThemeAndMaterial();
+                }
+                if (mini_osd_window_) {
+                    mini_osd_window_->RefreshThemeAndMaterial();
+                }
+                if (notification_toast_window_) {
+                    notification_toast_window_->RefreshThemeAndMaterial();
+                }
+                if (run_dialog_window_) {
+                    run_dialog_window_->RefreshThemeAndMaterial();
+                }
+                if (open_with_window_) {
+                    open_with_window_->RefreshThemeAndMaterial();
+                }
+                if (settings_window_) {
+                    settings_window_->RefreshThemeAndMaterial();
+                }
+            });
+
+        device_recovered_sub_ = ctx_.eventBus->SubscribeScoped<D2DDeviceLostRecoveredEvent>(
+            [this](const D2DDeviceLostRecoveredEvent&) {
+                if (calendar_window_) {
+                    calendar_window_->OnDeviceLostRecovered();
+                }
+                if (quick_settings_window_) {
+                    quick_settings_window_->OnDeviceLostRecovered();
+                }
+                if (mini_osd_window_) {
+                    mini_osd_window_->OnDeviceLostRecovered();
+                }
+                if (notification_toast_window_) {
+                    notification_toast_window_->OnDeviceLostRecovered();
+                }
+                if (run_dialog_window_) {
+                    run_dialog_window_->OnDeviceLostRecovered();
+                }
+                if (open_with_window_) {
+                    open_with_window_->OnDeviceLostRecovered();
+                }
+                if (settings_window_) {
+                    settings_window_->OnDeviceLostRecovered();
+                }
+            });
+
+        config_reloaded_sub_ = ctx_.eventBus->SubscribeScoped<ConfigReloadedEvent>(
+            [this](const ConfigReloadedEvent& ev) {
+                OnConfigReloaded(ev.domainMask);
+            });
+    }
+
+    void HandleOpenWithDialogEvent(const RequestOpenWithDialogEvent& ev) {
+        if (!open_with_window_ || ev.filePath.empty()) {
+            return;
+        }
+        if (calendar_window_ && calendar_window_->IsFlyoutVisible()) {
+            calendar_window_->HideFlyout(true);
+        }
+        if (quick_settings_window_ && quick_settings_window_->IsFlyoutVisible()) {
+            quick_settings_window_->HideFlyout(true);
+        }
+        if (run_dialog_window_ && run_dialog_window_->IsFlyoutVisible() &&
+            !run_dialog_window_->IsBrowseModalOpen()) {
+            run_dialog_window_->HideFlyout(true);
+        }
+        if (ctx_.eventBus != nullptr) {
+            ctx_.eventBus->Publish(RequestDismissAllFlyoutsEvent{FlyoutKind::OpenWithDialog});
+        }
+        open_with_window_->ShowForFile(ev.filePath, ev.preferredMonitor);
+    }
+
+    void HandleToggleFlyoutEvent(const RequestToggleFlyoutEvent& ev) {
+        if (ev.target == FlyoutKind::Calendar && calendar_window_) {
+            if (ev.mode == FlyoutToggleMode::CloseOnly) {
+                calendar_window_->HideFlyout(true);
+                return;
+            }
+            const bool closing_toggle =
+                (ev.mode == FlyoutToggleMode::Toggle && calendar_window_->IsFlyoutVisible());
+            if (!closing_toggle) {
+                if (quick_settings_window_ && quick_settings_window_->IsFlyoutVisible()) {
+                    quick_settings_window_->HideFlyout(true);
+                }
+                if (run_dialog_window_ && run_dialog_window_->IsFlyoutVisible() &&
+                    !run_dialog_window_->IsBrowseModalOpen()) {
+                    run_dialog_window_->HideFlyout(true);
+                }
+                if (open_with_window_ && open_with_window_->IsFlyoutVisible() &&
+                    !open_with_window_->IsBrowseModalOpen()) {
+                    open_with_window_->HideFlyout(true);
+                }
+                ui::PopupMenuWindow::Shared().Dismiss();
+                if (ctx_.eventBus != nullptr) {
+                    ctx_.eventBus->Publish(RequestDismissAllFlyoutsEvent{FlyoutKind::Calendar});
+                }
+            }
+            if (ev.mode == FlyoutToggleMode::OpenOnly) {
+                calendar_window_->ShowFlyout(ev.anchorMonitor, ev.fromKeyboard);
+            } else {
+                calendar_window_->ToggleFlyout(ev.anchorMonitor, ev.anchorButtonRect, ev.fromKeyboard);
+            }
+        } else if (ev.target == FlyoutKind::QuickSettings && quick_settings_window_) {
+            if (ev.mode == FlyoutToggleMode::CloseOnly) {
+                quick_settings_window_->HideFlyout(true);
+                return;
+            }
+            const QuickSettingsSubView target_view = MapQuickSettingsTargetPage(ev.quickSettingsPage);
+            const bool switching_subview =
+                quick_settings_window_->IsFlyoutVisible() &&
+                target_view != QuickSettingsSubView::Main &&
+                quick_settings_window_->GetActiveSubView() != target_view;
+            const bool closing_toggle =
+                (ev.mode == FlyoutToggleMode::Toggle &&
+                 quick_settings_window_->IsFlyoutVisible() &&
+                 !switching_subview);
+            if (!closing_toggle) {
+                if (calendar_window_ && calendar_window_->IsFlyoutVisible()) {
+                    calendar_window_->HideFlyout(true);
+                }
+                if (run_dialog_window_ && run_dialog_window_->IsFlyoutVisible() &&
+                    !run_dialog_window_->IsBrowseModalOpen()) {
+                    run_dialog_window_->HideFlyout(true);
+                }
+                if (open_with_window_ && open_with_window_->IsFlyoutVisible() &&
+                    !open_with_window_->IsBrowseModalOpen()) {
+                    open_with_window_->HideFlyout(true);
+                }
+                ui::PopupMenuWindow::Shared().Dismiss();
+                if (ctx_.eventBus != nullptr) {
+                    ctx_.eventBus->Publish(RequestDismissAllFlyoutsEvent{FlyoutKind::QuickSettings});
+                }
+            }
+            if (ev.mode == FlyoutToggleMode::OpenOnly) {
+                quick_settings_window_->ShowFlyout(ev.anchorMonitor, ev.fromKeyboard, target_view);
+            } else {
+                quick_settings_window_->ToggleFlyout(
+                    ev.anchorMonitor,
+                    ev.anchorButtonRect,
+                    ev.fromKeyboard,
+                    target_view);
+            }
+        } else if (ev.target == FlyoutKind::RunDialog && run_dialog_window_) {
+            if (ev.mode == FlyoutToggleMode::CloseOnly) {
+                if (!run_dialog_window_->IsBrowseModalOpen()) {
+                    run_dialog_window_->HideFlyout(true);
+                }
+                return;
+            }
+            const bool closing_toggle =
+                (ev.mode == FlyoutToggleMode::Toggle && run_dialog_window_->IsFlyoutVisible() &&
+                 ::GetForegroundWindow() == run_dialog_window_->GetHwnd());
+            if (!closing_toggle) {
+                if (calendar_window_ && calendar_window_->IsFlyoutVisible()) {
+                    calendar_window_->HideFlyout(true);
+                }
+                if (quick_settings_window_ && quick_settings_window_->IsFlyoutVisible()) {
+                    quick_settings_window_->HideFlyout(true);
+                }
+                if (open_with_window_ && open_with_window_->IsFlyoutVisible() &&
+                    !open_with_window_->IsBrowseModalOpen()) {
+                    open_with_window_->HideFlyout(true);
+                }
+                ui::PopupMenuWindow::Shared().Dismiss();
+                if (ctx_.eventBus != nullptr) {
+                    ctx_.eventBus->Publish(RequestDismissAllFlyoutsEvent{FlyoutKind::RunDialog});
+                }
+            }
+            if (ev.mode == FlyoutToggleMode::OpenOnly) {
+                run_dialog_window_->ShowFlyout(ev.anchorMonitor, ev.fromKeyboard);
+            } else {
+                run_dialog_window_->ToggleFlyout(ev.anchorMonitor, ev.anchorButtonRect, ev.fromKeyboard);
+            }
+        } else if (ev.target == FlyoutKind::OpenWithDialog && open_with_window_) {
+            if (ev.mode == FlyoutToggleMode::CloseOnly ||
+                (ev.mode == FlyoutToggleMode::Toggle && open_with_window_->IsFlyoutVisible())) {
+                if (!open_with_window_->IsBrowseModalOpen()) {
+                    open_with_window_->HideFlyout(true);
+                }
+            }
+        } else if (ev.target == FlyoutKind::SettingsDialog && settings_window_) {
+            if (ev.mode == FlyoutToggleMode::CloseOnly) {
+                if (!settings_window_->IsBrowseModalOpen()) {
+                    settings_window_->HideDialog(true);
+                }
+                return;
+            }
+            const auto target_tab = [&]() noexcept -> std::optional<SettingsDialogWindow::NavTab> {
+                switch (ev.settingsTab) {
+                    case events::SettingsTargetTab::Personalization:
+                        return SettingsDialogWindow::NavTab::Personalization;
+                    case events::SettingsTargetTab::TaskbarAndPanels:
+                        return SettingsDialogWindow::NavTab::TaskbarAndPanels;
+                    case events::SettingsTargetTab::Launcher:
+                        return SettingsDialogWindow::NavTab::Launcher;
+                    case events::SettingsTargetTab::Display:
+                        return SettingsDialogWindow::NavTab::Display;
+                    case events::SettingsTargetTab::System:
+                        return SettingsDialogWindow::NavTab::System;
+                    case events::SettingsTargetTab::KeepCurrent:
+                    default:
+                        return std::nullopt;
+                }
+            }();
+            const bool closing_toggle =
+                (ev.mode == FlyoutToggleMode::Toggle && settings_window_->IsFlyoutVisible() &&
+                 (!target_tab.has_value() || settings_window_->GetActiveTab() == *target_tab));
+            if (!closing_toggle) {
+                if (calendar_window_ && calendar_window_->IsFlyoutVisible()) {
+                    calendar_window_->HideFlyout(true);
+                }
+                if (quick_settings_window_ && quick_settings_window_->IsFlyoutVisible()) {
+                    quick_settings_window_->HideFlyout(true);
+                }
+                if (run_dialog_window_ && run_dialog_window_->IsFlyoutVisible() &&
+                    !run_dialog_window_->IsBrowseModalOpen()) {
+                    run_dialog_window_->HideFlyout(true);
+                }
+                if (open_with_window_ && open_with_window_->IsFlyoutVisible() &&
+                    !open_with_window_->IsBrowseModalOpen()) {
+                    open_with_window_->HideFlyout(true);
+                }
+                ui::PopupMenuWindow::Shared().Dismiss();
+                if (ctx_.eventBus != nullptr) {
+                    ctx_.eventBus->Publish(RequestDismissAllFlyoutsEvent{FlyoutKind::SettingsDialog});
+                }
+            }
+            if (ev.mode == FlyoutToggleMode::OpenOnly) {
+                settings_window_->ShowSettings(ev.anchorMonitor, target_tab);
+            } else {
+                settings_window_->ToggleSettings(ev.anchorMonitor, target_tab);
+            }
+        }
+    }
+
+    void PublishVisibilityChanged(FlyoutKind source, bool is_visible, HMONITOR monitor) {
+        if (ctx_.eventBus != nullptr && !shutting_down_.load(std::memory_order_acquire)) {
+            FlyoutVisibilityChangedEvent ev{};
+            ev.source = source;
+            ev.isVisible = is_visible;
+            ev.monitor = monitor;
+            ev.timestampMs = ::GetTickCount64();
+            ctx_.eventBus->Publish(ev);
+        } else if (!is_visible) {
+            TrimResources();
+        }
+    }
+
+    void BindHardwareAndSystemServices() {
+        // 1. AudioEndpointService: Bridge CoreAudio volume/mute notifications -> QuickSettings + Mini OSD
+        if (ctx_.audioService != nullptr) {
+            ctx_.audioService->SetStateChangedCallback([this](const AudioEndpointSnapshot& snapshot) {
+                if (shutting_down_.load(std::memory_order_acquire) || ctx_.eventBus == nullptr) {
+                    return;
+                }
+                ctx_.eventBus->PostCallbackToMainThread([this, snapshot]() {
+                    if (shutting_down_.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    if (quick_settings_window_) {
+                        quick_settings_window_->OnAudioStateChanged(snapshot);
+                    }
+                    if (ctx_.eventBus != nullptr) {
+                        ctx_.eventBus->Publish(events::SystemStatusChangedEvent{});
+                    }
+
+                    // Wake bottom Mini OSD ONLY when hardware callback requests OSD,
+                    // an active audio endpoint is attached, and user is NOT dragging the volume slider.
+                    const bool dragging_slider =
+                        quick_settings_window_ && quick_settings_window_->IsUserDraggingVolumeSlider();
+                    if (snapshot.trigger_osd &&
+                        snapshot.has_available_endpoint &&
+                        !dragging_slider &&
+                        ctx_.eventBus != nullptr) {
+                        ShowMiniOsdEvent osd_ev{};
+                        osd_ev.kind = snapshot.is_muted
+                            ? MiniOsdKind::Muted
+                            : MiniOsdKind::Volume;
+                        osd_ev.valuePercent = snapshot.volume_percent;
+                        osd_ev.durationMs = osd_timeout_ms_;
+                        ctx_.eventBus->Publish(osd_ev);
+                    }
+                });
+            });
+
+            ctx_.audioService->SetDevicesChangedCallback([this](const std::vector<AudioDeviceInfo>& devices) {
+                if (shutting_down_.load(std::memory_order_acquire) || ctx_.eventBus == nullptr) {
+                    return;
+                }
+                ctx_.eventBus->PostCallbackToMainThread([this, devices]() {
+                    if (!shutting_down_.load(std::memory_order_acquire) && quick_settings_window_) {
+                        quick_settings_window_->OnAudioDevicesChanged(devices);
+                    }
+                });
+            });
+
+            ctx_.audioService->SetAppSessionsChangedCallback([this](const std::vector<AudioAppSessionInfo>& sessions) {
+                if (shutting_down_.load(std::memory_order_acquire) || ctx_.eventBus == nullptr) {
+                    return;
+                }
+                ctx_.eventBus->PostCallbackToMainThread([this, sessions]() {
+                    if (!shutting_down_.load(std::memory_order_acquire) && quick_settings_window_) {
+                        quick_settings_window_->OnAudioAppSessionsChanged(sessions);
+                    }
+                });
+            });
+
+            ctx_.audioService->SetPeakMetersChangedCallback([this](const AudioPeakMeterSnapshot& peaks) {
+                if (shutting_down_.load(std::memory_order_acquire) || ctx_.eventBus == nullptr) {
+                    return;
+                }
+                ctx_.eventBus->PostCallbackToMainThread([this, peaks]() {
+                    if (!shutting_down_.load(std::memory_order_acquire) && quick_settings_window_) {
+                        quick_settings_window_->OnAudioPeakMetersChanged(peaks);
+                    }
+                });
+            });
+
+            if (!ctx_.audioService->IsRunning()) {
+                ctx_.audioService->Start();
+            }
+            if (quick_settings_window_) {
+                quick_settings_window_->OnAudioStateChanged(ctx_.audioService->GetSnapshot());
+            }
+        }
+
+        // 2. DisplayBrightnessService: Bridge LCD/WMI/DDC-CI notifications -> QuickSettings + Mini OSD
+        if (ctx_.brightnessService != nullptr) {
+            ctx_.brightnessService->SetStateChangedCallback([this](const DisplayBrightnessSnapshot& snapshot) {
+                if (shutting_down_.load(std::memory_order_acquire) || ctx_.eventBus == nullptr) {
+                    return;
+                }
+                ctx_.eventBus->PostCallbackToMainThread([this, snapshot]() {
+                    if (shutting_down_.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    if (quick_settings_window_) {
+                        quick_settings_window_->OnBrightnessStateChanged(snapshot);
+                    }
+
+                    const bool dragging_slider =
+                        quick_settings_window_ && quick_settings_window_->IsUserDraggingBrightnessSlider();
+                    if (snapshot.trigger_osd && !dragging_slider && ctx_.eventBus != nullptr) {
+                        ShowMiniOsdEvent osd_ev{};
+                        osd_ev.kind = MiniOsdKind::Brightness;
+                        osd_ev.valuePercent = snapshot.brightness_percent;
+                        osd_ev.durationMs = osd_timeout_ms_;
+                        ctx_.eventBus->Publish(osd_ev);
+                    }
+                });
+            });
+
+            if (!ctx_.brightnessService->IsRunning()) {
+                ctx_.brightnessService->Start();
+            }
+            if (quick_settings_window_) {
+                quick_settings_window_->OnBrightnessStateChanged(ctx_.brightnessService->GetSnapshot());
+            }
+        }
+
+        // 3. RadioNetworkService: Bridge WLAN / Mobile Hotspot states -> QuickSettings Tiles
+        //    (Full WinRT Radios/Tethering worker started lazily when QuickSettings opens)
+        if (ctx_.radioService != nullptr) {
+            ctx_.radioService->SetStateChangedCallback([this](const RadioNetworkSnapshot& snapshot) {
+                if (shutting_down_.load(std::memory_order_acquire) || ctx_.eventBus == nullptr) {
+                    return;
+                }
+                ctx_.eventBus->PostCallbackToMainThread([this, snapshot]() {
+                    if (!shutting_down_.load(std::memory_order_acquire)) {
+                        if (quick_settings_window_) {
+                            quick_settings_window_->OnRadioNetworkStateChanged(snapshot);
+                        }
+                        if (ctx_.eventBus != nullptr) {
+                            ctx_.eventBus->Publish(events::SystemStatusChangedEvent{});
+                        }
+                    }
+                });
+            });
+        }
+
+        // 4. BluetoothService: Bridge Bluetooth radio, discovery, pairing & battery states -> QuickSettings
+        //    (Started lazily when QuickSettings opens; active inquiry runs only while BluetoothSubView is visible)
+        if (ctx_.bluetoothService != nullptr) {
+            ctx_.bluetoothService->SetStateChangedCallback([this](const BluetoothSnapshot& snapshot) {
+                if (shutting_down_.load(std::memory_order_acquire) || ctx_.eventBus == nullptr) {
+                    return;
+                }
+                ctx_.eventBus->PostCallbackToMainThread([this, snapshot]() {
+                    if (!shutting_down_.load(std::memory_order_acquire)) {
+                        if (quick_settings_window_) {
+                            quick_settings_window_->OnBluetoothStateChanged(snapshot);
+                        }
+                        if (ctx_.eventBus != nullptr) {
+                            ctx_.eventBus->Publish(events::SystemStatusChangedEvent{});
+                        }
+                    }
+                });
+            });
+        }
+
+        // 5. NightLightService: Bridge Night Light warmth/enabled state -> QuickSettings
+        if (ctx_.nightLightService != nullptr) {
+            ctx_.nightLightService->SetStateChangedCallback([this](const NightLightSnapshot& snapshot) {
+                if (shutting_down_.load(std::memory_order_acquire) || ctx_.eventBus == nullptr) {
+                    return;
+                }
+                ctx_.eventBus->PostCallbackToMainThread([this, snapshot]() {
+                    if (!shutting_down_.load(std::memory_order_acquire) && quick_settings_window_) {
+                        quick_settings_window_->OnNightLightStateChanged(snapshot);
+                    }
+                });
+            });
+
+            if (!ctx_.nightLightService->IsRunning()) {
+                ctx_.nightLightService->Start();
+            }
+            if (quick_settings_window_) {
+                quick_settings_window_->OnNightLightStateChanged(ctx_.nightLightService->GetSnapshot());
+            }
+        }
+
+        // 6. KeepAwakeService: Bridge Keep Awake mode & countdown -> QuickSettings
+        if (ctx_.keepAwakeService != nullptr) {
+            ctx_.keepAwakeService->SetStateChangedCallback([this](const KeepAwakeSnapshot& snapshot) {
+                if (shutting_down_.load(std::memory_order_acquire) || ctx_.eventBus == nullptr) {
+                    return;
+                }
+                ctx_.eventBus->PostCallbackToMainThread([this, snapshot]() {
+                    if (!shutting_down_.load(std::memory_order_acquire) && quick_settings_window_) {
+                        quick_settings_window_->OnKeepAwakeStateChanged(snapshot);
+                    }
+                });
+            });
+
+            if (!ctx_.keepAwakeService->IsRunning()) {
+                ctx_.keepAwakeService->Start();
+            }
+            if (quick_settings_window_) {
+                quick_settings_window_->OnKeepAwakeStateChanged(ctx_.keepAwakeService->GetSnapshot());
+            }
+        }
+
+        // 7. CastService: Bridge Wireless Display / Miracast discovery & session state -> QuickSettings
+        if (ctx_.castService != nullptr) {
+            ctx_.castService->SetStateChangedCallback([this](const CastSnapshot& snapshot) {
+                if (shutting_down_.load(std::memory_order_acquire) || ctx_.eventBus == nullptr) {
+                    return;
+                }
+                ctx_.eventBus->PostCallbackToMainThread([this, snapshot]() {
+                    if (!shutting_down_.load(std::memory_order_acquire) && quick_settings_window_) {
+                        quick_settings_window_->OnCastStateChanged(snapshot);
+                    }
+                });
+            });
+
+            if (!ctx_.castService->IsRunning()) {
+                ctx_.castService->Start();
+            }
+            if (quick_settings_window_) {
+                quick_settings_window_->OnCastStateChanged(ctx_.castService->GetSnapshot());
+            }
+        }
+
+        // 8. NotificationListenerService: Bridge WinRT Toasts -> NotificationToastWindow
+        if (ctx_.notificationService != nullptr) {
+            ctx_.notificationService->SetCallbacks(
+                [this](os::SystemToastNotification&& notif) {
+                    if (shutting_down_.load(std::memory_order_acquire) || ctx_.eventBus == nullptr) {
+                        return;
+                    }
+                    ShowNotificationToastEvent ev{};
+                    ev.source = NotificationToastSource::WinRtToast;
+                    ev.winrtId = notif.id;
+                    ev.appName = std::move(notif.app_name);
+                    ev.appId = std::move(notif.app_id);
+                    ev.title = std::move(notif.title);
+                    ev.body = std::move(notif.body);
+                    ev.launchArgs = std::move(notif.launch_args);
+                    ev.activationType = std::move(notif.activation_type);
+                    if (notif.app_icon.IsValid()) {
+                        ev.iconWidth = notif.app_icon.width;
+                        ev.iconHeight = notif.app_icon.height;
+                        ev.iconHash = notif.app_icon.pixel_hash;
+                        ev.iconBgra = notif.app_icon.premultiplied_bgra.SharedPtr();
+                    }
+                    ctx_.eventBus->PostToMainThread(std::move(ev));
+                },
+                [this](uint32_t removed_id) {
+                    if (shutting_down_.load(std::memory_order_acquire) || ctx_.eventBus == nullptr) {
+                        return;
+                    }
+                    ctx_.eventBus->PostToMainThread(DismissNotificationToastEvent{removed_id});
+                });
+
+            if (!ctx_.notificationService->IsRunning()) {
+                ctx_.notificationService->Start();
+            }
+        }
+    }
+
+    void UnbindHardwareAndSystemServices() noexcept {
+        if (ctx_.notificationService != nullptr) {
+            ctx_.notificationService->SetCallbacks(nullptr, nullptr);
+        }
+        if (ctx_.audioService != nullptr) {
+            ctx_.audioService->SetPeakMeteringActive(false);
+            ctx_.audioService->SetStateChangedCallback(nullptr);
+            ctx_.audioService->SetDevicesChangedCallback(nullptr);
+            ctx_.audioService->SetAppSessionsChangedCallback(nullptr);
+            ctx_.audioService->SetPeakMetersChangedCallback(nullptr);
+        }
+        if (ctx_.brightnessService != nullptr) {
+            ctx_.brightnessService->SetStateChangedCallback(nullptr);
+        }
+        if (ctx_.radioService != nullptr) {
+            ctx_.radioService->SetStateChangedCallback(nullptr);
+        }
+        if (ctx_.bluetoothService != nullptr) {
+            ctx_.bluetoothService->SetStateChangedCallback(nullptr);
+        }
+        if (ctx_.nightLightService != nullptr) {
+            ctx_.nightLightService->SetStateChangedCallback(nullptr);
+        }
+        if (ctx_.keepAwakeService != nullptr) {
+            ctx_.keepAwakeService->SetStateChangedCallback(nullptr);
+        }
+        if (ctx_.castService != nullptr) {
+            ctx_.castService->SetStateChangedCallback(nullptr);
+        }
+    }
+
+    ShellHostContext ctx_{};
+    std::atomic<bool> shutting_down_{false};
+    bool started_ = false;
+
+    uint32_t osd_timeout_ms_ = 1500;
+    uint32_t osd_toast_timeout_ms_ = 3000;
+
+    std::unique_ptr<CalendarFlyoutWindow> calendar_window_;
+    std::unique_ptr<QuickSettingsWindow> quick_settings_window_;
+    std::unique_ptr<MiniOsdOverlayWindow> mini_osd_window_;
+    std::unique_ptr<NotificationToastWindow> notification_toast_window_;
+    std::unique_ptr<RunDialogWindow> run_dialog_window_;
+    std::unique_ptr<OpenWithDialogWindow> open_with_window_;
+    std::unique_ptr<SettingsDialogWindow> settings_window_;
+
+    EventBus::ScopedSubscription toggle_flyout_sub_;
+    EventBus::ScopedSubscription open_with_sub_;
+    EventBus::ScopedSubscription uninstall_sub_;
+    EventBus::ScopedSubscription visibility_changed_sub_;
+    EventBus::ScopedSubscription dismiss_all_sub_;
+    EventBus::ScopedSubscription show_osd_sub_;
+    EventBus::ScopedSubscription show_notif_sub_;
+    EventBus::ScopedSubscription dismiss_notif_sub_;
+    EventBus::ScopedSubscription topology_changed_sub_;
+    EventBus::ScopedSubscription workarea_changed_sub_;
+    EventBus::ScopedSubscription theme_changed_sub_;
+    EventBus::ScopedSubscription device_recovered_sub_;
+    EventBus::ScopedSubscription config_reloaded_sub_;
+};
+
+} // namespace
+
+std::unique_ptr<IShellModule> CreateFlyoutsModule() {
+    return std::make_unique<FlyoutsModuleImpl>();
+}
+
+} // namespace liteshell::modules
