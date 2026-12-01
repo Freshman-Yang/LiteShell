@@ -10,8 +10,10 @@
 #endif
 #include <windows.h>
 #include <cstdint>
+#include <cwctype>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace liteshell::plugins::launcher {
@@ -225,6 +227,119 @@ private:
         return check_dir(sys_dir) || check_dir(win_dir);
     }
 
+    [[nodiscard]] static std::wstring ToLowerWide(std::wstring_view sv) {
+        std::wstring out;
+        out.reserve(sv.size());
+        for (wchar_t ch : sv) {
+            out.push_back(static_cast<wchar_t>(::towlower(ch)));
+        }
+        return out;
+    }
+
+    [[nodiscard]] static bool IsWindowsHomeEdition() noexcept {
+        static const bool s_is_home = []() noexcept -> bool {
+            HKEY hkey = nullptr;
+            if (::RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                    0,
+                    KEY_QUERY_VALUE,
+                    &hkey) != ERROR_SUCCESS) {
+                return false;
+            }
+            wchar_t buf[128]{};
+            DWORD cb = sizeof(buf);
+            DWORD type = 0;
+            const LONG rc = ::RegQueryValueExW(
+                hkey, L"EditionID", nullptr, &type, reinterpret_cast<LPBYTE>(buf), &cb);
+            ::RegCloseKey(hkey);
+            if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
+                return false;
+            }
+            buf[std::size(buf) - 1] = L'\0';
+            return StartsWithIgnoreCase(std::wstring_view(buf), L"Core");
+        }();
+        return s_is_home;
+    }
+
+    [[nodiscard]] static bool IsControlPanelCanonicalRegistered(std::wstring_view canonical_name) {
+        if (canonical_name.empty()) {
+            return true;
+        }
+        // Intercepted directly by LauncherFlyoutWindow into LiteShell FileManager.
+        if (EqualsIgnoreCase(canonical_name, L"Microsoft.AdministrativeTools") ||
+            EqualsIgnoreCase(canonical_name, L"Microsoft.Fonts")) {
+            return true;
+        }
+        // BitLocker Control Panel silently exits with no UI on Windows Home/Core editions.
+        if (EqualsIgnoreCase(canonical_name, L"Microsoft.BitLockerDriveEncryption") &&
+            IsWindowsHomeEdition()) {
+            return false;
+        }
+
+        static const std::unordered_set<std::wstring> s_registered = []() {
+            std::unordered_set<std::wstring> names;
+            HKEY ns_key = nullptr;
+            if (::RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ControlPanel\\NameSpace",
+                    0,
+                    KEY_ENUMERATE_SUB_KEYS,
+                    &ns_key) != ERROR_SUCCESS) {
+                return names;
+            }
+            for (DWORD idx = 0;; ++idx) {
+                wchar_t subkey_name[128]{};
+                DWORD subkey_len = static_cast<DWORD>(std::size(subkey_name));
+                const LONG enum_rc = ::RegEnumKeyExW(
+                    ns_key, idx, subkey_name, &subkey_len, nullptr, nullptr, nullptr, nullptr);
+                if (enum_rc != ERROR_SUCCESS) {
+                    break;
+                }
+                if (subkey_len == 0 || subkey_name[0] != L'{') {
+                    continue;
+                }
+                std::wstring clsid_path;
+                clsid_path.reserve(6 + subkey_len);
+                clsid_path.append(L"CLSID\\").append(subkey_name, subkey_len);
+                HKEY clsid_key = nullptr;
+                if (::RegOpenKeyExW(
+                        HKEY_CLASSES_ROOT,
+                        clsid_path.c_str(),
+                        0,
+                        KEY_QUERY_VALUE,
+                        &clsid_key) != ERROR_SUCCESS) {
+                    continue;
+                }
+                wchar_t app_name[256]{};
+                DWORD cb = sizeof(app_name);
+                DWORD type = 0;
+                if (::RegQueryValueExW(
+                        clsid_key,
+                        L"System.ApplicationName",
+                        nullptr,
+                        &type,
+                        reinterpret_cast<LPBYTE>(app_name),
+                        &cb) == ERROR_SUCCESS &&
+                    (type == REG_SZ || type == REG_EXPAND_SZ) && cb >= sizeof(wchar_t)) {
+                    app_name[std::size(app_name) - 1] = L'\0';
+                    std::wstring lowered = ToLowerWide(app_name);
+                    if (!lowered.empty()) {
+                        names.insert(std::move(lowered));
+                    }
+                }
+                ::RegCloseKey(clsid_key);
+            }
+            ::RegCloseKey(ns_key);
+            return names;
+        }();
+
+        if (s_registered.empty()) {
+            return true;
+        }
+        return s_registered.find(ToLowerWide(canonical_name)) != s_registered.end();
+    }
+
     [[nodiscard]] static bool CheckLauncherModuleArgs(
         std::wstring_view exe_view,
         std::wstring_view args_view,
@@ -234,6 +349,46 @@ private:
             args_view.remove_prefix(1);
         }
         if (args_view.empty()) {
+            return true;
+        }
+
+        if (EqualsIgnoreCase(exe_view, L"control.exe") || EqualsIgnoreCase(exe_view, L"control")) {
+            constexpr std::wstring_view kNamePrefix = L"/name";
+            if (StartsWithIgnoreCase(args_view, kNamePrefix) &&
+                args_view.size() > kNamePrefix.size() &&
+                args_view[kNamePrefix.size()] == L' ') {
+                std::wstring_view rest = args_view.substr(kNamePrefix.size() + 1);
+                while (!rest.empty() && rest.front() == L' ') {
+                    rest.remove_prefix(1);
+                }
+                std::wstring_view canonical;
+                if (!rest.empty() && rest.front() == L'"') {
+                    rest.remove_prefix(1);
+                    const size_t end_q = rest.find(L'"');
+                    canonical = (end_q == std::wstring_view::npos) ? rest : rest.substr(0, end_q);
+                } else {
+                    const size_t end_sp = rest.find(L' ');
+                    canonical =
+                        (end_sp == std::wstring_view::npos) ? rest : rest.substr(0, end_sp);
+                }
+                return canonical.empty() || IsControlPanelCanonicalRegistered(canonical);
+            }
+            if (args_view.front() != L'/') {
+                std::wstring_view cpl_token;
+                if (args_view.front() == L'"') {
+                    args_view.remove_prefix(1);
+                    const size_t end_q = args_view.find(L'"');
+                    cpl_token =
+                        (end_q == std::wstring_view::npos) ? args_view : args_view.substr(0, end_q);
+                } else {
+                    const size_t end_delim = args_view.find_first_of(L", ");
+                    cpl_token = (end_delim == std::wstring_view::npos)
+                        ? args_view
+                        : args_view.substr(0, end_delim);
+                }
+                return cpl_token.empty() ||
+                       ExistsInSystemDirs(cpl_token, sys_dir, win_dir, L".cpl");
+            }
             return true;
         }
 
