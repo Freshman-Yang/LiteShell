@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "ui/Widget.h"
+#include "ui/controls/PopupMenuWindow.h"
 #include "ui/controls/TooltipOverlay.h"
 
 namespace liteshell::ui {
@@ -978,9 +979,19 @@ bool WidgetHost::TickFrame(float delta_ms) {
         host_size = root_->GetBounds().Size();
     }
 
-    const bool tooltip_updated = tooltip_ ? tooltip_->Tick(delta_ms, host_size, brushes_) : false;
-    if (tooltip_updated && tooltip_) {
-        InvalidateRectDip(tooltip_->GetBoundsDip().Inflate(4.0f, 4.0f));
+    bool tooltip_updated = false;
+    if (tooltip_) {
+        if (PopupMenuWindow::IsSharedMenuOpenForOwner(hwnd_)) {
+            if (tooltip_->IsVisible() || tooltip_->HasPendingTimer()) {
+                DismissTooltipWithInvalidate();
+                tooltip_updated = true;
+            }
+        } else {
+            tooltip_updated = tooltip_->Tick(delta_ms, host_size, brushes_);
+            if (tooltip_updated) {
+                InvalidateRectDip(tooltip_->GetBoundsDip().Inflate(4.0f, 4.0f));
+            }
+        }
     }
 
     if ((anim_updated || tooltip_updated) && !frame_dirty_rect_recorded_) {
@@ -1025,7 +1036,7 @@ void WidgetHost::PaintTree(const PaintContext& ctx) {
     if (root_ && root_->IsVisible()) {
         root_->Paint(ctx);
     }
-    if (tooltip_ && tooltip_->IsVisible()) {
+    if (tooltip_ && tooltip_->IsVisible() && !PopupMenuWindow::IsSharedMenuOpenForOwner(hwnd_)) {
         tooltip_->Paint(ctx);
     }
     if (HasActiveFrameWork() != internal_timer_running_) {
@@ -1773,6 +1784,7 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
 
             if (tooltip_) {
                 if (captured_widget_ == nullptr &&
+                    !PopupMenuWindow::IsSharedMenuOpenForOwner(hwnd_) &&
                     hit != nullptr &&
                     hit->GetHost() == this &&
                     hit->IsEffectivelyEnabled()) {

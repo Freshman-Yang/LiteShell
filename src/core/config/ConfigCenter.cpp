@@ -20,6 +20,8 @@ inline constexpr uintmax_t kMaxTomlFileBytes = 4ULL * 1024ULL * 1024ULL; // 4 MB
 inline constexpr std::string_view kDefaultConfigTomlTemplate = R"([general]
 language = "zh-CN"                              # 界面语言: "zh-CN" | "zh-TW" | "en-US" (首次部署自动扫描系统语言写入)
 log_level = "info"                              # 日志级别: "debug" | "info" | "warn" | "error"
+auto_check_updates = true                       # 启动时自动联网检查更新
+ignored_update_version = ""                     # 已忽略提醒的版本号 (如 "1.0.1")
 
 [desktop]
 # 注：桌面图标尺寸/排序/对齐等高频交互开关在首次启动时由此处初始化，运行期动态变更独立持久化于 state/desktop_state.toml [view]
@@ -1621,6 +1623,10 @@ bool ConfigCenter::ParseConfigTomlFile(
                 *gen, "language", cfg.general.language, {"zh-CN", "zh-TW", "en-US"}, issue);
             cfg.general.log_level = ReadEnumField(
                 *gen, "log_level", cfg.general.log_level, {"debug", "info", "warn", "error"}, issue);
+            cfg.general.auto_check_updates = ReadBoolField(
+                *gen, "auto_check_updates", cfg.general.auto_check_updates, issue);
+            cfg.general.ignored_update_version = ReadStringField(
+                *gen, "ignored_update_version", cfg.general.ignored_update_version, issue);
         } else {
             issue.Record(gen_node, "'[general]' must be a table");
         }
@@ -2961,7 +2967,9 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
     return std::format(
         "[general]\n"
         "language = \"{}\"\n"
-        "log_level = \"{}\"\n\n"
+        "log_level = \"{}\"\n"
+        "auto_check_updates = {}\n"
+        "ignored_update_version = \"{}\"\n\n"
         "[desktop]\n"
         "default_show_icons = {}\n"
         "default_auto_arrange = {}\n"
@@ -3024,6 +3032,8 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         "delay_ms = {}\n",
         EscapeTomlString(cfg.general.language),
         EscapeTomlString(cfg.general.log_level),
+        cfg.general.auto_check_updates,
+        EscapeTomlString(cfg.general.ignored_update_version),
         cfg.desktop.default_show_icons,
         cfg.desktop.default_auto_arrange,
         cfg.desktop.default_align_to_grid,

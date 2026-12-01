@@ -9,6 +9,9 @@
 #include "RunDialogWindow.h"
 #include "OpenWithDialogWindow.h"
 #include "SettingsDialogWindow.h"
+#include "UpdateService.h"
+#include "common/I18n.h"
+#include "os/system/FileSystemUtils.h"
 #include "ui/controls/PopupMenuWindow.h"
 
 namespace liteshell::modules {
@@ -67,6 +70,7 @@ public:
         run_dialog_window_ = std::make_unique<RunDialogWindow>();
         open_with_window_ = std::make_unique<OpenWithDialogWindow>();
         settings_window_ = std::make_unique<SettingsDialogWindow>();
+        update_service_ = std::make_unique<UpdateService>();
 
         SubscribeEvents();
         return true;
@@ -117,8 +121,84 @@ public:
 
         if (settings_window_) {
             settings_window_->Initialize(ctx_);
+            settings_window_->SetUpdateService(update_service_.get());
             settings_window_->SetVisibilityChangedCallback([this](bool visible, HMONITOR mon) {
                 PublishVisibilityChanged(FlyoutKind::SettingsDialog, visible, mon);
+            });
+        }
+
+        if (update_service_) {
+            auto alive = alive_token_;
+            update_service_->SetStateChangedCallback([this, alive](const UpdateSnapshot& snap) {
+                if (!alive || !alive->load(std::memory_order_acquire) ||
+                    shutting_down_.load(std::memory_order_acquire) || ctx_.eventBus == nullptr) {
+                    return;
+                }
+                ctx_.eventBus->PostCallbackToMainThread([this, alive, snap]() {
+                    if (!alive || !alive->load(std::memory_order_acquire) ||
+                        shutting_down_.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    if (settings_window_) {
+                        settings_window_->OnUpdateStateChanged(snap);
+                    }
+                    if (snap.state == UpdateState::Error &&
+                        snap.error == UpdateErrorKind::DeployLaunchFailed &&
+                        (!settings_window_ || !settings_window_->IsFlyoutVisible()) &&
+                        ctx_.eventBus != nullptr) {
+                        ShowMiniOsdEvent osd{};
+                        osd.kind = MiniOsdKind::ToastWarning;
+                        osd.messageText = I18n::IsEnglish()
+                            ? L"Failed to launch update deployment"
+                            : std::wstring(ZhUiStr(L"启动更新部署失败，请重新尝试"));
+                        osd.durationMs = 3000;
+                        ctx_.eventBus->Publish(osd);
+                    }
+                    if (snap.last_check_was_auto &&
+                        (snap.state == UpdateState::Available || snap.state == UpdateState::ReadyToDeploy) &&
+                        !snap.latest_version.empty() &&
+                        snap.latest_version != last_notified_update_version_ &&
+                        (!settings_window_ || !settings_window_->IsFlyoutVisible())) {
+                        bool should_notify = true;
+                        if (ctx_.configCenter != nullptr) {
+                            const AppConfig cfg = ctx_.configCenter->GetConfig();
+                            if (!cfg.general.auto_check_updates ||
+                                cfg.general.ignored_update_version == snap.latest_version) {
+                                should_notify = false;
+                            }
+                        }
+                        if (should_notify) {
+                            last_notified_update_version_ = snap.latest_version;
+                            const std::wstring ver_w =
+                                os::FileSystemUtils::Utf8ToWide(snap.latest_version);
+                            ShowNotificationToastEvent toast{};
+                            toast.source = NotificationToastSource::InternalAction;
+                            toast.appName = L"LiteShell";
+                            toast.appId = L"LiteShell.Updater";
+                            toast.activationType = L"liteshell:open-settings-updates";
+                            toast.launchArgs = ver_w;
+                            toast.title = I18n::IsEnglish()
+                                ? std::format(L"Update available: v{}", ver_w)
+                                : ZhUiStr(std::format(L"发现新版本 v{}", ver_w));
+                            toast.body = I18n::IsEnglish()
+                                ? L"Click to open Settings and update"
+                                : std::wstring(ZhUiStr(L"点击打开 LiteShell 设置查看并更新"));
+                            ctx_.eventBus->Publish(toast);
+                        }
+                    }
+                });
+            });
+
+            update_service_->CleanupStaleUpdatesAsync();
+            update_service_->ScheduleAutoCheck(20000, [this, alive]() {
+                if (!alive || !alive->load(std::memory_order_acquire) ||
+                    shutting_down_.load(std::memory_order_acquire)) {
+                    return false;
+                }
+                if (ctx_.configCenter != nullptr) {
+                    return ctx_.configCenter->GetConfig().general.auto_check_updates;
+                }
+                return true;
             });
         }
 
@@ -223,6 +303,9 @@ public:
 
     void Shutdown() noexcept override {
         shutting_down_.store(true, std::memory_order_release);
+        if (alive_token_) {
+            alive_token_->store(false, std::memory_order_release);
+        }
 
         UnbindHardwareAndSystemServices();
 
@@ -240,10 +323,15 @@ public:
         device_recovered_sub_.Reset();
         config_reloaded_sub_.Reset();
 
+        if (update_service_) {
+            update_service_->Shutdown();
+        }
         if (settings_window_) {
+            settings_window_->SetUpdateService(nullptr);
             settings_window_->Shutdown();
             settings_window_.reset();
         }
+        update_service_.reset();
         if (open_with_window_) {
             open_with_window_->Shutdown();
             open_with_window_.reset();
@@ -663,7 +751,7 @@ private:
                 }
             }
             if (ev.mode == FlyoutToggleMode::OpenOnly) {
-                settings_window_->ShowSettings(ev.anchorMonitor, target_tab);
+                settings_window_->ShowSettings(ev.anchorMonitor, target_tab, ev.scrollToBottom);
             } else {
                 settings_window_->ToggleSettings(ev.anchorMonitor, target_tab);
             }
@@ -968,6 +1056,7 @@ private:
 
     ShellHostContext ctx_{};
     std::atomic<bool> shutting_down_{false};
+    std::shared_ptr<std::atomic<bool>> alive_token_{std::make_shared<std::atomic<bool>>(true)};
     bool started_ = false;
 
     uint32_t osd_timeout_ms_ = 1500;
@@ -980,6 +1069,8 @@ private:
     std::unique_ptr<RunDialogWindow> run_dialog_window_;
     std::unique_ptr<OpenWithDialogWindow> open_with_window_;
     std::unique_ptr<SettingsDialogWindow> settings_window_;
+    std::unique_ptr<UpdateService> update_service_;
+    std::string last_notified_update_version_;
 
     EventBus::ScopedSubscription toggle_flyout_sub_;
     EventBus::ScopedSubscription open_with_sub_;

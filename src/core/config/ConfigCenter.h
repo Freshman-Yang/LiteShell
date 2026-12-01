@@ -14,6 +14,8 @@ namespace liteshell::core {
 struct GeneralConfig {
     std::string language{"zh-CN"};  // "zh-CN" | "zh-TW" | "en-US"
     std::string log_level{"info"};  // "debug" | "info" | "warn" | "error"
+    bool auto_check_updates{true};
+    std::string ignored_update_version;
 
     bool operator==(const GeneralConfig&) const noexcept = default;
 };

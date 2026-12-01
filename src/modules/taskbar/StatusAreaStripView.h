@@ -134,6 +134,7 @@ public:
 
     void SetChevronExpanded(bool expanded);
     [[nodiscard]] bool IsChevronExpanded() const noexcept { return chevron_expanded_; }
+    void NotifyFlyoutVisibilityChanged(events::FlyoutKind kind, bool is_visible) noexcept;
     [[nodiscard]] uint64_t GetLastTrayClickTickMs() const noexcept { return last_tray_click_tick_ms_; }
 
     void SetToggleTrayOverflowCallback(ToggleTrayOverflowCallback cb) {
@@ -310,6 +311,8 @@ private:
     std::optional<size_t> pressed_tray_index_;
     PointF press_down_pos_dip_{};
     bool chevron_expanded_ = false;
+    bool quick_settings_open_ = false;
+    bool calendar_open_ = false;
 
     // Pinned tray drag / external pin drop state
     bool is_dragging_pinned_tray_ = false;

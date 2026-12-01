@@ -10,9 +10,8 @@ namespace liteshell::modules {
 
 namespace {
 
-constexpr std::array<BottomBarFocusStop, 3> kOrderedStops = {
+constexpr std::array<BottomBarFocusStop, 2> kOrderedStops = {
     BottomBarFocusStop::UserCard,
-    BottomBarFocusStop::SettingsButton,
     BottomBarFocusStop::PowerButton,
 };
 
@@ -268,37 +267,12 @@ void StartBottomBarView::TriggerQuickFolderButton(BottomBarFocusStop stop) {
     }
 }
 
-void StartBottomBarView::TriggerSettingsButton() {
-    if (on_dismiss_start_menu_) {
-        on_dismiss_start_menu_();
-    }
-
-    if (on_launch_settings_override_) {
-        on_launch_settings_override_();
-        return;
-    }
-
-    os::LaunchRequest req{};
-    req.target = L"control.exe";
-    req.kind = os::LaunchTargetKind::Win32App;
-    os::ProcessLauncher::LaunchAsync(std::move(req));
-}
-
 RectF StartBottomBarView::GetPowerButtonRectLocal() const noexcept {
     const RectF bounds = GetLocalBounds();
     const float top = (bounds.Height() - kRightIconButtonSizeDip) * 0.5f;
     return RectF::FromXYWH(
         bounds.right - kHorizontalPaddingDip - kRightIconButtonSizeDip,
         top,
-        kRightIconButtonSizeDip,
-        kRightIconButtonSizeDip);
-}
-
-RectF StartBottomBarView::GetSettingsButtonRectLocal() const noexcept {
-    const RectF power_rc = GetPowerButtonRectLocal();
-    return RectF::FromXYWH(
-        power_rc.left - kRightButtonsGapDip - kRightIconButtonSizeDip,
-        power_rc.top,
         kRightIconButtonSizeDip,
         kRightIconButtonSizeDip);
 }
@@ -312,7 +286,7 @@ RectF StartBottomBarView::GetUserCardRectLocal() const noexcept {
     }
     const float card_h = hide_user_avatar_ ? 38.0f : 42.0f;
     const float top = (bounds.Height() - card_h) * 0.5f;
-    const float max_right = GetSettingsButtonRectLocal().left - 12.0f;
+    const float max_right = GetPowerButtonRectLocal().left - 12.0f;
     const float avail_w = (std::max)(88.0f, max_right - kHorizontalPaddingDip);
     const float card_w = (std::min)(hide_user_avatar_ ? 192.0f : 216.0f, avail_w);
     return RectF::FromXYWH(kHorizontalPaddingDip, top, card_w, card_h);
@@ -322,8 +296,6 @@ RectF StartBottomBarView::GetStopRectLocal(BottomBarFocusStop stop) const noexce
     switch (stop) {
         case BottomBarFocusStop::UserCard:
             return GetUserCardRectLocal();
-        case BottomBarFocusStop::SettingsButton:
-            return GetSettingsButtonRectLocal();
         case BottomBarFocusStop::PowerButton:
         default:
             return GetPowerButtonRectLocal();
@@ -445,15 +417,12 @@ std::wstring StartBottomBarView::GetTooltipTextAt(PointF local_pos_dip) const {
     if (!stop.has_value()) {
         return {};
     }
-    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
     switch (*stop) {
         case BottomBarFocusStop::UserCard:
             if (hide_user_name_) {
                 return std::wstring(TrZhEn(L"账户", L"Account"));
             }
             return user_profile_.display_name;
-        case BottomBarFocusStop::SettingsButton:
-            return is_en ? L"Control Panel" : ZhUiC(L"控制面板");
         case BottomBarFocusStop::PowerButton:
             return std::wstring(Tr(StringId::StartMenuPower));
     }
@@ -628,11 +597,7 @@ void StartBottomBarView::OnPaint(const PaintContext& ctx) {
         }
     };
 
-    // 2. Bottom-Right Settings & Power Buttons
-    draw_quick_icon_btn(
-        BottomBarFocusStop::SettingsButton,
-        static_cast<wchar_t>(FluentIconGlyph::Settings));
-
+    // 2. Bottom-Right Power Button
     draw_quick_icon_btn(
         BottomBarFocusStop::PowerButton,
         static_cast<wchar_t>(FluentIconGlyph::PowerButton));
@@ -761,9 +726,6 @@ std::optional<BottomBarFocusStop> StartBottomBarView::HitTestStop(PointF local_p
 
 void StartBottomBarView::ActivateStop(BottomBarFocusStop stop) {
     switch (stop) {
-        case BottomBarFocusStop::SettingsButton:
-            TriggerSettingsButton();
-            return;
         case BottomBarFocusStop::UserCard:
         case BottomBarFocusStop::PowerButton:
             if (on_open_menu_) {

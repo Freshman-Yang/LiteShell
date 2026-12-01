@@ -1076,6 +1076,9 @@ TaskbarHoverTooltipTarget AppButtonsStripView::QueryHoverTooltipTargetAt(PointF 
     TaskbarHoverTooltipTarget out{};
     out.monitor = monitor_;
     if (HitTestStartButton(local_pos_dip)) {
+        if (start_menu_visible_) {
+            return {};
+        }
         out.text = std::wstring(Tr(StringId::TaskbarStartTooltip));
         out.anchor_screen_rect = GetStartButtonScreenRect();
         return out;

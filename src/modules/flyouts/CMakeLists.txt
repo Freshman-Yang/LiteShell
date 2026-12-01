@@ -38,6 +38,8 @@ add_library(LiteShell.Module.Flyouts STATIC
     OpenWithDialogWindow.cpp
     SettingsDialogWindow.h
     SettingsDialogWindow.cpp
+    UpdateService.h
+    UpdateService.cpp
 )
 
 target_include_directories(LiteShell.Module.Flyouts
@@ -50,6 +52,9 @@ target_include_directories(LiteShell.Module.Flyouts
 target_link_libraries(LiteShell.Module.Flyouts
     PUBLIC
         LiteShell.ShellView
+    PRIVATE
+        winhttp
+        bcrypt
 )
 
 target_precompile_headers(LiteShell.Module.Flyouts REUSE_FROM LiteShell.OS)

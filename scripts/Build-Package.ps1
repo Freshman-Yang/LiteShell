@@ -41,6 +41,8 @@ param(
     [ValidateSet("Release", "Debug")]
     [string]$Configuration = "Release",
 
+    [string]$Version = "",
+
     [switch]$NoUIAccess
 )
 
@@ -260,6 +262,8 @@ function Invoke-PresetBuild {
         [Parameter(Mandatory = $true)]
         [string]$HostOsArch,
 
+        [string]$Version = "",
+
         [bool]$AllowMissingCrossToolchain = $false
     )
 
@@ -354,7 +358,12 @@ public static class LiteShellBuildCp {
 
         Push-Location -LiteralPath $RepoRoot
         try {
-            & $Toolchain.CMakeExe --preset $presetName "-DLITESHELL_ENABLE_UIACCESS=$uiAccessVal" | Out-Host
+            $cmakeArgs = @(
+                "--preset", $presetName,
+                "-DLITESHELL_ENABLE_UIACCESS=$uiAccessVal",
+                "-DLITESHELL_VERSION=$Version"
+            )
+            & $Toolchain.CMakeExe @cmakeArgs | Out-Host
             if ($LASTEXITCODE -ne 0) {
                 throw "CMake configure failed for preset '$presetName' (exit code $LASTEXITCODE)."
             }
@@ -540,6 +549,7 @@ try {
             -Config $Configuration `
             -UseUIAccess $useUIAccess `
             -HostOsArch $nativeOsArch `
+            -Version $Version `
             -AllowMissingCrossToolchain $allowMissingCross
 
         if ($null -ne $binDir) {

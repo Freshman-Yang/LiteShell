@@ -15,6 +15,7 @@
 #include "core/render/RenderEngine.h"
 #include "core/render/SwapChainSurface.h"
 #include "ui/Widget.h"
+#include "UpdateService.h"
 #include "ui/controls/PopupMenuWindow.h"
 
 namespace liteshell::modules {
@@ -64,7 +65,8 @@ public:
 
     void ShowSettings(
         HMONITOR preferred_monitor = nullptr,
-        std::optional<NavTab> target_tab = std::nullopt);
+        std::optional<NavTab> target_tab = std::nullopt,
+        bool scroll_to_bottom = false);
     void ShowUninstallConfirm(HMONITOR preferred_monitor = nullptr);
     void HideDialog(bool notify_bus = true);
     void ToggleSettings(
@@ -87,6 +89,9 @@ public:
         visibility_changed_cb_ = std::move(callback);
     }
 
+    void SetUpdateService(UpdateService* update_service) noexcept;
+    void OnUpdateStateChanged(const UpdateSnapshot& snapshot);
+
 protected:
     std::optional<LRESULT> HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) override;
     void OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) override;
@@ -101,6 +106,7 @@ private:
         UninstallConfirm,
         RestoreDefaultsConfirm,
         ResolutionRevertConfirm,
+        UpdateDeployConfirm,
         ColorPicker,
     };
 
@@ -135,7 +141,8 @@ private:
     bool OpenInternal(
         DialogMode mode,
         HMONITOR preferred_monitor,
-        std::optional<NavTab> target_tab = std::nullopt);
+        std::optional<NavTab> target_tab = std::nullopt,
+        bool scroll_to_bottom = false);
     bool EnsureWindowAndSurface(const RectI& initial_bounds_px, uint32_t initial_dpi);
     void ReleaseIdleWindowAndWidgets() noexcept;
     void ScheduleIdleTeardown() noexcept;
@@ -175,6 +182,7 @@ private:
     void ExecuteConfirmedRestoreDefaults();
     void RequestHostRestart();
     void ExecuteConfirmedUninstall();
+    void ExecuteConfirmedUpdateDeploy();
     void ShowToastWarning(std::wstring message);
     void ShowToastInfo(std::wstring message);
 
@@ -225,6 +233,8 @@ private:
 
     std::shared_ptr<SettingsRootWidget> root_widget_;
     VisibilityChangedCallback visibility_changed_cb_;
+    UpdateService* update_service_ = nullptr;
+    UpdateSnapshot update_snapshot_{};
 };
 
 } // namespace liteshell::modules

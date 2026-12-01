@@ -1301,10 +1301,10 @@ void LauncherFlyoutWindow::ShowContextMenu(int index, POINT ptClient) {
     const auto alive_weak = std::weak_ptr<AliveToken>(m_aliveToken);
 
     std::vector<ui::PopupMenuItem> items;
-    auto addItem = [&](UINT cmdId, wchar_t glyph, const wchar_t* label) {
+    auto addItem = [&](UINT cmdId, core::FluentIconGlyph glyph, const wchar_t* label) {
         ui::PopupMenuItem item{};
         item.label = label;
-        item.icon = static_cast<core::FluentIconGlyph>(glyph);
+        item.icon = glyph;
         item.on_invoke = [this, alive_weak, index, cmdId]() {
             if (auto tok = alive_weak.lock(); tok && tok->alive.load(std::memory_order_acquire)) {
                 ExecuteContextMenuCommand(index, cmdId);
@@ -1324,11 +1324,11 @@ void LauncherFlyoutWindow::ShowContextMenu(int index, POINT ptClient) {
             isFolderTarget = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
         }
         if (!isFolderTarget) {
-            addItem(IDM_RUN_AS_ADMIN, static_cast<wchar_t>(0xE7EF), MenuRunAsAdminText());
+            addItem(IDM_RUN_AS_ADMIN, core::FluentIconGlyph::ShieldAdmin, MenuRunAsAdminText());
         }
-        addItem(IDM_OPEN_LOCATION, static_cast<wchar_t>(0xE8DA), MenuOpenLocationText());
+        addItem(IDM_OPEN_LOCATION, core::FluentIconGlyph::Folder, MenuOpenLocationText());
     } else if (itemType == AppItemType::UWP) {
-        addItem(IDM_UNINSTALL_UWP, static_cast<wchar_t>(0xE74D), MenuUninstallUwpText());
+        addItem(IDM_UNINSTALL_UWP, core::FluentIconGlyph::Delete, MenuUninstallUwpText());
     } else {
         CloseContextMenu();
         return;
@@ -1352,6 +1352,7 @@ void LauncherFlyoutWindow::ShowContextMenu(int index, POINT ptClient) {
     placement.monitor = ::MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
     placement.h_align = ui::PopupMenuAlignHorizontal::LeftAlign;
     placement.v_align = ui::PopupMenuAlignVertical::TopAlign;
+    placement.min_width_dip = 88.0f;
     placement.dismiss_other_flyouts = false;
 
     ::InvalidateRect(m_hwnd, nullptr, FALSE);

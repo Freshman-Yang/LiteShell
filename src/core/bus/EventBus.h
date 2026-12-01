@@ -97,6 +97,7 @@ enum class MiniOsdKind : uint8_t {
 enum class NotificationToastSource : uint8_t {
     WinRtToast = 0,
     TrayBalloon = 1,
+    InternalAction = 2,
 };
 
 enum class TaskbarVisibilityMode : uint8_t {
@@ -185,6 +186,7 @@ struct RequestToggleFlyoutEvent {
     bool fromKeyboard{false};
     QuickSettingsTargetPage quickSettingsPage{QuickSettingsTargetPage::Main};
     SettingsTargetTab settingsTab{SettingsTargetTab::KeepCurrent};
+    bool scrollToBottom{false};
 };
 
 struct FlyoutVisibilityChangedEvent {

@@ -19,7 +19,9 @@ constexpr UINT_PTR kResolutionRevertTimerId = 0x5101;
 constexpr int32_t kResolutionRevertTimeoutSeconds = 15;
 
 constexpr float kHeaderHeightDip = 46.0f;
-constexpr float kSidebarWidthDip = 186.0f;
+constexpr float kDefaultSidebarWidthDip = 186.0f;
+constexpr float kMinSidebarWidthDip = 152.0f;
+constexpr float kMaxSidebarWidthDip = 224.0f;
 constexpr float kCloseBtnWidthDip = 44.0f;
 constexpr float kCloseBtnHeightDip = 32.0f;
 
@@ -567,6 +569,7 @@ public:
         bool enabled = true;
         bool danger = false;
         bool accent = false;
+        bool highlight_border = false;
         bool dropdown_chevron = false;
         bool has_color_preview = false;
         ColorRgba preview_color{};
@@ -610,6 +613,11 @@ public:
 
         // Inline buttons / dropdowns / color pill buttons
         std::vector<InlineActionBtn> buttons;
+
+        // Optional inline progress bar along bottom edge of card (negative = hidden, 0..1 = ratio)
+        float progress_ratio = -1.0f;
+        bool exclude_from_unified_width = false;
+        bool stack_header_buttons = false;
     };
 
     struct HitTarget {
@@ -731,6 +739,10 @@ public:
 
     void ResetScroll() noexcept {
         scroll_y_dip_ = 0.0f;
+    }
+
+    void ScrollToBottom() noexcept {
+        scroll_y_dip_ = GetMaxScrollDip();
     }
 
     void RebuildRows() {
@@ -1324,12 +1336,17 @@ private:
         return z != HitTarget::Zone::None && z != HitTarget::Zone::ModalBackdrop;
     }
 
+    [[nodiscard]] float GetSidebarWidthDip() const noexcept {
+        return sidebar_width_dip_;
+    }
+
     [[nodiscard]] RectF GetContentViewportRect() const noexcept {
         const RectF b = GetLocalBounds();
+        const float sidebar_w = GetSidebarWidthDip();
         return RectF{
-            kSidebarWidthDip,
+            sidebar_w,
             kHeaderHeightDip,
-            (std::max)(kSidebarWidthDip + 1.0f, b.right - 2.0f),
+            (std::max)(sidebar_w + 1.0f, b.right - 2.0f),
             (std::max)(kHeaderHeightDip + 1.0f, b.bottom - 2.0f),
         };
     }
@@ -1370,7 +1387,7 @@ private:
         return RectF::FromXYWH(
             kNavHorzInsetDip,
             y,
-            kSidebarWidthDip - kNavHorzInsetDip * 2.0f,
+            GetSidebarWidthDip() - kNavHorzInsetDip * 2.0f,
             kNavRowHeightDip);
     }
 
@@ -1379,8 +1396,14 @@ private:
             return ComputeColorPickerLayout(local).card_rc;
         }
         const float w = (std::min)(416.0f, local.Width() - 32.0f);
-        const float h =
-            (owner_ && owner_->active_modal_ == OverlayModalKind::UninstallConfirm) ? 196.0f : 168.0f;
+        float h = 168.0f;
+        if (owner_) {
+            if (owner_->active_modal_ == OverlayModalKind::UninstallConfirm) {
+                h = 196.0f;
+            } else if (owner_->active_modal_ == OverlayModalKind::UpdateDeployConfirm) {
+                h = 180.0f;
+            }
+        }
         return RectF::FromXYWH(
             (local.Width() - w) * 0.5f,
             (local.Height() - h) * 0.5f,
@@ -1450,13 +1473,15 @@ private:
     void AddSectionHeader(
         std::wstring title,
         std::vector<InlineActionBtn> header_actions = {},
-        std::wstring subtitle = {}) {
+        std::wstring subtitle = {},
+        bool stack_actions_below = false) {
         SettingRow hdr{};
         hdr.kind = RowKind::SectionHeader;
         hdr.title = std::move(title);
         hdr.subtitle = std::move(subtitle);
         hdr.height_dip = hdr.subtitle.empty() ? kSectionHeaderHeightDip : 54.0f;
         hdr.buttons = std::move(header_actions);
+        hdr.stack_header_buttons = stack_actions_below;
         rows_.push_back(std::move(hdr));
     }
 
@@ -1987,8 +2012,8 @@ private:
                 r.kind = RowKind::Toggle;
                 r.title = std::wstring(TrZhEn(L"启用第三方右键扩展", L"Enable third-party context menu extensions"));
                 r.subtitle = std::wstring(TrZhEn(
-                    L"自动识别静态命令、现代应用与 COM 扩展（仅在 LiteShell 内生效，不修改系统注册表）",
-                    L"Auto-detect static verbs, modern apps & COM handlers (non-destructive, LiteShell only)"));
+                    L"自动识别静态、现代与 COM 扩展（仅在 LiteShell 内生效）",
+                    L"Auto-detect static, modern & COM handlers (LiteShell only)"));
                 r.height_dip = kCardRowTallHeightDip;
                 r.toggle_on = app_cfg.file_manager.enable_third_party_context_menu;
                 r.on_toggle = [this](bool on) {
@@ -2591,7 +2616,7 @@ private:
             }
         }
 
-        // Group 6: Input devices (inline buttons on section header, no shared card box)
+        // Group 6: Input devices (buttons stacked on a new flush-left line below header, no shared card box)
         {
             std::vector<InlineActionBtn> input_hdr_btns;
             {
@@ -2624,7 +2649,9 @@ private:
             }
             AddSectionHeader(
                 std::wstring(TrZhEn(L"输入设备", L"Input devices")),
-                std::move(input_hdr_btns));
+                std::move(input_hdr_btns),
+                {},
+                true);
         }
     }
 
@@ -2919,6 +2946,295 @@ private:
             r.buttons.push_back(std::move(uninst_btn));
             rows_.push_back(std::move(r));
         }
+
+        // 6. Auto-check updates at startup
+        {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"启动时自动检查更新", L"Check for updates at startup"));
+            r.subtitle = std::wstring(TrZhEn(
+                L"开机联网检测新版本并通过通知提醒",
+                L"Silently check GitHub Releases after startup and notify when available"));
+            r.height_dip = kCardRowTallHeightDip;
+            r.toggle_on = app_cfg.general.auto_check_updates;
+            r.on_toggle = [this](bool on) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.general.auto_check_updates = on;
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        // 7. Version & Check for Updates (last item of System tab)
+        {
+            const UpdateSnapshot& upd = owner_->update_snapshot_;
+            const std::string cur_ver_utf8 = !upd.current_version.empty()
+                ? upd.current_version
+                : UpdateService::GetCurrentVersionString();
+            const std::wstring cur_ver_w = os::FileSystemUtils::Utf8ToWide(cur_ver_utf8);
+            const std::wstring latest_ver_w = os::FileSystemUtils::Utf8ToWide(upd.latest_version);
+            const std::wstring ignored_ver_w =
+                os::FileSystemUtils::Utf8ToWide(app_cfg.general.ignored_update_version);
+            const bool is_latest_ignored =
+                !upd.latest_version.empty() &&
+                app_cfg.general.ignored_update_version == upd.latest_version;
+
+            SettingRow r{};
+            r.kind = RowKind::ActionPair;
+            r.title = std::format(L"LiteShell v{}", cur_ver_w);
+            r.height_dip = kCardRowTallHeightDip;
+            r.exclude_from_unified_width = true;
+
+            switch (upd.state) {
+                case UpdateState::Checking: {
+                    r.subtitle = std::wstring(TrZhEn(L"正在检查更新...", L"Checking for updates..."));
+                    InlineActionBtn btn{};
+                    btn.label = std::wstring(TrZhEn(L"检查中...", L"Checking..."));
+                    btn.icon = core::FluentIconGlyph::Refresh;
+                    btn.enabled = false;
+                    r.buttons.push_back(std::move(btn));
+                    break;
+                }
+
+                case UpdateState::UpToDate: {
+                    r.subtitle = std::wstring(TrZhEn(L"当前已是最新版本", L"You're up to date"));
+                    InlineActionBtn btn{};
+                    btn.label = std::wstring(TrZhEn(L"检查更新", L"Check for updates"));
+                    btn.icon = core::FluentIconGlyph::Refresh;
+                    btn.on_click = [this](const RectI&) {
+                        if (owner_ && owner_->update_service_) {
+                            owner_->update_service_->CheckForUpdatesAsync(false);
+                        }
+                    };
+                    r.buttons.push_back(std::move(btn));
+                    break;
+                }
+
+                case UpdateState::Available: {
+                    r.subtitle = is_latest_ignored
+                        ? (I18n::IsEnglish()
+                            ? std::format(L"v{} available (notifications skipped)", latest_ver_w)
+                            : ZhUiStr(std::format(L"发现新版本 v{}（已忽略提醒）", latest_ver_w)))
+                        : (I18n::IsEnglish()
+                            ? std::format(L"New version v{} is available", latest_ver_w)
+                            : ZhUiStr(std::format(L"发现新版本 v{}，点击下载更新", latest_ver_w)));
+
+                    InlineActionBtn filter_btn{};
+                    if (is_latest_ignored) {
+                        filter_btn.label = std::wstring(TrZhEn(L"恢复提醒", L"Unignore"));
+                        filter_btn.on_click = [this](const RectI&) {
+                            if (!owner_ || !owner_->ctx_.configCenter) return;
+                            auto cfg = owner_->ctx_.configCenter->GetConfig();
+                            cfg.general.ignored_update_version.clear();
+                            (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                        };
+                    } else {
+                        filter_btn.label = std::wstring(TrZhEn(L"忽略此版本", L"Skip"));
+                        const std::string ver_to_ignore = upd.latest_version;
+                        filter_btn.on_click = [this, ver_to_ignore](const RectI&) {
+                            if (!owner_ || !owner_->ctx_.configCenter) return;
+                            auto cfg = owner_->ctx_.configCenter->GetConfig();
+                            cfg.general.ignored_update_version = ver_to_ignore;
+                            (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                        };
+                    }
+                    r.buttons.push_back(std::move(filter_btn));
+
+                    InlineActionBtn upd_btn{};
+                    upd_btn.label = I18n::IsEnglish()
+                        ? std::format(L"Update {}", latest_ver_w)
+                        : ZhUiStr(std::format(L"更新 {}", latest_ver_w));
+                    upd_btn.icon = core::FluentIconGlyph::Download;
+                    upd_btn.highlight_border = !is_latest_ignored;
+                    upd_btn.on_click = [this](const RectI&) {
+                        if (owner_ && owner_->update_service_) {
+                            owner_->update_service_->StartDownloadAsync();
+                        }
+                    };
+                    r.buttons.push_back(std::move(upd_btn));
+                    break;
+                }
+
+                case UpdateState::Downloading: {
+                    r.height_dip = kCardRowTallHeightDip + 6.0f;
+                    const double dl_mb = static_cast<double>(upd.downloaded_bytes) / (1024.0 * 1024.0);
+                    if (upd.total_bytes > 0) {
+                        const float ratio = std::clamp(
+                            static_cast<float>(upd.downloaded_bytes) / static_cast<float>(upd.total_bytes),
+                            0.0f,
+                            1.0f);
+                        const int pct = static_cast<int>(std::lround(ratio * 100.0f));
+                        const double tot_mb = static_cast<double>(upd.total_bytes) / (1024.0 * 1024.0);
+                        r.progress_ratio = ratio;
+                        r.subtitle = I18n::IsEnglish()
+                            ? std::format(L"Downloading v{} · {}% ({:.1f} / {:.1f} MB)", latest_ver_w, pct, dl_mb, tot_mb)
+                            : ZhUiStr(std::format(L"正在下载 v{} · {}% ({:.1f} / {:.1f} MB)", latest_ver_w, pct, dl_mb, tot_mb));
+                    } else {
+                        r.progress_ratio = 0.0f;
+                        r.subtitle = I18n::IsEnglish()
+                            ? std::format(L"Downloading v{} · {:.1f} MB", latest_ver_w, dl_mb)
+                            : ZhUiStr(std::format(L"正在下载 v{} · {:.1f} MB", latest_ver_w, dl_mb));
+                    }
+
+                    InlineActionBtn cancel_btn{};
+                    cancel_btn.label = std::wstring(Tr(StringId::RunDialogCancel));
+                    cancel_btn.icon = core::FluentIconGlyph::Cancel;
+                    cancel_btn.on_click = [this](const RectI&) {
+                        if (owner_ && owner_->update_service_) {
+                            owner_->update_service_->CancelDownload();
+                        }
+                    };
+                    r.buttons.push_back(std::move(cancel_btn));
+                    break;
+                }
+
+                case UpdateState::Extracting: {
+                    r.height_dip = kCardRowTallHeightDip + 6.0f;
+                    r.progress_ratio = 1.0f;
+                    r.subtitle = std::wstring(TrZhEn(
+                        L"正在校验并解压更新包...",
+                        L"Verifying and extracting package..."));
+
+                    InlineActionBtn cancel_btn{};
+                    cancel_btn.label = std::wstring(Tr(StringId::RunDialogCancel));
+                    cancel_btn.icon = core::FluentIconGlyph::Cancel;
+                    cancel_btn.on_click = [this](const RectI&) {
+                        if (owner_ && owner_->update_service_) {
+                            owner_->update_service_->CancelDownload();
+                        }
+                    };
+                    r.buttons.push_back(std::move(cancel_btn));
+                    break;
+                }
+
+                case UpdateState::ReadyToDeploy: {
+                    r.subtitle = I18n::IsEnglish()
+                        ? std::format(L"v{} downloaded and verified, ready to deploy", latest_ver_w)
+                        : ZhUiStr(std::format(L"v{} 已下载并校验完成，点击立即部署", latest_ver_w));
+
+                    InlineActionBtn deploy_btn{};
+                    deploy_btn.label = std::wstring(TrZhEn(L"立即部署", L"Deploy now"));
+                    deploy_btn.icon = core::FluentIconGlyph::CheckMark;
+                    deploy_btn.accent = true;
+                    deploy_btn.highlight_border = true;
+                    deploy_btn.on_click = [this](const RectI&) {
+                        if (owner_) {
+                            SetColorPickerInputsVisible(false);
+                            owner_->active_modal_ = OverlayModalKind::UpdateDeployConfirm;
+                            Invalidate();
+                        }
+                    };
+                    r.buttons.push_back(std::move(deploy_btn));
+                    break;
+                }
+
+                case UpdateState::Error: {
+                    switch (upd.error) {
+                        case UpdateErrorKind::RateLimited:
+                            r.subtitle = std::wstring(TrZhEn(
+                                L"请求过于频繁，请稍后重试",
+                                L"GitHub API rate limit reached, try again later"));
+                            break;
+                        case UpdateErrorKind::NoMatchingAsset:
+                            r.subtitle = std::wstring(TrZhEn(
+                                L"发布页未找到当前架构的更新包",
+                                L"No matching package for this architecture"));
+                            break;
+                        case UpdateErrorKind::DownloadFailed:
+                            r.subtitle = std::wstring(TrZhEn(
+                                L"更新包下载失败，请重试",
+                                L"Failed to download update package"));
+                            break;
+                        case UpdateErrorKind::ChecksumMismatch:
+                            r.subtitle = std::wstring(TrZhEn(
+                                L"更新包 SHA-256 校验失败，请重新下载",
+                                L"Package SHA-256 verification failed"));
+                            break;
+                        case UpdateErrorKind::ExtractFailed:
+                            r.subtitle = std::wstring(TrZhEn(
+                                L"更新包解压失败，请重试",
+                                L"Failed to extract update archive"));
+                            break;
+                        case UpdateErrorKind::DeployScriptMissing:
+                            r.subtitle = std::wstring(TrZhEn(
+                                L"更新包缺少 Deploy.ps1 部署脚本",
+                                L"Deploy.ps1 was not found in the update package"));
+                            break;
+                        case UpdateErrorKind::DeployLaunchFailed:
+                            r.subtitle = std::wstring(TrZhEn(
+                                L"启动更新部署失败，请重试",
+                                L"Failed to launch update deployment"));
+                            break;
+                        case UpdateErrorKind::NetworkFailed:
+                        default:
+                            r.subtitle = std::wstring(TrZhEn(
+                                L"检查更新失败，请检查网络连接",
+                                L"Failed to check for updates"));
+                            break;
+                    }
+
+                    if (!upd.download_url.empty()) {
+                        InlineActionBtn retry_dl_btn{};
+                        retry_dl_btn.label = std::wstring(TrZhEn(L"重试下载", L"Retry download"));
+                        retry_dl_btn.icon = core::FluentIconGlyph::Download;
+                        retry_dl_btn.on_click = [this](const RectI&) {
+                            if (owner_ && owner_->update_service_) {
+                                owner_->update_service_->StartDownloadAsync();
+                            }
+                        };
+                        r.buttons.push_back(std::move(retry_dl_btn));
+                    } else {
+                        InlineActionBtn retry_btn{};
+                        retry_btn.label = std::wstring(TrZhEn(L"检查更新", L"Check for updates"));
+                        retry_btn.icon = core::FluentIconGlyph::Refresh;
+                        retry_btn.on_click = [this](const RectI&) {
+                            if (owner_ && owner_->update_service_) {
+                                owner_->update_service_->CheckForUpdatesAsync(false);
+                            }
+                        };
+                        r.buttons.push_back(std::move(retry_btn));
+                    }
+                    break;
+                }
+
+                case UpdateState::Idle:
+                default: {
+                    r.subtitle = !ignored_ver_w.empty()
+                        ? (I18n::IsEnglish()
+                            ? std::format(L"Skipped notifications for v{}", ignored_ver_w)
+                            : ZhUiStr(std::format(L"已忽略版本 v{} 的更新提醒", ignored_ver_w)))
+                        : std::wstring(TrZhEn(
+                            L"从 GitHub Releases 检查并热部署新版本",
+                            L"Check GitHub Releases for new versions"));
+
+                    if (!ignored_ver_w.empty()) {
+                        InlineActionBtn unignore_btn{};
+                        unignore_btn.label = std::wstring(TrZhEn(L"恢复提醒", L"Unignore"));
+                        unignore_btn.on_click = [this](const RectI&) {
+                            if (!owner_ || !owner_->ctx_.configCenter) return;
+                            auto cfg = owner_->ctx_.configCenter->GetConfig();
+                            cfg.general.ignored_update_version.clear();
+                            (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                        };
+                        r.buttons.push_back(std::move(unignore_btn));
+                    }
+
+                    InlineActionBtn btn{};
+                    btn.label = std::wstring(TrZhEn(L"检查更新", L"Check for updates"));
+                    btn.icon = core::FluentIconGlyph::Refresh;
+                    btn.on_click = [this](const RectI&) {
+                        if (owner_ && owner_->update_service_) {
+                            owner_->update_service_->CheckForUpdatesAsync(false);
+                        }
+                    };
+                    r.buttons.push_back(std::move(btn));
+                    break;
+                }
+            }
+
+            rows_.push_back(std::move(r));
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -2934,6 +3250,13 @@ private:
             owner_->ctx_.themeManager,
             owner_->ctx_.eventBus,
         });
+    }
+
+    [[nodiscard]] float ComputeDropdownMenuMinWidthDip(const RectI& anchor_px) const noexcept {
+        const uint32_t dpi =
+            (owner_ != nullptr && owner_->GetDpi() > 0) ? owner_->GetDpi() : kDefaultSystemDpi;
+        const float anchor_w_dip = PhysicalToDip(anchor_px.Width(), dpi);
+        return std::clamp(anchor_w_dip, 72.0f, 320.0f);
     }
 
     void ShowDepthDropdownMenu(size_t root_idx, int32_t current_depth, const RectI& anchor_px) {
@@ -2974,7 +3297,7 @@ private:
         placement.anchor_pt = PointI{anchor_px.left, anchor_px.bottom + 2};
         placement.exclude_rect = anchor_px;
         placement.monitor = owner_->active_monitor_;
-        placement.min_width_dip = 160.0f;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
         placement.dismiss_other_flyouts = false;
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             owner_->GetHwnd(), placement, std::move(items));
@@ -3004,7 +3327,7 @@ private:
         placement.exclude_rect = anchor_px;
         placement.monitor = owner_->active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
-        placement.min_width_dip = 190.0f;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
         placement.dismiss_other_flyouts = false;
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             owner_->GetHwnd(), placement, std::move(items));
@@ -3035,7 +3358,7 @@ private:
         placement.exclude_rect = anchor_px;
         placement.monitor = owner_->active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
-        placement.min_width_dip = 136.0f;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
         placement.dismiss_other_flyouts = false;
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             owner_->GetHwnd(), placement, std::move(items));
@@ -3083,7 +3406,7 @@ private:
         placement.exclude_rect = anchor_px;
         placement.monitor = owner_->active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
-        placement.min_width_dip = 148.0f;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
         placement.dismiss_other_flyouts = false;
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             owner_->GetHwnd(), placement, std::move(items));
@@ -3125,7 +3448,7 @@ private:
         placement.exclude_rect = anchor_px;
         placement.monitor = owner_->active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
-        placement.min_width_dip = 168.0f;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
         placement.dismiss_other_flyouts = false;
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             owner_->GetHwnd(), placement, std::move(items));
@@ -3164,7 +3487,7 @@ private:
         placement.exclude_rect = anchor_px;
         placement.monitor = owner_->active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
-        placement.min_width_dip = 176.0f;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
         placement.dismiss_other_flyouts = false;
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             owner_->GetHwnd(), placement, std::move(items));
@@ -3205,7 +3528,7 @@ private:
         placement.exclude_rect = anchor_px;
         placement.monitor = owner_->active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
-        placement.min_width_dip = 148.0f;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
         placement.dismiss_other_flyouts = false;
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             owner_->GetHwnd(), placement, std::move(items));
@@ -3244,7 +3567,7 @@ private:
         placement.exclude_rect = anchor_px;
         placement.monitor = owner_->active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
-        placement.min_width_dip = 148.0f;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
         placement.dismiss_other_flyouts = false;
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             owner_->GetHwnd(), placement, std::move(items));
@@ -3276,7 +3599,7 @@ private:
         placement.exclude_rect = anchor_px;
         placement.monitor = owner_->active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
-        placement.min_width_dip = 168.0f;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
         placement.dismiss_other_flyouts = false;
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             owner_->GetHwnd(), placement, std::move(items));
@@ -3324,7 +3647,7 @@ private:
         placement.exclude_rect = anchor_px;
         placement.monitor = owner_->active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
-        placement.min_width_dip = 176.0f;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
         placement.dismiss_other_flyouts = false;
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             owner_->GetHwnd(), placement, std::move(items));
@@ -3365,7 +3688,7 @@ private:
         placement.exclude_rect = anchor_px;
         placement.monitor = owner_->active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
-        placement.min_width_dip = 160.0f;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
         placement.dismiss_other_flyouts = false;
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             owner_->GetHwnd(), placement, std::move(items));
@@ -3399,7 +3722,7 @@ private:
         placement.exclude_rect = anchor_px;
         placement.monitor = owner_->active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
-        placement.min_width_dip = 216.0f;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
         placement.dismiss_other_flyouts = false;
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             owner_->GetHwnd(), placement, std::move(items));
@@ -3491,7 +3814,7 @@ private:
         placement.exclude_rect = anchor_px;
         placement.monitor = owner_->active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
-        placement.min_width_dip = 188.0f;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
         placement.dismiss_other_flyouts = false;
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             owner_->GetHwnd(), placement, std::move(items));
@@ -3501,10 +3824,27 @@ private:
     // Row Coordinate Calculation & Hit Testing
     // ------------------------------------------------------------------------
 
-    [[nodiscard]] float EstimateTextWidthDip(std::wstring_view text, float per_ascii_dip = 7.2f) const noexcept {
+    struct NavMeta {
+        core::FluentIconGlyph icon;
+        std::wstring_view zh;
+        std::wstring_view en;
+    };
+
+    static constexpr std::array<NavMeta, static_cast<size_t>(NavTab::Count)> kNavTabs = {{
+        {core::FluentIconGlyph::Personalize, L"个性化", L"Personalization"},
+        {core::FluentIconGlyph::WindowsLogo, L"任务栏与面板", L"Taskbar & panels"},
+        {core::FluentIconGlyph::Search, L"启动器", L"Launcher"},
+        {core::FluentIconGlyph::Devices, L"硬件与设备", L"Hardware & devices"},
+        {core::FluentIconGlyph::Settings, L"系统", L"System"},
+    }};
+
+    [[nodiscard]] float EstimateTextWidthDip(
+        std::wstring_view text,
+        float per_ascii_dip = 7.2f,
+        core::TextFormatRole role = core::TextFormatRole::Caption) const noexcept {
         if (owner_ && owner_->ctx_.brushFontCache) {
             if (auto layout = owner_->ctx_.brushFontCache->CreateTextLayout(
-                    text, core::TextFormatRole::Caption, 600.0f, 32.0f, false)) {
+                    text, role, 600.0f, 32.0f, false)) {
                 DWRITE_TEXT_METRICS tm{};
                 if (SUCCEEDED(layout->GetMetrics(&tm))) {
                     return std::ceil(tm.widthIncludingTrailingWhitespace);
@@ -3516,6 +3856,18 @@ private:
             w += (ch >= 0x80) ? (per_ascii_dip * 1.85f) : per_ascii_dip;
         }
         return w;
+    }
+
+    [[nodiscard]] float ComputeSidebarWidthDip() const noexcept {
+        float max_label_w = 0.0f;
+        for (const auto& tab : kNavTabs) {
+            const std::wstring_view label = TrZhEn(tab.zh, tab.en);
+            max_label_w = (std::max)(
+                max_label_w,
+                EstimateTextWidthDip(label, 8.0f, core::TextFormatRole::BodyStrong));
+        }
+        const float computed = kNavHorzInsetDip * 2.0f + 38.0f + max_label_w + 14.0f;
+        return std::clamp(computed, kMinSidebarWidthDip, kMaxSidebarWidthDip);
     }
 
     struct PowerGridMetrics {
@@ -3550,13 +3902,15 @@ private:
     }
 
     void LayoutRowCoordinates() {
+        sidebar_width_dip_ = ComputeSidebarWidthDip();
         const RectF vp = GetContentViewportRect();
         const float card_left = kContentPadHorzDip;
         const float card_right = (std::max)(card_left + 120.0f, vp.Width() - kContentPadHorzDip);
         const float max_action_pair_btn_w = (std::max)(66.0f, (card_right - card_left) - 140.0f);
         float unified_action_pair_btn_w = 0.0f;
         for (const auto& row : rows_) {
-            if (row.kind == RowKind::ActionPair && row.buttons.size() == 1 && !row.buttons[0].label.empty()) {
+            if (row.kind == RowKind::ActionPair && !row.exclude_from_unified_width &&
+                row.buttons.size() == 1 && !row.buttons[0].label.empty()) {
                 unified_action_pair_btn_w =
                     (std::max)(unified_action_pair_btn_w, ComputeInlineButtonWidthDip(row.buttons[0]));
             }
@@ -3677,6 +4031,24 @@ private:
                 } else {
                     row.height_dip = kCardRowHeightDip;
                 }
+            } else if (row.kind == RowKind::SectionHeader && row.stack_header_buttons && !row.buttons.empty()) {
+                const float header_h = row.subtitle.empty() ? kSectionHeaderHeightDip : 54.0f;
+                const float btn_h = 28.0f;
+                const float gap_x = 8.0f;
+                const float gap_y = 6.0f;
+                const float max_btn_w = (std::max)(80.0f, card_right - card_left);
+                float bx = card_left;
+                float by = row.top_dip + header_h + 2.0f;
+                for (auto& btn : row.buttons) {
+                    const float bw = (std::min)(ComputeInlineButtonWidthDip(btn), max_btn_w);
+                    if (bx > card_left && bx + bw > card_right) {
+                        bx = card_left;
+                        by += btn_h + gap_y;
+                    }
+                    btn.hit_rect_dip = RectF::FromXYWH(bx, by, bw, btn_h);
+                    bx += bw + gap_x;
+                }
+                row.height_dip = (by + btn_h + 2.0f) - row.top_dip;
             } else if (!row.buttons.empty()) {
                 const float btn_h = (row.kind == RowKind::SectionHeader) ? 26.0f : 30.0f;
                 const float btn_y = (row.kind == RowKind::SectionHeader && !row.subtitle.empty())
@@ -3687,7 +4059,8 @@ private:
                 for (size_t b = row.buttons.size(); b > 0; --b) {
                     auto& btn = row.buttons[b - 1];
                     float bw = ComputeInlineButtonWidthDip(btn);
-                    if (row.kind == RowKind::ActionPair && row.buttons.size() == 1 && !btn.label.empty()) {
+                    if (row.kind == RowKind::ActionPair && !row.exclude_from_unified_width &&
+                        row.buttons.size() == 1 && !btn.label.empty()) {
                         bw = std::clamp(bw, unified_action_pair_btn_w, max_action_pair_btn_w);
                     }
                     btn.hit_rect_dip = RectF::FromXYWH(right_cursor - bw, btn_y, bw, btn_h);
@@ -3793,7 +4166,7 @@ private:
         }
 
         // Left navigation rail
-        if (pt.x < kSidebarWidthDip && pt.y >= kHeaderHeightDip) {
+        if (pt.x < GetSidebarWidthDip() && pt.y >= kHeaderHeightDip) {
             for (size_t i = 0; i < static_cast<size_t>(NavTab::Count); ++i) {
                 if (GetNavItemRect(i).Contains(pt)) {
                     return {HitTarget::Zone::NavItem, i, 0};
@@ -3873,6 +4246,9 @@ private:
                         owner_->RefreshHardwareSnapshots();
                     } else if (next_tab == NavTab::System) {
                         owner_->RefreshSystemAndPowerSnapshots();
+                        if (owner_->update_service_ != nullptr) {
+                            owner_->update_snapshot_ = owner_->update_service_->GetSnapshot();
+                        }
                     }
                     RebuildRows();
                 }
@@ -3970,6 +4346,8 @@ private:
                     owner_->ConfirmPendingResolutionChange();
                 } else if (owner_->active_modal_ == OverlayModalKind::RestoreDefaultsConfirm) {
                     owner_->ExecuteConfirmedRestoreDefaults();
+                } else if (owner_->active_modal_ == OverlayModalKind::UpdateDeployConfirm) {
+                    owner_->ExecuteConfirmedUpdateDeploy();
                 } else if (owner_->active_modal_ == OverlayModalKind::ColorPicker) {
                     CommitColorPickerModal();
                 }
@@ -4034,20 +4412,7 @@ private:
         const ui::PaintContext& ctx,
         const RectF& local,
         bool is_dark) const {
-        struct NavMeta {
-            core::FluentIconGlyph icon;
-            std::wstring_view zh;
-            std::wstring_view en;
-        };
-        static constexpr std::array<NavMeta, static_cast<size_t>(NavTab::Count)> kTabs = {{
-            {core::FluentIconGlyph::Personalize, L"个性化", L"Personalization"},
-            {core::FluentIconGlyph::WindowsLogo, L"任务栏与面板", L"Taskbar & panels"},
-            {core::FluentIconGlyph::Search, L"启动器", L"Launcher"},
-            {core::FluentIconGlyph::Devices, L"硬件与设备", L"Hardware & devices"},
-            {core::FluentIconGlyph::Settings, L"系统", L"System"},
-        }};
-
-        for (size_t i = 0; i < kTabs.size(); ++i) {
+        for (size_t i = 0; i < kNavTabs.size(); ++i) {
             const RectF rc = GetNavItemRect(i);
             const bool selected = (static_cast<size_t>(owner_->active_tab_) == i);
             const bool hovered =
@@ -4080,12 +4445,12 @@ private:
             const RectF ic_rc{rc.left + 10.0f, rc.top, rc.left + 34.0f, rc.bottom};
             ctx.brushes->DrawIconGlyph(
                 ctx.dc,
-                kTabs[i].icon,
+                kNavTabs[i].icon,
                 ic_rc,
                 selected ? core::ThemeBrushRole::Accent : core::ThemeBrushRole::TextPrimary,
                 15.0f);
 
-            const std::wstring_view label = TrZhEn(kTabs[i].zh, kTabs[i].en);
+            const std::wstring_view label = TrZhEn(kNavTabs[i].zh, kNavTabs[i].en);
             if (auto layout = ctx.brushes->CreateTextLayout(
                     label,
                     selected ? core::TextFormatRole::BodyStrong : core::TextFormatRole::Body,
@@ -4101,8 +4466,9 @@ private:
 
         // Subtle vertical divider between sidebar and right sheet
         if (auto* sep_br = ctx.brushes->GetBrush(core::ThemeBrushRole::BorderSubtle)) {
+            const float sidebar_w = GetSidebarWidthDip();
             ctx.dc->FillRectangle(
-                D2D1::RectF(kSidebarWidthDip - 1.0f, kHeaderHeightDip + 4.0f, kSidebarWidthDip, local.Height() - 8.0f),
+                D2D1::RectF(sidebar_w - 1.0f, kHeaderHeightDip + 4.0f, sidebar_w, local.Height() - 8.0f),
                 sep_br);
         }
     }
@@ -4222,6 +4588,25 @@ private:
                     ctx.dc->FillRectangle(D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom), br);
                 } else {
                     ctx.dc->FillRoundedRectangle(rr, br);
+                }
+            }
+        }
+
+        if (btn.highlight_border && btn.enabled) {
+            ColorRgba border_col = ctx.brushes->GetBrushColor(
+                hovered ? core::ThemeBrushRole::AccentLight : core::ThemeBrushRole::Accent);
+            if (btn.accent) {
+                border_col = is_dark
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, 0.55f}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, 0.28f};
+            }
+            if (auto* bbr = ctx.brushes->GetOrCreateSolidBrush(border_col)) {
+                const D2D1_RECT_F brc = D2D1::RectF(
+                    rc.left + 0.75f, rc.top + 0.75f, rc.right - 0.75f, rc.bottom - 0.75f);
+                if (flat_rect) {
+                    ctx.dc->DrawRectangle(brc, bbr, 1.5f);
+                } else {
+                    ctx.dc->DrawRoundedRectangle(D2D1::RoundedRect(brc, 4.5f, 4.5f), bbr, 1.5f);
                 }
             }
         }
@@ -4422,7 +4807,9 @@ private:
                 float right_limit = card_right;
                 for (size_t b = 0; b < row.buttons.size(); ++b) {
                     const RectF brc = row.buttons[b].hit_rect_dip.Offset(ox, oy);
-                    right_limit = (std::min)(right_limit, brc.left - 8.0f);
+                    if (!row.stack_header_buttons) {
+                        right_limit = (std::min)(right_limit, brc.left - 8.0f);
+                    }
                     const bool hov = (hovered_.zone == HitTarget::Zone::RowButton &&
                                       hovered_.primary_index == i && hovered_.secondary_index == b);
                     const bool prs = (pressed_.zone == HitTarget::Zone::RowButton &&
@@ -4431,12 +4818,13 @@ private:
                 }
 
                 if (row.subtitle.empty()) {
+                    const float title_h = row.stack_header_buttons ? kSectionHeaderHeightDip : row.height_dip;
                     if (text_pri) {
                         if (auto layout = ctx.brushes->CreateTextLayout(
                                 row.title,
                                 core::TextFormatRole::BodyStrong,
                                 (std::max)(40.0f, right_limit - card_left),
-                                row.height_dip,
+                                title_h,
                                 true)) {
                             layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                             ctx.dc->DrawTextLayout(D2D1::Point2F(card_left + 2.0f, row_top), layout.Get(), text_pri);
@@ -4869,6 +5257,30 @@ private:
                     }
                 }
             }
+
+            if (row.progress_ratio >= 0.0f) {
+                const float bar_left = card_left + 14.0f;
+                const float bar_right = card_right - 14.0f;
+                const float bar_w = (std::max)(0.0f, bar_right - bar_left);
+                const float bar_top = row_bot - 7.0f;
+                const float bar_bot = row_bot - 4.0f;
+                const ColorRgba track_col = is_dark
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, 0.12f}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, 0.09f};
+                if (auto* tbr = ctx.brushes->GetOrCreateSolidBrush(track_col)) {
+                    ctx.dc->FillRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(bar_left, bar_top, bar_right, bar_bot), 1.5f, 1.5f),
+                        tbr);
+                }
+                const float fill_w = bar_w * std::clamp(row.progress_ratio, 0.0f, 1.0f);
+                if (fill_w > 1.0f) {
+                    if (auto* abr = ctx.brushes->GetBrush(core::ThemeBrushRole::Accent)) {
+                        ctx.dc->FillRoundedRectangle(
+                            D2D1::RoundedRect(D2D1::RectF(bar_left, bar_top, bar_left + fill_w, bar_bot), 1.5f, 1.5f),
+                            abr);
+                    }
+                }
+            }
         }
 
         // Right scrollbar thumb
@@ -5293,6 +5705,8 @@ private:
             hdr_text = TrZhEn(L"保留这些显示设置吗？", L"Keep these display settings?");
         } else if (owner_->active_modal_ == OverlayModalKind::RestoreDefaultsConfirm) {
             hdr_text = TrZhEn(L"确认恢复默认配置？", L"Restore default settings?");
+        } else if (owner_->active_modal_ == OverlayModalKind::UpdateDeployConfirm) {
+            hdr_text = TrZhEn(L"确认部署 LiteShell 更新？", L"Deploy LiteShell update?");
         } else {
             hdr_text = TrZhEn(L"确认卸载 LiteShell？", L"Uninstall LiteShell?");
         }
@@ -5340,11 +5754,38 @@ private:
                 true,
                 false,
                 is_dark);
+        } else if (owner_->active_modal_ == OverlayModalKind::UpdateDeployConfirm) {
+            const std::wstring cur_w = os::FileSystemUtils::Utf8ToWide(
+                !owner_->update_snapshot_.current_version.empty()
+                    ? owner_->update_snapshot_.current_version
+                    : UpdateService::GetCurrentVersionString());
+            const std::wstring tgt_w = os::FileSystemUtils::Utf8ToWide(
+                owner_->update_snapshot_.latest_version);
+            const std::wstring desc = I18n::IsEnglish()
+                ? std::format(
+                      L"Upgrade LiteShell from v{} to v{}. Deployment will request UAC elevation and briefly restart the shell. Continue?",
+                      cur_w,
+                      tgt_w)
+                : ZhUiStr(std::format(
+                      L"将从 v{} 升级到 v{}。部署过程将弹出 UAC 提权确认，并短暂重启桌面外壳，是否继续？",
+                      cur_w,
+                      tgt_w));
+            PaintSimpleConfirmBody(
+                ctx,
+                inner,
+                desc,
+                Tr(StringId::RunDialogCancel),
+                TrZhEn(L"立即部署", L"Deploy now"),
+                core::FluentIconGlyph::CheckMark,
+                false,
+                true,
+                is_dark);
         }
     }
 
     SettingsDialogWindow* owner_ = nullptr;
     std::vector<SettingRow> rows_;
+    float sidebar_width_dip_ = kDefaultSidebarWidthDip;
     float content_height_dip_ = 0.0f;
     float scroll_y_dip_ = 0.0f;
     bool touchpad_gestures_expanded_ = false;
@@ -5416,8 +5857,9 @@ void SettingsDialogWindow::Shutdown() noexcept {
 
 void SettingsDialogWindow::ShowSettings(
     HMONITOR preferred_monitor,
-    std::optional<NavTab> target_tab) {
-    (void)OpenInternal(DialogMode::FullSettings, preferred_monitor, target_tab);
+    std::optional<NavTab> target_tab,
+    bool scroll_to_bottom) {
+    (void)OpenInternal(DialogMode::FullSettings, preferred_monitor, target_tab, scroll_to_bottom);
 }
 
 void SettingsDialogWindow::ShowUninstallConfirm(HMONITOR preferred_monitor) {
@@ -5455,7 +5897,8 @@ void SettingsDialogWindow::ToggleSettings(
 bool SettingsDialogWindow::OpenInternal(
     DialogMode desired_mode,
     HMONITOR preferred_monitor,
-    std::optional<NavTab> target_tab) {
+    std::optional<NavTab> target_tab,
+    bool scroll_to_bottom) {
     if (browse_modal_open_) {
         if (IsValid()) {
             (void)ForceActivateWindow(GetHwnd());
@@ -5513,6 +5956,9 @@ bool SettingsDialogWindow::OpenInternal(
             RefreshHardwareSnapshots();
         } else if (active_tab_ == NavTab::System) {
             RefreshSystemAndPowerSnapshots();
+            if (update_service_ != nullptr) {
+                update_snapshot_ = update_service_->GetSnapshot();
+            }
         }
     }
 
@@ -5525,6 +5971,9 @@ bool SettingsDialogWindow::OpenInternal(
             root_widget_->ResetScroll();
         }
         root_widget_->RebuildRows();
+        if (scroll_to_bottom) {
+            root_widget_->ScrollToBottom();
+        }
     }
 
     const wchar_t* win_title = (mode_ == DialogMode::StandaloneUninstall)
@@ -5533,7 +5982,7 @@ bool SettingsDialogWindow::OpenInternal(
     ::SetWindowTextW(GetHwnd(), win_title);
 
     is_visible_ = true;
-    Show(SW_SHOW);
+    Show(::IsIconic(GetHwnd()) ? SW_RESTORE : SW_SHOW);
     SetZOrder(HWND_TOPMOST);
     (void)ForceActivateWindow(GetHwnd());
     ::SetFocus(GetHwnd());
@@ -6741,6 +7190,51 @@ void SettingsDialogWindow::ExecuteConfirmedUninstall() {
     req.kind = os::LaunchTargetKind::Win32App;
     req.show_cmd = SW_SHOWNORMAL;
     os::ProcessLauncher::LaunchAsync(std::move(req));
+}
+
+void SettingsDialogWindow::SetUpdateService(UpdateService* update_service) noexcept {
+    update_service_ = update_service;
+    if (update_service_ != nullptr) {
+        update_snapshot_ = update_service_->GetSnapshot();
+    }
+}
+
+void SettingsDialogWindow::OnUpdateStateChanged(const UpdateSnapshot& snapshot) {
+    update_snapshot_ = snapshot;
+    if (active_modal_ == OverlayModalKind::UpdateDeployConfirm &&
+        snapshot.state != UpdateState::ReadyToDeploy) {
+        active_modal_ = OverlayModalKind::None;
+    }
+    if (is_visible_ && mode_ == DialogMode::FullSettings && active_tab_ == NavTab::System && root_widget_) {
+        root_widget_->RebuildRows();
+        if (surface_.IsValid() && !in_paint_) {
+            ScopedFlagGuard paint_guard(in_paint_);
+            surface_.Invalidate();
+            widget_host_.RenderToSurface();
+        }
+    }
+}
+
+void SettingsDialogWindow::ExecuteConfirmedUpdateDeploy() {
+    active_modal_ = OverlayModalKind::None;
+    if (update_service_ == nullptr) {
+        if (root_widget_) {
+            root_widget_->Invalidate();
+        }
+        return;
+    }
+
+    if (update_service_->LaunchHotDeploy()) {
+        HideDialog(true);
+    } else {
+        update_snapshot_ = update_service_->GetSnapshot();
+        if (root_widget_) {
+            root_widget_->RebuildRows();
+        }
+        ShowToastWarning(std::wstring(TrZhEn(
+            L"启动更新部署失败，请重新下载更新包",
+            L"Failed to launch update deployment, please download again")));
+    }
 }
 
 void SettingsDialogWindow::ShowToastWarning(std::wstring message) {

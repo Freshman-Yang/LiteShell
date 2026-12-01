@@ -1,6 +1,8 @@
 [general]
 language = "zh-CN"                              # 界面语言: "zh-CN" | "zh-TW" | "en-US" (首次部署自动扫描系统语言写入)
 log_level = "info"                              # 日志级别: "debug" | "info" | "warn" | "error"
+auto_check_updates = true                       # 启动时自动联网检查更新
+ignored_update_version = ""                     # 已忽略提醒的版本号 (如 "1.0.1")
 
 [desktop]
 # 注：桌面图标尺寸/排序/对齐等高频交互开关在首次启动时由此处初始化，运行期动态变更独立持久化于 state/desktop_state.toml [view]

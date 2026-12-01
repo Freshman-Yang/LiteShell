@@ -1,7 +1,34 @@
 cmake_minimum_required(VERSION 3.24)
 
+# Resolve project version:
+#   1. Explicit -DLITESHELL_VERSION=X.Y.Z (used by CI on release tags)
+#   2. Exact git tag vX.Y.Z on HEAD (for tagged local builds)
+#   3. Fallback baseline version 1.0.0
+set(LITESHELL_VERSION "" CACHE STRING "Override LiteShell semantic version (X.Y.Z)")
+set(LITESHELL_PROJECT_VERSION "${LITESHELL_VERSION}")
+if(NOT LITESHELL_PROJECT_VERSION)
+    find_package(Git QUIET)
+    if(GIT_FOUND)
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" describe --tags --exact-match --match "v[0-9]*.[0-9]*.[0-9]*"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE LITESHELL_GIT_TAG
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+            RESULT_VARIABLE LITESHELL_GIT_TAG_RC
+        )
+        if(LITESHELL_GIT_TAG_RC EQUAL 0 AND LITESHELL_GIT_TAG MATCHES "^v([0-9]+\\.[0-9]+\\.[0-9]+)$")
+            set(LITESHELL_PROJECT_VERSION "${CMAKE_MATCH_1}")
+        endif()
+    endif()
+endif()
+string(REGEX REPLACE "^[vV]" "" LITESHELL_PROJECT_VERSION "${LITESHELL_PROJECT_VERSION}")
+if(NOT LITESHELL_PROJECT_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    set(LITESHELL_PROJECT_VERSION "1.0.0")
+endif()
+
 project(LiteShell
-    VERSION 1.0.0
+    VERSION ${LITESHELL_PROJECT_VERSION}
     DESCRIPTION "Lightweight Windows 11 Custom Shell"
     LANGUAGES C CXX RC
 )
@@ -40,6 +67,10 @@ add_compile_definitions(
     WIN32_LEAN_AND_MEAN
     _WIN32_WINNT=0x0A00
     WINVER=0x0A00
+    LITESHELL_VERSION_STR="${PROJECT_VERSION}"
+    LITESHELL_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    LITESHELL_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    LITESHELL_VERSION_PATCH=${PROJECT_VERSION_PATCH}
 )
 
 if(MSVC)

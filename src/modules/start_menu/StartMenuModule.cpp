@@ -2171,6 +2171,7 @@ private:
         placement.v_align = ui::PopupMenuAlignVertical::TopAlign;
         placement.dismiss_other_flyouts = false;
 
+        widget_host_.DismissTooltipWithInvalidate();
         ScopedPopupFocusGuard guard(popup_focus_guard_depth_);
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             GetHwnd(),
@@ -2300,6 +2301,7 @@ private:
         placement.v_align = ui::PopupMenuAlignVertical::TopAlign;
         placement.dismiss_other_flyouts = false;
 
+        widget_host_.DismissTooltipWithInvalidate();
         ScopedPopupFocusGuard guard(popup_focus_guard_depth_);
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             GetHwnd(),
@@ -2366,9 +2368,10 @@ private:
         placement.monitor = active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::LeftAlign;
         placement.v_align = ui::PopupMenuAlignVertical::BottomAlign;
-        placement.min_width_dip = 196.0f;
+        placement.min_width_dip = 88.0f;
         placement.dismiss_other_flyouts = false;
 
+        widget_host_.DismissTooltipWithInvalidate();
         ScopedPopupFocusGuard guard(popup_focus_guard_depth_);
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             GetHwnd(),
@@ -2435,9 +2438,10 @@ private:
         placement.monitor = active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::CenterAlign;
         placement.v_align = ui::PopupMenuAlignVertical::BottomAlign;
-        placement.min_width_dip = 160.0f;
+        placement.min_width_dip = 84.0f;
         placement.dismiss_other_flyouts = false;
 
+        widget_host_.DismissTooltipWithInvalidate();
         ScopedPopupFocusGuard guard(popup_focus_guard_depth_);
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             GetHwnd(),

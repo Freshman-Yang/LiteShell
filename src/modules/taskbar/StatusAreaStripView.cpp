@@ -227,7 +227,30 @@ uint32_t StatusAreaStripView::ComputeMsUntilNextMinuteBoundary() noexcept {
 void StatusAreaStripView::SetChevronExpanded(bool expanded) {
     if (chevron_expanded_ != expanded) {
         chevron_expanded_ = expanded;
+        if (expanded && hover_tooltip_cb_) {
+            hover_tooltip_cb_({});
+        }
         Invalidate();
+    }
+}
+
+void StatusAreaStripView::NotifyFlyoutVisibilityChanged(
+    events::FlyoutKind kind,
+    bool is_visible) noexcept {
+    if (kind == events::FlyoutKind::QuickSettings) {
+        if (quick_settings_open_ != is_visible) {
+            quick_settings_open_ = is_visible;
+            if (is_visible && hover_tooltip_cb_) {
+                hover_tooltip_cb_({});
+            }
+        }
+    } else if (kind == events::FlyoutKind::Calendar) {
+        if (calendar_open_ != is_visible) {
+            calendar_open_ = is_visible;
+            if (is_visible && hover_tooltip_cb_) {
+                hover_tooltip_cb_({});
+            }
+        }
     }
 }
 
@@ -1724,8 +1747,10 @@ TaskbarHoverTooltipTarget StatusAreaStripView::QueryHoverTooltipTargetAt(PointF 
 
     switch (zone) {
         case HitZone::Chevron:
-            out.text = std::wstring(Tr(StringId::TaskbarTrayOverflowTooltip));
-            out.anchor_screen_rect = GetChevronScreenRect();
+            if (!chevron_expanded_) {
+                out.text = std::wstring(Tr(StringId::TaskbarTrayOverflowTooltip));
+                out.anchor_screen_rect = GetChevronScreenRect();
+            }
             break;
 
         case HitZone::PinnedTrayIcon:
@@ -1760,6 +1785,9 @@ TaskbarHoverTooltipTarget StatusAreaStripView::QueryHoverTooltipTargetAt(PointF 
             break;
 
         case HitZone::SystemPill:
+            if (quick_settings_open_) {
+                break;
+            }
             if (pill_sub == PillSubZone::Network) {
                 if (ctx_.radioService) {
                     ctx_.radioService->RefreshLightweightIfNeeded();
@@ -1779,8 +1807,10 @@ TaskbarHoverTooltipTarget StatusAreaStripView::QueryHoverTooltipTargetAt(PointF 
             break;
 
         case HitZone::ClockBox:
-            out.text = full_clock_tooltip_;
-            out.anchor_screen_rect = LocalDipToScreenPx(clock_rect_dip_);
+            if (!calendar_open_) {
+                out.text = full_clock_tooltip_;
+                out.anchor_screen_rect = LocalDipToScreenPx(clock_rect_dip_);
+            }
             break;
 
         case HitZone::ShowDesktopSlice:
@@ -2190,7 +2220,7 @@ void StatusAreaStripView::OnMouseWheel(ui::MouseEvent& event) {
     const HitZone zone = HitTestZone(event.local_pos_dip);
     if (zone == HitZone::SystemPill) {
         AdjustVolumeByWheel(event.wheel_delta);
-        if (hover_tooltip_cb_ && !is_half_hidden_mode_) {
+        if (hover_tooltip_cb_ && !is_half_hidden_mode_ && !quick_settings_open_) {
             TaskbarHoverTooltipTarget target{};
             target.monitor = monitor_;
             target.text = FormatVolumeTooltip(audio_snapshot_, I18n::GetLanguage());

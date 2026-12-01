@@ -14,14 +14,12 @@ namespace liteshell::modules {
 // - Left: User Profile Pill Button (circular user avatar / initial badge + display name)
 //         -> User Menu (锁定, 注销, 切换用户, 账户设置 ms-settings:yourinfo)
 // - Bottom-Right:
-//   1. 设置 (Settings -> ms-settings:)
-//   2. 电源/关机 (Power Button -> Power Menu: 睡眠, 休眠, 关机, 重启)
+//   电源/关机 (Power Button -> Power Menu: 睡眠, 休眠, 关机, 重启)
 // ============================================================================
 
 enum class BottomBarFocusStop : uint8_t {
     UserCard = 0,
-    SettingsButton = 1,
-    PowerButton = 2,
+    PowerButton = 1,
 };
 
 enum class AccountMenuAction : uint8_t {
@@ -49,14 +47,11 @@ public:
         std::function<void(BottomBarFocusStop stop, const std::wstring& resolved_folder_path)>;
     using AccountActionCallback = std::function<void(AccountMenuAction action)>;
     using PowerActionCallback = std::function<void(PowerMenuAction action, bool shift_pressed)>;
-    using LaunchSettingsCallback = std::function<void()>;
 
     inline static constexpr float kPreferredHeightDip = 64.0f;
     inline static constexpr float kHorizontalPaddingDip = 32.0f;
     inline static constexpr float kAvatarDiameterDip = 32.0f;
     inline static constexpr float kRightIconButtonSizeDip = 36.0f;
-    inline static constexpr float kRightButtonsGapDip = 4.0f;
-    inline static constexpr float kPowerSeparatorSpaceDip = 12.0f;
 
     StartBottomBarView();
     ~StartBottomBarView() override = default;
@@ -85,11 +80,10 @@ public:
     void FocusStop(BottomBarFocusStop stop);
     [[nodiscard]] BottomBarFocusStop GetFocusedStop() const noexcept { return focused_stop_; }
 
-    // Executes Account, Power, Quick-Folder, or Settings actions
+    // Executes Account, Power, or Quick-Folder actions
     void ExecuteAccountAction(AccountMenuAction action);
     void ExecutePowerAction(PowerMenuAction action, bool shift_pressed);
     void TriggerQuickFolderButton(BottomBarFocusStop stop);
-    void TriggerSettingsButton();
 
     // Callbacks
     void SetOnRequestOpenMenu(OpenMenuCallback callback) { on_open_menu_ = std::move(callback); }
@@ -108,14 +102,10 @@ public:
     void SetOnPowerActionOverride(PowerActionCallback callback) {
         on_power_action_override_ = std::move(callback);
     }
-    void SetOnLaunchSettingsOverride(LaunchSettingsCallback callback) {
-        on_launch_settings_override_ = std::move(callback);
-    }
 
     // Geometry queries in local DIP & screen physical coordinates
     [[nodiscard]] RectF GetStopRectLocal(BottomBarFocusStop stop) const noexcept;
     [[nodiscard]] RectF GetUserCardRectLocal() const noexcept;
-    [[nodiscard]] RectF GetSettingsButtonRectLocal() const noexcept;
     [[nodiscard]] RectF GetPowerButtonRectLocal() const noexcept;
     [[nodiscard]] RectI GetStopScreenRect(BottomBarFocusStop stop) const noexcept;
     [[nodiscard]] PointI GetStopTopLeftScreenPoint(BottomBarFocusStop stop) const noexcept;
@@ -167,7 +157,6 @@ private:
     QuickFolderCallback on_quick_folder_invoked_;
     AccountActionCallback on_account_action_override_;
     PowerActionCallback on_power_action_override_;
-    LaunchSettingsCallback on_launch_settings_override_;
 };
 
 } // namespace liteshell::modules

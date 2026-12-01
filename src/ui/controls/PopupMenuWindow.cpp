@@ -698,6 +698,14 @@ PopupMenuWindow& PopupMenuWindow::Shared() {
     return *slot;
 }
 
+bool PopupMenuWindow::IsSharedMenuOpenForOwner(HWND owner_hwnd) noexcept {
+    if (owner_hwnd == nullptr) {
+        return false;
+    }
+    auto& slot = GetSharedInstanceSlot();
+    return slot != nullptr && slot->IsMenuOpen() && slot->GetOwnerMenuHwnd() == owner_hwnd;
+}
+
 void PopupMenuWindow::InitializeShared(const PopupMenuServices& services) {
     Shared().Initialize(services);
 }
@@ -1100,23 +1108,45 @@ float PopupMenuWindow::MeasureIdealMenuWidthDip(
         return std::ceil(w);
     };
 
+    auto measure_text_width_dip = [this, &estimate_text_width_dip](
+                                      std::wstring_view text,
+                                      core::TextFormatRole role,
+                                      float fallback_scale) noexcept -> float {
+        if (text.empty()) {
+            return 0.0f;
+        }
+        if (services_.brush_cache != nullptr) {
+            if (auto layout = services_.brush_cache->CreateTextLayout(
+                    text, role, 600.0f, kItemHeightDip, false)) {
+                DWRITE_TEXT_METRICS tm{};
+                if (SUCCEEDED(layout->GetMetrics(&tm))) {
+                    return std::ceil((std::max)(tm.width, tm.widthIncludingTrailingWhitespace));
+                }
+            }
+        }
+        return estimate_text_width_dip(text, fallback_scale);
+    };
+
     float max_row_w = min_w_dip;
     for (const auto& slot : slots_) {
         if (slot.data.is_separator) {
             continue;
         }
-        const float label_w = estimate_text_width_dip(slot.data.label, 1.0f);
+        const core::TextFormatRole label_role =
+            slot.data.is_default ? core::TextFormatRole::BodyStrong : core::TextFormatRole::Body;
+        const float label_w = measure_text_width_dip(slot.data.label, label_role, 1.0f);
 
-        float right_w = 12.0f;
+        float trailing_w = 14.0f;
         if (slot.data.HasSubmenu()) {
-            right_w = 28.0f;
+            trailing_w = 10.0f + 28.0f;
         } else if (!slot.data.shortcut_hint.empty()) {
-            const float hint_w = estimate_text_width_dip(slot.data.shortcut_hint, 12.0f / 14.0f);
-            right_w = hint_w + 24.0f;
+            const float hint_w = measure_text_width_dip(
+                slot.data.shortcut_hint, core::TextFormatRole::Caption, 12.0f / 14.0f);
+            trailing_w = 14.0f + (hint_w + 22.0f);
         }
 
         const float row_needed =
-            kItemHorzMarginDip * 2.0f + 32.0f + label_w + 18.0f + right_w;
+            kItemHorzMarginDip * 2.0f + 32.0f + label_w + trailing_w;
         max_row_w = (std::max)(max_row_w, row_needed);
     }
     return std::clamp(max_row_w, min_w_dip, (std::max)(min_w_dip, max_w_dip));
@@ -1156,7 +1186,7 @@ void PopupMenuWindow::LayoutAndPositionRoot(const PopupMenuPlacement& placement)
         96,
         static_cast<int32_t>(work_rc.bottom - work_rc.top) - margin_px * 2);
 
-    const int32_t w_px = (std::max)(120, DipToPhysical(width_dip, dpi));
+    const int32_t w_px = (std::max)(DipToPhysical(72.0f, dpi), DipToPhysical(width_dip, dpi));
     const int32_t natural_h_px = (std::max)(40, DipToPhysical(total_content_height_dip_, dpi));
     const int32_t h_px = (std::min)(natural_h_px, max_h_px);
 
@@ -1252,7 +1282,7 @@ void PopupMenuWindow::LayoutAndPositionSubmenu(
         96,
         static_cast<int32_t>(work_rc.bottom - work_rc.top) - margin_px * 2);
 
-    const int32_t w_px = (std::max)(120, DipToPhysical(width_dip, dpi));
+    const int32_t w_px = (std::max)(DipToPhysical(72.0f, dpi), DipToPhysical(width_dip, dpi));
     const int32_t natural_h_px = (std::max)(40, DipToPhysical(total_content_height_dip_, dpi));
     const int32_t h_px = (std::min)(natural_h_px, max_h_px);
 

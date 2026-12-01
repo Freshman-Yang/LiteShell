@@ -26,9 +26,9 @@ public:
     using StartAnchorProviderCallback = std::function<RectI(HMONITOR* out_monitor)>;
 
     inline static constexpr float kMenuWidthWinXDip = 156.0f;
-    inline static constexpr float kMenuWidthSubmenuDip = 104.0f;
+    inline static constexpr float kMenuWidthSubmenuDip = 96.0f;
     inline static constexpr float kMenuWidthAppDip = 160.0f;
-    inline static constexpr float kMenuWidthBlankDip = 148.0f;
+    inline static constexpr float kMenuWidthBlankDip = 96.0f;
     inline static constexpr float kItemHeightDip = 32.0f;
     inline static constexpr float kSeparatorHeightDip = 9.0f;
     inline static constexpr float kOuterPaddingDip = 6.0f;

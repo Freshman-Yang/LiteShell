@@ -109,8 +109,10 @@ void NotificationToastWindow::EnqueueNotification(const ShowNotificationToastEve
         return;
     }
 
-    // Respect global disable switch
-    if (!notifications_enabled_) {
+    const bool is_internal = (event.source == NotificationToastSource::InternalAction);
+
+    // Respect global disable switch (internal update notifications have their own filter controls)
+    if (!is_internal && !notifications_enabled_) {
         if (event.source == NotificationToastSource::TrayBalloon) {
             os::TrayProtocolParser::DispatchBalloonEvent(
                 event.trayOwnerHwnd, event.trayUid, event.trayCallbackMsg,
@@ -123,12 +125,12 @@ void NotificationToastWindow::EnqueueNotification(const ShowNotificationToastEve
     }
 
     // Respect per-app mute list: consume muted notifications silently so they do not pile up
-    if (IsAppMuted(event.appId, event.appName)) {
+    if (!is_internal && IsAppMuted(event.appId, event.appName)) {
         if (event.source == NotificationToastSource::WinRtToast) {
             if (ctx_.notificationService != nullptr && event.winrtId != 0) {
                 ctx_.notificationService->RemoveNotificationAsync(event.winrtId);
             }
-        } else {
+        } else if (event.source == NotificationToastSource::TrayBalloon) {
             os::TrayProtocolParser::DispatchBalloonEvent(
                 event.trayOwnerHwnd, event.trayUid, event.trayCallbackMsg,
                 event.trayVersion, NIN_BALLOONSHOW);
@@ -162,7 +164,7 @@ void NotificationToastWindow::EnqueueNotification(const ShowNotificationToastEve
             if (ctx_.notificationService != nullptr && dropped.winrtId != 0) {
                 ctx_.notificationService->RemoveNotificationAsync(dropped.winrtId);
             }
-        } else {
+        } else if (dropped.source == NotificationToastSource::TrayBalloon) {
             os::TrayProtocolParser::DispatchBalloonEvent(
                 dropped.trayOwnerHwnd, dropped.trayUid, dropped.trayCallbackMsg,
                 dropped.trayVersion, NIN_BALLOONSHOW);
@@ -461,7 +463,7 @@ void NotificationToastWindow::FinalizeCardDismissal(
                 card.data.trayVersion,
                 user_clicked ? NIN_BALLOONUSERCLICK : NIN_BALLOONTIMEOUT);
         }
-    } else {
+    } else if (card.data.source == NotificationToastSource::WinRtToast) {
         if (!card.winrt_removed) {
             card.winrt_removed = true;
             if (ctx_.notificationService != nullptr && card.data.winrtId != 0) {
@@ -783,6 +785,8 @@ void NotificationToastWindow::RenderFrame() {
                     glyph = FluentIconGlyph::ErrorBadge;
                     glyph_role = ThemeBrushRole::Danger;
                 }
+            } else if (card.data.source == NotificationToastSource::InternalAction) {
+                glyph = FluentIconGlyph::Download;
             }
             badge_bg.a *= op;
             if (auto* b = brushes->GetOrCreateSolidBrush(badge_bg)) {
@@ -1048,7 +1052,29 @@ std::optional<LRESULT> NotificationToastWindow::HandleMessage(
                 if (part == CardHitPart::CloseButton) {
                     BeginDismissCard(u, false);
                 } else if (part == CardHitPart::MuteButton) {
-                    MuteAppFromCard(u);
+                    if (visible_cards_[u].data.source == NotificationToastSource::InternalAction &&
+                        visible_cards_[u].data.activationType == L"liteshell:open-settings-updates") {
+                        const std::wstring ver_w = visible_cards_[u].data.launchArgs;
+                        const std::string ver_utf8 = os::FileSystemUtils::WideToUtf8(ver_w);
+                        bool saved = false;
+                        if (!ver_utf8.empty() && ctx_.configCenter != nullptr) {
+                            auto cfg = ctx_.configCenter->GetConfig();
+                            cfg.general.ignored_update_version = ver_utf8;
+                            saved = ctx_.configCenter->SaveConfig(cfg, true);
+                        }
+                        BeginDismissCard(u, false);
+                        if (saved && ctx_.eventBus != nullptr && !ver_w.empty()) {
+                            events::ShowMiniOsdEvent osd{};
+                            osd.kind = events::MiniOsdKind::ToastSuccess;
+                            osd.messageText = I18n::IsEnglish()
+                                ? std::format(L"Ignored update v{}", ver_w)
+                                : ZhUiStr(std::format(L"已忽略版本 v{} 的更新提醒", ver_w));
+                            osd.durationMs = 2400;
+                            ctx_.eventBus->Publish(osd);
+                        }
+                    } else {
+                        MuteAppFromCard(u);
+                    }
                 } else if (part == CardHitPart::Body) {
                     if (visible_cards_[u].data.source == NotificationToastSource::WinRtToast) {
                         os::ToastActivationRequest req{};
@@ -1059,6 +1085,17 @@ std::optional<LRESULT> NotificationToastWindow::HandleMessage(
                         (void)::AllowSetForegroundWindow(ASFW_ANY);
                         BeginDismissCard(u, true);
                         os::NotificationListenerService::ActivateToastAsync(std::move(req));
+                    } else if (visible_cards_[u].data.source == NotificationToastSource::InternalAction &&
+                               visible_cards_[u].data.activationType == L"liteshell:open-settings-updates") {
+                        BeginDismissCard(u, true);
+                        if (ctx_.eventBus != nullptr) {
+                            events::RequestToggleFlyoutEvent open_ev{};
+                            open_ev.target = events::FlyoutKind::SettingsDialog;
+                            open_ev.mode = events::FlyoutToggleMode::OpenOnly;
+                            open_ev.settingsTab = events::SettingsTargetTab::System;
+                            open_ev.scrollToBottom = true;
+                            ctx_.eventBus->Publish(open_ev);
+                        }
                     } else {
                         BeginDismissCard(u, true);
                     }

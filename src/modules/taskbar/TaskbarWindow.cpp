@@ -779,6 +779,9 @@ void TaskbarWindow::OnFlyoutVisibilityChanged(const events::FlyoutVisibilityChan
             app_strip_->NotifyFlyoutVisibilityChanged(ev.source, ev.isVisible, ev.timestampMs);
         }
     }
+    if (status_strip_) {
+        status_strip_->NotifyFlyoutVisibilityChanged(ev.source, ev.isVisible && matches_monitor);
+    }
 
     if (!ShouldFlyoutPinOpenTaskbar(ev.source)) {
         return;

@@ -97,6 +97,7 @@ public:
 
     // Process-wide shared D2D popup menu instance (lazy surface creation on first right-click).
     [[nodiscard]] static PopupMenuWindow& Shared();
+    [[nodiscard]] static bool IsSharedMenuOpenForOwner(HWND owner_hwnd) noexcept;
     static void InitializeShared(const PopupMenuServices& services);
     static void ShutdownShared() noexcept;
 

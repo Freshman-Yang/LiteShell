@@ -42,6 +42,28 @@ constexpr UINT_PTR kTimerIdOutsideWatch = 0x3301;
     return std::ceil(w);
 }
 
+[[nodiscard]] float MeasureMenuLabelWidthDip(
+    core::BrushAndFontCache* brushes,
+    std::wstring_view text) noexcept {
+    if (text.empty()) {
+        return 0.0f;
+    }
+    if (brushes != nullptr) {
+        if (auto layout = brushes->CreateTextLayout(
+                text,
+                core::TextFormatRole::Body,
+                600.0f,
+                TaskbarContextMenus::kItemHeightDip,
+                false)) {
+            DWRITE_TEXT_METRICS metrics{};
+            if (SUCCEEDED(layout->GetMetrics(&metrics))) {
+                return std::ceil(metrics.widthIncludingTrailingWhitespace);
+            }
+        }
+    }
+    return EstimateMenuLabelWidthDip(text);
+}
+
 [[nodiscard]] bool EndsWithCaseInsensitiveMenu(
     std::wstring_view str,
     std::wstring_view suffix) noexcept {
@@ -524,8 +546,8 @@ public:
             if (item.is_separator) {
                 continue;
             }
-            const float label_w = EstimateMenuLabelWidthDip(item.label);
-            const float row_needed = kOuterPaddingDip * 2.0f + 34.0f + label_w + 16.0f;
+            const float label_w = MeasureMenuLabelWidthDip(widget_host_.GetBrushes(), item.label);
+            const float row_needed = kOuterPaddingDip * 2.0f + 34.0f + label_w + 12.0f;
             sub_width_dip = (std::max)(sub_width_dip, row_needed);
         }
         sub_width_dip = std::clamp(sub_width_dip, kMenuWidthSubmenuDip, 260.0f);
@@ -1417,10 +1439,10 @@ void TaskbarContextMenus::ShowBlankAreaMenu(
         items_.push_back(std::move(sep));
     }
 
-    // Item 2: LiteShell Settings (LiteShell 设置)
+    // Item 2: Taskbar Settings (任务栏设置 -> LiteShell 设置: 任务栏与面板)
     {
         MenuItemEntry settings_entry{};
-        settings_entry.label = SelectZhEn(L"LiteShell 设置", L"LiteShell Settings");
+        settings_entry.label = std::wstring(Tr(StringId::TaskbarSettings));
         settings_entry.icon = core::FluentIconGlyph::Settings;
         settings_entry.has_icon = true;
         settings_entry.on_invoke = [this, monitor]() {
@@ -1429,6 +1451,7 @@ void TaskbarContextMenus::ShowBlankAreaMenu(
                 ev.target = events::FlyoutKind::SettingsDialog;
                 ev.mode = events::FlyoutToggleMode::OpenOnly;
                 ev.anchorMonitor = monitor;
+                ev.settingsTab = events::SettingsTargetTab::TaskbarAndPanels;
                 ctx_.eventBus->Publish(ev);
             }
         };
@@ -1750,12 +1773,12 @@ void TaskbarContextMenus::LayoutItemsAndPositionWindow(
         if (item.is_separator) {
             continue;
         }
-        const float label_w = EstimateMenuLabelWidthDip(item.label);
+        const float label_w = MeasureMenuLabelWidthDip(ctx_.brushFontCache, item.label);
         const float right_reserve = !item.submenu_items.empty()
                                         ? 28.0f
                                         : (item.shortcut_hint.empty() ? 10.0f : 52.0f);
         const float row_needed =
-            kOuterPaddingDip * 2.0f + 34.0f + label_w + right_reserve + 6.0f;
+            kOuterPaddingDip * 2.0f + 34.0f + label_w + right_reserve + 2.0f;
         effective_width_dip = (std::max)(effective_width_dip, row_needed);
     }
     effective_width_dip = std::clamp(effective_width_dip, menu_width_dip, 300.0f);
@@ -1772,7 +1795,7 @@ void TaskbarContextMenus::LayoutItemsAndPositionWindow(
     }
     const float total_h_dip = y_cursor_dip + kOuterPaddingDip;
 
-    const int32_t w_px = (std::max)(120, DipToPhysical(effective_width_dip, dpi));
+    const int32_t w_px = (std::max)(DipToPhysical(84.0f, dpi), DipToPhysical(effective_width_dip, dpi));
     const int32_t h_px = (std::max)(48, DipToPhysical(total_h_dip, dpi));
     const int32_t gap_px = DipToPhysical(kFlyoutGapFromTaskbarDip, dpi);
 
