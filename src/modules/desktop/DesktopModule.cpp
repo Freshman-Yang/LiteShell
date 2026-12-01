@@ -1108,12 +1108,16 @@ public:
         }
 
         if (HasReloadDomain(domainMask, ConfigReloadDomain::Config)) {
+            bool show_checkboxes = false;
             if (ctx_.configCenter != nullptr) {
-                I18n::SetLanguageByCode(ctx_.configCenter->GetConfig().general.language);
+                const auto cfg = ctx_.configCenter->GetConfig();
+                I18n::SetLanguageByCode(cfg.general.language);
+                show_checkboxes = cfg.file_manager.show_item_checkboxes;
             }
             for (auto& [mon, win] : monitor_windows_) {
                 (void)mon;
                 if (win != nullptr && win->GetGridView() != nullptr) {
+                    win->GetGridView()->SetShowItemCheckboxes(show_checkboxes);
                     win->GetGridView()->RefreshCellGeometry();
                 }
             }
@@ -1156,9 +1160,12 @@ public:
         namespace_sub_.Reset();
         recycle_bin_sub_.Reset();
         view_options_sub_.Reset();
+        item_checkboxes_sub_.Reset();
+        tablet_posture_sub_.Reset();
         theme_sub_.Reset();
         device_lost_sub_.Reset();
         assoc_changed_sub_.Reset();
+        icon_changed_sub_.Reset();
 
         if (ctx_.fileOpEngine != nullptr) {
             ctx_.fileOpEngine->SetDesktopLayoutRestoreCallback(nullptr);
@@ -1220,6 +1227,28 @@ private:
         view_options_sub_ = ctx_.eventBus->SubscribeScoped<events::ShellViewOptionsChangedEvent>(
             [this](const events::ShellViewOptionsChangedEvent& /*ev*/) {
                 ReconcileAndDistributeDesktopItems();
+            });
+
+        item_checkboxes_sub_ = ctx_.eventBus->SubscribeScoped<events::ItemCheckboxesChangedEvent>(
+            [this](const events::ItemCheckboxesChangedEvent& ev) {
+                for (auto& [mon, win] : monitor_windows_) {
+                    (void)mon;
+                    if (win != nullptr && win->GetGridView() != nullptr) {
+                        win->GetGridView()->SetShowItemCheckboxes(ev.showItemCheckboxes);
+                    }
+                }
+                RepaintAllMonitorWindows(true);
+            });
+
+        tablet_posture_sub_ = ctx_.eventBus->SubscribeScoped<events::TabletPostureChangedEvent>(
+            [this](const events::TabletPostureChangedEvent& ev) {
+                for (auto& [mon, win] : monitor_windows_) {
+                    (void)mon;
+                    if (win != nullptr && win->GetGridView() != nullptr) {
+                        win->GetGridView()->SetTabletPosture(ev.isTabletPosture);
+                    }
+                }
+                RepaintAllMonitorWindows(true);
             });
 
         theme_sub_ = ctx_.eventBus->SubscribeScoped<events::ThemeAndMaterialChangedEvent>(
@@ -1627,6 +1656,8 @@ private:
     core::EventBus::ScopedSubscription namespace_sub_;
     core::EventBus::ScopedSubscription recycle_bin_sub_;
     core::EventBus::ScopedSubscription view_options_sub_;
+    core::EventBus::ScopedSubscription item_checkboxes_sub_;
+    core::EventBus::ScopedSubscription tablet_posture_sub_;
     core::EventBus::ScopedSubscription theme_sub_;
     core::EventBus::ScopedSubscription device_lost_sub_;
     core::EventBus::ScopedSubscription assoc_changed_sub_;

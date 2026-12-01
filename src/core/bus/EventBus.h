@@ -230,6 +230,10 @@ struct ShellViewOptionsChangedEvent {
     bool showSuperHiddenFiles{false};
 };
 
+struct ItemCheckboxesChangedEvent {
+    bool showItemCheckboxes{false};
+};
+
 struct DesktopNamespaceChangedEvent {
     DesktopChangeKind kind{DesktopChangeKind::FullRefresh};
     std::wstring oldName;
@@ -606,6 +610,7 @@ using events::RequestScreenCaptureEvent;
 using events::RequestTaskbarSlotActionEvent;
 using events::RequestToggleFlyoutEvent;
 using events::ScreenCaptureKind;
+using events::ItemCheckboxesChangedEvent;
 using events::ShellViewOptionsChangedEvent;
 using events::ShowMiniOsdEvent;
 using events::ShowNotificationToastEvent;

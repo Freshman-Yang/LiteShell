@@ -128,6 +128,9 @@ public:
     void OnKeyDown(ui::KeyEvent& event) override;
 
 private:
+    class RecycleBinInnerViewport;
+    friend class RecycleBinInnerViewport;
+
     [[nodiscard]] float GetEffectiveToolbarHeightDip() const noexcept {
         return embedded_toolbar_visible_ ? kActionToolbarHeightDip : 0.0f;
     }
@@ -136,6 +139,16 @@ private:
     void SetColumnWidthByIndex(size_t col_index, float width_dip);
     [[nodiscard]] std::optional<size_t> HitTestHeaderDividerIndex(PointF local_pos_dip) const noexcept;
     [[nodiscard]] std::optional<size_t> HitTestHeaderColumnIndex(PointF local_pos_dip) const noexcept;
+
+    [[nodiscard]] float GetCheckboxSlotWidthDip() const noexcept;
+    [[nodiscard]] RectF GetHeaderSelectAllCheckboxRectDip() const noexcept;
+    [[nodiscard]] bool HitTestHeaderSelectAllCheckbox(PointF local_pos_dip) const noexcept;
+    [[nodiscard]] RectF GetRowCheckboxVisualRectDip(const RectF& item_local_rect_dip) const noexcept;
+    [[nodiscard]] RectF GetRowCheckboxHitRectDip(const RectF& item_local_rect_dip) const noexcept;
+    [[nodiscard]] std::optional<size_t> HitTestRowCheckboxAtViewportPoint(PointF viewport_local_pos_dip) const noexcept;
+    void HandleRowCheckboxClick(size_t display_index, const ui::MouseEvent& event);
+    void ToggleSelectAllFromHeader();
+    void UpdateHoveredRowCheckbox(PointF viewport_local_pos_dip);
 
     void SortEntriesInPlace();
     void UpdateToolbarButtonsState();
@@ -171,6 +184,8 @@ private:
     shell_view::DesktopNamespaceModel* desktop_model_ = nullptr;
 
     core::EventBus::ScopedSubscription recycle_state_sub_;
+    core::EventBus::ScopedSubscription item_checkboxes_sub_;
+    core::EventBus::ScopedSubscription tablet_posture_sub_;
 
     std::shared_ptr<ui::ButtonControl> btn_empty_recycle_bin_;
     std::shared_ptr<ui::ButtonControl> btn_restore_selected_;
@@ -195,6 +210,11 @@ private:
     std::optional<size_t> dragging_divider_col_;
     float divider_drag_start_x_dip_ = 0.0f;
     float divider_drag_start_width_dip_ = 0.0f;
+
+    bool show_item_checkboxes_ = false;
+    bool is_tablet_posture_ = false;
+    bool hovered_header_checkbox_ = false;
+    std::optional<size_t> hovered_checkbox_index_;
 
     bool embedded_toolbar_visible_ = true;
     SelectionSummaryCallback on_selection_summary_;

@@ -67,6 +67,7 @@ open_folder_in_new_window = false               # 窗口内双击子文件夹是
 show_file_extensions = true                     # 全局显示文件扩展名 (与桌面双向同步)
 show_hidden_files = false                       # 全局显示普通隐藏文件 (FILE_ATTRIBUTE_HIDDEN，与桌面双向同步)
 show_super_hidden_files = false                 # 是否显示受保护系统隐藏文件 (HIDDEN | SYSTEM)
+show_item_checkboxes = false                    # 文件管理器与桌面项目复选框开关
 enable_third_party_context_menu = true          # 是否加载第三方 IContextMenu 扩展
 large_selection_threshold = 64                  # 选中项超过此阈值时附加 CMF_OPTIMIZEFORINVOKE 跳过慢速扩展
 slow_extension_timeout_ms = 200                 # 判定慢速右键扩展告警的耗时阈值 (ms)
@@ -1425,6 +1426,8 @@ ConfigReloadDomain ConfigCenter::ReloadDomains(
     ConfigReloadDomain changed_mask = ConfigReloadDomain::None;
     bool view_options_changed = false;
     events::ShellViewOptionsChangedEvent view_event{};
+    bool item_checkboxes_changed = false;
+    events::ItemCheckboxesChangedEvent item_checkboxes_event{};
     uint32_t pinned_affected_areas = 0;
 
     if (HasReloadDomain(domains_to_reload, ConfigReloadDomain::Config)) {
@@ -1439,6 +1442,10 @@ ConfigReloadDomain ConfigCenter::ReloadDomains(
                     view_event.showFileExtensions = parsed.file_manager.show_file_extensions;
                     view_event.showHiddenFiles = parsed.file_manager.show_hidden_files;
                     view_event.showSuperHiddenFiles = parsed.file_manager.show_super_hidden_files;
+                }
+                if (parsed.file_manager.show_item_checkboxes != app_config_.file_manager.show_item_checkboxes) {
+                    item_checkboxes_changed = true;
+                    item_checkboxes_event.showItemCheckboxes = parsed.file_manager.show_item_checkboxes;
                 }
                 app_config_ = std::move(parsed);
                 I18n::SetLanguageByCode(app_config_.general.language);
@@ -1501,10 +1508,15 @@ ConfigReloadDomain ConfigCenter::ReloadDomains(
                                        changed_mask,
                                        view_options_changed,
                                        view_event,
+                                       item_checkboxes_changed,
+                                       item_checkboxes_event,
                                        pinned_affected_areas]() {
             if (bus != nullptr) {
                 if (view_options_changed) {
                     bus->Publish(view_event);
+                }
+                if (item_checkboxes_changed) {
+                    bus->Publish(item_checkboxes_event);
                 }
                 if (pinned_affected_areas != 0) {
                     bus->Publish(events::PinnedItemsChangedEvent{pinned_affected_areas});
@@ -1777,6 +1789,8 @@ bool ConfigCenter::ParseConfigTomlFile(
                 *fm, "show_hidden_files", cfg.file_manager.show_hidden_files, issue);
             cfg.file_manager.show_super_hidden_files = ReadBoolField(
                 *fm, "show_super_hidden_files", cfg.file_manager.show_super_hidden_files, issue);
+            cfg.file_manager.show_item_checkboxes = ReadBoolField(
+                *fm, "show_item_checkboxes", cfg.file_manager.show_item_checkboxes, issue);
             cfg.file_manager.enable_third_party_context_menu = ReadBoolField(
                 *fm,
                 "enable_third_party_context_menu",
@@ -2335,6 +2349,33 @@ bool ConfigCenter::UpdateShellViewOptions(
     return written;
 }
 
+bool ConfigCenter::UpdateShowItemCheckboxes(bool show_item_checkboxes) {
+    AppConfig updated;
+    {
+        std::unique_lock<std::shared_mutex> lock(data_mutex_);
+        if (app_config_.file_manager.show_item_checkboxes == show_item_checkboxes) {
+            return true;
+        }
+        app_config_.file_manager.show_item_checkboxes = show_item_checkboxes;
+        updated = app_config_;
+    }
+
+    const std::string serialized = SerializeAppConfigToToml(updated);
+    BeginSelfWrite(ConfigReloadDomain::Config);
+    const bool written = FileSystemUtils::WriteTextFileAtomic(GetConfigTomlPath(), serialized);
+    EndSelfWrite(ConfigReloadDomain::Config);
+
+    if (event_bus_ != nullptr) {
+        events::ItemCheckboxesChangedEvent evt{show_item_checkboxes};
+        if (event_bus_->IsMainThread()) {
+            event_bus_->Publish(evt);
+        } else {
+            event_bus_->PostToMainThread(evt);
+        }
+    }
+    return written;
+}
+
 bool ConfigCenter::UpdateTaskbarVisibilityMode(events::TaskbarVisibilityMode mode) {
     const std::string mode_str(events::ToTaskbarVisibilityModeString(mode));
     AppConfig updated;
@@ -2380,6 +2421,8 @@ bool ConfigCenter::SaveConfig(const AppConfig& new_config, bool notify_listeners
     bool changed = false;
     bool view_options_changed = false;
     events::ShellViewOptionsChangedEvent view_event{};
+    bool item_checkboxes_changed = false;
+    events::ItemCheckboxesChangedEvent item_checkboxes_event{};
     {
         std::unique_lock<std::shared_mutex> lock(data_mutex_);
         changed = (sanitized != app_config_);
@@ -2390,6 +2433,10 @@ bool ConfigCenter::SaveConfig(const AppConfig& new_config, bool notify_listeners
             view_event.showFileExtensions = sanitized.file_manager.show_file_extensions;
             view_event.showHiddenFiles = sanitized.file_manager.show_hidden_files;
             view_event.showSuperHiddenFiles = sanitized.file_manager.show_super_hidden_files;
+        }
+        if (sanitized.file_manager.show_item_checkboxes != app_config_.file_manager.show_item_checkboxes) {
+            item_checkboxes_changed = true;
+            item_checkboxes_event.showItemCheckboxes = sanitized.file_manager.show_item_checkboxes;
         }
         app_config_ = sanitized;
         I18n::SetLanguageByCode(app_config_.general.language);
@@ -2408,10 +2455,15 @@ bool ConfigCenter::SaveConfig(const AppConfig& new_config, bool notify_listeners
         auto dispatch_fn = [bus = event_bus_,
                             cb = std::move(cb_copy),
                             view_options_changed,
-                            view_event]() {
+                            view_event,
+                            item_checkboxes_changed,
+                            item_checkboxes_event]() {
             if (bus != nullptr) {
                 if (view_options_changed) {
                     bus->Publish(view_event);
+                }
+                if (item_checkboxes_changed) {
+                    bus->Publish(item_checkboxes_event);
                 }
                 bus->Publish(events::ConfigReloadedEvent{ConfigReloadDomain::Config});
             }
@@ -2951,6 +3003,7 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         "show_file_extensions = {}\n"
         "show_hidden_files = {}\n"
         "show_super_hidden_files = {}\n"
+        "show_item_checkboxes = {}\n"
         "enable_third_party_context_menu = {}\n"
         "large_selection_threshold = {}\n"
         "slow_extension_timeout_ms = {}\n"
@@ -3007,6 +3060,7 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         cfg.file_manager.show_file_extensions,
         cfg.file_manager.show_hidden_files,
         cfg.file_manager.show_super_hidden_files,
+        cfg.file_manager.show_item_checkboxes,
         cfg.file_manager.enable_third_party_context_menu,
         cfg.file_manager.large_selection_threshold,
         cfg.file_manager.slow_extension_timeout_ms,

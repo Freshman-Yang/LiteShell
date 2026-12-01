@@ -113,6 +113,7 @@ struct FileManagerConfig {
     bool show_file_extensions{true};
     bool show_hidden_files{false};
     bool show_super_hidden_files{false};
+    bool show_item_checkboxes{false};
     bool enable_third_party_context_menu{true};
     uint32_t large_selection_threshold{64};
     uint32_t slow_extension_timeout_ms{200};
@@ -586,6 +587,10 @@ public:
         bool show_file_extensions,
         bool show_hidden_files,
         bool show_super_hidden_files);
+
+    // Updates file_manager.show_item_checkboxes, atomically persists config.toml,
+    // and broadcasts ItemCheckboxesChangedEvent without triggering directory re-enumeration.
+    bool UpdateShowItemCheckboxes(bool show_item_checkboxes);
 
     // Updates taskbar.visibility_mode and atomically persists config.toml.
     bool UpdateTaskbarVisibilityMode(events::TaskbarVisibilityMode mode);

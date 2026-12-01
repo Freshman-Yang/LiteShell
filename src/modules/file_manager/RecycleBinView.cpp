@@ -1,7 +1,9 @@
 #include "os/pch.h"
 #include "modules/file_manager/RecycleBinView.h"
+#include "ui/controls/ItemCheckboxPainter.h"
 #include "common/Hash.h"
 #include "common/I18n.h"
+#include "common/ImeCompat.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/PowerAndSession.h"
 #include "ui/controls/PopupMenuWindow.h"
@@ -275,6 +277,58 @@ constexpr SHCOLUMNID kScidItemTypeText = {
 
 } // namespace
 
+class RecycleBinView::RecycleBinInnerViewport final : public ui::VirtualizedViewport {
+public:
+    explicit RecycleBinInnerViewport(RecycleBinView* owner) noexcept
+        : owner_(owner) {}
+
+    void OnMouseMove(ui::MouseEvent& event) override {
+        ui::VirtualizedViewport::OnMouseMove(event);
+        if (owner_ != nullptr) {
+            owner_->UpdateHoveredRowCheckbox(event.local_pos_dip);
+        }
+    }
+
+    void OnMouseLeave(ui::MouseEvent& event) override {
+        if (owner_ != nullptr && owner_->hovered_checkbox_index_.has_value()) {
+            owner_->hovered_checkbox_index_.reset();
+            owner_->Invalidate();
+        }
+        ui::VirtualizedViewport::OnMouseLeave(event);
+    }
+
+    void OnMouseDown(ui::MouseEvent& event) override {
+        if (owner_ != nullptr &&
+            event.button == ui::MouseButton::Left &&
+            event.local_pos_dip.y >= GetHeaderHeight()) {
+            if (const auto cb_idx = owner_->HitTestRowCheckboxAtViewportPoint(event.local_pos_dip);
+                cb_idx.has_value()) {
+                owner_->HandleRowCheckboxClick(*cb_idx, event);
+                event.handled = true;
+                return;
+            }
+        }
+        ui::VirtualizedViewport::OnMouseDown(event);
+    }
+
+    void OnMouseDoubleClick(ui::MouseEvent& event) override {
+        if (owner_ != nullptr &&
+            event.button == ui::MouseButton::Left &&
+            event.local_pos_dip.y >= GetHeaderHeight()) {
+            if (const auto cb_idx = owner_->HitTestRowCheckboxAtViewportPoint(event.local_pos_dip);
+                cb_idx.has_value()) {
+                owner_->HandleRowCheckboxClick(*cb_idx, event);
+                event.handled = true;
+                return;
+            }
+        }
+        ui::VirtualizedViewport::OnMouseDoubleClick(event);
+    }
+
+private:
+    RecycleBinView* owner_ = nullptr;
+};
+
 RecycleBinView::RecycleBinView()
     : alive_token_(std::make_shared<std::atomic<bool>>(true)),
       scan_generation_token_(std::make_shared<std::atomic<uint64_t>>(0)) {
@@ -312,7 +366,7 @@ RecycleBinView::RecycleBinView()
     });
     AddChild(btn_restore_selected_);
 
-    viewport_ = std::make_shared<ui::VirtualizedViewport>();
+    viewport_ = std::make_shared<RecycleBinInnerViewport>(this);
     viewport_->SetViewMode(ui::VirtualizedViewMode::List);
     viewport_->SetListRowHeight(kRowHeightDip, 0.0f);
     viewport_->SetHeaderHeight(kHeaderBarHeightDip);
@@ -396,6 +450,12 @@ void RecycleBinView::Initialize(
         columns_ = state_store_->GetColumnsState();
     }
 
+    show_item_checkboxes_ =
+        (config_center_ != nullptr) ? config_center_->GetConfig().file_manager.show_item_checkboxes : false;
+    is_tablet_posture_ = ime_compat::IsTabletPosture();
+
+    item_checkboxes_sub_.Reset();
+    tablet_posture_sub_.Reset();
     if (event_bus_) {
         const auto alive = alive_token_;
         recycle_state_sub_ = event_bus_->SubscribeScoped<events::RecycleBinStateChangedEvent>(
@@ -403,6 +463,30 @@ void RecycleBinView::Initialize(
                 if (alive && alive->load(std::memory_order_acquire) &&
                     GetHost() != nullptr && IsEffectivelyVisible()) {
                     RefreshRecycleBinAsync();
+                }
+            });
+        item_checkboxes_sub_ = event_bus_->SubscribeScoped<events::ItemCheckboxesChangedEvent>(
+            [this, alive](const events::ItemCheckboxesChangedEvent& evt) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (show_item_checkboxes_ != evt.showItemCheckboxes) {
+                    show_item_checkboxes_ = evt.showItemCheckboxes;
+                    hovered_header_checkbox_ = false;
+                    hovered_checkbox_index_.reset();
+                    Invalidate();
+                }
+            });
+        tablet_posture_sub_ = event_bus_->SubscribeScoped<events::TabletPostureChangedEvent>(
+            [this, alive](const events::TabletPostureChangedEvent& evt) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (is_tablet_posture_ != evt.isTabletPosture) {
+                    is_tablet_posture_ = evt.isTabletPosture;
+                    if (show_item_checkboxes_) {
+                        Invalidate();
+                    }
                 }
             });
     }
@@ -416,6 +500,8 @@ void RecycleBinView::Shutdown() noexcept {
         scan_generation_token_->fetch_add(1, std::memory_order_acq_rel);
     }
     recycle_state_sub_.Reset();
+    item_checkboxes_sub_.Reset();
+    tablet_posture_sub_.Reset();
 }
 
 bool RecycleBinView::ParseRecycleBinDollarIFile(
@@ -1397,8 +1483,27 @@ void RecycleBinView::PaintColumnHeaderBar(const ui::PaintContext& ctx) {
         }
 
         const bool is_sorted = (static_cast<size_t>(sort_column_) == i);
-        const float left_pad = (i == 0) ? 38.0f : 10.0f;
+        const float left_pad = (i == 0)
+            ? (show_item_checkboxes_
+                   ? (ui::kDetailsHeaderCheckBoxLeftDip + ui::kDetailsItemCheckBoxSizeDip + 6.0f)
+                   : 26.0f)
+            : 10.0f;
         const RectF text_rc = col_rc.Deflate(ThicknessF{left_pad, 0.0f, 20.0f, 0.0f});
+
+        if (i == 0 && show_item_checkboxes_ && widths[0] >= 36.0f) {
+            ui::ItemCheckBoxState hdr_cb_state = ui::ItemCheckBoxState::Unchecked;
+            if (!items_.empty() && !selected_hashes_.empty()) {
+                hdr_cb_state = (selected_hashes_.size() >= items_.size())
+                    ? ui::ItemCheckBoxState::Checked
+                    : ui::ItemCheckBoxState::Indeterminate;
+            }
+            ui::DrawItemCheckBox(
+                ctx,
+                GetHeaderSelectAllCheckboxRectDip(),
+                hdr_cb_state,
+                hovered_header_checkbox_,
+                !items_.empty() ? 1.0f : 0.45f);
+        }
         if (text_rc.Width() > 4.0f) {
             if (auto layout = ctx.brushes->CreateTextLayout(
                     titles[i],
@@ -1504,12 +1609,28 @@ void RecycleBinView::PaintRowItem(
     const auto widths = GetColumnWidthsArray();
     float col_x = item_local_rect_dip.left - horizontal_scroll_dip_;
 
-    // Column 0: Icon + Original File Name
+    // Column 0: [Optional Checkbox] + Icon + Original File Name
     {
         const RectF col0_rc = RectF::FromXYWH(col_x, item_local_rect_dip.top, widths[0], item_local_rect_dip.Height());
         col_x += widths[0];
 
-        const RectF icon_rc = RectF::FromXYWH(col0_rc.left + 10.0f, col0_rc.top + 5.0f, 20.0f, 20.0f);
+        if (show_item_checkboxes_ && widths[0] >= 24.0f &&
+            (is_sel || is_hov || is_tablet_posture_)) {
+            const bool cb_hov =
+                hovered_checkbox_index_.has_value() && *hovered_checkbox_index_ == display_index;
+            ui::DrawItemCheckBox(
+                ctx,
+                GetRowCheckboxVisualRectDip(item_local_rect_dip),
+                is_sel ? ui::ItemCheckBoxState::Checked : ui::ItemCheckBoxState::Unchecked,
+                cb_hov,
+                1.0f);
+        }
+
+        const RectF icon_rc = RectF::FromXYWH(
+            col0_rc.left + (show_item_checkboxes_ ? (8.0f + GetCheckboxSlotWidthDip()) : 10.0f),
+            col0_rc.top + 5.0f,
+            20.0f,
+            20.0f);
         const FluentIconGlyph glyph = entry.is_directory ? FluentIconGlyph::Folder : FluentIconGlyph::Document;
         ctx.brushes->DrawIconGlyph(
             ctx.dc,
@@ -1590,6 +1711,126 @@ ui::CursorType RecycleBinView::GetCursorAt(PointF local_pos_dip) const noexcept 
     return Widget::GetCursorAt(local_pos_dip);
 }
 
+float RecycleBinView::GetCheckboxSlotWidthDip() const noexcept {
+    return show_item_checkboxes_ ? ui::kDetailsCheckBoxSlotWidthDip : 0.0f;
+}
+
+RectF RecycleBinView::GetHeaderSelectAllCheckboxRectDip() const noexcept {
+    const float toolbar_h = GetEffectiveToolbarHeightDip();
+    const float left = -horizontal_scroll_dip_ + ui::kDetailsHeaderCheckBoxLeftDip;
+    const float top = toolbar_h + (kHeaderBarHeightDip - ui::kDetailsItemCheckBoxSizeDip) * 0.5f;
+    return RectF::FromXYWH(left, top, ui::kDetailsItemCheckBoxSizeDip, ui::kDetailsItemCheckBoxSizeDip);
+}
+
+bool RecycleBinView::HitTestHeaderSelectAllCheckbox(PointF local_pos_dip) const noexcept {
+    const float toolbar_h = GetEffectiveToolbarHeightDip();
+    if (!show_item_checkboxes_ ||
+        local_pos_dip.y < toolbar_h ||
+        local_pos_dip.y > toolbar_h + kHeaderBarHeightDip) {
+        return false;
+    }
+    const float col_x = -horizontal_scroll_dip_;
+    const float col0_right = col_x + GetColumnWidthsArray()[0];
+    const float hit_left = col_x + ui::kDetailsHeaderCheckBoxHitLeftDip;
+    const float hit_right = (std::min)(col0_right - 2.0f, col_x + ui::kDetailsHeaderCheckBoxHitRightDip);
+    return hit_right > hit_left && local_pos_dip.x >= hit_left && local_pos_dip.x <= hit_right;
+}
+
+RectF RecycleBinView::GetRowCheckboxVisualRectDip(const RectF& item_local_rect_dip) const noexcept {
+    const float col_x = item_local_rect_dip.left - horizontal_scroll_dip_;
+    return RectF::FromXYWH(
+        col_x + ui::kDetailsCheckBoxLeftDip,
+        item_local_rect_dip.top + (item_local_rect_dip.Height() - ui::kDetailsItemCheckBoxSizeDip) * 0.5f,
+        ui::kDetailsItemCheckBoxSizeDip,
+        ui::kDetailsItemCheckBoxSizeDip);
+}
+
+RectF RecycleBinView::GetRowCheckboxHitRectDip(const RectF& item_local_rect_dip) const noexcept {
+    const float col_x = item_local_rect_dip.left - horizontal_scroll_dip_;
+    const float col0_right = col_x + GetColumnWidthsArray()[0];
+    const float hit_left = col_x + ui::kDetailsCheckBoxHitLeftDip;
+    const float hit_right = (std::min)(col0_right - 2.0f, col_x + ui::kDetailsCheckBoxHitRightDip);
+    if (hit_right <= hit_left) {
+        return {};
+    }
+    return RectF{hit_left, item_local_rect_dip.top, hit_right, item_local_rect_dip.bottom};
+}
+
+std::optional<size_t> RecycleBinView::HitTestRowCheckboxAtViewportPoint(
+    PointF viewport_local_pos_dip) const noexcept {
+    if (!show_item_checkboxes_ || !viewport_ || items_.empty()) {
+        return std::nullopt;
+    }
+    if (viewport_local_pos_dip.y < viewport_->GetHeaderHeight()) {
+        return std::nullopt;
+    }
+    const auto hit_idx = viewport_->HitTestItemAtViewportLocalPoint(viewport_local_pos_dip);
+    if (!hit_idx.has_value() || *hit_idx >= items_.size()) {
+        return std::nullopt;
+    }
+    const RectF item_rc = viewport_->GetItemViewportLocalRect(*hit_idx);
+    if (item_rc.IsEmpty()) {
+        return std::nullopt;
+    }
+    if (GetRowCheckboxHitRectDip(item_rc).Contains(viewport_local_pos_dip)) {
+        return hit_idx;
+    }
+    return std::nullopt;
+}
+
+void RecycleBinView::HandleRowCheckboxClick(size_t display_index, const ui::MouseEvent& event) {
+    if (display_index >= items_.size()) {
+        return;
+    }
+    RequestFocus();
+    marquee_base_captured_ = false;
+
+    const uint64_t hash = items_[display_index].id_hash;
+    const bool has_shift = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+
+    if (has_shift && anchor_index_.has_value()) {
+        const size_t lo = (std::min)(*anchor_index_, display_index);
+        const size_t hi = (std::max)(*anchor_index_, display_index);
+        for (size_t i = lo; i <= hi && i < items_.size(); ++i) {
+            selected_hashes_.insert(items_[i].id_hash);
+        }
+    } else {
+        if (selected_hashes_.contains(hash)) {
+            selected_hashes_.erase(hash);
+        } else {
+            selected_hashes_.insert(hash);
+        }
+        anchor_index_ = display_index;
+    }
+
+    focused_index_ = display_index;
+    UpdateToolbarButtonsState();
+    NotifySelectionSummary();
+    Invalidate();
+}
+
+void RecycleBinView::ToggleSelectAllFromHeader() {
+    if (items_.empty()) {
+        return;
+    }
+    if (selected_hashes_.size() >= items_.size()) {
+        ClearSelection();
+    } else {
+        SelectAll();
+    }
+}
+
+void RecycleBinView::UpdateHoveredRowCheckbox(PointF viewport_local_pos_dip) {
+    std::optional<size_t> next_cb;
+    if (show_item_checkboxes_) {
+        next_cb = HitTestRowCheckboxAtViewportPoint(viewport_local_pos_dip);
+    }
+    if (next_cb != hovered_checkbox_index_) {
+        hovered_checkbox_index_ = next_cb;
+        Invalidate();
+    }
+}
+
 std::optional<size_t> RecycleBinView::HitTestHeaderDividerIndex(PointF local_pos_dip) const noexcept {
     const float toolbar_h = GetEffectiveToolbarHeightDip();
     if (local_pos_dip.y < toolbar_h ||
@@ -1635,12 +1876,28 @@ void RecycleBinView::OnMouseMove(ui::MouseEvent& event) {
 
     if (HitTestHeaderDividerIndex(event.local_pos_dip).has_value()) {
         SetCursor(ui::CursorType::SizeWE);
-    } else {
-        SetCursor(ui::CursorType::Arrow);
+        if (hovered_header_col_.has_value() || hovered_header_checkbox_) {
+            hovered_header_col_.reset();
+            hovered_header_checkbox_ = false;
+            Invalidate();
+        }
+        return;
+    }
+
+    SetCursor(ui::CursorType::Arrow);
+
+    if (HitTestHeaderSelectAllCheckbox(event.local_pos_dip)) {
+        if (!hovered_header_checkbox_ || hovered_header_col_.has_value()) {
+            hovered_header_checkbox_ = true;
+            hovered_header_col_.reset();
+            Invalidate();
+        }
+        return;
     }
 
     const auto col_hit = HitTestHeaderColumnIndex(event.local_pos_dip);
-    if (col_hit != hovered_header_col_) {
+    if (col_hit != hovered_header_col_ || hovered_header_checkbox_) {
+        hovered_header_checkbox_ = false;
         hovered_header_col_ = col_hit;
         Invalidate();
     }
@@ -1648,8 +1905,10 @@ void RecycleBinView::OnMouseMove(ui::MouseEvent& event) {
 
 void RecycleBinView::OnMouseLeave(ui::MouseEvent& event) {
     (void)event;
-    if (hovered_header_col_.has_value()) {
+    if (hovered_header_col_.has_value() || hovered_header_checkbox_ || hovered_checkbox_index_.has_value()) {
         hovered_header_col_.reset();
+        hovered_header_checkbox_ = false;
+        hovered_checkbox_index_.reset();
         Invalidate();
     }
 }
@@ -1662,6 +1921,11 @@ void RecycleBinView::OnMouseDown(ui::MouseEvent& event) {
             divider_drag_start_x_dip_ = event.local_pos_dip.x;
             divider_drag_start_width_dip_ = GetColumnWidthsArray()[*div_idx];
             CaptureMouse();
+            event.handled = true;
+            return;
+        }
+        if (HitTestHeaderSelectAllCheckbox(event.local_pos_dip)) {
+            ToggleSelectAllFromHeader();
             event.handled = true;
             return;
         }
@@ -1689,6 +1953,11 @@ void RecycleBinView::OnMouseDoubleClick(ui::MouseEvent& event) {
     if (event.button == ui::MouseButton::Left) {
         if (const auto div_idx = HitTestHeaderDividerIndex(event.local_pos_dip)) {
             SetColumnWidthByIndex(*div_idx, 240.0f);
+            event.handled = true;
+            return;
+        }
+        if (HitTestHeaderSelectAllCheckbox(event.local_pos_dip)) {
+            ToggleSelectAllFromHeader();
             event.handled = true;
         }
     }
@@ -1756,6 +2025,27 @@ void RecycleBinView::OnKeyDown(ui::KeyEvent& event) {
         }
         return;
     }
+    if (!alt && event.virtual_key == VK_SPACE && !items_.empty()) {
+        const size_t idx = (focused_index_.has_value() && *focused_index_ < items_.size())
+            ? *focused_index_
+            : 0;
+        const uint64_t hash = items_[idx].id_hash;
+        if (selected_hashes_.contains(hash)) {
+            selected_hashes_.erase(hash);
+        } else {
+            selected_hashes_.insert(hash);
+        }
+        focused_index_ = idx;
+        anchor_index_ = idx;
+        if (viewport_) {
+            viewport_->EnsureItemVisible(idx, false);
+        }
+        UpdateToolbarButtonsState();
+        NotifySelectionSummary();
+        Invalidate();
+        event.handled = true;
+        return;
+    }
     if (event.virtual_key == VK_RETURN && focused_index_.has_value() &&
         *focused_index_ < items_.size()) {
         // Enter/Double-click in Recycle Bin strictly opens properties, never executes!
@@ -1768,6 +2058,7 @@ void RecycleBinView::HandleItemClick(size_t display_index, const ui::MouseEvent&
     if (display_index >= items_.size()) {
         return;
     }
+    RequestFocus();
     const uint64_t hash = items_[display_index].id_hash;
 
     if (ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl)) {
@@ -1998,10 +2289,12 @@ void RecycleBinView::HandleItemContextMenu(
 
         bool show_ext = true;
         bool show_hid = false;
+        bool show_cb = false;
         if (config_center != nullptr) {
             const auto& fm_opts = config_center->GetConfig().file_manager;
             show_ext = fm_opts.show_file_extensions;
             show_hid = fm_opts.show_hidden_files;
+            show_cb = fm_opts.show_item_checkboxes;
         }
 
         // 1. View submenu
@@ -2018,6 +2311,17 @@ void RecycleBinView::HandleItemContextMenu(
             view_sub.submenu_items.push_back(std::move(details_it));
 
             view_sub.submenu_items.push_back(ui::PopupMenuItem::Separator());
+
+            ui::PopupMenuItem cb_it{};
+            cb_it.label = is_en ? L"Item check boxes" : ZhUiC(L"项目复选框");
+            cb_it.is_checked = show_cb;
+            cb_it.on_invoke = [config_center]() {
+                if (config_center != nullptr) {
+                    const auto fm = config_center->GetConfig().file_manager;
+                    (void)config_center->UpdateShowItemCheckboxes(!fm.show_item_checkboxes);
+                }
+            };
+            view_sub.submenu_items.push_back(std::move(cb_it));
 
             ui::PopupMenuItem ext_it{};
             ext_it.label = is_en ? L"Show file extensions" : ZhUiC(L"显示文件扩展名");

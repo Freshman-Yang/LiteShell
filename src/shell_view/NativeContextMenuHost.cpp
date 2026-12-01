@@ -3586,6 +3586,19 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildBackgroundContextMenu
 
         view_menu.submenu_items.push_back(ui::PopupMenuItem::Separator());
 
+        {
+            ui::PopupMenuItem item_cb{};
+            item_cb.label = is_en ? L"Item check boxes" : ZhUiC(L"项目复选框");
+            item_cb.is_checked = fm_cfg.show_item_checkboxes;
+            item_cb.on_invoke = [config_center]() {
+                if (config_center != nullptr) {
+                    const auto cur = config_center->GetConfig().file_manager;
+                    (void)config_center->UpdateShowItemCheckboxes(!cur.show_item_checkboxes);
+                }
+            };
+            view_menu.submenu_items.push_back(std::move(item_cb));
+        }
+
         ui::PopupMenuItem show_ext{};
         show_ext.label = is_en ? L"Show file extensions" : ZhUiC(L"显示文件扩展名");
         show_ext.is_checked = fm_cfg.show_file_extensions;

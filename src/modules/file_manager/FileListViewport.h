@@ -211,6 +211,18 @@ private:
     [[nodiscard]] std::optional<size_t> HitTestHeaderDividerIndex(PointF local_pos_dip) const noexcept;
     [[nodiscard]] std::optional<size_t> HitTestHeaderColumnIndex(PointF local_pos_dip) const noexcept;
 
+    [[nodiscard]] float GetDetailsCheckboxSlotWidthDip() const noexcept;
+    [[nodiscard]] float GetDetailsIconLeftOffsetDip() const noexcept;
+    [[nodiscard]] float GetDetailsTextLeftOffsetDip() const noexcept;
+    [[nodiscard]] RectF GetHeaderSelectAllCheckboxRectDip() const noexcept;
+    [[nodiscard]] bool HitTestHeaderSelectAllCheckbox(PointF local_pos_dip) const noexcept;
+    [[nodiscard]] RectF GetItemCheckboxVisualRectDip(const RectF& item_local_rect_dip) const noexcept;
+    [[nodiscard]] RectF GetItemCheckboxHitRectDip(const RectF& item_local_rect_dip) const noexcept;
+    [[nodiscard]] std::optional<size_t> HitTestItemCheckboxAtViewportPoint(PointF viewport_local_pos_dip) const noexcept;
+    void HandleItemCheckboxClick(size_t display_index, const ui::MouseEvent& event);
+    void ToggleSelectAllFromHeader();
+    void UpdateHoveredItemCheckbox(PointF viewport_local_pos_dip);
+
     void SyncViewportModeAndMetrics();
     void SyncHorizontalScrollBar();
 
@@ -299,6 +311,14 @@ private:
     float divider_drag_start_x_dip_ = 0.0f;
     float divider_drag_start_width_dip_ = 0.0f;
     float ctrl_wheel_accum_ = 0.0f;
+
+    // Item checkbox & tablet-posture state
+    bool show_item_checkboxes_ = false;
+    bool is_tablet_posture_ = false;
+    bool hovered_header_checkbox_ = false;
+    std::optional<size_t> hovered_checkbox_index_;
+    core::EventBus::ScopedSubscription item_checkboxes_sub_;
+    core::EventBus::ScopedSubscription tablet_posture_sub_;
 
     NavigateFolderCallback on_navigate_folder_;
     SelectionSummaryCallback on_selection_summary_;

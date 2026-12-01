@@ -27,6 +27,7 @@ add_library(LiteShell.LiteUI STATIC
     controls/TooltipOverlay.cpp
     controls/PopupMenuWindow.h
     controls/PopupMenuWindow.cpp
+    controls/ItemCheckboxPainter.h
 )
 
 target_compile_features(LiteShell.LiteUI PUBLIC cxx_std_20)

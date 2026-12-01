@@ -1,9 +1,11 @@
 #include "os/pch.h"
 #include "modules/file_manager/FileListViewport.h"
+#include "ui/controls/ItemCheckboxPainter.h"
 #include "modules/file_manager/TabBarController.h"
 #include "modules/file_manager/ZipArchiveReader.h"
 #include "common/Hash.h"
 #include "common/I18n.h"
+#include "common/ImeCompat.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
 #include <aclapi.h>
@@ -299,9 +301,20 @@ public:
 
     void OnMouseMove(ui::MouseEvent& event) override {
         ui::VirtualizedViewport::OnMouseMove(event);
-        if (owner_ != nullptr && GetMarqueeBox().IsActive()) {
-            owner_->CancelSlowRenameTimer();
+        if (owner_ != nullptr) {
+            owner_->UpdateHoveredItemCheckbox(event.local_pos_dip);
+            if (GetMarqueeBox().IsActive()) {
+                owner_->CancelSlowRenameTimer();
+            }
         }
+    }
+
+    void OnMouseLeave(ui::MouseEvent& event) override {
+        if (owner_ != nullptr && owner_->hovered_checkbox_index_.has_value()) {
+            owner_->hovered_checkbox_index_.reset();
+            owner_->Invalidate();
+        }
+        ui::VirtualizedViewport::OnMouseLeave(event);
     }
 
     void OnMouseDown(ui::MouseEvent& event) override {
@@ -313,6 +326,12 @@ public:
             if (event.button == ui::MouseButton::Left &&
                 event.local_pos_dip.y >= GetHeaderHeight() &&
                 !owner_->IsPointInDetailsRightBlankZone(event.local_pos_dip)) {
+                if (const auto cb_idx = owner_->HitTestItemCheckboxAtViewportPoint(event.local_pos_dip);
+                    cb_idx.has_value()) {
+                    owner_->HandleItemCheckboxClick(*cb_idx, event);
+                    event.handled = true;
+                    return;
+                }
                 const auto hit_idx = HitTestItemAtViewportLocalPoint(event.local_pos_dip);
                 if (hit_idx.has_value() &&
                     owner_->snapshot_ &&
@@ -399,6 +418,16 @@ public:
             owner_->IsPointInDetailsRightBlankZone(event.local_pos_dip)) {
             event.handled = true;
             return;
+        }
+        if (owner_ != nullptr &&
+            event.button == ui::MouseButton::Left &&
+            event.local_pos_dip.y >= GetHeaderHeight()) {
+            if (const auto cb_idx = owner_->HitTestItemCheckboxAtViewportPoint(event.local_pos_dip);
+                cb_idx.has_value()) {
+                owner_->HandleItemCheckboxClick(*cb_idx, event);
+                event.handled = true;
+                return;
+            }
         }
         ui::VirtualizedViewport::OnMouseDoubleClick(event);
     }
@@ -557,6 +586,40 @@ void FileListViewport::Initialize(
         view_mode_ = state_store_->GetLayoutState().view_mode;
     }
 
+    show_item_checkboxes_ =
+        (config_center_ != nullptr) ? config_center_->GetConfig().file_manager.show_item_checkboxes : false;
+    is_tablet_posture_ = ime_compat::IsTabletPosture();
+
+    item_checkboxes_sub_ = {};
+    tablet_posture_sub_ = {};
+    if (event_bus_ != nullptr) {
+        auto alive = alive_token_;
+        item_checkboxes_sub_ = event_bus_->SubscribeScoped<events::ItemCheckboxesChangedEvent>(
+            [this, alive](const events::ItemCheckboxesChangedEvent& evt) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (show_item_checkboxes_ != evt.showItemCheckboxes) {
+                    show_item_checkboxes_ = evt.showItemCheckboxes;
+                    hovered_header_checkbox_ = false;
+                    hovered_checkbox_index_.reset();
+                    Invalidate();
+                }
+            });
+        tablet_posture_sub_ = event_bus_->SubscribeScoped<events::TabletPostureChangedEvent>(
+            [this, alive](const events::TabletPostureChangedEvent& evt) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (is_tablet_posture_ != evt.isTabletPosture) {
+                    is_tablet_posture_ = evt.isTabletPosture;
+                    if (show_item_checkboxes_) {
+                        Invalidate();
+                    }
+                }
+            });
+    }
+
     rename_controller_.BindServices(file_op_engine_, config_center_, event_bus_, nullptr);
     rename_controller_.SetAdjacentTargetResolver(
         [this, alive = alive_token_](const std::wstring& current_path, int32_t delta)
@@ -679,6 +742,8 @@ void FileListViewport::Shutdown() noexcept {
         alive_token_->store(false, std::memory_order_release);
     }
     CancelSlowRenameTimer();
+    item_checkboxes_sub_ = {};
+    tablet_posture_sub_ = {};
     icon_repaint_queued_ = false;
     marquee_base_captured_ = false;
     marquee_base_selected_hashes_.clear();
@@ -750,7 +815,7 @@ bool FileListViewport::IsPointOnEntryLabel(
         }
 
         const float col_x = item_rc.left - horizontal_scroll_dip_;
-        const float hit_left = col_x + kDetailsTextLeftOffsetDip - 2.0f;
+        const float hit_left = col_x + GetDetailsTextLeftOffsetDip() - 2.0f;
         const float hit_right = col_x + columns_.col_name_width_dip - 2.0f;
         return hit_right > hit_left &&
                viewport_local_pos_dip.x >= hit_left &&
@@ -1413,7 +1478,7 @@ void FileListViewport::AutoFitColumnWidthSampled(size_t column_index) {
         max_text_width_dip = (std::max)(max_text_width_dip, measured_w);
     }
 
-    const float padding_dip = (column_index == 0) ? (kDetailsTextLeftOffsetDip + 20.0f) : 24.0f;
+    const float padding_dip = (column_index == 0) ? (GetDetailsTextLeftOffsetDip() + 20.0f) : 24.0f;
     const float final_width = std::clamp(
         max_text_width_dip + padding_dip,
         FileManagerColumnsState::kMinColumnWidthDip,
@@ -1657,8 +1722,28 @@ void FileListViewport::PaintDetailsHeaderBar(const ui::PaintContext& ctx) {
         }
 
         const bool is_sorted_col = (ColumnIndexToSortField(i, use_date_added) == active_sort);
-        const float text_pad_left = (i == 0) ? kDetailsTextLeftOffsetDip : 8.0f;
+        const float text_pad_left = (i == 0)
+            ? (show_item_checkboxes_
+                   ? (ui::kDetailsHeaderCheckBoxLeftDip + ui::kDetailsItemCheckBoxSizeDip + 6.0f)
+                   : 24.0f)
+            : 8.0f;
         const float text_max_w = (std::max)(0.0f, w - text_pad_left - (is_sorted_col ? 22.0f : 8.0f));
+
+        if (i == 0 && show_item_checkboxes_ && w >= 36.0f) {
+            const size_t total_vis = snapshot_ ? snapshot_->GetVisibleCount() : 0;
+            ui::ItemCheckBoxState hdr_cb_state = ui::ItemCheckBoxState::Unchecked;
+            if (total_vis > 0 && !selected_id_hashes_.empty()) {
+                hdr_cb_state = (selected_id_hashes_.size() >= total_vis)
+                    ? ui::ItemCheckBoxState::Checked
+                    : ui::ItemCheckBoxState::Indeterminate;
+            }
+            ui::DrawItemCheckBox(
+                ctx,
+                GetHeaderSelectAllCheckboxRectDip(),
+                hdr_cb_state,
+                hovered_header_checkbox_,
+                (total_vis > 0) ? 1.0f : 0.45f);
+        }
 
         if (text_max_w > 4.0f) {
             auto layout = ctx.brushes->CreateTextLayout(
@@ -1882,6 +1967,23 @@ void FileListViewport::PaintListOrGridItem(
                 }
             }
         }
+
+        if (show_item_checkboxes_ && !is_being_renamed) {
+            const bool is_sel = ui::HasWidgetState(item_state, ui::WidgetStateFlags::Selected);
+            const bool is_hov = ui::HasWidgetState(item_state, ui::WidgetStateFlags::Hovered);
+            if (is_sel || is_hov || is_tablet_posture_) {
+                const bool cb_hov =
+                    hovered_checkbox_index_.has_value() && *hovered_checkbox_index_ == display_index;
+                const float cb_opacity =
+                    ui::HasWidgetState(item_state, ui::WidgetStateFlags::CutGhost) ? 0.5f : 1.0f;
+                ui::DrawItemCheckBox(
+                    ctx,
+                    GetItemCheckboxVisualRectDip(item_local_rect_dip),
+                    is_sel ? ui::ItemCheckBoxState::Checked : ui::ItemCheckBoxState::Unchecked,
+                    cb_hov,
+                    cb_opacity);
+            }
+        }
         return;
     }
 
@@ -1944,11 +2046,23 @@ void FileListViewport::PaintListOrGridItem(
     const auto col_widths = GetColumnWidthsArray();
     float col_x = item_local_rect_dip.left - horizontal_scroll_dip_;
 
-    // Column 0: Icon + Display Name
+    // Column 0: [Optional Checkbox] + Icon + Display Name
     {
         const float col0_w = col_widths[0];
+        if (show_item_checkboxes_ && col0_w >= 24.0f &&
+            (is_selected || is_hovered || is_tablet_posture_)) {
+            const bool cb_hov =
+                hovered_checkbox_index_.has_value() && *hovered_checkbox_index_ == display_index;
+            ui::DrawItemCheckBox(
+                ctx,
+                GetItemCheckboxVisualRectDip(item_local_rect_dip),
+                is_selected ? ui::ItemCheckBoxState::Checked : ui::ItemCheckBoxState::Unchecked,
+                cb_hov,
+                content_opacity);
+        }
+
         const RectF icon_rc = RectF::FromXYWH(
-            col_x + ui::MarqueeSelectionBox::kDetailsLeftMarqueeMarginDip,
+            col_x + GetDetailsIconLeftOffsetDip(),
             item_local_rect_dip.top + (item_local_rect_dip.Height() - kDetailsRowIconSizeDip) * 0.5f,
             kDetailsRowIconSizeDip,
             kDetailsRowIconSizeDip);
@@ -1982,7 +2096,7 @@ void FileListViewport::PaintListOrGridItem(
             }
         }
 
-        const float name_left = col_x + kDetailsTextLeftOffsetDip;
+        const float name_left = col_x + GetDetailsTextLeftOffsetDip();
         const float name_w = (std::max)(0.0f, (col_x + col0_w) - name_left - 8.0f);
         if (name_w > 4.0f && !is_being_renamed) {
             auto layout = ctx.brushes->CreateTextLayout(
@@ -2057,13 +2171,25 @@ bool FileListViewport::ShouldStartOleDragOnItem(
     const DirectoryEntry& entry = snapshot_->GetSortedEntry(display_index);
     const bool already_selected = selected_id_hashes_.contains(entry.id_hash);
 
+    if (show_item_checkboxes_ && viewport_) {
+        const RectF item_rc = viewport_->GetItemViewportLocalRect(display_index);
+        if (!item_rc.IsEmpty()) {
+            const PointF vp_pt{item_rc.left + local_item_pos_dip.x, item_rc.top + local_item_pos_dip.y};
+            if (GetItemCheckboxHitRectDip(item_rc).Contains(vp_pt)) {
+                return false;
+            }
+        }
+    }
+
     if (view_mode_ != FileExplorerViewMode::Details) {
         return true;
     }
 
     // Exact DirectWrite pixel width of [Icon + Filename Text] on the clicked row!
     // Leftmost 8 DIP margin and any area right of the "Size" column ALWAYS start MarqueeSelection.
-    if (local_item_pos_dip.x < ui::MarqueeSelectionBox::kDetailsLeftMarqueeMarginDip ||
+    if (local_item_pos_dip.x < (std::max)(
+            ui::MarqueeSelectionBox::kDetailsLeftMarqueeMarginDip,
+            GetDetailsIconLeftOffsetDip() - horizontal_scroll_dip_) ||
         local_item_pos_dip.x > GetDetailsContentRightEdgeDip()) {
         return false;
     }
@@ -2089,10 +2215,10 @@ bool FileListViewport::ShouldStartOleDragOnItem(
         exact_text_w = static_cast<float>(entry.visual_name_weight) * 7.5f;
     }
 
-    const float raw_icon_left_dip = ui::MarqueeSelectionBox::kDetailsLeftMarqueeMarginDip;
+    const float raw_icon_left_dip = GetDetailsIconLeftOffsetDip();
     const float raw_right_dip = (std::min)(
         columns_.col_name_width_dip - 4.0f,
-        kDetailsTextLeftOffsetDip + exact_text_w + 4.0f);
+        GetDetailsTextLeftOffsetDip() + exact_text_w + 4.0f);
     const float scrolled_left_dip = raw_icon_left_dip - horizontal_scroll_dip_;
     const float scrolled_right_dip = raw_right_dip - horizontal_scroll_dip_;
 
@@ -2131,6 +2257,166 @@ ui::CursorType FileListViewport::GetCursorAt(PointF local_pos_dip) const noexcep
         return ui::CursorType::SizeWE;
     }
     return Widget::GetCursorAt(local_pos_dip);
+}
+
+// ============================================================================
+// Item Checkbox Geometry, Hit-Testing & Selection Toggle
+// ============================================================================
+
+float FileListViewport::GetDetailsCheckboxSlotWidthDip() const noexcept {
+    return show_item_checkboxes_ ? ui::kDetailsCheckBoxSlotWidthDip : 0.0f;
+}
+
+float FileListViewport::GetDetailsIconLeftOffsetDip() const noexcept {
+    return ui::MarqueeSelectionBox::kDetailsLeftMarqueeMarginDip + GetDetailsCheckboxSlotWidthDip();
+}
+
+float FileListViewport::GetDetailsTextLeftOffsetDip() const noexcept {
+    return kDetailsTextLeftOffsetDip + GetDetailsCheckboxSlotWidthDip();
+}
+
+RectF FileListViewport::GetHeaderSelectAllCheckboxRectDip() const noexcept {
+    const float left = -horizontal_scroll_dip_ + ui::kDetailsHeaderCheckBoxLeftDip;
+    const float top = (kDetailsHeaderHeightDip - ui::kDetailsItemCheckBoxSizeDip) * 0.5f;
+    return RectF::FromXYWH(left, top, ui::kDetailsItemCheckBoxSizeDip, ui::kDetailsItemCheckBoxSizeDip);
+}
+
+bool FileListViewport::HitTestHeaderSelectAllCheckbox(PointF local_pos_dip) const noexcept {
+    if (!show_item_checkboxes_ ||
+        view_mode_ != FileExplorerViewMode::Details ||
+        local_pos_dip.y < 0.0f ||
+        local_pos_dip.y > kDetailsHeaderHeightDip) {
+        return false;
+    }
+    const float col_x = -horizontal_scroll_dip_;
+    const float col0_right = col_x + columns_.col_name_width_dip;
+    const float hit_left = col_x + ui::kDetailsHeaderCheckBoxHitLeftDip;
+    const float hit_right = (std::min)(
+        col0_right - 2.0f,
+        col_x + ui::kDetailsHeaderCheckBoxHitRightDip);
+    return hit_right > hit_left && local_pos_dip.x >= hit_left && local_pos_dip.x <= hit_right;
+}
+
+RectF FileListViewport::GetItemCheckboxVisualRectDip(const RectF& item_local_rect_dip) const noexcept {
+    if (view_mode_ == FileExplorerViewMode::Details) {
+        const float col_x = item_local_rect_dip.left - horizontal_scroll_dip_;
+        return RectF::FromXYWH(
+            col_x + ui::kDetailsCheckBoxLeftDip,
+            item_local_rect_dip.top + (item_local_rect_dip.Height() - ui::kDetailsItemCheckBoxSizeDip) * 0.5f,
+            ui::kDetailsItemCheckBoxSizeDip,
+            ui::kDetailsItemCheckBoxSizeDip);
+    }
+    return RectF::FromXYWH(
+        item_local_rect_dip.left + 4.0f,
+        item_local_rect_dip.top + 4.0f,
+        ui::kItemCheckBoxSizeDip,
+        ui::kItemCheckBoxSizeDip);
+}
+
+RectF FileListViewport::GetItemCheckboxHitRectDip(const RectF& item_local_rect_dip) const noexcept {
+    if (view_mode_ == FileExplorerViewMode::Details) {
+        const float col_x = item_local_rect_dip.left - horizontal_scroll_dip_;
+        const float col0_right = col_x + columns_.col_name_width_dip;
+        const float hit_left = col_x + ui::kDetailsCheckBoxHitLeftDip;
+        const float hit_right = (std::min)(
+            col0_right - 2.0f,
+            col_x + ui::kDetailsCheckBoxHitRightDip);
+        if (hit_right <= hit_left) {
+            return {};
+        }
+        return RectF{hit_left, item_local_rect_dip.top, hit_right, item_local_rect_dip.bottom};
+    }
+    return RectF::FromXYWH(
+        item_local_rect_dip.left + 1.0f,
+        item_local_rect_dip.top + 1.0f,
+        ui::kItemCheckBoxSizeDip + 6.0f,
+        ui::kItemCheckBoxSizeDip + 6.0f);
+}
+
+std::optional<size_t> FileListViewport::HitTestItemCheckboxAtViewportPoint(
+    PointF viewport_local_pos_dip) const noexcept {
+    if (!show_item_checkboxes_ || !viewport_ || !snapshot_) {
+        return std::nullopt;
+    }
+    if (viewport_local_pos_dip.y < viewport_->GetHeaderHeight()) {
+        return std::nullopt;
+    }
+    const auto hit_idx = viewport_->HitTestItemAtViewportLocalPoint(viewport_local_pos_dip);
+    if (!hit_idx.has_value() || *hit_idx >= snapshot_->GetVisibleCount()) {
+        return std::nullopt;
+    }
+    const RectF item_rc = viewport_->GetItemViewportLocalRect(*hit_idx);
+    if (item_rc.IsEmpty()) {
+        return std::nullopt;
+    }
+    if (GetItemCheckboxHitRectDip(item_rc).Contains(viewport_local_pos_dip)) {
+        return hit_idx;
+    }
+    return std::nullopt;
+}
+
+void FileListViewport::HandleItemCheckboxClick(size_t display_index, const ui::MouseEvent& event) {
+    CancelSlowRenameTimer();
+    pending_slow_rename_hash_ = 0;
+    pending_slow_rename_down_tick_ms_ = 0;
+
+    if (!snapshot_ || display_index >= snapshot_->GetVisibleCount()) {
+        return;
+    }
+    if (rename_controller_.IsRenaming()) {
+        last_rename_end_msg_time_ = ::GetMessageTime();
+        rename_controller_.CommitCurrentRename();
+    }
+    if (!rename_controller_.IsRenaming()) {
+        RequestFocus();
+    }
+    marquee_base_captured_ = false;
+
+    const DirectoryEntry& entry = snapshot_->GetSortedEntry(display_index);
+    const bool has_shift = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+
+    if (has_shift && selection_anchor_index_.has_value()) {
+        const size_t lo = (std::min)(*selection_anchor_index_, display_index);
+        const size_t hi = (std::max)(*selection_anchor_index_, display_index);
+        for (size_t i = lo; i <= hi && i < snapshot_->GetVisibleCount(); ++i) {
+            selected_id_hashes_.insert(snapshot_->GetSortedEntry(i).id_hash);
+        }
+        focused_display_index_ = display_index;
+    } else {
+        if (selected_id_hashes_.contains(entry.id_hash)) {
+            selected_id_hashes_.erase(entry.id_hash);
+        } else {
+            selected_id_hashes_.insert(entry.id_hash);
+        }
+        focused_display_index_ = display_index;
+        selection_anchor_index_ = display_index;
+    }
+
+    NotifySelectionChanged();
+    Invalidate();
+}
+
+void FileListViewport::ToggleSelectAllFromHeader() {
+    if (!snapshot_ || snapshot_->GetVisibleCount() == 0) {
+        return;
+    }
+    const size_t total_vis = snapshot_->GetVisibleCount();
+    if (selected_id_hashes_.size() >= total_vis) {
+        ClearSelection();
+    } else {
+        SelectAll();
+    }
+}
+
+void FileListViewport::UpdateHoveredItemCheckbox(PointF viewport_local_pos_dip) {
+    std::optional<size_t> next_cb;
+    if (show_item_checkboxes_ && !IsPointInDetailsRightBlankZone(viewport_local_pos_dip)) {
+        next_cb = HitTestItemCheckboxAtViewportPoint(viewport_local_pos_dip);
+    }
+    if (next_cb != hovered_checkbox_index_) {
+        hovered_checkbox_index_ = next_cb;
+        Invalidate();
+    }
 }
 
 std::optional<size_t> FileListViewport::HitTestHeaderDividerIndex(
@@ -2187,8 +2473,9 @@ void FileListViewport::OnMouseMove(ui::MouseEvent& event) {
         }
         if (div_idx.has_value()) {
             SetCursor(ui::CursorType::SizeWE);
-            if (hovered_header_col_.has_value()) {
+            if (hovered_header_col_.has_value() || hovered_header_checkbox_) {
                 hovered_header_col_.reset();
+                hovered_header_checkbox_ = false;
                 Invalidate();
             }
             event.handled = true;
@@ -2196,8 +2483,19 @@ void FileListViewport::OnMouseMove(ui::MouseEvent& event) {
         }
 
         SetCursor(ui::CursorType::Arrow);
+        const bool on_hdr_cb = HitTestHeaderSelectAllCheckbox(pt);
+        if (on_hdr_cb) {
+            if (!hovered_header_checkbox_ || hovered_header_col_.has_value()) {
+                hovered_header_checkbox_ = true;
+                hovered_header_col_.reset();
+                Invalidate();
+            }
+            event.handled = true;
+            return;
+        }
         const auto col_idx = HitTestHeaderColumnIndex(pt);
-        if (col_idx != hovered_header_col_) {
+        if (col_idx != hovered_header_col_ || hovered_header_checkbox_) {
+            hovered_header_checkbox_ = false;
             hovered_header_col_ = col_idx;
             Invalidate();
         }
@@ -2205,9 +2503,10 @@ void FileListViewport::OnMouseMove(ui::MouseEvent& event) {
         return;
     }
 
-    if (hovered_header_col_.has_value() || hovered_divider_col_.has_value()) {
+    if (hovered_header_col_.has_value() || hovered_divider_col_.has_value() || hovered_header_checkbox_) {
         hovered_header_col_.reset();
         hovered_divider_col_.reset();
+        hovered_header_checkbox_ = false;
         Invalidate();
     }
     SetCursor(ui::CursorType::Arrow);
@@ -2224,9 +2523,12 @@ void FileListViewport::OnMouseMove(ui::MouseEvent& event) {
 
 void FileListViewport::OnMouseLeave(ui::MouseEvent& event) {
     (void)event;
-    if (hovered_header_col_.has_value() || hovered_divider_col_.has_value()) {
+    if (hovered_header_col_.has_value() || hovered_divider_col_.has_value() ||
+        hovered_header_checkbox_ || hovered_checkbox_index_.has_value()) {
         hovered_header_col_.reset();
         hovered_divider_col_.reset();
+        hovered_header_checkbox_ = false;
+        hovered_checkbox_index_.reset();
         Invalidate();
     }
     SetCursor(ui::CursorType::Arrow);
@@ -2252,6 +2554,12 @@ void FileListViewport::OnMouseDown(ui::MouseEvent& event) {
             divider_drag_start_x_dip_ = pt.x;
             divider_drag_start_width_dip_ = GetColumnWidthsArray()[*div_idx];
             CaptureMouse();
+            event.handled = true;
+            return;
+        }
+
+        if (HitTestHeaderSelectAllCheckbox(pt)) {
+            ToggleSelectAllFromHeader();
             event.handled = true;
             return;
         }
@@ -2312,6 +2620,11 @@ void FileListViewport::OnMouseDoubleClick(ui::MouseEvent& event) {
         if (div_idx.has_value()) {
             // Double-clicking column divider runs Sampled Top-32 Auto-Fit!
             AutoFitColumnWidthSampled(*div_idx);
+            event.handled = true;
+            return;
+        }
+        if (HitTestHeaderSelectAllCheckbox(pt)) {
+            ToggleSelectAllFromHeader();
             event.handled = true;
             return;
         }
@@ -3121,7 +3434,7 @@ RectF FileListViewport::ComputeInlineRenameEditBoundsLocal(size_t display_index)
     }
     const RectF item_rc = viewport_->GetItemViewportLocalRect(display_index);
     if (view_mode_ == FileExplorerViewMode::Details) {
-        const float left = (std::max)(8.0f, kDetailsTextLeftOffsetDip - horizontal_scroll_dip_ - 4.0f);
+        const float left = (std::max)(8.0f, GetDetailsTextLeftOffsetDip() - horizontal_scroll_dip_ - 4.0f);
         const float right = (std::min)(
             GetBounds().Width() - 16.0f,
             columns_.col_name_width_dip - horizontal_scroll_dip_ - 4.0f);
@@ -3752,9 +4065,32 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
         }
     }
 
+    // Space toggles selection of the focused item (works seamlessly with checkboxes & Ctrl+Arrow)
+    if (!alt && event.virtual_key == VK_SPACE && snapshot_ && snapshot_->GetVisibleCount() > 0) {
+        const size_t count = snapshot_->GetVisibleCount();
+        const size_t idx = (focused_display_index_.has_value() && *focused_display_index_ < count)
+            ? *focused_display_index_
+            : 0;
+        const uint64_t hash = snapshot_->GetSortedEntry(idx).id_hash;
+        if (selected_id_hashes_.contains(hash)) {
+            selected_id_hashes_.erase(hash);
+        } else {
+            selected_id_hashes_.insert(hash);
+        }
+        focused_display_index_ = idx;
+        selection_anchor_index_ = idx;
+        if (viewport_) {
+            viewport_->EnsureItemVisible(idx, false);
+        }
+        NotifySelectionChanged();
+        Invalidate();
+        event.handled = true;
+        return;
+    }
+
     // Arrow key navigation within list/grid (supports 2D Left/Right/Up/Down in Icon Grid views!)
     const bool is_grid = (view_mode_ != FileExplorerViewMode::Details);
-    if (!alt && !ctrl && snapshot_ && snapshot_->GetVisibleCount() > 0 &&
+    if (!alt && snapshot_ && snapshot_->GetVisibleCount() > 0 &&
         (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
          (is_grid && (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT)) ||
          event.virtual_key == VK_HOME || event.virtual_key == VK_END ||
@@ -3796,13 +4132,17 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
         }
 
         focused_display_index_ = next;
-        if (!shift) {
+        if (ctrl && !shift) {
+            // Ctrl+Arrow moves focus cursor without altering existing selections (for Space multi-toggle)
+        } else if (!shift) {
             selection_anchor_index_ = next;
             selected_id_hashes_.clear();
             selected_id_hashes_.insert(snapshot_->GetSortedEntry(next).id_hash);
         } else {
             const size_t anchor = selection_anchor_index_.value_or(0);
-            selected_id_hashes_.clear();
+            if (!ctrl) {
+                selected_id_hashes_.clear();
+            }
             const size_t lo = (std::min)(anchor, next);
             const size_t hi = (std::max)(anchor, next);
             for (size_t i = lo; i <= hi; ++i) {

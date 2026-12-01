@@ -88,6 +88,9 @@ public:
         std::vector<DesktopCellVisualItem> items,
         const DesktopViewState& view_state);
 
+    void SetShowItemCheckboxes(bool show);
+    void SetTabletPosture(bool is_tablet);
+
     void RefreshCellGeometry();
 
     void ClearSelection();
@@ -214,6 +217,11 @@ private:
     void UpdateMarqueeSelection(const RectF& marquee_rect_dip, ui::MarqueeCombineMode mode);
     void StartOutboundDragDrop();
 
+    [[nodiscard]] static RectF GetItemCheckboxVisualRectDip(const RectF& cell_bounds_dip) noexcept;
+    [[nodiscard]] static RectF GetItemCheckboxHitRectDip(const RectF& cell_bounds_dip) noexcept;
+    [[nodiscard]] int32_t HitTestItemCheckboxAtLocalPoint(PointF local_pt_dip) const noexcept;
+    void HandleItemCheckboxClick(int32_t hit_idx, const ui::MouseEvent& event);
+
     void NavigateFocusByArrow(uint32_t virtual_key, bool extend_selection);
     void NavigateFocusHomeOrEnd(bool to_end, bool extend_selection);
     void PerformTypeAheadMatch(wchar_t ch);
@@ -280,6 +288,9 @@ private:
     uint64_t focused_hash_{0};
     uint64_t selection_anchor_hash_{0};
     uint64_t hovered_hash_{0};
+    bool show_item_checkboxes_{false};
+    bool is_tablet_posture_{false};
+    uint64_t hovered_checkbox_hash_{0};
 
     // Mouse / Drag / Marquee tracking
     ui::MarqueeSelectionBox marquee_box_;

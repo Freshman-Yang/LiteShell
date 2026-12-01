@@ -2,11 +2,13 @@
 #include "DesktopGridView.h"
 #include "common/Hash.h"
 #include "common/I18n.h"
+#include "common/ImeCompat.h"
 #include "core/bus/EventBus.h"
 #include "core/config/ConfigCenter.h"
 #include "core/config/ThemeManager.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
+#include "ui/controls/ItemCheckboxPainter.h"
 #include <cmath>
 #include <cwctype>
 #include <limits>
@@ -363,6 +365,10 @@ DesktopGridView::DesktopGridView(
         view_state_ = state_store_->GetViewState();
     }
     grid_params_ = MakeGridParamsForTier(view_state_.icon_size_tier);
+
+    show_item_checkboxes_ =
+        (ctx_.configCenter != nullptr) ? ctx_.configCenter->GetConfig().file_manager.show_item_checkboxes : false;
+    is_tablet_posture_ = ime_compat::IsTabletPosture();
 
     // Initialize shared F2 InlineRenameController
     rename_controller_ = std::make_unique<shell_view::InlineRenameController>();
@@ -1049,6 +1055,9 @@ void DesktopGridView::SetMonitorItems(
     }
     if (!valid_hashes.contains(hovered_hash_)) {
         hovered_hash_ = 0;
+    }
+    if (!valid_hashes.contains(hovered_checkbox_hash_)) {
+        hovered_checkbox_hash_ = 0;
     }
 
     // Prune stale shortcut drop cache entries and asynchronously resolve new/modified .lnk drop targets
@@ -2102,6 +2111,20 @@ void DesktopGridView::PaintSingleDesktopItem(
             ctx.dc->DrawRoundedRectangle(rrect, accent_brush, 2.0f);
         }
     }
+
+    // 5. Optional item check box (consistent with File Manager icon grid views)
+    if (show_item_checkboxes_ && !is_being_renamed) {
+        const bool is_item_selected = selected_hashes_.contains(vis.item.id_hash);
+        if (is_item_selected || vis.item.id_hash == hovered_hash_ || is_tablet_posture_) {
+            const bool cb_hov = (hovered_checkbox_hash_ == vis.item.id_hash);
+            ui::DrawItemCheckBox(
+                ctx,
+                GetItemCheckboxVisualRectDip(vis.cell_bounds_dip),
+                is_item_selected ? ui::ItemCheckBoxState::Checked : ui::ItemCheckBoxState::Unchecked,
+                cb_hov,
+                item_opacity);
+        }
+    }
 }
 
 void DesktopGridView::OnMouseMove(ui::MouseEvent& event) {
@@ -2211,6 +2234,15 @@ void DesktopGridView::OnMouseMove(ui::MouseEvent& event) {
         InvalidateItemByHash(old_hover);
         InvalidateItemByHash(new_hover);
     }
+
+    const int32_t cb_idx = HitTestItemCheckboxAtLocalPoint(event.local_pos_dip);
+    const uint64_t new_cb_hover = (cb_idx >= 0) ? items_[static_cast<size_t>(cb_idx)].item.id_hash : 0;
+    if (new_cb_hover != hovered_checkbox_hash_) {
+        const uint64_t old_cb_hover = hovered_checkbox_hash_;
+        hovered_checkbox_hash_ = new_cb_hover;
+        InvalidateItemByHash(old_cb_hover);
+        InvalidateItemByHash(new_cb_hover);
+    }
 }
 
 void DesktopGridView::OnMouseLeave(ui::MouseEvent& event) {
@@ -2219,6 +2251,11 @@ void DesktopGridView::OnMouseLeave(ui::MouseEvent& event) {
         const uint64_t old_hover = hovered_hash_;
         hovered_hash_ = 0;
         InvalidateItemByHash(old_hover);
+    }
+    if (hovered_checkbox_hash_ != 0) {
+        const uint64_t old_cb_hover = hovered_checkbox_hash_;
+        hovered_checkbox_hash_ = 0;
+        InvalidateItemByHash(old_cb_hover);
     }
 }
 
@@ -2265,6 +2302,15 @@ void DesktopGridView::OnMouseDown(ui::MouseEvent& event) {
     const int32_t hit_idx = HitTestItemAtLocalPoint(event.local_pos_dip);
     const bool has_ctrl = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl);
     const bool has_shift = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+
+    if (event.button == ui::MouseButton::Left && show_item_checkboxes_) {
+        const int32_t cb_idx = HitTestItemCheckboxAtLocalPoint(event.local_pos_dip);
+        if (cb_idx >= 0) {
+            HandleItemCheckboxClick(cb_idx, event);
+            event.handled = true;
+            return;
+        }
+    }
 
     if (!has_ctrl && on_exclusive_activate_) {
         on_exclusive_activate_(monitor_);
@@ -2546,6 +2592,15 @@ void DesktopGridView::OnMouseDoubleClick(ui::MouseEvent& event) {
     pending_ctrl_deselect_hash_ = 0;
     if (event.button != ui::MouseButton::Left || !view_state_.show_icons) {
         return;
+    }
+
+    if (show_item_checkboxes_) {
+        const int32_t cb_idx = HitTestItemCheckboxAtLocalPoint(event.local_pos_dip);
+        if (cb_idx >= 0) {
+            HandleItemCheckboxClick(cb_idx, event);
+            event.handled = true;
+            return;
+        }
     }
 
     const int32_t hit_idx = HitTestItemAtLocalPoint(event.local_pos_dip);
@@ -3532,6 +3587,34 @@ void DesktopGridView::OnKeyDown(ui::KeyEvent& event) {
             event.handled = true;
             return;
 
+        case VK_SPACE:
+            if (!has_alt && !items_.empty()) {
+                uint64_t target_hash = focused_hash_;
+                if (target_hash == 0) {
+                    target_hash = items_.front().item.id_hash;
+                }
+                bool found = false;
+                for (const auto& vis : items_) {
+                    if (vis.item.id_hash == target_hash) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    target_hash = items_.front().item.id_hash;
+                }
+                if (selected_hashes_.contains(target_hash)) {
+                    selected_hashes_.erase(target_hash);
+                } else {
+                    selected_hashes_.insert(target_hash);
+                }
+                focused_hash_ = target_hash;
+                selection_anchor_hash_ = target_hash;
+                InvalidateItemByHash(target_hash);
+                event.handled = true;
+            }
+            return;
+
         default:
             break;
     }
@@ -4049,7 +4132,118 @@ void DesktopGridView::ClearTransientInteractionStates() {
     pending_ctrl_deselect_hash_ = 0;
     right_button_down_ = false;
     hovered_hash_ = 0;
+    hovered_checkbox_hash_ = 0;
     ClearDragVisualState(false);
+}
+
+void DesktopGridView::SetShowItemCheckboxes(bool show) {
+    if (show_item_checkboxes_ == show) {
+        return;
+    }
+    show_item_checkboxes_ = show;
+    hovered_checkbox_hash_ = 0;
+    Invalidate();
+}
+
+void DesktopGridView::SetTabletPosture(bool is_tablet) {
+    if (is_tablet_posture_ == is_tablet) {
+        return;
+    }
+    is_tablet_posture_ = is_tablet;
+    if (show_item_checkboxes_) {
+        Invalidate();
+    }
+}
+
+RectF DesktopGridView::GetItemCheckboxVisualRectDip(const RectF& cell_bounds_dip) noexcept {
+    return RectF::FromXYWH(
+        cell_bounds_dip.left + 4.0f,
+        cell_bounds_dip.top + 4.0f,
+        ui::kItemCheckBoxSizeDip,
+        ui::kItemCheckBoxSizeDip);
+}
+
+RectF DesktopGridView::GetItemCheckboxHitRectDip(const RectF& cell_bounds_dip) noexcept {
+    return RectF::FromXYWH(
+        cell_bounds_dip.left + 1.0f,
+        cell_bounds_dip.top + 1.0f,
+        ui::kItemCheckBoxSizeDip + 6.0f,
+        ui::kItemCheckBoxSizeDip + 6.0f);
+}
+
+int32_t DesktopGridView::HitTestItemCheckboxAtLocalPoint(PointF local_pt_dip) const noexcept {
+    if (!show_item_checkboxes_ || !view_state_.show_icons) {
+        return -1;
+    }
+    const int32_t hit_idx = HitTestItemAtLocalPoint(local_pt_dip);
+    if (hit_idx < 0 || static_cast<size_t>(hit_idx) >= items_.size()) {
+        return -1;
+    }
+    const auto& vis = items_[static_cast<size_t>(hit_idx)];
+    if (rename_controller_ != nullptr &&
+        rename_controller_->IsRenaming() &&
+        _wcsicmp(rename_controller_->GetActiveTarget().full_path_or_id.c_str(), vis.item.full_path.c_str()) == 0) {
+        return -1;
+    }
+    return GetItemCheckboxHitRectDip(vis.cell_bounds_dip).Contains(local_pt_dip) ? hit_idx : -1;
+}
+
+void DesktopGridView::HandleItemCheckboxClick(int32_t hit_idx, const ui::MouseEvent& event) {
+    CancelSlowRenameTimer();
+    left_click_on_already_selected_ = false;
+    pending_single_select_hash_ = 0;
+    pending_ctrl_deselect_hash_ = 0;
+    pending_slow_rename_hash_ = 0;
+    pending_slow_rename_down_tick_ms_ = 0;
+    drag_armed_ = false;
+    drag_anchor_hash_ = 0;
+    in_internal_drag_ = false;
+
+    if (hit_idx < 0 || static_cast<size_t>(hit_idx) >= items_.size()) {
+        return;
+    }
+
+    const uint64_t hit_hash = items_[static_cast<size_t>(hit_idx)].item.id_hash;
+    const bool has_shift = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+
+    std::vector<uint64_t> dirty_hashes;
+    if (focused_hash_ != 0) {
+        dirty_hashes.push_back(focused_hash_);
+    }
+
+    if (has_shift && selection_anchor_hash_ != 0) {
+        int32_t anchor_idx = -1;
+        for (size_t i = 0; i < items_.size(); ++i) {
+            if (items_[i].item.id_hash == selection_anchor_hash_) {
+                anchor_idx = static_cast<int32_t>(i);
+                break;
+            }
+        }
+        if (anchor_idx >= 0) {
+            const int32_t lo = (std::min)(anchor_idx, hit_idx);
+            const int32_t hi = (std::max)(anchor_idx, hit_idx);
+            for (int32_t k = lo; k <= hi; ++k) {
+                const uint64_t h = items_[static_cast<size_t>(k)].item.id_hash;
+                selected_hashes_.insert(h);
+                dirty_hashes.push_back(h);
+            }
+        } else {
+            selected_hashes_.insert(hit_hash);
+            dirty_hashes.push_back(hit_hash);
+        }
+        focused_hash_ = hit_hash;
+    } else {
+        if (selected_hashes_.contains(hit_hash)) {
+            selected_hashes_.erase(hit_hash);
+        } else {
+            selected_hashes_.insert(hit_hash);
+        }
+        focused_hash_ = hit_hash;
+        selection_anchor_hash_ = hit_hash;
+        dirty_hashes.push_back(hit_hash);
+    }
+
+    InvalidateItemsByHashes(dirty_hashes);
 }
 
 void DesktopGridView::RefreshDesktopAndIconsAsync() {

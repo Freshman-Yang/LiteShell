@@ -48,6 +48,7 @@ open_folder_in_new_window = false               # 窗口内双击子文件夹是
 show_file_extensions = true                     # 全局显示文件扩展名 (与桌面双向同步)
 show_hidden_files = false                       # 全局显示普通隐藏文件 (FILE_ATTRIBUTE_HIDDEN，与桌面双向同步)
 show_super_hidden_files = false                 # 是否显示受保护系统隐藏文件 (HIDDEN | SYSTEM)
+show_item_checkboxes = false                    # 文件管理器与桌面项目复选框开关
 enable_third_party_context_menu = true          # 是否加载第三方 IContextMenu 扩展
 large_selection_threshold = 64                  # 选中项超过此阈值时附加 CMF_OPTIMIZEFORINVOKE 跳过慢速扩展
 slow_extension_timeout_ms = 200                 # 判定慢速右键扩展告警的耗时阈值 (ms)
