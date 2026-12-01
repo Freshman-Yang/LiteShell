@@ -215,7 +215,41 @@ public static class LiteShellDeployWin32 {
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(IntPtr hObject);
+
+    public static IntPtr OpenProcessForQuery(int pid) {
+        if (pid <= 0) return IntPtr.Zero;
+        return OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, (uint)pid);
+    }
+
+    public static long GetProcessExitCodeRaw(IntPtr hProcess) {
+        if (hProcess == IntPtr.Zero) return -1L;
+        uint code = 0;
+        if (!GetExitCodeProcess(hProcess, out code)) {
+            return -1L;
+        }
+        return (long)code;
+    }
+
+    public static string DescribeProcessExitCode(IntPtr hProcess) {
+        if (hProcess == IntPtr.Zero) return "no-handle";
+        uint code = 0;
+        if (!GetExitCodeProcess(hProcess, out code)) {
+            return string.Format("GetExitCodeProcess-err={0}", Marshal.GetLastWin32Error());
+        }
+        if (code == 259u) return "STILL_ACTIVE(259)";
+        return string.Format("{0}(0x{1:X8})", code, code);
+    }
+
+    public static void CloseNativeHandle(IntPtr h) {
+        if (h != IntPtr.Zero) {
+            CloseHandle(h);
+        }
+    }
 
     [DllImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -1354,6 +1388,7 @@ function Start-LiteShellInInteractiveSession {
             }
             Start-Sleep -Milliseconds 100
         }
+        Write-Host "[Launch] ScheduledTask timed out waiting for $procBaseName (6000ms); trying token duplication..." -ForegroundColor Yellow
     } catch {
         Write-Host "[Launch] Register-ScheduledTask de-elevation unavailable ($($_.Exception.Message)); trying token duplication..." -ForegroundColor Yellow
     } finally {
@@ -1545,74 +1580,133 @@ function Test-LiteShellSustainedLiveness {
 
     $selfSessionId = (Get-Process -Id $PID).SessionId
     $canQueryDesktopWindows = ($SessionId -eq $selfSessionId) -and [LiteShellDeployWin32]::IsCurrentThreadOnDefaultDesktop()
-    $appearDeadline = (Get-Date).AddMilliseconds($AppearTimeoutMs)
+    $tStart = Get-Date
+    $appearDeadline = $tStart.AddMilliseconds($AppearTimeoutMs)
     $trackedHostPid = -1
+    $trackedWatchdogPid = -1
+    $hHost = [IntPtr]::Zero
+    $hWatchdog = [IntPtr]::Zero
+    $elevationRequiredCode = 0xC000042CL # STATUS_ELEVATION_REQUIRED (transient uiAccess elevation probe stub)
 
-    while ((Get-Date) -lt $appearDeadline) {
-        $wProcs = @(Get-Process -Name "LiteShell.Watchdog" -ErrorAction SilentlyContinue |
-            Where-Object { $_.SessionId -eq $SessionId })
-        $hProcs = @(Get-Process -Name "LiteShell.Host" -ErrorAction SilentlyContinue |
-            Where-Object { $_.SessionId -eq $SessionId })
+    try {
+        while ($true) {
+            # Phase 1: Wait for Watchdog + Host to appear (and own desktop/tray windows when on Default desktop)
+            while ((Get-Date) -lt $appearDeadline) {
+                $wProcs = @(Get-Process -Name "LiteShell.Watchdog" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.SessionId -eq $SessionId })
+                $hProcs = @(Get-Process -Name "LiteShell.Host" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.SessionId -eq $SessionId })
 
-        $wOk = (-not $RequireWatchdog) -or ($wProcs.Count -gt 0)
-        $hOk = $hProcs.Count -gt 0
-
-        if ($wOk -and $hOk) {
-            if ($canQueryDesktopWindows) {
-                $candidatePid = [uint32]$hProcs[0].Id
-                $ctrlWnd = [LiteShellDeployWin32]::FindWindowByClass("LiteShell_HostControlWnd")
-                $desktopWnd = [LiteShellDeployWin32]::FindWindowByClass("LiteShell_DesktopHostWnd")
-                $trayWnd = [LiteShellDeployWin32]::FindWindowByClass("Shell_TrayWnd")
-
-                $windowsReady = ($ctrlWnd -ne [IntPtr]::Zero) -and ($desktopWnd -ne [IntPtr]::Zero) -and ($trayWnd -ne [IntPtr]::Zero)
-                if ($windowsReady) {
-                    [uint32]$trayOwnerPid = 0
-                    [void][LiteShellDeployWin32]::GetWindowThreadProcessId($trayWnd, [ref]$trayOwnerPid)
-                    if ($trayOwnerPid -ne $candidatePid) {
-                        $windowsReady = $false
-                    }
-                    if ([LiteShellDeployWin32]::FindAllWindowsByClass("Progman").Length -gt 0) {
-                        $windowsReady = $false
-                    }
+                if ($hWatchdog -eq [IntPtr]::Zero -and $wProcs.Count -gt 0) {
+                    $trackedWatchdogPid = [int]$wProcs[0].Id
+                    $hWatchdog = [LiteShellDeployWin32]::OpenProcessForQuery($trackedWatchdogPid)
                 }
 
-                if ($windowsReady) {
-                    $trackedHostPid = [int]$candidatePid
-                    break
+                $wOk = (-not $RequireWatchdog) -or ($wProcs.Count -gt 0)
+                $hOk = $hProcs.Count -gt 0
+
+                if ($wOk -and $hOk) {
+                    if ($canQueryDesktopWindows) {
+                        $ctrlWnd = [LiteShellDeployWin32]::FindWindowByClass("LiteShell_HostControlWnd")
+                        $desktopWnd = [LiteShellDeployWin32]::FindWindowByClass("LiteShell_DesktopHostWnd")
+                        $trayWnd = [LiteShellDeployWin32]::FindWindowByClass("Shell_TrayWnd")
+
+                        $windowsReady = ($ctrlWnd -ne [IntPtr]::Zero) -and ($desktopWnd -ne [IntPtr]::Zero) -and ($trayWnd -ne [IntPtr]::Zero)
+                        $readyPid = -1
+                        if ($windowsReady) {
+                            [uint32]$trayOwnerPid = 0
+                            [void][LiteShellDeployWin32]::GetWindowThreadProcessId($trayWnd, [ref]$trayOwnerPid)
+                            $ownerMatch = @($hProcs | Where-Object { [uint32]$_.Id -eq $trayOwnerPid })
+                            if ($ownerMatch.Count -eq 0 -or [LiteShellDeployWin32]::FindAllWindowsByClass("Progman").Length -gt 0) {
+                                $windowsReady = $false
+                            } else {
+                                $readyPid = [int]$trayOwnerPid
+                            }
+                        }
+
+                        if ($windowsReady -and $readyPid -gt 0) {
+                            if ($hHost -ne [IntPtr]::Zero) {
+                                [LiteShellDeployWin32]::CloseNativeHandle($hHost)
+                                $hHost = [IntPtr]::Zero
+                            }
+                            $trackedHostPid = $readyPid
+                            $hHost = [LiteShellDeployWin32]::OpenProcessForQuery($trackedHostPid)
+                            break
+                        }
+                    } else {
+                        # Prefer the newest Host PID in case a transient elevation-probe stub is exiting
+                        $candidate = $hProcs | Sort-Object StartTime -Descending -ErrorAction SilentlyContinue | Select-Object -First 1
+                        if ($null -eq $candidate) { $candidate = $hProcs[0] }
+                        if ($hHost -ne [IntPtr]::Zero) {
+                            [LiteShellDeployWin32]::CloseNativeHandle($hHost)
+                            $hHost = [IntPtr]::Zero
+                        }
+                        $trackedHostPid = [int]$candidate.Id
+                        $hHost = [LiteShellDeployWin32]::OpenProcessForQuery($trackedHostPid)
+                        break
+                    }
                 }
-            } else {
-                $trackedHostPid = $hProcs[0].Id
-                break
+                Start-Sleep -Milliseconds 200
             }
-        }
-        Start-Sleep -Milliseconds 200
-    }
 
-    if ($trackedHostPid -lt 0) {
-        return $false
-    }
-
-    # Verify the exact same Host PID stays alive continuously for $SustainMs and retains Single-Shell Sovereignty
-    $sustainDeadline = (Get-Date).AddMilliseconds($SustainMs)
-    while ((Get-Date) -lt $sustainDeadline) {
-        $wProcs = @(Get-Process -Name "LiteShell.Watchdog" -ErrorAction SilentlyContinue |
-            Where-Object { $_.SessionId -eq $SessionId })
-        $hProcs = @(Get-Process -Name "LiteShell.Host" -ErrorAction SilentlyContinue |
-            Where-Object { $_.SessionId -eq $SessionId -and $_.Id -eq $trackedHostPid })
-
-        $wOk = (-not $RequireWatchdog) -or ($wProcs.Count -gt 0)
-        if (-not $wOk -or $hProcs.Count -eq 0) {
-            return $false
-        }
-        if ($canQueryDesktopWindows) {
-            if ([LiteShellDeployWin32]::FindAllWindowsByClass("Progman").Length -gt 0) {
+            if ($trackedHostPid -lt 0) {
+                $elapsed = [int]((Get-Date) - $tStart).TotalMilliseconds
+                $wCode = [LiteShellDeployWin32]::DescribeProcessExitCode($hWatchdog)
+                $hCode = [LiteShellDeployWin32]::DescribeProcessExitCode($hHost)
+                Write-Host "[Liveness] Phase1 timeout after ${elapsed}ms (canQueryDesktop=$canQueryDesktopWindows) Watchdog=$trackedWatchdogPid($wCode) Host=$trackedHostPid($hCode)" -ForegroundColor Yellow
                 return $false
             }
-        }
-        Start-Sleep -Milliseconds 200
-    }
 
-    return $true
+            $tSustainStart = Get-Date
+            $appearMs = [int]($tSustainStart - $tStart).TotalMilliseconds
+
+            # Phase 2: Verify the exact same Host PID stays alive continuously for $SustainMs and retains Single-Shell Sovereignty
+            $sustainDeadline = $tSustainStart.AddMilliseconds($SustainMs)
+            $retrackStubHost = $false
+            while ((Get-Date) -lt $sustainDeadline) {
+                $wProcs = @(Get-Process -Name "LiteShell.Watchdog" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.SessionId -eq $SessionId })
+                $hAllProcs = @(Get-Process -Name "LiteShell.Host" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.SessionId -eq $SessionId })
+                $hProcs = @($hAllProcs | Where-Object { $_.Id -eq $trackedHostPid })
+
+                $wOk = (-not $RequireWatchdog) -or ($wProcs.Count -gt 0)
+                if (-not $wOk -or $hProcs.Count -eq 0) {
+                    $hRawCode = [LiteShellDeployWin32]::GetProcessExitCodeRaw($hHost)
+                    $isTransientElevationStub = ($hRawCode -eq $elevationRequiredCode) -or ($hHost -eq [IntPtr]::Zero -and $hAllProcs.Count -gt 0)
+                    if ($wOk -and $hProcs.Count -eq 0 -and $isTransientElevationStub -and (Get-Date) -lt $appearDeadline) {
+                        # Ignore transient uiAccess elevation-probe stub (STATUS_ELEVATION_REQUIRED) and re-track the real Host PID
+                        [LiteShellDeployWin32]::CloseNativeHandle($hHost)
+                        $hHost = [IntPtr]::Zero
+                        $trackedHostPid = -1
+                        $retrackStubHost = $true
+                        break
+                    }
+                    $sustainMs = [int]((Get-Date) - $tSustainStart).TotalMilliseconds
+                    $wCode = [LiteShellDeployWin32]::DescribeProcessExitCode($hWatchdog)
+                    $hCode = [LiteShellDeployWin32]::DescribeProcessExitCode($hHost)
+                    Write-Host "[Liveness] Phase2 failed at +${sustainMs}ms (Phase1=${appearMs}ms, canQueryDesktop=$canQueryDesktopWindows): WatchdogAlive=$($wProcs.Count)[PID=$trackedWatchdogPid,Exit=$wCode] HostTrackedAlive=$($hProcs.Count)[PID=$trackedHostPid,Exit=$hCode] AllHostPIDs=($($hAllProcs.Id -join ','))" -ForegroundColor Yellow
+                    return $false
+                }
+                if ($canQueryDesktopWindows) {
+                    $progmCount = [LiteShellDeployWin32]::FindAllWindowsByClass("Progman").Length
+                    if ($progmCount -gt 0) {
+                        $sustainMs = [int]((Get-Date) - $tSustainStart).TotalMilliseconds
+                        Write-Host "[Liveness] Phase2 failed at +${sustainMs}ms: Progman reappeared (count=$progmCount)" -ForegroundColor Yellow
+                        return $false
+                    }
+                }
+                Start-Sleep -Milliseconds 200
+            }
+
+            if (-not $retrackStubHost) {
+                return $true
+            }
+        }
+    } finally {
+        [LiteShellDeployWin32]::CloseNativeHandle($hHost)
+        [LiteShellDeployWin32]::CloseNativeHandle($hWatchdog)
+    }
 }
 
 function Confirm-LiteShellDeployment {

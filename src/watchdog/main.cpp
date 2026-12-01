@@ -619,54 +619,52 @@ int WINAPI wWinMain(
         DWORD last_launch_err = 0;
         bool aborted_by_fallback_hotkey = false;
 
-        // Bounded retry loop (up to 8 attempts over ~4s) around CreateProcessW + ShellExecuteExW.
-        // During early Windows boot/logon, the AppInfo (AIS) RPC service that mints uiAccess="true"
-        // tokens may still be starting; retrying avoids prematurely falling back to explorer.exe.
+        // Bounded retry loop (up to 8 attempts over ~4s) around ShellExecuteExW + CreateProcessW.
+        // Production Host embeds uiAccess="true". Calling ShellExecuteExW first lets Windows AppInfo
+        // mint the Medium+UIAccess token directly without first creating a doomed CreateProcessW
+        // probe process (STATUS_ELEVATION_REQUIRED / 0xC000042C) or spamming UAC/Operational #1,
+        // while keeping Watchdog's PE imports free of shell32.dll and falling back to CreateProcessW
+        // for -NoUIAccess / degraded environments.
         for (uint32_t attempt = 0;
              attempt < ShellInstaller::kHostLaunchMaxAttempts && !launched;
              ++attempt) {
-            std::wstring host_cmd = L"\"" + host_exe.wstring() + L"\"";
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+            sei.lpVerb = L"open";
+            sei.lpFile = host_exe.c_str();
+            sei.lpParameters = nullptr;
+            sei.lpDirectory = sys_dir[0] != L'\0' ? sys_dir : nullptr;
+            sei.nShow = SW_SHOWNORMAL;
 
-            STARTUPINFOW si{};
-            si.cb = sizeof(si);
-
-            launched = ::CreateProcessW(
-                host_exe.c_str(),
-                host_cmd.data(),
-                nullptr,
-                nullptr,
-                FALSE,
-                0,
-                nullptr,
-                sys_dir[0] != L'\0' ? sys_dir : nullptr,
-                &si,
-                &pi);
-
-            if (launched == FALSE) {
+            if (InvokeShellExecuteExDynamic(&sei) != FALSE && sei.hProcess != nullptr) {
+                pi.hProcess = sei.hProcess;
+                pi.dwProcessId = ::GetProcessId(sei.hProcess);
+                launched = TRUE;
+            } else {
                 last_launch_err = ::GetLastError();
+                if (sei.hProcess != nullptr) {
+                    ::CloseHandle(sei.hProcess);
+                }
 
-                // Production Host embeds uiAccess="true". When Watchdog runs as a standard user
-                // (uiAccess="false"), CreateProcessW returns ERROR_ELEVATION_REQUIRED (740);
-                // dynamically invoke ShellExecuteExW (with STA COM initialized) so AppInfo mints
-                // the Medium+UIAccess token while keeping Watchdog's PE imports free of shell32.dll.
-                SHELLEXECUTEINFOW sei{};
-                sei.cbSize = sizeof(sei);
-                sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
-                sei.lpVerb = L"open";
-                sei.lpFile = host_exe.c_str();
-                sei.lpParameters = nullptr;
-                sei.lpDirectory = sys_dir[0] != L'\0' ? sys_dir : nullptr;
-                sei.nShow = SW_SHOWNORMAL;
+                std::wstring host_cmd = L"\"" + host_exe.wstring() + L"\"";
 
-                if (InvokeShellExecuteExDynamic(&sei) != FALSE && sei.hProcess != nullptr) {
-                    pi.hProcess = sei.hProcess;
-                    pi.dwProcessId = ::GetProcessId(sei.hProcess);
-                    launched = TRUE;
-                } else {
+                STARTUPINFOW si{};
+                si.cb = sizeof(si);
+
+                launched = ::CreateProcessW(
+                    host_exe.c_str(),
+                    host_cmd.data(),
+                    nullptr,
+                    nullptr,
+                    FALSE,
+                    0,
+                    nullptr,
+                    sys_dir[0] != L'\0' ? sys_dir : nullptr,
+                    &si,
+                    &pi);
+                if (launched == FALSE) {
                     last_launch_err = ::GetLastError();
-                    if (sei.hProcess != nullptr) {
-                        ::CloseHandle(sei.hProcess);
-                    }
                 }
             }
 
