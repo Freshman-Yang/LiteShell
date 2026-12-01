@@ -1577,6 +1577,33 @@ void BrushAndFontCache::DrawIconGlyph(
         bounds_dip.right,
         bounds_dip.bottom);
 
+    // For partial Wi-Fi signal levels (1..3 bars), paint a subtle full-bar background track
+    // underneath in the same em-box so weak signals remain unmistakably recognizable as Wi-Fi.
+    if (glyph_code == static_cast<wchar_t>(FluentIconGlyph::Wifi1) ||
+        glyph_code == static_cast<wchar_t>(FluentIconGlyph::Wifi2) ||
+        glyph_code == static_cast<wchar_t>(FluentIconGlyph::Wifi3)) {
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> solid_brush;
+        if (SUCCEEDED(brush->QueryInterface(IID_PPV_ARGS(&solid_brush))) && solid_brush) {
+            const D2D1_COLOR_F raw_col = solid_brush->GetColor();
+            const float brush_op = solid_brush->GetOpacity();
+            const ColorRgba track_col{
+                raw_col.r,
+                raw_col.g,
+                raw_col.b,
+                std::clamp(raw_col.a * brush_op * 0.28f, 0.0f, 1.0f)};
+            if (ID2D1SolidColorBrush* track_brush = GetOrCreateSolidBrush(track_col)) {
+                const wchar_t track_str[2] = {static_cast<wchar_t>(FluentIconGlyph::Wifi), L'\0'};
+                render_target->DrawText(
+                    track_str,
+                    1,
+                    icon_format,
+                    layout_rect,
+                    track_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
+    }
+
     render_target->DrawText(
         glyph_str,
         1,

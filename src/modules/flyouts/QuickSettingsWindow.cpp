@@ -1209,12 +1209,16 @@ private:
                 wlan_live = owner_->radio_snapshot_.wlan_ssid;
             }
             wlan_live_tooltip_ = wlan_live;
+            const FluentIconGlyph wlan_glyph =
+                (owner_->radio_snapshot_.wlan_enabled && owner_->radio_snapshot_.wlan_connected)
+                    ? core::ResolveWifiSignalGlyph(owner_->radio_snapshot_.wlan_signal_quality)
+                    : FluentIconGlyph::Wifi;
             draw_conn_card(
                 GetWlanPillRect(metrics),
                 next_conn_focus++,
                 HitKind::WlanCircle,
                 HitKind::WlanRow,
-                FluentIconGlyph::Wifi,
+                wlan_glyph,
                 L"WLAN",
                 wlan_live,
                 owner_->radio_snapshot_.wlan_enabled,
@@ -1665,7 +1669,9 @@ private:
         TileVisualInfo info{};
         switch (id) {
             case SmallTileId::Wlan: {
-                info.glyph = FluentIconGlyph::Wifi;
+                info.glyph = (owner_->radio_snapshot_.wlan_enabled && owner_->radio_snapshot_.wlan_connected)
+                    ? core::ResolveWifiSignalGlyph(owner_->radio_snapshot_.wlan_signal_quality)
+                    : FluentIconGlyph::Wifi;
                 info.is_active = owner_->radio_snapshot_.wlan_enabled;
                 info.has_subview = true;
                 info.split_toggle_and_subview = true;
@@ -2287,6 +2293,12 @@ public:
             owner_->bluetooth_subview_->OnKeyDown(event);
             event.handled = true;
             return;
+        }
+        if (owner_->active_subview_ == QuickSettingsSubView::Wifi && owner_->wifi_subview_) {
+            owner_->wifi_subview_->OnKeyDown(event);
+            if (event.handled) {
+                return;
+            }
         }
         if (owner_->active_subview_ == QuickSettingsSubView::Hotspot && owner_->hotspot_subview_) {
             owner_->hotspot_subview_->OnKeyDown(event);

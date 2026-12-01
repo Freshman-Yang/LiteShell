@@ -1,6 +1,7 @@
 #include "os/pch.h"
 #include "common/ImeCompat.h"
 #include "os/system/FileSystemUtils.h"
+#include "os/services/RadioNetworkService.h"
 #include "host/ShellHostApp.h"
 #include <dbghelp.h>
 #include <sddl.h>
@@ -892,6 +893,26 @@ int WINAPI wWinMain(
 
     // 1. Lock working directory to %SystemRoot%\System32 to never block USB drive ejection
     LockWorkingDirectoryToSystem32();
+
+    // 1.5 One-shot elevated helper mode (`LiteShell.Host.exe --net-apply ...`)
+    // Exits immediately after executing the single requested network action (zero UI/mutex/service).
+    {
+        const LPCWSTR early_cmd_line = ::GetCommandLineW();
+        int early_argc = 0;
+        LPWSTR* early_argv = ::CommandLineToArgvW(early_cmd_line, &early_argc);
+        if (early_argv != nullptr && early_argc >= 2 && early_argv[1] != nullptr &&
+            ::_wcsicmp(early_argv[1], L"--net-apply") == 0) {
+            const int rc = liteshell::os::RadioNetworkService::ExecuteElevatedNetApplyCommand(
+                early_argc,
+                early_argv);
+            ::LocalFree(early_argv);
+            return rc;
+        }
+        if (early_argv != nullptr) {
+            ::LocalFree(early_argv);
+        }
+    }
+
     RelaxProcessMandatoryLabelForSameUserWatchdog();
 
     // 2. Enable Per-Monitor DPI Awareness V2 & Crash MiniDump handler

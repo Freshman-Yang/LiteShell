@@ -28,9 +28,9 @@ public:
     inline static constexpr float kHeaderHeightDip = 48.0f;
     inline static constexpr float kFooterHeightDip = 40.0f;
     inline static constexpr float kHorizontalPaddingDip = 16.0f;
-    inline static constexpr float kCollapsedRowHeightDip = 50.0f;
-    inline static constexpr float kExpandedRowHeightDip = 88.0f;
-    inline static constexpr float kRowGapDip = 4.0f;
+    inline static constexpr float kCollapsedRowHeightDip = 56.0f;
+    inline static constexpr float kExpandedRowHeightDip = 96.0f;
+    inline static constexpr float kRowGapDip = 6.0f;
 
     BluetoothSubView();
     ~BluetoothSubView() override;

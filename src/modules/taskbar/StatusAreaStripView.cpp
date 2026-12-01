@@ -1199,7 +1199,7 @@ ID2D1Bitmap1* StatusAreaStripView::ResolvePinnedTrayBitmap(const os::TrayIconEnt
 
 core::FluentIconGlyph StatusAreaStripView::ResolveNetworkGlyph() const noexcept {
     if (net_snapshot_.wlan_supported && net_snapshot_.wlan_enabled && net_snapshot_.wlan_connected) {
-        return core::FluentIconGlyph::Wifi;
+        return core::ResolveWifiSignalGlyph(net_snapshot_.wlan_signal_quality);
     }
     if (net_snapshot_.ethernet_connected) {
         return core::FluentIconGlyph::NetworkEthernet;

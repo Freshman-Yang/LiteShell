@@ -7,6 +7,8 @@
 #include <netlistmgr.h>
 #include <roapi.h>
 #include <wlanapi.h>
+#include <winhttp.h>
+#include <winsvc.h>
 
 #pragma comment(lib, "iphlpapi.lib")
 
@@ -29,6 +31,7 @@ using winrt::Windows::Networking::HostName;
 using winrt::Windows::Networking::HostNameType;
 using winrt::Windows::Networking::Connectivity::ConnectionProfile;
 using winrt::Windows::Networking::Connectivity::NetworkConnectivityLevel;
+using winrt::Windows::Networking::Connectivity::NetworkCostType;
 using winrt::Windows::Networking::Connectivity::NetworkInformation;
 using winrt::Windows::Networking::NetworkOperators::NetworkOperatorTetheringAccessPointConfiguration;
 using winrt::Windows::Networking::NetworkOperators::NetworkOperatorTetheringClient;
@@ -39,6 +42,11 @@ using winrt::Windows::Networking::NetworkOperators::TetheringOperationalState;
 using winrt::Windows::Networking::NetworkOperators::TetheringOperationStatus;
 using winrt::Windows::Networking::NetworkOperators::TetheringWiFiBand;
 
+#ifndef DOT11_AUTH_ALGORITHM_WPA3_ENT_192
+#ifndef DOT11_AUTH_ALGO_WPA3_ENT_192
+#define DOT11_AUTH_ALGO_WPA3_ENT_192 8
+#endif
+#endif
 #ifndef DOT11_AUTH_ALGO_WPA3_SAE
 #define DOT11_AUTH_ALGO_WPA3_SAE 9
 #endif
@@ -214,6 +222,10 @@ struct WlanDynamicApi {
         DWORD(WINAPI*)(HANDLE, const GUID*, LPCWSTR, PVOID, LPWSTR*, PDWORD, PDWORD);
     using PFN_WlanSetProfile =
         DWORD(WINAPI*)(HANDLE, const GUID*, DWORD, LPCWSTR, LPCWSTR, BOOL, PVOID, PDWORD);
+    using PFN_WlanSetProfileEapXmlUserData =
+        DWORD(WINAPI*)(HANDLE, const GUID*, LPCWSTR, DWORD, LPCWSTR, PVOID);
+    using PFN_WlanGetNetworkBssList = DWORD(WINAPI*)(
+        HANDLE, const GUID*, const PDOT11_SSID, DOT11_BSS_TYPE, BOOL, PVOID, PWLAN_BSS_LIST*);
     using PFN_WlanDeleteProfile = DWORD(WINAPI*)(HANDLE, const GUID*, LPCWSTR, PVOID);
     using PFN_WlanConnect = DWORD(WINAPI*)(HANDLE, const GUID*, const PWLAN_CONNECTION_PARAMETERS, PVOID);
     using PFN_WlanDisconnect = DWORD(WINAPI*)(HANDLE, const GUID*, PVOID);
@@ -231,6 +243,8 @@ struct WlanDynamicApi {
     PFN_WlanGetProfileList GetProfileList = nullptr;
     PFN_WlanGetProfile GetProfile = nullptr;
     PFN_WlanSetProfile SetProfile = nullptr;
+    PFN_WlanSetProfileEapXmlUserData SetProfileEapXmlUserData = nullptr;
+    PFN_WlanGetNetworkBssList GetNetworkBssList = nullptr;
     PFN_WlanDeleteProfile DeleteProfile = nullptr;
     PFN_WlanConnect Connect = nullptr;
     PFN_WlanDisconnect Disconnect = nullptr;
@@ -253,6 +267,10 @@ struct WlanDynamicApi {
         GetProfileList = reinterpret_cast<PFN_WlanGetProfileList>(::GetProcAddress(mod, "WlanGetProfileList"));
         GetProfile = reinterpret_cast<PFN_WlanGetProfile>(::GetProcAddress(mod, "WlanGetProfile"));
         SetProfile = reinterpret_cast<PFN_WlanSetProfile>(::GetProcAddress(mod, "WlanSetProfile"));
+        SetProfileEapXmlUserData = reinterpret_cast<PFN_WlanSetProfileEapXmlUserData>(
+            ::GetProcAddress(mod, "WlanSetProfileEapXmlUserData"));
+        GetNetworkBssList = reinterpret_cast<PFN_WlanGetNetworkBssList>(
+            ::GetProcAddress(mod, "WlanGetNetworkBssList"));
         DeleteProfile = reinterpret_cast<PFN_WlanDeleteProfile>(::GetProcAddress(mod, "WlanDeleteProfile"));
         Connect = reinterpret_cast<PFN_WlanConnect>(::GetProcAddress(mod, "WlanConnect"));
         Disconnect = reinterpret_cast<PFN_WlanDisconnect>(::GetProcAddress(mod, "WlanDisconnect"));
@@ -271,6 +289,265 @@ struct WlanDynamicApi {
         return OpenHandle && CloseHandle && EnumInterfaces && FreeMemory;
     }
 };
+
+constexpr wchar_t kDefaultCaptivePortalUrl[] = L"http://www.msftconnecttest.com/redirect";
+
+struct WinHttpDynamicApi {
+    HMODULE mod = nullptr;
+
+    using PFN_WinHttpOpen = HINTERNET(WINAPI*)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+    using PFN_WinHttpSetTimeouts = BOOL(WINAPI*)(HINTERNET, int, int, int, int);
+    using PFN_WinHttpConnect = HINTERNET(WINAPI*)(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD);
+    using PFN_WinHttpOpenRequest =
+        HINTERNET(WINAPI*)(HINTERNET, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR*, DWORD);
+    using PFN_WinHttpSetOption = BOOL(WINAPI*)(HINTERNET, DWORD, LPVOID, DWORD);
+    using PFN_WinHttpSendRequest =
+        BOOL(WINAPI*)(HINTERNET, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR);
+    using PFN_WinHttpReceiveResponse = BOOL(WINAPI*)(HINTERNET, LPVOID);
+    using PFN_WinHttpQueryHeaders =
+        BOOL(WINAPI*)(HINTERNET, DWORD, LPCWSTR, LPVOID, LPDWORD, LPDWORD);
+    using PFN_WinHttpQueryDataAvailable = BOOL(WINAPI*)(HINTERNET, LPDWORD);
+    using PFN_WinHttpReadData = BOOL(WINAPI*)(HINTERNET, LPVOID, DWORD, LPDWORD);
+    using PFN_WinHttpCloseHandle = BOOL(WINAPI*)(HINTERNET);
+
+    PFN_WinHttpOpen Open = nullptr;
+    PFN_WinHttpSetTimeouts SetTimeouts = nullptr;
+    PFN_WinHttpConnect Connect = nullptr;
+    PFN_WinHttpOpenRequest OpenRequest = nullptr;
+    PFN_WinHttpSetOption SetOption = nullptr;
+    PFN_WinHttpSendRequest SendRequest = nullptr;
+    PFN_WinHttpReceiveResponse ReceiveResponse = nullptr;
+    PFN_WinHttpQueryHeaders QueryHeaders = nullptr;
+    PFN_WinHttpQueryDataAvailable QueryDataAvailable = nullptr;
+    PFN_WinHttpReadData ReadData = nullptr;
+    PFN_WinHttpCloseHandle CloseHandle = nullptr;
+
+    WinHttpDynamicApi() noexcept {
+        mod = ::LoadLibraryExW(L"winhttp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (mod == nullptr) {
+            return;
+        }
+        Open = reinterpret_cast<PFN_WinHttpOpen>(::GetProcAddress(mod, "WinHttpOpen"));
+        SetTimeouts = reinterpret_cast<PFN_WinHttpSetTimeouts>(::GetProcAddress(mod, "WinHttpSetTimeouts"));
+        Connect = reinterpret_cast<PFN_WinHttpConnect>(::GetProcAddress(mod, "WinHttpConnect"));
+        OpenRequest = reinterpret_cast<PFN_WinHttpOpenRequest>(::GetProcAddress(mod, "WinHttpOpenRequest"));
+        SetOption = reinterpret_cast<PFN_WinHttpSetOption>(::GetProcAddress(mod, "WinHttpSetOption"));
+        SendRequest = reinterpret_cast<PFN_WinHttpSendRequest>(::GetProcAddress(mod, "WinHttpSendRequest"));
+        ReceiveResponse =
+            reinterpret_cast<PFN_WinHttpReceiveResponse>(::GetProcAddress(mod, "WinHttpReceiveResponse"));
+        QueryHeaders = reinterpret_cast<PFN_WinHttpQueryHeaders>(::GetProcAddress(mod, "WinHttpQueryHeaders"));
+        QueryDataAvailable =
+            reinterpret_cast<PFN_WinHttpQueryDataAvailable>(::GetProcAddress(mod, "WinHttpQueryDataAvailable"));
+        ReadData = reinterpret_cast<PFN_WinHttpReadData>(::GetProcAddress(mod, "WinHttpReadData"));
+        CloseHandle = reinterpret_cast<PFN_WinHttpCloseHandle>(::GetProcAddress(mod, "WinHttpCloseHandle"));
+    }
+
+    ~WinHttpDynamicApi() noexcept {
+        if (mod != nullptr) {
+            ::FreeLibrary(mod);
+        }
+    }
+
+    WinHttpDynamicApi(const WinHttpDynamicApi&) = delete;
+    WinHttpDynamicApi& operator=(const WinHttpDynamicApi&) = delete;
+
+    [[nodiscard]] bool IsValid() const noexcept {
+        return Open && SetTimeouts && Connect && OpenRequest && SetOption && SendRequest &&
+               ReceiveResponse && QueryHeaders && QueryDataAvailable && ReadData && CloseHandle;
+    }
+};
+
+[[nodiscard]] bool ProbeCaptivePortalHttp(std::wstring& out_portal_url) noexcept {
+    out_portal_url.clear();
+    WinHttpDynamicApi http;
+    if (!http.IsValid()) {
+        return false;
+    }
+
+    struct WinHttpHandleGuard {
+        const WinHttpDynamicApi& api;
+        HINTERNET handle = nullptr;
+        ~WinHttpHandleGuard() noexcept {
+            if (handle != nullptr) {
+                (void)api.CloseHandle(handle);
+            }
+        }
+    };
+
+    HINTERNET session = http.Open(
+        L"Microsoft NCSI",
+        WINHTTP_ACCESS_TYPE_NO_PROXY,
+        WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS,
+        0);
+    if (session == nullptr) {
+        session = http.Open(
+            L"Microsoft NCSI",
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            0);
+    }
+    if (session == nullptr) {
+        return false;
+    }
+    WinHttpHandleGuard session_guard{http, session};
+
+    (void)http.SetTimeouts(session, 2000, 2500, 2000, 2500);
+
+    HINTERNET connect = http.Connect(session, L"www.msftconnecttest.com", INTERNET_DEFAULT_HTTP_PORT, 0);
+    if (connect == nullptr) {
+        return false;
+    }
+    WinHttpHandleGuard connect_guard{http, connect};
+
+    HINTERNET request = http.OpenRequest(
+        connect,
+        L"GET",
+        L"/connecttest.txt",
+        nullptr,
+        WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES,
+        0);
+    if (request == nullptr) {
+        return false;
+    }
+    WinHttpHandleGuard request_guard{http, request};
+
+    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    (void)http.SetOption(
+        request,
+        WINHTTP_OPTION_REDIRECT_POLICY,
+        &redirect_policy,
+        sizeof(redirect_policy));
+
+    if (!http.SendRequest(
+            request,
+            WINHTTP_NO_ADDITIONAL_HEADERS,
+            0,
+            WINHTTP_NO_REQUEST_DATA,
+            0,
+            0,
+            0)) {
+        return false;
+    }
+
+    if (!http.ReceiveResponse(request, nullptr)) {
+        return false;
+    }
+
+    DWORD status_code = 0;
+    DWORD status_size = sizeof(status_code);
+    if (!http.QueryHeaders(
+            request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &status_code,
+            &status_size,
+            WINHTTP_NO_HEADER_INDEX)) {
+        return false;
+    }
+
+    if (status_code == 301 || status_code == 302 || status_code == 303 ||
+        status_code == 307 || status_code == 308) {
+        DWORD loc_bytes = 0;
+        (void)http.QueryHeaders(
+            request,
+            WINHTTP_QUERY_LOCATION,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            nullptr,
+            &loc_bytes,
+            WINHTTP_NO_HEADER_INDEX);
+        if (loc_bytes >= sizeof(wchar_t) && loc_bytes <= 8192u) {
+            std::wstring loc((loc_bytes / sizeof(wchar_t)) + 1u, L'\0');
+            DWORD buf_bytes = static_cast<DWORD>(loc.size() * sizeof(wchar_t));
+            if (http.QueryHeaders(
+                    request,
+                    WINHTTP_QUERY_LOCATION,
+                    WINHTTP_HEADER_NAME_BY_INDEX,
+                    loc.data(),
+                    &buf_bytes,
+                    WINHTTP_NO_HEADER_INDEX)) {
+                size_t chars = buf_bytes / sizeof(wchar_t);
+                while (chars > 0 && loc[chars - 1] == L'\0') {
+                    --chars;
+                }
+                loc.resize(chars);
+                size_t start = 0;
+                while (start < loc.size() &&
+                       (loc[start] == L' ' || loc[start] == L'\t' ||
+                        loc[start] == L'\r' || loc[start] == L'\n')) {
+                    ++start;
+                }
+                size_t end = loc.size();
+                while (end > start &&
+                       (loc[end - 1] == L' ' || loc[end - 1] == L'\t' ||
+                        loc[end - 1] == L'\r' || loc[end - 1] == L'\n')) {
+                    --end;
+                }
+                if (end > start) {
+                    std::wstring trimmed = loc.substr(start, end - start);
+                    if ((trimmed.size() >= 7 && ::_wcsnicmp(trimmed.c_str(), L"http://", 7) == 0) ||
+                        (trimmed.size() >= 8 && ::_wcsnicmp(trimmed.c_str(), L"https://", 8) == 0)) {
+                        out_portal_url = std::move(trimmed);
+                        return true;
+                    }
+                }
+            }
+        }
+        out_portal_url = kDefaultCaptivePortalUrl;
+        return true;
+    }
+
+    if (status_code == 200) {
+        constexpr size_t kMaxBodyBytes = 512u;
+        std::string body;
+        body.reserve(kMaxBodyBytes);
+        while (body.size() < kMaxBodyBytes) {
+            DWORD avail = 0;
+            if (!http.QueryDataAvailable(request, &avail) || avail == 0) {
+                break;
+            }
+            const DWORD to_read = static_cast<DWORD>(
+                (std::min)(static_cast<size_t>(avail), kMaxBodyBytes - body.size()));
+            if (to_read == 0) {
+                break;
+            }
+            const size_t prev_size = body.size();
+            body.resize(prev_size + to_read);
+            DWORD bytes_read = 0;
+            if (!http.ReadData(request, body.data() + prev_size, to_read, &bytes_read)) {
+                body.resize(prev_size);
+                return false;
+            }
+            body.resize(prev_size + bytes_read);
+            if (bytes_read == 0) {
+                break;
+            }
+        }
+
+        size_t start = 0;
+        while (start < body.size() &&
+               (body[start] == ' ' || body[start] == '\t' ||
+                body[start] == '\r' || body[start] == '\n')) {
+            ++start;
+        }
+        size_t end = body.size();
+        while (end > start &&
+               (body[end - 1] == ' ' || body[end - 1] == '\t' ||
+                body[end - 1] == '\r' || body[end - 1] == '\n')) {
+            --end;
+        }
+        const std::string_view trimmed(body.data() + start, end - start);
+        if (trimmed != "Microsoft Connect Test") {
+            out_portal_url = kDefaultCaptivePortalUrl;
+            return true;
+        }
+        return false;
+    }
+
+    return false;
+}
 
 [[nodiscard]] std::wstring DecodeDot11Ssid(const DOT11_SSID& dot11_ssid) noexcept {
     if (dot11_ssid.uSSIDLength == 0 || dot11_ssid.uSSIDLength > DOT11_SSID_MAX_LENGTH) {
@@ -445,6 +722,1271 @@ struct WlanDynamicApi {
         wlan.FreeMemory(profile_xml);
     }
     return is_auto;
+}
+
+[[nodiscard]] constexpr bool IsEnterpriseAuthAlgo(uint32_t auth_algo) noexcept {
+    return auth_algo == static_cast<uint32_t>(DOT11_AUTH_ALGO_RSNA) ||
+           auth_algo == static_cast<uint32_t>(DOT11_AUTH_ALGO_WPA) ||
+           auth_algo == static_cast<uint32_t>(DOT11_AUTH_ALGO_WPA3_ENT) ||
+           auth_algo == static_cast<uint32_t>(DOT11_AUTH_ALGO_WPA3_ENT_192);
+}
+
+[[nodiscard]] bool EqualsAsciiIgnoreCase(std::wstring_view a, std::wstring_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        wchar_t ca = a[i];
+        wchar_t cb = b[i];
+        if (ca >= L'A' && ca <= L'Z') {
+            ca = static_cast<wchar_t>(ca + (L'a' - L'A'));
+        }
+        if (cb >= L'A' && cb <= L'Z') {
+            cb = static_cast<wchar_t>(cb + (L'a' - L'A'));
+        }
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::wstring_view ExtractXmlTagText(
+    std::wstring_view xml,
+    std::wstring_view open_tag,
+    std::wstring_view close_tag) noexcept {
+    const size_t open_pos = xml.find(open_tag);
+    if (open_pos == std::wstring_view::npos) {
+        return {};
+    }
+    const size_t val_start = open_pos + open_tag.size();
+    const size_t close_pos = xml.find(close_tag, val_start);
+    if (close_pos == std::wstring_view::npos) {
+        return {};
+    }
+    return TrimWhitespaceView(xml.substr(val_start, close_pos - val_start));
+}
+
+[[nodiscard]] std::wstring UnescapeXmlText(std::wstring_view raw) {
+    if (raw.find(L'&') == std::wstring_view::npos) {
+        return std::wstring(raw);
+    }
+    std::wstring out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == L'&') {
+            const std::wstring_view rest = raw.substr(i);
+            if (rest.starts_with(L"&amp;")) {
+                out.push_back(L'&');
+                i += 4;
+                continue;
+            }
+            if (rest.starts_with(L"&lt;")) {
+                out.push_back(L'<');
+                i += 3;
+                continue;
+            }
+            if (rest.starts_with(L"&gt;")) {
+                out.push_back(L'>');
+                i += 3;
+                continue;
+            }
+            if (rest.starts_with(L"&quot;")) {
+                out.push_back(L'"');
+                i += 5;
+                continue;
+            }
+            if (rest.starts_with(L"&apos;")) {
+                out.push_back(L'\'');
+                i += 5;
+                continue;
+            }
+        }
+        out.push_back(raw[i]);
+    }
+    return out;
+}
+
+[[nodiscard]] std::wstring ParseProfileSsid(
+    std::wstring_view xml,
+    std::wstring_view fallback_profile_name) {
+    const std::wstring_view ssid_block = ExtractXmlTagText(xml, L"<SSID>", L"</SSID>");
+    if (!ssid_block.empty()) {
+        const std::wstring_view name_val = ExtractXmlTagText(ssid_block, L"<name>", L"</name>");
+        if (!name_val.empty()) {
+            return UnescapeXmlText(name_val);
+        }
+    }
+    return std::wstring(fallback_profile_name);
+}
+
+[[nodiscard]] bool ParseProfileIsHidden(std::wstring_view xml) noexcept {
+    const std::wstring_view val = ExtractXmlTagText(xml, L"<nonBroadcast>", L"</nonBroadcast>");
+    return EqualsAsciiIgnoreCase(val, L"true");
+}
+
+[[nodiscard]] std::wstring FormatProfileAuthDisplay(std::wstring_view auth_val) {
+    if (EqualsAsciiIgnoreCase(auth_val, L"WPA3SAE")) {
+        return L"WPA3-Personal";
+    }
+    if (EqualsAsciiIgnoreCase(auth_val, L"WPA2PSK")) {
+        return L"WPA2-Personal";
+    }
+    if (EqualsAsciiIgnoreCase(auth_val, L"WPAPSK")) {
+        return L"WPA-Personal";
+    }
+    if (EqualsAsciiIgnoreCase(auth_val, L"WPA3ENT") ||
+        EqualsAsciiIgnoreCase(auth_val, L"WPA3ENT192")) {
+        return L"WPA3-Enterprise";
+    }
+    if (EqualsAsciiIgnoreCase(auth_val, L"WPA2")) {
+        return L"WPA2-Enterprise";
+    }
+    if (EqualsAsciiIgnoreCase(auth_val, L"WPA")) {
+        return L"WPA-Enterprise";
+    }
+    if (EqualsAsciiIgnoreCase(auth_val, L"OWE")) {
+        return L"OWE";
+    }
+    if (EqualsAsciiIgnoreCase(auth_val, L"open")) {
+        return L"Open";
+    }
+    return std::wstring(auth_val);
+}
+
+[[nodiscard]] bool PatchProfileConnectionModeXml(std::wstring& xml, bool auto_connect) noexcept {
+    const bool current_auto = ParseProfileConnectionModeIsAuto(xml);
+    if (current_auto == auto_connect && xml.find(L"<connectionMode>") != std::wstring::npos) {
+        return false;
+    }
+    const std::wstring_view target_mode = auto_connect ? L"auto" : L"manual";
+    constexpr std::wstring_view kOpenTag = L"<connectionMode>";
+    constexpr std::wstring_view kCloseTag = L"</connectionMode>";
+    const size_t open_pos = xml.find(kOpenTag);
+    if (open_pos != std::wstring::npos) {
+        const size_t val_start = open_pos + kOpenTag.size();
+        const size_t close_pos = xml.find(kCloseTag, val_start);
+        if (close_pos != std::wstring::npos) {
+            xml.replace(val_start, close_pos - val_start, target_mode);
+            return true;
+        }
+        return false;
+    }
+    constexpr std::wstring_view kConnTypeClose = L"</connectionType>";
+    const size_t ct_pos = xml.find(kConnTypeClose);
+    if (ct_pos != std::wstring::npos) {
+        std::wstring inserted = L"\r\n\t<connectionMode>";
+        inserted.append(target_mode);
+        inserted.append(L"</connectionMode>");
+        xml.insert(ct_pos + kConnTypeClose.size(), inserted);
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] std::vector<SavedWifiProfileEntry> EnumerateSavedWifiProfiles(
+    const WlanDynamicApi& wlan,
+    HANDLE client_handle) noexcept {
+    std::vector<SavedWifiProfileEntry> results;
+    if (!wlan.IsValid() || !wlan.GetProfileList || !wlan.GetProfile || client_handle == nullptr) {
+        return results;
+    }
+
+    PWLAN_INTERFACE_INFO_LIST if_list = nullptr;
+    if (wlan.EnumInterfaces(client_handle, nullptr, &if_list) != ERROR_SUCCESS || if_list == nullptr) {
+        return results;
+    }
+
+    for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+        const GUID& if_guid = if_list->InterfaceInfo[i].InterfaceGuid;
+        PWLAN_PROFILE_INFO_LIST prof_list = nullptr;
+        if (wlan.GetProfileList(client_handle, &if_guid, nullptr, &prof_list) != ERROR_SUCCESS ||
+            prof_list == nullptr) {
+            continue;
+        }
+
+        for (DWORD p = 0; p < prof_list->dwNumberOfItems; ++p) {
+            const WLAN_PROFILE_INFO& info = prof_list->ProfileInfo[p];
+            if (info.strProfileName[0] == L'\0') {
+                continue;
+            }
+            std::wstring prof_name(info.strProfileName);
+            const bool duplicate = std::any_of(
+                results.begin(),
+                results.end(),
+                [&](const SavedWifiProfileEntry& e) { return e.profile_name == prof_name; });
+            if (duplicate) {
+                continue;
+            }
+
+            SavedWifiProfileEntry entry{};
+            entry.profile_name = prof_name;
+            entry.ssid = prof_name;
+            entry.is_auto_connect = true;
+            entry.is_group_policy = (info.dwFlags & WLAN_PROFILE_GROUP_POLICY) != 0;
+
+            LPWSTR raw_xml = nullptr;
+            DWORD profile_flags = 0;
+            DWORD granted_access = 0;
+            if (wlan.GetProfile(
+                    client_handle,
+                    &if_guid,
+                    prof_name.c_str(),
+                    nullptr,
+                    &raw_xml,
+                    &profile_flags,
+                    &granted_access) == ERROR_SUCCESS &&
+                raw_xml != nullptr) {
+                const std::wstring_view xml(raw_xml);
+                entry.is_group_policy =
+                    entry.is_group_policy || ((profile_flags & WLAN_PROFILE_GROUP_POLICY) != 0);
+                entry.ssid = ParseProfileSsid(xml, prof_name);
+                entry.is_auto_connect = ParseProfileConnectionModeIsAuto(xml);
+                entry.is_hidden = ParseProfileIsHidden(xml);
+                const std::wstring_view auth_val =
+                    ExtractXmlTagText(xml, L"<authentication>", L"</authentication>");
+                entry.auth_display = FormatProfileAuthDisplay(auth_val);
+                wlan.FreeMemory(raw_xml);
+            }
+
+            results.push_back(std::move(entry));
+        }
+
+        wlan.FreeMemory(prof_list);
+    }
+
+    wlan.FreeMemory(if_list);
+    return results;
+}
+
+[[nodiscard]] std::wstring FormatGuidBracedUpperW(const GUID& guid) {
+    return std::format(
+        L"{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        static_cast<uint32_t>(guid.Data1),
+        static_cast<uint16_t>(guid.Data2),
+        static_cast<uint16_t>(guid.Data3),
+        static_cast<uint8_t>(guid.Data4[0]),
+        static_cast<uint8_t>(guid.Data4[1]),
+        static_cast<uint8_t>(guid.Data4[2]),
+        static_cast<uint8_t>(guid.Data4[3]),
+        static_cast<uint8_t>(guid.Data4[4]),
+        static_cast<uint8_t>(guid.Data4[5]),
+        static_cast<uint8_t>(guid.Data4[6]),
+        static_cast<uint8_t>(guid.Data4[7]));
+}
+
+[[nodiscard]] bool AdapterNameMatchesGuid(const char* adapter_name, const GUID& guid) noexcept {
+    if (adapter_name == nullptr) {
+        return false;
+    }
+    try {
+        const std::string expected = std::format(
+            "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+            static_cast<uint32_t>(guid.Data1),
+            static_cast<uint16_t>(guid.Data2),
+            static_cast<uint16_t>(guid.Data3),
+            static_cast<uint8_t>(guid.Data4[0]),
+            static_cast<uint8_t>(guid.Data4[1]),
+            static_cast<uint8_t>(guid.Data4[2]),
+            static_cast<uint8_t>(guid.Data4[3]),
+            static_cast<uint8_t>(guid.Data4[4]),
+            static_cast<uint8_t>(guid.Data4[5]),
+            static_cast<uint8_t>(guid.Data4[6]),
+            static_cast<uint8_t>(guid.Data4[7]));
+        return ::_stricmp(adapter_name, expected.c_str()) == 0;
+    } catch (...) {
+        return false;
+    }
+}
+
+[[nodiscard]] std::wstring FormatIpv4Address(const SOCKADDR_IN* sin) {
+    if (sin == nullptr) {
+        return {};
+    }
+    const auto& b = sin->sin_addr.S_un.S_un_b;
+    return std::format(L"{}.{}.{}.{}", b.s_b1, b.s_b2, b.s_b3, b.s_b4);
+}
+
+[[nodiscard]] std::wstring FormatIpv6Address(const SOCKADDR_IN6* sin6) {
+    if (sin6 == nullptr) {
+        return {};
+    }
+    const uint8_t* bytes = sin6->sin6_addr.u.Byte;
+    uint16_t words[8]{};
+    for (int i = 0; i < 8; ++i) {
+        words[i] = static_cast<uint16_t>(
+            (static_cast<uint16_t>(bytes[2 * i]) << 8) |
+            static_cast<uint16_t>(bytes[2 * i + 1]));
+    }
+
+    int best_start = -1;
+    int best_len = 0;
+    int cur_start = -1;
+    int cur_len = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (words[i] == 0) {
+            if (cur_start < 0) {
+                cur_start = i;
+                cur_len = 1;
+            } else {
+                ++cur_len;
+            }
+            if (cur_len > best_len) {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+        } else {
+            cur_start = -1;
+            cur_len = 0;
+        }
+    }
+    if (best_len < 2) {
+        best_start = -1;
+        best_len = 0;
+    }
+
+    std::wstring out;
+    out.reserve(40);
+    for (int i = 0; i < 8; ) {
+        if (i == best_start) {
+            out.append(L"::");
+            i += best_len;
+            continue;
+        }
+        if (!out.empty() && out.back() != L':') {
+            out.push_back(L':');
+        }
+        out.append(std::format(L"{:x}", words[i]));
+        ++i;
+    }
+    return out;
+}
+
+[[nodiscard]] bool IsIpv6LinkLocal(const SOCKADDR_IN6* sin6) noexcept {
+    if (sin6 == nullptr) {
+        return false;
+    }
+    const uint8_t* b = sin6->sin6_addr.u.Byte;
+    const uint16_t w0 = static_cast<uint16_t>((static_cast<uint16_t>(b[0]) << 8) | b[1]);
+    return (w0 & 0xFFC0u) == 0xFE80u;
+}
+
+[[nodiscard]] bool IsIpv6WindowsSiteLocalDnsPlaceholder(const SOCKADDR_IN6* sin6) noexcept {
+    if (sin6 == nullptr) {
+        return false;
+    }
+    const uint8_t* b = sin6->sin6_addr.u.Byte;
+    // fec0:0:0:ffff::*
+    return b[0] == 0xFE && b[1] == 0xC0 &&
+           b[2] == 0x00 && b[3] == 0x00 &&
+           b[4] == 0x00 && b[5] == 0x00 &&
+           b[6] == 0xFF && b[7] == 0xFF;
+}
+
+[[nodiscard]] std::wstring FormatMacAddress(const BYTE* addr, ULONG len) {
+    if (addr == nullptr || len == 0) {
+        return {};
+    }
+    std::wstring out;
+    out.reserve(static_cast<size_t>(len) * 3u);
+    for (ULONG i = 0; i < len; ++i) {
+        if (i > 0) {
+            out.push_back(L'-');
+        }
+        out.append(std::format(L"{:02X}", static_cast<unsigned int>(addr[i])));
+    }
+    return out;
+}
+
+[[nodiscard]] std::wstring FormatPhyProtocolText(DOT11_PHY_TYPE phy) {
+    switch (static_cast<uint32_t>(phy)) {
+        case 11u: // dot11_phy_type_eht
+            return L"Wi-Fi 7 (802.11be)";
+        case 10u: // dot11_phy_type_he
+            return L"Wi-Fi 6 (802.11ax)";
+        case static_cast<uint32_t>(dot11_phy_type_vht):
+            return L"Wi-Fi 5 (802.11ac)";
+        case static_cast<uint32_t>(dot11_phy_type_ht):
+            return L"Wi-Fi 4 (802.11n)";
+        case static_cast<uint32_t>(dot11_phy_type_erp):
+            return L"802.11g";
+        case static_cast<uint32_t>(dot11_phy_type_hrdsss):
+            return L"802.11b";
+        case static_cast<uint32_t>(dot11_phy_type_ofdm):
+            return L"802.11a/g";
+        case 9u: // dot11_phy_type_dmg
+            return L"802.11ad";
+        default:
+            return {};
+    }
+}
+
+[[nodiscard]] std::wstring FormatAuthAlgoSecurityText(uint32_t auth_algo) {
+    switch (auth_algo) {
+        case static_cast<uint32_t>(DOT11_AUTH_ALGO_WPA3_SAE):
+            return L"WPA3-Personal";
+        case static_cast<uint32_t>(DOT11_AUTH_ALGO_RSNA_PSK):
+            return L"WPA2-Personal";
+        case static_cast<uint32_t>(DOT11_AUTH_ALGO_WPA_PSK):
+            return L"WPA-Personal";
+        case static_cast<uint32_t>(DOT11_AUTH_ALGO_WPA3_ENT):
+        case static_cast<uint32_t>(DOT11_AUTH_ALGO_WPA3_ENT_192):
+            return L"WPA3-Enterprise";
+        case static_cast<uint32_t>(DOT11_AUTH_ALGO_RSNA):
+            return L"WPA2-Enterprise";
+        case static_cast<uint32_t>(DOT11_AUTH_ALGO_WPA):
+            return L"WPA-Enterprise";
+        case static_cast<uint32_t>(DOT11_AUTH_ALGO_OWE):
+            return L"OWE";
+        case static_cast<uint32_t>(DOT11_AUTH_ALGO_80211_OPEN):
+            return L"Open";
+        case static_cast<uint32_t>(DOT11_AUTH_ALGO_80211_SHARED_KEY):
+            return L"WEP";
+        default:
+            return {};
+    }
+}
+
+[[nodiscard]] WifiConnectionDetails QueryWifiConnectionDetails(
+    const WlanDynamicApi& wlan,
+    HANDLE client_handle,
+    const GUID& if_guid,
+    const std::wstring& connected_ssid) noexcept {
+    WifiConnectionDetails details{};
+    details.ssid = connected_ssid;
+    if (IsZeroGuid(if_guid)) {
+        return details;
+    }
+    try {
+        details.adapter_guid = FormatGuidBracedUpperW(if_guid);
+    } catch (...) {
+    }
+
+    bool have_conn = false;
+    DOT11_MAC_ADDRESS cur_bssid{};
+    DOT11_SSID cur_dot11_ssid{};
+    DOT11_BSS_TYPE cur_bss_type = dot11_BSS_type_infrastructure;
+    BOOL cur_sec_enabled = FALSE;
+
+    if (wlan.IsValid() && wlan.QueryInterface != nullptr && client_handle != nullptr) {
+        DWORD data_size = 0;
+        PVOID data_ptr = nullptr;
+        WLAN_OPCODE_VALUE_TYPE opcode_type = wlan_opcode_value_type_invalid;
+        if (wlan.QueryInterface(
+                client_handle,
+                &if_guid,
+                wlan_intf_opcode_current_connection,
+                nullptr,
+                &data_size,
+                &data_ptr,
+                &opcode_type) == ERROR_SUCCESS &&
+            data_ptr != nullptr) {
+            if (data_size >= sizeof(WLAN_CONNECTION_ATTRIBUTES)) {
+                const auto* conn = static_cast<const WLAN_CONNECTION_ATTRIBUTES*>(data_ptr);
+                have_conn = true;
+                std::memcpy(cur_bssid, conn->wlanAssociationAttributes.dot11Bssid, sizeof(cur_bssid));
+                cur_dot11_ssid = conn->wlanAssociationAttributes.dot11Ssid;
+                cur_bss_type = conn->wlanAssociationAttributes.dot11BssType;
+                cur_sec_enabled = conn->wlanSecurityAttributes.bSecurityEnabled;
+
+                const size_t prof_len = ::wcsnlen(conn->strProfileName, WLAN_MAX_NAME_LENGTH);
+                if (prof_len > 0) {
+                    details.profile_name.assign(conn->strProfileName, prof_len);
+                }
+                if (details.ssid.empty()) {
+                    details.ssid = DecodeDot11Ssid(conn->wlanAssociationAttributes.dot11Ssid);
+                    if (details.ssid.empty() && !details.profile_name.empty()) {
+                        details.ssid = details.profile_name;
+                    }
+                }
+                details.protocol_text = FormatPhyProtocolText(conn->wlanAssociationAttributes.dot11PhyType);
+                details.rx_rate_mbps = conn->wlanAssociationAttributes.ulRxRate / 1000u;
+                details.tx_rate_mbps = conn->wlanAssociationAttributes.ulTxRate / 1000u;
+                details.security_text = FormatAuthAlgoSecurityText(
+                    static_cast<uint32_t>(conn->wlanSecurityAttributes.dot11AuthAlgorithm));
+            }
+            wlan.FreeMemory(data_ptr);
+        }
+
+        // Query current channel number
+        data_size = 0;
+        data_ptr = nullptr;
+        opcode_type = wlan_opcode_value_type_invalid;
+        if (wlan.QueryInterface(
+                client_handle,
+                &if_guid,
+                wlan_intf_opcode_channel_number,
+                nullptr,
+                &data_size,
+                &data_ptr,
+                &opcode_type) == ERROR_SUCCESS &&
+            data_ptr != nullptr) {
+            if (data_size >= sizeof(ULONG)) {
+                details.channel = static_cast<uint32_t>(*static_cast<const ULONG*>(data_ptr));
+            }
+            wlan.FreeMemory(data_ptr);
+        }
+
+        // Match BSSID against BSS list to determine exact band frequency
+        if (have_conn && wlan.GetNetworkBssList != nullptr) {
+            PWLAN_BSS_LIST bss_list = nullptr;
+            DWORD bss_err = wlan.GetNetworkBssList(
+                client_handle,
+                &if_guid,
+                (cur_dot11_ssid.uSSIDLength > 0) ? &cur_dot11_ssid : nullptr,
+                cur_bss_type,
+                cur_sec_enabled,
+                nullptr,
+                &bss_list);
+            if (bss_err != ERROR_SUCCESS || bss_list == nullptr) {
+                bss_list = nullptr;
+                bss_err = wlan.GetNetworkBssList(
+                    client_handle,
+                    &if_guid,
+                    nullptr,
+                    dot11_BSS_type_any,
+                    FALSE,
+                    nullptr,
+                    &bss_list);
+            }
+            if (bss_err == ERROR_SUCCESS && bss_list != nullptr) {
+                for (DWORD b = 0; b < bss_list->dwNumberOfItems; ++b) {
+                    const WLAN_BSS_ENTRY& bss = bss_list->wlanBssEntries[b];
+                    if (std::memcmp(bss.dot11Bssid, cur_bssid, sizeof(cur_bssid)) == 0) {
+                        const ULONG freq_khz = bss.ulChCenterFrequency;
+                        if (freq_khz >= 5900000u) {
+                            details.band_text = L"6 GHz";
+                        } else if (freq_khz >= 4900000u) {
+                            details.band_text = L"5 GHz";
+                        } else if (freq_khz >= 2400000u) {
+                            details.band_text = L"2.4 GHz";
+                        }
+                        break;
+                    }
+                }
+                wlan.FreeMemory(bss_list);
+            }
+        }
+    }
+
+    if (details.band_text.empty() && details.channel > 0) {
+        details.band_text = (details.channel <= 14u) ? L"2.4 GHz" : L"5 GHz";
+    }
+
+    // Query IPv4, IPv6, gateway, DNS, MAC via GetAdaptersAddresses
+    ULONG buf_len = 16384u;
+    std::vector<uint8_t> buf;
+    DWORD ga_err = ERROR_BUFFER_OVERFLOW;
+    for (int attempt = 0; attempt < 3 && ga_err == ERROR_BUFFER_OVERFLOW; ++attempt) {
+        if (buf_len > 2u * 1024u * 1024u) {
+            break;
+        }
+        buf.resize(buf_len);
+        ga_err = ::GetAdaptersAddresses(
+            AF_UNSPEC,
+            GAA_FLAG_INCLUDE_GATEWAYS,
+            nullptr,
+            reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()),
+            &buf_len);
+    }
+
+    if (ga_err == ERROR_SUCCESS && !buf.empty()) {
+        for (PIP_ADAPTER_ADDRESSES adapter = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
+             adapter != nullptr;
+             adapter = adapter->Next) {
+            if (!AdapterNameMatchesGuid(adapter->AdapterName, if_guid)) {
+                continue;
+            }
+
+            if (adapter->PhysicalAddressLength > 0) {
+                details.mac_address =
+                    FormatMacAddress(adapter->PhysicalAddress, adapter->PhysicalAddressLength);
+            }
+
+            // Unicast addresses: first IPv4, prefer global/non-link-local IPv6
+            std::wstring fallback_ipv6;
+            for (const auto* ua = adapter->FirstUnicastAddress;
+                 ua != nullptr;
+                 ua = ua->Next) {
+                if (ua->Address.lpSockaddr == nullptr) {
+                    continue;
+                }
+                const ADDRESS_FAMILY fam = ua->Address.lpSockaddr->sa_family;
+                if (fam == AF_INET && details.ipv4_address.empty()) {
+                    details.ipv4_address = FormatIpv4Address(
+                        reinterpret_cast<const SOCKADDR_IN*>(ua->Address.lpSockaddr));
+                } else if (fam == AF_INET6 && details.ipv6_address.empty()) {
+                    const auto* sin6 = reinterpret_cast<const SOCKADDR_IN6*>(ua->Address.lpSockaddr);
+                    if (!IsIpv6LinkLocal(sin6)) {
+                        details.ipv6_address = FormatIpv6Address(sin6);
+                    } else if (fallback_ipv6.empty()) {
+                        fallback_ipv6 = FormatIpv6Address(sin6);
+                    }
+                }
+            }
+            if (details.ipv6_address.empty() && !fallback_ipv6.empty()) {
+                details.ipv6_address = std::move(fallback_ipv6);
+            }
+
+            // Gateways: first IPv4, fallback IPv6
+            std::wstring fallback_gw6;
+            for (const auto* gw = adapter->FirstGatewayAddress;
+                 gw != nullptr;
+                 gw = gw->Next) {
+                if (gw->Address.lpSockaddr == nullptr) {
+                    continue;
+                }
+                const ADDRESS_FAMILY fam = gw->Address.lpSockaddr->sa_family;
+                if (fam == AF_INET && details.gateway.empty()) {
+                    details.gateway = FormatIpv4Address(
+                        reinterpret_cast<const SOCKADDR_IN*>(gw->Address.lpSockaddr));
+                } else if (fam == AF_INET6 && fallback_gw6.empty()) {
+                    fallback_gw6 = FormatIpv6Address(
+                        reinterpret_cast<const SOCKADDR_IN6*>(gw->Address.lpSockaddr));
+                }
+            }
+            if (details.gateway.empty() && !fallback_gw6.empty()) {
+                details.gateway = std::move(fallback_gw6);
+            }
+
+            // DNS servers: prefer IPv4 then IPv6, up to 3 entries
+            std::vector<std::wstring> dns_v4;
+            std::vector<std::wstring> dns_v6;
+            auto append_unique = [](std::vector<std::wstring>& vec, std::wstring addr) {
+                if (addr.empty()) {
+                    return;
+                }
+                if (std::find(vec.begin(), vec.end(), addr) == vec.end()) {
+                    vec.push_back(std::move(addr));
+                }
+            };
+            for (const auto* dns = adapter->FirstDnsServerAddress;
+                 dns != nullptr;
+                 dns = dns->Next) {
+                if (dns->Address.lpSockaddr == nullptr) {
+                    continue;
+                }
+                const ADDRESS_FAMILY fam = dns->Address.lpSockaddr->sa_family;
+                if (fam == AF_INET) {
+                    append_unique(
+                        dns_v4,
+                        FormatIpv4Address(
+                            reinterpret_cast<const SOCKADDR_IN*>(dns->Address.lpSockaddr)));
+                } else if (fam == AF_INET6) {
+                    const auto* sin6 =
+                        reinterpret_cast<const SOCKADDR_IN6*>(dns->Address.lpSockaddr);
+                    if (!IsIpv6WindowsSiteLocalDnsPlaceholder(sin6)) {
+                        append_unique(dns_v6, FormatIpv6Address(sin6));
+                    }
+                }
+            }
+
+            std::vector<std::wstring> combined_dns;
+            combined_dns.reserve(3);
+            for (const auto& s : dns_v4) {
+                if (combined_dns.size() >= 3u) {
+                    break;
+                }
+                combined_dns.push_back(s);
+            }
+            for (const auto& s : dns_v6) {
+                if (combined_dns.size() >= 3u) {
+                    break;
+                }
+                combined_dns.push_back(s);
+            }
+            for (size_t i = 0; i < combined_dns.size(); ++i) {
+                if (i > 0) {
+                    details.dns_servers.append(L", ");
+                }
+                details.dns_servers.append(combined_dns[i]);
+            }
+
+            break;
+        }
+    }
+
+    // Query network category (Public / Private / DomainAuthenticated) via COM INetworkListManager
+    try {
+        struct ScopedNlmComInit {
+            bool should_uninit = false;
+            bool usable = false;
+            ScopedNlmComInit() noexcept {
+                const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                if (hr == S_OK || hr == S_FALSE) {
+                    should_uninit = true;
+                    usable = true;
+                } else if (hr == RPC_E_CHANGED_MODE) {
+                    should_uninit = false;
+                    usable = true;
+                }
+            }
+            ~ScopedNlmComInit() noexcept {
+                if (should_uninit) {
+                    ::CoUninitialize();
+                }
+            }
+            ScopedNlmComInit(const ScopedNlmComInit&) = delete;
+            ScopedNlmComInit& operator=(const ScopedNlmComInit&) = delete;
+        } com_init;
+
+        if (com_init.usable) {
+            Microsoft::WRL::ComPtr<INetworkListManager> nlm;
+            HRESULT hr = ::CoCreateInstance(
+                CLSID_NetworkListManager, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&nlm));
+            Microsoft::WRL::ComPtr<IEnumNetworkConnections> enum_conn;
+            if (SUCCEEDED(hr) && nlm) {
+                hr = nlm->GetNetworkConnections(&enum_conn);
+            }
+            if (SUCCEEDED(hr) && enum_conn) {
+                for (int guard_idx = 0; guard_idx < 64; ++guard_idx) {
+                    Microsoft::WRL::ComPtr<INetworkConnection> conn;
+                    ULONG fetched = 0;
+                    if (enum_conn->Next(1, conn.ReleaseAndGetAddressOf(), &fetched) != S_OK ||
+                        fetched == 0 || !conn) {
+                        break;
+                    }
+                    VARIANT_BOOL is_conn = VARIANT_FALSE;
+                    if (FAILED(conn->get_IsConnected(&is_conn)) || is_conn == VARIANT_FALSE) {
+                        continue;
+                    }
+                    GUID adapter_id{};
+                    if (FAILED(conn->GetAdapterId(&adapter_id)) || !IsSameGuid(adapter_id, if_guid)) {
+                        continue;
+                    }
+                    Microsoft::WRL::ComPtr<INetwork> net;
+                    if (SUCCEEDED(conn->GetNetwork(&net)) && net) {
+                        NLM_NETWORK_CATEGORY cat = NLM_NETWORK_CATEGORY_PUBLIC;
+                        if (SUCCEEDED(net->GetCategory(&cat))) {
+                            switch (cat) {
+                                case NLM_NETWORK_CATEGORY_PUBLIC:
+                                    details.network_category = WifiNetworkCategory::Public;
+                                    break;
+                                case NLM_NETWORK_CATEGORY_PRIVATE:
+                                    details.network_category = WifiNetworkCategory::Private;
+                                    break;
+                                case NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED:
+                                    details.network_category = WifiNetworkCategory::DomainAuthenticated;
+                                    break;
+                                default:
+                                    details.network_category = WifiNetworkCategory::Unknown;
+                                    break;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    } catch (...) {
+    }
+
+    // Query metered connection status via WinRT ConnectionProfile::GetConnectionCost
+    try {
+        const winrt::guid target_adapter_guid(if_guid);
+        auto inspect_cost = [&](const ConnectionProfile& profile) -> bool {
+            if (!profile || !profile.IsWlanConnectionProfile()) {
+                return false;
+            }
+            auto cost = profile.GetConnectionCost();
+            if (!cost) {
+                return false;
+            }
+            const NetworkCostType ct = cost.NetworkCostType();
+            if (ct == NetworkCostType::Fixed || ct == NetworkCostType::Variable) {
+                details.is_metered = true;
+                details.metered_known = true;
+            } else {
+                // Unrestricted or Unknown -> treat as non-metered and toggleable
+                details.is_metered = false;
+                details.metered_known = true;
+            }
+            if (details.profile_name.empty()) {
+                details.profile_name = std::wstring(profile.ProfileName());
+            }
+            return true;
+        };
+
+        ConnectionProfile matched_by_guid{nullptr};
+        ConnectionProfile matched_by_name{nullptr};
+        if (auto profiles = NetworkInformation::GetConnectionProfiles()) {
+            for (const auto& profile : profiles) {
+                if (!profile || !profile.IsWlanConnectionProfile()) {
+                    continue;
+                }
+                if (profile.GetNetworkConnectivityLevel() == NetworkConnectivityLevel::None) {
+                    continue;
+                }
+                if (auto adapter = profile.NetworkAdapter()) {
+                    if (adapter.NetworkAdapterId() == target_adapter_guid) {
+                        matched_by_guid = profile;
+                        break;
+                    }
+                }
+                if (!matched_by_name && !details.profile_name.empty() &&
+                    std::wstring_view(profile.ProfileName()) == details.profile_name) {
+                    matched_by_name = profile;
+                }
+            }
+        }
+
+        if (matched_by_guid) {
+            (void)inspect_cost(matched_by_guid);
+        } else if (matched_by_name) {
+            (void)inspect_cost(matched_by_name);
+        } else if (ConnectionProfile internet_profile = NetworkInformation::GetInternetConnectionProfile()) {
+            (void)inspect_cost(internet_profile);
+        }
+    } catch (...) {
+    }
+
+    return details;
+}
+
+[[nodiscard]] bool IsValidSafeProfileNameArg(std::wstring_view s) noexcept {
+    if (s.empty() || s.size() > 255u) {
+        return false;
+    }
+    for (wchar_t ch : s) {
+        if (ch < 0x20 || ch == L'"' || ch == L'\r' || ch == L'\n') {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::wstring QuoteWin32CmdArg(std::wstring_view arg) {
+    std::wstring out;
+    out.reserve(arg.size() + 4u);
+    out.push_back(L'"');
+    size_t backslashes = 0;
+    for (wchar_t ch : arg) {
+        if (ch == L'\\') {
+            ++backslashes;
+        } else if (ch == L'"') {
+            out.append(backslashes * 2u + 1u, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            if (backslashes > 0) {
+                out.append(backslashes, L'\\');
+                backslashes = 0;
+            }
+            out.push_back(ch);
+        }
+    }
+    if (backslashes > 0) {
+        out.append(backslashes * 2u, L'\\');
+    }
+    out.push_back(L'"');
+    return out;
+}
+
+[[nodiscard]] bool IsCurrentProcessElevated() noexcept {
+    HANDLE token = nullptr;
+    if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token) || token == nullptr) {
+        return false;
+    }
+    TOKEN_ELEVATION elev{};
+    DWORD ret_len = 0;
+    const BOOL ok = ::GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &ret_len);
+    ::CloseHandle(token);
+    return ok != FALSE && elev.TokenIsElevated != 0;
+}
+
+[[nodiscard]] int ApplyNetworkCategoryInternal(
+    const GUID& adapter_guid,
+    WifiNetworkCategory target_cat) noexcept {
+    if (IsZeroGuid(adapter_guid) ||
+        (target_cat != WifiNetworkCategory::Public && target_cat != WifiNetworkCategory::Private)) {
+        return 1;
+    }
+
+    struct ScopedComInit {
+        bool should_uninit = false;
+        bool usable = false;
+        ScopedComInit() noexcept {
+            const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            if (hr == S_OK || hr == S_FALSE) {
+                should_uninit = true;
+                usable = true;
+            } else if (hr == RPC_E_CHANGED_MODE) {
+                should_uninit = false;
+                usable = true;
+            }
+        }
+        ~ScopedComInit() noexcept {
+            if (should_uninit) {
+                ::CoUninitialize();
+            }
+        }
+        ScopedComInit(const ScopedComInit&) = delete;
+        ScopedComInit& operator=(const ScopedComInit&) = delete;
+    } com_init;
+
+    if (!com_init.usable) {
+        return 1;
+    }
+
+    Microsoft::WRL::ComPtr<INetworkListManager> nlm;
+    HRESULT hr = ::CoCreateInstance(
+        CLSID_NetworkListManager, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&nlm));
+    if (FAILED(hr) || !nlm) {
+        return 1;
+    }
+
+    Microsoft::WRL::ComPtr<IEnumNetworkConnections> enum_conn;
+    hr = nlm->GetNetworkConnections(&enum_conn);
+    if (FAILED(hr) || !enum_conn) {
+        return 1;
+    }
+
+    const NLM_NETWORK_CATEGORY desired = (target_cat == WifiNetworkCategory::Private)
+        ? NLM_NETWORK_CATEGORY_PRIVATE
+        : NLM_NETWORK_CATEGORY_PUBLIC;
+
+    for (int guard_idx = 0; guard_idx < 64; ++guard_idx) {
+        Microsoft::WRL::ComPtr<INetworkConnection> conn;
+        ULONG fetched = 0;
+        if (enum_conn->Next(1, conn.ReleaseAndGetAddressOf(), &fetched) != S_OK ||
+            fetched == 0 || !conn) {
+            break;
+        }
+        VARIANT_BOOL is_conn = VARIANT_FALSE;
+        if (FAILED(conn->get_IsConnected(&is_conn)) || is_conn == VARIANT_FALSE) {
+            continue;
+        }
+        GUID id{};
+        if (FAILED(conn->GetAdapterId(&id)) || !IsSameGuid(id, adapter_guid)) {
+            continue;
+        }
+        Microsoft::WRL::ComPtr<INetwork> net;
+        if (FAILED(conn->GetNetwork(&net)) || !net) {
+            return 1;
+        }
+        NLM_NETWORK_CATEGORY cur_cat = NLM_NETWORK_CATEGORY_PUBLIC;
+        if (SUCCEEDED(net->GetCategory(&cur_cat))) {
+            if (cur_cat == NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED) {
+                return 1;
+            }
+            if (cur_cat == desired) {
+                return 0;
+            }
+        }
+        return SUCCEEDED(net->SetCategory(desired)) ? 0 : 1;
+    }
+
+    return 1;
+}
+
+void EnsureDusmSvcRunningIfNotDisabled() noexcept {
+    struct ScHandleGuard {
+        SC_HANDLE h = nullptr;
+        ~ScHandleGuard() noexcept {
+            if (h != nullptr) {
+                ::CloseServiceHandle(h);
+            }
+        }
+    };
+
+    ScHandleGuard scm{::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+    if (scm.h == nullptr) {
+        return;
+    }
+
+    ScHandleGuard svc{::OpenServiceW(
+        scm.h,
+        L"DusmSvc",
+        SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_START)};
+    if (svc.h == nullptr) {
+        return;
+    }
+
+    SERVICE_STATUS_PROCESS ssp{};
+    DWORD bytes_needed = 0;
+    if (::QueryServiceStatusEx(
+            svc.h,
+            SC_STATUS_PROCESS_INFO,
+            reinterpret_cast<LPBYTE>(&ssp),
+            sizeof(ssp),
+            &bytes_needed) &&
+        ssp.dwCurrentState == SERVICE_RUNNING) {
+        return;
+    }
+
+    DWORD cfg_needed = 0;
+    (void)::QueryServiceConfigW(svc.h, nullptr, 0, &cfg_needed);
+    if (cfg_needed > 0 && cfg_needed <= 65536u) {
+        std::vector<BYTE> cfg_buf(cfg_needed);
+        auto* cfg = reinterpret_cast<LPQUERY_SERVICE_CONFIGW>(cfg_buf.data());
+        if (::QueryServiceConfigW(svc.h, cfg, cfg_needed, &cfg_needed) &&
+            cfg->dwStartType == SERVICE_DISABLED) {
+            return;
+        }
+    }
+
+    bool started_now = false;
+    if (ssp.dwCurrentState == SERVICE_STOPPED || ssp.dwCurrentState == SERVICE_STOP_PENDING) {
+        if (::StartServiceW(svc.h, 0, nullptr)) {
+            started_now = true;
+        } else if (::GetLastError() != ERROR_SERVICE_ALREADY_RUNNING) {
+            return;
+        }
+    }
+
+    for (int i = 0; i < 30; ++i) {
+        if (::QueryServiceStatusEx(
+                svc.h,
+                SC_STATUS_PROCESS_INFO,
+                reinterpret_cast<LPBYTE>(&ssp),
+                sizeof(ssp),
+                &bytes_needed) &&
+            ssp.dwCurrentState == SERVICE_RUNNING) {
+            if (started_now) {
+                ::Sleep(150);
+            }
+            return;
+        }
+        ::Sleep(100);
+    }
+}
+
+[[nodiscard]] std::wstring ResolveInterfaceAliasFromGuid(const GUID& if_guid) noexcept {
+    if (IsZeroGuid(if_guid)) {
+        return {};
+    }
+    NET_LUID luid{};
+    if (::ConvertInterfaceGuidToLuid(&if_guid, &luid) != NO_ERROR) {
+        return {};
+    }
+    wchar_t alias_buf[NDIS_IF_MAX_STRING_SIZE + 1]{};
+    if (::ConvertInterfaceLuidToAlias(&luid, alias_buf, NDIS_IF_MAX_STRING_SIZE + 1) != NO_ERROR) {
+        return {};
+    }
+    std::wstring alias(alias_buf);
+    if (!IsValidSafeProfileNameArg(alias)) {
+        return {};
+    }
+    return alias;
+}
+
+[[nodiscard]] int ApplyWifiMeteredInternal(
+    std::wstring_view profile_name,
+    bool metered,
+    std::wstring_view adapter_guid_str = {}) noexcept {
+    if (!IsValidSafeProfileNameArg(profile_name)) {
+        return 1;
+    }
+
+    EnsureDusmSvcRunningIfNotDisabled();
+
+    wchar_t sys_dir[MAX_PATH]{};
+    const UINT sys_len = ::GetSystemDirectoryW(sys_dir, MAX_PATH);
+    if (sys_len == 0 || sys_len >= MAX_PATH) {
+        return 1;
+    }
+
+    try {
+        std::wstring interface_alias;
+        if (!adapter_guid_str.empty()) {
+            GUID parsed_guid{};
+            const std::wstring guid_copy(adapter_guid_str);
+            if (SUCCEEDED(::CLSIDFromString(guid_copy.c_str(), &parsed_guid))) {
+                interface_alias = ResolveInterfaceAliasFromGuid(parsed_guid);
+            }
+        }
+
+        std::wstring netsh_path(sys_dir, sys_len);
+        netsh_path.append(L"\\netsh.exe");
+
+        std::wstring cmd_line;
+        cmd_line.reserve(netsh_path.size() + profile_name.size() + interface_alias.size() + 80u);
+        cmd_line.push_back(L'"');
+        cmd_line.append(netsh_path);
+        cmd_line.append(L"\" wlan set profileparameter name=\"");
+        cmd_line.append(profile_name);
+        cmd_line.push_back(L'"');
+        if (!interface_alias.empty()) {
+            cmd_line.append(L" interface=\"");
+            cmd_line.append(interface_alias);
+            cmd_line.push_back(L'"');
+        }
+        cmd_line.append(L" cost=");
+        cmd_line.append(metered ? L"Fixed" : L"Unrestricted");
+
+        std::vector<wchar_t> cmd_buf(cmd_line.begin(), cmd_line.end());
+        cmd_buf.push_back(L'\0');
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!::CreateProcessW(
+                netsh_path.c_str(),
+                cmd_buf.data(),
+                nullptr,
+                nullptr,
+                FALSE,
+                CREATE_NO_WINDOW,
+                nullptr,
+                sys_dir,
+                &si,
+                &pi)) {
+            return 1;
+        }
+
+        if (pi.hThread != nullptr) {
+            ::CloseHandle(pi.hThread);
+        }
+        struct ProcessHandleGuard {
+            HANDLE h = nullptr;
+            ~ProcessHandleGuard() noexcept {
+                if (h != nullptr) {
+                    ::CloseHandle(h);
+                }
+            }
+        } proc_guard{pi.hProcess};
+
+        const DWORD wait_res = ::WaitForSingleObject(pi.hProcess, 10000);
+        if (wait_res != WAIT_OBJECT_0) {
+            (void)::TerminateProcess(pi.hProcess, 1);
+            return 1;
+        }
+
+        DWORD exit_code = 1;
+        if (!::GetExitCodeProcess(pi.hProcess, &exit_code)) {
+            return 1;
+        }
+        return (exit_code == 0) ? 0 : 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
+[[nodiscard]] bool RunElevatedSelfNetApply(const std::wstring& params) noexcept {
+    try {
+        std::wstring exe_path(MAX_PATH, L'\0');
+        DWORD len = 0;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            len = ::GetModuleFileNameW(nullptr, exe_path.data(), static_cast<DWORD>(exe_path.size()));
+            if (len == 0) {
+                return false;
+            }
+            if (len < exe_path.size()) {
+                exe_path.resize(len);
+                break;
+            }
+            exe_path.resize(exe_path.size() * 2u);
+        }
+        if (exe_path.empty()) {
+            return false;
+        }
+
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        sei.lpVerb = L"runas";
+        sei.lpFile = exe_path.c_str();
+        sei.lpParameters = params.c_str();
+        sei.nShow = SW_HIDE;
+
+        if (!::ShellExecuteExW(&sei)) {
+            return false;
+        }
+
+        if (sei.hProcess == nullptr) {
+            return false;
+        }
+
+        struct ProcessHandleGuard {
+            HANDLE h = nullptr;
+            ~ProcessHandleGuard() noexcept {
+                if (h != nullptr) {
+                    ::CloseHandle(h);
+                }
+            }
+        } proc_guard{sei.hProcess};
+
+        const DWORD wait_res = ::WaitForSingleObject(sei.hProcess, 15000);
+        if (wait_res != WAIT_OBJECT_0) {
+            return false;
+        }
+
+        DWORD exit_code = 1;
+        if (!::GetExitCodeProcess(sei.hProcess, &exit_code)) {
+            return false;
+        }
+        return exit_code == 0;
+    } catch (...) {
+        return false;
+    }
+}
+
+[[nodiscard]] bool PerformSetWifiNetworkCategory(
+    const std::wstring& adapter_guid_str,
+    WifiNetworkCategory target_category) noexcept {
+    if (adapter_guid_str.empty() ||
+        (target_category != WifiNetworkCategory::Public &&
+         target_category != WifiNetworkCategory::Private)) {
+        return false;
+    }
+
+    GUID adapter_guid{};
+    if (FAILED(::CLSIDFromString(adapter_guid_str.c_str(), &adapter_guid)) ||
+        IsZeroGuid(adapter_guid)) {
+        return false;
+    }
+
+    if (IsCurrentProcessElevated()) {
+        return ApplyNetworkCategoryInternal(adapter_guid, target_category) == 0;
+    }
+
+    try {
+        const std::wstring canonical_guid = FormatGuidBracedUpperW(adapter_guid);
+        const std::wstring params = std::format(
+            L"--net-apply category \"{}\" {}",
+            canonical_guid,
+            (target_category == WifiNetworkCategory::Private) ? L"private" : L"public");
+        return RunElevatedSelfNetApply(params);
+    } catch (...) {
+        return false;
+    }
+}
+
+[[nodiscard]] bool PerformSetWifiMetered(
+    const std::wstring& profile_name,
+    bool metered,
+    const std::wstring& adapter_guid_str = {}) noexcept {
+    if (!IsValidSafeProfileNameArg(profile_name)) {
+        return false;
+    }
+
+    std::wstring canonical_guid;
+    if (!adapter_guid_str.empty()) {
+        GUID parsed_guid{};
+        if (SUCCEEDED(::CLSIDFromString(adapter_guid_str.c_str(), &parsed_guid)) &&
+            !IsZeroGuid(parsed_guid)) {
+            canonical_guid = FormatGuidBracedUpperW(parsed_guid);
+        }
+    }
+
+    if (IsCurrentProcessElevated()) {
+        return ApplyWifiMeteredInternal(profile_name, metered, canonical_guid) == 0;
+    }
+
+    try {
+        std::wstring params = std::format(
+            L"--net-apply metered {} {}",
+            QuoteWin32CmdArg(profile_name),
+            metered ? L"fixed" : L"unrestricted");
+        if (!canonical_guid.empty()) {
+            params.append(L" \"");
+            params.append(canonical_guid);
+            params.push_back(L'"');
+        }
+        return RunElevatedSelfNetApply(params);
+    } catch (...) {
+        return false;
+    }
 }
 
 [[nodiscard]] std::wstring QueryConnectedSsidViaWlanApi(
@@ -794,8 +2336,10 @@ void QueryActiveConnectionsAndWlanInternet(
                                            (!connected_ssid_hint.empty() && ssid == connected_ssid_hint);
                     const uint32_t net_auth = static_cast<uint32_t>(net.dot11DefaultAuthAlgorithm);
                     const uint32_t net_cipher = static_cast<uint32_t>(net.dot11DefaultCipherAlgorithm);
-                    const bool secured = (net.bSecurityEnabled != FALSE) &&
-                                         (net_auth != static_cast<uint32_t>(DOT11_AUTH_ALGO_OWE));
+                    const bool is_enterprise = IsEnterpriseAuthAlgo(net_auth);
+                    const bool secured = is_enterprise ||
+                                         ((net.bSecurityEnabled != FALSE) &&
+                                          (net_auth != static_cast<uint32_t>(DOT11_AUTH_ALGO_OWE)));
                     bool has_profile = ((net.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0) ||
                                        (net.strProfileName[0] != L'\0');
                     std::wstring prof_name = (net.strProfileName[0] != L'\0')
@@ -823,6 +2367,7 @@ void QueryActiveConnectionsAndWlanInternet(
                             existing_it->has_internet = connected_has_internet;
                         }
                         existing_it->is_secured = existing_it->is_secured || secured;
+                        existing_it->is_enterprise = existing_it->is_enterprise || is_enterprise;
                         if (has_profile &&
                             (!existing_it->has_saved_profile || existing_it->profile_name.empty())) {
                             existing_it->has_saved_profile = true;
@@ -843,6 +2388,7 @@ void QueryActiveConnectionsAndWlanInternet(
                         entry.is_connected = connected;
                         entry.has_internet = connected ? connected_has_internet : true;
                         entry.is_secured = secured;
+                        entry.is_enterprise = is_enterprise;
                         entry.has_saved_profile = has_profile;
                         entry.profile_name = std::move(prof_name);
                         if (entry.has_saved_profile && !entry.profile_name.empty()) {
@@ -884,7 +2430,8 @@ void QueryActiveConnectionsAndWlanInternet(
     uint32_t auth_algo,
     uint32_t cipher_algo,
     bool auto_connect,
-    bool include_v4_transition_mode) {
+    bool include_v4_transition_mode,
+    bool is_hidden = false) {
     const std::wstring escaped_ssid = RadioNetworkService::EscapeXmlText(ssid);
     const std::wstring ssid_hex = EncodeUtf8HexUpper(ssid);
 
@@ -928,7 +2475,7 @@ void QueryActiveConnectionsAndWlanInternet(
     }
 
     std::wstring xml;
-    xml.reserve(640);
+    xml.reserve(680);
     xml.append(L"<?xml version=\"1.0\"?>\n");
     xml.append(L"<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">\n");
     xml.append(L"  <name>").append(escaped_ssid).append(L"</name>\n");
@@ -937,7 +2484,11 @@ void QueryActiveConnectionsAndWlanInternet(
         xml.append(L"      <hex>").append(ssid_hex).append(L"</hex>\n");
     }
     xml.append(L"      <name>").append(escaped_ssid).append(L"</name>\n");
-    xml.append(L"    </SSID>\n  </SSIDConfig>\n");
+    xml.append(L"    </SSID>\n");
+    if (is_hidden) {
+        xml.append(L"    <nonBroadcast>true</nonBroadcast>\n");
+    }
+    xml.append(L"  </SSIDConfig>\n");
     xml.append(L"  <connectionType>ESS</connectionType>\n");
     xml.append(auto_connect
                    ? L"  <connectionMode>auto</connectionMode>\n"
@@ -961,6 +2512,140 @@ void QueryActiveConnectionsAndWlanInternet(
     }
     xml.append(L"    </security>\n  </MSM>\n");
     xml.append(L"</WLANProfile>");
+    return xml;
+}
+
+[[nodiscard]] std::wstring BuildEnterprisePeapProfileXml(
+    std::wstring_view ssid,
+    uint32_t auth_algo,
+    uint32_t cipher_algo,
+    bool auto_connect) {
+    const std::wstring escaped_ssid = RadioNetworkService::EscapeXmlText(ssid);
+    const std::wstring ssid_hex = EncodeUtf8HexUpper(ssid);
+
+    std::wstring_view auth_str = L"WPA2";
+    if (auth_algo == static_cast<uint32_t>(DOT11_AUTH_ALGO_WPA3_ENT_192)) {
+        auth_str = L"WPA3ENT192";
+    } else if (auth_algo == static_cast<uint32_t>(DOT11_AUTH_ALGO_WPA3_ENT)) {
+        auth_str = L"WPA3ENT";
+    } else if (auth_algo == static_cast<uint32_t>(DOT11_AUTH_ALGO_WPA)) {
+        auth_str = L"WPA";
+    }
+
+    std::wstring_view enc_str = L"AES";
+    if (cipher_algo == static_cast<uint32_t>(DOT11_CIPHER_ALGO_GCMP_256)) {
+        enc_str = L"GCMP256";
+    } else if (cipher_algo == static_cast<uint32_t>(DOT11_CIPHER_ALGO_TKIP)) {
+        enc_str = L"TKIP";
+    }
+
+    std::wstring xml;
+    xml.reserve(2048);
+    xml.append(L"<?xml version=\"1.0\"?>\n");
+    xml.append(L"<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">\n");
+    xml.append(L"  <name>").append(escaped_ssid).append(L"</name>\n");
+    xml.append(L"  <SSIDConfig>\n    <SSID>\n");
+    if (!ssid_hex.empty()) {
+        xml.append(L"      <hex>").append(ssid_hex).append(L"</hex>\n");
+    }
+    xml.append(L"      <name>").append(escaped_ssid).append(L"</name>\n");
+    xml.append(L"    </SSID>\n  </SSIDConfig>\n");
+    xml.append(L"  <connectionType>ESS</connectionType>\n");
+    xml.append(auto_connect
+                   ? L"  <connectionMode>auto</connectionMode>\n"
+                   : L"  <connectionMode>manual</connectionMode>\n");
+    xml.append(L"  <MSM>\n    <security>\n      <authEncryption>\n");
+    xml.append(L"        <authentication>").append(auth_str).append(L"</authentication>\n");
+    xml.append(L"        <encryption>").append(enc_str).append(L"</encryption>\n");
+    xml.append(L"        <useOneX>true</useOneX>\n");
+    xml.append(L"      </authEncryption>\n");
+    xml.append(L"      <OneX xmlns=\"http://www.microsoft.com/networking/OneX/v1\">\n");
+    xml.append(L"        <authMode>user</authMode>\n");
+    xml.append(L"        <EAPConfig>\n");
+    xml.append(L"          <EapHostConfig xmlns=\"http://www.microsoft.com/provisioning/EapHostConfig\">\n");
+    xml.append(L"            <EapMethod>\n");
+    xml.append(L"              <Type xmlns=\"http://www.microsoft.com/provisioning/EapCommon\">25</Type>\n");
+    xml.append(L"              <VendorId xmlns=\"http://www.microsoft.com/provisioning/EapCommon\">0</VendorId>\n");
+    xml.append(L"              <VendorType xmlns=\"http://www.microsoft.com/provisioning/EapCommon\">0</VendorType>\n");
+    xml.append(L"              <AuthorId xmlns=\"http://www.microsoft.com/provisioning/EapCommon\">0</AuthorId>\n");
+    xml.append(L"            </EapMethod>\n");
+    xml.append(L"            <Config xmlns=\"http://www.microsoft.com/provisioning/EapHostConfig\">\n");
+    xml.append(L"              <Eap xmlns=\"http://www.microsoft.com/provisioning/BaseEapConnectionPropertiesV1\">\n");
+    xml.append(L"                <Type>25</Type>\n");
+    xml.append(L"                <EapType xmlns=\"http://www.microsoft.com/provisioning/MsPeapConnectionPropertiesV1\">\n");
+    xml.append(L"                  <ServerValidation>\n");
+    xml.append(L"                    <DisableUserPromptForServerValidation>false</DisableUserPromptForServerValidation>\n");
+    xml.append(L"                  </ServerValidation>\n");
+    xml.append(L"                  <FastReconnect>true</FastReconnect>\n");
+    xml.append(L"                  <InnerEapOptional>false</InnerEapOptional>\n");
+    xml.append(L"                  <Eap xmlns=\"http://www.microsoft.com/provisioning/BaseEapConnectionPropertiesV1\">\n");
+    xml.append(L"                    <Type>26</Type>\n");
+    xml.append(L"                    <EapType xmlns=\"http://www.microsoft.com/provisioning/MsChapV2ConnectionPropertiesV1\">\n");
+    xml.append(L"                      <UseWinLogonCredentials>false</UseWinLogonCredentials>\n");
+    xml.append(L"                    </EapType>\n");
+    xml.append(L"                  </Eap>\n");
+    xml.append(L"                  <EnableQuarantineChecks>false</EnableQuarantineChecks>\n");
+    xml.append(L"                  <RequireCryptoBinding>false</RequireCryptoBinding>\n");
+    xml.append(L"                </EapType>\n");
+    xml.append(L"              </Eap>\n");
+    xml.append(L"            </Config>\n");
+    xml.append(L"          </EapHostConfig>\n");
+    xml.append(L"        </EAPConfig>\n");
+    xml.append(L"      </OneX>\n");
+    xml.append(L"    </security>\n  </MSM>\n");
+    xml.append(L"</WLANProfile>");
+    return xml;
+}
+
+[[nodiscard]] std::wstring BuildPeapMschapv2UserDataXml(
+    std::wstring_view username,
+    std::wstring_view password) {
+    std::wstring_view domain;
+    std::wstring_view user_only = username;
+    const size_t slash_pos = username.find(L'\\');
+    if (slash_pos != std::wstring_view::npos) {
+        domain = username.substr(0, slash_pos);
+        user_only = username.substr(slash_pos + 1);
+    }
+
+    const std::wstring escaped_routing = RadioNetworkService::EscapeXmlText(username);
+    const std::wstring escaped_user = RadioNetworkService::EscapeXmlText(user_only);
+    const std::wstring escaped_pass = RadioNetworkService::EscapeXmlText(password);
+    const std::wstring escaped_domain = RadioNetworkService::EscapeXmlText(domain);
+
+    std::wstring xml;
+    xml.reserve(1024);
+    xml.append(L"<?xml version=\"1.0\"?>\n");
+    xml.append(
+        L"<EapHostUserCredentials xmlns=\"http://www.microsoft.com/provisioning/EapHostUserCredentials\" "
+        L"xmlns:eapCommon=\"http://www.microsoft.com/provisioning/EapCommon\" "
+        L"xmlns:baseEap=\"http://www.microsoft.com/provisioning/BaseEapMethodUserCredentials\">\n");
+    xml.append(L"  <EapMethod>\n");
+    xml.append(L"    <eapCommon:Type>25</eapCommon:Type>\n");
+    xml.append(L"    <eapCommon:AuthorId>0</eapCommon:AuthorId>\n");
+    xml.append(L"  </EapMethod>\n");
+    xml.append(
+        L"  <Credentials xmlns:eapUser=\"http://www.microsoft.com/provisioning/EapUserPropertiesV1\" "
+        L"xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" "
+        L"xmlns:baseEap=\"http://www.microsoft.com/provisioning/BaseEapUserPropertiesV1\" "
+        L"xmlns:MsPeap=\"http://www.microsoft.com/provisioning/MsPeapUserPropertiesV1\" "
+        L"xmlns:MsChapV2=\"http://www.microsoft.com/provisioning/MsChapV2UserPropertiesV1\">\n");
+    xml.append(L"    <baseEap:Eap>\n");
+    xml.append(L"      <baseEap:Type>25</baseEap:Type>\n");
+    xml.append(L"      <MsPeap:EapType>\n");
+    xml.append(L"        <MsPeap:RoutingIdentity>").append(escaped_routing).append(L"</MsPeap:RoutingIdentity>\n");
+    xml.append(L"        <baseEap:Eap>\n");
+    xml.append(L"          <baseEap:Type>26</baseEap:Type>\n");
+    xml.append(L"          <MsChapV2:EapType>\n");
+    xml.append(L"            <MsChapV2:Username>").append(escaped_user).append(L"</MsChapV2:Username>\n");
+    xml.append(L"            <MsChapV2:Password>").append(escaped_pass).append(L"</MsChapV2:Password>\n");
+    xml.append(L"            <MsChapV2:LogonDomain>").append(escaped_domain).append(L"</MsChapV2:LogonDomain>\n");
+    xml.append(L"          </MsChapV2:EapType>\n");
+    xml.append(L"        </baseEap:Eap>\n");
+    xml.append(L"      </MsPeap:EapType>\n");
+    xml.append(L"    </baseEap:Eap>\n");
+    xml.append(L"  </Credentials>\n");
+    xml.append(L"</EapHostUserCredentials>");
     return xml;
 }
 
@@ -1030,6 +2715,75 @@ void QueryActiveConnectionsAndWlanInternet(
         *out_reason_code = reason;
     }
     return err;
+}
+
+void PerformSetWifiProfileAutoConnect(
+    const std::wstring& profile_name,
+    bool auto_connect) noexcept {
+    if (profile_name.empty()) {
+        return;
+    }
+    WlanDynamicApi wlan;
+    if (!wlan.IsValid() || !wlan.GetProfile || !wlan.SetProfile) {
+        return;
+    }
+
+    DWORD negotiated_ver = 0;
+    HANDLE client_handle = nullptr;
+    if (wlan.OpenHandle(2, nullptr, &negotiated_ver, &client_handle) != ERROR_SUCCESS ||
+        client_handle == nullptr) {
+        return;
+    }
+
+    PWLAN_INTERFACE_INFO_LIST if_list = nullptr;
+    if (wlan.EnumInterfaces(client_handle, nullptr, &if_list) == ERROR_SUCCESS &&
+        if_list != nullptr) {
+        for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+            const GUID& if_guid = if_list->InterfaceInfo[i].InterfaceGuid;
+            LPWSTR raw_xml = nullptr;
+            DWORD profile_flags = 0;
+            DWORD granted_access = 0;
+            if (wlan.GetProfile(
+                    client_handle,
+                    &if_guid,
+                    profile_name.c_str(),
+                    nullptr,
+                    &raw_xml,
+                    &profile_flags,
+                    &granted_access) != ERROR_SUCCESS ||
+                raw_xml == nullptr) {
+                continue;
+            }
+
+            std::wstring updated_xml(raw_xml);
+            wlan.FreeMemory(raw_xml);
+            raw_xml = nullptr;
+
+            if ((profile_flags & WLAN_PROFILE_GROUP_POLICY) != 0) {
+                continue;
+            }
+
+            if (PatchProfileConnectionModeXml(updated_xml, auto_connect)) {
+                const DWORD upd_err =
+                    SetWlanProfileWithFallback(wlan, client_handle, if_guid, updated_xml);
+                if (upd_err == ERROR_SUCCESS && (profile_flags & WLAN_PROFILE_USER) != 0) {
+                    DWORD user_reason = 0;
+                    (void)wlan.SetProfile(
+                        client_handle,
+                        &if_guid,
+                        WLAN_PROFILE_USER,
+                        updated_xml.c_str(),
+                        nullptr,
+                        TRUE,
+                        nullptr,
+                        &user_reason);
+                }
+            }
+        }
+        wlan.FreeMemory(if_list);
+    }
+
+    wlan.CloseHandle(client_handle, nullptr);
 }
 
 struct WifiConnectAttemptSync {
@@ -1346,47 +3100,20 @@ struct WifiConnectOutcome {
             raw_xml = nullptr;
 
             if ((profile_flags & WLAN_PROFILE_GROUP_POLICY) == 0) {
-                const bool current_auto = ParseProfileConnectionModeIsAuto(updated_xml);
-                if (current_auto != auto_connect) {
-                    const std::wstring_view target_mode = auto_connect ? L"auto" : L"manual";
-                    constexpr std::wstring_view kOpenTag = L"<connectionMode>";
-                    constexpr std::wstring_view kCloseTag = L"</connectionMode>";
-                    const size_t open_pos = updated_xml.find(kOpenTag);
-                    bool modified = false;
-                    if (open_pos != std::wstring::npos) {
-                        const size_t val_start = open_pos + kOpenTag.size();
-                        const size_t close_pos = updated_xml.find(kCloseTag, val_start);
-                        if (close_pos != std::wstring::npos) {
-                            updated_xml.replace(val_start, close_pos - val_start, target_mode);
-                            modified = true;
-                        }
-                    } else {
-                        constexpr std::wstring_view kConnTypeClose = L"</connectionType>";
-                        const size_t ct_pos = updated_xml.find(kConnTypeClose);
-                        if (ct_pos != std::wstring::npos) {
-                            std::wstring inserted = L"\r\n\t<connectionMode>";
-                            inserted.append(target_mode);
-                            inserted.append(L"</connectionMode>");
-                            updated_xml.insert(ct_pos + kConnTypeClose.size(), inserted);
-                            modified = true;
-                        }
-                    }
-
-                    if (modified) {
-                        const DWORD upd_err =
-                            SetWlanProfileWithFallback(wlan, client_handle, if_guid, updated_xml);
-                        if (upd_err == ERROR_SUCCESS && (profile_flags & WLAN_PROFILE_USER) != 0) {
-                            DWORD user_reason = 0;
-                            (void)wlan.SetProfile(
-                                client_handle,
-                                &if_guid,
-                                WLAN_PROFILE_USER,
-                                updated_xml.c_str(),
-                                nullptr,
-                                TRUE,
-                                nullptr,
-                                &user_reason);
-                        }
+                if (PatchProfileConnectionModeXml(updated_xml, auto_connect)) {
+                    const DWORD upd_err =
+                        SetWlanProfileWithFallback(wlan, client_handle, if_guid, updated_xml);
+                    if (upd_err == ERROR_SUCCESS && (profile_flags & WLAN_PROFILE_USER) != 0) {
+                        DWORD user_reason = 0;
+                        (void)wlan.SetProfile(
+                            client_handle,
+                            &if_guid,
+                            WLAN_PROFILE_USER,
+                            updated_xml.c_str(),
+                            nullptr,
+                            TRUE,
+                            nullptr,
+                            &user_reason);
                     }
                 }
             }
@@ -1589,6 +3316,637 @@ struct WifiConnectOutcome {
                 wlan_has_inet,
                 dummy_conns);
         }
+    }
+
+    outcome.ok = true;
+    return outcome;
+}
+
+struct WlanConnectWaitResult {
+    bool connected = false;
+    uint32_t complete_rc = 0;
+    uint32_t fail_rc = 0;
+};
+
+[[nodiscard]] WlanConnectWaitResult ExecuteAndWaitWlanConnect(
+    const WlanDynamicApi& wlan,
+    HANDLE client_handle,
+    const GUID& if_guid,
+    const std::wstring& ssid,
+    const std::wstring& profile_name,
+    bool was_connected_to_target,
+    bool require_disconnect_before_match,
+    int timeout_ms,
+    WifiConnectAttemptSync& sync) noexcept {
+    WlanConnectWaitResult result{};
+    {
+        std::lock_guard lock(sync.mutex);
+        sync.attempt_active = true;
+        sync.target_ssid = ssid;
+        sync.target_profile = profile_name;
+        sync.attempt_failed = false;
+        sync.complete_received = false;
+        sync.fail_reason_code = 0;
+        sync.complete_reason_code = 0;
+    }
+
+    struct ActiveAttemptGuard {
+        WifiConnectAttemptSync& s;
+        bool released = false;
+        void Release() noexcept {
+            if (!released) {
+                std::lock_guard lock(s.mutex);
+                s.attempt_active = false;
+                s.target_ssid.clear();
+                s.target_profile.clear();
+                released = true;
+            }
+        }
+        ~ActiveAttemptGuard() noexcept { Release(); }
+    } attempt_guard{sync};
+
+    DOT11_SSID dot11_ssid{};
+    const bool has_dot11 = EncodeDot11SsidUtf8(ssid, dot11_ssid);
+
+    WLAN_CONNECTION_PARAMETERS conn_params{};
+    conn_params.wlanConnectionMode = wlan_connection_mode_profile;
+    conn_params.strProfile = profile_name.c_str();
+    conn_params.pDot11Ssid = has_dot11 ? &dot11_ssid : nullptr;
+    conn_params.pDesiredBssidList = nullptr;
+    conn_params.dot11BssType = dot11_BSS_type_infrastructure;
+    conn_params.dwFlags = 0;
+
+    if (wlan.Connect(client_handle, &if_guid, &conn_params, nullptr) != ERROR_SUCCESS) {
+        attempt_guard.Release();
+        return result;
+    }
+
+    GUID connected_guid{};
+    bool saw_not_connected = !was_connected_to_target;
+    bool complete_received = false;
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!sync.stop_requested.load(std::memory_order_acquire)) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            break;
+        }
+        const auto step_end = (std::min)(deadline, now + std::chrono::milliseconds(200));
+        {
+            std::unique_lock lock(sync.mutex);
+            sync.cv.wait_until(lock, step_end, [&sync]() {
+                return sync.stop_requested.load(std::memory_order_relaxed) ||
+                       sync.complete_received;
+            });
+            complete_received = sync.complete_received;
+            result.complete_rc = sync.complete_reason_code;
+            result.fail_rc = sync.fail_reason_code;
+        }
+
+        if (sync.stop_requested.load(std::memory_order_acquire)) {
+            break;
+        }
+
+        GUID cand_guid{};
+        const std::wstring cur_ssid = QueryConnectedSsidViaWlanApi(nullptr, &cand_guid);
+        if (cur_ssid != ssid) {
+            saw_not_connected = true;
+        }
+
+        if (complete_received) {
+            if (result.complete_rc == WLAN_REASON_CODE_SUCCESS || cur_ssid == ssid) {
+                result.connected = true;
+                connected_guid = !IsZeroGuid(cand_guid) ? cand_guid : if_guid;
+            }
+            break;
+        }
+
+        if (cur_ssid == ssid && (saw_not_connected || !require_disconnect_before_match)) {
+            result.connected = true;
+            connected_guid = !IsZeroGuid(cand_guid) ? cand_guid : if_guid;
+            break;
+        }
+    }
+
+    attempt_guard.Release();
+
+    if (result.connected && !sync.stop_requested.load(std::memory_order_acquire)) {
+        bool wlan_has_inet = false;
+        std::vector<ActiveNetworkConnectionEntry> dummy_conns;
+        QueryActiveConnectionsAndWlanInternet(
+            true,
+            ssid,
+            connected_guid,
+            nullptr,
+            false,
+            false,
+            false,
+            wlan_has_inet,
+            dummy_conns);
+        for (int step = 0;
+             step < 4 && !wlan_has_inet && !sync.stop_requested.load(std::memory_order_acquire);
+             ++step) {
+            {
+                std::unique_lock lock(sync.mutex);
+                sync.cv.wait_for(lock, std::chrono::milliseconds(200), [&sync]() {
+                    return sync.stop_requested.load(std::memory_order_relaxed);
+                });
+            }
+            if (sync.stop_requested.load(std::memory_order_acquire)) {
+                break;
+            }
+            QueryActiveConnectionsAndWlanInternet(
+                true,
+                ssid,
+                connected_guid,
+                nullptr,
+                false,
+                false,
+                false,
+                wlan_has_inet,
+                dummy_conns);
+        }
+    }
+
+    return result;
+}
+
+[[nodiscard]] WifiConnectOutcome PerformHiddenWifiConnect(
+    const std::wstring& ssid,
+    const std::optional<std::wstring>& password_opt,
+    HiddenWifiSecurity security,
+    bool auto_connect,
+    WifiConnectAttemptSync& sync) noexcept {
+    WifiConnectOutcome outcome{};
+    if (ssid.empty()) {
+        return outcome;
+    }
+
+    auto make_generic_fail_msg = []() -> std::wstring {
+        return TrZhEnC(L"无法连接到此隐藏网络", L"Can't connect to this hidden network");
+    };
+    auto make_invalid_pw_msg = []() -> std::wstring {
+        return TrZhEnC(
+            L"密码长度或格式无效（需至少 8 个字符）",
+            L"Invalid password format (at least 8 characters required)");
+    };
+    auto make_wrong_key_msg = []() -> std::wstring {
+        return TrZhEnC(
+            L"网络安全密钥不正确，请重试",
+            L"Incorrect network security key, please try again");
+    };
+
+    uint32_t eff_auth_algo = static_cast<uint32_t>(DOT11_AUTH_ALGO_RSNA_PSK);
+    uint32_t eff_cipher_algo = static_cast<uint32_t>(DOT11_CIPHER_ALGO_CCMP);
+    bool supplied_pw = false;
+    std::optional<std::wstring_view> pw_view = std::nullopt;
+
+    switch (security) {
+        case HiddenWifiSecurity::Wpa3Personal:
+            eff_auth_algo = static_cast<uint32_t>(DOT11_AUTH_ALGO_WPA3_SAE);
+            eff_cipher_algo = static_cast<uint32_t>(DOT11_CIPHER_ALGO_CCMP);
+            if (password_opt.has_value() && !password_opt->empty()) {
+                supplied_pw = true;
+                pw_view = *password_opt;
+            }
+            break;
+        case HiddenWifiSecurity::Open:
+            eff_auth_algo = static_cast<uint32_t>(DOT11_AUTH_ALGO_80211_OPEN);
+            eff_cipher_algo = static_cast<uint32_t>(DOT11_CIPHER_ALGO_NONE);
+            supplied_pw = false;
+            pw_view = std::nullopt;
+            break;
+        case HiddenWifiSecurity::Wpa2Personal:
+        default:
+            eff_auth_algo = static_cast<uint32_t>(DOT11_AUTH_ALGO_RSNA_PSK);
+            eff_cipher_algo = static_cast<uint32_t>(DOT11_CIPHER_ALGO_CCMP);
+            if (password_opt.has_value() && !password_opt->empty()) {
+                supplied_pw = true;
+                pw_view = *password_opt;
+            }
+            break;
+    }
+
+    if (security != HiddenWifiSecurity::Open && !supplied_pw) {
+        outcome.is_error = true;
+        outcome.auth_failed = true;
+        outcome.status_msg = make_invalid_pw_msg();
+        return outcome;
+    }
+
+    WlanDynamicApi wlan;
+    if (!wlan.IsValid() || !wlan.Connect || !wlan.SetProfile) {
+        outcome.is_error = true;
+        outcome.status_msg = make_generic_fail_msg();
+        return outcome;
+    }
+
+    const bool was_connected_to_target = (QueryConnectedSsidViaWlanApi() == ssid);
+
+    DWORD negotiated_ver = 0;
+    HANDLE client_handle = nullptr;
+    if (wlan.OpenHandle(2, nullptr, &negotiated_ver, &client_handle) != ERROR_SUCCESS ||
+        client_handle == nullptr) {
+        outcome.is_error = true;
+        outcome.status_msg = make_generic_fail_msg();
+        return outcome;
+    }
+
+    struct ClientHandleGuard {
+        const WlanDynamicApi& api;
+        HANDLE handle = nullptr;
+        ~ClientHandleGuard() noexcept {
+            if (handle != nullptr) {
+                api.CloseHandle(handle, nullptr);
+            }
+        }
+    } handle_guard{wlan, client_handle};
+
+    PWLAN_INTERFACE_INFO_LIST if_list = nullptr;
+    if (wlan.EnumInterfaces(client_handle, nullptr, &if_list) != ERROR_SUCCESS ||
+        if_list == nullptr || if_list->dwNumberOfItems == 0) {
+        if (if_list != nullptr) {
+            wlan.FreeMemory(if_list);
+        }
+        outcome.is_error = true;
+        outcome.status_msg = make_generic_fail_msg();
+        return outcome;
+    }
+
+    GUID if_guid = if_list->InterfaceInfo[0].InterfaceGuid;
+    for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+        if (if_list->InterfaceInfo[i].isState != wlan_interface_state_not_ready) {
+            if_guid = if_list->InterfaceInfo[i].InterfaceGuid;
+            break;
+        }
+    }
+    wlan.FreeMemory(if_list);
+    if_list = nullptr;
+
+    const std::wstring profile_name = ssid;
+    bool had_prior_profile = false;
+    std::wstring prior_profile_xml;
+    DWORD prior_profile_flags = 0;
+
+    if (wlan.GetProfile != nullptr) {
+        LPWSTR raw_prior = nullptr;
+        DWORD pflags = WLAN_PROFILE_GET_PLAINTEXT_KEY;
+        DWORD granted = 0;
+        if (wlan.GetProfile(
+                client_handle,
+                &if_guid,
+                profile_name.c_str(),
+                nullptr,
+                &raw_prior,
+                &pflags,
+                &granted) != ERROR_SUCCESS ||
+            raw_prior == nullptr) {
+            raw_prior = nullptr;
+            pflags = 0;
+            granted = 0;
+            (void)wlan.GetProfile(
+                client_handle,
+                &if_guid,
+                profile_name.c_str(),
+                nullptr,
+                &raw_prior,
+                &pflags,
+                &granted);
+        }
+        if (raw_prior != nullptr) {
+            had_prior_profile = true;
+            prior_profile_xml.assign(raw_prior);
+            prior_profile_flags = pflags;
+            wlan.FreeMemory(raw_prior);
+        }
+    }
+
+    std::wstring xml = BuildWlanProfileXmlInternal(
+        ssid, pw_view, eff_auth_algo, eff_cipher_algo, auto_connect, true, true);
+    DWORD set_reason = 0;
+    DWORD set_err = SetWlanProfileWithFallback(wlan, client_handle, if_guid, xml, &set_reason);
+    if (set_err == ERROR_BAD_PROFILE &&
+        eff_auth_algo == static_cast<uint32_t>(DOT11_AUTH_ALGO_WPA3_SAE)) {
+        xml = BuildWlanProfileXmlInternal(
+            ssid, pw_view, eff_auth_algo, eff_cipher_algo, auto_connect, false, true);
+        set_err = SetWlanProfileWithFallback(wlan, client_handle, if_guid, xml, &set_reason);
+    }
+
+    if (set_err != ERROR_SUCCESS) {
+        outcome.is_error = true;
+        outcome.auth_failed = supplied_pw;
+        outcome.status_msg = supplied_pw ? make_invalid_pw_msg() : make_generic_fail_msg();
+        return outcome;
+    }
+
+    if (had_prior_profile && (prior_profile_flags & WLAN_PROFILE_USER) != 0) {
+        DWORD user_reason = 0;
+        (void)wlan.SetProfile(
+            client_handle, &if_guid, WLAN_PROFILE_USER, xml.c_str(), nullptr, TRUE, nullptr, &user_reason);
+    }
+
+    auto rollback_profile = [&](bool is_auth_failure) noexcept {
+        if (!had_prior_profile) {
+            if (wlan.DeleteProfile != nullptr) {
+                (void)wlan.DeleteProfile(client_handle, &if_guid, profile_name.c_str(), nullptr);
+            }
+            return;
+        }
+        bool restored = false;
+        if (!prior_profile_xml.empty() &&
+            (prior_profile_flags & WLAN_PROFILE_GROUP_POLICY) == 0) {
+            if (SetWlanProfileWithFallback(wlan, client_handle, if_guid, prior_profile_xml) ==
+                ERROR_SUCCESS) {
+                restored = true;
+                if ((prior_profile_flags & WLAN_PROFILE_USER) != 0) {
+                    DWORD user_reason = 0;
+                    (void)wlan.SetProfile(
+                        client_handle,
+                        &if_guid,
+                        WLAN_PROFILE_USER,
+                        prior_profile_xml.c_str(),
+                        nullptr,
+                        TRUE,
+                        nullptr,
+                        &user_reason);
+                }
+            }
+        }
+        if (!restored && is_auth_failure && wlan.DeleteProfile != nullptr) {
+            (void)wlan.DeleteProfile(client_handle, &if_guid, profile_name.c_str(), nullptr);
+        }
+    };
+
+    const WlanConnectWaitResult wait_res = ExecuteAndWaitWlanConnect(
+        wlan,
+        client_handle,
+        if_guid,
+        ssid,
+        profile_name,
+        was_connected_to_target,
+        supplied_pw,
+        10000,
+        sync);
+
+    if (!wait_res.connected) {
+        if (sync.stop_requested.load(std::memory_order_acquire)) {
+            rollback_profile(false);
+            return outcome;
+        }
+        const bool auth_failed =
+            IsWlanAuthFailureReason(wait_res.fail_rc, eff_auth_algo, supplied_pw) ||
+            IsWlanAuthFailureReason(wait_res.complete_rc, eff_auth_algo, supplied_pw);
+        rollback_profile(auth_failed);
+        outcome.ok = false;
+        outcome.is_error = true;
+        outcome.auth_failed = auth_failed;
+        outcome.status_msg = auth_failed ? make_wrong_key_msg() : make_generic_fail_msg();
+        return outcome;
+    }
+
+    outcome.ok = true;
+    return outcome;
+}
+
+[[nodiscard]] WifiConnectOutcome PerformEnterpriseWifiConnect(
+    const std::wstring& ssid,
+    const std::wstring& username,
+    const std::wstring& password,
+    bool auto_connect,
+    WifiConnectAttemptSync& sync) noexcept {
+    WifiConnectOutcome outcome{};
+    if (ssid.empty()) {
+        return outcome;
+    }
+
+    auto make_generic_fail_msg = []() -> std::wstring {
+        return TrZhEnC(L"无法连接到此企业网络", L"Can't connect to this enterprise network");
+    };
+    auto make_invalid_cred_msg = []() -> std::wstring {
+        return TrZhEnC(
+            L"请输入有效的用户名和密码",
+            L"Please enter a valid username and password");
+    };
+    auto make_wrong_cred_msg = []() -> std::wstring {
+        return TrZhEnC(
+            L"用户名或密码不正确，请重试",
+            L"Incorrect username or password, please try again");
+    };
+
+    if (username.empty() || password.empty()) {
+        outcome.is_error = true;
+        outcome.auth_failed = true;
+        outcome.status_msg = make_invalid_cred_msg();
+        return outcome;
+    }
+
+    WlanDynamicApi wlan;
+    if (!wlan.IsValid() || !wlan.Connect || !wlan.SetProfile || !wlan.SetProfileEapXmlUserData) {
+        outcome.is_error = true;
+        outcome.status_msg = make_generic_fail_msg();
+        return outcome;
+    }
+
+    const bool was_connected_to_target = (QueryConnectedSsidViaWlanApi() == ssid);
+
+    DWORD negotiated_ver = 0;
+    HANDLE client_handle = nullptr;
+    if (wlan.OpenHandle(2, nullptr, &negotiated_ver, &client_handle) != ERROR_SUCCESS ||
+        client_handle == nullptr) {
+        outcome.is_error = true;
+        outcome.status_msg = make_generic_fail_msg();
+        return outcome;
+    }
+
+    struct ClientHandleGuard {
+        const WlanDynamicApi& api;
+        HANDLE handle = nullptr;
+        ~ClientHandleGuard() noexcept {
+            if (handle != nullptr) {
+                api.CloseHandle(handle, nullptr);
+            }
+        }
+    } handle_guard{wlan, client_handle};
+
+    PWLAN_INTERFACE_INFO_LIST if_list = nullptr;
+    if (wlan.EnumInterfaces(client_handle, nullptr, &if_list) != ERROR_SUCCESS ||
+        if_list == nullptr || if_list->dwNumberOfItems == 0) {
+        if (if_list != nullptr) {
+            wlan.FreeMemory(if_list);
+        }
+        outcome.is_error = true;
+        outcome.status_msg = make_generic_fail_msg();
+        return outcome;
+    }
+
+    GUID if_guid = if_list->InterfaceInfo[0].InterfaceGuid;
+    for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+        if (if_list->InterfaceInfo[i].isState != wlan_interface_state_not_ready) {
+            if_guid = if_list->InterfaceInfo[i].InterfaceGuid;
+            break;
+        }
+    }
+
+    uint32_t eff_auth_algo = static_cast<uint32_t>(DOT11_AUTH_ALGO_RSNA);
+    uint32_t eff_cipher_algo = static_cast<uint32_t>(DOT11_CIPHER_ALGO_CCMP);
+    bool found_in_avail = false;
+    uint32_t best_sig = 0;
+
+    if (wlan.GetAvailableNetworkList != nullptr) {
+        for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+            const GUID& cand_guid = if_list->InterfaceInfo[i].InterfaceGuid;
+            PWLAN_AVAILABLE_NETWORK_LIST avail_list = nullptr;
+            if (wlan.GetAvailableNetworkList(client_handle, &cand_guid, 0, nullptr, &avail_list) ==
+                    ERROR_SUCCESS &&
+                avail_list != nullptr) {
+                for (DWORD n = 0; n < avail_list->dwNumberOfItems; ++n) {
+                    const WLAN_AVAILABLE_NETWORK& net = avail_list->Network[n];
+                    if (DecodeDot11Ssid(net.dot11Ssid) != ssid) {
+                        continue;
+                    }
+                    const uint32_t sig = std::clamp<uint32_t>(net.wlanSignalQuality, 0u, 100u);
+                    const uint32_t net_auth = static_cast<uint32_t>(net.dot11DefaultAuthAlgorithm);
+                    const uint32_t net_cipher = static_cast<uint32_t>(net.dot11DefaultCipherAlgorithm);
+                    if (!found_in_avail || sig > best_sig) {
+                        found_in_avail = true;
+                        best_sig = sig;
+                        if_guid = cand_guid;
+                        if (IsEnterpriseAuthAlgo(net_auth)) {
+                            eff_auth_algo = net_auth;
+                            eff_cipher_algo = net_cipher;
+                        }
+                    }
+                }
+                wlan.FreeMemory(avail_list);
+            }
+        }
+    }
+
+    wlan.FreeMemory(if_list);
+    if_list = nullptr;
+
+    const std::wstring profile_name = ssid;
+    bool had_prior_profile = false;
+    std::wstring prior_profile_xml;
+    DWORD prior_profile_flags = 0;
+
+    if (wlan.GetProfile != nullptr) {
+        LPWSTR raw_prior = nullptr;
+        DWORD pflags = 0;
+        DWORD granted = 0;
+        if (wlan.GetProfile(
+                client_handle,
+                &if_guid,
+                profile_name.c_str(),
+                nullptr,
+                &raw_prior,
+                &pflags,
+                &granted) == ERROR_SUCCESS &&
+            raw_prior != nullptr) {
+            had_prior_profile = true;
+            prior_profile_xml.assign(raw_prior);
+            prior_profile_flags = pflags;
+            wlan.FreeMemory(raw_prior);
+        }
+    }
+
+    std::wstring xml = BuildEnterprisePeapProfileXml(ssid, eff_auth_algo, eff_cipher_algo, auto_connect);
+    DWORD set_reason = 0;
+    DWORD set_err = SetWlanProfileWithFallback(wlan, client_handle, if_guid, xml, &set_reason);
+    if (set_err == ERROR_BAD_PROFILE &&
+        (eff_auth_algo == static_cast<uint32_t>(DOT11_AUTH_ALGO_WPA3_ENT) ||
+         eff_auth_algo == static_cast<uint32_t>(DOT11_AUTH_ALGO_WPA3_ENT_192))) {
+        eff_auth_algo = static_cast<uint32_t>(DOT11_AUTH_ALGO_RSNA);
+        eff_cipher_algo = static_cast<uint32_t>(DOT11_CIPHER_ALGO_CCMP);
+        xml = BuildEnterprisePeapProfileXml(ssid, eff_auth_algo, eff_cipher_algo, auto_connect);
+        set_err = SetWlanProfileWithFallback(wlan, client_handle, if_guid, xml, &set_reason);
+    }
+
+    if (set_err != ERROR_SUCCESS) {
+        outcome.is_error = true;
+        outcome.status_msg = make_generic_fail_msg();
+        return outcome;
+    }
+
+    if (had_prior_profile && (prior_profile_flags & WLAN_PROFILE_USER) != 0) {
+        DWORD user_reason = 0;
+        (void)wlan.SetProfile(
+            client_handle, &if_guid, WLAN_PROFILE_USER, xml.c_str(), nullptr, TRUE, nullptr, &user_reason);
+    }
+
+    auto rollback_profile = [&](bool is_auth_failure) noexcept {
+        if (!had_prior_profile) {
+            if (wlan.DeleteProfile != nullptr) {
+                (void)wlan.DeleteProfile(client_handle, &if_guid, profile_name.c_str(), nullptr);
+            }
+            return;
+        }
+        bool restored = false;
+        if (!prior_profile_xml.empty() &&
+            (prior_profile_flags & WLAN_PROFILE_GROUP_POLICY) == 0) {
+            if (SetWlanProfileWithFallback(wlan, client_handle, if_guid, prior_profile_xml) ==
+                ERROR_SUCCESS) {
+                restored = true;
+                if ((prior_profile_flags & WLAN_PROFILE_USER) != 0) {
+                    DWORD user_reason = 0;
+                    (void)wlan.SetProfile(
+                        client_handle,
+                        &if_guid,
+                        WLAN_PROFILE_USER,
+                        prior_profile_xml.c_str(),
+                        nullptr,
+                        TRUE,
+                        nullptr,
+                        &user_reason);
+                }
+            }
+        }
+        if (!restored && is_auth_failure && wlan.DeleteProfile != nullptr) {
+            (void)wlan.DeleteProfile(client_handle, &if_guid, profile_name.c_str(), nullptr);
+        }
+    };
+
+    const std::wstring eap_user_xml = BuildPeapMschapv2UserDataXml(username, password);
+    const DWORD eap_err = wlan.SetProfileEapXmlUserData(
+        client_handle,
+        &if_guid,
+        profile_name.c_str(),
+        0,
+        eap_user_xml.c_str(),
+        nullptr);
+    if (eap_err != ERROR_SUCCESS) {
+        rollback_profile(true);
+        outcome.is_error = true;
+        outcome.auth_failed = true;
+        outcome.status_msg = make_wrong_cred_msg();
+        return outcome;
+    }
+
+    const WlanConnectWaitResult wait_res = ExecuteAndWaitWlanConnect(
+        wlan,
+        client_handle,
+        if_guid,
+        ssid,
+        profile_name,
+        was_connected_to_target,
+        true,
+        12000,
+        sync);
+
+    if (!wait_res.connected) {
+        if (sync.stop_requested.load(std::memory_order_acquire)) {
+            rollback_profile(false);
+            return outcome;
+        }
+        const bool auth_failed =
+            IsWlanAuthFailureReason(wait_res.fail_rc, eff_auth_algo, true) ||
+            IsWlanAuthFailureReason(wait_res.complete_rc, eff_auth_algo, true);
+        rollback_profile(auth_failed);
+        outcome.ok = false;
+        outcome.is_error = true;
+        outcome.auth_failed = auth_failed;
+        outcome.status_msg = auth_failed ? make_wrong_cred_msg() : make_generic_fail_msg();
+        return outcome;
     }
 
     outcome.ok = true;
@@ -1979,13 +4337,21 @@ void QueryWlanConnectionState(
     std::wstring& out_ssid,
     uint32_t& out_signal_quality,
     bool& out_ethernet_connected,
-    std::vector<ActiveNetworkConnectionEntry>& out_active_connections) noexcept {
+    std::vector<ActiveNetworkConnectionEntry>& out_active_connections,
+    bool* out_wlan_constrained_hint = nullptr,
+    GUID* out_wlan_interface_guid = nullptr) noexcept {
     out_connected = false;
     out_wlan_has_internet = false;
     out_ssid.clear();
     out_signal_quality = 0;
     out_ethernet_connected = false;
     out_active_connections.clear();
+    if (out_wlan_constrained_hint) {
+        *out_wlan_constrained_hint = false;
+    }
+    if (out_wlan_interface_guid) {
+        *out_wlan_interface_guid = GUID{};
+    }
 
     bool fallback_wlan_inet = false;
     bool fallback_eth_inet = false;
@@ -2012,6 +4378,9 @@ void QueryWlanConnectionState(
             out_connected = true;
             if (level == NetworkConnectivityLevel::InternetAccess) {
                 fallback_wlan_inet = true;
+            } else if (level == NetworkConnectivityLevel::ConstrainedInternetAccess &&
+                       out_wlan_constrained_hint != nullptr) {
+                *out_wlan_constrained_hint = true;
             }
             if (auto sig = profile.GetSignalBars()) {
                 out_signal_quality = std::clamp<uint32_t>(static_cast<uint32_t>(sig.Value()) * 20u, 0u, 100u);
@@ -2051,6 +4420,9 @@ void QueryWlanConnectionState(
             out_connected = false;
             out_ssid.clear();
             out_signal_quality = 0;
+            if (out_wlan_constrained_hint) {
+                *out_wlan_constrained_hint = false;
+            }
         } else {
             if (wlan_sig > 0) {
                 out_signal_quality = wlan_sig;
@@ -2067,6 +4439,10 @@ void QueryWlanConnectionState(
             disconnected_wlan_guids.push_back(wlan_guid);
             wlan_guid = GUID{};
         }
+    }
+
+    if (out_wlan_interface_guid && query_wlan && out_connected) {
+        *out_wlan_interface_guid = wlan_guid;
     }
 
     QueryActiveConnectionsAndWlanInternet(
@@ -2385,9 +4761,52 @@ std::wstring RadioNetworkService::BuildWlanProfileXml(
     std::optional<std::wstring_view> password_opt,
     uint32_t auth_algo,
     uint32_t cipher_algo,
-    bool auto_connect) {
+    bool auto_connect,
+    bool is_hidden) {
     return BuildWlanProfileXmlInternal(
-        ssid, password_opt, auth_algo, cipher_algo, auto_connect, true);
+        ssid, password_opt, auth_algo, cipher_algo, auto_connect, true, is_hidden);
+}
+
+int RadioNetworkService::ExecuteElevatedNetApplyCommand(int argc, wchar_t** argv) noexcept {
+    if (argc < 5 || argc > 6 || argv == nullptr ||
+        argv[1] == nullptr || argv[2] == nullptr || argv[3] == nullptr || argv[4] == nullptr) {
+        return 2;
+    }
+    if (std::wcscmp(argv[1], L"--net-apply") != 0) {
+        return 2;
+    }
+
+    if (argc == 5 && ::_wcsicmp(argv[2], L"category") == 0) {
+        GUID adapter_guid{};
+        if (FAILED(::CLSIDFromString(argv[3], &adapter_guid)) || IsZeroGuid(adapter_guid)) {
+            return 2;
+        }
+        WifiNetworkCategory target_cat = WifiNetworkCategory::Unknown;
+        if (::_wcsicmp(argv[4], L"private") == 0) {
+            target_cat = WifiNetworkCategory::Private;
+        } else if (::_wcsicmp(argv[4], L"public") == 0) {
+            target_cat = WifiNetworkCategory::Public;
+        } else {
+            return 2;
+        }
+        return ApplyNetworkCategoryInternal(adapter_guid, target_cat);
+    }
+
+    if (::_wcsicmp(argv[2], L"metered") == 0) {
+        bool is_fixed = false;
+        if (::_wcsicmp(argv[4], L"fixed") == 0) {
+            is_fixed = true;
+        } else if (::_wcsicmp(argv[4], L"unrestricted") == 0) {
+            is_fixed = false;
+        } else {
+            return 2;
+        }
+        const std::wstring_view guid_arg =
+            (argc == 6 && argv[5] != nullptr) ? std::wstring_view(argv[5]) : std::wstring_view{};
+        return ApplyWifiMeteredInternal(argv[3], is_fixed, guid_arg);
+    }
+
+    return 2;
 }
 
 // ============================================================================
@@ -2415,7 +4834,10 @@ struct RadioNetworkService::SharedQueue {
             if (stop_requested.load(std::memory_order_relaxed)) {
                 return;
             }
-            if (cmd.type == ActionType::Refresh || cmd.type == ActionType::ScanWifi) {
+            if (cmd.type == ActionType::Refresh ||
+                cmd.type == ActionType::ScanWifi ||
+                cmd.type == ActionType::ProbeCaptivePortal ||
+                cmd.type == ActionType::RefreshConnectionDetails) {
                 for (const QueuedCommand& existing : pending) {
                     if (existing.type == cmd.type) {
                         return;
@@ -2537,10 +4959,19 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
             has_full_probe_completed_ ? current_snapshot_.airplane_mode_supported : has_reg_airplane;
         const bool next_hotspot_supported =
             has_full_probe_completed_ ? current_snapshot_.hotspot_supported : lightweight_hotspot_supported;
+        const bool next_captive_portal =
+            (!wlan_connected || wlan_has_internet) ? false : current_snapshot_.wlan_captive_portal;
+        const bool clear_captive_url =
+            (!wlan_connected || wlan_has_internet) && !current_snapshot_.wlan_captive_portal_url.empty();
+        const bool clear_conn_details =
+            !wlan_connected && !(current_snapshot_.wifi_connection_details == WifiConnectionDetails{});
         if (current_snapshot_.wlan_supported != wlan_present ||
             current_snapshot_.wlan_enabled != wlan_up_or_dormant ||
             current_snapshot_.wlan_connected != wlan_connected ||
             current_snapshot_.wlan_has_internet != wlan_has_internet ||
+            current_snapshot_.wlan_captive_portal != next_captive_portal ||
+            clear_captive_url ||
+            clear_conn_details ||
             current_snapshot_.ethernet_connected != ethernet_connected ||
             current_snapshot_.wlan_ssid != wlan_ssid ||
             current_snapshot_.wlan_signal_quality != wlan_sig ||
@@ -2552,6 +4983,13 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
             current_snapshot_.wlan_enabled = wlan_up_or_dormant;
             current_snapshot_.wlan_connected = wlan_connected;
             current_snapshot_.wlan_has_internet = wlan_has_internet;
+            current_snapshot_.wlan_captive_portal = next_captive_portal;
+            if (!wlan_connected || wlan_has_internet) {
+                current_snapshot_.wlan_captive_portal_url.clear();
+            }
+            if (!wlan_connected) {
+                current_snapshot_.wifi_connection_details = WifiConnectionDetails{};
+            }
             current_snapshot_.ethernet_connected = ethernet_connected;
             current_snapshot_.wlan_ssid = std::move(wlan_ssid);
             current_snapshot_.wlan_signal_quality = wlan_sig;
@@ -2996,10 +5434,40 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                 bool retained_hotspot_is_error = false;
                 std::chrono::steady_clock::time_point retained_hotspot_time{};
 
+                std::wstring last_portal_probe_ssid;
+                uint64_t last_portal_probe_tick_ms = 0;
+                bool cached_captive_portal = false;
+                std::wstring cached_captive_portal_url;
+
+                auto clear_captive_portal_cache = [&]() noexcept {
+                    last_portal_probe_ssid.clear();
+                    last_portal_probe_tick_ms = 0;
+                    cached_captive_portal = false;
+                    cached_captive_portal_url.clear();
+                };
+
+                auto with_wlan_handle = [&](auto&& fn) noexcept {
+                    if (notif_wlan.IsValid() && notif_client_handle != nullptr) {
+                        fn(notif_wlan, notif_client_handle);
+                        return;
+                    }
+                    WlanDynamicApi local_wlan;
+                    if (!local_wlan.IsValid()) {
+                        return;
+                    }
+                    DWORD ver = 0;
+                    HANDLE h = nullptr;
+                    if (local_wlan.OpenHandle(2, nullptr, &ver, &h) == ERROR_SUCCESS && h != nullptr) {
+                        fn(local_wlan, h);
+                        local_wlan.CloseHandle(h, nullptr);
+                    }
+                };
+
                 auto refresh_all_states = [&](bool do_wifi_scan,
                                               const std::wstring& wifi_msg,
                                               const std::wstring& hotspot_msg,
-                                              bool hotspot_msg_is_error) noexcept -> RadioNetworkSnapshot {
+                                              bool hotspot_msg_is_error,
+                                              bool force_portal_probe = false) noexcept -> RadioNetworkSnapshot {
                     if (wifi_radios.empty()) {
                         enumerate_radios();
                     }
@@ -3044,6 +5512,8 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                     }
 
                     if (snap.wlan_enabled) {
+                        bool wlan_constrained_hint = false;
+                        GUID wlan_if_guid{};
                         QueryWlanConnectionState(
                             true,
                             snap.wlan_connected,
@@ -3051,13 +5521,69 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                             snap.wlan_ssid,
                             snap.wlan_signal_quality,
                             snap.ethernet_connected,
-                            snap.active_connections);
+                            snap.active_connections,
+                            &wlan_constrained_hint,
+                            &wlan_if_guid);
                         snap.wifi_networks = EnumerateAvailableWifiNetworks(
                             do_wifi_scan,
                             snap.wlan_ssid,
                             snap.wlan_has_internet,
                             q->stop_requested);
+                        if (snap.wlan_connected && snap.wlan_signal_quality > 0u) {
+                            for (auto& net : snap.wifi_networks) {
+                                if (net.is_connected || (!snap.wlan_ssid.empty() && net.ssid == snap.wlan_ssid)) {
+                                    net.signal_quality = snap.wlan_signal_quality;
+                                    break;
+                                }
+                            }
+                        }
+
+                        with_wlan_handle([&](const WlanDynamicApi& wlan_api, HANDLE h_client) {
+                            snap.saved_wifi_profiles = EnumerateSavedWifiProfiles(wlan_api, h_client);
+                            if (snap.wlan_connected && !IsZeroGuid(wlan_if_guid)) {
+                                snap.wifi_connection_details = QueryWifiConnectionDetails(
+                                    wlan_api, h_client, wlan_if_guid, snap.wlan_ssid);
+                            }
+                        });
+
+                        if (!snap.wlan_connected || snap.wlan_has_internet) {
+                            clear_captive_portal_cache();
+                            snap.wlan_captive_portal = false;
+                            snap.wlan_captive_portal_url.clear();
+                        } else {
+                            const uint64_t now_ms = ::GetTickCount64();
+                            const bool ssid_changed = (last_portal_probe_ssid != snap.wlan_ssid);
+                            const bool throttle_expired =
+                                (last_portal_probe_tick_ms == 0) ||
+                                ((now_ms - last_portal_probe_tick_ms) >= 15000ULL);
+                            if ((force_portal_probe || ssid_changed || throttle_expired) &&
+                                !q->stop_requested.load(std::memory_order_acquire)) {
+                                std::wstring portal_url;
+                                const bool probe_detected = ProbeCaptivePortalHttp(portal_url);
+                                last_portal_probe_ssid = snap.wlan_ssid;
+                                last_portal_probe_tick_ms = ::GetTickCount64();
+                                if (probe_detected) {
+                                    cached_captive_portal = true;
+                                    cached_captive_portal_url = std::move(portal_url);
+                                } else if (wlan_constrained_hint) {
+                                    cached_captive_portal = true;
+                                    cached_captive_portal_url = kDefaultCaptivePortalUrl;
+                                } else {
+                                    cached_captive_portal = false;
+                                    cached_captive_portal_url.clear();
+                                }
+                            } else if (!cached_captive_portal && wlan_constrained_hint) {
+                                cached_captive_portal = true;
+                                cached_captive_portal_url = kDefaultCaptivePortalUrl;
+                            }
+                            snap.wlan_captive_portal = cached_captive_portal;
+                            snap.wlan_captive_portal_url = cached_captive_portal_url;
+                        }
                     } else {
+                        clear_captive_portal_cache();
+                        snap.wlan_captive_portal = false;
+                        snap.wlan_captive_portal_url.clear();
+                        snap.wifi_connection_details = WifiConnectionDetails{};
                         bool dummy_wlan = false;
                         bool dummy_wlan_inet = false;
                         std::wstring dummy_ssid;
@@ -3070,6 +5596,11 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                             dummy_sig,
                             snap.ethernet_connected,
                             snap.active_connections);
+                        if (snap.wlan_supported) {
+                            with_wlan_handle([&](const WlanDynamicApi& wlan_api, HANDLE h_client) {
+                                snap.saved_wifi_profiles = EnumerateSavedWifiProfiles(wlan_api, h_client);
+                            });
+                        }
                     }
 
                     if (!retained_wifi_err_ssid.empty() &&
@@ -3205,6 +5736,7 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                     bool need_refresh = false;
                     bool want_wifi_scan = false;
                     bool turned_wlan_on = false;
+                    bool force_portal_probe = false;
                     std::wstring pending_wifi_msg;
                     std::wstring pending_hotspot_msg;
                     bool pending_hotspot_is_error = false;
@@ -3314,8 +5846,209 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                                 } else {
                                     clear_retained_wifi_error();
                                     pending_wifi_msg = outcome.status_msg;
+                                    if (outcome.ok) {
+                                        force_portal_probe = true;
+                                    }
                                 }
                                 need_refresh = true;
+                                break;
+                            }
+
+                            case ActionType::ConnectHiddenWifi: {
+                                clear_retained_wifi_error();
+                                pending_wifi_msg.clear();
+                                publish_snapshot_mutation([&](RadioNetworkSnapshot& s) {
+                                    s.wifi_connecting_ssid = cmd.ssid;
+                                    s.wifi_status_message = TrZhEnC(L"正在连接...", L"Connecting...");
+                                    s.wifi_status_is_error = false;
+                                    s.wifi_error_ssid.clear();
+                                    s.wifi_auth_failed = false;
+                                });
+
+                                WifiConnectAttemptSync connect_sync{
+                                    q->mutex,
+                                    q->cv,
+                                    q->stop_requested,
+                                    q->connect_attempt_active,
+                                    q->connect_target_ssid,
+                                    q->connect_target_profile,
+                                    q->connect_attempt_failed,
+                                    q->connect_complete_received,
+                                    q->connect_fail_reason_code,
+                                    q->connect_complete_reason_code,
+                                };
+                                const WifiConnectOutcome outcome = PerformHiddenWifiConnect(
+                                    cmd.ssid,
+                                    cmd.password_opt,
+                                    cmd.hidden_security,
+                                    cmd.auto_connect,
+                                    connect_sync);
+
+                                if (outcome.is_error) {
+                                    retained_wifi_msg = outcome.status_msg;
+                                    retained_wifi_err = true;
+                                    retained_wifi_err_ssid = cmd.ssid;
+                                    retained_wifi_auth_failed = outcome.auth_failed;
+                                    pending_wifi_msg = outcome.status_msg;
+                                } else {
+                                    clear_retained_wifi_error();
+                                    pending_wifi_msg = outcome.status_msg;
+                                    if (outcome.ok) {
+                                        force_portal_probe = true;
+                                    }
+                                }
+                                need_refresh = true;
+                                break;
+                            }
+
+                            case ActionType::ConnectEnterpriseWifi: {
+                                clear_retained_wifi_error();
+                                pending_wifi_msg.clear();
+                                publish_snapshot_mutation([&](RadioNetworkSnapshot& s) {
+                                    s.wifi_connecting_ssid = cmd.ssid;
+                                    s.wifi_status_message = TrZhEnC(L"正在连接...", L"Connecting...");
+                                    s.wifi_status_is_error = false;
+                                    s.wifi_error_ssid.clear();
+                                    s.wifi_auth_failed = false;
+                                });
+
+                                WifiConnectAttemptSync connect_sync{
+                                    q->mutex,
+                                    q->cv,
+                                    q->stop_requested,
+                                    q->connect_attempt_active,
+                                    q->connect_target_ssid,
+                                    q->connect_target_profile,
+                                    q->connect_attempt_failed,
+                                    q->connect_complete_received,
+                                    q->connect_fail_reason_code,
+                                    q->connect_complete_reason_code,
+                                };
+                                const WifiConnectOutcome outcome = PerformEnterpriseWifiConnect(
+                                    cmd.ssid,
+                                    cmd.username,
+                                    cmd.password_opt.value_or(std::wstring{}),
+                                    cmd.auto_connect,
+                                    connect_sync);
+
+                                if (outcome.is_error) {
+                                    retained_wifi_msg = outcome.status_msg;
+                                    retained_wifi_err = true;
+                                    retained_wifi_err_ssid = cmd.ssid;
+                                    retained_wifi_auth_failed = outcome.auth_failed;
+                                    pending_wifi_msg = outcome.status_msg;
+                                } else {
+                                    clear_retained_wifi_error();
+                                    pending_wifi_msg = outcome.status_msg;
+                                    if (outcome.ok) {
+                                        force_portal_probe = true;
+                                    }
+                                }
+                                need_refresh = true;
+                                break;
+                            }
+
+                            case ActionType::SetWifiProfileAutoConnect: {
+                                PerformSetWifiProfileAutoConnect(cmd.ssid, cmd.auto_connect);
+                                need_refresh = true;
+                                break;
+                            }
+
+                            case ActionType::ProbeCaptivePortal: {
+                                force_portal_probe = true;
+                                need_refresh = true;
+                                break;
+                            }
+
+                            case ActionType::RefreshConnectionDetails: {
+                                GUID cur_guid{};
+                                const std::wstring cur_ssid =
+                                    QueryConnectedSsidViaWlanApi(nullptr, &cur_guid);
+                                WifiConnectionDetails next_details{};
+                                if (!IsZeroGuid(cur_guid)) {
+                                    with_wlan_handle([&](const WlanDynamicApi& wlan_api, HANDLE h_client) {
+                                        next_details = QueryWifiConnectionDetails(
+                                            wlan_api, h_client, cur_guid, cur_ssid);
+                                    });
+                                }
+                                if (!q->stop_requested.load(std::memory_order_acquire)) {
+                                    RadioNetworkSnapshot snap_copy;
+                                    StateChangedCallback cb_copy;
+                                    bool changed = false;
+                                    {
+                                        std::lock_guard lock(state_mutex_);
+                                        if (current_snapshot_.wifi_connection_details != next_details) {
+                                            current_snapshot_.wifi_connection_details = std::move(next_details);
+                                            snap_copy = current_snapshot_;
+                                            cb_copy = state_changed_callback_;
+                                            changed = true;
+                                        }
+                                    }
+                                    if (changed && cb_copy) {
+                                        try {
+                                            cb_copy(snap_copy);
+                                        } catch (...) {
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+
+                            case ActionType::SetWifiNetworkCategory:
+                            case ActionType::SetWifiMetered: {
+                                const bool is_cat = (cmd.type == ActionType::SetWifiNetworkCategory);
+                                const bool ok = is_cat
+                                    ? PerformSetWifiNetworkCategory(cmd.ssid, cmd.target_category)
+                                    : PerformSetWifiMetered(cmd.ssid, cmd.metered, cmd.adapter_guid);
+                                if (ok && !q->stop_requested.load(std::memory_order_acquire)) {
+                                    constexpr int kWaitStepsMs[] = {150, 250, 300, 350, 400};
+                                    for (const int wait_ms : kWaitStepsMs) {
+                                        {
+                                            std::unique_lock lock(q->mutex);
+                                            q->cv.wait_for(lock, std::chrono::milliseconds(wait_ms), [&q]() {
+                                                return q->stop_requested.load(std::memory_order_relaxed);
+                                            });
+                                        }
+                                        if (q->stop_requested.load(std::memory_order_acquire)) {
+                                            break;
+                                        }
+                                        GUID cur_guid{};
+                                        const std::wstring cur_ssid =
+                                            QueryConnectedSsidViaWlanApi(nullptr, &cur_guid);
+                                        WifiConnectionDetails next_details{};
+                                        if (!IsZeroGuid(cur_guid)) {
+                                            with_wlan_handle([&](const WlanDynamicApi& wlan_api, HANDLE h_client) {
+                                                next_details = QueryWifiConnectionDetails(
+                                                    wlan_api, h_client, cur_guid, cur_ssid);
+                                            });
+                                        }
+                                        const bool reached_target = is_cat
+                                            ? (next_details.network_category == cmd.target_category)
+                                            : (next_details.metered_known && next_details.is_metered == cmd.metered);
+
+                                        RadioNetworkSnapshot snap_copy;
+                                        StateChangedCallback cb_copy;
+                                        bool changed = false;
+                                        {
+                                            std::lock_guard lock(state_mutex_);
+                                            if (current_snapshot_.wifi_connection_details != next_details) {
+                                                current_snapshot_.wifi_connection_details = next_details;
+                                                snap_copy = current_snapshot_;
+                                                cb_copy = state_changed_callback_;
+                                                changed = true;
+                                            }
+                                        }
+                                        if (changed && cb_copy) {
+                                            try {
+                                                cb_copy(snap_copy);
+                                            } catch (...) {
+                                            }
+                                        }
+                                        if (reached_target) {
+                                            break;
+                                        }
+                                    }
+                                }
                                 break;
                             }
 
@@ -3626,7 +6359,8 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                                 want_wifi_scan,
                                 pending_wifi_msg,
                                 pending_hotspot_msg,
-                                pending_hotspot_is_error);
+                                pending_hotspot_is_error,
+                                force_portal_probe);
 
                             if (turned_wlan_on &&
                                 !q->stop_requested.load(std::memory_order_acquire) &&
@@ -3787,6 +6521,105 @@ void RadioNetworkService::ConnectWifiNetworkAsync(
         cmd.ssid = std::move(ssid);
         cmd.password_opt = std::move(password_opt);
         cmd.auto_connect = auto_connect;
+        q->Enqueue(std::move(cmd));
+    }
+}
+
+void RadioNetworkService::ConnectHiddenWifiNetworkAsync(
+    std::wstring ssid,
+    std::optional<std::wstring> password_opt,
+    HiddenWifiSecurity security,
+    bool auto_connect) {
+    if (ssid.empty()) {
+        return;
+    }
+    if (auto q = queue_) {
+        QueuedCommand cmd{};
+        cmd.type = ActionType::ConnectHiddenWifi;
+        cmd.ssid = std::move(ssid);
+        cmd.password_opt = std::move(password_opt);
+        cmd.hidden_security = security;
+        cmd.auto_connect = auto_connect;
+        q->Enqueue(std::move(cmd));
+    }
+}
+
+void RadioNetworkService::ConnectEnterpriseWifiNetworkAsync(
+    std::wstring ssid,
+    std::wstring username,
+    std::wstring password,
+    bool auto_connect) {
+    if (ssid.empty()) {
+        return;
+    }
+    if (auto q = queue_) {
+        QueuedCommand cmd{};
+        cmd.type = ActionType::ConnectEnterpriseWifi;
+        cmd.ssid = std::move(ssid);
+        cmd.username = std::move(username);
+        cmd.password_opt = std::move(password);
+        cmd.auto_connect = auto_connect;
+        q->Enqueue(std::move(cmd));
+    }
+}
+
+void RadioNetworkService::SetWifiProfileAutoConnectAsync(
+    std::wstring profile_name,
+    bool auto_connect) {
+    if (profile_name.empty()) {
+        return;
+    }
+    if (auto q = queue_) {
+        QueuedCommand cmd{};
+        cmd.type = ActionType::SetWifiProfileAutoConnect;
+        cmd.ssid = std::move(profile_name);
+        cmd.auto_connect = auto_connect;
+        q->Enqueue(std::move(cmd));
+    }
+}
+
+void RadioNetworkService::ProbeCaptivePortalAsync() {
+    if (auto q = queue_) {
+        q->Enqueue(QueuedCommand{ActionType::ProbeCaptivePortal});
+    }
+}
+
+void RadioNetworkService::RefreshConnectionDetailsAsync() {
+    if (auto q = queue_) {
+        q->Enqueue(QueuedCommand{ActionType::RefreshConnectionDetails});
+    }
+}
+
+void RadioNetworkService::SetWifiNetworkCategoryAsync(
+    std::wstring adapter_guid,
+    WifiNetworkCategory target_category) {
+    if (adapter_guid.empty() ||
+        (target_category != WifiNetworkCategory::Public &&
+         target_category != WifiNetworkCategory::Private)) {
+        return;
+    }
+    if (auto q = queue_) {
+        QueuedCommand cmd{};
+        cmd.type = ActionType::SetWifiNetworkCategory;
+        cmd.ssid = std::move(adapter_guid);
+        cmd.target_category = target_category;
+        q->Enqueue(std::move(cmd));
+    }
+}
+
+void RadioNetworkService::SetWifiMeteredAsync(
+    std::wstring profile_name,
+    bool metered,
+    std::wstring adapter_guid) {
+    if (profile_name.empty()) {
+        return;
+    }
+    if (auto q = queue_) {
+        QueuedCommand cmd{};
+        cmd.type = ActionType::SetWifiMetered;
+        cmd.ssid = std::move(profile_name);
+        cmd.adapter_guid = std::move(adapter_guid);
+        cmd.metered = metered;
         q->Enqueue(std::move(cmd));
     }
 }

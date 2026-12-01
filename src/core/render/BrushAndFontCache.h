@@ -100,7 +100,10 @@ enum class FluentIconGlyph : wchar_t {
     CheckMark          = 0xE73E,
 
     // Quick Settings, Status Area & OSD
-    Wifi               = 0xE701,
+    Wifi               = 0xE701, // 4 bars (full)
+    Wifi1              = 0xE872, // 1 bar (dot)
+    Wifi2              = 0xE873, // 2 bars
+    Wifi3              = 0xE874, // 3 bars
     WifiOff            = 0xEB5E,
     NetworkEthernet    = 0xE839,
     NetworkOffline     = 0xEB55,
@@ -197,6 +200,20 @@ enum class FluentIconGlyph : wchar_t {
     ThemeSun           = 0xE706, // Light mode sun
     ThemeMoon          = 0xEC46, // Dark mode soft crescent moon
 };
+
+[[nodiscard]] constexpr FluentIconGlyph ResolveWifiSignalGlyph(
+    uint32_t signal_quality) noexcept {
+    if (signal_quality >= 75u) {
+        return FluentIconGlyph::Wifi;
+    }
+    if (signal_quality >= 50u) {
+        return FluentIconGlyph::Wifi3;
+    }
+    if (signal_quality >= 25u) {
+        return FluentIconGlyph::Wifi2;
+    }
+    return FluentIconGlyph::Wifi1;
+}
 
 [[nodiscard]] constexpr FluentIconGlyph ResolveBatteryIconGlyph(
     const os::BatteryStatusSnapshot& bat) noexcept {

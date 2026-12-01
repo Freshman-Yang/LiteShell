@@ -700,7 +700,7 @@ void BluetoothSubView::ComputeCardActionRects(
     RectF& out_primary_rc,
     RectF& out_unpair_rc) noexcept {
     const float inner_right = row_rc.right - 10.0f;
-    const float btn_y = row_rc.top + 51.0f;
+    const float btn_y = row_rc.top + 59.0f;
     const float btn_h = 28.0f;
     const float unpair_w = is_en ? 80.0f : 84.0f;
     const float primary_w = is_en ? 88.0f : 82.0f;
@@ -1028,12 +1028,31 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
     core::PushPixelSnappedClip(ctx.dc, vp, ctx.scale_factor);
 
     const bool busy = IsDeviceInteractionBusy();
+    const float base_font = (ctx.brushes->GetTextFormat(TextFormatRole::Body) != nullptr)
+        ? ctx.brushes->GetTextFormat(TextFormatRole::Body)->GetFontSize()
+        : 14.0f;
     auto* btn_caption_fmt = ctx.brushes->GetOrCreateTextFormat(
-        L"Segoe UI Variable Text",
-        12.0f,
+        L"",
+        (std::max)(10.0f, base_font - 2.0f),
         DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_FONT_STYLE_NORMAL,
         DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP);
+    auto* list_title_fmt = ctx.brushes->GetOrCreateTextFormat(
+        L"",
+        base_font + 1.0f,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP);
+    auto* list_sub_fmt = ctx.brushes->GetOrCreateTextFormat(
+        L"",
+        (std::max)(10.5f, base_font - 1.5f),
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         DWRITE_WORD_WRAPPING_NO_WRAP);
 
@@ -1128,8 +1147,8 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
                 ctx.dc, ctx.brushes, row_rc, false, is_hovered, is_pressed, op, 6.0f);
         }
 
-        // Left category glyph (16 DIP): Accent (connected) / TextPrimary (paired) / TextSecondary (available)
-        const RectF icon_rc = RectF::FromXYWH(row_rc.left + 12.0f, row_rc.top, 26.0f, kCollapsedRowHeightDip);
+        // Left category glyph (18 DIP): Accent (connected) / TextPrimary (paired) / TextSecondary (available)
+        const RectF icon_rc = RectF::FromXYWH(row_rc.left + 12.0f, row_rc.top, 28.0f, kCollapsedRowHeightDip);
         ID2D1SolidColorBrush* icon_br = text_secondary;
         if (dev.is_connected && accent_brush != nullptr) {
             icon_br = accent_brush;
@@ -1138,7 +1157,7 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
         }
         if (icon_br != nullptr) {
             ctx.brushes->DrawIconGlyph(
-                ctx.dc, SelectCategoryGlyph(dev.category), icon_rc, icon_br, 16.0f);
+                ctx.dc, SelectCategoryGlyph(dev.category), icon_rc, icon_br, 18.0f);
         }
 
         // Right-side Top Header Indicator:
@@ -1188,7 +1207,11 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
             right_reserved_dip = 32.0f;
         } else if (!dev.is_paired && !busy) {
             const std::wstring_view pair_label = TrZhEn(L"配对", L"Pair");
-            const RectF pill_rc = RectF::FromXYWH(row_rc.right - 56.0f, row_rc.top + 13.0f, 46.0f, 24.0f);
+            const RectF pill_rc = RectF::FromXYWH(
+                row_rc.right - 56.0f,
+                row_rc.top + (kCollapsedRowHeightDip - 24.0f) * 0.5f,
+                46.0f,
+                24.0f);
             const D2D1_ROUNDED_RECT pill_rr = D2D1::RoundedRect(
                 D2D1::RectF(pill_rc.left, pill_rc.top, pill_rc.right, pill_rc.bottom), 7.0f, 7.0f);
             if (auto* pill_br = ctx.brushes->GetOrCreateSolidBrush(
@@ -1206,17 +1229,19 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
             right_reserved_dip = 64.0f;
         }
 
-        // Device Name (strictly regular Body weight in list rows)
-        const float text_x = row_rc.left + 44.0f;
+        // Device Name (strictly regular weight in list rows, comfortable breathing room)
+        const float text_x = row_rc.left + 46.0f;
         const float text_w = (std::max)(60.0f, row_rc.right - right_reserved_dip - text_x);
         const std::wstring_view display_name = dev.name.empty()
             ? TrZhEn(L"未知设备", L"Unknown device")
             : std::wstring_view(dev.name);
 
         if (text_primary != nullptr) {
-            if (auto nl = ctx.brushes->CreateTextLayout(
-                    display_name, TextFormatRole::Body, text_w, 22.0f, true)) {
-                ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 6.0f), nl.Get(), text_primary);
+            auto nl = list_title_fmt != nullptr
+                ? ctx.brushes->CreateTextLayout(display_name, list_title_fmt, text_w, 22.0f, true)
+                : ctx.brushes->CreateTextLayout(display_name, TextFormatRole::Body, text_w, 22.0f, true);
+            if (nl) {
+                ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 7.0f), nl.Get(), text_primary);
             }
         }
 
@@ -1241,14 +1266,17 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
                 ? accent_brush
                 : text_secondary;
         if (sub_br != nullptr) {
-            if (auto sl = ctx.brushes->CreateTextLayout(sub_str, TextFormatRole::Caption, text_w, 18.0f, true)) {
-                ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 26.0f), sl.Get(), sub_br);
+            auto sl = list_sub_fmt != nullptr
+                ? ctx.brushes->CreateTextLayout(sub_str, list_sub_fmt, text_w, 18.0f, true)
+                : ctx.brushes->CreateTextLayout(sub_str, TextFormatRole::Caption, text_w, 18.0f, true);
+            if (sl) {
+                ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 31.0f), sl.Get(), sub_br);
             }
         }
 
         // 2b. Expanded Inline Action Strip (permanently shown on Connected cards; toggle-shown on Paired cards)
         if (is_expanded) {
-            const float sep_y = LayoutEngine::SnapDipToPixel(row_rc.top + 46.0f, ctx.dpi);
+            const float sep_y = LayoutEngine::SnapDipToPixel(row_rc.top + 54.0f, ctx.dpi);
             ID2D1SolidColorBrush* sep_br = dev.is_connected
                 ? mod_brush(ThemeBrushRole::Accent, 0.18f)
                 : mod_brush(ThemeBrushRole::BorderSubtle, 0.55f);
