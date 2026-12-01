@@ -1402,13 +1402,11 @@ private:
     if (matches(L"network") || matches(L"wifi") || matches(L"ethernet")) {
         return L"ncpa.cpl";
     }
-    if (matches(L"bluetooth") || matches(L"connecteddevices")) {
-        // On Windows 11, bthprops.cpl without ",1" redirects to UWP ImmersiveControlPanel
-        // (page=SettingsPageDevices) and fails when ImmersiveShell is absent, and CPlApplet
-        // returns FALSE on CPL_INIT whenever bthserv is stopped/radio is off.
-        // shell:::{28803F59-3A75-4058-995F-4EE5503B023C} (DevicePairingFolder.dll "蓝牙设备")
-        // opens the Control Panel Bluetooth Devices folder directly without ms-settings redirection.
-        return L"shell:::{28803F59-3A75-4058-995F-4EE5503B023C}";
+    if (matches(L"bluetooth") || matches(L"connecteddevices") || matches(L"printers")) {
+        return L"/name Microsoft.DeviceManager";
+    }
+    if (matches(L"devices-touchpad") || matches(L"mousetouchpad") || matches(L"touchpad")) {
+        return L"main.cpl";
     }
     if (matches(L"appsfeatures") || matches(L"optionalfeatures")) {
         return L"appwiz.cpl";
@@ -1480,24 +1478,6 @@ private:
     // Never invoke ShellExecuteExW(L"ms-settings:...") or explorer.exe ms-settings:... which hang 45s.
     const wchar_t* ctrl_params = MapMsSettingsUriToControlPanelParams(uri_str);
     const std::wstring& sys_dir = GetCachedSystem32Dir();
-
-    if (ctrl_params != nullptr &&
-        (StartsWithCaseInsensitive(ctrl_params, L"shell:") ||
-         StartsWithCaseInsensitive(ctrl_params, L"::"))) {
-        uint32_t folder_pid = 0;
-        DWORD folder_err = ERROR_SUCCESS;
-        if (ExecuteShellExHelper(
-                L"open",
-                ctrl_params,
-                nullptr,
-                sys_dir.empty() ? nullptr : sys_dir.c_str(),
-                SW_SHOWNORMAL,
-                folder_pid,
-                folder_err)) {
-            return Result<LaunchOutcome>::Ok(LaunchOutcome{folder_pid, false});
-        }
-        ctrl_params = L"/name Microsoft.DeviceManager";
-    }
 
     std::wstring control_exe = TryResolveTrustedSystemBinary(L"control.exe");
     if (control_exe.empty()) {

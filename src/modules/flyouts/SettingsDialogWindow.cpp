@@ -436,6 +436,78 @@ constexpr size_t kColorPickerPresetCount = 8;
         : ZhUiStr(std::format(L"{} 分 {} 秒", mins, rem));
 }
 
+[[nodiscard]] std::wstring_view FormatTouchpadSensitivityLabel(uint32_t level) noexcept {
+    switch (level) {
+        case 0u:
+            return TrZhEn(L"最高灵敏度", L"Most sensitive");
+        case 1u:
+            return TrZhEn(L"高灵敏度", L"High sensitivity");
+        case 3u:
+            return TrZhEn(L"低灵敏度", L"Low sensitivity");
+        case 4u:
+            return TrZhEn(L"最低灵敏度", L"Least sensitive");
+        case 2u:
+        default:
+            return TrZhEn(L"中等灵敏度", L"Medium sensitivity");
+    }
+}
+
+[[nodiscard]] std::wstring FormatTouchpadCursorSpeedLabel(uint32_t speed) {
+    switch (speed) {
+        case 4u:
+            return std::wstring(TrZhEn(L"4 (慢)", L"4 (Slow)"));
+        case 7u:
+            return std::wstring(TrZhEn(L"7 (较慢)", L"7 (Slower)"));
+        case 10u:
+            return std::wstring(TrZhEn(L"10 (默认)", L"10 (Default)"));
+        case 14u:
+            return std::wstring(TrZhEn(L"14 (较快)", L"14 (Faster)"));
+        case 18u:
+            return std::wstring(TrZhEn(L"18 (快)", L"18 (Fast)"));
+        default:
+            return I18n::IsEnglish()
+                ? std::format(L"{} (Custom)", speed)
+                : ZhUiStr(std::format(L"{} (自定义)", speed));
+    }
+}
+
+[[nodiscard]] std::wstring_view FormatTouchpadScrollDirectionLabel(bool reversed) noexcept {
+    return reversed
+        ? TrZhEn(L"向下移动向下滚动", L"Down motion scrolls down")
+        : TrZhEn(L"向下移动向上滚动", L"Down motion scrolls up");
+}
+
+[[nodiscard]] std::wstring FormatPrinterSubtitle(const os::PrinterEntry& printer) {
+    std::wstring status;
+    if (printer.is_offline) {
+        status = std::wstring(TrZhEn(L"离线", L"Offline"));
+    } else if (printer.jobs_count > 0u) {
+        status = I18n::IsEnglish()
+            ? std::format(
+                  L"{} {} pending",
+                  printer.jobs_count,
+                  printer.jobs_count == 1u ? L"job" : L"jobs")
+            : ZhUiStr(std::format(L"{} 个等待任务", printer.jobs_count));
+    } else if (printer.is_network) {
+        status = std::wstring(TrZhEn(L"网络打印机", L"Network printer"));
+    } else {
+        status = std::wstring(TrZhEn(L"就绪", L"Ready"));
+    }
+
+    if (!printer.driver_name.empty()) {
+        return std::format(L"{} \u00B7 {}", printer.driver_name, status);
+    }
+    return status;
+}
+
+void LaunchHardwareTool(std::wstring target, std::wstring arguments = {}) {
+    os::LaunchRequest req{};
+    req.target = std::move(target);
+    req.arguments = std::move(arguments);
+    req.kind = os::LaunchTargetKind::Win32App;
+    os::ProcessLauncher::LaunchAsync(std::move(req));
+}
+
 [[nodiscard]] std::filesystem::path ResolveDeployedUninstallScriptPath() {
     std::error_code ec;
     const std::filesystem::path exe_dir = os::FileSystemUtils::GetExecutableDirectory();
@@ -477,6 +549,7 @@ public:
         SectionHeader = 0,
         Segmented,
         Toggle,
+        Disclosure,
         Dropdown,
         ActionPair,
         ColorButton,
@@ -2059,6 +2132,9 @@ private:
         if (owner_->displays_.empty()) {
             owner_->RefreshDisplaySnapshots();
         }
+        if (!owner_->hardware_loaded_) {
+            owner_->RefreshHardwareSnapshots();
+        }
 
         // Group 1: Display device
         std::vector<InlineActionBtn> hdr_btns;
@@ -2069,6 +2145,7 @@ private:
             ref_btn.on_click = [this](const RectI&) {
                 if (owner_) {
                     owner_->RefreshDisplaySnapshots();
+                    owner_->RefreshHardwareSnapshots();
                     RebuildRows();
                 }
             };
@@ -2082,210 +2159,472 @@ private:
             empty_r.title = std::wstring(TrZhEn(L"未检测到活动显示器", L"No active display detected"));
             empty_r.height_dip = 48.0f;
             rows_.push_back(std::move(empty_r));
-            return;
-        }
+        } else {
+            if (owner_->selected_display_index_ >= owner_->displays_.size()) {
+                owner_->selected_display_index_ = 0;
+            }
+            const auto& disp = owner_->displays_[owner_->selected_display_index_];
 
-        if (owner_->selected_display_index_ >= owner_->displays_.size()) {
-            owner_->selected_display_index_ = 0;
-        }
-        const auto& disp = owner_->displays_[owner_->selected_display_index_];
+            // 1. Target Monitor
+            {
+                SettingRow r{};
+                r.kind = RowKind::Dropdown;
+                r.title = std::wstring(TrZhEn(L"目标显示器", L"Target display"));
+                r.subtitle = disp.is_primary
+                    ? std::wstring(TrZhEn(L"当前主显示器", L"Primary display"))
+                    : disp.device_name;
+                r.height_dip = kCardRowTallHeightDip;
 
-        // 1. Target Monitor
-        {
-            SettingRow r{};
-            r.kind = RowKind::Dropdown;
-            r.title = std::wstring(TrZhEn(L"目标显示器", L"Target display"));
-            r.subtitle = disp.is_primary
-                ? std::wstring(TrZhEn(L"当前主显示器", L"Primary display"))
-                : disp.device_name;
-            r.height_dip = kCardRowTallHeightDip;
+                InlineActionBtn combo{};
+                combo.label = disp.friendly_name + (owner_->displays_.size() > 1 ? L"  \u25BE" : L"");
+                combo.enabled = (owner_->displays_.size() > 1);
+                combo.on_click = [this](const RectI& anchor_px) {
+                    ShowMonitorDropdownMenu(anchor_px);
+                };
+                r.buttons.push_back(std::move(combo));
+                rows_.push_back(std::move(r));
+            }
 
-            InlineActionBtn combo{};
-            combo.label = disp.friendly_name + (owner_->displays_.size() > 1 ? L"  \u25BE" : L"");
-            combo.enabled = (owner_->displays_.size() > 1);
-            combo.on_click = [this](const RectI& anchor_px) {
-                ShowMonitorDropdownMenu(anchor_px);
-            };
-            r.buttons.push_back(std::move(combo));
-            rows_.push_back(std::move(r));
-        }
+            // 2. Make this my main display (multi-monitor, non-primary)
+            if (owner_->displays_.size() > 1 && !disp.is_primary) {
+                const std::wstring dev_name = disp.device_name;
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.title = std::wstring(TrZhEn(L"设为主显示器", L"Make this my main display"));
+                r.height_dip = kCardRowCompactHeightDip;
 
-        // 2. Make this my main display (multi-monitor, non-primary)
-        if (owner_->displays_.size() > 1 && !disp.is_primary) {
-            const std::wstring dev_name = disp.device_name;
-            SettingRow r{};
-            r.kind = RowKind::ActionPair;
-            r.title = std::wstring(TrZhEn(L"设为主显示器", L"Make this my main display"));
-            r.height_dip = kCardRowCompactHeightDip;
+                InlineActionBtn primary_btn{};
+                primary_btn.label = std::wstring(TrZhEn(L"设为主屏", L"Make primary"));
+                primary_btn.icon = core::FluentIconGlyph::DesktopMonitor;
+                primary_btn.on_click = [this, dev_name](const RectI&) {
+                    if (!owner_) return;
+                    if (!os::SetPrimaryDisplay(dev_name)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"切换主显示器失败",
+                            L"Failed to set primary display")));
+                    }
+                    owner_->RefreshDisplaySnapshots();
+                    RebuildRows();
+                };
+                r.buttons.push_back(std::move(primary_btn));
+                rows_.push_back(std::move(r));
+            }
 
-            InlineActionBtn primary_btn{};
-            primary_btn.label = std::wstring(TrZhEn(L"设为主屏", L"Make primary"));
-            primary_btn.icon = core::FluentIconGlyph::DesktopMonitor;
-            primary_btn.on_click = [this, dev_name](const RectI&) {
-                if (!owner_) return;
-                if (!os::SetPrimaryDisplay(dev_name)) {
-                    owner_->ShowToastWarning(std::wstring(TrZhEn(
-                        L"切换主显示器失败",
-                        L"Failed to set primary display")));
-                }
-                owner_->RefreshDisplaySnapshots();
-                RebuildRows();
-            };
-            r.buttons.push_back(std::move(primary_btn));
-            rows_.push_back(std::move(r));
-        }
+            // Group 2: Resolution & scale
+            AddSectionHeader(std::wstring(TrZhEn(L"分辨率与缩放", L"Resolution & scale")));
 
-        // Group 2: Resolution & scale
-        AddSectionHeader(std::wstring(TrZhEn(L"分辨率与缩放", L"Resolution & scale")));
+            // 3. Resolution (with 15s revert confirmation)
+            {
+                SettingRow r{};
+                r.kind = RowKind::Dropdown;
+                r.title = std::wstring(TrZhEn(L"显示分辨率", L"Display resolution"));
+                r.height_dip = kCardRowCompactHeightDip;
 
-        // 3. Resolution (with 15s revert confirmation)
-        {
-            SettingRow r{};
-            r.kind = RowKind::Dropdown;
-            r.title = std::wstring(TrZhEn(L"显示分辨率", L"Display resolution"));
-            r.height_dip = kCardRowCompactHeightDip;
+                InlineActionBtn combo{};
+                combo.label = std::format(L"{} \u00D7 {}  \u25BE", disp.current_width, disp.current_height);
+                combo.enabled = !disp.supported_resolutions.empty();
+                combo.on_click = [this](const RectI& anchor_px) {
+                    ShowResolutionDropdownMenu(anchor_px);
+                };
+                r.buttons.push_back(std::move(combo));
+                rows_.push_back(std::move(r));
+            }
 
-            InlineActionBtn combo{};
-            combo.label = std::format(L"{} \u00D7 {}  \u25BE", disp.current_width, disp.current_height);
-            combo.enabled = !disp.supported_resolutions.empty();
-            combo.on_click = [this](const RectI& anchor_px) {
-                ShowResolutionDropdownMenu(anchor_px);
-            };
-            r.buttons.push_back(std::move(combo));
-            rows_.push_back(std::move(r));
-        }
+            // 4. DPI Scale (when supported)
+            if (disp.adv.dpi_supported && !disp.adv.dpi_values.empty()) {
+                SettingRow r{};
+                r.kind = RowKind::Dropdown;
+                r.title = std::wstring(TrZhEn(L"缩放比例", L"Scale"));
+                r.height_dip = kCardRowCompactHeightDip;
 
-        // 4. DPI Scale (when supported)
-        if (disp.adv.dpi_supported && !disp.adv.dpi_values.empty()) {
-            SettingRow r{};
-            r.kind = RowKind::Dropdown;
-            r.title = std::wstring(TrZhEn(L"缩放比例", L"Scale"));
-            r.height_dip = kCardRowCompactHeightDip;
-
-            InlineActionBtn combo{};
-            const bool is_rec = (disp.adv.current_dpi_percent == disp.adv.recommended_dpi_percent);
-            combo.label = std::format(
-                L"{}%{}  \u25BE",
-                disp.adv.current_dpi_percent,
-                is_rec ? TrZhEn(L" (推荐)", L" (Recommended)") : std::wstring_view{});
-            combo.on_click = [this](const RectI& anchor_px) {
-                ShowDpiScaleDropdownMenu(anchor_px);
-            };
-            r.buttons.push_back(std::move(combo));
-            rows_.push_back(std::move(r));
-        }
-
-        // 5. Display Orientation (with 15s revert confirmation)
-        {
-            SettingRow r{};
-            r.kind = RowKind::Dropdown;
-            r.title = std::wstring(TrZhEn(L"显示方向", L"Display orientation"));
-            r.height_dip = kCardRowCompactHeightDip;
-
-            InlineActionBtn combo{};
-            combo.label = std::wstring(FormatOrientationLabel(disp.adv.orientation)) + L"  \u25BE";
-            combo.on_click = [this](const RectI& anchor_px) {
-                ShowOrientationDropdownMenu(anchor_px);
-            };
-            r.buttons.push_back(std::move(combo));
-            rows_.push_back(std::move(r));
-        }
-
-        // Group 3: Refresh rate & color
-        AddSectionHeader(std::wstring(TrZhEn(L"刷新率与色彩", L"Refresh rate & color")));
-
-        // 6. Refresh Rate
-        {
-            SettingRow r{};
-            r.kind = RowKind::Dropdown;
-            r.title = std::wstring(TrZhEn(L"刷新率", L"Refresh rate"));
-            r.height_dip = kCardRowCompactHeightDip;
-
-            InlineActionBtn combo{};
-            if (disp.adv.drr_enabled) {
+                InlineActionBtn combo{};
+                const bool is_rec = (disp.adv.current_dpi_percent == disp.adv.recommended_dpi_percent);
                 combo.label = std::format(
-                    L"{} ({}\u2013{} Hz)  \u25BE",
-                    TrZhEn(L"动态", L"Dynamic"),
-                    disp.adv.drr_virtual_hz,
-                    disp.adv.drr_physical_hz);
-            } else {
-                combo.label = std::format(L"{} Hz  \u25BE", disp.current_hz);
+                    L"{}%{}  \u25BE",
+                    disp.adv.current_dpi_percent,
+                    is_rec ? TrZhEn(L" (推荐)", L" (Recommended)") : std::wstring_view{});
+                combo.on_click = [this](const RectI& anchor_px) {
+                    ShowDpiScaleDropdownMenu(anchor_px);
+                };
+                r.buttons.push_back(std::move(combo));
+                rows_.push_back(std::move(r));
             }
-            combo.enabled = !disp.supported_hz.empty();
-            combo.on_click = [this](const RectI& anchor_px) {
-                ShowRefreshRateDropdownMenu(anchor_px);
+
+            // 5. Display Orientation (with 15s revert confirmation)
+            {
+                SettingRow r{};
+                r.kind = RowKind::Dropdown;
+                r.title = std::wstring(TrZhEn(L"显示方向", L"Display orientation"));
+                r.height_dip = kCardRowCompactHeightDip;
+
+                InlineActionBtn combo{};
+                combo.label = std::wstring(FormatOrientationLabel(disp.adv.orientation)) + L"  \u25BE";
+                combo.on_click = [this](const RectI& anchor_px) {
+                    ShowOrientationDropdownMenu(anchor_px);
+                };
+                r.buttons.push_back(std::move(combo));
+                rows_.push_back(std::move(r));
+            }
+
+            // Group 3: Refresh rate & color
+            AddSectionHeader(std::wstring(TrZhEn(L"刷新率与色彩", L"Refresh rate & color")));
+
+            // 6. Refresh Rate
+            {
+                SettingRow r{};
+                r.kind = RowKind::Dropdown;
+                r.title = std::wstring(TrZhEn(L"刷新率", L"Refresh rate"));
+                r.height_dip = kCardRowCompactHeightDip;
+
+                InlineActionBtn combo{};
+                if (disp.adv.drr_enabled) {
+                    combo.label = std::format(
+                        L"{} ({}\u2013{} Hz)  \u25BE",
+                        TrZhEn(L"动态", L"Dynamic"),
+                        disp.adv.drr_virtual_hz,
+                        disp.adv.drr_physical_hz);
+                } else {
+                    combo.label = std::format(L"{} Hz  \u25BE", disp.current_hz);
+                }
+                combo.enabled = !disp.supported_hz.empty();
+                combo.on_click = [this](const RectI& anchor_px) {
+                    ShowRefreshRateDropdownMenu(anchor_px);
+                };
+                r.buttons.push_back(std::move(combo));
+                rows_.push_back(std::move(r));
+            }
+
+            // 7. Dynamic Refresh Rate (always shown; reflects current refresh rate and grays out when unsupported)
+            {
+                const std::wstring dev_name = disp.device_name;
+                const uint32_t cur_phys_hz =
+                    (disp.adv.drr_physical_hz > 0u) ? disp.adv.drr_physical_hz : disp.current_hz;
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.title = std::wstring(TrZhEn(L"动态刷新率", L"Dynamic refresh rate"));
+                r.enabled = disp.adv.drr_supported;
+                r.toggle_on = disp.adv.drr_supported && disp.adv.drr_enabled;
+                if (disp.adv.drr_supported && disp.adv.drr_virtual_hz > 0u && cur_phys_hz > 0u) {
+                    r.subtitle = std::format(
+                        L"{} Hz \u2013 {} Hz",
+                        disp.adv.drr_virtual_hz,
+                        cur_phys_hz);
+                } else if (cur_phys_hz < 119u) {
+                    r.subtitle = std::wstring(TrZhEn(
+                        L"不受支持（当前刷新率过低，需要至少 120 Hz）",
+                        L"Not supported (current refresh rate is too low; requires at least 120 Hz)"));
+                } else {
+                    r.subtitle = std::wstring(TrZhEn(
+                        L"不受支持（显示器硬件或驱动未启用可变刷新率）",
+                        L"Not supported (VRR/DRR is not enabled on this display or driver)"));
+                }
+                r.height_dip = kCardRowTallHeightDip;
+                if (r.enabled) {
+                    r.on_toggle = [this, dev_name](bool next) {
+                        if (!owner_) return;
+                        if (!os::SetDisplayDrrEnabled(dev_name, next)) {
+                            owner_->ShowToastWarning(std::wstring(TrZhEn(
+                                L"动态刷新率切换失败",
+                                L"Failed to update dynamic refresh rate")));
+                        }
+                        owner_->RefreshDisplaySnapshots();
+                        RebuildRows();
+                    };
+                }
+                rows_.push_back(std::move(r));
+            }
+
+            // 8. HDR (always shown; grays out when unsupported)
+            {
+                const std::wstring dev_name = disp.device_name;
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.title = std::wstring(TrZhEn(L"使用 HDR", L"Use HDR"));
+                r.enabled = disp.adv.hdr_supported;
+                r.toggle_on = disp.adv.hdr_supported && disp.adv.hdr_enabled;
+                if (!disp.adv.hdr_supported) {
+                    r.subtitle = std::wstring(TrZhEn(
+                        L"不受支持（当前显示器不支持 HDR）",
+                        L"Not supported (HDR is not supported on this display)"));
+                }
+                r.height_dip = r.subtitle.empty() ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
+                if (r.enabled) {
+                    r.on_toggle = [this, dev_name](bool next) {
+                        if (!owner_) return;
+                        if (!os::SetDisplayHdrEnabled(dev_name, next)) {
+                            owner_->ShowToastWarning(std::wstring(TrZhEn(
+                                L"HDR 状态切换失败",
+                                L"Failed to toggle HDR state")));
+                        }
+                        owner_->RefreshDisplaySnapshots();
+                        RebuildRows();
+                    };
+                }
+                rows_.push_back(std::move(r));
+            }
+        }
+
+        // Group 4: Precision Touchpad (only when touchpad hardware is present)
+        if (owner_->touchpad_snapshot_.present) {
+            const auto& tp = owner_->touchpad_snapshot_;
+            AddSectionHeader(std::wstring(TrZhEn(L"触控板", L"Touchpad")));
+
+            auto add_tp_toggle = [&](std::wstring title, bool value, auto setter) {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.title = std::move(title);
+                r.toggle_on = value;
+                r.height_dip = kCardRowCompactHeightDip;
+                r.on_toggle = [this, setter](bool next_val) {
+                    ApplyTouchpadMutation([setter, next_val](os::TouchpadSettingsSnapshot& s) {
+                        setter(s, next_val);
+                    });
+                };
+                rows_.push_back(std::move(r));
             };
-            r.buttons.push_back(std::move(combo));
-            rows_.push_back(std::move(r));
+
+            add_tp_toggle(
+                std::wstring(TrZhEn(
+                    L"连接鼠标时保持触控板开启",
+                    L"Leave touchpad on when a mouse is connected")),
+                tp.allow_active_when_mouse_present,
+                [](os::TouchpadSettingsSnapshot& s, bool v) { s.allow_active_when_mouse_present = v; });
+
+            // Touchpad sensitivity
+            {
+                SettingRow r{};
+                r.kind = RowKind::Dropdown;
+                r.title = std::wstring(TrZhEn(L"触控板灵敏度", L"Touchpad sensitivity"));
+                r.height_dip = kCardRowCompactHeightDip;
+
+                InlineActionBtn combo{};
+                combo.label = std::wstring(FormatTouchpadSensitivityLabel(tp.sensitivity_level));
+                combo.dropdown_chevron = true;
+                combo.on_click = [this](const RectI& anchor_px) {
+                    ShowTouchpadSensitivityDropdownMenu(anchor_px);
+                };
+                r.buttons.push_back(std::move(combo));
+                rows_.push_back(std::move(r));
+            }
+
+            // Cursor speed
+            {
+                SettingRow r{};
+                r.kind = RowKind::Dropdown;
+                r.title = std::wstring(TrZhEn(L"光标速度", L"Cursor speed"));
+                r.height_dip = kCardRowCompactHeightDip;
+
+                InlineActionBtn combo{};
+                combo.label = FormatTouchpadCursorSpeedLabel(tp.cursor_speed);
+                combo.dropdown_chevron = true;
+                combo.on_click = [this](const RectI& anchor_px) {
+                    ShowTouchpadCursorSpeedDropdownMenu(anchor_px);
+                };
+                r.buttons.push_back(std::move(combo));
+                rows_.push_back(std::move(r));
+            }
+
+            if (tp.feedback_supported) {
+                add_tp_toggle(
+                    std::wstring(TrZhEn(L"触觉反馈", L"Touchpad feedback")),
+                    tp.feedback_enabled,
+                    [](os::TouchpadSettingsSnapshot& s, bool v) { s.feedback_enabled = v; });
+            }
+
+            // Collapsible Touchpad Gestures row (collapsed by default, click full row to expand)
+            {
+                SettingRow r{};
+                r.kind = RowKind::Disclosure;
+                r.title = std::wstring(TrZhEn(L"触控手势", L"Touchpad gestures"));
+                r.toggle_on = touchpad_gestures_expanded_;
+                r.height_dip = kCardRowCompactHeightDip;
+                r.on_toggle = [this](bool next_val) {
+                    touchpad_gestures_expanded_ = next_val;
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            if (touchpad_gestures_expanded_) {
+                add_tp_toggle(
+                    std::wstring(TrZhEn(L"单指轻击点击", L"Tap with a single finger to single-click")),
+                    tp.tap_enabled,
+                    [](os::TouchpadSettingsSnapshot& s, bool v) { s.tap_enabled = v; });
+
+                add_tp_toggle(
+                    std::wstring(TrZhEn(L"双指轻击右键", L"Tap with two fingers to right-click")),
+                    tp.two_finger_tap_enabled,
+                    [](os::TouchpadSettingsSnapshot& s, bool v) { s.two_finger_tap_enabled = v; });
+
+                add_tp_toggle(
+                    std::wstring(TrZhEn(L"双击并拖动以多选", L"Tap twice and drag to multi-select")),
+                    tp.tap_and_drag_enabled,
+                    [](os::TouchpadSettingsSnapshot& s, bool v) { s.tap_and_drag_enabled = v; });
+
+                // Two-finger scrolling direction
+                {
+                    SettingRow r{};
+                    r.kind = RowKind::Dropdown;
+                    r.title = std::wstring(TrZhEn(L"双指滚动方向", L"Scrolling direction"));
+                    r.height_dip = kCardRowCompactHeightDip;
+
+                    InlineActionBtn combo{};
+                    combo.label = std::wstring(
+                        FormatTouchpadScrollDirectionLabel(tp.scroll_direction_reversed));
+                    combo.dropdown_chevron = true;
+                    combo.on_click = [this](const RectI& anchor_px) {
+                        ShowTouchpadScrollDirectionDropdownMenu(anchor_px);
+                    };
+                    r.buttons.push_back(std::move(combo));
+                    rows_.push_back(std::move(r));
+                }
+
+                add_tp_toggle(
+                    std::wstring(TrZhEn(L"双指捏合缩放", L"Pinch to zoom")),
+                    tp.zoom_enabled,
+                    [](os::TouchpadSettingsSnapshot& s, bool v) { s.zoom_enabled = v; });
+            }
         }
 
-        // 7. Dynamic Refresh Rate (always shown; reflects current refresh rate and grays out when unsupported)
+        // Group 5: Printers & scanners
         {
-            const std::wstring dev_name = disp.device_name;
-            const uint32_t cur_phys_hz =
-                (disp.adv.drr_physical_hz > 0u) ? disp.adv.drr_physical_hz : disp.current_hz;
-            SettingRow r{};
-            r.kind = RowKind::Toggle;
-            r.title = std::wstring(TrZhEn(L"动态刷新率", L"Dynamic refresh rate"));
-            r.enabled = disp.adv.drr_supported;
-            r.toggle_on = disp.adv.drr_supported && disp.adv.drr_enabled;
-            if (disp.adv.drr_supported && disp.adv.drr_virtual_hz > 0u && cur_phys_hz > 0u) {
-                r.subtitle = std::format(
-                    L"{} Hz \u2013 {} Hz",
-                    disp.adv.drr_virtual_hz,
-                    cur_phys_hz);
-            } else if (cur_phys_hz < 119u) {
-                r.subtitle = std::wstring(TrZhEn(
-                    L"不受支持（当前刷新率过低，需要至少 120 Hz）",
-                    L"Not supported (current refresh rate is too low; requires at least 120 Hz)"));
+            std::vector<InlineActionBtn> prt_hdr_btns;
+            {
+                InlineActionBtn add_btn{};
+                add_btn.label = std::wstring(TrZhEn(L"添加打印机", L"Add printer"));
+                add_btn.icon = core::FluentIconGlyph::Add;
+                add_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->HideDialog(true);
+                    os::LaunchPrinterAddWizard();
+                };
+                prt_hdr_btns.push_back(std::move(add_btn));
+
+                InlineActionBtn scan_btn{};
+                scan_btn.label = std::wstring(TrZhEn(L"扫描", L"Scan"));
+                scan_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->HideDialog(true);
+                    os::LaunchScannerWizard();
+                };
+                prt_hdr_btns.push_back(std::move(scan_btn));
+
+                InlineActionBtn ref_btn{};
+                ref_btn.label = std::wstring(TrZhEn(L"刷新", L"Refresh"));
+                ref_btn.icon = core::FluentIconGlyph::Refresh;
+                ref_btn.on_click = [this](const RectI&) {
+                    if (owner_) {
+                        owner_->RefreshPrintersAsync();
+                        RebuildRows();
+                    }
+                };
+                prt_hdr_btns.push_back(std::move(ref_btn));
+            }
+            AddSectionHeader(
+                std::wstring(TrZhEn(L"打印机与扫描仪", L"Printers & scanners")),
+                std::move(prt_hdr_btns));
+
+            const auto& prt = owner_->printers_snapshot_;
+            if (owner_->printers_loading_ && prt.printers.empty()) {
+                SettingRow hint{};
+                hint.kind = RowKind::EmptyHint;
+                hint.title = std::wstring(TrZhEn(
+                    L"正在加载打印机列表...",
+                    L"Loading printers..."));
+                hint.height_dip = 48.0f;
+                rows_.push_back(std::move(hint));
+            } else if (prt.spooler_state == os::SpoolerServiceState::Disabled) {
+                SettingRow hint{};
+                hint.kind = RowKind::EmptyHint;
+                hint.title = std::wstring(TrZhEn(
+                    L"打印后台处理程序 (Spooler) 已禁用",
+                    L"Print Spooler service is disabled"));
+                hint.height_dip = 48.0f;
+                rows_.push_back(std::move(hint));
+            } else if (prt.spooler_state != os::SpoolerServiceState::Running) {
+                SettingRow hint{};
+                hint.kind = RowKind::EmptyHint;
+                hint.title = std::wstring(TrZhEn(
+                    L"打印后台处理程序 (Spooler) 未运行",
+                    L"Print Spooler service is not running"));
+                hint.height_dip = 48.0f;
+                rows_.push_back(std::move(hint));
+            } else if (prt.printers.empty()) {
+                SettingRow hint{};
+                hint.kind = RowKind::EmptyHint;
+                hint.title = std::wstring(TrZhEn(
+                    L"未检测到已安装的打印机",
+                    L"No printers installed"));
+                hint.height_dip = 48.0f;
+                rows_.push_back(std::move(hint));
             } else {
-                r.subtitle = std::wstring(TrZhEn(
-                    L"不受支持（显示器硬件或驱动未启用可变刷新率）",
-                    L"Not supported (VRR/DRR is not enabled on this display or driver)"));
-            }
-            r.height_dip = kCardRowTallHeightDip;
-            if (r.enabled) {
-                r.on_toggle = [this, dev_name](bool next) {
-                    if (!owner_) return;
-                    if (!os::SetDisplayDrrEnabled(dev_name, next)) {
-                        owner_->ShowToastWarning(std::wstring(TrZhEn(
-                            L"动态刷新率切换失败",
-                            L"Failed to update dynamic refresh rate")));
+                for (const auto& entry : prt.printers) {
+                    const std::wstring printer_name = entry.name;
+                    const bool is_default = entry.is_default;
+
+                    SettingRow r{};
+                    r.kind = RowKind::ActionPair;
+                    r.title = entry.name;
+                    if (is_default) {
+                        r.badge_text = std::wstring(TrZhEn(L"默认", L"Default"));
                     }
-                    owner_->RefreshDisplaySnapshots();
-                    RebuildRows();
-                };
+                    r.subtitle = FormatPrinterSubtitle(entry);
+                    r.height_dip = kCardRowTallHeightDip;
+
+                    InlineActionBtn queue_btn{};
+                    queue_btn.label = std::wstring(TrZhEn(L"队列", L"Queue"));
+                    queue_btn.icon = core::FluentIconGlyph::Print;
+                    queue_btn.on_click = [this, printer_name](const RectI&) {
+                        if (owner_) owner_->HideDialog(true);
+                        os::LaunchPrinterQueue(printer_name);
+                    };
+                    r.buttons.push_back(std::move(queue_btn));
+
+                    InlineActionBtn manage_btn{};
+                    manage_btn.label = std::wstring(TrZhEn(L"操作", L"Manage"));
+                    manage_btn.dropdown_chevron = true;
+                    manage_btn.on_click = [this, printer_name, is_default](const RectI& anchor_px) {
+                        ShowPrinterManageMenu(printer_name, is_default, anchor_px);
+                    };
+                    r.buttons.push_back(std::move(manage_btn));
+
+                    rows_.push_back(std::move(r));
+                }
             }
-            rows_.push_back(std::move(r));
         }
 
-        // 8. HDR (always shown; grays out when unsupported)
+        // Group 6: Input devices (inline buttons on section header, no shared card box)
         {
-            const std::wstring dev_name = disp.device_name;
-            SettingRow r{};
-            r.kind = RowKind::Toggle;
-            r.title = std::wstring(TrZhEn(L"使用 HDR", L"Use HDR"));
-            r.enabled = disp.adv.hdr_supported;
-            r.toggle_on = disp.adv.hdr_supported && disp.adv.hdr_enabled;
-            if (!disp.adv.hdr_supported) {
-                r.subtitle = std::wstring(TrZhEn(
-                    L"不受支持（当前显示器不支持 HDR）",
-                    L"Not supported (HDR is not supported on this display)"));
-            }
-            r.height_dip = r.subtitle.empty() ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
-            if (r.enabled) {
-                r.on_toggle = [this, dev_name](bool next) {
-                    if (!owner_) return;
-                    if (!os::SetDisplayHdrEnabled(dev_name, next)) {
-                        owner_->ShowToastWarning(std::wstring(TrZhEn(
-                            L"HDR 状态切换失败",
-                            L"Failed to toggle HDR state")));
-                    }
-                    owner_->RefreshDisplaySnapshots();
-                    RebuildRows();
+            std::vector<InlineActionBtn> input_hdr_btns;
+            {
+                InlineActionBtn mouse_btn{};
+                mouse_btn.label = std::wstring(TrZhEn(L"鼠标属性", L"Mouse properties"));
+                mouse_btn.icon = core::FluentIconGlyph::Mouse;
+                mouse_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->HideDialog(true);
+                    LaunchHardwareTool(L"rundll32.exe", L"shell32.dll,Control_RunDLL main.cpl,,0");
                 };
+                input_hdr_btns.push_back(std::move(mouse_btn));
+
+                InlineActionBtn kb_btn{};
+                kb_btn.label = std::wstring(TrZhEn(L"键盘属性", L"Keyboard properties"));
+                kb_btn.icon = core::FluentIconGlyph::Keyboard;
+                kb_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->HideDialog(true);
+                    LaunchHardwareTool(L"rundll32.exe", L"shell32.dll,Control_RunDLL main.cpl,@1");
+                };
+                input_hdr_btns.push_back(std::move(kb_btn));
+
+                InlineActionBtn sound_btn{};
+                sound_btn.label = std::wstring(TrZhEn(L"声音设备", L"Sound devices"));
+                sound_btn.icon = core::FluentIconGlyph::AudioOutput;
+                sound_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->HideDialog(true);
+                    LaunchHardwareTool(L"rundll32.exe", L"shell32.dll,Control_RunDLL mmsys.cpl");
+                };
+                input_hdr_btns.push_back(std::move(sound_btn));
             }
-            rows_.push_back(std::move(r));
+            AddSectionHeader(
+                std::wstring(TrZhEn(L"输入设备", L"Input devices")),
+                std::move(input_hdr_btns));
         }
     }
 
@@ -2943,6 +3282,221 @@ private:
             owner_->GetHwnd(), placement, std::move(items));
     }
 
+    void ApplyTouchpadMutation(std::function<void(os::TouchpadSettingsSnapshot&)> mutator) {
+        if (!owner_ || !mutator) {
+            return;
+        }
+        os::TouchpadSettingsSnapshot next = owner_->touchpad_snapshot_;
+        mutator(next);
+        if (!os::ApplyTouchpadSettings(next)) {
+            owner_->ShowToastWarning(std::wstring(TrZhEn(
+                L"触控板设置应用失败",
+                L"Failed to apply touchpad settings")));
+        }
+        owner_->touchpad_snapshot_ = os::QueryTouchpadSettings();
+        RebuildRows();
+    }
+
+    void ShowTouchpadSensitivityDropdownMenu(const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        const uint32_t current = owner_->touchpad_snapshot_.sensitivity_level;
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(5);
+        auto alive = owner_->alive_token_;
+        for (uint32_t level = 0u; level <= 4u; ++level) {
+            ui::PopupMenuItem item{};
+            item.label = std::wstring(FormatTouchpadSensitivityLabel(level));
+            item.is_checked = (level == current);
+            item.is_radio_check = true;
+            item.on_invoke = [this, alive, level]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                ApplyTouchpadMutation([level](os::TouchpadSettingsSnapshot& s) {
+                    s.sensitivity_level = level;
+                });
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = 176.0f;
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowTouchpadCursorSpeedDropdownMenu(const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        const uint32_t current = owner_->touchpad_snapshot_.cursor_speed;
+        static constexpr std::array<uint32_t, 5> kPresets = {4u, 7u, 10u, 14u, 18u};
+        std::vector<uint32_t> speeds(kPresets.begin(), kPresets.end());
+        if (std::find(speeds.begin(), speeds.end(), current) == speeds.end() &&
+            current >= 1u && current <= 20u) {
+            speeds.push_back(current);
+            std::sort(speeds.begin(), speeds.end());
+        }
+
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(speeds.size());
+        auto alive = owner_->alive_token_;
+        for (uint32_t speed : speeds) {
+            ui::PopupMenuItem item{};
+            item.label = FormatTouchpadCursorSpeedLabel(speed);
+            item.is_checked = (speed == current);
+            item.is_radio_check = true;
+            item.on_invoke = [this, alive, speed]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                ApplyTouchpadMutation([speed](os::TouchpadSettingsSnapshot& s) {
+                    s.cursor_speed = speed;
+                });
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = 160.0f;
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowTouchpadScrollDirectionDropdownMenu(const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        const bool current_rev = owner_->touchpad_snapshot_.scroll_direction_reversed;
+        static constexpr std::array<bool, 2> kOptions = {false, true};
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(kOptions.size());
+        auto alive = owner_->alive_token_;
+        for (bool rev : kOptions) {
+            ui::PopupMenuItem item{};
+            item.label = std::wstring(FormatTouchpadScrollDirectionLabel(rev));
+            item.is_checked = (rev == current_rev);
+            item.is_radio_check = true;
+            item.on_invoke = [this, alive, rev]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                ApplyTouchpadMutation([rev](os::TouchpadSettingsSnapshot& s) {
+                    s.scroll_direction_reversed = rev;
+                });
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = 216.0f;
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowPrinterManageMenu(
+        const std::wstring& printer_name,
+        bool is_default,
+        const RectI& anchor_px) {
+        if (!owner_ || printer_name.empty()) return;
+        EnsureSharedPopupReady();
+
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(4);
+        auto alive = owner_->alive_token_;
+
+        if (!is_default) {
+            ui::PopupMenuItem def_item{};
+            def_item.label = std::wstring(TrZhEn(L"设为默认打印机", L"Set as default"));
+            def_item.icon = core::FluentIconGlyph::CheckMark;
+            def_item.on_invoke = [this, alive, printer_name]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                SettingsDialogWindow* dlg = owner_;
+                if (dlg->ctx_.threadPool != nullptr && dlg->ctx_.eventBus != nullptr) {
+                    std::weak_ptr<AsyncLifetime> weak_alive = alive;
+                    auto* bus = dlg->ctx_.eventBus;
+                    dlg->ctx_.threadPool->SubmitMta([dlg, weak_alive, bus, printer_name]() {
+                        const bool ok = os::SetDefaultPrinterByName(printer_name);
+                        bus->PostCallbackToMainThread([dlg, weak_alive, ok]() {
+                            auto guard = weak_alive.lock();
+                            if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                                return;
+                            }
+                            if (!ok) {
+                                dlg->ShowToastWarning(std::wstring(TrZhEn(
+                                    L"设置默认打印机失败",
+                                    L"Failed to set default printer")));
+                            }
+                            dlg->RefreshPrintersAsync();
+                        });
+                    });
+                } else {
+                    if (!os::SetDefaultPrinterByName(printer_name)) {
+                        dlg->ShowToastWarning(std::wstring(TrZhEn(
+                            L"设置默认打印机失败",
+                            L"Failed to set default printer")));
+                    }
+                    dlg->RefreshPrintersAsync();
+                }
+            };
+            items.push_back(std::move(def_item));
+        }
+
+        {
+            ui::PopupMenuItem queue_item{};
+            queue_item.label = std::wstring(TrZhEn(L"打开打印队列", L"Open print queue"));
+            queue_item.icon = core::FluentIconGlyph::Print;
+            queue_item.on_invoke = [dlg = owner_, printer_name]() {
+                if (dlg) dlg->HideDialog(true);
+                os::LaunchPrinterQueue(printer_name);
+            };
+            items.push_back(std::move(queue_item));
+        }
+
+        {
+            ui::PopupMenuItem pref_item{};
+            pref_item.label = std::wstring(TrZhEn(L"打印首选项", L"Printing preferences"));
+            pref_item.icon = core::FluentIconGlyph::Settings;
+            pref_item.on_invoke = [dlg = owner_, printer_name]() {
+                if (dlg) dlg->HideDialog(true);
+                os::LaunchPrinterPreferences(printer_name);
+            };
+            items.push_back(std::move(pref_item));
+        }
+
+        {
+            ui::PopupMenuItem prop_item{};
+            prop_item.label = std::wstring(TrZhEn(L"打印机属性", L"Printer properties"));
+            prop_item.icon = core::FluentIconGlyph::Properties;
+            prop_item.on_invoke = [dlg = owner_, printer_name]() {
+                if (dlg) dlg->HideDialog(true);
+                os::LaunchPrinterProperties(printer_name);
+            };
+            items.push_back(std::move(prop_item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = 188.0f;
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
     // ------------------------------------------------------------------------
     // Row Coordinate Calculation & Hit Testing
     // ------------------------------------------------------------------------
@@ -3044,15 +3598,28 @@ private:
                     40.0f,
                     20.0f);
             } else if (row.kind == RowKind::ButtonStrip && !row.buttons.empty()) {
+                const float content_left = card_left + 14.0f;
+                const float content_right = (std::max)(content_left + 80.0f, card_right - 14.0f);
+                const float max_btn_w = content_right - content_left;
                 const float btn_h = 28.0f;
-                const float btn_y = row.top_dip + row.height_dip - btn_h - 8.0f;
-                float bx = card_left + 14.0f;
+                const float gap_x = 8.0f;
+                const float gap_y = 8.0f;
+                float bx = content_left;
+                float by = row.top_dip + (row.title.empty() ? 10.0f : 32.0f);
                 for (auto& btn : row.buttons) {
                     const float icon_extra = (btn.icon != core::FluentIconGlyph::None) ? 20.0f : 0.0f;
-                    const float bw = (std::max)(74.0f, EstimateTextWidthDip(btn.label) + 24.0f + icon_extra);
-                    btn.hit_rect_dip = RectF::FromXYWH(bx, btn_y, bw, btn_h);
-                    bx += bw + 8.0f;
+                    const float bw = std::clamp(
+                        EstimateTextWidthDip(btn.label) + 24.0f + icon_extra,
+                        74.0f,
+                        max_btn_w);
+                    if (bx > content_left && bx + bw > content_right) {
+                        bx = content_left;
+                        by += btn_h + gap_y;
+                    }
+                    btn.hit_rect_dip = RectF::FromXYWH(bx, by, bw, btn_h);
+                    bx += bw + gap_x;
                 }
+                row.height_dip = (by + btn_h + 10.0f) - row.top_dip;
             } else if (row.kind == RowKind::TagChips) {
                 if (row.buttons.empty()) {
                     row.height_dip = kCardRowTallHeightDip;
@@ -3258,7 +3825,7 @@ private:
                         return {HitTarget::Zone::RowSegment, i, s};
                     }
                 }
-            } else if (row.kind == RowKind::Toggle) {
+            } else if (row.kind == RowKind::Toggle || row.kind == RowKind::Disclosure) {
                 if (!row.enabled) {
                     continue;
                 }
@@ -3303,6 +3870,7 @@ private:
                     scroll_y_dip_ = 0.0f;
                     if (next_tab == NavTab::Display) {
                         owner_->RefreshDisplaySnapshots();
+                        owner_->RefreshHardwareSnapshots();
                     } else if (next_tab == NavTab::System) {
                         owner_->RefreshSystemAndPowerSnapshots();
                     }
@@ -3475,7 +4043,7 @@ private:
             {core::FluentIconGlyph::Personalize, L"个性化", L"Personalization"},
             {core::FluentIconGlyph::WindowsLogo, L"任务栏与面板", L"Taskbar & panels"},
             {core::FluentIconGlyph::Search, L"启动器", L"Launcher"},
-            {core::FluentIconGlyph::DesktopMonitor, L"显示器", L"Display"},
+            {core::FluentIconGlyph::Devices, L"硬件与设备", L"Hardware & devices"},
             {core::FluentIconGlyph::Settings, L"系统", L"System"},
         }};
 
@@ -3923,7 +4491,7 @@ private:
             }
 
             if (row.kind == RowKind::ButtonStrip) {
-                if (text_pri) {
+                if (text_pri && !row.title.empty()) {
                     if (auto layout = ctx.brushes->CreateTextLayout(
                             row.title,
                             core::TextFormatRole::Body,
@@ -4181,6 +4749,40 @@ private:
                 const bool hov = row.enabled &&
                     (hovered_.zone == HitTarget::Zone::RowToggle && hovered_.primary_index == i);
                 PaintToggleSwitch(ctx, trc, row.toggle_on, hov, is_dark, under_modal, row.enabled);
+            } else if (row.kind == RowKind::Disclosure) {
+                const bool hov = row.enabled &&
+                    (hovered_.zone == HitTarget::Zone::RowToggle && hovered_.primary_index == i);
+                const bool prs = row.enabled &&
+                    (pressed_.zone == HitTarget::Zone::RowToggle && pressed_.primary_index == i);
+                if (hov || prs) {
+                    const ColorRgba row_wash = is_dark
+                        ? ColorRgba{1.0f, 1.0f, 1.0f, prs ? 0.06f : 0.04f}
+                        : ColorRgba{0.0f, 0.0f, 0.0f, prs ? 0.055f : 0.032f};
+                    if (auto* wbr = ctx.brushes->GetOrCreateSolidBrush(row_wash)) {
+                        const D2D1_RECT_F wash_rc = D2D1::RectF(card_left, row_top, card_right, row_bot);
+                        if (under_modal) {
+                            ctx.dc->FillRectangle(wash_rc, wbr);
+                        } else {
+                            ctx.dc->FillRoundedRectangle(
+                                D2D1::RoundedRect(wash_rc, kCardRadiusDip, kCardRadiusDip), wbr);
+                        }
+                    }
+                }
+                constexpr float kChevronBoxW = 20.0f;
+                const RectF chev_rc{
+                    card_right - 14.0f - kChevronBoxW,
+                    row_top,
+                    card_right - 14.0f,
+                    row_bot};
+                right_ctrl_left = chev_rc.left - 10.0f;
+                if (auto* chev_br = hov ? text_pri : text_sec) {
+                    ctx.brushes->DrawIconGlyph(
+                        ctx.dc,
+                        row.toggle_on ? core::FluentIconGlyph::ChevronUp : core::FluentIconGlyph::ChevronDown,
+                        chev_rc,
+                        chev_br,
+                        11.5f);
+                }
             } else if (!row.buttons.empty()) {
                 for (size_t b = 0; b < row.buttons.size(); ++b) {
                     const RectF brc = row.buttons[b].hit_rect_dip.Offset(ox, oy);
@@ -4745,6 +5347,7 @@ private:
     std::vector<SettingRow> rows_;
     float content_height_dip_ = 0.0f;
     float scroll_y_dip_ = 0.0f;
+    bool touchpad_gestures_expanded_ = false;
 
     // In-app Fluent Color Picker modal state
     float picker_h_ = 206.0f;
@@ -4907,6 +5510,7 @@ bool SettingsDialogWindow::OpenInternal(
     if (mode_ == DialogMode::FullSettings) {
         if (active_tab_ == NavTab::Display) {
             RefreshDisplaySnapshots();
+            RefreshHardwareSnapshots();
         } else if (active_tab_ == NavTab::System) {
             RefreshSystemAndPowerSnapshots();
         }
@@ -5550,6 +6154,41 @@ void SettingsDialogWindow::RefreshDisplaySnapshots() {
     }
 }
 
+void SettingsDialogWindow::RefreshHardwareSnapshots() {
+    touchpad_snapshot_ = os::QueryTouchpadSettings();
+    hardware_loaded_ = true;
+    RefreshPrintersAsync();
+}
+
+void SettingsDialogWindow::RefreshPrintersAsync() {
+    printers_loading_ = true;
+    const uint64_t req_seq = ++printers_query_seq_;
+    if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+        std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+        auto* bus = ctx_.eventBus;
+        ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq]() {
+            os::PrintersSnapshot snap = os::QueryPrintersSnapshot();
+            bus->PostCallbackToMainThread(
+                [this, weak_alive, req_seq, snap = std::move(snap)]() mutable {
+                    auto guard = weak_alive.lock();
+                    if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                        req_seq != printers_query_seq_) {
+                        return;
+                    }
+                    printers_snapshot_ = std::move(snap);
+                    printers_loading_ = false;
+                    if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                        active_tab_ == NavTab::Display && root_widget_) {
+                        root_widget_->RebuildRows();
+                    }
+                });
+        });
+    } else {
+        printers_snapshot_ = os::QueryPrintersSnapshot();
+        printers_loading_ = false;
+    }
+}
+
 void SettingsDialogWindow::RefreshSystemAndPowerSnapshots() {
     power_snapshot_ = os::QueryPowerSettings();
     system_power_snapshots_loaded_ = true;
@@ -6006,6 +6645,7 @@ void SettingsDialogWindow::OpenConfigFolderInFileManager() {
     nav.folderOrVirtualPath = ctx_.configCenter->GetConfigDir().wstring();
     nav.forceNewWindow = false;
     nav.openInNewTab = true;
+    HideDialog(true);
     ctx_.eventBus->Publish(nav);
 }
 

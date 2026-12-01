@@ -140,6 +140,7 @@ struct BluetoothDynamicApi {
         HBLUETOOTH_RADIO_FIND(WINAPI*)(const BLUETOOTH_FIND_RADIO_PARAMS*, HANDLE*);
     using PFN_BluetoothFindNextRadio = BOOL(WINAPI*)(HBLUETOOTH_RADIO_FIND, HANDLE*);
     using PFN_BluetoothFindRadioClose = BOOL(WINAPI*)(HBLUETOOTH_RADIO_FIND);
+    using PFN_BluetoothGetRadioInfo = DWORD(WINAPI*)(HANDLE, PBLUETOOTH_RADIO_INFO);
     using PFN_BluetoothFindFirstDevice =
         HBLUETOOTH_DEVICE_FIND(WINAPI*)(const BLUETOOTH_DEVICE_SEARCH_PARAMS*, BLUETOOTH_DEVICE_INFO*);
     using PFN_BluetoothFindNextDevice = BOOL(WINAPI*)(HBLUETOOTH_DEVICE_FIND, BLUETOOTH_DEVICE_INFO*);
@@ -167,6 +168,7 @@ struct BluetoothDynamicApi {
     PFN_BluetoothFindFirstRadio FindFirstRadio = nullptr;
     PFN_BluetoothFindNextRadio FindNextRadio = nullptr;
     PFN_BluetoothFindRadioClose FindRadioClose = nullptr;
+    PFN_BluetoothGetRadioInfo GetRadioInfo = nullptr;
     PFN_BluetoothFindFirstDevice FindFirstDevice = nullptr;
     PFN_BluetoothFindNextDevice FindNextDevice = nullptr;
     PFN_BluetoothFindDeviceClose FindDeviceClose = nullptr;
@@ -196,6 +198,8 @@ struct BluetoothDynamicApi {
             ::GetProcAddress(mod, "BluetoothFindNextRadio"));
         FindRadioClose = reinterpret_cast<PFN_BluetoothFindRadioClose>(
             ::GetProcAddress(mod, "BluetoothFindRadioClose"));
+        GetRadioInfo = reinterpret_cast<PFN_BluetoothGetRadioInfo>(
+            ::GetProcAddress(mod, "BluetoothGetRadioInfo"));
         FindFirstDevice = reinterpret_cast<PFN_BluetoothFindFirstDevice>(
             ::GetProcAddress(mod, "BluetoothFindFirstDevice"));
         FindNextDevice = reinterpret_cast<PFN_BluetoothFindNextDevice>(
@@ -917,6 +921,57 @@ struct ClassicWin32DeviceRecord {
     return true;
 }
 
+[[nodiscard]] std::wstring QueryLocalBluetoothRadioName(const BluetoothDynamicApi& bth) noexcept {
+    if (!bth.CanEnumerateRadios() || bth.GetRadioInfo == nullptr) {
+        return {};
+    }
+    BLUETOOTH_FIND_RADIO_PARAMS rp{};
+    rp.dwSize = sizeof(rp);
+    HANDLE h_radio = nullptr;
+    HBLUETOOTH_RADIO_FIND h_find = bth.FindFirstRadio(&rp, &h_radio);
+    if (h_find == nullptr) {
+        return {};
+    }
+
+    std::wstring radio_name;
+    do {
+        if (h_radio != nullptr) {
+            if (radio_name.empty()) {
+                BLUETOOTH_RADIO_INFO info{};
+                info.dwSize = sizeof(info);
+                if (bth.GetRadioInfo(h_radio, &info) == ERROR_SUCCESS) {
+                    info.szName[_countof(info.szName) - 1] = L'\0';
+                    radio_name = TrimWhitespace(info.szName);
+                }
+            }
+            ::CloseHandle(h_radio);
+            h_radio = nullptr;
+        }
+    } while (radio_name.empty() && bth.FindNextRadio(h_find, &h_radio) != FALSE);
+
+    bth.FindRadioClose(h_find);
+    return radio_name;
+}
+
+[[nodiscard]] std::wstring QueryComputerHostnameFallback() noexcept {
+    DWORD buf_len = 0;
+    ::GetComputerNameExW(ComputerNameDnsHostname, nullptr, &buf_len);
+    if (buf_len <= 1) {
+        return {};
+    }
+    try {
+        std::wstring host_name(static_cast<size_t>(buf_len), L'\0');
+        DWORD out_len = buf_len;
+        if (::GetComputerNameExW(ComputerNameDnsHostname, host_name.data(), &out_len) != FALSE &&
+            out_len > 0) {
+            host_name.resize(static_cast<size_t>(out_len));
+            return TrimWhitespace(host_name);
+        }
+    } catch (...) {
+    }
+    return {};
+}
+
 [[nodiscard]] bool HasPresentBluetoothClassDevice() noexcept {
     constexpr wchar_t kBluetoothClassGuid[] = L"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}";
     constexpr ULONG kIdListFlags = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
@@ -1187,6 +1242,203 @@ void PopulatePnpBatteryLevels(std::vector<BluetoothDeviceEntry>& devices) noexce
                     entry.battery_percent = static_cast<uint8_t>(battery_val);
                 }
             }
+        }
+    }
+}
+
+[[nodiscard]] uint64_t TryExtractMacFromBthInstanceId(std::wstring_view inst_id) noexcept {
+    const size_t last_sep = inst_id.rfind(L'\\');
+    const std::wstring_view tail =
+        (last_sep == std::wstring_view::npos) ? inst_id : inst_id.substr(last_sep + 1);
+
+    size_t pos = 0;
+    while (pos < tail.size()) {
+        while (pos < tail.size() && (tail[pos] == L'&' || tail[pos] == L'_')) {
+            ++pos;
+        }
+        size_t end = pos;
+        while (end < tail.size() && tail[end] != L'&' && tail[end] != L'_') {
+            ++end;
+        }
+        if (end - pos == 12) {
+            const uint64_t mac = ParseBluetoothMacAddress(tail.substr(pos, 12));
+            if (mac != 0) {
+                return mac;
+            }
+        }
+        pos = end;
+    }
+    return 0;
+}
+
+[[nodiscard]] std::optional<uint32_t> TryParseComPortNumber(std::wstring_view port) noexcept {
+    if (!StartsWithCaseInsensitive(port, L"COM") || port.size() <= 3) {
+        return std::nullopt;
+    }
+    uint32_t value = 0;
+    for (size_t i = 3; i < port.size(); ++i) {
+        const wchar_t ch = port[i];
+        if (ch < L'0' || ch > L'9') {
+            return std::nullopt;
+        }
+        if (value > 999999u) {
+            return std::nullopt;
+        }
+        value = value * 10u + static_cast<uint32_t>(ch - L'0');
+    }
+    return value;
+}
+
+void PopulateBluetoothComPorts(std::vector<BluetoothDeviceEntry>& entries) noexcept {
+    struct PairedTarget {
+        size_t index = 0;
+        std::wstring mac12;
+    };
+    std::vector<PairedTarget> paired_targets;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        entries[i].com_ports.clear();
+        if (entries[i].is_paired) {
+            PairedTarget t{};
+            t.index = i;
+            if (entries[i].address != 0) {
+                t.mac12 = FormatMac12HexUpper(entries[i].address);
+            }
+            paired_targets.push_back(std::move(t));
+        }
+    }
+    if (paired_targets.empty()) {
+        return;
+    }
+
+    constexpr wchar_t kPortsClassGuid[] = L"{4d36e978-e325-11ce-bfc1-08002be10318}";
+    constexpr ULONG kIdListFlags = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
+    ULONG list_chars = 0;
+    if (::CM_Get_Device_ID_List_SizeW(&list_chars, kPortsClassGuid, kIdListFlags) != CR_SUCCESS ||
+        list_chars <= 1) {
+        return;
+    }
+
+    std::vector<wchar_t> id_buffer;
+    try {
+        id_buffer.assign(static_cast<size_t>(list_chars) + 2, L'\0');
+    } catch (...) {
+        return;
+    }
+
+    if (::CM_Get_Device_ID_ListW(
+            kPortsClassGuid,
+            id_buffer.data(),
+            list_chars,
+            kIdListFlags) != CR_SUCCESS) {
+        return;
+    }
+
+    const wchar_t* cursor = id_buffer.data();
+    while (*cursor != L'\0') {
+        const std::wstring_view inst_id(cursor);
+        cursor += inst_id.size() + 1;
+
+        if (!StartsWithCaseInsensitive(inst_id, L"BTHENUM\\")) {
+            continue;
+        }
+
+        DEVINST dev_inst = 0;
+        if (::CM_Locate_DevNodeW(
+                &dev_inst,
+                const_cast<DEVINSTID_W>(inst_id.data()),
+                CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) {
+            continue;
+        }
+
+        HKEY hkey = nullptr;
+        if (::CM_Open_DevNode_Key(
+                dev_inst,
+                KEY_READ,
+                0,
+                RegDisposition_OpenExisting,
+                &hkey,
+                CM_REGISTRY_HARDWARE) != CR_SUCCESS ||
+            hkey == nullptr) {
+            continue;
+        }
+
+        wchar_t port_buf[64]{};
+        DWORD reg_type = 0;
+        DWORD reg_bytes = sizeof(port_buf) - sizeof(wchar_t);
+        const LSTATUS reg_st = ::RegQueryValueExW(
+            hkey,
+            L"PortName",
+            nullptr,
+            &reg_type,
+            reinterpret_cast<LPBYTE>(port_buf),
+            &reg_bytes);
+        ::RegCloseKey(hkey);
+
+        if (reg_st != ERROR_SUCCESS || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)) {
+            continue;
+        }
+        port_buf[_countof(port_buf) - 1] = L'\0';
+        const std::wstring port_name = TrimWhitespace(port_buf);
+        if (port_name.empty()) {
+            continue;
+        }
+
+        GUID node_container = GUID_NULL;
+        DEVPROPTYPE cid_type = 0;
+        ULONG cid_size = sizeof(node_container);
+        if (::CM_Get_DevNode_PropertyW(
+                dev_inst,
+                &kDevPkeyDeviceContainerId,
+                &cid_type,
+                reinterpret_cast<PBYTE>(&node_container),
+                &cid_size,
+                0) != CR_SUCCESS ||
+            cid_type != DEVPROP_TYPE_GUID) {
+            node_container = GUID_NULL;
+        }
+
+        const uint64_t inst_mac = TryExtractMacFromBthInstanceId(inst_id);
+
+        for (const auto& target : paired_targets) {
+            BluetoothDeviceEntry& entry = entries[target.index];
+            bool matched = false;
+            if (!IsNullGuid(node_container) && !IsNullGuid(entry.container_id) &&
+                ::IsEqualGUID(node_container, entry.container_id)) {
+                matched = true;
+            } else if (inst_mac != 0 && entry.address != 0 && entry.address == inst_mac) {
+                matched = true;
+            } else if (!target.mac12.empty() && ContainsCaseInsensitive(inst_id, target.mac12)) {
+                matched = true;
+            }
+
+            if (matched) {
+                const bool exists = std::any_of(
+                    entry.com_ports.begin(),
+                    entry.com_ports.end(),
+                    [&](const std::wstring& existing) {
+                        return CompareCaseInsensitive(existing, port_name) == 0;
+                    });
+                if (!exists) {
+                    try {
+                        entry.com_ports.push_back(port_name);
+                    } catch (...) {
+                    }
+                }
+            }
+        }
+    }
+
+    for (const auto& target : paired_targets) {
+        auto& ports = entries[target.index].com_ports;
+        if (ports.size() > 1) {
+            std::sort(ports.begin(), ports.end(), [](const std::wstring& a, const std::wstring& b) {
+                const auto num_a = TryParseComPortNumber(a);
+                const auto num_b = TryParseComPortNumber(b);
+                if (num_a.has_value() && num_b.has_value() && *num_a != *num_b) {
+                    return *num_a < *num_b;
+                }
+                return CompareCaseInsensitive(a, b) < 0;
+            });
         }
     }
 }
@@ -1525,9 +1777,12 @@ void PopulatePnpBatteryLevels(std::vector<BluetoothDeviceEntry>& devices) noexce
             a[i].can_pair != b[i].can_pair ||
             a[i].is_connected != b[i].is_connected ||
             a[i].is_ble_only != b[i].is_ble_only ||
+            a[i].has_classic != b[i].has_classic ||
+            a[i].has_ble != b[i].has_ble ||
             a[i].category != b[i].category ||
             a[i].battery_percent != b[i].battery_percent ||
-            a[i].rssi != b[i].rssi) {
+            a[i].rssi != b[i].rssi ||
+            a[i].com_ports != b[i].com_ports) {
             return false;
         }
     }
@@ -1685,6 +1940,8 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
     std::vector<std::pair<Radio, winrt::event_token>> radio_tokens_;
     bool adapter_supported_fallback_ = false;
     bool was_radio_enabled_ = false;
+    std::wstring cached_local_adapter_name_;
+    bool has_radio_adapter_name_ = false;
 
     bool discovery_active_ = false;
     bool scan_session_active_ = false;
@@ -2309,6 +2566,22 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
 
         if (bt_radios_.empty() && HasActiveWin32BluetoothRadio(bth_api_)) {
             adapter_supported_fallback_ = true;
+        }
+        has_radio_adapter_name_ = false;
+        EnsureLocalAdapterName(true);
+    }
+
+    void EnsureLocalAdapterName(bool probe_win32_radio) noexcept {
+        if (probe_win32_radio && !has_radio_adapter_name_) {
+            std::wstring radio_name = QueryLocalBluetoothRadioName(bth_api_);
+            if (!radio_name.empty()) {
+                cached_local_adapter_name_ = std::move(radio_name);
+                has_radio_adapter_name_ = true;
+                return;
+            }
+        }
+        if (cached_local_adapter_name_.empty()) {
+            cached_local_adapter_name_ = QueryComputerHostnameFallback();
         }
     }
 
@@ -2963,6 +3236,7 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
                     return b.entry.address == adv_addr;
                 });
                 if (it != builders.end()) {
+                    it->has_ble_aep = true;
                     if (it->entry.name.empty() && !adv.local_name.empty() &&
                         ParseBluetoothMacAddress(adv.local_name) == 0) {
                         it->entry.name = adv.local_name;
@@ -3084,6 +3358,9 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
                 }
             }
 
+            b.entry.has_classic = b.has_classic_aep;
+            b.entry.has_ble = b.has_ble_aep;
+
             if (!b.entry.is_paired && ParseBluetoothMacAddress(b.entry.name) != 0) {
                 continue;
             }
@@ -3171,6 +3448,8 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
                 }
             }
         }
+
+        PopulateBluetoothComPorts(out);
 
         std::sort(out.begin(), out.end(), [](const BluetoothDeviceEntry& a, const BluetoothDeviceEntry& b) {
             if (a.is_connected != b.is_connected) {
@@ -3360,6 +3639,8 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
 
         if (!enabled) {
             was_radio_enabled_ = false;
+            has_radio_adapter_name_ = false;
+            EnsureLocalAdapterName(false);
             SyncInboundAuthRegistration(false);
             CloseAllPlaybackConnections();
             CloseAllBleConnections();
@@ -3373,10 +3654,13 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
                     has_completed_full_probe_ = true;
                     const bool changed =
                         s.supported != supported || s.enabled != false || s.scanning != false ||
+                        s.discoverable != false || s.local_adapter_name != cached_local_adapter_name_ ||
                         s.connected != false || !s.devices.empty() || s.pairing_prompt.IsActive();
                     s.supported = supported;
                     s.enabled = false;
                     s.scanning = false;
+                    s.discoverable = false;
+                    s.local_adapter_name = cached_local_adapter_name_;
                     s.pairing_in_progress = HasActivePairing();
                     s.connected = false;
                     s.connected_count = 0;
@@ -3391,6 +3675,7 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
 
         const bool just_enabled = !was_radio_enabled_;
         was_radio_enabled_ = true;
+        EnsureLocalAdapterName(true);
 
         if (discovery_active_) {
             EnableLocalDiscoverabilityForSession();
@@ -3452,16 +3737,20 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
         }
 
         const bool scanning_now = discovery_active_ && scan_session_active_;
+        const bool discoverable_now = discovery_active_ && enabled;
         MutateAndPublish(
             [&](BluetoothSnapshot& s) {
                 has_completed_full_probe_ = true;
                 const bool status_cleared = ClearStaleErrorStatusOnNewConnection(s, merged_devices);
                 const bool dev_changed = !DeviceListsEqual(s.devices, merged_devices);
                 const bool meta_changed =
-                    s.supported != supported || s.enabled != enabled || s.scanning != scanning_now;
+                    s.supported != supported || s.enabled != enabled || s.scanning != scanning_now ||
+                    s.discoverable != discoverable_now || s.local_adapter_name != cached_local_adapter_name_;
                 s.supported = supported;
                 s.enabled = enabled;
                 s.scanning = scanning_now;
+                s.discoverable = discoverable_now;
+                s.local_adapter_name = cached_local_adapter_name_;
                 s.devices = std::move(merged_devices);
                 PopulateConnectionSummary(s);
                 return dev_changed || meta_changed || status_cleared;
@@ -3582,6 +3871,8 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
 
         auto merged_devices = BuildMergedDeviceList(raw_aeps, cached_classic_records_, true, false);
         const bool scanning_now = discovery_active_ && scan_session_active_;
+        const bool discoverable_now = discovery_active_ && enabled;
+        EnsureLocalAdapterName(true);
 
         MutateAndPublish(
             [&](BluetoothSnapshot& s) {
@@ -3589,13 +3880,16 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
                 const bool status_cleared = ClearStaleErrorStatusOnNewConnection(s, merged_devices);
                 const bool dev_changed = !DeviceListsEqual(s.devices, merged_devices);
                 const bool meta_changed =
-                    s.supported != supported || s.enabled != enabled || s.scanning != scanning_now;
+                    s.supported != supported || s.enabled != enabled || s.scanning != scanning_now ||
+                    s.discoverable != discoverable_now || s.local_adapter_name != cached_local_adapter_name_;
                 if (!dev_changed && !meta_changed && !status_cleared) {
                     return false;
                 }
                 s.supported = supported;
                 s.enabled = enabled;
                 s.scanning = scanning_now;
+                s.discoverable = discoverable_now;
+                s.local_adapter_name = cached_local_adapter_name_;
                 s.devices = std::move(merged_devices);
                 PopulateConnectionSummary(s);
                 return true;
@@ -3681,10 +3975,13 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
                 }
                 if (!scan_session_active_) {
                     ClearStatusDeadline();
+                    EnsureLocalAdapterName(true);
                     MutateAndPublish([&](BluetoothSnapshot& s) {
                         s.supported = supported;
                         s.enabled = true;
                         s.scanning = true;
+                        s.discoverable = true;
+                        s.local_adapter_name = cached_local_adapter_name_;
                         s.status_message.clear();
                         return true;
                     });
@@ -3715,10 +4012,13 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
         }
 
         ClearStatusDeadline();
+        EnsureLocalAdapterName(true);
         MutateAndPublish([&](BluetoothSnapshot& s) {
             s.supported = supported;
             s.enabled = true;
             s.scanning = true;
+            s.discoverable = true;
+            s.local_adapter_name = cached_local_adapter_name_;
             s.status_message.clear();
             return true;
         });
@@ -3740,10 +4040,13 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
         }
 
         ClearStatusDeadline();
+        EnsureLocalAdapterName(true);
         MutateAndPublish([&](BluetoothSnapshot& s) {
             s.supported = supported;
             s.enabled = true;
             s.scanning = true;
+            s.discoverable = true;
+            s.local_adapter_name = cached_local_adapter_name_;
             s.status_message.clear();
             return true;
         });

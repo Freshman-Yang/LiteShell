@@ -1,7 +1,10 @@
 #include "os/pch.h"
 #include "os/services/SystemSettingsService.h"
+#include "os/system/ProcessLauncher.h"
 #include <cwctype>
 #include <numeric>
+#include <winsvc.h>
+#include <winspool.h>
 
 namespace liteshell::os {
 
@@ -991,6 +994,584 @@ bool SetScreenTimeoutSeconds(bool on_battery, uint32_t seconds) {
 bool SetSleepTimeoutSeconds(bool on_battery, uint32_t seconds) {
     return WritePowerTimeoutSeconds(
         kGuidSleepSubgroup, kGuidStandbyTimeout, on_battery, seconds);
+}
+
+// ============================================================================
+// (C) Precision Touchpad Parameters (SPI + RawInput/Registry Fallback)
+// ============================================================================
+
+namespace {
+
+constexpr UINT kSpiGetTouchpadParameters = 0x00AEu;
+constexpr UINT kSpiSetTouchpadParameters = 0x00AFu;
+
+constexpr wchar_t kTouchpadRegSubKey[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\PrecisionTouchPad";
+constexpr wchar_t kTouchpadStatusRegSubKey[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\PrecisionTouchPad\\Status";
+
+#ifndef TOUCHPAD_PARAMETERS_VERSION_1
+constexpr UINT TOUCHPAD_PARAMETERS_VERSION_1 = 1u;
+enum TOUCHPAD_SENSITIVITY_LEVEL {
+    TOUCHPAD_SENSITIVITY_LEVEL_MOST_SENSITIVE = 0,
+    TOUCHPAD_SENSITIVITY_LEVEL_HIGH_SENSITIVITY = 1,
+    TOUCHPAD_SENSITIVITY_LEVEL_MEDIUM_SENSITIVITY = 2,
+    TOUCHPAD_SENSITIVITY_LEVEL_LOW_SENSITIVITY = 3,
+    TOUCHPAD_SENSITIVITY_LEVEL_LEAST_SENSITIVE = 4,
+};
+struct TOUCHPAD_PARAMETERS_V1 {
+    UINT versionNumber;
+    UINT maxSupportedContacts;
+    UINT legacyTouchpadFeatures;
+    BOOL touchpadPresent : 1;
+    BOOL legacyTouchpadPresent : 1;
+    BOOL externalMousePresent : 1;
+    BOOL touchpadEnabled : 1;
+    BOOL touchpadActive : 1;
+    BOOL feedbackSupported : 1;
+    BOOL clickForceSupported : 1;
+    BOOL Reserved1 : 25;
+    BOOL allowActiveWhenMousePresent : 1;
+    BOOL feedbackEnabled : 1;
+    BOOL tapEnabled : 1;
+    BOOL tapAndDragEnabled : 1;
+    BOOL twoFingerTapEnabled : 1;
+    BOOL rightClickZoneEnabled : 1;
+    BOOL mouseAccelSettingHonored : 1;
+    BOOL panEnabled : 1;
+    BOOL zoomEnabled : 1;
+    BOOL scrollDirectionReversed : 1;
+    BOOL Reserved2 : 22;
+    TOUCHPAD_SENSITIVITY_LEVEL sensitivityLevel;
+    UINT cursorSpeed;
+    UINT feedbackIntensity;
+    UINT clickForceSensitivity;
+    UINT rightClickZoneWidth;
+    UINT rightClickZoneHeight;
+};
+#endif
+
+// BOOL is signed int; in a 1-bit signed bitfield (BOOL : 1), bit 1 is -1 and bit 0 is 0.
+// Using -1 / 0 sets the exact single bit in memory cleanly without MSVC /W4 C4463 warnings.
+[[nodiscard]] constexpr BOOL ToSignedBitBool(bool value) noexcept {
+    return value ? -1 : 0;
+}
+
+[[nodiscard]] bool ReadRegDwordHkcu(
+    const wchar_t* subkey,
+    const wchar_t* value_name,
+    DWORD& out_value) noexcept {
+    DWORD val = 0;
+    DWORD cb = sizeof(val);
+    DWORD type = 0;
+    const LSTATUS rc = ::RegGetValueW(
+        HKEY_CURRENT_USER, subkey, value_name, RRF_RT_REG_DWORD, &type, &val, &cb);
+    if (rc != ERROR_SUCCESS) {
+        return false;
+    }
+    out_value = val;
+    return true;
+}
+
+[[nodiscard]] bool WriteRegDwordHkcu(
+    const wchar_t* subkey,
+    const wchar_t* value_name,
+    DWORD value) noexcept {
+    HKEY hkey = nullptr;
+    const LSTATUS open_rc = ::RegCreateKeyExW(
+        HKEY_CURRENT_USER,
+        subkey,
+        0,
+        nullptr,
+        REG_OPTION_NON_VOLATILE,
+        KEY_SET_VALUE,
+        nullptr,
+        &hkey,
+        nullptr);
+    if (open_rc != ERROR_SUCCESS || hkey == nullptr) {
+        return false;
+    }
+    const LSTATUS set_rc = ::RegSetValueExW(
+        hkey,
+        value_name,
+        0,
+        REG_DWORD,
+        reinterpret_cast<const BYTE*>(&value),
+        sizeof(value));
+    ::RegCloseKey(hkey);
+    return set_rc == ERROR_SUCCESS;
+}
+
+[[nodiscard]] bool DetectPrecisionTouchpadViaRawInput() noexcept {
+    UINT device_count = 0;
+    if (::GetRawInputDeviceList(nullptr, &device_count, sizeof(RAWINPUTDEVICELIST)) != 0u ||
+        device_count == 0u) {
+        return false;
+    }
+    std::vector<RAWINPUTDEVICELIST> devices(device_count);
+    const UINT actual = ::GetRawInputDeviceList(
+        devices.data(), &device_count, sizeof(RAWINPUTDEVICELIST));
+    if (actual == static_cast<UINT>(-1)) {
+        return false;
+    }
+    devices.resize(actual);
+    for (const auto& dev : devices) {
+        if (dev.dwType != RIM_TYPEHID) {
+            continue;
+        }
+        RID_DEVICE_INFO info{};
+        info.cbSize = sizeof(info);
+        UINT info_size = sizeof(info);
+        if (::GetRawInputDeviceInfoW(dev.hDevice, RIDI_DEVICEINFO, &info, &info_size) ==
+            static_cast<UINT>(-1)) {
+            continue;
+        }
+        if (info.dwType == RIM_TYPEHID &&
+            info.hid.usUsagePage == 0x0Du &&
+            info.hid.usUsage == 0x05u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ============================================================================
+// (D) Printers & Scanners Internal Helpers (Lazy winspool.drv + Read-Only SCM)
+// ============================================================================
+
+using PfnGetDefaultPrinterW = BOOL(WINAPI*)(LPWSTR pszBuffer, LPDWORD pcchBuffer);
+using PfnSetDefaultPrinterW = BOOL(WINAPI*)(LPCWSTR pszPrinter);
+using PfnEnumPrintersW = BOOL(WINAPI*)(
+    DWORD Flags,
+    LPWSTR Name,
+    DWORD Level,
+    LPBYTE pPrinterEnum,
+    DWORD cbBuf,
+    LPDWORD pcbNeeded,
+    LPDWORD pcReturned);
+using PfnOpenPrinterW = BOOL(WINAPI*)(
+    LPWSTR pPrinterName,
+    LPHANDLE phPrinter,
+    LPPRINTER_DEFAULTSW pDefault);
+using PfnGetPrinterW = BOOL(WINAPI*)(
+    HANDLE hPrinter,
+    DWORD Level,
+    LPBYTE pPrinter,
+    DWORD cbBuf,
+    LPDWORD pcbNeeded);
+using PfnClosePrinter = BOOL(WINAPI*)(HANDLE hPrinter);
+
+struct WinSpoolApi {
+    PfnGetDefaultPrinterW get_default_printer = nullptr;
+    PfnSetDefaultPrinterW set_default_printer = nullptr;
+    PfnEnumPrintersW enum_printers = nullptr;
+    PfnOpenPrinterW open_printer = nullptr;
+    PfnGetPrinterW get_printer = nullptr;
+    PfnClosePrinter close_printer = nullptr;
+};
+
+[[nodiscard]] const WinSpoolApi& GetWinSpoolApi() noexcept {
+    static const WinSpoolApi s_api = []() noexcept -> WinSpoolApi {
+        WinSpoolApi api{};
+        HMODULE mod = ::LoadLibraryExW(L"winspool.drv", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (mod != nullptr) {
+            api.get_default_printer = reinterpret_cast<PfnGetDefaultPrinterW>(
+                ::GetProcAddress(mod, "GetDefaultPrinterW"));
+            api.set_default_printer = reinterpret_cast<PfnSetDefaultPrinterW>(
+                ::GetProcAddress(mod, "SetDefaultPrinterW"));
+            api.enum_printers = reinterpret_cast<PfnEnumPrintersW>(
+                ::GetProcAddress(mod, "EnumPrintersW"));
+            api.open_printer = reinterpret_cast<PfnOpenPrinterW>(
+                ::GetProcAddress(mod, "OpenPrinterW"));
+            api.get_printer = reinterpret_cast<PfnGetPrinterW>(
+                ::GetProcAddress(mod, "GetPrinterW"));
+            api.close_printer = reinterpret_cast<PfnClosePrinter>(
+                ::GetProcAddress(mod, "ClosePrinter"));
+        }
+        return api;
+    }();
+    return s_api;
+}
+
+[[nodiscard]] SpoolerServiceState QuerySpoolerServiceState() noexcept {
+    SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (scm == nullptr) {
+        return SpoolerServiceState::Unknown;
+    }
+
+    SC_HANDLE svc = ::OpenServiceW(scm, L"Spooler", SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG);
+    if (svc == nullptr) {
+        ::CloseServiceHandle(scm);
+        return SpoolerServiceState::Unknown;
+    }
+
+    SpoolerServiceState state = SpoolerServiceState::Stopped;
+    SERVICE_STATUS_PROCESS ssp{};
+    DWORD bytes_needed = 0;
+    if (::QueryServiceStatusEx(
+            svc,
+            SC_STATUS_PROCESS_INFO,
+            reinterpret_cast<LPBYTE>(&ssp),
+            sizeof(ssp),
+            &bytes_needed) != FALSE &&
+        ssp.dwCurrentState == SERVICE_RUNNING) {
+        state = SpoolerServiceState::Running;
+    } else {
+        DWORD cfg_bytes = 0;
+        (void)::QueryServiceConfigW(svc, nullptr, 0, &cfg_bytes);
+        if (cfg_bytes > 0u) {
+            std::vector<BYTE> cfg_buf(cfg_bytes);
+            auto* cfg = reinterpret_cast<LPQUERY_SERVICE_CONFIGW>(cfg_buf.data());
+            if (::QueryServiceConfigW(svc, cfg, cfg_bytes, &cfg_bytes) != FALSE &&
+                cfg->dwStartType == SERVICE_DISABLED) {
+                state = SpoolerServiceState::Disabled;
+            }
+        }
+    }
+
+    ::CloseServiceHandle(svc);
+    ::CloseServiceHandle(scm);
+    return state;
+}
+
+[[nodiscard]] bool IsValidPrinterName(std::wstring_view name) noexcept {
+    if (name.empty()) {
+        return false;
+    }
+    for (wchar_t ch : name) {
+        if (ch == L'"' || ch == L'\r' || ch == L'\n' || ch == L'\0') {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+TouchpadSettingsSnapshot QueryTouchpadSettings() {
+    TouchpadSettingsSnapshot snap{};
+
+    TOUCHPAD_PARAMETERS_V1 params{};
+    params.versionNumber = TOUCHPAD_PARAMETERS_VERSION_1;
+    if (::SystemParametersInfoW(kSpiGetTouchpadParameters, sizeof(params), &params, 0) != FALSE) {
+        snap.spi_supported = true;
+        snap.present = (params.touchpadPresent != 0) || (params.legacyTouchpadPresent != 0);
+        snap.enabled = (params.touchpadEnabled != 0);
+        snap.allow_active_when_mouse_present = (params.allowActiveWhenMousePresent != 0);
+        snap.tap_enabled = (params.tapEnabled != 0);
+        snap.tap_and_drag_enabled = (params.tapAndDragEnabled != 0);
+        snap.two_finger_tap_enabled = (params.twoFingerTapEnabled != 0);
+        snap.pan_enabled = (params.panEnabled != 0);
+        snap.zoom_enabled = (params.zoomEnabled != 0);
+        snap.scroll_direction_reversed = (params.scrollDirectionReversed != 0);
+        snap.sensitivity_level = std::clamp<uint32_t>(
+            static_cast<uint32_t>(params.sensitivityLevel), 0u, 4u);
+        snap.cursor_speed = std::clamp<uint32_t>(params.cursorSpeed, 1u, 20u);
+        snap.feedback_supported = (params.feedbackSupported != 0);
+        snap.feedback_enabled = snap.feedback_supported && (params.feedbackEnabled != 0);
+        return snap;
+    }
+
+    // Fallback path for Windows 11 22H2 / 23H2 builds without SPI_GETTOUCHPADPARAMETERS
+    snap.spi_supported = false;
+    snap.present = DetectPrecisionTouchpadViaRawInput();
+    if (!snap.present) {
+        return snap;
+    }
+
+    DWORD val = 0;
+    if (ReadRegDwordHkcu(kTouchpadStatusRegSubKey, L"Enabled", val)) {
+        snap.enabled = (val != 0u);
+    }
+    if (ReadRegDwordHkcu(kTouchpadRegSubKey, L"LeaveOnWithMouse", val)) {
+        snap.allow_active_when_mouse_present = (val != 0u);
+    }
+    if (ReadRegDwordHkcu(kTouchpadRegSubKey, L"TapsEnabled", val)) {
+        snap.tap_enabled = (val != 0u);
+    }
+    if (ReadRegDwordHkcu(kTouchpadRegSubKey, L"TapAndDrag", val)) {
+        snap.tap_and_drag_enabled = (val != 0u);
+    }
+    if (ReadRegDwordHkcu(kTouchpadRegSubKey, L"TwoFingerTapEnabled", val)) {
+        snap.two_finger_tap_enabled = (val != 0u);
+    }
+    if (ReadRegDwordHkcu(kTouchpadRegSubKey, L"PanEnabled", val)) {
+        snap.pan_enabled = (val != 0u);
+    }
+    if (ReadRegDwordHkcu(kTouchpadRegSubKey, L"ZoomEnabled", val)) {
+        snap.zoom_enabled = (val != 0u);
+    }
+    if (ReadRegDwordHkcu(kTouchpadRegSubKey, L"ScrollDirection", val)) {
+        // Registry: 1 = down motion scrolls up (Win default), 0 = down motion scrolls down (reversed)
+        snap.scroll_direction_reversed = (val == 0u);
+    }
+    if (ReadRegDwordHkcu(kTouchpadRegSubKey, L"AAPThreshold", val)) {
+        snap.sensitivity_level = std::clamp<uint32_t>(val, 0u, 4u);
+    }
+    if (ReadRegDwordHkcu(kTouchpadRegSubKey, L"CursorSpeed", val)) {
+        snap.cursor_speed = std::clamp<uint32_t>(val, 1u, 20u);
+    }
+
+    return snap;
+}
+
+bool ApplyTouchpadSettings(const TouchpadSettingsSnapshot& next) {
+    TOUCHPAD_PARAMETERS_V1 params{};
+    params.versionNumber = TOUCHPAD_PARAMETERS_VERSION_1;
+    if (::SystemParametersInfoW(kSpiGetTouchpadParameters, sizeof(params), &params, 0) != FALSE) {
+        // Note: touchpadEnabled is a read-only status bit ignored by SPI_SETTOUCHPADPARAMETERS.
+        params.allowActiveWhenMousePresent = ToSignedBitBool(next.allow_active_when_mouse_present);
+        params.tapEnabled = ToSignedBitBool(next.tap_enabled);
+        params.tapAndDragEnabled = ToSignedBitBool(next.tap_and_drag_enabled);
+        params.twoFingerTapEnabled = ToSignedBitBool(next.two_finger_tap_enabled);
+        params.panEnabled = ToSignedBitBool(next.pan_enabled);
+        params.zoomEnabled = ToSignedBitBool(next.zoom_enabled);
+        params.scrollDirectionReversed = ToSignedBitBool(next.scroll_direction_reversed);
+        params.sensitivityLevel = static_cast<TOUCHPAD_SENSITIVITY_LEVEL>(
+            std::clamp<uint32_t>(next.sensitivity_level, 0u, 4u));
+        params.cursorSpeed = std::clamp<uint32_t>(next.cursor_speed, 1u, 20u);
+        if (params.feedbackSupported != 0) {
+            params.feedbackEnabled = ToSignedBitBool(next.feedback_enabled);
+        }
+
+        const BOOL spi_ok = ::SystemParametersInfoW(
+            kSpiSetTouchpadParameters,
+            sizeof(params),
+            &params,
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+
+        return spi_ok != FALSE;
+    }
+
+    // Fallback registry path (Windows 11 22H2 / 23H2)
+    bool ok = true;
+    ok = WriteRegDwordHkcu(
+             kTouchpadRegSubKey,
+             L"LeaveOnWithMouse",
+             next.allow_active_when_mouse_present ? 0xFFFFFFFFu : 0u) &&
+         ok;
+    ok = WriteRegDwordHkcu(
+             kTouchpadRegSubKey, L"TapsEnabled", next.tap_enabled ? 0xFFFFFFFFu : 0u) &&
+         ok;
+    ok = WriteRegDwordHkcu(
+             kTouchpadRegSubKey, L"TapAndDrag", next.tap_and_drag_enabled ? 0xFFFFFFFFu : 0u) &&
+         ok;
+    ok = WriteRegDwordHkcu(
+             kTouchpadRegSubKey,
+             L"TwoFingerTapEnabled",
+             next.two_finger_tap_enabled ? 0xFFFFFFFFu : 0u) &&
+         ok;
+    ok = WriteRegDwordHkcu(
+             kTouchpadRegSubKey, L"PanEnabled", next.pan_enabled ? 0xFFFFFFFFu : 0u) &&
+         ok;
+    ok = WriteRegDwordHkcu(
+             kTouchpadRegSubKey, L"ZoomEnabled", next.zoom_enabled ? 0xFFFFFFFFu : 0u) &&
+         ok;
+    ok = WriteRegDwordHkcu(
+             kTouchpadRegSubKey, L"ScrollDirection", next.scroll_direction_reversed ? 0u : 1u) &&
+         ok;
+    ok = WriteRegDwordHkcu(
+             kTouchpadRegSubKey,
+             L"AAPThreshold",
+             std::clamp<uint32_t>(next.sensitivity_level, 0u, 4u)) &&
+         ok;
+    ok = WriteRegDwordHkcu(
+             kTouchpadRegSubKey,
+             L"CursorSpeed",
+             std::clamp<uint32_t>(next.cursor_speed, 1u, 20u)) &&
+         ok;
+
+    (void)::SendNotifyMessageW(
+        HWND_BROADCAST,
+        WM_SETTINGCHANGE,
+        0,
+        reinterpret_cast<LPARAM>(L"PrecisionTouchPad"));
+    return ok;
+}
+
+// ============================================================================
+// (D) Printers & Scanners
+// ============================================================================
+
+PrintersSnapshot QueryPrintersSnapshot() {
+    PrintersSnapshot snap{};
+    snap.spooler_state = QuerySpoolerServiceState();
+    if (snap.spooler_state != SpoolerServiceState::Running) {
+        return snap;
+    }
+
+    const auto& api = GetWinSpoolApi();
+    if (api.enum_printers == nullptr) {
+        return snap;
+    }
+
+    // 1. Default printer name
+    std::wstring default_printer_name;
+    if (api.get_default_printer != nullptr) {
+        DWORD name_chars = 0;
+        (void)api.get_default_printer(nullptr, &name_chars);
+        if (name_chars > 1u) {
+            std::wstring buf(name_chars, L'\0');
+            if (api.get_default_printer(buf.data(), &name_chars) != FALSE) {
+                const size_t nul_pos = buf.find(L'\0');
+                if (nul_pos != std::wstring::npos) {
+                    buf.resize(nul_pos);
+                }
+                default_printer_name = std::move(buf);
+            }
+        }
+    }
+
+    // 2. Fast registry-backed enumeration (PRINTER_INFO_4W never stalls on offline network printers)
+    constexpr DWORD kEnumFlags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
+    DWORD bytes_needed = 0;
+    DWORD returned_count = 0;
+    (void)api.enum_printers(kEnumFlags, nullptr, 4u, nullptr, 0u, &bytes_needed, &returned_count);
+    if (bytes_needed == 0u) {
+        return snap;
+    }
+
+    std::vector<BYTE> enum_buf(bytes_needed);
+    if (api.enum_printers(
+            kEnumFlags,
+            nullptr,
+            4u,
+            enum_buf.data(),
+            bytes_needed,
+            &bytes_needed,
+            &returned_count) == FALSE ||
+        returned_count == 0u) {
+        return snap;
+    }
+
+    const auto* entries4 = reinterpret_cast<const PRINTER_INFO_4W*>(enum_buf.data());
+    snap.printers.reserve(returned_count);
+
+    for (DWORD i = 0; i < returned_count; ++i) {
+        const auto& p4 = entries4[i];
+        if (p4.pPrinterName == nullptr || p4.pPrinterName[0] == L'\0') {
+            continue;
+        }
+
+        PrinterEntry item{};
+        item.name = p4.pPrinterName;
+        item.is_default = !default_printer_name.empty() &&
+            EqualsIgnoreCaseWide(item.name, default_printer_name);
+
+        const bool is_local = (p4.Attributes & PRINTER_ATTRIBUTE_LOCAL) != 0u;
+        const bool is_network = (p4.Attributes & PRINTER_ATTRIBUTE_NETWORK) != 0u;
+        item.is_network = is_network;
+
+        // Enrich local non-network printers via PRINTER_INFO_2W (fast local query)
+        if (is_local && !is_network &&
+            api.open_printer != nullptr &&
+            api.get_printer != nullptr &&
+            api.close_printer != nullptr) {
+            std::wstring mutable_name = item.name;
+            HANDLE h_printer = nullptr;
+            if (api.open_printer(mutable_name.data(), &h_printer, nullptr) != FALSE &&
+                h_printer != nullptr) {
+                DWORD p2_bytes = 0;
+                (void)api.get_printer(h_printer, 2u, nullptr, 0u, &p2_bytes);
+                if (p2_bytes >= sizeof(PRINTER_INFO_2W)) {
+                    std::vector<BYTE> p2_buf(p2_bytes);
+                    if (api.get_printer(h_printer, 2u, p2_buf.data(), p2_bytes, &p2_bytes) !=
+                        FALSE) {
+                        const auto* p2 = reinterpret_cast<const PRINTER_INFO_2W*>(p2_buf.data());
+                        if (p2->pDriverName != nullptr) {
+                            item.driver_name = p2->pDriverName;
+                        }
+                        if (p2->pPortName != nullptr) {
+                            item.port_name = p2->pPortName;
+                        }
+                        item.status = p2->Status;
+                        item.jobs_count = p2->cJobs;
+                        item.is_offline =
+                            ((p2->Attributes & PRINTER_ATTRIBUTE_WORK_OFFLINE) != 0u) ||
+                            ((p2->Status & PRINTER_STATUS_OFFLINE) != 0u);
+                    }
+                }
+                (void)api.close_printer(h_printer);
+            }
+        }
+
+        snap.printers.push_back(std::move(item));
+    }
+
+    std::sort(
+        snap.printers.begin(),
+        snap.printers.end(),
+        [](const PrinterEntry& a, const PrinterEntry& b) noexcept {
+            if (a.is_default != b.is_default) {
+                return a.is_default;
+            }
+            return ::_wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+        });
+
+    return snap;
+}
+
+bool SetDefaultPrinterByName(std::wstring_view printer_name) {
+    if (!IsValidPrinterName(printer_name)) {
+        return false;
+    }
+    if (QuerySpoolerServiceState() != SpoolerServiceState::Running) {
+        return false;
+    }
+    const auto& api = GetWinSpoolApi();
+    if (api.set_default_printer == nullptr) {
+        return false;
+    }
+    const std::wstring name(printer_name);
+    return api.set_default_printer(name.c_str()) != FALSE;
+}
+
+void LaunchPrinterAddWizard() {
+    LaunchRequest req{};
+    req.target = L"rundll32.exe";
+    req.arguments = L"printui.dll,PrintUIEntryDPIAware /il";
+    req.kind = LaunchTargetKind::Win32App;
+    ProcessLauncher::LaunchAsync(std::move(req));
+}
+
+void LaunchPrinterQueue(std::wstring_view printer_name) {
+    if (!IsValidPrinterName(printer_name)) {
+        return;
+    }
+    LaunchRequest req{};
+    req.target = L"rundll32.exe";
+    req.arguments = std::format(L"printui.dll,PrintUIEntryDPIAware /o /n \"{}\"", printer_name);
+    req.kind = LaunchTargetKind::Win32App;
+    ProcessLauncher::LaunchAsync(std::move(req));
+}
+
+void LaunchPrinterPreferences(std::wstring_view printer_name) {
+    if (!IsValidPrinterName(printer_name)) {
+        return;
+    }
+    LaunchRequest req{};
+    req.target = L"rundll32.exe";
+    req.arguments = std::format(L"printui.dll,PrintUIEntryDPIAware /e /n \"{}\"", printer_name);
+    req.kind = LaunchTargetKind::Win32App;
+    ProcessLauncher::LaunchAsync(std::move(req));
+}
+
+void LaunchPrinterProperties(std::wstring_view printer_name) {
+    if (!IsValidPrinterName(printer_name)) {
+        return;
+    }
+    LaunchRequest req{};
+    req.target = L"rundll32.exe";
+    req.arguments = std::format(L"printui.dll,PrintUIEntryDPIAware /p /n \"{}\"", printer_name);
+    req.kind = LaunchTargetKind::Win32App;
+    ProcessLauncher::LaunchAsync(std::move(req));
+}
+
+void LaunchScannerWizard() {
+    LaunchRequest req{};
+    req.target = L"wiaacmgr.exe";
+    req.kind = LaunchTargetKind::Win32App;
+    ProcessLauncher::LaunchAsync(std::move(req));
 }
 
 } // namespace liteshell::os

@@ -147,8 +147,10 @@ private:
         uint32_t& out_dpi) const noexcept;
     void ApplyWindowGeometryForCurrentState();
 
-    // Display hardware queries & live mode switching
+    // Display & hardware queries & live mode switching
     void RefreshDisplaySnapshots();
+    void RefreshHardwareSnapshots();
+    void RefreshPrintersAsync();
     void RefreshSystemAndPowerSnapshots();
     bool ApplySelectedDisplayRefreshRate(uint32_t new_hz);
     bool ApplySelectedDisplayResolution(uint32_t width, uint32_t height);
@@ -213,6 +215,11 @@ private:
 
     std::vector<DisplayAdapterSnapshot> displays_;
     size_t selected_display_index_ = 0;
+    os::TouchpadSettingsSnapshot touchpad_snapshot_{};
+    os::PrintersSnapshot printers_snapshot_{};
+    bool hardware_loaded_ = false;
+    bool printers_loading_ = false;
+    uint64_t printers_query_seq_ = 0;
     os::PowerSettingsSnapshot power_snapshot_{};
     bool system_power_snapshots_loaded_ = false;
 

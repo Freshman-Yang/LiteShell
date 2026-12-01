@@ -1,8 +1,17 @@
 #include "os/pch.h"
 #include "BluetoothSubView.h"
 #include "QuickSettingsStyle.h"
+#include "core/bus/EventBus.h"
+#include "os/system/GlobalMemoryGuard.h"
+#include "ui/controls/PopupMenuWindow.h"
 
 namespace liteshell::modules {
+
+namespace {
+
+constexpr uint64_t kCopiedFeedbackDurationMs = 1500ull;
+
+} // namespace
 
 // ============================================================================
 // PairingModalOverlayWidget: Top-Most In-Card Scrim & Pairing Dialog Overlay
@@ -214,6 +223,10 @@ BluetoothSubView::BluetoothSubView() {
     back_btn_->SetCornerRadius(6.0f);
     back_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
         confirming_unpair_id_.clear();
+        if (view_mode_ == ViewMode::DeviceDetails) {
+            SwitchViewMode(ViewMode::DeviceList, true);
+            return;
+        }
         if (on_back_requested_) {
             on_back_requested_();
         }
@@ -238,26 +251,63 @@ BluetoothSubView::BluetoothSubView() {
         }
     });
 
-    devices_printers_btn_ = std::make_shared<ButtonControl>(
-        TrZhEnC(L"设备和打印机", L"Devices and Printers"),
+    file_transfer_btn_ = std::make_shared<ButtonControl>(
+        TrZhEnC(L"蓝牙传文件", L"File transfer"),
         ButtonVisualStyle::Subtle);
-    devices_printers_btn_->SetContentLayout(ButtonContentLayout::IconAndTextHorizontal);
-    devices_printers_btn_->SetIconGlyph(FluentIconGlyph::Devices, 14.0f);
-    devices_printers_btn_->SetIconTextGap(6.0f);
-    devices_printers_btn_->SetTextFormatRole(TextFormatRole::Caption);
-    devices_printers_btn_->SetCornerRadius(6.0f);
-    devices_printers_btn_->SetPadding(ThicknessF{8.0f, 4.0f});
-    devices_printers_btn_->MutableLayoutConstraint().min_height_dip = 28.0f;
-    devices_printers_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
+    file_transfer_btn_->SetContentLayout(ButtonContentLayout::TextOnly);
+    file_transfer_btn_->SetTextFormatRole(TextFormatRole::Caption);
+    file_transfer_btn_->SetCornerRadius(6.0f);
+    file_transfer_btn_->SetPadding(ThicknessF{8.0f, 4.0f});
+    file_transfer_btn_->MutableLayoutConstraint().min_height_dip = 28.0f;
+    file_transfer_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
         confirming_unpair_id_.clear();
         os::LaunchRequest req{};
-        req.target = L"explorer.exe";
-        req.arguments = L"shell:::{A8A91A66-3A7D-4424-8D24-04E180695C7A}";
+        req.target = L"fsquirt.exe";
         req.kind = os::LaunchTargetKind::Win32App;
         ProcessLauncher::LaunchAsync(std::move(req));
         if (on_external_settings_) {
             on_external_settings_();
         }
+    });
+
+    hardware_devices_btn_ = std::make_shared<ButtonControl>(
+        TrZhEnC(L"硬件与设备", L"Hardware & devices"),
+        ButtonVisualStyle::Subtle);
+    hardware_devices_btn_->SetContentLayout(ButtonContentLayout::TextOnly);
+    hardware_devices_btn_->SetTextFormatRole(TextFormatRole::Caption);
+    hardware_devices_btn_->SetCornerRadius(6.0f);
+    hardware_devices_btn_->SetPadding(ThicknessF{8.0f, 4.0f});
+    hardware_devices_btn_->MutableLayoutConstraint().min_height_dip = 28.0f;
+    hardware_devices_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
+        confirming_unpair_id_.clear();
+        if (ctx_.eventBus != nullptr) {
+            events::RequestToggleFlyoutEvent ev{};
+            ev.target = events::FlyoutKind::SettingsDialog;
+            ev.mode = events::FlyoutToggleMode::OpenOnly;
+            ev.settingsTab = events::SettingsTargetTab::Display;
+            if (WidgetHost* host = GetHost(); host != nullptr && host->GetHwnd() != nullptr) {
+                ev.anchorMonitor = ::MonitorFromWindow(host->GetHwnd(), MONITOR_DEFAULTTONEAREST);
+            }
+            ctx_.eventBus->Publish(ev);
+        }
+        if (on_external_settings_) {
+            on_external_settings_();
+        }
+    });
+
+    copy_all_btn_ = std::make_shared<ButtonControl>(
+        TrZhEnC(L"复制全部", L"Copy all"),
+        ButtonVisualStyle::Subtle);
+    copy_all_btn_->SetContentLayout(ButtonContentLayout::IconAndTextHorizontal);
+    copy_all_btn_->SetIconGlyph(FluentIconGlyph::Copy, 13.0f);
+    copy_all_btn_->SetIconTextGap(6.0f);
+    copy_all_btn_->SetTextFormatRole(TextFormatRole::Caption);
+    copy_all_btn_->SetCornerRadius(6.0f);
+    copy_all_btn_->SetPadding(ThicknessF{8.0f, 4.0f});
+    copy_all_btn_->MutableLayoutConstraint().min_height_dip = 28.0f;
+    copy_all_btn_->SetVisible(false);
+    copy_all_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
+        CopyAllDeviceDetails();
     });
 
     pairing_modal_ = std::make_shared<PairingModalOverlayWidget>(this);
@@ -310,12 +360,22 @@ BluetoothSubView::BluetoothSubView() {
 
     AddChild(back_btn_);
     AddChild(refresh_btn_);
-    AddChild(devices_printers_btn_);
+    AddChild(file_transfer_btn_);
+    AddChild(hardware_devices_btn_);
+    AddChild(copy_all_btn_);
     AddChild(pairing_modal_); // Last child so modal scrim & controls paint and hit-test on top
 }
 
 BluetoothSubView::~BluetoothSubView() {
     if (WidgetHost* host = GetHost()) {
+        if (refresh_spin_anim_handle_ != kInvalidAnimationHandle) {
+            host->GetAnimations().Cancel(refresh_spin_anim_handle_);
+            refresh_spin_anim_handle_ = kInvalidAnimationHandle;
+        }
+        if (copied_anim_handle_ != kInvalidAnimationHandle) {
+            host->GetAnimations().Cancel(copied_anim_handle_);
+            copied_anim_handle_ = kInvalidAnimationHandle;
+        }
         host->GetAnimations().CancelByOwnerTag(reinterpret_cast<uint64_t>(this), false);
     }
 }
@@ -324,21 +384,30 @@ void BluetoothSubView::Initialize(const ShellHostContext& ctx) {
     ctx_ = ctx;
     if (ctx_.bluetoothService != nullptr) {
         UpdateSnapshot(ctx_.bluetoothService->GetSnapshot());
+    } else {
+        UpdateModeChrome();
     }
 }
 
 void BluetoothSubView::OnSubViewShown() {
     subview_active_ = true;
+    view_mode_ = ViewMode::DeviceList;
+    details_device_id_.clear();
+    ClearCopiedFeedback(false);
     scroll_offset_y_ = 0.0f;
     scrollbar_.Reset();
     hovered_action_.reset();
     pressed_action_.reset();
     hovered_index_.reset();
     pressed_index_.reset();
+    right_pressed_index_.reset();
     selected_device_id_.clear();
     confirming_unpair_id_.clear();
     switch_hovered_ = false;
     switch_pressed_ = false;
+
+    UpdateModeChrome();
+    ArrangeFooterButton();
 
     if (ctx_.bluetoothService != nullptr) {
         if (!ctx_.bluetoothService->IsRunning()) {
@@ -353,11 +422,15 @@ void BluetoothSubView::OnSubViewShown() {
 void BluetoothSubView::OnSubViewHidden() {
     subview_active_ = false;
     StopRefreshSpinAnimation();
+    ClearCopiedFeedback(false);
 
+    view_mode_ = ViewMode::DeviceList;
+    details_device_id_.clear();
     hovered_action_.reset();
     pressed_action_.reset();
     hovered_index_.reset();
     pressed_index_.reset();
+    right_pressed_index_.reset();
     selected_device_id_.clear();
     confirming_unpair_id_.clear();
     switch_hovered_ = false;
@@ -380,12 +453,8 @@ void BluetoothSubView::OnSubViewHidden() {
     snapshot_.pairing_in_progress = false;
     snapshot_.scanning = false;
     SetFocusable(true);
-    if (back_btn_) {
-        back_btn_->SetEnabled(true);
-    }
-    if (devices_printers_btn_) {
-        devices_printers_btn_->SetEnabled(true);
-    }
+    UpdateModeChrome();
+    ArrangeFooterButton();
     if (pairing_modal_) {
         pairing_modal_->SetVisible(false);
     }
@@ -396,20 +465,20 @@ void BluetoothSubView::UpdateSnapshot(const BluetoothSnapshot& snapshot) {
     snapshot_ = snapshot;
     const bool modal_active = HasActivePairingModal();
 
-    if (devices_printers_btn_) {
-        devices_printers_btn_->SetText(TrZhEnC(L"设备和打印机", L"Devices and Printers"));
-        devices_printers_btn_->SetEnabled(!modal_active);
+    if (view_mode_ == ViewMode::DeviceDetails) {
+        if (!snapshot_.supported || !snapshot_.enabled || FindDetailsDevice() == nullptr) {
+            view_mode_ = ViewMode::DeviceList;
+            details_device_id_.clear();
+            ClearCopiedFeedback(false);
+            scroll_offset_y_ = 0.0f;
+            scrollbar_.Reset();
+            hovered_index_.reset();
+            pressed_index_.reset();
+            right_pressed_index_.reset();
+        }
     }
-    if (back_btn_) {
-        back_btn_->SetEnabled(!modal_active);
-    }
-    if (refresh_btn_) {
-        refresh_btn_->SetTooltipText(TrZhEnC(L"刷新蓝牙设备", L"Refresh Bluetooth devices"));
-        refresh_btn_->SetEnabled(
-            !(modal_active || !snapshot_.supported || !snapshot_.enabled ||
-              snapshot_.radio_busy || snapshot_.scanning ||
-              snapshot_.pairing_in_progress || !snapshot_.busy_device_id.empty()));
-    }
+
+    UpdateModeChrome();
     if (pin_edit_) {
         pin_edit_->SetPlaceholderText(TrZhEnC(L"PIN (如 0000)", L"PIN (e.g. 0000)"));
     }
@@ -451,6 +520,7 @@ void BluetoothSubView::UpdateSnapshot(const BluetoothSnapshot& snapshot) {
         pressed_action_.reset();
         hovered_index_.reset();
         pressed_index_.reset();
+        right_pressed_index_.reset();
         switch_hovered_ = false;
         switch_pressed_ = false;
     }
@@ -504,6 +574,7 @@ void BluetoothSubView::UpdateSnapshot(const BluetoothSnapshot& snapshot) {
 
 void BluetoothSubView::SyncRefreshSpinAnimation() {
     const bool should_spin =
+        view_mode_ == ViewMode::DeviceList &&
         snapshot_.supported &&
         snapshot_.enabled &&
         snapshot_.scanning &&
@@ -540,14 +611,21 @@ void BluetoothSubView::StartRefreshSpinRevolution() {
         return;
     }
 
+    if (refresh_spin_anim_handle_ != kInvalidAnimationHandle) {
+        host->GetAnimations().Cancel(refresh_spin_anim_handle_);
+        refresh_spin_anim_handle_ = kInvalidAnimationHandle;
+    }
     const uint64_t owner_tag = reinterpret_cast<uint64_t>(this);
-    host->GetAnimations().CancelByOwnerTag(owner_tag, false);
+    const std::weak_ptr<bool> alive_weak = lifetime_token_;
     refresh_spin_anim_handle_ = host->GetAnimations().StartFloat(
         0.0f,
         360.0f,
         900.0f,
         EasingType::Linear,
-        [this](float deg) {
+        [this, alive_weak](float deg) {
+            if (alive_weak.expired()) {
+                return;
+            }
             refresh_spin_deg_ = deg;
             if (refresh_btn_ && !refresh_btn_->GetBounds().IsEmpty()) {
                 InvalidateLocalRect(refresh_btn_->GetBounds().Inflate(4.0f, 4.0f));
@@ -555,9 +633,13 @@ void BluetoothSubView::StartRefreshSpinRevolution() {
                 Invalidate();
             }
         },
-        [this](bool completed_naturally) {
+        [this, alive_weak](bool completed_naturally) {
+            if (alive_weak.expired()) {
+                return;
+            }
             refresh_spin_anim_handle_ = kInvalidAnimationHandle;
             if (completed_naturally &&
+                view_mode_ == ViewMode::DeviceList &&
                 snapshot_.supported &&
                 snapshot_.enabled &&
                 snapshot_.scanning &&
@@ -573,10 +655,12 @@ void BluetoothSubView::StartRefreshSpinRevolution() {
 }
 
 void BluetoothSubView::StopRefreshSpinAnimation() {
-    if (WidgetHost* host = GetHost()) {
-        host->GetAnimations().CancelByOwnerTag(reinterpret_cast<uint64_t>(this), false);
+    if (refresh_spin_anim_handle_ != kInvalidAnimationHandle) {
+        if (WidgetHost* host = GetHost()) {
+            host->GetAnimations().Cancel(refresh_spin_anim_handle_);
+        }
+        refresh_spin_anim_handle_ = kInvalidAnimationHandle;
     }
-    refresh_spin_anim_handle_ = kInvalidAnimationHandle;
     if (refresh_spin_active_ || refresh_spin_deg_ != 0.0f) {
         refresh_spin_active_ = false;
         refresh_spin_deg_ = 0.0f;
@@ -589,7 +673,8 @@ void BluetoothSubView::StopRefreshSpinAnimation() {
 }
 
 bool BluetoothSubView::CanToggleRadioSwitch() const noexcept {
-    return snapshot_.supported &&
+    return view_mode_ == ViewMode::DeviceList &&
+           snapshot_.supported &&
            !snapshot_.radio_busy &&
            !snapshot_.pairing_in_progress &&
            snapshot_.busy_device_id.empty() &&
@@ -600,6 +685,41 @@ bool BluetoothSubView::IsDeviceInteractionBusy() const noexcept {
     return snapshot_.radio_busy ||
            snapshot_.pairing_in_progress ||
            !snapshot_.busy_device_id.empty();
+}
+
+std::wstring BluetoothSubView::ResolveHeaderStatusText() const {
+    if (view_mode_ != ViewMode::DeviceList) {
+        return {};
+    }
+    if (!snapshot_.status_message.empty()) {
+        return snapshot_.status_message;
+    }
+    if (snapshot_.radio_busy) {
+        return TrZhEnC(L"正在切换...", L"Switching...");
+    }
+    if (!snapshot_.busy_device_id.empty() && !snapshot_.busy_action_text.empty()) {
+        return snapshot_.busy_action_text;
+    }
+    if (snapshot_.scanning && snapshot_.enabled) {
+        return TrZhEnC(L"正在搜索...", L"Searching...");
+    }
+    if (snapshot_.enabled && snapshot_.discoverable && !snapshot_.local_adapter_name.empty()) {
+        return std::wstring(TrZhEn(L"可被发现 \u00B7 ", L"Discoverable \u00B7 ")) +
+               snapshot_.local_adapter_name;
+    }
+    return {};
+}
+
+const BluetoothDeviceEntry* BluetoothSubView::FindDetailsDevice() const noexcept {
+    if (details_device_id_.empty()) {
+        return nullptr;
+    }
+    for (const auto& dev : snapshot_.devices) {
+        if (dev.id == details_device_id_ && dev.is_paired) {
+            return &dev;
+        }
+    }
+    return nullptr;
 }
 
 FluentIconGlyph BluetoothSubView::SelectCategoryGlyph(BluetoothDeviceCategory cat) noexcept {
@@ -630,6 +750,318 @@ FluentIconGlyph BluetoothSubView::SelectPeripheralBatteryGlyph(uint8_t battery_p
     // Segoe Fluent Icons / MDL2 Assets Battery0..Battery9 are contiguous 0xE850..0xE859
     return static_cast<FluentIconGlyph>(
         static_cast<wchar_t>(FluentIconGlyph::Battery0) + static_cast<wchar_t>(level));
+}
+
+std::wstring_view BluetoothSubView::ResolveCategoryLabel(BluetoothDeviceCategory cat) noexcept {
+    switch (cat) {
+        case BluetoothDeviceCategory::Audio:
+            return TrZhEn(L"音频设备", L"Audio");
+        case BluetoothDeviceCategory::Keyboard:
+            return TrZhEn(L"键盘", L"Keyboard");
+        case BluetoothDeviceCategory::Mouse:
+            return TrZhEn(L"鼠标", L"Mouse");
+        case BluetoothDeviceCategory::Input:
+            return TrZhEn(L"输入设备", L"Input device");
+        case BluetoothDeviceCategory::Phone:
+            return TrZhEn(L"手机", L"Phone");
+        case BluetoothDeviceCategory::Computer:
+            return TrZhEn(L"电脑", L"Computer");
+        case BluetoothDeviceCategory::Other:
+        default:
+            return TrZhEn(L"蓝牙设备", L"Bluetooth device");
+    }
+}
+
+std::wstring_view BluetoothSubView::ResolveTransportModeLabel(const BluetoothDeviceEntry& dev) noexcept {
+    if (dev.has_classic && dev.has_ble) {
+        return TrZhEn(L"双模 (Classic + BLE)", L"Dual-mode (Classic + BLE)");
+    }
+    if (dev.is_ble_only || (!dev.has_classic && dev.has_ble)) {
+        return TrZhEn(L"低功耗蓝牙 (BLE)", L"Bluetooth Low Energy (BLE)");
+    }
+    return TrZhEn(L"经典蓝牙", L"Classic Bluetooth");
+}
+
+std::wstring BluetoothSubView::FormatBluetoothAddress(uint64_t address) {
+    return std::format(
+        L"{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        static_cast<unsigned int>((address >> 40) & 0xFFULL),
+        static_cast<unsigned int>((address >> 32) & 0xFFULL),
+        static_cast<unsigned int>((address >> 24) & 0xFFULL),
+        static_cast<unsigned int>((address >> 16) & 0xFFULL),
+        static_cast<unsigned int>((address >> 8) & 0xFFULL),
+        static_cast<unsigned int>(address & 0xFFULL));
+}
+
+std::vector<BluetoothSubView::DetailPropertyRow> BluetoothSubView::BuildDeviceDetailRows(
+    const BluetoothDeviceEntry& dev) const {
+    std::vector<DetailPropertyRow> rows;
+    rows.reserve(7);
+
+    rows.push_back({
+        TrZhEnC(L"设备名称", L"Device name"),
+        dev.name.empty() ? TrZhEnC(L"未知设备", L"Unknown device") : dev.name,
+    });
+    rows.push_back({
+        TrZhEnC(L"设备类别", L"Category"),
+        std::wstring(ResolveCategoryLabel(dev.category)),
+    });
+    rows.push_back({
+        TrZhEnC(L"连接状态", L"Status"),
+        dev.is_connected ? TrZhEnC(L"已连接", L"Connected") : TrZhEnC(L"已配对", L"Paired"),
+    });
+    rows.push_back({
+        TrZhEnC(L"连接模式", L"Mode"),
+        std::wstring(ResolveTransportModeLabel(dev)),
+    });
+    if (dev.address != 0) {
+        rows.push_back({
+            TrZhEnC(L"蓝牙地址", L"Bluetooth address"),
+            FormatBluetoothAddress(dev.address),
+        });
+    }
+    if (dev.battery_percent.has_value()) {
+        const uint8_t pct = (std::min)(uint8_t{100}, *dev.battery_percent);
+        rows.push_back({
+            TrZhEnC(L"电量", L"Battery"),
+            std::format(L"{}%", pct),
+        });
+    }
+    if (!dev.com_ports.empty()) {
+        std::wstring joined;
+        for (size_t i = 0; i < dev.com_ports.size(); ++i) {
+            if (i > 0) {
+                joined.append(L", ");
+            }
+            joined.append(dev.com_ports[i]);
+        }
+        rows.push_back({
+            TrZhEnC(L"虚拟串口", L"Serial port"),
+            std::move(joined),
+        });
+    }
+    return rows;
+}
+
+void BluetoothSubView::SwitchViewMode(ViewMode mode, bool restore_focus) {
+    view_mode_ = mode;
+    if (mode == ViewMode::DeviceList) {
+        details_device_id_.clear();
+    }
+    scroll_offset_y_ = 0.0f;
+    scrollbar_.Reset();
+    hovered_action_.reset();
+    pressed_action_.reset();
+    hovered_index_.reset();
+    pressed_index_.reset();
+    right_pressed_index_.reset();
+    confirming_unpair_id_.clear();
+    switch_hovered_ = false;
+    switch_pressed_ = false;
+    ClearCopiedFeedback(false);
+
+    UpdateModeChrome();
+    ArrangeFooterButton();
+    SyncRefreshSpinAnimation();
+    if (restore_focus && IsEffectivelyVisible() && !HasActivePairingModal()) {
+        RequestFocus();
+    }
+    Invalidate();
+}
+
+void BluetoothSubView::OpenDeviceDetails(const std::wstring& device_id) {
+    if (device_id.empty() || !snapshot_.supported || !snapshot_.enabled) {
+        return;
+    }
+    const bool exists_paired = std::any_of(
+        snapshot_.devices.begin(),
+        snapshot_.devices.end(),
+        [&](const BluetoothDeviceEntry& d) { return d.id == device_id && d.is_paired; });
+    if (!exists_paired) {
+        return;
+    }
+    details_device_id_ = device_id;
+    SwitchViewMode(ViewMode::DeviceDetails, true);
+}
+
+void BluetoothSubView::UpdateModeChrome() {
+    const bool modal_active = HasActivePairingModal();
+    const bool is_list = (view_mode_ == ViewMode::DeviceList);
+    const bool is_details = (view_mode_ == ViewMode::DeviceDetails);
+
+    if (back_btn_) {
+        back_btn_->SetEnabled(!modal_active);
+    }
+    if (refresh_btn_) {
+        refresh_btn_->SetVisible(is_list);
+        refresh_btn_->SetTooltipText(TrZhEnC(L"刷新蓝牙设备", L"Refresh Bluetooth devices"));
+        refresh_btn_->SetEnabled(
+            !(modal_active || !is_list || !snapshot_.supported || !snapshot_.enabled ||
+              snapshot_.radio_busy || snapshot_.scanning ||
+              snapshot_.pairing_in_progress || !snapshot_.busy_device_id.empty()));
+    }
+    if (file_transfer_btn_) {
+        file_transfer_btn_->SetText(TrZhEnC(L"蓝牙传文件", L"File transfer"));
+        file_transfer_btn_->SetVisible(is_list);
+        file_transfer_btn_->SetEnabled(!modal_active);
+    }
+    if (hardware_devices_btn_) {
+        hardware_devices_btn_->SetText(TrZhEnC(L"硬件与设备", L"Hardware & devices"));
+        hardware_devices_btn_->SetVisible(is_list);
+        hardware_devices_btn_->SetEnabled(!modal_active);
+    }
+    if (copy_all_btn_) {
+        copy_all_btn_->SetVisible(is_details);
+        const bool show_copied = copied_all_ && (::GetTickCount64() < copied_until_tick_ms_);
+        if (show_copied) {
+            copy_all_btn_->SetText(TrZhEnC(L"已复制", L"Copied"));
+            copy_all_btn_->SetIconGlyph(FluentIconGlyph::CheckMark, 13.0f);
+        } else {
+            copy_all_btn_->SetText(TrZhEnC(L"复制全部", L"Copy all"));
+            copy_all_btn_->SetIconGlyph(FluentIconGlyph::Copy, 13.0f);
+        }
+        const bool can_copy = is_details && !modal_active && (FindDetailsDevice() != nullptr);
+        copy_all_btn_->SetEnabled(can_copy);
+    }
+}
+
+void BluetoothSubView::ShowPairedDeviceContextMenu(const std::wstring& device_id) {
+    if (device_id.empty() || HasActivePairingModal()) {
+        return;
+    }
+
+    WidgetHost* host = GetHost();
+    const HWND owner_hwnd = (host != nullptr) ? host->GetHwnd() : nullptr;
+    auto& popup = ui::PopupMenuWindow::Shared();
+    popup.BindServicesFromHostIfUnset(host);
+
+    POINT cursor_pt{0, 0};
+    ::GetCursorPos(&cursor_pt);
+
+    const std::weak_ptr<bool> alive_weak = lifetime_token_;
+    std::vector<ui::PopupMenuItem> items;
+
+    ui::PopupMenuItem props_item{};
+    props_item.label = TrZhEnC(L"属性", L"Properties");
+    props_item.icon = FluentIconGlyph::Properties;
+    props_item.on_invoke = [this, alive_weak, device_id]() {
+        if (alive_weak.expired()) {
+            return;
+        }
+        OpenDeviceDetails(device_id);
+    };
+    items.push_back(std::move(props_item));
+
+    ui::PopupMenuPlacement placement{};
+    placement.anchor_pt = PointI{cursor_pt.x, cursor_pt.y};
+    placement.min_width_dip = 124.0f;
+    placement.dismiss_other_flyouts = false;
+    if (owner_hwnd != nullptr) {
+        placement.monitor = ::MonitorFromWindow(owner_hwnd, MONITOR_DEFAULTTONEAREST);
+    }
+
+    (void)popup.ShowWithPlacement(
+        owner_hwnd,
+        placement,
+        std::move(items),
+        [owner_hwnd, alive_weak]() {
+            if (!alive_weak.expired() && owner_hwnd != nullptr && ::IsWindowVisible(owner_hwnd)) {
+                ::SetFocus(owner_hwnd);
+            }
+        });
+}
+
+bool BluetoothSubView::CopyTextToClipboard(std::wstring_view text) const noexcept {
+    if (text.empty()) {
+        return false;
+    }
+    WidgetHost* host = GetHost();
+    const HWND owner_hwnd = (host != nullptr) ? host->GetHwnd() : nullptr;
+    ScopedClipboard clip = ScopedClipboard::Open(owner_hwnd);
+    if (!clip) {
+        return false;
+    }
+    ::EmptyClipboard();
+    ScopedGlobalMem mem(CreateUnicodeTextGlobal(text));
+    if (!mem) {
+        return false;
+    }
+    return SetClipboardGlobalData(CF_UNICODETEXT, mem);
+}
+
+void BluetoothSubView::CopyAllDeviceDetails() {
+    const BluetoothDeviceEntry* dev = FindDetailsDevice();
+    if (dev == nullptr) {
+        return;
+    }
+    const auto rows = BuildDeviceDetailRows(*dev);
+    if (rows.empty()) {
+        return;
+    }
+
+    std::wstring all_text;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        all_text.append(rows[i].label);
+        all_text.append(L": ");
+        all_text.append(rows[i].value);
+        if (i + 1 < rows.size()) {
+            all_text.append(L"\r\n");
+        }
+    }
+
+    if (CopyTextToClipboard(all_text)) {
+        copied_row_index_.reset();
+        copied_all_ = true;
+        copied_until_tick_ms_ = ::GetTickCount64() + kCopiedFeedbackDurationMs;
+        UpdateModeChrome();
+        ScheduleCopiedFeedbackReset();
+        Invalidate();
+    }
+}
+
+void BluetoothSubView::ScheduleCopiedFeedbackReset() {
+    auto* host = GetHost();
+    if (host == nullptr) {
+        return;
+    }
+    if (copied_anim_handle_ != kInvalidAnimationHandle) {
+        host->GetAnimations().Cancel(copied_anim_handle_);
+        copied_anim_handle_ = kInvalidAnimationHandle;
+    }
+    const std::weak_ptr<bool> alive_weak = lifetime_token_;
+    copied_anim_handle_ = host->GetAnimations().StartFloat(
+        0.0f,
+        1.0f,
+        1.0f,
+        EasingType::Linear,
+        [](float) {},
+        [this, alive_weak](bool completed) {
+            if (alive_weak.expired()) {
+                return;
+            }
+            copied_anim_handle_ = kInvalidAnimationHandle;
+            if (completed) {
+                ClearCopiedFeedback(true);
+                Invalidate();
+            }
+        },
+        static_cast<float>(kCopiedFeedbackDurationMs),
+        reinterpret_cast<uint64_t>(this));
+}
+
+void BluetoothSubView::ClearCopiedFeedback(bool update_button) {
+    if (copied_anim_handle_ != kInvalidAnimationHandle) {
+        if (auto* host = GetHost()) {
+            host->GetAnimations().Cancel(copied_anim_handle_);
+        }
+        copied_anim_handle_ = kInvalidAnimationHandle;
+    }
+    copied_row_index_.reset();
+    copied_all_ = false;
+    copied_until_tick_ms_ = 0;
+    if (update_button) {
+        UpdateModeChrome();
+    }
 }
 
 RectF BluetoothSubView::GetToggleSwitchRectLocal() const noexcept {
@@ -675,7 +1107,26 @@ float BluetoothSubView::GetRowHeightForEntry(const BluetoothDeviceEntry& dev) co
     return kCollapsedRowHeightDip;
 }
 
+float BluetoothSubView::GetDetailRowsStartOffsetInContent() const noexcept {
+    return kDetailsHeaderCardHeightDip + kDetailDividerHeightDip;
+}
+
 float BluetoothSubView::GetTotalListContentHeight() const noexcept {
+    if (view_mode_ == ViewMode::DeviceDetails) {
+        const BluetoothDeviceEntry* dev = FindDetailsDevice();
+        if (dev == nullptr) {
+            return 0.0f;
+        }
+        const auto rows = BuildDeviceDetailRows(*dev);
+        float total = kDetailsHeaderCardHeightDip;
+        if (!rows.empty()) {
+            total += kDetailDividerHeightDip +
+                static_cast<float>(rows.size()) * kDetailRowHeightDip +
+                static_cast<float>(rows.size() - 1) * kDetailRowGapDip;
+        }
+        return total;
+    }
+
     if (snapshot_.devices.empty()) {
         return 0.0f;
     }
@@ -697,21 +1148,51 @@ float BluetoothSubView::GetMaxScrollY() const noexcept {
 void BluetoothSubView::ComputeCardActionRects(
     const RectF& row_rc,
     bool is_en,
+    bool show_primary_action,
+    RectF& out_props_rc,
     RectF& out_primary_rc,
     RectF& out_unpair_rc) noexcept {
+    const float inner_left = row_rc.left + 12.0f;
     const float inner_right = row_rc.right - 10.0f;
+    const float avail_w = (std::max)(120.0f, inner_right - inner_left);
     const float btn_y = row_rc.top + 59.0f;
     const float btn_h = 28.0f;
-    const float unpair_w = is_en ? 80.0f : 84.0f;
-    const float primary_w = is_en ? 88.0f : 82.0f;
+    const float gap = 6.0f;
 
-    out_unpair_rc = RectF::FromXYWH(inner_right - unpair_w, btn_y, unpair_w, btn_h);
-    out_primary_rc = RectF::FromXYWH(out_unpair_rc.left - 8.0f - primary_w, btn_y, primary_w, btn_h);
+    float props_w = is_en ? 76.0f : 56.0f;
+    float primary_w = is_en ? 84.0f : 76.0f;
+    float unpair_w = is_en ? 74.0f : 80.0f;
+
+    if (show_primary_action) {
+        const float sum_w = props_w + primary_w + unpair_w;
+        const float max_sum = (std::max)(60.0f, avail_w - gap * 2.0f);
+        if (sum_w > max_sum && sum_w > 1.0f) {
+            const float scale = max_sum / sum_w;
+            props_w *= scale;
+            primary_w *= scale;
+            unpair_w *= scale;
+        }
+        out_unpair_rc = RectF::FromXYWH(inner_right - unpair_w, btn_y, unpair_w, btn_h);
+        out_primary_rc = RectF::FromXYWH(out_unpair_rc.left - gap - primary_w, btn_y, primary_w, btn_h);
+        out_props_rc = RectF::FromXYWH(out_primary_rc.left - gap - props_w, btn_y, props_w, btn_h);
+    } else {
+        const float sum_w = props_w + unpair_w;
+        const float max_sum = (std::max)(60.0f, avail_w - gap);
+        if (sum_w > max_sum && sum_w > 1.0f) {
+            const float scale = max_sum / sum_w;
+            props_w *= scale;
+            unpair_w *= scale;
+        }
+        out_unpair_rc = RectF::FromXYWH(inner_right - unpair_w, btn_y, unpair_w, btn_h);
+        out_primary_rc = RectF{};
+        out_props_rc = RectF::FromXYWH(out_unpair_rc.left - gap - props_w, btn_y, props_w, btn_h);
+    }
 }
 
 std::optional<BluetoothSubView::InlineActionHit> BluetoothSubView::HitTestInlineActionButton(
     PointF local_pt) const noexcept {
-    if (!snapshot_.enabled || !snapshot_.supported || snapshot_.devices.empty() || HasActivePairingModal()) {
+    if (view_mode_ != ViewMode::DeviceList ||
+        !snapshot_.enabled || !snapshot_.supported || snapshot_.devices.empty() || HasActivePairingModal()) {
         return std::nullopt;
     }
     const RectF vp = GetListViewportRectLocal();
@@ -735,9 +1216,13 @@ std::optional<BluetoothSubView::InlineActionHit> BluetoothSubView::HitTestInline
         }
 
         const bool show_primary_action = dev.is_connected || dev.CanManualConnect();
+        RectF props_rc{};
         RectF primary_rc{};
         RectF unpair_rc{};
-        ComputeCardActionRects(row_rc, is_en, primary_rc, unpair_rc);
+        ComputeCardActionRects(row_rc, is_en, show_primary_action, props_rc, primary_rc, unpair_rc);
+        if (props_rc.Contains(local_pt)) {
+            return InlineActionHit{i, InlineActionKind::Properties};
+        }
         if (show_primary_action && primary_rc.Contains(local_pt)) {
             return InlineActionHit{i, InlineActionKind::Primary};
         }
@@ -750,7 +1235,8 @@ std::optional<BluetoothSubView::InlineActionHit> BluetoothSubView::HitTestInline
 }
 
 std::optional<size_t> BluetoothSubView::HitTestDeviceRow(PointF local_pt) const noexcept {
-    if (!snapshot_.enabled || snapshot_.devices.empty() || HasActivePairingModal()) {
+    if (view_mode_ != ViewMode::DeviceList ||
+        !snapshot_.enabled || snapshot_.devices.empty() || HasActivePairingModal()) {
         return std::nullopt;
     }
     const RectF vp = GetListViewportRectLocal();
@@ -764,6 +1250,32 @@ std::optional<size_t> BluetoothSubView::HitTestDeviceRow(PointF local_pt) const 
             return i;
         }
         cursor_y += row_h + kRowGapDip;
+    }
+    return std::nullopt;
+}
+
+std::optional<size_t> BluetoothSubView::HitTestDetailRow(PointF local_pt) const noexcept {
+    if (view_mode_ != ViewMode::DeviceDetails || HasActivePairingModal()) {
+        return std::nullopt;
+    }
+    const BluetoothDeviceEntry* dev = FindDetailsDevice();
+    if (dev == nullptr) {
+        return std::nullopt;
+    }
+    const RectF vp = GetListViewportRectLocal();
+    if (!vp.Contains(local_pt)) {
+        return std::nullopt;
+    }
+    const auto rows = BuildDeviceDetailRows(*dev);
+    if (rows.empty()) {
+        return std::nullopt;
+    }
+    float cursor_y = vp.top - scroll_offset_y_ + GetDetailRowsStartOffsetInContent();
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (local_pt.y >= cursor_y && local_pt.y <= cursor_y + kDetailRowHeightDip) {
+            return i;
+        }
+        cursor_y += kDetailRowHeightDip + kDetailRowGapDip;
     }
     return std::nullopt;
 }
@@ -800,28 +1312,38 @@ void BluetoothSubView::Arrange(const RectF& final_rect_dip) {
             30.0f));
     }
 
+    UpdateModeChrome();
     ArrangeFooterButton();
     ArrangePairingModalControls();
     SyncRefreshSpinAnimation();
 }
 
 void BluetoothSubView::ArrangeFooterButton() {
-    if (!devices_printers_btn_) {
-        return;
-    }
     const RectF local = GetLocalBounds();
     if (local.IsEmpty()) {
         return;
     }
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
-    const float btn_w = is_en ? 162.0f : 116.0f;
     const float btn_h = 30.0f;
     const float footer_top = local.Height() - kFooterHeightDip;
-    devices_printers_btn_->Arrange(RectF::FromXYWH(
-        (std::max)(4.0f, local.Width() - kHorizontalPaddingDip + 4.0f - btn_w),
-        footer_top + (kFooterHeightDip - btn_h) * 0.5f,
-        btn_w,
-        btn_h));
+    const float btn_y = footer_top + (kFooterHeightDip - btn_h) * 0.5f;
+    const float left_x = kHorizontalPaddingDip - 4.0f;
+    const float right_edge = local.Width() - (kHorizontalPaddingDip - 4.0f);
+
+    if (file_transfer_btn_) {
+        const float left_w = is_en ? 112.0f : 104.0f;
+        file_transfer_btn_->Arrange(RectF::FromXYWH(left_x, btn_y, left_w, btn_h));
+    }
+    if (hardware_devices_btn_) {
+        const float right_w = is_en ? 142.0f : 104.0f;
+        hardware_devices_btn_->Arrange(RectF::FromXYWH(
+            (std::max)(left_x, right_edge - right_w), btn_y, right_w, btn_h));
+    }
+    if (copy_all_btn_) {
+        const float copy_w = 112.0f;
+        copy_all_btn_->Arrange(RectF::FromXYWH(
+            (std::max)(left_x, right_edge - copy_w), btn_y, copy_w, btn_h));
+    }
 }
 
 void BluetoothSubView::ArrangePairingModalControls() {
@@ -961,37 +1483,39 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
     ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::Accent);
     ID2D1SolidColorBrush* divider_brush = mod_brush(ThemeBrushRole::BorderSubtle);
 
-    // 1. Header Title & Middle Status Text
+    // 1. Header Title & Middle Status Text (strictly Regular TextFormatRole::Body)
     const float title_x = kHorizontalPaddingDip + 34.0f;
     if (text_primary != nullptr) {
+        const std::wstring_view title_text = (view_mode_ == ViewMode::DeviceDetails)
+            ? TrZhEn(L"设备属性", L"Device properties")
+            : Tr(StringId::QuickSettingsBluetooth);
+        const float title_w = (view_mode_ == ViewMode::DeviceDetails)
+            ? (std::max)(120.0f, local.Width() - title_x - kHorizontalPaddingDip)
+            : 90.0f;
         if (auto tl = ctx.brushes->CreateTextLayout(
-                Tr(StringId::QuickSettingsBluetooth), TextFormatRole::Body, 90.0f, kHeaderHeightDip, true)) {
+                title_text, TextFormatRole::Body, title_w, kHeaderHeightDip, true)) {
             ctx.dc->DrawTextLayout(D2D1::Point2F(title_x, 0.0f), tl.Get(), text_primary);
         }
     }
 
-    std::wstring hdr_status = snapshot_.status_message;
-    if (hdr_status.empty()) {
-        if (snapshot_.radio_busy) {
-            hdr_status = TrZhEnC(L"正在切换...", L"Switching...");
-        } else if (snapshot_.scanning && snapshot_.enabled) {
-            hdr_status = TrZhEnC(L"正在搜索...", L"Searching...");
-        }
-    }
-    if (!hdr_status.empty() && text_secondary != nullptr) {
-        const RectF st_rc = GetHeaderStatusRectLocal();
-        if (auto sl = ctx.brushes->CreateTextLayout(
-                hdr_status, TextFormatRole::Caption, st_rc.Width(), kHeaderHeightDip, true)) {
-            ctx.dc->DrawTextLayout(D2D1::Point2F(st_rc.left, st_rc.top), sl.Get(), text_secondary);
-        }
-    }
-
-    // Unified Fill-only Pill Toggle Switch in Header
-    const RectF sw_rc = GetToggleSwitchRectLocal();
     const bool is_dark_theme = (ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary).r > 0.5f);
-    qs_style::DrawToggleSwitch(
-        ctx.dc, ctx.brushes, sw_rc, snapshot_.enabled, CanToggleRadioSwitch(),
-        is_dark_theme, switch_hovered_, switch_pressed_, op);
+
+    if (view_mode_ == ViewMode::DeviceList) {
+        const std::wstring hdr_status = ResolveHeaderStatusText();
+        if (!hdr_status.empty() && text_secondary != nullptr) {
+            const RectF st_rc = GetHeaderStatusRectLocal();
+            if (auto sl = ctx.brushes->CreateTextLayout(
+                    hdr_status, TextFormatRole::Caption, st_rc.Width(), kHeaderHeightDip, true)) {
+                ctx.dc->DrawTextLayout(D2D1::Point2F(st_rc.left, st_rc.top), sl.Get(), text_secondary);
+            }
+        }
+
+        // Unified Fill-only Pill Toggle Switch in Header
+        const RectF sw_rc = GetToggleSwitchRectLocal();
+        qs_style::DrawToggleSwitch(
+            ctx.dc, ctx.brushes, sw_rc, snapshot_.enabled, CanToggleRadioSwitch(),
+            is_dark_theme, switch_hovered_, switch_pressed_, op);
+    }
 
     // Header & Footer 1px Dividers
     if (divider_brush != nullptr) {
@@ -1002,8 +1526,24 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
         ctx.dc->DrawLine(D2D1::Point2F(0.0f, ftr_y), D2D1::Point2F(local.right, ftr_y), divider_brush, 1.0f);
     }
 
-    // 2. Device List Body or Centered Empty State
+    // 2. Body (DeviceDetails or DeviceList)
     const RectF vp = GetListViewportRectLocal();
+    if (view_mode_ == ViewMode::DeviceDetails) {
+        PaintDeviceDetailsBody(ctx, vp);
+        const float max_scroll = GetMaxScrollY();
+        if (max_scroll > 1.0f) {
+            scrollbar_.Paint(
+                ctx,
+                GetScrollbarTrackRectLocal(),
+                GetTotalListContentHeight(),
+                vp.Height(),
+                scroll_offset_y_,
+                GetLocalBounds().Width(),
+                ui::ScrollbarStyle::kFlyoutRightInsetDip);
+        }
+        return;
+    }
+
     if (!snapshot_.supported || !snapshot_.enabled || snapshot_.devices.empty()) {
         std::wstring_view msg;
         if (!snapshot_.supported) {
@@ -1288,9 +1828,18 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
                     1.0f);
             }
 
+            const bool show_primary_action = dev.is_connected || dev.CanManualConnect();
+            RectF props_rc{};
             RectF primary_rc{};
             RectF unpair_rc{};
-            ComputeCardActionRects(row_rc, is_en, primary_rc, unpair_rc);
+            ComputeCardActionRects(row_rc, is_en, show_primary_action, props_rc, primary_rc, unpair_rc);
+
+            const bool props_hov =
+                !busy && hovered_action_.has_value() &&
+                hovered_action_->row_index == i && hovered_action_->kind == InlineActionKind::Properties;
+            const bool props_prs =
+                !busy && pressed_action_.has_value() &&
+                pressed_action_->row_index == i && pressed_action_->kind == InlineActionKind::Properties;
 
             const bool pri_hov =
                 !busy && hovered_action_.has_value() &&
@@ -1321,7 +1870,8 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
                 ? ButtonVisualStyle::Danger
                 : ButtonVisualStyle::Standard;
 
-            const bool show_primary_action = dev.is_connected || dev.CanManualConnect();
+            draw_inline_card_button(
+                props_rc, TrZhEn(L"属性", L"Properties"), ButtonVisualStyle::Standard, !busy, props_hov, props_prs);
             if (show_primary_action) {
                 draw_inline_card_button(primary_rc, primary_label, primary_style, !busy, pri_hov, pri_prs);
             }
@@ -1345,8 +1895,246 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
     }
 }
 
+void BluetoothSubView::PaintDeviceDetailsBody(const PaintContext& ctx, const RectF& vp) {
+    const float op = ctx.accumulated_opacity;
+    auto mod_brush = [&](ThemeBrushRole role, float extra_a = 1.0f) -> ID2D1SolidColorBrush* {
+        if (op >= 0.999f && extra_a >= 0.999f) {
+            return ctx.brushes->GetBrush(role);
+        }
+        ColorRgba c = ctx.brushes->GetBrushColor(role);
+        c.a *= (op * extra_a);
+        return ctx.brushes->GetOrCreateSolidBrush(c);
+    };
+
+    ID2D1SolidColorBrush* text_primary = mod_brush(ThemeBrushRole::TextPrimary);
+    ID2D1SolidColorBrush* text_secondary = mod_brush(ThemeBrushRole::TextSecondary);
+    ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::Accent);
+
+    const BluetoothDeviceEntry* dev = FindDetailsDevice();
+    if (dev == nullptr) {
+        if (text_secondary != nullptr) {
+            if (auto el = ctx.brushes->CreateTextLayout(
+                    TrZhEn(L"未找到蓝牙设备", L"Bluetooth device not found"),
+                    TextFormatRole::Body, vp.Width(), 36.0f, true)) {
+                el->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                ctx.dc->DrawTextLayout(
+                    D2D1::Point2F(vp.left, vp.top + vp.Height() * 0.38f), el.Get(), text_secondary);
+            }
+        }
+        return;
+    }
+
+    core::PushPixelSnappedClip(ctx.dc, vp, ctx.scale_factor);
+
+    const float base_font = (ctx.brushes->GetTextFormat(TextFormatRole::Body) != nullptr)
+        ? ctx.brushes->GetTextFormat(TextFormatRole::Body)->GetFontSize()
+        : 14.0f;
+    auto* list_title_fmt = ctx.brushes->GetOrCreateTextFormat(
+        L"",
+        base_font + 1.0f,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP);
+    auto* list_sub_fmt = ctx.brushes->GetOrCreateTextFormat(
+        L"",
+        (std::max)(10.5f, base_font - 1.5f),
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP);
+    auto* detail_val_fmt = ctx.brushes->GetOrCreateTextFormat(
+        L"",
+        (std::max)(11.5f, base_font - 0.5f),
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP);
+
+    float cursor_y = vp.top - scroll_offset_y_;
+
+    // Top Summary Card: Category Glyph + Device Name + Status + Battery Badge
+    {
+        const RectF card_rc = RectF::FromXYWH(vp.left, cursor_y, vp.Width(), kDetailsHeaderCardHeightDip);
+        cursor_y += kDetailsHeaderCardHeightDip;
+
+        if (card_rc.bottom >= vp.top - 2.0f && card_rc.top <= vp.bottom + 2.0f) {
+            const D2D1_ROUNDED_RECT card_rr = D2D1::RoundedRect(
+                D2D1::RectF(card_rc.left, card_rc.top, card_rc.right, card_rc.bottom), 6.0f, 6.0f);
+            if (auto* surf_br = mod_brush(ThemeBrushRole::BgSurface, 0.75f)) {
+                ctx.dc->FillRoundedRectangle(card_rr, surf_br);
+            }
+            if (dev->is_connected && accent_brush != nullptr) {
+                ctx.dc->FillRoundedRectangle(
+                    D2D1::RoundedRect(
+                        D2D1::RectF(card_rc.left + 3.5f, card_rc.top + 18.0f, card_rc.left + 6.5f, card_rc.top + 38.0f),
+                        1.5f, 1.5f),
+                    accent_brush);
+            }
+
+            const RectF icon_rc = RectF::FromXYWH(card_rc.left + 12.0f, card_rc.top, 28.0f, kDetailsHeaderCardHeightDip);
+            ID2D1SolidColorBrush* icon_br = (dev->is_connected && accent_brush != nullptr)
+                ? accent_brush
+                : text_primary;
+            if (icon_br != nullptr) {
+                ctx.brushes->DrawIconGlyph(
+                    ctx.dc, SelectCategoryGlyph(dev->category), icon_rc, icon_br, 18.0f);
+            }
+
+            float right_reserved_dip = 12.0f;
+            if (dev->battery_percent.has_value()) {
+                const uint8_t pct = (std::min)(uint8_t{100}, *dev->battery_percent);
+                const std::wstring pct_str = std::format(L"{}%", pct);
+                ID2D1SolidColorBrush* bat_br = (pct <= 15)
+                    ? mod_brush(ThemeBrushRole::Warning)
+                    : text_secondary;
+
+                float measured_pct_w = 26.0f;
+                if (bat_br != nullptr) {
+                    if (auto bat_layout = ctx.brushes->CreateTextLayout(
+                            pct_str, TextFormatRole::Caption, 40.0f, kDetailsHeaderCardHeightDip, false)) {
+                        bat_layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                        DWRITE_TEXT_METRICS tm{};
+                        if (SUCCEEDED(bat_layout->GetMetrics(&tm))) {
+                            measured_pct_w = (std::max)(14.0f, std::ceil(tm.width));
+                        }
+                        ctx.dc->DrawTextLayout(
+                            D2D1::Point2F(card_rc.right - 10.0f - 40.0f, card_rc.top),
+                            bat_layout.Get(),
+                            bat_br);
+                    }
+                    const float bat_icon_x = card_rc.right - 10.0f - measured_pct_w - 4.0f - 16.0f;
+                    ctx.brushes->DrawIconGlyph(
+                        ctx.dc,
+                        SelectPeripheralBatteryGlyph(pct),
+                        RectF::FromXYWH(bat_icon_x, card_rc.top, 16.0f, kDetailsHeaderCardHeightDip),
+                        bat_br,
+                        14.0f);
+                }
+                right_reserved_dip = 10.0f + measured_pct_w + 4.0f + 16.0f + 8.0f;
+            }
+
+            const float text_x = card_rc.left + 46.0f;
+            const float text_w = (std::max)(60.0f, card_rc.right - right_reserved_dip - text_x);
+            const std::wstring_view display_name = dev->name.empty()
+                ? TrZhEn(L"未知设备", L"Unknown device")
+                : std::wstring_view(dev->name);
+            if (text_primary != nullptr) {
+                auto name_l = list_title_fmt != nullptr
+                    ? ctx.brushes->CreateTextLayout(display_name, list_title_fmt, text_w, 22.0f, true)
+                    : ctx.brushes->CreateTextLayout(display_name, TextFormatRole::Body, text_w, 22.0f, true);
+                if (name_l) {
+                    ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, card_rc.top + 7.0f), name_l.Get(), text_primary);
+                }
+            }
+
+            const std::wstring_view status_sub = dev->is_connected
+                ? TrZhEn(L"已连接", L"Connected")
+                : TrZhEn(L"已配对", L"Paired");
+            ID2D1SolidColorBrush* sub_br = (dev->is_connected && accent_brush != nullptr)
+                ? accent_brush
+                : text_secondary;
+            if (sub_br != nullptr) {
+                auto sub_l = list_sub_fmt != nullptr
+                    ? ctx.brushes->CreateTextLayout(status_sub, list_sub_fmt, text_w, 18.0f, true)
+                    : ctx.brushes->CreateTextLayout(status_sub, TextFormatRole::Caption, text_w, 18.0f, true);
+                if (sub_l) {
+                    ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, card_rc.top + 31.0f), sub_l.Get(), sub_br);
+                }
+            }
+        }
+    }
+
+    const auto rows = BuildDeviceDetailRows(*dev);
+    if (!rows.empty()) {
+        // Subtle 1px horizontal divider separating summary card from click-to-copy rows
+        const float sep_y = LayoutEngine::SnapDipToPixel(cursor_y + kDetailDividerHeightDip * 0.5f, ctx.dpi);
+        if (sep_y >= vp.top - 2.0f && sep_y <= vp.bottom + 2.0f) {
+            if (auto* sep_br = mod_brush(ThemeBrushRole::BorderSubtle)) {
+                ctx.dc->DrawLine(
+                    D2D1::Point2F(vp.left + 8.0f, sep_y),
+                    D2D1::Point2F(vp.right - 8.0f, sep_y),
+                    sep_br,
+                    1.0f);
+            }
+        }
+        cursor_y += kDetailDividerHeightDip;
+
+        const uint64_t now_tick = ::GetTickCount64();
+        const bool feedback_active = (now_tick < copied_until_tick_ms_);
+
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const RectF row_rc = RectF::FromXYWH(vp.left, cursor_y, vp.Width(), kDetailRowHeightDip);
+            cursor_y += kDetailRowHeightDip + kDetailRowGapDip;
+
+            if (row_rc.bottom < vp.top - 2.0f || row_rc.top > vp.bottom + 2.0f) {
+                continue;
+            }
+
+            const bool is_hovered = (hovered_index_.has_value() && *hovered_index_ == i);
+            const bool is_pressed = (pressed_index_.has_value() && *pressed_index_ == i);
+            const bool is_copied = (feedback_active && copied_row_index_.has_value() && *copied_row_index_ == i);
+
+            const D2D1_ROUNDED_RECT row_rr = D2D1::RoundedRect(
+                D2D1::RectF(row_rc.left, row_rc.top, row_rc.right, row_rc.bottom), 6.0f, 6.0f);
+
+            if (is_pressed) {
+                if (auto* pr_br = mod_brush(ThemeBrushRole::PressedOverlay)) {
+                    ctx.dc->FillRoundedRectangle(row_rr, pr_br);
+                }
+            } else if (is_hovered) {
+                if (auto* hv_br = mod_brush(ThemeBrushRole::HoverOverlay)) {
+                    ctx.dc->FillRoundedRectangle(row_rr, hv_br);
+                }
+            }
+
+            const float text_x = row_rc.left + 12.0f;
+            const float right_reserve = is_copied ? 58.0f : (is_hovered ? 32.0f : 12.0f);
+            const float text_w = (std::max)(60.0f, row_rc.right - right_reserve - text_x);
+
+            if (text_secondary != nullptr) {
+                if (auto lbl_l = ctx.brushes->CreateTextLayout(
+                        rows[i].label, TextFormatRole::Caption, text_w, 16.0f, true)) {
+                    ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 5.0f), lbl_l.Get(), text_secondary);
+                }
+            }
+
+            if (text_primary != nullptr) {
+                auto val_l = detail_val_fmt != nullptr
+                    ? ctx.brushes->CreateTextLayout(rows[i].value, detail_val_fmt, text_w, 19.0f, true)
+                    : ctx.brushes->CreateTextLayout(rows[i].value, TextFormatRole::Body, text_w, 19.0f, true);
+                if (val_l) {
+                    ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 21.0f), val_l.Get(), text_primary);
+                }
+            }
+
+            if (is_copied && accent_brush != nullptr) {
+                if (auto cp_l = ctx.brushes->CreateTextLayout(
+                        TrZhEn(L"已复制", L"Copied"), TextFormatRole::Caption, 52.0f, row_rc.Height(), true)) {
+                    cp_l->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    ctx.dc->DrawTextLayout(
+                        D2D1::Point2F(row_rc.right - 62.0f, row_rc.top), cp_l.Get(), accent_brush);
+                }
+            } else if (is_hovered && text_secondary != nullptr) {
+                const RectF copy_icon_rc = RectF::FromXYWH(
+                    row_rc.right - 28.0f,
+                    row_rc.top + (row_rc.Height() - 18.0f) * 0.5f,
+                    18.0f,
+                    18.0f);
+                ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::Copy, copy_icon_rc, text_secondary, 13.0f);
+            }
+        }
+    }
+
+    ctx.dc->PopAxisAlignedClip();
+}
+
 void BluetoothSubView::OnPaintOverlay(const PaintContext& ctx) {
-    if (!ctx.IsValid() || !refresh_spin_active_ || !refresh_btn_ || !refresh_btn_->IsVisible() ||
+    if (!ctx.IsValid() || view_mode_ != ViewMode::DeviceList ||
+        !refresh_spin_active_ || !refresh_btn_ || !refresh_btn_->IsVisible() ||
         HasActivePairingModal()) {
         return;
     }
@@ -1382,6 +2170,12 @@ CursorType BluetoothSubView::GetCursorAt(PointF local_pos_dip) const noexcept {
     if (HasActivePairingModal()) {
         return CursorType::Arrow;
     }
+    if (view_mode_ == ViewMode::DeviceDetails) {
+        if (HitTestDetailRow(local_pos_dip).has_value()) {
+            return CursorType::Hand;
+        }
+        return CursorType::Arrow;
+    }
     if (CanToggleRadioSwitch() && GetToggleSwitchRectLocal().Contains(local_pos_dip)) {
         return CursorType::Hand;
     }
@@ -1400,27 +2194,30 @@ CursorType BluetoothSubView::GetCursorAt(PointF local_pos_dip) const noexcept {
 }
 
 std::wstring BluetoothSubView::GetTooltipTextAt(PointF local_pos_dip) const {
-    if (!HasActivePairingModal() && !snapshot_.status_message.empty()) {
-        const RectF st_rc = GetHeaderStatusRectLocal();
-        if (st_rc.Contains(local_pos_dip)) {
-            bool truncated = false;
-            if (const WidgetHost* host = GetHost(); host != nullptr && host->GetBrushes() != nullptr) {
-                if (auto tl = host->GetBrushes()->CreateTextLayout(
-                        snapshot_.status_message,
-                        TextFormatRole::Caption,
-                        4096.0f,
-                        kHeaderHeightDip,
-                        false)) {
-                    DWRITE_TEXT_METRICS tm{};
-                    if (SUCCEEDED(tl->GetMetrics(&tm))) {
-                        truncated = (tm.widthIncludingTrailingWhitespace > st_rc.Width() - 1.5f);
+    if (!HasActivePairingModal() && view_mode_ == ViewMode::DeviceList) {
+        const std::wstring hdr_status = ResolveHeaderStatusText();
+        if (!hdr_status.empty()) {
+            const RectF st_rc = GetHeaderStatusRectLocal();
+            if (st_rc.Contains(local_pos_dip)) {
+                bool truncated = false;
+                if (const WidgetHost* host = GetHost(); host != nullptr && host->GetBrushes() != nullptr) {
+                    if (auto tl = host->GetBrushes()->CreateTextLayout(
+                            hdr_status,
+                            TextFormatRole::Caption,
+                            4096.0f,
+                            kHeaderHeightDip,
+                            false)) {
+                        DWRITE_TEXT_METRICS tm{};
+                        if (SUCCEEDED(tl->GetMetrics(&tm))) {
+                            truncated = (tm.widthIncludingTrailingWhitespace > st_rc.Width() - 1.5f);
+                        }
                     }
+                } else {
+                    truncated = (static_cast<float>(hdr_status.size()) * 7.5f > st_rc.Width());
                 }
-            } else {
-                truncated = (static_cast<float>(snapshot_.status_message.size()) * 7.5f > st_rc.Width());
-            }
-            if (truncated) {
-                return snapshot_.status_message;
+                if (truncated) {
+                    return hdr_status;
+                }
             }
         }
     }
@@ -1436,6 +2233,19 @@ RectF BluetoothSubView::GetScrollbarTrackRectLocal() const noexcept {
 void BluetoothSubView::RefreshHoverState(PointF local_pt) {
     const bool sb_hov_changed =
         scrollbar_.UpdateHover(GetMaxScrollY() > 1.0f, GetScrollbarTrackRectLocal(), local_pt);
+
+    if (view_mode_ == ViewMode::DeviceDetails) {
+        const std::optional<size_t> row_hov =
+            scrollbar_.hovered ? std::nullopt : HitTestDetailRow(local_pt);
+        if (sb_hov_changed || switch_hovered_ || hovered_action_.has_value() || row_hov != hovered_index_) {
+            switch_hovered_ = false;
+            hovered_action_.reset();
+            hovered_index_ = row_hov;
+            Invalidate();
+        }
+        return;
+    }
+
     const bool sw_hov = CanToggleRadioSwitch() && GetToggleSwitchRectLocal().Contains(local_pt);
     const bool busy = IsDeviceInteractionBusy();
     const auto raw_act_hit = scrollbar_.hovered ? std::nullopt : HitTestInlineActionButton(local_pt);
@@ -1488,7 +2298,8 @@ void BluetoothSubView::OnMouseLeave(MouseEvent& event) {
     (void)event;
     if (scrollbar_.hovered || switch_hovered_ || switch_pressed_ ||
         hovered_action_.has_value() || pressed_action_.has_value() ||
-        hovered_index_.has_value() || pressed_index_.has_value()) {
+        hovered_index_.has_value() || pressed_index_.has_value() ||
+        right_pressed_index_.has_value()) {
         scrollbar_.hovered = false;
         switch_hovered_ = false;
         switch_pressed_ = false;
@@ -1496,16 +2307,19 @@ void BluetoothSubView::OnMouseLeave(MouseEvent& event) {
         pressed_action_.reset();
         hovered_index_.reset();
         pressed_index_.reset();
+        right_pressed_index_.reset();
         Invalidate();
     }
 }
 
 void BluetoothSubView::OnMouseCaptureLost() {
-    if (scrollbar_.dragging || switch_pressed_ || pressed_action_.has_value() || pressed_index_.has_value()) {
+    if (scrollbar_.dragging || switch_pressed_ || pressed_action_.has_value() ||
+        pressed_index_.has_value() || right_pressed_index_.has_value()) {
         scrollbar_.dragging = false;
         switch_pressed_ = false;
         pressed_action_.reset();
         pressed_index_.reset();
+        right_pressed_index_.reset();
         Invalidate();
     }
 }
@@ -1513,6 +2327,22 @@ void BluetoothSubView::OnMouseCaptureLost() {
 void BluetoothSubView::OnMouseDown(MouseEvent& event) {
     if (HasActivePairingModal()) {
         event.handled = true;
+        return;
+    }
+    if (event.button == MouseButton::Right) {
+        if (!confirming_unpair_id_.empty()) {
+            confirming_unpair_id_.clear();
+            Invalidate();
+        }
+        right_pressed_index_.reset();
+        if (view_mode_ == ViewMode::DeviceList) {
+            if (const auto hit = HitTestDeviceRow(event.local_pos_dip);
+                hit.has_value() && *hit < snapshot_.devices.size() &&
+                snapshot_.devices[*hit].is_paired) {
+                right_pressed_index_ = hit;
+                event.handled = true;
+            }
+        }
         return;
     }
     if (event.button != MouseButton::Left) {
@@ -1539,6 +2369,16 @@ void BluetoothSubView::OnMouseDown(MouseEvent& event) {
             event.handled = true;
             return;
         }
+    }
+
+    if (view_mode_ == ViewMode::DeviceDetails) {
+        if (const auto hit = HitTestDetailRow(event.local_pos_dip); hit.has_value()) {
+            pressed_index_ = hit;
+            CaptureMouse();
+            Invalidate();
+            event.handled = true;
+        }
+        return;
     }
 
     if (GetToggleSwitchRectLocal().Contains(event.local_pos_dip)) {
@@ -1600,6 +2440,21 @@ void BluetoothSubView::OnMouseUp(MouseEvent& event) {
         event.handled = true;
         return;
     }
+    if (event.button == MouseButton::Right) {
+        if (right_pressed_index_.has_value()) {
+            const size_t idx = *right_pressed_index_;
+            right_pressed_index_.reset();
+            if (view_mode_ == ViewMode::DeviceList) {
+                const auto released = HitTestDeviceRow(event.local_pos_dip);
+                if (released.has_value() && *released == idx &&
+                    idx < snapshot_.devices.size() && snapshot_.devices[idx].is_paired) {
+                    ShowPairedDeviceContextMenu(snapshot_.devices[idx].id);
+                }
+            }
+            event.handled = true;
+        }
+        return;
+    }
     if (event.button != MouseButton::Left) {
         return;
     }
@@ -1609,6 +2464,32 @@ void BluetoothSubView::OnMouseUp(MouseEvent& event) {
         RefreshHoverState(event.local_pos_dip);
         Invalidate();
         event.handled = true;
+        return;
+    }
+
+    if (view_mode_ == ViewMode::DeviceDetails) {
+        if (pressed_index_.has_value()) {
+            const size_t idx = *pressed_index_;
+            pressed_index_.reset();
+            ReleaseMouseCapture();
+
+            const auto released = HitTestDetailRow(event.local_pos_dip);
+            if (released.has_value() && *released == idx) {
+                if (const BluetoothDeviceEntry* dev = FindDetailsDevice()) {
+                    const auto rows = BuildDeviceDetailRows(*dev);
+                    if (idx < rows.size() && CopyTextToClipboard(rows[idx].value)) {
+                        copied_row_index_ = idx;
+                        copied_all_ = false;
+                        copied_until_tick_ms_ = ::GetTickCount64() + kCopiedFeedbackDurationMs;
+                        UpdateModeChrome();
+                        ScheduleCopiedFeedbackReset();
+                    }
+                }
+            }
+            RefreshHoverState(event.local_pos_dip);
+            Invalidate();
+            event.handled = true;
+        }
         return;
     }
 
@@ -1636,28 +2517,35 @@ void BluetoothSubView::OnMouseUp(MouseEvent& event) {
         if (!busy &&
             released.has_value() &&
             *released == pressed &&
-            pressed.row_index < snapshot_.devices.size() &&
-            ctx_.bluetoothService != nullptr) {
+            pressed.row_index < snapshot_.devices.size()) {
             const BluetoothDeviceEntry& dev = snapshot_.devices[pressed.row_index];
             if (dev.is_paired) {
-                if (pressed.kind == InlineActionKind::Primary) {
+                if (pressed.kind == InlineActionKind::Properties) {
                     confirming_unpair_id_.clear();
-                    if (dev.is_connected) {
-                        ctx_.bluetoothService->DisconnectDeviceAsync(dev.id);
-                    } else if (dev.CanManualConnect()) {
-                        ctx_.bluetoothService->ConnectDeviceAsync(dev.id);
-                    }
-                } else if (pressed.kind == InlineActionKind::Unpair) {
-                    if (confirming_unpair_id_ != dev.id) {
-                        confirming_unpair_id_ = dev.id;
-                    } else {
-                        const std::wstring target_id = dev.id;
+                    OpenDeviceDetails(dev.id);
+                    event.handled = true;
+                    return;
+                }
+                if (ctx_.bluetoothService != nullptr) {
+                    if (pressed.kind == InlineActionKind::Primary) {
                         confirming_unpair_id_.clear();
-                        if (selected_device_id_ == target_id) {
-                            selected_device_id_.clear();
+                        if (dev.is_connected) {
+                            ctx_.bluetoothService->DisconnectDeviceAsync(dev.id);
+                        } else if (dev.CanManualConnect()) {
+                            ctx_.bluetoothService->ConnectDeviceAsync(dev.id);
                         }
-                        ctx_.bluetoothService->UnpairDeviceAsync(target_id);
-                        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+                    } else if (pressed.kind == InlineActionKind::Unpair) {
+                        if (confirming_unpair_id_ != dev.id) {
+                            confirming_unpair_id_ = dev.id;
+                        } else {
+                            const std::wstring target_id = dev.id;
+                            confirming_unpair_id_.clear();
+                            if (selected_device_id_ == target_id) {
+                                selected_device_id_.clear();
+                            }
+                            ctx_.bluetoothService->UnpairDeviceAsync(target_id);
+                            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+                        }
                     }
                 }
             }
@@ -1732,6 +2620,14 @@ void BluetoothSubView::OnKeyDown(KeyEvent& event) {
     if (HasActivePairingModal()) {
         if (pairing_modal_) {
             pairing_modal_->OnKeyDown(event);
+        }
+        return;
+    }
+
+    if (view_mode_ == ViewMode::DeviceDetails) {
+        if (event.virtual_key == VK_ESCAPE || event.virtual_key == VK_BACK) {
+            SwitchViewMode(ViewMode::DeviceList, true);
+            event.handled = true;
         }
         return;
     }

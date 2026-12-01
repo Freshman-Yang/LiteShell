@@ -140,7 +140,9 @@ void ButtonControl::OnStateChanged(WidgetStateFlags old_flags, WidgetStateFlags 
                 host->GetAnimations().Cancel(hover_anim_handle_);
                 hover_anim_handle_ = kInvalidAnimationHandle;
             }
-            if (IsEffectivelyVisible()) {
+            const bool host_visible =
+                (host->GetHwnd() == nullptr || ::IsWindowVisible(host->GetHwnd()) != FALSE);
+            if (IsEffectivelyVisible() && host_visible) {
                 hover_anim_handle_ = host->GetAnimations().StartFloat(
                     hover_progress_,
                     target,
@@ -173,6 +175,16 @@ void ButtonControl::OnPaint(const PaintContext& ctx) {
     }
 
     const bool is_enabled = IsEffectivelyEnabled();
+    const bool is_hovered = IsHovered() && is_enabled;
+    if (hover_anim_handle_ != kInvalidAnimationHandle) {
+        auto* host = GetHost();
+        if (host == nullptr || !host->GetAnimations().IsRunning(hover_anim_handle_)) {
+            hover_anim_handle_ = kInvalidAnimationHandle;
+            hover_progress_ = is_hovered ? 1.0f : 0.0f;
+        }
+    } else {
+        hover_progress_ = is_hovered ? 1.0f : 0.0f;
+    }
     const bool is_pressed = IsPressed() && is_enabled;
     const bool is_checked = IsChecked() || IsSelected();
     const bool is_focused = IsFocused();

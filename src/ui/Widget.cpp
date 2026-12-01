@@ -1270,6 +1270,25 @@ void WidgetHost::DismissTooltipWithInvalidate() noexcept {
     SyncFrameTimerState();
 }
 
+void WidgetHost::ResetPointerState(bool release_os_capture) noexcept {
+    CancelMouseCaptureAndPress(release_os_capture);
+    if (hovered_widget_ != nullptr) {
+        Widget* hw = hovered_widget_;
+        hovered_widget_ = nullptr;
+        DismissTooltipWithInvalidate();
+        if (!hw->weak_from_this().expired()) {
+            auto guard = hw->weak_from_this().lock();
+            hw->ModifyStateFlags(
+                WidgetStateFlags::None,
+                WidgetStateFlags::Hovered | WidgetStateFlags::Pressed);
+            MouseEvent leave_ev{};
+            leave_ev.window_pos_dip = PointF{-10000.0f, -10000.0f};
+            leave_ev.local_pos_dip = PointF{-10000.0f, -10000.0f};
+            hw->OnMouseLeave(leave_ev);
+        }
+    }
+}
+
 void WidgetHost::CancelMouseCaptureAndPress(bool release_os_capture) noexcept {
     active_pointer_id_ = 0;
 

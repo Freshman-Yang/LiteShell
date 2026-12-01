@@ -1709,6 +1709,22 @@ void LauncherFlyoutWindow::ExecuteItem(const SearchItem& item) {
         }
     }
 
+    if ((item.type == AppItemType::Settings || item.type == AppItemType::Command) &&
+        item.action_path == L"internal://settings/devices") {
+        const HMONITOR mon =
+            (m_hwnd != nullptr) ? ::MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+        HideWindow(true);
+        if (ctx_.eventBus != nullptr) {
+            events::RequestToggleFlyoutEvent ev{};
+            ev.target = events::FlyoutKind::SettingsDialog;
+            ev.mode = events::FlyoutToggleMode::OpenOnly;
+            ev.anchorMonitor = mon;
+            ev.settingsTab = events::SettingsTargetTab::Display;
+            ctx_.eventBus->Publish(ev);
+        }
+        return;
+    }
+
     auto OpenInLiteShellFileManager = [this](const std::wstring& path) {
         HideWindow(true);
         if (ctx_.eventBus != nullptr) {

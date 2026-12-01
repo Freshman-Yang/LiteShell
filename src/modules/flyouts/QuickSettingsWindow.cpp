@@ -2000,6 +2000,19 @@ private:
         if (owner_ == nullptr) {
             return;
         }
+        auto openDevicesSettings = [owner = owner_]() {
+            const HMONITOR mon = owner->GetActiveMonitor();
+            EventBus* bus = owner->ctx_.eventBus;
+            owner->HideFlyout(true);
+            if (bus != nullptr) {
+                events::RequestToggleFlyoutEvent ev{};
+                ev.target = events::FlyoutKind::SettingsDialog;
+                ev.mode = events::FlyoutToggleMode::OpenOnly;
+                ev.anchorMonitor = mon;
+                ev.settingsTab = events::SettingsTargetTab::Display;
+                bus->Publish(ev);
+            }
+        };
         switch (ht.kind) {
             case HitKind::WlanCircle:
             case HitKind::WlanRow:
@@ -2008,8 +2021,7 @@ private:
                 break;
             case HitKind::BtCircle:
             case HitKind::BtRow:
-                ProcessLauncher::OpenUriAsync(L"ms-settings:bluetooth");
-                owner_->HideFlyout(true);
+                openDevicesSettings();
                 break;
             case HitKind::TileIcon:
             case HitKind::TileLabel:
@@ -2019,8 +2031,7 @@ private:
                         owner_->HideFlyout(true);
                         break;
                     case SmallTileId::Bluetooth:
-                        ProcessLauncher::OpenUriAsync(L"ms-settings:bluetooth");
-                        owner_->HideFlyout(true);
+                        openDevicesSettings();
                         break;
                     case SmallTileId::Hotspot:
                         owner_->SwitchToSubView(QuickSettingsSubView::Hotspot, true);
@@ -2296,6 +2307,12 @@ public:
         }
         if (owner_->active_subview_ == QuickSettingsSubView::Wifi && owner_->wifi_subview_) {
             owner_->wifi_subview_->OnKeyDown(event);
+            if (event.handled) {
+                return;
+            }
+        }
+        if (owner_->active_subview_ == QuickSettingsSubView::Bluetooth && owner_->bluetooth_subview_) {
+            owner_->bluetooth_subview_->OnKeyDown(event);
             if (event.handled) {
                 return;
             }
@@ -3128,6 +3145,7 @@ void QuickSettingsWindow::HideFlyout(bool notify_bus) {
         }
     }
     if (!is_flyout_visible_) {
+        widget_host_.ResetPointerState(true);
         return;
     }
 
@@ -3138,6 +3156,7 @@ void QuickSettingsWindow::HideFlyout(bool notify_bus) {
         root_widget_->SetOpacity(1.0f);
     }
     Show(SW_HIDE);
+    widget_host_.ResetPointerState(true);
     if (owned_foreground &&
         previous_foreground_hwnd_ != nullptr &&
         previous_foreground_hwnd_ != GetHwnd() &&
@@ -3755,6 +3774,7 @@ void QuickSettingsWindow::SwitchToSubView(QuickSettingsSubView target_view, bool
     }
     ui::PopupMenuWindow::Shared().DismissIfOwnedBy(GetHwnd());
     widget_host_.DismissTooltipWithInvalidate();
+    widget_host_.ResetPointerState(true);
 
     const QuickSettingsSubView prev_view = active_subview_;
     NotifySubViewHidden(prev_view);

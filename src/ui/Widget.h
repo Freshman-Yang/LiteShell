@@ -533,6 +533,7 @@ public:
 
     void SetCapturedWidget(Widget* widget);
     void ReleaseCapturedWidget(Widget* widget = nullptr);
+    void ResetPointerState(bool release_os_capture = true) noexcept;
     [[nodiscard]] Widget* GetCapturedWidget() const noexcept { return captured_widget_; }
     [[nodiscard]] Widget* GetHoveredWidget() const noexcept { return hovered_widget_; }
 

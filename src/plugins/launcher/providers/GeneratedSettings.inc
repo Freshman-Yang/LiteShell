@@ -32,7 +32,9 @@ static const struct {
     // =========================================================================
     // 3. 设备、蓝牙、打印机、鼠标键盘与输入外设 (Devices & Peripherals)
     // =========================================================================
-    { L"设备和打印机", L"Devices and Printers", L"SheBeiHeDaYinJi", L"printers 打印机和扫描仪 DaYinJiHeSaoMiaoYi 外设管理", L"explorer.exe", L"shell:::{A8A91A66-3A7D-4424-8D24-04E180695C7A}", L"DeviceCenter.dll", -1 },
+    { L"硬件与设备", L"Hardware and Devices", L"YingJianYuSheBei", L"设备和打印机 SheBeiHeDaYinJi printers 打印机和扫描仪 DaYinJiHeSaoMiaoYi 触控板 ChuKongBan Touchpad 显示器 XianShiQi 外设管理 Devices", L"internal://settings/devices", L"", L"DeviceCenter.dll", -1 },
+    { L"触控板", L"Touchpad", L"ChuKongBan", L"精确式触控板 Precision Touchpad 手势 滚动方向 轻击 灵敏度", L"internal://settings/devices", L"", L"main.cpl", 0 },
+    { L"打印机和扫描仪", L"Printers and Scanners", L"DaYinJiHeSaoMiaoYi", L"printers 设备和打印机 SheBeiHeDaYinJi 打印队列 默认打印机 扫描仪 scanner", L"internal://settings/devices", L"", L"imageres.dll", -51 },
     { L"添加打印机", L"Add a printer", L"TianJiaDaYinJi", L"printui 添加打印机向导", L"rundll32.exe", L"printui.dll,PrintUIEntryDPIAware /il", L"imageres.dll", -51 },
     { L"添加设备", L"Add a device", L"TianJiaSheBei", L"DevicePairingWizard 配对设备 外设连接", L"DevicePairingWizard.exe", L"", L"DeviceCenter.dll", -1 },
     { L"添加硬件", L"Add Hardware", L"TianJiaYingJian", L"hdwwiz.cpl hdwwiz.exe", L"hdwwiz.exe", L"", L"hdwwiz.cpl", 0 },

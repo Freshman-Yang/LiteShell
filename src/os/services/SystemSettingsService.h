@@ -8,6 +8,8 @@ namespace liteshell::os {
 // System Settings Service (L1 LiteShell.OS)
 // - Display CCD/GDI Advanced Controls (DPI Scale, HDR, DRR, Orientation, Primary)
 // - Power Performance Overlay Modes & Screen/Sleep Timeouts
+// - Precision Touchpad Parameters (SPI / RawInput + Registry Fallback)
+// - Printers & Scanners (Safe Read-Only Spooler SCM Check + Lazy winspool.drv)
 // ============================================================================
 
 struct DisplayAdvancedInfo {
@@ -61,14 +63,84 @@ struct PowerSettingsSnapshot {
 [[nodiscard]] bool SetScreenTimeoutSeconds(bool on_battery, uint32_t seconds);
 [[nodiscard]] bool SetSleepTimeoutSeconds(bool on_battery, uint32_t seconds);
 
+// ============================================================================
+// Precision Touchpad Settings
+// ============================================================================
+
+struct TouchpadSettingsSnapshot {
+    bool present{false};
+    bool spi_supported{false};
+    bool enabled{true};
+    bool allow_active_when_mouse_present{true};
+    bool tap_enabled{true};
+    bool tap_and_drag_enabled{true};
+    bool two_finger_tap_enabled{true};
+    bool pan_enabled{true};
+    bool zoom_enabled{true};
+    bool scroll_direction_reversed{false}; // false = down motion scrolls up (Win default), true = down motion scrolls down (traditional)
+    uint32_t sensitivity_level{2};         // 0=MostSensitive, 1=High, 2=Medium, 3=Low, 4=LeastSensitive
+    uint32_t cursor_speed{10};             // 1..20
+    bool feedback_supported{false};
+    bool feedback_enabled{false};
+};
+
+[[nodiscard]] TouchpadSettingsSnapshot QueryTouchpadSettings();
+[[nodiscard]] bool ApplyTouchpadSettings(const TouchpadSettingsSnapshot& next);
+
+// ============================================================================
+// Printers & Scanners
+// ============================================================================
+
+enum class SpoolerServiceState : uint8_t {
+    Unknown = 0,
+    Running = 1,
+    Stopped = 2,
+    Disabled = 3,
+};
+
+struct PrinterEntry {
+    std::wstring name;
+    std::wstring driver_name;
+    std::wstring port_name;
+    uint32_t status{0};
+    uint32_t jobs_count{0};
+    bool is_default{false};
+    bool is_network{false};
+    bool is_offline{false};
+};
+
+struct PrintersSnapshot {
+    SpoolerServiceState spooler_state{SpoolerServiceState::Unknown};
+    std::vector<PrinterEntry> printers;
+};
+
+[[nodiscard]] PrintersSnapshot QueryPrintersSnapshot();
+[[nodiscard]] bool SetDefaultPrinterByName(std::wstring_view printer_name);
+void LaunchPrinterAddWizard();
+void LaunchPrinterQueue(std::wstring_view printer_name);
+void LaunchPrinterPreferences(std::wstring_view printer_name);
+void LaunchPrinterProperties(std::wstring_view printer_name);
+void LaunchScannerWizard();
+
 } // namespace liteshell::os
 
 namespace liteshell {
+using os::ApplyTouchpadSettings;
 using os::DisplayAdvancedInfo;
+using os::LaunchPrinterAddWizard;
+using os::LaunchPrinterPreferences;
+using os::LaunchPrinterProperties;
+using os::LaunchPrinterQueue;
+using os::LaunchScannerWizard;
 using os::PowerPerformanceMode;
 using os::PowerSettingsSnapshot;
+using os::PrinterEntry;
+using os::PrintersSnapshot;
 using os::QueryDisplayAdvancedInfo;
 using os::QueryPowerSettings;
+using os::QueryPrintersSnapshot;
+using os::QueryTouchpadSettings;
+using os::SetDefaultPrinterByName;
 using os::SetDisplayDpiScale;
 using os::SetDisplayDrrEnabled;
 using os::SetDisplayHdrEnabled;
@@ -78,4 +150,6 @@ using os::SetPowerPerformanceModeForSource;
 using os::SetPrimaryDisplay;
 using os::SetScreenTimeoutSeconds;
 using os::SetSleepTimeoutSeconds;
+using os::SpoolerServiceState;
+using os::TouchpadSettingsSnapshot;
 } // namespace liteshell

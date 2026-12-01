@@ -51,9 +51,12 @@ struct BluetoothDeviceEntry {
     bool can_pair = false;
     bool is_connected = false;
     bool is_ble_only = false;
+    bool has_classic = false;
+    bool has_ble = false;
     BluetoothDeviceCategory category = BluetoothDeviceCategory::Other;
     std::optional<uint8_t> battery_percent; // 0..100 when reported; nullopt otherwise
     int16_t rssi = -127;
+    std::vector<std::wstring> com_ports;    // Virtual Bluetooth COM ports (e.g. "COM4", "COM5")
 
     [[nodiscard]] constexpr bool IsHostPeer() const noexcept {
         return category == BluetoothDeviceCategory::Phone ||
@@ -70,9 +73,11 @@ struct BluetoothSnapshot {
     bool enabled = false;
     bool radio_busy = false;
     bool scanning = false;
+    bool discoverable = false;
     bool pairing_in_progress = false;
     bool connected = false;
     uint32_t connected_count = 0;
+    std::wstring local_adapter_name;
     std::wstring primary_connected_name;
 
     std::wstring busy_device_id;
