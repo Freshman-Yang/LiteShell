@@ -396,6 +396,18 @@ constexpr size_t kColorPickerPresetCount = 8;
     }
 }
 
+[[nodiscard]] std::wstring FormatPowerPerformanceModeLabel(os::PowerPerformanceMode mode) {
+    switch (mode) {
+        case os::PowerPerformanceMode::BestPowerEfficiency:
+            return std::wstring(TrZhEn(L"最佳能效", L"Best efficiency"));
+        case os::PowerPerformanceMode::BestPerformance:
+            return std::wstring(TrZhEn(L"最佳性能", L"Best performance"));
+        case os::PowerPerformanceMode::Balanced:
+        default:
+            return std::wstring(TrZhEn(L"平衡", L"Balanced"));
+    }
+}
+
 [[nodiscard]] std::wstring FormatTimeoutSecondsLabel(uint32_t seconds) {
     if (seconds == 0u) {
         return std::wstring(TrZhEn(L"从不", L"Never"));
@@ -482,6 +494,7 @@ public:
         bool enabled = true;
         bool danger = false;
         bool accent = false;
+        bool dropdown_chevron = false;
         bool has_color_preview = false;
         ColorRgba preview_color{};
         float min_width_dip = 0.0f;
@@ -1369,7 +1382,7 @@ private:
         hdr.kind = RowKind::SectionHeader;
         hdr.title = std::move(title);
         hdr.subtitle = std::move(subtitle);
-        hdr.height_dip = hdr.subtitle.empty() ? kSectionHeaderHeightDip : 46.0f;
+        hdr.height_dip = hdr.subtitle.empty() ? kSectionHeaderHeightDip : 54.0f;
         hdr.buttons = std::move(header_actions);
         rows_.push_back(std::move(hdr));
     }
@@ -2299,44 +2312,34 @@ private:
         }
         AddSectionHeader(std::wstring(TrZhEn(L"电源与睡眠", L"Power & sleep")), std::move(hdr_btns));
 
-        if (pwr.overlay_supported) {
-            SettingRow r{};
-            r.kind = RowKind::Segmented;
-            r.title = std::wstring(TrZhEn(L"电源模式", L"Power mode"));
-            r.height_dip = kCardRowCompactHeightDip;
-            r.segments = {
-                std::wstring(TrZhEn(L"最佳能效", L"Best efficiency")),
-                std::wstring(TrZhEn(L"平衡", L"Balanced")),
-                std::wstring(TrZhEn(L"最佳性能", L"Best performance")),
-            };
-            const size_t mode_idx = static_cast<size_t>(pwr.mode);
-            r.active_segment = (mode_idx <= 2u) ? mode_idx : 1u;
-            r.on_segment_selected = [this](size_t idx) {
-                if (!owner_) return;
-                const os::PowerPerformanceMode target_mode = (idx == 0)
-                    ? os::PowerPerformanceMode::BestPowerEfficiency
-                    : ((idx == 2)
-                           ? os::PowerPerformanceMode::BestPerformance
-                           : os::PowerPerformanceMode::Balanced);
-                if (!os::SetPowerPerformanceMode(target_mode)) {
-                    owner_->ShowToastWarning(std::wstring(TrZhEn(
-                        L"电源模式切换失败",
-                        L"Failed to change power mode")));
-                }
-                owner_->RefreshSystemAndPowerSnapshots();
-                RebuildRows();
-            };
-            rows_.push_back(std::move(r));
-        }
-
-        // Power Timeouts:
-        // With battery: 2x2 matrix ("在以下时间后关闭屏幕"/"在以下时间后进入睡眠") x ("使用电池"/"接通电源")
-        // Without battery: two standard Dropdown rows matching other settings cards
+        // Power Mode & Timeouts:
+        // With battery: unified 2-column matrix ("使用电池"/"接通电源") for Power Mode (when AC/DC split supported),
+        // Screen Off, and Sleep so all dropdown buttons share identical widths and alignment.
+        // Without battery: aligned standard Dropdown rows matching other settings cards.
         {
             const std::wstring battery_lbl(TrZhEn(L"使用电池", L"On battery"));
             const std::wstring plugged_lbl(TrZhEn(L"接通电源", L"Plugged in"));
+            const std::wstring power_mode_lbl(TrZhEn(L"电源模式", L"Power mode"));
             const std::wstring screen_lbl(TrZhEn(L"在以下时间后关闭屏幕", L"Turn off screen after"));
             const std::wstring sleep_lbl(TrZhEn(L"在以下时间后进入睡眠", L"Put device to sleep after"));
+
+            auto make_mode_click = [this](os::PowerPerformanceMode current_mode, bool on_battery) {
+                return [this, current_mode, on_battery](const RectI& anchor_px) {
+                    ShowPowerModeDropdownMenu(
+                        current_mode,
+                        anchor_px,
+                        [this, on_battery](os::PowerPerformanceMode target_mode) {
+                            if (!owner_) return;
+                            if (!os::SetPowerPerformanceModeForSource(on_battery, target_mode)) {
+                                owner_->ShowToastWarning(std::wstring(TrZhEn(
+                                    L"电源模式切换失败",
+                                    L"Failed to change power mode")));
+                            }
+                            owner_->RefreshSystemAndPowerSnapshots();
+                            RebuildRows();
+                        });
+                };
+            };
 
             auto make_timeout_click = [this](uint32_t current_sec, bool is_sleep, bool on_battery) {
                 return [this, current_sec, is_sleep, on_battery](const RectI& anchor_px) {
@@ -2360,8 +2363,37 @@ private:
             };
 
             if (pwr.has_battery) {
+                if (pwr.overlay_supported && !pwr.split_mode_supported) {
+                    SettingRow r{};
+                    r.kind = RowKind::Dropdown;
+                    r.title = power_mode_lbl;
+                    r.height_dip = kCardRowCompactHeightDip;
+
+                    InlineActionBtn combo{};
+                    combo.label = FormatPowerPerformanceModeLabel(pwr.mode);
+                    combo.dropdown_chevron = true;
+                    combo.min_width_dip = 128.0f;
+                    combo.on_click = make_mode_click(pwr.mode, false);
+                    r.buttons.push_back(std::move(combo));
+                    rows_.push_back(std::move(r));
+                }
+
                 SettingRow grid_row{};
                 grid_row.kind = RowKind::PowerTimeoutGrid;
+
+                auto make_mode_cell = [&](std::wstring group_label,
+                                          std::wstring label,
+                                          core::FluentIconGlyph icon,
+                                          os::PowerPerformanceMode current_mode,
+                                          bool on_battery) -> TimeoutGridCell {
+                    TimeoutGridCell cell{};
+                    cell.group_label = std::move(group_label);
+                    cell.label = std::move(label);
+                    cell.value_label = FormatPowerPerformanceModeLabel(current_mode);
+                    cell.group_icon = icon;
+                    cell.on_click = make_mode_click(current_mode, on_battery);
+                    return cell;
+                };
 
                 auto make_timeout_cell = [&](std::wstring group_label,
                                              std::wstring label,
@@ -2372,12 +2404,20 @@ private:
                     TimeoutGridCell cell{};
                     cell.group_label = std::move(group_label);
                     cell.label = std::move(label);
-                    cell.value_label = FormatTimeoutSecondsLabel(current_sec) + L"  \u25BE";
+                    cell.value_label = FormatTimeoutSecondsLabel(current_sec);
                     cell.group_icon = icon;
                     cell.on_click = make_timeout_click(current_sec, is_sleep, on_battery);
                     return cell;
                 };
 
+                if (pwr.overlay_supported && pwr.split_mode_supported) {
+                    grid_row.grid_cells.push_back(make_mode_cell(
+                        battery_lbl, power_mode_lbl, core::FluentIconGlyph::MobBattery10,
+                        pwr.dc_mode, true));
+                    grid_row.grid_cells.push_back(make_mode_cell(
+                        plugged_lbl, power_mode_lbl, core::FluentIconGlyph::LightningBolt,
+                        pwr.ac_mode, false));
+                }
                 grid_row.grid_cells.push_back(make_timeout_cell(
                     battery_lbl, screen_lbl, core::FluentIconGlyph::MobBattery10,
                     pwr.dc_screen_timeout_sec, false, true));
@@ -2393,6 +2433,21 @@ private:
 
                 rows_.push_back(std::move(grid_row));
             } else {
+                if (pwr.overlay_supported) {
+                    SettingRow r{};
+                    r.kind = RowKind::Dropdown;
+                    r.title = power_mode_lbl;
+                    r.height_dip = kCardRowCompactHeightDip;
+
+                    InlineActionBtn combo{};
+                    combo.label = FormatPowerPerformanceModeLabel(pwr.ac_mode);
+                    combo.dropdown_chevron = true;
+                    combo.min_width_dip = 140.0f;
+                    combo.on_click = make_mode_click(pwr.ac_mode, false);
+                    r.buttons.push_back(std::move(combo));
+                    rows_.push_back(std::move(r));
+                }
+
                 auto add_ac_timeout_row = [&](const std::wstring& title,
                                               uint32_t current_sec,
                                               bool is_sleep) {
@@ -2402,8 +2457,9 @@ private:
                     r.height_dip = kCardRowCompactHeightDip;
 
                     InlineActionBtn combo{};
-                    combo.label = FormatTimeoutSecondsLabel(current_sec) + L"  \u25BE";
-                    combo.min_width_dip = 116.0f;
+                    combo.label = FormatTimeoutSecondsLabel(current_sec);
+                    combo.dropdown_chevron = true;
+                    combo.min_width_dip = 140.0f;
                     combo.on_click = make_timeout_click(current_sec, is_sleep, false);
                     r.buttons.push_back(std::move(combo));
                     rows_.push_back(std::move(r));
@@ -2775,6 +2831,47 @@ private:
             owner_->GetHwnd(), placement, std::move(items));
     }
 
+    void ShowPowerModeDropdownMenu(
+        os::PowerPerformanceMode current_mode,
+        const RectI& anchor_px,
+        std::function<void(os::PowerPerformanceMode)> on_pick) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        static constexpr std::array<os::PowerPerformanceMode, 3> kModes = {
+            os::PowerPerformanceMode::BestPowerEfficiency,
+            os::PowerPerformanceMode::Balanced,
+            os::PowerPerformanceMode::BestPerformance,
+        };
+
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(kModes.size());
+        auto alive = owner_->alive_token_;
+        for (os::PowerPerformanceMode mode : kModes) {
+            ui::PopupMenuItem item{};
+            item.label = FormatPowerPerformanceModeLabel(mode);
+            item.is_checked = (mode == current_mode);
+            item.is_radio_check = true;
+            item.on_invoke = [alive, on_pick, mode]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire)) return;
+                if (on_pick) {
+                    on_pick(mode);
+                }
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = 148.0f;
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
     void ShowPowerTimeoutDropdownMenu(
         uint32_t current_sec,
         const RectI& anchor_px,
@@ -2892,7 +2989,8 @@ private:
             w = 32.0f;
         } else {
             const float icon_extra = (btn.icon != core::FluentIconGlyph::None) ? 20.0f : 0.0f;
-            w = (std::max)(66.0f, EstimateTextWidthDip(btn.label) + 26.0f + icon_extra);
+            const float chevron_extra = btn.dropdown_chevron ? 18.0f : 0.0f;
+            w = (std::max)(66.0f, EstimateTextWidthDip(btn.label) + 26.0f + icon_extra + chevron_extra);
         }
         return (std::max)(w, btn.min_width_dip);
     }
@@ -2990,12 +3088,13 @@ private:
                 const float inner_w = (std::max)(180.0f, inner_right - inner_left);
                 constexpr float kBtnH = 30.0f;
 
-                if (row.grid_cells.size() >= 4u) {
+                if (row.grid_cells.size() >= 2u && (row.grid_cells.size() % 2u) == 0u) {
+                    const size_t grid_rows = row.grid_cells.size() / 2u;
                     constexpr float kHeaderH = 30.0f;
                     constexpr float kDataRowH = 44.0f;
                     const PowerGridMetrics gm = ComputePowerGridMetrics(inner_w);
 
-                    for (size_t c = 0; c < 4u; ++c) {
+                    for (size_t c = 0; c < row.grid_cells.size(); ++c) {
                         const size_t r_idx = c / 2u;
                         const size_t col_idx = c % 2u;
                         const float col_left =
@@ -3007,14 +3106,14 @@ private:
                         cell.btn_rect_dip = RectF::FromXYWH(btn_x, btn_y, gm.btn_w, kBtnH);
                         cell.card_rect_dip = cell.btn_rect_dip;
                     }
-                    row.height_dip = pad_y * 2.0f + kHeaderH + kDataRowH * 2.0f;
+                    row.height_dip = pad_y * 2.0f + kHeaderH + kDataRowH * static_cast<float>(grid_rows);
                 } else {
                     row.height_dip = kCardRowHeightDip;
                 }
             } else if (!row.buttons.empty()) {
                 const float btn_h = (row.kind == RowKind::SectionHeader) ? 26.0f : 30.0f;
                 const float btn_y = (row.kind == RowKind::SectionHeader && !row.subtitle.empty())
-                    ? (row.top_dip + 2.0f)
+                    ? (row.top_dip + 1.0f)
                     : (row.top_dip + (row.height_dip - btn_h) * 0.5f);
                 float right_cursor = (row.kind == RowKind::SectionHeader) ? card_right : (card_right - 12.0f);
 
@@ -3600,6 +3699,43 @@ private:
         }
 
         if (btn.icon == core::FluentIconGlyph::None) {
+            if (btn.dropdown_chevron) {
+                constexpr float kChevronRightPad = 6.0f;
+                constexpr float kChevronBoxW = 14.0f;
+                constexpr float kChevronReserve = 22.0f;
+                const RectF chev_rc{
+                    rc.right - kChevronRightPad - kChevronBoxW,
+                    rc.top,
+                    rc.right - kChevronRightPad,
+                    rc.bottom};
+                auto* chev_br = btn.enabled
+                    ? ctx.brushes->GetBrush(core::ThemeBrushRole::TextSecondary)
+                    : fg_br;
+                if (chev_br) {
+                    ctx.brushes->DrawIconGlyph(
+                        ctx.dc, core::FluentIconGlyph::ChevronDown, chev_rc, chev_br, 9.5f);
+                }
+
+                const float avail_w = (std::max)(8.0f, rc.Width() - 8.0f - kChevronReserve);
+                const float sym_w = rc.Width() - kChevronReserve * 2.0f;
+                float draw_left = rc.left + 8.0f;
+                float draw_w = avail_w;
+
+                if (auto measure = ctx.brushes->CreateTextLayout(
+                        btn.label, core::TextFormatRole::Caption, avail_w, rc.Height(), true)) {
+                    DWRITE_TEXT_METRICS tm{};
+                    if (sym_w >= 8.0f && SUCCEEDED(measure->GetMetrics(&tm)) && (tm.width + 1.0f) <= sym_w) {
+                        draw_left = rc.left + kChevronReserve;
+                        draw_w = sym_w;
+                        measure->SetMaxWidth(draw_w);
+                    }
+                    measure->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    measure->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    ctx.dc->DrawTextLayout(D2D1::Point2F(draw_left, rc.top), measure.Get(), fg_br);
+                }
+                return;
+            }
+
             const float text_w = (std::max)(8.0f, rc.Width() - 8.0f);
             if (auto layout = ctx.brushes->CreateTextLayout(
                     btn.label, core::TextFormatRole::Caption, text_w, rc.Height(), true)) {
@@ -3758,7 +3894,7 @@ private:
                                 18.0f,
                                 true)) {
                             slayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                            ctx.dc->DrawTextLayout(D2D1::Point2F(card_left + 2.0f, row_top + 24.0f), slayout.Get(), text_sec);
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(card_left + 2.0f, row_top + 33.0f), slayout.Get(), text_sec);
                         }
                     }
                 }
@@ -3904,7 +4040,8 @@ private:
                 const float inner_right = card_right - pad_x;
                 const float inner_w = (std::max)(180.0f, inner_right - inner_left);
 
-                if (row.grid_cells.size() >= 4u) {
+                if (row.grid_cells.size() >= 2u && (row.grid_cells.size() % 2u) == 0u) {
+                    const size_t grid_rows = row.grid_cells.size() / 2u;
                     constexpr float kHeaderH = 30.0f;
                     constexpr float kDataRowH = 44.0f;
                     const PowerGridMetrics gm = ComputePowerGridMetrics(inner_w);
@@ -3941,16 +4078,16 @@ private:
                         }
                     }
 
-                    // Hairline dividers between header / row 0 / row 1 (FillRectangle: zero stroke tessellation)
+                    // Hairline dividers between header and each data row (FillRectangle: zero stroke tessellation)
                     if (row_sep_br) {
-                        const float div0_y = header_y + kHeaderH;
-                        ctx.dc->FillRectangle(D2D1::RectF(inner_left, div0_y, inner_right, div0_y + 1.0f), row_sep_br);
-                        const float div1_y = div0_y + kDataRowH;
-                        ctx.dc->FillRectangle(D2D1::RectF(inner_left, div1_y, inner_right, div1_y + 1.0f), row_sep_br);
+                        for (size_t r_idx = 0; r_idx < grid_rows; ++r_idx) {
+                            const float div_y = header_y + kHeaderH + static_cast<float>(r_idx) * kDataRowH;
+                            ctx.dc->FillRectangle(D2D1::RectF(inner_left, div_y, inner_right, div_y + 1.0f), row_sep_br);
+                        }
                     }
 
-                    // Left row headers ("在以下时间后关闭屏幕" / "在以下时间后进入睡眠") + 4 aligned dropdown buttons
-                    for (size_t r_idx = 0; r_idx < 2u; ++r_idx) {
+                    // Left row headers ("电源模式" / "在以下时间后关闭屏幕" / "在以下时间后进入睡眠") + aligned dropdown buttons
+                    for (size_t r_idx = 0; r_idx < grid_rows; ++r_idx) {
                         const float r_y = header_y + kHeaderH + static_cast<float>(r_idx) * kDataRowH;
                         const auto& row_hdr_cell = row.grid_cells[r_idx * 2u];
                         if (text_pri) {
@@ -3974,6 +4111,7 @@ private:
                                               pressed_.primary_index == i && pressed_.secondary_index == c);
                             InlineActionBtn combo_visual{};
                             combo_visual.label = cell.value_label;
+                            combo_visual.dropdown_chevron = true;
                             PaintInlineButton(ctx, combo_visual, brc, hov, prs, is_dark, under_modal);
                         }
                     }

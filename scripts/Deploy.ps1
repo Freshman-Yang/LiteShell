@@ -325,6 +325,7 @@ public static class LiteShellDeployWin32 {
                                     out hPrimary)) {
                                 STARTUPINFOW si = new STARTUPINFOW();
                                 si.cb = Marshal.SizeOf(typeof(STARTUPINFOW));
+                                si.lpDesktop = "winsta0\\default";
                                 PROCESS_INFORMATION pi;
                                 string cmdLine = string.IsNullOrWhiteSpace(arguments)
                                     ? ("\"" + exePath + "\"")
@@ -1344,7 +1345,7 @@ function Start-LiteShellInInteractiveSession {
         $scheduledTaskRegistered = $true
         Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
 
-        $spawnDeadline = (Get-Date).AddMilliseconds(3000)
+        $spawnDeadline = (Get-Date).AddMilliseconds(6000)
         while ((Get-Date) -lt $spawnDeadline) {
             $found = @(Get-Process -Name $procBaseName -ErrorAction SilentlyContinue |
                 Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })

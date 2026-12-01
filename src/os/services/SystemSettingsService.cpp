@@ -101,11 +101,17 @@ constexpr GUID kGuidStandbyTimeout = {
 using PfnPowerGetEffectiveOverlayScheme = DWORD(WINAPI*)(GUID* EffectiveOverlayGuid);
 using PfnPowerGetActualOverlayScheme = DWORD(WINAPI*)(GUID* ActualOverlayGuid);
 using PfnPowerSetActiveOverlayScheme = DWORD(WINAPI*)(const GUID* OverlaySchemeGuid);
+using PfnPowerGetUserConfiguredPowerMode = DWORD(WINAPI*)(GUID* PowerModeGuid);
+using PfnPowerSetUserConfiguredPowerMode = DWORD(WINAPI*)(const GUID* PowerModeGuid);
 
 struct PowerOverlayApi {
     PfnPowerGetEffectiveOverlayScheme get_effective = nullptr;
     PfnPowerGetActualOverlayScheme get_actual = nullptr;
     PfnPowerSetActiveOverlayScheme set_active = nullptr;
+    PfnPowerGetUserConfiguredPowerMode get_user_ac = nullptr;
+    PfnPowerGetUserConfiguredPowerMode get_user_dc = nullptr;
+    PfnPowerSetUserConfiguredPowerMode set_user_ac = nullptr;
+    PfnPowerSetUserConfiguredPowerMode set_user_dc = nullptr;
 };
 
 [[nodiscard]] const PowerOverlayApi& GetPowerOverlayApi() noexcept {
@@ -122,6 +128,14 @@ struct PowerOverlayApi {
                 ::GetProcAddress(powrprof, "PowerGetActualOverlayScheme"));
             api.set_active = reinterpret_cast<PfnPowerSetActiveOverlayScheme>(
                 ::GetProcAddress(powrprof, "PowerSetActiveOverlayScheme"));
+            api.get_user_ac = reinterpret_cast<PfnPowerGetUserConfiguredPowerMode>(
+                ::GetProcAddress(powrprof, "PowerGetUserConfiguredACPowerMode"));
+            api.get_user_dc = reinterpret_cast<PfnPowerGetUserConfiguredPowerMode>(
+                ::GetProcAddress(powrprof, "PowerGetUserConfiguredDCPowerMode"));
+            api.set_user_ac = reinterpret_cast<PfnPowerSetUserConfiguredPowerMode>(
+                ::GetProcAddress(powrprof, "PowerSetUserConfiguredACPowerMode"));
+            api.set_user_dc = reinterpret_cast<PfnPowerSetUserConfiguredPowerMode>(
+                ::GetProcAddress(powrprof, "PowerSetUserConfiguredDCPowerMode"));
         }
         return api;
     }();
@@ -238,6 +252,32 @@ constexpr uint32_t kMinDrrVirtualHz = 59u;
 
 [[nodiscard]] bool GuidsEqual(const GUID& a, const GUID& b) noexcept {
     return std::memcmp(&a, &b, sizeof(GUID)) == 0;
+}
+
+[[nodiscard]] PowerPerformanceMode PowerModeFromOverlayGuid(const GUID& overlay_guid) noexcept {
+    if (GuidsEqual(overlay_guid, kGuidOverlayBestPowerEfficiency)) {
+        return PowerPerformanceMode::BestPowerEfficiency;
+    }
+    if (GuidsEqual(overlay_guid, kGuidOverlayBestPerformance)) {
+        return PowerPerformanceMode::BestPerformance;
+    }
+    if (GuidsEqual(overlay_guid, kGuidOverlayBalanced) ||
+        GuidsEqual(overlay_guid, kGuidSchemeBalanced)) {
+        return PowerPerformanceMode::Balanced;
+    }
+    return PowerPerformanceMode::Balanced;
+}
+
+[[nodiscard]] const GUID* OverlayGuidFromPowerMode(PowerPerformanceMode mode) noexcept {
+    switch (mode) {
+        case PowerPerformanceMode::BestPowerEfficiency:
+            return &kGuidOverlayBestPowerEfficiency;
+        case PowerPerformanceMode::BestPerformance:
+            return &kGuidOverlayBestPerformance;
+        case PowerPerformanceMode::Balanced:
+        default:
+            return &kGuidOverlayBalanced;
+    }
 }
 
 [[nodiscard]] DISPLAYCONFIG_RATIONAL GetTargetPhysicalRational(
@@ -831,8 +871,41 @@ bool SetPrimaryDisplay(std::wstring_view gdi_device_name) {
 PowerSettingsSnapshot QueryPowerSettings() {
     PowerSettingsSnapshot snap{};
 
+    bool currently_on_battery = false;
+    SYSTEM_POWER_STATUS sps{};
+    if (::GetSystemPowerStatus(&sps) != FALSE) {
+        snap.has_battery =
+            (sps.BatteryFlag != 128u && sps.BatteryFlag != 255u && (sps.BatteryFlag & 128u) == 0u);
+        currently_on_battery = snap.has_battery && (sps.ACLineStatus == 0u);
+    }
+
     const auto& api = GetPowerOverlayApi();
-    if (api.set_active != nullptr && (api.get_effective != nullptr || api.get_actual != nullptr)) {
+    if (snap.has_battery) {
+        if (api.get_user_ac != nullptr && api.get_user_dc != nullptr &&
+            api.set_user_ac != nullptr && api.set_user_dc != nullptr) {
+            GUID ac_guid{};
+            GUID dc_guid{};
+            if (api.get_user_ac(&ac_guid) == ERROR_SUCCESS &&
+                api.get_user_dc(&dc_guid) == ERROR_SUCCESS) {
+                snap.overlay_supported = true;
+                snap.split_mode_supported = true;
+                snap.ac_mode = PowerModeFromOverlayGuid(ac_guid);
+                snap.dc_mode = PowerModeFromOverlayGuid(dc_guid);
+                snap.mode = currently_on_battery ? snap.dc_mode : snap.ac_mode;
+            }
+        }
+    } else if (api.get_user_ac != nullptr && api.set_user_ac != nullptr) {
+        GUID ac_guid{};
+        if (api.get_user_ac(&ac_guid) == ERROR_SUCCESS) {
+            snap.overlay_supported = true;
+            snap.ac_mode = PowerModeFromOverlayGuid(ac_guid);
+            snap.dc_mode = snap.ac_mode;
+            snap.mode = snap.ac_mode;
+        }
+    }
+
+    if (!snap.overlay_supported && api.set_active != nullptr &&
+        (api.get_effective != nullptr || api.get_actual != nullptr)) {
         GUID overlay_guid{};
         DWORD rc = ERROR_CALL_NOT_IMPLEMENTED;
         if (api.get_effective != nullptr) {
@@ -843,23 +916,10 @@ PowerSettingsSnapshot QueryPowerSettings() {
         }
         if (rc == ERROR_SUCCESS) {
             snap.overlay_supported = true;
-            if (GuidsEqual(overlay_guid, kGuidOverlayBestPowerEfficiency)) {
-                snap.mode = PowerPerformanceMode::BestPowerEfficiency;
-            } else if (GuidsEqual(overlay_guid, kGuidOverlayBestPerformance)) {
-                snap.mode = PowerPerformanceMode::BestPerformance;
-            } else if (GuidsEqual(overlay_guid, kGuidOverlayBalanced) ||
-                       GuidsEqual(overlay_guid, kGuidSchemeBalanced)) {
-                snap.mode = PowerPerformanceMode::Balanced;
-            } else {
-                snap.mode = PowerPerformanceMode::Balanced;
-            }
+            snap.mode = PowerModeFromOverlayGuid(overlay_guid);
+            snap.ac_mode = snap.mode;
+            snap.dc_mode = snap.mode;
         }
-    }
-
-    SYSTEM_POWER_STATUS sps{};
-    if (::GetSystemPowerStatus(&sps) != FALSE) {
-        snap.has_battery =
-            (sps.BatteryFlag != 128u && sps.BatteryFlag != 255u && (sps.BatteryFlag & 128u) == 0u);
     }
 
     GUID* active_scheme = nullptr;
@@ -897,21 +957,30 @@ bool SetPowerPerformanceMode(PowerPerformanceMode mode) {
     if (api.set_active == nullptr) {
         return false;
     }
+    return api.set_active(OverlayGuidFromPowerMode(mode)) == ERROR_SUCCESS;
+}
 
-    const GUID* target_guid = &kGuidOverlayBalanced;
-    switch (mode) {
-        case PowerPerformanceMode::BestPowerEfficiency:
-            target_guid = &kGuidOverlayBestPowerEfficiency;
-            break;
-        case PowerPerformanceMode::BestPerformance:
-            target_guid = &kGuidOverlayBestPerformance;
-            break;
-        case PowerPerformanceMode::Balanced:
-        default:
-            target_guid = &kGuidOverlayBalanced;
-            break;
+bool SetPowerPerformanceModeForSource(bool on_battery, PowerPerformanceMode mode) {
+    const auto& api = GetPowerOverlayApi();
+    const GUID* target_guid = OverlayGuidFromPowerMode(mode);
+    if (on_battery) {
+        if (api.set_user_dc != nullptr) {
+            return api.set_user_dc(target_guid) == ERROR_SUCCESS;
+        }
+    } else {
+        if (api.set_user_ac != nullptr) {
+            if (api.set_user_ac(target_guid) == ERROR_SUCCESS) {
+                return true;
+            }
+            SYSTEM_POWER_STATUS sps{};
+            const bool has_battery = (::GetSystemPowerStatus(&sps) != FALSE) &&
+                (sps.BatteryFlag != 128u && sps.BatteryFlag != 255u && (sps.BatteryFlag & 128u) == 0u);
+            if (has_battery) {
+                return false;
+            }
+        }
     }
-    return api.set_active(target_guid) == ERROR_SUCCESS;
+    return SetPowerPerformanceMode(mode);
 }
 
 bool SetScreenTimeoutSeconds(bool on_battery, uint32_t seconds) {

@@ -44,7 +44,10 @@ enum class PowerPerformanceMode : uint8_t {
 
 struct PowerSettingsSnapshot {
     bool overlay_supported{false};
+    bool split_mode_supported{false};
     PowerPerformanceMode mode{PowerPerformanceMode::Balanced};
+    PowerPerformanceMode ac_mode{PowerPerformanceMode::Balanced};
+    PowerPerformanceMode dc_mode{PowerPerformanceMode::Balanced};
     bool has_battery{false};
     uint32_t ac_screen_timeout_sec{600};
     uint32_t dc_screen_timeout_sec{300};
@@ -54,6 +57,7 @@ struct PowerSettingsSnapshot {
 
 [[nodiscard]] PowerSettingsSnapshot QueryPowerSettings();
 [[nodiscard]] bool SetPowerPerformanceMode(PowerPerformanceMode mode);
+[[nodiscard]] bool SetPowerPerformanceModeForSource(bool on_battery, PowerPerformanceMode mode);
 [[nodiscard]] bool SetScreenTimeoutSeconds(bool on_battery, uint32_t seconds);
 [[nodiscard]] bool SetSleepTimeoutSeconds(bool on_battery, uint32_t seconds);
 
@@ -70,6 +74,7 @@ using os::SetDisplayDrrEnabled;
 using os::SetDisplayHdrEnabled;
 using os::SetDisplayOrientation;
 using os::SetPowerPerformanceMode;
+using os::SetPowerPerformanceModeForSource;
 using os::SetPrimaryDisplay;
 using os::SetScreenTimeoutSeconds;
 using os::SetSleepTimeoutSeconds;
