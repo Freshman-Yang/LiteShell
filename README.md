@@ -19,6 +19,14 @@
 
 </div>
 
+<p align="center">
+  <img src="resources/screenshots/start_menu.png" alt="LiteShell Start Menu and Taskbar" width="100%" />
+</p>
+
+<p align="center">
+  <img src="resources/screenshots/this_pc.png" alt="LiteShell File Manager (This PC), Quick Settings, and Half-Height Taskbar" width="100%" />
+</p>
+
 ## Shortcuts
 
 | Shortcut | Action |

@@ -19,6 +19,14 @@
 
 </div>
 
+<p align="center">
+  <img src="resources/screenshots/start_menu.png" alt="LiteShell 开始菜单与任务栏" width="100%" />
+</p>
+
+<p align="center">
+  <img src="resources/screenshots/this_pc.png" alt="LiteShell 文件管理器（此电脑）、快捷控制面板与半高任务栏" width="100%" />
+</p>
+
 ## 快捷键
 
 | 快捷键 | 功能 |
