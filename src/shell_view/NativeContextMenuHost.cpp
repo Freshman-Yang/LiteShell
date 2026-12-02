@@ -2318,7 +2318,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         };
         menu_items.push_back(std::move(copy_path_item));
 
-        // Mutation group: Create shortcut / Rename / Delete
+        // Mutation group: Create shortcut / Delete / Rename (Windows classic bottom anchor)
         const bool has_mutation = (file_op != nullptr) || static_cast<bool>(rename_cb);
         if (has_mutation) {
             append_separator_if_needed(menu_items);
@@ -2341,21 +2341,6 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             menu_items.push_back(std::move(sc_item));
         }
 
-        if (rename_cb) {
-            ui::PopupMenuItem ren_item{};
-            ren_item.label = is_en ? L"Rename" : ZhUiC(L"重命名");
-            ren_item.shortcut_hint = L"F2";
-            ren_item.icon = core::FluentIconGlyph::Rename;
-            ren_item.on_invoke = [rename_cb, before_mut_cb, path_copy = clean_path]() {
-                if (before_mut_cb) {
-                    const std::array<std::wstring, 1> single{path_copy};
-                    before_mut_cb(single);
-                }
-                rename_cb(path_copy);
-            };
-            menu_items.push_back(std::move(ren_item));
-        }
-
         if (file_op != nullptr) {
             ui::PopupMenuItem del_item{};
             del_item.label = is_en ? L"Delete" : ZhUiC(L"删除");
@@ -2371,6 +2356,21 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
                 file_op->DeleteItemsAsync(std::move(vec), perm, SanitizeOwnerHwnd(owner_hwnd));
             };
             menu_items.push_back(std::move(del_item));
+        }
+
+        if (rename_cb) {
+            ui::PopupMenuItem ren_item{};
+            ren_item.label = is_en ? L"Rename" : ZhUiC(L"重命名");
+            ren_item.shortcut_hint = L"F2";
+            ren_item.icon = core::FluentIconGlyph::Rename;
+            ren_item.on_invoke = [rename_cb, before_mut_cb, path_copy = clean_path]() {
+                if (before_mut_cb) {
+                    const std::array<std::wstring, 1> single{path_copy};
+                    before_mut_cb(single);
+                }
+                rename_cb(path_copy);
+            };
+            menu_items.push_back(std::move(ren_item));
         }
     };
 
@@ -2432,6 +2432,18 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             append_third_party_extensions(
                 menu_items, physical_paths, false, multi_all_dirs, multi_all_files);
 
+            // Send to group (middle low-frequency zone, keeps clipboard & delete anchored at bottom)
+            if (auto send_to = BuildSendToSubmenuItem(
+                    physical_paths,
+                    owner_hwnd,
+                    thread_pool,
+                    file_op,
+                    desktop_model,
+                    render_engine)) {
+                append_separator_if_needed(menu_items);
+                menu_items.push_back(std::move(*send_to));
+            }
+
             // Clipboard group: Cut / Copy / Copy as path
             append_separator_if_needed(menu_items);
             if (file_op != nullptr) {
@@ -2482,18 +2494,6 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
                     file_op->DeleteItemsAsync(std::move(phys), perm, SanitizeOwnerHwnd(owner_hwnd));
                 };
                 menu_items.push_back(std::move(del_m));
-            }
-
-            // Send to group
-            if (auto send_to = BuildSendToSubmenuItem(
-                    physical_paths,
-                    owner_hwnd,
-                    thread_pool,
-                    file_op,
-                    desktop_model,
-                    render_engine)) {
-                append_separator_if_needed(menu_items);
-                menu_items.push_back(std::move(*send_to));
             }
 
             append_properties_item(physical_paths);
@@ -3146,7 +3146,6 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         }
 
         append_third_party_extensions(menu_items, {clean_primary}, false, false, true);
-        append_physical_edit_items(clean_primary, false);
 
         // Organize & Send to group: Quick access -> Start -> Taskbar -> Send to
         {
@@ -3181,6 +3180,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             }
         }
 
+        append_physical_edit_items(clean_primary, false);
         append_properties_item({clean_primary});
 
         return menu_items;
@@ -3237,7 +3237,6 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         menu_items.push_back(std::move(term_dir));
 
         append_third_party_extensions(menu_items, {clean_primary}, false, true, false);
-        append_physical_edit_items(clean_primary, true);
 
         // Organize & Send to group: Quick access -> Start -> Send to
         {
@@ -3265,6 +3264,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             }
         }
 
+        append_physical_edit_items(clean_primary, true);
         append_properties_item({clean_primary});
 
         return menu_items;
@@ -3311,7 +3311,6 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         }
 
         append_third_party_extensions(menu_items, {clean_primary}, false, false, true);
-        append_physical_edit_items(clean_primary, true);
 
         // Organize & Send to group: Start -> Taskbar -> Send to
         {
@@ -3341,6 +3340,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             }
         }
 
+        append_physical_edit_items(clean_primary, true);
         append_properties_item({clean_primary});
 
         return menu_items;
@@ -3371,7 +3371,6 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
     menu_items.push_back(std::move(open_with));
 
     append_third_party_extensions(menu_items, {clean_primary}, false, false, true);
-    append_physical_edit_items(clean_primary, true);
 
     // Organize & Send to group: Start -> Send to
     {
@@ -3396,6 +3395,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         }
     }
 
+    append_physical_edit_items(clean_primary, true);
     append_properties_item({clean_primary});
 
     return menu_items;

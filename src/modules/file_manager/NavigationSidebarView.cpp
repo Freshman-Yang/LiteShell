@@ -2181,6 +2181,24 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
         items.push_back(std::move(open_win));
     }
 
+    if (entry.kind == SidebarItemKind::QuickAccessFolder ||
+        entry.kind == SidebarItemKind::TreeDirectory) {
+        const std::wstring term_dir =
+            (entry.kind == SidebarItemKind::QuickAccessFolder &&
+             entry.target_path == shell_view::kVirtualPathDesktop)
+                ? ((desktop_model != nullptr && !desktop_model->GetPersonalDesktopPath().empty())
+                       ? desktop_model->GetPersonalDesktopPath().wstring()
+                       : QueryKnownFolderSafe(FOLDERID_Desktop))
+                : entry.target_path;
+        ui::PopupMenuItem term_it{};
+        term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
+        term_it.icon = core::FluentIconGlyph::Terminal;
+        term_it.on_invoke = [term_dir]() {
+            shell_view::NativeContextMenuHost::LaunchTerminalInDirectory(term_dir);
+        };
+        items.push_back(std::move(term_it));
+    }
+
     items.push_back(ui::PopupMenuItem::Separator());
 
     auto make_rename_item = [weak_self, entry, is_en]() {
@@ -2252,16 +2270,6 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
 
         if (auto pin_start = make_pin_start_item(effective_folder, entry.display_name)) {
             items.push_back(std::move(*pin_start));
-        }
-
-        {
-            ui::PopupMenuItem term_it{};
-            term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
-            term_it.icon = core::FluentIconGlyph::Terminal;
-            term_it.on_invoke = [effective_folder]() {
-                shell_view::NativeContextMenuHost::LaunchTerminalInDirectory(effective_folder);
-            };
-            items.push_back(std::move(term_it));
         }
 
         if (auto send_to = shell_view::NativeContextMenuHost::BuildSendToSubmenuItem(
@@ -2571,16 +2579,6 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
             items.push_back(std::move(*pin_start));
         }
 
-        {
-            ui::PopupMenuItem term_it{};
-            term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
-            term_it.icon = core::FluentIconGlyph::Terminal;
-            term_it.on_invoke = [path = entry.target_path]() {
-                shell_view::NativeContextMenuHost::LaunchTerminalInDirectory(path);
-            };
-            items.push_back(std::move(term_it));
-        }
-
         items.push_back(make_new_folder_item(entry.target_path));
 
         if (auto send_to = shell_view::NativeContextMenuHost::BuildSendToSubmenuItem(
@@ -2624,6 +2622,9 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
             };
             items.push_back(std::move(copy_it));
         }
+
+        items.push_back(ui::PopupMenuItem::Separator());
+
         {
             ui::PopupMenuItem del_it{};
             del_it.label = is_en ? L"Delete" : ZhUiC(L"删除");
