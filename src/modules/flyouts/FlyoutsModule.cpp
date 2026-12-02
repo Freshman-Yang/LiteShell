@@ -97,7 +97,8 @@ public:
                         notification_center_window_->ShowDockedAbove(
                             calendar_window_->GetTargetBoundsPx(),
                             mon,
-                            calendar_window_->GetDpi());
+                            calendar_window_->GetDpi(),
+                            calendar_window_->GetHwnd());
                     }
                 } else {
                     if (notification_center_window_) {

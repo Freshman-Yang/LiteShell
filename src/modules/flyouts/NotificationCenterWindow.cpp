@@ -352,13 +352,15 @@ bool NotificationCenterWindow::EnsureWindowAndSurface() {
 void NotificationCenterWindow::ShowDockedAbove(
     const RectI& calendar_bounds_px,
     HMONITOR monitor,
-    uint32_t dpi) {
+    uint32_t dpi,
+    HWND anchor_calendar_hwnd) {
     if (!EnsureWindowAndSurface()) {
         return;
     }
 
     active_monitor_ = monitor;
     active_dpi_ = (dpi > 0) ? dpi : GetDpiForMonitorSafe(monitor);
+    anchor_calendar_hwnd_ = anchor_calendar_hwnd;
     anchor_calendar_bounds_px_ = calendar_bounds_px;
 
     scroll_offset_dip_ = 0.0f;
@@ -376,7 +378,7 @@ void NotificationCenterWindow::ShowDockedAbove(
     is_visible_ = true;
     RenderFrame();
     Show(SW_SHOWNOACTIVATE);
-    SetZOrder(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SyncDockedZOrder(/*include_show_flag=*/true);
 }
 
 void NotificationCenterWindow::RepositionAbove(
@@ -433,7 +435,10 @@ void NotificationCenterWindow::RefreshThemeAndMaterial() {
         const ResolvedTheme theme = ctx_.themeManager->GetResolvedTheme();
         corner_radius_dip_ = std::clamp(theme.corner_radius_dip, 0.0f, 24.0f);
         backdrop_active_ = ctx_.themeManager->ApplyWindowMaterial(
-            GetHwnd(), core::ShellSurfaceKind::Flyout, true);
+            GetHwnd(),
+            core::ShellSurfaceKind::Flyout,
+            /*apply_rounded_corners=*/true,
+            /*extend_glass_frame=*/false);
     }
     if (is_visible_ && surface_.IsValid()) {
         RenderFrame();
@@ -602,12 +607,28 @@ void NotificationCenterWindow::ApplyDockedGeometry() {
 
     SetBounds(bounds, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
     if (is_visible_) {
-        SetZOrder(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SyncDockedZOrder(/*include_show_flag=*/false);
     }
 
     if (surface_.IsValid() &&
         (surface_.GetSizePx() != bounds.Size() || surface_.GetDpi() != active_dpi_)) {
         surface_.Resize(bounds.Width(), bounds.Height(), active_dpi_);
+    }
+}
+
+void NotificationCenterWindow::SyncDockedZOrder(bool include_show_flag) noexcept {
+    if (!IsValid()) {
+        return;
+    }
+    const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                       (include_show_flag ? SWP_SHOWWINDOW : 0u);
+    if (anchor_calendar_hwnd_ != nullptr &&
+        anchor_calendar_hwnd_ != GetHwnd() &&
+        ::IsWindow(anchor_calendar_hwnd_) != FALSE &&
+        ::IsWindowVisible(anchor_calendar_hwnd_) != FALSE) {
+        SetZOrder(anchor_calendar_hwnd_, flags);
+    } else {
+        SetZOrder(HWND_TOPMOST, flags);
     }
 }
 

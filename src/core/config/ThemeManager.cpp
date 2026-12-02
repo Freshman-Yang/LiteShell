@@ -436,7 +436,8 @@ bool ThemeManager::HandleSystemBroadcastMessage(
 bool ThemeManager::ApplyWindowMaterial(
     HWND hwnd,
     ShellSurfaceKind surface_kind,
-    bool apply_rounded_corners) const noexcept {
+    bool apply_rounded_corners,
+    bool extend_glass_frame) const noexcept {
     if (hwnd == nullptr || !::IsWindow(hwnd)) {
         return false;
     }
@@ -475,7 +476,7 @@ bool ThemeManager::ApplyWindowMaterial(
         /*backdrop_succeeded=*/os_mode != os::WindowBackdropMode::Opaque,
         /*elevated_flyout=*/false);
 
-    return os::Win32Window::ApplyWindowBackdrop(hwnd, os_mode, surface_tint);
+    return os::Win32Window::ApplyWindowBackdrop(hwnd, os_mode, surface_tint, extend_glass_frame);
 }
 
 ColorRgba ThemeManager::ResolveWindowSurfaceTint(
@@ -509,43 +510,40 @@ ColorRgba ThemeManager::ResolveWindowSurfaceTint(
 
     if (theme.material_style == ShellMaterialStyle::Win11) {
         // Preset 2 ("win11"): uDWM's EnableAcrylicBlurBehind (4) already supplies Win11's ~80%
-        // Luminosity + Color-Bleed Acrylic base; D2D adds only a light 0.06..0.32 hierarchy veil.
+        // Luminosity + Color-Bleed Acrylic base; all transient shell surfaces (Taskbar, StartMenu,
+        // Tray, QuickSettings, Calendar, NotificationCenter, Run, Launcher, Clipboard) share one
+        // unified airy tint, while elevated menus/OSD/settings keep a denser hierarchy veil.
         if (theme.is_dark_mode) {
-            if (surface_kind == ShellSurfaceKind::Taskbar) {
-                return ColorRgba{0.110f, 0.114f, 0.133f, 0.12f}; // #1C1D22 Taskbar
-            }
             if (elevated_flyout) {
-                return ColorRgba{0.180f, 0.184f, 0.208f, 0.30f}; // #2E2F35 Menus / OSD / Launcher
+                return ColorRgba{0.180f, 0.184f, 0.208f, 0.30f}; // #2E2F35 Menus / OSD / Settings
             }
-            return ColorRgba{0.145f, 0.149f, 0.169f, 0.16f};     // #25262B Start / QuickSettings / Flyouts
+            return ColorRgba{0.110f, 0.114f, 0.133f, 0.12f};     // #1C1D22 Unified Shell Surfaces
         }
 
-        if (surface_kind == ShellSurfaceKind::Taskbar) {
-            return ColorRgba{0.945f, 0.945f, 0.957f, 0.06f};     // #F1F1F4 Taskbar
-        }
         if (elevated_flyout) {
-            return ColorRgba{0.976f, 0.976f, 0.984f, 0.32f};     // #F9F9FB Menus / OSD / Launcher
+            return ColorRgba{0.976f, 0.976f, 0.984f, 0.32f};     // #F9F9FB Menus / OSD / Settings
         }
-        return ColorRgba{0.961f, 0.961f, 0.973f, 0.14f};         // #F5F5F8 Start / QuickSettings / Flyouts
+        return ColorRgba{0.945f, 0.945f, 0.957f, 0.06f};         // #F1F1F4 Unified Shell Surfaces
     }
 
     // Preset 1 ("blur"): Signature LiteShell frosted glass
-    // Taskbar keeps ultra-low tint; floating panels/flyouts add clean luminosity diffusion
-    // so sharp dark wallpaper creases do not muddy light-mode cards or text.
+    // All low-text shell surfaces (Taskbar, StartMenu, Tray, QuickSettings, Calendar,
+    // NotificationCenter, Run, Launcher, Clipboard) share one unified translucent glass tint,
+    // while dense-text FileManager and elevated menus/OSD/settings stay denser for readability.
     if (theme.is_dark_mode) {
-        if (surface_kind == ShellSurfaceKind::Taskbar) {
-            return ColorRgba{0.118f, 0.118f, 0.133f, 0.16f}; // #1E1E22 Taskbar
+        if (surface_kind == ShellSurfaceKind::FileManager) {
+            return ColorRgba{0.118f, 0.122f, 0.141f, 0.24f}; // #1E1F24 FileManager (dense text)
         }
         return elevated_flyout
-            ? ColorRgba{0.133f, 0.137f, 0.157f, 0.38f}       // #222328 Menus / OSD / Launcher
-            : ColorRgba{0.118f, 0.122f, 0.141f, 0.24f};      // #1E1F24 Start / QuickSettings / Flyouts
+            ? ColorRgba{0.133f, 0.137f, 0.157f, 0.38f}       // #222328 Menus / OSD / Settings
+            : ColorRgba{0.118f, 0.118f, 0.133f, 0.16f};      // #1E1E22 Unified Shell Surfaces
     }
-    if (surface_kind == ShellSurfaceKind::Taskbar) {
-        return ColorRgba{0.953f, 0.953f, 0.965f, 0.20f};     // #F3F3F6 Taskbar
+    if (surface_kind == ShellSurfaceKind::FileManager) {
+        return ColorRgba{0.965f, 0.969f, 0.980f, 0.38f};     // #F6F7FA FileManager (dense text)
     }
     return elevated_flyout
-        ? ColorRgba{0.976f, 0.980f, 0.988f, 0.62f}           // #F9FAFC Menus / OSD / Launcher
-        : ColorRgba{0.965f, 0.969f, 0.980f, 0.38f};          // #F6F7FA Start / QuickSettings / Flyouts
+        ? ColorRgba{0.976f, 0.980f, 0.988f, 0.62f}           // #F9FAFC Menus / OSD / Settings
+        : ColorRgba{0.953f, 0.953f, 0.965f, 0.20f};          // #F3F3F6 Unified Shell Surfaces
 }
 
 bool ThemeManager::QuerySystemTransparencyEnabled() noexcept {

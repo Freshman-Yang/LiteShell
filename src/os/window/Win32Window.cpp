@@ -485,7 +485,10 @@ uint32_t Win32Window::GetDpiForMonitorSafe(HMONITOR monitor) noexcept {
 }
 
 bool Win32Window::ApplyWindowBackdrop(
-    HWND hwnd, WindowBackdropMode mode, ColorRgba tint_color) noexcept {
+    HWND hwnd,
+    WindowBackdropMode mode,
+    ColorRgba tint_color,
+    bool extend_glass_frame) noexcept {
     if (hwnd == nullptr || !::IsWindow(hwnd)) {
         return false;
     }
@@ -545,8 +548,10 @@ bool Win32Window::ApplyWindowBackdrop(
     (void)::DwmSetWindowAttribute(
         hwnd, kDwmwaSystemBackdropType, &dwm_none, sizeof(dwm_none));
 
-    const MARGINS full_glass{-1, -1, -1, -1};
-    const HRESULT hr_glass = ::DwmExtendFrameIntoClientArea(hwnd, &full_glass);
+    const MARGINS glass_margins = extend_glass_frame
+        ? MARGINS{-1, -1, -1, -1}
+        : MARGINS{0, 0, 0, 0};
+    const HRESULT hr_glass = ::DwmExtendFrameIntoClientArea(hwnd, &glass_margins);
     if (FAILED(hr_glass)) {
         return false;
     }

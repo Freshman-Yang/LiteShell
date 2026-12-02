@@ -54,7 +54,11 @@ public:
     void ClearAll();
 
     // Docked lifecycle synchronized with CalendarFlyoutWindow
-    void ShowDockedAbove(const RectI& calendar_bounds_px, HMONITOR monitor, uint32_t dpi);
+    void ShowDockedAbove(
+        const RectI& calendar_bounds_px,
+        HMONITOR monitor,
+        uint32_t dpi,
+        HWND anchor_calendar_hwnd = nullptr);
     void RepositionAbove(const RectI& calendar_bounds_px, HMONITOR monitor, uint32_t dpi);
     void HidePanel() noexcept;
 
@@ -108,6 +112,7 @@ private:
         uint32_t dpi,
         float& out_viewport_h_dip) const noexcept;
     void ApplyDockedGeometry();
+    void SyncDockedZOrder(bool include_show_flag = false) noexcept;
     void RenderFrame();
 
     void ToggleDoNotDisturb();
@@ -144,6 +149,7 @@ private:
 
     HMONITOR active_monitor_ = nullptr;
     uint32_t active_dpi_ = 96;
+    HWND anchor_calendar_hwnd_ = nullptr;
     RectI anchor_calendar_bounds_px_{};
 
     uint64_t next_history_id_ = 1;

@@ -101,7 +101,8 @@ public:
     bool ApplyWindowMaterial(
         HWND hwnd,
         ShellSurfaceKind surface_kind = ShellSurfaceKind::Flyout,
-        bool apply_rounded_corners = true) const noexcept;
+        bool apply_rounded_corners = true,
+        bool extend_glass_frame = true) const noexcept;
 
     // Resolves preset surface tint for "blur" frosted glass vs "win11" Acrylic, or high-opacity solid
     // fallback when OS transparency is disabled or DWM backdrop application failed.

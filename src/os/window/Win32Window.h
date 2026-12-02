@@ -119,7 +119,8 @@ public:
     static bool ApplyWindowBackdrop(
         HWND hwnd,
         WindowBackdropMode mode,
-        ColorRgba tint_color = ColorRgba{0.10f, 0.10f, 0.12f, 0.78f}) noexcept;
+        ColorRgba tint_color = ColorRgba{0.10f, 0.10f, 0.12f, 0.78f},
+        bool extend_glass_frame = true) noexcept;
     static bool SetWindowCornerPreference(HWND hwnd, WindowCornerMode corner_mode) noexcept;
     static bool SetWindowDarkMode(HWND hwnd, bool dark_mode) noexcept;
     static bool SetWindowCloaked(HWND hwnd, bool cloaked) noexcept;
