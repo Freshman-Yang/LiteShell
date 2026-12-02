@@ -1,4 +1,5 @@
 #include "watchdog/MediumShellBridgeServer.h"
+#include "common/Logger.h"
 
 #include <objbase.h>
 #include <ole2.h>
@@ -2052,6 +2053,7 @@ void MediumShellBridgeServer::Start() noexcept {
     thread_ = ::CreateThread(nullptr, 0, &MediumShellBridgeServer::ThreadProc, this, 0, &tid);
     thread_id_ = tid;
     if (!thread_) {
+        LS_LOG_ERROR("MediumBridge", "CreateThread failed (err={})", static_cast<unsigned long>(::GetLastError()));
         ::CloseHandle(stop_event_);
         stop_event_ = nullptr;
         thread_id_ = 0;
@@ -2097,6 +2099,7 @@ void MediumShellBridgeServer::RunLoop() noexcept {
     ctx.self_pid = ::GetCurrentProcessId();
 
     if (!ctx.api.LoadAndInit()) {
+        LS_LOG_ERROR("MediumBridge", "Dynamic COM/OLE LoadAndInit failed");
         ctx.api.Shutdown();
         return;
     }
@@ -2134,12 +2137,15 @@ void MediumShellBridgeServer::RunLoop() noexcept {
     DWORD sw_cookie = 0;
     auto* sw_factory = new (std::nothrow) MediumShellWindowsClassFactory(&ctx.api, dummy_sw_hwnd);
     if (sw_factory) {
-        (void)ctx.api.co_reg_class(
+        const HRESULT reg_hr = ctx.api.co_reg_class(
             kClsidShellWindows,
             sw_factory,
             CLSCTX_LOCAL_SERVER,
             REGCLS_MULTIPLEUSE,
             &sw_cookie);
+        if (FAILED(reg_hr)) {
+            LS_LOG_WARN("MediumBridge", "CoRegisterClassObject(CLSID_ShellWindows) failed (hr=0x{:08X})", static_cast<uint32_t>(reg_hr));
+        }
         sw_factory->Release();
     }
 
@@ -2149,8 +2155,11 @@ void MediumShellBridgeServer::RunLoop() noexcept {
     if (ctx.proxy_hwnd) {
         drop_target = new (std::nothrow) MediumProxyDropTarget(&ctx);
         if (drop_target) {
-            if (SUCCEEDED(ctx.api.reg_drag_drop(ctx.proxy_hwnd, drop_target))) {
+            const HRESULT drop_hr = ctx.api.reg_drag_drop(ctx.proxy_hwnd, drop_target);
+            if (SUCCEEDED(drop_hr)) {
                 drop_registered = true;
+            } else {
+                LS_LOG_WARN("MediumBridge", "RegisterDragDrop failed (hr=0x{:08X})", static_cast<uint32_t>(drop_hr));
             }
             drop_target->Release();
         }
@@ -2164,6 +2173,9 @@ void MediumShellBridgeServer::RunLoop() noexcept {
         0,
         0,
         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    if (capture_hook == nullptr) {
+        LS_LOG_WARN("MediumBridge", "SetWinEventHook(CAPTURE) failed (err={})", static_cast<unsigned long>(::GetLastError()));
+    }
 
     MSG msg{};
     while (true) {

@@ -1,6 +1,7 @@
 #include "os/pch.h"
 #include "SettingsDialogWindow.h"
 #include "common/I18n.h"
+#include "common/Logger.h"
 #include "shell_view/ShellContextExtensionManager.h"
 #include "ui/controls/InlineEditBox.h"
 #include "ui/controls/ScrollBarControl.h"
@@ -2836,8 +2837,8 @@ private:
             }
         }
 
-        // Group 2: Language & maintenance
-        AddSectionHeader(std::wstring(TrZhEn(L"语言与维护", L"Language & maintenance")));
+        // Group 2: Language & configuration
+        AddSectionHeader(std::wstring(TrZhEn(L"语言与配置", L"Language & configuration")));
 
         // 1. Display Language (zh-CN / zh-TW / en-US)
         {
@@ -2904,7 +2905,56 @@ private:
             rows_.push_back(std::move(r));
         }
 
-        // 4. Restart LiteShell
+        // Group 3: Logs & maintenance
+        AddSectionHeader(std::wstring(TrZhEn(L"日志与维护", L"Logs & maintenance")));
+
+        // 1. Log Level (off / error / warn / info / debug)
+        {
+            const LogLevel cur_level = ParseLogLevel(app_cfg.general.log_level);
+            SettingRow r{};
+            r.kind = RowKind::Dropdown;
+            r.title = std::wstring(TrZhEn(L"日志级别", L"Log level"));
+            r.subtitle = std::wstring(TrZhEn(
+                L"单文件上限 1 MB 自动轮转，闲时零写入，修改后立即生效",
+                L"Auto-rotates at 1 MB with zero idle writes; applies immediately"));
+            r.height_dip = kCardRowTallHeightDip;
+
+            InlineActionBtn combo{};
+            combo.label = std::wstring(FormatLogLevelLabel(cur_level)) + L"  \u25BE";
+            combo.on_click = [this, cur_level](const RectI& anchor_px) {
+                ShowLogLevelDropdownMenu(cur_level, anchor_px);
+            };
+            r.buttons.push_back(std::move(combo));
+            rows_.push_back(std::move(r));
+        }
+
+        // 2. Logs & Crash Dumps Folder + Clear
+        {
+            SettingRow r{};
+            r.kind = RowKind::ActionPair;
+            r.title = std::wstring(TrZhEn(L"日志与转储目录", L"Logs & crash dumps"));
+            r.subtitle = Logger::ResolveLogsDirectory();
+            r.height_dip = kCardRowTallHeightDip;
+
+            InlineActionBtn clear_btn{};
+            clear_btn.label = std::wstring(TrZhEn(L"清空日志", L"Clear"));
+            clear_btn.icon = core::FluentIconGlyph::Delete;
+            clear_btn.on_click = [this](const RectI&) {
+                if (owner_) owner_->ClearLogsAndDumpsWithToast();
+            };
+            r.buttons.push_back(std::move(clear_btn));
+
+            InlineActionBtn open_logs_btn{};
+            open_logs_btn.label = std::wstring(TrZhEn(L"打开目录", L"Open folder"));
+            open_logs_btn.icon = core::FluentIconGlyph::FolderOpen;
+            open_logs_btn.on_click = [this](const RectI&) {
+                if (owner_) owner_->OpenLogsFolderInFileManager();
+            };
+            r.buttons.push_back(std::move(open_logs_btn));
+            rows_.push_back(std::move(r));
+        }
+
+        // 3. Restart LiteShell
         {
             SettingRow r{};
             r.kind = RowKind::ActionPair;
@@ -2921,7 +2971,7 @@ private:
             rows_.push_back(std::move(r));
         }
 
-        // 5. Uninstall LiteShell
+        // 4. Uninstall LiteShell
         {
             SettingRow r{};
             r.kind = RowKind::ActionPair;
@@ -2947,7 +2997,10 @@ private:
             rows_.push_back(std::move(r));
         }
 
-        // 6. Auto-check updates at startup
+        // Group 4: About & updates (kept last so update notifications' scrollToBottom lands here)
+        AddSectionHeader(std::wstring(TrZhEn(L"关于与更新", L"About & updates")));
+
+        // 1. Auto-check updates at startup
         {
             SettingRow r{};
             r.kind = RowKind::Toggle;
@@ -3257,6 +3310,59 @@ private:
             (owner_ != nullptr && owner_->GetDpi() > 0) ? owner_->GetDpi() : kDefaultSystemDpi;
         const float anchor_w_dip = PhysicalToDip(anchor_px.Width(), dpi);
         return std::clamp(anchor_w_dip, 72.0f, 320.0f);
+    }
+
+    [[nodiscard]] static std::wstring_view FormatLogLevelLabel(LogLevel level) noexcept {
+        switch (level) {
+            case LogLevel::Off:   return TrZhEn(L"关闭", L"Off");
+            case LogLevel::Error: return TrZhEn(L"仅错误", L"Error");
+            case LogLevel::Warn:  return TrZhEn(L"警告", L"Warn");
+            case LogLevel::Debug: return TrZhEn(L"调试", L"Debug");
+            case LogLevel::Info:
+            default:              return TrZhEn(L"信息 (默认)", L"Info (Default)");
+        }
+    }
+
+    void ShowLogLevelDropdownMenu(LogLevel current_level, const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        static constexpr std::array<LogLevel, 5> kLevels = {
+            LogLevel::Off,
+            LogLevel::Error,
+            LogLevel::Warn,
+            LogLevel::Info,
+            LogLevel::Debug,
+        };
+
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(kLevels.size());
+        auto alive = owner_->alive_token_;
+        for (LogLevel lv : kLevels) {
+            ui::PopupMenuItem item{};
+            item.label = std::wstring(FormatLogLevelLabel(lv));
+            item.is_checked = (lv == current_level);
+            item.is_radio_check = true;
+            item.on_invoke = [this, alive, lv]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) ||
+                    !owner_ || !owner_->ctx_.configCenter) {
+                    return;
+                }
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.general.log_level = LogLevelToString(lv);
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.left, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
     }
 
     void ShowDepthDropdownMenu(size_t root_idx, int32_t current_depth, const RectI& anchor_px) {
@@ -7096,6 +7202,46 @@ void SettingsDialogWindow::OpenConfigFolderInFileManager() {
     nav.openInNewTab = true;
     HideDialog(true);
     ctx_.eventBus->Publish(nav);
+}
+
+void SettingsDialogWindow::OpenLogsFolderInFileManager() {
+    if (ctx_.eventBus == nullptr) {
+        return;
+    }
+    const std::wstring logs_dir = Logger::EnsureLogsDirectory();
+    if (logs_dir.empty()) {
+        return;
+    }
+    events::RequestNavigateAndSelectEvent nav{};
+    nav.folderOrVirtualPath = logs_dir;
+    nav.forceNewWindow = false;
+    nav.openInNewTab = true;
+    HideDialog(true);
+    ctx_.eventBus->Publish(nav);
+}
+
+void SettingsDialogWindow::ClearLogsAndDumpsWithToast() {
+    const ClearLogsResult res = Logger::Instance().ClearLogsAndDumps();
+    if (res.removed_files == 0 && res.truncated_files == 0) {
+        ShowToastInfo(std::wstring(TrZhEn(
+            L"当前没有可清理的日志或转储文件",
+            L"No logs or crash dumps to clear")));
+        return;
+    }
+
+    std::wstring size_str;
+    if (res.freed_bytes >= 1024ULL * 1024ULL) {
+        size_str = std::format(L"{:.1f} MB", static_cast<double>(res.freed_bytes) / (1024.0 * 1024.0));
+    } else if (res.freed_bytes >= 1024ULL) {
+        size_str = std::format(L"{:.1f} KB", static_cast<double>(res.freed_bytes) / 1024.0);
+    } else {
+        size_str = std::format(L"{} B", res.freed_bytes);
+    }
+
+    ShowToastInfo(
+        I18n::IsEnglish()
+            ? std::format(L"Cleared logs and dumps (freed {})", size_str)
+            : ZhUiStr(std::format(L"已清理日志与转储文件（释放 {}）", size_str)));
 }
 
 void SettingsDialogWindow::ExecuteConfirmedRestoreDefaults() {

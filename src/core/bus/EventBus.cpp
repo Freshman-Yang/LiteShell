@@ -1,9 +1,34 @@
 #include "os/pch.h"
+#include "common/Logger.h"
 #include "core/bus/EventBus.h"
+#include <exception>
 
 namespace liteshell::core {
 
 namespace {
+
+LogRateLimiter g_event_bus_ex_limiter{5, 10000};
+
+void LogEventBusException(const char* context, const char* detail) noexcept {
+    uint32_t suppressed = 0;
+    if (!g_event_bus_ex_limiter.Allow(suppressed)) {
+        return;
+    }
+    if (suppressed > 0) {
+        LS_LOG_ERROR(
+            "EventBus",
+            "Unhandled exception in {}: {} (suppressed {} prior errors)",
+            context,
+            detail != nullptr ? detail : "unknown",
+            suppressed);
+    } else {
+        LS_LOG_ERROR(
+            "EventBus",
+            "Unhandled exception in {}: {}",
+            context,
+            detail != nullptr ? detail : "unknown");
+    }
+}
 
 inline constexpr wchar_t kEventBusDispatchWndClass[] = L"LiteShell_EventBusDispatcherWnd";
 inline constexpr UINT kWmDispatchPostedEvents = WM_APP + 0x45;
@@ -186,8 +211,11 @@ void EventBus::PublishErased(std::type_index type, const void* payload) {
         }
         try {
             slot->callback(payload);
+        } catch (const std::exception& ex) {
+            LogEventBusException("subscriber", ex.what());
         } catch (...) {
             // Isolate subscriber exceptions so a single faulty listener never aborts the bus.
+            LogEventBusException("subscriber", "non-std exception");
         }
     }
 }
@@ -215,7 +243,10 @@ void EventBus::PostCallbackToMainThread(std::function<void()> task) {
                 this->DrainPostedEvents();
             });
             return;
+        } catch (const std::exception& ex) {
+            LogEventBusException("custom_dispatcher", ex.what());
         } catch (...) {
+            LogEventBusException("custom_dispatcher", "non-std exception");
         }
     }
 
@@ -253,7 +284,10 @@ size_t EventBus::DrainPostedEvents() {
         if (task) {
             try {
                 task();
+            } catch (const std::exception& ex) {
+                LogEventBusException("DrainPostedEvents", ex.what());
             } catch (...) {
+                LogEventBusException("DrainPostedEvents", "non-std exception");
             }
             ++executed;
         }

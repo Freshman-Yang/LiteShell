@@ -1,4 +1,5 @@
 #include "os/pch.h"
+#include "common/Logger.h"
 #include "core/config/ConfigCenter.h"
 #include "os/system/ProcessLauncher.h"
 #include <KnownFolders.h>
@@ -19,7 +20,7 @@ inline constexpr uintmax_t kMaxTomlFileBytes = 4ULL * 1024ULL * 1024ULL; // 4 MB
 
 inline constexpr std::string_view kDefaultConfigTomlTemplate = R"([general]
 language = "zh-CN"                              # 界面语言: "zh-CN" | "zh-TW" | "en-US" (首次部署自动扫描系统语言写入)
-log_level = "info"                              # 日志级别: "debug" | "info" | "warn" | "error"
+log_level = "info"                              # 日志级别: "off" | "error" | "warn" | "info" | "debug"
 auto_check_updates = true                       # 启动时自动联网检查更新
 ignored_update_version = ""                     # 已忽略提醒的版本号 (如 "1.0.1")
 
@@ -729,6 +730,7 @@ void NormalizeLauncherPluginConfig(LauncherPluginConfig& launcher_cfg) {
     } else {
         cfg.general.language = std::string(ToLanguageCode(I18n::DetectSystemLanguage()));
     }
+    cfg.general.log_level = NormalizeLogLevelString(cfg.general.log_level);
     cfg.taskbar.height_dip = std::clamp(cfg.taskbar.height_dip, 24, 96);
     cfg.taskbar.half_hidden_height_dip =
         (std::min)(std::clamp(cfg.taskbar.half_hidden_height_dip, 12, 64), cfg.taskbar.height_dip);
@@ -1622,7 +1624,7 @@ bool ConfigCenter::ParseConfigTomlFile(
             cfg.general.language = ReadEnumField(
                 *gen, "language", cfg.general.language, {"zh-CN", "zh-TW", "en-US"}, issue);
             cfg.general.log_level = ReadEnumField(
-                *gen, "log_level", cfg.general.log_level, {"debug", "info", "warn", "error"}, issue);
+                *gen, "log_level", cfg.general.log_level, {"off", "error", "warn", "info", "debug"}, issue);
             cfg.general.auto_check_updates = ReadBoolField(
                 *gen, "auto_check_updates", cfg.general.auto_check_updates, issue);
             cfg.general.ignored_update_version = ReadStringField(
@@ -2269,6 +2271,23 @@ void ConfigCenter::ReportConfigIssueOsd(
     std::wstring_view file_name,
     int64_t line_number,
     std::string_view description) {
+    const int64_t safe_line = (std::max)(int64_t{1}, line_number);
+    if (kind == events::MiniOsdKind::ToastWarning) {
+        LS_LOG_WARN(
+            "Config",
+            "{}:{} {}",
+            Logger::WideToUtf8(file_name),
+            safe_line,
+            description);
+    } else {
+        LS_LOG_ERROR(
+            "Config",
+            "{}:{} {}",
+            Logger::WideToUtf8(file_name),
+            safe_line,
+            description);
+    }
+
     if (event_bus_ == nullptr) {
         return;
     }
@@ -2279,7 +2298,6 @@ void ConfigCenter::ReportConfigIssueOsd(
         toast_timeout_ms = app_config_.flyouts.osd_toast_timeout_ms;
     }
 
-    const int64_t safe_line = (std::max)(int64_t{1}, line_number);
     const std::wstring desc_w = FileSystemUtils::Utf8ToWide(description);
     std::wstring msg;
     if (I18n::GetLanguage() == Language::EnUS) {

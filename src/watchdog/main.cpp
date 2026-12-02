@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include "common/Constants.h"
+#include "common/Logger.h"
 #include "common/Types.h"
 #include "watchdog/EmergencyHotkeys.h"
 #include "watchdog/MediumShellBridgeServer.h"
@@ -98,66 +100,80 @@ private:
     return ok;
 }
 
-void EnsureDumpsDirectoryExists(const std::filesystem::path& dumps_dir) noexcept {
-    std::error_code ec;
-    std::filesystem::create_directories(dumps_dir, ec);
-}
+LONG WINAPI WatchdogUnhandledExceptionFilter(EXCEPTION_POINTERS* ex_info) noexcept {
+    const std::wstring dumps_dir_w = liteshell::Logger::EnsureDumpsDirectory();
+    const std::filesystem::path dumps_dir(dumps_dir_w);
 
-void PruneOldMiniDumps(const std::filesystem::path& dumps_dir, size_t max_retained) noexcept {
-    std::error_code ec;
-    if (!std::filesystem::exists(dumps_dir, ec)) {
-        return;
-    }
+    SYSTEMTIME st{};
+    ::GetLocalTime(&st);
+    const DWORD pid = ::GetCurrentProcessId();
+    const DWORD ex_code = (ex_info != nullptr && ex_info->ExceptionRecord != nullptr)
+                              ? ex_info->ExceptionRecord->ExceptionCode
+                              : 0xC0000005u;
 
-    using EntryPair = std::pair<std::filesystem::file_time_type, std::filesystem::path>;
-    std::vector<EntryPair> dump_files;
+    wchar_t dump_name[128]{};
+    ::swprintf_s(
+        dump_name,
+        L"LiteShell.Watchdog_%04u%02u%02u_%02u%02u%02u_pid%lu_0x%08lX.dmp",
+        st.wYear,
+        st.wMonth,
+        st.wDay,
+        st.wHour,
+        st.wMinute,
+        st.wSecond,
+        pid,
+        ex_code);
 
-    for (const auto& entry : std::filesystem::directory_iterator(dumps_dir, ec)) {
-        if (ec) {
-            break;
-        }
-        std::error_code entry_ec;
-        if (!entry.is_regular_file(entry_ec)) {
-            continue;
-        }
-        const std::wstring ext = entry.path().extension().wstring();
-        if (::_wcsicmp(ext.c_str(), L".dmp") != 0) {
-            continue;
-        }
-        const auto mtime = entry.last_write_time(entry_ec);
-        dump_files.emplace_back(mtime, entry.path());
-    }
+    const std::filesystem::path dump_path = dumps_dir / dump_name;
+    BOOL dumped = FALSE;
+    HANDLE hFile = ::CreateFileW(
+        dump_path.c_str(),
+        GENERIC_WRITE,
+        FILE_SHARE_READ,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        MINIDUMP_EXCEPTION_INFORMATION mei{};
+        mei.ThreadId = ::GetCurrentThreadId();
+        mei.ExceptionPointers = ex_info;
+        mei.ClientPointers = FALSE;
 
-    if (dump_files.size() <= max_retained) {
-        return;
-    }
+        dumped = ::MiniDumpWriteDump(
+            ::GetCurrentProcess(),
+            pid,
+            hFile,
+            static_cast<MINIDUMP_TYPE>(
+                MiniDumpNormal | MiniDumpWithHandleData | MiniDumpWithUnloadedModules),
+            (ex_info != nullptr) ? &mei : nullptr,
+            nullptr,
+            nullptr);
+        ::CloseHandle(hFile);
 
-    std::sort(
-        dump_files.begin(),
-        dump_files.end(),
-        [](const EntryPair& a, const EntryPair& b) {
-            if (a.first != b.first) {
-                return a.first < b.first;
+        if (dumped == FALSE) {
+            std::error_code ec;
+            if (std::filesystem::file_size(dump_path, ec) == 0) {
+                std::filesystem::remove(dump_path, ec);
             }
-            return a.second.filename().wstring() < b.second.filename().wstring();
-        });
-
-    const size_t remove_count = dump_files.size() - max_retained;
-    for (size_t i = 0; i < remove_count; ++i) {
-        std::error_code rm_ec;
-        std::filesystem::remove(dump_files[i].second, rm_ec);
+        } else {
+            liteshell::Logger::PruneOldMiniDumps(dumps_dir_w, liteshell::kMaxRetainedMiniDumps);
+        }
     }
-}
 
-void RotateRecoveryLogIfOversized(const std::filesystem::path& log_path) noexcept {
-    std::error_code ec;
-    const auto sz = std::filesystem::file_size(log_path, ec);
-    if (!ec && sz >= liteshell::kMaxRecoveryLogBytes) {
-        std::filesystem::path old_log = log_path;
-        old_log += L".old";
-        std::filesystem::remove(old_log, ec);
-        std::filesystem::rename(log_path, old_log, ec);
+    char summary[256]{};
+    const int n = std::snprintf(
+        summary,
+        sizeof(summary),
+        "Watchdog unhandled SEH exception 0x%08lX (pid=%lu, minidump=%s)",
+        ex_code,
+        pid,
+        dumped ? "ok" : "failed");
+    if (n > 0) {
+        liteshell::Logger::Instance().WriteCrashSummaryBestEffort(
+            std::string_view(summary, static_cast<size_t>(n)));
     }
+    return EXCEPTION_EXECUTE_HANDLER;
 }
 
 void WriteWatchdogMiniDumpAndLog(
@@ -165,47 +181,33 @@ void WriteWatchdogMiniDumpAndLog(
     DWORD process_id,
     uint32_t exit_code,
     const char* reason_tag) noexcept {
-    const std::filesystem::path data_root = ShellInstaller::ResolveDataRootDirectory();
-    const std::filesystem::path dumps_dir = data_root / liteshell::kDumpsSubDirName;
-    EnsureDumpsDirectoryExists(dumps_dir);
+    const char* reason = (reason_tag != nullptr) ? reason_tag : "crash";
+    const bool is_info = (std::strcmp(reason, "heartbeat_recovered") == 0);
+    const bool is_warn =
+        (std::strcmp(reason, "heartbeat_timeout_detected_passive") == 0 ||
+         std::strcmp(reason, "host_launch_retry_backoff") == 0 ||
+         std::strcmp(reason, "emergency_hotkey_fallback") == 0);
 
-    SYSTEMTIME st{};
-    ::GetLocalTime(&st);
-
-    // 1. Append diagnostic line to logs/dumps/watchdog_recovery.log (bounded to 1 MB)
-    {
-        const std::filesystem::path log_path = dumps_dir / L"watchdog_recovery.log";
-        RotateRecoveryLogIfOversized(log_path);
-        std::ofstream ofs(log_path, std::ios::binary | std::ios::app);
-        if (ofs.is_open()) {
-            char line[256]{};
-            const int len = std::snprintf(
-                line,
-                sizeof(line),
-                "[%04u-%02u-%02u %02u:%02u:%02u.%03u] pid=%lu exit_code=0x%08X (%u) reason=%s\r\n",
-                st.wYear,
-                st.wMonth,
-                st.wDay,
-                st.wHour,
-                st.wMinute,
-                st.wSecond,
-                st.wMilliseconds,
-                process_id,
-                exit_code,
-                exit_code,
-                reason_tag != nullptr ? reason_tag : "crash");
-            if (len > 0) {
-                ofs.write(line, len);
-            }
-        }
+    if (is_info) {
+        LS_LOG_INFO("Watchdog", "pid={} exit_code=0x{:08X} ({}) reason={}", process_id, exit_code, exit_code, reason);
+    } else if (is_warn) {
+        LS_LOG_WARN("Watchdog", "pid={} exit_code=0x{:08X} ({}) reason={}", process_id, exit_code, exit_code, reason);
+    } else {
+        LS_LOG_ERROR("Watchdog", "pid={} exit_code=0x{:08X} ({}) reason={}", process_id, exit_code, exit_code, reason);
     }
 
-    // 2. Capture process MiniDump via dbghelp!MiniDumpWriteDump if process handle is valid.
-    //    When Host was spawned via ShellExecuteExW (AIS), pi.hProcess only carries SYNCHRONIZE |
-    //    PROCESS_QUERY_LIMITED_INFORMATION; re-open with VM_READ if possible.
+    // Capture process MiniDump via dbghelp!MiniDumpWriteDump if process handle is valid.
+    // When Host was spawned via ShellExecuteExW (AIS), pi.hProcess only carries SYNCHRONIZE |
+    // PROCESS_QUERY_LIMITED_INFORMATION; re-open with VM_READ if possible.
     if (hProcess == nullptr) {
         return;
     }
+
+    const std::wstring dumps_dir_w = liteshell::Logger::EnsureDumpsDirectory();
+    const std::filesystem::path dumps_dir(dumps_dir_w);
+
+    SYSTEMTIME st{};
+    ::GetLocalTime(&st);
 
     HANDLE opened_dump_proc = (process_id != 0)
         ? ::OpenProcess(
@@ -257,7 +259,7 @@ void WriteWatchdogMiniDumpAndLog(
                 std::filesystem::remove(dump_path, ec);
             }
         } else {
-            PruneOldMiniDumps(dumps_dir, liteshell::kMaxRetainedMiniDumps);
+            liteshell::Logger::PruneOldMiniDumps(dumps_dir_w, liteshell::kMaxRetainedMiniDumps);
         }
     }
 
@@ -484,9 +486,10 @@ int WINAPI wWinMain(
     // 0. Harden process-wide DLL search order against CWD / binary planting hijacks
     ::SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
 
-    // 1. Lock working directory to System32
+    // 1. Lock working directory to System32 & register Watchdog crash handler
     LockWorkingDirectoryToSystem32();
     ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    ::SetUnhandledExceptionFilter(&WatchdogUnhandledExceptionFilter);
 
     // 2. Parse CLI management switches (--install / --uninstall / --restore-explorer / --no-launch)
     bool req_install = false;
@@ -510,12 +513,37 @@ int WINAPI wWinMain(
     }
 
     if (req_install) {
+        liteshell::Logger::Instance().Initialize(
+            L"LiteShell.Watchdog",
+            liteshell::kWatchdogLogFileName,
+            liteshell::kMaxWatchdogLogBytes,
+            liteshell::Logger::ReadConfiguredLogLevelFromDisk());
         std::wstring err_msg;
         const bool ok = ShellInstaller::InstallShell(&err_msg, req_dismiss_explorer);
+        if (ok) {
+            LS_LOG_INFO("Installer", "InstallShell succeeded (dismiss_explorer={})", req_dismiss_explorer);
+        } else {
+            LS_LOG_ERROR(
+                "Installer",
+                "InstallShell failed: {}",
+                err_msg.empty() ? std::string("unknown error") : liteshell::Logger::WideToUtf8(err_msg));
+        }
+        liteshell::Logger::Instance().Shutdown();
         return ok ? 0 : 1;
     }
     if (req_restore) {
+        liteshell::Logger::Instance().Initialize(
+            L"LiteShell.Watchdog",
+            liteshell::kWatchdogLogFileName,
+            liteshell::kMaxWatchdogLogBytes,
+            liteshell::Logger::ReadConfiguredLogLevelFromDisk());
         const bool ok = ShellInstaller::UninstallOrRestoreExplorer(!no_launch_explorer);
+        if (ok) {
+            LS_LOG_INFO("Installer", "UninstallOrRestoreExplorer succeeded (launch_explorer={})", !no_launch_explorer);
+        } else {
+            LS_LOG_ERROR("Installer", "UninstallOrRestoreExplorer failed");
+        }
+        liteshell::Logger::Instance().Shutdown();
         return ok ? 0 : 1;
     }
 
@@ -532,11 +560,20 @@ int WINAPI wWinMain(
         return 0;
     }
 
+    // Primary Watchdog instance: initialize lightweight process logger
+    liteshell::Logger::Instance().Initialize(
+        L"LiteShell.Watchdog",
+        liteshell::kWatchdogLogFileName,
+        liteshell::kMaxWatchdogLogBytes,
+        liteshell::Logger::ReadConfiguredLogLevelFromDisk());
+
     // 4. Verify co-located LiteShell.Host.exe exists; fallback immediately if missing
     const std::filesystem::path host_exe = ShellInstaller::GetCoLocatedHostExecutablePath();
     std::error_code ec;
     if (host_exe.empty() || !std::filesystem::exists(host_exe, ec)) {
+        LS_LOG_ERROR("Watchdog", "Co-located LiteShell.Host.exe missing; falling back to Explorer");
         TriggerCircuitBreakerFallbackToExplorer(false);
+        liteshell::Logger::Instance().Shutdown();
         if (watchdog_mutex != nullptr) {
             ::ReleaseMutex(watchdog_mutex);
             ::CloseHandle(watchdog_mutex);
@@ -696,6 +733,7 @@ int WINAPI wWinMain(
         }
 
         shell_bridge.SetHostProcessId(pi.dwProcessId);
+        LS_LOG_INFO("Watchdog", "Supervised Host launched (pid={})", static_cast<unsigned long>(pi.dwProcessId));
 
         const uint64_t launch_tick_ms = ::GetTickCount64();
         uint64_t last_heartbeat_tick_ms = launch_tick_ms;
@@ -809,15 +847,22 @@ int WINAPI wWinMain(
         // Dispatch according to 7.2.1 (2) HostExitCode Contract
         if (raw_exit_code == ToExitCodeValue(HostExitCode::CleanExit)) {
             // 0 = CleanExit: Restore any LiteShell-managed IME/TouchKeyboard settings and exit cleanly
+            LS_LOG_INFO("Watchdog", "Host exited cleanly (pid={})", static_cast<unsigned long>(pi.dwProcessId));
             ShellInstaller::RestoreManagedWin11ImeSettings();
             keep_supervising = false;
         } else if (raw_exit_code == ToExitCodeValue(HostExitCode::RestartRequested)) {
             // 100 = RestartRequested: Reset sliding crash counter and immediately relaunch Host.exe
+            LS_LOG_INFO("Watchdog", "Host requested restart (pid={})", static_cast<unsigned long>(pi.dwProcessId));
             crash_timestamps_ms.clear();
             keep_supervising = true;
         } else if (raw_exit_code == ToExitCodeValue(HostExitCode::FallbackToExplorer)) {
-            // 101 = FallbackToExplorer (Ctrl+Alt+Shift+E or explicit user request):
+            // 101 = FallbackToExplorer (Ctrl+Alt+Shift+E, explicit user request, or fatal Host init failure):
             // Permanently clear Winlogon\Shell + Directory/Drive verbs and launch explorer.exe
+            LS_LOG_WARN(
+                "Watchdog",
+                "Host exited with FallbackToExplorer (pid={}, hotkey={}); restoring Explorer",
+                static_cast<unsigned long>(pi.dwProcessId),
+                forced_fallback_by_hotkey);
             TriggerCircuitBreakerFallbackToExplorer(true);
             keep_supervising = false;
         } else if (IsUnhandledCrashExitCode(raw_exit_code)) {
@@ -884,5 +929,6 @@ int WINAPI wWinMain(
         ::CloseHandle(watchdog_mutex);
     }
 
+    liteshell::Logger::Instance().Shutdown();
     return 0;
 }

@@ -78,7 +78,9 @@ inline constexpr uint32_t kHeartbeatTimeoutMs = 6000;
 inline constexpr uint32_t kWatchdogCrashWindowMs = 10000;
 inline constexpr uint32_t kWatchdogMaxCrashCount = 3;
 inline constexpr size_t kMaxRetainedMiniDumps = 10;
-inline constexpr uint64_t kMaxRecoveryLogBytes = 1024ULL * 1024ULL; // 1 MB
+inline constexpr uint64_t kMaxRecoveryLogBytes = 1024ULL * 1024ULL; // 1 MB (legacy alias)
+inline constexpr uint64_t kMaxHostLogBytes = 1024ULL * 1024ULL;     // 1 MB (+ 1 MB .old)
+inline constexpr uint64_t kMaxWatchdogLogBytes = 512ULL * 1024ULL;  // 512 KB (+ 512 KB .old)
 
 // ============================================================================
 // Command-Line Switch Constants
@@ -115,7 +117,10 @@ inline constexpr wchar_t kConfigSubDirName[] = L"config";
 inline constexpr wchar_t kStateSubDirName[] = L"state";
 inline constexpr wchar_t kCacheSubDirName[] = L"cache";
 inline constexpr wchar_t kIconsCacheSubDirName[] = L"cache\\icons";
+inline constexpr wchar_t kLogsSubDirName[] = L"logs";
 inline constexpr wchar_t kDumpsSubDirName[] = L"logs\\dumps";
+inline constexpr wchar_t kHostLogFileName[] = L"host.log";
+inline constexpr wchar_t kWatchdogLogFileName[] = L"watchdog.log";
 
 inline constexpr wchar_t kConfigTomlFileName[] = L"config.toml";
 inline constexpr wchar_t kThemeTomlFileName[] = L"theme.toml";

@@ -179,6 +179,8 @@ private:
     void BrowseWallpaperPath(bool is_portrait);
     void BrowseAndAddCustomScanFolder();
     void OpenConfigFolderInFileManager();
+    void OpenLogsFolderInFileManager();
+    void ClearLogsAndDumpsWithToast();
     void ExecuteConfirmedRestoreDefaults();
     void RequestHostRestart();
     void ExecuteConfirmedUninstall();

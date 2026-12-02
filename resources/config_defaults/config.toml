@@ -1,6 +1,6 @@
 [general]
 language = "zh-CN"                              # 界面语言: "zh-CN" | "zh-TW" | "en-US" (首次部署自动扫描系统语言写入)
-log_level = "info"                              # 日志级别: "debug" | "info" | "warn" | "error"
+log_level = "info"                              # 日志级别: "off" | "error" | "warn" | "info" | "debug"
 auto_check_updates = true                       # 启动时自动联网检查更新
 ignored_update_version = ""                     # 已忽略提醒的版本号 (如 "1.0.1")
 

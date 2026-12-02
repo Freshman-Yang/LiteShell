@@ -1,6 +1,7 @@
 #include "os/pch.h"
 #include "host/ShellHostApp.h"
 #include "common/ImeCompat.h"
+#include "common/Logger.h"
 #include "common/ShellDropBridgeProtocol.h"
 #include "shell_view/OleDragDropEngine.h"
 #include "shell_view/ShellContextExtensionManager.h"
@@ -336,30 +337,44 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
     SignalHeartbeat();
 
     // 2. Initialize L2 Core Services
+    const uint64_t init_start_ms = Logger::NowTickMs();
     if (!event_bus_.BindMainThread()) {
+        LS_LOG_ERROR("Host", "EventBus::BindMainThread failed");
         return false;
     }
 
     if (!thread_pool_.Start(0)) {
+        LS_LOG_ERROR("Host", "ThreadPool::Start failed");
         return false;
     }
 
     config_center_.Initialize(&event_bus_, {}, true);
-    I18n::SetLanguageByCode(config_center_.GetConfig().general.language);
+    const auto initial_general_cfg = config_center_.GetConfig().general;
+    I18n::SetLanguageByCode(initial_general_cfg.language);
+    {
+        const LogLevel cfg_level = ParseLogLevel(initial_general_cfg.log_level);
+        if (Logger::Instance().GetLevel() != cfg_level) {
+            Logger::Instance().SetLevel(cfg_level);
+        }
+    }
 
     if (!theme_manager_.Initialize(&config_center_, &event_bus_, true)) {
+        LS_LOG_ERROR("Host", "ThemeManager::Initialize failed");
         return false;
     }
 
     if (!render_engine_.Initialize(&event_bus_)) {
+        LS_LOG_ERROR("Host", "RenderEngine::Initialize failed");
         return false;
     }
 
     if (!brush_font_cache_.Initialize(&render_engine_, &theme_manager_)) {
+        LS_LOG_ERROR("Host", "BrushAndFontCache::Initialize failed");
         return false;
     }
 
     if (!texture_pool_.Initialize(&render_engine_, &thread_pool_, &event_bus_)) {
+        LS_LOG_ERROR("Host", "TextureResourcePool::Initialize failed");
         return false;
     }
 
@@ -413,6 +428,7 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
     // 5. Create hidden Host Control Window (for 2000ms heartbeat timer, WTS session unlock,
     //    power resume, display/setting broadcast, and InputHookThread hotkey messages)
     if (!CreateHostControlWindow()) {
+        LS_LOG_ERROR("Host", "CreateHostControlWindow failed (err={})", static_cast<unsigned long>(::GetLastError()));
         return false;
     }
 
@@ -514,9 +530,12 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
     modules_.push_back(plugins::CreateScreenCapturePlugin());
 
     // Step A: Initialize(ctx) on all modules
-    for (auto& mod : modules_) {
+    for (size_t i = 0; i < modules_.size(); ++i) {
+        auto& mod = modules_[i];
         if (mod != nullptr) {
-            (void)mod->Initialize(host_context_);
+            if (!mod->Initialize(host_context_)) {
+                LS_LOG_WARN("Host", "Module[{}] Initialize returned false", i);
+            }
         }
     }
 
@@ -547,6 +566,12 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
     os::ShellHooks::SignalShellDesktopSwitchEvent();
 
     SignalHeartbeat();
+    LS_LOG_INFO(
+        "Host",
+        "ShellHostApp ready in {} ms (lang={}, log_level={})",
+        Logger::NowTickMs() - init_start_ms,
+        initial_general_cfg.language,
+        LogLevelToString(Logger::Instance().GetLevel()));
 
     // Release temporary D3D11/DXGI staging upload heaps after initial Desktop & Taskbar startup
     render_engine_.TrimDxgiDevice();
@@ -612,6 +637,9 @@ void ShellHostApp::Shutdown() noexcept {
     if (!initialized_ && !lifecycle_active_) {
         return;
     }
+
+    LS_LOG_INFO("Host", "ShellHostApp::Shutdown started (exit_code={})", exit_code_.load(std::memory_order_acquire));
+    Logger::Instance().Flush();
 
     // Arm process-level exit dead-man's switch BEFORE tearing down Desktop/Taskbar windows,
     // so a worker thread blocked in DCOM/Shell/ThreadPool::Shutdown can never leave a black screen.
@@ -1131,6 +1159,22 @@ void ShellHostApp::OnConfigReloaded(ConfigReloadDomain domain_mask) {
         I18n::SetLanguageByCode(app_cfg.general.language);
         if (I18n::GetLanguage() != prev_lang) {
             brush_font_cache_.RefreshForLanguageChange();
+        }
+
+        const LogLevel prev_level = Logger::Instance().GetLevel();
+        const LogLevel next_level = ParseLogLevel(app_cfg.general.log_level);
+        if (next_level != prev_level) {
+            if (next_level == LogLevel::Off) {
+                LS_LOG_INFO("Host", "Log level updated: {} -> off", LogLevelToString(prev_level));
+                Logger::Instance().SetLevel(next_level);
+            } else {
+                Logger::Instance().SetLevel(next_level);
+                LS_LOG_INFO(
+                    "Host",
+                    "Log level updated: {} -> {}",
+                    LogLevelToString(prev_level),
+                    LogLevelToString(next_level));
+            }
         }
 
         const auto vis_mode = os::ParseTaskbarVisibilityMode(app_cfg.taskbar.visibility_mode);

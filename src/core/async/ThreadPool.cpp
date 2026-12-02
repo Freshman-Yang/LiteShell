@@ -1,10 +1,35 @@
 #include "os/pch.h"
+#include "common/Logger.h"
 #include "core/async/ThreadPool.h"
+#include <exception>
 #include <process.h>
 
 namespace liteshell::core {
 
 namespace {
+
+LogRateLimiter g_thread_pool_ex_limiter{5, 10000};
+
+void LogThreadPoolException(const char* context, const char* detail) noexcept {
+    uint32_t suppressed = 0;
+    if (!g_thread_pool_ex_limiter.Allow(suppressed)) {
+        return;
+    }
+    if (suppressed > 0) {
+        LS_LOG_ERROR(
+            "ThreadPool",
+            "Unhandled exception in {}: {} (suppressed {} prior errors)",
+            context,
+            detail != nullptr ? detail : "unknown",
+            suppressed);
+    } else {
+        LS_LOG_ERROR(
+            "ThreadPool",
+            "Unhandled exception in {}: {}",
+            context,
+            detail != nullptr ? detail : "unknown");
+    }
+}
 
 constexpr unsigned kCompactWorkerStackReservationBytes = 512u * 1024u;
 
@@ -22,7 +47,10 @@ template <typename Fn>
         std::unique_ptr<DecayFn> owned(static_cast<DecayFn*>(raw));
         try {
             (*owned)();
+        } catch (const std::exception& ex) {
+            LogThreadPoolException("worker_entry", ex.what());
         } catch (...) {
+            LogThreadPoolException("worker_entry", "non-std exception");
         }
         return 0u;
     };
@@ -366,7 +394,10 @@ void ThreadPool::InvokeStaSync(std::function<void()> task) {
     if (IsCurrentThreadStaWorker()) {
         try {
             task();
+        } catch (const std::exception& ex) {
+            LogThreadPoolException("InvokeStaSync", ex.what());
         } catch (...) {
+            LogThreadPoolException("InvokeStaSync", "non-std exception");
         }
         return;
     }
@@ -408,7 +439,10 @@ void ThreadPool::MtaWorkerLoop(uint32_t worker_index) {
             if (task) {
                 try {
                     task();
+                } catch (const std::exception& ex) {
+                    LogThreadPoolException("MtaWorker", ex.what());
                 } catch (...) {
+                    LogThreadPoolException("MtaWorker", "non-std exception");
                 }
                 task = nullptr;
             }
@@ -501,7 +535,10 @@ void ThreadPool::StaWorkerLoop() {
             executed_any = true;
             try {
                 task();
+            } catch (const std::exception& ex) {
+                LogThreadPoolException("StaWorker", ex.what());
             } catch (...) {
+                LogThreadPoolException("StaWorker", "non-std exception");
             }
             task = nullptr;
 

@@ -1,4 +1,5 @@
 #include "os/pch.h"
+#include "common/Logger.h"
 #include "host/HotkeyRouter.h"
 #include "shell_view/DesktopNamespaceModel.h"
 
@@ -184,11 +185,14 @@ void HotkeyRouter::ReloadBindings(bool report_conflicts_osd) {
                 static_cast<uint32_t>(HotkeyActionId::ToggleStartMenu),
                 *chord,
                 false);
-        } else if (conflict_or_error_msg.empty()) {
-            const std::wstring start_wide = os::FileSystemUtils::Utf8ToWide(start_str);
-            conflict_or_error_msg = I18n::IsEnglish()
-                ? std::format(L"Invalid hotkey in hotkeys.toml: toggle_start_menu = \"{}\"", start_wide)
-                : ZhUiStr(std::format(L"hotkeys.toml 无效热键: toggle_start_menu = \"{}\"", start_wide));
+        } else {
+            LS_LOG_WARN("Hotkey", "Invalid toggle_start_menu chord: \"{}\"", start_str);
+            if (conflict_or_error_msg.empty()) {
+                const std::wstring start_wide = os::FileSystemUtils::Utf8ToWide(start_str);
+                conflict_or_error_msg = I18n::IsEnglish()
+                    ? std::format(L"Invalid hotkey in hotkeys.toml: toggle_start_menu = \"{}\"", start_wide)
+                    : ZhUiStr(std::format(L"hotkeys.toml 无效热键: toggle_start_menu = \"{}\"", start_wide));
+            }
         }
     }
 
@@ -206,6 +210,7 @@ void HotkeyRouter::ReloadBindings(bool report_conflicts_osd) {
 
         const auto parsed = os::ParseHotkeyString(trimmed);
         if (!parsed.has_value()) {
+            LS_LOG_WARN("Hotkey", "Syntax error in hotkeys.toml: {} = \"{}\"", key_name, trimmed);
             if (conflict_or_error_msg.empty()) {
                 const std::wstring key_wide = os::FileSystemUtils::Utf8ToWide(key_name);
                 const std::wstring chord_wide = os::FileSystemUtils::Utf8ToWide(trimmed);
@@ -219,6 +224,12 @@ void HotkeyRouter::ReloadBindings(bool report_conflicts_osd) {
         const uint16_t packed = PackHotkeyChordKey(*parsed);
         auto [it, inserted] = registered_chords.emplace(packed, std::string(key_name));
         if (!inserted) {
+            LS_LOG_WARN(
+                "Hotkey",
+                "Conflict: {} and {} both bind \"{}\"",
+                key_name,
+                it->second,
+                trimmed);
             if (conflict_or_error_msg.empty()) {
                 const std::wstring key_wide = os::FileSystemUtils::Utf8ToWide(key_name);
                 const std::wstring other_wide = os::FileSystemUtils::Utf8ToWide(it->second);

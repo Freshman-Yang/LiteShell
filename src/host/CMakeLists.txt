@@ -62,7 +62,6 @@ target_link_libraries(LiteShell.Host
         LiteShell.Plugin.Launcher
         LiteShell.Plugin.Clipboard
         LiteShell.Plugin.ScreenCapture
-        dbghelp
 )
 
 target_precompile_headers(LiteShell.Host REUSE_FROM LiteShell.OS)

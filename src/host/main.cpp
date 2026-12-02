@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "common/ImeCompat.h"
+#include "common/Logger.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/services/RadioNetworkService.h"
 #include "host/ShellHostApp.h"
@@ -51,56 +52,9 @@ void RelaxProcessMandatoryLabelForSameUserWatchdog() noexcept {
     return false;
 }
 
-void PruneOldMiniDumps(const std::filesystem::path& dumps_dir, size_t max_retained) noexcept {
-    std::error_code ec;
-    if (!std::filesystem::exists(dumps_dir, ec)) {
-        return;
-    }
-
-    using EntryPair = std::pair<std::filesystem::file_time_type, std::filesystem::path>;
-    std::vector<EntryPair> dump_files;
-
-    for (const auto& entry : std::filesystem::directory_iterator(dumps_dir, ec)) {
-        if (ec) {
-            break;
-        }
-        std::error_code entry_ec;
-        if (!entry.is_regular_file(entry_ec)) {
-            continue;
-        }
-        const std::wstring ext = entry.path().extension().wstring();
-        if (::_wcsicmp(ext.c_str(), L".dmp") != 0) {
-            continue;
-        }
-        dump_files.emplace_back(entry.last_write_time(entry_ec), entry.path());
-    }
-
-    if (dump_files.size() <= max_retained) {
-        return;
-    }
-
-    std::sort(
-        dump_files.begin(),
-        dump_files.end(),
-        [](const EntryPair& a, const EntryPair& b) {
-            if (a.first != b.first) {
-                return a.first < b.first;
-            }
-            return a.second.filename().wstring() < b.second.filename().wstring();
-        });
-
-    const size_t remove_count = dump_files.size() - max_retained;
-    for (size_t i = 0; i < remove_count; ++i) {
-        std::error_code rm_ec;
-        std::filesystem::remove(dump_files[i].second, rm_ec);
-    }
-}
-
 LONG WINAPI HostUnhandledExceptionFilter(EXCEPTION_POINTERS* ex_info) noexcept {
-    const std::filesystem::path data_root =
-        liteshell::os::FileSystemUtils::ResolveDataRootDirectory();
-    const std::filesystem::path dumps_dir = data_root / liteshell::kDumpsSubDirName;
-    (void)liteshell::os::FileSystemUtils::EnsureDirectoryExists(dumps_dir);
+    const std::wstring dumps_dir_w = liteshell::Logger::EnsureDumpsDirectory();
+    const std::filesystem::path dumps_dir(dumps_dir_w);
 
     SYSTEMTIME st{};
     ::GetLocalTime(&st);
@@ -123,6 +77,7 @@ LONG WINAPI HostUnhandledExceptionFilter(EXCEPTION_POINTERS* ex_info) noexcept {
         ex_code);
 
     const std::filesystem::path dump_path = dumps_dir / file_name;
+    BOOL dumped = FALSE;
     HANDLE hFile = ::CreateFileW(
         dump_path.c_str(),
         GENERIC_WRITE,
@@ -133,7 +88,6 @@ LONG WINAPI HostUnhandledExceptionFilter(EXCEPTION_POINTERS* ex_info) noexcept {
         nullptr);
 
     if (hFile != INVALID_HANDLE_VALUE) {
-        BOOL dumped = FALSE;
         HMODULE hDbgHelp = ::LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (hDbgHelp != nullptr) {
             using MiniDumpWriteDumpFn = BOOL(WINAPI*)(
@@ -174,8 +128,21 @@ LONG WINAPI HostUnhandledExceptionFilter(EXCEPTION_POINTERS* ex_info) noexcept {
                 std::filesystem::remove(dump_path, ec);
             }
         } else {
-            PruneOldMiniDumps(dumps_dir, liteshell::kMaxRetainedMiniDumps);
+            liteshell::Logger::PruneOldMiniDumps(dumps_dir_w, liteshell::kMaxRetainedMiniDumps);
         }
+    }
+
+    char summary[256]{};
+    const int n = std::snprintf(
+        summary,
+        sizeof(summary),
+        "Unhandled SEH exception 0x%08lX (pid=%lu, minidump=%s)",
+        ex_code,
+        pid,
+        dumped ? "ok" : "failed");
+    if (n > 0) {
+        liteshell::Logger::Instance().WriteCrashSummaryBestEffort(
+            std::string_view(summary, static_cast<size_t>(n)));
     }
 
     return EXCEPTION_EXECUTE_HANDLER;
@@ -836,6 +803,8 @@ DWORD WINAPI ExitDeadManThreadProc(LPVOID /*param*/) noexcept {
         (void)liteshell::ime_compat::RestoreManagedImeAtRoot(HKEY_CURRENT_USER, true);
     }
 
+    liteshell::Logger::Instance().WriteCrashSummaryBestEffort(
+        "Exit dead-man switch triggered TerminateProcess");
     ::TerminateProcess(::GetCurrentProcess(), exit_code);
     return 0;
 }
@@ -961,14 +930,24 @@ int WINAPI wWinMain(
         return static_cast<int>(liteshell::HostExitCode::CleanExit);
     }
 
-    // 5. Initialize STA COM & OLE for main UI thread
+    // 5. Initialize per-process lightweight logger (primary Host instance only)
+    liteshell::Logger::Instance().Initialize(
+        L"LiteShell.Host",
+        liteshell::kHostLogFileName,
+        liteshell::kMaxHostLogBytes,
+        liteshell::Logger::ReadConfiguredLogLevelFromDisk());
+
+    // 6. Initialize STA COM & OLE for main UI thread
     const HRESULT ole_hr = ::OleInitialize(nullptr);
     const bool ole_initialized = SUCCEEDED(ole_hr);
+    if (!ole_initialized) {
+        LS_LOG_WARN("Host", "OleInitialize failed (hr=0x{:08X})", static_cast<uint32_t>(ole_hr));
+    }
 
     // Order system shutdown so user apps terminate before the shell host
     ::SetProcessShutdownParameters(0x100, SHUTDOWN_NORETRY);
 
-    // 6. Initialize & run ShellHostApp
+    // 7. Initialize & run ShellHostApp
     liteshell::host::ShellHostApp::SetExitDeadManSwitchCallback(&ArmProcessExitDeadManSwitch);
     uint32_t exit_code = liteshell::ToExitCodeValue(liteshell::HostExitCode::CleanExit);
     {
@@ -977,6 +956,7 @@ int WINAPI wWinMain(
             exit_code = app.RunMessageLoop();
             app.Shutdown();
         } else {
+            LS_LOG_ERROR("Host", "ShellHostApp::Initialize failed; requesting FallbackToExplorer");
             exit_code = liteshell::ToExitCodeValue(liteshell::HostExitCode::FallbackToExplorer);
         }
     }
@@ -1012,6 +992,9 @@ int WINAPI wWinMain(
     } else if (exit_code == liteshell::ToExitCodeValue(liteshell::HostExitCode::CleanExit)) {
         (void)liteshell::ime_compat::RestoreManagedImeAtRoot(HKEY_CURRENT_USER, true);
     }
+
+    LS_LOG_INFO("Host", "Process exiting (exit_code={})", exit_code);
+    liteshell::Logger::Instance().Shutdown();
 
     if (g_deadman_spawned.load(std::memory_order_acquire)) {
         // Bypass CRT exit() / DLL detach hangs when detached LaunchAsync threads are still blocked in DCOM.

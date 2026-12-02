@@ -1,4 +1,5 @@
 #include "os/pch.h"
+#include "common/Logger.h"
 #include "core/render/RenderEngine.h"
 
 namespace liteshell::core {
@@ -15,12 +16,14 @@ bool RenderEngine::Initialize(EventBus* event_bus) {
     event_bus_ = event_bus;
 
     if (!CreateIndependentFactories()) {
+        LS_LOG_ERROR("Render", "CreateIndependentFactories failed");
         return false;
     }
 
     {
         std::unique_lock lock(device_mutex_);
         if (!CreateGpuDevicePipeline()) {
+            LS_LOG_ERROR("Render", "CreateGpuDevicePipeline failed during Initialize");
             return false;
         }
     }
@@ -145,6 +148,7 @@ bool RenderEngine::CreateGpuDevicePipeline() {
     if (!force_warp_fallback_ && SUCCEEDED(hr) && d3d_device_) {
         using_warp_fallback_.store(false, std::memory_order_release);
     } else {
+        const HRESULT hw_hr = hr;
         hr = ::D3D11CreateDevice(
             nullptr,
             D3D_DRIVER_TYPE_WARP,
@@ -157,9 +161,20 @@ bool RenderEngine::CreateGpuDevicePipeline() {
             &achieved_level,
             &d3d_context_);
         if (FAILED(hr) || !d3d_device_) {
+            LS_LOG_ERROR(
+                "Render",
+                "D3D11CreateDevice failed (hw_hr=0x{:08X}, warp_hr=0x{:08X}, forced_warp={})",
+                static_cast<uint32_t>(hw_hr),
+                static_cast<uint32_t>(hr),
+                force_warp_fallback_);
             return false;
         }
         using_warp_fallback_.store(true, std::memory_order_release);
+        LS_LOG_WARN(
+            "Render",
+            "Using D3D11 WARP software fallback (hw_hr=0x{:08X}, forced_warp={})",
+            static_cast<uint32_t>(hw_hr),
+            force_warp_fallback_);
     }
 
     ComPtr<ID3D10Multithread> multithread;
@@ -169,6 +184,7 @@ bool RenderEngine::CreateGpuDevicePipeline() {
 
     hr = d3d_device_.As(&dxgi_device_);
     if (FAILED(hr) || !dxgi_device_) {
+        LS_LOG_ERROR("Render", "QueryInterface IDXGIDevice failed (hr=0x{:08X})", static_cast<uint32_t>(hr));
         ReleaseGpuDevicePipeline();
         return false;
     }
@@ -179,18 +195,31 @@ bool RenderEngine::CreateGpuDevicePipeline() {
     ComPtr<IDXGIAdapter> dxgi_adapter;
     hr = dxgi_device_->GetAdapter(&dxgi_adapter);
     if (FAILED(hr) || !dxgi_adapter) {
+        LS_LOG_ERROR("Render", "IDXGIDevice::GetAdapter failed (hr=0x{:08X})", static_cast<uint32_t>(hr));
         ReleaseGpuDevicePipeline();
         return false;
     }
 
+    DXGI_ADAPTER_DESC adapter_desc{};
+    if (SUCCEEDED(dxgi_adapter->GetDesc(&adapter_desc))) {
+        LS_LOG_INFO(
+            "Render",
+            "GPU pipeline ready: mode={} adapter=\"{}\" FL=0x{:X}",
+            using_warp_fallback_.load(std::memory_order_relaxed) ? "WARP" : "HW",
+            Logger::WideToUtf8(adapter_desc.Description),
+            static_cast<uint32_t>(achieved_level));
+    }
+
     hr = dxgi_adapter->GetParent(IID_PPV_ARGS(&dxgi_factory_));
     if (FAILED(hr) || !dxgi_factory_) {
+        LS_LOG_ERROR("Render", "IDXGIAdapter::GetParent(IDXGIFactory) failed (hr=0x{:08X})", static_cast<uint32_t>(hr));
         ReleaseGpuDevicePipeline();
         return false;
     }
 
     hr = d2d_factory_->CreateDevice(dxgi_device_.Get(), &d2d_device_);
     if (FAILED(hr) || !d2d_device_) {
+        LS_LOG_ERROR("Render", "ID2D1Factory::CreateDevice failed (hr=0x{:08X})", static_cast<uint32_t>(hr));
         ReleaseGpuDevicePipeline();
         return false;
     }
@@ -203,6 +232,7 @@ bool RenderEngine::CreateGpuDevicePipeline() {
         D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
         &shared_d2d_context_);
     if (FAILED(hr) || !shared_d2d_context_) {
+        LS_LOG_ERROR("Render", "ID2D1Device::CreateDeviceContext failed (hr=0x{:08X})", static_cast<uint32_t>(hr));
         ReleaseGpuDevicePipeline();
         return false;
     }
@@ -214,9 +244,16 @@ bool RenderEngine::CreateGpuDevicePipeline() {
     if (SUCCEEDED(hr) && dcomp_desktop_device_) {
         dcomp_desktop_device_.As(&dcomp_device_);
     } else {
-        ::DCompositionCreateDevice(
+        const HRESULT dcomp1_hr = ::DCompositionCreateDevice(
             dxgi_device_.Get(),
             IID_PPV_ARGS(&dcomp_device_));
+        if (FAILED(dcomp1_hr)) {
+            LS_LOG_WARN(
+                "Render",
+                "DirectComposition unavailable (dcomp2_hr=0x{:08X}, dcomp1_hr=0x{:08X})",
+                static_cast<uint32_t>(hr),
+                static_cast<uint32_t>(dcomp1_hr));
+        }
     }
 
     return true;
@@ -385,7 +422,7 @@ Result<ComPtr<IWICImagingFactory>> RenderEngine::CreateWorkerWicFactory() {
     return Result<ComPtr<IWICImagingFactory>>::Ok(std::move(factory));
 }
 
-bool RenderEngine::HandleDeviceLost(HRESULT /*reason_hr*/, uint64_t failed_generation_id) {
+bool RenderEngine::HandleDeviceLost(HRESULT reason_hr, uint64_t failed_generation_id) {
     if (!initialized_.load(std::memory_order_acquire)) {
         return false;
     }
@@ -445,21 +482,41 @@ bool RenderEngine::HandleDeviceLost(HRESULT /*reason_hr*/, uint64_t failed_gener
         });
 
         // Circuit breaker: if even WARP keeps losing surfaces in a storm, throttle rebuilds.
+        const HRESULT removed_reason =
+            (d3d_device_ != nullptr) ? d3d_device_->GetDeviceRemovedReason() : reason_hr;
         if (recent_recovery_ticks_ms_.size() >= kMaxRecoveriesPerWindow) {
             force_warp_fallback_ = true;
             if (!recent_recovery_ticks_ms_.empty() &&
                 now_tick >= recent_recovery_ticks_ms_.back() &&
                 (now_tick - recent_recovery_ticks_ms_.back()) < kStormThrottleCooldownMs) {
+                LS_LOG_WARN(
+                    "Render",
+                    "Device lost recovery throttled (reason=0x{:08X}, removed=0x{:08X}, recent={})",
+                    static_cast<uint32_t>(reason_hr),
+                    static_cast<uint32_t>(removed_reason),
+                    recent_recovery_ticks_ms_.size());
                 return false;
             }
         } else if (recent_recovery_ticks_ms_.size() >= kHardwareToWarpThreshold &&
                    !force_warp_fallback_) {
             // Hardware GPU driver reset >= 3 times within 10s: switch to WARP rasterizer.
+            LS_LOG_WARN(
+                "Render",
+                "Repeated GPU device loss ({} in 10s), switching to WARP fallback",
+                recent_recovery_ticks_ms_.size() + 1);
             force_warp_fallback_ = true;
         }
 
+        LS_LOG_WARN(
+            "Render",
+            "Rebuilding GPU device after loss (reason=0x{:08X}, removed=0x{:08X}, gen={})",
+            static_cast<uint32_t>(reason_hr),
+            static_cast<uint32_t>(removed_reason),
+            current_gen);
+
         if (!CreateGpuDevicePipeline()) {
             last_failed_recovery_tick_ms_ = ::GetTickCount64();
+            LS_LOG_ERROR("Render", "GPU device recovery failed");
             return false;
         }
 
@@ -468,6 +525,7 @@ bool RenderEngine::HandleDeviceLost(HRESULT /*reason_hr*/, uint64_t failed_gener
         last_successful_recovery_tick_ms_ = done_tick;
         recent_recovery_ticks_ms_.push_back(done_tick);
         new_generation = device_generation_id_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        LS_LOG_INFO("Render", "GPU device recovered (new_gen={})", new_generation);
     }
 
     // Notify internal synchronous listeners (e.g. BrushAndFontCache) first.

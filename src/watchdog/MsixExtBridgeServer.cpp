@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "common/Constants.h"
+#include "common/Logger.h"
 #include "common/ShellExtBridgeProtocol.h"
 #include "watchdog/ShellInstaller.h"
 
@@ -671,6 +672,7 @@ void MsixExtBridgeServer::Start() noexcept {
     }
     thread_ = ::CreateThread(nullptr, 0, &MsixExtBridgeServer::ThreadProc, this, 0, nullptr);
     if (thread_ == nullptr) {
+        LS_LOG_ERROR("MsixBridge", "CreateThread failed (err={})", static_cast<unsigned long>(::GetLastError()));
         ::CloseHandle(stop_event_);
         stop_event_ = nullptr;
     }
@@ -731,11 +733,13 @@ void MsixExtBridgeServer::RunLoop() noexcept {
         sd = nullptr;
     }
     if (pipe == INVALID_HANDLE_VALUE) {
+        LS_LOG_ERROR("MsixBridge", "CreateNamedPipeW failed (err={})", static_cast<unsigned long>(::GetLastError()));
         return;
     }
 
     HANDLE io_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (io_event == nullptr) {
+        LS_LOG_ERROR("MsixBridge", "CreateEventW(io_event) failed (err={})", static_cast<unsigned long>(::GetLastError()));
         ::CloseHandle(pipe);
         return;
     }

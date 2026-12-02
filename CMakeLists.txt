@@ -88,15 +88,21 @@ if(MSVC)
     # hot SIMD paths (e.g. DualTrackSearchEngine) use MSVC <immintrin.h> AVX2 intrinsics
     # guarded by runtime CPUID + OS XGETBV checks. ARM64 natively maps to NEON.
 
-    # Release optimization flags: intrinsic expansion, function-level & global data sections
+    # Release optimization flags: intrinsic expansion, function-level & global data sections,
+    # plus embedded C7 debug info (/Z7) so Release links clean external .pdb symbols without
+    # Ninja parallel vc140.pdb lock contention.
     add_compile_options(
         $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:/Oi>
         $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:/Gy>
         $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:/Gw>
+        $<$<CONFIG:Release,MinSizeRel>:/Z7>
     )
 
-    # Release linker flags: strip unreferenced symbols, fold identical COMDATs, reproducible builds
+    # Release linker flags: external PDB symbols (not packaged into release zips),
+    # strip unreferenced symbols, fold identical COMDATs, strip local PDB paths for /Brepro.
     add_link_options(
+        $<$<CONFIG:Release,MinSizeRel>:/DEBUG:FULL>
+        $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:/PDBALTPATH:%_PDB%>
         $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:/OPT:REF>
         $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:/OPT:ICF>
         $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:/Brepro>
