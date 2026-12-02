@@ -1914,7 +1914,7 @@ private:
             std::vector<InlineActionBtn> notif_hdr_btns;
             if (!app_cfg.flyouts.notification_muted_apps.empty()) {
                 InlineActionBtn clear_btn{};
-                clear_btn.label = std::wstring(TrZhEn(L"清空静音", L"Clear all"));
+                clear_btn.label = std::wstring(TrZhEn(L"清空屏蔽", L"Clear all"));
                 clear_btn.on_click = [this](const RectI&) {
                     if (!owner_ || !owner_->ctx_.configCenter) return;
                     auto cfg = owner_->ctx_.configCenter->GetConfig();
@@ -1931,16 +1931,35 @@ private:
             {
                 SettingRow r{};
                 r.kind = RowKind::Toggle;
-                r.title = std::wstring(TrZhEn(L"桌面弹窗通知", L"Desktop toast notifications"));
+                r.title = std::wstring(TrZhEn(L"通知提示音", L"Notification sound"));
                 r.subtitle = std::wstring(TrZhEn(
-                    L"接管系统 Toast 与托盘气泡通知",
-                    L"Handle system toasts & tray balloons"));
+                    L"弹出通知时播放 Windows 系统提示音（遵循系统声音方案与静音标记）",
+                    L"Play Windows notification sound on popups (respects sound scheme & silent flag)"));
                 r.height_dip = kCardRowTallHeightDip;
-                r.toggle_on = app_cfg.flyouts.notifications_enabled;
+                r.toggle_on = app_cfg.flyouts.notification_sound_enabled;
                 r.on_toggle = [this](bool on) {
                     if (!owner_ || !owner_->ctx_.configCenter) return;
                     auto cfg = owner_->ctx_.configCenter->GetConfig();
-                    cfg.flyouts.notifications_enabled = on;
+                    cfg.flyouts.notification_sound_enabled = on;
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.title = std::wstring(TrZhEn(L"勿扰模式", L"Do not disturb"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"隐藏通知弹窗与提示音，通知静默收纳到通知中心",
+                    L"Suppress toast banners & sounds; archive silently in Notification Center"));
+                r.height_dip = kCardRowTallHeightDip;
+                r.toggle_on = app_cfg.flyouts.notification_do_not_disturb;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.flyouts.notification_do_not_disturb = on;
                     (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
                     RebuildRows();
                 };
@@ -1950,10 +1969,10 @@ private:
             {
                 SettingRow r{};
                 r.kind = RowKind::TagChips;
-                r.title = std::wstring(TrZhEn(L"已静音应用", L"Muted apps"));
+                r.title = std::wstring(TrZhEn(L"已屏蔽应用", L"Blocked apps"));
                 r.subtitle = std::wstring(TrZhEn(
-                    L"暂无已静音应用（鼠标悬停通知卡片右上角可一键静音）",
-                    L"No muted apps (hover a toast card and click the mute icon)"));
+                    L"暂无已屏蔽应用（鼠标悬停通知卡片右上角可一键屏蔽）",
+                    L"No blocked apps (hover a notification card and click the block icon)"));
                 r.height_dip = kCardRowTallHeightDip;
                 for (const auto& muted_utf8 : app_cfg.flyouts.notification_muted_apps) {
                     if (muted_utf8.empty()) {

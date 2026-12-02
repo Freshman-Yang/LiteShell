@@ -34,6 +34,8 @@ enum class CalendarViewMode : uint8_t {
 class CalendarFlyoutWindow : public Win32Window {
 public:
     using VisibilityChangedCallback = std::function<void(bool visible, HMONITOR monitor)>;
+    using BoundsChangedCallback = std::function<void(const RectI& bounds_px, HMONITOR monitor, uint32_t dpi)>;
+    using CompanionContainsPointCallback = std::function<bool(PointI screen_pt)>;
 
     inline static constexpr float kFlyoutWidthDip = 360.0f;
     inline static constexpr float kCollapsedHeightDip = 88.0f;
@@ -56,6 +58,7 @@ public:
     [[nodiscard]] bool IsCollapsed() const noexcept { return is_collapsed_; }
     [[nodiscard]] CalendarViewMode GetViewMode() const noexcept { return view_mode_; }
     [[nodiscard]] HMONITOR GetActiveMonitor() const noexcept { return active_monitor_; }
+    [[nodiscard]] RectI GetTargetBoundsPx() const noexcept { return target_bounds_px_; }
     [[nodiscard]] uint64_t GetLastDeactivateTickMs() const noexcept { return last_deactivate_tick_ms_; }
     [[nodiscard]] PointI GetLastDeactivateCursorPt() const noexcept { return last_deactivate_cursor_pt_; }
 
@@ -75,6 +78,12 @@ public:
 
     void SetVisibilityChangedCallback(VisibilityChangedCallback callback) {
         visibility_changed_cb_ = std::move(callback);
+    }
+    void SetBoundsChangedCallback(BoundsChangedCallback callback) {
+        bounds_changed_cb_ = std::move(callback);
+    }
+    void SetCompanionContainsPointCallback(CompanionContainsPointCallback callback) {
+        companion_contains_pt_cb_ = std::move(callback);
     }
 
     // Month & selection navigation
@@ -204,6 +213,8 @@ private:
     std::wstring month_nav_title_text_;
 
     VisibilityChangedCallback visibility_changed_cb_;
+    BoundsChangedCallback bounds_changed_cb_;
+    CompanionContainsPointCallback companion_contains_pt_cb_;
 };
 
 } // namespace liteshell::modules

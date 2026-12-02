@@ -37,6 +37,8 @@ public:
     inline static constexpr size_t kMaxVisibleCards = 3;
     inline static constexpr size_t kMaxPendingQueue = 12;
 
+    using ToastConsumedCallback = std::function<void(const ShowNotificationToastEvent& data, bool app_muted)>;
+
     NotificationToastWindow();
     ~NotificationToastWindow() noexcept override;
 
@@ -46,6 +48,12 @@ public:
     void EnqueueNotification(const ShowNotificationToastEvent& event);
     void DismissByWinRtId(uint32_t winrt_id);
     void HideAllImmediate() noexcept;
+    void HideAllWithoutConsuming() noexcept;
+
+    void SetToastConsumedCallback(ToastConsumedCallback cb) {
+        toast_consumed_cb_ = std::move(cb);
+    }
+    void SetRetainOnTimeout(bool retain) noexcept { retain_on_timeout_ = retain; }
 
     [[nodiscard]] bool IsVisibleAny() const noexcept { return is_window_visible_; }
 
@@ -102,9 +110,10 @@ private:
     void RenderFrame();
     void TickAnimationAndTimers();
 
-    void BeginDismissCard(size_t index, bool user_clicked);
-    void FinalizeCardDismissal(ToastCard& card, bool user_clicked) noexcept;
+    void BeginDismissCard(size_t index, bool user_clicked, bool consume_in_store = true);
+    void FinalizeCardDismissal(ToastCard& card, bool user_clicked, bool consume_in_store = true) noexcept;
     void MuteAppFromCard(size_t index);
+    void PlayNotificationSoundIfAllowed(const ShowNotificationToastEvent& ev) noexcept;
 
     void UpdateHoverFromClientPx(PointI client_px);
     [[nodiscard]] std::pair<int32_t, CardHitPart> HitTestDip(PointF dip_pt) const noexcept;
@@ -126,8 +135,12 @@ private:
     float corner_radius_dip_ = 10.0f;
 
     bool notifications_enabled_ = true;
+    bool notification_sound_enabled_ = true;
+    bool retain_on_timeout_ = false;
     uint32_t notification_timeout_ms_ = 5000;
+    uint64_t last_sound_tick_ms_ = 0;
     std::vector<std::wstring> muted_apps_lower_;
+    ToastConsumedCallback toast_consumed_cb_;
 
     std::vector<ToastCard> visible_cards_;
     std::deque<ShowNotificationToastEvent> pending_queue_;

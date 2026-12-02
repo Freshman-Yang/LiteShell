@@ -20,6 +20,9 @@ struct SystemToastNotification {
     std::wstring body;
     std::wstring launch_args;     // <toast launch="..."> from wpndatabase.db
     std::wstring activation_type; // <toast activationType="..."> (e.g. "protocol")
+    bool audio_silent = false;    // <audio silent="true"/> from wpndatabase.db
+    std::wstring audio_src;       // <audio src="ms-winsoundevent:..."/> from wpndatabase.db
+    uint64_t created_filetime = 0; // UTC FILETIME (100ns ticks since 1601-01-01)
     DecodedIconBitmap app_icon;
 };
 

@@ -1,10 +1,13 @@
 #include "os/pch.h"
+#include "os/protocol/TrayProtocolParser.h"
 #include "os/services/BluetoothService.h"
 #include "os/services/NotificationListenerService.h"
+#include <cwctype>
 #include "FlyoutsModule.h"
 #include "CalendarFlyoutWindow.h"
 #include "MiniOsdOverlayWindow.h"
 #include "NotificationToastWindow.h"
+#include "NotificationCenterWindow.h"
 #include "QuickSettingsWindow.h"
 #include "RunDialogWindow.h"
 #include "OpenWithDialogWindow.h"
@@ -67,6 +70,7 @@ public:
         quick_settings_window_ = std::make_unique<QuickSettingsWindow>();
         mini_osd_window_ = std::make_unique<MiniOsdOverlayWindow>();
         notification_toast_window_ = std::make_unique<NotificationToastWindow>();
+        notification_center_window_ = std::make_unique<NotificationCenterWindow>();
         run_dialog_window_ = std::make_unique<RunDialogWindow>();
         open_with_window_ = std::make_unique<OpenWithDialogWindow>();
         settings_window_ = std::make_unique<SettingsDialogWindow>();
@@ -85,7 +89,30 @@ public:
         if (calendar_window_) {
             calendar_window_->Initialize(ctx_);
             calendar_window_->SetVisibilityChangedCallback([this](bool visible, HMONITOR mon) {
+                if (visible) {
+                    if (notification_toast_window_) {
+                        notification_toast_window_->HideAllWithoutConsuming();
+                    }
+                    if (notification_center_window_ && calendar_window_) {
+                        notification_center_window_->ShowDockedAbove(
+                            calendar_window_->GetTargetBoundsPx(),
+                            mon,
+                            calendar_window_->GetDpi());
+                    }
+                } else {
+                    if (notification_center_window_) {
+                        notification_center_window_->HidePanel();
+                    }
+                }
                 PublishVisibilityChanged(FlyoutKind::Calendar, visible, mon);
+            });
+            calendar_window_->SetBoundsChangedCallback([this](const RectI& bounds, HMONITOR mon, uint32_t dpi) {
+                if (notification_center_window_) {
+                    notification_center_window_->RepositionAbove(bounds, mon, dpi);
+                }
+            });
+            calendar_window_->SetCompanionContainsPointCallback([this](PointI pt) {
+                return notification_center_window_ && notification_center_window_->ContainsScreenPoint(pt);
             });
         }
 
@@ -103,6 +130,29 @@ public:
 
         if (notification_toast_window_) {
             notification_toast_window_->Initialize(ctx_);
+            notification_toast_window_->SetRetainOnTimeout(true);
+            notification_toast_window_->SetToastConsumedCallback(
+                [this](const ShowNotificationToastEvent& data, bool app_muted) {
+                    if (!notification_center_window_) {
+                        return;
+                    }
+                    if (app_muted) {
+                        notification_center_window_->RemoveAllFromApp(data.appId, data.appName);
+                    } else {
+                        notification_center_window_->RemoveByToastEvent(data);
+                    }
+                });
+        }
+
+        if (notification_center_window_) {
+            notification_center_window_->Initialize(ctx_);
+            notification_center_window_->SetRequestCloseAllCallback([this]() {
+                if (calendar_window_ && calendar_window_->IsFlyoutVisible()) {
+                    calendar_window_->HideFlyout(true);
+                } else if (notification_center_window_) {
+                    notification_center_window_->HidePanel();
+                }
+            });
         }
 
         if (run_dialog_window_) {
@@ -217,6 +267,9 @@ public:
             if (notification_toast_window_) {
                 notification_toast_window_->ApplyConfig(cfg.flyouts);
             }
+            if (notification_center_window_) {
+                notification_center_window_->ApplyConfig(cfg.flyouts);
+            }
             if (ctx_.radioService != nullptr && ctx_.radioService->IsRunning()) {
                 ctx_.radioService->RequestRefreshAsync();
             }
@@ -255,6 +308,9 @@ public:
             if (notification_toast_window_) {
                 notification_toast_window_->RefreshThemeAndMaterial();
             }
+            if (notification_center_window_) {
+                notification_center_window_->RefreshThemeAndMaterial();
+            }
             if (run_dialog_window_) {
                 run_dialog_window_->RefreshThemeAndMaterial();
             }
@@ -279,6 +335,9 @@ public:
         }
         if (notification_toast_window_) {
             notification_toast_window_->TrimResources();
+        }
+        if (notification_center_window_) {
+            notification_center_window_->TrimResources();
         }
         if (run_dialog_window_) {
             run_dialog_window_->TrimResources();
@@ -347,6 +406,10 @@ public:
         if (notification_toast_window_) {
             notification_toast_window_->Shutdown();
             notification_toast_window_.reset();
+        }
+        if (notification_center_window_) {
+            notification_center_window_->Shutdown();
+            notification_center_window_.reset();
         }
         if (quick_settings_window_) {
             quick_settings_window_->Shutdown();
@@ -453,6 +516,56 @@ private:
 
         show_notif_sub_ = ctx_.eventBus->SubscribeScoped<ShowNotificationToastEvent>(
             [this](const ShowNotificationToastEvent& ev) {
+                const bool is_internal = (ev.source == NotificationToastSource::InternalAction);
+                bool enabled = true;
+                bool dnd = false;
+                bool muted = false;
+                if (ctx_.configCenter != nullptr) {
+                    const auto cfg = ctx_.configCenter->GetConfig();
+                    enabled = cfg.flyouts.notifications_enabled;
+                    dnd = cfg.flyouts.notification_do_not_disturb;
+                    if (!is_internal && !cfg.flyouts.notification_muted_apps.empty()) {
+                        auto to_low = [](std::wstring_view sv) {
+                            std::wstring out;
+                            out.reserve(sv.size());
+                            for (wchar_t c : sv) {
+                                out.push_back(static_cast<wchar_t>(std::towlower(c)));
+                            }
+                            return out;
+                        };
+                        const std::wstring id_low = to_low(ev.appId);
+                        const std::wstring name_low = to_low(ev.appName);
+                        for (const auto& entry : cfg.flyouts.notification_muted_apps) {
+                            const std::wstring m = to_low(os::FileSystemUtils::Utf8ToWide(entry));
+                            if (!m.empty() && ((!id_low.empty() && id_low == m) || (!name_low.empty() && name_low == m))) {
+                                muted = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                const bool center_open =
+                    notification_center_window_ && notification_center_window_->IsPanelVisible();
+
+                // Record into Notification Center unless globally disabled or app-muted
+                if (notification_center_window_ && (is_internal || (enabled && !muted))) {
+                    notification_center_window_->RecordNotification(ev);
+                }
+
+                // Suppress floating toast & sound when DND is active or Notification Center is already open
+                if (!is_internal && enabled && !muted && (dnd || center_open)) {
+                    if (ev.source == NotificationToastSource::TrayBalloon) {
+                        os::TrayProtocolParser::DispatchBalloonEvent(
+                            ev.trayOwnerHwnd, ev.trayUid, ev.trayCallbackMsg,
+                            ev.trayVersion, NIN_BALLOONSHOW);
+                        os::TrayProtocolParser::DispatchBalloonEvent(
+                            ev.trayOwnerHwnd, ev.trayUid, ev.trayCallbackMsg,
+                            ev.trayVersion, NIN_BALLOONTIMEOUT);
+                    }
+                    return;
+                }
+
                 if (notification_toast_window_) {
                     notification_toast_window_->EnqueueNotification(ev);
                 }
@@ -462,6 +575,9 @@ private:
             [this](const DismissNotificationToastEvent& ev) {
                 if (notification_toast_window_) {
                     notification_toast_window_->DismissByWinRtId(ev.winrtId);
+                }
+                if (notification_center_window_) {
+                    notification_center_window_->RemoveByWinRtId(ev.winrtId);
                 }
             });
 
@@ -533,6 +649,9 @@ private:
                 if (notification_toast_window_) {
                     notification_toast_window_->RefreshThemeAndMaterial();
                 }
+                if (notification_center_window_) {
+                    notification_center_window_->RefreshThemeAndMaterial();
+                }
                 if (run_dialog_window_) {
                     run_dialog_window_->RefreshThemeAndMaterial();
                 }
@@ -557,6 +676,9 @@ private:
                 }
                 if (notification_toast_window_) {
                     notification_toast_window_->OnDeviceLostRecovered();
+                }
+                if (notification_center_window_) {
+                    notification_center_window_->OnDeviceLostRecovered();
                 }
                 if (run_dialog_window_) {
                     run_dialog_window_->OnDeviceLostRecovered();
@@ -1002,6 +1124,9 @@ private:
                     ev.body = std::move(notif.body);
                     ev.launchArgs = std::move(notif.launch_args);
                     ev.activationType = std::move(notif.activation_type);
+                    ev.audioSilent = notif.audio_silent;
+                    ev.audioSrc = std::move(notif.audio_src);
+                    ev.createdFileTime = notif.created_filetime;
                     if (notif.app_icon.IsValid()) {
                         ev.iconWidth = notif.app_icon.width;
                         ev.iconHeight = notif.app_icon.height;
@@ -1066,6 +1191,7 @@ private:
     std::unique_ptr<QuickSettingsWindow> quick_settings_window_;
     std::unique_ptr<MiniOsdOverlayWindow> mini_osd_window_;
     std::unique_ptr<NotificationToastWindow> notification_toast_window_;
+    std::unique_ptr<NotificationCenterWindow> notification_center_window_;
     std::unique_ptr<RunDialogWindow> run_dialog_window_;
     std::unique_ptr<OpenWithDialogWindow> open_with_window_;
     std::unique_ptr<SettingsDialogWindow> settings_window_;

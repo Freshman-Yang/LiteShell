@@ -32,6 +32,8 @@ add_library(LiteShell.Module.Flyouts STATIC
     MiniOsdOverlayWindow.cpp
     NotificationToastWindow.h
     NotificationToastWindow.cpp
+    NotificationCenterWindow.h
+    NotificationCenterWindow.cpp
     RunDialogWindow.h
     RunDialogWindow.cpp
     OpenWithDialogWindow.h
@@ -55,6 +57,7 @@ target_link_libraries(LiteShell.Module.Flyouts
     PRIVATE
         winhttp
         bcrypt
+        winmm
 )
 
 target_precompile_headers(LiteShell.Module.Flyouts REUSE_FROM LiteShell.OS)

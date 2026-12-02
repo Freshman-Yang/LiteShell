@@ -184,6 +184,23 @@ constexpr uint32_t kMaxDecodedLogoDim = 64;
         out = SystemToastNotification{};
         out.id = user_notif.Id();
 
+        try {
+            const auto dt = user_notif.CreationTime();
+            const int64_t ticks = dt.time_since_epoch().count();
+            if (ticks > 0) {
+                out.created_filetime = static_cast<uint64_t>(ticks);
+            }
+        } catch (...) {
+        }
+        if (out.created_filetime == 0) {
+            FILETIME ft{};
+            ::GetSystemTimeAsFileTime(&ft);
+            ULARGE_INTEGER uli{};
+            uli.LowPart = ft.dwLowDateTime;
+            uli.HighPart = ft.dwHighDateTime;
+            out.created_filetime = uli.QuadPart;
+        }
+
         winrt::Windows::ApplicationModel::AppInfo app_info{nullptr};
         try {
             app_info = user_notif.AppInfo();
@@ -531,6 +548,80 @@ void ParseToastRootAttributes(
     }
 }
 
+void ParseToastAudioAttributes(
+    std::string_view xml,
+    bool& out_silent,
+    std::wstring& out_src) {
+    size_t pos = 0;
+    while (pos < xml.size()) {
+        const size_t lt = xml.find('<', pos);
+        if (lt == std::string_view::npos || lt + 1 >= xml.size()) {
+            return;
+        }
+        if (xml.compare(lt, 4, "<!--") == 0) {
+            const size_t end = xml.find("-->", lt + 4);
+            if (end == std::string_view::npos) {
+                return;
+            }
+            pos = end + 3;
+            continue;
+        }
+        if (lt + 6 <= xml.size() && EqualsAsciiI(xml.substr(lt + 1, 5), "audio")) {
+            const size_t after = lt + 6;
+            if (after == xml.size() ||
+                xml[after] == ' ' || xml[after] == '\t' ||
+                xml[after] == '\r' || xml[after] == '\n' ||
+                xml[after] == '>' || xml[after] == '/') {
+                size_t i = after;
+                while (i < xml.size()) {
+                    while (i < xml.size() && (xml[i] == ' ' || xml[i] == '\t' || xml[i] == '\r' || xml[i] == '\n')) {
+                        ++i;
+                    }
+                    if (i >= xml.size() || xml[i] == '>' || xml[i] == '/') {
+                        return;
+                    }
+                    const size_t name_start = i;
+                    while (i < xml.size() &&
+                           xml[i] != '=' && xml[i] != '>' && xml[i] != '/' &&
+                           xml[i] != ' ' && xml[i] != '\t' && xml[i] != '\r' && xml[i] != '\n') {
+                        ++i;
+                    }
+                    const std::string_view attr_name = xml.substr(name_start, i - name_start);
+                    while (i < xml.size() && (xml[i] == ' ' || xml[i] == '\t' || xml[i] == '\r' || xml[i] == '\n')) {
+                        ++i;
+                    }
+                    if (i >= xml.size() || xml[i] != '=') {
+                        return;
+                    }
+                    ++i;
+                    while (i < xml.size() && (xml[i] == ' ' || xml[i] == '\t' || xml[i] == '\r' || xml[i] == '\n')) {
+                        ++i;
+                    }
+                    if (i >= xml.size() || (xml[i] != '"' && xml[i] != '\'')) {
+                        return;
+                    }
+                    const char quote = xml[i++];
+                    const size_t val_start = i;
+                    const size_t val_end = xml.find(quote, val_start);
+                    if (val_end == std::string_view::npos) {
+                        return;
+                    }
+                    const std::string_view raw_val = xml.substr(val_start, val_end - val_start);
+                    i = val_end + 1;
+
+                    if (EqualsAsciiI(attr_name, "silent")) {
+                        out_silent = EqualsAsciiI(raw_val, "true") || raw_val == "1";
+                    } else if (EqualsAsciiI(attr_name, "src")) {
+                        out_src = Utf8ToWideLocal(UnescapeXmlUtf8(raw_val));
+                    }
+                }
+                return;
+            }
+        }
+        pos = lt + 1;
+    }
+}
+
 class WpnPayloadReader {
 public:
     WpnPayloadReader() = default;
@@ -548,7 +639,9 @@ public:
         uint32_t notification_id,
         std::wstring& out_launch,
         std::wstring& out_activation_type,
-        std::wstring& out_primary_id) noexcept {
+        std::wstring& out_primary_id,
+        bool& out_audio_silent,
+        std::wstring& out_audio_src) noexcept {
         if (notification_id == 0 || !EnsureLoaded()) {
             return;
         }
@@ -580,12 +673,17 @@ public:
                     const void* payload_ptr = fn_column_blob_(stmt, 0);
                     const int payload_len = fn_column_bytes_(stmt, 0);
                     if (payload_ptr != nullptr && payload_len > 0 && payload_len <= 262144) {
+                        const std::string_view xml_sv(
+                            static_cast<const char*>(payload_ptr),
+                            static_cast<size_t>(payload_len));
                         ParseToastRootAttributes(
-                            std::string_view(
-                                static_cast<const char*>(payload_ptr),
-                                static_cast<size_t>(payload_len)),
+                            xml_sv,
                             out_launch,
                             out_activation_type);
+                        ParseToastAudioAttributes(
+                            xml_sv,
+                            out_audio_silent,
+                            out_audio_src);
                     }
 
                     const unsigned char* primary_ptr = fn_column_text_(stmt, 1);
@@ -1289,7 +1387,9 @@ struct NotificationListenerService::Impl {
                                 parsed.id,
                                 parsed.launch_args,
                                 parsed.activation_type,
-                                primary_id);
+                                primary_id,
+                                parsed.audio_silent,
+                                parsed.audio_src);
                             if (!primary_id.empty() &&
                                 !StartsWithWideI(primary_id, L"notifyicongeneratedaumid_") &&
                                 (parsed.app_id.empty() || parsed.app_id == parsed.app_name)) {

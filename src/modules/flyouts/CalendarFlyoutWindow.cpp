@@ -1375,6 +1375,9 @@ void CalendarFlyoutWindow::ShowFlyout(HMONITOR target_monitor, bool from_keyboar
     if (visibility_changed_cb_) {
         visibility_changed_cb_(true, active_monitor_);
     }
+    if (bounds_changed_cb_) {
+        bounds_changed_cb_(target_bounds_px_, active_monitor_, target_dpi);
+    }
 }
 
 void CalendarFlyoutWindow::HideFlyout(bool notify_bus) {
@@ -1592,6 +1595,10 @@ void CalendarFlyoutWindow::ApplyCollapseFrameGeometry(float progress) {
     } else {
         SetBounds(frame_bounds, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
         resize_and_paint();
+    }
+
+    if (is_flyout_visible_ && bounds_changed_cb_) {
+        bounds_changed_cb_(frame_bounds, active_monitor_, target_dpi);
     }
 }
 
@@ -2200,12 +2207,14 @@ std::optional<LRESULT> CalendarFlyoutWindow::HandleMessage(
                     ::GetCursorPos(&pt);
                     const PointI pt_i{pt.x, pt.y};
                     const bool in_flyout = GetWindowBounds().Contains(pt_i);
+                    const bool in_companion =
+                        companion_contains_pt_cb_ && companion_contains_pt_cb_(pt_i);
                     const bool on_taskbar = IsCursorOnTaskbarWindow(pt);
                     const bool in_anchor_btn =
                         !::IsRectEmpty(&last_anchor_button_rect_) &&
                         ::PtInRect(&last_anchor_button_rect_, pt) != FALSE;
 
-                    if (!in_flyout && !on_taskbar && !in_anchor_btn) {
+                    if (!in_flyout && !in_companion && !on_taskbar && !in_anchor_btn) {
                         last_deactivate_tick_ms_ = ::GetTickCount64();
                         last_deactivate_cursor_pt_ = pt_i;
                         last_deactivate_monitor_ = active_monitor_;

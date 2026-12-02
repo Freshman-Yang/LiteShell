@@ -273,6 +273,9 @@ struct ShowNotificationToastEvent {
     std::wstring body;
     std::wstring launchArgs;
     std::wstring activationType;
+    bool audioSilent{false};
+    std::wstring audioSrc;
+    uint64_t createdFileTime{0};
     int32_t iconWidth{0};
     int32_t iconHeight{0};
     uint64_t iconHash{0};

@@ -59,8 +59,10 @@ calendar_first_day_of_week = "monday"           # 日历首列星期: "monday" |
 osd_timeout_ms = 1500                           # 音量/亮度迷你 OSD 胶囊停留毫秒数
 osd_toast_timeout_ms = 3000                     # 壳层状态/报错提示 OSD 停留毫秒数
 notifications_enabled = true                    # 是否显示系统/应用弹窗通知 (Toast + 托盘气泡)
+notification_sound_enabled = true               # 是否在弹出通知时播放系统提示音
+notification_do_not_disturb = false             # 勿扰模式：隐藏弹窗与提示音，通知静默收入通知中心
 notification_timeout_ms = 5000                  # 弹窗通知默认自动消失毫秒数 (1500..30000)
-notification_muted_apps = []                    # 已静音屏蔽通知的应用标识 (AUMID 或进程名)
+notification_muted_apps = []                    # 已屏蔽通知的应用标识 (AUMID 或进程名)
 quick_settings_tile_order = ["wlan", "bluetooth", "hotspot", "airplane", "night_light", "keep_awake", "project", "cast", "energy_saver", "rotation_lock"]
 
 [file_manager]
@@ -1741,6 +1743,10 @@ bool ConfigCenter::ParseConfigTomlFile(
                 *fly, "osd_toast_timeout_ms", cfg.flyouts.osd_toast_timeout_ms, 1000, 15000, issue);
             cfg.flyouts.notifications_enabled = ReadBoolField(
                 *fly, "notifications_enabled", cfg.flyouts.notifications_enabled, issue);
+            cfg.flyouts.notification_sound_enabled = ReadBoolField(
+                *fly, "notification_sound_enabled", cfg.flyouts.notification_sound_enabled, issue);
+            cfg.flyouts.notification_do_not_disturb = ReadBoolField(
+                *fly, "notification_do_not_disturb", cfg.flyouts.notification_do_not_disturb, issue);
             cfg.flyouts.notification_timeout_ms = ReadClampedIntField<uint32_t>(
                 *fly, "notification_timeout_ms", cfg.flyouts.notification_timeout_ms, 1500, 30000, issue);
             if (const toml::node* muted_node = fly->get("notification_muted_apps")) {
@@ -3019,6 +3025,8 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         "osd_timeout_ms = {}\n"
         "osd_toast_timeout_ms = {}\n"
         "notifications_enabled = {}\n"
+        "notification_sound_enabled = {}\n"
+        "notification_do_not_disturb = {}\n"
         "notification_timeout_ms = {}\n"
         "notification_muted_apps = {}\n"
         "quick_settings_tile_order = {}\n\n"
@@ -3079,6 +3087,8 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         cfg.flyouts.osd_timeout_ms,
         cfg.flyouts.osd_toast_timeout_ms,
         cfg.flyouts.notifications_enabled,
+        cfg.flyouts.notification_sound_enabled,
+        cfg.flyouts.notification_do_not_disturb,
         cfg.flyouts.notification_timeout_ms,
         muted_apps_str,
         tile_order_str,

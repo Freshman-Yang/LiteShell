@@ -236,6 +236,15 @@ enum class StringId : uint16_t {
     OsdConfigReloadError,
     NotificationDefaultApp,
     NotificationMutedToastFmt,
+    NotificationCenterEmpty,
+    NotificationCenterEmptyDnd,
+    NotificationCenterClearAll,
+    NotificationCenterDndTooltipOn,
+    NotificationCenterDndTooltipOff,
+    NotificationCenterBlockAppTooltip,
+    NotificationCenterJustNow,
+    NotificationCenterMinutesAgoFmt,
+    NotificationCenterHoursAgoFmt,
 
     // Run Dialog (Win+R)
     RunDialogTitle,
@@ -327,7 +336,16 @@ inline constexpr std::array<LocalizedEntry, static_cast<size_t>(StringId::Count)
     // System & OSD Notifications
     LITESHELL_I18N_ENTRY("osd.config_reload_error", L"配置文件语法错误，已保留原配置", L"Configuration syntax error; previous settings kept"),
     LITESHELL_I18N_ENTRY("notif.default_app", L"系统通知", L"Notification"),
-    LITESHELL_I18N_ENTRY("notif.muted_toast_fmt", L"已屏蔽“{}”的通知", L"Muted notifications from '{}'"),
+    LITESHELL_I18N_ENTRY("notif.muted_toast_fmt", L"已屏蔽“{}”的通知", L"Blocked notifications from '{}'"),
+    LITESHELL_I18N_ENTRY("notif.center_empty", L"暂无新通知", L"No new notifications"),
+    LITESHELL_I18N_ENTRY("notif.center_empty_dnd", L"勿扰模式已开启", L"Do not disturb is on"),
+    LITESHELL_I18N_ENTRY("notif.center_clear_all", L"全部清除", L"Clear all"),
+    LITESHELL_I18N_ENTRY("notif.center_dnd_on", L"关闭勿扰模式", L"Turn off Do not disturb"),
+    LITESHELL_I18N_ENTRY("notif.center_dnd_off", L"开启勿扰模式", L"Turn on Do not disturb"),
+    LITESHELL_I18N_ENTRY("notif.center_block_app", L"屏蔽此应用通知", L"Block notifications from this app"),
+    LITESHELL_I18N_ENTRY("notif.just_now", L"刚刚", L"Just now"),
+    LITESHELL_I18N_ENTRY("notif.minutes_ago_fmt", L"{}分钟前", L"{}m ago"),
+    LITESHELL_I18N_ENTRY("notif.hours_ago_fmt", L"{}小时前", L"{}h ago"),
 
     // Run Dialog (Win+R)
     LITESHELL_I18N_ENTRY("run.title", L"运行", L"Run"),

@@ -3,8 +3,10 @@
 #include "os/protocol/TrayProtocolParser.h"
 #include "os/services/NotificationListenerService.h"
 #include "os/system/FileSystemUtils.h"
+#include "core/async/ThreadPool.h"
 #include "common/I18n.h"
 
+#include <mmsystem.h>
 #include <windowsx.h>
 #include <format>
 
@@ -23,6 +25,7 @@ constexpr float kIconRightGapDip = 12.0f;
 constexpr float kActionBtnSizeDip = 24.0f;
 constexpr float kActionBtnGapDip = 4.0f;
 constexpr float kHeaderHeightDip = 20.0f;
+constexpr uint64_t kSoundCooldownMs = 450;
 
 [[nodiscard]] std::wstring ToLowerWide(std::wstring_view sv) {
     std::wstring out;
@@ -31,6 +34,188 @@ constexpr float kHeaderHeightDip = 20.0f;
         out.push_back(static_cast<wchar_t>(std::towlower(ch)));
     }
     return out;
+}
+
+[[nodiscard]] bool StartsWithWideIgnoreCase(std::wstring_view s, std::wstring_view prefix) noexcept {
+    if (s.size() < prefix.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::towlower(s[i]) != std::towlower(prefix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool QueryRegDwordIfExists(
+    HKEY root,
+    const wchar_t* subkey,
+    const wchar_t* value_name,
+    DWORD& out_val) noexcept {
+    DWORD type = 0;
+    DWORD cb = sizeof(out_val);
+    const LSTATUS st = ::RegGetValueW(
+        root,
+        subkey,
+        value_name,
+        RRF_RT_REG_DWORD,
+        &type,
+        &out_val,
+        &cb);
+    return st == ERROR_SUCCESS;
+}
+
+enum class RegSoundLookup : uint8_t {
+    KeyMissing = 0,
+    ExplicitNone = 1,
+    HasPath = 2,
+};
+
+[[nodiscard]] RegSoundLookup QuerySoundEventWavPath(
+    std::wstring_view event_name,
+    std::wstring& out_path) {
+    std::wstring subkey = L"AppEvents\\Schemes\\Apps\\.Default\\";
+    subkey.append(event_name);
+    subkey.append(L"\\.Current");
+
+    HKEY key = nullptr;
+    if (::RegOpenKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS ||
+        key == nullptr) {
+        return RegSoundLookup::KeyMissing;
+    }
+
+    wchar_t buf[MAX_PATH * 2]{};
+    DWORD cb = sizeof(buf);
+    DWORD type = 0;
+    const LSTATUS st = ::RegQueryValueExW(
+        key,
+        nullptr,
+        nullptr,
+        &type,
+        reinterpret_cast<LPBYTE>(buf),
+        &cb);
+    ::RegCloseKey(key);
+
+    if (st != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
+        return RegSoundLookup::KeyMissing;
+    }
+
+    const size_t wchar_len = cb / sizeof(wchar_t);
+    size_t len = 0;
+    while (len < wchar_len && buf[len] != L'\0') {
+        ++len;
+    }
+    if (len == 0) {
+        return RegSoundLookup::ExplicitNone;
+    }
+
+    std::wstring raw(buf, len);
+    wchar_t expanded[MAX_PATH * 2]{};
+    const DWORD exp_n = ::ExpandEnvironmentStringsW(raw.c_str(), expanded, static_cast<DWORD>(std::size(expanded)));
+    if (exp_n > 0 && exp_n < std::size(expanded)) {
+        out_path.assign(expanded);
+    } else {
+        out_path = std::move(raw);
+    }
+
+    if (out_path.find(L'\\') == std::wstring::npos &&
+        out_path.find(L'/') == std::wstring::npos &&
+        out_path.find(L':') == std::wstring::npos) {
+        wchar_t win_dir[MAX_PATH]{};
+        const UINT n = ::GetWindowsDirectoryW(win_dir, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            std::wstring full(win_dir, n);
+            if (!full.empty() && full.back() != L'\\') {
+                full.push_back(L'\\');
+            }
+            full += L"Media\\";
+            full += out_path;
+            out_path = std::move(full);
+        }
+    }
+    return RegSoundLookup::HasPath;
+}
+
+[[nodiscard]] std::wstring ExtractWinSoundEventName(std::wstring_view audio_src) {
+    if (audio_src.empty()) {
+        return L"Notification.Default";
+    }
+    constexpr std::wstring_view kPrefix = L"ms-winsoundevent:";
+    std::wstring_view name = audio_src;
+    if (StartsWithWideIgnoreCase(name, kPrefix)) {
+        name.remove_prefix(kPrefix.size());
+    } else {
+        return L"Notification.Default";
+    }
+    if (name.empty() || name.size() > 64) {
+        return L"Notification.Default";
+    }
+    for (wchar_t ch : name) {
+        const bool ok =
+            (ch >= L'a' && ch <= L'z') ||
+            (ch >= L'A' && ch <= L'Z') ||
+            (ch >= L'0' && ch <= L'9') ||
+            ch == L'.' || ch == L'_';
+        if (!ok) {
+            return L"Notification.Default";
+        }
+    }
+    return std::wstring(name);
+}
+
+void PlaySystemNotificationSoundWorker(std::wstring app_id, std::wstring audio_src) noexcept {
+    // 1. Respect Windows global notification sound toggle if explicitly disabled
+    DWORD global_allow = 1;
+    if (QueryRegDwordIfExists(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings",
+            L"NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND",
+            global_allow) &&
+        global_allow == 0) {
+        return;
+    }
+
+    // 2. Respect per-app Windows notification sound setting if explicitly disabled
+    if (!app_id.empty() && app_id.size() <= 256 &&
+        app_id.find(L'\\') == std::wstring::npos &&
+        app_id.find(L'/') == std::wstring::npos) {
+        std::wstring app_key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\";
+        app_key += app_id;
+        DWORD enable_sound = 1;
+        if (QueryRegDwordIfExists(HKEY_CURRENT_USER, app_key.c_str(), L"EnableSound", enable_sound) &&
+            enable_sound == 0) {
+            return;
+        }
+    }
+
+    const std::wstring event_name = ExtractWinSoundEventName(audio_src);
+    std::wstring wav_path;
+    RegSoundLookup lookup = QuerySoundEventWavPath(event_name, wav_path);
+    if (lookup == RegSoundLookup::ExplicitNone) {
+        return; // User selected "(None)" in Windows Sound Scheme
+    }
+    if (lookup == RegSoundLookup::KeyMissing && event_name != L"Notification.Default") {
+        lookup = QuerySoundEventWavPath(L"Notification.Default", wav_path);
+        if (lookup == RegSoundLookup::ExplicitNone) {
+            return;
+        }
+    }
+    if (lookup == RegSoundLookup::KeyMissing) {
+        lookup = QuerySoundEventWavPath(L"SystemNotification", wav_path);
+        if (lookup == RegSoundLookup::ExplicitNone) {
+            return;
+        }
+    }
+
+    if (lookup == RegSoundLookup::HasPath && !wav_path.empty()) {
+        if (::PlaySoundW(wav_path.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT) != FALSE) {
+            return;
+        }
+    }
+
+    // Final fallback if custom path failed to load
+    (void)::PlaySoundW(L"SystemNotification", nullptr, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
 }
 
 } // namespace
@@ -52,7 +237,7 @@ bool NotificationToastWindow::Initialize(const ShellHostContext& ctx) {
 void NotificationToastWindow::Shutdown() noexcept {
     DisarmFrameTimer();
     for (auto& card : visible_cards_) {
-        FinalizeCardDismissal(card, false);
+        FinalizeCardDismissal(card, false, !retain_on_timeout_);
         card.icon_bitmap.Reset();
     }
     visible_cards_.clear();
@@ -68,6 +253,7 @@ void NotificationToastWindow::Shutdown() noexcept {
 
 void NotificationToastWindow::ApplyConfig(const FlyoutsConfig& cfg) {
     notifications_enabled_ = cfg.notifications_enabled;
+    notification_sound_enabled_ = cfg.notification_sound_enabled;
     notification_timeout_ms_ = std::clamp(cfg.notification_timeout_ms, 1500u, 30000u);
 
     muted_apps_lower_.clear();
@@ -193,7 +379,7 @@ void NotificationToastWindow::DismissByWinRtId(uint32_t winrt_id) {
         if (visible_cards_[i].data.source == NotificationToastSource::WinRtToast &&
             visible_cards_[i].data.winrtId == winrt_id) {
             visible_cards_[i].winrt_removed = true;
-            BeginDismissCard(i, false);
+            BeginDismissCard(i, false, false);
         }
     }
 }
@@ -201,7 +387,7 @@ void NotificationToastWindow::DismissByWinRtId(uint32_t winrt_id) {
 void NotificationToastWindow::HideAllImmediate() noexcept {
     DisarmFrameTimer();
     for (auto& card : visible_cards_) {
-        FinalizeCardDismissal(card, false);
+        FinalizeCardDismissal(card, false, !retain_on_timeout_);
         card.icon_bitmap.Reset();
     }
     visible_cards_.clear();
@@ -216,6 +402,54 @@ void NotificationToastWindow::HideAllImmediate() noexcept {
         Hide();
     }
     surface_.SuspendSurfaceResources();
+}
+
+void NotificationToastWindow::HideAllWithoutConsuming() noexcept {
+    DisarmFrameTimer();
+    for (auto& card : visible_cards_) {
+        FinalizeCardDismissal(card, false, false);
+        card.icon_bitmap.Reset();
+    }
+    visible_cards_.clear();
+    pending_queue_.clear();
+    hovered_card_index_ = -1;
+    hovered_part_ = CardHitPart::None;
+    pressed_card_index_ = -1;
+    pressed_part_ = CardHitPart::None;
+    tracking_mouse_leave_ = false;
+    if (is_window_visible_) {
+        is_window_visible_ = false;
+        Hide();
+    }
+    surface_.SuspendSurfaceResources();
+}
+
+void NotificationToastWindow::PlayNotificationSoundIfAllowed(
+    const ShowNotificationToastEvent& ev) noexcept {
+    if (!notification_sound_enabled_ || ev.audioSilent) {
+        return;
+    }
+    if (ev.source == NotificationToastSource::TrayBalloon &&
+        (ev.infoFlags & NIIF_NOSOUND) != 0) {
+        return;
+    }
+
+    const uint64_t now = ::GetTickCount64();
+    if (last_sound_tick_ms_ != 0 && now >= last_sound_tick_ms_ &&
+        (now - last_sound_tick_ms_) < kSoundCooldownMs) {
+        return;
+    }
+    last_sound_tick_ms_ = now;
+
+    std::wstring app_id = ev.appId;
+    std::wstring audio_src = ev.audioSrc;
+    if (ctx_.threadPool != nullptr && ctx_.threadPool->IsRunning()) {
+        ctx_.threadPool->PostMta([app_id = std::move(app_id), audio_src = std::move(audio_src)]() mutable {
+            PlaySystemNotificationSoundWorker(std::move(app_id), std::move(audio_src));
+        });
+    } else {
+        PlaySystemNotificationSoundWorker(std::move(app_id), std::move(audio_src));
+    }
 }
 
 bool NotificationToastWindow::EnsureWindowAndSurface() {
@@ -293,6 +527,7 @@ void NotificationToastWindow::PumpQueueIntoVisible() {
         card.remaining_ms = notification_timeout_ms_;
 
         // Newest card enters at the bottom (index 0 = oldest/top, back() = newest/bottom)
+        PlayNotificationSoundIfAllowed(card.data);
         visible_cards_.push_back(std::move(card));
         added_any = true;
     }
@@ -436,12 +671,15 @@ void NotificationToastWindow::ResizeAndPositionWindow() {
     }
 }
 
-void NotificationToastWindow::BeginDismissCard(size_t index, bool user_clicked) {
+void NotificationToastWindow::BeginDismissCard(
+    size_t index,
+    bool user_clicked,
+    bool consume_in_store) {
     if (index >= visible_cards_.size()) {
         return;
     }
     ToastCard& card = visible_cards_[index];
-    FinalizeCardDismissal(card, user_clicked);
+    FinalizeCardDismissal(card, user_clicked, consume_in_store);
 
     if (card.anim_state != CardAnimState::Exiting) {
         card.anim_state = CardAnimState::Exiting;
@@ -452,7 +690,8 @@ void NotificationToastWindow::BeginDismissCard(size_t index, bool user_clicked) 
 
 void NotificationToastWindow::FinalizeCardDismissal(
     ToastCard& card,
-    bool user_clicked) noexcept {
+    bool user_clicked,
+    bool consume_in_store) noexcept {
     if (card.data.source == NotificationToastSource::TrayBalloon) {
         if (!card.tray_notified_end) {
             card.tray_notified_end = true;
@@ -464,11 +703,18 @@ void NotificationToastWindow::FinalizeCardDismissal(
                 user_clicked ? NIN_BALLOONUSERCLICK : NIN_BALLOONTIMEOUT);
         }
     } else if (card.data.source == NotificationToastSource::WinRtToast) {
-        if (!card.winrt_removed) {
+        if (consume_in_store && !card.winrt_removed) {
             card.winrt_removed = true;
             if (ctx_.notificationService != nullptr && card.data.winrtId != 0) {
                 ctx_.notificationService->RemoveNotificationAsync(card.data.winrtId);
             }
+        }
+    }
+
+    if (consume_in_store && toast_consumed_cb_) {
+        try {
+            toast_consumed_cb_(card.data, false);
+        } catch (...) {
         }
     }
 }
@@ -521,10 +767,18 @@ void NotificationToastWindow::MuteAppFromCard(size_t index) {
         }
     }
 
+    // Notify center so muted app's archived history items are cleared too
+    if (toast_consumed_cb_) {
+        try {
+            toast_consumed_cb_(visible_cards_[index].data, true);
+        } catch (...) {
+        }
+    }
+
     // Dismiss all visible cards from this app
     for (size_t i = 0; i < visible_cards_.size(); ++i) {
         if (i == index || IsAppMuted(visible_cards_[i].data.appId, visible_cards_[i].data.appName)) {
-            BeginDismissCard(i, false);
+            BeginDismissCard(i, false, true);
         }
     }
 
@@ -601,7 +855,7 @@ void NotificationToastWindow::TickAnimationAndTimers() {
         }
 
         if (card.anim_state == CardAnimState::Exiting) {
-            FinalizeCardDismissal(card, false);
+            FinalizeCardDismissal(card, false, false);
             visible_cards_.erase(visible_cards_.begin() + static_cast<std::ptrdiff_t>(i));
             removed_any = true;
             needs_repaint = true;
@@ -613,7 +867,7 @@ void NotificationToastWindow::TickAnimationAndTimers() {
         if (!is_hovered) {
             if (card.remaining_ms <= dt_ms) {
                 card.remaining_ms = 0;
-                FinalizeCardDismissal(card, false);
+                FinalizeCardDismissal(card, false, !retain_on_timeout_);
                 visible_cards_.erase(visible_cards_.begin() + static_cast<std::ptrdiff_t>(i));
                 removed_any = true;
                 needs_repaint = true;

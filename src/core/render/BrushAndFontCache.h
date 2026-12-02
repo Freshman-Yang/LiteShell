@@ -179,6 +179,8 @@ enum class FluentIconGlyph : wchar_t {
     ErrorBadge         = 0xEA39,
     Ringer             = 0xEA8F,
     RingerSilent       = 0xE7ED,
+    BellOutline        = 0xF2A3, // Win11 Segoe Fluent Icons hollow notification bell
+    BellFilled         = 0xF2A5, // Win11 Segoe Fluent Icons filled notification bell
     RedEye             = 0xE7B3,
     Hide               = 0xED1A,
     Headphone          = 0xE7F6,
