@@ -36,6 +36,21 @@ struct WindowCompositionAttribData {
 using SetWindowCompositionAttributeFn = BOOL(WINAPI*)(HWND, WindowCompositionAttribData*);
 using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
 
+[[nodiscard]] bool IsWindowThreadResponsiveForAttach(HWND hwnd) noexcept {
+    if (hwnd == nullptr || !::IsWindow(hwnd) || ::IsHungAppWindow(hwnd)) {
+        return false;
+    }
+    DWORD_PTR probe_res = 0;
+    return ::SendMessageTimeoutW(
+               hwnd,
+               WM_NULL,
+               0,
+               0,
+               SMTO_ABORTIFHUNG | SMTO_BLOCK,
+               30,
+               &probe_res) != 0;
+}
+
 SetWindowCompositionAttributeFn GetSetWindowCompositionAttributeFn() noexcept {
     static const auto fn = []() noexcept -> SetWindowCompositionAttributeFn {
         HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
@@ -270,7 +285,7 @@ bool Win32Window::ForceActivateWindow(HWND hwnd) noexcept {
     const DWORD fg_tid = (fg != nullptr) ? ::GetWindowThreadProcessId(fg, nullptr) : 0;
     const DWORD cur_tid = ::GetCurrentThreadId();
     bool attached = false;
-    if (fg_tid != 0 && fg_tid != cur_tid) {
+    if (fg_tid != 0 && fg_tid != cur_tid && IsWindowThreadResponsiveForAttach(fg)) {
         attached = (::AttachThreadInput(fg_tid, cur_tid, TRUE) != FALSE);
     }
 

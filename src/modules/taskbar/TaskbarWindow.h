@@ -173,6 +173,7 @@ private:
     void CollapseTaskbarIfAllowed();
 
     void PaintTaskbarFrame();
+    void RequestCoalescedPaint();
     void PaintHalfHiddenCollapsedContent(const ui::PaintContext& paint_ctx);
     void PaintBuiltInStatusFallback(const ui::PaintContext& paint_ctx);
 
@@ -233,7 +234,9 @@ private:
     Microsoft::WRL::ComPtr<IDropTarget> ole_drop_target_;
 
     bool frame_timer_running_ = false;
+    bool deferred_paint_pending_ = false;
     uint64_t last_frame_tick_ms_ = 0;
+    uint64_t last_paint_tick_ms_ = 0;
 };
 
 } // namespace liteshell::modules::taskbar

@@ -675,7 +675,7 @@ void TaskbarWindow::RefreshAppGroups() {
 
     EvaluatePinOpenStateMachine();
     StartOrStopFrameTimer();
-    PaintTaskbarFrame();
+    RequestCoalescedPaint();
 }
 
 void TaskbarWindow::AttachStatusAreaWidget(const ui::Widget::Ptr& status_widget) {
@@ -1194,10 +1194,26 @@ void TaskbarWindow::UpdateWindowBoundsForState(bool animate) {
 // Rendering: Full Mode, Half-Hidden Pill Handle & Compact Right Status
 // ============================================================================
 
-void TaskbarWindow::PaintTaskbarFrame() {
+void TaskbarWindow::RequestCoalescedPaint() {
     if (!IsValid() || is_fullscreen_retreated_) {
         return;
     }
+    const uint64_t now_ms = ::GetTickCount64();
+    if (last_paint_tick_ms_ == 0 || now_ms < last_paint_tick_ms_ ||
+        (now_ms - last_paint_tick_ms_) >= 16) {
+        PaintTaskbarFrame();
+        return;
+    }
+    deferred_paint_pending_ = true;
+    StartOrStopFrameTimer();
+}
+
+void TaskbarWindow::PaintTaskbarFrame() {
+    deferred_paint_pending_ = false;
+    if (!IsValid() || is_fullscreen_retreated_) {
+        return;
+    }
+    last_paint_tick_ms_ = ::GetTickCount64();
 
     if (visibility_mode_ == os::TaskbarVisibilityMode::AutoHide && !is_expanded_) {
         // 2px wake strip is nearly transparent
@@ -1398,7 +1414,8 @@ void TaskbarWindow::StartOrStopFrameTimer() {
         !is_display_off_ &&
         IsVisible() &&
         occlusion_state_ != events::OcclusionState::FullscreenExclusiveGame &&
-        (widget_host_.GetAnimations().HasActiveAnimations() ||
+        (deferred_paint_pending_ ||
+         widget_host_.GetAnimations().HasActiveAnimations() ||
          (widget_host_.GetTooltipOverlay() &&
           widget_host_.GetTooltipOverlay()->HasPendingTimer()) ||
          (app_strip_ && app_strip_->NeedsFrameTick()) ||
@@ -1436,7 +1453,7 @@ void TaskbarWindow::OnFrameTimerTick() {
         dirty = true;
     }
 
-    if (dirty || surface_.HasDirtyRegion()) {
+    if (dirty || deferred_paint_pending_ || surface_.HasDirtyRegion()) {
         PaintTaskbarFrame();
     }
 

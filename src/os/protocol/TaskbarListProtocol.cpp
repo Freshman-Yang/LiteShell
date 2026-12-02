@@ -433,7 +433,7 @@ void TaskbarListProtocol::ApplyParsedEvent(
 
     if (auto* state = TryGetOrCreateEntry(ev.hwnd)) {
         switch (ev.command) {
-            case TaskbarListCommand::SetProgressValue:
+            case TaskbarListCommand::SetProgressValue: {
                 state->completed = ev.completed;
                 state->total = ev.total;
                 state->normalized_ratio = ev.progress_ratio;
@@ -442,10 +442,33 @@ void TaskbarListProtocol::ApplyParsedEvent(
                     state->state = TaskbarProgressState::Normal;
                 }
                 ev.progress_state = state->state;
+                const float delta = state->normalized_ratio - state->last_notified_ratio;
+                const float abs_delta = (delta < 0.0f) ? -delta : delta;
+                const bool at_new_endpoint =
+                    (state->normalized_ratio == 0.0f || state->normalized_ratio == 1.0f) &&
+                    state->normalized_ratio != state->last_notified_ratio;
+                if (state->last_notified_ratio >= 0.0f &&
+                    state->state == state->last_notified_state &&
+                    !at_new_endpoint &&
+                    abs_delta < 0.005f) {
+                    return;
+                }
+                state->last_notified_state = state->state;
+                state->last_notified_ratio = state->normalized_ratio;
                 break;
+            }
 
             case TaskbarListCommand::SetProgressState:
+                if (state->state == ev.progress_state &&
+                    state->last_notified_state == ev.progress_state &&
+                    state->last_notified_ratio >= 0.0f) {
+                    return;
+                }
                 state->state = ev.progress_state;
+                state->last_notified_state = state->state;
+                if (state->last_notified_ratio < 0.0f) {
+                    state->last_notified_ratio = state->normalized_ratio;
+                }
                 ev.completed = state->completed;
                 ev.total = state->total;
                 ev.progress_ratio = state->normalized_ratio;
@@ -457,16 +480,30 @@ void TaskbarListProtocol::ApplyParsedEvent(
                 break;
 
             case TaskbarListCommand::SetThumbnailTooltip:
+                if (state->thumbnail_tooltip == ev.text) {
+                    return;
+                }
                 state->thumbnail_tooltip = ev.text;
                 break;
 
-            case TaskbarListCommand::SetThumbnailClip:
+            case TaskbarListCommand::SetThumbnailClip: {
+                const bool same_clip =
+                    (!ev.has_clip_rect && !state->thumbnail_clip.has_value()) ||
+                    (ev.has_clip_rect && state->thumbnail_clip.has_value() &&
+                     state->thumbnail_clip->left == ev.clip_rect.left &&
+                     state->thumbnail_clip->top == ev.clip_rect.top &&
+                     state->thumbnail_clip->right == ev.clip_rect.right &&
+                     state->thumbnail_clip->bottom == ev.clip_rect.bottom);
+                if (same_clip) {
+                    return;
+                }
                 if (ev.has_clip_rect) {
                     state->thumbnail_clip = ev.clip_rect;
                 } else {
                     state->thumbnail_clip.reset();
                 }
                 break;
+            }
 
             default:
                 break;

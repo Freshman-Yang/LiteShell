@@ -1,5 +1,9 @@
 #include "ThumbnailPeekFlyout.h"
 
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 #include "common/Constants.h"
 #include "common/I18n.h"
 #include "core/config/ThemeManager.h"
@@ -1082,6 +1086,16 @@ private:
 // ThumbnailPeekFlyout Implementation
 // ============================================================================
 
+struct ThumbnailPeekFlyout::AsyncSnapshotWorker {
+    std::mutex mutex;
+    std::condition_variable cv;
+    HWND pending_hwnd = nullptr;
+    bool stop = false;
+    bool thread_started = false;
+    EventBus* event_bus = nullptr;
+    ThumbnailPeekFlyout* owner = nullptr;
+};
+
 ThumbnailPeekFlyout::ThumbnailPeekFlyout() = default;
 
 ThumbnailPeekFlyout::~ThumbnailPeekFlyout() noexcept {
@@ -1180,6 +1194,17 @@ bool ThumbnailPeekFlyout::EnsureOverlayWindow() {
 
 void ThumbnailPeekFlyout::Shutdown() noexcept {
     hover_changed_cb_ = nullptr;
+    if (snapshot_worker_) {
+        {
+            std::lock_guard<std::mutex> lock(snapshot_worker_->mutex);
+            snapshot_worker_->stop = true;
+            snapshot_worker_->pending_hwnd = nullptr;
+            snapshot_worker_->owner = nullptr;
+            snapshot_worker_->event_bus = nullptr;
+        }
+        snapshot_worker_->cv.notify_all();
+        snapshot_worker_.reset();
+    }
     DismissImmediately();
     dismiss_all_sub_.Reset();
     flyout_vis_sub_.Reset();
@@ -1326,8 +1351,8 @@ void ThumbnailPeekFlyout::DismissImmediately() noexcept {
 // ============================================================================
 
 void ThumbnailPeekFlyout::CapturePreMinimizeSnapshot(HWND hwnd) {
-    if (!hwnd || !::IsWindow(hwnd) || ::IsIconic(hwnd) || !::IsWindowVisible(hwnd) ||
-        ::IsHungAppWindow(hwnd)) {
+    if (!ctx_.eventBus || !hwnd || !::IsWindow(hwnd) || ::IsIconic(hwnd) ||
+        !::IsWindowVisible(hwnd) || ::IsHungAppWindow(hwnd)) {
         return;
     }
 
@@ -1350,125 +1375,221 @@ void ThumbnailPeekFlyout::CapturePreMinimizeSnapshot(HWND hwnd) {
         }
     }
 
-    // Critical hung-window firewall: PrintWindow synchronously dispatches WM_PRINT without timeout.
-    // Probe message queue liveness with a 25ms WM_NULL timeout before calling PrintWindow!
-    DWORD_PTR probe_res = 0;
-    if (::SendMessageTimeoutW(
-            hwnd,
-            WM_NULL,
-            0,
-            0,
-            SMTO_ABORTIFHUNG | SMTO_NORMAL,
-            25,
-            &probe_res) == 0) {
-        return;
+    if (!snapshot_worker_) {
+        snapshot_worker_ = std::make_shared<AsyncSnapshotWorker>();
     }
 
-    // Downscale snapshot to preview resolution (480x270 max, saving 75% CPU memory vs 960x540 while keeping ~200x120 DIP preview cards crisp)
-    constexpr int32_t kMaxSnapWidth = 480;
-    constexpr int32_t kMaxSnapHeight = 270;
-    constexpr size_t kMaxPreMinimizeSnapshots = 8;
-
-    const float scale_x = static_cast<float>(kMaxSnapWidth) / static_cast<float>(src_w);
-    const float scale_y = static_cast<float>(kMaxSnapHeight) / static_cast<float>(src_h);
-    const float scale = (std::min)(1.0f, (std::min)(scale_x, scale_y));
-    const int32_t dst_w = (std::max)(16, static_cast<int32_t>(std::lround(src_w * scale)));
-    const int32_t dst_h = (std::max)(16, static_cast<int32_t>(std::lround(src_h * scale)));
-
-    HDC screen_dc = ::GetDC(nullptr);
-    if (!screen_dc) {
-        return;
-    }
-
-    HDC full_dc = ::CreateCompatibleDC(screen_dc);
-    HBITMAP full_bmp = ::CreateCompatibleBitmap(screen_dc, src_w, src_h);
-    HGDIOBJ old_full = ::SelectObject(full_dc, full_bmp);
-
-    BOOL captured = ::PrintWindow(hwnd, full_dc, PW_RENDERFULLCONTENT);
-    if (!captured) {
-        HDC win_dc = ::GetWindowDC(hwnd);
-        if (win_dc) {
-            captured = ::BitBlt(full_dc, 0, 0, src_w, src_h, win_dc, 0, 0, SRCCOPY);
-            ::ReleaseDC(hwnd, win_dc);
+    bool should_start_thread = false;
+    {
+        std::lock_guard<std::mutex> lock(snapshot_worker_->mutex);
+        if (snapshot_worker_->stop) {
+            return;
+        }
+        snapshot_worker_->owner = this;
+        snapshot_worker_->event_bus = ctx_.eventBus;
+        snapshot_worker_->pending_hwnd = hwnd;
+        if (!snapshot_worker_->thread_started) {
+            snapshot_worker_->thread_started = true;
+            should_start_thread = true;
         }
     }
 
-    if (captured) {
-        BITMAPINFO bmi{};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = dst_w;
-        bmi.bmiHeader.biHeight = -dst_h; // top-down DIB
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
+    if (should_start_thread) {
+        std::shared_ptr<AsyncSnapshotWorker> state = snapshot_worker_;
+        std::thread([state]() {
+            constexpr int32_t kMaxSnapWidth = 480;
+            constexpr int32_t kMaxSnapHeight = 270;
 
-        void* dib_bits = nullptr;
-        HDC scaled_dc = ::CreateCompatibleDC(screen_dc);
-        HBITMAP scaled_bmp = ::CreateDIBSection(
-            screen_dc, &bmi, DIB_RGB_COLORS, &dib_bits, nullptr, 0);
-        if (scaled_bmp != nullptr && dib_bits != nullptr) {
-            HGDIOBJ old_scaled = ::SelectObject(scaled_dc, scaled_bmp);
-            ::SetStretchBltMode(scaled_dc, HALFTONE);
-            ::StretchBlt(scaled_dc, 0, 0, dst_w, dst_h, full_dc, 0, 0, src_w, src_h, SRCCOPY);
-            ::GdiFlush();
-
-            const size_t byte_count = static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4u;
-            CachedWindowSnapshot snap{};
-            snap.width = static_cast<uint32_t>(dst_w);
-            snap.height = static_cast<uint32_t>(dst_h);
-            snap.normal_screen_rect = current_bounds;
-            snap.captured_tick_ms = now_ms;
-            snap.pixels_pbgra.resize(byte_count);
-            std::memcpy(snap.pixels_pbgra.data(), dib_bits, byte_count);
-
-            // Ensure alpha channel is opaque for GDI-captured RGB pixels
-            uint8_t* px = snap.pixels_pbgra.data();
-            for (size_t i = 0; i < byte_count; i += 4) {
-                px[i + 3] = 255;
-            }
-
-            // Defer GPU ID2D1Bitmap1 upload until ThumbnailPeekFlyout is actually opened!
-            if (is_open_ && ctx_.renderEngine) {
-                auto gpu_res = ctx_.renderEngine->CreateBitmapFromMemory(
-                    snap.width,
-                    snap.height,
-                    snap.width * 4u,
-                    snap.pixels_pbgra.data());
-                if (gpu_res.IsOk()) {
-                    snap.gpu_bitmap = std::move(gpu_res.Value());
+            for (;;) {
+                HWND target_hwnd = nullptr;
+                {
+                    std::unique_lock<std::mutex> lock(state->mutex);
+                    state->cv.wait(lock, [&state]() {
+                        return state->stop || state->pending_hwnd != nullptr;
+                    });
+                    if (state->stop) {
+                        return;
+                    }
+                    target_hwnd = state->pending_hwnd;
+                    state->pending_hwnd = nullptr;
                 }
-            }
 
-            for (auto it = snapshot_cache_.begin(); it != snapshot_cache_.end();) {
-                if (!::IsWindow(it->first)) {
-                    it = snapshot_cache_.erase(it);
-                } else {
-                    ++it;
+                if (!target_hwnd || !::IsWindow(target_hwnd) || ::IsIconic(target_hwnd) ||
+                    !::IsWindowVisible(target_hwnd) || ::IsHungAppWindow(target_hwnd)) {
+                    continue;
                 }
-            }
 
-            if (snapshot_cache_.find(hwnd) == snapshot_cache_.end() &&
-                snapshot_cache_.size() >= kMaxPreMinimizeSnapshots) {
-                auto oldest_it = snapshot_cache_.begin();
-                for (auto it = snapshot_cache_.begin(); it != snapshot_cache_.end(); ++it) {
-                    if (it->second.captured_tick_ms < oldest_it->second.captured_tick_ms) {
-                        oldest_it = it;
+                RECT rc{};
+                if (!::GetWindowRect(target_hwnd, &rc)) {
+                    continue;
+                }
+                const int32_t cap_src_w = rc.right - rc.left;
+                const int32_t cap_src_h = rc.bottom - rc.top;
+                if (cap_src_w <= 16 || cap_src_h <= 16) {
+                    continue;
+                }
+
+                // Probe message queue liveness off the UI thread before PrintWindow.
+                // Even if target stalls after WM_NULL, only this detached worker blocks.
+                DWORD_PTR probe_res = 0;
+                if (::SendMessageTimeoutW(
+                        target_hwnd,
+                        WM_NULL,
+                        0,
+                        0,
+                        SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                        25,
+                        &probe_res) == 0) {
+                    continue;
+                }
+
+                const float scale_x = static_cast<float>(kMaxSnapWidth) / static_cast<float>(cap_src_w);
+                const float scale_y = static_cast<float>(kMaxSnapHeight) / static_cast<float>(cap_src_h);
+                const float scale = (std::min)(1.0f, (std::min)(scale_x, scale_y));
+                const int32_t dst_w = (std::max)(16, static_cast<int32_t>(std::lround(cap_src_w * scale)));
+                const int32_t dst_h = (std::max)(16, static_cast<int32_t>(std::lround(cap_src_h * scale)));
+
+                HDC screen_dc = ::GetDC(nullptr);
+                if (!screen_dc) {
+                    continue;
+                }
+
+                HDC full_dc = ::CreateCompatibleDC(screen_dc);
+                HBITMAP full_bmp = ::CreateCompatibleBitmap(screen_dc, cap_src_w, cap_src_h);
+                HGDIOBJ old_full = ::SelectObject(full_dc, full_bmp);
+
+                BOOL captured = ::PrintWindow(target_hwnd, full_dc, PW_RENDERFULLCONTENT);
+                if (!captured) {
+                    HDC win_dc = ::GetWindowDC(target_hwnd);
+                    if (win_dc) {
+                        captured = ::BitBlt(full_dc, 0, 0, cap_src_w, cap_src_h, win_dc, 0, 0, SRCCOPY);
+                        ::ReleaseDC(target_hwnd, win_dc);
                     }
                 }
-                snapshot_cache_.erase(oldest_it);
-            }
-            snapshot_cache_[hwnd] = std::move(snap);
 
-            ::SelectObject(scaled_dc, old_scaled);
-            ::DeleteObject(scaled_bmp);
-        }
-        ::DeleteDC(scaled_dc);
+                std::optional<CachedWindowSnapshot> result_snap;
+                if (captured) {
+                    BITMAPINFO bmi{};
+                    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    bmi.bmiHeader.biWidth = dst_w;
+                    bmi.bmiHeader.biHeight = -dst_h; // top-down DIB
+                    bmi.bmiHeader.biPlanes = 1;
+                    bmi.bmiHeader.biBitCount = 32;
+                    bmi.bmiHeader.biCompression = BI_RGB;
+
+                    void* dib_bits = nullptr;
+                    HDC scaled_dc = ::CreateCompatibleDC(screen_dc);
+                    HBITMAP scaled_bmp = ::CreateDIBSection(
+                        screen_dc, &bmi, DIB_RGB_COLORS, &dib_bits, nullptr, 0);
+                    if (scaled_bmp != nullptr && dib_bits != nullptr) {
+                        HGDIOBJ old_scaled = ::SelectObject(scaled_dc, scaled_bmp);
+                        ::SetStretchBltMode(scaled_dc, HALFTONE);
+                        ::StretchBlt(
+                            scaled_dc, 0, 0, dst_w, dst_h, full_dc, 0, 0, cap_src_w, cap_src_h, SRCCOPY);
+                        ::GdiFlush();
+
+                        const size_t byte_count =
+                            static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4u;
+                        CachedWindowSnapshot snap{};
+                        snap.width = static_cast<uint32_t>(dst_w);
+                        snap.height = static_cast<uint32_t>(dst_h);
+                        snap.normal_screen_rect = os::Win32Window::FromWin32Rect(rc);
+                        snap.captured_tick_ms = ::GetTickCount64();
+                        snap.pixels_pbgra.resize(byte_count);
+                        std::memcpy(snap.pixels_pbgra.data(), dib_bits, byte_count);
+
+                        uint8_t* px = snap.pixels_pbgra.data();
+                        for (size_t i = 0; i < byte_count; i += 4) {
+                            px[i + 3] = 255;
+                        }
+                        result_snap = std::move(snap);
+
+                        ::SelectObject(scaled_dc, old_scaled);
+                        ::DeleteObject(scaled_bmp);
+                    }
+                    ::DeleteDC(scaled_dc);
+                }
+
+                ::SelectObject(full_dc, old_full);
+                ::DeleteObject(full_bmp);
+                ::DeleteDC(full_dc);
+                ::ReleaseDC(nullptr, screen_dc);
+
+                if (result_snap.has_value()) {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    if (state->stop || state->event_bus == nullptr || state->owner == nullptr) {
+                        return;
+                    }
+                    state->event_bus->PostCallbackToMainThread(
+                        [state, target_hwnd, snap = std::move(*result_snap)]() mutable {
+                            ThumbnailPeekFlyout* owner = nullptr;
+                            {
+                                std::lock_guard<std::mutex> cb_lock(state->mutex);
+                                if (state->stop || state->owner == nullptr) {
+                                    return;
+                                }
+                                owner = state->owner;
+                            }
+                            owner->ApplyCapturedSnapshotOnMainThread(target_hwnd, std::move(snap));
+                        });
+                }
+            }
+        }).detach();
     }
 
-    ::SelectObject(full_dc, old_full);
-    ::DeleteObject(full_bmp);
-    ::DeleteDC(full_dc);
-    ::ReleaseDC(nullptr, screen_dc);
+    snapshot_worker_->cv.notify_one();
+}
+
+void ThumbnailPeekFlyout::ApplyCapturedSnapshotOnMainThread(
+    HWND hwnd,
+    CachedWindowSnapshot&& snap) {
+    if (!hwnd || !::IsWindow(hwnd)) {
+        return;
+    }
+
+    constexpr size_t kMaxPreMinimizeSnapshots = 8;
+
+    // Defer GPU ID2D1Bitmap1 upload until ThumbnailPeekFlyout is actually opened!
+    if (is_open_ && ctx_.renderEngine && !snap.pixels_pbgra.empty()) {
+        auto gpu_res = ctx_.renderEngine->CreateBitmapFromMemory(
+            snap.width,
+            snap.height,
+            snap.width * 4u,
+            snap.pixels_pbgra.data());
+        if (gpu_res.IsOk()) {
+            snap.gpu_bitmap = std::move(gpu_res.Value());
+        }
+    }
+
+    for (auto it = snapshot_cache_.begin(); it != snapshot_cache_.end();) {
+        if (!::IsWindow(it->first)) {
+            it = snapshot_cache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (snapshot_cache_.find(hwnd) == snapshot_cache_.end() &&
+        snapshot_cache_.size() >= kMaxPreMinimizeSnapshots) {
+        auto oldest_it = snapshot_cache_.begin();
+        for (auto it = snapshot_cache_.begin(); it != snapshot_cache_.end(); ++it) {
+            if (it->second.captured_tick_ms < oldest_it->second.captured_tick_ms) {
+                oldest_it = it;
+            }
+        }
+        snapshot_cache_.erase(oldest_it);
+    }
+    snapshot_cache_[hwnd] = std::move(snap);
+
+    if (is_open_ && surface_.IsValid()) {
+        for (const auto& card : cards_) {
+            if (card.instance.hwnd == hwnd && !card.dwm_thumb_valid) {
+                widget_host_.InvalidateAll();
+                PaintFlyoutFrame();
+                break;
+            }
+        }
+    }
 }
 
 void ThumbnailPeekFlyout::RemoveCachedSnapshot(HWND hwnd) noexcept {

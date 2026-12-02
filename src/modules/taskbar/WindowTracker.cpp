@@ -270,6 +270,8 @@ void WindowTracker::Shutdown() noexcept {
     show_desktop_snapshot_.clear();
     minimize_others_snapshot_.clear();
     groups_changed_cb_ = nullptr;
+    deferred_groups_refresh_cb_ = nullptr;
+    deferred_groups_refresh_pending_ = false;
     pre_minimize_cb_ = nullptr;
     snapshot_retired_cb_ = nullptr;
     title_changed_cb_ = nullptr;
@@ -279,6 +281,10 @@ void WindowTracker::Shutdown() noexcept {
 
 void WindowTracker::SetGroupsChangedCallback(GroupsChangedCallback callback) {
     groups_changed_cb_ = std::move(callback);
+}
+
+void WindowTracker::SetDeferredGroupsRefreshCallback(DeferredGroupsRefreshCallback callback) {
+    deferred_groups_refresh_cb_ = std::move(callback);
 }
 
 void WindowTracker::SetPreMinimizeCallback(PreMinimizeCallback callback) {
@@ -694,6 +700,7 @@ void WindowTracker::HandleTaskbarListEvent(const os::TaskbarListEvent& event) {
         return;
     }
 
+    bool newly_inserted = false;
     auto it = tracked_windows_.find(event.hwnd);
     if (it == tracked_windows_.end()) {
         if (!os::ShellHooks::IsEligibleTaskbarWindow(event.hwnd)) {
@@ -706,9 +713,36 @@ void WindowTracker::HandleTaskbarListEvent(const os::TaskbarListEvent& event) {
         if (it == tracked_windows_.end()) {
             return;
         }
+        newly_inserted = true;
     }
 
     SyncWindowProgressState(it->second);
+
+    const bool can_coalesce =
+        !newly_inserted &&
+        deferred_groups_refresh_cb_ &&
+        (event.command == os::TaskbarListCommand::SetProgressValue ||
+         event.command == os::TaskbarListCommand::SetProgressState ||
+         event.command == os::TaskbarListCommand::SetThumbnailTooltip ||
+         event.command == os::TaskbarListCommand::SetThumbnailClip);
+
+    if (can_coalesce) {
+        if (!deferred_groups_refresh_pending_) {
+            deferred_groups_refresh_pending_ = true;
+            deferred_groups_refresh_cb_();
+        }
+        return;
+    }
+
+    RebuildGroups();
+    NotifyGroupsChanged();
+}
+
+void WindowTracker::FlushDeferredGroupsRefresh() {
+    if (!deferred_groups_refresh_pending_) {
+        return;
+    }
+    deferred_groups_refresh_pending_ = false;
     RebuildGroups();
     NotifyGroupsChanged();
 }
@@ -1043,6 +1077,7 @@ void WindowTracker::SyncWindowProgressState(TrackedWindowInstance& instance) con
 }
 
 void WindowTracker::RebuildGroups() {
+    deferred_groups_refresh_pending_ = false;
     merged_groups_.clear();
 
     // 1. Seed groups with pinned taskbar items in their exact pinned.toml order

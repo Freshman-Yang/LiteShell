@@ -153,6 +153,9 @@ private:
 
     class CardsStripWidget;
     class LivePeekOverlayWindow;
+    struct AsyncSnapshotWorker;
+
+    void ApplyCapturedSnapshotOnMainThread(HWND hwnd, CachedWindowSnapshot&& snap);
 
     bool EnsureWindowAndSurface();
     bool EnsureOverlayWindow();
@@ -221,6 +224,7 @@ private:
     std::unique_ptr<LivePeekOverlayWindow> peek_overlay_window_;
 
     std::unordered_map<HWND, CachedWindowSnapshot> snapshot_cache_;
+    std::shared_ptr<AsyncSnapshotWorker> snapshot_worker_;
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID2D1Bitmap1>> icon_cache_;
 
     core::SwapChainSurface surface_;

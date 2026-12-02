@@ -10,11 +10,11 @@ inline constexpr UINT kWmDispatchPostedEvents = WM_APP + 0x45;
 
 std::once_flag g_register_dispatch_class_once;
 
-void EnsureDispatchWindowClassRegistered() noexcept {
-    std::call_once(g_register_dispatch_class_once, []() {
+void EnsureDispatchWindowClassRegistered(WNDPROC wnd_proc) noexcept {
+    std::call_once(g_register_dispatch_class_once, [wnd_proc]() {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(WNDCLASSEXW);
-        wc.lpfnWndProc = &EventBus::DispatchWndProc;
+        wc.lpfnWndProc = wnd_proc;
         wc.hInstance = ::GetModuleHandleW(nullptr);
         wc.lpszClassName = kEventBusDispatchWndClass;
         ::RegisterClassExW(&wc);
@@ -272,7 +272,7 @@ bool EventBus::EnsureDispatchWindowCreated() noexcept {
         dispatch_hwnd_.compare_exchange_strong(existing, nullptr, std::memory_order_acq_rel);
     }
 
-    EnsureDispatchWindowClassRegistered();
+    EnsureDispatchWindowClassRegistered(&EventBus::DispatchWndProc);
 
     HWND hwnd = ::CreateWindowExW(
         0,

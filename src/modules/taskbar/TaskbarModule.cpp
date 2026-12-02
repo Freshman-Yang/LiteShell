@@ -21,6 +21,9 @@ namespace liteshell::modules {
 
 namespace {
 
+constexpr UINT_PTR kTimerIdCoalescedGroupsRefresh = 0x3010;
+constexpr UINT kCoalescedGroupsRefreshDelayMs = 33;
+
 [[nodiscard]] events::TaskbarVisibilityMode ToEventVisibilityMode(
     os::TaskbarVisibilityMode mode) noexcept {
     switch (mode) {
@@ -133,6 +136,27 @@ public:
                 }
             }
             thumbnail_peek_flyout_.OnTrackedWindowsChanged();
+        });
+
+        window_tracker_.SetDeferredGroupsRefreshCallback([this]() {
+            if (shutting_down_) {
+                return;
+            }
+            if (bound_primary_hwnd_ != nullptr && ::IsWindow(bound_primary_hwnd_)) {
+                if (!coalesced_groups_timer_armed_) {
+                    coalesced_groups_timer_armed_ =
+                        (::SetTimer(
+                             bound_primary_hwnd_,
+                             kTimerIdCoalescedGroupsRefresh,
+                             kCoalescedGroupsRefreshDelayMs,
+                             nullptr) != 0);
+                    if (!coalesced_groups_timer_armed_) {
+                        window_tracker_.FlushDeferredGroupsRefresh();
+                    }
+                }
+                return;
+            }
+            window_tracker_.FlushDeferredGroupsRefresh();
         });
 
         window_tracker_.SetPreMinimizeCallback([this](HWND hwnd) {
@@ -314,6 +338,7 @@ public:
         tray_overflow_flyout_.SetHoverTooltipCallback(nullptr);
         tray_overflow_flyout_.SetDragToTaskbarCallbacks(nullptr, nullptr);
         window_tracker_.SetGroupsChangedCallback(nullptr);
+        window_tracker_.SetDeferredGroupsRefreshCallback(nullptr);
         window_tracker_.SetPreMinimizeCallback(nullptr);
         window_tracker_.SetWindowSnapshotRetiredCallback(nullptr);
         window_tracker_.SetWindowTitleChangedCallback(nullptr);
@@ -324,8 +349,12 @@ public:
 
         if (bound_primary_hwnd_ != nullptr) {
             if (::IsWindow(bound_primary_hwnd_)) {
+                if (coalesced_groups_timer_armed_) {
+                    ::KillTimer(bound_primary_hwnd_, kTimerIdCoalescedGroupsRefresh);
+                }
                 os::TaskbarListProtocol::UnbindTaskbandProperty(bound_primary_hwnd_);
             }
+            coalesced_groups_timer_armed_ = false;
             bound_primary_hwnd_ = nullptr;
         }
 
@@ -933,8 +962,12 @@ private:
 
         if (primary_changed && bound_primary_hwnd_ != nullptr) {
             if (::IsWindow(bound_primary_hwnd_)) {
+                if (coalesced_groups_timer_armed_) {
+                    ::KillTimer(bound_primary_hwnd_, kTimerIdCoalescedGroupsRefresh);
+                }
                 os::TaskbarListProtocol::UnbindTaskbandProperty(bound_primary_hwnd_);
             }
+            coalesced_groups_timer_armed_ = false;
             if (ctx_.shellHooks && owns_shell_hooks_binding_) {
                 ctx_.shellHooks->Shutdown();
                 owns_shell_hooks_binding_ = false;
@@ -1042,15 +1075,16 @@ private:
                         }
                         return;
                     }
-                    if (ev.type == os::ShellWindowEventType::WindowMinimizeStart ||
-                        ev.type == os::ShellWindowEventType::WindowActivated ||
-                        ev.type == os::ShellWindowEventType::WindowMoveSizeEnd ||
-                        ev.type == os::ShellWindowEventType::WindowMinimizeEnd) {
+                    window_tracker_.HandleShellWindowEvent(ev);
+                    if ((ev.type == os::ShellWindowEventType::WindowMinimizeStart ||
+                         ev.type == os::ShellWindowEventType::WindowActivated ||
+                         ev.type == os::ShellWindowEventType::WindowMoveSizeEnd ||
+                         ev.type == os::ShellWindowEventType::WindowMinimizeEnd) &&
+                        window_tracker_.FindWindow(ev.hwnd) != nullptr) {
                         thumbnail_peek_flyout_.CapturePreMinimizeSnapshot(ev.hwnd);
                     } else if (ev.type == os::ShellWindowEventType::WindowDestroyed) {
                         thumbnail_peek_flyout_.RemoveCachedSnapshot(ev.hwnd);
                     }
-                    window_tracker_.HandleShellWindowEvent(ev);
                     tray_overflow_flyout_.OnShellWindowEvent(ev);
                     if (ev.type == os::ShellWindowEventType::WindowActivated &&
                         primary_taskbar_ && primary_taskbar_->GetStatusAreaStrip()) {
@@ -1094,6 +1128,15 @@ private:
                     return taskbar_list_protocol_.HandleCopyData(hwnd, wparam, cds);
                 }
             }
+        }
+
+        if (msg == WM_TIMER && wparam == kTimerIdCoalescedGroupsRefresh) {
+            ::KillTimer(hwnd, kTimerIdCoalescedGroupsRefresh);
+            coalesced_groups_timer_armed_ = false;
+            if (!shutting_down_) {
+                window_tracker_.FlushDeferredGroupsRefresh();
+            }
+            return 0;
         }
 
         // Handle Win10/11 ExplorerFrame.dll TaskbandHWND messages (0x0440..0x0457)
@@ -1177,6 +1220,7 @@ private:
     bool started_ = false;
     bool shutting_down_ = false;
     bool owns_shell_hooks_binding_ = false;
+    bool coalesced_groups_timer_armed_ = false;
     bool overflow_hovered_ = false;
     bool peek_hovered_ = false;
     bool menu_hovered_ = false;

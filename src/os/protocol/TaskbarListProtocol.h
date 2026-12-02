@@ -49,6 +49,8 @@ struct TaskbarWindowProgressEntry {
     uint64_t completed = 0;
     uint64_t total = 0;
     float normalized_ratio = 0.0f; // Clamped [0.0f, 1.0f]
+    TaskbarProgressState last_notified_state = TaskbarProgressState::NoProgress;
+    float last_notified_ratio = -1.0f;
     TaskbarOverlayIconInfo overlay;
     std::wstring thumbnail_tooltip;
     std::optional<RectI> thumbnail_clip;

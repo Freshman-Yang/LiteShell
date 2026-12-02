@@ -118,6 +118,7 @@ struct TaskbarAppGroup {
 class WindowTracker {
 public:
     using GroupsChangedCallback = std::function<void()>;
+    using DeferredGroupsRefreshCallback = std::function<void()>;
     using PreMinimizeCallback = std::function<void(HWND)>;
     using WindowSnapshotRetiredCallback = std::function<void(HWND)>;
     using WindowTitleChangedCallback =
@@ -136,6 +137,7 @@ public:
     void Shutdown() noexcept;
 
     void SetGroupsChangedCallback(GroupsChangedCallback callback);
+    void SetDeferredGroupsRefreshCallback(DeferredGroupsRefreshCallback callback);
     void SetPreMinimizeCallback(PreMinimizeCallback callback);
     void SetWindowSnapshotRetiredCallback(WindowSnapshotRetiredCallback callback);
     void SetWindowTitleChangedCallback(WindowTitleChangedCallback callback);
@@ -154,6 +156,9 @@ public:
 
     // Processes an ITaskbarList3/4 update unpacked by TaskbarListProtocol.
     void HandleTaskbarListEvent(const os::TaskbarListEvent& event);
+
+    // Flushes any coalesced progress/metadata updates into a single RebuildGroups + NotifyGroupsChanged.
+    void FlushDeferredGroupsRefresh();
 
     // Re-evaluates monitor assignments and per-monitor occlusion states.
     void UpdateMonitorAssignmentsAndOcclusion();
@@ -274,6 +279,8 @@ private:
     bool suppress_snapshot_invalidation_ = false;
 
     GroupsChangedCallback groups_changed_cb_;
+    DeferredGroupsRefreshCallback deferred_groups_refresh_cb_;
+    bool deferred_groups_refresh_pending_ = false;
     PreMinimizeCallback pre_minimize_cb_;
     WindowSnapshotRetiredCallback snapshot_retired_cb_;
     WindowTitleChangedCallback title_changed_cb_;

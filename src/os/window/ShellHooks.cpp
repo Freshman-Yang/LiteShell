@@ -816,8 +816,14 @@ bool ShellHooks::IsEligibleTaskbarWindow(HWND hwnd) noexcept {
                 const bool has_frame_child =
                     ::FindWindowExW(hwnd, nullptr, L"Windows.UI.Core.CoreWindow", nullptr) != nullptr ||
                     ::FindWindowExW(hwnd, nullptr, L"ApplicationFrameTitleBarWindow", nullptr) != nullptr;
-                if (!has_frame_child && ::GetWindowTextLengthW(hwnd) <= 0) {
-                    return false;
+                if (!has_frame_child) {
+                    wchar_t title_probe[4]{};
+                    if (::InternalGetWindowText(
+                            hwnd,
+                            title_probe,
+                            static_cast<int>(std::size(title_probe))) <= 0) {
+                        return false;
+                    }
                 }
             } else {
                 ChildWindowCheckContext ctx{};

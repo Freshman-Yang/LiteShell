@@ -14,11 +14,11 @@ inline constexpr wchar_t kThemeBroadcastWndClass[] = L"LiteShell_ThemeBroadcastL
 
 std::once_flag g_register_theme_broadcast_class_once;
 
-void EnsureThemeBroadcastClassRegistered() noexcept {
-    std::call_once(g_register_theme_broadcast_class_once, []() {
+void EnsureThemeBroadcastClassRegistered(WNDPROC wnd_proc) noexcept {
+    std::call_once(g_register_theme_broadcast_class_once, [wnd_proc]() {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(WNDCLASSEXW);
-        wc.lpfnWndProc = &ThemeManager::BroadcastWndProc;
+        wc.lpfnWndProc = wnd_proc;
         wc.hInstance = ::GetModuleHandleW(nullptr);
         wc.lpszClassName = kThemeBroadcastWndClass;
         ::RegisterClassExW(&wc);
@@ -1172,7 +1172,7 @@ bool ThemeManager::CreateBroadcastListenerWindow() noexcept {
         return true;
     }
 
-    EnsureThemeBroadcastClassRegistered();
+    EnsureThemeBroadcastClassRegistered(&ThemeManager::BroadcastWndProc);
 
     // Hidden top-level WS_POPUP window (NOT HWND_MESSAGE) so it receives top-level
     // HWND_BROADCAST messages like WM_SETTINGCHANGE and WM_DWMCOLORIZATIONCOLORCHANGED.

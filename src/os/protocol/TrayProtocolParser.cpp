@@ -900,6 +900,21 @@ BOOL CALLBACK EnumTrayTargetPopupProc(HWND hwnd, LPARAM lparam) noexcept {
     return (style & (WS_CHILD | WS_DISABLED)) != 0;
 }
 
+[[nodiscard]] bool IsWindowThreadResponsiveForAttach(HWND hwnd) noexcept {
+    if (hwnd == nullptr || !::IsWindow(hwnd) || ::IsHungAppWindow(hwnd)) {
+        return false;
+    }
+    DWORD_PTR probe_res = 0;
+    return ::SendMessageTimeoutW(
+               hwnd,
+               WM_NULL,
+               0,
+               0,
+               SMTO_ABORTIFHUNG | SMTO_BLOCK,
+               30,
+               &probe_res) != 0;
+}
+
 void ForceSetForegroundPopupWindow(HWND popup_hwnd) noexcept {
     if (popup_hwnd == nullptr || !::IsWindow(popup_hwnd)) {
         return;
@@ -918,10 +933,11 @@ void ForceSetForegroundPopupWindow(HWND popup_hwnd) noexcept {
     const DWORD popup_tid = ::GetWindowThreadProcessId(popup_hwnd, nullptr);
     bool attached_fg = false;
     bool attached_popup = false;
-    if (fg_tid != 0 && fg_tid != cur_tid) {
+    if (fg_tid != 0 && fg_tid != cur_tid && IsWindowThreadResponsiveForAttach(fg_hwnd)) {
         attached_fg = (::AttachThreadInput(cur_tid, fg_tid, TRUE) != FALSE);
     }
-    if (popup_tid != 0 && popup_tid != cur_tid && popup_tid != fg_tid) {
+    if (popup_tid != 0 && popup_tid != cur_tid && popup_tid != fg_tid &&
+        IsWindowThreadResponsiveForAttach(popup_hwnd)) {
         attached_popup = (::AttachThreadInput(cur_tid, popup_tid, TRUE) != FALSE);
     }
 
@@ -1066,10 +1082,11 @@ void ActivateTrayTargetWindow(HWND target_hwnd, DWORD target_pid, DWORD target_t
         const DWORD cur_tid = ::GetCurrentThreadId();
         bool attached_fg = false;
         bool attached_target = false;
-        if (fg_tid != 0 && fg_tid != cur_tid) {
+        if (fg_tid != 0 && fg_tid != cur_tid && IsWindowThreadResponsiveForAttach(fg_hwnd)) {
             attached_fg = (::AttachThreadInput(cur_tid, fg_tid, TRUE) != FALSE);
         }
-        if (target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid) {
+        if (target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid &&
+            IsWindowThreadResponsiveForAttach(target_hwnd)) {
             attached_target = (::AttachThreadInput(cur_tid, target_tid, TRUE) != FALSE);
         }
 
