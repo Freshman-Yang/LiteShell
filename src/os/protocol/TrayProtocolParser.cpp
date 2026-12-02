@@ -17,6 +17,7 @@ HWINEVENTHOOK g_popup_fg_hook = nullptr;
 DWORD g_pending_popup_fg_pid = 0;
 HWND g_pending_popup_fg_callback_hwnd = nullptr;
 uint64_t g_pending_popup_fg_deadline_ms = 0;
+HWND g_tray_shell_hwnd = nullptr;
 
 void DisarmPendingPopupForegroundHook() noexcept {
     if (g_popup_fg_hook != nullptr) {
@@ -343,7 +344,21 @@ template <size_t N>
             (std::min)(static_cast<size_t>(8u + nid_cb_size), sizeof(TrayNotifyPayloadNative64));
         std::memcpy(&native_pkt, cds->lpData, copy_native);
         const HWND candidate_hwnd = native_pkt.nid.hWnd;
-        if (candidate_hwnd == nullptr || ::IsWindow(candidate_hwnd)) {
+        const bool native_hwnd_valid =
+            (candidate_hwnd != nullptr && ::IsWindow(candidate_hwnd));
+        // kNative64V2Size and kWire32V3Bytes are both 952 bytes; avoid misparsing a 32-bit wire
+        // packet (whose uid=0, flags=0 overlays native64 hWnd as nullptr) when wire32 hwnd is valid.
+        bool wire32_hwnd_valid = false;
+        if (!native_hwnd_valid && cds->cbData >= 16u) {
+            uint32_t wire32_hwnd_raw = 0;
+            std::memcpy(
+                &wire32_hwnd_raw,
+                static_cast<const uint8_t*>(cds->lpData) + 12,
+                sizeof(wire32_hwnd_raw));
+            const HWND wire32_hwnd = static_cast<HWND>(UlongToHandle(wire32_hwnd_raw));
+            wire32_hwnd_valid = (wire32_hwnd != nullptr && ::IsWindow(wire32_hwnd));
+        }
+        if (native_hwnd_valid || (candidate_hwnd == nullptr && !wire32_hwnd_valid)) {
             const bool is_v1 = (nid_cb_size <= kNative64V1Size);
             const bool has_guid = (nid_cb_size >= kNative64V3Size);
             uint32_t valid_mask = NIF_MESSAGE | NIF_ICON | NIF_TIP;
@@ -458,6 +473,7 @@ bool TrayProtocolParser::InitializeAnchorChildWindow(
     }
 
     parent_tray_hwnd_ = parent_tray_hwnd;
+    g_tray_shell_hwnd = parent_tray_hwnd;
     HINSTANCE hinst = ::GetModuleHandleW(nullptr);
 
     WNDCLASSEXW wc{};
@@ -505,6 +521,9 @@ void TrayProtocolParser::Shutdown() noexcept {
             ::DestroyWindow(tray_notify_hwnd_);
         }
         tray_notify_hwnd_ = nullptr;
+    }
+    if (g_tray_shell_hwnd == parent_tray_hwnd_) {
+        g_tray_shell_hwnd = nullptr;
     }
     parent_tray_hwnd_ = nullptr;
     entries_.clear();
@@ -563,11 +582,13 @@ LRESULT TrayProtocolParser::HandleNotifyIconCommand(const COPYDATASTRUCT* cds) {
     switch (data.message) {
         case NIM_ADD:
         case NIM_MODIFY: {
-            const bool allow_fallback = (data.message == NIM_MODIFY);
-            TrayIconEntry* existing = FindEntryMutable(key, allow_fallback);
+            TrayIconEntry* existing = FindEntryMutable(key, /*allow_hwnd_uid_fallback=*/true);
             const bool is_new = (existing == nullptr);
 
             if (is_new) {
+                if (data.message == NIM_MODIFY) {
+                    return FALSE;
+                }
                 if (data.hwnd == nullptr || !::IsWindow(data.hwnd)) {
                     return FALSE;
                 }
@@ -893,7 +914,13 @@ BOOL CALLBACK EnumTrayTargetPopupProc(HWND hwnd, LPARAM lparam) noexcept {
     if (hwnd == nullptr || !::IsWindow(hwnd)) {
         return true;
     }
-    if (::GetAncestor(hwnd, GA_PARENT) == HWND_MESSAGE) {
+    const HWND parent = ::GetAncestor(hwnd, GA_PARENT);
+    if (parent == HWND_MESSAGE) {
+        return true;
+    }
+    // Message-only windows have the hidden system "Message" window (not GetDesktopWindow()) as parent.
+    const HWND desktop = ::GetDesktopWindow();
+    if (parent != nullptr && desktop != nullptr && parent != desktop) {
         return true;
     }
     const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -915,6 +942,50 @@ BOOL CALLBACK EnumTrayTargetPopupProc(HWND hwnd, LPARAM lparam) noexcept {
                &probe_res) != 0;
 }
 
+[[nodiscard]] HWND ResolveOwnShellTrayHwnd() noexcept {
+    const DWORD self_pid = ::GetCurrentProcessId();
+    auto is_own_window = [self_pid](HWND hwnd) noexcept -> bool {
+        if (hwnd == nullptr || !::IsWindow(hwnd)) {
+            return false;
+        }
+        DWORD pid = 0;
+        ::GetWindowThreadProcessId(hwnd, &pid);
+        return pid == self_pid;
+    };
+    if (is_own_window(g_tray_shell_hwnd)) {
+        return g_tray_shell_hwnd;
+    }
+    const HWND found = ::FindWindowW(kSystemTrayWindowClass, nullptr);
+    return is_own_window(found) ? found : nullptr;
+}
+
+// Temporarily promotes LiteShell's Shell_TrayWnd to foreground so AllowSetForegroundWindow()
+// succeeds legally before dispatching WM_CONTEXTMENU to an HWND_MESSAGE tray app (e.g. WPF/DSATray).
+bool AcquireForegroundForShellTray(HWND fg_hwnd, DWORD fg_tid) noexcept {
+    const HWND tray_hwnd = ResolveOwnShellTrayHwnd();
+    if (tray_hwnd == nullptr) {
+        return false;
+    }
+    if (::SetForegroundWindow(tray_hwnd)) {
+        return true;
+    }
+    const DWORD cur_tid = ::GetCurrentThreadId();
+    bool attached_fg = false;
+    if (fg_tid != 0 && fg_tid != cur_tid && IsWindowThreadResponsiveForAttach(fg_hwnd)) {
+        attached_fg = (::AttachThreadInput(cur_tid, fg_tid, TRUE) != FALSE);
+    }
+    (void)::SetForegroundWindow(tray_hwnd);
+    if (attached_fg) {
+        (void)::AttachThreadInput(cur_tid, fg_tid, FALSE);
+    }
+    const HWND after_fg = ::GetForegroundWindow();
+    DWORD after_pid = 0;
+    if (after_fg != nullptr) {
+        (void)::GetWindowThreadProcessId(after_fg, &after_pid);
+    }
+    return after_pid == ::GetCurrentProcessId();
+}
+
 void ForceSetForegroundPopupWindow(HWND popup_hwnd) noexcept {
     if (popup_hwnd == nullptr || !::IsWindow(popup_hwnd)) {
         return;
@@ -927,25 +998,18 @@ void ForceSetForegroundPopupWindow(HWND popup_hwnd) noexcept {
         return;
     }
 
+    // Only attach to the current foreground thread (never popup_tid!) so we don't reset
+    // the popup thread's Mouse.Capture / menu state (which would flash-close WPF ContextMenu).
     const DWORD cur_tid = ::GetCurrentThreadId();
     const DWORD fg_tid =
         (fg_hwnd != nullptr) ? ::GetWindowThreadProcessId(fg_hwnd, nullptr) : 0;
-    const DWORD popup_tid = ::GetWindowThreadProcessId(popup_hwnd, nullptr);
     bool attached_fg = false;
-    bool attached_popup = false;
     if (fg_tid != 0 && fg_tid != cur_tid && IsWindowThreadResponsiveForAttach(fg_hwnd)) {
         attached_fg = (::AttachThreadInput(cur_tid, fg_tid, TRUE) != FALSE);
-    }
-    if (popup_tid != 0 && popup_tid != cur_tid && popup_tid != fg_tid &&
-        IsWindowThreadResponsiveForAttach(popup_hwnd)) {
-        attached_popup = (::AttachThreadInput(cur_tid, popup_tid, TRUE) != FALSE);
     }
 
     (void)::SetForegroundWindow(popup_hwnd);
 
-    if (attached_popup) {
-        (void)::AttachThreadInput(cur_tid, popup_tid, FALSE);
-    }
     if (attached_fg) {
         (void)::AttachThreadInput(cur_tid, fg_tid, FALSE);
     }
@@ -1110,11 +1174,17 @@ void ActivateTrayTargetWindow(HWND target_hwnd, DWORD target_pid, DWORD target_t
         }
     }
 
-    // Modern tray frameworks (WPF NotifyIcon.Net / H.NotifyIcon / Tauri / WinUI) register an
-    // HWND_MESSAGE callback window that cannot become foreground before WM_CONTEXTMENU, and
-    // their own SetForegroundWindow(popupHwnd) fails when LiteShell (WS_EX_NOACTIVATE / UIAccess)
-    // is not foreground or holds a UIAccess foreground window. Arm a one-shot EVENT_OBJECT_SHOW
-    // hook on target_pid so LiteShell directly promotes the popup menu HWND as soon as it shows.
+    // Modern tray frameworks (WPF NotifyIcon / H.NotifyIcon / Tauri / WinUI) register an
+    // HWND_MESSAGE callback window that cannot become foreground before WM_CONTEXTMENU.
+    // Because LiteShell uses WS_EX_NOACTIVATE, AllowSetForegroundWindow() fails unless
+    // LiteShell temporarily acquires foreground first; once granted, the target app's own
+    // SetForegroundWindow(popupHwnd) succeeds synchronously without breaking Mouse.Capture.
+    if (fg_pid != ::GetCurrentProcessId() && AcquireForegroundForShellTray(fg_hwnd, fg_tid)) {
+        (void)::AllowSetForegroundWindow(asfw_pid);
+    }
+
+    // Keep the one-shot EVENT_OBJECT_SHOW hook as fallback for apps that do not call
+    // SetForegroundWindow(popupHwnd) themselves.
     ArmPendingPopupForegroundHook(target_pid, target_hwnd);
 }
 
@@ -1266,9 +1336,9 @@ const TrayIconEntry* TrayProtocolParser::FindEntryWithFallback(
             return &item;
         }
     }
-    if (allow_hwnd_uid_fallback && !key.use_guid && key.hwnd != nullptr) {
+    if (allow_hwnd_uid_fallback && key.hwnd != nullptr) {
         for (const auto& item : entries_) {
-            if (item.key.MatchesHwndUid(key)) {
+            if (item.key.MatchesHwndUid(key) && (!key.use_guid || !item.key.use_guid)) {
                 return &item;
             }
         }
@@ -1283,9 +1353,9 @@ TrayIconEntry* TrayProtocolParser::FindEntryMutable(
             return &item;
         }
     }
-    if (allow_hwnd_uid_fallback && !key.use_guid && key.hwnd != nullptr) {
+    if (allow_hwnd_uid_fallback && key.hwnd != nullptr) {
         for (auto& item : entries_) {
-            if (item.key.MatchesHwndUid(key)) {
+            if (item.key.MatchesHwndUid(key) && (!key.use_guid || !item.key.use_guid)) {
                 return &item;
             }
         }

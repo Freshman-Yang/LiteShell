@@ -858,25 +858,26 @@ SessionStartupLockStatus StartupPipeline::TryAcquireSessionStartupLock() noexcep
             if (EqualsIgnoreCaseWide(TrimWideWhitespace(*stored_luid_opt), current_luid)) {
                 return SessionStartupLockStatus::AlreadyRunByLiteShell;
             }
-        } else {
-            // 2. Check whether native explorer.exe already ran startup in this session
-            const std::wstring explorer_marker_subkey = std::format(
-                L"{}\\{}\\{}",
-                kExplorerSessionInfoSubKeyPrefix,
-                session_id,
-                kExplorerStartupHasBeenRunSubKeyName);
+        }
 
-            HKEY hexp = nullptr;
-            if (::RegOpenKeyExW(
-                    HKEY_CURRENT_USER,
-                    explorer_marker_subkey.c_str(),
-                    0,
-                    KEY_QUERY_VALUE,
-                    &hexp) == ERROR_SUCCESS) {
-                ::RegCloseKey(hexp);
-                (void)WriteLiteShellVolatileAuthLuid(current_luid);
-                return SessionStartupLockStatus::AlreadyRunByExplorer;
-            }
+        // 2. Unconditionally check whether startup already ran in this Windows session
+        //    (guards against token AuthenticationId changes during hot-upgrade).
+        const std::wstring explorer_marker_subkey = std::format(
+            L"{}\\{}\\{}",
+            kExplorerSessionInfoSubKeyPrefix,
+            session_id,
+            kExplorerStartupHasBeenRunSubKeyName);
+
+        HKEY hexp = nullptr;
+        if (::RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                explorer_marker_subkey.c_str(),
+                0,
+                KEY_QUERY_VALUE,
+                &hexp) == ERROR_SUCCESS) {
+            ::RegCloseKey(hexp);
+            (void)WriteLiteShellVolatileAuthLuid(current_luid);
+            return SessionStartupLockStatus::AlreadyRunByExplorer;
         }
 
         // 3. Stamp volatile StartupRunAuthLuid and synchronize Explorer's StartupHasBeenRun

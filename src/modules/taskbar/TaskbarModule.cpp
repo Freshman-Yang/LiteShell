@@ -214,13 +214,6 @@ public:
                 ctx_.workAreaMgr->RemoveTopologyChangedCallback(topology_cb_id_);
                 topology_cb_id_ = 0;
             }
-            topology_cb_id_ = ctx_.workAreaMgr->AddTopologyChangedCallback(
-                [this](const std::vector<os::MonitorInfo>& monitors) {
-                    if (!shutting_down_) {
-                        OnMonitorTopologyChanged(monitors);
-                    }
-                });
-
             ctx_.workAreaMgr->SetVisibilityMode(
                 vis_mode,
                 static_cast<float>(clamped_h),
@@ -231,11 +224,20 @@ public:
         SyncTaskbarWindowsWithTopology();
         BindPrimaryTaskbarProtocols(false);
 
-        window_tracker_.RefreshAllWindows();
+        if (ctx_.workAreaMgr) {
+            topology_cb_id_ = ctx_.workAreaMgr->AddTopologyChangedCallback(
+                [this](const std::vector<os::MonitorInfo>& monitors) {
+                    if (!shutting_down_ && started_) {
+                        OnMonitorTopologyChanged(monitors);
+                    }
+                });
+        }
 
-        // Broadcast TaskbarCreated so running tray apps & ITaskbarList3 clients register with LiteShell
-        os::ShellHooks::BroadcastTaskbarCreated();
+        window_tracker_.RefreshAllWindows();
         started_ = true;
+
+        // Broadcast TaskbarCreated once after Shell_TrayWnd and all protocols/flyouts are ready
+        os::ShellHooks::BroadcastTaskbarCreated();
     }
 
     void OnConfigReloaded(ConfigReloadDomain domainMask) override {
