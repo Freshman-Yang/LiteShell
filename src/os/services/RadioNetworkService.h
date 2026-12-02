@@ -101,6 +101,7 @@ struct RadioNetworkSnapshot {
     std::wstring wlan_ssid;
     uint32_t wlan_signal_quality = 0; // 0..100% when known
     bool ethernet_connected = false;
+    bool ethernet_has_internet = false;
     std::vector<ActiveNetworkConnectionEntry> active_connections;
 
     // Inline Wi-Fi Sub-View State
@@ -294,6 +295,8 @@ private:
     HKEY lightweight_airplane_reg_key_{nullptr};
     HANDLE lightweight_airplane_reg_event_{nullptr};
     HANDLE lightweight_airplane_wait_handle_{nullptr};
+    PTP_TIMER lightweight_ncsi_retry_timer_{nullptr};
+    std::atomic<uint8_t> lightweight_ncsi_retry_count_{0};
     std::atomic<uint64_t> last_lightweight_refresh_tick_ms_{0};
     std::atomic<bool> running_{false};
     std::thread worker_thread_;

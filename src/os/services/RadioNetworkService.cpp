@@ -2070,6 +2070,40 @@ void EnsureDusmSvcRunningIfNotDisabled() noexcept {
     return ssid_result;
 }
 
+[[nodiscard]] bool IsPhysicalEthernetInterface(const MIB_IF_ROW2& row) noexcept {
+    if (row.InterfaceAndOperStatusFlags.FilterInterface) {
+        return false;
+    }
+    if (row.Type != IF_TYPE_ETHERNET_CSMACD || row.OperStatus != IfOperStatusUp) {
+        return false;
+    }
+    if (!row.InterfaceAndOperStatusFlags.HardwareInterface ||
+        !row.InterfaceAndOperStatusFlags.ConnectorPresent) {
+        return false;
+    }
+    if (row.PhysicalMediumType == NdisPhysicalMediumBluetooth ||
+        row.PhysicalMediumType == NdisPhysicalMediumNative802_11 ||
+        row.PhysicalMediumType == NdisPhysicalMediumWirelessLan) {
+        return false;
+    }
+    return true;
+}
+
+void QueryPhysicalEthernetInterfaces(std::vector<GUID>& out_guids) noexcept {
+    out_guids.clear();
+    MIB_IF_TABLE2* table = nullptr;
+    if (::GetIfTable2(&table) != NO_ERROR || table == nullptr) {
+        return;
+    }
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        const MIB_IF_ROW2& row = table->Table[i];
+        if (IsPhysicalEthernetInterface(row) && !IsZeroGuid(row.InterfaceGuid)) {
+            out_guids.push_back(row.InterfaceGuid);
+        }
+    }
+    ::FreeMibTable(table);
+}
+
 void QueryActiveConnectionsAndWlanInternet(
     bool wlan_connected,
     const std::wstring& wlan_ssid,
@@ -2079,9 +2113,14 @@ void QueryActiveConnectionsAndWlanInternet(
     bool fallback_wlan_internet,
     bool fallback_eth_internet,
     bool& out_wlan_has_internet,
-    std::vector<ActiveNetworkConnectionEntry>& out_active_connections) noexcept {
+    std::vector<ActiveNetworkConnectionEntry>& out_active_connections,
+    const std::vector<GUID>* ethernet_interface_guids = nullptr,
+    bool* out_ethernet_has_internet = nullptr) noexcept {
     out_wlan_has_internet = false;
     out_active_connections.clear();
+    if (out_ethernet_has_internet != nullptr) {
+        *out_ethernet_has_internet = false;
+    }
 
     struct ScopedComInit {
         bool should_uninit = false;
@@ -2112,6 +2151,10 @@ void QueryActiveConnectionsAndWlanInternet(
         ScopedComInit com_init;
         bool nlm_succeeded = false;
         bool wlan_found_in_nlm = false;
+        bool ethernet_found_in_nlm = false;
+        bool any_nlm_internet = false;
+        std::wstring wlan_entry_name;
+        std::wstring ethernet_entry_name;
 
         if (com_init.usable) {
             Microsoft::WRL::ComPtr<INetworkListManager> nlm;
@@ -2172,9 +2215,23 @@ void QueryActiveConnectionsAndWlanInternet(
                         }
                     }
 
+                    if (has_inet) {
+                        any_nlm_internet = true;
+                    }
+
                     bool is_wlan_adapter =
                         wlan_connected && !IsZeroGuid(wlan_interface_guid) &&
                         has_adapter_id && IsSameGuid(adapter_id, wlan_interface_guid);
+
+                    bool is_ethernet_adapter = false;
+                    if (ethernet_connected && has_adapter_id && ethernet_interface_guids != nullptr) {
+                        for (const GUID& eth_guid : *ethernet_interface_guids) {
+                            if (IsSameGuid(adapter_id, eth_guid)) {
+                                is_ethernet_adapter = true;
+                                break;
+                            }
+                        }
+                    }
 
                     std::wstring conn_name;
                     Microsoft::WRL::ComPtr<INetwork> net;
@@ -2203,14 +2260,33 @@ void QueryActiveConnectionsAndWlanInternet(
                         if (!trimmed_wlan_ssid.empty()) {
                             conn_name = trimmed_wlan_ssid;
                         }
+                    } else if (is_ethernet_adapter) {
+                        ethernet_found_in_nlm = true;
+                        if (has_inet && out_ethernet_has_internet != nullptr) {
+                            *out_ethernet_has_internet = true;
+                        }
+                    } else {
+                        // Exclude virtual / TUN / software adapters (e.g. sing-tun, WSL, Hyper-V)
+                        // from physical connectivity and hover summaries when physical adapters are known.
+                        if (!ethernet_connected || ethernet_interface_guids != nullptr) {
+                            continue;
+                        }
                     }
 
                     if (conn_name.empty()) {
                         if (is_wlan_adapter) {
                             conn_name = L"WLAN";
+                        } else if (is_ethernet_adapter) {
+                            conn_name = TrZhEnC(L"以太网", L"Ethernet");
                         } else {
                             conn_name = TrZhEnC(L"网络", L"Network");
                         }
+                    }
+
+                    if (is_wlan_adapter && wlan_entry_name.empty()) {
+                        wlan_entry_name = conn_name;
+                    } else if (is_ethernet_adapter && ethernet_entry_name.empty()) {
+                        ethernet_entry_name = conn_name;
                     }
 
                     auto existing_it = std::find_if(
@@ -2227,8 +2303,28 @@ void QueryActiveConnectionsAndWlanInternet(
                     }
                 }
 
+                // If a TUN/VPN adapter hijacked the default route and carries NCSI Internet status
+                // while a single physical link is active, propagate Internet status to that physical link.
+                if (any_nlm_internet) {
+                    if (wlan_connected && !ethernet_connected && !out_wlan_has_internet) {
+                        out_wlan_has_internet = true;
+                        for (auto& e : out_active_connections) {
+                            if (e.name == wlan_entry_name) {
+                                e.has_internet = true;
+                            }
+                        }
+                    } else if (ethernet_connected && !wlan_connected &&
+                               out_ethernet_has_internet != nullptr && !*out_ethernet_has_internet) {
+                        *out_ethernet_has_internet = true;
+                        for (auto& e : out_active_connections) {
+                            if (e.name == ethernet_entry_name) {
+                                e.has_internet = true;
+                            }
+                        }
+                    }
+                }
+
                 if (wlan_connected && !wlan_found_in_nlm) {
-                    out_wlan_has_internet = false;
                     std::wstring fallback_wlan_name = trimmed_wlan_ssid.empty()
                         ? std::wstring(L"WLAN")
                         : trimmed_wlan_ssid;
@@ -2241,7 +2337,23 @@ void QueryActiveConnectionsAndWlanInternet(
                     if (dup_it == out_active_connections.end()) {
                         out_active_connections.insert(
                             out_active_connections.begin(),
-                            ActiveNetworkConnectionEntry{std::move(fallback_wlan_name), false});
+                            ActiveNetworkConnectionEntry{std::move(fallback_wlan_name), out_wlan_has_internet});
+                    }
+                }
+                if (ethernet_connected && !ethernet_found_in_nlm) {
+                    const bool eth_inet =
+                        (out_ethernet_has_internet != nullptr) ? *out_ethernet_has_internet : false;
+                    std::wstring fallback_eth_name = TrZhEnC(L"以太网", L"Ethernet");
+                    auto dup_it = std::find_if(
+                        out_active_connections.begin(),
+                        out_active_connections.end(),
+                        [&](const ActiveNetworkConnectionEntry& e) {
+                            return e.name == fallback_eth_name;
+                        });
+                    if (dup_it == out_active_connections.end()) {
+                        out_active_connections.insert(
+                            out_active_connections.begin(),
+                            ActiveNetworkConnectionEntry{std::move(fallback_eth_name), eth_inet});
                     }
                 }
                 return;
@@ -2259,6 +2371,9 @@ void QueryActiveConnectionsAndWlanInternet(
                     ActiveNetworkConnectionEntry{std::move(wname), fallback_wlan_internet});
             }
             if (ethernet_connected) {
+                if (out_ethernet_has_internet != nullptr) {
+                    *out_ethernet_has_internet = fallback_eth_internet;
+                }
                 out_active_connections.push_back(ActiveNetworkConnectionEntry{
                     TrZhEnC(L"以太网", L"Ethernet"),
                     fallback_eth_internet});
@@ -4337,6 +4452,7 @@ void QueryWlanConnectionState(
     std::wstring& out_ssid,
     uint32_t& out_signal_quality,
     bool& out_ethernet_connected,
+    bool& out_ethernet_has_internet,
     std::vector<ActiveNetworkConnectionEntry>& out_active_connections,
     bool* out_wlan_constrained_hint = nullptr,
     GUID* out_wlan_interface_guid = nullptr) noexcept {
@@ -4345,6 +4461,7 @@ void QueryWlanConnectionState(
     out_ssid.clear();
     out_signal_quality = 0;
     out_ethernet_connected = false;
+    out_ethernet_has_internet = false;
     out_active_connections.clear();
     if (out_wlan_constrained_hint) {
         *out_wlan_constrained_hint = false;
@@ -4352,6 +4469,12 @@ void QueryWlanConnectionState(
     if (out_wlan_interface_guid) {
         *out_wlan_interface_guid = GUID{};
     }
+
+    // Use the exact same physical wired NIC filter as lightweight mode so opening QuickSettings
+    // never flips virtual / TUN / WSL / Hyper-V profiles into a false Ethernet icon.
+    std::vector<GUID> ethernet_guids;
+    QueryPhysicalEthernetInterfaces(ethernet_guids);
+    out_ethernet_connected = !ethernet_guids.empty();
 
     bool fallback_wlan_inet = false;
     bool fallback_eth_inet = false;
@@ -4365,14 +4488,21 @@ void QueryWlanConnectionState(
             if (level == NetworkConnectivityLevel::None) {
                 return false;
             }
-            if (!profile.IsWlanConnectionProfile() && !profile.IsWwanConnectionProfile()) {
-                out_ethernet_connected = true;
-                if (level == NetworkConnectivityLevel::InternetAccess) {
-                    fallback_eth_inet = true;
+            if (!profile.IsWlanConnectionProfile()) {
+                if (out_ethernet_connected && level == NetworkConnectivityLevel::InternetAccess) {
+                    if (auto adapter = profile.NetworkAdapter()) {
+                        const winrt::guid adapter_id = adapter.NetworkAdapterId();
+                        for (const GUID& eth_guid : ethernet_guids) {
+                            if (adapter_id == winrt::guid(eth_guid)) {
+                                fallback_eth_inet = true;
+                                break;
+                            }
+                        }
+                    }
                 }
                 return false;
             }
-            if (!query_wlan || !profile.IsWlanConnectionProfile()) {
+            if (!query_wlan) {
                 return false;
             }
             out_connected = true;
@@ -4398,7 +4528,7 @@ void QueryWlanConnectionState(
             (void)inspect_profile(internet_profile);
         }
 
-        if ((!query_wlan || !out_connected) || !out_ethernet_connected) {
+        if ((query_wlan && !out_connected) || (out_ethernet_connected && !fallback_eth_inet)) {
             if (auto profiles = NetworkInformation::GetConnectionProfiles()) {
                 for (const auto& profile : profiles) {
                     (void)inspect_profile(profile);
@@ -4454,7 +4584,9 @@ void QueryWlanConnectionState(
         fallback_wlan_inet,
         fallback_eth_inet,
         out_wlan_has_internet,
-        out_active_connections);
+        out_active_connections,
+        &ethernet_guids,
+        &out_ethernet_has_internet);
 }
 
 [[nodiscard]] constexpr HotspotBand ToHotspotBand(TetheringWiFiBand band) noexcept {
@@ -4882,7 +5014,8 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
     bool wlan_present = false;
     bool wlan_up_or_dormant = false;
     bool wlan_connected = false;
-    bool ethernet_connected = false;
+    std::vector<GUID> wlan_all_guids;
+    std::vector<GUID> ethernet_guids;
 
     for (ULONG i = 0; i < table->NumEntries; ++i) {
         const MIB_IF_ROW2& row = table->Table[i];
@@ -4891,6 +5024,9 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
         }
         if (row.Type == IF_TYPE_IEEE80211 && row.OperStatus != IfOperStatusNotPresent) {
             wlan_present = true;
+            if (!IsZeroGuid(row.InterfaceGuid)) {
+                wlan_all_guids.push_back(row.InterfaceGuid);
+            }
             if (row.AdminStatus == NET_IF_ADMIN_STATUS_UP &&
                 row.OperStatus != IfOperStatusDown &&
                 row.OperStatus != IfOperStatusLowerLayerDown) {
@@ -4900,11 +5036,13 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
                 wlan_up_or_dormant = true;
                 wlan_connected = true;
             }
-        } else if (row.Type == IF_TYPE_ETHERNET_CSMACD && row.OperStatus == IfOperStatusUp) {
-            ethernet_connected = true;
+        } else if (IsPhysicalEthernetInterface(row) && !IsZeroGuid(row.InterfaceGuid)) {
+            ethernet_guids.push_back(row.InterfaceGuid);
         }
     }
     ::FreeMibTable(table);
+
+    const bool ethernet_connected = !ethernet_guids.empty();
 
     std::wstring wlan_ssid;
     uint32_t wlan_sig = 0;
@@ -4919,6 +5057,9 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
             wlan_sig = 0;
         }
     }
+    if (!wlan_connected && !wlan_all_guids.empty()) {
+        disconnected_wlan_guids = std::move(wlan_all_guids);
+    }
     if (wlan_present && !wlan_connected) {
         // When Wi-Fi radio is ON but not associated with any AP, MIB_IF_ROW2.OperStatus is
         // IfOperStatusDown; query the true hardware/software radio state via WlanQueryInterface
@@ -4932,6 +5073,7 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
     }
 
     bool wlan_has_internet = false;
+    bool ethernet_has_internet = false;
     std::vector<ActiveNetworkConnectionEntry> active_connections;
     QueryActiveConnectionsAndWlanInternet(
         wlan_connected,
@@ -4942,7 +5084,9 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
         false,
         false,
         wlan_has_internet,
-        active_connections);
+        active_connections,
+        &ethernet_guids,
+        &ethernet_has_internet);
 
     bool reg_airplane_enabled = false;
     const bool has_reg_airplane = QueryAirplaneModeFromRegistry(reg_airplane_enabled);
@@ -4973,6 +5117,7 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
             clear_captive_url ||
             clear_conn_details ||
             current_snapshot_.ethernet_connected != ethernet_connected ||
+            current_snapshot_.ethernet_has_internet != ethernet_has_internet ||
             current_snapshot_.wlan_ssid != wlan_ssid ||
             current_snapshot_.wlan_signal_quality != wlan_sig ||
             current_snapshot_.active_connections != active_connections ||
@@ -4991,6 +5136,7 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
                 current_snapshot_.wifi_connection_details = WifiConnectionDetails{};
             }
             current_snapshot_.ethernet_connected = ethernet_connected;
+            current_snapshot_.ethernet_has_internet = ethernet_has_internet;
             current_snapshot_.wlan_ssid = std::move(wlan_ssid);
             current_snapshot_.wlan_signal_quality = wlan_sig;
             current_snapshot_.active_connections = std::move(active_connections);
@@ -5009,19 +5155,57 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
         } catch (...) {
         }
     }
+
+    // If a physical link just came up before Windows NCSI finished verifying Internet access,
+    // schedule up to 3 bounded one-shot checks (2s / 3s / 5s) so the taskbar updates off the
+    // offline globe automatically without polling while idle.
+    const bool connected_pending_internet =
+        (wlan_connected || ethernet_connected) &&
+        !(wlan_connected && wlan_has_internet) &&
+        !(ethernet_connected && ethernet_has_internet);
+    if (lightweight_ncsi_retry_timer_ != nullptr) {
+        if (connected_pending_internet) {
+            const uint8_t attempt =
+                lightweight_ncsi_retry_count_.fetch_add(1, std::memory_order_acq_rel);
+            if (attempt < 3u) {
+                static constexpr int64_t kDelaysMs[3] = {2000, 3000, 5000};
+                LARGE_INTEGER due{};
+                due.QuadPart = -kDelaysMs[attempt] * 10000LL;
+                FILETIME ft{};
+                ft.dwLowDateTime = static_cast<DWORD>(due.LowPart);
+                ft.dwHighDateTime = static_cast<DWORD>(due.HighPart);
+                ::SetThreadpoolTimer(lightweight_ncsi_retry_timer_, &ft, 0, 250);
+            }
+        } else {
+            lightweight_ncsi_retry_count_.store(0, std::memory_order_release);
+            ::SetThreadpoolTimer(lightweight_ncsi_retry_timer_, nullptr, 0, 0);
+        }
+    }
 }
 
 void RadioNetworkService::StartLightweightMonitor() {
     if (running_.load(std::memory_order_acquire) ||
         lightweight_ip_notify_handle_ != nullptr ||
-        lightweight_airplane_wait_handle_ != nullptr) {
+        lightweight_airplane_wait_handle_ != nullptr ||
+        lightweight_ncsi_retry_timer_ != nullptr) {
         return;
     }
+
+    lightweight_ncsi_retry_count_.store(0, std::memory_order_release);
+    auto ncsi_timer_cb = [](PTP_CALLBACK_INSTANCE, PVOID caller_ctx, PTP_TIMER) noexcept {
+        if (auto* self = static_cast<RadioNetworkService*>(caller_ctx)) {
+            if (!self->running_.load(std::memory_order_acquire)) {
+                self->RefreshLightweightConnectivity();
+            }
+        }
+    };
+    lightweight_ncsi_retry_timer_ = ::CreateThreadpoolTimer(ncsi_timer_cb, this, nullptr);
 
     RefreshLightweightConnectivity();
 
     auto ip_cb = [](PVOID caller_ctx, PMIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE) noexcept {
         if (auto* self = static_cast<RadioNetworkService*>(caller_ctx)) {
+            self->lightweight_ncsi_retry_count_.store(0, std::memory_order_release);
             self->RefreshLightweightConnectivity();
         }
     };
@@ -5100,6 +5284,13 @@ void RadioNetworkService::StopLightweightMonitor() noexcept {
         ::CloseHandle(lightweight_airplane_reg_event_);
         lightweight_airplane_reg_event_ = nullptr;
     }
+    if (lightweight_ncsi_retry_timer_ != nullptr) {
+        ::SetThreadpoolTimer(lightweight_ncsi_retry_timer_, nullptr, 0, 0);
+        ::WaitForThreadpoolTimerCallbacks(lightweight_ncsi_retry_timer_, TRUE);
+        ::CloseThreadpoolTimer(lightweight_ncsi_retry_timer_);
+        lightweight_ncsi_retry_timer_ = nullptr;
+    }
+    lightweight_ncsi_retry_count_.store(0, std::memory_order_release);
 }
 
 bool RadioNetworkService::Start(StateChangedCallback callback) {
@@ -5521,6 +5712,7 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                             snap.wlan_ssid,
                             snap.wlan_signal_quality,
                             snap.ethernet_connected,
+                            snap.ethernet_has_internet,
                             snap.active_connections,
                             &wlan_constrained_hint,
                             &wlan_if_guid);
@@ -5595,6 +5787,7 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                             dummy_ssid,
                             dummy_sig,
                             snap.ethernet_connected,
+                            snap.ethernet_has_internet,
                             snap.active_connections);
                         if (snap.wlan_supported) {
                             with_wlan_handle([&](const WlanDynamicApi& wlan_api, HANDLE h_client) {

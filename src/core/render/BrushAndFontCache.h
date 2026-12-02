@@ -104,9 +104,9 @@ enum class FluentIconGlyph : wchar_t {
     Wifi1              = 0xE872, // 1 bar (dot)
     Wifi2              = 0xE873, // 2 bars
     Wifi3              = 0xE874, // 3 bars
-    WifiOff            = 0xEB5E,
     NetworkEthernet    = 0xE839,
-    NetworkOffline     = 0xEB55,
+    NetworkOffline     = 0xF384, // Win11 native disconnected / no-internet globe
+    NetworkDisconnect  = 0xEB55, // EthernetError / disconnect network drive & RDP
     Bluetooth          = 0xE702,
     MobileHotspot      = 0xE88A,
     AirplaneMode       = 0xE709,

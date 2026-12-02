@@ -2120,7 +2120,7 @@ void ThisPcDrivesView::ShowDriveContextMenu(
     if (drv.drive_type == DRIVE_REMOTE) {
         ui::PopupMenuItem disc_it{};
         disc_it.label = is_en ? L"Disconnect" : ZhUiC(L"断开");
-        disc_it.icon = core::FluentIconGlyph::NetworkOffline;
+        disc_it.icon = core::FluentIconGlyph::NetworkDisconnect;
         disc_it.on_invoke = [weak_self, letter = drv.drive_letter]() {
             if (auto locked = weak_self.lock()) {
                 static_cast<ThisPcDrivesView*>(locked.get())->DisconnectNetworkDriveAsync(letter);

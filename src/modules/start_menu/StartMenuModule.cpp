@@ -2352,7 +2352,7 @@ private:
         if (is_rdp) {
             menu_items.push_back(make_acc_item(
                 AccountMenuAction::DisconnectRemote,
-                core::FluentIconGlyph::NetworkOffline,
+                core::FluentIconGlyph::NetworkDisconnect,
                 std::wstring(Tr(StringId::StartMenuDisconnect))));
         }
         menu_items.push_back(ui::PopupMenuItem::Separator());

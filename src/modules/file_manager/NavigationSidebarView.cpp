@@ -2381,7 +2381,7 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
             const auto alive = alive_token_;
             ui::PopupMenuItem disc_drv{};
             disc_drv.label = is_en ? L"Disconnect network drive..." : ZhUiC(L"断开网络驱动器...");
-            disc_drv.icon = core::FluentIconGlyph::NetworkOffline;
+            disc_drv.icon = core::FluentIconGlyph::NetworkDisconnect;
             disc_drv.on_invoke = [weak_self, alive, thread_pool, ev_bus, hwnd]() {
                 if (!alive || !alive->load(std::memory_order_acquire)) {
                     return;
@@ -2449,7 +2449,7 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
         if (entry.drive_type == DRIVE_REMOTE && entry.drive_letter != 0) {
             ui::PopupMenuItem disc_it{};
             disc_it.label = is_en ? L"Disconnect" : ZhUiC(L"断开");
-            disc_it.icon = core::FluentIconGlyph::NetworkOffline;
+            disc_it.icon = core::FluentIconGlyph::NetworkDisconnect;
             disc_it.on_invoke = [weak_self, letter = entry.drive_letter]() {
                 if (auto locked = weak_self.lock()) {
                     static_cast<NavigationSidebarView*>(locked.get())->DisconnectNetworkDriveAsync(letter);

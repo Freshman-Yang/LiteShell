@@ -2607,7 +2607,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
 
         ui::PopupMenuItem disc_net{};
         disc_net.label = is_en ? L"Disconnect network drive..." : ZhUiC(L"断开网络驱动器...");
-        disc_net.icon = core::FluentIconGlyph::NetworkOffline;
+        disc_net.icon = core::FluentIconGlyph::NetworkDisconnect;
         disc_net.on_invoke = [thread_pool, owner_hwnd]() {
             InvokeNetworkDriveDialogAsync(thread_pool, owner_hwnd, true);
         };
@@ -2846,7 +2846,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
 
         ui::PopupMenuItem disc_net{};
         disc_net.label = is_en ? L"Disconnect network drive..." : ZhUiC(L"断开网络驱动器...");
-        disc_net.icon = core::FluentIconGlyph::NetworkOffline;
+        disc_net.icon = core::FluentIconGlyph::NetworkDisconnect;
         disc_net.on_invoke = [thread_pool, owner_hwnd]() {
             InvokeNetworkDriveDialogAsync(thread_pool, owner_hwnd, true);
         };
@@ -2976,7 +2976,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         if (has_disconnect) {
             ui::PopupMenuItem disc_it{};
             disc_it.label = is_en ? L"Disconnect" : ZhUiC(L"断开");
-            disc_it.icon = core::FluentIconGlyph::NetworkOffline;
+            disc_it.icon = core::FluentIconGlyph::NetworkDisconnect;
             disc_it.on_invoke = [thread_pool, drive_letter]() {
                 DisconnectNetworkDriveByLetterAsync(thread_pool, drive_letter);
             };

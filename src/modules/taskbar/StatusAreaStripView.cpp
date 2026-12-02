@@ -350,6 +350,10 @@ std::wstring StatusAreaStripView::FormatNetworkTooltip(
         return result;
     }
 
+    if (net.airplane_mode_enabled) {
+        return en ? L"Airplane mode" : std::wstring(zh_tr(L"飞行模式"));
+    }
+
     if (net.wlan_supported && !net.wlan_enabled && !net.ethernet_connected) {
         return en ? L"Wi-Fi: Off" : std::wstring(zh_tr(L"WLAN: 已关闭"));
     }
@@ -1221,15 +1225,32 @@ ID2D1Bitmap1* StatusAreaStripView::ResolvePinnedTrayBitmap(const os::TrayIconEnt
 }
 
 core::FluentIconGlyph StatusAreaStripView::ResolveNetworkGlyph() const noexcept {
-    if (net_snapshot_.wlan_supported && net_snapshot_.wlan_enabled && net_snapshot_.wlan_connected) {
-        return core::ResolveWifiSignalGlyph(net_snapshot_.wlan_signal_quality);
-    }
-    if (net_snapshot_.ethernet_connected) {
+    const bool eth_inet =
+        net_snapshot_.ethernet_connected && net_snapshot_.ethernet_has_internet;
+    const bool wlan_online =
+        net_snapshot_.wlan_supported &&
+        net_snapshot_.wlan_enabled &&
+        net_snapshot_.wlan_connected;
+    const bool wlan_inet = wlan_online && net_snapshot_.wlan_has_internet;
+
+    // Windows 11 native taskbar network icon priority:
+    // 1. Wired Ethernet with Internet access
+    if (eth_inet) {
         return core::FluentIconGlyph::NetworkEthernet;
     }
-    if (net_snapshot_.wlan_supported && net_snapshot_.wlan_enabled) {
-        return core::FluentIconGlyph::WifiOff;
+    // 2. Wi-Fi with Internet access (signal strength bars)
+    if (wlan_inet) {
+        return core::ResolveWifiSignalGlyph(net_snapshot_.wlan_signal_quality);
     }
+    // 3. Connected to a network without Internet access -> Win11 offline globe
+    if (net_snapshot_.ethernet_connected || wlan_online) {
+        return core::FluentIconGlyph::NetworkOffline;
+    }
+    // 4. Airplane mode enabled (and no active connection) -> Airplane icon
+    if (net_snapshot_.airplane_mode_enabled) {
+        return core::FluentIconGlyph::AirplaneMode;
+    }
+    // 5. Not connected (Wi-Fi on/unconnected, Wi-Fi off, or no cable) -> Win11 offline globe
     return core::FluentIconGlyph::NetworkOffline;
 }
 
