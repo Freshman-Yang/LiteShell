@@ -91,7 +91,7 @@ public:
 
         ID2D1SolidColorBrush* text_primary = mod_brush(ThemeBrushRole::TextPrimary);
         ID2D1SolidColorBrush* text_secondary = mod_brush(ThemeBrushRole::TextSecondary);
-        ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::Accent);
+        ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::AccentTextFill);
 
         const float inner_left = dlg.left + 16.0f;
         const float inner_w = (std::max)(80.0f, dlg.Width() - 32.0f);
@@ -1480,7 +1480,7 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
 
     ID2D1SolidColorBrush* text_primary = mod_brush(ThemeBrushRole::TextPrimary);
     ID2D1SolidColorBrush* text_secondary = mod_brush(ThemeBrushRole::TextSecondary);
-    ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::Accent);
+    ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::AccentTextFill);
     ID2D1SolidColorBrush* divider_brush = mod_brush(ThemeBrushRole::BorderSubtle);
 
     // 1. Header Title & Middle Status Text (strictly Regular TextFormatRole::Body)
@@ -1908,7 +1908,7 @@ void BluetoothSubView::PaintDeviceDetailsBody(const PaintContext& ctx, const Rec
 
     ID2D1SolidColorBrush* text_primary = mod_brush(ThemeBrushRole::TextPrimary);
     ID2D1SolidColorBrush* text_secondary = mod_brush(ThemeBrushRole::TextSecondary);
-    ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::Accent);
+    ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::AccentTextFill);
 
     const BluetoothDeviceEntry* dev = FindDetailsDevice();
     if (dev == nullptr) {

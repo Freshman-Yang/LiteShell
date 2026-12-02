@@ -666,7 +666,7 @@ private:
         col_primary.a *= op;
         ColorRgba col_secondary = ctx.brushes->GetBrushColor(ThemeBrushRole::TextSecondary);
         col_secondary.a *= op;
-        ColorRgba col_accent = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+        ColorRgba col_accent = ctx.brushes->GetBrushColor(ThemeBrushRole::AccentTextFill);
         col_accent.a *= op;
 
         ID2D1SolidColorBrush* hdr_text_primary = ctx.brushes->GetOrCreateSolidBrush(col_primary);
@@ -782,6 +782,7 @@ private:
         const ColorRgba col_text_secondary = ctx.brushes->GetBrushColor(ThemeBrushRole::TextSecondary);
         const ColorRgba col_accent = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
         const ColorRgba col_accent_text = ctx.brushes->GetBrushColor(ThemeBrushRole::AccentText);
+        const ColorRgba col_accent_text_fill = ctx.brushes->GetBrushColor(ThemeBrushRole::AccentTextFill);
         const ColorRgba col_hover = is_dark_theme
             ? ColorRgba{1.0f, 1.0f, 1.0f, 0.08f}
             : ColorRgba{0.0f, 0.0f, 0.0f, 0.05f};
@@ -905,7 +906,7 @@ private:
                     sub_col = col_accent_text.WithAlpha(0.92f * base_op);
                 } else {
                     if (cell.highlight_sub_label) {
-                        sub_col = col_accent;
+                        sub_col = col_accent_text_fill;
                     }
                     sub_col.a *= (base_op * month_fade);
                 }

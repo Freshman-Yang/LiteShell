@@ -309,7 +309,7 @@ void ProjectionSubView::OnPaint(const PaintContext& ctx) {
 
     ID2D1SolidColorBrush* text_primary = mod_brush(ThemeBrushRole::TextPrimary);
     ID2D1SolidColorBrush* text_secondary = mod_brush(ThemeBrushRole::TextSecondary);
-    ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::Accent);
+    ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::AccentTextFill);
     ID2D1SolidColorBrush* divider_brush = mod_brush(ThemeBrushRole::BorderSubtle);
 
     // Header Title ("投影" / "Project")

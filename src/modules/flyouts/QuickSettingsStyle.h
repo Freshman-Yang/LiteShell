@@ -107,7 +107,7 @@ inline void PaintRowAccentIndicator(
     if (dc == nullptr || brushes == nullptr || row_rc.IsEmpty()) {
         return;
     }
-    ColorRgba c = brushes->GetBrushColor(ThemeBrushRole::Accent);
+    ColorRgba c = brushes->GetBrushColor(ThemeBrushRole::AccentTextFill);
     c.a *= opacity;
     if (auto* accent_br = brushes->GetOrCreateSolidBrush(c)) {
         const float pill_h = std::clamp(row_rc.Height() - 20.0f, 14.0f, 18.0f);

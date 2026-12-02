@@ -2051,7 +2051,7 @@ void WifiSubView::PaintNetworkListBody(const PaintContext& ctx, const RectF& vp)
 
     ID2D1SolidColorBrush* text_primary = mod_brush(ThemeBrushRole::TextPrimary);
     ID2D1SolidColorBrush* text_secondary = mod_brush(ThemeBrushRole::TextSecondary);
-    ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::Accent);
+    ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::AccentTextFill);
     ID2D1SolidColorBrush* danger_brush = mod_brush(ThemeBrushRole::Danger);
 
     if (!snapshot_.wlan_supported || !snapshot_.wlan_enabled) {
@@ -2372,7 +2372,7 @@ void WifiSubView::PaintKnownNetworksBody(const PaintContext& ctx, const RectF& v
 
     ID2D1SolidColorBrush* text_primary = mod_brush(ThemeBrushRole::TextPrimary);
     ID2D1SolidColorBrush* text_secondary = mod_brush(ThemeBrushRole::TextSecondary);
-    ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::Accent);
+    ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::AccentTextFill);
 
     if (snapshot_.saved_wifi_profiles.empty()) {
         if (text_secondary != nullptr) {
@@ -2526,7 +2526,7 @@ void WifiSubView::PaintConnectionDetailsBody(const PaintContext& ctx, const Rect
 
     ID2D1SolidColorBrush* text_primary = mod_brush(ThemeBrushRole::TextPrimary);
     ID2D1SolidColorBrush* text_secondary = mod_brush(ThemeBrushRole::TextSecondary);
-    ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::Accent);
+    ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::AccentTextFill);
 
     if (!snapshot_.wlan_supported || !snapshot_.wlan_enabled || !snapshot_.wlan_connected) {
         if (text_secondary != nullptr) {

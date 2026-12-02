@@ -651,7 +651,7 @@ public:
 
         // 1. Top Header Bar (Icon + Title)
         const bool is_admin = owner_->admin_mod_active_;
-        const ThemeBrushRole header_fg_role = is_admin ? ThemeBrushRole::Accent : ThemeBrushRole::TextPrimary;
+        const ThemeBrushRole header_fg_role = is_admin ? ThemeBrushRole::AccentTextFill : ThemeBrushRole::TextPrimary;
         ColorRgba header_fg_col = ctx.brushes->GetBrushColor(header_fg_role);
         header_fg_col.a *= op;
         if (ID2D1SolidColorBrush* hdr_brush = ctx.brushes->GetOrCreateSolidBrush(header_fg_col)) {

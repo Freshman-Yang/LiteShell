@@ -25,6 +25,7 @@ enum class ThemeBrushRole : uint8_t {
     AccentDark,
     AccentSubtle,
     AccentText,
+    AccentTextFill,
     Danger,
     Warning,
     Success,

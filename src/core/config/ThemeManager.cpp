@@ -97,6 +97,78 @@ struct HsvColor {
     };
 }
 
+// WCAG 2.1 sRGB relative luminance in [0, 1].
+[[nodiscard]] float RelativeLuminance(const ColorRgba& c) noexcept {
+    auto to_linear = [](float ch) noexcept -> float {
+        ch = std::clamp(ch, 0.0f, 1.0f);
+        return (ch <= 0.04045f) ? (ch / 12.92f) : std::pow((ch + 0.055f) / 1.055f, 2.4f);
+    };
+    return 0.2126f * to_linear(c.r) + 0.7152f * to_linear(c.g) + 0.0722f * to_linear(c.b);
+}
+
+// Derives a hue-preserving, WCAG-calibrated accent text color for translucent glass surfaces:
+// - Dark mode: starts from vibrant Light2 and raises value/relaxes saturation only as far as
+//   needed to reach relative luminance >= 0.52 (crisp & luminous without chalky white shift).
+// - Light mode: starts from Dark1 and deepens value only as far as needed to reach
+//   relative luminance <= 0.11 (rich & crisp on light frosted glass).
+[[nodiscard]] ColorRgba ComputeAccentTextFill(
+    const SystemAccentPalette& pal,
+    bool is_dark_mode) noexcept {
+    if (is_dark_mode) {
+        constexpr float kDarkMinLum = 0.52f;
+        ColorRgba col = pal.light2;
+        col.a = 1.0f;
+        if (RelativeLuminance(col) >= kDarkMinLum) {
+            return col;
+        }
+        const HsvColor hsv = RgbToHsv(col);
+        const ColorRgba max_v = HsvToRgb(HsvColor{hsv.h, hsv.s, 1.0f}, 1.0f);
+        if (RelativeLuminance(max_v) >= kDarkMinLum) {
+            float lo = hsv.v;
+            float hi = 1.0f;
+            for (int i = 0; i < 12; ++i) {
+                const float mid = 0.5f * (lo + hi);
+                if (RelativeLuminance(HsvToRgb(HsvColor{hsv.h, hsv.s, mid}, 1.0f)) < kDarkMinLum) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return HsvToRgb(HsvColor{hsv.h, hsv.s, hi}, 1.0f);
+        }
+        float lo = 0.0f;
+        float hi = hsv.s;
+        for (int i = 0; i < 12; ++i) {
+            const float mid = 0.5f * (lo + hi);
+            if (RelativeLuminance(HsvToRgb(HsvColor{hsv.h, mid, 1.0f}, 1.0f)) < kDarkMinLum) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        return HsvToRgb(HsvColor{hsv.h, lo, 1.0f}, 1.0f);
+    }
+
+    constexpr float kLightMaxLum = 0.11f;
+    ColorRgba col = pal.dark1;
+    col.a = 1.0f;
+    if (RelativeLuminance(col) <= kLightMaxLum) {
+        return col;
+    }
+    const HsvColor hsv = RgbToHsv(col);
+    float lo = 0.05f;
+    float hi = hsv.v;
+    for (int i = 0; i < 12; ++i) {
+        const float mid = 0.5f * (lo + hi);
+        if (RelativeLuminance(HsvToRgb(HsvColor{hsv.h, hsv.s, mid}, 1.0f)) > kLightMaxLum) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    return HsvToRgb(HsvColor{hsv.h, hsv.s, lo}, 1.0f);
+}
+
 [[nodiscard]] bool ColorsApproximatelyEqual(const ColorRgba& a, const ColorRgba& b, float eps = 4.0f / 255.0f) noexcept {
     return std::fabs(a.r - b.r) <= eps &&
            std::fabs(a.g - b.g) <= eps &&
@@ -1137,6 +1209,7 @@ ResolvedTheme ThemeManager::ComputeResolvedTheme(const ThemeConfig& cfg) const {
     resolved.accent_color = accent_pal.base;
     resolved.accent_light = accent_pal.light2;
     resolved.accent_dark  = accent_pal.dark1;
+    resolved.accent_text_fill = ComputeAccentTextFill(accent_pal, resolved.is_dark_mode);
     resolved.accent_color_rgba = PackColorRgbaToUint32(resolved.accent_color);
 
     // 3. Select Active Palette

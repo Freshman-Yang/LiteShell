@@ -300,6 +300,10 @@ void BrushAndFontCache::ComputeRoleColors(
     const float luminance = 0.2126f * accent.r + 0.7152f * accent.g + 0.0722f * accent.b;
     out_colors[static_cast<size_t>(ThemeBrushRole::AccentText)] =
         (luminance > 0.58f) ? ColorRgba{0.08f, 0.08f, 0.08f, 1.0f} : ColorRgba{1.0f, 1.0f, 1.0f, 1.0f};
+    out_colors[static_cast<size_t>(ThemeBrushRole::AccentTextFill)] =
+        (theme.accent_text_fill.a > 0.01f)
+            ? theme.accent_text_fill
+            : (theme.is_dark_mode ? accent_light : accent_dark);
 
     out_colors[static_cast<size_t>(ThemeBrushRole::Danger)] = pal.danger_color;
     out_colors[static_cast<size_t>(ThemeBrushRole::Warning)] = pal.warning_color;

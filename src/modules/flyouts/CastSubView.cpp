@@ -911,7 +911,7 @@ void CastSubView::PaintBodyContent(const PaintContext& ctx) {
     const bool is_dark_theme = (text_pri_raw.r > 0.5f);
     ID2D1SolidColorBrush* text_primary = mod_brush(ThemeBrushRole::TextPrimary);
     ID2D1SolidColorBrush* text_secondary = mod_brush(ThemeBrushRole::TextSecondary);
-    ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::Accent);
+    ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::AccentTextFill);
     ID2D1SolidColorBrush* subtle_div = mod_brush(ThemeBrushRole::BorderSubtle, 0.45f);
 
     // ========================================================================

@@ -29,6 +29,7 @@ struct ResolvedTheme {
     ColorRgba accent_color{ColorRgba::FromHex("#4CC2FF")};
     ColorRgba accent_light{ColorRgba::FromHex("#99EBFF")};
     ColorRgba accent_dark{ColorRgba::FromHex("#0091F8")};
+    ColorRgba accent_text_fill{ColorRgba::FromHex("#64CBFF")};
     uint32_t accent_color_rgba{0x4CC2FFFFu};
 
     ThemePalette palette{ThemePalette::DefaultDark()};
