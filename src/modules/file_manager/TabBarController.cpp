@@ -228,7 +228,10 @@ uint64_t TabBarController::AddNewTab(
 
     if (activate || tabs_.size() == 1) {
         active_index_ = new_index;
+        EnsureTabVisible(active_index_);
         NotifyActiveTabChanged(false);
+    } else {
+        ClampScrollOffset();
     }
 
     Invalidate();
@@ -272,7 +275,10 @@ uint64_t TabBarController::AdoptTransferredTabAt(
 
     if (activate || tabs_.size() == 1) {
         active_index_ = clamped_idx;
+        EnsureTabVisible(active_index_);
         NotifyActiveTabChanged(true);
+    } else {
+        ClampScrollOffset();
     }
     Invalidate();
     return id;
@@ -291,6 +297,7 @@ uint64_t TabBarController::DuplicateTab(size_t tab_index) {
     const size_t insert_pos = tab_index + 1;
     tabs_.insert(tabs_.begin() + static_cast<ptrdiff_t>(insert_pos), std::move(copy));
     active_index_ = insert_pos;
+    EnsureTabVisible(active_index_);
     NotifyActiveTabChanged(true);
     Invalidate();
     return tabs_[insert_pos].tab_id;
@@ -305,6 +312,8 @@ bool TabBarController::CloseTabByIndex(size_t tab_index) {
     if (tabs_.size() == 1) {
         tabs_.clear();
         active_index_ = 0;
+        scroll_offset_x_dip_ = 0.0f;
+        pending_ensure_active_visible_ = false;
         Invalidate();
         if (on_last_tab_closed_) {
             on_last_tab_closed_();
@@ -322,7 +331,10 @@ bool TabBarController::CloseTabByIndex(size_t tab_index) {
     }
 
     if (closing_active) {
+        EnsureTabVisible(active_index_);
         NotifyActiveTabChanged(true);
+    } else {
+        ClampScrollOffset();
     }
     Invalidate();
     return true;
@@ -348,6 +360,8 @@ void TabBarController::CloseOtherTabs(size_t keep_index) {
     tabs_.clear();
     tabs_.push_back(std::move(kept));
     active_index_ = 0;
+    scroll_offset_x_dip_ = 0.0f;
+    pending_ensure_active_visible_ = false;
     NotifyActiveTabChanged(true);
     Invalidate();
 }
@@ -360,7 +374,10 @@ void TabBarController::CloseTabsToRight(size_t base_index) {
     tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(base_index + 1), tabs_.end());
     if (active_was_right) {
         active_index_ = base_index;
+        EnsureTabVisible(active_index_);
         NotifyActiveTabChanged(true);
+    } else {
+        ClampScrollOffset();
     }
     Invalidate();
 }
@@ -381,6 +398,8 @@ std::optional<ExplorerTabState> TabBarController::DetachTabByIndex(size_t tab_in
 
     if (tabs_.empty()) {
         active_index_ = 0;
+        scroll_offset_x_dip_ = 0.0f;
+        pending_ensure_active_visible_ = false;
         Invalidate();
         if (on_last_tab_closed_) {
             on_last_tab_closed_();
@@ -395,7 +414,10 @@ std::optional<ExplorerTabState> TabBarController::DetachTabByIndex(size_t tab_in
     }
 
     if (was_active) {
+        EnsureTabVisible(active_index_);
         NotifyActiveTabChanged(true);
+    } else {
+        ClampScrollOffset();
     }
     Invalidate();
     return detached;
@@ -417,6 +439,8 @@ void TabBarController::MoveTabToNewWindow(size_t tab_index) {
 
     if (tabs_.empty()) {
         active_index_ = 0;
+        scroll_offset_x_dip_ = 0.0f;
+        pending_ensure_active_visible_ = false;
         on_move_to_new_window_(std::move(detached));
         if (on_last_tab_closed_) {
             on_last_tab_closed_();
@@ -431,7 +455,10 @@ void TabBarController::MoveTabToNewWindow(size_t tab_index) {
     }
 
     if (was_active) {
+        EnsureTabVisible(active_index_);
         NotifyActiveTabChanged(true);
+    } else {
+        ClampScrollOffset();
     }
     Invalidate();
     on_move_to_new_window_(std::move(detached));
@@ -442,10 +469,16 @@ bool TabBarController::ActivateTabByIndex(size_t tab_index) {
         return false;
     }
     if (tab_index == active_index_) {
+        const float before_scroll = scroll_offset_x_dip_;
+        EnsureTabVisible(active_index_);
+        if (std::abs(scroll_offset_x_dip_ - before_scroll) > 0.25f) {
+            Invalidate();
+        }
         return true;
     }
     CaptureCurrentTabViewportState();
     active_index_ = tab_index;
+    EnsureTabVisible(active_index_);
     NotifyActiveTabChanged(true);
     Invalidate();
     return true;
@@ -766,6 +799,84 @@ void TabBarController::SetMaximizeButtonNcState(bool hovered, bool pressed) noex
     }
 }
 
+void TabBarController::Arrange(const RectF& final_rect_dip) {
+    const float prev_width = GetBounds().Width();
+    ui::Widget::Arrange(final_rect_dip);
+    const float new_width = GetBounds().Width();
+    if (pending_ensure_active_visible_ || new_width < prev_width - 0.5f) {
+        EnsureTabVisible(active_index_);
+    } else {
+        ClampScrollOffset();
+    }
+}
+
+std::wstring TabBarController::GetTooltipTextAt(PointF local_pos_dip) const {
+    if (tabs_.empty() ||
+        is_tab_press_armed_ ||
+        is_dragging_tab_ ||
+        is_detached_tab_drag_ ||
+        external_merge_preview_.has_value() ||
+        ole_drop_tab_index_.has_value() ||
+        pressed_scroll_btn_ != ScrollButtonKind::None ||
+        is_new_tab_pressed_ ||
+        pressed_caption_btn_ != CaptionButtonKind::None) {
+        return {};
+    }
+
+    if ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+        (::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 ||
+        (::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0) {
+        return {};
+    }
+
+    if (ui::PopupMenuWindow::Shared().IsMenuOpen()) {
+        return {};
+    }
+    if (const auto* host = GetHost();
+        host != nullptr && host->GetHwnd() != nullptr &&
+        ui::PopupMenuWindow::IsSharedMenuOpenForOwner(host->GetHwnd())) {
+        return {};
+    }
+
+    if (HitTestCaptionButton(local_pos_dip) != CaptionButtonKind::None) {
+        return {};
+    }
+
+    const TabStripLayout layout = ComputeTabStripLayout();
+    if (HitTestScrollButton(local_pos_dip, layout) != ScrollButtonKind::None ||
+        layout.new_tab_btn_rect.Contains(local_pos_dip)) {
+        return {};
+    }
+
+    const auto hit_idx = HitTestTabIndex(local_pos_dip, layout);
+    if (!hit_idx.has_value() || *hit_idx >= tabs_.size()) {
+        return {};
+    }
+
+    const RectF tab_rc = GetTabSlotRectLocal(*hit_idx, layout);
+    const RectF close_rc = GetTabCloseButtonRectLocal(tab_rc);
+    if (IsTabCloseButtonInteractive(close_rc, layout) && close_rc.Contains(local_pos_dip)) {
+        return {};
+    }
+
+    const ExplorerTabState& tab = tabs_[*hit_idx];
+    if (tab.title.empty()) {
+        return {};
+    }
+
+    const std::wstring stripped = os::FileSystemUtils::StripExtendedLengthPrefix(tab.current_path);
+    const bool is_virtual =
+        stripped.empty() ||
+        (stripped.size() >= 6 &&
+         EqualsCaseInsensitiveAsciiW(std::wstring_view(stripped).substr(0, 6), L"shell:")) ||
+        stripped.starts_with(L"::{") ||
+        shell_view::IsControlPanelVirtualPath(stripped);
+    if (!is_virtual && stripped != tab.title) {
+        return tab.title + L"\n" + stripped;
+    }
+    return tab.title;
+}
+
 size_t TabBarController::GetEffectiveVisualSlotCount() const noexcept {
     if (is_dragging_tab_ && is_detached_tab_drag_ && tabs_.size() > 1) {
         return tabs_.size() - 1;
@@ -776,30 +887,110 @@ size_t TabBarController::GetEffectiveVisualSlotCount() const noexcept {
     return tabs_.size();
 }
 
-float TabBarController::ComputeSingleTabWidthForCountDip(size_t slot_count) const noexcept {
+TabBarController::TabStripLayout TabBarController::ComputeTabStripLayoutForCount(
+    size_t slot_count) const noexcept {
+    TabStripLayout layout{};
+    const RectF bounds = GetLocalBounds();
+    const float total_w = bounds.Width();
+    const float tab_top = is_window_maximized_ ? 3.0f : kTabTopMarginDip;
+    const float avail_h = (std::max)(kNewTabButtonHeightDip, bounds.Height() - tab_top);
+    const float btn_y = tab_top + (avail_h - kNewTabButtonHeightDip) * 0.5f;
+
+    const float caption_left = (std::max)(0.0f, total_w - kCaptionButtonWidthDip * 3.0f);
+    const float drag_reserve = (total_w >= 420.0f) ? kMinDragSpaceDip : 8.0f;
+    const float max_plus_right = (std::max)(0.0f, caption_left - drag_reserve);
+    const float max_plus_left = (std::max)(kTabLeftMarginDip, max_plus_right - kNewTabButtonWidthDip);
+    const float avail_no_scroll = (std::max)(0.0f, max_plus_left - kNewTabButtonGapDip - kTabLeftMarginDip);
+
     if (slot_count == 0) {
-        return kTabMaxWidthDip;
+        layout.tab_w = kTabMaxWidthDip;
+        layout.viewport_left = kTabLeftMarginDip;
+        layout.viewport_right = kTabLeftMarginDip + avail_no_scroll;
+        layout.new_tab_btn_rect = RectF::FromXYWH(
+            (std::min)(kTabLeftMarginDip + kNewTabButtonGapDip, max_plus_left),
+            btn_y,
+            kNewTabButtonWidthDip,
+            kNewTabButtonHeightDip);
+        return layout;
     }
-    const float total_w = GetBounds().Width();
-    const float reserved_right = kCaptionButtonWidthDip * 3.0f + kNewTabButtonWidthDip + 48.0f;
-    const float left_margin = 10.0f;
-    const float avail_w = (std::max)(
-        kTabMinWidthDip,
-        total_w - left_margin - reserved_right - static_cast<float>(slot_count - 1) * kTabGapDip);
-    const float raw_tab_w = avail_w / static_cast<float>(slot_count);
-    return std::clamp(raw_tab_w, kTabMinWidthDip, kTabMaxWidthDip);
+
+    const float gaps_w = static_cast<float>(slot_count - 1) * kTabGapDip;
+    const float min_content_w = static_cast<float>(slot_count) * kTabMinWidthDip + gaps_w;
+
+    if (slot_count == 1 || min_content_w <= avail_no_scroll + 0.5f) {
+        const float raw_tab_w = (slot_count == 1)
+            ? (std::min)(kTabMaxWidthDip, (std::max)(0.0f, avail_no_scroll))
+            : ((avail_no_scroll - gaps_w) / static_cast<float>(slot_count));
+        layout.tab_w = (slot_count == 1)
+            ? raw_tab_w
+            : std::clamp(raw_tab_w, kTabMinWidthDip, kTabMaxWidthDip);
+        layout.content_w = static_cast<float>(slot_count) * layout.tab_w + gaps_w;
+        layout.viewport_left = kTabLeftMarginDip;
+        layout.viewport_right = kTabLeftMarginDip + avail_no_scroll;
+        const float plus_x = (std::min)(
+            layout.viewport_left + layout.content_w + kNewTabButtonGapDip,
+            max_plus_left);
+        layout.new_tab_btn_rect = RectF::FromXYWH(
+            plus_x,
+            btn_y,
+            kNewTabButtonWidthDip,
+            kNewTabButtonHeightDip);
+        return layout;
+    }
+
+    layout.overflowing = true;
+    layout.tab_w = kTabMinWidthDip;
+    layout.content_w = min_content_w;
+
+    constexpr float kScrollBtnLeftEdgeDip = 6.0f;
+    const float scroll_btn_y = tab_top + (avail_h - kTabScrollButtonHeightDip) * 0.5f;
+
+    layout.new_tab_btn_rect = RectF::FromXYWH(
+        max_plus_left,
+        btn_y,
+        kNewTabButtonWidthDip,
+        kNewTabButtonHeightDip);
+
+    const float right_scroll_x = (std::max)(
+        kScrollBtnLeftEdgeDip + kTabScrollButtonWidthDip + kTabScrollButtonGapDip,
+        layout.new_tab_btn_rect.left - kNewTabButtonGapDip - kTabScrollButtonWidthDip);
+
+    layout.scroll_left_btn_rect = RectF::FromXYWH(
+        kScrollBtnLeftEdgeDip,
+        scroll_btn_y,
+        kTabScrollButtonWidthDip,
+        kTabScrollButtonHeightDip);
+    layout.scroll_right_btn_rect = RectF::FromXYWH(
+        right_scroll_x,
+        scroll_btn_y,
+        kTabScrollButtonWidthDip,
+        kTabScrollButtonHeightDip);
+
+    layout.viewport_left = layout.scroll_left_btn_rect.right + kTabScrollButtonGapDip;
+    layout.viewport_right = (std::max)(
+        layout.viewport_left,
+        layout.scroll_right_btn_rect.left - kTabScrollButtonGapDip);
+
+    const float viewport_w = layout.viewport_right - layout.viewport_left;
+    layout.max_scroll_x = (std::max)(0.0f, layout.content_w - viewport_w);
+    layout.scroll_offset_x = std::clamp(scroll_offset_x_dip_, 0.0f, layout.max_scroll_x);
+    layout.can_scroll_left = (layout.scroll_offset_x > 0.5f);
+    layout.can_scroll_right = (layout.scroll_offset_x < layout.max_scroll_x - 0.5f);
+    return layout;
 }
 
-float TabBarController::ComputeSingleTabWidthDip() const noexcept {
-    return ComputeSingleTabWidthForCountDip(GetEffectiveVisualSlotCount());
+TabBarController::TabStripLayout TabBarController::ComputeTabStripLayout() const noexcept {
+    return ComputeTabStripLayoutForCount(GetEffectiveVisualSlotCount());
 }
 
-RectF TabBarController::GetTabSlotRectLocal(size_t index, float tab_width_dip) const noexcept {
-    const float left_margin = 10.0f;
-    const float x = left_margin + static_cast<float>(index) * (tab_width_dip + kTabGapDip);
+RectF TabBarController::GetTabSlotRectLocal(
+    size_t index,
+    const TabStripLayout& layout) const noexcept {
+    const float x = layout.viewport_left - layout.scroll_offset_x +
+                    static_cast<float>(index) * (layout.tab_w + kTabGapDip);
     const float y = is_window_maximized_ ? 3.0f : kTabTopMarginDip;
     const float h = GetBounds().Height() - y;
-    return RectF::FromXYWH(x, y, tab_width_dip, h);
+    return RectF::FromXYWH(x, y, layout.tab_w, h);
 }
 
 RectF TabBarController::GetTabCloseButtonRectLocal(const RectF& tab_rect) const noexcept {
@@ -808,19 +999,11 @@ RectF TabBarController::GetTabCloseButtonRectLocal(const RectF& tab_rect) const 
     return RectF::FromXYWH(x, y, kTabCloseButtonSizeDip, kTabCloseButtonSizeDip);
 }
 
-RectF TabBarController::GetNewTabButtonRectForCountLocal(
-    size_t slot_count,
-    float tab_width_dip) const noexcept {
-    const float left_margin = 10.0f;
-    const float x = left_margin + static_cast<float>(slot_count) * (tab_width_dip + kTabGapDip) + 4.0f;
-    const float tab_top = is_window_maximized_ ? 3.0f : kTabTopMarginDip;
-    const float avail_h = (std::max)(kNewTabButtonHeightDip, GetBounds().Height() - tab_top);
-    const float y = tab_top + (avail_h - kNewTabButtonHeightDip) * 0.5f;
-    return RectF::FromXYWH(x, y, kNewTabButtonWidthDip, kNewTabButtonHeightDip);
-}
-
-RectF TabBarController::GetNewTabButtonRectLocal(float tab_width_dip) const noexcept {
-    return GetNewTabButtonRectForCountLocal(GetEffectiveVisualSlotCount(), tab_width_dip);
+bool TabBarController::IsTabCloseButtonInteractive(
+    const RectF& close_rc,
+    const TabStripLayout& layout) const noexcept {
+    const float cx = close_rc.Center().x;
+    return cx >= layout.viewport_left && cx <= layout.viewport_right;
 }
 
 RectF TabBarController::GetCaptionButtonRectLocal(CaptionButtonKind kind) const noexcept {
@@ -839,14 +1022,90 @@ RectF TabBarController::GetCaptionButtonRectLocal(CaptionButtonKind kind) const 
     }
 }
 
-std::optional<size_t> TabBarController::HitTestTabIndex(PointF local_pos_dip) const noexcept {
-    const float tab_w = ComputeSingleTabWidthDip();
+void TabBarController::ClampScrollOffset() noexcept {
+    const TabStripLayout layout = ComputeTabStripLayout();
+    scroll_offset_x_dip_ = layout.overflowing ? layout.scroll_offset_x : 0.0f;
+}
+
+void TabBarController::EnsureTabVisible(size_t index) noexcept {
+    if (tabs_.empty() || index >= tabs_.size()) {
+        ClampScrollOffset();
+        return;
+    }
+    if (GetLocalBounds().Width() <= 1.0f) {
+        pending_ensure_active_visible_ = true;
+        return;
+    }
+    pending_ensure_active_visible_ = false;
+    const TabStripLayout layout = ComputeTabStripLayout();
+    if (!layout.overflowing) {
+        scroll_offset_x_dip_ = 0.0f;
+        return;
+    }
+    const float viewport_w = layout.viewport_right - layout.viewport_left;
+    if (viewport_w <= 1.0f) {
+        scroll_offset_x_dip_ = 0.0f;
+        return;
+    }
+    const float stride = layout.tab_w + kTabGapDip;
+    const float tab_start = static_cast<float>(index) * stride;
+    const float tab_end = tab_start + layout.tab_w;
+    float next_scroll = layout.scroll_offset_x;
+    if (tab_start < next_scroll) {
+        next_scroll = tab_start;
+    } else if (tab_end > next_scroll + viewport_w) {
+        next_scroll = tab_end - viewport_w;
+    }
+    scroll_offset_x_dip_ = std::clamp(next_scroll, 0.0f, layout.max_scroll_x);
+}
+
+void TabBarController::ScrollStripByDip(float delta_x_dip) noexcept {
+    const TabStripLayout layout = ComputeTabStripLayout();
+    if (!layout.overflowing || layout.max_scroll_x <= 0.5f) {
+        scroll_offset_x_dip_ = 0.0f;
+        return;
+    }
+    const float next_scroll = std::clamp(
+        layout.scroll_offset_x + delta_x_dip,
+        0.0f,
+        layout.max_scroll_x);
+    if (std::abs(next_scroll - scroll_offset_x_dip_) > 0.25f) {
+        scroll_offset_x_dip_ = next_scroll;
+        Invalidate();
+    }
+}
+
+std::optional<size_t> TabBarController::HitTestTabIndex(
+    PointF local_pos_dip,
+    const TabStripLayout& layout) const noexcept {
+    if (local_pos_dip.x < layout.viewport_left || local_pos_dip.x >= layout.viewport_right) {
+        return std::nullopt;
+    }
     for (size_t i = 0; i < tabs_.size(); ++i) {
-        if (GetTabSlotRectLocal(i, tab_w).Contains(local_pos_dip)) {
+        if (GetTabSlotRectLocal(i, layout).Contains(local_pos_dip)) {
             return i;
         }
     }
     return std::nullopt;
+}
+
+std::optional<size_t> TabBarController::HitTestTabIndex(PointF local_pos_dip) const noexcept {
+    return HitTestTabIndex(local_pos_dip, ComputeTabStripLayout());
+}
+
+TabBarController::ScrollButtonKind TabBarController::HitTestScrollButton(
+    PointF local_pos_dip,
+    const TabStripLayout& layout) const noexcept {
+    if (!layout.overflowing) {
+        return ScrollButtonKind::None;
+    }
+    if (layout.scroll_left_btn_rect.Contains(local_pos_dip)) {
+        return ScrollButtonKind::Left;
+    }
+    if (layout.scroll_right_btn_rect.Contains(local_pos_dip)) {
+        return ScrollButtonKind::Right;
+    }
+    return ScrollButtonKind::None;
 }
 
 TabBarController::CaptionButtonKind TabBarController::HitTestCaptionButton(
@@ -879,15 +1138,15 @@ LRESULT TabBarController::HitTestNonClientZone(PointF window_pos_dip) const noex
         return HTCLIENT;
     }
 
-    const float tab_w = ComputeSingleTabWidthDip();
-    if (GetNewTabButtonRectLocal(tab_w).Contains(local_pt)) {
+    const TabStripLayout layout = ComputeTabStripLayout();
+    if (HitTestScrollButton(local_pt, layout) != ScrollButtonKind::None) {
         return HTCLIENT;
     }
-
-    for (size_t i = 0; i < tabs_.size(); ++i) {
-        if (GetTabSlotRectLocal(i, tab_w).Contains(local_pt)) {
-            return HTCLIENT;
-        }
+    if (layout.new_tab_btn_rect.Contains(local_pt)) {
+        return HTCLIENT;
+    }
+    if (HitTestTabIndex(local_pt, layout).has_value()) {
+        return HTCLIENT;
     }
 
     // Blank non-tab area in the integrated title/tab bar acts as native window caption (HTCAPTION)
@@ -909,17 +1168,16 @@ std::optional<size_t> TabBarController::HitTestExternalTabInsertIndex(
 
     // Compute slot boundaries purely from existing tabs_.size() (independent of active preview)
     // so the insert index threshold is strictly monotonic and never oscillates.
-    const float base_tab_w = ComputeSingleTabWidthForCountDip(tabs_.size());
+    const TabStripLayout base_layout = ComputeTabStripLayoutForCount(tabs_.size());
     if (is_window_maximized_) {
-        const RectF plus_rc = GetNewTabButtonRectForCountLocal(tabs_.size(), base_tab_w);
-        if (local_pt.y <= 3.0f && local_pt.x > plus_rc.right + 32.0f) {
+        if (local_pt.y <= 3.0f && local_pt.x > base_layout.new_tab_btn_rect.right + 32.0f) {
             // Leave the empty right roof of a maximized background window open for top-edge Maximize.
             return std::nullopt;
         }
     }
 
     for (size_t i = 0; i < tabs_.size(); ++i) {
-        const RectF slot_rc = GetTabSlotRectLocal(i, base_tab_w);
+        const RectF slot_rc = GetTabSlotRectLocal(i, base_layout);
         if (local_pt.x < slot_rc.Center().x) {
             return i;
         }
@@ -936,6 +1194,9 @@ void TabBarController::SetExternalMergePreview(std::optional<ExternalTabMergePre
           external_merge_preview_->title == preview->title));
     if (!same) {
         external_merge_preview_ = std::move(preview);
+        if (external_merge_preview_.has_value() && GetHost() != nullptr) {
+            GetHost()->DismissTooltipWithInvalidate();
+        }
         Invalidate();
     }
 }
@@ -958,6 +1219,9 @@ bool TabBarController::CancelActiveTabDrag() noexcept {
 
 shell_view::DropTargetHitResult TabBarController::HitTestOleDropTarget(PointF window_pos_dip) {
     shell_view::DropTargetHitResult res{};
+    if (GetHost() != nullptr) {
+        GetHost()->DismissTooltipWithInvalidate();
+    }
     const PointF local_pt = WindowToLocal(window_pos_dip);
     if (!GetLocalBounds().Contains(local_pt)) {
         ClearOleDragHover();
@@ -974,11 +1238,13 @@ shell_view::DropTargetHitResult TabBarController::HitTestOleDropTarget(PointF wi
     if (hovered_tab_index_ != valid_drop_idx ||
         ole_drop_tab_index_ != valid_drop_idx ||
         hovered_close_tab_index_.has_value() ||
+        hovered_scroll_btn_ != ScrollButtonKind::None ||
         is_new_tab_hovered_ ||
         hovered_caption_btn_ != CaptionButtonKind::None) {
         hovered_tab_index_ = valid_drop_idx;
         ole_drop_tab_index_ = valid_drop_idx;
         hovered_close_tab_index_.reset();
+        hovered_scroll_btn_ = ScrollButtonKind::None;
         is_new_tab_hovered_ = false;
         hovered_caption_btn_ = CaptionButtonKind::None;
         Invalidate();
@@ -999,11 +1265,13 @@ void TabBarController::ClearOleDragHover() noexcept {
     if (hovered_tab_index_.has_value() ||
         ole_drop_tab_index_.has_value() ||
         hovered_close_tab_index_.has_value() ||
+        hovered_scroll_btn_ != ScrollButtonKind::None ||
         is_new_tab_hovered_ ||
         hovered_caption_btn_ != CaptionButtonKind::None) {
         hovered_tab_index_.reset();
         ole_drop_tab_index_.reset();
         hovered_close_tab_index_.reset();
+        hovered_scroll_btn_ = ScrollButtonKind::None;
         is_new_tab_hovered_ = false;
         hovered_caption_btn_ = CaptionButtonKind::None;
         Invalidate();
@@ -1023,7 +1291,8 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
     if (local_bounds.IsEmpty()) {
         return;
     }
-    const float tab_w = ComputeSingleTabWidthDip();
+    const TabStripLayout layout = ComputeTabStripLayout();
+    const float tab_w = layout.tab_w;
     ID2D1SolidColorBrush* border_brush = ctx.brushes->GetBrush(ThemeBrushRole::BorderSubtle);
 
     const bool hiding_detached_source_tab =
@@ -1055,17 +1324,15 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
     }
 
     // Resolve active tab horizontal span (including in-bar merge preview or active tab reorder) so the
-    // bottom 1px hairline stops cleanly at the active tab's edges and seamlessly merges into the Nav Row.
+    // bottom 1px hairline stops cleanly at the active tab's visible edges and seamlessly merges into the Nav Row.
     RectF active_tab_rect{};
     if (has_merge_preview) {
-        active_tab_rect = GetTabSlotRectLocal(merge_ins_slot, tab_w);
+        active_tab_rect = GetTabSlotRectLocal(merge_ins_slot, layout);
     } else if (visual_active_real_idx.has_value()) {
-        active_tab_rect = GetTabSlotRectLocal(map_real_tab_to_visual_slot(*visual_active_real_idx), tab_w);
+        active_tab_rect = GetTabSlotRectLocal(map_real_tab_to_visual_slot(*visual_active_real_idx), layout);
         if (is_dragging_tab_ && !is_detached_tab_drag_ && dragged_tab_index_ == *visual_active_real_idx) {
-            const float min_x = 8.0f;
-            const float max_x = (std::max)(
-                min_x,
-                local_bounds.Width() - kCaptionButtonWidthDip * 3.0f - kNewTabButtonWidthDip - tab_w - 16.0f);
+            const float min_x = layout.viewport_left;
+            const float max_x = (std::max)(min_x, layout.viewport_right - tab_w);
             const float clamped_x = std::clamp(current_drag_local_x_dip_ - drag_tab_offset_x_dip_, min_x, max_x);
             active_tab_rect = RectF::FromXYWH(clamped_x, active_tab_rect.top, active_tab_rect.Width(), active_tab_rect.Height());
         }
@@ -1073,17 +1340,23 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
 
     if (border_brush != nullptr) {
         const float line_y = local_bounds.bottom - 0.5f;
-        if (!active_tab_rect.IsEmpty()) {
-            if (active_tab_rect.left > local_bounds.left) {
+        const float vis_active_left = active_tab_rect.IsEmpty()
+            ? 0.0f
+            : (std::max)(active_tab_rect.left, layout.viewport_left);
+        const float vis_active_right = active_tab_rect.IsEmpty()
+            ? 0.0f
+            : (std::min)(active_tab_rect.right, layout.viewport_right);
+        if (vis_active_right > vis_active_left) {
+            if (vis_active_left > local_bounds.left) {
                 ctx.dc->DrawLine(
                     D2D1::Point2F(local_bounds.left, line_y),
-                    D2D1::Point2F(active_tab_rect.left, line_y),
+                    D2D1::Point2F(vis_active_left, line_y),
                     border_brush,
                     1.0f);
             }
-            if (active_tab_rect.right < local_bounds.right) {
+            if (vis_active_right < local_bounds.right) {
                 ctx.dc->DrawLine(
-                    D2D1::Point2F(active_tab_rect.right, line_y),
+                    D2D1::Point2F(vis_active_right, line_y),
                     D2D1::Point2F(local_bounds.right, line_y),
                     border_brush,
                     1.0f);
@@ -1118,7 +1391,12 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
             is_active ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextSecondary);
     };
 
-    core::PushPixelSnappedClip(ctx.dc, local_bounds, ctx.scale_factor);
+    const RectF tab_clip_rect = RectF::FromXYWH(
+        layout.viewport_left,
+        local_bounds.top,
+        (std::max)(0.0f, layout.viewport_right - layout.viewport_left),
+        local_bounds.Height());
+    core::PushPixelSnappedClip(ctx.dc, tab_clip_rect, ctx.scale_factor);
 
     auto draw_tab_visual = [&](
         FluentIconGlyph icon_glyph,
@@ -1289,6 +1567,10 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
     };
 
     // Paint inactive non-dragged tabs first, then active/preview tab, then in-bar dragged tab on top
+    auto is_rect_in_viewport = [&](const RectF& rc) -> bool {
+        return rc.right > layout.viewport_left && rc.left < layout.viewport_right;
+    };
+
     for (size_t i = 0; i < tabs_.size(); ++i) {
         if (hiding_detached_source_tab && i == dragged_tab_index_) {
             continue;
@@ -1297,32 +1579,37 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
             (visual_active_real_idx.has_value() && i == *visual_active_real_idx)) {
             continue;
         }
-        draw_single_tab(i, GetTabSlotRectLocal(map_real_tab_to_visual_slot(i), tab_w));
+        const RectF rc = GetTabSlotRectLocal(map_real_tab_to_visual_slot(i), layout);
+        if (is_rect_in_viewport(rc)) {
+            draw_single_tab(i, rc);
+        }
     }
     if (visual_active_real_idx.has_value() &&
         !(is_dragging_tab_ && !is_detached_tab_drag_ && dragged_tab_index_ == *visual_active_real_idx)) {
-        draw_single_tab(
-            *visual_active_real_idx,
-            GetTabSlotRectLocal(map_real_tab_to_visual_slot(*visual_active_real_idx), tab_w));
+        const RectF rc = GetTabSlotRectLocal(map_real_tab_to_visual_slot(*visual_active_real_idx), layout);
+        if (is_rect_in_viewport(rc)) {
+            draw_single_tab(*visual_active_real_idx, rc);
+        }
     }
     if (has_merge_preview) {
-        draw_tab_visual(
-            external_merge_preview_->icon_glyph,
-            external_merge_preview_->title,
-            GetTabSlotRectLocal(merge_ins_slot, tab_w),
-            true,
-            false,
-            false,
-            false,
-            false,
-            true);
+        const RectF rc = GetTabSlotRectLocal(merge_ins_slot, layout);
+        if (is_rect_in_viewport(rc)) {
+            draw_tab_visual(
+                external_merge_preview_->icon_glyph,
+                external_merge_preview_->title,
+                rc,
+                true,
+                false,
+                false,
+                false,
+                false,
+                true);
+        }
     }
     if (is_dragging_tab_ && !is_detached_tab_drag_ && dragged_tab_index_ < tabs_.size()) {
-        RectF drag_rc = GetTabSlotRectLocal(dragged_tab_index_, tab_w);
-        const float min_x = 8.0f;
-        const float max_x = (std::max)(
-            min_x,
-            local_bounds.Width() - kCaptionButtonWidthDip * 3.0f - kNewTabButtonWidthDip - tab_w - 16.0f);
+        RectF drag_rc = GetTabSlotRectLocal(dragged_tab_index_, layout);
+        const float min_x = layout.viewport_left;
+        const float max_x = (std::max)(min_x, layout.viewport_right - tab_w);
         const float clamped_x = std::clamp(current_drag_local_x_dip_ - drag_tab_offset_x_dip_, min_x, max_x);
         drag_rc = RectF::FromXYWH(clamped_x, drag_rc.top, drag_rc.Width(), drag_rc.Height());
         draw_single_tab(dragged_tab_index_, drag_rc);
@@ -1330,8 +1617,41 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
 
     ctx.dc->PopAxisAlignedClip();
 
+    // Draw '<' and '>' horizontal tab-strip scroll buttons only when overflowing (Win11 TabView pattern)
+    if (layout.overflowing) {
+        auto draw_scroll_btn = [&](ScrollButtonKind kind, const RectF& rc, FluentIconGlyph glyph, bool enabled) {
+            const bool hov = enabled && (hovered_scroll_btn_ == kind);
+            const bool prs = enabled && (pressed_scroll_btn_ == kind);
+            if (hov || prs) {
+                if (auto* b = ctx.brushes->GetBrush(
+                        prs ? ThemeBrushRole::PressedOverlay : ThemeBrushRole::HoverOverlay)) {
+                    ctx.dc->FillRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom), 6.0f, 6.0f),
+                        b);
+                }
+            }
+            ctx.brushes->DrawIconGlyph(
+                ctx.dc,
+                glyph,
+                rc,
+                enabled ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextDisabled,
+                10.5f);
+        };
+
+        draw_scroll_btn(
+            ScrollButtonKind::Left,
+            layout.scroll_left_btn_rect,
+            FluentIconGlyph::ChevronLeft,
+            layout.can_scroll_left);
+        draw_scroll_btn(
+            ScrollButtonKind::Right,
+            layout.scroll_right_btn_rect,
+            FluentIconGlyph::ChevronRight,
+            layout.can_scroll_right);
+    }
+
     // Draw 28x28 DIP '+' New Tab button
-    const RectF new_btn_rc = GetNewTabButtonRectLocal(tab_w);
+    const RectF new_btn_rc = layout.new_tab_btn_rect;
     if (is_new_tab_hovered_ || is_new_tab_pressed_) {
         if (auto* b = ctx.brushes->GetBrush(
                 is_new_tab_pressed_ ? ThemeBrushRole::PressedOverlay : ThemeBrushRole::HoverOverlay)) {
@@ -1383,9 +1703,43 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
     draw_caption_btn(CaptionButtonKind::Close, FluentIconGlyph::ChromeClose);
 }
 
+void TabBarController::RefreshHoverFromPoint(PointF local_pos_dip) noexcept {
+    const TabStripLayout layout = ComputeTabStripLayout();
+    const auto new_hov_tab = HitTestTabIndex(local_pos_dip, layout);
+    std::optional<size_t> new_hov_close;
+    if (new_hov_tab.has_value()) {
+        const RectF tab_rc = GetTabSlotRectLocal(*new_hov_tab, layout);
+        const RectF close_rc = GetTabCloseButtonRectLocal(tab_rc);
+        if (IsTabCloseButtonInteractive(close_rc, layout) && close_rc.Contains(local_pos_dip)) {
+            new_hov_close = *new_hov_tab;
+        }
+    }
+
+    ScrollButtonKind new_scroll_hov = HitTestScrollButton(local_pos_dip, layout);
+    if ((new_scroll_hov == ScrollButtonKind::Left && !layout.can_scroll_left) ||
+        (new_scroll_hov == ScrollButtonKind::Right && !layout.can_scroll_right)) {
+        new_scroll_hov = ScrollButtonKind::None;
+    }
+
+    const bool new_plus_hov = layout.new_tab_btn_rect.Contains(local_pos_dip);
+    const CaptionButtonKind new_cap_hov = HitTestCaptionButton(local_pos_dip);
+
+    if (new_hov_tab != hovered_tab_index_ ||
+        new_hov_close != hovered_close_tab_index_ ||
+        new_scroll_hov != hovered_scroll_btn_ ||
+        new_plus_hov != is_new_tab_hovered_ ||
+        new_cap_hov != hovered_caption_btn_) {
+        hovered_tab_index_ = new_hov_tab;
+        hovered_close_tab_index_ = new_hov_close;
+        hovered_scroll_btn_ = new_scroll_hov;
+        is_new_tab_hovered_ = new_plus_hov;
+        hovered_caption_btn_ = new_cap_hov;
+        Invalidate();
+    }
+}
+
 void TabBarController::OnMouseMove(ui::MouseEvent& event) {
     const PointF pt = event.local_pos_dip;
-    const float tab_w = ComputeSingleTabWidthDip();
 
     if ((is_tab_press_armed_ || is_dragging_tab_) &&
         (::GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
@@ -1471,7 +1825,8 @@ void TabBarController::OnMouseMove(ui::MouseEvent& event) {
             }
         }
 
-        const float full_tab_w = ComputeSingleTabWidthForCountDip(tabs_.size());
+        const TabStripLayout full_layout = ComputeTabStripLayoutForCount(tabs_.size());
+        const float full_tab_w = full_layout.tab_w;
         current_drag_local_x_dip_ = pt.x;
         const float drag_center_x =
             (current_drag_local_x_dip_ - drag_tab_offset_x_dip_) + full_tab_w * 0.5f;
@@ -1480,7 +1835,7 @@ void TabBarController::OnMouseMove(ui::MouseEvent& event) {
             if (i == dragged_tab_index_) {
                 continue;
             }
-            const RectF slot_rc = GetTabSlotRectLocal(i, full_tab_w);
+            const RectF slot_rc = GetTabSlotRectLocal(i, full_layout);
             const float slot_mid = slot_rc.Center().x;
             if ((dragged_tab_index_ < i && drag_center_x > slot_mid) ||
                 (dragged_tab_index_ > i && drag_center_x < slot_mid)) {
@@ -1491,6 +1846,7 @@ void TabBarController::OnMouseMove(ui::MouseEvent& event) {
                     active_index_ = dragged_tab_index_;
                 }
                 dragged_tab_index_ = i;
+                EnsureTabVisible(dragged_tab_index_);
                 break;
             }
         }
@@ -1499,38 +1855,19 @@ void TabBarController::OnMouseMove(ui::MouseEvent& event) {
         return;
     }
 
-    const auto new_hov_tab = HitTestTabIndex(pt);
-    std::optional<size_t> new_hov_close;
-    if (new_hov_tab.has_value()) {
-        const RectF tab_rc = GetTabSlotRectLocal(*new_hov_tab, tab_w);
-        if (GetTabCloseButtonRectLocal(tab_rc).Contains(pt)) {
-            new_hov_close = *new_hov_tab;
-        }
-    }
-
-    const bool new_plus_hov = GetNewTabButtonRectLocal(tab_w).Contains(pt);
-    const CaptionButtonKind new_cap_hov = HitTestCaptionButton(pt);
-
-    if (new_hov_tab != hovered_tab_index_ ||
-        new_hov_close != hovered_close_tab_index_ ||
-        new_plus_hov != is_new_tab_hovered_ ||
-        new_cap_hov != hovered_caption_btn_) {
-        hovered_tab_index_ = new_hov_tab;
-        hovered_close_tab_index_ = new_hov_close;
-        is_new_tab_hovered_ = new_plus_hov;
-        hovered_caption_btn_ = new_cap_hov;
-        Invalidate();
-    }
+    RefreshHoverFromPoint(pt);
 }
 
 void TabBarController::OnMouseLeave(ui::MouseEvent& event) {
     (void)event;
     if (hovered_tab_index_.has_value() ||
         hovered_close_tab_index_.has_value() ||
+        hovered_scroll_btn_ != ScrollButtonKind::None ||
         is_new_tab_hovered_ ||
         hovered_caption_btn_ != CaptionButtonKind::None) {
         hovered_tab_index_.reset();
         hovered_close_tab_index_.reset();
+        hovered_scroll_btn_ = ScrollButtonKind::None;
         is_new_tab_hovered_ = false;
         hovered_caption_btn_ = CaptionButtonKind::None;
         Invalidate();
@@ -1539,10 +1876,10 @@ void TabBarController::OnMouseLeave(ui::MouseEvent& event) {
 
 void TabBarController::OnMouseDown(ui::MouseEvent& event) {
     const PointF pt = event.local_pos_dip;
-    const float tab_w = ComputeSingleTabWidthDip();
+    const TabStripLayout layout = ComputeTabStripLayout();
 
     if (event.button == ui::MouseButton::Middle) {
-        const auto hit_idx = HitTestTabIndex(pt);
+        const auto hit_idx = HitTestTabIndex(pt, layout);
         if (hit_idx.has_value()) {
             CloseTabByIndex(*hit_idx);
             event.handled = true;
@@ -1551,7 +1888,7 @@ void TabBarController::OnMouseDown(ui::MouseEvent& event) {
     }
 
     if (event.button == ui::MouseButton::Right) {
-        const auto hit_idx = HitTestTabIndex(pt);
+        const auto hit_idx = HitTestTabIndex(pt, layout);
         if (hit_idx.has_value() && GetHost() != nullptr && GetHost()->GetHwnd() != nullptr) {
             POINT screen_pt{
                 DipToPhysical(event.window_pos_dip.x, GetHost()->GetDpi()),
@@ -1576,7 +1913,21 @@ void TabBarController::OnMouseDown(ui::MouseEvent& event) {
         return;
     }
 
-    if (GetNewTabButtonRectLocal(tab_w).Contains(pt)) {
+    const ScrollButtonKind scroll_btn = HitTestScrollButton(pt, layout);
+    if (scroll_btn != ScrollButtonKind::None) {
+        const bool enabled = (scroll_btn == ScrollButtonKind::Left)
+            ? layout.can_scroll_left
+            : layout.can_scroll_right;
+        if (enabled) {
+            pressed_scroll_btn_ = scroll_btn;
+            CaptureMouse();
+            Invalidate();
+        }
+        event.handled = true;
+        return;
+    }
+
+    if (layout.new_tab_btn_rect.Contains(pt)) {
         is_new_tab_pressed_ = true;
         CaptureMouse();
         Invalidate();
@@ -1584,26 +1935,32 @@ void TabBarController::OnMouseDown(ui::MouseEvent& event) {
         return;
     }
 
-    const auto hit_idx = HitTestTabIndex(pt);
+    const auto hit_idx = HitTestTabIndex(pt, layout);
     if (hit_idx.has_value()) {
-        const RectF tab_rc = GetTabSlotRectLocal(*hit_idx, tab_w);
-        if (GetTabCloseButtonRectLocal(tab_rc).Contains(pt)) {
+        const RectF tab_rc = GetTabSlotRectLocal(*hit_idx, layout);
+        const RectF close_rc = GetTabCloseButtonRectLocal(tab_rc);
+        if (IsTabCloseButtonInteractive(close_rc, layout) && close_rc.Contains(pt)) {
             CloseTabByIndex(*hit_idx);
             event.handled = true;
             return;
         }
 
         ActivateTabByIndex(*hit_idx);
+        const TabStripLayout post_layout = ComputeTabStripLayout();
+        const RectF post_tab_rc = GetTabSlotRectLocal(*hit_idx, post_layout);
         is_tab_press_armed_ = true;
         is_dragging_tab_ = false;
         is_detached_tab_drag_ = false;
         dragged_tab_index_ = *hit_idx;
         drag_press_local_pos_dip_ = pt;
         drag_press_local_x_dip_ = pt.x;
-        drag_tab_offset_x_dip_ = pt.x - tab_rc.left;
-        drag_tab_offset_y_dip_ = pt.y - tab_rc.top;
-        drag_initial_tab_width_dip_ = tab_w;
-        drag_initial_tab_height_dip_ = (std::max)(1.0f, tab_rc.Height());
+        drag_tab_offset_x_dip_ = std::clamp(
+            pt.x - post_tab_rc.left,
+            0.0f,
+            (std::max)(1.0f, post_tab_rc.Width()));
+        drag_tab_offset_y_dip_ = pt.y - post_tab_rc.top;
+        drag_initial_tab_width_dip_ = post_layout.tab_w;
+        drag_initial_tab_height_dip_ = (std::max)(1.0f, post_tab_rc.Height());
         current_drag_local_x_dip_ = pt.x;
         CaptureMouse();
         Invalidate();
@@ -1617,7 +1974,7 @@ void TabBarController::OnMouseUp(ui::MouseEvent& event) {
     }
 
     const PointF pt = event.local_pos_dip;
-    const float tab_w = ComputeSingleTabWidthDip();
+    const TabStripLayout layout = ComputeTabStripLayout();
 
     if (is_tab_press_armed_ || is_dragging_tab_) {
         const bool was_detached = is_dragging_tab_ && is_detached_tab_drag_ &&
@@ -1664,10 +2021,29 @@ void TabBarController::OnMouseUp(ui::MouseEvent& event) {
         return;
     }
 
+    if (pressed_scroll_btn_ != ScrollButtonKind::None) {
+        const ScrollButtonKind target = pressed_scroll_btn_;
+        pressed_scroll_btn_ = ScrollButtonKind::None;
+        ReleaseMouseCapture();
+        if (HitTestScrollButton(pt, layout) == target) {
+            const float viewport_w = layout.viewport_right - layout.viewport_left;
+            const float single_stride = kTabMinWidthDip + kTabGapDip;
+            const float step = std::clamp(
+                viewport_w * 0.65f,
+                single_stride,
+                single_stride * 3.0f);
+            ScrollStripByDip((target == ScrollButtonKind::Left) ? -step : step);
+        }
+        RefreshHoverFromPoint(pt);
+        Invalidate();
+        event.handled = true;
+        return;
+    }
+
     if (is_new_tab_pressed_) {
         is_new_tab_pressed_ = false;
         ReleaseMouseCapture();
-        if (GetNewTabButtonRectLocal(tab_w).Contains(pt)) {
+        if (layout.new_tab_btn_rect.Contains(pt)) {
             AddNewTab(shell_view::kVirtualPathThisPc, true);
         }
         Invalidate();
@@ -1698,9 +2074,29 @@ void TabBarController::OnMouseUp(ui::MouseEvent& event) {
 void TabBarController::OnMouseDoubleClick(ui::MouseEvent& event) {
     if (event.button == ui::MouseButton::Left) {
         const PointF pt = event.local_pos_dip;
-        if (!HitTestTabIndex(pt).has_value() &&
-            HitTestCaptionButton(pt) == CaptionButtonKind::None &&
-            !GetNewTabButtonRectLocal(ComputeSingleTabWidthDip()).Contains(pt)) {
+        const TabStripLayout layout = ComputeTabStripLayout();
+        const ScrollButtonKind scroll_btn = HitTestScrollButton(pt, layout);
+        if (scroll_btn != ScrollButtonKind::None) {
+            const bool enabled = (scroll_btn == ScrollButtonKind::Left)
+                ? layout.can_scroll_left
+                : layout.can_scroll_right;
+            if (enabled) {
+                pressed_scroll_btn_ = scroll_btn;
+                CaptureMouse();
+                Invalidate();
+            }
+            event.handled = true;
+            return;
+        }
+        if (layout.new_tab_btn_rect.Contains(pt)) {
+            is_new_tab_pressed_ = true;
+            CaptureMouse();
+            Invalidate();
+            event.handled = true;
+            return;
+        }
+        if (!HitTestTabIndex(pt, layout).has_value() &&
+            HitTestCaptionButton(pt) == CaptionButtonKind::None) {
             if (on_window_command_) {
                 on_window_command_(is_window_maximized_ ? SC_RESTORE : SC_MAXIMIZE);
                 event.handled = true;
@@ -1710,7 +2106,18 @@ void TabBarController::OnMouseDoubleClick(ui::MouseEvent& event) {
 }
 
 void TabBarController::OnMouseWheel(ui::MouseEvent& event) {
-    if (tabs_.size() > 1 && std::abs(event.wheel_delta) > 0.1f) {
+    const TabStripLayout layout = ComputeTabStripLayout();
+    if (layout.overflowing && std::abs(event.wheel_delta) > 0.01f) {
+        constexpr float kWheelScrollStepDip = 72.0f;
+        const float signed_delta = event.is_horizontal_wheel
+            ? (event.wheel_delta * kWheelScrollStepDip)
+            : (-event.wheel_delta * kWheelScrollStepDip);
+        ScrollStripByDip(signed_delta);
+        RefreshHoverFromPoint(event.local_pos_dip);
+        event.handled = true;
+        return;
+    }
+    if (!event.is_horizontal_wheel && tabs_.size() > 1 && std::abs(event.wheel_delta) > 0.1f) {
         CycleNextTab(event.wheel_delta < 0.0f);
         event.handled = true;
     }
@@ -1718,6 +2125,7 @@ void TabBarController::OnMouseWheel(ui::MouseEvent& event) {
 
 void TabBarController::OnMouseCaptureLost() {
     (void)CancelActiveTabDrag();
+    pressed_scroll_btn_ = ScrollButtonKind::None;
     is_new_tab_pressed_ = false;
     pressed_caption_btn_ = CaptionButtonKind::None;
     Invalidate();
@@ -1728,6 +2136,7 @@ void TabBarController::ShowTabContextMenu(size_t tab_index, PointI screen_pt) {
         return;
     }
 
+    GetHost()->DismissTooltipWithInvalidate();
     auto& popup = ui::PopupMenuWindow::Shared();
     popup.BindServicesFromHostIfUnset(GetHost());
 

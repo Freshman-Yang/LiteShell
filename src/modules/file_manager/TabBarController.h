@@ -76,11 +76,17 @@ public:
 
     inline static constexpr float kTabBarHeightDip = 40.0f;
     inline static constexpr float kTabTopMarginDip = 7.0f;
+    inline static constexpr float kTabLeftMarginDip = 10.0f;
     inline static constexpr float kTabMinWidthDip = 96.0f;
     inline static constexpr float kTabMaxWidthDip = 228.0f;
     inline static constexpr float kTabGapDip = 2.0f;
+    inline static constexpr float kTabScrollButtonWidthDip = 24.0f;
+    inline static constexpr float kTabScrollButtonHeightDip = 28.0f;
+    inline static constexpr float kTabScrollButtonGapDip = 2.0f;
     inline static constexpr float kNewTabButtonWidthDip = 28.0f;
     inline static constexpr float kNewTabButtonHeightDip = 28.0f;
+    inline static constexpr float kNewTabButtonGapDip = 4.0f;
+    inline static constexpr float kMinDragSpaceDip = 48.0f;
     inline static constexpr float kTabCloseButtonSizeDip = 20.0f;
     inline static constexpr float kCaptionButtonWidthDip = 46.0f;
 
@@ -189,6 +195,8 @@ public:
     void SetOnWindowCommand(WindowCommandCallback cb) { on_window_command_ = std::move(cb); }
 
     // Widget overrides
+    void Arrange(const RectF& final_rect_dip) override;
+    [[nodiscard]] std::wstring GetTooltipTextAt(PointF local_pos_dip) const override;
     void OnPaint(const ui::PaintContext& ctx) override;
     void OnMouseMove(ui::MouseEvent& event) override;
     void OnMouseLeave(ui::MouseEvent& event) override;
@@ -206,17 +214,50 @@ private:
         Close = 3,
     };
 
+    enum class ScrollButtonKind : uint8_t {
+        None = 0,
+        Left = 1,
+        Right = 2,
+    };
+
+    struct TabStripLayout {
+        bool overflowing = false;
+        float tab_w = kTabMaxWidthDip;
+        float content_w = 0.0f;
+        float viewport_left = kTabLeftMarginDip;
+        float viewport_right = kTabLeftMarginDip;
+        float scroll_offset_x = 0.0f;
+        float max_scroll_x = 0.0f;
+        bool can_scroll_left = false;
+        bool can_scroll_right = false;
+        RectF scroll_left_btn_rect{};
+        RectF scroll_right_btn_rect{};
+        RectF new_tab_btn_rect{};
+    };
+
     [[nodiscard]] size_t GetEffectiveVisualSlotCount() const noexcept;
-    [[nodiscard]] float ComputeSingleTabWidthForCountDip(size_t slot_count) const noexcept;
-    [[nodiscard]] float ComputeSingleTabWidthDip() const noexcept;
-    [[nodiscard]] RectF GetTabSlotRectLocal(size_t index, float tab_width_dip) const noexcept;
+    [[nodiscard]] TabStripLayout ComputeTabStripLayoutForCount(size_t slot_count) const noexcept;
+    [[nodiscard]] TabStripLayout ComputeTabStripLayout() const noexcept;
+    [[nodiscard]] RectF GetTabSlotRectLocal(size_t index, const TabStripLayout& layout) const noexcept;
     [[nodiscard]] RectF GetTabCloseButtonRectLocal(const RectF& tab_rect) const noexcept;
-    [[nodiscard]] RectF GetNewTabButtonRectForCountLocal(size_t slot_count, float tab_width_dip) const noexcept;
-    [[nodiscard]] RectF GetNewTabButtonRectLocal(float tab_width_dip) const noexcept;
+    [[nodiscard]] bool IsTabCloseButtonInteractive(
+        const RectF& close_rc,
+        const TabStripLayout& layout) const noexcept;
     [[nodiscard]] RectF GetCaptionButtonRectLocal(CaptionButtonKind kind) const noexcept;
 
+    [[nodiscard]] std::optional<size_t> HitTestTabIndex(
+        PointF local_pos_dip,
+        const TabStripLayout& layout) const noexcept;
     [[nodiscard]] std::optional<size_t> HitTestTabIndex(PointF local_pos_dip) const noexcept;
+    [[nodiscard]] ScrollButtonKind HitTestScrollButton(
+        PointF local_pos_dip,
+        const TabStripLayout& layout) const noexcept;
     [[nodiscard]] CaptionButtonKind HitTestCaptionButton(PointF local_pos_dip) const noexcept;
+
+    void ClampScrollOffset() noexcept;
+    void EnsureTabVisible(size_t index) noexcept;
+    void ScrollStripByDip(float delta_x_dip) noexcept;
+    void RefreshHoverFromPoint(PointF local_pos_dip) noexcept;
 
     void ShowTabContextMenu(size_t tab_index, PointI screen_pt);
     void CaptureCurrentTabViewportState();
@@ -227,9 +268,13 @@ private:
     uint64_t next_tab_id_ = 1;
 
     bool is_window_maximized_ = false;
+    float scroll_offset_x_dip_ = 0.0f;
+    bool pending_ensure_active_visible_ = false;
     std::optional<size_t> hovered_tab_index_;
     std::optional<size_t> ole_drop_tab_index_;
     std::optional<size_t> hovered_close_tab_index_;
+    ScrollButtonKind hovered_scroll_btn_ = ScrollButtonKind::None;
+    ScrollButtonKind pressed_scroll_btn_ = ScrollButtonKind::None;
     bool is_new_tab_hovered_ = false;
     bool is_new_tab_pressed_ = false;
     CaptionButtonKind hovered_caption_btn_ = CaptionButtonKind::None;
