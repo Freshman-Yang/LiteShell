@@ -77,6 +77,9 @@ public:
     inline static constexpr float kShowDesktopSliceWidthDip = 0.0f;
     inline static constexpr float kPrimaryStatusReservedDip = 236.0f;
     inline static constexpr float kSecondaryStatusReservedDip = 98.0f;
+    inline static constexpr float kMinAppStripWidthForPinnedTrayDip = 200.0f;
+    inline static constexpr float kAbsoluteMinAppStripWidthDip = 52.0f;
+    inline static constexpr float kMaxStatusAreaWidthRatio = 0.45f;
     inline static constexpr int32_t kAutoHideWakeStripHeightPx = 3;
 
     TaskbarWindow();
@@ -164,6 +167,7 @@ private:
     void SyncAutoHideEdgePollTimer() noexcept;
     void OnAutoHideEdgePollTick();
     void UpdateWindowBoundsForState(bool animate = true);
+    [[nodiscard]] float ComputeStatusMaxWidthBudgetDip(float taskbar_width_dip) const noexcept;
     void StartOrStopFrameTimer();
     void OnFrameTimerTick();
 

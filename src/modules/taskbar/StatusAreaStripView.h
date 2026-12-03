@@ -127,6 +127,12 @@ public:
     }
 
     [[nodiscard]] float GetPreferredWidthDip() const noexcept;
+    [[nodiscard]] float GetBaseWidthWithoutPinnedTrayDip() const noexcept;
+    void SetMaxWidthBudgetDip(float max_width_dip) noexcept;
+    [[nodiscard]] size_t GetVisibleInlinePinnedCount() const noexcept {
+        return pinned_tray_rects_dip_.size();
+    }
+    [[nodiscard]] bool IsEntryDisplayedInline(const os::TrayIconEntry& entry) const noexcept;
 
     void SetPreferredWidthChangedCallback(PreferredWidthChangedCallback cb) {
         preferred_width_changed_cb_ = std::move(cb);
@@ -255,6 +261,8 @@ private:
     };
 
     [[nodiscard]] float GetImeSlotWidthDip(bool is_compact) const noexcept;
+    [[nodiscard]] static size_t ComputeMaxInlinePinnedSlots(float avail_width_dip) noexcept;
+    [[nodiscard]] size_t ComputeAvailableInlineSlotBudget() const noexcept;
     void RecalculateSlotRects() noexcept;
     [[nodiscard]] HitZone HitTestZone(
         PointF local_pos_dip,
@@ -283,6 +291,7 @@ private:
     HMONITOR monitor_ = nullptr;
     bool is_primary_monitor_ = true;
     bool is_half_hidden_mode_ = false;
+    float max_width_budget_dip_ = 0.0f;
 
     // Sub-slot rectangles in local DIP coordinates
     RectF chevron_rect_dip_{};

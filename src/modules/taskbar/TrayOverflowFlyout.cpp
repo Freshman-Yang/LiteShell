@@ -318,10 +318,26 @@ public:
             return;
         }
 
-        // 2. Render each visible tray icon cell (crisp pixel-snapped High-DPI cubic filtering)
+        // 2. Render each visible tray icon cell (clipped to inner viewport + crisp High-DPI cubic filtering)
+        const RectF content_clip = GetContentClipRectDip();
+        const bool has_clip = !content_clip.IsEmpty();
+        if (has_clip) {
+            ctx.dc->PushAxisAlignedClip(
+                D2D1::RectF(
+                    content_clip.left,
+                    content_clip.top,
+                    content_clip.right,
+                    content_clip.bottom),
+                D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+
         for (size_t i = 0; i < owner_->visible_entries_.size(); ++i) {
-            const RectF cell_rc = ui::LayoutEngine::SnapRectToPixels(
-                owner_->GetCellLocalRectDip(i), ctx.dpi);
+            const RectF raw_cell = owner_->GetCellLocalRectDip(i);
+            if (has_clip &&
+                (raw_cell.bottom <= content_clip.top || raw_cell.top >= content_clip.bottom)) {
+                continue;
+            }
+            const RectF cell_rc = ui::LayoutEngine::SnapRectToPixels(raw_cell, ctx.dpi);
             const bool is_hovered =
                 (owner_->hovered_index_.has_value() && *owner_->hovered_index_ == i);
             const bool is_pressed =
@@ -390,10 +406,71 @@ public:
                     16.0f);
             }
         }
+
+        if (has_clip) {
+            ctx.dc->PopAxisAlignedClip();
+        }
+
+        if (HasScrollbar()) {
+            scrollbar_.Paint(
+                ctx,
+                GetScrollbarTrackRect(),
+                owner_->content_height_dip_,
+                owner_->viewport_height_dip_,
+                owner_->scroll_offset_y_dip_,
+                local.Width(),
+                ui::ScrollbarStyle::kFlyoutRightInsetDip,
+                20.0f);
+        }
+    }
+
+    void ResetScrollbar() noexcept {
+        scrollbar_.Reset();
+    }
+
+    [[nodiscard]] bool IsDraggingScrollbar() const noexcept {
+        return scrollbar_.dragging;
+    }
+
+    [[nodiscard]] bool HasScrollbar() const noexcept {
+        return owner_ != nullptr && owner_->max_scroll_y_dip_ > 0.5f;
+    }
+
+    [[nodiscard]] RectF GetContentClipRectDip() const noexcept {
+        const RectF local = GetLocalBounds();
+        const float top = kViewportClipInsetDip;
+        const float bottom = (std::max)(top, local.Height() - kViewportClipInsetDip);
+        return RectF{0.0f, top, local.Width(), bottom};
+    }
+
+    [[nodiscard]] RectF GetScrollbarTrackRect() const noexcept {
+        const RectF local = GetLocalBounds();
+        return ui::InlineVerticalScrollbar::MakeRightTrackRect(
+            local.Width(),
+            kOuterPaddingDip,
+            local.Height() - kOuterPaddingDip,
+            kScrollbarHitTrackWidthDip);
     }
 
     void OnMouseMove(ui::MouseEvent& event) override {
         if (!owner_) {
+            return;
+        }
+
+        const RectF sb_track = GetScrollbarTrackRect();
+        bool sb_changed = false;
+        if (scrollbar_.HandleMouseMove(
+                sb_track,
+                owner_->content_height_dip_,
+                owner_->viewport_height_dip_,
+                event.local_pos_dip,
+                owner_->scroll_offset_y_dip_,
+                &sb_changed,
+                20.0f)) {
+            if (sb_changed) {
+                Invalidate();
+            }
+            event.handled = true;
             return;
         }
 
@@ -424,8 +501,12 @@ public:
             }
         }
 
-        const auto hit = owner_->HitTestCellIndex(event.local_pos_dip);
-        if (hit != owner_->hovered_index_) {
+        const bool sb_hov_changed =
+            scrollbar_.UpdateHover(HasScrollbar(), sb_track, event.local_pos_dip);
+        const auto hit = scrollbar_.hovered
+                             ? std::optional<size_t>{}
+                             : owner_->HitTestCellIndex(event.local_pos_dip);
+        if (sb_hov_changed || hit != owner_->hovered_index_) {
             owner_->hovered_index_ = hit;
             Invalidate();
         }
@@ -454,7 +535,7 @@ public:
                 target.text = std::move(tip);
                 target.monitor = owner_->anchor_monitor_;
                 const RectF cell_dip = owner_->GetCellLocalRectDip(*hit);
-                const uint32_t dpi = owner_->GetDpi();
+                const uint32_t dpi = owner_->widget_host_.GetDpi();
                 const RectI win_bounds = owner_->GetWindowBounds();
                 target.anchor_screen_rect = RectI::FromXYWH(
                     win_bounds.left + DipToPhysical(cell_dip.left, dpi),
@@ -473,8 +554,11 @@ public:
         if (!owner_) {
             return;
         }
-        if (!owner_->is_dragging_icon_) {
-            if (owner_->hovered_index_.has_value() || owner_->pressed_index_.has_value()) {
+        if (!owner_->is_dragging_icon_ && !scrollbar_.dragging) {
+            const bool sb_was_hovered = scrollbar_.hovered;
+            scrollbar_.hovered = false;
+            if (sb_was_hovered || owner_->hovered_index_.has_value() ||
+                owner_->pressed_index_.has_value()) {
                 owner_->hovered_index_.reset();
                 owner_->pressed_index_.reset();
                 Invalidate();
@@ -490,6 +574,28 @@ public:
         if (!owner_) {
             return;
         }
+        if (event.button == ui::MouseButton::Left && HasScrollbar()) {
+            const RectF sb_track = GetScrollbarTrackRect();
+            if (scrollbar_.HandleMouseDown(
+                    sb_track,
+                    owner_->content_height_dip_,
+                    owner_->viewport_height_dip_,
+                    event.local_pos_dip,
+                    owner_->scroll_offset_y_dip_,
+                    20.0f)) {
+                owner_->hovered_index_.reset();
+                owner_->pressed_index_.reset();
+                owner_->is_dragging_icon_ = false;
+                if (owner_->hover_tooltip_cb_) {
+                    owner_->hover_tooltip_cb_({});
+                }
+                CaptureMouse();
+                Invalidate();
+                event.handled = true;
+                return;
+            }
+        }
+
         owner_->last_tray_click_tick_ms_ = ::GetTickCount64();
         if (owner_->hover_tooltip_cb_) {
             owner_->hover_tooltip_cb_({});
@@ -507,6 +613,12 @@ public:
 
     void OnMouseUp(ui::MouseEvent& event) override {
         if (!owner_) {
+            return;
+        }
+        if (scrollbar_.HandleMouseUp(HasScrollbar(), GetScrollbarTrackRect(), event.local_pos_dip)) {
+            ReleaseMouseCapture();
+            Invalidate();
+            event.handled = true;
             return;
         }
         if (event.button == ui::MouseButton::Left) {
@@ -541,7 +653,7 @@ public:
 
             // Cache icon screen rect before dismissing so async Shell_NotifyIconGetRect still hits exact cell!
             const RectF cell_dip = owner_->GetCellLocalRectDip(*hit);
-            const uint32_t dpi = owner_->GetDpi();
+            const uint32_t dpi = owner_->widget_host_.GetDpi();
             const RectI win_bounds = owner_->GetWindowBounds();
             owner_->last_clicked_key_ = clicked_entry.key;
             owner_->last_clicked_screen_rect_ = RectI::FromXYWH(
@@ -588,7 +700,7 @@ public:
             const os::TrayIconEntry clicked_entry =
                 CloneOverflowEntrySnapshot(owner_->visible_entries_[*hit]);
             const RectF cell_dip = owner_->GetCellLocalRectDip(*hit);
-            const uint32_t dpi = owner_->GetDpi();
+            const uint32_t dpi = owner_->widget_host_.GetDpi();
             const RectI win_bounds = owner_->GetWindowBounds();
             owner_->last_clicked_key_ = clicked_entry.key;
             owner_->last_clicked_screen_rect_ = RectI::FromXYWH(
@@ -621,8 +733,39 @@ public:
         event.handled = true;
     }
 
+    void OnMouseWheel(ui::MouseEvent& event) override {
+        if (!owner_ || !HasScrollbar() || event.is_horizontal_wheel) {
+            return;
+        }
+        const float step = kCellSizeDip + kCellGapDip;
+        const float prev = owner_->scroll_offset_y_dip_;
+        owner_->scroll_offset_y_dip_ = std::clamp(
+            prev - event.wheel_delta * step,
+            0.0f,
+            owner_->max_scroll_y_dip_);
+        if (std::abs(owner_->scroll_offset_y_dip_ - prev) > 0.05f) {
+            const auto hit = owner_->HitTestCellIndex(event.local_pos_dip);
+            if (hit != owner_->hovered_index_) {
+                owner_->hovered_index_ = hit;
+                if (owner_->hover_tooltip_cb_) {
+                    owner_->hover_tooltip_cb_({});
+                }
+            }
+            Invalidate();
+        }
+        event.handled = true;
+    }
+
+    void OnMouseCaptureLost() override {
+        if (scrollbar_.dragging) {
+            scrollbar_.dragging = false;
+            Invalidate();
+        }
+    }
+
 private:
     TrayOverflowFlyout* owner_ = nullptr;
+    ui::InlineVerticalScrollbar scrollbar_;
 };
 
 // ============================================================================
@@ -701,6 +844,7 @@ bool TrayOverflowFlyout::EnsureWindowAndSurface() {
             ctx_.renderEngine,
             ctx_.brushFontCache,
             ctx_.texturePool);
+        widget_host_.SetDpi(GetDpi());
         widget_host_.SetRootWidget(grid_widget_);
         ApplyThemeAndMaterial();
     }
@@ -744,6 +888,10 @@ void TrayOverflowFlyout::ShowFlyout(const RectI& chevron_screen_rect, HMONITOR m
 
     anchor_chevron_rect_ = chevron_screen_rect;
     anchor_monitor_ = monitor;
+    scroll_offset_y_dip_ = 0.0f;
+    if (grid_widget_) {
+        grid_widget_->ResetScrollbar();
+    }
 
     RebuildVisibleItemsAndResize();
     if (visible_entries_.empty() && !external_unpin_highlight_) {
@@ -778,6 +926,11 @@ void TrayOverflowFlyout::HideFlyout() noexcept {
     external_unpin_highlight_ = false;
     hovered_index_.reset();
     pressed_index_.reset();
+    scroll_offset_y_dip_ = 0.0f;
+    max_scroll_y_dip_ = 0.0f;
+    if (grid_widget_) {
+        grid_widget_->ResetScrollbar();
+    }
     ResetInvocationTracking();
 
     if (hover_tooltip_cb_) {
@@ -877,7 +1030,9 @@ void TrayOverflowFlyout::RebuildVisibleItemsAndResize() {
             if (item.IsHidden()) {
                 continue;
             }
-            if (pinned_store_ && pinned_store_->IsEntryPinned(item)) {
+            const bool is_pinned = (pinned_store_ && pinned_store_->IsEntryPinned(item));
+            const bool is_inline = is_pinned && (!is_entry_inline_cb_ || is_entry_inline_cb_(item));
+            if (is_inline) {
                 continue;
             }
             visible_entries_.push_back(CloneOverflowEntrySnapshot(item));
@@ -917,39 +1072,74 @@ void TrayOverflowFlyout::UpdateFlyoutWindowPlacement() {
                                    POINT{anchor_chevron_rect_.Center().x, anchor_chevron_rect_.top},
                                    MONITOR_DEFAULTTOPRIMARY);
     const uint32_t dpi = os::Win32Window::GetDpiForMonitorSafe(mon);
+    widget_host_.SetDpi(dpi);
 
-    const float flyout_w_dip =
-        kOuterPaddingDip * 2.0f +
-        static_cast<float>(grid_cols_) * kCellSizeDip +
-        static_cast<float>((std::max)(0, grid_cols_ - 1)) * kCellGapDip;
-    const float flyout_h_dip =
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    const bool has_mon_info = (::GetMonitorInfoW(mon, &mi) != FALSE);
+    const int32_t margin_px = DipToPhysical(8.0f, dpi);
+    const int32_t gap_px = DipToPhysical(kFlyoutGapFromTaskbarDip, dpi);
+
+    content_height_dip_ =
         kOuterPaddingDip * 2.0f +
         static_cast<float>(grid_rows_) * kCellSizeDip +
         static_cast<float>((std::max)(0, grid_rows_ - 1)) * kCellGapDip;
 
+    float max_flyout_h_dip = kMaxFlyoutHeightDip;
+    if (has_mon_info) {
+        const int32_t mon_h_px = static_cast<int32_t>(mi.rcMonitor.bottom - mi.rcMonitor.top);
+        const int32_t mon_max_px = (std::max)(40, mon_h_px - margin_px * 2);
+        const int32_t avail_above_px =
+            (anchor_chevron_rect_.top - gap_px) - (static_cast<int32_t>(mi.rcMonitor.top) + margin_px);
+        const int32_t min_one_row_px =
+            (std::max)(40, DipToPhysical(kOuterPaddingDip * 2.0f + kCellSizeDip, dpi));
+        const int32_t effective_avail_px =
+            (avail_above_px >= min_one_row_px) ? (std::min)(avail_above_px, mon_max_px) : mon_max_px;
+        const float avail_h_dip = PhysicalToDip(effective_avail_px, dpi);
+        max_flyout_h_dip = (std::min)(max_flyout_h_dip, avail_h_dip);
+    }
+
+    const float flyout_h_dip = (std::min)(content_height_dip_, (std::max)(40.0f, max_flyout_h_dip));
+    viewport_height_dip_ = flyout_h_dip;
+    max_scroll_y_dip_ = (std::max)(0.0f, content_height_dip_ - viewport_height_dip_);
+    scroll_offset_y_dip_ = std::clamp(scroll_offset_y_dip_, 0.0f, max_scroll_y_dip_);
+
+    const float extra_right_dip = (max_scroll_y_dip_ > 0.5f) ? kScrollbarExtraRightPadDip : 0.0f;
+    const float flyout_w_dip =
+        kOuterPaddingDip * 2.0f +
+        static_cast<float>(grid_cols_) * kCellSizeDip +
+        static_cast<float>((std::max)(0, grid_cols_ - 1)) * kCellGapDip +
+        extra_right_dip;
+
     const int32_t w_px = (std::max)(40, DipToPhysical(flyout_w_dip, dpi));
     const int32_t h_px = (std::max)(40, DipToPhysical(flyout_h_dip, dpi));
-    const int32_t gap_px = DipToPhysical(kFlyoutGapFromTaskbarDip, dpi);
 
     int32_t x_px = anchor_chevron_rect_.Center().x - w_px / 2;
     int32_t y_px = anchor_chevron_rect_.top - gap_px - h_px;
 
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (::GetMonitorInfoW(mon, &mi)) {
-        const int32_t margin_px = DipToPhysical(8.0f, dpi);
-        x_px = std::clamp(
-            x_px,
-            static_cast<int32_t>(mi.rcMonitor.left) + margin_px,
-            static_cast<int32_t>(mi.rcMonitor.right) - w_px - margin_px);
-        y_px = (std::max)(static_cast<int32_t>(mi.rcMonitor.top) + margin_px, y_px);
+    if (has_mon_info) {
+        const int32_t lo_x = static_cast<int32_t>(mi.rcMonitor.left) + margin_px;
+        const int32_t hi_x = static_cast<int32_t>(mi.rcMonitor.right) - w_px - margin_px;
+        x_px = (hi_x >= lo_x) ? std::clamp(x_px, lo_x, hi_x) : lo_x;
+
+        const int32_t lo_y = static_cast<int32_t>(mi.rcMonitor.top) + margin_px;
+        const int32_t hi_y = static_cast<int32_t>(mi.rcMonitor.bottom) - h_px - margin_px;
+        y_px = (hi_y >= lo_y) ? std::clamp(y_px, lo_y, hi_y) : lo_y;
     }
 
     target_bounds_px_ = RectI::FromXYWH(x_px, y_px, w_px, h_px);
-    SetBounds(
-        target_bounds_px_,
-        SWP_NOZORDER | SWP_NOACTIVATE | (is_open_ ? SWP_SHOWWINDOW : 0));
+    {
+        struct PlacementGuard {
+            bool& flag;
+            explicit PlacementGuard(bool& f) : flag(f) { flag = true; }
+            ~PlacementGuard() { flag = false; }
+        } guard{in_placement_update_};
+        SetBounds(
+            target_bounds_px_,
+            SWP_NOZORDER | SWP_NOACTIVATE | (is_open_ ? SWP_SHOWWINDOW : 0));
+    }
     surface_.Resize(w_px, h_px, dpi);
+    widget_host_.SetDpi(dpi);
 
     if (grid_widget_) {
         const SizeF size_dip = surface_.GetSizeDip();
@@ -964,13 +1154,23 @@ RectF TrayOverflowFlyout::GetCellLocalRectDip(size_t index) const noexcept {
     const int32_t row = idx / (std::max)(1, grid_cols_);
     const float stride = kCellSizeDip + kCellGapDip;
     const float x = kOuterPaddingDip + static_cast<float>(col) * stride;
-    const float y = kOuterPaddingDip + static_cast<float>(row) * stride;
+    const float y = kOuterPaddingDip + static_cast<float>(row) * stride - scroll_offset_y_dip_;
     return RectF::FromXYWH(x, y, kCellSizeDip, kCellSizeDip);
 }
 
 std::optional<size_t> TrayOverflowFlyout::HitTestCellIndex(PointF local_pos_dip) const noexcept {
+    const SizeF vp_size = surface_.GetSizeDip();
+    if (local_pos_dip.y < kViewportClipInsetDip ||
+        local_pos_dip.y > vp_size.height - kViewportClipInsetDip) {
+        return std::nullopt;
+    }
+    if (max_scroll_y_dip_ > 0.5f &&
+        local_pos_dip.x >= vp_size.width - kScrollbarHitTrackWidthDip) {
+        return std::nullopt;
+    }
+
     const float rel_x = local_pos_dip.x - kOuterPaddingDip;
-    const float rel_y = local_pos_dip.y - kOuterPaddingDip;
+    const float rel_y = local_pos_dip.y + scroll_offset_y_dip_ - kOuterPaddingDip;
     if (rel_x < 0.0f || rel_y < 0.0f) {
         return std::nullopt;
     }
@@ -1009,11 +1209,15 @@ RectI TrayOverflowFlyout::QueryTrayIconScreenRect(
         return chevron_screen_rect;
     }
 
+    const SizeF vp_size = surface_.GetSizeDip();
     for (size_t i = 0; i < visible_entries_.size(); ++i) {
         if (visible_entries_[i].key.Matches(entry.key) ||
             visible_entries_[i].key.MatchesHwndUid(entry.key)) {
             const RectF cell_dip = GetCellLocalRectDip(i);
-            const uint32_t dpi = GetDpi();
+            if (cell_dip.bottom <= 0.0f || cell_dip.top >= vp_size.height) {
+                return chevron_screen_rect;
+            }
+            const uint32_t dpi = widget_host_.GetDpi();
             const RectI win_bounds = GetWindowBounds();
             return RectI::FromXYWH(
                 win_bounds.left + DipToPhysical(cell_dip.left, dpi),
@@ -1098,8 +1302,11 @@ void TrayOverflowFlyout::TrimIcons() noexcept {
     }
 }
 
-void TrayOverflowFlyout::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
-    os::Win32Window::OnDpiChanged(new_dpi, suggested_rect);
+void TrayOverflowFlyout::OnDpiChanged(uint32_t new_dpi, const RectI& /*suggested_rect*/) {
+    widget_host_.SetDpi(new_dpi);
+    if (in_placement_update_) {
+        return;
+    }
     if (IsFlyoutOpen()) {
         UpdateFlyoutWindowPlacement();
         ApplyThemeAndMaterial();
@@ -1553,8 +1760,9 @@ std::optional<LRESULT> TrayOverflowFlyout::HandleMessage(
                 ::KillTimer(GetHwnd(), kTimerIdOutsideWatch);
                 return 0;
             }
-            // Never auto-dismiss while dragging an icon!
-            if (is_dragging_icon_ || external_unpin_highlight_) {
+            // Never auto-dismiss while dragging an icon or the scrollbar!
+            if (is_dragging_icon_ || external_unpin_highlight_ ||
+                (grid_widget_ && grid_widget_->IsDraggingScrollbar())) {
                 return 0;
             }
 

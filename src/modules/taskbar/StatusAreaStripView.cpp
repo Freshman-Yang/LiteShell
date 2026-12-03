@@ -313,6 +313,20 @@ std::optional<RectI> StatusAreaStripView::QueryPinnedTrayIconScreenRect(
     return std::nullopt;
 }
 
+bool StatusAreaStripView::IsEntryDisplayedInline(const os::TrayIconEntry& entry) const noexcept {
+    if (!is_primary_monitor_ || is_half_hidden_mode_) {
+        return false;
+    }
+    const size_t visible_n = (std::min)(pinned_tray_entries_.size(), pinned_tray_rects_dip_.size());
+    for (size_t i = 0; i < visible_n; ++i) {
+        if (pinned_tray_entries_[i].key.Matches(entry.key) ||
+            pinned_tray_entries_[i].key.MatchesHwndUid(entry.key)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // ============================================================================
 // Rich Hover Summary Formatters (Network, Volume, Battery, Clock, IME)
 // ============================================================================
@@ -763,7 +777,35 @@ float StatusAreaStripView::GetImeSlotWidthDip(bool is_compact) const noexcept {
     }
 }
 
-float StatusAreaStripView::GetPreferredWidthDip() const noexcept {
+size_t StatusAreaStripView::ComputeMaxInlinePinnedSlots(float avail_width_dip) noexcept {
+    if (avail_width_dip < kPinnedTrayCellWidthDip) {
+        return 0;
+    }
+    const float step = kPinnedTrayCellWidthDip + kPinnedTrayCellGapDip;
+    return 1u + static_cast<size_t>(std::floor((avail_width_dip - kPinnedTrayCellWidthDip) / step));
+}
+
+size_t StatusAreaStripView::ComputeAvailableInlineSlotBudget() const noexcept {
+    if (!is_primary_monitor_ || is_half_hidden_mode_) {
+        return 0;
+    }
+    if (max_width_budget_dip_ <= 0.0f) {
+        return (std::numeric_limits<size_t>::max)();
+    }
+    const float base_w = GetBaseWidthWithoutPinnedTrayDip();
+    const float avail_block_w = (std::max)(0.0f, max_width_budget_dip_ - base_w);
+    return ComputeMaxInlinePinnedSlots(avail_block_w - kSlotGapDip);
+}
+
+void StatusAreaStripView::SetMaxWidthBudgetDip(float max_width_dip) noexcept {
+    const float clamped = (std::max)(0.0f, max_width_dip);
+    if (std::abs(clamped - max_width_budget_dip_) > 0.5f) {
+        max_width_budget_dip_ = clamped;
+        RecalculateSlotRects();
+    }
+}
+
+float StatusAreaStripView::GetBaseWidthWithoutPinnedTrayDip() const noexcept {
     const bool compact = is_half_hidden_mode_;
     const float leading_pad = compact ? kCompactLeadingMarginDip : kLeadingMarginDip;
     const float gap = compact ? kCompactSlotGapDip : kSlotGapDip;
@@ -801,17 +843,28 @@ float StatusAreaStripView::GetPreferredWidthDip() const noexcept {
         return leading_pad + touch_kbd_cluster_w + ime_cluster_w + pill_w + gap + clock_w + trailing_pad;
     }
 
+    return leading_pad + kChevronWidthDip + gap +
+           touch_kbd_cluster_w + ime_cluster_w + pill_w + gap + clock_w + trailing_pad;
+}
+
+float StatusAreaStripView::GetPreferredWidthDip() const noexcept {
+    const float base_w = GetBaseWidthWithoutPinnedTrayDip();
+    if (!is_primary_monitor_ || is_half_hidden_mode_) {
+        return base_w;
+    }
+
     float pinned_tray_w = 0.0f;
-    const size_t tray_slots =
+    const size_t desired_slots =
         pinned_tray_entries_.size() + (external_tray_drag_active_ ? 1u : 0u);
+    const size_t max_slots = ComputeAvailableInlineSlotBudget();
+    const size_t tray_slots = (std::min)(desired_slots, max_slots);
     if (tray_slots > 0) {
         pinned_tray_w =
             static_cast<float>(tray_slots) * kPinnedTrayCellWidthDip +
-            static_cast<float>(tray_slots - 1) * kPinnedTrayCellGapDip + gap;
+            static_cast<float>(tray_slots - 1) * kPinnedTrayCellGapDip + kSlotGapDip;
     }
 
-    return leading_pad + kChevronWidthDip + gap + pinned_tray_w +
-           touch_kbd_cluster_w + ime_cluster_w + pill_w + gap + clock_w + trailing_pad;
+    return base_w + pinned_tray_w;
 }
 
 void StatusAreaStripView::Arrange(const RectF& final_rect_dip) {
@@ -943,19 +996,33 @@ void StatusAreaStripView::RecalculateSlotRects() noexcept {
         return;
     }
 
-    if (!pinned_tray_entries_.empty() || external_tray_drag_active_) {
-        const size_t n = pinned_tray_entries_.size();
-        const size_t total_slots = n + (external_tray_drag_active_ ? 1u : 0u);
+    // Reserve chevron space on the left before allocating inline pinned tray slots
+    // so excess pinned icons never overwrite right-side controls or collapse the '^' chevron.
+    const float min_strip_left = kLeadingMarginDip + kChevronWidthDip + gap;
+    const float avail_tray_w = (std::max)(0.0f, tray_right - min_strip_left);
+    const size_t max_inline_slots = ComputeMaxInlinePinnedSlots(avail_tray_w);
+    const size_t n = pinned_tray_entries_.size();
+    const bool show_drop_slot = external_tray_drag_active_ && (max_inline_slots > 0);
+    const size_t max_visible_entries =
+        show_drop_slot ? (max_inline_slots - 1u) : max_inline_slots;
+    const size_t visible_n = (std::min)(n, max_visible_entries);
+    const size_t total_slots = visible_n + (show_drop_slot ? 1u : 0u);
+
+    if (show_drop_slot && external_drop_insert_index_ > visible_n) {
+        external_drop_insert_index_ = visible_n;
+    }
+
+    if (total_slots > 0) {
         const float strip_w =
             static_cast<float>(total_slots) * kPinnedTrayCellWidthDip +
-            static_cast<float>(total_slots > 0 ? total_slots - 1 : 0) * kPinnedTrayCellGapDip;
-        const float strip_left = (std::max)(0.0f, tray_right - strip_w);
+            static_cast<float>(total_slots - 1u) * kPinnedTrayCellGapDip;
+        const float strip_left = (std::max)(min_strip_left, tray_right - strip_w);
         pinned_tray_strip_rect_dip_ = RectF{strip_left, btn_top, tray_right, btn_bottom};
 
-        pinned_tray_rects_dip_.reserve(n);
+        pinned_tray_rects_dip_.reserve(visible_n);
         size_t visual_slot = 0;
-        for (size_t i = 0; i < n; ++i) {
-            if (external_tray_drag_active_ && visual_slot == external_drop_insert_index_) {
+        for (size_t i = 0; i < visible_n; ++i) {
+            if (show_drop_slot && visual_slot == external_drop_insert_index_) {
                 ++visual_slot; // Leave visual gap for the incoming dragged icon
             }
             const float cx =
@@ -968,6 +1035,20 @@ void StatusAreaStripView::RecalculateSlotRects() noexcept {
         tray_right = (std::max)(0.0f, strip_left - gap);
     } else {
         pinned_tray_strip_rect_dip_ = RectF{tray_right, btn_top, tray_right, btn_bottom};
+    }
+
+    if (hovered_tray_index_.has_value() && *hovered_tray_index_ >= pinned_tray_rects_dip_.size()) {
+        hovered_tray_index_.reset();
+        if (hovered_zone_ == HitZone::PinnedTrayIcon) {
+            hovered_zone_ = HitZone::None;
+        }
+    }
+    if (!is_dragging_pinned_tray_ && pressed_tray_index_.has_value() &&
+        *pressed_tray_index_ >= pinned_tray_rects_dip_.size()) {
+        pressed_tray_index_.reset();
+        if (pressed_zone_ == HitZone::PinnedTrayIcon) {
+            pressed_zone_ = HitZone::None;
+        }
     }
 
     // 6. Tray Overflow Chevron ('^') — visible in full (48 DIP) mode only
@@ -1089,8 +1170,11 @@ StatusAreaStripView::HitZone StatusAreaStripView::HitTestZone(
 }
 
 size_t StatusAreaStripView::ComputeTrayPinInsertIndex(float local_x_dip) const noexcept {
-    const size_t n = pinned_tray_entries_.size();
-    if (n == 0) {
+    const size_t max_slots = ComputeAvailableInlineSlotBudget();
+    const size_t max_insert = (max_slots > 0)
+                                  ? (std::min)(pinned_tray_entries_.size(), max_slots - 1u)
+                                  : 0u;
+    if (max_insert == 0) {
         return 0;
     }
     const float strip_left = !pinned_tray_strip_rect_dip_.IsEmpty()
@@ -1102,7 +1186,7 @@ size_t StatusAreaStripView::ComputeTrayPinInsertIndex(float local_x_dip) const n
     }
     const float step = kPinnedTrayCellWidthDip + kPinnedTrayCellGapDip;
     const size_t idx = static_cast<size_t>(std::floor((rel_x + step * 0.5f) / step));
-    return (std::min)(idx, n);
+    return (std::min)(idx, max_insert);
 }
 
 // ============================================================================
@@ -1112,7 +1196,8 @@ size_t StatusAreaStripView::ComputeTrayPinInsertIndex(float local_x_dip) const n
 bool StatusAreaStripView::OnExternalTrayDragOver(
     const os::TrayIconEntry& /*entry*/,
     PointI screen_pt) {
-    if (!is_primary_monitor_ || is_half_hidden_mode_ || !host_hwnd_ || !::IsWindow(host_hwnd_)) {
+    if (!is_primary_monitor_ || is_half_hidden_mode_ || !host_hwnd_ || !::IsWindow(host_hwnd_) ||
+        ComputeAvailableInlineSlotBudget() == 0) {
         OnExternalTrayDragLeave();
         return false;
     }
@@ -1536,7 +1621,18 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
                     12.0f);
             }
 
-            if (external_tray_drag_active_ && !pinned_tray_strip_rect_dip_.IsEmpty()) {
+            const bool clip_pinned_strip = !pinned_tray_strip_rect_dip_.IsEmpty();
+            if (clip_pinned_strip) {
+                ctx.dc->PushAxisAlignedClip(
+                    D2D1::RectF(
+                        pinned_tray_strip_rect_dip_.left,
+                        0.0f,
+                        pinned_tray_strip_rect_dip_.right,
+                        local.Height()),
+                    D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+
+            if (external_tray_drag_active_ && clip_pinned_strip) {
                 const float drop_x =
                     pinned_tray_strip_rect_dip_.left +
                     static_cast<float>(external_drop_insert_index_) * (kPinnedTrayCellWidthDip + kPinnedTrayCellGapDip);
@@ -1615,6 +1711,10 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
                         core::ThemeBrushRole::TextSecondary,
                         15.5f);
                 }
+            }
+
+            if (clip_pinned_strip) {
+                ctx.dc->PopAxisAlignedClip();
             }
         }
 
@@ -1881,14 +1981,17 @@ void StatusAreaStripView::OnMouseMove(ui::MouseEvent& event) {
             }
             drag_outside_to_unpin_ = outside_taskbar;
 
-            if (!drag_outside_to_unpin_ && pinned_tray_entries_.size() > 1 &&
+            const size_t visible_n =
+                (std::min)(pinned_tray_entries_.size(), pinned_tray_rects_dip_.size());
+            if (!drag_outside_to_unpin_ && visible_n > 1 &&
+                drag_current_tray_index_ < visible_n &&
                 !pinned_tray_strip_rect_dip_.IsEmpty()) {
                 const float step = kPinnedTrayCellWidthDip + kPinnedTrayCellGapDip;
                 const int32_t target_idx = std::clamp(
                     static_cast<int32_t>(std::floor(
                         (pos.x - pinned_tray_strip_rect_dip_.left) / step)),
                     0,
-                    static_cast<int32_t>(pinned_tray_entries_.size()) - 1);
+                    static_cast<int32_t>(visible_n) - 1);
                 if (static_cast<size_t>(target_idx) != drag_current_tray_index_) {
                     auto moved = std::move(pinned_tray_entries_[drag_current_tray_index_]);
                     pinned_tray_entries_.erase(

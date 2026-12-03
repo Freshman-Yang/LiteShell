@@ -8,6 +8,7 @@
 #include "core/bus/IShellModule.h"
 #include "core/render/SwapChainSurface.h"
 #include "ui/Widget.h"
+#include "ui/controls/ScrollBarControl.h"
 #include "PinnedTrayStateStore.h"
 #include "TaskbarTooltipPopup.h"
 
@@ -30,12 +31,18 @@ public:
         std::function<void(const os::TrayIconEntry& entry, PointI screen_pt)>;
     using OverflowDragDropCallback =
         std::function<bool(const os::TrayIconEntry& entry, PointI screen_pt)>;
+    using IsEntryInlineCallback =
+        std::function<bool(const os::TrayIconEntry& entry)>;
 
     inline static constexpr int32_t kMaxGridColumns = 5;
     inline static constexpr float kCellSizeDip = 36.0f;
     inline static constexpr float kCellGapDip = 6.0f;
     inline static constexpr float kIconSizeDip = 16.0f;
     inline static constexpr float kOuterPaddingDip = 10.0f;
+    inline static constexpr float kViewportClipInsetDip = 4.0f;
+    inline static constexpr float kMaxFlyoutHeightDip = 350.0f;
+    inline static constexpr float kScrollbarExtraRightPadDip = 8.0f;
+    inline static constexpr float kScrollbarHitTrackWidthDip = 10.0f;
     inline static constexpr float kCellCornerRadiusDip = 6.0f;
     inline static constexpr float kFlyoutGapFromTaskbarDip = 8.0f;
     inline static constexpr uint64_t kMinRedrawThrottleMs = 33;
@@ -90,6 +97,9 @@ public:
         drag_move_cb_ = std::move(move_cb);
         drag_drop_cb_ = std::move(drop_cb);
     }
+    void SetIsEntryInlineCallback(IsEntryInlineCallback cb) {
+        is_entry_inline_cb_ = std::move(cb);
+    }
 
 protected:
     std::optional<LRESULT> HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) override;
@@ -132,6 +142,7 @@ private:
     bool is_dragging_icon_ = false;
     bool external_unpin_highlight_ = false;
     bool pending_throttled_refresh_ = false;
+    bool in_placement_update_ = false;
     uint64_t last_refresh_tick_ms_ = 0;
 
     RectI anchor_chevron_rect_{};
@@ -139,6 +150,10 @@ private:
     HMONITOR anchor_monitor_ = nullptr;
     int32_t grid_cols_ = 1;
     int32_t grid_rows_ = 1;
+    float content_height_dip_ = 0.0f;
+    float viewport_height_dip_ = 0.0f;
+    float scroll_offset_y_dip_ = 0.0f;
+    float max_scroll_y_dip_ = 0.0f;
 
     std::vector<os::TrayIconEntry> visible_entries_;
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID2D1Bitmap1>> icon_bitmap_cache_;
@@ -181,6 +196,7 @@ private:
     HoverTooltipCallback hover_tooltip_cb_;
     OverflowDragMoveCallback drag_move_cb_;
     OverflowDragDropCallback drag_drop_cb_;
+    IsEntryInlineCallback is_entry_inline_cb_;
 };
 
 } // namespace liteshell::modules::taskbar

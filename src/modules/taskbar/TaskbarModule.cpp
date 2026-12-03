@@ -339,6 +339,7 @@ public:
         tray_overflow_flyout_.SetHoverStateChangedCallback(nullptr);
         tray_overflow_flyout_.SetHoverTooltipCallback(nullptr);
         tray_overflow_flyout_.SetDragToTaskbarCallbacks(nullptr, nullptr);
+        tray_overflow_flyout_.SetIsEntryInlineCallback(nullptr);
         window_tracker_.SetGroupsChangedCallback(nullptr);
         window_tracker_.SetDeferredGroupsRefreshCallback(nullptr);
         window_tracker_.SetPreMinimizeCallback(nullptr);
@@ -408,6 +409,15 @@ private:
                 if (!shutting_down_) {
                     tooltip_popup_.UpdateHoverTarget(target);
                 }
+            });
+
+        tray_overflow_flyout_.SetIsEntryInlineCallback(
+            [this](const os::TrayIconEntry& entry) -> bool {
+                if (shutting_down_ || !primary_taskbar_ ||
+                    !primary_taskbar_->GetStatusAreaStrip()) {
+                    return false;
+                }
+                return primary_taskbar_->GetStatusAreaStrip()->IsEntryDisplayedInline(entry);
             });
 
         tray_overflow_flyout_.SetDragToTaskbarCallbacks(
@@ -751,8 +761,12 @@ private:
                                 window->GetNotificationAreaClientRectPx());
                         }
                         if (window->GetStatusAreaStrip()) {
-                            tray_parser_.SetDefaultChevronScreenRect(
-                                window->GetStatusAreaStrip()->GetChevronScreenRect());
+                            const RectI chevron_rc =
+                                window->GetStatusAreaStrip()->GetChevronScreenRect();
+                            tray_parser_.SetDefaultChevronScreenRect(chevron_rc);
+                            if (tray_overflow_flyout_.IsFlyoutOpen()) {
+                                tray_overflow_flyout_.RefreshPinnedFilterAndLayout(chevron_rc);
+                            }
                         }
                     }
                 });

@@ -752,11 +752,32 @@ int32_t TaskbarWindow::GetExpandedTopScreenY() const noexcept {
     return monitor_info_.monitor_rect.bottom - full_h_px;
 }
 
-float TaskbarWindow::GetStatusReservedWidthDip() const noexcept {
-    if (status_strip_) {
-        return status_strip_->GetPreferredWidthDip();
+float TaskbarWindow::ComputeStatusMaxWidthBudgetDip(float taskbar_width_dip) const noexcept {
+    if (!monitor_info_.is_primary || taskbar_width_dip <= 0.0f) {
+        return 0.0f;
     }
-    return monitor_info_.is_primary ? kPrimaryStatusReservedDip : kSecondaryStatusReservedDip;
+    const float base_w =
+        status_strip_ ? status_strip_->GetBaseWidthWithoutPinnedTrayDip() : kPrimaryStatusReservedDip;
+    const float max_for_pinned = (std::min)(
+        (std::max)(0.0f, taskbar_width_dip - kMinAppStripWidthForPinnedTrayDip),
+        taskbar_width_dip * kMaxStatusAreaWidthRatio);
+    const float abs_max = (taskbar_width_dip > kAbsoluteMinAppStripWidthDip)
+                              ? (taskbar_width_dip - kAbsoluteMinAppStripWidthDip)
+                              : taskbar_width_dip;
+    return std::clamp((std::max)(base_w, max_for_pinned), 0.0f, abs_max);
+}
+
+float TaskbarWindow::GetStatusReservedWidthDip() const noexcept {
+    const float raw_w =
+        status_strip_ ? status_strip_->GetPreferredWidthDip()
+                      : (monitor_info_.is_primary ? kPrimaryStatusReservedDip
+                                                  : kSecondaryStatusReservedDip);
+    const float taskbar_w_dip =
+        PhysicalToDip((std::max)(1, monitor_info_.monitor_rect.Width()), monitor_info_.dpi);
+    const float abs_max = (taskbar_w_dip > kAbsoluteMinAppStripWidthDip)
+                              ? (taskbar_w_dip - kAbsoluteMinAppStripWidthDip)
+                              : taskbar_w_dip;
+    return std::clamp(raw_w, 0.0f, abs_max);
 }
 
 RectI TaskbarWindow::GetNotificationAreaClientRectPx() const noexcept {
@@ -1117,6 +1138,9 @@ void TaskbarWindow::UpdateWindowBoundsForState(bool animate) {
         PhysicalToDip(target_size_px.width, monitor_info_.dpi),
         PhysicalToDip(target_size_px.height, monitor_info_.dpi),
     };
+    if (status_strip_) {
+        status_strip_->SetMaxWidthBudgetDip(ComputeStatusMaxWidthBudgetDip(size_dip.width));
+    }
     const float reserved_right_dip = GetStatusReservedWidthDip();
 
     if (app_strip_) {
