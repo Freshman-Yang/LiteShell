@@ -800,7 +800,9 @@ DWORD WINAPI ExitDeadManThreadProc(LPVOID /*param*/) noexcept {
             RelaunchStandaloneHost();
         }
     } else if (exit_code == liteshell::ToExitCodeValue(liteshell::HostExitCode::CleanExit)) {
-        (void)liteshell::ime_compat::RestoreManagedImeAtRoot(HKEY_CURRENT_USER, true);
+        if (!liteshell::host::ShellHostApp::ShouldPreserveImeOnCleanExit()) {
+            (void)liteshell::ime_compat::RestoreManagedImeAtRoot(HKEY_CURRENT_USER, true);
+        }
     }
 
     liteshell::Logger::Instance().WriteCrashSummaryBestEffort(
@@ -990,7 +992,9 @@ int WINAPI wWinMain(
             RelaunchStandaloneHost();
         }
     } else if (exit_code == liteshell::ToExitCodeValue(liteshell::HostExitCode::CleanExit)) {
-        (void)liteshell::ime_compat::RestoreManagedImeAtRoot(HKEY_CURRENT_USER, true);
+        if (!liteshell::host::ShellHostApp::ShouldPreserveImeOnCleanExit()) {
+            (void)liteshell::ime_compat::RestoreManagedImeAtRoot(HKEY_CURRENT_USER, true);
+        }
     }
 
     LS_LOG_INFO("Host", "Process exiting (exit_code={})", exit_code);

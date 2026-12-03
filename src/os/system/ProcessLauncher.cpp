@@ -1,4 +1,5 @@
 #include "os/pch.h"
+#include "common/MediumLaunchBridgeProtocol.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
 
@@ -774,11 +775,34 @@ private:
     int show_cmd,
     uint32_t& out_pid,
     DWORD& out_err,
-    IUnknown* shell_site = nullptr) noexcept {
+    IUnknown* shell_site = nullptr,
+    FolderViewSortField sort_field = FolderViewSortField::Name,
+    bool sort_ascending = true) noexcept {
     out_pid = 0;
     out_err = ERROR_SUCCESS;
 
     const bool is_runas = (verb != nullptr && EqualsCaseInsensitiveWide(verb, L"runas"));
+    if (!is_runas) {
+        bool bridge_ok = false;
+        const auto bridge_status = launch_bridge::TryShellExecuteViaMediumBridge(
+            verb,
+            file,
+            params,
+            working_dir,
+            nullptr,
+            SEE_MASK_NOCLOSEPROCESS | SEE_MASK_DOENVSUBST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            show_cmd,
+            shell_site != nullptr,
+            static_cast<uint8_t>(sort_field),
+            sort_ascending,
+            bridge_ok,
+            out_err,
+            out_pid);
+        if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
+            return bridge_ok;
+        }
+    }
+
     const auto invoke_once = [&](IUnknown* site_ptr) noexcept -> bool {
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(SHELLEXECUTEINFOW);
@@ -1688,9 +1712,43 @@ ProcessLauncher::UnassociatedFileCallback& GetUnassociatedFileCallbackSlot() {
     const std::wstring& working_dir,
     int show_cmd,
     uint32_t& out_pid,
-    IUnknown* shell_site = nullptr) noexcept {
+    IUnknown* shell_site = nullptr,
+    FolderViewSortField sort_field = FolderViewSortField::Name,
+    bool sort_ascending = true) noexcept {
     out_pid = 0;
     if (clean_doc.empty() || prog_id.empty()) {
+        return false;
+    }
+
+    bool bridge_was_available = false;
+    for (const wchar_t* verb : {static_cast<const wchar_t*>(nullptr), L"open"}) {
+        bool bridge_ok = false;
+        DWORD bridge_err = ERROR_SUCCESS;
+        const auto bridge_status = launch_bridge::TryShellExecuteViaMediumBridge(
+            verb,
+            clean_doc.c_str(),
+            nullptr,
+            working_dir.empty() ? nullptr : working_dir.c_str(),
+            prog_id.c_str(),
+            SEE_MASK_CLASSNAME | SEE_MASK_NOCLOSEPROCESS |
+                SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+            show_cmd,
+            shell_site != nullptr,
+            static_cast<uint8_t>(sort_field),
+            sort_ascending,
+            bridge_ok,
+            bridge_err,
+            out_pid);
+        if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
+            bridge_was_available = true;
+            if (bridge_ok) {
+                return true;
+            }
+        } else {
+            break;
+        }
+    }
+    if (bridge_was_available) {
         return false;
     }
 
@@ -2835,7 +2893,9 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
                                         working_dir,
                                         request.show_cmd,
                                         cls_pid,
-                                        folder_view_site.Get())) {
+                                        folder_view_site.Get(),
+                                        request.folder_sort_field,
+                                        request.folder_sort_ascending)) {
                                     return Result<LaunchOutcome>::Ok(LaunchOutcome{cls_pid, false});
                                 }
                                 if (TryInvokeAssocHandlerOnStaWorker(
@@ -2875,7 +2935,9 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
             request.show_cmd,
             child_pid,
             exec_err,
-            folder_view_site.Get())) {
+            folder_view_site.Get(),
+            request.folder_sort_field,
+            request.folder_sort_ascending)) {
         return Result<LaunchOutcome>::Ok(LaunchOutcome{child_pid, false});
     }
 

@@ -1,5 +1,6 @@
 #include "shell_view/OpenWithManager.h"
 
+#include "common/MediumLaunchBridgeProtocol.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
 #include "shell_view/IconExtractionPipeline.h"
@@ -1654,6 +1655,39 @@ void AppendArchiveManagerFallbacks(CandidateAppCollector& collector) {
 
     const std::wstring work_dir =
         os::ProcessLauncher::ResolveWorkingDirectory(clean_file, {});
+    bool bridge_was_available = false;
+    for (const wchar_t* verb : {static_cast<const wchar_t*>(nullptr), L"open"}) {
+        bool bridge_ok = false;
+        DWORD bridge_err = ERROR_SUCCESS;
+        uint32_t bridge_pid = 0;
+        const auto bridge_status = launch_bridge::TryShellExecuteViaMediumBridge(
+            verb,
+            clean_file.c_str(),
+            nullptr,
+            work_dir.empty() ? nullptr : work_dir.c_str(),
+            prog_id.c_str(),
+            SEE_MASK_CLASSNAME | SEE_MASK_NOCLOSEPROCESS |
+                SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+            SW_SHOWNORMAL,
+            false,
+            0,
+            true,
+            bridge_ok,
+            bridge_err,
+            bridge_pid);
+        if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
+            bridge_was_available = true;
+            if (bridge_ok) {
+                return true;
+            }
+        } else {
+            break;
+        }
+    }
+    if (bridge_was_available) {
+        return false;
+    }
+
     for (const wchar_t* verb : {static_cast<const wchar_t*>(nullptr), L"open"}) {
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
@@ -1692,6 +1726,29 @@ void AppendArchiveManagerFallbacks(CandidateAppCollector& collector) {
 
     const std::wstring quoted_doc = L"\"" + clean_file + L"\"";
     const std::wstring work_dir = os::ProcessLauncher::ResolveWorkingDirectory(clean_file, {});
+
+    {
+        bool bridge_ok = false;
+        DWORD bridge_err = ERROR_SUCCESS;
+        uint32_t bridge_pid = 0;
+        const auto bridge_status = launch_bridge::TryShellExecuteViaMediumBridge(
+            nullptr,
+            expanded_exe.c_str(),
+            quoted_doc.c_str(),
+            work_dir.empty() ? nullptr : work_dir.c_str(),
+            nullptr,
+            SEE_MASK_NOCLOSEPROCESS | SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI,
+            SW_SHOWNORMAL,
+            false,
+            0,
+            true,
+            bridge_ok,
+            bridge_err,
+            bridge_pid);
+        if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
+            return bridge_ok;
+        }
+    }
 
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);

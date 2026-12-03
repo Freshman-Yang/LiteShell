@@ -65,6 +65,9 @@ public:
         void (*)(HostExitCode exit_code, bool urgent_hotkey) noexcept;
     static void SetExitDeadManSwitchCallback(ExitDeadManSwitchCallback callback) noexcept;
 
+    [[nodiscard]] static bool ShouldPreserveImeOnCleanExit() noexcept;
+    static void SetPreserveImeOnCleanExit(bool preserve) noexcept;
+
     // Parses explorer.exe-compatible CLI arguments (e.g. "/select,<path>", "<folder_path>")
     // and dispatches RequestNavigateAndSelectEvent on the main UI thread.
     void HandleExternalCommandLine(std::wstring_view raw_command_line);

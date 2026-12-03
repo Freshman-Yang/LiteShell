@@ -1,4 +1,5 @@
 #include "os/pch.h"
+#include "common/MediumLaunchBridgeProtocol.h"
 #include "os/system/StartupPipeline.h"
 #include "os/system/StartupInternal.h"
 #include "os/system/FileSystemUtils.h"
@@ -991,38 +992,74 @@ StartupExecutionOutcome StartupPipeline::ExecuteItem(
             return outcome;
         }
 
-        // Win32Command via ShellExecuteExW (never inherits Host's System32 working directory)
+        // Win32Command via Medium-IL Watchdog bridge (or ShellExecuteExW fallback)
         std::wstring effective_cwd = item.working_dir;
         if (effective_cwd.empty() || IsRemoteUncPath(effective_cwd) ||
             !IsExistingDirectory(effective_cwd)) {
             effective_cwd = ResolveExecutableWorkingDirectory(item.target);
         }
 
-        SHELLEXECUTEINFOW sei{};
-        sei.cbSize = sizeof(SHELLEXECUTEINFOW);
-        sei.fMask =
-            SEE_MASK_NOCLOSEPROCESS | SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
-        sei.hwnd = nullptr;
-        sei.lpVerb = nullptr;
-        sei.lpFile = item.target.c_str();
-        sei.lpParameters = item.arguments.empty() ? nullptr : item.arguments.c_str();
-        sei.lpDirectory = effective_cwd.empty() ? nullptr : effective_cwd.c_str();
-        sei.nShow = SW_SHOWNORMAL;
+        HANDLE child_proc_handle = nullptr;
+        uint32_t child_pid = 0;
+        bool bridge_ok = false;
+        DWORD bridge_err = ERROR_SUCCESS;
+        const auto bridge_status = launch_bridge::TryShellExecuteViaMediumBridge(
+            nullptr,
+            item.target.c_str(),
+            item.arguments.empty() ? nullptr : item.arguments.c_str(),
+            effective_cwd.empty() ? nullptr : effective_cwd.c_str(),
+            nullptr,
+            SEE_MASK_NOCLOSEPROCESS | SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+            SW_SHOWNORMAL,
+            false,
+            0,
+            true,
+            bridge_ok,
+            bridge_err,
+            child_pid);
 
-        if (!::ShellExecuteExW(&sei)) {
-            const DWORD err = ::GetLastError();
-            outcome.error_code = static_cast<int32_t>(err != 0 ? err : ERROR_GEN_FAILURE);
-            return outcome;
+        if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
+            if (!bridge_ok) {
+                outcome.error_code = static_cast<int32_t>(bridge_err != 0 ? bridge_err : ERROR_GEN_FAILURE);
+                return outcome;
+            }
+            outcome.launched = true;
+            outcome.process_id = child_pid;
+            if (wait_for_exit && wait_timeout_ms > 0 && child_pid != 0) {
+                child_proc_handle = ::OpenProcess(
+                    SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, child_pid);
+            }
+        } else {
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(SHELLEXECUTEINFOW);
+            sei.fMask =
+                SEE_MASK_NOCLOSEPROCESS | SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+            sei.hwnd = nullptr;
+            sei.lpVerb = nullptr;
+            sei.lpFile = item.target.c_str();
+            sei.lpParameters = item.arguments.empty() ? nullptr : item.arguments.c_str();
+            sei.lpDirectory = effective_cwd.empty() ? nullptr : effective_cwd.c_str();
+            sei.nShow = SW_SHOWNORMAL;
+
+            if (!::ShellExecuteExW(&sei)) {
+                const DWORD err = ::GetLastError();
+                outcome.error_code = static_cast<int32_t>(err != 0 ? err : ERROR_GEN_FAILURE);
+                return outcome;
+            }
+
+            outcome.launched = true;
+            child_proc_handle = sei.hProcess;
+            if (child_proc_handle != nullptr) {
+                const DWORD pid = ::GetProcessId(child_proc_handle);
+                outcome.process_id = static_cast<uint32_t>(pid);
+                if (pid != 0) {
+                    ::AllowSetForegroundWindow(pid);
+                }
+            }
         }
 
-        outcome.launched = true;
-        if (sei.hProcess != nullptr) {
-            ScopedKernelHandle proc_guard(sei.hProcess);
-            const DWORD pid = ::GetProcessId(proc_guard.h);
-            outcome.process_id = static_cast<uint32_t>(pid);
-            if (pid != 0) {
-                ::AllowSetForegroundWindow(pid);
-            }
+        if (child_proc_handle != nullptr) {
+            ScopedKernelHandle proc_guard(child_proc_handle);
 
             if (wait_for_exit && wait_timeout_ms > 0) {
                 if (stop_event != nullptr) {

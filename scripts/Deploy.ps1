@@ -1093,7 +1093,8 @@ function Restore-UserWinlogonShellRegistry {
 
 function Stop-RunningLiteShellGracefully {
     param(
-        [int]$SessionId = -1
+        [int]$SessionId = -1,
+        [switch]$PreserveIme
     )
 
     $watchdogs = @(Get-Process -Name "LiteShell.Watchdog" -ErrorAction SilentlyContinue |
@@ -1119,7 +1120,8 @@ function Stop-RunningLiteShellGracefully {
     }
     [void]$pipeNames.Add("LiteShell_Host_CommandPipe")
 
-    $payload = [System.Text.Encoding]::Unicode.GetBytes("LiteShell.Host.exe --exit`0")
+    $exitCmd = if ($PreserveIme) { "LiteShell.Host.exe --exit --preserve-ime`0" } else { "LiteShell.Host.exe --exit`0" }
+    $payload = [System.Text.Encoding]::Unicode.GetBytes($exitCmd)
     foreach ($pn in $pipeNames) {
         try {
             $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", $pn, [System.IO.Pipes.PipeDirection]::Out)
@@ -1509,7 +1511,7 @@ function Deploy-And-SignBinaries {
     Write-Host "[Deploy] Staging & signing LiteShell ($ArchLabel) into '$TargetDeployDir'..." -ForegroundColor Cyan
     Write-Host "======================================================================" -ForegroundColor Cyan
 
-    [void](Stop-RunningLiteShellGracefully -SessionId -1)
+    [void](Stop-RunningLiteShellGracefully -SessionId -1 -PreserveIme)
 
     if ($SuppressAutoRestartShell) {
         [void](Set-WinlogonAutoRestartShell -Enabled $false)
@@ -2101,7 +2103,7 @@ try {
     }
 
     # 3. Same-shell hot-upgrade (LiteShell -> LiteShell): stop lingering instance and launch upgraded Watchdog
-    [void](Stop-RunningLiteShellGracefully -SessionId $targetSessionId)
+    [void](Stop-RunningLiteShellGracefully -SessionId $targetSessionId -PreserveIme)
     Write-Host "[Switch] Previous LiteShell stopped -> launching upgraded LiteShell..." -ForegroundColor Cyan
 
     # 4. Launch LiteShell.Watchdog.exe in the interactive session at standard-user Medium IL

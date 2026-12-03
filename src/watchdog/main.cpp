@@ -20,6 +20,7 @@
 #include "common/Types.h"
 #include "watchdog/EmergencyHotkeys.h"
 #include "watchdog/MediumShellBridgeServer.h"
+#include "watchdog/MediumLaunchBridgeServer.h"
 #include "watchdog/MsixExtBridgeServer.h"
 #include "watchdog/ShellInstaller.h"
 
@@ -610,6 +611,10 @@ int WINAPI wWinMain(
     liteshell::watchdog::MediumShellBridgeServer shell_bridge;
     shell_bridge.Start();
 
+    // Start Medium-IL launch proxy so UIAccess Host launches user apps at clean Medium IL (UIAccess=0).
+    liteshell::watchdog::MediumLaunchBridgeServer launch_bridge;
+    launch_bridge.Start();
+
     // 6. Supervisor Loop with Bounded Logon Retry & 10s / 3-Crash Sliding Window Circuit Breaker
     std::deque<uint64_t> crash_timestamps_ms;
     bool keep_supervising = true;
@@ -915,6 +920,7 @@ int WINAPI wWinMain(
         }
     }
 
+    launch_bridge.Stop();
     shell_bridge.Stop();
     msix_ext_bridge.Stop();
     signal_desktop_switch_failsafe();

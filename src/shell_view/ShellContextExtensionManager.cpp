@@ -2,6 +2,7 @@
 
 #include "common/Constants.h"
 #include "common/I18n.h"
+#include "common/MediumLaunchBridgeProtocol.h"
 #include "common/ShellExtBridgeProtocol.h"
 #include "core/render/TextureResourcePool.h"
 #include "os/system/FileSystemUtils.h"
@@ -1850,27 +1851,45 @@ void LaunchExpandedCommandLine(const std::wstring& cmd_line, const std::wstring&
     if (cmd_line.empty()) {
         return;
     }
-    std::wstring mutable_cmd = cmd_line;
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_SHOWNORMAL;
-    PROCESS_INFORMATION pi{};
+
+    bool skip_local_create_process = false;
+    {
+        bool bridge_ok = false;
+        DWORD bridge_err = ERROR_SUCCESS;
+        uint32_t bridge_pid = 0;
+        const auto bridge_status = launch_bridge::TryCreateProcessViaMediumBridge(
+            cmd_line, working_dir, SW_SHOWNORMAL, bridge_ok, bridge_err, bridge_pid);
+        if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
+            if (bridge_ok) {
+                return;
+            }
+            skip_local_create_process = true;
+        }
+    }
+
     const wchar_t* cwd = (!working_dir.empty()) ? working_dir.c_str() : nullptr;
-    if (::CreateProcessW(
-            nullptr,
-            mutable_cmd.data(),
-            nullptr,
-            nullptr,
-            FALSE,
-            CREATE_DEFAULT_ERROR_MODE,
-            nullptr,
-            cwd,
-            &si,
-            &pi)) {
-        ::CloseHandle(pi.hThread);
-        ::CloseHandle(pi.hProcess);
-        return;
+    if (!skip_local_create_process) {
+        std::wstring mutable_cmd = cmd_line;
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_SHOWNORMAL;
+        PROCESS_INFORMATION pi{};
+        if (::CreateProcessW(
+                nullptr,
+                mutable_cmd.data(),
+                nullptr,
+                nullptr,
+                FALSE,
+                CREATE_DEFAULT_ERROR_MODE,
+                nullptr,
+                cwd,
+                &si,
+                &pi)) {
+            ::CloseHandle(pi.hThread);
+            ::CloseHandle(pi.hProcess);
+            return;
+        }
     }
 
     // Fallback: split exe + args for ShellExecuteExW (handles UAC/manifest elevation & shell verbs).
@@ -1893,6 +1912,27 @@ void LaunchExpandedCommandLine(const std::wstring& cmd_line, const std::wstring&
         }
     }
     if (!exe.empty()) {
+        bool bridge_ok = false;
+        DWORD bridge_err = ERROR_SUCCESS;
+        uint32_t bridge_pid = 0;
+        const auto bridge_status = launch_bridge::TryShellExecuteViaMediumBridge(
+            L"open",
+            exe.c_str(),
+            args.empty() ? nullptr : args.c_str(),
+            cwd,
+            nullptr,
+            SEE_MASK_NOASYNC,
+            SW_SHOWNORMAL,
+            false,
+            0,
+            true,
+            bridge_ok,
+            bridge_err,
+            bridge_pid);
+        if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
+            return;
+        }
+
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
         sei.fMask = SEE_MASK_NOASYNC;

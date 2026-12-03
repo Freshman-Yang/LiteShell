@@ -1,0 +1,33 @@
+#pragma once
+
+#include <atomic>
+#include <windows.h>
+
+namespace liteshell::watchdog {
+
+// Lightweight Medium-IL (UIAccess=0) launch proxy inside LiteShell.Watchdog.exe.
+// Executes non-elevated ShellExecuteExW / CreateProcessW requests on behalf of the
+// UIAccess=1 LiteShell.Host.exe so launched user apps inherit a clean Medium-IL token
+// (matching native explorer.exe) instead of TokenUIAccess=1 / ZBID_UIACCESS windows.
+// Dynamically loads ole32.dll / shell32.dll to preserve Watchdog's zero-COM/Shell PE import rule.
+class MediumLaunchBridgeServer {
+public:
+    MediumLaunchBridgeServer() noexcept = default;
+    ~MediumLaunchBridgeServer() noexcept { Stop(); }
+
+    MediumLaunchBridgeServer(const MediumLaunchBridgeServer&) = delete;
+    MediumLaunchBridgeServer& operator=(const MediumLaunchBridgeServer&) = delete;
+
+    void Start() noexcept;
+    void Stop() noexcept;
+
+private:
+    static DWORD WINAPI AcceptThreadProc(LPVOID param) noexcept;
+    void RunAcceptLoop() noexcept;
+
+    HANDLE stop_event_{nullptr};
+    HANDLE accept_thread_{nullptr};
+    std::atomic<int> active_workers_{0};
+};
+
+} // namespace liteshell::watchdog

@@ -26,6 +26,7 @@ namespace {
 constexpr wchar_t kHostControlWindowClass[] = L"LiteShell_HostControlWnd";
 
 std::atomic<ShellHostApp::ExitDeadManSwitchCallback> g_exit_deadman_cb{nullptr};
+std::atomic<bool> g_preserve_ime_on_clean_exit{false};
 
 [[nodiscard]] constexpr int ExitCodePriorityRank(uint32_t code_val) noexcept {
     if (code_val == ToExitCodeValue(HostExitCode::FallbackToExplorer)) {
@@ -735,6 +736,14 @@ void ShellHostApp::SetExitDeadManSwitchCallback(ExitDeadManSwitchCallback callba
     g_exit_deadman_cb.store(callback, std::memory_order_release);
 }
 
+bool ShellHostApp::ShouldPreserveImeOnCleanExit() noexcept {
+    return g_preserve_ime_on_clean_exit.load(std::memory_order_acquire);
+}
+
+void ShellHostApp::SetPreserveImeOnCleanExit(bool preserve) noexcept {
+    g_preserve_ime_on_clean_exit.store(preserve, std::memory_order_release);
+}
+
 bool ShellHostApp::OnImmediateHookAction(uint32_t action_id, void* context) noexcept {
     HostExitCode urgent_code = HostExitCode::CleanExit;
     if (action_id == static_cast<uint32_t>(HotkeyActionId::EmergencyFallbackExplorer)) {
@@ -1076,6 +1085,7 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
                 ::KillTimer(hwnd, kTouchPostureDebounceTimerId);
                 startup_pipeline_.Stop();
                 (void)ime_compat::RestoreManagedImeAtRoot(HKEY_CURRENT_USER, false);
+                SetPreserveImeOnCleanExit(true);
                 exit_code_.store(ToExitCodeValue(HostExitCode::CleanExit), std::memory_order_release);
                 ::PostQuitMessage(static_cast<int>(HostExitCode::CleanExit));
             }
@@ -1246,6 +1256,16 @@ void ShellHostApp::HandleExternalCommandLine(std::wstring_view raw_command_line)
         }
 
         if (EqualsIgnoreCaseW(arg, L"--exit") || EqualsIgnoreCaseW(arg, L"--quit")) {
+            bool preserve_ime = false;
+            for (int j = i + 1; j < argc; ++j) {
+                if (EqualsIgnoreCaseW(argv[j], L"--preserve-ime")) {
+                    preserve_ime = true;
+                    break;
+                }
+            }
+            if (preserve_ime) {
+                SetPreserveImeOnCleanExit(true);
+            }
             ::LocalFree(argv);
             RequestExit(HostExitCode::CleanExit);
             return;
