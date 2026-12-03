@@ -2916,6 +2916,72 @@ bool IconExtractionPipeline::ConfirmOpenInternetRemoteShortcut(
     return has_visible;
 }
 
+[[nodiscard]] bool IsCorruptedFolderThumbnailBitmap(const core::CpuBitmapData& bmp) noexcept {
+    if (!bmp.IsValid() || bmp.width < 16u || bmp.height < 16u || bmp.stride < bmp.width * 4u) {
+        return false;
+    }
+
+    const uint32_t w = bmp.width;
+    const uint32_t h = bmp.height;
+    const auto pixel_at = [&](uint32_t x, uint32_t y) noexcept -> const uint8_t* {
+        return bmp.pixels_pbgra.data() + static_cast<size_t>(y) * bmp.stride + static_cast<size_t>(x) * 4u;
+    };
+    const auto is_opaque_near_black = [](const uint8_t* p) noexcept -> bool {
+        return p[3] >= 250u && p[0] <= 8u && p[1] <= 8u && p[2] <= 8u;
+    };
+
+    // 1. Opaque solid-black background (poisoned Windows thumbcache WTSAT_RGB folder entry).
+    // Legitimate Windows folder icons and folder thumbnails always have transparent corners.
+    if (is_opaque_near_black(pixel_at(0u, 0u)) &&
+        is_opaque_near_black(pixel_at(w - 1u, 0u)) &&
+        is_opaque_near_black(pixel_at(0u, h - 1u)) &&
+        is_opaque_near_black(pixel_at(w - 1u, h - 1u))) {
+        uint32_t border_total = 0u;
+        uint32_t border_black = 0u;
+        for (uint32_t x = 0u; x < w; ++x) {
+            border_total += 2u;
+            if (is_opaque_near_black(pixel_at(x, 0u))) ++border_black;
+            if (is_opaque_near_black(pixel_at(x, h - 1u))) ++border_black;
+        }
+        for (uint32_t y = 1u; y + 1u < h; ++y) {
+            border_total += 2u;
+            if (is_opaque_near_black(pixel_at(0u, y))) ++border_black;
+            if (is_opaque_near_black(pixel_at(w - 1u, y))) ++border_black;
+        }
+        if (border_total > 0u && border_black * 100u >= border_total * 60u) {
+            return true;
+        }
+    }
+
+    // 2. Degenerate miniature folder icon centered inside an oversized transparent canvas
+    // (e.g. 8x6 in 48x48 or 14x11 / 28x23 in 96x96 from poisoned Windows thumbcache entries).
+    // Legitimate Windows folder thumbnails/icons span ~88% width x ~70% height of the canvas.
+    uint32_t min_x = w;
+    uint32_t min_y = h;
+    uint32_t max_x = 0u;
+    uint32_t max_y = 0u;
+    bool any_visible = false;
+    for (uint32_t y = 0u; y < h; ++y) {
+        const uint8_t* row = bmp.pixels_pbgra.data() + static_cast<size_t>(y) * bmp.stride;
+        for (uint32_t x = 0u; x < w; ++x) {
+            if (row[x * 4u + 3u] >= 16u) {
+                any_visible = true;
+                if (x < min_x) min_x = x;
+                if (y < min_y) min_y = y;
+                if (x > max_x) max_x = x;
+                if (y > max_y) max_y = y;
+            }
+        }
+    }
+    if (!any_visible) {
+        return true;
+    }
+
+    const uint32_t span_w = max_x - min_x + 1u;
+    const uint32_t span_h = max_y - min_y + 1u;
+    return (span_w * 100u < w * 65u) && (span_h * 100u < h * 60u);
+}
+
 [[nodiscard]] std::optional<core::CpuBitmapData> TryExtractFreshFolderThumbnailViaThumbnailCache(
     const std::wstring& folder_path,
     uint32_t size_px) {
@@ -2952,13 +3018,18 @@ bool IconExtractionPipeline::ConfirmOpenInternetRemoteShortcut(
         return std::nullopt;
     }
 
+    WTS_ALPHATYPE alpha_type = WTSAT_UNKNOWN;
+    if (SUCCEEDED(shared_bmp->GetFormat(&alpha_type)) && alpha_type == WTSAT_RGB) {
+        return std::nullopt;
+    }
+
     HBITMAP hbmp = nullptr;
     if (FAILED(shared_bmp->GetSharedBitmap(&hbmp)) || hbmp == nullptr) {
         return std::nullopt;
     }
 
     auto conv = IconExtractionPipeline::ConvertHBitmapToCpuPixels(hbmp, size_px, false);
-    if (conv.IsOk() && conv.Value().IsValid()) {
+    if (conv.IsOk() && conv.Value().IsValid() && !IsCorruptedFolderThumbnailBitmap(conv.Value())) {
         return std::move(conv.Value());
     }
     return std::nullopt;
@@ -3391,11 +3462,13 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
     }
 
     bool factory_allow_thumbnail = req.allow_content_thumbnail && !is_remote_file;
+    bool already_tried_fresh_folder_thumb = false;
     if (is_physical_dir && factory_allow_thumbnail) {
         if (!HasFolderPreviewVisibleContent(clean_path)) {
             // Empty folder: never request a content thumbnail from Windows thumbcache_*.db
             factory_allow_thumbnail = false;
         } else if (req.force_fresh_folder_thumbnail) {
+            already_tried_fresh_folder_thumb = true;
             if (auto fresh_thumb = TryExtractFreshFolderThumbnailViaThumbnailCache(clean_path, size_px);
                 fresh_thumb.has_value()) {
                 CompositeOverlaysInPlace(*fresh_thumb, effective_overlays);
@@ -3415,8 +3488,32 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
                 is_cloud_placeholder,
                 wants_content_thumbnail);
             factory_res.IsOk()) {
-            CompositeOverlaysInPlace(factory_res.Value(), effective_overlays);
-            return factory_res;
+            if (is_physical_dir && factory_allow_thumbnail &&
+                IsCorruptedFolderThumbnailBitmap(factory_res.Value())) {
+                // Guard against poisoned Windows thumbcache_*.db folder entries (opaque black
+                // WTSAT_RGB background or miniature centered folder icon). Force-extract once
+                // to self-heal the cache entry, falling back to clean SIIGBF_ICONONLY if needed.
+                if (!already_tried_fresh_folder_thumb && !is_cloud_placeholder) {
+                    if (auto fresh_thumb = TryExtractFreshFolderThumbnailViaThumbnailCache(clean_path, size_px);
+                        fresh_thumb.has_value()) {
+                        CompositeOverlaysInPlace(*fresh_thumb, effective_overlays);
+                        return Result<core::CpuBitmapData>::Ok(std::move(*fresh_thumb));
+                    }
+                }
+                if (auto icon_only_res = ExtractViaShellItemImageFactory(
+                        clean_path,
+                        size_px,
+                        false,
+                        is_cloud_placeholder,
+                        false);
+                    icon_only_res.IsOk()) {
+                    CompositeOverlaysInPlace(icon_only_res.Value(), effective_overlays);
+                    return icon_only_res;
+                }
+            } else {
+                CompositeOverlaysInPlace(factory_res.Value(), effective_overlays);
+                return factory_res;
+            }
         }
     }
 
