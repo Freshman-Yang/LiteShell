@@ -96,6 +96,13 @@ private:
     void OnLanguageChanged();
     void UpdateWindowSize();
     void UpdateSearchBoxLayout();
+    void UpdateMetricsForWorkArea(const RECT& rcWork) noexcept;
+    [[nodiscard]] static POINT ClampPositionToWorkArea(
+        const RECT& rcWork,
+        int x,
+        int y,
+        int width,
+        int height) noexcept;
 
     // 核心搜索与交互逻辑
     [[nodiscard]] bool HasAnySearchInput() const noexcept;
@@ -127,6 +134,8 @@ private:
 
     float m_dpiScale = 1.0f;
     UINT m_currentDpi = 0;
+    int m_windowWidthDip = 700;
+    int m_maxVisibleItems = 5;
     Language m_fontLang = Language::ZhCN;
     bool m_isDarkMode = true;
     bool m_backdropActive = false;

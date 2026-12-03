@@ -348,7 +348,7 @@ bool LauncherFlyoutWindow::Initialize() {
             const RECT rcTop = {
                 0,
                 0,
-                static_cast<LONG>(kWindowWidthDip * m_dpiScale),
+                static_cast<LONG>(m_windowWidthDip * m_dpiScale),
                 static_cast<LONG>(kSearchBarHeightDip * m_dpiScale),
             };
             ::InvalidateRect(m_hwnd, &rcTop, FALSE);
@@ -489,18 +489,28 @@ bool LauncherFlyoutWindow::Create(HINSTANCE hInstance) {
     m_currentDpi = dpiX;
     m_dpiScale = m_currentDpi / 96.0f;
 
-    const int width = static_cast<int>(kWindowWidthDip * m_dpiScale);
-    const int initialHeight = static_cast<int>(kSearchBarHeightDip * m_dpiScale);
-    const int maxExpandedHeight = static_cast<int>(kMaxExpandedHeightDip * m_dpiScale);
-
     MONITORINFO monitorInfo = {sizeof(MONITORINFO)};
-    ::GetMonitorInfoW(hMonitor, &monitorInfo);
+    const bool hasMonInfo = (::GetMonitorInfoW(hMonitor, &monitorInfo) != FALSE);
+    if (hasMonInfo) {
+        UpdateMetricsForWorkArea(monitorInfo.rcWork);
+    }
+
+    const int width = static_cast<int>(m_windowWidthDip * m_dpiScale);
+    const int initialHeight = static_cast<int>(kSearchBarHeightDip * m_dpiScale);
+    const int maxExpandedHeightDip = 80 + 1 + 16 + (kItemStepDip * m_maxVisibleItems);
+    const int maxExpandedHeight = static_cast<int>(maxExpandedHeightDip * m_dpiScale);
 
     const int screenWidth = monitorInfo.rcWork.right - monitorInfo.rcWork.left;
     const int screenHeight = monitorInfo.rcWork.bottom - monitorInfo.rcWork.top;
 
-    const int posX = monitorInfo.rcWork.left + (screenWidth - width) / 2;
-    const int posY = monitorInfo.rcWork.top + (screenHeight - maxExpandedHeight) / 2;
+    int posX = monitorInfo.rcWork.left + (screenWidth - width) / 2;
+    int posY = monitorInfo.rcWork.top + (screenHeight - maxExpandedHeight) / 2;
+    if (hasMonInfo) {
+        const POINT clamped = ClampPositionToWorkArea(
+            monitorInfo.rcWork, posX, posY, width, maxExpandedHeight);
+        posX = clamped.x;
+        posY = clamped.y;
+    }
 
     m_hwnd = ::CreateWindowExW(
         exStyle,
@@ -743,7 +753,7 @@ void LauncherFlyoutWindow::RebuildVisibleItemLayouts() {
     }
 
     const float s = m_dpiScale;
-    const float winW = kWindowWidthDip * s;
+    const float winW = m_windowWidthDip * s;
     const float itemRight = winW - 12.0f * s;
     const float textLeft = 76.0f * s;
     const float textRight = itemRight - 12.0f * s;
@@ -752,7 +762,7 @@ void LauncherFlyoutWindow::RebuildVisibleItemLayouts() {
     const float pathH = 20.0f * s;
 
     const int totalCount = static_cast<int>(m_results.size());
-    const int visibleCount = (std::min)(totalCount, kMaxVisibleItems);
+    const int visibleCount = (std::min)(totalCount, m_maxVisibleItems);
 
     for (int i = 0; i < visibleCount; ++i) {
         const int itemIdx = m_scrollOffset + i;
@@ -791,21 +801,64 @@ bool LauncherFlyoutWindow::HasAnySearchInput() const noexcept {
 
 void LauncherFlyoutWindow::UpdateSearchBoxLayout() {
     m_widgetHost.SetDpi((m_currentDpi > 0) ? m_currentDpi : 96u);
+    const float winW = static_cast<float>(m_windowWidthDip);
     if (m_searchRoot) {
         m_searchRoot->SetBounds(RectF::FromXYWH(
             0.0f,
             0.0f,
-            static_cast<float>(kWindowWidthDip),
+            winW,
             static_cast<float>(kSearchBarHeightDip)));
     }
     if (m_searchEdit) {
         m_searchEdit->SetBounds(RectF::FromXYWH(
             72.0f,
             0.0f,
-            static_cast<float>(kWindowWidthDip) - 72.0f - 20.0f,
+            (std::max)(40.0f, winW - 72.0f - 20.0f),
             static_cast<float>(kSearchBarHeightDip)));
         m_searchEdit->Invalidate();
     }
+}
+
+void LauncherFlyoutWindow::UpdateMetricsForWorkArea(const RECT& rcWork) noexcept {
+    const float scale = (m_dpiScale > 0.0f) ? m_dpiScale : 1.0f;
+    const int workWidthDip = static_cast<int>(std::floor((rcWork.right - rcWork.left) / scale));
+    const int workHeightDip = static_cast<int>(std::floor((rcWork.bottom - rcWork.top) / scale));
+
+    int nextWidthDip = kWindowWidthDip;
+    if (workWidthDip > 0 && workWidthDip < kWindowWidthDip) {
+        nextWidthDip = (std::max)(240, (std::min)(workWidthDip, (std::max)(320, workWidthDip - 16)));
+    }
+    const int availListDip = workHeightDip - (kSearchBarHeightDip + 1 + 16);
+    const int nextMaxVisible = (workHeightDip > 0)
+        ? std::clamp(availListDip / kItemStepDip, 1, kMaxVisibleItems)
+        : kMaxVisibleItems;
+
+    const bool changed =
+        (nextWidthDip != m_windowWidthDip) || (nextMaxVisible != m_maxVisibleItems);
+    m_windowWidthDip = nextWidthDip;
+    m_maxVisibleItems = nextMaxVisible;
+
+    if (changed) {
+        const int totalCount = static_cast<int>(m_results.size());
+        const int maxOffset = (std::max)(0, totalCount - m_maxVisibleItems);
+        if (m_scrollOffset > maxOffset) {
+            m_scrollOffset = maxOffset;
+        }
+    }
+}
+
+POINT LauncherFlyoutWindow::ClampPositionToWorkArea(
+    const RECT& rcWork,
+    int x,
+    int y,
+    int width,
+    int height) noexcept {
+    const int maxX = (std::max)(static_cast<int>(rcWork.left), static_cast<int>(rcWork.right) - width);
+    const int maxY = (std::max)(static_cast<int>(rcWork.top), static_cast<int>(rcWork.bottom) - height);
+    return POINT{
+        std::clamp(x, static_cast<int>(rcWork.left), maxX),
+        std::clamp(y, static_cast<int>(rcWork.top), maxY),
+    };
 }
 
 void LauncherFlyoutWindow::UpdateTheme() {
@@ -1112,7 +1165,7 @@ void LauncherFlyoutWindow::OnPaint(const RECT& /*rcPaint*/) {
             uiCtx.clip_rect_dip = RectF::FromXYWH(
                 0.0f,
                 0.0f,
-                static_cast<float>(kWindowWidthDip),
+                static_cast<float>(m_windowWidthDip),
                 static_cast<float>(kSearchBarHeightDip));
             uiCtx.accumulated_opacity = 1.0f;
 
@@ -1133,7 +1186,7 @@ void LauncherFlyoutWindow::OnPaint(const RECT& /*rcPaint*/) {
         // 列表起始 Y 坐标: 80(搜索栏) + 1(分割线) + 4(ListView Top Margin) = 85 DIP
         const float listStartY = 85.0f * s;
         const int totalCount = static_cast<int>(m_results.size());
-        const int visibleCount = (std::min)(totalCount, kMaxVisibleItems);
+        const int visibleCount = (std::min)(totalCount, m_maxVisibleItems);
 
         for (int i = 0; i < visibleCount; ++i) {
             const int itemIdx = m_scrollOffset + i;
@@ -1238,16 +1291,16 @@ void LauncherFlyoutWindow::OnPaint(const RECT& /*rcPaint*/) {
             }
         }
 
-        // 若总结果数超过 5 项，在右侧边缘绘制统一现代风格滚动条
-        if (totalCount > kMaxVisibleItems && m_scrollbarBrush) {
+        // 若总结果数超过可见项数，在右侧边缘绘制统一现代风格滚动条
+        if (totalCount > m_maxVisibleItems && m_scrollbarBrush) {
             const float trackTop = listStartY + 4.0f * s;
-            const float trackHeight = (kMaxVisibleItems * kItemStepDip - 8.0f) * s;
+            const float trackHeight = (m_maxVisibleItems * kItemStepDip - 8.0f) * s;
             const float minThumb = (std::min)(ui::ScrollbarStyle::kMinThumbLengthDip * s, trackHeight);
             const float thumbHeight = std::clamp(
-                trackHeight * (static_cast<float>(kMaxVisibleItems) / totalCount),
+                trackHeight * (static_cast<float>(m_maxVisibleItems) / totalCount),
                 minThumb,
                 trackHeight);
-            const float maxScroll = static_cast<float>(totalCount - kMaxVisibleItems);
+            const float maxScroll = static_cast<float>(totalCount - m_maxVisibleItems);
             const float thumbTop =
                 trackTop + (trackHeight - thumbHeight) * (m_scrollOffset / maxScroll);
 
@@ -1255,7 +1308,7 @@ void LauncherFlyoutWindow::OnPaint(const RECT& /*rcPaint*/) {
                 ? ui::ScrollbarVisualState::Dragging
                 : (m_isScrollbarHovered ? ui::ScrollbarVisualState::Hovered : ui::ScrollbarVisualState::Idle);
             const float w = ui::ScrollbarStyle::ResolveThicknessDip(visState) * s;
-            const float right = (kWindowWidthDip - ui::ScrollbarStyle::kFlyoutRightInsetDip) * s;
+            const float right = (m_windowWidthDip - ui::ScrollbarStyle::kFlyoutRightInsetDip) * s;
             const ColorRgba sbCol = ui::ScrollbarStyle::ResolveThumbColor(m_isDarkMode, visState);
             m_scrollbarBrush->SetColor(D2D1::ColorF(sbCol.r, sbCol.g, sbCol.b, sbCol.a));
 
@@ -1556,12 +1609,28 @@ void LauncherFlyoutWindow::UpdateWindowSize() {
         return;
     }
 
-    const int width = static_cast<int>(kWindowWidthDip * m_dpiScale);
+    MONITORINFO mi{sizeof(mi)};
+    bool hasWorkArea = false;
+    if (HMONITOR hMon = ::MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
+        hMon != nullptr && ::GetMonitorInfoW(hMon, &mi) != FALSE) {
+        hasWorkArea = true;
+        const int prevWidthDip = m_windowWidthDip;
+        const int prevMaxVisible = m_maxVisibleItems;
+        UpdateMetricsForWorkArea(mi.rcWork);
+        if (prevWidthDip != m_windowWidthDip) {
+            UpdateSearchBoxLayout();
+        }
+        if (prevWidthDip != m_windowWidthDip || prevMaxVisible != m_maxVisibleItems) {
+            RebuildVisibleItemLayouts();
+        }
+    }
+
+    const int width = static_cast<int>(m_windowWidthDip * m_dpiScale);
     int targetHeightDip = kSearchBarHeightDip;
 
     const int count = static_cast<int>(m_results.size());
     if (count > 0 && HasAnySearchInput()) {
-        const int visibleCount = (std::min)(count, kMaxVisibleItems);
+        const int visibleCount = (std::min)(count, m_maxVisibleItems);
         // 80(搜索栏) + 1(分割线) + 16(列表上下边距 4+12) + 72 * visibleCount
         targetHeightDip = 80 + 1 + 16 + (kItemStepDip * visibleCount);
     }
@@ -1570,16 +1639,28 @@ void LauncherFlyoutWindow::UpdateWindowSize() {
 
     RECT rcWindow{};
     ::GetWindowRect(m_hwnd, &rcWindow);
-    if ((rcWindow.right - rcWindow.left) != width ||
-        (rcWindow.bottom - rcWindow.top) != targetHeight) {
+    int targetX = rcWindow.left;
+    int targetY = rcWindow.top;
+    if (hasWorkArea) {
+        const POINT clamped = ClampPositionToWorkArea(
+            mi.rcWork, targetX, targetY, width, targetHeight);
+        targetX = clamped.x;
+        targetY = clamped.y;
+    }
+
+    const bool posChanged = (targetX != rcWindow.left || targetY != rcWindow.top);
+    const bool sizeChanged =
+        ((rcWindow.right - rcWindow.left) != width ||
+         (rcWindow.bottom - rcWindow.top) != targetHeight);
+    if (posChanged || sizeChanged) {
         ::SetWindowPos(
             m_hwnd,
             nullptr,
-            0,
-            0,
+            targetX,
+            targetY,
             width,
             targetHeight,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 
@@ -1590,8 +1671,8 @@ void LauncherFlyoutWindow::EnsureSelectedVisible() {
     const int oldOffset = m_scrollOffset;
     if (m_selectedIndex < m_scrollOffset) {
         m_scrollOffset = m_selectedIndex;
-    } else if (m_selectedIndex >= m_scrollOffset + kMaxVisibleItems) {
-        m_scrollOffset = m_selectedIndex - kMaxVisibleItems + 1;
+    } else if (m_selectedIndex >= m_scrollOffset + m_maxVisibleItems) {
+        m_scrollOffset = m_selectedIndex - m_maxVisibleItems + 1;
     }
     if (m_scrollOffset != oldOffset) {
         RebuildVisibleItemLayouts();
@@ -1606,7 +1687,7 @@ int LauncherFlyoutWindow::HitTestItem(POINT ptClient) const {
     const float s = m_dpiScale;
     const float listStartY = 85.0f * s;
     const float itemLeft = 12.0f * s;
-    const float itemRight = (kWindowWidthDip - 12.0f) * s;
+    const float itemRight = (m_windowWidthDip - 12.0f) * s;
 
     if (ptClient.x < itemLeft || ptClient.x > itemRight || ptClient.y < listStartY) {
         return -1;
@@ -1615,7 +1696,7 @@ int LauncherFlyoutWindow::HitTestItem(POINT ptClient) const {
     const float relY = ptClient.y - listStartY;
     const float stepPx = kItemStepDip * s;
     const int visibleSlot = static_cast<int>(relY / stepPx);
-    if (visibleSlot < 0 || visibleSlot >= kMaxVisibleItems) {
+    if (visibleSlot < 0 || visibleSlot >= m_maxVisibleItems) {
         return -1;
     }
 
@@ -1633,7 +1714,7 @@ int LauncherFlyoutWindow::HitTestItem(POINT ptClient) const {
 
 bool LauncherFlyoutWindow::HasScrollbar() const noexcept {
     return HasAnySearchInput() &&
-           static_cast<int>(m_results.size()) > kMaxVisibleItems;
+           static_cast<int>(m_results.size()) > m_maxVisibleItems;
 }
 
 bool LauncherFlyoutWindow::HitTestScrollbarTrack(POINT ptClient) const noexcept {
@@ -1641,10 +1722,10 @@ bool LauncherFlyoutWindow::HitTestScrollbarTrack(POINT ptClient) const noexcept 
         return false;
     }
     const float s = m_dpiScale;
-    const float trackLeft = (kWindowWidthDip - ui::ScrollbarStyle::kHitTrackWidthDip) * s;
-    const float trackRight = kWindowWidthDip * s;
+    const float trackLeft = (m_windowWidthDip - ui::ScrollbarStyle::kHitTrackWidthDip) * s;
+    const float trackRight = m_windowWidthDip * s;
     const float trackTop = 89.0f * s;
-    const float trackBottom = trackTop + (kMaxVisibleItems * kItemStepDip - 8.0f) * s;
+    const float trackBottom = trackTop + (m_maxVisibleItems * kItemStepDip - 8.0f) * s;
     return ptClient.x >= trackLeft && ptClient.x <= trackRight &&
            ptClient.y >= trackTop && ptClient.y <= trackBottom;
 }
@@ -1953,23 +2034,29 @@ void LauncherFlyoutWindow::ShowAndFocus(
             m_currentDpi = dpiX;
             UpdateDpiResources();
         }
+        UpdateMetricsForWorkArea(monitorInfo.rcWork);
         UpdateSearchBoxLayout();
 
-        const int width = static_cast<int>(kWindowWidthDip * m_dpiScale);
+        const int width = static_cast<int>(m_windowWidthDip * m_dpiScale);
         const int initialHeight = static_cast<int>(kSearchBarHeightDip * m_dpiScale);
-        const int maxExpandedHeight = static_cast<int>(kMaxExpandedHeightDip * m_dpiScale);
+        const int maxExpandedHeightDip = 80 + 1 + 16 + (kItemStepDip * m_maxVisibleItems);
+        const int maxExpandedHeight = static_cast<int>(maxExpandedHeightDip * m_dpiScale);
 
         const int screenWidth = monitorInfo.rcWork.right - monitorInfo.rcWork.left;
         const int screenHeight = monitorInfo.rcWork.bottom - monitorInfo.rcWork.top;
 
-        const int posX = monitorInfo.rcWork.left + (screenWidth - width) / 2;
-        const int posY = monitorInfo.rcWork.top + (screenHeight - maxExpandedHeight) / 2;
+        const POINT clampedPos = ClampPositionToWorkArea(
+            monitorInfo.rcWork,
+            monitorInfo.rcWork.left + (screenWidth - width) / 2,
+            monitorInfo.rcWork.top + (screenHeight - maxExpandedHeight) / 2,
+            width,
+            maxExpandedHeight);
 
         ::SetWindowPos(
             m_hwnd,
             HWND_TOPMOST,
-            posX,
-            posY,
+            clampedPos.x,
+            clampedPos.y,
             width,
             initialHeight,
             SWP_NOACTIVATE);
@@ -2260,6 +2347,9 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
                 if (fgHwnd != m_hwnd &&
                     (fgHwnd == nullptr || !::IsChild(m_hwnd, fgHwnd))) {
                     HideWindow(true);
+                } else {
+                    UpdateWindowSize();
+                    ::InvalidateRect(m_hwnd, nullptr, FALSE);
                 }
             }
             return 0;
@@ -2326,14 +2416,14 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
                 if (HasScrollbar()) {
                     const float s = m_dpiScale;
                     const int totalCount = static_cast<int>(m_results.size());
-                    const int maxOffset = totalCount - kMaxVisibleItems;
-                    const float trackLeft = (kWindowWidthDip - ui::ScrollbarStyle::kHitTrackWidthDip) * s;
-                    const float trackRight = kWindowWidthDip * s;
+                    const int maxOffset = totalCount - m_maxVisibleItems;
+                    const float trackLeft = (m_windowWidthDip - ui::ScrollbarStyle::kHitTrackWidthDip) * s;
+                    const float trackRight = m_windowWidthDip * s;
                     const float trackTop = 89.0f * s;
-                    const float trackHeight = (kMaxVisibleItems * kItemStepDip - 8.0f) * s;
+                    const float trackHeight = (m_maxVisibleItems * kItemStepDip - 8.0f) * s;
                     const float minThumb = (std::min)(ui::ScrollbarStyle::kMinThumbLengthDip * s, trackHeight);
                     const float thumbHeight = std::clamp(
-                        trackHeight * (static_cast<float>(kMaxVisibleItems) / totalCount),
+                        trackHeight * (static_cast<float>(m_maxVisibleItems) / totalCount),
                         minThumb,
                         trackHeight);
                     const float travel = (std::max)(1.0f, trackHeight - thumbHeight);
@@ -2368,7 +2458,7 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
 
             const float searchBarH = kSearchBarHeightDip * m_dpiScale;
             const float editLeftPx = 72.0f * m_dpiScale;
-            const float editRightPx = (kWindowWidthDip - 20.0f) * m_dpiScale;
+            const float editRightPx = (m_windowWidthDip - 20.0f) * m_dpiScale;
             const bool inEditZone =
                 (pt.y >= 0 && pt.y < searchBarH && pt.x >= editLeftPx && pt.x < editRightPx);
 
@@ -2387,8 +2477,8 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
                 const RECT rcList = {
                     0,
                     static_cast<LONG>(searchBarH),
-                    static_cast<LONG>(kWindowWidthDip * m_dpiScale),
-                    static_cast<LONG>(kMaxExpandedHeightDip * m_dpiScale),
+                    static_cast<LONG>(m_windowWidthDip * m_dpiScale),
+                    static_cast<LONG>((80 + 1 + 16 + kItemStepDip * m_maxVisibleItems) * m_dpiScale),
                 };
                 ::InvalidateRect(m_hwnd, &rcList, FALSE);
             }
@@ -2429,12 +2519,12 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
             if (HitTestScrollbarTrack(pt)) {
                 const float s = m_dpiScale;
                 const int totalCount = static_cast<int>(m_results.size());
-                const int maxOffset = totalCount - kMaxVisibleItems;
+                const int maxOffset = totalCount - m_maxVisibleItems;
                 const float trackTop = 89.0f * s;
-                const float trackHeight = (kMaxVisibleItems * kItemStepDip - 8.0f) * s;
+                const float trackHeight = (m_maxVisibleItems * kItemStepDip - 8.0f) * s;
                 const float minThumb = (std::min)(ui::ScrollbarStyle::kMinThumbLengthDip * s, trackHeight);
                 const float thumbHeight = std::clamp(
-                    trackHeight * (static_cast<float>(kMaxVisibleItems) / totalCount),
+                    trackHeight * (static_cast<float>(m_maxVisibleItems) / totalCount),
                     minThumb,
                     trackHeight);
                 const float travel = (std::max)(1.0f, trackHeight - thumbHeight);
@@ -2473,7 +2563,7 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
 
             const float searchBarH = kSearchBarHeightDip * m_dpiScale;
             const float editLeftPx = 72.0f * m_dpiScale;
-            const float editRightPx = (kWindowWidthDip - 20.0f) * m_dpiScale;
+            const float editRightPx = (m_windowWidthDip - 20.0f) * m_dpiScale;
 
             // 点击顶部搜索栏左侧图标区域时，允许按住拖拽移动窗口
             if (pt.y < searchBarH && pt.x < editLeftPx) {
@@ -2585,9 +2675,9 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
                 CloseContextMenu();
             }
             const int totalCount = static_cast<int>(m_results.size());
-            if (totalCount > kMaxVisibleItems) {
+            if (totalCount > m_maxVisibleItems) {
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                const int maxOffset = totalCount - kMaxVisibleItems;
+                const int maxOffset = totalCount - m_maxVisibleItems;
                 const int oldOffset = m_scrollOffset;
 
                 if (delta < 0 && m_scrollOffset < maxOffset) {
@@ -2614,24 +2704,44 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
             UpdateDpiResources();
             const RECT* prcNewWindow = reinterpret_cast<const RECT*>(lParam);
 
-            const int width = static_cast<int>(kWindowWidthDip * m_dpiScale);
+            MONITORINFO mi{sizeof(mi)};
+            bool hasWorkArea = false;
+            if (prcNewWindow != nullptr) {
+                if (HMONITOR hMon = ::MonitorFromRect(prcNewWindow, MONITOR_DEFAULTTONEAREST);
+                    hMon != nullptr && ::GetMonitorInfoW(hMon, &mi) != FALSE) {
+                    hasWorkArea = true;
+                    UpdateMetricsForWorkArea(mi.rcWork);
+                }
+            }
+
+            const int width = static_cast<int>(m_windowWidthDip * m_dpiScale);
             int targetHeightDip = kSearchBarHeightDip;
             const int count = static_cast<int>(m_results.size());
             if (count > 0 && HasAnySearchInput()) {
-                const int visibleCount = (std::min)(count, kMaxVisibleItems);
+                const int visibleCount = (std::min)(count, m_maxVisibleItems);
                 targetHeightDip = 80 + 1 + 16 + (kItemStepDip * visibleCount);
             }
             const int targetHeight = static_cast<int>(targetHeightDip * m_dpiScale);
 
+            int targetX = (prcNewWindow != nullptr) ? prcNewWindow->left : 0;
+            int targetY = (prcNewWindow != nullptr) ? prcNewWindow->top : 0;
+            if (hasWorkArea) {
+                const POINT clamped = ClampPositionToWorkArea(
+                    mi.rcWork, targetX, targetY, width, targetHeight);
+                targetX = clamped.x;
+                targetY = clamped.y;
+            }
+
             ::SetWindowPos(
                 m_hwnd,
                 nullptr,
-                prcNewWindow->left,
-                prcNewWindow->top,
+                targetX,
+                targetY,
                 width,
                 targetHeight,
                 SWP_NOZORDER | SWP_NOACTIVATE);
             UpdateSearchBoxLayout();
+            RebuildVisibleItemLayouts();
             ::InvalidateRect(m_hwnd, nullptr, FALSE);
             return 0;
         }

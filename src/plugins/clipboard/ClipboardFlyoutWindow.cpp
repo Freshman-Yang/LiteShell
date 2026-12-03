@@ -14,6 +14,28 @@ namespace liteshell::plugins::clipboard {
 namespace {
 constexpr wchar_t kClipboardFlyoutClass[]   = L"LiteShell_ClipboardFlyoutWnd";
 constexpr wchar_t kClipboardListenerClass[] = L"LiteShell_ClipboardListenerMsgWnd";
+
+[[nodiscard]] POINT ClampOriginToMonitorWorkArea(
+    HMONITOR mon,
+    POINT pt,
+    int32_t win_w,
+    int32_t win_h) noexcept {
+    if (mon == nullptr) {
+        mon = ::MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    }
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon == nullptr || ::GetMonitorInfoW(mon, &mi) == FALSE) {
+        return pt;
+    }
+    const RECT& wa = mi.rcWork;
+    const LONG max_x = (std::max)(wa.left, wa.right - static_cast<LONG>(win_w));
+    const LONG max_y = (std::max)(wa.top, wa.bottom - static_cast<LONG>(win_h));
+    return POINT{
+        std::clamp(pt.x, wa.left, max_x),
+        std::clamp(pt.y, wa.top, max_y),
+    };
+}
 } // namespace
 
 ClipboardFlyoutWindow::ClipboardFlyoutWindow() = default;
@@ -492,11 +514,14 @@ void ClipboardFlyoutWindow::ShowFlyout(HMONITOR anchor_monitor) {
         RECT cur_rc{};
         ::GetWindowRect(hwnd, &cur_rc);
         pt = {cur_rc.left, cur_rc.top};
-        target_mon = ::MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        target_mon = (cur_rc.right > cur_rc.left && cur_rc.bottom > cur_rc.top)
+            ? ::MonitorFromRect(&cur_rc, MONITOR_DEFAULTTONEAREST)
+            : ::MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         active_monitor_ = target_mon;
         target_dpi = os::Win32Window::GetDpiForMonitorSafe(target_mon);
         win_w = DipToPhysical(Layout::WINDOW_WIDTH, target_dpi);
         win_h = DipToPhysical(Layout::WINDOW_HEIGHT, target_dpi);
+        pt = ClampOriginToMonitorWorkArea(target_mon, pt, win_w, win_h);
     }
 
     visible_ = false;
@@ -511,6 +536,16 @@ void ClipboardFlyoutWindow::ShowFlyout(HMONITOR anchor_monitor) {
         win_h = DipToPhysical(Layout::WINDOW_HEIGHT, actual_dpi);
         if (!is_edge_snapped_) {
             pt = CaretLocator::CalculatePopupOriginFromAnchor(anchor, win_w, win_h);
+        } else {
+            HMONITOR actual_mon = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if (actual_mon != nullptr) {
+                active_monitor_ = actual_mon;
+            }
+            pt = ClampOriginToMonitorWorkArea(
+                actual_mon != nullptr ? actual_mon : target_mon,
+                pt,
+                win_w,
+                win_h);
         }
         (void)surface_.Resize(win_w, win_h, actual_dpi);
         ::SetWindowPos(hwnd, HWND_TOPMOST, pt.x, pt.y, win_w, win_h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
@@ -1551,8 +1586,12 @@ void ClipboardFlyoutWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggeste
     if (!visible_ || is_showing_popup_) return;
     const int32_t win_w = DipToPhysical(Layout::WINDOW_WIDTH, new_dpi);
     const int32_t win_h = DipToPhysical(Layout::WINDOW_HEIGHT, new_dpi);
+    const RECT suggested_rc = os::Win32Window::ToWin32Rect(suggested_rect);
+    HMONITOR mon = ::MonitorFromRect(&suggested_rc, MONITOR_DEFAULTTONEAREST);
+    const POINT clamped_pt = ClampOriginToMonitorWorkArea(
+        mon, POINT{suggested_rect.left, suggested_rect.top}, win_w, win_h);
     (void)surface_.Resize(win_w, win_h, new_dpi);
-    ::SetWindowPos(GetHwnd(), nullptr, suggested_rect.left, suggested_rect.top,
+    ::SetWindowPos(GetHwnd(), nullptr, clamped_pt.x, clamped_pt.y,
                    win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
     RECT win_rc{};
     if (::GetWindowRect(GetHwnd(), &win_rc)) {

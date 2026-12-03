@@ -247,6 +247,7 @@ private:
     [[nodiscard]] PointI LocalDipToScreenPx(PointF local_pt_dip) const noexcept;
 
     [[nodiscard]] RectF ComputeEffectiveWorkAreaLocalDip() const noexcept;
+    [[nodiscard]] RectF ClampFreeCellRectToWorkAreaDip(const RectF& rect_dip) const noexcept;
     [[nodiscard]] RectF ComputeVisualItemPaintEnvelopeDip(
         const DesktopCellVisualItem& visual_item,
         bool is_elevated) const noexcept;

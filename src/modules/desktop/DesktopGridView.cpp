@@ -814,12 +814,27 @@ void DesktopGridView::RefreshCellGeometry() {
     Invalidate();
 }
 
+RectF DesktopGridView::ClampFreeCellRectToWorkAreaDip(const RectF& rect_dip) const noexcept {
+    const RectF effective_wa = ComputeEffectiveWorkAreaLocalDip();
+    const RectF limit = !effective_wa.IsEmpty() ? effective_wa : GetLocalBounds();
+    if (limit.IsEmpty() || rect_dip.IsEmpty()) {
+        return rect_dip;
+    }
+    const float w = rect_dip.Width();
+    const float h = rect_dip.Height();
+    const float max_left = (std::max)(limit.left, limit.right - w);
+    const float max_top = (std::max)(limit.top, limit.bottom - h);
+    const float clamped_left = std::clamp(rect_dip.left, limit.left, max_left);
+    const float clamped_top = std::clamp(rect_dip.top, limit.top, max_top);
+    return RectF::FromXYWH(clamped_left, clamped_top, w, h);
+}
+
 RectF DesktopGridView::ComputeItemCellRectDip(
     PointI grid_pos,
     PointF free_offset_dip) const noexcept {
     RectF base = ui::LayoutEngine::GetGridCellRect(grid_metrics_, grid_pos.x, grid_pos.y);
     if (!view_state_.align_to_grid && !view_state_.auto_arrange) {
-        base = base.Offset(free_offset_dip.x, free_offset_dip.y);
+        base = ClampFreeCellRectToWorkAreaDip(base.Offset(free_offset_dip.x, free_offset_dip.y));
     }
     return ui::LayoutEngine::SnapRectToPixels(base, dpi_);
 }
@@ -1917,7 +1932,21 @@ void DesktopGridView::PaintSingleDesktopItem(
     const float text_max_w = (std::max)(16.0f, cell_w - kDesktopCellSidePadDip * 2.0f);
     constexpr float kLineHeightAllowanceDip = 16.5f;
     const float collapsed_text_h = 2.0f * kLineHeightAllowanceDip;
-    const float max_text_h = expand_full_label ? 176.0f : collapsed_text_h;
+    const RectF effective_wa = ComputeEffectiveWorkAreaLocalDip();
+    const float bottom_limit_dip = !effective_wa.IsEmpty()
+        ? effective_wa.bottom
+        : GetLocalBounds().bottom;
+    const float text_top_dip =
+        vis.cell_bounds_dip.top + kDesktopCellTopPadDip + icon_size_dip + kDesktopCellIconTextGapDip;
+    float max_text_h = expand_full_label ? 176.0f : collapsed_text_h;
+    bool expanded_height_clamped = false;
+    if (expand_full_label && bottom_limit_dip > text_top_dip) {
+        const float avail_text_h = bottom_limit_dip - text_top_dip - kDesktopCellBottomPadDip;
+        if (avail_text_h < max_text_h) {
+            max_text_h = (std::max)(kLineHeightAllowanceDip, avail_text_h);
+            expanded_height_clamped = true;
+        }
+    }
 
     const std::wstring_view label_view =
         is_being_renamed ? std::wstring_view{} : std::wstring_view{vis.item.display_name};
@@ -1938,29 +1967,40 @@ void DesktopGridView::PaintSingleDesktopItem(
             label_format,
             text_max_w,
             max_text_h,
-            !expand_full_label);
+            !expand_full_label || expanded_height_clamped);
     }
 
     float measured_text_h = kLineHeightAllowanceDip;
+    bool label_needs_clip = false;
     if (layout != nullptr) {
         DWRITE_TEXT_METRICS tm{};
         if (SUCCEEDED(layout->GetMetrics(&tm))) {
-            measured_text_h = (std::max)(kLineHeightAllowanceDip, std::ceil(tm.height));
+            const float raw_h = (std::max)(kLineHeightAllowanceDip, std::ceil(tm.height));
+            measured_text_h = raw_h;
             if (!expand_full_label) {
                 measured_text_h = (std::min)(measured_text_h, collapsed_text_h);
+            } else if (expanded_height_clamped && measured_text_h > max_text_h) {
+                measured_text_h = max_text_h;
+                label_needs_clip = true;
             }
         }
     }
 
     const float plate_h =
         kDesktopCellTopPadDip + icon_size_dip + kDesktopCellIconTextGapDip + measured_text_h + kDesktopCellBottomPadDip;
+    float plate_bottom_dip = vis.cell_bounds_dip.top + plate_h;
+    if (bottom_limit_dip > vis.cell_bounds_dip.top && plate_bottom_dip > bottom_limit_dip) {
+        plate_bottom_dip = bottom_limit_dip;
+        label_needs_clip = true;
+    }
 
     const RectF plate_rect = ui::LayoutEngine::SnapRectToPixels(
-        RectF::FromXYWH(
+        RectF{
             vis.cell_bounds_dip.left,
             vis.cell_bounds_dip.top,
-            cell_w,
-            plate_h),
+            vis.cell_bounds_dip.left + cell_w,
+            plate_bottom_dip,
+        },
         ctx.dpi);
     vis.drawn_bounds_dip = RectF{
         vis.cell_bounds_dip.left,
@@ -2094,7 +2134,18 @@ void DesktopGridView::PaintSingleDesktopItem(
             vis.cell_bounds_dip.left + kDesktopCellSidePadDip,
             icon_rect.bottom + kDesktopCellIconTextGapDip,
         };
+        if (label_needs_clip) {
+            const float clip_bottom = (std::max)(
+                text_origin.y + 1.0f,
+                (std::min)(plate_rect.bottom, bottom_limit_dip));
+            ctx.dc->PushAxisAlignedClip(
+                D2D1::RectF(plate_rect.left, text_origin.y - 2.0f, plate_rect.right, clip_bottom),
+                D2D1_ANTIALIAS_MODE_ALIASED);
+        }
         DrawDesktopLabelWithShadow(ctx, layout.Get(), text_origin, item_opacity);
+        if (label_needs_clip) {
+            ctx.dc->PopAxisAlignedClip();
+        }
     }
 
     // 4. Extra highlight border when an inbound file drag hovers over a Folder / Exe / RecycleBin
@@ -3086,10 +3137,26 @@ void DesktopGridView::RelocateDesktopItemsToAnchorCell(
     }
 
     // Commit moving items
+    const bool free_placement_mode =
+        (!view_state_.align_to_grid && !view_state_.auto_arrange && !used_insert_reorder);
     for (size_t i = 0; i < moving_items.size() && i < target_cells.size(); ++i) {
         const auto& item = moving_items[i];
         const PointI old_pos = old_positions[i];
         const PointI final_cell = target_cells[i];
+
+        PointF item_free_offset{0.0f, 0.0f};
+        if (free_placement_mode) {
+            const RectF cell_rc = ui::LayoutEngine::GetGridCellRect(
+                grid_metrics_,
+                final_cell.x,
+                final_cell.y);
+            const RectF clamped_rc = ClampFreeCellRectToWorkAreaDip(
+                cell_rc.Offset(anchor_free_offset.x, anchor_free_offset.y));
+            item_free_offset = PointF{
+                clamped_rc.left - cell_rc.left,
+                clamped_rc.top - cell_rc.top,
+            };
+        }
 
         if (state_store_ != nullptr) {
             state_store_->SetItemGridPosition(
@@ -3097,17 +3164,14 @@ void DesktopGridView::RelocateDesktopItemsToAnchorCell(
                 monitor_id_,
                 final_cell,
                 is_portrait_,
-                anchor_free_offset);
+                item_free_offset);
         }
 
         // Update local visual placement immediately so standalone/headless views stay in sync
         for (auto& vis : items_) {
             if (vis.item.id_hash == item.id_hash) {
                 vis.placement.grid_pos = final_cell;
-                vis.placement.free_offset_dip =
-                    (view_state_.align_to_grid || view_state_.auto_arrange || used_insert_reorder)
-                        ? PointF{0.0f, 0.0f}
-                        : anchor_free_offset;
+                vis.placement.free_offset_dip = item_free_offset;
                 break;
             }
         }
@@ -3992,30 +4056,46 @@ std::optional<shell_view::InlineRenameTarget> DesktopGridView::BuildRenameTarget
         return std::nullopt;
     }
 
+    constexpr float kMinEditHeightDip = 22.0f;
+    constexpr float kMaxEditHeightDip = 118.0f;
+    constexpr float kBottomMarginDip = 4.0f;
+
     const float icon_size_dip = shell_view::GetIconTierBaseDip(view_state_.icon_size_tier);
     const float label_top_dip =
         vis.cell_bounds_dip.top + kDesktopCellTopPadDip + icon_size_dip + kDesktopCellIconTextGapDip;
-    const float edit_top_dip = label_top_dip - 3.0f;
+    const RectF effective_wa = ComputeEffectiveWorkAreaLocalDip();
+    const RectF clamp_area = !effective_wa.IsEmpty() ? effective_wa : GetLocalBounds();
+
+    float edit_left_dip = vis.cell_bounds_dip.left;
+    float edit_w_dip = vis.cell_bounds_dip.Width();
+    float edit_top_dip = label_top_dip - 3.0f;
+    if (!clamp_area.IsEmpty()) {
+        edit_w_dip = (std::min)(edit_w_dip, (std::max)(24.0f, clamp_area.Width()));
+        const float max_left = (std::max)(clamp_area.left, clamp_area.right - edit_w_dip);
+        edit_left_dip = std::clamp(edit_left_dip, clamp_area.left, max_left);
+
+        const float max_top =
+            (std::max)(clamp_area.top, clamp_area.bottom - kMinEditHeightDip - kBottomMarginDip);
+        edit_top_dip = std::clamp(edit_top_dip, clamp_area.top, max_top);
+    }
+
     const RectF edit_rect{
-        vis.cell_bounds_dip.left,
+        edit_left_dip,
         edit_top_dip,
-        vis.cell_bounds_dip.right,
-        edit_top_dip + 22.0f,
+        edit_left_dip + edit_w_dip,
+        edit_top_dip + kMinEditHeightDip,
     };
 
-    const RectF effective_wa = ComputeEffectiveWorkAreaLocalDip();
-    const float bottom_limit_dip = !effective_wa.IsEmpty()
-        ? effective_wa.bottom
-        : GetLocalBounds().bottom;
-    const float avail_h_dip = (bottom_limit_dip > edit_top_dip + 22.0f)
-        ? (bottom_limit_dip - edit_top_dip - 4.0f)
-        : 118.0f;
+    const float bottom_limit_dip = clamp_area.bottom;
+    const float avail_h_dip = (bottom_limit_dip > edit_top_dip + kBottomMarginDip)
+        ? (bottom_limit_dip - edit_top_dip - kBottomMarginDip)
+        : kMinEditHeightDip;
 
     return shell_view::InlineRenameTarget{
         .full_path_or_id = vis.item.full_path,
         .raw_file_name = vis.item.raw_name,
         .edit_bounds_dip = edit_rect,
-        .max_edit_height_dip = std::clamp(avail_h_dip, 22.0f, 118.0f),
+        .max_edit_height_dip = std::clamp(avail_h_dip, kMinEditHeightDip, kMaxEditHeightDip),
         .is_directory = (vis.item.kind == shell_view::ShellItemKind::Directory),
         .is_pinned_item_only = false,
         .multiline_icon_mode = true,

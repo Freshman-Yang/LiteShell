@@ -27,6 +27,26 @@ constexpr float kPopupPadDip = 6.0f;
 constexpr size_t kPopupMaxVisibleMicRows = 7;
 constexpr size_t kPopupMaxVisibleAppRows = 6;
 
+[[nodiscard]] RectI ClampRectToMonitorWorkArea(const RectI& desired, HMONITOR mon) noexcept {
+    if (mon == nullptr) {
+        const RECT rc = os::Win32Window::ToWin32Rect(desired);
+        mon = ::MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    }
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon == nullptr || ::GetMonitorInfoW(mon, &mi) == FALSE) {
+        return desired;
+    }
+    const RectI wa = os::Win32Window::FromWin32Rect(mi.rcWork);
+    const int32_t w = desired.Width();
+    const int32_t h = desired.Height();
+    const int32_t max_x = (std::max)(wa.left, wa.right - w);
+    const int32_t max_y = (std::max)(wa.top, wa.bottom - h);
+    const int32_t x = std::clamp(desired.left, wa.left, max_x);
+    const int32_t y = std::clamp(desired.top, wa.top, max_y);
+    return RectI::FromXYWH(x, y, w, h);
+}
+
 struct BarLayoutMetrics {
     float mic_toggle_w{82.0f};
     float desk_toggle_w{102.0f};
@@ -435,9 +455,39 @@ private:
             x_px = work_area.left;
         }
 
+        const int32_t avail_below = work_area.bottom - (anchor_screen_rect.bottom + gap_px);
+        const int32_t avail_above = (anchor_screen_rect.top - gap_px) - work_area.top;
+        const int32_t min_usable_h_px = DipToPhysical(
+            kPopupPadDip * 2.0f + kPopupRowHeightDip * 2.0f +
+                (kind_ == AudioPopupKind::DesktopAudio ? kPopupDividerHeightDip : 0.0f),
+            target_dpi);
+
+        int32_t final_h_px = (std::min)(h_px, (std::max)(1, work_area.Height()));
         int32_t y_px = anchor_screen_rect.bottom + gap_px;
-        if (y_px + h_px > work_area.bottom) {
-            y_px = anchor_screen_rect.top - gap_px - h_px;
+        if (y_px + final_h_px > work_area.bottom) {
+            if (avail_above >= final_h_px) {
+                y_px = anchor_screen_rect.top - gap_px - final_h_px;
+            } else if (avail_above > avail_below) {
+                if (avail_above >= min_usable_h_px) {
+                    final_h_px = (std::min)(final_h_px, avail_above);
+                    y_px = anchor_screen_rect.top - gap_px - final_h_px;
+                } else {
+                    y_px = work_area.top;
+                }
+            } else {
+                if (avail_below >= min_usable_h_px) {
+                    final_h_px = (std::min)(final_h_px, avail_below);
+                    y_px = anchor_screen_rect.bottom + gap_px;
+                } else {
+                    y_px = work_area.bottom - final_h_px;
+                }
+            }
+        }
+        if (y_px + final_h_px > work_area.bottom) {
+            y_px = work_area.bottom - final_h_px;
+        }
+        if (y_px < work_area.top) {
+            y_px = work_area.top;
         }
 
         os::WindowCreateParams params{};
@@ -445,7 +495,7 @@ private:
         params.window_name = L"";
         params.style = WS_POPUP;
         params.ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-        params.bounds = RectI::FromXYWH(x_px, y_px, w_px, h_px);
+        params.bounds = RectI::FromXYWH(x_px, y_px, w_px, final_h_px);
         params.cursor = ::LoadCursorW(nullptr, IDC_ARROW);
 
         if (!Create(params)) {
@@ -455,7 +505,7 @@ private:
         (void)::SetWindowDisplayAffinity(GetHwnd(), WDA_EXCLUDEFROMCAPTURE);
         ApplySurfaceAppearance(ctx_, *this);
 
-        if (!surface_.Initialize(ctx_.renderEngine, GetHwnd(), w_px, h_px, GetDpi())) {
+        if (!surface_.Initialize(ctx_.renderEngine, GetHwnd(), w_px, final_h_px, GetDpi())) {
             Destroy();
             return false;
         }
@@ -468,19 +518,21 @@ private:
     }
 
     [[nodiscard]] float ComputeMaxScrollDip() const noexcept {
+        const SizeF sz = GetClientSizeDip();
         if (kind_ == AudioPopupKind::Microphone) {
-            if (mic_candidates_.size() > kPopupMaxVisibleMicRows) {
-                return static_cast<float>(mic_candidates_.size() - kPopupMaxVisibleMicRows) *
-                       kPopupRowHeightDip;
-            }
-            return 0.0f;
+            const float viewport_h = (sz.height > 0.0f)
+                ? (std::max)(0.0f, sz.height - kPopupPadDip * 2.0f)
+                : static_cast<float>(kPopupMaxVisibleMicRows) * kPopupRowHeightDip;
+            const float content_h = static_cast<float>(mic_candidates_.size()) * kPopupRowHeightDip;
+            return (std::max)(0.0f, content_h - viewport_h);
         }
         if (kind_ == AudioPopupKind::DesktopAudio) {
-            if (app_candidates_.size() > kPopupMaxVisibleAppRows) {
-                return static_cast<float>(app_candidates_.size() - kPopupMaxVisibleAppRows) *
-                       kPopupRowHeightDip;
-            }
-            return 0.0f;
+            const float header_h = kPopupPadDip * 2.0f + kPopupRowHeightDip + kPopupDividerHeightDip;
+            const float viewport_h = (sz.height > 0.0f)
+                ? (std::max)(0.0f, sz.height - header_h)
+                : static_cast<float>(kPopupMaxVisibleAppRows) * kPopupRowHeightDip;
+            const float content_h = static_cast<float>(app_candidates_.size()) * kPopupRowHeightDip;
+            return (std::max)(0.0f, content_h - viewport_h);
         }
         return 0.0f;
     }
@@ -1067,13 +1119,16 @@ bool RecordControlWindow::ShowReadyBar(
     const int32_t top_margin_px = DipToPhysical(18.0f, mon_dpi);
     const int32_t x_px = work_area.left + (work_area.Width() - w_px) / 2;
     const int32_t y_px = work_area.top + top_margin_px;
+    const RectI initial_bounds = ClampRectToMonitorWorkArea(
+        RectI::FromXYWH(x_px, y_px, w_px, h_px),
+        target_mon);
 
     os::WindowCreateParams params{};
     params.class_name = kControlBarClassName;
     params.window_name = TrZhEnC(L"LiteShell 屏幕录制", L"LiteShell Screen Recorder");
     params.style = WS_POPUP;
     params.ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-    params.bounds = RectI::FromXYWH(x_px, y_px, w_px, h_px);
+    params.bounds = initial_bounds;
     params.cursor = ::LoadCursorW(nullptr, IDC_ARROW);
 
     if (!Create(params)) {
@@ -1158,7 +1213,9 @@ void RecordControlWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_
     const int32_t w_px = DipToPhysical(impl_->GetCurrentBarWidthDip(), new_dpi);
     const int32_t h_px = DipToPhysical(kBarHeightDip, new_dpi);
     const int32_t cx = suggested_rect.Center().x;
-    const RectI adjusted = RectI::FromXYWH(cx - w_px / 2, suggested_rect.top, w_px, h_px);
+    const RectI adjusted = ClampRectToMonitorWorkArea(
+        RectI::FromXYWH(cx - w_px / 2, suggested_rect.top, w_px, h_px),
+        nullptr);
 
     Win32Window::OnDpiChanged(new_dpi, adjusted);
     (void)impl_->surface_.Resize(w_px, h_px, new_dpi);
@@ -1249,9 +1306,15 @@ std::optional<LRESULT> RecordControlWindow::HandleMessage(UINT msg, WPARAM wpara
                 if (::GetCursorPos(&cur_pt) != FALSE) {
                     const int32_t dx = cur_pt.x - impl_->drag_start_screen_pt_.x;
                     const int32_t dy = cur_pt.y - impl_->drag_start_screen_pt_.y;
-                    SetBounds(
-                        impl_->drag_start_window_bounds_.Offset(dx, dy),
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    const RectI cur_bounds = GetWindowBounds();
+                    const RectI desired = RectI::FromXYWH(
+                        impl_->drag_start_window_bounds_.left + dx,
+                        impl_->drag_start_window_bounds_.top + dy,
+                        cur_bounds.Width(),
+                        cur_bounds.Height());
+                    HMONITOR mon = ::MonitorFromPoint(cur_pt, MONITOR_DEFAULTTONEAREST);
+                    const RectI clamped = ClampRectToMonitorWorkArea(desired, mon);
+                    SetBounds(clamped, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 }
                 return 0;
             }
@@ -1541,7 +1604,12 @@ std::optional<LRESULT> RecordControlWindow::HandleMessage(UINT msg, WPARAM wpara
                         const int32_t new_w_px = DipToPx(impl_->GetCurrentBarWidthDip());
                         const int32_t new_h_px = DipToPx(kBarHeightDip);
                         const int32_t new_x = cur_bounds.Center().x - new_w_px / 2;
-                        SetBounds(RectI::FromXYWH(new_x, cur_bounds.top, new_w_px, new_h_px));
+                        const RECT cur_rc = ToWin32Rect(cur_bounds);
+                        HMONITOR mon = ::MonitorFromRect(&cur_rc, MONITOR_DEFAULTTONEAREST);
+                        const RectI next_bounds = ClampRectToMonitorWorkArea(
+                            RectI::FromXYWH(new_x, cur_bounds.top, new_w_px, new_h_px),
+                            mon);
+                        SetBounds(next_bounds);
                         (void)impl_->surface_.Resize(new_w_px, new_h_px, GetDpi());
 
                         ::SetTimer(GetHwnd(), kTimerIdClockTick, kClockTickIntervalMs, nullptr);

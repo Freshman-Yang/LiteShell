@@ -51,7 +51,8 @@ public:
           wallpaper_renderer_(wallpaper_renderer),
           drag_drop_engine_(drag_drop_engine),
           monitor_info_(mon_info),
-          hw_id_(std::move(hw_id)) {
+          hw_id_(std::move(hw_id)),
+          on_reconcile_(on_view_mutation) {
         grid_view_ = std::make_shared<DesktopGridView>(
             ctx_,
             state_store_,
@@ -570,9 +571,47 @@ protected:
     }
 
     void OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) override {
-        monitor_info_.dpi = new_dpi;
-        monitor_info_.monitor_rect = suggested_rect;
-        UpdateMonitorTopology(monitor_info_, hw_id_);
+        os::MonitorInfo updated_info = monitor_info_;
+        updated_info.dpi = (new_dpi > 0) ? new_dpi : kDefaultSystemDpi;
+
+        HMONITOR mon = updated_info.handle;
+        if (mon == nullptr && GetHwnd() != nullptr) {
+            mon = ::MonitorFromWindow(GetHwnd(), MONITOR_DEFAULTTONEAREST);
+            updated_info.handle = mon;
+        }
+
+        bool got_live_monitor = false;
+        if (mon != nullptr) {
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (::GetMonitorInfoW(mon, &mi) != FALSE) {
+                updated_info.monitor_rect = FromWin32Rect(mi.rcMonitor);
+                updated_info.work_area_rect = FromWin32Rect(mi.rcWork);
+                updated_info.is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+                updated_info.is_portrait =
+                    (updated_info.monitor_rect.Height() > updated_info.monitor_rect.Width());
+                got_live_monitor = true;
+            }
+        }
+        if (!got_live_monitor) {
+            updated_info.monitor_rect = suggested_rect;
+            updated_info.work_area_rect = suggested_rect;
+            updated_info.is_portrait =
+                (updated_info.monitor_rect.Height() > updated_info.monitor_rect.Width());
+        }
+        if (ctx_.workAreaMgr != nullptr && mon != nullptr) {
+            if (const os::MonitorInfo* managed = ctx_.workAreaMgr->FindMonitor(mon);
+                managed != nullptr &&
+                managed->dpi == updated_info.dpi &&
+                !managed->work_area_rect.IsEmpty()) {
+                updated_info.work_area_rect = managed->work_area_rect;
+            }
+        }
+
+        UpdateMonitorTopology(updated_info, hw_id_);
+        if (on_reconcile_) {
+            on_reconcile_();
+        }
     }
 
 private:
@@ -1008,6 +1047,7 @@ private:
     shell_view::OleDragDropEngine* drag_drop_engine_{nullptr};
     os::MonitorInfo monitor_info_{};
     ResolvedMonitorHardwareId hw_id_{};
+    DesktopGridView::ViewMutationCallback on_reconcile_;
 
     ui::WidgetHost widget_host_;
     std::shared_ptr<DesktopGridView> grid_view_;
