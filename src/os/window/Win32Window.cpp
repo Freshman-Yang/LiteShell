@@ -567,6 +567,18 @@ bool Win32Window::ApplyWindowBackdrop(
         ::DeleteObject(empty_rgn);
     }
 
+    if (is_resizable_top_level && extend_glass_frame) {
+        // On Win11 uDWM, expanding an inactive WS_THICKFRAME window from Opaque ({0,0,0,1})
+        // back to full glass ({-1,-1,-1,-1}) leaves a stale solid inactive NC backdrop over
+        // the glass sheet until focus changes. Toggling DWMSBT_TRANSIENTWINDOW -> DWMSBT_NONE
+        // synchronously drops that stale NC backdrop before WCA attaches Blur / Acrylic.
+        const uint32_t dwm_transient = 3u; // DWMSBT_TRANSIENTWINDOW
+        (void)::DwmSetWindowAttribute(
+            hwnd, kDwmwaSystemBackdropType, &dwm_transient, sizeof(dwm_transient));
+        (void)::DwmSetWindowAttribute(
+            hwnd, kDwmwaSystemBackdropType, &dwm_none, sizeof(dwm_none));
+    }
+
     if (mode == WindowBackdropMode::Blur) {
         return apply_wca_policy(AccentState::EnableBlurBehind, 0u, 0x00000000u);
     }
