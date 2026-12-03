@@ -532,14 +532,14 @@ ColorRgba ThemeManager::ResolveWindowSurfaceTint(
     // while dense-text FileManager and elevated menus/OSD/settings stay denser for readability.
     if (theme.is_dark_mode) {
         if (surface_kind == ShellSurfaceKind::FileManager) {
-            return ColorRgba{0.118f, 0.122f, 0.141f, 0.24f}; // #1E1F24 FileManager (dense text)
+            return ColorRgba{0.110f, 0.114f, 0.133f, 0.30f}; // #1C1D22 FileManager glass chrome shell
         }
         return elevated_flyout
             ? ColorRgba{0.133f, 0.137f, 0.157f, 0.38f}       // #222328 Menus / OSD / Settings
             : ColorRgba{0.118f, 0.118f, 0.133f, 0.16f};      // #1E1E22 Unified Shell Surfaces
     }
     if (surface_kind == ShellSurfaceKind::FileManager) {
-        return ColorRgba{0.965f, 0.969f, 0.980f, 0.38f};     // #F6F7FA FileManager (dense text)
+        return ColorRgba{0.945f, 0.953f, 0.969f, 0.42f};     // #F1F3F7 FileManager glass chrome shell
     }
     return elevated_flyout
         ? ColorRgba{0.976f, 0.980f, 0.988f, 0.62f}           // #F9FAFC Menus / OSD / Settings

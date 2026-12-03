@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/RecycleBinView.h"
+#include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "ui/controls/ItemCheckboxPainter.h"
 #include "common/Hash.h"
 #include "common/I18n.h"
@@ -1411,18 +1412,14 @@ void RecycleBinView::OnPaint(const ui::PaintContext& ctx) {
         return;
     }
     const RectF local_rc = GetLocalBounds();
-    const ColorRgba bg_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
-    const bool is_glass_mode = (bg_pri.a < 0.95f);
-    const bool is_dark_mode = (bg_pri.r < 0.5f);
-    const ColorRgba content_sheet = is_glass_mode
-        ? (is_dark_mode
-               ? ColorRgba{22.0f / 255.0f, 24.0f / 255.0f, 30.0f / 255.0f, 0.38f}
-               : ColorRgba{1.0f, 1.0f, 1.0f, 0.56f})
-        : bg_pri;
-    if (auto* bg = ctx.brushes->GetOrCreateSolidBrush(content_sheet)) {
-        ctx.dc->FillRectangle(
-            D2D1::RectF(local_rc.left, local_rc.top, local_rc.right, local_rc.bottom),
-            bg);
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    const float content_top = embedded_toolbar_visible_ ? kActionToolbarHeightDip : local_rc.top;
+    if (local_rc.bottom > content_top) {
+        if (auto* bg = ctx.brushes->GetOrCreateSolidBrush(surf_pal.content_canvas)) {
+            ctx.dc->FillRectangle(
+                D2D1::RectF(local_rc.left, content_top, local_rc.right, local_rc.bottom),
+                bg);
+        }
     }
     if (embedded_toolbar_visible_) {
         PaintActionToolbar(ctx);
@@ -1470,11 +1467,9 @@ void RecycleBinView::OnPaintOverlay(const ui::PaintContext& ctx) {
 
 void RecycleBinView::PaintActionToolbar(const ui::PaintContext& ctx) {
     const RectF bar_rc = RectF::FromXYWH(0.0f, 0.0f, GetBounds().Width(), kActionToolbarHeightDip);
-    const ColorRgba bg_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
-    const bool is_glass_mode = (bg_pri.a < 0.95f);
-    if (!is_glass_mode) {
-        const ColorRgba surf_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BgSurface);
-        if (auto* surf_br = ctx.brushes->GetOrCreateSolidBrush(surf_col)) {
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    if (surf_pal.toolbar_deck.a > 0.001f) {
+        if (auto* surf_br = ctx.brushes->GetOrCreateSolidBrush(surf_pal.toolbar_deck)) {
             ctx.dc->FillRectangle(
                 D2D1::RectF(bar_rc.left, bar_rc.top, bar_rc.right, bar_rc.bottom),
                 surf_br);
@@ -1495,17 +1490,8 @@ void RecycleBinView::PaintColumnHeaderBar(const ui::PaintContext& ctx) {
         GetBounds().Width(),
         kHeaderBarHeightDip);
 
-    const ColorRgba bg_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
-    const bool is_glass_mode = (bg_pri.a < 0.95f);
-    const bool is_dark_mode = (bg_pri.r < 0.5f);
-    const ColorRgba hdr_tint = is_glass_mode
-        ? (is_dark_mode
-               ? ColorRgba{1.0f, 1.0f, 1.0f, 0.025f}
-               : ColorRgba{1.0f, 1.0f, 1.0f, 0.24f})
-        : (is_dark_mode
-               ? ColorRgba{1.0f, 1.0f, 1.0f, 0.02f}
-               : ColorRgba{0.0f, 0.0f, 0.0f, 0.018f});
-    if (auto* surf_br = ctx.brushes->GetOrCreateSolidBrush(hdr_tint)) {
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    if (auto* surf_br = ctx.brushes->GetOrCreateSolidBrush(surf_pal.details_header)) {
         ctx.dc->FillRectangle(
             D2D1::RectF(header_rc.left, header_rc.top, header_rc.right, header_rc.bottom),
             surf_br);

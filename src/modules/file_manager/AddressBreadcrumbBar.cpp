@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/AddressBreadcrumbBar.h"
+#include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "modules/file_manager/TabBarController.h"
 #include "modules/file_manager/ZipArchiveReader.h"
 #include "common/Hash.h"
@@ -216,19 +217,11 @@ public:
             ctx.dc->SetPrimitiveBlend(prev_blend);
         }
 
-        const ColorRgba bg_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
-        const bool is_dark_theme = (ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary).r > 0.5f);
-        const bool is_glass_mode = (bg_pri.a < 0.95f);
-        const ColorRgba bar_fill = is_glass_mode
-            ? (is_dark_theme ? ColorRgba{1.0f, 1.0f, 1.0f, 0.06f} : ColorRgba{1.0f, 1.0f, 1.0f, 0.44f})
-            : ctx.brushes->GetBrushColor(ThemeBrushRole::BgSurface);
-        const ColorRgba box_fill = is_glass_mode
-            ? (is_dark_theme ? ColorRgba{0.0f, 0.0f, 0.0f, 0.20f} : ColorRgba{1.0f, 1.0f, 1.0f, 0.54f})
-            : ctx.brushes->GetBrushColor(ThemeBrushRole::BgElevated);
-        if (auto* bar_br = ctx.brushes->GetOrCreateSolidBrush(bar_fill)) {
+        const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+        if (auto* bar_br = ctx.brushes->GetOrCreateSolidBrush(surf_pal.toolbar_deck)) {
             ctx.dc->FillRoundedRectangle(rrect, bar_br);
         }
-        if (auto* box_br = ctx.brushes->GetOrCreateSolidBrush(box_fill)) {
+        if (auto* box_br = ctx.brushes->GetOrCreateSolidBrush(surf_pal.address_well)) {
             ctx.dc->FillRoundedRectangle(rrect, box_br);
         }
 
@@ -1584,17 +1577,13 @@ void AddressBreadcrumbBar::OnPaint(const ui::PaintContext& ctx) {
     }
 
     const RectF local_bounds = GetLocalBounds();
-    const ColorRgba bg_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
-    const ColorRgba txt_pri_col = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
-    const bool is_dark_theme = (txt_pri_col.r > 0.5f);
-    const bool is_glass_mode = (bg_pri.a < 0.95f);
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    const bool is_dark_theme = surf_pal.is_dark_mode;
+    const bool is_glass_mode = surf_pal.is_glass_mode;
 
-    // Unified navigation deck surface matching the active tab in TabBarController above,
-    // finished with a crisp 1px BorderSubtle bottom separator before the main workspace body.
-    const ColorRgba bar_fill = is_glass_mode
-        ? (is_dark_theme ? ColorRgba{1.0f, 1.0f, 1.0f, 0.06f} : ColorRgba{1.0f, 1.0f, 1.0f, 0.44f})
-        : ctx.brushes->GetBrushColor(ThemeBrushRole::BgSurface);
-    if (auto* elev_brush = ctx.brushes->GetOrCreateSolidBrush(bar_fill)) {
+    // Unified navigation deck surface matching the active tab in TabBarController above
+    // and ExplorerCommandBar below, finished with a crisp 1px BorderSubtle bottom hairline.
+    if (auto* elev_brush = ctx.brushes->GetOrCreateSolidBrush(surf_pal.toolbar_deck)) {
         ctx.dc->FillRectangle(
             D2D1::RectF(local_bounds.left, local_bounds.top, local_bounds.right, local_bounds.bottom),
             elev_brush);
@@ -1632,14 +1621,10 @@ void AddressBreadcrumbBar::OnPaint(const ui::PaintContext& ctx) {
         6.0f,
         6.0f);
 
-    ColorRgba box_fill = is_glass_mode
-        ? (is_dark_theme ? ColorRgba{0.0f, 0.0f, 0.0f, 0.20f} : ColorRgba{1.0f, 1.0f, 1.0f, 0.54f})
-        : ctx.brushes->GetBrushColor(ThemeBrushRole::BgElevated);
+    ColorRgba box_fill = surf_pal.address_well;
     if (breadcrumb_box_hovered_) {
         if (is_glass_mode) {
-            box_fill = is_dark_theme
-                ? ColorRgba{1.0f, 1.0f, 1.0f, 0.055f}
-                : ColorRgba{1.0f, 1.0f, 1.0f, 0.68f};
+            box_fill = surf_pal.address_well_hover;
         } else {
             const ColorRgba hov = ctx.brushes->GetBrushColor(ThemeBrushRole::HoverOverlay);
             box_fill = ColorRgba{

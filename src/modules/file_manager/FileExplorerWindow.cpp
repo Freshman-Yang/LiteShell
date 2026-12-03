@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/FileExplorerWindow.h"
+#include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "modules/file_manager/ThisPcDrivesView.h"
 #include "modules/file_manager/RecycleBinView.h"
 #include "modules/file_manager/ZipArchiveReader.h"
@@ -158,18 +159,20 @@ public:
         }
 
         // Paint root surface:
-        // - In "blur" style: full-window frosted-glass tint across TabBar, Sidebar, and StatusBar.
-        // - In "win11" style (or solid fallback): Acrylic-tinted Top Tab Strip + crisp opaque body below.
+        // - In "blur" style: full-window frosted-glass shell tint across TabBar & NavSidebar,
+        //   while Toolbar Deck (Active Tab + Address + Command), Workspace Canvas, Preview Pane,
+        //   and Bottom Status Bar layer cleanly via ExplorerSurfacePalette.
+        // - In "win11" style (or solid fallback): crisp Fluent 2 layered opaque tones.
         ColorRgba root_tint = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
-        bool is_dark_mode = (ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary).r > 0.5f);
         bool glass_active = (root_tint.a < 0.95f);
         if (owner_->host_ctx_.themeManager != nullptr) {
             const auto theme = owner_->host_ctx_.themeManager->GetResolvedTheme();
-            is_dark_mode = theme.is_dark_mode;
             glass_active = core::ThemeManager::IsGlassStyleActive(theme, owner_->backdrop_active_);
             root_tint = core::ThemeManager::ResolveWindowSurfaceTint(
                 theme, core::ShellSurfaceKind::FileManager, owner_->backdrop_active_, false);
         }
+        const ExplorerSurfacePalette surf_pal =
+            ExplorerSurfacePalette::Resolve(ctx.brushes, /*glass_override_valid=*/true, glass_active);
         {
             const RectF local = GetLocalBounds();
             if (!local.IsEmpty()) {
@@ -198,20 +201,6 @@ public:
                                 body_br);
                         }
                     }
-
-                    // Subtle depth tint for left sidebar in Dark Mode; Light Mode stays crisp #FFFFFF like Win11
-                    if (is_dark_mode && (!owner_->nav_sidebar_ || owner_->nav_sidebar_->IsVisible())) {
-                        const RectF nav_rc = (owner_->nav_sidebar_ && !owner_->nav_sidebar_->GetBounds().IsEmpty())
-                            ? owner_->nav_sidebar_->GetBounds()
-                            : RectF{0.0f, 86.0f, 200.0f, (std::max)(86.0f, local.bottom - 28.0f)};
-                        if (!nav_rc.IsEmpty()) {
-                            if (auto* sb_br = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{1.0f, 1.0f, 1.0f, 0.016f})) {
-                                ctx.dc->FillRectangle(
-                                    D2D1::RectF(nav_rc.left, nav_rc.top, nav_rc.right, nav_rc.bottom),
-                                    sb_br);
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -221,12 +210,7 @@ public:
             (!owner_->preview_pane_widget_ || !owner_->preview_pane_widget_->IsVisible())) {
             const RectF& prc = owner_->preview_zone_rect_dip_;
             if (!prc.IsEmpty()) {
-                const ColorRgba prc_col = glass_active
-                    ? (is_dark_mode
-                           ? ColorRgba{20.0f / 255.0f, 22.0f / 255.0f, 26.0f / 255.0f, 0.36f}
-                           : ColorRgba{1.0f, 1.0f, 1.0f, 0.48f})
-                    : ctx.brushes->GetBrushColor(ThemeBrushRole::BgSurface);
-                if (auto* surf = ctx.brushes->GetOrCreateSolidBrush(prc_col)) {
+                if (auto* surf = ctx.brushes->GetOrCreateSolidBrush(surf_pal.preview_canvas)) {
                     ctx.dc->FillRectangle(
                         D2D1::RectF(prc.left, prc.top, prc.right, prc.bottom),
                         surf);
@@ -258,14 +242,11 @@ public:
             }
         }
 
-        // Paint Bottom Status Bar
+        // Paint Bottom Status Bar (anchored footer across both "blur" and "win11" styles)
         const RectF& sb_rc = owner_->status_bar_rect_dip_;
         if (!sb_rc.IsEmpty()) {
-            if (!glass_active) {
-                const ColorRgba sb_col = is_dark_mode
-                    ? ColorRgba::FromHex("#1D1E22")
-                    : ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
-                if (auto* surf = ctx.brushes->GetOrCreateSolidBrush(sb_col)) {
+            if (surf_pal.status_bar.a > 0.001f) {
+                if (auto* surf = ctx.brushes->GetOrCreateSolidBrush(surf_pal.status_bar)) {
                     ctx.dc->FillRectangle(
                         D2D1::RectF(sb_rc.left, sb_rc.top, sb_rc.right, sb_rc.bottom),
                         surf);

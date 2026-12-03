@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/PreviewPaneHost.h"
+#include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
 #include "modules/file_manager/DirectoryEnumerator.h"
@@ -1858,15 +1859,9 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
     }
 
     const RectF local_rc = GetLocalBounds();
-    const ColorRgba bg_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
-    const bool is_glass_mode = (bg_pri.a < 0.95f);
-    const bool is_dark_mode = (bg_pri.r < 0.5f);
-    const ColorRgba surf_col = is_glass_mode
-        ? (is_dark_mode
-               ? ColorRgba{20.0f / 255.0f, 22.0f / 255.0f, 26.0f / 255.0f, 0.36f}
-               : ColorRgba{1.0f, 1.0f, 1.0f, 0.48f})
-        : ctx.brushes->GetBrushColor(ThemeBrushRole::BgSurface);
-    if (auto* surf_br = ctx.brushes->GetOrCreateSolidBrush(surf_col)) {
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    const bool is_glass_mode = surf_pal.is_glass_mode;
+    if (auto* surf_br = ctx.brushes->GetOrCreateSolidBrush(surf_pal.preview_canvas)) {
         ctx.dc->FillRectangle(
             D2D1::RectF(local_rc.left, local_rc.top, local_rc.right, local_rc.bottom),
             surf_br);
@@ -2048,9 +2043,8 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
         body_rc.bottom,
         local_rc.Width(),
         details_h);
-    if (!is_glass_mode) {
-        const ColorRgba meta_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BgElevated);
-        if (auto* meta_br = ctx.brushes->GetOrCreateSolidBrush(meta_col)) {
+    if (surf_pal.preview_meta_footer.a > 0.001f) {
+        if (auto* meta_br = ctx.brushes->GetOrCreateSolidBrush(surf_pal.preview_meta_footer)) {
             ctx.dc->FillRectangle(
                 D2D1::RectF(footer_rc.left, footer_rc.top, footer_rc.right, footer_rc.bottom),
                 meta_br);

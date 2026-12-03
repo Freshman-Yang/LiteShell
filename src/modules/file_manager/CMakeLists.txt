@@ -7,6 +7,7 @@ add_library(LiteShell.Module.FileManager STATIC
     TabBarController.cpp
     AddressBreadcrumbBar.h
     AddressBreadcrumbBar.cpp
+    ExplorerSurfacePalette.h
     ExplorerCommandBar.h
     ExplorerCommandBar.cpp
     NavigationSidebarView.h

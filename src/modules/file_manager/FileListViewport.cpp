@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/FileListViewport.h"
+#include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "ui/controls/ItemCheckboxPainter.h"
 #include "modules/file_manager/TabBarController.h"
 #include "modules/file_manager/ZipArchiveReader.h"
@@ -1683,15 +1684,8 @@ void FileListViewport::OnPaint(const ui::PaintContext& ctx) {
         brush_cache_ = ctx.brushes;
     }
     const RectF local = GetLocalBounds();
-    const ColorRgba bg_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
-    const bool is_glass_mode = (bg_pri.a < 0.95f);
-    const bool is_dark_mode = (bg_pri.r < 0.5f);
-    const ColorRgba content_sheet = is_glass_mode
-        ? (is_dark_mode
-               ? ColorRgba{22.0f / 255.0f, 24.0f / 255.0f, 30.0f / 255.0f, 0.38f}
-               : ColorRgba{1.0f, 1.0f, 1.0f, 0.56f})
-        : bg_pri;
-    if (auto* bg = ctx.brushes->GetOrCreateSolidBrush(content_sheet)) {
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    if (auto* bg = ctx.brushes->GetOrCreateSolidBrush(surf_pal.content_canvas)) {
         ctx.dc->FillRectangle(D2D1::RectF(local.left, local.top, local.right, local.bottom), bg);
     }
 }
@@ -1767,17 +1761,8 @@ void FileListViewport::PaintDetailsHeaderBar(const ui::PaintContext& ctx) {
     const RectF local = GetLocalBounds();
     const RectF hdr_rect = RectF::FromXYWH(0.0f, 0.0f, local.Width(), kDetailsHeaderHeightDip);
 
-    const ColorRgba bg_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
-    const bool is_glass_mode = (bg_pri.a < 0.95f);
-    const bool is_dark_mode = (bg_pri.r < 0.5f);
-    const ColorRgba hdr_tint = is_glass_mode
-        ? (is_dark_mode
-               ? ColorRgba{1.0f, 1.0f, 1.0f, 0.025f}
-               : ColorRgba{1.0f, 1.0f, 1.0f, 0.24f})
-        : (is_dark_mode
-               ? ColorRgba{1.0f, 1.0f, 1.0f, 0.02f}
-               : ColorRgba{0.0f, 0.0f, 0.0f, 0.018f});
-    if (auto* surf = ctx.brushes->GetOrCreateSolidBrush(hdr_tint)) {
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    if (auto* surf = ctx.brushes->GetOrCreateSolidBrush(surf_pal.details_header)) {
         ctx.dc->FillRectangle(
             D2D1::RectF(hdr_rect.left, hdr_rect.top, hdr_rect.right, hdr_rect.bottom),
             surf);

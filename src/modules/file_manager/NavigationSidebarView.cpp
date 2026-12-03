@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/NavigationSidebarView.h"
+#include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "modules/file_manager/DirectoryEnumerator.h"
 #include "modules/file_manager/TabBarController.h"
 #include "common/Hash.h"
@@ -1367,6 +1368,14 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
     }
 
     const RectF local_bounds = GetLocalBounds();
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    if (surf_pal.nav_sidebar.a > 0.001f) {
+        if (auto* bg_br = ctx.brushes->GetOrCreateSolidBrush(surf_pal.nav_sidebar)) {
+            ctx.dc->FillRectangle(
+                D2D1::RectF(local_bounds.left, local_bounds.top, local_bounds.right, local_bounds.bottom),
+                bg_br);
+        }
+    }
     ID2D1SolidColorBrush* border_brush = ctx.brushes->GetBrush(ThemeBrushRole::BorderSubtle);
     if (border_brush != nullptr) {
         ctx.dc->DrawLine(

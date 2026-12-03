@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/ThisPcDrivesView.h"
+#include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "common/I18n.h"
 #include "os/system/ProcessLauncher.h"
 #include "ui/controls/PopupMenuWindow.h"
@@ -1686,15 +1687,9 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
     }
 
     const RectF local_bounds = GetLocalBounds();
-    const ColorRgba bg_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
-    const bool is_glass_mode = (bg_pri.a < 0.95f);
-    const bool is_dark_mode = (bg_pri.r < 0.5f);
-    const ColorRgba content_sheet = is_glass_mode
-        ? (is_dark_mode
-               ? ColorRgba{22.0f / 255.0f, 24.0f / 255.0f, 30.0f / 255.0f, 0.38f}
-               : ColorRgba{1.0f, 1.0f, 1.0f, 0.56f})
-        : bg_pri;
-    if (auto* bg = ctx.brushes->GetOrCreateSolidBrush(content_sheet)) {
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    const bool is_glass_mode = surf_pal.is_glass_mode;
+    if (auto* bg = ctx.brushes->GetOrCreateSolidBrush(surf_pal.content_canvas)) {
         ctx.dc->FillRectangle(
             D2D1::RectF(local_bounds.left, local_bounds.top, local_bounds.right, local_bounds.bottom),
             bg);

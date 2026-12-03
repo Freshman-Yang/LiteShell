@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/ExplorerCommandBar.h"
+#include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
 
@@ -1070,11 +1071,9 @@ void ExplorerCommandBar::OnPaint(const ui::PaintContext& ctx) {
     }
 
     const RectF local = GetLocalBounds();
-    const ColorRgba bg_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary);
-    if (bg_pri.a >= 0.95f) {
-        const bool is_dark_mode = (bg_pri.r < 0.5f);
-        const ColorRgba cmd_col = is_dark_mode ? ColorRgba::FromHex("#202125") : bg_pri;
-        if (auto* surf = ctx.brushes->GetOrCreateSolidBrush(cmd_col)) {
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    if (surf_pal.toolbar_deck.a > 0.001f) {
+        if (auto* surf = ctx.brushes->GetOrCreateSolidBrush(surf_pal.toolbar_deck)) {
             ctx.dc->FillRectangle(D2D1::RectF(local.left, local.top, local.right, local.bottom), surf);
         }
     }

@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/TabBarController.h"
+#include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
 #include "ui/controls/PopupMenuWindow.h"
@@ -1419,12 +1420,10 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
             8.0f);
 
         if (is_active) {
-            // Active tab (and incoming merge preview tab) shares the surface tint of AddressBreadcrumbBar
-            // below it and leaves its bottom edge open so they form a single connected surface.
-            const ColorRgba active_fill = is_glass_mode
-                ? (is_dark_theme ? ColorRgba{1.0f, 1.0f, 1.0f, 0.06f} : ColorRgba{1.0f, 1.0f, 1.0f, 0.44f})
-                : ctx.brushes->GetBrushColor(ThemeBrushRole::BgSurface);
-            if (auto* elev_brush = ctx.brushes->GetOrCreateSolidBrush(active_fill)) {
+            // Active tab (and incoming merge preview tab) shares the unified toolbar deck surface
+            // of AddressBreadcrumbBar & ExplorerCommandBar below it and leaves its bottom edge open.
+            const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+            if (auto* elev_brush = ctx.brushes->GetOrCreateSolidBrush(surf_pal.toolbar_deck)) {
                 ctx.dc->FillRoundedRectangle(rr_fill, elev_brush);
             }
             ID2D1Brush* stroke_b = border_brush;
