@@ -1,15 +1,12 @@
 #include "plugins/launcher/ProcessHelper.h"
 
 #include "os/pch.h"
+#include "os/system/ProcessLauncher.h"
 #include "plugins/launcher/providers/Win32Provider.h"
 #include <atomic>
 #include <filesystem>
 #include <shlobj.h>
 #include <thread>
-#include <winrt/Windows.ApplicationModel.Core.h>
-#include <winrt/Windows.Foundation.Collections.h>
-#include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.Management.Deployment.h>
 
 namespace liteshell::plugins::launcher {
 
@@ -28,13 +25,6 @@ namespace {
                static_cast<int>(suffix.size()),
                TRUE) == 0;
 }
-
-struct AtomicFlagGuard {
-    std::atomic<bool>& flag;
-    ~AtomicFlagGuard() noexcept {
-        flag.store(false, std::memory_order_release);
-    }
-};
 
 struct ActiveCountGuard {
     std::atomic<int>& counter;
@@ -155,77 +145,10 @@ void ProcessHelper::OpenFileLocation(const std::wstring& filePath) {
     }
 }
 
-// 3. UWP：在独立 MTA 线程中通过 AUMID 提取 PackageFamilyName 定向查找并静默卸载（消除 O(N) 跨进程异步枚举）
+// 3. UWP：统一委托给 os::ProcessLauncher 在独立 MTA 线程中定向静默卸载
 void ProcessHelper::UninstallUwpByAumid(
     const std::wstring& aumid, std::function<void()> onComplete) {
-    if (aumid.empty()) {
-        return;
-    }
-
-    static std::atomic<bool> s_isUninstalling{false};
-    bool expected = false;
-    if (!s_isUninstalling.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    try {
-        std::thread([aumid, onComplete = std::move(onComplete)]() {
-            AtomicFlagGuard guard{s_isUninstalling};
-            winrt::init_apartment(winrt::apartment_type::multi_threaded);
-            try {
-                winrt::Windows::Management::Deployment::PackageManager pkgManager;
-                bool uninstalled = false;
-
-                const size_t bangPos = aumid.find(L'!');
-                if (bangPos != std::wstring::npos && bangPos > 0) {
-                    const std::wstring familyName = aumid.substr(0, bangPos);
-                    auto packages = pkgManager.FindPackagesForUser(L"", familyName);
-                    for (auto const& package : packages) {
-                        if (package.IsFramework() || package.IsResourcePackage()) {
-                            continue;
-                        }
-                        pkgManager.RemovePackageAsync(package.Id().FullName()).get();
-                        uninstalled = true;
-                        break;
-                    }
-                }
-
-                if (!uninstalled && bangPos == std::wstring::npos) {
-                    auto packages = pkgManager.FindPackagesForUser(L"");
-                    for (auto const& package : packages) {
-                        if (package.IsFramework() || package.IsResourcePackage()) {
-                            continue;
-                        }
-                        bool matched = false;
-                        try {
-                            auto entries = package.GetAppListEntriesAsync().get();
-                            for (auto const& entry : entries) {
-                                if (entry && entry.AppUserModelId() == aumid) {
-                                    matched = true;
-                                    break;
-                                }
-                            }
-                        } catch (...) {
-                        }
-
-                        if (matched) {
-                            pkgManager.RemovePackageAsync(package.Id().FullName()).get();
-                            break;
-                        }
-                    }
-                }
-            } catch (...) {
-            }
-            if (onComplete) {
-                onComplete();
-            }
-            winrt::clear_factory_cache();
-            ::CoFreeUnusedLibrariesEx(0, 0);
-            winrt::uninit_apartment();
-        }).detach();
-    } catch (...) {
-        s_isUninstalling.store(false, std::memory_order_release);
-    }
+    os::ProcessLauncher::UninstallUwpByAumidAsync(aumid, std::move(onComplete));
 }
 
 } // namespace liteshell::plugins::launcher

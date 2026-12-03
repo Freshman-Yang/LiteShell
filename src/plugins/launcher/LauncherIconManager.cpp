@@ -322,10 +322,11 @@ ID2D1Bitmap* LauncherIconManager::GetIcon(
     }
 
     if (item.type == AppItemType::Command) {
-        if (item.action_path == L"internal://calculator") {
-            return nullptr;
+        if (item.action_path == L"internal://settings" ||
+            item.action_path == L"internal://uninstall") {
+            return GetCommandD2DBitmap(pRT);
         }
-        return GetCommandD2DBitmap(pRT);
+        return nullptr;
     }
 
     if (item.type == AppItemType::Calculator) {

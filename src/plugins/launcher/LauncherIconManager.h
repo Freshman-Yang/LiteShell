@@ -20,7 +20,7 @@
 namespace liteshell::plugins::launcher {
 
 inline constexpr UINT kMsgLauncherIconsReady = WM_ICON_LOADED;
-inline constexpr int kDefaultAppIconResourceId = 102;
+inline constexpr int kDefaultAppIconResourceId = 101;
 inline constexpr int kFallbackAppIconResourceId = 101;
 
 struct PendingIconData {

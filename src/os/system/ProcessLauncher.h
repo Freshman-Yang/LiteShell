@@ -90,6 +90,12 @@ public:
 
     static void OpenFileLocationAsync(std::wstring file_path);
 
+    static void OpenProgramsAndFeaturesAsync();
+
+    [[nodiscard]] static bool IsWin32AppUninstallable(std::wstring_view exe_path);
+
+    [[nodiscard]] static bool IsUwpAppUninstallable(std::wstring_view aumid);
+
     static void UninstallUwpByAumidAsync(
         std::wstring aumid,
         std::function<void()> on_complete = nullptr);

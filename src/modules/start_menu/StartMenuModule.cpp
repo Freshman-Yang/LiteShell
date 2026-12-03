@@ -207,47 +207,6 @@ struct AsyncModuleLifetime {
            target[1] == L':' && (target[2] == L'\\' || target[2] == L'/');
 }
 
-[[nodiscard]] bool IsUnderWindowsSystemRoot(std::wstring_view path) noexcept {
-    wchar_t win_dir[MAX_PATH + 1]{};
-    const UINT len = ::GetWindowsDirectoryW(win_dir, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
-        return false;
-    }
-    std::wstring_view root(win_dir, len);
-    while (!root.empty() && (root.back() == L'\\' || root.back() == L'/')) {
-        root.remove_suffix(1);
-    }
-    if (path.size() < root.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < root.size(); ++i) {
-        if (::towlower(path[i]) != ::towlower(root[i])) {
-            return false;
-        }
-    }
-    return path.size() == root.size() || path[root.size()] == L'\\' || path[root.size()] == L'/';
-}
-
-[[nodiscard]] bool IsNonRemovableSystemUwpAumid(std::wstring_view aumid) noexcept {
-    auto starts_with_ci = [](std::wstring_view s, std::wstring_view prefix) noexcept {
-        if (s.size() < prefix.size()) {
-            return false;
-        }
-        for (size_t i = 0; i < prefix.size(); ++i) {
-            if (::towlower(s[i]) != ::towlower(prefix[i])) {
-                return false;
-            }
-        }
-        return true;
-    };
-    return starts_with_ci(aumid, L"windows.immersivecontrolpanel_") ||
-           starts_with_ci(aumid, L"Microsoft.WindowsStore_") ||
-           starts_with_ci(aumid, L"Microsoft.Windows.ShellExperienceHost_") ||
-           starts_with_ci(aumid, L"Microsoft.Windows.StartMenuExperienceHost_") ||
-           starts_with_ci(aumid, L"Microsoft.Windows.Search_") ||
-           starts_with_ci(aumid, L"Microsoft.SecHealthUI_");
-}
-
 [[nodiscard]] bool IsStrictLocalDrivePath(std::wstring_view target) noexcept {
     if (!IsDriveLetterPath(target)) {
         return false;
@@ -1991,8 +1950,8 @@ private:
         const bool has_properties =
             has_filesystem_path || is_uwp_app || is_virtual_properties_folder || is_this_pc;
         const bool can_uninstall =
-            (is_uwp_app && !item.aumid.empty() && !IsNonRemovableSystemUwpAumid(item.aumid)) ||
-            (is_exe_target && !IsUnderWindowsSystemRoot(expanded_target));
+            (is_uwp_app && os::ProcessLauncher::IsUwpAppUninstallable(item.aumid)) ||
+            (is_exe_target && os::ProcessLauncher::IsWin32AppUninstallable(expanded_target));
 
         const auto lifetime = async_lifetime_;
         const core::PinnedAppItem item_copy = item;
@@ -2071,21 +2030,6 @@ private:
             menu_items.push_back(std::move(ren_it));
         }
 
-        if (can_pin_taskbar) {
-            ui::PopupMenuItem tb_it{};
-            tb_it.label = is_pinned_on_taskbar
-                              ? (is_en ? L"Unpin from taskbar" : ZhUiC(L"从任务栏取消固定"))
-                              : (is_en ? L"Pin to taskbar" : ZhUiC(L"固定到任务栏"));
-            tb_it.icon = is_pinned_on_taskbar ? core::FluentIconGlyph::Unpin
-                                              : core::FluentIconGlyph::Pin;
-            tb_it.on_invoke = [this, lifetime, item_copy, is_pinned_on_taskbar]() {
-                if (lifetime && lifetime->alive.load(std::memory_order_acquire)) {
-                    ToggleTaskbarPinPreservingMetadata(item_copy, is_pinned_on_taskbar);
-                }
-            };
-            menu_items.push_back(std::move(tb_it));
-        }
-
         {
             ui::PopupMenuItem unpin_it{};
             unpin_it.label = is_en ? L"Unpin from Start" : ZhUiC(L"从开始菜单取消固定");
@@ -2101,8 +2045,81 @@ private:
             menu_items.push_back(std::move(unpin_it));
         }
 
+        if (can_pin_taskbar) {
+            ui::PopupMenuItem tb_it{};
+            tb_it.label = is_pinned_on_taskbar
+                              ? (is_en ? L"Unpin from taskbar" : ZhUiC(L"从任务栏取消固定"))
+                              : (is_en ? L"Pin to taskbar" : ZhUiC(L"固定到任务栏"));
+            tb_it.icon = is_pinned_on_taskbar ? core::FluentIconGlyph::Unpin
+                                              : core::FluentIconGlyph::Pin;
+            tb_it.on_invoke = [this, lifetime, item_copy, is_pinned_on_taskbar]() {
+                if (lifetime && lifetime->alive.load(std::memory_order_acquire)) {
+                    ToggleTaskbarPinPreservingMetadata(item_copy, is_pinned_on_taskbar);
+                }
+            };
+            menu_items.push_back(std::move(tb_it));
+        }
+
         if (has_properties || can_uninstall) {
             menu_items.push_back(ui::PopupMenuItem::Separator());
+
+            if (can_uninstall) {
+                ui::PopupMenuItem uninstall_it{};
+                uninstall_it.label = is_en ? L"Uninstall" : ZhUiC(L"卸载");
+                uninstall_it.icon = core::FluentIconGlyph::Delete;
+                uninstall_it.on_invoke = [this, lifetime, item_copy, is_uwp_app, is_en]() {
+                    if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    CloseStartMenu(true, false);
+                    if (is_uwp_app && !item_copy.aumid.empty()) {
+                        const std::wstring app_name = item_copy.name.empty() ? item_copy.aumid : item_copy.name;
+                        const std::wstring prompt = is_en
+                            ? (L"Uninstall \"" + app_name + L"\" and its related info?")
+                            : (std::wstring(ZhUiC(L"确定要卸载 \"")) + app_name + std::wstring(ZhUiC(L"\" 及其相关信息吗？")));
+                        const std::wstring title = is_en ? L"Uninstall" : std::wstring(ZhUiC(L"卸载应用"));
+                        if (::MessageBoxW(
+                                nullptr,
+                                prompt.c_str(),
+                                title.c_str(),
+                                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES) {
+                            auto* event_bus = ctx_.eventBus;
+                            auto* pinned_mgr = ctx_.pinnedMgr;
+                            auto* app_catalog = ctx_.appCatalog;
+                            const std::string item_id = item_copy.id;
+                            const std::wstring aumid_copy = item_copy.aumid;
+                            os::ProcessLauncher::UninstallUwpByAumidAsync(
+                                aumid_copy,
+                                [lifetime, event_bus, pinned_mgr, app_catalog, item_id, aumid_copy]() {
+                                    if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+                                        return;
+                                    }
+                                    if (event_bus != nullptr && pinned_mgr != nullptr) {
+                                        event_bus->PostCallbackToMainThread([lifetime, pinned_mgr, item_id, aumid_copy]() {
+                                            if (lifetime && lifetime->alive.load(std::memory_order_acquire)) {
+                                                if (!item_id.empty()) {
+                                                    (void)pinned_mgr->UnpinItem(
+                                                        events::PinTargetArea::StartMenu,
+                                                        os::FileSystemUtils::Utf8ToWide(item_id));
+                                                }
+                                                (void)pinned_mgr->UnpinItem(
+                                                    events::PinTargetArea::StartMenu, aumid_copy);
+                                                (void)pinned_mgr->UnpinItem(
+                                                    events::PinTargetArea::Taskbar, aumid_copy);
+                                            }
+                                        });
+                                    }
+                                    if (app_catalog != nullptr) {
+                                        app_catalog->RequestRefresh();
+                                    }
+                                });
+                        }
+                    } else {
+                        os::ProcessLauncher::OpenProgramsAndFeaturesAsync();
+                    }
+                };
+                menu_items.push_back(std::move(uninstall_it));
+            }
 
             if (has_properties) {
                 ui::PopupMenuItem prop_it{};
@@ -2138,53 +2155,6 @@ private:
                     }
                 };
                 menu_items.push_back(std::move(prop_it));
-            }
-
-            if (can_uninstall) {
-                ui::PopupMenuItem uninstall_it{};
-                uninstall_it.label = is_en ? L"Uninstall" : ZhUiC(L"卸载");
-                uninstall_it.icon = core::FluentIconGlyph::Delete;
-                uninstall_it.on_invoke = [this, lifetime, item_copy, is_uwp_app, is_en]() {
-                    if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
-                        return;
-                    }
-                    CloseStartMenu(true, false);
-                    if (is_uwp_app && !item_copy.aumid.empty()) {
-                        const std::wstring app_name = item_copy.name.empty() ? item_copy.aumid : item_copy.name;
-                        const std::wstring prompt = is_en
-                            ? (L"Uninstall \"" + app_name + L"\" and its related info?")
-                            : (std::wstring(ZhUiC(L"确定要卸载 \"")) + app_name + std::wstring(ZhUiC(L"\" 及其相关信息吗？")));
-                        const std::wstring title = is_en ? L"Uninstall" : std::wstring(ZhUiC(L"卸载应用"));
-                        if (::MessageBoxW(
-                                nullptr,
-                                prompt.c_str(),
-                                title.c_str(),
-                                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES) {
-                            auto* event_bus = ctx_.eventBus;
-                            auto* pinned_mgr = ctx_.pinnedMgr;
-                            const std::string item_id = item_copy.id;
-                            os::ProcessLauncher::UninstallUwpByAumidAsync(
-                                item_copy.aumid,
-                                [lifetime, event_bus, pinned_mgr, item_id]() {
-                                    if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
-                                        return;
-                                    }
-                                    if (event_bus != nullptr && pinned_mgr != nullptr && !item_id.empty()) {
-                                        event_bus->PostCallbackToMainThread([lifetime, pinned_mgr, item_id]() {
-                                            if (lifetime && lifetime->alive.load(std::memory_order_acquire)) {
-                                                (void)pinned_mgr->UnpinItem(
-                                                    events::PinTargetArea::StartMenu,
-                                                    os::FileSystemUtils::Utf8ToWide(item_id));
-                                            }
-                                        });
-                                    }
-                                });
-                        }
-                    } else {
-                        os::ProcessLauncher::OpenUriAsync(L"ms-settings:appsfeatures");
-                    }
-                };
-                menu_items.push_back(std::move(uninstall_it));
             }
         }
 
@@ -2230,14 +2200,48 @@ private:
         const bool is_uwp = (entry.kind == shell_view::CatalogAppKind::Uwp);
         const std::wstring& pin_target =
             (!is_uwp && !entry.target_exe_path.empty()) ? entry.target_exe_path : entry.action_path;
+        const std::wstring fs_path =
+            !entry.target_exe_path.empty() ? entry.target_exe_path : entry.action_path;
+        const std::wstring expanded_fs_path =
+            is_uwp ? std::wstring{} : os::ProcessLauncher::ExpandEnvStrings(fs_path);
+        const bool has_fs_path =
+            !is_uwp && (IsDriveLetterPath(expanded_fs_path) || expanded_fs_path.starts_with(L"\\\\"));
+
+        bool is_folder_target = false;
+        if (has_fs_path) {
+            const DWORD attr = ::GetFileAttributesW(expanded_fs_path.c_str());
+            is_folder_target = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        }
+
+        const bool is_exe_target =
+            has_fs_path && !is_folder_target && EndsWithExtIgnoreCase(expanded_fs_path, L".exe");
+        const bool is_elevatable =
+            !is_uwp && !is_folder_target &&
+            (!has_fs_path || is_exe_target ||
+             EndsWithExtIgnoreCase(expanded_fs_path, L".lnk") ||
+             EndsWithExtIgnoreCase(expanded_fs_path, L".msi") ||
+             EndsWithExtIgnoreCase(expanded_fs_path, L".bat") ||
+             EndsWithExtIgnoreCase(expanded_fs_path, L".cmd") ||
+             EndsWithExtIgnoreCase(expanded_fs_path, L".ps1") ||
+             EndsWithExtIgnoreCase(expanded_fs_path, L".msc") ||
+             EndsWithExtIgnoreCase(expanded_fs_path, L".com") ||
+             EndsWithExtIgnoreCase(expanded_fs_path, L".cpl"));
+
         const bool is_pinned_start =
             (ctx_.pinnedMgr != nullptr) &&
             (ctx_.pinnedMgr->IsPinned(events::PinTargetArea::StartMenu, entry.action_path) ||
              ctx_.pinnedMgr->IsPinned(events::PinTargetArea::StartMenu, pin_target));
-        const std::wstring fs_path =
-            !entry.target_exe_path.empty() ? entry.target_exe_path : entry.action_path;
-        const bool has_fs_path =
-            !is_uwp && (IsDriveLetterPath(fs_path) || fs_path.starts_with(L"\\\\"));
+        const bool is_pinned_taskbar =
+            (ctx_.pinnedMgr != nullptr) &&
+            (ctx_.pinnedMgr->IsPinned(events::PinTargetArea::Taskbar, entry.action_path) ||
+             ctx_.pinnedMgr->IsPinned(events::PinTargetArea::Taskbar, pin_target));
+        const bool can_pin_taskbar =
+            (ctx_.pinnedMgr != nullptr) && (is_pinned_taskbar || is_uwp || is_exe_target);
+
+        const bool has_properties = has_fs_path || is_uwp;
+        const bool can_uninstall =
+            (is_uwp && os::ProcessLauncher::IsUwpAppUninstallable(entry.action_path)) ||
+            (is_exe_target && os::ProcessLauncher::IsWin32AppUninstallable(expanded_fs_path));
 
         const auto lifetime = async_lifetime_;
         const shell_view::CatalogAppEntry entry_copy = entry;
@@ -2247,7 +2251,8 @@ private:
         {
             ui::PopupMenuItem open_it{};
             open_it.label = is_en ? L"Open" : ZhUiC(L"打开");
-            open_it.icon = core::FluentIconGlyph::OpenInNewWindow;
+            open_it.icon = is_folder_target ? core::FluentIconGlyph::FolderOpen
+                                            : core::FluentIconGlyph::OpenInNewWindow;
             open_it.on_invoke = [this, lifetime, entry_copy]() {
                 if (lifetime && lifetime->alive.load(std::memory_order_acquire)) {
                     HandleActivateAllAppsItem(entry_copy, false);
@@ -2256,7 +2261,7 @@ private:
             menu_items.push_back(std::move(open_it));
         }
 
-        if (!is_uwp) {
+        if (is_elevatable) {
             ui::PopupMenuItem admin_it{};
             admin_it.label = is_en ? L"Run as administrator" : ZhUiC(L"以管理员身份运行");
             admin_it.icon = core::FluentIconGlyph::ShieldAdmin;
@@ -2268,44 +2273,24 @@ private:
             menu_items.push_back(std::move(admin_it));
         }
 
-        menu_items.push_back(ui::PopupMenuItem::Separator());
-
-        if (ctx_.pinnedMgr != nullptr) {
-            ui::PopupMenuItem pin_it{};
-            pin_it.label = is_pinned_start
-                ? (is_en ? L"Unpin from Start" : ZhUiC(L"从开始菜单取消固定"))
-                : (is_en ? L"Pin to Start" : ZhUiC(L"固定到开始菜单"));
-            pin_it.icon = is_pinned_start ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin;
-            pin_it.on_invoke = [this, lifetime, entry_copy, pin_target, is_pinned_start]() {
-                if (!lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
-                    ctx_.pinnedMgr == nullptr) {
-                    return;
-                }
-                if (is_pinned_start) {
-                    if (!ctx_.pinnedMgr->UnpinItem(events::PinTargetArea::StartMenu, entry_copy.action_path)) {
-                        (void)ctx_.pinnedMgr->UnpinItem(events::PinTargetArea::StartMenu, pin_target);
-                    }
-                } else {
-                    (void)ctx_.pinnedMgr->PinItem(
-                        events::PinTargetArea::StartMenu,
-                        entry_copy.action_path,
-                        entry_copy.name);
-                }
-            };
-            menu_items.push_back(std::move(pin_it));
-        }
-
         if (has_fs_path) {
             ui::PopupMenuItem loc_it{};
-            loc_it.label = is_en ? L"Open file location" : ZhUiC(L"打开文件所在的位置");
+            loc_it.label = is_folder_target
+                               ? (is_en ? L"Open folder location" : ZhUiC(L"打开文件夹所在的位置"))
+                               : (is_en ? L"Open file location" : ZhUiC(L"打开文件所在的位置"));
             loc_it.icon = core::FluentIconGlyph::Folder;
-            loc_it.on_invoke = [this, lifetime, fs_path]() {
+            loc_it.on_invoke = [this, lifetime, expanded_fs_path]() {
                 if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
                     return;
                 }
-                const std::wstring normalized = NormalizePathWithoutTrailingSlash(fs_path);
+                const std::wstring normalized = NormalizePathWithoutTrailingSlash(expanded_fs_path);
                 const std::filesystem::path target_p(normalized);
-                const std::wstring parent_dir = target_p.parent_path().wstring();
+                const bool is_drive_root =
+                    (normalized.size() == 3 && std::iswalpha(normalized[0]) != 0 &&
+                     normalized[1] == L':' && (normalized[2] == L'\\' || normalized[2] == L'/'));
+                const std::wstring parent_dir = is_drive_root
+                                                    ? L"shell:MyComputerFolder"
+                                                    : target_p.parent_path().wstring();
                 CloseStartMenu(true, false);
                 if (ctx_.eventBus != nullptr && !parent_dir.empty()) {
                     events::RequestNavigateAndSelectEvent nav{};
@@ -2316,6 +2301,143 @@ private:
                 }
             };
             menu_items.push_back(std::move(loc_it));
+        }
+
+        if (ctx_.pinnedMgr != nullptr) {
+            menu_items.push_back(ui::PopupMenuItem::Separator());
+
+            {
+                ui::PopupMenuItem pin_it{};
+                pin_it.label = is_pinned_start
+                    ? (is_en ? L"Unpin from Start" : ZhUiC(L"从开始菜单取消固定"))
+                    : (is_en ? L"Pin to Start" : ZhUiC(L"固定到开始菜单"));
+                pin_it.icon = is_pinned_start ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin;
+                pin_it.on_invoke = [this, lifetime, entry_copy, pin_target, is_pinned_start]() {
+                    if (!lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
+                        ctx_.pinnedMgr == nullptr) {
+                        return;
+                    }
+                    if (is_pinned_start) {
+                        if (!ctx_.pinnedMgr->UnpinItem(events::PinTargetArea::StartMenu, entry_copy.action_path)) {
+                            (void)ctx_.pinnedMgr->UnpinItem(events::PinTargetArea::StartMenu, pin_target);
+                        }
+                    } else {
+                        (void)ctx_.pinnedMgr->PinItem(
+                            events::PinTargetArea::StartMenu,
+                            entry_copy.action_path,
+                            entry_copy.name);
+                    }
+                };
+                menu_items.push_back(std::move(pin_it));
+            }
+
+            if (can_pin_taskbar) {
+                ui::PopupMenuItem tb_it{};
+                tb_it.label = is_pinned_taskbar
+                    ? (is_en ? L"Unpin from taskbar" : ZhUiC(L"从任务栏取消固定"))
+                    : (is_en ? L"Pin to taskbar" : ZhUiC(L"固定到任务栏"));
+                tb_it.icon = is_pinned_taskbar ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin;
+                tb_it.on_invoke = [this, lifetime, entry_copy, pin_target, is_pinned_taskbar]() {
+                    if (!lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
+                        ctx_.pinnedMgr == nullptr) {
+                        return;
+                    }
+                    if (is_pinned_taskbar) {
+                        if (!ctx_.pinnedMgr->UnpinItem(events::PinTargetArea::Taskbar, entry_copy.action_path)) {
+                            (void)ctx_.pinnedMgr->UnpinItem(events::PinTargetArea::Taskbar, pin_target);
+                        }
+                    } else {
+                        (void)ctx_.pinnedMgr->PinItem(
+                            events::PinTargetArea::Taskbar,
+                            entry_copy.action_path,
+                            entry_copy.name);
+                    }
+                };
+                menu_items.push_back(std::move(tb_it));
+            }
+        }
+
+        if (has_properties || can_uninstall) {
+            menu_items.push_back(ui::PopupMenuItem::Separator());
+
+            if (can_uninstall) {
+                ui::PopupMenuItem uninstall_it{};
+                uninstall_it.label = is_en ? L"Uninstall" : ZhUiC(L"卸载");
+                uninstall_it.icon = core::FluentIconGlyph::Delete;
+                uninstall_it.on_invoke = [this, lifetime, entry_copy, is_uwp, is_en]() {
+                    if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    CloseStartMenu(true, false);
+                    if (is_uwp && !entry_copy.action_path.empty()) {
+                        const std::wstring app_name =
+                            entry_copy.name.empty() ? entry_copy.action_path : entry_copy.name;
+                        const std::wstring prompt = is_en
+                            ? (L"Uninstall \"" + app_name + L"\" and its related info?")
+                            : (std::wstring(ZhUiC(L"确定要卸载 \"")) + app_name + std::wstring(ZhUiC(L"\" 及其相关信息吗？")));
+                        const std::wstring title = is_en ? L"Uninstall" : std::wstring(ZhUiC(L"卸载应用"));
+                        if (::MessageBoxW(
+                                nullptr,
+                                prompt.c_str(),
+                                title.c_str(),
+                                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES) {
+                            auto* event_bus = ctx_.eventBus;
+                            auto* pinned_mgr = ctx_.pinnedMgr;
+                            auto* app_catalog = ctx_.appCatalog;
+                            const std::wstring aumid_copy = entry_copy.action_path;
+                            os::ProcessLauncher::UninstallUwpByAumidAsync(
+                                aumid_copy,
+                                [lifetime, event_bus, pinned_mgr, app_catalog, aumid_copy]() {
+                                    if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+                                        return;
+                                    }
+                                    if (event_bus != nullptr && pinned_mgr != nullptr) {
+                                        event_bus->PostCallbackToMainThread([lifetime, pinned_mgr, aumid_copy]() {
+                                            if (lifetime && lifetime->alive.load(std::memory_order_acquire)) {
+                                                (void)pinned_mgr->UnpinItem(
+                                                    events::PinTargetArea::StartMenu, aumid_copy);
+                                                (void)pinned_mgr->UnpinItem(
+                                                    events::PinTargetArea::Taskbar, aumid_copy);
+                                            }
+                                        });
+                                    }
+                                    if (app_catalog != nullptr) {
+                                        app_catalog->RequestRefresh();
+                                    }
+                                });
+                        }
+                    } else {
+                        os::ProcessLauncher::OpenProgramsAndFeaturesAsync();
+                    }
+                };
+                menu_items.push_back(std::move(uninstall_it));
+            }
+
+            if (has_properties) {
+                ui::PopupMenuItem prop_it{};
+                prop_it.label = is_uwp ? (is_en ? L"App settings" : ZhUiC(L"应用设置"))
+                                       : (is_en ? L"Properties" : ZhUiC(L"属性"));
+                prop_it.icon = is_uwp ? core::FluentIconGlyph::Settings
+                                      : core::FluentIconGlyph::Properties;
+                prop_it.on_invoke = [this, lifetime, is_uwp, expanded_fs_path]() {
+                    if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    CloseStartMenu(true, false);
+                    if (is_uwp) {
+                        os::ProcessLauncher::OpenUriAsync(L"ms-settings:appsfeatures");
+                    } else if (!expanded_fs_path.empty()) {
+                        if (ctx_.fileOpEngine != nullptr) {
+                            ctx_.fileOpEngine->ShowNativePropertiesDialogAsync({expanded_fs_path}, nullptr);
+                        } else if (ctx_.threadPool != nullptr && ctx_.threadPool->IsRunning()) {
+                            ctx_.threadPool->SubmitSta([expanded_fs_path]() {
+                                ::SHObjectProperties(nullptr, SHOP_FILEPATH, expanded_fs_path.c_str(), nullptr);
+                            });
+                        }
+                    }
+                };
+                menu_items.push_back(std::move(prop_it));
+            }
         }
 
         ui::PopupMenuPlacement placement{};

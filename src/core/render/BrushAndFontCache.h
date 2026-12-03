@@ -405,6 +405,12 @@ public:
         float logo_size_dip = 18.5f,
         bool brighten_active = false);
 
+    // Draws the modern Fluent magnifying glass search logo using cached accent gradient/solid brushes.
+    void DrawLauncherSearchLogo(
+        ID2D1RenderTarget* render_target,
+        const RectF& bounds_dip,
+        float logo_size_dip = 32.0f);
+
     // Draws a modern Windows 11 24H2 horizontal pill vector battery (~23.5 x 11.0 DIP)
     // with translucent inner track, proportional rounded fill bar, and crisp AC bolt badge.
     void DrawModernBatteryIcon(
@@ -485,6 +491,9 @@ private:
 
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> battery_bolt_geometry_;
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> battery_bolt_cutout_geometry_;
+    Microsoft::WRL::ComPtr<ID2D1StrokeStyle> round_cap_stroke_style_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> launcher_search_gradient_brush_;
+    uint32_t launcher_search_gradient_accent_key_{0};
 };
 
 } // namespace liteshell::core

@@ -240,6 +240,9 @@ void BrushAndFontCache::Shutdown() noexcept {
     cjk_font_fallback_.Reset();
     battery_bolt_geometry_.Reset();
     battery_bolt_cutout_geometry_.Reset();
+    round_cap_stroke_style_.Reset();
+    launcher_search_gradient_brush_.Reset();
+    launcher_search_gradient_accent_key_ = 0;
 }
 
 void BrushAndFontCache::ComputeRoleColors(
@@ -348,6 +351,8 @@ void BrushAndFontCache::UpdateFromTheme(const ResolvedTheme& theme) {
     } else {
         previous_solid_brushes_.clear();
     }
+    launcher_search_gradient_brush_.Reset();
+    launcher_search_gradient_accent_key_ = 0;
 
     if (typography_changed) {
         previous_semantic_formats_ = semantic_formats_;
@@ -410,6 +415,8 @@ bool BrushAndFontCache::RecreateDeviceResources() {
         const ColorRgba color = UnpackColorKey(packed_key);
         (void)shared_ctx->CreateSolidColorBrush(ToD2DColor(color), &brush_ptr);
     }
+    launcher_search_gradient_brush_.Reset();
+    launcher_search_gradient_accent_key_ = 0;
 
     return true;
 }
@@ -1220,6 +1227,135 @@ void BrushAndFontCache::DrawWindowsStartLogoShaded(
     render_target->FillRoundedRectangle(
         D2D1::RoundedRect(D2D1::RectF(x1, y1, x1 + pane, y1 + pane), radius, radius),
         br_br);
+}
+
+void BrushAndFontCache::DrawLauncherSearchLogo(
+    ID2D1RenderTarget* render_target,
+    const RectF& bounds_dip,
+    float logo_size_dip) {
+    if (render_target == nullptr || bounds_dip.IsEmpty()) {
+        return;
+    }
+
+    ColorRgba base_accent = GetBrushColor(ThemeBrushRole::Accent);
+    if (base_accent.a <= 0.01f) {
+        base_accent = ColorRgba::FromBytes(0, 120, 212, 255);
+    }
+    const uint32_t accent_key = PackColorKey(base_accent);
+
+    ComPtr<ID2D1StrokeStyle> round_stroke;
+    ComPtr<ID2D1LinearGradientBrush> grad_brush;
+    {
+        std::shared_lock lock(cache_mutex_);
+        round_stroke = round_cap_stroke_style_;
+        if (launcher_search_gradient_brush_ && launcher_search_gradient_accent_key_ == accent_key) {
+            grad_brush = launcher_search_gradient_brush_;
+        }
+    }
+
+    if (render_engine_ != nullptr) {
+        ID2D1Factory1* factory = render_engine_->GetD2DFactory();
+        if (factory != nullptr && !round_stroke) {
+            ComPtr<ID2D1StrokeStyle> built_stroke;
+            const D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+                D2D1_CAP_STYLE_ROUND,
+                D2D1_CAP_STYLE_ROUND,
+                D2D1_CAP_STYLE_ROUND,
+                D2D1_LINE_JOIN_ROUND);
+            (void)factory->CreateStrokeStyle(props, nullptr, 0, &built_stroke);
+            if (built_stroke) {
+                std::unique_lock lock(cache_mutex_);
+                if (!round_cap_stroke_style_) {
+                    round_cap_stroke_style_ = std::move(built_stroke);
+                }
+                round_stroke = round_cap_stroke_style_;
+            }
+        }
+
+        if (!grad_brush) {
+            ComPtr<ID2D1LinearGradientBrush> built_grad;
+            {
+                auto device_lock = render_engine_->AcquireDeviceLock();
+                ID2D1DeviceContext* shared_ctx = device_lock.GetSharedD2DContext();
+                if (shared_ctx != nullptr) {
+                    // Match Win11 Start logo tonal range: crisp bright top-left -> rich bottom-right accent.
+                    const D2D1_GRADIENT_STOP stops[3] = {
+                        {0.00f, ToD2DColor(LightenColor(base_accent, 0.34f))},
+                        {0.55f, ToD2DColor(LightenColor(base_accent, 0.12f))},
+                        {1.00f, ToD2DColor(DarkenColor(base_accent, 0.06f))},
+                    };
+                    ComPtr<ID2D1GradientStopCollection> stop_col;
+                    if (SUCCEEDED(shared_ctx->CreateGradientStopCollection(
+                            stops,
+                            3,
+                            D2D1_GAMMA_2_2,
+                            D2D1_EXTEND_MODE_CLAMP,
+                            &stop_col)) &&
+                        stop_col) {
+                        const D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES grad_props =
+                            D2D1::LinearGradientBrushProperties(
+                                D2D1::Point2F(0.0f, 0.0f),
+                                D2D1::Point2F(1.0f, 1.0f));
+                        (void)shared_ctx->CreateLinearGradientBrush(
+                            grad_props,
+                            stop_col.Get(),
+                            &built_grad);
+                    }
+                }
+            }
+
+            if (built_grad) {
+                std::unique_lock lock(cache_mutex_);
+                launcher_search_gradient_brush_ = built_grad;
+                launcher_search_gradient_accent_key_ = accent_key;
+                grad_brush = std::move(built_grad);
+            }
+        }
+    }
+
+    const float total_size = std::clamp(logo_size_dip, 10.0f, 256.0f);
+    const PointF center = bounds_dip.Center();
+    const float x0 = center.x - total_size * 0.5f;
+    const float y0 = center.y - total_size * 0.5f;
+
+    const float cx = x0 + total_size * 0.43f;
+    const float cy = y0 + total_size * 0.43f;
+    const float r_outer = total_size * 0.355f;
+    const float ring_w = (std::max)(1.5f, total_size * 0.105f);
+    const float r_mid = r_outer - ring_w * 0.5f;
+
+    constexpr float kInvSqrt2 = 0.70710678f;
+    const float hx0 = cx + r_mid * kInvSqrt2;
+    const float hy0 = cy + r_mid * kInvSqrt2;
+    const float hx1 = x0 + total_size * 0.865f;
+    const float hy1 = y0 + total_size * 0.865f;
+    const float handle_w = (std::max)(1.8f, total_size * 0.118f);
+
+    ID2D1Brush* frame_brush = nullptr;
+    if (grad_brush) {
+        grad_brush->SetStartPoint(D2D1::Point2F(x0 + total_size * 0.08f, y0 + total_size * 0.08f));
+        grad_brush->SetEndPoint(D2D1::Point2F(x0 + total_size * 0.90f, y0 + total_size * 0.90f));
+        frame_brush = grad_brush.Get();
+    } else {
+        frame_brush = GetBrush(ThemeBrushRole::Accent);
+    }
+    if (frame_brush == nullptr) {
+        return;
+    }
+
+    // 1. Clean rounded magnifying glass handle
+    render_target->DrawLine(
+        D2D1::Point2F(hx0, hy0),
+        D2D1::Point2F(hx1, hy1),
+        frame_brush,
+        handle_w,
+        round_stroke.Get());
+
+    // 2. Crisp open Fluent accent ring (lets the real Mica/Acrylic surface shine cleanly through)
+    render_target->DrawEllipse(
+        D2D1::Ellipse(D2D1::Point2F(cx, cy), r_mid, r_mid),
+        frame_brush,
+        ring_w);
 }
 
 void BrushAndFontCache::DrawModernBatteryIcon(

@@ -607,7 +607,7 @@ void AppendBuiltinCommands(std::vector<SearchItem>& out_items) {
     settings_cmd.name = std::wstring(TrZhEn(L"设置 LiteShell", L"LiteShell Settings"));
     settings_cmd.alt_name = is_en ? L"设置 LiteShell" : L"LiteShell Settings";
     settings_cmd.pinyin = (lang == Language::ZhTW) ? L"SheDingLiteShell" : L"SheZhiLiteShell";
-    settings_cmd.keywords = L"settings config preferences shell shezhi sheding";
+    settings_cmd.keywords = L"liteshell settings config preferences shell shezhi sheding";
     settings_cmd.type = AppItemType::Command;
     settings_cmd.action_path = L"internal://settings";
     settings_cmd.icon_id = 0xE713;
@@ -617,17 +617,17 @@ void AppendBuiltinCommands(std::vector<SearchItem>& out_items) {
     uninstall_cmd.name = std::wstring(TrZhEn(L"卸载 LiteShell", L"Uninstall LiteShell"));
     uninstall_cmd.alt_name = is_en ? L"卸载 LiteShell" : L"Uninstall LiteShell";
     uninstall_cmd.pinyin = L"XieZaiLiteShell";
-    uninstall_cmd.keywords = L"uninstall remove restore explorer xiezai";
+    uninstall_cmd.keywords = L"liteshell uninstall remove restore explorer xiezai";
     uninstall_cmd.type = AppItemType::Command;
     uninstall_cmd.action_path = L"internal://uninstall";
     uninstall_cmd.icon_id = 0xE74D;
     out_items.push_back(std::move(uninstall_cmd));
 
     SearchItem refresh_cmd;
-    refresh_cmd.name = std::wstring(TrZhEn(L"刷新 LiteLauncher", L"Refresh LiteLauncher"));
-    refresh_cmd.alt_name = is_en ? L"刷新 LiteLauncher" : L"Refresh LiteLauncher";
-    refresh_cmd.pinyin = L"ShuaXinLiteLauncher";
-    refresh_cmd.keywords = L"refresh reload";
+    refresh_cmd.name = std::wstring(TrZhEn(L"刷新 LiteShell 搜索索引", L"Refresh LiteShell Search Index"));
+    refresh_cmd.alt_name = is_en ? L"刷新 LiteShell 搜索索引" : L"Refresh LiteShell Search Index";
+    refresh_cmd.pinyin = L"ShuaXinLiteShellSouSuoSuoYin";
+    refresh_cmd.keywords = L"liteshell refresh reload search index reindex rebuild sousuo suoyin chongjian";
     refresh_cmd.type = AppItemType::Command;
     refresh_cmd.action_path = L"internal://refresh";
     refresh_cmd.icon_id = 0xE72C;

@@ -27,18 +27,21 @@ class AppCatalogBridge {
 public:
     using SnapshotFn = std::function<void(std::vector<CatalogAppEntry>& out_entries, bool& out_indexing)>;
     using LaunchFn = std::function<void(const CatalogAppEntry& entry, bool as_admin)>;
+    using RefreshFn = std::function<void()>;
     using UpdatedCallback = std::function<void()>;
 
-    void BindProvider(SnapshotFn snapshot_fn, LaunchFn launch_fn) {
+    void BindProvider(SnapshotFn snapshot_fn, LaunchFn launch_fn, RefreshFn refresh_fn = {}) {
         std::lock_guard<std::mutex> lock(mutex_);
         snapshot_fn_ = std::move(snapshot_fn);
         launch_fn_ = std::move(launch_fn);
+        refresh_fn_ = std::move(refresh_fn);
     }
 
     void UnbindProvider() noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
         snapshot_fn_ = nullptr;
         launch_fn_ = nullptr;
+        refresh_fn_ = nullptr;
     }
 
     bool QueryInstalledApps(std::vector<CatalogAppEntry>& out_entries, bool& out_indexing) const {
@@ -67,6 +70,17 @@ public:
         }
     }
 
+    void RequestRefresh() const {
+        RefreshFn fn;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            fn = refresh_fn_;
+        }
+        if (fn) {
+            fn();
+        }
+    }
+
     void SetOnCatalogUpdated(UpdatedCallback cb) {
         std::lock_guard<std::mutex> lock(mutex_);
         on_updated_ = std::move(cb);
@@ -87,6 +101,7 @@ private:
     mutable std::mutex mutex_;
     SnapshotFn snapshot_fn_;
     LaunchFn launch_fn_;
+    RefreshFn refresh_fn_;
     UpdatedCallback on_updated_;
 };
 

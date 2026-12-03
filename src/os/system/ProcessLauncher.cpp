@@ -3,8 +3,12 @@
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
 
+#include <appmodel.h>
+#include <chrono>
 #include <cwctype>
+#include <mutex>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 #include <winrt/Windows.ApplicationModel.Core.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -3102,6 +3106,490 @@ void ProcessLauncher::OpenFileLocationAsync(std::wstring file_path) {
     }
 }
 
+void ProcessLauncher::OpenProgramsAndFeaturesAsync() {
+    LaunchRequest req{};
+    req.target = L"appwiz.cpl";
+    req.kind = LaunchTargetKind::Win32App;
+    LaunchAsync(std::move(req));
+}
+
+namespace {
+
+[[nodiscard]] std::wstring NormalizePathLower(std::wstring_view raw) {
+    raw = TrimWideWhitespace(raw);
+    while (raw.size() >= 2 && raw.front() == L'"' && raw.back() == L'"') {
+        raw.remove_prefix(1);
+        raw.remove_suffix(1);
+        raw = TrimWideWhitespace(raw);
+    }
+    if (raw.empty()) {
+        return {};
+    }
+
+    std::wstring expanded = ProcessLauncher::ExpandEnvStrings(raw);
+    std::wstring out;
+    out.reserve(expanded.size());
+    const bool is_unc = expanded.size() >= 2 &&
+                        (expanded[0] == L'\\' || expanded[0] == L'/') &&
+                        (expanded[1] == L'\\' || expanded[1] == L'/');
+    for (wchar_t ch : expanded) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+        if (ch == L'\\' && !out.empty() && out.back() == L'\\') {
+            if (!(is_unc && out.size() == 1)) {
+                continue;
+            }
+        }
+        out.push_back(static_cast<wchar_t>(::towlower(ch)));
+    }
+    while (out.size() > 3 && out.back() == L'\\') {
+        out.pop_back();
+    }
+    return out;
+}
+
+[[nodiscard]] bool IsDriveOrUncPathLower(std::wstring_view p) noexcept {
+    if (p.size() >= 3 && p[0] >= L'a' && p[0] <= L'z' && p[1] == L':' && p[2] == L'\\') {
+        return true;
+    }
+    return p.size() >= 5 && p[0] == L'\\' && p[1] == L'\\';
+}
+
+[[nodiscard]] bool IsUnderPathPrefixLower(std::wstring_view path, std::wstring_view prefix) noexcept {
+    if (prefix.empty() || path.size() < prefix.size()) {
+        return false;
+    }
+    if (path.compare(0, prefix.size(), prefix) != 0) {
+        return false;
+    }
+    return path.size() == prefix.size() || path[prefix.size()] == L'\\';
+}
+
+[[nodiscard]] const std::wstring& GetWindowsRootLower() {
+    static const std::wstring s_win_root = []() {
+        wchar_t buf[MAX_PATH + 1]{};
+        const UINT len = ::GetWindowsDirectoryW(buf, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH) {
+            return std::wstring(L"c:\\windows");
+        }
+        return NormalizePathLower(std::wstring_view(buf, len));
+    }();
+    return s_win_root;
+}
+
+[[nodiscard]] const std::unordered_set<std::wstring>& GetGenericContainerDirsLower() {
+    static const std::unordered_set<std::wstring> s_dirs = []() {
+        std::unordered_set<std::wstring> dirs;
+        auto add_env = [&](const wchar_t* expr) {
+            std::wstring p = NormalizePathLower(expr);
+            if (!p.empty()) {
+                dirs.insert(std::move(p));
+            }
+        };
+        add_env(L"%ProgramFiles%");
+        add_env(L"%ProgramFiles(x86)%");
+        add_env(L"%ProgramW6432%");
+        add_env(L"%CommonProgramFiles%");
+        add_env(L"%CommonProgramFiles(x86)%");
+        add_env(L"%CommonProgramW6432%");
+        add_env(L"%ProgramFiles%\\Common Files");
+        add_env(L"%ProgramFiles(x86)%\\Common Files");
+        add_env(L"%ProgramData%");
+        add_env(L"%ProgramData%\\Package Cache");
+        add_env(L"%USERPROFILE%");
+        add_env(L"%USERPROFILE%\\Desktop");
+        add_env(L"%USERPROFILE%\\Downloads");
+        add_env(L"%USERPROFILE%\\Documents");
+        add_env(L"%LOCALAPPDATA%");
+        add_env(L"%LOCALAPPDATA%\\Programs");
+        add_env(L"%LOCALAPPDATA%\\Temp");
+        add_env(L"%APPDATA%");
+        add_env(L"%PUBLIC%");
+        add_env(L"%PUBLIC%\\Desktop");
+        return dirs;
+    }();
+    return s_dirs;
+}
+
+[[nodiscard]] bool IsSafeSpecificAppRootDir(std::wstring_view norm_dir) {
+    if (!IsDriveOrUncPathLower(norm_dir)) {
+        return false;
+    }
+    // Reject drive roots like "c:\"
+    if (norm_dir.size() <= 3 && norm_dir[1] == L':') {
+        return false;
+    }
+    // Reject anything under Windows directory
+    if (IsUnderPathPrefixLower(norm_dir, GetWindowsRootLower())) {
+        return false;
+    }
+    // Reject Package Cache staging directories
+    if (norm_dir.find(L"\\package cache") != std::wstring_view::npos) {
+        return false;
+    }
+    const auto& generic_dirs = GetGenericContainerDirsLower();
+    if (generic_dirs.find(std::wstring(norm_dir)) != generic_dirs.end()) {
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] std::wstring ParentDirLower(std::wstring_view norm_path) {
+    const size_t slash = norm_path.find_last_of(L'\\');
+    if (slash == std::wstring_view::npos || slash <= 2) {
+        return {};
+    }
+    return std::wstring(norm_path.substr(0, slash));
+}
+
+[[nodiscard]] std::wstring_view LeafNameLower(std::wstring_view norm_path) noexcept {
+    const size_t slash = norm_path.find_last_of(L'\\');
+    return (slash == std::wstring_view::npos) ? norm_path : norm_path.substr(slash + 1);
+}
+
+[[nodiscard]] bool IsUninstallerSubfolderName(std::wstring_view leaf) noexcept {
+    return leaf == L"uninstall" || leaf == L"uninst" || leaf == L"installer" || leaf == L"setup";
+}
+
+[[nodiscard]] bool IsGenericSystemUninstallerExe(std::wstring_view leaf) noexcept {
+    return leaf == L"msiexec.exe" || leaf == L"rundll32.exe" || leaf == L"cmd.exe" ||
+           leaf == L"powershell.exe" || leaf == L"pwsh.exe" || leaf == L"wscript.exe" ||
+           leaf == L"cscript.exe" || leaf == L"explorer.exe";
+}
+
+[[nodiscard]] std::wstring ExtractExeFromCommandLine(std::wstring_view cmd) {
+    cmd = TrimWideWhitespace(cmd);
+    if (cmd.empty()) {
+        return {};
+    }
+    if (cmd.front() == L'"') {
+        const size_t end_q = cmd.find(L'"', 1);
+        if (end_q != std::wstring_view::npos && end_q > 1) {
+            return NormalizePathLower(cmd.substr(1, end_q - 1));
+        }
+        return {};
+    }
+    std::wstring lower_cmd(cmd.size(), L'\0');
+    for (size_t i = 0; i < cmd.size(); ++i) {
+        lower_cmd[i] = static_cast<wchar_t>(::towlower(cmd[i]));
+    }
+    size_t pos = 0;
+    while ((pos = lower_cmd.find(L".exe", pos)) != std::wstring::npos) {
+        const size_t end = pos + 4;
+        if (end == lower_cmd.size() || lower_cmd[end] == L' ' || lower_cmd[end] == L'\t' ||
+            lower_cmd[end] == L',' || lower_cmd[end] == L';') {
+            return NormalizePathLower(cmd.substr(0, end));
+        }
+        pos = end;
+    }
+    return {};
+}
+
+[[nodiscard]] std::wstring ExtractPathFromDisplayIcon(std::wstring_view icon_val) {
+    icon_val = TrimWideWhitespace(icon_val);
+    if (icon_val.empty()) {
+        return {};
+    }
+    const size_t last_slash = icon_val.find_last_of(L"\\/");
+    const size_t last_comma = icon_val.find_last_of(L',');
+    if (last_comma != std::wstring_view::npos &&
+        (last_slash == std::wstring_view::npos || last_comma > last_slash)) {
+        std::wstring_view suffix = TrimWideWhitespace(icon_val.substr(last_comma + 1));
+        if (!suffix.empty()) {
+            size_t idx = (suffix.front() == L'-') ? 1 : 0;
+            bool all_digits = (idx < suffix.size());
+            for (; idx < suffix.size(); ++idx) {
+                if (suffix[idx] < L'0' || suffix[idx] > L'9') {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if (all_digits) {
+                icon_val = icon_val.substr(0, last_comma);
+            }
+        }
+    }
+    return NormalizePathLower(icon_val);
+}
+
+[[nodiscard]] std::wstring ReadRegStringValue(HKEY key, const wchar_t* value_name) {
+    DWORD type = 0;
+    DWORD byte_len = 0;
+    if (::RegQueryValueExW(key, value_name, nullptr, &type, nullptr, &byte_len) != ERROR_SUCCESS ||
+        (type != REG_SZ && type != REG_EXPAND_SZ) || byte_len < sizeof(wchar_t)) {
+        return {};
+    }
+    std::wstring buf(byte_len / sizeof(wchar_t), L'\0');
+    if (::RegQueryValueExW(
+            key,
+            value_name,
+            nullptr,
+            &type,
+            reinterpret_cast<LPBYTE>(buf.data()),
+            &byte_len) != ERROR_SUCCESS) {
+        return {};
+    }
+    while (!buf.empty() && buf.back() == L'\0') {
+        buf.pop_back();
+    }
+    return buf;
+}
+
+[[nodiscard]] DWORD ReadRegDwordValue(HKEY key, const wchar_t* value_name, DWORD fallback = 0) noexcept {
+    DWORD type = 0;
+    DWORD value = 0;
+    DWORD byte_len = sizeof(value);
+    if (::RegQueryValueExW(
+            key,
+            value_name,
+            nullptr,
+            &type,
+            reinterpret_cast<LPBYTE>(&value),
+            &byte_len) == ERROR_SUCCESS &&
+        type == REG_DWORD) {
+        return value;
+    }
+    return fallback;
+}
+
+struct UninstallRegistrySnapshot {
+    std::unordered_set<std::wstring> exact_exes;
+    std::vector<std::wstring> install_root_prefixes; // normalized lowercase ending with '\'
+    std::chrono::steady_clock::time_point refreshed_at{};
+    bool valid = false;
+};
+
+void PopulateUninstallSnapshotFromHive(
+    HKEY root_hive,
+    REGSAM wow_flags,
+    std::unordered_set<std::wstring>& exact_exes,
+    std::unordered_set<std::wstring>& root_dirs) {
+    HKEY uninstall_key = nullptr;
+    if (::RegOpenKeyExW(
+            root_hive,
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+            0,
+            KEY_READ | wow_flags,
+            &uninstall_key) != ERROR_SUCCESS ||
+        uninstall_key == nullptr) {
+        return;
+    }
+
+    auto add_dir_candidate = [&](const std::wstring& dir) {
+        if (IsSafeSpecificAppRootDir(dir)) {
+            root_dirs.insert(dir + L"\\");
+        }
+    };
+
+    wchar_t subkey_name[256]{};
+    for (DWORD idx = 0;; ++idx) {
+        DWORD name_len = static_cast<DWORD>(std::size(subkey_name));
+        const LONG enum_rc = ::RegEnumKeyExW(
+            uninstall_key, idx, subkey_name, &name_len, nullptr, nullptr, nullptr, nullptr);
+        if (enum_rc == ERROR_NO_MORE_ITEMS) {
+            break;
+        }
+        if (enum_rc != ERROR_SUCCESS) {
+            continue;
+        }
+
+        HKEY app_key = nullptr;
+        if (::RegOpenKeyExW(
+                uninstall_key, subkey_name, 0, KEY_READ | wow_flags, &app_key) != ERROR_SUCCESS ||
+            app_key == nullptr) {
+            continue;
+        }
+
+        const bool is_system_component = (ReadRegDwordValue(app_key, L"SystemComponent", 0) != 0);
+        const bool is_no_remove = (ReadRegDwordValue(app_key, L"NoRemove", 0) != 0);
+        const bool is_windows_installer = (ReadRegDwordValue(app_key, L"WindowsInstaller", 0) != 0);
+        const std::wstring parent_key_name = ReadRegStringValue(app_key, L"ParentKeyName");
+        const std::wstring display_name = ReadRegStringValue(app_key, L"DisplayName");
+        const std::wstring uninstall_str = ReadRegStringValue(app_key, L"UninstallString");
+        const std::wstring quiet_uninstall_str = ReadRegStringValue(app_key, L"QuietUninstallString");
+
+        const bool is_visible_entry =
+            !is_system_component && !is_no_remove && parent_key_name.empty() &&
+            !display_name.empty() &&
+            (!uninstall_str.empty() || !quiet_uninstall_str.empty() || is_windows_installer);
+
+        if (is_visible_entry) {
+            // 1. InstallLocation
+            const std::wstring install_loc =
+                NormalizePathLower(ReadRegStringValue(app_key, L"InstallLocation"));
+            add_dir_candidate(install_loc);
+
+            // 2. DisplayIcon
+            const std::wstring icon_path =
+                ExtractPathFromDisplayIcon(ReadRegStringValue(app_key, L"DisplayIcon"));
+            if (IsDriveOrUncPathLower(icon_path) &&
+                !IsUnderPathPrefixLower(icon_path, GetWindowsRootLower()) &&
+                icon_path.find(L"\\package cache") == std::wstring::npos) {
+                if (icon_path.size() > 4 && icon_path.ends_with(L".exe")) {
+                    exact_exes.insert(icon_path);
+                }
+                const std::wstring icon_dir = ParentDirLower(icon_path);
+                add_dir_candidate(icon_dir);
+                if (IsUninstallerSubfolderName(LeafNameLower(icon_dir))) {
+                    add_dir_candidate(ParentDirLower(icon_dir));
+                }
+            }
+
+            // 3. UninstallString / QuietUninstallString executable directory
+            auto process_uninst_cmd = [&](const std::wstring& cmd_str) {
+                const std::wstring uninst_exe = ExtractExeFromCommandLine(cmd_str);
+                if (!IsDriveOrUncPathLower(uninst_exe) ||
+                    !uninst_exe.ends_with(L".exe") ||
+                    IsUnderPathPrefixLower(uninst_exe, GetWindowsRootLower()) ||
+                    uninst_exe.find(L"\\package cache") != std::wstring::npos ||
+                    IsGenericSystemUninstallerExe(LeafNameLower(uninst_exe))) {
+                    return;
+                }
+                const std::wstring uninst_dir = ParentDirLower(uninst_exe);
+                add_dir_candidate(uninst_dir);
+                if (IsUninstallerSubfolderName(LeafNameLower(uninst_dir))) {
+                    add_dir_candidate(ParentDirLower(uninst_dir));
+                }
+            };
+            process_uninst_cmd(uninstall_str);
+            process_uninst_cmd(quiet_uninstall_str);
+        }
+
+        ::RegCloseKey(app_key);
+    }
+
+    ::RegCloseKey(uninstall_key);
+}
+
+[[nodiscard]] bool IsProtectedSystemUwpPrefix(std::wstring_view aumid) noexcept {
+    static constexpr std::wstring_view kProtectedPrefixes[] = {
+        L"windows.immersivecontrolpanel_",
+        L"Microsoft.WindowsStore_",
+        L"Microsoft.SecHealthUI_",
+        L"Microsoft.DesktopAppInstaller_",
+        L"Microsoft.Windows.ShellExperienceHost_",
+        L"Microsoft.Windows.StartMenuExperienceHost_",
+        L"Microsoft.Windows.Search_",
+        L"Microsoft.Windows.CloudExperienceHost_",
+        L"Microsoft.Windows.ParentalControls_",
+        L"Microsoft.AccountsControl_",
+        L"Microsoft.BioEnrollment_",
+        L"Microsoft.CredDialogHost_",
+        L"Microsoft.LockApp_",
+        L"Microsoft.Win32WebViewHost_",
+        L"MicrosoftWindows.Client.",
+        L"Windows.PrintDialog_",
+        L"Windows.CBSPreview_",
+    };
+    for (std::wstring_view prefix : kProtectedPrefixes) {
+        if (StartsWithCaseInsensitive(aumid, prefix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool ProcessLauncher::IsWin32AppUninstallable(std::wstring_view exe_path) {
+    const std::wstring norm_exe = NormalizePathLower(exe_path);
+    if (!IsDriveOrUncPathLower(norm_exe) ||
+        norm_exe.size() <= 4 || !norm_exe.ends_with(L".exe") ||
+        IsUnderPathPrefixLower(norm_exe, GetWindowsRootLower())) {
+        return false;
+    }
+
+    static std::mutex s_cache_mutex;
+    static UninstallRegistrySnapshot s_snapshot;
+    constexpr auto kCacheTtl = std::chrono::seconds(15);
+
+    std::lock_guard<std::mutex> lock(s_cache_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (!s_snapshot.valid || (now - s_snapshot.refreshed_at) >= kCacheTtl) {
+        std::unordered_set<std::wstring> exact_exes;
+        std::unordered_set<std::wstring> root_dirs;
+        PopulateUninstallSnapshotFromHive(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, exact_exes, root_dirs);
+        PopulateUninstallSnapshotFromHive(HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, exact_exes, root_dirs);
+        PopulateUninstallSnapshotFromHive(HKEY_CURRENT_USER, KEY_WOW64_64KEY, exact_exes, root_dirs);
+        PopulateUninstallSnapshotFromHive(HKEY_CURRENT_USER, KEY_WOW64_32KEY, exact_exes, root_dirs);
+
+        s_snapshot.exact_exes = std::move(exact_exes);
+        s_snapshot.install_root_prefixes.assign(root_dirs.begin(), root_dirs.end());
+        s_snapshot.refreshed_at = now;
+        s_snapshot.valid = true;
+    }
+
+    if (s_snapshot.exact_exes.find(norm_exe) != s_snapshot.exact_exes.end()) {
+        return true;
+    }
+    for (const auto& root_prefix : s_snapshot.install_root_prefixes) {
+        if (norm_exe.size() > root_prefix.size() &&
+            norm_exe.compare(0, root_prefix.size(), root_prefix) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ProcessLauncher::IsUwpAppUninstallable(std::wstring_view aumid) {
+    aumid = TrimWideWhitespace(aumid);
+    if (aumid.empty() || IsProtectedSystemUwpPrefix(aumid)) {
+        return false;
+    }
+
+    const size_t bang = aumid.find(L'!');
+    if (bang == std::wstring_view::npos || bang == 0) {
+        return false;
+    }
+    const std::wstring family_name(aumid.substr(0, bang));
+
+    UINT32 count = 0;
+    UINT32 buffer_len = 0;
+    const LONG probe_rc =
+        ::GetPackagesByPackageFamily(family_name.c_str(), &count, nullptr, &buffer_len, nullptr);
+    if (probe_rc == ERROR_SUCCESS && count == 0) {
+        return false;
+    }
+    if (probe_rc != ERROR_INSUFFICIENT_BUFFER || count == 0 || buffer_len == 0) {
+        return false;
+    }
+
+    std::vector<PWSTR> full_names(count, nullptr);
+    std::vector<wchar_t> name_buf(buffer_len, L'\0');
+    const LONG rc = ::GetPackagesByPackageFamily(
+        family_name.c_str(), &count, full_names.data(), &buffer_len, name_buf.data());
+    if (rc != ERROR_SUCCESS || count == 0) {
+        return false;
+    }
+
+    const std::wstring& win_root = GetWindowsRootLower();
+    bool has_removable_package = false;
+    for (UINT32 i = 0; i < count; ++i) {
+        if (full_names[i] == nullptr) {
+            continue;
+        }
+        UINT32 path_len = 0;
+        const LONG path_probe = ::GetPackagePathByFullName(full_names[i], &path_len, nullptr);
+        if (path_probe != ERROR_INSUFFICIENT_BUFFER || path_len == 0) {
+            continue;
+        }
+        std::wstring pkg_path(path_len, L'\0');
+        if (::GetPackagePathByFullName(full_names[i], &path_len, pkg_path.data()) != ERROR_SUCCESS) {
+            continue;
+        }
+        while (!pkg_path.empty() && pkg_path.back() == L'\0') {
+            pkg_path.pop_back();
+        }
+        const std::wstring norm_pkg_path = NormalizePathLower(pkg_path);
+        if (!norm_pkg_path.empty() && !IsUnderPathPrefixLower(norm_pkg_path, win_root)) {
+            has_removable_package = true;
+            break;
+        }
+    }
+    return has_removable_package;
+}
+
 void ProcessLauncher::UninstallUwpByAumidAsync(
     std::wstring aumid, std::function<void()> on_complete) {
     if (aumid.empty()) {
@@ -3177,12 +3665,6 @@ void ProcessLauncher::UninstallUwpByAumidAsync(
                     } catch (...) {
                     }
                 }
-            } else {
-                // Fallback to System Installed Apps page for non-removable / protected inbox packages
-                LaunchRequest req{};
-                req.target = L"ms-settings:appsfeatures";
-                req.kind = LaunchTargetKind::UriScheme;
-                (void)LaunchSync(req);
             }
 
             winrt::clear_factory_cache();
