@@ -467,7 +467,7 @@ private:
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<IDWriteTextFormat>> custom_formats_;
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<IDWriteTextFormat>> previous_formats_;
 
-    inline static constexpr size_t kMaxCachedTextLayouts = 512;
+    inline static constexpr size_t kMaxCachedTextLayouts = 1024;
     struct CachedTextLayoutEntry {
         uint64_t key_hash{0};
         std::wstring text;

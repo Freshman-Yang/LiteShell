@@ -136,6 +136,10 @@ struct IconExtractionRequest {
     bool allow_content_thumbnail = true;
     bool suppress_auto_overlays = false;
     bool force_fresh_folder_thumbnail = false; // Internal hint: bypass stale Windows thumbcache on folder mutation
+    // Optional scoped cancellation token & owner dedup tag for breadth-on-demand viewports/pages.
+    std::shared_ptr<const std::atomic<uint64_t>> cancel_token;
+    uint64_t cancel_generation = 0;
+    uint64_t callback_owner_id = 0;
 };
 
 // Shared icon decode size (48x48 BGRA = 9 KB/icon) for Start Menu All Apps & Win+S Launcher.
@@ -189,7 +193,10 @@ public:
         const ShellNamespaceItem& item,
         uint32_t target_size_px,
         core::TextureCacheTier cache_tier = core::TextureCacheTier::Pinned,
-        IconReadyCallback on_ready = nullptr);
+        IconReadyCallback on_ready = nullptr,
+        std::shared_ptr<const std::atomic<uint64_t>> cancel_token = nullptr,
+        uint64_t cancel_generation = 0,
+        uint64_t callback_owner_id = 0);
 
     ID2D1Bitmap1* RequestIconAsync(
         const IconExtractionRequest& req,
@@ -318,6 +325,16 @@ private:
     void StartSlowIoWorkersIfNeeded();
     void StopSlowIoWorkers() noexcept;
     void SlowIoWorkerLoop();
+    void EnqueueCompletedUpload(
+        uint64_t gen,
+        uint64_t key_hash,
+        core::TextureCacheTier cache_tier,
+        std::wstring tracked_ext_lower,
+        uint64_t tracked_path_hash,
+        Result<core::CpuBitmapData>&& extracted,
+        std::shared_ptr<const std::atomic<uint64_t>> cancel_token,
+        uint64_t cancel_generation);
+    void DrainCompletedUploadsOnMainThread();
 
     core::TextureResourcePool* texture_pool_{nullptr};
     core::ThreadPool* thread_pool_{nullptr};
@@ -330,9 +347,28 @@ private:
     std::atomic<bool> initialized_{false};
     std::atomic<uint64_t> generation_token_{1};
 
+    struct PendingCallback {
+        uint64_t owner_id = 0;
+        IconReadyCallback callback;
+    };
+    struct CompletedIconUpload {
+        uint64_t gen = 0;
+        uint64_t key_hash = 0;
+        core::TextureCacheTier cache_tier = core::TextureCacheTier::DynamicLru;
+        std::wstring tracked_ext_lower;
+        uint64_t tracked_path_hash = 0;
+        Result<core::CpuBitmapData> extracted;
+        std::shared_ptr<const std::atomic<uint64_t>> cancel_token;
+        uint64_t cancel_generation = 0;
+    };
+
     std::mutex in_flight_mutex_;
-    std::unordered_map<uint64_t, std::vector<IconReadyCallback>> in_flight_callbacks_;
+    std::unordered_map<uint64_t, std::vector<PendingCallback>> in_flight_callbacks_;
     std::unordered_set<uint64_t> failed_keys_;
+
+    std::mutex completed_uploads_mutex_;
+    std::deque<CompletedIconUpload> completed_uploads_;
+    std::atomic<bool> upload_drain_scheduled_{false};
 
     std::mutex ext_keys_mutex_;
     std::unordered_map<std::wstring, std::vector<uint64_t>> ext_cached_keys_;

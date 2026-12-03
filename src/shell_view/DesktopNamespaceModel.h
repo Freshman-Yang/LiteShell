@@ -229,6 +229,10 @@ public:
 
     [[nodiscard]] std::vector<ShellNamespaceItem> GetItemsSnapshot() const;
 
+    // Lightweight snapshot of only the <=5 virtual desktop nodes (This PC, Recycle Bin, etc.),
+    // avoiding a deep copy of 10,000+ physical desktop items.
+    [[nodiscard]] std::vector<ShellNamespaceItem> GetVirtualItemsSnapshot() const;
+
     // Returns items sorted by the specified field and direction (virtual nodes always grouped first).
     [[nodiscard]] std::vector<ShellNamespaceItem> GetSortedItems(
         ShellSortField sort_field,
@@ -345,6 +349,9 @@ private:
 
     mutable std::shared_mutex items_mutex_;
     std::vector<ShellNamespaceItem> items_;
+    std::unordered_map<uint64_t, size_t> item_index_by_hash_;
+    ShellSortField items_sort_field_{ShellSortField::Name};
+    bool items_sort_ascending_{true};
 
     std::atomic<bool> recycle_bin_empty_{true};
     std::atomic<uint64_t> recycle_bin_count_{0};

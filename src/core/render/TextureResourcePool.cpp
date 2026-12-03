@@ -302,7 +302,11 @@ void TextureResourcePool::Shutdown() noexcept {
         placeholder_bitmap_.Reset();
         placeholder_gen_id_ = 0;
         pinned_pool_.clear();
+        pin_ref_counts_.clear();
         pinned_total_bytes_ = 0;
+        shared_type_order_.clear();
+        shared_type_pool_.clear();
+        shared_type_total_bytes_ = 0;
         lru_order_.clear();
         dynamic_pool_.clear();
         dynamic_total_bytes_ = 0;
@@ -389,7 +393,7 @@ ID2D1Bitmap1* TextureResourcePool::FindTexture(uint64_t key_hash) {
 
     const uint64_t active_gen = render_engine_->GetDeviceGenerationId();
 
-    // Fast path: check Pinned Pool under shared lock
+    // Fast path: check Pinned Pool & SharedTypeIcon Pool under shared lock (zero write contention)
     {
         std::shared_lock lock(pool_mutex_);
         auto pinned_it = pinned_pool_.find(key_hash);
@@ -397,6 +401,12 @@ ID2D1Bitmap1* TextureResourcePool::FindTexture(uint64_t key_hash) {
             pinned_it->second.bitmap &&
             pinned_it->second.bitmap_gen_id == active_gen) {
             return pinned_it->second.bitmap.Get();
+        }
+        auto shared_it = shared_type_pool_.find(key_hash);
+        if (shared_it != shared_type_pool_.end() &&
+            shared_it->second.bitmap &&
+            shared_it->second.bitmap_gen_id == active_gen) {
+            return shared_it->second.bitmap.Get();
         }
         if (app_icon_pool_.find(key_hash) == app_icon_pool_.end() &&
             dynamic_pool_.find(key_hash) == dynamic_pool_.end()) {
@@ -545,6 +555,34 @@ ID2D1Bitmap1* TextureResourcePool::PutTextureFromPixels(
 
         pinned_pool_[key_hash] = std::move(entry);
         pinned_total_bytes_ += byte_size;
+        return raw_ptr;
+    }
+
+    if (tier == TextureCacheTier::SharedTypeIcon) {
+        auto existing = shared_type_pool_.find(key_hash);
+        if (existing != shared_type_pool_.end()) {
+            shared_type_total_bytes_ = (shared_type_total_bytes_ >= existing->second.byte_size)
+                                           ? (shared_type_total_bytes_ - existing->second.byte_size)
+                                           : 0;
+            existing->second.width = cpu_data.width;
+            existing->second.height = cpu_data.height;
+            existing->second.byte_size = byte_size;
+            existing->second.bitmap_gen_id = created_gen_id;
+            existing->second.bitmap = std::move(gpu_bitmap);
+            shared_type_total_bytes_ += byte_size;
+        } else {
+            PinnedEntry entry{};
+            entry.key_hash = key_hash;
+            entry.width = cpu_data.width;
+            entry.height = cpu_data.height;
+            entry.byte_size = byte_size;
+            entry.bitmap_gen_id = created_gen_id;
+            entry.bitmap = std::move(gpu_bitmap);
+            shared_type_order_.push_back(key_hash);
+            shared_type_pool_.emplace(key_hash, std::move(entry));
+            shared_type_total_bytes_ += byte_size;
+            EvictSharedTypeIfNeededLocked();
+        }
         return raw_ptr;
     }
 
@@ -1091,6 +1129,12 @@ void TextureResourcePool::InvalidateKey(uint64_t key_hash) noexcept {
     (void)EvictDynamic(key_hash);
     {
         std::unique_lock lock(pool_mutex_);
+        if (auto shared_it = shared_type_pool_.find(key_hash); shared_it != shared_type_pool_.end()) {
+            shared_type_total_bytes_ = (shared_type_total_bytes_ >= shared_it->second.byte_size)
+                                           ? (shared_type_total_bytes_ - shared_it->second.byte_size)
+                                           : 0;
+            shared_type_pool_.erase(shared_it);
+        }
         if (auto app_it = app_icon_pool_.find(key_hash); app_it != app_icon_pool_.end()) {
             app_icon_total_bytes_ = (app_icon_total_bytes_ >= app_it->second.byte_size)
                                         ? (app_icon_total_bytes_ - app_it->second.byte_size)
@@ -1203,6 +1247,80 @@ size_t TextureResourcePool::UnpinTextures(
         EvictLruIfNeededLocked();
     }
     return unpinned_count;
+}
+
+void TextureResourcePool::AcquirePinRefs(std::span<const uint64_t> key_hashes) {
+    if (key_hashes.empty()) {
+        return;
+    }
+    std::unique_lock lock(pool_mutex_);
+    const uint64_t active_gen = (render_engine_ != nullptr) ? render_engine_->GetDeviceGenerationId() : 0;
+    for (uint64_t key_hash : key_hashes) {
+        if (key_hash == 0) {
+            continue;
+        }
+        ++pin_ref_counts_[key_hash];
+        // Promote warm DynamicLru hit into Pinned Pool so back-and-forth page flips reuse bitmaps directly.
+        if (pinned_pool_.find(key_hash) == pinned_pool_.end()) {
+            auto dyn_it = dynamic_pool_.find(key_hash);
+            if (dyn_it != dynamic_pool_.end() &&
+                dyn_it->second.bitmap &&
+                dyn_it->second.bitmap_gen_id == active_gen) {
+                DynamicLruEntry promoted = std::move(dyn_it->second);
+                dynamic_total_bytes_ = (dynamic_total_bytes_ >= promoted.byte_size)
+                                           ? (dynamic_total_bytes_ - promoted.byte_size)
+                                           : 0;
+                lru_order_.erase(promoted.lru_iterator);
+                dynamic_pool_.erase(dyn_it);
+
+                PinnedEntry pin{};
+                pin.key_hash = promoted.key_hash;
+                pin.width = promoted.width;
+                pin.height = promoted.height;
+                pin.byte_size = promoted.byte_size;
+                pin.bitmap_gen_id = promoted.bitmap_gen_id;
+                pin.bitmap = std::move(promoted.bitmap);
+                pin.source_path = std::move(promoted.source_path);
+                pinned_total_bytes_ += pin.byte_size;
+                pinned_pool_.emplace(key_hash, std::move(pin));
+            }
+        }
+    }
+}
+
+size_t TextureResourcePool::ReleasePinRefs(
+    std::span<const uint64_t> key_hashes,
+    bool move_to_dynamic) {
+    if (key_hashes.empty()) {
+        return 0;
+    }
+
+    std::vector<uint64_t> keys_to_unpin;
+    keys_to_unpin.reserve(key_hashes.size());
+    {
+        std::unique_lock lock(pool_mutex_);
+        for (uint64_t key_hash : key_hashes) {
+            if (key_hash == 0) {
+                continue;
+            }
+            auto ref_it = pin_ref_counts_.find(key_hash);
+            if (ref_it == pin_ref_counts_.end()) {
+                keys_to_unpin.push_back(key_hash);
+                continue;
+            }
+            if (ref_it->second <= 1u) {
+                pin_ref_counts_.erase(ref_it);
+                keys_to_unpin.push_back(key_hash);
+            } else {
+                --ref_it->second;
+            }
+        }
+    }
+
+    if (keys_to_unpin.empty()) {
+        return 0;
+    }
+    return UnpinTextures(keys_to_unpin, move_to_dynamic);
 }
 
 size_t TextureResourcePool::RetainPinnedKeys(
@@ -1326,6 +1444,25 @@ void TextureResourcePool::EvictAppIconLruIfNeededLocked() noexcept {
     }
 }
 
+void TextureResourcePool::EvictSharedTypeIfNeededLocked() noexcept {
+    while (!shared_type_order_.empty() &&
+           (shared_type_pool_.size() > max_shared_type_items_ ||
+            shared_type_total_bytes_ > max_shared_type_bytes_)) {
+        if (shared_type_pool_.size() <= 1) {
+            break;
+        }
+        const uint64_t oldest_key = shared_type_order_.front();
+        shared_type_order_.pop_front();
+        auto it = shared_type_pool_.find(oldest_key);
+        if (it != shared_type_pool_.end()) {
+            shared_type_total_bytes_ = (shared_type_total_bytes_ >= it->second.byte_size)
+                                           ? (shared_type_total_bytes_ - it->second.byte_size)
+                                           : 0;
+            shared_type_pool_.erase(it);
+        }
+    }
+}
+
 void TextureResourcePool::TrimDynamicPool(size_t target_bytes) noexcept {
     if (target_bytes == 0) {
         std::lock_guard lock(in_flight_mutex_);
@@ -1429,6 +1566,21 @@ void TextureResourcePool::OnDeviceLostRecovered(uint64_t /*new_generation_id*/) 
     {
         std::unique_lock lock(pool_mutex_);
         const uint64_t active_gen_id = render_engine_->GetDeviceGenerationId();
+
+        // Purge SharedTypeIcon bitmaps bound to any previous lost device generation.
+        for (auto it = shared_type_pool_.begin(); it != shared_type_pool_.end();) {
+            if (!it->second.bitmap || it->second.bitmap_gen_id != active_gen_id) {
+                shared_type_total_bytes_ = (shared_type_total_bytes_ >= it->second.byte_size)
+                                               ? (shared_type_total_bytes_ - it->second.byte_size)
+                                               : 0;
+                it = shared_type_pool_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (shared_type_pool_.empty()) {
+            shared_type_order_.clear();
+        }
 
         // Purge AppIcon LRU bitmaps bound to any previous lost device generation.
         for (auto it = app_icon_pool_.begin(); it != app_icon_pool_.end();) {

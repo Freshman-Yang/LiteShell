@@ -1718,11 +1718,62 @@ void FileOperationEngine::DeleteItemsAsync(
                 }
 
                 size_t staged_count = 0;
-                for (const auto& clean_p : ordinary_paths) {
-                    Microsoft::WRL::ComPtr<IShellItem> item;
-                    if (SUCCEEDED(::SHCreateItemFromParsingName(clean_p.c_str(), nullptr, IID_PPV_ARGS(&item))) && item) {
-                        if (SUCCEEDED(file_op->DeleteItem(item.Get(), nullptr))) {
+                constexpr size_t kBatchDeleteArrayThreshold = 64u;
+                if (ordinary_paths.size() > kBatchDeleteArrayThreshold) {
+                    // Stage large deletions via IShellItemArray + DeleteItems to avoid 10,000
+                    // individual SHCreateItemFromParsingName + DeleteItem COM round-trips on STA.
+                    std::vector<LPCITEMIDLIST> pidls;
+                    pidls.reserve(ordinary_paths.size());
+                    std::vector<std::wstring> fallback_paths;
+                    for (const auto& clean_p : ordinary_paths) {
+                        if (PIDLIST_ABSOLUTE pidl = ::ILCreateFromPathW(clean_p.c_str())) {
+                            pidls.push_back(pidl);
+                        } else {
+                            fallback_paths.push_back(clean_p);
+                        }
+                    }
+
+                    // Submit in chunks (4096 max per array to keep COM marshaling lean)
+                    constexpr size_t kChunkSize = 4096u;
+                    for (size_t offset = 0; offset < pidls.size(); offset += kChunkSize) {
+                        const UINT chunk_count = static_cast<UINT>(
+                            (std::min)(kChunkSize, pidls.size() - offset));
+                        Microsoft::WRL::ComPtr<IShellItemArray> item_array;
+                        const HRESULT hr_arr = ::SHCreateShellItemArrayFromIDLists(
+                            chunk_count,
+                            pidls.data() + offset,
+                            &item_array);
+                        if (SUCCEEDED(hr_arr) && item_array &&
+                            SUCCEEDED(file_op->DeleteItems(item_array.Get()))) {
+                            staged_count += chunk_count;
+                        } else {
+                            // Fallback for any chunk that couldn't be staged as an array
+                            for (size_t k = 0; k < chunk_count; ++k) {
+                                Microsoft::WRL::ComPtr<IShellItem> item;
+                                if (SUCCEEDED(::SHCreateItemFromIDList(pidls[offset + k], IID_PPV_ARGS(&item))) &&
+                                    item && SUCCEEDED(file_op->DeleteItem(item.Get(), nullptr))) {
+                                    ++staged_count;
+                                }
+                            }
+                        }
+                    }
+                    for (LPCITEMIDLIST pidl : pidls) {
+                        ::ILFree(const_cast<PIDLIST_ABSOLUTE>(pidl));
+                    }
+                    for (const auto& clean_p : fallback_paths) {
+                        Microsoft::WRL::ComPtr<IShellItem> item;
+                        if (SUCCEEDED(::SHCreateItemFromParsingName(clean_p.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+                            item && SUCCEEDED(file_op->DeleteItem(item.Get(), nullptr))) {
                             ++staged_count;
+                        }
+                    }
+                } else {
+                    for (const auto& clean_p : ordinary_paths) {
+                        Microsoft::WRL::ComPtr<IShellItem> item;
+                        if (SUCCEEDED(::SHCreateItemFromParsingName(clean_p.c_str(), nullptr, IID_PPV_ARGS(&item))) && item) {
+                            if (SUCCEEDED(file_op->DeleteItem(item.Get(), nullptr))) {
+                                ++staged_count;
+                            }
                         }
                     }
                 }
@@ -2811,17 +2862,19 @@ bool FileOperationEngine::WriteFilesToClipboard(
         std::unique_lock lock(cut_ghost_mutex_);
         cut_ghost_hashes_.clear();
         if (is_cut) {
+            cut_ghost_hashes_.reserve(file_paths.size());
             for (const auto& p : file_paths) {
                 cut_ghost_hashes_.insert(
                     HashNormalizedPathFnv1a64(FileSystemUtils::StripExtendedLengthPrefix(p)));
             }
         }
+        has_cut_ghosts_.store(!cut_ghost_hashes_.empty(), std::memory_order_release);
     }
     return true;
 }
 
 bool FileOperationEngine::IsPathInCutGhostState(std::wstring_view file_path) const {
-    if (file_path.empty()) {
+    if (file_path.empty() || !has_cut_ghosts_.load(std::memory_order_acquire)) {
         return false;
     }
     const uint64_t h = HashNormalizedPathFnv1a64(FileSystemUtils::StripExtendedLengthPrefix(file_path));
@@ -2829,9 +2882,18 @@ bool FileOperationEngine::IsPathInCutGhostState(std::wstring_view file_path) con
     return cut_ghost_hashes_.contains(h);
 }
 
+bool FileOperationEngine::IsPathHashInCutGhostState(uint64_t normalized_path_hash) const noexcept {
+    if (normalized_path_hash == 0 || !has_cut_ghosts_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::shared_lock lock(cut_ghost_mutex_);
+    return cut_ghost_hashes_.contains(normalized_path_hash);
+}
+
 void FileOperationEngine::ClearCutGhostState() {
     std::unique_lock lock(cut_ghost_mutex_);
     cut_ghost_hashes_.clear();
+    has_cut_ghosts_.store(false, std::memory_order_release);
 }
 
 bool FileOperationEngine::CanPasteFilesFromClipboard() noexcept {

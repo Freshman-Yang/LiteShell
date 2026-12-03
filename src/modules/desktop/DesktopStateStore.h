@@ -6,6 +6,7 @@
 #include "shell_view/DesktopNamespaceModel.h"
 #include "shell_view/FileOperationEngine.h"
 #include "shell_view/IconExtractionPipeline.h"
+#include <deque>
 
 namespace liteshell::modules::desktop {
 
@@ -152,6 +153,15 @@ public:
         bool is_portrait_monitor,
         PointF free_offset_dip = PointF{0.0f, 0.0f});
 
+    struct BatchGridPositionUpdate {
+        std::string key;
+        std::wstring target_monitor_id;
+        PointI new_grid_pos{0, 0};
+        bool is_portrait_monitor = false;
+        PointF free_offset_dip{0.0f, 0.0f};
+    };
+    void SetItemGridPositionsBatch(std::span<const BatchGridPositionUpdate> updates);
+
     // Reassigns items per monitor sequentially in column-major order while preserving each item's
     // assigned monitor_id and its opposite orientation coordinates.
     void ReassignSortedOrderAcrossMonitors(
@@ -191,6 +201,9 @@ public:
         bool is_public_desktop,
         std::wstring_view raw_file_name);
 
+    void RecordRemovedItemTombstonesBatch(
+        std::span<const std::pair<bool, std::wstring>> removed_items);
+
     // Records a desired placement hint for the next newly created/dropped item (e.g. right-click -> New).
     void SetNextNewItemPlacementHint(
         std::wstring monitor_id,
@@ -220,6 +233,11 @@ public:
 private:
     struct TombstoneEntry {
         DesktopItemCoordinateEntry entry;
+        uint64_t removed_tick_ms = 0;
+    };
+
+    struct TombstoneExpiryNode {
+        std::string norm_key;
         uint64_t removed_tick_ms = 0;
     };
 
@@ -262,11 +280,13 @@ private:
     std::unordered_map<std::string, DesktopItemCoordinateEntry> items_by_norm_key_;
     std::unordered_map<std::string, PointF> free_offsets_by_norm_key_;
     std::unordered_map<std::string, TombstoneEntry> tombstones_by_norm_key_;
+    std::deque<TombstoneExpiryNode> tombstone_expiry_queue_;
     std::unordered_map<std::string, CrossMonitorMoveRecord> last_monitor_moves_;
     NextPlacementHint next_item_hint_{};
 
     // Zero-thread 500ms trailing debounce timer state
     std::mutex debounce_mutex_;
+    std::mutex file_write_mutex_;
     bool save_pending_{false};
     bool stop_debounce_worker_{false};
     PTP_TIMER debounce_timer_{nullptr};

@@ -83,6 +83,7 @@ enum class DesktopChangeKind : uint8_t {
     ItemRenamed,
     ItemRestored,
     FullRefresh,
+    BatchDelta,
 };
 
 enum class MiniOsdKind : uint8_t {
@@ -236,11 +237,19 @@ struct ItemCheckboxesChangedEvent {
     bool showItemCheckboxes{false};
 };
 
+struct DesktopChangeDeltaEntry {
+    DesktopChangeKind kind{DesktopChangeKind::ItemAdded};
+    std::wstring oldName;
+    std::wstring newName;
+    bool isPublicDesktop{false};
+};
+
 struct DesktopNamespaceChangedEvent {
     DesktopChangeKind kind{DesktopChangeKind::FullRefresh};
     std::wstring oldName;
     std::wstring newName;
     bool isPublicDesktop{false};
+    std::vector<DesktopChangeDeltaEntry> batch;
 };
 
 struct RecycleBinStateChangedEvent {

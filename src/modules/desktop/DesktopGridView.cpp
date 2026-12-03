@@ -6,6 +6,7 @@
 #include "core/bus/EventBus.h"
 #include "core/config/ConfigCenter.h"
 #include "core/config/ThemeManager.h"
+#include "core/render/RenderEngine.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
 #include "ui/controls/ItemCheckboxPainter.h"
@@ -26,6 +27,15 @@ constexpr float kDesktopCellIconTextGapDip = 4.0f;
 constexpr float kDesktopCellBottomPadDip = 4.0f;
 constexpr float kDefaultTaskbarSafeHeightDip = 48.0f;
 constexpr uint64_t kTypeAheadResetTimeoutMs = 1000;
+constexpr float kPaginationPillHeightDip = 24.0f;
+constexpr float kPaginationPillBottomMarginDip = 6.0f;
+constexpr float kPaginationPillPadXDip = 4.0f;
+constexpr float kPaginationArrowBtnWidthDip = 22.0f;
+constexpr float kPaginationDotSpacingDip = 14.0f;
+constexpr size_t kPaginationMaxVisibleDots = 9u;
+constexpr float kDragEdgePageFlipZoneDip = 28.0f;
+constexpr uint64_t kDragPageFlipDwellMs = 450;
+constexpr uint64_t kPageWheelAccumResetMs = 250;
 
 [[nodiscard]] ColorRgba BlendRgb(const ColorRgba& a, const ColorRgba& b, float t) noexcept {
     const float k = std::clamp(t, 0.0f, 1.0f);
@@ -145,8 +155,11 @@ void DrawDesktopLabelWithShadow(
     PointI desired) noexcept {
     const int32_t safe_cols = (std::max)(1, columns);
     const int32_t safe_rows = (std::max)(1, rows);
+    const int32_t page = (desired.x > 0) ? (desired.x / safe_cols) : 0;
+    const int32_t page_col_start = page * safe_cols;
+    const int32_t page_col_end = page_col_start + safe_cols - 1;
     const PointI clamped{
-        std::clamp(desired.x, 0, safe_cols - 1),
+        std::clamp(desired.x, page_col_start, page_col_end),
         std::clamp(desired.y, 0, safe_rows - 1),
     };
 
@@ -154,10 +167,10 @@ void DrawDesktopLabelWithShadow(
         return clamped;
     }
 
-    // Search free slots in visible grid minimizing squared distance (tie-breaking column-major forward)
+    // Search free slots on the target page minimizing squared distance (tie-breaking column-major forward)
     int64_t best_score = (std::numeric_limits<int64_t>::max)();
     PointI best_cell{-1, -1};
-    for (int32_t col = 0; col < safe_cols; ++col) {
+    for (int32_t col = page_col_start; col <= page_col_end; ++col) {
         for (int32_t row = 0; row < safe_rows; ++row) {
             if (occupied_cells.contains(DesktopStateStore::PackCellCoord(col, row))) {
                 continue;
@@ -165,7 +178,7 @@ void DrawDesktopLabelWithShadow(
             const int64_t dx = static_cast<int64_t>(col - clamped.x);
             const int64_t dy = static_cast<int64_t>(row - clamped.y);
             const int64_t dist2 = dx * dx + dy * dy;
-            // Slight preference for staying in the same column downward, then向右 adjacent column
+            // Slight preference for staying in the same column downward, then right adjacent column
             const int64_t dir_bias = (col >= clamped.x ? 0 : 2) + (row >= clamped.y ? 0 : 1);
             const int64_t score = dist2 * 16 + dir_bias;
             if (score < best_score) {
@@ -203,24 +216,21 @@ void DrawDesktopLabelWithShadow(
 }
 
 // Frees `desired_slot` by shifting the contiguous chain of non-locked stationary items
-// forward in column-major order. Returns true if `desired_slot` is now free to occupy.
+// forward in column-major order across pages. Returns true if `desired_slot` is now free.
 bool MakeRoomAtSlotWithRippleShift(
     std::unordered_map<int64_t, size_t>& slot_to_stationary,
     const std::unordered_set<int64_t>& locked_slots,
     int32_t cols,
     int32_t rows,
     int64_t desired_slot) {
+    (void)cols;
+    (void)rows;
     if (locked_slots.contains(desired_slot)) {
         return false;
     }
     if (!slot_to_stationary.contains(desired_slot)) {
         return true;
     }
-
-    const int64_t safe_cols = (std::max)(1, cols);
-    const int64_t safe_rows = (std::max)(1, rows);
-    const int64_t total_slots = safe_cols * safe_rows;
-    const int64_t overflow_limit = total_slots + 64 * safe_rows;
 
     auto commit_shift = [&](const std::vector<int64_t>& chain, int64_t free_slot) {
         int64_t dst_slot = free_slot;
@@ -233,65 +243,17 @@ bool MakeRoomAtSlotWithRippleShift(
         slot_to_stationary.erase(desired_slot);
     };
 
-    if (desired_slot < total_slots) {
-        std::vector<int64_t> tail_chain;
-        bool hit_locked_in_tail = false;
-
-        // 1. Prefer shifting linearly forward within the visible grid [desired_slot .. total_slots - 1]
-        for (int64_t s = desired_slot; s < total_slots; ++s) {
-            if (locked_slots.contains(s)) {
-                hit_locked_in_tail = true;
-                break;
-            }
-            if (!slot_to_stationary.contains(s)) {
-                commit_shift(tail_chain, s);
-                return true;
-            }
-            tail_chain.push_back(s);
-        }
-
-        // 2. If the visible tail is full and unlocked, wrap around [0 .. desired_slot - 1]
-        if (!hit_locked_in_tail) {
-            std::vector<int64_t> wrap_chain = tail_chain;
-            for (int64_t s = 0; s < desired_slot; ++s) {
-                if (locked_slots.contains(s)) {
-                    break;
-                }
-                if (!slot_to_stationary.contains(s)) {
-                    commit_shift(wrap_chain, s);
-                    return true;
-                }
-                wrap_chain.push_back(s);
-            }
-
-            // 3. Visible grid is completely full: spill linearly into overflow columns
-            std::vector<int64_t> overflow_chain = std::move(tail_chain);
-            for (int64_t s = total_slots; s < overflow_limit; ++s) {
-                if (locked_slots.contains(s)) {
-                    break;
-                }
-                if (!slot_to_stationary.contains(s)) {
-                    commit_shift(overflow_chain, s);
-                    return true;
-                }
-                overflow_chain.push_back(s);
-            }
-        }
-        return false;
-    }
-
-    // Desired slot is already in overflow columns: shift linearly forward
-    std::vector<int64_t> overflow_chain;
-    const int64_t max_slot = (std::max)(overflow_limit, desired_slot + 64 * safe_rows);
-    for (int64_t s = desired_slot; s < max_slot; ++s) {
+    std::vector<int64_t> chain;
+    const int64_t max_slot = desired_slot + static_cast<int64_t>(slot_to_stationary.size() + locked_slots.size()) + 1;
+    for (int64_t s = desired_slot; s <= max_slot; ++s) {
         if (locked_slots.contains(s)) {
             break;
         }
         if (!slot_to_stationary.contains(s)) {
-            commit_shift(overflow_chain, s);
+            commit_shift(chain, s);
             return true;
         }
-        overflow_chain.push_back(s);
+        chain.push_back(s);
     }
     return false;
 }
@@ -656,6 +618,11 @@ void DesktopGridView::UpdateMonitorGeometry(
     uint32_t dpi,
     bool is_primary,
     bool is_portrait) {
+    const bool geometry_changed =
+        (dpi_ != (dpi > 0 ? dpi : kDefaultSystemDpi)) ||
+        (monitor_screen_rect_px_ != monitor_screen_rect_px) ||
+        (work_area_screen_rect_px_ != (work_area_screen_rect_px.IsEmpty() ? monitor_screen_rect_px : work_area_screen_rect_px));
+
     monitor_ = monitor;
     if (!hw_id.monitor_id.empty()) {
         monitor_id_ = std::move(hw_id.monitor_id);
@@ -673,6 +640,10 @@ void DesktopGridView::UpdateMonitorGeometry(
     dpi_ = dpi > 0 ? dpi : kDefaultSystemDpi;
     is_primary_ = is_primary;
     is_portrait_ = is_portrait;
+
+    if (geometry_changed && rename_controller_ != nullptr && rename_controller_->IsRenaming()) {
+        (void)rename_controller_->CommitCurrentRename();
+    }
 
     const float view_w_dip = PhysicalToDip(monitor_screen_rect_px_.Width(), dpi_);
     const float view_h_dip = PhysicalToDip(monitor_screen_rect_px_.Height(), dpi_);
@@ -693,14 +664,45 @@ void DesktopGridView::UpdateMonitorGeometry(
     RefreshCellGeometry();
 }
 
-void DesktopGridView::SyncViewMetricsForCapacity(const DesktopViewState& view_state) {
+void DesktopGridView::SyncViewMetricsForCapacity(
+    const DesktopViewState& view_state,
+    size_t expected_item_count) {
+    bool want_reserve = pagination_bar_reserved_;
+    if (view_state.show_icons && expected_item_count > 0u) {
+        const ui::GridParams params = MakeGridParamsForTier(view_state.icon_size_tier);
+        const ThicknessF base_pad{
+            kDesktopOuterPadXDip,
+            kDesktopOuterTopPadDip,
+            kDesktopOuterPadXDip,
+            kDesktopOuterBottomPadDip,
+        };
+        RectF base_usable = ComputeEffectiveWorkAreaLocalDip().Deflate(base_pad);
+        if (base_usable.IsEmpty()) {
+            base_usable = GetLocalBounds().Deflate(base_pad);
+        }
+        const float cw = (std::max)(1.0f, params.cell_width_dip);
+        const float ch = (std::max)(1.0f, params.cell_height_dip);
+        const float cg = (std::max)(0.0f, params.column_gap_dip);
+        const float rg = (std::max)(0.0f, params.row_gap_dip);
+        const int32_t base_cols = (std::max)(
+            1, static_cast<int32_t>(std::floor(((std::max)(cw, base_usable.Width()) + cg) / (cw + cg))));
+        const int32_t base_rows = (std::max)(
+            1, static_cast<int32_t>(std::floor(((std::max)(ch, base_usable.Height()) + rg) / (ch + rg))));
+        const size_t base_cap = static_cast<size_t>(base_cols) * static_cast<size_t>(base_rows);
+        want_reserve = (expected_item_count > base_cap) || (page_count_ > 1u);
+    } else if (!view_state.show_icons) {
+        want_reserve = false;
+    }
+
     if (view_state_.icon_size_tier != view_state.icon_size_tier ||
         view_state_.align_to_grid != view_state.align_to_grid ||
         view_state_.auto_arrange != view_state.auto_arrange ||
         view_state_.show_icons != view_state.show_icons ||
+        pagination_bar_reserved_ != want_reserve ||
         grid_metrics_.columns <= 0 ||
         grid_metrics_.rows <= 0) {
         view_state_ = view_state;
+        pagination_bar_reserved_ = want_reserve;
         RefreshCellGeometry();
     } else {
         view_state_ = view_state;
@@ -749,21 +751,58 @@ RectF DesktopGridView::ComputeEffectiveWorkAreaLocalDip() const noexcept {
 void DesktopGridView::RefreshCellGeometry() {
     grid_params_ = MakeGridParamsForTier(view_state_.icon_size_tier);
 
-    const ThicknessF outer_pad{
-        kDesktopOuterPadXDip,
-        kDesktopOuterTopPadDip,
-        kDesktopOuterPadXDip,
-        kDesktopOuterBottomPadDip,
-    };
-    RectF usable_dip = ComputeEffectiveWorkAreaLocalDip().Deflate(outer_pad);
-    if (usable_dip.IsEmpty()) {
-        usable_dip = GetLocalBounds().Deflate(outer_pad);
-    }
-
     const float cell_w = (std::max)(1.0f, grid_params_.cell_width_dip);
     const float cell_h = (std::max)(1.0f, grid_params_.cell_height_dip);
     const float min_col_gap = (std::max)(0.0f, grid_params_.column_gap_dip);
     const float min_row_gap = (std::max)(0.0f, grid_params_.row_gap_dip);
+
+    auto compute_usable = [&](float extra_bottom_dip) -> RectF {
+        const ThicknessF pad{
+            kDesktopOuterPadXDip,
+            kDesktopOuterTopPadDip,
+            kDesktopOuterPadXDip,
+            kDesktopOuterBottomPadDip + extra_bottom_dip,
+        };
+        RectF u = ComputeEffectiveWorkAreaLocalDip().Deflate(pad);
+        if (u.IsEmpty()) {
+            u = GetLocalBounds().Deflate(pad);
+        }
+        return u;
+    };
+
+    // Monotonic pagination capsule bottom-reserve decision (Option A: 30 DIP reserve when > 1 page
+    // so the floating capsule never overlaps or intercepts bottom-row icons).
+    const RectF base_usable = compute_usable(0.0f);
+    const int32_t base_cols = (std::max)(
+        1,
+        static_cast<int32_t>(std::floor(((std::max)(cell_w, base_usable.Width()) + min_col_gap) / (cell_w + min_col_gap))));
+    const int32_t base_rows = (std::max)(
+        1,
+        static_cast<int32_t>(std::floor(((std::max)(cell_h, base_usable.Height()) + min_row_gap) / (cell_h + min_row_gap))));
+    const size_t base_single_page_cap =
+        static_cast<size_t>(base_cols) * static_cast<size_t>(base_rows);
+
+    bool needs_pagination_reserve = false;
+    if (view_state_.show_icons) {
+        if (items_.size() > base_single_page_cap || drag_virtual_page_active_) {
+            needs_pagination_reserve = true;
+        } else {
+            for (const auto& vis : items_) {
+                if (vis.placement.grid_pos.x >= base_cols) {
+                    needs_pagination_reserve = true;
+                    break;
+                }
+            }
+        }
+        if (items_.empty() && pagination_bar_reserved_) {
+            needs_pagination_reserve = true;
+        }
+    }
+    pagination_bar_reserved_ = needs_pagination_reserve;
+
+    const float kPaginationBottomReserveDip =
+        kPaginationPillHeightDip + kPaginationPillBottomMarginDip;
+    const RectF usable_dip = compute_usable(pagination_bar_reserved_ ? kPaginationBottomReserveDip : 0.0f);
 
     const float avail_w = (std::max)(cell_w, usable_dip.Width());
     const float avail_h = (std::max)(cell_h, usable_dip.Height());
@@ -810,8 +849,484 @@ void DesktopGridView::RefreshCellGeometry() {
         vis.drawn_bounds_dip = vis.cell_bounds_dip;
     }
 
+    RebuildPageAndHashIndices();
+    UpdatePageCountAndClampCurrentPage();
     ReconcilePinnedIconTextures();
     Invalidate();
+}
+
+const std::vector<size_t>& DesktopGridView::GetPageItemIndices(size_t page) const noexcept {
+    static const std::vector<size_t> kEmpty;
+    if (page < page_item_indices_.size()) {
+        return page_item_indices_[page];
+    }
+    return kEmpty;
+}
+
+size_t DesktopGridView::GetEffectiveDragPageCount() const noexcept {
+    return drag_virtual_page_active_ ? (page_count_ + 1u) : page_count_;
+}
+
+void DesktopGridView::RebuildPageAndHashIndices() noexcept {
+    const int32_t cols = (std::max)(1, grid_metrics_.columns);
+    size_t max_page = 0;
+    item_index_by_hash_.clear();
+    item_index_by_hash_.reserve(items_.size());
+    for (size_t i = 0; i < items_.size(); ++i) {
+        item_index_by_hash_.emplace(items_[i].item.id_hash, i);
+        if (items_[i].placement.grid_pos.x > 0) {
+            const size_t p = static_cast<size_t>(items_[i].placement.grid_pos.x / cols);
+            if (p > max_page) {
+                max_page = p;
+            }
+        }
+    }
+    page_count_ = max_page + 1u;
+    page_item_indices_.assign(page_count_, {});
+    for (size_t i = 0; i < items_.size(); ++i) {
+        const size_t p = (items_[i].placement.grid_pos.x > 0)
+            ? static_cast<size_t>(items_[i].placement.grid_pos.x / cols)
+            : 0u;
+        page_item_indices_[p].push_back(i);
+    }
+}
+
+void DesktopGridView::CleanupTransientStateOnPageChange(bool commit_rename) noexcept {
+    if (commit_rename && rename_controller_ != nullptr && rename_controller_->IsRenaming()) {
+        (void)rename_controller_->CommitCurrentRename();
+    }
+    CancelSlowRenameTimer();
+    if (marquee_box_.IsArmed()) {
+        marquee_box_.End();
+        marquee_base_selection_.clear();
+        ReleaseMouseCapture();
+    }
+    hovered_hash_ = 0;
+    hovered_checkbox_hash_ = 0;
+    hovered_pagination_hit_ = {};
+    page_wheel_accum_ = 0.0f;
+}
+
+int32_t DesktopGridView::FindFirstItemIndexOnPage(size_t page) const noexcept {
+    const auto& bucket = GetPageItemIndices(page);
+    if (bucket.empty()) {
+        return -1;
+    }
+    size_t best_idx = bucket[0];
+    for (size_t k = 1; k < bucket.size(); ++k) {
+        const size_t idx = bucket[k];
+        const PointI a = items_[idx].placement.grid_pos;
+        const PointI b = items_[best_idx].placement.grid_pos;
+        if (a.x < b.x || (a.x == b.x && a.y < b.y)) {
+            best_idx = idx;
+        }
+    }
+    return static_cast<int32_t>(best_idx);
+}
+
+size_t DesktopGridView::GetItemPage(PointI grid_pos) const noexcept {
+    const int32_t cols = (std::max)(1, grid_metrics_.columns);
+    return (grid_pos.x > 0) ? static_cast<size_t>(grid_pos.x / cols) : 0u;
+}
+
+bool DesktopGridView::IsItemOnCurrentPage(const DesktopCellVisualItem& vis) const noexcept {
+    return GetItemPage(vis.placement.grid_pos) == current_page_;
+}
+
+PointI DesktopGridView::HitTestGridCellCoordOnPage(
+    PointF local_pt_dip,
+    bool clamp_to_grid,
+    size_t page) const noexcept {
+    PointI local_cell = ui::LayoutEngine::HitTestGridCellCoord(grid_metrics_, local_pt_dip, clamp_to_grid);
+    if (local_cell.x >= 0) {
+        const int32_t cols = (std::max)(1, grid_metrics_.columns);
+        local_cell.x += static_cast<int32_t>(page) * cols;
+    }
+    return local_cell;
+}
+
+void DesktopGridView::UpdatePageCountAndClampCurrentPage() noexcept {
+    const size_t effective_pages = GetEffectiveDragPageCount();
+    const size_t prev_page = current_page_;
+    if (current_page_ >= effective_pages) {
+        current_page_ = (effective_pages > 0u) ? (effective_pages - 1u) : 0u;
+    }
+    if (current_page_ != prev_page) {
+        CleanupTransientStateOnPageChange(true);
+    }
+    if (effective_pages <= 1u) {
+        hovered_pagination_hit_ = {};
+        ResetDragCrossPageHover();
+    }
+}
+
+void DesktopGridView::SetCurrentPage(size_t page_index) {
+    const size_t effective_pages = GetEffectiveDragPageCount();
+    const size_t max_page = (effective_pages > 0u) ? (effective_pages - 1u) : 0u;
+    const size_t target_page = (std::min)(page_index, max_page);
+    if (target_page == current_page_) {
+        return;
+    }
+
+    CleanupTransientStateOnPageChange(true);
+    current_page_ = target_page;
+
+    ReconcilePinnedIconTextures();
+    RefreshShortcutDropTargetsAsync();
+    Invalidate();
+}
+
+void DesktopGridView::EnsureGridPosPageVisible(PointI grid_pos) {
+    const size_t target_page = GetItemPage(grid_pos);
+    if (target_page != current_page_ && target_page < page_count_) {
+        SetCurrentPage(target_page);
+    }
+}
+
+void DesktopGridView::EnsureItemHashPageVisible(uint64_t item_hash) {
+    if (item_hash == 0) {
+        return;
+    }
+    if (auto it = item_index_by_hash_.find(item_hash);
+        it != item_index_by_hash_.end() && it->second < items_.size()) {
+        EnsureGridPosPageVisible(items_[it->second].placement.grid_pos);
+    }
+}
+
+DesktopGridView::PaginationBarLayout DesktopGridView::ComputePaginationBarLayout() const noexcept {
+    PaginationBarLayout layout{};
+    const size_t total_pages = GetEffectiveDragPageCount();
+    if (!view_state_.show_icons || total_pages <= 1u) {
+        return layout;
+    }
+
+    const RectF effective_wa = ComputeEffectiveWorkAreaLocalDip();
+    const RectF host_rc = !effective_wa.IsEmpty() ? effective_wa : GetLocalBounds();
+    if (host_rc.IsEmpty() || host_rc.Width() < 40.0f || host_rc.Height() < kPaginationPillHeightDip + 4.0f) {
+        return layout;
+    }
+
+    const float max_capsule_w = (std::max)(40.0f, host_rc.Width() - 16.0f);
+    const float chrome_w = kPaginationPillPadXDip * 2.0f + kPaginationArrowBtnWidthDip * 2.0f;
+    const float max_dots_w = (std::max)(kPaginationDotSpacingDip, max_capsule_w - chrome_w);
+    const size_t max_fit_dots = (std::max)(
+        size_t{1},
+        static_cast<size_t>(std::floor(max_dots_w / kPaginationDotSpacingDip)));
+    const size_t cap_dots = (std::min)(kPaginationMaxVisibleDots, max_fit_dots);
+
+    layout.visible_dot_count = (std::min)(total_pages, cap_dots);
+    layout.dot_spacing_dip = kPaginationDotSpacingDip;
+    if (total_pages > layout.visible_dot_count) {
+        const size_t half = layout.visible_dot_count / 2u;
+        if (current_page_ > half) {
+            layout.start_page = (std::min)(current_page_ - half, total_pages - layout.visible_dot_count);
+        }
+        layout.has_more_before = (layout.start_page > 0u);
+        layout.has_more_after = (layout.start_page + layout.visible_dot_count < total_pages);
+    }
+
+    const float dots_w = static_cast<float>(layout.visible_dot_count) * layout.dot_spacing_dip + 4.0f;
+    const float capsule_w = (std::min)(max_capsule_w, chrome_w + dots_w);
+    const float capsule_h = kPaginationPillHeightDip;
+    const float capsule_left = host_rc.Center().x - capsule_w * 0.5f;
+    const float capsule_top = (std::max)(
+        host_rc.top + 4.0f,
+        host_rc.bottom - kPaginationPillBottomMarginDip - capsule_h);
+
+    layout.capsule_rect_dip = ui::LayoutEngine::SnapRectToPixels(
+        RectF::FromXYWH(capsule_left, capsule_top, capsule_w, capsule_h),
+        dpi_);
+
+    const float inner_top = layout.capsule_rect_dip.top + 2.0f;
+    const float inner_h = (std::max)(1.0f, layout.capsule_rect_dip.Height() - 4.0f);
+    layout.prev_button_rect_dip = RectF::FromXYWH(
+        layout.capsule_rect_dip.left + kPaginationPillPadXDip,
+        inner_top,
+        kPaginationArrowBtnWidthDip,
+        inner_h);
+    layout.next_button_rect_dip = RectF::FromXYWH(
+        layout.capsule_rect_dip.right - kPaginationPillPadXDip - kPaginationArrowBtnWidthDip,
+        inner_top,
+        kPaginationArrowBtnWidthDip,
+        inner_h);
+    layout.dots_strip_rect_dip = RectF{
+        layout.prev_button_rect_dip.right,
+        layout.capsule_rect_dip.top,
+        layout.next_button_rect_dip.left,
+        layout.capsule_rect_dip.bottom,
+    };
+
+    const float total_dots_w = static_cast<float>(layout.visible_dot_count) * layout.dot_spacing_dip;
+    layout.dots_start_x = layout.dots_strip_rect_dip.Center().x - total_dots_w * 0.5f;
+    return layout;
+}
+
+DesktopGridView::PaginationHitResult DesktopGridView::HitTestPaginationBar(PointF local_pt_dip) const noexcept {
+    PaginationHitResult res{};
+    if (!view_state_.show_icons || GetEffectiveDragPageCount() <= 1u) {
+        return res;
+    }
+
+    const PaginationBarLayout layout = ComputePaginationBarLayout();
+    if (layout.capsule_rect_dip.IsEmpty() || !layout.capsule_rect_dip.Contains(local_pt_dip)) {
+        return res;
+    }
+
+    if (layout.prev_button_rect_dip.Contains(local_pt_dip)) {
+        res.kind = PaginationHitKind::PrevArrow;
+        return res;
+    }
+    if (layout.next_button_rect_dip.Contains(local_pt_dip)) {
+        res.kind = PaginationHitKind::NextArrow;
+        return res;
+    }
+    if (layout.dots_strip_rect_dip.Contains(local_pt_dip) && layout.visible_dot_count > 0u) {
+        const float rel_x = local_pt_dip.x - layout.dots_start_x;
+        if (rel_x >= 0.0f) {
+            const size_t k = static_cast<size_t>(rel_x / layout.dot_spacing_dip);
+            if (k < layout.visible_dot_count) {
+                res.kind = PaginationHitKind::Dot;
+                res.page_index = layout.start_page + k;
+                return res;
+            }
+        }
+    }
+
+    res.kind = PaginationHitKind::CapsuleBackground;
+    return res;
+}
+
+void DesktopGridView::PaintPaginationBar(const ui::PaintContext& ctx) const {
+    if (!ctx.IsValid() || !view_state_.show_icons || GetEffectiveDragPageCount() <= 1u) {
+        return;
+    }
+
+    const PaginationBarLayout layout = ComputePaginationBarLayout();
+    if (layout.capsule_rect_dip.IsEmpty()) {
+        return;
+    }
+    if (!ctx.clip_rect_dip.IsEmpty() &&
+        !ctx.clip_rect_dip.Intersects(layout.capsule_rect_dip.Inflate(4.0f, 4.0f))) {
+        return;
+    }
+
+    const float radius = layout.capsule_rect_dip.Height() * 0.5f;
+    const D2D1_ROUNDED_RECT capsule_rr = D2D1::RoundedRect(
+        D2D1::RectF(
+            layout.capsule_rect_dip.left,
+            layout.capsule_rect_dip.top,
+            layout.capsule_rect_dip.right,
+            layout.capsule_rect_dip.bottom),
+        radius,
+        radius);
+
+    // Subtle outer contrast halo so the capsule reads cleanly on both pure-white and pure-black wallpapers
+    if (auto* shadow_brush = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{0.0f, 0.0f, 0.0f, 0.22f})) {
+        const D2D1_ROUNDED_RECT shadow_rr = D2D1::RoundedRect(
+            D2D1::RectF(
+                layout.capsule_rect_dip.left - 0.5f,
+                layout.capsule_rect_dip.top + 0.5f,
+                layout.capsule_rect_dip.right + 0.5f,
+                layout.capsule_rect_dip.bottom + 1.0f),
+            radius + 0.5f,
+            radius + 0.5f);
+        ctx.dc->FillRoundedRectangle(shadow_rr, shadow_brush);
+    }
+
+    ColorRgba bg_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BgElevated);
+    bg_col.a = 0.80f;
+    if (auto* bg_brush = ctx.brushes->GetOrCreateSolidBrush(bg_col)) {
+        ctx.dc->FillRoundedRectangle(capsule_rr, bg_brush);
+    }
+
+    ColorRgba border_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderSubtle);
+    border_col.a = (std::max)(border_col.a, 0.28f);
+    if (auto* border_brush = ctx.brushes->GetOrCreateSolidBrush(border_col)) {
+        ctx.dc->DrawRoundedRectangle(capsule_rr, border_brush, 1.0f);
+    }
+
+    auto paint_arrow = [&](const RectF& btn_rc, core::FluentIconGlyph glyph, bool enabled, bool hovered) {
+        if (hovered && enabled) {
+            ColorRgba hov_bg = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
+            hov_bg.a = 0.12f;
+            if (auto* hov_brush = ctx.brushes->GetOrCreateSolidBrush(hov_bg)) {
+                const float r = btn_rc.Height() * 0.5f;
+                ctx.dc->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(btn_rc.left, btn_rc.top, btn_rc.right, btn_rc.bottom), r, r),
+                    hov_brush);
+            }
+        }
+        ColorRgba fg = ctx.brushes->GetBrushColor(
+            hovered && enabled ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextSecondary);
+        if (!enabled) {
+            fg.a *= 0.35f;
+        }
+        if (auto* fg_brush = ctx.brushes->GetOrCreateSolidBrush(fg)) {
+            ctx.brushes->DrawIconGlyph(ctx.dc, glyph, btn_rc, fg_brush, 9.5f);
+        }
+    };
+
+    const bool can_prev = (current_page_ > 0u);
+    const bool can_next = (current_page_ + 1u < page_count_);
+    const bool prev_hov = (hovered_pagination_hit_.kind == PaginationHitKind::PrevArrow) ||
+                          (drag_hover_target_page_.has_value() && can_prev && *drag_hover_target_page_ == current_page_ - 1u &&
+                           layout.prev_button_rect_dip.Contains(drag_cursor_local_dip_));
+    const bool next_hov = (hovered_pagination_hit_.kind == PaginationHitKind::NextArrow) ||
+                          (drag_hover_target_page_.has_value() && can_next && *drag_hover_target_page_ == current_page_ + 1u &&
+                           layout.next_button_rect_dip.Contains(drag_cursor_local_dip_));
+
+    paint_arrow(layout.prev_button_rect_dip, core::FluentIconGlyph::ChevronLeft, can_prev, prev_hov);
+    paint_arrow(layout.next_button_rect_dip, core::FluentIconGlyph::ChevronRight, can_next, next_hov);
+
+    // Horizontal dot window (mirrors StartPinnedGridView::PaintPaginationDots)
+    core::PushPixelSnappedClip(ctx.dc, layout.dots_strip_rect_dip, ctx.scale_factor);
+    const float cy = layout.dots_strip_rect_dip.Center().y;
+    for (size_t k = 0; k < layout.visible_dot_count; ++k) {
+        const size_t page_idx = layout.start_page + k;
+        const float cx = layout.dots_start_x + (static_cast<float>(k) + 0.5f) * layout.dot_spacing_dip;
+        const bool is_active = (page_idx == current_page_);
+        const bool is_hovered =
+            (hovered_pagination_hit_.kind == PaginationHitKind::Dot &&
+             hovered_pagination_hit_.page_index == page_idx) ||
+            (drag_hover_target_page_.has_value() && *drag_hover_target_page_ == page_idx &&
+             layout.dots_strip_rect_dip.Contains(drag_cursor_local_dip_));
+        const bool is_overflow_edge =
+            !is_active && !is_hovered &&
+            ((k == 0u && layout.has_more_before) ||
+             (k + 1u == layout.visible_dot_count && layout.has_more_after));
+
+        const float half_w = is_active ? 5.5f : (is_hovered ? 3.2f : (is_overflow_edge ? 1.5f : 2.2f));
+        const float half_h = is_active ? 2.5f : (is_hovered ? 3.2f : (is_overflow_edge ? 1.5f : 2.2f));
+        const D2D1_ROUNDED_RECT pill = D2D1::RoundedRect(
+            D2D1::RectF(cx - half_w, cy - half_h, cx + half_w, cy + half_h),
+            half_h,
+            half_h);
+
+        ID2D1Brush* brush = is_active
+            ? ctx.brushes->GetBrush(ThemeBrushRole::Accent)
+            : ctx.brushes->GetBrush(is_hovered ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextSecondary);
+        if (brush != nullptr) {
+            ctx.dc->FillRoundedRectangle(pill, brush);
+        }
+    }
+    ctx.dc->PopAxisAlignedClip();
+}
+
+void DesktopGridView::ResetDragCrossPageHover() noexcept {
+    drag_hover_target_page_.reset();
+    drag_hover_page_start_ms_ = 0;
+    if (drag_page_flip_timer_running_ && hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
+        ::KillTimer(hwnd_, kDragPageFlipTimerId);
+    }
+    drag_page_flip_timer_running_ = false;
+}
+
+void DesktopGridView::HandleDragPageFlipTimer() {
+    if (drag_page_flip_timer_running_ && hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
+        ::KillTimer(hwnd_, kDragPageFlipTimerId);
+    }
+    drag_page_flip_timer_running_ = false;
+    if (!drag_hover_target_page_.has_value()) {
+        return;
+    }
+    const size_t flip_to = *drag_hover_target_page_;
+    ResetDragCrossPageHover();
+    if (flip_to >= page_count_) {
+        drag_virtual_page_active_ = true;
+    }
+    SetCurrentPage(flip_to);
+}
+
+void DesktopGridView::UpdateDragCrossPageHover(PointF local_pt_dip) {
+    if (!view_state_.show_icons) {
+        ResetDragCrossPageHover();
+        return;
+    }
+
+    const size_t max_allowed_page = (!view_state_.auto_arrange && !items_.empty())
+        ? page_count_ // Allow dragging to right edge / next arrow to open a new overflow page
+        : (page_count_ > 0u ? page_count_ - 1u : 0u);
+
+    std::optional<size_t> target_page;
+    const PaginationHitResult bar_hit = HitTestPaginationBar(local_pt_dip);
+    if (bar_hit.kind == PaginationHitKind::PrevArrow && current_page_ > 0u) {
+        target_page = current_page_ - 1u;
+    } else if (bar_hit.kind == PaginationHitKind::NextArrow && current_page_ < max_allowed_page) {
+        target_page = current_page_ + 1u;
+    } else if (bar_hit.kind == PaginationHitKind::Dot && bar_hit.page_index != current_page_) {
+        target_page = bar_hit.page_index;
+    } else {
+        const RectF effective_wa = ComputeEffectiveWorkAreaLocalDip();
+        const RectF bounds = !effective_wa.IsEmpty() ? effective_wa : GetLocalBounds();
+        if (!bounds.IsEmpty()) {
+            // Suppress edge auto-flip on borders shared with an adjacent monitor to avoid
+            // unintended page flips when dragging icons across monitors.
+            if (!has_neighbor_left_ &&
+                local_pt_dip.x <= bounds.left + kDragEdgePageFlipZoneDip &&
+                current_page_ > 0u) {
+                target_page = current_page_ - 1u;
+            } else if (!has_neighbor_right_ &&
+                       local_pt_dip.x >= bounds.right - kDragEdgePageFlipZoneDip &&
+                       current_page_ < max_allowed_page &&
+                       (page_count_ > 1u || !items_.empty())) {
+                target_page = current_page_ + 1u;
+            }
+        }
+    }
+
+    if (!target_page.has_value()) {
+        if (drag_hover_target_page_.has_value()) {
+            ResetDragCrossPageHover();
+            const PaginationBarLayout layout = ComputePaginationBarLayout();
+            if (!layout.capsule_rect_dip.IsEmpty()) {
+                InvalidateLocalRect(layout.capsule_rect_dip.Inflate(4.0f, 4.0f));
+            }
+        }
+        return;
+    }
+
+    const uint64_t now_ms = ::GetTickCount64();
+    if (!drag_hover_target_page_.has_value() || *drag_hover_target_page_ != *target_page) {
+        drag_hover_target_page_ = target_page;
+        drag_hover_page_start_ms_ = now_ms;
+        if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
+            ::SetTimer(hwnd_, kDragPageFlipTimerId, static_cast<UINT>(kDragPageFlipDwellMs), nullptr);
+            drag_page_flip_timer_running_ = true;
+        }
+        const PaginationBarLayout layout = ComputePaginationBarLayout();
+        if (!layout.capsule_rect_dip.IsEmpty()) {
+            InvalidateLocalRect(layout.capsule_rect_dip.Inflate(4.0f, 4.0f));
+        }
+        return;
+    }
+
+    if (now_ms >= drag_hover_page_start_ms_ &&
+        (now_ms - drag_hover_page_start_ms_) >= kDragPageFlipDwellMs) {
+        const size_t flip_to = *target_page;
+        ResetDragCrossPageHover();
+        if (flip_to >= page_count_) {
+            drag_virtual_page_active_ = true;
+        }
+        SetCurrentPage(flip_to);
+        if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE && !in_paint_pass_) {
+            ::UpdateWindow(hwnd_);
+        }
+    }
+}
+
+bool DesktopGridView::HandlePaginationBarClick(PointF local_pt_dip) {
+    const PaginationHitResult hit = HitTestPaginationBar(local_pt_dip);
+    if (hit.kind == PaginationHitKind::None) {
+        return false;
+    }
+    if (hit.kind == PaginationHitKind::PrevArrow && current_page_ > 0u) {
+        SetCurrentPage(current_page_ - 1u);
+    } else if (hit.kind == PaginationHitKind::NextArrow && current_page_ + 1u < page_count_) {
+        SetCurrentPage(current_page_ + 1u);
+    } else if (hit.kind == PaginationHitKind::Dot && hit.page_index < page_count_) {
+        SetCurrentPage(hit.page_index);
+    }
+    return true;
 }
 
 RectF DesktopGridView::ClampFreeCellRectToWorkAreaDip(const RectF& rect_dip) const noexcept {
@@ -832,7 +1347,11 @@ RectF DesktopGridView::ClampFreeCellRectToWorkAreaDip(const RectF& rect_dip) con
 RectF DesktopGridView::ComputeItemCellRectDip(
     PointI grid_pos,
     PointF free_offset_dip) const noexcept {
-    RectF base = ui::LayoutEngine::GetGridCellRect(grid_metrics_, grid_pos.x, grid_pos.y);
+    const int32_t cols = (std::max)(1, grid_metrics_.columns);
+    const int32_t rows = (std::max)(1, grid_metrics_.rows);
+    const int32_t local_col = (grid_pos.x >= 0) ? (grid_pos.x % cols) : 0;
+    const int32_t safe_row = std::clamp(grid_pos.y, 0, rows - 1);
+    RectF base = ui::LayoutEngine::GetGridCellRect(grid_metrics_, local_col, safe_row);
     if (!view_state_.align_to_grid && !view_state_.auto_arrange) {
         base = ClampFreeCellRectToWorkAreaDip(base.Offset(free_offset_dip.x, free_offset_dip.y));
     }
@@ -864,18 +1383,29 @@ void DesktopGridView::InvalidateItemByHash(uint64_t item_hash) noexcept {
     if (item_hash == 0) {
         return;
     }
-    for (const auto& vis : items_) {
-        if (vis.item.id_hash == item_hash) {
-            const RectF env = ComputeVisualItemPaintEnvelopeDip(vis, true);
-            if (!env.IsEmpty()) {
-                InvalidateLocalRect(env);
-            }
-            return;
-        }
+    auto it = item_index_by_hash_.find(item_hash);
+    if (it == item_index_by_hash_.end() || it->second >= items_.size()) {
+        return;
+    }
+    const auto& vis = items_[it->second];
+    if (!IsItemOnCurrentPage(vis)) {
+        return;
+    }
+    const RectF env = ComputeVisualItemPaintEnvelopeDip(vis, true);
+    if (!env.IsEmpty()) {
+        InvalidateLocalRect(env);
     }
 }
 
 void DesktopGridView::InvalidateItemsByHashes(std::span<const uint64_t> item_hashes) noexcept {
+    if (item_hashes.empty()) {
+        return;
+    }
+    const size_t page_item_count = GetPageItemIndices(current_page_).size();
+    if (item_hashes.size() > (page_item_count / 2u) + 16u) {
+        Invalidate();
+        return;
+    }
     for (uint64_t h : item_hashes) {
         InvalidateItemByHash(h);
     }
@@ -921,14 +1451,23 @@ void DesktopGridView::ReconcilePinnedIconTextures() {
         show_shortcut_arrow = ctx_.themeManager->GetResolvedTheme().show_shortcut_arrow;
     }
 
-    const uint32_t target_px = shell_view::ResolveTierPhysicalSizePx(view_state_.icon_size_tier, dpi_);
+    const bool scope_changed =
+        (last_reconciled_page_ != current_page_) ||
+        (last_reconciled_tier_ != view_state_.icon_size_tier) ||
+        (last_reconciled_dpi_ != dpi_);
+    if (scope_changed && page_icon_cancel_gen_) {
+        page_icon_cancel_gen_->fetch_add(1, std::memory_order_acq_rel);
+        last_reconciled_page_ = current_page_;
+        last_reconciled_tier_ = view_state_.icon_size_tier;
+        last_reconciled_dpi_ = dpi_;
+    }
 
+    const auto& page_indices = GetPageItemIndices(current_page_);
     std::unordered_set<uint64_t> desired_icon_keys;
-    std::unordered_set<uint64_t> desired_type_keys;
-    if (view_state_.show_icons) {
-        desired_icon_keys.reserve(items_.size());
-        desired_type_keys.reserve(items_.size());
-        for (const auto& vis : items_) {
+    if (view_state_.show_icons && !page_indices.empty()) {
+        desired_icon_keys.reserve(page_indices.size());
+        for (size_t idx : page_indices) {
+            const auto& vis = items_[idx];
             const uint64_t key = ComputeItemPinnedIconKey(
                 vis.item,
                 view_state_.icon_size_tier,
@@ -937,62 +1476,96 @@ void DesktopGridView::ReconcilePinnedIconTextures() {
             if (key != 0) {
                 desired_icon_keys.insert(key);
             }
-
-            // Also track shared type fallback key if applicable
-            shell_view::IconExtractionRequest req{};
-            req.path_or_aumid = vis.item.full_path;
-            req.item_kind = vis.item.kind;
-            req.target_size_px = (target_px > 0) ? target_px : 48u;
-            req.file_attributes = vis.item.is_virtual_node ? INVALID_FILE_ATTRIBUTES : vis.item.file_attributes;
-            req.is_recycle_bin_empty = vis.item.is_recycle_bin_empty;
-            if ((vis.item.is_shortcut || vis.item.is_reparse_link) && show_shortcut_arrow) {
-                req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::ShortcutArrow;
-            }
-            if (!vis.item.is_virtual_node && vis.item.file_attributes != INVALID_FILE_ATTRIBUTES) {
-                if (shell_view::IconExtractionPipeline::IsCloudPlaceholderAttributes(vis.item.file_attributes)) {
-                    req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::CloudPending;
-                } else if ((vis.item.file_attributes & FILE_ATTRIBUTE_PINNED) != 0) {
-                    req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::CloudSynced;
-                }
-            }
-            const uint64_t type_key = shell_view::IconExtractionPipeline::ComputeSharedTypeIconKey(req);
-            if (type_key != 0) {
-                desired_type_keys.insert(type_key);
-            }
         }
     }
 
-    if (ctx_.texturePool != nullptr &&
-        (!active_pinned_icon_keys_.empty() || !active_pinned_type_keys_.empty())) {
-        std::vector<uint64_t> stale_keys;
-        stale_keys.reserve(active_pinned_icon_keys_.size() + active_pinned_type_keys_.size());
+    if (ctx_.texturePool != nullptr) {
+        std::vector<uint64_t> added_keys;
+        added_keys.reserve(desired_icon_keys.size());
+        for (uint64_t k : desired_icon_keys) {
+            if (!active_pinned_icon_keys_.contains(k)) {
+                added_keys.push_back(k);
+            }
+        }
+
+        std::vector<uint64_t> removed_keys;
+        removed_keys.reserve(active_pinned_icon_keys_.size());
         for (uint64_t old_key : active_pinned_icon_keys_) {
-            if (!desired_icon_keys.contains(old_key) && !desired_type_keys.contains(old_key)) {
-                stale_keys.push_back(old_key);
+            if (!desired_icon_keys.contains(old_key)) {
+                removed_keys.push_back(old_key);
             }
         }
-        for (uint64_t old_type_key : active_pinned_type_keys_) {
-            if (!desired_type_keys.contains(old_type_key) && !desired_icon_keys.contains(old_type_key)) {
-                stale_keys.push_back(old_type_key);
-            }
+
+        if (!added_keys.empty()) {
+            ctx_.texturePool->AcquirePinRefs(added_keys);
         }
-        if (!stale_keys.empty()) {
-            ctx_.texturePool->UnpinTextures(stale_keys);
+        if (!removed_keys.empty()) {
+            // Demote leaving-page icons to DynamicLru (never hard-evict) and respect multi-monitor pin refs.
+            ctx_.texturePool->ReleasePinRefs(removed_keys, true);
         }
     }
 
     active_pinned_icon_keys_ = std::move(desired_icon_keys);
-    active_pinned_type_keys_ = std::move(desired_type_keys);
+    active_pinned_type_keys_.clear();
+
+    PrewarmAdjacentPageIconTextures();
+}
+
+void DesktopGridView::PrewarmAdjacentPageIconTextures() {
+    if (!view_state_.show_icons || ctx_.iconPipeline == nullptr || page_count_ <= 1u) {
+        return;
+    }
+
+    const uint32_t target_px = shell_view::ResolveTierPhysicalSizePx(view_state_.icon_size_tier, dpi_);
+    const uint64_t cur_gen = page_icon_cancel_gen_
+        ? page_icon_cancel_gen_->load(std::memory_order_acquire)
+        : 0;
+    const uint64_t owner_id = reinterpret_cast<uint64_t>(this);
+
+    auto prewarm_page = [&](size_t adj_page) {
+        const auto& bucket = GetPageItemIndices(adj_page);
+        constexpr size_t kMaxPrewarmPerAdjacentPage = 64u;
+        size_t queued = 0;
+        for (size_t idx : bucket) {
+            if (queued >= kMaxPrewarmPerAdjacentPage) {
+                break;
+            }
+            const auto& vis = items_[idx];
+            shell_view::IconExtractionRequest probe{};
+            probe.path_or_aumid = vis.item.full_path;
+            probe.item_kind = vis.item.kind;
+            probe.target_size_px = (target_px > 0) ? target_px : 48u;
+            probe.file_attributes = vis.item.is_virtual_node ? INVALID_FILE_ATTRIBUTES : vis.item.file_attributes;
+            if (shell_view::IconExtractionPipeline::CanUsePureSharedTypeIcon(probe)) {
+                continue; // Pure shared type icons (.txt, etc.) already share 1 SharedTypeIcon bitmap
+            }
+            (void)ctx_.iconPipeline->RequestNamespaceItemIcon(
+                vis.item,
+                target_px,
+                core::TextureCacheTier::DynamicLru,
+                nullptr,
+                page_icon_cancel_gen_,
+                cur_gen,
+                owner_id);
+            ++queued;
+        }
+    };
+
+    if (current_page_ + 1u < page_count_) {
+        prewarm_page(current_page_ + 1u);
+    }
+    if (current_page_ > 0u) {
+        prewarm_page(current_page_ - 1u);
+    }
 }
 
 void DesktopGridView::ReleaseAllPinnedIconTextures() noexcept {
-    if (ctx_.texturePool != nullptr &&
-        (!active_pinned_icon_keys_.empty() || !active_pinned_type_keys_.empty())) {
-        std::vector<uint64_t> keys;
-        keys.reserve(active_pinned_icon_keys_.size() + active_pinned_type_keys_.size());
-        keys.insert(keys.end(), active_pinned_icon_keys_.begin(), active_pinned_icon_keys_.end());
-        keys.insert(keys.end(), active_pinned_type_keys_.begin(), active_pinned_type_keys_.end());
-        ctx_.texturePool->UnpinTextures(keys);
+    if (page_icon_cancel_gen_) {
+        page_icon_cancel_gen_->fetch_add(1, std::memory_order_acq_rel);
+    }
+    if (ctx_.texturePool != nullptr && !active_pinned_icon_keys_.empty()) {
+        std::vector<uint64_t> keys(active_pinned_icon_keys_.begin(), active_pinned_icon_keys_.end());
+        ctx_.texturePool->ReleasePinRefs(keys, true);
     }
     active_pinned_icon_keys_.clear();
     active_pinned_type_keys_.clear();
@@ -1029,7 +1602,16 @@ bool DesktopGridView::HasForegroundContentInRect(const RectF& clip_rect_dip) con
         return false;
     }
 
-    for (const auto& vis : items_) {
+    if (GetEffectiveDragPageCount() > 1u) {
+        const PaginationBarLayout bar_layout = ComputePaginationBarLayout();
+        if (!bar_layout.capsule_rect_dip.IsEmpty() &&
+            bar_layout.capsule_rect_dip.Inflate(4.0f, 4.0f).Intersects(clip_rect_dip)) {
+            return true;
+        }
+    }
+
+    for (size_t idx : GetPageItemIndices(current_page_)) {
+        const auto& vis = items_[idx];
         const uint64_t hash = vis.item.id_hash;
         const bool is_elevated =
             (hash == hovered_hash_) ||
@@ -1051,33 +1633,27 @@ void DesktopGridView::SetMonitorItems(
     items_ = std::move(items);
     RefreshCellGeometry();
 
-    // Prune stale selection hashes
-    std::unordered_set<uint64_t> valid_hashes;
-    valid_hashes.reserve(items_.size());
-    for (const auto& vis : items_) {
-        valid_hashes.insert(vis.item.id_hash);
-    }
-
+    // Prune stale selection hashes directly against O(1) item_index_by_hash_
     for (auto it = selected_hashes_.begin(); it != selected_hashes_.end();) {
-        if (!valid_hashes.contains(*it)) {
+        if (!item_index_by_hash_.contains(*it)) {
             it = selected_hashes_.erase(it);
         } else {
             ++it;
         }
     }
-    if (!valid_hashes.contains(focused_hash_)) {
+    if (!item_index_by_hash_.contains(focused_hash_)) {
         focused_hash_ = selected_hashes_.empty() ? 0 : *selected_hashes_.begin();
     }
-    if (!valid_hashes.contains(hovered_hash_)) {
+    if (!item_index_by_hash_.contains(hovered_hash_)) {
         hovered_hash_ = 0;
     }
-    if (!valid_hashes.contains(hovered_checkbox_hash_)) {
+    if (!item_index_by_hash_.contains(hovered_checkbox_hash_)) {
         hovered_checkbox_hash_ = 0;
     }
 
-    // Prune stale shortcut drop cache entries and asynchronously resolve new/modified .lnk drop targets
+    // Prune stale shortcut drop cache entries and asynchronously resolve current/adjacent page .lnk targets
     for (auto it = shortcut_drop_cache_.begin(); it != shortcut_drop_cache_.end();) {
-        if (!valid_hashes.contains(it->first)) {
+        if (!item_index_by_hash_.contains(it->first)) {
             it = shortcut_drop_cache_.erase(it);
         } else {
             ++it;
@@ -1087,13 +1663,13 @@ void DesktopGridView::SetMonitorItems(
 
     // If a new item was just created via "New -> Folder / File", automatically select & rename it!
     if (!pending_rename_created_path_.empty()) {
-        for (const auto& vis : items_) {
-            if (_wcsicmp(vis.item.full_path.c_str(), pending_rename_created_path_.c_str()) == 0) {
-                const std::wstring target = pending_rename_created_path_;
-                pending_rename_created_path_.clear();
-                SelectItemByPath(target, true);
-                break;
-            }
+        const uint64_t target_hash = HashNormalizedPathFnv1a64(
+            os::FileSystemUtils::StripExtendedLengthPrefix(pending_rename_created_path_));
+        if (auto it = item_index_by_hash_.find(target_hash);
+            it != item_index_by_hash_.end() && it->second < items_.size()) {
+            const std::wstring target = pending_rename_created_path_;
+            pending_rename_created_path_.clear();
+            SelectItemByPath(target, true);
         }
     }
 }
@@ -1110,20 +1686,25 @@ void DesktopGridView::RefreshShortcutDropTargetsAsync() {
     };
 
     std::vector<PendingLnk> pending;
-    for (const auto& vis : items_) {
-        if (vis.item.kind != shell_view::ShellItemKind::ShortcutLnk) {
-            continue;
+    const size_t min_page = (current_page_ > 0u) ? (current_page_ - 1u) : 0u;
+    const size_t max_page = (page_count_ > 0u) ? (std::min)(page_count_ - 1u, current_page_ + 1u) : 0u;
+    for (size_t p = min_page; p <= max_page; ++p) {
+        for (size_t idx : GetPageItemIndices(p)) {
+            const auto& vis = items_[idx];
+            if (vis.item.kind != shell_view::ShellItemKind::ShortcutLnk) {
+                continue;
+            }
+            auto it = shortcut_drop_cache_.find(vis.item.id_hash);
+            if (it != shortcut_drop_cache_.end() &&
+                it->second.last_write_time_100ns == vis.item.last_write_time_100ns) {
+                continue;
+            }
+            pending.push_back(PendingLnk{
+                .id_hash = vis.item.id_hash,
+                .write_time = vis.item.last_write_time_100ns,
+                .full_path = vis.item.full_path,
+            });
         }
-        auto it = shortcut_drop_cache_.find(vis.item.id_hash);
-        if (it != shortcut_drop_cache_.end() &&
-            it->second.last_write_time_100ns == vis.item.last_write_time_100ns) {
-            continue;
-        }
-        pending.push_back(PendingLnk{
-            .id_hash = vis.item.id_hash,
-            .write_time = vis.item.last_write_time_100ns,
-            .full_path = vis.item.full_path,
-        });
     }
 
     if (pending.empty()) {
@@ -1201,11 +1782,15 @@ void DesktopGridView::SelectAll() {
     }
     pending_ctrl_deselect_hash_ = 0;
     selected_hashes_.clear();
+    selected_hashes_.reserve(items_.size());
     for (const auto& vis : items_) {
         selected_hashes_.insert(vis.item.id_hash);
     }
     if (!items_.empty() && focused_hash_ == 0) {
-        focused_hash_ = items_.front().item.id_hash;
+        const int32_t first_idx = FindFirstItemIndexOnPage(current_page_);
+        focused_hash_ = (first_idx >= 0)
+            ? items_[static_cast<size_t>(first_idx)].item.id_hash
+            : items_.front().item.id_hash;
         selection_anchor_hash_ = focused_hash_;
     }
     Invalidate();
@@ -1229,6 +1814,7 @@ void DesktopGridView::SelectItemByPath(std::wstring_view full_path, bool start_r
             selected_hashes_.insert(vis.item.id_hash);
             focused_hash_ = vis.item.id_hash;
             selection_anchor_hash_ = vis.item.id_hash;
+            EnsureGridPosPageVisible(vis.placement.grid_pos);
             dirty_hashes.push_back(vis.item.id_hash);
             InvalidateItemsByHashes(dirty_hashes);
             if (start_rename) {
@@ -1265,21 +1851,27 @@ int32_t DesktopGridView::HitTestItemAtLocalPoint(PointF local_pt_dip) const noex
     if (!view_state_.show_icons) {
         return -1;
     }
+    const auto& page_indices = GetPageItemIndices(current_page_);
+    if (page_indices.empty()) {
+        return -1;
+    }
 
     // Check hovered / selected items first since their expanded multi-line label plate may overlap below
-    for (int32_t i = static_cast<int32_t>(items_.size()) - 1; i >= 0; --i) {
-        const auto& vis = items_[static_cast<size_t>(i)];
+    for (size_t k = page_indices.size(); k > 0; --k) {
+        const size_t idx = page_indices[k - 1u];
+        const auto& vis = items_[idx];
         const bool is_expanded =
             vis.item.id_hash == hovered_hash_ ||
             selected_hashes_.contains(vis.item.id_hash);
         if (is_expanded && vis.drawn_bounds_dip.Contains(local_pt_dip)) {
-            return i;
+            return static_cast<int32_t>(idx);
         }
     }
 
-    for (int32_t i = static_cast<int32_t>(items_.size()) - 1; i >= 0; --i) {
-        if (items_[static_cast<size_t>(i)].cell_bounds_dip.Contains(local_pt_dip)) {
-            return i;
+    for (size_t k = page_indices.size(); k > 0; --k) {
+        const size_t idx = page_indices[k - 1u];
+        if (items_[idx].cell_bounds_dip.Contains(local_pt_dip)) {
+            return static_cast<int32_t>(idx);
         }
     }
     return -1;
@@ -1289,9 +1881,11 @@ int32_t DesktopGridView::HitTestItemCellAtLocalPoint(PointF local_pt_dip) const 
     if (!view_state_.show_icons) {
         return -1;
     }
-    for (int32_t i = static_cast<int32_t>(items_.size()) - 1; i >= 0; --i) {
-        if (items_[static_cast<size_t>(i)].cell_bounds_dip.Contains(local_pt_dip)) {
-            return i;
+    const auto& page_indices = GetPageItemIndices(current_page_);
+    for (size_t k = page_indices.size(); k > 0; --k) {
+        const size_t idx = page_indices[k - 1u];
+        if (items_[idx].cell_bounds_dip.Contains(local_pt_dip)) {
+            return static_cast<int32_t>(idx);
         }
     }
     return -1;
@@ -1439,16 +2033,19 @@ DesktopGridView::DragHoverResolution DesktopGridView::ResolveDragInteraction(
 
     // Cursor is not inside an item cell body: check narrow vertical seam between two adjacent
     // stationary icons in the same column so moving between two folders stays flicker-free.
-    const PointI grid_cell = ui::LayoutEngine::HitTestGridCellCoord(grid_metrics_, local_pt_dip, false);
+    const PointI grid_cell = HitTestGridCellCoordOnPage(local_pt_dip, false, current_page_);
+    const int32_t cols = (std::max)(1, grid_metrics_.columns);
     if (grid_cell.x >= 0 && grid_cell.y >= 0 && grid_cell.y + 1 < rows) {
-        const RectF above_rc = ui::LayoutEngine::GetGridCellRect(grid_metrics_, grid_cell.x, grid_cell.y);
-        const RectF below_rc = ui::LayoutEngine::GetGridCellRect(grid_metrics_, grid_cell.x, grid_cell.y + 1);
+        const int32_t local_col = grid_cell.x % cols;
+        const RectF above_rc = ui::LayoutEngine::GetGridCellRect(grid_metrics_, local_col, grid_cell.y);
+        const RectF below_rc = ui::LayoutEngine::GetGridCellRect(grid_metrics_, local_col, grid_cell.y + 1);
         if (local_pt_dip.x >= above_rc.left && local_pt_dip.x <= above_rc.right &&
             local_pt_dip.y >= above_rc.bottom && local_pt_dip.y <= below_rc.top) {
             bool has_above = false;
             bool has_below = false;
             const PointI below_cell{grid_cell.x, grid_cell.y + 1};
-            for (const auto& vis : items_) {
+            for (size_t idx : GetPageItemIndices(current_page_)) {
+                const auto& vis = items_[idx];
                 if (is_self_item(vis)) {
                     continue;
                 }
@@ -1469,11 +2066,13 @@ DesktopGridView::DragHoverResolution DesktopGridView::ResolveDragInteraction(
         }
     }
 
-    // In auto_arrange mode, dragging onto blank space appends to the end of the compact queue.
+    // In auto_arrange mode, dragging onto blank space appends to the end of the current page's
+    // visible compact queue (so the insertion indicator stays visible even on earlier pages).
     if (view_state_.auto_arrange) {
         int64_t max_stationary_slot = -1;
         PointI max_stationary_cell{0, 0};
-        for (const auto& vis : items_) {
+        for (size_t idx : GetPageItemIndices(current_page_)) {
+            const auto& vis = items_[idx];
             if (is_self_item(vis)) {
                 continue;
             }
@@ -1491,8 +2090,8 @@ DesktopGridView::DragHoverResolution DesktopGridView::ResolveDragInteraction(
             };
         } else if (!all_desktop_items) {
             out.insert_target = DragInsertTarget{
-                .insert_slot = 0,
-                .visual_cell = PointI{0, 0},
+                .insert_slot = static_cast<int64_t>(current_page_) * cols * rows,
+                .visual_cell = PointI{static_cast<int32_t>(current_page_) * cols, 0},
                 .after_cell = false,
             };
         }
@@ -1503,9 +2102,14 @@ DesktopGridView::DragHoverResolution DesktopGridView::ResolveDragInteraction(
 
 RectF DesktopGridView::ComputeDragInsertIndicatorRectDip(
     const DragInsertTarget& target) const noexcept {
+    if (GetItemPage(target.visual_cell) != current_page_) {
+        return RectF{};
+    }
+    const int32_t cols = (std::max)(1, grid_metrics_.columns);
+    const int32_t local_col = (target.visual_cell.x >= 0) ? (target.visual_cell.x % cols) : target.visual_cell.x;
     const RectF cell_rc = ui::LayoutEngine::GetGridCellRect(
         grid_metrics_,
-        target.visual_cell.x,
+        local_col,
         target.visual_cell.y);
     if (cell_rc.IsEmpty()) {
         return RectF{};
@@ -1543,6 +2147,20 @@ void DesktopGridView::ClearDragVisualState(bool invalidate_dirty_rects) noexcept
     drag_file_count_ = 0;
     drag_lead_item_hash_ = 0;
     drag_lead_label_.clear();
+    ole_drag_cache_valid_ = false;
+    ole_drag_cached_count_ = 0;
+    ole_drag_cached_first_path_.clear();
+    const bool had_virtual_page = drag_virtual_page_active_;
+    drag_virtual_page_active_ = false;
+    ResetDragCrossPageHover();
+    if (had_virtual_page && current_page_ >= page_count_) {
+        UpdatePageCountAndClampCurrentPage();
+        ReconcilePinnedIconTextures();
+        if (invalidate_dirty_rects) {
+            Invalidate();
+            return;
+        }
+    }
 
     if (!invalidate_dirty_rects) {
         return;
@@ -1588,8 +2206,10 @@ void DesktopGridView::OnPaint(const ui::PaintContext& ctx) {
         show_shortcut_arrow = ctx_.themeManager->GetResolvedTheme().show_shortcut_arrow;
     }
 
-    // 2. Pass 1: Paint normal (non-hovered, non-selected, non-drop-highlighted) desktop items
-    for (auto& vis : items_) {
+    // 2. Pass 1: Paint normal (non-hovered, non-selected, non-drop-highlighted) desktop items (O(page_items))
+    const auto& page_indices = GetPageItemIndices(current_page_);
+    for (size_t idx : page_indices) {
+        auto& vis = items_[idx];
         const uint64_t hash = vis.item.id_hash;
         const bool is_elevated =
             (hash == hovered_hash_) ||
@@ -1606,7 +2226,8 @@ void DesktopGridView::OnPaint(const ui::PaintContext& ctx) {
 
     // 3. Pass 2: Paint selected, hovered, and drop-target highlighted items on top
     // so multi-line expanded filenames cleanly overlay any icon in the row below
-    for (auto& vis : items_) {
+    for (size_t idx : page_indices) {
+        auto& vis = items_[idx];
         const uint64_t hash = vis.item.id_hash;
         const bool is_elevated =
             (hash == hovered_hash_) ||
@@ -1634,6 +2255,11 @@ void DesktopGridView::OnPaint(const ui::PaintContext& ctx) {
     // 6. Pass 5: Paint crisp pixel-snapped Win11 rubber-band marquee selection box if active
     if (marquee_box_.IsActive()) {
         PaintMarqueeOverlay(ctx);
+    }
+
+    // 7. Pass 6: Paint bottom-center floating pagination capsule only when icons overflow > 1 page
+    if (GetEffectiveDragPageCount() > 1u) {
+        PaintPaginationBar(ctx);
     }
 }
 
@@ -1775,18 +2401,18 @@ void DesktopGridView::PaintDragGhostPreview(const ui::PaintContext& ctx) {
     ID2D1Bitmap1* ghost_bmp = nullptr;
     core::FluentIconGlyph ghost_glyph = core::FluentIconGlyph::Document;
     if (drag_lead_item_hash_ != 0) {
-        for (const auto& vis : items_) {
-            if (vis.item.id_hash == drag_lead_item_hash_) {
-                ghost_glyph = ResolveFallbackGlyphForItem(vis.item);
-                if (ctx_.iconPipeline != nullptr) {
-                    const uint32_t target_px = shell_view::ResolveTierPhysicalSizePx(view_state_.icon_size_tier, dpi_);
-                    ghost_bmp = ctx_.iconPipeline->RequestNamespaceItemIcon(
-                        vis.item, target_px, core::TextureCacheTier::Pinned, nullptr);
-                    if (ctx_.texturePool != nullptr && ghost_bmp == ctx_.texturePool->GetPlaceholderBitmap()) {
-                        ghost_bmp = nullptr;
-                    }
+        if (auto it = item_index_by_hash_.find(drag_lead_item_hash_);
+            it != item_index_by_hash_.end() && it->second < items_.size()) {
+            const auto& vis = items_[it->second];
+            ghost_glyph = ResolveFallbackGlyphForItem(vis.item);
+            if (ctx_.iconPipeline != nullptr) {
+                const uint32_t target_px = shell_view::ResolveTierPhysicalSizePx(view_state_.icon_size_tier, dpi_);
+                // Use DynamicLru (never Pinned) so cross-page drags never leak pinned keys.
+                ghost_bmp = ctx_.iconPipeline->RequestNamespaceItemIcon(
+                    vis.item, target_px, core::TextureCacheTier::DynamicLru, nullptr);
+                if (ctx_.texturePool != nullptr && ghost_bmp == ctx_.texturePool->GetPlaceholderBitmap()) {
+                    ghost_bmp = nullptr;
                 }
-                break;
             }
         }
     }
@@ -1823,7 +2449,7 @@ void DesktopGridView::PaintDragGhostPreview(const ui::PaintContext& ctx) {
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             DWRITE_WORD_WRAPPING_NO_WRAP);
-        auto layout = ctx.brushes->CreateTextLayout(drag_lead_label_, fmt, ghost_w - 8.0f, 16.0f, true);
+        auto layout = ctx.brushes->GetOrCreateTextLayout(drag_lead_label_, fmt, ghost_w - 8.0f, 16.0f, true);
         if (layout != nullptr) {
             DrawDesktopLabelWithShadow(
                 ctx,
@@ -1905,6 +2531,10 @@ void DesktopGridView::PaintSingleDesktopItem(
     if (ctx_.iconPipeline != nullptr) {
         const HMONITOR mon = monitor_;
         const uint64_t item_hash = vis.item.id_hash;
+        const uint64_t cur_gen = page_icon_cancel_gen_
+            ? page_icon_cancel_gen_->load(std::memory_order_acquire)
+            : 0;
+        const uint64_t owner_id = reinterpret_cast<uint64_t>(this);
         std::weak_ptr<ui::Widget> weak_self = weak_from_this();
         icon_bmp = ctx_.iconPipeline->RequestNamespaceItemIcon(
             vis.item,
@@ -1913,15 +2543,21 @@ void DesktopGridView::PaintSingleDesktopItem(
             [weak_self, mon, item_hash](uint64_t tex_key, ID2D1Bitmap1* /*bmp*/) {
                 if (auto locked = weak_self.lock()) {
                     auto* self = static_cast<DesktopGridView*>(locked.get());
-                    if (!self->active_pinned_icon_keys_.contains(tex_key) && self->ctx_.texturePool != nullptr) {
-                        self->ctx_.texturePool->UnpinTexture(tex_key);
+                    if (!self->active_pinned_icon_keys_.contains(tex_key)) {
+                        if (self->ctx_.texturePool != nullptr) {
+                            const uint64_t k = tex_key;
+                            self->ctx_.texturePool->ReleasePinRefs(std::span<const uint64_t>(&k, 1u), true);
+                        }
                         return;
                     }
                     if (self->monitor_ == mon && !self->in_paint_pass_) {
                         self->InvalidateItemByHash(item_hash);
                     }
                 }
-            });
+            },
+            page_icon_cancel_gen_,
+            cur_gen,
+            owner_id);
         if (ctx_.texturePool != nullptr && icon_bmp == ctx_.texturePool->GetPlaceholderBitmap()) {
             icon_bmp = nullptr;
         }
@@ -2207,21 +2843,14 @@ void DesktopGridView::OnMouseMove(ui::MouseEvent& event) {
 
     if (in_internal_drag_) {
         drag_cursor_local_dip_ = event.local_pos_dip;
-        bool any_virtual_selected = false;
-        for (const auto& vis : items_) {
-            if (selected_hashes_.contains(vis.item.id_hash) &&
-                IsVirtualShellNodePath(vis.item.full_path)) {
-                any_virtual_selected = true;
-                break;
-            }
-        }
+        UpdateDragCrossPageHover(event.local_pos_dip);
 
         const DragHoverResolution resolved = ResolveDragInteraction(
             event.local_pos_dip,
             {},
             &selected_hashes_,
             /*all_desktop_items=*/true,
-            any_virtual_selected);
+            drag_has_virtual_selected_);
 
         drop_highlight_hash_ = (resolved.drop_into_item_idx >= 0)
             ? items_[static_cast<size_t>(resolved.drop_into_item_idx)].item.id_hash
@@ -2261,10 +2890,17 @@ void DesktopGridView::OnMouseMove(ui::MouseEvent& event) {
                     ? drag_anchor_hash_
                     : *selected_hashes_.begin();
                 drag_lead_label_.clear();
+                drag_has_virtual_selected_ = false;
 
-                for (const auto& vis : items_) {
-                    if (vis.item.id_hash == drag_lead_item_hash_) {
-                        drag_lead_label_ = vis.item.display_name;
+                if (auto lead_it = item_index_by_hash_.find(drag_lead_item_hash_);
+                    lead_it != item_index_by_hash_.end() && lead_it->second < items_.size()) {
+                    drag_lead_label_ = items_[lead_it->second].item.display_name;
+                }
+                for (uint64_t sel_hash : selected_hashes_) {
+                    auto it = item_index_by_hash_.find(sel_hash);
+                    if (it != item_index_by_hash_.end() && it->second < items_.size() &&
+                        IsVirtualShellNodePath(items_[it->second].item.full_path)) {
+                        drag_has_virtual_selected_ = true;
                         break;
                     }
                 }
@@ -2277,6 +2913,28 @@ void DesktopGridView::OnMouseMove(ui::MouseEvent& event) {
         }
     }
 
+    const PaginationHitResult new_pag_hit = HitTestPaginationBar(event.local_pos_dip);
+    if (new_pag_hit != hovered_pagination_hit_) {
+        hovered_pagination_hit_ = new_pag_hit;
+        const PaginationBarLayout layout = ComputePaginationBarLayout();
+        if (!layout.capsule_rect_dip.IsEmpty()) {
+            InvalidateLocalRect(layout.capsule_rect_dip.Inflate(4.0f, 4.0f));
+        }
+    }
+    if (new_pag_hit.kind != PaginationHitKind::None) {
+        if (hovered_hash_ != 0) {
+            const uint64_t old_hover = hovered_hash_;
+            hovered_hash_ = 0;
+            InvalidateItemByHash(old_hover);
+        }
+        if (hovered_checkbox_hash_ != 0) {
+            const uint64_t old_cb_hover = hovered_checkbox_hash_;
+            hovered_checkbox_hash_ = 0;
+            InvalidateItemByHash(old_cb_hover);
+        }
+        return;
+    }
+
     const int32_t hit_idx = HitTestItemAtLocalPoint(event.local_pos_dip);
     const uint64_t new_hover = (hit_idx >= 0) ? items_[static_cast<size_t>(hit_idx)].item.id_hash : 0;
     if (new_hover != hovered_hash_) {
@@ -2286,8 +2944,17 @@ void DesktopGridView::OnMouseMove(ui::MouseEvent& event) {
         InvalidateItemByHash(new_hover);
     }
 
-    const int32_t cb_idx = HitTestItemCheckboxAtLocalPoint(event.local_pos_dip);
-    const uint64_t new_cb_hover = (cb_idx >= 0) ? items_[static_cast<size_t>(cb_idx)].item.id_hash : 0;
+    // Reuse hit_idx directly instead of running HitTestItemAtLocalPoint a second time.
+    uint64_t new_cb_hover = 0;
+    if (show_item_checkboxes_ && hit_idx >= 0 && static_cast<size_t>(hit_idx) < items_.size()) {
+        const auto& hit_vis = items_[static_cast<size_t>(hit_idx)];
+        const bool renaming_hit =
+            (rename_controller_ != nullptr && rename_controller_->IsRenaming() &&
+             _wcsicmp(rename_controller_->GetActiveTarget().full_path_or_id.c_str(), hit_vis.item.full_path.c_str()) == 0);
+        if (!renaming_hit && GetItemCheckboxHitRectDip(hit_vis.cell_bounds_dip).Contains(event.local_pos_dip)) {
+            new_cb_hover = hit_vis.item.id_hash;
+        }
+    }
     if (new_cb_hover != hovered_checkbox_hash_) {
         const uint64_t old_cb_hover = hovered_checkbox_hash_;
         hovered_checkbox_hash_ = new_cb_hover;
@@ -2307,6 +2974,13 @@ void DesktopGridView::OnMouseLeave(ui::MouseEvent& event) {
         const uint64_t old_cb_hover = hovered_checkbox_hash_;
         hovered_checkbox_hash_ = 0;
         InvalidateItemByHash(old_cb_hover);
+    }
+    if (hovered_pagination_hit_.kind != PaginationHitKind::None) {
+        hovered_pagination_hit_ = {};
+        const PaginationBarLayout layout = ComputePaginationBarLayout();
+        if (!layout.capsule_rect_dip.IsEmpty()) {
+            InvalidateLocalRect(layout.capsule_rect_dip.Inflate(4.0f, 4.0f));
+        }
     }
 }
 
@@ -2350,9 +3024,22 @@ void DesktopGridView::OnMouseDown(ui::MouseEvent& event) {
         RequestFocus();
     }
 
-    const int32_t hit_idx = HitTestItemAtLocalPoint(event.local_pos_dip);
     const bool has_ctrl = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl);
     const bool has_shift = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+
+    if (page_count_ > 1u && view_state_.show_icons) {
+        if (event.button == ui::MouseButton::Left && HandlePaginationBarClick(event.local_pos_dip)) {
+            event.handled = true;
+            return;
+        }
+        if (event.button == ui::MouseButton::Right &&
+            HitTestPaginationBar(event.local_pos_dip).kind != PaginationHitKind::None) {
+            event.handled = true;
+            return;
+        }
+    }
+
+    const int32_t hit_idx = HitTestItemAtLocalPoint(event.local_pos_dip);
 
     if (event.button == ui::MouseButton::Left && show_item_checkboxes_) {
         const int32_t cb_idx = HitTestItemCheckboxAtLocalPoint(event.local_pos_dip);
@@ -2386,22 +3073,33 @@ void DesktopGridView::OnMouseDown(ui::MouseEvent& event) {
             focused_hash_ = hit_hash;
 
             if (has_shift && selection_anchor_hash_ != 0) {
-                // Range selection between anchor and hit item
+                // Range selection in column-major grid order between anchor and hit item
                 int32_t anchor_idx = -1;
-                for (size_t i = 0; i < items_.size(); ++i) {
-                    if (items_[i].item.id_hash == selection_anchor_hash_) {
-                        anchor_idx = static_cast<int32_t>(i);
-                        break;
-                    }
+                if (auto ait = item_index_by_hash_.find(selection_anchor_hash_);
+                    ait != item_index_by_hash_.end() && ait->second < items_.size()) {
+                    anchor_idx = static_cast<int32_t>(ait->second);
                 }
                 if (!has_ctrl) {
                     selected_hashes_.clear();
                 }
                 if (anchor_idx >= 0) {
-                    const int32_t lo = (std::min)(anchor_idx, hit_idx);
-                    const int32_t hi = (std::max)(anchor_idx, hit_idx);
-                    for (int32_t k = lo; k <= hi; ++k) {
-                        selected_hashes_.insert(items_[static_cast<size_t>(k)].item.id_hash);
+                    const int32_t safe_rows = (std::max)(1, grid_metrics_.rows);
+                    const int64_t slot_a = CellToLinearSlot(items_[static_cast<size_t>(anchor_idx)].placement.grid_pos, safe_rows);
+                    const int64_t slot_b = CellToLinearSlot(hit_vis.placement.grid_pos, safe_rows);
+                    const int64_t lo_slot = (std::min)(slot_a, slot_b);
+                    const int64_t hi_slot = (std::max)(slot_a, slot_b);
+                    const int32_t safe_cols = (std::max)(1, grid_metrics_.columns);
+                    const size_t lo_page = static_cast<size_t>(lo_slot / (static_cast<int64_t>(safe_cols) * safe_rows));
+                    const size_t hi_page = (std::min)(
+                        page_count_ > 0u ? (page_count_ - 1u) : 0u,
+                        static_cast<size_t>(hi_slot / (static_cast<int64_t>(safe_cols) * safe_rows)));
+                    for (size_t p = lo_page; p <= hi_page; ++p) {
+                        for (size_t idx : GetPageItemIndices(p)) {
+                            const int64_t s = CellToLinearSlot(items_[idx].placement.grid_pos, safe_rows);
+                            if (s >= lo_slot && s <= hi_slot) {
+                                selected_hashes_.insert(items_[idx].item.id_hash);
+                            }
+                        }
                     }
                 } else {
                     selected_hashes_.insert(hit_hash);
@@ -2542,7 +3240,7 @@ void DesktopGridView::OnMouseUp(ui::MouseEvent& event) {
 
             if (!moving_items.empty()) {
                 const PointI anchor_cell =
-                    ui::LayoutEngine::HitTestGridCellCoord(grid_metrics_, event.local_pos_dip, true);
+                    HitTestGridCellCoordOnPage(event.local_pos_dip, true, current_page_);
                 RelocateDesktopItemsToAnchorCell(
                     moving_items,
                     anchor_hash,
@@ -2627,10 +3325,10 @@ void DesktopGridView::OnMouseUp(ui::MouseEvent& event) {
         if (hit_idx >= 0) {
             ShowContextMenuForSelectionOrBackground(screen_pt, std::nullopt);
         } else {
-            const PointI clicked_cell = ui::LayoutEngine::HitTestGridCellCoord(
-                grid_metrics_,
+            const PointI clicked_cell = HitTestGridCellCoordOnPage(
                 event.local_pos_dip,
-                true);
+                true,
+                current_page_);
             ShowContextMenuForSelectionOrBackground(screen_pt, clicked_cell);
         }
         event.handled = true;
@@ -2642,6 +3340,11 @@ void DesktopGridView::OnMouseDoubleClick(ui::MouseEvent& event) {
     last_selected_click_hash_ = 0;
     pending_ctrl_deselect_hash_ = 0;
     if (event.button != ui::MouseButton::Left || !view_state_.show_icons) {
+        return;
+    }
+
+    if (page_count_ > 1u && HandlePaginationBarClick(event.local_pos_dip)) {
+        event.handled = true;
         return;
     }
 
@@ -2680,8 +3383,9 @@ void DesktopGridView::OnMouseDoubleClick(ui::MouseEvent& event) {
 }
 
 void DesktopGridView::OnMouseWheel(ui::MouseEvent& event) {
-    // Ctrl + Mouse Wheel dynamically zooms icon size tier
-    if (ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl) &&
+    // Ctrl + Vertical Mouse Wheel dynamically zooms icon size tier
+    if (!event.is_horizontal_wheel &&
+        ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl) &&
         std::abs(event.wheel_delta) > 0.01f) {
         const int32_t dir = (event.wheel_delta > 0.0f) ? 1 : -1;
         if (on_zoom_tier_step_) {
@@ -2689,6 +3393,47 @@ void DesktopGridView::OnMouseWheel(ui::MouseEvent& event) {
         } else if (state_store_ != nullptr && state_store_->StepIconSizeTier(dir)) {
             if (on_view_mutation_) {
                 on_view_mutation_();
+            }
+        }
+        event.handled = true;
+        return;
+    }
+
+    // Standard wheel / horizontal touchpad swipe flips desktop pages when icons overflow > 1 page
+    const bool busy_with_transient_edit =
+        marquee_box_.IsArmed() ||
+        (rename_controller_ != nullptr && rename_controller_->IsRenaming());
+    if (!busy_with_transient_edit &&
+        view_state_.show_icons &&
+        page_count_ > 1u &&
+        std::abs(event.wheel_delta) > 0.01f) {
+        // Positive page_delta advances to the next page: vertical wheel down (< 0) or horizontal swipe right (> 0)
+        const float page_delta = event.is_horizontal_wheel ? event.wheel_delta : -event.wheel_delta;
+        const bool can_move = (page_delta > 0.0f)
+            ? (current_page_ + 1u < page_count_)
+            : (current_page_ > 0u);
+        if (!can_move) {
+            page_wheel_accum_ = 0.0f;
+            return;
+        }
+        const uint64_t now_tick = ::GetTickCount64();
+        if (now_tick - last_page_wheel_tick_ms_ > kPageWheelAccumResetMs ||
+            (page_wheel_accum_ * page_delta < 0.0f)) {
+            page_wheel_accum_ = 0.0f;
+        }
+        last_page_wheel_tick_ms_ = now_tick;
+        page_wheel_accum_ += page_delta;
+
+        constexpr float kWheelFlipThreshold = 0.75f;
+        if (page_wheel_accum_ >= kWheelFlipThreshold) {
+            page_wheel_accum_ = 0.0f;
+            if (current_page_ + 1u < page_count_) {
+                SetCurrentPage(current_page_ + 1u);
+            }
+        } else if (page_wheel_accum_ <= -kWheelFlipThreshold) {
+            page_wheel_accum_ = 0.0f;
+            if (current_page_ > 0u) {
+                SetCurrentPage(current_page_ - 1u);
             }
         }
         event.handled = true;
@@ -2702,24 +3447,49 @@ void DesktopGridView::UpdateMarqueeSelection(
         return;
     }
 
-    std::unordered_set<uint64_t> next_selection;
-    if (mode == ui::MarqueeCombineMode::Append || mode == ui::MarqueeCombineMode::Invert) {
-        next_selection = marquee_base_selection_;
-    }
+    const auto& page_indices = GetPageItemIndices(current_page_);
+    std::vector<uint64_t> changed_hashes;
+    changed_hashes.reserve(page_indices.size());
 
     uint64_t latest_selected_in_box = 0;
-    for (const auto& vis : items_) {
-        if (vis.cell_bounds_dip.Intersects(marquee_rect_dip)) {
+
+    if (mode == ui::MarqueeCombineMode::Replace) {
+        std::unordered_set<uint64_t> next_selection;
+        next_selection.reserve(page_indices.size());
+        for (size_t idx : page_indices) {
+            const auto& vis = items_[idx];
+            if (vis.cell_bounds_dip.Intersects(marquee_rect_dip)) {
+                next_selection.insert(vis.item.id_hash);
+                latest_selected_in_box = vis.item.id_hash;
+            }
+        }
+        for (size_t idx : page_indices) {
+            const uint64_t h = items_[idx].item.id_hash;
+            if (next_selection.contains(h) != selected_hashes_.contains(h)) {
+                changed_hashes.push_back(h);
+            }
+        }
+        selected_hashes_ = std::move(next_selection);
+    } else {
+        // Append / Invert only mutate items on the current page (O(P) instead of copying 10K-item sets!)
+        for (size_t idx : page_indices) {
+            const auto& vis = items_[idx];
             const uint64_t h = vis.item.id_hash;
-            if (mode == ui::MarqueeCombineMode::Invert) {
-                if (next_selection.contains(h)) {
-                    next_selection.erase(h);
+            const bool in_box = vis.cell_bounds_dip.Intersects(marquee_rect_dip);
+            const bool base_sel = marquee_base_selection_.contains(h);
+            const bool desired_sel = (mode == ui::MarqueeCombineMode::Invert)
+                ? (in_box ? !base_sel : base_sel)
+                : (base_sel || in_box);
+            const bool cur_sel = selected_hashes_.contains(h);
+            if (desired_sel != cur_sel) {
+                if (desired_sel) {
+                    selected_hashes_.insert(h);
                 } else {
-                    next_selection.insert(h);
-                    latest_selected_in_box = h;
+                    selected_hashes_.erase(h);
                 }
-            } else {
-                next_selection.insert(h);
+                changed_hashes.push_back(h);
+            }
+            if (in_box && desired_sel) {
                 latest_selected_in_box = h;
             }
         }
@@ -2728,36 +3498,32 @@ void DesktopGridView::UpdateMarqueeSelection(
     uint64_t next_focus = focused_hash_;
     if (latest_selected_in_box != 0) {
         next_focus = latest_selected_in_box;
-    } else if (next_selection.empty()) {
+    } else if (selected_hashes_.empty()) {
         next_focus = 0;
-    } else if (!next_selection.contains(next_focus)) {
-        next_focus = *next_selection.begin();
+    } else if (!selected_hashes_.contains(next_focus)) {
+        next_focus = *selected_hashes_.begin();
     }
 
-    if (next_selection != selected_hashes_ || next_focus != focused_hash_) {
-        std::vector<uint64_t> changed_hashes;
-        for (const auto& vis : items_) {
-            const uint64_t h = vis.item.id_hash;
-            const bool sel_changed = (next_selection.contains(h) != selected_hashes_.contains(h));
-            const bool foc_changed = ((h == next_focus) != (h == focused_hash_));
-            if (sel_changed || foc_changed) {
-                changed_hashes.push_back(h);
-            }
+    if (next_focus != focused_hash_) {
+        if (focused_hash_ != 0) {
+            changed_hashes.push_back(focused_hash_);
         }
-        selected_hashes_ = std::move(next_selection);
+        if (next_focus != 0) {
+            changed_hashes.push_back(next_focus);
+        }
         focused_hash_ = next_focus;
-        for (uint64_t h : changed_hashes) {
-            InvalidateItemByHash(h);
-        }
+    }
+
+    if (!changed_hashes.empty()) {
+        InvalidateItemsByHashes(changed_hashes);
     }
 }
 
 std::optional<PointI> DesktopGridView::LookupCurrentOrRememberedGridPos(
     const shell_view::ShellNamespaceItem& item) const {
-    for (const auto& vis : items_) {
-        if (vis.item.id_hash == item.id_hash) {
-            return vis.placement.grid_pos;
-        }
+    if (auto it = item_index_by_hash_.find(item.id_hash);
+        it != item_index_by_hash_.end() && it->second < items_.size()) {
+        return items_[it->second].placement.grid_pos;
     }
     if (state_store_ != nullptr) {
         if (const auto remembered = state_store_->GetRememberedGridPos(item, is_portrait_)) {
@@ -2836,11 +3602,15 @@ std::vector<PointI> DesktopGridView::ComputeRelativeTargetCells(
         }
     }
 
-    // Clamp anchor so the entire multi-item formation stays cohesive when dropped near screen edges
+    // Clamp anchor so the entire multi-item formation stays cohesive within the target page
+    const int32_t target_page = (anchor_target_cell.x > 0) ? (anchor_target_cell.x / cols) : 0;
+    const int32_t page_col_min = target_page * cols;
+    const int32_t page_col_max = page_col_min + cols - 1;
+
     PointI effective_anchor = anchor_target_cell;
     if (max_dx - min_dx < cols) {
-        const int32_t lo_x = -min_dx;
-        const int32_t hi_x = (cols - 1) - max_dx;
+        const int32_t lo_x = page_col_min - min_dx;
+        const int32_t hi_x = page_col_max - max_dx;
         if (lo_x <= hi_x) {
             effective_anchor.x = std::clamp(effective_anchor.x, lo_x, hi_x);
         }
@@ -2856,7 +3626,7 @@ std::vector<PointI> DesktopGridView::ComputeRelativeTargetCells(
     resolved.resize(moving_items.size());
     for (size_t i = 0; i < moving_items.size(); ++i) {
         const PointI desired{
-            std::clamp(effective_anchor.x + (old_positions[i].x - anchor_old_pos.x), 0, cols - 1),
+            std::clamp(effective_anchor.x + (old_positions[i].x - anchor_old_pos.x), page_col_min, page_col_max),
             std::clamp(effective_anchor.y + (old_positions[i].y - anchor_old_pos.y), 0, rows - 1),
         };
         const PointI final_cell = FindNearestFreeGridSlot(occupied, cols, rows, desired);
@@ -3031,37 +3801,21 @@ void DesktopGridView::RelocateDesktopItemsToAnchorCell(
                 base_insert_slot -= 1;
             }
 
-            const bool start_in_visible_grid = (anchor_visual_slot < total_slots);
-
             std::unordered_set<int64_t> locked_slots;
             locked_slots.reserve(moving_items.size() + 1u);
             if (insert_target->after_cell) {
                 locked_slots.insert(anchor_visual_slot);
             }
 
-            int64_t next_overflow_slot = total_slots;
+            int64_t next_overflow_slot = (std::max)(total_slots, base_insert_slot);
             for (size_t k = 0; k < insert_order.size(); ++k) {
                 const size_t moving_idx = insert_order[k];
                 const int64_t offset = static_cast<int64_t>(k);
                 int64_t desired_slot = base_insert_slot + offset;
 
-                if (start_in_visible_grid && desired_slot >= total_slots) {
-                    const int64_t span_step = offset + (insert_target->after_cell ? 1 : 0);
-                    if (span_step < total_slots) {
-                        const int64_t wrapped = desired_slot % total_slots;
-                        if (!locked_slots.contains(wrapped)) {
-                            desired_slot = wrapped;
-                        } else {
-                            desired_slot = next_overflow_slot++;
-                        }
-                    } else {
-                        desired_slot = next_overflow_slot++;
-                    }
-                }
-
                 if (!MakeRoomAtSlotWithRippleShift(
                         slot_to_stationary, locked_slots, cols, rows, desired_slot)) {
-                    int64_t fallback_slot = (std::max)(total_slots, next_overflow_slot);
+                    int64_t fallback_slot = (std::max)(desired_slot, next_overflow_slot);
                     while (locked_slots.contains(fallback_slot) ||
                            slot_to_stationary.contains(fallback_slot)) {
                         ++fallback_slot;
@@ -3093,9 +3847,10 @@ void DesktopGridView::RelocateDesktopItemsToAnchorCell(
     if (!view_state_.align_to_grid && !view_state_.auto_arrange && !used_insert_reorder) {
         for (size_t i = 0; i < moving_items.size(); ++i) {
             if (moving_items[i].id_hash == anchor_hash || (anchor_hash == 0 && i == 0)) {
+                const int32_t local_col = (target_cells[i].x >= 0) ? (target_cells[i].x % cols) : target_cells[i].x;
                 const RectF cell_rc = ui::LayoutEngine::GetGridCellRect(
                     grid_metrics_,
-                    target_cells[i].x,
+                    local_col,
                     target_cells[i].y);
                 anchor_free_offset = PointF{
                     (drop_local_dip.x - drag_item_grab_offset_dip_.x) - cell_rc.left,
@@ -3109,18 +3864,24 @@ void DesktopGridView::RelocateDesktopItemsToAnchorCell(
     std::vector<shell_view::DesktopGridCoordDelta> undo_deltas;
     undo_deltas.reserve(moving_items.size() + shifted_stationary_items.size());
 
+    std::vector<DesktopStateStore::BatchGridPositionUpdate> state_updates;
+    if (state_store_ != nullptr) {
+        state_updates.reserve(moving_items.size() + shifted_stationary_items.size());
+    }
+
     // Commit shifted stationary items first
     for (const auto& [item_idx, final_cell] : shifted_stationary_items) {
         auto& vis = items_[item_idx];
         const PointI old_pos = vis.placement.grid_pos;
 
         if (state_store_ != nullptr) {
-            state_store_->SetItemGridPosition(
-                vis.item,
-                monitor_id_,
-                final_cell,
-                is_portrait_,
-                PointF{0.0f, 0.0f});
+            state_updates.push_back(DesktopStateStore::BatchGridPositionUpdate{
+                .key = DesktopStateStore::MakeItemStateKey(vis.item),
+                .target_monitor_id = monitor_id_,
+                .new_grid_pos = final_cell,
+                .is_portrait_monitor = is_portrait_,
+                .free_offset_dip = PointF{0.0f, 0.0f},
+            });
         }
 
         vis.placement.grid_pos = final_cell;
@@ -3146,9 +3907,10 @@ void DesktopGridView::RelocateDesktopItemsToAnchorCell(
 
         PointF item_free_offset{0.0f, 0.0f};
         if (free_placement_mode) {
+            const int32_t local_col = (final_cell.x >= 0) ? (final_cell.x % cols) : final_cell.x;
             const RectF cell_rc = ui::LayoutEngine::GetGridCellRect(
                 grid_metrics_,
-                final_cell.x,
+                local_col,
                 final_cell.y);
             const RectF clamped_rc = ClampFreeCellRectToWorkAreaDip(
                 cell_rc.Offset(anchor_free_offset.x, anchor_free_offset.y));
@@ -3159,21 +3921,20 @@ void DesktopGridView::RelocateDesktopItemsToAnchorCell(
         }
 
         if (state_store_ != nullptr) {
-            state_store_->SetItemGridPosition(
-                item,
-                monitor_id_,
-                final_cell,
-                is_portrait_,
-                item_free_offset);
+            state_updates.push_back(DesktopStateStore::BatchGridPositionUpdate{
+                .key = DesktopStateStore::MakeItemStateKey(item),
+                .target_monitor_id = monitor_id_,
+                .new_grid_pos = final_cell,
+                .is_portrait_monitor = is_portrait_,
+                .free_offset_dip = item_free_offset,
+            });
         }
 
-        // Update local visual placement immediately so standalone/headless views stay in sync
-        for (auto& vis : items_) {
-            if (vis.item.id_hash == item.id_hash) {
-                vis.placement.grid_pos = final_cell;
-                vis.placement.free_offset_dip = item_free_offset;
-                break;
-            }
+        // Update local visual placement immediately in O(1) via item_index_by_hash_
+        if (auto it = item_index_by_hash_.find(item.id_hash);
+            it != item_index_by_hash_.end() && it->second < items_.size()) {
+            items_[it->second].placement.grid_pos = final_cell;
+            items_[it->second].placement.free_offset_dip = item_free_offset;
         }
 
         const bool moved_across_monitors = !hashes_already_on_this_monitor.contains(item.id_hash);
@@ -3187,6 +3948,10 @@ void DesktopGridView::RelocateDesktopItemsToAnchorCell(
                 .new_row = final_cell.y,
             });
         }
+    }
+
+    if (state_store_ != nullptr && !state_updates.empty()) {
+        state_store_->SetItemGridPositionsBatch(state_updates);
     }
 
     RefreshCellGeometry();
@@ -3264,6 +4029,18 @@ shell_view::WindowDropTargetCallbacks DesktopGridView::BuildDropTargetCallbacks(
             bool any_virtual = false;
             bool all_desktop = false;
         };
+        const std::wstring_view first_path = dragged_files.empty()
+            ? std::wstring_view{}
+            : std::wstring_view(dragged_files.front());
+        if (ole_drag_cache_valid_ &&
+            ole_drag_cached_count_ == dragged_files.size() &&
+            ole_drag_cached_first_path_ == first_path) {
+            return DraggedFileClassification{
+                .any_virtual = ole_drag_any_virtual_,
+                .all_desktop = ole_drag_all_desktop_,
+            };
+        }
+
         DraggedFileClassification info{};
         info.all_desktop = !dragged_files.empty();
         for (const auto& p : dragged_files) {
@@ -3271,22 +4048,27 @@ shell_view::WindowDropTargetCallbacks DesktopGridView::BuildDropTargetCallbacks(
                 info.any_virtual = true;
             }
             if (info.all_desktop) {
-                bool matched = false;
-                for (const auto& vis : items_) {
-                    if (_wcsicmp(vis.item.full_path.c_str(), p.c_str()) == 0) {
-                        matched = true;
-                        break;
-                    }
-                }
+                const uint64_t h = HashNormalizedPathFnv1a64(
+                    os::FileSystemUtils::StripExtendedLengthPrefix(p));
+                bool matched = item_index_by_hash_.contains(h);
                 if (!matched && ctx_.desktopModel != nullptr &&
-                    ctx_.desktopModel->FindItemByPath(p).has_value()) {
+                    ctx_.desktopModel->FindItemByHash(h).has_value()) {
                     matched = true;
                 }
                 if (!matched) {
                     info.all_desktop = false;
                 }
             }
+            if (!info.all_desktop && info.any_virtual) {
+                break;
+            }
         }
+
+        ole_drag_cache_valid_ = true;
+        ole_drag_all_desktop_ = info.all_desktop;
+        ole_drag_any_virtual_ = info.any_virtual;
+        ole_drag_cached_count_ = dragged_files.size();
+        ole_drag_cached_first_path_ = std::wstring(first_path);
         return info;
     };
 
@@ -3295,6 +4077,9 @@ shell_view::WindowDropTargetCallbacks DesktopGridView::BuildDropTargetCallbacks(
                           std::span<const std::wstring> dragged_files) -> shell_view::DropTargetHitResult {
         shell_view::DropTargetHitResult res{};
         const PointF local_dip = ScreenPxToLocalDip(screen_pt);
+        drag_cursor_local_dip_ = local_dip;
+        // Update cross-page dwell BEFORE hit-testing so on_hit_test and on_drag_over always see the exact same page.
+        UpdateDragCrossPageHover(local_dip);
         const auto cls = classify_dragged_files(dragged_files);
 
         const DragHoverResolution resolved = ResolveDragInteraction(
@@ -3331,6 +4116,9 @@ shell_view::WindowDropTargetCallbacks DesktopGridView::BuildDropTargetCallbacks(
                                   bool is_enter) {
         const PointF local_dip = ScreenPxToLocalDip(screen_pt);
         drag_cursor_local_dip_ = local_dip;
+        if (is_enter) {
+            ole_drag_cache_valid_ = false;
+        }
 
         // OS CLSID_DragDropHelper renders the cursor-following thumbnail & DROPDESCRIPTION pill;
         // draw only container icon highlight OR a minimal 2px insertion line (no grid overlay).
@@ -3441,10 +4229,10 @@ shell_view::WindowDropTargetCallbacks DesktopGridView::BuildDropTargetCallbacks(
         }
 
         const PointF drop_local_dip = ScreenPxToLocalDip(screen_pt);
-        const PointI anchor_cell = ui::LayoutEngine::HitTestGridCellCoord(
-            grid_metrics_,
+        const PointI anchor_cell = HitTestGridCellCoordOnPage(
             drop_local_dip,
-            true);
+            true,
+            current_page_);
 
         bool any_virtual_dropped = false;
         for (const auto& p : dropped_files) {
@@ -3517,9 +4305,7 @@ shell_view::WindowDropTargetCallbacks DesktopGridView::BuildDropTargetCallbacks(
             PointI hint_cell = anchor_cell;
             bool shift_if_occupied = false;
 
-            const int32_t cols = (std::max)(1, grid_metrics_.columns);
             const int32_t rows = (std::max)(1, grid_metrics_.rows);
-            const int64_t total_slots = static_cast<int64_t>(cols) * static_cast<int64_t>(rows);
 
             const DragHoverResolution resolved_ext = ResolveDragInteraction(
                 drop_local_dip,
@@ -3559,11 +4345,6 @@ shell_view::WindowDropTargetCallbacks DesktopGridView::BuildDropTargetCallbacks(
                     if (!above_occupied) {
                         target_slot -= 1;
                     }
-                }
-                if (!view_state_.auto_arrange &&
-                    target_slot >= total_slots &&
-                    CellToLinearSlot(ext_insert->visual_cell, rows) < total_slots) {
-                    target_slot = 0;
                 }
                 hint_cell = LinearSlotToCell(target_slot, rows);
                 shift_if_occupied = true;
@@ -3636,6 +4417,38 @@ void DesktopGridView::OnKeyDown(ui::KeyEvent& event) {
             event.handled = true;
             return;
 
+        case VK_PRIOR:
+            if (!has_ctrl && !has_alt && !has_shift &&
+                view_state_.show_icons && page_count_ > 1u && current_page_ > 0u) {
+                SetCurrentPage(current_page_ - 1u);
+                const int32_t first_idx = FindFirstItemIndexOnPage(current_page_);
+                if (first_idx >= 0) {
+                    const uint64_t h = items_[static_cast<size_t>(first_idx)].item.id_hash;
+                    focused_hash_ = h;
+                    selection_anchor_hash_ = h;
+                    selected_hashes_.clear();
+                    selected_hashes_.insert(h);
+                }
+                event.handled = true;
+            }
+            return;
+
+        case VK_NEXT:
+            if (!has_ctrl && !has_alt && !has_shift &&
+                view_state_.show_icons && page_count_ > 1u && current_page_ + 1u < page_count_) {
+                SetCurrentPage(current_page_ + 1u);
+                const int32_t first_idx = FindFirstItemIndexOnPage(current_page_);
+                if (first_idx >= 0) {
+                    const uint64_t h = items_[static_cast<size_t>(first_idx)].item.id_hash;
+                    focused_hash_ = h;
+                    selection_anchor_hash_ = h;
+                    selected_hashes_.clear();
+                    selected_hashes_.insert(h);
+                }
+                event.handled = true;
+            }
+            return;
+
         case VK_HOME:
             NavigateFocusHomeOrEnd(false, has_shift);
             event.handled = true;
@@ -3654,18 +4467,23 @@ void DesktopGridView::OnKeyDown(ui::KeyEvent& event) {
         case VK_SPACE:
             if (!has_alt && !items_.empty()) {
                 uint64_t target_hash = focused_hash_;
-                if (target_hash == 0) {
-                    target_hash = items_.front().item.id_hash;
-                }
                 bool found = false;
-                for (const auto& vis : items_) {
-                    if (vis.item.id_hash == target_hash) {
-                        found = true;
-                        break;
+                if (target_hash != 0) {
+                    for (const auto& vis : items_) {
+                        if (vis.item.id_hash == target_hash) {
+                            found = true;
+                            break;
+                        }
                     }
                 }
                 if (!found) {
                     target_hash = items_.front().item.id_hash;
+                    for (const auto& vis : items_) {
+                        if (IsItemOnCurrentPage(vis)) {
+                            target_hash = vis.item.id_hash;
+                            break;
+                        }
+                    }
                 }
                 if (selected_hashes_.contains(target_hash)) {
                     selected_hashes_.erase(target_hash);
@@ -3674,6 +4492,7 @@ void DesktopGridView::OnKeyDown(ui::KeyEvent& event) {
                 }
                 focused_hash_ = target_hash;
                 selection_anchor_hash_ = target_hash;
+                EnsureItemHashPageVisible(target_hash);
                 InvalidateItemByHash(target_hash);
                 event.handled = true;
             }
@@ -3704,10 +4523,15 @@ void DesktopGridView::OnKeyDown(ui::KeyEvent& event) {
                 CopyOrCutSelectedToClipboard(true);
                 event.handled = true;
                 return;
-            case 'V':
-                PasteFromClipboardAt(std::nullopt);
+            case 'V': {
+                const int32_t cols = (std::max)(1, grid_metrics_.columns);
+                const std::optional<PointI> page_hint = (current_page_ > 0u)
+                    ? std::optional<PointI>{PointI{static_cast<int32_t>(current_page_) * cols, 0}}
+                    : std::nullopt;
+                PasteFromClipboardAt(page_hint);
                 event.handled = true;
                 return;
+            }
             case 'Z':
                 if (!has_shift && ctx_.fileOpEngine != nullptr) {
                     ctx_.fileOpEngine->UndoLastAsync(hwnd_);
@@ -3722,7 +4546,11 @@ void DesktopGridView::OnKeyDown(ui::KeyEvent& event) {
                 return;
             case 'N':
                 if (has_shift) {
-                    CreateNewFolderOnDesktop(std::nullopt);
+                    const int32_t cols = (std::max)(1, grid_metrics_.columns);
+                    const std::optional<PointI> page_hint = (current_page_ > 0u)
+                        ? std::optional<PointI>{PointI{static_cast<int32_t>(current_page_) * cols, 0}}
+                        : std::nullopt;
+                    CreateNewFolderOnDesktop(page_hint);
                     event.handled = true;
                 }
                 return;
@@ -3754,73 +4582,85 @@ void DesktopGridView::NavigateFocusByArrow(uint32_t virtual_key, bool extend_sel
     }
 
     int32_t cur_idx = -1;
-    for (size_t i = 0; i < items_.size(); ++i) {
-        if (items_[i].item.id_hash == focused_hash_) {
-            cur_idx = static_cast<int32_t>(i);
-            break;
-        }
+    if (auto it = item_index_by_hash_.find(focused_hash_);
+        it != item_index_by_hash_.end() && it->second < items_.size()) {
+        cur_idx = static_cast<int32_t>(it->second);
     }
 
     if (cur_idx < 0) {
+        const int32_t first_on_page = FindFirstItemIndexOnPage(current_page_);
+        const size_t pick_idx = (first_on_page >= 0) ? static_cast<size_t>(first_on_page) : 0u;
         std::vector<uint64_t> dirty_hashes(selected_hashes_.begin(), selected_hashes_.end());
-        const uint64_t first_hash = items_.front().item.id_hash;
+        const uint64_t first_hash = items_[pick_idx].item.id_hash;
         focused_hash_ = first_hash;
         selection_anchor_hash_ = first_hash;
         selected_hashes_.clear();
         selected_hashes_.insert(first_hash);
+        EnsureGridPosPageVisible(items_[pick_idx].placement.grid_pos);
         dirty_hashes.push_back(first_hash);
         InvalidateItemsByHashes(dirty_hashes);
         return;
     }
 
     const PointI cur_pos = items_[static_cast<size_t>(cur_idx)].placement.grid_pos;
+    const size_t cur_page = GetItemPage(cur_pos);
     int32_t best_idx = -1;
     int64_t best_score = (std::numeric_limits<int64_t>::max)();
 
-    // Spatial nearest-neighbor search in the 2D grid (handles both dense and sparse layouts)
-    for (size_t i = 0; i < items_.size(); ++i) {
-        if (static_cast<int32_t>(i) == cur_idx) {
-            continue;
-        }
-        const PointI cand = items_[i].placement.grid_pos;
-        const int32_t dcol = cand.x - cur_pos.x;
-        const int32_t drow = cand.y - cur_pos.y;
-
-        int32_t primary_dist = 0;
-        int32_t secondary_dist = 0;
-        switch (virtual_key) {
-            case VK_LEFT:
-                if (dcol >= 0) continue;
-                primary_dist = -dcol;
-                secondary_dist = std::abs(drow);
-                break;
-            case VK_RIGHT:
-                if (dcol <= 0) continue;
-                primary_dist = dcol;
-                secondary_dist = std::abs(drow);
-                break;
-            case VK_UP:
-                if (drow >= 0) continue;
-                primary_dist = -drow;
-                secondary_dist = std::abs(dcol);
-                break;
-            case VK_DOWN:
-                if (drow <= 0) continue;
-                primary_dist = drow;
-                secondary_dist = std::abs(dcol);
-                break;
-            default:
+    auto scan_candidates = [&](const std::vector<size_t>& bucket) {
+        for (size_t i : bucket) {
+            if (static_cast<int32_t>(i) == cur_idx) {
                 continue;
-        }
+            }
+            const PointI cand = items_[i].placement.grid_pos;
+            const int32_t dcol = cand.x - cur_pos.x;
+            const int32_t drow = cand.y - cur_pos.y;
 
-        // Strongly prefer items in the same row/column (secondary_dist == 0)
-        const int64_t score =
-            static_cast<int64_t>(secondary_dist) * 1000LL +
-            static_cast<int64_t>(primary_dist);
-        if (score < best_score) {
-            best_score = score;
-            best_idx = static_cast<int32_t>(i);
+            int32_t primary_dist = 0;
+            int32_t secondary_dist = 0;
+            switch (virtual_key) {
+                case VK_LEFT:
+                    if (dcol >= 0) continue;
+                    primary_dist = -dcol;
+                    secondary_dist = std::abs(drow);
+                    break;
+                case VK_RIGHT:
+                    if (dcol <= 0) continue;
+                    primary_dist = dcol;
+                    secondary_dist = std::abs(drow);
+                    break;
+                case VK_UP:
+                    if (drow >= 0) continue;
+                    primary_dist = -drow;
+                    secondary_dist = std::abs(dcol);
+                    break;
+                case VK_DOWN:
+                    if (drow <= 0) continue;
+                    primary_dist = drow;
+                    secondary_dist = std::abs(dcol);
+                    break;
+                default:
+                    continue;
+            }
+
+            // Strongly prefer items in the same row/column (secondary_dist == 0)
+            const int64_t score =
+                static_cast<int64_t>(secondary_dist) * 1000LL +
+                static_cast<int64_t>(primary_dist);
+            if (score < best_score) {
+                best_score = score;
+                best_idx = static_cast<int32_t>(i);
+            }
         }
+    };
+
+    // Up/Down stays strictly within the current page (O(P)); Left/Right searches current page
+    // and adjacent page when stepping across a page boundary.
+    scan_candidates(GetPageItemIndices(cur_page));
+    if (best_idx < 0 && virtual_key == VK_LEFT && cur_page > 0u) {
+        scan_candidates(GetPageItemIndices(cur_page - 1u));
+    } else if (best_idx < 0 && virtual_key == VK_RIGHT && cur_page + 1u < page_count_) {
+        scan_candidates(GetPageItemIndices(cur_page + 1u));
     }
 
     if (best_idx < 0) {
@@ -3839,6 +4679,7 @@ void DesktopGridView::NavigateFocusByArrow(uint32_t virtual_key, bool extend_sel
         selection_anchor_hash_ = next_hash;
     }
     selected_hashes_.insert(next_hash);
+    EnsureGridPosPageVisible(items_[static_cast<size_t>(best_idx)].placement.grid_pos);
     dirty_hashes.push_back(next_hash);
     InvalidateItemsByHashes(dirty_hashes);
 }
@@ -3871,6 +4712,7 @@ void DesktopGridView::NavigateFocusHomeOrEnd(bool to_end, bool extend_selection)
         selection_anchor_hash_ = target_hash;
     }
     selected_hashes_.insert(target_hash);
+    EnsureGridPosPageVisible(items_[target_idx].placement.grid_pos);
     dirty_hashes.push_back(target_hash);
     InvalidateItemsByHashes(dirty_hashes);
 }
@@ -3938,6 +4780,7 @@ void DesktopGridView::PerformTypeAheadMatch(wchar_t ch) {
         selected_hashes_.insert(hash);
         focused_hash_ = hash;
         selection_anchor_hash_ = hash;
+        EnsureGridPosPageVisible(items_[static_cast<size_t>(matched_idx)].placement.grid_pos);
         dirty_hashes.push_back(hash);
         InvalidateItemsByHashes(dirty_hashes);
     }
@@ -4104,28 +4947,59 @@ std::optional<shell_view::InlineRenameTarget> DesktopGridView::BuildRenameTarget
 
 std::optional<shell_view::InlineRenameTarget> DesktopGridView::ResolveAdjacentRenameTarget(
     const std::wstring& current_path,
-    int32_t direction_delta) const {
+    int32_t direction_delta) {
+    // Walk renamable items in visual column-major grid order across pages.
     std::vector<size_t> renamable_indices;
     renamable_indices.reserve(items_.size());
-    int32_t current_pos = -1;
-
     for (size_t i = 0; i < items_.size(); ++i) {
-        if (items_[i].item.is_virtual_node) {
-            continue;
+        if (!items_[i].item.is_virtual_node) {
+            renamable_indices.push_back(i);
         }
-        if (_wcsicmp(items_[i].item.full_path.c_str(), current_path.c_str()) == 0) {
-            current_pos = static_cast<int32_t>(renamable_indices.size());
-        }
-        renamable_indices.push_back(i);
+    }
+    if (renamable_indices.empty()) {
+        return std::nullopt;
     }
 
-    if (renamable_indices.empty() || current_pos < 0) {
+    std::sort(
+        renamable_indices.begin(),
+        renamable_indices.end(),
+        [this](size_t a, size_t b) noexcept {
+            const PointI pa = items_[a].placement.grid_pos;
+            const PointI pb = items_[b].placement.grid_pos;
+            if (pa.x != pb.x) {
+                return pa.x < pb.x;
+            }
+            return pa.y < pb.y;
+        });
+
+    int32_t current_pos = -1;
+    for (size_t k = 0; k < renamable_indices.size(); ++k) {
+        if (_wcsicmp(items_[renamable_indices[k]].item.full_path.c_str(), current_path.c_str()) == 0) {
+            current_pos = static_cast<int32_t>(k);
+            break;
+        }
+    }
+    if (current_pos < 0) {
         return std::nullopt;
     }
 
     const int32_t count = static_cast<int32_t>(renamable_indices.size());
     const int32_t next_pos = ((current_pos + direction_delta) % count + count) % count;
-    return BuildRenameTarget(items_[renamable_indices[static_cast<size_t>(next_pos)]]);
+    const auto& next_vis = items_[renamable_indices[static_cast<size_t>(next_pos)]];
+    const size_t target_page = GetItemPage(next_vis.placement.grid_pos);
+    if (target_page != current_page_ && target_page < page_count_) {
+        CleanupTransientStateOnPageChange(false);
+        ResetDragCrossPageHover();
+        current_page_ = target_page;
+        ReconcilePinnedIconTextures();
+        RefreshShortcutDropTargetsAsync();
+        Invalidate();
+    }
+    selected_hashes_.clear();
+    selected_hashes_.insert(next_vis.item.id_hash);
+    focused_hash_ = next_vis.item.id_hash;
+    selection_anchor_hash_ = next_vis.item.id_hash;
+    return BuildRenameTarget(next_vis);
 }
 
 bool DesktopGridView::BeginInlineRenameForPath(std::wstring_view target_path) {
@@ -4141,6 +5015,7 @@ bool DesktopGridView::BeginInlineRenameForPath(std::wstring_view target_path) {
                 target_path.data(),
                 static_cast<int>(target_path.size()),
                 TRUE) == CSTR_EQUAL) {
+            EnsureGridPosPageVisible(vis.placement.grid_pos);
             auto target = BuildRenameTarget(vis);
             if (!target.has_value()) {
                 return false;
@@ -4165,6 +5040,7 @@ bool DesktopGridView::BeginInlineRenameForSelected() {
 
     for (const auto& vis : items_) {
         if (vis.item.id_hash == focused_hash_ && selected_hashes_.contains(vis.item.id_hash)) {
+            EnsureGridPosPageVisible(vis.placement.grid_pos);
             if (auto target = BuildRenameTarget(vis)) {
                 const bool started = rename_controller_->BeginRename(*target, this);
                 if (started) {
@@ -4176,6 +5052,7 @@ bool DesktopGridView::BeginInlineRenameForSelected() {
     }
     for (const auto& vis : items_) {
         if (selected_hashes_.contains(vis.item.id_hash)) {
+            EnsureGridPosPageVisible(vis.placement.grid_pos);
             if (auto target = BuildRenameTarget(vis)) {
                 const bool started = rename_controller_->BeginRename(*target, this);
                 if (started) {
@@ -4213,6 +5090,8 @@ void DesktopGridView::ClearTransientInteractionStates() {
     right_button_down_ = false;
     hovered_hash_ = 0;
     hovered_checkbox_hash_ = 0;
+    hovered_pagination_hit_ = {};
+    page_wheel_accum_ = 0.0f;
     ClearDragVisualState(false);
 }
 
@@ -4293,19 +5172,30 @@ void DesktopGridView::HandleItemCheckboxClick(int32_t hit_idx, const ui::MouseEv
 
     if (has_shift && selection_anchor_hash_ != 0) {
         int32_t anchor_idx = -1;
-        for (size_t i = 0; i < items_.size(); ++i) {
-            if (items_[i].item.id_hash == selection_anchor_hash_) {
-                anchor_idx = static_cast<int32_t>(i);
-                break;
-            }
+        if (auto ait = item_index_by_hash_.find(selection_anchor_hash_);
+            ait != item_index_by_hash_.end() && ait->second < items_.size()) {
+            anchor_idx = static_cast<int32_t>(ait->second);
         }
         if (anchor_idx >= 0) {
-            const int32_t lo = (std::min)(anchor_idx, hit_idx);
-            const int32_t hi = (std::max)(anchor_idx, hit_idx);
-            for (int32_t k = lo; k <= hi; ++k) {
-                const uint64_t h = items_[static_cast<size_t>(k)].item.id_hash;
-                selected_hashes_.insert(h);
-                dirty_hashes.push_back(h);
+            const int32_t safe_rows = (std::max)(1, grid_metrics_.rows);
+            const int32_t safe_cols = (std::max)(1, grid_metrics_.columns);
+            const int64_t slot_a = CellToLinearSlot(items_[static_cast<size_t>(anchor_idx)].placement.grid_pos, safe_rows);
+            const int64_t slot_b = CellToLinearSlot(items_[static_cast<size_t>(hit_idx)].placement.grid_pos, safe_rows);
+            const int64_t lo_slot = (std::min)(slot_a, slot_b);
+            const int64_t hi_slot = (std::max)(slot_a, slot_b);
+            const size_t lo_page = static_cast<size_t>(lo_slot / (static_cast<int64_t>(safe_cols) * safe_rows));
+            const size_t hi_page = (std::min)(
+                page_count_ > 0u ? (page_count_ - 1u) : 0u,
+                static_cast<size_t>(hi_slot / (static_cast<int64_t>(safe_cols) * safe_rows)));
+            for (size_t p = lo_page; p <= hi_page; ++p) {
+                for (size_t idx : GetPageItemIndices(p)) {
+                    const int64_t s = CellToLinearSlot(items_[idx].placement.grid_pos, safe_rows);
+                    if (s >= lo_slot && s <= hi_slot) {
+                        const uint64_t h = items_[idx].item.id_hash;
+                        selected_hashes_.insert(h);
+                        dirty_hashes.push_back(h);
+                    }
+                }
             }
         } else {
             selected_hashes_.insert(hit_hash);
@@ -4331,31 +5221,36 @@ void DesktopGridView::RefreshDesktopAndIconsAsync() {
         const uint32_t target_px = shell_view::ResolveTierPhysicalSizePx(view_state_.icon_size_tier, dpi_);
         const bool show_arrow = (ctx_.themeManager == nullptr) ||
                                 ctx_.themeManager->GetResolvedTheme().show_shortcut_arrow;
-        for (const auto& vis : items_) {
-            shell_view::IconExtractionRequest req{};
-            req.path_or_aumid = vis.item.full_path;
-            req.item_kind = vis.item.kind;
-            req.target_size_px = target_px;
-            req.file_attributes = vis.item.is_virtual_node ? INVALID_FILE_ATTRIBUTES : vis.item.file_attributes;
-            if (!vis.item.is_virtual_node && vis.item.kind == shell_view::ShellItemKind::Directory) {
-                req.folder_content_stamp = vis.item.last_write_time_100ns;
-            }
-            req.is_recycle_bin_empty = vis.item.is_recycle_bin_empty;
-            if ((vis.item.is_shortcut || vis.item.is_reparse_link) && show_arrow) {
-                req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::ShortcutArrow;
-            }
-            if (!vis.item.is_virtual_node && vis.item.file_attributes != INVALID_FILE_ATTRIBUTES) {
-                if (shell_view::IconExtractionPipeline::IsCloudPlaceholderAttributes(vis.item.file_attributes)) {
-                    req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::CloudPending;
-                } else if ((vis.item.file_attributes & FILE_ATTRIBUTE_PINNED) != 0) {
-                    req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::CloudSynced;
+        const size_t min_page = (current_page_ > 0u) ? (current_page_ - 1u) : 0u;
+        const size_t max_page = (page_count_ > 0u) ? (std::min)(page_count_ - 1u, current_page_ + 1u) : 0u;
+        for (size_t p = min_page; p <= max_page; ++p) {
+            for (size_t idx : GetPageItemIndices(p)) {
+                const auto& vis = items_[idx];
+                shell_view::IconExtractionRequest req{};
+                req.path_or_aumid = vis.item.full_path;
+                req.item_kind = vis.item.kind;
+                req.target_size_px = target_px;
+                req.file_attributes = vis.item.is_virtual_node ? INVALID_FILE_ATTRIBUTES : vis.item.file_attributes;
+                if (!vis.item.is_virtual_node && vis.item.kind == shell_view::ShellItemKind::Directory) {
+                    req.folder_content_stamp = vis.item.last_write_time_100ns;
                 }
+                req.is_recycle_bin_empty = vis.item.is_recycle_bin_empty;
+                if ((vis.item.is_shortcut || vis.item.is_reparse_link) && show_arrow) {
+                    req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::ShortcutArrow;
+                }
+                if (!vis.item.is_virtual_node && vis.item.file_attributes != INVALID_FILE_ATTRIBUTES) {
+                    if (shell_view::IconExtractionPipeline::IsCloudPlaceholderAttributes(vis.item.file_attributes)) {
+                        req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::CloudPending;
+                    } else if ((vis.item.file_attributes & FILE_ATTRIBUTE_PINNED) != 0) {
+                        req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::CloudSynced;
+                    }
+                }
+                const uint64_t key = ctx_.iconPipeline->ComputeRequestKey(req);
+                if (!vis.item.is_virtual_node) {
+                    ctx_.iconPipeline->InvalidatePath(vis.item.full_path);
+                }
+                ctx_.texturePool->InvalidateKey(key);
             }
-            const uint64_t key = ctx_.iconPipeline->ComputeRequestKey(req);
-            if (!vis.item.is_virtual_node) {
-                ctx_.iconPipeline->InvalidatePath(vis.item.full_path);
-            }
-            ctx_.texturePool->InvalidateKey(key);
         }
     }
     shortcut_drop_cache_.clear();
@@ -4375,17 +5270,24 @@ bool DesktopGridView::HandleContextMenuMessage(PointI screen_pt, bool from_keybo
         // Compute anchor point from focused/selected item or monitor center
         for (const auto& vis : items_) {
             if (vis.item.id_hash == focused_hash_ && selected_hashes_.contains(vis.item.id_hash)) {
+                EnsureGridPosPageVisible(vis.placement.grid_pos);
                 screen_pt = LocalDipToScreenPx(vis.cell_bounds_dip.Center());
                 ShowContextMenuForSelectionOrBackground(screen_pt, std::nullopt);
                 return true;
             }
         }
+        const int32_t cols = (std::max)(1, grid_metrics_.columns);
         screen_pt = monitor_screen_rect_px_.Center();
-        ShowContextMenuForSelectionOrBackground(screen_pt, PointI{0, 0});
+        ShowContextMenuForSelectionOrBackground(
+            screen_pt,
+            PointI{static_cast<int32_t>(current_page_) * cols, 0});
         return true;
     }
 
     const PointF local_dip = ScreenPxToLocalDip(screen_pt);
+    if (page_count_ > 1u && HitTestPaginationBar(local_dip).kind != PaginationHitKind::None) {
+        return true;
+    }
     const int32_t hit_idx = HitTestItemAtLocalPoint(local_dip);
     if (hit_idx >= 0) {
         const uint64_t hit_hash = items_[static_cast<size_t>(hit_idx)].item.id_hash;
@@ -4402,10 +5304,10 @@ bool DesktopGridView::HandleContextMenuMessage(PointI screen_pt, bool from_keybo
         }
         ShowContextMenuForSelectionOrBackground(screen_pt, std::nullopt);
     } else {
-        const PointI clicked_cell = ui::LayoutEngine::HitTestGridCellCoord(
-            grid_metrics_,
+        const PointI clicked_cell = HitTestGridCellCoordOnPage(
             local_dip,
-            true);
+            true,
+            current_page_);
         ShowContextMenuForSelectionOrBackground(screen_pt, clicked_cell);
     }
     return true;

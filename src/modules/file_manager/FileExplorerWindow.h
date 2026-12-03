@@ -264,6 +264,8 @@ private:
     bool pending_center_selection_ = false;
     bool pending_directory_transition_ = false;
     bool search_track2_debounce_armed_ = false;
+    bool desktop_refresh_coalesce_pending_ = false;
+    std::atomic<uint64_t> search_sort_generation_{0};
 
     OpenNewWindowCallback on_open_new_window_;
     WindowClosedCallback on_window_closed_;

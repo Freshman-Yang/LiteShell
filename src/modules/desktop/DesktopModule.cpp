@@ -526,6 +526,19 @@ protected:
             return 0;
         }
 
+        if (msg == WM_TIMER && wparam == DesktopGridView::kDragPageFlipTimerId) {
+            if (is_occluded_) {
+                ::KillTimer(GetHwnd(), wparam);
+            } else if (grid_view_ != nullptr) {
+                grid_view_->HandleDragPageFlipTimer();
+                if (!pending_dirty_rect_px_.IsEmpty()) {
+                    RenderFrameIfNeeded(false);
+                    ::UpdateWindow(GetHwnd());
+                }
+            }
+            return 0;
+        }
+
         const auto res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam);
         if (!pending_dirty_rect_px_.IsEmpty()) {
             RenderFrameIfNeeded(false);
@@ -1193,6 +1206,10 @@ public:
         if (!initialized_) {
             return;
         }
+        if (async_alive_) {
+            async_alive_->store(false, std::memory_order_release);
+        }
+        reconcile_pending_ = false;
 
         topology_sub_.Reset();
         work_area_sub_.Reset();
@@ -1353,9 +1370,8 @@ private:
                     }
                 }
                 if (affects_desktop) {
-                    if (ctx_.desktopModel != nullptr) {
-                        ctx_.desktopModel->RequestRefreshAsync();
-                    }
+                    // Icon/attribute notifications only require repainting visible page icons;
+                    // directory structural changes are handled by DesktopNamespaceModel's coalesced watcher.
                     RepaintAllMonitorWindows(true);
                 }
             });
@@ -1473,6 +1489,38 @@ private:
                 }
             }
         }
+
+        // Update per-monitor horizontal neighbor edge flags so shared multi-monitor borders
+        // don't accidentally trigger edge auto-page-flip during slow cross-monitor drags.
+        for (const auto& m : monitors) {
+            auto win_it = monitor_windows_.find(m.handle);
+            if (win_it == monitor_windows_.end() || win_it->second == nullptr ||
+                win_it->second->GetGridView() == nullptr) {
+                continue;
+            }
+            bool has_left = false;
+            bool has_right = false;
+            for (const auto& other : monitors) {
+                if (other.handle == m.handle) {
+                    continue;
+                }
+                const bool vertical_overlap =
+                    (other.monitor_rect.bottom > m.monitor_rect.top) &&
+                    (other.monitor_rect.top < m.monitor_rect.bottom);
+                if (!vertical_overlap) {
+                    continue;
+                }
+                if (other.monitor_rect.right <= m.monitor_rect.left + 8 &&
+                    other.monitor_rect.right >= m.monitor_rect.left - 8) {
+                    has_left = true;
+                }
+                if (other.monitor_rect.left >= m.monitor_rect.right - 8 &&
+                    other.monitor_rect.left <= m.monitor_rect.right + 8) {
+                    has_right = true;
+                }
+            }
+            win_it->second->GetGridView()->SetMonitorNeighborEdges(has_left, has_right);
+        }
     }
 
     void ClearSelectionExceptMonitor(HMONITOR active_monitor) {
@@ -1484,13 +1532,15 @@ private:
     }
 
     [[nodiscard]] std::vector<MonitorGridCapacity> CollectActiveMonitorCapacities(
-        const DesktopViewState& view_state) {
+        const DesktopViewState& view_state,
+        size_t expected_item_count = 0) {
         std::vector<MonitorGridCapacity> capacities;
         capacities.reserve(monitor_windows_.size());
         for (auto& [mon, win] : monitor_windows_) {
             (void)mon;
             if (win != nullptr && win->GetGridView() != nullptr) {
-                win->GetGridView()->SyncViewMetricsForCapacity(view_state);
+                const size_t hint_count = win->GetGridView()->IsPrimaryMonitor() ? expected_item_count : 0u;
+                win->GetGridView()->SyncViewMetricsForCapacity(view_state, hint_count);
                 capacities.push_back(win->GetGridView()->GetGridCapacity());
             }
         }
@@ -1506,7 +1556,8 @@ private:
         std::vector<shell_view::ShellNamespaceItem> raw_items =
             ctx_.desktopModel->GetSortedItems(view_state.sort_by, view_state.sort_ascending);
 
-        const std::vector<MonitorGridCapacity> capacities = CollectActiveMonitorCapacities(view_state);
+        const std::vector<MonitorGridCapacity> capacities =
+            CollectActiveMonitorCapacities(view_state, raw_items.size());
         if (capacities.empty()) {
             return;
         }
@@ -1652,6 +1703,29 @@ private:
         }
     }
 
+    void ScheduleCoalescedReconcile() {
+        if (!started_ || reconcile_pending_) {
+            return;
+        }
+        reconcile_pending_ = true;
+        if (ctx_.eventBus == nullptr) {
+            reconcile_pending_ = false;
+            ReconcileAndDistributeDesktopItems();
+            return;
+        }
+        auto alive = async_alive_;
+        ctx_.eventBus->PostCallbackToMainThread([this, alive]() {
+            if (!alive || !alive->load(std::memory_order_acquire) || !started_) {
+                return;
+            }
+            if (!reconcile_pending_) {
+                return;
+            }
+            reconcile_pending_ = false;
+            ReconcileAndDistributeDesktopItems();
+        });
+    }
+
     void OnDesktopNamespaceChanged(const events::DesktopNamespaceChangedEvent& ev) {
         switch (ev.kind) {
             case events::DesktopChangeKind::ItemRenamed:
@@ -1671,18 +1745,38 @@ private:
                     ev.oldName);
                 break;
 
+            case events::DesktopChangeKind::BatchDelta: {
+                std::vector<std::pair<bool, std::wstring>> batch_removals;
+                for (const auto& entry : ev.batch) {
+                    if (entry.kind == events::DesktopChangeKind::ItemRenamed) {
+                        (void)state_store_.MigrateItemKeyOnRename(
+                            entry.isPublicDesktop,
+                            entry.oldName,
+                            entry.newName);
+                    } else if (entry.kind == events::DesktopChangeKind::ItemRemoved) {
+                        batch_removals.emplace_back(entry.isPublicDesktop, entry.oldName);
+                    }
+                }
+                if (!batch_removals.empty()) {
+                    state_store_.RecordRemovedItemTombstonesBatch(batch_removals);
+                }
+                break;
+            }
+
             default:
                 break;
         }
 
-        if ( started_ ) {
-            ReconcileAndDistributeDesktopItems();
+        if (started_) {
+            ScheduleCoalescedReconcile();
         }
     }
 
     ShellHostContext ctx_{};
     bool initialized_{false};
     bool started_{false};
+    bool reconcile_pending_{false};
+    std::shared_ptr<std::atomic<bool>> async_alive_{std::make_shared<std::atomic<bool>>(true)};
     HWND registered_shell_hwnd_{nullptr};
 
     DesktopStateStore state_store_;

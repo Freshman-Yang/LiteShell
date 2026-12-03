@@ -4,6 +4,7 @@
 #include "core/async/ThreadPool.h"
 #include "core/bus/EventBus.h"
 #include "core/render/RenderEngine.h"
+#include <deque>
 #include <list>
 
 namespace liteshell::core {
@@ -26,6 +27,11 @@ enum class TextureCacheTier : uint8_t {
     // All Apps and Win+S Launcher. Isolated from heavy File Manager thumbnails
     // and preserved across flyout closes / TrimDynamicPool(0).
     AppIconLru = 2,
+
+    // Dedicated shared extension/folder type icon pool (e.g. .txt, .pdf, default folder).
+    // Read under shared_lock without LRU write contention; isolated from DynamicLru
+    // thumbnail pressure and multi-monitor Pinned unpinning.
+    SharedTypeIcon = 3,
 };
 
 struct CpuBitmapData {
@@ -67,6 +73,8 @@ public:
     inline static constexpr size_t kDefaultMaxDynamicBytes = 64ULL * 1024ULL * 1024ULL; // 64 MB
     inline static constexpr size_t kDefaultMaxAppIconItems = 320;
     inline static constexpr size_t kDefaultMaxAppIconBytes = 4ULL * 1024ULL * 1024ULL;  // 4 MB
+    inline static constexpr size_t kDefaultMaxSharedTypeItems = 256;
+    inline static constexpr size_t kDefaultMaxSharedTypeBytes = 8ULL * 1024ULL * 1024ULL; // 8 MB
 
     TextureResourcePool();
     ~TextureResourcePool();
@@ -187,6 +195,12 @@ public:
         return RetainPinnedKeys({}, true);
     }
 
+    // Reference-counted pin acquisition/release for multi-monitor desktop views sharing this pool.
+    // AcquirePinRefs promotes any warm DynamicLru hit into Pinned; ReleasePinRefs only unpins/demotes
+    // a key once its reference count reaches zero.
+    void AcquirePinRefs(std::span<const uint64_t> key_hashes);
+    size_t ReleasePinRefs(std::span<const uint64_t> key_hashes, bool move_to_dynamic = true);
+
     // Evicts a specific entry from the Dynamic LRU Pool.
     bool EvictDynamic(uint64_t key_hash) noexcept;
 
@@ -272,6 +286,7 @@ private:
     bool CreatePlaceholderBitmap();
     void EvictLruIfNeededLocked() noexcept;
     void EvictAppIconLruIfNeededLocked() noexcept;
+    void EvictSharedTypeIfNeededLocked() noexcept;
     void CompleteAsyncDecodeOnMainThread(
         uint64_t generation_token,
         uint64_t submit_device_gen_id,
@@ -295,7 +310,15 @@ private:
 
     // Tier 1: Pinned Pool (Never evicted by LRU pressure)
     std::unordered_map<uint64_t, PinnedEntry> pinned_pool_;
+    std::unordered_map<uint64_t, uint32_t> pin_ref_counts_;
     size_t pinned_total_bytes_{0};
+
+    // Tier 4: Shared Type Icon Pool (lock-free shared_lock reads, FIFO bounded on insert)
+    std::deque<uint64_t> shared_type_order_;
+    std::unordered_map<uint64_t, PinnedEntry> shared_type_pool_;
+    size_t shared_type_total_bytes_{0};
+    size_t max_shared_type_items_{kDefaultMaxSharedTypeItems};
+    size_t max_shared_type_bytes_{kDefaultMaxSharedTypeBytes};
 
     // Tier 2: Dynamic LRU Pool (Front = Most Recently Used, Back = Least Recently Used)
     std::list<uint64_t> lru_order_;

@@ -785,7 +785,23 @@ bool FileExplorerWindow::InitializeAndShow(
                     if (active->current_path == shell_view::kVirtualPathDesktop ||
                         (host_ctx_.desktopModel != nullptr &&
                          host_ctx_.desktopModel->IsDesktopFolderPath(active->current_path))) {
-                        enumerator_.RefreshCurrentDirectoryAsync(true);
+                        // Coalesce burst notifications on the main thread so at most 1 MTA refresh runs per batch.
+                        if (!desktop_refresh_coalesce_pending_) {
+                            desktop_refresh_coalesce_pending_ = true;
+                            host_ctx_.eventBus->PostCallbackToMainThread([this, alive]() {
+                                if (!alive || !alive->load(std::memory_order_acquire)) {
+                                    return;
+                                }
+                                desktop_refresh_coalesce_pending_ = false;
+                                if (const auto* tab = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr) {
+                                    if (tab->current_path == shell_view::kVirtualPathDesktop ||
+                                        (host_ctx_.desktopModel != nullptr &&
+                                         host_ctx_.desktopModel->IsDesktopFolderPath(tab->current_path))) {
+                                        enumerator_.RefreshCurrentDirectoryAsync(true);
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
             });
@@ -867,7 +883,11 @@ bool FileExplorerWindow::InitializeAndShow(
                 }
 
                 if (affects_active) {
-                    enumerator_.RefreshCurrentDirectoryAsync(true);
+                    // Icon/attribute notifications only need a visible viewport repaint;
+                    // directory structural changes are handled by DirectoryEnumerator / DesktopNamespaceModel.
+                    if (file_list_viewport_) {
+                        file_list_viewport_->Invalidate();
+                    }
                     if (HWND hwnd = GetHwnd(); hwnd != nullptr && ::IsWindow(hwnd)) {
                         ::InvalidateRect(hwnd, nullptr, FALSE);
                     }
@@ -1272,12 +1292,49 @@ void FileExplorerWindow::BuildUiTree() {
                     const bool folders_first =
                         (field != shell_view::ShellSortField::DateAdded) &&
                         !(cur_snap->is_downloads_root && field == shell_view::ShellSortField::DateModified);
-                    DirectoryEnumerator::SortEntryIndices(
-                        next_snap->entries, next_snap->sorted_indices, field, asc, folders_first);
                     next_snap->sort_field = field;
                     next_snap->sort_ascending = asc;
-                    file_list_viewport_->BindSnapshot(next_snap, true);
-                    RenderFrame();
+
+                    constexpr size_t kAsyncSearchSortThreshold = 512u;
+                    if (next_snap->entries.size() > kAsyncSearchSortThreshold &&
+                        host_ctx_.threadPool != nullptr &&
+                        host_ctx_.threadPool->IsRunning() &&
+                        host_ctx_.eventBus != nullptr) {
+                        const uint64_t sort_gen =
+                            search_sort_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+                        const auto alive = alive_token_;
+                        host_ctx_.threadPool->SubmitMta(
+                            [this, alive, sort_gen, next_snap, field, asc, folders_first]() {
+                                if (!alive || !alive->load(std::memory_order_acquire) ||
+                                    search_sort_generation_.load(std::memory_order_acquire) != sort_gen) {
+                                    return;
+                                }
+                                DirectoryEnumerator::SortEntryIndices(
+                                    next_snap->entries, next_snap->sorted_indices, field, asc, folders_first);
+                                if (!alive->load(std::memory_order_acquire) ||
+                                    search_sort_generation_.load(std::memory_order_acquire) != sort_gen) {
+                                    return;
+                                }
+                                host_ctx_.eventBus->PostCallbackToMainThread([this, alive, sort_gen, next_snap]() {
+                                    if (!alive || !alive->load(std::memory_order_acquire) ||
+                                        search_sort_generation_.load(std::memory_order_acquire) != sort_gen ||
+                                        !file_list_viewport_) {
+                                        return;
+                                    }
+                                    const auto live_snap = file_list_viewport_->GetSnapshot();
+                                    if (!live_snap || !live_snap->is_search_result) {
+                                        return;
+                                    }
+                                    file_list_viewport_->BindSnapshot(next_snap, true);
+                                    RenderFrame();
+                                });
+                            });
+                    } else {
+                        DirectoryEnumerator::SortEntryIndices(
+                            next_snap->entries, next_snap->sorted_indices, field, asc, folders_first);
+                        file_list_viewport_->BindSnapshot(next_snap, true);
+                        RenderFrame();
+                    }
                     return;
                 }
             }

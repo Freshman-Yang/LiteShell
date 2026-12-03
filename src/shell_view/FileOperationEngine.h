@@ -209,8 +209,9 @@ public:
         bool is_cut,
         HWND owner_hwnd = nullptr);
 
-    // Checks if a specific path is currently in the pending Ctrl+X cut-ghost set.
+    // Checks if a specific path (or its precomputed normalized path hash) is in the pending Ctrl+X cut-ghost set.
     [[nodiscard]] bool IsPathInCutGhostState(std::wstring_view file_path) const;
+    [[nodiscard]] bool IsPathHashInCutGhostState(uint64_t normalized_path_hash) const noexcept;
     void ClearCutGhostState();
 
     // Checks if the system clipboard currently contains CF_HDROP files ready to paste.
@@ -276,6 +277,7 @@ private:
     DesktopLayoutRestoreCallback layout_restore_callback_;
     std::atomic<bool> undo_redo_in_flight_{false};
 
+    std::atomic<bool> has_cut_ghosts_{false};
     mutable std::shared_mutex cut_ghost_mutex_;
     std::unordered_set<uint64_t> cut_ghost_hashes_;
 };

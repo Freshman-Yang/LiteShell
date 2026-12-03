@@ -308,7 +308,9 @@ private:
         DirectorySnapshot& snapshot,
         bool show_extensions,
         bool show_hidden,
-        bool show_super_hidden);
+        bool show_super_hidden,
+        const std::shared_ptr<AsyncLifetimeState>& lifetime = nullptr,
+        uint64_t request_token = 0);
 
     void StartDirectoryWatcher(const std::wstring& physical_folder_path, uint64_t watch_token);
     void StopDirectoryWatcher() noexcept;

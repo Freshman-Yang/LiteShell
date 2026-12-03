@@ -253,6 +253,10 @@ private:
     void RequestRestrictedFolderAccessAsync();
     [[nodiscard]] RectF ComputeInlineRenameEditBoundsLocal(size_t display_index) const noexcept;
     void NotifySelectionChanged();
+    void InvalidateSelectionSummaryCache() noexcept {
+        selection_summary_cache_valid_ = false;
+        shift_range_active_ = false;
+    }
     void RequestCoalescedIconRepaint();
 
     std::shared_ptr<std::atomic<bool>> alive_token_;
@@ -280,8 +284,25 @@ private:
     // Selection state keyed by deterministic id_hash (survives incremental refresh & re-sorting!)
     std::unordered_set<uint64_t> selected_id_hashes_;
     std::unordered_set<uint64_t> marquee_base_selected_hashes_;
+    std::vector<size_t> last_marquee_hit_indices_;
     bool marquee_base_captured_ = false;
+    bool selection_summary_cache_valid_ = false;
+    uint64_t cached_selected_files_bytes_ = 0;
+    bool shift_range_active_ = false;
+    size_t shift_range_anchor_ = 0;
+    size_t shift_range_lo_ = 0;
+    size_t shift_range_hi_ = 0;
     bool icon_repaint_queued_ = false;
+
+    // Scoped icon extraction cancellation token (bumped on directory/view-mode/large-scroll jump)
+    std::shared_ptr<std::atomic<uint64_t>> icon_cancel_gen_ = std::make_shared<std::atomic<uint64_t>>(1);
+    float last_icon_window_scroll_y_dip_ = 0.0f;
+
+    // Cached OLE drag source hashes for O(1) self-drop checking on DragOver
+    bool ole_drag_hashes_valid_ = false;
+    size_t ole_drag_cached_count_ = 0;
+    std::wstring ole_drag_cached_first_path_;
+    std::unordered_set<uint64_t> ole_drag_source_hashes_;
     struct CachedShortcutDropTarget {
         shell_view::DropEntityKind kind = shell_view::DropEntityKind::None;
         std::wstring resolved_target;

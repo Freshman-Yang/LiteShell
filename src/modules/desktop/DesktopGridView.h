@@ -31,7 +31,8 @@ struct DesktopCellVisualItem {
 
 class DesktopGridView : public ui::Widget {
 public:
-    inline static constexpr UINT_PTR kSlowRenameTimerId = 0x4C534452u; // 'LSDR'
+    inline static constexpr UINT_PTR kSlowRenameTimerId = 0x4C534452u;     // 'LSDR'
+    inline static constexpr UINT_PTR kDragPageFlipTimerId = 0x4C535046u;   // 'LSPF'
 
     using ViewMutationCallback = std::function<void()>;
     using ZoomTierStepCallback = std::function<void(int32_t wheel_step)>;
@@ -50,6 +51,11 @@ public:
 
     void AttachHostWindow(HWND hwnd);
     void HandleSlowRenameTimer();
+    void HandleDragPageFlipTimer();
+    void SetMonitorNeighborEdges(bool has_left_neighbor, bool has_right_neighbor) noexcept {
+        has_neighbor_left_ = has_left_neighbor;
+        has_neighbor_right_ = has_right_neighbor;
+    }
 
     // ------------------------------------------------------------------------
     // Monitor Geometry & Grid Metrics
@@ -65,7 +71,9 @@ public:
         bool is_primary,
         bool is_portrait);
 
-    void SyncViewMetricsForCapacity(const DesktopViewState& view_state);
+    void SyncViewMetricsForCapacity(
+        const DesktopViewState& view_state,
+        size_t expected_item_count = 0);
 
     [[nodiscard]] HMONITOR GetMonitor() const noexcept { return monitor_; }
     [[nodiscard]] const std::wstring& GetMonitorId() const noexcept { return monitor_id_; }
@@ -75,6 +83,9 @@ public:
 
     [[nodiscard]] MonitorGridCapacity GetGridCapacity() const noexcept;
     [[nodiscard]] const ui::GridMetrics& GetGridMetrics() const noexcept { return grid_metrics_; }
+    [[nodiscard]] size_t GetPageCount() const noexcept { return page_count_; }
+    [[nodiscard]] size_t GetCurrentPage() const noexcept { return current_page_; }
+    void SetCurrentPage(size_t page_index);
     [[nodiscard]] static ui::GridParams MakeGridParamsForTier(shell_view::IconSizeTier tier) noexcept;
     [[nodiscard]] static ColorRgba ResolveDesktopIconLabelColor(
         bool system_uses_light_theme,
@@ -170,6 +181,55 @@ private:
         std::optional<DragInsertTarget> insert_target;
     };
 
+    enum class PaginationHitKind : uint8_t {
+        None = 0,
+        CapsuleBackground,
+        PrevArrow,
+        NextArrow,
+        Dot,
+    };
+
+    struct PaginationHitResult {
+        PaginationHitKind kind = PaginationHitKind::None;
+        size_t page_index = 0;
+        bool operator==(const PaginationHitResult&) const noexcept = default;
+    };
+
+    struct PaginationBarLayout {
+        RectF capsule_rect_dip{};
+        RectF prev_button_rect_dip{};
+        RectF next_button_rect_dip{};
+        RectF dots_strip_rect_dip{};
+        size_t start_page = 0;
+        size_t visible_dot_count = 0;
+        float dots_start_x = 0.0f;
+        float dot_spacing_dip = 14.0f;
+        bool has_more_before = false;
+        bool has_more_after = false;
+    };
+
+    [[nodiscard]] size_t GetItemPage(PointI grid_pos) const noexcept;
+    [[nodiscard]] bool IsItemOnCurrentPage(const DesktopCellVisualItem& vis) const noexcept;
+    [[nodiscard]] PointI HitTestGridCellCoordOnPage(
+        PointF local_pt_dip,
+        bool clamp_to_grid,
+        size_t page) const noexcept;
+    void RebuildPageAndHashIndices() noexcept;
+    void UpdatePageCountAndClampCurrentPage() noexcept;
+    void CleanupTransientStateOnPageChange(bool commit_rename) noexcept;
+    void EnsureGridPosPageVisible(PointI grid_pos);
+    void EnsureItemHashPageVisible(uint64_t item_hash);
+    [[nodiscard]] int32_t FindFirstItemIndexOnPage(size_t page) const noexcept;
+    [[nodiscard]] const std::vector<size_t>& GetPageItemIndices(size_t page) const noexcept;
+    [[nodiscard]] size_t GetEffectiveDragPageCount() const noexcept;
+    [[nodiscard]] PaginationBarLayout ComputePaginationBarLayout() const noexcept;
+    [[nodiscard]] PaginationHitResult HitTestPaginationBar(PointF local_pt_dip) const noexcept;
+    void PaintPaginationBar(const ui::PaintContext& ctx) const;
+    void UpdateDragCrossPageHover(PointF local_pt_dip);
+    void ResetDragCrossPageHover() noexcept;
+    void PrewarmAdjacentPageIconTextures();
+    bool HandlePaginationBarClick(PointF local_pt_dip);
+
     [[nodiscard]] int32_t HitTestItemAtLocalPoint(PointF local_pt_dip) const noexcept;
     [[nodiscard]] int32_t HitTestItemCellAtLocalPoint(PointF local_pt_dip) const noexcept;
     [[nodiscard]] DragHoverResolution ResolveDragInteraction(
@@ -241,7 +301,7 @@ private:
         const DesktopCellVisualItem& visual_item) const;
     [[nodiscard]] std::optional<shell_view::InlineRenameTarget> ResolveAdjacentRenameTarget(
         const std::wstring& current_path,
-        int32_t direction_delta) const;
+        int32_t direction_delta);
 
     [[nodiscard]] PointF ScreenPxToLocalDip(PointI screen_pt) const noexcept;
     [[nodiscard]] PointI LocalDipToScreenPx(PointF local_pt_dip) const noexcept;
@@ -282,6 +342,27 @@ private:
     ui::GridParams grid_params_{};
     ui::GridMetrics grid_metrics_{};
     std::vector<DesktopCellVisualItem> items_;
+    std::vector<std::vector<size_t>> page_item_indices_;
+    std::unordered_map<uint64_t, size_t> item_index_by_hash_;
+
+    // Horizontal multi-page overflow pagination state (active only when page_count_ > 1)
+    size_t current_page_{0};
+    size_t page_count_{1};
+    bool pagination_bar_reserved_{false};
+    bool has_neighbor_left_{false};
+    bool has_neighbor_right_{false};
+    bool drag_virtual_page_active_{false};
+    PaginationHitResult hovered_pagination_hit_{};
+    float page_wheel_accum_{0.0f};
+    uint64_t last_page_wheel_tick_ms_{0};
+    std::optional<size_t> drag_hover_target_page_;
+    uint64_t drag_hover_page_start_ms_{0};
+    bool drag_page_flip_timer_running_{false};
+    std::shared_ptr<std::atomic<uint64_t>> page_icon_cancel_gen_{
+        std::make_shared<std::atomic<uint64_t>>(1)};
+    size_t last_reconciled_page_{static_cast<size_t>(-1)};
+    shell_view::IconSizeTier last_reconciled_tier_{shell_view::IconSizeTier::Medium};
+    uint32_t last_reconciled_dpi_{0};
 
     // Selection & Focus state
     std::unordered_set<uint64_t> selected_hashes_;
@@ -301,6 +382,7 @@ private:
     uint64_t drag_anchor_hash_{0};
     bool drag_armed_{false};
     bool in_internal_drag_{false};
+    bool drag_has_virtual_selected_{false};
     PointF drag_start_local_dip_{0.0f, 0.0f};
     PointF drag_item_grab_offset_dip_{0.0f, 0.0f};
     bool right_button_down_{false};
@@ -331,6 +413,13 @@ private:
     size_t drag_file_count_{0};
     uint64_t drag_lead_item_hash_{0};
     std::wstring drag_lead_label_;
+
+    // Cached OLE drag classification computed once per drag session (O(1) on DragOver)
+    bool ole_drag_cache_valid_{false};
+    bool ole_drag_all_desktop_{false};
+    bool ole_drag_any_virtual_{false};
+    size_t ole_drag_cached_count_{0};
+    std::wstring ole_drag_cached_first_path_;
 
     std::unordered_map<uint64_t, CachedShortcutDropInfo> shortcut_drop_cache_;
     std::unordered_set<uint64_t> active_pinned_icon_keys_;

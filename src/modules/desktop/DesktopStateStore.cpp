@@ -4,6 +4,7 @@
 #include "os/system/FileSystemUtils.h"
 #include <cctype>
 #include <charconv>
+#include <limits>
 #include <sstream>
 
 namespace liteshell::modules::desktop {
@@ -682,27 +683,20 @@ PointI DesktopStateStore::FindFirstFreeColumnMajorSlot(
     int32_t columns,
     int32_t rows,
     PointI preferred_start) noexcept {
-    const int32_t safe_cols = (std::max)(1, columns);
+    (void)columns;
     const int32_t safe_rows = (std::max)(1, rows);
 
-    if (preferred_start.x >= 0 && preferred_start.x < safe_cols &&
+    if (preferred_start.x >= 0 &&
         preferred_start.y >= 0 && preferred_start.y < safe_rows) {
         if (!occupied_cells.contains(PackCellCoord(preferred_start.x, preferred_start.y))) {
             return preferred_start;
         }
     }
 
-    // Standard Windows column-major search (top-to-bottom within column, then left-to-right)
-    for (int32_t col = 0; col < safe_cols; ++col) {
-        for (int32_t row = 0; row < safe_rows; ++row) {
-            if (!occupied_cells.contains(PackCellCoord(col, row))) {
-                return PointI{col, row};
-            }
-        }
-    }
-
-    // Overflow beyond visible columns: continue extending columns to the right
-    for (int32_t col = safe_cols; col < safe_cols + 64; ++col) {
+    // Standard Windows column-major search (top-to-bottom within column, then left-to-right).
+    // Extend unboundedly across horizontal pages when earlier pages are full so icons never
+    // collapse onto (0, 0).
+    for (int32_t col = 0; col < (std::numeric_limits<int32_t>::max)(); ++col) {
         for (int32_t row = 0; row < safe_rows; ++row) {
             if (!occupied_cells.contains(PackCellCoord(col, row))) {
                 return PointI{col, row};
@@ -780,8 +774,31 @@ std::vector<ResolvedDesktopItemPlacement> DesktopStateStore::ResolvePlacementsFo
     std::unique_lock lock(state_mutex_);
     PruneExpiredTombstonesLocked(now_tick);
 
-    // Track occupied cells per active monitor HMONITOR
+    // Track occupied cells and monotonic free-slot cursor per active monitor HMONITOR (O(N) total)
     std::unordered_map<HMONITOR, std::unordered_set<uint64_t>> occupied_by_monitor;
+    std::unordered_map<HMONITOR, int64_t> free_cursor_by_monitor;
+
+    auto allocate_next_free_slot = [&](HMONITOR mon,
+                                       int32_t rows,
+                                       PointI preferred_start = PointI{-1, -1}) noexcept -> PointI {
+        auto& occupied = occupied_by_monitor[mon];
+        const int32_t safe_rows = (std::max)(1, rows);
+        if (preferred_start.x >= 0 &&
+            preferred_start.y >= 0 && preferred_start.y < safe_rows &&
+            !occupied.contains(PackCellCoord(preferred_start.x, preferred_start.y))) {
+            return preferred_start;
+        }
+        int64_t& cursor = free_cursor_by_monitor[mon];
+        while (true) {
+            const int32_t col = static_cast<int32_t>(cursor / safe_rows);
+            const int32_t row = static_cast<int32_t>(cursor % safe_rows);
+            ++cursor;
+            if (!occupied.contains(PackCellCoord(col, row))) {
+                return PointI{col, row};
+            }
+        }
+    };
+
     result.resize(items.size());
 
     // If auto_arrange is enabled, preserve each monitor's persisted custom/sorted order
@@ -927,8 +944,8 @@ std::vector<ResolvedDesktopItemPlacement> DesktopStateStore::ResolvePlacementsFo
 
             for (const auto& cand : group) {
                 auto& occupied = occupied_by_monitor[cand.target_mon->monitor];
-                const PointI pos = FindFirstFreeColumnMajorSlot(
-                    occupied, cand.target_mon->columns, cand.target_mon->rows);
+                const PointI pos = allocate_next_free_slot(
+                    cand.target_mon->monitor, cand.target_mon->rows);
                 occupied.insert(PackCellCoord(pos.x, pos.y));
 
                 if (!cand.consolidated) {
@@ -979,6 +996,18 @@ std::vector<ResolvedDesktopItemPlacement> DesktopStateStore::ResolvePlacementsFo
     }
 
     // Pass 1: Place items that already have persisted coordinates on a currently connected monitor.
+    // Sub-pass 1a claims exact in-bounds coordinates first (allowing col >= max_cols on overflow pages
+    // so multi-page layouts remain stable and lossless); sub-pass 1b relocates only vertical-overflow
+    // (row >= max_rows) or colliding entries without evicting already-valid items.
+    struct DeferredRelocationItem {
+        size_t item_idx = 0;
+        std::string key;
+        std::string norm_key;
+        const MonitorGridCapacity* connected_mon = nullptr;
+        PointI desired{0, 0};
+    };
+
+    std::vector<DeferredRelocationItem> deferred_relocations;
     std::vector<size_t> consolidated_indices;
     std::vector<size_t> brand_new_indices;
 
@@ -1022,7 +1051,6 @@ std::vector<ResolvedDesktopItemPlacement> DesktopStateStore::ResolvePlacementsFo
         }
 
         auto& occupied = occupied_by_monitor[connected_mon->monitor];
-        const int32_t max_cols = (std::max)(1, connected_mon->columns);
         const int32_t max_rows = (std::max)(1, connected_mon->rows);
 
         PointI desired = connected_mon->is_portrait ? entry.portrait_pos : entry.landscape_pos;
@@ -1032,40 +1060,33 @@ std::vector<ResolvedDesktopItemPlacement> DesktopStateStore::ResolvePlacementsFo
             desired = entry.portrait_pos;
         }
 
-        const bool in_bounds =
-            desired.x >= 0 && desired.x < max_cols &&
+        const bool valid_slot =
+            desired.x >= 0 &&
             desired.y >= 0 && desired.y < max_rows;
         const uint64_t packed = PackCellCoord(desired.x, desired.y);
 
-        PointI final_pos = desired;
-        if (!in_bounds || occupied.contains(packed)) {
-            final_pos = FindFirstFreeColumnMajorSlot(occupied, max_cols, max_rows, desired);
-            if (connected_mon->is_portrait) {
-                // Remember portrait wrapped slot without touching landscape_pos!
-                if (entry.portrait_pos != final_pos || !entry.has_explicit_portrait) {
-                    entry.portrait_pos = final_pos;
-                    entry.has_explicit_portrait = true;
-                    any_persistent_mutation = true;
-                }
-            } else {
-                // Remember landscape wrapped slot without touching portrait_pos!
-                if (entry.landscape_pos != final_pos || !entry.has_explicit_landscape) {
-                    entry.landscape_pos = final_pos;
-                    entry.has_explicit_landscape = true;
-                    any_persistent_mutation = true;
-                }
-            }
-        } else if (connected_mon->is_portrait && !entry.has_explicit_portrait) {
-            entry.portrait_pos = final_pos;
+        if (!valid_slot || occupied.contains(packed)) {
+            deferred_relocations.push_back(DeferredRelocationItem{
+                .item_idx = i,
+                .key = key,
+                .norm_key = norm_key,
+                .connected_mon = connected_mon,
+                .desired = desired,
+            });
+            continue;
+        }
+
+        if (connected_mon->is_portrait && !entry.has_explicit_portrait) {
+            entry.portrait_pos = desired;
             entry.has_explicit_portrait = true;
             any_persistent_mutation = true;
         } else if (!connected_mon->is_portrait && !entry.has_explicit_landscape) {
-            entry.landscape_pos = final_pos;
+            entry.landscape_pos = desired;
             entry.has_explicit_landscape = true;
             any_persistent_mutation = true;
         }
 
-        occupied.insert(PackCellCoord(final_pos.x, final_pos.y));
+        occupied.insert(packed);
 
         PointF free_offset{0.0f, 0.0f};
         if (!view_state_.align_to_grid) {
@@ -1080,6 +1101,53 @@ std::vector<ResolvedDesktopItemPlacement> DesktopStateStore::ResolvePlacementsFo
             .item_id_hash = item.id_hash,
             .active_monitor = connected_mon->monitor,
             .active_monitor_id = connected_mon->monitor_id,
+            .home_monitor_id = entry.monitor_id,
+            .grid_pos = desired,
+            .free_offset_dip = free_offset,
+            .is_temporarily_consolidated = false,
+        };
+    }
+
+    // Pass 1b: Relocate vertical-overflow or colliding persisted items into free slots.
+    for (const auto& def : deferred_relocations) {
+        const auto& item = items[def.item_idx];
+        auto& entry = items_by_norm_key_.at(def.norm_key);
+        auto& occupied = occupied_by_monitor[def.connected_mon->monitor];
+        const int32_t max_rows = (std::max)(1, def.connected_mon->rows);
+
+        const PointI final_pos = allocate_next_free_slot(
+            def.connected_mon->monitor, max_rows, def.desired);
+        if (def.connected_mon->is_portrait) {
+            // Remember portrait wrapped slot without touching landscape_pos!
+            if (entry.portrait_pos != final_pos || !entry.has_explicit_portrait) {
+                entry.portrait_pos = final_pos;
+                entry.has_explicit_portrait = true;
+                any_persistent_mutation = true;
+            }
+        } else {
+            // Remember landscape wrapped slot without touching portrait_pos!
+            if (entry.landscape_pos != final_pos || !entry.has_explicit_landscape) {
+                entry.landscape_pos = final_pos;
+                entry.has_explicit_landscape = true;
+                any_persistent_mutation = true;
+            }
+        }
+
+        occupied.insert(PackCellCoord(final_pos.x, final_pos.y));
+
+        PointF free_offset{0.0f, 0.0f};
+        if (!view_state_.align_to_grid) {
+            if (auto off_it = free_offsets_by_norm_key_.find(def.norm_key);
+                off_it != free_offsets_by_norm_key_.end()) {
+                free_offset = off_it->second;
+            }
+        }
+
+        result[def.item_idx] = ResolvedDesktopItemPlacement{
+            .key = def.key,
+            .item_id_hash = item.id_hash,
+            .active_monitor = def.connected_mon->monitor,
+            .active_monitor_id = def.connected_mon->monitor_id,
             .home_monitor_id = entry.monitor_id,
             .grid_pos = final_pos,
             .free_offset_dip = free_offset,
@@ -1096,9 +1164,12 @@ std::vector<ResolvedDesktopItemPlacement> DesktopStateStore::ResolvePlacementsFo
         const auto& entry = items_by_norm_key_.at(norm_key);
 
         auto& occupied = occupied_by_monitor[primary_mon->monitor];
-        const PointI preferred = primary_mon->is_portrait ? entry.portrait_pos : entry.landscape_pos;
-        const PointI temp_pos = FindFirstFreeColumnMajorSlot(
-            occupied, primary_mon->columns, primary_mon->rows, preferred);
+        PointI preferred = primary_mon->is_portrait ? entry.portrait_pos : entry.landscape_pos;
+        if (preferred.x >= (std::max)(1, primary_mon->columns)) {
+            preferred = PointI{-1, -1};
+        }
+        const PointI temp_pos = allocate_next_free_slot(
+            primary_mon->monitor, primary_mon->rows, preferred);
         occupied.insert(PackCellCoord(temp_pos.x, temp_pos.y));
 
         result[i] = ResolvedDesktopItemPlacement{
@@ -1131,6 +1202,9 @@ std::vector<ResolvedDesktopItemPlacement> DesktopStateStore::ResolvePlacementsFo
         next_item_hint_.shift_if_occupied = false;
     }
 
+    // Lazily built slot_to_result_idx for Pass 3 shift_occupied (O(N) once instead of O(B*N) per item)
+    std::unordered_map<HMONITOR, std::unordered_map<int64_t, size_t>> slot_map_by_monitor;
+
     bool first_brand_new = true;
     for (size_t i : brand_new_indices) {
         const auto& item = items[i];
@@ -1138,7 +1212,7 @@ std::vector<ResolvedDesktopItemPlacement> DesktopStateStore::ResolvePlacementsFo
         const std::string norm_key = NormalizeLookupKey(key);
 
         const MonitorGridCapacity* target_mon = primary_mon;
-        PointI preferred{0, 0};
+        PointI preferred{-1, -1};
         bool shift_occupied = false;
 
         if (batch_hint_mon != nullptr && (first_brand_new || batch_hint_shift)) {
@@ -1149,20 +1223,22 @@ std::vector<ResolvedDesktopItemPlacement> DesktopStateStore::ResolvePlacementsFo
         first_brand_new = false;
 
         auto& occupied = occupied_by_monitor[target_mon->monitor];
-        const int32_t safe_cols = (std::max)(1, target_mon->columns);
         const int32_t safe_rows = (std::max)(1, target_mon->rows);
-        const int64_t total_slots = static_cast<int64_t>(safe_cols) * static_cast<int64_t>(safe_rows);
 
         if (shift_occupied &&
+            preferred.x >= 0 && preferred.y >= 0 && preferred.y < safe_rows &&
             occupied.contains(PackCellCoord(preferred.x, preferred.y))) {
-            // Ripple-shift contiguous occupied slots on target_mon forward by 1 in column-major order
-            std::unordered_map<int64_t, size_t> slot_to_result_idx;
-            for (size_t r_idx = 0; r_idx < result.size(); ++r_idx) {
-                if (result[r_idx].active_monitor == target_mon->monitor &&
-                    result[r_idx].item_id_hash != 0) {
-                    const int64_t s = static_cast<int64_t>((std::max)(0, result[r_idx].grid_pos.x)) * safe_rows +
-                                      std::clamp(result[r_idx].grid_pos.y, 0, safe_rows - 1);
-                    slot_to_result_idx.emplace(s, r_idx);
+            auto [sm_it, inserted] = slot_map_by_monitor.try_emplace(target_mon->monitor);
+            auto& slot_to_result_idx = sm_it->second;
+            if (inserted) {
+                slot_to_result_idx.reserve(result.size());
+                for (size_t r_idx = 0; r_idx < result.size(); ++r_idx) {
+                    if (result[r_idx].active_monitor == target_mon->monitor &&
+                        result[r_idx].item_id_hash != 0) {
+                        const int64_t s = static_cast<int64_t>((std::max)(0, result[r_idx].grid_pos.x)) * safe_rows +
+                                          std::clamp(result[r_idx].grid_pos.y, 0, safe_rows - 1);
+                        slot_to_result_idx.emplace(s, r_idx);
+                    }
                 }
             }
 
@@ -1170,33 +1246,13 @@ std::vector<ResolvedDesktopItemPlacement> DesktopStateStore::ResolvePlacementsFo
                                        std::clamp(preferred.y, 0, safe_rows - 1);
             std::vector<int64_t> chain;
             int64_t free_slot = -1;
-            const int64_t max_overflow = total_slots + 64 * static_cast<int64_t>(safe_rows);
-
-            if (start_slot < total_slots) {
-                for (int64_t s = start_slot; s < total_slots; ++s) {
-                    if (!slot_to_result_idx.contains(s)) {
-                        free_slot = s;
-                        break;
-                    }
-                    chain.push_back(s);
+            const int64_t max_slot = start_slot + static_cast<int64_t>(slot_to_result_idx.size()) + 1;
+            for (int64_t s = start_slot; s <= max_slot; ++s) {
+                if (!slot_to_result_idx.contains(s)) {
+                    free_slot = s;
+                    break;
                 }
-                if (free_slot < 0) {
-                    for (int64_t s = total_slots; s < max_overflow; ++s) {
-                        if (!slot_to_result_idx.contains(s)) {
-                            free_slot = s;
-                            break;
-                        }
-                        chain.push_back(s);
-                    }
-                }
-            } else {
-                for (int64_t s = start_slot; s < (std::max)(max_overflow, start_slot + 64 * static_cast<int64_t>(safe_rows)); ++s) {
-                    if (!slot_to_result_idx.contains(s)) {
-                        free_slot = s;
-                        break;
-                    }
-                    chain.push_back(s);
-                }
+                chain.push_back(s);
             }
 
             if (free_slot >= 0 && !chain.empty()) {
@@ -1209,6 +1265,7 @@ std::vector<ResolvedDesktopItemPlacement> DesktopStateStore::ResolvePlacementsFo
                         static_cast<int32_t>(dst_slot % safe_rows),
                     };
                     result[r_idx].grid_pos = dst_pos;
+                    slot_to_result_idx[dst_slot] = r_idx;
                     if (!result[r_idx].is_temporarily_consolidated) {
                         const std::string shifted_norm = NormalizeLookupKey(result[r_idx].key);
                         if (auto sh_it = items_by_norm_key_.find(shifted_norm);
@@ -1225,6 +1282,7 @@ std::vector<ResolvedDesktopItemPlacement> DesktopStateStore::ResolvePlacementsFo
                     }
                     dst_slot = src_slot;
                 }
+                slot_to_result_idx.erase(start_slot);
                 occupied.erase(PackCellCoord(preferred.x, preferred.y));
                 occupied.insert(PackCellCoord(
                     static_cast<int32_t>(free_slot / safe_rows),
@@ -1232,18 +1290,19 @@ std::vector<ResolvedDesktopItemPlacement> DesktopStateStore::ResolvePlacementsFo
             }
         }
 
-        const PointI allocated = FindFirstFreeColumnMajorSlot(
-            occupied, safe_cols, safe_rows, preferred);
+        const PointI allocated = allocate_next_free_slot(
+            target_mon->monitor, safe_rows, preferred);
         occupied.insert(PackCellCoord(allocated.x, allocated.y));
+        if (auto sm_it = slot_map_by_monitor.find(target_mon->monitor);
+            sm_it != slot_map_by_monitor.end()) {
+            const int64_t alloc_slot = static_cast<int64_t>((std::max)(0, allocated.x)) * safe_rows +
+                                       std::clamp(allocated.y, 0, safe_rows - 1);
+            sm_it->second[alloc_slot] = i;
+        }
 
         if (batch_hint_mon != nullptr && batch_hint_shift) {
-            int64_t next_slot = static_cast<int64_t>((std::max)(0, allocated.x)) * safe_rows +
-                                std::clamp(allocated.y, 0, safe_rows - 1) + 1;
-            if (next_slot >= total_slots &&
-                static_cast<int64_t>(allocated.x) * safe_rows + allocated.y < total_slots &&
-                occupied.size() < static_cast<size_t>(total_slots)) {
-                next_slot = 0;
-            }
+            const int64_t next_slot = static_cast<int64_t>((std::max)(0, allocated.x)) * safe_rows +
+                                      std::clamp(allocated.y, 0, safe_rows - 1) + 1;
             batch_hint_pos = PointI{
                 static_cast<int32_t>(next_slot / safe_rows),
                 static_cast<int32_t>(next_slot % safe_rows),
@@ -1344,6 +1403,68 @@ void DesktopStateStore::SetItemGridPositionByKey(
             free_offsets_by_norm_key_[norm_key] = free_offset_dip;
         } else {
             free_offsets_by_norm_key_.erase(norm_key);
+        }
+    }
+
+    ScheduleDebouncedSave();
+}
+
+void DesktopStateStore::SetItemGridPositionsBatch(
+    std::span<const BatchGridPositionUpdate> updates) {
+    if (updates.empty()) {
+        return;
+    }
+
+    {
+        std::unique_lock lock(state_mutex_);
+        for (const auto& u : updates) {
+            if (u.key.empty()) {
+                continue;
+            }
+            const std::string norm_key = NormalizeLookupKey(u.key);
+            const PointI new_grid_pos{
+                (std::max)(0, u.new_grid_pos.x),
+                (std::max)(0, u.new_grid_pos.y),
+            };
+            auto existing_it = items_by_norm_key_.find(norm_key);
+            const bool existed = (existing_it != items_by_norm_key_.end());
+            std::wstring prev_mon_id = existed ? existing_it->second.monitor_id : std::wstring{};
+            PointI prev_pos = existed
+                ? (u.is_portrait_monitor ? existing_it->second.portrait_pos : existing_it->second.landscape_pos)
+                : new_grid_pos;
+
+            auto& entry = items_by_norm_key_[norm_key];
+            entry.key = u.key;
+            if (!u.target_monitor_id.empty()) {
+                if (!prev_mon_id.empty() && !EqualsWideIgnoreCase(prev_mon_id, u.target_monitor_id)) {
+                    last_monitor_moves_[norm_key] = CrossMonitorMoveRecord{
+                        .old_monitor_id = prev_mon_id,
+                        .new_monitor_id = u.target_monitor_id,
+                        .old_pos = prev_pos,
+                        .new_pos = new_grid_pos,
+                    };
+                }
+                entry.monitor_id = u.target_monitor_id;
+            }
+            if (u.is_portrait_monitor) {
+                entry.portrait_pos = new_grid_pos;
+                entry.has_explicit_portrait = true;
+                if (!existed || !entry.has_explicit_landscape) {
+                    entry.landscape_pos = new_grid_pos;
+                }
+            } else {
+                entry.landscape_pos = new_grid_pos;
+                entry.has_explicit_landscape = true;
+                if (!existed || !entry.has_explicit_portrait) {
+                    entry.portrait_pos = new_grid_pos;
+                }
+            }
+
+            if (!view_state_.align_to_grid) {
+                free_offsets_by_norm_key_[norm_key] = u.free_offset_dip;
+            } else {
+                free_offsets_by_norm_key_.erase(norm_key);
+            }
         }
     }
 
@@ -1475,6 +1596,14 @@ void DesktopStateStore::ApplyLayoutCoordinateDeltas(
         return fallback_portrait;
     };
 
+    std::unordered_map<uint64_t, size_t> item_idx_by_hash;
+    item_idx_by_hash.reserve(current_items.size());
+    for (size_t idx = 0; idx < current_items.size(); ++idx) {
+        if (current_items[idx].id_hash != 0) {
+            item_idx_by_hash.emplace(current_items[idx].id_hash, idx);
+        }
+    }
+
     {
         std::unique_lock lock(state_mutex_);
         for (const auto& delta : deltas) {
@@ -1483,11 +1612,16 @@ void DesktopStateStore::ApplyLayoutCoordinateDeltas(
                 : PointI{delta.new_col, delta.new_row};
 
             std::string matched_key;
-            for (const auto& item : current_items) {
-                if ((delta.item_id_hash != 0 && item.id_hash == delta.item_id_hash) ||
-                    (!delta.item_path.empty() && EqualsWideIgnoreCase(item.full_path, delta.item_path))) {
-                    matched_key = MakeItemStateKey(item);
-                    break;
+            if (delta.item_id_hash != 0) {
+                if (auto hit = item_idx_by_hash.find(delta.item_id_hash); hit != item_idx_by_hash.end()) {
+                    matched_key = MakeItemStateKey(current_items[hit->second]);
+                }
+            }
+            if (matched_key.empty() && !delta.item_path.empty()) {
+                const uint64_t path_hash = HashNormalizedPathFnv1a64(
+                    os::FileSystemUtils::StripExtendedLengthPrefix(delta.item_path));
+                if (auto hit = item_idx_by_hash.find(path_hash); hit != item_idx_by_hash.end()) {
+                    matched_key = MakeItemStateKey(current_items[hit->second]);
                 }
             }
 
@@ -1610,14 +1744,66 @@ void DesktopStateStore::RecordRemovedItemTombstone(
     const std::string norm_key = NormalizeLookupKey(key);
     const uint64_t now_tick = ::GetTickCount64();
 
-    std::unique_lock lock(state_mutex_);
-    PruneExpiredTombstonesLocked(now_tick);
-    auto it = items_by_norm_key_.find(norm_key);
-    if (it != items_by_norm_key_.end()) {
-        tombstones_by_norm_key_[norm_key] = TombstoneEntry{
-            .entry = it->second,
-            .removed_tick_ms = now_tick,
-        };
+    bool removed_persistent = false;
+    {
+        std::unique_lock lock(state_mutex_);
+        PruneExpiredTombstonesLocked(now_tick);
+        auto it = items_by_norm_key_.find(norm_key);
+        if (it != items_by_norm_key_.end()) {
+            tombstones_by_norm_key_[norm_key] = TombstoneEntry{
+                .entry = std::move(it->second),
+                .removed_tick_ms = now_tick,
+            };
+            tombstone_expiry_queue_.push_back(TombstoneExpiryNode{
+                .norm_key = norm_key,
+                .removed_tick_ms = now_tick,
+            });
+            items_by_norm_key_.erase(it);
+            free_offsets_by_norm_key_.erase(norm_key);
+            removed_persistent = true;
+            PruneExpiredTombstonesLocked(now_tick);
+        }
+    }
+    if (removed_persistent) {
+        ScheduleDebouncedSave();
+    }
+}
+
+void DesktopStateStore::RecordRemovedItemTombstonesBatch(
+    std::span<const std::pair<bool, std::wstring>> removed_items) {
+    if (removed_items.empty()) {
+        return;
+    }
+    const uint64_t now_tick = ::GetTickCount64();
+    bool any_removed_persistent = false;
+    {
+        std::unique_lock lock(state_mutex_);
+        PruneExpiredTombstonesLocked(now_tick);
+        for (const auto& [is_public, raw_name] : removed_items) {
+            if (raw_name.empty()) {
+                continue;
+            }
+            const std::string key = MakePhysicalItemStateKey(is_public, raw_name);
+            const std::string norm_key = NormalizeLookupKey(key);
+            auto it = items_by_norm_key_.find(norm_key);
+            if (it != items_by_norm_key_.end()) {
+                tombstones_by_norm_key_[norm_key] = TombstoneEntry{
+                    .entry = std::move(it->second),
+                    .removed_tick_ms = now_tick,
+                };
+                tombstone_expiry_queue_.push_back(TombstoneExpiryNode{
+                    .norm_key = norm_key,
+                    .removed_tick_ms = now_tick,
+                });
+                items_by_norm_key_.erase(it);
+                free_offsets_by_norm_key_.erase(norm_key);
+                any_removed_persistent = true;
+            }
+        }
+        PruneExpiredTombstonesLocked(now_tick);
+    }
+    if (any_removed_persistent) {
+        ScheduleDebouncedSave();
     }
 }
 
@@ -1636,12 +1822,22 @@ void DesktopStateStore::SetNextNewItemPlacementHint(
 }
 
 void DesktopStateStore::PruneExpiredTombstonesLocked(uint64_t now_tick_ms) noexcept {
-    for (auto it = tombstones_by_norm_key_.begin(); it != tombstones_by_norm_key_.end();) {
-        if (now_tick_ms - it->second.removed_tick_ms > kAtomicSaveTombstoneWindowMs) {
-            it = tombstones_by_norm_key_.erase(it);
-        } else {
-            ++it;
+    constexpr size_t kMaxTombstones = 4096u;
+    while (!tombstone_expiry_queue_.empty()) {
+        const auto& front = tombstone_expiry_queue_.front();
+        const bool expired =
+            (now_tick_ms >= front.removed_tick_ms) &&
+            ((now_tick_ms - front.removed_tick_ms) > kAtomicSaveTombstoneWindowMs);
+        const bool over_cap = (tombstones_by_norm_key_.size() > kMaxTombstones);
+        if (!expired && !over_cap) {
+            break;
         }
+        auto it = tombstones_by_norm_key_.find(front.norm_key);
+        if (it != tombstones_by_norm_key_.end() &&
+            it->second.removed_tick_ms == front.removed_tick_ms) {
+            tombstones_by_norm_key_.erase(it);
+        }
+        tombstone_expiry_queue_.pop_front();
     }
 }
 
@@ -1895,6 +2091,7 @@ bool DesktopStateStore::FlushSaveNow() {
     if (target_path.empty()) {
         return false;
     }
+    std::lock_guard write_lock(file_write_mutex_);
     const std::string toml_payload = SerializeToToml();
     return os::FileSystemUtils::WriteTextFileAtomic(target_path, toml_payload);
 }

@@ -408,11 +408,32 @@ std::vector<ShellNamespaceItem> DesktopNamespaceModel::GetItemsSnapshot() const 
     return items_;
 }
 
+std::vector<ShellNamespaceItem> DesktopNamespaceModel::GetVirtualItemsSnapshot() const {
+    std::shared_lock lock(items_mutex_);
+    std::vector<ShellNamespaceItem> virtuals;
+    virtuals.reserve(8);
+    for (const auto& item : items_) {
+        if (!item.is_virtual_node) {
+            break; // Virtual nodes are always sorted first
+        }
+        virtuals.push_back(item);
+    }
+    return virtuals;
+}
+
 std::vector<ShellNamespaceItem> DesktopNamespaceModel::GetSortedItems(
     ShellSortField sort_field,
     bool ascending) const {
-    std::vector<ShellNamespaceItem> copy = GetItemsSnapshot();
-    SortItemsInPlace(copy, sort_field, ascending);
+    std::vector<ShellNamespaceItem> copy;
+    bool already_sorted = false;
+    {
+        std::shared_lock lock(items_mutex_);
+        copy = items_;
+        already_sorted = (items_sort_field_ == sort_field && items_sort_ascending_ == ascending);
+    }
+    if (!already_sorted) {
+        SortItemsInPlace(copy, sort_field, ascending);
+    }
     return copy;
 }
 
@@ -425,20 +446,34 @@ std::optional<ShellNamespaceItem> DesktopNamespaceModel::FindItemByPath(
 
 std::optional<ShellNamespaceItem> DesktopNamespaceModel::FindItemByHash(uint64_t id_hash) const {
     std::shared_lock lock(items_mutex_);
-    for (const auto& item : items_) {
-        if (item.id_hash == id_hash) {
-            return item;
-        }
+    if (auto it = item_index_by_hash_.find(id_hash);
+        it != item_index_by_hash_.end() && it->second < items_.size()) {
+        return items_[it->second];
     }
     return std::nullopt;
 }
 
 void DesktopNamespaceModel::RefreshNow(bool broadcast_event) {
     RefreshRecycleBinState(false);
+    ShellSortField scanned_sort_field = ShellSortField::Name;
+    bool scanned_sort_ascending = true;
+    if (config_center_ != nullptr) {
+        const auto desktop_cfg = config_center_->GetConfig().desktop;
+        scanned_sort_field = ParseShellSortField(desktop_cfg.default_sort_by);
+        scanned_sort_ascending = desktop_cfg.default_sort_ascending;
+    }
     std::vector<ShellNamespaceItem> scanned = ScanAllItemsSnapshot();
+    std::unordered_map<uint64_t, size_t> new_index;
+    new_index.reserve(scanned.size());
+    for (size_t i = 0; i < scanned.size(); ++i) {
+        new_index.emplace(scanned[i].id_hash, i);
+    }
     {
         std::unique_lock lock(items_mutex_);
         items_ = std::move(scanned);
+        item_index_by_hash_ = std::move(new_index);
+        items_sort_field_ = scanned_sort_field;
+        items_sort_ascending_ = scanned_sort_ascending;
     }
 
     if (broadcast_event && event_bus_ != nullptr) {
@@ -1050,7 +1085,17 @@ void DesktopNamespaceModel::SortItemsInPlace(
     std::vector<ShellNamespaceItem>& items,
     ShellSortField sort_field,
     bool ascending) {
-    std::sort(items.begin(), items.end(), [sort_field, ascending](const ShellNamespaceItem& a, const ShellNamespaceItem& b) {
+    if (items.size() <= 1u) {
+        return;
+    }
+    // Sort lightweight index array instead of repeatedly moving 6-wstring ShellNamespaceItem structs.
+    std::vector<size_t> indices(items.size());
+    for (size_t i = 0; i < indices.size(); ++i) {
+        indices[i] = i;
+    }
+    std::sort(indices.begin(), indices.end(), [&](size_t ia, size_t ib) {
+        const ShellNamespaceItem& a = items[ia];
+        const ShellNamespaceItem& b = items[ib];
         // 1. Virtual nodes always stay at the top in canonical order
         if (a.is_virtual_node != b.is_virtual_node) {
             return a.is_virtual_node;
@@ -1059,7 +1104,7 @@ void DesktopNamespaceModel::SortItemsInPlace(
             return VirtualNodeSortOrder(a.kind) < VirtualNodeSortOrder(b.kind);
         }
 
-        // 2. Directories before ordinary files (unless sorting by date/type where directories still group together)
+        // 2. Directories before ordinary files
         const bool a_is_dir = (a.kind == ShellItemKind::Directory);
         const bool b_is_dir = (b.kind == ShellItemKind::Directory);
         if (a_is_dir != b_is_dir) {
@@ -1095,6 +1140,13 @@ void DesktopNamespaceModel::SortItemsInPlace(
         }
         return ascending ? (cmp < 0) : (cmp > 0);
     });
+
+    std::vector<ShellNamespaceItem> reordered;
+    reordered.reserve(items.size());
+    for (size_t idx : indices) {
+        reordered.push_back(std::move(items[idx]));
+    }
+    items = std::move(reordered);
 }
 
 std::vector<ShellNamespaceItem> DesktopNamespaceModel::ScanAllItemsSnapshot() const {
@@ -1311,36 +1363,113 @@ void DesktopNamespaceModel::WatcherLoop(std::filesystem::path dir_path, bool is_
     }
 
     alignas(DWORD) std::array<uint8_t, 65536> buffer{};
+    constexpr size_t kInstantSingleBurstLimit = 16u;
+    constexpr uint64_t kQuietWindowMs = 120u;
+    constexpr DWORD kStormTrailingDebounceMs = 120u;
+    constexpr uint64_t kStormMaxWaitMs = 400u;
+    constexpr size_t kMaxBatchMetadataEntries = 16384u;
+
+    uint64_t last_flush_tick_ms = 0;
+    bool pending_dirty = false;
+    bool pending_overflow = false;
+    uint64_t pending_first_tick_ms = 0;
+    uint64_t pending_last_tick_ms = 0;
+    size_t pending_total_structural = 0;
+    std::vector<events::DesktopChangeDeltaEntry> pending_batch;
+
+    auto issue_read = [&](OVERLAPPED& ov) -> bool {
+        ::ResetEvent(io_event);
+        ov = OVERLAPPED{};
+        ov.hEvent = io_event;
+        return ::ReadDirectoryChangesW(
+                   dir_handle,
+                   buffer.data(),
+                   static_cast<DWORD>(buffer.size()),
+                   FALSE,
+                   FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                       FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE |
+                       FILE_NOTIFY_CHANGE_LAST_WRITE,
+                   nullptr,
+                   &ov,
+                   nullptr) != FALSE;
+    };
+
+    auto flush_pending = [&]() {
+        if (!pending_dirty) {
+            return;
+        }
+
+        // Refresh our in-memory snapshot once for the entire coalesced burst, then emit ONE event
+        // to the main thread so DesktopModule & FileExplorerWindow never get flooded 1:1.
+        RefreshNow(false);
+
+        if (event_bus_ != nullptr) {
+            events::DesktopNamespaceChangedEvent out_ev{};
+            if (!pending_overflow && pending_total_structural == 1u && pending_batch.size() == 1u) {
+                out_ev.kind = pending_batch[0].kind;
+                out_ev.oldName = std::move(pending_batch[0].oldName);
+                out_ev.newName = std::move(pending_batch[0].newName);
+                out_ev.isPublicDesktop = pending_batch[0].isPublicDesktop;
+            } else if (!pending_batch.empty()) {
+                out_ev.kind = events::DesktopChangeKind::BatchDelta;
+                out_ev.isPublicDesktop = is_public_desktop;
+                out_ev.batch = std::move(pending_batch);
+            } else {
+                out_ev.kind = events::DesktopChangeKind::FullRefresh;
+                out_ev.isPublicDesktop = is_public_desktop;
+            }
+            event_bus_->PostToMainThread(std::move(out_ev));
+        }
+
+        pending_dirty = false;
+        pending_overflow = false;
+        pending_first_tick_ms = 0;
+        pending_last_tick_ms = 0;
+        pending_total_structural = 0;
+        pending_batch.clear();
+        last_flush_tick_ms = ::GetTickCount64();
+    };
+
+    OVERLAPPED ov{};
+    bool read_armed = false;
 
     while (!watcher_stop_requested_.load(std::memory_order_acquire)) {
-        ::ResetEvent(io_event);
-        OVERLAPPED ov{};
-        ov.hEvent = io_event;
+        if (!read_armed) {
+            if (!issue_read(ov)) {
+                break;
+            }
+            read_armed = true;
+        }
 
-        const BOOL started = ::ReadDirectoryChangesW(
-            dir_handle,
-            buffer.data(),
-            static_cast<DWORD>(buffer.size()),
-            FALSE,
-            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
-                FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE |
-                FILE_NOTIFY_CHANGE_LAST_WRITE,
-            nullptr,
-            &ov,
-            nullptr);
-        if (!started) {
-            break;
+        DWORD timeout_ms = INFINITE;
+        if (pending_dirty) {
+            const uint64_t now = ::GetTickCount64();
+            const uint64_t since_last = (now >= pending_last_tick_ms) ? (now - pending_last_tick_ms) : 0;
+            const uint64_t since_first = (now >= pending_first_tick_ms) ? (now - pending_first_tick_ms) : 0;
+            const uint64_t rem_trailing = (since_last < kStormTrailingDebounceMs)
+                                              ? (kStormTrailingDebounceMs - since_last)
+                                              : 0;
+            const uint64_t rem_max = (since_first < kStormMaxWaitMs)
+                                         ? (kStormMaxWaitMs - since_first)
+                                         : 0;
+            timeout_ms = static_cast<DWORD>((std::min)(rem_trailing, rem_max));
         }
 
         HANDLE wait_handles[2] = {watcher_stop_event_, io_event};
-        const DWORD wait_res = ::WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
+        const DWORD wait_res = ::WaitForMultipleObjects(2, wait_handles, FALSE, timeout_ms);
+        if (wait_res == WAIT_TIMEOUT) {
+            flush_pending();
+            continue;
+        }
         if (wait_res != WAIT_OBJECT_0 + 1) {
             ::CancelIoEx(dir_handle, &ov);
             DWORD ignored = 0;
             ::GetOverlappedResult(dir_handle, &ov, &ignored, TRUE);
+            read_armed = false;
             break;
         }
 
+        read_armed = false;
         DWORD bytes_transferred = 0;
         const BOOL ov_ok = ::GetOverlappedResult(dir_handle, &ov, &bytes_transferred, FALSE);
         const DWORD ov_err = ov_ok ? ERROR_SUCCESS : ::GetLastError();
@@ -1351,21 +1480,43 @@ void DesktopNamespaceModel::WatcherLoop(std::filesystem::path dir_path, bool is_
             continue;
         }
 
-        // Kernel notification buffer overflow: coalesce briefly and trigger FullRefresh.
+        const uint64_t now_tick = ::GetTickCount64();
+        if (!pending_dirty) {
+            pending_dirty = true;
+            pending_first_tick_ms = now_tick;
+        }
+        pending_last_tick_ms = now_tick;
+
+        // Kernel notification buffer overflow: fold into storm debounce and trigger FullRefresh.
         if (bytes_transferred == 0 || ov_err == ERROR_NOTIFY_ENUM_DIR) {
-            if (::WaitForSingleObject(watcher_stop_event_, 60) == WAIT_OBJECT_0) {
-                break;
-            }
-            RefreshNow(true);
+            pending_overflow = true;
             continue;
         }
 
         std::wstring pending_old_name;
-        std::vector<events::DesktopNamespaceChangedEvent> change_events;
+        size_t batch_structural_added_this_read = 0;
 
         const bool allow_super_hidden_notify =
             (config_center_ != nullptr) &&
             config_center_->GetConfig().file_manager.show_super_hidden_files;
+
+        auto push_delta = [&](events::DesktopChangeDeltaEntry&& entry) {
+            ++pending_total_structural;
+            ++batch_structural_added_this_read;
+            // Always preserve renames and removals (needed by DesktopStateStore for in-place
+            // rename migration & tombstone cleanup), while capping bulk ItemAdded metadata
+            // because Reconcile reads the full snapshot directly.
+            const bool is_meta_critical =
+                (entry.kind == events::DesktopChangeKind::ItemRenamed ||
+                 entry.kind == events::DesktopChangeKind::ItemRemoved);
+            if (is_meta_critical) {
+                if (pending_batch.size() < kMaxBatchMetadataEntries) {
+                    pending_batch.push_back(std::move(entry));
+                }
+            } else if (pending_batch.size() < kInstantSingleBurstLimit) {
+                pending_batch.push_back(std::move(entry));
+            }
+        };
 
         const uint8_t* ptr = buffer.data();
         const uint8_t* const buf_end = buffer.data() + bytes_transferred;
@@ -1380,11 +1531,11 @@ void DesktopNamespaceModel::WatcherLoop(std::filesystem::path dir_path, bool is_
 
             // Flush any unmatched RENAMED_OLD_NAME (e.g. item moved out of Desktop to another folder)
             if (!pending_old_name.empty() && info->Action != FILE_ACTION_RENAMED_NEW_NAME) {
-                events::DesktopNamespaceChangedEvent orphan_ev{};
+                events::DesktopChangeDeltaEntry orphan_ev{};
                 orphan_ev.kind = events::DesktopChangeKind::ItemRemoved;
                 orphan_ev.oldName = std::move(pending_old_name);
                 orphan_ev.isPublicDesktop = is_public_desktop;
-                change_events.push_back(std::move(orphan_ev));
+                push_delta(std::move(orphan_ev));
                 pending_old_name.clear();
             }
 
@@ -1392,7 +1543,7 @@ void DesktopNamespaceModel::WatcherLoop(std::filesystem::path dir_path, bool is_
                 if (info->Action == FILE_ACTION_RENAMED_OLD_NAME) {
                     pending_old_name = file_name;
                 } else if (info->Action == FILE_ACTION_RENAMED_NEW_NAME) {
-                    events::DesktopNamespaceChangedEvent ev{};
+                    events::DesktopChangeDeltaEntry ev{};
                     if (!pending_old_name.empty()) {
                         ev.kind = events::DesktopChangeKind::ItemRenamed;
                         ev.oldName = std::move(pending_old_name);
@@ -1403,19 +1554,19 @@ void DesktopNamespaceModel::WatcherLoop(std::filesystem::path dir_path, bool is_
                         ev.newName = file_name;
                     }
                     ev.isPublicDesktop = is_public_desktop;
-                    change_events.push_back(std::move(ev));
+                    push_delta(std::move(ev));
                 } else if (info->Action == FILE_ACTION_ADDED) {
-                    events::DesktopNamespaceChangedEvent ev{};
+                    events::DesktopChangeDeltaEntry ev{};
                     ev.kind = events::DesktopChangeKind::ItemAdded;
                     ev.newName = file_name;
                     ev.isPublicDesktop = is_public_desktop;
-                    change_events.push_back(std::move(ev));
+                    push_delta(std::move(ev));
                 } else if (info->Action == FILE_ACTION_REMOVED) {
-                    events::DesktopNamespaceChangedEvent ev{};
+                    events::DesktopChangeDeltaEntry ev{};
                     ev.kind = events::DesktopChangeKind::ItemRemoved;
                     ev.oldName = file_name;
                     ev.isPublicDesktop = is_public_desktop;
-                    change_events.push_back(std::move(ev));
+                    push_delta(std::move(ev));
                 }
             }
 
@@ -1427,29 +1578,27 @@ void DesktopNamespaceModel::WatcherLoop(std::filesystem::path dir_path, bool is_
         }
 
         if (!pending_old_name.empty()) {
-            events::DesktopNamespaceChangedEvent orphan_ev{};
+            events::DesktopChangeDeltaEntry orphan_ev{};
             orphan_ev.kind = events::DesktopChangeKind::ItemRemoved;
             orphan_ev.oldName = std::move(pending_old_name);
             orphan_ev.isPublicDesktop = is_public_desktop;
-            change_events.push_back(std::move(orphan_ev));
+            push_delta(std::move(orphan_ev));
             pending_old_name.clear();
         }
 
-        // For pure write/attribute modification bursts (no structural add/remove/rename),
-        // debounce 60ms so streaming downloads on Desktop do not trigger scan storms.
-        if (change_events.empty()) {
-            if (::WaitForSingleObject(watcher_stop_event_, 60) == WAIT_OBJECT_0) {
-                break;
-            }
-        }
-
-        // Refresh our in-memory snapshot and publish specific change events (especially ItemRenamed
-        // so DesktopStateStore preserves the icon's (col, row) grid position in-place).
-        RefreshNow(change_events.empty());
-        if (event_bus_ != nullptr) {
-            for (auto& ev : change_events) {
-                event_bus_->PostToMainThread(std::move(ev));
-            }
+        // Fast path for everyday single/small file actions outside a storm: 0ms latency!
+        // Pure modify-only notifications (batch_structural_added_this_read == 0) always coalesce
+        // via the debounce window so streaming downloads do not trigger scan storms.
+        const bool is_quiet_small_structural =
+            !pending_overflow &&
+            batch_structural_added_this_read > 0u &&
+            pending_total_structural <= kInstantSingleBurstLimit &&
+            (last_flush_tick_ms == 0 || (now_tick - last_flush_tick_ms) >= kQuietWindowMs);
+        if (is_quiet_small_structural) {
+            flush_pending();
+        } else if (now_tick >= pending_first_tick_ms &&
+                   (now_tick - pending_first_tick_ms) >= kStormMaxWaitMs) {
+            flush_pending();
         }
     }
 

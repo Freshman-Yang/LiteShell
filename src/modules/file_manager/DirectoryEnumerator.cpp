@@ -1030,7 +1030,9 @@ void DirectoryEnumerator::PopulateDesktopVirtualSnapshot(
     DirectorySnapshot& snapshot,
     bool show_extensions,
     bool show_hidden,
-    bool show_super_hidden) {
+    bool show_super_hidden,
+    const std::shared_ptr<AsyncLifetimeState>& lifetime,
+    uint64_t request_token) {
     auto append_dir = [&](const std::filesystem::path& dir_path, bool is_public) {
         if (dir_path.empty()) {
             return;
@@ -1131,6 +1133,11 @@ void DirectoryEnumerator::PopulateDesktopVirtualSnapshot(
             }
 
             snapshot.entries.push_back(entry);
+            if ((snapshot.entries.size() & 63u) == 0u && lifetime &&
+                (!lifetime->alive.load(std::memory_order_acquire) ||
+                 lifetime->active_request_token.load(std::memory_order_acquire) != request_token)) {
+                break;
+            }
         } while (::FindNextFileW(hFind, &fd) != FALSE);
 
         ::FindClose(hFind);
@@ -1138,11 +1145,12 @@ void DirectoryEnumerator::PopulateDesktopVirtualSnapshot(
 
     if (desktop_model_ != nullptr) {
         // Include enabled Desktop system virtual icons (This PC, Recycle Bin,
-        // User's Files, Network) from the shared DesktopNamespaceModel alongside Personal & Public Desktop.
+        // User's Files, Network) using the lightweight virtual-only snapshot (<=5 items)
+        // instead of deep-copying 10,000+ physical desktop items.
         const bool is_en = (I18n::GetLanguage() == Language::EnUS);
         const std::wstring sys_folder_type = is_en ? L"System Folder" : ZhUiC(L"系统文件夹");
-        const auto model_items = desktop_model_->GetItemsSnapshot();
-        for (const auto& vitem : model_items) {
+        const auto virtual_items = desktop_model_->GetVirtualItemsSnapshot();
+        for (const auto& vitem : virtual_items) {
             if (!vitem.is_virtual_node) {
                 continue;
             }
@@ -1257,15 +1265,22 @@ void DirectoryEnumerator::ExecuteScanOnMta(
         (desktop_model_ != nullptr && desktop_model_->IsDesktopFolderPath(folder_path));
 
     if (is_desktop_ns) {
-        PopulateDesktopVirtualSnapshot(*snapshot, show_extensions, show_hidden, show_super_hidden);
+        PopulateDesktopVirtualSnapshot(
+            *snapshot, show_extensions, show_hidden, show_super_hidden, lifetime, request_token);
+        if (!lifetime->alive.load(std::memory_order_acquire) ||
+            lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
+            return;
+        }
         SortEntryIndices(snapshot->entries, snapshot->sorted_indices, sort_field, sort_ascending, folders_first);
         snapshot->status = snapshot->entries.empty() ? EnumerationStatus::Empty : EnumerationStatus::Ok;
         if (!lifetime->alive.load(std::memory_order_acquire) ||
             lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
             return;
         }
-        if (!is_incremental_update && desktop_model_ != nullptr) {
-            StartDirectoryWatcher(desktop_model_->GetPersonalDesktopPath().wstring(), request_token);
+        if (desktop_model_ != nullptr) {
+            // DesktopNamespaceModel already watches Personal & Public Desktop with storm coalescing
+            // and publishes DesktopNamespaceChangedEvent; avoid running a redundant duplicate watcher.
+            StopDirectoryWatcher();
         }
         deliver_to_main(snapshot);
         return;
@@ -1852,52 +1867,120 @@ void DirectoryEnumerator::WatcherThreadLoop(
         return;
     }
 
-    alignas(DWORD) std::array<uint8_t, 32768> change_buf{};
+    alignas(DWORD) std::array<uint8_t, 65536> change_buf{};
     constexpr DWORD kNotifyFilter =
         FILE_NOTIFY_CHANGE_FILE_NAME |
         FILE_NOTIFY_CHANGE_DIR_NAME |
         FILE_NOTIFY_CHANGE_ATTRIBUTES |
         FILE_NOTIFY_CHANGE_SIZE |
         FILE_NOTIFY_CHANGE_LAST_WRITE;
+    constexpr uint64_t kQuietWindowMs = 150u;
+    constexpr DWORD kTrailingDebounceMs = 120u;
+    constexpr uint64_t kMaxStormWaitMs = 400u;
+
+    uint64_t last_refresh_tick_ms = 0;
+    bool pending_refresh = false;
+    uint64_t pending_first_tick_ms = 0;
+    uint64_t pending_last_tick_ms = 0;
+    OVERLAPPED ov{};
+    bool read_armed = false;
+
+    auto trigger_refresh = [&]() {
+        if (!pending_refresh) {
+            return;
+        }
+        pending_refresh = false;
+        pending_first_tick_ms = 0;
+        pending_last_tick_ms = 0;
+        last_refresh_tick_ms = ::GetTickCount64();
+        if (!watcher_stop_requested_.load(std::memory_order_acquire)) {
+            RefreshCurrentDirectoryAsync(true);
+        }
+    };
 
     while (!watcher_stop_requested_.load(std::memory_order_acquire)) {
-        ::ResetEvent(hIoEvent);
-        OVERLAPPED ov{};
-        ov.hEvent = hIoEvent;
-        DWORD bytes_returned = 0;
+        if (!read_armed) {
+            ::ResetEvent(hIoEvent);
+            ov = OVERLAPPED{};
+            ov.hEvent = hIoEvent;
+            DWORD bytes_ignored = 0;
+            const BOOL issued = ::ReadDirectoryChangesW(
+                hDir,
+                change_buf.data(),
+                static_cast<DWORD>(change_buf.size()),
+                FALSE,
+                kNotifyFilter,
+                &bytes_ignored,
+                &ov,
+                nullptr);
+            if (!issued) {
+                break;
+            }
+            read_armed = true;
+        }
 
-        const BOOL issued = ::ReadDirectoryChangesW(
-            hDir,
-            change_buf.data(),
-            static_cast<DWORD>(change_buf.size()),
-            FALSE,
-            kNotifyFilter,
-            &bytes_returned,
-            &ov,
-            nullptr);
-        if (!issued) {
-            break;
+        DWORD timeout_ms = INFINITE;
+        if (pending_refresh) {
+            const uint64_t now = ::GetTickCount64();
+            const uint64_t since_last = (now >= pending_last_tick_ms) ? (now - pending_last_tick_ms) : 0;
+            const uint64_t since_first = (now >= pending_first_tick_ms) ? (now - pending_first_tick_ms) : 0;
+            const uint64_t rem_trailing = (since_last < kTrailingDebounceMs) ? (kTrailingDebounceMs - since_last) : 0;
+            const uint64_t rem_max = (since_first < kMaxStormWaitMs) ? (kMaxStormWaitMs - since_first) : 0;
+            timeout_ms = static_cast<DWORD>((std::min)(rem_trailing, rem_max));
         }
 
         HANDLE wait_handles[2] = {watcher_stop_event_, hIoEvent};
-        const DWORD wait_res = ::WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
+        const DWORD wait_res = ::WaitForMultipleObjects(2, wait_handles, FALSE, timeout_ms);
+        if (wait_res == WAIT_TIMEOUT) {
+            trigger_refresh();
+            continue;
+        }
         if (wait_res != WAIT_OBJECT_0 + 1) {
             ::CancelIoEx(hDir, &ov);
-            ::GetOverlappedResult(hDir, &ov, &bytes_returned, TRUE);
+            DWORD bytes_ignored = 0;
+            ::GetOverlappedResult(hDir, &ov, &bytes_ignored, TRUE);
+            read_armed = false;
             break;
         }
 
-        if (!::GetOverlappedResult(hDir, &ov, &bytes_returned, FALSE)) {
-            break;
+        read_armed = false;
+        DWORD bytes_returned = 0;
+        const BOOL ov_ok = ::GetOverlappedResult(hDir, &ov, &bytes_returned, FALSE);
+        const DWORD ov_err = ov_ok ? ERROR_SUCCESS : ::GetLastError();
+
+        if (!ov_ok && ov_err != ERROR_NOTIFY_ENUM_DIR) {
+            // Transient error other than buffer overflow; exit only if directory handle became invalid.
+            if (ov_err == ERROR_ACCESS_DENIED || ov_err == ERROR_INVALID_HANDLE ||
+                ov_err == ERROR_NOTIFY_CLEANUP || ov_err == ERROR_OPERATION_ABORTED) {
+                break;
+            }
+            if (::WaitForSingleObject(watcher_stop_event_, 50) == WAIT_OBJECT_0) {
+                break;
+            }
+            continue;
         }
 
-        // Debounce over 100ms window before triggering incremental refresh
-        if (::WaitForSingleObject(watcher_stop_event_, kWatcherDebounceWindowMs) == WAIT_OBJECT_0) {
-            break;
+        // Note: ERROR_NOTIFY_ENUM_DIR or bytes_returned == 0 means kernel buffer overflowed.
+        // Never break/kill the watcher! Coalesce via trailing debounce and recover cleanly.
+        const bool is_overflow = (!ov_ok && ov_err == ERROR_NOTIFY_ENUM_DIR) || (bytes_returned == 0);
+        const uint64_t now_tick = ::GetTickCount64();
+        if (!pending_refresh) {
+            pending_refresh = true;
+            pending_first_tick_ms = now_tick;
         }
+        pending_last_tick_ms = now_tick;
 
-        if (!watcher_stop_requested_.load(std::memory_order_acquire)) {
-            RefreshCurrentDirectoryAsync(true);
+        // Instant fast path for isolated single changes when watcher has been quiet;
+        // bursts and overflows coalesce through trailing debounce + 400ms max-wait ceiling.
+        const bool small_quiet_change =
+            !is_overflow &&
+            bytes_returned < 1024u &&
+            (last_refresh_tick_ms == 0 || (now_tick - last_refresh_tick_ms) >= kQuietWindowMs);
+        if (small_quiet_change) {
+            trigger_refresh();
+        } else if (now_tick >= pending_first_tick_ms &&
+                   (now_tick - pending_first_tick_ms) >= kMaxStormWaitMs) {
+            trigger_refresh();
         }
     }
 

@@ -765,6 +765,11 @@ bool IconExtractionPipeline::Initialize(
         failed_keys_.clear();
     }
     {
+        std::lock_guard lock(completed_uploads_mutex_);
+        completed_uploads_.clear();
+        upload_drain_scheduled_.store(false, std::memory_order_release);
+    }
+    {
         std::lock_guard lock(ext_keys_mutex_);
         ext_cached_keys_.clear();
     }
@@ -812,6 +817,11 @@ void IconExtractionPipeline::Shutdown() noexcept {
         failed_keys_.clear();
     }
     {
+        std::lock_guard lock(completed_uploads_mutex_);
+        completed_uploads_.clear();
+        upload_drain_scheduled_.store(false, std::memory_order_release);
+    }
+    {
         std::lock_guard lock(ext_keys_mutex_);
         ext_cached_keys_.clear();
     }
@@ -828,6 +838,10 @@ void IconExtractionPipeline::ClearCache() noexcept {
     {
         std::lock_guard lock(in_flight_mutex_);
         failed_keys_.clear();
+    }
+    {
+        std::lock_guard lock(completed_uploads_mutex_);
+        completed_uploads_.clear();
     }
     {
         std::lock_guard lock(ext_keys_mutex_);
@@ -1250,7 +1264,10 @@ ID2D1Bitmap1* IconExtractionPipeline::RequestNamespaceItemIcon(
     const ShellNamespaceItem& item,
     uint32_t target_size_px,
     core::TextureCacheTier cache_tier,
-    IconReadyCallback on_ready) {
+    IconReadyCallback on_ready,
+    std::shared_ptr<const std::atomic<uint64_t>> cancel_token,
+    uint64_t cancel_generation,
+    uint64_t callback_owner_id) {
     IconExtractionRequest req{};
     req.path_or_aumid = item.full_path;
     req.item_kind = item.kind;
@@ -1260,6 +1277,9 @@ ID2D1Bitmap1* IconExtractionPipeline::RequestNamespaceItemIcon(
         req.folder_content_stamp = item.last_write_time_100ns;
     }
     req.is_recycle_bin_empty = item.is_recycle_bin_empty;
+    req.cancel_token = std::move(cancel_token);
+    req.cancel_generation = cancel_generation;
+    req.callback_owner_id = callback_owner_id;
 
     const bool show_arrow = (theme_manager_ == nullptr) ||
                             theme_manager_->GetResolvedTheme().show_shortcut_arrow;
@@ -1376,7 +1396,14 @@ ID2D1Bitmap1* IconExtractionPipeline::GetOrCreateFastTypeFallbackBitmap(
     }
 
     CompositeOverlaysInPlace(cpu_res.Value(), req.overlay_flags);
-    ID2D1Bitmap1* uploaded = texture_pool_->PutTextureFromPixels(type_key, cpu_res.Value(), cache_tier, false);
+    // Always store shared type icons in the dedicated SharedTypeIcon tier so heavy thumbnail scrolling
+    // or multi-monitor page unpinning never evicts generic extension/folder icons back into OnPaint SHGetFileInfoW.
+    (void)cache_tier;
+    ID2D1Bitmap1* uploaded = texture_pool_->PutTextureFromPixels(
+        type_key,
+        cpu_res.Value(),
+        core::TextureCacheTier::SharedTypeIcon,
+        false);
     if (uploaded != nullptr && !is_dir && !ext_view.empty()) {
         RecordExtensionCachedKey(ext_view, type_key);
     }
@@ -1391,21 +1418,20 @@ ID2D1Bitmap1* IconExtractionPipeline::RequestIconAsync(
         return nullptr;
     }
 
-    const uint64_t key_hash = ComputeRequestKey(req);
-    if (ID2D1Bitmap1* cached = texture_pool_->FindTexture(key_hash); cached != nullptr) {
-        // Never invoke on_ready synchronously on cache hit: callers invoke RequestIconAsync
-        // inside OnPaint with [this]{ Invalidate(); }, which would re-dirty the HWND mid-paint!
-        return cached;
-    }
-
-    // Standard folders (no READONLY | SYSTEM | REPARSE_POINT) and generic non-thumbnail document
-    // extensions share a deterministic type icon across all paths of the same (is_dir, ext, size, overlay).
-    // Resolve synchronously from the shared type cache on Frame 1 with zero per-file MTA churn!
+    // Fast path FIRST: standard folders (no READONLY | SYSTEM | REPARSE_POINT) and generic non-thumbnail
+    // document extensions share a deterministic type icon in SharedTypeIcon pool (single shared_lock lookup!).
     if (CanUsePureSharedTypeIcon(req)) {
         if (ID2D1Bitmap1* shared_type_bmp = GetOrCreateFastTypeFallbackBitmap(req, cache_tier);
             shared_type_bmp != nullptr) {
             return shared_type_bmp;
         }
+    }
+
+    const uint64_t key_hash = ComputeRequestKey(req);
+    if (ID2D1Bitmap1* cached = texture_pool_->FindTexture(key_hash); cached != nullptr) {
+        // Never invoke on_ready synchronously on cache hit: callers invoke RequestIconAsync
+        // inside OnPaint with [this]{ Invalidate(); }, which would re-dirty the HWND mid-paint!
+        return cached;
     }
 
     auto resolve_inflight_fallback = [&]() -> ID2D1Bitmap1* {
@@ -1424,7 +1450,23 @@ ID2D1Bitmap1* IconExtractionPipeline::RequestIconAsync(
         }
         auto [it, inserted] = in_flight_callbacks_.try_emplace(key_hash);
         if (on_ready) {
-            it->second.push_back(std::move(on_ready));
+            constexpr size_t kMaxCallbacksPerInFlightKey = 8;
+            bool replaced = false;
+            if (req.callback_owner_id != 0) {
+                for (auto& existing : it->second) {
+                    if (existing.owner_id == req.callback_owner_id) {
+                        existing.callback = std::move(on_ready);
+                        replaced = true;
+                        break;
+                    }
+                }
+            }
+            if (!replaced && it->second.size() < kMaxCallbacksPerInFlightKey) {
+                it->second.push_back(PendingCallback{
+                    .owner_id = req.callback_owner_id,
+                    .callback = std::move(on_ready),
+                });
+            }
         }
         if (!inserted) {
             return resolve_inflight_fallback();
@@ -1506,83 +1548,42 @@ ID2D1Bitmap1* IconExtractionPipeline::RequestIconAsync(
         }
     }
 
-    auto deliver_result = [this, lifetime, gen, key_hash, cache_tier, tracked_ext_lower, tracked_path_hash](
-                              Result<core::CpuBitmapData>&& extracted) {
-        auto complete_on_main = [this,
-                                 lifetime,
-                                 gen,
-                                 key_hash,
-                                 cache_tier,
-                                 tracked_ext_lower,
-                                 tracked_path_hash,
-                                 res = std::move(extracted)]() mutable {
-            if (!lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
-                generation_token_.load(std::memory_order_acquire) != gen ||
-                !initialized_.load(std::memory_order_acquire) ||
-                texture_pool_ == nullptr) {
-                return;
-            }
+    const auto cancel_token = req.cancel_token;
+    const uint64_t cancel_generation = req.cancel_generation;
 
-            ID2D1Bitmap1* uploaded = nullptr;
-            const bool valid_cpu_bitmap = res.IsOk() && res.Value().IsValid();
-            if (valid_cpu_bitmap) {
-                uploaded = texture_pool_->PutTextureFromPixels(
-                    key_hash,
-                    res.Value(),
-                    cache_tier,
-                    false);
-                if (uploaded != nullptr) {
-                    if (!tracked_ext_lower.empty()) {
-                        RecordExtensionCachedKey(tracked_ext_lower, key_hash);
-                    }
-                    if (tracked_path_hash != 0) {
-                        RecordPathCachedKey(tracked_path_hash, key_hash);
-                    }
-                }
-            }
-
-            const bool extraction_failed = (uploaded == nullptr);
-            if (uploaded == nullptr) {
-                uploaded = texture_pool_->GetPlaceholderBitmap();
-            }
-
-            std::vector<IconReadyCallback> callbacks;
-            {
-                std::lock_guard lock(in_flight_mutex_);
-                if (extraction_failed) {
-                    if (failed_keys_.size() >= kMaxFailedIconKeys) {
-                        failed_keys_.clear();
-                    }
-                    failed_keys_.insert(key_hash);
-                } else {
-                    failed_keys_.erase(key_hash);
-                }
-                if (auto it = in_flight_callbacks_.find(key_hash); it != in_flight_callbacks_.end()) {
-                    callbacks = std::move(it->second);
-                    in_flight_callbacks_.erase(it);
-                }
-            }
-
-            for (auto& cb : callbacks) {
-                if (cb) {
-                    cb(key_hash, uploaded);
-                }
-            }
-        };
-
+    auto deliver_result = [this,
+                           lifetime,
+                           gen,
+                           key_hash,
+                           cache_tier,
+                           tracked_ext_lower,
+                           tracked_path_hash,
+                           cancel_token,
+                           cancel_generation](Result<core::CpuBitmapData>&& extracted) {
         if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
             return;
         }
-        if (event_bus_ != nullptr && !event_bus_->IsMainThread()) {
-            event_bus_->PostCallbackToMainThread(std::move(complete_on_main));
-        } else {
-            complete_on_main();
-        }
+        EnqueueCompletedUpload(
+            gen,
+            key_hash,
+            cache_tier,
+            tracked_ext_lower,
+            tracked_path_hash,
+            std::move(extracted),
+            cancel_token,
+            cancel_generation);
     };
 
-    auto worker_fn = [this, lifetime, gen, worker_req, deliver_result]() mutable {
+    auto worker_fn = [this, lifetime, gen, key_hash, worker_req, cancel_token, cancel_generation, deliver_result]() mutable {
         if (!lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
             generation_token_.load(std::memory_order_acquire) != gen) {
+            return;
+        }
+        // Viewport/page scrolled or navigated away before worker began: drop cleanly without decoding
+        // or polluting DynamicLru, and release in_flight_callbacks_ so revisiting can re-request.
+        if (cancel_token && cancel_token->load(std::memory_order_acquire) != cancel_generation) {
+            std::lock_guard lock(in_flight_mutex_);
+            in_flight_callbacks_.erase(key_hash);
             return;
         }
         deliver_result(ExtractIconCpuBitmapSync(worker_req));
@@ -1613,6 +1614,163 @@ ID2D1Bitmap1* IconExtractionPipeline::RequestIconAsync(
     }
 
     return resolve_inflight_fallback();
+}
+
+void IconExtractionPipeline::EnqueueCompletedUpload(
+    uint64_t gen,
+    uint64_t key_hash,
+    core::TextureCacheTier cache_tier,
+    std::wstring tracked_ext_lower,
+    uint64_t tracked_path_hash,
+    Result<core::CpuBitmapData>&& extracted,
+    std::shared_ptr<const std::atomic<uint64_t>> cancel_token,
+    uint64_t cancel_generation) {
+    CompletedIconUpload item{
+        .gen = gen,
+        .key_hash = key_hash,
+        .cache_tier = cache_tier,
+        .tracked_ext_lower = std::move(tracked_ext_lower),
+        .tracked_path_hash = tracked_path_hash,
+        .extracted = std::move(extracted),
+        .cancel_token = std::move(cancel_token),
+        .cancel_generation = cancel_generation,
+    };
+
+    bool should_schedule = false;
+    {
+        std::lock_guard lock(completed_uploads_mutex_);
+        completed_uploads_.push_back(std::move(item));
+        if (!upload_drain_scheduled_.exchange(true, std::memory_order_acq_rel)) {
+            should_schedule = true;
+        }
+    }
+
+    if (!should_schedule) {
+        return;
+    }
+
+    const std::shared_ptr<AsyncLifetime> lifetime = async_lifetime_;
+    if (event_bus_ != nullptr && !event_bus_->IsMainThread()) {
+        event_bus_->PostCallbackToMainThread([this, lifetime]() {
+            if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            DrainCompletedUploadsOnMainThread();
+        });
+    } else {
+        DrainCompletedUploadsOnMainThread();
+    }
+}
+
+void IconExtractionPipeline::DrainCompletedUploadsOnMainThread() {
+    constexpr size_t kMaxUploadsPerSlice = 16;
+
+    std::vector<CompletedIconUpload> batch;
+    batch.reserve(kMaxUploadsPerSlice);
+    bool has_more = false;
+    {
+        std::lock_guard lock(completed_uploads_mutex_);
+        const size_t count = (std::min)(kMaxUploadsPerSlice, completed_uploads_.size());
+        for (size_t i = 0; i < count; ++i) {
+            batch.push_back(std::move(completed_uploads_.front()));
+            completed_uploads_.pop_front();
+        }
+        has_more = !completed_uploads_.empty();
+        if (!has_more) {
+            upload_drain_scheduled_.store(false, std::memory_order_release);
+        }
+    }
+
+    const bool active = initialized_.load(std::memory_order_acquire) && texture_pool_ != nullptr;
+    const uint64_t current_gen = generation_token_.load(std::memory_order_acquire);
+
+    if (active) {
+        for (auto& item : batch) {
+            if (item.gen != current_gen) {
+                continue;
+            }
+
+            std::vector<PendingCallback> callbacks;
+            bool skip_cancelled_upload = false;
+            const bool is_cancelled =
+                item.cancel_token &&
+                item.cancel_token->load(std::memory_order_acquire) != item.cancel_generation;
+
+            if (is_cancelled) {
+                std::lock_guard lock(in_flight_mutex_);
+                if (auto it = in_flight_callbacks_.find(item.key_hash); it != in_flight_callbacks_.end()) {
+                    if (it->second.size() <= 1u) {
+                        in_flight_callbacks_.erase(it);
+                        skip_cancelled_upload = true;
+                    }
+                } else {
+                    skip_cancelled_upload = true;
+                }
+            }
+            if (skip_cancelled_upload) {
+                continue;
+            }
+
+            ID2D1Bitmap1* uploaded = nullptr;
+            const bool valid_cpu_bitmap = item.extracted.IsOk() && item.extracted.Value().IsValid();
+            if (valid_cpu_bitmap) {
+                uploaded = texture_pool_->PutTextureFromPixels(
+                    item.key_hash,
+                    item.extracted.Value(),
+                    item.cache_tier,
+                    false);
+                if (uploaded != nullptr) {
+                    if (!item.tracked_ext_lower.empty()) {
+                        RecordExtensionCachedKey(item.tracked_ext_lower, item.key_hash);
+                    }
+                    if (item.tracked_path_hash != 0) {
+                        RecordPathCachedKey(item.tracked_path_hash, item.key_hash);
+                    }
+                }
+            }
+
+            const bool extraction_failed = (uploaded == nullptr);
+            if (uploaded == nullptr) {
+                uploaded = texture_pool_->GetPlaceholderBitmap();
+            }
+
+            {
+                std::lock_guard lock(in_flight_mutex_);
+                if (extraction_failed) {
+                    if (failed_keys_.size() >= kMaxFailedIconKeys) {
+                        failed_keys_.clear();
+                    }
+                    failed_keys_.insert(item.key_hash);
+                } else {
+                    failed_keys_.erase(item.key_hash);
+                }
+                if (auto it = in_flight_callbacks_.find(item.key_hash); it != in_flight_callbacks_.end()) {
+                    callbacks = std::move(it->second);
+                    in_flight_callbacks_.erase(it);
+                }
+            }
+
+            for (auto& pending : callbacks) {
+                if (pending.callback) {
+                    pending.callback(item.key_hash, uploaded);
+                }
+            }
+        }
+    }
+
+    if (has_more && active) {
+        const std::shared_ptr<AsyncLifetime> lifetime = async_lifetime_;
+        if (event_bus_ != nullptr) {
+            event_bus_->PostCallbackToMainThread([this, lifetime]() {
+                if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                DrainCompletedUploadsOnMainThread();
+            });
+        } else {
+            upload_drain_scheduled_.store(false, std::memory_order_release);
+        }
+    }
 }
 
 bool IconExtractionPipeline::ShouldRouteToSlowRemotePool(const IconExtractionRequest& req) {

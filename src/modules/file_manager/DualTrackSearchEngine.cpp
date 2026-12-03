@@ -715,6 +715,8 @@ void DualTrackSearchEngine::ExecuteQuery(
 
     std::shared_ptr<const DirectorySnapshot> base_snap;
     NarrowingStep current_step;
+    std::optional<NarrowingStep> prev_narrowing_step;
+    bool exact_rollback_hit = false;
     bool can_recurse = false;
 
     {
@@ -751,44 +753,140 @@ void DualTrackSearchEngine::ExecuteQuery(
 
         if (!narrowing_stack_.empty() &&
             narrowing_stack_.back().lowercase_query == lower_q) {
-            // Exact Backspace rollback hit! O(1) reuse without rescanning
+            exact_rollback_hit = true;
             current_step = narrowing_stack_.back();
         } else if (!narrowing_stack_.empty()) {
-            // Incremental Narrowing: filter ONLY within the previous character's Hit Index Vector!
-            const NarrowingStep& prev_step = narrowing_stack_.back();
-            current_step.lowercase_query = lower_q;
-            current_step.matched_base_indices.reserve(prev_step.matched_base_indices.size());
-            current_step.match_details.reserve(prev_step.matched_base_indices.size());
-
-            for (uint32_t entry_idx : prev_step.matched_base_indices) {
-                if (entry_idx >= base_snap->entries.size()) {
-                    continue;
-                }
-                const SearchHitResult hit = EvaluateTrack1Entry(base_snap->entries[entry_idx], lower_q);
-                if (hit.IsMatched()) {
-                    current_step.matched_base_indices.push_back(entry_idx);
-                    current_step.match_details.push_back(hit);
-                }
-            }
-            narrowing_stack_.push_back(current_step);
-        } else {
-            // Initial character scan over the current directory's loaded entries
-            current_step.lowercase_query = lower_q;
-            current_step.matched_base_indices.reserve(base_snap->entries.size() / 4 + 16);
-            current_step.match_details.reserve(base_snap->entries.size() / 4 + 16);
-
-            for (uint32_t idx = 0; idx < static_cast<uint32_t>(base_snap->entries.size()); ++idx) {
-                const SearchHitResult hit = EvaluateTrack1Entry(base_snap->entries[idx], lower_q);
-                if (hit.IsMatched()) {
-                    current_step.matched_base_indices.push_back(idx);
-                    current_step.match_details.push_back(hit);
-                }
-            }
-            narrowing_stack_.push_back(current_step);
+            prev_narrowing_step = narrowing_stack_.back();
         }
     }
 
-    // Immediately deliver Track 1 (0ms Instant Layer) results to UI
+    const size_t candidate_count = exact_rollback_hit
+        ? current_step.matched_base_indices.size()
+        : (prev_narrowing_step.has_value()
+               ? prev_narrowing_step->matched_base_indices.size()
+               : base_snap->entries.size());
+
+    // Offload large Track-1 scans/sorts (>512 candidates) to MTA so typing in 10K+ folders never stalls UI.
+    constexpr size_t kAsyncTrack1Threshold = 512u;
+    const bool run_track1_async =
+        (candidate_count > kAsyncTrack1Threshold) &&
+        thread_pool_ != nullptr &&
+        thread_pool_->IsRunning() &&
+        event_bus_ != nullptr;
+
+    auto compute_track1_step = [](const std::shared_ptr<const DirectorySnapshot>& snap,
+                                  const std::wstring& lq,
+                                  const std::optional<NarrowingStep>& prev_step,
+                                  bool already_exact,
+                                  NarrowingStep& out_step) {
+        if (already_exact) {
+            return;
+        }
+        out_step.lowercase_query = lq;
+        if (prev_step.has_value()) {
+            out_step.matched_base_indices.reserve(prev_step->matched_base_indices.size());
+            out_step.match_details.reserve(prev_step->matched_base_indices.size());
+            for (uint32_t entry_idx : prev_step->matched_base_indices) {
+                if (entry_idx >= snap->entries.size()) {
+                    continue;
+                }
+                const SearchHitResult hit = EvaluateTrack1Entry(snap->entries[entry_idx], lq);
+                if (hit.IsMatched()) {
+                    out_step.matched_base_indices.push_back(entry_idx);
+                    out_step.match_details.push_back(hit);
+                }
+            }
+        } else {
+            out_step.matched_base_indices.reserve(snap->entries.size() / 4 + 16);
+            out_step.match_details.reserve(snap->entries.size() / 4 + 16);
+            for (uint32_t idx = 0; idx < static_cast<uint32_t>(snap->entries.size()); ++idx) {
+                const SearchHitResult hit = EvaluateTrack1Entry(snap->entries[idx], lq);
+                if (hit.IsMatched()) {
+                    out_step.matched_base_indices.push_back(idx);
+                    out_step.match_details.push_back(hit);
+                }
+            }
+        }
+    };
+
+    if (run_track1_async) {
+        const auto lifetime = async_lifetime_;
+        thread_pool_->SubmitMta([this,
+                                 lifetime,
+                                 gen,
+                                 base_snap,
+                                 lower_q,
+                                 prev_narrowing_step = std::move(prev_narrowing_step),
+                                 exact_rollback_hit,
+                                 current_step = std::move(current_step),
+                                 can_recurse,
+                                 preserve_view_anchor,
+                                 compute_track1_step]() mutable {
+            if (!lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
+                lifetime->search_generation.load(std::memory_order_acquire) != gen) {
+                return;
+            }
+            compute_track1_step(base_snap, lower_q, prev_narrowing_step, exact_rollback_hit, current_step);
+            if (!lifetime->alive.load(std::memory_order_acquire) ||
+                lifetime->search_generation.load(std::memory_order_acquire) != gen) {
+                return;
+            }
+
+            auto track1_result = BuildSnapshotFromTrack1AndRecursive(
+                base_snap,
+                current_step,
+                {},
+                gen);
+            track1_result->is_incremental_watcher_update = preserve_view_anchor;
+
+            if (!lifetime->alive.load(std::memory_order_acquire) ||
+                lifetime->search_generation.load(std::memory_order_acquire) != gen) {
+                return;
+            }
+
+            event_bus_->PostCallbackToMainThread([this,
+                                                  lifetime,
+                                                  gen,
+                                                  base_snap,
+                                                  lower_q,
+                                                  exact_rollback_hit,
+                                                  current_step = std::move(current_step),
+                                                  track1_result = std::move(track1_result),
+                                                  can_recurse]() mutable {
+                if (!lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
+                    lifetime->search_generation.load(std::memory_order_acquire) != gen) {
+                    return;
+                }
+                if (!exact_rollback_hit) {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    if (base_snapshot_ && base_snapshot_->generation_id == base_snap->generation_id &&
+                        active_query_ == lower_q) {
+                        narrowing_stack_.push_back(current_step);
+                    }
+                }
+                if (on_snapshot_ready_) {
+                    on_snapshot_ready_(track1_result, !can_recurse);
+                }
+                if (can_recurse) {
+                    StartTrack2RecursiveBfs(
+                        gen,
+                        base_snap->folder_path,
+                        lower_q,
+                        base_snap,
+                        std::move(current_step));
+                }
+            });
+        });
+        return;
+    }
+
+    compute_track1_step(base_snap, lower_q, prev_narrowing_step, exact_rollback_hit, current_step);
+    if (!exact_rollback_hit) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        narrowing_stack_.push_back(current_step);
+    }
+
+    // Immediately deliver Track 1 (0ms Instant Layer) results to UI for small directories
     auto track1_result = BuildSnapshotFromTrack1AndRecursive(
         base_snap,
         current_step,
@@ -869,10 +967,11 @@ std::shared_ptr<DirectorySnapshot> DualTrackSearchEngine::BuildSnapshotFromTrack
     std::span<const RecursiveMatchedItem> recursive_items,
     uint64_t generation_id) {
     const size_t total_count = track1_step.matched_base_indices.size() + recursive_items.size();
-    const size_t estimated_arena_chars = (total_count == 0)
+    // Only Track-2 recursive items need new arena storage; Track-1 items zero-copy reuse base_snap's arena!
+    const size_t estimated_arena_chars = recursive_items.empty()
         ? ContiguousStringArena::kMinSlabChars
         : (std::clamp)(
-              total_count * static_cast<size_t>(160) + static_cast<size_t>(256),
+              recursive_items.size() * static_cast<size_t>(160) + static_cast<size_t>(256),
               ContiguousStringArena::kMinSlabChars,
               ContiguousStringArena::kDefaultSlabChars);
 
@@ -884,7 +983,15 @@ std::shared_ptr<DirectorySnapshot> DualTrackSearchEngine::BuildSnapshotFromTrack
     snap->is_downloads_root = base_snap ? base_snap->is_downloads_root : false;
     snap->sort_field = base_snap ? base_snap->sort_field : shell_view::ShellSortField::Name;
     snap->sort_ascending = base_snap ? base_snap->sort_ascending : true;
-    snap->string_arena = ContiguousStringArena(estimated_arena_chars);
+    if (base_snap && !track1_step.matched_base_indices.empty()) {
+        snap->backing_arena_owner =
+            (base_snap->string_arena.GetTotalAllocatedChars() > 0 || !base_snap->backing_arena_owner)
+                ? base_snap
+                : base_snap->backing_arena_owner;
+    }
+    if (!recursive_items.empty()) {
+        snap->string_arena = ContiguousStringArena(estimated_arena_chars);
+    }
     snap->entries.reserve(total_count);
 
     struct RankedIndex {
@@ -896,28 +1003,14 @@ std::shared_ptr<DirectorySnapshot> DualTrackSearchEngine::BuildSnapshotFromTrack
     std::vector<RankedIndex> ranked;
     ranked.reserve(total_count);
 
-    // 1. Copy Track-1 matched entries from base_snap
+    // 1. Copy Track-1 matched entries from base_snap (zero-copy string views backed by backing_arena_owner!)
     if (base_snap) {
         for (size_t i = 0; i < track1_step.matched_base_indices.size(); ++i) {
             const uint32_t base_idx = track1_step.matched_base_indices[i];
             if (base_idx >= base_snap->entries.size()) {
                 continue;
             }
-            const auto& src = base_snap->entries[base_idx];
-            DirectoryEntry dst = src;
-            dst.full_path = snap->string_arena.Allocate(src.full_path);
-            dst.raw_name = snap->string_arena.Allocate(src.raw_name);
-            dst.display_name = snap->string_arena.Allocate(src.display_name);
-            dst.extension = snap->string_arena.Allocate(src.extension);
-            dst.type_name = snap->string_arena.Allocate(src.type_name);
-            dst.formatted_date = snap->string_arena.Allocate(src.formatted_date);
-            dst.formatted_added_date =
-                (src.formatted_added_date == src.formatted_date)
-                    ? dst.formatted_date
-                    : snap->string_arena.Allocate(src.formatted_added_date);
-            dst.formatted_size = src.is_directory
-                ? std::wstring_view{}
-                : snap->string_arena.Allocate(src.formatted_size);
+            DirectoryEntry dst = base_snap->entries[base_idx];
 
             const SearchHitResult& detail = track1_step.match_details[i];
             const auto [hs, hl] = ClampHighlightSpan(

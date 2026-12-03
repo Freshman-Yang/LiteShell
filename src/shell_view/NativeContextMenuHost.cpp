@@ -2417,24 +2417,35 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         }
 
         if (!physical_paths.empty()) {
-            bool multi_all_dirs = true;
-            bool multi_all_files = true;
-            for (const auto& pp : physical_paths) {
-                const DWORD attrs = ::GetFileAttributesW(
-                    os::FileSystemUtils::ToExtendedLengthPath(pp).c_str());
-                const bool is_dir = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
-                if (is_dir) {
-                    multi_all_files = false;
-                } else {
-                    multi_all_dirs = false;
+            // Avoid O(N) synchronous GetFileAttributesW syscalls on UI thread for large multi-selections;
+            // ShellContextExtensionManager skips third-party handlers above large_selection_threshold anyway.
+            constexpr size_t kMaxSyncAttrProbeCount = 64u;
+            bool multi_all_dirs = (physical_paths.size() <= kMaxSyncAttrProbeCount);
+            bool multi_all_files = (physical_paths.size() <= kMaxSyncAttrProbeCount);
+            if (physical_paths.size() <= kMaxSyncAttrProbeCount) {
+                for (const auto& pp : physical_paths) {
+                    const DWORD attrs = ::GetFileAttributesW(
+                        os::FileSystemUtils::ToExtendedLengthPath(pp).c_str());
+                    const bool is_dir = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+                    if (is_dir) {
+                        multi_all_files = false;
+                    } else {
+                        multi_all_dirs = false;
+                    }
+                    if (!multi_all_dirs && !multi_all_files) {
+                        break;
+                    }
                 }
             }
             append_third_party_extensions(
                 menu_items, physical_paths, false, multi_all_dirs, multi_all_files);
 
+            // Share a single heap-allocated path vector across all menu closures instead of 6x deep copies.
+            auto shared_phys = std::make_shared<std::vector<std::wstring>>(physical_paths);
+
             // Send to group (middle low-frequency zone, keeps clipboard & delete anchored at bottom)
             if (auto send_to = BuildSendToSubmenuItem(
-                    physical_paths,
+                    *shared_phys,
                     owner_hwnd,
                     thread_pool,
                     file_op,
@@ -2451,11 +2462,11 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
                 cut_m.label = is_en ? L"Cut" : ZhUiC(L"剪切");
                 cut_m.shortcut_hint = L"Ctrl+X";
                 cut_m.icon = core::FluentIconGlyph::Cut;
-                cut_m.on_invoke = [file_op, before_mut_cb, phys = physical_paths, owner_hwnd]() {
+                cut_m.on_invoke = [file_op, before_mut_cb, shared_phys, owner_hwnd]() {
                     if (before_mut_cb) {
-                        before_mut_cb(phys);
+                        before_mut_cb(*shared_phys);
                     }
-                    (void)file_op->WriteFilesToClipboard(phys, true, SanitizeOwnerHwnd(owner_hwnd));
+                    (void)file_op->WriteFilesToClipboard(*shared_phys, true, SanitizeOwnerHwnd(owner_hwnd));
                 };
                 menu_items.push_back(std::move(cut_m));
 
@@ -2463,8 +2474,8 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
                 copy_m.label = is_en ? L"Copy" : ZhUiC(L"复制");
                 copy_m.shortcut_hint = L"Ctrl+C";
                 copy_m.icon = core::FluentIconGlyph::Copy;
-                copy_m.on_invoke = [file_op, phys = physical_paths, owner_hwnd]() {
-                    (void)file_op->WriteFilesToClipboard(phys, false, SanitizeOwnerHwnd(owner_hwnd));
+                copy_m.on_invoke = [file_op, shared_phys, owner_hwnd]() {
+                    (void)file_op->WriteFilesToClipboard(*shared_phys, false, SanitizeOwnerHwnd(owner_hwnd));
                 };
                 menu_items.push_back(std::move(copy_m));
             }
@@ -2473,8 +2484,8 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             copy_paths_m.label = is_en ? L"Copy as path" : ZhUiC(L"复制文件地址");
             copy_paths_m.shortcut_hint = L"Ctrl+Shift+C";
             copy_paths_m.icon = core::FluentIconGlyph::ClipboardList;
-            copy_paths_m.on_invoke = [phys = physical_paths, owner_hwnd]() {
-                (void)FileOperationEngine::CopyQuotedPathsToClipboard(phys, SanitizeOwnerHwnd(owner_hwnd));
+            copy_paths_m.on_invoke = [shared_phys, owner_hwnd]() {
+                (void)FileOperationEngine::CopyQuotedPathsToClipboard(*shared_phys, SanitizeOwnerHwnd(owner_hwnd));
             };
             menu_items.push_back(std::move(copy_paths_m));
 
@@ -2486,17 +2497,17 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
                 del_m.shortcut_hint = L"Del";
                 del_m.icon = core::FluentIconGlyph::Delete;
                 del_m.is_danger = false;
-                del_m.on_invoke = [file_op, before_mut_cb, phys = physical_paths, owner_hwnd]() mutable {
+                del_m.on_invoke = [file_op, before_mut_cb, shared_phys, owner_hwnd]() {
                     if (before_mut_cb) {
-                        before_mut_cb(phys);
+                        before_mut_cb(*shared_phys);
                     }
                     const bool perm = (::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-                    file_op->DeleteItemsAsync(std::move(phys), perm, SanitizeOwnerHwnd(owner_hwnd));
+                    file_op->DeleteItemsAsync(*shared_phys, perm, SanitizeOwnerHwnd(owner_hwnd));
                 };
                 menu_items.push_back(std::move(del_m));
             }
 
-            append_properties_item(physical_paths);
+            append_properties_item(*shared_phys);
         }
 
         return menu_items;

@@ -508,7 +508,7 @@ FileListViewport::FileListViewport()
             flags = flags | ui::WidgetStateFlags::Hovered | ui::WidgetStateFlags::Selected;
         }
         if (entry.is_hidden ||
-            (file_op_engine_ != nullptr && file_op_engine_->IsPathInCutGhostState(entry.full_path))) {
+            (file_op_engine_ != nullptr && file_op_engine_->IsPathHashInCutGhostState(entry.id_hash))) {
             flags = flags | ui::WidgetStateFlags::CutGhost;
         }
         return flags;
@@ -1164,24 +1164,46 @@ void FileListViewport::BindSnapshot(
         ? HashNormalizedPathFnv1a64(focused_path)
         : (!select_paths.empty() ? HashNormalizedPathFnv1a64(select_paths.front()) : prev_focused_hash);
 
+    if (icon_cancel_gen_ && !is_incremental) {
+        icon_cancel_gen_->fetch_add(1, std::memory_order_acq_rel);
+    }
+    InvalidateSelectionSummaryCache();
+    last_marquee_hit_indices_.clear();
+
     if (snapshot_ && visible_count > 0) {
-        std::unordered_set<uint64_t> valid_selected;
-        for (size_t i = 0; i < visible_count; ++i) {
-            const DirectoryEntry& e = snapshot_->GetSortedEntry(i);
-            if (selected_id_hashes_.contains(e.id_hash)) {
-                valid_selected.insert(e.id_hash);
-                if (!focused_display_index_.has_value()) {
+        if (!selected_id_hashes_.empty() || target_focus_hash != 0) {
+            std::unordered_set<uint64_t> valid_selected;
+            valid_selected.reserve(selected_id_hashes_.size());
+            uint64_t valid_bytes = 0;
+            for (size_t i = 0; i < visible_count; ++i) {
+                const DirectoryEntry& e = snapshot_->GetSortedEntry(i);
+                if (selected_id_hashes_.contains(e.id_hash)) {
+                    valid_selected.insert(e.id_hash);
+                    if (!e.is_directory) {
+                        valid_bytes += e.file_size;
+                    }
+                    if (!focused_display_index_.has_value()) {
+                        focused_display_index_ = i;
+                    }
+                }
+                if (target_focus_hash != 0 && e.id_hash == target_focus_hash) {
                     focused_display_index_ = i;
                 }
             }
-            if (target_focus_hash != 0 && e.id_hash == target_focus_hash) {
-                focused_display_index_ = i;
-            }
+            selected_id_hashes_ = std::move(valid_selected);
+            cached_selected_files_bytes_ = valid_bytes;
+            selection_summary_cache_valid_ = true;
+            selection_anchor_index_ = focused_display_index_;
+        } else {
+            cached_selected_files_bytes_ = 0;
+            selection_summary_cache_valid_ = true;
+            focused_display_index_.reset();
+            selection_anchor_index_.reset();
         }
-        selected_id_hashes_ = std::move(valid_selected);
-        selection_anchor_index_ = focused_display_index_;
     } else {
         selected_id_hashes_.clear();
+        cached_selected_files_bytes_ = 0;
+        selection_summary_cache_valid_ = true;
         focused_display_index_.reset();
         selection_anchor_index_.reset();
     }
@@ -1245,6 +1267,7 @@ void FileListViewport::SelectAndScrollToPaths(
 
     selected_id_hashes_.clear();
     focused_display_index_.reset();
+    InvalidateSelectionSummaryCache();
 
     for (const auto& p : target_paths) {
         if (!p.empty()) {
@@ -1826,17 +1849,21 @@ void FileListViewport::PaintDetailsHeaderBar(const ui::PaintContext& ctx) {
         }
 
         if (text_max_w > 4.0f) {
-            auto layout = ctx.brushes->CreateTextLayout(
+            auto* hdr_fmt = ctx.brushes->GetOrCreateTextFormat(
+                L"Segoe UI Variable Text",
+                12.0f,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                (i == 3) ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                DWRITE_WORD_WRAPPING_NO_WRAP);
+            auto layout = ctx.brushes->GetOrCreateTextLayout(
                 Tr(col_titles[i]),
-                TextFormatRole::Caption,
+                hdr_fmt,
                 text_max_w,
                 kDetailsHeaderHeightDip,
                 true);
             if (layout) {
-                (void)layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                if (i == 3) {
-                    (void)layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                }
                 const ThemeBrushRole title_role =
                     is_sorted_col ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextSecondary;
                 if (auto* fg = ctx.brushes->GetBrush(title_role)) {
@@ -1947,6 +1974,19 @@ void FileListViewport::PaintListOrGridItem(
             (view_mode_ != FileExplorerViewMode::Details) &&
             !entry.is_cloud_placeholder &&
             !(snapshot_ && snapshot_->is_zip_archive_view);
+
+        // Cancel stale off-screen icon/thumbnail decodes when user rapidly jumps > 2 viewport heights.
+        if (viewport_ && icon_cancel_gen_) {
+            const float cur_scroll_y = viewport_->GetScrollOffsetY();
+            const float vp_h = (std::max)(200.0f, viewport_->GetViewportContentLocalRect().Height());
+            if (std::abs(cur_scroll_y - last_icon_window_scroll_y_dip_) > vp_h * 2.0f) {
+                icon_cancel_gen_->fetch_add(1, std::memory_order_acq_rel);
+                last_icon_window_scroll_y_dip_ = cur_scroll_y;
+            }
+            req.cancel_token = icon_cancel_gen_;
+            req.cancel_generation = icon_cancel_gen_->load(std::memory_order_acquire);
+        }
+        req.callback_owner_id = reinterpret_cast<uint64_t>(this);
 
         const auto alive = alive_token_;
         const uint64_t snap_gen = snapshot_->generation_id;
@@ -2179,20 +2219,30 @@ void FileListViewport::PaintListOrGridItem(
         const float name_left = col_x + GetDetailsTextLeftOffsetDip();
         const float name_w = (std::max)(0.0f, (col_x + col0_w) - name_left - 8.0f);
         if (name_w > 4.0f && !is_being_renamed) {
-            auto layout = ctx.brushes->CreateTextLayout(
-                entry.display_name,
-                TextFormatRole::Body,
-                name_w,
-                item_local_rect_dip.Height(),
-                true);
+            const bool has_highlight = (entry.highlight_length > 0);
+            auto layout = has_highlight
+                ? ctx.brushes->CreateTextLayout(
+                      entry.display_name,
+                      TextFormatRole::Body,
+                      name_w,
+                      item_local_rect_dip.Height(),
+                      true)
+                : ctx.brushes->GetOrCreateTextLayout(
+                      entry.display_name,
+                      TextFormatRole::Body,
+                      name_w,
+                      item_local_rect_dip.Height(),
+                      true);
             if (layout) {
-                ApplySearchHighlightToLayout(
-                    layout.Get(),
-                    entry.display_name,
-                    entry.highlight_start,
-                    entry.highlight_length,
-                    ctx.brushes,
-                    content_opacity);
+                if (has_highlight) {
+                    ApplySearchHighlightToLayout(
+                        layout.Get(),
+                        entry.display_name,
+                        entry.highlight_start,
+                        entry.highlight_length,
+                        ctx.brushes,
+                        content_opacity);
+                }
                 ColorRgba txt_color = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
                 txt_color.a *= content_opacity;
                 if (auto* fg = ctx.brushes->GetOrCreateSolidBrush(txt_color)) {
@@ -2211,22 +2261,34 @@ void FileListViewport::PaintListOrGridItem(
     ColorRgba sec_color = ctx.brushes->GetBrushColor(ThemeBrushRole::TextSecondary);
     sec_color.a *= content_opacity;
     ID2D1SolidColorBrush* sec_brush = ctx.brushes->GetOrCreateSolidBrush(sec_color);
+    IDWriteTextFormat* trailing_caption_fmt = ctx.brushes->GetOrCreateTextFormat(
+        L"Segoe UI Variable Text",
+        12.0f,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_TRAILING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP);
 
     const bool use_date_added = ShouldUseDateAddedColumn(snapshot_.get());
     for (size_t c = 1; c < 4; ++c) {
         const float cw = col_widths[c];
         const std::wstring_view col_text = GetEntryColumnText(entry, c, use_date_added);
         if (!col_text.empty() && cw > 16.0f && sec_brush != nullptr) {
-            auto layout = ctx.brushes->CreateTextLayout(
-                col_text,
-                TextFormatRole::Caption,
-                cw - 16.0f,
-                item_local_rect_dip.Height(),
-                true);
+            auto layout = (c == 3 && trailing_caption_fmt != nullptr)
+                ? ctx.brushes->GetOrCreateTextLayout(
+                      col_text,
+                      trailing_caption_fmt,
+                      cw - 16.0f,
+                      item_local_rect_dip.Height(),
+                      true)
+                : ctx.brushes->GetOrCreateTextLayout(
+                      col_text,
+                      TextFormatRole::Caption,
+                      cw - 16.0f,
+                      item_local_rect_dip.Height(),
+                      true);
             if (layout) {
-                if (c == 3) {
-                    layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                }
                 ctx.dc->DrawTextLayout(
                     D2D1::Point2F(col_x + 8.0f, item_local_rect_dip.top),
                     layout.Get(),
@@ -2455,7 +2517,9 @@ void FileListViewport::HandleItemCheckboxClick(size_t display_index, const ui::M
     const DirectoryEntry& entry = snapshot_->GetSortedEntry(display_index);
     const bool has_shift = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
 
+    shift_range_active_ = false;
     if (has_shift && selection_anchor_index_.has_value()) {
+        InvalidateSelectionSummaryCache();
         const size_t lo = (std::min)(*selection_anchor_index_, display_index);
         const size_t hi = (std::max)(*selection_anchor_index_, display_index);
         for (size_t i = lo; i <= hi && i < snapshot_->GetVisibleCount(); ++i) {
@@ -2465,8 +2529,16 @@ void FileListViewport::HandleItemCheckboxClick(size_t display_index, const ui::M
     } else {
         if (selected_id_hashes_.contains(entry.id_hash)) {
             selected_id_hashes_.erase(entry.id_hash);
+            if (selection_summary_cache_valid_ && !entry.is_directory) {
+                cached_selected_files_bytes_ = (cached_selected_files_bytes_ >= entry.file_size)
+                    ? (cached_selected_files_bytes_ - entry.file_size)
+                    : 0;
+            }
         } else {
             selected_id_hashes_.insert(entry.id_hash);
+            if (selection_summary_cache_valid_ && !entry.is_directory) {
+                cached_selected_files_bytes_ += entry.file_size;
+            }
         }
         focused_display_index_ = display_index;
         selection_anchor_index_ = display_index;
@@ -2805,7 +2877,9 @@ void FileListViewport::HandleItemClick(size_t display_index, const ui::MouseEven
     const bool has_shift = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
     const bool has_alt = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Alt);
 
+    shift_range_active_ = false;
     if (has_shift && selection_anchor_index_.has_value()) {
+        InvalidateSelectionSummaryCache();
         if (!has_ctrl) {
             selected_id_hashes_.clear();
         }
@@ -2818,8 +2892,16 @@ void FileListViewport::HandleItemClick(size_t display_index, const ui::MouseEven
     } else if (has_ctrl) {
         if (selected_id_hashes_.contains(entry.id_hash)) {
             selected_id_hashes_.erase(entry.id_hash);
+            if (selection_summary_cache_valid_ && !entry.is_directory) {
+                cached_selected_files_bytes_ = (cached_selected_files_bytes_ >= entry.file_size)
+                    ? (cached_selected_files_bytes_ - entry.file_size)
+                    : 0;
+            }
         } else {
             selected_id_hashes_.insert(entry.id_hash);
+            if (selection_summary_cache_valid_ && !entry.is_directory) {
+                cached_selected_files_bytes_ += entry.file_size;
+            }
         }
         focused_display_index_ = display_index;
         selection_anchor_index_ = display_index;
@@ -2828,6 +2910,8 @@ void FileListViewport::HandleItemClick(size_t display_index, const ui::MouseEven
             (selected_id_hashes_.size() == 1 && selected_id_hashes_.contains(entry.id_hash));
         selected_id_hashes_.clear();
         selected_id_hashes_.insert(entry.id_hash);
+        cached_selected_files_bytes_ = entry.is_directory ? 0ULL : entry.file_size;
+        selection_summary_cache_valid_ = true;
         focused_display_index_ = display_index;
         selection_anchor_index_ = display_index;
 
@@ -2996,10 +3080,24 @@ void FileListViewport::HandleMarqueeSelection(
         std::lock_guard<std::mutex> lock(g_viewport_aux_mutex);
         last_anchor = g_viewport_aux_map[this].last_marquee_anchor_doc_dip;
     }
-    if (!marquee_base_captured_ ||
+    const bool new_marquee_session =
+        !marquee_base_captured_ ||
         std::abs(cur_anchor.x - last_anchor.x) > 1e-4f ||
-        std::abs(cur_anchor.y - last_anchor.y) > 1e-4f) {
-        marquee_base_selected_hashes_ = selected_id_hashes_;
+        std::abs(cur_anchor.y - last_anchor.y) > 1e-4f;
+    if (new_marquee_session) {
+        if (mode == ui::MarqueeCombineMode::Replace) {
+            marquee_base_selected_hashes_.clear();
+            selected_id_hashes_.clear();
+            cached_selected_files_bytes_ = 0;
+            selection_summary_cache_valid_ = true;
+        } else {
+            marquee_base_selected_hashes_ = selected_id_hashes_;
+            if (!selection_summary_cache_valid_) {
+                (void)ComputeSelectionSummary();
+            }
+        }
+        last_marquee_hit_indices_.clear();
+        shift_range_active_ = false;
         marquee_base_captured_ = true;
         std::lock_guard<std::mutex> lock(g_viewport_aux_mutex);
         g_viewport_aux_map[this].last_marquee_anchor_doc_dip = cur_anchor;
@@ -3017,38 +3115,60 @@ void FileListViewport::HandleMarqueeSelection(
         viewport_->QueryItemsIntersectingDocumentRect(document_rect_dip, hit_indices);
     }
 
-    if (mode == ui::MarqueeCombineMode::Replace) {
-        selected_id_hashes_.clear();
-        for (size_t idx : hit_indices) {
-            if (idx < snapshot_->GetVisibleCount()) {
-                selected_id_hashes_.insert(snapshot_->GetSortedEntry(idx).id_hash);
+    // Incremental O(Delta) diff against last_marquee_hit_indices_ (both sorted ascending)
+    // eliminates O(N) hash-set copies and O(N) ComputeSelectionSummary scans on every mouse move!
+    const size_t vis_count = snapshot_->GetVisibleCount();
+    auto apply_index_state = [&](size_t idx, bool in_box) {
+        if (idx >= vis_count) {
+            return;
+        }
+        const DirectoryEntry& e = snapshot_->GetSortedEntry(idx);
+        const uint64_t h = e.id_hash;
+        bool desired = in_box;
+        if (mode == ui::MarqueeCombineMode::Append) {
+            desired = in_box || marquee_base_selected_hashes_.contains(h);
+        } else if (mode == ui::MarqueeCombineMode::Invert) {
+            const bool base_sel = marquee_base_selected_hashes_.contains(h);
+            desired = in_box ? !base_sel : base_sel;
+        }
+        if (desired) {
+            if (selected_id_hashes_.insert(h).second && selection_summary_cache_valid_ && !e.is_directory) {
+                cached_selected_files_bytes_ += e.file_size;
+            }
+        } else {
+            if (selected_id_hashes_.erase(h) > 0 && selection_summary_cache_valid_ && !e.is_directory) {
+                cached_selected_files_bytes_ = (cached_selected_files_bytes_ >= e.file_size)
+                    ? (cached_selected_files_bytes_ - e.file_size)
+                    : 0;
             }
         }
-    } else if (mode == ui::MarqueeCombineMode::Append) {
-        selected_id_hashes_ = marquee_base_selected_hashes_;
-        for (size_t idx : hit_indices) {
-            if (idx < snapshot_->GetVisibleCount()) {
-                selected_id_hashes_.insert(snapshot_->GetSortedEntry(idx).id_hash);
-            }
-        }
-    } else if (mode == ui::MarqueeCombineMode::Invert) {
-        selected_id_hashes_ = marquee_base_selected_hashes_;
-        for (size_t idx : hit_indices) {
-            if (idx < snapshot_->GetVisibleCount()) {
-                const uint64_t h = snapshot_->GetSortedEntry(idx).id_hash;
-                if (selected_id_hashes_.contains(h)) {
-                    selected_id_hashes_.erase(h);
-                } else {
-                    selected_id_hashes_.insert(h);
-                }
-            }
-        }
-    }
+    };
 
-    if (!hit_indices.empty()) {
-        focused_display_index_ = hit_indices.back();
+    size_t oi = 0;
+    size_t ni = 0;
+    bool any_changed = new_marquee_session;
+    while (oi < last_marquee_hit_indices_.size() || ni < hit_indices.size()) {
+        if (oi < last_marquee_hit_indices_.size() &&
+            (ni >= hit_indices.size() || last_marquee_hit_indices_[oi] < hit_indices[ni])) {
+            apply_index_state(last_marquee_hit_indices_[oi++], false);
+            any_changed = true;
+        } else if (ni < hit_indices.size() &&
+                   (oi >= last_marquee_hit_indices_.size() || hit_indices[ni] < last_marquee_hit_indices_[oi])) {
+            apply_index_state(hit_indices[ni++], true);
+            any_changed = true;
+        } else {
+            ++oi;
+            ++ni;
+        }
     }
-    NotifySelectionChanged();
+    last_marquee_hit_indices_ = std::move(hit_indices);
+
+    if (!last_marquee_hit_indices_.empty()) {
+        focused_display_index_ = last_marquee_hit_indices_.back();
+    }
+    if (any_changed) {
+        NotifySelectionChanged();
+    }
     Invalidate();
 }
 
@@ -3448,11 +3568,21 @@ void FileListViewport::SelectAll() {
     if (!snapshot_) {
         return;
     }
+    const size_t vis_count = snapshot_->GetVisibleCount();
     selected_id_hashes_.clear();
-    for (size_t i = 0; i < snapshot_->GetVisibleCount(); ++i) {
-        selected_id_hashes_.insert(snapshot_->GetSortedEntry(i).id_hash);
+    selected_id_hashes_.reserve(vis_count);
+    uint64_t total_bytes = 0;
+    for (size_t i = 0; i < vis_count; ++i) {
+        const DirectoryEntry& e = snapshot_->GetSortedEntry(i);
+        selected_id_hashes_.insert(e.id_hash);
+        if (!e.is_directory) {
+            total_bytes += e.file_size;
+        }
     }
-    if (snapshot_->GetVisibleCount() > 0 && !focused_display_index_.has_value()) {
+    cached_selected_files_bytes_ = total_bytes;
+    selection_summary_cache_valid_ = true;
+    shift_range_active_ = false;
+    if (vis_count > 0 && !focused_display_index_.has_value()) {
         focused_display_index_ = 0;
     }
     NotifySelectionChanged();
@@ -3463,8 +3593,11 @@ void FileListViewport::ClearSelection() {
     CancelSlowRenameTimer();
     last_selected_click_hash_ = 0;
     last_selected_click_down_tick_ms_ = 0;
+    shift_range_active_ = false;
     if (!selected_id_hashes_.empty()) {
         selected_id_hashes_.clear();
+        cached_selected_files_bytes_ = 0;
+        selection_summary_cache_valid_ = true;
         NotifySelectionChanged();
         Invalidate();
     }
@@ -3490,8 +3623,30 @@ ViewportSelectionSummary FileListViewport::ComputeSelectionSummary() const {
     if (!snapshot_) {
         return sum;
     }
-    sum.total_items = snapshot_->GetVisibleCount();
-    for (size_t i = 0; i < snapshot_->GetVisibleCount(); ++i) {
+    const size_t vis_count = snapshot_->GetVisibleCount();
+    sum.total_items = vis_count;
+    if (selected_id_hashes_.empty()) {
+        return sum;
+    }
+    // O(1) fast path for single-selected focused item (common click/arrow-key case)
+    if (selected_id_hashes_.size() == 1u &&
+        focused_display_index_.has_value() &&
+        *focused_display_index_ < vis_count) {
+        const DirectoryEntry& focused = snapshot_->GetSortedEntry(*focused_display_index_);
+        if (selected_id_hashes_.contains(focused.id_hash)) {
+            sum.selected_count = 1u;
+            sum.selected_files_bytes = focused.is_directory ? 0ULL : focused.file_size;
+            sum.single_selected_path = std::wstring(focused.full_path);
+            return sum;
+        }
+    }
+    // O(1) fast path when incremental byte cache is valid for multi-selection (SelectAll / Marquee / Shift-Arrow)
+    if (selection_summary_cache_valid_ && selected_id_hashes_.size() > 1u) {
+        sum.selected_count = selected_id_hashes_.size();
+        sum.selected_files_bytes = cached_selected_files_bytes_;
+        return sum;
+    }
+    for (size_t i = 0; i < vis_count; ++i) {
         const DirectoryEntry& e = snapshot_->GetSortedEntry(i);
         if (selected_id_hashes_.contains(e.id_hash)) {
             ++sum.selected_count;
@@ -3506,6 +3661,8 @@ ViewportSelectionSummary FileListViewport::ComputeSelectionSummary() const {
             }
         }
     }
+    const_cast<FileListViewport*>(this)->cached_selected_files_bytes_ = sum.selected_files_bytes;
+    const_cast<FileListViewport*>(this)->selection_summary_cache_valid_ = true;
     return sum;
 }
 
@@ -4185,11 +4342,21 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
         const size_t idx = (focused_display_index_.has_value() && *focused_display_index_ < count)
             ? *focused_display_index_
             : 0;
-        const uint64_t hash = snapshot_->GetSortedEntry(idx).id_hash;
+        const DirectoryEntry& sp_entry = snapshot_->GetSortedEntry(idx);
+        const uint64_t hash = sp_entry.id_hash;
+        shift_range_active_ = false;
         if (selected_id_hashes_.contains(hash)) {
             selected_id_hashes_.erase(hash);
+            if (selection_summary_cache_valid_ && !sp_entry.is_directory) {
+                cached_selected_files_bytes_ = (cached_selected_files_bytes_ >= sp_entry.file_size)
+                    ? (cached_selected_files_bytes_ - sp_entry.file_size)
+                    : 0;
+            }
         } else {
             selected_id_hashes_.insert(hash);
+            if (selection_summary_cache_valid_ && !sp_entry.is_directory) {
+                cached_selected_files_bytes_ += sp_entry.file_size;
+            }
         }
         focused_display_index_ = idx;
         selection_anchor_index_ = idx;
@@ -4248,19 +4415,70 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
         focused_display_index_ = next;
         if (ctrl && !shift) {
             // Ctrl+Arrow moves focus cursor without altering existing selections (for Space multi-toggle)
+            shift_range_active_ = false;
         } else if (!shift) {
             selection_anchor_index_ = next;
             selected_id_hashes_.clear();
-            selected_id_hashes_.insert(snapshot_->GetSortedEntry(next).id_hash);
+            const DirectoryEntry& next_entry = snapshot_->GetSortedEntry(next);
+            selected_id_hashes_.insert(next_entry.id_hash);
+            cached_selected_files_bytes_ = next_entry.is_directory ? 0ULL : next_entry.file_size;
+            selection_summary_cache_valid_ = true;
+            shift_range_active_ = false;
         } else {
             const size_t anchor = selection_anchor_index_.value_or(0);
-            if (!ctrl) {
-                selected_id_hashes_.clear();
-            }
             const size_t lo = (std::min)(anchor, next);
             const size_t hi = (std::max)(anchor, next);
-            for (size_t i = lo; i <= hi; ++i) {
-                selected_id_hashes_.insert(snapshot_->GetSortedEntry(i).id_hash);
+            if (!ctrl && shift_range_active_ && shift_range_anchor_ == anchor && selection_summary_cache_valid_) {
+                // Incremental O(Delta) range expansion/contraction avoids O(N^2) when holding Shift+Down/PgDn!
+                auto add_range = [&](size_t a, size_t b) {
+                    for (size_t i = a; i <= b; ++i) {
+                        const DirectoryEntry& e = snapshot_->GetSortedEntry(i);
+                        if (selected_id_hashes_.insert(e.id_hash).second && !e.is_directory) {
+                            cached_selected_files_bytes_ += e.file_size;
+                        }
+                    }
+                };
+                auto remove_range = [&](size_t a, size_t b) {
+                    for (size_t i = a; i <= b; ++i) {
+                        const DirectoryEntry& e = snapshot_->GetSortedEntry(i);
+                        if (selected_id_hashes_.erase(e.id_hash) > 0 && !e.is_directory) {
+                            cached_selected_files_bytes_ = (cached_selected_files_bytes_ >= e.file_size)
+                                ? (cached_selected_files_bytes_ - e.file_size)
+                                : 0;
+                        }
+                    }
+                };
+                if (lo < shift_range_lo_) {
+                    add_range(lo, (std::min)(hi, shift_range_lo_ - 1u));
+                } else if (lo > shift_range_lo_) {
+                    remove_range(shift_range_lo_, (std::min)(shift_range_hi_, lo - 1u));
+                }
+                if (hi > shift_range_hi_) {
+                    add_range((std::max)(lo, shift_range_hi_ + 1u), hi);
+                } else if (hi < shift_range_hi_) {
+                    remove_range((std::max)(shift_range_lo_, hi + 1u), shift_range_hi_);
+                }
+                shift_range_lo_ = lo;
+                shift_range_hi_ = hi;
+            } else {
+                if (!ctrl) {
+                    selected_id_hashes_.clear();
+                    selected_id_hashes_.reserve(hi - lo + 1u);
+                    cached_selected_files_bytes_ = 0;
+                    selection_summary_cache_valid_ = true;
+                } else if (!selection_summary_cache_valid_) {
+                    (void)ComputeSelectionSummary();
+                }
+                for (size_t i = lo; i <= hi; ++i) {
+                    const DirectoryEntry& e = snapshot_->GetSortedEntry(i);
+                    if (selected_id_hashes_.insert(e.id_hash).second && !e.is_directory) {
+                        cached_selected_files_bytes_ += e.file_size;
+                    }
+                }
+                shift_range_active_ = !ctrl;
+                shift_range_anchor_ = anchor;
+                shift_range_lo_ = lo;
+                shift_range_hi_ = hi;
             }
         }
 
@@ -4309,14 +4527,24 @@ shell_view::DropTargetHitResult FileListViewport::HitTestOleDropTarget(
     std::optional<size_t> next_highlight;
     if (hit_idx.has_value() && *hit_idx < snapshot_->GetVisibleCount()) {
         const DirectoryEntry& item = snapshot_->GetSortedEntry(*hit_idx);
-        const uint64_t item_hash = HashNormalizedPathFnv1a64(item.full_path);
-        bool is_self_dragged = false;
-        for (const auto& df : dragged_files) {
-            if (HashNormalizedPathFnv1a64(os::FileSystemUtils::StripExtendedLengthPrefix(df)) == item_hash) {
-                is_self_dragged = true;
-                break;
+        const uint64_t item_hash = item.id_hash;
+        const std::wstring_view first_dragged = dragged_files.empty()
+            ? std::wstring_view{}
+            : std::wstring_view(dragged_files.front());
+        if (!ole_drag_hashes_valid_ ||
+            ole_drag_cached_count_ != dragged_files.size() ||
+            ole_drag_cached_first_path_ != first_dragged) {
+            ole_drag_source_hashes_.clear();
+            ole_drag_source_hashes_.reserve(dragged_files.size());
+            for (const auto& df : dragged_files) {
+                ole_drag_source_hashes_.insert(
+                    HashNormalizedPathFnv1a64(os::FileSystemUtils::StripExtendedLengthPrefix(df)));
             }
+            ole_drag_hashes_valid_ = true;
+            ole_drag_cached_count_ = dragged_files.size();
+            ole_drag_cached_first_path_ = std::wstring(first_dragged);
         }
+        const bool is_self_dragged = ole_drag_source_hashes_.contains(item_hash);
 
         if (!is_self_dragged) {
             if (item.is_virtual_node) {
@@ -4412,6 +4640,10 @@ void FileListViewport::StopOleDragEdgeAutoScroll() noexcept {
         viewport_->StopEdgeAutoScroll();
     }
     shortcut_drop_cache_.clear();
+    ole_drag_hashes_valid_ = false;
+    ole_drag_cached_count_ = 0;
+    ole_drag_cached_first_path_.clear();
+    ole_drag_source_hashes_.clear();
     if (drop_highlighted_index_.has_value()) {
         drop_highlighted_index_.reset();
         Invalidate();
