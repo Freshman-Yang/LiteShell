@@ -69,11 +69,14 @@ public:
         const std::filesystem::path& watchdog_exe = {}) noexcept;
 
     // Validates co-located LiteShell.Host.exe, sets HKCU Winlogon\Shell to
-    // LiteShell.Watchdog.exe, registers Directory / Drive open verb delegation,
+    // LiteShell.Watchdog.exe, registers Directory / Drive open verb delegation
+    // (unless defer_directory_verbs is true for cross-shell Explorer -> LiteShell staging,
+    // in which case any stale managed verbs are cleared until Watchdog starts at next logon),
     // disables HKLM AutoRestartShell when elevated, and optionally dismisses Explorer.
     [[nodiscard]] static bool InstallShell(
         std::wstring* out_error_message = nullptr,
-        bool dismiss_running_explorer = false) noexcept;
+        bool dismiss_running_explorer = false,
+        bool defer_directory_verbs = false) noexcept;
 
     // One-click safe escape hatch (--uninstall / --restore-explorer):
     // Cleans up HKCU Winlogon\Shell and Directory/Drive verb overrides, restores AutoRestartShell=1

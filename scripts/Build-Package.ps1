@@ -43,7 +43,9 @@ param(
 
     [string]$Version = "",
 
-    [switch]$NoUIAccess
+    [switch]$NoUIAccess,
+
+    [switch]$Clean
 )
 
 $ErrorActionPreference = "Stop"
@@ -264,7 +266,9 @@ function Invoke-PresetBuild {
 
         [string]$Version = "",
 
-        [bool]$AllowMissingCrossToolchain = $false
+        [bool]$AllowMissingCrossToolchain = $false,
+
+        [bool]$CleanBuild = $false
     )
 
     $presetSuffix = $Config.ToLowerInvariant()
@@ -306,54 +310,22 @@ function Invoke-PresetBuild {
             throw "cl.exe not found in PATH after running vcvarsall.bat ($vcSpec)."
         }
 
+        $clDir = Split-Path -Parent $clCmd.Source
+        $enUsClui = Join-Path $clDir "1033\clui.dll"
+        if (-not (Test-Path -LiteralPath $enUsClui -PathType Leaf)) {
+            Write-Warning "[Build] Visual Studio English (en-US / 1033) language pack not found at '$enUsClui'. VSLANG=1033 will fall back to the localized compiler UI, which may break Ninja /showIncludes header dependency tracking under UTF-8 terminals. Install the 'English' language pack in Visual Studio Installer."
+        }
+
+        # Append CMake/Ninja directories after vcvarsall PATH so external tools in shared bin dirs never shadow MSVC cl.exe/link.exe.
         $curPath = [System.Environment]::GetEnvironmentVariable("PATH", "Process")
-        $extraPath = "$($Toolchain.CMakeBinDir);$($Toolchain.NinjaBinDir);$curPath"
+        $extraPath = "$curPath;$($Toolchain.CMakeBinDir);$($Toolchain.NinjaBinDir)"
         [System.Environment]::SetEnvironmentVariable("PATH", $extraPath, "Process")
-
-        # Align Console Output CP with OS ACP so localized MSVC /showIncludes output matches
-        # CMake's msvc_deps_prefix in rules.ninja (prevents Ninja recording #deps 0 under CP65001).
-        if (-not ("LiteShellBuildCp" -as [type])) {
-            Add-Type -TypeDefinition @"
-using System.Runtime.InteropServices;
-public static class LiteShellBuildCp {
-    [DllImport("kernel32.dll")] public static extern uint GetACP();
-    [DllImport("kernel32.dll")] public static extern uint GetConsoleOutputCP();
-    [DllImport("kernel32.dll")] public static extern bool SetConsoleOutputCP(uint wCodePageID);
-}
-"@
-        }
-
-        $acp = [uint32][LiteShellBuildCp]::GetACP()
-        $origConsoleCp = [uint32][LiteShellBuildCp]::GetConsoleOutputCP()
-        $origPsOutEnc = $null
-        $switchedCp = $false
-        if ($acp -ne 0 -and $origConsoleCp -ne 0 -and $origConsoleCp -ne $acp) {
-            try {
-                $origPsOutEnc = [Console]::OutputEncoding
-                if ([LiteShellBuildCp]::SetConsoleOutputCP($acp)) {
-                    $switchedCp = $true
-                    try {
-                        [Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding([int]$acp)
-                    } catch {
-                    }
-                }
-            } catch {
-            }
-        }
+        [System.Environment]::SetEnvironmentVariable("VSLANG", "1033", "Process")
 
         $buildDir = Join-Path $RepoRoot "out\build\$presetName"
-        $depsStampPath = Join-Path $buildDir ".ninja_deps_cp"
-        $expectedStamp = "acp=$acp"
-        if (Test-Path -LiteralPath $buildDir -PathType Container) {
-            $curStamp = if (Test-Path -LiteralPath $depsStampPath -PathType Leaf) {
-                (Get-Content -LiteralPath $depsStampPath -Raw -ErrorAction SilentlyContinue).Trim()
-            } else {
-                ""
-            }
-            if ($curStamp -ne $expectedStamp) {
-                Write-Host "[Build] Refreshing '$presetName' build directory to repair Ninja header-dependency tracking ($expectedStamp)..." -ForegroundColor Yellow
-                Remove-Item -LiteralPath $buildDir -Recurse -Force
-            }
+        if ($CleanBuild -and (Test-Path -LiteralPath $buildDir -PathType Container)) {
+            Write-Host "[Build] -Clean specified: removing '$buildDir'..." -ForegroundColor Yellow
+            Remove-Item -LiteralPath $buildDir -Recurse -Force
         }
 
         Push-Location -LiteralPath $RepoRoot
@@ -372,19 +344,8 @@ public static class LiteShellBuildCp {
             if ($LASTEXITCODE -ne 0) {
                 throw "CMake build failed for preset '$presetName' (exit code $LASTEXITCODE)."
             }
-
-            Set-Content -LiteralPath $depsStampPath -Value $expectedStamp -Encoding ASCII
         } finally {
             Pop-Location
-            if ($switchedCp) {
-                try {
-                    [void][LiteShellBuildCp]::SetConsoleOutputCP($origConsoleCp)
-                    if ($null -ne $origPsOutEnc) {
-                        [Console]::OutputEncoding = $origPsOutEnc
-                    }
-                } catch {
-                }
-            }
         }
 
         $binDirLocal = Join-Path $buildDir "bin"
@@ -550,7 +511,8 @@ try {
             -UseUIAccess $useUIAccess `
             -HostOsArch $nativeOsArch `
             -Version $Version `
-            -AllowMissingCrossToolchain $allowMissingCross
+            -AllowMissingCrossToolchain $allowMissingCross `
+            -CleanBuild ([bool]$Clean)
 
         if ($null -ne $binDir) {
             $pkgResult = New-ArchPackage `

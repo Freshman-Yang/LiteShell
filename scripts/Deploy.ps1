@@ -39,7 +39,11 @@ param(
 
     [string]$InteractiveUserSid = "",
 
+    [int]$TargetSessionId = -1,
+
     [switch]$ElevatedStageOnly,
+
+    [switch]$ElevatedRollbackOnly,
 
     [switch]$Yes
 )
@@ -94,7 +98,11 @@ if ([Environment]::Is64BitOperatingSystem -and (-not [Environment]::Is64BitProce
     if ($PSBoundParameters.ContainsKey("InteractiveUserSid") -and (-not [string]::IsNullOrWhiteSpace($InteractiveUserSid))) {
         $relaunchArgs += @("-InteractiveUserSid", $InteractiveUserSid)
     }
+    if ($PSBoundParameters.ContainsKey("TargetSessionId") -and ($TargetSessionId -ge 0)) {
+        $relaunchArgs += @("-TargetSessionId", "$TargetSessionId")
+    }
     if ($ElevatedStageOnly) { $relaunchArgs += "-ElevatedStageOnly" }
+    if ($ElevatedRollbackOnly) { $relaunchArgs += "-ElevatedRollbackOnly" }
     if ($Yes) { $relaunchArgs += "-Yes" }
 
     & $sysnativePs @relaunchArgs
@@ -743,6 +751,72 @@ function Set-WinlogonAutoRestartShell {
     }
 }
 
+function Remove-ManagedShellProgramsRecursive {
+    param(
+        [Parameter(Mandatory = $true)]
+        [Microsoft.Win32.RegistryKey]$ParentKey,
+        [Parameter(Mandatory = $true)]
+        [string]$SubKeyName,
+        [int]$Depth = 0
+    )
+
+    if ($Depth -gt 12) {
+        return $false
+    }
+    if ($Depth -eq 0 -and ($SubKeyName -in @("RdpInit.exe", "RdpShell.exe", "ShellAppRuntime.exe"))) {
+        return $false
+    }
+
+    $childKey = $null
+    try {
+        $childKey = $ParentKey.OpenSubKey($SubKeyName, $true)
+    } catch {
+        return $false
+    }
+    if ($null -eq $childKey) {
+        return $false
+    }
+
+    $prunedAny = $false
+    $hasManagedMarker = $false
+    $nameIsLiteShell = ($SubKeyName -match "(?i)LiteShell")
+    $remainingChildren = 0
+    $valueCount = 0
+
+    try {
+        $markerVal = $childKey.GetValue("LiteShellManaged", $null)
+        if ($null -ne $markerVal) {
+            try {
+                if ([int]$markerVal -eq 1) {
+                    $hasManagedMarker = $true
+                }
+            } catch {
+            }
+        }
+
+        foreach ($grandChild in @($childKey.GetSubKeyNames())) {
+            if (Remove-ManagedShellProgramsRecursive -ParentKey $childKey -SubKeyName $grandChild -Depth ($Depth + 1)) {
+                $prunedAny = $true
+            }
+        }
+
+        $remainingChildren = $childKey.SubKeyCount
+        $valueCount = $childKey.ValueCount
+    } finally {
+        $childKey.Dispose()
+    }
+
+    if ($remainingChildren -eq 0 -and ($hasManagedMarker -or $nameIsLiteShell -or ($prunedAny -and $valueCount -eq 0))) {
+        try {
+            $ParentKey.DeleteSubKey($SubKeyName, $false)
+            return $true
+        } catch {
+            return $false
+        }
+    }
+    return $false
+}
+
 function Set-WinlogonShellDesktopSwitchHandling {
     param(
         [Parameter(Mandatory = $true)]
@@ -765,6 +839,7 @@ function Set-WinlogonShellDesktopSwitchHandling {
             $candidates = New-Object System.Collections.Generic.List[string]
             [void]$candidates.Add("LiteShell.Watchdog.exe")
             if (-not [string]::IsNullOrWhiteSpace($cleanPath)) {
+                # userinit.exe interpolates the verbatim Winlogon\Shell string (including quotes/backslashes)
                 [void]$candidates.Add(('"' + $cleanPath + '"'))
                 [void]$candidates.Add($cleanPath)
             }
@@ -783,12 +858,7 @@ function Set-WinlogonShellDesktopSwitchHandling {
             $progKey = $hklm64.OpenSubKey($shellProgramsBase, $true)
             if ($null -ne $progKey) {
                 foreach ($child in @($progKey.GetSubKeyNames())) {
-                    if ($child -in @("RdpInit.exe", "RdpShell.exe", "ShellAppRuntime.exe")) {
-                        continue
-                    }
-                    if ($child -match "LiteShell" -or $child.StartsWith('"')) {
-                        try { $progKey.DeleteSubKeyTree($child, $false) } catch {}
-                    }
+                    [void](Remove-ManagedShellProgramsRecursive -ParentKey $progKey -SubKeyName $child -Depth 0)
                 }
                 $progKey.Dispose()
             }
@@ -859,11 +929,63 @@ function Invoke-WatchdogCli {
     return [int]$proc.ExitCode
 }
 
+function Clear-DirectoryVerbsAndAppPathsAtRoot {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$UserHiveRoot
+    )
+
+    if (-not (Test-Path -LiteralPath $UserHiveRoot)) {
+        return
+    }
+
+    foreach ($cls in @("Directory", "Drive", "CompressedFolder")) {
+        $shellKey = Join-Path $UserHiveRoot "Software\Classes\$cls\shell"
+        $removedAnyCmd = $false
+        foreach ($verb in @("open", "explore")) {
+            $verbKey = Join-Path $shellKey $verb
+            $cmdKey = Join-Path $verbKey "command"
+            if (Test-Path -LiteralPath $cmdKey) {
+                $managed = Get-ItemProperty -LiteralPath $cmdKey -Name "LiteShellManaged" -ErrorAction SilentlyContinue
+                if ($null -ne $managed -and [int]$managed.LiteShellManaged -eq 1) {
+                    Remove-Item -LiteralPath $verbKey -Recurse -Force -ErrorAction SilentlyContinue
+                    $removedAnyCmd = $true
+                }
+            }
+        }
+        if (Test-Path -LiteralPath $shellKey) {
+            $shellProps = Get-ItemProperty -LiteralPath $shellKey -ErrorAction SilentlyContinue
+            $shellManaged = ($null -ne $shellProps) -and ($null -ne $shellProps.LiteShellManaged) -and ([int]$shellProps.LiteShellManaged -eq 1)
+            if ($shellManaged) {
+                Remove-ItemProperty -LiteralPath $shellKey -Name "(Default)" -ErrorAction SilentlyContinue
+                Remove-ItemProperty -LiteralPath $shellKey -Name "LiteShellManaged" -ErrorAction SilentlyContinue
+            }
+            if ($removedAnyCmd -or $shellManaged) {
+                $kShell = Get-Item -LiteralPath $shellKey -ErrorAction SilentlyContinue
+                if ($null -ne $kShell -and $kShell.SubKeyCount -eq 0 -and $kShell.ValueCount -eq 0) {
+                    Remove-Item -LiteralPath $shellKey -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+
+    $explorerAppPathKey = Join-Path $UserHiveRoot "Software\Microsoft\Windows\CurrentVersion\App Paths\explorer.exe"
+    if (Test-Path -LiteralPath $explorerAppPathKey) {
+        $apProps = Get-ItemProperty -LiteralPath $explorerAppPathKey -ErrorAction SilentlyContinue
+        $apManaged = ($null -ne $apProps) -and ($null -ne $apProps.LiteShellManaged) -and ([int]$apProps.LiteShellManaged -eq 1)
+        $apDef = if ($null -ne $apProps) { [string]$apProps.'(default)' } else { "" }
+        if ($apManaged -or ($apDef -match "(?i)liteshell")) {
+            Remove-Item -LiteralPath $explorerAppPathKey -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Sync-UserWinlogonShellRegistry {
     param(
         [string]$UserSid,
         [string]$WatchdogExe,
-        [string]$HostExe
+        [string]$HostExe,
+        [switch]$DeferDirectoryVerbs
     )
 
     if ([string]::IsNullOrWhiteSpace($UserSid)) {
@@ -885,6 +1007,11 @@ function Sync-UserWinlogonShellRegistry {
         New-Item -Path $winlogonPath -Force | Out-Null
     }
     Set-ItemProperty -LiteralPath $winlogonPath -Name "Shell" -Value "`"$WatchdogExe`"" -Type String
+
+    if ($DeferDirectoryVerbs) {
+        Clear-DirectoryVerbsAndAppPathsAtRoot -UserHiveRoot $userHiveRoot
+        return
+    }
 
     $openCmd = "`"$HostExe`" `"%1`""
     foreach ($cls in @("Directory", "Drive", "CompressedFolder")) {
@@ -958,54 +1085,28 @@ function Sync-UserWinlogonShellRegistry {
     }
 }
 
-function Restore-UserWinlogonShellRegistry {
+function Restore-UserWinlogonShellAtRoot {
     param(
-        [string]$UserSid
+        [Parameter(Mandatory = $true)]
+        [string]$UserHiveRoot
     )
 
-    if ([string]::IsNullOrWhiteSpace($UserSid)) {
+    if (-not (Test-Path -LiteralPath $UserHiveRoot)) {
         return
     }
 
-    $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    if ($UserSid -eq $currentSid) {
-        return
-    }
-
-    $userHiveRoot = "Registry::HKEY_USERS\$UserSid"
-    if (-not (Test-Path -LiteralPath $userHiveRoot)) {
-        return
-    }
-
-    $winlogonPath = Join-Path $userHiveRoot "Software\Microsoft\Windows NT\CurrentVersion\Winlogon"
+    $winlogonPath = Join-Path $UserHiveRoot "Software\Microsoft\Windows NT\CurrentVersion\Winlogon"
     if (Test-Path -LiteralPath $winlogonPath) {
-        Remove-ItemProperty -LiteralPath $winlogonPath -Name "Shell" -ErrorAction SilentlyContinue
-    }
-
-    foreach ($cls in @("Directory", "Drive", "CompressedFolder")) {
-        foreach ($verb in @("open", "explore")) {
-            $verbKey = Join-Path $userHiveRoot "Software\Classes\$cls\shell\$verb"
-            $cmdKey = Join-Path $verbKey "command"
-            if (Test-Path -LiteralPath $cmdKey) {
-                $managed = Get-ItemProperty -LiteralPath $cmdKey -Name "LiteShellManaged" -ErrorAction SilentlyContinue
-                if ($null -ne $managed) {
-                    Remove-Item -LiteralPath $verbKey -Recurse -Force -ErrorAction SilentlyContinue
-                }
-            }
+        $wlProps = Get-ItemProperty -LiteralPath $winlogonPath -ErrorAction SilentlyContinue
+        $wlShell = if ($null -ne $wlProps) { [string]$wlProps.Shell } else { "" }
+        if ([string]::IsNullOrWhiteSpace($wlShell) -or ($wlShell -match "(?i)liteshell")) {
+            Remove-ItemProperty -LiteralPath $winlogonPath -Name "Shell" -ErrorAction SilentlyContinue
         }
     }
 
-    $explorerAppPathKey = Join-Path $userHiveRoot "Software\Microsoft\Windows\CurrentVersion\App Paths\explorer.exe"
-    if (Test-Path -LiteralPath $explorerAppPathKey) {
-        $apProps = Get-ItemProperty -LiteralPath $explorerAppPathKey -ErrorAction SilentlyContinue
-        $apManaged = ($null -ne $apProps) -and ($null -ne $apProps.LiteShellManaged) -and ([int]$apProps.LiteShellManaged -eq 1)
-        $apDef = if ($null -ne $apProps) { [string]$apProps.'(default)' } else { "" }
-        if ($apManaged -or ($apDef -match "(?i)liteshell")) {
-            Remove-Item -LiteralPath $explorerAppPathKey -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
+    Clear-DirectoryVerbsAndAppPathsAtRoot -UserHiveRoot $UserHiveRoot
 
-    $imeCompatRoot = Join-Path $userHiveRoot "Software\LiteShell\ImeCompat"
+    $imeCompatRoot = Join-Path $UserHiveRoot "Software\LiteShell\ImeCompat"
     if (Test-Path -LiteralPath $imeCompatRoot) {
         $anyTsfRestored = $false
         $anyTkRestored = $false
@@ -1025,7 +1126,7 @@ function Restore-UserWinlogonShellRegistry {
                     (($subKey -ieq "Software\Microsoft\TabletTip\1.7") -and ($valName -in @("DisableXamlIslandExperience", "DisableNewKeyboardExperience", "EnableDesktopModeAutoInvoke", "TouchKeyboardTapInvoke", "TipbandDesiredVisibility")))
                 )
                 if ($isValidTarget) {
-                    $ovrPath = Join-Path $userHiveRoot $subKey
+                    $ovrPath = Join-Path $UserHiveRoot $subKey
                     if (Test-Path -LiteralPath $ovrPath) {
                         $hadValue = if ($null -ne $props.HadValue) { [int]$props.HadValue } else { 0 }
                         $valType = if ($null -ne $props.ValueType) { [int]$props.ValueType } else { 4 }
@@ -1054,7 +1155,7 @@ function Restore-UserWinlogonShellRegistry {
             }
         }
         foreach ($pruneSub in @($subkeysToPrune | Sort-Object Length -Descending)) {
-            $prunePath = Join-Path $userHiveRoot $pruneSub
+            $prunePath = Join-Path $UserHiveRoot $pruneSub
             if (Test-Path -LiteralPath $prunePath) {
                 $k = Get-Item -LiteralPath $prunePath -ErrorAction SilentlyContinue
                 if ($null -ne $k -and $k.SubKeyCount -eq 0 -and $k.ValueCount -eq 0) {
@@ -1063,7 +1164,7 @@ function Restore-UserWinlogonShellRegistry {
             }
         }
         Remove-Item -LiteralPath $imeCompatRoot -Recurse -Force -ErrorAction SilentlyContinue
-        $lsRoot = Join-Path $userHiveRoot "Software\LiteShell"
+        $lsRoot = Join-Path $UserHiveRoot "Software\LiteShell"
         if (Test-Path -LiteralPath $lsRoot) {
             $kLs = Get-Item -LiteralPath $lsRoot -ErrorAction SilentlyContinue
             if ($null -ne $kLs -and $kLs.SubKeyCount -eq 0 -and $kLs.ValueCount -eq 0) {
@@ -1071,7 +1172,7 @@ function Restore-UserWinlogonShellRegistry {
             }
         }
         if ($anyTsfRestored) {
-            $tsfRoot = Join-Path $userHiveRoot "Software\Microsoft\Input\TSF\Tsf3Override"
+            $tsfRoot = Join-Path $UserHiveRoot "Software\Microsoft\Input\TSF\Tsf3Override"
             if (Test-Path -LiteralPath $tsfRoot) {
                 $curDummy = (Get-ItemProperty -LiteralPath $tsfRoot -Name "DummyValue" -ErrorAction SilentlyContinue).DummyValue
                 $nextDummy = if ($curDummy -eq 1) { 0 } else { 1 }
@@ -1087,6 +1188,21 @@ function Restore-UserWinlogonShellRegistry {
         }
         if ($anyTkRestored) {
             Get-Process -Name "TabTip", "TabTip32" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Restore-UserWinlogonShellRegistry {
+    param(
+        [string]$UserSid = ""
+    )
+
+    Restore-UserWinlogonShellAtRoot -UserHiveRoot "Registry::HKEY_CURRENT_USER"
+
+    if (-not [string]::IsNullOrWhiteSpace($UserSid)) {
+        $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        if ($UserSid -ine $currentSid) {
+            Restore-UserWinlogonShellAtRoot -UserHiveRoot "Registry::HKEY_USERS\$UserSid"
         }
     }
 }
@@ -1213,7 +1329,10 @@ function Test-IsLiteShellActiveInSession {
         }
     } else {
         if ($lsWatchdogs.Count -eq 0) {
-            return $false
+            $expInSession = @(Get-Process -Name "explorer" -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $SessionId })
+            if ($expInSession.Count -gt 0) {
+                return $false
+            }
         }
     }
 
@@ -1267,8 +1386,15 @@ function Copy-FileWithRetry {
 
 function Ensure-UIAccessCodeSigningCert {
     $certSubject = "CN=LiteShell Local UIAccess Root"
+    $minValidUntil = (Get-Date).AddDays(30)
     $cert = Get-ChildItem -Path Cert:\LocalMachine\My |
-        Where-Object { $_.Subject -eq $certSubject -and $_.NotAfter -gt (Get-Date) } |
+        Where-Object {
+            $_.Subject -eq $certSubject -and
+            $_.HasPrivateKey -and
+            $_.NotAfter -gt $minValidUntil -and
+            (($_.EnhancedKeyUsageList.Count -eq 0) -or ($_.EnhancedKeyUsageList.ObjectId -contains "1.3.6.1.5.5.7.3.3"))
+        } |
+        Sort-Object NotAfter -Descending |
         Select-Object -First 1
 
     if ($null -eq $cert) {
@@ -1503,20 +1629,14 @@ function Deploy-And-SignBinaries {
         [bool]$SignForUIAccess,
         [Parameter(Mandatory = $true)]
         [string]$ArchLabel,
-        [bool]$SuppressAutoRestartShell = $true
+        [bool]$SuppressAutoRestartShell = $true,
+        [int]$SessionId = -1
     )
 
     Write-Host ""
     Write-Host "======================================================================" -ForegroundColor Cyan
     Write-Host "[Deploy] Staging & signing LiteShell ($ArchLabel) into '$TargetDeployDir'..." -ForegroundColor Cyan
     Write-Host "======================================================================" -ForegroundColor Cyan
-
-    [void](Stop-RunningLiteShellGracefully -SessionId -1 -PreserveIme)
-
-    if ($SuppressAutoRestartShell) {
-        [void](Set-WinlogonAutoRestartShell -Enabled $false)
-        [void](Set-WinlogonShellDesktopSwitchHandling -Enabled $true -WatchdogExePath (Join-Path $TargetDeployDir "LiteShell.Watchdog.exe"))
-    }
 
     if (-not (Test-Path -LiteralPath $TargetDeployDir)) {
         New-Item -ItemType Directory -Path $TargetDeployDir -Force | Out-Null
@@ -1530,44 +1650,149 @@ function Deploy-And-SignBinaries {
     $uninstallDst = Join-Path $TargetDeployDir "Uninstall.ps1"
     $staleRestoreDst = Join-Path $TargetDeployDir "Restore-Explorer.ps1"
 
-    Copy-FileWithRetry -Source $hostSrc -Destination $hostDst
-    Copy-FileWithRetry -Source $watchdogSrc -Destination $watchdogDst
-    Copy-FileWithRetry -Source $UninstallSourcePath -Destination $uninstallDst
-
-    # Clear Mark-of-the-Web (Zone.Identifier) inherited from browser-downloaded ZIP archives
-    # before Authenticode signing and Winlogon\Shell registration.
-    foreach ($stagedFile in @($hostDst, $watchdogDst, $uninstallDst)) {
-        try {
-            Unblock-File -LiteralPath $stagedFile -ErrorAction SilentlyContinue
-        } catch {
-        }
+    # Phase 1: Stage & Authenticode-sign inside a temporary subfolder BEFORE stopping any running
+    # LiteShell instance or modifying live binaries, so copy/signing failures leave the desktop intact.
+    $stagingDir = Join-Path $TargetDeployDir (".staging_" + $PID)
+    $rollbackDir = Join-Path $TargetDeployDir (".rollback_" + $PID)
+    if (Test-Path -LiteralPath $stagingDir) {
+        Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
     }
-
-    if ((Test-Path -LiteralPath $staleRestoreDst) -and
-        ([System.IO.Path]::GetFullPath($staleRestoreDst) -ine [System.IO.Path]::GetFullPath($UninstallSourcePath))) {
-        Remove-Item -LiteralPath $staleRestoreDst -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $rollbackDir) {
+        Remove-Item -LiteralPath $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue
     }
+    New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
 
-    $cfgSrcDir = Join-Path $SourcePayloadDir "resources\config_defaults"
-    $cfgDstDir = Join-Path $TargetDeployDir "resources\config_defaults"
-    if ((Test-Path -LiteralPath $cfgSrcDir) -and
-        ([System.IO.Path]::GetFullPath($cfgSrcDir) -ine [System.IO.Path]::GetFullPath($cfgDstDir))) {
-        if (-not (Test-Path -LiteralPath $cfgDstDir)) {
-            New-Item -ItemType Directory -Path $cfgDstDir -Force | Out-Null
-        }
-        Copy-Item -Path (Join-Path $cfgSrcDir "*.toml") -Destination $cfgDstDir -Force
-    }
+    $hostStaged = Join-Path $stagingDir "LiteShell.Host.exe"
+    $watchdogStaged = Join-Path $stagingDir "LiteShell.Watchdog.exe"
+    $uninstallStaged = Join-Path $stagingDir "Uninstall.ps1"
 
-    if ($SignForUIAccess) {
-        $cert = Ensure-UIAccessCodeSigningCert
-        foreach ($bin in @($hostDst, $watchdogDst)) {
-            $sig = Set-AuthenticodeSignature -FilePath $bin -Certificate $cert -HashAlgorithm SHA256
-            if ($sig.Status -ne "Valid") {
-                throw "Authenticode signing failed for '$bin': $($sig.StatusMessage)"
+    try {
+        Copy-FileWithRetry -Source $hostSrc -Destination $hostStaged
+        Copy-FileWithRetry -Source $watchdogSrc -Destination $watchdogStaged
+        Copy-FileWithRetry -Source $UninstallSourcePath -Destination $uninstallStaged
+
+        # Clear Mark-of-the-Web (Zone.Identifier) inherited from browser-downloaded ZIP archives
+        # before Authenticode signing and Winlogon\Shell registration.
+        foreach ($stagedFile in @($hostStaged, $watchdogStaged, $uninstallStaged)) {
+            try {
+                Unblock-File -LiteralPath $stagedFile -ErrorAction SilentlyContinue
+            } catch {
             }
-            [void](Get-AuthenticodeSignature -FilePath $bin)
-            Write-Host "[Sign] Signed '$bin' ($($sig.Status))" -ForegroundColor Green
         }
+
+        if ($SignForUIAccess) {
+            $cert = Ensure-UIAccessCodeSigningCert
+            foreach ($bin in @($hostStaged, $watchdogStaged)) {
+                $sig = Set-AuthenticodeSignature -FilePath $bin -Certificate $cert -HashAlgorithm SHA256
+                if ($sig.Status -ne "Valid") {
+                    throw "Authenticode signing failed for '$bin': $($sig.StatusMessage)"
+                }
+                $verifySig = Get-AuthenticodeSignature -FilePath $bin
+                if ($verifySig.Status -ne "Valid") {
+                    throw "Authenticode verification failed for '$bin': $($verifySig.StatusMessage)"
+                }
+                Write-Host "[Sign] Signed '$(Split-Path -Leaf $bin)' ($($verifySig.Status))" -ForegroundColor Green
+            }
+        }
+
+        # Phase 2: Stop running LiteShell in the target session and swap verified binaries with backup/rollback.
+        [void](Stop-RunningLiteShellGracefully -SessionId $SessionId -PreserveIme)
+
+        if ($SuppressAutoRestartShell) {
+            [void](Set-WinlogonAutoRestartShell -Enabled $false)
+            [void](Set-WinlogonShellDesktopSwitchHandling -Enabled $true -WatchdogExePath $watchdogDst)
+        }
+
+        $backedUpFiles = @()
+        New-Item -ItemType Directory -Path $rollbackDir -Force | Out-Null
+        foreach ($liveFile in @($hostDst, $watchdogDst, $uninstallDst)) {
+            if (Test-Path -LiteralPath $liveFile -PathType Leaf) {
+                $backupTarget = Join-Path $rollbackDir (Split-Path -Leaf $liveFile)
+                Copy-FileWithRetry -Source $liveFile -Destination $backupTarget
+                $backedUpFiles += @{ Live = $liveFile; Backup = $backupTarget }
+            }
+        }
+
+        try {
+            Copy-FileWithRetry -Source $hostStaged -Destination $hostDst
+            Copy-FileWithRetry -Source $watchdogStaged -Destination $watchdogDst
+            Copy-FileWithRetry -Source $uninstallStaged -Destination $uninstallDst
+        } catch {
+            Write-Warning "[Deploy] Failed to swap staged binaries into '$TargetDeployDir'; restoring previous binaries..."
+            foreach ($entry in $backedUpFiles) {
+                try {
+                    Copy-FileWithRetry -Source $entry.Backup -Destination $entry.Live
+                } catch {
+                }
+            }
+            throw
+        }
+
+        if ((Test-Path -LiteralPath $staleRestoreDst) -and
+            ([System.IO.Path]::GetFullPath($staleRestoreDst) -ine [System.IO.Path]::GetFullPath($UninstallSourcePath))) {
+            Remove-Item -LiteralPath $staleRestoreDst -Force -ErrorAction SilentlyContinue
+        }
+
+        $cfgSrcDir = Join-Path $SourcePayloadDir "resources\config_defaults"
+        $cfgDstDir = Join-Path $TargetDeployDir "resources\config_defaults"
+        if ((Test-Path -LiteralPath $cfgSrcDir) -and
+            ([System.IO.Path]::GetFullPath($cfgSrcDir) -ine [System.IO.Path]::GetFullPath($cfgDstDir))) {
+            if (-not (Test-Path -LiteralPath $cfgDstDir)) {
+                New-Item -ItemType Directory -Path $cfgDstDir -Force | Out-Null
+            }
+            $srcTomlNames = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($srcToml in @(Get-ChildItem -Path (Join-Path $cfgSrcDir "*.toml") -File -ErrorAction SilentlyContinue)) {
+                [void]$srcTomlNames.Add($srcToml.Name)
+                Copy-Item -LiteralPath $srcToml.FullName -Destination (Join-Path $cfgDstDir $srcToml.Name) -Force
+            }
+            foreach ($dstToml in @(Get-ChildItem -Path (Join-Path $cfgDstDir "*.toml") -File -ErrorAction SilentlyContinue)) {
+                if (-not $srcTomlNames.Contains($dstToml.Name)) {
+                    Remove-Item -LiteralPath $dstToml.FullName -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $stagingDir) {
+            Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $rollbackDir) {
+            Remove-Item -LiteralPath $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Invoke-MachineRegistryRollback {
+    param(
+        [bool]$DidModifyMachineRegistry = $true
+    )
+
+    if (-not $DidModifyMachineRegistry) {
+        return
+    }
+
+    if (Test-IsAdministrator) {
+        [void](Set-WinlogonAutoRestartShell -Enabled $true)
+        [void](Set-WinlogonShellDesktopSwitchHandling -Enabled $false)
+        return
+    }
+
+    try {
+        $ps64Exe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+        if (-not (Test-Path -LiteralPath $ps64Exe)) {
+            $ps64Exe = "powershell.exe"
+        }
+        $rbArgs = @(
+            "-NoProfile",
+            "-ExecutionPolicy", "Bypass",
+            "-File", "`"$PSCommandPath`"",
+            "-ElevatedRollbackOnly"
+        )
+        $rbProc = Start-Process -FilePath $ps64Exe -ArgumentList ($rbArgs -join " ") -Verb RunAs -Wait -PassThru
+        if ($null -eq $rbProc -or $rbProc.ExitCode -ne 0) {
+            Write-Warning "[Rollback] Elevated HKLM Winlogon rollback exited with error; AutoRestartShell may need manual reset."
+        }
+    } catch {
+        Write-Warning "[Rollback] Unable to elevate for HKLM Winlogon rollback ($($_.Exception.Message))."
     }
 }
 
@@ -1793,6 +2018,18 @@ function Confirm-LiteShellDeployment {
 
 try {
     # -------------------------------------------------------------------------
+    # Elevated Child Rollback Mode (-ElevatedRollbackOnly)
+    # -------------------------------------------------------------------------
+    if ($ElevatedRollbackOnly) {
+        if (-not (Test-IsAdministrator)) {
+            throw "ElevatedRollbackOnly mode requires Administrator privileges."
+        }
+        [void](Set-WinlogonAutoRestartShell -Enabled $true)
+        [void](Set-WinlogonShellDesktopSwitchHandling -Enabled $false)
+        exit 0
+    }
+
+    # -------------------------------------------------------------------------
     # Defense 1.5: Windows 11 Environment Check (Win11 Client x64/ARM64 Only)
     # -------------------------------------------------------------------------
     $nativeOsArch = Assert-SupportedWindows11Environment
@@ -1822,6 +2059,16 @@ try {
             $repoPkgPayload = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\out\packages\LiteShell-win-$nativeOsArch\payload"))
             if (Test-Path -LiteralPath $repoPkgPayload -PathType Container) {
                 $PayloadDir = $repoPkgPayload
+                $repoBuildHost = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\out\build\$nativeOsArch-release\bin\LiteShell.Host.exe"))
+                $repoPkgHost = Join-Path $repoPkgPayload "LiteShell.Host.exe"
+                if ((Test-Path -LiteralPath $repoBuildHost -PathType Leaf) -and (Test-Path -LiteralPath $repoPkgHost -PathType Leaf)) {
+                    $buildMtime = (Get-Item -LiteralPath $repoBuildHost).LastWriteTimeUtc
+                    $pkgMtime = (Get-Item -LiteralPath $repoPkgHost).LastWriteTimeUtc
+                    if ($buildMtime -gt $pkgMtime.AddSeconds(2)) {
+                        Write-Warning ("[Deploy] '$repoBuildHost' is newer than packaged '$repoPkgHost'. " +
+                                       "Run '.\scripts\Build-Package.ps1 -TargetArch native' first if you want to deploy the latest build.")
+                    }
+                }
             } else {
                 throw ("Running from repository 'scripts\' directory, but packaged payload was not found at '$repoPkgPayload'. " +
                        "Please run '.\scripts\Build-Package.ps1' first (or pass -PayloadDir explicitly).")
@@ -1907,7 +2154,8 @@ try {
             -TargetDeployDir $DeployDir `
             -SignForUIAccess $useUIAccess `
             -ArchLabel $nativeOsArch `
-            -SuppressAutoRestartShell $suppressAutoRestart
+            -SuppressAutoRestartShell $suppressAutoRestart `
+            -SessionId $TargetSessionId
         exit 0
     }
 
@@ -1915,13 +2163,14 @@ try {
     # Resolve Interactive Session & Determine Cross-Shell vs Hot-Upgrade Mode
     # -------------------------------------------------------------------------
     $selfSessionId = (Get-Process -Id $PID).SessionId
-    $targetSessionId = $selfSessionId
-    if ($selfSessionId -eq 0) {
+    $resolvedSessionId = if ($TargetSessionId -ge 0) { $TargetSessionId } else { $selfSessionId }
+    if ($resolvedSessionId -eq 0) {
         $anyExplorer = @(Get-Process -Name "explorer" -ErrorAction SilentlyContinue | Select-Object -First 1)
         if ($anyExplorer.Count -gt 0) {
-            $targetSessionId = $anyExplorer[0].SessionId
+            $resolvedSessionId = $anyExplorer[0].SessionId
         }
     }
+    $targetSessionId = $resolvedSessionId
 
     $sessionAccount = Resolve-InteractiveSessionAccount -SessionId $targetSessionId
     if ([string]::IsNullOrWhiteSpace($InteractiveUser) -and (-not [string]::IsNullOrWhiteSpace($sessionAccount.UserName))) {
@@ -1965,6 +2214,7 @@ try {
         Export-PreSwitchWin11StartLayoutSnapshot -ExpectedUserSid $InteractiveUserSid
     }
 
+    $didModifyMachineRegistry = $false
     $isAdminNow = Test-IsAdministrator
     $needsElevationForStage = $useUIAccess -or $suppressAutoRestart
     if ((-not $isAdminNow) -and (-not $needsElevationForStage)) {
@@ -1984,7 +2234,8 @@ try {
             "-File", "`"$PSCommandPath`"",
             "-ElevatedStageOnly",
             "-PayloadDir", "`"$PayloadDir`"",
-            "-DeployDir", "`"$DeployDir`""
+            "-DeployDir", "`"$DeployDir`"",
+            "-TargetSessionId", "$targetSessionId"
         )
         if (-not [string]::IsNullOrWhiteSpace($InteractiveUser)) {
             $argList += @("-InteractiveUser", "`"$InteractiveUser`"")
@@ -2006,6 +2257,7 @@ try {
             $exitLabel = if ($null -ne $elevatedProc) { $elevatedProc.ExitCode } else { "unknown" }
             throw "Elevated machine staging/signing failed (exit code $exitLabel)."
         }
+        $didModifyMachineRegistry = $suppressAutoRestart
         Write-Host "[UAC] Machine staging and signing completed in '$DeployDir'." -ForegroundColor Green
     } else {
         Deploy-And-SignBinaries `
@@ -2014,7 +2266,9 @@ try {
             -TargetDeployDir $DeployDir `
             -SignForUIAccess $useUIAccess `
             -ArchLabel $nativeOsArch `
-            -SuppressAutoRestartShell $suppressAutoRestart
+            -SuppressAutoRestartShell $suppressAutoRestart `
+            -SessionId $targetSessionId
+        $didModifyMachineRegistry = $suppressAutoRestart -and $isAdminNow
     }
 
     # -------------------------------------------------------------------------
@@ -2025,19 +2279,26 @@ try {
     $uninstallDst = Join-Path $DeployDir "Uninstall.ps1"
 
     # Production Shell Mode:
-    # 1. Synchronously register HKCU Winlogon\Shell + Directory/Drive open verbs
+    # 1. Synchronously register HKCU Winlogon\Shell.
+    #    For cross-shell switches (Explorer -> LiteShell), defer Directory/Drive/CompressedFolder
+    #    and App Paths\explorer.exe takeover until Watchdog starts at next logon so Explorer
+    #    folder opening keeps working cleanly until the user signs out.
     if (-not $NoRegisterWinlogon) {
         Write-Host "[Register] Registering HKCU Winlogon\Shell -> '$watchdogDst'..." -ForegroundColor Cyan
+        $installArgs = if ($isCrossShellSwitch) { "--install --defer-directory-verbs" } else { "--install" }
         try {
-            $installExitCode = Invoke-WatchdogCli -WatchdogExe $watchdogDst -Arguments "--install"
+            $installExitCode = Invoke-WatchdogCli -WatchdogExe $watchdogDst -Arguments $installArgs
             if ($installExitCode -ne 0) {
-                throw "LiteShell.Watchdog.exe --install failed with exit code $installExitCode."
+                throw "LiteShell.Watchdog.exe $installArgs failed with exit code $installExitCode."
             }
-            Sync-UserWinlogonShellRegistry -UserSid $InteractiveUserSid -WatchdogExe $watchdogDst -HostExe $hostDst
+            Sync-UserWinlogonShellRegistry `
+                -UserSid $InteractiveUserSid `
+                -WatchdogExe $watchdogDst `
+                -HostExe $hostDst `
+                -DeferDirectoryVerbs:$isCrossShellSwitch
         } catch {
             if ($isCrossShellSwitch) {
-                [void](Set-WinlogonAutoRestartShell -Enabled $true)
-                [void](Set-WinlogonShellDesktopSwitchHandling -Enabled $false)
+                Invoke-MachineRegistryRollback -DidModifyMachineRegistry $didModifyMachineRegistry
                 Restore-UserWinlogonShellRegistry -UserSid $InteractiveUserSid
             }
             throw
@@ -2126,9 +2387,12 @@ try {
 
     if (-not $alive) {
         Write-Host "[Rollback] LiteShell did not pass sustained liveness & sovereignty verification! Rolling back to native explorer.exe..." -ForegroundColor Red
-        [void](Set-WinlogonAutoRestartShell -Enabled $true)
-        [void](Set-WinlogonShellDesktopSwitchHandling -Enabled $false)
-        [void](Invoke-WatchdogCli -WatchdogExe $watchdogDst -Arguments "--restore-explorer --no-launch")
+        Invoke-MachineRegistryRollback -DidModifyMachineRegistry $didModifyMachineRegistry
+        try {
+            [void](Invoke-WatchdogCli -WatchdogExe $watchdogDst -Arguments "--restore-explorer --no-launch")
+        } catch {
+            Write-Warning "[Rollback] Watchdog --restore-explorer unavailable ($($_.Exception.Message)); continuing pure PowerShell registry cleanup."
+        }
         Restore-UserWinlogonShellRegistry -UserSid $InteractiveUserSid
         [void](Stop-RunningLiteShellGracefully -SessionId $targetSessionId)
 
@@ -2165,10 +2429,10 @@ try {
     Write-Host "  - Uninstall & Restore Explorer          : $uninstallDst" -ForegroundColor Green
     Write-Host "======================================================================" -ForegroundColor Green
 } catch {
-    if ($ElevatedStageOnly) {
+    if ($ElevatedStageOnly -or $ElevatedRollbackOnly) {
         Write-Host ""
         Write-Host "======================================================================" -ForegroundColor Red
-        Write-Host "[Error] Elevated staging/signing failed:" -ForegroundColor Red
+        Write-Host "[Error] Elevated helper operation failed:" -ForegroundColor Red
         Write-Host $_.Exception.Message -ForegroundColor Red
         if (-not [string]::IsNullOrWhiteSpace($_.ScriptStackTrace)) {
             Write-Host $_.ScriptStackTrace -ForegroundColor DarkRed
@@ -2185,14 +2449,13 @@ try {
     }
 
     # Prevent stranding the user without any running shell if a hot-upgrade fails mid-way
-    if ((-not $ElevatedStageOnly) -and $isLiteShellActive) {
+    if ((-not $ElevatedStageOnly) -and (-not $ElevatedRollbackOnly) -and $isLiteShellActive) {
         try {
             $wdRunning = @(Get-Process -Name "LiteShell.Watchdog" -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $targetSessionId })
             $trayCheck = [LiteShellDeployWin32]::FindWindowByClass("Shell_TrayWnd")
             if ($wdRunning.Count -eq 0 -and $trayCheck -eq [IntPtr]::Zero) {
                 Write-Host "[Recovery] No active shell detected after hot-upgrade failure. Restoring native Windows Explorer..." -ForegroundColor Yellow
-                [void](Set-WinlogonAutoRestartShell -Enabled $true)
-                [void](Set-WinlogonShellDesktopSwitchHandling -Enabled $false)
+                Invoke-MachineRegistryRollback -DidModifyMachineRegistry $didModifyMachineRegistry
                 Restore-UserWinlogonShellRegistry -UserSid $InteractiveUserSid
                 [LiteShellDeployWin32]::RestoreDefaultWorkAreas()
                 Start-LiteShellInInteractiveSession -ExePath (Join-Path $env:SystemRoot "explorer.exe") -TargetUser $InteractiveUser -SessionId $targetSessionId

@@ -1256,7 +1256,8 @@ void ShellInstaller::ClearManagedShellFromRegistryRoot(
 
 bool ShellInstaller::InstallShell(
     std::wstring* out_error_message,
-    bool dismiss_running_explorer) noexcept {
+    bool dismiss_running_explorer,
+    bool defer_directory_verbs) noexcept {
     const std::filesystem::path watchdog_exe = GetCurrentExecutablePath();
     const std::filesystem::path host_exe = GetCoLocatedHostExecutablePath();
 
@@ -1280,11 +1281,17 @@ bool ShellInstaller::InstallShell(
     if (!InstallShellToRegistryRoot(
             HKEY_CURRENT_USER,
             kWinlogonRegSubKey,
-            kClassesRegSubKey,
+            defer_directory_verbs ? nullptr : kClassesRegSubKey,
             watchdog_exe,
             host_exe,
             out_error_message)) {
         return false;
+    }
+
+    if (defer_directory_verbs) {
+        // Keep Explorer folder/drive/archive handling intact while the current session is still
+        // running explorer.exe; Watchdog re-applies these verbs automatically at next logon.
+        RestoreDirectoryVerbsOnly();
     }
 
     // Best-effort: if running elevated, suppress HKLM AutoRestartShell so winlogon never

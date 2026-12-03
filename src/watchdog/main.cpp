@@ -492,9 +492,10 @@ int WINAPI wWinMain(
     ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     ::SetUnhandledExceptionFilter(&WatchdogUnhandledExceptionFilter);
 
-    // 2. Parse CLI management switches (--install / --uninstall / --restore-explorer / --no-launch)
+    // 2. Parse CLI management switches (--install / --defer-directory-verbs / --uninstall / --restore-explorer / --no-launch)
     bool req_install = false;
     bool req_dismiss_explorer = false;
+    bool req_defer_directory_verbs = false;
     bool req_restore = false;
     bool no_launch_explorer = false;
     const std::vector<std::wstring> args =
@@ -505,6 +506,8 @@ int WINAPI wWinMain(
             req_install = true;
         } else if (::_wcsicmp(arg, L"--dismiss-explorer") == 0) {
             req_dismiss_explorer = true;
+        } else if (::_wcsicmp(arg, L"--defer-directory-verbs") == 0) {
+            req_defer_directory_verbs = true;
         } else if (::_wcsicmp(arg, liteshell::kArgUninstall) == 0 ||
                    ::_wcsicmp(arg, liteshell::kArgRestoreExplorer) == 0) {
             req_restore = true;
@@ -520,9 +523,16 @@ int WINAPI wWinMain(
             liteshell::kMaxWatchdogLogBytes,
             liteshell::Logger::ReadConfiguredLogLevelFromDisk());
         std::wstring err_msg;
-        const bool ok = ShellInstaller::InstallShell(&err_msg, req_dismiss_explorer);
+        const bool ok = ShellInstaller::InstallShell(
+            &err_msg,
+            req_dismiss_explorer,
+            req_defer_directory_verbs);
         if (ok) {
-            LS_LOG_INFO("Installer", "InstallShell succeeded (dismiss_explorer={})", req_dismiss_explorer);
+            LS_LOG_INFO(
+                "Installer",
+                "InstallShell succeeded (dismiss_explorer={}, defer_directory_verbs={})",
+                req_dismiss_explorer,
+                req_defer_directory_verbs);
         } else {
             LS_LOG_ERROR(
                 "Installer",

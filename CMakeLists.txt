@@ -44,6 +44,8 @@ option(LITESHELL_ENABLE_UIACCESS "Embed uiAccess=true manifest for production de
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# LiteShell does not use C++20 modules; disable per-TU cl.exe -scanDependencies passes under CMake 3.28+ / Ninja.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 # Statically link MSVC runtime (/MT in Release, /MTd in Debug) so LiteShell.Host.exe
 # and LiteShell.Watchdog.exe have zero external VCRUNTIME140/MSVCP140/UCRT DLL
@@ -81,8 +83,10 @@ if(MSVC)
         /EHsc
         /Zc:__cplusplus
         /Zc:inline
-        /MP
     )
+    if(NOT CMAKE_GENERATOR MATCHES "Ninja")
+        add_compile_options(/MP)
+    endif()
 
     # Keep baseline x64 (SSE2) globally so x64 builds run cleanly on non-AVX2 CPUs/VMs;
     # hot SIMD paths (e.g. DualTrackSearchEngine) use MSVC <immintrin.h> AVX2 intrinsics
