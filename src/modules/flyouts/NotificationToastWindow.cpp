@@ -490,11 +490,32 @@ bool NotificationToastWindow::EnsureWindowAndSurface() {
     return true;
 }
 
-void NotificationToastWindow::PumpQueueIntoVisible() {
+bool NotificationToastWindow::PumpQueueIntoVisible() {
     bool added_any = false;
     const uint64_t now = ::GetTickCount64();
 
+    RectI mon_rect{};
+    int32_t taskbar_top = 0;
+    uint32_t mon_dpi = kDefaultSystemDpi;
+    ResolvePrimaryMonitorMetrics(mon_rect, taskbar_top, mon_dpi);
+    const float max_stack_h_dip = ComputeMaxStackHeightDip(mon_rect, taskbar_top, mon_dpi);
+
+    float current_stack_h_dip = kOuterPadDip * 2.0f;
+    for (size_t i = 0; i < visible_cards_.size(); ++i) {
+        current_stack_h_dip += visible_cards_[i].height_dip;
+        if (i + 1 < visible_cards_.size()) {
+            current_stack_h_dip += kCardGapDip;
+        }
+    }
+
     while (visible_cards_.size() < kMaxVisibleCards && !pending_queue_.empty()) {
+        if (!visible_cards_.empty()) {
+            const float next_h_dip = MeasureCardHeightDip(pending_queue_.front());
+            if (current_stack_h_dip + kCardGapDip + next_h_dip > max_stack_h_dip) {
+                break;
+            }
+        }
+
         ShowNotificationToastEvent ev = std::move(pending_queue_.front());
         pending_queue_.pop_front();
 
@@ -507,7 +528,7 @@ void NotificationToastWindow::PumpQueueIntoVisible() {
                     ev.trayOwnerHwnd, ev.trayUid, ev.trayCallbackMsg,
                     ev.trayVersion, NIN_BALLOONTIMEOUT);
             }
-            return;
+            return added_any;
         }
 
         if (ev.source == NotificationToastSource::TrayBalloon) {
@@ -528,12 +549,16 @@ void NotificationToastWindow::PumpQueueIntoVisible() {
 
         // Newest card enters at the bottom (index 0 = oldest/top, back() = newest/bottom)
         PlayNotificationSoundIfAllowed(card.data);
+        if (!visible_cards_.empty()) {
+            current_stack_h_dip += kCardGapDip;
+        }
+        current_stack_h_dip += card.height_dip;
         visible_cards_.push_back(std::move(card));
         added_any = true;
     }
 
     if (!added_any) {
-        return;
+        return false;
     }
 
     const bool first_show = !is_window_visible_;
@@ -547,6 +572,7 @@ void NotificationToastWindow::PumpQueueIntoVisible() {
         Show(SW_SHOWNOACTIVATE);
     }
     ArmFrameTimer();
+    return true;
 }
 
 float NotificationToastWindow::MeasureCardHeightDip(
@@ -609,6 +635,56 @@ HMONITOR NotificationToastWindow::ResolvePrimaryMonitor() const noexcept {
     return ::MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
 }
 
+void NotificationToastWindow::ResolvePrimaryMonitorMetrics(
+    RectI& out_mon_rect,
+    int32_t& out_taskbar_top,
+    uint32_t& out_dpi) const noexcept {
+    HMONITOR mon = ResolvePrimaryMonitor();
+    out_dpi = GetDpiForMonitorSafe(mon);
+    out_mon_rect = {};
+    out_taskbar_top = 0;
+
+    if (ctx_.workAreaMgr != nullptr && mon != nullptr) {
+        if (const MonitorInfo* info = ctx_.workAreaMgr->FindMonitor(mon)) {
+            out_mon_rect = info->monitor_rect;
+            out_dpi = info->dpi;
+            out_taskbar_top = info->taskbar_full_rect.IsEmpty()
+                ? (out_mon_rect.bottom - DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, out_dpi))
+                : info->taskbar_full_rect.top;
+        }
+    }
+    if (out_mon_rect.IsEmpty() && mon != nullptr) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (::GetMonitorInfoW(mon, &mi) != FALSE) {
+            out_mon_rect = FromWin32Rect(mi.rcMonitor);
+            out_taskbar_top = out_mon_rect.bottom -
+                DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, out_dpi);
+        }
+    }
+    if (out_mon_rect.IsEmpty()) {
+        out_mon_rect = RectI{0, 0, 1920, 1080};
+        out_taskbar_top = out_mon_rect.bottom -
+            DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, out_dpi);
+    }
+}
+
+float NotificationToastWindow::ComputeMaxStackHeightDip(
+    const RectI& mon_rect,
+    int32_t taskbar_top,
+    uint32_t dpi) const noexcept {
+    const uint32_t eff_dpi = (dpi > 0) ? dpi : kDefaultSystemDpi;
+    const int32_t top_margin_px =
+        DipToPhysical((std::max)(0.0f, kScreenTopMarginDip - kOuterPadDip), eff_dpi);
+    const int32_t bottom_gap_px =
+        DipToPhysical(kAboveTaskbarGapDip - kOuterPadDip, eff_dpi);
+    const int32_t min_top_px = mon_rect.top + top_margin_px;
+    const int32_t bottom_px = taskbar_top - bottom_gap_px;
+    const int32_t avail_h_px = (std::max)(0, bottom_px - min_top_px);
+    const float scale = static_cast<float>(eff_dpi) / 96.0f;
+    return static_cast<float>(avail_h_px) / (scale > 0.0f ? scale : 1.0f);
+}
+
 void NotificationToastWindow::ResizeAndPositionWindow() {
     if (!IsValid() || visible_cards_.empty()) {
         return;
@@ -623,37 +699,24 @@ void NotificationToastWindow::ResizeAndPositionWindow() {
     }
     const float win_w_dip = kCardWidthDip + kOuterPadDip * 2.0f;
 
-    HMONITOR mon = ResolvePrimaryMonitor();
-    uint32_t dpi = GetDpiForMonitorSafe(mon);
-    RectI mon_rect{0, 0, 1920, 1080};
-    int32_t taskbar_top = 1032;
-
-    if (ctx_.workAreaMgr != nullptr) {
-        if (const MonitorInfo* info = ctx_.workAreaMgr->FindMonitor(mon)) {
-            mon_rect = info->monitor_rect;
-            dpi = info->dpi;
-            taskbar_top = info->taskbar_full_rect.IsEmpty()
-                ? (mon_rect.bottom - DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, dpi))
-                : info->taskbar_full_rect.top;
-        }
-    } else if (mon != nullptr) {
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (::GetMonitorInfoW(mon, &mi) != FALSE) {
-            mon_rect = FromWin32Rect(mi.rcMonitor);
-            taskbar_top = mon_rect.bottom -
-                DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, dpi);
-        }
-    }
+    RectI mon_rect{};
+    int32_t taskbar_top = 0;
+    uint32_t dpi = kDefaultSystemDpi;
+    ResolvePrimaryMonitorMetrics(mon_rect, taskbar_top, dpi);
 
     const int32_t width_px = DipToPhysical(win_w_dip, dpi);
     const int32_t height_px = DipToPhysical(stack_h_dip, dpi);
     const int32_t right_margin_px = DipToPhysical(kScreenRightMarginDip - kOuterPadDip, dpi);
+    const int32_t top_margin_px =
+        DipToPhysical((std::max)(0.0f, kScreenTopMarginDip - kOuterPadDip), dpi);
     const int32_t bottom_gap_px = DipToPhysical(kAboveTaskbarGapDip - kOuterPadDip, dpi);
 
     const int32_t left_px = mon_rect.right - right_margin_px - width_px;
+    const int32_t min_top_px = mon_rect.top + top_margin_px;
     const int32_t bottom_px = taskbar_top - bottom_gap_px;
-    const RectI bounds{left_px, bottom_px - height_px, left_px + width_px, bottom_px};
+    const int32_t top_px = (std::max)(min_top_px, bottom_px - height_px);
+    const int32_t clamped_h_px = (std::max)(1, bottom_px - top_px);
+    const RectI bounds{left_px, top_px, left_px + width_px, top_px + clamped_h_px};
 
     SetBounds(bounds, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
     ::SetWindowPos(
@@ -885,8 +948,7 @@ void NotificationToastWindow::TickAnimationAndTimers() {
         pressed_card_index_ = -1;
         pressed_part_ = CardHitPart::None;
 
-        if (!pending_queue_.empty()) {
-            PumpQueueIntoVisible();
+        if (!pending_queue_.empty() && PumpQueueIntoVisible()) {
             return;
         }
         if (visible_cards_.empty()) {

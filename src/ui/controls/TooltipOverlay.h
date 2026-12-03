@@ -14,6 +14,7 @@ public:
     inline static constexpr float kDefaultShowDelayMs = 450.0f;
     inline static constexpr float kFadeInDurationMs = 0.0f;
     inline static constexpr float kMaxWidthDip = 320.0f;
+    inline static constexpr float kMaxTextHeightDip = 120.0f;
     inline static constexpr float kCornerRadiusDip = 8.0f;
     inline static constexpr float kCursorOffsetYDip = 20.0f;
 

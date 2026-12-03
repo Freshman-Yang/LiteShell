@@ -33,6 +33,7 @@ public:
     inline static constexpr float kCardGapDip = 10.0f;
     inline static constexpr float kOuterPadDip = 12.0f;
     inline static constexpr float kScreenRightMarginDip = 16.0f;
+    inline static constexpr float kScreenTopMarginDip = 12.0f;
     inline static constexpr float kAboveTaskbarGapDip = 12.0f;
     inline static constexpr size_t kMaxVisibleCards = 3;
     inline static constexpr size_t kMaxPendingQueue = 12;
@@ -104,7 +105,7 @@ private:
     };
 
     bool EnsureWindowAndSurface();
-    void PumpQueueIntoVisible();
+    bool PumpQueueIntoVisible();
     void RecomputeCardLayouts(bool snap_positions);
     void ResizeAndPositionWindow();
     void RenderFrame();
@@ -120,6 +121,14 @@ private:
     [[nodiscard]] float MeasureCardHeightDip(const ShowNotificationToastEvent& ev) const noexcept;
     [[nodiscard]] bool IsAppMuted(std::wstring_view app_id, std::wstring_view app_name) const noexcept;
     [[nodiscard]] HMONITOR ResolvePrimaryMonitor() const noexcept;
+    void ResolvePrimaryMonitorMetrics(
+        RectI& out_mon_rect,
+        int32_t& out_taskbar_top,
+        uint32_t& out_dpi) const noexcept;
+    [[nodiscard]] float ComputeMaxStackHeightDip(
+        const RectI& mon_rect,
+        int32_t taskbar_top,
+        uint32_t dpi) const noexcept;
     void ArmFrameTimer() noexcept;
     void DisarmFrameTimer() noexcept;
     ID2D1Bitmap1* EnsureCardIconBitmap(ToastCard& card);

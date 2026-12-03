@@ -1324,6 +1324,51 @@ void CalendarFlyoutWindow::ShowFlyout(HMONITOR target_monitor, bool from_keyboar
     is_closing_anim_ = false;
     month_anim_active_ = false;
     month_anim_progress_ = 1.0f;
+
+    // On short logical-height displays (e.g. 1080p@200% = 540 DIP), auto-collapse
+    // the calendar on open so the docked Notification Center stays reachable, matching
+    // native Win11 behavior. Automatically restore expanded state on taller displays.
+    {
+        RectI mon_rect{};
+        RectI work_rect{};
+        int32_t expanded_taskbar_top = 0;
+        uint32_t check_dpi = GetDpi();
+        ResolveMonitorGeometry(active_monitor_, mon_rect, work_rect, expanded_taskbar_top, check_dpi);
+        const float check_scale = static_cast<float>(check_dpi) / 96.0f;
+        const int32_t margin_px = DipToPhysical(kScreenEdgeMarginDip, check_dpi);
+        const int32_t exp_h_px = DipToPhysical(kExpandedHeightDip, check_dpi);
+        const int32_t exp_top_px = (expanded_taskbar_top - margin_px) - exp_h_px;
+        // Reserve 10 DIP gap to Notification Center + 12 DIP top screen margin
+        const float avail_above_expanded_dip =
+            static_cast<float>(exp_top_px - mon_rect.top) / (check_scale > 0.0f ? check_scale : 1.0f) - 22.0f;
+        constexpr float kMinExpandedCompanionSpaceDip = 60.0f;
+
+        bool collapsed_changed = false;
+        if (!is_collapsed_ && avail_above_expanded_dip < kMinExpandedCompanionSpaceDip) {
+            is_collapsed_ = true;
+            auto_collapsed_for_height_ = true;
+            collapsed_changed = true;
+        } else if (is_collapsed_ && auto_collapsed_for_height_ &&
+                   avail_above_expanded_dip >= kMinExpandedCompanionSpaceDip) {
+            is_collapsed_ = false;
+            auto_collapsed_for_height_ = false;
+            collapsed_changed = true;
+        }
+
+        if (collapsed_changed) {
+            UpdateNavigationButtonsState();
+            if (collapse_btn_) {
+                collapse_btn_->SetIconGlyph(
+                    is_collapsed_ ? FluentIconGlyph::ChevronUp : FluentIconGlyph::ChevronDown,
+                    11.0f);
+                collapse_btn_->SetTooltipText(
+                    is_collapsed_
+                        ? TrZhEnC(L"展开日历", L"Expand calendar")
+                        : TrZhEnC(L"折叠日历", L"Collapse calendar"));
+            }
+        }
+    }
+
     collapse_progress_ = is_collapsed_ ? 1.0f : 0.0f;
 
     if (root_widget_) {
@@ -1480,6 +1525,7 @@ void CalendarFlyoutWindow::SetCollapsed(bool collapsed, bool animate) {
     }
 
     is_collapsed_ = collapsed;
+    auto_collapsed_for_height_ = false;
     const float target_progress = collapsed ? 1.0f : 0.0f;
     UpdateNavigationButtonsState();
 
@@ -2073,37 +2119,54 @@ void CalendarFlyoutWindow::DisarmVSyncTimer() noexcept {
     vsync_timer_armed_ = false;
 }
 
-RectI CalendarFlyoutWindow::ComputeFlyoutBoundsForHeightDip(
+void CalendarFlyoutWindow::ResolveMonitorGeometry(
     HMONITOR target_monitor,
-    float desired_height_dip,
+    RectI& out_mon_rect,
+    RectI& out_work_rect,
+    int32_t& out_expanded_taskbar_top,
     uint32_t& out_dpi) const noexcept {
     out_dpi = GetDpiForMonitorSafe(target_monitor);
+    out_mon_rect = {};
+    out_work_rect = {};
+    out_expanded_taskbar_top = 0;
 
-    RectI mon_rect{0, 0, 1920, 1080};
-    RectI work_rect{0, 0, 1920, 1032};
-    int32_t expanded_taskbar_top = 1032;
-
-    if (ctx_.workAreaMgr != nullptr) {
+    if (ctx_.workAreaMgr != nullptr && target_monitor != nullptr) {
         if (const MonitorInfo* mon = ctx_.workAreaMgr->FindMonitor(target_monitor)) {
-            mon_rect = mon->monitor_rect;
-            work_rect = mon->work_area_rect;
+            out_mon_rect = mon->monitor_rect;
+            out_work_rect = mon->work_area_rect;
             out_dpi = mon->dpi;
-            expanded_taskbar_top = mon->taskbar_full_rect.IsEmpty()
+            out_expanded_taskbar_top = mon->taskbar_full_rect.IsEmpty()
                 ? mon->work_area_rect.bottom
                 : mon->taskbar_full_rect.top;
         }
     }
-    if (mon_rect.IsEmpty() && target_monitor != nullptr) {
+    if (out_mon_rect.IsEmpty() && target_monitor != nullptr) {
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
-        if (::GetMonitorInfoW(target_monitor, &mi)) {
-            mon_rect = FromWin32Rect(mi.rcMonitor);
-            work_rect = FromWin32Rect(mi.rcWork);
-            expanded_taskbar_top = (std::min)(
-                work_rect.bottom,
-                mon_rect.bottom - DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, out_dpi));
+        if (::GetMonitorInfoW(target_monitor, &mi) != FALSE) {
+            out_mon_rect = FromWin32Rect(mi.rcMonitor);
+            out_work_rect = FromWin32Rect(mi.rcWork);
+            out_expanded_taskbar_top = (std::min)(
+                out_work_rect.bottom,
+                out_mon_rect.bottom - DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, out_dpi));
         }
     }
+    if (out_mon_rect.IsEmpty()) {
+        out_mon_rect = RectI{0, 0, 1920, 1080};
+        out_work_rect = RectI{0, 0, 1920, 1032};
+        out_expanded_taskbar_top =
+            out_mon_rect.bottom - DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, out_dpi);
+    }
+}
+
+RectI CalendarFlyoutWindow::ComputeFlyoutBoundsForHeightDip(
+    HMONITOR target_monitor,
+    float desired_height_dip,
+    uint32_t& out_dpi) const noexcept {
+    RectI mon_rect{};
+    RectI work_rect{};
+    int32_t expanded_taskbar_top = 0;
+    ResolveMonitorGeometry(target_monitor, mon_rect, work_rect, expanded_taskbar_top, out_dpi);
 
     const int32_t margin_px = DipToPhysical(kScreenEdgeMarginDip, out_dpi);
     const int32_t width_px = DipToPhysical(kFlyoutWidthDip, out_dpi);

@@ -503,8 +503,11 @@ public:
         if (owner_ == nullptr || !owner_->history_expanded_ || index >= owner_->mru_items_.size()) {
             return;
         }
-        const size_t vis_count = (std::min)(owner_->mru_items_.size(), kMaxVisibleHistoryItems);
-        const float viewport_h = static_cast<float>(vis_count) * kHistoryItemHeightDip;
+        const RectF viewport = GetHistoryItemsViewportLocal();
+        if (viewport.IsEmpty()) {
+            return;
+        }
+        const float viewport_h = viewport.Height();
         const float item_top = static_cast<float>(index) * kHistoryItemHeightDip;
         const float item_bottom = item_top + kHistoryItemHeightDip;
 
@@ -522,8 +525,16 @@ public:
             return {};
         }
         const RectF local = GetLocalBounds();
+        constexpr float kHistoryFooterGapDip = 4.0f;
+        const float max_box_h =
+            local.Height() - kFooterHeightDip - kHistoryFooterGapDip - kHistoryBoxTopDip;
+        if (max_box_h < kHistoryBoxVertPadDip * 2.0f + 12.0f) {
+            return {};
+        }
         const size_t vis_count = (std::min)(owner_->mru_items_.size(), kMaxVisibleHistoryItems);
-        const float box_h = static_cast<float>(vis_count) * kHistoryItemHeightDip + kHistoryBoxVertPadDip * 2.0f;
+        const float desired_box_h =
+            static_cast<float>(vis_count) * kHistoryItemHeightDip + kHistoryBoxVertPadDip * 2.0f;
+        const float box_h = (std::min)(desired_box_h, max_box_h);
         return RectF::FromXYWH(
             kHorizontalPaddingDip,
             kHistoryBoxTopDip,
@@ -591,6 +602,7 @@ public:
         if (owner_->cancel_btn_) {
             owner_->cancel_btn_->Arrange(RectF::FromXYWH(cancel_x, btn_y, kCancelW, kFooterButtonHeightDip));
         }
+        ClampScrollOffset();
     }
 
     void OnPaint(const PaintContext& ctx) override {
@@ -846,7 +858,7 @@ public:
 
     void OnMouseWheel(MouseEvent& event) override {
         if (owner_ == nullptr || !owner_->history_expanded_ ||
-            owner_->mru_items_.size() <= kMaxVisibleHistoryItems ||
+            !HasHistoryScrollbar() ||
             std::abs(event.wheel_delta) <= 0.005f) {
             return;
         }
@@ -869,7 +881,7 @@ public:
 private:
     [[nodiscard]] bool HasHistoryScrollbar() const noexcept {
         return owner_ != nullptr && owner_->history_expanded_ &&
-               owner_->mru_items_.size() > kMaxVisibleHistoryItems;
+               GetMaxHistoryScrollDip() > 0.5f;
     }
 
     [[nodiscard]] RectF GetHistoryScrollbarTrackRectLocal() const noexcept {
@@ -880,17 +892,21 @@ private:
     }
 
     [[nodiscard]] float GetMaxHistoryScrollDip() const noexcept {
-        if (owner_ == nullptr || owner_->mru_items_.size() <= kMaxVisibleHistoryItems) {
+        if (owner_ == nullptr || !owner_->history_expanded_ || owner_->mru_items_.empty()) {
             return 0.0f;
         }
-        const size_t extra = owner_->mru_items_.size() - kMaxVisibleHistoryItems;
-        return static_cast<float>(extra) * kHistoryItemHeightDip;
+        const RectF viewport = GetHistoryItemsViewportLocal();
+        if (viewport.IsEmpty()) {
+            return 0.0f;
+        }
+        const float content_h =
+            static_cast<float>(owner_->mru_items_.size()) * kHistoryItemHeightDip;
+        return (std::max)(0.0f, content_h - viewport.Height());
     }
 
     [[nodiscard]] RectF GetRowBoundsInViewport(const RectF& viewport, size_t idx) const noexcept {
         const float y = viewport.top + static_cast<float>(idx) * kHistoryItemHeightDip - history_scroll_y_;
-        const bool has_scrollbar =
-            (owner_ != nullptr && owner_->mru_items_.size() > kMaxVisibleHistoryItems);
+        const bool has_scrollbar = HasHistoryScrollbar();
         const float right_pad = has_scrollbar ? 10.0f : 2.0f;
         return RectF::FromXYWH(
             viewport.left + 2.0f,

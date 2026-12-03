@@ -133,6 +133,12 @@ private:
     void StartOutsideWatchTimer() noexcept;
     void StopOutsideWatchTimer() noexcept;
 
+    void ResolveMonitorGeometry(
+        HMONITOR target_monitor,
+        RectI& out_mon_rect,
+        RectI& out_work_rect,
+        int32_t& out_expanded_taskbar_top,
+        uint32_t& out_dpi) const noexcept;
     [[nodiscard]] RectI ComputeFlyoutBoundsForHeightDip(
         HMONITOR target_monitor,
         float desired_height_dip,
@@ -153,6 +159,7 @@ private:
     bool is_opening_ = false;
     bool is_closing_anim_ = false;
     bool is_collapsed_ = false;
+    bool auto_collapsed_for_height_ = false;
     float collapse_progress_ = 0.0f; // 0.0 = Expanded, 1.0 = Collapsed
     bool backdrop_active_ = false;
     bool monday_first_ = true;

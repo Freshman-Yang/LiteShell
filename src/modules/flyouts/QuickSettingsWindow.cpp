@@ -3913,11 +3913,11 @@ RectI QuickSettingsWindow::ComputeMainCardBoundsPx(
     uint32_t& out_dpi) const noexcept {
     out_dpi = GetDpiForMonitorSafe(target_monitor);
 
-    RectI mon_rect{0, 0, 1920, 1080};
-    RectI work_rect{0, 0, 1920, 1032};
-    int32_t expanded_taskbar_top = 1032;
+    RectI mon_rect{};
+    RectI work_rect{};
+    int32_t expanded_taskbar_top = 0;
 
-    if (ctx_.workAreaMgr != nullptr) {
+    if (ctx_.workAreaMgr != nullptr && target_monitor != nullptr) {
         if (const MonitorInfo* mon = ctx_.workAreaMgr->FindMonitor(target_monitor)) {
             mon_rect = mon->monitor_rect;
             work_rect = mon->work_area_rect;
@@ -3930,13 +3930,19 @@ RectI QuickSettingsWindow::ComputeMainCardBoundsPx(
     if (mon_rect.IsEmpty() && target_monitor != nullptr) {
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
-        if (::GetMonitorInfoW(target_monitor, &mi)) {
+        if (::GetMonitorInfoW(target_monitor, &mi) != FALSE) {
             mon_rect = FromWin32Rect(mi.rcMonitor);
             work_rect = FromWin32Rect(mi.rcWork);
             expanded_taskbar_top = (std::min)(
                 work_rect.bottom,
                 mon_rect.bottom - DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, out_dpi));
         }
+    }
+    if (mon_rect.IsEmpty()) {
+        mon_rect = RectI{0, 0, 1920, 1080};
+        work_rect = RectI{0, 0, 1920, 1032};
+        expanded_taskbar_top =
+            mon_rect.bottom - DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, out_dpi);
     }
 
     const int32_t margin_px = DipToPhysical(kScreenEdgeMarginDip, out_dpi);

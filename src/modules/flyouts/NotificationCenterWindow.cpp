@@ -376,9 +376,11 @@ void NotificationCenterWindow::ShowDockedAbove(
     RefreshThemeAndMaterial();
 
     is_visible_ = true;
-    RenderFrame();
-    Show(SW_SHOWNOACTIVATE);
-    SyncDockedZOrder(/*include_show_flag=*/true);
+    if (!hidden_for_insufficient_space_) {
+        RenderFrame();
+        Show(SW_SHOWNOACTIVATE);
+        SyncDockedZOrder(/*include_show_flag=*/true);
+    }
 }
 
 void NotificationCenterWindow::RepositionAbove(
@@ -396,11 +398,14 @@ void NotificationCenterWindow::RepositionAbove(
         return;
     }
     ApplyDockedGeometry();
-    RenderFrame();
+    if (!hidden_for_insufficient_space_) {
+        RenderFrame();
+    }
 }
 
 void NotificationCenterWindow::HidePanel() noexcept {
     DismissTooltip();
+    hidden_for_insufficient_space_ = false;
     if (!is_visible_) {
         return;
     }
@@ -424,7 +429,7 @@ void NotificationCenterWindow::HidePanel() noexcept {
 }
 
 bool NotificationCenterWindow::ContainsScreenPoint(PointI pt) const noexcept {
-    return is_visible_ && IsValid() && GetWindowBounds().Contains(pt);
+    return is_visible_ && !hidden_for_insufficient_space_ && IsValid() && GetWindowBounds().Contains(pt);
 }
 
 void NotificationCenterWindow::RefreshThemeAndMaterial() {
@@ -546,48 +551,65 @@ RectI NotificationCenterWindow::ComputeDockedBounds(
     float& out_viewport_h_dip) const noexcept {
     const uint32_t eff_dpi = (dpi > 0) ? dpi : kDefaultSystemDpi;
 
-    RectI mon_rect{0, 0, 1920, 1080};
+    RectI mon_rect{};
     if (ctx_.workAreaMgr != nullptr && monitor != nullptr) {
         if (const MonitorInfo* info = ctx_.workAreaMgr->FindMonitor(monitor)) {
             mon_rect = info->monitor_rect;
         }
-    } else if (monitor != nullptr) {
+    }
+    if (mon_rect.IsEmpty() && monitor != nullptr) {
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
         if (::GetMonitorInfoW(monitor, &mi) != FALSE) {
             mon_rect = FromWin32Rect(mi.rcMonitor);
         }
     }
+    if (mon_rect.IsEmpty()) {
+        mon_rect = RectI{0, 0, 1920, 1080};
+    }
 
     const int32_t gap_px = DipToPhysical(kCalendarGapDip, eff_dpi);
     const int32_t top_margin_px = DipToPhysical(kScreenTopMarginDip, eff_dpi);
     const int32_t bottom_px = calendar_bounds_px.top - gap_px;
-    const int32_t avail_h_px = (std::max)(
-        DipToPhysical(kEmptyHeightDip, eff_dpi),
-        bottom_px - (mon_rect.top + top_margin_px));
+    const int32_t min_top_px = mon_rect.top + top_margin_px;
+    const int32_t avail_h_px = (std::max)(0, bottom_px - min_top_px);
 
     const float scale = static_cast<float>(eff_dpi) / 96.0f;
-    const float avail_h_dip = static_cast<float>(avail_h_px) / (scale > 0.0f ? scale : 1.0f);
+    const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 1.0f;
+    const float avail_h_dip = static_cast<float>(avail_h_px) * inv_scale;
+
+    if (avail_h_dip < kTopActionHeightDip) {
+        out_viewport_h_dip = 0.0f;
+        return {};
+    }
 
     float desired_h_dip = kEmptyHeightDip;
     if (!items_.empty()) {
         const float max_h_dip = (std::min)(kMaxPanelHeightDip, avail_h_dip);
+        const float min_h_dip = (std::min)(kEmptyHeightDip, max_h_dip);
         desired_h_dip = std::clamp(
             kTopActionHeightDip + total_content_height_dip_,
-            kEmptyHeightDip,
-            (std::max)(kEmptyHeightDip, max_h_dip));
+            min_h_dip,
+            max_h_dip);
     } else {
         desired_h_dip = (std::min)(kEmptyHeightDip, avail_h_dip);
     }
 
-    out_viewport_h_dip = (std::max)(0.0f, desired_h_dip - kTopActionHeightDip);
-
     const int32_t width_px = (calendar_bounds_px.Width() > 0)
         ? calendar_bounds_px.Width()
         : DipToPhysical(kPanelWidthDip, eff_dpi);
-    const int32_t height_px = DipToPhysical(desired_h_dip, eff_dpi);
+    const int32_t height_px = (std::min)(DipToPhysical(desired_h_dip, eff_dpi), avail_h_px);
+    const int32_t top_px = (std::max)(min_top_px, bottom_px - height_px);
+    const int32_t actual_h_px = bottom_px - top_px;
+    if (actual_h_px <= 0) {
+        out_viewport_h_dip = 0.0f;
+        return {};
+    }
+
+    const float actual_h_dip = static_cast<float>(actual_h_px) * inv_scale;
+    out_viewport_h_dip = (std::max)(0.0f, actual_h_dip - kTopActionHeightDip);
+
     const int32_t left_px = calendar_bounds_px.left;
-    const int32_t top_px = bottom_px - height_px;
     return RectI{left_px, top_px, left_px + width_px, bottom_px};
 }
 
@@ -605,14 +627,32 @@ void NotificationCenterWindow::ApplyDockedGeometry() {
     viewport_height_dip_ = new_viewport_h;
     ClampScrollOffset();
 
+    if (bounds.IsEmpty()) {
+        hidden_for_insufficient_space_ = true;
+        DismissTooltip();
+        if (::IsWindowVisible(GetHwnd()) != FALSE) {
+            Hide();
+        }
+        return;
+    }
+
+    const bool was_hidden_for_space = hidden_for_insufficient_space_;
+    hidden_for_insufficient_space_ = false;
+
     SetBounds(bounds, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
     if (is_visible_) {
-        SyncDockedZOrder(/*include_show_flag=*/false);
+        SyncDockedZOrder(/*include_show_flag=*/was_hidden_for_space);
     }
 
     if (surface_.IsValid() &&
         (surface_.GetSizePx() != bounds.Size() || surface_.GetDpi() != active_dpi_)) {
         surface_.Resize(bounds.Width(), bounds.Height(), active_dpi_);
+    }
+
+    if (is_visible_ && was_hidden_for_space) {
+        RenderFrame();
+        Show(SW_SHOWNOACTIVATE);
+        SyncDockedZOrder(/*include_show_flag=*/true);
     }
 }
 
@@ -895,7 +935,7 @@ void NotificationCenterWindow::MuteAppFromItem(size_t index) {
 }
 
 void NotificationCenterWindow::RenderFrame() {
-    if (!surface_.IsValid() || ctx_.brushFontCache == nullptr) {
+    if (hidden_for_insufficient_space_ || !surface_.IsValid() || ctx_.brushFontCache == nullptr) {
         return;
     }
 
@@ -1033,7 +1073,9 @@ void NotificationCenterWindow::RenderFrame() {
 
     // 3. Body: Full-card centered empty state OR clipped scrollable notification list
     if (items_.empty()) {
-        if (subtle_text_br != nullptr) {
+        const float empty_top = (size_dip.height >= 120.0f) ? 0.0f : kTopActionHeightDip;
+        const float empty_h = size_dip.height - empty_top;
+        if (subtle_text_br != nullptr && empty_h >= 18.0f) {
             const std::wstring empty_str(Tr(
                 do_not_disturb_
                     ? StringId::NotificationCenterEmptyDnd
@@ -1048,9 +1090,9 @@ void NotificationCenterWindow::RenderFrame() {
                 DWRITE_WORD_WRAPPING_NO_WRAP);
             if (empty_fmt != nullptr) {
                 if (auto layout = brushes->GetOrCreateTextLayout(
-                        empty_str, empty_fmt, size_dip.width - 24.0f, size_dip.height, true)) {
+                        empty_str, empty_fmt, size_dip.width - 24.0f, empty_h, true)) {
                     dc->DrawTextLayout(
-                        D2D1::Point2F(12.0f, 0.0f),
+                        D2D1::Point2F(12.0f, empty_top),
                         layout.Get(),
                         subtle_text_br);
                 }

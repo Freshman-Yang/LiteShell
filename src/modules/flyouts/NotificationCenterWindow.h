@@ -142,6 +142,7 @@ private:
     SwapChainSurface surface_;
 
     bool is_visible_ = false;
+    bool hidden_for_insufficient_space_ = false;
     bool backdrop_active_ = false;
     bool tracking_mouse_leave_ = false;
     bool do_not_disturb_ = false;
