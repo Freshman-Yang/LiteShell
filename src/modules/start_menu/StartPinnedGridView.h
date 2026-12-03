@@ -39,6 +39,7 @@ public:
     inline static constexpr float kCellInsetHorizontalDip = 4.0f;
     inline static constexpr float kCellInsetVerticalDip = 3.0f;
     inline static constexpr float kIconLabelGapDip = 6.0f;
+    inline static constexpr float kMinCellHeightDip = 64.0f;
     inline static constexpr float kDragThresholdDip = 4.0f;
 
     StartPinnedGridView();
@@ -174,6 +175,7 @@ private:
     core::EventBus* event_bus_ = nullptr;
 
     int32_t columns_ = kDefaultColumns;
+    int32_t configured_rows_ = kDefaultRows;
     int32_t rows_ = kDefaultRows;
     std::vector<core::PinnedAppItem> items_;
 

@@ -87,22 +87,65 @@ SnapLayoutOverlay* g_active_overlay = nullptr;
     return SizeF{total_w, total_h};
 }
 
-[[nodiscard]] RectF ComputeGroupFrameRectDip(size_t group_idx, bool is_portrait) noexcept {
+struct ExpandedBarLayout {
+    float scale{1.0f};
+    float outer_pad{kBarOuterPadDip};
+    float group_gap{kGroupGapDip};
+    float group_w{kLandscapeGroupWDip};
+    float group_h{kLandscapeGroupHDip};
+    float group_inner_pad{kGroupInnerPadDip};
+    float zone_seam_gap{kZoneSeamGapDip};
+    float group_corner_radius{kGroupCornerRadiusDip};
+    float zone_corner_radius{kZoneCornerRadiusDip};
+    SizeF bar_size{};
+};
+
+[[nodiscard]] ExpandedBarLayout ComputeExpandedBarLayoutDip(
+    bool is_portrait,
+    float max_width_dip) noexcept {
+    const SizeF nominal = ComputeExpandedBarSizeDip(is_portrait);
+    ExpandedBarLayout lo{};
+    if (max_width_dip > 1.0f && max_width_dip < nominal.width) {
+        lo.scale = std::clamp(max_width_dip / nominal.width, 0.25f, 1.0f);
+    }
     const float gw = is_portrait ? kPortraitGroupWDip : kLandscapeGroupWDip;
     const float gh = is_portrait ? kPortraitGroupHDip : kLandscapeGroupHDip;
-    const float x = kBarOuterPadDip + static_cast<float>(group_idx) * (gw + kGroupGapDip);
-    const float y = kBarOuterPadDip;
-    return RectF::FromXYWH(x, y, gw, gh);
+    lo.outer_pad = kBarOuterPadDip * lo.scale;
+    lo.group_gap = kGroupGapDip * lo.scale;
+    lo.group_w = gw * lo.scale;
+    lo.group_h = gh * lo.scale;
+    lo.group_inner_pad = (std::max)(1.5f, kGroupInnerPadDip * lo.scale);
+    lo.zone_seam_gap = (std::max)(1.5f, kZoneSeamGapDip * lo.scale);
+    lo.group_corner_radius = (std::max)(2.5f, kGroupCornerRadiusDip * lo.scale);
+    lo.zone_corner_radius = (std::max)(1.5f, kZoneCornerRadiusDip * lo.scale);
+    lo.bar_size = SizeF{
+        lo.outer_pad * 2.0f +
+            static_cast<float>(kPresetGroupCount) * lo.group_w +
+            static_cast<float>(kPresetGroupCount - 1) * lo.group_gap,
+        lo.outer_pad * 2.0f + lo.group_h,
+    };
+    return lo;
 }
 
-[[nodiscard]] RectF ComputeSubZoneTileRectDip(const RectF& group_rc, const RectF& z) noexcept {
+[[nodiscard]] RectF ComputeGroupFrameRectDip(
+    size_t group_idx,
+    const ExpandedBarLayout& lo) noexcept {
+    const float x = lo.outer_pad + static_cast<float>(group_idx) * (lo.group_w + lo.group_gap);
+    const float y = lo.outer_pad;
+    return RectF::FromXYWH(x, y, lo.group_w, lo.group_h);
+}
+
+[[nodiscard]] RectF ComputeSubZoneTileRectDip(
+    const RectF& group_rc,
+    const RectF& z,
+    const ExpandedBarLayout& lo) noexcept {
     const RectF inner{
-        group_rc.left + kGroupInnerPadDip,
-        group_rc.top + kGroupInnerPadDip,
-        group_rc.right - kGroupInnerPadDip,
-        group_rc.bottom - kGroupInnerPadDip,
+        group_rc.left + lo.group_inner_pad,
+        group_rc.top + lo.group_inner_pad,
+        group_rc.right - lo.group_inner_pad,
+        group_rc.bottom - lo.group_inner_pad,
     };
-    const float half_gap = kZoneSeamGapDip * 0.5f;
+    const float half_gap = lo.zone_seam_gap * 0.5f;
     const float l = inner.left + inner.Width() * z.left + (z.left > 0.001f ? half_gap : 0.0f);
     const float r = inner.left + inner.Width() * z.right - (z.right < 0.999f ? half_gap : 0.0f);
     const float t = inner.top + inner.Height() * z.top + (z.top > 0.001f ? half_gap : 0.0f);
@@ -737,21 +780,28 @@ void SnapLayoutOverlay::RenderOverlay() {
         ID2D1SolidColorBrush* br_zone_group = brush_cache_->GetOrCreateSolidBrush(zone_fill_group_active);
         ID2D1SolidColorBrush* br_zone_accent = brush_cache_->GetBrush(core::ThemeBrushRole::Accent);
 
+        const ExpandedBarLayout bar_layout =
+            ComputeExpandedBarLayoutDip(active_mon_.is_portrait, size_dip.width);
+
+        dc->PushAxisAlignedClip(
+            D2D1::RectF(0.0f, 0.0f, size_dip.width, size_dip.height),
+            D2D1_ANTIALIAS_MODE_ALIASED);
+
         for (size_t g = 0; g < presets.size(); ++g) {
-            const RectF group_rc = ComputeGroupFrameRectDip(g, active_mon_.is_portrait);
+            const RectF group_rc = ComputeGroupFrameRectDip(g, bar_layout);
             const bool group_hovered = (static_cast<int32_t>(g) == hovered_group_);
 
             const D2D1_ROUNDED_RECT group_fill_rr = D2D1::RoundedRect(
                 D2D1::RectF(group_rc.left, group_rc.top, group_rc.right, group_rc.bottom),
-                kGroupCornerRadiusDip,
-                kGroupCornerRadiusDip);
+                bar_layout.group_corner_radius,
+                bar_layout.group_corner_radius);
             if (ID2D1SolidColorBrush* well_br = group_hovered ? br_well_hover : br_well_rest) {
                 dc->FillRoundedRectangle(group_fill_rr, well_br);
             }
 
             const auto& preset = presets[g];
             for (uint8_t z = 0; z < preset.zone_count; ++z) {
-                const RectF tile_rc = ComputeSubZoneTileRectDip(group_rc, preset.zones[z]);
+                const RectF tile_rc = ComputeSubZoneTileRectDip(group_rc, preset.zones[z], bar_layout);
                 const bool zone_hovered =
                     group_hovered && (static_cast<int32_t>(z) == hovered_zone_);
 
@@ -762,12 +812,14 @@ void SnapLayoutOverlay::RenderOverlay() {
                     dc->FillRoundedRectangle(
                         D2D1::RoundedRect(
                             D2D1::RectF(tile_rc.left, tile_rc.top, tile_rc.right, tile_rc.bottom),
-                            kZoneCornerRadiusDip,
-                            kZoneCornerRadiusDip),
+                            bar_layout.zone_corner_radius,
+                            bar_layout.zone_corner_radius),
                         tile_br);
                 }
             }
         }
+
+        dc->PopAxisAlignedClip();
     }
 
     (void)surface_.EndDrawAndPresent(false);
@@ -817,11 +869,20 @@ RectI SnapLayoutOverlay::ComputeStageBoundsPx(
     }
 
     if (stage == Stage::Expanded) {
-        const SizeF bar_dip = ComputeExpandedBarSizeDip(mon_ctx.is_portrait);
-        const int32_t max_w = (std::max)(160, mon_ctx.work_area.Width() - DipToPhysical(24.0f, dpi));
-        const int32_t w = (std::min)(DipToPhysical(bar_dip.width, dpi), max_w);
-        const int32_t h = (std::max)(48, DipToPhysical(bar_dip.height, dpi));
-        const int32_t x = mon_ctx.work_area.left + (mon_ctx.work_area.Width() - w) / 2;
+        const int32_t max_w_px = (std::min)(
+            mon_ctx.work_area.Width(),
+            (std::max)(160, mon_ctx.work_area.Width() - DipToPhysical(24.0f, dpi)));
+        const float max_w_dip = PhysicalToDip(max_w_px, dpi);
+        const ExpandedBarLayout bar_layout =
+            ComputeExpandedBarLayoutDip(mon_ctx.is_portrait, max_w_dip);
+        const int32_t w = (std::min)(
+            max_w_px,
+            (std::max)(1, DipToPhysical(bar_layout.bar_size.width, dpi)));
+        const int32_t h = (std::max)(36, DipToPhysical(bar_layout.bar_size.height, dpi));
+        const int32_t x = std::clamp(
+            mon_ctx.work_area.left + (mon_ctx.work_area.Width() - w) / 2,
+            mon_ctx.work_area.left,
+            (std::max)(mon_ctx.work_area.left, mon_ctx.work_area.right - w));
         const int32_t y = mon_ctx.work_area.top + DipToPhysical(kBarTopOffsetDip, dpi);
         return RectI::FromXYWH(x, y, w, h);
     }
@@ -857,25 +918,34 @@ void SnapLayoutOverlay::UpdateHoveredZone(PointI screen_pt, const MonitorContext
     if (!overlay_bounds_px_.IsEmpty()) {
         const float local_x = PhysicalToDip(screen_pt.x - overlay_bounds_px_.left, mon_ctx.dpi);
         const float local_y = PhysicalToDip(screen_pt.y - overlay_bounds_px_.top, mon_ctx.dpi);
-        const auto& presets = GetPresets(mon_ctx.is_portrait);
+        const float bar_w_dip = PhysicalToDip(overlay_bounds_px_.Width(), mon_ctx.dpi);
+        const float bar_h_dip = PhysicalToDip(overlay_bounds_px_.Height(), mon_ctx.dpi);
 
-        for (size_t g = 0; g < presets.size(); ++g) {
-            const RectF group_rc = ComputeGroupFrameRectDip(g, mon_ctx.is_portrait);
-            if (local_x < group_rc.left || local_x >= group_rc.right ||
-                local_y < group_rc.top || local_y >= group_rc.bottom) {
-                continue;
-            }
-            next_group = static_cast<int32_t>(g);
-            const auto& preset = presets[g];
-            for (uint8_t z = 0; z < preset.zone_count; ++z) {
-                const RectF tile_rc = ComputeSubZoneTileRectDip(group_rc, preset.zones[z]);
-                if (local_x >= tile_rc.left - 1.5f && local_x < tile_rc.right + 1.5f &&
-                    local_y >= tile_rc.top - 1.5f && local_y < tile_rc.bottom + 1.5f) {
-                    next_zone = static_cast<int32_t>(z);
-                    break;
+        if (local_x >= 0.0f && local_x < bar_w_dip &&
+            local_y >= 0.0f && local_y < bar_h_dip) {
+            const auto& presets = GetPresets(mon_ctx.is_portrait);
+            const ExpandedBarLayout bar_layout =
+                ComputeExpandedBarLayoutDip(mon_ctx.is_portrait, bar_w_dip);
+            const float zone_slop = 1.5f * bar_layout.scale;
+
+            for (size_t g = 0; g < presets.size(); ++g) {
+                const RectF group_rc = ComputeGroupFrameRectDip(g, bar_layout);
+                if (local_x < group_rc.left || local_x >= group_rc.right ||
+                    local_y < group_rc.top || local_y >= group_rc.bottom) {
+                    continue;
                 }
+                next_group = static_cast<int32_t>(g);
+                const auto& preset = presets[g];
+                for (uint8_t z = 0; z < preset.zone_count; ++z) {
+                    const RectF tile_rc = ComputeSubZoneTileRectDip(group_rc, preset.zones[z], bar_layout);
+                    if (local_x >= tile_rc.left - zone_slop && local_x < tile_rc.right + zone_slop &&
+                        local_y >= tile_rc.top - zone_slop && local_y < tile_rc.bottom + zone_slop) {
+                        next_zone = static_cast<int32_t>(z);
+                        break;
+                    }
+                }
+                break;
             }
-            break;
         }
     }
 

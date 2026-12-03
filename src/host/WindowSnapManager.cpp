@@ -1292,15 +1292,27 @@ void WindowSnapManager::PruneDeadWindows() noexcept {
 void WindowSnapManager::RearrangeSnappedWindowsForMonitor(
     HMONITOR monitor,
     const RectI& work_area) {
+    if (monitor == nullptr || work_area.IsEmpty()) {
+        return;
+    }
+
     for (auto& [hwnd, record] : tracked_windows_) {
+        if (record.monitor != monitor) {
+            continue;
+        }
         if (!::IsWindow(hwnd) || !::IsWindowVisible(hwnd) || ::IsIconic(hwnd) != FALSE) {
             continue;
         }
-        SyncLiveWindowState(hwnd, record);
-        if (record.monitor != monitor ||
-            !IsSnappedQuadrantState(record.state) ||
-            ::IsZoomed(hwnd) != FALSE ||
+        if (::IsZoomed(hwnd) != FALSE ||
             (::GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_MAXIMIZE) != 0) {
+            record.state = WindowSnapState::Maximized;
+            record.last_applied_snapped_rect = {};
+            continue;
+        }
+        // Do NOT call SyncLiveWindowState() here: display unplug / resolution / DPI /
+        // work-area changes legitimately shift window rects > 24px before this runs,
+        // whereas manual user drags/resizes are already tracked by EVENT_SYSTEM_MOVESIZEEND.
+        if (!IsSnappedQuadrantState(record.state)) {
             continue;
         }
 

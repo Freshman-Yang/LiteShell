@@ -33,6 +33,75 @@ namespace {
     return std::wstring(str.substr(first, last - first));
 }
 
+struct CellContentLayout {
+    float base_icon_size = StartPinnedGridView::kIconSizeDip;
+    float icon_top_offset = 6.0f;
+    float icon_label_gap = StartPinnedGridView::kIconLabelGapDip;
+    float label_top = 0.0f;
+    float label_h = 0.0f;
+};
+
+[[nodiscard]] CellContentLayout ComputeCellContentLayout(const RectF& cell_rect_dip) noexcept {
+    CellContentLayout out{};
+    const float cell_h = (std::max)(1.0f, cell_rect_dip.Height());
+    const float inner_h = (std::max)(0.0f, cell_h - StartPinnedGridView::kCellInsetVerticalDip * 2.0f);
+    out.icon_label_gap = (cell_h < 64.0f) ? 3.0f : StartPinnedGridView::kIconLabelGapDip;
+    const float target_label_h = (cell_h >= 72.0f) ? 32.0f : 16.0f;
+    out.base_icon_size = std::clamp(
+        StartPinnedGridView::kIconSizeDip,
+        18.0f,
+        (std::max)(18.0f, inner_h - out.icon_label_gap - target_label_h));
+    const float min_top_offset = StartPinnedGridView::kCellInsetVerticalDip + 1.0f;
+    out.icon_top_offset = std::clamp(
+        (cell_h - out.base_icon_size - out.icon_label_gap - target_label_h) * 0.5f + 2.0f,
+        min_top_offset,
+        14.0f);
+    out.label_top = cell_rect_dip.top + out.icon_top_offset + out.base_icon_size + out.icon_label_gap;
+    const float avail_label_h = (std::max)(
+        0.0f,
+        cell_rect_dip.bottom - StartPinnedGridView::kCellInsetVerticalDip - out.label_top);
+    out.label_h = (std::min)(avail_label_h, 32.0f);
+    return out;
+}
+
+struct PaginationDotWindow {
+    size_t start_page = 0;
+    size_t visible_count = 0;
+    float start_y = 0.0f;
+    float spacing = 14.0f;
+    bool has_more_before = false;
+    bool has_more_after = false;
+};
+
+[[nodiscard]] PaginationDotWindow ComputePaginationDotWindow(
+    const RectF& strip,
+    size_t page_count,
+    size_t current_page) noexcept {
+    PaginationDotWindow w{};
+    if (page_count <= 1 || strip.IsEmpty()) {
+        return w;
+    }
+    constexpr float kDotSpacingDip = 14.0f;
+    constexpr float kStripPadYDip = 6.0f;
+    const float avail_h = (std::max)(kDotSpacingDip, strip.Height() - kStripPadYDip * 2.0f);
+    const size_t max_visible = (std::max)(
+        size_t{1},
+        static_cast<size_t>(std::floor(avail_h / kDotSpacingDip)));
+    w.visible_count = (std::min)(page_count, max_visible);
+    w.spacing = kDotSpacingDip;
+    if (page_count > w.visible_count) {
+        const size_t half = w.visible_count / 2;
+        if (current_page > half) {
+            w.start_page = (std::min)(current_page - half, page_count - w.visible_count);
+        }
+        w.has_more_before = (w.start_page > 0);
+        w.has_more_after = (w.start_page + w.visible_count < page_count);
+    }
+    const float total_h = static_cast<float>(w.visible_count) * w.spacing;
+    w.start_y = strip.Center().y - total_h * 0.5f;
+    return w;
+}
+
 } // namespace
 
 StartPinnedGridView::StartPinnedGridView() {
@@ -73,11 +142,16 @@ void StartPinnedGridView::BindServices(
 void StartPinnedGridView::SetGridDimensions(int32_t columns, int32_t rows) {
     const int32_t clamped_cols = std::clamp(columns, 1, 12);
     const int32_t clamped_rows = std::clamp(rows, 1, 12);
-    if (columns_ == clamped_cols && rows_ == clamped_rows) {
+    const float vp_h = GetGridViewportRectLocal().Height();
+    const int32_t effective_rows = (vp_h > 1.0f)
+        ? std::clamp(static_cast<int32_t>(std::floor(vp_h / kMinCellHeightDip)), 1, clamped_rows)
+        : clamped_rows;
+    if (columns_ == clamped_cols && configured_rows_ == clamped_rows && rows_ == effective_rows) {
         return;
     }
     columns_ = clamped_cols;
-    rows_ = clamped_rows;
+    configured_rows_ = clamped_rows;
+    rows_ = effective_rows;
     SetCurrentPage(current_page_, false);
     Invalidate();
 }
@@ -709,7 +783,21 @@ PointI StartPinnedGridView::GetItemCellScreenCenter(size_t item_index) const noe
 void StartPinnedGridView::Arrange(const RectF& final_rect_dip) {
     SetBounds(final_rect_dip);
     const float viewport_h = GetGridViewportRectLocal().Height();
-    if (page_anim_handle_ == ui::kInvalidAnimationHandle) {
+    const int32_t effective_rows = (viewport_h > 1.0f)
+        ? std::clamp(static_cast<int32_t>(std::floor(viewport_h / kMinCellHeightDip)), 1, configured_rows_)
+        : configured_rows_;
+    if (rows_ != effective_rows) {
+        rows_ = effective_rows;
+        const size_t max_page = (GetPageCount() > 0) ? (GetPageCount() - 1) : 0;
+        if (current_page_ > max_page) {
+            current_page_ = max_page;
+        }
+        if (GetHost() != nullptr && page_anim_handle_ != ui::kInvalidAnimationHandle) {
+            GetHost()->GetAnimations().Cancel(page_anim_handle_, false);
+            page_anim_handle_ = ui::kInvalidAnimationHandle;
+        }
+        page_scroll_offset_dip_ = static_cast<float>(current_page_) * viewport_h;
+    } else if (page_anim_handle_ == ui::kInvalidAnimationHandle) {
         page_scroll_offset_dip_ = static_cast<float>(current_page_) * viewport_h;
     }
     if (IsInlineRenaming()) {
@@ -1345,20 +1433,18 @@ std::optional<size_t> StartPinnedGridView::HitTestPaginationDotAtLocalPoint(
         return std::nullopt;
     }
 
-    constexpr float kDotSpacingDip = 14.0f;
-    const float total_h = static_cast<float>(page_count) * kDotSpacingDip;
-    const float start_y = strip.Center().y - total_h * 0.5f;
-
-    for (size_t i = 0; i < page_count; ++i) {
-        const float dot_cy = start_y + (static_cast<float>(i) + 0.5f) * kDotSpacingDip;
+    const PaginationDotWindow win = ComputePaginationDotWindow(strip, page_count, current_page_);
+    for (size_t k = 0; k < win.visible_count; ++k) {
+        const size_t page_idx = win.start_page + k;
+        const float dot_cy = win.start_y + (static_cast<float>(k) + 0.5f) * win.spacing;
         const RectF dot_hit_box{
             strip.left,
-            dot_cy - kDotSpacingDip * 0.5f,
+            dot_cy - win.spacing * 0.5f,
             strip.right,
-            dot_cy + kDotSpacingDip * 0.5f,
+            dot_cy + win.spacing * 0.5f,
         };
         if (dot_hit_box.Contains(local_pos_dip)) {
-            return i;
+            return page_idx;
         }
     }
     return std::nullopt;
@@ -1547,18 +1633,11 @@ void StartPinnedGridView::UpdateInlineEditBounds() {
         return;
     }
     const RectF cell_rc = GetItemCellRectLocal(*renaming_index_);
-    const float base_icon_size = std::clamp(
-        kIconSizeDip,
-        24.0f,
-        (std::max)(24.0f, cell_rc.Height() - 40.0f));
-    const float icon_top_offset = std::clamp(
-        (cell_rc.Height() - base_icon_size - kIconLabelGapDip - 32.0f) * 0.5f + 3.0f,
-        6.0f,
-        14.0f);
-    const float edit_h = 24.0f;
-    const float edit_top = (std::min)(
-        cell_rc.top + icon_top_offset + base_icon_size + kIconLabelGapDip,
-        cell_rc.bottom - edit_h - kCellInsetVerticalDip);
+    const CellContentLayout cell_layout = ComputeCellContentLayout(cell_rc);
+    const float edit_h = (std::min)(24.0f, (std::max)(18.0f, cell_rc.Height() - kCellInsetVerticalDip * 2.0f));
+    const float edit_top = (std::max)(
+        cell_rc.top + kCellInsetVerticalDip,
+        (std::min)(cell_layout.label_top, cell_rc.bottom - edit_h - kCellInsetVerticalDip));
     const RectF edit_rc{
         cell_rc.left + kCellInsetHorizontalDip,
         edit_top,
@@ -1829,18 +1908,12 @@ void StartPinnedGridView::PaintGridCell(
     }
 
     // 1. Render 36 DIP Crisp Icon (balanced for 6x6 Start Menu grid, strictly without shortcut arrow)
-    const float base_icon_size = std::clamp(
-        kIconSizeDip,
-        24.0f,
-        (std::max)(24.0f, cell_rect_dip.Height() - 40.0f));
+    const CellContentLayout cell_layout = ComputeCellContentLayout(cell_rect_dip);
+    const float base_icon_size = cell_layout.base_icon_size;
     const float icon_scale = is_pressed ? 0.92f : 1.0f;
     const float draw_icon_size = base_icon_size * icon_scale;
     const float icon_cx = cell_rect_dip.Center().x;
-    const float icon_top_offset = std::clamp(
-        (cell_rect_dip.Height() - base_icon_size - kIconLabelGapDip - 32.0f) * 0.5f + 3.0f,
-        6.0f,
-        14.0f);
-    const float icon_cy = cell_rect_dip.top + icon_top_offset + base_icon_size * 0.5f;
+    const float icon_cy = cell_rect_dip.top + cell_layout.icon_top_offset + base_icon_size * 0.5f;
     const RectF icon_rc{
         icon_cx - draw_icon_size * 0.5f,
         icon_cy - draw_icon_size * 0.5f,
@@ -1901,11 +1974,16 @@ void StartPinnedGridView::PaintGridCell(
     }
 
     const float label_max_w = (std::max)(24.0f, cell_rect_dip.Width() - 12.0f);
-    const float label_top = cell_rect_dip.top + icon_top_offset + base_icon_size + kIconLabelGapDip;
-    const float label_h = std::clamp(
-        cell_rect_dip.bottom - label_top - kCellInsetVerticalDip - 1.0f,
-        16.0f,
-        32.0f);
+    const float label_top = cell_layout.label_top;
+    const float label_h = cell_layout.label_h;
+    if (label_h < 10.0f) {
+        return;
+    }
+
+    const uint32_t max_lines = (label_h >= 28.0f) ? 2u : 1u;
+    const DWRITE_WORD_WRAPPING wrapping = (max_lines == 1u)
+        ? DWRITE_WORD_WRAPPING_NO_WRAP
+        : DWRITE_WORD_WRAPPING_EMERGENCY_BREAK;
 
     if (auto* wrap_fmt = ctx.brushes->GetOrCreateTextFormat(
             L"Segoe UI Variable Text",
@@ -1914,13 +1992,58 @@ void StartPinnedGridView::PaintGridCell(
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-            DWRITE_WORD_WRAPPING_WRAP)) {
-        if (auto layout = ctx.brushes->CreateTextLayout(
-                item.name,
-                wrap_fmt,
-                label_max_w,
-                label_h,
-                true)) {
+            wrapping)) {
+        auto layout = ctx.brushes->CreateTextLayout(
+            item.name,
+            wrap_fmt,
+            label_max_w,
+            label_h,
+            true);
+        if (layout && max_lines == 2u) {
+            DWRITE_LINE_METRICS line_metrics[4]{};
+            UINT32 line_count = 0;
+            const HRESULT lm_hr = layout->GetLineMetrics(line_metrics, 4, &line_count);
+            if ((SUCCEEDED(lm_hr) || lm_hr == E_NOT_SUFFICIENT_BUFFER) && line_count > 2u) {
+                size_t keep = static_cast<size_t>(line_metrics[0].length) +
+                              static_cast<size_t>(line_metrics[1].length);
+                keep = (std::min)(keep, item.name.size());
+                while (keep > 0 && std::iswspace(item.name[keep - 1]) != 0) {
+                    --keep;
+                }
+                while (keep > 0) {
+                    // Avoid splitting a UTF-16 surrogate pair
+                    if (keep < item.name.size() &&
+                        item.name[keep - 1] >= 0xD800 && item.name[keep - 1] <= 0xDBFF) {
+                        --keep;
+                    }
+                    std::wstring truncated;
+                    truncated.reserve(keep + 1);
+                    truncated.append(item.name.data(), keep);
+                    truncated.push_back(L'\x2026');
+                    auto candidate = ctx.brushes->CreateTextLayout(
+                        truncated,
+                        wrap_fmt,
+                        label_max_w,
+                        label_h,
+                        true);
+                    if (!candidate) {
+                        break;
+                    }
+                    DWRITE_LINE_METRICS cand_metrics[4]{};
+                    UINT32 cand_lines = 0;
+                    const HRESULT cand_hr = candidate->GetLineMetrics(cand_metrics, 4, &cand_lines);
+                    if (SUCCEEDED(cand_hr) && cand_lines <= 2u) {
+                        layout = std::move(candidate);
+                        break;
+                    }
+                    --keep;
+                    while (keep > 0 && std::iswspace(item.name[keep - 1]) != 0) {
+                        --keep;
+                    }
+                }
+            }
+        }
+        if (layout) {
             ColorRgba txt_col = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
             txt_col.a *= ctx.accumulated_opacity;
             if (auto* txt_br = ctx.brushes->GetOrCreateSolidBrush(txt_col)) {
@@ -1928,7 +2051,7 @@ void StartPinnedGridView::PaintGridCell(
                     D2D1::Point2F(cell_rect_dip.left + 6.0f, label_top),
                     layout.Get(),
                     txt_br,
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
         }
     }
@@ -1941,21 +2064,28 @@ void StartPinnedGridView::PaintPaginationDots(const PaintContext& ctx) {
     }
 
     const RectF strip = GetPaginationStripRectLocal();
-    constexpr float kDotSpacingDip = 14.0f;
-    const float total_h = static_cast<float>(page_count) * kDotSpacingDip;
-    const float start_y = strip.Center().y - total_h * 0.5f;
+    if (strip.IsEmpty()) {
+        return;
+    }
+
+    const PaginationDotWindow win = ComputePaginationDotWindow(strip, page_count, current_page_);
     const float cx = strip.Center().x;
 
-    for (size_t i = 0; i < page_count; ++i) {
-        const float cy = start_y + (static_cast<float>(i) + 0.5f) * kDotSpacingDip;
+    core::PushPixelSnappedClip(ctx.dc, strip, ctx.scale_factor);
+    for (size_t k = 0; k < win.visible_count; ++k) {
+        const size_t i = win.start_page + k;
+        const float cy = win.start_y + (static_cast<float>(k) + 0.5f) * win.spacing;
         const bool is_active = (i == current_page_);
         const bool is_hovered = (hovered_dot_page_ == i) ||
                                 ((is_dragging_item_ || is_external_dragging_ || is_ole_reorder_dragging_) &&
                                  cross_page_hover_kind_ == CrossPageHoverKind::SpecificDot &&
                                  cross_page_hover_dot_target_ == i);
+        const bool is_overflow_edge =
+            !is_active && !is_hovered &&
+            ((k == 0 && win.has_more_before) || (k + 1 == win.visible_count && win.has_more_after));
 
-        const float half_w = is_active ? 3.0f : (is_hovered ? 3.0f : 2.2f);
-        const float half_h = is_active ? 6.0f : (is_hovered ? 3.5f : 2.2f);
+        const float half_w = is_active ? 3.0f : (is_hovered ? 3.0f : (is_overflow_edge ? 1.5f : 2.2f));
+        const float half_h = is_active ? 6.0f : (is_hovered ? 3.5f : (is_overflow_edge ? 1.5f : 2.2f));
         const D2D1_ROUNDED_RECT pill = D2D1::RoundedRect(
             D2D1::RectF(cx - half_w, cy - half_h, cx + half_w, cy + half_h),
             half_w,
@@ -1968,6 +2098,7 @@ void StartPinnedGridView::PaintPaginationDots(const PaintContext& ctx) {
                                                  : ThemeBrushRole::TextSecondary);
         ctx.dc->FillRoundedRectangle(pill, brush);
     }
+    ctx.dc->PopAxisAlignedClip();
 }
 
 } // namespace liteshell::modules

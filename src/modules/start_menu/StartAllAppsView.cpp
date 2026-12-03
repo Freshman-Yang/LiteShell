@@ -1083,32 +1083,92 @@ int32_t StartAllAppsView::HitTestRowAt(PointF local_pos_dip) const noexcept {
     return -1;
 }
 
+namespace {
+
+struct JumpGridLayout {
+    static constexpr int32_t kCols = 4;
+    static constexpr int32_t kRows = 7;
+
+    float origin_x = 0.0f;
+    float origin_y = 0.0f;
+    float tile_w = 72.0f;
+    float tile_h = 48.0f;
+    float gap_x = 8.0f;
+    float gap_y = 8.0f;
+    float font_size = 18.0f;
+    float corner_radius = 6.0f;
+    bool valid = false;
+};
+
+[[nodiscard]] JumpGridLayout ComputeJumpGridLayout(const RectF& local) noexcept {
+    JumpGridLayout out{};
+    if (local.IsEmpty()) {
+        return out;
+    }
+
+    constexpr float kNominalTileW = 72.0f;
+    constexpr float kNominalTileH = 48.0f;
+    constexpr float kNominalGap = 8.0f;
+    constexpr float kPadX = 16.0f;
+    constexpr float kPadY = 10.0f;
+
+    const float nominal_w = JumpGridLayout::kCols * kNominalTileW + (JumpGridLayout::kCols - 1) * kNominalGap;
+    const float nominal_h = JumpGridLayout::kRows * kNominalTileH + (JumpGridLayout::kRows - 1) * kNominalGap;
+
+    const float avail_w = (local.Width() > kPadX * 2.0f + 40.0f) ? (local.Width() - kPadX * 2.0f) : local.Width();
+    const float avail_h = (local.Height() > kPadY * 2.0f + 40.0f) ? (local.Height() - kPadY * 2.0f) : local.Height();
+
+    if (avail_w >= nominal_w) {
+        out.tile_w = kNominalTileW;
+        out.gap_x = kNominalGap;
+    } else {
+        out.gap_x = std::clamp(avail_w / 39.0f, 2.0f, kNominalGap);
+        out.tile_w = (std::max)(12.0f, (avail_w - (JumpGridLayout::kCols - 1) * out.gap_x) / JumpGridLayout::kCols);
+    }
+
+    if (avail_h >= nominal_h) {
+        out.tile_h = kNominalTileH;
+        out.gap_y = kNominalGap;
+    } else {
+        out.gap_y = std::clamp(avail_h / 48.0f, 2.0f, kNominalGap);
+        out.tile_h = (std::max)(12.0f, (avail_h - (JumpGridLayout::kRows - 1) * out.gap_y) / JumpGridLayout::kRows);
+    }
+
+    const float grid_w = JumpGridLayout::kCols * out.tile_w + (JumpGridLayout::kCols - 1) * out.gap_x;
+    const float grid_h = JumpGridLayout::kRows * out.tile_h + (JumpGridLayout::kRows - 1) * out.gap_y;
+    out.origin_x = (std::max)(local.left, local.left + (local.Width() - grid_w) * 0.5f);
+    out.origin_y = (std::max)(local.top, local.top + (local.Height() - grid_h) * 0.5f);
+    out.font_size = std::clamp((std::min)(out.tile_h * 0.42f, out.tile_w * 0.35f), 11.0f, 18.0f);
+    out.corner_radius = std::clamp(out.tile_h * 0.125f, 3.0f, 6.0f);
+    out.valid = true;
+    return out;
+}
+
+} // namespace
+
 RectF StartAllAppsView::GetJumpTileRect(int32_t tile_index) const noexcept {
     const RectF local = GetLocalBounds();
     if (tile_index < 0 || tile_index >= 27 || local.IsEmpty()) {
         return RectF{};
     }
-    constexpr int32_t kCols = 4;
-    constexpr int32_t kRows = 7;
-    constexpr float kTileW = 72.0f;
-    constexpr float kTileH = 48.0f;
-    constexpr float kGap = 8.0f;
+    const JumpGridLayout gl = ComputeJumpGridLayout(local);
+    if (!gl.valid) {
+        return RectF{};
+    }
 
-    const float grid_w = kCols * kTileW + (kCols - 1) * kGap;
-    const float grid_h = kRows * kTileH + (kRows - 1) * kGap;
-    const float origin_x = local.left + (local.Width() - grid_w) * 0.5f;
-    const float origin_y = local.top + (local.Height() - grid_h) * 0.5f;
-
-    const int32_t col = tile_index % kCols;
-    const int32_t row = tile_index / kCols;
+    const int32_t col = tile_index % JumpGridLayout::kCols;
+    const int32_t row = tile_index / JumpGridLayout::kCols;
     return RectF::FromXYWH(
-        origin_x + col * (kTileW + kGap),
-        origin_y + row * (kTileH + kGap),
-        kTileW,
-        kTileH);
+        gl.origin_x + col * (gl.tile_w + gl.gap_x),
+        gl.origin_y + row * (gl.tile_h + gl.gap_y),
+        gl.tile_w,
+        gl.tile_h);
 }
 
 int32_t StartAllAppsView::HitTestJumpTileAt(PointF local_pos_dip) const noexcept {
+    if (!GetLocalBounds().Contains(local_pos_dip)) {
+        return -1;
+    }
     for (int32_t i = 0; i < 27; ++i) {
         if (GetJumpTileRect(i).Contains(local_pos_dip)) {
             return i;
@@ -1458,9 +1518,15 @@ void StartAllAppsView::PaintListView(const ui::PaintContext& ctx) {
 }
 
 void StartAllAppsView::PaintJumpOverlay(const ui::PaintContext& ctx) {
+    const RectF local = GetLocalBounds();
+    const JumpGridLayout gl = ComputeJumpGridLayout(local);
+    if (!gl.valid) {
+        return;
+    }
+
     auto fmt = ctx.brushes->GetOrCreateTextFormat(
         L"Segoe UI Variable Text",
-        18.0f,
+        gl.font_size,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         DWRITE_FONT_STYLE_NORMAL,
         DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1471,6 +1537,7 @@ void StartAllAppsView::PaintJumpOverlay(const ui::PaintContext& ctx) {
     auto* hover_br = ctx.brushes->GetBrush(core::ThemeBrushRole::HoverOverlay);
     auto* press_br = ctx.brushes->GetBrush(core::ThemeBrushRole::PressedOverlay);
 
+    core::PushPixelSnappedClip(ctx.dc, local, ctx.scale_factor);
     for (int32_t i = 0; i < 27; ++i) {
         const RectF tile_rc = GetJumpTileRect(i);
         const bool available = (bucket_row_index_[static_cast<size_t>(i)] >= 0);
@@ -1486,7 +1553,7 @@ void StartAllAppsView::PaintJumpOverlay(const ui::PaintContext& ctx) {
                 ctx.dc->FillRoundedRectangle(
                     D2D1::RoundedRect(
                         D2D1::RectF(tile_rc.left, tile_rc.top, tile_rc.right, tile_rc.bottom),
-                        6.0f, 6.0f),
+                        gl.corner_radius, gl.corner_radius),
                     bg);
             }
         }
@@ -1501,11 +1568,12 @@ void StartAllAppsView::PaintJumpOverlay(const ui::PaintContext& ctx) {
                         D2D1::Point2F(tile_rc.left, tile_rc.top),
                         layout.Get(),
                         fg,
-                        D2D1_DRAW_TEXT_OPTIONS_NONE);
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
             }
         }
     }
+    ctx.dc->PopAxisAlignedClip();
 }
 
 void StartAllAppsView::PaintScrollBar(const ui::PaintContext& ctx) {

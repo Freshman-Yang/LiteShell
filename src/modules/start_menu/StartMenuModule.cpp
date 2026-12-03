@@ -737,19 +737,20 @@ protected:
         return os::Win32Window::HandleMessage(msg, wparam, lparam);
     }
 
-    void OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) override {
-        os::Win32Window::OnDpiChanged(new_dpi, suggested_rect);
-        widget_host_.SetDpi(new_dpi);
-        if (surface_.IsValid()) {
-            const SizeI client_px = GetClientSizePx();
-            (void)surface_.Resize(
-                (std::max)(1, client_px.width),
-                (std::max)(1, client_px.height),
-                new_dpi);
-            UpdateRootLayout();
-            if (is_visible_ || is_closing_anim_) {
-                RenderFrameIfNeeded();
-            }
+    void OnDpiChanged(uint32_t new_dpi, const RectI& /*suggested_rect*/) override {
+        if (is_repositioning_) {
+            // Suppress Win32Window::OnDpiChanged's suggested_rect override while
+            // RepositionOnMonitor is explicitly placing the window on a new-DPI monitor.
+            widget_host_.SetDpi(new_dpi);
+            return;
+        }
+
+        const HMONITOR mon = (active_monitor_ != nullptr)
+            ? active_monitor_
+            : (GetHwnd() != nullptr ? ::MonitorFromWindow(GetHwnd(), MONITOR_DEFAULTTONEAREST) : nullptr);
+        RepositionOnMonitor(mon, new_dpi);
+        if (is_visible_ || is_closing_anim_) {
+            RenderFrameIfNeeded();
         }
     }
 
@@ -1674,9 +1675,11 @@ private:
         }
     }
 
-    void RepositionOnMonitor(HMONITOR monitor) {
+    void RepositionOnMonitor(HMONITOR monitor, uint32_t dpi_override = 0) {
         const HMONITOR mon = ResolveTargetMonitor(monitor);
-        const uint32_t dpi = os::Win32Window::GetDpiForMonitorSafe(mon);
+        const uint32_t dpi = (dpi_override > 0)
+            ? dpi_override
+            : os::Win32Window::GetDpiForMonitorSafe(mon);
 
         RectI mon_rect{0, 0, 1920, 1080};
         RectI work_rect{0, 0, 1920, 1032};
@@ -1684,9 +1687,11 @@ private:
         bool found_in_mgr = false;
         if (ctx_.workAreaMgr != nullptr) {
             if (const os::MonitorInfo* info = ctx_.workAreaMgr->FindMonitor(mon)) {
-                mon_rect = info->monitor_rect;
-                work_rect = info->work_area_rect;
-                found_in_mgr = true;
+                if (dpi_override == 0 || info->dpi == dpi) {
+                    mon_rect = info->monitor_rect;
+                    work_rect = info->work_area_rect;
+                    found_in_mgr = true;
+                }
             }
         }
 
@@ -1714,11 +1719,30 @@ private:
             alignment,
             taskbar_height_dip);
         target_bounds_px_ = target_bounds;
-        SetBounds(target_bounds, SWP_NOACTIVATE | SWP_NOZORDER);
+
+        {
+            struct RepositionGuard {
+                bool& flag;
+                explicit RepositionGuard(bool& f) noexcept : flag(f) { flag = true; }
+                ~RepositionGuard() noexcept { flag = false; }
+            } guard(is_repositioning_);
+
+            SetBounds(target_bounds, SWP_NOACTIVATE | SWP_NOZORDER);
+            if (GetWindowBounds() != target_bounds) {
+                SetBounds(target_bounds, SWP_NOACTIVATE | SWP_NOZORDER);
+            }
+        }
 
         widget_host_.SetDpi(dpi);
-        if (surface_.GetSizePx() != target_bounds.Size() || surface_.GetDpi() != dpi) {
-            (void)surface_.Resize(target_bounds.Width(), target_bounds.Height(), dpi);
+        if (surface_.IsValid()) {
+            const SizeI client_px = GetClientSizePx();
+            const int32_t surf_w = (client_px.width > 0) ? client_px.width : (std::max)(1, target_bounds.Width());
+            const int32_t surf_h = (client_px.height > 0) ? client_px.height : (std::max)(1, target_bounds.Height());
+            if (surface_.GetSizePx().width != surf_w ||
+                surface_.GetSizePx().height != surf_h ||
+                surface_.GetDpi() != dpi) {
+                (void)surface_.Resize(surf_w, surf_h, dpi);
+            }
         }
         UpdateRootLayout();
     }
@@ -2653,6 +2677,7 @@ private:
     bool in_focus_mode_transition_ = false;
     bool pending_restore_foreground_ = false;
     RectI target_bounds_px_{};
+    bool is_repositioning_ = false;
     bool cross_page_timer_active_ = false;
     bool touch_hold_timer_active_ = false;
     bool drag_watch_timer_active_ = false;
