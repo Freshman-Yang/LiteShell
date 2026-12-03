@@ -95,6 +95,7 @@ public:
 
     void SelectAll();
     void ClearSelection();
+    void InvertSelection();
     [[nodiscard]] ViewportSelectionSummary ComputeSelectionSummary() const;
 
     void OpenToolbarActionsMenu(const ui::PopupMenuPlacement& placement);
@@ -105,6 +106,16 @@ public:
     }
     void SetOnSortChanged(SortChangedCallback cb) {
         on_sort_changed_ = std::move(cb);
+    }
+    void SetChromeVisibilityHooks(
+        std::function<bool()> is_cmd_bar_visible,
+        std::function<bool()> is_nav_pane_visible,
+        std::function<void(bool)> on_toggle_cmd_bar,
+        std::function<void(bool)> on_toggle_nav_pane) {
+        is_command_bar_visible_ = std::move(is_cmd_bar_visible);
+        is_nav_pane_visible_ = std::move(is_nav_pane_visible);
+        on_toggle_command_bar_ = std::move(on_toggle_cmd_bar);
+        on_toggle_nav_pane_ = std::move(on_toggle_nav_pane);
     }
 
     void SetEmbeddedActionToolbarVisible(bool visible);
@@ -220,6 +231,10 @@ private:
     bool embedded_toolbar_visible_ = true;
     SelectionSummaryCallback on_selection_summary_;
     SortChangedCallback on_sort_changed_;
+    std::function<bool()> is_command_bar_visible_;
+    std::function<bool()> is_nav_pane_visible_;
+    std::function<void(bool)> on_toggle_command_bar_;
+    std::function<void(bool)> on_toggle_nav_pane_;
 };
 
 } // namespace liteshell::modules::file_manager

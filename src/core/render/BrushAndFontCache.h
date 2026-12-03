@@ -91,6 +91,7 @@ enum class FluentIconGlyph : wchar_t {
     ArrowDown          = 0xE74B,
     ArrowLeft          = 0xE72B,
     ArrowRight         = 0xE72A,
+    Eject              = 0xF847,
     ChromeMinimize     = 0xE921,
     ChromeMaximize     = 0xE922,
     ChromeRestore      = 0xE923,
@@ -170,6 +171,7 @@ enum class FluentIconGlyph : wchar_t {
     ViewList           = 0xE8FD,
     PreviewPane        = 0xE89F,
     Terminal           = 0xE756,
+    ZipFolder          = 0xF012, // Win11 Segoe Fluent Icons compressed archive / zip folder
 
     // Plugins & Status Badges
     ClipboardList      = 0xF0E3,

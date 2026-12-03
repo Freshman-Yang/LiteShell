@@ -1210,6 +1210,23 @@ void RecycleBinView::ClearSelection() {
     }
 }
 
+void RecycleBinView::InvertSelection() {
+    if (items_.empty()) {
+        return;
+    }
+    std::unordered_set<uint64_t> next_selected;
+    next_selected.reserve(items_.size() > selected_hashes_.size() ? (items_.size() - selected_hashes_.size()) : 0);
+    for (const auto& item : items_) {
+        if (!selected_hashes_.contains(item.id_hash)) {
+            next_selected.insert(item.id_hash);
+        }
+    }
+    selected_hashes_ = std::move(next_selected);
+    UpdateToolbarButtonsState();
+    NotifySelectionSummary();
+    Invalidate();
+}
+
 ViewportSelectionSummary RecycleBinView::ComputeSelectionSummary() const {
     ViewportSelectionSummary summary;
     summary.total_items = items_.size();
@@ -2351,6 +2368,28 @@ void RecycleBinView::HandleItemContextMenu(
             details_it.is_enabled = false;
             view_sub.submenu_items.push_back(std::move(details_it));
 
+            if (on_toggle_nav_pane_ || on_toggle_command_bar_) {
+                view_sub.submenu_items.push_back(ui::PopupMenuItem::Separator());
+                if (on_toggle_nav_pane_) {
+                    const bool cur_nav = is_nav_pane_visible_ ? is_nav_pane_visible_() : true;
+                    ui::PopupMenuItem nav_it{};
+                    nav_it.label = is_en ? L"Navigation pane" : ZhUiC(L"导航窗格");
+                    nav_it.is_checked = cur_nav;
+                    auto cb = on_toggle_nav_pane_;
+                    nav_it.on_invoke = [cb, next = !cur_nav]() { cb(next); };
+                    view_sub.submenu_items.push_back(std::move(nav_it));
+                }
+                if (on_toggle_command_bar_) {
+                    const bool cur_cmd = is_command_bar_visible_ ? is_command_bar_visible_() : true;
+                    ui::PopupMenuItem cmd_it{};
+                    cmd_it.label = is_en ? L"Command bar" : ZhUiC(L"命令栏");
+                    cmd_it.is_checked = cur_cmd;
+                    auto cb = on_toggle_command_bar_;
+                    cmd_it.on_invoke = [cb, next = !cur_cmd]() { cb(next); };
+                    view_sub.submenu_items.push_back(std::move(cmd_it));
+                }
+            }
+
             view_sub.submenu_items.push_back(ui::PopupMenuItem::Separator());
 
             ui::PopupMenuItem cb_it{};
@@ -2365,7 +2404,8 @@ void RecycleBinView::HandleItemContextMenu(
             view_sub.submenu_items.push_back(std::move(cb_it));
 
             ui::PopupMenuItem ext_it{};
-            ext_it.label = is_en ? L"Show file extensions" : ZhUiC(L"显示文件扩展名");
+            ext_it.label = is_en ? L"File name extensions" : ZhUiC(L"文件扩展名");
+            ext_it.shortcut_hint = L"Ctrl+Shift+E";
             ext_it.is_checked = show_ext;
             ext_it.on_invoke = [config_center]() {
                 if (config_center != nullptr) {
@@ -2377,7 +2417,8 @@ void RecycleBinView::HandleItemContextMenu(
             view_sub.submenu_items.push_back(std::move(ext_it));
 
             ui::PopupMenuItem hid_it{};
-            hid_it.label = is_en ? L"Show hidden items" : ZhUiC(L"显示隐藏的项目");
+            hid_it.label = is_en ? L"Hidden items" : ZhUiC(L"隐藏的项目");
+            hid_it.shortcut_hint = L"Ctrl+Shift+H";
             hid_it.is_checked = show_hid;
             hid_it.on_invoke = [config_center]() {
                 if (config_center != nullptr) {

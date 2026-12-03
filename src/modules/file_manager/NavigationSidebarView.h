@@ -112,6 +112,10 @@ public:
     void SetOnBeforeEjectDrive(BeforeEjectDriveCallback callback) {
         on_before_eject_drive_ = std::move(callback);
     }
+    void SetOnBeforeFormatDrive(BeforeEjectDriveCallback callback) {
+        on_before_format_drive_ = std::move(callback);
+    }
+    void EjectRemovableDriveAsync(wchar_t drive_letter);
 
     // Widget overrides
     [[nodiscard]] ui::CursorType GetCursorAt(PointF local_pos_dip) const noexcept override;
@@ -170,7 +174,6 @@ private:
     [[nodiscard]] std::optional<size_t> HitTestEntryIndex(PointF local_pos_dip) const noexcept;
     [[nodiscard]] bool BeginInlineRenameForEntry(const SidebarEntry& entry);
     void ShowEntryContextMenu(size_t entry_index, PointI screen_pt);
-    void EjectRemovableDriveAsync(wchar_t drive_letter);
     void DisconnectNetworkDriveAsync(wchar_t drive_letter);
     void CommitDriveVolumeRenameAsync(wchar_t drive_letter, std::wstring new_label);
 
@@ -216,6 +219,7 @@ private:
 
     NavigateCallback on_navigate_;
     BeforeEjectDriveCallback on_before_eject_drive_;
+    BeforeEjectDriveCallback on_before_format_drive_;
 };
 
 } // namespace liteshell::modules::file_manager

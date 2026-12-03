@@ -3335,6 +3335,26 @@ shell_view::ContextMenuCallbacks FileListViewport::BuildViewportContextMenuCallb
             }
         }
     };
+    if (on_toggle_command_bar_) {
+        cbs.on_toggle_command_bar = [weak_self](bool show) {
+            if (auto locked = weak_self.lock()) {
+                auto* self = static_cast<FileListViewport*>(locked.get());
+                if (self->on_toggle_command_bar_) {
+                    self->on_toggle_command_bar_(show);
+                }
+            }
+        };
+    }
+    if (on_toggle_nav_pane_) {
+        cbs.on_toggle_nav_pane = [weak_self](bool show) {
+            if (auto locked = weak_self.lock()) {
+                auto* self = static_cast<FileListViewport*>(locked.get());
+                if (self->on_toggle_nav_pane_) {
+                    self->on_toggle_nav_pane_(show);
+                }
+            }
+        };
+    }
     return cbs;
 }
 
@@ -3504,6 +3524,8 @@ void FileListViewport::HandleItemContextMenu(
             bg_state.is_desktop_background = false;
             bg_state.is_details_view = (view_mode_ == FileExplorerViewMode::Details);
             bg_state.icon_size_tier = MapViewModeToIconTier(view_mode_);
+            bg_state.show_command_bar = is_command_bar_visible_ ? is_command_bar_visible_() : true;
+            bg_state.show_nav_pane = is_nav_pane_visible_ ? is_nav_pane_visible_() : true;
             bg_state.sort_field = snapshot_->sort_field;
             bg_state.sort_ascending = snapshot_->sort_ascending;
 
@@ -3601,6 +3623,37 @@ void FileListViewport::ClearSelection() {
         NotifySelectionChanged();
         Invalidate();
     }
+}
+
+void FileListViewport::InvertSelection() {
+    CancelSlowRenameTimer();
+    if (!snapshot_) {
+        return;
+    }
+    const size_t vis_count = snapshot_->GetVisibleCount();
+    if (vis_count == 0) {
+        return;
+    }
+    std::unordered_set<uint64_t> next_selected;
+    next_selected.reserve(vis_count > selected_id_hashes_.size() ? (vis_count - selected_id_hashes_.size()) : 0);
+    uint64_t total_bytes = 0;
+    for (size_t i = 0; i < vis_count; ++i) {
+        const DirectoryEntry& e = snapshot_->GetSortedEntry(i);
+        if (!selected_id_hashes_.contains(e.id_hash)) {
+            next_selected.insert(e.id_hash);
+            if (!e.is_directory) {
+                total_bytes += e.file_size;
+            }
+        }
+    }
+    selected_id_hashes_ = std::move(next_selected);
+    cached_selected_files_bytes_ = total_bytes;
+    selection_summary_cache_valid_ = true;
+    last_selected_click_hash_ = 0;
+    last_selected_click_down_tick_ms_ = 0;
+    shift_range_active_ = false;
+    NotifySelectionChanged();
+    Invalidate();
 }
 
 std::vector<std::wstring> FileListViewport::GetSelectedPaths() const {
@@ -3866,6 +3919,32 @@ void FileListViewport::LaunchNewShortcutWizardInCurrentDirectory() {
     os::ProcessLauncher::LaunchAsync(std::move(req));
 }
 
+std::vector<ui::PopupMenuItem> FileListViewport::BuildNewItemMenuItems() {
+    if (context_menu_host_ == nullptr || !snapshot_ || snapshot_->is_zip_archive_view ||
+        snapshot_->is_search_result) {
+        return {};
+    }
+    std::wstring dir = os::FileSystemUtils::StripExtendedLengthPrefix(snapshot_->folder_path);
+    if (dir == shell_view::kVirtualPathDesktop && desktop_model_ != nullptr) {
+        dir = desktop_model_->GetPersonalDesktopPath().wstring();
+    }
+    if (dir.empty() || dir.starts_with(L"shell:") || dir.starts_with(L"::{")) {
+        return {};
+    }
+    HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+    std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+    auto on_created = [weak_self](const std::wstring& created_path) {
+        if (auto locked = weak_self.lock()) {
+            auto* self = static_cast<FileListViewport*>(locked.get());
+            self->pending_auto_rename_created_path_ = created_path;
+            if (self->on_refresh_requested_) {
+                self->on_refresh_requested_();
+            }
+        }
+    };
+    return context_menu_host_->BuildNewSubmenuItems(hwnd, dir, std::move(on_created));
+}
+
 void FileListViewport::CopySelectedToClipboard(bool is_cut) {
     if (file_op_engine_ == nullptr) {
         return;
@@ -3926,6 +4005,22 @@ void FileListViewport::CopySelectedPathsAsQuotedText() {
         HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
         (void)shell_view::FileOperationEngine::CopyQuotedPathsToClipboard(paths, hwnd);
     }
+}
+
+void FileListViewport::CopyCurrentFolderPathAsQuotedText() {
+    if (!snapshot_) {
+        return;
+    }
+    std::wstring dir = os::FileSystemUtils::StripExtendedLengthPrefix(snapshot_->folder_path);
+    if (dir == shell_view::kVirtualPathDesktop && desktop_model_ != nullptr) {
+        dir = desktop_model_->GetPersonalDesktopPath().wstring();
+    }
+    if (dir.empty() || dir.starts_with(L"shell:") || dir.starts_with(L"::{")) {
+        return;
+    }
+    HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+    const std::vector<std::wstring> single{dir};
+    (void)shell_view::FileOperationEngine::CopyQuotedPathsToClipboard(single, hwnd);
 }
 
 void FileListViewport::DeleteSelectedItems(bool permanent) {

@@ -2523,12 +2523,6 @@ private:
                         }
                     }
                     raw_bundle->window->UpdateStatusSummaryFromCustomView(summary);
-                    if (auto* addr_bar = raw_bundle->window->GetAddressBar()) {
-                        addr_bar->SetRecycleBinActionsState(
-                            true,
-                            summary.total_items > 0,
-                            summary.selected_count > 0);
-                    }
                 }
             });
 
@@ -2578,10 +2572,11 @@ private:
                     if (raw_bundle->preview_pane) {
                         raw_bundle->preview_pane->UnloadCurrentPreview();
                     }
-                    if (auto* addr_bar = wnd->GetAddressBar()) {
-                        addr_bar->SetRecycleBinActionsState(false, false, false);
-                    }
                     wnd->SetCustomCenterViewWidget(raw_bundle->this_pc_view);
+                    if (raw_bundle->this_pc_view) {
+                        wnd->UpdateStatusSummaryFromCustomView(
+                            raw_bundle->this_pc_view->ComputeSelectionSummary());
+                    }
                     raw_bundle->this_pc_view->RefreshDrivesAsync();
                     return true;
                 }
@@ -2590,20 +2585,14 @@ private:
                         raw_bundle->preview_pane->UnloadCurrentPreview();
                     }
                     wnd->SetCustomCenterViewWidget(raw_bundle->recycle_bin_view);
-                    if (auto* addr_bar = wnd->GetAddressBar(); addr_bar && raw_bundle->recycle_bin_view) {
-                        const auto sum = raw_bundle->recycle_bin_view->ComputeSelectionSummary();
-                        addr_bar->SetRecycleBinActionsState(
-                            true,
-                            sum.total_items > 0,
-                            sum.selected_count > 0);
+                    if (raw_bundle->recycle_bin_view) {
+                        wnd->UpdateStatusSummaryFromCustomView(
+                            raw_bundle->recycle_bin_view->ComputeSelectionSummary());
                     }
                     raw_bundle->recycle_bin_view->RefreshRecycleBinAsync();
                     return true;
                 }
 
-                if (auto* addr_bar = wnd->GetAddressBar()) {
-                    addr_bar->SetRecycleBinActionsState(false, false, false);
-                }
                 wnd->SetCustomCenterViewWidget(nullptr);
                 return false;
             });
@@ -2689,6 +2678,131 @@ private:
                 }
                 return std::nullopt;
             });
+
+        FileExplorerWindow::CustomViewCommandAdapter cmd_adapter{};
+        cmd_adapter.on_recycle_empty = [raw_bundle]() {
+            if (raw_bundle->recycle_bin_view) {
+                raw_bundle->recycle_bin_view->EmptyRecycleBinAsync();
+            }
+        };
+        cmd_adapter.on_recycle_restore = [raw_bundle](bool selected_only) {
+            if (raw_bundle->recycle_bin_view) {
+                if (selected_only) {
+                    raw_bundle->recycle_bin_view->RestoreSelectedItemsAsync();
+                } else {
+                    raw_bundle->recycle_bin_view->RestoreAllItemsAsync();
+                }
+            }
+        };
+        cmd_adapter.on_recycle_cut = [raw_bundle]() {
+            if (raw_bundle->recycle_bin_view) {
+                raw_bundle->recycle_bin_view->CutSelectedItemsToClipboard();
+            }
+        };
+        cmd_adapter.on_recycle_delete = [raw_bundle]() {
+            if (raw_bundle->recycle_bin_view) {
+                raw_bundle->recycle_bin_view->DeleteSelectedPermanentlyAsync();
+            }
+        };
+        cmd_adapter.on_recycle_select_all = [raw_bundle]() {
+            if (raw_bundle->recycle_bin_view) {
+                raw_bundle->recycle_bin_view->SelectAll();
+            }
+        };
+        cmd_adapter.on_recycle_clear_selection = [raw_bundle]() {
+            if (raw_bundle->recycle_bin_view) {
+                raw_bundle->recycle_bin_view->ClearSelection();
+            }
+        };
+        cmd_adapter.on_recycle_invert_selection = [raw_bundle]() {
+            if (raw_bundle->recycle_bin_view) {
+                raw_bundle->recycle_bin_view->InvertSelection();
+            }
+        };
+        cmd_adapter.get_recycle_sort = [raw_bundle]() -> std::pair<RecycleBinSortColumn, bool> {
+            if (raw_bundle->recycle_bin_view) {
+                return {
+                    raw_bundle->recycle_bin_view->GetSortColumn(),
+                    raw_bundle->recycle_bin_view->IsSortAscending()};
+            }
+            return {RecycleBinSortColumn::DateDeleted, false};
+        };
+        cmd_adapter.set_recycle_sort = [raw_bundle](RecycleBinSortColumn col, bool asc) {
+            if (raw_bundle->recycle_bin_view) {
+                raw_bundle->recycle_bin_view->SetSortOrder(col, asc);
+            }
+        };
+        cmd_adapter.can_rename_custom_selection = [raw_bundle]() -> bool {
+            return raw_bundle->this_pc_view && raw_bundle->this_pc_view->CanRenameSelectedDrive();
+        };
+        cmd_adapter.get_selected_ejectable_drive_letter = [raw_bundle]() -> wchar_t {
+            return raw_bundle->this_pc_view
+                ? raw_bundle->this_pc_view->GetSelectedEjectableDriveLetter()
+                : 0;
+        };
+        cmd_adapter.get_selected_formattable_drive_letter = [raw_bundle]() -> wchar_t {
+            return raw_bundle->this_pc_view
+                ? raw_bundle->this_pc_view->GetSelectedFormattableDriveLetter()
+                : 0;
+        };
+        cmd_adapter.is_drive_ejectable = [raw_bundle](wchar_t letter) -> bool {
+            if (raw_bundle->this_pc_view) {
+                return raw_bundle->this_pc_view->IsDriveEjectable(letter);
+            }
+            const wchar_t root[4]{static_cast<wchar_t>(::towupper(letter)), L':', L'\\', L'\0'};
+            const UINT dtype = ::GetDriveTypeW(root);
+            return dtype == DRIVE_REMOVABLE || dtype == DRIVE_CDROM;
+        };
+        cmd_adapter.eject_drive = [raw_bundle](wchar_t letter) {
+            if (raw_bundle->this_pc_view) {
+                raw_bundle->this_pc_view->EjectDriveSafelyAsync(letter);
+            } else if (raw_bundle->window && raw_bundle->window->GetSidebar()) {
+                raw_bundle->window->GetSidebar()->EjectRemovableDriveAsync(letter);
+            }
+        };
+        cmd_adapter.on_before_format_drive = [this](wchar_t letter) {
+            for (const auto& b : windows_) {
+                if (b && b->preview_pane) {
+                    b->preview_pane->UnloadIfUnderDrive(letter);
+                }
+            }
+        };
+        bundle->window->SetCustomViewCommandAdapter(std::move(cmd_adapter));
+
+        if (bundle->this_pc_view) {
+            bundle->this_pc_view->SetOnBeforeFormatDrive([this](wchar_t letter) {
+                for (const auto& b : windows_) {
+                    if (b && b->preview_pane) {
+                        b->preview_pane->UnloadIfUnderDrive(letter);
+                    }
+                }
+            });
+            bundle->this_pc_view->SetChromeVisibilityHooks(
+                [raw_bundle]() { return raw_bundle->window ? raw_bundle->window->IsCommandBarVisible() : true; },
+                [raw_bundle]() { return raw_bundle->window ? raw_bundle->window->IsNavPaneVisible() : true; },
+                [raw_bundle](bool show) {
+                    if (raw_bundle->window) raw_bundle->window->SetShowCommandBar(show);
+                },
+                [raw_bundle](bool show) {
+                    if (raw_bundle->window) raw_bundle->window->SetShowNavPane(show);
+                });
+        }
+        if (bundle->recycle_bin_view) {
+            bundle->recycle_bin_view->SetChromeVisibilityHooks(
+                [raw_bundle]() { return raw_bundle->window ? raw_bundle->window->IsCommandBarVisible() : true; },
+                [raw_bundle]() { return raw_bundle->window ? raw_bundle->window->IsNavPaneVisible() : true; },
+                [raw_bundle](bool show) {
+                    if (raw_bundle->window) raw_bundle->window->SetShowCommandBar(show);
+                },
+                [raw_bundle](bool show) {
+                    if (raw_bundle->window) raw_bundle->window->SetShowNavPane(show);
+                });
+            bundle->recycle_bin_view->SetOnSortChanged([raw_bundle](RecycleBinSortColumn, bool) {
+                if (raw_bundle->window) {
+                    raw_bundle->window->SyncCommandBarState();
+                }
+            });
+        }
 
         bundle->window->SetOnPreviewTargetChanged(
             [raw_bundle](const std::wstring& selected_path, bool pane_open) {
@@ -2853,6 +2967,13 @@ private:
         if (auto* sidebar = bundle->window->GetSidebar()) {
             sidebar->SetOnBeforeEjectDrive([this](wchar_t drive_letter) {
                 PrepareAllWindowsForDriveEject(drive_letter);
+            });
+            sidebar->SetOnBeforeFormatDrive([this](wchar_t letter) {
+                for (const auto& b : windows_) {
+                    if (b && b->preview_pane) {
+                        b->preview_pane->UnloadIfUnderDrive(letter);
+                    }
+                }
             });
         }
         if (auto* viewport = bundle->window->GetFileListViewport()) {
@@ -3396,6 +3517,7 @@ private:
                 bundle_to_close->search_engine->Shutdown();
             }
             if (bundle_to_close->window) {
+                bundle_to_close->window->SetCustomViewCommandAdapter({});
                 if (auto* addr_bar = bundle_to_close->window->GetAddressBar()) {
                     addr_bar->SetOnRecycleBinEmptyClicked(nullptr);
                     addr_bar->SetOnRecycleBinRestoreClicked(nullptr);
@@ -3403,17 +3525,21 @@ private:
             }
             if (bundle_to_close->recycle_bin_view) {
                 bundle_to_close->recycle_bin_view->SetOnSelectionSummaryChanged(nullptr);
+                bundle_to_close->recycle_bin_view->SetOnSortChanged(nullptr);
+                bundle_to_close->recycle_bin_view->SetChromeVisibilityHooks(nullptr, nullptr, nullptr, nullptr);
                 bundle_to_close->recycle_bin_view->Shutdown();
             }
             if (bundle_to_close->this_pc_view) {
                 bundle_to_close->this_pc_view->SetOnNavigateDrive(nullptr);
                 bundle_to_close->this_pc_view->SetOnSelectionSummaryChanged(nullptr);
                 bundle_to_close->this_pc_view->SetOnPrepareDriveEject(nullptr);
+                bundle_to_close->this_pc_view->SetChromeVisibilityHooks(nullptr, nullptr, nullptr, nullptr);
                 bundle_to_close->this_pc_view->Shutdown();
             }
             if (bundle_to_close->window) {
                 if (auto* viewport = bundle_to_close->window->GetFileListViewport()) {
                     viewport->SetOnBeforeFileMutation(nullptr);
+                    viewport->SetChromeVisibilityHooks(nullptr, nullptr, nullptr, nullptr);
                 }
                 bundle_to_close->window->CloseAndDestroy();
             }

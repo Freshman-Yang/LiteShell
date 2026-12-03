@@ -108,6 +108,9 @@ public:
     [[nodiscard]] const std::vector<QuickFolderTileEntry>& GetQuickFolders() const noexcept { return quick_folders_; }
     [[nodiscard]] ViewportSelectionSummary ComputeSelectionSummary() const;
     [[nodiscard]] bool CanRenameSelectedDrive() const noexcept;
+    [[nodiscard]] wchar_t GetSelectedEjectableDriveLetter() const noexcept;
+    [[nodiscard]] wchar_t GetSelectedFormattableDriveLetter() const noexcept;
+    [[nodiscard]] bool IsDriveEjectable(wchar_t drive_letter) const noexcept;
 
     void OpenToolbarActionsMenu(const ui::PopupMenuPlacement& placement);
     void OpenPropertiesForSelectionOrThisPc();
@@ -115,11 +118,25 @@ public:
 
     // ------------------------------------------------------------------------
     // Safe Eject Pipeline (Internal Handle Yield + CM_Request_Device_EjectW +
-    // Restart Manager Process Occupation Diagnostics)
+    // Kernel-PnP 225 / Restart Manager Process Occupation Diagnostics)
     // ------------------------------------------------------------------------
+
+    struct DriveEjectVetoInfo {
+        uint64_t eject_start_ft = 0; // UTC FILETIME recorded right before CM_Request_Device_EjectW
+        std::wstring target_device_instance_id;
+        std::wstring disk_device_instance_id;
+        uint32_t veto_type = 0; // PNP_VETO_TYPE
+        std::wstring veto_name;
+    };
 
     void EjectDriveSafelyAsync(wchar_t drive_letter);
     void DisconnectNetworkDriveAsync(wchar_t drive_letter);
+
+    // Diagnoses processes blocking safe eject using Kernel-PnP Event ID 225,
+    // Restart Manager fallback, and human-readable PnP veto names.
+    [[nodiscard]] static std::vector<std::wstring> DiagnoseDriveEjectBlockers(
+        wchar_t drive_letter,
+        const DriveEjectVetoInfo& veto_info);
 
     // Queries Windows Restart Manager API (RmStartSession -> RmRegisterResources -> RmGetList)
     // to identify third-party processes holding open handles on the specified drive.
@@ -139,6 +156,17 @@ public:
     void SetOnNavigateDrive(NavigateDriveCallback cb) { on_navigate_drive_ = std::move(cb); }
     void SetOnSelectionSummaryChanged(SelectionSummaryCallback cb) { on_selection_summary_ = std::move(cb); }
     void SetOnPrepareDriveEject(PrepareDriveEjectCallback cb) { on_prepare_eject_ = std::move(cb); }
+    void SetOnBeforeFormatDrive(PrepareDriveEjectCallback cb) { on_before_format_drive_ = std::move(cb); }
+    void SetChromeVisibilityHooks(
+        std::function<bool()> is_cmd_bar_visible,
+        std::function<bool()> is_nav_pane_visible,
+        std::function<void(bool)> on_toggle_cmd_bar,
+        std::function<void(bool)> on_toggle_nav_pane) {
+        is_command_bar_visible_ = std::move(is_cmd_bar_visible);
+        is_nav_pane_visible_ = std::move(is_nav_pane_visible);
+        on_toggle_command_bar_ = std::move(on_toggle_cmd_bar);
+        on_toggle_nav_pane_ = std::move(on_toggle_nav_pane);
+    }
 
     // Widget overrides
     void Arrange(const RectF& final_rect_dip) override;
@@ -202,6 +230,11 @@ private:
     NavigateDriveCallback on_navigate_drive_;
     SelectionSummaryCallback on_selection_summary_;
     PrepareDriveEjectCallback on_prepare_eject_;
+    PrepareDriveEjectCallback on_before_format_drive_;
+    std::function<bool()> is_command_bar_visible_;
+    std::function<bool()> is_nav_pane_visible_;
+    std::function<void(bool)> on_toggle_command_bar_;
+    std::function<void(bool)> on_toggle_nav_pane_;
 };
 
 } // namespace liteshell::modules::file_manager

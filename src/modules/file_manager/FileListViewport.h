@@ -115,6 +115,7 @@ public:
 
     void SelectAll();
     void ClearSelection();
+    void InvertSelection();
     [[nodiscard]] std::vector<std::wstring> GetSelectedPaths() const;
     [[nodiscard]] ViewportSelectionSummary ComputeSelectionSummary() const;
     [[nodiscard]] bool IsMarqueeActive() const noexcept {
@@ -134,9 +135,11 @@ public:
     void CreateNewFolderInCurrentDirectory();
     void CreateNewFileInCurrentDirectory(std::wstring default_file_name);
     void LaunchNewShortcutWizardInCurrentDirectory();
+    [[nodiscard]] std::vector<ui::PopupMenuItem> BuildNewItemMenuItems();
     void CopySelectedToClipboard(bool is_cut);
     void PasteFromClipboardIntoCurrentDirectory();
     void CopySelectedPathsAsQuotedText();
+    void CopyCurrentFolderPathAsQuotedText();
     void DeleteSelectedItems(bool permanent);
     void ShowPropertiesForSelectedOrFolder();
 
@@ -159,6 +162,16 @@ public:
     void SetOnBeforeFileMutation(PreFileMutationCallback cb) { on_before_file_mutation_ = std::move(cb); }
     void SetOnOutboundDragCompleted(OutboundDragCompletedCallback cb) {
         on_outbound_drag_completed_ = std::move(cb);
+    }
+    void SetChromeVisibilityHooks(
+        std::function<bool()> is_cmd_bar_visible,
+        std::function<bool()> is_nav_pane_visible,
+        std::function<void(bool)> on_toggle_cmd_bar,
+        std::function<void(bool)> on_toggle_nav_pane) {
+        is_command_bar_visible_ = std::move(is_cmd_bar_visible);
+        is_nav_pane_visible_ = std::move(is_nav_pane_visible);
+        on_toggle_command_bar_ = std::move(on_toggle_cmd_bar);
+        on_toggle_nav_pane_ = std::move(on_toggle_nav_pane);
     }
     void NotifyBeforeFileMutation(std::span<const std::wstring> target_paths) {
         if (on_before_file_mutation_) {
@@ -350,6 +363,10 @@ private:
     RefreshRequestedCallback on_refresh_requested_;
     PreFileMutationCallback on_before_file_mutation_;
     OutboundDragCompletedCallback on_outbound_drag_completed_;
+    std::function<bool()> is_command_bar_visible_;
+    std::function<bool()> is_nav_pane_visible_;
+    std::function<void(bool)> on_toggle_command_bar_;
+    std::function<void(bool)> on_toggle_nav_pane_;
 };
 
 } // namespace liteshell::modules::file_manager

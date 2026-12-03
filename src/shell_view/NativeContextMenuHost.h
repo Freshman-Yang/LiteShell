@@ -26,6 +26,8 @@ struct BackgroundViewMenuState {
     bool auto_arrange_icons = false;
     bool align_icons_to_grid = true;
     bool show_desktop_icons = true;
+    bool show_command_bar = true;
+    bool show_nav_pane = true;
     ShellSortField sort_field = ShellSortField::Name;
     bool sort_ascending = true;
 };
@@ -49,6 +51,8 @@ struct ContextMenuCallbacks {
     std::function<void(bool auto_arrange)> on_toggle_auto_arrange;
     std::function<void(bool align_to_grid)> on_toggle_align_to_grid;
     std::function<void(bool show_icons)> on_toggle_show_desktop_icons;
+    std::function<void(bool show)> on_toggle_command_bar;
+    std::function<void(bool show)> on_toggle_nav_pane;
     std::function<void(ShellSortField field, bool ascending)> on_change_sort;
     std::function<void()> on_refresh;
 
@@ -125,6 +129,53 @@ public:
         const std::wstring& folder_path,
         const BackgroundViewMenuState& view_state,
         const ContextMenuCallbacks& callbacks = {});
+
+    // Builds the shared "New" ("新建") submenu items (Folder, Shortcut, Text Document,
+    // plus dynamically discovered HKCR ShellNew templates with native file-type icons).
+    [[nodiscard]] std::vector<ui::PopupMenuItem> BuildNewSubmenuItems(
+        HWND owner_hwnd,
+        const std::wstring& folder_path,
+        std::function<void(const std::wstring& created_path)> on_new_item_created = {});
+
+    // Built-in Windows 11 24H2 archive formats backed by System32\tar.exe (bsdtar/libarchive).
+    enum class BuiltinArchiveFormat : uint8_t {
+        Zip = 0,
+        SevenZip = 1,
+        Tar = 2,
+    };
+
+    // Launches the native Windows Format Drive dialog (SHFormatDrive) on a background STA thread.
+    static void InvokeFormatDriveDialog(
+        core::ThreadPool* thread_pool,
+        HWND owner_hwnd,
+        wchar_t drive_letter);
+
+    // Returns true for standard archive extensions natively extractable via System32\tar.exe
+    // (.zip, .7z, .tar, .tgz, .tar.gz).
+    [[nodiscard]] static bool IsExtractableArchivePath(std::wstring_view path) noexcept;
+
+    // Compresses one or more physical items sharing a parent folder into a unique archive file
+    // in that parent folder using %SystemRoot%\System32\tar.exe asynchronously (no console window).
+    static void CompressPathsToArchiveAsync(
+        core::ThreadPool* thread_pool,
+        std::vector<std::wstring> paths,
+        BuiltinArchiveFormat format);
+
+    // Extracts an archive into a unique sibling subfolder (<parent>\<stem>) asynchronously.
+    static void ExtractArchiveToSubfolderAsync(
+        core::ThreadPool* thread_pool,
+        std::wstring archive_path);
+
+    // Builds the Win11 24H2 "Compress to >" ("压缩为 >") submenu (ZIP / 7z / TAR).
+    // Returns std::nullopt when selected paths have no common writable parent directory.
+    [[nodiscard]] static std::optional<ui::PopupMenuItem> BuildCompressToSubmenuItem(
+        std::span<const std::wstring> selected_paths,
+        core::ThreadPool* thread_pool);
+
+    // Builds the "Extract all" ("全部解压缩") item for a supported archive file.
+    [[nodiscard]] static std::optional<ui::PopupMenuItem> BuildExtractAllMenuItem(
+        const std::wstring& archive_path,
+        core::ThreadPool* thread_pool);
 
     // Launches Windows Terminal (wt.exe) or PowerShell in the specified working directory.
     static void LaunchTerminalInDirectory(

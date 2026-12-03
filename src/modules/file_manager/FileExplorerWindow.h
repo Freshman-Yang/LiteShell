@@ -66,6 +66,24 @@ public:
         PointF window_pos_dip,
         std::span<const std::wstring> dragged_files)>;
 
+    struct CustomViewCommandAdapter {
+        std::function<void()> on_recycle_empty;
+        std::function<void(bool selected_only)> on_recycle_restore;
+        std::function<void()> on_recycle_cut;
+        std::function<void()> on_recycle_delete;
+        std::function<void()> on_recycle_select_all;
+        std::function<void()> on_recycle_clear_selection;
+        std::function<void()> on_recycle_invert_selection;
+        std::function<std::pair<RecycleBinSortColumn, bool>()> get_recycle_sort;
+        std::function<void(RecycleBinSortColumn column, bool ascending)> set_recycle_sort;
+        std::function<bool()> can_rename_custom_selection;
+        std::function<wchar_t()> get_selected_ejectable_drive_letter;
+        std::function<wchar_t()> get_selected_formattable_drive_letter;
+        std::function<bool(wchar_t drive_letter)> is_drive_ejectable;
+        std::function<void(wchar_t drive_letter)> eject_drive;
+        std::function<void(wchar_t drive_letter)> on_before_format_drive;
+    };
+
     inline static constexpr wchar_t kExplorerWindowClassName[] = L"LiteShell_FileExplorerWnd";
     inline static constexpr float kSplitterHitWidthDip = 6.0f; // 6 DIP splitter zone
     inline static constexpr float kStatusBarHeightDip = 28.0f;
@@ -119,6 +137,10 @@ public:
 
     void SetPreviewPaneOpen(bool open);
     [[nodiscard]] bool IsPreviewPaneOpen() const noexcept { return preview_pane_open_; }
+    void SetShowCommandBar(bool show);
+    [[nodiscard]] bool IsCommandBarVisible() const noexcept { return show_command_bar_; }
+    void SetShowNavPane(bool show);
+    [[nodiscard]] bool IsNavPaneVisible() const noexcept { return show_nav_pane_; }
 
     [[nodiscard]] TabBarController* GetTabBar() const noexcept { return tab_bar_.get(); }
     void SetExternalTabMergePreview(std::optional<ExternalTabMergePreview> preview);
@@ -157,6 +179,9 @@ public:
     void SetCustomViewOleDropHitTestCallback(CustomViewOleDropHitTestCallback cb) {
         on_custom_view_ole_drop_hit_test_ = std::move(cb);
     }
+    void SetCustomViewCommandAdapter(CustomViewCommandAdapter adapter) {
+        custom_cmd_adapter_ = std::move(adapter);
+    }
     void UpdateStatusSummaryFromCustomView(const ViewportSelectionSummary& summary) {
         UpdateStatusBarSummary(summary);
     }
@@ -188,6 +213,7 @@ private:
 
     void OnActiveTabSwitched(const ExplorerTabState& active_tab, bool restore_viewport_anchor);
     void HandleNavigationRequest(const std::wstring& target_path, SidebarOpenDisposition disposition);
+    void ApplyFolderSortOrder(shell_view::ShellSortField field, bool ascending);
     void OpenToolbarActionsMenu(const ui::PopupMenuPlacement& placement);
     void ShowPropertiesForActiveView();
     void UpdateStatusBarSummary(const ViewportSelectionSummary& summary);
@@ -210,6 +236,7 @@ private:
     bool counted_open_window_ = false;
     uint64_t state_dirty_listener_id_ = 0;
     core::EventBus::ScopedSubscription view_options_sub_;
+    core::EventBus::ScopedSubscription item_checkboxes_sub_;
     core::EventBus::ScopedSubscription desktop_changed_sub_;
     core::EventBus::ScopedSubscription assoc_changed_sub_;
     core::EventBus::ScopedSubscription icon_changed_sub_;
@@ -241,8 +268,11 @@ private:
     // Five-Zone Splitter Geometry (in window DIP coordinates)
     float nav_sidebar_width_dip_ = FileManagerLayoutState::kDefaultNavSidebarWidthDip;
     float preview_pane_width_dip_ = FileManagerLayoutState::kDefaultPreviewPaneWidthDip;
+    bool show_nav_pane_ = true;
+    bool show_command_bar_ = true;
     bool preview_pane_open_ = false;
     bool last_effective_preview_visible_ = false;
+    DWORD last_clipboard_seq_ = 0;
     RectF left_splitter_rect_dip_{};
     RectF right_splitter_rect_dip_{};
     RectF center_zone_rect_dip_{};
@@ -280,6 +310,7 @@ private:
     CustomViewActionCallback on_custom_view_properties_;
     CustomViewActionCallback on_custom_view_rename_;
     CustomViewOleDropHitTestCallback on_custom_view_ole_drop_hit_test_;
+    CustomViewCommandAdapter custom_cmd_adapter_;
 };
 
 } // namespace liteshell::modules::file_manager

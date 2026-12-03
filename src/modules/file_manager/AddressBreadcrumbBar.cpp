@@ -477,12 +477,29 @@ AddressBreadcrumbBar::AddressBreadcrumbBar()
     });
     UpdateRecycleBinActionTexts();
 
+    btn_eject_drive_ = std::make_shared<ui::ButtonControl>(
+        L"",
+        ui::ButtonVisualStyle::Subtle);
+    btn_eject_drive_->SetContentLayout(ui::ButtonContentLayout::IconAndTextHorizontal);
+    btn_eject_drive_->SetIconGlyph(FluentIconGlyph::Eject, 13.5f);
+    btn_eject_drive_->SetPadding(ThicknessF{10.0f, 6.0f});
+    btn_eject_drive_->SetIconTextGap(6.0f);
+    btn_eject_drive_->SetCornerRadius(6.0f);
+    btn_eject_drive_->SetFocusable(false);
+    btn_eject_drive_->SetOnClick([this](ui::ButtonControl*, const ui::MouseEvent&) {
+        if (on_eject_drive_ && eject_drive_letter_ != 0) {
+            on_eject_drive_(eject_drive_letter_);
+        }
+    });
+    UpdateEjectActionText();
+
     AddChild(btn_back_);
     AddChild(btn_forward_);
     AddChild(btn_up_);
     AddChild(btn_refresh_);
     AddChild(btn_recycle_empty_);
     AddChild(btn_recycle_restore_);
+    AddChild(btn_eject_drive_);
     AddChild(address_edit_box_);
     AddChild(search_edit_box_);
     AddChild(btn_actions_);
@@ -490,6 +507,7 @@ AddressBreadcrumbBar::AddressBreadcrumbBar()
 
     btn_recycle_restore_->SetVisible(false);
     btn_recycle_empty_->SetVisible(false);
+    btn_eject_drive_->SetVisible(false);
     btn_actions_->SetVisible(show_inline_actions_);
     btn_preview_toggle_->SetVisible(show_inline_actions_);
 
@@ -555,10 +573,14 @@ void AddressBreadcrumbBar::SetCurrentPath(
     const std::wstring search_prefix = std::wstring(Tr(StringId::FileMgrSearchPlaceholder));
     search_edit_box_->SetPlaceholderText(search_prefix + L" " + current_title_);
 
-    if (recycle_actions_visible_ &&
-        current_path_ != shell_view::kVirtualPathRecycleBin &&
-        current_path_ != shell_view::kClsidRecycleBin) {
+    const bool is_recycle_path =
+        (current_path_ == shell_view::kVirtualPathRecycleBin ||
+         current_path_ == shell_view::kClsidRecycleBin);
+    if (recycle_actions_visible_ && !is_recycle_path) {
         SetRecycleBinActionsState(false, false, false);
+    }
+    if (eject_drive_letter_ != 0 && is_recycle_path) {
+        SetEjectDriveActionState(0);
     }
 
     hovered_segment_index_.reset();
@@ -633,6 +655,23 @@ void AddressBreadcrumbBar::UpdateRecycleBinActionTexts() {
     }
 }
 
+void AddressBreadcrumbBar::UpdateEjectActionText() {
+    if (!btn_eject_drive_) {
+        return;
+    }
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    btn_eject_drive_->SetText(is_en ? L"Eject" : ZhUiC(L"弹出"));
+    if (eject_drive_letter_ != 0) {
+        btn_eject_drive_->SetTooltipText(
+            is_en
+                ? (std::wstring(L"Eject drive (") + eject_drive_letter_ + L":)")
+                : (std::wstring(ZhUiC(L"弹出驱动器 (")) + eject_drive_letter_ + L":)"));
+    } else {
+        btn_eject_drive_->SetTooltipText(
+            is_en ? L"Eject removable drive" : ZhUiC(L"弹出可移动驱动器"));
+    }
+}
+
 void AddressBreadcrumbBar::RefreshLocalizedText() {
     last_applied_lang_ = I18n::GetLanguage();
     const bool is_en = (last_applied_lang_ == Language::EnUS);
@@ -663,6 +702,7 @@ void AddressBreadcrumbBar::RefreshLocalizedText() {
     }
 
     UpdateRecycleBinActionTexts();
+    UpdateEjectActionText();
 
     if (!current_path_.empty()) {
         current_title_ = TabBarController::ResolvePathDisplayTitle(current_path_);
@@ -708,6 +748,13 @@ void AddressBreadcrumbBar::SetRecycleBinActionsState(
     recycle_actions_visible_ = visible;
     recycle_has_items_ = has_items;
     recycle_has_selection_ = has_selection;
+    if (visible && eject_drive_letter_ != 0) {
+        eject_drive_letter_ = 0;
+        if (btn_eject_drive_) {
+            btn_eject_drive_->SetEnabled(false);
+            btn_eject_drive_->SetVisible(false);
+        }
+    }
     last_applied_lang_ = cur_lang;
 
     UpdateRecycleBinActionTexts();
@@ -718,6 +765,46 @@ void AddressBreadcrumbBar::SetRecycleBinActionsState(
     if (btn_recycle_empty_) {
         btn_recycle_empty_->SetEnabled(visible && has_items);
         btn_recycle_empty_->SetVisible(visible);
+    }
+
+    if ((visibility_changed || visible || lang_changed) && !GetLocalBounds().IsEmpty()) {
+        Arrange(GetBounds());
+    }
+    Invalidate();
+}
+
+void AddressBreadcrumbBar::SetEjectDriveActionState(wchar_t drive_letter) {
+    if (drive_letter != 0) {
+        drive_letter = static_cast<wchar_t>(::towupper(drive_letter));
+        if (drive_letter < L'A' || drive_letter > L'Z') {
+            drive_letter = 0;
+        }
+    }
+    const bool is_recycle_path =
+        (current_path_ == shell_view::kVirtualPathRecycleBin ||
+         current_path_ == shell_view::kClsidRecycleBin);
+    if (drive_letter != 0 && (recycle_actions_visible_ || is_recycle_path)) {
+        drive_letter = 0;
+    }
+
+    const Language cur_lang = I18n::GetLanguage();
+    const bool lang_changed = (last_applied_lang_ != cur_lang);
+    const bool was_visible = (eject_drive_letter_ != 0);
+    const bool visible = (drive_letter != 0);
+    const bool visibility_changed = (was_visible != visible);
+    const bool state_changed =
+        (eject_drive_letter_ != drive_letter) || lang_changed;
+    if (!state_changed) {
+        return;
+    }
+
+    eject_drive_letter_ = drive_letter;
+    last_applied_lang_ = cur_lang;
+
+    UpdateEjectActionText();
+    if (btn_eject_drive_) {
+        btn_eject_drive_->SetEnabled(visible);
+        btn_eject_drive_->SetVisible(visible);
     }
 
     if ((visibility_changed || visible || lang_changed) && !GetLocalBounds().IsEmpty()) {
@@ -1208,50 +1295,54 @@ void AddressBreadcrumbBar::Arrange(const RectF& final_rect_dip) {
     }
 
     const float bc_right_limit = search_x - 8.0f;
-    recycle_divider_x_ = 0.0f;
+    context_divider_x_ = 0.0f;
     BrushAndFontCache* brushes = (GetHost() != nullptr) ? GetHost()->GetBrushes() : nullptr;
 
-    if (recycle_actions_visible_ && btn_recycle_empty_ && btn_recycle_restore_) {
-        auto measure_action_btn_w = [&](const std::shared_ptr<ui::ButtonControl>& btn) -> float {
-            const std::wstring& text = btn->GetText();
-            float text_w = 0.0f;
-            if (brushes != nullptr && !text.empty()) {
-                auto layout = brushes->CreateTextLayout(
-                    text,
-                    btn->GetTextFormatRole(),
-                    600.0f,
-                    kInnerControlHeightDip,
-                    false);
-                if (layout) {
-                    DWRITE_TEXT_METRICS tm{};
-                    if (SUCCEEDED(layout->GetMetrics(&tm))) {
-                        text_w = std::ceil(tm.widthIncludingTrailingWhitespace);
-                    }
+    auto measure_action_btn_w = [&](const std::shared_ptr<ui::ButtonControl>& btn) -> float {
+        const std::wstring& text = btn->GetText();
+        float text_w = 0.0f;
+        if (brushes != nullptr && !text.empty()) {
+            auto layout = brushes->CreateTextLayout(
+                text,
+                btn->GetTextFormatRole(),
+                600.0f,
+                kInnerControlHeightDip,
+                false);
+            if (layout) {
+                DWRITE_TEXT_METRICS tm{};
+                if (SUCCEEDED(layout->GetMetrics(&tm))) {
+                    text_w = std::ceil(tm.widthIncludingTrailingWhitespace);
                 }
             }
-            if (text_w <= 1.0f && !text.empty()) {
-                text_w = static_cast<float>(DirectoryEnumerator::ComputeVisualLengthWeight(text)) * 8.0f + 6.0f;
-            }
-            constexpr float kRecycleIconDip = 13.5f;
-            return btn->GetPadding().Horizontal() + kRecycleIconDip + btn->GetIconTextGap() + text_w + 4.0f;
-        };
+        }
+        if (text_w <= 1.0f && !text.empty()) {
+            text_w = static_cast<float>(DirectoryEnumerator::ComputeVisualLengthWeight(text)) * 8.0f + 6.0f;
+        }
+        constexpr float kActionIconDip = 13.5f;
+        return btn->GetPadding().Horizontal() + kActionIconDip + btn->GetIconTextGap() + text_w + 4.0f;
+    };
 
+    constexpr float kDividerLead = 2.0f;
+    constexpr float kDividerTrail = 6.0f;
+    constexpr float kBtnGap = 4.0f;
+    constexpr float kAfterActionsGap = 8.0f;
+    constexpr float kMinBreadcrumbForActions = 104.0f;
+    const float avail_for_actions = bc_right_limit - (x + kMinBreadcrumbForActions);
+
+    if (recycle_actions_visible_ && btn_recycle_empty_ && btn_recycle_restore_) {
+        if (btn_eject_drive_) {
+            btn_eject_drive_->SetVisible(false);
+        }
         const float empty_full_w = measure_action_btn_w(btn_recycle_empty_);
         const float restore_full_w = measure_action_btn_w(btn_recycle_restore_);
-        constexpr float kDividerLead = 2.0f;
-        constexpr float kDividerTrail = 6.0f;
-        constexpr float kBtnGap = 4.0f;
-        constexpr float kAfterActionsGap = 8.0f;
-        constexpr float kMinBreadcrumbForActions = 104.0f;
-        const float avail_for_actions = bc_right_limit - (x + kMinBreadcrumbForActions);
         const float full_group_w =
             kDividerLead + kDividerTrail + empty_full_w + kBtnGap + restore_full_w + kAfterActionsGap;
         const float compact_group_w =
             kDividerLead + kDividerTrail + kNavButtonSizeDip * 2.0f + kBtnGap + kAfterActionsGap;
 
         if (avail_for_actions >= full_group_w) {
-            recycle_divider_x_ = x + kDividerLead;
-            float act_x = recycle_divider_x_ + kDividerTrail;
+            context_divider_x_ = x + kDividerLead;
+            float act_x = context_divider_x_ + kDividerTrail;
             btn_recycle_empty_->SetContentLayout(ui::ButtonContentLayout::IconAndTextHorizontal);
             btn_recycle_restore_->SetContentLayout(ui::ButtonContentLayout::IconAndTextHorizontal);
             btn_recycle_empty_->SetVisible(true);
@@ -1264,8 +1355,8 @@ void AddressBreadcrumbBar::Arrange(const RectF& final_rect_dip) {
                 RectF::FromXYWH(act_x, box_y, restore_full_w, kInnerControlHeightDip));
             x = act_x + restore_full_w + kAfterActionsGap;
         } else if (avail_for_actions >= compact_group_w) {
-            recycle_divider_x_ = x + kDividerLead;
-            float act_x = recycle_divider_x_ + kDividerTrail;
+            context_divider_x_ = x + kDividerLead;
+            float act_x = context_divider_x_ + kDividerTrail;
             btn_recycle_empty_->SetContentLayout(ui::ButtonContentLayout::IconOnly);
             btn_recycle_restore_->SetContentLayout(ui::ButtonContentLayout::IconOnly);
             btn_recycle_empty_->SetVisible(true);
@@ -1282,12 +1373,48 @@ void AddressBreadcrumbBar::Arrange(const RectF& final_rect_dip) {
             btn_recycle_restore_->SetVisible(false);
             x += 6.0f;
         }
+    } else if (eject_drive_letter_ != 0 && btn_eject_drive_) {
+        if (btn_recycle_empty_) {
+            btn_recycle_empty_->SetVisible(false);
+        }
+        if (btn_recycle_restore_) {
+            btn_recycle_restore_->SetVisible(false);
+        }
+        const float eject_full_w = measure_action_btn_w(btn_eject_drive_);
+        const float full_group_w =
+            kDividerLead + kDividerTrail + eject_full_w + kAfterActionsGap;
+        const float compact_group_w =
+            kDividerLead + kDividerTrail + kNavButtonSizeDip + kAfterActionsGap;
+
+        if (avail_for_actions >= full_group_w) {
+            context_divider_x_ = x + kDividerLead;
+            const float act_x = context_divider_x_ + kDividerTrail;
+            btn_eject_drive_->SetContentLayout(ui::ButtonContentLayout::IconAndTextHorizontal);
+            btn_eject_drive_->SetVisible(true);
+            btn_eject_drive_->Arrange(
+                RectF::FromXYWH(act_x, box_y, eject_full_w, kInnerControlHeightDip));
+            x = act_x + eject_full_w + kAfterActionsGap;
+        } else if (avail_for_actions >= compact_group_w) {
+            context_divider_x_ = x + kDividerLead;
+            const float act_x = context_divider_x_ + kDividerTrail;
+            btn_eject_drive_->SetContentLayout(ui::ButtonContentLayout::IconOnly);
+            btn_eject_drive_->SetVisible(true);
+            btn_eject_drive_->Arrange(
+                RectF::FromXYWH(act_x, nav_y, kNavButtonSizeDip, kNavButtonSizeDip));
+            x = act_x + kNavButtonSizeDip + kAfterActionsGap;
+        } else {
+            btn_eject_drive_->SetVisible(false);
+            x += 6.0f;
+        }
     } else {
         if (btn_recycle_empty_) {
             btn_recycle_empty_->SetVisible(false);
         }
         if (btn_recycle_restore_) {
             btn_recycle_restore_->SetVisible(false);
+        }
+        if (btn_eject_drive_) {
+            btn_eject_drive_->SetVisible(false);
         }
         x += 6.0f;
     }
@@ -1478,12 +1605,12 @@ void AddressBreadcrumbBar::OnPaint(const ui::PaintContext& ctx) {
             D2D1::Point2F(local_bounds.right, local_bounds.bottom - 0.5f),
             border_brush,
             1.0f);
-        if (recycle_divider_x_ > 0.0f) {
+        if (context_divider_x_ > 0.0f) {
             constexpr float kDividerH = 18.0f;
             const float div_top = (local_bounds.Height() - kDividerH) * 0.5f;
             ctx.dc->DrawLine(
-                D2D1::Point2F(recycle_divider_x_, div_top),
-                D2D1::Point2F(recycle_divider_x_, div_top + kDividerH),
+                D2D1::Point2F(context_divider_x_, div_top),
+                D2D1::Point2F(context_divider_x_, div_top + kDividerH),
                 border_brush,
                 1.0f);
         }

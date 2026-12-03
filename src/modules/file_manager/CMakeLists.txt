@@ -43,6 +43,7 @@ target_link_libraries(LiteShell.Module.FileManager
         cfgmgr32
         rstrtmgr
         setupapi
+        wevtapi
 )
 
 target_precompile_headers(LiteShell.Module.FileManager REUSE_FROM LiteShell.OS)

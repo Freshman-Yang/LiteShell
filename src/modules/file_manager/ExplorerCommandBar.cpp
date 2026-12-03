@@ -75,21 +75,16 @@ ExplorerCommandBar::ExplorerCommandBar() {
 
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
 
-    // 1. '+ 新建 ▾' ('New') split/dropdown button with Win11 circular Accent '+' badge
-    btn_new_ = std::make_shared<ui::ButtonControl>(
+    // 1. '+ 新建 ▾' ('New') dropdown button (unified Fluent line icon style)
+    btn_new_ = MakeDropdownCmdButton(
+        FluentIconGlyph::Add,
         is_en ? L"New" : ZhUiC(L"新建"),
-        ui::ButtonVisualStyle::Subtle);
-    btn_new_->SetContentLayout(ui::ButtonContentLayout::TextOnly);
-    btn_new_->SetCornerRadius(6.0f);
-    btn_new_->SetPadding(ThicknessF{28.0f, 0.0f, 20.0f, 0.0f});
-    btn_new_->SetFocusable(false);
-    btn_new_->SetTooltipText(
         is_en ? L"Create a new item in the current location" : ZhUiC(L"在当前位置新建项目"));
     btn_new_->SetOnClick([this](ui::ButtonControl* sender, const ui::MouseEvent&) {
         OpenDropdownForButton(sender, BuildNewMenuItems());
     });
 
-    // 2. Crisp Fluent Icon Action Buttons
+    // 2. Crisp Fluent Icon Edit Buttons
     btn_cut_ = MakeIconCmdButton(FluentIconGlyph::Cut, is_en ? L"Cut (Ctrl+X)" : ZhUiC(L"剪切 (Ctrl+X)"));
     btn_copy_ = MakeIconCmdButton(FluentIconGlyph::Copy, is_en ? L"Copy (Ctrl+C)" : ZhUiC(L"复制 (Ctrl+C)"));
     btn_paste_ = MakeIconCmdButton(FluentIconGlyph::Paste, is_en ? L"Paste (Ctrl+V)" : ZhUiC(L"粘贴 (Ctrl+V)"));
@@ -112,7 +107,36 @@ ExplorerCommandBar::ExplorerCommandBar() {
         if (on_delete_) on_delete_();
     });
 
-    // 3. Contextual Recycle Bin buttons ('清空回收站' & '还原所有项目' / '还原选定项目')
+    // 3. '排序 ▾' ('Sort') & '查看 ▾' ('View') dropdown buttons
+    btn_sort_ = MakeDropdownCmdButton(
+        FluentIconGlyph::Sort,
+        is_en ? L"Sort" : ZhUiC(L"排序"),
+        is_en ? L"Sort and group options" : ZhUiC(L"排序方式与顺序"));
+    btn_sort_->SetOnClick([this](ui::ButtonControl* sender, const ui::MouseEvent&) {
+        OpenDropdownForButton(sender, BuildSortMenuItems());
+    });
+
+    btn_view_ = MakeDropdownCmdButton(
+        FluentIconGlyph::ViewList,
+        is_en ? L"View" : ZhUiC(L"查看"),
+        is_en ? L"Layout and view options" : ZhUiC(L"布局与显示选项"));
+    btn_view_->SetOnClick([this](ui::ButtonControl* sender, const ui::MouseEvent&) {
+        OpenDropdownForButton(sender, BuildViewMenuItems());
+    });
+
+    // 4. Contextual USB / Recycle Bin buttons (positioned after 'View')
+    btn_eject_ = MakeDropdownCmdButton(
+        FluentIconGlyph::Eject,
+        is_en ? L"Eject" : ZhUiC(L"弹出"),
+        is_en ? L"Eject removable drive" : ZhUiC(L"弹出可移动驱动器"),
+        false);
+    btn_eject_->SetVisible(false);
+    btn_eject_->SetOnClick([this](ui::ButtonControl*, const ui::MouseEvent&) {
+        if (on_eject_drive_ && state_.ejectable_drive_letter != 0) {
+            on_eject_drive_(state_.ejectable_drive_letter);
+        }
+    });
+
     btn_empty_bin_ = MakeDropdownCmdButton(
         FluentIconGlyph::Delete,
         std::wstring(Tr(StringId::FileMgrEmptyRecycleBin)),
@@ -133,31 +157,23 @@ ExplorerCommandBar::ExplorerCommandBar() {
         if (on_restore_bin_) on_restore_bin_(state_.selected_count > 0);
     });
 
-    // 4. '排序 ▾' ('Sort') & '查看 ▾' ('View') dropdown buttons + '••• 操作' ('Actions')
-    btn_sort_ = MakeDropdownCmdButton(
-        FluentIconGlyph::Sort,
-        is_en ? L"Sort" : ZhUiC(L"排序"),
-        is_en ? L"Sort and group options" : ZhUiC(L"排序方式与顺序"));
-    btn_sort_->SetOnClick([this](ui::ButtonControl* sender, const ui::MouseEvent&) {
-        OpenDropdownForButton(sender, BuildSortMenuItems());
-    });
-
-    btn_view_ = MakeDropdownCmdButton(
-        FluentIconGlyph::ViewList,
-        is_en ? L"View" : ZhUiC(L"查看"),
-        is_en ? L"Layout and view options" : ZhUiC(L"布局与显示选项"));
-    btn_view_->SetOnClick([this](ui::ButtonControl* sender, const ui::MouseEvent&) {
-        OpenDropdownForButton(sender, BuildViewMenuItems());
-    });
-
-    btn_actions_ = MakeDropdownCmdButton(
+    // 5. Trailing '...' ('See more') button after left groups (holds overflow + curated actions)
+    btn_more_ = MakeIconCmdButton(
         FluentIconGlyph::More,
-        is_en ? L"Actions" : ZhUiC(L"操作"),
-        is_en ? L"See more actions (Shift+F10)" : ZhUiC(L"更多操作 (Shift+F10)"),
+        is_en ? L"See more" : ZhUiC(L"查看更多"));
+    btn_more_->SetOnClick([this](ui::ButtonControl* sender, const ui::MouseEvent&) {
+        OpenDropdownForButton(sender, BuildMoreMenuItems());
+    });
+
+    // 6. Far-right '预览窗格' ('Preview pane') toggle button
+    btn_details_pane_ = MakeDropdownCmdButton(
+        FluentIconGlyph::PreviewPane,
+        is_en ? L"Preview pane" : ZhUiC(L"预览窗格"),
+        is_en ? L"Preview pane (Alt+P)" : ZhUiC(L"预览窗格 (Alt+P)"),
         false);
-    btn_actions_->SetOnClick([this](ui::ButtonControl* sender, const ui::MouseEvent&) {
-        if (on_actions_) {
-            on_actions_(ComputeButtonPopupPlacement(sender, ui::PopupMenuAlignHorizontal::RightAlign));
+    btn_details_pane_->SetOnClick([this](ui::ButtonControl*, const ui::MouseEvent&) {
+        if (on_toggle_preview_) {
+            on_toggle_preview_(!state_.preview_pane_open);
         }
     });
 
@@ -167,18 +183,23 @@ ExplorerCommandBar::ExplorerCommandBar() {
     AddChild(btn_paste_);
     AddChild(btn_rename_);
     AddChild(btn_delete_);
-    AddChild(btn_empty_bin_);
-    AddChild(btn_restore_bin_);
     AddChild(btn_sort_);
     AddChild(btn_view_);
-    AddChild(btn_actions_);
+    AddChild(btn_eject_);
+    AddChild(btn_empty_bin_);
+    AddChild(btn_restore_bin_);
+    AddChild(btn_more_);
+    AddChild(btn_details_pane_);
 
     ApplyStateToButtons();
 }
 
 void ExplorerCommandBar::SyncState(const ExplorerCommandBarState& state) {
-    const bool layout_changed = (state_.location_kind != state.location_kind) ||
-                                ((state_.selected_count > 0) != (state.selected_count > 0));
+    const bool layout_changed =
+        (state_.location_kind != state.location_kind) ||
+        ((state_.selected_count > 0) != (state.selected_count > 0)) ||
+        (state_.ejectable_drive_letter != state.ejectable_drive_letter) ||
+        (state_.is_zip_archive != state.is_zip_archive);
     state_ = state;
     ApplyStateToButtons();
     if (layout_changed && !GetLocalBounds().IsEmpty()) {
@@ -195,44 +216,81 @@ void ExplorerCommandBar::RefreshPasteCapability(bool can_paste_files) {
     }
 }
 
+void ExplorerCommandBar::RefreshLocalizedText() {
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    if (btn_new_) {
+        btn_new_->SetText(is_en ? L"New" : ZhUiC(L"新建"));
+        btn_new_->SetTooltipText(
+            is_en ? L"Create a new item in the current location" : ZhUiC(L"在当前位置新建项目"));
+    }
+    if (btn_cut_) btn_cut_->SetTooltipText(is_en ? L"Cut (Ctrl+X)" : ZhUiC(L"剪切 (Ctrl+X)"));
+    if (btn_copy_) btn_copy_->SetTooltipText(is_en ? L"Copy (Ctrl+C)" : ZhUiC(L"复制 (Ctrl+C)"));
+    if (btn_paste_) btn_paste_->SetTooltipText(is_en ? L"Paste (Ctrl+V)" : ZhUiC(L"粘贴 (Ctrl+V)"));
+    if (btn_rename_) btn_rename_->SetTooltipText(is_en ? L"Rename (F2)" : ZhUiC(L"重命名 (F2)"));
+    if (btn_delete_) btn_delete_->SetTooltipText(is_en ? L"Delete (Del)" : ZhUiC(L"删除 (Del)"));
+    if (btn_sort_) {
+        btn_sort_->SetText(is_en ? L"Sort" : ZhUiC(L"排序"));
+        btn_sort_->SetTooltipText(is_en ? L"Sort and group options" : ZhUiC(L"排序方式与顺序"));
+    }
+    if (btn_view_) {
+        btn_view_->SetText(is_en ? L"View" : ZhUiC(L"查看"));
+        btn_view_->SetTooltipText(is_en ? L"Layout and view options" : ZhUiC(L"布局与显示选项"));
+    }
+    if (btn_eject_) {
+        btn_eject_->SetText(is_en ? L"Eject" : ZhUiC(L"弹出"));
+    }
+    if (btn_empty_bin_) {
+        btn_empty_bin_->SetText(std::wstring(Tr(StringId::FileMgrEmptyRecycleBin)));
+        btn_empty_bin_->SetTooltipText(
+            is_en ? L"Permanently delete all items in the Recycle Bin" : ZhUiC(L"永久清空回收站中的所有项目"));
+    }
+    if (btn_restore_bin_) {
+        btn_restore_bin_->SetTooltipText(
+            is_en ? L"Restore items to their original locations" : ZhUiC(L"将项目还原到原始位置"));
+    }
+    if (btn_more_) {
+        btn_more_->SetTooltipText(is_en ? L"See more" : ZhUiC(L"查看更多"));
+    }
+    if (btn_details_pane_) {
+        btn_details_pane_->SetText(is_en ? L"Preview pane" : ZhUiC(L"预览窗格"));
+        btn_details_pane_->SetTooltipText(
+            is_en ? L"Preview pane (Alt+P)" : ZhUiC(L"预览窗格 (Alt+P)"));
+    }
+    ApplyStateToButtons();
+    if (!GetLocalBounds().IsEmpty()) {
+        Arrange(GetBounds());
+    }
+    Invalidate();
+}
+
 void ExplorerCommandBar::ApplyStateToButtons() {
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
     const ExplorerLocationKind loc = state_.location_kind;
     const bool is_normal = (loc == ExplorerLocationKind::NormalFolder);
     const bool is_search = (loc == ExplorerLocationKind::SearchResults);
     const bool is_recycle = (loc == ExplorerLocationKind::RecycleBin);
+    const bool is_writable_normal = is_normal && !state_.is_zip_archive;
     const bool has_sel = (state_.selected_count > 0);
+    const bool has_eject = (state_.ejectable_drive_letter != 0);
+    const bool supports_preview = (is_normal || is_search);
 
     if (btn_new_) {
-        btn_new_->SetEnabled(is_normal);
+        btn_new_->SetEnabled(is_writable_normal);
     }
     if (btn_cut_) {
-        btn_cut_->SetEnabled((is_normal || is_search || is_recycle) && has_sel);
+        btn_cut_->SetEnabled((is_writable_normal || is_search || is_recycle) && has_sel);
     }
     if (btn_copy_) {
         btn_copy_->SetEnabled((is_normal || is_search) && has_sel);
     }
     if (btn_paste_) {
-        btn_paste_->SetEnabled(is_normal && state_.can_paste);
+        btn_paste_->SetEnabled(is_writable_normal && state_.can_paste);
     }
     if (btn_rename_) {
-        btn_rename_->SetEnabled(state_.can_rename);
+        btn_rename_->SetEnabled(!state_.is_zip_archive && state_.can_rename);
     }
     if (btn_delete_) {
-        btn_delete_->SetEnabled((is_normal || is_search || is_recycle) && has_sel);
-    }
-
-    if (btn_empty_bin_) {
-        btn_empty_bin_->SetVisible(is_recycle);
-        btn_empty_bin_->SetEnabled(is_recycle && state_.total_items > 0);
-    }
-    if (btn_restore_bin_) {
-        btn_restore_bin_->SetVisible(is_recycle);
-        btn_restore_bin_->SetEnabled(is_recycle && state_.total_items > 0);
-        btn_restore_bin_->SetText(
-            has_sel
-                ? (is_en ? L"Restore selected" : ZhUiC(L"还原选定项目"))
-                : (is_en ? L"Restore all items" : ZhUiC(L"还原所有项目")));
+        btn_delete_->SetEnabled((is_writable_normal || is_search || is_recycle) && has_sel);
     }
 
     if (btn_sort_) {
@@ -246,12 +304,46 @@ void ExplorerCommandBar::ApplyStateToButtons() {
                 : FluentIconGlyph::ViewGrid,
             15.0f);
     }
+
+    if (btn_eject_) {
+        btn_eject_->SetEnabled(has_eject);
+        if (has_eject) {
+            const wchar_t drv = state_.ejectable_drive_letter;
+            btn_eject_->SetTooltipText(
+                is_en
+                    ? (std::wstring(L"Eject drive (") + drv + L":)")
+                    : (std::wstring(ZhUiC(L"弹出驱动器 (")) + drv + L":)"));
+        }
+    }
+    if (btn_empty_bin_) {
+        btn_empty_bin_->SetEnabled(is_recycle && state_.total_items > 0);
+    }
+    if (btn_restore_bin_) {
+        btn_restore_bin_->SetEnabled(is_recycle && state_.total_items > 0);
+        btn_restore_bin_->SetText(
+            has_sel
+                ? (is_en ? L"Restore selected" : ZhUiC(L"还原选定项目"))
+                : (is_en ? L"Restore all items" : ZhUiC(L"还原所有项目")));
+    }
+
+    if (btn_details_pane_) {
+        btn_details_pane_->SetEnabled(supports_preview);
+        btn_details_pane_->SetChecked(supports_preview && state_.preview_pane_open);
+    }
 }
 
 std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildNewMenuItems() {
+    const bool enabled = (state_.location_kind == ExplorerLocationKind::NormalFolder) && !state_.is_zip_archive;
+    if (enabled && new_menu_builder_) {
+        auto rich_items = new_menu_builder_();
+        if (!rich_items.empty()) {
+            return rich_items;
+        }
+    }
+
+    // Fallback when no external NativeContextMenuHost builder is bound
     std::vector<ui::PopupMenuItem> items;
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
-    const bool enabled = (state_.location_kind == ExplorerLocationKind::NormalFolder);
     std::weak_ptr<ui::Widget> weak_self = weak_from_this();
 
     auto make_item = [&](std::wstring label,
@@ -278,23 +370,17 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildNewMenuItems() {
         L"Ctrl+Shift+N",
         FluentIconGlyph::NewFolder,
         ExplorerNewItemKind::Folder));
-    items.push_back(ui::PopupMenuItem::Separator());
     items.push_back(make_item(
-        is_en ? L"Text Document (.txt)" : ZhUiC(L"文本文档 (.txt)"),
-        {},
-        FluentIconGlyph::Document,
-        ExplorerNewItemKind::TextDocument));
-    items.push_back(make_item(
-        is_en ? L"Markdown (.md)" : L"Markdown (.md)",
-        {},
-        FluentIconGlyph::Document,
-        ExplorerNewItemKind::MarkdownDocument));
-    items.push_back(ui::PopupMenuItem::Separator());
-    items.push_back(make_item(
-        is_en ? L"Shortcut..." : ZhUiC(L"快捷方式..."),
+        is_en ? L"Shortcut" : ZhUiC(L"快捷方式"),
         {},
         FluentIconGlyph::ShortcutArrow,
         ExplorerNewItemKind::Shortcut));
+    items.push_back(ui::PopupMenuItem::Separator());
+    items.push_back(make_item(
+        is_en ? L"Text Document" : ZhUiC(L"文本文档"),
+        L".txt",
+        FluentIconGlyph::Document,
+        ExplorerNewItemKind::TextDocument));
     return items;
 }
 
@@ -454,51 +540,96 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildViewMenuItems() {
 
     items.push_back(ui::PopupMenuItem::Separator());
 
+    // 'Show' submenu (Win11 24H2 View -> Show hierarchy):
+    //   Group 1 (Window chrome / panes): Navigation pane, Command bar
+    //   Group 2 (Item presentation):     Item check boxes, File name extensions, Hidden items
     {
-        ui::PopupMenuItem ext_item{};
-        ext_item.label = is_en ? L"File name extensions" : ZhUiC(L"显示文件扩展名");
-        ext_item.shortcut_hint = L"Ctrl+Shift+E";
-        ext_item.is_checked = state_.show_file_extensions;
-        const bool next_ext = !state_.show_file_extensions;
-        ext_item.on_invoke = [this, weak_self, next_ext]() {
-            if (!weak_self.expired() || GetHost() == nullptr) {
-                if (on_toggle_ext_) {
-                    on_toggle_ext_(next_ext);
+        ui::PopupMenuItem show_sub{};
+        show_sub.label = is_en ? L"Show" : ZhUiC(L"显示");
+        show_sub.icon = FluentIconGlyph::RedEye;
+
+        bool has_pane_group = false;
+        if (on_toggle_nav_pane_) {
+            ui::PopupMenuItem nav_item{};
+            nav_item.label = is_en ? L"Navigation pane" : ZhUiC(L"导航窗格");
+            nav_item.is_checked = state_.show_nav_pane;
+            const bool next_nav = !state_.show_nav_pane;
+            nav_item.on_invoke = [this, weak_self, next_nav]() {
+                if (!weak_self.expired() || GetHost() == nullptr) {
+                    if (on_toggle_nav_pane_) {
+                        on_toggle_nav_pane_(next_nav);
+                    }
                 }
-            }
-        };
-        items.push_back(std::move(ext_item));
-    }
-    {
-        ui::PopupMenuItem hid_item{};
-        hid_item.label = is_en ? L"Hidden items" : ZhUiC(L"显示隐藏的项目");
-        hid_item.shortcut_hint = L"Ctrl+Shift+H";
-        hid_item.is_checked = state_.show_hidden_files;
-        const bool next_hid = !state_.show_hidden_files;
-        hid_item.on_invoke = [this, weak_self, next_hid]() {
-            if (!weak_self.expired() || GetHost() == nullptr) {
-                if (on_toggle_hidden_) {
-                    on_toggle_hidden_(next_hid);
+            };
+            show_sub.submenu_items.push_back(std::move(nav_item));
+            has_pane_group = true;
+        }
+        if (on_toggle_command_bar_) {
+            ui::PopupMenuItem cmd_item{};
+            cmd_item.label = is_en ? L"Command bar" : ZhUiC(L"命令栏");
+            cmd_item.is_checked = state_.show_command_bar;
+            const bool next_cmd = !state_.show_command_bar;
+            cmd_item.on_invoke = [this, weak_self, next_cmd]() {
+                if (!weak_self.expired() || GetHost() == nullptr) {
+                    if (on_toggle_command_bar_) {
+                        on_toggle_command_bar_(next_cmd);
+                    }
                 }
-            }
-        };
-        items.push_back(std::move(hid_item));
-    }
-    {
-        ui::PopupMenuItem prev_item{};
-        prev_item.label = is_en ? L"Preview pane" : ZhUiC(L"预览窗格");
-        prev_item.shortcut_hint = L"Alt+P";
-        prev_item.icon = FluentIconGlyph::PreviewPane;
-        prev_item.is_checked = state_.preview_pane_open;
-        const bool next_prev = !state_.preview_pane_open;
-        prev_item.on_invoke = [this, weak_self, next_prev]() {
-            if (!weak_self.expired() || GetHost() == nullptr) {
-                if (on_toggle_preview_) {
-                    on_toggle_preview_(next_prev);
+            };
+            show_sub.submenu_items.push_back(std::move(cmd_item));
+            has_pane_group = true;
+        }
+
+        if (has_pane_group) {
+            show_sub.submenu_items.push_back(ui::PopupMenuItem::Separator());
+        }
+
+        if (on_toggle_checkboxes_) {
+            ui::PopupMenuItem cb_item{};
+            cb_item.label = is_en ? L"Item check boxes" : ZhUiC(L"项目复选框");
+            cb_item.is_checked = state_.show_item_checkboxes;
+            const bool next_cb = !state_.show_item_checkboxes;
+            cb_item.on_invoke = [this, weak_self, next_cb]() {
+                if (!weak_self.expired() || GetHost() == nullptr) {
+                    if (on_toggle_checkboxes_) {
+                        on_toggle_checkboxes_(next_cb);
+                    }
                 }
-            }
-        };
-        items.push_back(std::move(prev_item));
+            };
+            show_sub.submenu_items.push_back(std::move(cb_item));
+        }
+        {
+            ui::PopupMenuItem ext_item{};
+            ext_item.label = is_en ? L"File name extensions" : ZhUiC(L"文件扩展名");
+            ext_item.shortcut_hint = L"Ctrl+Shift+E";
+            ext_item.is_checked = state_.show_file_extensions;
+            const bool next_ext = !state_.show_file_extensions;
+            ext_item.on_invoke = [this, weak_self, next_ext]() {
+                if (!weak_self.expired() || GetHost() == nullptr) {
+                    if (on_toggle_ext_) {
+                        on_toggle_ext_(next_ext);
+                    }
+                }
+            };
+            show_sub.submenu_items.push_back(std::move(ext_item));
+        }
+        {
+            ui::PopupMenuItem hid_item{};
+            hid_item.label = is_en ? L"Hidden items" : ZhUiC(L"隐藏的项目");
+            hid_item.shortcut_hint = L"Ctrl+Shift+H";
+            hid_item.is_checked = state_.show_hidden_files;
+            const bool next_hid = !state_.show_hidden_files;
+            hid_item.on_invoke = [this, weak_self, next_hid]() {
+                if (!weak_self.expired() || GetHost() == nullptr) {
+                    if (on_toggle_hidden_) {
+                        on_toggle_hidden_(next_hid);
+                    }
+                }
+            };
+            show_sub.submenu_items.push_back(std::move(hid_item));
+        }
+
+        items.push_back(std::move(show_sub));
     }
 
     return items;
@@ -546,53 +677,390 @@ void ExplorerCommandBar::OpenDropdownForButton(
     (void)popup.ShowWithPlacement(GetHost()->GetHwnd(), placement, std::move(items));
 }
 
+float ExplorerCommandBar::MeasureButtonWidthDip(
+    const std::shared_ptr<ui::ButtonControl>& btn,
+    bool icon_only,
+    float icon_glyph_dip) const {
+    if (!btn) {
+        return 0.0f;
+    }
+    if (icon_only) {
+        return kIconBtnWidthDip;
+    }
+    const std::wstring& text = btn->GetText();
+    float text_w = 0.0f;
+    BrushAndFontCache* brushes = (GetHost() != nullptr) ? GetHost()->GetBrushes() : nullptr;
+    if (brushes != nullptr && !text.empty()) {
+        auto layout = brushes->CreateTextLayout(
+            text,
+            btn->GetTextFormatRole(),
+            600.0f,
+            kControlHeightDip,
+            false);
+        if (layout) {
+            DWRITE_TEXT_METRICS tm{};
+            if (SUCCEEDED(layout->GetMetrics(&tm))) {
+                text_w = std::ceil(tm.widthIncludingTrailingWhitespace);
+            }
+        }
+    }
+    if (text_w <= 1.0f && !text.empty()) {
+        for (wchar_t ch : text) {
+            text_w += (ch > 0x00FF) ? 14.0f : 7.8f;
+        }
+        text_w = std::ceil(text_w);
+    }
+
+    float content_w = btn->GetPadding().Horizontal() + text_w + 4.0f;
+    if (btn->GetContentLayout() == ui::ButtonContentLayout::IconAndTextHorizontal) {
+        content_w += icon_glyph_dip + btn->GetIconTextGap();
+    }
+    return std::clamp(content_w, 48.0f, 240.0f);
+}
+
+std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildMoreMenuItems() {
+    std::vector<ui::PopupMenuItem> items;
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+
+    // 1. Overflowed command bar buttons at the top (only when narrow)
+    for (CommandSlot slot : overflow_slots_) {
+        switch (slot) {
+            case CommandSlot::New: {
+                ui::PopupMenuItem it{};
+                it.label = is_en ? L"New" : ZhUiC(L"新建");
+                it.icon = FluentIconGlyph::Add;
+                it.is_enabled = btn_new_ && btn_new_->IsEnabled();
+                it.submenu_items = BuildNewMenuItems();
+                items.push_back(std::move(it));
+                break;
+            }
+            case CommandSlot::Cut: {
+                ui::PopupMenuItem it{};
+                it.label = is_en ? L"Cut" : ZhUiC(L"剪切");
+                it.shortcut_hint = L"Ctrl+X";
+                it.icon = FluentIconGlyph::Cut;
+                it.is_enabled = btn_cut_ && btn_cut_->IsEnabled();
+                it.on_invoke = [this, weak_self]() {
+                    if (!weak_self.expired() && on_cut_) on_cut_();
+                };
+                items.push_back(std::move(it));
+                break;
+            }
+            case CommandSlot::Copy: {
+                ui::PopupMenuItem it{};
+                it.label = is_en ? L"Copy" : ZhUiC(L"复制");
+                it.shortcut_hint = L"Ctrl+C";
+                it.icon = FluentIconGlyph::Copy;
+                it.is_enabled = btn_copy_ && btn_copy_->IsEnabled();
+                it.on_invoke = [this, weak_self]() {
+                    if (!weak_self.expired() && on_copy_) on_copy_();
+                };
+                items.push_back(std::move(it));
+                break;
+            }
+            case CommandSlot::Paste: {
+                ui::PopupMenuItem it{};
+                it.label = is_en ? L"Paste" : ZhUiC(L"粘贴");
+                it.shortcut_hint = L"Ctrl+V";
+                it.icon = FluentIconGlyph::Paste;
+                it.is_enabled = btn_paste_ && btn_paste_->IsEnabled();
+                it.on_invoke = [this, weak_self]() {
+                    if (!weak_self.expired() && on_paste_) on_paste_();
+                };
+                items.push_back(std::move(it));
+                break;
+            }
+            case CommandSlot::Rename: {
+                ui::PopupMenuItem it{};
+                it.label = is_en ? L"Rename" : ZhUiC(L"重命名");
+                it.shortcut_hint = L"F2";
+                it.icon = FluentIconGlyph::Rename;
+                it.is_enabled = btn_rename_ && btn_rename_->IsEnabled();
+                it.on_invoke = [this, weak_self]() {
+                    if (!weak_self.expired() && on_rename_) on_rename_();
+                };
+                items.push_back(std::move(it));
+                break;
+            }
+            case CommandSlot::Delete: {
+                ui::PopupMenuItem it{};
+                it.label = is_en ? L"Delete" : ZhUiC(L"删除");
+                it.shortcut_hint = L"Del";
+                it.icon = FluentIconGlyph::Delete;
+                it.is_enabled = btn_delete_ && btn_delete_->IsEnabled();
+                it.on_invoke = [this, weak_self]() {
+                    if (!weak_self.expired() && on_delete_) on_delete_();
+                };
+                items.push_back(std::move(it));
+                break;
+            }
+            case CommandSlot::Sort: {
+                ui::PopupMenuItem it{};
+                it.label = is_en ? L"Sort" : ZhUiC(L"排序");
+                it.icon = FluentIconGlyph::Sort;
+                it.is_enabled = btn_sort_ && btn_sort_->IsEnabled();
+                it.submenu_items = BuildSortMenuItems();
+                items.push_back(std::move(it));
+                break;
+            }
+            case CommandSlot::View: {
+                ui::PopupMenuItem it{};
+                it.label = is_en ? L"View" : ZhUiC(L"查看");
+                it.icon = (state_.view_mode == FileExplorerViewMode::Details)
+                    ? FluentIconGlyph::ViewList
+                    : FluentIconGlyph::ViewGrid;
+                it.is_enabled = true;
+                it.submenu_items = BuildViewMenuItems();
+                items.push_back(std::move(it));
+                break;
+            }
+            case CommandSlot::Eject: {
+                ui::PopupMenuItem it{};
+                const wchar_t drv = state_.ejectable_drive_letter;
+                it.label = (drv != 0)
+                    ? (is_en
+                           ? (std::wstring(L"Eject (") + drv + L":)")
+                           : (std::wstring(ZhUiC(L"弹出 (")) + drv + L":)"))
+                    : (is_en ? L"Eject" : ZhUiC(L"弹出"));
+                it.icon = FluentIconGlyph::Eject;
+                it.is_enabled = btn_eject_ && btn_eject_->IsEnabled() && drv != 0;
+                it.on_invoke = [this, weak_self, drv]() {
+                    if (!weak_self.expired() && on_eject_drive_ && drv != 0) {
+                        on_eject_drive_(drv);
+                    }
+                };
+                items.push_back(std::move(it));
+                break;
+            }
+            case CommandSlot::EmptyBin: {
+                ui::PopupMenuItem it{};
+                it.label = std::wstring(Tr(StringId::FileMgrEmptyRecycleBin));
+                it.icon = FluentIconGlyph::Delete;
+                it.is_enabled = btn_empty_bin_ && btn_empty_bin_->IsEnabled();
+                it.on_invoke = [this, weak_self]() {
+                    if (!weak_self.expired() && on_empty_bin_) {
+                        on_empty_bin_();
+                    }
+                };
+                items.push_back(std::move(it));
+                break;
+            }
+            case CommandSlot::RestoreBin: {
+                ui::PopupMenuItem it{};
+                const bool sel_only = (state_.selected_count > 0);
+                it.label = sel_only
+                    ? (is_en ? L"Restore selected" : ZhUiC(L"还原选定项目"))
+                    : (is_en ? L"Restore all items" : ZhUiC(L"还原所有项目"));
+                it.icon = FluentIconGlyph::Refresh;
+                it.is_enabled = btn_restore_bin_ && btn_restore_bin_->IsEnabled();
+                it.on_invoke = [this, weak_self, sel_only]() {
+                    if (!weak_self.expired() && on_restore_bin_) {
+                        on_restore_bin_(sel_only);
+                    }
+                };
+                items.push_back(std::move(it));
+                break;
+            }
+        }
+    }
+
+    // 2. Curated common actions for the current location & selection
+    if (more_menu_builder_) {
+        auto extra_items = more_menu_builder_();
+        if (!extra_items.empty()) {
+            if (!items.empty()) {
+                items.push_back(ui::PopupMenuItem::Separator());
+            }
+            for (auto& extra : extra_items) {
+                items.push_back(std::move(extra));
+            }
+        }
+    }
+
+    return items;
+}
+
 void ExplorerCommandBar::Arrange(const RectF& final_rect_dip) {
     Widget::Arrange(final_rect_dip);
     divider_x_positions_.clear();
+    overflow_slots_.clear();
 
     const RectF local = GetLocalBounds();
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
-    const float y = (local.Height() - kControlHeightDip) * 0.5f;
 
-    float x = 10.0f;
-    auto place_w = [&](const std::shared_ptr<ui::ButtonControl>& btn, float w) {
-        if (btn && btn->IsVisible()) {
-            btn->Arrange(RectF::FromXYWH(x, y, w, kControlHeightDip));
-            x += w + 3.0f;
+    auto hide_btn = [](const std::shared_ptr<ui::ButtonControl>& btn) {
+        if (btn) {
+            btn->SetVisible(false);
+            btn->Arrange({});
         }
     };
-    auto add_divider = [&]() {
-        x += 4.0f;
-        divider_x_positions_.push_back(x);
-        x += 7.0f;
-    };
 
-    place_w(btn_new_, is_en ? 88.0f : 90.0f);
-    add_divider();
+    hide_btn(btn_new_);
+    hide_btn(btn_cut_);
+    hide_btn(btn_copy_);
+    hide_btn(btn_paste_);
+    hide_btn(btn_rename_);
+    hide_btn(btn_delete_);
+    hide_btn(btn_sort_);
+    hide_btn(btn_view_);
+    hide_btn(btn_eject_);
+    hide_btn(btn_empty_bin_);
+    hide_btn(btn_restore_bin_);
+    hide_btn(btn_more_);
 
-    place_w(btn_cut_, kIconBtnWidthDip);
-    place_w(btn_copy_, kIconBtnWidthDip);
-    place_w(btn_paste_, kIconBtnWidthDip);
-    place_w(btn_rename_, kIconBtnWidthDip);
-    place_w(btn_delete_, kIconBtnWidthDip);
-
-    if (state_.location_kind == ExplorerLocationKind::RecycleBin) {
-        add_divider();
-        place_w(btn_empty_bin_, is_en ? 148.0f : 112.0f);
-        const float restore_w = (state_.selected_count > 0)
-            ? (is_en ? 140.0f : 124.0f)
-            : (is_en ? 142.0f : 124.0f);
-        place_w(btn_restore_bin_, restore_w);
+    if (local.Width() <= 4.0f || local.Height() <= 4.0f) {
+        hide_btn(btn_details_pane_);
+        return;
     }
 
-    add_divider();
-    place_w(btn_sort_, is_en ? 82.0f : 84.0f);
-    place_w(btn_view_, is_en ? 84.0f : 84.0f);
+    const float y = (local.Height() - kControlHeightDip) * 0.5f;
 
-    const float actions_w = is_en ? 82.0f : 72.0f;
-    const float right_actions_x = (std::max)(x + 6.0f, local.Width() - 10.0f - actions_w);
-    if (btn_actions_) {
-        btn_actions_->Arrange(RectF::FromXYWH(right_actions_x, y, actions_w, kControlHeightDip));
+    struct EligibleItem {
+        CommandSlot slot;
+        int group_id;
+        std::shared_ptr<ui::ButtonControl> btn;
+        float width_dip = 0.0f;
+    };
+
+    std::vector<EligibleItem> eligible;
+    eligible.reserve(10);
+    auto push_item = [&](CommandSlot slot, int group_id, const std::shared_ptr<ui::ButtonControl>& btn, bool icon_only) {
+        if (btn) {
+            eligible.push_back(EligibleItem{slot, group_id, btn, MeasureButtonWidthDip(btn, icon_only)});
+        }
+    };
+
+    const bool has_eject = (state_.ejectable_drive_letter != 0);
+    switch (state_.location_kind) {
+        case ExplorerLocationKind::RecycleBin:
+            push_item(CommandSlot::Cut, 1, btn_cut_, true);
+            push_item(CommandSlot::Delete, 1, btn_delete_, true);
+            push_item(CommandSlot::Sort, 2, btn_sort_, false);
+            push_item(CommandSlot::View, 2, btn_view_, false);
+            push_item(CommandSlot::EmptyBin, 3, btn_empty_bin_, false);
+            push_item(CommandSlot::RestoreBin, 3, btn_restore_bin_, false);
+            break;
+
+        case ExplorerLocationKind::ThisPc:
+            push_item(CommandSlot::Rename, 1, btn_rename_, true);
+            push_item(CommandSlot::View, 2, btn_view_, false);
+            if (has_eject) {
+                push_item(CommandSlot::Eject, 3, btn_eject_, false);
+            }
+            break;
+
+        case ExplorerLocationKind::NormalFolder:
+        case ExplorerLocationKind::SearchResults:
+        default:
+            push_item(CommandSlot::New, 0, btn_new_, false);
+            push_item(CommandSlot::Cut, 1, btn_cut_, true);
+            push_item(CommandSlot::Copy, 1, btn_copy_, true);
+            push_item(CommandSlot::Paste, 1, btn_paste_, true);
+            push_item(CommandSlot::Rename, 1, btn_rename_, true);
+            push_item(CommandSlot::Delete, 1, btn_delete_, true);
+            push_item(CommandSlot::Sort, 2, btn_sort_, false);
+            push_item(CommandSlot::View, 2, btn_view_, false);
+            if (has_eject) {
+                push_item(CommandSlot::Eject, 3, btn_eject_, false);
+            }
+            break;
+    }
+
+    constexpr float kEdgePad = 10.0f;
+    constexpr float kBtnGap = 3.0f;
+    constexpr float kDivLead = 4.0f;
+    constexpr float kDivTrail = 7.0f;
+    constexpr float kDivSpan = kDivLead + kDivTrail;
+    constexpr float kRightGap = 8.0f;
+    constexpr float kMoreBtnW = kIconBtnWidthDip;
+
+    float total_left_with_more_w = kMoreBtnW;
+    if (!eligible.empty()) {
+        float left_w = 0.0f;
+        int prev_g = -1;
+        for (size_t i = 0; i < eligible.size(); ++i) {
+            if (prev_g != -1 && prev_g != eligible[i].group_id) {
+                left_w += kDivSpan;
+            }
+            left_w += eligible[i].width_dip + kBtnGap;
+            prev_g = eligible[i].group_id;
+        }
+        total_left_with_more_w = left_w + kDivSpan + kMoreBtnW;
+    }
+
+    // Anchor far-right '详细信息' ('Details') toggle button: full label when room permits, icon-only when tight
+    float details_w = kIconBtnWidthDip;
+    if (btn_details_pane_) {
+        btn_details_pane_->SetContentLayout(ui::ButtonContentLayout::IconAndTextHorizontal);
+        btn_details_pane_->SetPadding(ThicknessF{10.0f, 0.0f, 10.0f, 0.0f});
+        const float full_details_w = MeasureButtonWidthDip(btn_details_pane_, false);
+        const bool fits_full =
+            (kEdgePad + total_left_with_more_w + kRightGap + full_details_w + kEdgePad <= local.Width());
+        if (fits_full) {
+            details_w = full_details_w;
+        } else {
+            btn_details_pane_->SetContentLayout(ui::ButtonContentLayout::IconOnly);
+            btn_details_pane_->SetPadding(ThicknessF{0.0f, 0.0f, 0.0f, 0.0f});
+            details_w = kIconBtnWidthDip;
+        }
+    }
+
+    const float clamped_details_w = (std::min)(details_w, (std::max)(0.0f, local.Width() - 8.0f));
+    const float details_x = (std::max)(4.0f, local.Width() - kEdgePad - clamped_details_w);
+    if (btn_details_pane_) {
+        btn_details_pane_->SetVisible(clamped_details_w >= 16.0f);
+        btn_details_pane_->Arrange(RectF::FromXYWH(details_x, y, clamped_details_w, kControlHeightDip));
+    }
+
+    const float max_more_right = details_x - kRightGap;
+    float x = kEdgePad;
+    int last_placed_group = -1;
+    bool overflowed = false;
+
+    for (const auto& item : eligible) {
+        if (overflowed) {
+            overflow_slots_.push_back(item.slot);
+            continue;
+        }
+
+        const float div_extra =
+            (last_placed_group != -1 && last_placed_group != item.group_id) ? kDivSpan : 0.0f;
+        const float x_after_item = x + div_extra + item.width_dip + kBtnGap;
+        const float needed_right_with_more = x_after_item + kDivSpan + kMoreBtnW;
+        if (needed_right_with_more <= max_more_right) {
+            if (div_extra > 0.0f) {
+                divider_x_positions_.push_back(x + kDivLead);
+                x += kDivSpan;
+            }
+            item.btn->SetVisible(true);
+            item.btn->Arrange(RectF::FromXYWH(x, y, item.width_dip, kControlHeightDip));
+            x = x_after_item;
+            last_placed_group = item.group_id;
+        } else {
+            overflowed = true;
+            overflow_slots_.push_back(item.slot);
+        }
+    }
+
+    // Place '...' immediately after the last visible left group
+    if (btn_more_) {
+        if (last_placed_group != -1) {
+            divider_x_positions_.push_back(x + kDivLead);
+            x += kDivSpan;
+            btn_more_->SetVisible(true);
+            btn_more_->Arrange(RectF::FromXYWH(x, y, kMoreBtnW, kControlHeightDip));
+        } else {
+            const float fallback_w = (std::min)(kMoreBtnW, (std::max)(0.0f, max_more_right - kEdgePad));
+            if (fallback_w >= 16.0f) {
+                btn_more_->SetVisible(true);
+                btn_more_->Arrange(RectF::FromXYWH(kEdgePad, y, fallback_w, kControlHeightDip));
+            }
+        }
+        btn_more_->SetTooltipText(
+            !overflow_slots_.empty()
+                ? (is_en ? L"See more commands" : ZhUiC(L"查看更多命令"))
+                : (is_en ? L"See more" : ZhUiC(L"查看更多")));
     }
 }
 
@@ -638,7 +1106,7 @@ void ExplorerCommandBar::OnPaintOverlay(const ui::PaintContext& ctx) {
         return;
     }
 
-    // Draw crisp trailing '▾' chevrons on dropdown buttons (New, Sort, View) and Accent '+' tint on New
+    // Draw crisp trailing '▾' chevrons on dropdown buttons (New, Sort, View)
     auto draw_trailing_chevron = [&](const std::shared_ptr<ui::ButtonControl>& btn) {
         if (!btn || !btn->IsVisible()) {
             return;
@@ -657,30 +1125,6 @@ void ExplorerCommandBar::OnPaintOverlay(const ui::PaintContext& ctx) {
     draw_trailing_chevron(btn_new_);
     draw_trailing_chevron(btn_sort_);
     draw_trailing_chevron(btn_view_);
-
-    // Draw authentic Win11 circular Accent '+' badge on the left of 'New' ('新建')
-    if (btn_new_ && btn_new_->IsVisible()) {
-        const RectF b = btn_new_->GetBounds();
-        const bool enabled = btn_new_->IsEffectivelyEnabled();
-        const float press_y = (btn_new_->IsPressed() && enabled) ? 0.5f : 0.0f;
-        const PointF badge_center{b.left + 17.0f, b.Center().y + press_y};
-        if (enabled) {
-            if (auto* accent_b = ctx.brushes->GetBrush(ThemeBrushRole::Accent)) {
-                ctx.dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(badge_center.x, badge_center.y), 8.5f, 8.5f), accent_b);
-            }
-            const RectF plus_rc = RectF::FromXYWH(badge_center.x - 8.0f, badge_center.y - 8.0f, 16.0f, 16.0f);
-            ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::Add, plus_rc, ThemeBrushRole::AccentText, 9.5f);
-        } else {
-            if (auto* dis_b = ctx.brushes->GetBrush(ThemeBrushRole::BorderSubtle)) {
-                ctx.dc->DrawEllipse(
-                    D2D1::Ellipse(D2D1::Point2F(badge_center.x, badge_center.y), 8.0f, 8.0f),
-                    dis_b,
-                    1.0f);
-            }
-            const RectF plus_rc = RectF::FromXYWH(badge_center.x - 8.0f, badge_center.y - 8.0f, 16.0f, 16.0f);
-            ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::Add, plus_rc, ThemeBrushRole::TextDisabled, 9.5f);
-        }
-    }
 }
 
 } // namespace liteshell::modules::file_manager

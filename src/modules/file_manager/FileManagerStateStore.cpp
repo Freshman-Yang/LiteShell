@@ -342,6 +342,36 @@ void FileManagerStateStore::SetNavSidebarWidthDip(float width_dip) {
     }
 }
 
+void FileManagerStateStore::SetShowNavPane(bool show) {
+    bool mutated = false;
+    {
+        std::unique_lock lock(mutex_);
+        if (state_.layout.show_nav_pane != show) {
+            state_.layout.show_nav_pane = show;
+            MarkDirtyLocked();
+            mutated = true;
+        }
+    }
+    if (mutated) {
+        NotifyDirtyListeners();
+    }
+}
+
+void FileManagerStateStore::SetShowCommandBar(bool show) {
+    bool mutated = false;
+    {
+        std::unique_lock lock(mutex_);
+        if (state_.layout.show_command_bar != show) {
+            state_.layout.show_command_bar = show;
+            MarkDirtyLocked();
+            mutated = true;
+        }
+    }
+    if (mutated) {
+        NotifyDirtyListeners();
+    }
+}
+
 void FileManagerStateStore::SetPreviewPaneOpen(bool open) {
     bool mutated = false;
     {
@@ -618,6 +648,8 @@ std::string FileManagerStateStore::SerializeToToml(const FileManagerPersistentSt
     oss << "[layout]\n";
     oss << "nav_sidebar_width_dip = "
         << static_cast<int32_t>(std::lround(state.layout.nav_sidebar_width_dip)) << "\n";
+    oss << "show_nav_pane = " << (state.layout.show_nav_pane ? "true" : "false") << "\n";
+    oss << "show_command_bar = " << (state.layout.show_command_bar ? "true" : "false") << "\n";
     oss << "preview_pane_open = " << (state.layout.preview_pane_open ? "true" : "false") << "\n";
     oss << "preview_pane_width_dip = "
         << static_cast<int32_t>(std::lround(state.layout.preview_pane_width_dip)) << "\n";
@@ -737,6 +769,10 @@ bool FileManagerStateStore::ParseFromToml(
         } else if (current_section == "layout") {
             if (key == "nav_sidebar_width_dip") {
                 (void)TryParseFloat(raw_val, parsed.layout.nav_sidebar_width_dip);
+            } else if (key == "show_nav_pane") {
+                (void)TryParseBool(raw_val, parsed.layout.show_nav_pane);
+            } else if (key == "show_command_bar") {
+                (void)TryParseBool(raw_val, parsed.layout.show_command_bar);
             } else if (key == "preview_pane_open") {
                 (void)TryParseBool(raw_val, parsed.layout.preview_pane_open);
             } else if (key == "preview_pane_width_dip") {

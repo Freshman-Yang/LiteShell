@@ -72,6 +72,8 @@ struct FileManagerLayoutState {
     inline static constexpr float kMaxPreviewPaneWidthDip = 640.0f;
 
     float nav_sidebar_width_dip = kDefaultNavSidebarWidthDip;
+    bool show_nav_pane = true;
+    bool show_command_bar = true;
     bool preview_pane_open = false;
     float preview_pane_width_dip = kDefaultPreviewPaneWidthDip;
     FileExplorerViewMode view_mode = FileExplorerViewMode::Details;
@@ -177,6 +179,8 @@ public:
     void UpdateColumnsState(const FileManagerColumnsState& columns_state);
 
     void SetNavSidebarWidthDip(float width_dip);
+    void SetShowNavPane(bool show);
+    void SetShowCommandBar(bool show);
     void SetPreviewPaneOpen(bool open);
     void SetPreviewPaneWidthDip(float width_dip);
     void SetViewMode(FileExplorerViewMode mode);

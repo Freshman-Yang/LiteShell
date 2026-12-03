@@ -2,20 +2,26 @@
 #include "modules/file_manager/FileExplorerWindow.h"
 #include "modules/file_manager/ThisPcDrivesView.h"
 #include "modules/file_manager/RecycleBinView.h"
+#include "modules/file_manager/ZipArchiveReader.h"
 #include "common/Constants.h"
 #include "common/Hash.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/window/ShellHooks.h"
+#include "shell_view/FileOperationEngine.h"
+#include "shell_view/NativeContextMenuHost.h"
 #include "ui/controls/PopupMenuWindow.h"
 #include <cwctype>
 #include <dwmapi.h>
+#include <filesystem>
 #include <propsys.h>
 #include <propkey.h>
 #include <uxtheme.h>
 #include <windowsx.h>
+#include <winnetwk.h>
 
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "mpr.lib")
 #pragma comment(lib, "propsys.lib")
 #pragma comment(lib, "uxtheme.lib")
 
@@ -28,6 +34,19 @@ constexpr UINT_PTR kTimerIdNavTransitionFallback = 0x5103;
 constexpr UINT kStateDebounceTimerMs = 520;
 constexpr UINT kNavTransitionFallbackMs = 45;
 constexpr float kAutoCollapsePreviewWindowWidthDip = 640.0f;
+
+[[nodiscard]] bool IsDriveRootPathLocal(std::wstring_view raw_path, wchar_t* out_letter = nullptr) noexcept {
+    const std::wstring stripped = os::FileSystemUtils::StripExtendedLengthPrefix(raw_path);
+    if ((stripped.size() == 2 && std::iswalpha(stripped[0]) && stripped[1] == L':') ||
+        (stripped.size() == 3 && std::iswalpha(stripped[0]) && stripped[1] == L':' &&
+         (stripped[2] == L'\\' || stripped[2] == L'/'))) {
+        if (out_letter != nullptr) {
+            *out_letter = static_cast<wchar_t>(::towupper(stripped[0]));
+        }
+        return true;
+    }
+    return false;
+}
 
 [[nodiscard]] bool NormalizedFolderPathsEqual(std::wstring_view a, std::wstring_view b) {
     return HashNormalizedPathFnv1a64(DirectoryEnumerator::NormalizeDirectoryPath(a)) ==
@@ -279,7 +298,8 @@ public:
                 }
             }
             // Subtle divider between View Mode buttons and Preview Pane toggle button on Status Bar right
-            if (owner_->btn_status_preview_pane_ && owner_->btn_status_grid_view_) {
+            if (owner_->btn_status_preview_pane_ && owner_->btn_status_preview_pane_->IsVisible() &&
+                owner_->btn_status_grid_view_ && owner_->btn_status_grid_view_->IsVisible()) {
                 const RectF grc = owner_->btn_status_grid_view_->GetBounds();
                 const RectF prc = owner_->btn_status_preview_pane_->GetBounds();
                 if (!grc.IsEmpty() && !prc.IsEmpty()) {
@@ -490,6 +510,8 @@ bool FileExplorerWindow::InitializeAndShow(
         layout_state = state_store_->GetLayoutState();
     }
     nav_sidebar_width_dip_ = layout_state.nav_sidebar_width_dip;
+    show_nav_pane_ = layout_state.show_nav_pane;
+    show_command_bar_ = layout_state.show_command_bar;
     preview_pane_width_dip_ = layout_state.preview_pane_width_dip;
     preview_pane_open_ = layout_state.preview_pane_open;
 
@@ -745,6 +767,7 @@ bool FileExplorerWindow::InitializeAndShow(
                     file_list_viewport_->RequestFocus();
                 }
             }
+            SyncCommandBarState();
             RenderFrame();
         });
 
@@ -773,7 +796,17 @@ bool FileExplorerWindow::InitializeAndShow(
                 if (tab_bar_) {
                     tab_bar_->InvalidateInactiveTabSnapshots();
                 }
+                SyncCommandBarState();
                 enumerator_.RefreshCurrentDirectoryAsync(true);
+            });
+
+        item_checkboxes_sub_ = host_ctx_.eventBus->SubscribeScoped<events::ItemCheckboxesChangedEvent>(
+            [this, alive](const events::ItemCheckboxesChangedEvent&) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                SyncCommandBarState();
+                RenderFrame();
             });
 
         desktop_changed_sub_ = host_ctx_.eventBus->SubscribeScoped<events::DesktopNamespaceChangedEvent>(
@@ -951,6 +984,7 @@ void FileExplorerWindow::CloseAndDestroy() noexcept {
     is_closed_ = true;
 
     view_options_sub_.Reset();
+    item_checkboxes_sub_.Reset();
     desktop_changed_sub_.Reset();
     assoc_changed_sub_.Reset();
 
@@ -1049,6 +1083,7 @@ void FileExplorerWindow::BuildUiTree() {
     root_widget_ = std::make_shared<ExplorerRootWidget>(this);
     tab_bar_ = std::make_shared<TabBarController>();
     address_bar_ = std::make_shared<AddressBreadcrumbBar>();
+    command_bar_ = std::make_shared<ExplorerCommandBar>();
     nav_sidebar_ = std::make_shared<NavigationSidebarView>();
     file_list_viewport_ = std::make_shared<FileListViewport>();
 
@@ -1196,6 +1231,16 @@ void FileExplorerWindow::BuildUiTree() {
     address_bar_->SetOnPreviewPaneToggled([this](bool open) {
         SetPreviewPaneOpen(open);
     });
+    address_bar_->SetOnEjectDriveClicked([this](wchar_t drive_letter) {
+        if (drive_letter == 0) {
+            return;
+        }
+        if (custom_cmd_adapter_.eject_drive) {
+            custom_cmd_adapter_.eject_drive(drive_letter);
+        } else if (nav_sidebar_) {
+            nav_sidebar_->EjectRemovableDriveAsync(drive_letter);
+        }
+    });
     address_bar_->SetOnSearchQueryChanged([this](const std::wstring& query, bool committed) {
         CancelSearchTrack2DebounceTimer();
         auto* active = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
@@ -1272,92 +1317,21 @@ void FileExplorerWindow::BuildUiTree() {
 
     file_list_viewport_->SetOnSortChanged(
         [this](shell_view::ShellSortField field, bool asc) {
-            if (file_list_viewport_) {
-                const auto cur_snap = file_list_viewport_->GetSnapshot();
-                if (cur_snap && cur_snap->is_search_result) {
-                    auto next_snap = std::make_shared<DirectorySnapshot>();
-                    next_snap->generation_id = cur_snap->generation_id + 1;
-                    next_snap->folder_path = cur_snap->folder_path;
-                    next_snap->status = cur_snap->status;
-                    next_snap->win32_error_code = cur_snap->win32_error_code;
-                    next_snap->is_search_result = true;
-                    next_snap->is_downloads_root = cur_snap->is_downloads_root;
-                    next_snap->is_incremental_watcher_update = true;
-                    next_snap->backing_arena_owner =
-                        (cur_snap->string_arena.GetTotalAllocatedChars() > 0 ||
-                         !cur_snap->backing_arena_owner)
-                            ? cur_snap
-                            : cur_snap->backing_arena_owner;
-                    next_snap->entries = cur_snap->entries;
-                    const bool folders_first =
-                        (field != shell_view::ShellSortField::DateAdded) &&
-                        !(cur_snap->is_downloads_root && field == shell_view::ShellSortField::DateModified);
-                    next_snap->sort_field = field;
-                    next_snap->sort_ascending = asc;
-
-                    constexpr size_t kAsyncSearchSortThreshold = 512u;
-                    if (next_snap->entries.size() > kAsyncSearchSortThreshold &&
-                        host_ctx_.threadPool != nullptr &&
-                        host_ctx_.threadPool->IsRunning() &&
-                        host_ctx_.eventBus != nullptr) {
-                        const uint64_t sort_gen =
-                            search_sort_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
-                        const auto alive = alive_token_;
-                        host_ctx_.threadPool->SubmitMta(
-                            [this, alive, sort_gen, next_snap, field, asc, folders_first]() {
-                                if (!alive || !alive->load(std::memory_order_acquire) ||
-                                    search_sort_generation_.load(std::memory_order_acquire) != sort_gen) {
-                                    return;
-                                }
-                                DirectoryEnumerator::SortEntryIndices(
-                                    next_snap->entries, next_snap->sorted_indices, field, asc, folders_first);
-                                if (!alive->load(std::memory_order_acquire) ||
-                                    search_sort_generation_.load(std::memory_order_acquire) != sort_gen) {
-                                    return;
-                                }
-                                host_ctx_.eventBus->PostCallbackToMainThread([this, alive, sort_gen, next_snap]() {
-                                    if (!alive || !alive->load(std::memory_order_acquire) ||
-                                        search_sort_generation_.load(std::memory_order_acquire) != sort_gen ||
-                                        !file_list_viewport_) {
-                                        return;
-                                    }
-                                    const auto live_snap = file_list_viewport_->GetSnapshot();
-                                    if (!live_snap || !live_snap->is_search_result) {
-                                        return;
-                                    }
-                                    file_list_viewport_->BindSnapshot(next_snap, true);
-                                    RenderFrame();
-                                });
-                            });
-                    } else {
-                        DirectoryEnumerator::SortEntryIndices(
-                            next_snap->entries, next_snap->sorted_indices, field, asc, folders_first);
-                        file_list_viewport_->BindSnapshot(next_snap, true);
-                        RenderFrame();
-                    }
-                    return;
-                }
-            }
-            if (state_store_ != nullptr) {
-                std::wstring active_path;
-                if (const auto* active_tab = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
-                    active_tab != nullptr && !active_tab->current_path.empty()) {
-                    active_path = active_tab->current_path;
-                } else if (file_list_viewport_) {
-                    if (const auto cur_snap = file_list_viewport_->GetSnapshot()) {
-                        active_path = cur_snap->folder_path;
-                    }
-                }
-                state_store_->SetSortOrderForFolder(active_path, field, asc);
-            }
-            enumerator_.ResortCurrentSnapshotAsync(field, asc);
+            ApplyFolderSortOrder(field, asc);
         });
 
     file_list_viewport_->SetOnViewModeChanged([this](FileExplorerViewMode new_mode) {
         const bool details = (new_mode == FileExplorerViewMode::Details);
         if (btn_status_details_view_) btn_status_details_view_->SetChecked(details);
         if (btn_status_grid_view_) btn_status_grid_view_->SetChecked(!details);
+        SyncCommandBarState();
     });
+
+    file_list_viewport_->SetChromeVisibilityHooks(
+        [this]() { return show_command_bar_; },
+        [this]() { return show_nav_pane_; },
+        [this](bool show) { SetShowCommandBar(show); },
+        [this](bool show) { SetShowNavPane(show); });
 
     file_list_viewport_->SetOnRefreshRequested([this]() { RefreshActiveView(); });
     file_list_viewport_->SetOnOutboundDragCompleted([this](DWORD) {
@@ -1366,8 +1340,472 @@ void FileExplorerWindow::BuildUiTree() {
         }
     });
 
+    // Wire ExplorerCommandBar callbacks
+    command_bar_->SetNewMenuItemsBuilder([this]() -> std::vector<ui::PopupMenuItem> {
+        if (file_list_viewport_ && file_list_viewport_->IsVisible()) {
+            return file_list_viewport_->BuildNewItemMenuItems();
+        }
+        return {};
+    });
+    command_bar_->SetOnNewItemRequested([this](ExplorerNewItemKind kind) {
+        if (!file_list_viewport_ || !file_list_viewport_->IsVisible()) {
+            return;
+        }
+        const bool en = (I18n::GetLanguage() == Language::EnUS);
+        switch (kind) {
+            case ExplorerNewItemKind::Folder:
+                file_list_viewport_->CreateNewFolderInCurrentDirectory();
+                break;
+            case ExplorerNewItemKind::TextDocument:
+                file_list_viewport_->CreateNewFileInCurrentDirectory(
+                    en ? L"New Text Document.txt" : ZhUiC(L"新建文本文档.txt"));
+                break;
+            case ExplorerNewItemKind::MarkdownDocument:
+                file_list_viewport_->CreateNewFileInCurrentDirectory(
+                    en ? L"New Document.md" : ZhUiC(L"新建文档.md"));
+                break;
+            case ExplorerNewItemKind::Shortcut:
+                file_list_viewport_->LaunchNewShortcutWizardInCurrentDirectory();
+                break;
+        }
+    });
+    command_bar_->SetOnCutClicked([this]() {
+        if (command_bar_ && command_bar_->GetState().location_kind == ExplorerLocationKind::RecycleBin) {
+            if (custom_cmd_adapter_.on_recycle_cut) {
+                custom_cmd_adapter_.on_recycle_cut();
+            }
+        } else if (file_list_viewport_ && file_list_viewport_->IsVisible()) {
+            file_list_viewport_->CopySelectedToClipboard(true);
+        }
+        SyncCommandBarState();
+    });
+    command_bar_->SetOnCopyClicked([this]() {
+        if (file_list_viewport_ && file_list_viewport_->IsVisible()) {
+            file_list_viewport_->CopySelectedToClipboard(false);
+        }
+        SyncCommandBarState();
+    });
+    command_bar_->SetOnPasteClicked([this]() {
+        if (file_list_viewport_ && file_list_viewport_->IsVisible()) {
+            file_list_viewport_->PasteFromClipboardIntoCurrentDirectory();
+        }
+    });
+    command_bar_->SetOnRenameClicked([this]() {
+        if (custom_center_view_ && custom_center_view_->IsVisible() && on_custom_view_rename_) {
+            (void)on_custom_view_rename_(custom_center_view_);
+        } else if (file_list_viewport_ && file_list_viewport_->IsVisible()) {
+            (void)file_list_viewport_->BeginInlineRenameFocusedItem();
+        }
+    });
+    command_bar_->SetOnDeleteClicked([this]() {
+        if (command_bar_ && command_bar_->GetState().location_kind == ExplorerLocationKind::RecycleBin) {
+            if (custom_cmd_adapter_.on_recycle_delete) {
+                custom_cmd_adapter_.on_recycle_delete();
+            }
+        } else if (file_list_viewport_ && file_list_viewport_->IsVisible()) {
+            file_list_viewport_->DeleteSelectedItems(false);
+        }
+    });
+    command_bar_->SetOnEmptyRecycleBinClicked([this]() {
+        if (custom_cmd_adapter_.on_recycle_empty) {
+            custom_cmd_adapter_.on_recycle_empty();
+        }
+    });
+    command_bar_->SetOnRestoreRecycleBinClicked([this](bool selected_only) {
+        if (custom_cmd_adapter_.on_recycle_restore) {
+            custom_cmd_adapter_.on_recycle_restore(selected_only);
+        }
+    });
+    command_bar_->SetOnEjectDriveClicked([this](wchar_t drive_letter) {
+        if (drive_letter == 0) {
+            return;
+        }
+        if (custom_cmd_adapter_.eject_drive) {
+            custom_cmd_adapter_.eject_drive(drive_letter);
+        } else if (nav_sidebar_) {
+            nav_sidebar_->EjectRemovableDriveAsync(drive_letter);
+        }
+    });
+    command_bar_->SetOnFolderSortChanged([this](shell_view::ShellSortField field, bool asc) {
+        ApplyFolderSortOrder(field, asc);
+    });
+    command_bar_->SetOnRecycleSortChanged([this](RecycleBinSortColumn col, bool asc) {
+        if (custom_cmd_adapter_.set_recycle_sort) {
+            custom_cmd_adapter_.set_recycle_sort(col, asc);
+        }
+        SyncCommandBarState();
+    });
+    command_bar_->SetOnViewModeChanged([this](FileExplorerViewMode mode) {
+        if (file_list_viewport_) {
+            file_list_viewport_->SetViewMode(mode, true);
+        }
+        SyncCommandBarState();
+    });
+    command_bar_->SetOnToggleItemCheckboxes([this](bool enabled) {
+        if (host_ctx_.configCenter != nullptr) {
+            (void)host_ctx_.configCenter->UpdateShowItemCheckboxes(enabled);
+        }
+        SyncCommandBarState();
+    });
+    command_bar_->SetOnToggleFileExtensions([this](bool enabled) {
+        if (host_ctx_.configCenter != nullptr) {
+            const auto cur = host_ctx_.configCenter->GetConfig().file_manager;
+            (void)host_ctx_.configCenter->UpdateShellViewOptions(
+                enabled, cur.show_hidden_files, cur.show_super_hidden_files);
+        }
+        SyncCommandBarState();
+    });
+    command_bar_->SetOnToggleHiddenFiles([this](bool enabled) {
+        if (host_ctx_.configCenter != nullptr) {
+            const auto cur = host_ctx_.configCenter->GetConfig().file_manager;
+            (void)host_ctx_.configCenter->UpdateShellViewOptions(
+                cur.show_file_extensions, enabled, cur.show_super_hidden_files);
+        }
+        SyncCommandBarState();
+    });
+    command_bar_->SetOnTogglePreviewPane([this](bool enabled) {
+        SetPreviewPaneOpen(enabled);
+    });
+    command_bar_->SetOnToggleCommandBar([this](bool enabled) {
+        SetShowCommandBar(enabled);
+    });
+    command_bar_->SetOnToggleNavPane([this](bool enabled) {
+        SetShowNavPane(enabled);
+    });
+    command_bar_->SetMoreMenuItemsBuilder([this]() -> std::vector<ui::PopupMenuItem> {
+        std::vector<ui::PopupMenuItem> items;
+        if (!command_bar_) {
+            return items;
+        }
+        const bool en = (I18n::GetLanguage() == Language::EnUS);
+        const ExplorerCommandBarState& st = command_bar_->GetState();
+
+        auto push_sep_if_needed = [&items]() {
+            if (!items.empty() && !items.back().is_separator) {
+                items.push_back(ui::PopupMenuItem::Separator());
+            }
+        };
+
+        auto make_format_item = [this, en](wchar_t drv) {
+            ui::PopupMenuItem fmt_it{};
+            fmt_it.label = en
+                ? (std::wstring(L"Format (") + drv + L":)...")
+                : (std::wstring(ZhUiC(L"格式化 (")) + drv + L":)...");
+            fmt_it.icon = FluentIconGlyph::HardDrive;
+            fmt_it.on_invoke = [this, drv]() {
+                if (custom_cmd_adapter_.on_before_format_drive) {
+                    custom_cmd_adapter_.on_before_format_drive(drv);
+                }
+                shell_view::NativeContextMenuHost::InvokeFormatDriveDialog(
+                    host_ctx_.threadPool, GetHwnd(), drv);
+            };
+            return fmt_it;
+        };
+
+        if (st.location_kind == ExplorerLocationKind::RecycleBin) {
+            {
+                ui::PopupMenuItem sel_all{};
+                sel_all.label = en ? L"Select all" : ZhUiC(L"全选");
+                sel_all.shortcut_hint = L"Ctrl+A";
+                sel_all.is_enabled = (st.total_items > 0);
+                sel_all.on_invoke = [this]() {
+                    if (custom_cmd_adapter_.on_recycle_select_all) {
+                        custom_cmd_adapter_.on_recycle_select_all();
+                    }
+                };
+                items.push_back(std::move(sel_all));
+            }
+            {
+                ui::PopupMenuItem sel_none{};
+                sel_none.label = en ? L"Select none" : ZhUiC(L"取消选择");
+                sel_none.is_enabled = (st.selected_count > 0);
+                sel_none.on_invoke = [this]() {
+                    if (custom_cmd_adapter_.on_recycle_clear_selection) {
+                        custom_cmd_adapter_.on_recycle_clear_selection();
+                    }
+                };
+                items.push_back(std::move(sel_none));
+            }
+            {
+                ui::PopupMenuItem sel_inv{};
+                sel_inv.label = en ? L"Invert selection" : ZhUiC(L"反选");
+                sel_inv.is_enabled = (st.total_items > 0);
+                sel_inv.on_invoke = [this]() {
+                    if (custom_cmd_adapter_.on_recycle_invert_selection) {
+                        custom_cmd_adapter_.on_recycle_invert_selection();
+                    }
+                };
+                items.push_back(std::move(sel_inv));
+            }
+            push_sep_if_needed();
+            {
+                ui::PopupMenuItem prop_it{};
+                prop_it.label = en ? L"Properties" : ZhUiC(L"属性");
+                prop_it.shortcut_hint = L"Alt+Enter";
+                prop_it.icon = FluentIconGlyph::Properties;
+                prop_it.on_invoke = [this]() { ShowPropertiesForActiveView(); };
+                items.push_back(std::move(prop_it));
+            }
+            return items;
+        }
+
+        if (st.location_kind == ExplorerLocationKind::ThisPc) {
+            const wchar_t fmt_drv = custom_cmd_adapter_.get_selected_formattable_drive_letter
+                ? custom_cmd_adapter_.get_selected_formattable_drive_letter()
+                : 0;
+            if (fmt_drv != 0) {
+                items.push_back(make_format_item(fmt_drv));
+                push_sep_if_needed();
+            }
+            {
+                ui::PopupMenuItem map_it{};
+                map_it.label = en ? L"Map network drive..." : ZhUiC(L"映射网络驱动器...");
+                map_it.icon = FluentIconGlyph::NetworkGlobe;
+                map_it.on_invoke = [pool = host_ctx_.threadPool, hwnd = GetHwnd()]() {
+                    auto fn = [hwnd]() {
+                        const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                        (void)::WNetConnectionDialog(valid_owner, RESOURCETYPE_DISK);
+                    };
+                    if (pool != nullptr && pool->IsRunning()) {
+                        pool->SubmitSta(std::move(fn));
+                    } else {
+                        fn();
+                    }
+                };
+                items.push_back(std::move(map_it));
+            }
+            {
+                ui::PopupMenuItem disc_it{};
+                disc_it.label = en ? L"Disconnect network drive..." : ZhUiC(L"断开网络驱动器...");
+                disc_it.icon = FluentIconGlyph::NetworkDisconnect;
+                disc_it.on_invoke = [pool = host_ctx_.threadPool, hwnd = GetHwnd()]() {
+                    auto fn = [hwnd]() {
+                        const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                        (void)::WNetDisconnectDialog(valid_owner, RESOURCETYPE_DISK);
+                    };
+                    if (pool != nullptr && pool->IsRunning()) {
+                        pool->SubmitSta(std::move(fn));
+                    } else {
+                        fn();
+                    }
+                };
+                items.push_back(std::move(disc_it));
+            }
+            push_sep_if_needed();
+            {
+                ui::PopupMenuItem prop_it{};
+                prop_it.label = en ? L"Properties" : ZhUiC(L"属性");
+                prop_it.shortcut_hint = L"Alt+Enter";
+                prop_it.icon = FluentIconGlyph::Properties;
+                prop_it.on_invoke = [this]() { ShowPropertiesForActiveView(); };
+                items.push_back(std::move(prop_it));
+            }
+            return items;
+        }
+
+        // NormalFolder / SearchResults
+        {
+            ui::PopupMenuItem sel_all{};
+            sel_all.label = en ? L"Select all" : ZhUiC(L"全选");
+            sel_all.shortcut_hint = L"Ctrl+A";
+            sel_all.is_enabled = (st.total_items > 0);
+            sel_all.on_invoke = [this]() {
+                if (file_list_viewport_ && file_list_viewport_->IsVisible()) {
+                    file_list_viewport_->SelectAll();
+                }
+            };
+            items.push_back(std::move(sel_all));
+        }
+        {
+            ui::PopupMenuItem sel_none{};
+            sel_none.label = en ? L"Select none" : ZhUiC(L"取消选择");
+            sel_none.is_enabled = (st.selected_count > 0);
+            sel_none.on_invoke = [this]() {
+                if (file_list_viewport_ && file_list_viewport_->IsVisible()) {
+                    file_list_viewport_->ClearSelection();
+                }
+            };
+            items.push_back(std::move(sel_none));
+        }
+        {
+            ui::PopupMenuItem sel_inv{};
+            sel_inv.label = en ? L"Invert selection" : ZhUiC(L"反选");
+            sel_inv.is_enabled = (st.total_items > 0);
+            sel_inv.on_invoke = [this]() {
+                if (file_list_viewport_ && file_list_viewport_->IsVisible()) {
+                    file_list_viewport_->InvertSelection();
+                }
+            };
+            items.push_back(std::move(sel_inv));
+        }
+
+        const bool is_normal_physical =
+            (st.location_kind == ExplorerLocationKind::NormalFolder) && !st.is_zip_archive;
+        const std::vector<std::wstring> selected_paths =
+            (file_list_viewport_ && file_list_viewport_->IsVisible() && st.selected_count > 0)
+                ? file_list_viewport_->GetSelectedPaths()
+                : std::vector<std::wstring>{};
+
+        // Archive operations (Win11 built-in ZIP/7z/TAR extract & compress)
+        if (st.is_zip_archive) {
+            if (const auto zip_split = ZipArchiveReader::SplitZipVirtualPath(st.current_path)) {
+                const std::wstring archive_path = zip_split->archive_path;
+                const std::wstring parent_dir = std::filesystem::path(archive_path).parent_path().wstring();
+                push_sep_if_needed();
+                if (!selected_paths.empty() && !parent_dir.empty()) {
+                    ui::PopupMenuItem ext_sel{};
+                    ext_sel.label = en ? L"Extract selected" : ZhUiC(L"提取所选内容");
+                    ext_sel.icon = FluentIconGlyph::ZipFolder;
+                    ext_sel.on_invoke = [pool = host_ctx_.threadPool, selected_paths, parent_dir]() {
+                        auto fn = [selected_paths, parent_dir]() {
+                            for (const auto& vp : selected_paths) {
+                                if (const auto sp = ZipArchiveReader::SplitZipVirtualPath(vp)) {
+                                    (void)ZipArchiveReader::ExtractToDirectory(
+                                        sp->archive_path, sp->inner_path, parent_dir, true);
+                                }
+                            }
+                        };
+                        if (pool != nullptr && pool->IsRunning()) {
+                            pool->SubmitMta(std::move(fn));
+                        } else {
+                            std::thread(std::move(fn)).detach();
+                        }
+                    };
+                    items.push_back(std::move(ext_sel));
+                }
+                if (auto ext_all = shell_view::NativeContextMenuHost::BuildExtractAllMenuItem(
+                        archive_path, host_ctx_.threadPool)) {
+                    items.push_back(std::move(*ext_all));
+                }
+            }
+        } else if (!selected_paths.empty()) {
+            std::vector<ui::PopupMenuItem> archive_items;
+            if (selected_paths.size() == 1) {
+                if (auto ext_all = shell_view::NativeContextMenuHost::BuildExtractAllMenuItem(
+                        selected_paths[0], host_ctx_.threadPool)) {
+                    archive_items.push_back(std::move(*ext_all));
+                }
+            }
+            if (auto compress_sub = shell_view::NativeContextMenuHost::BuildCompressToSubmenuItem(
+                    selected_paths, host_ctx_.threadPool)) {
+                archive_items.push_back(std::move(*compress_sub));
+            }
+            if (!archive_items.empty()) {
+                push_sep_if_needed();
+                for (auto& it : archive_items) {
+                    items.push_back(std::move(it));
+                }
+            }
+        }
+
+        std::wstring physical_dir;
+        if (is_normal_physical) {
+            physical_dir = os::FileSystemUtils::StripExtendedLengthPrefix(st.current_path);
+            if (physical_dir == shell_view::kVirtualPathDesktop && host_ctx_.desktopModel != nullptr) {
+                physical_dir = host_ctx_.desktopModel->GetPersonalDesktopPath().wstring();
+            }
+            if (physical_dir.starts_with(L"shell:") || physical_dir.starts_with(L"::{")) {
+                physical_dir.clear();
+            }
+        }
+
+        // Quick actions group: Pin to Quick access / Copy as path / Open in Terminal
+        {
+            std::vector<ui::PopupMenuItem> action_items;
+
+            shell_view::PinnedItemsManager* pinned_mgr =
+                host_ctx_.contextMenuHost ? host_ctx_.contextMenuHost->GetPinnedManager() : nullptr;
+            if (pinned_mgr != nullptr) {
+                std::wstring pin_target_dir;
+                if (selected_paths.size() == 1 && !st.is_zip_archive) {
+                    const std::wstring clean_sel =
+                        os::FileSystemUtils::StripExtendedLengthPrefix(selected_paths[0]);
+                    if (!clean_sel.empty() && !clean_sel.starts_with(L"shell:") && !clean_sel.starts_with(L"::{")) {
+                        const DWORD attrs = ::GetFileAttributesW(
+                            os::FileSystemUtils::ToExtendedLengthPath(clean_sel).c_str());
+                        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                            pin_target_dir = clean_sel;
+                        }
+                    }
+                } else if (st.selected_count == 0 && !physical_dir.empty()) {
+                    pin_target_dir = physical_dir;
+                }
+
+                if (!pin_target_dir.empty()) {
+                    const bool in_qa = pinned_mgr->IsPinned(events::PinTargetArea::QuickAccess, pin_target_dir);
+                    bool allow_pin = true;
+                    wchar_t drv_letter = 0;
+                    if (IsDriveRootPathLocal(pin_target_dir, &drv_letter)) {
+                        const wchar_t root[4]{drv_letter, L':', L'\\', L'\0'};
+                        const UINT dtype = ::GetDriveTypeW(root);
+                        allow_pin = (dtype == DRIVE_FIXED || dtype == DRIVE_REMOTE);
+                    }
+                    if (allow_pin || in_qa) {
+                        ui::PopupMenuItem qa_it{};
+                        qa_it.label = in_qa
+                            ? (en ? L"Unpin from Quick access" : ZhUiC(L"从快速访问取消固定"))
+                            : (en ? L"Pin to Quick access" : ZhUiC(L"固定到快速访问"));
+                        qa_it.icon = in_qa ? FluentIconGlyph::Unpin : FluentIconGlyph::Pin;
+                        qa_it.on_invoke = [pinned_mgr, pin_target_dir]() {
+                            (void)pinned_mgr->TogglePinItem(
+                                events::PinTargetArea::QuickAccess, pin_target_dir);
+                        };
+                        action_items.push_back(std::move(qa_it));
+                    }
+                }
+            }
+
+            if (st.selected_count > 0 || is_normal_physical) {
+                ui::PopupMenuItem copy_path{};
+                copy_path.label = en ? L"Copy as path" : ZhUiC(L"复制路径");
+                copy_path.shortcut_hint = L"Ctrl+Shift+C";
+                copy_path.icon = FluentIconGlyph::ClipboardList;
+                copy_path.on_invoke = [this, has_sel = (st.selected_count > 0)]() {
+                    if (file_list_viewport_ && file_list_viewport_->IsVisible()) {
+                        if (has_sel) {
+                            file_list_viewport_->CopySelectedPathsAsQuotedText();
+                        } else {
+                            file_list_viewport_->CopyCurrentFolderPathAsQuotedText();
+                        }
+                    }
+                };
+                action_items.push_back(std::move(copy_path));
+            }
+
+            if (!physical_dir.empty()) {
+                ui::PopupMenuItem term_it{};
+                term_it.label = en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
+                term_it.icon = FluentIconGlyph::Terminal;
+                term_it.on_invoke = [dir = physical_dir]() {
+                    shell_view::NativeContextMenuHost::LaunchTerminalInDirectory(dir);
+                };
+                action_items.push_back(std::move(term_it));
+            }
+
+            if (!action_items.empty()) {
+                push_sep_if_needed();
+                for (auto& it : action_items) {
+                    items.push_back(std::move(it));
+                }
+            }
+        }
+
+        push_sep_if_needed();
+        {
+            ui::PopupMenuItem prop_it{};
+            prop_it.label = en ? L"Properties" : ZhUiC(L"属性");
+            prop_it.shortcut_hint = L"Alt+Enter";
+            prop_it.icon = FluentIconGlyph::Properties;
+            prop_it.on_invoke = [this]() { ShowPropertiesForActiveView(); };
+            items.push_back(std::move(prop_it));
+        }
+
+        return items;
+    });
+
     root_widget_->AddChild(tab_bar_);
     root_widget_->AddChild(address_bar_);
+    root_widget_->AddChild(command_bar_);
     root_widget_->AddChild(nav_sidebar_);
     root_widget_->AddChild(file_list_viewport_);
     if (custom_center_view_) {
@@ -1382,6 +1820,7 @@ void FileExplorerWindow::BuildUiTree() {
     EnsureBreadcrumbOverlayTopmost();
 
     widget_host_.SetRootWidget(root_widget_);
+    SyncCommandBarState();
 }
 
 void FileExplorerWindow::EnsureBreadcrumbOverlayTopmost() {
@@ -1404,18 +1843,27 @@ void FileExplorerWindow::ArrangeFiveZones() {
     const SizeF win_dip = GetClientSizeDip();
     root_widget_->Arrange(RectF::FromXYWH(0.0f, 0.0f, win_dip.width, win_dip.height));
 
-    // Zone 1: Top Tab Bar (40 DIP) + Address/Breadcrumb Bar (44 DIP)
+    // Zone 1: Top Tab Bar (40 DIP) + Address/Breadcrumb Bar (44 DIP) + Optional Command Bar (42 DIP)
     const float tab_h = TabBarController::kTabBarHeightDip;
     const float addr_h = AddressBreadcrumbBar::kBarHeightDip;
+    const float cmd_h = (show_command_bar_ && command_bar_) ? ExplorerCommandBar::kBarHeightDip : 0.0f;
     if (tab_bar_) {
         tab_bar_->Arrange(RectF::FromXYWH(0.0f, 0.0f, win_dip.width, tab_h));
     }
     if (address_bar_) {
         address_bar_->Arrange(RectF::FromXYWH(0.0f, tab_h, win_dip.width, addr_h));
     }
+    if (command_bar_) {
+        command_bar_->SetVisible(show_command_bar_);
+        if (show_command_bar_) {
+            command_bar_->Arrange(RectF::FromXYWH(0.0f, tab_h + addr_h, win_dip.width, cmd_h));
+        } else {
+            command_bar_->Arrange({});
+        }
+    }
 
     // Zone 5: Bottom Status Bar (28 DIP)
-    const float body_top = tab_h + addr_h;
+    const float body_top = tab_h + addr_h + cmd_h;
     const float status_top = (std::max)(body_top, win_dip.height - kStatusBarHeightDip);
     const float body_h = (std::max)(0.0f, status_top - body_top);
     status_bar_rect_dip_ = RectF::FromXYWH(0.0f, status_top, win_dip.width, kStatusBarHeightDip);
@@ -1424,8 +1872,14 @@ void FileExplorerWindow::ArrangeFiveZones() {
     const float sb_btn_y = status_top + (kStatusBarHeightDip - kSbBtnSize) * 0.5f;
     float sb_btn_x = win_dip.width - 8.0f - kSbBtnSize;
     if (btn_status_preview_pane_) {
-        btn_status_preview_pane_->Arrange(RectF::FromXYWH(sb_btn_x, sb_btn_y, kSbBtnSize, kSbBtnSize));
-        sb_btn_x -= (kSbBtnSize + 4.0f);
+        if (!show_command_bar_) {
+            btn_status_preview_pane_->SetVisible(true);
+            btn_status_preview_pane_->Arrange(RectF::FromXYWH(sb_btn_x, sb_btn_y, kSbBtnSize, kSbBtnSize));
+            sb_btn_x -= (kSbBtnSize + 8.0f);
+        } else {
+            btn_status_preview_pane_->SetVisible(false);
+            btn_status_preview_pane_->Arrange({});
+        }
     }
     if (btn_status_grid_view_) {
         btn_status_grid_view_->Arrange(RectF::FromXYWH(sb_btn_x, sb_btn_y, kSbBtnSize, kSbBtnSize));
@@ -1435,19 +1889,30 @@ void FileExplorerWindow::ArrangeFiveZones() {
         btn_status_details_view_->Arrange(RectF::FromXYWH(sb_btn_x, sb_btn_y, kSbBtnSize, kSbBtnSize));
     }
 
-    // Zone 2: Left Flat Navigation Sidebar + 6 DIP Splitter
-    const float left_w = std::clamp(
-        nav_sidebar_width_dip_,
-        FileManagerLayoutState::kMinNavSidebarWidthDip,
-        (std::max)(FileManagerLayoutState::kMinNavSidebarWidthDip, win_dip.width - 240.0f));
-    if (nav_sidebar_) {
+    // Zone 2: Left Flat Navigation Sidebar + 6 DIP Splitter (hidden when !show_nav_pane_)
+    float left_w = 0.0f;
+    if (show_nav_pane_ && nav_sidebar_) {
+        left_w = std::clamp(
+            nav_sidebar_width_dip_,
+            FileManagerLayoutState::kMinNavSidebarWidthDip,
+            (std::max)(FileManagerLayoutState::kMinNavSidebarWidthDip, win_dip.width - 240.0f));
+        nav_sidebar_->SetVisible(true);
         nav_sidebar_->Arrange(RectF::FromXYWH(0.0f, body_top, left_w, body_h));
+        left_splitter_rect_dip_ = RectF::FromXYWH(
+            left_w - kSplitterHitWidthDip * 0.5f,
+            body_top,
+            kSplitterHitWidthDip,
+            body_h);
+    } else {
+        if (nav_sidebar_) {
+            nav_sidebar_->SetVisible(false);
+            nav_sidebar_->Arrange({});
+        }
+        left_splitter_rect_dip_ = {};
+        if (active_splitter_drag_ == ActiveSplitterDrag::LeftNavSplitter) {
+            active_splitter_drag_ = ActiveSplitterDrag::None;
+        }
     }
-    left_splitter_rect_dip_ = RectF::FromXYWH(
-        left_w - kSplitterHitWidthDip * 0.5f,
-        body_top,
-        kSplitterHitWidthDip,
-        body_h);
 
     // Zone 4: Right On-Demand Preview Pane (Alt+P, auto-collapsed when width < 640 DIP)
     float right_w = 0.0f;
@@ -1552,6 +2017,7 @@ void FileExplorerWindow::OnActiveTabSwitched(
             file_list_viewport_->BindSnapshot(nullptr, false);
         }
         ArrangeFiveZones();
+        SyncCommandBarState();
         RenderFrame();
         return;
     }
@@ -1654,6 +2120,92 @@ void FileExplorerWindow::OnActiveTabSwitched(
         sort_by,
         sort_asc,
         GetHwnd());
+    SyncCommandBarState();
+}
+
+void FileExplorerWindow::ApplyFolderSortOrder(shell_view::ShellSortField field, bool asc) {
+    if (file_list_viewport_) {
+        const auto cur_snap = file_list_viewport_->GetSnapshot();
+        if (cur_snap && cur_snap->is_search_result) {
+            auto next_snap = std::make_shared<DirectorySnapshot>();
+            next_snap->generation_id = cur_snap->generation_id + 1;
+            next_snap->folder_path = cur_snap->folder_path;
+            next_snap->status = cur_snap->status;
+            next_snap->win32_error_code = cur_snap->win32_error_code;
+            next_snap->is_search_result = true;
+            next_snap->is_downloads_root = cur_snap->is_downloads_root;
+            next_snap->is_incremental_watcher_update = true;
+            next_snap->backing_arena_owner =
+                (cur_snap->string_arena.GetTotalAllocatedChars() > 0 ||
+                 !cur_snap->backing_arena_owner)
+                    ? cur_snap
+                    : cur_snap->backing_arena_owner;
+            next_snap->entries = cur_snap->entries;
+            const bool folders_first =
+                (field != shell_view::ShellSortField::DateAdded) &&
+                !(cur_snap->is_downloads_root && field == shell_view::ShellSortField::DateModified);
+            next_snap->sort_field = field;
+            next_snap->sort_ascending = asc;
+
+            constexpr size_t kAsyncSearchSortThreshold = 512u;
+            if (next_snap->entries.size() > kAsyncSearchSortThreshold &&
+                host_ctx_.threadPool != nullptr &&
+                host_ctx_.threadPool->IsRunning() &&
+                host_ctx_.eventBus != nullptr) {
+                const uint64_t sort_gen =
+                    search_sort_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+                const auto alive = alive_token_;
+                host_ctx_.threadPool->SubmitMta(
+                    [this, alive, sort_gen, next_snap, field, asc, folders_first]() {
+                        if (!alive || !alive->load(std::memory_order_acquire) ||
+                            search_sort_generation_.load(std::memory_order_acquire) != sort_gen) {
+                            return;
+                        }
+                        DirectoryEnumerator::SortEntryIndices(
+                            next_snap->entries, next_snap->sorted_indices, field, asc, folders_first);
+                        if (!alive->load(std::memory_order_acquire) ||
+                            search_sort_generation_.load(std::memory_order_acquire) != sort_gen) {
+                            return;
+                        }
+                        host_ctx_.eventBus->PostCallbackToMainThread([this, alive, sort_gen, next_snap]() {
+                            if (!alive || !alive->load(std::memory_order_acquire) ||
+                                search_sort_generation_.load(std::memory_order_acquire) != sort_gen ||
+                                !file_list_viewport_) {
+                                return;
+                            }
+                            const auto live_snap = file_list_viewport_->GetSnapshot();
+                            if (!live_snap || !live_snap->is_search_result) {
+                                return;
+                            }
+                            file_list_viewport_->BindSnapshot(next_snap, true);
+                            SyncCommandBarState();
+                            RenderFrame();
+                        });
+                    });
+            } else {
+                DirectoryEnumerator::SortEntryIndices(
+                    next_snap->entries, next_snap->sorted_indices, field, asc, folders_first);
+                file_list_viewport_->BindSnapshot(next_snap, true);
+                SyncCommandBarState();
+                RenderFrame();
+            }
+            return;
+        }
+    }
+    if (state_store_ != nullptr) {
+        std::wstring active_path;
+        if (const auto* active_tab = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
+            active_tab != nullptr && !active_tab->current_path.empty()) {
+            active_path = active_tab->current_path;
+        } else if (file_list_viewport_) {
+            if (const auto cur_snap = file_list_viewport_->GetSnapshot()) {
+                active_path = cur_snap->folder_path;
+            }
+        }
+        state_store_->SetSortOrderForFolder(active_path, field, asc);
+    }
+    enumerator_.ResortCurrentSnapshotAsync(field, asc);
+    SyncCommandBarState();
 }
 
 void FileExplorerWindow::HandleNavigationRequest(
@@ -1755,9 +2307,13 @@ void FileExplorerWindow::RefreshActiveView() {
     if (address_bar_) {
         address_bar_->RefreshLocalizedText();
     }
+    if (command_bar_) {
+        command_bar_->RefreshLocalizedText();
+    }
     if (nav_sidebar_) {
         nav_sidebar_->RefreshSidebarEntries();
     }
+    SyncCommandBarState();
     if (custom_center_view_ && custom_center_view_->IsVisible() && on_custom_view_refresh_) {
         if (on_custom_view_refresh_(custom_center_view_)) {
             return;
@@ -1812,6 +2368,7 @@ void FileExplorerWindow::ShowPropertiesForActiveView() {
 }
 
 void FileExplorerWindow::UpdateStatusBarSummary(const ViewportSelectionSummary& summary) {
+    latest_selection_summary_ = summary;
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
     wchar_t buf[160]{};
     if (summary.selected_count == 0) {
@@ -1844,6 +2401,7 @@ void FileExplorerWindow::UpdateStatusBarSummary(const ViewportSelectionSummary& 
     if (root_widget_) {
         root_widget_->InvalidateLocalRect(status_bar_rect_dip_);
     }
+    SyncCommandBarState();
 }
 
 void FileExplorerWindow::SetCustomCenterViewWidget(const ui::Widget::Ptr& custom_view) {
@@ -1909,6 +2467,138 @@ void FileExplorerWindow::SetPreviewPaneOpen(bool open) {
     if (on_preview_target_changed_ && file_list_viewport_) {
         const auto sum = file_list_viewport_->ComputeSelectionSummary();
         on_preview_target_changed_(sum.single_selected_path, preview_pane_open_);
+    }
+    SyncCommandBarState();
+}
+
+void FileExplorerWindow::SetShowCommandBar(bool show) {
+    if (show_command_bar_ == show) {
+        return;
+    }
+    show_command_bar_ = show;
+    if (state_store_ != nullptr) {
+        state_store_->SetShowCommandBar(show);
+    }
+    ArrangeFiveZones();
+    SyncCommandBarState();
+    widget_host_.InvalidateAll();
+    RenderFrame();
+}
+
+void FileExplorerWindow::SetShowNavPane(bool show) {
+    if (show_nav_pane_ == show) {
+        return;
+    }
+    show_nav_pane_ = show;
+    if (state_store_ != nullptr) {
+        state_store_->SetShowNavPane(show);
+    }
+    ArrangeFiveZones();
+    SyncCommandBarState();
+    widget_host_.InvalidateAll();
+    RenderFrame();
+}
+
+void FileExplorerWindow::SyncCommandBarState() {
+    const auto* active_tab = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
+    const std::wstring current_path = active_tab ? active_tab->current_path : std::wstring{};
+    const auto snap = file_list_viewport_ ? file_list_viewport_->GetSnapshot() : nullptr;
+    const bool is_search =
+        (snap && snap->is_search_result) && !(custom_center_view_ && custom_center_view_->IsVisible());
+    const bool is_zip =
+        (snap && snap->is_zip_archive_view) && !(custom_center_view_ && custom_center_view_->IsVisible());
+    const ExplorerLocationKind loc =
+        ExplorerCommandBar::ClassifyLocationPath(current_path, is_search);
+
+    ExplorerCommandBarState st{};
+    st.location_kind = loc;
+    st.current_path = current_path;
+    st.total_items = latest_selection_summary_.total_items;
+    st.selected_count = latest_selection_summary_.selected_count;
+    st.is_zip_archive = is_zip;
+    st.show_command_bar = show_command_bar_;
+    st.show_nav_pane = show_nav_pane_;
+    st.preview_pane_open = preview_pane_open_;
+
+    if (host_ctx_.configCenter != nullptr) {
+        const auto& fm_cfg = host_ctx_.configCenter->GetConfig().file_manager;
+        st.show_item_checkboxes = fm_cfg.show_item_checkboxes;
+        st.show_file_extensions = fm_cfg.show_file_extensions;
+        st.show_hidden_files = fm_cfg.show_hidden_files;
+    }
+
+    if (file_list_viewport_) {
+        st.view_mode = file_list_viewport_->GetViewMode();
+    } else if (state_store_ != nullptr) {
+        st.view_mode = state_store_->GetLayoutState().view_mode;
+    }
+
+    if (snap && !custom_center_view_) {
+        st.sort_field = snap->sort_field;
+        st.sort_ascending = snap->sort_ascending;
+    } else if (state_store_ != nullptr) {
+        const auto sort_pref = state_store_->GetSortOrderForFolder(current_path);
+        st.sort_field = sort_pref.sort_by;
+        st.sort_ascending = sort_pref.sort_ascending;
+    }
+
+    if (loc == ExplorerLocationKind::RecycleBin) {
+        st.can_rename = false;
+        st.can_paste = false;
+        if (custom_cmd_adapter_.get_recycle_sort) {
+            const auto [rb_col, rb_asc] = custom_cmd_adapter_.get_recycle_sort();
+            st.recycle_sort_column = rb_col;
+            st.sort_ascending = rb_asc;
+        }
+    } else if (loc == ExplorerLocationKind::ThisPc) {
+        st.can_paste = false;
+        st.can_rename = custom_cmd_adapter_.can_rename_custom_selection
+            ? custom_cmd_adapter_.can_rename_custom_selection()
+            : false;
+        st.ejectable_drive_letter = custom_cmd_adapter_.get_selected_ejectable_drive_letter
+            ? custom_cmd_adapter_.get_selected_ejectable_drive_letter()
+            : 0;
+    } else {
+        st.can_rename = (st.selected_count == 1) && !is_zip;
+        st.can_paste = (loc == ExplorerLocationKind::NormalFolder) && !is_zip &&
+                       shell_view::FileOperationEngine::CanPasteFilesFromClipboard();
+        if (loc == ExplorerLocationKind::NormalFolder && !is_zip && st.selected_count == 0) {
+            const std::wstring stripped = os::FileSystemUtils::StripExtendedLengthPrefix(current_path);
+            if (stripped.size() >= 2 && std::iswalpha(stripped[0]) && stripped[1] == L':') {
+                const wchar_t drv = static_cast<wchar_t>(::towupper(stripped[0]));
+                bool ejectable = false;
+                if (custom_cmd_adapter_.is_drive_ejectable) {
+                    ejectable = custom_cmd_adapter_.is_drive_ejectable(drv);
+                } else {
+                    const wchar_t root[4]{drv, L':', L'\\', L'\0'};
+                    const UINT dtype = ::GetDriveTypeW(root);
+                    ejectable = (dtype == DRIVE_REMOVABLE || dtype == DRIVE_CDROM);
+                }
+                if (ejectable) {
+                    st.ejectable_drive_letter = drv;
+                }
+            }
+        }
+    }
+
+    last_clipboard_seq_ = ::GetClipboardSequenceNumber();
+
+    if (command_bar_) {
+        command_bar_->SyncState(st);
+    }
+
+    // Recycle Bin & removable-drive Eject actions live in the command bar when visible;
+    // fall back to the address bar when the command bar is hidden.
+    if (address_bar_) {
+        if (!show_command_bar_ && loc == ExplorerLocationKind::RecycleBin) {
+            address_bar_->SetRecycleBinActionsState(
+                true, st.total_items > 0, st.selected_count > 0);
+            address_bar_->SetEjectDriveActionState(0);
+        } else {
+            address_bar_->SetRecycleBinActionsState(false, false, false);
+            address_bar_->SetEjectDriveActionState(
+                !show_command_bar_ ? st.ejectable_drive_letter : 0);
+        }
     }
 }
 
@@ -2216,6 +2906,18 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
             return ::DefWindowProcW(GetHwnd(), WM_NCACTIVATE, wparam, static_cast<LPARAM>(-1));
         }
 
+        case WM_ACTIVATE: {
+            if (LOWORD(wparam) != WA_INACTIVE && command_bar_) {
+                last_clipboard_seq_ = ::GetClipboardSequenceNumber();
+                command_bar_->RefreshPasteCapability(
+                    shell_view::FileOperationEngine::CanPasteFilesFromClipboard());
+                if (surface_.HasDirtyRegion()) {
+                    RenderFrame();
+                }
+            }
+            break;
+        }
+
         case WM_NCHITTEST: {
             const POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             return PerformNcHitTest(pt);
@@ -2405,6 +3107,7 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
                 if (tab_bar_) {
                     tab_bar_->RefreshTabTitles();
                 }
+                SyncCommandBarState();
                 RenderFrame();
             }
             break;
@@ -2568,6 +3271,14 @@ void FileExplorerWindow::RenderFrame() {
     if (!IsValid() || !surface_.IsValid()) {
         return;
     }
+    if (command_bar_ && show_command_bar_) {
+        const DWORD seq = ::GetClipboardSequenceNumber();
+        if (seq != last_clipboard_seq_) {
+            last_clipboard_seq_ = seq;
+            command_bar_->RefreshPasteCapability(
+                shell_view::FileOperationEngine::CanPasteFilesFromClipboard());
+        }
+    }
     if (widget_host_.RenderToSurface(ColorRgba{0.0f, 0.0f, 0.0f, 0.0f}, false)) {
         ::ValidateRect(GetHwnd(), nullptr);
     }
@@ -2714,8 +3425,14 @@ shell_view::DropTargetHitResult FileExplorerWindow::HitTestWindowOleDrop(
         return res;
     }
 
+    // 2.5 Check Command Bar (prevent drops from falling through behind command bar)
+    if (command_bar_ && command_bar_->IsVisible() && command_bar_->GetBounds().Contains(win_dip)) {
+        if (file_list_viewport_) file_list_viewport_->StopOleDragEdgeAutoScroll();
+        return res;
+    }
+
     // 3. Check Left Navigation Sidebar (Quick Access pin, Drive/Folder drop, Recycle Bin delete)
-    if (nav_sidebar_ && nav_sidebar_->GetBounds().Contains(win_dip)) {
+    if (nav_sidebar_ && nav_sidebar_->IsVisible() && nav_sidebar_->GetBounds().Contains(win_dip)) {
         if (file_list_viewport_) file_list_viewport_->StopOleDragEdgeAutoScroll();
         return nav_sidebar_->HitTestDropTarget(win_dip, dragged_files);
     }

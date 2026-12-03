@@ -6,10 +6,10 @@
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
+#include "modules/file_manager/ThisPcDrivesView.h"
 #include "ui/controls/PopupMenuWindow.h"
 #include <cfgmgr32.h>
 #include <cwctype>
-#include <restartmanager.h>
 #include <setupapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -19,7 +19,6 @@
 #pragma comment(lib, "cfgmgr32.lib")
 #pragma comment(lib, "mpr.lib")
 #pragma comment(lib, "setupapi.lib")
-#pragma comment(lib, "rstrtmgr.lib")
 
 namespace liteshell::modules::file_manager {
 
@@ -162,7 +161,18 @@ constexpr uint64_t kSidebarSubfolderScanTimeoutMs = 2500;
     return (anc.back() == L'\\') || (cand[anc.size()] == L'\\');
 }
 
-[[nodiscard]] bool TryEjectViaCfgMgr32(wchar_t drive_letter) {
+[[nodiscard]] bool TryEjectViaCfgMgr32(
+    wchar_t drive_letter,
+    ThisPcDrivesView::DriveEjectVetoInfo* out_veto) {
+    if (out_veto != nullptr) {
+        *out_veto = {};
+        FILETIME ft{};
+        ::GetSystemTimeAsFileTime(&ft);
+        ULARGE_INTEGER uli{};
+        uli.LowPart = ft.dwLowDateTime;
+        uli.HighPart = ft.dwHighDateTime;
+        out_veto->eject_start_ft = uli.QuadPart;
+    }
     wchar_t vol_dev[16]{};
     std::swprintf(vol_dev, std::size(vol_dev), L"\\\\.\\%c:", drive_letter);
     HANDLE hVol = ::CreateFileW(
@@ -277,6 +287,17 @@ constexpr uint64_t kSidebarSubfolderScanTimeoutMs = 2500;
         cur = parent;
     }
 
+    if (out_veto != nullptr) {
+        wchar_t id_buf[MAX_PATH]{};
+        if (::CM_Get_Device_IDW(eject_inst, id_buf, MAX_PATH, 0) == CR_SUCCESS && id_buf[0] != L'\0') {
+            out_veto->target_device_instance_id = id_buf;
+        }
+        id_buf[0] = L'\0';
+        if (::CM_Get_Device_IDW(target_devinst, id_buf, MAX_PATH, 0) == CR_SUCCESS && id_buf[0] != L'\0') {
+            out_veto->disk_device_instance_id = id_buf;
+        }
+    }
+
     PNP_VETO_TYPE veto_type = PNP_VetoTypeUnknown;
     wchar_t veto_name[MAX_PATH]{};
     const CONFIGRET cr = ::CM_Request_Device_EjectW(
@@ -285,131 +306,16 @@ constexpr uint64_t kSidebarSubfolderScanTimeoutMs = 2500;
         veto_name,
         MAX_PATH,
         0);
-    return (cr == CR_SUCCESS && veto_type == PNP_VetoTypeUnknown);
-}
-
-[[nodiscard]] std::wstring DiagnoseDriveLockingProcessViaRestartManager(wchar_t drive_letter) {
-    std::vector<std::wstring> sample_files;
-    sample_files.reserve(64);
-    const uint64_t start_tick = ::GetTickCount64();
-
-    auto collect_dir = [&](const std::wstring& dir_path, bool recurse_one_level) {
-        if (sample_files.size() >= 64 || (::GetTickCount64() - start_tick) > 80) {
-            return;
-        }
-        WIN32_FIND_DATAW fd{};
-        const std::wstring pattern = dir_path + L"*";
-        HANDLE hFind = ::FindFirstFileExW(
-            pattern.c_str(),
-            FindExInfoBasic,
-            &fd,
-            FindExSearchNameMatch,
-            nullptr,
-            FIND_FIRST_EX_LARGE_FETCH);
-        if (hFind == INVALID_HANDLE_VALUE) {
-            return;
-        }
-        std::vector<std::wstring> child_dirs;
-        do {
-            const std::wstring_view name(fd.cFileName);
-            if (name == L"." || name == L"..") {
-                continue;
-            }
-            std::wstring full = dir_path;
-            full.append(name);
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                if (recurse_one_level && child_dirs.size() < 8) {
-                    full.push_back(L'\\');
-                    child_dirs.push_back(std::move(full));
-                }
-            } else {
-                sample_files.push_back(std::move(full));
-            }
-        } while (sample_files.size() < 64 &&
-                 (::GetTickCount64() - start_tick) <= 80 &&
-                 ::FindNextFileW(hFind, &fd) != FALSE);
-        ::FindClose(hFind);
-
-        if (recurse_one_level) {
-            for (const auto& sub : child_dirs) {
-                if (sample_files.size() >= 64 || (::GetTickCount64() - start_tick) > 80) {
-                    break;
-                }
-                WIN32_FIND_DATAW sub_fd{};
-                const std::wstring sub_pat = sub + L"*";
-                HANDLE hSub = ::FindFirstFileExW(
-                    sub_pat.c_str(),
-                    FindExInfoBasic,
-                    &sub_fd,
-                    FindExSearchNameMatch,
-                    nullptr,
-                    FIND_FIRST_EX_LARGE_FETCH);
-                if (hSub != INVALID_HANDLE_VALUE) {
-                    do {
-                        const std::wstring_view sname(sub_fd.cFileName);
-                        if (sname != L"." && sname != L".." &&
-                            (sub_fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-                            sample_files.push_back(sub + std::wstring(sname));
-                        }
-                    } while (sample_files.size() < 64 &&
-                             (::GetTickCount64() - start_tick) <= 80 &&
-                             ::FindNextFileW(hSub, &sub_fd) != FALSE);
-                    ::FindClose(hSub);
-                }
-            }
-        }
-    };
-
-    wchar_t root_dir[4] = {drive_letter, L':', L'\\', L'\0'};
-    collect_dir(root_dir, true);
-    if (sample_files.empty()) {
-        return {};
+    if (cr == CR_SUCCESS && veto_type == PNP_VetoTypeUnknown) {
+        return true;
     }
-
-    DWORD rm_session = 0;
-    wchar_t session_key[CCH_RM_SESSION_KEY + 1]{};
-    if (::RmStartSession(&rm_session, 0, session_key) != ERROR_SUCCESS) {
-        return {};
-    }
-
-    std::wstring blocker_name;
-    std::vector<LPCWSTR> ptrs;
-    ptrs.reserve(sample_files.size());
-    for (const auto& f : sample_files) {
-        ptrs.push_back(f.c_str());
-    }
-
-    if (::RmRegisterResources(
-            rm_session,
-            static_cast<UINT>(ptrs.size()),
-            ptrs.data(),
-            0,
-            nullptr,
-            0,
-            nullptr) == ERROR_SUCCESS) {
-        UINT proc_needed = 0;
-        UINT proc_count = 8;
-        DWORD reboot_reasons = RmRebootReasonNone;
-        std::vector<RM_PROCESS_INFO> procs(proc_count);
-        DWORD res = ::RmGetList(rm_session, &proc_needed, &proc_count, procs.data(), &reboot_reasons);
-        if (res == ERROR_MORE_DATA && proc_needed > 0 && proc_needed <= 64) {
-            proc_count = proc_needed;
-            procs.resize(proc_count);
-            res = ::RmGetList(rm_session, &proc_needed, &proc_count, procs.data(), &reboot_reasons);
-        }
-        if (res == ERROR_SUCCESS && proc_count > 0) {
-            const DWORD self_pid = ::GetCurrentProcessId();
-            for (UINT i = 0; i < proc_count; ++i) {
-                if (procs[i].Process.dwProcessId != self_pid && procs[i].strAppName[0] != L'\0') {
-                    blocker_name = procs[i].strAppName;
-                    break;
-                }
-            }
+    if (out_veto != nullptr && veto_type != PNP_VetoTypeUnknown) {
+        out_veto->veto_type = static_cast<uint32_t>(veto_type);
+        if (veto_name[0] != L'\0') {
+            out_veto->veto_name = veto_name;
         }
     }
-
-    ::RmEndSession(rm_session);
-    return blocker_name;
+    return false;
 }
 
 [[nodiscard]] std::wstring ResolveQuickAccessDisplayName(std::wstring_view path) {
@@ -2460,20 +2366,12 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
             items.push_back(std::move(prop_it));
         }
     } else if (entry.kind == SidebarItemKind::DriveVolume) {
-        if (entry.drive_type == DRIVE_REMOVABLE && entry.drive_letter != 0) {
-            ui::PopupMenuItem eject_it{};
-            eject_it.label = is_en ? L"Eject" : ZhUiC(L"安全弹出");
-            eject_it.icon = core::FluentIconGlyph::ArrowUp;
-            eject_it.on_invoke = [weak_self, letter = entry.drive_letter]() {
-                if (auto locked = weak_self.lock()) {
-                    static_cast<NavigationSidebarView*>(locked.get())->EjectRemovableDriveAsync(letter);
-                }
-            };
-            items.push_back(std::move(eject_it));
-        } else if (entry.drive_type == DRIVE_CDROM && entry.drive_letter != 0) {
+        // Group 2: Device & quick actions (Eject / Disconnect / Pin to Quick access [fixed & network] / Terminal / Copy path)
+        if ((entry.drive_type == DRIVE_REMOVABLE || entry.drive_type == DRIVE_CDROM) &&
+            entry.drive_letter != 0) {
             ui::PopupMenuItem eject_it{};
             eject_it.label = is_en ? L"Eject" : ZhUiC(L"弹出");
-            eject_it.icon = core::FluentIconGlyph::ArrowUp;
+            eject_it.icon = core::FluentIconGlyph::Eject;
             eject_it.on_invoke = [weak_self, letter = entry.drive_letter]() {
                 if (auto locked = weak_self.lock()) {
                     static_cast<NavigationSidebarView*>(locked.get())->EjectRemovableDriveAsync(letter);
@@ -2494,18 +2392,22 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
             items.push_back(std::move(disc_it));
         }
 
-        if (entry.drive_type != DRIVE_CDROM &&
-            file_op != nullptr &&
-            shell_view::FileOperationEngine::CanPasteFilesFromClipboard()) {
-            ui::PopupMenuItem paste_it{};
-            paste_it.label = is_en ? L"Paste" : ZhUiC(L"粘贴");
-            paste_it.shortcut_hint = L"Ctrl+V";
-            paste_it.icon = core::FluentIconGlyph::Paste;
-            paste_it.on_invoke = [file_op, path = entry.target_path, hwnd]() {
-                const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
-                (void)file_op->PasteFilesFromClipboardAsync(path, valid_owner);
-            };
-            items.push_back(std::move(paste_it));
+        if (pinned_mgr != nullptr && !entry.target_path.empty()) {
+            const bool in_qa = pinned_mgr->IsPinned(events::PinTargetArea::QuickAccess, entry.target_path);
+            const bool allow_pin_qa = (entry.drive_type == DRIVE_FIXED || entry.drive_type == DRIVE_REMOTE);
+            if (allow_pin_qa || in_qa) {
+                ui::PopupMenuItem qa_it{};
+                qa_it.label = in_qa ? (is_en ? L"Unpin from Quick access" : ZhUiC(L"从快速访问取消固定"))
+                                    : (is_en ? L"Pin to Quick access" : ZhUiC(L"固定到快速访问"));
+                qa_it.icon = in_qa ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin;
+                qa_it.on_invoke = [weak_self, pinned_mgr, path = entry.target_path, name = entry.display_name]() {
+                    (void)pinned_mgr->TogglePinItem(events::PinTargetArea::QuickAccess, path, name);
+                    if (auto locked = weak_self.lock()) {
+                        static_cast<NavigationSidebarView*>(locked.get())->RebuildVisibleEntries();
+                    }
+                };
+                items.push_back(std::move(qa_it));
+            }
         }
 
         {
@@ -2518,70 +2420,66 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
             items.push_back(std::move(term_it));
         }
 
-        if (entry.drive_type != DRIVE_CDROM) {
-            items.push_back(make_new_folder_item(entry.target_path));
-        }
-
-        if (entry.drive_letter != 0 &&
-            (entry.drive_type == DRIVE_FIXED || entry.drive_type == DRIVE_REMOVABLE)) {
-            ui::PopupMenuItem clean_it{};
-            clean_it.label = is_en ? L"Disk Cleanup" : ZhUiC(L"磁盘清理");
-            clean_it.icon = core::FluentIconGlyph::Settings;
-            clean_it.on_invoke = [letter = entry.drive_letter]() {
-                os::LaunchRequest req{};
-                req.target = L"cleanmgr.exe";
-                req.arguments = std::wstring(L"/d ") + letter + L":";
-                req.kind = os::LaunchTargetKind::Win32App;
-                os::ProcessLauncher::LaunchAsync(std::move(req));
+        if (!entry.target_path.empty()) {
+            ui::PopupMenuItem copy_path{};
+            copy_path.label = is_en ? L"Copy as path" : ZhUiC(L"复制路径");
+            copy_path.shortcut_hint = L"Ctrl+Shift+C";
+            copy_path.icon = core::FluentIconGlyph::ClipboardList;
+            copy_path.on_invoke = [path = entry.target_path, hwnd]() {
+                const std::array<std::wstring, 1> single{path};
+                const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                (void)shell_view::FileOperationEngine::CopyQuotedPathsToClipboard(single, valid_owner);
             };
-            items.push_back(std::move(clean_it));
+            items.push_back(std::move(copy_path));
         }
 
-        if (entry.drive_type != DRIVE_REMOTE && entry.drive_type != DRIVE_CDROM) {
-            items.push_back(make_rename_item());
+        // Group 3: Edit (Paste / Rename)
+        const bool show_paste =
+            (entry.drive_type != DRIVE_CDROM && file_op != nullptr &&
+             shell_view::FileOperationEngine::CanPasteFilesFromClipboard());
+        const bool show_rename =
+            (entry.drive_type == DRIVE_FIXED || entry.drive_type == DRIVE_REMOVABLE);
+        if (show_paste || show_rename) {
+            items.push_back(ui::PopupMenuItem::Separator());
+            if (show_paste) {
+                ui::PopupMenuItem paste_it{};
+                paste_it.label = is_en ? L"Paste" : ZhUiC(L"粘贴");
+                paste_it.shortcut_hint = L"Ctrl+V";
+                paste_it.icon = core::FluentIconGlyph::Paste;
+                paste_it.on_invoke = [file_op, path = entry.target_path, hwnd]() {
+                    const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                    (void)file_op->PasteFilesFromClipboardAsync(path, valid_owner);
+                };
+                items.push_back(std::move(paste_it));
+            }
+            if (show_rename) {
+                items.push_back(make_rename_item());
+            }
         }
 
-        if (pinned_mgr != nullptr) {
-            const bool in_qa = pinned_mgr->IsPinned(events::PinTargetArea::QuickAccess, entry.target_path);
-            ui::PopupMenuItem qa_it{};
-            qa_it.label = in_qa ? (is_en ? L"Unpin from Quick access" : ZhUiC(L"从快速访问取消固定"))
-                                : (is_en ? L"Pin to Quick access" : ZhUiC(L"固定到快速访问"));
-            qa_it.icon = in_qa ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin;
-            qa_it.on_invoke = [weak_self, pinned_mgr, path = entry.target_path, name = entry.display_name]() {
-                (void)pinned_mgr->TogglePinItem(events::PinTargetArea::QuickAccess, path, name);
-                if (auto locked = weak_self.lock()) {
-                    static_cast<NavigationSidebarView*>(locked.get())->RebuildVisibleEntries();
-                }
-            };
-            items.push_back(std::move(qa_it));
-        }
-        if (auto pin_start = make_pin_start_item(entry.target_path, entry.display_name)) {
-            items.push_back(std::move(*pin_start));
-        }
-
-        items.push_back(ui::PopupMenuItem::Separator());
-
+        // Group 4: Maintenance (Format...)
         if (entry.drive_letter >= L'A' && entry.drive_letter <= L'Z' &&
             entry.drive_type != DRIVE_REMOTE &&
             entry.drive_type != DRIVE_CDROM &&
             !IsSystemDriveLetter(entry.drive_letter)) {
+            items.push_back(ui::PopupMenuItem::Separator());
             ui::PopupMenuItem fmt_it{};
             fmt_it.label = is_en ? L"Format..." : ZhUiC(L"格式化...");
-            fmt_it.icon = core::FluentIconGlyph::Delete;
+            fmt_it.icon = core::FluentIconGlyph::HardDrive;
             fmt_it.is_danger = false;
-            fmt_it.on_invoke = [thread_pool, hwnd, letter = entry.drive_letter]() {
-                const UINT drive_num = static_cast<UINT>(letter - L'A');
-                auto fn = [hwnd, drive_num]() {
-                    (void)::SHFormatDrive(hwnd, drive_num, SHFMT_ID_DEFAULT, 0);
-                };
-                if (thread_pool != nullptr && thread_pool->IsRunning()) {
-                    thread_pool->SubmitSta(std::move(fn));
-                } else {
-                    fn();
+            fmt_it.on_invoke = [weak_self, thread_pool, hwnd, letter = entry.drive_letter]() {
+                if (auto locked = weak_self.lock()) {
+                    auto* self = static_cast<NavigationSidebarView*>(locked.get());
+                    if (self->on_before_format_drive_) {
+                        self->on_before_format_drive_(letter);
+                    }
                 }
+                shell_view::NativeContextMenuHost::InvokeFormatDriveDialog(thread_pool, hwnd, letter);
             };
             items.push_back(std::move(fmt_it));
         }
+
+        items.push_back(ui::PopupMenuItem::Separator());
 
         {
             ui::PopupMenuItem prop_it{};
@@ -2769,11 +2667,12 @@ void NavigationSidebarView::EjectRemovableDriveAsync(wchar_t drive_letter) {
         const wchar_t root[4]{drive_letter, L':', L'\\', L'\0'};
         const bool is_cdrom = (::GetDriveTypeW(root) == DRIVE_CDROM);
         bool ejected = false;
+        ThisPcDrivesView::DriveEjectVetoInfo veto_info{};
 
         if (is_cdrom) {
             ejected = TryEjectCdRomDrive(drive_letter);
         } else {
-            ejected = TryEjectViaCfgMgr32(drive_letter);
+            ejected = TryEjectViaCfgMgr32(drive_letter, &veto_info);
 
             if (!ejected) {
                 wchar_t vol_dev[16]{};
@@ -2818,7 +2717,16 @@ void NavigationSidebarView::EjectRemovableDriveAsync(wchar_t drive_letter) {
 
         std::wstring blocker_app;
         if (!ejected) {
-            blocker_app = DiagnoseDriveLockingProcessViaRestartManager(drive_letter);
+            const auto blockers =
+                ThisPcDrivesView::DiagnoseDriveEjectBlockers(drive_letter, veto_info);
+            const bool is_en_join = (I18n::GetLanguage() == Language::EnUS);
+            const wchar_t* sep = is_en_join ? L", " : L"、";
+            for (size_t i = 0; i < blockers.size() && i < 3; ++i) {
+                if (i > 0) {
+                    blocker_app += sep;
+                }
+                blocker_app += blockers[i];
+            }
         }
 
         if (!alive->load(std::memory_order_acquire)) {

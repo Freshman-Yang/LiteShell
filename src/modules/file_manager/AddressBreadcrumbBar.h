@@ -30,6 +30,7 @@ public:
     using SearchQueryCallback = std::function<void(const std::wstring& query, bool committed)>;
     using PreviewToggleCallback = std::function<void(bool open)>;
     using ActionsButtonCallback = std::function<void(const ui::PopupMenuPlacement& placement)>;
+    using EjectDriveCallback = std::function<void(wchar_t drive_letter)>;
 
     inline static constexpr float kBarHeightDip = 42.0f;
     inline static constexpr float kInnerControlHeightDip = 34.0f;
@@ -68,6 +69,8 @@ public:
 
     // Controls contextual Recycle Bin actions ("Restore" / "Empty Recycle Bin") inside the address row.
     void SetRecycleBinActionsState(bool visible, bool has_items, bool has_selection);
+    // Controls contextual removable-drive "Eject" action inside the address row when command bar is hidden.
+    void SetEjectDriveActionState(wchar_t drive_letter);
     void RefreshLocalizedText();
 
     // ------------------------------------------------------------------------
@@ -113,6 +116,7 @@ public:
     void SetOnActionsClicked(ActionsButtonCallback cb) { on_actions_clicked_ = std::move(cb); }
     void SetOnRecycleBinEmptyClicked(SimpleActionCallback cb) { on_recycle_empty_ = std::move(cb); }
     void SetOnRecycleBinRestoreClicked(SimpleActionCallback cb) { on_recycle_restore_ = std::move(cb); }
+    void SetOnEjectDriveClicked(EjectDriveCallback cb) { on_eject_drive_ = std::move(cb); }
 
     // Widget overrides
     void Arrange(const RectF& final_rect_dip) override;
@@ -128,6 +132,7 @@ private:
 
     void RebuildSegmentLayout(BrushAndFontCache* brushes = nullptr);
     void UpdateRecycleBinActionTexts();
+    void UpdateEjectActionText();
     void CommitAddressInput(const std::wstring& raw_input);
     void OpenOverflowPopup();
     void RequestChevronSubfolderPopup(size_t segment_index);
@@ -150,8 +155,9 @@ private:
     bool recycle_actions_visible_ = false;
     bool recycle_has_items_ = false;
     bool recycle_has_selection_ = false;
+    wchar_t eject_drive_letter_ = 0;
     Language last_applied_lang_ = Language::ZhCN;
-    float recycle_divider_x_ = 0.0f;
+    float context_divider_x_ = 0.0f;
     bool address_edit_mode_ = false;
     bool breadcrumb_box_hovered_ = false;
 
@@ -163,6 +169,7 @@ private:
     std::shared_ptr<ui::InlineEditBox> search_edit_box_;
     std::shared_ptr<ui::ButtonControl> btn_recycle_restore_;
     std::shared_ptr<ui::ButtonControl> btn_recycle_empty_;
+    std::shared_ptr<ui::ButtonControl> btn_eject_drive_;
     std::shared_ptr<ui::ButtonControl> btn_actions_;
     std::shared_ptr<ui::ButtonControl> btn_preview_toggle_;
 
@@ -187,6 +194,7 @@ private:
     ActionsButtonCallback on_actions_clicked_;
     SimpleActionCallback on_recycle_empty_;
     SimpleActionCallback on_recycle_restore_;
+    EjectDriveCallback on_eject_drive_;
 };
 
 } // namespace liteshell::modules::file_manager

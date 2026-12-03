@@ -1693,6 +1693,593 @@ std::optional<LRESULT> NativeContextMenuHost::HandleMenuMessage(
     return std::nullopt;
 }
 
+namespace {
+
+std::vector<ui::PopupMenuItem> BuildNewSubmenuItemsInternal(
+    core::RenderEngine* render_engine,
+    core::ThreadPool* thread_pool,
+    core::EventBus* event_bus,
+    DesktopNamespaceModel* desktop_model,
+    FileOperationEngine* file_op,
+    HWND owner_hwnd,
+    const std::wstring& folder_path,
+    std::function<void(const std::wstring& created_path)> on_new_item_created) {
+    std::vector<ui::PopupMenuItem> sub;
+    const std::wstring effective_folder = os::FileSystemUtils::StripExtendedLengthPrefix(folder_path);
+    if (effective_folder.empty() || IsVirtualShellNodePath(effective_folder)) {
+        return sub;
+    }
+
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    auto make_type_bitmap_icon = [render_engine](
+                                     std::wstring_view ext_or_name,
+                                     uint32_t attrs) -> Microsoft::WRL::ComPtr<ID2D1Bitmap1> {
+        if (render_engine == nullptr || !render_engine->IsInitialized()) {
+            return nullptr;
+        }
+        auto cpu_res = IconExtractionPipeline::ExtractCachedTypeIconByAttributes(
+            ext_or_name, attrs, 24);
+        if (cpu_res.IsError() || !cpu_res.Value().IsValid()) {
+            return nullptr;
+        }
+        const auto& cpu = cpu_res.Value();
+        auto bmp_res = render_engine->CreateBitmapFromMemory(
+            cpu.width, cpu.height, cpu.stride, cpu.pixels_pbgra.data());
+        if (bmp_res.IsError() || !bmp_res.Value()) {
+            return nullptr;
+        }
+        return bmp_res.Value();
+    };
+
+    ui::PopupMenuItem new_folder{};
+    new_folder.label = is_en ? L"Folder" : ZhUiC(L"文件夹");
+    new_folder.shortcut_hint = L"Ctrl+Shift+N";
+    new_folder.icon = core::FluentIconGlyph::NewFolder;
+    new_folder.owned_bitmap_icon = make_type_bitmap_icon(L"folder", FILE_ATTRIBUTE_DIRECTORY);
+    new_folder.on_invoke = [file_op, new_item_cb = on_new_item_created, dest = effective_folder, owner_hwnd, is_en]() {
+        if (file_op == nullptr) {
+            return;
+        }
+        file_op->CreateNewItemAsync(
+            dest,
+            is_en ? L"New folder" : ZhUiC(L"新建文件夹"),
+            true,
+            SanitizeOwnerHwnd(owner_hwnd),
+            [new_item_cb](Result<FileOperationOutcome> res) {
+                if (res.IsOk() && !res.Value().created_or_affected_paths.empty() && new_item_cb) {
+                    new_item_cb(res.Value().created_or_affected_paths.front());
+                }
+            });
+    };
+    sub.push_back(std::move(new_folder));
+
+    ui::PopupMenuItem new_shortcut{};
+    new_shortcut.label = is_en ? L"Shortcut" : ZhUiC(L"快捷方式");
+    new_shortcut.icon = core::FluentIconGlyph::ShortcutArrow;
+    new_shortcut.on_invoke = [dest = effective_folder]() {
+        std::wstring wizard_target = dest;
+        if (!wizard_target.empty() && wizard_target.back() != L'\\') {
+            wizard_target.push_back(L'\\');
+        }
+        os::LaunchRequest req{};
+        req.kind = os::LaunchTargetKind::Win32App;
+        req.target = L"rundll32.exe";
+        req.arguments = L"appwiz.cpl,NewLinkHere " + wizard_target;
+        req.working_dir = dest;
+        os::ProcessLauncher::LaunchAsync(std::move(req));
+    };
+    sub.push_back(std::move(new_shortcut));
+
+    sub.push_back(ui::PopupMenuItem::Separator());
+
+    ui::PopupMenuItem new_txt{};
+    new_txt.label = is_en ? L"Text Document" : ZhUiC(L"文本文档");
+    new_txt.shortcut_hint = L".txt";
+    new_txt.icon = core::FluentIconGlyph::Document;
+    new_txt.owned_bitmap_icon = make_type_bitmap_icon(L".txt", FILE_ATTRIBUTE_NORMAL);
+    new_txt.on_invoke = [file_op, new_item_cb = on_new_item_created, dest = effective_folder, owner_hwnd, is_en]() {
+        if (file_op == nullptr) {
+            return;
+        }
+        file_op->CreateNewItemAsync(
+            dest,
+            is_en ? L"New Text Document.txt" : ZhUiC(L"新建文本文档.txt"),
+            false,
+            SanitizeOwnerHwnd(owner_hwnd),
+            [new_item_cb](Result<FileOperationOutcome> res) {
+                if (res.IsOk() && !res.Value().created_or_affected_paths.empty() && new_item_cb) {
+                    new_item_cb(res.Value().created_or_affected_paths.front());
+                }
+            });
+    };
+    sub.push_back(std::move(new_txt));
+
+    for (const auto& sn : GetCachedShellNewTypes()) {
+        ui::PopupMenuItem sn_item{};
+        sn_item.label = sn.type_label;
+        sn_item.shortcut_hint = sn.ext;
+        sn_item.icon = (sn.ext == L".zip") ? core::FluentIconGlyph::Folder
+                                           : core::FluentIconGlyph::Document;
+        sn_item.owned_bitmap_icon = make_type_bitmap_icon(sn.ext, FILE_ATTRIBUTE_NORMAL);
+        sn_item.on_invoke = [thread_pool,
+                             event_bus,
+                             desktop_model,
+                             file_op,
+                             dest = effective_folder,
+                             spec = sn,
+                             owner_hwnd,
+                             new_item_cb = on_new_item_created]() mutable {
+            CreateTemplatedShellNewFileAsync(
+                thread_pool,
+                event_bus,
+                desktop_model,
+                file_op,
+                std::move(dest),
+                std::move(spec),
+                SanitizeOwnerHwnd(owner_hwnd),
+                std::move(new_item_cb));
+        };
+        sub.push_back(std::move(sn_item));
+    }
+
+    return sub;
+}
+
+} // namespace
+
+std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildNewSubmenuItems(
+    HWND owner_hwnd,
+    const std::wstring& folder_path,
+    std::function<void(const std::wstring& created_path)> on_new_item_created) {
+    return BuildNewSubmenuItemsInternal(
+        popup_services_.render_engine,
+        thread_pool_,
+        event_bus_,
+        desktop_model_,
+        file_op_engine_,
+        owner_hwnd,
+        folder_path,
+        std::move(on_new_item_created));
+}
+
+void NativeContextMenuHost::InvokeFormatDriveDialog(
+    core::ThreadPool* thread_pool,
+    HWND owner_hwnd,
+    wchar_t drive_letter) {
+    InvokeNativeFormatDriveDialog(thread_pool, owner_hwnd, drive_letter);
+}
+
+namespace {
+
+[[nodiscard]] std::wstring QuoteWin32CommandLineArg(std::wstring_view arg) {
+    const bool needs_quotes =
+        arg.empty() ||
+        arg.find_first_of(L" \t\n\v\"") != std::wstring_view::npos;
+    if (!needs_quotes) {
+        return std::wstring(arg);
+    }
+    std::wstring out;
+    out.reserve(arg.size() + 8);
+    out.push_back(L'"');
+    size_t backslashes = 0;
+    for (wchar_t ch : arg) {
+        if (ch == L'\\') {
+            ++backslashes;
+        } else if (ch == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            if (backslashes > 0) {
+                out.append(backslashes, L'\\');
+                backslashes = 0;
+            }
+            out.push_back(ch);
+        }
+    }
+    if (backslashes > 0) {
+        out.append(backslashes * 2, L'\\');
+    }
+    out.push_back(L'"');
+    return out;
+}
+
+[[nodiscard]] std::wstring ResolveSystemTarExecutablePath() {
+    wchar_t sys_dir[MAX_PATH]{};
+    const UINT len = ::GetSystemDirectoryW(sys_dir, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return L"C:\\Windows\\System32\\tar.exe";
+    }
+    std::wstring path(sys_dir, len);
+    if (!path.empty() && path.back() != L'\\') {
+        path.push_back(L'\\');
+    }
+    path += L"tar.exe";
+    return path;
+}
+
+[[nodiscard]] bool RunHiddenProcessAndWait(
+    const std::wstring& exe_path,
+    std::wstring command_line,
+    DWORD* out_exit_code = nullptr) noexcept {
+    if (out_exit_code != nullptr) {
+        *out_exit_code = 1;
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = ::CreateProcessW(
+        exe_path.c_str(),
+        command_line.data(),
+        nullptr,
+        nullptr,
+        FALSE,
+        CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS,
+        nullptr,
+        nullptr,
+        &si,
+        &pi);
+    if (ok == FALSE) {
+        return false;
+    }
+    ::WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    (void)::GetExitCodeProcess(pi.hProcess, &exit_code);
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+    if (out_exit_code != nullptr) {
+        *out_exit_code = exit_code;
+    }
+    return exit_code == 0;
+}
+
+[[nodiscard]] bool PathExistsOnDisk(const std::wstring& path) noexcept {
+    return ::GetFileAttributesW(os::FileSystemUtils::ToExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+[[nodiscard]] bool CollectCommonParentAndLeafNames(
+    std::span<const std::wstring> raw_paths,
+    std::wstring& out_parent_dir,
+    std::vector<std::wstring>& out_leaf_names) {
+    out_parent_dir.clear();
+    out_leaf_names.clear();
+    if (raw_paths.empty()) {
+        return false;
+    }
+    out_leaf_names.reserve(raw_paths.size());
+    for (const auto& raw_p : raw_paths) {
+        if (raw_p.empty() || IsVirtualShellNodePath(raw_p) || IsDriveRootPath(raw_p)) {
+            return false;
+        }
+        std::wstring clean = os::FileSystemUtils::StripExtendedLengthPrefix(raw_p);
+        while (clean.size() > 3 && (clean.back() == L'\\' || clean.back() == L'/')) {
+            clean.pop_back();
+        }
+        if (clean.empty() || IsVirtualShellNodePath(clean) || IsDriveRootPath(clean)) {
+            return false;
+        }
+        const std::wstring parent = SafeExtractParentPath(clean);
+        const std::wstring leaf = ExtractLeafFileName(clean);
+        if (parent.empty() || leaf.empty()) {
+            return false;
+        }
+        if (out_parent_dir.empty()) {
+            out_parent_dir = parent;
+        } else if (::_wcsicmp(out_parent_dir.c_str(), parent.c_str()) != 0) {
+            return false;
+        }
+        out_leaf_names.push_back(leaf);
+    }
+    return !out_parent_dir.empty() && !out_leaf_names.empty();
+}
+
+[[nodiscard]] std::wstring ExtractArchiveStemName(std::wstring_view leaf_name) {
+    std::wstring lower(leaf_name);
+    for (wchar_t& ch : lower) {
+        ch = static_cast<wchar_t>(::towlower(ch));
+    }
+    if (lower.size() > 7 && lower.ends_with(L".tar.gz")) {
+        return std::wstring(leaf_name.substr(0, leaf_name.size() - 7));
+    }
+    const size_t dot = leaf_name.rfind(L'.');
+    if (dot != std::wstring_view::npos && dot > 0) {
+        return std::wstring(leaf_name.substr(0, dot));
+    }
+    return std::wstring(leaf_name);
+}
+
+[[nodiscard]] std::wstring MakeUniqueArchiveFilePath(
+    const std::wstring& parent_dir,
+    const std::wstring& base_stem,
+    std::wstring_view ext_with_dot) {
+    const std::wstring safe_stem = base_stem.empty() ? std::wstring(L"Archive") : base_stem;
+    std::wstring candidate = SafeJoinPath(parent_dir, safe_stem + std::wstring(ext_with_dot));
+    if (!PathExistsOnDisk(candidate)) {
+        return candidate;
+    }
+    for (int idx = 2; idx <= 999; ++idx) {
+        candidate = SafeJoinPath(
+            parent_dir,
+            safe_stem + L" (" + std::to_wstring(idx) + L")" + std::wstring(ext_with_dot));
+        if (!PathExistsOnDisk(candidate)) {
+            return candidate;
+        }
+    }
+    return candidate;
+}
+
+[[nodiscard]] std::wstring MakeUniqueExtractFolderPath(
+    const std::wstring& parent_dir,
+    const std::wstring& base_stem) {
+    const std::wstring safe_stem = base_stem.empty() ? std::wstring(L"Extracted") : base_stem;
+    std::wstring candidate = SafeJoinPath(parent_dir, safe_stem);
+    if (!PathExistsOnDisk(candidate)) {
+        return candidate;
+    }
+    for (int idx = 2; idx <= 999; ++idx) {
+        candidate = SafeJoinPath(parent_dir, safe_stem + L" (" + std::to_wstring(idx) + L")");
+        if (!PathExistsOnDisk(candidate)) {
+            return candidate;
+        }
+    }
+    return candidate;
+}
+
+[[nodiscard]] std::string WideToUtf8String(std::wstring_view wide) {
+    if (wide.empty()) {
+        return {};
+    }
+    const int needed = ::WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(needed), '\0');
+    (void)::WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+} // namespace
+
+bool NativeContextMenuHost::IsExtractableArchivePath(std::wstring_view path) noexcept {
+    if (path.empty() || IsVirtualShellNodePath(path) || IsDriveRootPath(path)) {
+        return false;
+    }
+    std::wstring lower(ExtractLeafFileName(os::FileSystemUtils::StripExtendedLengthPrefix(path)));
+    for (wchar_t& ch : lower) {
+        ch = static_cast<wchar_t>(::towlower(ch));
+    }
+    return lower.ends_with(L".zip") ||
+           lower.ends_with(L".7z") ||
+           lower.ends_with(L".tar") ||
+           lower.ends_with(L".tgz") ||
+           lower.ends_with(L".tar.gz");
+}
+
+void NativeContextMenuHost::CompressPathsToArchiveAsync(
+    core::ThreadPool* thread_pool,
+    std::vector<std::wstring> paths,
+    BuiltinArchiveFormat format) {
+    std::wstring parent_dir;
+    std::vector<std::wstring> leaf_names;
+    if (!CollectCommonParentAndLeafNames(paths, parent_dir, leaf_names)) {
+        return;
+    }
+
+    auto task = [parent_dir = std::move(parent_dir),
+                 leaf_names = std::move(leaf_names),
+                 paths = std::move(paths),
+                 format]() {
+        const std::wstring tar_exe = ResolveSystemTarExecutablePath();
+        if (!PathExistsOnDisk(tar_exe)) {
+            return;
+        }
+
+        std::wstring base_stem;
+        if (leaf_names.size() == 1) {
+            const DWORD attrs = ::GetFileAttributesW(
+                os::FileSystemUtils::ToExtendedLengthPath(
+                    os::FileSystemUtils::StripExtendedLengthPrefix(paths[0]))
+                    .c_str());
+            const bool is_dir = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+            base_stem = is_dir ? leaf_names[0] : ExtractArchiveStemName(leaf_names[0]);
+            if (base_stem.empty()) {
+                base_stem = leaf_names[0];
+            }
+        } else {
+            if (IsDriveRootPath(parent_dir)) {
+                base_stem = (I18n::GetLanguage() == Language::EnUS) ? L"Archive" : std::wstring(ZhUiC(L"归档"));
+            } else {
+                base_stem = ExtractLeafFileName(parent_dir);
+            }
+        }
+
+        std::wstring_view ext = L".zip";
+        bool use_auto_compress = true;
+        switch (format) {
+            case BuiltinArchiveFormat::Zip:
+                ext = L".zip";
+                use_auto_compress = true;
+                break;
+            case BuiltinArchiveFormat::SevenZip:
+                ext = L".7z";
+                use_auto_compress = true;
+                break;
+            case BuiltinArchiveFormat::Tar:
+                ext = L".tar";
+                use_auto_compress = false;
+                break;
+        }
+
+        const std::wstring dest_archive = MakeUniqueArchiveFilePath(parent_dir, base_stem, ext);
+        std::wstring cmd = QuoteWin32CommandLineArg(tar_exe);
+        cmd += L" -C ";
+        cmd += QuoteWin32CommandLineArg(parent_dir);
+        cmd += use_auto_compress ? L" -a -c -f " : L" -c -f ";
+        cmd += QuoteWin32CommandLineArg(dest_archive);
+
+        // Guard Win32 CreateProcessW 32767-char command-line limit using -T response file when large.
+        size_t est_len = cmd.size() + 4;
+        for (const auto& name : leaf_names) {
+            est_len += name.size() + 4;
+        }
+
+        std::wstring temp_list_file;
+        if (est_len > 28000) {
+            wchar_t tmp_dir[MAX_PATH]{};
+            wchar_t tmp_file[MAX_PATH]{};
+            if (::GetTempPathW(MAX_PATH, tmp_dir) > 0 &&
+                ::GetTempFileNameW(tmp_dir, L"lst", 0, tmp_file) != 0) {
+                temp_list_file = tmp_file;
+                HANDLE hf = ::CreateFileW(
+                    temp_list_file.c_str(),
+                    GENERIC_WRITE,
+                    0,
+                    nullptr,
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_TEMPORARY,
+                    nullptr);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    std::string body;
+                    for (const auto& name : leaf_names) {
+                        body += WideToUtf8String(name);
+                        body.push_back('\n');
+                    }
+                    DWORD written = 0;
+                    (void)::WriteFile(hf, body.data(), static_cast<DWORD>(body.size()), &written, nullptr);
+                    ::CloseHandle(hf);
+                    cmd += L" -T ";
+                    cmd += QuoteWin32CommandLineArg(temp_list_file);
+                } else {
+                    ::DeleteFileW(temp_list_file.c_str());
+                    temp_list_file.clear();
+                }
+            }
+        }
+
+        if (temp_list_file.empty()) {
+            cmd += L" --";
+            for (const auto& name : leaf_names) {
+                cmd.push_back(L' ');
+                cmd += QuoteWin32CommandLineArg(name);
+            }
+        }
+
+        const bool ok = RunHiddenProcessAndWait(tar_exe, std::move(cmd));
+        if (!temp_list_file.empty()) {
+            ::DeleteFileW(temp_list_file.c_str());
+        }
+        if (!ok) {
+            ::DeleteFileW(os::FileSystemUtils::ToExtendedLengthPath(dest_archive).c_str());
+        }
+    };
+
+    if (thread_pool != nullptr && thread_pool->IsRunning()) {
+        thread_pool->SubmitMta(std::move(task));
+    } else {
+        std::thread(std::move(task)).detach();
+    }
+}
+
+void NativeContextMenuHost::ExtractArchiveToSubfolderAsync(
+    core::ThreadPool* thread_pool,
+    std::wstring archive_path) {
+    std::wstring clean = os::FileSystemUtils::StripExtendedLengthPrefix(archive_path);
+    while (clean.size() > 3 && (clean.back() == L'\\' || clean.back() == L'/')) {
+        clean.pop_back();
+    }
+    if (!IsExtractableArchivePath(clean)) {
+        return;
+    }
+
+    auto task = [clean = std::move(clean)]() {
+        const std::wstring tar_exe = ResolveSystemTarExecutablePath();
+        if (!PathExistsOnDisk(tar_exe)) {
+            return;
+        }
+        const std::wstring parent_dir = SafeExtractParentPath(clean);
+        const std::wstring leaf = ExtractLeafFileName(clean);
+        if (parent_dir.empty() || leaf.empty()) {
+            return;
+        }
+        const std::wstring dest_dir = MakeUniqueExtractFolderPath(parent_dir, ExtractArchiveStemName(leaf));
+        if (::CreateDirectoryW(os::FileSystemUtils::ToExtendedLengthPath(dest_dir).c_str(), nullptr) == FALSE &&
+            ::GetLastError() != ERROR_ALREADY_EXISTS) {
+            return;
+        }
+
+        std::wstring cmd = QuoteWin32CommandLineArg(tar_exe);
+        cmd += L" -x -f ";
+        cmd += QuoteWin32CommandLineArg(clean);
+        cmd += L" -C ";
+        cmd += QuoteWin32CommandLineArg(dest_dir);
+
+        const bool ok = RunHiddenProcessAndWait(tar_exe, std::move(cmd));
+        if (!ok) {
+            // Remove destination folder only if it remained empty on failure.
+            (void)::RemoveDirectoryW(os::FileSystemUtils::ToExtendedLengthPath(dest_dir).c_str());
+        }
+    };
+
+    if (thread_pool != nullptr && thread_pool->IsRunning()) {
+        thread_pool->SubmitMta(std::move(task));
+    } else {
+        std::thread(std::move(task)).detach();
+    }
+}
+
+std::optional<ui::PopupMenuItem> NativeContextMenuHost::BuildCompressToSubmenuItem(
+    std::span<const std::wstring> selected_paths,
+    core::ThreadPool* thread_pool) {
+    std::wstring parent_dir;
+    std::vector<std::wstring> leaf_names;
+    if (!CollectCommonParentAndLeafNames(selected_paths, parent_dir, leaf_names)) {
+        return std::nullopt;
+    }
+
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    auto shared_paths = std::make_shared<std::vector<std::wstring>>(
+        selected_paths.begin(), selected_paths.end());
+
+    ui::PopupMenuItem compress_sub{};
+    compress_sub.label = is_en ? L"Compress to" : ZhUiC(L"压缩为");
+    compress_sub.icon = core::FluentIconGlyph::ZipFolder;
+
+    auto add_fmt = [&](std::wstring label, BuiltinArchiveFormat fmt) {
+        ui::PopupMenuItem it{};
+        it.label = std::move(label);
+        it.icon = core::FluentIconGlyph::ZipFolder;
+        it.on_invoke = [thread_pool, shared_paths, fmt]() {
+            CompressPathsToArchiveAsync(thread_pool, *shared_paths, fmt);
+        };
+        compress_sub.submenu_items.push_back(std::move(it));
+    };
+
+    add_fmt(is_en ? L"ZIP file" : ZhUiC(L"ZIP 文件"), BuiltinArchiveFormat::Zip);
+    add_fmt(is_en ? L"7z file" : ZhUiC(L"7z 文件"), BuiltinArchiveFormat::SevenZip);
+    add_fmt(is_en ? L"TAR file" : ZhUiC(L"TAR 文件"), BuiltinArchiveFormat::Tar);
+    return compress_sub;
+}
+
+std::optional<ui::PopupMenuItem> NativeContextMenuHost::BuildExtractAllMenuItem(
+    const std::wstring& archive_path,
+    core::ThreadPool* thread_pool) {
+    if (!IsExtractableArchivePath(archive_path)) {
+        return std::nullopt;
+    }
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    ui::PopupMenuItem ext_it{};
+    ext_it.label = is_en ? L"Extract all" : ZhUiC(L"全部解压缩");
+    ext_it.icon = core::FluentIconGlyph::ZipFolder;
+    ext_it.on_invoke = [thread_pool, archive_path]() {
+        ExtractArchiveToSubfolderAsync(thread_pool, archive_path);
+    };
+    return ext_it;
+}
+
 void NativeContextMenuHost::LaunchTerminalInDirectory(
     std::wstring directory_path,
     bool run_as_admin) {
@@ -2443,16 +3030,27 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             // Share a single heap-allocated path vector across all menu closures instead of 6x deep copies.
             auto shared_phys = std::make_shared<std::vector<std::wstring>>(physical_paths);
 
-            // Send to group (middle low-frequency zone, keeps clipboard & delete anchored at bottom)
-            if (auto send_to = BuildSendToSubmenuItem(
-                    *shared_phys,
-                    owner_hwnd,
-                    thread_pool,
-                    file_op,
-                    desktop_model,
-                    render_engine)) {
-                append_separator_if_needed(menu_items);
-                menu_items.push_back(std::move(*send_to));
+            // Built-in Windows 11 Compress to > (ZIP / 7z / TAR) & Send to
+            {
+                std::vector<ui::PopupMenuItem> org_items;
+                if (auto compress_sub = BuildCompressToSubmenuItem(*shared_phys, thread_pool)) {
+                    org_items.push_back(std::move(*compress_sub));
+                }
+                if (auto send_to = BuildSendToSubmenuItem(
+                        *shared_phys,
+                        owner_hwnd,
+                        thread_pool,
+                        file_op,
+                        desktop_model,
+                        render_engine)) {
+                    org_items.push_back(std::move(*send_to));
+                }
+                if (!org_items.empty()) {
+                    append_separator_if_needed(menu_items);
+                    for (auto& it : org_items) {
+                        menu_items.push_back(std::move(it));
+                    }
+                }
             }
 
             // Clipboard group: Cut / Copy / Copy as path
@@ -2946,34 +3544,19 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         };
         menu_items.push_back(std::move(open_win));
 
-        ui::PopupMenuItem term_it{};
-        term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
-        term_it.icon = core::FluentIconGlyph::Terminal;
-        term_it.on_invoke = [drive_root]() { LaunchTerminalInDirectory(drive_root); };
-        menu_items.push_back(std::move(term_it));
-
-        append_third_party_extensions(menu_items, {drive_root}, true, false, false);
-
-        // Device & operations group: Eject / Disconnect / Paste / Format
-        const bool has_eject = (is_ejectable && eject_cb) || (drive_type == DRIVE_CDROM);
-        const bool has_disconnect = (drive_type == DRIVE_REMOTE);
-        const bool has_paste = (drive_type != DRIVE_CDROM && file_op != nullptr &&
-                                FileOperationEngine::CanPasteFilesFromClipboard());
-        const bool has_format = (drive_type != DRIVE_REMOTE && drive_type != DRIVE_CDROM && !is_system_drive);
-        if (has_eject || has_disconnect || has_paste || has_format) {
-            append_separator_if_needed(menu_items);
-        }
+        // Device & quick actions group: Eject / Disconnect / Pin to Quick access (fixed & network only) / Terminal / Copy path
+        append_separator_if_needed(menu_items);
 
         if (is_ejectable && eject_cb) {
             ui::PopupMenuItem eject_it{};
-            eject_it.label = is_en ? L"Eject" : ZhUiC(L"安全弹出");
-            eject_it.icon = core::FluentIconGlyph::ArrowUp;
+            eject_it.label = is_en ? L"Eject" : ZhUiC(L"弹出");
+            eject_it.icon = core::FluentIconGlyph::Eject;
             eject_it.on_invoke = [eject_cb, drive_letter]() { eject_cb(drive_letter); };
             menu_items.push_back(std::move(eject_it));
         } else if (drive_type == DRIVE_CDROM) {
             ui::PopupMenuItem eject_it{};
             eject_it.label = is_en ? L"Eject" : ZhUiC(L"弹出");
-            eject_it.icon = core::FluentIconGlyph::ArrowUp;
+            eject_it.icon = core::FluentIconGlyph::Eject;
             eject_it.on_invoke = [eject_cb, thread_pool, drive_letter]() {
                 if (eject_cb) {
                     eject_cb(drive_letter);
@@ -2984,7 +3567,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             menu_items.push_back(std::move(eject_it));
         }
 
-        if (has_disconnect) {
+        if (drive_type == DRIVE_REMOTE) {
             ui::PopupMenuItem disc_it{};
             disc_it.label = is_en ? L"Disconnect" : ZhUiC(L"断开");
             disc_it.icon = core::FluentIconGlyph::NetworkDisconnect;
@@ -2994,7 +3577,42 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             menu_items.push_back(std::move(disc_it));
         }
 
+        if (pinned_mgr != nullptr) {
+            const bool already_pinned = pinned_mgr->IsPinned(events::PinTargetArea::QuickAccess, drive_root);
+            const bool allow_pin_qa = (drive_type == DRIVE_FIXED || drive_type == DRIVE_REMOTE);
+            if (allow_pin_qa || already_pinned) {
+                if (auto pin_qa = make_pin_item(events::PinTargetArea::QuickAccess, drive_root)) {
+                    menu_items.push_back(std::move(*pin_qa));
+                }
+            }
+        }
+
+        {
+            ui::PopupMenuItem term_it{};
+            term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
+            term_it.icon = core::FluentIconGlyph::Terminal;
+            term_it.on_invoke = [drive_root]() { LaunchTerminalInDirectory(drive_root); };
+            menu_items.push_back(std::move(term_it));
+        }
+        {
+            ui::PopupMenuItem copy_path{};
+            copy_path.label = is_en ? L"Copy as path" : ZhUiC(L"复制路径");
+            copy_path.shortcut_hint = L"Ctrl+Shift+C";
+            copy_path.icon = core::FluentIconGlyph::ClipboardList;
+            copy_path.on_invoke = [drive_root, owner_hwnd]() {
+                const std::array<std::wstring, 1> single{drive_root};
+                (void)FileOperationEngine::CopyQuotedPathsToClipboard(single, SanitizeOwnerHwnd(owner_hwnd));
+            };
+            menu_items.push_back(std::move(copy_path));
+        }
+
+        append_third_party_extensions(menu_items, {drive_root}, true, false, false);
+
+        // Edit group: Paste
+        const bool has_paste = (drive_type != DRIVE_CDROM && file_op != nullptr &&
+                                FileOperationEngine::CanPasteFilesFromClipboard());
         if (has_paste) {
+            append_separator_if_needed(menu_items);
             ui::PopupMenuItem paste_it{};
             paste_it.label = is_en ? L"Paste" : ZhUiC(L"粘贴");
             paste_it.shortcut_hint = L"Ctrl+V";
@@ -3007,26 +3625,18 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             menu_items.push_back(std::move(paste_it));
         }
 
+        // Maintenance group: Format...
+        const bool has_format = (drive_type != DRIVE_REMOTE && drive_type != DRIVE_CDROM && !is_system_drive);
         if (has_format) {
+            append_separator_if_needed(menu_items);
             ui::PopupMenuItem fmt_it{};
             fmt_it.label = is_en ? L"Format..." : ZhUiC(L"格式化...");
-            fmt_it.icon = core::FluentIconGlyph::Delete;
+            fmt_it.icon = core::FluentIconGlyph::HardDrive;
             fmt_it.is_danger = false;
             fmt_it.on_invoke = [thread_pool, owner_hwnd, drive_letter]() {
                 InvokeNativeFormatDriveDialog(thread_pool, owner_hwnd, drive_letter);
             };
             menu_items.push_back(std::move(fmt_it));
-        }
-
-        // Pin group: Quick access -> Start
-        if (pinned_mgr != nullptr) {
-            append_separator_if_needed(menu_items);
-            if (auto pin_qa = make_pin_item(events::PinTargetArea::QuickAccess, drive_root)) {
-                menu_items.push_back(std::move(*pin_qa));
-            }
-            if (auto pin_start = make_pin_item(events::PinTargetArea::StartMenu, drive_root)) {
-                menu_items.push_back(std::move(*pin_start));
-            }
         }
 
         append_properties_item({drive_root});
@@ -3249,9 +3859,13 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
 
         append_third_party_extensions(menu_items, {clean_primary}, false, true, false);
 
-        // Organize & Send to group: Quick access -> Start -> Send to
+        // Organize & Send to group: Compress to -> Quick access -> Start -> Send to
         {
             std::vector<ui::PopupMenuItem> org_items;
+            if (auto compress_sub = BuildCompressToSubmenuItem(
+                    std::span<const std::wstring>(&clean_primary, 1), thread_pool)) {
+                org_items.push_back(std::move(*compress_sub));
+            }
             if (auto pin_qa = make_pin_item(events::PinTargetArea::QuickAccess, clean_primary)) {
                 org_items.push_back(std::move(*pin_qa));
             }
@@ -3323,9 +3937,13 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
 
         append_third_party_extensions(menu_items, {clean_primary}, false, false, true);
 
-        // Organize & Send to group: Start -> Taskbar -> Send to
+        // Organize & Send to group: Compress to -> Start -> Taskbar -> Send to
         {
             std::vector<ui::PopupMenuItem> org_items;
+            if (auto compress_sub = BuildCompressToSubmenuItem(
+                    std::span<const std::wstring>(&clean_primary, 1), thread_pool)) {
+                org_items.push_back(std::move(*compress_sub));
+            }
             if (auto pin_start = make_pin_item(events::PinTargetArea::StartMenu, clean_primary)) {
                 org_items.push_back(std::move(*pin_start));
             }
@@ -3381,11 +3999,19 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
     };
     menu_items.push_back(std::move(open_with));
 
+    if (auto extract_it = BuildExtractAllMenuItem(clean_primary, thread_pool)) {
+        menu_items.push_back(std::move(*extract_it));
+    }
+
     append_third_party_extensions(menu_items, {clean_primary}, false, false, true);
 
-    // Organize & Send to group: Start -> Send to
+    // Organize & Send to group: Compress to -> Start -> Send to
     {
         std::vector<ui::PopupMenuItem> org_items;
+        if (auto compress_sub = BuildCompressToSubmenuItem(
+                std::span<const std::wstring>(&clean_primary, 1), thread_pool)) {
+            org_items.push_back(std::move(*compress_sub));
+        }
         if (auto pin_start = make_pin_item(events::PinTargetArea::StartMenu, clean_primary)) {
             org_items.push_back(std::move(*pin_start));
         }
@@ -3595,6 +4221,29 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildBackgroundContextMenu
             }
         }
 
+        if (!view_state.is_desktop_background &&
+            (callbacks.on_toggle_nav_pane || callbacks.on_toggle_command_bar)) {
+            view_menu.submenu_items.push_back(ui::PopupMenuItem::Separator());
+            if (callbacks.on_toggle_nav_pane) {
+                ui::PopupMenuItem nav_it{};
+                nav_it.label = is_en ? L"Navigation pane" : ZhUiC(L"导航窗格");
+                nav_it.is_checked = view_state.show_nav_pane;
+                const bool next_show = !view_state.show_nav_pane;
+                auto cb = callbacks.on_toggle_nav_pane;
+                nav_it.on_invoke = [cb, next_show]() { cb(next_show); };
+                view_menu.submenu_items.push_back(std::move(nav_it));
+            }
+            if (callbacks.on_toggle_command_bar) {
+                ui::PopupMenuItem cmd_it{};
+                cmd_it.label = is_en ? L"Command bar" : ZhUiC(L"命令栏");
+                cmd_it.is_checked = view_state.show_command_bar;
+                const bool next_show = !view_state.show_command_bar;
+                auto cb = callbacks.on_toggle_command_bar;
+                cmd_it.on_invoke = [cb, next_show]() { cb(next_show); };
+                view_menu.submenu_items.push_back(std::move(cmd_it));
+            }
+        }
+
         view_menu.submenu_items.push_back(ui::PopupMenuItem::Separator());
 
         {
@@ -3611,7 +4260,8 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildBackgroundContextMenu
         }
 
         ui::PopupMenuItem show_ext{};
-        show_ext.label = is_en ? L"Show file extensions" : ZhUiC(L"显示文件扩展名");
+        show_ext.label = is_en ? L"File name extensions" : ZhUiC(L"文件扩展名");
+        show_ext.shortcut_hint = L"Ctrl+Shift+E";
         show_ext.is_checked = fm_cfg.show_file_extensions;
         show_ext.on_invoke = [config_center]() {
             if (config_center != nullptr) {
@@ -3625,7 +4275,8 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildBackgroundContextMenu
         view_menu.submenu_items.push_back(std::move(show_ext));
 
         ui::PopupMenuItem show_hid{};
-        show_hid.label = is_en ? L"Show hidden items" : ZhUiC(L"显示隐藏的项目");
+        show_hid.label = is_en ? L"Hidden items" : ZhUiC(L"隐藏的项目");
+        show_hid.shortcut_hint = L"Ctrl+Shift+H";
         show_hid.is_checked = fm_cfg.show_hidden_files;
         show_hid.on_invoke = [config_center]() {
             if (config_center != nullptr) {
@@ -3825,131 +4476,26 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildBackgroundContextMenu
             menu_items.push_back(ui::PopupMenuItem::Separator());
         }
         core::RenderEngine* render_engine = popup_services_.render_engine;
-        auto make_type_bitmap_icon = [render_engine](
-                                         std::wstring_view ext_or_name,
-                                         uint32_t attrs) -> Microsoft::WRL::ComPtr<ID2D1Bitmap1> {
-            if (render_engine == nullptr || !render_engine->IsInitialized()) {
-                return nullptr;
-            }
-            auto cpu_res = IconExtractionPipeline::ExtractCachedTypeIconByAttributes(
-                ext_or_name, attrs, 24);
-            if (cpu_res.IsError() || !cpu_res.Value().IsValid()) {
-                return nullptr;
-            }
-            const auto& cpu = cpu_res.Value();
-            auto bmp_res = render_engine->CreateBitmapFromMemory(
-                cpu.width, cpu.height, cpu.stride, cpu.pixels_pbgra.data());
-            if (bmp_res.IsError() || !bmp_res.Value()) {
-                return nullptr;
-            }
-            return bmp_res.Value();
-        };
-
         ui::PopupMenuItem new_menu{};
         new_menu.label = is_en ? L"New" : ZhUiC(L"新建");
         new_menu.icon = core::FluentIconGlyph::Add;
-        new_menu.submenu_builder = [make_type_bitmap_icon,
+        new_menu.submenu_builder = [render_engine,
                                     thread_pool,
                                     event_bus,
                                     desktop_model,
                                     file_op,
                                     new_item_cb,
                                     effective_folder,
-                                    owner_hwnd,
-                                    is_en]() {
-            std::vector<ui::PopupMenuItem> sub;
-
-            ui::PopupMenuItem new_folder{};
-            new_folder.label = is_en ? L"Folder" : ZhUiC(L"文件夹");
-            new_folder.shortcut_hint = L"Ctrl+Shift+N";
-            new_folder.icon = core::FluentIconGlyph::NewFolder;
-            new_folder.owned_bitmap_icon = make_type_bitmap_icon(L"folder", FILE_ATTRIBUTE_DIRECTORY);
-            new_folder.on_invoke = [file_op, new_item_cb, dest = effective_folder, owner_hwnd, is_en]() {
-                if (file_op == nullptr) {
-                    return;
-                }
-                file_op->CreateNewItemAsync(
-                    dest,
-                    is_en ? L"New folder" : ZhUiC(L"新建文件夹"),
-                    true,
-                    SanitizeOwnerHwnd(owner_hwnd),
-                    [new_item_cb](Result<FileOperationOutcome> res) {
-                        if (res.IsOk() && !res.Value().created_or_affected_paths.empty() && new_item_cb) {
-                            new_item_cb(res.Value().created_or_affected_paths.front());
-                        }
-                    });
-            };
-            sub.push_back(std::move(new_folder));
-
-            ui::PopupMenuItem new_shortcut{};
-            new_shortcut.label = is_en ? L"Shortcut" : ZhUiC(L"快捷方式");
-            new_shortcut.icon = core::FluentIconGlyph::ShortcutArrow;
-            new_shortcut.on_invoke = [dest = effective_folder]() {
-                std::wstring wizard_target = dest;
-                if (!wizard_target.empty() && wizard_target.back() != L'\\') {
-                    wizard_target.push_back(L'\\');
-                }
-                os::LaunchRequest req{};
-                req.kind = os::LaunchTargetKind::Win32App;
-                req.target = L"rundll32.exe";
-                req.arguments = L"appwiz.cpl,NewLinkHere " + wizard_target;
-                req.working_dir = dest;
-                os::ProcessLauncher::LaunchAsync(std::move(req));
-            };
-            sub.push_back(std::move(new_shortcut));
-
-            sub.push_back(ui::PopupMenuItem::Separator());
-
-            ui::PopupMenuItem new_txt{};
-            new_txt.label = is_en ? L"Text Document" : ZhUiC(L"文本文档");
-            new_txt.shortcut_hint = L".txt";
-            new_txt.icon = core::FluentIconGlyph::Document;
-            new_txt.owned_bitmap_icon = make_type_bitmap_icon(L".txt", FILE_ATTRIBUTE_NORMAL);
-            new_txt.on_invoke = [file_op, new_item_cb, dest = effective_folder, owner_hwnd, is_en]() {
-                if (file_op == nullptr) {
-                    return;
-                }
-                file_op->CreateNewItemAsync(
-                    dest,
-                    is_en ? L"New Text Document.txt" : ZhUiC(L"新建文本文档.txt"),
-                    false,
-                    SanitizeOwnerHwnd(owner_hwnd),
-                    [new_item_cb](Result<FileOperationOutcome> res) {
-                        if (res.IsOk() && !res.Value().created_or_affected_paths.empty() && new_item_cb) {
-                            new_item_cb(res.Value().created_or_affected_paths.front());
-                        }
-                    });
-            };
-            sub.push_back(std::move(new_txt));
-
-            for (const auto& sn : GetCachedShellNewTypes()) {
-                ui::PopupMenuItem sn_item{};
-                sn_item.label = sn.type_label;
-                sn_item.shortcut_hint = sn.ext;
-                sn_item.icon = (sn.ext == L".zip") ? core::FluentIconGlyph::Folder
-                                                   : core::FluentIconGlyph::Document;
-                sn_item.owned_bitmap_icon = make_type_bitmap_icon(sn.ext, FILE_ATTRIBUTE_NORMAL);
-                sn_item.on_invoke = [thread_pool,
-                                     event_bus,
-                                     desktop_model,
-                                     file_op,
-                                     dest = effective_folder,
-                                     spec = sn,
-                                     owner_hwnd,
-                                     new_item_cb]() mutable {
-                    CreateTemplatedShellNewFileAsync(
-                        thread_pool,
-                        event_bus,
-                        desktop_model,
-                        file_op,
-                        std::move(dest),
-                        std::move(spec),
-                        SanitizeOwnerHwnd(owner_hwnd),
-                        std::move(new_item_cb));
-                };
-                sub.push_back(std::move(sn_item));
-            }
-            return sub;
+                                    owner_hwnd]() {
+            return BuildNewSubmenuItemsInternal(
+                render_engine,
+                thread_pool,
+                event_bus,
+                desktop_model,
+                file_op,
+                owner_hwnd,
+                effective_folder,
+                new_item_cb);
         };
 
         menu_items.push_back(std::move(new_menu));
