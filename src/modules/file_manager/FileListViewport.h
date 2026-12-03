@@ -225,6 +225,8 @@ private:
 
     void SyncViewportModeAndMetrics();
     void SyncHorizontalScrollBar();
+    void LayoutViewportAndScrollBars();
+    void CommitInlineRenameIfActive();
 
     void PaintDetailsHeaderBar(const ui::PaintContext& ctx);
     void PaintListOrGridItem(

@@ -926,6 +926,7 @@ void RecycleBinView::RefreshRecycleBinAsync() {
                     if (self->viewport_) {
                         self->viewport_->SetItemCount(self->items_.size());
                     }
+                    self->SyncHorizontalScrollBar();
                     self->UpdateToolbarButtonsState();
                     self->NotifySelectionSummary();
                     self->Invalidate();
@@ -1276,14 +1277,74 @@ void RecycleBinView::SetColumnWidthByIndex(size_t col_index, float width_dip) {
 }
 
 void RecycleBinView::SyncHorizontalScrollBar() {
-    if (!h_scrollbar_) {
+    LayoutViewportAndScrollBars();
+}
+
+void RecycleBinView::LayoutViewportAndScrollBars() {
+    const RectF local = GetLocalBounds();
+    const float toolbar_h = GetEffectiveToolbarHeightDip();
+    auto get_v_sb_reserve = [this]() -> float {
+        if (viewport_) {
+            if (auto* v_sb = viewport_->GetVerticalScrollBar(); v_sb && v_sb->IsScrollable()) {
+                return ui::ScrollBarControl::kTrackSlotThicknessDip;
+            }
+        }
+        return 0.0f;
+    };
+    auto sync_h_sb_for_width = [this](float avail_w) -> bool {
+        if (!h_scrollbar_) {
+            return false;
+        }
+        const float total_w = GetTotalColumnsWidthDip();
+        h_scrollbar_->SetMetrics(total_w, (std::max)(0.0f, avail_w), horizontal_scroll_dip_);
+        horizontal_scroll_dip_ = h_scrollbar_->GetScrollOffset();
+        const bool scrollable = h_scrollbar_->IsScrollable();
+        h_scrollbar_->SetVisible(scrollable);
+        return scrollable;
+    };
+
+    if (local.IsEmpty()) {
+        (void)sync_h_sb_for_width(0.0f);
         return;
     }
-    const float total_w = GetTotalColumnsWidthDip();
-    const float view_w = (std::max)(0.0f, GetBounds().Width() - ui::ScrollBarControl::kTrackSlotThicknessDip);
-    h_scrollbar_->SetMetrics(total_w, view_w, horizontal_scroll_dip_);
-    horizontal_scroll_dip_ = h_scrollbar_->GetScrollOffset();
-    h_scrollbar_->SetVisible(h_scrollbar_->IsScrollable());
+
+    float v_sb_w = get_v_sb_reserve();
+    bool h_visible = sync_h_sb_for_width(local.Width() - v_sb_w);
+    float h_sb_height = h_visible ? ui::ScrollBarControl::kTrackSlotThicknessDip : 0.0f;
+
+    if (viewport_) {
+        viewport_->Arrange(RectF::FromXYWH(
+            0.0f,
+            toolbar_h,
+            local.Width(),
+            (std::max)(0.0f, local.Height() - toolbar_h - h_sb_height)));
+    }
+
+    const float updated_v_sb_w = get_v_sb_reserve();
+    const bool updated_h_visible = sync_h_sb_for_width(local.Width() - updated_v_sb_w);
+    if (updated_h_visible != h_visible) {
+        h_visible = updated_h_visible;
+        h_sb_height = h_visible ? ui::ScrollBarControl::kTrackSlotThicknessDip : 0.0f;
+        if (viewport_) {
+            viewport_->Arrange(RectF::FromXYWH(
+                0.0f,
+                toolbar_h,
+                local.Width(),
+                (std::max)(0.0f, local.Height() - toolbar_h - h_sb_height)));
+        }
+        v_sb_w = get_v_sb_reserve();
+        (void)sync_h_sb_for_width(local.Width() - v_sb_w);
+    } else {
+        v_sb_w = updated_v_sb_w;
+    }
+
+    if (h_scrollbar_) {
+        h_scrollbar_->Arrange(RectF::FromXYWH(
+            0.0f,
+            (std::max)(0.0f, local.Height() - h_sb_height),
+            (std::max)(0.0f, local.Width() - v_sb_w),
+            h_sb_height));
+    }
 }
 
 void RecycleBinView::SetEmbeddedActionToolbarVisible(bool visible) {
@@ -1316,7 +1377,6 @@ void RecycleBinView::SetSortOrder(RecycleBinSortColumn column, bool ascending) {
 void RecycleBinView::Arrange(const RectF& final_rect_dip) {
     Widget::Arrange(final_rect_dip);
 
-    const float toolbar_h = GetEffectiveToolbarHeightDip();
     if (embedded_toolbar_visible_) {
         if (btn_empty_recycle_bin_) {
             btn_empty_recycle_bin_->Arrange(RectF::FromXYWH(12.0f, 5.0f, 128.0f, 30.0f));
@@ -1326,26 +1386,7 @@ void RecycleBinView::Arrange(const RectF& final_rect_dip) {
         }
     }
 
-    SyncHorizontalScrollBar();
-    const float h_sb_height =
-        (h_scrollbar_ && h_scrollbar_->IsVisible())
-            ? ui::ScrollBarControl::kTrackSlotThicknessDip
-            : 0.0f;
-
-    if (viewport_) {
-        viewport_->Arrange(RectF::FromXYWH(
-            0.0f,
-            toolbar_h,
-            final_rect_dip.Width(),
-            (std::max)(0.0f, final_rect_dip.Height() - toolbar_h - h_sb_height)));
-    }
-    if (h_scrollbar_) {
-        h_scrollbar_->Arrange(RectF::FromXYWH(
-            0.0f,
-            (std::max)(0.0f, final_rect_dip.Height() - h_sb_height),
-            (std::max)(0.0f, final_rect_dip.Width() - ui::ScrollBarControl::kTrackSlotThicknessDip),
-            h_sb_height));
-    }
+    LayoutViewportAndScrollBars();
 }
 
 void RecycleBinView::OnPaint(const ui::PaintContext& ctx) {

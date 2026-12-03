@@ -75,8 +75,8 @@ constexpr float kDetailsTextLeftOffsetDip =
             gp.row_gap_dip = 8.0f;
             break;
         case FileExplorerViewMode::ExtraLargeIcons:
-            gp.cell_width_dip = 220.0f;
-            gp.cell_height_dip = 248.0f;
+            gp.cell_width_dip = 276.0f;
+            gp.cell_height_dip = 308.0f;
             gp.column_gap_dip = 12.0f;
             gp.row_gap_dip = 12.0f;
             break;
@@ -435,6 +435,17 @@ public:
     void OnMouseWheel(ui::MouseEvent& event) override {
         if (owner_ != nullptr) {
             owner_->CancelSlowRenameTimer();
+            if (!event.is_horizontal_wheel &&
+                !ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl) &&
+                !ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift) &&
+                owner_->IsInlineRenaming() &&
+                GetMaxScrollOffsetY() > 0.5f) {
+                owner_->CommitInlineRenameIfActive();
+                if (owner_->IsInlineRenaming()) {
+                    event.handled = true;
+                    return;
+                }
+            }
         }
         ui::VirtualizedViewport::OnMouseWheel(event);
     }
@@ -461,8 +472,15 @@ FileListViewport::FileListViewport()
     viewport_->SetHeaderHeight(kDetailsHeaderHeightDip);
     viewport_->SetListRowHeight(kDetailsRowHeightDip, 0.0f);
     if (auto* v_sb = viewport_->GetVerticalScrollBar()) {
-        v_sb->SetOnScrollOffsetChanged([this](float new_offset) {
+        v_sb->SetOnScrollOffsetChanged([this, v_sb](float new_offset) {
             CancelSlowRenameTimer();
+            CommitInlineRenameIfActive();
+            if (IsInlineRenaming()) {
+                if (viewport_) {
+                    v_sb->SetScrollOffset(viewport_->GetScrollOffsetY());
+                }
+                return;
+            }
             if (viewport_) {
                 viewport_->ScrollToOffset(new_offset, false);
             }
@@ -526,6 +544,13 @@ FileListViewport::FileListViewport()
     h_scrollbar_->SetVisible(false);
     h_scrollbar_->SetOnScrollOffsetChanged([this](float new_x) {
         CancelSlowRenameTimer();
+        CommitInlineRenameIfActive();
+        if (IsInlineRenaming()) {
+            if (h_scrollbar_) {
+                h_scrollbar_->SetScrollOffset(horizontal_scroll_dip_);
+            }
+            return;
+        }
         horizontal_scroll_dip_ = new_x;
         Invalidate();
     });
@@ -670,6 +695,13 @@ void FileListViewport::Initialize(
                 on_before_file_mutation_(std::span<const std::wstring>(&next_full, 1));
             }
 
+            if (view_mode_ == FileExplorerViewMode::Details && horizontal_scroll_dip_ > 0.5f) {
+                horizontal_scroll_dip_ = 0.0f;
+                if (h_scrollbar_) {
+                    h_scrollbar_->SetScrollOffset(0.0f);
+                }
+            }
+
             shell_view::InlineRenameTarget target{};
             target.full_path_or_id = next_full;
             target.raw_file_name = std::wstring(next_entry.raw_name);
@@ -678,9 +710,7 @@ void FileListViewport::Initialize(
             if (view_mode_ != FileExplorerViewMode::Details) {
                 const float vp_bottom =
                     viewport_ ? viewport_->GetBounds().bottom : GetLocalBounds().bottom;
-                const float avail_h = (vp_bottom > target.edit_bounds_dip.top + 22.0f)
-                    ? (vp_bottom - target.edit_bounds_dip.top - 4.0f)
-                    : 118.0f;
+                const float avail_h = vp_bottom - target.edit_bounds_dip.top - 4.0f;
                 target.max_edit_height_dip = std::clamp(avail_h, 22.0f, 118.0f);
                 target.multiline_icon_mode = true;
             }
@@ -1182,6 +1212,8 @@ void FileListViewport::BindSnapshot(
         }
     }
 
+    SyncHorizontalScrollBar();
+
     // Auto-activate inline rename if a newly created folder is awaiting rename (Ctrl+Shift+N)
     if (!pending_auto_rename_created_path_.empty() && snapshot_ && visible_count > 0) {
         const uint64_t created_hash = HashNormalizedPathFnv1a64(pending_auto_rename_created_path_);
@@ -1200,7 +1232,6 @@ void FileListViewport::BindSnapshot(
         }
     }
 
-    SyncHorizontalScrollBar();
     NotifySelectionChanged();
     Invalidate();
 }
@@ -1328,6 +1359,7 @@ std::array<float, 4> FileListViewport::GetColumnWidthsArray() const noexcept {
 }
 
 void FileListViewport::SetColumnWidthByIndex(size_t col_index, float width_dip) {
+    CommitInlineRenameIfActive();
     const float clamped = (std::max)(FileManagerColumnsState::kMinColumnWidthDip, width_dip);
     switch (col_index) {
         case 0:
@@ -1502,43 +1534,91 @@ void FileListViewport::SyncViewportModeAndMetrics() {
 }
 
 void FileListViewport::SyncHorizontalScrollBar() {
-    if (!h_scrollbar_) {
-        return;
-    }
-    const RectF local = GetLocalBounds();
-    if (view_mode_ != FileExplorerViewMode::Details) {
-        horizontal_scroll_dip_ = 0.0f;
-        h_scrollbar_->SetVisible(false);
-        return;
-    }
-
-    const float total_cols_w = GetTotalColumnsWidthDip();
-    h_scrollbar_->SetMetrics(total_cols_w, local.Width(), horizontal_scroll_dip_);
-    horizontal_scroll_dip_ = h_scrollbar_->GetScrollOffset();
-    h_scrollbar_->SetVisible(h_scrollbar_->IsScrollable());
+    LayoutViewportAndScrollBars();
 }
 
-void FileListViewport::Arrange(const RectF& final_rect_dip) {
-    Widget::Arrange(final_rect_dip);
-
+void FileListViewport::LayoutViewportAndScrollBars() {
     const RectF local = GetLocalBounds();
-    SyncHorizontalScrollBar();
+    auto get_v_sb_reserve = [this]() -> float {
+        if (viewport_) {
+            if (auto* v_sb = viewport_->GetVerticalScrollBar(); v_sb && v_sb->IsScrollable()) {
+                return ui::ScrollBarControl::kTrackSlotThicknessDip;
+            }
+        }
+        return 0.0f;
+    };
+    auto sync_h_sb_for_width = [this](float avail_w) -> bool {
+        if (!h_scrollbar_) {
+            return false;
+        }
+        if (view_mode_ != FileExplorerViewMode::Details) {
+            horizontal_scroll_dip_ = 0.0f;
+            h_scrollbar_->SetVisible(false);
+            return false;
+        }
+        const float total_cols_w = GetTotalColumnsWidthDip();
+        h_scrollbar_->SetMetrics(total_cols_w, (std::max)(0.0f, avail_w), horizontal_scroll_dip_);
+        horizontal_scroll_dip_ = h_scrollbar_->GetScrollOffset();
+        const bool scrollable = h_scrollbar_->IsScrollable();
+        h_scrollbar_->SetVisible(scrollable);
+        return scrollable;
+    };
 
-    const float h_sb_height =
-        (h_scrollbar_ && h_scrollbar_->IsVisible()) ? ui::ScrollBarControl::kTrackSlotThicknessDip : 0.0f;
+    if (local.IsEmpty()) {
+        (void)sync_h_sb_for_width(0.0f);
+        return;
+    }
+
+    float v_sb_w = get_v_sb_reserve();
+    bool h_visible = sync_h_sb_for_width(local.Width() - v_sb_w);
+    float h_sb_height = h_visible ? ui::ScrollBarControl::kTrackSlotThicknessDip : 0.0f;
 
     if (viewport_) {
         viewport_->Arrange(
             RectF::FromXYWH(0.0f, 0.0f, local.Width(), (std::max)(0.0f, local.Height() - h_sb_height)));
     }
+
+    const float updated_v_sb_w = get_v_sb_reserve();
+    const bool updated_h_visible = sync_h_sb_for_width(local.Width() - updated_v_sb_w);
+    if (updated_h_visible != h_visible) {
+        h_visible = updated_h_visible;
+        h_sb_height = h_visible ? ui::ScrollBarControl::kTrackSlotThicknessDip : 0.0f;
+        if (viewport_) {
+            viewport_->Arrange(
+                RectF::FromXYWH(0.0f, 0.0f, local.Width(), (std::max)(0.0f, local.Height() - h_sb_height)));
+        }
+        v_sb_w = get_v_sb_reserve();
+        (void)sync_h_sb_for_width(local.Width() - v_sb_w);
+    } else {
+        v_sb_w = updated_v_sb_w;
+    }
+
     if (h_scrollbar_) {
         h_scrollbar_->Arrange(
             RectF::FromXYWH(
                 0.0f,
-                local.Height() - ui::ScrollBarControl::kTrackSlotThicknessDip,
-                local.Width(),
-                ui::ScrollBarControl::kTrackSlotThicknessDip));
+                (std::max)(0.0f, local.Height() - h_sb_height),
+                (std::max)(0.0f, local.Width() - v_sb_w),
+                h_sb_height));
     }
+}
+
+void FileListViewport::Arrange(const RectF& final_rect_dip) {
+    const RectF prev_bounds = GetBounds();
+    Widget::Arrange(final_rect_dip);
+
+    if (rename_controller_.IsRenaming() &&
+        (std::abs(prev_bounds.Width() - final_rect_dip.Width()) > 0.5f ||
+         std::abs(prev_bounds.Height() - final_rect_dip.Height()) > 0.5f)) {
+        CommitInlineRenameIfActive();
+        if (rename_controller_.IsRenaming()) {
+            rename_controller_.CancelRename();
+        }
+    }
+
+    const RectF local = GetLocalBounds();
+    LayoutViewportAndScrollBars();
+
     if (btn_request_admin_) {
         constexpr float kBtnW = 190.0f;
         constexpr float kBtnH = 36.0f;
@@ -2671,9 +2751,16 @@ void FileListViewport::OnMouseWheel(ui::MouseEvent& event) {
             horizontal_scroll_dip_ - event.wheel_delta * 64.0f,
             0.0f,
             h_scrollbar_->GetMaxScrollOffset());
-        horizontal_scroll_dip_ = next_x;
-        h_scrollbar_->SetScrollOffset(next_x);
-        Invalidate();
+        if (std::abs(next_x - horizontal_scroll_dip_) > 0.1f) {
+            CommitInlineRenameIfActive();
+            if (IsInlineRenaming()) {
+                event.handled = true;
+                return;
+            }
+            horizontal_scroll_dip_ = next_x;
+            h_scrollbar_->SetScrollOffset(next_x);
+            Invalidate();
+        }
         event.handled = true;
     }
 }
@@ -3428,27 +3515,49 @@ void FileListViewport::NotifySelectionChanged() {
     }
 }
 
+void FileListViewport::CommitInlineRenameIfActive() {
+    if (rename_controller_.IsRenaming()) {
+        last_rename_end_msg_time_ = ::GetMessageTime();
+        rename_controller_.CommitCurrentRename();
+    }
+}
+
 RectF FileListViewport::ComputeInlineRenameEditBoundsLocal(size_t display_index) const noexcept {
     if (!viewport_) {
         return {};
     }
     const RectF item_rc = viewport_->GetItemViewportLocalRect(display_index);
+    const float sb_reserve =
+        (viewport_->GetVerticalScrollBar() && viewport_->GetVerticalScrollBar()->IsScrollable())
+            ? ui::ScrollBarControl::kTrackSlotThicknessDip
+            : 4.0f;
     if (view_mode_ == FileExplorerViewMode::Details) {
-        const float left = (std::max)(8.0f, GetDetailsTextLeftOffsetDip() - horizontal_scroll_dip_ - 4.0f);
-        const float right = (std::min)(
-            GetBounds().Width() - 16.0f,
-            columns_.col_name_width_dip - horizontal_scroll_dip_ - 4.0f);
+        const float max_right = (std::max)(16.0f, GetBounds().Width() - sb_reserve - 4.0f);
+        const float left = std::clamp(
+            GetDetailsTextLeftOffsetDip() - horizontal_scroll_dip_ - 4.0f,
+            8.0f,
+            (std::max)(8.0f, max_right - 24.0f));
+        const float col_right = columns_.col_name_width_dip - horizontal_scroll_dip_ - 4.0f;
+        const float right = std::clamp(col_right, (std::min)(max_right, left + 24.0f), max_right);
         return RectF::FromXYWH(
             left,
             item_rc.top + 2.0f,
-            (std::max)(120.0f, right - left),
+            (std::max)(24.0f, right - left),
             item_rc.Height() - 4.0f);
     }
     const float icon_h = shell_view::GetIconTierBaseDip(MapViewModeToIconTier(view_mode_));
+    const RectF vp_bounds = viewport_->GetBounds();
+    const float max_right = (std::max)(26.0f, vp_bounds.Width() - sb_reserve - 2.0f);
+    const float left = std::clamp(item_rc.left, 2.0f, (std::max)(2.0f, max_right - 24.0f));
+    const float width = (std::max)(24.0f, (std::min)(item_rc.right, max_right) - left);
+    float edit_top = item_rc.top + icon_h + 7.0f;
+    if (vp_bounds.bottom > 26.0f && edit_top + 22.0f > vp_bounds.bottom - 2.0f) {
+        edit_top = (std::max)(2.0f, vp_bounds.bottom - 24.0f);
+    }
     return RectF::FromXYWH(
-        item_rc.left,
-        item_rc.top + icon_h + 7.0f,
-        item_rc.Width(),
+        left,
+        edit_top,
+        width,
         22.0f);
 }
 
@@ -3477,6 +3586,13 @@ bool FileListViewport::BeginInlineRenameFocusedItem() {
     if (viewport_) {
         viewport_->EnsureItemVisible(idx, false);
     }
+    if (view_mode_ == FileExplorerViewMode::Details && horizontal_scroll_dip_ > 0.5f) {
+        horizontal_scroll_dip_ = 0.0f;
+        if (h_scrollbar_) {
+            h_scrollbar_->SetScrollOffset(0.0f);
+        }
+        Invalidate();
+    }
     const DirectoryEntry& entry = snapshot_->GetSortedEntry(idx);
     if (entry.full_path.starts_with(L"shell:") || entry.full_path.starts_with(L"::{")) {
         return false;
@@ -3496,9 +3612,7 @@ bool FileListViewport::BeginInlineRenameFocusedItem() {
     if (view_mode_ != FileExplorerViewMode::Details) {
         const float vp_bottom =
             viewport_ ? viewport_->GetBounds().bottom : GetLocalBounds().bottom;
-        const float avail_h = (vp_bottom > target.edit_bounds_dip.top + 22.0f)
-            ? (vp_bottom - target.edit_bounds_dip.top - 4.0f)
-            : 118.0f;
+        const float avail_h = vp_bottom - target.edit_bounds_dip.top - 4.0f;
         target.max_edit_height_dip = std::clamp(avail_h, 22.0f, 118.0f);
         target.multiline_icon_mode = true;
     }

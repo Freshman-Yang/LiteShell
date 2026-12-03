@@ -394,6 +394,12 @@ ThisPcDrivesView::ThisPcDrivesView()
     v_scrollbar_->SetOnScrollOffsetChanged([this](float new_offset) {
         if (rename_controller_.IsRenaming()) {
             rename_controller_.CommitCurrentRename();
+            if (rename_controller_.IsRenaming()) {
+                if (v_scrollbar_) {
+                    v_scrollbar_->SetScrollOffset(scroll_offset_y_dip_);
+                }
+                return;
+            }
         }
         scroll_offset_y_dip_ = new_offset;
         Invalidate();
@@ -1138,7 +1144,16 @@ void ThisPcDrivesView::ClearOleDragHover() noexcept {
 }
 
 void ThisPcDrivesView::Arrange(const RectF& final_rect_dip) {
+    const RectF prev_bounds = GetBounds();
     Widget::Arrange(final_rect_dip);
+    if (rename_controller_.IsRenaming() &&
+        (std::abs(prev_bounds.Width() - final_rect_dip.Width()) > 0.5f ||
+         std::abs(prev_bounds.Height() - final_rect_dip.Height()) > 0.5f)) {
+        rename_controller_.CommitCurrentRename();
+        if (rename_controller_.IsRenaming()) {
+            rename_controller_.CancelRename();
+        }
+    }
     PopulateQuickFolders();
     LayoutDriveCards();
 
@@ -1157,11 +1172,23 @@ void ThisPcDrivesView::Arrange(const RectF& final_rect_dip) {
 
 void ThisPcDrivesView::LayoutDriveCards() {
     const float view_w = GetBounds().Width();
-    const float avail_w = (std::max)(
-        kTileWidthDip,
-        view_w - kContentPaddingDip * 2.0f - ui::ScrollBarControl::kTrackSlotThicknessDip);
+    const float sb_w = ui::ScrollBarControl::kTrackSlotThicknessDip;
+    const float normal_min_view_w = kTileWidthDip + kContentPaddingDip * 2.0f + sb_w;
 
-    const float start_x = kContentPaddingDip;
+    float pad_x = kContentPaddingDip;
+    float avail_w = kTileWidthDip;
+    if (view_w > 1.0f) {
+        if (view_w >= normal_min_view_w) {
+            pad_x = kContentPaddingDip;
+            avail_w = view_w - kContentPaddingDip * 2.0f - sb_w;
+        } else {
+            pad_x = std::clamp((view_w - 220.0f) * 0.1f + 10.0f, 8.0f, kContentPaddingDip);
+            const float right_reserve = sb_w + (std::min)(pad_x, 8.0f);
+            avail_w = (std::max)(0.0f, view_w - pad_x - right_reserve);
+        }
+    }
+
+    const float start_x = pad_x;
     float cur_y = 14.0f;
 
     // 1. Quick Folders Section ("文件夹 (6)")
@@ -1170,16 +1197,19 @@ void ThisPcDrivesView::LayoutDriveCards() {
         cur_y += kSectionHeaderHeightDip;
 
         if (folders_section_expanded_) {
+            const float qf_tile_w = (avail_w > 0.0f)
+                ? (std::min)(kQuickFolderTileWidthDip, avail_w)
+                : kQuickFolderTileWidthDip;
             const int32_t qf_cols = (std::max)(
                 1,
-                static_cast<int32_t>((avail_w + 10.0f) / (kQuickFolderTileWidthDip + 10.0f)));
+                static_cast<int32_t>((avail_w + 10.0f) / (qf_tile_w + 10.0f)));
             for (size_t i = 0; i < quick_folders_.size(); ++i) {
                 const int32_t col = static_cast<int32_t>(i) % qf_cols;
                 const int32_t row = static_cast<int32_t>(i) / qf_cols;
-                const float x = start_x + static_cast<float>(col) * (kQuickFolderTileWidthDip + 10.0f);
+                const float x = start_x + static_cast<float>(col) * (qf_tile_w + 10.0f);
                 const float y = cur_y + static_cast<float>(row) * (kQuickFolderTileHeightDip + 10.0f);
                 quick_folders_[i].card_rect_local =
-                    RectF::FromXYWH(x, y, kQuickFolderTileWidthDip, kQuickFolderTileHeightDip);
+                    RectF::FromXYWH(x, y, qf_tile_w, kQuickFolderTileHeightDip);
             }
             const int32_t qf_rows =
                 (static_cast<int32_t>(quick_folders_.size()) + qf_cols - 1) / qf_cols;
@@ -1199,17 +1229,20 @@ void ThisPcDrivesView::LayoutDriveCards() {
     cur_y += kSectionHeaderHeightDip;
 
     if (drives_section_expanded_) {
+        const float tile_w = (avail_w > 0.0f)
+            ? (std::min)(kTileWidthDip, avail_w)
+            : kTileWidthDip;
         const int32_t cols = (std::max)(
             1,
-            static_cast<int32_t>((avail_w + kTileGapDip) / (kTileWidthDip + kTileGapDip)));
+            static_cast<int32_t>((avail_w + kTileGapDip) / (tile_w + kTileGapDip)));
 
         for (size_t i = 0; i < drives_.size(); ++i) {
             const int32_t col = static_cast<int32_t>(i) % cols;
             const int32_t row = static_cast<int32_t>(i) / cols;
 
-            const float x = start_x + static_cast<float>(col) * (kTileWidthDip + kTileGapDip);
+            const float x = start_x + static_cast<float>(col) * (tile_w + kTileGapDip);
             const float y = cur_y + static_cast<float>(row) * (kTileHeightDip + kTileGapDip);
-            drives_[i].card_rect_local = RectF::FromXYWH(x, y, kTileWidthDip, kTileHeightDip);
+            drives_[i].card_rect_local = RectF::FromXYWH(x, y, tile_w, kTileHeightDip);
 
             if (drives_[i].is_removable_ejectable) {
                 drives_[i].eject_btn_rect_local = RectF::FromXYWH(
@@ -1364,7 +1397,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
         if (auto layout = ctx.brushes->CreateTextLayout(
                 title,
                 TextFormatRole::BodyStrong,
-                (std::max)(80.0f, hdr_rc.Width() - 32.0f),
+                (std::max)(16.0f, hdr_rc.Width() - 32.0f),
                 hdr_rc.Height(),
                 true)) {
             ctx.dc->DrawTextLayout(
@@ -1442,7 +1475,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                 }
 
                 const float txt_x = badge_rc.right + 10.0f;
-                const float txt_w = (std::max)(24.0f, rc.right - 10.0f - txt_x);
+                const float txt_w = (std::max)(8.0f, rc.right - 10.0f - txt_x);
                 const std::wstring_view qf_title =
                     (qf.zh_title != nullptr && qf.en_title != nullptr)
                         ? TrZhEn(qf.zh_title, qf.en_title)
@@ -1579,13 +1612,13 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
         const float text_right = drv.is_removable_ejectable
                                      ? (card_rc.right - 36.0f)
                                      : (card_rc.right - 14.0f);
-        const float text_w = (std::max)(40.0f, text_right - text_left);
+        const float text_w = (std::max)(0.0f, text_right - text_left);
 
         // Bold Drive Title: "本地磁盘 (C:)" (suppress underneath InlineRenameController edit box when actively renaming)
         const bool is_renaming_drive =
             rename_controller_.IsRenaming() &&
             _wcsicmp(rename_controller_.GetActiveTarget().full_path_or_id.c_str(), drv.root_path.c_str()) == 0;
-        if (!is_renaming_drive) {
+        if (!is_renaming_drive && text_w > 4.0f) {
             if (auto title_layout = ctx.brushes->CreateTextLayout(
                     drv.display_title,
                     TextFormatRole::BodyStrong,
@@ -1601,48 +1634,51 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
         }
 
         // Crisp 7 DIP Usage Bar (FillRectangle: Win11-style flat capacity bar, zero curve tessellation)
+        const float bar_w = (std::max)(0.0f, card_rc.right - 14.0f - text_left);
         const RectF bar_track_rc = RectF::FromXYWH(
             text_left,
             card_rc.top + 39.0f,
-            card_rc.right - 14.0f - text_left,
+            bar_w,
             7.0f);
-        const ColorRgba track_col = is_dark_theme
-            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.14f}
-            : ColorRgba{0.0f, 0.0f, 0.0f, 0.10f};
-        if (auto* track_b = ctx.brushes->GetOrCreateSolidBrush(track_col)) {
-            ctx.dc->FillRectangle(
-                D2D1::RectF(bar_track_rc.left, bar_track_rc.top, bar_track_rc.right, bar_track_rc.bottom),
-                track_b);
-        }
-
-        if (drv.capacity_ready && drv.used_ratio > 0.0f) {
-            const float fill_w = (std::max)(4.0f, bar_track_rc.Width() * drv.used_ratio);
-            const ThemeBrushRole fill_role = drv.is_low_space_danger
-                                                 ? ThemeBrushRole::Danger
-                                                 : ThemeBrushRole::Accent;
-            if (auto* fill_b = ctx.brushes->GetBrush(fill_role)) {
+        if (bar_w > 4.0f) {
+            const ColorRgba track_col = is_dark_theme
+                ? ColorRgba{1.0f, 1.0f, 1.0f, 0.14f}
+                : ColorRgba{0.0f, 0.0f, 0.0f, 0.10f};
+            if (auto* track_b = ctx.brushes->GetOrCreateSolidBrush(track_col)) {
                 ctx.dc->FillRectangle(
-                    D2D1::RectF(
-                        bar_track_rc.left,
-                        bar_track_rc.top,
-                        (std::min)(bar_track_rc.right, bar_track_rc.left + fill_w),
-                        bar_track_rc.bottom),
-                    fill_b);
+                    D2D1::RectF(bar_track_rc.left, bar_track_rc.top, bar_track_rc.right, bar_track_rc.bottom),
+                    track_b);
             }
-        }
 
-        // Secondary Label: "XX.X GB 可用，共 XXX GB"
-        if (auto cap_layout = ctx.brushes->CreateTextLayout(
-                drv.capacity_text,
-                TextFormatRole::Caption,
-                bar_track_rc.Width(),
-                18.0f,
-                true)) {
-            ctx.dc->DrawTextLayout(
-                D2D1::Point2F(text_left, card_rc.top + 51.0f),
-                cap_layout.Get(),
-                ctx.brushes->GetBrush(ThemeBrushRole::TextSecondary),
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            if (drv.capacity_ready && drv.used_ratio > 0.0f) {
+                const float fill_w = (std::max)(4.0f, bar_track_rc.Width() * drv.used_ratio);
+                const ThemeBrushRole fill_role = drv.is_low_space_danger
+                                                     ? ThemeBrushRole::Danger
+                                                     : ThemeBrushRole::Accent;
+                if (auto* fill_b = ctx.brushes->GetBrush(fill_role)) {
+                    ctx.dc->FillRectangle(
+                        D2D1::RectF(
+                            bar_track_rc.left,
+                            bar_track_rc.top,
+                            (std::min)(bar_track_rc.right, bar_track_rc.left + fill_w),
+                            bar_track_rc.bottom),
+                        fill_b);
+                }
+            }
+
+            // Secondary Label: "XX.X GB 可用，共 XXX GB"
+            if (auto cap_layout = ctx.brushes->CreateTextLayout(
+                    drv.capacity_text,
+                    TextFormatRole::Caption,
+                    bar_track_rc.Width(),
+                    18.0f,
+                    true)) {
+                ctx.dc->DrawTextLayout(
+                    D2D1::Point2F(text_left, card_rc.top + 51.0f),
+                    cap_layout.Get(),
+                    ctx.brushes->GetBrush(ThemeBrushRole::TextSecondary),
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            }
         }
 
         // Inline Eject Button for Removable / USB Drives
@@ -1856,6 +1892,13 @@ void ThisPcDrivesView::OnMouseWheel(ui::MouseEvent& event) {
         0.0f,
         v_scrollbar_->GetMaxScrollOffset());
     if (std::abs(next_y - scroll_offset_y_dip_) > 0.1f) {
+        if (rename_controller_.IsRenaming()) {
+            rename_controller_.CommitCurrentRename();
+            if (rename_controller_.IsRenaming()) {
+                event.handled = true;
+                return;
+            }
+        }
         scroll_offset_y_dip_ = next_y;
         v_scrollbar_->SetScrollOffset(scroll_offset_y_dip_);
         Invalidate();
@@ -1990,10 +2033,13 @@ bool ThisPcDrivesView::BeginInlineRenameDrive(size_t index) {
     }
 
     const RectF card_rc = drv.card_rect_local.Offset(0.0f, -scroll_offset_y_dip_);
-    const float edit_left = card_rc.left + 72.0f;
     const float edit_right = drv.is_removable_ejectable
-                                 ? (card_rc.right - 38.0f)
+                                 ? (card_rc.right - 36.0f)
                                  : (card_rc.right - 12.0f);
+    const float edit_left = (std::min)(
+        card_rc.left + 68.0f,
+        (std::max)(card_rc.left + 12.0f, edit_right - 48.0f));
+    const float edit_w = (std::max)(32.0f, edit_right - edit_left);
 
     shell_view::InlineRenameTarget target{};
     target.full_path_or_id = drv.root_path;
@@ -2001,7 +2047,7 @@ bool ThisPcDrivesView::BeginInlineRenameDrive(size_t index) {
     target.edit_bounds_dip = RectF::FromXYWH(
         edit_left,
         card_rc.top + 8.0f,
-        (std::max)(80.0f, edit_right - edit_left),
+        edit_w,
         26.0f);
     target.is_directory = true;
     return rename_controller_.BeginRename(target, this);

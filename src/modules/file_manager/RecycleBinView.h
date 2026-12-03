@@ -153,6 +153,7 @@ private:
     void SortEntriesInPlace();
     void UpdateToolbarButtonsState();
     void SyncHorizontalScrollBar();
+    void LayoutViewportAndScrollBars();
 
     void PaintActionToolbar(const ui::PaintContext& ctx);
     void PaintColumnHeaderBar(const ui::PaintContext& ctx);

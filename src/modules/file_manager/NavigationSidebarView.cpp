@@ -449,6 +449,15 @@ NavigationSidebarView::NavigationSidebarView()
 
     v_scrollbar_ = std::make_shared<ui::ScrollBarControl>(ui::ScrollOrientation::Vertical);
     v_scrollbar_->SetOnScrollOffsetChanged([this](float new_offset) {
+        if (rename_controller_.IsRenaming()) {
+            rename_controller_.CommitCurrentRename();
+            if (rename_controller_.IsRenaming()) {
+                if (v_scrollbar_) {
+                    v_scrollbar_->SetScrollOffset(scroll_offset_y_dip_);
+                }
+                return;
+            }
+        }
         scroll_offset_y_dip_ = new_offset;
         LayoutEntryRects();
         Invalidate();
@@ -1036,7 +1045,16 @@ ui::CursorType NavigationSidebarView::GetCursorAt(PointF local_pos_dip) const no
 }
 
 void NavigationSidebarView::Arrange(const RectF& final_rect_dip) {
+    const RectF prev_bounds = GetBounds();
     Widget::Arrange(final_rect_dip);
+    if (rename_controller_.IsRenaming() &&
+        (std::abs(prev_bounds.Width() - final_rect_dip.Width()) > 0.5f ||
+         std::abs(prev_bounds.Height() - final_rect_dip.Height()) > 0.5f)) {
+        rename_controller_.CommitCurrentRename();
+        if (rename_controller_.IsRenaming()) {
+            rename_controller_.CancelRename();
+        }
+    }
     LayoutEntryRects();
 }
 
@@ -1374,11 +1392,22 @@ bool NavigationSidebarView::HandleHoverDwellTrigger(uint64_t hover_dwell_id) {
 }
 
 bool NavigationSidebarView::BeginInlineRenameForEntry(const SidebarEntry& entry) {
-    const float edit_left = entry.text_left_local - 4.0f;
+    const float sb_reserve =
+        (v_scrollbar_ && v_scrollbar_->IsScrollable())
+            ? ui::ScrollBarControl::kTrackSlotThicknessDip
+            : 4.0f;
+    const float max_right = (std::max)(
+        24.0f,
+        (std::min)(entry.row_rect_local.right - 2.0f, GetLocalBounds().Width() - sb_reserve - 2.0f));
+    const float min_left = entry.row_rect_local.left + 4.0f;
+    const float desired_left = entry.text_left_local - 4.0f;
+    const float min_usable_w = (std::min)(72.0f, (std::max)(24.0f, max_right - min_left));
+    const float edit_left = std::clamp(desired_left, min_left, (std::max)(min_left, max_right - min_usable_w));
+    const float edit_w = (std::max)(24.0f, max_right - edit_left);
     const RectF edit_bounds = RectF::FromXYWH(
         edit_left,
         entry.row_rect_local.top + 2.0f,
-        (std::max)(72.0f, entry.row_rect_local.right - edit_left - 4.0f),
+        edit_w,
         entry.row_rect_local.Height() - 4.0f);
 
     if (entry.kind == SidebarItemKind::DriveVolume &&
@@ -1834,6 +1863,13 @@ void NavigationSidebarView::OnMouseWheel(ui::MouseEvent& event) {
             0.0f,
             v_scrollbar_->GetMaxScrollOffset());
         if (std::abs(next_offset - scroll_offset_y_dip_) > 0.1f) {
+            if (rename_controller_.IsRenaming()) {
+                rename_controller_.CommitCurrentRename();
+                if (rename_controller_.IsRenaming()) {
+                    event.handled = true;
+                    return;
+                }
+            }
             scroll_offset_y_dip_ = next_offset;
             LayoutEntryRects();
             Invalidate();
