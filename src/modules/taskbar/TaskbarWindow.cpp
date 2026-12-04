@@ -19,6 +19,7 @@ constexpr UINT_PTR kTimerIdAutoHideEdgePoll = 0x3006;
 constexpr UINT kImeProbeDelayStage1Ms = 60;
 constexpr UINT kImeProbeDelayStage2Ms = 180;
 constexpr UINT kAutoHideEdgePollIntervalMs = 65;
+constexpr uint64_t kTaskbarExpandAnimTag = 0x7A5BB001ULL;
 
 #ifndef MSGFLT_ALLOW
 #define MSGFLT_ALLOW 1
@@ -836,6 +837,12 @@ void TaskbarWindow::OnMonitorOcclusionChanged(events::OcclusionState state) {
             if (hover_tooltip_cb_) {
                 hover_tooltip_cb_({});
             }
+            if (is_collapse_timer_armed_) {
+                ::KillTimer(GetHwnd(), kTimerIdCollapseDelay);
+                is_collapse_timer_armed_ = false;
+            }
+            is_mouse_inside_ = false;
+            widget_host_.GetAnimations().CancelByOwnerTag(kTaskbarExpandAnimTag, false);
             ::KillTimer(GetHwnd(), kTimerIdClockMinuteAlign);
             ::KillTimer(GetHwnd(), kTimerIdImeProbeStage1);
             ::KillTimer(GetHwnd(), kTimerIdImeProbeStage2);
@@ -1006,6 +1013,10 @@ void TaskbarWindow::ExpandTaskbarOverlay() {
         ::KillTimer(GetHwnd(), kTimerIdCollapseDelay);
         is_collapse_timer_armed_ = false;
     }
+    if (is_fullscreen_retreated_) {
+        SyncAutoHideEdgePollTimer();
+        return;
+    }
     if (is_expanded_) {
         SyncAutoHideEdgePollTimer();
         return;
@@ -1023,6 +1034,11 @@ void TaskbarWindow::CollapseTaskbarIfAllowed() {
     if (is_collapse_timer_armed_) {
         ::KillTimer(GetHwnd(), kTimerIdCollapseDelay);
         is_collapse_timer_armed_ = false;
+    }
+    if (is_fullscreen_retreated_) {
+        is_mouse_inside_ = false;
+        SyncAutoHideEdgePollTimer();
+        return;
     }
 
     // Double-check if cursor is still physically inside the taskbar window / expanded rect
@@ -1058,8 +1074,12 @@ void TaskbarWindow::UpdateWindowBoundsForState(bool animate) {
         return;
     }
 
-    static constexpr uint64_t kTaskbarExpandAnimTag = 0x7A5BB001ULL;
     widget_host_.GetAnimations().CancelByOwnerTag(kTaskbarExpandAnimTag, false);
+    if (is_fullscreen_retreated_) {
+        // Never re-show or promote taskbar to HWND_TOPMOST while retreated for a fullscreen app;
+        // OnMonitorOcclusionChanged restores bounds & visibility cleanly when fullscreen exits.
+        return;
+    }
 
     const int32_t mon_left = monitor_info_.monitor_rect.left;
     const int32_t mon_right = monitor_info_.monitor_rect.right;
@@ -1179,7 +1199,7 @@ void TaskbarWindow::UpdateWindowBoundsForState(bool animate) {
             expanding ? 150.0f : 135.0f,
             expanding ? ui::EasingType::EaseOutExpo : ui::EasingType::EaseOutCubic,
             [this, mon_left, mon_right, mon_bottom](float cur_top_f) {
-                if (!IsValid()) {
+                if (!IsValid() || is_fullscreen_retreated_) {
                     return;
                 }
                 const int32_t cur_top = (std::min)(
@@ -1191,7 +1211,7 @@ void TaskbarWindow::UpdateWindowBoundsForState(bool animate) {
                 surface_.Invalidate();
             },
             [this, target_bounds, target_size_px](bool completed_naturally) {
-                if (completed_naturally && IsValid()) {
+                if (completed_naturally && IsValid() && !is_fullscreen_retreated_) {
                     SetBounds(
                         target_bounds,
                         SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);

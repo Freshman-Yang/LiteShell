@@ -1658,22 +1658,38 @@ void WindowTracker::MinimizeAllWindows() {
     const HWND current_fg = ::GetForegroundWindow();
 
     std::vector<ShowDesktopSnapshotEntry> snapshot;
-    snapshot.reserve(z_ordered.size());
+    snapshot.reserve(z_ordered.size() + 1);
 
+    bool fg_included = false;
     for (HWND hwnd : z_ordered) {
         if (!::IsWindow(hwnd) || ::IsIconic(hwnd)) {
             continue;
         }
-        const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
-        if ((style & WS_MINIMIZEBOX) == 0 && (style & WS_CAPTION) == 0) {
-            continue;
-        }
-
+        // EnumerateTaskbarWindows() already filters out shell-owned, tool, cloaked,
+        // no-activate, owned, and zero-sized windows. Keep WS_POPUP borderless /
+        // fullscreen game windows that strip WS_MINIMIZEBOX and WS_CAPTION.
         ShowDesktopSnapshotEntry entry{};
         entry.hwnd = hwnd;
         entry.was_maximized = (::IsZoomed(hwnd) != FALSE);
         entry.was_foreground = (hwnd == current_fg);
+        if (entry.was_foreground) {
+            fg_included = true;
+        }
         snapshot.push_back(entry);
+    }
+
+    // Defensive fallback: if the foreground window is an active fullscreen app (e.g. an owned
+    // WS_POPUP DXGI fullscreen surface omitted by taskbar enumeration), still minimize it.
+    if (!fg_included && current_fg != nullptr && ::IsWindow(current_fg) &&
+        ::IsWindowVisible(current_fg) && !::IsIconic(current_fg)) {
+        const HMONITOR fg_mon = ::MonitorFromWindow(current_fg, MONITOR_DEFAULTTONEAREST);
+        if (fg_mon != nullptr && os::WorkAreaManager::IsMonitorRunningFullscreenApp(fg_mon)) {
+            ShowDesktopSnapshotEntry fg_entry{};
+            fg_entry.hwnd = current_fg;
+            fg_entry.was_maximized = (::IsZoomed(current_fg) != FALSE);
+            fg_entry.was_foreground = true;
+            snapshot.insert(snapshot.begin(), fg_entry);
+        }
     }
 
     if (snapshot.empty()) {
@@ -1681,6 +1697,13 @@ void WindowTracker::MinimizeAllWindows() {
     }
 
     show_desktop_snapshot_ = std::move(snapshot);
+
+    // Move foreground focus to Desktop first so DXGI exclusive fullscreen apps cleanly yield
+    // display ownership and background windows do not steal focus mid-minimize.
+    const HWND desktop_hwnd = ::FindWindowW(kDesktopWindowClass, nullptr);
+    if (desktop_hwnd != nullptr && ::IsWindow(desktop_hwnd)) {
+        ::SetForegroundWindow(desktop_hwnd);
+    }
 
     for (const auto& entry : show_desktop_snapshot_) {
         if (::IsWindow(entry.hwnd)) {
