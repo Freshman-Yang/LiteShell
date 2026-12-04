@@ -511,6 +511,19 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
             });
         });
 
+    os::ProcessLauncher::SetWindowsDefenderUiCallback(
+        [this]() {
+            POINT pt{};
+            ::GetCursorPos(&pt);
+            HMONITOR hmon = ::MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            events::RequestToggleFlyoutEvent ev{};
+            ev.target = events::FlyoutKind::SettingsDialog;
+            ev.mode = events::FlyoutToggleMode::OpenOnly;
+            ev.settingsTab = events::SettingsTargetTab::Security;
+            ev.anchorMonitor = hmon;
+            event_bus_.PostToMainThread(ev);
+        });
+
     // 9. Ensure any lingering Explorer shell (Progman / Shell_TrayWnd) is gracefully dismissed
     //    BEFORE DesktopModule calls SetShellWindow and TaskbarModule claims Shell_TrayWnd /
     //    SetTaskmanWindow (enforces Single-Shell Sovereignty).
@@ -668,6 +681,7 @@ void ShellHostApp::Shutdown() noexcept {
     flyout_vis_sub_.Reset();
     host_exit_sub_.Reset();
     os::ProcessLauncher::SetUnassociatedFileCallback(nullptr);
+    os::ProcessLauncher::SetWindowsDefenderUiCallback(nullptr);
 
     // 2. Shutdown all 7 L4 modules in strict reverse order
     const bool is_polite_restart =

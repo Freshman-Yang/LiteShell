@@ -48,6 +48,7 @@ enum class SettingsTargetTab : uint8_t {
     TaskbarAndPanels,
     Launcher,
     Display,
+    Security,
     System,
 };
 

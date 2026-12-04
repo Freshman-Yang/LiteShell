@@ -48,8 +48,10 @@ class ProcessLauncher {
 public:
     using LaunchCallback = std::function<void(const Result<LaunchOutcome>&)>;
     using UnassociatedFileCallback = std::function<void(const std::wstring& file_path)>;
+    using WindowsDefenderUiCallback = std::function<void()>;
 
     static void SetUnassociatedFileCallback(UnassociatedFileCallback callback);
+    static void SetWindowsDefenderUiCallback(WindowsDefenderUiCallback callback);
 
     // Expands "%ProgramFiles%", "%SystemRoot%", "%APPDATA%", etc.
     [[nodiscard]] static std::wstring ExpandEnvStrings(std::wstring_view input);

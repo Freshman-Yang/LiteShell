@@ -1,0 +1,1782 @@
+#include "os/pch.h"
+#include "os/services/DefenderSecurityService.h"
+
+#include "common/Logger.h"
+
+#include <wbemidl.h>
+#include <shellapi.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cwctype>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <mutex>
+#include <unordered_map>
+
+namespace liteshell::os {
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+constexpr int kExitOk = 0;
+constexpr int kExitError = 1;
+constexpr int kExitTamperBlocked = 2;
+
+class ScopedComInit final {
+public:
+    explicit ScopedComInit(DWORD coinit = COINIT_MULTITHREADED) noexcept {
+        const HRESULT hr = ::CoInitializeEx(nullptr, coinit);
+        uninit_ = (hr == S_OK || hr == S_FALSE);
+    }
+    ~ScopedComInit() noexcept {
+        if (uninit_) {
+            ::CoUninitialize();
+        }
+    }
+    ScopedComInit(const ScopedComInit&) = delete;
+    ScopedComInit& operator=(const ScopedComInit&) = delete;
+
+private:
+    bool uninit_ = false;
+};
+
+class ScopedBstr final {
+public:
+    explicit ScopedBstr(const wchar_t* s) noexcept : bstr_(s ? ::SysAllocString(s) : nullptr) {}
+    explicit ScopedBstr(std::wstring_view sv) noexcept
+        : bstr_(sv.empty() ? ::SysAllocString(L"")
+                           : ::SysAllocStringLen(sv.data(), static_cast<UINT>(sv.size()))) {}
+    ~ScopedBstr() noexcept {
+        if (bstr_) {
+            ::SysFreeString(bstr_);
+        }
+    }
+    ScopedBstr(const ScopedBstr&) = delete;
+    ScopedBstr& operator=(const ScopedBstr&) = delete;
+    [[nodiscard]] BSTR Get() const noexcept { return bstr_; }
+
+private:
+    BSTR bstr_ = nullptr;
+};
+
+class ScopedVariant final {
+public:
+    ScopedVariant() noexcept { ::VariantInit(&var_); }
+    ~ScopedVariant() noexcept { ::VariantClear(&var_); }
+    ScopedVariant(const ScopedVariant&) = delete;
+    ScopedVariant& operator=(const ScopedVariant&) = delete;
+    [[nodiscard]] VARIANT* Put() noexcept {
+        ::VariantClear(&var_);
+        return &var_;
+    }
+    [[nodiscard]] const VARIANT& Get() const noexcept { return var_; }
+    [[nodiscard]] VARIANT& Mut() noexcept { return var_; }
+
+private:
+    VARIANT var_{};
+};
+
+[[nodiscard]] bool EqualsIgnoreCaseW(std::wstring_view a, std::wstring_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::towlower(a[i]) != std::towlower(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool StartsWithIgnoreCaseW(std::wstring_view s, std::wstring_view prefix) noexcept {
+    if (s.size() < prefix.size()) {
+        return false;
+    }
+    return EqualsIgnoreCaseW(s.substr(0, prefix.size()), prefix);
+}
+
+[[nodiscard]] bool EndsWithIgnoreCaseW(std::wstring_view s, std::wstring_view suffix) noexcept {
+    if (s.size() < suffix.size()) {
+        return false;
+    }
+    return EqualsIgnoreCaseW(s.substr(s.size() - suffix.size()), suffix);
+}
+
+[[nodiscard]] std::wstring TrimWide(std::wstring_view sv) {
+    while (!sv.empty() && std::iswspace(sv.front())) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && std::iswspace(sv.back())) {
+        sv.remove_suffix(1);
+    }
+    return std::wstring(sv);
+}
+
+[[nodiscard]] std::string WideToUtf8(std::wstring_view wide) {
+    if (wide.empty()) {
+        return {};
+    }
+    const int needed = ::WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(needed), '\0');
+    (void)::WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+[[nodiscard]] std::wstring Utf8ToWide(std::string_view utf8) {
+    if (utf8.empty()) {
+        return {};
+    }
+    // Strip UTF-8 BOM if present
+    if (utf8.size() >= 3 &&
+        static_cast<uint8_t>(utf8[0]) == 0xEF &&
+        static_cast<uint8_t>(utf8[1]) == 0xBB &&
+        static_cast<uint8_t>(utf8[2]) == 0xBF) {
+        utf8.remove_prefix(3);
+    }
+    if (utf8.empty()) {
+        return {};
+    }
+    const int needed = ::MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (needed <= 0) {
+        return {};
+    }
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    (void)::MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
+    return out;
+}
+
+[[nodiscard]] std::wstring ConsoleBytesToWide(std::string_view bytes) {
+    if (bytes.empty()) {
+        return {};
+    }
+    // Try strict UTF-8 first, fall back to OEM/ACP codepage for localized Win32 console tools.
+    int needed = ::MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    UINT cp = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (needed <= 0) {
+        cp = ::GetOEMCP();
+        flags = 0;
+        needed = ::MultiByteToWideChar(
+            cp, flags, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    }
+    if (needed <= 0) {
+        return {};
+    }
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    (void)::MultiByteToWideChar(
+        cp, flags, bytes.data(), static_cast<int>(bytes.size()), out.data(), needed);
+    return out;
+}
+
+// Proper Win32 CommandLineToArgvW-compatible argument quoting (handles trailing backslashes safely).
+[[nodiscard]] std::wstring QuoteWin32Arg(std::wstring_view arg) {
+    if (arg.empty()) {
+        return L"\"\"";
+    }
+    const bool needs_quotes = arg.find_first_of(L" \t\n\v\"") != std::wstring_view::npos;
+    if (!needs_quotes) {
+        return std::wstring(arg);
+    }
+    std::wstring out;
+    out.reserve(arg.size() + 8);
+    out.push_back(L'"');
+    size_t backslashes = 0;
+    for (wchar_t ch : arg) {
+        if (ch == L'\\') {
+            ++backslashes;
+        } else if (ch == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            if (backslashes > 0) {
+                out.append(backslashes, L'\\');
+                backslashes = 0;
+            }
+            out.push_back(ch);
+        }
+    }
+    if (backslashes > 0) {
+        out.append(backslashes * 2, L'\\');
+    }
+    out.push_back(L'"');
+    return out;
+}
+
+[[nodiscard]] bool IsCurrentProcessElevated() noexcept {
+    HANDLE token = nullptr;
+    if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token) || token == nullptr) {
+        return false;
+    }
+    TOKEN_ELEVATION elev{};
+    DWORD ret_len = 0;
+    const BOOL ok = ::GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &ret_len);
+    ::CloseHandle(token);
+    return ok != FALSE && elev.TokenIsElevated != 0;
+}
+
+[[nodiscard]] std::wstring GetSelfExePath() noexcept {
+    try {
+        std::wstring path(MAX_PATH, L'\0');
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const DWORD len = ::GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+            if (len == 0) {
+                return {};
+            }
+            if (len < path.size()) {
+                path.resize(len);
+                return path;
+            }
+            path.resize(path.size() * 2u);
+        }
+    } catch (...) {
+    }
+    return {};
+}
+
+[[nodiscard]] std::wstring ExpandEnvW(const wchar_t* raw) noexcept {
+    if (!raw || !*raw) {
+        return {};
+    }
+    const DWORD needed = ::ExpandEnvironmentStringsW(raw, nullptr, 0);
+    if (needed == 0 || needed > 4096) {
+        return {};
+    }
+    std::wstring out(needed, L'\0');
+    const DWORD written = ::ExpandEnvironmentStringsW(raw, out.data(), needed);
+    if (written == 0) {
+        return {};
+    }
+    while (!out.empty() && out.back() == L'\0') {
+        out.pop_back();
+    }
+    return out;
+}
+
+[[nodiscard]] bool FileExistsW(const std::wstring& path) noexcept {
+    if (path.empty()) {
+        return false;
+    }
+    const DWORD attrs = ::GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+[[nodiscard]] bool QueryWinDefendServiceState(bool& out_exists, bool& out_running) noexcept {
+    out_exists = false;
+    out_running = false;
+    SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (scm == nullptr) {
+        return false;
+    }
+    SC_HANDLE svc = ::OpenServiceW(scm, L"WinDefend", SERVICE_QUERY_STATUS);
+    if (svc != nullptr) {
+        out_exists = true;
+        SERVICE_STATUS_PROCESS ssp{};
+        DWORD needed = 0;
+        if (::QueryServiceStatusEx(
+                svc,
+                SC_STATUS_PROCESS_INFO,
+                reinterpret_cast<LPBYTE>(&ssp),
+                sizeof(ssp),
+                &needed)) {
+            out_running = (ssp.dwCurrentState == SERVICE_RUNNING);
+        }
+        ::CloseServiceHandle(svc);
+    } else {
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_ACCESS_DENIED) {
+            out_exists = true;
+        }
+    }
+    ::CloseServiceHandle(scm);
+    return true;
+}
+
+// Parses CIM_DATETIME "YYYYMMDDHHMMSS.mmmmmm+OOO" to local "YYYY-MM-DD HH:MM".
+[[nodiscard]] std::wstring FormatCimDateTimeToLocal(std::wstring_view cim) {
+    if (cim.size() < 14) {
+        return {};
+    }
+    auto parse_int = [&](size_t pos, size_t len, int& out) -> bool {
+        if (pos + len > cim.size()) return false;
+        int val = 0;
+        for (size_t i = 0; i < len; ++i) {
+            const wchar_t c = cim[pos + i];
+            if (c < L'0' || c > L'9') return false;
+            val = val * 10 + (c - L'0');
+        }
+        out = val;
+        return true;
+    };
+
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    if (!parse_int(0, 4, year) || !parse_int(4, 2, month) || !parse_int(6, 2, day) ||
+        !parse_int(8, 2, hour) || !parse_int(10, 2, minute) || !parse_int(12, 2, second)) {
+        return {};
+    }
+    if (year < 1970 || month < 1 || month > 12 || day < 1 || day > 31) {
+        return {};
+    }
+
+    SYSTEMTIME st{};
+    st.wYear = static_cast<WORD>(year);
+    st.wMonth = static_cast<WORD>(month);
+    st.wDay = static_cast<WORD>(day);
+    st.wHour = static_cast<WORD>(hour);
+    st.wMinute = static_cast<WORD>(minute);
+    st.wSecond = static_cast<WORD>(second);
+
+    FILETIME ft{};
+    if (!::SystemTimeToFileTime(&st, &ft)) {
+        return std::format(L"{:04}-{:02}-{:02} {:02}:{:02}", year, month, day, hour, minute);
+    }
+
+    // If CIM string includes timezone offset (+OOO or -OOO minutes from UTC), convert to UTC then local.
+    if (cim.size() >= 25 && (cim[21] == L'+' || cim[21] == L'-')) {
+        int offset_min = 0;
+        if (parse_int(22, 3, offset_min)) {
+            ULARGE_INTEGER uli{};
+            uli.LowPart = ft.dwLowDateTime;
+            uli.HighPart = ft.dwHighDateTime;
+            const int64_t delta_100ns =
+                static_cast<int64_t>(offset_min) * 60LL * 10000000LL;
+            if (cim[21] == L'+') {
+                uli.QuadPart -= static_cast<uint64_t>(delta_100ns);
+            } else {
+                uli.QuadPart += static_cast<uint64_t>(delta_100ns);
+            }
+            FILETIME utc_ft{uli.LowPart, uli.HighPart};
+            FILETIME local_ft{};
+            SYSTEMTIME local_st{};
+            if (::FileTimeToLocalFileTime(&utc_ft, &local_ft) &&
+                ::FileTimeToSystemTime(&local_ft, &local_st)) {
+                return std::format(
+                    L"{:04}-{:02}-{:02} {:02}:{:02}",
+                    local_st.wYear,
+                    local_st.wMonth,
+                    local_st.wDay,
+                    local_st.wHour,
+                    local_st.wMinute);
+            }
+        }
+    }
+
+    return std::format(L"{:04}-{:02}-{:02} {:02}:{:02}", year, month, day, hour, minute);
+}
+
+[[nodiscard]] ComPtr<IWbemServices> ConnectDefenderWmi() noexcept {
+    ComPtr<IWbemLocator> locator;
+    if (FAILED(::CoCreateInstance(
+            CLSID_WbemLocator,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&locator))) ||
+        !locator) {
+        return nullptr;
+    }
+
+    ComPtr<IWbemServices> svc;
+    ScopedBstr ns(L"ROOT\\Microsoft\\Windows\\Defender");
+    if (FAILED(locator->ConnectServer(
+            ns.Get(), nullptr, nullptr, nullptr, 0, nullptr, nullptr, &svc)) ||
+        !svc) {
+        return nullptr;
+    }
+
+    (void)::CoSetProxyBlanket(
+        svc.Get(),
+        RPC_C_AUTHN_WINNT,
+        RPC_C_AUTHZ_NONE,
+        nullptr,
+        RPC_C_AUTHN_LEVEL_CALL,
+        RPC_C_IMP_LEVEL_IMPERSONATE,
+        nullptr,
+        EOAC_NONE);
+    return svc;
+}
+
+[[nodiscard]] bool ReadWmiBool(IWbemClassObject* obj, const wchar_t* prop, bool fallback = false) noexcept {
+    if (!obj) return fallback;
+    ScopedVariant v;
+    if (FAILED(obj->Get(prop, 0, v.Put(), nullptr, nullptr))) {
+        return fallback;
+    }
+    if (v.Get().vt == VT_BOOL) {
+        return v.Get().boolVal != VARIANT_FALSE;
+    }
+    if (v.Get().vt == VT_I4) return v.Get().lVal != 0;
+    if (v.Get().vt == VT_UI1) return v.Get().bVal != 0;
+    return fallback;
+}
+
+[[nodiscard]] uint8_t ReadWmiUInt8(IWbemClassObject* obj, const wchar_t* prop, uint8_t fallback = 0) noexcept {
+    if (!obj) return fallback;
+    ScopedVariant v;
+    if (FAILED(obj->Get(prop, 0, v.Put(), nullptr, nullptr))) {
+        return fallback;
+    }
+    switch (v.Get().vt) {
+        case VT_UI1: return v.Get().bVal;
+        case VT_I2:  return static_cast<uint8_t>(v.Get().iVal);
+        case VT_I4:  return static_cast<uint8_t>(v.Get().lVal);
+        case VT_UI4: return static_cast<uint8_t>(v.Get().ulVal);
+        default:     return fallback;
+    }
+}
+
+[[nodiscard]] int64_t ReadWmiInt64(IWbemClassObject* obj, const wchar_t* prop, int64_t fallback = 0) noexcept {
+    if (!obj) return fallback;
+    ScopedVariant v;
+    if (FAILED(obj->Get(prop, 0, v.Put(), nullptr, nullptr))) {
+        return fallback;
+    }
+    switch (v.Get().vt) {
+        case VT_I8:   return v.Get().llVal;
+        case VT_UI8:  return static_cast<int64_t>(v.Get().ullVal);
+        case VT_I4:   return v.Get().lVal;
+        case VT_BSTR:
+            if (v.Get().bstrVal) {
+                try { return std::stoll(v.Get().bstrVal); } catch (...) {}
+            }
+            return fallback;
+        default: return fallback;
+    }
+}
+
+[[nodiscard]] std::wstring ReadWmiString(IWbemClassObject* obj, const wchar_t* prop) {
+    if (!obj) return {};
+    ScopedVariant v;
+    if (FAILED(obj->Get(prop, 0, v.Put(), nullptr, nullptr))) {
+        return {};
+    }
+    if (v.Get().vt == VT_BSTR && v.Get().bstrVal != nullptr) {
+        return std::wstring(v.Get().bstrVal, ::SysStringLen(v.Get().bstrVal));
+    }
+    return {};
+}
+
+[[nodiscard]] std::vector<std::wstring> ReadWmiStringArray(IWbemClassObject* obj, const wchar_t* prop) {
+    std::vector<std::wstring> out;
+    if (!obj) return out;
+    ScopedVariant v;
+    if (FAILED(obj->Get(prop, 0, v.Put(), nullptr, nullptr))) {
+        return out;
+    }
+    if (v.Get().vt != (VT_ARRAY | VT_BSTR) || v.Get().parray == nullptr) {
+        return out;
+    }
+    SAFEARRAY* sa = v.Get().parray;
+    LONG lbound = 0, ubound = -1;
+    if (FAILED(::SafeArrayGetLBound(sa, 1, &lbound)) ||
+        FAILED(::SafeArrayGetUBound(sa, 1, &ubound)) ||
+        ubound < lbound) {
+        return out;
+    }
+    for (LONG i = lbound; i <= ubound; ++i) {
+        BSTR elem = nullptr;
+        if (SUCCEEDED(::SafeArrayGetElement(sa, &i, &elem)) && elem != nullptr) {
+            std::wstring s(elem, ::SysStringLen(elem));
+            ::SysFreeString(elem);
+            if (!s.empty() && !StartsWithIgnoreCaseW(s, L"N/A: Must be an administrator")) {
+                out.push_back(std::move(s));
+            }
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] bool QueryFirstWmiInstance(
+    IWbemServices* svc,
+    const wchar_t* class_name,
+    ComPtr<IWbemClassObject>& out_obj) noexcept {
+    out_obj.Reset();
+    if (!svc || !class_name) return false;
+    ScopedBstr cls(class_name);
+    ComPtr<IEnumWbemClassObject> enumerator;
+    if (FAILED(svc->CreateInstanceEnum(
+            cls.Get(),
+            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+            nullptr,
+            &enumerator)) ||
+        !enumerator) {
+        return false;
+    }
+    ULONG returned = 0;
+    const HRESULT hr = enumerator->Next(5000, 1, &out_obj, &returned);
+    return SUCCEEDED(hr) && returned == 1 && out_obj != nullptr;
+}
+
+// Runs a process hidden with captured stdout/stderr (bounded to 64 KB).
+[[nodiscard]] bool RunHiddenProcessCaptureOutput(
+    const std::wstring& exe_path,
+    const std::wstring& arguments,
+    DWORD timeout_ms,
+    DWORD& out_exit_code,
+    std::wstring& out_text) noexcept {
+    out_exit_code = 1;
+    out_text.clear();
+
+    try {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+
+        HANDLE read_pipe = nullptr;
+        HANDLE write_pipe = nullptr;
+        if (!::CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
+            return false;
+        }
+        (void)::SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        si.hStdOutput = write_pipe;
+        si.hStdError = write_pipe;
+        si.hStdInput = INVALID_HANDLE_VALUE;
+
+        std::wstring cmdline = QuoteWin32Arg(exe_path);
+        if (!arguments.empty()) {
+            cmdline.push_back(L' ');
+            cmdline.append(arguments);
+        }
+
+        PROCESS_INFORMATION pi{};
+        const BOOL created = ::CreateProcessW(
+            exe_path.c_str(),
+            cmdline.data(),
+            nullptr,
+            nullptr,
+            TRUE,
+            CREATE_NO_WINDOW,
+            nullptr,
+            nullptr,
+            &si,
+            &pi);
+
+        ::CloseHandle(write_pipe);
+        if (!created) {
+            ::CloseHandle(read_pipe);
+            return false;
+        }
+
+        std::string raw_bytes;
+        raw_bytes.reserve(4096);
+        constexpr size_t kMaxCaptureBytes = 65536;
+        std::array<char, 2048> buf{};
+        const ULONGLONG start_tick = ::GetTickCount64();
+
+        for (;;) {
+            DWORD avail = 0;
+            if (::PeekNamedPipe(read_pipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                DWORD read_n = 0;
+                if (::ReadFile(read_pipe, buf.data(), static_cast<DWORD>(buf.size()), &read_n, nullptr) &&
+                    read_n > 0) {
+                    if (raw_bytes.size() < kMaxCaptureBytes) {
+                        const size_t take = (std::min)(static_cast<size_t>(read_n), kMaxCaptureBytes - raw_bytes.size());
+                        raw_bytes.append(buf.data(), take);
+                    }
+                    continue;
+                }
+            }
+
+            const DWORD wait_r = ::WaitForSingleObject(pi.hProcess, 50);
+            if (wait_r == WAIT_OBJECT_0) {
+                // Drain remaining bytes
+                for (;;) {
+                    DWORD rem_avail = 0;
+                    if (!::PeekNamedPipe(read_pipe, nullptr, 0, nullptr, &rem_avail, nullptr) || rem_avail == 0) {
+                        break;
+                    }
+                    DWORD read_n = 0;
+                    if (!::ReadFile(read_pipe, buf.data(), static_cast<DWORD>(buf.size()), &read_n, nullptr) ||
+                        read_n == 0) {
+                        break;
+                    }
+                    if (raw_bytes.size() < kMaxCaptureBytes) {
+                        const size_t take = (std::min)(static_cast<size_t>(read_n), kMaxCaptureBytes - raw_bytes.size());
+                        raw_bytes.append(buf.data(), take);
+                    }
+                }
+                break;
+            }
+
+            if (timeout_ms != INFINITE && (::GetTickCount64() - start_tick) >= timeout_ms) {
+                ::TerminateProcess(pi.hProcess, 124);
+                ::CloseHandle(read_pipe);
+                ::CloseHandle(pi.hThread);
+                ::CloseHandle(pi.hProcess);
+                out_exit_code = 124;
+                return false;
+            }
+        }
+
+        (void)::GetExitCodeProcess(pi.hProcess, &out_exit_code);
+        ::CloseHandle(read_pipe);
+        ::CloseHandle(pi.hThread);
+        ::CloseHandle(pi.hProcess);
+
+        out_text = ConsoleBytesToWide(raw_bytes);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+[[nodiscard]] bool ReadUtf8FileToWide(const std::wstring& path, std::wstring& out) noexcept {
+    out.clear();
+    try {
+        std::ifstream ifs(std::filesystem::path(path), std::ios::binary);
+        if (!ifs.is_open()) {
+            return false;
+        }
+        std::string bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        out = Utf8ToWide(bytes);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+[[nodiscard]] bool WriteWideAsUtf8File(const std::wstring& path, std::wstring_view content) noexcept {
+    try {
+        const std::string utf8 = WideToUtf8(content);
+        std::ofstream ofs(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return false;
+        }
+        ofs.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
+        return ofs.good();
+    } catch (...) {
+        return false;
+    }
+}
+
+[[nodiscard]] std::wstring MakeTempFilePath(const wchar_t* prefix) {
+    wchar_t temp_dir[MAX_PATH + 1]{};
+    const DWORD len = ::GetTempPathW(MAX_PATH, temp_dir);
+    if (len == 0 || len > MAX_PATH) {
+        return {};
+    }
+    static std::atomic<uint64_t> s_seq{0};
+    const uint64_t seq = ++s_seq;
+    return std::format(
+        L"{}{}_{}_{}_{}.tmp",
+        temp_dir,
+        prefix,
+        ::GetCurrentProcessId(),
+        ::GetTickCount64(),
+        seq);
+}
+
+// Parses MpCmdRun.exe -Restore -ListAll -Output <file> UTF-8 format:
+//   ThreatName = <name>
+//         <schema>:<path> quarantined at <timestamp> (UTC)
+void ParseQuarantineListText(
+    std::wstring_view text,
+    std::vector<DefenderQuarantineItem>& out_items) {
+    out_items.clear();
+    std::wstring current_threat;
+
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find_first_of(L"\r\n", pos);
+        if (eol == std::wstring_view::npos) {
+            eol = text.size();
+        }
+        const std::wstring line = TrimWide(text.substr(pos, eol - pos));
+        pos = eol;
+        while (pos < text.size() && (text[pos] == L'\r' || text[pos] == L'\n')) {
+            ++pos;
+        }
+
+        if (line.empty()) {
+            continue;
+        }
+
+        if (StartsWithIgnoreCaseW(line, L"ThreatName")) {
+            const size_t eq = line.find(L'=');
+            if (eq != std::wstring::npos) {
+                current_threat = TrimWide(std::wstring_view(line).substr(eq + 1));
+            }
+            continue;
+        }
+
+        // Look for "<schema>:<path> quarantined at <timestamp>"
+        const size_t q_pos = line.find(L" quarantined at ");
+        if (q_pos != std::wstring::npos) {
+            const std::wstring raw_res = TrimWide(std::wstring_view(line).substr(0, q_pos));
+            std::wstring q_time = TrimWide(std::wstring_view(line).substr(q_pos + 16));
+            if (EndsWithIgnoreCaseW(q_time, L"(UTC)")) {
+                q_time = TrimWide(std::wstring_view(q_time).substr(0, q_time.size() - 5));
+            }
+
+            DefenderQuarantineItem item{};
+            item.threat_name = current_threat;
+            item.raw_resource = raw_res;
+            item.quarantine_time_utc = std::move(q_time);
+
+            // Split schema:path only if prefix before ':' is purely ASCII letters (e.g. "file", "regkey", "containerfile"),
+            // never split a drive letter like "C:\..." (length 1).
+            const size_t colon = raw_res.find(L':');
+            bool is_schema = false;
+            if (colon != std::wstring::npos && colon >= 2 && colon <= 24) {
+                is_schema = true;
+                for (size_t i = 0; i < colon; ++i) {
+                    const wchar_t c = raw_res[i];
+                    if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || c == L'_')) {
+                        is_schema = false;
+                        break;
+                    }
+                }
+            }
+
+            if (is_schema) {
+                item.schema = raw_res.substr(0, colon);
+                item.file_path = raw_res.substr(colon + 1);
+                // Handle containerfile "C:\archive.zip->inner.exe" cleanly: keep full path for display,
+                // strip "->" inner member only when adding exclusion if needed at restore time.
+            } else {
+                item.schema = L"file";
+                item.file_path = raw_res;
+            }
+
+            out_items.push_back(std::move(item));
+        }
+    }
+}
+
+[[nodiscard]] bool InvokeMpPreferenceStringArrayMethod(
+    IWbemServices* svc,
+    const wchar_t* method_name,
+    const wchar_t* param_name,
+    const std::wstring& value) noexcept {
+    if (!svc || !method_name || !param_name || value.empty()) {
+        return false;
+    }
+
+    ScopedBstr cls_name(L"MSFT_MpPreference");
+    ComPtr<IWbemClassObject> cls_obj;
+    if (FAILED(svc->GetObject(cls_name.Get(), 0, nullptr, &cls_obj, nullptr)) || !cls_obj) {
+        return false;
+    }
+
+    ComPtr<IWbemClassObject> in_sig;
+    if (FAILED(cls_obj->GetMethod(method_name, 0, &in_sig, nullptr)) || !in_sig) {
+        return false;
+    }
+
+    ComPtr<IWbemClassObject> in_params;
+    if (FAILED(in_sig->SpawnInstance(0, &in_params)) || !in_params) {
+        return false;
+    }
+
+    SAFEARRAYBOUND bound{};
+    bound.cElements = 1;
+    bound.lLbound = 0;
+    SAFEARRAY* sa = ::SafeArrayCreate(VT_BSTR, 1, &bound);
+    if (!sa) {
+        return false;
+    }
+    BSTR bval = ::SysAllocStringLen(value.data(), static_cast<UINT>(value.size()));
+    LONG idx = 0;
+    const HRESULT put_el = ::SafeArrayPutElement(sa, &idx, bval);
+    ::SysFreeString(bval);
+    if (FAILED(put_el)) {
+        ::SafeArrayDestroy(sa);
+        return false;
+    }
+
+    ScopedVariant arr_var;
+    arr_var.Mut().vt = VT_ARRAY | VT_BSTR;
+    arr_var.Mut().parray = sa;
+
+    if (FAILED(in_params->Put(param_name, 0, &arr_var.Mut(), 0))) {
+        return false;
+    }
+
+    ScopedVariant force_var;
+    force_var.Mut().vt = VT_BOOL;
+    force_var.Mut().boolVal = VARIANT_TRUE;
+    (void)in_params->Put(L"Force", 0, &force_var.Mut(), 0);
+
+    ScopedBstr method_bstr(method_name);
+    ComPtr<IWbemClassObject> out_params;
+    const HRESULT hr = svc->ExecMethod(
+        cls_name.Get(), method_bstr.Get(), 0, nullptr, in_params.Get(), &out_params, nullptr);
+    if (FAILED(hr)) {
+        return false;
+    }
+    if (out_params) {
+        ScopedVariant rv;
+        if (SUCCEEDED(out_params->Get(L"ReturnValue", 0, rv.Put(), nullptr, nullptr)) &&
+            (rv.Get().vt == VT_I4 || rv.Get().vt == VT_UI4) &&
+            rv.Get().ulVal != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+enum class PrefValueType : uint8_t {
+    Bool,
+    UInt8,
+};
+
+struct PrefKeySpec {
+    const wchar_t* name;
+    PrefValueType type;
+    int32_t min_val;
+    int32_t max_val;
+};
+
+constexpr std::array<PrefKeySpec, 12> kAllowedPrefSpecs = {{
+    {L"DisableRealtimeMonitoring",     PrefValueType::Bool,  0, 1},
+    {L"DisableBehaviorMonitoring",     PrefValueType::Bool,  0, 1},
+    {L"DisableIOAVProtection",         PrefValueType::Bool,  0, 1},
+    {L"DisableScriptScanning",         PrefValueType::Bool,  0, 1},
+    {L"DisableArchiveScanning",        PrefValueType::Bool,  0, 1},
+    {L"DisableRemovableDriveScanning", PrefValueType::Bool,  0, 1},
+    {L"MAPSReporting",                 PrefValueType::UInt8, 0, 2},
+    {L"SubmitSamplesConsent",          PrefValueType::UInt8, 0, 3},
+    {L"PUAProtection",                 PrefValueType::UInt8, 0, 2},
+    {L"EnableControlledFolderAccess",  PrefValueType::UInt8, 0, 2},
+    {L"EnableNetworkProtection",       PrefValueType::UInt8, 0, 2},
+    {L"ScanAvgCPULoadFactor",          PrefValueType::UInt8, 5, 100},
+}};
+
+[[nodiscard]] const PrefKeySpec* FindPrefKeySpec(std::wstring_view key) noexcept {
+    for (const auto& spec : kAllowedPrefSpecs) {
+        if (EqualsIgnoreCaseW(key, spec.name)) {
+            return &spec;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] const wchar_t* ResolveExclusionParamName(std::wstring_view kind_str) noexcept {
+    if (EqualsIgnoreCaseW(kind_str, L"path")) return L"ExclusionPath";
+    if (EqualsIgnoreCaseW(kind_str, L"process")) return L"ExclusionProcess";
+    if (EqualsIgnoreCaseW(kind_str, L"extension")) return L"ExclusionExtension";
+    return nullptr;
+}
+
+[[nodiscard]] int ExecuteQueryAdminInProcess(const std::wstring& out_file) noexcept {
+    try {
+        ScopedComInit com(COINIT_MULTITHREADED);
+        std::vector<DefenderQuarantineItem> q_items;
+
+        const std::wstring mp_cmd = ResolveMpCmdRunPath();
+        if (!mp_cmd.empty()) {
+            const std::wstring list_tmp = MakeTempFilePath(L"liteshell_qlist");
+            if (!list_tmp.empty()) {
+                DWORD exit_code = 0;
+                std::wstring stdout_txt;
+                const std::wstring args = std::format(L"-Restore -ListAll -Output {}", QuoteWin32Arg(list_tmp));
+                (void)RunHiddenProcessCaptureOutput(mp_cmd, args, 20000, exit_code, stdout_txt);
+
+                std::wstring file_txt;
+                if (ReadUtf8FileToWide(list_tmp, file_txt) && !file_txt.empty()) {
+                    ParseQuarantineListText(file_txt, q_items);
+                } else if (!stdout_txt.empty()) {
+                    ParseQuarantineListText(stdout_txt, q_items);
+                }
+                ::DeleteFileW(list_tmp.c_str());
+            }
+        }
+
+        std::vector<std::wstring> ex_paths;
+        std::vector<std::wstring> ex_procs;
+        std::vector<std::wstring> ex_exts;
+        if (auto svc = ConnectDefenderWmi()) {
+            ComPtr<IWbemClassObject> pref_obj;
+            if (QueryFirstWmiInstance(svc.Get(), L"MSFT_MpPreference", pref_obj)) {
+                ex_paths = ReadWmiStringArray(pref_obj.Get(), L"ExclusionPath");
+                ex_procs = ReadWmiStringArray(pref_obj.Get(), L"ExclusionProcess");
+                ex_exts = ReadWmiStringArray(pref_obj.Get(), L"ExclusionExtension");
+            }
+        }
+
+        auto sanitize_field = [](std::wstring_view s) {
+            std::wstring out;
+            out.reserve(s.size());
+            for (wchar_t c : s) {
+                if (c == L'\t' || c == L'\r' || c == L'\n') {
+                    out.push_back(L' ');
+                } else {
+                    out.push_back(c);
+                }
+            }
+            return out;
+        };
+
+        std::wstring payload;
+        payload.append(L"OK\n");
+        for (const auto& it : q_items) {
+            payload.append(std::format(
+                L"Q\t{}\t{}\t{}\t{}\t{}\n",
+                sanitize_field(it.threat_name),
+                sanitize_field(it.schema),
+                sanitize_field(it.file_path),
+                sanitize_field(it.raw_resource),
+                sanitize_field(it.quarantine_time_utc)));
+        }
+        for (const auto& p : ex_paths) {
+            payload.append(L"EP\t");
+            payload.append(sanitize_field(p));
+            payload.push_back(L'\n');
+        }
+        for (const auto& p : ex_procs) {
+            payload.append(L"EPR\t");
+            payload.append(sanitize_field(p));
+            payload.push_back(L'\n');
+        }
+        for (const auto& e : ex_exts) {
+            payload.append(L"EE\t");
+            payload.append(sanitize_field(e));
+            payload.push_back(L'\n');
+        }
+
+        return WriteWideAsUtf8File(out_file, payload) ? kExitOk : kExitError;
+    } catch (...) {
+        return kExitError;
+    }
+}
+
+[[nodiscard]] int ExecuteSetPrefInProcess(std::wstring_view key, int32_t value) noexcept {
+    const PrefKeySpec* spec = FindPrefKeySpec(key);
+    if (!spec || value < spec->min_val || value > spec->max_val) {
+        return kExitError;
+    }
+
+    try {
+        ScopedComInit com(COINIT_MULTITHREADED);
+        auto svc = ConnectDefenderWmi();
+        if (!svc) {
+            return kExitError;
+        }
+
+        ScopedBstr cls_name(L"MSFT_MpPreference");
+        ComPtr<IWbemClassObject> cls_obj;
+        if (FAILED(svc->GetObject(cls_name.Get(), 0, nullptr, &cls_obj, nullptr)) || !cls_obj) {
+            return kExitError;
+        }
+        ComPtr<IWbemClassObject> in_sig;
+        if (FAILED(cls_obj->GetMethod(L"Set", 0, &in_sig, nullptr)) || !in_sig) {
+            return kExitError;
+        }
+        ComPtr<IWbemClassObject> in_params;
+        if (FAILED(in_sig->SpawnInstance(0, &in_params)) || !in_params) {
+            return kExitError;
+        }
+
+        ScopedVariant val_var;
+        if (spec->type == PrefValueType::Bool) {
+            val_var.Mut().vt = VT_BOOL;
+            val_var.Mut().boolVal = (value != 0) ? VARIANT_TRUE : VARIANT_FALSE;
+        } else {
+            val_var.Mut().vt = VT_UI1;
+            val_var.Mut().bVal = static_cast<BYTE>(value);
+        }
+        if (FAILED(in_params->Put(spec->name, 0, &val_var.Mut(), 0))) {
+            return kExitError;
+        }
+
+        ScopedVariant force_var;
+        force_var.Mut().vt = VT_BOOL;
+        force_var.Mut().boolVal = VARIANT_TRUE;
+        (void)in_params->Put(L"Force", 0, &force_var.Mut(), 0);
+
+        ScopedBstr set_method(L"Set");
+        ComPtr<IWbemClassObject> out_params;
+        const HRESULT hr = svc->ExecMethod(
+            cls_name.Get(), set_method.Get(), 0, nullptr, in_params.Get(), &out_params, nullptr);
+        if (FAILED(hr)) {
+            return (hr == WBEM_E_ACCESS_DENIED || hr == E_ACCESSDENIED) ? kExitTamperBlocked : kExitError;
+        }
+
+        // Verify readback to detect silent Tamper Protection reversion!
+        ComPtr<IWbemClassObject> pref_obj;
+        if (QueryFirstWmiInstance(svc.Get(), L"MSFT_MpPreference", pref_obj)) {
+            const int32_t actual = (spec->type == PrefValueType::Bool)
+                ? (ReadWmiBool(pref_obj.Get(), spec->name, false) ? 1 : 0)
+                : static_cast<int32_t>(ReadWmiUInt8(pref_obj.Get(), spec->name, 0));
+            if (actual != value) {
+                return kExitTamperBlocked;
+            }
+        }
+        return kExitOk;
+    } catch (...) {
+        return kExitError;
+    }
+}
+
+[[nodiscard]] int ExecuteModifyExclusionInProcess(
+    std::wstring_view kind_str,
+    bool add,
+    const std::wstring& value) noexcept {
+    const wchar_t* param_name = ResolveExclusionParamName(kind_str);
+    if (!param_name || value.empty()) {
+        return kExitError;
+    }
+    try {
+        ScopedComInit com(COINIT_MULTITHREADED);
+        auto svc = ConnectDefenderWmi();
+        if (!svc) {
+            return kExitError;
+        }
+        const bool ok = InvokeMpPreferenceStringArrayMethod(
+            svc.Get(), add ? L"Add" : L"Remove", param_name, value);
+        return ok ? kExitOk : kExitError;
+    } catch (...) {
+        return kExitError;
+    }
+}
+
+[[nodiscard]] std::wstring ExtractExcludableFilePath(std::wstring_view raw_path) {
+    // Container files may look like "C:\dir\archive.zip->inner.exe"; exclude the outer archive path.
+    const size_t arrow = raw_path.find(L"->");
+    if (arrow != std::wstring_view::npos && arrow > 0) {
+        return TrimWide(raw_path.substr(0, arrow));
+    }
+    return TrimWide(raw_path);
+}
+
+[[nodiscard]] int ExecuteRestoreFileInProcess(
+    const std::wstring& file_path,
+    bool also_exclude) noexcept {
+    if (file_path.empty()) {
+        return kExitError;
+    }
+    try {
+        const std::wstring mp_cmd = ResolveMpCmdRunPath();
+        if (mp_cmd.empty()) {
+            return kExitError;
+        }
+
+        // CRITICAL ORDER: Add exclusion BEFORE restoring so Real-Time Protection does not
+        // immediately re-quarantine the restored file within milliseconds!
+        if (also_exclude) {
+            const std::wstring excl_path = ExtractExcludableFilePath(file_path);
+            if (!excl_path.empty()) {
+                ScopedComInit com(COINIT_MULTITHREADED);
+                if (auto svc = ConnectDefenderWmi()) {
+                    (void)InvokeMpPreferenceStringArrayMethod(
+                        svc.Get(), L"Add", L"ExclusionPath", excl_path);
+                }
+            }
+        }
+
+        DWORD exit_code = 1;
+        std::wstring out_txt;
+        const std::wstring args = std::format(L"-Restore -FilePath {}", QuoteWin32Arg(file_path));
+        if (!RunHiddenProcessCaptureOutput(mp_cmd, args, 30000, exit_code, out_txt)) {
+            return kExitError;
+        }
+        return (exit_code == 0) ? kExitOk : kExitError;
+    } catch (...) {
+        return kExitError;
+    }
+}
+
+[[nodiscard]] int ExecuteRestoreNameInProcess(
+    const std::wstring& threat_name,
+    const std::wstring& also_exclude_path) noexcept {
+    if (threat_name.empty()) {
+        return kExitError;
+    }
+    try {
+        const std::wstring mp_cmd = ResolveMpCmdRunPath();
+        if (mp_cmd.empty()) {
+            return kExitError;
+        }
+        if (!also_exclude_path.empty()) {
+            const std::wstring excl_path = ExtractExcludableFilePath(also_exclude_path);
+            if (!excl_path.empty()) {
+                ScopedComInit com(COINIT_MULTITHREADED);
+                if (auto svc = ConnectDefenderWmi()) {
+                    (void)InvokeMpPreferenceStringArrayMethod(
+                        svc.Get(), L"Add", L"ExclusionPath", excl_path);
+                }
+            }
+        }
+        DWORD exit_code = 1;
+        std::wstring out_txt;
+        const std::wstring args = std::format(L"-Restore -Name {}", QuoteWin32Arg(threat_name));
+        if (!RunHiddenProcessCaptureOutput(mp_cmd, args, 30000, exit_code, out_txt)) {
+            return kExitError;
+        }
+        return (exit_code == 0) ? kExitOk : kExitError;
+    } catch (...) {
+        return kExitError;
+    }
+}
+
+[[nodiscard]] int ExecuteRestoreAllInProcess() noexcept {
+    try {
+        const std::wstring mp_cmd = ResolveMpCmdRunPath();
+        if (mp_cmd.empty()) {
+            return kExitError;
+        }
+        DWORD exit_code = 1;
+        std::wstring out_txt;
+        if (!RunHiddenProcessCaptureOutput(mp_cmd, L"-Restore -All", 60000, exit_code, out_txt)) {
+            return kExitError;
+        }
+        return (exit_code == 0) ? kExitOk : kExitError;
+    } catch (...) {
+        return kExitError;
+    }
+}
+
+[[nodiscard]] int ExecuteCancelScanInProcess() noexcept {
+    try {
+        const std::wstring mp_cmd = ResolveMpCmdRunPath();
+        if (mp_cmd.empty()) {
+            return kExitError;
+        }
+        DWORD exit_code = 1;
+        std::wstring out_txt;
+        if (!RunHiddenProcessCaptureOutput(mp_cmd, L"-Scan -Cancel", 15000, exit_code, out_txt)) {
+            return kExitError;
+        }
+        return (exit_code == 0) ? kExitOk : kExitError;
+    } catch (...) {
+        return kExitError;
+    }
+}
+
+[[nodiscard]] DefenderOpResult RunElevatedSelfDefenderOp(
+    const std::wstring& params,
+    DWORD timeout_ms = 30000) noexcept {
+    DefenderOpResult res{};
+    try {
+        const std::wstring exe_path = GetSelfExePath();
+        if (exe_path.empty()) {
+            res.message = L"Failed to resolve LiteShell.Host.exe path";
+            return res;
+        }
+
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        sei.lpVerb = L"runas";
+        sei.lpFile = exe_path.c_str();
+        sei.lpParameters = params.c_str();
+        sei.nShow = SW_HIDE;
+
+        if (!::ShellExecuteExW(&sei)) {
+            const DWORD err = ::GetLastError();
+            if (err == ERROR_CANCELLED) {
+                res.user_cancelled = true;
+            }
+            res.exit_code = static_cast<int32_t>(err);
+            return res;
+        }
+
+        if (sei.hProcess == nullptr) {
+            return res;
+        }
+
+        const DWORD wait_r = ::WaitForSingleObject(sei.hProcess, timeout_ms);
+        DWORD exit_code = kExitError;
+        if (wait_r == WAIT_OBJECT_0) {
+            (void)::GetExitCodeProcess(sei.hProcess, &exit_code);
+        }
+        ::CloseHandle(sei.hProcess);
+
+        res.exit_code = static_cast<int32_t>(exit_code);
+        res.ok = (wait_r == WAIT_OBJECT_0 && exit_code == kExitOk);
+        res.tamper_blocked = (wait_r == WAIT_OBJECT_0 && exit_code == kExitTamperBlocked);
+        return res;
+    } catch (...) {
+        return res;
+    }
+}
+
+[[nodiscard]] DefenderOpResult RunMpCmdRunScanInternal(
+    const std::wstring& args,
+    DWORD timeout_ms) noexcept {
+    DefenderOpResult res{};
+    const std::wstring mp_cmd = ResolveMpCmdRunPath();
+    if (mp_cmd.empty()) {
+        return res;
+    }
+    DWORD exit_code = 1;
+    std::wstring out_txt;
+    if (!RunHiddenProcessCaptureOutput(mp_cmd, args, timeout_ms, exit_code, out_txt)) {
+        res.exit_code = static_cast<int32_t>(exit_code);
+        return res;
+    }
+    res.exit_code = static_cast<int32_t>(exit_code);
+    // MpCmdRun -Scan returns 0 (clean) or 2 (threats found / remediation needed).
+    res.ok = (exit_code == 0 || exit_code == 2);
+    res.message = TrimWide(out_txt);
+    return res;
+}
+
+} // namespace
+
+std::wstring ResolveMpCmdRunPath() noexcept {
+    try {
+        const std::wstring prog_data = ExpandEnvW(L"%ProgramData%");
+        if (!prog_data.empty()) {
+            const std::wstring cur =
+                prog_data + L"\\Microsoft\\Windows Defender\\Platform\\CurrentVersion\\MpCmdRun.exe";
+            if (FileExistsW(cur)) {
+                return cur;
+            }
+            const std::filesystem::path plat_root =
+                std::filesystem::path(prog_data) / L"Microsoft" / L"Windows Defender" / L"Platform";
+            std::error_code ec;
+            if (std::filesystem::exists(plat_root, ec)) {
+                std::wstring best_dir_name;
+                std::wstring best_exe;
+                for (const auto& entry : std::filesystem::directory_iterator(plat_root, ec)) {
+                    if (!entry.is_directory(ec)) continue;
+                    const auto candidate = entry.path() / L"MpCmdRun.exe";
+                    if (FileExistsW(candidate.wstring())) {
+                        const std::wstring dir_name = entry.path().filename().wstring();
+                        if (dir_name > best_dir_name) {
+                            best_dir_name = dir_name;
+                            best_exe = candidate.wstring();
+                        }
+                    }
+                }
+                if (!best_exe.empty()) {
+                    return best_exe;
+                }
+            }
+        }
+
+        const std::wstring prog_files = ExpandEnvW(L"%ProgramFiles%");
+        if (!prog_files.empty()) {
+            const std::wstring fallback = prog_files + L"\\Windows Defender\\MpCmdRun.exe";
+            if (FileExistsW(fallback)) {
+                return fallback;
+            }
+        }
+    } catch (...) {
+    }
+    return {};
+}
+
+bool IsDefenderAvailable() noexcept {
+    static const bool s_available = []() noexcept {
+        bool svc_exists = false;
+        bool svc_running = false;
+        (void)QueryWinDefendServiceState(svc_exists, svc_running);
+        if (!svc_exists) {
+            return false;
+        }
+        return !ResolveMpCmdRunPath().empty();
+    }();
+    return s_available;
+}
+
+bool IsImmersiveShellRunning() noexcept {
+    ScopedComInit com(COINIT_MULTITHREADED);
+    static constexpr GUID kClsidImmersiveShell = {
+        0xc2f03a33, 0x21f5, 0x47fa, {0xb4, 0xbb, 0x15, 0x63, 0x62, 0xa2, 0xf2, 0x39}};
+    ComPtr<IUnknown> shell;
+    const HRESULT hr = ::CoCreateInstance(
+        kClsidImmersiveShell,
+        nullptr,
+        CLSCTX_LOCAL_SERVER | CLSCTX_NO_CODE_DOWNLOAD | CLSCTX_NO_FAILURE_LOG,
+        IID_PPV_ARGS(&shell));
+    return SUCCEEDED(hr);
+}
+
+bool IsDefenderSystrayWindow(HWND owner_hwnd) noexcept {
+    if (owner_hwnd == nullptr || !::IsWindow(owner_hwnd)) {
+        return false;
+    }
+
+    wchar_t cls[128]{};
+    const int cls_len = ::GetClassNameW(owner_hwnd, cls, static_cast<int>(std::size(cls)));
+    if (cls_len > 0 && EqualsIgnoreCaseW(std::wstring_view(cls, cls_len), L"SecHealth Window Class")) {
+        return true;
+    }
+
+    DWORD pid = 0;
+    ::GetWindowThreadProcessId(owner_hwnd, &pid);
+    if (pid == 0) {
+        return false;
+    }
+    HANDLE h_proc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (h_proc == nullptr) {
+        return false;
+    }
+    wchar_t img[MAX_PATH * 2]{};
+    DWORD img_len = static_cast<DWORD>(std::size(img));
+    const BOOL ok = ::QueryFullProcessImageNameW(h_proc, 0, img, &img_len);
+    ::CloseHandle(h_proc);
+    if (!ok || img_len == 0) {
+        return false;
+    }
+    return EndsWithIgnoreCaseW(std::wstring_view(img, img_len), L"\\SecurityHealthSystray.exe");
+}
+
+DefenderStatusSnapshot QueryDefenderStatusSnapshot() noexcept {
+    DefenderStatusSnapshot snap{};
+    snap.available = IsDefenderAvailable();
+    if (!snap.available) {
+        return snap;
+    }
+
+    bool svc_exists = false;
+    (void)QueryWinDefendServiceState(svc_exists, snap.service_running);
+
+    try {
+        ScopedComInit com(COINIT_MULTITHREADED);
+        auto svc = ConnectDefenderWmi();
+        if (!svc) {
+            return snap;
+        }
+
+        ComPtr<IWbemClassObject> status_obj;
+        if (QueryFirstWmiInstance(svc.Get(), L"MSFT_MpComputerStatus", status_obj)) {
+            snap.query_succeeded = true;
+            snap.antivirus_enabled = ReadWmiBool(status_obj.Get(), L"AntivirusEnabled", false);
+            snap.realtime_protection_enabled =
+                ReadWmiBool(status_obj.Get(), L"RealTimeProtectionEnabled", false);
+            snap.behavior_monitor_enabled =
+                ReadWmiBool(status_obj.Get(), L"BehaviorMonitorEnabled", false);
+            snap.ioav_protection_enabled =
+                ReadWmiBool(status_obj.Get(), L"IoavProtectionEnabled", false);
+            snap.antispyware_enabled = ReadWmiBool(status_obj.Get(), L"AntispywareEnabled", false);
+            snap.tamper_protected = ReadWmiBool(status_obj.Get(), L"IsTamperProtected", false);
+            snap.signature_version = ReadWmiString(status_obj.Get(), L"AntivirusSignatureVersion");
+            snap.signature_last_updated =
+                FormatCimDateTimeToLocal(ReadWmiString(status_obj.Get(), L"AntivirusSignatureLastUpdated"));
+            snap.quick_scan_end_time =
+                FormatCimDateTimeToLocal(ReadWmiString(status_obj.Get(), L"QuickScanEndTime"));
+            snap.full_scan_end_time =
+                FormatCimDateTimeToLocal(ReadWmiString(status_obj.Get(), L"FullScanEndTime"));
+        }
+
+        ComPtr<IWbemClassObject> pref_obj;
+        if (QueryFirstWmiInstance(svc.Get(), L"MSFT_MpPreference", pref_obj)) {
+            snap.has_preferences = true;
+            snap.disable_realtime_monitoring =
+                ReadWmiBool(pref_obj.Get(), L"DisableRealtimeMonitoring", false);
+            snap.disable_behavior_monitoring =
+                ReadWmiBool(pref_obj.Get(), L"DisableBehaviorMonitoring", false);
+            snap.disable_ioav_protection =
+                ReadWmiBool(pref_obj.Get(), L"DisableIOAVProtection", false);
+            snap.disable_script_scanning =
+                ReadWmiBool(pref_obj.Get(), L"DisableScriptScanning", false);
+            snap.disable_archive_scanning =
+                ReadWmiBool(pref_obj.Get(), L"DisableArchiveScanning", false);
+            snap.disable_removable_drive_scanning =
+                ReadWmiBool(pref_obj.Get(), L"DisableRemovableDriveScanning", true);
+            snap.maps_reporting = ReadWmiUInt8(pref_obj.Get(), L"MAPSReporting", 0);
+            snap.submit_samples_consent = ReadWmiUInt8(pref_obj.Get(), L"SubmitSamplesConsent", 1);
+            snap.pua_protection = ReadWmiUInt8(pref_obj.Get(), L"PUAProtection", 0);
+            snap.controlled_folder_access =
+                ReadWmiUInt8(pref_obj.Get(), L"EnableControlledFolderAccess", 0);
+            snap.network_protection = ReadWmiUInt8(pref_obj.Get(), L"EnableNetworkProtection", 0);
+            snap.scan_avg_cpu_load_factor = ReadWmiUInt8(pref_obj.Get(), L"ScanAvgCPULoadFactor", 50);
+        }
+
+        // Map ThreatID -> ThreatName / Severity / IsActive from MSFT_MpThreat
+        struct ThreatMeta {
+            std::wstring name;
+            uint8_t severity_id = 0;
+            bool is_active = false;
+            std::vector<std::wstring> resources;
+        };
+        std::unordered_map<int64_t, ThreatMeta> threat_map;
+        {
+            ScopedBstr cls(L"MSFT_MpThreat");
+            ComPtr<IEnumWbemClassObject> en;
+            if (SUCCEEDED(svc->CreateInstanceEnum(
+                    cls.Get(), WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &en)) &&
+                en) {
+                for (int guard = 0; guard < 128; ++guard) {
+                    ComPtr<IWbemClassObject> item;
+                    ULONG got = 0;
+                    if (FAILED(en->Next(3000, 1, &item, &got)) || got == 0 || !item) {
+                        break;
+                    }
+                    const int64_t tid = ReadWmiInt64(item.Get(), L"ThreatID", 0);
+                    ThreatMeta meta{};
+                    meta.name = ReadWmiString(item.Get(), L"ThreatName");
+                    meta.severity_id = ReadWmiUInt8(item.Get(), L"SeverityID", 0);
+                    meta.is_active = ReadWmiBool(item.Get(), L"IsActive", false);
+                    meta.resources = ReadWmiStringArray(item.Get(), L"Resources");
+                    if (tid != 0) {
+                        threat_map[tid] = std::move(meta);
+                    }
+                }
+            }
+        }
+
+        // Enumerate MSFT_MpThreatDetection for recent protection history
+        {
+            ScopedBstr cls(L"MSFT_MpThreatDetection");
+            ComPtr<IEnumWbemClassObject> en;
+            if (SUCCEEDED(svc->CreateInstanceEnum(
+                    cls.Get(), WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &en)) &&
+                en) {
+                for (int guard = 0; guard < 64; ++guard) {
+                    ComPtr<IWbemClassObject> item;
+                    ULONG got = 0;
+                    if (FAILED(en->Next(3000, 1, &item, &got)) || got == 0 || !item) {
+                        break;
+                    }
+                    DefenderThreatRecord rec{};
+                    rec.threat_id = ReadWmiInt64(item.Get(), L"ThreatID", 0);
+                    rec.action_success = ReadWmiBool(item.Get(), L"ActionSuccess", true);
+                    rec.cleaning_action_id = ReadWmiUInt8(item.Get(), L"CleaningActionID", 0);
+                    rec.threat_status_id = ReadWmiUInt8(item.Get(), L"ThreatStatusID", 0);
+                    rec.detection_time = FormatCimDateTimeToLocal(
+                        ReadWmiString(item.Get(), L"InitialDetectionTime"));
+                    rec.resources = ReadWmiStringArray(item.Get(), L"Resources");
+                    if (auto it = threat_map.find(rec.threat_id); it != threat_map.end()) {
+                        rec.threat_name = it->second.name;
+                        rec.severity_id = it->second.severity_id;
+                        rec.is_active = it->second.is_active;
+                        if (rec.resources.empty()) {
+                            rec.resources = it->second.resources;
+                        }
+                    }
+                    if (rec.threat_name.empty()) {
+                        rec.threat_name = std::format(L"Threat #{}", rec.threat_id);
+                    }
+                    snap.recent_threats.push_back(std::move(rec));
+                }
+            }
+        }
+
+        // Sort newest detection first and cap display list to 12 items
+        std::sort(
+            snap.recent_threats.begin(),
+            snap.recent_threats.end(),
+            [](const DefenderThreatRecord& a, const DefenderThreatRecord& b) {
+                return a.detection_time > b.detection_time;
+            });
+        if (snap.recent_threats.size() > 12) {
+            snap.recent_threats.resize(12);
+        }
+    } catch (...) {
+    }
+    return snap;
+}
+
+DefenderOpResult RunDefenderQuickScan() noexcept {
+    return RunMpCmdRunScanInternal(L"-Scan -ScanType 1", 600000); // up to 10 min
+}
+
+DefenderOpResult RunDefenderFullScan() noexcept {
+    return RunMpCmdRunScanInternal(L"-Scan -ScanType 2", 3600000); // up to 60 min
+}
+
+DefenderOpResult RunDefenderCustomScan(const std::wstring& target_path) noexcept {
+    if (target_path.empty()) {
+        return {};
+    }
+    return RunMpCmdRunScanInternal(
+        std::format(L"-Scan -ScanType 3 -File {}", QuoteWin32Arg(target_path)),
+        600000);
+}
+
+DefenderOpResult RunDefenderSignatureUpdate() noexcept {
+    DefenderOpResult res{};
+    const std::wstring mp_cmd = ResolveMpCmdRunPath();
+    if (mp_cmd.empty()) {
+        return res;
+    }
+    DWORD exit_code = 1;
+    std::wstring out_txt;
+    if (!RunHiddenProcessCaptureOutput(mp_cmd, L"-SignatureUpdate", 120000, exit_code, out_txt)) {
+        res.exit_code = static_cast<int32_t>(exit_code);
+        return res;
+    }
+    res.exit_code = static_cast<int32_t>(exit_code);
+    res.ok = (exit_code == 0);
+    res.message = TrimWide(out_txt);
+    return res;
+}
+
+DefenderAdminSnapshot QueryDefenderAdminSnapshotElevated() noexcept {
+    DefenderAdminSnapshot snap{};
+    if (!IsDefenderAvailable()) {
+        return snap;
+    }
+
+    try {
+        const std::wstring out_file = MakeTempFilePath(L"liteshell_def_admin");
+        if (out_file.empty()) {
+            return snap;
+        }
+
+        bool exec_ok = false;
+        if (IsCurrentProcessElevated()) {
+            exec_ok = (ExecuteQueryAdminInProcess(out_file) == kExitOk);
+        } else {
+            const std::wstring params =
+                std::format(L"--defender-op query-admin {}", QuoteWin32Arg(out_file));
+            const DefenderOpResult r = RunElevatedSelfDefenderOp(params, 30000);
+            snap.user_cancelled = r.user_cancelled;
+            exec_ok = r.ok;
+        }
+
+        std::wstring content;
+        const bool read_ok = exec_ok && ReadUtf8FileToWide(out_file, content);
+        ::DeleteFileW(out_file.c_str());
+
+        if (!read_ok) {
+            return snap;
+        }
+
+        auto split_tabs = [](std::wstring_view line) {
+            std::vector<std::wstring> cols;
+            size_t start = 0;
+            while (start <= line.size()) {
+                const size_t tab = line.find(L'\t', start);
+                if (tab == std::wstring_view::npos) {
+                    cols.emplace_back(line.substr(start));
+                    break;
+                }
+                cols.emplace_back(line.substr(start, tab - start));
+                start = tab + 1;
+            }
+            return cols;
+        };
+
+        size_t pos = 0;
+        bool saw_ok = false;
+        while (pos < content.size()) {
+            size_t eol = content.find_first_of(L"\r\n", pos);
+            if (eol == std::wstring::npos) {
+                eol = content.size();
+            }
+            std::wstring_view line(content.data() + pos, eol - pos);
+            pos = eol;
+            while (pos < content.size() && (content[pos] == L'\r' || content[pos] == L'\n')) {
+                ++pos;
+            }
+            if (line.empty()) continue;
+
+            if (line == L"OK") {
+                saw_ok = true;
+                continue;
+            }
+            const auto cols = split_tabs(line);
+            if (cols.empty()) continue;
+
+            if (cols[0] == L"Q" && cols.size() >= 6) {
+                DefenderQuarantineItem item{};
+                item.threat_name = cols[1];
+                item.schema = cols[2];
+                item.file_path = cols[3];
+                item.raw_resource = cols[4];
+                item.quarantine_time_utc = cols[5];
+                snap.quarantine_items.push_back(std::move(item));
+            } else if (cols[0] == L"EP" && cols.size() >= 2 && !cols[1].empty()) {
+                snap.exclusion_paths.push_back(cols[1]);
+            } else if (cols[0] == L"EPR" && cols.size() >= 2 && !cols[1].empty()) {
+                snap.exclusion_processes.push_back(cols[1]);
+            } else if (cols[0] == L"EE" && cols.size() >= 2 && !cols[1].empty()) {
+                snap.exclusion_extensions.push_back(cols[1]);
+            }
+        }
+
+        snap.ok = saw_ok;
+        snap.loaded = saw_ok;
+        return snap;
+    } catch (...) {
+        return snap;
+    }
+}
+
+DefenderOpResult RestoreQuarantinedItemElevated(
+    const DefenderQuarantineItem& item,
+    bool also_add_exclusion) noexcept {
+    DefenderOpResult res{};
+    if (!IsDefenderAvailable()) {
+        return res;
+    }
+    const bool use_file_path =
+        !item.file_path.empty() &&
+        (item.schema.empty() ||
+         EqualsIgnoreCaseW(item.schema, L"file") ||
+         EqualsIgnoreCaseW(item.schema, L"containerfile") ||
+         EqualsIgnoreCaseW(item.schema, L"filemapped"));
+
+    if (IsCurrentProcessElevated()) {
+        const int rc = use_file_path
+            ? ExecuteRestoreFileInProcess(item.file_path, also_add_exclusion)
+            : ExecuteRestoreNameInProcess(item.threat_name, also_add_exclusion ? item.file_path : L"");
+        res.exit_code = rc;
+        res.ok = (rc == kExitOk);
+        return res;
+    }
+
+    try {
+        std::wstring params;
+        if (use_file_path) {
+            params = std::format(
+                L"--defender-op restore-file {} {}",
+                QuoteWin32Arg(item.file_path),
+                also_add_exclusion ? L"1" : L"0");
+        } else {
+            params = std::format(
+                L"--defender-op restore-name {}",
+                QuoteWin32Arg(item.threat_name));
+            if (also_add_exclusion && !item.file_path.empty()) {
+                params.push_back(L' ');
+                params.append(QuoteWin32Arg(item.file_path));
+            }
+        }
+        return RunElevatedSelfDefenderOp(params, 40000);
+    } catch (...) {
+        return res;
+    }
+}
+
+DefenderOpResult RestoreAllQuarantinedItemsElevated() noexcept {
+    DefenderOpResult res{};
+    if (!IsDefenderAvailable()) {
+        return res;
+    }
+    if (IsCurrentProcessElevated()) {
+        const int rc = ExecuteRestoreAllInProcess();
+        res.exit_code = rc;
+        res.ok = (rc == kExitOk);
+        return res;
+    }
+    return RunElevatedSelfDefenderOp(L"--defender-op restore-all", 60000);
+}
+
+DefenderOpResult ModifyDefenderExclusionElevated(
+    DefenderExclusionKind kind,
+    bool add,
+    const std::wstring& value) noexcept {
+    DefenderOpResult res{};
+    if (!IsDefenderAvailable() || value.empty()) {
+        return res;
+    }
+    const wchar_t* kind_str =
+        (kind == DefenderExclusionKind::Process)   ? L"process" :
+        (kind == DefenderExclusionKind::Extension) ? L"extension" :
+                                                     L"path";
+    if (IsCurrentProcessElevated()) {
+        const int rc = ExecuteModifyExclusionInProcess(kind_str, add, value);
+        res.exit_code = rc;
+        res.ok = (rc == kExitOk);
+        return res;
+    }
+    try {
+        const std::wstring params = std::format(
+            L"--defender-op {} {} {}",
+            add ? L"exclusion-add" : L"exclusion-remove",
+            kind_str,
+            QuoteWin32Arg(value));
+        return RunElevatedSelfDefenderOp(params, 25000);
+    } catch (...) {
+        return res;
+    }
+}
+
+DefenderOpResult SetDefenderPreferenceElevated(
+    std::wstring_view pref_key,
+    int32_t value) noexcept {
+    DefenderOpResult res{};
+    if (!IsDefenderAvailable()) {
+        return res;
+    }
+    const PrefKeySpec* spec = FindPrefKeySpec(pref_key);
+    if (!spec || value < spec->min_val || value > spec->max_val) {
+        return res;
+    }
+    if (IsCurrentProcessElevated()) {
+        const int rc = ExecuteSetPrefInProcess(spec->name, value);
+        res.exit_code = rc;
+        res.ok = (rc == kExitOk);
+        res.tamper_blocked = (rc == kExitTamperBlocked);
+        return res;
+    }
+    try {
+        const std::wstring params = std::format(
+            L"--defender-op set-pref {} {}",
+            spec->name,
+            value);
+        return RunElevatedSelfDefenderOp(params, 25000);
+    } catch (...) {
+        return res;
+    }
+}
+
+DefenderOpResult CancelDefenderScanElevated() noexcept {
+    DefenderOpResult res{};
+    if (!IsDefenderAvailable()) {
+        return res;
+    }
+    if (IsCurrentProcessElevated()) {
+        const int rc = ExecuteCancelScanInProcess();
+        res.exit_code = rc;
+        res.ok = (rc == kExitOk);
+        return res;
+    }
+    return RunElevatedSelfDefenderOp(L"--defender-op cancel-scan", 20000);
+}
+
+int ExecuteElevatedDefenderOpCommand(int argc, wchar_t** argv) noexcept {
+    if (argv == nullptr || argc < 3 || argv[1] == nullptr || argv[2] == nullptr) {
+        return kExitError;
+    }
+    if (::_wcsicmp(argv[1], L"--defender-op") != 0) {
+        return kExitError;
+    }
+
+    const std::wstring_view op(argv[2]);
+    if (EqualsIgnoreCaseW(op, L"query-admin") && argc >= 4 && argv[3] != nullptr) {
+        return ExecuteQueryAdminInProcess(argv[3]);
+    }
+    if (EqualsIgnoreCaseW(op, L"restore-file") && argc >= 4 && argv[3] != nullptr) {
+        const bool also_excl = (argc >= 5 && argv[4] != nullptr && std::wcscmp(argv[4], L"1") == 0);
+        return ExecuteRestoreFileInProcess(argv[3], also_excl);
+    }
+    if (EqualsIgnoreCaseW(op, L"restore-name") && argc >= 4 && argv[3] != nullptr) {
+        const std::wstring excl_path = (argc >= 5 && argv[4] != nullptr) ? std::wstring(argv[4]) : L"";
+        return ExecuteRestoreNameInProcess(argv[3], excl_path);
+    }
+    if (EqualsIgnoreCaseW(op, L"restore-all")) {
+        return ExecuteRestoreAllInProcess();
+    }
+    if ((EqualsIgnoreCaseW(op, L"exclusion-add") || EqualsIgnoreCaseW(op, L"exclusion-remove")) &&
+        argc >= 5 && argv[3] != nullptr && argv[4] != nullptr) {
+        const bool is_add = EqualsIgnoreCaseW(op, L"exclusion-add");
+        return ExecuteModifyExclusionInProcess(argv[3], is_add, argv[4]);
+    }
+    if (EqualsIgnoreCaseW(op, L"set-pref") && argc >= 5 && argv[3] != nullptr && argv[4] != nullptr) {
+        try {
+            const int32_t val = std::stoi(argv[4]);
+            return ExecuteSetPrefInProcess(argv[3], val);
+        } catch (...) {
+            return kExitError;
+        }
+    }
+    if (EqualsIgnoreCaseW(op, L"cancel-scan")) {
+        return ExecuteCancelScanInProcess();
+    }
+    return kExitError;
+}
+
+} // namespace liteshell::os

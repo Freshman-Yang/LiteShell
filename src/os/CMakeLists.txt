@@ -51,6 +51,8 @@ add_library(LiteShell.OS STATIC
     services/NotificationListenerService.cpp
     services/SystemSettingsService.h
     services/SystemSettingsService.cpp
+    services/DefenderSecurityService.h
+    services/DefenderSecurityService.cpp
 )
 
 target_compile_features(LiteShell.OS PUBLIC cxx_std_20)

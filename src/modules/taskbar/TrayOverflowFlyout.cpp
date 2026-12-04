@@ -1,6 +1,7 @@
 #include "TrayOverflowFlyout.h"
 
 #include "core/config/ThemeManager.h"
+#include "os/services/DefenderSecurityService.h"
 #include "ui/controls/PopupMenuWindow.h"
 
 namespace liteshell::modules::taskbar {
@@ -662,6 +663,26 @@ public:
             const os::TrayIconEntry clicked_entry =
                 CloneOverflowEntrySnapshot(owner_->visible_entries_[*hit]);
 
+            if ((event.button == ui::MouseButton::Left || event.button == ui::MouseButton::Right) &&
+                os::IsDefenderAvailable() &&
+                os::IsDefenderSystrayWindow(clicked_entry.hwnd) &&
+                !os::IsImmersiveShellRunning()) {
+                if (owner_->hover_tooltip_cb_) {
+                    owner_->hover_tooltip_cb_({});
+                }
+                owner_->HideFlyout();
+                if (owner_->ctx_.eventBus) {
+                    events::RequestToggleFlyoutEvent ev{};
+                    ev.target = events::FlyoutKind::SettingsDialog;
+                    ev.mode = events::FlyoutToggleMode::OpenOnly;
+                    ev.settingsTab = events::SettingsTargetTab::Security;
+                    ev.anchorMonitor = ::MonitorFromPoint(POINT{pt.x, pt.y}, MONITOR_DEFAULTTONEAREST);
+                    owner_->ctx_.eventBus->Publish(ev);
+                }
+                event.handled = true;
+                return;
+            }
+
             // Cache icon screen rect before dismissing so async Shell_NotifyIconGetRect still hits exact cell!
             const RectF cell_dip = owner_->GetCellLocalRectDip(*hit);
             const uint32_t dpi = owner_->widget_host_.GetDpi();
@@ -710,6 +731,24 @@ public:
             ::GetCursorPos(&screen_pt);
             const os::TrayIconEntry clicked_entry =
                 CloneOverflowEntrySnapshot(owner_->visible_entries_[*hit]);
+            if (os::IsDefenderAvailable() &&
+                os::IsDefenderSystrayWindow(clicked_entry.hwnd) &&
+                !os::IsImmersiveShellRunning()) {
+                if (owner_->hover_tooltip_cb_) {
+                    owner_->hover_tooltip_cb_({});
+                }
+                owner_->HideFlyout();
+                if (owner_->ctx_.eventBus) {
+                    events::RequestToggleFlyoutEvent ev{};
+                    ev.target = events::FlyoutKind::SettingsDialog;
+                    ev.mode = events::FlyoutToggleMode::OpenOnly;
+                    ev.settingsTab = events::SettingsTargetTab::Security;
+                    ev.anchorMonitor = ::MonitorFromPoint(screen_pt, MONITOR_DEFAULTTONEAREST);
+                    owner_->ctx_.eventBus->Publish(ev);
+                }
+                event.handled = true;
+                return;
+            }
             const RectF cell_dip = owner_->GetCellLocalRectDip(*hit);
             const uint32_t dpi = owner_->widget_host_.GetDpi();
             const RectI win_bounds = owner_->GetWindowBounds();

@@ -3,6 +3,7 @@
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
 #include "os/system/DriveStorageUtils.h"
+#include "os/services/DefenderSecurityService.h"
 
 #include <appmodel.h>
 #include <chrono>
@@ -1711,6 +1712,32 @@ ProcessLauncher::UnassociatedFileCallback& GetUnassociatedFileCallbackSlot() {
     return GetUnassociatedFileCallbackSlot();
 }
 
+std::mutex& GetWindowsDefenderUiCallbackMutex() {
+    static std::mutex s_mutex;
+    return s_mutex;
+}
+
+ProcessLauncher::WindowsDefenderUiCallback& GetWindowsDefenderUiCallbackSlot() {
+    static ProcessLauncher::WindowsDefenderUiCallback s_callback;
+    return s_callback;
+}
+
+[[nodiscard]] ProcessLauncher::WindowsDefenderUiCallback CopyWindowsDefenderUiCallback() {
+    std::lock_guard<std::mutex> lock(GetWindowsDefenderUiCallbackMutex());
+    return GetWindowsDefenderUiCallbackSlot();
+}
+
+[[nodiscard]] bool TryInvokeWindowsDefenderFallbackUi() {
+    if (!IsDefenderAvailable()) {
+        return false;
+    }
+    if (auto cb = CopyWindowsDefenderUiCallback(); cb) {
+        cb();
+        return true;
+    }
+    return false;
+}
+
 [[nodiscard]] bool TryLaunchWithProgIdClass(
     const std::wstring& clean_doc,
     const std::wstring& prog_id,
@@ -2392,6 +2419,11 @@ void ProcessLauncher::SetUnassociatedFileCallback(UnassociatedFileCallback callb
     GetUnassociatedFileCallbackSlot() = std::move(callback);
 }
 
+void ProcessLauncher::SetWindowsDefenderUiCallback(WindowsDefenderUiCallback callback) {
+    std::lock_guard<std::mutex> lock(GetWindowsDefenderUiCallbackMutex());
+    GetWindowsDefenderUiCallbackSlot() = std::move(callback);
+}
+
 std::wstring ProcessLauncher::ExpandEnvStrings(std::wstring_view input) {
     if (input.empty()) {
         return {};
@@ -2572,6 +2604,15 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
                 expanded_args.empty() ? L"ms-settings:" : expanded_args,
                 com_init.IsMta());
         }
+        if (ContainsCaseInsensitive(expanded_target, L"microsoft.sechealthui") &&
+            !IsImmersiveShellAvailable()) {
+            if (TryInvokeWindowsDefenderFallbackUi()) {
+                return Result<LaunchOutcome>::Ok(LaunchOutcome{0, false});
+            }
+            return Result<LaunchOutcome>::Err(
+                ErrorCode::NotSupported,
+                L"Windows Security UWP requires ImmersiveShell");
+        }
 
         auto activation_mgr = CreateActivationManager();
         if (!activation_mgr) {
@@ -2609,7 +2650,21 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
         if (StartsWithCaseInsensitive(expanded_target, L"ms-settings:")) {
             // Never fall through to ShellExecuteExW on ms-settings: URIs, as shell32 blocks
             // for 45 seconds and shows "文件系统错误 (-2147219195)" when ImmersiveShell is absent.
+            if (ContainsCaseInsensitive(expanded_target, L"windowsdefender") &&
+                !IsImmersiveShellAvailable() &&
+                TryInvokeWindowsDefenderFallbackUi()) {
+                return Result<LaunchOutcome>::Ok(LaunchOutcome{0, false});
+            }
             return LaunchMsSettingsUri(expanded_target, com_init.IsMta());
+        } else if (StartsWithCaseInsensitive(expanded_target, L"windowsdefender:")) {
+            if (!IsImmersiveShellAvailable()) {
+                if (TryInvokeWindowsDefenderFallbackUi()) {
+                    return Result<LaunchOutcome>::Ok(LaunchOutcome{0, false});
+                }
+                return Result<LaunchOutcome>::Err(
+                    ErrorCode::NotSupported,
+                    L"windowsdefender: URI requires ImmersiveShell");
+            }
         } else if (StartsWithCaseInsensitive(expanded_target, L"ms-screenclip:")) {
             return LaunchMsScreenClipUri(expanded_target, com_init.IsMta());
         } else if (StartsWithCaseInsensitive(expanded_target, L"shell:AppsFolder\\")) {
@@ -2617,6 +2672,15 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
                 std::wstring_view(expanded_target).substr(17); // strlen("shell:AppsFolder\")
             if (ContainsCaseInsensitive(suffix, L"windows.immersivecontrolpanel")) {
                 return LaunchMsSettingsUri(L"ms-settings:", com_init.IsMta());
+            }
+            if (ContainsCaseInsensitive(suffix, L"microsoft.sechealthui") &&
+                !IsImmersiveShellAvailable()) {
+                if (TryInvokeWindowsDefenderFallbackUi()) {
+                    return Result<LaunchOutcome>::Ok(LaunchOutcome{0, false});
+                }
+                return Result<LaunchOutcome>::Err(
+                    ErrorCode::NotSupported,
+                    L"Windows Security UWP requires ImmersiveShell");
             }
             if (LooksLikeUwpAumid(suffix)) {
                 if (auto aam = CreateActivationManager()) {

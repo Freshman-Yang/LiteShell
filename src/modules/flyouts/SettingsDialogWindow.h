@@ -1,6 +1,7 @@
 #pragma once
 
 #include "os/pch.h"
+#include "os/services/DefenderSecurityService.h"
 #include "os/services/SystemSettingsService.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
@@ -42,8 +43,9 @@ public:
         TaskbarAndPanels = 1,
         Launcher = 2,
         Display = 3,
-        System = 4,
-        Count = 5,
+        Security = 4,
+        System = 5,
+        Count = 6,
     };
 
     inline static constexpr float kSettingsWidthDip = 720.0f;
@@ -115,6 +117,12 @@ private:
         SolidWallpaper = 1,
     };
 
+    enum class InlineToastKind : uint8_t {
+        None = 0,
+        Info,
+        Warning,
+    };
+
     struct AsyncLifetime {
         std::atomic<bool> alive{true};
     };
@@ -159,6 +167,18 @@ private:
     void RefreshHardwareSnapshots();
     void RefreshPrintersAsync();
     void RefreshSystemAndPowerSnapshots();
+    void RefreshDefenderStatusAsync();
+    void LoadDefenderAdminSnapshotAsync();
+    void RunDefenderScanAsync(int scan_type, std::wstring target_path = {});
+    void RunDefenderSignatureUpdateAsync();
+    void CancelDefenderScanAsync();
+    void RestoreDefenderQuarantineItemAsync(os::DefenderQuarantineItem item, bool also_add_exclusion);
+    void RestoreAllDefenderQuarantineAsync();
+    void BrowseAndScanDefenderTarget(bool pick_folder);
+    void BrowseAndAddDefenderExclusion(bool pick_folder);
+    void RemoveDefenderExclusionAsync(os::DefenderExclusionKind kind, std::wstring value);
+    void SetDefenderPreferenceAsync(std::wstring pref_key, int32_t value, std::wstring display_label);
+    void LaunchWindowsFirewallCpl();
     bool ApplySelectedDisplayRefreshRate(uint32_t new_hz);
     bool ApplySelectedDisplayResolution(uint32_t width, uint32_t height);
     bool ApplySelectedDisplayOrientation(uint32_t new_orientation);
@@ -187,6 +207,8 @@ private:
     void ExecuteConfirmedUpdateDeploy();
     void ShowToastWarning(std::wstring message);
     void ShowToastInfo(std::wstring message);
+    void ShowInlineToast(InlineToastKind kind, std::wstring message, uint32_t duration_ms);
+    void DismissInlineToast();
 
     ShellHostContext ctx_{};
     core::SwapChainSurface surface_;
@@ -232,6 +254,21 @@ private:
     uint64_t printers_query_seq_ = 0;
     os::PowerSettingsSnapshot power_snapshot_{};
     bool system_power_snapshots_loaded_ = false;
+
+    // Microsoft Defender Security tab state (only queried on demand when Defender is present)
+    os::DefenderStatusSnapshot defender_status_{};
+    os::DefenderAdminSnapshot defender_admin_{};
+    bool defender_status_loaded_ = false;
+    bool defender_status_loading_ = false;
+    bool defender_admin_loading_ = false;
+    bool defender_op_busy_ = false;
+    bool defender_scan_running_ = false;
+    std::wstring defender_busy_label_;
+    uint64_t defender_status_seq_ = 0;
+
+    // In-panel bottom toast notification (avoids spawning desktop-level MiniOSD while Settings is open)
+    InlineToastKind inline_toast_kind_ = InlineToastKind::None;
+    std::wstring inline_toast_message_;
 
     std::shared_ptr<SettingsRootWidget> root_widget_;
     VisibilityChangedCallback visibility_changed_cb_;

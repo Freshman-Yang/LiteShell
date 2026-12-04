@@ -4,6 +4,7 @@
 #include "common/I18n.h"
 #include "common/ImeCompat.h"
 #include "os/input/InputHookThread.h"
+#include "os/services/DefenderSecurityService.h"
 #include "os/window/Win32Window.h"
 
 namespace liteshell::modules::taskbar {
@@ -2211,6 +2212,22 @@ void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
         const PointI pt{screen_pt.x, screen_pt.y};
         const os::TrayIconEntry target = CloneTrayEntrySnapshot(pinned_tray_entries_[*up_tray]);
 
+        if ((event.button == ui::MouseButton::Left || event.button == ui::MouseButton::Right) &&
+            os::IsDefenderAvailable() &&
+            os::IsDefenderSystrayWindow(target.hwnd) &&
+            !os::IsImmersiveShellRunning()) {
+            if (ctx_.eventBus) {
+                events::RequestToggleFlyoutEvent ev{};
+                ev.target = events::FlyoutKind::SettingsDialog;
+                ev.mode = events::FlyoutToggleMode::OpenOnly;
+                ev.settingsTab = events::SettingsTargetTab::Security;
+                ev.anchorMonitor = monitor_;
+                ctx_.eventBus->Publish(ev);
+            }
+            event.handled = true;
+            return;
+        }
+
         if (event.button == ui::MouseButton::Left) {
             os::TrayProtocolParser::DispatchMouseCallback(target, WM_LBUTTONDOWN, pt);
             os::TrayProtocolParser::DispatchMouseCallback(target, WM_LBUTTONUP, pt);
@@ -2323,13 +2340,28 @@ void StatusAreaStripView::OnMouseDoubleClick(ui::MouseEvent& event) {
         if (hover_tooltip_cb_) {
             hover_tooltip_cb_({});
         }
+        const os::TrayIconEntry& dbl_target = pinned_tray_entries_[*tray_idx];
+        if (os::IsDefenderAvailable() &&
+            os::IsDefenderSystrayWindow(dbl_target.hwnd) &&
+            !os::IsImmersiveShellRunning()) {
+            if (ctx_.eventBus) {
+                events::RequestToggleFlyoutEvent ev{};
+                ev.target = events::FlyoutKind::SettingsDialog;
+                ev.mode = events::FlyoutToggleMode::OpenOnly;
+                ev.settingsTab = events::SettingsTargetTab::Security;
+                ev.anchorMonitor = monitor_;
+                ctx_.eventBus->Publish(ev);
+            }
+            event.handled = true;
+            return;
+        }
         POINT screen_pt{};
         ::GetCursorPos(&screen_pt);
         const UINT msg = (event.button == ui::MouseButton::Right)
                              ? WM_RBUTTONDBLCLK
                              : WM_LBUTTONDBLCLK;
         os::TrayProtocolParser::DispatchMouseCallback(
-            pinned_tray_entries_[*tray_idx],
+            dbl_target,
             msg,
             PointI{screen_pt.x, screen_pt.y});
         event.handled = true;

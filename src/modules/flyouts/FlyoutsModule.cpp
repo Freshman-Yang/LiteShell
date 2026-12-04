@@ -843,6 +843,8 @@ private:
                         return SettingsDialogWindow::NavTab::Launcher;
                     case events::SettingsTargetTab::Display:
                         return SettingsDialogWindow::NavTab::Display;
+                    case events::SettingsTargetTab::Security:
+                        return SettingsDialogWindow::NavTab::Security;
                     case events::SettingsTargetTab::System:
                         return SettingsDialogWindow::NavTab::System;
                     case events::SettingsTargetTab::KeepCurrent:

@@ -3,6 +3,7 @@
 #include "common/Logger.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/services/RadioNetworkService.h"
+#include "os/services/DefenderSecurityService.h"
 #include "host/ShellHostApp.h"
 #include <dbghelp.h>
 #include <sddl.h>
@@ -871,13 +872,21 @@ int WINAPI wWinMain(
         const LPCWSTR early_cmd_line = ::GetCommandLineW();
         int early_argc = 0;
         LPWSTR* early_argv = ::CommandLineToArgvW(early_cmd_line, &early_argc);
-        if (early_argv != nullptr && early_argc >= 2 && early_argv[1] != nullptr &&
-            ::_wcsicmp(early_argv[1], L"--net-apply") == 0) {
-            const int rc = liteshell::os::RadioNetworkService::ExecuteElevatedNetApplyCommand(
-                early_argc,
-                early_argv);
-            ::LocalFree(early_argv);
-            return rc;
+        if (early_argv != nullptr && early_argc >= 2 && early_argv[1] != nullptr) {
+            if (::_wcsicmp(early_argv[1], L"--net-apply") == 0) {
+                const int rc = liteshell::os::RadioNetworkService::ExecuteElevatedNetApplyCommand(
+                    early_argc,
+                    early_argv);
+                ::LocalFree(early_argv);
+                return rc;
+            }
+            if (::_wcsicmp(early_argv[1], L"--defender-op") == 0) {
+                const int rc = liteshell::os::ExecuteElevatedDefenderOpCommand(
+                    early_argc,
+                    early_argv);
+                ::LocalFree(early_argv);
+                return rc;
+            }
         }
         if (early_argv != nullptr) {
             ::LocalFree(early_argv);
