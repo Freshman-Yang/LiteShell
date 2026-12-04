@@ -41,7 +41,7 @@ struct SearchItem {
     int icon_id = 0;
 
     AppItemType type = AppItemType::Win32;
-    uint8_t source_tag = 0; // 0 = scanned catalog item, 1 = pinned-only supplement
+    uint8_t source_tag = 0; // 0 = scanned catalog item, 1 = pinned-only supplement, 2 = start-menu-only scanned item (deduped against Settings in Launcher)
 };
 
 using AppItem = SearchItem;

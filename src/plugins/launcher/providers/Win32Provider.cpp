@@ -6,7 +6,9 @@
 #include <KnownFolders.h>
 #include <filesystem>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <shobjidl.h>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace liteshell::plugins::launcher {
@@ -301,6 +303,7 @@ void TraverseDirectorySafe(
     int current_depth,
     int max_depth,
     VisitedDirSet& visited_dirs,
+    const std::vector<std::wstring>& skip_dirs,
     bool in_reparse_tree,
     const std::atomic<bool>* alive_flag,
     Callback&& on_file) {
@@ -335,7 +338,17 @@ void TraverseDirectorySafe(
                 const auto& sub_dir_path = entry.path();
                 bool can_enter = true;
 
-                if (need_identity_check) {
+                if (!skip_dirs.empty()) {
+                    const std::wstring& sub_native = sub_dir_path.native();
+                    for (const auto& skip_dir : skip_dirs) {
+                        if (EqualsCaseInsensitive(sub_native, skip_dir)) {
+                            can_enter = false;
+                            break;
+                        }
+                    }
+                }
+
+                if (can_enter && need_identity_check) {
                     can_enter = TryMarkDirectoryVisited(sub_dir_path.c_str(), visited_dirs);
                 }
 
@@ -345,6 +358,7 @@ void TraverseDirectorySafe(
                         current_depth + 1,
                         max_depth,
                         visited_dirs,
+                        skip_dirs,
                         need_identity_check,
                         alive_flag,
                         on_file);
@@ -455,6 +469,51 @@ struct SearchPathConfig {
     }
     trim(sv);
     return os::ProcessLauncher::ExpandEnvStrings(sv);
+}
+
+[[nodiscard]] std::wstring ResolveLocalizedShellName(const std::wstring& path) {
+    if (path.empty()) {
+        return {};
+    }
+    wchar_t res_module[MAX_PATH]{};
+    int res_id = 0;
+    if (FAILED(::SHGetLocalizedName(path.c_str(), res_module, MAX_PATH, &res_id)) ||
+        res_module[0] == L'\0') {
+        return {};
+    }
+    const int signed_id = (res_id > 0) ? -res_id : res_id;
+    wchar_t indirect[MAX_PATH + 32]{};
+    const int written = ::swprintf_s(
+        indirect, _countof(indirect), L"@%s,%d", res_module, signed_id);
+    if (written <= 0) {
+        return {};
+    }
+    wchar_t localized[MAX_PATH]{};
+    if (FAILED(::SHLoadIndirectString(indirect, localized, MAX_PATH, nullptr)) ||
+        localized[0] == L'\0') {
+        return {};
+    }
+    return std::wstring(localized);
+}
+
+[[nodiscard]] bool DirectoryHasDesktopIni(
+    std::wstring_view file_path,
+    std::unordered_map<std::wstring, bool>& dir_cache) {
+    const size_t slash = file_path.find_last_of(L"\\/");
+    if (slash == std::wstring_view::npos || slash == 0) {
+        return false;
+    }
+    std::wstring dir(file_path.substr(0, slash));
+    if (const auto it = dir_cache.find(dir); it != dir_cache.end()) {
+        return it->second;
+    }
+    std::wstring ini_path = dir;
+    ini_path.append(L"\\desktop.ini");
+    const DWORD attr = ::GetFileAttributesW(ini_path.c_str());
+    const bool has_ini =
+        (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
+    dir_cache.emplace(std::move(dir), has_ini);
+    return has_ini;
 }
 
 [[nodiscard]] std::wstring ResolveShellLinkTargetWithFallback(
@@ -603,6 +662,17 @@ std::vector<SearchItem> Win32Provider::ScanUnifiedRoots(
     lnk_candidates.reserve(256);
     exe_candidates.reserve(128);
 
+    std::vector<std::wstring> startup_skip_dirs;
+    startup_skip_dirs.reserve(2);
+    auto add_startup_skip = [&](const KNOWNFOLDERID& rfid) {
+        std::wstring norm = NormalizeScanRootPath(GetKnownFolderPathString(rfid));
+        if (!norm.empty()) {
+            startup_skip_dirs.push_back(std::move(norm));
+        }
+    };
+    add_startup_skip(FOLDERID_CommonStartup);
+    add_startup_skip(FOLDERID_Startup);
+
     for (const auto& cfg : path_configs) {
         if (cfg.path.empty()) {
             continue;
@@ -619,6 +689,7 @@ std::vector<SearchItem> Win32Provider::ScanUnifiedRoots(
             1,
             cfg.max_depth,
             visited_dirs,
+            startup_skip_dirs,
             false,
             alive_flag,
             [&](const std::filesystem::path& file_path) {
@@ -636,6 +707,7 @@ std::vector<SearchItem> Win32Provider::ScanUnifiedRoots(
 
     std::unordered_set<uint64_t> seen_target_args_hash;
     seen_target_args_hash.reserve(lnk_candidates.size() + exe_candidates.size());
+    std::unordered_map<std::wstring, bool> dir_has_desktop_ini;
 
     ComPtr<IShellLinkW> shell_link;
     ComPtr<IPersistFile> persist_file;
@@ -687,8 +759,7 @@ std::vector<SearchItem> Win32Provider::ScanUnifiedRoots(
                 continue;
             }
 
-            // Prevent explorer.exe shortcuts from spawning legacy shell or losing
-            // their target folder argument (e.g. SDK / sample folder shortcuts).
+            // Filter explorer.exe folder/settings shortcuts; keep bare explorer.exe as File Explorer.
             if (EqualsCaseInsensitive(
                     ExtractFilenameView(target_path), L"explorer.exe")) {
                 if (!args_view.empty()) {
@@ -701,16 +772,27 @@ std::vector<SearchItem> Win32Provider::ScanUnifiedRoots(
                     if (!clean_arg.empty() && LooksLikeFilesystemPath(clean_arg) &&
                         !clean_arg.starts_with(L"\\\\")) {
                         const DWORD attr = ::GetFileAttributesW(clean_arg.c_str());
-                        if (attr != INVALID_FILE_ATTRIBUTES &&
+                        if (attr == INVALID_FILE_ATTRIBUTES ||
                             (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                            target_path = std::move(clean_arg);
-                            args_view = {};
-                        } else if (IsBlacklistedTarget(clean_arg)) {
+                            continue;
+                        }
+                        if (IsBlacklistedTarget(clean_arg)) {
                             continue;
                         }
                     }
                 } else {
                     target_path = L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+                }
+            }
+
+            // Skip dead shortcuts and directory-target shortcuts (matching native Windows AppsFolder).
+            if (!target_path.starts_with(L"::{") &&
+                LooksLikeFilesystemPath(target_path) &&
+                !target_path.starts_with(L"\\\\")) {
+                const DWORD target_attr = ::GetFileAttributesW(target_path.c_str());
+                if (target_attr == INVALID_FILE_ATTRIBUTES ||
+                    (target_attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    continue;
                 }
             }
         }
@@ -738,7 +820,16 @@ std::vector<SearchItem> Win32Provider::ScanUnifiedRoots(
         }
 
         SearchItem item;
-        item.name.assign(stem_view);
+        std::wstring localized_name;
+        if (DirectoryHasDesktopIni(path_view, dir_has_desktop_ini)) {
+            localized_name = ResolveLocalizedShellName(native_path);
+        }
+        if (!localized_name.empty() && !EqualsCaseInsensitive(localized_name, stem_view)) {
+            item.name = std::move(localized_name);
+            item.extra_keywords.assign(stem_view);
+        } else {
+            item.name.assign(stem_view);
+        }
         item.pinyin = core::PinyinMatcher::GetCamelPinyin(item.name);
         item.type = AppItemType::Win32;
         item.action_path = native_path;
@@ -747,8 +838,12 @@ std::vector<SearchItem> Win32Provider::ScanUnifiedRoots(
             const std::wstring_view target_stem = ExtractStemView(target_path);
             if (!target_stem.empty() &&
                 !EqualsCaseInsensitive(target_stem, stem_view) &&
+                !EqualsCaseInsensitive(target_stem, item.name) &&
                 !IsGenericOrHostExeName(target_stem)) {
-                item.extra_keywords.assign(target_stem);
+                if (!item.extra_keywords.empty()) {
+                    item.extra_keywords.push_back(L' ');
+                }
+                item.extra_keywords.append(target_stem);
             }
         }
 

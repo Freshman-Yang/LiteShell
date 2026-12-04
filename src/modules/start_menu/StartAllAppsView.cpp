@@ -12,6 +12,7 @@
 #include <climits>
 #include <cmath>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <unordered_map>
 
 namespace liteshell::modules {
@@ -110,6 +111,31 @@ namespace {
     std::wstring res = ToLowerPath(raw);
     ::CoTaskMemFree(raw);
     return res;
+}
+
+[[nodiscard]] std::wstring ResolveLocalizedFolderName(const std::wstring& folder_path) {
+    if (folder_path.empty()) {
+        return {};
+    }
+    wchar_t res_module[MAX_PATH]{};
+    int res_id = 0;
+    if (FAILED(::SHGetLocalizedName(folder_path.c_str(), res_module, MAX_PATH, &res_id)) ||
+        res_module[0] == L'\0') {
+        return {};
+    }
+    const int signed_id = (res_id > 0) ? -res_id : res_id;
+    wchar_t indirect[MAX_PATH + 32]{};
+    const int written = ::swprintf_s(
+        indirect, _countof(indirect), L"@%s,%d", res_module, signed_id);
+    if (written <= 0) {
+        return {};
+    }
+    wchar_t localized[MAX_PATH]{};
+    if (FAILED(::SHLoadIndirectString(indirect, localized, MAX_PATH, nullptr)) ||
+        localized[0] == L'\0') {
+        return {};
+    }
+    return std::wstring(localized);
 }
 
 [[nodiscard]] std::wstring BuildSortKeyLower(
@@ -753,41 +779,70 @@ void StartAllAppsView::LoadFromCatalog(bool preserve_state) {
     };
     struct FolderBucket {
         std::wstring display_name;
+        std::wstring last_checked_folder_path;
+        bool localized_resolved = false;
         std::vector<FolderChildCandidate> items;
     };
     std::unordered_map<std::wstring, FolderBucket> folder_buckets;
     std::vector<shell_view::CatalogAppEntry> standalone_apps;
     standalone_apps.reserve(raw_entries.size());
 
-    for (auto& entry : raw_entries) {
-        std::wstring matched_folder_name;
-        size_t matched_subdepth = 0;
-        if (entry.kind == shell_view::CatalogAppKind::Win32) {
-            const std::wstring norm_action = ToLowerPath(entry.action_path);
-            for (const auto& root : group_roots) {
-                if (norm_action.size() > root.size() + 1 &&
-                    norm_action.compare(0, root.size(), root) == 0 &&
-                    norm_action[root.size()] == L'\\') {
-                    const size_t rel_start = root.size() + 1;
-                    const size_t next_slash = norm_action.find(L'\\', rel_start);
-                    if (next_slash != std::wstring::npos && next_slash > rel_start) {
-                        // Preserve original casing from entry.action_path
-                        std::wstring orig_norm = entry.action_path;
-                        for (wchar_t& ch : orig_norm) {
-                            if (ch == L'/') ch = L'\\';
-                        }
-                        if (next_slash <= orig_norm.size()) {
-                            matched_folder_name =
-                                orig_norm.substr(rel_start, next_slash - rel_start);
-                        }
-                        for (size_t k = next_slash + 1; k < norm_action.size(); ++k) {
-                            if (norm_action[k] == L'\\') {
-                                ++matched_subdepth;
-                            }
+    auto try_match_group_folder =
+        [&](const std::wstring& raw_path,
+            std::wstring& out_folder_name,
+            std::wstring& out_folder_full_path,
+            size_t& out_subdepth) -> bool {
+        if (raw_path.empty()) {
+            return false;
+        }
+        const std::wstring norm_path = ToLowerPath(raw_path);
+        for (const auto& root : group_roots) {
+            if (norm_path.size() > root.size() + 1 &&
+                norm_path.compare(0, root.size(), root) == 0 &&
+                norm_path[root.size()] == L'\\') {
+                const size_t rel_start = root.size() + 1;
+                const size_t next_slash = norm_path.find(L'\\', rel_start);
+                if (next_slash != std::wstring::npos && next_slash > rel_start) {
+                    std::wstring orig_norm = raw_path;
+                    for (wchar_t& ch : orig_norm) {
+                        if (ch == L'/') ch = L'\\';
+                    }
+                    if (next_slash <= orig_norm.size()) {
+                        out_folder_name = orig_norm.substr(rel_start, next_slash - rel_start);
+                        out_folder_full_path = orig_norm.substr(0, next_slash);
+                    }
+                    out_subdepth = 0;
+                    for (size_t k = next_slash + 1; k < norm_path.size(); ++k) {
+                        if (norm_path[k] == L'\\') {
+                            ++out_subdepth;
                         }
                     }
-                    break;
+                    return !out_folder_name.empty();
                 }
+                return false;
+            }
+        }
+        return false;
+    };
+
+    for (auto& entry : raw_entries) {
+        std::wstring matched_folder_name;
+        std::wstring matched_folder_full_path;
+        size_t matched_subdepth = 0;
+        if (entry.kind == shell_view::CatalogAppKind::Win32) {
+            if (!try_match_group_folder(
+                    entry.action_path,
+                    matched_folder_name,
+                    matched_folder_full_path,
+                    matched_subdepth) &&
+                !entry.target_exe_path.empty()) {
+                // Keep top-level .lnk shortcuts (e.g. Start Menu\GeoGebra.lnk) grouped with
+                // sibling executables when their target lives inside a custom scan subfolder.
+                (void)try_match_group_folder(
+                    entry.target_exe_path,
+                    matched_folder_name,
+                    matched_folder_full_path,
+                    matched_subdepth);
             }
         }
 
@@ -796,6 +851,16 @@ void StartAllAppsView::LoadFromCatalog(bool preserve_state) {
             auto& bucket = folder_buckets[key];
             if (bucket.display_name.empty()) {
                 bucket.display_name = std::move(matched_folder_name);
+            }
+            if (!bucket.localized_resolved &&
+                !matched_folder_full_path.empty() &&
+                matched_folder_full_path != bucket.last_checked_folder_path) {
+                bucket.last_checked_folder_path = matched_folder_full_path;
+                std::wstring localized = ResolveLocalizedFolderName(matched_folder_full_path);
+                if (!localized.empty()) {
+                    bucket.display_name = std::move(localized);
+                    bucket.localized_resolved = true;
+                }
             }
             FolderChildCandidate cand{};
             cand.sort_key_lower = BuildSortKeyLower(entry.name, entry.pinyin);

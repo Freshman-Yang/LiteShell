@@ -860,16 +860,18 @@ void SearchManager::BuildCacheTables(
         const std::wstring_view effective_args = ExtractEmbeddedArgsView(item);
 
         // Suppress duplicate Start Menu system-tool .lnk entries (e.g. "Services.lnk",
-        // "Task Manager.lnk", "Magnify.lnk") when SettingsProvider already registered the
-        // exact same no-arg Windows binary with bilingual Name + AltName.
+        // "Task Manager.lnk", "Magnify.lnk") in Launcher search when SettingsProvider
+        // already registered the exact same no-arg Windows binary, while keeping them
+        // intact in ColdCache for Start Menu All Apps export.
         if (effective_args.empty() && IsUnderWindowsDirectory(canonical_target)) {
             const uint64_t sys_bin_hash = HashStringCaseInsensitiveFNV1a(canonical_target);
             if (item.type == AppItemType::Settings) {
                 seen_settings_sys_bin_hashes.insert(sys_bin_hash);
             } else if (item.type == AppItemType::Win32 &&
+                       item.source_tag == 0 &&
                        EndsWithCaseInsensitive(item.action_path, L".lnk") &&
                        seen_settings_sys_bin_hashes.contains(sys_bin_hash)) {
-                continue;
+                item.source_tag = 2;
             }
         }
 
@@ -877,6 +879,9 @@ void SearchManager::BuildCacheTables(
             canonical_target, HashStringFNV1a(L"|", name_hash));
         item_hash = HashStringCaseInsensitiveFNV1a(
             effective_args, HashStringFNV1a(L"|", item_hash));
+        if (item.source_tag == 2) {
+            item_hash = HashStringFNV1a(L"|sm_only", item_hash);
+        }
 
         if (!seen_item_hashes.insert(item_hash).second) {
             continue;
@@ -903,6 +908,7 @@ void SearchManager::BuildCacheTables(
         hot.Keywords = src.keywords ? std::wstring_view(src.keywords) : std::wstring_view{};
         hot.ExtraKeywords = src.extra_keywords;
         hot.Type = src.type;
+        hot.Searchable = (src.source_tag != 2);
 
         uint64_t mask = ComputeAsciiMask(hot.Name);
         mask = ComputeAsciiMask(hot.AltName, mask);
@@ -1255,8 +1261,11 @@ void SearchManager::LaunchNextScanPass(
             } else {
                 std::shared_lock<std::shared_mutex> read_lock(st->s_cacheMutex);
                 for (const auto& existing : st->ColdCache) {
-                    if (existing.type == AppItemType::Win32 && existing.source_tag == 0) {
-                        win32_apps.push_back(existing);
+                    if (existing.type == AppItemType::Win32 &&
+                        (existing.source_tag == 0 || existing.source_tag == 2)) {
+                        SearchItem reused = existing;
+                        reused.source_tag = 0;
+                        win32_apps.push_back(std::move(reused));
                     }
                 }
             }
@@ -1657,7 +1666,7 @@ void SearchManager::ExportInstalledApps(
     std::shared_lock<std::shared_mutex> read_lock(state_->s_cacheMutex);
     out_entries.reserve(state_->ColdCache.size());
     for (const auto& item : state_->ColdCache) {
-        if (item.source_tag != 0) {
+        if (item.source_tag != 0 && item.source_tag != 2) {
             continue;
         }
         if (item.type != AppItemType::Win32 && item.type != AppItemType::UWP) {
@@ -1737,6 +1746,9 @@ void SearchManager::Search(
 
     for (size_t i = 0; i < cacheSize; ++i) {
         const auto& hotItem = hotCache[i];
+        if (!hotItem.Searchable) {
+            continue;
+        }
 
         // O(1) 64-bit ASCII 位图极速预过滤
         if ((hotItem.AsciiMask & queryAsciiMask) != queryAsciiMask) {

@@ -82,6 +82,7 @@ public:
         std::wstring_view Keywords;
         std::wstring_view ExtraKeywords;
         AppItemType Type = AppItemType::Win32;
+        bool Searchable = true;
     };
 
 private:
