@@ -871,6 +871,111 @@ function Set-WinlogonShellDesktopSwitchHandling {
     }
 }
 
+function Set-LiteShellArpUninstallEntry {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$TargetDeployDir,
+
+        [Parameter(Mandatory = $true)]
+        [string]$HostExePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$WatchdogExePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$UninstallScriptPath,
+
+        [bool]$UseMachineHive = $true
+    )
+
+    $subKeyPath = "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LiteShell"
+    $displayVer = "1.0.0"
+    try {
+        if (Test-Path -LiteralPath $HostExePath -PathType Leaf) {
+            $verInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($HostExePath)
+            if ($null -ne $verInfo -and -not [string]::IsNullOrWhiteSpace($verInfo.ProductVersion)) {
+                $rawVer = ([string]$verInfo.ProductVersion).Trim()
+                if ($rawVer -match '^(\d+\.\d+\.\d+)(?:\.0)?$') {
+                    $displayVer = $Matches[1]
+                } else {
+                    $displayVer = $rawVer
+                }
+            }
+        }
+    } catch {}
+
+    $estimatedKb = 10240
+    try {
+        if (Test-Path -LiteralPath $TargetDeployDir -PathType Container) {
+            $totalBytes = (Get-ChildItem -LiteralPath $TargetDeployDir -Recurse -File -ErrorAction SilentlyContinue |
+                Measure-Object -Property Length -Sum).Sum
+            if ($null -ne $totalBytes -and [double]$totalBytes -gt 0) {
+                $estimatedKb = [Math]::Max(1, [int][Math]::Ceiling([double]$totalBytes / 1024.0))
+            }
+        }
+    } catch {}
+
+    $psExe64 = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    $uninstallCmd = "`"$psExe64`" -NoProfile -ExecutionPolicy Bypass -File `"$UninstallScriptPath`""
+    $installDate = (Get-Date).ToString("yyyyMMdd")
+
+    $hiveEnum = if ($UseMachineHive) {
+        [Microsoft.Win32.RegistryHive]::LocalMachine
+    } else {
+        [Microsoft.Win32.RegistryHive]::CurrentUser
+    }
+
+    $rootKey = $null
+    try {
+        $rootKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hiveEnum, [Microsoft.Win32.RegistryView]::Registry64)
+        $arpKey = $rootKey.CreateSubKey($subKeyPath, $true)
+        if ($null -ne $arpKey) {
+            try {
+                $arpKey.SetValue("DisplayName", "LiteShell", [Microsoft.Win32.RegistryValueKind]::String)
+                $arpKey.SetValue("DisplayVersion", $displayVer, [Microsoft.Win32.RegistryValueKind]::String)
+                $arpKey.SetValue("Publisher", "LiteShell Project", [Microsoft.Win32.RegistryValueKind]::String)
+                $arpKey.SetValue("DisplayIcon", "$WatchdogExePath,0", [Microsoft.Win32.RegistryValueKind]::String)
+                $arpKey.SetValue("InstallLocation", $TargetDeployDir, [Microsoft.Win32.RegistryValueKind]::String)
+                $arpKey.SetValue("InstallDate", $installDate, [Microsoft.Win32.RegistryValueKind]::String)
+                $arpKey.SetValue("UninstallString", $uninstallCmd, [Microsoft.Win32.RegistryValueKind]::String)
+                $arpKey.SetValue("EstimatedSize", [int]$estimatedKb, [Microsoft.Win32.RegistryValueKind]::DWord)
+                $arpKey.SetValue("NoModify", [int]1, [Microsoft.Win32.RegistryValueKind]::DWord)
+                $arpKey.SetValue("NoRepair", [int]1, [Microsoft.Win32.RegistryValueKind]::DWord)
+            } finally {
+                $arpKey.Dispose()
+            }
+            $hiveLabel = if ($UseMachineHive) { "HKLM" } else { "HKCU" }
+            Write-Host "[ARP] Registered $hiveLabel Uninstall entry (v$displayVer, ~$estimatedKb KB)." -ForegroundColor Green
+        }
+    } catch {
+        Write-Warning "[ARP] Failed to register Uninstall entry: $($_.Exception.Message)"
+    } finally {
+        if ($null -ne $rootKey) { $rootKey.Dispose() }
+    }
+}
+
+function Remove-LiteShellArpUninstallEntry {
+    param(
+        [bool]$UseMachineHive = $true
+    )
+
+    $subKeyPath = "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LiteShell"
+    $hiveEnum = if ($UseMachineHive) {
+        [Microsoft.Win32.RegistryHive]::LocalMachine
+    } else {
+        [Microsoft.Win32.RegistryHive]::CurrentUser
+    }
+
+    $rootKey = $null
+    try {
+        $rootKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hiveEnum, [Microsoft.Win32.RegistryView]::Registry64)
+        $rootKey.DeleteSubKeyTree($subKeyPath, $false)
+    } catch {
+    } finally {
+        if ($null -ne $rootKey) { $rootKey.Dispose() }
+    }
+}
+
 function Resolve-InteractiveSessionAccount {
     param(
         [Parameter(Mandatory = $true)]
@@ -1082,6 +1187,152 @@ function Sync-UserWinlogonShellRegistry {
             Set-ItemProperty -LiteralPath $explorerAppPathKey -Name "Path" -Value $hostDir -Type String
         }
         Set-ItemProperty -LiteralPath $explorerAppPathKey -Name "LiteShellManaged" -Value 1 -Type DWord
+    }
+}
+
+function Resolve-UserShellFolderPaths {
+    param(
+        [string]$UserSid = ""
+    )
+
+    $desktopDir = ""
+    $programsDir = ""
+    $currentSid = ""
+    try {
+        $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    } catch {
+        $currentSid = ""
+    }
+
+    if ([string]::IsNullOrWhiteSpace($UserSid) -or ($UserSid -ieq $currentSid)) {
+        try { $desktopDir = [Environment]::GetFolderPath("Desktop") } catch {}
+        try { $programsDir = [Environment]::GetFolderPath("Programs") } catch {}
+        return [PSCustomObject]@{
+            Desktop           = $desktopDir
+            StartMenuPrograms = $programsDir
+        }
+    }
+
+    $profileDir = ""
+    try {
+        $profKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$UserSid"
+        if (Test-Path -LiteralPath $profKey) {
+            $profProp = Get-ItemProperty -LiteralPath $profKey -Name "ProfileImagePath" -ErrorAction SilentlyContinue
+            if ($null -ne $profProp -and -not [string]::IsNullOrWhiteSpace($profProp.ProfileImagePath)) {
+                $profileDir = [Environment]::ExpandEnvironmentVariables([string]$profProp.ProfileImagePath)
+            }
+        }
+    } catch {}
+
+    try {
+        $usersHive = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+            [Microsoft.Win32.RegistryHive]::Users,
+            [Microsoft.Win32.RegistryView]::Registry64
+        )
+        try {
+            $usfKey = $usersHive.OpenSubKey("$UserSid\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", $false)
+            if ($null -ne $usfKey) {
+                try {
+                    foreach ($pair in @(@("Desktop", "desktop"), @("Programs", "programs"))) {
+                        $raw = $usfKey.GetValue($pair[0], $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                        if ($null -ne $raw -and -not [string]::IsNullOrWhiteSpace([string]$raw)) {
+                            $val = [string]$raw
+                            if (-not [string]::IsNullOrWhiteSpace($profileDir)) {
+                                $val = $val -ireplace "%USERPROFILE%", $profileDir
+                            }
+                            $val = [Environment]::ExpandEnvironmentVariables($val)
+                            if ($pair[1] -eq "desktop") {
+                                $desktopDir = $val
+                            } else {
+                                $programsDir = $val
+                            }
+                        }
+                    }
+                } finally {
+                    $usfKey.Dispose()
+                }
+            }
+        } finally {
+            $usersHive.Dispose()
+        }
+    } catch {}
+
+    if ([string]::IsNullOrWhiteSpace($desktopDir) -and -not [string]::IsNullOrWhiteSpace($profileDir)) {
+        $desktopDir = Join-Path $profileDir "Desktop"
+    }
+    if ([string]::IsNullOrWhiteSpace($programsDir) -and -not [string]::IsNullOrWhiteSpace($profileDir)) {
+        $programsDir = Join-Path $profileDir "AppData\Roaming\Microsoft\Windows\Start Menu\Programs"
+    }
+
+    return [PSCustomObject]@{
+        Desktop           = $desktopDir
+        StartMenuPrograms = $programsDir
+    }
+}
+
+function Install-LiteShellSwitchShortcuts {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$WatchdogExe,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DeployDir,
+
+        [string]$UserSid = "",
+
+        [string]$UiLang = "en-US"
+    )
+
+    if (-not (Test-Path -LiteralPath $WatchdogExe -PathType Leaf)) {
+        return
+    }
+
+    $folders = Resolve-UserShellFolderPaths -UserSid $UserSid
+    $desc = switch ($UiLang) {
+        "zh-CN" { "切换至 LiteShell 桌面" }
+        "zh-TW" { "切換至 LiteShell 桌面" }
+        default { "Switch to LiteShell" }
+    }
+
+    $targets = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($folders.StartMenuPrograms) -and (Test-Path -LiteralPath $folders.StartMenuPrograms -PathType Container)) {
+        $startMenuDir = Join-Path $folders.StartMenuPrograms "LiteShell"
+        if (-not (Test-Path -LiteralPath $startMenuDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $startMenuDir -Force | Out-Null
+        }
+        [void]$targets.Add((Join-Path $startMenuDir "LiteShell.lnk"))
+    }
+
+    if ($targets.Count -eq 0) {
+        return
+    }
+
+    $wsh = $null
+    try {
+        $wsh = New-Object -ComObject WScript.Shell
+        foreach ($lnkPath in $targets) {
+            $sc = $null
+            try {
+                $sc = $wsh.CreateShortcut($lnkPath)
+                $sc.TargetPath = $WatchdogExe
+                $sc.Arguments = "--switch-to-liteshell"
+                $sc.WorkingDirectory = $DeployDir
+                $sc.IconLocation = "$WatchdogExe,0"
+                $sc.Description = $desc
+                $sc.Save()
+            } finally {
+                if ($null -ne $sc) {
+                    [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sc)
+                }
+            }
+        }
+        Write-Host "[Shortcut] Created/updated LiteShell Start Menu switch shortcut." -ForegroundColor Green
+    } catch {
+        Write-Warning "[Shortcut] Failed to create LiteShell switch shortcut: $($_.Exception.Message)"
+    } finally {
+        if ($null -ne $wsh) {
+            [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wsh)
+        }
     }
 }
 
@@ -1759,6 +2010,13 @@ function Deploy-And-SignBinaries {
             Remove-Item -LiteralPath $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
+
+    Set-LiteShellArpUninstallEntry `
+        -TargetDeployDir $TargetDeployDir `
+        -HostExePath $hostDst `
+        -WatchdogExePath $watchdogDst `
+        -UninstallScriptPath $uninstallDst `
+        -UseMachineHive (Test-IsAdministrator)
 }
 
 function Invoke-MachineRegistryRollback {
@@ -1773,6 +2031,7 @@ function Invoke-MachineRegistryRollback {
     if (Test-IsAdministrator) {
         [void](Set-WinlogonAutoRestartShell -Enabled $true)
         [void](Set-WinlogonShellDesktopSwitchHandling -Enabled $false)
+        Remove-LiteShellArpUninstallEntry -UseMachineHive $true
         return
     }
 
@@ -2026,6 +2285,7 @@ try {
         }
         [void](Set-WinlogonAutoRestartShell -Enabled $true)
         [void](Set-WinlogonShellDesktopSwitchHandling -Enabled $false)
+        Remove-LiteShellArpUninstallEntry -UseMachineHive $true
         exit 0
     }
 
@@ -2304,6 +2564,15 @@ try {
             throw
         }
     }
+
+    # Create/refresh idempotent Start Menu shortcut as a persistent fallback entry.
+    # Desktop\LiteShell.lnk is created on-demand by Watchdog when exiting via Ctrl+Alt+Shift+E
+    # and automatically removed once LiteShell starts again.
+    Install-LiteShellSwitchShortcuts `
+        -WatchdogExe $watchdogDst `
+        -DeployDir $DeployDir `
+        -UserSid $InteractiveUserSid `
+        -UiLang $uiLang
 
     # 2. Cross-shell switch (Explorer -> LiteShell): require sign-out & re-login for a clean session
     if ($isCrossShellSwitch) {

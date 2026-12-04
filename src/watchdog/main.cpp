@@ -356,6 +356,7 @@ void ReadCustomWatchdogHotkeysIfPresent(
 void TriggerCircuitBreakerFallbackToExplorer(bool clear_winlogon_shell_permanently) noexcept {
     if (clear_winlogon_shell_permanently) {
         ShellInstaller::ClearWinlogonShellIfManaged();
+        ShellInstaller::EnsureDesktopSwitchShortcut();
     }
     ShellInstaller::RestoreDirectoryVerbsOnly();
     ShellInstaller::RestoreManagedWin11ImeSettings();
@@ -477,6 +478,119 @@ struct ScopedKernelSecurityAttributes {
     return ::CreateEventW(nullptr, manual_reset, initial_state, name);
 }
 
+enum class WatchdogUiLang : uint8_t {
+    En = 0,
+    ZhCN = 1,
+    ZhTW = 2,
+};
+
+WatchdogUiLang DetectWatchdogUiLang() noexcept {
+    const LANGID lang_id = ::GetUserDefaultUILanguage();
+    if (PRIMARYLANGID(lang_id) == LANG_CHINESE) {
+        const WORD sub = SUBLANGID(lang_id);
+        if (sub == SUBLANG_CHINESE_TRADITIONAL ||
+            sub == SUBLANG_CHINESE_HONGKONG ||
+            sub == SUBLANG_CHINESE_MACAU) {
+            return WatchdogUiLang::ZhTW;
+        }
+        return WatchdogUiLang::ZhCN;
+    }
+    return WatchdogUiLang::En;
+}
+
+bool IsLiteShellAlreadyRunningInSession() noexcept {
+    if (::FindWindowW(liteshell::kDesktopWindowClass, nullptr) != nullptr) {
+        return true;
+    }
+    ::SetLastError(ERROR_SUCCESS);
+    HANDLE hMutex = ::OpenMutexW(SYNCHRONIZE, FALSE, liteshell::kWatchdogMutexName);
+    if (hMutex != nullptr) {
+        ::CloseHandle(hMutex);
+        return true;
+    }
+    return ::GetLastError() == ERROR_ACCESS_DENIED;
+}
+
+int HandleSwitchToLiteShellCommand() noexcept {
+    const WatchdogUiLang ui_lang = DetectWatchdogUiLang();
+
+    if (IsLiteShellAlreadyRunningInSession()) {
+        const wchar_t* already_msg =
+            (ui_lang == WatchdogUiLang::ZhCN)
+                ? L"LiteShell 已经在当前会话中运行。"
+            : (ui_lang == WatchdogUiLang::ZhTW)
+                ? L"LiteShell 已經在目前工作階段中執行。"
+                : L"LiteShell is already running in this session.";
+        ::MessageBoxW(nullptr, already_msg, L"LiteShell", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+        return 0;
+    }
+
+    liteshell::Logger::Instance().Initialize(
+        L"LiteShell.Watchdog",
+        liteshell::kWatchdogLogFileName,
+        liteshell::kMaxWatchdogLogBytes,
+        liteshell::Logger::ReadConfiguredLogLevelFromDisk());
+
+    std::wstring err_msg;
+    const bool ok = ShellInstaller::InstallShell(
+        &err_msg,
+        /*dismiss_running_explorer=*/false,
+        /*defer_directory_verbs=*/true);
+    if (!ok) {
+        LS_LOG_ERROR(
+            "Installer",
+            "SwitchToLiteShell InstallShell failed: {}",
+            err_msg.empty() ? std::string("unknown error") : liteshell::Logger::WideToUtf8(err_msg));
+        liteshell::Logger::Instance().Shutdown();
+
+        std::wstring fail_text;
+        if (ui_lang == WatchdogUiLang::ZhCN) {
+            fail_text = L"无法重新启用 LiteShell。";
+        } else if (ui_lang == WatchdogUiLang::ZhTW) {
+            fail_text = L"無法重新啟用 LiteShell。";
+        } else {
+            fail_text = L"Failed to re-enable LiteShell.";
+        }
+        if (!err_msg.empty()) {
+            fail_text += L"\n\n";
+            fail_text += err_msg;
+        }
+        ::MessageBoxW(nullptr, fail_text.c_str(), L"LiteShell", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+        return 1;
+    }
+
+    LS_LOG_INFO("Installer", "SwitchToLiteShell re-registered HKCU Winlogon\\Shell (deferred verbs)");
+    liteshell::Logger::Instance().Shutdown();
+
+    const wchar_t* prompt_msg =
+        (ui_lang == WatchdogUiLang::ZhCN)
+            ? L"已重新启用 LiteShell，将在下次登录时以干净环境启动。\n\n请先保存所有工作，是否立即注销以切换至 LiteShell？"
+        : (ui_lang == WatchdogUiLang::ZhTW)
+            ? L"已重新啟用 LiteShell，將於下次登入時以乾淨環境啟動。\n\n請先儲存所有工作，是否立即登出以切換至 LiteShell？"
+            : L"LiteShell has been re-enabled and will start cleanly on next sign-in.\n\nPlease save all your work first. Sign out now to switch to LiteShell?";
+
+    const int choice = ::MessageBoxW(
+        nullptr,
+        prompt_msg,
+        L"LiteShell",
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND);
+
+    if (choice == IDYES) {
+        if (::ExitWindowsEx(
+                EWX_LOGOFF,
+                SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER | SHTDN_REASON_FLAG_PLANNED) == FALSE) {
+            const wchar_t* logoff_fail =
+                (ui_lang == WatchdogUiLang::ZhCN)
+                    ? L"自动注销失败，请保存工作后手动注销并重新登录即可进入 LiteShell。"
+                : (ui_lang == WatchdogUiLang::ZhTW)
+                    ? L"自動登出失敗，請儲存工作後手動登出並重新登入即可進入 LiteShell。"
+                    : L"Automatic sign-out failed. Please save your work and sign out manually to enter LiteShell.";
+            ::MessageBoxW(nullptr, logoff_fail, L"LiteShell", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 int WINAPI wWinMain(
@@ -492,12 +606,13 @@ int WINAPI wWinMain(
     ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     ::SetUnhandledExceptionFilter(&WatchdogUnhandledExceptionFilter);
 
-    // 2. Parse CLI management switches (--install / --defer-directory-verbs / --uninstall / --restore-explorer / --no-launch)
+    // 2. Parse CLI management switches (--install / --defer-directory-verbs / --uninstall / --restore-explorer / --no-launch / --switch-to-liteshell)
     bool req_install = false;
     bool req_dismiss_explorer = false;
     bool req_defer_directory_verbs = false;
     bool req_restore = false;
     bool no_launch_explorer = false;
+    bool req_switch_to_liteshell = false;
     const std::vector<std::wstring> args =
         ShellInstaller::SplitCommandLineArgs(::GetCommandLineW());
     for (size_t i = 1; i < args.size(); ++i) {
@@ -513,7 +628,13 @@ int WINAPI wWinMain(
             req_restore = true;
         } else if (::_wcsicmp(arg, liteshell::kArgNoLaunch) == 0) {
             no_launch_explorer = true;
+        } else if (::_wcsicmp(arg, liteshell::kArgSwitchToLiteShell) == 0) {
+            req_switch_to_liteshell = true;
         }
+    }
+
+    if (req_switch_to_liteshell) {
+        return HandleSwitchToLiteShellCommand();
     }
 
     if (req_install) {
@@ -594,8 +715,10 @@ int WINAPI wWinMain(
 
     // Ensure Directory/Drive open verbs are synchronized if this Watchdog is the active
     // Winlogon\Shell (recovers verbs cleared during a prior session-only fallback),
+    // clean up any temporary Desktop\LiteShell.lnk left from a previous Explorer fallback,
     // and ensure enabled Win11 Microsoft IMEs fall back to Win10 compatibility mode.
     ShellInstaller::EnsureDirectoryVerbsIfActiveWinlogonShell();
+    ShellInstaller::RemoveDesktopSwitchShortcutIfManaged();
     ShellInstaller::ApplyWin11ImeCompatibilityFallback();
 
     // 5. Create Heartbeat Auto-Reset Event & Register Kernel Emergency Hotkeys

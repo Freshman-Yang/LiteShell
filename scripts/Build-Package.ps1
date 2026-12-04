@@ -11,6 +11,7 @@
     ZERO registry modification, and ZERO process termination.
 
     Package layout created under out\packages\<pkgName>\ (and <pkgName>.zip):
+        LiteShell.Setup.exe
         Deploy.ps1
         payload/
             LiteShell.Host.exe
@@ -351,7 +352,8 @@ function Invoke-PresetBuild {
         $binDirLocal = Join-Path $buildDir "bin"
         Assert-StaticMsvcRuntime -BinaryPaths @(
             (Join-Path $binDirLocal "LiteShell.Host.exe"),
-            (Join-Path $binDirLocal "LiteShell.Watchdog.exe")
+            (Join-Path $binDirLocal "LiteShell.Watchdog.exe"),
+            (Join-Path $binDirLocal "LiteShell.Setup.exe")
         )
 
         return $true
@@ -364,7 +366,10 @@ function Invoke-PresetBuild {
     $binDir = Join-Path $RepoRoot "out\build\$presetName\bin"
     $hostExe = Join-Path $binDir "LiteShell.Host.exe"
     $watchdogExe = Join-Path $binDir "LiteShell.Watchdog.exe"
-    if (-not (Test-Path -LiteralPath $hostExe -PathType Leaf) -or -not (Test-Path -LiteralPath $watchdogExe -PathType Leaf)) {
+    $setupExe = Join-Path $binDir "LiteShell.Setup.exe"
+    if (-not (Test-Path -LiteralPath $hostExe -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $watchdogExe -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
         throw "Expected binaries missing in '$binDir' after building '$presetName'."
     }
 
@@ -413,7 +418,8 @@ function New-ArchPackage {
     $cfgDst = Join-Path $payloadDir "resources\config_defaults"
     New-Item -ItemType Directory -Path $cfgDst -Force | Out-Null
 
-    # Root entry point script and license notices
+    # Root entry point launcher, deployment script, and license notices
+    Copy-Item -LiteralPath (Join-Path $BinDir "LiteShell.Setup.exe") -Destination (Join-Path $stageDir "LiteShell.Setup.exe") -Force
     Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\Deploy.ps1") -Destination (Join-Path $stageDir "Deploy.ps1") -Force
     foreach ($docFile in @("LICENSE", "THIRD_PARTY_NOTICES.txt")) {
         $docSrc = Join-Path $RepoRoot $docFile

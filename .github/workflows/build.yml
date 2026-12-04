@@ -101,6 +101,7 @@ jobs:
 
           $requiredOutputs = @(
             "out\packages\LiteShell-win-${{ matrix.arch }}.zip",
+            "out\packages\LiteShell-win-${{ matrix.arch }}\LiteShell.Setup.exe",
             "out\packages\LiteShell-win-${{ matrix.arch }}\Deploy.ps1",
             "out\packages\LiteShell-win-${{ matrix.arch }}\payload\Uninstall.ps1",
             "out\packages\LiteShell-win-${{ matrix.arch }}\payload\LiteShell.Host.exe",

@@ -125,6 +125,11 @@ public:
     // Restores full monitor bounds as work areas across all connected displays.
     static void RestoreDefaultMonitorWorkAreas() noexcept;
 
+    // Creates (on Ctrl+Alt+Shift+E fallback to Explorer) or removes (on entering LiteShell)
+    // the managed Desktop\LiteShell.lnk (--switch-to-liteshell) via dynamic COM/Shell32 loading.
+    static void EnsureDesktopSwitchShortcut() noexcept;
+    static void RemoveDesktopSwitchShortcutIfManaged() noexcept;
+
     // Terminates any running instances of LiteShell.Host.exe (and optionally other Watchdog instances).
     static void TerminateRunningLiteShellProcesses(bool include_other_watchdogs = false) noexcept;
 

@@ -200,3 +200,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/watchdog/CMakeLists.txt")
     add_subdirectory(src/watchdog)
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/setup/CMakeLists.txt")
+    add_subdirectory(src/setup)
+endif()
+

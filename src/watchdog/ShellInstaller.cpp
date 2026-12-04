@@ -4,7 +4,9 @@
 #include "common/Types.h"
 #include <algorithm>
 #include <cwctype>
+#include <objbase.h>
 #include <sddl.h>
+#include <shobjidl_core.h>
 #include <tlhelp32.h>
 #include <vector>
 
@@ -2145,6 +2147,211 @@ bool ShellInstaller::UninstallOrRestoreExplorer(bool launch_explorer) noexcept {
         return LaunchSystemExplorer(false);
     }
     return true;
+}
+
+namespace {
+
+constexpr GUID kFolderIdDesktopGuid = {
+    0xB4BFCC3A, 0xDB2C, 0x424C, {0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41}};
+constexpr GUID kClsidShellLinkGuid = {
+    0x00021401, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+constexpr GUID kIidIShellLinkWGuid = {
+    0x000214F9, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+constexpr GUID kIidIPersistFileGuid = {
+    0x0000010B, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+
+std::filesystem::path ResolveCurrentUserDesktopDirectory() noexcept {
+    HMODULE hShell32 = ::LoadLibraryExW(L"shell32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE hOle32 = ::LoadLibraryExW(L"ole32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    std::filesystem::path result;
+    if (hShell32 != nullptr && hOle32 != nullptr) {
+        using FnSHGetKnownFolderPath = HRESULT(WINAPI*)(REFKNOWNFOLDERID, DWORD, HANDLE, PWSTR*);
+        using FnCoTaskMemFree = void(WINAPI*)(LPVOID);
+        const auto fn_get = reinterpret_cast<FnSHGetKnownFolderPath>(
+            ::GetProcAddress(hShell32, "SHGetKnownFolderPath"));
+        const auto fn_free = reinterpret_cast<FnCoTaskMemFree>(
+            ::GetProcAddress(hOle32, "CoTaskMemFree"));
+        if (fn_get != nullptr && fn_free != nullptr) {
+            PWSTR raw_path = nullptr;
+            if (SUCCEEDED(fn_get(kFolderIdDesktopGuid, 0, nullptr, &raw_path)) &&
+                raw_path != nullptr) {
+                try {
+                    result = std::filesystem::path(raw_path);
+                } catch (...) {
+                    result.clear();
+                }
+                fn_free(raw_path);
+            }
+        }
+    }
+    if (hOle32 != nullptr) {
+        ::FreeLibrary(hOle32);
+    }
+    if (hShell32 != nullptr) {
+        ::FreeLibrary(hShell32);
+    }
+    return result;
+}
+
+bool IsManagedSwitchShortcutFile(const std::filesystem::path& lnk_path) noexcept {
+    HANDLE hFile = ::CreateFileW(
+        lnk_path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    uint8_t buf[16384]{};
+    DWORD bytes_read = 0;
+    const BOOL ok = ::ReadFile(hFile, buf, static_cast<DWORD>(sizeof(buf)), &bytes_read, nullptr);
+    ::CloseHandle(hFile);
+    if (ok == FALSE || bytes_read == 0) {
+        return false;
+    }
+
+    constexpr char kNeedle[] = "--switch-to-liteshell";
+    constexpr size_t kNeedleLen = sizeof(kNeedle) - 1;
+    auto to_lower_byte = [](uint8_t b) noexcept -> uint8_t {
+        return (b >= 'A' && b <= 'Z') ? static_cast<uint8_t>(b - 'A' + 'a') : b;
+    };
+
+    if (bytes_read >= kNeedleLen * 2) {
+        const size_t limit = static_cast<size_t>(bytes_read) - kNeedleLen * 2;
+        for (size_t i = 0; i <= limit; ++i) {
+            bool matched = true;
+            for (size_t j = 0; j < kNeedleLen; ++j) {
+                if (to_lower_byte(buf[i + j * 2]) != static_cast<uint8_t>(kNeedle[j]) ||
+                    buf[i + j * 2 + 1] != 0) {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched) {
+                return true;
+            }
+        }
+    }
+
+    if (bytes_read >= kNeedleLen) {
+        const size_t limit = static_cast<size_t>(bytes_read) - kNeedleLen;
+        for (size_t i = 0; i <= limit; ++i) {
+            bool matched = true;
+            for (size_t j = 0; j < kNeedleLen; ++j) {
+                if (to_lower_byte(buf[i + j]) != static_cast<uint8_t>(kNeedle[j])) {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+} // namespace
+
+void ShellInstaller::EnsureDesktopSwitchShortcut() noexcept {
+    const std::filesystem::path watchdog_exe = GetCurrentExecutablePath();
+    const std::filesystem::path desktop_dir = ResolveCurrentUserDesktopDirectory();
+    std::error_code ec;
+    if (watchdog_exe.empty() || desktop_dir.empty() ||
+        !std::filesystem::exists(watchdog_exe, ec) ||
+        !std::filesystem::exists(desktop_dir, ec)) {
+        return;
+    }
+
+    HMODULE hOle32 = ::LoadLibraryExW(L"ole32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (hOle32 == nullptr) {
+        return;
+    }
+
+    using FnCoInitializeEx = HRESULT(WINAPI*)(LPVOID, DWORD);
+    using FnCoUninitialize = void(WINAPI*)();
+    using FnCoCreateInstance = HRESULT(WINAPI*)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
+
+    const auto fn_co_init = reinterpret_cast<FnCoInitializeEx>(
+        ::GetProcAddress(hOle32, "CoInitializeEx"));
+    const auto fn_co_uninit = reinterpret_cast<FnCoUninitialize>(
+        ::GetProcAddress(hOle32, "CoUninitialize"));
+    const auto fn_co_create = reinterpret_cast<FnCoCreateInstance>(
+        ::GetProcAddress(hOle32, "CoCreateInstance"));
+
+    if (fn_co_init != nullptr && fn_co_create != nullptr) {
+        const HRESULT init_hr = fn_co_init(
+            nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        const bool need_uninit = SUCCEEDED(init_hr);
+        if (SUCCEEDED(init_hr) || init_hr == RPC_E_CHANGED_MODE) {
+            IShellLinkW* shell_link = nullptr;
+            const HRESULT create_hr = fn_co_create(
+                kClsidShellLinkGuid,
+                nullptr,
+                CLSCTX_INPROC_SERVER,
+                kIidIShellLinkWGuid,
+                reinterpret_cast<void**>(&shell_link));
+            if (SUCCEEDED(create_hr) && shell_link != nullptr) {
+                const std::wstring exe_w = watchdog_exe.wstring();
+                const std::wstring dir_w = watchdog_exe.parent_path().wstring();
+                (void)shell_link->SetPath(exe_w.c_str());
+                (void)shell_link->SetArguments(liteshell::kArgSwitchToLiteShell);
+                (void)shell_link->SetWorkingDirectory(dir_w.c_str());
+                (void)shell_link->SetIconLocation(exe_w.c_str(), 0);
+
+                const LANGID lang_id = ::GetUserDefaultUILanguage();
+                const wchar_t* desc = L"Switch to LiteShell";
+                if (PRIMARYLANGID(lang_id) == LANG_CHINESE) {
+                    const WORD sub = SUBLANGID(lang_id);
+                    if (sub == SUBLANG_CHINESE_TRADITIONAL ||
+                        sub == SUBLANG_CHINESE_HONGKONG ||
+                        sub == SUBLANG_CHINESE_MACAU) {
+                        desc = L"切換至 LiteShell 桌面";
+                    } else {
+                        desc = L"切换至 LiteShell 桌面";
+                    }
+                }
+                (void)shell_link->SetDescription(desc);
+
+                IPersistFile* persist_file = nullptr;
+                if (SUCCEEDED(shell_link->QueryInterface(
+                        kIidIPersistFileGuid, reinterpret_cast<void**>(&persist_file))) &&
+                    persist_file != nullptr) {
+                    const std::filesystem::path lnk_path = desktop_dir / L"LiteShell.lnk";
+                    (void)persist_file->Save(lnk_path.c_str(), TRUE);
+                    persist_file->Release();
+                }
+                shell_link->Release();
+            }
+            if (need_uninit && fn_co_uninit != nullptr) {
+                fn_co_uninit();
+            }
+        }
+    }
+
+    ::FreeLibrary(hOle32);
+}
+
+void ShellInstaller::RemoveDesktopSwitchShortcutIfManaged() noexcept {
+    const std::filesystem::path desktop_dir = ResolveCurrentUserDesktopDirectory();
+    if (desktop_dir.empty()) {
+        return;
+    }
+
+    const std::filesystem::path lnk_path = desktop_dir / L"LiteShell.lnk";
+    std::error_code ec;
+    if (!std::filesystem::exists(lnk_path, ec)) {
+        return;
+    }
+
+    if (IsManagedSwitchShortcutFile(lnk_path)) {
+        (void)::DeleteFileW(lnk_path.c_str());
+    }
 }
 
 } // namespace liteshell::watchdog

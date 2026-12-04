@@ -38,6 +38,8 @@ param(
 
     [string]$CallerLocalAppData = "",
 
+    [string]$CallerDesktopDir = "",
+
     [switch]$RelocatedElevated
 )
 
@@ -105,6 +107,10 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
         if (-not [string]::IsNullOrWhiteSpace($CallerLocalAppData)) {
             [void]$relaunchParts.Add("-CallerLocalAppData")
             [void]$relaunchParts.Add((Format-QuotedPsArg -Value $CallerLocalAppData))
+        }
+        if (-not [string]::IsNullOrWhiteSpace($CallerDesktopDir)) {
+            [void]$relaunchParts.Add("-CallerDesktopDir")
+            [void]$relaunchParts.Add((Format-QuotedPsArg -Value $CallerDesktopDir))
         }
         if ($RelocatedElevated) {
             [void]$relaunchParts.Add("-RelocatedElevated")
@@ -241,6 +247,11 @@ if ([string]::IsNullOrWhiteSpace($CallerSid)) {
     if ([string]::IsNullOrWhiteSpace($CallerLocalAppData) -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
         $CallerLocalAppData = $env:LOCALAPPDATA
     }
+    if ([string]::IsNullOrWhiteSpace($CallerDesktopDir)) {
+        try {
+            $CallerDesktopDir = [Environment]::GetFolderPath("Desktop")
+        } catch {}
+    }
 }
 
 # -----------------------------------------------------------------------------
@@ -277,6 +288,10 @@ if (-not $isAdmin) {
     if (-not [string]::IsNullOrWhiteSpace($CallerLocalAppData)) {
         [void]$argParts.Add("-CallerLocalAppData")
         [void]$argParts.Add((Format-QuotedPsArg -Value $CallerLocalAppData))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($CallerDesktopDir)) {
+        [void]$argParts.Add("-CallerDesktopDir")
+        [void]$argParts.Add((Format-QuotedPsArg -Value $CallerDesktopDir))
     }
     [void]$argParts.Add("-RelocatedElevated")
     if ($KeepUserConfig) {
@@ -1074,6 +1089,16 @@ function Clear-LiteShellUserHiveFull {
             if ($null -ne $runKey) { $runKey.Dispose() }
         }
     }
+
+    # 2b. Per-user ARP Uninstall entry (if installed in non-elevated user directory)
+    try {
+        $uArp = $UserRoot.OpenSubKey("Software\Microsoft\Windows\CurrentVersion\Uninstall\LiteShell", $false)
+        if ($null -ne $uArp) {
+            $uArp.Dispose()
+            $UserRoot.DeleteSubKeyTree("Software\Microsoft\Windows\CurrentVersion\Uninstall\LiteShell", $false)
+            Write-Host "[Uninstall] Removed '$HiveLabel\Software\Microsoft\Windows\CurrentVersion\Uninstall\LiteShell'." -ForegroundColor Green
+        }
+    } catch {}
 
     # 3. Directory\shell & Drive\shell verbs
     Clear-LiteShellDirectoryAndDriveVerbs -UserRoot $UserRoot -HiveLabel $HiveLabel -AnyAssocChanged $AnyAssocChanged
@@ -2055,6 +2080,23 @@ try {
 
     Clear-MachineShellPrograms -TargetDeployDir $DeployDir
 
+    # 4b-2. Remove ARP Uninstall registration (Windows Settings / Control Panel / Geek Uninstaller)
+    foreach ($view in @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32)) {
+        $hklmArp = $null
+        try {
+            $hklmArp = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+            $arpSub = $hklmArp.OpenSubKey("SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LiteShell", $false)
+            if ($null -ne $arpSub) {
+                $arpSub.Dispose()
+                $hklmArp.DeleteSubKeyTree("SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LiteShell", $false)
+                Write-Host "[Uninstall] Removed HKLM ($view) Uninstall\LiteShell entry." -ForegroundColor Green
+            }
+        } catch {
+        } finally {
+            if ($null -ne $hklmArp) { $hklmArp.Dispose() }
+        }
+    }
+
     if ($anyAssocChanged) {
         [LiteShellUninstallWin32]::NotifyAssociationsChanged()
     }
@@ -2200,6 +2242,153 @@ try {
             Clear-ReadOnlyAttributesRecursively -PathToClear $roamingLs
             Remove-Item -LiteralPath $roamingLs -Recurse -Force -ErrorAction SilentlyContinue
             Write-Host "[Uninstall] Removed '$roamingLs'." -ForegroundColor Green
+        }
+    }
+
+    # 4e-2. Desktop & Start Menu Shortcut Cleanup
+    $desktopRoots = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+    $startMenuProgramsRoots = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+
+    $curDesktop = ""
+    $curPrograms = ""
+    try { $curDesktop = [Environment]::GetFolderPath("Desktop") } catch {}
+    try { $curPrograms = [Environment]::GetFolderPath("Programs") } catch {}
+
+    foreach ($d in @($CallerDesktopDir, $curDesktop)) {
+        $nd = Normalize-FullPath -PathValue $d
+        if (-not [string]::IsNullOrWhiteSpace($nd)) {
+            [void]$desktopRoots.Add($nd)
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($curPrograms)) {
+        $np = Normalize-FullPath -PathValue $curPrograms
+        if (-not [string]::IsNullOrWhiteSpace($np)) {
+            [void]$startMenuProgramsRoots.Add($np)
+        }
+    }
+    foreach ($roamingRoot in $roamingRoots) {
+        if (-not [string]::IsNullOrWhiteSpace($roamingRoot)) {
+            $candProg = Normalize-FullPath -PathValue (Join-Path $roamingRoot "Microsoft\Windows\Start Menu\Programs")
+            if (-not [string]::IsNullOrWhiteSpace($candProg)) {
+                [void]$startMenuProgramsRoots.Add($candProg)
+            }
+        }
+    }
+    foreach ($profDir in $profileRoots) {
+        foreach ($relDesk in @("Desktop", "OneDrive\Desktop")) {
+            $candDesk = Normalize-FullPath -PathValue (Join-Path $profDir $relDesk)
+            if (-not [string]::IsNullOrWhiteSpace($candDesk)) {
+                [void]$desktopRoots.Add($candDesk)
+            }
+        }
+    }
+    foreach ($profSid in @($CallerSid, $interactiveSid)) {
+        if ([string]::IsNullOrWhiteSpace($profSid) -or ($profSid -notmatch "^S-1-5-21-[\d-]+$")) {
+            continue
+        }
+        $profDirForSid = ""
+        $profRegPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$profSid"
+        if (Test-Path -LiteralPath $profRegPath) {
+            $profProp = Get-ItemProperty -LiteralPath $profRegPath -Name "ProfileImagePath" -ErrorAction SilentlyContinue
+            if ($null -ne $profProp -and -not [string]::IsNullOrWhiteSpace($profProp.ProfileImagePath)) {
+                $profDirForSid = [Environment]::ExpandEnvironmentVariables([string]$profProp.ProfileImagePath)
+            }
+        }
+        try {
+            $usersHive = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+                [Microsoft.Win32.RegistryHive]::Users,
+                [Microsoft.Win32.RegistryView]::Registry64
+            )
+            try {
+                $usfKey = $usersHive.OpenSubKey("$profSid\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", $false)
+                if ($null -ne $usfKey) {
+                    try {
+                        foreach ($pair in @(@("Desktop", $desktopRoots), @("Programs", $startMenuProgramsRoots))) {
+                            $raw = $usfKey.GetValue($pair[0], $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                            if ($null -ne $raw -and -not [string]::IsNullOrWhiteSpace([string]$raw)) {
+                                $val = [string]$raw
+                                if (-not [string]::IsNullOrWhiteSpace($profDirForSid)) {
+                                    $val = $val -ireplace "%USERPROFILE%", $profDirForSid
+                                }
+                                $val = Normalize-FullPath -PathValue ([Environment]::ExpandEnvironmentVariables($val))
+                                if (-not [string]::IsNullOrWhiteSpace($val)) {
+                                    [void]$pair[1].Add($val)
+                                }
+                            }
+                        }
+                    } finally {
+                        $usfKey.Dispose()
+                    }
+                }
+            } finally {
+                $usersHive.Dispose()
+            }
+        } catch {}
+    }
+
+    $wshCleanup = $null
+    try {
+        $wshCleanup = New-Object -ComObject WScript.Shell
+    } catch {
+        $wshCleanup = $null
+    }
+    try {
+        foreach ($deskRoot in $desktopRoots) {
+            if ([string]::IsNullOrWhiteSpace($deskRoot) -or -not (Test-Path -LiteralPath $deskRoot -PathType Container)) {
+                continue
+            }
+            $deskLnk = Join-Path $deskRoot "LiteShell.lnk"
+            if (-not (Test-Path -LiteralPath $deskLnk -PathType Leaf)) {
+                continue
+            }
+            $isManagedLnk = $false
+            if ($null -ne $wshCleanup) {
+                $sc = $null
+                try {
+                    $sc = $wshCleanup.CreateShortcut($deskLnk)
+                    $scTarget = if ($null -ne $sc.TargetPath) { [string]$sc.TargetPath } else { "" }
+                    $scArgs = if ($null -ne $sc.Arguments) { [string]$sc.Arguments } else { "" }
+                    if (($scTarget -imatch "LiteShell\.Watchdog\.exe|LiteShell\.Host\.exe") -or
+                        ($scArgs -imatch "--switch-to-liteshell")) {
+                        $isManagedLnk = $true
+                    }
+                } catch {
+                    $isManagedLnk = $false
+                } finally {
+                    if ($null -ne $sc) {
+                        [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sc)
+                    }
+                }
+            } else {
+                $isManagedLnk = $true
+            }
+            if ($isManagedLnk) {
+                Remove-Item -LiteralPath $deskLnk -Force -ErrorAction SilentlyContinue
+                Write-Host "[Uninstall] Removed desktop shortcut '$deskLnk'." -ForegroundColor Green
+            }
+        }
+
+        foreach ($progRoot in $startMenuProgramsRoots) {
+            if ([string]::IsNullOrWhiteSpace($progRoot) -or -not (Test-Path -LiteralPath $progRoot -PathType Container)) {
+                continue
+            }
+            $smDir = Join-Path $progRoot "LiteShell"
+            if (-not (Test-Path -LiteralPath $smDir -PathType Container)) {
+                continue
+            }
+            $smLnk = Join-Path $smDir "LiteShell.lnk"
+            if (Test-Path -LiteralPath $smLnk -PathType Leaf) {
+                Remove-Item -LiteralPath $smLnk -Force -ErrorAction SilentlyContinue
+            }
+            $remaining = @(Get-ChildItem -LiteralPath $smDir -Force -ErrorAction SilentlyContinue)
+            if ($remaining.Count -eq 0) {
+                Remove-Item -LiteralPath $smDir -Force -ErrorAction SilentlyContinue
+                Write-Host "[Uninstall] Removed Start Menu folder '$smDir'." -ForegroundColor Green
+            }
+        }
+    } finally {
+        if ($null -ne $wshCleanup) {
+            [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wshCleanup)
         }
     }
 

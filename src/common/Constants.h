@@ -91,6 +91,7 @@ inline constexpr wchar_t kArgInstall[] = L"--install";
 inline constexpr wchar_t kArgUninstall[] = L"--uninstall";
 inline constexpr wchar_t kArgRestoreExplorer[] = L"--restore-explorer";
 inline constexpr wchar_t kArgNoLaunch[] = L"--no-launch";
+inline constexpr wchar_t kArgSwitchToLiteShell[] = L"--switch-to-liteshell";
 
 // ============================================================================
 // Startup Execution Pipeline Volatile Session Keys
