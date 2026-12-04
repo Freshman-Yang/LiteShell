@@ -2450,47 +2450,38 @@ void ThumbnailPeekFlyout::CloseCardWindow(size_t card_index) {
 
     const HWND target_hwnd = cards_[card_index].instance.hwnd;
     StopLiveWindowPeek();
-    SendCloseToWindowSafe(target_hwnd);
-    RemoveCachedSnapshot(target_hwnd);
 
-    if (cards_[card_index].dwm_thumbnail != nullptr) {
-        ::DwmUnregisterThumbnail(cards_[card_index].dwm_thumbnail);
-        cards_[card_index].dwm_thumbnail = nullptr;
-    }
-    cards_.erase(cards_.begin() + static_cast<ptrdiff_t>(card_index));
-    current_group_.instances.erase(
-        std::remove_if(
-            current_group_.instances.begin(),
-            current_group_.instances.end(),
-            [target_hwnd](const TrackedWindowInstance& inst) { return inst.hwnd == target_hwnd; }),
-        current_group_.instances.end());
-
-    if (cards_.empty()) {
-        DismissImmediately();
+    if (!target_hwnd || !::IsWindow(target_hwnd)) {
+        OnTrackedWindowsChanged();
         return;
     }
 
-    hovered_card_index_.reset();
-    hovered_close_button_ = false;
-    RebuildCardsAndThumbnails();
-    PaintFlyoutFrame();
+    // Do not eagerly remove the card or dismiss the flyout before the window actually closes:
+    // OnTrackedWindowsChanged() removes the card (and dismisses if empty) once WindowTracker
+    // observes real destruction/hide, matching native Windows 11 Taskbar.dll so windows that
+    // intercept SC_CLOSE with a confirmation prompt keep their preview card visible.
+    SendCloseToWindowSafe(target_hwnd);
 }
 
 void ThumbnailPeekFlyout::SendCloseToWindowSafe(HWND hwnd) noexcept {
     if (!hwnd || !::IsWindow(hwnd)) {
         return;
     }
-    // Use non-blocking timeout message sending to prevent hung windows from freezing UI
-    DWORD_PTR result = 0;
-    if (::SendMessageTimeoutW(
-            hwnd,
-            WM_SYSCOMMAND,
-            SC_CLOSE,
-            0,
-            SMTO_ABORTIFHUNG | SMTO_NORMAL,
-            120,
-            &result) == 0) {
-        ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    // Match native Windows 11 Taskbar.dll (CTaskListWnd::_ProcessMenuCloseWindowSync):
+    // SetForegroundWindow on non-cloaked targets brings un-minimized occluded windows forward
+    // immediately for confirmation prompts without restoring minimized windows (no flash for
+    // background apps like MATLAB), then post SC_CLOSE asynchronously to avoid UI stalls or
+    // double-posting WM_CLOSE when a modal confirmation dialog blocks inside SC_CLOSE.
+    if (!os::ShellHooks::IsWindowCloaked(hwnd)) {
+        DWORD target_pid = 0;
+        ::GetWindowThreadProcessId(hwnd, &target_pid);
+        if (target_pid != 0) {
+            (void)::AllowSetForegroundWindow(target_pid);
+        }
+        (void)::SetForegroundWindow(hwnd);
+    }
+    if (!::PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0)) {
+        (void)::PostMessageW(hwnd, WM_CLOSE, 0, 0);
     }
 }
 
