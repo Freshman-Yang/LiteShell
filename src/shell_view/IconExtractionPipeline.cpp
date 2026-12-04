@@ -1,3 +1,4 @@
+#include "os/system/DriveStorageUtils.h"
 #include "shell_view/IconExtractionPipeline.h"
 #include "common/Hash.h"
 #include "common/I18n.h"
@@ -1059,9 +1060,12 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
         std::shared_ptr<AsyncLifetime> lifetime;
         bool timer_armed = false;
         bool global_update = false;
+        DWORD drive_arrival_mask = 0;
+        DWORD drive_removal_mask = 0;
+        bool drive_media_change = false;
         std::vector<std::wstring> pending_paths;
         std::unordered_set<uint64_t> pending_hashes;
-    } wctx{this, async_lifetime_, false, false, {}, {}};
+    } wctx{this, async_lifetime_, false, false, 0, 0, false, {}, {}};
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -1096,7 +1100,23 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
                     if (::SHGetPathFromIDListEx(ppidl[0], path_buf, MAX_PATH, GPFIDL_DEFAULT) != FALSE &&
                         path_buf[0] != L'\0') {
                         std::wstring changed_path(path_buf);
-                        if (EndsWithIgnoreCaseW(changed_path, L"\\desktop.ini")) {
+                        if ((event_id & (SHCNE_DRIVEADD | SHCNE_DRIVEREMOVED |
+                                         SHCNE_MEDIAINSERTED | SHCNE_MEDIAREMOVED)) != 0) {
+                            const wchar_t letter = os::DriveStorageUtils::TryExtractDriveLetter(changed_path);
+                            if (letter >= L'A' && letter <= L'Z') {
+                                const DWORD bit = (1u << (letter - L'A'));
+                                if ((event_id & (SHCNE_DRIVEADD | SHCNE_MEDIAINSERTED)) != 0) {
+                                    ctx->drive_arrival_mask |= bit;
+                                }
+                                if ((event_id & (SHCNE_DRIVEREMOVED | SHCNE_MEDIAREMOVED)) != 0) {
+                                    ctx->drive_removal_mask |= bit;
+                                }
+                                if ((event_id & (SHCNE_MEDIAINSERTED | SHCNE_MEDIAREMOVED)) != 0) {
+                                    ctx->drive_media_change = true;
+                                }
+                                add_path(std::wstring{letter, L':', L'\\'});
+                            }
+                        } else if (EndsWithIgnoreCaseW(changed_path, L"\\desktop.ini")) {
                             const size_t sep = changed_path.find_last_of(L"\\/");
                             if (sep != std::wstring::npos && sep > 0) {
                                 add_path(changed_path.substr(0, sep));
@@ -1109,7 +1129,9 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
                 ::SHChangeNotification_Unlock(lock);
             }
 
-            if ((ctx->global_update || !ctx->pending_paths.empty()) && !ctx->timer_armed) {
+            if ((ctx->global_update || !ctx->pending_paths.empty() ||
+                 ctx->drive_arrival_mask != 0 || ctx->drive_removal_mask != 0) &&
+                !ctx->timer_armed) {
                 ctx->timer_armed = true;
                 ::SetTimer(hwnd, kTimerDebounce, 80, nullptr);
             }
@@ -1119,22 +1141,38 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
             ::KillTimer(hwnd, kTimerDebounce);
             ctx->timer_armed = false;
             const bool is_global = ctx->global_update;
+            const DWORD arrival_mask = ctx->drive_arrival_mask;
+            const DWORD removal_mask = ctx->drive_removal_mask;
+            const bool is_media = ctx->drive_media_change;
             std::vector<std::wstring> batch = std::move(ctx->pending_paths);
             ctx->global_update = false;
+            ctx->drive_arrival_mask = 0;
+            ctx->drive_removal_mask = 0;
+            ctx->drive_media_change = false;
             ctx->pending_paths.clear();
             ctx->pending_hashes.clear();
 
             if (ctx->pipeline != nullptr &&
                 !ctx->pipeline->shell_notify_stop_.load(std::memory_order_acquire) &&
                 ctx->pipeline->event_bus_ != nullptr &&
-                (is_global || !batch.empty())) {
+                (is_global || !batch.empty() || arrival_mask != 0 || removal_mask != 0)) {
                 IconExtractionPipeline* pipe = ctx->pipeline;
                 auto lifetime = ctx->lifetime;
                 pipe->event_bus_->PostCallbackToMainThread(
-                    [pipe, lifetime, is_global, paths = std::move(batch)]() mutable {
+                    [pipe, lifetime, is_global, arrival_mask, removal_mask, is_media,
+                     paths = std::move(batch)]() mutable {
                         if (!lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
                             !pipe->initialized_.load(std::memory_order_acquire)) {
                             return;
+                        }
+                        const DWORD touched_drives = arrival_mask | removal_mask;
+                        if (touched_drives != 0) {
+                            for (int i = 0; i < 26; ++i) {
+                                if ((touched_drives & (1u << i)) != 0) {
+                                    os::DriveStorageUtils::InvalidateCachedDriveInfo(
+                                        static_cast<wchar_t>(L'A' + i));
+                                }
+                            }
                         }
                         if (is_global) {
                             std::vector<uint64_t> all_keys;
@@ -1159,11 +1197,15 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
                             if (pipe->event_bus_ != nullptr) {
                                 pipe->event_bus_->Publish(events::ShellItemIconChangedEvent{});
                             }
-                        } else {
+                        } else if (!paths.empty()) {
                             pipe->InvalidatePaths(paths);
                             if (pipe->event_bus_ != nullptr) {
                                 pipe->event_bus_->Publish(events::ShellItemIconChangedEvent{std::move(paths)});
                             }
+                        }
+                        if (touched_drives != 0 && pipe->event_bus_ != nullptr) {
+                            pipe->event_bus_->Publish(events::ShellDriveTopologyChangedEvent{
+                                arrival_mask, removal_mask, is_media});
                         }
                     });
             }
@@ -1194,7 +1236,8 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
         notify_id = ::SHChangeNotifyRegister(
             msg_hwnd,
             SHCNRF_ShellLevel | SHCNRF_NewDelivery,
-            SHCNE_UPDATEITEM | SHCNE_UPDATEDIR | SHCNE_ATTRIBUTES | SHCNE_UPDATEIMAGE,
+            SHCNE_UPDATEITEM | SHCNE_UPDATEDIR | SHCNE_ATTRIBUTES | SHCNE_UPDATEIMAGE |
+                SHCNE_DRIVEADD | SHCNE_DRIVEREMOVED | SHCNE_MEDIAINSERTED | SHCNE_MEDIAREMOVED,
             kMsgShellChange,
             1,
             &entry);

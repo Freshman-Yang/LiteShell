@@ -20,6 +20,8 @@ add_library(LiteShell.OS STATIC
     system/ProcessLauncher.cpp
     system/FileSystemUtils.h
     system/FileSystemUtils.cpp
+    system/DriveStorageUtils.h
+    system/DriveStorageUtils.cpp
     system/GlobalMemoryGuard.h
     system/GlobalMemoryGuard.cpp
     system/PowerAndSession.h
@@ -80,6 +82,7 @@ target_link_libraries(LiteShell.OS
         dxva2
         mpr
         cfgmgr32
+        setupapi
         rstrtmgr
         xmllite
         windowsapp

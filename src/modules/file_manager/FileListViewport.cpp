@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/FileListViewport.h"
+#include "os/system/DriveStorageUtils.h"
 #include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "ui/controls/ItemCheckboxPainter.h"
 #include "modules/file_manager/TabBarController.h"
@@ -1717,6 +1718,28 @@ void FileListViewport::OnPaintOverlay(const ui::PaintContext& ctx) {
             hint_text = is_en ? L"The specified folder does not exist." : ZhUiC(L"无法找到指定的路径");
             hint_glyph = FluentIconGlyph::ErrorBadge;
             glyph_role = ThemeBrushRole::Danger;
+        } else if (snapshot_ && snapshot_->status == EnumerationStatus::IoError) {
+            const DWORD io_err = static_cast<DWORD>(snapshot_->win32_error_code);
+            const wchar_t drv = os::DriveStorageUtils::TryExtractDriveLetter(snapshot_->folder_path);
+            if (io_err == ERROR_NOT_READY ||
+                io_err == ERROR_NO_MEDIA_IN_DRIVE ||
+                io_err == ERROR_MEDIA_CHANGED) {
+                if (drv >= L'A' && drv <= L'Z') {
+                    hint_text = is_en
+                        ? (std::wstring(L"Please insert a disc into drive (") + drv + L":).")
+                        : (std::wstring(ZhUi(L"请将光盘插入驱动器 (")) + drv + L":)");
+                } else {
+                    hint_text = is_en ? L"Please insert a disc." : ZhUiC(L"请插入光盘");
+                }
+                hint_glyph = FluentIconGlyph::OpticalDisc;
+                glyph_role = ThemeBrushRole::TextDisabled;
+            } else {
+                hint_text = is_en
+                    ? L"This drive or folder is currently unavailable."
+                    : ZhUiC(L"当前无法访问此驱动器或文件夹");
+                hint_glyph = FluentIconGlyph::ErrorBadge;
+                glyph_role = ThemeBrushRole::Danger;
+            }
         } else if (snapshot_ && snapshot_->is_search_result) {
             hint_text = is_en ? L"No items match your search." : ZhUiC(L"未找到匹配项");
             hint_glyph = FluentIconGlyph::Search;
@@ -3758,7 +3781,8 @@ RectF FileListViewport::ComputeInlineRenameEditBoundsLocal(size_t display_index)
 
 bool FileListViewport::BeginInlineRenameFocusedItem() {
     CancelSlowRenameTimer();
-    if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->GetVisibleCount() == 0) {
+    if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume ||
+        snapshot_->GetVisibleCount() == 0) {
         return false;
     }
     if ((!focused_display_index_.has_value() ||
@@ -3815,7 +3839,8 @@ bool FileListViewport::BeginInlineRenameFocusedItem() {
 }
 
 void FileListViewport::CreateNewFolderInCurrentDirectory() {
-    if (!snapshot_ || snapshot_->is_zip_archive_view || file_op_engine_ == nullptr) {
+    if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume ||
+        file_op_engine_ == nullptr) {
         return;
     }
     std::wstring dir = snapshot_->folder_path;
@@ -3850,7 +3875,8 @@ void FileListViewport::CreateNewFolderInCurrentDirectory() {
 }
 
 void FileListViewport::CreateNewFileInCurrentDirectory(std::wstring default_file_name) {
-    if (!snapshot_ || snapshot_->is_zip_archive_view || file_op_engine_ == nullptr || default_file_name.empty()) {
+    if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume ||
+        file_op_engine_ == nullptr || default_file_name.empty()) {
         return;
     }
     std::wstring dir = snapshot_->folder_path;
@@ -3882,7 +3908,7 @@ void FileListViewport::CreateNewFileInCurrentDirectory(std::wstring default_file
 }
 
 void FileListViewport::LaunchNewShortcutWizardInCurrentDirectory() {
-    if (!snapshot_ || snapshot_->is_zip_archive_view) {
+    if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume) {
         return;
     }
     std::wstring dir = os::FileSystemUtils::StripExtendedLengthPrefix(snapshot_->folder_path);
@@ -3906,7 +3932,7 @@ void FileListViewport::LaunchNewShortcutWizardInCurrentDirectory() {
 
 std::vector<ui::PopupMenuItem> FileListViewport::BuildNewItemMenuItems() {
     if (context_menu_host_ == nullptr || !snapshot_ || snapshot_->is_zip_archive_view ||
-        snapshot_->is_search_result) {
+        snapshot_->is_read_only_volume || snapshot_->is_search_result) {
         return {};
     }
     std::wstring dir = os::FileSystemUtils::StripExtendedLengthPrefix(snapshot_->folder_path);
@@ -3934,6 +3960,9 @@ void FileListViewport::CopySelectedToClipboard(bool is_cut) {
     if (file_op_engine_ == nullptr) {
         return;
     }
+    if (is_cut && snapshot_ && snapshot_->is_read_only_volume) {
+        return;
+    }
     const auto paths = GetSelectedPaths();
     if (!paths.empty()) {
         if (snapshot_ && snapshot_->is_zip_archive_view) {
@@ -3956,7 +3985,8 @@ void FileListViewport::CopySelectedToClipboard(bool is_cut) {
 }
 
 void FileListViewport::PasteFromClipboardIntoCurrentDirectory() {
-    if (!snapshot_ || snapshot_->is_zip_archive_view || file_op_engine_ == nullptr) {
+    if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume ||
+        file_op_engine_ == nullptr) {
         return;
     }
     std::wstring dir = snapshot_->folder_path;
@@ -4009,7 +4039,8 @@ void FileListViewport::CopyCurrentFolderPathAsQuotedText() {
 }
 
 void FileListViewport::DeleteSelectedItems(bool permanent) {
-    if (!snapshot_ || snapshot_->is_zip_archive_view || file_op_engine_ == nullptr) {
+    if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume ||
+        file_op_engine_ == nullptr) {
         return;
     }
     const auto paths = GetSelectedPaths();
@@ -4582,7 +4613,7 @@ shell_view::DropTargetHitResult FileListViewport::HitTestOleDropTarget(
     if (!snapshot_ || !viewport_) {
         return res;
     }
-    if (snapshot_->is_zip_archive_view) {
+    if (snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume) {
         if (drop_highlighted_index_.has_value()) {
             drop_highlighted_index_.reset();
             Invalidate();

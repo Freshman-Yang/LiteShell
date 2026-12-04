@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/NavigationSidebarView.h"
+#include "os/system/DriveStorageUtils.h"
 #include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "modules/file_manager/DirectoryEnumerator.h"
 #include "modules/file_manager/TabBarController.h"
@@ -39,62 +40,23 @@ constexpr uint64_t kSidebarSubfolderScanTimeoutMs = 2500;
     return upper == sys_letter;
 }
 
-[[nodiscard]] bool TryEjectCdRomDrive(wchar_t drive_letter) noexcept {
-    wchar_t vol_dev[16]{};
-    std::swprintf(vol_dev, std::size(vol_dev), L"\\\\.\\%c:", drive_letter);
-    HANDLE hVol = ::CreateFileW(
-        vol_dev,
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr,
-        OPEN_EXISTING,
-        0,
-        nullptr);
-    if (hVol == INVALID_HANDLE_VALUE) {
-        hVol = ::CreateFileW(
-            vol_dev,
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr,
-            OPEN_EXISTING,
-            0,
-            nullptr);
+[[nodiscard]] FluentIconGlyph ResolveSidebarDriveGlyph(
+    UINT dtype,
+    wchar_t drive_letter) noexcept {
+    if (dtype == DRIVE_REMOTE) {
+        return FluentIconGlyph::NetworkGlobe;
     }
-    if (hVol == INVALID_HANDLE_VALUE) {
-        return false;
+    if (dtype == DRIVE_CDROM) {
+        return FluentIconGlyph::OpticalDisc;
     }
-
-    DWORD bytes_ret = 0;
-    const bool locked =
-        (::DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &bytes_ret, nullptr) != FALSE);
-    if (locked) {
-        (void)::DeviceIoControl(hVol, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &bytes_ret, nullptr);
+    if (dtype == DRIVE_REMOVABLE) {
+        return FluentIconGlyph::UsbDrive;
     }
-    PREVENT_MEDIA_REMOVAL pmr{};
-    pmr.PreventMediaRemoval = FALSE;
-    (void)::DeviceIoControl(
-        hVol,
-        IOCTL_STORAGE_MEDIA_REMOVAL,
-        &pmr,
-        sizeof(pmr),
-        nullptr,
-        0,
-        &bytes_ret,
-        nullptr);
-    const BOOL ejected = ::DeviceIoControl(
-        hVol,
-        IOCTL_STORAGE_EJECT_MEDIA,
-        nullptr,
-        0,
-        nullptr,
-        0,
-        &bytes_ret,
-        nullptr);
-    if (locked) {
-        (void)::DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &bytes_ret, nullptr);
+    const auto media = os::DriveStorageUtils::GetDriveMediaKindCached(drive_letter);
+    if (media == os::DriveMediaKind::RemovableUsb) {
+        return FluentIconGlyph::UsbDrive;
     }
-    ::CloseHandle(hVol);
-    return ejected != FALSE;
+    return FluentIconGlyph::HardDrive;
 }
 
 [[nodiscard]] std::wstring QueryKnownFolderSafe(const KNOWNFOLDERID& rfid) {
@@ -160,163 +122,6 @@ constexpr uint64_t kSidebarSubfolderScanTimeoutMs = 2500;
         return true;
     }
     return (anc.back() == L'\\') || (cand[anc.size()] == L'\\');
-}
-
-[[nodiscard]] bool TryEjectViaCfgMgr32(
-    wchar_t drive_letter,
-    ThisPcDrivesView::DriveEjectVetoInfo* out_veto) {
-    if (out_veto != nullptr) {
-        *out_veto = {};
-        FILETIME ft{};
-        ::GetSystemTimeAsFileTime(&ft);
-        ULARGE_INTEGER uli{};
-        uli.LowPart = ft.dwLowDateTime;
-        uli.HighPart = ft.dwHighDateTime;
-        out_veto->eject_start_ft = uli.QuadPart;
-    }
-    wchar_t vol_dev[16]{};
-    std::swprintf(vol_dev, std::size(vol_dev), L"\\\\.\\%c:", drive_letter);
-    HANDLE hVol = ::CreateFileW(
-        vol_dev,
-        0,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr,
-        OPEN_EXISTING,
-        0,
-        nullptr);
-    if (hVol == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
-    STORAGE_DEVICE_NUMBER sdn{};
-    DWORD bytes_ret = 0;
-    const BOOL got_sdn = ::DeviceIoControl(
-        hVol,
-        IOCTL_STORAGE_GET_DEVICE_NUMBER,
-        nullptr,
-        0,
-        &sdn,
-        sizeof(sdn),
-        &bytes_ret,
-        nullptr);
-    ::CloseHandle(hVol);
-    if (!got_sdn) {
-        return false;
-    }
-
-    HDEVINFO hDevInfo = ::SetupDiGetClassDevsW(
-        &GUID_DEVINTERFACE_DISK,
-        nullptr,
-        nullptr,
-        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
-    if (hDevInfo == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
-    DEVINST target_devinst = 0;
-    SP_DEVICE_INTERFACE_DATA if_data{};
-    if_data.cbSize = sizeof(if_data);
-
-    for (DWORD idx = 0; ::SetupDiEnumDeviceInterfaces(hDevInfo, nullptr, &GUID_DEVINTERFACE_DISK, idx, &if_data); ++idx) {
-        DWORD req_size = 0;
-        (void)::SetupDiGetDeviceInterfaceDetailW(hDevInfo, &if_data, nullptr, 0, &req_size, nullptr);
-        if (req_size == 0 || req_size > 4096) {
-            continue;
-        }
-        std::vector<uint8_t> detail_buf(req_size, 0);
-        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(detail_buf.data());
-        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
-
-        SP_DEVINFO_DATA dev_info{};
-        dev_info.cbSize = sizeof(dev_info);
-        if (!::SetupDiGetDeviceInterfaceDetailW(hDevInfo, &if_data, detail, req_size, nullptr, &dev_info)) {
-            continue;
-        }
-
-        HANDLE hDisk = ::CreateFileW(
-            detail->DevicePath,
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr,
-            OPEN_EXISTING,
-            0,
-            nullptr);
-        if (hDisk == INVALID_HANDLE_VALUE) {
-            continue;
-        }
-        STORAGE_DEVICE_NUMBER disk_sdn{};
-        const BOOL disk_ok = ::DeviceIoControl(
-            hDisk,
-            IOCTL_STORAGE_GET_DEVICE_NUMBER,
-            nullptr,
-            0,
-            &disk_sdn,
-            sizeof(disk_sdn),
-            &bytes_ret,
-            nullptr);
-        ::CloseHandle(hDisk);
-
-        if (disk_ok && disk_sdn.DeviceNumber == sdn.DeviceNumber && disk_sdn.DeviceType == sdn.DeviceType) {
-            target_devinst = dev_info.DevInst;
-            break;
-        }
-    }
-    ::SetupDiDestroyDeviceInfoList(hDevInfo);
-
-    if (target_devinst == 0) {
-        return false;
-    }
-
-    // Walk up at most 3 parent nodes to find the removable USB parent DEVINST
-    DEVINST eject_inst = target_devinst;
-    DEVINST cur = target_devinst;
-    for (int depth = 0; depth < 3; ++depth) {
-        ULONG status = 0;
-        ULONG problem = 0;
-        DWORD caps = 0;
-        ULONG len = sizeof(caps);
-        if (::CM_Get_DevNode_Registry_PropertyW(cur, CM_DRP_CAPABILITIES, nullptr, &caps, &len, 0) == CR_SUCCESS &&
-            (caps & CM_DEVCAP_REMOVABLE) != 0 &&
-            ::CM_Get_DevNode_Status(&status, &problem, cur, 0) == CR_SUCCESS) {
-            eject_inst = cur;
-            break;
-        }
-        DEVINST parent = 0;
-        if (::CM_Get_Parent(&parent, cur, 0) != CR_SUCCESS || parent == 0) {
-            break;
-        }
-        cur = parent;
-    }
-
-    if (out_veto != nullptr) {
-        wchar_t id_buf[MAX_PATH]{};
-        if (::CM_Get_Device_IDW(eject_inst, id_buf, MAX_PATH, 0) == CR_SUCCESS && id_buf[0] != L'\0') {
-            out_veto->target_device_instance_id = id_buf;
-        }
-        id_buf[0] = L'\0';
-        if (::CM_Get_Device_IDW(target_devinst, id_buf, MAX_PATH, 0) == CR_SUCCESS && id_buf[0] != L'\0') {
-            out_veto->disk_device_instance_id = id_buf;
-        }
-    }
-
-    PNP_VETO_TYPE veto_type = PNP_VetoTypeUnknown;
-    wchar_t veto_name[MAX_PATH]{};
-    const CONFIGRET cr = ::CM_Request_Device_EjectW(
-        eject_inst,
-        &veto_type,
-        veto_name,
-        MAX_PATH,
-        0);
-    if (cr == CR_SUCCESS && veto_type == PNP_VetoTypeUnknown) {
-        return true;
-    }
-    if (out_veto != nullptr && veto_type != PNP_VetoTypeUnknown) {
-        out_veto->veto_type = static_cast<uint32_t>(veto_type);
-        if (veto_name[0] != L'\0') {
-            out_veto->veto_name = veto_name;
-        }
-    }
-    return false;
 }
 
 [[nodiscard]] std::wstring ResolveQuickAccessDisplayName(std::wstring_view path) {
@@ -683,9 +488,7 @@ void NavigationSidebarView::RebuildVisibleEntries() {
                 drive_entry.is_loading = drv_loading;
                 drive_entry.display_name = std::move(label);
                 drive_entry.target_path = root_path;
-                drive_entry.icon_glyph = (dtype == DRIVE_REMOTE)
-                    ? FluentIconGlyph::NetworkGlobe
-                    : FluentIconGlyph::HardDrive;
+                drive_entry.icon_glyph = ResolveSidebarDriveGlyph(dtype, letter);
                 drive_entry.drive_letter = letter;
                 drive_entry.drive_type = dtype;
                 entries_.push_back(std::move(drive_entry));
@@ -849,9 +652,7 @@ void NavigationSidebarView::RequestTreeSubfoldersAsync(
             return;
         }
 
-        const UINT prev_err_mode = ::SetThreadErrorMode(
-            SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX,
-            nullptr);
+        os::ScopedThreadErrorMode err_guard{};
 
         std::vector<TreeChildFolder> children;
         const uint64_t start_tick = ::GetTickCount64();
@@ -908,8 +709,6 @@ void NavigationSidebarView::RequestTreeSubfoldersAsync(
             } while (::FindNextFileW(hFind, &fd) != FALSE);
             ::FindClose(hFind);
         }
-
-        ::SetThreadErrorMode(prev_err_mode, nullptr);
 
         if (!alive->load(std::memory_order_acquire)) {
             return;
@@ -1239,9 +1038,11 @@ shell_view::DropTargetHitResult NavigationSidebarView::HitTestDropTarget(
         }
         if (entry.kind == SidebarItemKind::DriveVolume ||
             entry.kind == SidebarItemKind::TreeDirectory) {
-            res.kind = shell_view::DropEntityKind::SubFolderItem;
-            res.target_path = entry.target_path;
-            res.target_display_name = entry.display_name;
+            if (!os::DriveStorageUtils::IsPathOnReadOnlyVolume(entry.target_path)) {
+                res.kind = shell_view::DropEntityKind::SubFolderItem;
+                res.target_path = entry.target_path;
+                res.target_display_name = entry.display_name;
+            }
             if (entry.has_chevron && !entry.is_expanded) {
                 res.hover_dwell_id =
                     kNavHoverDwellTagPrefix | (ComputeTreeNodeKey(entry.target_path) & 0x00FFFFFFFFFFFFFFULL);
@@ -2375,9 +2176,16 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
             items.push_back(std::move(prop_it));
         }
     } else if (entry.kind == SidebarItemKind::DriveVolume) {
+        const bool is_drive_ejectable =
+            (entry.drive_letter != 0) &&
+            os::DriveStorageUtils::IsDriveEjectableCached(entry.drive_letter);
+        const bool is_drive_read_only =
+            (entry.drive_type == DRIVE_CDROM) ||
+            ((entry.drive_letter != 0) &&
+             os::DriveStorageUtils::IsDriveReadOnlyCached(entry.drive_letter));
+
         // Group 2: Device & quick actions (Eject / Disconnect / Pin to Quick access [fixed & network] / Terminal / Copy path)
-        if ((entry.drive_type == DRIVE_REMOVABLE || entry.drive_type == DRIVE_CDROM) &&
-            entry.drive_letter != 0) {
+        if (is_drive_ejectable) {
             ui::PopupMenuItem eject_it{};
             eject_it.label = is_en ? L"Eject" : ZhUiC(L"弹出");
             eject_it.icon = core::FluentIconGlyph::Eject;
@@ -2444,10 +2252,11 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
 
         // Group 3: Edit (Paste / Rename)
         const bool show_paste =
-            (entry.drive_type != DRIVE_CDROM && file_op != nullptr &&
+            (!is_drive_read_only && file_op != nullptr &&
              shell_view::FileOperationEngine::CanPasteFilesFromClipboard());
         const bool show_rename =
-            (entry.drive_type == DRIVE_FIXED || entry.drive_type == DRIVE_REMOVABLE);
+            ((entry.drive_type == DRIVE_FIXED || entry.drive_type == DRIVE_REMOVABLE) &&
+             !is_drive_read_only);
         if (show_paste || show_rename) {
             items.push_back(ui::PopupMenuItem::Separator());
             if (show_paste) {
@@ -2469,7 +2278,7 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
         // Group 4: Maintenance (Format...)
         if (entry.drive_letter >= L'A' && entry.drive_letter <= L'Z' &&
             entry.drive_type != DRIVE_REMOTE &&
-            entry.drive_type != DRIVE_CDROM &&
+            !is_drive_read_only &&
             !IsSystemDriveLetter(entry.drive_letter)) {
             items.push_back(ui::PopupMenuItem::Separator());
             ui::PopupMenuItem fmt_it{};
@@ -2668,64 +2477,32 @@ void NavigationSidebarView::EjectRemovableDriveAsync(wchar_t drive_letter) {
 
     const auto alive = alive_token_;
     core::EventBus* const ev_bus = event_bus_;
+    const HWND owner_hwnd = (GetHost() != nullptr) ? GetHost()->GetHwnd() : nullptr;
 
-    auto task = [this, alive, ev_bus, drive_letter = upper_letter]() {
+    auto task = [this, alive, ev_bus, owner_hwnd, drive_letter = upper_letter]() {
         if (!alive || !alive->load(std::memory_order_acquire)) {
             return;
         }
         const wchar_t root[4]{drive_letter, L':', L'\\', L'\0'};
         const bool is_cdrom = (::GetDriveTypeW(root) == DRIVE_CDROM);
-        bool ejected = false;
-        ThisPcDrivesView::DriveEjectVetoInfo veto_info{};
+        const bool is_virtual = os::DriveStorageUtils::IsDriveVirtualDiskCached(drive_letter);
 
-        if (is_cdrom) {
-            ejected = TryEjectCdRomDrive(drive_letter);
-        } else {
-            ejected = TryEjectViaCfgMgr32(drive_letter, &veto_info);
+        const os::DriveEjectResult eject_res =
+            os::DriveStorageUtils::TryEjectOrDetachDrive(drive_letter, owner_hwnd);
 
-            if (!ejected) {
-                wchar_t vol_dev[16]{};
-                std::swprintf(vol_dev, std::size(vol_dev), L"\\\\.\\%c:", drive_letter);
-                HANDLE hVol = ::CreateFileW(
-                    vol_dev,
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    nullptr,
-                    OPEN_EXISTING,
-                    0,
-                    nullptr);
-                if (hVol != INVALID_HANDLE_VALUE) {
-                    DWORD bytes_ret = 0;
-                    if (::DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &bytes_ret, nullptr) &&
-                        ::DeviceIoControl(hVol, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &bytes_ret, nullptr)) {
-                        PREVENT_MEDIA_REMOVAL pmr{};
-                        pmr.PreventMediaRemoval = FALSE;
-                        (void)::DeviceIoControl(
-                            hVol,
-                            IOCTL_STORAGE_MEDIA_REMOVAL,
-                            &pmr,
-                            sizeof(pmr),
-                            nullptr,
-                            0,
-                            &bytes_ret,
-                            nullptr);
-                        ejected = (::DeviceIoControl(
-                                       hVol,
-                                       IOCTL_STORAGE_EJECT_MEDIA,
-                                       nullptr,
-                                       0,
-                                       nullptr,
-                                       0,
-                                       &bytes_ret,
-                                       nullptr) != FALSE);
-                    }
-                    ::CloseHandle(hVol);
-                }
-            }
+        if (eject_res.user_cancelled) {
+            return;
         }
 
+        ThisPcDrivesView::DriveEjectVetoInfo veto_info{};
+        veto_info.eject_start_ft = eject_res.veto.eject_start_ft;
+        veto_info.target_device_instance_id = eject_res.veto.target_device_instance_id;
+        veto_info.disk_device_instance_id = eject_res.veto.disk_device_instance_id;
+        veto_info.veto_type = eject_res.veto.veto_type;
+        veto_info.veto_name = eject_res.veto.veto_name;
+
         std::wstring blocker_app;
-        if (!ejected) {
+        if (!eject_res.succeeded && eject_res.is_in_use_error) {
             const auto blockers =
                 ThisPcDrivesView::DiagnoseDriveEjectBlockers(drive_letter, veto_info);
             const bool is_en_join = (I18n::GetLanguage() == Language::EnUS);
@@ -2745,10 +2522,10 @@ void NavigationSidebarView::EjectRemovableDriveAsync(wchar_t drive_letter) {
         if (ev_bus != nullptr) {
             const bool is_en = (I18n::GetLanguage() == Language::EnUS);
             events::ShowMiniOsdEvent osd{};
-            osd.kind = ejected ? events::MiniOsdKind::ToastWarning : events::MiniOsdKind::ToastError;
+            osd.kind = eject_res.succeeded ? events::MiniOsdKind::ToastWarning : events::MiniOsdKind::ToastError;
             osd.durationMs = 3500;
-            if (ejected) {
-                if (is_cdrom) {
+            if (eject_res.succeeded) {
+                if (is_cdrom || is_virtual) {
                     osd.messageText = is_en
                         ? (std::wstring(L"Ejected drive (") + drive_letter + L":)")
                         : (std::wstring(ZhUi(L"已弹出驱动器 (")) + drive_letter + L":)");
@@ -2761,10 +2538,14 @@ void NavigationSidebarView::EjectRemovableDriveAsync(wchar_t drive_letter) {
                 osd.messageText = is_en
                     ? (L"Cannot eject: Device is in use by " + blocker_app)
                     : (std::wstring(ZhUi(L"无法弹出：设备正被 ")) + blocker_app + std::wstring(ZhUi(L" 占用")));
-            } else {
+            } else if (eject_res.is_in_use_error) {
                 osd.messageText = is_en
                     ? (std::wstring(L"Cannot eject: Drive (") + drive_letter + L":) is currently in use")
                     : (std::wstring(ZhUi(L"无法弹出：设备 (")) + drive_letter + std::wstring(ZhUi(L":) 正在被占用")));
+            } else {
+                osd.messageText = is_en
+                    ? (std::wstring(L"Unable to eject drive (") + drive_letter + L":)")
+                    : (std::wstring(ZhUi(L"无法弹出驱动器 (")) + drive_letter + L":)");
             }
             ev_bus->PostToMainThread(std::move(osd));
             ev_bus->PostCallbackToMainThread([this, alive]() {

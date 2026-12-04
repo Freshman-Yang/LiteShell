@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/FileManagerModule.h"
+#include "os/system/DriveStorageUtils.h"
 
 #include "common/Constants.h"
 #include "common/Hash.h"
@@ -2419,18 +2420,7 @@ private:
                 }
             }
             if (auto* tab_bar = bundle->window->GetTabBar()) {
-                const size_t orig_active = tab_bar->GetActiveTabIndex();
-                bool any_redirected = false;
-                for (size_t t = 0; t < tab_bar->GetTabCount(); ++t) {
-                    if (IsPathOnDriveLetter(tab_bar->GetTabs()[t].current_path, drive_letter)) {
-                        tab_bar->ActivateTabByIndex(t);
-                        tab_bar->NavigateActiveTabTo(shell_view::kVirtualPathThisPc);
-                        any_redirected = true;
-                    }
-                }
-                if (any_redirected && orig_active < tab_bar->GetTabCount()) {
-                    tab_bar->ActivateTabByIndex(orig_active);
-                }
+                (void)tab_bar->EvacuateTabsOnDrive(drive_letter);
             }
         }
     }
@@ -2599,15 +2589,22 @@ private:
 
         bundle->window->SetOnDeviceChange([raw_bundle](WPARAM wparam, LPARAM lparam) {
             if (wparam == 0x8004 /* DBT_DEVICEREMOVECOMPLETE */ && raw_bundle->preview_pane) {
+                DWORD unit_mask = 0;
+                bool is_media = false;
+                const bool has_vol = os::DriveStorageUtils::TryParseDeviceChangeVolumeBroadcast(
+                    lparam, unit_mask, is_media);
                 const DWORD present_mask = ::GetLogicalDrives();
                 for (int i = 0; i < 26; ++i) {
-                    if ((present_mask & (1u << i)) == 0) {
+                    const DWORD bit = (1u << i);
+                    const bool removed_letter = ((present_mask & bit) == 0);
+                    const bool removed_media = (has_vol && (unit_mask & bit) != 0);
+                    if (removed_letter || removed_media) {
                         raw_bundle->preview_pane->UnloadIfUnderDrive(
                             static_cast<wchar_t>(L'A' + i));
                     }
                 }
             }
-            if (raw_bundle->this_pc_view && raw_bundle->this_pc_view->IsVisible()) {
+            if (raw_bundle->this_pc_view) {
                 raw_bundle->this_pc_view->OnDeviceChange(wparam, lparam);
             }
         });

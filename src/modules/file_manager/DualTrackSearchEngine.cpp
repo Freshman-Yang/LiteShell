@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/DualTrackSearchEngine.h"
+#include "os/system/DriveStorageUtils.h"
 #include "common/Hash.h"
 #include "os/system/FileSystemUtils.h"
 #include <bit>
@@ -1215,7 +1216,18 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
     ctx->show_hidden = show_hidden;
     ctx->show_super_hidden = show_super_hidden;
     ctx->show_extensions = show_extensions;
-    ctx->max_workers = (std::clamp)(pool->GetMtaWorkerCount(), 1u, 4u);
+    uint32_t max_search_workers = (std::clamp)(pool->GetMtaWorkerCount(), 1u, 4u);
+    if (ctx->base_snap) {
+        const wchar_t search_drv =
+            os::DriveStorageUtils::TryExtractDriveLetter(ctx->base_snap->folder_path);
+        if (search_drv != 0 &&
+            os::DriveStorageUtils::GetDriveMediaKindCached(search_drv) ==
+                os::DriveMediaKind::OpticalPhysical) {
+            // Avoid concurrent head seek thrashing on physical optical discs.
+            max_search_workers = 1u;
+        }
+    }
+    ctx->max_workers = max_search_workers;
     ctx->frontier = std::move(initial_frontier);
 
     struct BfsWorkerRunner {

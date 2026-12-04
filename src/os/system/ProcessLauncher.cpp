@@ -2,6 +2,7 @@
 #include "common/MediumLaunchBridgeProtocol.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
+#include "os/system/DriveStorageUtils.h"
 
 #include <appmodel.h>
 #include <chrono>
@@ -2356,6 +2357,14 @@ struct ScopedAssocRegKey {
         return false;
     }
 
+    if (DriveStorageUtils::IsDiskImageExtension(lower_ext)) {
+        const std::wstring cur_prog_id = QueryCurrentDefaultProgIdForExt(lower_ext);
+        if (EqualsCaseInsensitiveWide(cur_prog_id, L"Windows.IsoFile") ||
+            EqualsCaseInsensitiveWide(cur_prog_id, L"Windows.VhdFile")) {
+            return true;
+        }
+    }
+
     return !HasPendingAppAssociationToast(lower_ext);
 }
 
@@ -2916,6 +2925,26 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
 
                 // Step B: Intercept unassociated, extensionless, or unsupported stock-shell files -> Custom Open-With Dialog
                 if (!has_liteshell_override) {
+                    // Disk images (.iso/.img/.vhd/.vhdx) with stock Windows.IsoFile / Windows.VhdFile
+                    // association mount via MountDiskImageSync (preserving UAC parent HWND and error UI).
+                    if (!effective_run_as_admin && DriveStorageUtils::IsDiskImageExtension(lower_ext)) {
+                        const std::wstring cur_prog_id = QueryCurrentDefaultProgIdForExt(lower_ext);
+                        if (cur_prog_id.empty() ||
+                            EqualsCaseInsensitiveWide(cur_prog_id, L"Windows.IsoFile") ||
+                            EqualsCaseInsensitiveWide(cur_prog_id, L"Windows.VhdFile")) {
+                            DWORD mount_err = ERROR_SUCCESS;
+                            if (DriveStorageUtils::MountDiskImageSync(
+                                    effective_target, ::GetForegroundWindow(), &mount_err) ||
+                                mount_err == ERROR_CANCELLED) {
+                                return Result<LaunchOutcome>::Ok(LaunchOutcome{0, false});
+                            }
+                            return Result<LaunchOutcome>::Err(
+                                ErrorCode::Win32Error,
+                                L"MountDiskImageSync failed",
+                                static_cast<int32_t>(mount_err));
+                        }
+                    }
+
                     const bool is_unassociated =
                         lower_ext.empty() || !ExtensionHasValidSystemAssociation(lower_ext);
                     if (is_unassociated) {

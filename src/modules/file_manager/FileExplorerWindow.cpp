@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/FileExplorerWindow.h"
+#include "os/system/DriveStorageUtils.h"
 #include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "modules/file_manager/ThisPcDrivesView.h"
 #include "modules/file_manager/RecycleBinView.h"
@@ -906,6 +907,52 @@ bool FileExplorerWindow::InitializeAndShow(
                         ::InvalidateRect(hwnd, nullptr, FALSE);
                     }
                 }
+            });
+
+        drive_topology_sub_ = host_ctx_.eventBus->SubscribeScoped<events::ShellDriveTopologyChangedEvent>(
+            [this, alive](const events::ShellDriveTopologyChangedEvent& ev) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                const DWORD touched = ev.arrival_mask | ev.removal_mask;
+                for (int i = 0; i < 26; ++i) {
+                    if ((touched & (1u << i)) != 0) {
+                        const wchar_t letter = static_cast<wchar_t>(L'A' + i);
+                        os::DriveStorageUtils::InvalidateCachedDriveInfo(letter);
+                        DirectoryEnumerator::InvalidateCachedDriveLabel(letter);
+                    }
+                }
+                if (ev.removal_mask != 0 && tab_bar_) {
+                    for (int i = 0; i < 26; ++i) {
+                        if ((ev.removal_mask & (1u << i)) != 0) {
+                            (void)tab_bar_->EvacuateTabsOnDrive(static_cast<wchar_t>(L'A' + i));
+                        }
+                    }
+                }
+                if (ev.arrival_mask != 0 && tab_bar_) {
+                    if (const ExplorerTabState* active_tab = tab_bar_->GetActiveTab()) {
+                        const wchar_t active_drv =
+                            os::DriveStorageUtils::TryExtractDriveLetter(active_tab->current_path);
+                        if (active_drv >= L'A' && active_drv <= L'Z' &&
+                            (ev.arrival_mask & (1u << (active_drv - L'A'))) != 0) {
+                            OnActiveTabSwitched(*active_tab, false);
+                        }
+                    }
+                }
+                if (on_device_change_) {
+                    const WPARAM synthetic_wp = (ev.removal_mask != 0 && ev.arrival_mask == 0)
+                        ? static_cast<WPARAM>(0x8004) // DBT_DEVICEREMOVECOMPLETE
+                        : static_cast<WPARAM>(0x8000); // DBT_DEVICEARRIVAL
+                    on_device_change_(synthetic_wp, 0);
+                }
+                if (nav_sidebar_) {
+                    nav_sidebar_->RefreshSidebarEntries();
+                }
+                if (tab_bar_) {
+                    tab_bar_->RefreshTabTitles();
+                }
+                SyncCommandBarState();
+                RenderFrame();
             });
     }
 
@@ -2492,11 +2539,16 @@ void FileExplorerWindow::SyncCommandBarState() {
         ExplorerCommandBar::ClassifyLocationPath(current_path, is_search);
 
     ExplorerCommandBarState st{};
+    const bool is_read_only =
+        (loc == ExplorerLocationKind::NormalFolder && !is_zip &&
+         ((snap && snap->is_read_only_volume) ||
+          os::DriveStorageUtils::IsPathOnReadOnlyVolume(current_path)));
     st.location_kind = loc;
     st.current_path = current_path;
     st.total_items = latest_selection_summary_.total_items;
     st.selected_count = latest_selection_summary_.selected_count;
     st.is_zip_archive = is_zip;
+    st.is_read_only_volume = is_read_only;
     st.show_command_bar = show_command_bar_;
     st.show_nav_pane = show_nav_pane_;
     st.preview_pane_open = preview_pane_open_;
@@ -2540,20 +2592,17 @@ void FileExplorerWindow::SyncCommandBarState() {
             ? custom_cmd_adapter_.get_selected_ejectable_drive_letter()
             : 0;
     } else {
-        st.can_rename = (st.selected_count == 1) && !is_zip;
-        st.can_paste = (loc == ExplorerLocationKind::NormalFolder) && !is_zip &&
+        st.can_rename = (st.selected_count == 1) && !is_zip && !is_read_only;
+        st.can_paste = (loc == ExplorerLocationKind::NormalFolder) && !is_zip && !is_read_only &&
                        shell_view::FileOperationEngine::CanPasteFilesFromClipboard();
         if (loc == ExplorerLocationKind::NormalFolder && !is_zip && st.selected_count == 0) {
-            const std::wstring stripped = os::FileSystemUtils::StripExtendedLengthPrefix(current_path);
-            if (stripped.size() >= 2 && std::iswalpha(stripped[0]) && stripped[1] == L':') {
-                const wchar_t drv = static_cast<wchar_t>(::towupper(stripped[0]));
+            const wchar_t drv = os::DriveStorageUtils::TryExtractDriveLetter(current_path);
+            if (drv >= L'A' && drv <= L'Z') {
                 bool ejectable = false;
                 if (custom_cmd_adapter_.is_drive_ejectable) {
                     ejectable = custom_cmd_adapter_.is_drive_ejectable(drv);
                 } else {
-                    const wchar_t root[4]{drv, L':', L'\\', L'\0'};
-                    const UINT dtype = ::GetDriveTypeW(root);
-                    ejectable = (dtype == DRIVE_REMOVABLE || dtype == DRIVE_CDROM);
+                    ejectable = os::DriveStorageUtils::IsDriveEjectableCached(drv);
                 }
                 if (ejectable) {
                     st.ejectable_drive_letter = drv;
@@ -3069,16 +3118,56 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
         }
 
         case WM_DEVICECHANGE: {
+            // DBT_DEVICEARRIVAL (0x8000) / DBT_DEVICEREMOVECOMPLETE (0x8004) / DBT_DEVNODES_CHANGED (0x0007)
+            DWORD unit_mask = 0;
+            bool is_media_event = false;
+            const bool has_vol_broadcast = os::DriveStorageUtils::TryParseDeviceChangeVolumeBroadcast(
+                lparam, unit_mask, is_media_event);
+
+            if (wparam == 0x8000 || wparam == 0x8004 || wparam == 0x0007) {
+                if (has_vol_broadcast && unit_mask != 0) {
+                    std::vector<std::wstring> icon_inval_paths;
+                    for (int i = 0; i < 26; ++i) {
+                        if ((unit_mask & (1u << i)) != 0) {
+                            const wchar_t letter = static_cast<wchar_t>(L'A' + i);
+                            os::DriveStorageUtils::InvalidateCachedDriveInfo(letter);
+                            DirectoryEnumerator::InvalidateCachedDriveLabel(letter);
+                            icon_inval_paths.push_back(std::wstring{letter, L':', L'\\'});
+                        }
+                    }
+                    if (!icon_inval_paths.empty() && host_ctx_.iconPipeline != nullptr) {
+                        host_ctx_.iconPipeline->InvalidatePaths(icon_inval_paths);
+                    }
+                } else if (wparam == 0x8000 || wparam == 0x8004) {
+                    os::DriveStorageUtils::InvalidateCachedDriveInfo(0);
+                }
+            }
+
             if (on_device_change_) {
                 on_device_change_(wparam, lparam);
             }
-            // DBT_DEVICEARRIVAL (0x8000) / DBT_DEVICEREMOVECOMPLETE (0x8004)
-            if (wparam == 0x8000 || wparam == 0x8004) {
+
+            if (wparam == 0x8000 || wparam == 0x8004 || wparam == 0x0007) {
                 if (wparam == 0x8004 && tab_bar_) {
                     const DWORD present_mask = ::GetLogicalDrives();
                     for (int i = 0; i < 26; ++i) {
-                        if ((present_mask & (1u << i)) == 0) {
+                        const DWORD bit = (1u << i);
+                        const bool removed_letter = ((present_mask & bit) == 0);
+                        // DBTF_MEDIA ejects a physical disc / SD card while the drive letter remains.
+                        const bool removed_media = (has_vol_broadcast && (unit_mask & bit) != 0);
+                        if (removed_letter || removed_media) {
                             (void)tab_bar_->EvacuateTabsOnDrive(static_cast<wchar_t>(L'A' + i));
+                        }
+                    }
+                }
+                if (wparam == 0x8000 && has_vol_broadcast && unit_mask != 0 && tab_bar_) {
+                    // Auto-reload the active tab if a disc/media was inserted into the drive it is viewing.
+                    if (const ExplorerTabState* active_tab = tab_bar_->GetActiveTab()) {
+                        const wchar_t active_drv =
+                            os::DriveStorageUtils::TryExtractDriveLetter(active_tab->current_path);
+                        if (active_drv >= L'A' && active_drv <= L'Z' &&
+                            (unit_mask & (1u << (active_drv - L'A'))) != 0) {
+                            OnActiveTabSwitched(*active_tab, false);
                         }
                     }
                 }

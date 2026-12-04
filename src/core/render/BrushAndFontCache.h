@@ -153,6 +153,8 @@ enum class FluentIconGlyph : wchar_t {
     Video              = 0xE714,
     ThisPC             = 0xEC4E,
     HardDrive          = 0xEDA2,
+    OpticalDisc        = 0xE958, // Win11 Segoe Fluent Icons optical disc / CD-DVD / ISO
+    UsbDrive           = 0xE88E, // Win11 Segoe Fluent Icons USB / removable drive
     RecycleBinEmpty    = 0xE74D,
     RecycleBinFull     = 0xE74D,
     UserFolder         = 0xE77B,

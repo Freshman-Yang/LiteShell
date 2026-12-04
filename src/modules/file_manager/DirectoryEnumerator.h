@@ -105,6 +105,7 @@ struct DirectorySnapshot {
     bool is_search_result = false;              // True when produced by DualTrackSearchEngine
     bool is_downloads_root = false;             // True when folder_path matches FOLDERID_Downloads root
     bool is_zip_archive_view = false;           // True when browsing inside a .zip archive
+    bool is_read_only_volume = false;           // True for DRIVE_CDROM or FILE_READ_ONLY_VOLUME
 
     // Optional pin keeping the root ContiguousStringArena alive across zero-copy re-sorts
     // so entries' std::wstring_view pointers never dangle and const snapshots are never mutated.
@@ -233,6 +234,8 @@ public:
     static void UpdateCachedDriveLabel(
         wchar_t drive_letter,
         std::wstring_view raw_volume_name);
+
+    static void InvalidateCachedDriveLabel(wchar_t drive_letter = 0);
 
     // Asynchronously refreshes local volume labels on the MTA thread pool (skipping offline remote drives).
     static void RefreshDriveLabelsAsync(

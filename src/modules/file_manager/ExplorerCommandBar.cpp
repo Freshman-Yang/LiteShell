@@ -270,7 +270,7 @@ void ExplorerCommandBar::ApplyStateToButtons() {
     const bool is_normal = (loc == ExplorerLocationKind::NormalFolder);
     const bool is_search = (loc == ExplorerLocationKind::SearchResults);
     const bool is_recycle = (loc == ExplorerLocationKind::RecycleBin);
-    const bool is_writable_normal = is_normal && !state_.is_zip_archive;
+    const bool is_writable_normal = is_normal && !state_.is_zip_archive && !state_.is_read_only_volume;
     const bool has_sel = (state_.selected_count > 0);
     const bool has_eject = (state_.ejectable_drive_letter != 0);
     const bool supports_preview = (is_normal || is_search);
@@ -288,7 +288,7 @@ void ExplorerCommandBar::ApplyStateToButtons() {
         btn_paste_->SetEnabled(is_writable_normal && state_.can_paste);
     }
     if (btn_rename_) {
-        btn_rename_->SetEnabled(!state_.is_zip_archive && state_.can_rename);
+        btn_rename_->SetEnabled(!state_.is_zip_archive && !state_.is_read_only_volume && state_.can_rename);
     }
     if (btn_delete_) {
         btn_delete_->SetEnabled((is_writable_normal || is_search || is_recycle) && has_sel);

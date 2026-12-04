@@ -1,4 +1,5 @@
 #include "shell_view/NativeContextMenuHost.h"
+#include "os/system/DriveStorageUtils.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
@@ -284,65 +285,14 @@ void InvokeNetworkDriveDialogAsync(
     return upper == sys_letter;
 }
 
-void EjectCdRomDriveAsync(core::ThreadPool* thread_pool, wchar_t drive_letter) {
+void EjectDriveFallbackAsync(core::ThreadPool* thread_pool, HWND owner_hwnd, wchar_t drive_letter) {
     const wchar_t upper = static_cast<wchar_t>(::towupper(drive_letter));
     if (upper < L'A' || upper > L'Z') {
         return;
     }
-    auto eject_fn = [upper]() noexcept {
-        wchar_t vol_dev[16]{};
-        std::swprintf(vol_dev, std::size(vol_dev), L"\\\\.\\%c:", upper);
-        HANDLE hvol = ::CreateFileW(
-            vol_dev,
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr,
-            OPEN_EXISTING,
-            0,
-            nullptr);
-        if (hvol == INVALID_HANDLE_VALUE) {
-            hvol = ::CreateFileW(
-                vol_dev,
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                nullptr,
-                OPEN_EXISTING,
-                0,
-                nullptr);
-        }
-        if (hvol == INVALID_HANDLE_VALUE) {
-            return;
-        }
-        DWORD bytes_ret = 0;
-        const bool locked =
-            (::DeviceIoControl(hvol, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &bytes_ret, nullptr) != FALSE);
-        if (locked) {
-            (void)::DeviceIoControl(hvol, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &bytes_ret, nullptr);
-        }
-        PREVENT_MEDIA_REMOVAL pmr{};
-        pmr.PreventMediaRemoval = FALSE;
-        (void)::DeviceIoControl(
-            hvol,
-            IOCTL_STORAGE_MEDIA_REMOVAL,
-            &pmr,
-            sizeof(pmr),
-            nullptr,
-            0,
-            &bytes_ret,
-            nullptr);
-        (void)::DeviceIoControl(
-            hvol,
-            IOCTL_STORAGE_EJECT_MEDIA,
-            nullptr,
-            0,
-            nullptr,
-            0,
-            &bytes_ret,
-            nullptr);
-        if (locked) {
-            (void)::DeviceIoControl(hvol, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &bytes_ret, nullptr);
-        }
-        ::CloseHandle(hvol);
+    const HWND safe_owner = SanitizeOwnerHwnd(owner_hwnd);
+    auto eject_fn = [upper, safe_owner]() {
+        (void)os::DriveStorageUtils::TryEjectOrDetachDrive(upper, safe_owner);
     };
     if (thread_pool != nullptr && thread_pool->IsRunning()) {
         thread_pool->SubmitMta(std::move(eject_fn));
@@ -2868,21 +2818,24 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
     };
 
     auto append_physical_edit_items = [&](const std::wstring& clean_path, bool include_create_shortcut) {
+        const bool is_read_only = os::DriveStorageUtils::IsPathOnReadOnlyVolume(clean_path);
         // Clipboard group: Cut / Copy / Copy as path
         append_separator_if_needed(menu_items);
         if (file_op != nullptr) {
-            ui::PopupMenuItem cut_item{};
-            cut_item.label = is_en ? L"Cut" : ZhUiC(L"剪切");
-            cut_item.shortcut_hint = L"Ctrl+X";
-            cut_item.icon = core::FluentIconGlyph::Cut;
-            cut_item.on_invoke = [file_op, before_mut_cb, path_copy = clean_path, owner_hwnd]() {
-                std::vector<std::wstring> vec{path_copy};
-                if (before_mut_cb) {
-                    before_mut_cb(vec);
-                }
-                (void)file_op->WriteFilesToClipboard(vec, true, SanitizeOwnerHwnd(owner_hwnd));
-            };
-            menu_items.push_back(std::move(cut_item));
+            if (!is_read_only) {
+                ui::PopupMenuItem cut_item{};
+                cut_item.label = is_en ? L"Cut" : ZhUiC(L"剪切");
+                cut_item.shortcut_hint = L"Ctrl+X";
+                cut_item.icon = core::FluentIconGlyph::Cut;
+                cut_item.on_invoke = [file_op, before_mut_cb, path_copy = clean_path, owner_hwnd]() {
+                    std::vector<std::wstring> vec{path_copy};
+                    if (before_mut_cb) {
+                        before_mut_cb(vec);
+                    }
+                    (void)file_op->WriteFilesToClipboard(vec, true, SanitizeOwnerHwnd(owner_hwnd));
+                };
+                menu_items.push_back(std::move(cut_item));
+            }
 
             ui::PopupMenuItem copy_item{};
             copy_item.label = is_en ? L"Copy" : ZhUiC(L"复制");
@@ -2904,6 +2857,10 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             (void)FileOperationEngine::CopyQuotedPathsToClipboard(single, SanitizeOwnerHwnd(owner_hwnd));
         };
         menu_items.push_back(std::move(copy_path_item));
+
+        if (is_read_only) {
+            return;
+        }
 
         // Mutation group: Create shortcut / Delete / Rename (Windows classic bottom anchor)
         const bool has_mutation = (file_op != nullptr) || static_cast<bool>(rename_cb);
@@ -3029,12 +2986,21 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
 
             // Share a single heap-allocated path vector across all menu closures instead of 6x deep copies.
             auto shared_phys = std::make_shared<std::vector<std::wstring>>(physical_paths);
+            bool any_read_only = false;
+            for (const auto& p : *shared_phys) {
+                if (os::DriveStorageUtils::IsPathOnReadOnlyVolume(p)) {
+                    any_read_only = true;
+                    break;
+                }
+            }
 
             // Built-in Windows 11 Compress to > (ZIP / 7z / TAR) & Send to
             {
                 std::vector<ui::PopupMenuItem> org_items;
-                if (auto compress_sub = BuildCompressToSubmenuItem(*shared_phys, thread_pool)) {
-                    org_items.push_back(std::move(*compress_sub));
+                if (!any_read_only) {
+                    if (auto compress_sub = BuildCompressToSubmenuItem(*shared_phys, thread_pool)) {
+                        org_items.push_back(std::move(*compress_sub));
+                    }
                 }
                 if (auto send_to = BuildSendToSubmenuItem(
                         *shared_phys,
@@ -3056,17 +3022,19 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             // Clipboard group: Cut / Copy / Copy as path
             append_separator_if_needed(menu_items);
             if (file_op != nullptr) {
-                ui::PopupMenuItem cut_m{};
-                cut_m.label = is_en ? L"Cut" : ZhUiC(L"剪切");
-                cut_m.shortcut_hint = L"Ctrl+X";
-                cut_m.icon = core::FluentIconGlyph::Cut;
-                cut_m.on_invoke = [file_op, before_mut_cb, shared_phys, owner_hwnd]() {
-                    if (before_mut_cb) {
-                        before_mut_cb(*shared_phys);
-                    }
-                    (void)file_op->WriteFilesToClipboard(*shared_phys, true, SanitizeOwnerHwnd(owner_hwnd));
-                };
-                menu_items.push_back(std::move(cut_m));
+                if (!any_read_only) {
+                    ui::PopupMenuItem cut_m{};
+                    cut_m.label = is_en ? L"Cut" : ZhUiC(L"剪切");
+                    cut_m.shortcut_hint = L"Ctrl+X";
+                    cut_m.icon = core::FluentIconGlyph::Cut;
+                    cut_m.on_invoke = [file_op, before_mut_cb, shared_phys, owner_hwnd]() {
+                        if (before_mut_cb) {
+                            before_mut_cb(*shared_phys);
+                        }
+                        (void)file_op->WriteFilesToClipboard(*shared_phys, true, SanitizeOwnerHwnd(owner_hwnd));
+                    };
+                    menu_items.push_back(std::move(cut_m));
+                }
 
                 ui::PopupMenuItem copy_m{};
                 copy_m.label = is_en ? L"Copy" : ZhUiC(L"复制");
@@ -3088,7 +3056,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             menu_items.push_back(std::move(copy_paths_m));
 
             // Mutation group: Delete
-            if (file_op != nullptr) {
+            if (file_op != nullptr && !any_read_only) {
                 append_separator_if_needed(menu_items);
                 ui::PopupMenuItem del_m{};
                 del_m.label = is_en ? L"Delete" : ZhUiC(L"删除");
@@ -3547,21 +3515,20 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         // Device & quick actions group: Eject / Disconnect / Pin to Quick access (fixed & network only) / Terminal / Copy path
         append_separator_if_needed(menu_items);
 
-        if (is_ejectable && eject_cb) {
+        const bool drive_ejectable =
+            is_ejectable || os::DriveStorageUtils::IsDriveEjectableCached(drive_letter);
+        const bool drive_read_only =
+            (drive_type == DRIVE_CDROM) || os::DriveStorageUtils::IsDriveReadOnlyCached(drive_letter);
+
+        if (drive_ejectable) {
             ui::PopupMenuItem eject_it{};
             eject_it.label = is_en ? L"Eject" : ZhUiC(L"弹出");
             eject_it.icon = core::FluentIconGlyph::Eject;
-            eject_it.on_invoke = [eject_cb, drive_letter]() { eject_cb(drive_letter); };
-            menu_items.push_back(std::move(eject_it));
-        } else if (drive_type == DRIVE_CDROM) {
-            ui::PopupMenuItem eject_it{};
-            eject_it.label = is_en ? L"Eject" : ZhUiC(L"弹出");
-            eject_it.icon = core::FluentIconGlyph::Eject;
-            eject_it.on_invoke = [eject_cb, thread_pool, drive_letter]() {
+            eject_it.on_invoke = [eject_cb, thread_pool, owner_hwnd, drive_letter]() {
                 if (eject_cb) {
                     eject_cb(drive_letter);
                 } else {
-                    EjectCdRomDriveAsync(thread_pool, drive_letter);
+                    EjectDriveFallbackAsync(thread_pool, owner_hwnd, drive_letter);
                 }
             };
             menu_items.push_back(std::move(eject_it));
@@ -3609,7 +3576,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         append_third_party_extensions(menu_items, {drive_root}, true, false, false);
 
         // Edit group: Paste
-        const bool has_paste = (drive_type != DRIVE_CDROM && file_op != nullptr &&
+        const bool has_paste = (!drive_read_only && file_op != nullptr &&
                                 FileOperationEngine::CanPasteFilesFromClipboard());
         if (has_paste) {
             append_separator_if_needed(menu_items);
@@ -3626,7 +3593,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         }
 
         // Maintenance group: Format...
-        const bool has_format = (drive_type != DRIVE_REMOTE && drive_type != DRIVE_CDROM && !is_system_drive);
+        const bool has_format = (drive_type != DRIVE_REMOTE && !drive_read_only && !is_system_drive);
         if (has_format) {
             append_separator_if_needed(menu_items);
             ui::PopupMenuItem fmt_it{};
@@ -3976,6 +3943,26 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
     }
 
     // Object Type 6: Single Regular Data File
+    if (os::DriveStorageUtils::IsDiskImageExtension(ext)) {
+        ui::PopupMenuItem mount_item{};
+        mount_item.label = is_en ? L"Mount" : ZhUiC(L"装载");
+        mount_item.icon = os::DriveStorageUtils::IsVhdImageExtension(ext)
+            ? core::FluentIconGlyph::HardDrive
+            : core::FluentIconGlyph::OpticalDisc;
+        mount_item.on_invoke = [thread_pool, owner_hwnd, path_copy = clean_primary]() {
+            const HWND safe_owner = SanitizeOwnerHwnd(owner_hwnd);
+            auto mount_fn = [path_copy, safe_owner]() {
+                (void)os::DriveStorageUtils::MountDiskImageSync(path_copy, safe_owner);
+            };
+            if (thread_pool != nullptr && thread_pool->IsRunning()) {
+                thread_pool->SubmitSta(std::move(mount_fn));
+            } else {
+                std::thread(std::move(mount_fn)).detach();
+            }
+        };
+        menu_items.push_back(std::move(mount_item));
+    }
+
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> default_app_icon =
         OpenWithManager::ResolveDefaultAppBitmapIcon(clean_primary, render_engine, 32);
 
@@ -4008,9 +3995,11 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
     // Organize & Send to group: Compress to -> Start -> Send to
     {
         std::vector<ui::PopupMenuItem> org_items;
-        if (auto compress_sub = BuildCompressToSubmenuItem(
-                std::span<const std::wstring>(&clean_primary, 1), thread_pool)) {
-            org_items.push_back(std::move(*compress_sub));
+        if (!os::DriveStorageUtils::IsPathOnReadOnlyVolume(clean_primary)) {
+            if (auto compress_sub = BuildCompressToSubmenuItem(
+                    std::span<const std::wstring>(&clean_primary, 1), thread_pool)) {
+                org_items.push_back(std::move(*compress_sub));
+            }
         }
         if (auto pin_start = make_pin_item(events::PinTargetArea::StartMenu, clean_primary)) {
             org_items.push_back(std::move(*pin_start));
@@ -4082,8 +4071,10 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildBackgroundContextMenu
     const bool is_desktop = view_state.is_desktop_background;
     const bool is_physical_folder =
         !effective_folder.empty() && !IsVirtualShellNodePath(effective_folder);
+    const bool is_writable_folder =
+        is_physical_folder && !os::DriveStorageUtils::IsPathOnReadOnlyVolume(effective_folder);
     const bool can_paste =
-        is_physical_folder && FileOperationEngine::CanPasteFilesFromClipboard();
+        is_writable_folder && FileOperationEngine::CanPasteFilesFromClipboard();
 
     core::ConfigCenter* config_center = config_center_;
     core::EventBus* event_bus = event_bus_;
@@ -4471,7 +4462,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildBackgroundContextMenu
     }
 
     // 5. New Submenu (Folder, Shortcut, Text Document, + Discovered HKCR ShellNew types)
-    if (is_physical_folder) {
+    if (is_writable_folder) {
         if (!menu_items.empty() && !menu_items.back().is_separator) {
             menu_items.push_back(ui::PopupMenuItem::Separator());
         }

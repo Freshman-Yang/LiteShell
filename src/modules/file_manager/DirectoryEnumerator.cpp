@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/DirectoryEnumerator.h"
+#include "os/system/DriveStorageUtils.h"
 #include "modules/file_manager/ZipArchiveReader.h"
 #include "common/Hash.h"
 #include "common/I18n.h"
@@ -335,7 +336,9 @@ std::wstring DirectoryEnumerator::GetCachedDriveDisplayLabel(
         } else if (drive_type == DRIVE_REMOVABLE) {
             base_label = is_en ? L"USB Drive" : ZhUiC(L"可移动磁盘");
         } else if (drive_type == DRIVE_CDROM) {
-            base_label = is_en ? L"CD/DVD Drive" : ZhUiC(L"光驱");
+            base_label = is_en ? L"CD/DVD Drive" : ZhUiC(L"DVD 驱动器");
+        } else if (drive_type == DRIVE_RAMDISK) {
+            base_label = is_en ? L"RAM Disk" : ZhUiC(L"内存盘");
         } else {
             base_label = is_en ? L"Local Disk" : ZhUiC(L"本地磁盘");
         }
@@ -359,6 +362,24 @@ void DirectoryEnumerator::UpdateCachedDriveLabel(
     std::unique_lock write_lock(dcache.mutex);
     dcache.raw_labels[slot] = std::wstring(raw_volume_name);
     dcache.populated[slot] = true;
+}
+
+void DirectoryEnumerator::InvalidateCachedDriveLabel(wchar_t drive_letter) {
+    auto& dcache = GetGlobalDriveLabelCache();
+    std::unique_lock write_lock(dcache.mutex);
+    if (drive_letter == 0) {
+        for (size_t i = 0; i < 26; ++i) {
+            dcache.populated[i] = false;
+            dcache.raw_labels[i].clear();
+        }
+        return;
+    }
+    const wchar_t upper = static_cast<wchar_t>(std::towupper(drive_letter));
+    if (upper >= L'A' && upper <= L'Z') {
+        const size_t slot = static_cast<size_t>(upper - L'A');
+        dcache.populated[slot] = false;
+        dcache.raw_labels[slot].clear();
+    }
 }
 
 void DirectoryEnumerator::RefreshDriveLabelsAsync(
@@ -400,11 +421,9 @@ void DirectoryEnumerator::RefreshDriveLabelsAsync(
             std::wstring new_raw_label;
             if (dtype == DRIVE_REMOTE) {
                 new_raw_label = QueryMappedDriveShareLabelFromRegistry(upper);
-            } else if (dtype != DRIVE_CDROM) {
-                // Only query local non-CDROM drives on background thread, with error popups suppressed
-                const UINT prev_err_mode = ::SetThreadErrorMode(
-                    SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX,
-                    nullptr);
+            } else {
+                // Query local & optical/mounted-ISO volume labels on background thread with popups suppressed.
+                os::ScopedThreadErrorMode err_guard{};
                 wchar_t vol_name[MAX_PATH + 1]{};
                 if (::GetVolumeInformationW(
                         root_path,
@@ -418,7 +437,6 @@ void DirectoryEnumerator::RefreshDriveLabelsAsync(
                     vol_name[0] != L'\0') {
                     new_raw_label = vol_name;
                 }
-                ::SetThreadErrorMode(prev_err_mode, nullptr);
             }
 
             {
@@ -1351,6 +1369,8 @@ void DirectoryEnumerator::ExecuteScanOnMta(
     }
 
     // Standard or Extended-Length Physical / UNC Directory Scan
+    snapshot->is_read_only_volume = os::DriveStorageUtils::IsPathOnReadOnlyVolume(folder_path);
+    os::ScopedThreadErrorMode enum_err_guard{};
     std::wstring extended_dir = os::FileSystemUtils::ToExtendedLengthPath(folder_path);
     if (!extended_dir.empty() && extended_dir.back() != L'\\') {
         extended_dir.push_back(L'\\');
@@ -1650,11 +1670,9 @@ void DirectoryEnumerator::EnumerateSubfoldersAsync(
                 if (dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR) {
                     continue;
                 }
-                if (dtype != DRIVE_REMOTE && dtype != DRIVE_CDROM &&
+                if (dtype != DRIVE_REMOTE &&
                     (::GetTickCount64() - start_tick) < timeout_ms) {
-                    const UINT prev_err_mode = ::SetThreadErrorMode(
-                        SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX,
-                        nullptr);
+                    os::ScopedThreadErrorMode err_guard{};
                     wchar_t vol_name[MAX_PATH + 1]{};
                     if (::GetVolumeInformationW(
                             root_path,
@@ -1668,7 +1686,6 @@ void DirectoryEnumerator::EnumerateSubfoldersAsync(
                         vol_name[0] != L'\0') {
                         UpdateCachedDriveLabel(letter, vol_name);
                     }
-                    ::SetThreadErrorMode(prev_err_mode, nullptr);
                 }
                 subfolders.emplace_back(
                     GetCachedDriveDisplayLabel(letter, dtype),

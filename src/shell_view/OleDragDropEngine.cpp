@@ -1,4 +1,5 @@
 #include "shell_view/OleDragDropEngine.h"
+#include "os/system/DriveStorageUtils.h"
 #include "common/Hash.h"
 #include "common/I18n.h"
 #include "core/render/TextureResourcePool.h"
@@ -517,7 +518,8 @@ using PathBoolCache = std::unordered_map<std::wstring, bool>;
     try {
         const bool is_virtual_desktop_dest = IsVirtualDesktopDestination(destination_folder);
         const std::wstring dst_clean = ResolveVirtualDestinationFolderIfNeeded(destination_folder);
-        if (dst_clean.empty() || IsVirtualNodePath(dst_clean)) {
+        if (dst_clean.empty() || IsVirtualNodePath(dst_clean) ||
+            os::DriveStorageUtils::IsPathOnReadOnlyVolume(dst_clean)) {
             return DROPEFFECT_NONE;
         }
 

@@ -419,6 +419,12 @@ struct ShellItemIconChangedEvent {
     std::vector<std::wstring> paths; // Empty = global icon refresh (e.g. SHCNE_UPDATEIMAGE)
 };
 
+struct ShellDriveTopologyChangedEvent {
+    DWORD arrival_mask = 0;       // Bitmask of drive letters added or media inserted
+    DWORD removal_mask = 0;       // Bitmask of drive letters removed or media ejected
+    bool is_media_change = false; // True for SHCNE_MEDIAINSERTED / SHCNE_MEDIAREMOVED
+};
+
 // ----------------------------------------------------------------------------
 // 10. Shell Settings, Uninstall Confirmation & Controlled Host Exit Requests
 // ----------------------------------------------------------------------------
@@ -601,6 +607,7 @@ using events::DismissNotificationToastEvent;
 using events::DisplayTopologyChangedEvent;
 using events::FileAssociationChangedEvent;
 using events::ShellItemIconChangedEvent;
+using events::ShellDriveTopologyChangedEvent;
 using events::FlyoutKind;
 using events::FlyoutToggleMode;
 using events::FlyoutVisibilityChangedEvent;

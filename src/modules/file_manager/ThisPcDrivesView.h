@@ -1,6 +1,7 @@
 #pragma once
 
 #include "os/pch.h"
+#include "os/system/DriveStorageUtils.h"
 #include "core/async/ThreadPool.h"
 #include "core/bus/EventBus.h"
 #include "core/config/ConfigCenter.h"
@@ -50,6 +51,9 @@ struct DriveTileEntry {
     bool is_offline_or_timeout = false;
     bool is_low_space_danger = false; // True when free space < 10%
     bool is_removable_ejectable = false;
+    bool is_virtual_disk = false;      // Mounted VHD/VHDX or virtual ISO
+    bool is_read_only_volume = false;  // DRIVE_CDROM or FILE_READ_ONLY_VOLUME
+    os::DriveMediaKind media_kind = os::DriveMediaKind::FixedLocal;
     DriveBitLockerState bitlocker_state = DriveBitLockerState::Unencrypted;
 
     RectF card_rect_local{};

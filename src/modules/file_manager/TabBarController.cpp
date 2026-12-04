@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/TabBarController.h"
+#include "os/system/DriveStorageUtils.h"
 #include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
@@ -149,7 +150,18 @@ FluentIconGlyph TabBarController::ResolvePathIconGlyph(std::wstring_view path) n
     }
     if ((path.size() == 2 && path[1] == L':') ||
         (path.size() == 3 && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/'))) {
-        return FluentIconGlyph::HardDrive;
+        const auto media = os::DriveStorageUtils::GetDriveMediaKindCached(path[0]);
+        switch (media) {
+            case os::DriveMediaKind::OpticalPhysical:
+            case os::DriveMediaKind::OpticalVirtual:
+                return FluentIconGlyph::OpticalDisc;
+            case os::DriveMediaKind::RemovableUsb:
+                return FluentIconGlyph::UsbDrive;
+            case os::DriveMediaKind::NetworkRemote:
+                return FluentIconGlyph::NetworkGlobe;
+            default:
+                return FluentIconGlyph::HardDrive;
+        }
     }
     return FluentIconGlyph::Folder;
 }
@@ -751,6 +763,11 @@ void TabBarController::RefreshTabTitles() {
         const std::wstring next_title = ResolvePathDisplayTitle(tab.current_path);
         if (tab.title != next_title) {
             tab.title = next_title;
+            changed = true;
+        }
+        const FluentIconGlyph next_glyph = ResolvePathIconGlyph(tab.current_path);
+        if (tab.icon_glyph != next_glyph) {
+            tab.icon_glyph = next_glyph;
             changed = true;
         }
     }
