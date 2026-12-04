@@ -19,6 +19,8 @@ add_library(LiteShell.Module.Taskbar STATIC
     PinnedTrayStateStore.cpp
     TaskbarTooltipPopup.h
     TaskbarTooltipPopup.cpp
+    UsbEjectController.h
+    UsbEjectController.cpp
 )
 
 target_include_directories(LiteShell.Module.Taskbar

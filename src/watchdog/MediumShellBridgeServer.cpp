@@ -64,6 +64,10 @@ constexpr GUID kIidIDropTargetHelper = {
     0x4657278B, 0x411B, 0x11D2, {0x83, 0x9A, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0}};
 constexpr GUID kIidIDataObjectAsyncCapability = {
     0x3D8B0590, 0xF691, 0x11D2, {0x8E, 0xA9, 0x00, 0x60, 0x97, 0xDF, 0x5B, 0xD4}};
+constexpr GUID kClsidTrayNotify = {
+    0x25DEAD04, 0x1EAC, 0x4911, {0x9E, 0x3A, 0xAD, 0x0A, 0x4A, 0xB5, 0x60, 0xFD}};
+constexpr GUID kIidITrayNotify = {
+    0xD133CE13, 0x3537, 0x48BA, {0x93, 0xA7, 0xAF, 0xCD, 0x5D, 0x20, 0x53, 0xB4}};
 constexpr GUID kFolderIdDesktop = {
     0xB4BFCC3A, 0xDB2C, 0x424C, {0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41}};
 
@@ -1112,6 +1116,124 @@ private:
 };
 
 // ============================================================================
+// Subsystem A2: Medium-IL CLSID_TrayNotify (Win8/10/11 ITrayNotify)
+// Keeps Task Manager (WdcTrayIconMonitor) from rolling back its CPU tray icon
+// when explorer.exe is not running.
+// ============================================================================
+
+struct ITrayNotifyWin8 : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE RegisterCallback(IUnknown* pNotifyCallback, ULONG* pdwCookie) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UnregisterCallback(ULONG dwCookie) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPreference(const void* pNotifyItem) = 0;
+    virtual HRESULT STDMETHODCALLTYPE EnableAutoTray(BOOL bEnabled) = 0;
+    virtual HRESULT STDMETHODCALLTYPE DoAction(BOOL bEnabled) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetWindowingEnvironmentConfig(IUnknown* pConfig) = 0;
+};
+
+class MediumTrayNotifyService final : public ITrayNotifyWin8 {
+public:
+    MediumTrayNotifyService() noexcept = default;
+    ~MediumTrayNotifyService() noexcept {
+        for (auto& [cookie, cb] : callbacks_) {
+            if (cb) {
+                cb->Release();
+            }
+        }
+        callbacks_.clear();
+    }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (IsEqualGuidInline(riid, kIidIUnknown) || IsEqualGuidInline(riid, kIidITrayNotify)) {
+            *ppv = static_cast<ITrayNotifyWin8*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() noexcept override { return ::InterlockedIncrement(&ref_); }
+    STDMETHODIMP_(ULONG) Release() noexcept override {
+        const ULONG c = ::InterlockedDecrement(&ref_);
+        if (c == 0) delete this;
+        return c;
+    }
+
+    STDMETHODIMP RegisterCallback(IUnknown* pNotifyCallback, ULONG* pdwCookie) noexcept override {
+        if (!pdwCookie) return E_POINTER;
+        *pdwCookie = 0;
+        if (callbacks_.size() >= 64) {
+            return E_OUTOFMEMORY;
+        }
+        ULONG cookie = next_cookie_++;
+        if (cookie == 0) cookie = next_cookie_++;
+        if (pNotifyCallback) {
+            pNotifyCallback->AddRef();
+        }
+        callbacks_[cookie] = pNotifyCallback;
+        *pdwCookie = cookie;
+        return S_OK;
+    }
+
+    STDMETHODIMP UnregisterCallback(ULONG dwCookie) noexcept override {
+        auto it = callbacks_.find(dwCookie);
+        if (it == callbacks_.end()) {
+            return S_FALSE;
+        }
+        if (it->second) {
+            it->second->Release();
+        }
+        callbacks_.erase(it);
+        return S_OK;
+    }
+
+    STDMETHODIMP SetPreference(const void* /*pNotifyItem*/) noexcept override { return S_OK; }
+    STDMETHODIMP EnableAutoTray(BOOL /*bEnabled*/) noexcept override { return S_OK; }
+    STDMETHODIMP DoAction(BOOL /*bEnabled*/) noexcept override { return S_OK; }
+    STDMETHODIMP SetWindowingEnvironmentConfig(IUnknown* /*pConfig*/) noexcept override { return S_OK; }
+
+private:
+    volatile LONG ref_{1};
+    ULONG next_cookie_{1};
+    std::unordered_map<ULONG, IUnknown*> callbacks_;
+};
+
+class MediumTrayNotifyClassFactory final : public IClassFactory {
+public:
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (IsEqualGuidInline(riid, kIidIUnknown) || IsEqualGuidInline(riid, kIidIClassFactory)) {
+            *ppv = static_cast<IClassFactory*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() noexcept override { return ::InterlockedIncrement(&ref_); }
+    STDMETHODIMP_(ULONG) Release() noexcept override {
+        const ULONG c = ::InterlockedDecrement(&ref_);
+        if (c == 0) delete this;
+        return c;
+    }
+    STDMETHODIMP CreateInstance(IUnknown* outer, REFIID riid, void** ppv) noexcept override {
+        if (outer) return CLASS_E_NOAGGREGATION;
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        auto* svc = new (std::nothrow) MediumTrayNotifyService();
+        if (!svc) return E_OUTOFMEMORY;
+        const HRESULT hr = svc->QueryInterface(riid, ppv);
+        svc->Release();
+        return hr;
+    }
+    STDMETHODIMP LockServer(BOOL) noexcept override { return S_OK; }
+
+private:
+    volatile LONG ref_{1};
+};
+
+// ============================================================================
 // Subsystem B: Medium-IL OLE Drag & Drop Proxy
 // ============================================================================
 
@@ -2149,6 +2271,21 @@ void MediumShellBridgeServer::RunLoop() noexcept {
         sw_factory->Release();
     }
 
+    DWORD tn_cookie = 0;
+    auto* tn_factory = new (std::nothrow) MediumTrayNotifyClassFactory();
+    if (tn_factory) {
+        const HRESULT tn_hr = ctx.api.co_reg_class(
+            kClsidTrayNotify,
+            tn_factory,
+            CLSCTX_LOCAL_SERVER,
+            REGCLS_MULTIPLEUSE,
+            &tn_cookie);
+        if (FAILED(tn_hr)) {
+            LS_LOG_WARN("MediumBridge", "CoRegisterClassObject(CLSID_TrayNotify) failed (hr=0x{:08X})", static_cast<uint32_t>(tn_hr));
+        }
+        tn_factory->Release();
+    }
+
     // 2. Register Medium-IL OLE IDropTarget on hidden proxy overlay
     bool drop_registered = false;
     MediumProxyDropTarget* drop_target = nullptr;
@@ -2206,6 +2343,9 @@ void MediumShellBridgeServer::RunLoop() noexcept {
         }
         ::DestroyWindow(ctx.proxy_hwnd);
         ctx.proxy_hwnd = nullptr;
+    }
+    if (tn_cookie != 0) {
+        (void)ctx.api.co_rev_class(tn_cookie);
     }
     if (sw_cookie != 0) {
         (void)ctx.api.co_rev_class(sw_cookie);

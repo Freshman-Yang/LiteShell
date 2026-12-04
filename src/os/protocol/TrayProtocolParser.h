@@ -186,6 +186,8 @@ struct TrayIconEntry {
     std::wstring tooltip;
     DecodedIconBitmap icon_bitmap;
     uint64_t last_update_tick_ms = 0;
+    bool restored_from_snapshot = false;
+    uint32_t snapshot_owner_pid = 0;
 
     [[nodiscard]] bool IsHidden() const noexcept {
         return (state & NIS_HIDDEN) != 0;
@@ -278,6 +280,11 @@ public:
     // Removes zombie icons whose owner HWND or process has terminated without NIM_DELETE.
     // Returns the number of zombie icons reaped.
     size_t ReapZombieIcons();
+
+    // Persists / restores live tray entries across a polite Host restart (e.g. Ctrl+Alt+Shift+R)
+    // so legacy apps that do not listen for TaskbarCreated (such as NeatDM) remain in the tray.
+    [[nodiscard]] bool SaveRestartSnapshot(const std::wstring& snapshot_path) const noexcept;
+    size_t RestoreRestartSnapshot(const std::wstring& snapshot_path);
 
     [[nodiscard]] const std::vector<TrayIconEntry>& GetEntries() const noexcept {
         return entries_;

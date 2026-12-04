@@ -670,6 +670,16 @@ void ShellHostApp::Shutdown() noexcept {
     os::ProcessLauncher::SetUnassociatedFileCallback(nullptr);
 
     // 2. Shutdown all 7 L4 modules in strict reverse order
+    const bool is_polite_restart =
+        (exit_code_.load(std::memory_order_acquire) ==
+         ToExitCodeValue(HostExitCode::RestartRequested));
+    if (is_polite_restart) {
+        for (auto it = modules_.rbegin(); it != modules_.rend(); ++it) {
+            if (*it != nullptr) {
+                (*it)->PrepareForRestart();
+            }
+        }
+    }
     for (auto it = modules_.rbegin(); it != modules_.rend(); ++it) {
         if (*it != nullptr) {
             (*it)->Shutdown();

@@ -3,6 +3,7 @@
 #include "os/protocol/TaskbarListProtocol.h"
 #include "os/protocol/TrayProtocolParser.h"
 #include "os/services/AudioEndpointService.h"
+#include "os/system/FileSystemUtils.h"
 #include "os/window/ShellHooks.h"
 #include "os/window/WorkAreaManager.h"
 #include "core/bus/EventBus.h"
@@ -15,6 +16,7 @@
 #include "TaskbarWindow.h"
 #include "ThumbnailPeekFlyout.h"
 #include "TrayOverflowFlyout.h"
+#include "UsbEjectController.h"
 #include "WindowTracker.h"
 
 namespace liteshell::modules {
@@ -67,6 +69,7 @@ public:
         }
         ctx_ = ctx;
         (void)pinned_tray_store_.Initialize(ctx_.configCenter);
+        (void)usb_eject_controller_.Initialize(ctx_);
 
         taskbar_list_protocol_.SetEventCallback([this](const os::TaskbarListEvent& ev) {
             window_tracker_.HandleTaskbarListEvent(ev);
@@ -236,6 +239,15 @@ public:
         window_tracker_.RefreshAllWindows();
         started_ = true;
 
+        // Restore live tray entries from a polite Host restart (e.g. Ctrl+Alt+Shift+R)
+        // BEFORE broadcasting TaskbarCreated so non-TaskbarCreated apps (like NeatDM) survive.
+        if (tray_parser_.RestoreRestartSnapshot(ResolveTrayRestartSnapshotPath()) > 0) {
+            SyncPinnedTrayIconsToPrimaryTaskbar();
+        }
+
+        // Start native lightweight USB Safe Removal tray component after Shell_TrayWnd is bound.
+        usb_eject_controller_.Start(bound_primary_hwnd_);
+
         // Broadcast TaskbarCreated once after Shell_TrayWnd and all protocols/flyouts are ready
         os::ShellHooks::BroadcastTaskbarCreated();
     }
@@ -292,7 +304,15 @@ public:
             thumbnail_peek_flyout_.ApplyThemeAndMaterial();
             context_menus_.ApplyThemeAndMaterial();
             tooltip_popup_.ApplyThemeAndMaterial();
+            usb_eject_controller_.OnThemeChanged();
         }
+    }
+
+    void PrepareForRestart() noexcept override {
+        if (!initialized_ || shutting_down_) {
+            return;
+        }
+        (void)tray_parser_.SaveRestartSnapshot(ResolveTrayRestartSnapshotPath());
     }
 
     void TrimResources() override {
@@ -366,6 +386,7 @@ public:
             owns_shell_hooks_binding_ = false;
         }
 
+        usb_eject_controller_.Shutdown();
         tray_drag_ghost_.Shutdown();
         tooltip_popup_.Shutdown();
         context_menus_.Shutdown();
@@ -859,6 +880,7 @@ private:
                 thumbnail_peek_flyout_.ApplyThemeAndMaterial();
                 context_menus_.ApplyThemeAndMaterial();
                 tooltip_popup_.ApplyThemeAndMaterial();
+                usb_eject_controller_.OnThemeChanged();
             });
 
         device_recovered_sub_ = ctx_.eventBus->SubscribeScoped<events::D2DDeviceLostRecoveredEvent>(
@@ -994,6 +1016,7 @@ private:
         if (primary_changed) {
             (void)os::TaskbarListProtocol::BindTaskbandProperty(primary_hwnd, primary_hwnd);
             bound_primary_hwnd_ = primary_hwnd;
+            usb_eject_controller_.SetPrimaryTaskbarHwnd(primary_hwnd);
         }
 
         // 2. Initialize TrayNotifyWnd child anchor inside Shell_TrayWnd
@@ -1256,11 +1279,23 @@ private:
     std::unordered_map<HMONITOR, std::unique_ptr<taskbar::TaskbarWindow>> taskbar_windows_;
     taskbar::TaskbarWindow* primary_taskbar_ = nullptr;
 
+    [[nodiscard]] std::wstring ResolveTrayRestartSnapshotPath() const {
+        std::filesystem::path dir;
+        if (ctx_.configCenter != nullptr && !ctx_.configCenter->GetStateDir().empty()) {
+            dir = ctx_.configCenter->GetStateDir();
+        } else {
+            dir = os::FileSystemUtils::ResolveConfigRootDirectory() / kStateSubDirName;
+        }
+        (void)os::FileSystemUtils::EnsureDirectoryExists(dir);
+        return (dir / L"tray_restart_snapshot.bin").wstring();
+    }
+
     taskbar::TrayOverflowFlyout tray_overflow_flyout_;
     taskbar::ThumbnailPeekFlyout thumbnail_peek_flyout_;
     taskbar::TaskbarContextMenus context_menus_;
     taskbar::TaskbarTooltipPopup tooltip_popup_;
     taskbar::TrayDragGhostWindow tray_drag_ghost_;
+    taskbar::UsbEjectController usb_eject_controller_;
 
     EventBus::ScopedSubscription flyout_vis_sub_;
     EventBus::ScopedSubscription mini_osd_sub_;

@@ -111,6 +111,7 @@ public:
     virtual void Start() = 0;                                         // 创建常驻宿主窗口或启动后台监听
     virtual void OnConfigReloaded(ConfigReloadDomain domainMask) = 0; // 响应 TOML 配置或主题热重载
     virtual void TrimResources() = 0;                                 // 面板收起/窗口全关时裁剪非必要纹理与缓存
+    virtual void PrepareForRestart() noexcept {}                      // 优雅重启（如 Ctrl+Alt+Shift+R）前保存瞬态快照
     virtual void Shutdown() noexcept = 0;                             // 进程退出前按逆序安全卸载并持久化防抖状态
 };
 

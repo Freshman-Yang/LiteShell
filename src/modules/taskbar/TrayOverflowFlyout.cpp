@@ -1,6 +1,7 @@
 #include "TrayOverflowFlyout.h"
 
 #include "core/config/ThemeManager.h"
+#include "ui/controls/PopupMenuWindow.h"
 
 namespace liteshell::modules::taskbar {
 
@@ -9,6 +10,16 @@ namespace {
 inline constexpr wchar_t kTrayOverflowWindowClass[] = L"LiteShell_TrayOverflowFlyoutWnd";
 inline constexpr UINT_PTR kTimerIdThrottleRefresh = 0x3101;
 inline constexpr UINT_PTR kTimerIdOutsideWatch = 0x3102;
+inline constexpr GUID kHotPlugTrayGuid = {
+    0x7820AE78, 0x23E3, 0x4229, {0x82, 0xC1, 0xE4, 0x1C, 0xB6, 0x7D, 0x5B, 0x9C}};
+
+[[nodiscard]] bool IsHotPlugTrayEntry(const os::TrayIconEntry& entry) noexcept {
+    if (!entry.has_guid && !entry.key.use_guid) {
+        return false;
+    }
+    const GUID& g = entry.has_guid ? entry.guid : entry.key.guid;
+    return std::memcmp(&g, &kHotPlugTrayGuid, sizeof(GUID)) == 0;
+}
 
 [[nodiscard]] os::TrayIconEntry CloneOverflowEntrySnapshot(const os::TrayIconEntry& src) {
     os::TrayIconEntry copy{};
@@ -1026,6 +1037,7 @@ void TrayOverflowFlyout::RebuildVisibleItemsAndResize() {
     visible_entries_.clear();
     if (tray_parser_) {
         tray_parser_->ReapZombieIcons();
+        std::vector<os::TrayIconEntry> trailing_system_entries;
         for (const auto& item : tray_parser_->GetEntries()) {
             if (item.IsHidden()) {
                 continue;
@@ -1035,7 +1047,14 @@ void TrayOverflowFlyout::RebuildVisibleItemsAndResize() {
             if (is_inline) {
                 continue;
             }
-            visible_entries_.push_back(CloneOverflowEntrySnapshot(item));
+            if (IsHotPlugTrayEntry(item)) {
+                trailing_system_entries.push_back(CloneOverflowEntrySnapshot(item));
+            } else {
+                visible_entries_.push_back(CloneOverflowEntrySnapshot(item));
+            }
+        }
+        for (auto& sys_item : trailing_system_entries) {
+            visible_entries_.push_back(std::move(sys_item));
         }
     }
 
@@ -1632,6 +1651,11 @@ void TrayOverflowFlyout::OnShellWindowEvent(const os::ShellWindowEvent& ev) {
 }
 
 bool TrayOverflowFlyout::IsTrayPopupMenuActive() const noexcept {
+    if (last_invoked_tray_hwnd_ != nullptr &&
+        ui::PopupMenuWindow::IsSharedMenuOpenForOwner(last_invoked_tray_hwnd_)) {
+        return true;
+    }
+
     if (HWND menu_hwnd = ::FindWindowW(L"#32768", nullptr);
         menu_hwnd != nullptr && ::IsWindowVisible(menu_hwnd)) {
         return true;
@@ -1698,6 +1722,12 @@ bool TrayOverflowFlyout::IsTrayPopupMenuActive() const noexcept {
 }
 
 bool TrayOverflowFlyout::IsPointInsideActiveTrayMenu(PointI screen_pt) const noexcept {
+    if (last_invoked_tray_hwnd_ != nullptr &&
+        ui::PopupMenuWindow::IsSharedMenuOpenForOwner(last_invoked_tray_hwnd_) &&
+        ui::PopupMenuWindow::Shared().GetWindowBounds().Contains(screen_pt)) {
+        return true;
+    }
+
     const POINT pt{screen_pt.x, screen_pt.y};
     HWND hit_hwnd = ::WindowFromPoint(pt);
     if (hit_hwnd == nullptr) {

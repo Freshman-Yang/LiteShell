@@ -7,10 +7,11 @@ namespace {
 
 inline constexpr DWORD kTrayNotifySignature = 0x34753423u;
 inline constexpr uint64_t kIconUpdateThrottleMs = 33; // ~30 FPS cap for high-frequency animated tray icons
+inline constexpr uint64_t kTraySnapshotReconcileWindowMs = 30000u;
 inline constexpr size_t kMaxTrayIconsPerProcess = 64;
 inline constexpr size_t kMaxTotalTrayIcons = 512;
 inline constexpr int32_t kMaxSourceIconDimension = 1024;
-inline constexpr int32_t kMinDecodedTrayIconDimension = 32;
+inline constexpr int32_t kMinDecodedTrayIconDimension = 16;
 inline constexpr int32_t kMaxDecodedTrayIconDimension = 64;
 
 HWINEVENTHOOK g_popup_fg_hook = nullptr;
@@ -594,6 +595,48 @@ LRESULT TrayProtocolParser::HandleNotifyIconCommand(const COPYDATASTRUCT* cds) {
                 }
                 DWORD owner_pid = 0;
                 ::GetWindowThreadProcessId(data.hwnd, &owner_pid);
+
+                // If this process had entry(ies) restored from a polite-restart snapshot and
+                // now sends a brand-new NIM_ADD after TaskbarCreated (e.g., allocating a fresh
+                // incremented uID, new HWND, or new GUID without sending NIM_DELETE for the old
+                // one, as Intel Graphics Software does via nextSysTrayId_), evict its unconfirmed
+                // snapshot entry(ies) so it never duplicates in the tray, and preserve its slot
+                // index so restart never shuffles tray icon order.
+                std::optional<size_t> replace_index;
+                if (owner_pid != 0) {
+                    std::vector<TrayIconEntry> evicted_snapshot_entries;
+                    for (auto it = entries_.begin(); it != entries_.end();) {
+                        if (!it->restored_from_snapshot) {
+                            ++it;
+                            continue;
+                        }
+                        if (now_ms >= it->last_update_tick_ms &&
+                            (now_ms - it->last_update_tick_ms) > kTraySnapshotReconcileWindowMs) {
+                            it->restored_from_snapshot = false;
+                            ++it;
+                            continue;
+                        }
+                        DWORD entry_pid = it->snapshot_owner_pid;
+                        if (entry_pid == 0 && it->hwnd != nullptr && ::IsWindow(it->hwnd)) {
+                            ::GetWindowThreadProcessId(it->hwnd, &entry_pid);
+                        }
+                        if (entry_pid == owner_pid) {
+                            if (!replace_index.has_value()) {
+                                replace_index = static_cast<size_t>(it - entries_.begin());
+                            }
+                            evicted_snapshot_entries.push_back(std::move(*it));
+                            it = entries_.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                    if (changed_callback_) {
+                        for (const auto& evicted : evicted_snapshot_entries) {
+                            changed_callback_(TrayChangeType::Deleted, evicted);
+                        }
+                    }
+                }
+
                 if (entries_.size() >= kMaxTotalTrayIcons ||
                     (owner_pid != 0 && CountIconsForProcess(owner_pid) >= kMaxTrayIconsPerProcess)) {
                     ReapZombieIcons();
@@ -610,8 +653,17 @@ LRESULT TrayProtocolParser::HandleNotifyIconCommand(const COPYDATASTRUCT* cds) {
                 fresh.uid = data.uid;
                 fresh.guid = data.guid;
                 fresh.has_guid = key.use_guid;
-                entries_.push_back(std::move(fresh));
-                existing = &entries_.back();
+                if (replace_index.has_value() && *replace_index <= entries_.size()) {
+                    auto inserted = entries_.insert(
+                        entries_.begin() + static_cast<ptrdiff_t>(*replace_index),
+                        std::move(fresh));
+                    existing = &(*inserted);
+                } else {
+                    entries_.push_back(std::move(fresh));
+                    existing = &entries_.back();
+                }
+            } else {
+                existing->restored_from_snapshot = false;
             }
 
             if (data.hwnd != nullptr) {
@@ -740,6 +792,7 @@ LRESULT TrayProtocolParser::HandleNotifyIconCommand(const COPYDATASTRUCT* cds) {
 
         case NIM_SETVERSION: {
             if (TrayIconEntry* existing = FindEntryMutable(key, true)) {
+                existing->restored_from_snapshot = false;
                 existing->version = data.version;
                 if (changed_callback_) {
                     changed_callback_(TrayChangeType::VersionChanged, *existing);
@@ -1323,6 +1376,301 @@ size_t TrayProtocolParser::ReapZombieIcons() {
         }
     }
     return reaped;
+}
+
+namespace {
+
+inline constexpr uint32_t kTraySnapshotMagic = 0x5452534Eu; // "NSRT"
+inline constexpr uint32_t kTraySnapshotVersion = 1u;
+inline constexpr uint64_t kTraySnapshotTtlMs = 30000u;
+
+#pragma pack(push, 1)
+struct TraySnapshotHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t session_id;
+    uint32_t entry_count;
+    uint64_t saved_tick_ms;
+};
+
+struct TraySnapshotEntryHeader {
+    uint64_t hwnd_val;
+    uint32_t owner_pid;
+    uint32_t uid;
+    uint32_t callback_message;
+    uint32_t version;
+    uint32_t state;
+    uint8_t has_guid;
+    uint8_t reserved[3];
+    GUID guid;
+    uint32_t exe_path_chars;
+    uint32_t tooltip_chars;
+    int32_t bmp_width;
+    int32_t bmp_height;
+    uint64_t pixel_hash;
+    uint32_t bmp_bytes;
+};
+#pragma pack(pop)
+
+[[nodiscard]] bool WriteAllBytes(HANDLE h, const void* data, size_t bytes) noexcept {
+    const auto* ptr = static_cast<const uint8_t*>(data);
+    size_t remaining = bytes;
+    while (remaining > 0) {
+        const DWORD chunk = static_cast<DWORD>((std::min)(remaining, static_cast<size_t>(1u << 20)));
+        DWORD written = 0;
+        if (!::WriteFile(h, ptr, chunk, &written, nullptr) || written != chunk) {
+            return false;
+        }
+        ptr += written;
+        remaining -= written;
+    }
+    return true;
+}
+
+[[nodiscard]] bool ReadAllBytes(HANDLE h, void* data, size_t bytes) noexcept {
+    auto* ptr = static_cast<uint8_t*>(data);
+    size_t remaining = bytes;
+    while (remaining > 0) {
+        const DWORD chunk = static_cast<DWORD>((std::min)(remaining, static_cast<size_t>(1u << 20)));
+        DWORD read = 0;
+        if (!::ReadFile(h, ptr, chunk, &read, nullptr) || read != chunk) {
+            return false;
+        }
+        ptr += read;
+        remaining -= read;
+    }
+    return true;
+}
+
+} // namespace
+
+bool TrayProtocolParser::SaveRestartSnapshot(const std::wstring& snapshot_path) const noexcept {
+    if (snapshot_path.empty()) {
+        return false;
+    }
+
+    DWORD session_id = 0;
+    (void)::ProcessIdToSessionId(::GetCurrentProcessId(), &session_id);
+    const DWORD self_pid = ::GetCurrentProcessId();
+
+    std::vector<std::pair<const TrayIconEntry*, DWORD>> live_entries;
+    live_entries.reserve(entries_.size());
+    for (const auto& entry : entries_) {
+        if (entry.hwnd == nullptr || !::IsWindow(entry.hwnd)) {
+            continue;
+        }
+        DWORD pid = 0;
+        ::GetWindowThreadProcessId(entry.hwnd, &pid);
+        if (pid == 0 || pid == self_pid) {
+            continue;
+        }
+        live_entries.emplace_back(&entry, pid);
+    }
+
+    if (live_entries.empty()) {
+        ::DeleteFileW(snapshot_path.c_str());
+        return true;
+    }
+
+    const std::wstring tmp_path = snapshot_path + L".tmp";
+    HANDLE h = ::CreateFileW(
+        tmp_path.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    TraySnapshotHeader hdr{};
+    hdr.magic = kTraySnapshotMagic;
+    hdr.version = kTraySnapshotVersion;
+    hdr.session_id = session_id;
+    hdr.entry_count = static_cast<uint32_t>(live_entries.size());
+    hdr.saved_tick_ms = ::GetTickCount64();
+
+    bool ok = WriteAllBytes(h, &hdr, sizeof(hdr));
+    for (const auto& [entry_ptr, owner_pid] : live_entries) {
+        if (!ok) {
+            break;
+        }
+        const TrayIconEntry& e = *entry_ptr;
+        TraySnapshotEntryHeader eh{};
+        eh.hwnd_val = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e.hwnd));
+        eh.owner_pid = owner_pid;
+        eh.uid = e.uid;
+        eh.callback_message = e.callback_message;
+        eh.version = e.version;
+        eh.state = e.state;
+        eh.has_guid = e.has_guid ? 1u : 0u;
+        eh.guid = e.guid;
+        eh.exe_path_chars = static_cast<uint32_t>((std::min)(e.exe_path.size(), static_cast<size_t>(2048u)));
+        eh.tooltip_chars = static_cast<uint32_t>((std::min)(e.tooltip.size(), static_cast<size_t>(512u)));
+        if (e.icon_bitmap.IsValid()) {
+            eh.bmp_width = e.icon_bitmap.width;
+            eh.bmp_height = e.icon_bitmap.height;
+            eh.pixel_hash = e.icon_bitmap.pixel_hash;
+            eh.bmp_bytes = static_cast<uint32_t>(e.icon_bitmap.premultiplied_bgra.size());
+        }
+        ok = WriteAllBytes(h, &eh, sizeof(eh));
+        if (ok && eh.exe_path_chars > 0) {
+            ok = WriteAllBytes(h, e.exe_path.data(), eh.exe_path_chars * sizeof(wchar_t));
+        }
+        if (ok && eh.tooltip_chars > 0) {
+            ok = WriteAllBytes(h, e.tooltip.data(), eh.tooltip_chars * sizeof(wchar_t));
+        }
+        if (ok && eh.bmp_bytes > 0) {
+            ok = WriteAllBytes(h, e.icon_bitmap.premultiplied_bgra.data(), eh.bmp_bytes);
+        }
+    }
+
+    ::CloseHandle(h);
+    if (!ok) {
+        ::DeleteFileW(tmp_path.c_str());
+        return false;
+    }
+
+    if (!::MoveFileExW(tmp_path.c_str(), snapshot_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        ::DeleteFileW(tmp_path.c_str());
+        return false;
+    }
+    return true;
+}
+
+size_t TrayProtocolParser::RestoreRestartSnapshot(const std::wstring& snapshot_path) {
+    if (snapshot_path.empty()) {
+        return 0;
+    }
+
+    HANDLE h = ::CreateFileW(
+        snapshot_path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+
+    struct ScopedSnapshotCleanup {
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        const std::wstring& path;
+        ~ScopedSnapshotCleanup() noexcept {
+            if (handle != INVALID_HANDLE_VALUE) {
+                ::CloseHandle(handle);
+            }
+            ::DeleteFileW(path.c_str());
+        }
+    } cleanup{h, snapshot_path};
+
+    TraySnapshotHeader hdr{};
+    if (!ReadAllBytes(h, &hdr, sizeof(hdr))) {
+        return 0;
+    }
+
+    DWORD session_id = 0;
+    (void)::ProcessIdToSessionId(::GetCurrentProcessId(), &session_id);
+    const uint64_t now_ms = ::GetTickCount64();
+    if (hdr.magic != kTraySnapshotMagic ||
+        hdr.version != kTraySnapshotVersion ||
+        hdr.session_id != session_id ||
+        hdr.entry_count == 0 ||
+        hdr.entry_count > kMaxTotalTrayIcons ||
+        now_ms < hdr.saved_tick_ms ||
+        (now_ms - hdr.saved_tick_ms) > kTraySnapshotTtlMs) {
+        return 0;
+    }
+
+    const DWORD self_pid = ::GetCurrentProcessId();
+    size_t restored = 0;
+
+    for (uint32_t i = 0; i < hdr.entry_count; ++i) {
+        TraySnapshotEntryHeader eh{};
+        if (!ReadAllBytes(h, &eh, sizeof(eh))) {
+            break;
+        }
+        if (eh.exe_path_chars > 2048u || eh.tooltip_chars > 512u) {
+            break;
+        }
+        const bool has_bmp = (eh.bmp_width > 0 && eh.bmp_height > 0 && eh.bmp_bytes > 0);
+        if (has_bmp) {
+            if (eh.bmp_width > kMaxDecodedTrayIconDimension ||
+                eh.bmp_height > kMaxDecodedTrayIconDimension ||
+                eh.bmp_bytes != static_cast<uint32_t>(eh.bmp_width) *
+                                    static_cast<uint32_t>(eh.bmp_height) * 4u) {
+                break;
+            }
+        } else if (eh.bmp_bytes != 0) {
+            break;
+        }
+
+        std::wstring exe_path(eh.exe_path_chars, L'\0');
+        if (eh.exe_path_chars > 0 &&
+            !ReadAllBytes(h, exe_path.data(), eh.exe_path_chars * sizeof(wchar_t))) {
+            break;
+        }
+        std::wstring tooltip(eh.tooltip_chars, L'\0');
+        if (eh.tooltip_chars > 0 &&
+            !ReadAllBytes(h, tooltip.data(), eh.tooltip_chars * sizeof(wchar_t))) {
+            break;
+        }
+        std::vector<uint8_t> pixels;
+        if (eh.bmp_bytes > 0) {
+            pixels.resize(eh.bmp_bytes);
+            if (!ReadAllBytes(h, pixels.data(), eh.bmp_bytes)) {
+                break;
+            }
+        }
+
+        const HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(eh.hwnd_val));
+        if (hwnd == nullptr || !::IsWindow(hwnd)) {
+            continue;
+        }
+        DWORD live_pid = 0;
+        ::GetWindowThreadProcessId(hwnd, &live_pid);
+        if (live_pid == 0 || live_pid != eh.owner_pid || live_pid == self_pid) {
+            continue;
+        }
+
+        const uint32_t key_flags = (eh.has_guid != 0) ? NIF_GUID : 0u;
+        const TrayItemKey key = TrayItemKey::FromFields(key_flags, eh.guid, hwnd, eh.uid);
+        if (FindEntryMutable(key, /*allow_hwnd_uid_fallback=*/true) != nullptr) {
+            continue;
+        }
+        if (entries_.size() >= kMaxTotalTrayIcons) {
+            break;
+        }
+
+        TrayIconEntry entry{};
+        entry.key = key;
+        entry.hwnd = hwnd;
+        entry.uid = eh.uid;
+        entry.callback_message = eh.callback_message;
+        entry.version = eh.version;
+        entry.state = eh.state;
+        entry.guid = eh.guid;
+        entry.has_guid = key.use_guid;
+        entry.exe_path = std::move(exe_path);
+        entry.tooltip = std::move(tooltip);
+        if (has_bmp) {
+            entry.icon_bitmap.width = eh.bmp_width;
+            entry.icon_bitmap.height = eh.bmp_height;
+            entry.icon_bitmap.pixel_hash = eh.pixel_hash;
+            entry.icon_bitmap.premultiplied_bgra = std::move(pixels);
+        }
+        entry.last_update_tick_ms = now_ms;
+        entry.restored_from_snapshot = true;
+        entry.snapshot_owner_pid = live_pid;
+        entries_.push_back(std::move(entry));
+        ++restored;
+    }
+
+    return restored;
 }
 
 const TrayIconEntry* TrayProtocolParser::FindEntry(const TrayItemKey& key) const noexcept {
