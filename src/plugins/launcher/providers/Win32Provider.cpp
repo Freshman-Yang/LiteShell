@@ -404,19 +404,60 @@ void TraverseDirectorySafe(
     }
 }
 
-[[nodiscard]] std::wstring NormalizeScanRootPath(std::wstring_view raw_path) {
+[[nodiscard]] bool IsScriptHostExeFilename(std::wstring_view filename) noexcept {
+    static constexpr std::wstring_view kScriptHosts[] = {
+        L"cmd.exe",
+        L"powershell.exe",
+        L"pwsh.exe",
+        L"wscript.exe",
+        L"cscript.exe",
+        L"mshta.exe",
+    };
+    for (const auto& host : kScriptHosts) {
+        if (EqualsCaseInsensitive(filename, host)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool IsScriptFileExtension(std::wstring_view ext) noexcept {
+    static constexpr std::wstring_view kScriptExts[] = {
+        L".bat", L".cmd", L".ps1", L".vbs", L".vbe",
+        L".js",  L".jse", L".wsf", L".wsh", L".hta",
+    };
+    for (const auto& se : kScriptExts) {
+        if (EqualsCaseInsensitive(ext, se)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] std::wstring NormalizeFilesystemPath(std::wstring_view raw_path) {
     std::wstring res(raw_path);
     while (!res.empty() &&
            (res.back() == L' ' || res.back() == L'\t' || res.back() == L'\r' ||
-            res.back() == L'\n' || res.back() == L'"')) {
+            res.back() == L'\n' || res.back() == L'"' || res.back() == L'\'')) {
         res.pop_back();
     }
     while (!res.empty() &&
-           (res.front() == L' ' || res.front() == L'\t' || res.front() == L'"')) {
+           (res.front() == L' ' || res.front() == L'\t' || res.front() == L'\r' ||
+            res.front() == L'\n' || res.front() == L'"' || res.front() == L'\'')) {
         res.erase(res.begin());
     }
-    res = os::ProcessLauncher::ExpandEnvStrings(res);
-    while (res.size() > 3 && (res.back() == L'\\' || res.back() == L'/')) {
+    if (res.empty()) {
+        return res;
+    }
+    if (res.find(L'%') != std::wstring::npos) {
+        res = os::ProcessLauncher::ExpandEnvStrings(res);
+    }
+    for (wchar_t& ch : res) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+    }
+    while (res.size() > 3 && res.back() == L'\\') {
         res.pop_back();
     }
     if (res.size() == 2 && res[1] == L':') {
@@ -425,10 +466,23 @@ void TraverseDirectorySafe(
     return res;
 }
 
-struct SearchPathConfig {
-    std::wstring path;
-    int max_depth = 4;
-};
+[[nodiscard]] inline std::wstring_view ExtractParentDirView(
+    std::wstring_view normalized_path) noexcept {
+    const size_t pos = normalized_path.find_last_of(L"\\/");
+    if (pos == std::wstring_view::npos || pos == 0) {
+        return {};
+    }
+    if (pos == 2 && normalized_path[1] == L':') {
+        return normalized_path.substr(0, 3);
+    }
+    return normalized_path.substr(0, pos);
+}
+
+[[nodiscard]] inline uint64_t MakeDirStemHash(
+    std::wstring_view dir_norm, std::wstring_view stem) noexcept {
+    return HashStringCaseInsensitiveFNV1a(
+        stem, HashStringFNV1a(L"|", HashStringCaseInsensitiveFNV1a(dir_norm)));
+}
 
 [[nodiscard]] bool LooksLikeFilesystemPath(std::wstring_view sv) noexcept {
     if (sv.size() >= 3 &&
@@ -439,6 +493,64 @@ struct SearchPathConfig {
     }
     return sv.size() >= 2 && sv[0] == L'\\' && sv[1] == L'\\';
 }
+
+template <typename Callback>
+void ForEachArgPathToken(std::wstring_view args, Callback&& on_token) {
+    const size_t n = args.size();
+    size_t i = 0;
+    while (i < n) {
+        while (i < n && (args[i] == L' ' || args[i] == L'\t' || args[i] == L'\r' ||
+                         args[i] == L'\n' || args[i] == L';')) {
+            ++i;
+        }
+        if (i >= n) {
+            break;
+        }
+        if (args[i] == L'"' || args[i] == L'\'') {
+            const wchar_t quote = args[i];
+            while (i < n && args[i] == quote) {
+                ++i;
+            }
+            const size_t start = i;
+            while (i < n && args[i] != quote) {
+                ++i;
+            }
+            if (i > start) {
+                on_token(args.substr(start, i - start));
+            }
+            while (i < n && args[i] == quote) {
+                ++i;
+            }
+        } else {
+            const size_t start = i;
+            while (i < n && args[i] != L' ' && args[i] != L'\t' && args[i] != L'\r' &&
+                   args[i] != L'\n' && args[i] != L';' && args[i] != L'"' && args[i] != L'\'') {
+                ++i;
+            }
+            if (i > start) {
+                std::wstring_view tok = args.substr(start, i - start);
+                if (!LooksLikeFilesystemPath(tok)) {
+                    const size_t eq = tok.find(L'=');
+                    if (eq != std::wstring_view::npos && eq + 1 < tok.size()) {
+                        tok.remove_prefix(eq + 1);
+                    }
+                }
+                if (!tok.empty()) {
+                    on_token(tok);
+                }
+            }
+        }
+    }
+}
+
+[[nodiscard]] std::wstring NormalizeScanRootPath(std::wstring_view raw_path) {
+    return NormalizeFilesystemPath(raw_path);
+}
+
+struct SearchPathConfig {
+    std::wstring path;
+    int max_depth = 4;
+};
 
 [[nodiscard]] std::wstring CleanExplorerArgument(std::wstring_view raw_args) {
     std::wstring_view sv = raw_args;
@@ -707,6 +819,8 @@ std::vector<SearchItem> Win32Provider::ScanUnifiedRoots(
 
     std::unordered_set<uint64_t> seen_target_args_hash;
     seen_target_args_hash.reserve(lnk_candidates.size() + exe_candidates.size());
+    std::unordered_set<uint64_t> seen_wrapped_exe_hash;
+    std::unordered_set<uint64_t> seen_wrapped_dir_stem;
     std::unordered_map<std::wstring, bool> dir_has_desktop_ini;
 
     ComPtr<IShellLinkW> shell_link;
@@ -735,9 +849,11 @@ std::vector<SearchItem> Win32Provider::ScanUnifiedRoots(
         wchar_t sz_args[INFOTIPSIZE]{};
         std::wstring_view args_view;
         bool skip_shortcut = false;
+        bool link_loaded = false;
 
         if (shell_link && persist_file &&
             SUCCEEDED(persist_file->Load(native_path.c_str(), STGM_READ))) {
+            link_loaded = true;
             target_path = ResolveShellLinkTargetWithFallback(
                 shell_link.Get(), stem_view, skip_shortcut);
             if (skip_shortcut) {
@@ -819,6 +935,75 @@ std::vector<SearchItem> Win32Provider::ScanUnifiedRoots(
             continue;
         }
 
+        // Script-host / script-file .lnk ownership deduplication against standalone .exe files
+        // in Pass 2 (reuses the already-loaded IShellLinkW with zero extra COM or disk I/O).
+        const bool is_script_host_target =
+            link_loaded && !target_path.empty() &&
+            IsScriptHostExeFilename(ExtractFilenameView(target_path));
+        const bool is_script_file_target =
+            link_loaded && !target_path.empty() &&
+            IsScriptFileExtension(ExtractExtensionView(target_path));
+        if (is_script_host_target || is_script_file_target) {
+            wchar_t sz_icon[MAX_PATH]{};
+            int icon_index = 0;
+            if (SUCCEEDED(shell_link->GetIconLocation(sz_icon, MAX_PATH, &icon_index)) &&
+                sz_icon[0] != L'\0') {
+                const std::wstring icon_path = NormalizeFilesystemPath(sz_icon);
+                if (LooksLikeFilesystemPath(icon_path) &&
+                    EndsWithCaseInsensitive(icon_path, L".exe") &&
+                    !IsScriptHostExeFilename(ExtractFilenameView(icon_path))) {
+                    const uint64_t icon_exe_hash =
+                        HashStringFNV1a(L"|", HashStringCaseInsensitiveFNV1a(icon_path));
+                    seen_wrapped_exe_hash.insert(icon_exe_hash);
+                }
+            }
+
+            auto record_wrapped_dir = [&](std::wstring_view raw_dir) {
+                const std::wstring norm_dir = NormalizeFilesystemPath(raw_dir);
+                if (!norm_dir.empty() && LooksLikeFilesystemPath(norm_dir)) {
+                    seen_wrapped_dir_stem.insert(MakeDirStemHash(norm_dir, stem_view));
+                }
+            };
+
+            wchar_t sz_workdir[MAX_PATH]{};
+            if (SUCCEEDED(shell_link->GetWorkingDirectory(sz_workdir, MAX_PATH)) &&
+                sz_workdir[0] != L'\0') {
+                record_wrapped_dir(sz_workdir);
+            }
+
+            if (is_script_file_target) {
+                const std::wstring norm_target = NormalizeFilesystemPath(target_path);
+                const std::wstring_view target_dir = ExtractParentDirView(norm_target);
+                if (!target_dir.empty()) {
+                    seen_wrapped_dir_stem.insert(MakeDirStemHash(target_dir, stem_view));
+                }
+            }
+
+            if (!args_view.empty()) {
+                ForEachArgPathToken(args_view, [&](std::wstring_view raw_tok) {
+                    if (raw_tok.size() < 4) {
+                        return;
+                    }
+                    const std::wstring norm_tok = NormalizeFilesystemPath(raw_tok);
+                    if (!LooksLikeFilesystemPath(norm_tok)) {
+                        return;
+                    }
+                    const std::wstring_view ext = ExtractExtensionView(norm_tok);
+                    if (IsScriptFileExtension(ext) || EqualsCaseInsensitive(ext, L".exe")) {
+                        const std::wstring_view dir = ExtractParentDirView(norm_tok);
+                        if (!dir.empty()) {
+                            seen_wrapped_dir_stem.insert(MakeDirStemHash(dir, stem_view));
+                        }
+                    }
+                });
+            }
+
+            const std::wstring_view lnk_parent = ExtractParentDirView(path_view);
+            if (!lnk_parent.empty()) {
+                record_wrapped_dir(lnk_parent);
+            }
+        }
+
         SearchItem item;
         std::wstring localized_name;
         if (DirectoryHasDesktopIni(path_view, dir_has_desktop_ini)) {
@@ -874,6 +1059,16 @@ std::vector<SearchItem> Win32Provider::ScanUnifiedRoots(
 
         const uint64_t hash_key =
             HashStringFNV1a(L"|", HashStringCaseInsensitiveFNV1a(path_view));
+        if (seen_wrapped_exe_hash.contains(hash_key)) {
+            continue;
+        }
+        if (!seen_wrapped_dir_stem.empty()) {
+            const std::wstring_view parent_dir = ExtractParentDirView(path_view);
+            if (!parent_dir.empty() &&
+                seen_wrapped_dir_stem.contains(MakeDirStemHash(parent_dir, stem_view))) {
+                continue;
+            }
+        }
         if (!seen_target_args_hash.insert(hash_key).second) {
             continue;
         }

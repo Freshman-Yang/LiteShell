@@ -14,6 +14,7 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace liteshell::modules {
 
@@ -111,6 +112,25 @@ namespace {
     std::wstring res = ToLowerPath(raw);
     ::CoTaskMemFree(raw);
     return res;
+}
+
+[[nodiscard]] bool IsGenericStartMenuSubdir(std::wstring_view name_lower) noexcept {
+    static constexpr std::wstring_view kGenericDirs[] = {
+        L"bin",
+        L"tools",
+        L"utilities",
+        L"vc",
+        L"x64",
+        L"x86",
+        L"64bit",
+        L"arm64",
+    };
+    for (const auto& generic : kGenericDirs) {
+        if (name_lower == generic) {
+            return true;
+        }
+    }
+    return false;
 }
 
 [[nodiscard]] std::wstring ResolveLocalizedFolderName(const std::wstring& folder_path) {
@@ -745,37 +765,146 @@ void StartAllAppsView::LoadFromCatalog(bool preserve_state) {
 
     // Resolve eligible root prefixes for Scheme I subfolder aggregation:
     // CommonPrograms + Programs + active custom scan roots (excluding Desktop/PublicDesktop).
-    std::vector<std::wstring> group_roots;
+    // Pure directory-shell stripping is enabled only for Start Menu roots; custom scan roots
+    // keep the first-level folder name so bin / x64 / 64bit never overwrite app names.
+    struct GroupRoot {
+        std::wstring path_lower;
+        bool is_start_menu = false;
+    };
+    std::vector<GroupRoot> group_roots;
     const std::wstring common_programs = ResolveKnownFolderLower(FOLDERID_CommonPrograms);
     const std::wstring user_programs = ResolveKnownFolderLower(FOLDERID_Programs);
     const std::wstring public_desktop = ResolveKnownFolderLower(FOLDERID_PublicDesktop);
     const std::wstring user_desktop = ResolveKnownFolderLower(FOLDERID_Desktop);
 
-    auto add_group_root = [&](const std::wstring& norm) {
+    auto add_group_root = [&](const std::wstring& norm, bool is_start_menu) {
         if (norm.empty() || norm == public_desktop || norm == user_desktop) {
             return;
         }
-        if (std::find(group_roots.begin(), group_roots.end(), norm) == group_roots.end()) {
-            group_roots.push_back(norm);
+        for (auto& existing : group_roots) {
+            if (existing.path_lower == norm) {
+                existing.is_start_menu = existing.is_start_menu || is_start_menu;
+                return;
+            }
         }
+        group_roots.push_back(GroupRoot{norm, is_start_menu});
     };
-    add_group_root(common_programs);
-    add_group_root(user_programs);
+    add_group_root(common_programs, true);
+    add_group_root(user_programs, true);
     if (config_center_ != nullptr) {
         const auto scan_roots =
             core::ResolveEffectiveLauncherScanRoots(config_center_->GetConfig().launcher_plugin);
         for (const auto& r : scan_roots) {
-            add_group_root(ToLowerPath(r.path));
+            add_group_root(ToLowerPath(r.path), false);
         }
     }
     std::sort(group_roots.begin(), group_roots.end(),
-              [](const std::wstring& a, const std::wstring& b) { return a.size() > b.size(); });
+              [](const GroupRoot& a, const GroupRoot& b) {
+                  return a.path_lower.size() > b.path_lower.size();
+              });
+
+    struct MatchedEntryPath {
+        size_t root_index = 0;
+        bool matched = false;
+        std::wstring orig_root_prefix;
+        std::vector<std::wstring> orig_segs;
+        std::vector<std::wstring> lower_segs;
+    };
+
+    auto try_match_entry_path =
+        [&](const std::wstring& raw_path, MatchedEntryPath& out) -> bool {
+        if (raw_path.empty()) {
+            return false;
+        }
+        std::wstring orig_norm(raw_path);
+        for (wchar_t& ch : orig_norm) {
+            if (ch == L'/') {
+                ch = L'\\';
+            }
+        }
+        while (orig_norm.size() > 3 && orig_norm.back() == L'\\') {
+            orig_norm.pop_back();
+        }
+        const std::wstring norm_path = ToLowerPath(orig_norm);
+        for (size_t root_idx = 0; root_idx < group_roots.size(); ++root_idx) {
+            const std::wstring& root = group_roots[root_idx].path_lower;
+            if (norm_path.size() > root.size() + 1 &&
+                norm_path.compare(0, root.size(), root) == 0 &&
+                norm_path[root.size()] == L'\\') {
+                const size_t rel_start = root.size() + 1;
+                const size_t last_slash = norm_path.find_last_of(L'\\');
+                if (last_slash == std::wstring::npos || last_slash <= rel_start) {
+                    return false;
+                }
+                out.orig_segs.clear();
+                out.lower_segs.clear();
+                size_t seg_start = rel_start;
+                while (seg_start < last_slash) {
+                    size_t seg_end = norm_path.find(L'\\', seg_start);
+                    if (seg_end == std::wstring::npos || seg_end > last_slash) {
+                        seg_end = last_slash;
+                    }
+                    if (seg_end > seg_start) {
+                        std::wstring orig_seg = orig_norm.substr(seg_start, seg_end - seg_start);
+                        std::wstring lower_seg = ToLowerUnicode(orig_seg);
+                        out.orig_segs.push_back(std::move(orig_seg));
+                        out.lower_segs.push_back(std::move(lower_seg));
+                    }
+                    seg_start = seg_end + 1;
+                }
+                if (out.orig_segs.empty()) {
+                    return false;
+                }
+                out.root_index = root_idx;
+                out.orig_root_prefix = orig_norm.substr(0, root.size());
+                out.matched = true;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Pass 1 (in-memory only): pre-match each entry against roots and aggregate direct file
+    // counts, subtree entry counts, and immediate valid child directories across Start Menu roots.
+    struct StartMenuDirStats {
+        size_t direct_file_count = 0;
+        size_t total_entry_count = 0;
+        std::unordered_set<std::wstring> child_dir_names_lower;
+    };
+    std::unordered_map<std::wstring, StartMenuDirStats> start_menu_dir_stats;
+    std::vector<MatchedEntryPath> matched_paths(raw_entries.size());
+
+    for (size_t i = 0; i < raw_entries.size(); ++i) {
+        const auto& entry = raw_entries[i];
+        if (entry.kind != shell_view::CatalogAppKind::Win32) {
+            continue;
+        }
+        auto& mp = matched_paths[i];
+        if (!try_match_entry_path(entry.action_path, mp) && !entry.target_exe_path.empty()) {
+            // Keep top-level .lnk shortcuts (e.g. Start Menu\GeoGebra.lnk) grouped with
+            // sibling executables when their target lives inside a custom scan subfolder.
+            (void)try_match_entry_path(entry.target_exe_path, mp);
+        }
+        if (mp.matched && group_roots[mp.root_index].is_start_menu) {
+            std::wstring prefix = mp.lower_segs[0];
+            for (size_t d = 0; d + 1 < mp.lower_segs.size(); ++d) {
+                auto& stats = start_menu_dir_stats[prefix];
+                stats.total_entry_count += 1;
+                stats.child_dir_names_lower.insert(mp.lower_segs[d + 1]);
+                prefix.push_back(L'\\');
+                prefix.append(mp.lower_segs[d + 1]);
+            }
+            auto& leaf_stats = start_menu_dir_stats[prefix];
+            leaf_stats.total_entry_count += 1;
+            leaf_stats.direct_file_count += 1;
+        }
+    }
 
     struct FolderChildCandidate {
         shell_view::CatalogAppEntry entry;
         std::wstring sort_key_lower;
         std::wstring name_lower;
-        size_t subdepth = 0; // 0 = directly under <root>\<Folder>\file.lnk
+        size_t subdepth = 0; // 0 = directly under chosen bucket folder
     };
     struct FolderBucket {
         std::wstring display_name;
@@ -787,95 +916,129 @@ void StartAllAppsView::LoadFromCatalog(bool preserve_state) {
     std::vector<shell_view::CatalogAppEntry> standalone_apps;
     standalone_apps.reserve(raw_entries.size());
 
-    auto try_match_group_folder =
-        [&](const std::wstring& raw_path,
-            std::wstring& out_folder_name,
-            std::wstring& out_folder_full_path,
-            size_t& out_subdepth) -> bool {
-        if (raw_path.empty()) {
-            return false;
+    // Pass 2: assign entries to buckets using controlled Start Menu shell stripping and
+    // collision-free relative path keys.
+    for (size_t i = 0; i < raw_entries.size(); ++i) {
+        auto& entry = raw_entries[i];
+        const auto& mp = matched_paths[i];
+        if (!mp.matched) {
+            standalone_apps.push_back(std::move(entry));
+            continue;
         }
-        const std::wstring norm_path = ToLowerPath(raw_path);
-        for (const auto& root : group_roots) {
-            if (norm_path.size() > root.size() + 1 &&
-                norm_path.compare(0, root.size(), root) == 0 &&
-                norm_path[root.size()] == L'\\') {
-                const size_t rel_start = root.size() + 1;
-                const size_t next_slash = norm_path.find(L'\\', rel_start);
-                if (next_slash != std::wstring::npos && next_slash > rel_start) {
-                    std::wstring orig_norm = raw_path;
-                    for (wchar_t& ch : orig_norm) {
-                        if (ch == L'/') ch = L'\\';
+
+        const GroupRoot& root = group_roots[mp.root_index];
+        size_t chosen_depth = 0;
+        std::wstring rel_prefix_lower = mp.lower_segs[0];
+
+        if (root.is_start_menu) {
+            while (chosen_depth + 1 < mp.lower_segs.size()) {
+                const auto it = start_menu_dir_stats.find(rel_prefix_lower);
+                if (it == start_menu_dir_stats.end() || it->second.direct_file_count > 0) {
+                    break;
+                }
+                const auto& child_dirs = it->second.child_dir_names_lower;
+                if (child_dirs.empty()) {
+                    break;
+                }
+
+                bool has_generic_child = false;
+                for (const auto& child_name : child_dirs) {
+                    if (IsGenericStartMenuSubdir(child_name)) {
+                        has_generic_child = true;
+                        break;
                     }
-                    if (next_slash <= orig_norm.size()) {
-                        out_folder_name = orig_norm.substr(rel_start, next_slash - rel_start);
-                        out_folder_full_path = orig_norm.substr(0, next_slash);
+                }
+                if (has_generic_child) {
+                    break;
+                }
+
+                const std::wstring& cur_name_lower = mp.lower_segs[chosen_depth];
+                const std::wstring& next_name_lower = mp.lower_segs[chosen_depth + 1];
+                if (child_dirs.size() == 1) {
+                    // Single-child wrapper shell: strip only if child preserves full outer name
+                    // (e.g. ESET -> ESET Security, Visual Studio -> Visual Studio Tools).
+                    if (cur_name_lower.empty() ||
+                        next_name_lower.find(cur_name_lower) == std::wstring::npos) {
+                        break;
                     }
-                    out_subdepth = 0;
-                    for (size_t k = next_slash + 1; k < norm_path.size(); ++k) {
-                        if (norm_path[k] == L'\\') {
-                            ++out_subdepth;
+                } else {
+                    // Multi-child vendor shell: strip only if at least one child directory
+                    // represents a real multi-entry product group (>= 2 entries), preventing
+                    // single-tool suites (e.g. Windows Kits) from shattering to top level.
+                    bool has_multi_entry_child = false;
+                    for (const auto& child_name : child_dirs) {
+                        std::wstring child_prefix;
+                        child_prefix.reserve(rel_prefix_lower.size() + 1 + child_name.size());
+                        child_prefix.append(rel_prefix_lower).push_back(L'\\');
+                        child_prefix.append(child_name);
+                        if (const auto cit = start_menu_dir_stats.find(child_prefix);
+                            cit != start_menu_dir_stats.end() &&
+                            cit->second.total_entry_count >= 2) {
+                            has_multi_entry_child = true;
+                            break;
                         }
                     }
-                    return !out_folder_name.empty();
+                    if (!has_multi_entry_child) {
+                        break;
+                    }
                 }
-                return false;
-            }
-        }
-        return false;
-    };
-
-    for (auto& entry : raw_entries) {
-        std::wstring matched_folder_name;
-        std::wstring matched_folder_full_path;
-        size_t matched_subdepth = 0;
-        if (entry.kind == shell_view::CatalogAppKind::Win32) {
-            if (!try_match_group_folder(
-                    entry.action_path,
-                    matched_folder_name,
-                    matched_folder_full_path,
-                    matched_subdepth) &&
-                !entry.target_exe_path.empty()) {
-                // Keep top-level .lnk shortcuts (e.g. Start Menu\GeoGebra.lnk) grouped with
-                // sibling executables when their target lives inside a custom scan subfolder.
-                (void)try_match_group_folder(
-                    entry.target_exe_path,
-                    matched_folder_name,
-                    matched_folder_full_path,
-                    matched_subdepth);
+                // Validated vendor shell or single-child wrapper: drill down into child directory.
+                ++chosen_depth;
+                rel_prefix_lower.push_back(L'\\');
+                rel_prefix_lower.append(mp.lower_segs[chosen_depth]);
             }
         }
 
-        if (!matched_folder_name.empty()) {
-            std::wstring key = ToLowerUnicode(matched_folder_name);
-            auto& bucket = folder_buckets[key];
-            if (bucket.display_name.empty()) {
-                bucket.display_name = std::move(matched_folder_name);
-            }
-            if (!bucket.localized_resolved &&
-                !matched_folder_full_path.empty() &&
-                matched_folder_full_path != bucket.last_checked_folder_path) {
-                bucket.last_checked_folder_path = matched_folder_full_path;
-                std::wstring localized = ResolveLocalizedFolderName(matched_folder_full_path);
-                if (!localized.empty()) {
-                    bucket.display_name = std::move(localized);
-                    bucket.localized_resolved = true;
-                }
-            }
-            FolderChildCandidate cand{};
-            cand.sort_key_lower = BuildSortKeyLower(entry.name, entry.pinyin);
-            cand.name_lower = ToLowerUnicode(entry.name);
-            cand.subdepth = matched_subdepth;
-            cand.entry = std::move(entry);
-            bucket.items.push_back(std::move(cand));
+        std::wstring bucket_key;
+        if (root.is_start_menu) {
+            bucket_key.reserve(3 + rel_prefix_lower.size());
+            bucket_key.append(L"sm:").append(rel_prefix_lower);
         } else {
-            standalone_apps.push_back(std::move(entry));
+            bucket_key.reserve(6 + root.path_lower.size() + mp.lower_segs[0].size());
+            bucket_key.append(L"root:").append(root.path_lower).push_back(L'\\');
+            bucket_key.append(mp.lower_segs[0]);
         }
+
+        std::wstring matched_folder_full_path = mp.orig_root_prefix;
+        for (size_t d = 0; d <= chosen_depth; ++d) {
+            matched_folder_full_path.push_back(L'\\');
+            matched_folder_full_path.append(mp.orig_segs[d]);
+        }
+        const size_t matched_subdepth = (mp.orig_segs.size() - 1) - chosen_depth;
+
+        auto& bucket = folder_buckets[bucket_key];
+        if (bucket.display_name.empty()) {
+            bucket.display_name = mp.orig_segs[chosen_depth];
+        }
+        if (!bucket.localized_resolved &&
+            !matched_folder_full_path.empty() &&
+            matched_folder_full_path != bucket.last_checked_folder_path) {
+            bucket.last_checked_folder_path = matched_folder_full_path;
+            std::wstring localized = ResolveLocalizedFolderName(matched_folder_full_path);
+            if (!localized.empty()) {
+                bucket.display_name = std::move(localized);
+                bucket.localized_resolved = true;
+            }
+        }
+        FolderChildCandidate cand{};
+        cand.sort_key_lower = BuildSortKeyLower(entry.name, entry.pinyin);
+        cand.name_lower = ToLowerUnicode(entry.name);
+        cand.subdepth = matched_subdepth;
+        cand.entry = std::move(entry);
+        bucket.items.push_back(std::move(cand));
     }
 
     folders_.clear();
     top_entries_.clear();
     top_entries_.reserve(standalone_apps.size() + folder_buckets.size());
+
+    const auto admin_tools_it = folder_buckets.find(L"sm:administrative tools");
+    const bool has_admin_tools_folder =
+        (admin_tools_it != folder_buckets.end() && admin_tools_it->second.items.size() >= 2);
+    const std::wstring user_admin_lnk =
+        user_programs.empty() ? std::wstring{} : (user_programs + L"\\administrative tools.lnk");
+    const std::wstring common_admin_lnk =
+        common_programs.empty() ? std::wstring{} : (common_programs + L"\\administrative tools.lnk");
 
     // Auto-flatten 1-item subfolders; fold >=2-item subfolders into FolderNode.
     for (auto& [key_lower, bucket] : folder_buckets) {
@@ -922,6 +1085,19 @@ void StartAllAppsView::LoadFromCatalog(bool preserve_state) {
     }
 
     for (auto& app : standalone_apps) {
+        // When Windows' Administrative Tools folder ("Windows 工具") is already present as a
+        // collapsible folder, omit the redundant top-level Administrative Tools.lnk -> control.exe
+        // entry that opens the exact same folder view under an identical localized display name.
+        if (has_admin_tools_folder && app.kind == shell_view::CatalogAppKind::Win32) {
+            const std::wstring action_lower = ToLowerPath(app.action_path);
+            if ((!user_admin_lnk.empty() && action_lower == user_admin_lnk) ||
+                (!common_admin_lnk.empty() && action_lower == common_admin_lnk)) {
+                const std::wstring target_lower = ToLowerPath(app.target_exe_path);
+                if (target_lower.ends_with(L"\\control.exe")) {
+                    continue;
+                }
+            }
+        }
         TopEntry top;
         top.is_folder = false;
         top.bucket = ResolveBucketLetter(app.name, app.pinyin);
