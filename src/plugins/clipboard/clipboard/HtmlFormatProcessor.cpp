@@ -1738,6 +1738,214 @@ uint64_t ComputeCanonicalRtfHash(const std::vector<uint8_t>& rtf_bytes, uint64_t
     return h;
 }
 
+namespace {
+
+[[nodiscard]] std::string_view ExtractHtmlTagName(std::string_view tag) noexcept {
+    size_t i = 0;
+    while (i < tag.size() &&
+           (tag[i] == ' ' || tag[i] == '\t' || tag[i] == '\r' || tag[i] == '\n')) {
+        ++i;
+    }
+    const size_t start = i;
+    if (i < tag.size() && tag[i] == '/') {
+        ++i;
+    }
+    while (i < tag.size()) {
+        const unsigned char ch = static_cast<unsigned char>(tag[i]);
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == ':' || ch == '-' || ch == '_') {
+            ++i;
+        } else {
+            break;
+        }
+    }
+    return tag.substr(start, i - start);
+}
+
+[[nodiscard]] bool EqualsTagIgnoreCase(std::string_view name, std::string_view expected) noexcept {
+    return name.size() == expected.size() && StartsWithIgnoreCase(name, expected);
+}
+
+[[nodiscard]] bool TryDecodeHtmlEntityUtf8(
+    std::string_view html,
+    size_t pos,
+    size_t end,
+    std::string& out,
+    size_t& out_next_pos) {
+    const size_t entity_len = (std::min<size_t>)(16, end - pos);
+    const size_t rel_semi = html.substr(pos, entity_len).find(';');
+    const size_t semi = (rel_semi == std::string_view::npos) ? std::string_view::npos : (pos + rel_semi);
+    if (semi == std::string_view::npos || semi - pos > 16) {
+        return false;
+    }
+
+    const std::string_view entity = html.substr(pos + 1, semi - pos - 1);
+    uint32_t cp = 0;
+    if (entity == "amp") cp = '&';
+    else if (entity == "lt") cp = '<';
+    else if (entity == "gt") cp = '>';
+    else if (entity == "quot") cp = '"';
+    else if (entity == "apos") cp = '\'';
+    else if (entity == "nbsp" || entity == "ensp" || entity == "emsp" || entity == "thinsp") cp = 0xA0;
+    else if (entity == "ndash") cp = 0x2013;
+    else if (entity == "mdash") cp = 0x2014;
+    else if (entity == "hellip") cp = 0x2026;
+    else if (entity.starts_with("#")) {
+        size_t i = 1;
+        uint32_t radix = 10;
+        if (i < entity.size() && (entity[i] == 'x' || entity[i] == 'X')) {
+            radix = 16;
+            ++i;
+        }
+        for (; i < entity.size(); ++i) {
+            const int digit = HexVal(entity[i]);
+            if (digit < 0 || static_cast<uint32_t>(digit) >= radix ||
+                cp > (0x10FFFFU - static_cast<uint32_t>(digit)) / radix) {
+                cp = 0;
+                break;
+            }
+            cp = cp * radix + static_cast<uint32_t>(digit);
+        }
+    }
+
+    if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        return false;
+    }
+
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else {
+        if (cp >= 0x10000) out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        if (cp >= 0x800) {
+            out.push_back(static_cast<char>((cp >= 0x10000 ? 0x80 : 0xE0) | ((cp >> 12) & 0x3F)));
+        }
+        out.push_back(static_cast<char>((cp >= 0x800 ? 0x80 : 0xC0) | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    out_next_pos = semi + 1;
+    return true;
+}
+
+[[nodiscard]] bool IsIgnorablePreviewChar(wchar_t c) noexcept {
+    return c == 0x007FU || c == 0x200BU || c == 0x200CU ||
+           c == 0x200EU || c == 0x200FU || c == 0xFEFFU;
+}
+
+[[nodiscard]] bool IsCollapsiblePreviewWhitespace(wchar_t c) noexcept {
+    return c <= 0x0020U || c == 0x0085U || c == 0x00A0U || c == 0x1680U ||
+           (c >= 0x2000U && c <= 0x200AU) ||
+           c == 0x2028U || c == 0x2029U || c == 0x202FU ||
+           c == 0x205FU || c == 0x3000U;
+}
+
+[[nodiscard]] bool IsLowSurrogateWchar(wchar_t c) noexcept {
+    return c >= 0xDC00U && c <= 0xDFFFU;
+}
+
+[[nodiscard]] std::wstring NormalizeTableCellUtf8(std::string_view utf8_raw, size_t max_chars) {
+    if (utf8_raw.empty() || max_chars == 0) {
+        return {};
+    }
+    const std::wstring wide = Utf8OrAcpToWide(utf8_raw);
+    std::wstring out;
+    out.reserve((std::min<size_t>)(wide.size(), max_chars + 2));
+
+    bool pending_space = false;
+    for (size_t i = 0; i < wide.size(); ++i) {
+        const wchar_t ch = wide[i];
+        if (IsIgnorablePreviewChar(ch)) {
+            continue;
+        }
+        if (IsCollapsiblePreviewWhitespace(ch)) {
+            if (!out.empty()) {
+                pending_space = true;
+            }
+            continue;
+        }
+        if (os::IsHighSurrogateChar(ch)) {
+            if (i + 1 >= wide.size() || !IsLowSurrogateWchar(wide[i + 1])) {
+                continue;
+            }
+            const size_t needed = (pending_space ? 1U : 0U) + 2U;
+            if (out.size() + needed > max_chars) {
+                break;
+            }
+            if (pending_space) {
+                out.push_back(L' ');
+                pending_space = false;
+            }
+            out.push_back(ch);
+            out.push_back(wide[++i]);
+            continue;
+        }
+        if (IsLowSurrogateWchar(ch)) {
+            continue;
+        }
+        const size_t needed = (pending_space ? 1U : 0U) + 1U;
+        if (out.size() + needed > max_chars) {
+            break;
+        }
+        if (pending_space) {
+            out.push_back(L' ');
+            pending_space = false;
+        }
+        out.push_back(ch);
+    }
+    return out;
+}
+
+void AppendCappedRowPiece(
+    std::wstring& row,
+    std::wstring_view piece,
+    size_t max_chars,
+    bool& was_truncated) {
+    for (size_t i = 0; i < piece.size(); ++i) {
+        const wchar_t ch = piece[i];
+        if (os::IsHighSurrogateChar(ch)) {
+            if (i + 1 >= piece.size() || !IsLowSurrogateWchar(piece[i + 1])) {
+                continue;
+            }
+            if (row.size() + 2 > max_chars) {
+                was_truncated = true;
+                return;
+            }
+            row.push_back(ch);
+            row.push_back(piece[++i]);
+            continue;
+        }
+        if (IsLowSurrogateWchar(ch)) {
+            continue;
+        }
+        if (row.size() + 1 > max_chars) {
+            was_truncated = true;
+            return;
+        }
+        row.push_back(ch);
+    }
+}
+
+void FinalizeTruncatedRowEllipsis(std::wstring& row, size_t max_chars) {
+    if (row.empty() || max_chars == 0) {
+        return;
+    }
+    while (!row.empty() && row.back() == L' ') {
+        row.pop_back();
+    }
+    if (row.size() >= max_chars) {
+        if (row.size() >= 2 && IsLowSurrogateWchar(row.back()) &&
+            os::IsHighSurrogateChar(row[row.size() - 2])) {
+            row.resize(row.size() - 2);
+        } else {
+            row.pop_back();
+        }
+    }
+    if (!row.empty() && row.back() != L'\x2026') {
+        row.push_back(L'\x2026');
+    }
+}
+
+} // namespace
+
 std::wstring ExtractPlainTextFromCfHtml(const std::vector<uint8_t>& bytes) {
     const std::string_view html(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     size_t begin = FindIgnoreCase(html, "<!--StartFragment-->");
@@ -1760,8 +1968,9 @@ std::wstring ExtractPlainTextFromCfHtml(const std::vector<uint8_t>& bytes) {
                 break;
             }
             const std::string_view tag = html.substr(pos + 1, close - pos - 1);
-            if (StartsWithIgnoreCase(tag, "style") || StartsWithIgnoreCase(tag, "script")) {
-                const char* key = StartsWithIgnoreCase(tag, "style") ? "</style" : "</script";
+            const std::string_view tag_name = ExtractHtmlTagName(tag);
+            if (EqualsTagIgnoreCase(tag_name, "style") || EqualsTagIgnoreCase(tag_name, "script")) {
+                const char* key = EqualsTagIgnoreCase(tag_name, "style") ? "</style" : "</script";
                 const size_t closing_tag = FindIgnoreCase(html, key, close + 1);
                 const size_t closing_end = (closing_tag == std::string_view::npos)
                     ? std::string_view::npos
@@ -1769,59 +1978,20 @@ std::wstring ExtractPlainTextFromCfHtml(const std::vector<uint8_t>& bytes) {
                 pos = (closing_end == std::string_view::npos) ? end : (closing_end + 1);
                 continue;
             }
-            if (StartsWithIgnoreCase(tag, "br") || StartsWithIgnoreCase(tag, "/p") ||
-                StartsWithIgnoreCase(tag, "/div") || StartsWithIgnoreCase(tag, "/tr")) {
+            if (EqualsTagIgnoreCase(tag_name, "br") || EqualsTagIgnoreCase(tag_name, "/p") ||
+                EqualsTagIgnoreCase(tag_name, "/div") || EqualsTagIgnoreCase(tag_name, "/tr")) {
                 text.push_back('\n');
-            } else if (StartsWithIgnoreCase(tag, "/td")) {
+            } else if (EqualsTagIgnoreCase(tag_name, "/td") || EqualsTagIgnoreCase(tag_name, "/th")) {
                 text.push_back('\t');
             }
             pos = close + 1;
             continue;
         }
         if (html[pos] == '&') {
-            const size_t entity_len = (std::min<size_t>)(16, end - pos);
-            const size_t rel_semi = html.substr(pos, entity_len).find(';');
-            const size_t semi = (rel_semi == std::string_view::npos) ? std::string_view::npos : (pos + rel_semi);
-            if (semi != std::string_view::npos && semi - pos <= 16) {
-                const std::string_view entity = html.substr(pos + 1, semi - pos - 1);
-                uint32_t cp = 0;
-                if (entity == "amp") cp = '&';
-                else if (entity == "lt") cp = '<';
-                else if (entity == "gt") cp = '>';
-                else if (entity == "quot") cp = '"';
-                else if (entity == "apos") cp = '\'';
-                else if (entity == "nbsp") cp = 0xA0;
-                else if (entity.starts_with("#")) {
-                    size_t i = 1;
-                    uint32_t radix = 10;
-                    if (i < entity.size() && (entity[i] == 'x' || entity[i] == 'X')) {
-                        radix = 16;
-                        ++i;
-                    }
-                    for (; i < entity.size(); ++i) {
-                        const int digit = HexVal(entity[i]);
-                        if (digit < 0 || static_cast<uint32_t>(digit) >= radix ||
-                            cp > (0x10FFFFU - static_cast<uint32_t>(digit)) / radix) {
-                            cp = 0;
-                            break;
-                        }
-                        cp = cp * radix + static_cast<uint32_t>(digit);
-                    }
-                }
-                if (cp != 0 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)) {
-                    if (cp < 0x80) {
-                        text.push_back(static_cast<char>(cp));
-                    } else {
-                        if (cp >= 0x10000) text.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-                        if (cp >= 0x800) {
-                            text.push_back(static_cast<char>((cp >= 0x10000 ? 0x80 : 0xE0) | ((cp >> 12) & 0x3F)));
-                        }
-                        text.push_back(static_cast<char>((cp >= 0x800 ? 0x80 : 0xC0) | ((cp >> 6) & 0x3F)));
-                        text.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                    }
-                    pos = semi + 1;
-                    continue;
-                }
+            size_t next_pos = pos;
+            if (TryDecodeHtmlEntityUtf8(html, pos, end, text, next_pos)) {
+                pos = next_pos;
+                continue;
             }
         }
         text.push_back(html[pos++]);
@@ -1832,6 +2002,308 @@ std::wstring ExtractPlainTextFromCfHtml(const std::vector<uint8_t>& bytes) {
         wide.pop_back();
     }
     return wide;
+}
+
+bool TryBuildTabularPreviewFromCfHtml(
+    const std::vector<uint8_t>& bytes,
+    std::wstring& out_preview,
+    size_t max_rows,
+    size_t max_chars_per_row) {
+    out_preview.clear();
+    if (bytes.empty() || max_rows < 2 || max_chars_per_row < 8) {
+        return false;
+    }
+
+    const std::string_view html(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    size_t begin = FindIgnoreCase(html, "<!--StartFragment-->");
+    begin = (begin == std::string_view::npos) ? 0 : (begin + 20);
+    size_t end = FindIgnoreCase(html, "<!--EndFragment-->", begin);
+    if (end == std::string_view::npos) {
+        end = html.size();
+    }
+    if (begin >= end) {
+        return false;
+    }
+
+    const std::string_view fragment = html.substr(begin, end - begin);
+    if (FindIgnoreCase(fragment, "<table") == std::string_view::npos) {
+        return false;
+    }
+
+    constexpr size_t kMaxLeadingProseChars = 42;
+    constexpr size_t kMaxRawCellBytes = 512;
+    constexpr size_t kMaxRawLeadingBytes = 384;
+
+    std::vector<std::wstring> output_lines;
+    output_lines.reserve(max_rows);
+    size_t table_row_count = 0;
+
+    int table_depth = 0;
+    bool seen_any_table = false;
+    bool in_row = false;
+    bool in_cell = false;
+
+    std::string leading_raw;
+    size_t leading_prose_chars = 0;
+    std::string current_cell_raw;
+    std::wstring current_row_text;
+    bool current_row_truncated = false;
+    size_t current_row_cell_count = 0;
+
+    auto flush_leading_block = [&]() -> bool {
+        if (leading_raw.empty()) {
+            return true;
+        }
+        std::wstring block = NormalizeTableCellUtf8(leading_raw, kMaxLeadingProseChars + 4);
+        leading_raw.clear();
+        if (block.empty()) {
+            return true;
+        }
+        leading_prose_chars += block.size();
+        if (leading_prose_chars > kMaxLeadingProseChars || !output_lines.empty()) {
+            return false;
+        }
+        if (block.size() > max_chars_per_row) {
+            std::wstring capped;
+            bool truncated = false;
+            AppendCappedRowPiece(capped, block, max_chars_per_row, truncated);
+            if (truncated) {
+                FinalizeTruncatedRowEllipsis(capped, max_chars_per_row);
+            }
+            output_lines.push_back(std::move(capped));
+        } else {
+            output_lines.push_back(std::move(block));
+        }
+        return true;
+    };
+
+    auto flush_cell = [&]() {
+        if (!in_cell) {
+            return;
+        }
+        in_cell = false;
+        if (current_cell_raw.empty()) {
+            return;
+        }
+        std::wstring cell = NormalizeTableCellUtf8(current_cell_raw, max_chars_per_row + 2);
+        current_cell_raw.clear();
+        if (cell.empty()) {
+            return;
+        }
+
+        if (!current_row_truncated) {
+            if (current_row_cell_count > 0) {
+                if (current_row_text.size() + 3 < max_chars_per_row) {
+                    current_row_text.append(L" | ");
+                } else {
+                    current_row_truncated = true;
+                }
+            }
+            if (!current_row_truncated) {
+                AppendCappedRowPiece(current_row_text, cell, max_chars_per_row, current_row_truncated);
+            }
+        }
+        ++current_row_cell_count;
+    };
+
+    auto flush_row = [&]() {
+        flush_cell();
+        in_row = false;
+        if (!current_row_text.empty()) {
+            if (current_row_truncated) {
+                FinalizeTruncatedRowEllipsis(current_row_text, max_chars_per_row);
+            }
+            if (output_lines.size() < max_rows) {
+                output_lines.push_back(std::move(current_row_text));
+                ++table_row_count;
+            }
+        }
+        current_row_text.clear();
+        current_row_truncated = false;
+        current_row_cell_count = 0;
+    };
+
+    auto skip_until_close_tag = [&](size_t search_from, std::string_view close_key) -> size_t {
+        const size_t closing_tag = FindIgnoreCase(html, close_key, search_from);
+        if (closing_tag == std::string_view::npos || closing_tag >= end) {
+            return end;
+        }
+        const size_t closing_end = html.find('>', closing_tag);
+        return (closing_end == std::string_view::npos || closing_end >= end) ? end : (closing_end + 1);
+    };
+
+    for (size_t pos = begin; pos < end && output_lines.size() < max_rows;) {
+        if (html[pos] == '<') {
+            if (html.substr(pos, 4) == "<!--") {
+                const size_t close = html.find("-->", pos + 4);
+                pos = (close == std::string_view::npos || close >= end) ? end : (close + 3);
+                continue;
+            }
+            const size_t close = html.find('>', pos + 1);
+            if (close == std::string_view::npos || close >= end) {
+                break;
+            }
+            const std::string_view tag = html.substr(pos + 1, close - pos - 1);
+            const std::string_view name = ExtractHtmlTagName(tag);
+            pos = close + 1;
+
+            if (EqualsTagIgnoreCase(name, "style")) {
+                pos = skip_until_close_tag(pos, "</style");
+                continue;
+            }
+            if (EqualsTagIgnoreCase(name, "script")) {
+                pos = skip_until_close_tag(pos, "</script");
+                continue;
+            }
+            if (EqualsTagIgnoreCase(name, "head")) {
+                pos = skip_until_close_tag(pos, "</head");
+                continue;
+            }
+            if (EqualsTagIgnoreCase(name, "title")) {
+                pos = skip_until_close_tag(pos, "</title");
+                continue;
+            }
+            if (EqualsTagIgnoreCase(name, "colgroup")) {
+                pos = skip_until_close_tag(pos, "</colgroup");
+                continue;
+            }
+            if (EqualsTagIgnoreCase(name, "noscript")) {
+                pos = skip_until_close_tag(pos, "</noscript");
+                continue;
+            }
+            if (EqualsTagIgnoreCase(name, "template")) {
+                pos = skip_until_close_tag(pos, "</template");
+                continue;
+            }
+
+            if (EqualsTagIgnoreCase(name, "table")) {
+                if (!seen_any_table) {
+                    if (!flush_leading_block()) {
+                        return false;
+                    }
+                    seen_any_table = true;
+                } else if (in_row || in_cell) {
+                    // Nested table inside an outer cell: flush any outer text before entering inner rows
+                    flush_row();
+                }
+                ++table_depth;
+                continue;
+            }
+            if (EqualsTagIgnoreCase(name, "/table")) {
+                if (in_row || in_cell) {
+                    flush_row();
+                }
+                if (table_depth > 0) {
+                    --table_depth;
+                }
+                continue;
+            }
+
+            if (table_depth > 0) {
+                if (EqualsTagIgnoreCase(name, "tr")) {
+                    if (in_row || in_cell) {
+                        flush_row();
+                    }
+                    in_row = true;
+                } else if (EqualsTagIgnoreCase(name, "/tr")) {
+                    flush_row();
+                } else if (EqualsTagIgnoreCase(name, "td") || EqualsTagIgnoreCase(name, "th")) {
+                    if (!in_row) {
+                        in_row = true;
+                    }
+                    if (in_cell) {
+                        flush_cell();
+                    }
+                    in_cell = true;
+                    current_cell_raw.clear();
+                } else if (EqualsTagIgnoreCase(name, "/td") || EqualsTagIgnoreCase(name, "/th")) {
+                    flush_cell();
+                } else if (in_cell &&
+                           (EqualsTagIgnoreCase(name, "br") ||
+                            EqualsTagIgnoreCase(name, "p") || EqualsTagIgnoreCase(name, "/p") ||
+                            EqualsTagIgnoreCase(name, "div") || EqualsTagIgnoreCase(name, "/div") ||
+                            EqualsTagIgnoreCase(name, "li") || EqualsTagIgnoreCase(name, "/li"))) {
+                    if (!current_cell_raw.empty() && current_cell_raw.size() < kMaxRawCellBytes) {
+                        current_cell_raw.push_back(' ');
+                    }
+                }
+            } else if (!seen_any_table) {
+                if (EqualsTagIgnoreCase(name, "br") ||
+                    EqualsTagIgnoreCase(name, "/p") || EqualsTagIgnoreCase(name, "/div") ||
+                    EqualsTagIgnoreCase(name, "/li") ||
+                    EqualsTagIgnoreCase(name, "/h1") || EqualsTagIgnoreCase(name, "/h2") ||
+                    EqualsTagIgnoreCase(name, "/h3") || EqualsTagIgnoreCase(name, "/h4") ||
+                    EqualsTagIgnoreCase(name, "/h5") || EqualsTagIgnoreCase(name, "/h6")) {
+                    if (!flush_leading_block()) {
+                        return false;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (table_depth > 0 && in_cell) {
+            if (html[pos] == '&') {
+                size_t next_pos = pos;
+                if (current_cell_raw.size() < kMaxRawCellBytes) {
+                    if (TryDecodeHtmlEntityUtf8(html, pos, end, current_cell_raw, next_pos)) {
+                        pos = next_pos;
+                        continue;
+                    }
+                } else {
+                    const size_t entity_len = (std::min<size_t>)(16, end - pos);
+                    const size_t rel_semi = html.substr(pos, entity_len).find(';');
+                    if (rel_semi != std::string_view::npos) {
+                        pos += rel_semi + 1;
+                        continue;
+                    }
+                }
+            }
+            if (current_cell_raw.size() < kMaxRawCellBytes) {
+                current_cell_raw.push_back(html[pos]);
+            }
+            ++pos;
+        } else if (!seen_any_table) {
+            if (html[pos] == '&') {
+                size_t next_pos = pos;
+                if (leading_raw.size() < kMaxRawLeadingBytes &&
+                    TryDecodeHtmlEntityUtf8(html, pos, end, leading_raw, next_pos)) {
+                    pos = next_pos;
+                    continue;
+                }
+            }
+            if (leading_raw.size() < kMaxRawLeadingBytes) {
+                leading_raw.push_back(html[pos]);
+            } else {
+                // Overflowed raw leading text buffer before any <table>: check prose length immediately
+                if (!flush_leading_block()) {
+                    return false;
+                }
+                if (leading_prose_chars > kMaxLeadingProseChars) {
+                    return false;
+                }
+            }
+            ++pos;
+        } else {
+            ++pos;
+        }
+    }
+
+    if (in_row || in_cell) {
+        flush_row();
+    }
+
+    if (table_row_count < 2 || output_lines.size() < 2) {
+        return false;
+    }
+
+    for (size_t i = 0; i < output_lines.size(); ++i) {
+        if (i > 0) {
+            out_preview.push_back(L'\n');
+        }
+        out_preview.append(output_lines[i]);
+    }
+    return !out_preview.empty();
 }
 
 bool ExtractFirstRtfPictBytes(

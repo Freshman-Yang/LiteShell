@@ -206,6 +206,221 @@ bool ReadWString(
     return StorageManager::MakePreviewText(out, StorageManager::kMaxPreviewChars);
 }
 
+void AppendCappedPieceLocal(
+    std::wstring& out,
+    std::wstring_view piece,
+    size_t max_chars,
+    bool& truncated) {
+    for (size_t i = 0; i < piece.size(); ++i) {
+        const wchar_t ch = piece[i];
+        if (os::IsHighSurrogateChar(ch)) {
+            if (i + 1 >= piece.size() || !IsLowSurrogateCharLocal(piece[i + 1])) {
+                continue;
+            }
+            if (out.size() + 2 > max_chars) {
+                truncated = true;
+                return;
+            }
+            out.push_back(ch);
+            out.push_back(piece[++i]);
+            continue;
+        }
+        if (IsLowSurrogateCharLocal(ch)) {
+            continue;
+        }
+        if (out.size() + 1 > max_chars) {
+            truncated = true;
+            return;
+        }
+        out.push_back(ch);
+    }
+}
+
+void FinalizeTruncatedRowLocal(std::wstring& row, size_t max_chars) {
+    if (row.empty() || max_chars == 0) {
+        return;
+    }
+    while (!row.empty() && row.back() == L' ') {
+        row.pop_back();
+    }
+    if (row.size() >= max_chars) {
+        if (row.size() >= 2 && IsLowSurrogateCharLocal(row.back()) &&
+            os::IsHighSurrogateChar(row[row.size() - 2])) {
+            row.resize(row.size() - 2);
+        } else {
+            row.pop_back();
+        }
+    }
+    if (!row.empty() && row.back() != L'\x2026') {
+        row.push_back(L'\x2026');
+    }
+}
+
+[[nodiscard]] bool TryBuildTabularPreviewFromPlainText(
+    std::wstring_view full_text,
+    std::wstring& out_preview,
+    size_t max_rows = 7,
+    size_t max_chars_per_row = 80) {
+    out_preview.clear();
+    if (full_text.empty() || max_rows < 2 || max_chars_per_row < 8) {
+        return false;
+    }
+
+    // Fast pre-check: plain-text TSV must contain at least one tab within the scan window
+    constexpr size_t kMaxScanChars = 16384;
+    const size_t scan_limit = (std::min)(full_text.size(), kMaxScanChars);
+    if (full_text.substr(0, scan_limit).find(L'\t') == std::wstring_view::npos) {
+        return false;
+    }
+
+    constexpr size_t kMaxLeadingProseChars = 42;
+    std::vector<std::wstring> rows;
+    rows.reserve(max_rows);
+    size_t multi_col_row_count = 0;
+
+    size_t pos = 0;
+    size_t scanned_logical_rows = 0;
+    constexpr size_t kMaxLogicalRowsToScan = 32;
+
+    while (pos < scan_limit && rows.size() < max_rows && scanned_logical_rows < kMaxLogicalRowsToScan) {
+        ++scanned_logical_rows;
+
+        std::wstring row_text;
+        bool row_truncated = false;
+        size_t non_empty_cells = 0;
+        bool row_had_tab = false;
+
+        auto commit_cell = [&](std::wstring_view raw_cell) {
+            std::wstring norm = StorageManager::MakePreviewText(raw_cell, max_chars_per_row + 2);
+            if (norm.empty()) {
+                return;
+            }
+            if (!row_truncated) {
+                if (non_empty_cells > 0) {
+                    if (row_text.size() + 3 < max_chars_per_row) {
+                        row_text.append(L" | ");
+                    } else {
+                        row_truncated = true;
+                    }
+                }
+                if (!row_truncated) {
+                    AppendCappedPieceLocal(row_text, norm, max_chars_per_row, row_truncated);
+                }
+            }
+            ++non_empty_cells;
+        };
+
+        std::wstring cell_buf;
+        cell_buf.reserve(64);
+        bool at_cell_start = true;
+        bool in_quotes = false;
+
+        while (pos < scan_limit) {
+            const wchar_t ch = full_text[pos];
+            if (in_quotes) {
+                if (ch == L'"') {
+                    if (pos + 1 < scan_limit && full_text[pos + 1] == L'"') {
+                        if (cell_buf.size() < 256) {
+                            cell_buf.push_back(L'"');
+                        }
+                        pos += 2;
+                        continue;
+                    }
+                    in_quotes = false;
+                    ++pos;
+                    continue;
+                }
+                if (cell_buf.size() < 256) {
+                    cell_buf.push_back(ch);
+                }
+                ++pos;
+                continue;
+            }
+
+            if (at_cell_start && ch == L'"') {
+                in_quotes = true;
+                at_cell_start = false;
+                ++pos;
+                continue;
+            }
+            if (ch == L'\t') {
+                row_had_tab = true;
+                commit_cell(cell_buf);
+                cell_buf.clear();
+                at_cell_start = true;
+                ++pos;
+                continue;
+            }
+            if (ch == L'\r' || ch == L'\n') {
+                if (ch == L'\r' && pos + 1 < scan_limit && full_text[pos + 1] == L'\n') {
+                    pos += 2;
+                } else {
+                    ++pos;
+                }
+                break;
+            }
+
+            at_cell_start = false;
+            if (cell_buf.size() < 256) {
+                cell_buf.push_back(ch);
+            }
+            ++pos;
+        }
+        commit_cell(cell_buf);
+
+        if (non_empty_cells == 0) {
+            continue;
+        }
+
+        // Guard against prose-first text with a TSV block buried later
+        if (multi_col_row_count == 0 && non_empty_cells < 2) {
+            if (!rows.empty() || row_text.size() > kMaxLeadingProseChars) {
+                return false;
+            }
+        }
+
+        if (row_had_tab && non_empty_cells >= 2) {
+            ++multi_col_row_count;
+        }
+        if (row_truncated) {
+            FinalizeTruncatedRowLocal(row_text, max_chars_per_row);
+        }
+        rows.push_back(std::move(row_text));
+    }
+
+    if (multi_col_row_count < 2 || rows.size() < 2) {
+        return false;
+    }
+
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (i > 0) {
+            out_preview.push_back(L'\n');
+        }
+        out_preview.append(rows[i]);
+    }
+    return !out_preview.empty();
+}
+
+[[nodiscard]] bool BuildTextPreviewFromPayload(
+    const RawClipboardPayload& payload,
+    std::wstring& out_preview) {
+    constexpr size_t kMaxTabularPreviewRows = 7;
+    constexpr size_t kMaxTabularCharsPerRow = 80;
+
+    if (!payload.html_bytes.empty() &&
+        TryBuildTabularPreviewFromCfHtml(
+            payload.html_bytes, out_preview, kMaxTabularPreviewRows, kMaxTabularCharsPerRow)) {
+        return true;
+    }
+    if (!payload.plain_text.empty() &&
+        TryBuildTabularPreviewFromPlainText(
+            payload.plain_text, out_preview, kMaxTabularPreviewRows, kMaxTabularCharsPerRow)) {
+        return true;
+    }
+    out_preview = StorageManager::MakePreviewText(payload.plain_text, StorageManager::kMaxPreviewChars);
+    return false;
+}
+
 } // namespace
 
 std::wstring StorageManager::MakePreviewText(std::wstring_view full_text, size_t max_chars) {
@@ -275,6 +490,44 @@ std::wstring StorageManager::MakePreviewText(std::wstring_view full_text, size_t
     }
 
     return preview;
+}
+
+std::wstring StorageManager::MakeTabularPreviewText(
+    std::wstring_view tabular_text,
+    size_t max_rows,
+    size_t max_chars_per_row) {
+    if (tabular_text.empty() || max_rows == 0 || max_chars_per_row == 0) {
+        return {};
+    }
+
+    std::wstring out;
+    size_t row_count = 0;
+    size_t pos = 0;
+    while (pos < tabular_text.size() && row_count < max_rows) {
+        size_t nl = tabular_text.find_first_of(L"\r\n", pos);
+        const std::wstring_view raw_line = (nl == std::wstring_view::npos)
+            ? tabular_text.substr(pos)
+            : tabular_text.substr(pos, nl - pos);
+        if (nl == std::wstring_view::npos) {
+            pos = tabular_text.size();
+        } else {
+            pos = nl + 1;
+            if (tabular_text[nl] == L'\r' && pos < tabular_text.size() && tabular_text[pos] == L'\n') {
+                ++pos;
+            }
+        }
+
+        std::wstring clean_line = MakePreviewText(raw_line, max_chars_per_row);
+        if (clean_line.empty()) {
+            continue;
+        }
+        if (row_count > 0) {
+            out.push_back(L'\n');
+        }
+        out.append(clean_line);
+        ++row_count;
+    }
+    return out;
 }
 
 void StorageManager::Initialize(
@@ -496,11 +749,12 @@ void StorageManager::LoadPinnedIndexLocked() {
         }
 
         if (version >= kPinnedIndexVersion) {
-            uint8_t image_first_raw = 0;
-            if (!ReadPod(cur, end, image_first_raw)) {
+            uint8_t flags_raw = 0;
+            if (!ReadPod(cur, end, flags_raw)) {
                 break;
             }
-            item.imageFirst = (image_first_raw != 0);
+            item.imageFirst = (flags_raw & 0x01U) != 0;
+            item.isTabularPreview = (flags_raw & 0x02U) != 0;
         }
 
         if (type_raw > static_cast<uint8_t>(ClipItemType::Files)) {
@@ -550,7 +804,12 @@ void StorageManager::LoadPinnedIndexLocked() {
                 item.imageFileName.clear();
             }
             if (!item.previewText.empty()) {
-                item.previewText = MakePreviewText(item.previewText, kMaxPreviewChars);
+                item.previewText = item.isTabularPreview
+                    ? MakeTabularPreviewText(item.previewText)
+                    : MakePreviewText(item.previewText, kMaxPreviewChars);
+                if (item.isTabularPreview && item.previewText.find(L'\n') == std::wstring::npos) {
+                    item.isTabularPreview = false;
+                }
             }
             if (item.previewText.empty() && item.imageFileName.empty()) {
                 continue;
@@ -609,7 +868,10 @@ void StorageManager::SavePinnedIndexLocked() const {
         for (const auto& fp : item.filePaths) {
             AppendWString(buf, fp);
         }
-        AppendPod(buf, static_cast<uint8_t>(item.imageFirst ? 1U : 0U));
+        const uint8_t flags_raw =
+            (item.imageFirst ? 0x01U : 0x00U) |
+            (item.isTabularPreview ? 0x02U : 0x00U);
+        AppendPod(buf, flags_raw);
     }
 
     (void)WriteBinaryFileAtomicLocal(pinned_index_path_, buf.data(), buf.size());
@@ -775,10 +1037,11 @@ bool StorageManager::AddCapturedPayload(const RawClipboardPayload& payload) {
     }
 
     const int64_t now_ms = NowEpochMs();
-    const std::wstring candidate_preview =
-        (payload.kind == ClipPayloadKind::PlainText || payload.kind == ClipPayloadKind::RichText)
-            ? MakePreviewText(payload.plain_text, kMaxPreviewChars)
-            : std::wstring{};
+    std::wstring candidate_preview;
+    bool candidate_is_tabular = false;
+    if (payload.kind == ClipPayloadKind::PlainText || payload.kind == ClipPayloadKind::RichText) {
+        candidate_is_tabular = BuildTextPreviewFromPayload(payload, candidate_preview);
+    }
     constexpr size_t kLargeTextThresholdBytes = 2ULL * 1024ULL * 1024ULL;
     const size_t candidate_text_bytes = payload.plain_text.size() * sizeof(wchar_t);
 
@@ -820,7 +1083,8 @@ bool StorageManager::AddCapturedPayload(const RawClipboardPayload& payload) {
                 payload.plain_text.data(),
                 candidate_text_bytes);
         }
-        return existing.previewText == candidate_preview;
+        return existing.isTabularPreview == candidate_is_tabular &&
+               existing.previewText == candidate_preview;
     };
 
     // 1. Deduplication in session history: if top item already matches, update timestamp & sequence number and return false
@@ -948,6 +1212,7 @@ bool StorageManager::AddCapturedPayload(const RawClipboardPayload& payload) {
         }
 
         item.previewText = candidate_preview;
+        item.isTabularPreview = candidate_is_tabular;
         item.charCount = static_cast<uint32_t>(payload.plain_text.size());
 
         if (!payload.plain_text.empty()) {

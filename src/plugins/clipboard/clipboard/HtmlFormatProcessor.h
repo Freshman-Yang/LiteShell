@@ -60,6 +60,11 @@ struct RawClipboardPayload {
 
 void NormalizeWordHtmlForClipboardRestore(std::vector<uint8_t>& html_bytes);
 [[nodiscard]] std::wstring ExtractPlainTextFromCfHtml(const std::vector<uint8_t>& bytes);
+[[nodiscard]] bool TryBuildTabularPreviewFromCfHtml(
+    const std::vector<uint8_t>& bytes,
+    std::wstring& out_preview,
+    size_t max_rows = 7,
+    size_t max_chars_per_row = 80);
 
 [[nodiscard]] uint64_t ComputeCanonicalHtmlFragmentHash(std::string_view html, uint64_t seed) noexcept;
 [[nodiscard]] uint64_t ComputeCanonicalRtfHash(const std::vector<uint8_t>& rtf_bytes, uint64_t seed) noexcept;

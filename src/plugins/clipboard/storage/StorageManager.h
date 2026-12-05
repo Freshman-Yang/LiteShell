@@ -85,6 +85,11 @@ public:
         std::wstring_view full_text,
         size_t max_chars = kMaxPreviewChars);
 
+    [[nodiscard]] static std::wstring MakeTabularPreviewText(
+        std::wstring_view tabular_text,
+        size_t max_rows = 7,
+        size_t max_chars_per_row = 80);
+
 private:
     void LoadPinnedIndexLocked();
     void SavePinnedIndexLocked() const;

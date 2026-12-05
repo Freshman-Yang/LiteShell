@@ -485,7 +485,16 @@ void CALLBACK InputInjector::WinEventProc(
     } else if (event == EVENT_SYSTEM_MENUPOPUPSTART) {
         ::PostMessageW(popupHwnd, WM_APP_EXTERNAL_CLICK, 0, 0);
     } else if (event == EVENT_SYSTEM_CAPTURESTART) {
-        if (hwnd != popupHwnd &&
+        // Ignore programmatic / non-click SetCapture() from apps like Excel (XLMAIN)
+        // when no mouse button is actually pressed.
+        const bool anyMouseBtnDown =
+            IsKeyDownAsync(VK_LBUTTON) ||
+            IsKeyDownAsync(VK_RBUTTON) ||
+            IsKeyDownAsync(VK_MBUTTON) ||
+            IsKeyDownAsync(VK_XBUTTON1) ||
+            IsKeyDownAsync(VK_XBUTTON2);
+        if (anyMouseBtnDown &&
+            hwnd != popupHwnd &&
             !g_isInternalMouseDown.load(std::memory_order_acquire) &&
             !IsPopupThreadCaptured(popupHwnd)) {
             POINT pt{};

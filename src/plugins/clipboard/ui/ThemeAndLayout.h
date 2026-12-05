@@ -59,6 +59,7 @@ struct ClipItem {
     DWORD clipboardSeqNum = 0;   // System clipboard sequence number for zero-write passthrough paste
     bool isPinned = false;
     bool imageFirst = false;     // True when first image precedes first visible text in mixed preview
+    bool isTabularPreview = false; // True when previewText holds row-per-line tabular rows (rendered NO_WRAP)
 
     std::wstring previewText;    // Up to 200 chars for UI card preview (empty for pure Image items)
     std::wstring textFileName;   // UTF-16LE plain text file name (txt_<id>.bin)

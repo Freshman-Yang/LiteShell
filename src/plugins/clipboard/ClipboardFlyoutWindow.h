@@ -62,6 +62,7 @@ private:
         float layout_width = 0.0f;
         float layout_height = 0.0f;
         uint32_t max_lines = 0;
+        bool no_wrap = false;
         Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
         std::list<uint64_t>::iterator lru_it;
     };
@@ -206,6 +207,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> title_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> tab_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> body_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> body_nowrap_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> empty_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> small_btn_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> tooltip_format_;

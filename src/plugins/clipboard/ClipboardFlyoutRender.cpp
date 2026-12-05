@@ -72,7 +72,7 @@ bool ClipboardFlyoutWindow::EnsureTextFormats() {
     }
 
     const auto& tr = ClipI18n::Get();
-    if (title_format_ && tab_format_ && body_format_ && empty_format_ &&
+    if (title_format_ && tab_format_ && body_format_ && body_nowrap_format_ && empty_format_ &&
         small_btn_format_ && tooltip_format_ && icon_format_ && icon_small_format_ &&
         cached_locale_name_ == tr.localeName) {
         return true;
@@ -158,6 +158,15 @@ bool ClipboardFlyoutWindow::EnsureTextFormats() {
         attach_ellipsis(body_format_.Get());
     }
 
+    body_nowrap_format_ = make_ui_fmt(13.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    if (body_nowrap_format_) {
+        body_nowrap_format_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        body_nowrap_format_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        body_nowrap_format_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        body_nowrap_format_->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 19.0f, 15.0f);
+        attach_ellipsis(body_nowrap_format_.Get());
+    }
+
     empty_format_ = make_ui_fmt(13.0f, DWRITE_FONT_WEIGHT_NORMAL);
     if (empty_format_) {
         empty_format_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -182,7 +191,7 @@ bool ClipboardFlyoutWindow::EnsureTextFormats() {
     icon_format_ = make_icon_fmt(14.5f);
     icon_small_format_ = make_icon_fmt(12.0f);
 
-    return title_format_ && tab_format_ && body_format_ && empty_format_ &&
+    return title_format_ && tab_format_ && body_format_ && body_nowrap_format_ && empty_format_ &&
            small_btn_format_ && tooltip_format_ && icon_format_ && icon_small_format_;
 }
 
@@ -314,7 +323,9 @@ bool ClipboardFlyoutWindow::EvictItemThumbnails(uint64_t item_id) noexcept {
 
 IDWriteTextLayout* ClipboardFlyoutWindow::GetOrCreateCardTextLayout(
     const ClipItem& item, float max_width, float max_height, uint32_t max_lines) {
-    if (!body_format_ || !ctx_.renderEngine || max_width <= 4.0f || max_height <= 4.0f) {
+    const bool use_nowrap = item.isTabularPreview;
+    IDWriteTextFormat* text_fmt = use_nowrap ? body_nowrap_format_.Get() : body_format_.Get();
+    if (!text_fmt || !ctx_.renderEngine || max_width <= 4.0f || max_height <= 4.0f) {
         return nullptr;
     }
     IDWriteFactory* dwrite = ctx_.renderEngine->GetDWriteFactoryBase();
@@ -327,7 +338,9 @@ IDWriteTextLayout* ClipboardFlyoutWindow::GetOrCreateCardTextLayout(
         if (entry.content_hash == item.contentHash &&
             std::abs(entry.layout_width - max_width) < 0.5f &&
             std::abs(entry.layout_height - max_height) < 0.5f &&
-            entry.max_lines == max_lines && entry.layout) {
+            entry.max_lines == max_lines &&
+            entry.no_wrap == use_nowrap &&
+            entry.layout) {
             text_layout_lru_.splice(text_layout_lru_.begin(), text_layout_lru_, entry.lru_it);
             return entry.layout.Get();
         }
@@ -335,9 +348,22 @@ IDWriteTextLayout* ClipboardFlyoutWindow::GetOrCreateCardTextLayout(
         text_layout_cache_.erase(it);
     }
 
-    const std::wstring text = FormatCardDisplayBody(item);
+    std::wstring text = FormatCardDisplayBody(item);
     if (text.empty()) {
         return nullptr;
+    }
+
+    if (use_nowrap && max_lines > 0) {
+        uint32_t seen_lines = 1;
+        for (size_t i = 0; i < text.size(); ++i) {
+            if (text[i] == L'\n') {
+                if (seen_lines >= max_lines) {
+                    text.resize(i);
+                    break;
+                }
+                ++seen_lines;
+            }
+        }
     }
 
     const float effective_max_h = (max_lines > 0)
@@ -348,7 +374,7 @@ IDWriteTextLayout* ClipboardFlyoutWindow::GetOrCreateCardTextLayout(
     if (FAILED(dwrite->CreateTextLayout(
             text.c_str(),
             static_cast<UINT32>(text.size()),
-            body_format_.Get(),
+            text_fmt,
             max_width,
             effective_max_h,
             &layout)) || !layout) {
@@ -367,6 +393,7 @@ IDWriteTextLayout* ClipboardFlyoutWindow::GetOrCreateCardTextLayout(
     entry.layout_width = max_width;
     entry.layout_height = max_height;
     entry.max_lines = max_lines;
+    entry.no_wrap = use_nowrap;
     entry.layout = std::move(layout);
     entry.lru_it = text_layout_lru_.begin();
 

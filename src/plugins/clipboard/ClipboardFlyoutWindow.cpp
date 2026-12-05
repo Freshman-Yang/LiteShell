@@ -130,6 +130,7 @@ void ClipboardFlyoutWindow::Shutdown() noexcept {
     title_format_.Reset();
     tab_format_.Reset();
     body_format_.Reset();
+    body_nowrap_format_.Reset();
     empty_format_.Reset();
     small_btn_format_.Reset();
     tooltip_format_.Reset();
@@ -401,6 +402,7 @@ void ClipboardFlyoutWindow::TrimResources() {
         title_format_.Reset();
         tab_format_.Reset();
         body_format_.Reset();
+        body_nowrap_format_.Reset();
         empty_format_.Reset();
         small_btn_format_.Reset();
         tooltip_format_.Reset();
