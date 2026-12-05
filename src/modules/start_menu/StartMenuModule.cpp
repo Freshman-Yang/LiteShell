@@ -1244,9 +1244,7 @@ private:
             if (grid_view_->IsInlineRenaming()) {
                 grid_view_->CancelInlineRename();
             }
-            if (grid_view_->IsDraggingItem()) {
-                grid_view_->CancelActiveDrag();
-            }
+            grid_view_->CancelActiveDrag(false);
             grid_view_->SetVisible(false);
         }
         if (GetHwnd() != nullptr) {
@@ -1579,9 +1577,7 @@ private:
             if (grid_view_->IsInlineRenaming()) {
                 grid_view_->CancelInlineRename();
             }
-            if (grid_view_->IsDraggingItem()) {
-                grid_view_->CancelActiveDrag();
-            }
+            grid_view_->CancelActiveDrag(false);
         }
         EnsureNoActivateStyleRestored();
         if (widget_host_.GetTooltipOverlay() != nullptr) {

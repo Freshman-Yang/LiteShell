@@ -185,12 +185,30 @@ void StartPinnedGridView::SetItems(std::vector<core::PinnedAppItem> items) {
     if (IsInlineRenaming()) {
         CancelInlineRename();
     }
+
+    const bool has_same_id_sequence =
+        !is_dragging_item_ &&
+        !is_ole_reorder_dragging_ &&
+        items.size() == items_.size() &&
+        HasPendingSlotOffsetMotion() &&
+        std::equal(
+            items.begin(),
+            items.end(),
+            items_.begin(),
+            [](const core::PinnedAppItem& a, const core::PinnedAppItem& b) {
+                return a.id == b.id;
+            });
+
     if (is_dragging_item_) {
-        CancelActiveDrag();
+        CancelActiveDrag(false);
     }
 
     items_ = std::move(items);
-    slot_visual_offsets_dip_.assign(items_.size(), PointF{0.0f, 0.0f});
+    if (!has_same_id_sequence) {
+        StopSlotOffsetDriver();
+        slot_visual_offsets_dip_.assign(items_.size(), PointF{0.0f, 0.0f});
+        slot_target_offsets_dip_.assign(items_.size(), PointF{0.0f, 0.0f});
+    }
 
     const size_t page_count = GetPageCount();
     if (current_page_ >= page_count) {
@@ -392,7 +410,7 @@ void StartPinnedGridView::CancelInlineRename() {
 }
 
 bool StartPinnedGridView::TickCrossPageDragHover() {
-    if ((!is_dragging_item_ && !is_external_dragging_) ||
+    if ((!is_dragging_item_ && !is_external_dragging_ && !is_ole_reorder_dragging_) ||
         cross_page_hover_kind_ == CrossPageHoverKind::None) {
         return false;
     }
@@ -431,7 +449,8 @@ bool StartPinnedGridView::TickCrossPageDragHover() {
 
     SetCurrentPage(next_page, true);
     if (is_dragging_item_ || is_ole_reorder_dragging_) {
-        UpdateDragReorderState(drag_current_pos_dip_);
+        UpdateDragReorderState(drag_current_pos_dip_, is_dragging_item_);
+        (void)AdvanceSlotOffsetsToNow();
     } else if (is_external_dragging_) {
         external_drop_slot_index_ = HitTestInsertionSlotOnPage(drag_current_pos_dip_);
         EvaluateCrossPageHoverZone(drag_current_pos_dip_);
@@ -447,14 +466,24 @@ bool StartPinnedGridView::TickCrossPageDragHover() {
     return true;
 }
 
-void StartPinnedGridView::CancelActiveDrag() {
+void StartPinnedGridView::CancelActiveDrag(bool animate) {
     if (on_arm_touch_hold_timer_) {
         on_arm_touch_hold_timer_(0);
     }
     ResetCrossPageHoverZone();
     if (!drag_armed_ && !is_dragging_item_ && !is_external_dragging_ && !is_ole_reorder_dragging_) {
+        if (!animate) {
+            ResetSlotOffsets(false);
+        }
         return;
     }
+
+    const bool was_internal_drag = is_dragging_item_;
+    const size_t prev_source_index = drag_source_index_;
+    if (was_internal_drag && animate) {
+        (void)AdvanceSlotOffsetsToNow();
+    }
+
     drag_armed_ = false;
     is_dragging_item_ = false;
     is_external_dragging_ = false;
@@ -463,7 +492,24 @@ void StartPinnedGridView::CancelActiveDrag() {
     touch_swiped_page_ = false;
     touch_context_menu_fired_ = false;
     ReleaseMouseCapture();
-    ResetSlotOffsets(true);
+
+    if (was_internal_drag && animate && prev_source_index < items_.size()) {
+        const RectF grid_vp = GetGridViewportRectLocal();
+        if (!grid_vp.IsEmpty() && grid_vp.Contains(drag_current_pos_dip_)) {
+            if (slot_visual_offsets_dip_.size() != items_.size()) {
+                slot_visual_offsets_dip_.assign(items_.size(), PointF{0.0f, 0.0f});
+            }
+            const PointF base = ComputeSlotBasePosDip(prev_source_index);
+            const float floating_left = drag_current_pos_dip_.x - drag_grab_offset_dip_.x;
+            const float floating_top = drag_current_pos_dip_.y - drag_grab_offset_dip_.y;
+            slot_visual_offsets_dip_[prev_source_index] = PointF{
+                floating_left - (grid_vp.left + base.x),
+                floating_top - (grid_vp.top + base.y - page_scroll_offset_dip_),
+            };
+        }
+    }
+
+    ResetSlotOffsets(animate);
     Invalidate();
 }
 
@@ -535,10 +581,12 @@ void StartPinnedGridView::OnOutboundReorderDragOver(
         drag_target_index_ = src_idx;
         hovered_index_.reset();
         pressed_index_.reset();
+        RecomputeDragTargetOffsets();
     }
 
     drag_current_pos_dip_ = local_pos_dip;
-    UpdateDragReorderState(local_pos_dip);
+    UpdateDragReorderState(local_pos_dip, false);
+    (void)AdvanceSlotOffsetsToNow();
     Invalidate();
 }
 
@@ -572,16 +620,45 @@ bool StartPinnedGridView::CommitOutboundReorderDrop(
 
     const bool was_ole_reordering = is_ole_reorder_dragging_;
     const size_t fallback_dst = was_ole_reordering ? drag_target_index_ : src_idx;
+    if (was_ole_reordering) {
+        (void)AdvanceSlotOffsetsToNow();
+    }
     is_ole_reorder_dragging_ = false;
-    ResetSlotOffsets(false);
 
     if (src_idx >= items_.size()) {
+        ResetSlotOffsets(false);
         Invalidate();
         return false;
     }
 
-    const auto hit_slot = HitTestItemAtLocalPoint(local_pos_dip, true);
-    const size_t dst_idx = hit_slot.value_or(fallback_dst);
+    const auto resolved_slot = was_ole_reordering
+        ? ResolveDragTargetSlot(local_pos_dip, false)
+        : HitTestItemAtLocalPoint(local_pos_dip, true);
+    const size_t dst_idx = (std::min)(resolved_slot.value_or(fallback_dst), items_.size() - 1);
+
+    std::vector<PointF> settle_offsets(items_.size(), PointF{0.0f, 0.0f});
+    const size_t item_count = items_.size();
+    for (size_t old_i = 0; old_i < item_count; ++old_i) {
+        if (old_i == src_idx) {
+            continue;
+        }
+        size_t new_i = old_i;
+        if (src_idx < dst_idx && old_i > src_idx && old_i <= dst_idx) {
+            new_i = old_i - 1;
+        } else if (src_idx > dst_idx && old_i >= dst_idx && old_i < src_idx) {
+            new_i = old_i + 1;
+        }
+        const PointF old_base = ComputeSlotBasePosDip(old_i);
+        const PointF old_shift = (old_i < slot_visual_offsets_dip_.size())
+            ? slot_visual_offsets_dip_[old_i]
+            : PointF{0.0f, 0.0f};
+        const PointF new_base = ComputeSlotBasePosDip(new_i);
+        settle_offsets[new_i] = PointF{
+            old_base.x + old_shift.x - new_base.x,
+            old_base.y + old_shift.y - new_base.y,
+        };
+    }
+
     if (dst_idx < items_.size() && src_idx != dst_idx) {
         core::PinnedAppItem moved = std::move(items_[src_idx]);
         items_.erase(items_.begin() + static_cast<std::ptrdiff_t>(src_idx));
@@ -592,6 +669,14 @@ bool StartPinnedGridView::CommitOutboundReorderDrop(
             (void)pinned_mgr_->ReorderPinnedItem(
                 events::PinTargetArea::StartMenu, src_idx, dst_idx);
         }
+    }
+
+    if (items_.size() == settle_offsets.size()) {
+        slot_visual_offsets_dip_ = std::move(settle_offsets);
+        slot_target_offsets_dip_.assign(items_.size(), PointF{0.0f, 0.0f});
+        EnsureSlotOffsetDriverRunning();
+    } else {
+        ResetSlotOffsets(false);
     }
     Invalidate();
     return true;
@@ -739,10 +824,10 @@ RectF StartPinnedGridView::GetPaginationStripRectLocal() const noexcept {
     return RectF{left, top, local.right, content.bottom};
 }
 
-RectF StartPinnedGridView::GetItemCellRectLocal(size_t item_index) const noexcept {
+PointF StartPinnedGridView::ComputeSlotBasePosDip(size_t item_index) const noexcept {
     const RectF grid_vp = GetGridViewportRectLocal();
     if (grid_vp.IsEmpty() || columns_ <= 0 || rows_ <= 0) {
-        return {};
+        return PointF{0.0f, 0.0f};
     }
 
     const size_t per_page = GetItemsPerPage();
@@ -754,15 +839,41 @@ RectF StartPinnedGridView::GetItemCellRectLocal(size_t item_index) const noexcep
     const float cell_w = grid_vp.Width() / static_cast<float>(columns_);
     const float cell_h = grid_vp.Height() / static_cast<float>(rows_);
 
-    const float page_y_offset = static_cast<float>(page) * grid_vp.Height() - page_scroll_offset_dip_;
-    PointF shift{0.0f, 0.0f};
-    if (item_index < slot_visual_offsets_dip_.size()) {
-        shift = slot_visual_offsets_dip_[item_index];
+    return PointF{
+        static_cast<float>(col) * cell_w,
+        static_cast<float>(page) * grid_vp.Height() + static_cast<float>(row) * cell_h,
+    };
+}
+
+RectF StartPinnedGridView::GetSlotBaseRectLocal(size_t item_index) const noexcept {
+    const RectF grid_vp = GetGridViewportRectLocal();
+    if (grid_vp.IsEmpty() || columns_ <= 0 || rows_ <= 0) {
+        return {};
     }
 
-    const float left = grid_vp.left + static_cast<float>(col) * cell_w + shift.x;
-    const float top = grid_vp.top + page_y_offset + static_cast<float>(row) * cell_h + shift.y;
+    const float cell_w = grid_vp.Width() / static_cast<float>(columns_);
+    const float cell_h = grid_vp.Height() / static_cast<float>(rows_);
+    const PointF base = ComputeSlotBasePosDip(item_index);
+
+    const float left = grid_vp.left + base.x;
+    const float top = grid_vp.top + base.y - page_scroll_offset_dip_;
     return RectF::FromXYWH(left, top, cell_w, cell_h);
+}
+
+RectF StartPinnedGridView::GetItemCellRectLocal(size_t item_index) const noexcept {
+    RectF base_rc = GetSlotBaseRectLocal(item_index);
+    if (base_rc.IsEmpty()) {
+        return {};
+    }
+
+    if (item_index < slot_visual_offsets_dip_.size()) {
+        const PointF shift = slot_visual_offsets_dip_[item_index];
+        base_rc.left += shift.x;
+        base_rc.right += shift.x;
+        base_rc.top += shift.y;
+        base_rc.bottom += shift.y;
+    }
+    return base_rc;
 }
 
 PointI StartPinnedGridView::GetItemCellScreenCenter(size_t item_index) const noexcept {
@@ -803,6 +914,9 @@ void StartPinnedGridView::Arrange(const RectF& final_rect_dip) {
     if (IsInlineRenaming()) {
         UpdateInlineEditBounds();
     }
+    if (is_dragging_item_ || is_ole_reorder_dragging_) {
+        RecomputeDragTargetOffsets();
+    }
 }
 
 std::wstring StartPinnedGridView::GetTooltipTextAt(PointF local_pos_dip) const {
@@ -841,6 +955,26 @@ void StartPinnedGridView::OnPaint(const PaintContext& ctx) {
 
     // Clip cells strictly to the 6x6 grid viewport
     core::PushPixelSnappedClip(ctx.dc, grid_vp, ctx.scale_factor);
+
+    if ((is_dragging_item_ || is_ole_reorder_dragging_) && drag_target_index_ < items_.size()) {
+        const RectF target_slot = GetSlotBaseRectLocal(drag_target_index_)
+                                      .Inflate(-kCellInsetHorizontalDip, -kCellInsetVerticalDip);
+        if (!target_slot.IsEmpty() && target_slot.bottom >= grid_vp.top && target_slot.top <= grid_vp.bottom) {
+            const D2D1_ROUNDED_RECT slot_rr = D2D1::RoundedRect(
+                D2D1::RectF(target_slot.left, target_slot.top, target_slot.right, target_slot.bottom),
+                6.0f,
+                6.0f);
+            const ColorRgba accent = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+            if (auto* fill_b = ctx.brushes->GetOrCreateSolidBrush(
+                    accent.WithAlpha(0.08f * ctx.accumulated_opacity))) {
+                ctx.dc->FillRoundedRectangle(slot_rr, fill_b);
+            }
+            if (auto* border_b = ctx.brushes->GetOrCreateSolidBrush(
+                    accent.WithAlpha(0.32f * ctx.accumulated_opacity))) {
+                ctx.dc->DrawRoundedRectangle(slot_rr, border_b, 1.0f);
+            }
+        }
+    }
 
     for (size_t i = 0; i < items_.size(); ++i) {
         if ((is_dragging_item_ || is_ole_reorder_dragging_) && i == drag_source_index_) {
@@ -951,6 +1085,7 @@ void StartPinnedGridView::OnMouseMove(ui::MouseEvent& event) {
                 drag_target_index_ = drag_source_index_;
                 hovered_index_.reset();
                 pressed_index_.reset();
+                RecomputeDragTargetOffsets();
             } else if (dist_sq >= 100.0f) {
                 // Moved too far horizontally before hold threshold -> cancel stationary long-press menu
                 if (on_arm_touch_hold_timer_) {
@@ -967,6 +1102,7 @@ void StartPinnedGridView::OnMouseMove(ui::MouseEvent& event) {
             drag_target_index_ = drag_source_index_;
             hovered_index_.reset();
             pressed_index_.reset();
+            RecomputeDragTargetOffsets();
         }
     }
 
@@ -983,7 +1119,7 @@ void StartPinnedGridView::OnMouseMove(ui::MouseEvent& event) {
                 ::InflateRect(&win_rc, margin_px, margin_px);
                 if (::PtInRect(&win_rc, cursor_pt) == FALSE) {
                     const core::PinnedAppItem dragged_item = items_[drag_source_index_];
-                    CancelActiveDrag();
+                    CancelActiveDrag(true);
                     on_start_external_drag_out_(dragged_item);
                     event.handled = true;
                     return;
@@ -991,7 +1127,8 @@ void StartPinnedGridView::OnMouseMove(ui::MouseEvent& event) {
             }
         }
         drag_current_pos_dip_ = event.local_pos_dip;
-        UpdateDragReorderState(event.local_pos_dip);
+        UpdateDragReorderState(event.local_pos_dip, true);
+        (void)AdvanceSlotOffsetsToNow();
         Invalidate();
         event.handled = true;
         return;
@@ -1114,17 +1251,61 @@ void StartPinnedGridView::OnMouseUp(ui::MouseEvent& event) {
         }
 
         if (was_dragging) {
-            ResetSlotOffsets(false);
-            if (src_idx < items_.size() && dst_idx < items_.size() && src_idx != dst_idx) {
+            (void)AdvanceSlotOffsetsToNow();
+            const RectF grid_vp = GetGridViewportRectLocal();
+            const size_t item_count = items_.size();
+            const size_t safe_dst = (item_count > 0) ? (std::min)(dst_idx, item_count - 1) : 0;
+
+            std::vector<PointF> settle_offsets(item_count, PointF{0.0f, 0.0f});
+            if (src_idx < item_count && !grid_vp.IsEmpty()) {
+                for (size_t old_i = 0; old_i < item_count; ++old_i) {
+                    if (old_i == src_idx) {
+                        continue;
+                    }
+                    size_t new_i = old_i;
+                    if (src_idx < safe_dst && old_i > src_idx && old_i <= safe_dst) {
+                        new_i = old_i - 1;
+                    } else if (src_idx > safe_dst && old_i >= safe_dst && old_i < src_idx) {
+                        new_i = old_i + 1;
+                    }
+                    const PointF old_base = ComputeSlotBasePosDip(old_i);
+                    const PointF old_shift = (old_i < slot_visual_offsets_dip_.size())
+                        ? slot_visual_offsets_dip_[old_i]
+                        : PointF{0.0f, 0.0f};
+                    const PointF new_base = ComputeSlotBasePosDip(new_i);
+                    settle_offsets[new_i] = PointF{
+                        old_base.x + old_shift.x - new_base.x,
+                        old_base.y + old_shift.y - new_base.y,
+                    };
+                }
+
+                const PointF dst_base = ComputeSlotBasePosDip(safe_dst);
+                const float floating_left = drag_current_pos_dip_.x - drag_grab_offset_dip_.x;
+                const float floating_top = drag_current_pos_dip_.y - drag_grab_offset_dip_.y;
+                settle_offsets[safe_dst] = PointF{
+                    floating_left - (grid_vp.left + dst_base.x),
+                    floating_top - (grid_vp.top + dst_base.y - page_scroll_offset_dip_),
+                };
+            }
+
+            if (src_idx < item_count && safe_dst < item_count && src_idx != safe_dst) {
                 core::PinnedAppItem moved = std::move(items_[src_idx]);
                 items_.erase(items_.begin() + static_cast<std::ptrdiff_t>(src_idx));
-                items_.insert(items_.begin() + static_cast<std::ptrdiff_t>(dst_idx), std::move(moved));
-                focused_index_ = dst_idx;
+                items_.insert(items_.begin() + static_cast<std::ptrdiff_t>(safe_dst), std::move(moved));
+                focused_index_ = safe_dst;
 
                 if (pinned_mgr_ != nullptr) {
                     (void)pinned_mgr_->ReorderPinnedItem(
-                        events::PinTargetArea::StartMenu, src_idx, dst_idx);
+                        events::PinTargetArea::StartMenu, src_idx, safe_dst);
                 }
+            }
+
+            if (items_.size() == settle_offsets.size()) {
+                slot_visual_offsets_dip_ = std::move(settle_offsets);
+                slot_target_offsets_dip_.assign(items_.size(), PointF{0.0f, 0.0f});
+                EnsureSlotOffsetDriverRunning();
+            } else {
+                ResetSlotOffsets(false);
             }
             Invalidate();
             event.handled = true;
@@ -1165,6 +1346,19 @@ void StartPinnedGridView::OnMouseUp(ui::MouseEvent& event) {
             on_context_menu_(*item_hit, items_[*item_hit], screen_pt);
         }
         event.handled = true;
+    }
+}
+
+void StartPinnedGridView::OnMouseCaptureLost() {
+    const bool had_state =
+        drag_armed_ || is_dragging_item_ || pressed_index_.has_value() || touch_swiped_page_;
+    pressed_index_.reset();
+    if (drag_armed_ || is_dragging_item_) {
+        CancelActiveDrag(true);
+    } else if (had_state) {
+        touch_swiped_page_ = false;
+        touch_context_menu_fired_ = false;
+        Invalidate();
     }
 }
 
@@ -1694,110 +1888,243 @@ void StartPinnedGridView::ResetCrossPageHoverZone() noexcept {
     }
 }
 
-void StartPinnedGridView::UpdateDragReorderState(PointF local_pos_dip) {
+std::optional<size_t> StartPinnedGridView::ResolveDragTargetSlot(
+    PointF local_pos_dip,
+    bool use_dragged_card_center) const noexcept {
+    const RectF grid_vp = GetGridViewportRectLocal();
+    if (grid_vp.IsEmpty() || columns_ <= 0 || rows_ <= 0 || items_.empty()) {
+        return std::nullopt;
+    }
+
+    const float cell_w = grid_vp.Width() / static_cast<float>(columns_);
+    const float cell_h = grid_vp.Height() / static_cast<float>(rows_);
+
+    PointF probe_pt = local_pos_dip;
+    if (use_dragged_card_center && is_dragging_item_) {
+        probe_pt = PointF{
+            local_pos_dip.x - drag_grab_offset_dip_.x + cell_w * 0.5f,
+            local_pos_dip.y - drag_grab_offset_dip_.y + cell_h * 0.5f,
+        };
+    }
+
+    // Clamp probe point strictly into the active grid viewport
+    probe_pt.x = std::clamp(probe_pt.x, grid_vp.left, grid_vp.right - 0.01f);
+    probe_pt.y = std::clamp(probe_pt.y, grid_vp.top, grid_vp.bottom - 0.01f);
+
+    // Apply boundary hysteresis around the current target slot (when on the same page)
+    // to eliminate border flicker and accidental sweeps during diagonal drags.
+    const size_t per_page = GetItemsPerPage();
+    if (drag_target_index_ < items_.size() && (drag_target_index_ / per_page) == current_page_) {
+        const RectF cur_slot = GetSlotBaseRectLocal(drag_target_index_);
+        const RectF sticky_rect = cur_slot.Inflate(
+            cell_w * kDragSlotHysteresisFraction,
+            cell_h * kDragSlotHysteresisFraction);
+        if (sticky_rect.Contains(probe_pt)) {
+            return drag_target_index_;
+        }
+    }
+
+    return HitTestItemAtLocalPoint(probe_pt, true);
+}
+
+void StartPinnedGridView::UpdateDragReorderState(PointF local_pos_dip, bool use_dragged_card_center) {
     // 1. Evaluate 350ms cross-page hover hot zones (top/bottom edges or pagination dots)
     EvaluateCrossPageHoverZone(local_pos_dip);
 
-    // 2. Compute new target slot index and animate displaced neighbor slots
-    const auto hit_slot = HitTestItemAtLocalPoint(local_pos_dip, true);
+    // 2. Compute new target slot index (with card-center & hysteresis) and update targets in-place
+    const auto hit_slot = ResolveDragTargetSlot(local_pos_dip, use_dragged_card_center);
     if (hit_slot.has_value() && *hit_slot != drag_target_index_) {
         drag_target_index_ = *hit_slot;
-        AnimateSlotOffsetsForDrag();
+        RecomputeDragTargetOffsets();
     }
 }
 
-void StartPinnedGridView::AnimateSlotOffsetsForDrag() {
+void StartPinnedGridView::RecomputeDragTargetOffsets() {
     const RectF grid_vp = GetGridViewportRectLocal();
     if (grid_vp.IsEmpty() || columns_ <= 0 || rows_ <= 0 || items_.empty()) {
         return;
     }
 
-    const size_t per_page = GetItemsPerPage();
-    const float cell_w = grid_vp.Width() / static_cast<float>(columns_);
-    const float cell_h = grid_vp.Height() / static_cast<float>(rows_);
-
-    auto slot_base_pos = [&](size_t idx) -> PointF {
-        const size_t page = idx / per_page;
-        const size_t in_page = idx % per_page;
-        const int32_t col = static_cast<int32_t>(in_page % static_cast<size_t>(columns_));
-        const int32_t row = static_cast<int32_t>(in_page / static_cast<size_t>(columns_));
-        return PointF{
-            static_cast<float>(col) * cell_w,
-            static_cast<float>(page) * grid_vp.Height() + static_cast<float>(row) * cell_h,
-        };
-    };
-
-    if (slot_visual_offsets_dip_.size() != items_.size()) {
-        slot_visual_offsets_dip_.assign(items_.size(), PointF{0.0f, 0.0f});
+    const size_t n = items_.size();
+    if (slot_visual_offsets_dip_.size() != n) {
+        slot_visual_offsets_dip_.assign(n, PointF{0.0f, 0.0f});
+    }
+    if (slot_target_offsets_dip_.size() != n) {
+        slot_target_offsets_dip_.assign(n, PointF{0.0f, 0.0f});
+    } else {
+        std::fill(slot_target_offsets_dip_.begin(), slot_target_offsets_dip_.end(), PointF{0.0f, 0.0f});
     }
 
-    std::vector<PointF> start_offsets = slot_visual_offsets_dip_;
-    std::vector<PointF> target_offsets(items_.size(), PointF{0.0f, 0.0f});
+    if (is_dragging_item_ || is_ole_reorder_dragging_) {
+        for (size_t i = 0; i < n; ++i) {
+            if (i == drag_source_index_) {
+                continue;
+            }
+            size_t displaced_slot = i;
+            if (drag_source_index_ < drag_target_index_ &&
+                i > drag_source_index_ && i <= drag_target_index_) {
+                displaced_slot = i - 1;
+            } else if (drag_source_index_ > drag_target_index_ &&
+                       i >= drag_target_index_ && i < drag_source_index_) {
+                displaced_slot = i + 1;
+            }
 
-    for (size_t i = 0; i < items_.size(); ++i) {
-        if (i == drag_source_index_) {
+            if (displaced_slot != i) {
+                const PointF orig = ComputeSlotBasePosDip(i);
+                const PointF dest = ComputeSlotBasePosDip(displaced_slot);
+                slot_target_offsets_dip_[i] = PointF{dest.x - orig.x, dest.y - orig.y};
+            }
+        }
+    }
+
+    EnsureSlotOffsetDriverRunning();
+}
+
+bool StartPinnedGridView::HasPendingSlotOffsetMotion() const noexcept {
+    const size_t n = (std::min)(slot_visual_offsets_dip_.size(), slot_target_offsets_dip_.size());
+    for (size_t i = 0; i < n; ++i) {
+        if ((is_dragging_item_ || is_ole_reorder_dragging_) && i == drag_source_index_) {
             continue;
         }
-        size_t displaced_slot = i;
-        if (drag_source_index_ < drag_target_index_ &&
-            i > drag_source_index_ && i <= drag_target_index_) {
-            displaced_slot = i - 1;
-        } else if (drag_source_index_ > drag_target_index_ &&
-                   i >= drag_target_index_ && i < drag_source_index_) {
-            displaced_slot = i + 1;
+        if (std::abs(slot_target_offsets_dip_[i].x - slot_visual_offsets_dip_[i].x) > kSlotOffsetSnapEpsilonDip ||
+            std::abs(slot_target_offsets_dip_[i].y - slot_visual_offsets_dip_[i].y) > kSlotOffsetSnapEpsilonDip) {
+            return true;
         }
+    }
+    return false;
+}
 
-        if (displaced_slot != i) {
-            const PointF orig = slot_base_pos(i);
-            const PointF dest = slot_base_pos(displaced_slot);
-            target_offsets[i] = PointF{dest.x - orig.x, dest.y - orig.y};
+bool StartPinnedGridView::AdvanceSlotOffsetsToNow() {
+    const size_t n = (std::min)(slot_visual_offsets_dip_.size(), slot_target_offsets_dip_.size());
+    if (n == 0) {
+        slot_anim_clock_valid_ = false;
+        return false;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    float dt_sec = 0.0f;
+    if (slot_anim_clock_valid_) {
+        const std::chrono::duration<float> elapsed = now - slot_anim_last_tick_;
+        dt_sec = std::clamp(elapsed.count(), 0.0f, 0.05f);
+    }
+    slot_anim_last_tick_ = now;
+    slot_anim_clock_valid_ = true;
+
+    const float alpha = (dt_sec > 0.0f)
+        ? (1.0f - std::exp(-kSlotSpringDecayRate * dt_sec))
+        : 0.0f;
+
+    bool still_moving = false;
+    for (size_t i = 0; i < n; ++i) {
+        if ((is_dragging_item_ || is_ole_reorder_dragging_) && i == drag_source_index_) {
+            slot_visual_offsets_dip_[i] = PointF{0.0f, 0.0f};
+            continue;
+        }
+        PointF& cur = slot_visual_offsets_dip_[i];
+        const PointF& target = slot_target_offsets_dip_[i];
+        const float dx = target.x - cur.x;
+        const float dy = target.y - cur.y;
+        if (std::abs(dx) <= kSlotOffsetSnapEpsilonDip &&
+            std::abs(dy) <= kSlotOffsetSnapEpsilonDip) {
+            cur = target;
+            continue;
+        }
+        if (alpha > 0.0f) {
+            cur.x += dx * alpha;
+            cur.y += dy * alpha;
+        }
+        if (std::abs(target.x - cur.x) <= kSlotOffsetSnapEpsilonDip &&
+            std::abs(target.y - cur.y) <= kSlotOffsetSnapEpsilonDip) {
+            cur = target;
+        } else {
+            still_moving = true;
         }
     }
 
-    if (GetHost() == nullptr) {
-        slot_visual_offsets_dip_ = std::move(target_offsets);
+    if (!still_moving) {
+        slot_anim_clock_valid_ = false;
+    }
+    return still_moving;
+}
+
+void StartPinnedGridView::EnsureSlotOffsetDriverRunning() {
+    if (!HasPendingSlotOffsetMotion()) {
+        // Snap any sub-epsilon residual directly to exact target and stop driver
+        const size_t n = (std::min)(slot_visual_offsets_dip_.size(), slot_target_offsets_dip_.size());
+        for (size_t i = 0; i < n; ++i) {
+            slot_visual_offsets_dip_[i] = slot_target_offsets_dip_[i];
+        }
+        StopSlotOffsetDriver();
+        return;
+    }
+
+    if (GetHost() == nullptr || !IsEffectivelyVisible()) {
+        slot_visual_offsets_dip_ = slot_target_offsets_dip_;
+        StopSlotOffsetDriver();
         Invalidate();
         return;
     }
 
+    if (!slot_anim_clock_valid_) {
+        slot_anim_last_tick_ = std::chrono::steady_clock::now();
+        slot_anim_clock_valid_ = true;
+    }
+
+    // Keep a SINGLE persistent animation driver alive without ever Cancel/Start resetting WM_TIMER
     if (slot_shift_anim_handle_ != ui::kInvalidAnimationHandle) {
-        GetHost()->GetAnimations().Cancel(slot_shift_anim_handle_);
-        slot_shift_anim_handle_ = ui::kInvalidAnimationHandle;
+        return;
     }
 
     std::weak_ptr<ui::Widget> weak_self = weak_from_this();
     slot_shift_anim_handle_ = GetHost()->GetAnimations().StartFloat(
         0.0f,
         1.0f,
-        150.0f,
-        ui::EasingType::EaseOutCubic,
-        [weak_self, start = std::move(start_offsets), target = std::move(target_offsets)](float t) {
+        60000.0f,
+        ui::EasingType::Linear,
+        [weak_self](float) {
             if (auto locked = weak_self.lock()) {
                 auto* self = static_cast<StartPinnedGridView*>(locked.get());
-                if (self->slot_visual_offsets_dip_.size() != target.size()) {
-                    return;
-                }
-                for (size_t i = 0; i < target.size(); ++i) {
-                    self->slot_visual_offsets_dip_[i] = ui::LerpPoint(start[i], target[i], t);
-                }
+                const bool still_moving = self->AdvanceSlotOffsetsToNow();
                 self->Invalidate();
+                if (!still_moving) {
+                    self->StopSlotOffsetDriver();
+                }
             }
         },
         [weak_self](bool) {
             if (auto locked = weak_self.lock()) {
-                static_cast<StartPinnedGridView*>(locked.get())->slot_shift_anim_handle_ =
-                    ui::kInvalidAnimationHandle;
+                auto* self = static_cast<StartPinnedGridView*>(locked.get());
+                self->slot_shift_anim_handle_ = ui::kInvalidAnimationHandle;
+                if (self->HasPendingSlotOffsetMotion()) {
+                    self->EnsureSlotOffsetDriverRunning();
+                } else {
+                    self->slot_anim_clock_valid_ = false;
+                }
             }
         });
 }
 
-void StartPinnedGridView::ResetSlotOffsets(bool animate) {
+void StartPinnedGridView::StopSlotOffsetDriver() noexcept {
     if (GetHost() != nullptr && slot_shift_anim_handle_ != ui::kInvalidAnimationHandle) {
-        GetHost()->GetAnimations().Cancel(slot_shift_anim_handle_);
-        slot_shift_anim_handle_ = ui::kInvalidAnimationHandle;
+        GetHost()->GetAnimations().Cancel(slot_shift_anim_handle_, false);
     }
-    (void)animate;
-    slot_visual_offsets_dip_.assign(items_.size(), PointF{0.0f, 0.0f});
+    slot_shift_anim_handle_ = ui::kInvalidAnimationHandle;
+    slot_anim_clock_valid_ = false;
+}
+
+void StartPinnedGridView::ResetSlotOffsets(bool animate) {
+    if (!animate || GetHost() == nullptr || !IsEffectivelyVisible()) {
+        StopSlotOffsetDriver();
+        slot_visual_offsets_dip_.assign(items_.size(), PointF{0.0f, 0.0f});
+        slot_target_offsets_dip_.assign(items_.size(), PointF{0.0f, 0.0f});
+        return;
+    }
+
+    if (slot_visual_offsets_dip_.size() != items_.size()) {
+        slot_visual_offsets_dip_.assign(items_.size(), PointF{0.0f, 0.0f});
+    }
+    slot_target_offsets_dip_.assign(items_.size(), PointF{0.0f, 0.0f});
+    EnsureSlotOffsetDriverRunning();
 }
 
 void StartPinnedGridView::PaintHeader(const PaintContext& ctx) {

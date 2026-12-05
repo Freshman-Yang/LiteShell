@@ -41,6 +41,9 @@ public:
     inline static constexpr float kIconLabelGapDip = 6.0f;
     inline static constexpr float kMinCellHeightDip = 64.0f;
     inline static constexpr float kDragThresholdDip = 4.0f;
+    inline static constexpr float kDragSlotHysteresisFraction = 0.14f;
+    inline static constexpr float kSlotSpringDecayRate = 22.0f;
+    inline static constexpr float kSlotOffsetSnapEpsilonDip = 0.35f;
 
     StartPinnedGridView();
     ~StartPinnedGridView() override = default;
@@ -89,7 +92,7 @@ public:
         return is_dragging_item_ || is_external_dragging_ || is_ole_reorder_dragging_;
     }
     bool TickCrossPageDragHover();
-    void CancelActiveDrag();
+    void CancelActiveDrag(bool animate = true);
 
     // Touch gesture coordination (swipe page / long-press menu / long-press drag)
     void SetActivePointerIsTouch(bool is_touch) noexcept { active_pointer_is_touch_ = is_touch; }
@@ -134,6 +137,7 @@ public:
     void OnMouseLeave(ui::MouseEvent& event) override;
     void OnMouseDown(ui::MouseEvent& event) override;
     void OnMouseUp(ui::MouseEvent& event) override;
+    void OnMouseCaptureLost() override;
     void OnMouseWheel(ui::MouseEvent& event) override;
     void OnKeyDown(ui::KeyEvent& event) override;
     void OnChar(ui::CharEvent& event) override;
@@ -152,11 +156,20 @@ private:
     [[nodiscard]] std::optional<size_t> HitTestPaginationDotAtLocalPoint(PointF local_pos_dip) const noexcept;
     [[nodiscard]] ID2D1Bitmap1* ResolveOrRequestItemIcon(const PaintContext& ctx, const core::PinnedAppItem& item);
 
+    [[nodiscard]] PointF ComputeSlotBasePosDip(size_t item_index) const noexcept;
+    [[nodiscard]] RectF GetSlotBaseRectLocal(size_t item_index) const noexcept;
+    [[nodiscard]] std::optional<size_t> ResolveDragTargetSlot(
+        PointF local_pos_dip,
+        bool use_dragged_card_center) const noexcept;
     void UpdateInlineEditBounds();
     void EvaluateCrossPageHoverZone(PointF local_pos_dip);
     void ResetCrossPageHoverZone() noexcept;
-    void UpdateDragReorderState(PointF local_pos_dip);
-    void AnimateSlotOffsetsForDrag();
+    void UpdateDragReorderState(PointF local_pos_dip, bool use_dragged_card_center);
+    void RecomputeDragTargetOffsets();
+    [[nodiscard]] bool HasPendingSlotOffsetMotion() const noexcept;
+    bool AdvanceSlotOffsetsToNow();
+    void EnsureSlotOffsetDriverRunning();
+    void StopSlotOffsetDriver() noexcept;
     void ResetSlotOffsets(bool animate);
     [[nodiscard]] std::optional<size_t> HitTestInsertionSlotOnPage(PointF local_pos_dip) const noexcept;
 
@@ -197,7 +210,10 @@ private:
     PointF drag_current_pos_dip_{0.0f, 0.0f};
     PointF drag_grab_offset_dip_{0.0f, 0.0f};
     std::vector<PointF> slot_visual_offsets_dip_;
+    std::vector<PointF> slot_target_offsets_dip_;
     ui::AnimationHandle slot_shift_anim_handle_ = ui::kInvalidAnimationHandle;
+    std::chrono::steady_clock::time_point slot_anim_last_tick_{};
+    bool slot_anim_clock_valid_ = false;
 
     CrossPageHoverKind cross_page_hover_kind_ = CrossPageHoverKind::None;
     size_t cross_page_hover_dot_target_ = 0;
