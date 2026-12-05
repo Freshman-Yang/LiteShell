@@ -1,5 +1,6 @@
 #include "shell_view/InlineRenameController.h"
 #include "common/I18n.h"
+#include "ui/controls/MessageDialogWindow.h"
 
 namespace liteshell::shell_view {
 
@@ -535,10 +536,6 @@ bool InlineRenameController::ConfirmExtensionChangeIfNeeded(
     }
 
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
-    const wchar_t* prompt_text =
-        is_en ? L"If you change a file name extension, the file might become unusable.\n\nAre you sure you want to change it?"
-              : ZhUiC(L"如果改变文件扩展名，可能会导致文件不可用。\n\n确实要更改吗？");
-    const wchar_t* caption_text = is_en ? L"Rename" : ZhUiC(L"重命名");
 
     HWND modal_parent = owner_hwnd_;
     if ((modal_parent == nullptr || ::IsWindow(modal_parent) == FALSE) &&
@@ -549,12 +546,22 @@ bool InlineRenameController::ConfirmExtensionChangeIfNeeded(
         }
     }
 
-    const int ans = ::MessageBoxW(
-        modal_parent,
-        prompt_text,
-        caption_text,
-        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-    return ans == IDYES;
+    ui::MessageDialogRequest dlg{};
+    dlg.owner_hwnd = modal_parent;
+    dlg.tone = ui::MessageDialogTone::Warning;
+    dlg.custom_icon = core::FluentIconGlyph::Rename;
+    dlg.title = is_en ? L"Change File Extension" : std::wstring(ZhUiC(L"更改文件扩展名"));
+    dlg.message = is_en
+        ? L"If you change a file name extension, the file might become unusable. Are you sure you want to change it?"
+        : std::wstring(ZhUiC(L"如果改变文件扩展名，可能会导致文件不可用。确实要更改吗？"));
+    dlg.buttons = {
+        {IDYES, is_en ? L"Change" : std::wstring(ZhUiC(L"更改")), ui::MessageDialogButtonStyle::Primary},
+        {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+    };
+    dlg.default_button_id = IDCANCEL;
+    dlg.cancel_button_id = IDCANCEL;
+
+    return ui::MessageDialogWindow::ShowModal(dlg).button_id == IDYES;
 }
 
 void InlineRenameController::AdvanceRenameByTab(int32_t direction_delta) {

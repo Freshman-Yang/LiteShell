@@ -7,6 +7,7 @@
 #include "common/ImeCompat.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/PowerAndSession.h"
+#include "ui/controls/MessageDialogWindow.h"
 #include "ui/controls/PopupMenuWindow.h"
 
 namespace liteshell::modules::file_manager {
@@ -1120,13 +1121,22 @@ void RecycleBinView::DeleteSelectedPermanentlyAsync() {
 
     HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
-    const std::wstring prompt =
-        is_en ? L"Are you sure you want to permanently delete the selected items?"
-              : ZhUiC(L"确定要永久删除这些选定项目吗？此操作无法撤销。");
-    const std::wstring caption =
-        is_en ? L"Delete Permanently" : ZhUiC(L"永久删除项目");
+    ui::MessageDialogRequest dlg{};
+    dlg.owner_hwnd = hwnd;
+    dlg.tone = ui::MessageDialogTone::Danger;
+    dlg.custom_icon = core::FluentIconGlyph::Delete;
+    dlg.title = is_en ? L"Delete Permanently" : std::wstring(ZhUiC(L"永久删除项目"));
+    dlg.message = is_en
+        ? L"Are you sure you want to permanently delete the selected items? This action cannot be undone."
+        : std::wstring(ZhUiC(L"确定要永久删除这些选定项目吗？此操作无法撤销。"));
+    dlg.buttons = {
+        {IDYES, is_en ? L"Delete" : std::wstring(ZhUiC(L"永久删除")), ui::MessageDialogButtonStyle::Danger},
+        {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+    };
+    dlg.default_button_id = IDCANCEL;
+    dlg.cancel_button_id = IDCANCEL;
 
-    if (::MessageBoxW(hwnd, prompt.c_str(), caption.c_str(), MB_YESNO | MB_ICONWARNING) != IDYES) {
+    if (ui::MessageDialogWindow::ShowModal(dlg).button_id != IDYES) {
         return;
     }
 
@@ -2228,12 +2238,25 @@ void RecycleBinView::ShowSafeRecycleItemPropertiesDialog(const RecycleBinItemEnt
     if (!entry.is_directory) {
         details += L"\n" + std::wstring(is_en ? L"Size: " : ZhUiC(L"大小: ")) + entry.formatted_size;
     }
-    details += is_en
-                   ? L"\n\nTo open or use this item, restore it to its original location first.\nRestore this item now?"
-                   : ZhUiC(L"\n\n为防止误运行已删除文件，回收站内禁止直接打开项目。\n是否立即将该项还原至原位置？");
 
-    const std::wstring title = entry.display_name + (is_en ? L" - Properties" : ZhUiC(L" - 回收站属性"));
-    if (::MessageBoxW(hwnd, details.c_str(), title.c_str(), MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+    ui::MessageDialogRequest dlg{};
+    dlg.owner_hwnd = hwnd;
+    dlg.tone = ui::MessageDialogTone::Info;
+    dlg.custom_icon = core::FluentIconGlyph::Properties;
+    dlg.title = entry.display_name + (is_en ? L" - Properties" : ZhUiC(L" - 回收站属性"));
+    dlg.message = is_en
+        ? L"To prevent accidental execution, items cannot be opened directly inside the Recycle Bin. Restore this item to its original location now?"
+        : std::wstring(ZhUiC(L"为防止误运行已删除文件，回收站内禁止直接打开项目。是否立即将该项还原至原位置？"));
+    dlg.detail_box = std::move(details);
+    dlg.detail_monospace = false;
+    dlg.buttons = {
+        {IDYES, is_en ? L"Restore" : std::wstring(ZhUiC(L"立即还原")), ui::MessageDialogButtonStyle::Primary},
+        {IDCANCEL, is_en ? L"Close" : std::wstring(ZhUiC(L"关闭")), ui::MessageDialogButtonStyle::Secondary},
+    };
+    dlg.default_button_id = IDYES;
+    dlg.cancel_button_id = IDCANCEL;
+
+    if (ui::MessageDialogWindow::ShowModal(dlg).button_id == IDYES) {
         ExecuteBatchRestoreAsync({entry});
     }
 }

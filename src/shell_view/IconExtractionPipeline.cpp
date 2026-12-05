@@ -5,6 +5,7 @@
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
 #include "shell_view/OpenWithManager.h"
+#include "ui/controls/MessageDialogWindow.h"
 
 #include <commoncontrols.h>
 #include <cwctype>
@@ -2560,32 +2561,31 @@ bool IconExtractionPipeline::ConfirmOpenInternetRemoteShortcut(
                                            : (!parsed.arguments.empty() ? parsed.arguments : parsed.icon_location);
 
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
-    std::wstring prompt;
-    if (is_en) {
-        prompt = L"Security Warning: This shortcut was downloaded from the Internet and attempts to connect to a remote network share";
-        if (has_ip) {
-            prompt += L" (direct IP address — high NTLM credential theft / malware risk)";
-        }
-        prompt += L":\n\n";
-        prompt += shown_remote;
-        prompt += L"\n\nOpening it may expose your Windows NTLM credentials or execute remote code. Open anyway?";
-    } else {
-        prompt = ZhUi(L"高危安全拦截：该快捷方式来自互联网下载，且试图连接远程网络共享路径");
-        if (has_ip) {
-            prompt += ZhUi(L"（直接指向纯 IP 地址，存在极高的 NTLM 凭据窃取或木马风险）");
-        }
-        prompt += L"：\n\n";
-        prompt += shown_remote;
-        prompt += ZhUi(L"\n\n继续打开可能导致本机登录哈希外泄或执行远程程序，确定仍要打开吗？");
-    }
+    ui::MessageDialogRequest dlg{};
+    dlg.owner_hwnd = owner_hwnd;
+    dlg.tone = ui::MessageDialogTone::Danger;
+    dlg.custom_icon = core::FluentIconGlyph::ShieldAdmin;
+    dlg.title = is_en ? L"LiteShell Security Guard" : std::wstring(ZhUiC(L"LiteShell 安全防护"));
+    dlg.subtitle = is_en
+        ? (has_ip ? L"Remote IP shortcut downloaded from the Internet" : L"Remote network shortcut downloaded from the Internet")
+        : std::wstring(ZhUiC(has_ip ? L"高危拦截：互联网下载的快捷方式指向远程 IP 共享" : L"安全拦截：互联网下载的快捷方式指向远程网络共享"));
+    dlg.message = is_en
+        ? (has_ip
+            ? L"Opening this shortcut points directly to an IP share and may expose your Windows NTLM credentials or execute remote malware."
+            : L"Opening this shortcut connects to a remote network share and may expose your Windows NTLM credentials or execute remote code.")
+        : std::wstring(ZhUiC(has_ip
+            ? L"该快捷方式直接指向纯 IP 网络路径，存在极高的 NTLM 凭据窃取或远控木马风险，继续打开可能导致本机登录哈希外泄或执行远程程序。"
+            : L"该快捷方式试图连接远程网络共享路径，继续打开可能导致本机登录哈希外泄或执行远程程序。"));
+    dlg.detail_box = shown_remote;
+    dlg.detail_monospace = true;
+    dlg.buttons = {
+        {IDYES, is_en ? L"Open Anyway" : std::wstring(ZhUiC(L"仍要打开")), ui::MessageDialogButtonStyle::Danger},
+        {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+    };
+    dlg.default_button_id = IDCANCEL;
+    dlg.cancel_button_id = IDCANCEL;
 
-    const wchar_t* caption = is_en ? L"LiteShell Security Guard" : ZhUiC(L"LiteShell 安全防护");
-    const int ans = ::MessageBoxW(
-        owner_hwnd,
-        prompt.c_str(),
-        caption,
-        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND);
-    return ans == IDYES;
+    return ui::MessageDialogWindow::ShowModal(dlg).button_id == IDYES;
 }
 
 [[nodiscard]] bool IsDirectEmbeddedIconExtension(std::wstring_view ext_view) noexcept {

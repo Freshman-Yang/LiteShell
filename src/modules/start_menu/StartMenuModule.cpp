@@ -18,6 +18,7 @@
 #include "core/render/TextureResourcePool.h"
 #include "os/input/InputHookThread.h"
 #include "os/system/FileSystemUtils.h"
+#include "ui/controls/MessageDialogWindow.h"
 #include "os/system/PowerAndSession.h"
 #include "os/system/ProcessLauncher.h"
 #include "os/window/Win32Window.h"
@@ -1756,26 +1757,24 @@ private:
         ScopedPopupFocusGuard guard(popup_focus_guard_depth_);
 
         const bool is_en = (I18n::GetLanguage() == Language::EnUS);
-        const std::wstring title = is_en ? L"Target Not Found" : ZhUiC(L"找不到目标项目");
-        const std::wstring prompt =
-            is_en
-                ? (L"The target \"" + item.target +
-                   L"\" could not be found.\n\n"
-                   L"[Yes] Unpin from Start Menu\n"
-                   L"[No] Browse to relocate the file\n"
-                   L"[Cancel] Keep as is")
-                : (std::wstring(ZhUi(L"无法找到目标文件：“")) + item.target +
-                   std::wstring(ZhUi(
-                       L"”。该项目可能已被移动、重命名或卸载。\n\n"
-                       L"• 点击【是(Y)】：从开始菜单取消固定\n"
-                       L"• 点击【否(N)】：浏览并重新定位文件\n"
-                       L"• 点击【取消】：保留当前固定项")));
+        ui::MessageDialogRequest dlg{};
+        dlg.owner_hwnd = IsVisible() ? GetHwnd() : nullptr;
+        dlg.tone = ui::MessageDialogTone::Warning;
+        dlg.title = is_en ? L"Target Not Found" : std::wstring(ZhUiC(L"找不到目标项目"));
+        dlg.message = is_en
+            ? L"The target file for this pinned shortcut could not be found. It may have been moved, renamed, or uninstalled."
+            : std::wstring(ZhUiC(L"无法找到该固定快捷方式指向的目标文件，该项目可能已被移动、重命名或卸载。"));
+        dlg.detail_box = item.target;
+        dlg.detail_monospace = true;
+        dlg.buttons = {
+            {IDYES, is_en ? L"Unpin" : std::wstring(ZhUiC(L"取消固定")), ui::MessageDialogButtonStyle::Primary},
+            {IDNO, is_en ? L"Browse..." : std::wstring(ZhUiC(L"重新定位...")), ui::MessageDialogButtonStyle::Secondary},
+            {IDCANCEL, is_en ? L"Keep" : std::wstring(ZhUiC(L"保留")), ui::MessageDialogButtonStyle::Secondary},
+        };
+        dlg.default_button_id = IDYES;
+        dlg.cancel_button_id = IDCANCEL;
 
-        const int choice = ::MessageBoxW(
-            GetHwnd(),
-            prompt.c_str(),
-            title.c_str(),
-            MB_YESNOCANCEL | MB_ICONWARNING | MB_SETFOREGROUND);
+        const int choice = ui::MessageDialogWindow::ShowModal(dlg).button_id;
 
         if (choice == IDYES) {
             if (ctx_.pinnedMgr != nullptr) {
@@ -1790,7 +1789,7 @@ private:
             wchar_t file_buf[MAX_PATH * 2]{};
             OPENFILENAMEW ofn{};
             ofn.lStructSize = sizeof(ofn);
-            ofn.hwndOwner = GetHwnd();
+            ofn.hwndOwner = IsVisible() ? GetHwnd() : nullptr;
             ofn.lpstrFile = file_buf;
             ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
             const Language cur_lang = I18n::GetLanguage();
@@ -2070,15 +2069,20 @@ private:
                     CloseStartMenu(true, false);
                     if (is_uwp_app && !item_copy.aumid.empty()) {
                         const std::wstring app_name = item_copy.name.empty() ? item_copy.aumid : item_copy.name;
-                        const std::wstring prompt = is_en
+                        ui::MessageDialogRequest dlg{};
+                        dlg.tone = ui::MessageDialogTone::Warning;
+                        dlg.custom_icon = core::FluentIconGlyph::Delete;
+                        dlg.title = is_en ? L"Uninstall App" : std::wstring(ZhUiC(L"卸载应用"));
+                        dlg.message = is_en
                             ? (L"Uninstall \"" + app_name + L"\" and its related info?")
                             : (std::wstring(ZhUiC(L"确定要卸载 \"")) + app_name + std::wstring(ZhUiC(L"\" 及其相关信息吗？")));
-                        const std::wstring title = is_en ? L"Uninstall" : std::wstring(ZhUiC(L"卸载应用"));
-                        if (::MessageBoxW(
-                                nullptr,
-                                prompt.c_str(),
-                                title.c_str(),
-                                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES) {
+                        dlg.buttons = {
+                            {IDYES, is_en ? L"Uninstall" : std::wstring(ZhUiC(L"卸载")), ui::MessageDialogButtonStyle::Danger},
+                            {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+                        };
+                        dlg.default_button_id = IDCANCEL;
+                        dlg.cancel_button_id = IDCANCEL;
+                        if (ui::MessageDialogWindow::ShowModal(dlg).button_id == IDYES) {
                             auto* event_bus = ctx_.eventBus;
                             auto* pinned_mgr = ctx_.pinnedMgr;
                             auto* app_catalog = ctx_.appCatalog;
@@ -2368,15 +2372,20 @@ private:
                     if (is_uwp && !entry_copy.action_path.empty()) {
                         const std::wstring app_name =
                             entry_copy.name.empty() ? entry_copy.action_path : entry_copy.name;
-                        const std::wstring prompt = is_en
+                        ui::MessageDialogRequest dlg{};
+                        dlg.tone = ui::MessageDialogTone::Warning;
+                        dlg.custom_icon = core::FluentIconGlyph::Delete;
+                        dlg.title = is_en ? L"Uninstall App" : std::wstring(ZhUiC(L"卸载应用"));
+                        dlg.message = is_en
                             ? (L"Uninstall \"" + app_name + L"\" and its related info?")
                             : (std::wstring(ZhUiC(L"确定要卸载 \"")) + app_name + std::wstring(ZhUiC(L"\" 及其相关信息吗？")));
-                        const std::wstring title = is_en ? L"Uninstall" : std::wstring(ZhUiC(L"卸载应用"));
-                        if (::MessageBoxW(
-                                nullptr,
-                                prompt.c_str(),
-                                title.c_str(),
-                                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES) {
+                        dlg.buttons = {
+                            {IDYES, is_en ? L"Uninstall" : std::wstring(ZhUiC(L"卸载")), ui::MessageDialogButtonStyle::Danger},
+                            {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+                        };
+                        dlg.default_button_id = IDCANCEL;
+                        dlg.cancel_button_id = IDCANCEL;
+                        if (ui::MessageDialogWindow::ShowModal(dlg).button_id == IDYES) {
                             auto* event_bus = ctx_.eventBus;
                             auto* pinned_mgr = ctx_.pinnedMgr;
                             auto* app_catalog = ctx_.appCatalog;

@@ -1,4 +1,5 @@
 #include "shell_view/NativeContextMenuHost.h"
+#include "ui/controls/MessageDialogWindow.h"
 #include "os/system/DriveStorageUtils.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
@@ -1608,6 +1609,12 @@ bool NativeContextMenuHost::Initialize(
 
     if (popup_services_.render_engine != nullptr && popup_services_.brush_cache != nullptr) {
         ui::PopupMenuWindow::InitializeShared(popup_services_);
+        ui::MessageDialogServices dlg_services{};
+        dlg_services.render_engine = popup_services_.render_engine;
+        dlg_services.brush_cache = popup_services_.brush_cache;
+        dlg_services.theme_manager = popup_services_.theme_manager;
+        dlg_services.event_bus = (popup_services_.event_bus != nullptr) ? popup_services_.event_bus : event_bus_;
+        ui::MessageDialogWindow::InitializeShared(dlg_services);
     }
 
     // Background pre-warm: scan third-party context menu catalog (registry + MSIX manifests)
@@ -1625,6 +1632,7 @@ bool NativeContextMenuHost::Initialize(
 }
 
 void NativeContextMenuHost::Shutdown() noexcept {
+    ui::MessageDialogWindow::ShutdownShared();
     ui::PopupMenuWindow::ShutdownShared();
     popup_services_ = {};
     file_op_engine_ = nullptr;

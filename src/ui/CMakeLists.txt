@@ -27,6 +27,8 @@ add_library(LiteShell.LiteUI STATIC
     controls/TooltipOverlay.cpp
     controls/PopupMenuWindow.h
     controls/PopupMenuWindow.cpp
+    controls/MessageDialogWindow.h
+    controls/MessageDialogWindow.cpp
     controls/ItemCheckboxPainter.h
 )
 

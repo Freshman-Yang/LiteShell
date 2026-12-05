@@ -12,6 +12,7 @@
 #include "plugins/launcher/ProcessHelper.h"
 #include "shell_view/FileOperationEngine.h"
 #include "shell_view/PinnedItemsManager.h"
+#include "ui/controls/MessageDialogWindow.h"
 #include "ui/controls/PopupMenuWindow.h"
 #include "ui/controls/ScrollBarControl.h"
 #include <commctrl.h>
@@ -1738,15 +1739,20 @@ void LauncherFlyoutWindow::ExecuteContextMenuCommand(int index, UINT cmdId) {
         if (targetItem.type == AppItemType::UWP && !actionPath.empty()) {
             const bool isEn = (I18n::GetLanguage() == Language::EnUS);
             const std::wstring appName = targetItem.name.empty() ? actionPath : targetItem.name;
-            const std::wstring prompt = isEn
+            ui::MessageDialogRequest dlg{};
+            dlg.tone = ui::MessageDialogTone::Warning;
+            dlg.custom_icon = core::FluentIconGlyph::Delete;
+            dlg.title = isEn ? L"Uninstall App" : std::wstring(ZhUiC(L"卸载应用"));
+            dlg.message = isEn
                 ? (L"Uninstall \"" + appName + L"\" and its related info?")
                 : (std::wstring(ZhUiC(L"确定要卸载 \"")) + appName + std::wstring(ZhUiC(L"\" 及其相关信息吗？")));
-            const std::wstring title = isEn ? L"Uninstall" : std::wstring(ZhUiC(L"卸载应用"));
-            if (::MessageBoxW(
-                    nullptr,
-                    prompt.c_str(),
-                    title.c_str(),
-                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES) {
+            dlg.buttons = {
+                {IDYES, isEn ? L"Uninstall" : std::wstring(ZhUiC(L"卸载")), ui::MessageDialogButtonStyle::Danger},
+                {IDCANCEL, isEn ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+            };
+            dlg.default_button_id = IDCANCEL;
+            dlg.cancel_button_id = IDCANCEL;
+            if (ui::MessageDialogWindow::ShowModal(dlg).button_id == IDYES) {
                 const auto alive_weak = std::weak_ptr<AliveToken>(m_aliveToken);
                 auto* eventBus = ctx_.eventBus;
                 auto* pinnedMgr = ctx_.pinnedMgr;

@@ -4,6 +4,7 @@
 #include "os/system/FileSystemUtils.h"
 #include "os/system/GlobalMemoryGuard.h"
 #include "os/system/ProcessLauncher.h"
+#include "ui/controls/MessageDialogWindow.h"
 
 #include <commctrl.h>
 #include <propkey.h>
@@ -337,60 +338,33 @@ std::atomic<bool> g_suppress_reparse_delete_confirm{false};
     }
 
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
-    const wchar_t* title = is_en
+    ui::MessageDialogRequest dlg{};
+    dlg.owner_hwnd = (owner_hwnd != nullptr && ::IsWindow(owner_hwnd)) ? owner_hwnd : nullptr;
+    dlg.tone = ui::MessageDialogTone::Info;
+    dlg.title = is_en
         ? L"Remove Symbolic Link / Mount Point"
-        : ZhUiC(L"移除符号链接 / 挂载点");
-    const wchar_t* header = is_en
+        : std::wstring(ZhUiC(L"移除符号链接 / 挂载点"));
+    dlg.subtitle = is_en
         ? L"Only the link itself will be removed"
-        : ZhUiC(L"仅移除链接本身，目标目录不受影响");
-    const wchar_t* content = is_en
+        : std::wstring(ZhUiC(L"仅移除链接本身，目标目录不受影响"));
+    dlg.message = is_en
         ? L"Symbolic links and mount points bypass the Recycle Bin so target files are never accidentally deleted.\n\nYou can still press Ctrl+Z during this session to recreate the link in place."
-        : ZhUiC(L"为保护源目录数据安全，符号链接与挂载点不会进入回收站（仅摘除链接自身，目标文件完好无损）。\n\n本次会话内仍可随时按 Ctrl+Z 在原位恢复该链接。是否继续？");
-    const wchar_t* verify_text = is_en
+        : std::wstring(ZhUiC(L"为保护源目录数据安全，符号链接与挂载点不会进入回收站（仅摘除链接自身，目标文件完好无损）。\n\n本次会话内仍可随时按 Ctrl+Z 在原位恢复该链接。"));
+    dlg.checkbox_label = is_en
         ? L"Do not show this confirmation again"
-        : ZhUiC(L"不再提示");
+        : std::wstring(ZhUiC(L"本次会话不再提示"));
+    dlg.buttons = {
+        {IDYES, is_en ? L"Remove Link" : std::wstring(ZhUiC(L"移除链接")), ui::MessageDialogButtonStyle::Primary},
+        {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+    };
+    dlg.default_button_id = IDYES;
+    dlg.cancel_button_id = IDCANCEL;
 
-    using PfnTaskDialogIndirect = HRESULT(WINAPI*)(
-        const TASKDIALOGCONFIG*, int*, int*, BOOL*);
-    HMODULE h_comctl = ::LoadLibraryExW(
-        L"comctl32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (h_comctl != nullptr) {
-        auto pfn = reinterpret_cast<PfnTaskDialogIndirect>(
-            ::GetProcAddress(h_comctl, "TaskDialogIndirect"));
-        if (pfn != nullptr) {
-            TASKDIALOGCONFIG tdc{};
-            tdc.cbSize = sizeof(tdc);
-            tdc.hwndParent = (owner_hwnd != nullptr && ::IsWindow(owner_hwnd)) ? owner_hwnd : nullptr;
-            tdc.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
-            tdc.dwCommonButtons = TDCBF_YES_BUTTON | TDCBF_NO_BUTTON;
-            tdc.pszWindowTitle = title;
-            tdc.pszMainIcon = TD_INFORMATION_ICON;
-            tdc.pszMainInstruction = header;
-            tdc.pszContent = content;
-            tdc.pszVerificationText = verify_text;
-            tdc.nDefaultButton = IDYES;
-
-            int clicked_btn = IDNO;
-            BOOL dont_ask_again = FALSE;
-            const HRESULT hr_td = pfn(&tdc, &clicked_btn, nullptr, &dont_ask_again);
-            ::FreeLibrary(h_comctl);
-            if (SUCCEEDED(hr_td)) {
-                if (clicked_btn == IDYES && dont_ask_again != FALSE) {
-                    g_suppress_reparse_delete_confirm.store(true, std::memory_order_release);
-                }
-                return clicked_btn == IDYES;
-            }
-        } else {
-            ::FreeLibrary(h_comctl);
-        }
+    const ui::MessageDialogResult res = ui::MessageDialogWindow::ShowModal(dlg);
+    if (res.button_id == IDYES && res.checkbox_checked) {
+        g_suppress_reparse_delete_confirm.store(true, std::memory_order_release);
     }
-
-    const int mb = ::MessageBoxW(
-        (owner_hwnd != nullptr && ::IsWindow(owner_hwnd)) ? owner_hwnd : nullptr,
-        content,
-        title,
-        MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON1);
-    return mb == IDYES;
+    return res.button_id == IDYES;
 }
 
 void StripReadOnlyOnReparseNodeOnly(const std::wstring& ext_path) noexcept {
@@ -1151,16 +1125,20 @@ void CaptureCreatedItemBaseline(FileOpPairRecord& rec) noexcept {
 
 [[nodiscard]] bool ConfirmModifiedItemUndoToRecycleBin(HWND owner_hwnd) {
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
-    const wchar_t* title = is_en ? L"Confirm Undo" : ZhUiC(L"确认撤销");
-    const wchar_t* msg = is_en
-        ? L"The created or copied item has been modified since creation (or contains files). Continuing will move it to the Recycle Bin.\n\nContinue undo?"
-        : ZhUiC(L"该文件或文件夹在创建后已被修改（或已包含内容），继续撤销将把它移入回收站。\n\n确定要继续撤销吗？");
-    const HWND parent = (owner_hwnd != nullptr && ::IsWindow(owner_hwnd)) ? owner_hwnd : nullptr;
-    return ::MessageBoxW(
-               parent,
-               msg,
-               title,
-               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+    ui::MessageDialogRequest dlg{};
+    dlg.owner_hwnd = (owner_hwnd != nullptr && ::IsWindow(owner_hwnd)) ? owner_hwnd : nullptr;
+    dlg.tone = ui::MessageDialogTone::Warning;
+    dlg.title = is_en ? L"Confirm Undo" : std::wstring(ZhUiC(L"确认撤销"));
+    dlg.message = is_en
+        ? L"The created or copied item has been modified since creation (or contains files). Continuing will move it to the Recycle Bin."
+        : std::wstring(ZhUiC(L"该文件或文件夹在创建后已被修改（或已包含内容），继续撤销将把它移入回收站。"));
+    dlg.buttons = {
+        {IDYES, is_en ? L"Continue Undo" : std::wstring(ZhUiC(L"继续撤销")), ui::MessageDialogButtonStyle::Primary},
+        {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+    };
+    dlg.default_button_id = IDCANCEL;
+    dlg.cancel_button_id = IDCANCEL;
+    return ui::MessageDialogWindow::ShowModal(dlg).button_id == IDYES;
 }
 
 [[nodiscard]] Result<Microsoft::WRL::ComPtr<IFileOperation>> CreateConfiguredFileOperation(
