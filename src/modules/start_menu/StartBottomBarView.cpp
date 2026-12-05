@@ -241,6 +241,12 @@ void StartBottomBarView::ExecutePowerAction(PowerMenuAction action, bool shift_p
         case PowerMenuAction::Restart:
             (void)os::PowerAndSession::RestartSystem(shift_pressed);
             break;
+        case PowerMenuAction::UpdateAndShutdown:
+            (void)os::PowerAndSession::ShutdownAndInstallUpdates();
+            break;
+        case PowerMenuAction::UpdateAndRestart:
+            (void)os::PowerAndSession::RestartAndInstallUpdates(shift_pressed);
+            break;
     }
 }
 
@@ -424,7 +430,10 @@ std::wstring StartBottomBarView::GetTooltipTextAt(PointF local_pos_dip) const {
             }
             return user_profile_.display_name;
         case BottomBarFocusStop::PowerButton:
-            return std::wstring(Tr(StringId::StartMenuPower));
+            return std::wstring(Tr(
+                pending_update_reboot_
+                    ? StringId::StartMenuPowerPendingUpdate
+                    : StringId::StartMenuPower));
     }
     return {};
 }
@@ -601,6 +610,19 @@ void StartBottomBarView::OnPaint(const PaintContext& ctx) {
     draw_quick_icon_btn(
         BottomBarFocusStop::PowerButton,
         static_cast<wchar_t>(FluentIconGlyph::PowerButton));
+
+    if (pending_update_reboot_) {
+        const RectF pwr_rc = GetStopRectLocal(BottomBarFocusStop::PowerButton);
+        const D2D1_ELLIPSE dot = D2D1::Ellipse(
+            D2D1::Point2F(pwr_rc.right - 7.5f, pwr_rc.top + 7.5f),
+            3.5f,
+            3.5f);
+        ColorRgba dot_col = ctx.brushes->GetBrushColor(ThemeBrushRole::Warning);
+        dot_col.a *= ctx.accumulated_opacity;
+        if (ID2D1SolidColorBrush* dot_br = ctx.brushes->GetOrCreateSolidBrush(dot_col)) {
+            ctx.dc->FillEllipse(dot, dot_br);
+        }
+    }
 }
 
 void StartBottomBarView::OnMouseMove(ui::MouseEvent& event) {

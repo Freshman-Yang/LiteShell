@@ -3,6 +3,7 @@
 #include "os/pch.h"
 #include "os/services/DefenderSecurityService.h"
 #include "os/services/SystemSettingsService.h"
+#include "os/services/WindowsUpdateService.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
 #include "os/window/Win32Window.h"
@@ -44,8 +45,9 @@ public:
         Launcher = 2,
         Display = 3,
         Security = 4,
-        System = 5,
-        Count = 6,
+        WindowsUpdate = 5,
+        System = 6,
+        Count = 7,
     };
 
     inline static constexpr float kSettingsWidthDip = 720.0f;
@@ -109,6 +111,10 @@ private:
         RestoreDefaultsConfirm,
         ResolutionRevertConfirm,
         UpdateDeployConfirm,
+        WuUninstallConfirm,
+        WuRebootConfirm,
+        WuShutdownConfirm,
+        WuActiveHoursPicker,
         ColorPicker,
     };
 
@@ -179,6 +185,24 @@ private:
     void RemoveDefenderExclusionAsync(os::DefenderExclusionKind kind, std::wstring value);
     void SetDefenderPreferenceAsync(std::wstring pref_key, int32_t value, std::wstring display_label);
     void LaunchWindowsFirewallCpl();
+
+    // Windows Update tab async operations & modal confirmations
+    void RefreshWindowsUpdateSnapshotAsync(bool online_scan = false);
+    void CancelWindowsUpdateScanOrInstall();
+    void SetWindowsUpdatePauseAsync(int32_t days, bool extend_from_current, bool then_scan = false);
+    void SetWindowsUpdateUxPrefAsync(std::wstring pref_key, int32_t v1, int32_t v2);
+    void SyncWuPolicyDraftFromSnapshot();
+    [[nodiscard]] bool HasWuPolicyDraftChanges() const noexcept;
+    void UpdateWuPolicyDraft(const std::function<void(os::WindowsUpdatePolicyBatch&)>& mutator);
+    void DiscardWuPolicyDraft();
+    void ApplyWindowsUpdatePolicyBatchAsync(std::function<void()> on_applied = nullptr);
+    void RequestCloseWithUnsavedCheck();
+    void RequestSwitchNavTab(NavTab next_tab);
+    void SwitchNavTabImmediate(NavTab next_tab);
+    void InstallSelectedWindowsUpdatesAsync();
+    void SetWindowsUpdateHiddenAsync(std::wstring update_id, bool hide);
+    void ExecuteConfirmedWuUninstall();
+    void ExecuteConfirmedWuPowerAction(bool is_restart);
     bool ApplySelectedDisplayRefreshRate(uint32_t new_hz);
     bool ApplySelectedDisplayResolution(uint32_t width, uint32_t height);
     bool ApplySelectedDisplayOrientation(uint32_t new_orientation);
@@ -265,6 +289,27 @@ private:
     bool defender_scan_running_ = false;
     std::wstring defender_busy_label_;
     uint64_t defender_status_seq_ = 0;
+
+    // Windows Update tab state (strictly on-demand, zero boot footprint)
+    os::WindowsUpdatePolicySnapshot wu_policy_{};
+    os::WindowsUpdatePolicyBatch wu_policy_draft_{};
+    bool wu_policy_draft_dirty_ = false;
+    os::WindowsUpdateCatalogSnapshot wu_catalog_{};
+    std::vector<os::UninstallableKbItem> wu_uninstallable_;
+    std::vector<std::wstring> wu_selected_ids_;
+    bool wu_loaded_ = false;
+    bool wu_loading_ = false;
+    bool wu_scanning_online_ = false;
+    bool wu_installing_ = false;
+    bool wu_op_busy_ = false;
+    bool wu_show_hidden_ = false;
+    bool wu_show_history_ = false;
+    bool wu_show_uninstall_ = false;
+    std::wstring wu_busy_label_;
+    os::WindowsUpdateInstallProgress wu_install_progress_{};
+    std::shared_ptr<std::atomic<bool>> wu_cancel_token_;
+    uint64_t wu_query_seq_ = 0;
+    os::UninstallableKbItem wu_pending_uninstall_item_{};
 
     // In-panel bottom toast notification (avoids spawning desktop-level MiniOSD while Settings is open)
     InlineToastKind inline_toast_kind_ = InlineToastKind::None;

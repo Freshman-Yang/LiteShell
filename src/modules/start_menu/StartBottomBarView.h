@@ -35,6 +35,8 @@ enum class PowerMenuAction : uint8_t {
     Hibernate = 2,
     Shutdown = 3,
     Restart = 4,
+    UpdateAndShutdown = 5,
+    UpdateAndRestart = 6,
 };
 
 class StartBottomBarView : public ui::Widget {
@@ -69,6 +71,13 @@ public:
     void SetUserDisplayOptions(bool hide_avatar, bool hide_name);
     [[nodiscard]] bool IsUserAvatarHidden() const noexcept { return hide_user_avatar_; }
     [[nodiscard]] bool IsUserNameHidden() const noexcept { return hide_user_name_; }
+    void SetPendingUpdateReboot(bool pending) noexcept {
+        if (pending_update_reboot_ != pending) {
+            pending_update_reboot_ = pending;
+            Invalidate();
+        }
+    }
+    [[nodiscard]] bool IsPendingUpdateReboot() const noexcept { return pending_update_reboot_; }
 
     // Extracts 1-character uppercase avatar initial for fallback circular badge.
     [[nodiscard]] static std::wstring ExtractUserInitial(std::wstring_view display_name);
@@ -146,6 +155,7 @@ private:
     bool paint_top_divider_ = false;
     bool hide_user_avatar_ = false;
     bool hide_user_name_ = false;
+    bool pending_update_reboot_ = false;
 
     BottomBarFocusStop focused_stop_ = BottomBarFocusStop::UserCard;
     std::optional<BottomBarFocusStop> hovered_stop_;

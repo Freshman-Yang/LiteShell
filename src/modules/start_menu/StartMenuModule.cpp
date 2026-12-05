@@ -20,6 +20,7 @@
 #include "os/system/FileSystemUtils.h"
 #include "ui/controls/MessageDialogWindow.h"
 #include "os/system/PowerAndSession.h"
+#include "os/services/WindowsUpdateService.h"
 #include "os/system/ProcessLauncher.h"
 #include "os/window/Win32Window.h"
 #include "os/window/WorkAreaManager.h"
@@ -1514,6 +1515,8 @@ private:
         }
         if (bottom_bar_ != nullptr) {
             bottom_bar_->RefreshUserProfileAsync();
+            bottom_bar_->SetPendingUpdateReboot(
+                os::QueryPendingUpdateRebootStateFast() != os::PendingUpdateRebootState::None);
         }
 
         widget_host_.GetAnimations().CancelByOwnerTag(kStartMenuTransitionTag, false);
@@ -2544,6 +2547,10 @@ private:
         EnsureSharedPopupReady();
 
         const bool hibernate_supported = os::PowerAndSession::IsHibernateSupported();
+        const os::PendingUpdateRebootState pending_wu = os::QueryPendingUpdateRebootStateFast();
+        if (bottom_bar_ != nullptr) {
+            bottom_bar_->SetPendingUpdateReboot(pending_wu != os::PendingUpdateRebootState::None);
+        }
         const auto lifetime = async_lifetime_;
 
         auto make_pwr_item = [&](PowerMenuAction act,
@@ -2573,14 +2580,35 @@ private:
                 core::FluentIconGlyph::Hibernate,
                 std::wstring(Tr(StringId::StartMenuHibernate))));
         }
-        menu_items.push_back(make_pwr_item(
-            PowerMenuAction::Shutdown,
-            core::FluentIconGlyph::PowerButton,
-            std::wstring(Tr(StringId::StartMenuShutdown))));
-        menu_items.push_back(make_pwr_item(
-            PowerMenuAction::Restart,
-            core::FluentIconGlyph::Restart,
-            std::wstring(Tr(StringId::StartMenuRestart))));
+        if (pending_wu != os::PendingUpdateRebootState::None) {
+            menu_items.push_back(make_pwr_item(
+                PowerMenuAction::UpdateAndShutdown,
+                core::FluentIconGlyph::PowerButton,
+                std::wstring(Tr(StringId::StartMenuUpdateAndShutdown))));
+            menu_items.push_back(make_pwr_item(
+                PowerMenuAction::Shutdown,
+                core::FluentIconGlyph::PowerButton,
+                std::wstring(Tr(StringId::StartMenuShutdown))));
+            menu_items.push_back(make_pwr_item(
+                PowerMenuAction::UpdateAndRestart,
+                core::FluentIconGlyph::Restart,
+                std::wstring(Tr(StringId::StartMenuUpdateAndRestart))));
+            if (pending_wu == os::PendingUpdateRebootState::InstallAtShutdownOnly) {
+                menu_items.push_back(make_pwr_item(
+                    PowerMenuAction::Restart,
+                    core::FluentIconGlyph::Restart,
+                    std::wstring(Tr(StringId::StartMenuRestart))));
+            }
+        } else {
+            menu_items.push_back(make_pwr_item(
+                PowerMenuAction::Shutdown,
+                core::FluentIconGlyph::PowerButton,
+                std::wstring(Tr(StringId::StartMenuShutdown))));
+            menu_items.push_back(make_pwr_item(
+                PowerMenuAction::Restart,
+                core::FluentIconGlyph::Restart,
+                std::wstring(Tr(StringId::StartMenuRestart))));
+        }
 
         const int32_t gap_px = DipToPhysical(6.0f, GetDpi());
         ui::PopupMenuPlacement placement{};

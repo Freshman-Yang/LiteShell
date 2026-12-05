@@ -53,6 +53,8 @@ add_library(LiteShell.OS STATIC
     services/SystemSettingsService.cpp
     services/DefenderSecurityService.h
     services/DefenderSecurityService.cpp
+    services/WindowsUpdateService.h
+    services/WindowsUpdateService.cpp
 )
 
 target_compile_features(LiteShell.OS PUBLIC cxx_std_20)

@@ -114,6 +114,12 @@ public:
     // Default: Standard reboot (EWX_REBOOT).
     // When boot_to_winre (Shift+Click) is true: boots into Windows Recovery Environment (EWX_BOOTOPTIONS).
     static Status RestartSystem(bool boot_to_winre = false) noexcept;
+
+    // Update-aware power actions (InitiateShutdownW with SHUTDOWN_INSTALL_UPDATES, never forced):
+    // - Update & Shut down: omits SHUTDOWN_HYBRID so pending updates commit before power-off.
+    // - Update & Restart: applies pending updates and restarts (Shift+Click still enters WinRE).
+    static Status ShutdownAndInstallUpdates() noexcept;
+    static Status RestartAndInstallUpdates(bool boot_to_winre = false) noexcept;
 };
 
 } // namespace liteshell::os

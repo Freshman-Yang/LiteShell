@@ -196,13 +196,16 @@ enum class StringId : uint16_t {
     TaskbarSettings,
     StartMenuPinnedTitle,
     StartMenuPower,
+    StartMenuPowerPendingUpdate,
     StartMenuLock,
     StartMenuSignOut,
     StartMenuDisconnect,
     StartMenuSleep,
     StartMenuHibernate,
     StartMenuShutdown,
+    StartMenuUpdateAndShutdown,
     StartMenuRestart,
+    StartMenuUpdateAndRestart,
 
     // Flyouts & Quick Settings
     QuickSettingsWlan,
@@ -297,13 +300,16 @@ inline constexpr std::array<LocalizedEntry, static_cast<size_t>(StringId::Count)
     LITESHELL_I18N_ENTRY("taskbar.settings", L"任务栏设置", L"Taskbar settings"),
     LITESHELL_I18N_ENTRY("start.pinned", L"已固定", L"Pinned"),
     LITESHELL_I18N_ENTRY("start.power", L"电源", L"Power"),
+    LITESHELL_I18N_ENTRY("start.power_pending_update", L"电源 · 有待完成的 Windows 更新", L"Power · Windows updates pending"),
     LITESHELL_I18N_ENTRY("start.lock", L"锁定", L"Lock"),
     LITESHELL_I18N_ENTRY("start.sign_out", L"注销", L"Sign out"),
     LITESHELL_I18N_ENTRY("start.disconnect", L"断开连接", L"Disconnect"),
     LITESHELL_I18N_ENTRY("start.sleep", L"睡眠", L"Sleep"),
     LITESHELL_I18N_ENTRY("start.hibernate", L"休眠", L"Hibernate"),
     LITESHELL_I18N_ENTRY("start.shutdown", L"关机", L"Shut down"),
+    LITESHELL_I18N_ENTRY("start.update_and_shutdown", L"更新并关机", L"Update and shut down"),
     LITESHELL_I18N_ENTRY("start.restart", L"重启", L"Restart"),
+    LITESHELL_I18N_ENTRY("start.update_and_restart", L"更新并重启", L"Update and restart"),
 
     // Flyouts & Quick Settings
     LITESHELL_I18N_ENTRY("flyouts.wlan", L"WLAN", L"Wi-Fi"),

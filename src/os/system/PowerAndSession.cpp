@@ -1132,4 +1132,56 @@ Status PowerAndSession::RestartSystem(bool boot_to_winre) noexcept {
     return Status::Ok();
 }
 
+Status PowerAndSession::ShutdownAndInstallUpdates() noexcept {
+    if (!EnableShutdownPrivilege()) {
+        return Status::Err(
+            ErrorCode::AccessDenied,
+            L"Failed to enable SE_SHUTDOWN_NAME privilege",
+            static_cast<int32_t>(::GetLastError()));
+    }
+
+    // Omit SHUTDOWN_HYBRID and SHUTDOWN_FORCE_* so Windows cleanly prompts on unsaved work
+    // and commits pending updates before powering off.
+    const DWORD reason =
+        SHTDN_REASON_MAJOR_OPERATINGSYSTEM | SHTDN_REASON_MINOR_UPGRADE | SHTDN_REASON_FLAG_PLANNED;
+    const DWORD rc = ::InitiateShutdownW(
+        nullptr,
+        nullptr,
+        0,
+        SHUTDOWN_POWEROFF | SHUTDOWN_INSTALL_UPDATES,
+        reason);
+    if (rc == ERROR_SUCCESS) {
+        return Status::Ok();
+    }
+
+    // Fallback to non-hybrid cold shutdown so pending CBS operations still commit.
+    return ShutdownSystem(true);
+}
+
+Status PowerAndSession::RestartAndInstallUpdates(bool boot_to_winre) noexcept {
+    if (boot_to_winre) {
+        return RestartSystem(true);
+    }
+    if (!EnableShutdownPrivilege()) {
+        return Status::Err(
+            ErrorCode::AccessDenied,
+            L"Failed to enable SE_SHUTDOWN_NAME privilege",
+            static_cast<int32_t>(::GetLastError()));
+    }
+
+    const DWORD reason =
+        SHTDN_REASON_MAJOR_OPERATINGSYSTEM | SHTDN_REASON_MINOR_UPGRADE | SHTDN_REASON_FLAG_PLANNED;
+    const DWORD rc = ::InitiateShutdownW(
+        nullptr,
+        nullptr,
+        0,
+        SHUTDOWN_RESTART | SHUTDOWN_INSTALL_UPDATES,
+        reason);
+    if (rc == ERROR_SUCCESS) {
+        return Status::Ok();
+    }
+
+    return RestartSystem(false);
+}
+
 } // namespace liteshell::os
