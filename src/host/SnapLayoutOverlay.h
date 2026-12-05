@@ -110,7 +110,9 @@ private:
     void OnDragPollTick() noexcept;
     void TransitionToStage(Stage next_stage, const MonitorContext& mon_ctx);
     bool EnsureOverlayWindowAndSurface(const RectI& bounds_px, uint32_t dpi);
+    bool EnsurePillWindowAndSurface(const RectI& bounds_px, uint32_t dpi);
     void RenderOverlay();
+    void RenderPillOverlay();
 
     [[nodiscard]] MonitorContext ResolveMonitorAtPoint(PointI pt) const noexcept;
     [[nodiscard]] RectI ComputeStageBoundsPx(Stage stage, const MonitorContext& mon_ctx) const noexcept;
@@ -143,6 +145,8 @@ private:
     os::WorkAreaManager* work_area_mgr_{nullptr};
 
     core::SwapChainSurface surface_;
+    os::Win32Window pill_window_;
+    core::SwapChainSurface pill_surface_;
     bool material_applied_{false};
     bool backdrop_active_{false};
 

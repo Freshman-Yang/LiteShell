@@ -193,6 +193,8 @@ void SnapLayoutOverlay::Initialize(
 void SnapLayoutOverlay::Shutdown() noexcept {
     TeardownSessionAndReleaseGpu();
     DestroyZonePreview();
+    pill_surface_.Shutdown();
+    pill_window_.Destroy();
     surface_.Shutdown();
     Destroy();
     if (g_active_overlay == this) {
@@ -621,6 +623,9 @@ void SnapLayoutOverlay::OnDragPollTick() noexcept {
 void SnapLayoutOverlay::TransitionToStage(Stage next_stage, const MonitorContext& mon_ctx) {
     if (next_stage == Stage::Hidden) {
         HideZonePreview();
+        if (pill_window_.IsValid() && pill_window_.IsVisible()) {
+            pill_window_.Hide();
+        }
         if (IsValid() && IsVisible()) {
             Hide();
         }
@@ -635,6 +640,37 @@ void SnapLayoutOverlay::TransitionToStage(Stage next_stage, const MonitorContext
 
     const Stage prev_stage = stage_;
     stage_ = Stage::Hidden;
+
+    if (next_stage == Stage::PillHint) {
+        if (IsValid() && IsVisible()) {
+            Hide();
+        }
+        if (surface_.IsValid() && !surface_.IsSuspended()) {
+            surface_.SuspendSurfaceResources();
+        }
+        if (!EnsurePillWindowAndSurface(target_bounds, mon_ctx.dpi)) {
+            stage_ = prev_stage;
+            return;
+        }
+
+        active_mon_ = mon_ctx;
+        stage_ = Stage::PillHint;
+        overlay_bounds_px_ = target_bounds;
+
+        RenderPillOverlay();
+        if (!pill_window_.IsVisible()) {
+            pill_window_.Show(SW_SHOWNOACTIVATE);
+        }
+        pill_window_.SetZOrder(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        return;
+    }
+
+    if (pill_window_.IsValid() && pill_window_.IsVisible()) {
+        pill_window_.Hide();
+    }
+    if (pill_surface_.IsValid() && !pill_surface_.IsSuspended()) {
+        pill_surface_.SuspendSurfaceResources();
+    }
     if (!EnsureOverlayWindowAndSurface(target_bounds, mon_ctx.dpi)) {
         stage_ = prev_stage;
         return;
@@ -649,6 +685,141 @@ void SnapLayoutOverlay::TransitionToStage(Stage next_stage, const MonitorContext
         Show(SW_SHOWNOACTIVATE);
     }
     SetZOrder(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+
+bool SnapLayoutOverlay::EnsurePillWindowAndSurface(const RectI& bounds_px, uint32_t dpi) {
+    if (!pill_window_.IsValid()) {
+        pill_window_.SetMessageCallback(
+            [this](HWND hwnd, UINT msg, WPARAM /*wparam*/, LPARAM /*lparam*/) -> std::optional<LRESULT> {
+                switch (msg) {
+                    case WM_MOUSEACTIVATE:
+                        return MA_NOACTIVATE;
+                    case WM_NCHITTEST:
+                        return HTTRANSPARENT;
+                    case WM_PAINT: {
+                        PAINTSTRUCT ps{};
+                        ::BeginPaint(hwnd, &ps);
+                        if (stage_ == Stage::PillHint && pill_surface_.IsValid() && !pill_surface_.IsSuspended()) {
+                            RenderPillOverlay();
+                        }
+                        ::EndPaint(hwnd, &ps);
+                        return 0;
+                    }
+                    default:
+                        return std::nullopt;
+                }
+            });
+
+        os::WindowCreateParams params{};
+        params.class_name = kSnapOverlayWindowClass;
+        params.window_name = L"LiteShell Snap Layouts";
+        params.style = WS_POPUP;
+        params.ex_style =
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP;
+        params.bounds = bounds_px;
+        if (!pill_window_.Create(params)) {
+            return false;
+        }
+
+        const DWMNCRENDERINGPOLICY ncrp = DWMNCRP_DISABLED;
+        (void)::DwmSetWindowAttribute(
+            pill_window_.GetHwnd(), DWMWA_NCRENDERING_POLICY, &ncrp, sizeof(ncrp));
+        (void)pill_window_.SetCornerPreference(os::WindowCornerMode::DoNotRound);
+    } else if (pill_window_.GetWindowBounds() != bounds_px) {
+        pill_window_.SetBounds(bounds_px, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+    }
+
+    if (!pill_surface_.IsValid()) {
+        if (!pill_surface_.Initialize(
+                render_engine_,
+                pill_window_.GetHwnd(),
+                bounds_px.Width(),
+                bounds_px.Height(),
+                dpi)) {
+            return false;
+        }
+    } else if (pill_surface_.IsSuspended() ||
+               pill_surface_.GetSizePx() != bounds_px.Size() ||
+               pill_surface_.GetDpi() != dpi) {
+        if (!pill_surface_.Resize(bounds_px.Width(), bounds_px.Height(), dpi)) {
+            return false;
+        }
+    }
+
+    pill_surface_.Invalidate();
+    return true;
+}
+
+void SnapLayoutOverlay::RenderPillOverlay() {
+    if (!pill_window_.IsValid() || !pill_surface_.IsValid() || brush_cache_ == nullptr ||
+        stage_ != Stage::PillHint) {
+        return;
+    }
+
+    if (!pill_surface_.BeginDraw(ColorRgba{0.0f, 0.0f, 0.0f, 0.0f})) {
+        return;
+    }
+
+    ID2D1DeviceContext* dc = pill_surface_.GetDeviceContext();
+    const SizeF size_dip = pill_surface_.GetSizeDip();
+
+    bool is_dark_mode = true;
+    bool transparency_enabled = true;
+    ColorRgba bg_col = ColorRgba{0.135f, 0.140f, 0.160f, 0.62f};
+    if (theme_manager_ != nullptr) {
+        const auto theme = theme_manager_->GetResolvedTheme();
+        is_dark_mode = theme.is_dark_mode;
+        transparency_enabled = theme.system_transparency_enabled;
+        if (!transparency_enabled) {
+            bg_col = core::ThemeManager::ResolveWindowSurfaceTint(
+                theme,
+                core::ShellSurfaceKind::Flyout,
+                false,
+                false);
+        } else {
+            bg_col = is_dark_mode
+                ? ColorRgba{0.135f, 0.140f, 0.160f, 0.62f}
+                : ColorRgba{0.955f, 0.960f, 0.975f, 0.58f};
+        }
+    }
+
+    // Inset by 0.5 DIP so hardware-antialiased full-capsule ends are never clipped at swapchain edges
+    const float inset = 0.5f;
+    const float right = (std::max)(inset + 1.0f, size_dip.width - inset);
+    const float bottom = (std::max)(inset + 1.0f, size_dip.height - inset);
+    const float capsule_r = (bottom - inset) * 0.5f;
+    const D2D1_ROUNDED_RECT pill_rr = D2D1::RoundedRect(
+        D2D1::RectF(inset, inset, right, bottom),
+        capsule_r,
+        capsule_r);
+
+    if (auto* bg_brush = brush_cache_->GetOrCreateSolidBrush(bg_col)) {
+        dc->FillRoundedRectangle(pill_rr, bg_brush);
+    }
+
+    const ColorRgba border_col = transparency_enabled
+        ? (is_dark_mode ? ColorRgba{1.0f, 1.0f, 1.0f, 0.18f} : ColorRgba{0.0f, 0.0f, 0.0f, 0.13f})
+        : brush_cache_->GetBrushColor(core::ThemeBrushRole::BorderSubtle);
+    if (auto* border_brush = brush_cache_->GetOrCreateSolidBrush(border_col)) {
+        dc->DrawRoundedRectangle(pill_rr, border_brush, 1.0f);
+    }
+
+    // Centered 44x4 DIP capsule indicator
+    const float ix = (size_dip.width - kPillIndicatorWidthDip) * 0.5f;
+    const float iy = (size_dip.height - kPillIndicatorHeightDip) * 0.5f;
+    ColorRgba ind_col = is_dark_mode
+        ? ColorRgba{0.92f, 0.94f, 0.98f, 0.68f}
+        : ColorRgba{0.25f, 0.27f, 0.31f, 0.65f};
+    if (auto* ind_brush = brush_cache_->GetOrCreateSolidBrush(ind_col)) {
+        dc->FillRoundedRectangle(
+            D2D1::RoundedRect(
+                D2D1::RectF(ix, iy, ix + kPillIndicatorWidthDip, iy + kPillIndicatorHeightDip),
+                kPillIndicatorHeightDip * 0.5f,
+                kPillIndicatorHeightDip * 0.5f),
+            ind_brush);
+    }
+
+    (void)pill_surface_.EndDrawAndPresent(false);
 }
 
 bool SnapLayoutOverlay::EnsureOverlayWindowAndSurface(const RectI& bounds_px, uint32_t dpi) {
@@ -702,7 +873,7 @@ bool SnapLayoutOverlay::EnsureOverlayWindowAndSurface(const RectI& bounds_px, ui
 }
 
 void SnapLayoutOverlay::RenderOverlay() {
-    if (!IsValid() || !surface_.IsValid() || brush_cache_ == nullptr || stage_ == Stage::Hidden) {
+    if (!IsValid() || !surface_.IsValid() || brush_cache_ == nullptr || stage_ != Stage::Expanded) {
         return;
     }
 
@@ -724,10 +895,10 @@ void SnapLayoutOverlay::RenderOverlay() {
             theme,
             core::ShellSurfaceKind::Flyout,
             backdrop_active_,
-            true);
+            /*elevated_flyout=*/false);
     }
 
-    // Outer Shell frosted-glass surface & 1px subtle border (same tokens as MiniOsd & Flyouts)
+    // Outer Shell frosted-glass surface & 1px subtle border (unified Shell glass tint)
     const D2D1_ROUNDED_RECT outer_rr = D2D1::RoundedRect(
         D2D1::RectF(0.0f, 0.0f, size_dip.width, size_dip.height),
         panel_radius,
@@ -744,21 +915,7 @@ void SnapLayoutOverlay::RenderOverlay() {
         dc->DrawRoundedRectangle(border_rr, border_brush, 1.0f);
     }
 
-    if (stage_ == Stage::PillHint) {
-        // Centered 44x4 DIP capsule indicator with 8 DIP vertical breathing room
-        const float ix = (size_dip.width - kPillIndicatorWidthDip) * 0.5f;
-        const float iy = (size_dip.height - kPillIndicatorHeightDip) * 0.5f;
-        ColorRgba ind_col = brush_cache_->GetBrushColor(core::ThemeBrushRole::TextSecondary);
-        ind_col.a *= 0.78f;
-        if (auto* ind_brush = brush_cache_->GetOrCreateSolidBrush(ind_col)) {
-            dc->FillRoundedRectangle(
-                D2D1::RoundedRect(
-                    D2D1::RectF(ix, iy, ix + kPillIndicatorWidthDip, iy + kPillIndicatorHeightDip),
-                    kPillIndicatorHeightDip * 0.5f,
-                    kPillIndicatorHeightDip * 0.5f),
-                ind_brush);
-        }
-    } else if (stage_ == Stage::Expanded) {
+    {
         const auto& presets = GetPresets(active_mon_.is_portrait);
 
         // Quiet recessed screen container + flat borderless tonal zone blocks:
@@ -1160,7 +1317,12 @@ void SnapLayoutOverlay::ShowOrUpdateZonePreview(
     }
 
     last_preview_bounds_px_ = preview_rc;
-    const HWND insert_after = IsValid() ? GetHwnd() : HWND_TOPMOST;
+    HWND insert_after = HWND_TOPMOST;
+    if (stage_ == Stage::PillHint && pill_window_.IsValid()) {
+        insert_after = pill_window_.GetHwnd();
+    } else if (IsValid()) {
+        insert_after = GetHwnd();
+    }
     ::SetWindowPos(
         preview_hwnd_,
         insert_after,
@@ -1293,6 +1455,12 @@ void SnapLayoutOverlay::TeardownSessionAndReleaseGpu() noexcept {
     //    while keeping lightweight hidden HWNDs warm to avoid per-drag window creation churn.
     HideZonePreview();
     preview_material_applied_ = false;
+    if (pill_window_.IsValid() && pill_window_.IsVisible()) {
+        pill_window_.Hide();
+    }
+    if (pill_surface_.IsValid() && !pill_surface_.IsSuspended()) {
+        pill_surface_.SuspendSurfaceResources();
+    }
     if (IsValid() && IsVisible()) {
         Hide();
     }
