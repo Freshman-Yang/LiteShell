@@ -1510,6 +1510,13 @@ void StartupPipeline::RunPipeline(HANDLE stop_event) {
                             // to avoid falsely opening the package's main GUI AUMID window.
                             continue;
                         }
+                    } else if (_wcsicmp(pfn.c_str(), L"Microsoft.YourPhone_8wekyb3d8bbwe") == 0 &&
+                               _wcsicmp(task_id.c_str(), L"YourPhone.Start") == 0) {
+                        // Phone Link's StartupTask has no custom exe; activating its main AUMID pops
+                        // the GUI window on boot. Use its official silent background startup URI instead.
+                        uwp_item.mechanism = StartupLaunchMechanism::Win32Command;
+                        uwp_item.target = L"ms-phone:startup";
+                        uwp_item.arguments.clear();
                     } else {
                         uwp_item.mechanism = StartupLaunchMechanism::UwpAumidActivation;
                         uwp_item.target = task_spec->aumid;
