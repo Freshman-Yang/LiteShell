@@ -943,8 +943,13 @@ void ShellHooks::ActivateWindowWithModalFallback(
     const bool target_iconic = (target != hwnd && ::IsIconic(target) != FALSE);
     const bool suppress_transitions = skip_restore_animation && (hwnd_iconic || target_iconic);
 
-    DWORD target_pid = 0;
-    ::GetWindowThreadProcessId(target, &target_pid);
+    const DWORD current_tid = ::GetCurrentThreadId();
+    DWORD hwnd_pid = 0;
+    const DWORD hwnd_tid = ::GetWindowThreadProcessId(hwnd, &hwnd_pid);
+    DWORD target_pid = hwnd_pid;
+    const DWORD target_tid = (target == hwnd)
+        ? hwnd_tid
+        : ::GetWindowThreadProcessId(target, &target_pid);
     if (target_pid != 0) {
         ::AllowSetForegroundWindow(target_pid);
     }
@@ -995,8 +1000,22 @@ void ShellHooks::ActivateWindowWithModalFallback(
             }
         }
 
-        const bool still_hwnd_iconic = (::IsIconic(hwnd) != FALSE);
-        const bool still_target_iconic = (::IsIconic(target) != FALSE);
+        bool still_hwnd_iconic = (::IsIconic(hwnd) != FALSE);
+        bool still_target_iconic = (target != hwnd && ::IsIconic(target) != FALSE);
+        if (target_tid == current_tid && (still_hwnd_iconic || still_target_iconic)) {
+            if (still_hwnd_iconic) {
+                if (hwnd_tid == current_tid) {
+                    ::ShowWindow(hwnd, SW_RESTORE);
+                } else if (target != hwnd) {
+                    ::PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+                }
+            }
+            if (still_target_iconic) {
+                ::ShowWindow(target, SW_RESTORE);
+            }
+            still_hwnd_iconic = (::IsIconic(hwnd) != FALSE);
+            still_target_iconic = (target != hwnd && ::IsIconic(target) != FALSE);
+        }
         if (still_hwnd_iconic && target != hwnd) {
             ::PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
         }
@@ -1026,6 +1045,28 @@ void ShellHooks::ActivateWindowWithModalFallback(
     }
 
     if (hwnd_iconic || target_iconic) {
+        // Own-thread app windows (e.g. FileExplorerWindow) share the UI thread with
+        // LiteShell_DesktopHostWnd (GetShellWindow()). When GetShellWindow() is foreground,
+        // SwitchToThisWindow(target, TRUE) activates the iconic window without restoring it
+        // and triggers a system beep (whereas native Explorer runs Progman and CabinetWClass
+        // on separate threads). Restore own-thread iconic windows directly before foregrounding.
+        if (target_tid == current_tid) {
+            if (hwnd_iconic) {
+                if (hwnd_tid == current_tid) {
+                    ::ShowWindow(hwnd, SW_RESTORE);
+                } else if (target != hwnd) {
+                    ::PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+                }
+            }
+            if (target_iconic) {
+                ::ShowWindow(target, SW_RESTORE);
+            }
+            if (!::SetForegroundWindow(target)) {
+                ::SwitchToThisWindow(target, TRUE);
+            }
+            return;
+        }
+
         // Use standard shell/Alt+Tab restoration (SwitchToThisWindow(..., TRUE) / SC_RESTORE)
         // rather than ShowWindowAsync(SW_RESTORE) + SetForegroundWindow, because windows such
         // as consent.exe's minimized UAC placeholder rely on WM_SYSCOMMAND(SC_RESTORE) and
