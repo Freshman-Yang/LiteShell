@@ -98,6 +98,7 @@ public:
     // Screen-space geometry queries for flyout anchoring
     [[nodiscard]] RectI GetStartButtonScreenRect() const noexcept;
     [[nodiscard]] RectI GetAppButtonScreenRect(size_t index) const noexcept;
+    [[nodiscard]] bool IsScreenPointOnPreviewableAppSlot(PointI screen_pt) const noexcept;
 
     // Callbacks for Part B flyouts & context menus
     void SetThumbnailPeekCallback(ThumbnailPeekCallback cb) { thumbnail_peek_cb_ = std::move(cb); }

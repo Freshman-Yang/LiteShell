@@ -25,6 +25,7 @@ class ThumbnailPeekFlyout : public os::Win32Window {
 public:
     using HoverStateChangedCallback = std::function<void(bool hovered)>;
     using VisibilityChangedCallback = std::function<void(bool visible)>;
+    using CursorOnHotSwitchSlotCallback = std::function<bool(PointI screen_pt)>;
 
     inline static constexpr float kCardWidthDip = 208.0f;
     inline static constexpr float kMinCardWidthDip = 96.0f;
@@ -79,6 +80,14 @@ public:
     [[nodiscard]] bool IsGraceDismissArmed() const noexcept { return grace_dismiss_armed_; }
     [[nodiscard]] std::string_view GetCurrentGroupKey() const noexcept { return current_group_key_; }
 
+    // Checks whether a screen point lies within the connected keep-alive region of the flyout:
+    // the thumbnail flyout window itself, the triggering taskbar anchor button, or the narrow
+    // facing transition bridge strictly between the flyout and the anchor button.
+    [[nodiscard]] static bool IsScreenPointInConnectedRegion(
+        const RectI& flyout_bounds,
+        const RectI& anchor_button_rect,
+        PointI screen_pt) noexcept;
+
     // Captures a pre-minimize last-frame bitmap snapshot for an unminimized window
     // so minimized preview cards never show black or collapsed surfaces.
     void CapturePreMinimizeSnapshot(HWND hwnd);
@@ -129,6 +138,9 @@ public:
     }
     void SetVisibilityChangedCallback(VisibilityChangedCallback cb) {
         visibility_changed_cb_ = std::move(cb);
+    }
+    void SetCursorOnHotSwitchSlotCallback(CursorOnHotSwitchSlotCallback cb) {
+        cursor_on_hot_switch_slot_cb_ = std::move(cb);
     }
 
 protected:
@@ -182,6 +194,9 @@ private:
     void TriggerPendingLiveWindowPeek();
     void StartLiveWindowPeek(const TrackedWindowInstance& instance);
     void StopLiveWindowPeek() noexcept;
+    [[nodiscard]] bool IsCursorOnHotSwitchableTaskbarSlot(PointI screen_pt) const noexcept;
+    void ClearCardHoverAndStopLivePeek(bool repaint_if_open) noexcept;
+    void ReconcileHoverWithCursorScreenPoint(PointI screen_pt);
 
     // 3.2.3 Step 3: Click to restore/activate, close window, or invoke ITaskbarList3 ThumbBar button
     void ActivateCardWindow(HWND hwnd);
@@ -245,6 +260,7 @@ private:
     EventBus::ScopedSubscription flyout_vis_sub_;
     HoverStateChangedCallback hover_changed_cb_;
     VisibilityChangedCallback visibility_changed_cb_;
+    CursorOnHotSwitchSlotCallback cursor_on_hot_switch_slot_cb_;
 };
 
 } // namespace liteshell::modules::taskbar

@@ -23,6 +23,7 @@ constexpr UINT_PTR kTimerIdGraceDismiss = 0x3201;
 constexpr UINT_PTR kTimerIdOutsideWatch = 0x3202;
 constexpr UINT_PTR kTimerIdLivePeekDebounce = 0x3203;
 constexpr uint32_t kGraceDismissDelayMs = 160;
+constexpr uint32_t kOutsideWatchIntervalMs = 30;
 
 #ifndef PW_RENDERFULLCONTENT
 #define PW_RENDERFULLCONTENT 0x00000002
@@ -907,6 +908,12 @@ public:
         scrollbar_.Reset();
     }
 
+    bool ClearScrollbarHover() noexcept {
+        const bool was_hovered = scrollbar_.hovered;
+        scrollbar_.hovered = false;
+        return was_hovered;
+    }
+
     [[nodiscard]] bool HasListScrollbar() const noexcept {
         return owner_ != nullptr && owner_->list_mode_ && owner_->list_max_scroll_dip_ > 0.5f;
     }
@@ -1154,8 +1161,16 @@ public:
         }
         owner_->hovered_card_index_ = hit_card;
         owner_->hovered_close_button_ = hit_close;
-        if (hit_card.has_value()) {
-            owner_->StartLiveWindowPeek(owner_->cards_[*hit_card].instance);
+        if (hit_card.has_value() && !hit_close) {
+            POINT pt{};
+            if (!owner_->IsValid() || !::GetCursorPos(&pt) ||
+                owner_->GetWindowBounds().Contains(PointI{pt.x, pt.y})) {
+                owner_->StartLiveWindowPeek(owner_->cards_[*hit_card].instance);
+            } else {
+                owner_->StopLiveWindowPeek();
+            }
+        } else {
+            owner_->StopLiveWindowPeek();
         }
         Invalidate();
         event.handled = true;
@@ -1285,6 +1300,8 @@ bool ThumbnailPeekFlyout::EnsureOverlayWindow() {
 
 void ThumbnailPeekFlyout::Shutdown() noexcept {
     hover_changed_cb_ = nullptr;
+    visibility_changed_cb_ = nullptr;
+    cursor_on_hot_switch_slot_cb_ = nullptr;
     if (snapshot_worker_) {
         {
             std::lock_guard<std::mutex> lock(snapshot_worker_->mutex);
@@ -1369,15 +1386,164 @@ void ThumbnailPeekFlyout::ShowForGroup(
     SyncDwmThumbnailProperties();
     PaintFlyoutFrame();
 
-    ::SetTimer(GetHwnd(), kTimerIdOutsideWatch, 50, nullptr);
+    ::SetTimer(GetHwnd(), kTimerIdOutsideWatch, kOutsideWatchIntervalMs, nullptr);
     if (!was_open_before && visibility_changed_cb_) {
         visibility_changed_cb_(true);
     }
 }
 
+bool ThumbnailPeekFlyout::IsScreenPointInConnectedRegion(
+    const RectI& flyout_bounds,
+    const RectI& anchor_button_rect,
+    PointI screen_pt) noexcept {
+    if (flyout_bounds.IsEmpty()) {
+        return false;
+    }
+
+    // 1. Inside the thumbnail preview flyout window itself
+    if (flyout_bounds.Contains(screen_pt)) {
+        return true;
+    }
+
+    // 2. Inside the triggering taskbar app button
+    if (!anchor_button_rect.IsEmpty()) {
+        if (anchor_button_rect.Contains(screen_pt)) {
+            return true;
+        }
+
+        // 3. Inside the narrow transition bridge ONLY on the side facing the anchor button
+        // (strictly spanning the vertical seam between flyout bottom and taskbar button top,
+        // never extending above the flyout or past the outer horizontal span).
+        if (flyout_bounds.bottom <= anchor_button_rect.top + 2) {
+            const int32_t bridge_left = (std::min)(flyout_bounds.left, anchor_button_rect.left);
+            const int32_t bridge_right = (std::max)(flyout_bounds.right, anchor_button_rect.right);
+            const int32_t bridge_top = flyout_bounds.bottom - 2;
+            const int32_t bridge_bottom = anchor_button_rect.top + 2;
+            if (bridge_right > bridge_left && bridge_bottom > bridge_top) {
+                const RectI bridge_rect{bridge_left, bridge_top, bridge_right, bridge_bottom};
+                if (bridge_rect.Contains(screen_pt)) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+bool ThumbnailPeekFlyout::IsCursorOnHotSwitchableTaskbarSlot(PointI screen_pt) const noexcept {
+    if (!cursor_on_hot_switch_slot_cb_) {
+        return false;
+    }
+    return cursor_on_hot_switch_slot_cb_(screen_pt);
+}
+
+void ThumbnailPeekFlyout::ClearCardHoverAndStopLivePeek(bool repaint_if_open) noexcept {
+    last_card_mouse_pos_dip_ = PointF{-10000.0f, -10000.0f};
+    CancelPendingLiveWindowPeek();
+    StopLiveWindowPeek();
+
+    const bool sb_was_hovered = strip_widget_ ? strip_widget_->ClearScrollbarHover() : false;
+    const bool had_card_hover =
+        sb_was_hovered ||
+        hovered_card_index_.has_value() ||
+        hovered_close_button_ ||
+        hovered_thumb_btn_index_.has_value();
+
+    hovered_card_index_.reset();
+    hovered_close_button_ = false;
+    hovered_thumb_btn_index_.reset();
+    pressed_card_index_.reset();
+    pressed_close_button_ = false;
+    pressed_thumb_btn_index_.reset();
+
+    if (is_mouse_inside_) {
+        is_mouse_inside_ = false;
+        if (hover_changed_cb_) {
+            hover_changed_cb_(false);
+        }
+    }
+
+    if (repaint_if_open && had_card_hover && is_open_ && IsValid()) {
+        if (strip_widget_) {
+            strip_widget_->Invalidate();
+        }
+        PaintFlyoutFrame();
+    }
+}
+
+void ThumbnailPeekFlyout::ReconcileHoverWithCursorScreenPoint(PointI screen_pt) {
+    if (!is_open_ || !IsValid()) {
+        return;
+    }
+    // Never dismiss while actively dragging the list-mode scrollbar with mouse capture.
+    if (::GetCapture() == GetHwnd()) {
+        return;
+    }
+
+    const RectI flyout_bounds = GetWindowBounds();
+    if (!flyout_bounds.IsEmpty() && flyout_bounds.Contains(screen_pt)) {
+        return;
+    }
+
+    // Cursor is strictly outside the thumbnail preview window:
+    // full-screen Live Window Peek and card hover visuals must retract immediately,
+    // regardless of stick_open_ or whether WM_MOUSELEAVE was delivered.
+    if (is_mouse_inside_ ||
+        active_peek_hwnd_ != nullptr ||
+        live_peek_pending_ ||
+        hovered_card_index_.has_value() ||
+        hovered_close_button_ ||
+        hovered_thumb_btn_index_.has_value()) {
+        ClearCardHoverAndStopLivePeek(true);
+    }
+
+    if (stick_open_) {
+        return;
+    }
+
+    if (IsScreenPointInConnectedRegion(flyout_bounds, anchor_button_rect_, screen_pt)) {
+        // Inside the anchor button or the narrow facing transition bridge between button and
+        // flyout: keep the preview strip alive regardless of traversal speed (matching
+        // PopupMenuWindow submenu bridge semantics).
+        if (grace_dismiss_armed_) {
+            ::KillTimer(GetHwnd(), kTimerIdGraceDismiss);
+            grace_dismiss_armed_ = false;
+        }
+        return;
+    }
+
+    // Preserve smooth taskbar button-to-button hot switching (120ms) while gliding onto
+    // another preview-eligible running app button.
+    if (IsCursorOnHotSwitchableTaskbarSlot(screen_pt)) {
+        return;
+    }
+
+    // Cursor left the flyout, its anchor button, and the facing transition bridge:
+    // dismiss immediately with zero grace lag (matching PopupMenuWindow submenu interaction).
+    DismissImmediately();
+}
+
 void ThumbnailPeekFlyout::RequestGraceDismiss() {
     if (!is_open_ || stick_open_ || is_mouse_inside_) {
         return;
+    }
+    if (IsValid()) {
+        POINT pt{};
+        if (::GetCursorPos(&pt)) {
+            const PointI screen_pt{pt.x, pt.y};
+            if (IsScreenPointInConnectedRegion(GetWindowBounds(), anchor_button_rect_, screen_pt)) {
+                if (grace_dismiss_armed_) {
+                    ::KillTimer(GetHwnd(), kTimerIdGraceDismiss);
+                    grace_dismiss_armed_ = false;
+                }
+                return;
+            }
+            if (!IsCursorOnHotSwitchableTaskbarSlot(screen_pt)) {
+                DismissImmediately();
+                return;
+            }
+        }
     }
     if (!grace_dismiss_armed_) {
         ::SetTimer(GetHwnd(), kTimerIdGraceDismiss, kGraceDismissDelayMs, nullptr);
@@ -1809,6 +1975,10 @@ void ThumbnailPeekFlyout::OnTrackedWindowsChanged() {
         pressed_thumb_btn_index_.reset();
         RebuildCardsAndThumbnails();
         PaintFlyoutFrame();
+        POINT pt{};
+        if (::GetCursorPos(&pt)) {
+            ReconcileHoverWithCursorScreenPoint(PointI{pt.x, pt.y});
+        }
     } else if (state_changed) {
         widget_host_.InvalidateAll();
         PaintFlyoutFrame();
@@ -2764,16 +2934,19 @@ std::optional<LRESULT> ThumbnailPeekFlyout::HandleMessage(
             }
         }
     } else if (msg == WM_MOUSELEAVE) {
-        if (is_mouse_inside_) {
-            is_mouse_inside_ = false;
-            StopLiveWindowPeek();
-            if (hover_changed_cb_) {
-                hover_changed_cb_(false);
-            }
-            if (!stick_open_) {
-                RequestGraceDismiss();
-            }
+        auto ui_res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam);
+        POINT pt{};
+        const bool has_cursor = (::GetCursorPos(&pt) != FALSE);
+        const PointI screen_pt = has_cursor ? PointI{pt.x, pt.y} : PointI{-32000, -32000};
+        ClearCardHoverAndStopLivePeek(false);
+        ReconcileHoverWithCursorScreenPoint(screen_pt);
+        if (is_open_ && surface_.HasDirtyRegion()) {
+            PaintFlyoutFrame();
         }
+        if (ui_res.has_value()) {
+            return ui_res;
+        }
+        return 0;
     } else if (msg == WM_KEYDOWN && wparam == VK_ESCAPE) {
         DismissImmediately();
         return 0;
@@ -2788,8 +2961,9 @@ std::optional<LRESULT> ThumbnailPeekFlyout::HandleMessage(
             POINT pt{};
             if (::GetCursorPos(&pt)) {
                 const PointI screen_pt{pt.x, pt.y};
-                if (!GetWindowBounds().Contains(screen_pt) &&
-                    !anchor_button_rect_.Contains(screen_pt)) {
+                if (!IsScreenPointInConnectedRegion(
+                        GetWindowBounds(), anchor_button_rect_, screen_pt) &&
+                    !IsCursorOnHotSwitchableTaskbarSlot(screen_pt)) {
                     DismissImmediately();
                 }
             } else {
@@ -2798,18 +2972,19 @@ std::optional<LRESULT> ThumbnailPeekFlyout::HandleMessage(
             return 0;
         }
         if (wparam == kTimerIdOutsideWatch && is_open_) {
-            const bool lbtn_down = (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-            const bool rbtn_down = (::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-            if (lbtn_down || rbtn_down) {
-                POINT pt{};
-                if (::GetCursorPos(&pt)) {
-                    const PointI screen_pt{pt.x, pt.y};
+            POINT pt{};
+            if (::GetCursorPos(&pt)) {
+                const PointI screen_pt{pt.x, pt.y};
+                const bool lbtn_down = (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+                const bool rbtn_down = (::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+                if (lbtn_down || rbtn_down) {
                     if (!GetWindowBounds().Contains(screen_pt) &&
                         !anchor_button_rect_.Contains(screen_pt)) {
                         DismissImmediately();
                         return 0;
                     }
                 }
+                ReconcileHoverWithCursorScreenPoint(screen_pt);
             }
             return 0;
         }

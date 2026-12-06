@@ -400,6 +400,46 @@ RectI AppButtonsStripView::GetAppButtonScreenRect(size_t index) const noexcept {
     return RectI{pt_tl.x, pt_tl.y, pt_br.x, pt_br.y};
 }
 
+bool AppButtonsStripView::IsScreenPointOnPreviewableAppSlot(PointI screen_pt) const noexcept {
+    if (!IsVisible() || !GetHost() || !GetHost()->GetHwnd() || groups_.empty()) {
+        return false;
+    }
+    const HWND hwnd = GetHost()->GetHwnd();
+    if (!::IsWindowVisible(hwnd)) {
+        return false;
+    }
+    RECT wrc{};
+    if (!::GetWindowRect(hwnd, &wrc) ||
+        !os::Win32Window::FromWin32Rect(wrc).Contains(screen_pt)) {
+        return false;
+    }
+    POINT client_pt{screen_pt.x, screen_pt.y};
+    if (!::ScreenToClient(hwnd, &client_pt)) {
+        return false;
+    }
+    const uint32_t dpi = GetHost()->GetDpi();
+    const PointF win_dip{
+        PhysicalToDip(client_pt.x, dpi),
+        PhysicalToDip(client_pt.y, dpi),
+    };
+    const PointF local_dip = WindowToLocal(win_dip);
+    if (!app_strip_clip_rect_dip_.Contains(local_dip)) {
+        return false;
+    }
+    const float half_gap = slot_gap_dip_ * 0.5f;
+    for (size_t i = 0; i < groups_.size(); ++i) {
+        if (!groups_[i].ShouldShowHoverPreview()) {
+            continue;
+        }
+        const RectF slot_rc = GetSlotViewportLocalRect(i);
+        if (local_dip.x >= slot_rc.left - half_gap &&
+            local_dip.x <= slot_rc.right + half_gap) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // ============================================================================
 // Timers & External OLE Drag-Hover Wake (400ms Start Menu / 500ms App Window)
 // ============================================================================

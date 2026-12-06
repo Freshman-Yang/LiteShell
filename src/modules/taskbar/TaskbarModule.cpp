@@ -355,6 +355,7 @@ public:
         context_menus_.SetStartAnchorProviderCallback(nullptr);
         thumbnail_peek_flyout_.SetHoverStateChangedCallback(nullptr);
         thumbnail_peek_flyout_.SetVisibilityChangedCallback(nullptr);
+        thumbnail_peek_flyout_.SetCursorOnHotSwitchSlotCallback(nullptr);
         tray_overflow_flyout_.SetVisibilityChangedCallback(nullptr);
         tray_overflow_flyout_.SetHoverStateChangedCallback(nullptr);
         tray_overflow_flyout_.SetHoverTooltipCallback(nullptr);
@@ -515,6 +516,17 @@ private:
                 }
             }
             UpdateTaskbarAssociatedFlyoutHoverState();
+        });
+
+        thumbnail_peek_flyout_.SetCursorOnHotSwitchSlotCallback([this](PointI screen_pt) noexcept {
+            for (const auto& [mon, window] : taskbar_windows_) {
+                (void)mon;
+                if (window && window->GetAppButtonsStrip() &&
+                    window->GetAppButtonsStrip()->IsScreenPointOnPreviewableAppSlot(screen_pt)) {
+                    return true;
+                }
+            }
+            return false;
         });
 
         context_menus_.SetHoverStateChangedCallback([this](bool hovered) {
