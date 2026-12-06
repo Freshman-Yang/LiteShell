@@ -481,6 +481,8 @@ private:
         tray_overflow_flyout_.SetVisibilityChangedCallback([this](bool visible) {
             if (visible) {
                 tooltip_popup_.DismissImmediately();
+            } else {
+                tooltip_popup_.SuppressAtCurrentCursor();
             }
             if (primary_taskbar_ && primary_taskbar_->GetStatusAreaStrip()) {
                 primary_taskbar_->GetStatusAreaStrip()->SetChevronExpanded(visible);
@@ -505,9 +507,11 @@ private:
             if (visible) {
                 tooltip_popup_.DismissImmediately();
             }
+            const std::string_view active_key =
+                visible ? thumbnail_peek_flyout_.GetCurrentGroupKey() : std::string_view{};
             for (auto& [mon, window] : taskbar_windows_) {
                 if (window && window->GetAppButtonsStrip()) {
-                    window->GetAppButtonsStrip()->SetPeekFlyoutOpenState(visible);
+                    window->GetAppButtonsStrip()->SetPeekFlyoutOpenState(visible, active_key);
                 }
             }
             UpdateTaskbarAssociatedFlyoutHoverState();
@@ -525,6 +529,8 @@ private:
             if (visible) {
                 tooltip_popup_.DismissImmediately();
                 thumbnail_peek_flyout_.DismissImmediately();
+            } else {
+                tooltip_popup_.SuppressAtCurrentCursor();
             }
             for (auto& [mon, window] : taskbar_windows_) {
                 if (window && window->GetAppButtonsStrip()) {
@@ -657,6 +663,17 @@ private:
                     }
                     thumbnail_peek_flyout_.ShowForGroup(
                         group, button_rect, mon, force_stick_open);
+                    const bool peek_open = thumbnail_peek_flyout_.IsFlyoutOpen();
+                    const std::string_view active_key =
+                        peek_open ? thumbnail_peek_flyout_.GetCurrentGroupKey()
+                                  : std::string_view{};
+                    for (auto& [tb_mon, tb_window] : taskbar_windows_) {
+                        (void)tb_mon;
+                        if (tb_window && tb_window->GetAppButtonsStrip()) {
+                            tb_window->GetAppButtonsStrip()->SetPeekFlyoutOpenState(
+                                peek_open, active_key);
+                        }
+                    }
                 });
 
             app_strip->SetDismissThumbnailPeekCallback([this]() {

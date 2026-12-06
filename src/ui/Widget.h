@@ -497,7 +497,8 @@ public:
     [[nodiscard]] TooltipOverlay* GetTooltipOverlay() const noexcept { return tooltip_.get(); }
     void SetInternalTooltipEnabled(bool enabled);
     [[nodiscard]] bool IsInternalTooltipEnabled() const noexcept { return tooltip_ != nullptr; }
-    void DismissTooltipWithInvalidate() noexcept;
+    void DismissTooltipWithInvalidate(bool clear_suppression = false) noexcept;
+    void SuppressTooltipWithInvalidate(Widget* target_widget, std::wstring text) noexcept;
     [[nodiscard]] bool HasActiveFrameWork() const noexcept;
 
     void SetDpi(uint32_t dpi) noexcept;
@@ -589,6 +590,7 @@ private:
 
     AnimationScheduler animations_;
     std::unique_ptr<TooltipOverlay> tooltip_;
+    uint64_t last_seen_popup_dismiss_seq_ = 0;
     InvalidateCallback invalidate_callback_;
     TextInputFocusCallback text_input_focus_callback_;
 };

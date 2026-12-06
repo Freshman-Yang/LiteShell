@@ -98,6 +98,9 @@ public:
     // Process-wide shared D2D popup menu instance (lazy surface creation on first right-click).
     [[nodiscard]] static PopupMenuWindow& Shared();
     [[nodiscard]] static bool IsSharedMenuOpenForOwner(HWND owner_hwnd) noexcept;
+    [[nodiscard]] static uint64_t GetSharedDismissInfoForOwner(
+        HWND owner_hwnd,
+        PointI& out_cursor_screen_pt) noexcept;
     static void InitializeShared(const PopupMenuServices& services);
     static void ShutdownShared() noexcept;
 
@@ -206,6 +209,9 @@ private:
     RectI target_bounds_px_{};
 
     HWND owner_hwnd_ = nullptr;
+    HWND last_dismissed_owner_hwnd_ = nullptr;
+    PointI last_dismiss_cursor_screen_pt_{-32000, -32000};
+    uint64_t dismiss_seq_ = 0;
     HWND initial_foreground_hwnd_ = nullptr;
     HMONITOR active_monitor_ = nullptr;
     PopupMenuPlacement active_placement_{};

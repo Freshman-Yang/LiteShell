@@ -706,6 +706,20 @@ bool PopupMenuWindow::IsSharedMenuOpenForOwner(HWND owner_hwnd) noexcept {
     return slot != nullptr && slot->IsMenuOpen() && slot->GetOwnerMenuHwnd() == owner_hwnd;
 }
 
+uint64_t PopupMenuWindow::GetSharedDismissInfoForOwner(
+    HWND owner_hwnd,
+    PointI& out_cursor_screen_pt) noexcept {
+    if (owner_hwnd == nullptr) {
+        return 0;
+    }
+    auto& slot = GetSharedInstanceSlot();
+    if (slot == nullptr || slot->last_dismissed_owner_hwnd_ != owner_hwnd) {
+        return 0;
+    }
+    out_cursor_screen_pt = slot->last_dismiss_cursor_screen_pt_;
+    return slot->dismiss_seq_;
+}
+
 void PopupMenuWindow::InitializeShared(const PopupMenuServices& services) {
     Shared().Initialize(services);
 }
@@ -1040,11 +1054,22 @@ void PopupMenuWindow::Dismiss() noexcept {
     }
 
     const bool was_open = is_open_ || IsVisible();
+    const HWND prev_owner_hwnd = owner_hwnd_;
     auto closed_cb = std::move(on_closed_cb_);
     on_closed_cb_ = nullptr;
 
     is_open_ = false;
     owner_hwnd_ = nullptr;
+    if (was_open && !is_submenu_ && prev_owner_hwnd != nullptr) {
+        POINT cur_pt{};
+        if (::GetCursorPos(&cur_pt) != FALSE) {
+            last_dismiss_cursor_screen_pt_ = PointI{cur_pt.x, cur_pt.y};
+        } else {
+            last_dismiss_cursor_screen_pt_ = PointI{-32000, -32000};
+        }
+        last_dismissed_owner_hwnd_ = prev_owner_hwnd;
+        ++dismiss_seq_;
+    }
     hovered_index_.reset();
     pressed_index_.reset();
     open_submenu_index_.reset();
@@ -1950,14 +1975,22 @@ LRESULT CALLBACK PopupMenuWindow::ThreadMouseHookProc(
         const auto* mhs = reinterpret_cast<const MOUSEHOOKSTRUCT*>(lparam);
         const PointI pt{mhs->pt.x, mhs->pt.y};
 
-        if (wparam == WM_LBUTTONDOWN || wparam == WM_RBUTTONDOWN || wparam == WM_MBUTTONDOWN ||
-            wparam == WM_XBUTTONDOWN || wparam == WM_NCLBUTTONDOWN || wparam == WM_NCRBUTTONDOWN ||
-            wparam == WM_NCMBUTTONDOWN) {
+        const bool is_left_down = (wparam == WM_LBUTTONDOWN || wparam == WM_LBUTTONDBLCLK);
+        const bool is_any_button_down =
+            is_left_down ||
+            wparam == WM_RBUTTONDOWN || wparam == WM_RBUTTONDBLCLK ||
+            wparam == WM_MBUTTONDOWN || wparam == WM_MBUTTONDBLCLK ||
+            wparam == WM_XBUTTONDOWN || wparam == WM_XBUTTONDBLCLK ||
+            wparam == WM_NCLBUTTONDOWN || wparam == WM_NCLBUTTONDBLCLK ||
+            wparam == WM_NCRBUTTONDOWN || wparam == WM_NCRBUTTONDBLCLK ||
+            wparam == WM_NCMBUTTONDOWN || wparam == WM_NCMBUTTONDBLCLK;
+
+        if (is_any_button_down) {
             if (!g_hooked_root_menu->ContainsScreenPointInHierarchy(pt)) {
                 const RectI exclude_rc = g_hooked_root_menu->active_placement_.exclude_rect;
                 const bool clicked_toggle_anchor = !exclude_rc.IsEmpty() && exclude_rc.Contains(pt);
                 g_hooked_root_menu->Dismiss();
-                if (clicked_toggle_anchor && wparam == WM_LBUTTONDOWN) {
+                if (clicked_toggle_anchor && is_left_down) {
                     return 1;
                 }
             }
@@ -2041,8 +2074,28 @@ std::optional<LRESULT> PopupMenuWindow::HandleMessage(UINT msg, WPARAM wparam, L
 
         if (newly_pressed != 0 && has_cursor) {
             if (!ContainsScreenPointInHierarchy(cursor_pt)) {
-                Dismiss();
-                return 0;
+                bool handled_by_own_thread_hook = false;
+                if (HWND under_pt = ::WindowFromPoint(pt); under_pt != nullptr) {
+                    const DWORD cur_tid = ::GetCurrentThreadId();
+                    if (::GetWindowThreadProcessId(under_pt, nullptr) == cur_tid) {
+                        bool foreign_capture = false;
+                        if (cur_fg != nullptr) {
+                            const DWORD fg_tid = ::GetWindowThreadProcessId(cur_fg, nullptr);
+                            if (fg_tid != 0 && fg_tid != cur_tid) {
+                                GUITHREADINFO gti{};
+                                gti.cbSize = sizeof(gti);
+                                foreign_capture =
+                                    (::GetGUIThreadInfo(fg_tid, &gti) != FALSE) &&
+                                    (gti.hwndCapture != nullptr);
+                            }
+                        }
+                        handled_by_own_thread_hook = !foreign_capture;
+                    }
+                }
+                if (!handled_by_own_thread_hook) {
+                    Dismiss();
+                    return 0;
+                }
             }
         }
 

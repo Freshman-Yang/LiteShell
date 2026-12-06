@@ -404,6 +404,8 @@ void NotificationCenterWindow::RepositionAbove(
 }
 
 void NotificationCenterWindow::HidePanel() noexcept {
+    tooltip_suppressed_zone_ = HitZone::None;
+    tooltip_suppressed_item_index_ = -1;
     DismissTooltip();
     hidden_for_insufficient_space_ = false;
     if (!is_visible_) {
@@ -768,7 +770,8 @@ void NotificationCenterWindow::ToggleDoNotDisturb() {
         (void)ctx_.configCenter->SaveConfig(cfg, true);
     }
     DismissTooltip();
-    UpdateTooltipForHover();
+    tooltip_suppressed_zone_ = HitZone::DndButton;
+    tooltip_suppressed_item_index_ = -1;
     if (is_visible_) {
         RenderFrame();
     }
@@ -1393,8 +1396,19 @@ void NotificationCenterWindow::UpdateTooltipForHover() noexcept {
     }
 
     if (next_text.empty()) {
+        tooltip_suppressed_zone_ = HitZone::None;
+        tooltip_suppressed_item_index_ = -1;
         DismissTooltip();
         return;
+    }
+
+    if (tooltip_suppressed_zone_ != HitZone::None) {
+        if (hovered_zone_ == tooltip_suppressed_zone_ &&
+            hovered_item_index_ == tooltip_suppressed_item_index_) {
+            return;
+        }
+        tooltip_suppressed_zone_ = HitZone::None;
+        tooltip_suppressed_item_index_ = -1;
     }
 
     if (tooltip_zone_ == hovered_zone_ &&
@@ -1581,6 +1595,8 @@ std::optional<LRESULT> NotificationCenterWindow::HandleMessage(
         case WM_MOUSELEAVE: {
             tracking_mouse_leave_ = false;
             bool need_render = tooltip_visible_;
+            tooltip_suppressed_zone_ = HitZone::None;
+            tooltip_suppressed_item_index_ = -1;
             DismissTooltip();
             if (!scrollbar_.dragging && scrollbar_.hovered) {
                 scrollbar_.hovered = false;
@@ -1649,6 +1665,8 @@ std::optional<LRESULT> NotificationCenterWindow::HandleMessage(
         }
 
         case WM_LBUTTONDOWN: {
+            tooltip_suppressed_zone_ = hovered_zone_;
+            tooltip_suppressed_item_index_ = hovered_item_index_;
             DismissTooltip();
             const PointF dip_pt = ClientPxToDip(PointI{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
             if (HasScrollbar()) {

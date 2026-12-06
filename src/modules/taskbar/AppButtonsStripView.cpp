@@ -63,6 +63,15 @@ void AppButtonsStripView::Initialize(
     window_tracker_ = window_tracker;
     monitor_ = monitor;
     is_primary_monitor_ = is_primary_monitor;
+
+    UINT sys_hover_ms = 0;
+    if (::SystemParametersInfoW(SPI_GETMOUSEHOVERTIME, 0, &sys_hover_ms, 0) != FALSE &&
+        sys_hover_ms > 0) {
+        thumbnail_hover_delay_ms_ = static_cast<float>(
+            std::clamp<UINT>(sys_hover_ms, 250u, 800u));
+    } else {
+        thumbnail_hover_delay_ms_ = kThumbnailHoverDelayMs;
+    }
 }
 
 void AppButtonsStripView::SetCenterAligned(bool center_aligned) {
@@ -102,6 +111,11 @@ void AppButtonsStripView::SetTaskbarLayoutMetrics(
 }
 
 void AppButtonsStripView::UpdateGroups(std::vector<TaskbarAppGroup> groups) {
+    std::string prev_hovered_group_key;
+    if (hovered_slot_index_.has_value() && *hovered_slot_index_ < groups_.size()) {
+        prev_hovered_group_key = groups_[*hovered_slot_index_].group_key;
+    }
+
     groups_ = std::move(groups);
 
     std::unordered_set<std::string> active_group_keys;
@@ -179,11 +193,19 @@ void AppButtonsStripView::UpdateGroups(std::vector<TaskbarAppGroup> groups) {
         }
     }
 
-    if (hovered_slot_index_.has_value() && *hovered_slot_index_ >= groups_.size()) {
-        hovered_slot_index_.reset();
+    if (hovered_slot_index_.has_value()) {
+        if (*hovered_slot_index_ >= groups_.size()) {
+            hovered_slot_index_.reset();
+            slot_hover_elapsed_ms_ = 0.0f;
+            hover_preview_latched_for_slot_ = false;
+        } else if (groups_[*hovered_slot_index_].group_key != prev_hovered_group_key) {
+            slot_hover_elapsed_ms_ = 0.0f;
+            hover_preview_latched_for_slot_ = true;
+        }
     }
     if (pressed_slot_index_.has_value() && *pressed_slot_index_ >= groups_.size()) {
         pressed_slot_index_.reset();
+        peek_was_open_for_pressed_slot_ = false;
     }
 
     RecalculateButtonLayout();
@@ -413,18 +435,18 @@ bool AppButtonsStripView::TickTimers(float delta_ms) {
         }
     }
 
-    // 2. Advance hover thumbnail peek timer (for groups with non-foreground or minimized windows, and never while context menu is active)
+    // 2. Advance hover thumbnail peek timer (only for intentionally entered preview-eligible slots, never when latched or suppressed)
     if (IsHoverSuppressedByContextMenu()) {
         slot_hover_elapsed_ms_ = 0.0f;
     } else if (hovered_slot_index_.has_value() && !pressed_slot_index_.has_value() &&
                !is_reordering_ && !external_drag_active_ &&
                *hovered_slot_index_ < groups_.size()) {
         const auto& group = groups_[*hovered_slot_index_];
-        if (group.ShouldShowHoverPreview() && !thumbnail_peek_shown_for_hover_) {
+        if (group.ShouldShowHoverPreview() && !hover_preview_latched_for_slot_) {
             slot_hover_elapsed_ms_ += delta_ms;
             const float target_delay = peek_flyout_open_
                                            ? kThumbnailHotSwitchDelayMs
-                                           : kThumbnailHoverDelayMs;
+                                           : thumbnail_hover_delay_ms_;
             if (slot_hover_elapsed_ms_ >= target_delay) {
                 bool cursor_still_on_slot = true;
                 if (GetHost() && GetHost()->GetHwnd() && ::IsWindowVisible(GetHost()->GetHwnd())) {
@@ -441,7 +463,7 @@ bool AppButtonsStripView::TickTimers(float delta_ms) {
                 if (!cursor_still_on_slot) {
                     slot_hover_elapsed_ms_ = 0.0f;
                 } else {
-                    thumbnail_peek_shown_for_hover_ = true;
+                    hover_preview_latched_for_slot_ = true;
                     if (hover_tooltip_cb_) {
                         hover_tooltip_cb_({});
                     }
@@ -525,8 +547,9 @@ bool AppButtonsStripView::NeedsFrameTick() const noexcept {
     }
 
     if (!IsHoverSuppressedByContextMenu() &&
-        hovered_slot_index_.has_value() && !is_reordering_ &&
-        !thumbnail_peek_shown_for_hover_ && *hovered_slot_index_ < groups_.size() &&
+        hovered_slot_index_.has_value() && !pressed_slot_index_.has_value() &&
+        !is_reordering_ && !hover_preview_latched_for_slot_ &&
+        *hovered_slot_index_ < groups_.size() &&
         groups_[*hovered_slot_index_].ShouldShowHoverPreview()) {
         return true;
     }
@@ -561,7 +584,7 @@ void AppButtonsStripView::InvokeStartButtonLeftClick() {
 
 void AppButtonsStripView::InvokeStartButtonRightClick(PointI screen_pt) {
     slot_hover_elapsed_ms_ = 0.0f;
-    thumbnail_peek_shown_for_hover_ = true;
+    hover_preview_latched_for_slot_ = true;
     last_right_click_tick_ms_ = ::GetTickCount64();
     if (hover_tooltip_cb_) {
         hover_tooltip_cb_({});
@@ -579,7 +602,10 @@ void AppButtonsStripView::InvokeStartButtonRightClick(PointI screen_pt) {
     }
 }
 
-void AppButtonsStripView::InvokeAppSlotLeftClick(size_t index, ui::KeyModifiers modifiers) {
+void AppButtonsStripView::InvokeAppSlotLeftClick(
+    size_t index,
+    ui::KeyModifiers modifiers,
+    bool was_peek_open_for_slot) {
     if (index >= groups_.size()) {
         return;
     }
@@ -633,6 +659,11 @@ void AppButtonsStripView::InvokeAppSlotLeftClick(size_t index, ui::KeyModifiers 
         return;
     }
 
+    if (was_peek_open_for_slot) {
+        // Second click on an already-open multi-instance preview toggles it closed.
+        return;
+    }
+
     // Left-Click on multi-instance group: immediately pop up / pin open the Thumbnail Peek Flyout
     if (thumbnail_peek_cb_) {
         thumbnail_peek_cb_(group, GetAppButtonScreenRect(index), true);
@@ -647,7 +678,7 @@ void AppButtonsStripView::InvokeAppSlotLeftClick(size_t index, ui::KeyModifiers 
 
 void AppButtonsStripView::InvokeAppSlotRightClick(size_t index, PointI screen_pt) {
     slot_hover_elapsed_ms_ = 0.0f;
-    thumbnail_peek_shown_for_hover_ = true;
+    hover_preview_latched_for_slot_ = true;
     last_right_click_tick_ms_ = ::GetTickCount64();
     if (hover_tooltip_cb_) {
         hover_tooltip_cb_({});
@@ -854,13 +885,25 @@ void AppButtonsStripView::OnMouseMove(ui::MouseEvent& event) {
         hovered_slot_index_ = new_slot_hover;
         slot_hover_elapsed_ms_ = 0.0f;
         last_hover_move_pos_dip_ = pos;
-        thumbnail_peek_shown_for_hover_ = IsHoverSuppressedByContextMenu();
 
+        const bool has_valid_slot =
+            hovered_slot_index_.has_value() && *hovered_slot_index_ < groups_.size();
         const bool hovered_has_preview =
             !IsHoverSuppressedByContextMenu() &&
-            hovered_slot_index_.has_value() &&
-            *hovered_slot_index_ < groups_.size() &&
+            has_valid_slot &&
             groups_[*hovered_slot_index_].ShouldShowHoverPreview();
+        const bool already_showing_this_group =
+            has_valid_slot && peek_flyout_open_ && !active_peek_group_key_.empty() &&
+            active_peek_group_key_ == groups_[*hovered_slot_index_].group_key;
+
+        // Only arm hover preview when the pointer intentionally enters a preview-eligible
+        // slot that is not already open; keep non-eligible/pressed slots latched so passive
+        // focus or minimize changes under a stationary cursor never pop up a preview.
+        hover_preview_latched_for_slot_ =
+            !hovered_has_preview ||
+            pressed_slot_index_.has_value() ||
+            already_showing_this_group;
+
         if (!hovered_has_preview && dismiss_peek_cb_) {
             dismiss_peek_cb_();
         }
@@ -878,7 +921,7 @@ void AppButtonsStripView::OnMouseMove(ui::MouseEvent& event) {
             std::abs(pos.y - last_hover_move_pos_dip_.y);
         if (move_dist >= kHoverMovementResetThresholdDip) {
             last_hover_move_pos_dip_ = pos;
-            if (!thumbnail_peek_shown_for_hover_) {
+            if (!hover_preview_latched_for_slot_) {
                 // Debounce hover preview timer while the cursor is actively sliding across the button
                 // so sweeping the cursor across the taskbar toward the desktop never pops up the preview.
                 slot_hover_elapsed_ms_ = 0.0f;
@@ -898,7 +941,7 @@ void AppButtonsStripView::OnMouseLeave(ui::MouseEvent& event) {
         start_hovered_ = false;
         hovered_slot_index_.reset();
         slot_hover_elapsed_ms_ = 0.0f;
-        thumbnail_peek_shown_for_hover_ = false;
+        hover_preview_latched_for_slot_ = false;
         Invalidate();
     }
     if (hover_tooltip_cb_) {
@@ -930,12 +973,22 @@ void AppButtonsStripView::OnMouseDown(ui::MouseEvent& event) {
             return;
         }
 
+        const std::optional<size_t> hit_slot = HitTestAppSlot(pos);
+        peek_was_open_for_pressed_slot_ = false;
+        if (hit_slot.has_value() && *hit_slot < groups_.size()) {
+            peek_was_open_for_pressed_slot_ =
+                peek_flyout_open_ && !active_peek_group_key_.empty() &&
+                active_peek_group_key_ == groups_[*hit_slot].group_key;
+            hover_preview_latched_for_slot_ = true;
+            slot_hover_elapsed_ms_ = 0.0f;
+        }
+
         if (ctx_.eventBus) {
             ctx_.eventBus->Publish(
                 events::RequestDismissAllFlyoutsEvent{events::FlyoutKind::None});
         }
-        if (auto slot = HitTestAppSlot(pos)) {
-            pressed_slot_index_ = *slot;
+        if (hit_slot.has_value()) {
+            pressed_slot_index_ = *hit_slot;
             is_reordering_ = false;
             reorder_drag_offset_x_dip_ = 0.0f;
             CaptureMouse();
@@ -945,7 +998,7 @@ void AppButtonsStripView::OnMouseDown(ui::MouseEvent& event) {
         }
     } else if (event.button == ui::MouseButton::Right) {
         slot_hover_elapsed_ms_ = 0.0f;
-        thumbnail_peek_shown_for_hover_ = true;
+        hover_preview_latched_for_slot_ = true;
         last_right_click_tick_ms_ = ::GetTickCount64();
         if (dismiss_peek_cb_) {
             dismiss_peek_cb_();
@@ -958,6 +1011,11 @@ void AppButtonsStripView::OnMouseDown(ui::MouseEvent& event) {
     } else if (event.button == ui::MouseButton::Middle) {
         // Middle-click on an app icon launches a new instance
         if (auto slot = HitTestAppSlot(pos)) {
+            hover_preview_latched_for_slot_ = true;
+            slot_hover_elapsed_ms_ = 0.0f;
+            if (dismiss_peek_cb_) {
+                dismiss_peek_cb_();
+            }
             LaunchGroupNewInstance(groups_[*slot]);
             event.handled = true;
         }
@@ -983,12 +1041,16 @@ void AppButtonsStripView::OnMouseUp(ui::MouseEvent& event) {
         if (pressed_slot_index_.has_value()) {
             const size_t slot_idx = *pressed_slot_index_;
             const bool was_reordering = is_reordering_;
+            const bool was_peek_open = peek_was_open_for_pressed_slot_;
             pressed_slot_index_.reset();
+            peek_was_open_for_pressed_slot_ = false;
             is_reordering_ = false;
             reorder_drag_offset_x_dip_ = 0.0f;
             Invalidate();
 
             if (was_reordering) {
+                hover_preview_latched_for_slot_ = true;
+                slot_hover_elapsed_ms_ = 0.0f;
                 // Persist pinned item reorder to pinned.toml or keep unpinned order
                 if (reorder_source_index_ != reorder_current_index_ &&
                     reorder_current_index_ < groups_.size()) {
@@ -1010,9 +1072,11 @@ void AppButtonsStripView::OnMouseUp(ui::MouseEvent& event) {
                 }
             } else if (auto hit_slot = HitTestAppSlot(pos);
                        hit_slot.has_value() && *hit_slot == slot_idx) {
-                thumbnail_peek_shown_for_hover_ = false;
+                // Keep hover preview latched for this slot until the pointer leaves and re-enters
+                // so clicking to minimize/restore/toggle never pops up the preview in place.
+                hover_preview_latched_for_slot_ = true;
                 slot_hover_elapsed_ms_ = 0.0f;
-                InvokeAppSlotLeftClick(slot_idx, event.modifiers);
+                InvokeAppSlotLeftClick(slot_idx, event.modifiers, was_peek_open);
             }
             event.handled = true;
             return;

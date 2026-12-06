@@ -1270,7 +1270,7 @@ void WidgetHost::ReleaseCapturedWidget(Widget* widget) {
     }
 }
 
-void WidgetHost::DismissTooltipWithInvalidate() noexcept {
+void WidgetHost::DismissTooltipWithInvalidate(bool clear_suppression) noexcept {
     if (!tooltip_) {
         return;
     }
@@ -1278,6 +1278,20 @@ void WidgetHost::DismissTooltipWithInvalidate() noexcept {
         InvalidateRectDip(tooltip_->GetBoundsDip().Inflate(4.0f, 4.0f));
     }
     tooltip_->Dismiss();
+    if (clear_suppression) {
+        tooltip_->ClearSuppression();
+    }
+    SyncFrameTimerState();
+}
+
+void WidgetHost::SuppressTooltipWithInvalidate(Widget* target_widget, std::wstring text) noexcept {
+    if (!tooltip_) {
+        return;
+    }
+    if (tooltip_->IsVisible()) {
+        InvalidateRectDip(tooltip_->GetBoundsDip().Inflate(4.0f, 4.0f));
+    }
+    tooltip_->SuppressTarget(target_widget, std::move(text));
     SyncFrameTimerState();
 }
 
@@ -1286,7 +1300,7 @@ void WidgetHost::ResetPointerState(bool release_os_capture) noexcept {
     if (hovered_widget_ != nullptr) {
         Widget* hw = hovered_widget_;
         hovered_widget_ = nullptr;
-        DismissTooltipWithInvalidate();
+        DismissTooltipWithInvalidate(true);
         if (!hw->weak_from_this().expired()) {
             auto guard = hw->weak_from_this().lock();
             hw->ModifyStateFlags(
@@ -1368,10 +1382,16 @@ void WidgetHost::NotifyWidgetDetaching(Widget* widget) noexcept {
         }
     }
 
+    if (tooltip_ &&
+        (is_in_subtree(widget, tooltip_->GetTargetWidget()) ||
+         is_in_subtree(widget, tooltip_->GetSuppressedWidget()))) {
+        DismissTooltipWithInvalidate(true);
+    }
+
     if (is_in_subtree(widget, hovered_widget_)) {
         Widget* hw = hovered_widget_;
         hovered_widget_ = nullptr;
-        DismissTooltipWithInvalidate();
+        DismissTooltipWithInvalidate(true);
         if (!hw->weak_from_this().expired()) {
             auto guard = hw->weak_from_this().lock();
             hw->ModifyStateFlags(
@@ -1479,11 +1499,17 @@ bool WidgetHost::DispatchMouseButtonDown(
     MouseButton button,
     PointF window_pos_dip,
     int32_t click_count) {
-    DismissTooltipWithInvalidate();
-
     Widget* target = captured_widget_;
     if (target == nullptr && root_) {
         target = root_->HitTest(window_pos_dip);
+    }
+
+    if (target != nullptr && target->GetHost() == this && target->IsEffectivelyEnabled()) {
+        SuppressTooltipWithInvalidate(
+            target,
+            target->GetTooltipTextAt(target->WindowToLocal(window_pos_dip)));
+    } else {
+        DismissTooltipWithInvalidate(true);
     }
 
     if (target == nullptr || !target->IsEffectivelyEnabled()) {
@@ -1598,6 +1624,18 @@ bool WidgetHost::DispatchMouseButtonUp(MouseButton button, PointF window_pos_dip
         }
         ev.local_pos_dip = node->WindowToLocal(window_pos_dip);
         node->OnMouseUp(ev);
+    }
+
+    // Refresh post-click tooltip suppression in case the click toggled the button's tooltip label
+    // (e.g., Mute -> Unmute, Collapse -> Expand) so it does not re-pop while the cursor stays put.
+    if (tooltip_ && root_ != nullptr) {
+        Widget* up_hit = root_->HitTest(window_pos_dip);
+        if (up_hit != nullptr && up_hit->GetHost() == this && up_hit->IsEffectivelyEnabled()) {
+            std::wstring updated_tip = up_hit->GetTooltipTextAt(up_hit->WindowToLocal(window_pos_dip));
+            if (!updated_tip.empty()) {
+                SuppressTooltipWithInvalidate(up_hit, std::move(updated_tip));
+            }
+        }
     }
     return ev.handled;
 }
@@ -1783,23 +1821,51 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
             ApplyWidgetCursor(active_target, pos_dip);
 
             if (tooltip_) {
+                const bool popup_open = PopupMenuWindow::IsSharedMenuOpenForOwner(hwnd_);
                 if (captured_widget_ == nullptr &&
-                    !PopupMenuWindow::IsSharedMenuOpenForOwner(hwnd_) &&
+                    !popup_open &&
                     hit != nullptr &&
                     hit->GetHost() == this &&
                     hit->IsEffectivelyEnabled()) {
                     const std::wstring tip = hit->GetTooltipTextAt(hit->WindowToLocal(pos_dip));
-                    const bool was_visible = tooltip_->IsVisible();
-                    const RectF old_tip_bounds = tooltip_->GetBoundsDip();
-                    tooltip_->UpdateHoverTarget(hit, tip, pos_dip);
-                    if (was_visible &&
-                        (!tooltip_->IsVisible() || old_tip_bounds != tooltip_->GetBoundsDip()) &&
-                        !old_tip_bounds.IsEmpty()) {
-                        InvalidateRectDip(old_tip_bounds.Inflate(4.0f, 4.0f));
+
+                    bool suppressed_by_recent_popup_dismiss = false;
+                    PointI dismiss_screen_pt{};
+                    const uint64_t dismiss_seq =
+                        PopupMenuWindow::GetSharedDismissInfoForOwner(hwnd_, dismiss_screen_pt);
+                    if (dismiss_seq != 0 && dismiss_seq != last_seen_popup_dismiss_seq_) {
+                        last_seen_popup_dismiss_seq_ = dismiss_seq;
+                        if (!tip.empty() && hwnd != nullptr && root_ != nullptr) {
+                            POINT pt_client{dismiss_screen_pt.x, dismiss_screen_pt.y};
+                            if (::ScreenToClient(hwnd, &pt_client) != FALSE) {
+                                const PointF dismiss_dip{
+                                    PhysicalToDip(pt_client.x, dpi_),
+                                    PhysicalToDip(pt_client.y, dpi_),
+                                };
+                                Widget* dismiss_hit = root_->HitTest(dismiss_dip);
+                                if (dismiss_hit == hit &&
+                                    hit->GetTooltipTextAt(hit->WindowToLocal(dismiss_dip)) == tip) {
+                                    SuppressTooltipWithInvalidate(hit, tip);
+                                    suppressed_by_recent_popup_dismiss = true;
+                                }
+                            }
+                        }
                     }
-                    SyncFrameTimerState();
+
+                    if (!suppressed_by_recent_popup_dismiss) {
+                        const bool was_visible = tooltip_->IsVisible();
+                        const RectF old_tip_bounds = tooltip_->GetBoundsDip();
+                        tooltip_->UpdateHoverTarget(hit, tip, pos_dip);
+                        if (was_visible &&
+                            (!tooltip_->IsVisible() || old_tip_bounds != tooltip_->GetBoundsDip()) &&
+                            !old_tip_bounds.IsEmpty()) {
+                            InvalidateRectDip(old_tip_bounds.Inflate(4.0f, 4.0f));
+                        }
+                        SyncFrameTimerState();
+                    }
                 } else {
-                    DismissTooltipWithInvalidate();
+                    const bool clear_suppression = (captured_widget_ == nullptr && !popup_open);
+                    DismissTooltipWithInvalidate(clear_suppression);
                 }
             }
 
@@ -1834,7 +1900,7 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
             ev.window_pos_dip = last_mouse_pos_dip_;
             ev.modifiers = QueryCurrentKeyModifiers();
             UpdateHoveredWidget(nullptr, ev);
-            DismissTooltipWithInvalidate();
+            DismissTooltipWithInvalidate(true);
             return 0;
         }
 
@@ -1894,7 +1960,7 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
 
         case WM_MOUSEWHEEL:
         case WM_MOUSEHWHEEL: {
-            DismissTooltipWithInvalidate();
+            DismissTooltipWithInvalidate(true);
 
             const PointF pos_dip = screen_lparam_to_dip(lparam);
             Widget* target = (captured_widget_ != nullptr) ? captured_widget_ : root_->HitTest(pos_dip);
@@ -2090,7 +2156,7 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
 
         case WM_CANCELMODE: {
             CancelMouseCaptureAndPress(true);
-            DismissTooltipWithInvalidate();
+            DismissTooltipWithInvalidate(true);
             break;
         }
 
@@ -2120,7 +2186,7 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
                 MouseEvent leave_ev{};
                 leave_ev.window_pos_dip = last_mouse_pos_dip_;
                 UpdateHoveredWidget(nullptr, leave_ev);
-                DismissTooltipWithInvalidate();
+                DismissTooltipWithInvalidate(true);
             }
             SyncFrameTimerState(wparam != FALSE);
             break;

@@ -10,8 +10,16 @@ void TooltipOverlay::UpdateHoverTarget(
     std::wstring text,
     PointF cursor_window_pos_dip) {
     if (target_widget == nullptr || text.empty()) {
+        ClearSuppression();
         Dismiss();
         return;
+    }
+
+    if (suppressed_widget_ != nullptr) {
+        if (target_widget == suppressed_widget_ && text == suppressed_text_) {
+            return;
+        }
+        ClearSuppression();
     }
 
     if (target_widget == target_widget_ && text == text_) {
@@ -38,6 +46,21 @@ void TooltipOverlay::Dismiss() noexcept {
     pending_ = false;
     visible_ = false;
     bounds_dip_ = {};
+}
+
+void TooltipOverlay::SuppressTarget(Widget* target_widget, std::wstring text) noexcept {
+    Dismiss();
+    if (target_widget != nullptr && !text.empty()) {
+        suppressed_widget_ = target_widget;
+        suppressed_text_ = std::move(text);
+    } else {
+        ClearSuppression();
+    }
+}
+
+void TooltipOverlay::ClearSuppression() noexcept {
+    suppressed_widget_ = nullptr;
+    suppressed_text_.clear();
 }
 
 void TooltipOverlay::ComputeTooltipBounds(

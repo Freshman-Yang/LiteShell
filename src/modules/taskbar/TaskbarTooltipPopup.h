@@ -51,6 +51,7 @@ public:
     void RefreshTextIfVisible(std::wstring new_text);
 
     void DismissImmediately() noexcept;
+    void SuppressAtCurrentCursor() noexcept;
     [[nodiscard]] bool IsPopupVisible() const noexcept { return is_visible_ && IsVisible(); }
 
     void ApplyThemeAndMaterial();
@@ -72,6 +73,9 @@ private:
     core::SwapChainSurface surface_;
 
     TaskbarHoverTooltipTarget current_target_{};
+    RectI suppressed_anchor_rect_{};
+    bool suppress_next_hover_at_cursor_ = false;
+    PointI suppress_cursor_pt_{-32000, -32000};
     bool is_pending_ = false;
     bool is_visible_ = false;
     bool backdrop_active_ = false;

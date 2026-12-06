@@ -38,6 +38,8 @@ bool TaskbarTooltipPopup::Initialize(const ShellHostContext& ctx) {
             [this](const events::FlyoutVisibilityChangedEvent& ev) {
                 if (ev.isVisible) {
                     DismissImmediately();
+                } else {
+                    SuppressAtCurrentCursor();
                 }
             });
     }
@@ -78,6 +80,8 @@ bool TaskbarTooltipPopup::EnsureWindowAndSurface() {
 
 void TaskbarTooltipPopup::Shutdown() noexcept {
     DismissImmediately();
+    suppressed_anchor_rect_ = {};
+    suppress_next_hover_at_cursor_ = false;
     dismiss_all_sub_.Reset();
     flyout_vis_sub_.Reset();
     surface_.Shutdown();
@@ -87,8 +91,46 @@ void TaskbarTooltipPopup::Shutdown() noexcept {
 
 void TaskbarTooltipPopup::UpdateHoverTarget(const TaskbarHoverTooltipTarget& target) {
     if (!target.IsValid()) {
+        POINT cursor_pt{};
+        const bool has_cursor = (::GetCursorPos(&cursor_pt) != FALSE);
+        const bool mouse_btn_down =
+            ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+            ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+        if (current_target_.IsValid() && has_cursor && mouse_btn_down &&
+            current_target_.anchor_screen_rect.Contains(PointI{cursor_pt.x, cursor_pt.y})) {
+            suppressed_anchor_rect_ = current_target_.anchor_screen_rect;
+        } else if (has_cursor) {
+            const PointI pt{cursor_pt.x, cursor_pt.y};
+            if (!suppressed_anchor_rect_.IsEmpty() && !suppressed_anchor_rect_.Contains(pt)) {
+                suppressed_anchor_rect_ = {};
+            }
+            if (suppress_next_hover_at_cursor_ &&
+                (std::abs(pt.x - suppress_cursor_pt_.x) > 4 ||
+                 std::abs(pt.y - suppress_cursor_pt_.y) > 4)) {
+                suppress_next_hover_at_cursor_ = false;
+            }
+        } else {
+            suppressed_anchor_rect_ = {};
+            suppress_next_hover_at_cursor_ = false;
+        }
         DismissImmediately();
         return;
+    }
+
+    if (suppress_next_hover_at_cursor_) {
+        suppress_next_hover_at_cursor_ = false;
+        if (target.anchor_screen_rect.Contains(suppress_cursor_pt_)) {
+            suppressed_anchor_rect_ = target.anchor_screen_rect;
+            DismissImmediately();
+            return;
+        }
+    }
+
+    if (!suppressed_anchor_rect_.IsEmpty()) {
+        if (target.anchor_screen_rect == suppressed_anchor_rect_) {
+            return;
+        }
+        suppressed_anchor_rect_ = {};
     }
 
     if (current_target_.text == target.text &&
@@ -154,6 +196,15 @@ void TaskbarTooltipPopup::DismissImmediately() noexcept {
     is_visible_ = false;
     opacity_ = 0.0f;
     current_target_ = {};
+}
+
+void TaskbarTooltipPopup::SuppressAtCurrentCursor() noexcept {
+    DismissImmediately();
+    POINT cursor_pt{};
+    if (::GetCursorPos(&cursor_pt) != FALSE) {
+        suppress_next_hover_at_cursor_ = true;
+        suppress_cursor_pt_ = PointI{cursor_pt.x, cursor_pt.y};
+    }
 }
 
 void TaskbarTooltipPopup::ShowResolvedTooltipNow() {

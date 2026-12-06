@@ -175,6 +175,8 @@ private:
     bool tooltip_visible_ = false;
     HitZone tooltip_zone_ = HitZone::None;
     int32_t tooltip_item_index_ = -1;
+    HitZone tooltip_suppressed_zone_ = HitZone::None;
+    int32_t tooltip_suppressed_item_index_ = -1;
     std::wstring tooltip_text_;
     RectF tooltip_anchor_rect_{};
 

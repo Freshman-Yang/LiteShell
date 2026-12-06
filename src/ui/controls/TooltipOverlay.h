@@ -36,6 +36,14 @@ public:
     // Immediately hides any visible or pending tooltip (e.g., on mouse button down, wheel, or leave).
     void Dismiss() noexcept;
 
+    // Hides any visible/pending tooltip and suppresses re-arming on the same (widget, text)
+    // until the cursor leaves this target (empty tooltip, different target, or mouse leave).
+    void SuppressTarget(Widget* target_widget, std::wstring text) noexcept;
+    void ClearSuppression() noexcept;
+
+    [[nodiscard]] Widget* GetTargetWidget() const noexcept { return target_widget_; }
+    [[nodiscard]] Widget* GetSuppressedWidget() const noexcept { return suppressed_widget_; }
+
     // Advances hover delay timer and fade-in opacity. Returns true if visual state changed.
     bool Tick(float delta_ms, const SizeF& host_window_size_dip, BrushAndFontCache* brushes);
 
@@ -63,6 +71,8 @@ private:
 
     Widget* target_widget_ = nullptr;
     std::wstring text_;
+    Widget* suppressed_widget_ = nullptr;
+    std::wstring suppressed_text_;
     PointF anchor_pos_dip_{0.0f, 0.0f};
     RectF bounds_dip_{0.0f, 0.0f, 0.0f, 0.0f};
 

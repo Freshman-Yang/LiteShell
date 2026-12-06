@@ -42,9 +42,9 @@ public:
     inline static constexpr float kPillActiveWidthDip = 16.0f;
     inline static constexpr float kPillHeightDip = 3.0f;
     inline static constexpr float kStartIconSizeDip = 22.0f;
-    inline static constexpr float kThumbnailHoverDelayMs = 300.0f;
-    inline static constexpr float kThumbnailHotSwitchDelayMs = 160.0f;
-    inline static constexpr float kHoverMovementResetThresholdDip = 1.0f;
+    inline static constexpr float kThumbnailHoverDelayMs = 400.0f;
+    inline static constexpr float kThumbnailHotSwitchDelayMs = 120.0f;
+    inline static constexpr float kHoverMovementResetThresholdDip = 3.0f;
     inline static constexpr float kStartDragHoverOpenMs = 400.0f;
     inline static constexpr float kAppDragHoverWakeMs = 500.0f;
     inline static constexpr uint64_t kLaunchDebounceWindowMs = 1200;
@@ -113,11 +113,18 @@ public:
     void SetHoverTooltipCallback(HoverTooltipCallback cb) {
         hover_tooltip_cb_ = std::move(cb);
     }
-    void SetPeekFlyoutOpenState(bool open) noexcept {
+    void SetPeekFlyoutOpenState(
+        bool open,
+        std::string_view active_group_key = {}) {
         peek_flyout_open_ = open;
-        if (!open) {
-            thumbnail_peek_shown_for_hover_ = false;
+        if (open) {
+            active_peek_group_key_.assign(active_group_key.data(), active_group_key.size());
+        } else {
+            active_peek_group_key_.clear();
             slot_hover_elapsed_ms_ = 0.0f;
+            if (hovered_slot_index_.has_value()) {
+                hover_preview_latched_for_slot_ = true;
+            }
         }
     }
     void SetContextMenuOpenState(bool open) noexcept {
@@ -127,7 +134,7 @@ public:
         context_menu_open_ = open;
         if (open) {
             slot_hover_elapsed_ms_ = 0.0f;
-            thumbnail_peek_shown_for_hover_ = true;
+            hover_preview_latched_for_slot_ = true;
             if (hover_tooltip_cb_) {
                 hover_tooltip_cb_({});
             }
@@ -166,7 +173,10 @@ private:
 
     void InvokeStartButtonLeftClick();
     void InvokeStartButtonRightClick(PointI screen_pt);
-    void InvokeAppSlotLeftClick(size_t index, ui::KeyModifiers modifiers);
+    void InvokeAppSlotLeftClick(
+        size_t index,
+        ui::KeyModifiers modifiers,
+        bool was_peek_open_for_slot = false);
     void InvokeAppSlotRightClick(size_t index, PointI screen_pt);
     void LaunchGroupNewInstance(const TaskbarAppGroup& group);
     [[nodiscard]] bool IsHoverSuppressedByContextMenu() const noexcept;
@@ -239,10 +249,13 @@ private:
     float reorder_drag_offset_x_dip_ = 0.0f;
 
     // Hover preview timer & anti-reentry state
+    float thumbnail_hover_delay_ms_ = kThumbnailHoverDelayMs;
     float slot_hover_elapsed_ms_ = 0.0f;
     PointF last_hover_move_pos_dip_{-10000.0f, -10000.0f};
-    bool thumbnail_peek_shown_for_hover_ = false;
+    bool hover_preview_latched_for_slot_ = false;
     bool peek_flyout_open_ = false;
+    std::string active_peek_group_key_;
+    bool peek_was_open_for_pressed_slot_ = false;
     bool context_menu_open_ = false;
     uint64_t last_context_menu_dismiss_tick_ms_ = 0;
     uint64_t last_right_click_tick_ms_ = 0;
