@@ -819,6 +819,59 @@ public:
                     }
                 }
             }
+
+            // 4. ITaskbarList3 Thumbnail Toolbar Buttons (e.g. media Prev / Play-Pause / Next)
+            const size_t tb_count = (std::min)(
+                card.thumb_btn_rects_dip.size(), card.instance.thumb_buttons.size());
+            for (size_t j = 0; j < tb_count; ++j) {
+                const auto& btn = card.instance.thumb_buttons[j];
+                const RectF& btn_rc = card.thumb_btn_rects_dip[j];
+                const bool clickable = btn.IsClickable();
+                const bool btn_hovered =
+                    clickable && card_hovered &&
+                    owner_->hovered_thumb_btn_index_.has_value() &&
+                    *owner_->hovered_thumb_btn_index_ == j;
+                const bool btn_pressed =
+                    btn_hovered &&
+                    owner_->pressed_card_index_.has_value() &&
+                    *owner_->pressed_card_index_ == i &&
+                    owner_->pressed_thumb_btn_index_.has_value() &&
+                    *owner_->pressed_thumb_btn_index_ == j;
+
+                if (!btn.IsNoBackground() && (btn_hovered || btn_pressed)) {
+                    if (auto* btn_bg = ctx.brushes->GetBrush(
+                            btn_pressed ? core::ThemeBrushRole::PressedOverlay
+                                        : core::ThemeBrushRole::HoverOverlay)) {
+                        const D2D1_ROUNDED_RECT btn_rr = D2D1::RoundedRect(
+                            D2D1::RectF(btn_rc.left, btn_rc.top, btn_rc.right, btn_rc.bottom),
+                            kThumbBtnCornerRadiusDip,
+                            kThumbBtnCornerRadiusDip);
+                        ctx.dc->FillRoundedRectangle(btn_rr, btn_bg);
+                    }
+                }
+
+                if (ID2D1Bitmap1* btn_bmp = owner_->ResolveDecodedIconBitmap(btn.icon)) {
+                    const float icon_dim = (std::min)(
+                        kThumbBtnIconDip,
+                        (std::max)(8.0f, (std::min)(btn_rc.Width(), btn_rc.Height()) - 4.0f));
+                    const RectF icon_snap = ui::LayoutEngine::SnapRectToPixels(
+                        RectF::FromXYWH(
+                            btn_rc.Center().x - icon_dim * 0.5f,
+                            btn_rc.Center().y - icon_dim * 0.5f,
+                            icon_dim,
+                            icon_dim),
+                        ctx.dpi);
+                    const float opacity = btn.IsDisabled()
+                                              ? 0.38f
+                                              : (btn_pressed ? 0.80f : 1.0f);
+                    ctx.dc->DrawBitmap(
+                        btn_bmp,
+                        D2D1::RectF(
+                            icon_snap.left, icon_snap.top, icon_snap.right, icon_snap.bottom),
+                        opacity,
+                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                }
+            }
         }
 
         if (is_list) {
@@ -894,6 +947,7 @@ public:
 
         std::optional<size_t> hit_card;
         bool hit_close = false;
+        std::optional<size_t> hit_thumb_btn;
 
         if (!scrollbar_.hovered) {
             const RectF local = GetLocalBounds();
@@ -913,6 +967,15 @@ public:
                 if (hit_rc.Contains(event.local_pos_dip)) {
                     hit_card = i;
                     hit_close = owner_->cards_[i].close_btn_rect_dip.Contains(event.local_pos_dip);
+                    if (!hit_close && !owner_->list_mode_) {
+                        const auto& rects = owner_->cards_[i].thumb_btn_rects_dip;
+                        for (size_t j = 0; j < rects.size(); ++j) {
+                            if (rects[j].Contains(event.local_pos_dip)) {
+                                hit_thumb_btn = j;
+                                break;
+                            }
+                        }
+                    }
                     break;
                 }
             }
@@ -924,20 +987,24 @@ public:
         owner_->last_card_mouse_pos_dip_ = event.local_pos_dip;
 
         if (sb_hov_changed || hit_card != owner_->hovered_card_index_ ||
-            hit_close != owner_->hovered_close_button_) {
+            hit_close != owner_->hovered_close_button_ ||
+            hit_thumb_btn != owner_->hovered_thumb_btn_index_) {
             owner_->hovered_card_index_ = hit_card;
             owner_->hovered_close_button_ = hit_close;
+            owner_->hovered_thumb_btn_index_ = hit_thumb_btn;
             Invalidate();
 
             // Step 2: Entering a preview card triggers 1:1 Desktop Lossless Live Window Peek
             // after a short stationary debounce so sliding across the preview window does not flash Live Peek.
-            if (hit_card.has_value() && !hit_close && *hit_card < owner_->cards_.size()) {
+            // Suppress Live Peek while hovering the close button or Thumbnail Toolbar buttons.
+            if (hit_card.has_value() && !hit_close && !hit_thumb_btn.has_value() &&
+                *hit_card < owner_->cards_.size()) {
                 owner_->RequestLiveWindowPeekDebounced(owner_->cards_[*hit_card].instance);
             } else {
                 owner_->CancelPendingLiveWindowPeek();
                 owner_->StopLiveWindowPeek();
             }
-        } else if (hit_card.has_value() && !hit_close &&
+        } else if (hit_card.has_value() && !hit_close && !hit_thumb_btn.has_value() &&
                    *hit_card < owner_->cards_.size() &&
                    move_delta >= kLivePeekMoveResetDip &&
                    owner_->live_peek_pending_) {
@@ -952,12 +1019,15 @@ public:
         }
         owner_->last_card_mouse_pos_dip_ = PointF{-10000.0f, -10000.0f};
         owner_->CancelPendingLiveWindowPeek();
-        if (scrollbar_.hovered || owner_->hovered_card_index_.has_value() || owner_->hovered_close_button_) {
+        if (scrollbar_.hovered || owner_->hovered_card_index_.has_value() ||
+            owner_->hovered_close_button_ || owner_->hovered_thumb_btn_index_.has_value()) {
             scrollbar_.hovered = false;
             owner_->hovered_card_index_.reset();
             owner_->hovered_close_button_ = false;
+            owner_->hovered_thumb_btn_index_.reset();
             owner_->pressed_card_index_.reset();
             owner_->pressed_close_button_ = false;
+            owner_->pressed_thumb_btn_index_.reset();
             owner_->StopLiveWindowPeek();
             Invalidate();
         }
@@ -981,8 +1051,10 @@ public:
                     20.0f)) {
                 owner_->pressed_card_index_.reset();
                 owner_->pressed_close_button_ = false;
+                owner_->pressed_thumb_btn_index_.reset();
                 owner_->hovered_card_index_.reset();
                 owner_->hovered_close_button_ = false;
+                owner_->hovered_thumb_btn_index_.reset();
                 owner_->CancelPendingLiveWindowPeek();
                 owner_->StopLiveWindowPeek();
                 owner_->RecalculateListCardRects();
@@ -993,7 +1065,14 @@ public:
             }
         }
         owner_->pressed_card_index_ = owner_->hovered_card_index_;
-        owner_->pressed_close_button_ = owner_->hovered_close_button_;
+        owner_->pressed_close_button_ =
+            (event.button == ui::MouseButton::Left) && owner_->hovered_close_button_;
+        owner_->pressed_thumb_btn_index_ =
+            (event.button == ui::MouseButton::Left) ? owner_->hovered_thumb_btn_index_
+                                                    : std::nullopt;
+        if (owner_->pressed_thumb_btn_index_.has_value()) {
+            Invalidate();
+        }
         event.handled = true;
     }
 
@@ -1010,8 +1089,13 @@ public:
         }
         const auto down_card = owner_->pressed_card_index_;
         const bool down_close = owner_->pressed_close_button_;
+        const auto down_thumb_btn = owner_->pressed_thumb_btn_index_;
         owner_->pressed_card_index_.reset();
         owner_->pressed_close_button_ = false;
+        owner_->pressed_thumb_btn_index_.reset();
+        if (down_thumb_btn.has_value()) {
+            Invalidate();
+        }
 
         if (!owner_->hovered_card_index_.has_value() ||
             owner_->hovered_card_index_ != down_card) {
@@ -1027,12 +1111,19 @@ public:
 
         // Step 3:
         // - Middle click anywhere on card OR Left click on '×' close button -> Close window
+        // - Left click on Thumbnail Toolbar button -> Send THBN_CLICKED WM_COMMAND
         // - Left click on card body -> Restore & Activate window to foreground
         if (event.button == ui::MouseButton::Middle ||
             (event.button == ui::MouseButton::Left &&
              down_close && owner_->hovered_close_button_)) {
             owner_->CloseCardWindow(card_idx);
-        } else if (event.button == ui::MouseButton::Left && !owner_->hovered_close_button_) {
+        } else if (event.button == ui::MouseButton::Left && down_thumb_btn.has_value()) {
+            if (owner_->hovered_thumb_btn_index_ == down_thumb_btn) {
+                owner_->InvokeThumbBarButton(card_idx, *down_thumb_btn);
+            }
+        } else if (event.button == ui::MouseButton::Left &&
+                   !owner_->hovered_close_button_ &&
+                   !owner_->hovered_thumb_btn_index_.has_value()) {
             const HWND target_hwnd = owner_->cards_[card_idx].instance.hwnd;
             owner_->ActivateCardWindow(target_hwnd);
         }
@@ -1264,8 +1355,10 @@ void ThumbnailPeekFlyout::ShowForGroup(
 
     hovered_card_index_.reset();
     hovered_close_button_ = false;
+    hovered_thumb_btn_index_.reset();
     pressed_card_index_.reset();
     pressed_close_button_ = false;
+    pressed_thumb_btn_index_.reset();
 
     RebuildCardsAndThumbnails();
 
@@ -1319,6 +1412,10 @@ void ThumbnailPeekFlyout::DismissImmediately() noexcept {
     stick_open_ = false;
     hovered_card_index_.reset();
     hovered_close_button_ = false;
+    hovered_thumb_btn_index_.reset();
+    pressed_card_index_.reset();
+    pressed_close_button_ = false;
+    pressed_thumb_btn_index_.reset();
 
     if (IsValid() && IsVisible()) {
         Hide();
@@ -1644,6 +1741,7 @@ void ThumbnailPeekFlyout::OnTrackedWindowsChanged() {
 
     bool removed_any = false;
     bool state_changed = false;
+    bool thumb_layout_changed = false;
 
     for (auto it = cards_.begin(); it != cards_.end();) {
         const HWND hwnd = it->instance.hwnd;
@@ -1664,6 +1762,7 @@ void ThumbnailPeekFlyout::OnTrackedWindowsChanged() {
                 it->instance.is_minimized != tracked->is_minimized ||
                 it->instance.aumid != tracked->aumid ||
                 it->instance.title != tracked->title ||
+                it->instance.thumbnail_tooltip != tracked->thumbnail_tooltip ||
                 it->instance.runtime_icon_changed != tracked->runtime_icon_changed ||
                 it->instance.runtime_icon_bitmap.pixel_hash !=
                     tracked->runtime_icon_bitmap.pixel_hash) {
@@ -1671,15 +1770,28 @@ void ThumbnailPeekFlyout::OnTrackedWindowsChanged() {
                 it->instance.is_minimized = tracked->is_minimized;
                 it->instance.aumid = tracked->aumid;
                 it->instance.title = tracked->title;
+                it->instance.thumbnail_tooltip = tracked->thumbnail_tooltip;
                 it->instance.runtime_icon_changed = tracked->runtime_icon_changed;
                 it->instance.runtime_icon_bitmap = tracked->runtime_icon_bitmap;
                 state_changed = true;
+            }
+            if (it->instance.thumb_bar_revision != tracked->thumb_bar_revision ||
+                it->instance.thumb_bar_target_hwnd != tracked->thumb_bar_target_hwnd) {
+                const size_t prev_count = it->instance.thumb_buttons.size();
+                it->instance.thumb_buttons = tracked->thumb_buttons;
+                it->instance.thumb_bar_revision = tracked->thumb_bar_revision;
+                it->instance.thumb_bar_target_hwnd = tracked->thumb_bar_target_hwnd;
+                if (prev_count != it->instance.thumb_buttons.size()) {
+                    thumb_layout_changed = true;
+                } else {
+                    state_changed = true;
+                }
             }
             ++it;
         }
     }
 
-    if (removed_any) {
+    if (removed_any || thumb_layout_changed) {
         current_group_.instances.clear();
         current_group_.instances.reserve(cards_.size());
         for (const auto& card : cards_) {
@@ -1691,6 +1803,10 @@ void ThumbnailPeekFlyout::OnTrackedWindowsChanged() {
         }
         hovered_card_index_.reset();
         hovered_close_button_ = false;
+        hovered_thumb_btn_index_.reset();
+        pressed_card_index_.reset();
+        pressed_close_button_ = false;
+        pressed_thumb_btn_index_.reset();
         RebuildCardsAndThumbnails();
         PaintFlyoutFrame();
     } else if (state_changed) {
@@ -1725,12 +1841,13 @@ ID2D1Bitmap1* ThumbnailPeekFlyout::ResolveOrCaptureSnapshotBitmap(HWND hwnd) {
     return nullptr;
 }
 
-ID2D1Bitmap1* ThumbnailPeekFlyout::ResolveCardIconBitmap(const TrackedWindowInstance& inst) {
-    if (!inst.runtime_icon_bitmap.IsValid() || !ctx_.renderEngine) {
+ID2D1Bitmap1* ThumbnailPeekFlyout::ResolveDecodedIconBitmap(
+    const os::DecodedIconBitmap& bmp) {
+    if (!bmp.IsValid() || !ctx_.renderEngine) {
         return nullptr;
     }
 
-    const uint64_t hash = inst.runtime_icon_bitmap.pixel_hash;
+    const uint64_t hash = bmp.pixel_hash;
     if (hash != 0) {
         auto it = icon_cache_.find(hash);
         if (it != icon_cache_.end() && it->second != nullptr) {
@@ -1739,10 +1856,10 @@ ID2D1Bitmap1* ThumbnailPeekFlyout::ResolveCardIconBitmap(const TrackedWindowInst
     }
 
     auto bmp_res = ctx_.renderEngine->CreateBitmapFromMemory(
-        static_cast<uint32_t>(inst.runtime_icon_bitmap.width),
-        static_cast<uint32_t>(inst.runtime_icon_bitmap.height),
-        static_cast<uint32_t>(inst.runtime_icon_bitmap.width) * 4u,
-        inst.runtime_icon_bitmap.premultiplied_bgra.data());
+        static_cast<uint32_t>(bmp.width),
+        static_cast<uint32_t>(bmp.height),
+        static_cast<uint32_t>(bmp.width) * 4u,
+        bmp.premultiplied_bgra.data());
     if (!bmp_res.IsOk() || !bmp_res.Value()) {
         return nullptr;
     }
@@ -1755,6 +1872,10 @@ ID2D1Bitmap1* ThumbnailPeekFlyout::ResolveCardIconBitmap(const TrackedWindowInst
         icon_cache_[hash] = std::move(bmp_res.Value());
     }
     return raw_ptr;
+}
+
+ID2D1Bitmap1* ThumbnailPeekFlyout::ResolveCardIconBitmap(const TrackedWindowInstance& inst) {
+    return ResolveDecodedIconBitmap(inst.runtime_icon_bitmap);
 }
 
 ID2D1Bitmap1* ThumbnailPeekFlyout::ResolveCardHighResIconBitmap(
@@ -1899,14 +2020,32 @@ void ThumbnailPeekFlyout::LayoutAdaptiveCardStrip(
     std::vector<float> aspects(total_instances, kDefaultPreviewAspect);
     std::vector<float> widths(total_instances, kCardWidthDip);
 
+    bool any_thumb_bar = false;
+    for (size_t i = 0; i < total_instances; ++i) {
+        if (!cards_[i].instance.thumb_buttons.empty()) {
+            any_thumb_bar = true;
+            break;
+        }
+    }
+    const float bottom_pad_dip = any_thumb_bar ? kThumbBarHeightDip : kCardPreviewPadDip;
+
     float preview_h_dip = kPreviewHeightDip;
     auto compute_widths = [&](float target_preview_h) -> float {
         float sum = 0.0f;
         for (size_t i = 0; i < total_instances; ++i) {
             const float ideal_preview_w = std::round(target_preview_h * aspects[i]);
+            float min_w = kMinCardWidthDip;
+            const size_t n_btns = cards_[i].instance.thumb_buttons.size();
+            if (n_btns > 0) {
+                const float btn_row_w =
+                    static_cast<float>(n_btns) * kThumbBtnSizeDip +
+                    static_cast<float>(n_btns - 1) * kThumbBtnGapDip +
+                    kCardPreviewPadDip * 2.0f;
+                min_w = (std::max)(min_w, (std::min)(btn_row_w, max_card_w));
+            }
             widths[i] = std::clamp(
                 ideal_preview_w + kCardPreviewPadDip * 2.0f,
-                kMinCardWidthDip,
+                min_w,
                 max_card_w);
             sum += widths[i];
         }
@@ -1944,7 +2083,7 @@ void ThumbnailPeekFlyout::LayoutAdaptiveCardStrip(
         }
     }
 
-    active_card_height_dip_ = kCardHeaderHeightDip + preview_h_dip + kCardPreviewPadDip;
+    active_card_height_dip_ = kCardHeaderHeightDip + preview_h_dip + bottom_pad_dip;
     active_card_width_dip_ = (total_instances > 0) ? (total_w / count_f) : kCardWidthDip;
     flyout_width_dip_ =
         total_w + (std::max)(0.0f, count_f - 1.0f) * kCardGapDip;
@@ -1964,8 +2103,27 @@ void ThumbnailPeekFlyout::LayoutAdaptiveCardStrip(
             card.card_rect_dip.left + kCardPreviewPadDip,
             card.card_rect_dip.top + kCardHeaderHeightDip,
             card.card_rect_dip.right - kCardPreviewPadDip,
-            card.card_rect_dip.bottom - kCardPreviewPadDip,
+            card.card_rect_dip.bottom - bottom_pad_dip,
         };
+        card.thumb_btn_rects_dip.clear();
+        const size_t n_btns = card.instance.thumb_buttons.size();
+        if (n_btns > 0) {
+            const float avail_w = (std::max)(16.0f, cw - kCardPreviewPadDip * 2.0f);
+            const float gap = kThumbBtnGapDip;
+            const float max_btn_w =
+                (avail_w - static_cast<float>(n_btns - 1) * gap) / static_cast<float>(n_btns);
+            const float btn_w = std::clamp(max_btn_w, 16.0f, kThumbBtnSizeDip);
+            const float btn_h = kThumbBtnSizeDip;
+            const float row_w =
+                static_cast<float>(n_btns) * btn_w + static_cast<float>(n_btns - 1) * gap;
+            float bx = card.card_rect_dip.left + (cw - row_w) * 0.5f;
+            const float by = card.preview_box_rect_dip.bottom + (bottom_pad_dip - btn_h) * 0.5f;
+            card.thumb_btn_rects_dip.reserve(n_btns);
+            for (size_t j = 0; j < n_btns; ++j) {
+                card.thumb_btn_rects_dip.push_back(RectF::FromXYWH(bx, by, btn_w, btn_h));
+                bx += btn_w + gap;
+            }
+        }
         cursor_x += cw + kCardGapDip;
     }
 }
@@ -2461,6 +2619,41 @@ void ThumbnailPeekFlyout::CloseCardWindow(size_t card_index) {
     // observes real destruction/hide, matching native Windows 11 Taskbar.dll so windows that
     // intercept SC_CLOSE with a confirmation prompt keep their preview card visible.
     SendCloseToWindowSafe(target_hwnd);
+}
+
+void ThumbnailPeekFlyout::InvokeThumbBarButton(size_t card_index, size_t btn_index) {
+    if (card_index >= cards_.size()) {
+        return;
+    }
+    const auto& card = cards_[card_index];
+    if (btn_index >= card.instance.thumb_buttons.size()) {
+        return;
+    }
+    const auto& btn = card.instance.thumb_buttons[btn_index];
+    if (!btn.IsClickable()) {
+        return;
+    }
+
+    const HWND target_hwnd =
+        (card.instance.thumb_bar_target_hwnd != nullptr &&
+         ::IsWindow(card.instance.thumb_bar_target_hwnd))
+            ? card.instance.thumb_bar_target_hwnd
+            : card.instance.hwnd;
+    const uint32_t btn_id = btn.id;
+    const bool dismiss_on_click = btn.IsDismissOnClick();
+
+    if (target_hwnd != nullptr && ::IsWindow(target_hwnd)) {
+        // Per ITaskbarList3::ThumbBarAddButtons spec:
+        // WM_COMMAND with HIWORD(wParam) = THBN_CLICKED (0x1800), LOWORD(wParam) = iId
+        const WPARAM wp = MAKEWPARAM(
+            static_cast<WORD>(btn_id & 0xFFFFu),
+            static_cast<WORD>(os::kThumbBarClickCommandCode));
+        (void)::PostMessageW(target_hwnd, WM_COMMAND, wp, 0);
+    }
+
+    if (dismiss_on_click) {
+        DismissImmediately();
+    }
 }
 
 void ThumbnailPeekFlyout::SendCloseToWindowSafe(HWND hwnd) noexcept {

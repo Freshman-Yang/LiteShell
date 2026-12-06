@@ -43,6 +43,18 @@ struct TrackedWindowInstance {
     std::wstring overlay_description;
     std::wstring thumbnail_tooltip;
     std::optional<RectI> thumbnail_clip;
+    std::vector<os::ResolvedThumbButton> thumb_buttons;
+    uint64_t thumb_bar_revision = 0;
+    HWND thumb_bar_target_hwnd = nullptr; // Actual HWND that registered ThumbBar (main or RegisterTab proxy)
+
+    [[nodiscard]] bool HasVisibleThumbButtons() const noexcept {
+        for (const auto& btn : thumb_buttons) {
+            if (!btn.IsHidden()) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     // Fallback runtime window HICON (converted to CPU pixels when needed)
     os::DecodedIconBitmap runtime_icon_bitmap;
@@ -97,7 +109,8 @@ struct TaskbarAppGroup {
             if (inst.hwnd == nullptr) {
                 continue;
             }
-            if (!inst.is_active || inst.is_minimized || ::IsIconic(inst.hwnd) != FALSE) {
+            if (!inst.is_active || inst.is_minimized || ::IsIconic(inst.hwnd) != FALSE ||
+                inst.HasVisibleThumbButtons()) {
                 return true;
             }
         }

@@ -684,7 +684,15 @@ void WindowTracker::HandleTaskbarListEvent(const os::TaskbarListEvent& event) {
 
     if (event.command == os::TaskbarListCommand::UnregisterTab) {
         suppressed_tab_hwnds_.insert(event.hwnd);
-        if (RemoveTrackedWindow(event.hwnd)) {
+        bool changed = RemoveTrackedWindow(event.hwnd);
+        for (auto& [tracked_hwnd, inst] : tracked_windows_) {
+            (void)tracked_hwnd;
+            if (inst.thumb_bar_target_hwnd == event.hwnd) {
+                SyncWindowProgressState(inst);
+                changed = true;
+            }
+        }
+        if (changed) {
             RebuildGroups();
             UpdateMonitorAssignmentsAndOcclusion();
             NotifyGroupsChanged();
@@ -703,17 +711,83 @@ void WindowTracker::HandleTaskbarListEvent(const os::TaskbarListEvent& event) {
     bool newly_inserted = false;
     auto it = tracked_windows_.find(event.hwnd);
     if (it == tracked_windows_.end()) {
-        if (!os::ShellHooks::IsEligibleTaskbarWindow(event.hwnd)) {
-            return;
+        if (os::ShellHooks::IsEligibleTaskbarWindow(event.hwnd)) {
+            if (!UpsertTrackedWindow(event.hwnd, true)) {
+                return;
+            }
+            it = tracked_windows_.find(event.hwnd);
+            if (it == tracked_windows_.end()) {
+                return;
+            }
+            newly_inserted = true;
+        } else {
+            // Hidden/owned ITaskbarList3::RegisterTab proxy windows (e.g. NetEase Cloud Music's
+            // thumbnail tab proxy) are intentionally ineligible as standalone taskbar buttons;
+            // route their ThumbBar / tooltip updates to their owning tracked main window instead.
+            const bool is_proxy_thumb_event =
+                (event.command == os::TaskbarListCommand::RegisterTab ||
+                 event.command == os::TaskbarListCommand::ThumbBarAddButtons ||
+                 event.command == os::TaskbarListCommand::ThumbBarUpdateButtons ||
+                 event.command == os::TaskbarListCommand::ThumbBarSetImageList ||
+                 event.command == os::TaskbarListCommand::SetThumbnailTooltip);
+            if (!is_proxy_thumb_event) {
+                return;
+            }
+
+            auto resolve_owner_tracked = [&]() -> decltype(tracked_windows_.end()) {
+                if (event.command == os::TaskbarListCommand::RegisterTab &&
+                    event.related_hwnd != nullptr) {
+                    if (auto rel_it = tracked_windows_.find(event.related_hwnd);
+                        rel_it != tracked_windows_.end()) {
+                        return rel_it;
+                    }
+                }
+                if (taskbar_list_protocol_) {
+                    if (const auto* st = taskbar_list_protocol_->GetWindowState(event.hwnd);
+                        st != nullptr && st->parent_mdi_hwnd != nullptr) {
+                        if (auto mdi_it = tracked_windows_.find(st->parent_mdi_hwnd);
+                            mdi_it != tracked_windows_.end()) {
+                            return mdi_it;
+                        }
+                    }
+                }
+                if (HWND owner = ::GetWindow(event.hwnd, GW_OWNER); owner != nullptr) {
+                    if (auto own_it = tracked_windows_.find(owner);
+                        own_it != tracked_windows_.end()) {
+                        return own_it;
+                    }
+                }
+                for (auto wit = tracked_windows_.begin(); wit != tracked_windows_.end(); ++wit) {
+                    if (wit->second.thumb_bar_target_hwnd == event.hwnd) {
+                        return wit;
+                    }
+                }
+                if (event.command != os::TaskbarListCommand::RegisterTab) {
+                    DWORD ev_pid = 0;
+                    (void)::GetWindowThreadProcessId(event.hwnd, &ev_pid);
+                    if (ev_pid != 0) {
+                        auto match = tracked_windows_.end();
+                        size_t pid_matches = 0;
+                        for (auto wit = tracked_windows_.begin();
+                             wit != tracked_windows_.end(); ++wit) {
+                            if (wit->second.process_id == ev_pid) {
+                                match = wit;
+                                ++pid_matches;
+                            }
+                        }
+                        if (pid_matches == 1) {
+                            return match;
+                        }
+                    }
+                }
+                return tracked_windows_.end();
+            };
+
+            it = resolve_owner_tracked();
+            if (it == tracked_windows_.end()) {
+                return;
+            }
         }
-        if (!UpsertTrackedWindow(event.hwnd, true)) {
-            return;
-        }
-        it = tracked_windows_.find(event.hwnd);
-        if (it == tracked_windows_.end()) {
-            return;
-        }
-        newly_inserted = true;
     }
 
     SyncWindowProgressState(it->second);
@@ -724,7 +798,10 @@ void WindowTracker::HandleTaskbarListEvent(const os::TaskbarListEvent& event) {
         (event.command == os::TaskbarListCommand::SetProgressValue ||
          event.command == os::TaskbarListCommand::SetProgressState ||
          event.command == os::TaskbarListCommand::SetThumbnailTooltip ||
-         event.command == os::TaskbarListCommand::SetThumbnailClip);
+         event.command == os::TaskbarListCommand::SetThumbnailClip ||
+         event.command == os::TaskbarListCommand::ThumbBarAddButtons ||
+         event.command == os::TaskbarListCommand::ThumbBarUpdateButtons ||
+         event.command == os::TaskbarListCommand::ThumbBarSetImageList);
 
     if (can_coalesce) {
         if (!deferred_groups_refresh_pending_) {
@@ -955,10 +1032,12 @@ bool WindowTracker::UpsertTrackedWindow(
     const os::TaskbarProgressState prev_prog_state = inst.progress_state;
     const float prev_prog_ratio = inst.progress_ratio;
     const uint64_t prev_overlay_hash = inst.overlay_bitmap.pixel_hash;
+    const uint64_t prev_thumb_bar_rev = inst.thumb_bar_revision;
     SyncWindowProgressState(inst);
     if (inst.progress_state != prev_prog_state ||
         std::abs(inst.progress_ratio - prev_prog_ratio) > 0.001f ||
-        inst.overlay_bitmap.pixel_hash != prev_overlay_hash) {
+        inst.overlay_bitmap.pixel_hash != prev_overlay_hash ||
+        inst.thumb_bar_revision != prev_thumb_bar_rev) {
         visual_changed = true;
     }
 
@@ -1053,27 +1132,69 @@ bool WindowTracker::RemoveTrackedWindow(HWND hwnd) {
 
 void WindowTracker::SyncWindowProgressState(TrackedWindowInstance& instance) const {
     if (!taskbar_list_protocol_) {
-        return;
-    }
-
-    const os::TaskbarWindowProgressEntry* entry =
-        taskbar_list_protocol_->GetWindowState(instance.hwnd);
-    if (!entry) {
         instance.progress_state = os::TaskbarProgressState::NoProgress;
         instance.progress_ratio = 0.0f;
         instance.overlay_bitmap = {};
         instance.overlay_description.clear();
         instance.thumbnail_tooltip.clear();
         instance.thumbnail_clip.reset();
+        instance.thumb_buttons.clear();
+        instance.thumb_bar_revision = 0;
+        instance.thumb_bar_target_hwnd = nullptr;
         return;
     }
 
-    instance.progress_state = entry->state;
-    instance.progress_ratio = entry->normalized_ratio;
-    instance.overlay_bitmap = entry->overlay.icon_bitmap;
-    instance.overlay_description = entry->overlay.description;
-    instance.thumbnail_tooltip = entry->thumbnail_tooltip;
-    instance.thumbnail_clip = entry->thumbnail_clip;
+    const os::TaskbarWindowProgressEntry* entry =
+        taskbar_list_protocol_->GetWindowState(instance.hwnd);
+    if (entry != nullptr) {
+        instance.progress_state = entry->state;
+        instance.progress_ratio = entry->normalized_ratio;
+        instance.overlay_bitmap = entry->overlay.icon_bitmap;
+        instance.overlay_description = entry->overlay.description;
+        instance.thumbnail_tooltip = entry->thumbnail_tooltip;
+        instance.thumbnail_clip = entry->thumbnail_clip;
+    } else {
+        instance.progress_state = os::TaskbarProgressState::NoProgress;
+        instance.progress_ratio = 0.0f;
+        instance.overlay_bitmap = {};
+        instance.overlay_description.clear();
+        instance.thumbnail_tooltip.clear();
+        instance.thumbnail_clip.reset();
+    }
+
+    size_t same_pid_count = 0;
+    if (instance.process_id != 0) {
+        for (const auto& [other_hwnd, other_inst] : tracked_windows_) {
+            (void)other_hwnd;
+            if (other_inst.process_id == instance.process_id) {
+                ++same_pid_count;
+                if (same_pid_count > 1) {
+                    break;
+                }
+            }
+        }
+    }
+
+    const os::TaskbarWindowProgressEntry* tb_entry =
+        taskbar_list_protocol_->FindThumbBarStateForWindow(
+            instance.hwnd,
+            instance.process_id,
+            same_pid_count <= 1);
+    if (tb_entry != nullptr) {
+        if (instance.thumb_bar_target_hwnd != tb_entry->hwnd ||
+            instance.thumb_bar_revision != tb_entry->thumb_bar_revision) {
+            instance.thumb_buttons = tb_entry->ResolveVisibleThumbButtons();
+            instance.thumb_bar_revision = tb_entry->thumb_bar_revision;
+            instance.thumb_bar_target_hwnd = tb_entry->hwnd;
+        }
+        if (instance.thumbnail_tooltip.empty() && !tb_entry->thumbnail_tooltip.empty()) {
+            instance.thumbnail_tooltip = tb_entry->thumbnail_tooltip;
+        }
+    } else {
+        instance.thumb_buttons.clear();
+        instance.thumb_bar_revision = 0;
+        instance.thumb_bar_target_hwnd = nullptr;
+    }
 }
 
 void WindowTracker::RebuildGroups() {

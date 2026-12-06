@@ -72,6 +72,7 @@ target_link_libraries(LiteShell.OS
         advapi32
         secur32
         shell32
+        comctl32
         ole32
         oleaut32
         uuid

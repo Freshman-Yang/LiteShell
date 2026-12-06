@@ -38,6 +38,11 @@ public:
     inline static constexpr float kOuterPaddingDip = 8.0f;
     inline static constexpr float kCardCornerRadiusDip = 6.0f;
     inline static constexpr float kCloseBtnSizeDip = 22.0f;
+    inline static constexpr float kThumbBarHeightDip = 36.0f;
+    inline static constexpr float kThumbBtnSizeDip = 28.0f;
+    inline static constexpr float kThumbBtnGapDip = 4.0f;
+    inline static constexpr float kThumbBtnIconDip = 16.0f;
+    inline static constexpr float kThumbBtnCornerRadiusDip = 4.0f;
     inline static constexpr float kFlyoutGapFromTaskbarDip = 8.0f;
     inline static constexpr float kDefaultPreviewAspect = 1.6f;
     inline static constexpr size_t kMaxDisplayedCards = 8;
@@ -140,6 +145,7 @@ private:
         RectF card_rect_dip{};
         RectF close_btn_rect_dip{};
         RectF preview_box_rect_dip{};
+        std::vector<RectF> thumb_btn_rects_dip;
     };
 
     struct CachedWindowSnapshot {
@@ -177,11 +183,13 @@ private:
     void StartLiveWindowPeek(const TrackedWindowInstance& instance);
     void StopLiveWindowPeek() noexcept;
 
-    // 3.2.3 Step 3: Click to restore/activate or close window
+    // 3.2.3 Step 3: Click to restore/activate, close window, or invoke ITaskbarList3 ThumbBar button
     void ActivateCardWindow(HWND hwnd);
     void CloseCardWindow(size_t card_index);
+    void InvokeThumbBarButton(size_t card_index, size_t btn_index);
     static void SendCloseToWindowSafe(HWND hwnd) noexcept;
 
+    ID2D1Bitmap1* ResolveDecodedIconBitmap(const os::DecodedIconBitmap& bmp);
     ID2D1Bitmap1* ResolveCardIconBitmap(const TrackedWindowInstance& inst);
     ID2D1Bitmap1* ResolveCardHighResIconBitmap(
         const TrackedWindowInstance& inst,
@@ -213,8 +221,10 @@ private:
     float list_max_scroll_dip_ = 0.0f;
     std::optional<size_t> hovered_card_index_;
     bool hovered_close_button_ = false;
+    std::optional<size_t> hovered_thumb_btn_index_;
     std::optional<size_t> pressed_card_index_;
     bool pressed_close_button_ = false;
+    std::optional<size_t> pressed_thumb_btn_index_;
 
     HWND active_peek_hwnd_ = nullptr;
     HWND pending_peek_hwnd_ = nullptr;

@@ -43,8 +43,45 @@ struct TaskbarOverlayIconInfo {
     }
 };
 
+inline static constexpr size_t kMaxThumbBarButtons = 7;
+inline static constexpr uint32_t kThumbButtonInvalidBitmap = 0xFFFFFFFFu;
+inline static constexpr uint32_t kThumbBarClickCommandCode = 0x1800u; // THBN_CLICKED
+
+struct TaskbarThumbButton {
+    uint32_t id = 0;
+    uint32_t mask = 0; // THUMBBUTTONMASK
+    uint32_t bitmap_index = kThumbButtonInvalidBitmap;
+    bool use_custom_icon = false;
+    DecodedIconBitmap custom_icon;
+    std::wstring tooltip;
+    uint32_t flags = 0; // THUMBBUTTONFLAGS (THBF_*)
+
+    [[nodiscard]] bool IsHidden() const noexcept { return (flags & 0x0008u) != 0; }
+    [[nodiscard]] bool IsDisabled() const noexcept { return (flags & 0x0001u) != 0; }
+    [[nodiscard]] bool IsNonInteractive() const noexcept { return (flags & 0x0010u) != 0; }
+    [[nodiscard]] bool IsDismissOnClick() const noexcept { return (flags & 0x0002u) != 0; }
+    [[nodiscard]] bool IsNoBackground() const noexcept { return (flags & 0x0004u) != 0; }
+};
+
+struct ResolvedThumbButton {
+    uint32_t id = 0;
+    DecodedIconBitmap icon;
+    std::wstring tooltip;
+    uint32_t flags = 0;
+
+    [[nodiscard]] bool IsHidden() const noexcept { return (flags & 0x0008u) != 0; }
+    [[nodiscard]] bool IsDisabled() const noexcept { return (flags & 0x0001u) != 0; }
+    [[nodiscard]] bool IsNonInteractive() const noexcept { return (flags & 0x0010u) != 0; }
+    [[nodiscard]] bool IsDismissOnClick() const noexcept { return (flags & 0x0002u) != 0; }
+    [[nodiscard]] bool IsNoBackground() const noexcept { return (flags & 0x0004u) != 0; }
+    [[nodiscard]] bool IsClickable() const noexcept {
+        return !IsHidden() && !IsDisabled() && !IsNonInteractive();
+    }
+};
+
 struct TaskbarWindowProgressEntry {
     HWND hwnd = nullptr;
+    HWND parent_mdi_hwnd = nullptr; // From ITaskbarList3::RegisterTab(hwndTab, hwndMDI)
     TaskbarProgressState state = TaskbarProgressState::NoProgress;
     uint64_t completed = 0;
     uint64_t total = 0;
@@ -54,6 +91,11 @@ struct TaskbarWindowProgressEntry {
     TaskbarOverlayIconInfo overlay;
     std::wstring thumbnail_tooltip;
     std::optional<RectI> thumbnail_clip;
+    std::vector<DecodedIconBitmap> thumb_image_list;
+    std::vector<TaskbarThumbButton> thumb_buttons;
+    uint64_t thumb_bar_revision = 0;
+
+    [[nodiscard]] std::vector<ResolvedThumbButton> ResolveVisibleThumbButtons() const;
 };
 
 struct TaskbarListEvent {
@@ -69,6 +111,8 @@ struct TaskbarListEvent {
     RectI clip_rect{};
     bool has_clip_rect = false;
     uint32_t tab_properties = 0;
+    std::vector<TaskbarThumbButton> thumb_buttons;
+    std::vector<DecodedIconBitmap> thumb_image_list;
 };
 
 // ============================================================================
@@ -89,8 +133,9 @@ public:
     static inline constexpr UINT kMsgTaskbandUnregisterTab         = WM_USER + 68; // 0x0444
     static inline constexpr UINT kMsgTaskbandSetTabOrder           = WM_USER + 71; // 0x0447
     static inline constexpr UINT kMsgTaskbandSetTabActive          = WM_USER + 72; // 0x0448
-    static inline constexpr UINT kMsgTaskbandThumbBarAddButtons    = WM_USER + 77; // 0x044D
-    static inline constexpr UINT kMsgTaskbandThumbBarUpdateButtons = WM_USER + 78; // 0x044E
+    static inline constexpr UINT kMsgTaskbandThumbBarAddButtons    = WM_USER + 76; // 0x044C
+    static inline constexpr UINT kMsgTaskbandThumbBarUpdateButtons = WM_USER + 77; // 0x044D
+    static inline constexpr UINT kMsgTaskbandThumbBarSetImageList  = WM_USER + 78; // 0x044E
     static inline constexpr UINT kMsgTaskbandSetOverlayIcon        = WM_USER + 79; // 0x044F
     static inline constexpr UINT kMsgTaskbandSetThumbnailTooltip   = WM_USER + 80; // 0x0450
     static inline constexpr UINT kMsgTaskbandSetThumbnailClip      = WM_USER + 81; // 0x0451
@@ -126,6 +171,14 @@ public:
 
     [[nodiscard]] const TaskbarWindowProgressEntry* GetWindowState(HWND hwnd) const noexcept;
 
+    // Resolves the ThumbBar state for a tracked main window: prefers direct state on
+    // main_hwnd, then explicit RegisterTab(hwndTab, main_hwnd) children, then owned/hidden
+    // same-PID proxy tab windows (e.g. NetEase Cloud Music's RegisterTab thumbnail proxy).
+    [[nodiscard]] const TaskbarWindowProgressEntry* FindThumbBarStateForWindow(
+        HWND main_hwnd,
+        DWORD main_pid,
+        bool allow_same_pid_fallback) const noexcept;
+
     // Stateless parser for unit testing or external inspection.
     [[nodiscard]] static std::optional<TaskbarListEvent> ParseCopyDataPayload(
         const COPYDATASTRUCT* cds);
@@ -146,5 +199,7 @@ using os::TaskbarListEvent;
 using os::TaskbarListProtocol;
 using os::TaskbarOverlayIconInfo;
 using os::TaskbarProgressState;
+using os::TaskbarThumbButton;
+using os::ResolvedThumbButton;
 using os::TaskbarWindowProgressEntry;
 } // namespace liteshell
