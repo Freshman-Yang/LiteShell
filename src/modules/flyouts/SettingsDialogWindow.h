@@ -2,6 +2,7 @@
 
 #include "os/pch.h"
 #include "os/services/DefenderSecurityService.h"
+#include "os/services/InputSettingsService.h"
 #include "os/services/SystemSettingsService.h"
 #include "os/services/WindowsUpdateService.h"
 #include "os/system/FileSystemUtils.h"
@@ -173,6 +174,8 @@ private:
     void RefreshHardwareSnapshots();
     void RefreshPrintersAsync();
     void RefreshSystemAndPowerSnapshots();
+    void RefreshInputSnapshot();
+    const std::vector<os::InputLanguageCatalogGroup>& EnsureInputCatalogLoaded();
     void RefreshDefenderStatusAsync();
     void LoadDefenderAdminSnapshotAsync();
     void RunDefenderScanAsync(int scan_type, std::wstring target_path = {});
@@ -277,6 +280,9 @@ private:
     bool printers_loading_ = false;
     uint64_t printers_query_seq_ = 0;
     os::PowerSettingsSnapshot power_snapshot_{};
+    os::InputSettingsSnapshot input_snapshot_{};
+    std::vector<os::InputLanguageCatalogGroup> input_catalog_;
+    bool input_catalog_loaded_ = false;
     bool system_power_snapshots_loaded_ = false;
 
     // Microsoft Defender Security tab state (only queried on demand when Defender is present)

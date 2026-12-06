@@ -2146,7 +2146,8 @@ void StatusAreaStripView::OnMouseDown(ui::MouseEvent& event) {
     if (event.button == ui::MouseButton::Left || event.button == ui::MouseButton::Middle) {
         event.handled = true;
     } else if (event.button == ui::MouseButton::Right && status_context_menu_cb_ &&
-               (zone == HitZone::SystemPill || zone == HitZone::ClockBox)) {
+               (zone == HitZone::SystemPill || zone == HitZone::ClockBox ||
+                (zone == HitZone::ImeIndicator && ime_slot_mode_ != ImeSlotMode::Hidden))) {
         event.handled = true;
     }
 }
@@ -2287,7 +2288,8 @@ void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
             Invalidate();
         }
     } else if (event.button == ui::MouseButton::Right && status_context_menu_cb_) {
-        if (up_zone == HitZone::SystemPill || up_zone == HitZone::ClockBox) {
+        if (up_zone == HitZone::SystemPill || up_zone == HitZone::ClockBox ||
+            (up_zone == HitZone::ImeIndicator && ime_slot_mode_ != ImeSlotMode::Hidden)) {
             if (hover_tooltip_cb_) {
                 hover_tooltip_cb_({});
             }
@@ -2297,7 +2299,12 @@ void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
 
             StatusContextTarget target = StatusContextTarget::Clock;
             RectI anchor_rect{};
-            if (up_zone == HitZone::SystemPill) {
+            if (up_zone == HitZone::ImeIndicator) {
+                target = StatusContextTarget::Ime;
+                anchor_rect = !ime_rect_dip_.IsEmpty()
+                                  ? LocalDipToScreenPx(ime_rect_dip_)
+                                  : RectI::FromXYWH(screen_pt.x, screen_pt.y, 1, 1);
+            } else if (up_zone == HitZone::SystemPill) {
                 if (up_pill_sub == PillSubZone::Network) {
                     target = StatusContextTarget::Network;
                     anchor_rect = !net_icon_rect_dip_.IsEmpty()

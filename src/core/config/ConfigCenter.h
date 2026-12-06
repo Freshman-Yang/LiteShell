@@ -44,6 +44,7 @@ struct TaskbarConfig {
     uint32_t auto_hide_delay_ms{400};
     bool show_on_secondary_monitors{true};
     std::string multi_monitor_filter{"all_monitors"}; // "all_monitors" | "current_monitor_only"
+    std::string touch_keyboard_icon{"auto"};          // "auto" | "always" | "never"
 
     [[nodiscard]] events::TaskbarVisibilityMode GetVisibilityModeEnum() const noexcept {
         return events::ParseTaskbarVisibilityMode(visibility_mode);

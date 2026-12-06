@@ -63,6 +63,7 @@ public:
         Volume,
         Battery,
         Clock,
+        Ime,
     };
 
     // 3. Taskbar Blank Area Right-Click Menu

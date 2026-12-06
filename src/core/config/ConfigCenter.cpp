@@ -46,6 +46,7 @@ half_hidden_height_dip = 24                     # 自动半隐藏态折叠高度
 auto_hide_delay_ms = 400                        # 鼠标离开后延迟折叠/隐藏毫秒数
 show_on_secondary_monitors = true               # 是否在副屏显示任务栏
 multi_monitor_filter = "all_monitors"           # 多屏任务栏图标范围: "all_monitors" | "current_monitor_only"
+touch_keyboard_icon = "auto"                    # 触摸键盘图标显示策略: "auto" (仅无物理键盘时) | "always" (始终) | "never" (从不)
 
 [start_menu]
 grid_columns = 6                                # 固定项网格列数 (锁定 6)
@@ -1702,6 +1703,12 @@ bool ConfigCenter::ParseConfigTomlFile(
                 cfg.taskbar.multi_monitor_filter,
                 {"all_monitors", "current_monitor_only"},
                 issue);
+            cfg.taskbar.touch_keyboard_icon = ReadEnumField(
+                *tb,
+                "touch_keyboard_icon",
+                cfg.taskbar.touch_keyboard_icon,
+                {"auto", "always", "never"},
+                issue);
         } else {
             issue.Record(tb_node, "'[taskbar]' must be a table");
         }
@@ -3013,7 +3020,8 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         "half_hidden_height_dip = {}\n"
         "auto_hide_delay_ms = {}\n"
         "show_on_secondary_monitors = {}\n"
-        "multi_monitor_filter = \"{}\"\n\n"
+        "multi_monitor_filter = \"{}\"\n"
+        "touch_keyboard_icon = \"{}\"\n\n"
         "[start_menu]\n"
         "grid_columns = {}\n"
         "grid_rows = {}\n"
@@ -3078,6 +3086,7 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         cfg.taskbar.auto_hide_delay_ms,
         cfg.taskbar.show_on_secondary_monitors,
         EscapeTomlString(cfg.taskbar.multi_monitor_filter),
+        EscapeTomlString(cfg.taskbar.touch_keyboard_icon),
         cfg.start_menu.grid_columns,
         cfg.start_menu.grid_rows,
         cfg.start_menu.hide_user_avatar,

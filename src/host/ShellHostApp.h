@@ -183,6 +183,8 @@ private:
     std::atomic<uint64_t> posture_apply_gen_{0};
     bool has_evaluated_posture_{false};
     bool is_tablet_posture_{false};
+    bool applied_touch_keyboard_auto_{false};
+    std::string applied_touch_keyboard_mode_;
 
     // Named Pipe IPC server for secondary instance CLI forwarding
     std::atomic<bool> ipc_stop_requested_{false};

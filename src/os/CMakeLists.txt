@@ -55,6 +55,8 @@ add_library(LiteShell.OS STATIC
     services/DefenderSecurityService.cpp
     services/WindowsUpdateService.h
     services/WindowsUpdateService.cpp
+    services/InputSettingsService.h
+    services/InputSettingsService.cpp
 )
 
 target_compile_features(LiteShell.OS PUBLIC cxx_std_20)

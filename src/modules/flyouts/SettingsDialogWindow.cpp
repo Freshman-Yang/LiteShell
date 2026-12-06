@@ -515,6 +515,55 @@ constexpr size_t kColorPickerPresetCount = 8;
     return status;
 }
 
+[[nodiscard]] std::wstring_view FormatDoublePinyinSchemeLabel(uint32_t scheme) noexcept {
+    switch (scheme) {
+        case 0u:
+            return TrZhEn(L"微软双拼", L"Microsoft");
+        case 1u:
+            return TrZhEn(L"智能 ABC", L"Zhineng ABC");
+        case 2u:
+            return TrZhEn(L"搜狗双拼", L"Sogou");
+        case 3u:
+            return TrZhEn(L"自然码", L"Ziranma");
+        default:
+            return TrZhEn(L"自定义方案", L"Custom scheme");
+    }
+}
+
+[[nodiscard]] std::wstring FormatInputProfilesSummary(const os::InputSettingsSnapshot& snap) {
+    if (snap.enabled_profiles.empty()) {
+        return std::wstring(TrZhEn(L"未启用输入法", L"None enabled"));
+    }
+    const std::wstring_view sep = I18n::IsEnglish() ? L", " : L"、";
+    std::wstring names;
+    const size_t preview_count = (std::min)(snap.enabled_profiles.size(), static_cast<size_t>(2));
+    for (size_t i = 0; i < preview_count; ++i) {
+        if (i > 0) {
+            names += sep;
+        }
+        names += snap.enabled_profiles[i].display_name;
+    }
+    if (snap.enabled_profiles.size() <= 2u) {
+        return names;
+    }
+    if (I18n::IsEnglish()) {
+        return std::format(L"{} (+{})", names, snap.enabled_profiles.size() - 2u);
+    }
+    return ZhUiStr(std::format(L"{} 等 {} 项", names, snap.enabled_profiles.size()));
+}
+
+[[nodiscard]] std::wstring FormatInputOverrideLabel(const os::InputSettingsSnapshot& snap) {
+    if (snap.default_override_id.empty()) {
+        return std::wstring(TrZhEn(L"跟随默认项", L"Follow default"));
+    }
+    for (const auto& p : snap.enabled_profiles) {
+        if (::_wcsicmp(p.id.c_str(), snap.default_override_id.c_str()) == 0) {
+            return p.display_name;
+        }
+    }
+    return snap.default_override_id;
+}
+
 void LaunchHardwareTool(std::wstring target, std::wstring arguments = {}) {
     os::LaunchRequest req{};
     req.target = std::move(target);
@@ -2139,6 +2188,30 @@ private:
                 if (!owner_ || !owner_->ctx_.configCenter) return;
                 auto cfg = owner_->ctx_.configCenter->GetConfig();
                 cfg.taskbar.show_on_secondary_monitors = on;
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        // 4. Taskbar touch keyboard icon policy (auto / always / never)
+        {
+            SettingRow r{};
+            r.kind = RowKind::Segmented;
+            r.title = std::wstring(TrZhEn(L"触摸键盘图标", L"Touch keyboard icon"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.segments = {
+                std::wstring(TrZhEn(L"无键盘时", L"No keyboard")),
+                std::wstring(TrZhEn(L"始终", L"Always")),
+                std::wstring(TrZhEn(L"从不", L"Never")),
+            };
+            const auto& tk_mode = app_cfg.taskbar.touch_keyboard_icon;
+            r.active_segment = (tk_mode == "always") ? 1u : ((tk_mode == "never") ? 2u : 0u);
+            r.on_segment_selected = [this](size_t idx) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.taskbar.touch_keyboard_icon = (idx == 1u)
+                    ? "always"
+                    : ((idx == 2u) ? "never" : "auto");
                 (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
             };
             rows_.push_back(std::move(r));
@@ -4659,14 +4732,27 @@ private:
             }
         }
 
-        // Group 2: Language & configuration
-        AddSectionHeader(std::wstring(TrZhEn(L"语言与配置", L"Language & configuration")));
+        // Group 2: Language & Windows Input
+        {
+            std::vector<InlineActionBtn> lang_hdr_btns;
+            InlineActionBtn add_kbd_btn{};
+            add_kbd_btn.label = std::wstring(TrZhEn(L"添加输入法", L"Add input method"));
+            add_kbd_btn.icon = core::FluentIconGlyph::Add;
+            add_kbd_btn.on_click = [this](const RectI& anchor_px) {
+                ShowAddInputProfileMenu(anchor_px);
+            };
+            lang_hdr_btns.push_back(std::move(add_kbd_btn));
 
-        // 1. Display Language (zh-CN / zh-TW / en-US)
+            AddSectionHeader(
+                std::wstring(TrZhEn(L"语言与输入", L"Language & input")),
+                std::move(lang_hdr_btns));
+        }
+
+        // 1. LiteShell Display Language (zh-CN / zh-TW / en-US)
         {
             SettingRow r{};
             r.kind = RowKind::Segmented;
-            r.title = std::wstring(TrZhEn(L"显示语言", L"Display language"));
+            r.title = std::wstring(TrZhEn(L"LiteShell 显示语言", L"LiteShell display language"));
             r.height_dip = kCardRowCompactHeightDip;
             r.segments = {L"简体中文", L"繁體中文", L"English"};
             const Language cur_lang = ParseLanguageCode(app_cfg.general.language);
@@ -4680,12 +4766,532 @@ private:
             rows_.push_back(std::move(r));
         }
 
+        // 2. Collapsible Windows Input Methods & Keyboards list
+        {
+            const auto& inp = owner_->input_snapshot_;
+            {
+                SettingRow r{};
+                r.kind = RowKind::Disclosure;
+                r.title = std::wstring(TrZhEn(L"已启用输入法与键盘", L"Enabled input methods"));
+                r.subtitle = FormatInputProfilesSummary(inp);
+                r.toggle_on = input_profiles_expanded_;
+                r.height_dip = kCardRowTallHeightDip;
+                r.on_toggle = [this](bool next_val) {
+                    input_profiles_expanded_ = next_val;
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            if (input_profiles_expanded_) {
+                if (inp.enabled_profiles.empty()) {
+                    SettingRow empty{};
+                    empty.kind = RowKind::EmptyHint;
+                    empty.is_child_row = true;
+                    empty.title = std::wstring(TrZhEn(
+                        L"未检测到已启用的输入法或键盘",
+                        L"No active input methods or keyboards found"));
+                    empty.height_dip = kCardRowCompactHeightDip;
+                    rows_.push_back(std::move(empty));
+                } else {
+                    const bool can_remove = inp.enabled_profiles.size() > 1u;
+                    for (const auto& prof : inp.enabled_profiles) {
+                        SettingRow pr{};
+                        pr.kind = RowKind::ActionPair;
+                        pr.is_child_row = true;
+                        pr.exclude_from_unified_width = true;
+                        pr.title = prof.display_name;
+                        pr.subtitle = prof.language_name;
+                        if (prof.is_default) {
+                            pr.badge_text = std::wstring(TrZhEn(L"默认", L"Default"));
+                        }
+                        pr.height_dip = kCardRowTallHeightDip;
+
+                        const std::wstring tip_id = prof.id;
+                        const std::wstring tip_name = prof.display_name;
+
+                        if (!prof.is_default) {
+                            InlineActionBtn def_btn{};
+                            def_btn.label = std::wstring(TrZhEn(L"设为默认", L"Set default"));
+                            def_btn.on_click = [this, tip_id, tip_name](const RectI&) {
+                                if (!owner_) return;
+                                if (os::SetDefaultInputProfile(tip_id)) {
+                                    owner_->RefreshInputSnapshot();
+                                    owner_->ShowToastInfo(I18n::IsEnglish()
+                                        ? std::format(L"Default input set to {}", tip_name)
+                                        : ZhUiStr(std::format(L"已将 {} 设为默认输入法", tip_name)));
+                                } else {
+                                    owner_->ShowToastWarning(std::wstring(TrZhEn(
+                                        L"设置默认输入法失败", L"Failed to set default input")));
+                                }
+                            };
+                            pr.buttons.push_back(std::move(def_btn));
+                        }
+
+                        if (can_remove) {
+                            InlineActionBtn rm_btn{};
+                            rm_btn.label = std::wstring(TrZhEn(L"移除", L"Remove"));
+                            rm_btn.danger = true;
+                            rm_btn.on_click = [this, tip_id, tip_name](const RectI&) {
+                                if (!owner_) return;
+                                if (os::RemoveInputProfile(tip_id)) {
+                                    owner_->RefreshInputSnapshot();
+                                    owner_->ShowToastInfo(I18n::IsEnglish()
+                                        ? std::format(L"Removed {}", tip_name)
+                                        : ZhUiStr(std::format(L"已移除 {}", tip_name)));
+                                } else {
+                                    owner_->ShowToastWarning(std::wstring(TrZhEn(
+                                        L"移除失败，至少需要保留一个输入法",
+                                        L"Cannot remove the last remaining input method")));
+                                }
+                            };
+                            pr.buttons.push_back(std::move(rm_btn));
+                        }
+
+                        rows_.push_back(std::move(pr));
+                    }
+                }
+            }
+
+            // 3. Collapsible Advanced Input Options
+            {
+                SettingRow r{};
+                r.kind = RowKind::Disclosure;
+                r.title = std::wstring(TrZhEn(L"高级输入选项", L"Advanced input options"));
+                r.toggle_on = input_advanced_expanded_;
+                r.height_dip = kCardRowCompactHeightDip;
+                r.on_toggle = [this](bool next_val) {
+                    input_advanced_expanded_ = next_val;
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            if (input_advanced_expanded_) {
+                {
+                    SettingRow r{};
+                    r.kind = RowKind::Dropdown;
+                    r.is_child_row = true;
+                    r.title = std::wstring(TrZhEn(L"新建窗口默认输入法", L"Default input for new windows"));
+                    r.height_dip = kCardRowCompactHeightDip;
+
+                    InlineActionBtn combo{};
+                    combo.label = FormatInputOverrideLabel(inp);
+                    combo.dropdown_chevron = true;
+                    combo.on_click = [this](const RectI& anchor_px) {
+                        ShowInputOverrideDropdownMenu(anchor_px);
+                    };
+                    r.buttons.push_back(std::move(combo));
+                    rows_.push_back(std::move(r));
+                }
+
+                {
+                    SettingRow r{};
+                    r.kind = RowKind::Toggle;
+                    r.is_child_row = true;
+                    r.title = std::wstring(TrZhEn(
+                        L"各应用窗口独立记忆输入法",
+                        L"Separate input method per app window"));
+                    r.toggle_on = inp.per_app_input_method;
+                    r.height_dip = kCardRowCompactHeightDip;
+                    r.on_toggle = [this](bool next_val) {
+                        if (!owner_) return;
+                        if (os::SetPerAppInputMethod(next_val)) {
+                            owner_->RefreshInputSnapshot();
+                        } else {
+                            owner_->ShowToastWarning(std::wstring(TrZhEn(
+                                L"更新窗口独立输入法设置失败",
+                                L"Failed to update per-app input method setting")));
+                        }
+                    };
+                    rows_.push_back(std::move(r));
+                }
+
+                {
+                    SettingRow r{};
+                    r.kind = RowKind::ActionPair;
+                    r.is_child_row = true;
+                    r.exclude_from_unified_width = true;
+                    r.title = std::wstring(TrZhEn(L"系统输入设置", L"System input dialogs"));
+                    r.height_dip = kCardRowCompactHeightDip;
+
+                    InlineActionBtn adv_keys_btn{};
+                    adv_keys_btn.label = std::wstring(TrZhEn(L"切换快捷键", L"Input hotkeys"));
+                    adv_keys_btn.on_click = [](const RectI&) {
+                        os::LaunchAdvancedKeySettings();
+                    };
+                    r.buttons.push_back(std::move(adv_keys_btn));
+
+                    InlineActionBtn region_btn{};
+                    region_btn.label = std::wstring(TrZhEn(L"区域与格式", L"Region & format"));
+                    region_btn.on_click = [](const RectI&) {
+                        os::LaunchRegionSettings();
+                    };
+                    r.buttons.push_back(std::move(region_btn));
+
+                    rows_.push_back(std::move(r));
+                }
+            }
+
+            // 4. Collapsible Microsoft Pinyin Settings (only when Pinyin is enabled)
+            const auto& chs = inp.chs_ime;
+            if (chs.pinyin_enabled) {
+                auto add_chs_toggle = [this](
+                    std::wstring title,
+                    bool current_val,
+                    const wchar_t* reg_name) {
+                    SettingRow r{};
+                    r.kind = RowKind::Toggle;
+                    r.is_child_row = true;
+                    r.title = std::move(title);
+                    r.toggle_on = current_val;
+                    r.height_dip = kCardRowCompactHeightDip;
+                    r.on_toggle = [this, reg_name](bool next_val) {
+                        if (!owner_) return;
+                        if (os::SetChsImeDwordSetting(reg_name, next_val ? 1u : 0u)) {
+                            owner_->RefreshInputSnapshot();
+                        } else {
+                            owner_->ShowToastWarning(std::wstring(TrZhEn(
+                                L"保存微软拼音设置失败", L"Failed to save Microsoft Pinyin setting")));
+                        }
+                    };
+                    rows_.push_back(std::move(r));
+                };
+
+                {
+                    SettingRow r{};
+                    r.kind = RowKind::Disclosure;
+                    r.title = std::wstring(TrZhEn(L"微软拼音", L"Microsoft Pinyin"));
+                    r.toggle_on = input_pinyin_expanded_;
+                    r.height_dip = kCardRowCompactHeightDip;
+                    r.on_toggle = [this](bool next_val) {
+                        input_pinyin_expanded_ = next_val;
+                        RebuildRows();
+                    };
+                    rows_.push_back(std::move(r));
+                }
+
+                if (input_pinyin_expanded_) {
+                    // Default mode (Chinese / English)
+                    {
+                        SettingRow r{};
+                        r.kind = RowKind::Segmented;
+                        r.is_child_row = true;
+                        r.title = std::wstring(TrZhEn(L"默认输入模式", L"Default input mode"));
+                        r.height_dip = kCardRowCompactHeightDip;
+                        r.segments = {
+                            std::wstring(TrZhEn(L"中文", L"Chinese")),
+                            std::wstring(TrZhEn(L"英文", L"English")),
+                        };
+                        r.active_segment = chs.default_english_mode ? 1u : 0u;
+                        r.on_segment_selected = [this](size_t idx) {
+                            if (!owner_) return;
+                            if (os::SetChsImeDwordSetting(L"Default Mode", idx == 1u ? 1u : 0u)) {
+                                owner_->RefreshInputSnapshot();
+                            }
+                        };
+                        rows_.push_back(std::move(r));
+                    }
+
+                    // Chinese/English switch key (Shift / Ctrl / None)
+                    {
+                        SettingRow r{};
+                        r.kind = RowKind::Segmented;
+                        r.is_child_row = true;
+                        r.title = std::wstring(TrZhEn(L"中/英文切换键", L"Chinese/English toggle key"));
+                        r.height_dip = kCardRowCompactHeightDip;
+                        r.segments = {
+                            L"Shift",
+                            L"Ctrl",
+                            std::wstring(TrZhEn(L"无", L"None")),
+                        };
+                        r.active_segment = static_cast<size_t>(chs.english_switch_key);
+                        r.on_segment_selected = [this](size_t idx) {
+                            if (!owner_) return;
+                            if (os::SetChsImeDwordSetting(
+                                    L"English Switch Key", static_cast<uint32_t>(idx))) {
+                                owner_->RefreshInputSnapshot();
+                            }
+                        };
+                        rows_.push_back(std::move(r));
+                    }
+
+                    // Default character width (Half-width / Full-width)
+                    {
+                        SettingRow r{};
+                        r.kind = RowKind::Segmented;
+                        r.is_child_row = true;
+                        r.title = std::wstring(TrZhEn(L"默认字符宽度", L"Default character width"));
+                        r.height_dip = kCardRowCompactHeightDip;
+                        r.segments = {
+                            std::wstring(TrZhEn(L"半角", L"Half-width")),
+                            std::wstring(TrZhEn(L"全角", L"Full-width")),
+                        };
+                        r.active_segment = chs.half_width_by_default ? 0u : 1u;
+                        r.on_segment_selected = [this](size_t idx) {
+                            if (!owner_) return;
+                            // HalfWidthInputModeByDefault: 1=Half-width, 0=Full-width
+                            if (os::SetChsImeDwordSetting(
+                                    L"HalfWidthInputModeByDefault", idx == 0u ? 1u : 0u)) {
+                                owner_->RefreshInputSnapshot();
+                            }
+                        };
+                        rows_.push_back(std::move(r));
+                    }
+
+                    // Full/Half-width hotkey (Shift+Space)
+                    add_chs_toggle(
+                        std::wstring(TrZhEn(
+                            L"Shift + 空格 切换全/半角",
+                            L"Shift + Space toggles full/half-width")),
+                        chs.full_half_width_switch_key,
+                        L"EnableFullHalfWidthSwitchKey");
+
+                    // Default punctuation in Chinese mode
+                    {
+                        SettingRow r{};
+                        r.kind = RowKind::Segmented;
+                        r.is_child_row = true;
+                        r.title = std::wstring(TrZhEn(L"中文模式默认标点", L"Default punctuation (Chinese)"));
+                        r.height_dip = kCardRowCompactHeightDip;
+                        r.segments = {
+                            std::wstring(TrZhEn(L"中文", L"Chinese")),
+                            std::wstring(TrZhEn(L"英文", L"English")),
+                        };
+                        r.active_segment = chs.english_punctuation_in_chinese ? 1u : 0u;
+                        r.on_segment_selected = [this](size_t idx) {
+                            if (!owner_) return;
+                            if (os::SetChsImeDwordSetting(
+                                    L"UseEnglishPunctuationsInChineseInputMode", idx == 1u ? 1u : 0u)) {
+                                owner_->RefreshInputSnapshot();
+                            }
+                        };
+                        rows_.push_back(std::move(r));
+                    }
+
+                    // Chinese/English punctuation toggle hotkey (Ctrl+.)
+                    add_chs_toggle(
+                        std::wstring(TrZhEn(
+                            L"Ctrl + . 切换中/英文标点",
+                            L"Ctrl + . toggles punctuation")),
+                        chs.punctuation_switch_key,
+                        L"EnableChineseEnglishPunctuationSwitch");
+
+                    // Simplified / Traditional output
+                    {
+                        SettingRow r{};
+                        r.kind = RowKind::Segmented;
+                        r.is_child_row = true;
+                        r.title = std::wstring(TrZhEn(L"简繁体输出", L"Simplified / Traditional"));
+                        r.height_dip = kCardRowCompactHeightDip;
+                        r.segments = {
+                            std::wstring(TrZhEn(L"简体", L"Simplified")),
+                            std::wstring(TrZhEn(L"繁体", L"Traditional")),
+                        };
+                        r.active_segment = chs.traditional_output ? 1u : 0u;
+                        r.on_segment_selected = [this](size_t idx) {
+                            if (!owner_) return;
+                            if (os::SetChsImeDwordSetting(L"Output CharSet", idx == 1u ? 1u : 0u)) {
+                                owner_->RefreshInputSnapshot();
+                            }
+                        };
+                        rows_.push_back(std::move(r));
+                    }
+
+                    // Simplified/Traditional hotkey (Ctrl+Shift+F)
+                    add_chs_toggle(
+                        std::wstring(TrZhEn(
+                            L"Ctrl + Shift + F 切换简/繁体",
+                            L"Ctrl + Shift + F toggles Simp/Trad")),
+                        chs.simp_trad_switch_key,
+                        L"EnableSimplifiedTraditionalOutputSwitch");
+
+                    // Full Pinyin vs Double Pinyin
+                    {
+                        SettingRow r{};
+                        r.kind = RowKind::Segmented;
+                        r.is_child_row = true;
+                        r.title = std::wstring(TrZhEn(L"拼音模式", L"Pinyin mode"));
+                        r.height_dip = kCardRowCompactHeightDip;
+                        r.segments = {
+                            std::wstring(TrZhEn(L"全拼", L"Full Pinyin")),
+                            std::wstring(TrZhEn(L"双拼", L"Double Pinyin")),
+                        };
+                        r.active_segment = chs.double_pinyin_enabled ? 1u : 0u;
+                        r.on_segment_selected = [this](size_t idx) {
+                            if (!owner_) return;
+                            if (os::SetChsImeDwordSetting(L"Enable Double Pinyin", idx == 1u ? 1u : 0u)) {
+                                owner_->RefreshInputSnapshot();
+                            }
+                        };
+                        rows_.push_back(std::move(r));
+                    }
+
+                    if (chs.double_pinyin_enabled) {
+                        SettingRow r{};
+                        r.kind = RowKind::Dropdown;
+                        r.is_child_row = true;
+                        r.title = std::wstring(TrZhEn(L"双拼方案", L"Double Pinyin scheme"));
+                        r.height_dip = kCardRowCompactHeightDip;
+
+                        InlineActionBtn combo{};
+                        combo.label = std::wstring(FormatDoublePinyinSchemeLabel(chs.double_pinyin_scheme));
+                        combo.dropdown_chevron = true;
+                        combo.on_click = [this](const RectI& anchor_px) {
+                            ShowDoublePinyinSchemeDropdownMenu(anchor_px);
+                        };
+                        r.buttons.push_back(std::move(combo));
+                        rows_.push_back(std::move(r));
+                    }
+
+                    // Candidate count (3..9)
+                    {
+                        SettingRow r{};
+                        r.kind = RowKind::Dropdown;
+                        r.is_child_row = true;
+                        r.title = std::wstring(TrZhEn(L"候选词数量", L"Candidate count"));
+                        r.height_dip = kCardRowCompactHeightDip;
+
+                        InlineActionBtn combo{};
+                        combo.label = I18n::IsEnglish()
+                            ? std::format(L"{}", chs.pinyin_max_candidates)
+                            : ZhUiStr(std::format(L"{} 个", chs.pinyin_max_candidates));
+                        combo.dropdown_chevron = true;
+                        combo.on_click = [this](const RectI& anchor_px) {
+                            ShowChsMaxCandidatesDropdownMenu(false, anchor_px);
+                        };
+                        r.buttons.push_back(std::move(combo));
+                        rows_.push_back(std::move(r));
+                    }
+
+                    add_chs_toggle(
+                        std::wstring(TrZhEn(L"模糊拼音", L"Fuzzy Pinyin")),
+                        chs.fuzzy_pinyin_enabled,
+                        L"Enable Fuzzy Input");
+
+                    add_chs_toggle(
+                        std::wstring(TrZhEn(L"云候选词", L"Cloud suggestions")),
+                        chs.cloud_candidate_enabled,
+                        L"Enable Cloud Candidate");
+
+                    add_chs_toggle(
+                        std::wstring(TrZhEn(L"动态词频调整", L"Dynamic candidate ranking")),
+                        chs.dynamic_ranking_enabled,
+                        L"Enable Dynamic Candidate Ranking");
+
+                    add_chs_toggle(
+                        std::wstring(TrZhEn(L"自动学习新词", L"Learn typed words")),
+                        chs.self_learning_enabled,
+                        L"Enable Self-learning");
+
+                    add_chs_toggle(
+                        std::wstring(TrZhEn(L"拼音自动纠错", L"Auto-correct Pinyin")),
+                        chs.auto_correction_enabled,
+                        L"Enable Auto Correction");
+                }
+            }
+
+            // 5. Collapsible Microsoft Wubi Settings (only when Wubi is enabled)
+            if (chs.wubi_enabled) {
+                {
+                    SettingRow r{};
+                    r.kind = RowKind::Disclosure;
+                    r.title = std::wstring(TrZhEn(L"微软五笔", L"Microsoft Wubi"));
+                    r.toggle_on = input_wubi_expanded_;
+                    r.height_dip = kCardRowCompactHeightDip;
+                    r.on_toggle = [this](bool next_val) {
+                        input_wubi_expanded_ = next_val;
+                        RebuildRows();
+                    };
+                    rows_.push_back(std::move(r));
+                }
+
+                if (input_wubi_expanded_) {
+                    {
+                        SettingRow r{};
+                        r.kind = RowKind::Segmented;
+                        r.is_child_row = true;
+                        r.title = std::wstring(TrZhEn(L"中/英文切换键", L"Chinese/English toggle key"));
+                        r.height_dip = kCardRowCompactHeightDip;
+                        r.segments = {
+                            L"Shift",
+                            L"Ctrl",
+                            std::wstring(TrZhEn(L"无", L"None")),
+                        };
+                        r.active_segment = static_cast<size_t>(chs.wubi_english_switch_key);
+                        r.on_segment_selected = [this](size_t idx) {
+                            if (!owner_) return;
+                            if (os::SetChsImeDwordSetting(
+                                    L"Wubi English Switch Key", static_cast<uint32_t>(idx))) {
+                                owner_->RefreshInputSnapshot();
+                            }
+                        };
+                        rows_.push_back(std::move(r));
+                    }
+
+                    auto add_wubi_toggle = [this](
+                        std::wstring title,
+                        bool current_val,
+                        const wchar_t* reg_name) {
+                        SettingRow r{};
+                        r.kind = RowKind::Toggle;
+                        r.is_child_row = true;
+                        r.title = std::move(title);
+                        r.toggle_on = current_val;
+                        r.height_dip = kCardRowCompactHeightDip;
+                        r.on_toggle = [this, reg_name](bool next_val) {
+                            if (!owner_) return;
+                            if (os::SetChsImeDwordSetting(reg_name, next_val ? 1u : 0u)) {
+                                owner_->RefreshInputSnapshot();
+                            }
+                        };
+                        rows_.push_back(std::move(r));
+                    };
+
+                    add_wubi_toggle(
+                        std::wstring(TrZhEn(L"五笔拼音混输", L"Wubi + Pinyin mixed input")),
+                        chs.wubi_pinyin_mix,
+                        L"PinyinMixEnable");
+                    add_wubi_toggle(
+                        std::wstring(TrZhEn(L"仅单字候选", L"Single-character candidates only")),
+                        chs.wubi_single_char_only,
+                        L"Wubi Single Char Candidate");
+                    add_wubi_toggle(
+                        std::wstring(TrZhEn(L"错码提示音", L"Beep on invalid code")),
+                        chs.wubi_beep_enabled,
+                        L"Wubi Beep Enable");
+
+                    {
+                        SettingRow r{};
+                        r.kind = RowKind::Dropdown;
+                        r.is_child_row = true;
+                        r.title = std::wstring(TrZhEn(L"候选词数量", L"Candidate count"));
+                        r.height_dip = kCardRowCompactHeightDip;
+
+                        InlineActionBtn combo{};
+                        combo.label = I18n::IsEnglish()
+                            ? std::format(L"{}", chs.wubi_max_candidates)
+                            : ZhUiStr(std::format(L"{} 个", chs.wubi_max_candidates));
+                        combo.dropdown_chevron = true;
+                        combo.on_click = [this](const RectI& anchor_px) {
+                            ShowChsMaxCandidatesDropdownMenu(true, anchor_px);
+                        };
+                        r.buttons.push_back(std::move(combo));
+                        rows_.push_back(std::move(r));
+                    }
+                }
+            }
+        }
+
+        // Group 3: Configuration, logs & maintenance
+        AddSectionHeader(std::wstring(TrZhEn(L"配置与维护", L"Configuration & maintenance")));
+
         const std::wstring cfg_dir_str =
             (owner_->ctx_.configCenter != nullptr)
                 ? owner_->ctx_.configCenter->GetConfigDir().wstring()
                 : std::wstring{};
 
-        // 2. Config Folder
+        // 1. Config Folder
         {
             SettingRow r{};
             r.kind = RowKind::ActionPair;
@@ -4703,7 +5309,7 @@ private:
             rows_.push_back(std::move(r));
         }
 
-        // 3. Restore Default Settings
+        // 2. Restore Default Settings
         {
             SettingRow r{};
             r.kind = RowKind::ActionPair;
@@ -4727,10 +5333,7 @@ private:
             rows_.push_back(std::move(r));
         }
 
-        // Group 3: Logs & maintenance
-        AddSectionHeader(std::wstring(TrZhEn(L"日志与维护", L"Logs & maintenance")));
-
-        // 1. Log Level (off / error / warn / info / debug)
+        // 3. Log Level (off / error / warn / info / debug)
         {
             const LogLevel cur_level = ParseLogLevel(app_cfg.general.log_level);
             SettingRow r{};
@@ -5656,6 +6259,205 @@ private:
             owner_->GetHwnd(), placement, std::move(items));
     }
 
+    void ShowAddInputProfileMenu(const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        const auto& catalog = owner_->EnsureInputCatalogLoaded();
+        const auto& enabled = owner_->input_snapshot_.enabled_profiles;
+        auto is_enabled = [&](std::wstring_view tip_id) noexcept {
+            for (const auto& p : enabled) {
+                if (::_wcsicmp(p.id.c_str(), std::wstring(tip_id).c_str()) == 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        std::vector<ui::PopupMenuItem> root_items;
+        root_items.reserve(catalog.size());
+        auto alive = owner_->alive_token_;
+
+        for (const auto& grp : catalog) {
+            ui::PopupMenuItem lang_item{};
+            lang_item.label = grp.language_name;
+            lang_item.icon = core::FluentIconGlyph::NetworkGlobe;
+            lang_item.submenu_items.reserve(grp.profiles.size());
+
+            for (const auto& prof : grp.profiles) {
+                ui::PopupMenuItem sub{};
+                sub.label = prof.display_name;
+                const bool already = is_enabled(prof.id);
+                sub.is_checked = already;
+                sub.is_enabled = !already;
+                if (!already) {
+                    const std::wstring tip_id = prof.id;
+                    const std::wstring lang_tag = grp.language_tag;
+                    const std::wstring tip_name = prof.display_name;
+                    sub.on_invoke = [this, alive, tip_id, lang_tag, tip_name]() {
+                        if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                        if (os::AddInputProfile(tip_id, lang_tag)) {
+                            input_profiles_expanded_ = true;
+                            owner_->RefreshInputSnapshot();
+                            owner_->ShowToastInfo(I18n::IsEnglish()
+                                ? std::format(L"Added {}", tip_name)
+                                : ZhUiStr(std::format(L"已添加 {}", tip_name)));
+                        } else {
+                            owner_->ShowToastWarning(std::wstring(TrZhEn(
+                                L"添加键盘/输入法失败", L"Failed to add keyboard or IME")));
+                        }
+                    };
+                }
+                lang_item.submenu_items.push_back(std::move(sub));
+            }
+
+            if (!lang_item.submenu_items.empty()) {
+                root_items.push_back(std::move(lang_item));
+            }
+        }
+
+        if (root_items.empty()) {
+            owner_->ShowToastWarning(std::wstring(TrZhEn(
+                L"未枚举到可添加的系统键盘或输入法",
+                L"No installable keyboards or IMEs found")));
+            return;
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = 220.0f;
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(root_items));
+    }
+
+    void ShowInputOverrideDropdownMenu(const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        const auto& snap = owner_->input_snapshot_;
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(snap.enabled_profiles.size() + 1u);
+        auto alive = owner_->alive_token_;
+
+        {
+            ui::PopupMenuItem auto_item{};
+            auto_item.label = std::wstring(TrZhEn(
+                L"跟随默认项", L"Follow default"));
+            auto_item.is_checked = snap.default_override_id.empty();
+            auto_item.is_radio_check = true;
+            auto_item.on_invoke = [this, alive]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                if (os::SetInputMethodOverride(L"")) {
+                    owner_->RefreshInputSnapshot();
+                }
+            };
+            items.push_back(std::move(auto_item));
+        }
+
+        for (const auto& prof : snap.enabled_profiles) {
+            ui::PopupMenuItem item{};
+            item.label = std::format(L"{} - {}", prof.language_name, prof.display_name);
+            item.is_checked = !snap.default_override_id.empty() &&
+                (::_wcsicmp(prof.id.c_str(), snap.default_override_id.c_str()) == 0);
+            item.is_radio_check = true;
+            const std::wstring tip_id = prof.id;
+            item.on_invoke = [this, alive, tip_id]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                if (os::SetInputMethodOverride(tip_id)) {
+                    owner_->RefreshInputSnapshot();
+                }
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowDoublePinyinSchemeDropdownMenu(const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        const uint32_t current = owner_->input_snapshot_.chs_ime.double_pinyin_scheme;
+        static constexpr std::array<uint32_t, 4> kBuiltinSchemes = {0u, 1u, 2u, 3u};
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(kBuiltinSchemes.size());
+        auto alive = owner_->alive_token_;
+
+        for (uint32_t sch : kBuiltinSchemes) {
+            ui::PopupMenuItem item{};
+            item.label = std::wstring(FormatDoublePinyinSchemeLabel(sch));
+            item.is_checked = (sch == current);
+            item.is_radio_check = true;
+            item.on_invoke = [this, alive, sch]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                if (os::SetChsImeDwordSetting(L"DoublePinyinScheme", sch)) {
+                    owner_->RefreshInputSnapshot();
+                }
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowChsMaxCandidatesDropdownMenu(bool is_wubi, const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        const uint32_t current = is_wubi
+            ? owner_->input_snapshot_.chs_ime.wubi_max_candidates
+            : owner_->input_snapshot_.chs_ime.pinyin_max_candidates;
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(7);
+        auto alive = owner_->alive_token_;
+
+        for (uint32_t n = 3u; n <= 9u; ++n) {
+            ui::PopupMenuItem item{};
+            item.label = I18n::IsEnglish()
+                ? (n == 5u ? L"5 (Default)" : std::format(L"{}", n))
+                : ZhUiStr(n == 5u ? L"5 个（默认）" : std::format(L"{} 个", n));
+            item.is_checked = (n == current);
+            item.is_radio_check = true;
+            item.on_invoke = [this, alive, is_wubi, n]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                if (os::SetChsCandidateWindowMaxCandidates(is_wubi, n)) {
+                    owner_->RefreshInputSnapshot();
+                }
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
     void ShowPrinterManageMenu(
         const std::wstring& printer_name,
         bool is_default,
@@ -6011,13 +6813,37 @@ private:
                     : (row.top_dip + (row.height_dip - btn_h) * 0.5f);
                 float right_cursor = (row.kind == RowKind::SectionHeader) ? card_right : (card_right - 12.0f);
 
+                const float card_w = card_right - card_left;
+                const float max_dropdown_btn_w = (std::max)(110.0f, card_w * 0.46f);
+                std::vector<float> btn_widths;
+                btn_widths.reserve(row.buttons.size());
+                float total_btns_w = 0.0f;
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    float bw = ComputeInlineButtonWidthDip(row.buttons[b]);
+                    if (row.kind == RowKind::ActionPair && !row.exclude_from_unified_width &&
+                        row.buttons.size() == 1 && !row.buttons[b].label.empty()) {
+                        bw = std::clamp(bw, unified_action_pair_btn_w, max_action_pair_btn_w);
+                    } else if (row.kind == RowKind::Dropdown) {
+                        bw = (std::min)(bw, max_dropdown_btn_w);
+                    }
+                    btn_widths.push_back(bw);
+                    total_btns_w += bw;
+                }
+                if (row.kind != RowKind::SectionHeader && row.buttons.size() > 1u) {
+                    const float gaps_w = 6.0f * static_cast<float>(row.buttons.size() - 1u);
+                    const float left_reserve = (row.is_child_row ? 26.0f : 14.0f) + 120.0f + 22.0f;
+                    const float max_total_w = (std::max)(110.0f, card_w - left_reserve - gaps_w);
+                    if (total_btns_w > max_total_w && total_btns_w > 0.0f) {
+                        const float scale = max_total_w / total_btns_w;
+                        for (float& bw : btn_widths) {
+                            bw = (std::max)(48.0f, std::floor(bw * scale));
+                        }
+                    }
+                }
+
                 for (size_t b = row.buttons.size(); b > 0; --b) {
                     auto& btn = row.buttons[b - 1];
-                    float bw = ComputeInlineButtonWidthDip(btn);
-                    if (row.kind == RowKind::ActionPair && !row.exclude_from_unified_width &&
-                        row.buttons.size() == 1 && !btn.label.empty()) {
-                        bw = std::clamp(bw, unified_action_pair_btn_w, max_action_pair_btn_w);
-                    }
+                    const float bw = btn_widths[b - 1];
                     btn.hit_rect_dip = RectF::FromXYWH(right_cursor - bw, btn_y, bw, btn_h);
                     right_cursor -= (bw + 6.0f);
                 }
@@ -8227,6 +9053,10 @@ private:
     float content_height_dip_ = 0.0f;
     float scroll_y_dip_ = 0.0f;
     bool touchpad_gestures_expanded_ = false;
+    bool input_profiles_expanded_ = false;
+    bool input_advanced_expanded_ = false;
+    bool input_pinyin_expanded_ = false;
+    bool input_wubi_expanded_ = false;
 
     // In-app Fluent Color Picker modal state
     float picker_h_ = 206.0f;
@@ -8306,6 +9136,11 @@ void SettingsDialogWindow::Shutdown() noexcept {
 
     displays_.clear();
     displays_.shrink_to_fit();
+    input_catalog_.clear();
+    input_catalog_.shrink_to_fit();
+    input_catalog_loaded_ = false;
+    input_snapshot_ = {};
+    system_power_snapshots_loaded_ = false;
     ReleaseIdleWindowAndWidgets();
 }
 
@@ -8588,6 +9423,11 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
 
     displays_.clear();
     displays_.shrink_to_fit();
+    input_catalog_.clear();
+    input_catalog_.shrink_to_fit();
+    input_catalog_loaded_ = false;
+    input_snapshot_ = {};
+    system_power_snapshots_loaded_ = false;
 
     surface_.Shutdown();
     Destroy();
@@ -8633,6 +9473,11 @@ void SettingsDialogWindow::TrimResources() {
     widget_host_.SuspendAnimationTimer();
     displays_.clear();
     displays_.shrink_to_fit();
+    input_catalog_.clear();
+    input_catalog_.shrink_to_fit();
+    input_catalog_loaded_ = false;
+    input_snapshot_ = {};
+    system_power_snapshots_loaded_ = false;
     if (root_widget_) {
         root_widget_->ClearAllRows();
     }
@@ -9125,7 +9970,24 @@ void SettingsDialogWindow::RefreshPrintersAsync() {
 
 void SettingsDialogWindow::RefreshSystemAndPowerSnapshots() {
     power_snapshot_ = os::QueryPowerSettings();
+    input_snapshot_ = os::QueryInputSettingsSnapshot();
     system_power_snapshots_loaded_ = true;
+}
+
+void SettingsDialogWindow::RefreshInputSnapshot() {
+    input_snapshot_ = os::QueryInputSettingsSnapshot();
+    if (is_visible_ && mode_ == DialogMode::FullSettings &&
+        active_tab_ == NavTab::System && root_widget_) {
+        root_widget_->RebuildRows();
+    }
+}
+
+const std::vector<os::InputLanguageCatalogGroup>& SettingsDialogWindow::EnsureInputCatalogLoaded() {
+    if (!input_catalog_loaded_) {
+        input_catalog_ = os::QueryAvailableInputCatalog();
+        input_catalog_loaded_ = true;
+    }
+    return input_catalog_;
 }
 
 void SettingsDialogWindow::ApplyColorPickerResult(ColorPickerTarget target, ColorRgba chosen) {

@@ -27,6 +27,7 @@ public:
         Volume,
         Battery,
         Clock,
+        Ime,
     };
 
     using ToggleTrayOverflowCallback = std::function<void(const RectI& chevron_screen_rect)>;

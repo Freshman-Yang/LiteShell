@@ -292,6 +292,7 @@ public:
 
             SyncTaskbarWindowsWithTopology();
             BindPrimaryTaskbarProtocols(true);
+            SyncTouchKeyboardButtonVisibility();
         }
 
         if (HasReloadDomain(domainMask, ConfigReloadDomain::Theme)) {
@@ -764,6 +765,9 @@ private:
                         case taskbar::StatusAreaStripView::StatusContextTarget::Battery:
                             mapped = MenuTarget::Battery;
                             break;
+                        case taskbar::StatusAreaStripView::StatusContextTarget::Ime:
+                            mapped = MenuTarget::Ime;
+                            break;
                         case taskbar::StatusAreaStripView::StatusContextTarget::Clock:
                         default:
                             mapped = MenuTarget::Clock;
@@ -876,10 +880,8 @@ private:
 
         tablet_posture_sub_ = ctx_.eventBus->SubscribeScoped<events::TabletPostureChangedEvent>(
             [this](const events::TabletPostureChangedEvent& ev) {
-                if (primary_taskbar_ && primary_taskbar_->GetStatusAreaStrip()) {
-                    primary_taskbar_->GetStatusAreaStrip()->SetShowTouchKeyboardButton(
-                        ev.isTabletPosture);
-                }
+                last_tablet_posture_ = ev.isTabletPosture;
+                SyncTouchKeyboardButtonVisibility();
             });
 
         occlusion_sub_ = ctx_.eventBus->SubscribeScoped<events::MonitorOcclusionChangedEvent>(
@@ -1019,10 +1021,20 @@ private:
         SyncPinnedTrayIconsToPrimaryTaskbar();
     }
 
+    void SyncTouchKeyboardButtonVisibility() noexcept {
+        if (!primary_taskbar_ || !primary_taskbar_->GetStatusAreaStrip()) {
+            return;
+        }
+        const std::string mode = GetCurrentTaskbarConfig().touch_keyboard_icon;
+        const bool show = (mode == "always") || (mode != "never" && last_tablet_posture_);
+        primary_taskbar_->GetStatusAreaStrip()->SetShowTouchKeyboardButton(show);
+    }
+
     void BindPrimaryTaskbarProtocols(bool broadcast_if_rebound) {
         if (!primary_taskbar_ || !primary_taskbar_->IsValid()) {
             return;
         }
+        SyncTouchKeyboardButtonVisibility();
 
         const HWND primary_hwnd = primary_taskbar_->GetHwnd();
         const bool primary_changed = (bound_primary_hwnd_ != primary_hwnd);
@@ -1334,6 +1346,7 @@ private:
     EventBus::ScopedSubscription slot_action_sub_;
     EventBus::ScopedSubscription theme_changed_sub_;
     EventBus::ScopedSubscription device_recovered_sub_;
+    bool last_tablet_posture_{false};
 };
 
 } // namespace

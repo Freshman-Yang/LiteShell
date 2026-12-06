@@ -1,6 +1,8 @@
 #include "TaskbarContextMenus.h"
 
 #include "common/I18n.h"
+#include "os/input/InputHookThread.h"
+#include "os/services/InputSettingsService.h"
 #include "os/system/PowerAndSession.h"
 #include "os/system/ProcessLauncher.h"
 #include "shell_view/PinnedItemsManager.h"
@@ -1542,6 +1544,129 @@ void TaskbarContextMenus::ShowStatusAreaMenu(
                 core::FluentIconGlyph::Clock,
                 [launch_cpl]() { launch_cpl(L"timedate.cpl"); });
             break;
+
+        case StatusAreaMenuTarget::Ime: {
+            HWND target_hwnd = ::GetForegroundWindow();
+            if (target_hwnd != nullptr) {
+                DWORD fg_pid = 0;
+                ::GetWindowThreadProcessId(target_hwnd, &fg_pid);
+                if (fg_pid == ::GetCurrentProcessId()) {
+                    target_hwnd = nullptr;
+                }
+            }
+            if ((target_hwnd == nullptr || !::IsWindow(target_hwnd)) && window_tracker_ != nullptr) {
+                target_hwnd = window_tracker_->GetActiveWindow();
+            }
+
+            const os::ForegroundImeStatus ime_status = os::QueryForegroundImeStatus(target_hwnd);
+            const os::InputSettingsSnapshot input_snap = os::QueryInputSettingsSnapshot();
+
+            auto notify_ime_refresh = []() noexcept {
+                if (HWND tray = ::FindWindowW(L"Shell_TrayWnd", nullptr); tray != nullptr) {
+                    ::PostMessageW(tray, os::InputHookThread::kDefaultImeToggleCandidateMessage, 0, 0);
+                }
+            };
+
+            auto add_check_item = [&](std::wstring label, bool checked, std::function<void()> action) {
+                MenuItemEntry entry{};
+                entry.label = std::move(label);
+                entry.is_checked = checked;
+                entry.on_invoke = std::move(action);
+                items_.push_back(std::move(entry));
+            };
+
+            auto add_sep = [&]() {
+                if (!items_.empty() && !items_.back().is_separator) {
+                    MenuItemEntry sep{};
+                    sep.is_separator = true;
+                    items_.push_back(std::move(sep));
+                }
+            };
+
+            if (ime_status.is_chinese_ime) {
+                const bool cur_zh = ime_status.is_chinese_mode;
+                const bool cur_full = ime_status.is_full_width;
+                const bool cur_zh_punct = ime_status.is_chinese_punctuation;
+                add_check_item(
+                    SelectZhEn(L"中文输入模式", L"Chinese input mode"),
+                    cur_zh,
+                    [target_hwnd, cur_zh, notify_ime_refresh]() {
+                        (void)os::SetForegroundImeChineseMode(target_hwnd, !cur_zh);
+                        notify_ime_refresh();
+                    });
+                add_check_item(
+                    SelectZhEn(L"全角字符", L"Full-width characters"),
+                    cur_full,
+                    [target_hwnd, cur_full, notify_ime_refresh]() {
+                        (void)os::SetForegroundImeFullWidth(target_hwnd, !cur_full);
+                        notify_ime_refresh();
+                    });
+                add_check_item(
+                    SelectZhEn(L"中文标点", L"Chinese punctuation"),
+                    cur_zh_punct,
+                    [target_hwnd, cur_zh_punct, notify_ime_refresh]() {
+                        (void)os::SetForegroundImeChinesePunctuation(target_hwnd, !cur_zh_punct);
+                        notify_ime_refresh();
+                    });
+            }
+
+            if (input_snap.enabled_profiles.size() >= 2u) {
+                add_sep();
+                const LANGID cur_lang = (ime_status.current_hkl != nullptr)
+                    ? LOWORD(reinterpret_cast<ULONG_PTR>(ime_status.current_hkl))
+                    : 0u;
+                const WORD cur_dev = (ime_status.current_hkl != nullptr)
+                    ? HIWORD(reinterpret_cast<ULONG_PTR>(ime_status.current_hkl))
+                    : 0u;
+                for (const auto& prof : input_snap.enabled_profiles) {
+                    bool is_active_prof = false;
+                    if (ime_status.has_active_tip && !ime_status.active_profile_id.empty()) {
+                        is_active_prof = prof.is_ime &&
+                            (::_wcsicmp(prof.id.c_str(), ime_status.active_profile_id.c_str()) == 0);
+                    } else if (!prof.is_ime && cur_lang != 0u && prof.lang_id == cur_lang) {
+                        const size_t colon = prof.id.find(L':');
+                        if (colon != std::wstring::npos && prof.id.size() >= colon + 9u) {
+                            const WORD klid_low16 = static_cast<WORD>(
+                                std::wcstoul(prof.id.c_str() + colon + 1u, nullptr, 16) & 0xFFFFu);
+                            is_active_prof = (cur_dev == klid_low16) || (cur_dev == 0u);
+                        } else {
+                            is_active_prof = true;
+                        }
+                    } else if (!ime_status.has_active_tip && ime_status.is_chinese_ime &&
+                               prof.is_ime && cur_lang != 0u && prof.lang_id == cur_lang) {
+                        // Fallback when per-app input prevented TSF session TIP query
+                        is_active_prof = true;
+                    }
+                    add_check_item(
+                        prof.display_name,
+                        is_active_prof,
+                        [target_hwnd, prof, notify_ime_refresh]() {
+                            (void)os::SwitchForegroundToInputProfile(target_hwnd, prof);
+                            notify_ime_refresh();
+                        });
+                }
+            }
+
+            add_sep();
+            add_item(
+                SelectZhEn(L"语言与输入设置", L"Language & input settings"),
+                core::FluentIconGlyph::Settings,
+                [this, monitor]() {
+                    if (ctx_.eventBus != nullptr) {
+                        events::RequestToggleFlyoutEvent ev{};
+                        ev.target = events::FlyoutKind::SettingsDialog;
+                        ev.mode = events::FlyoutToggleMode::OpenOnly;
+                        ev.anchorMonitor = monitor;
+                        ev.settingsTab = events::SettingsTargetTab::System;
+                        ctx_.eventBus->Publish(ev);
+                    }
+                });
+            add_item(
+                SelectZhEn(L"切换快捷键", L"Input hotkeys"),
+                core::FluentIconGlyph::Keyboard,
+                []() { os::LaunchAdvancedKeySettings(); });
+            break;
+        }
     }
 
     if (items_.empty()) {

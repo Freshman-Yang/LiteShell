@@ -948,21 +948,36 @@ void ShellHostApp::ScheduleTabletPostureCheck() noexcept {
 
 void ShellHostApp::EvaluateTabletPosture(bool force) noexcept {
     const bool is_tablet = ime_compat::IsTabletPosture();
-    if (!force && has_evaluated_posture_ && is_tablet == is_tablet_posture_) {
+    const std::string tk_mode = config_center_.GetConfig().taskbar.touch_keyboard_icon;
+    const std::string prev_tk_mode = applied_touch_keyboard_mode_;
+    const bool allow_auto_tabtip = is_tablet && (tk_mode != "never");
+    const bool force_cleanup = !allow_auto_tabtip &&
+        ((prev_tk_mode == "always" && tk_mode != "always") ||
+         (tk_mode == "never" && prev_tk_mode != "never"));
+    const bool posture_changed = !has_evaluated_posture_ || (is_tablet != is_tablet_posture_);
+    const bool tabtip_policy_changed =
+        !has_evaluated_posture_ || (allow_auto_tabtip != applied_touch_keyboard_auto_) || force_cleanup;
+    applied_touch_keyboard_mode_ = tk_mode;
+    if (!force && !posture_changed && !tabtip_policy_changed) {
         return;
     }
     is_tablet_posture_ = is_tablet;
+    applied_touch_keyboard_auto_ = allow_auto_tabtip;
     has_evaluated_posture_ = true;
 
-    const uint64_t gen = posture_apply_gen_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-    thread_pool_.PostSta([this, is_tablet, gen]() noexcept {
-        if (posture_apply_gen_.load(std::memory_order_acquire) != gen) {
-            return;
-        }
-        ime_compat::ApplyTouchKeyboardPosture(is_tablet, HKEY_CURRENT_USER);
-    });
+    if (force || tabtip_policy_changed) {
+        const uint64_t gen = posture_apply_gen_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        thread_pool_.PostSta([this, allow_auto_tabtip, gen]() noexcept {
+            if (posture_apply_gen_.load(std::memory_order_acquire) != gen) {
+                return;
+            }
+            ime_compat::ApplyTouchKeyboardPosture(allow_auto_tabtip, HKEY_CURRENT_USER);
+        });
+    }
 
-    event_bus_.Publish(events::TabletPostureChangedEvent{is_tablet});
+    if (force || posture_changed) {
+        event_bus_.Publish(events::TabletPostureChangedEvent{is_tablet});
+    }
 }
 
 std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
@@ -1216,6 +1231,10 @@ void ShellHostApp::OnConfigReloaded(ConfigReloadDomain domain_mask) {
             vis_mode,
             static_cast<float>(app_cfg.taskbar.height_dip),
             static_cast<float>(app_cfg.taskbar.half_hidden_height_dip));
+
+        if (app_cfg.taskbar.touch_keyboard_icon != applied_touch_keyboard_mode_) {
+            EvaluateTabletPosture(false);
+        }
     }
 
     for (auto& mod : modules_) {

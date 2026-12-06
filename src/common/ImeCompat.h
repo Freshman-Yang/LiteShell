@@ -1267,6 +1267,49 @@ inline bool RestoreManagedEntriesAtRoot(
 
 } // namespace detail
 
+namespace detail {
+
+// Applies reversible HKCU Win10 classic TabTip compat flags so TabTip.exe uses tabskb.dll
+// instead of Explorer-dependent XAML Island TextInputHost.exe.
+inline bool ApplyClassicTabTipCompatFlags(
+    HKEY user_root,
+    bool enable_auto_invoke) noexcept {
+    bool compat_flags_changed = false;
+    compat_flags_changed |= SnapshotAndSetRegDword(
+        user_root, L"TK_InputPreload", kMicrosoftInputSubKey,
+        L"IsInputAppPreloadEnabled", nullptr, 0u);
+    compat_flags_changed |= SnapshotAndSetRegString(
+        user_root, L"TK_InputAppId", kMicrosoftInputSubKey,
+        L"InputAppId", L"Disabled");
+    compat_flags_changed |= SnapshotAndSetRegDword(
+        user_root, L"TK_TouchKbdNoXaml", kTouchKeyboardSubKey,
+        L"DisableXamlIslandExperience", nullptr, 1u);
+    compat_flags_changed |= SnapshotAndSetRegDword(
+        user_root, L"TK_TouchKbdNoNew", kTouchKeyboardSubKey,
+        L"DisableNewKeyboardExperience", nullptr, 1u);
+    compat_flags_changed |= SnapshotAndSetRegDword(
+        user_root, L"TK_TabTipNoXaml", kTabletTipSubKey,
+        L"DisableXamlIslandExperience", nullptr, 1u);
+    compat_flags_changed |= SnapshotAndSetRegDword(
+        user_root, L"TK_TabTipNoNew", kTabletTipSubKey,
+        L"DisableNewKeyboardExperience", nullptr, 1u);
+
+    if (enable_auto_invoke) {
+        (void)SnapshotAndSetRegDword(
+            user_root, L"TK_AutoInvoke", kTabletTipSubKey,
+            L"EnableDesktopModeAutoInvoke", nullptr, 1u);
+        (void)SnapshotAndSetRegDword(
+            user_root, L"TK_TapInvoke", kTabletTipSubKey,
+            L"TouchKeyboardTapInvoke", nullptr, 2u);
+    }
+    (void)SnapshotAndSetRegDword(
+        user_root, L"TK_TipbandVis", kTabletTipSubKey,
+        L"TipbandDesiredVisibility", nullptr, 1u);
+    return compat_flags_changed;
+}
+
+} // namespace detail
+
 // Pure-HKCU reversible Win10 classic Touch Keyboard posture management:
 // - Tablet posture (NO usable physical keyboard): snapshots and applies HKCU classic TabTip flags
 //   and ensures TabTip.exe is running with tabskb.dll.
@@ -1288,35 +1331,7 @@ inline void ApplyTouchKeyboardPosture(
         return;
     }
 
-    bool compat_flags_changed = false;
-    compat_flags_changed |= detail::SnapshotAndSetRegDword(
-        user_root, L"TK_InputPreload", detail::kMicrosoftInputSubKey,
-        L"IsInputAppPreloadEnabled", nullptr, 0u);
-    compat_flags_changed |= detail::SnapshotAndSetRegString(
-        user_root, L"TK_InputAppId", detail::kMicrosoftInputSubKey,
-        L"InputAppId", L"Disabled");
-    compat_flags_changed |= detail::SnapshotAndSetRegDword(
-        user_root, L"TK_TouchKbdNoXaml", detail::kTouchKeyboardSubKey,
-        L"DisableXamlIslandExperience", nullptr, 1u);
-    compat_flags_changed |= detail::SnapshotAndSetRegDword(
-        user_root, L"TK_TouchKbdNoNew", detail::kTouchKeyboardSubKey,
-        L"DisableNewKeyboardExperience", nullptr, 1u);
-    compat_flags_changed |= detail::SnapshotAndSetRegDword(
-        user_root, L"TK_TabTipNoXaml", detail::kTabletTipSubKey,
-        L"DisableXamlIslandExperience", nullptr, 1u);
-    compat_flags_changed |= detail::SnapshotAndSetRegDword(
-        user_root, L"TK_TabTipNoNew", detail::kTabletTipSubKey,
-        L"DisableNewKeyboardExperience", nullptr, 1u);
-
-    (void)detail::SnapshotAndSetRegDword(
-        user_root, L"TK_AutoInvoke", detail::kTabletTipSubKey,
-        L"EnableDesktopModeAutoInvoke", nullptr, 1u);
-    (void)detail::SnapshotAndSetRegDword(
-        user_root, L"TK_TapInvoke", detail::kTabletTipSubKey,
-        L"TouchKeyboardTapInvoke", nullptr, 2u);
-    (void)detail::SnapshotAndSetRegDword(
-        user_root, L"TK_TipbandVis", detail::kTabletTipSubKey,
-        L"TipbandDesiredVisibility", nullptr, 1u);
+    const bool compat_flags_changed = detail::ApplyClassicTabTipCompatFlags(user_root, true);
 
     if (user_root == HKEY_CURRENT_USER) {
         const bool running = detail::IsProcessRunningInCurrentSession(L"TabTip.exe");
@@ -1331,10 +1346,21 @@ inline void ApplyTouchKeyboardPosture(
     }
 }
 
-// Manually toggles the system touch keyboard via ITipInvocation::Toggle, launching TabTip.exe first if needed.
+// Manually toggles the system touch keyboard via ITipInvocation::Toggle, applying classic TabTip
+// compat flags and launching TabTip.exe on demand if needed (zero resident footprint on desktop).
 inline void ToggleTouchKeyboard() noexcept {
     bool just_launched = false;
-    if (!detail::IsProcessRunningInCurrentSession(L"TabTip.exe")) {
+    const bool was_running = detail::IsProcessRunningInCurrentSession(L"TabTip.exe");
+    bool compat_flags_changed = false;
+    if (!IsExternalTouchImeManagerActive()) {
+        compat_flags_changed = detail::ApplyClassicTabTipCompatFlags(HKEY_CURRENT_USER, false);
+    }
+    if (was_running && compat_flags_changed) {
+        detail::TerminateProcessesInCurrentSession(L"TabTip.exe");
+        detail::TerminateProcessesInCurrentSession(L"TabTip32.exe");
+        ::Sleep(200);
+    }
+    if (!was_running || compat_flags_changed) {
         if (detail::LaunchTabTipHidden()) {
             just_launched = true;
             for (int i = 0; i < 12; ++i) {
