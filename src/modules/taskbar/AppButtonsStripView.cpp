@@ -650,9 +650,17 @@ void AppButtonsStripView::InvokeAppSlotLeftClick(
         return;
     }
 
-    const TaskbarAppGroup& group = groups_[index];
+    // Copy the target group and slot rect before ClearGroupFlash: clearing an active flash
+    // synchronously triggers WindowTracker::NotifyGroupsChanged() -> UpdateGroups(), which
+    // replaces groups_ and invalidates any reference into it.
+    TaskbarAppGroup group = groups_[index];
+    const RectI slot_screen_rc = GetAppButtonScreenRect(index);
     if (window_tracker_) {
         window_tracker_->ClearGroupFlash(group.group_key);
+    }
+    group.has_flashing_window = false;
+    for (auto& inst : group.instances) {
+        inst.is_flashing = false;
     }
 
     const bool shift_held = ui::HasKeyModifier(modifiers, ui::KeyModifiers::Shift);
@@ -706,7 +714,7 @@ void AppButtonsStripView::InvokeAppSlotLeftClick(
 
     // Left-Click on multi-instance group: immediately pop up / pin open the Thumbnail Peek Flyout
     if (thumbnail_peek_cb_) {
-        thumbnail_peek_cb_(group, GetAppButtonScreenRect(index), true);
+        thumbnail_peek_cb_(group, slot_screen_rc, true);
     } else {
         // Fallback when ThumbnailPeekFlyout (Part B) is not yet bound: cycle MRU
         const HWND next_hwnd = group.GetNextMruWindow(::GetForegroundWindow());
