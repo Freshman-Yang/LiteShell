@@ -28,6 +28,7 @@ enum class ZipOpenError : uint8_t {
     FileNotFound = 2,
     AccessDenied = 3,
     IoError = 4,
+    NotADirectory = 5,
 };
 
 class ZipArchiveReader {

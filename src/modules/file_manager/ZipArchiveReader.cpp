@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/ZipArchiveReader.h"
+#include "os/system/FileSystemUtils.h"
 
 #include <algorithm>
 #include <array>
@@ -937,7 +938,9 @@ std::optional<ZipVirtualPath> ZipArchiveReader::SplitZipVirtualPath(std::wstring
         const std::wstring_view candidate(clean.data(), seg_end);
         if (EndsWithZipIcase(candidate)) {
             std::wstring candidate_str(candidate);
-            const DWORD attrs = ::GetFileAttributesW(candidate_str.c_str());
+            const std::wstring ext_candidate =
+                os::FileSystemUtils::ToExtendedLengthPath(candidate_str);
+            const DWORD attrs = ::GetFileAttributesW(ext_candidate.c_str());
             if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
                 ZipVirtualPath result;
                 result.archive_path = std::move(candidate_str);
@@ -970,8 +973,10 @@ bool ZipArchiveReader::ListDirectory(
         *out_win32_error = 0;
     }
 
+    const std::wstring ext_archive =
+        os::FileSystemUtils::ToExtendedLengthPath(archive_path);
     ScopedFileHandle h_zip(::CreateFileW(
-        archive_path.c_str(),
+        ext_archive.c_str(),
         GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
@@ -1032,6 +1037,9 @@ bool ZipArchiveReader::ListDirectory(
     const std::wstring norm_prefix = NormalizeInnerPath(inner_dir);
     const std::wstring prefix_lower = ToLowerCopy(norm_prefix);
 
+    bool matched_dir = norm_prefix.empty();
+    bool matched_file = false;
+
     std::unordered_map<std::wstring, size_t> seen_child_index;
     seen_child_index.reserve(64);
 
@@ -1040,6 +1048,14 @@ bool ZipArchiveReader::ListDirectory(
         if (prefix_lower.empty()) {
             rest = entry.norm_path;
         } else {
+            if (EqualsIcase(entry.norm_path, norm_prefix)) {
+                if (entry.is_directory) {
+                    matched_dir = true;
+                } else {
+                    matched_file = true;
+                }
+                continue;
+            }
             if (entry.norm_path.size() <= norm_prefix.size() + 1) {
                 continue;
             }
@@ -1049,6 +1065,7 @@ bool ZipArchiveReader::ListDirectory(
             if (!EqualsIcase(std::wstring_view(entry.norm_path).substr(0, norm_prefix.size()), norm_prefix)) {
                 continue;
             }
+            matched_dir = true;
             rest = std::wstring_view(entry.norm_path).substr(norm_prefix.size() + 1);
         }
 
@@ -1091,6 +1108,13 @@ bool ZipArchiveReader::ListDirectory(
         }
     }
 
+    if (!matched_dir) {
+        if (out_error != nullptr) {
+            *out_error = matched_file ? ZipOpenError::NotADirectory : ZipOpenError::FileNotFound;
+        }
+        return false;
+    }
+
     return true;
 }
 
@@ -1099,8 +1123,10 @@ bool ZipArchiveReader::ExtractToDirectory(
     std::wstring_view inner_target,
     const std::wstring& dest_root,
     bool preserve_target_name) {
+    const std::wstring ext_archive =
+        os::FileSystemUtils::ToExtendedLengthPath(archive_path);
     ScopedFileHandle h_zip(::CreateFileW(
-        archive_path.c_str(),
+        ext_archive.c_str(),
         GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
@@ -1183,8 +1209,10 @@ std::wstring ZipArchiveReader::ExtractVirtualFileToTemp(
         return {};
     }
 
+    const std::wstring ext_archive =
+        os::FileSystemUtils::ToExtendedLengthPath(archive_path);
     ScopedFileHandle h_zip(::CreateFileW(
-        archive_path.c_str(),
+        ext_archive.c_str(),
         GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
@@ -1225,7 +1253,7 @@ std::wstring ZipArchiveReader::ExtractVirtualFileToTemp(
 
     WIN32_FILE_ATTRIBUTE_DATA fad{};
     uint64_t mtime = 0;
-    if (::GetFileAttributesExW(archive_path.c_str(), GetFileExInfoStandard, &fad)) {
+    if (::GetFileAttributesExW(ext_archive.c_str(), GetFileExInfoStandard, &fad)) {
         mtime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32U) |
                 static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
     }

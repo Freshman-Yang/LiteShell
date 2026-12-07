@@ -1323,6 +1323,7 @@ void DirectoryEnumerator::ExecuteScanOnMta(
         StopDirectoryWatcher();
         if (!ok) {
             snapshot->win32_error_code = static_cast<int32_t>(zip_win32_err);
+            snapshot->is_read_only_volume = true;
             switch (zip_err) {
                 case ZipOpenError::InvalidArchive:
                     snapshot->status = EnumerationStatus::InvalidArchive;
@@ -1332,6 +1333,9 @@ void DirectoryEnumerator::ExecuteScanOnMta(
                     break;
                 case ZipOpenError::AccessDenied:
                     snapshot->status = EnumerationStatus::AccessDenied;
+                    break;
+                case ZipOpenError::NotADirectory:
+                    snapshot->status = EnumerationStatus::NotADirectory;
                     break;
                 default:
                     snapshot->status = EnumerationStatus::IoError;
@@ -1449,11 +1453,41 @@ void DirectoryEnumerator::ExecuteScanOnMta(
                 lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
                 return;
             }
+            // Empty root directories (e.g. FAT32/exFAT/VHD roots with no "."/".." entries)
+            // return ERROR_FILE_NOT_FOUND from FindFirstFileExW("X:\*") even though the
+            // directory exists and is accessible.
+            if (err == ERROR_FILE_NOT_FOUND) {
+                const DWORD dir_attrs = ::GetFileAttributesW(extended_dir.c_str());
+                if (dir_attrs != INVALID_FILE_ATTRIBUTES &&
+                    (dir_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    snapshot->status = EnumerationStatus::Empty;
+                    snapshot->win32_error_code = 0;
+                    if (!is_incremental_update) {
+                        StartDirectoryWatcher(folder_path, request_token);
+                    }
+                    deliver_to_main(snapshot);
+                    return;
+                }
+            }
             StopDirectoryWatcher();
             snapshot->win32_error_code = static_cast<int32_t>(err);
-            if (err == ERROR_ACCESS_DENIED || err == ERROR_PRIVILEGE_NOT_HELD) {
+            snapshot->is_read_only_volume = true;
+            if (err == ERROR_ACCESS_DENIED ||
+                err == ERROR_PRIVILEGE_NOT_HELD ||
+                err == ERROR_LOGON_FAILURE ||
+                err == ERROR_INVALID_PASSWORD) {
                 snapshot->status = EnumerationStatus::AccessDenied;
-            } else if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            } else if (err == ERROR_DIRECTORY) {
+                snapshot->status = EnumerationStatus::NotADirectory;
+            } else if (err == ERROR_FILE_NOT_FOUND ||
+                       err == ERROR_PATH_NOT_FOUND ||
+                       err == ERROR_INVALID_DRIVE ||
+                       err == ERROR_INVALID_NAME ||
+                       err == ERROR_BAD_PATHNAME ||
+                       err == ERROR_FILENAME_EXCED_RANGE ||
+                       err == ERROR_BAD_NETPATH ||
+                       err == ERROR_BAD_NET_NAME ||
+                       err == ERROR_DEV_NOT_EXIST) {
                 snapshot->status = EnumerationStatus::PathNotFound;
             } else {
                 snapshot->status = EnumerationStatus::IoError;

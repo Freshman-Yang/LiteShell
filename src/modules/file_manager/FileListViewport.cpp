@@ -1144,7 +1144,8 @@ void FileListViewport::BindSnapshot(
         btn_request_admin_->SetVisible(
             snapshot_ &&
             snapshot_->status == EnumerationStatus::AccessDenied &&
-            !snapshot_->is_zip_archive_view);
+            !snapshot_->is_zip_archive_view &&
+            !shell_view::NativeContextMenuHost::IsNetworkUncPath(snapshot_->folder_path));
     }
 
     if (!is_incremental) {
@@ -1728,6 +1729,12 @@ void FileListViewport::OnPaintOverlay(const ui::PaintContext& ctx) {
                 : ZhUiC(L"无法打开此压缩包，文件无效或已损坏");
             hint_glyph = FluentIconGlyph::ErrorBadge;
             glyph_role = ThemeBrushRole::Danger;
+        } else if (snapshot_ && snapshot_->status == EnumerationStatus::NotADirectory) {
+            hint_text = is_en
+                ? L"The specified path is not a folder."
+                : ZhUiC(L"指定的路径不是文件夹");
+            hint_glyph = FluentIconGlyph::ErrorBadge;
+            glyph_role = ThemeBrushRole::Danger;
         } else if (snapshot_ && snapshot_->status == EnumerationStatus::PathNotFound) {
             hint_text = is_en ? L"The specified folder does not exist." : ZhUiC(L"无法找到指定的路径");
             hint_glyph = FluentIconGlyph::ErrorBadge;
@@ -1765,7 +1772,8 @@ void FileListViewport::OnPaintOverlay(const ui::PaintContext& ctx) {
         if (!hint_text.empty() && local.Width() > 64.0f && local.Height() > 80.0f) {
             const float center_y = (snapshot_ &&
                                     snapshot_->status == EnumerationStatus::AccessDenied &&
-                                    !snapshot_->is_zip_archive_view)
+                                    !snapshot_->is_zip_archive_view &&
+                                    !shell_view::NativeContextMenuHost::IsNetworkUncPath(snapshot_->folder_path))
                 ? (local.Height() * 0.5f - 28.0f)
                 : (local.Height() * 0.5f);
             const RectF glyph_rc = RectF::FromXYWH(

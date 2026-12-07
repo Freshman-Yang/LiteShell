@@ -213,6 +213,7 @@ private:
 
     void OnActiveTabSwitched(const ExplorerTabState& active_tab, bool restore_viewport_anchor);
     void HandleNavigationRequest(const std::wstring& target_path, SidebarOpenDisposition disposition);
+    void HandleAddressBarSubmit(const std::wstring& target_path);
     void ApplyFolderSortOrder(shell_view::ShellSortField field, bool ascending);
     void OpenToolbarActionsMenu(const ui::PopupMenuPlacement& placement);
     void ShowPropertiesForActiveView();
@@ -232,6 +233,7 @@ private:
 
     inline static std::atomic<int32_t> s_open_explorer_windows_{0};
     std::shared_ptr<std::atomic<bool>> alive_token_ = std::make_shared<std::atomic<bool>>(true);
+    std::atomic<uint64_t> address_submit_token_{0};
     bool is_closed_ = false;
     bool counted_open_window_ = false;
     uint64_t state_dirty_listener_id_ = 0;

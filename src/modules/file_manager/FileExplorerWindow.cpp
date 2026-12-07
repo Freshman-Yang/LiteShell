@@ -9,8 +9,10 @@
 #include "common/Hash.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
+#include "os/system/ProcessLauncher.h"
 #include "os/window/ShellHooks.h"
 #include "shell_view/FileOperationEngine.h"
+#include "shell_view/IconExtractionPipeline.h"
 #include "shell_view/NativeContextMenuHost.h"
 #include "ui/controls/PopupMenuWindow.h"
 #include <cwctype>
@@ -1253,6 +1255,9 @@ void FileExplorerWindow::BuildUiTree() {
     address_bar_->SetOnNavigateNewTabRequested([this](const std::wstring& path) {
         HandleNavigationRequest(path, SidebarOpenDisposition::NewBackgroundTab);
     });
+    address_bar_->SetOnAddressSubmitted([this](const std::wstring& path) {
+        HandleAddressBarSubmit(path);
+    });
     address_bar_->SetOnActionsClicked([this](const ui::PopupMenuPlacement& placement) {
         OpenToolbarActionsMenu(placement);
     });
@@ -2246,6 +2251,7 @@ void FileExplorerWindow::HandleNavigationRequest(
     if (target_path.empty()) {
         return;
     }
+    address_submit_token_.fetch_add(1, std::memory_order_acq_rel);
     if (disposition == SidebarOpenDisposition::NewWindow) {
         if (on_open_new_window_) {
             on_open_new_window_(target_path, std::nullopt);
@@ -2266,6 +2272,211 @@ void FileExplorerWindow::HandleNavigationRequest(
     }
     if (tab_bar_) {
         tab_bar_->NavigateActiveTabTo(target_path);
+    }
+}
+
+void FileExplorerWindow::HandleAddressBarSubmit(const std::wstring& target_path) {
+    if (target_path.empty()) {
+        return;
+    }
+    if (target_path.starts_with(L"shell:") || target_path.starts_with(L"::{")) {
+        HandleNavigationRequest(target_path, SidebarOpenDisposition::CurrentTab);
+        return;
+    }
+
+    const uint64_t token = address_submit_token_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const auto alive = alive_token_;
+    core::EventBus* const ev_bus = host_ctx_.eventBus;
+    shell_view::DesktopNamespaceModel* const desktop_model = host_ctx_.desktopModel;
+
+    os::FolderViewSortField sort_field = os::FolderViewSortField::Name;
+    bool sort_asc = true;
+    if (const auto snap = file_list_viewport_ ? file_list_viewport_->GetSnapshot() : nullptr) {
+        sort_asc = snap->sort_ascending;
+        switch (snap->sort_field) {
+            case shell_view::ShellSortField::Size:
+                sort_field = os::FolderViewSortField::Size;
+                break;
+            case shell_view::ShellSortField::ItemType:
+                sort_field = os::FolderViewSortField::ItemType;
+                break;
+            case shell_view::ShellSortField::DateModified:
+                sort_field = os::FolderViewSortField::DateModified;
+                break;
+            case shell_view::ShellSortField::DateAdded:
+                sort_field = os::FolderViewSortField::DateCreated;
+                break;
+            default:
+                sort_field = os::FolderViewSortField::Name;
+                break;
+        }
+    }
+
+    auto post_navigate = [this, alive, ev_bus, token](std::wstring nav_path) {
+        auto task = [this, alive, token, nav_path = std::move(nav_path)]() {
+            if (!alive || !alive->load(std::memory_order_acquire) || is_closed_ ||
+                address_submit_token_.load(std::memory_order_acquire) != token) {
+                return;
+            }
+            HandleNavigationRequest(nav_path, SidebarOpenDisposition::CurrentTab);
+        };
+        if (ev_bus != nullptr && !ev_bus->IsMainThread()) {
+            ev_bus->PostCallbackToMainThread(std::move(task));
+        } else {
+            task();
+        }
+    };
+
+    auto post_open_virtual_or_shortcut = [this, alive, ev_bus, desktop_model](std::wstring sc_path) {
+        auto task = [this, alive, desktop_model, sc_path = std::move(sc_path)]() {
+            if (!alive || !alive->load(std::memory_order_acquire) || is_closed_) {
+                return;
+            }
+            if (desktop_model != nullptr) {
+                (void)desktop_model->OpenPathOrVirtualNode(sc_path, false);
+            } else {
+                os::LaunchRequest req{};
+                req.target = sc_path;
+                req.kind = os::LaunchTargetKind::Win32App;
+                os::ProcessLauncher::LaunchAsync(std::move(req));
+            }
+        };
+        if (ev_bus != nullptr && !ev_bus->IsMainThread()) {
+            ev_bus->PostCallbackToMainThread(std::move(task));
+        } else {
+            task();
+        }
+    };
+
+    auto is_virtual_nav_path = [](std::wstring_view p) noexcept -> bool {
+        return p == shell_view::kVirtualPathThisPc ||
+               p == shell_view::kClsidThisPc ||
+               p == shell_view::kVirtualPathRecycleBin ||
+               p == shell_view::kClsidRecycleBin ||
+               p == shell_view::kVirtualPathDesktop ||
+               p == shell_view::kVirtualPathNetwork ||
+               p == shell_view::kClsidNetwork;
+    };
+
+    auto work = [alive,
+                 path = target_path,
+                 sort_field,
+                 sort_asc,
+                 post_navigate = std::move(post_navigate),
+                 post_open_virtual_or_shortcut = std::move(post_open_virtual_or_shortcut),
+                 is_virtual_nav_path]() mutable {
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return;
+        }
+
+        const std::wstring ext_path = os::FileSystemUtils::ToExtendedLengthPath(path);
+        const DWORD attrs = ::GetFileAttributesW(ext_path.c_str());
+
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+            if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                post_navigate(std::move(path));
+                return;
+            }
+
+            // Existing regular file
+            if (ZipArchiveReader::HasZipExtension(path) &&
+                ZipArchiveReader::ShouldBrowseZipInLiteShell()) {
+                post_navigate(std::move(path));
+                return;
+            }
+
+            std::wstring lower_ext;
+            const size_t dot = path.find_last_of(L'.');
+            const size_t sep = path.find_last_of(L"\\/");
+            if (dot != std::wstring::npos && (sep == std::wstring::npos || dot > sep)) {
+                lower_ext = path.substr(dot);
+                for (wchar_t& ch : lower_ext) {
+                    ch = static_cast<wchar_t>(std::towlower(ch));
+                }
+            }
+
+            if (lower_ext == L".url") {
+                post_open_virtual_or_shortcut(std::move(path));
+                return;
+            }
+
+            if (lower_ext == L".lnk") {
+                shell_view::ParsedBinaryLnk parsed{};
+                const bool parsed_ok =
+                    shell_view::IconExtractionPipeline::ParseLnkBinaryInMemory(path, parsed);
+                if (parsed_ok && parsed.target_is_remote) {
+                    // Delegate remote .lnk to UI-thread MOTW confirmation flow.
+                    post_open_virtual_or_shortcut(std::move(path));
+                    return;
+                }
+                if (parsed_ok && !parsed.aumid.empty() && !parsed.run_as_admin) {
+                    os::ProcessLauncher::LaunchUwpByAumidAsync(parsed.aumid, parsed.arguments);
+                    return;
+                }
+                if (parsed_ok && parsed.arguments.empty() && !parsed.run_as_admin &&
+                    !parsed.target_path.empty()) {
+                    const std::wstring expanded_target =
+                        os::ProcessLauncher::ExpandEnvStrings(parsed.target_path);
+                    if (is_virtual_nav_path(expanded_target)) {
+                        post_navigate(expanded_target);
+                        return;
+                    }
+                    const std::wstring ext_target =
+                        os::FileSystemUtils::ToExtendedLengthPath(expanded_target);
+                    const DWORD target_attrs = ::GetFileAttributesW(ext_target.c_str());
+                    if (target_attrs != INVALID_FILE_ATTRIBUTES) {
+                        const bool target_is_dir = (target_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                        const bool target_is_zip =
+                            !target_is_dir &&
+                            ZipArchiveReader::HasZipExtension(expanded_target) &&
+                            ZipArchiveReader::ShouldBrowseZipInLiteShell();
+                        if (target_is_dir || target_is_zip) {
+                            post_navigate(
+                                os::FileSystemUtils::StripExtendedLengthPrefix(expanded_target));
+                            return;
+                        }
+                    }
+                }
+            }
+
+            os::LaunchRequest req{};
+            req.target = path;
+            req.working_dir = std::filesystem::path(path).parent_path().wstring();
+            req.kind = os::LaunchTargetKind::Win32App;
+            req.folder_sort_field = sort_field;
+            req.folder_sort_ascending = sort_asc;
+            (void)os::ProcessLauncher::LaunchSync(req);
+            return;
+        }
+
+        // Virtual file path inside a .zip archive (e.g. C:\foo.zip\dir\readme.txt):
+        // extract to temp and open directly instead of navigating as a folder.
+        if (const auto zip_split = ZipArchiveReader::SplitZipVirtualPath(path);
+            zip_split.has_value() && !zip_split->inner_path.empty()) {
+            const std::wstring extracted = ZipArchiveReader::ExtractVirtualFileToTemp(
+                zip_split->archive_path, zip_split->inner_path);
+            if (!extracted.empty()) {
+                os::LaunchRequest req{};
+                req.target = extracted;
+                req.working_dir = std::filesystem::path(extracted).parent_path().wstring();
+                req.kind = os::LaunchTargetKind::Win32App;
+                req.folder_sort_field = sort_field;
+                req.folder_sort_ascending = sort_asc;
+                (void)os::ProcessLauncher::LaunchSync(req);
+                return;
+            }
+        }
+
+        // Non-existent path, SMB path requiring auth, optical drive not ready,
+        // invalid archive, or ZIP inner directory -> navigate so DirectoryEnumerator
+        // handles authentication or presents the accurate error state.
+        post_navigate(std::move(path));
+    };
+
+    if (host_ctx_.threadPool != nullptr && host_ctx_.threadPool->IsRunning()) {
+        host_ctx_.threadPool->SubmitMta(std::move(work));
+    } else {
+        std::thread(std::move(work)).detach();
     }
 }
 

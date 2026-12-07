@@ -64,16 +64,6 @@ namespace {
     return work_dir;
 }
 
-[[nodiscard]] bool HasArchiveFileExtension(std::wstring_view path) {
-    const size_t dot = path.find_last_of(L'.');
-    const size_t sep = path.find_last_of(L"\\/");
-    if (dot == std::wstring_view::npos || (sep != std::wstring_view::npos && dot < sep)) {
-        return false;
-    }
-    const std::wstring ext = ToLowerWide(path.substr(dot));
-    return ext == L".zip" || ext == L".7z" || ext == L".rar";
-}
-
 [[nodiscard]] bool StartsWithCaseInsensitiveAsciiW(
     std::wstring_view str,
     std::wstring_view prefix) noexcept {
@@ -81,6 +71,76 @@ namespace {
         return false;
     }
     return EqualsCaseInsensitiveAsciiW(str.substr(0, prefix.size()), prefix);
+}
+
+[[nodiscard]] bool IsExternalAddressUri(std::wstring_view path) noexcept {
+    const size_t colon = path.find(L':');
+    if (colon == std::wstring_view::npos || colon < 2) {
+        return false;
+    }
+    const std::wstring_view scheme = path.substr(0, colon);
+    if (!((scheme[0] >= L'a' && scheme[0] <= L'z') || (scheme[0] >= L'A' && scheme[0] <= L'Z'))) {
+        return false;
+    }
+    for (wchar_t ch : scheme) {
+        const bool ok = (ch >= L'a' && ch <= L'z') ||
+                        (ch >= L'A' && ch <= L'Z') ||
+                        (ch >= L'0' && ch <= L'9') ||
+                        ch == L'+' || ch == L'-' || ch == L'.';
+        if (!ok) {
+            return false;
+        }
+    }
+    if (EqualsCaseInsensitiveAsciiW(scheme, L"shell") ||
+        EqualsCaseInsensitiveAsciiW(scheme, L"file")) {
+        return false;
+    }
+    if (colon + 2 < path.size() && path[colon + 1] == L'/' && path[colon + 2] == L'/') {
+        return true;
+    }
+    return EqualsCaseInsensitiveAsciiW(scheme, L"ms-settings") ||
+           EqualsCaseInsensitiveAsciiW(scheme, L"ms-windows-store") ||
+           EqualsCaseInsensitiveAsciiW(scheme, L"mailto") ||
+           EqualsCaseInsensitiveAsciiW(scheme, L"microsoft-edge") ||
+           EqualsCaseInsensitiveAsciiW(scheme, L"tel");
+}
+
+[[nodiscard]] std::wstring ResolveCurrentPhysicalBaseDir(std::wstring_view current_path) {
+    if (current_path == shell_view::kVirtualPathDesktop) {
+        PWSTR desk_ptr = nullptr;
+        if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_Desktop, KF_FLAG_DEFAULT, nullptr, &desk_ptr)) &&
+            desk_ptr != nullptr) {
+            std::wstring resolved(desk_ptr);
+            ::CoTaskMemFree(desk_ptr);
+            if (!resolved.empty()) {
+                return resolved;
+            }
+        }
+        return os::ProcessLauncher::ExpandEnvStrings(L"%USERPROFILE%\\Desktop");
+    }
+    std::wstring base = os::FileSystemUtils::StripExtendedLengthPrefix(current_path);
+    if (base.empty() || base.starts_with(L"shell:") || base.starts_with(L"::{")) {
+        return {};
+    }
+    return base;
+}
+
+[[nodiscard]] bool ContainsDotPathSegment(std::wstring_view path) noexcept {
+    size_t pos = 0;
+    while (pos < path.size()) {
+        const size_t sep = path.find(L'\\', pos);
+        const std::wstring_view seg = (sep == std::wstring_view::npos)
+            ? path.substr(pos)
+            : path.substr(pos, sep - pos);
+        if (seg == L"." || seg == L"..") {
+            return true;
+        }
+        if (sep == std::wstring_view::npos) {
+            break;
+        }
+        pos = sep + 1;
+    }
+    return false;
 }
 
 [[nodiscard]] bool IsExternalShellAddressPath(std::wstring_view raw_path) noexcept {
@@ -1097,10 +1157,27 @@ void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
         if (on_navigate_) on_navigate_(shell_view::kVirtualPathDesktop);
         return;
     }
+    if (lower == L"网络" || lower == L"網路" || lower == L"network" ||
+        lower == L"shell:networkplacesfolder" ||
+        EqualsCaseInsensitiveAsciiW(trimmed, shell_view::kClsidNetwork)) {
+        if (on_navigate_) on_navigate_(shell_view::kVirtualPathNetwork);
+        return;
+    }
 
     // 3. Expand Environment Variables (%appdata%, %temp%, %userprofile%, etc.)
     std::wstring expanded = os::ProcessLauncher::ExpandEnvStrings(trimmed);
-    if (expanded.size() == 2 && expanded[1] == L':') {
+
+    // Convert file:// URLs (e.g. file:///C:/Users/...) into local/UNC paths
+    if (StartsWithCaseInsensitiveAsciiW(expanded, L"file:")) {
+        wchar_t path_buf[4096]{};
+        DWORD path_len = static_cast<DWORD>(std::size(path_buf));
+        if (SUCCEEDED(::PathCreateFromUrlW(expanded.c_str(), path_buf, &path_len, 0)) &&
+            path_len > 0) {
+            expanded.assign(path_buf, path_len);
+        }
+    }
+
+    if (expanded.size() == 2 && std::iswalpha(expanded[0]) && expanded[1] == L':') {
         expanded.push_back(L'\\');
     }
 
@@ -1196,20 +1273,79 @@ void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
         }
     }
 
-    // Browse .zip natively inside LiteShell when enabled; launch non-zip archives externally.
-    if (HasArchiveFileExtension(expanded)) {
-        const bool browse_zip = ZipArchiveReader::HasZipExtension(expanded) &&
-                                ZipArchiveReader::ShouldBrowseZipInLiteShell();
-        if (!browse_zip) {
-            os::LaunchRequest req{};
-            req.target = expanded;
-            req.kind = os::LaunchTargetKind::AutoDetect;
-            os::ProcessLauncher::LaunchAsync(std::move(req));
-            return;
+    // 5. External URI schemes (https://, http://, ms-settings:, etc.)
+    if (IsExternalAddressUri(expanded)) {
+        os::ProcessLauncher::OpenUriAsync(expanded);
+        return;
+    }
+
+    // 6. Normalize separators, resolve relative paths against current folder, and collapse '.'/'..'
+    if (!expanded.starts_with(L"shell:") && !expanded.starts_with(L"::{")) {
+        for (wchar_t& ch : expanded) {
+            if (ch == L'/') {
+                ch = L'\\';
+            }
+        }
+        const bool is_drive_abs =
+            expanded.size() >= 3 && std::iswalpha(expanded[0]) &&
+            expanded[1] == L':' && expanded[2] == L'\\';
+        const bool is_drive_rel =
+            expanded.size() >= 2 && std::iswalpha(expanded[0]) &&
+            expanded[1] == L':' && (expanded.size() == 2 || expanded[2] != L'\\');
+        const bool is_unc = expanded.starts_with(L"\\\\");
+
+        if (!is_drive_abs && !is_unc) {
+            const std::wstring base_dir = ResolveCurrentPhysicalBaseDir(current_path_);
+            if (!base_dir.empty()) {
+                if (is_drive_rel) {
+                    if (expanded.size() == 2) {
+                        expanded.push_back(L'\\');
+                    } else if (base_dir.size() >= 3 &&
+                               std::towupper(base_dir[0]) == std::towupper(expanded[0]) &&
+                               base_dir[1] == L':') {
+                        std::wstring joined = base_dir;
+                        if (!joined.ends_with(L'\\')) {
+                            joined.push_back(L'\\');
+                        }
+                        joined.append(expanded.substr(2));
+                        expanded = std::move(joined);
+                    }
+                } else if (expanded.starts_with(L"\\")) {
+                    if (base_dir.size() >= 2 && std::iswalpha(base_dir[0]) && base_dir[1] == L':') {
+                        expanded = base_dir.substr(0, 2) + expanded;
+                    }
+                } else {
+                    std::wstring joined = base_dir;
+                    if (!joined.ends_with(L'\\')) {
+                        joined.push_back(L'\\');
+                    }
+                    joined.append(expanded);
+                    expanded = std::move(joined);
+                }
+            }
+        }
+
+        const bool is_rooted =
+            (expanded.size() >= 3 && std::iswalpha(expanded[0]) &&
+             expanded[1] == L':' && expanded[2] == L'\\') ||
+            (expanded.starts_with(L"\\\\") && !expanded.starts_with(L"\\\\?\\"));
+        if (is_rooted && ContainsDotPathSegment(expanded)) {
+            const DWORD full_len = ::GetFullPathNameW(expanded.c_str(), 0, nullptr, nullptr);
+            if (full_len > 0 && full_len < 32768) {
+                std::wstring resolved(static_cast<size_t>(full_len), L'\0');
+                const DWORD copied =
+                    ::GetFullPathNameW(expanded.c_str(), full_len, resolved.data(), nullptr);
+                if (copied > 0 && copied < full_len) {
+                    resolved.resize(static_cast<size_t>(copied));
+                    expanded = std::move(resolved);
+                }
+            }
         }
     }
 
-    if (on_navigate_) {
+    if (on_address_submitted_) {
+        on_address_submitted_(expanded);
+    } else if (on_navigate_) {
         on_navigate_(expanded);
     }
 }

@@ -111,6 +111,7 @@ public:
     void SetOnRefreshClicked(SimpleActionCallback cb) { on_refresh_ = std::move(cb); }
     void SetOnNavigateRequested(NavigatePathCallback cb) { on_navigate_ = std::move(cb); }
     void SetOnNavigateNewTabRequested(NavigatePathCallback cb) { on_navigate_new_tab_ = std::move(cb); }
+    void SetOnAddressSubmitted(NavigatePathCallback cb) { on_address_submitted_ = std::move(cb); }
     void SetOnSearchQueryChanged(SearchQueryCallback cb) { on_search_changed_ = std::move(cb); }
     void SetOnPreviewPaneToggled(PreviewToggleCallback cb) { on_preview_toggled_ = std::move(cb); }
     void SetOnActionsClicked(ActionsButtonCallback cb) { on_actions_clicked_ = std::move(cb); }
@@ -189,6 +190,7 @@ private:
     SimpleActionCallback on_refresh_;
     NavigatePathCallback on_navigate_;
     NavigatePathCallback on_navigate_new_tab_;
+    NavigatePathCallback on_address_submitted_;
     SearchQueryCallback on_search_changed_;
     PreviewToggleCallback on_preview_toggled_;
     ActionsButtonCallback on_actions_clicked_;

@@ -63,6 +63,7 @@ enum class EnumerationStatus : uint8_t {
     IoError = 5,
     Cancelled = 6,
     InvalidArchive = 7,
+    NotADirectory = 8,
 };
 
 struct DirectoryEntry {
