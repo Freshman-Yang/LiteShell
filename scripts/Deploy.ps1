@@ -1752,7 +1752,9 @@ function Start-LiteShellInInteractiveSession {
         }
 
         $principal = New-ScheduledTaskPrincipal -UserId $effectiveUser -LogonType Interactive -RunLevel Limited
-        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+        # Priority 4 = NORMAL_PRIORITY_CLASS + IoPriorityNormal + MEMORY_PRIORITY_NORMAL
+        # (Task Scheduler defaults to Priority 7 = BelowNormal + IoLow + MemoryLow, which poisons the shell & all child apps).
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4
 
         Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
         $scheduledTaskRegistered = $true

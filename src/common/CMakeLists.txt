@@ -53,4 +53,5 @@ target_sources(LiteShell.Common
             "${CMAKE_CURRENT_SOURCE_DIR}/I18n.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/ImeCompat.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/Logger.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/ProcessPriority.h"
 )

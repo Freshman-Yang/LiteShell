@@ -1480,7 +1480,8 @@ function Start-ExplorerForInteractiveUser {
     try {
         $action = New-ScheduledTaskAction -Execute $explorerPath -WorkingDirectory $sysRoot
         $principal = New-ScheduledTaskPrincipal -UserId $effectiveUser -LogonType Interactive -RunLevel Limited
-        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+        # Priority 4 = NORMAL_PRIORITY_CLASS + IoPriorityNormal + MEMORY_PRIORITY_NORMAL (avoid default Priority 7).
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4
         Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
         $registeredCmdletTask = $true
         Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
@@ -1537,6 +1538,7 @@ function Start-ExplorerForInteractiveUser {
         $taskDef.Settings.DisallowStartIfOnBatteries = $false
         $taskDef.Settings.StopIfGoingOnBatteries = $false
         $taskDef.Settings.ExecutionTimeLimit = "PT0S"
+        $taskDef.Settings.Priority = 4
 
         $taskDef.Principal.UserId = $effectiveUser
         $taskDef.Principal.LogonType = 3 # TASK_LOGON_INTERACTIVE_TOKEN

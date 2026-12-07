@@ -17,6 +17,7 @@
 
 #include "common/Constants.h"
 #include "common/Logger.h"
+#include "common/ProcessPriority.h"
 #include "common/Types.h"
 #include "watchdog/EmergencyHotkeys.h"
 #include "watchdog/MediumShellBridgeServer.h"
@@ -601,8 +602,11 @@ int WINAPI wWinMain(
     // 0. Harden process-wide DLL search order against CWD / binary planting hijacks
     ::SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
 
-    // 1. Lock working directory to System32 & register Watchdog crash handler
+    // 1. Lock working directory to System32, normalize any degraded inherited scheduling
+    //    priority (e.g. Task Scheduler default Priority=7), and register crash handler
     LockWorkingDirectoryToSystem32();
+    const liteshell::ProcessPriorityNormalizationResult prio_norm =
+        liteshell::EnsureNormalProcessSchedulingPriority();
     ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     ::SetUnhandledExceptionFilter(&WatchdogUnhandledExceptionFilter);
 
@@ -698,6 +702,22 @@ int WINAPI wWinMain(
         liteshell::kWatchdogLogFileName,
         liteshell::kMaxWatchdogLogBytes,
         liteshell::Logger::ReadConfiguredLogLevelFromDisk());
+    if (prio_norm.AnyRepaired()) {
+        LS_LOG_INFO(
+            "Watchdog",
+            "Normalized degraded inherited process priority (prev_cpu=0x{:X}, prev_io={}, prev_mem={}, cpu_fixed={}, io_fixed={}, mem_fixed={}, eco_cleared={})",
+            prio_norm.previous_priority_class,
+            prio_norm.previous_io_priority,
+            prio_norm.previous_memory_priority,
+            prio_norm.cpu_restored,
+            prio_norm.io_restored,
+            prio_norm.memory_restored,
+            prio_norm.eco_qos_cleared);
+    }
+    // Keep Watchdog process at NORMAL_PRIORITY_CLASS so child apps launched via
+    // MediumLaunchBridgeServer inherit clean Normal priority, while elevating only
+    // Watchdog's own event-driven supervisor/hotkey thread above Normal CPU-bound loads.
+    (void)liteshell::ElevateInteractiveUiThreadPriority();
 
     // 4. Verify co-located LiteShell.Host.exe exists; fallback immediately if missing
     const std::filesystem::path host_exe = ShellInstaller::GetCoLocatedHostExecutablePath();

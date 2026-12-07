@@ -1,6 +1,7 @@
 #include "os/pch.h"
 #include "common/ImeCompat.h"
 #include "common/Logger.h"
+#include "common/ProcessPriority.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/services/RadioNetworkService.h"
 #include "os/services/DefenderSecurityService.h"
@@ -955,6 +956,26 @@ int WINAPI wWinMain(
         liteshell::kHostLogFileName,
         liteshell::kMaxHostLogBytes,
         liteshell::Logger::ReadConfiguredLogLevelFromDisk());
+
+    // Normalize any degraded inherited scheduling priority (CPU/IO/Memory/EcoQoS) back to Normal
+    // so child processes and background ThreadPool workers inherit clean Normal priority, and
+    // elevate only the event-driven main UI thread to AboveNormal (base 9) to stay responsive
+    // under 100%-CPU Normal workloads without starving DWM/Audio or hurting ARM64 idle power.
+    const liteshell::ProcessPriorityNormalizationResult prio_norm =
+        liteshell::EnsureNormalProcessSchedulingPriority();
+    if (prio_norm.AnyRepaired()) {
+        LS_LOG_INFO(
+            "Host",
+            "Normalized degraded inherited process priority (prev_cpu=0x{:X}, prev_io={}, prev_mem={}, cpu_fixed={}, io_fixed={}, mem_fixed={}, eco_cleared={})",
+            prio_norm.previous_priority_class,
+            prio_norm.previous_io_priority,
+            prio_norm.previous_memory_priority,
+            prio_norm.cpu_restored,
+            prio_norm.io_restored,
+            prio_norm.memory_restored,
+            prio_norm.eco_qos_cleared);
+    }
+    (void)liteshell::ElevateInteractiveUiThreadPriority();
 
     // 6. Initialize STA COM & OLE for main UI thread
     const HRESULT ole_hr = ::OleInitialize(nullptr);
