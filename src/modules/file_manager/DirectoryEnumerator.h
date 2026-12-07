@@ -62,6 +62,7 @@ enum class EnumerationStatus : uint8_t {
     PathNotFound = 4,
     IoError = 5,
     Cancelled = 6,
+    InvalidArchive = 7,
 };
 
 struct DirectoryEntry {

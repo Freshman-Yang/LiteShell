@@ -1142,7 +1142,9 @@ void FileListViewport::BindSnapshot(
 
     if (btn_request_admin_) {
         btn_request_admin_->SetVisible(
-            snapshot_ && snapshot_->status == EnumerationStatus::AccessDenied);
+            snapshot_ &&
+            snapshot_->status == EnumerationStatus::AccessDenied &&
+            !snapshot_->is_zip_archive_view);
     }
 
     if (!is_incremental) {
@@ -1709,11 +1711,23 @@ void FileListViewport::OnPaintOverlay(const ui::PaintContext& ctx) {
         ThemeBrushRole glyph_role = ThemeBrushRole::TextDisabled;
 
         if (snapshot_ && snapshot_->status == EnumerationStatus::AccessDenied) {
-            hint_text = is_en
-                ? L"You don't currently have permission to access this folder."
-                : ZhUiC(L"当前无权访问此文件夹");
+            if (snapshot_->is_zip_archive_view) {
+                hint_text = is_en
+                    ? L"You don't currently have permission to access this archive."
+                    : ZhUiC(L"当前无权访问此压缩包");
+            } else {
+                hint_text = is_en
+                    ? L"You don't currently have permission to access this folder."
+                    : ZhUiC(L"当前无权访问此文件夹");
+            }
             hint_glyph = FluentIconGlyph::ShieldAdmin;
             glyph_role = ThemeBrushRole::Warning;
+        } else if (snapshot_ && snapshot_->status == EnumerationStatus::InvalidArchive) {
+            hint_text = is_en
+                ? L"This ZIP archive is invalid or corrupted."
+                : ZhUiC(L"无法打开此压缩包，文件无效或已损坏");
+            hint_glyph = FluentIconGlyph::ErrorBadge;
+            glyph_role = ThemeBrushRole::Danger;
         } else if (snapshot_ && snapshot_->status == EnumerationStatus::PathNotFound) {
             hint_text = is_en ? L"The specified folder does not exist." : ZhUiC(L"无法找到指定的路径");
             hint_glyph = FluentIconGlyph::ErrorBadge;
@@ -1749,7 +1763,9 @@ void FileListViewport::OnPaintOverlay(const ui::PaintContext& ctx) {
         }
 
         if (!hint_text.empty() && local.Width() > 64.0f && local.Height() > 80.0f) {
-            const float center_y = (snapshot_ && snapshot_->status == EnumerationStatus::AccessDenied)
+            const float center_y = (snapshot_ &&
+                                    snapshot_->status == EnumerationStatus::AccessDenied &&
+                                    !snapshot_->is_zip_archive_view)
                 ? (local.Height() * 0.5f - 28.0f)
                 : (local.Height() * 0.5f);
             const RectF glyph_rc = RectF::FromXYWH(

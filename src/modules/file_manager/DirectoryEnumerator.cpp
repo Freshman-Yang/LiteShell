@@ -1308,17 +1308,35 @@ void DirectoryEnumerator::ExecuteScanOnMta(
     if (const auto zip_split = ZipArchiveReader::SplitZipVirtualPath(folder_path); zip_split.has_value()) {
         snapshot->is_zip_archive_view = true;
         std::vector<ZipDirectoryItem> zip_items;
+        ZipOpenError zip_err = ZipOpenError::None;
+        uint32_t zip_win32_err = 0;
         const bool ok = ZipArchiveReader::ListDirectory(
             zip_split->archive_path,
             zip_split->inner_path,
-            zip_items);
+            zip_items,
+            &zip_err,
+            &zip_win32_err);
         if (!lifetime->alive.load(std::memory_order_acquire) ||
             lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
             return;
         }
         StopDirectoryWatcher();
         if (!ok) {
-            snapshot->status = EnumerationStatus::IoError;
+            snapshot->win32_error_code = static_cast<int32_t>(zip_win32_err);
+            switch (zip_err) {
+                case ZipOpenError::InvalidArchive:
+                    snapshot->status = EnumerationStatus::InvalidArchive;
+                    break;
+                case ZipOpenError::FileNotFound:
+                    snapshot->status = EnumerationStatus::PathNotFound;
+                    break;
+                case ZipOpenError::AccessDenied:
+                    snapshot->status = EnumerationStatus::AccessDenied;
+                    break;
+                default:
+                    snapshot->status = EnumerationStatus::IoError;
+                    break;
+            }
             deliver_to_main(snapshot);
             return;
         }

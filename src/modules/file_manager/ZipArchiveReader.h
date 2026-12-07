@@ -22,6 +22,14 @@ struct ZipDirectoryItem {
     uint64_t last_write_time_100ns{0};
 };
 
+enum class ZipOpenError : uint8_t {
+    None = 0,
+    InvalidArchive = 1,
+    FileNotFound = 2,
+    AccessDenied = 3,
+    IoError = 4,
+};
+
 class ZipArchiveReader {
 public:
     // Returns true if path ends with ".zip" (case-insensitive).
@@ -35,7 +43,9 @@ public:
     [[nodiscard]] static bool ListDirectory(
         const std::wstring& archive_path,
         std::wstring_view inner_dir,
-        std::vector<ZipDirectoryItem>& out_items);
+        std::vector<ZipDirectoryItem>& out_items,
+        ZipOpenError* out_error = nullptr,
+        uint32_t* out_win32_error = nullptr);
 
     // Extracts a single file or entire subtree (inner_target = "" extracts whole archive) into dest_root.
     // Returns true if at least one item was extracted cleanly (or empty dir created).

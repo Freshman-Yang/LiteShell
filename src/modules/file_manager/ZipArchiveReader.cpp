@@ -261,8 +261,12 @@ struct CentralDirEntry {
 [[nodiscard]] bool ReadCentralDirectory(
     HANDLE h_file,
     uint64_t file_size,
-    std::vector<CentralDirEntry>& out_entries) {
+    std::vector<CentralDirEntry>& out_entries,
+    DWORD* out_io_error = nullptr) {
     out_entries.clear();
+    if (out_io_error != nullptr) {
+        *out_io_error = ERROR_SUCCESS;
+    }
     if (file_size < 22ULL) {
         return false;
     }
@@ -270,7 +274,12 @@ struct CentralDirEntry {
     const size_t tail_len = static_cast<size_t>((std::min<uint64_t>)(file_size, 65536ULL + 22ULL));
     const uint64_t tail_start = file_size - tail_len;
     std::vector<uint8_t> tail(tail_len);
+    ::SetLastError(ERROR_SUCCESS);
     if (!ReadExactAt(h_file, tail_start, tail.data(), tail_len)) {
+        const DWORD err = ::GetLastError();
+        if (out_io_error != nullptr && err != ERROR_SUCCESS && err != ERROR_HANDLE_EOF) {
+            *out_io_error = err;
+        }
         return false;
     }
 
@@ -313,8 +322,15 @@ struct CentralDirEntry {
     }
 
     std::vector<uint8_t> cd_buf(static_cast<size_t>(cd_size));
-    if (cd_size > 0 && !ReadExactAt(h_file, cd_offset, cd_buf.data(), cd_buf.size())) {
-        return false;
+    if (cd_size > 0) {
+        ::SetLastError(ERROR_SUCCESS);
+        if (!ReadExactAt(h_file, cd_offset, cd_buf.data(), cd_buf.size())) {
+            const DWORD err = ::GetLastError();
+            if (out_io_error != nullptr && err != ERROR_SUCCESS && err != ERROR_HANDLE_EOF) {
+                *out_io_error = err;
+            }
+            return false;
+        }
     }
 
     size_t pos = 0;
@@ -943,8 +959,16 @@ std::optional<ZipVirtualPath> ZipArchiveReader::SplitZipVirtualPath(std::wstring
 bool ZipArchiveReader::ListDirectory(
     const std::wstring& archive_path,
     std::wstring_view inner_dir,
-    std::vector<ZipDirectoryItem>& out_items) {
+    std::vector<ZipDirectoryItem>& out_items,
+    ZipOpenError* out_error,
+    uint32_t* out_win32_error) {
     out_items.clear();
+    if (out_error != nullptr) {
+        *out_error = ZipOpenError::None;
+    }
+    if (out_win32_error != nullptr) {
+        *out_win32_error = 0;
+    }
 
     ScopedFileHandle h_zip(::CreateFileW(
         archive_path.c_str(),
@@ -955,16 +979,53 @@ bool ZipArchiveReader::ListDirectory(
         FILE_ATTRIBUTE_NORMAL,
         nullptr));
     if (!h_zip.Valid()) {
+        const DWORD err = ::GetLastError();
+        if (out_win32_error != nullptr) {
+            *out_win32_error = static_cast<uint32_t>(err);
+        }
+        if (out_error != nullptr) {
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                *out_error = ZipOpenError::FileNotFound;
+            } else if (err == ERROR_ACCESS_DENIED) {
+                *out_error = ZipOpenError::AccessDenied;
+            } else {
+                *out_error = ZipOpenError::IoError;
+            }
+        }
         return false;
     }
 
     LARGE_INTEGER file_size_li{};
-    if (!::GetFileSizeEx(h_zip.handle, &file_size_li) || file_size_li.QuadPart <= 0) {
+    if (!::GetFileSizeEx(h_zip.handle, &file_size_li)) {
+        const DWORD err = ::GetLastError();
+        if (out_win32_error != nullptr) {
+            *out_win32_error = static_cast<uint32_t>(err);
+        }
+        if (out_error != nullptr) {
+            *out_error = ZipOpenError::IoError;
+        }
+        return false;
+    }
+    if (file_size_li.QuadPart <= 0) {
+        if (out_error != nullptr) {
+            *out_error = ZipOpenError::InvalidArchive;
+        }
         return false;
     }
 
     std::vector<CentralDirEntry> all_entries;
-    if (!ReadCentralDirectory(h_zip.handle, static_cast<uint64_t>(file_size_li.QuadPart), all_entries)) {
+    DWORD io_err = ERROR_SUCCESS;
+    if (!ReadCentralDirectory(h_zip.handle, static_cast<uint64_t>(file_size_li.QuadPart), all_entries, &io_err)) {
+        if (io_err != ERROR_SUCCESS) {
+            if (out_win32_error != nullptr) {
+                *out_win32_error = static_cast<uint32_t>(io_err);
+            }
+            if (out_error != nullptr) {
+                *out_error = ZipOpenError::IoError;
+            }
+        } else if (out_error != nullptr) {
+            *out_error = ZipOpenError::InvalidArchive;
+        }
         return false;
     }
 

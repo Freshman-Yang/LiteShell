@@ -1675,7 +1675,11 @@ void FileExplorerWindow::BuildUiTree() {
                 : std::vector<std::wstring>{};
 
         // Archive operations (Win11 built-in ZIP/7z/TAR extract & compress)
-        if (st.is_zip_archive) {
+        const auto cur_snap = file_list_viewport_ ? file_list_viewport_->GetSnapshot() : nullptr;
+        const bool is_valid_zip_view =
+            st.is_zip_archive &&
+            (!cur_snap || cur_snap->status == EnumerationStatus::Ok || cur_snap->status == EnumerationStatus::Empty);
+        if (is_valid_zip_view) {
             if (const auto zip_split = ZipArchiveReader::SplitZipVirtualPath(st.current_path)) {
                 const std::wstring archive_path = zip_split->archive_path;
                 const std::wstring parent_dir = std::filesystem::path(archive_path).parent_path().wstring();
