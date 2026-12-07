@@ -93,6 +93,14 @@ ignore_office_delay_render_over_mb = 16         # Office 延迟渲染豁免阈�
 
 [plugins.screen_capture]
 use_enhanced_ocr = false                        # 是否启用离线高精度 OCR (PP-OCRv5) 替代系统 OCR
+snip_auto_save = true                           # 截图后自动保存 PNG 文件到目录 (false 仅复制到剪贴板)
+snip_save_dir = ""                              # 截图保存目录 (空字符串表示使用系统默认“图片\\Screenshots”)
+record_save_dir = ""                            # 录屏保存目录 (空字符串表示使用系统默认“视频\\屏幕录制”)
+record_fps = 60                                 # 录屏帧率: 30 | 60
+record_quality = "original"                     # 录屏画质档位: "standard" | "high" | "original"
+record_encoder_mode = "hardware"                # 录屏编码方式: "hardware" (硬件编码) | "software" (CPU 软编)
+record_codec = "h264"                           # 录屏视频编码: "h264" | "hevc" | "av1"
+record_gpu_id = ""                              # 录屏绑定显卡硬件 ID (空字符串表示自动跟随采集显卡)
 
 [startup]
 enabled = true                                  # 是否在生产模式首次进入登录会话时执行系统开机自启动项
@@ -792,6 +800,62 @@ void NormalizeLauncherPluginConfig(LauncherPluginConfig& launcher_cfg) {
         std::clamp(cfg.clipboard_plugin.max_image_size_mb, 1u, 100u);
     cfg.clipboard_plugin.ignore_office_delay_render_over_mb =
         std::clamp(cfg.clipboard_plugin.ignore_office_delay_render_over_mb, 1u, 256u);
+    cfg.screen_capture_plugin.record_fps =
+        (cfg.screen_capture_plugin.record_fps <= 45u)
+            ? 30u
+            : ((cfg.screen_capture_plugin.record_fps <= 90u) ? 60u : 120u);
+    {
+        std::string q = cfg.screen_capture_plugin.record_quality;
+        for (char& ch : q) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        }
+        if (q == "standard" || q == "high" || q == "original") {
+            cfg.screen_capture_plugin.record_quality = std::move(q);
+        } else {
+            cfg.screen_capture_plugin.record_quality = "original";
+        }
+    }
+    {
+        auto normalize_trimmed_lower = [](std::string_view sv) {
+            size_t begin = 0;
+            size_t end = sv.size();
+            while (begin < end &&
+                   (sv[begin] == ' ' || sv[begin] == '\t' || sv[begin] == '\r' || sv[begin] == '\n')) {
+                ++begin;
+            }
+            while (end > begin &&
+                   (sv[end - 1] == ' ' || sv[end - 1] == '\t' || sv[end - 1] == '\r' || sv[end - 1] == '\n')) {
+                --end;
+            }
+            std::string s(sv.substr(begin, end - begin));
+            for (char& ch : s) {
+                if (ch >= 'A' && ch <= 'Z') {
+                    ch = static_cast<char>(ch - 'A' + 'a');
+                }
+            }
+            return s;
+        };
+        std::string enc = normalize_trimmed_lower(cfg.screen_capture_plugin.record_encoder_mode);
+        cfg.screen_capture_plugin.record_encoder_mode =
+            (enc == "software") ? "software" : "hardware";
+
+        std::string codec = normalize_trimmed_lower(cfg.screen_capture_plugin.record_codec);
+        if (codec == "hevc" || codec == "h265") {
+            cfg.screen_capture_plugin.record_codec = "hevc";
+        } else if (codec == "av1") {
+            cfg.screen_capture_plugin.record_codec = "av1";
+        } else {
+            cfg.screen_capture_plugin.record_codec = "h264";
+        }
+
+        cfg.screen_capture_plugin.record_gpu_id =
+            normalize_trimmed_lower(cfg.screen_capture_plugin.record_gpu_id);
+        if (cfg.screen_capture_plugin.record_gpu_id == "auto") {
+            cfg.screen_capture_plugin.record_gpu_id.clear();
+        }
+    }
     cfg.startup.delay_ms = std::clamp(cfg.startup.delay_ms, 0u, 10000u);
     return cfg;
 }
@@ -1981,6 +2045,66 @@ bool ConfigCenter::ParseConfigTomlFile(
                 if (const auto* sc = sc_node->as_table()) {
                     cfg.screen_capture_plugin.use_enhanced_ocr = ReadBoolField(
                         *sc, "use_enhanced_ocr", cfg.screen_capture_plugin.use_enhanced_ocr, issue);
+                    cfg.screen_capture_plugin.snip_auto_save = ReadBoolField(
+                        *sc, "snip_auto_save", cfg.screen_capture_plugin.snip_auto_save, issue);
+                    cfg.screen_capture_plugin.snip_save_dir = ReadWideStringField(
+                        *sc, "snip_save_dir", cfg.screen_capture_plugin.snip_save_dir, issue);
+                    cfg.screen_capture_plugin.record_save_dir = ReadWideStringField(
+                        *sc, "record_save_dir", cfg.screen_capture_plugin.record_save_dir, issue);
+                    const uint32_t raw_fps = ReadClampedIntField<uint32_t>(
+                        *sc, "record_fps", cfg.screen_capture_plugin.record_fps, 30, 120, issue);
+                    cfg.screen_capture_plugin.record_fps =
+                        (raw_fps <= 45u) ? 30u : ((raw_fps <= 90u) ? 60u : 120u);
+                    cfg.screen_capture_plugin.record_quality = ReadEnumField(
+                        *sc,
+                        "record_quality",
+                        cfg.screen_capture_plugin.record_quality,
+                        {"standard", "high", "original", "ultra"},
+                        issue);
+                    if (cfg.screen_capture_plugin.record_quality == "ultra") {
+                        cfg.screen_capture_plugin.record_quality = "original";
+                    }
+                    cfg.screen_capture_plugin.record_encoder_mode = ReadEnumField(
+                        *sc,
+                        "record_encoder_mode",
+                        cfg.screen_capture_plugin.record_encoder_mode,
+                        {"hardware", "software"},
+                        issue);
+                    cfg.screen_capture_plugin.record_codec = ReadEnumField(
+                        *sc,
+                        "record_codec",
+                        cfg.screen_capture_plugin.record_codec,
+                        {"h264", "hevc", "h265", "av1"},
+                        issue);
+                    if (cfg.screen_capture_plugin.record_codec == "h265") {
+                        cfg.screen_capture_plugin.record_codec = "hevc";
+                    }
+                    std::string gpu_id = ReadStringField(
+                        *sc, "record_gpu_id", cfg.screen_capture_plugin.record_gpu_id, issue);
+                    {
+                        size_t begin = 0;
+                        size_t end = gpu_id.size();
+                        while (begin < end &&
+                               (gpu_id[begin] == ' ' || gpu_id[begin] == '\t' ||
+                                gpu_id[begin] == '\r' || gpu_id[begin] == '\n')) {
+                            ++begin;
+                        }
+                        while (end > begin &&
+                               (gpu_id[end - 1] == ' ' || gpu_id[end - 1] == '\t' ||
+                                gpu_id[end - 1] == '\r' || gpu_id[end - 1] == '\n')) {
+                            --end;
+                        }
+                        gpu_id = gpu_id.substr(begin, end - begin);
+                        for (char& ch : gpu_id) {
+                            if (ch >= 'A' && ch <= 'Z') {
+                                ch = static_cast<char>(ch - 'A' + 'a');
+                            }
+                        }
+                        if (gpu_id == "auto") {
+                            gpu_id.clear();
+                        }
+                    }
+                    cfg.screen_capture_plugin.record_gpu_id = std::move(gpu_id);
                 } else {
                     issue.Record(sc_node, "'[plugins.screen_capture]' must be a table");
                 }
@@ -3073,7 +3197,15 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         "max_image_size_mb = {}\n"
         "ignore_office_delay_render_over_mb = {}\n\n"
         "[plugins.screen_capture]\n"
-        "use_enhanced_ocr = {}\n\n"
+        "use_enhanced_ocr = {}\n"
+        "snip_auto_save = {}\n"
+        "snip_save_dir = \"{}\"\n"
+        "record_save_dir = \"{}\"\n"
+        "record_fps = {}\n"
+        "record_quality = \"{}\"\n"
+        "record_encoder_mode = \"{}\"\n"
+        "record_codec = \"{}\"\n"
+        "record_gpu_id = \"{}\"\n\n"
         "[startup]\n"
         "enabled = {}\n"
         "delay_ms = {}\n",
@@ -3136,6 +3268,14 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         cfg.clipboard_plugin.max_image_size_mb,
         cfg.clipboard_plugin.ignore_office_delay_render_over_mb,
         cfg.screen_capture_plugin.use_enhanced_ocr,
+        cfg.screen_capture_plugin.snip_auto_save,
+        EscapeTomlString(FileSystemUtils::WideToUtf8(cfg.screen_capture_plugin.snip_save_dir)),
+        EscapeTomlString(FileSystemUtils::WideToUtf8(cfg.screen_capture_plugin.record_save_dir)),
+        cfg.screen_capture_plugin.record_fps,
+        EscapeTomlString(cfg.screen_capture_plugin.record_quality),
+        EscapeTomlString(cfg.screen_capture_plugin.record_encoder_mode),
+        EscapeTomlString(cfg.screen_capture_plugin.record_codec),
+        EscapeTomlString(cfg.screen_capture_plugin.record_gpu_id),
         cfg.startup.enabled,
         cfg.startup.delay_ms);
 }

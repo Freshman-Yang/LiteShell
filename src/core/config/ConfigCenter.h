@@ -172,6 +172,14 @@ struct ClipboardPluginConfig {
 
 struct ScreenCapturePluginConfig {
     bool use_enhanced_ocr{false};
+    bool snip_auto_save{true};
+    std::wstring snip_save_dir;          // Empty = system default Screenshots folder
+    std::wstring record_save_dir;        // Empty = system default Videos\Screen Recordings folder
+    uint32_t record_fps{60};                       // 30 | 60 | 120
+    std::string record_quality{"original"};        // "standard" | "high" | "original"
+    std::string record_encoder_mode{"hardware"};   // "hardware" | "software"
+    std::string record_codec{"h264"};              // "h264" | "hevc" | "av1"
+    std::string record_gpu_id;                     // Empty = auto (follow capture display GPU), else "<ven>:<dev>:<subsys>:<rev>"
 
     bool operator==(const ScreenCapturePluginConfig&) const noexcept = default;
 };
@@ -734,6 +742,7 @@ using core::QuickSettingsLayoutStyle;
 using core::ResolveEffectiveLauncherScanRoots;
 using core::AreLauncherScanRootsDefault;
 using core::QuickAccessItem;
+using core::ScreenCapturePluginConfig;
 using core::ShellMaterialStyle;
 using core::ShellSurfaceKind;
 using core::StartMenuConfig;

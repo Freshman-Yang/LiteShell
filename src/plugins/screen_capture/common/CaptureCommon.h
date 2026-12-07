@@ -270,11 +270,15 @@ void ShutdownCaptureClipboardHost() noexcept;
     HWND owner_hwnd,
     std::wstring_view text);
 
-// Resolves Windows native Screenshots directory (FOLDERID_Screenshots -> Pictures\Screenshots).
-[[nodiscard]] std::filesystem::path ResolveScreenshotsSaveDir();
+// Resolves Screenshots save directory (custom_dir when valid, else FOLDERID_Screenshots -> Pictures\Screenshots).
+[[nodiscard]] std::filesystem::path ResolveScreenshotsSaveDir(
+    std::wstring_view custom_dir = {},
+    bool ensure_exists = true);
 
-// Resolves Windows 11 native Screen Recordings directory (<FOLDERID_Videos>\屏幕录制).
-[[nodiscard]] std::filesystem::path ResolveScreenRecordingsSaveDir();
+// Resolves Screen Recordings save directory (custom_dir when valid, else <FOLDERID_Videos>\屏幕录制).
+[[nodiscard]] std::filesystem::path ResolveScreenRecordingsSaveDir(
+    std::wstring_view custom_dir = {},
+    bool ensure_exists = true);
 
 // Builds a collision-free timestamped path: "<dir>\<prefix>_YYYYMMDD_HHMMSS[_N]<extension_with_dot>".
 [[nodiscard]] std::filesystem::path BuildUniqueTimestampedFilePath(

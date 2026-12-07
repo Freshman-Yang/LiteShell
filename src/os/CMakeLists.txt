@@ -59,6 +59,8 @@ add_library(LiteShell.OS STATIC
     services/InputSettingsService.cpp
     services/OcrModelManager.h
     services/OcrModelManager.cpp
+    services/GpuEncoderDiscovery.h
+    services/GpuEncoderDiscovery.cpp
 )
 
 target_compile_features(LiteShell.OS PUBLIC cxx_std_20)

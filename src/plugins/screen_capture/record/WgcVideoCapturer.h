@@ -13,6 +13,7 @@ struct VideoCaptureConfig {
     HWND target_window{nullptr};
     HMONITOR target_monitor{nullptr};
     RectI selection_rect_px{};
+    uint32_t target_fps{60};
 };
 
 class WgcVideoCapturer {
@@ -22,6 +23,11 @@ public:
         uint32_t width,
         uint32_t height,
         uint32_t stride,
+        int64_t timestamp_hns,
+        int64_t duration_hns)>;
+
+    using GpuFrameCallback = std::function<void(
+        ID3D11Texture2D* bgra_texture,
         int64_t timestamp_hns,
         int64_t duration_hns)>;
 
@@ -42,11 +48,14 @@ public:
     [[nodiscard]] uint32_t GetOutputHeight() const noexcept;
     [[nodiscard]] ID3D11Device* GetD3DDevice() const noexcept;
 
-    // Starts free-threaded WGC capture + static-screen keepalive worker.
+    // Starts free-threaded WGC / DXGI capture + static-screen keepalive worker.
+    // When on_gpu_frame is provided and a D3D11 capture device is active, delivers BGRA
+    // ID3D11Texture2D frames directly on GPU without full-frame CPU readback.
     [[nodiscard]] bool Start(
         std::shared_ptr<CaptureClock> clock,
         FrameCallback on_frame,
-        TargetClosedCallback on_target_closed);
+        TargetClosedCallback on_target_closed,
+        GpuFrameCallback on_gpu_frame = nullptr);
 
     void SetPaused(bool paused) noexcept;
 

@@ -8,6 +8,8 @@
 #include "ui/controls/MessageDialogWindow.h"
 #include "ui/controls/ScrollBarControl.h"
 
+#include <knownfolders.h>
+#include <shlobj.h>
 #include <shobjidl.h>
 #include <winrt/base.h>
 
@@ -601,6 +603,60 @@ void LaunchHardwareTool(std::wstring target, std::wstring arguments = {}) {
     return {};
 }
 
+[[nodiscard]] std::wstring QueryDefaultScreenshotsDirDisplay() {
+    std::filesystem::path dir;
+    PWSTR raw_path = nullptr;
+    if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_Screenshots, 0, nullptr, &raw_path)) &&
+        raw_path != nullptr && raw_path[0] != L'\0') {
+        dir = raw_path;
+    }
+    if (raw_path != nullptr) {
+        ::CoTaskMemFree(raw_path);
+        raw_path = nullptr;
+    }
+    if (dir.empty()) {
+        if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &raw_path)) &&
+            raw_path != nullptr && raw_path[0] != L'\0') {
+            dir = std::filesystem::path(raw_path) / L"Screenshots";
+        }
+        if (raw_path != nullptr) {
+            ::CoTaskMemFree(raw_path);
+            raw_path = nullptr;
+        }
+    }
+    if (dir.empty()) {
+        dir = os::FileSystemUtils::ResolveDataRootDirectory() / L"Screenshots";
+    }
+    return dir.wstring();
+}
+
+[[nodiscard]] std::wstring QueryDefaultScreenRecordingsDirDisplay() {
+    const std::wstring_view sub_dir = TrZhEn(L"屏幕录制", L"Screen Recordings");
+    std::filesystem::path dir;
+    PWSTR raw_path = nullptr;
+    if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_Videos, 0, nullptr, &raw_path)) &&
+        raw_path != nullptr && raw_path[0] != L'\0') {
+        dir = std::filesystem::path(raw_path) / sub_dir;
+    }
+    if (raw_path != nullptr) {
+        ::CoTaskMemFree(raw_path);
+        raw_path = nullptr;
+    }
+    if (dir.empty()) {
+        dir = os::FileSystemUtils::ResolveDataRootDirectory() / L"Videos" / sub_dir;
+    }
+    return dir.wstring();
+}
+
+[[nodiscard]] std::wstring FormatClipboardLimitLabel(uint32_t max_items) {
+    if (max_items == 0u) {
+        return std::wstring(TrZhEn(L"无上限", L"Unlimited"));
+    }
+    return I18n::IsEnglish()
+        ? std::format(L"{} items", max_items)
+        : ZhUiStr(std::format(L"{} 条", max_items));
+}
+
 } // namespace
 
 // ============================================================================
@@ -850,7 +906,10 @@ public:
         scroll_y_dip_ = GetMaxScrollDip();
     }
 
+    [[nodiscard]] bool IsRebuildingRows() const noexcept { return rebuilding_rows_; }
+
     void RebuildRows() {
+        ScopedFlagGuard rebuild_guard(rebuilding_rows_);
         rows_.clear();
         content_height_dip_ = 0.0f;
         if (owner_ == nullptr || owner_->mode_ == DialogMode::StandaloneUninstall) {
@@ -2532,6 +2591,416 @@ private:
             }
         }
 
+        // --- Clipboard History (Win+V) Component ---
+        AddSectionHeader(
+            std::wstring(TrZhEn(L"剪贴板历史 (Win+V)", L"Clipboard history (Win+V)")));
+
+        {
+            SettingRow clip_enable_row{};
+            clip_enable_row.kind = RowKind::Toggle;
+            clip_enable_row.title = std::wstring(TrZhEn(
+                L"启用剪贴板历史",
+                L"Enable clipboard history"));
+            clip_enable_row.height_dip = kCardRowCompactHeightDip;
+            clip_enable_row.toggle_on = app_cfg.clipboard_plugin.enabled;
+            clip_enable_row.on_toggle = [this](bool on) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.clipboard_plugin.enabled = on;
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                RebuildRows();
+            };
+            rows_.push_back(std::move(clip_enable_row));
+        }
+
+        {
+            const bool clip_on = app_cfg.clipboard_plugin.enabled;
+            const uint32_t cur_limit = app_cfg.clipboard_plugin.max_history_items;
+            SettingRow clip_limit_row{};
+            clip_limit_row.kind = RowKind::Dropdown;
+            clip_limit_row.title = std::wstring(TrZhEn(
+                L"历史记录上限",
+                L"History limit"));
+            clip_limit_row.subtitle = std::wstring(TrZhEn(
+                L"仅限未固定项，重启后自动清空",
+                L"Unpinned items only; cleared on restart"));
+            clip_limit_row.height_dip = kCardRowTallHeightDip;
+            clip_limit_row.enabled = clip_on;
+
+            InlineActionBtn combo{};
+            combo.label = FormatClipboardLimitLabel(cur_limit);
+            combo.dropdown_chevron = true;
+            combo.enabled = clip_on;
+            combo.on_click = [this, cur_limit](const RectI& anchor_px) {
+                ShowClipboardLimitDropdownMenu(cur_limit, anchor_px);
+            };
+            clip_limit_row.buttons.push_back(std::move(combo));
+            rows_.push_back(std::move(clip_limit_row));
+        }
+
+        // --- Screen Snip (Win+Shift+S / PrtSc) Component ---
+        AddSectionHeader(
+            std::wstring(TrZhEn(L"截图 (Win+Shift+S / PrtSc)", L"Screenshots (Win+Shift+S / PrtSc)")));
+
+        {
+            SettingRow snip_auto_row{};
+            snip_auto_row.kind = RowKind::Toggle;
+            snip_auto_row.title = std::wstring(TrZhEn(
+                L"自动保存到本地",
+                L"Auto-save screenshots"));
+            snip_auto_row.height_dip = kCardRowCompactHeightDip;
+            snip_auto_row.toggle_on = app_cfg.screen_capture_plugin.snip_auto_save;
+            snip_auto_row.on_toggle = [this](bool on) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.screen_capture_plugin.snip_auto_save = on;
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                RebuildRows();
+            };
+            rows_.push_back(std::move(snip_auto_row));
+        }
+
+        {
+            const bool auto_save_on = app_cfg.screen_capture_plugin.snip_auto_save;
+            const std::wstring& custom_snip_dir = app_cfg.screen_capture_plugin.snip_save_dir;
+            SettingRow snip_dir_row{};
+            snip_dir_row.kind = RowKind::ActionPair;
+            snip_dir_row.title = std::wstring(TrZhEn(
+                L"保存目录",
+                L"Save folder"));
+            snip_dir_row.subtitle = custom_snip_dir.empty()
+                ? QueryDefaultScreenshotsDirDisplay()
+                : custom_snip_dir;
+            snip_dir_row.height_dip = kCardRowTallHeightDip;
+            snip_dir_row.enabled = auto_save_on;
+
+            if (!custom_snip_dir.empty()) {
+                InlineActionBtn reset_btn{};
+                reset_btn.label = std::wstring(TrZhEn(L"恢复默认", L"Default"));
+                reset_btn.icon = core::FluentIconGlyph::History;
+                reset_btn.enabled = auto_save_on;
+                reset_btn.on_click = [this](const RectI&) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.screen_capture_plugin.snip_save_dir.clear();
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                    RebuildRows();
+                };
+                snip_dir_row.buttons.push_back(std::move(reset_btn));
+            }
+
+            InlineActionBtn browse_btn{};
+            browse_btn.label = std::wstring(TrZhEn(L"浏览", L"Browse"));
+            browse_btn.icon = core::FluentIconGlyph::FolderOpen;
+            browse_btn.enabled = auto_save_on;
+            browse_btn.on_click = [this](const RectI&) {
+                if (owner_) owner_->BrowseScreenCaptureSaveDir(false);
+            };
+            snip_dir_row.buttons.push_back(std::move(browse_btn));
+            rows_.push_back(std::move(snip_dir_row));
+        }
+
+        // --- Screen Recording (Win+Shift+R) Component ---
+        AddSectionHeader(
+            std::wstring(TrZhEn(L"屏幕录制 (Win+Shift+R)", L"Screen recording (Win+Shift+R)")));
+
+        {
+            const std::wstring& custom_rec_dir = app_cfg.screen_capture_plugin.record_save_dir;
+            SettingRow rec_dir_row{};
+            rec_dir_row.kind = RowKind::ActionPair;
+            rec_dir_row.title = std::wstring(TrZhEn(
+                L"保存目录",
+                L"Save folder"));
+            rec_dir_row.subtitle = custom_rec_dir.empty()
+                ? QueryDefaultScreenRecordingsDirDisplay()
+                : custom_rec_dir;
+            rec_dir_row.height_dip = kCardRowTallHeightDip;
+
+            if (!custom_rec_dir.empty()) {
+                InlineActionBtn reset_btn{};
+                reset_btn.label = std::wstring(TrZhEn(L"恢复默认", L"Default"));
+                reset_btn.icon = core::FluentIconGlyph::History;
+                reset_btn.on_click = [this](const RectI&) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.screen_capture_plugin.record_save_dir.clear();
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                    RebuildRows();
+                };
+                rec_dir_row.buttons.push_back(std::move(reset_btn));
+            }
+
+            InlineActionBtn browse_btn{};
+            browse_btn.label = std::wstring(TrZhEn(L"浏览", L"Browse"));
+            browse_btn.icon = core::FluentIconGlyph::FolderOpen;
+            browse_btn.on_click = [this](const RectI&) {
+                if (owner_) owner_->BrowseScreenCaptureSaveDir(true);
+            };
+            rec_dir_row.buttons.push_back(std::move(browse_btn));
+            rows_.push_back(std::move(rec_dir_row));
+        }
+
+        const bool gpus_loading =
+            (owner_ != nullptr && owner_->recording_gpus_loading_ && !owner_->recording_gpus_loaded_);
+        if (owner_ != nullptr && !owner_->recording_gpus_loaded_ && !owner_->recording_gpus_loading_) {
+            owner_->RefreshRecordingGpusAsync();
+        }
+
+        const bool is_hw_encoder =
+            (app_cfg.screen_capture_plugin.record_encoder_mode != "software");
+        const bool has_hw_gpus =
+            (owner_ != nullptr && !owner_->recording_gpu_adapters_.empty());
+        const bool sw_hevc_supported =
+            (owner_ != nullptr && owner_->recording_sw_hevc_supported_);
+        const std::string& cur_gpu_id = app_cfg.screen_capture_plugin.record_gpu_id;
+        const std::string& cur_codec = app_cfg.screen_capture_plugin.record_codec;
+
+        const os::GpuAdapterOption* selected_gpu = nullptr;
+        if (owner_ != nullptr && !cur_gpu_id.empty()) {
+            for (const auto& gpu : owner_->recording_gpu_adapters_) {
+                if (gpu.id == cur_gpu_id) {
+                    selected_gpu = &gpu;
+                    break;
+                }
+            }
+        }
+
+        {
+            SettingRow fps_row{};
+            fps_row.kind = RowKind::Segmented;
+            fps_row.title = std::wstring(TrZhEn(L"帧率", L"Frame rate"));
+            fps_row.height_dip = kCardRowCompactHeightDip;
+            if (is_hw_encoder) {
+                fps_row.segments = {L"30 fps", L"60 fps", L"120 fps"};
+                const uint32_t cur_fps = app_cfg.screen_capture_plugin.record_fps;
+                fps_row.active_segment =
+                    (cur_fps <= 45u) ? 0u : ((cur_fps <= 90u) ? 1u : 2u);
+                fps_row.on_segment_selected = [this](size_t idx) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.screen_capture_plugin.record_fps =
+                        (idx == 0u) ? 30u : ((idx == 2u) ? 120u : 60u);
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                };
+            } else {
+                fps_row.segments = {L"30 fps", L"60 fps"};
+                fps_row.active_segment =
+                    (app_cfg.screen_capture_plugin.record_fps <= 45u) ? 0u : 1u;
+                fps_row.on_segment_selected = [this](size_t idx) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.screen_capture_plugin.record_fps = (idx == 0u) ? 30u : 60u;
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                };
+            }
+            rows_.push_back(std::move(fps_row));
+        }
+
+        {
+            SettingRow quality_row{};
+            quality_row.kind = RowKind::Segmented;
+            quality_row.title = std::wstring(TrZhEn(L"画质", L"Video quality"));
+            quality_row.height_dip = kCardRowCompactHeightDip;
+            quality_row.segments = {
+                std::wstring(TrZhEn(L"标准", L"Standard")),
+                std::wstring(TrZhEn(L"高", L"High")),
+                std::wstring(TrZhEn(L"原画", L"Original")),
+            };
+            const std::string& cur_q = app_cfg.screen_capture_plugin.record_quality;
+            quality_row.active_segment =
+                (cur_q == "standard") ? 0u : ((cur_q == "high") ? 1u : 2u);
+            quality_row.on_segment_selected = [this](size_t idx) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.screen_capture_plugin.record_quality =
+                    (idx == 0u) ? "standard" : ((idx == 1u) ? "high" : "original");
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            rows_.push_back(std::move(quality_row));
+        }
+
+        {
+            SettingRow enc_row{};
+            enc_row.kind = RowKind::Segmented;
+            enc_row.title = std::wstring(TrZhEn(L"编码方式", L"Encoder"));
+            enc_row.subtitle = is_hw_encoder
+                ? std::wstring(TrZhEn(
+                      L"使用显卡编码，占用更低",
+                      L"Uses GPU encoding for lower CPU usage"))
+                : std::wstring(TrZhEn(
+                      L"使用处理器编码，兼容性更好",
+                      L"Uses CPU encoding for broader compatibility"));
+            enc_row.height_dip = kCardRowTallHeightDip;
+            enc_row.segments = {
+                std::wstring(TrZhEn(L"硬件编码", L"Hardware")),
+                std::wstring(TrZhEn(L"软件编码", L"Software")),
+            };
+            enc_row.active_segment = is_hw_encoder ? 0u : 1u;
+            enc_row.on_segment_selected = [this](size_t idx) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.screen_capture_plugin.record_encoder_mode =
+                    (idx == 0u) ? "hardware" : "software";
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            rows_.push_back(std::move(enc_row));
+        }
+
+        {
+            SettingRow gpu_row{};
+            gpu_row.kind = RowKind::Dropdown;
+            gpu_row.title = std::wstring(TrZhEn(L"编码显卡", L"Encoding GPU"));
+            gpu_row.height_dip = kCardRowTallHeightDip;
+            const bool gpu_selectable = is_hw_encoder && has_hw_gpus;
+            gpu_row.enabled = gpu_selectable;
+
+            std::wstring gpu_label;
+            if (cur_gpu_id.empty()) {
+                gpu_label = std::wstring(TrZhEn(L"自动", L"Auto"));
+            } else if (selected_gpu != nullptr) {
+                gpu_label = os::FormatGpuAdapterDisplayLabel(*selected_gpu);
+            } else {
+                gpu_label = std::wstring(TrZhEn(L"已断开（自动）", L"Unavailable (Auto)"));
+            }
+
+            if (!is_hw_encoder) {
+                gpu_row.subtitle = std::wstring(TrZhEn(
+                    L"仅在硬件编码时生效",
+                    L"Only used with hardware encoding"));
+            } else if (gpus_loading) {
+                gpu_row.subtitle = std::wstring(TrZhEn(
+                    L"正在检测可用显卡...",
+                    L"Detecting available GPUs..."));
+            } else if (selected_gpu != nullptr) {
+                const std::wstring codecs = os::FormatGpuAdapterCodecsSummary(*selected_gpu);
+                if (!codecs.empty()) {
+                    gpu_row.subtitle =
+                        std::wstring(TrZhEn(L"支持 ", L"Supports ")) + codecs;
+                } else {
+                    gpu_row.subtitle = std::wstring(TrZhEn(
+                        L"该显卡不支持硬件编码",
+                        L"Hardware encoding unavailable on this GPU"));
+                }
+            } else if (!cur_gpu_id.empty()) {
+                gpu_row.subtitle = std::wstring(TrZhEn(
+                    L"原显卡已断开，将自动选择",
+                    L"Saved GPU unavailable; using Auto"));
+            } else if (has_hw_gpus) {
+                gpu_row.subtitle = std::wstring(TrZhEn(
+                    L"自动使用录制屏幕所在显卡",
+                    L"Uses the GPU driving the recorded display"));
+            } else {
+                gpu_row.subtitle = std::wstring(TrZhEn(
+                    L"未检测到可用显卡，将改用软件编码",
+                    L"No compatible GPU found; will use software"));
+            }
+
+            InlineActionBtn combo{};
+            combo.label = std::move(gpu_label);
+            combo.dropdown_chevron = true;
+            combo.enabled = gpu_selectable;
+            combo.on_click = [this, cur_gpu_id](const RectI& anchor_px) {
+                ShowRecordingGpuDropdownMenu(cur_gpu_id, anchor_px);
+            };
+            gpu_row.buttons.push_back(std::move(combo));
+            rows_.push_back(std::move(gpu_row));
+        }
+
+        {
+            SettingRow codec_row{};
+            codec_row.kind = RowKind::Segmented;
+            codec_row.title = std::wstring(TrZhEn(L"编码格式", L"Video codec"));
+            codec_row.height_dip = kCardRowTallHeightDip;
+
+            if (!is_hw_encoder) {
+                if (sw_hevc_supported) {
+                    codec_row.segments = {L"H.264", L"H.265"};
+                    const bool is_hevc = (cur_codec == "hevc");
+                    codec_row.active_segment = is_hevc ? 1u : 0u;
+                    codec_row.subtitle = is_hevc
+                        ? std::wstring(TrZhEn(
+                              L"压缩率更高，文件更小",
+                              L"Smaller files at similar quality"))
+                        : std::wstring(TrZhEn(
+                              L"兼容性最佳，适合大多数播放器",
+                              L"Best compatibility across players"));
+                    codec_row.on_segment_selected = [this](size_t idx) {
+                        if (!owner_ || !owner_->ctx_.configCenter) return;
+                        auto cfg = owner_->ctx_.configCenter->GetConfig();
+                        cfg.screen_capture_plugin.record_codec =
+                            (idx == 1u) ? "hevc" : "h264";
+                        (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                    };
+                } else {
+                    codec_row.segments = {L"H.264"};
+                    codec_row.active_segment = 0u;
+                    codec_row.subtitle = std::wstring(TrZhEn(
+                        L"兼容性最佳，适合大多数播放器",
+                        L"Best compatibility across players"));
+                }
+            } else {
+                codec_row.segments = {L"H.264", L"H.265", L"AV1"};
+                codec_row.active_segment =
+                    (cur_codec == "av1") ? 2u : ((cur_codec == "hevc") ? 1u : 0u);
+
+                auto check_gpu_codec = [&](const os::GpuAdapterOption& g) noexcept {
+                    if (cur_codec == "av1") return g.supports_hw_av1;
+                    if (cur_codec == "hevc") return g.supports_hw_hevc;
+                    return g.supports_hw_h264;
+                };
+                bool hw_supported = false;
+                if (selected_gpu != nullptr) {
+                    hw_supported = check_gpu_codec(*selected_gpu);
+                } else if (owner_ != nullptr) {
+                    bool checked_attached = false;
+                    for (const auto& g : owner_->recording_gpu_adapters_) {
+                        if (g.attached_outputs > 0u) {
+                            checked_attached = true;
+                            if (check_gpu_codec(g)) {
+                                hw_supported = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!checked_attached) {
+                        for (const auto& g : owner_->recording_gpu_adapters_) {
+                            if (check_gpu_codec(g)) {
+                                hw_supported = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (!hw_supported && has_hw_gpus) {
+                    codec_row.subtitle = std::wstring(TrZhEn(
+                        L"当前显卡不支持该格式，录制时将改用 H.264",
+                        L"Not supported on this GPU; will use H.264"));
+                } else if (cur_codec == "av1") {
+                    codec_row.subtitle = std::wstring(TrZhEn(
+                        L"压缩率最高，适合高画质与高帧率",
+                        L"Highest efficiency for high quality and FPS"));
+                } else if (cur_codec == "hevc") {
+                    codec_row.subtitle = std::wstring(TrZhEn(
+                        L"画质与体积均衡，文件更小",
+                        L"Balanced quality with smaller files"));
+                } else {
+                    codec_row.subtitle = std::wstring(TrZhEn(
+                        L"兼容性最佳，适合大多数播放器",
+                        L"Best compatibility across players"));
+                }
+
+                codec_row.on_segment_selected = [this](size_t idx) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.screen_capture_plugin.record_codec =
+                        (idx == 2u) ? "av1" : ((idx == 1u) ? "hevc" : "h264");
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                };
+            }
+            rows_.push_back(std::move(codec_row));
+        }
+
         // --- Screen Capture / Text Extraction (OCR) Component ---
         auto& ocr_mgr = os::OcrModelManager::Instance();
         const bool runtime_ok = ocr_mgr.IsRuntimeAvailable();
@@ -2583,8 +3052,8 @@ private:
         SettingRow ocr_row{};
         ocr_row.kind = RowKind::Toggle;
         ocr_row.title = std::wstring(TrZhEn(
-            L"使用 PP-OCRv5 离线引擎",
-            L"Use PP-OCRv5 offline engine"));
+            L"使用 PP-OCRv5 增强 OCR",
+            L"Use PP-OCRv5 enhanced OCR"));
         ocr_row.height_dip = kCardRowTallHeightDip;
 
         if (!runtime_ok) {
@@ -2637,8 +3106,8 @@ private:
                     L"Download failed, toggle to retry"));
             } else {
                 ocr_row.subtitle = std::wstring(TrZhEn(
-                    L"开启后下载模型（约 20.5 MB）",
-                    L"Downloads models (~20.5 MB) when enabled"));
+                    L"开启后下载离线模型（约 20.5 MB）",
+                    L"Downloads offline models (~20.5 MB) when enabled"));
             }
             ocr_row.on_toggle = [this](bool on) {
                 if (on && owner_) {
@@ -5949,6 +6418,102 @@ private:
             owner_->GetHwnd(), placement, std::move(items));
     }
 
+    void ShowClipboardLimitDropdownMenu(uint32_t current_limit, const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        constexpr uint32_t kPresets[] = {0u, 50u, 100u, 200u, 500u};
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(std::size(kPresets));
+        auto alive = owner_->alive_token_;
+        for (uint32_t limit : kPresets) {
+            ui::PopupMenuItem item{};
+            item.label = FormatClipboardLimitLabel(limit);
+            item.is_checked = (limit == current_limit);
+            item.is_radio_check = true;
+            item.on_invoke = [this, alive, limit]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) ||
+                    !owner_ || !owner_->ctx_.configCenter) {
+                    return;
+                }
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.clipboard_plugin.max_history_items = limit;
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                RebuildRows();
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.left, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowRecordingGpuDropdownMenu(const std::string& current_gpu_id, const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        if (!owner_->recording_gpus_loaded_ && !owner_->recording_gpus_loading_) {
+            owner_->RefreshRecordingGpusAsync();
+        }
+
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(owner_->recording_gpu_adapters_.size() + 1u);
+        auto alive = owner_->alive_token_;
+
+        {
+            ui::PopupMenuItem auto_item{};
+            auto_item.label = std::wstring(TrZhEn(L"自动", L"Auto"));
+            auto_item.shortcut_hint = std::wstring(TrZhEn(L"跟随屏幕", L"Follow display"));
+            auto_item.is_checked = current_gpu_id.empty();
+            auto_item.is_radio_check = true;
+            auto_item.on_invoke = [this, alive]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) ||
+                    !owner_ || !owner_->ctx_.configCenter) {
+                    return;
+                }
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.screen_capture_plugin.record_gpu_id.clear();
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            items.push_back(std::move(auto_item));
+        }
+
+        for (const auto& gpu : owner_->recording_gpu_adapters_) {
+            ui::PopupMenuItem item{};
+            item.label = os::FormatGpuAdapterDisplayLabel(gpu);
+            item.shortcut_hint = os::FormatGpuAdapterCodecsSummary(gpu);
+            item.is_checked = (!current_gpu_id.empty() && gpu.id == current_gpu_id);
+            item.is_radio_check = true;
+            std::string chosen_id = gpu.id;
+            item.on_invoke = [this, alive, chosen_id = std::move(chosen_id)]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) ||
+                    !owner_ || !owner_->ctx_.configCenter) {
+                    return;
+                }
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.screen_capture_plugin.record_gpu_id = chosen_id;
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.left, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+        placement.max_width_dip = 460.0f;
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
     void ShowMonitorDropdownMenu(const RectI& anchor_px) {
         if (!owner_ || owner_->displays_.size() <= 1) return;
         EnsureSharedPopupReady();
@@ -6929,7 +7494,7 @@ private:
                 float right_cursor = (row.kind == RowKind::SectionHeader) ? card_right : (card_right - 12.0f);
 
                 const float card_w = card_right - card_left;
-                const float max_dropdown_btn_w = (std::max)(110.0f, card_w * 0.46f);
+                const float max_dropdown_btn_w = (std::max)(110.0f, card_w * 0.52f);
                 std::vector<float> btn_widths;
                 btn_widths.reserve(row.buttons.size());
                 float total_btns_w = 0.0f;
@@ -9166,6 +9731,7 @@ private:
 
     SettingsDialogWindow* owner_ = nullptr;
     std::vector<SettingRow> rows_;
+    bool rebuilding_rows_ = false;
     float sidebar_width_dip_ = kDefaultSidebarWidthDip;
     float content_height_dip_ = 0.0f;
     float scroll_y_dip_ = 0.0f;
@@ -9259,6 +9825,11 @@ void SettingsDialogWindow::Shutdown() noexcept {
     input_catalog_.shrink_to_fit();
     input_catalog_loaded_ = false;
     input_snapshot_ = {};
+    recording_gpu_adapters_.clear();
+    recording_gpu_adapters_.shrink_to_fit();
+    recording_gpus_loaded_ = false;
+    recording_gpus_loading_ = false;
+    ++recording_gpus_seq_;
     system_power_snapshots_loaded_ = false;
     ReleaseIdleWindowAndWidgets();
 }
@@ -9319,6 +9890,10 @@ bool SettingsDialogWindow::OpenInternal(
     is_opening_ = true;
     uninstall_launched_ = false;
     ocr_download_snapshot_ = os::OcrModelManager::Instance().GetSnapshot();
+    recording_gpu_adapters_.clear();
+    recording_gpus_loaded_ = false;
+    recording_gpus_loading_ = false;
+    ++recording_gpus_seq_;
 
     if (target_tab.has_value() && *target_tab == NavTab::Security && !os::IsDefenderAvailable()) {
         target_tab = NavTab::System;
@@ -9411,6 +9986,10 @@ bool SettingsDialogWindow::OpenInternal(
     widget_host_.RenderToSurface();
 
     is_opening_ = false;
+
+    if (mode_ == DialogMode::FullSettings && !recording_gpus_loaded_ && !recording_gpus_loading_) {
+        RefreshRecordingGpusAsync();
+    }
 
     if (visibility_changed_cb_) {
         visibility_changed_cb_(true, active_monitor_);
@@ -9547,6 +10126,11 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
     input_catalog_.shrink_to_fit();
     input_catalog_loaded_ = false;
     input_snapshot_ = {};
+    recording_gpu_adapters_.clear();
+    recording_gpu_adapters_.shrink_to_fit();
+    recording_gpus_loaded_ = false;
+    recording_gpus_loading_ = false;
+    ++recording_gpus_seq_;
     system_power_snapshots_loaded_ = false;
 
     surface_.Shutdown();
@@ -9597,6 +10181,11 @@ void SettingsDialogWindow::TrimResources() {
     input_catalog_.shrink_to_fit();
     input_catalog_loaded_ = false;
     input_snapshot_ = {};
+    recording_gpu_adapters_.clear();
+    recording_gpu_adapters_.shrink_to_fit();
+    recording_gpus_loaded_ = false;
+    recording_gpus_loading_ = false;
+    ++recording_gpus_seq_;
     system_power_snapshots_loaded_ = false;
     if (root_widget_) {
         root_widget_->ClearAllRows();
@@ -9617,7 +10206,11 @@ void SettingsDialogWindow::OnConfigReloaded(ConfigReloadDomain /*domain_mask*/) 
     const wchar_t* win_title = (mode_ == DialogMode::StandaloneUninstall)
         ? TrZhEnC(L"卸载 LiteShell", L"Uninstall LiteShell")
         : TrZhEnC(L"LiteShell 设置", L"LiteShell Settings");
-    ::SetWindowTextW(GetHwnd(), win_title);
+    wchar_t cur_title[128]{};
+    ::GetWindowTextW(GetHwnd(), cur_title, static_cast<int>(std::size(cur_title)));
+    if (std::wstring_view(cur_title) != std::wstring_view(win_title)) {
+        ::SetWindowTextW(GetHwnd(), win_title);
+    }
 
     if (root_widget_) {
         root_widget_->RebuildRows();
@@ -9667,6 +10260,9 @@ void SettingsDialogWindow::OnDeviceLostRecovered() {
 }
 
 void SettingsDialogWindow::OnDisplayTopologyChanged() {
+    recording_gpus_loaded_ = false;
+    recording_gpus_loading_ = false;
+    ++recording_gpus_seq_;
     if (!is_visible_ || !IsValid()) {
         return;
     }
@@ -9675,6 +10271,8 @@ void SettingsDialogWindow::OnDisplayTopologyChanged() {
         if (root_widget_) {
             root_widget_->RebuildRows();
         }
+    } else if (mode_ == DialogMode::FullSettings && active_tab_ == NavTab::Launcher) {
+        RefreshRecordingGpusAsync();
     }
     RepositionOnActiveMonitor();
 }
@@ -9737,6 +10335,12 @@ void SettingsDialogWindow::ApplyWindowGeometryForCurrentState() {
     }
     uint32_t dpi = GetDpi();
     const RectI bounds = ComputeCenteredBounds(active_monitor_, mode_, dpi);
+    const bool bounds_changed =
+        (bounds.left != target_bounds_px_.left || bounds.top != target_bounds_px_.top ||
+         bounds.right != target_bounds_px_.right || bounds.bottom != target_bounds_px_.bottom);
+    if (!bounds_changed && surface_.IsValid() && surface_.GetDpi() == dpi) {
+        return;
+    }
     target_bounds_px_ = bounds;
     SetBounds(bounds, SWP_NOACTIVATE | SWP_NOZORDER);
     surface_.Resize(bounds.Width(), bounds.Height(), dpi);
@@ -9781,7 +10385,8 @@ void SettingsDialogWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested
 void SettingsDialogWindow::OnPaint() {
     PAINTSTRUCT ps{};
     ::BeginPaint(GetHwnd(), &ps);
-    if (is_visible_ && surface_.IsValid()) {
+    if (is_visible_ && surface_.IsValid() &&
+        !(root_widget_ && root_widget_->IsRebuildingRows())) {
         ScopedFlagGuard paint_guard(in_paint_);
         widget_host_.RenderToSurface();
     }
@@ -10553,6 +11158,44 @@ void SettingsDialogWindow::BrowseAndAddCustomScanFolder() {
     (void)ctx_.configCenter->SaveConfig(cfg, true);
 }
 
+void SettingsDialogWindow::BrowseScreenCaptureSaveDir(bool is_record) {
+    if (browse_modal_open_ || ctx_.configCenter == nullptr) {
+        return;
+    }
+
+    ScopedFlagGuard modal_guard(browse_modal_open_);
+    used_shell_file_dialog_ = true;
+
+    const auto cur_cfg = ctx_.configCenter->GetConfig().screen_capture_plugin;
+    std::wstring initial_dir = is_record ? cur_cfg.record_save_dir : cur_cfg.snip_save_dir;
+    if (initial_dir.empty()) {
+        initial_dir = is_record
+            ? QueryDefaultScreenRecordingsDirDisplay()
+            : QueryDefaultScreenshotsDirDisplay();
+    }
+
+    const std::wstring title(is_record
+        ? TrZhEn(L"选择录屏保存目录", L"Select Recording Save Folder")
+        : TrZhEn(L"选择截图保存目录", L"Select Screenshot Save Folder"));
+    const auto picked = RunShellFileOrFolderDialog(GetHwnd(), true, title, initial_dir);
+    ::CoFreeUnusedLibrariesEx(0, 0);
+
+    if (!picked.has_value() || picked->empty()) {
+        return;
+    }
+
+    auto cfg = ctx_.configCenter->GetConfig();
+    if (is_record) {
+        cfg.screen_capture_plugin.record_save_dir = *picked;
+    } else {
+        cfg.screen_capture_plugin.snip_save_dir = *picked;
+    }
+    (void)ctx_.configCenter->SaveConfig(cfg, true);
+    if (root_widget_) {
+        root_widget_->RebuildRows();
+    }
+}
+
 void SettingsDialogWindow::OpenConfigFolderInFileManager() {
     if (ctx_.configCenter == nullptr || ctx_.eventBus == nullptr) {
         return;
@@ -10874,6 +11517,40 @@ void SettingsDialogWindow::ShowToastWarning(std::wstring message) {
 
 void SettingsDialogWindow::ShowToastInfo(std::wstring message) {
     ShowInlineToast(InlineToastKind::Info, std::move(message), 2600);
+}
+
+void SettingsDialogWindow::RefreshRecordingGpusAsync() {
+    recording_gpus_loading_ = true;
+    const uint64_t req_seq = ++recording_gpus_seq_;
+    if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+        std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+        auto* bus = ctx_.eventBus;
+        ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq]() {
+            std::vector<os::GpuAdapterOption> adapters = os::EnumerateEncodingGpuAdapters(true);
+            const bool sw_hevc = os::HasSoftwareHevcEncoder();
+            bus->PostCallbackToMainThread(
+                [this, weak_alive, req_seq, adapters = std::move(adapters), sw_hevc]() mutable {
+                    auto guard = weak_alive.lock();
+                    if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                        req_seq != recording_gpus_seq_) {
+                        return;
+                    }
+                    recording_gpu_adapters_ = std::move(adapters);
+                    recording_sw_hevc_supported_ = sw_hevc;
+                    recording_gpus_loaded_ = true;
+                    recording_gpus_loading_ = false;
+                    if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                        active_tab_ == NavTab::Launcher && root_widget_) {
+                        root_widget_->RebuildRows();
+                    }
+                });
+        });
+    } else {
+        recording_gpu_adapters_ = os::EnumerateEncodingGpuAdapters(true);
+        recording_sw_hevc_supported_ = os::HasSoftwareHevcEncoder();
+        recording_gpus_loaded_ = true;
+        recording_gpus_loading_ = false;
+    }
 }
 
 void SettingsDialogWindow::RefreshDefenderStatusAsync() {
@@ -11669,7 +12346,11 @@ void SettingsDialogWindow::SwitchNavTabImmediate(NavTab next_tab) {
         return;
     }
     active_tab_ = next_tab;
-    if (next_tab == NavTab::Display) {
+    if (next_tab == NavTab::Launcher) {
+        if (!recording_gpus_loaded_ && !recording_gpus_loading_) {
+            RefreshRecordingGpusAsync();
+        }
+    } else if (next_tab == NavTab::Display) {
         RefreshDisplaySnapshots();
         RefreshHardwareSnapshots();
     } else if (next_tab == NavTab::Security) {

@@ -2,6 +2,7 @@
 
 #include "os/pch.h"
 #include "os/services/DefenderSecurityService.h"
+#include "os/services/GpuEncoderDiscovery.h"
 #include "os/services/InputSettingsService.h"
 #include "os/services/OcrModelManager.h"
 #include "os/services/SystemSettingsService.h"
@@ -178,6 +179,7 @@ private:
     void RefreshInputSnapshot();
     const std::vector<os::InputLanguageCatalogGroup>& EnsureInputCatalogLoaded();
     void RefreshDefenderStatusAsync();
+    void RefreshRecordingGpusAsync();
     void LoadDefenderAdminSnapshotAsync();
     void RunDefenderScanAsync(int scan_type, std::wstring target_path = {});
     void RunDefenderSignatureUpdateAsync();
@@ -226,6 +228,7 @@ private:
     // File / Folder pickers & actions
     void BrowseWallpaperPath(bool is_portrait);
     void BrowseAndAddCustomScanFolder();
+    void BrowseScreenCaptureSaveDir(bool is_record);
     void OpenConfigFolderInFileManager();
     void OpenLogsFolderInFileManager();
     void ClearLogsAndDumpsWithToast();
@@ -329,6 +332,11 @@ private:
     UpdateService* update_service_ = nullptr;
     UpdateSnapshot update_snapshot_{};
     os::OcrDownloadSnapshot ocr_download_snapshot_{};
+    std::vector<os::GpuAdapterOption> recording_gpu_adapters_;
+    bool recording_gpus_loaded_ = false;
+    bool recording_gpus_loading_ = false;
+    bool recording_sw_hevc_supported_ = false;
+    uint64_t recording_gpus_seq_ = 0;
 };
 
 } // namespace liteshell::modules

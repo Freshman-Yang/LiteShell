@@ -2,11 +2,15 @@
 #include "plugins/screen_capture/record/MediaOutputMuxer.h"
 
 #include "common/I18n.h"
+#include "common/Logger.h"
+#include "os/services/GpuEncoderDiscovery.h"
 #include "plugins/screen_capture/common/CaptureCommon.h"
+#include <codecapi.h>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#include <strmif.h>
 #include <winioctl.h>
 
 namespace liteshell::plugins::screen_capture {
@@ -24,6 +28,95 @@ constexpr uint32_t kVideoFps = 60;
 constexpr uint16_t kWaveFormatIeeeFloatTag = 0x0003;
 constexpr size_t kWavWriteBufferBytes = 64u * 1024u;
 constexpr size_t kMaxNv12BufferPoolSize = 4u;
+constexpr size_t kMaxNv12GpuPoolSize = 8u;
+
+[[nodiscard]] bool TryQueryDeviceAdapterDesc(
+    ID3D11Device* device,
+    DXGI_ADAPTER_DESC1& out_desc) noexcept {
+    if (device == nullptr) {
+        return false;
+    }
+    ComPtr<IDXGIDevice> dxgi_dev;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi_dev))) || dxgi_dev == nullptr) {
+        return false;
+    }
+    ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(dxgi_dev->GetAdapter(&adapter)) || adapter == nullptr) {
+        return false;
+    }
+    ComPtr<IDXGIAdapter1> adapter1;
+    if (FAILED(adapter.As(&adapter1)) || adapter1 == nullptr) {
+        return false;
+    }
+    return SUCCEEDED(adapter1->GetDesc1(&out_desc));
+}
+
+[[nodiscard]] bool SameLuid(const LUID& a, const LUID& b) noexcept {
+    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
+[[nodiscard]] bool CreateDedicatedEncodeD3DDevice(
+    IDXGIAdapter1* adapter,
+    ComPtr<ID3D11Device>& out_device,
+    ComPtr<ID3D11DeviceContext>& out_context) noexcept {
+    static constexpr D3D_FEATURE_LEVEL kLevels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    };
+    const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    const D3D_DRIVER_TYPE drv =
+        (adapter != nullptr) ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+
+    if (FAILED(::D3D11CreateDevice(
+            adapter,
+            drv,
+            nullptr,
+            flags,
+            kLevels,
+            static_cast<UINT>(std::size(kLevels)),
+            D3D11_SDK_VERSION,
+            &out_device,
+            &fl,
+            &out_context)) ||
+        out_device == nullptr || out_context == nullptr) {
+        return false;
+    }
+
+    ComPtr<ID3D10Multithread> multithread;
+    if (SUCCEEDED(out_device.As(&multithread)) && multithread != nullptr) {
+        (void)multithread->SetMultithreadProtected(TRUE);
+    }
+    return true;
+}
+
+[[nodiscard]] const char* CodecGuidToName(const GUID& subtype) noexcept {
+    if (subtype == MFVideoFormat_HEVC) {
+        return "H.265";
+    }
+    if (subtype == MFVideoFormat_AV1) {
+        return "AV1";
+    }
+    return "H.264";
+}
+
+[[nodiscard]] std::wstring GetMfAttrString(IMFAttributes* attrs, REFGUID key) {
+    if (attrs == nullptr) {
+        return {};
+    }
+    UINT32 len = 0;
+    if (FAILED(attrs->GetStringLength(key, &len)) || len == 0) {
+        return {};
+    }
+    std::wstring out(len + 1u, L'\0');
+    if (FAILED(attrs->GetString(key, out.data(), len + 1u, &len))) {
+        return {};
+    }
+    out.resize(len);
+    return out;
+}
 
 [[nodiscard]] int64_t QueryQpcNow() noexcept {
     LARGE_INTEGER li{};
@@ -391,6 +484,8 @@ struct MediaOutputMuxer::Impl {
 
     uint32_t video_width_{0};
     uint32_t video_height_{0};
+    uint32_t video_fps_{kVideoFps};
+    std::string video_quality_{"original"};
     DWORD video_stream_index_{0};
     DWORD audio_stream_index_{0};
     uint64_t video_samples_written_{0};
@@ -401,6 +496,33 @@ struct MediaOutputMuxer::Impl {
     std::filesystem::path primary_path_;
     std::wstring base_stem_;
     std::unordered_set<std::wstring> used_paths_lower_;
+    ComPtr<ID3D11Device> encode_device_;
+    ComPtr<ID3D11DeviceContext> encode_context_;
+    bool owns_encode_device_{false};
+    bool same_gpu_zero_copy_{false};
+    bool use_gpu_video_processor_{false};
+    bool active_hw_encoder_{false};
+    std::string active_codec_name_{"H.264"};
+    std::wstring active_gpu_name_;
+
+    // Hardware BGRA -> NV12 D3D11 VideoProcessor & bounded NV12 texture pool
+    ComPtr<ID3D11VideoDevice> video_device_;
+    ComPtr<ID3D11VideoContext> video_context_;
+    ComPtr<ID3D11VideoContext1> video_context1_;
+    ComPtr<ID3D11VideoProcessorEnumerator> vp_enum_;
+    ComPtr<ID3D11VideoProcessor> video_processor_;
+    ComPtr<ID3D11Texture2D> cached_input_tex_;
+    ComPtr<ID3D11VideoProcessorInputView> cached_input_view_;
+    ComPtr<ID3D11Texture2D> upload_bgra_tex_;
+    ComPtr<ID3D11VideoProcessorInputView> upload_input_view_;
+
+    struct GpuNv12Slot {
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11VideoProcessorOutputView> out_view;
+        ULONG idle_ref_count{0};
+    };
+    std::vector<GpuNv12Slot> nv12_gpu_pool_;
+
     ComPtr<IMFDXGIDeviceManager> dxgi_manager_;
     UINT dxgi_reset_token_{0};
     ComPtr<IMFSinkWriter> sink_writer_;
@@ -408,6 +530,268 @@ struct MediaOutputMuxer::Impl {
     LosslessFloatWavWriter main_wav_writer_;
     std::vector<LosslessFloatWavWriter> sub_track_writers_;
     std::vector<int16_t> pcm16_scratch_;
+
+    void ReleaseGpuVideoResourcesLocked() noexcept {
+        nv12_gpu_pool_.clear();
+        nv12_gpu_pool_.shrink_to_fit();
+        upload_input_view_.Reset();
+        upload_bgra_tex_.Reset();
+        cached_input_view_.Reset();
+        cached_input_tex_.Reset();
+        video_processor_.Reset();
+        vp_enum_.Reset();
+        video_context1_.Reset();
+        video_context_.Reset();
+        video_device_.Reset();
+        use_gpu_video_processor_ = false;
+        same_gpu_zero_copy_ = false;
+    }
+
+    void ReleaseEncodeDeviceLocked() noexcept {
+        ReleaseGpuVideoResourcesLocked();
+        dxgi_manager_.Reset();
+        dxgi_reset_token_ = 0;
+
+        if (owns_encode_device_) {
+            if (encode_context_ != nullptr) {
+                encode_context_->ClearState();
+                encode_context_->Flush();
+            }
+            if (encode_device_ != nullptr) {
+                ComPtr<IDXGIDevice3> dxgi_dev3;
+                if (SUCCEEDED(encode_device_.As(&dxgi_dev3)) && dxgi_dev3 != nullptr) {
+                    dxgi_dev3->Trim();
+                }
+            }
+        }
+        encode_context_.Reset();
+        encode_device_.Reset();
+        owns_encode_device_ = false;
+    }
+
+    [[nodiscard]] bool InitGpuVideoProcessorLocked() noexcept {
+        ReleaseGpuVideoResourcesLocked();
+        if (encode_device_ == nullptr || encode_context_ == nullptr ||
+            video_width_ < 2u || video_height_ < 2u) {
+            return false;
+        }
+
+        if (FAILED(encode_device_.As(&video_device_)) || video_device_ == nullptr ||
+            FAILED(encode_context_.As(&video_context_)) || video_context_ == nullptr) {
+            ReleaseGpuVideoResourcesLocked();
+            return false;
+        }
+        (void)encode_context_.As(&video_context1_);
+
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc{};
+        cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        cdesc.InputFrameRate = {video_fps_, 1u};
+        cdesc.InputWidth = video_width_;
+        cdesc.InputHeight = video_height_;
+        cdesc.OutputFrameRate = {video_fps_, 1u};
+        cdesc.OutputWidth = video_width_;
+        cdesc.OutputHeight = video_height_;
+        cdesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+        if (FAILED(video_device_->CreateVideoProcessorEnumerator(&cdesc, &vp_enum_)) ||
+            vp_enum_ == nullptr) {
+            ReleaseGpuVideoResourcesLocked();
+            return false;
+        }
+
+        UINT bgra_support = 0;
+        UINT nv12_support = 0;
+        if (FAILED(vp_enum_->CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM, &bgra_support)) ||
+            (bgra_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) == 0u ||
+            FAILED(vp_enum_->CheckVideoProcessorFormat(DXGI_FORMAT_NV12, &nv12_support)) ||
+            (nv12_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT) == 0u) {
+            ReleaseGpuVideoResourcesLocked();
+            return false;
+        }
+
+        if (FAILED(video_device_->CreateVideoProcessor(vp_enum_.Get(), 0u, &video_processor_)) ||
+            video_processor_ == nullptr) {
+            ReleaseGpuVideoResourcesLocked();
+            return false;
+        }
+
+        // Disable driver video post-processing (sharpening/denoise/contrast) to keep desktop text crisp.
+        video_context_->VideoProcessorSetStreamAutoProcessingMode(video_processor_.Get(), 0u, FALSE);
+
+        if (video_context1_ != nullptr) {
+            video_context1_->VideoProcessorSetStreamColorSpace1(
+                video_processor_.Get(), 0u, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            video_context1_->VideoProcessorSetOutputColorSpace1(
+                video_processor_.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+        } else {
+            D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
+            in_cs.Usage = 0; // Playback
+            in_cs.RGB_Range = 0; // Full 0-255
+            in_cs.YCbCr_Matrix = 1; // BT.709
+            in_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+            video_context_->VideoProcessorSetStreamColorSpace(video_processor_.Get(), 0u, &in_cs);
+
+            D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
+            out_cs.Usage = 0;
+            out_cs.RGB_Range = 1; // Studio 16-235
+            out_cs.YCbCr_Matrix = 1; // BT.709
+            out_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+            video_context_->VideoProcessorSetOutputColorSpace(video_processor_.Get(), &out_cs);
+        }
+
+        // Verify NV12 output view creation works on this device before committing to GPU path.
+        D3D11_TEXTURE2D_DESC nv12_desc{};
+        nv12_desc.Width = video_width_;
+        nv12_desc.Height = video_height_;
+        nv12_desc.MipLevels = 1u;
+        nv12_desc.ArraySize = 1u;
+        nv12_desc.Format = DXGI_FORMAT_NV12;
+        nv12_desc.SampleDesc.Count = 1u;
+        nv12_desc.Usage = D3D11_USAGE_DEFAULT;
+        nv12_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+        GpuNv12Slot first_slot{};
+        if (FAILED(encode_device_->CreateTexture2D(&nv12_desc, nullptr, &first_slot.tex)) ||
+            first_slot.tex == nullptr) {
+            ReleaseGpuVideoResourcesLocked();
+            return false;
+        }
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        if (FAILED(video_device_->CreateVideoProcessorOutputView(
+                first_slot.tex.Get(), vp_enum_.Get(), &ovd, &first_slot.out_view)) ||
+            first_slot.out_view == nullptr) {
+            ReleaseGpuVideoResourcesLocked();
+            return false;
+        }
+        first_slot.tex->AddRef();
+        first_slot.idle_ref_count = first_slot.tex->Release();
+        try {
+            nv12_gpu_pool_.push_back(std::move(first_slot));
+        } catch (...) {
+            ReleaseGpuVideoResourcesLocked();
+            return false;
+        }
+
+        use_gpu_video_processor_ = true;
+        return true;
+    }
+
+    [[nodiscard]] bool AcquireNv12GpuTargetLocked(
+        ComPtr<ID3D11Texture2D>& out_tex,
+        ComPtr<ID3D11VideoProcessorOutputView>& out_view) noexcept {
+        for (auto& slot : nv12_gpu_pool_) {
+            if (slot.tex == nullptr || slot.out_view == nullptr) {
+                continue;
+            }
+            slot.tex->AddRef();
+            const ULONG refs = slot.tex->Release();
+            if (refs <= slot.idle_ref_count) {
+                out_tex = slot.tex;
+                out_view = slot.out_view;
+                return true;
+            }
+        }
+
+        if (encode_device_ == nullptr || video_device_ == nullptr || vp_enum_ == nullptr) {
+            return false;
+        }
+
+        D3D11_TEXTURE2D_DESC nv12_desc{};
+        nv12_desc.Width = video_width_;
+        nv12_desc.Height = video_height_;
+        nv12_desc.MipLevels = 1u;
+        nv12_desc.ArraySize = 1u;
+        nv12_desc.Format = DXGI_FORMAT_NV12;
+        nv12_desc.SampleDesc.Count = 1u;
+        nv12_desc.Usage = D3D11_USAGE_DEFAULT;
+        nv12_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+        GpuNv12Slot created{};
+        if (FAILED(encode_device_->CreateTexture2D(&nv12_desc, nullptr, &created.tex)) ||
+            created.tex == nullptr) {
+            return false;
+        }
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        if (FAILED(video_device_->CreateVideoProcessorOutputView(
+                created.tex.Get(), vp_enum_.Get(), &ovd, &created.out_view)) ||
+            created.out_view == nullptr) {
+            return false;
+        }
+        created.tex->AddRef();
+        created.idle_ref_count = created.tex->Release();
+
+        out_tex = created.tex;
+        out_view = created.out_view;
+        if (nv12_gpu_pool_.size() < kMaxNv12GpuPoolSize) {
+            try {
+                nv12_gpu_pool_.push_back(std::move(created));
+            } catch (...) {
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool ConvertAndWriteGpuTextureLocked(
+        ID3D11Texture2D* bgra_tex,
+        ID3D11VideoProcessorInputView* input_view,
+        int64_t timestamp_hns,
+        int64_t duration_hns) noexcept {
+        if (bgra_tex == nullptr || input_view == nullptr || !use_gpu_video_processor_ ||
+            video_context_ == nullptr || video_processor_ == nullptr || sink_writer_ == nullptr) {
+            return false;
+        }
+
+        ComPtr<ID3D11Texture2D> nv12_tex;
+        ComPtr<ID3D11VideoProcessorOutputView> nv12_out_view;
+        if (!AcquireNv12GpuTargetLocked(nv12_tex, nv12_out_view)) {
+            return false;
+        }
+
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = input_view;
+        if (FAILED(video_context_->VideoProcessorBlt(
+                video_processor_.Get(), nv12_out_view.Get(), 0u, 1u, &stream))) {
+            return false;
+        }
+        encode_context_->Flush();
+
+        ComPtr<IMFMediaBuffer> media_buffer;
+        if (FAILED(::MFCreateDXGISurfaceBuffer(
+                __uuidof(ID3D11Texture2D), nv12_tex.Get(), 0u, FALSE, &media_buffer)) ||
+            media_buffer == nullptr) {
+            return false;
+        }
+
+        ComPtr<IMF2DBuffer> buf2d;
+        DWORD contig_len = 0;
+        if (SUCCEEDED(media_buffer.As(&buf2d)) && buf2d != nullptr &&
+            SUCCEEDED(buf2d->GetContiguousLength(&contig_len)) && contig_len > 0) {
+            (void)media_buffer->SetCurrentLength(contig_len);
+        } else {
+            const DWORD fallback_len = static_cast<DWORD>(
+                static_cast<size_t>(video_width_) * static_cast<size_t>(video_height_) * 3u / 2u);
+            (void)media_buffer->SetCurrentLength(fallback_len);
+        }
+
+        ComPtr<IMFSample> sample;
+        if (FAILED(::MFCreateSample(&sample)) || sample == nullptr) {
+            return false;
+        }
+        (void)sample->AddBuffer(media_buffer.Get());
+        (void)sample->SetSampleTime(timestamp_hns >= 0 ? timestamp_hns : 0);
+        const int64_t default_dur_hns =
+            10'000'000LL / static_cast<int64_t>((std::max)(video_fps_, 1u));
+        (void)sample->SetSampleDuration(duration_hns > 0 ? duration_hns : default_dur_hns);
+
+        if (FAILED(sink_writer_->WriteSample(video_stream_index_, sample.Get()))) {
+            return false;
+        }
+        ++video_samples_written_;
+        return true;
+    }
 
     void OpenDynamicSubTrackLocked(std::wstring_view raw_label) {
         std::wstring clean_label = SanitizeFileComponent(raw_label);
@@ -480,7 +864,15 @@ struct MediaOutputMuxer::Impl {
 
     [[nodiscard]] bool TryConfigureSinkWriter(
         IMFDXGIDeviceManager* dxgi_mgr,
-        const GUID& video_out_subtype) noexcept {
+        const GUID& video_out_subtype,
+        bool enable_hardware,
+        bool require_hardware_mft,
+        bool dxgi_surface_input,
+        bool& out_is_hw_mft,
+        std::wstring& out_mft_info) noexcept {
+        out_is_hw_mft = false;
+        out_mft_info.clear();
+
         sink_writer_.Reset();
         if (!primary_path_.empty()) {
             std::error_code rm_ec;
@@ -500,9 +892,10 @@ struct MediaOutputMuxer::Impl {
         if (FAILED(::MFCreateAttributes(&attrs, dxgi_mgr != nullptr ? 3u : 2u)) || attrs == nullptr) {
             return false;
         }
-        (void)attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+        (void)attrs->SetUINT32(
+            MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, enable_hardware ? TRUE : FALSE);
         (void)attrs->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4);
-        if (dxgi_mgr != nullptr) {
+        if (enable_hardware && dxgi_mgr != nullptr) {
             (void)attrs->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, dxgi_mgr);
         }
 
@@ -515,48 +908,156 @@ struct MediaOutputMuxer::Impl {
             return fail_cleanup();
         }
 
-        // Configure H.264 / HEVC output video stream
+        // Configure H.264 / HEVC / AV1 output video stream
         ComPtr<IMFMediaType> video_out;
         if (FAILED(::MFCreateMediaType(&video_out)) || video_out == nullptr) {
             return fail_cleanup();
         }
 
-        const uint64_t raw_bitrate =
+        const bool high_fps = (video_fps_ > 60u);
+        uint64_t divisor = 6ULL;
+        uint64_t min_bitrate = 8'000'000ULL;
+        uint64_t max_bitrate = high_fps ? 80'000'000ULL : 60'000'000ULL;
+        if (video_quality_ == "standard") {
+            divisor = 16ULL;
+            min_bitrate = 2'000'000ULL;
+            max_bitrate = high_fps ? 24'000'000ULL : 16'000'000ULL;
+        } else if (video_quality_ == "high") {
+            divisor = 10ULL;
+            min_bitrate = 4'000'000ULL;
+            max_bitrate = high_fps ? 40'000'000ULL : 28'000'000ULL;
+        }
+        uint64_t raw_bitrate =
             (static_cast<uint64_t>(video_width_) *
              static_cast<uint64_t>(video_height_) *
-             static_cast<uint64_t>(kVideoFps)) /
-            8ULL;
+             static_cast<uint64_t>(video_fps_)) /
+            divisor;
+        // Scale bitrate by codec compression efficiency so H.265 / AV1 deliver smaller files at similar quality.
+        if (video_out_subtype == MFVideoFormat_AV1) {
+            raw_bitrate = (raw_bitrate * 65ULL) / 100ULL;
+        } else if (video_out_subtype == MFVideoFormat_HEVC) {
+            raw_bitrate = (raw_bitrate * 75ULL) / 100ULL;
+        }
         const uint32_t target_bitrate = static_cast<uint32_t>(
-            std::clamp<uint64_t>(raw_bitrate, 4'000'000ULL, 40'000'000ULL));
+            std::clamp<uint64_t>(raw_bitrate, min_bitrate, max_bitrate));
 
         (void)video_out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         (void)video_out->SetGUID(MF_MT_SUBTYPE, video_out_subtype);
         (void)video_out->SetUINT32(MF_MT_AVG_BITRATE, target_bitrate);
         (void)video_out->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        if (video_out_subtype == MFVideoFormat_H264) {
+            (void)video_out->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+        }
+        (void)video_out->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        (void)video_out->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+        (void)video_out->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        (void)video_out->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
         (void)::MFSetAttributeSize(video_out.Get(), MF_MT_FRAME_SIZE, video_width_, video_height_);
-        (void)::MFSetAttributeRatio(video_out.Get(), MF_MT_FRAME_RATE, kVideoFps, 1);
+        (void)::MFSetAttributeRatio(video_out.Get(), MF_MT_FRAME_RATE, video_fps_, 1);
         (void)::MFSetAttributeRatio(video_out.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 
         if (FAILED(sink_writer_->AddStream(video_out.Get(), &video_stream_index_))) {
             return fail_cleanup();
         }
 
-        // Configure strictly top-down NV12 input video stream (universally top-down across all
-        // hardware & software MFTs and natively supported at 2560x1440 / 4K).
-        ComPtr<IMFMediaType> video_in;
-        if (FAILED(::MFCreateMediaType(&video_in)) || video_in == nullptr) {
+        // Configure strictly top-down NV12 input video stream (BT.709 limited range).
+        auto build_nv12_input = [&](bool include_color_tags) -> ComPtr<IMFMediaType> {
+            ComPtr<IMFMediaType> mt;
+            if (FAILED(::MFCreateMediaType(&mt)) || mt == nullptr) {
+                return nullptr;
+            }
+            (void)mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            (void)mt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+            (void)mt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+            if (include_color_tags) {
+                (void)mt->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+                (void)mt->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+                (void)mt->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+                (void)mt->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+            }
+            if (!dxgi_surface_input) {
+                (void)mt->SetUINT32(MF_MT_DEFAULT_STRIDE, video_width_);
+            }
+            (void)::MFSetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, video_width_, video_height_);
+            (void)::MFSetAttributeRatio(mt.Get(), MF_MT_FRAME_RATE, video_fps_, 1);
+            (void)::MFSetAttributeRatio(mt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+            return mt;
+        };
+
+        ComPtr<IMFMediaType> video_in = build_nv12_input(true);
+        if (video_in == nullptr) {
             return fail_cleanup();
         }
-        (void)video_in->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        (void)video_in->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-        (void)video_in->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        (void)video_in->SetUINT32(MF_MT_DEFAULT_STRIDE, video_width_);
-        (void)::MFSetAttributeSize(video_in.Get(), MF_MT_FRAME_SIZE, video_width_, video_height_);
-        (void)::MFSetAttributeRatio(video_in.Get(), MF_MT_FRAME_RATE, kVideoFps, 1);
-        (void)::MFSetAttributeRatio(video_in.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-
         if (FAILED(sink_writer_->SetInputMediaType(video_stream_index_, video_in.Get(), nullptr))) {
+            // Some vendor/ARM64 MFTs reject optional color metadata on input media types.
+            video_in = build_nv12_input(false);
+            if (video_in == nullptr ||
+                FAILED(sink_writer_->SetInputMediaType(video_stream_index_, video_in.Get(), nullptr))) {
+                return fail_cleanup();
+            }
+        }
+
+        // Verify whether the instantiated video encoder MFT is genuinely hardware-accelerated.
+        ComPtr<IMFSinkWriterEx> writer_ex;
+        if (SUCCEEDED(sink_writer_.As(&writer_ex)) && writer_ex != nullptr) {
+            for (DWORD t_idx = 0u; t_idx < 8u; ++t_idx) {
+                GUID cat{};
+                ComPtr<IMFTransform> mft;
+                if (FAILED(writer_ex->GetTransformForStream(
+                        video_stream_index_, t_idx, &cat, &mft)) ||
+                    mft == nullptr) {
+                    break;
+                }
+                if (cat != MFT_CATEGORY_VIDEO_ENCODER) {
+                    continue;
+                }
+                ComPtr<IMFAttributes> mft_attrs;
+                if (SUCCEEDED(mft->GetAttributes(&mft_attrs)) && mft_attrs != nullptr) {
+                    const std::wstring hw_url =
+                        GetMfAttrString(mft_attrs.Get(), MFT_ENUM_HARDWARE_URL_Attribute);
+                    const std::wstring friendly =
+                        GetMfAttrString(mft_attrs.Get(), MFT_FRIENDLY_NAME_Attribute);
+                    UINT32 d3d11_aware = 0;
+                    UINT32 mft_flags = 0;
+                    (void)mft_attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11_aware);
+                    (void)mft_attrs->GetUINT32(MF_TRANSFORM_FLAGS_Attribute, &mft_flags);
+                    out_is_hw_mft =
+                        !hw_url.empty() ||
+                        (mft_flags & MFT_ENUM_FLAG_HARDWARE) != 0u ||
+                        (d3d11_aware != 0u);
+                    out_mft_info = !friendly.empty() ? friendly : hw_url;
+                }
+                break;
+            }
+        }
+
+        if (require_hardware_mft && !out_is_hw_mft) {
             return fail_cleanup();
+        }
+
+        // Apply OBS / ScreenRecorderLib-style low-latency VBR + 2s GOP tuning via ICodecAPI.
+        ComPtr<ICodecAPI> codec_api;
+        if (SUCCEEDED(sink_writer_->GetServiceForStream(
+                video_stream_index_, GUID_NULL, IID_PPV_ARGS(&codec_api))) &&
+            codec_api != nullptr) {
+            VARIANT v{};
+            v.vt = VT_UI4;
+            v.ulVal = eAVEncCommonRateControlMode_UnconstrainedVBR;
+            (void)codec_api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
+
+            v.vt = VT_UI4;
+            v.ulVal = target_bitrate;
+            (void)codec_api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+
+            v.vt = VT_UI4;
+            v.ulVal = video_fps_ * 2u;
+            (void)codec_api->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
+
+            if (out_is_hw_mft) {
+                v.vt = VT_BOOL;
+                v.boolVal = VARIANT_TRUE;
+                (void)codec_api->SetValue(&CODECAPI_AVEncCommonLowLatency, &v);
+            }
         }
 
         // Configure optional AAC audio stream
@@ -613,7 +1114,7 @@ bool MediaOutputMuxer::Initialize(const MediaMuxerConfig& config) {
 
     std::scoped_lock lock(impl_->mutex_, impl_->sub_track_mutex_);
 
-    const std::filesystem::path save_root = ResolveScreenRecordingsSaveDir();
+    const std::filesystem::path save_root = ResolveScreenRecordingsSaveDir(config.custom_save_dir);
     if (save_root.empty()) {
         return false;
     }
@@ -667,8 +1168,7 @@ bool MediaOutputMuxer::Initialize(const MediaMuxerConfig& config) {
             impl_->session_dir_.clear();
         }
         impl_->base_stem_.clear();
-        impl_->dxgi_manager_.Reset();
-        impl_->dxgi_reset_token_ = 0;
+        impl_->ReleaseEncodeDeviceLocked();
         if (impl_->mf_started_) {
             (void)::MFShutdown();
             impl_->mf_started_ = false;
@@ -689,53 +1189,235 @@ bool MediaOutputMuxer::Initialize(const MediaMuxerConfig& config) {
         }
         impl_->video_width_ = config.video_width & ~1u;
         impl_->video_height_ = config.video_height & ~1u;
+        const bool want_hardware = (config.encoder_mode != "software");
+        impl_->video_fps_ = want_hardware
+            ? ((config.video_fps <= 45u) ? 30u : ((config.video_fps <= 90u) ? 60u : 120u))
+            : ((config.video_fps <= 45u) ? 30u : 60u);
+        impl_->video_quality_ =
+            (config.video_quality == "standard" || config.video_quality == "high")
+                ? config.video_quality
+                : std::string("original");
         impl_->has_audio_stream_ = config.has_audio;
+        impl_->active_hw_encoder_ = false;
+        impl_->active_codec_name_ = "H.264";
+        impl_->active_gpu_name_.clear();
 
         if (FAILED(::MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
             return fail_init();
         }
         impl_->mf_started_ = true;
 
-        bool sink_ready = false;
+        // Build ordered codec attempt list starting with the user's preferred codec.
+        std::vector<GUID> codec_order;
+        if (config.video_codec == "av1") {
+            codec_order = {MFVideoFormat_AV1, MFVideoFormat_HEVC, MFVideoFormat_H264};
+        } else if (config.video_codec == "hevc" || config.video_codec == "h265") {
+            codec_order = {MFVideoFormat_HEVC, MFVideoFormat_H264};
+        } else {
+            codec_order = {MFVideoFormat_H264, MFVideoFormat_HEVC};
+        }
 
-        if (config.d3d_device != nullptr) {
-            ComPtr<ID3D10Multithread> multithread;
-            if (SUCCEEDED(config.d3d_device->QueryInterface(IID_PPV_ARGS(&multithread))) &&
-                multithread != nullptr) {
-                (void)multithread->SetMultithreadProtected(TRUE);
+        bool sink_ready = false;
+        std::wstring mft_info;
+
+        if (want_hardware) {
+            // Resolve target encoding GPU adapter:
+            // - Empty preferred_gpu_id: reuse capture_d3d_device (zero-copy same GPU).
+            // - Bound preferred_gpu_id: if same LUID as capture device, reuse (zero-copy);
+            //   otherwise create a dedicated D3D11 encode device on the bound adapter.
+            DXGI_ADAPTER_DESC1 capture_desc{};
+            const bool has_capture_desc =
+                TryQueryDeviceAdapterDesc(config.d3d_device, capture_desc);
+
+            ComPtr<IDXGIAdapter1> bound_adapter;
+            DXGI_ADAPTER_DESC1 bound_desc{};
+            bool has_bound_adapter = false;
+            if (!config.preferred_gpu_id.empty()) {
+                bound_adapter = os::FindGpuAdapterByPersistentId(config.preferred_gpu_id);
+                if (bound_adapter != nullptr && SUCCEEDED(bound_adapter->GetDesc1(&bound_desc))) {
+                    has_bound_adapter = true;
+                }
             }
 
-            UINT reset_token = 0;
-            ComPtr<IMFDXGIDeviceManager> dxgi_mgr;
-            if (SUCCEEDED(::MFCreateDXGIDeviceManager(&reset_token, &dxgi_mgr)) &&
-                dxgi_mgr != nullptr &&
-                SUCCEEDED(dxgi_mgr->ResetDevice(config.d3d_device, reset_token))) {
+            bool share_capture_device = false;
+            if (has_bound_adapter) {
+                if (has_capture_desc && SameLuid(bound_desc.AdapterLuid, capture_desc.AdapterLuid)) {
+                    share_capture_device = true;
+                }
+            } else if (config.d3d_device != nullptr && has_capture_desc &&
+                       (capture_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+                share_capture_device = true;
+            }
+
+            if (share_capture_device && config.d3d_device != nullptr) {
+                impl_->encode_device_ = config.d3d_device;
+                impl_->encode_device_->GetImmediateContext(&impl_->encode_context_);
+                impl_->owns_encode_device_ = false;
+                impl_->active_gpu_name_ = capture_desc.Description;
+                ComPtr<ID3D10Multithread> mt;
+                if (SUCCEEDED(impl_->encode_device_.As(&mt)) && mt != nullptr) {
+                    (void)mt->SetMultithreadProtected(TRUE);
+                }
+            } else {
+                IDXGIAdapter1* target_ad = has_bound_adapter ? bound_adapter.Get() : nullptr;
+                if (CreateDedicatedEncodeD3DDevice(
+                        target_ad, impl_->encode_device_, impl_->encode_context_)) {
+                    impl_->owns_encode_device_ = true;
+                    DXGI_ADAPTER_DESC1 enc_desc{};
+                    if (TryQueryDeviceAdapterDesc(impl_->encode_device_.Get(), enc_desc)) {
+                        impl_->active_gpu_name_ = enc_desc.Description;
+                    }
+                } else if (config.d3d_device != nullptr && has_capture_desc &&
+                           (capture_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+                    // Fallback to capture device if dedicated bound device creation failed.
+                    impl_->encode_device_ = config.d3d_device;
+                    impl_->encode_device_->GetImmediateContext(&impl_->encode_context_);
+                    impl_->owns_encode_device_ = false;
+                    share_capture_device = true;
+                    impl_->active_gpu_name_ = capture_desc.Description;
+                }
+            }
+
+            auto try_hw_on_current_device = [&](bool allow_zero_copy) -> bool {
+                if (impl_->encode_device_ == nullptr || impl_->encode_context_ == nullptr) {
+                    return false;
+                }
+                const bool vp_ok = impl_->InitGpuVideoProcessorLocked();
+                UINT reset_token = 0;
+                ComPtr<IMFDXGIDeviceManager> dxgi_mgr;
+                if (FAILED(::MFCreateDXGIDeviceManager(&reset_token, &dxgi_mgr)) ||
+                    dxgi_mgr == nullptr ||
+                    FAILED(dxgi_mgr->ResetDevice(impl_->encode_device_.Get(), reset_token))) {
+                    impl_->ReleaseGpuVideoResourcesLocked();
+                    return false;
+                }
                 impl_->dxgi_manager_ = std::move(dxgi_mgr);
                 impl_->dxgi_reset_token_ = reset_token;
 
-                sink_ready = impl_->TryConfigureSinkWriter(
-                    impl_->dxgi_manager_.Get(), MFVideoFormat_H264);
-                if (!sink_ready) {
-                    sink_ready = impl_->TryConfigureSinkWriter(
-                        impl_->dxgi_manager_.Get(), MFVideoFormat_HEVC);
+                // Try requested hardware codecs first, requiring a genuine hardware MFT.
+                for (const GUID& subtype : codec_order) {
+                    bool is_hw = false;
+                    std::wstring info;
+                    if (impl_->TryConfigureSinkWriter(
+                            impl_->dxgi_manager_.Get(),
+                            subtype,
+                            true,
+                            true,
+                            vp_ok,
+                            is_hw,
+                            info)) {
+                        impl_->active_hw_encoder_ = is_hw;
+                        impl_->active_codec_name_ = CodecGuidToName(subtype);
+                        impl_->same_gpu_zero_copy_ = vp_ok && allow_zero_copy;
+                        mft_info = std::move(info);
+                        return true;
+                    }
                 }
-                if (!sink_ready) {
-                    impl_->dxgi_manager_.Reset();
-                    impl_->dxgi_reset_token_ = 0;
+
+                // If GPU surface path wasn't accepted by a vendor MFT, retry HW MFT with CPU NV12 buffers.
+                if (vp_ok) {
+                    impl_->ReleaseGpuVideoResourcesLocked();
+                    for (const GUID& subtype : codec_order) {
+                        bool is_hw = false;
+                        std::wstring info;
+                        if (impl_->TryConfigureSinkWriter(
+                                impl_->dxgi_manager_.Get(),
+                                subtype,
+                                true,
+                                true,
+                                false,
+                                is_hw,
+                                info)) {
+                            impl_->active_hw_encoder_ = is_hw;
+                            impl_->active_codec_name_ = CodecGuidToName(subtype);
+                            impl_->same_gpu_zero_copy_ = false;
+                            mft_info = std::move(info);
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            };
+
+            sink_ready = try_hw_on_current_device(share_capture_device);
+            if (!sink_ready) {
+                DXGI_ADAPTER_DESC1 tried_desc{};
+                const bool had_tried_desc =
+                    TryQueryDeviceAdapterDesc(impl_->encode_device_.Get(), tried_desc);
+                impl_->ReleaseEncodeDeviceLocked();
+
+                // In Auto mode, if the display's capture GPU lacks hardware encoding (e.g. virtual
+                // display adapter or render-only node), try other physical GPUs before CPU fallback.
+                if (!has_bound_adapter) {
+                    const auto alt_gpus = os::EnumerateEncodingGpuAdapters(false);
+                    for (const auto& alt : alt_gpus) {
+                        if (had_tried_desc && SameLuid(alt.luid, tried_desc.AdapterLuid)) {
+                            continue;
+                        }
+                        ComPtr<IDXGIAdapter1> alt_adapter =
+                            os::FindGpuAdapterByPersistentId(alt.id);
+                        if (alt_adapter == nullptr) {
+                            continue;
+                        }
+                        if (!CreateDedicatedEncodeD3DDevice(
+                                alt_adapter.Get(), impl_->encode_device_, impl_->encode_context_)) {
+                            continue;
+                        }
+                        impl_->owns_encode_device_ = true;
+                        impl_->active_gpu_name_ = alt.name;
+                        if (try_hw_on_current_device(false)) {
+                            sink_ready = true;
+                            break;
+                        }
+                        impl_->ReleaseEncodeDeviceLocked();
+                    }
                 }
             }
         }
 
+        // Software encoding path (either explicitly requested by user, or fallback when HW unavailable).
         if (!sink_ready) {
-            sink_ready = impl_->TryConfigureSinkWriter(nullptr, MFVideoFormat_H264);
-        }
-        if (!sink_ready) {
-            sink_ready = impl_->TryConfigureSinkWriter(nullptr, MFVideoFormat_HEVC);
+            impl_->ReleaseEncodeDeviceLocked();
+            std::vector<GUID> sw_codecs;
+            if (config.video_codec == "hevc" || config.video_codec == "h265") {
+                sw_codecs = {MFVideoFormat_HEVC, MFVideoFormat_H264};
+            } else {
+                sw_codecs = {MFVideoFormat_H264, MFVideoFormat_HEVC};
+            }
+            for (const GUID& subtype : sw_codecs) {
+                bool is_hw = false;
+                std::wstring info;
+                if (impl_->TryConfigureSinkWriter(
+                        nullptr, subtype, false, false, false, is_hw, info)) {
+                    sink_ready = true;
+                    impl_->active_hw_encoder_ = false;
+                    impl_->active_codec_name_ = CodecGuidToName(subtype);
+                    impl_->active_gpu_name_ = L"CPU";
+                    mft_info = std::move(info);
+                    break;
+                }
+            }
         }
 
         if (!sink_ready) {
             return fail_init();
         }
+
+        Logger::Instance().Log(
+            LogLevel::Info,
+            "ScreenRecord",
+            std::format(
+                "Encoder initialized: mode={} (requested={}), codec={}, gpu='{}', zero_copy_gpu={}, vp_gpu={}, size={}x{}@{}fps, mft='{}'",
+                impl_->active_hw_encoder_ ? "hardware" : "software",
+                config.encoder_mode,
+                impl_->active_codec_name_,
+                Logger::WideToUtf8(impl_->active_gpu_name_),
+                impl_->same_gpu_zero_copy_,
+                impl_->use_gpu_video_processor_,
+                impl_->video_width_,
+                impl_->video_height_,
+                impl_->video_fps_,
+                Logger::WideToUtf8(mft_info)));
     }
 
     impl_->sub_track_writers_.clear();
@@ -748,6 +1430,45 @@ bool MediaOutputMuxer::Initialize(const MediaMuxerConfig& config) {
     return true;
 }
 
+bool MediaOutputMuxer::IsZeroCopyGpuInputSupported() const noexcept {
+    std::scoped_lock lock(impl_->mutex_);
+    return impl_->initialized_ && !impl_->is_audio_only_ && impl_->same_gpu_zero_copy_ &&
+           impl_->use_gpu_video_processor_;
+}
+
+bool MediaOutputMuxer::WriteVideoFrameTexture(
+    ID3D11Texture2D* bgra_texture,
+    int64_t timestamp_hns,
+    int64_t duration_hns) {
+    if (bgra_texture == nullptr) {
+        return false;
+    }
+
+    std::scoped_lock lock(impl_->mutex_);
+    if (!impl_->initialized_ || impl_->is_audio_only_ || impl_->sink_writer_ == nullptr ||
+        !impl_->same_gpu_zero_copy_ || !impl_->use_gpu_video_processor_ ||
+        impl_->video_device_ == nullptr || impl_->vp_enum_ == nullptr) {
+        return false;
+    }
+
+    if (impl_->cached_input_tex_.Get() != bgra_texture || impl_->cached_input_view_ == nullptr) {
+        impl_->cached_input_view_.Reset();
+        impl_->cached_input_tex_ = bgra_texture;
+
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        if (FAILED(impl_->video_device_->CreateVideoProcessorInputView(
+                bgra_texture, impl_->vp_enum_.Get(), &ivd, &impl_->cached_input_view_)) ||
+            impl_->cached_input_view_ == nullptr) {
+            impl_->cached_input_tex_.Reset();
+            return false;
+        }
+    }
+
+    return impl_->ConvertAndWriteGpuTextureLocked(
+        bgra_texture, impl_->cached_input_view_.Get(), timestamp_hns, duration_hns);
+}
+
 bool MediaOutputMuxer::WriteVideoFrame(
     const uint8_t* bgra_top_down,
     uint32_t src_stride,
@@ -755,6 +1476,61 @@ bool MediaOutputMuxer::WriteVideoFrame(
     int64_t duration_hns) {
     if (bgra_top_down == nullptr) {
         return false;
+    }
+
+    // Cross-GPU bound hardware encoding or GDI fallback with hardware GPU encoder:
+    // Upload BGRA into a GPU texture on the bound encode device and run hardware VideoProcessor
+    // (BGRA -> NV12) + hardware encoder directly, avoiding CPU scalar YUV conversion completely.
+    {
+        std::scoped_lock lock(impl_->mutex_);
+        if (!impl_->initialized_ || impl_->is_audio_only_ || impl_->sink_writer_ == nullptr) {
+            return false;
+        }
+        if (impl_->use_gpu_video_processor_ && impl_->encode_device_ != nullptr &&
+            impl_->encode_context_ != nullptr && impl_->video_device_ != nullptr &&
+            impl_->vp_enum_ != nullptr) {
+            const uint32_t min_src_stride = impl_->video_width_ * 4u;
+            if (impl_->video_width_ < 2u || impl_->video_height_ < 2u ||
+                src_stride < min_src_stride) {
+                return false;
+            }
+            if (impl_->upload_bgra_tex_ == nullptr || impl_->upload_input_view_ == nullptr) {
+                impl_->upload_input_view_.Reset();
+                impl_->upload_bgra_tex_.Reset();
+                D3D11_TEXTURE2D_DESC desc{};
+                desc.Width = impl_->video_width_;
+                desc.Height = impl_->video_height_;
+                desc.MipLevels = 1u;
+                desc.ArraySize = 1u;
+                desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                desc.SampleDesc.Count = 1u;
+                desc.Usage = D3D11_USAGE_DEFAULT;
+                desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                if (FAILED(impl_->encode_device_->CreateTexture2D(
+                        &desc, nullptr, &impl_->upload_bgra_tex_)) ||
+                    impl_->upload_bgra_tex_ == nullptr) {
+                    return false;
+                }
+                D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+                ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                if (FAILED(impl_->video_device_->CreateVideoProcessorInputView(
+                        impl_->upload_bgra_tex_.Get(),
+                        impl_->vp_enum_.Get(),
+                        &ivd,
+                        &impl_->upload_input_view_)) ||
+                    impl_->upload_input_view_ == nullptr) {
+                    impl_->upload_bgra_tex_.Reset();
+                    return false;
+                }
+            }
+            impl_->encode_context_->UpdateSubresource(
+                impl_->upload_bgra_tex_.Get(), 0u, nullptr, bgra_top_down, src_stride, 0u);
+            return impl_->ConvertAndWriteGpuTextureLocked(
+                impl_->upload_bgra_tex_.Get(),
+                impl_->upload_input_view_.Get(),
+                timestamp_hns,
+                duration_hns);
+        }
     }
 
     uint32_t width = 0;
@@ -851,7 +1627,9 @@ bool MediaOutputMuxer::WriteVideoFrame(
     }
     (void)sample->AddBuffer(media_buffer.Get());
     (void)sample->SetSampleTime(timestamp_hns >= 0 ? timestamp_hns : 0);
-    (void)sample->SetSampleDuration(duration_hns > 0 ? duration_hns : 166'667LL);
+    const int64_t default_dur_hns =
+        10'000'000LL / static_cast<int64_t>((std::max)(impl_->video_fps_, 1u));
+    (void)sample->SetSampleDuration(duration_hns > 0 ? duration_hns : default_dur_hns);
 
     std::scoped_lock lock(impl_->mutex_);
     if (!impl_->initialized_ || impl_->is_audio_only_ || impl_->sink_writer_ == nullptr) {
@@ -1025,8 +1803,7 @@ void MediaOutputMuxer::Finalize() noexcept {
     }
     impl_->nv12_buffer_pool_.clear();
     impl_->nv12_buffer_pool_.shrink_to_fit();
-    impl_->dxgi_manager_.Reset();
-    impl_->dxgi_reset_token_ = 0;
+    impl_->ReleaseEncodeDeviceLocked();
 
     impl_->main_wav_writer_.Finalize();
     if (impl_->is_audio_only_ && impl_->audio_samples_written_ == 0) {

@@ -46,6 +46,12 @@ struct MediaMuxerConfig {
     bool is_audio_only{false};
     uint32_t video_width{0};
     uint32_t video_height{0};
+    uint32_t video_fps{60};
+    std::string video_quality{"original"};     // "standard" | "high" | "original"
+    std::string encoder_mode{"hardware"};      // "hardware" | "software"
+    std::string video_codec{"h264"};           // "h264" | "hevc" | "av1"
+    std::string preferred_gpu_id;              // Empty = auto (follow capture display GPU)
+    std::wstring custom_save_dir;
     bool has_audio{true};
     ID3D11Device* d3d_device{nullptr};
 };
@@ -60,6 +66,19 @@ public:
 
     [[nodiscard]] bool Initialize(const MediaMuxerConfig& config);
 
+    // True when hardware GPU encoding shares the capturer's D3D11 device and accepts
+    // BGRA ID3D11Texture2D frames directly via WriteVideoFrameTexture() with zero CPU readback.
+    [[nodiscard]] bool IsZeroCopyGpuInputSupported() const noexcept;
+
+    // Zero-copy GPU path: converts BGRA ID3D11Texture2D on the same D3D11 device to NV12 via
+    // hardware ID3D11VideoProcessor and submits a DXGI surface sample directly to the encoder.
+    [[nodiscard]] bool WriteVideoFrameTexture(
+        ID3D11Texture2D* bgra_texture,
+        int64_t timestamp_hns,
+        int64_t duration_hns);
+
+    // CPU BGRA path: used for software encoding, GDI capture fallback, or cross-GPU bound encoding
+    // (in cross-GPU mode, uploads BGRA to the bound encode GPU and runs hardware VideoProcessor + HW encode).
     [[nodiscard]] bool WriteVideoFrame(
         const uint8_t* bgra_top_down,
         uint32_t src_stride,

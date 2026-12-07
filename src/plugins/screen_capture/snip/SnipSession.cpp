@@ -4,6 +4,7 @@
 #include "common/I18n.h"
 #include "core/async/ThreadPool.h"
 #include "core/bus/EventBus.h"
+#include "core/config/ConfigCenter.h"
 #include "os/system/FileSystemUtils.h"
 #include "plugins/screen_capture/common/CaptureCommon.h"
 #include "plugins/screen_capture/common/SelectionOverlayWindow.h"
@@ -182,56 +183,86 @@ private:
                     img_width,
                     img_height);
 
+                bool snip_auto_save = true;
+                std::wstring snip_save_dir;
+                if (ctx_.configCenter != nullptr) {
+                    const auto sc_cfg = ctx_.configCenter->GetConfig().screen_capture_plugin;
+                    snip_auto_save = sc_cfg.snip_auto_save;
+                    snip_save_dir = sc_cfg.snip_save_dir;
+                }
+
                 EventBus* event_bus = ctx_.eventBus;
-                auto save_png_task =
-                    [bytes = std::move(png_bytes), copied_to_clipboard, event_bus]() mutable {
-                        bool saved_to_file = false;
-                        const std::filesystem::path save_dir = ResolveScreenshotsSaveDir();
-                        if (!save_dir.empty() && !bytes.empty()) {
-                            const std::filesystem::path out_path = BuildUniqueTimestampedFilePath(
-                                save_dir,
-                                TrZhEn(L"屏幕截图", L"Screenshot"),
-                                L".png");
-                            saved_to_file = os::FileSystemUtils::WriteFileAtomic(
-                                out_path,
-                                bytes.data(),
-                                bytes.size());
-                        }
-                        bytes.clear();
-                        bytes.shrink_to_fit();
-
-                        if (copied_to_clipboard && saved_to_file) {
-                            PostSnipOsd(
-                                event_bus,
-                                events::MiniOsdKind::ToastSuccess,
-                                TrZhEn(L"截图已复制并保存", L"Screenshot copied and saved"),
-                                2000);
-                        } else if (copied_to_clipboard) {
-                            PostSnipOsd(
-                                event_bus,
-                                events::MiniOsdKind::ToastWarning,
-                                TrZhEn(L"截图已复制，但保存文件失败", L"Screenshot copied, but failed to save"),
-                                3000);
-                        } else if (saved_to_file) {
-                            PostSnipOsd(
-                                event_bus,
-                                events::MiniOsdKind::ToastWarning,
-                                TrZhEn(L"截图已保存，但复制到剪贴板失败", L"Screenshot saved, but failed to copy"),
-                                3000);
-                        } else {
-                            PostSnipOsd(
-                                event_bus,
-                                events::MiniOsdKind::ToastError,
-                                TrZhEn(L"截图失败", L"Screenshot failed"),
-                                3000);
-                        }
-                    };
-
-                dispatched_save_task = true;
-                if (ctx_.threadPool != nullptr && ctx_.threadPool->IsRunning()) {
-                    ctx_.threadPool->SubmitMta(std::move(save_png_task));
+                if (!snip_auto_save) {
+                    png_bytes.clear();
+                    png_bytes.shrink_to_fit();
+                    dispatched_save_task = true;
+                    if (copied_to_clipboard) {
+                        PostSnipOsd(
+                            event_bus,
+                            events::MiniOsdKind::ToastSuccess,
+                            TrZhEn(L"截图已复制到剪贴板", L"Screenshot copied to clipboard"),
+                            2000);
+                    } else {
+                        PostSnipOsd(
+                            event_bus,
+                            events::MiniOsdKind::ToastError,
+                            TrZhEn(L"截图失败", L"Screenshot failed"),
+                            3000);
+                    }
                 } else {
-                    save_png_task();
+                    auto save_png_task =
+                        [bytes = std::move(png_bytes),
+                         copied_to_clipboard,
+                         custom_dir = std::move(snip_save_dir),
+                         event_bus]() mutable {
+                            bool saved_to_file = false;
+                            const std::filesystem::path save_dir = ResolveScreenshotsSaveDir(custom_dir);
+                            if (!save_dir.empty() && !bytes.empty()) {
+                                const std::filesystem::path out_path = BuildUniqueTimestampedFilePath(
+                                    save_dir,
+                                    TrZhEn(L"屏幕截图", L"Screenshot"),
+                                    L".png");
+                                saved_to_file = os::FileSystemUtils::WriteFileAtomic(
+                                    out_path,
+                                    bytes.data(),
+                                    bytes.size());
+                            }
+                            bytes.clear();
+                            bytes.shrink_to_fit();
+
+                            if (copied_to_clipboard && saved_to_file) {
+                                PostSnipOsd(
+                                    event_bus,
+                                    events::MiniOsdKind::ToastSuccess,
+                                    TrZhEn(L"截图已复制并保存", L"Screenshot copied and saved"),
+                                    2000);
+                            } else if (copied_to_clipboard) {
+                                PostSnipOsd(
+                                    event_bus,
+                                    events::MiniOsdKind::ToastWarning,
+                                    TrZhEn(L"截图已复制，但保存文件失败", L"Screenshot copied, but failed to save"),
+                                    3000);
+                            } else if (saved_to_file) {
+                                PostSnipOsd(
+                                    event_bus,
+                                    events::MiniOsdKind::ToastWarning,
+                                    TrZhEn(L"截图已保存，但复制到剪贴板失败", L"Screenshot saved, but failed to copy"),
+                                    3000);
+                            } else {
+                                PostSnipOsd(
+                                    event_bus,
+                                    events::MiniOsdKind::ToastError,
+                                    TrZhEn(L"截图失败", L"Screenshot failed"),
+                                    3000);
+                            }
+                        };
+
+                    dispatched_save_task = true;
+                    if (ctx_.threadPool != nullptr && ctx_.threadPool->IsRunning()) {
+                        ctx_.threadPool->SubmitMta(std::move(save_png_task));
+                    } else {
+                        save_png_task();
+                    }
                 }
             }
         }

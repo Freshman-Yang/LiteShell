@@ -133,11 +133,8 @@ void FillOpaqueBlackBgra(std::vector<uint8_t>& buf) noexcept {
             best_dedicated_vram = adesc.DedicatedVideoMemory;
         }
 
-        if (is_software) {
+        if (is_software || target_mon == nullptr) {
             continue;
-        }
-        if (target_mon == nullptr && best_hw_adapter != nullptr) {
-            break;
         }
 
         for (UINT out_idx = 0;; ++out_idx) {
@@ -585,11 +582,224 @@ public:
         }
     }
 
+    // Composites the live mouse cursor directly onto a GPU BGRA ID3D11Texture2D by staging ONLY
+    // the small <= 128x128 cursor bounding box instead of reading back the full framebuffer.
+    void CompositeOntoGpuTexture(
+        ID3D11DeviceContext* d3d_context,
+        ID3D11Texture2D* target_tex,
+        ID3D11Texture2D* staging_patch_128,
+        uint32_t frame_w,
+        uint32_t frame_h,
+        int32_t screen_origin_x,
+        int32_t screen_origin_y) noexcept {
+        if (d3d_context == nullptr || target_tex == nullptr || staging_patch_128 == nullptr ||
+            mem_dc_ == nullptr || dib_bytes_ == nullptr || frame_w == 0 || frame_h == 0) {
+            return;
+        }
+
+        CURSORINFO ci{};
+        ci.cbSize = sizeof(ci);
+        if (::GetCursorInfo(&ci) == FALSE || (ci.flags & CURSOR_SHOWING) == 0 ||
+            ci.hCursor == nullptr) {
+            return;
+        }
+
+        int32_t hot_x = 0;
+        int32_t hot_y = 0;
+        int32_t cur_w = 32;
+        int32_t cur_h = 32;
+        ResolveCursorMetrics(ci.hCursor, hot_x, hot_y, cur_w, cur_h);
+
+        const int32_t draw_x = ci.ptScreenPos.x - hot_x - screen_origin_x;
+        const int32_t draw_y = ci.ptScreenPos.y - hot_y - screen_origin_y;
+
+        const int32_t dst_x0 = (std::max)(0, draw_x);
+        const int32_t dst_y0 = (std::max)(0, draw_y);
+        const int32_t dst_x1 = (std::min)(static_cast<int32_t>(frame_w), draw_x + cur_w);
+        const int32_t dst_y1 = (std::min)(static_cast<int32_t>(frame_h), draw_y + cur_h);
+        if (dst_x0 >= dst_x1 || dst_y0 >= dst_y1) {
+            return;
+        }
+
+        const int32_t patch_w = dst_x1 - dst_x0;
+        const int32_t patch_h = dst_y1 - dst_y0;
+        const size_t patch_row_bytes = static_cast<size_t>(patch_w) * 4u;
+        constexpr size_t kDibStride = static_cast<size_t>(kMaxCursorPatchDim) * 4u;
+
+        D3D11_BOX read_box{};
+        read_box.left = static_cast<UINT>(dst_x0);
+        read_box.top = static_cast<UINT>(dst_y0);
+        read_box.front = 0u;
+        read_box.right = static_cast<UINT>(dst_x1);
+        read_box.bottom = static_cast<UINT>(dst_y1);
+        read_box.back = 1u;
+
+        d3d_context->CopySubresourceRegion(
+            staging_patch_128, 0u, 0u, 0u, 0u, target_tex, 0u, &read_box);
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(d3d_context->Map(
+                staging_patch_128, 0u, D3D11_MAP_READ_WRITE, 0u, &mapped)) ||
+            mapped.pData == nullptr) {
+            return;
+        }
+
+        auto* stage_bytes = static_cast<uint8_t*>(mapped.pData);
+        for (int32_t py = 0; py < patch_h; ++py) {
+            std::memcpy(
+                dib_bytes_ + static_cast<size_t>(py) * kDibStride,
+                stage_bytes + static_cast<size_t>(py) * mapped.RowPitch,
+                patch_row_bytes);
+        }
+        ::GdiFlush();
+
+        const BOOL drawn = ::DrawIconEx(
+            mem_dc_,
+            draw_x - dst_x0,
+            draw_y - dst_y0,
+            ci.hCursor,
+            0,
+            0,
+            0,
+            nullptr,
+            DI_NORMAL);
+        if (drawn != FALSE) {
+            ::GdiFlush();
+            for (int32_t py = 0; py < patch_h; ++py) {
+                const uint8_t* src = dib_bytes_ + static_cast<size_t>(py) * kDibStride;
+                uint8_t* dst = stage_bytes + static_cast<size_t>(py) * mapped.RowPitch;
+                std::memcpy(dst, src, patch_row_bytes);
+                for (int32_t px = 0; px < patch_w; ++px) {
+                    dst[static_cast<size_t>(px) * 4u + 3u] = 255u;
+                }
+            }
+        }
+        d3d_context->Unmap(staging_patch_128, 0u);
+
+        if (drawn != FALSE) {
+            D3D11_BOX write_box{};
+            write_box.left = 0u;
+            write_box.top = 0u;
+            write_box.front = 0u;
+            write_box.right = static_cast<UINT>(patch_w);
+            write_box.bottom = static_cast<UINT>(patch_h);
+            write_box.back = 1u;
+
+            d3d_context->CopySubresourceRegion(
+                target_tex,
+                0u,
+                static_cast<UINT>(dst_x0),
+                static_cast<UINT>(dst_y0),
+                0u,
+                staging_patch_128,
+                0u,
+                &write_box);
+        }
+    }
+
 private:
+    void ResolveCursorMetrics(
+        HCURSOR cursor,
+        int32_t& out_hot_x,
+        int32_t& out_hot_y,
+        int32_t& out_w,
+        int32_t& out_h) noexcept {
+        if (cursor == cached_cursor_ && cached_cursor_ != nullptr) {
+            out_hot_x = cached_hot_x_;
+            out_hot_y = cached_hot_y_;
+            out_w = cached_cur_w_;
+            out_h = cached_cur_h_;
+            return;
+        }
+        int32_t hot_x = 0;
+        int32_t hot_y = 0;
+        int32_t cur_w = ::GetSystemMetrics(SM_CXCURSOR);
+        int32_t cur_h = ::GetSystemMetrics(SM_CYCURSOR);
+        if (cur_w <= 0) cur_w = 32;
+        if (cur_h <= 0) cur_h = 32;
+
+        ICONINFO ii{};
+        if (::GetIconInfo(cursor, &ii) != FALSE) {
+            hot_x = static_cast<int32_t>(ii.xHotspot);
+            hot_y = static_cast<int32_t>(ii.yHotspot);
+
+            BITMAP bm{};
+            if (ii.hbmColor != nullptr) {
+                if (::GetObjectW(ii.hbmColor, sizeof(bm), &bm) > 0 &&
+                    bm.bmWidth > 0 && bm.bmHeight > 0) {
+                    cur_w = bm.bmWidth;
+                    cur_h = bm.bmHeight;
+                }
+            } else if (ii.hbmMask != nullptr) {
+                if (::GetObjectW(ii.hbmMask, sizeof(bm), &bm) > 0 &&
+                    bm.bmWidth > 0 && bm.bmHeight > 1) {
+                    cur_w = bm.bmWidth;
+                    cur_h = bm.bmHeight / 2;
+                }
+            }
+            if (ii.hbmMask != nullptr) ::DeleteObject(ii.hbmMask);
+            if (ii.hbmColor != nullptr) ::DeleteObject(ii.hbmColor);
+        }
+
+        cached_cursor_ = cursor;
+        cached_hot_x_ = hot_x;
+        cached_hot_y_ = hot_y;
+        cached_cur_w_ = std::clamp(cur_w, 1, kMaxCursorPatchDim);
+        cached_cur_h_ = std::clamp(cur_h, 1, kMaxCursorPatchDim);
+
+        out_hot_x = cached_hot_x_;
+        out_hot_y = cached_hot_y_;
+        out_w = cached_cur_w_;
+        out_h = cached_cur_h_;
+    }
+
     HDC mem_dc_{nullptr};
     HBITMAP dib_{nullptr};
     HGDIOBJ old_obj_{nullptr};
     uint8_t* dib_bytes_{nullptr};
+    HCURSOR cached_cursor_{nullptr};
+    int32_t cached_hot_x_{0};
+    int32_t cached_hot_y_{0};
+    int32_t cached_cur_w_{32};
+    int32_t cached_cur_h_{32};
+};
+
+// Requests 1 ms timer resolution only while a recording session is actively running,
+// avoiding Windows' default 15.625 ms wait granularity at 60/120 fps without draining
+// battery when idle (e.g., on Surface Pro 11).
+class ScopedHighResTimer final {
+public:
+    ScopedHighResTimer() noexcept {
+        winmm_ = ::LoadLibraryW(L"winmm.dll");
+        if (winmm_ != nullptr) {
+            using FnPeriod = UINT(WINAPI*)(UINT);
+            auto* begin_fn = reinterpret_cast<FnPeriod>(::GetProcAddress(winmm_, "timeBeginPeriod"));
+            end_fn_ = reinterpret_cast<FnPeriod>(::GetProcAddress(winmm_, "timeEndPeriod"));
+            if (begin_fn != nullptr && end_fn_ != nullptr && begin_fn(1u) == 0u) {
+                active_ = true;
+            }
+        }
+    }
+
+    ~ScopedHighResTimer() noexcept {
+        if (active_ && end_fn_ != nullptr) {
+            (void)end_fn_(1u);
+            active_ = false;
+        }
+        if (winmm_ != nullptr) {
+            ::FreeLibrary(winmm_);
+            winmm_ = nullptr;
+        }
+    }
+
+    ScopedHighResTimer(const ScopedHighResTimer&) = delete;
+    ScopedHighResTimer& operator=(const ScopedHighResTimer&) = delete;
+
+private:
+    using FnPeriod = UINT(WINAPI*)(UINT);
+    HMODULE winmm_{nullptr};
+    FnPeriod end_fn_{nullptr};
+    bool active_{false};
 };
 
 } // namespace
@@ -597,6 +807,8 @@ private:
 struct WgcVideoCapturer::Impl {
     VideoCaptureConfig config_{};
     CaptureBackend backend_{CaptureBackend::None};
+    int64_t min_frame_interval_hns_{kMinFrameIntervalHns};
+    int64_t keepalive_interval_hns_{kKeepaliveIntervalHns};
     uint32_t crop_x_{0};
     uint32_t crop_y_{0};
     uint32_t out_width_{0};
@@ -609,6 +821,13 @@ struct WgcVideoCapturer::Impl {
     ComPtr<ID3D11DeviceContext> d3d_context_;
     ComPtr<ID3D11Texture2D> staging_texture_;
     DXGI_FORMAT staging_format_{DXGI_FORMAT_UNKNOWN};
+
+    // Zero-copy GPU capture surfaces (used when encoding on the same D3D11 GPU)
+    bool gpu_zero_copy_mode_{false};
+    ComPtr<ID3D11Texture2D> gpu_latest_tex_;
+    ComPtr<ID3D11RenderTargetView> gpu_latest_rtv_;
+    ComPtr<ID3D11Texture2D> gpu_send_tex_;
+    ComPtr<ID3D11Texture2D> gpu_cursor_patch_tex_;
 
     // Backend 1: DXGI Desktop Duplication
     ComPtr<IDXGIOutput1> matched_output1_;
@@ -625,6 +844,7 @@ struct WgcVideoCapturer::Impl {
 
     std::shared_ptr<CaptureClock> clock_;
     FrameCallback on_frame_;
+    GpuFrameCallback on_gpu_frame_;
     TargetClosedCallback on_target_closed_;
 
     std::mutex d3d_stage_mutex_;
@@ -666,6 +886,76 @@ struct WgcVideoCapturer::Impl {
 
         staging_format_ = fmt;
         return true;
+    }
+
+    [[nodiscard]] bool InitZeroCopyGpuTexturesLocked() noexcept {
+        gpu_cursor_patch_tex_.Reset();
+        gpu_send_tex_.Reset();
+        gpu_latest_rtv_.Reset();
+        gpu_latest_tex_.Reset();
+        gpu_zero_copy_mode_ = false;
+
+        if (d3d_device_ == nullptr || d3d_context_ == nullptr ||
+            out_width_ == 0 || out_height_ == 0) {
+            return false;
+        }
+
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = out_width_;
+        desc.Height = out_height_;
+        desc.MipLevels = 1u;
+        desc.ArraySize = 1u;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1u;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+        D3D11_SUBRESOURCE_DATA init_data{};
+        const D3D11_SUBRESOURCE_DATA* p_init = nullptr;
+        const size_t expected_bytes = static_cast<size_t>(out_width_) * out_height_ * 4u;
+        if (latest_bgra_.size() == expected_bytes) {
+            init_data.pSysMem = latest_bgra_.data();
+            init_data.SysMemPitch = out_width_ * 4u;
+            p_init = &init_data;
+        }
+
+        if (FAILED(d3d_device_->CreateTexture2D(&desc, p_init, &gpu_latest_tex_)) ||
+            gpu_latest_tex_ == nullptr) {
+            return false;
+        }
+        (void)d3d_device_->CreateRenderTargetView(gpu_latest_tex_.Get(), nullptr, &gpu_latest_rtv_);
+
+        if (FAILED(d3d_device_->CreateTexture2D(&desc, p_init, &gpu_send_tex_)) ||
+            gpu_send_tex_ == nullptr) {
+            gpu_latest_rtv_.Reset();
+            gpu_latest_tex_.Reset();
+            return false;
+        }
+
+        D3D11_TEXTURE2D_DESC patch_desc{};
+        patch_desc.Width = static_cast<UINT>(kMaxCursorPatchDim);
+        patch_desc.Height = static_cast<UINT>(kMaxCursorPatchDim);
+        patch_desc.MipLevels = 1u;
+        patch_desc.ArraySize = 1u;
+        patch_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        patch_desc.SampleDesc.Count = 1u;
+        patch_desc.Usage = D3D11_USAGE_STAGING;
+        patch_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+        (void)d3d_device_->CreateTexture2D(&patch_desc, nullptr, &gpu_cursor_patch_tex_);
+
+        gpu_zero_copy_mode_ = true;
+        return true;
+    }
+
+    [[nodiscard]] static bool IsDirectBgraCopyCompatible(DXGI_FORMAT fmt) noexcept {
+        return fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    }
+
+    void ClearGpuLatestToOpaqueBlackLocked() noexcept {
+        if (gpu_latest_rtv_ != nullptr && d3d_context_ != nullptr) {
+            static constexpr float kOpaqueBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            d3d_context_->ClearRenderTargetView(gpu_latest_rtv_.Get(), kOpaqueBlack);
+        }
     }
 
     void CopyMappedSubresourceToLatestLocked(
@@ -769,9 +1059,6 @@ struct WgcVideoCapturer::Impl {
 
         D3D11_TEXTURE2D_DESC src_desc{};
         src_tex->GetDesc(&src_desc);
-        if (!EnsureStagingTextureLocked(src_desc.Format)) {
-            return;
-        }
 
         uint32_t valid_w = src_desc.Width;
         uint32_t valid_h = src_desc.Height;
@@ -791,6 +1078,37 @@ struct WgcVideoCapturer::Impl {
         if (crop_x_ < valid_w && crop_y_ < valid_h) {
             copy_w = (std::min)(out_width_, valid_w - crop_x_);
             copy_h = (std::min)(out_height_, valid_h - crop_y_);
+        }
+
+        // Fast zero-copy GPU path: copy directly inside VRAM without CPU staging readback.
+        if (gpu_zero_copy_mode_ && gpu_latest_tex_ != nullptr &&
+            IsDirectBgraCopyCompatible(src_desc.Format)) {
+            if (copy_w < out_width_ || copy_h < out_height_) {
+                ClearGpuLatestToOpaqueBlackLocked();
+            }
+            if (copy_w > 0 && copy_h > 0) {
+                D3D11_BOX src_box{};
+                src_box.left = crop_x_;
+                src_box.top = crop_y_;
+                src_box.front = 0;
+                src_box.right = crop_x_ + copy_w;
+                src_box.bottom = crop_y_ + copy_h;
+                src_box.back = 1;
+
+                d3d_context_->CopySubresourceRegion(
+                    gpu_latest_tex_.Get(), 0, 0, 0, 0, src_tex.Get(), 0, &src_box);
+            }
+            std::scoped_lock state_lock(state_mutex_);
+            if (!stopping_) {
+                has_captured_frame_ = true;
+                ++frame_sequence_;
+                cv_.notify_one();
+            }
+            return;
+        }
+
+        if (!EnsureStagingTextureLocked(src_desc.Format)) {
+            return;
         }
 
         if (copy_w > 0 && copy_h > 0) {
@@ -824,11 +1142,20 @@ struct WgcVideoCapturer::Impl {
                 copy_h,
                 config_.shape != SelectionShape::Window);
             d3d_context_->Unmap(staging_texture_.Get(), 0);
+            if (gpu_zero_copy_mode_ && gpu_latest_tex_ != nullptr) {
+                d3d_context_->UpdateSubresource(
+                    gpu_latest_tex_.Get(), 0, nullptr, latest_bgra_.data(), out_width_ * 4u, 0);
+            }
             cv_.notify_one();
         } else if (copy_w == 0 || copy_h == 0) {
+            if (gpu_zero_copy_mode_ && gpu_latest_tex_ != nullptr) {
+                ClearGpuLatestToOpaqueBlackLocked();
+            }
             std::scoped_lock state_lock(state_mutex_);
             if (!stopping_) {
-                FillOpaqueBlackBgra(latest_bgra_);
+                if (!gpu_zero_copy_mode_) {
+                    FillOpaqueBlackBgra(latest_bgra_);
+                }
                 has_captured_frame_ = true;
                 ++frame_sequence_;
                 cv_.notify_one();
@@ -888,9 +1215,15 @@ struct WgcVideoCapturer::Impl {
                     gdi_scratch.data())) {
                 return false;
             }
+            if (gpu_zero_copy_mode_ && gpu_latest_tex_ != nullptr) {
+                d3d_context_->UpdateSubresource(
+                    gpu_latest_tex_.Get(), 0, nullptr, gdi_scratch.data(), out_width_ * 4u, 0);
+            }
             std::scoped_lock state_lock(state_mutex_);
             if (!stopping_) {
-                std::memcpy(latest_bgra_.data(), gdi_scratch.data(), latest_bgra_.size());
+                if (!gpu_zero_copy_mode_) {
+                    std::memcpy(latest_bgra_.data(), gdi_scratch.data(), latest_bgra_.size());
+                }
                 has_captured_frame_ = true;
                 ++frame_sequence_;
             }
@@ -949,8 +1282,7 @@ struct WgcVideoCapturer::Impl {
 
         D3D11_TEXTURE2D_DESC src_desc{};
         src_tex->GetDesc(&src_desc);
-        if (!IsSupportedDuplicationFormat(src_desc.Format) ||
-            !EnsureStagingTextureLocked(src_desc.Format)) {
+        if (!IsSupportedDuplicationFormat(src_desc.Format)) {
             return capture_via_gdi_fallback();
         }
 
@@ -972,6 +1304,29 @@ struct WgcVideoCapturer::Impl {
         src_box.bottom = crop_y_ + copy_h;
         src_box.back = 1;
 
+        // Fast zero-copy GPU path: copy desktop frame directly inside VRAM.
+        if (gpu_zero_copy_mode_ && gpu_latest_tex_ != nullptr &&
+            IsDirectBgraCopyCompatible(src_desc.Format)) {
+            if (copy_w < out_width_ || copy_h < out_height_) {
+                ClearGpuLatestToOpaqueBlackLocked();
+            }
+            d3d_context_->CopySubresourceRegion(
+                gpu_latest_tex_.Get(), 0, 0, 0, 0, src_tex.Get(), 0, &src_box);
+            {
+                std::scoped_lock state_lock(state_mutex_);
+                if (!stopping_) {
+                    has_captured_frame_ = true;
+                    ++frame_sequence_;
+                }
+            }
+            received_dxgi_desktop_frame_ = true;
+            return true;
+        }
+
+        if (!EnsureStagingTextureLocked(src_desc.Format)) {
+            return capture_via_gdi_fallback();
+        }
+
         d3d_context_->CopySubresourceRegion(
             staging_texture_.Get(),
             0,
@@ -990,6 +1345,10 @@ struct WgcVideoCapturer::Impl {
 
         CopyMappedSubresourceToLatestLocked(mapped, src_desc.Format, copy_w, copy_h, true);
         d3d_context_->Unmap(staging_texture_.Get(), 0);
+        if (gpu_zero_copy_mode_ && gpu_latest_tex_ != nullptr) {
+            d3d_context_->UpdateSubresource(
+                gpu_latest_tex_.Get(), 0, nullptr, latest_bgra_.data(), out_width_ * 4u, 0);
+        }
         received_dxgi_desktop_frame_ = true;
         return true;
     }
@@ -997,10 +1356,14 @@ struct WgcVideoCapturer::Impl {
     void WorkerLoop() noexcept {
         const HRESULT com_hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         const bool should_uninit_com = SUCCEEDED(com_hr);
+        ScopedHighResTimer high_res_timer;
 
         const size_t frame_bytes = static_cast<size_t>(out_width_) * out_height_ * 4u;
-        std::vector<uint8_t> send_buffer(frame_bytes, 0);
-        FillOpaqueBlackBgra(send_buffer);
+        std::vector<uint8_t> send_buffer;
+        if (!gpu_zero_copy_mode_) {
+            send_buffer.assign(frame_bytes, 0);
+            FillOpaqueBlackBgra(send_buffer);
+        }
 
         std::vector<uint8_t> gdi_scratch;
 
@@ -1011,7 +1374,19 @@ struct WgcVideoCapturer::Impl {
 
         uint64_t last_sent_seq = 0;
         int64_t last_sent_hns = -1;
+        int64_t next_due_hns = 0;
         bool notified_closed = false;
+
+        auto advance_cadence = [&](int64_t now_hns, bool first_submission) noexcept {
+            if (first_submission) {
+                next_due_hns = now_hns + min_frame_interval_hns_;
+                return;
+            }
+            next_due_hns += min_frame_interval_hns_;
+            if (now_hns > next_due_hns + min_frame_interval_hns_ * 2LL) {
+                next_due_hns = now_hns + min_frame_interval_hns_;
+            }
+        };
 
         for (;;) {
             bool do_send = false;
@@ -1030,9 +1405,12 @@ struct WgcVideoCapturer::Impl {
                     }
 
                     const int64_t now_hns = clock_->GetActiveTimeHns();
-                    if (last_sent_hns >= 0 && (now_hns - last_sent_hns) < kMinFrameIntervalHns) {
+                    if (last_sent_hns >= 0 && now_hns < next_due_hns) {
                         const int64_t wait_us =
-                            std::clamp<int64_t>((kMinFrameIntervalHns - (now_hns - last_sent_hns)) / 10LL, 1000LL, 16000LL);
+                            std::clamp<int64_t>(
+                                (next_due_hns - now_hns) / 10LL,
+                                500LL,
+                                33000LL);
                         cv_.wait_for(lock, std::chrono::microseconds(wait_us));
                         continue;
                     }
@@ -1055,9 +1433,24 @@ struct WgcVideoCapturer::Impl {
                             out_width_,
                             out_height_,
                             gdi_scratch.data())) {
+                        if (gpu_zero_copy_mode_ && gpu_latest_tex_ != nullptr) {
+                            std::scoped_lock gpu_lock(d3d_stage_mutex_);
+                            if (d3d_context_ != nullptr && gpu_latest_tex_ != nullptr) {
+                                d3d_context_->UpdateSubresource(
+                                    gpu_latest_tex_.Get(),
+                                    0,
+                                    nullptr,
+                                    gdi_scratch.data(),
+                                    out_width_ * 4u,
+                                    0);
+                            }
+                        }
                         std::scoped_lock lock(state_mutex_);
                         if (!stopping_) {
-                            std::memcpy(latest_bgra_.data(), gdi_scratch.data(), latest_bgra_.size());
+                            if (!gpu_zero_copy_mode_) {
+                                std::memcpy(
+                                    latest_bgra_.data(), gdi_scratch.data(), latest_bgra_.size());
+                            }
                             has_captured_frame_ = true;
                             ++frame_sequence_;
                         }
@@ -1081,33 +1474,54 @@ struct WgcVideoCapturer::Impl {
                     const bool has_new_seq = has_captured_frame_ && (frame_sequence_ != last_sent_seq);
                     const bool due_active =
                         (has_new_seq || cursor_changed || backend_ == CaptureBackend::GdiBitBlt) &&
-                        (first_submission || (now_hns - last_sent_hns) >= kMinFrameIntervalHns);
+                        (first_submission || now_hns >= next_due_hns);
                     const bool due_keepalive =
                         !due_active &&
-                        (first_submission || (now_hns - last_sent_hns) >= kKeepaliveIntervalHns);
+                        (first_submission || (now_hns - last_sent_hns) >= keepalive_interval_hns_);
 
                     if (due_active || due_keepalive) {
-                        std::memcpy(send_buffer.data(), latest_bgra_.data(), send_buffer.size());
+                        if (!gpu_zero_copy_mode_) {
+                            std::memcpy(send_buffer.data(), latest_bgra_.data(), send_buffer.size());
+                        }
                         last_sent_seq = frame_sequence_;
                         last_sent_cursor = cur_state;
                         has_sent_cursor = true;
                         send_hns =
                             first_submission ? now_hns : (std::max)(now_hns, last_sent_hns + 10'000LL);
                         last_sent_hns = send_hns;
+                        advance_cadence(send_hns, first_submission);
                         do_send = true;
                     } else {
-                        cv_.wait_for(lock, std::chrono::milliseconds(4));
+                        const int64_t rem_hns =
+                            (std::max)(5'000LL, (std::min)(next_due_hns - now_hns, 40'000LL));
+                        cv_.wait_for(lock, std::chrono::microseconds(rem_hns / 10LL));
                         continue;
                     }
                 }
 
                 if (do_send) {
-                    cursor_compositor.CompositeOntoFrame(
-                        send_buffer.data(),
-                        out_width_,
-                        out_height_,
-                        screen_origin_x_,
-                        screen_origin_y_);
+                    if (gpu_zero_copy_mode_) {
+                        std::scoped_lock gpu_lock(d3d_stage_mutex_);
+                        if (d3d_context_ != nullptr && gpu_latest_tex_ != nullptr &&
+                            gpu_send_tex_ != nullptr) {
+                            d3d_context_->CopyResource(gpu_send_tex_.Get(), gpu_latest_tex_.Get());
+                            cursor_compositor.CompositeOntoGpuTexture(
+                                d3d_context_.Get(),
+                                gpu_send_tex_.Get(),
+                                gpu_cursor_patch_tex_.Get(),
+                                out_width_,
+                                out_height_,
+                                screen_origin_x_,
+                                screen_origin_y_);
+                        }
+                    } else {
+                        cursor_compositor.CompositeOntoFrame(
+                            send_buffer.data(),
+                            out_width_,
+                            out_height_,
+                            screen_origin_x_,
+                            screen_origin_y_);
+                    }
                 }
             } else {
                 // CaptureBackend::WindowsGraphicsCapture
@@ -1136,31 +1550,54 @@ struct WgcVideoCapturer::Impl {
 
                 const bool due_new =
                     has_new_seq &&
-                    (first_submission || (now_hns - last_sent_hns) >= kMinFrameIntervalHns);
+                    (first_submission || now_hns >= next_due_hns);
                 const bool due_keepalive =
                     !has_new_seq && (has_captured_frame_ || allow_fallback_black) &&
-                    (first_submission || (now_hns - last_sent_hns) >= kKeepaliveIntervalHns);
+                    (first_submission || (now_hns - last_sent_hns) >= keepalive_interval_hns_);
 
                 if (due_new || due_keepalive) {
-                    std::memcpy(send_buffer.data(), latest_bgra_.data(), send_buffer.size());
+                    if (!gpu_zero_copy_mode_) {
+                        std::memcpy(send_buffer.data(), latest_bgra_.data(), send_buffer.size());
+                    }
                     last_sent_seq = frame_sequence_;
                     send_hns = first_submission ? now_hns : (std::max)(now_hns, last_sent_hns + 10'000LL);
                     last_sent_hns = send_hns;
+                    advance_cadence(send_hns, first_submission);
                     do_send = true;
                 } else {
-                    cv_.wait_for(lock, std::chrono::milliseconds(8));
+                    const int64_t next_target = has_new_seq
+                        ? next_due_hns
+                        : (last_sent_hns + keepalive_interval_hns_);
+                    const int64_t wait_us = std::clamp<int64_t>(
+                        (next_target - now_hns) / 10LL,
+                        500LL,
+                        16000LL);
+                    cv_.wait_for(lock, std::chrono::microseconds(wait_us));
                     continue;
                 }
             }
 
-            if (do_send && on_frame_) {
-                on_frame_(
-                    send_buffer.data(),
-                    out_width_,
-                    out_height_,
-                    out_width_ * 4u,
-                    send_hns,
-                    kMinFrameIntervalHns);
+            if (do_send) {
+                if (gpu_zero_copy_mode_ && on_gpu_frame_) {
+                    if (backend_ == CaptureBackend::WindowsGraphicsCapture) {
+                        std::scoped_lock gpu_lock(d3d_stage_mutex_);
+                        if (d3d_context_ != nullptr && gpu_latest_tex_ != nullptr &&
+                            gpu_send_tex_ != nullptr) {
+                            d3d_context_->CopyResource(gpu_send_tex_.Get(), gpu_latest_tex_.Get());
+                        }
+                    }
+                    if (gpu_send_tex_ != nullptr) {
+                        on_gpu_frame_(gpu_send_tex_.Get(), send_hns, min_frame_interval_hns_);
+                    }
+                } else if (on_frame_) {
+                    on_frame_(
+                        send_buffer.data(),
+                        out_width_,
+                        out_height_,
+                        out_width_ * 4u,
+                        send_hns,
+                        min_frame_interval_hns_);
+                }
             }
         }
 
@@ -1238,12 +1675,18 @@ struct WgcVideoCapturer::Impl {
             matched_output1_.Reset();
             staging_texture_.Reset();
             staging_format_ = DXGI_FORMAT_UNKNOWN;
+            gpu_cursor_patch_tex_.Reset();
+            gpu_send_tex_.Reset();
+            gpu_latest_rtv_.Reset();
+            gpu_latest_tex_.Reset();
+            gpu_zero_copy_mode_ = false;
         }
 
         latest_bgra_.clear();
         latest_bgra_.shrink_to_fit();
         clock_.reset();
         on_frame_ = nullptr;
+        on_gpu_frame_ = nullptr;
         on_target_closed_ = nullptr;
         backend_ = CaptureBackend::None;
         out_width_ = 0;
@@ -1290,6 +1733,11 @@ bool WgcVideoCapturer::Prepare(const VideoCaptureConfig& config) {
     }
 
     impl_->config_ = config;
+    const uint32_t effective_fps =
+        (config.target_fps <= 45u) ? 30u : ((config.target_fps <= 90u) ? 60u : 120u);
+    impl_->min_frame_interval_hns_ =
+        (effective_fps == 30u) ? 333'333LL : ((effective_fps == 120u) ? 83'333LL : 166'667LL);
+    impl_->keepalive_interval_hns_ = (std::max)(impl_->min_frame_interval_hns_, kKeepaliveIntervalHns);
     impl_->stopping_ = false;
     impl_->paused_ = false;
     impl_->target_closed_.store(false, std::memory_order_release);
@@ -1572,17 +2020,30 @@ ID3D11Device* WgcVideoCapturer::GetD3DDevice() const noexcept {
 bool WgcVideoCapturer::Start(
     std::shared_ptr<CaptureClock> clock,
     FrameCallback on_frame,
-    TargetClosedCallback on_target_closed) {
-    if (clock == nullptr || !on_frame || impl_->backend_ == CaptureBackend::None ||
+    TargetClosedCallback on_target_closed,
+    GpuFrameCallback on_gpu_frame) {
+    if (clock == nullptr || (!on_frame && !on_gpu_frame) ||
+        impl_->backend_ == CaptureBackend::None ||
         impl_->out_width_ == 0 || impl_->out_height_ == 0) {
         return false;
     }
 
     impl_->clock_ = std::move(clock);
     impl_->on_frame_ = std::move(on_frame);
+    impl_->on_gpu_frame_ = std::move(on_gpu_frame);
     impl_->on_target_closed_ = std::move(on_target_closed);
     impl_->stopping_ = false;
     impl_->paused_ = false;
+
+    if (impl_->backend_ != CaptureBackend::GdiBitBlt &&
+        impl_->on_gpu_frame_ && impl_->d3d_device_ != nullptr && impl_->d3d_context_ != nullptr) {
+        std::scoped_lock gpu_lock(impl_->d3d_stage_mutex_);
+        (void)impl_->InitZeroCopyGpuTexturesLocked();
+    }
+    if (!impl_->gpu_zero_copy_mode_ && !impl_->on_frame_) {
+        Stop();
+        return false;
+    }
 
     Impl* raw_impl = impl_.get();
 
@@ -1590,10 +2051,12 @@ bool WgcVideoCapturer::Start(
         bool wgc_started = false;
         if (impl_->capture_item_ != nullptr && impl_->winrt_device_ != nullptr) {
             try {
+                const int32_t pool_buffers =
+                    (impl_->min_frame_interval_hns_ <= 100'000LL) ? 3 : 2;
                 impl_->frame_pool_ = Direct3D11CaptureFramePool::CreateFreeThreaded(
                     impl_->winrt_device_,
                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    2,
+                    pool_buffers,
                     impl_->pool_size_);
 
                 impl_->capture_session_ =
@@ -1639,6 +2102,12 @@ bool WgcVideoCapturer::Start(
                 return false;
             }
             impl_->backend_ = CaptureBackend::GdiBitBlt;
+            // Avoid CPU->GPU->CPU->GPU round-trips when falling back to GDI BitBlt.
+            impl_->gpu_zero_copy_mode_ = false;
+            if (!impl_->on_frame_) {
+                Stop();
+                return false;
+            }
         }
     }
 

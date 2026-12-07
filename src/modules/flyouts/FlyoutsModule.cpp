@@ -381,7 +381,6 @@ public:
         workarea_changed_sub_.Reset();
         theme_changed_sub_.Reset();
         device_recovered_sub_.Reset();
-        config_reloaded_sub_.Reset();
 
         if (update_service_) {
             update_service_->Shutdown();
@@ -690,11 +689,6 @@ private:
                 if (settings_window_) {
                     settings_window_->OnDeviceLostRecovered();
                 }
-            });
-
-        config_reloaded_sub_ = ctx_.eventBus->SubscribeScoped<ConfigReloadedEvent>(
-            [this](const ConfigReloadedEvent& ev) {
-                OnConfigReloaded(ev.domainMask);
             });
     }
 
@@ -1213,7 +1207,6 @@ private:
     EventBus::ScopedSubscription workarea_changed_sub_;
     EventBus::ScopedSubscription theme_changed_sub_;
     EventBus::ScopedSubscription device_recovered_sub_;
-    EventBus::ScopedSubscription config_reloaded_sub_;
 };
 
 } // namespace

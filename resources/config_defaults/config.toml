@@ -73,6 +73,14 @@ ignore_office_delay_render_over_mb = 16         # Office 延迟渲染豁免阈�
 
 [plugins.screen_capture]
 use_enhanced_ocr = false                        # 是否启用离线高精度 OCR (PP-OCRv5) 替代系统 OCR
+snip_auto_save = true                           # 截图后自动保存 PNG 文件到目录 (false 仅复制到剪贴板)
+snip_save_dir = ""                              # 截图保存目录 (空字符串表示使用系统默认“图片\\Screenshots”)
+record_save_dir = ""                            # 录屏保存目录 (空字符串表示使用系统默认“视频\\屏幕录制”)
+record_fps = 60                                 # 录屏帧率: 30 | 60 | 120
+record_quality = "original"                     # 录屏画质档位: "standard" | "high" | "original"
+record_encoder_mode = "hardware"                # 录屏编码方式: "hardware" (硬件编码) | "software" (CPU 软编)
+record_codec = "h264"                           # 录屏编码格式: "h264" | "hevc" (H.265) | "av1"
+record_gpu_id = ""                              # 录屏编码显卡硬件 ID (空字符串表示自动选择)
 
 [startup]
 enabled = true                                  # 是否在生产模式首次进入登录会话时执行 Windows 11 开机自启动项（单应用开关遵循系统设置 ms-settings:startupapps）

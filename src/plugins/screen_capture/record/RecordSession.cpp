@@ -2,6 +2,7 @@
 #include "plugins/screen_capture/record/RecordSession.h"
 
 #include "core/bus/EventBus.h"
+#include "core/config/ConfigCenter.h"
 #include "plugins/screen_capture/common/CaptureCommon.h"
 #include "plugins/screen_capture/common/SelectionOverlayWindow.h"
 #include "plugins/screen_capture/record/MediaOutputMuxer.h"
@@ -229,6 +230,16 @@ private:
             return false;
         }
 
+        ScreenCapturePluginConfig sc_cfg{};
+        if (ctx_.configCenter != nullptr) {
+            sc_cfg = ctx_.configCenter->GetConfig().screen_capture_plugin;
+        }
+
+        const bool is_sw_encoder = (sc_cfg.record_encoder_mode == "software");
+        const uint32_t effective_record_fps = is_sw_encoder
+            ? ((sc_cfg.record_fps <= 45u) ? 30u : 60u)
+            : ((sc_cfg.record_fps <= 45u) ? 30u : ((sc_cfg.record_fps <= 90u) ? 60u : 120u));
+
         // 1. Prepare WGC video capturer (if video mode) to resolve exact even-aligned dimensions
         if (!is_audio_only) {
             video_capturer_ = std::make_unique<WgcVideoCapturer>();
@@ -237,6 +248,7 @@ private:
             vcfg.target_window = selection_.target_window;
             vcfg.target_monitor = selection_.target_monitor;
             vcfg.selection_rect_px = selection_.rect_px;
+            vcfg.target_fps = effective_record_fps;
 
             if (!video_capturer_->Prepare(vcfg)) {
                 video_capturer_.reset();
@@ -267,6 +279,12 @@ private:
         mux_cfg.is_audio_only = is_audio_only;
         mux_cfg.video_width = is_audio_only ? 0u : video_capturer_->GetOutputWidth();
         mux_cfg.video_height = is_audio_only ? 0u : video_capturer_->GetOutputHeight();
+        mux_cfg.video_fps = effective_record_fps;
+        mux_cfg.video_quality = sc_cfg.record_quality;
+        mux_cfg.encoder_mode = sc_cfg.record_encoder_mode;
+        mux_cfg.video_codec = sc_cfg.record_codec;
+        mux_cfg.preferred_gpu_id = sc_cfg.record_gpu_id;
+        mux_cfg.custom_save_dir = sc_cfg.record_save_dir;
         mux_cfg.has_audio = true;
         mux_cfg.d3d_device = is_audio_only ? nullptr : video_capturer_->GetD3DDevice();
 
@@ -298,6 +316,16 @@ private:
         if (video_capturer_ != nullptr) {
             auto guard = async_guard_;
             core::EventBus* bus = ctx_.eventBus;
+            WgcVideoCapturer::GpuFrameCallback gpu_cb;
+            if (raw_muxer->IsZeroCopyGpuInputSupported()) {
+                gpu_cb = [raw_muxer](
+                             ID3D11Texture2D* bgra_tex,
+                             int64_t timestamp_hns,
+                             int64_t duration_hns) {
+                    (void)raw_muxer->WriteVideoFrameTexture(
+                        bgra_tex, timestamp_hns, duration_hns);
+                };
+            }
             if (!video_capturer_->Start(
                     clock_,
                     [raw_muxer](
@@ -318,7 +346,8 @@ private:
                                 }
                             });
                         }
-                    })) {
+                    },
+                    std::move(gpu_cb))) {
                 StopCapturePipeline();
                 return false;
             }

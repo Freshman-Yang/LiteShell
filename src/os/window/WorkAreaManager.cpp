@@ -338,13 +338,17 @@ void WorkAreaManager::RefreshMonitors(bool broadcast_setting_change) {
 
 bool WorkAreaManager::SetVisibilityMode(
     TaskbarVisibilityMode mode, float full_height_dip, float half_height_dip) {
+    const float next_full = (full_height_dip > 0.0f) ? full_height_dip : full_height_dip_;
+    const float next_half = (half_height_dip > 0.0f) ? half_height_dip : half_height_dip_;
+    if (visibility_mode_ == mode &&
+        full_height_dip_ == next_full &&
+        half_height_dip_ == next_half) {
+        return true;
+    }
+
     visibility_mode_ = mode;
-    if (full_height_dip > 0.0f) {
-        full_height_dip_ = full_height_dip;
-    }
-    if (half_height_dip > 0.0f) {
-        half_height_dip_ = half_height_dip;
-    }
+    full_height_dip_ = next_full;
+    half_height_dip_ = next_half;
 
     for (auto& mon : monitors_) {
         const int32_t full_px = DipToPhysical(full_height_dip_, mon.dpi);

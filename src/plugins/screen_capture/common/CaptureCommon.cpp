@@ -1511,10 +1511,49 @@ bool WriteUnicodeTextToClipboard(
     return os::SetClipboardGlobalData(CF_UNICODETEXT, text_mem);
 }
 
-std::filesystem::path ResolveScreenshotsSaveDir() {
+namespace {
+
+[[nodiscard]] std::filesystem::path TryResolveCustomSaveDir(
+    std::wstring_view custom_dir,
+    bool ensure_exists) {
+    while (!custom_dir.empty() &&
+           (custom_dir.front() == L' ' || custom_dir.front() == L'\t' || custom_dir.front() == L'"')) {
+        custom_dir.remove_prefix(1);
+    }
+    while (!custom_dir.empty() &&
+           (custom_dir.back() == L' ' || custom_dir.back() == L'\t' || custom_dir.back() == L'"')) {
+        custom_dir.remove_suffix(1);
+    }
+    if (custom_dir.empty()) {
+        return {};
+    }
+    std::filesystem::path p(custom_dir);
+    if (!ensure_exists) {
+        return p;
+    }
+    if (os::FileSystemUtils::EnsureDirectoryExists(p)) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(p, ec) && !ec) {
+            return p;
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+std::filesystem::path ResolveScreenshotsSaveDir(
+    std::wstring_view custom_dir,
+    bool ensure_exists) {
+    if (std::filesystem::path custom = TryResolveCustomSaveDir(custom_dir, ensure_exists);
+        !custom.empty()) {
+        return custom;
+    }
+
+    const DWORD kf_flags = ensure_exists ? KF_FLAG_CREATE : 0u;
     std::filesystem::path dir;
     PWSTR raw_path = nullptr;
-    if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_Screenshots, KF_FLAG_CREATE, nullptr, &raw_path)) &&
+    if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_Screenshots, kf_flags, nullptr, &raw_path)) &&
         raw_path != nullptr && raw_path[0] != L'\0') {
         dir = raw_path;
     }
@@ -1524,7 +1563,7 @@ std::filesystem::path ResolveScreenshotsSaveDir() {
     }
 
     if (dir.empty()) {
-        if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_Pictures, KF_FLAG_CREATE, nullptr, &raw_path)) &&
+        if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_Pictures, kf_flags, nullptr, &raw_path)) &&
             raw_path != nullptr && raw_path[0] != L'\0') {
             dir = std::filesystem::path(raw_path) / L"Screenshots";
         }
@@ -1538,15 +1577,25 @@ std::filesystem::path ResolveScreenshotsSaveDir() {
         dir = os::FileSystemUtils::ResolveDataRootDirectory() / L"Screenshots";
     }
 
-    (void)os::FileSystemUtils::EnsureDirectoryExists(dir);
+    if (ensure_exists) {
+        (void)os::FileSystemUtils::EnsureDirectoryExists(dir);
+    }
     return dir;
 }
 
-std::filesystem::path ResolveScreenRecordingsSaveDir() {
+std::filesystem::path ResolveScreenRecordingsSaveDir(
+    std::wstring_view custom_dir,
+    bool ensure_exists) {
+    if (std::filesystem::path custom = TryResolveCustomSaveDir(custom_dir, ensure_exists);
+        !custom.empty()) {
+        return custom;
+    }
+
+    const DWORD kf_flags = ensure_exists ? KF_FLAG_CREATE : 0u;
     const std::wstring_view sub_dir = TrZhEn(L"屏幕录制", L"Screen Recordings");
     std::filesystem::path dir;
     PWSTR raw_path = nullptr;
-    if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_Videos, KF_FLAG_CREATE, nullptr, &raw_path)) &&
+    if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_Videos, kf_flags, nullptr, &raw_path)) &&
         raw_path != nullptr && raw_path[0] != L'\0') {
         dir = std::filesystem::path(raw_path) / sub_dir;
     }
@@ -1559,7 +1608,9 @@ std::filesystem::path ResolveScreenRecordingsSaveDir() {
         dir = os::FileSystemUtils::ResolveDataRootDirectory() / L"Videos" / sub_dir;
     }
 
-    (void)os::FileSystemUtils::EnsureDirectoryExists(dir);
+    if (ensure_exists) {
+        (void)os::FileSystemUtils::EnsureDirectoryExists(dir);
+    }
     return dir;
 }
 
