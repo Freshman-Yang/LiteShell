@@ -238,9 +238,14 @@ private:
                 is_dark ? ColorRgba::FromHex("#F5BA45") : ColorRgba::FromHex("#D9961A"));
         } else if (icon_glyph_ == FluentIconGlyph::ThisPC ||
                    icon_glyph_ == FluentIconGlyph::HardDrive ||
+                   icon_glyph_ == FluentIconGlyph::UsbDrive ||
+                   icon_glyph_ == FluentIconGlyph::OpticalDisc ||
+                   icon_glyph_ == FluentIconGlyph::NetworkDrive ||
                    icon_glyph_ == FluentIconGlyph::NetworkGlobe ||
+                   icon_glyph_ == FluentIconGlyph::RecycleBinEmpty ||
+                   icon_glyph_ == FluentIconGlyph::RecycleBinFull ||
                    icon_glyph_ == FluentIconGlyph::UserFolder) {
-            icon_brush = brush_cache_->GetBrush(ThemeBrushRole::Accent);
+            icon_brush = brush_cache_->GetBrush(ThemeBrushRole::AccentTextFill);
         } else {
             icon_brush = brush_cache_->GetBrush(ThemeBrushRole::TextPrimary);
         }

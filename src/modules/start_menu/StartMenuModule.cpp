@@ -2501,7 +2501,7 @@ private:
             std::wstring(Tr(StringId::StartMenuSignOut))));
         menu_items.push_back(make_acc_item(
             AccountMenuAction::SwitchUser,
-            core::FluentIconGlyph::UserFolder,
+            core::FluentIconGlyph::SwitchUser,
             is_en ? L"Switch user" : ZhUiC(L"切换用户")));
         if (is_rdp) {
             menu_items.push_back(make_acc_item(

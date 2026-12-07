@@ -241,6 +241,9 @@ void BrushAndFontCache::Shutdown() noexcept {
     battery_bolt_geometry_.Reset();
     battery_bolt_cutout_geometry_.Reset();
     round_cap_stroke_style_.Reset();
+    for (auto& geom : custom_vector_geometries_) {
+        geom.Reset();
+    }
     launcher_search_gradient_brush_.Reset();
     launcher_search_gradient_accent_key_ = 0;
 }
@@ -1689,6 +1692,215 @@ void BrushAndFontCache::DrawModernBatteryIcon(
     }
 }
 
+Microsoft::WRL::ComPtr<ID2D1StrokeStyle> BrushAndFontCache::GetOrCreateRoundStrokeStyle() {
+    {
+        std::shared_lock lock(cache_mutex_);
+        if (round_cap_stroke_style_) {
+            return round_cap_stroke_style_;
+        }
+    }
+    if (render_engine_ == nullptr) {
+        return nullptr;
+    }
+    ID2D1Factory1* factory = render_engine_->GetD2DFactory();
+    if (factory == nullptr) {
+        return nullptr;
+    }
+    ComPtr<ID2D1StrokeStyle> built;
+    const D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND,
+        D2D1_CAP_STYLE_ROUND,
+        D2D1_CAP_STYLE_ROUND,
+        D2D1_LINE_JOIN_ROUND);
+    if (FAILED(factory->CreateStrokeStyle(props, nullptr, 0, &built)) || !built) {
+        return nullptr;
+    }
+    std::unique_lock lock(cache_mutex_);
+    if (!round_cap_stroke_style_) {
+        round_cap_stroke_style_ = std::move(built);
+    }
+    return round_cap_stroke_style_;
+}
+
+bool BrushAndFontCache::TryDrawCustomVectorGlyph(
+    ID2D1RenderTarget* render_target,
+    wchar_t glyph_code,
+    const RectF& bounds_dip,
+    ID2D1Brush* brush,
+    float icon_size_dip) {
+    if (glyph_code < kCustomVectorGlyphFirst || glyph_code > kCustomVectorGlyphLast) {
+        return false;
+    }
+
+    const size_t slot = static_cast<size_t>(glyph_code - kCustomVectorGlyphFirst);
+    ComPtr<ID2D1PathGeometry> geom;
+    {
+        std::shared_lock lock(cache_mutex_);
+        geom = custom_vector_geometries_[slot];
+    }
+
+    if (!geom && render_engine_ != nullptr) {
+        if (ID2D1Factory1* factory = render_engine_->GetD2DFactory()) {
+            ComPtr<ID2D1PathGeometry> built;
+            if (SUCCEEDED(factory->CreatePathGeometry(&built)) && built) {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(built->Open(&sink)) && sink) {
+                    const auto add_rounded_rect = [&](float x, float y, float w, float h, float r) {
+                        const D2D1_SIZE_F arc_r = D2D1::SizeF(r, r);
+                        sink->BeginFigure(D2D1::Point2F(x + r, y), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink->AddLine(D2D1::Point2F(x + w - r, y));
+                        sink->AddArc(D2D1::ArcSegment(
+                            D2D1::Point2F(x + w, y + r), arc_r, 0.0f,
+                            D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                        sink->AddLine(D2D1::Point2F(x + w, y + h - r));
+                        sink->AddArc(D2D1::ArcSegment(
+                            D2D1::Point2F(x + w - r, y + h), arc_r, 0.0f,
+                            D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                        sink->AddLine(D2D1::Point2F(x + r, y + h));
+                        sink->AddArc(D2D1::ArcSegment(
+                            D2D1::Point2F(x, y + h - r), arc_r, 0.0f,
+                            D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                        sink->AddLine(D2D1::Point2F(x, y + r));
+                        sink->AddArc(D2D1::ArcSegment(
+                            D2D1::Point2F(x + r, y), arc_r, 0.0f,
+                            D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    };
+
+                    switch (static_cast<FluentIconGlyph>(glyph_code)) {
+                        case FluentIconGlyph::Terminal: {
+                            // Tight-corner (r=1.1) architectural modern Terminal window + crisp >_
+                            add_rounded_rect(1.5f, 2.5f, 13.0f, 11.0f, 1.1f);
+                            sink->BeginFigure(D2D1::Point2F(4.4f, 5.8f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddLine(D2D1::Point2F(6.9f, 8.0f));
+                            sink->AddLine(D2D1::Point2F(4.4f, 10.2f));
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            sink->BeginFigure(D2D1::Point2F(8.2f, 10.2f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddLine(D2D1::Point2F(11.6f, 10.2f));
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            break;
+                        }
+                        case FluentIconGlyph::RecycleBinFull: {
+                            // Exact SegoeIcons.ttf 0xE74D Contour-2 inner bin body for translucent accent fill
+                            sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+                            sink->BeginFigure(D2D1::Point2F(2.56f, 3.0f), D2D1_FIGURE_BEGIN_FILLED);
+                            sink->AddLine(D2D1::Point2F(13.44f, 3.0f));
+                            sink->AddLine(D2D1::Point2F(12.16f, 14.12f));
+                            sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+                                D2D1::Point2F(12.02f, 15.0f), D2D1::Point2F(11.16f, 15.0f)));
+                            sink->AddLine(D2D1::Point2F(4.84f, 15.0f));
+                            sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+                                D2D1::Point2F(3.98f, 15.0f), D2D1::Point2F(3.84f, 14.12f)));
+                            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                            break;
+                        }
+                        case FluentIconGlyph::ShortcutArrow: {
+                            // Fluent curved up-right shortcut arrow
+                            sink->BeginFigure(D2D1::Point2F(2.8f, 12.8f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddBezier(D2D1::BezierSegment(
+                                D2D1::Point2F(3.0f, 7.2f),
+                                D2D1::Point2F(6.2f, 5.4f),
+                                D2D1::Point2F(12.6f, 5.4f)));
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            sink->BeginFigure(D2D1::Point2F(9.2f, 2.6f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddLine(D2D1::Point2F(12.8f, 5.4f));
+                            sink->AddLine(D2D1::Point2F(9.2f, 8.2f));
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            break;
+                        }
+                        case FluentIconGlyph::Hibernate: {
+                            // Minimalist thin crescent moon + horizontal disk-sleep base bar
+                            sink->BeginFigure(D2D1::Point2F(7.80f, 1.95f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddArc(D2D1::ArcSegment(
+                                D2D1::Point2F(11.16f, 8.26f),
+                                D2D1::SizeF(4.05f, 4.05f),
+                                0.0f,
+                                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                                D2D1_ARC_SIZE_LARGE));
+                            sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(
+                                D2D1::Point2F(6.50f, 7.05f),
+                                D2D1::Point2F(7.80f, 1.95f)));
+                            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                            sink->BeginFigure(D2D1::Point2F(3.2f, 13.4f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddLine(D2D1::Point2F(12.8f, 13.4f));
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            break;
+                        }
+                        default:
+                            break;
+                    }
+                    if (SUCCEEDED(sink->Close())) {
+                        std::unique_lock lock(cache_mutex_);
+                        if (!custom_vector_geometries_[slot]) {
+                            custom_vector_geometries_[slot] = std::move(built);
+                        }
+                        geom = custom_vector_geometries_[slot];
+                    }
+                }
+            }
+        }
+    }
+
+    const float clamped_size = std::clamp(icon_size_dip, 8.0f, 128.0f);
+    const float scale = clamped_size / 16.0f;
+    const PointF center = bounds_dip.Center();
+    const float origin_x = center.x - clamped_size * 0.5f;
+    const float origin_y = center.y - clamped_size * 0.5f;
+
+    const D2D1_MATRIX_3X2_F icon_to_dip =
+        D2D1::Matrix3x2F::Scale(scale, scale) *
+        D2D1::Matrix3x2F::Translation(origin_x, origin_y);
+
+    if (glyph_code == static_cast<wchar_t>(FluentIconGlyph::RecycleBinFull)) {
+        // 1. Paint exact Contour-2 translucent Theme Accent fill inside the bin body
+        if (geom) {
+            float brush_alpha = brush->GetOpacity();
+            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> solid_brush;
+            if (SUCCEEDED(brush->QueryInterface(IID_PPV_ARGS(&solid_brush))) && solid_brush) {
+                brush_alpha *= solid_brush->GetColor().a;
+            }
+            ColorRgba accent = GetBrushColor(ThemeBrushRole::AccentTextFill);
+            if (accent.a <= 0.01f) {
+                accent = ColorRgba::FromBytes(0, 120, 212, 255);
+            }
+            accent.a = std::clamp(brush_alpha * 0.34f, 0.0f, 1.0f);
+            if (ID2D1SolidColorBrush* fill_brush = GetOrCreateSolidBrush(accent)) {
+                D2D1_MATRIX_3X2_F prev_transform{};
+                render_target->GetTransform(&prev_transform);
+                render_target->SetTransform(icon_to_dip * prev_transform);
+                render_target->FillGeometry(geom.Get(), fill_brush);
+                render_target->SetTransform(prev_transform);
+            }
+        }
+
+        // 2. Paint crisp native Segoe Fluent Icons 0xE74D outline directly on top
+        if (IDWriteTextFormat* icon_format = GetOrCreateIconFormat(clamped_size)) {
+            const wchar_t bin_str[2] = {static_cast<wchar_t>(FluentIconGlyph::RecycleBinEmpty), L'\0'};
+            const D2D1_RECT_F layout_rect = D2D1::RectF(
+                bounds_dip.left, bounds_dip.top, bounds_dip.right, bounds_dip.bottom);
+            render_target->DrawText(
+                bin_str, 1, icon_format, layout_rect, brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        return true;
+    }
+
+    if (!geom) {
+        return true;
+    }
+
+    ComPtr<ID2D1StrokeStyle> round_stroke = GetOrCreateRoundStrokeStyle();
+    const float unit_stroke_w =
+        (glyph_code == static_cast<wchar_t>(FluentIconGlyph::ShortcutArrow)) ? 1.02f : 0.98f;
+
+    D2D1_MATRIX_3X2_F prev_transform{};
+    render_target->GetTransform(&prev_transform);
+    render_target->SetTransform(icon_to_dip * prev_transform);
+    render_target->DrawGeometry(geom.Get(), brush, unit_stroke_w, round_stroke.Get());
+    render_target->SetTransform(prev_transform);
+    return true;
+}
+
 void BrushAndFontCache::DrawIconGlyph(
     ID2D1RenderTarget* render_target,
     wchar_t glyph_code,
@@ -1702,6 +1914,11 @@ void BrushAndFontCache::DrawIconGlyph(
     // 0xE782 is unassigned in Segoe Fluent Icons / Segoe MDL2 Assets; render crisp vector Win11 Start logo.
     if (glyph_code == static_cast<wchar_t>(FluentIconGlyph::WindowsLogo)) {
         DrawWindowsStartLogo(render_target, bounds_dip, brush, icon_size_dip);
+        return;
+    }
+
+    // Custom lightweight D2D vector icons (PUA 0xF8F0..0xF8F3, device-independent lazy path cache).
+    if (TryDrawCustomVectorGlyph(render_target, glyph_code, bounds_dip, brush, icon_size_dip)) {
         return;
     }
 

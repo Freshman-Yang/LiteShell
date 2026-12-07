@@ -349,7 +349,7 @@ public:
             ID2D1Bitmap1* bmp = item.bitmap_icon != nullptr ? item.bitmap_icon : item.owned_bitmap_icon.Get();
 
             if (item.is_checked) {
-                const ColorRgba accent_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Accent)
+                const ColorRgba accent_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::AccentTextFill)
                                                  .WithAlpha(alpha_mul);
                 if (auto* accent_br = ctx.brushes->GetOrCreateSolidBrush(accent_col)) {
                     if (item.is_radio_check) {

@@ -1890,7 +1890,7 @@ void FileListViewport::PaintDetailsHeaderBar(const ui::PaintContext& ctx) {
                 ctx.dc,
                 sort_asc ? FluentIconGlyph::ChevronUp : FluentIconGlyph::ChevronDown,
                 sort_icon_rc,
-                ThemeBrushRole::Accent,
+                ThemeBrushRole::AccentTextFill,
                 10.5f);
         }
 

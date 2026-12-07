@@ -1588,7 +1588,7 @@ void FileExplorerWindow::BuildUiTree() {
             {
                 ui::PopupMenuItem map_it{};
                 map_it.label = en ? L"Map network drive..." : ZhUiC(L"映射网络驱动器...");
-                map_it.icon = FluentIconGlyph::NetworkGlobe;
+                map_it.icon = FluentIconGlyph::NetworkDrive;
                 map_it.on_invoke = [pool = host_ctx_.threadPool, hwnd = GetHwnd()]() {
                     auto fn = [hwnd]() {
                         const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
@@ -1605,7 +1605,7 @@ void FileExplorerWindow::BuildUiTree() {
             {
                 ui::PopupMenuItem disc_it{};
                 disc_it.label = en ? L"Disconnect network drive..." : ZhUiC(L"断开网络驱动器...");
-                disc_it.icon = FluentIconGlyph::NetworkDisconnect;
+                disc_it.icon = FluentIconGlyph::NetworkDriveDisconnect;
                 disc_it.on_invoke = [pool = host_ctx_.threadPool, hwnd = GetHwnd()]() {
                     auto fn = [hwnd]() {
                         const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;

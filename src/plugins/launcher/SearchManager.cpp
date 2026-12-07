@@ -2,6 +2,7 @@
 
 #include "common/I18n.h"
 #include "core/config/ConfigCenter.h"
+#include "core/render/BrushAndFontCache.h"
 #include "core/text/PinyinMatcher.h"
 #include "os/pch.h"
 #include "os/system/ProcessLauncher.h"
@@ -610,7 +611,7 @@ void AppendBuiltinCommands(std::vector<SearchItem>& out_items) {
     settings_cmd.keywords = L"liteshell settings config preferences shell shezhi sheding";
     settings_cmd.type = AppItemType::Command;
     settings_cmd.action_path = L"internal://settings";
-    settings_cmd.icon_id = 0xE713;
+    settings_cmd.icon_id = static_cast<uint32_t>(core::FluentIconGlyph::Settings);
     out_items.push_back(std::move(settings_cmd));
 
     SearchItem uninstall_cmd;
@@ -620,7 +621,7 @@ void AppendBuiltinCommands(std::vector<SearchItem>& out_items) {
     uninstall_cmd.keywords = L"liteshell uninstall remove restore explorer xiezai";
     uninstall_cmd.type = AppItemType::Command;
     uninstall_cmd.action_path = L"internal://uninstall";
-    uninstall_cmd.icon_id = 0xE74D;
+    uninstall_cmd.icon_id = static_cast<uint32_t>(core::FluentIconGlyph::Delete);
     out_items.push_back(std::move(uninstall_cmd));
 
     SearchItem refresh_cmd;
@@ -630,7 +631,7 @@ void AppendBuiltinCommands(std::vector<SearchItem>& out_items) {
     refresh_cmd.keywords = L"liteshell refresh reload search index reindex rebuild sousuo suoyin chongjian";
     refresh_cmd.type = AppItemType::Command;
     refresh_cmd.action_path = L"internal://refresh";
-    refresh_cmd.icon_id = 0xE72C;
+    refresh_cmd.icon_id = static_cast<uint32_t>(core::FluentIconGlyph::Refresh);
     out_items.push_back(std::move(refresh_cmd));
 
     SearchItem calc_cmd;
@@ -640,7 +641,7 @@ void AppendBuiltinCommands(std::vector<SearchItem>& out_items) {
     calc_cmd.keywords = L"calc calculator math JiSuanJi 計算機 计算器";
     calc_cmd.type = AppItemType::Command;
     calc_cmd.action_path = L"internal://calculator";
-    calc_cmd.icon_id = 0xE8EF;
+    calc_cmd.icon_id = static_cast<uint32_t>(core::FluentIconGlyph::Calculator);
     out_items.push_back(std::move(calc_cmd));
 }
 

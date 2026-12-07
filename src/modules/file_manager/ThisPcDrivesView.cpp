@@ -77,7 +77,7 @@ std::array<std::atomic<bool>, 26> g_remote_drive_probe_inflight{};
     UINT drive_type,
     os::DriveMediaKind media_kind) noexcept {
     if (drive_type == DRIVE_REMOTE || media_kind == os::DriveMediaKind::NetworkRemote) {
-        return FluentIconGlyph::NetworkGlobe;
+        return FluentIconGlyph::NetworkDrive;
     }
     if (drive_type == DRIVE_CDROM ||
         media_kind == os::DriveMediaKind::OpticalPhysical ||
@@ -1697,7 +1697,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                 ctx.dc,
                 fallback,
                 icon_rc,
-                ThemeBrushRole::Accent,
+                ThemeBrushRole::AccentTextFill,
                 34.0f);
         }
 
@@ -1808,7 +1808,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                 ctx.dc,
                 FluentIconGlyph::Eject,
                 ej_rc,
-                ej_hov ? ThemeBrushRole::Accent : ThemeBrushRole::TextSecondary,
+                ej_hov ? ThemeBrushRole::AccentTextFill : ThemeBrushRole::TextSecondary,
                 13.0f);
         }
     }
@@ -2268,7 +2268,7 @@ void ThisPcDrivesView::ShowDriveContextMenu(
     if (drv.drive_type == DRIVE_REMOTE) {
         ui::PopupMenuItem disc_it{};
         disc_it.label = is_en ? L"Disconnect" : ZhUiC(L"断开");
-        disc_it.icon = core::FluentIconGlyph::NetworkDisconnect;
+        disc_it.icon = core::FluentIconGlyph::NetworkDriveDisconnect;
         disc_it.on_invoke = [weak_self, letter = drv.drive_letter]() {
             if (auto locked = weak_self.lock()) {
                 static_cast<ThisPcDrivesView*>(locked.get())->DisconnectNetworkDriveAsync(letter);
@@ -2482,7 +2482,7 @@ void ThisPcDrivesView::ShowBackgroundContextMenu(
     {
         ui::PopupMenuItem map_it{};
         map_it.label = is_en ? L"Map network drive..." : ZhUiC(L"映射网络驱动器...");
-        map_it.icon = core::FluentIconGlyph::NetworkGlobe;
+        map_it.icon = core::FluentIconGlyph::NetworkDrive;
         map_it.on_invoke = [thread_pool, hwnd]() {
             auto fn = [hwnd]() {
                 const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
@@ -2499,7 +2499,7 @@ void ThisPcDrivesView::ShowBackgroundContextMenu(
     {
         ui::PopupMenuItem disc_it{};
         disc_it.label = is_en ? L"Disconnect network drive..." : ZhUiC(L"断开网络驱动器...");
-        disc_it.icon = core::FluentIconGlyph::NetworkGlobe;
+        disc_it.icon = core::FluentIconGlyph::NetworkDriveDisconnect;
         disc_it.on_invoke = [thread_pool, hwnd]() {
             auto fn = [hwnd]() {
                 const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
@@ -2519,7 +2519,7 @@ void ThisPcDrivesView::ShowBackgroundContextMenu(
     {
         ui::PopupMenuItem mgmt_it{};
         mgmt_it.label = is_en ? L"Manage" : ZhUiC(L"管理");
-        mgmt_it.icon = core::FluentIconGlyph::ShieldAdmin;
+        mgmt_it.icon = core::FluentIconGlyph::ComputerManage;
         mgmt_it.on_invoke = []() {
             os::LaunchRequest req{};
             req.target = L"compmgmt.msc";

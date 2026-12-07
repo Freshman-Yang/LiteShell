@@ -1451,7 +1451,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
                 const float dot_cx = has_expand_btn ? (card_rc.right - 30.0f) : (card_rc.right - 12.0f);
                 const float dot_cy = top_line_y + kAppTopLineHeightDip * 0.5f;
                 const RectF dot_rc = RectF::FromXYWH(dot_cx - 5.0f, dot_cy - 5.0f, 10.0f, 10.0f);
-                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, dot_rc, dot_br, 6.0f);
+                ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::CircleFill, dot_rc, dot_br, 6.0f);
             }
         }
 

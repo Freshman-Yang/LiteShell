@@ -275,7 +275,7 @@ bool MakeRoomAtSlotWithRippleShift(
             return core::FluentIconGlyph::NetworkGlobe;
         default:
             if (item.is_executable) {
-                return core::FluentIconGlyph::Terminal;
+                return core::FluentIconGlyph::AppWindow;
             }
             return core::FluentIconGlyph::Document;
     }

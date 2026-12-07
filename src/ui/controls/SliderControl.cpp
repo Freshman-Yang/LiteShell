@@ -316,7 +316,7 @@ void SliderControl::OnPaint(const PaintContext& ctx) {
                 }
                 if (auto* ov_b = ctx.brushes->GetOrCreateSolidBrush(ov)) {
                     const float r_in = (std::max)(6.0f, radius - cap_inset);
-                    ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, lead_rc, ov_b, r_in * 2.0f);
+                    ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::CircleFill, lead_rc, ov_b, r_in * 2.0f);
                 }
             }
             const ColorRgba icon_col = active_fill
@@ -420,7 +420,7 @@ void SliderControl::OnPaint(const PaintContext& ctx) {
                 tr_bg = ColorRgba{0.0f, 0.0f, 0.0f, a * eff_op};
             }
             if (auto* tr_b = ctx.brushes->GetOrCreateSolidBrush(tr_bg)) {
-                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, trail_rc, tr_b, tr_r * 2.0f);
+                ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::CircleFill, trail_rc, tr_b, tr_r * 2.0f);
             }
 
             ColorRgba tr_fg{};
@@ -632,7 +632,7 @@ void SliderControl::OnPaint(const PaintContext& ctx) {
                                          (is_dark_theme ? 0.22f : 0.16f) * ctx.accumulated_opacity};
         if (auto* border_brush = ctx.brushes->GetOrCreateSolidBrush(border_col)) {
             ctx.brushes->DrawIconGlyph(
-                ctx.dc, 0xEA3B, thumb_box, border_brush, (thumb_r + ring_expand) * 2.0f);
+                ctx.dc, FluentIconGlyph::CircleFill, thumb_box, border_brush, (thumb_r + ring_expand) * 2.0f);
         }
     }
 
@@ -644,7 +644,7 @@ void SliderControl::OnPaint(const PaintContext& ctx) {
                                      ? ColorRgba{0.97f, 0.98f, 0.99f, ctx.accumulated_opacity}
                                      : ColorRgba{1.0f, 1.0f, 1.0f, ctx.accumulated_opacity});
     if (auto* thumb_brush = ctx.brushes->GetOrCreateSolidBrush(thumb_col)) {
-        ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, thumb_box, thumb_brush, thumb_r * 2.0f);
+        ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::CircleFill, thumb_box, thumb_brush, thumb_r * 2.0f);
     }
 }
 

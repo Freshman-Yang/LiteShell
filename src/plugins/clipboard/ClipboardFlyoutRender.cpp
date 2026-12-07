@@ -548,7 +548,15 @@ void ClipboardFlyoutWindow::DrawNavBar(
         brush->SetColor(palette_.subtle_hover_fill);
         dc->FillRoundedRectangle(D2D1::RoundedRect(kTabHistoryRect, 5.0f, 5.0f), brush);
     }
-    if (icon_format_) {
+    if (ctx_.brushFontCache != nullptr) {
+        brush->SetColor((hist_active || hist_hovered) ? palette_.text_primary : palette_.text_secondary);
+        ctx_.brushFontCache->DrawIconGlyph(
+            dc,
+            core::FluentIconGlyph::ClipboardList,
+            RectF{kTabHistoryRect.left, kTabHistoryRect.top, kTabHistoryRect.right, kTabHistoryRect.bottom},
+            brush,
+            14.5f);
+    } else if (icon_format_) {
         brush->SetColor((hist_active || hist_hovered) ? palette_.text_primary : palette_.text_secondary);
         dc->DrawText(FluentIcons::HistoryTab, 1, icon_format_.Get(), kTabHistoryRect, brush);
     }
@@ -566,7 +574,15 @@ void ClipboardFlyoutWindow::DrawNavBar(
         brush->SetColor(palette_.subtle_hover_fill);
         dc->FillRoundedRectangle(D2D1::RoundedRect(kTabPinnedRect, 5.0f, 5.0f), brush);
     }
-    if (icon_format_) {
+    if (ctx_.brushFontCache != nullptr) {
+        brush->SetColor((pin_active || pin_hovered) ? palette_.text_primary : palette_.text_secondary);
+        ctx_.brushFontCache->DrawIconGlyph(
+            dc,
+            core::FluentIconGlyph::Pin,
+            RectF{kTabPinnedRect.left, kTabPinnedRect.top, kTabPinnedRect.right, kTabPinnedRect.bottom},
+            brush,
+            14.5f);
+    } else if (icon_format_) {
         brush->SetColor((pin_active || pin_hovered) ? palette_.text_primary : palette_.text_secondary);
         dc->DrawText(FluentIcons::PinUnpinned, 1, icon_format_.Get(), kTabPinnedRect, brush);
     }
@@ -825,15 +841,22 @@ void ClipboardFlyoutWindow::DrawClipboardCard(
                 brush->SetColor(palette_.action_hover_fill);
                 dc->FillRoundedRectangle(D2D1::RoundedRect(pin_rc, 4.0f, 4.0f), brush);
             }
+            const auto draw_card_glyph = [&](core::FluentIconGlyph g, const D2D1_RECT_F& rc, const wchar_t* fb) {
+                if (ctx_.brushFontCache != nullptr) {
+                    ctx_.brushFontCache->DrawIconGlyph(
+                        dc, g, RectF{rc.left, rc.top, rc.right, rc.bottom}, brush, 12.0f);
+                } else if (icon_small_format_) {
+                    dc->DrawText(fb, 1, icon_small_format_.Get(), rc, brush);
+                }
+            };
+
             brush->SetColor(item.isPinned
                 ? palette_.accent
                 : (pin_hov ? palette_.text_primary : palette_.text_secondary));
-            dc->DrawText(
-                item.isPinned ? FluentIcons::PinPinned : FluentIcons::PinUnpinned,
-                1,
-                icon_small_format_.Get(),
+            draw_card_glyph(
+                item.isPinned ? core::FluentIconGlyph::Pinned : core::FluentIconGlyph::Pin,
                 pin_rc,
-                brush);
+                item.isPinned ? FluentIcons::PinPinned : FluentIcons::PinUnpinned);
 
             // Middle: Plain-Text Paste button (shown for text/rich-text items)
             if (CanPlainTextPaste(item)) {
@@ -843,12 +866,7 @@ void ClipboardFlyoutWindow::DrawClipboardCard(
                     dc->FillRoundedRectangle(D2D1::RoundedRect(plain_rc, 4.0f, 4.0f), brush);
                 }
                 brush->SetColor(plain_hov ? palette_.text_primary : palette_.text_secondary);
-                dc->DrawText(
-                    FluentIcons::PlainText,
-                    1,
-                    icon_small_format_.Get(),
-                    plain_rc,
-                    brush);
+                draw_card_glyph(core::FluentIconGlyph::Document, plain_rc, FluentIcons::PlainText);
             }
 
             // Bottom: Delete button
@@ -858,21 +876,25 @@ void ClipboardFlyoutWindow::DrawClipboardCard(
                 dc->FillRoundedRectangle(D2D1::RoundedRect(del_rc, 4.0f, 4.0f), brush);
             }
             brush->SetColor(del_hov ? palette_.danger_red : palette_.text_secondary);
-            dc->DrawText(
-                FluentIcons::DeleteTrash,
-                1,
-                icon_small_format_.Get(),
-                del_rc,
-                brush);
+            draw_card_glyph(core::FluentIconGlyph::Delete, del_rc, FluentIcons::DeleteTrash);
         } else if (item.isPinned) {
             // Subtle pinned badge when card is not hovered
             brush->SetColor(palette_.pinned_badge_idle);
-            dc->DrawText(
-                FluentIcons::PinPinned,
-                1,
-                icon_small_format_.Get(),
-                pin_rc,
-                brush);
+            if (ctx_.brushFontCache != nullptr) {
+                ctx_.brushFontCache->DrawIconGlyph(
+                    dc,
+                    core::FluentIconGlyph::Pinned,
+                    RectF{pin_rc.left, pin_rc.top, pin_rc.right, pin_rc.bottom},
+                    brush,
+                    12.0f);
+            } else if (icon_small_format_) {
+                dc->DrawText(
+                    FluentIcons::PinPinned,
+                    1,
+                    icon_small_format_.Get(),
+                    pin_rc,
+                    brush);
+            }
         }
     }
 }

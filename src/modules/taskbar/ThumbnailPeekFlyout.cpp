@@ -711,7 +711,7 @@ public:
             } else {
                 ctx.brushes->DrawIconGlyph(
                     ctx.dc,
-                    core::FluentIconGlyph::Document,
+                    core::FluentIconGlyph::AppWindow,
                     RectF{icon_rc.left, icon_rc.top, icon_rc.right, icon_rc.bottom},
                     core::ThemeBrushRole::TextSecondary,
                     13.0f);
@@ -815,7 +815,7 @@ public:
                             ctx.dc,
                             core::FluentIconGlyph::TaskView,
                             fb_icon_rc,
-                            core::ThemeBrushRole::Accent,
+                            core::ThemeBrushRole::AccentTextFill,
                             36.0f);
                     }
                 }

@@ -1090,7 +1090,7 @@ void NotificationToastWindow::RenderFrame() {
         } else {
             // Clean tinted circular fallback badge
             ColorRgba badge_bg = brushes->GetBrushColor(ThemeBrushRole::AccentSubtle);
-            ThemeBrushRole glyph_role = ThemeBrushRole::Accent;
+            ThemeBrushRole glyph_role = ThemeBrushRole::AccentTextFill;
             FluentIconGlyph glyph = FluentIconGlyph::Ringer;
             if (card.data.source == NotificationToastSource::TrayBalloon) {
                 const uint32_t icon_mask = card.data.infoFlags & NIIF_ICON_MASK;

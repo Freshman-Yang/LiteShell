@@ -158,7 +158,7 @@ FluentIconGlyph TabBarController::ResolvePathIconGlyph(std::wstring_view path) n
             case os::DriveMediaKind::RemovableUsb:
                 return FluentIconGlyph::UsbDrive;
             case os::DriveMediaKind::NetworkRemote:
-                return FluentIconGlyph::NetworkGlobe;
+                return FluentIconGlyph::NetworkDrive;
             default:
                 return FluentIconGlyph::HardDrive;
         }
@@ -1401,9 +1401,12 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
                 is_active ? folder_gold_col : folder_gold_col.WithAlpha(0.85f));
         }
         if (glyph == FluentIconGlyph::ThisPC || glyph == FluentIconGlyph::HardDrive ||
-            glyph == FluentIconGlyph::NetworkGlobe || glyph == FluentIconGlyph::UserFolder) {
+            glyph == FluentIconGlyph::UsbDrive || glyph == FluentIconGlyph::OpticalDisc ||
+            glyph == FluentIconGlyph::NetworkDrive || glyph == FluentIconGlyph::NetworkGlobe ||
+            glyph == FluentIconGlyph::RecycleBinEmpty || glyph == FluentIconGlyph::RecycleBinFull ||
+            glyph == FluentIconGlyph::UserFolder) {
             return ctx.brushes->GetBrush(
-                is_active ? ThemeBrushRole::Accent : ThemeBrushRole::TextSecondary);
+                is_active ? ThemeBrushRole::AccentTextFill : ThemeBrushRole::TextSecondary);
         }
         return ctx.brushes->GetBrush(
             is_active ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextSecondary);

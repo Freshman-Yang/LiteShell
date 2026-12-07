@@ -1709,7 +1709,7 @@ void AppButtonsStripView::DrawAppSlotButton(
         const bool is_folder_like =
             (group.pinned_item.type == "folder" || group.aumid == kFileManagerAumid);
         const core::FluentIconGlyph fallback =
-            is_folder_like ? core::FluentIconGlyph::Folder : core::FluentIconGlyph::Document;
+            is_folder_like ? core::FluentIconGlyph::Folder : core::FluentIconGlyph::AppWindow;
         const core::ThemeBrushRole fallback_role =
             is_folder_like ? core::ThemeBrushRole::Warning : core::ThemeBrushRole::TextPrimary;
         ctx.brushes->DrawIconGlyph(

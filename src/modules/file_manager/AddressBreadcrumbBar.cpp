@@ -295,7 +295,7 @@ private:
         }
         const ThemeBrushRole icon_role =
             (icon_glyph == FluentIconGlyph::Folder || icon_glyph == FluentIconGlyph::FolderOpen)
-                ? ThemeBrushRole::Accent
+                ? ThemeBrushRole::AccentTextFill
                 : (hovered ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextSecondary);
         ctx.brushes->DrawIconGlyph(ctx.dc, icon_glyph, icon_rc, icon_role, 14.0f);
 
@@ -458,7 +458,7 @@ AddressBreadcrumbBar::AddressBreadcrumbBar()
         L"",
         ui::ButtonVisualStyle::Subtle);
     btn_recycle_restore_->SetContentLayout(ui::ButtonContentLayout::IconAndTextHorizontal);
-    btn_recycle_restore_->SetIconGlyph(FluentIconGlyph::Refresh, 13.5f);
+    btn_recycle_restore_->SetIconGlyph(FluentIconGlyph::Revert, 13.5f);
     btn_recycle_restore_->SetPadding(ThicknessF{10.0f, 6.0f});
     btn_recycle_restore_->SetIconTextGap(6.0f);
     btn_recycle_restore_->SetCornerRadius(6.0f);
@@ -1654,7 +1654,7 @@ void AddressBreadcrumbBar::OnPaint(const ui::PaintContext& ctx) {
         20.0f,
         breadcrumb_box_rect_local_.Height());
     const FluentIconGlyph lead_glyph = TabBarController::ResolvePathIconGlyph(current_path_);
-    ID2D1Brush* lead_icon_brush = ctx.brushes->GetBrush(ThemeBrushRole::Accent);
+    ID2D1Brush* lead_icon_brush = ctx.brushes->GetBrush(ThemeBrushRole::AccentTextFill);
     if (lead_glyph == FluentIconGlyph::Folder || lead_glyph == FluentIconGlyph::FolderOpen) {
         lead_icon_brush = ctx.brushes->GetOrCreateSolidBrush(
             is_dark_theme ? ColorRgba::FromHex("#F5BA45") : ColorRgba::FromHex("#D9961A"));

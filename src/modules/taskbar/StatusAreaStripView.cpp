@@ -1707,7 +1707,7 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
                 } else {
                     ctx.brushes->DrawIconGlyph(
                         ctx.dc,
-                        core::FluentIconGlyph::Document,
+                        core::FluentIconGlyph::AppWindow,
                         icon_rc,
                         core::ThemeBrushRole::TextSecondary,
                         15.5f);

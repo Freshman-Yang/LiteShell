@@ -2015,7 +2015,7 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
                 ctx.dc,
                 is_directory_target_ ? FluentIconGlyph::Folder : FluentIconGlyph::Document,
                 icon_rc,
-                ThemeBrushRole::Accent,
+                ThemeBrushRole::AccentTextFill,
                 48.0f);
         }
 

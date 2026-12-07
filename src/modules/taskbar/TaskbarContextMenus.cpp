@@ -263,7 +263,7 @@ public:
                     ctx.dc,
                     core::FluentIconGlyph::CheckMark,
                     icon_col_rc,
-                    core::ThemeBrushRole::Accent,
+                    core::ThemeBrushRole::AccentTextFill,
                     14.0f);
             } else if (item.has_icon) {
                 ctx.brushes->DrawIconGlyph(
@@ -1056,7 +1056,7 @@ void TaskbarContextMenus::ShowStartWinXMenu(
 
     add_item(
         SelectZhEn(L"事件查看器", L"Event Viewer"),
-        core::FluentIconGlyph::Document,
+        core::FluentIconGlyph::EventLog,
         []() {
             os::LaunchRequest req{};
             req.target = L"eventvwr.msc";
@@ -1106,7 +1106,7 @@ void TaskbarContextMenus::ShowStartWinXMenu(
 
     add_item(
         SelectZhEn(L"计算机管理", L"Computer Management"),
-        core::FluentIconGlyph::ThisPC,
+        core::FluentIconGlyph::ComputerManage,
         []() {
             os::LaunchRequest req{};
             req.target = L"compmgmt.msc";
@@ -1129,7 +1129,7 @@ void TaskbarContextMenus::ShowStartWinXMenu(
     // Group 2: System Tools & Quick Entry (高频工具)
     add_item(
         std::wstring(Tr(StringId::TaskbarManager)),
-        core::FluentIconGlyph::TaskView,
+        core::FluentIconGlyph::TaskManager,
         []() {
             os::LaunchRequest req{};
             req.target = L"Taskmgr.exe";
@@ -1139,7 +1139,7 @@ void TaskbarContextMenus::ShowStartWinXMenu(
 
     add_item(
         SelectZhEn(L"控制面板", L"Control Panel"),
-        core::FluentIconGlyph::Settings,
+        core::FluentIconGlyph::ControlPanel,
         []() {
             os::LaunchRequest req{};
             req.target = L"control.exe";
@@ -1390,13 +1390,13 @@ void TaskbarContextMenus::ShowAppGroupMenu(
         add_item(
             multi_instances ? SelectZhEn(L"关闭所有窗口", L"Close all windows")
                             : SelectZhEn(L"关闭窗口", L"Close window"),
-            static_cast<core::FluentIconGlyph>(0xE711) /* Cancel (standard menu-sized X) */,
+            core::FluentIconGlyph::Cancel,
             [group]() { CloseAllGroupWindowsGracefully(group); });
 
         if (!is_inproc_file_manager) {
             add_item(
                 SelectZhEn(L"结束任务", L"End task"),
-                static_cast<core::FluentIconGlyph>(0xE71A) /* Stop */,
+                core::FluentIconGlyph::EndTask,
                 [group]() { ForceTerminateGroupProcesses(group); },
                 false /* is_danger */);
         }
@@ -1424,7 +1424,7 @@ void TaskbarContextMenus::ShowBlankAreaMenu(
     {
         MenuItemEntry tm_entry{};
         tm_entry.label = std::wstring(Tr(StringId::TaskbarManager));
-        tm_entry.icon = core::FluentIconGlyph::TaskView;
+        tm_entry.icon = core::FluentIconGlyph::TaskManager;
         tm_entry.has_icon = true;
         tm_entry.on_invoke = []() {
             os::LaunchRequest req{};

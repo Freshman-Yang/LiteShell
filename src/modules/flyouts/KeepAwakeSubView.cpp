@@ -17,9 +17,9 @@ struct KeepAwakeModeSpec {
 constexpr std::array<KeepAwakeModeSpec, 5> kKeepAwakeModes = {{
     {KeepAwakeMode::Off, 0, FluentIconGlyph::PowerButton, L"关闭", L"Off"},
     {KeepAwakeMode::Indefinite, 0, FluentIconGlyph::KeepAwake, L"一直保持唤醒", L"Keep awake indefinitely"},
-    {KeepAwakeMode::Interval, 30, FluentIconGlyph::Clock, L"保持 30 分钟", L"For 30 minutes"},
-    {KeepAwakeMode::Interval, 60, FluentIconGlyph::Clock, L"保持 1 小时", L"For 1 hour"},
-    {KeepAwakeMode::Interval, 120, FluentIconGlyph::Clock, L"保持 2 小时", L"For 2 hours"},
+    {KeepAwakeMode::Interval, 30, FluentIconGlyph::Timer, L"保持 30 分钟", L"For 30 minutes"},
+    {KeepAwakeMode::Interval, 60, FluentIconGlyph::Timer, L"保持 1 小时", L"For 1 hour"},
+    {KeepAwakeMode::Interval, 120, FluentIconGlyph::Timer, L"保持 2 小时", L"For 2 hours"},
 }};
 
 } // namespace
@@ -291,7 +291,7 @@ void KeepAwakeSubView::OnPaint(const PaintContext& ctx) {
         }
         ID2D1SolidColorBrush* mon_fg = snapshot_.keep_screen_on ? accent_brush : text_primary;
         if (mon_fg != nullptr) {
-            ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::DesktopMonitor, icon_badge_rc, mon_fg, 15.0f);
+            ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::SecondScreen, icon_badge_rc, mon_fg, 15.0f);
         }
 
         // Right unified pill toggle switch (40x20 DIP, Fill-only)

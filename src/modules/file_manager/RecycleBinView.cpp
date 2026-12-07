@@ -355,7 +355,7 @@ RecycleBinView::RecycleBinView()
     btn_restore_selected_ = std::make_shared<ui::ButtonControl>(
         is_en ? L"Restore all items" : ZhUiC(L"还原所有项目"),
         ui::ButtonVisualStyle::Standard);
-    btn_restore_selected_->SetIconGlyph(FluentIconGlyph::Refresh, 14.0f);
+    btn_restore_selected_->SetIconGlyph(FluentIconGlyph::Revert, 14.0f);
     btn_restore_selected_->SetContentLayout(ui::ButtonContentLayout::IconAndTextHorizontal);
     btn_restore_selected_->SetCornerRadius(6.0f);
     btn_restore_selected_->SetFocusable(false);
@@ -1584,7 +1584,7 @@ void RecycleBinView::PaintColumnHeaderBar(const ui::PaintContext& ctx) {
                 ctx.dc,
                 arrow,
                 RectF::FromXYWH(col_rc.right - 20.0f, col_rc.top + 8.0f, 16.0f, 16.0f),
-                ThemeBrushRole::Accent,
+                ThemeBrushRole::AccentTextFill,
                 10.5f);
         }
 
@@ -1690,7 +1690,7 @@ void RecycleBinView::PaintRowItem(
             ctx.dc,
             glyph,
             icon_rc,
-            entry.is_directory ? ThemeBrushRole::Accent : ThemeBrushRole::TextSecondary,
+            entry.is_directory ? ThemeBrushRole::AccentTextFill : ThemeBrushRole::TextSecondary,
             16.0f);
 
         const RectF name_rc = RectF::FromXYWH(
@@ -2297,7 +2297,7 @@ void RecycleBinView::HandleItemContextMenu(
         {
             ui::PopupMenuItem restore_it{};
             restore_it.label = is_en ? L"Restore" : ZhUiC(L"还原");
-            restore_it.icon = core::FluentIconGlyph::Refresh;
+            restore_it.icon = core::FluentIconGlyph::Revert;
             restore_it.is_default = false;
             restore_it.on_invoke = [weak_self]() {
                 if (auto locked = weak_self.lock()) {
@@ -2545,7 +2545,7 @@ void RecycleBinView::HandleItemContextMenu(
         {
             ui::PopupMenuItem restore_all{};
             restore_all.label = is_en ? L"Restore all items" : ZhUiC(L"还原所有项目");
-            restore_all.icon = core::FluentIconGlyph::Refresh;
+            restore_all.icon = core::FluentIconGlyph::Revert;
             restore_all.is_enabled = bin_non_empty;
             restore_all.on_invoke = [weak_self]() {
                 if (auto locked = weak_self.lock()) {

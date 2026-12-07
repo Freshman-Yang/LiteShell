@@ -149,7 +149,7 @@ ExplorerCommandBar::ExplorerCommandBar() {
     });
 
     btn_restore_bin_ = MakeDropdownCmdButton(
-        FluentIconGlyph::Refresh,
+        FluentIconGlyph::Revert,
         is_en ? L"Restore all items" : ZhUiC(L"还原所有项目"),
         is_en ? L"Restore items to their original locations" : ZhUiC(L"将项目还原到原始位置"),
         false);
@@ -853,7 +853,7 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildMoreMenuItems() {
                 it.label = sel_only
                     ? (is_en ? L"Restore selected" : ZhUiC(L"还原选定项目"))
                     : (is_en ? L"Restore all items" : ZhUiC(L"还原所有项目"));
-                it.icon = FluentIconGlyph::Refresh;
+                it.icon = FluentIconGlyph::Revert;
                 it.is_enabled = btn_restore_bin_ && btn_restore_bin_->IsEnabled();
                 it.on_invoke = [this, weak_self, sel_only]() {
                     if (!weak_self.expired() && on_restore_bin_) {

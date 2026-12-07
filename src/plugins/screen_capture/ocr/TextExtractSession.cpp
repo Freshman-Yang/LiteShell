@@ -2914,6 +2914,7 @@ public:
         solid_brush_.Reset();
         ui_format_.Reset();
         ui_semibold_format_.Reset();
+        icon_format_.Reset();
         cached_format_scale_ = 0.0f;
         patch_rt_.Reset();
         canvas_.Reset();
@@ -2951,6 +2952,7 @@ public:
         }
         ui_format_.Reset();
         ui_semibold_format_.Reset();
+        icon_format_.Reset();
         cached_format_scale_ = 0.0f;
         InvalidateAndPresent();
     }
@@ -3080,6 +3082,10 @@ private:
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            icon_format_ = CreateLocalIconTextFormat(
+                ctx_.renderEngine,
+                ctx_.brushFontCache,
+                (std::max)(10.0f, std::round(11.5f * ui_scale)));
             cached_format_scale_ = ui_scale;
         }
         return semi_bold ? ui_semibold_format_.Get() : ui_format_.Get();
@@ -3604,6 +3610,21 @@ private:
 
         ID2D1Brush* text_brush = UseThemeBrush(
             btn.enabled ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextDisabled);
+
+        if (btn.id == ActionButtonId::HintClose && icon_format_ && text_brush != nullptr) {
+            const wchar_t close_glyph[2] = {
+                static_cast<wchar_t>(core::FluentIconGlyph::Cancel),
+                L'\0',
+            };
+            d2d->DrawText(
+                close_glyph,
+                1u,
+                icon_format_.Get(),
+                ToD2DRectF(rc),
+                text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            return;
+        }
 
         DrawCenteredTextPx(d2d, btn.label, fmt, rc, text_brush);
     }
@@ -4194,6 +4215,7 @@ private:
     ComPtr<ID2D1SolidColorBrush> solid_brush_;
     mutable ComPtr<IDWriteTextFormat> ui_format_;
     mutable ComPtr<IDWriteTextFormat> ui_semibold_format_;
+    mutable ComPtr<IDWriteTextFormat> icon_format_;
     mutable float cached_format_scale_{0.0f};
     bool buffer_dirty_{true};
 

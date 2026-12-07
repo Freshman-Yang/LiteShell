@@ -674,7 +674,7 @@ public:
                 16.0f);
             ctx.brushes->DrawIconGlyph(
                 ctx.dc,
-                is_admin ? FluentIconGlyph::ShieldAdmin : FluentIconGlyph::Terminal,
+                is_admin ? FluentIconGlyph::ShieldAdmin : FluentIconGlyph::MediaPlay,
                 icon_rc,
                 hdr_brush,
                 15.0f);

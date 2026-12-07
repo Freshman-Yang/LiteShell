@@ -70,17 +70,29 @@ enum class FluentIconGlyph : wchar_t {
     GlobalNavButton    = 0xE700,
     Search             = 0xE721,
     TaskView           = 0xE7C4,
+    TaskManager        = 0xE9D9, // Diagnostic ECG pulse (official Win11 Task Manager style)
     Settings           = 0xE713,
+    ControlPanel       = 0xE9E9, // Minimalist 2-row sliders (distinct from Settings gear)
+    TaskbarPanels      = 0xE90E, // DockBottom screen with bottom taskbar
+    SystemDevice       = 0xE770, // Minimalist modern laptop/system device
+    ComputerManage     = 0xE977, // PC1 upright tower + monitor (distinct from ThisPC & ShieldAdmin)
+    WindowsUpdate      = 0xE895, // Dual circular sync arrows
+    EventLog           = 0xE9F9, // Activity / event log page
+    AppWindow          = 0xE737, // 2-stroke minimalist application window (app fallback & Open With)
+    AllApps            = 0xE71D, // All apps list
     PowerButton        = 0xE7E8,
     Lock               = 0xE72E,
     SignOut            = 0xF3B1,
+    SwitchUser         = 0xE748, // Person with swap arrows
     Sleep              = 0xE708,
-    Hibernate          = 0xE823,
+    Hibernate          = 0xF8F3, // Custom lightweight D2D vector: crescent moon + disk-sleep bar
     Restart            = 0xE777,
     Pin                = 0xE718,
     Unpin              = 0xE77A,
     Pinned             = 0xE840,
     ShieldAdmin        = 0xEA18,
+    EndTask            = 0xECC9, // Blocked2 minus-in-circle (terminate task)
+    CircleFill         = 0xEA3B, // Glyph-atlas circle primitive for sliders & indicators
 
     // Chevrons & Window Chrome
     ChevronUp          = 0xE70E,
@@ -106,9 +118,11 @@ enum class FluentIconGlyph : wchar_t {
     Wifi1              = 0xE872, // 1 bar (dot)
     Wifi2              = 0xE873, // 2 bars
     Wifi3              = 0xE874, // 3 bars
-    NetworkEthernet    = 0xE839,
-    NetworkOffline     = 0xF384, // Win11 native disconnected / no-internet globe
-    NetworkDisconnect  = 0xEB55, // EthernetError / disconnect network drive & RDP
+    NetworkEthernet        = 0xE839,
+    NetworkOffline         = 0xF384, // Win11 native disconnected / no-internet globe
+    NetworkDisconnect      = 0xEB55, // EthernetError / disconnect RDP
+    NetworkDrive           = 0xE8CE, // Modern horizontal drive on network bus (paired with HardDrive 0xEDA2)
+    NetworkDriveDisconnect = 0xE8CD, // Slashed network drive (paired with NetworkDrive 0xE8CE)
     Bluetooth          = 0xE702,
     MobileHotspot      = 0xE88A,
     AirplaneMode       = 0xE709,
@@ -134,6 +148,8 @@ enum class FluentIconGlyph : wchar_t {
     RotationLock        = 0xE755, // Circular rotation arrow with padlock
     Calendar           = 0xE787,
     Clock              = 0xE823,
+    Timer              = 0xE916, // Stopwatch timer (distinct from Clock)
+    History            = 0xE81C, // Clock rewind (restore defaults / history)
 
     // Media SMTC Controls
     MediaPlay          = 0xE768,
@@ -147,20 +163,24 @@ enum class FluentIconGlyph : wchar_t {
     FolderOpen         = 0xE838,
     OpenInNewWindow    = 0xE8A7,
     Document           = 0xE8A5,
-    DesktopMonitor     = 0xE7F4,
+    DesktopMonitor     = 0xE90E, // DockBottom desktop canvas + bottom taskbar (distinct from ThisPC & SecondScreen)
     Download           = 0xE896,
     Pictures           = 0xEB9F,
     Video              = 0xE714,
-    ThisPC             = 0xEC4E,
+    ThisPC             = 0xE7F4, // Clean modern wide display on minimal stand
     HardDrive          = 0xEDA2,
     OpticalDisc        = 0xE958, // Win11 Segoe Fluent Icons optical disc / CD-DVD / ISO
     UsbDrive           = 0xE88E, // Win11 Segoe Fluent Icons USB / removable drive
-    RecycleBinEmpty    = 0xE74D,
-    RecycleBinFull     = 0xE74D,
+    RecycleBinEmpty    = 0xE74D, // Clean hollow native Recycle Bin
+    RecycleBinFull     = 0xF8F1, // Native 0xE74D + exact Contour-2 translucent Theme Accent fill
     UserFolder         = 0xE77B,
     NetworkGlobe       = 0xE774,
-    ShortcutArrow      = 0xE71B,
+    ShortcutArrow      = 0xF8F2, // Custom lightweight D2D vector: crisp curved up-right shortcut arrow
     Refresh            = 0xE72C,
+    Undo               = 0xE7A7,
+    Redo               = 0xE7A6,
+    Revert             = 0xE845, // Curved return arrow (Recycle Bin restore)
+    Send               = 0xE724, // Minimalist paper airplane (Send To)
     Copy               = 0xE8C8,
     Cut                = 0xE8C6,
     Paste              = 0xE77F,
@@ -172,7 +192,7 @@ enum class FluentIconGlyph : wchar_t {
     ViewGrid           = 0xF0E2,
     ViewList           = 0xE8FD,
     PreviewPane        = 0xE89F,
-    Terminal           = 0xE756,
+    Terminal           = 0xF8F0, // Custom lightweight D2D vector: tight-corner modern >_ window
     ZipFolder          = 0xF012, // Win11 Segoe Fluent Icons compressed archive / zip folder
 
     // Plugins & Status Badges
@@ -200,7 +220,7 @@ enum class FluentIconGlyph : wchar_t {
     NightLight         = 0xF08C, // Win11 native half-warm sun (distinct from Dark/Light moon)
     KeepAwake          = 0xEC32, // Coffee cup (modern keep-awake glyph)
     Microphone         = 0xE720,
-    MicOff             = 0xEC54,
+    MicOff             = 0xF781, // Clean single-slash MicOff2 (unified across Quick Settings & Recorder)
     VolumeMixer        = 0xE9E9,
     ThemeContrast      = 0xE7A1,
     Personalize        = 0xE771, // Win11 native Personalize brush icon
@@ -491,9 +511,23 @@ private:
     std::list<uint64_t> text_layout_lru_;
     std::unordered_map<uint64_t, CachedTextLayoutEntry> text_layout_cache_;
 
+    [[nodiscard]] Microsoft::WRL::ComPtr<ID2D1StrokeStyle> GetOrCreateRoundStrokeStyle();
+    bool TryDrawCustomVectorGlyph(
+        ID2D1RenderTarget* render_target,
+        wchar_t glyph_code,
+        const RectF& bounds_dip,
+        ID2D1Brush* brush,
+        float icon_size_dip);
+
+    static constexpr wchar_t kCustomVectorGlyphFirst = 0xF8F0;
+    static constexpr wchar_t kCustomVectorGlyphLast  = 0xF8F3;
+    static constexpr size_t kCustomVectorGlyphCount  =
+        static_cast<size_t>(kCustomVectorGlyphLast - kCustomVectorGlyphFirst + 1);
+
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> battery_bolt_geometry_;
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> battery_bolt_cutout_geometry_;
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> round_cap_stroke_style_;
+    std::array<Microsoft::WRL::ComPtr<ID2D1PathGeometry>, kCustomVectorGlyphCount> custom_vector_geometries_{};
     Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> launcher_search_gradient_brush_;
     uint32_t launcher_search_gradient_accent_key_{0};
 };

@@ -79,10 +79,6 @@ struct BarLayoutMetrics {
     return m;
 }
 
-// Segoe Fluent Icons / MDL2 Assets codepoints for Microphone
-constexpr wchar_t kGlyphMicrophone = 0xE720;
-constexpr wchar_t kGlyphMicOff = 0xF781;
-
 [[nodiscard]] D2D1_RECT_F ToD2DRect(const RectF& r) noexcept {
     return D2D1::RectF(r.left, r.top, r.right, r.bottom);
 }
@@ -1871,12 +1867,15 @@ void RecordControlWindow::OnPaint() {
             impl_->picker_popup_ != nullptr ? impl_->picker_popup_->GetKind() : AudioPopupKind::None;
 
         // 1. Microphone Split Button: [🎤 麦克风 | ▾]
+        const wchar_t mic_glyph = static_cast<wchar_t>(
+            impl_->mic_enabled_ ? core::FluentIconGlyph::Microphone
+                                : core::FluentIconGlyph::MicOff);
         draw_split_audio_button(
             impl_->FindSlot(ControlId::MicToggle),
             impl_->FindSlot(ControlId::MicDropdown),
             impl_->mic_enabled_,
             open_kind == AudioPopupKind::Microphone,
-            impl_->mic_enabled_ ? kGlyphMicrophone : kGlyphMicOff,
+            mic_glyph,
             TrZhEn(L"麦克风", L"Microphone"));
 
         // 2. Desktop/App Audio Split Button: [🔊 系统音频 / 应用(N) | ▾]
@@ -1945,16 +1944,23 @@ void RecordControlWindow::OnPaint() {
 
         draw_divider(bar_metrics.ready_right_divider_x);
 
-        // [✕ 取消]
+        // [✕ 取消] using crisp FluentIconGlyph::Cancel
         if (const auto* s = impl_->FindSlot(ControlId::CancelBtn)) {
             draw_button_chrome(*s, false);
-            DrawAlignedText(
-                dc,
-                cache,
-                TrZhEn(L"✕ 取消", L"✕ Cancel"),
-                core::TextFormatRole::Body,
-                s->rect_dip,
-                cache->GetBrush(core::ThemeBrushRole::TextPrimary));
+            if (auto* txt_br = cache->GetBrush(core::ThemeBrushRole::TextPrimary)) {
+                const RectF icon_r = RectF::FromXYWH(
+                    s->rect_dip.left + 8.0f, s->rect_dip.top, 14.0f, s->rect_dip.Height());
+                cache->DrawIconGlyph(dc, core::FluentIconGlyph::Cancel, icon_r, txt_br, 10.5f);
+                const RectF lbl_r{
+                    s->rect_dip.left + 22.0f, s->rect_dip.top, s->rect_dip.right - 6.0f, s->rect_dip.bottom};
+                DrawAlignedText(
+                    dc,
+                    cache,
+                    TrZhEn(L"取消", L"Cancel"),
+                    core::TextFormatRole::Body,
+                    lbl_r,
+                    txt_br);
+            }
         }
     } else {
         // Recording / Paused indicator dot (red = recording, amber = paused)

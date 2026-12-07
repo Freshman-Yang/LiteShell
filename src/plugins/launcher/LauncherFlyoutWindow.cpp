@@ -1204,7 +1204,7 @@ void LauncherFlyoutWindow::OnPaint(const RECT& /*rcPaint*/) {
                 },
                 32.0f * s);
         } else if (m_itemGlyphFormat && m_accentBrush) {
-            const wchar_t searchGlyph = 0xE721;
+            const wchar_t searchGlyph = static_cast<wchar_t>(core::FluentIconGlyph::Search);
             dc->DrawText(
                 &searchGlyph,
                 1,
@@ -1308,23 +1308,26 @@ void LauncherFlyoutWindow::OnPaint(const RECT& /*rcPaint*/) {
                            LauncherIconManager::GetIcon(item, dc, m_hwnd)) {
                 dc->DrawBitmap(
                     pIcon, iconRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-            } else if (m_itemGlyphFormat) {
+            } else if (ctx_.brushFontCache != nullptr || m_itemGlyphFormat) {
                 wchar_t glyph = 0;
                 if (item.type == AppItemType::Calculator) {
-                    glyph = (item.icon_id != 0) ? static_cast<wchar_t>(item.icon_id)
-                                                : static_cast<wchar_t>(0xE8EF);
+                    glyph = (item.icon_id != 0)
+                        ? static_cast<wchar_t>(item.icon_id)
+                        : static_cast<wchar_t>(core::FluentIconGlyph::Calculator);
                 } else if (item.type == AppItemType::Command) {
-                    glyph = (item.icon_id != 0) ? static_cast<wchar_t>(item.icon_id) : 0xE72C;
+                    glyph = (item.icon_id != 0)
+                        ? static_cast<wchar_t>(item.icon_id)
+                        : static_cast<wchar_t>(core::FluentIconGlyph::Refresh);
                 } else if (item.type == AppItemType::Win32) {
-                    glyph = 0xE756; // CommandPrompt 可执行程序兜底图标
+                    glyph = static_cast<wchar_t>(core::FluentIconGlyph::AppWindow);
                 } else if (item.type == AppItemType::UWP) {
-                    glyph = 0xE71D; // AllApps 现代商店应用兜底图标
+                    glyph = static_cast<wchar_t>(core::FluentIconGlyph::AllApps);
                 } else if (item.type == AppItemType::Settings) {
                     glyph = (!item.icon_path || item.icon_path[0] == L'\0')
                         ? static_cast<wchar_t>(item.icon_id)
-                        : static_cast<wchar_t>(0xE713);
+                        : static_cast<wchar_t>(core::FluentIconGlyph::Settings);
                     if (glyph == 0) {
-                        glyph = 0xE713;
+                        glyph = static_cast<wchar_t>(core::FluentIconGlyph::Settings);
                     }
                 }
 
@@ -1333,12 +1336,21 @@ void LauncherFlyoutWindow::OnPaint(const RECT& /*rcPaint*/) {
                         (item.type == AppItemType::Calculator && m_accentBrush)
                             ? m_accentBrush.get()
                             : m_textPrimaryBrush.get();
-                    dc->DrawText(
-                        &glyph,
-                        1,
-                        m_itemGlyphFormat.get(),
-                        iconRect,
-                        glyphBrush);
+                    if (ctx_.brushFontCache != nullptr && glyphBrush != nullptr) {
+                        ctx_.brushFontCache->DrawIconGlyph(
+                            dc,
+                            glyph,
+                            RectF{iconRect.left, iconRect.top, iconRect.right, iconRect.bottom},
+                            glyphBrush,
+                            24.0f * s);
+                    } else if (m_itemGlyphFormat && glyphBrush != nullptr) {
+                        dc->DrawText(
+                            &glyph,
+                            1,
+                            m_itemGlyphFormat.get(),
+                            iconRect,
+                            glyphBrush);
+                    }
                 }
             }
 
@@ -1840,7 +1852,7 @@ void LauncherFlyoutWindow::OnSearchTextChanged() {
                 calcItem.name = std::move(calcRes->formatted_value);
                 calcItem.target_exe_path = calcItem.name;
                 calcItem.action_path = std::move(calcRes->normalized_expr);
-                calcItem.icon_id = 0xE8EF; // FluentIconGlyph::Calculator
+                calcItem.icon_id = static_cast<uint32_t>(core::FluentIconGlyph::Calculator);
                 calcItem.type = AppItemType::Calculator;
                 m_results.push_back(std::move(calcItem));
                 m_selectedIndex = 0;

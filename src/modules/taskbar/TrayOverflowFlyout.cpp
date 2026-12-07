@@ -412,7 +412,7 @@ public:
             } else {
                 ctx.brushes->DrawIconGlyph(
                     ctx.dc,
-                    core::FluentIconGlyph::Document,
+                    core::FluentIconGlyph::AppWindow,
                     icon_rc,
                     core::ThemeBrushRole::TextSecondary,
                     16.0f);

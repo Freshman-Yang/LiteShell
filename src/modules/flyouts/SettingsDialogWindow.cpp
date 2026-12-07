@@ -2451,7 +2451,7 @@ private:
         if (!is_default_state) {
             InlineActionBtn restore_btn{};
             restore_btn.label = std::wstring(TrZhEn(L"恢复默认", L"Restore defaults"));
-            restore_btn.icon = core::FluentIconGlyph::Refresh;
+            restore_btn.icon = core::FluentIconGlyph::History;
             restore_btn.on_click = [this](const RectI&) {
                 if (!owner_ || !owner_->ctx_.configCenter) return;
                 auto cfg = owner_->ctx_.configCenter->GetConfig();
@@ -2587,7 +2587,7 @@ private:
 
                 InlineActionBtn primary_btn{};
                 primary_btn.label = std::wstring(TrZhEn(L"设为主屏", L"Make primary"));
-                primary_btn.icon = core::FluentIconGlyph::DesktopMonitor;
+                primary_btn.icon = core::FluentIconGlyph::SecondScreen;
                 primary_btn.on_click = [this, dev_name](const RectI&) {
                     if (!owner_) return;
                     if (!os::SetPrimaryDisplay(dev_name)) {
@@ -5321,7 +5321,7 @@ private:
 
             InlineActionBtn reset_btn{};
             reset_btn.label = std::wstring(TrZhEn(L"恢复默认", L"Reset"));
-            reset_btn.icon = core::FluentIconGlyph::Refresh;
+            reset_btn.icon = core::FluentIconGlyph::History;
             reset_btn.on_click = [this](const RectI&) {
                 if (owner_) {
                     SetColorPickerInputsVisible(false);
@@ -6562,12 +6562,12 @@ private:
 
     static constexpr std::array<NavMeta, static_cast<size_t>(NavTab::Count)> kNavTabs = {{
         {core::FluentIconGlyph::Personalize, L"个性化", L"Personalization"},
-        {core::FluentIconGlyph::WindowsLogo, L"任务栏与面板", L"Taskbar & panels"},
+        {core::FluentIconGlyph::TaskbarPanels, L"任务栏与面板", L"Taskbar & panels"},
         {core::FluentIconGlyph::Search, L"启动器", L"Launcher"},
         {core::FluentIconGlyph::Devices, L"硬件与设备", L"Hardware & devices"},
         {core::FluentIconGlyph::ShieldAdmin, L"Windows 安全中心", L"Windows Security"},
-        {core::FluentIconGlyph::Refresh, L"Windows 更新", L"Windows Update"},
-        {core::FluentIconGlyph::Settings, L"系统", L"System"},
+        {core::FluentIconGlyph::WindowsUpdate, L"Windows 更新", L"Windows Update"},
+        {core::FluentIconGlyph::SystemDevice, L"系统", L"System"},
     }};
 
     [[nodiscard]] static std::vector<NavTab> GetVisibleNavTabs() {
@@ -7192,7 +7192,7 @@ private:
         core::FluentIconGlyph icon_glyph) const {
         const RectF icon_rc{18.0f, 0.0f, 38.0f, kHeaderHeightDip};
         ctx.brushes->DrawIconGlyph(
-            ctx.dc, icon_glyph, icon_rc, core::ThemeBrushRole::Accent, 16.0f);
+            ctx.dc, icon_glyph, icon_rc, core::ThemeBrushRole::AccentTextFill, 16.0f);
 
         if (auto layout = ctx.brushes->CreateTextLayout(
                 title_text,
@@ -7273,7 +7273,7 @@ private:
                 ctx.dc,
                 kNavTabs[tab_raw].icon,
                 ic_rc,
-                selected ? core::ThemeBrushRole::Accent : core::ThemeBrushRole::TextPrimary,
+                selected ? core::ThemeBrushRole::AccentTextFill : core::ThemeBrushRole::TextPrimary,
                 15.0f);
 
             const std::wstring_view label = TrZhEn(kNavTabs[tab_raw].zh, kNavTabs[tab_raw].en);
@@ -7331,7 +7331,7 @@ private:
                 ? RectF{rc.right - 20.0f, rc.top, rc.right, rc.bottom}
                 : RectF{rc.left, rc.top, rc.left + 20.0f, rc.bottom};
             if (auto* kbr = ctx.brushes->GetOrCreateSolidBrush(knob_col)) {
-                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, krc, kbr, 10.5f);
+                ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::CircleFill, krc, kbr, 10.5f);
             }
             return;
         }
@@ -7345,7 +7345,7 @@ private:
             }
             const RectF krc{rc.right - 20.0f, rc.top, rc.right, rc.bottom};
             if (auto* kbr = ctx.brushes->GetBrush(core::ThemeBrushRole::AccentText)) {
-                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, krc, kbr, 11.5f);
+                ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::CircleFill, krc, kbr, 11.5f);
             }
         } else {
             const ColorRgba track_fill = is_dark
@@ -7360,7 +7360,7 @@ private:
                 : ColorRgba{1.0f, 1.0f, 1.0f, 0.98f};
             const RectF krc{rc.left, rc.top, rc.left + 20.0f, rc.bottom};
             if (auto* kbr = ctx.brushes->GetOrCreateSolidBrush(knob_col)) {
-                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, krc, kbr, 10.5f);
+                ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::CircleFill, krc, kbr, 10.5f);
             }
         }
     }
@@ -8424,13 +8424,13 @@ private:
             const float ty = cp.sv_rect.top + (1.0f - std::clamp(picker_v_, 0.0f, 1.0f)) * cp.sv_rect.Height();
             const RectF thumb_box = RectF::FromXYWH(tx - 12.0f, ty - 12.0f, 24.0f, 24.0f);
             if (auto* sh_br = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{0.0f, 0.0f, 0.0f, 0.42f})) {
-                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, thumb_box, sh_br, 18.0f);
+                ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::CircleFill, thumb_box, sh_br, 18.0f);
             }
             if (auto* ring_br = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{1.0f, 1.0f, 1.0f, 0.96f})) {
-                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, thumb_box, ring_br, 15.5f);
+                ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::CircleFill, thumb_box, ring_br, 15.5f);
             }
             if (auto* fill_br = ctx.brushes->GetOrCreateSolidBrush(cur_opaque)) {
-                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, thumb_box, fill_br, 11.0f);
+                ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::CircleFill, thumb_box, fill_br, 11.0f);
             }
         }
 
@@ -8474,13 +8474,13 @@ private:
             const RectF hbox = RectF::FromXYWH(hx - 12.0f, hy - 12.0f, 24.0f, 24.0f);
             const ColorRgba pure_hue = HsvToRgb(picker_h_, 1.0f, 1.0f);
             if (auto* sh_br = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{0.0f, 0.0f, 0.0f, 0.40f})) {
-                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, hbox, sh_br, 17.5f);
+                ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::CircleFill, hbox, sh_br, 17.5f);
             }
             if (auto* ring_br = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{1.0f, 1.0f, 1.0f, 0.96f})) {
-                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, hbox, ring_br, 15.0f);
+                ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::CircleFill, hbox, ring_br, 15.0f);
             }
             if (auto* fill_br = ctx.brushes->GetOrCreateSolidBrush(pure_hue)) {
-                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, hbox, fill_br, 10.5f);
+                ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::CircleFill, hbox, fill_br, 10.5f);
             }
         }
 
@@ -8519,21 +8519,21 @@ private:
                     ? ColorRgba{1.0f, 1.0f, 1.0f, 0.92f}
                     : ColorRgba{0.10f, 0.10f, 0.10f, 0.88f};
                 if (auto* obr = ctx.brushes->GetOrCreateSolidBrush(outer_col)) {
-                    ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, pbox, obr, d_base + 5.5f);
+                    ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::CircleFill, pbox, obr, d_base + 5.5f);
                 }
                 if (auto* cbr = ctx.brushes->GetOrCreateSolidBrush(card_bg)) {
-                    ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, pbox, cbr, d_base + 2.5f);
+                    ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::CircleFill, pbox, cbr, d_base + 2.5f);
                 }
             } else if (hov) {
                 const ColorRgba hov_col = is_dark
                     ? ColorRgba{1.0f, 1.0f, 1.0f, 0.45f}
                     : ColorRgba{0.0f, 0.0f, 0.0f, 0.32f};
                 if (auto* hbr = ctx.brushes->GetOrCreateSolidBrush(hov_col)) {
-                    ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, pbox, hbr, d_base + 3.0f);
+                    ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::CircleFill, pbox, hbr, d_base + 3.0f);
                 }
             }
             if (auto* fbr = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{sw.r, sw.g, sw.b, 1.0f})) {
-                ctx.brushes->DrawIconGlyph(ctx.dc, 0xEA3B, pbox, fbr, d_base);
+                ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::CircleFill, pbox, fbr, d_base);
             }
         }
 
@@ -8853,7 +8853,7 @@ private:
                 desc,
                 Tr(StringId::RunDialogCancel),
                 TrZhEn(L"确认恢复", L"Restore"),
-                core::FluentIconGlyph::Refresh,
+                core::FluentIconGlyph::History,
                 true,
                 false,
                 is_dark);

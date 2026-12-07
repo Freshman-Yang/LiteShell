@@ -876,7 +876,7 @@ private:
                 } else if (secondary_brush != nullptr) {
                     ctx.brushes->DrawIconGlyph(
                         ctx.dc,
-                        FluentIconGlyph::Document,
+                        FluentIconGlyph::AppWindow,
                         icon_rc,
                         secondary_brush,
                         20.0f);

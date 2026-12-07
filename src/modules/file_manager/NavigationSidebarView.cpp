@@ -44,7 +44,7 @@ constexpr uint64_t kSidebarSubfolderScanTimeoutMs = 2500;
     UINT dtype,
     wchar_t drive_letter) noexcept {
     if (dtype == DRIVE_REMOTE) {
-        return FluentIconGlyph::NetworkGlobe;
+        return FluentIconGlyph::NetworkDrive;
     }
     if (dtype == DRIVE_CDROM) {
         return FluentIconGlyph::OpticalDisc;
@@ -1274,7 +1274,7 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
         ColorRgba icon_col = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
         switch (entry.icon_glyph) {
             case FluentIconGlyph::Pinned:
-                icon_col = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+                icon_col = ctx.brushes->GetBrushColor(ThemeBrushRole::AccentTextFill);
                 break;
             case FluentIconGlyph::DesktopMonitor:
                 icon_col = is_dark_theme ? ColorRgba::FromHex("#4CC2FF") : ColorRgba::FromHex("#0078D4");
@@ -1300,17 +1300,17 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
                 break;
             case FluentIconGlyph::ThisPC:
             case FluentIconGlyph::HardDrive:
+            case FluentIconGlyph::UsbDrive:
+            case FluentIconGlyph::OpticalDisc:
+            case FluentIconGlyph::NetworkDrive:
             case FluentIconGlyph::NetworkGlobe:
-                icon_col = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
-                break;
             case FluentIconGlyph::RecycleBinEmpty:
-                icon_col = is_active
-                    ? ctx.brushes->GetBrushColor(ThemeBrushRole::Accent)
-                    : ctx.brushes->GetBrushColor(ThemeBrushRole::TextSecondary);
+            case FluentIconGlyph::RecycleBinFull:
+                icon_col = ctx.brushes->GetBrushColor(ThemeBrushRole::AccentTextFill);
                 break;
             default:
                 if (is_active) {
-                    icon_col = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+                    icon_col = ctx.brushes->GetBrushColor(ThemeBrushRole::AccentTextFill);
                 }
                 break;
         }
@@ -2052,7 +2052,7 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
         {
             ui::PopupMenuItem mgmt{};
             mgmt.label = is_en ? L"Manage" : ZhUiC(L"管理");
-            mgmt.icon = core::FluentIconGlyph::ShieldAdmin;
+            mgmt.icon = core::FluentIconGlyph::ComputerManage;
             mgmt.on_invoke = []() {
                 os::LaunchRequest req{};
                 req.target = L"compmgmt.msc";
@@ -2102,7 +2102,7 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
             const auto alive = alive_token_;
             ui::PopupMenuItem map_drv{};
             map_drv.label = is_en ? L"Map network drive..." : ZhUiC(L"映射网络驱动器...");
-            map_drv.icon = core::FluentIconGlyph::NetworkGlobe;
+            map_drv.icon = core::FluentIconGlyph::NetworkDrive;
             map_drv.on_invoke = [weak_self, alive, thread_pool, ev_bus, hwnd]() {
                 if (!alive || !alive->load(std::memory_order_acquire)) {
                     return;
@@ -2133,7 +2133,7 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
             const auto alive = alive_token_;
             ui::PopupMenuItem disc_drv{};
             disc_drv.label = is_en ? L"Disconnect network drive..." : ZhUiC(L"断开网络驱动器...");
-            disc_drv.icon = core::FluentIconGlyph::NetworkDisconnect;
+            disc_drv.icon = core::FluentIconGlyph::NetworkDriveDisconnect;
             disc_drv.on_invoke = [weak_self, alive, thread_pool, ev_bus, hwnd]() {
                 if (!alive || !alive->load(std::memory_order_acquire)) {
                     return;
@@ -2200,7 +2200,7 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
         if (entry.drive_type == DRIVE_REMOTE && entry.drive_letter != 0) {
             ui::PopupMenuItem disc_it{};
             disc_it.label = is_en ? L"Disconnect" : ZhUiC(L"断开");
-            disc_it.icon = core::FluentIconGlyph::NetworkDisconnect;
+            disc_it.icon = core::FluentIconGlyph::NetworkDriveDisconnect;
             disc_it.on_invoke = [weak_self, letter = entry.drive_letter]() {
                 if (auto locked = weak_self.lock()) {
                     static_cast<NavigationSidebarView*>(locked.get())->DisconnectNetworkDriveAsync(letter);

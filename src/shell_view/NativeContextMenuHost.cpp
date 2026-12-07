@@ -1434,6 +1434,74 @@ struct ScopedFailCriticalErrorsGuard {
     return (bmp_res.IsOk() && bmp_res.Value()) ? bmp_res.Value() : nullptr;
 }
 
+[[nodiscard]] Microsoft::WRL::ComPtr<ID2D1Bitmap1> ExtractSendToDesktopShortcutBitmapIcon(
+    core::RenderEngine* render_engine) {
+    if (render_engine == nullptr || !render_engine->IsInitialized()) {
+        return nullptr;
+    }
+
+    static std::mutex s_desk_icon_mutex;
+    static core::CpuBitmapData s_desk_cpu_cache{};
+    static bool s_desk_probed = false;
+
+    bool probed = false;
+    core::CpuBitmapData cpu_data{};
+    {
+        std::lock_guard<std::mutex> lock(s_desk_icon_mutex);
+        probed = s_desk_probed;
+        if (probed) {
+            cpu_data = s_desk_cpu_cache;
+        }
+    }
+
+    if (!probed) {
+        HICON hicon = nullptr;
+        SHFILEINFOW sfi{};
+        if (::SHGetFileInfoW(
+                L".DeskLink",
+                FILE_ATTRIBUTE_NORMAL,
+                &sfi,
+                sizeof(sfi),
+                SHGFI_USEFILEATTRIBUTES | SHGFI_ICON | SHGFI_LARGEICON) != 0 &&
+            sfi.hIcon != nullptr) {
+            hicon = sfi.hIcon;
+        }
+        if (hicon == nullptr) {
+            SHSTOCKICONINFO sii{};
+            sii.cbSize = sizeof(sii);
+            if (SUCCEEDED(::SHGetStockIconInfo(
+                    SIID_DESKTOPPC, SHGSI_ICON | SHGSI_LARGEICON, &sii)) &&
+                sii.hIcon != nullptr) {
+                hicon = sii.hIcon;
+            }
+        }
+        if (hicon != nullptr) {
+            auto cpu_res = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, 32);
+            ::DestroyIcon(hicon);
+            if (cpu_res.IsOk() && cpu_res.Value().IsValid()) {
+                cpu_data = std::move(cpu_res.Value());
+            }
+        }
+
+        std::lock_guard<std::mutex> lock(s_desk_icon_mutex);
+        s_desk_probed = true;
+        if (cpu_data.IsValid()) {
+            s_desk_cpu_cache = cpu_data;
+        }
+    }
+
+    if (!cpu_data.IsValid()) {
+        return nullptr;
+    }
+
+    auto bmp_res = render_engine->CreateBitmapFromMemory(
+        cpu_data.width,
+        cpu_data.height,
+        cpu_data.stride,
+        cpu_data.pixels_pbgra.data());
+    return (bmp_res.IsOk() && bmp_res.Value()) ? bmp_res.Value() : nullptr;
+}
+
 void InvokeSendToLnkTargetAsync(
     core::ThreadPool* thread_pool,
     FileOperationEngine* file_op,
@@ -1756,7 +1824,7 @@ std::vector<ui::PopupMenuItem> BuildNewSubmenuItemsInternal(
         ui::PopupMenuItem sn_item{};
         sn_item.label = sn.type_label;
         sn_item.shortcut_hint = sn.ext;
-        sn_item.icon = (sn.ext == L".zip") ? core::FluentIconGlyph::Folder
+        sn_item.icon = (sn.ext == L".zip") ? core::FluentIconGlyph::ZipFolder
                                            : core::FluentIconGlyph::Document;
         sn_item.owned_bitmap_icon = make_type_bitmap_icon(sn.ext, FILE_ATTRIBUTE_NORMAL);
         sn_item.on_invoke = [thread_pool,
@@ -2404,6 +2472,7 @@ std::vector<ui::PopupMenuItem> BuildSendToSubmenuChildren(
             ui::PopupMenuItem desk_sc{};
             desk_sc.label = is_en ? L"Desktop (create shortcut)" : ZhUiC(L"桌面快捷方式");
             desk_sc.icon = core::FluentIconGlyph::DesktopMonitor;
+            desk_sc.owned_bitmap_icon = ExtractSendToDesktopShortcutBitmapIcon(render_engine);
             desk_sc.on_invoke = [file_op_engine,
                                  paths = phys_paths,
                                  dest = std::move(desktop_dir),
@@ -2599,7 +2668,7 @@ std::vector<ui::PopupMenuItem> BuildSendToSubmenuChildren(
 
             ui::PopupMenuItem drv_item{};
             drv_item.label = std::move(label);
-            drv_item.icon = core::FluentIconGlyph::HardDrive;
+            drv_item.icon = core::FluentIconGlyph::UsbDrive;
             drv_item.owned_bitmap_icon = ExtractRemovableDriveBitmapIcon(render_engine, root, vol_name);
             drv_item.on_invoke = [file_op_engine,
                                   paths = phys_paths,
@@ -2662,7 +2731,7 @@ std::optional<ui::PopupMenuItem> NativeContextMenuHost::BuildSendToSubmenuItem(
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
     ui::PopupMenuItem send_to{};
     send_to.label = is_en ? L"Send to" : ZhUiC(L"发送到");
-    send_to.icon = core::FluentIconGlyph::ArrowRight;
+    send_to.icon = core::FluentIconGlyph::Send;
     send_to.submenu_builder = [paths = std::move(candidate_paths),
                                owner_hwnd,
                                thread_pool,
@@ -3141,7 +3210,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
 
         ui::PopupMenuItem manage_it{};
         manage_it.label = is_en ? L"Manage" : ZhUiC(L"管理");
-        manage_it.icon = core::FluentIconGlyph::ShieldAdmin;
+        manage_it.icon = core::FluentIconGlyph::ComputerManage;
         manage_it.on_invoke = []() {
             os::LaunchRequest req{};
             req.kind = os::LaunchTargetKind::Win32App;
@@ -3184,7 +3253,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
 
         ui::PopupMenuItem map_net{};
         map_net.label = is_en ? L"Map network drive..." : ZhUiC(L"映射网络驱动器...");
-        map_net.icon = core::FluentIconGlyph::NetworkGlobe;
+        map_net.icon = core::FluentIconGlyph::NetworkDrive;
         map_net.on_invoke = [thread_pool, owner_hwnd]() {
             InvokeNetworkDriveDialogAsync(thread_pool, owner_hwnd, false);
         };
@@ -3192,7 +3261,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
 
         ui::PopupMenuItem disc_net{};
         disc_net.label = is_en ? L"Disconnect network drive..." : ZhUiC(L"断开网络驱动器...");
-        disc_net.icon = core::FluentIconGlyph::NetworkDisconnect;
+        disc_net.icon = core::FluentIconGlyph::NetworkDriveDisconnect;
         disc_net.on_invoke = [thread_pool, owner_hwnd]() {
             InvokeNetworkDriveDialogAsync(thread_pool, owner_hwnd, true);
         };
@@ -3281,7 +3350,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
 
         ui::PopupMenuItem restore_all_it{};
         restore_all_it.label = is_en ? L"Restore all items" : ZhUiC(L"还原所有项目");
-        restore_all_it.icon = core::FluentIconGlyph::Refresh;
+        restore_all_it.icon = core::FluentIconGlyph::Revert;
         restore_all_it.is_enabled = !bin_empty && (file_op != nullptr);
         restore_all_it.on_invoke = [file_op, owner_hwnd]() {
             if (file_op != nullptr) {
@@ -3423,7 +3492,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
 
         ui::PopupMenuItem map_net{};
         map_net.label = is_en ? L"Map network drive..." : ZhUiC(L"映射网络驱动器...");
-        map_net.icon = core::FluentIconGlyph::HardDrive;
+        map_net.icon = core::FluentIconGlyph::NetworkDrive;
         map_net.on_invoke = [thread_pool, owner_hwnd]() {
             InvokeNetworkDriveDialogAsync(thread_pool, owner_hwnd, false);
         };
@@ -3431,7 +3500,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
 
         ui::PopupMenuItem disc_net{};
         disc_net.label = is_en ? L"Disconnect network drive..." : ZhUiC(L"断开网络驱动器...");
-        disc_net.icon = core::FluentIconGlyph::NetworkDisconnect;
+        disc_net.icon = core::FluentIconGlyph::NetworkDriveDisconnect;
         disc_net.on_invoke = [thread_pool, owner_hwnd]() {
             InvokeNetworkDriveDialogAsync(thread_pool, owner_hwnd, true);
         };
@@ -3452,7 +3521,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         ui::PopupMenuItem open_it{};
         open_it.label = is_en ? L"Open" : ZhUiC(L"打开");
         open_it.shortcut_hint = L"Enter";
-        open_it.icon = core::FluentIconGlyph::Settings;
+        open_it.icon = core::FluentIconGlyph::ControlPanel;
         open_it.is_default = false;
         open_it.on_invoke = []() {
             os::LaunchRequest req{};
@@ -3545,7 +3614,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         if (drive_type == DRIVE_REMOTE) {
             ui::PopupMenuItem disc_it{};
             disc_it.label = is_en ? L"Disconnect" : ZhUiC(L"断开");
-            disc_it.icon = core::FluentIconGlyph::NetworkDisconnect;
+            disc_it.icon = core::FluentIconGlyph::NetworkDriveDisconnect;
             disc_it.on_invoke = [thread_pool, drive_letter]() {
                 DisconnectNetworkDriveByLetterAsync(thread_pool, drive_letter);
             };
@@ -3902,7 +3971,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         if (ext == L".ps1") {
             ui::PopupMenuItem open_with{};
             open_with.label = is_en ? L"Open with" : ZhUiC(L"打开方式");
-            open_with.icon = core::FluentIconGlyph::FolderOpen;
+            open_with.icon = core::FluentIconGlyph::AppWindow;
             open_with.submenu_builder = [clean_primary, thread_pool, event_bus, render_engine, is_en]() {
                 return BuildOpenWithSubmenuItems(
                     clean_primary, thread_pool, event_bus, render_engine, is_en, nullptr);
@@ -4445,7 +4514,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildBackgroundContextMenu
                 ui::PopupMenuItem undo_it{};
                 undo_it.label = format_undo_redo_label(*undo_kind, true);
                 undo_it.shortcut_hint = L"Ctrl+Z";
-                undo_it.icon = core::FluentIconGlyph::ArrowLeft;
+                undo_it.icon = core::FluentIconGlyph::Undo;
                 undo_it.on_invoke = [file_op, owner_hwnd]() {
                     if (file_op != nullptr) {
                         file_op->UndoLastAsync(SanitizeOwnerHwnd(owner_hwnd));
@@ -4458,7 +4527,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildBackgroundContextMenu
                 ui::PopupMenuItem redo_it{};
                 redo_it.label = format_undo_redo_label(*redo_kind, false);
                 redo_it.shortcut_hint = L"Ctrl+Y";
-                redo_it.icon = core::FluentIconGlyph::ArrowRight;
+                redo_it.icon = core::FluentIconGlyph::Redo;
                 redo_it.on_invoke = [file_op, owner_hwnd]() {
                     if (file_op != nullptr) {
                         file_op->RedoLastAsync(SanitizeOwnerHwnd(owner_hwnd));
@@ -4563,7 +4632,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildBackgroundContextMenu
 
             menu_items.push_back(make_settings_item(
                 is_en ? L"Display settings" : ZhUiC(L"显示设置"),
-                core::FluentIconGlyph::DesktopMonitor,
+                core::FluentIconGlyph::SecondScreen,
                 events::SettingsTargetTab::Display));
 
             menu_items.push_back(make_settings_item(

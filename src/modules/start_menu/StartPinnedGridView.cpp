@@ -18,7 +18,7 @@ namespace {
     if (item.type == "uwp_app") {
         return FluentIconGlyph::WindowsLogo;
     }
-    return FluentIconGlyph::Document;
+    return FluentIconGlyph::AppWindow;
 }
 
 [[nodiscard]] std::wstring TrimWhitespace(std::wstring_view str) {
@@ -2261,7 +2261,7 @@ void StartPinnedGridView::PaintGridCell(
             (is_dragged_ghost ? 0.88f : 1.0f) * ctx.accumulated_opacity,
             D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
     } else {
-        ColorRgba ic = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+        ColorRgba ic = ctx.brushes->GetBrushColor(ThemeBrushRole::AccentTextFill);
         ic.a *= ctx.accumulated_opacity;
         if (auto* ic_br = ctx.brushes->GetOrCreateSolidBrush(ic)) {
             ctx.brushes->DrawIconGlyph(
