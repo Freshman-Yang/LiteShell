@@ -91,6 +91,9 @@ max_history_items = 0                           # 最大保留历史条数 (0 �
 max_image_size_mb = 10                          # 单张位图采集上限 (MB)
 ignore_office_delay_render_over_mb = 16         # Office 延迟渲染豁免阈值 (MB)
 
+[plugins.screen_capture]
+use_enhanced_ocr = false                        # 是否启用离线高精度 OCR (PP-OCRv5) 替代系统 OCR
+
 [startup]
 enabled = true                                  # 是否在生产模式首次进入登录会话时执行系统开机自启动项
 initial_delay_ms = 300                          # 任务栏与桌面就绪后延迟启动毫秒数 (0..10000)
@@ -1974,6 +1977,14 @@ bool ConfigCenter::ParseConfigTomlFile(
                     issue.Record(cl_node, "'[plugins.clipboard]' must be a table");
                 }
             }
+            if (const toml::node* sc_node = plugins->get("screen_capture")) {
+                if (const auto* sc = sc_node->as_table()) {
+                    cfg.screen_capture_plugin.use_enhanced_ocr = ReadBoolField(
+                        *sc, "use_enhanced_ocr", cfg.screen_capture_plugin.use_enhanced_ocr, issue);
+                } else {
+                    issue.Record(sc_node, "'[plugins.screen_capture]' must be a table");
+                }
+            }
         } else {
             issue.Record(plugins_node, "'[plugins]' must be a table");
         }
@@ -3061,6 +3072,8 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         "max_history_items = {}\n"
         "max_image_size_mb = {}\n"
         "ignore_office_delay_render_over_mb = {}\n\n"
+        "[plugins.screen_capture]\n"
+        "use_enhanced_ocr = {}\n\n"
         "[startup]\n"
         "enabled = {}\n"
         "delay_ms = {}\n",
@@ -3122,6 +3135,7 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         cfg.clipboard_plugin.max_history_items,
         cfg.clipboard_plugin.max_image_size_mb,
         cfg.clipboard_plugin.ignore_office_delay_render_over_mb,
+        cfg.screen_capture_plugin.use_enhanced_ocr,
         cfg.startup.enabled,
         cfg.startup.delay_ms);
 }

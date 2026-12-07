@@ -57,6 +57,8 @@ add_library(LiteShell.OS STATIC
     services/WindowsUpdateService.cpp
     services/InputSettingsService.h
     services/InputSettingsService.cpp
+    services/OcrModelManager.h
+    services/OcrModelManager.cpp
 )
 
 target_compile_features(LiteShell.OS PUBLIC cxx_std_20)
@@ -93,6 +95,9 @@ target_link_libraries(LiteShell.OS
         rstrtmgr
         xmllite
         windowsapp
+    PRIVATE
+        winhttp
+        bcrypt
 )
 
 # Generate shared Precompiled Header for LiteShell.OS and downstream L2~L5 targets

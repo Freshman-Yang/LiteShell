@@ -2490,48 +2490,163 @@ private:
                 L"No index folders configured. Click 'Add folder' or 'Restore defaults' above."));
             empty_r.height_dip = 48.0f;
             rows_.push_back(std::move(empty_r));
-            return;
+        } else {
+            for (size_t i = 0; i < effective_roots.size(); ++i) {
+                const auto& root = effective_roots[i];
+                SettingRow r{};
+                r.kind = RowKind::CustomScanRoot;
+                r.title = ResolveScanRootDisplayTitle(root.path, defaults);
+                r.subtitle = root.path;
+                r.height_dip = 56.0f;
+
+                InlineActionBtn depth_btn{};
+                depth_btn.label = I18n::IsEnglish()
+                    ? std::format(L"Depth {} \u25BE", root.max_depth)
+                    : ZhUiStr(std::format(L"深度 {} 层 \u25BE", root.max_depth));
+                const int32_t cur_depth = root.max_depth;
+                depth_btn.on_click = [this, i, cur_depth](const RectI& anchor_px) {
+                    ShowDepthDropdownMenu(i, cur_depth, anchor_px);
+                };
+                r.buttons.push_back(std::move(depth_btn));
+
+                InlineActionBtn del_btn{};
+                del_btn.icon = core::FluentIconGlyph::Delete;
+                del_btn.danger = true;
+                del_btn.on_click = [this, i](const RectI&) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    auto roots = core::ResolveEffectiveLauncherScanRoots(cfg.launcher_plugin);
+                    if (i < roots.size()) {
+                        roots.erase(roots.begin() + static_cast<ptrdiff_t>(i));
+                        cfg.launcher_plugin.scan_roots_customized = true;
+                        cfg.launcher_plugin.scan_roots = std::move(roots);
+                        cfg.launcher_plugin.custom_roots.clear();
+                        cfg.launcher_plugin.custom_paths.clear();
+                        cfg.launcher_plugin.disabled_default_sources.clear();
+                        (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                    }
+                };
+                r.buttons.push_back(std::move(del_btn));
+
+                rows_.push_back(std::move(r));
+            }
         }
 
-        for (size_t i = 0; i < effective_roots.size(); ++i) {
-            const auto& root = effective_roots[i];
-            SettingRow r{};
-            r.kind = RowKind::CustomScanRoot;
-            r.title = ResolveScanRootDisplayTitle(root.path, defaults);
-            r.subtitle = root.path;
-            r.height_dip = 56.0f;
+        // --- Screen Capture / Text Extraction (OCR) Component ---
+        auto& ocr_mgr = os::OcrModelManager::Instance();
+        const bool runtime_ok = ocr_mgr.IsRuntimeAvailable();
+        const bool models_installed = ocr_mgr.AreModelsInstalled();
+        const os::OcrDownloadSnapshot ocr_snap = owner_->ocr_download_snapshot_;
+        const bool is_downloading =
+            (ocr_snap.state == os::OcrDownloadState::Downloading ||
+             ocr_snap.state == os::OcrDownloadState::Verifying);
 
-            InlineActionBtn depth_btn{};
-            depth_btn.label = I18n::IsEnglish()
-                ? std::format(L"Depth {} \u25BE", root.max_depth)
-                : ZhUiStr(std::format(L"深度 {} 层 \u25BE", root.max_depth));
-            const int32_t cur_depth = root.max_depth;
-            depth_btn.on_click = [this, i, cur_depth](const RectI& anchor_px) {
-                ShowDepthDropdownMenu(i, cur_depth, anchor_px);
+        std::vector<InlineActionBtn> ocr_hdr_btns;
+        if (is_downloading) {
+            InlineActionBtn cancel_btn{};
+            cancel_btn.label = std::wstring(TrZhEn(L"取消下载", L"Cancel"));
+            cancel_btn.icon = core::FluentIconGlyph::Cancel;
+            cancel_btn.on_click = [this](const RectI&) {
+                os::OcrModelManager::Instance().CancelDownload();
             };
-            r.buttons.push_back(std::move(depth_btn));
-
-            InlineActionBtn del_btn{};
-            del_btn.icon = core::FluentIconGlyph::Delete;
-            del_btn.danger = true;
-            del_btn.on_click = [this, i](const RectI&) {
+            ocr_hdr_btns.push_back(std::move(cancel_btn));
+        } else if (models_installed) {
+            const double size_mb = static_cast<double>(ocr_mgr.QueryInstalledBytes()) / (1024.0 * 1024.0);
+            InlineActionBtn remove_btn{};
+            remove_btn.label = I18n::IsEnglish()
+                ? std::format(L"Remove models ({:.1f} MB)", size_mb)
+                : ZhUiStr(std::format(L"删除模型 ({:.1f} MB)", size_mb));
+            remove_btn.icon = core::FluentIconGlyph::Delete;
+            remove_btn.danger = true;
+            remove_btn.on_click = [this](const RectI&) {
                 if (!owner_ || !owner_->ctx_.configCenter) return;
                 auto cfg = owner_->ctx_.configCenter->GetConfig();
-                auto roots = core::ResolveEffectiveLauncherScanRoots(cfg.launcher_plugin);
-                if (i < roots.size()) {
-                    roots.erase(roots.begin() + static_cast<ptrdiff_t>(i));
-                    cfg.launcher_plugin.scan_roots_customized = true;
-                    cfg.launcher_plugin.scan_roots = std::move(roots);
-                    cfg.launcher_plugin.custom_roots.clear();
-                    cfg.launcher_plugin.custom_paths.clear();
-                    cfg.launcher_plugin.disabled_default_sources.clear();
+                if (cfg.screen_capture_plugin.use_enhanced_ocr) {
+                    cfg.screen_capture_plugin.use_enhanced_ocr = false;
                     (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
                 }
+                if (os::OcrModelManager::Instance().DeleteModels()) {
+                    owner_->ocr_download_snapshot_ = os::OcrModelManager::Instance().GetSnapshot();
+                    owner_->ShowToastInfo(std::wstring(TrZhEn(
+                        L"已删除离线模型，已切回系统 OCR",
+                        L"Removed offline models; switched back to system OCR")));
+                    RebuildRows();
+                }
             };
-            r.buttons.push_back(std::move(del_btn));
-
-            rows_.push_back(std::move(r));
+            ocr_hdr_btns.push_back(std::move(remove_btn));
         }
+
+        AddSectionHeader(
+            std::wstring(TrZhEn(L"提取文字 (Win+Shift+T)", L"Text extraction (Win+Shift+T)")),
+            std::move(ocr_hdr_btns));
+
+        SettingRow ocr_row{};
+        ocr_row.kind = RowKind::Toggle;
+        ocr_row.title = std::wstring(TrZhEn(
+            L"使用 PP-OCRv5 离线引擎",
+            L"Use PP-OCRv5 offline engine"));
+        ocr_row.height_dip = kCardRowTallHeightDip;
+
+        if (!runtime_ok) {
+            ocr_row.enabled = false;
+            ocr_row.toggle_on = false;
+            ocr_row.subtitle = std::wstring(TrZhEn(
+                L"未检测到系统 onnxruntime.dll",
+                L"System onnxruntime.dll not found"));
+        } else if (is_downloading) {
+            ocr_row.enabled = false;
+            ocr_row.toggle_on = true;
+            ocr_row.progress_ratio = std::clamp(ocr_snap.progress, 0.02f, 1.0f);
+            const int pct = static_cast<int>(std::lround(ocr_row.progress_ratio * 100.0f));
+            if (ocr_snap.state == os::OcrDownloadState::Verifying) {
+                ocr_row.badge_text = std::wstring(TrZhEn(L"校验中", L"Verifying"));
+                ocr_row.subtitle = std::wstring(TrZhEn(L"正在校验模型...", L"Verifying models..."));
+            } else {
+                ocr_row.badge_text = std::format(L"{}%", pct);
+                const double done_mb = static_cast<double>(ocr_snap.bytes_downloaded) / (1024.0 * 1024.0);
+                const double tot_mb = static_cast<double>((std::max)(ocr_snap.bytes_total, 1ULL)) / (1024.0 * 1024.0);
+                ocr_row.subtitle = I18n::IsEnglish()
+                    ? std::format(L"Downloading ({}/{}): {:.1f} / {:.1f} MB",
+                        ocr_snap.current_file_index, ocr_snap.total_files, done_mb, tot_mb)
+                    : ZhUiStr(std::format(L"下载中 ({}/{}): {:.1f} / {:.1f} MB",
+                        ocr_snap.current_file_index, ocr_snap.total_files, done_mb, tot_mb));
+            }
+        } else if (models_installed) {
+            ocr_row.enabled = true;
+            ocr_row.toggle_on = app_cfg.screen_capture_plugin.use_enhanced_ocr;
+            ocr_row.badge_text = ocr_row.toggle_on
+                ? L"PP-OCRv5"
+                : std::wstring(TrZhEn(L"已下载", L"Downloaded"));
+            ocr_row.subtitle = ocr_row.toggle_on
+                ? std::wstring(TrZhEn(L"已替换系统 OCR", L"Replaces system OCR"))
+                : std::wstring(TrZhEn(L"当前使用系统 OCR", L"Using system OCR"));
+            ocr_row.on_toggle = [this](bool on) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.screen_capture_plugin.use_enhanced_ocr = on;
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                RebuildRows();
+            };
+        } else {
+            ocr_row.enabled = true;
+            ocr_row.toggle_on = false;
+            if (ocr_snap.state == os::OcrDownloadState::Failed && !ocr_snap.error_message.empty()) {
+                ocr_row.badge_text = std::wstring(TrZhEn(L"失败", L"Failed"));
+                ocr_row.subtitle = std::wstring(TrZhEn(
+                    L"下载失败，重新开启可重试",
+                    L"Download failed, toggle to retry"));
+            } else {
+                ocr_row.subtitle = std::wstring(TrZhEn(
+                    L"开启后下载模型（约 20.5 MB）",
+                    L"Downloads models (~20.5 MB) when enabled"));
+            }
+            ocr_row.on_toggle = [this](bool on) {
+                if (on && owner_) {
+                    owner_->StartEnhancedOcrDownload();
+                }
+            };
+        }
+        rows_.push_back(std::move(ocr_row));
     }
 
     void BuildDisplayTab() {
@@ -6563,7 +6678,7 @@ private:
     static constexpr std::array<NavMeta, static_cast<size_t>(NavTab::Count)> kNavTabs = {{
         {core::FluentIconGlyph::Personalize, L"个性化", L"Personalization"},
         {core::FluentIconGlyph::TaskbarPanels, L"任务栏与面板", L"Taskbar & panels"},
-        {core::FluentIconGlyph::Search, L"启动器", L"Launcher"},
+        {core::FluentIconGlyph::AllApps, L"LiteShell 组件", L"LiteShell components"},
         {core::FluentIconGlyph::Devices, L"硬件与设备", L"Hardware & devices"},
         {core::FluentIconGlyph::ShieldAdmin, L"Windows 安全中心", L"Windows Security"},
         {core::FluentIconGlyph::WindowsUpdate, L"Windows 更新", L"Windows Update"},
@@ -7675,6 +7790,7 @@ private:
                                 (std::max)(40.0f, card_right - card_left - 4.0f),
                                 18.0f,
                                 true)) {
+                            slayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                             slayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                             ctx.dc->DrawTextLayout(D2D1::Point2F(card_left + 2.0f, row_top + 33.0f), slayout.Get(), text_sec);
                         }
@@ -8138,6 +8254,7 @@ private:
                 const float sub_y = title_y + 23.0f;
                 if (auto slayout = ctx.brushes->CreateTextLayout(
                         row.subtitle, core::TextFormatRole::Caption, avail_text_w, 18.0f, true)) {
+                    slayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                     slayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, sub_y), slayout.Get(), row_sub_br);
                 }
@@ -9113,6 +9230,8 @@ void SettingsDialogWindow::Shutdown() noexcept {
         RevertPendingResolutionChange();
     }
 
+    os::OcrModelManager::Instance().SetProgressCallback({});
+
     if (alive_token_) {
         alive_token_->alive.store(false, std::memory_order_release);
         alive_token_.reset();
@@ -9199,6 +9318,7 @@ bool SettingsDialogWindow::OpenInternal(
     pending_teardown_seq_ = 0;
     is_opening_ = true;
     uninstall_launched_ = false;
+    ocr_download_snapshot_ = os::OcrModelManager::Instance().GetSnapshot();
 
     if (target_tab.has_value() && *target_tab == NavTab::Security && !os::IsDefenderAvailable()) {
         target_tab = NavTab::System;
@@ -10593,6 +10713,81 @@ void SettingsDialogWindow::OnUpdateStateChanged(const UpdateSnapshot& snapshot) 
         active_modal_ = OverlayModalKind::None;
     }
     if (is_visible_ && mode_ == DialogMode::FullSettings && active_tab_ == NavTab::System && root_widget_) {
+        root_widget_->RebuildRows();
+        if (surface_.IsValid() && !in_paint_) {
+            ScopedFlagGuard paint_guard(in_paint_);
+            surface_.Invalidate();
+            widget_host_.RenderToSurface();
+        }
+    }
+}
+
+void SettingsDialogWindow::StartEnhancedOcrDownload() {
+    auto& mgr = os::OcrModelManager::Instance();
+    if (!mgr.IsRuntimeAvailable()) {
+        ShowToastWarning(std::wstring(TrZhEn(
+            L"系统缺少 onnxruntime.dll，无法启用离线 OCR",
+            L"System onnxruntime.dll unavailable; cannot enable offline OCR")));
+        return;
+    }
+
+    if (mgr.AreModelsInstalled()) {
+        if (ctx_.configCenter) {
+            auto cfg = ctx_.configCenter->GetConfig();
+            cfg.screen_capture_plugin.use_enhanced_ocr = true;
+            (void)ctx_.configCenter->SaveConfig(cfg, true);
+        }
+        if (root_widget_) {
+            root_widget_->RebuildRows();
+        }
+        return;
+    }
+
+    auto alive = alive_token_;
+    core::EventBus* bus = ctx_.eventBus;
+    auto cb = [this, alive, bus](const os::OcrDownloadSnapshot& snap) {
+        if (!bus || !alive || !alive->alive.load(std::memory_order_acquire)) {
+            return;
+        }
+        bus->PostCallbackToMainThread([this, alive, snap]() {
+            if (!alive || !alive->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            OnOcrDownloadProgressMainThread(snap);
+        });
+    };
+
+    mgr.StartDownload(std::move(cb));
+    ocr_download_snapshot_ = mgr.GetSnapshot();
+    if (root_widget_) {
+        root_widget_->RebuildRows();
+    }
+}
+
+void SettingsDialogWindow::OnOcrDownloadProgressMainThread(const os::OcrDownloadSnapshot& snap) {
+    const auto prev_state = ocr_download_snapshot_.state;
+    ocr_download_snapshot_ = snap;
+
+    if (snap.state == os::OcrDownloadState::Ready && prev_state != os::OcrDownloadState::Ready) {
+        if (ctx_.configCenter) {
+            auto cfg = ctx_.configCenter->GetConfig();
+            cfg.screen_capture_plugin.use_enhanced_ocr = true;
+            (void)ctx_.configCenter->SaveConfig(cfg, true);
+        }
+        ShowToastInfo(std::wstring(TrZhEn(
+            L"PP-OCRv5 离线引擎已下载并启用",
+            L"PP-OCRv5 offline OCR engine downloaded and enabled")));
+    } else if (snap.state == os::OcrDownloadState::Failed && prev_state != os::OcrDownloadState::Failed) {
+        ShowToastWarning(std::wstring(TrZhEn(
+            L"PP-OCRv5 模型下载失败，当前继续使用系统 OCR",
+            L"PP-OCRv5 download failed; continuing with system OCR")));
+    } else if (snap.state == os::OcrDownloadState::Cancelled && prev_state != os::OcrDownloadState::Cancelled) {
+        ShowToastInfo(std::wstring(TrZhEn(
+            L"已取消模型下载",
+            L"Model download cancelled")));
+    }
+
+    if (is_visible_ && mode_ == DialogMode::FullSettings && active_tab_ == NavTab::Launcher && root_widget_) {
         root_widget_->RebuildRows();
         if (surface_.IsValid() && !in_paint_) {
             ScopedFlagGuard paint_guard(in_paint_);

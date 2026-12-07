@@ -170,6 +170,12 @@ struct ClipboardPluginConfig {
     bool operator==(const ClipboardPluginConfig&) const noexcept = default;
 };
 
+struct ScreenCapturePluginConfig {
+    bool use_enhanced_ocr{false};
+
+    bool operator==(const ScreenCapturePluginConfig&) const noexcept = default;
+};
+
 struct StartupConfig {
     bool enabled{true};
     uint32_t delay_ms{300}; // clamp 0..10000
@@ -186,6 +192,7 @@ struct AppConfig {
     FileManagerConfig file_manager;
     LauncherPluginConfig launcher_plugin;
     ClipboardPluginConfig clipboard_plugin;
+    ScreenCapturePluginConfig screen_capture_plugin;
     StartupConfig startup;
 
     bool operator==(const AppConfig&) const noexcept = default;

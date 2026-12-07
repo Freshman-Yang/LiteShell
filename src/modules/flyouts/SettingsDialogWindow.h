@@ -3,6 +3,7 @@
 #include "os/pch.h"
 #include "os/services/DefenderSecurityService.h"
 #include "os/services/InputSettingsService.h"
+#include "os/services/OcrModelManager.h"
 #include "os/services/SystemSettingsService.h"
 #include "os/services/WindowsUpdateService.h"
 #include "os/system/FileSystemUtils.h"
@@ -232,6 +233,8 @@ private:
     void RequestHostRestart();
     void ExecuteConfirmedUninstall();
     void ExecuteConfirmedUpdateDeploy();
+    void StartEnhancedOcrDownload();
+    void OnOcrDownloadProgressMainThread(const os::OcrDownloadSnapshot& snap);
     void ShowToastWarning(std::wstring message);
     void ShowToastInfo(std::wstring message);
     void ShowInlineToast(InlineToastKind kind, std::wstring message, uint32_t duration_ms);
@@ -325,6 +328,7 @@ private:
     VisibilityChangedCallback visibility_changed_cb_;
     UpdateService* update_service_ = nullptr;
     UpdateSnapshot update_snapshot_{};
+    os::OcrDownloadSnapshot ocr_download_snapshot_{};
 };
 
 } // namespace liteshell::modules

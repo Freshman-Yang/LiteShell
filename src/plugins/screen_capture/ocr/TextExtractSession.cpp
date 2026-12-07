@@ -4,11 +4,14 @@
 #include "common/I18n.h"
 #include "core/async/ThreadPool.h"
 #include "core/bus/EventBus.h"
+#include "core/config/ConfigCenter.h"
 #include "core/render/BrushAndFontCache.h"
 #include "core/render/RenderEngine.h"
+#include "os/services/OcrModelManager.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/window/Win32Window.h"
 #include "plugins/screen_capture/common/CaptureCommon.h"
+#include "plugins/screen_capture/ocr/PpOcrEngine.h"
 
 #ifdef GetCurrentTime
 #undef GetCurrentTime
@@ -531,31 +534,20 @@ void ComputeOcrScaleAndDimensions(
     uint32_t& out_pad) noexcept {
     out_pad = (max_dim > 2u * kOcrPadPx + 8u) ? kOcrPadPx : 0u;
     const uint32_t max_inner = (max_dim > 2u * out_pad) ? (max_dim - 2u * out_pad) : max_dim;
-    const uint32_t max_src_edge = (std::max)(src_w, src_h);
 
     float desired_scale = 1.0f;
     if (use_roi_scale) {
-        if (src_h <= 28u) {
-            desired_scale = 3.5f;
-        } else if (src_h <= 48u) {
-            desired_scale = 2.5f;
-        } else if (src_h <= 80u) {
+        if (src_h <= 20u) {
             desired_scale = 2.0f;
-        } else if (src_h <= 140u) {
+        } else if (src_h <= 32u) {
             desired_scale = 1.5f;
         } else {
-            desired_scale = 1.25f;
+            desired_scale = 1.0f;
         }
-    } else {
-        if (max_src_edge <= 950u) {
-            desired_scale = 3.0f;
-        } else if (max_src_edge <= 1350u) {
-            desired_scale = 2.5f;
-        } else if (max_src_edge <= 1950u) {
-            desired_scale = 2.0f;
-        } else if (max_src_edge <= 2600u) {
-            desired_scale = 1.5f;
-        }
+    } else if (src_h <= 28u) {
+        // Only apply mild upscaling when the entire selection is a very short single-line strip.
+        // Blind 2x-3x upscaling on normal/thin UI fonts blurs 1px strokes and breaks WinRT OCR CJK recognition.
+        desired_scale = 1.5f;
     }
 
     const float max_scale_x = static_cast<float>(max_inner) / static_cast<float>(src_w);
@@ -716,7 +708,11 @@ void ComputeOcrScaleAndDimensions(
     BgrColor border_color,
     std::vector<uint8_t>& inner_lum,
     const std::array<uint32_t, 256>& lum_hist,
-    bool allow_polarity_invert) {
+    bool allow_polarity_invert,
+    bool* out_did_invert_polarity = nullptr) {
+    if (out_did_invert_polarity) {
+        *out_did_invert_polarity = false;
+    }
     const uint64_t total_px = static_cast<uint64_t>(scaled_w) * static_cast<uint64_t>(scaled_h);
     if (total_px == 0 || inner_lum.size() < total_px) {
         return SoftwareBitmap{nullptr};
@@ -765,6 +761,9 @@ void ComputeOcrScaleAndDimensions(
         (p_hi > p_lo + 16) &&
         ((p_hi - static_cast<int32_t>(border_lum_raw)) >
          (static_cast<int32_t>(border_lum_raw) - p_lo) + 12);
+    if (out_did_invert_polarity) {
+        *out_did_invert_polarity = invert_polarity;
+    }
 
     std::array<uint8_t, 256> stretch_lut{};
     if (p_hi > p_lo) {
@@ -1232,6 +1231,7 @@ void FilterRegionCandidates(
     }
 
     if (should_run_gray) {
+        bool did_invert_polarity = false;
         SoftwareBitmap gray_bitmap = BuildContrastEnhancedGrayOcrBitmap(
             scaled_w,
             scaled_h,
@@ -1239,7 +1239,8 @@ void FilterRegionCandidates(
             border_color,
             inner_lum,
             lum_hist,
-            opts.allow_polarity_invert);
+            opts.allow_polarity_invert,
+            &did_invert_polarity);
         inner_lum.clear();
         inner_lum.shrink_to_fit();
 
@@ -1266,7 +1267,15 @@ void FilterRegionCandidates(
                 inv_scale_x,
                 inv_scale_y);
             FilterRegionCandidates(gray_candidates, region_bounds_f, opts);
-            MergeComplementaryPassCandidates(candidates, std::move(gray_candidates));
+            if (did_invert_polarity && !gray_candidates.empty()) {
+                // On dark-mode captures, WinRT OCR is substantially more accurate on polarity-inverted
+                // dark-on-light grayscale than raw light-on-dark color; let gray take priority and keep
+                // color only for uncovered regions (e.g. saturated colored text).
+                MergeComplementaryPassCandidates(gray_candidates, std::move(candidates));
+                candidates = std::move(gray_candidates);
+            } else {
+                MergeComplementaryPassCandidates(candidates, std::move(gray_candidates));
+            }
         }
     }
 
@@ -2613,6 +2622,152 @@ struct AtlasRoiPatch {
     return output;
 }
 
+[[nodiscard]] OcrSessionOutput AssemblePpOcrSessionOutput(const std::vector<PpOcrTextBox>& boxes) {
+    OcrSessionOutput output;
+    if (boxes.empty()) {
+        return output;
+    }
+
+    // Group horizontally aligned boxes onto the same visual line.
+    struct BoxRow {
+        std::vector<const PpOcrTextBox*> items;
+        float sum_cy{0.0f};
+        float sum_h{0.0f};
+        [[nodiscard]] float AvgCy() const noexcept { return sum_cy / static_cast<float>(items.size()); }
+        [[nodiscard]] float AvgH() const noexcept { return sum_h / static_cast<float>(items.size()); }
+    };
+
+    std::vector<BoxRow> rows;
+    for (const PpOcrTextBox& box : boxes) {
+        if (box.text.empty() || box.glyphs.empty()) {
+            continue;
+        }
+        const float cy = 0.5f * (box.box_local_px.top + box.box_local_px.bottom);
+        const float h = (std::max)(1.0f, box.box_local_px.Height());
+        BoxRow* best_row = nullptr;
+        float best_dy = 1e9f;
+        for (BoxRow& row : rows) {
+            const float ref_h = (std::min)(h, row.AvgH());
+            const float dy = std::abs(cy - row.AvgCy());
+            if (dy <= ref_h * 0.55f && dy < best_dy) {
+                best_dy = dy;
+                best_row = &row;
+            }
+        }
+        if (best_row) {
+            best_row->items.push_back(&box);
+            best_row->sum_cy += cy;
+            best_row->sum_h += h;
+        } else {
+            BoxRow nr{};
+            nr.items.push_back(&box);
+            nr.sum_cy = cy;
+            nr.sum_h = h;
+            rows.push_back(std::move(nr));
+        }
+    }
+
+    std::sort(rows.begin(), rows.end(), [](const BoxRow& a, const BoxRow& b) noexcept {
+        return a.AvgCy() < b.AvgCy();
+    });
+
+    uint32_t global_word_index = 0;
+    for (BoxRow& row : rows) {
+        std::sort(row.items.begin(), row.items.end(), [](const PpOcrTextBox* a, const PpOcrTextBox* b) noexcept {
+            return a->box_local_px.left < b->box_local_px.left;
+        });
+
+        const uint32_t line_idx = static_cast<uint32_t>(output.lines.size());
+        const uint32_t line_first_glyph = static_cast<uint32_t>(output.glyphs.size());
+        const size_t text_size_before = output.full_text.size();
+
+        bool has_item = false;
+        RectF line_union{};
+        RectF prev_rect{};
+
+        for (const PpOcrTextBox* box : row.items) {
+            const RectF& r = box->box_local_px;
+            if (!has_item) {
+                if (!output.full_text.empty()) {
+                    output.full_text.append(L"\r\n");
+                }
+                line_union = r;
+            } else {
+                const float gap = r.left - prev_rect.right;
+                const float ref_h = (std::max)(1.0f, 0.5f * (prev_rect.Height() + r.Height()));
+                if (gap > ref_h * 0.25f) {
+                    output.full_text.push_back(L' ');
+                }
+                line_union.left = (std::min)(line_union.left, r.left);
+                line_union.top = (std::min)(line_union.top, r.top);
+                line_union.right = (std::max)(line_union.right, r.right);
+                line_union.bottom = (std::max)(line_union.bottom, r.bottom);
+            }
+
+            output.backdrop_runs_local_px.push_back(r);
+
+            bool in_ascii_word = false;
+            uint32_t cur_word_id = global_word_index;
+            for (const PpOcrGlyphSpan& g : box->glyphs) {
+                if (g.text.empty()) {
+                    continue;
+                }
+                const wchar_t first_ch = g.text[0];
+                const bool is_space = (first_ch == L' ' || first_ch == L'\t');
+                const bool is_ascii_alnum =
+                    (first_ch >= L'0' && first_ch <= L'9') ||
+                    (first_ch >= L'A' && first_ch <= L'Z') ||
+                    (first_ch >= L'a' && first_ch <= L'z') ||
+                    first_ch == L'_';
+                if (is_space) {
+                    if (in_ascii_word) {
+                        ++global_word_index;
+                        in_ascii_word = false;
+                    }
+                    cur_word_id = global_word_index++;
+                } else if (is_ascii_alnum) {
+                    if (!in_ascii_word) {
+                        cur_word_id = global_word_index++;
+                        in_ascii_word = true;
+                    }
+                } else {
+                    in_ascii_word = false;
+                    cur_word_id = global_word_index++;
+                }
+
+                const uint32_t offset = static_cast<uint32_t>(output.full_text.size());
+                output.full_text.append(g.text);
+                output.glyphs.push_back(RecognizedGlyph{
+                    g.box_local_px,
+                    offset,
+                    static_cast<uint32_t>(g.text.size()),
+                    line_idx,
+                    cur_word_id,
+                });
+            }
+            if (in_ascii_word) {
+                ++global_word_index;
+            }
+
+            prev_rect = r;
+            has_item = true;
+        }
+
+        const uint32_t glyph_count = static_cast<uint32_t>(output.glyphs.size()) - line_first_glyph;
+        if (has_item && glyph_count > 0) {
+            output.lines.push_back(RecognizedLine{
+                line_union,
+                line_first_glyph,
+                glyph_count,
+            });
+        } else {
+            output.full_text.resize(text_size_before);
+        }
+    }
+
+    return output;
+}
+
 [[nodiscard]] OcrSessionOutput RunSystemOcrOnSnapshot(
     const CpuDesktopSnapshot& cropped,
     const RectI& selection_local_px,
@@ -3451,15 +3606,29 @@ private:
         CpuDesktopSnapshot cropped = CropRectangleFromSnapshot(snapshot_, screen_crop_rect);
 
         const RectI sel_local = selection_local_px_;
+        const bool use_enhanced_ocr =
+            ctx_.configCenter &&
+            ctx_.configCenter->GetConfig().screen_capture_plugin.use_enhanced_ocr;
         std::shared_ptr<std::atomic<bool>> token = alive_token_;
         core::EventBus* event_bus = ctx_.eventBus;
         TextExtractSessionImpl* self = this;
 
-        ctx_.threadPool->SubmitMta([self, event_bus, token, sel_local, cropped = std::move(cropped)]() mutable {
+        ctx_.threadPool->SubmitMta([self, event_bus, token, sel_local, use_enhanced_ocr, cropped = std::move(cropped)]() mutable {
             if (!token->load(std::memory_order_acquire)) {
                 return;
             }
-            OcrSessionOutput result = RunSystemOcrOnSnapshot(cropped, sel_local, *token);
+            OcrSessionOutput result;
+            bool used_ppocr = false;
+            if (use_enhanced_ocr && os::OcrModelManager::Instance().IsReady()) {
+                std::vector<PpOcrTextBox> pp_boxes;
+                if (RunPpOcrOnSnapshot(cropped, sel_local, *token, pp_boxes)) {
+                    result = AssemblePpOcrSessionOutput(pp_boxes);
+                    used_ppocr = true;
+                }
+            }
+            if (!used_ppocr && token->load(std::memory_order_acquire)) {
+                result = RunSystemOcrOnSnapshot(cropped, sel_local, *token);
+            }
             cropped.pixels_pbgra.clear();
             cropped.pixels_pbgra.shrink_to_fit();
 

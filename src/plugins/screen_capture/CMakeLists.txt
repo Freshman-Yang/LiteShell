@@ -20,6 +20,8 @@ add_library(LiteShell.Plugin.ScreenCapture STATIC
     record/RecordControlWindow.cpp
     record/RecordTargetIndicatorWindow.h
     record/RecordTargetIndicatorWindow.cpp
+    ocr/PpOcrEngine.h
+    ocr/PpOcrEngine.cpp
     ocr/TextExtractSession.h
     ocr/TextExtractSession.cpp
 )
@@ -33,6 +35,7 @@ target_include_directories(LiteShell.Plugin.ScreenCapture
         ${CMAKE_SOURCE_DIR}/src
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/third_party/onnxruntime/include
 )
 
 target_link_libraries(LiteShell.Plugin.ScreenCapture

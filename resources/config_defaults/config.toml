@@ -71,6 +71,9 @@ max_history_items = 0                           # 最大保留历史条数 (0 �
 max_image_size_mb = 10                          # 单张位图采集上限 (MB)
 ignore_office_delay_render_over_mb = 16         # Office 延迟渲染豁免阈值 (MB)
 
+[plugins.screen_capture]
+use_enhanced_ocr = false                        # 是否启用离线高精度 OCR (PP-OCRv5) 替代系统 OCR
+
 [startup]
 enabled = true                                  # 是否在生产模式首次进入登录会话时执行 Windows 11 开机自启动项（单应用开关遵循系统设置 ms-settings:startupapps）
 delay_ms = 300                                  # 任务栏与托盘就绪后延迟触发毫秒数 (0..10000)
