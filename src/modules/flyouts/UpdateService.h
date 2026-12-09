@@ -46,6 +46,9 @@ struct UpdateSnapshot {
     std::string latest_version;
     std::string download_url;
     std::string sha256_url;
+    std::string release_notes_zh;
+    std::string release_notes_en;
+    std::string release_url;
     uint64_t expected_size{0};
     uint64_t downloaded_bytes{0};
     uint64_t total_bytes{0};
@@ -85,6 +88,10 @@ public:
 
     // Cancels an in-flight download/extraction and reverts to Available state.
     void CancelDownload() noexcept;
+
+    // Removes the downloaded/extracted update package for the current ReadyToDeploy version
+    // and reverts state to Available (or Idle if download metadata is absent).
+    void DeleteDownloadedUpdateAsync();
 
     // Launches the verified extracted Deploy.ps1 -Yes in a detached Medium-IL PowerShell process.
     [[nodiscard]] bool LaunchHotDeploy();

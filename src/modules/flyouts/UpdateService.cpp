@@ -227,6 +227,15 @@ struct JsonScanner {
         return false;
     }
 
+    [[nodiscard]] bool ConsumeNull() noexcept {
+        SkipWs();
+        if (src.substr(pos, 4) == "null") {
+            pos += 4;
+            return true;
+        }
+        return false;
+    }
+
     [[nodiscard]] bool ParseUint64(uint64_t& out) noexcept {
         SkipWs();
         if (pos >= src.size() || !std::isdigit(static_cast<unsigned char>(src[pos]))) {
@@ -314,10 +323,297 @@ struct ReleaseAssetInfo {
 
 struct GithubReleaseInfo {
     std::string tag_name;
+    std::string html_url;
+    std::string body;
     bool draft{false};
     bool prerelease{false};
     std::vector<ReleaseAssetInfo> assets;
 };
+
+[[nodiscard]] std::string StripInlineMarkdown(std::string_view line) {
+    std::string out;
+    out.reserve(line.size());
+    size_t i = 0;
+    while (i < line.size()) {
+        // Skip image marker '!' before '[alt](url)'
+        if (line[i] == '!' && i + 1 < line.size() && line[i + 1] == '[') {
+            ++i;
+        }
+        // Convert markdown link [label](url) -> label
+        if (line[i] == '[') {
+            const size_t close_br = line.find(']', i + 1);
+            if (close_br != std::string_view::npos &&
+                close_br + 1 < line.size() && line[close_br + 1] == '(') {
+                const size_t close_par = line.find(')', close_br + 2);
+                if (close_par != std::string_view::npos) {
+                    const std::string_view label = line.substr(i + 1, close_br - (i + 1));
+                    const std::string_view target = line.substr(close_br + 2, close_par - (close_br + 2));
+                    if (target.find(' ') == std::string_view::npos &&
+                        (target.starts_with("http://") || target.starts_with("https://") || target.starts_with("#"))) {
+                        out.append(StripInlineMarkdown(label));
+                        i = close_par + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // Strip ** and __ bold markers (preserve single '_' for identifiers)
+        if ((line[i] == '*' || line[i] == '_') && i + 1 < line.size() && line[i + 1] == line[i]) {
+            i += 2;
+            continue;
+        }
+        // Strip inline code backticks
+        if (line[i] == '`') {
+            ++i;
+            continue;
+        }
+        out.push_back(line[i++]);
+    }
+    return out;
+}
+
+[[nodiscard]] bool ContainsCjkUtf8(std::string_view s) noexcept {
+    size_t i = 0;
+    while (i + 2 < s.size()) {
+        const auto b0 = static_cast<unsigned char>(s[i]);
+        if (b0 < 0x80) {
+            ++i;
+            continue;
+        }
+        if ((b0 & 0xE0) == 0xC0) {
+            i += 2;
+            continue;
+        }
+        if ((b0 & 0xF0) == 0xE0) {
+            const auto b1 = static_cast<unsigned char>(s[i + 1]);
+            const auto b2 = static_cast<unsigned char>(s[i + 2]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+                const uint32_t cp =
+                    ((static_cast<uint32_t>(b0 & 0x0F)) << 12) |
+                    ((static_cast<uint32_t>(b1 & 0x3F)) << 6) |
+                    static_cast<uint32_t>(b2 & 0x3F);
+                if ((cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0x3400u && cp <= 0x4DBFu)) {
+                    return true;
+                }
+            }
+            i += 3;
+            continue;
+        }
+        if ((b0 & 0xF8) == 0xF0) {
+            i += 4;
+            continue;
+        }
+        ++i;
+    }
+    return false;
+}
+
+[[nodiscard]] bool StartsWithAsciiIgnoreCase(std::string_view text, std::string_view prefix) noexcept {
+    if (text.size() < prefix.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        const unsigned char a = static_cast<unsigned char>(text[i]);
+        const unsigned char b = static_cast<unsigned char>(prefix[i]);
+        if (std::tolower(a) != std::tolower(b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool IsVersionTitleHeading(std::string_view heading, std::string_view latest_norm) noexcept {
+    if (heading.empty()) {
+        return true;
+    }
+    if (!latest_norm.empty() && heading.find(latest_norm) != std::string_view::npos) {
+        return true;
+    }
+    if (StartsWithAsciiIgnoreCase(heading, "liteshell")) {
+        // e.g. "LiteShell v1.3.0" / "LiteShell 1.3.0"
+        for (char c : heading) {
+            if (std::isdigit(static_cast<unsigned char>(c))) {
+                return true;
+            }
+        }
+    }
+    if ((heading[0] == 'v' || heading[0] == 'V') && heading.size() >= 2 &&
+        std::isdigit(static_cast<unsigned char>(heading[1]))) {
+        return true;
+    }
+    return false;
+}
+
+void ParseBilingualReleaseNotes(
+    std::string_view raw,
+    std::string_view latest_norm,
+    std::string& out_zh,
+    std::string& out_en) {
+    out_zh.clear();
+    out_en.clear();
+
+    struct NoteSection {
+        std::vector<std::string> lines;
+        bool has_cjk{false};
+    };
+
+    std::vector<NoteSection> sections;
+    NoteSection current{};
+    auto flush_section = [&]() {
+        if (!current.lines.empty()) {
+            sections.push_back(std::move(current));
+            current = NoteSection{};
+        }
+    };
+
+    bool in_code_fence = false;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t end = raw.find('\n', pos);
+        if (end == std::string_view::npos) {
+            end = raw.size();
+        }
+        std::string_view line = raw.substr(pos, end - pos);
+        pos = (end < raw.size()) ? (end + 1) : raw.size();
+
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+
+        size_t leading_spaces = 0;
+        while (leading_spaces < line.size() &&
+               (line[leading_spaces] == ' ' || line[leading_spaces] == '\t')) {
+            ++leading_spaces;
+        }
+        std::string_view trimmed = line.substr(leading_spaces);
+        while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t')) {
+            trimmed.remove_suffix(1);
+        }
+
+        if (trimmed.starts_with("```")) {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if (in_code_fence || trimmed.empty() || trimmed.starts_with("<!--")) {
+            continue;
+        }
+        // Horizontal rule separates language blocks (e.g. EN --- ZH)
+        if (trimmed.size() >= 3 &&
+            trimmed.find_first_not_of("-*_ ") == std::string_view::npos) {
+            flush_section();
+            continue;
+        }
+
+        // Strip leading blockquote '>'
+        while (!trimmed.empty() && trimmed.front() == '>') {
+            trimmed.remove_prefix(1);
+            while (!trimmed.empty() && trimmed.front() == ' ') {
+                trimmed.remove_prefix(1);
+            }
+        }
+        if (trimmed.empty()) {
+            continue;
+        }
+
+        // ATX heading: ### Title
+        if (trimmed.front() == '#') {
+            size_t h = 0;
+            while (h < trimmed.size() && trimmed[h] == '#') {
+                ++h;
+            }
+            if (h < trimmed.size() && trimmed[h] == ' ') {
+                trimmed.remove_prefix(h + 1);
+                while (!trimmed.empty() && trimmed.front() == ' ') {
+                    trimmed.remove_prefix(1);
+                }
+            }
+            std::string heading = StripInlineMarkdown(trimmed);
+            flush_section();
+            if (!IsVersionTitleHeading(heading, latest_norm)) {
+                current.has_cjk = ContainsCjkUtf8(heading);
+                current.lines.push_back(std::move(heading));
+            }
+            continue;
+        }
+
+        std::string formatted;
+        if (trimmed.size() >= 2 &&
+            (trimmed[0] == '-' || trimmed[0] == '*' || trimmed[0] == '+') &&
+            trimmed[1] == ' ') {
+            trimmed.remove_prefix(2);
+            while (!trimmed.empty() && trimmed.front() == ' ') {
+                trimmed.remove_prefix(1);
+            }
+            formatted = (leading_spaces >= 2) ? "  \xE2\x80\xA2 " : "\xE2\x80\xA2 ";
+            formatted.append(StripInlineMarkdown(trimmed));
+        } else {
+            formatted = StripInlineMarkdown(trimmed);
+            // Skip redundant GitHub "Full Changelog: https://..." footer line
+            if (StartsWithAsciiIgnoreCase(formatted, "full changelog:") ||
+                StartsWithAsciiIgnoreCase(formatted, "full changelog ")) {
+                continue;
+            }
+        }
+
+        if (formatted.empty()) {
+            continue;
+        }
+        current.has_cjk = current.has_cjk || ContainsCjkUtf8(formatted);
+        current.lines.push_back(std::move(formatted));
+    }
+    flush_section();
+
+    bool has_zh_section = false;
+    bool has_en_section = false;
+    for (const auto& sec : sections) {
+        if (sec.has_cjk) {
+            has_zh_section = true;
+        } else {
+            has_en_section = true;
+        }
+    }
+
+    auto assemble = [&](bool want_cjk, bool filter_by_lang) -> std::string {
+        constexpr size_t kMaxLines = 32;
+        constexpr size_t kMaxBytes = 3200;
+        std::string res;
+        size_t line_count = 0;
+        bool truncated = false;
+        for (const auto& sec : sections) {
+            if (filter_by_lang && sec.has_cjk != want_cjk) {
+                continue;
+            }
+            bool first_in_sec = true;
+            for (const auto& ln : sec.lines) {
+                const size_t sep_bytes = res.empty() ? 0 : (first_in_sec ? 2 : 1);
+                if (line_count >= kMaxLines || (!res.empty() && res.size() + sep_bytes + ln.size() > kMaxBytes)) {
+                    truncated = true;
+                    break;
+                }
+                if (!res.empty()) {
+                    res.push_back('\n');
+                    if (first_in_sec) {
+                        res.push_back('\n');
+                    }
+                }
+                res.append(ln);
+                first_in_sec = false;
+                ++line_count;
+            }
+            if (truncated) {
+                break;
+            }
+        }
+        if (truncated && !res.empty()) {
+            res.append("\n\xE2\x80\xA6");
+        }
+        return res;
+    };
+
+    const bool bilingual = has_zh_section && has_en_section;
+    out_zh = assemble(true, bilingual);
+    out_en = assemble(false, bilingual);
+}
 
 [[nodiscard]] bool ParseGithubLatestReleaseJson(std::string_view json, GithubReleaseInfo& out) {
     JsonScanner sc{json, 0};
@@ -334,6 +630,18 @@ struct GithubReleaseInfo {
         }
         if (key == "tag_name") {
             if (!sc.ParseString(out.tag_name)) return false;
+        } else if (key == "html_url") {
+            if (sc.ConsumeNull()) {
+                out.html_url.clear();
+            } else if (!sc.ParseString(out.html_url)) {
+                return false;
+            }
+        } else if (key == "body") {
+            if (sc.ConsumeNull()) {
+                out.body.clear();
+            } else if (!sc.ParseString(out.body)) {
+                return false;
+            }
         } else if (key == "draft") {
             if (!sc.ParseBool(out.draft)) return false;
         } else if (key == "prerelease") {
@@ -1057,6 +1365,9 @@ void UpdateService::SharedState::RunCheckWorker(
                     state->snapshot.error = err;
                     state->snapshot.download_url.clear();
                     state->snapshot.sha256_url.clear();
+                    state->snapshot.release_notes_zh.clear();
+                    state->snapshot.release_notes_en.clear();
+                    state->snapshot.release_url.clear();
                     state->snapshot.expected_size = 0;
                     state->snapshot.deploy_script_path.clear();
                 }
@@ -1095,6 +1406,9 @@ void UpdateService::SharedState::RunCheckWorker(
                 state->snapshot.latest_version = latest_norm;
                 state->snapshot.download_url.clear();
                 state->snapshot.sha256_url.clear();
+                state->snapshot.release_notes_zh.clear();
+                state->snapshot.release_notes_en.clear();
+                state->snapshot.release_url.clear();
                 state->snapshot.expected_size = 0;
                 state->snapshot.deploy_script_path.clear();
                 state->snapshot.deploy_launched = false;
@@ -1126,6 +1440,12 @@ void UpdateService::SharedState::RunCheckWorker(
             return;
         }
 
+        std::string release_notes_zh;
+        std::string release_notes_en;
+        ParseBilingualReleaseNotes(rel.body, latest_norm, release_notes_zh, release_notes_en);
+        std::string release_url =
+            rel.html_url.starts_with("https://github.com/") ? rel.html_url : std::string{};
+
         // Reuse atomically-renamed extracted folder if already verified for this version
         std::filesystem::path existing_deploy;
         const auto updates_root = GetUpdatesRootDir();
@@ -1141,6 +1461,9 @@ void UpdateService::SharedState::RunCheckWorker(
                     state->snapshot.latest_version = latest_norm;
                     state->snapshot.download_url = matched_url;
                     state->snapshot.sha256_url = sha256_url;
+                    state->snapshot.release_notes_zh = std::move(release_notes_zh);
+                    state->snapshot.release_notes_en = std::move(release_notes_en);
+                    state->snapshot.release_url = std::move(release_url);
                     state->snapshot.expected_size = matched_size;
                     state->snapshot.downloaded_bytes = matched_size;
                     state->snapshot.total_bytes = matched_size;
@@ -1162,6 +1485,9 @@ void UpdateService::SharedState::RunCheckWorker(
             state->snapshot.latest_version = latest_norm;
             state->snapshot.download_url = std::move(matched_url);
             state->snapshot.sha256_url = std::move(sha256_url);
+            state->snapshot.release_notes_zh = std::move(release_notes_zh);
+            state->snapshot.release_notes_en = std::move(release_notes_en);
+            state->snapshot.release_url = std::move(release_url);
             state->snapshot.expected_size = matched_size;
             state->snapshot.downloaded_bytes = 0;
             state->snapshot.total_bytes = matched_size;
@@ -1678,6 +2004,61 @@ void UpdateService::CancelDownload() noexcept {
     }
     state_->http_abort.cancel_download.store(true, std::memory_order_release);
     state_->http_abort.AbortActive();
+}
+
+void UpdateService::DeleteDownloadedUpdateAsync() {
+    if (!state_ || state_->http_abort.shutting_down.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    std::string target_version;
+    UpdateSnapshot snap;
+    {
+        std::scoped_lock lock(state_->mutex);
+        if (state_->snapshot.state != UpdateState::ReadyToDeploy ||
+            state_->snapshot.deploy_launched) {
+            return;
+        }
+        target_version = NormalizeVersionString(state_->snapshot.latest_version);
+        state_->snapshot.deploy_script_path.clear();
+        state_->snapshot.downloaded_bytes = 0;
+        state_->snapshot.deploy_launched = false;
+        state_->snapshot.error = UpdateErrorKind::None;
+        state_->snapshot.state = state_->snapshot.download_url.empty()
+            ? UpdateState::Idle
+            : UpdateState::Available;
+        snap = state_->snapshot;
+    }
+
+    // Atomically move aside on NTFS before detached deletion so an immediate re-download
+    // cannot race with the background remove_all().
+    std::filesystem::path dir_to_remove;
+    if (!target_version.empty()) {
+        const auto updates_root = GetUpdatesRootDir();
+        if (!updates_root.empty()) {
+            const auto version_dir = updates_root / ("v" + target_version);
+            std::error_code ec;
+            if (std::filesystem::exists(version_dir, ec)) {
+                const auto staging_dir = updates_root /
+                    std::format("v{}.deleting.{}", target_version, ::GetTickCount64());
+                ec.clear();
+                std::filesystem::rename(version_dir, staging_dir, ec);
+                dir_to_remove = ec ? version_dir : staging_dir;
+            }
+        }
+    }
+
+    state_->NotifyStateChanged(snap);
+
+    if (!dir_to_remove.empty()) {
+        std::thread([dir = std::move(dir_to_remove)]() {
+            try {
+                std::error_code ec;
+                std::filesystem::remove_all(dir, ec);
+            } catch (...) {
+            }
+        }).detach();
+    }
 }
 
 bool UpdateService::LaunchHotDeploy() {

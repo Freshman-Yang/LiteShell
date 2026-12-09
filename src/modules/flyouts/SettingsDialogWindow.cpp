@@ -685,9 +685,11 @@ public:
         std::wstring label;
         core::FluentIconGlyph icon = core::FluentIconGlyph::None;
         bool enabled = true;
+        bool hidden = false;
+        bool hide_when_detail_fits = false;
         bool danger = false;
         bool accent = false;
-        bool highlight_border = false;
+        bool text_link = false;
         bool dropdown_chevron = false;
         bool has_color_preview = false;
         ColorRgba preview_color{};
@@ -744,6 +746,17 @@ public:
         bool exclude_from_unified_width = false;
         bool stack_header_buttons = false;
         uint8_t alert_tone = 0;  // 0=Normal row, 1=Warning glyph, 2=Error glyph
+
+        // Optional inline detail text rendered below the header band inside the same card row
+        // (e.g. LiteShell update release notes: 3-line preview by default, expandable inline).
+        std::wstring detail_text;
+        bool detail_expanded = false;
+        size_t detail_collapsed_lines = 3;
+        size_t header_button_count = 0;
+        float header_height_dip = 0.0f;
+        float detail_text_top_dip = 0.0f;
+        float detail_text_height_dip = 0.0f;
+        std::wstring detail_display_text;
     };
 
     struct HitTarget {
@@ -6342,9 +6355,14 @@ private:
                 : UpdateService::GetCurrentVersionString();
             const std::wstring cur_ver_w = os::FileSystemUtils::Utf8ToWide(cur_ver_utf8);
             const std::wstring latest_ver_w = os::FileSystemUtils::Utf8ToWide(upd.latest_version);
-            const std::wstring ignored_ver_w =
-                os::FileSystemUtils::Utf8ToWide(app_cfg.general.ignored_update_version);
+            const bool has_active_ignored_ver =
+                !app_cfg.general.ignored_update_version.empty() &&
+                UpdateService::IsNewerVersion(app_cfg.general.ignored_update_version, cur_ver_utf8);
+            const std::wstring ignored_ver_w = has_active_ignored_ver
+                ? os::FileSystemUtils::Utf8ToWide(app_cfg.general.ignored_update_version)
+                : std::wstring{};
             const bool is_latest_ignored =
+                has_active_ignored_ver &&
                 !upd.latest_version.empty() &&
                 app_cfg.general.ignored_update_version == upd.latest_version;
 
@@ -6380,47 +6398,68 @@ private:
                 }
 
                 case UpdateState::Available: {
-                    r.subtitle = is_latest_ignored
-                        ? (I18n::IsEnglish()
-                            ? std::format(L"v{} available (notifications skipped)", latest_ver_w)
-                            : ZhUiStr(std::format(L"发现新版本 v{}（已忽略提醒）", latest_ver_w)))
-                        : (I18n::IsEnglish()
-                            ? std::format(L"New version v{} is available", latest_ver_w)
-                            : ZhUiStr(std::format(L"发现新版本 v{}，点击下载更新", latest_ver_w)));
-
-                    InlineActionBtn filter_btn{};
                     if (is_latest_ignored) {
-                        filter_btn.label = std::wstring(TrZhEn(L"恢复提醒", L"Unignore"));
-                        filter_btn.on_click = [this](const RectI&) {
+                        r.subtitle = I18n::IsEnglish()
+                            ? std::format(L"Skipped notifications for v{}", latest_ver_w)
+                            : ZhUiStr(std::format(L"已忽略版本 v{} 的更新提醒", latest_ver_w));
+
+                        InlineActionBtn unignore_btn{};
+                        unignore_btn.label = std::wstring(TrZhEn(L"恢复提醒", L"Unignore"));
+                        unignore_btn.on_click = [this](const RectI&) {
                             if (!owner_ || !owner_->ctx_.configCenter) return;
                             auto cfg = owner_->ctx_.configCenter->GetConfig();
                             cfg.general.ignored_update_version.clear();
                             (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
                         };
+                        r.buttons.push_back(std::move(unignore_btn));
+
+                        InlineActionBtn check_btn{};
+                        check_btn.label = std::wstring(TrZhEn(L"检查更新", L"Check for updates"));
+                        check_btn.icon = core::FluentIconGlyph::Refresh;
+                        check_btn.on_click = [this](const RectI&) {
+                            if (owner_ && owner_->update_service_) {
+                                owner_->update_service_->CheckForUpdatesAsync(false);
+                            }
+                        };
+                        r.buttons.push_back(std::move(check_btn));
                     } else {
-                        filter_btn.label = std::wstring(TrZhEn(L"忽略此版本", L"Skip"));
+                        r.subtitle = I18n::IsEnglish()
+                            ? std::format(L"New version v{} is available", latest_ver_w)
+                            : ZhUiStr(std::format(L"发现新版本 v{}，点击下载更新", latest_ver_w));
+
+                        InlineActionBtn refresh_btn{};
+                        refresh_btn.icon = core::FluentIconGlyph::Refresh;
+                        refresh_btn.on_click = [this](const RectI&) {
+                            if (owner_ && owner_->update_service_) {
+                                owner_->update_service_->CheckForUpdatesAsync(false);
+                            }
+                        };
+                        r.buttons.push_back(std::move(refresh_btn));
+
+                        InlineActionBtn skip_btn{};
+                        skip_btn.label = std::wstring(TrZhEn(L"忽略此版本", L"Skip"));
                         const std::string ver_to_ignore = upd.latest_version;
-                        filter_btn.on_click = [this, ver_to_ignore](const RectI&) {
+                        skip_btn.on_click = [this, ver_to_ignore](const RectI&) {
                             if (!owner_ || !owner_->ctx_.configCenter) return;
                             auto cfg = owner_->ctx_.configCenter->GetConfig();
                             cfg.general.ignored_update_version = ver_to_ignore;
                             (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
                         };
-                    }
-                    r.buttons.push_back(std::move(filter_btn));
+                        r.buttons.push_back(std::move(skip_btn));
 
-                    InlineActionBtn upd_btn{};
-                    upd_btn.label = I18n::IsEnglish()
-                        ? std::format(L"Update {}", latest_ver_w)
-                        : ZhUiStr(std::format(L"更新 {}", latest_ver_w));
-                    upd_btn.icon = core::FluentIconGlyph::Download;
-                    upd_btn.highlight_border = !is_latest_ignored;
-                    upd_btn.on_click = [this](const RectI&) {
-                        if (owner_ && owner_->update_service_) {
-                            owner_->update_service_->StartDownloadAsync();
-                        }
-                    };
-                    r.buttons.push_back(std::move(upd_btn));
+                        InlineActionBtn upd_btn{};
+                        upd_btn.label = I18n::IsEnglish()
+                            ? std::format(L"Update {}", latest_ver_w)
+                            : ZhUiStr(std::format(L"更新 {}", latest_ver_w));
+                        upd_btn.icon = core::FluentIconGlyph::Download;
+                        upd_btn.accent = true;
+                        upd_btn.on_click = [this](const RectI&) {
+                            if (owner_ && owner_->update_service_) {
+                                owner_->update_service_->StartDownloadAsync();
+                            }
+                        };
+                        r.buttons.push_back(std::move(upd_btn));
+                    }
                     break;
                 }
 
@@ -6477,23 +6516,70 @@ private:
                 }
 
                 case UpdateState::ReadyToDeploy: {
-                    r.subtitle = I18n::IsEnglish()
-                        ? std::format(L"v{} downloaded and verified, ready to deploy", latest_ver_w)
-                        : ZhUiStr(std::format(L"v{} 已下载并校验完成，点击立即部署", latest_ver_w));
+                    if (is_latest_ignored) {
+                        r.subtitle = I18n::IsEnglish()
+                            ? std::format(L"Skipped notifications for v{}", latest_ver_w)
+                            : ZhUiStr(std::format(L"已忽略版本 v{} 的更新提醒", latest_ver_w));
 
-                    InlineActionBtn deploy_btn{};
-                    deploy_btn.label = std::wstring(TrZhEn(L"立即部署", L"Deploy now"));
-                    deploy_btn.icon = core::FluentIconGlyph::CheckMark;
-                    deploy_btn.accent = true;
-                    deploy_btn.highlight_border = true;
-                    deploy_btn.on_click = [this](const RectI&) {
-                        if (owner_) {
-                            SetColorPickerInputsVisible(false);
-                            owner_->active_modal_ = OverlayModalKind::UpdateDeployConfirm;
-                            Invalidate();
-                        }
-                    };
-                    r.buttons.push_back(std::move(deploy_btn));
+                        InlineActionBtn unignore_btn{};
+                        unignore_btn.label = std::wstring(TrZhEn(L"恢复提醒", L"Unignore"));
+                        unignore_btn.on_click = [this](const RectI&) {
+                            if (!owner_ || !owner_->ctx_.configCenter) return;
+                            auto cfg = owner_->ctx_.configCenter->GetConfig();
+                            cfg.general.ignored_update_version.clear();
+                            (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                        };
+                        r.buttons.push_back(std::move(unignore_btn));
+
+                        InlineActionBtn check_btn{};
+                        check_btn.label = std::wstring(TrZhEn(L"检查更新", L"Check for updates"));
+                        check_btn.icon = core::FluentIconGlyph::Refresh;
+                        check_btn.on_click = [this](const RectI&) {
+                            if (owner_ && owner_->update_service_) {
+                                owner_->update_service_->CheckForUpdatesAsync(false);
+                            }
+                        };
+                        r.buttons.push_back(std::move(check_btn));
+                    } else {
+                        r.subtitle = I18n::IsEnglish()
+                            ? std::format(L"v{} downloaded and verified, ready to deploy", latest_ver_w)
+                            : ZhUiStr(std::format(L"v{} 已下载并校验完成，点击立即部署", latest_ver_w));
+
+                        InlineActionBtn refresh_btn{};
+                        refresh_btn.icon = core::FluentIconGlyph::Refresh;
+                        refresh_btn.on_click = [this](const RectI&) {
+                            if (owner_ && owner_->update_service_) {
+                                owner_->update_service_->CheckForUpdatesAsync(false);
+                            }
+                        };
+                        r.buttons.push_back(std::move(refresh_btn));
+
+                        InlineActionBtn del_btn{};
+                        del_btn.icon = core::FluentIconGlyph::Delete;
+                        del_btn.danger = true;
+                        del_btn.on_click = [this, latest_ver_w](const RectI&) {
+                            if (owner_ && owner_->update_service_) {
+                                owner_->update_service_->DeleteDownloadedUpdateAsync();
+                                owner_->ShowToastInfo(I18n::IsEnglish()
+                                    ? std::format(L"Removed downloaded v{} package", latest_ver_w)
+                                    : ZhUiStr(std::format(L"已删除 v{} 更新包", latest_ver_w)));
+                            }
+                        };
+                        r.buttons.push_back(std::move(del_btn));
+
+                        InlineActionBtn deploy_btn{};
+                        deploy_btn.label = std::wstring(TrZhEn(L"立即部署", L"Deploy now"));
+                        deploy_btn.icon = core::FluentIconGlyph::CheckMark;
+                        deploy_btn.accent = true;
+                        deploy_btn.on_click = [this](const RectI&) {
+                            if (owner_) {
+                                SetColorPickerInputsVisible(false);
+                                owner_->active_modal_ = OverlayModalKind::UpdateDeployConfirm;
+                                Invalidate();
+                            }
+                        };
+                        r.buttons.push_back(std::move(deploy_btn));
+                    }
                     break;
                 }
 
@@ -6598,6 +6684,57 @@ private:
                     };
                     r.buttons.push_back(std::move(btn));
                     break;
+                }
+            }
+
+            const std::string& localized_notes = I18n::IsEnglish()
+                ? (!upd.release_notes_en.empty() ? upd.release_notes_en : upd.release_notes_zh)
+                : (!upd.release_notes_zh.empty() ? upd.release_notes_zh : upd.release_notes_en);
+            const bool show_update_details =
+                !is_latest_ignored &&
+                (upd.state == UpdateState::Available ||
+                 upd.state == UpdateState::Downloading ||
+                 upd.state == UpdateState::Extracting ||
+                 upd.state == UpdateState::ReadyToDeploy) &&
+                (!localized_notes.empty() || !upd.release_url.empty());
+            if (show_update_details) {
+                r.header_button_count = r.buttons.size();
+                r.detail_text = !localized_notes.empty()
+                    ? os::FileSystemUtils::Utf8ToWide(localized_notes)
+                    : std::wstring(TrZhEn(
+                          L"此版本未附带简要说明，可在 GitHub 发布页查看完整变更。",
+                          L"No summary provided; view full release notes on GitHub."));
+                r.detail_expanded = update_notes_expanded_;
+                r.detail_collapsed_lines = 3;
+
+                InlineActionBtn toggle_btn{};
+                toggle_btn.label = update_notes_expanded_
+                    ? std::wstring(TrZhEn(L"收起", L"Show less"))
+                    : std::wstring(TrZhEn(L"展开全部", L"Show more"));
+                toggle_btn.icon = update_notes_expanded_
+                    ? core::FluentIconGlyph::ChevronUp
+                    : core::FluentIconGlyph::ChevronDown;
+                toggle_btn.text_link = true;
+                toggle_btn.hide_when_detail_fits = true;
+                toggle_btn.on_click = [this](const RectI&) {
+                    update_notes_expanded_ = !update_notes_expanded_;
+                    RebuildRows();
+                    if (update_notes_expanded_) {
+                        ScrollToBottom();
+                    }
+                };
+                r.buttons.push_back(std::move(toggle_btn));
+
+                if (!upd.release_url.empty()) {
+                    const std::wstring url_w = os::FileSystemUtils::Utf8ToWide(upd.release_url);
+                    InlineActionBtn gh_btn{};
+                    gh_btn.label = std::wstring(TrZhEn(L"在 GitHub 查看", L"View on GitHub"));
+                    gh_btn.icon = core::FluentIconGlyph::OpenInNewWindow;
+                    gh_btn.text_link = true;
+                    gh_btn.on_click = [url_w](const RectI&) {
+                        os::ProcessLauncher::OpenUriAsync(url_w);
+                    };
+                    r.buttons.push_back(std::move(gh_btn));
                 }
             }
 
@@ -7792,46 +7929,162 @@ private:
                     bx += bw + gap_x;
                 }
                 row.height_dip = (by + btn_h + 2.0f) - row.top_dip;
-            } else if (!row.buttons.empty()) {
-                const float btn_h = (row.kind == RowKind::SectionHeader) ? 26.0f : 30.0f;
-                const float btn_y = (row.kind == RowKind::SectionHeader && !row.subtitle.empty())
-                    ? (row.top_dip + 1.0f)
-                    : (row.top_dip + (row.height_dip - btn_h) * 0.5f);
-                float right_cursor = (row.kind == RowKind::SectionHeader) ? card_right : (card_right - 12.0f);
-
-                const float card_w = card_right - card_left;
-                const float max_dropdown_btn_w = (std::max)(110.0f, card_w * 0.52f);
-                std::vector<float> btn_widths;
-                btn_widths.reserve(row.buttons.size());
-                float total_btns_w = 0.0f;
-                for (size_t b = 0; b < row.buttons.size(); ++b) {
-                    float bw = ComputeInlineButtonWidthDip(row.buttons[b]);
-                    if (row.kind == RowKind::ActionPair && !row.exclude_from_unified_width &&
-                        row.buttons.size() == 1 && !row.buttons[b].label.empty()) {
-                        bw = std::clamp(bw, unified_action_pair_btn_w, max_action_pair_btn_w);
-                    } else if (row.kind == RowKind::Dropdown) {
-                        bw = (std::min)(bw, max_dropdown_btn_w);
-                    }
-                    btn_widths.push_back(bw);
-                    total_btns_w += bw;
+            } else if (!row.buttons.empty() || !row.detail_text.empty()) {
+                const bool has_inline_detail = !row.detail_text.empty();
+                const size_t header_btn_cnt = has_inline_detail
+                    ? (std::min)(row.header_button_count, row.buttons.size())
+                    : row.buttons.size();
+                const float header_h = row.height_dip;
+                if (has_inline_detail) {
+                    row.header_height_dip = header_h;
                 }
-                if (row.kind != RowKind::SectionHeader && row.buttons.size() > 1u) {
-                    const float gaps_w = 6.0f * static_cast<float>(row.buttons.size() - 1u);
-                    const float left_reserve = (row.is_child_row ? 26.0f : 14.0f) + 120.0f + 22.0f;
-                    const float max_total_w = (std::max)(110.0f, card_w - left_reserve - gaps_w);
-                    if (total_btns_w > max_total_w && total_btns_w > 0.0f) {
-                        const float scale = max_total_w / total_btns_w;
-                        for (float& bw : btn_widths) {
-                            bw = (std::max)(48.0f, std::floor(bw * scale));
+
+                if (header_btn_cnt > 0u) {
+                    const float btn_h = (row.kind == RowKind::SectionHeader) ? 26.0f : 30.0f;
+                    const float btn_y = (row.kind == RowKind::SectionHeader && !row.subtitle.empty())
+                        ? (row.top_dip + 1.0f)
+                        : (row.top_dip + (header_h - btn_h) * 0.5f);
+                    float right_cursor = (row.kind == RowKind::SectionHeader) ? card_right : (card_right - 12.0f);
+
+                    const float card_w = card_right - card_left;
+                    const float max_dropdown_btn_w = (std::max)(110.0f, card_w * 0.52f);
+                    std::vector<float> btn_widths;
+                    btn_widths.reserve(header_btn_cnt);
+                    float total_btns_w = 0.0f;
+                    for (size_t b = 0; b < header_btn_cnt; ++b) {
+                        float bw = ComputeInlineButtonWidthDip(row.buttons[b]);
+                        if (row.kind == RowKind::ActionPair && !row.exclude_from_unified_width &&
+                            header_btn_cnt == 1 && !row.buttons[b].label.empty()) {
+                            bw = std::clamp(bw, unified_action_pair_btn_w, max_action_pair_btn_w);
+                        } else if (row.kind == RowKind::Dropdown) {
+                            bw = (std::min)(bw, max_dropdown_btn_w);
+                        }
+                        btn_widths.push_back(bw);
+                        total_btns_w += bw;
+                    }
+                    if (row.kind != RowKind::SectionHeader && header_btn_cnt > 1u) {
+                        const float gaps_w = 6.0f * static_cast<float>(header_btn_cnt - 1u);
+                        const float left_reserve = (row.is_child_row ? 26.0f : 14.0f) + 120.0f + 22.0f;
+                        const float max_total_w = (std::max)(110.0f, card_w - left_reserve - gaps_w);
+                        if (total_btns_w > max_total_w && total_btns_w > 0.0f) {
+                            const float scale = max_total_w / total_btns_w;
+                            for (float& bw : btn_widths) {
+                                bw = (std::max)(48.0f, std::floor(bw * scale));
+                            }
                         }
                     }
+
+                    for (size_t b = header_btn_cnt; b > 0; --b) {
+                        auto& btn = row.buttons[b - 1];
+                        const float bw = btn_widths[b - 1];
+                        btn.hit_rect_dip = RectF::FromXYWH(right_cursor - bw, btn_y, bw, btn_h);
+                        right_cursor -= (bw + 6.0f);
+                    }
                 }
 
-                for (size_t b = row.buttons.size(); b > 0; --b) {
-                    auto& btn = row.buttons[b - 1];
-                    const float bw = btn_widths[b - 1];
-                    btn.hit_rect_dip = RectF::FromXYWH(right_cursor - bw, btn_y, bw, btn_h);
-                    right_cursor -= (bw + 6.0f);
+                if (has_inline_detail) {
+                    const float note_left = card_left + (row.is_child_row ? 26.0f : 14.0f);
+                    const float note_w = (std::max)(80.0f, (card_right - note_left) - 14.0f);
+                    const size_t max_lines = (std::max)(static_cast<size_t>(1), row.detail_collapsed_lines);
+                    bool exceeds_collapsed = false;
+                    float text_h = 0.0f;
+                    row.detail_display_text = row.detail_text;
+
+                    if (owner_ && owner_->ctx_.brushFontCache) {
+                        if (auto layout = owner_->ctx_.brushFontCache->CreateTextLayout(
+                                row.detail_text, core::TextFormatRole::Caption, note_w, 2000.0f, false)) {
+                            layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                            DWRITE_TEXT_METRICS tm{};
+                            if (SUCCEEDED(layout->GetMetrics(&tm))) {
+                                const UINT32 line_cnt = tm.lineCount;
+                                exceeds_collapsed = (line_cnt > max_lines);
+                                if (!row.detail_expanded && exceeds_collapsed && line_cnt > 0) {
+                                    std::vector<DWRITE_LINE_METRICS> lm(line_cnt);
+                                    UINT32 actual_cnt = 0;
+                                    if (SUCCEEDED(layout->GetLineMetrics(lm.data(), line_cnt, &actual_cnt)) &&
+                                        actual_cnt >= max_lines) {
+                                        size_t sum_len = 0;
+                                        float sum_h = 0.0f;
+                                        for (size_t li = 0; li < max_lines; ++li) {
+                                            sum_len += lm[li].length;
+                                            sum_h += lm[li].height;
+                                        }
+                                        std::wstring base = row.detail_text.substr(
+                                            0, (std::min)(sum_len, row.detail_text.size()));
+                                        while (!base.empty() &&
+                                               (base.back() == L'\r' || base.back() == L'\n' ||
+                                                base.back() == L' ' || base.back() == L'\t')) {
+                                            base.pop_back();
+                                        }
+                                        auto pop_utf16_char = [](std::wstring& s) {
+                                            if (s.empty()) return;
+                                            const wchar_t last = s.back();
+                                            s.pop_back();
+                                            if (!s.empty() &&
+                                                last >= 0xDC00 && last <= 0xDFFF &&
+                                                s.back() >= 0xD800 && s.back() <= 0xDBFF) {
+                                                s.pop_back();
+                                            }
+                                        };
+                                        std::wstring clamped = base + L"\u2026";
+                                        for (int attempt = 0; attempt < 8; ++attempt) {
+                                            auto test_layout = owner_->ctx_.brushFontCache->CreateTextLayout(
+                                                clamped, core::TextFormatRole::Caption, note_w, 2000.0f, false);
+                                            if (!test_layout) break;
+                                            test_layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                                            DWRITE_TEXT_METRICS ttm{};
+                                            if (FAILED(test_layout->GetMetrics(&ttm)) || ttm.lineCount <= max_lines) {
+                                                sum_h = ttm.height;
+                                                break;
+                                            }
+                                            if (base.empty()) break;
+                                            pop_utf16_char(base);
+                                            while (!base.empty() &&
+                                                   (base.back() == L' ' || base.back() == L'\t')) {
+                                                base.pop_back();
+                                            }
+                                            clamped = base + L"\u2026";
+                                        }
+                                        row.detail_display_text = std::move(clamped);
+                                        text_h = std::ceil(sum_h);
+                                    } else {
+                                        text_h = std::ceil(tm.height);
+                                    }
+                                } else {
+                                    text_h = std::ceil(tm.height);
+                                }
+                            }
+                        }
+                    }
+                    if (text_h <= 0.0f) {
+                        text_h = 48.0f;
+                    }
+
+                    row.detail_text_top_dip = header_h + 9.0f;
+                    row.detail_text_height_dip = text_h + 2.0f;
+                    float cur_y = row.top_dip + row.detail_text_top_dip + row.detail_text_height_dip;
+
+                    bool any_footer_btn = false;
+                    constexpr float footer_btn_h = 26.0f;
+                    const float footer_y = cur_y + 8.0f;
+                    float bx = note_left;
+                    for (size_t b = header_btn_cnt; b < row.buttons.size(); ++b) {
+                        auto& btn = row.buttons[b];
+                        if (btn.hide_when_detail_fits && !exceeds_collapsed && !row.detail_expanded) {
+                            btn.hidden = true;
+                            btn.hit_rect_dip = {};
+                            continue;
+                        }
+                        btn.hidden = false;
+                        const float bw = (std::min)(ComputeInlineButtonWidthDip(btn), note_w);
+                        btn.hit_rect_dip = RectF::FromXYWH(bx, footer_y, bw, footer_btn_h);
+                        bx += bw + 8.0f;
+                        any_footer_btn = true;
+                    }
+                    if (any_footer_btn) {
+                        cur_y = footer_y + footer_btn_h;
+                    }
+                    row.height_dip = (cur_y + 10.0f) - row.top_dip;
                 }
             }
 
@@ -8011,7 +8264,8 @@ private:
                 }
             } else {
                 for (size_t b = 0; b < row.buttons.size(); ++b) {
-                    if (row.buttons[b].enabled && row.buttons[b].hit_rect_dip.Contains(content_pt)) {
+                    if (!row.buttons[b].hidden && row.buttons[b].enabled &&
+                        row.buttons[b].hit_rect_dip.Contains(content_pt)) {
                         return {HitTarget::Zone::RowButton, i, b};
                     }
                 }
@@ -8388,6 +8642,14 @@ private:
                 hovered ? core::ThemeBrushRole::AccentLight : core::ThemeBrushRole::Accent);
             if (pressed) fill.a *= 0.85f;
             fg = ctx.brushes->GetBrushColor(core::ThemeBrushRole::AccentText);
+        } else if (btn.text_link) {
+            // Zero curved primitives at rest (Adreno <=18 curve budget); subtle pill on hover/press only.
+            fill = (hovered || pressed)
+                ? (is_dark ? ColorRgba{1.0f, 1.0f, 1.0f, pressed ? 0.06f : 0.10f}
+                           : ColorRgba{0.0f, 0.0f, 0.0f, pressed ? 0.08f : 0.055f})
+                : ColorRgba{0.0f, 0.0f, 0.0f, 0.0f};
+            fg = ctx.brushes->GetBrushColor(
+                hovered ? core::ThemeBrushRole::AccentLight : core::ThemeBrushRole::Accent);
         } else {
             fill = is_dark
                 ? ColorRgba{1.0f, 1.0f, 1.0f, pressed ? 0.06f : (hovered ? 0.145f : 0.095f)}
@@ -8400,25 +8662,6 @@ private:
                     ctx.dc->FillRectangle(D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom), br);
                 } else {
                     ctx.dc->FillRoundedRectangle(rr, br);
-                }
-            }
-        }
-
-        if (btn.highlight_border && btn.enabled) {
-            ColorRgba border_col = ctx.brushes->GetBrushColor(
-                hovered ? core::ThemeBrushRole::AccentLight : core::ThemeBrushRole::Accent);
-            if (btn.accent) {
-                border_col = is_dark
-                    ? ColorRgba{1.0f, 1.0f, 1.0f, 0.55f}
-                    : ColorRgba{0.0f, 0.0f, 0.0f, 0.28f};
-            }
-            if (auto* bbr = ctx.brushes->GetOrCreateSolidBrush(border_col)) {
-                const D2D1_RECT_F brc = D2D1::RectF(
-                    rc.left + 0.75f, rc.top + 0.75f, rc.right - 0.75f, rc.bottom - 0.75f);
-                if (flat_rect) {
-                    ctx.dc->DrawRectangle(brc, bbr, 1.5f);
-                } else {
-                    ctx.dc->DrawRoundedRectangle(D2D1::RoundedRect(brc, 4.5f, 4.5f), bbr, 1.5f);
                 }
             }
         }
@@ -8990,9 +9233,19 @@ private:
                         11.5f);
                 }
             } else if (!row.buttons.empty()) {
+                const bool has_inline_detail =
+                    (row.header_height_dip > 0.0f && !row.detail_display_text.empty());
+                const size_t header_btn_cnt = has_inline_detail
+                    ? (std::min)(row.header_button_count, row.buttons.size())
+                    : row.buttons.size();
                 for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    if (row.buttons[b].hidden) {
+                        continue;
+                    }
                     const RectF brc = row.buttons[b].hit_rect_dip.Offset(ox, oy);
-                    right_ctrl_left = (std::min)(right_ctrl_left, brc.left - 10.0f);
+                    if (b < header_btn_cnt) {
+                        right_ctrl_left = (std::min)(right_ctrl_left, brc.left - 10.0f);
+                    }
                     const bool hov = (hovered_.zone == HitTarget::Zone::RowButton &&
                                       hovered_.primary_index == i && hovered_.secondary_index == b);
                     const bool prs = (pressed_.zone == HitTarget::Zone::RowButton &&
@@ -9061,17 +9314,20 @@ private:
                 }
             }
 
+            const bool has_inline_detail =
+                (row.header_height_dip > 0.0f && !row.detail_display_text.empty());
+            const float band_h = has_inline_detail ? row.header_height_dip : row.height_dip;
             const float title_max_w = show_badge
                 ? (std::max)(40.0f, avail_text_w - badge_w - kBadgeGapDip)
                 : avail_text_w;
             const bool has_subtitle = !row.subtitle.empty();
             const float title_y = has_subtitle
-                ? (row_top + std::floor((row.height_dip - 41.0f) * 0.5f))
+                ? (row_top + std::floor((band_h - 41.0f) * 0.5f))
                 : row_top;
-            const float title_h = has_subtitle ? 22.0f : row.height_dip;
+            const float title_h = has_subtitle ? 22.0f : band_h;
             const float badge_y = has_subtitle
                 ? (title_y + (22.0f - kBadgeHeightDip) * 0.5f)
-                : (row_top + (row.height_dip - kBadgeHeightDip) * 0.5f);
+                : (row_top + (band_h - kBadgeHeightDip) * 0.5f);
 
             float title_used_w = 0.0f;
             if (row_title_br) {
@@ -9140,22 +9396,46 @@ private:
                 const float bar_left = card_left + 14.0f;
                 const float bar_right = card_right - 14.0f;
                 const float bar_w = (std::max)(0.0f, bar_right - bar_left);
-                const float bar_top = row_bot - 7.0f;
-                const float bar_bot = row_bot - 4.0f;
+                const float bar_top = (row_top + band_h) - 7.0f;
+                const float bar_bot = (row_top + band_h) - 4.0f;
                 const ColorRgba track_col = is_dark
                     ? ColorRgba{1.0f, 1.0f, 1.0f, 0.12f}
                     : ColorRgba{0.0f, 0.0f, 0.0f, 0.09f};
+                // Thin 3 DIP progress bar uses FillRectangle (0 curved primitives per Design.md §4.2)
                 if (auto* tbr = ctx.brushes->GetOrCreateSolidBrush(track_col)) {
-                    ctx.dc->FillRoundedRectangle(
-                        D2D1::RoundedRect(D2D1::RectF(bar_left, bar_top, bar_right, bar_bot), 1.5f, 1.5f),
-                        tbr);
+                    ctx.dc->FillRectangle(D2D1::RectF(bar_left, bar_top, bar_right, bar_bot), tbr);
                 }
                 const float fill_w = bar_w * std::clamp(row.progress_ratio, 0.0f, 1.0f);
                 if (fill_w > 1.0f) {
                     if (auto* abr = ctx.brushes->GetBrush(core::ThemeBrushRole::Accent)) {
-                        ctx.dc->FillRoundedRectangle(
-                            D2D1::RoundedRect(D2D1::RectF(bar_left, bar_top, bar_left + fill_w, bar_bot), 1.5f, 1.5f),
-                            abr);
+                        ctx.dc->FillRectangle(D2D1::RectF(bar_left, bar_top, bar_left + fill_w, bar_bot), abr);
+                    }
+                }
+            }
+
+            if (has_inline_detail) {
+                const float note_left = card_left + (row.is_child_row ? 26.0f : 14.0f);
+                const float note_w = (std::max)(80.0f, (card_right - note_left) - 14.0f);
+                const ColorRgba inner_sep = is_dark
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, 0.06f}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, 0.055f};
+                if (auto* sbr = ctx.brushes->GetOrCreateSolidBrush(inner_sep)) {
+                    ctx.dc->FillRectangle(
+                        D2D1::RectF(note_left, row_top + band_h, card_right - 14.0f, row_top + band_h + 1.0f),
+                        sbr);
+                }
+                if (text_sec) {
+                    if (auto dlayout = ctx.brushes->CreateTextLayout(
+                            row.detail_display_text,
+                            core::TextFormatRole::Caption,
+                            note_w,
+                            row.detail_text_height_dip + 4.0f,
+                            false)) {
+                        dlayout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                        ctx.dc->DrawTextLayout(
+                            D2D1::Point2F(note_left, row_top + row.detail_text_top_dip),
+                            dlayout.Get(),
+                            text_sec);
                     }
                 }
             }
@@ -10051,6 +10331,7 @@ private:
     bool input_advanced_expanded_ = false;
     bool input_pinyin_expanded_ = false;
     bool input_wubi_expanded_ = false;
+    bool update_notes_expanded_ = false;
 
     // In-app Fluent Color Picker modal state
     float picker_h_ = 206.0f;
