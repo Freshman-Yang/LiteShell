@@ -40,6 +40,66 @@ struct BluetoothPairingPrompt {
     }
 };
 
+enum class BluetoothBatteryRole : uint8_t {
+    Primary       = 0,
+    Left          = 1,
+    Right         = 2,
+    Case          = 3,
+    Supplementary = 4,
+    Internal      = 5,
+    Custom        = 6,
+};
+
+enum class BluetoothChargingState : uint8_t {
+    Unknown     = 0,
+    NotCharging = 1,
+    Charging    = 2,
+    Full        = 3,
+};
+
+struct BluetoothBatteryReading {
+    BluetoothBatteryRole role = BluetoothBatteryRole::Primary;
+    uint8_t percent = 0; // 0..100
+    BluetoothChargingState charging = BluetoothChargingState::Unknown;
+    std::wstring custom_label; // Used when role == Custom (from GATT 0x2901 / 0x2904 / PnP)
+
+    [[nodiscard]] bool operator==(const BluetoothBatteryReading&) const noexcept = default;
+};
+
+enum class BluetoothAudioProfileFlags : uint8_t {
+    None    = 0,
+    Music   = 1u << 0, // A2DP / LE Audio render
+    Voice   = 1u << 1, // HFP / HSP / LE Audio capture
+    LeAudio = 1u << 2, // Bluetooth LE Audio active endpoint
+};
+
+[[nodiscard]] constexpr BluetoothAudioProfileFlags operator|(
+    BluetoothAudioProfileFlags a,
+    BluetoothAudioProfileFlags b) noexcept {
+    return static_cast<BluetoothAudioProfileFlags>(
+        static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
+}
+
+[[nodiscard]] constexpr BluetoothAudioProfileFlags operator&(
+    BluetoothAudioProfileFlags a,
+    BluetoothAudioProfileFlags b) noexcept {
+    return static_cast<BluetoothAudioProfileFlags>(
+        static_cast<uint8_t>(a) & static_cast<uint8_t>(b));
+}
+
+constexpr BluetoothAudioProfileFlags& operator|=(
+    BluetoothAudioProfileFlags& a,
+    BluetoothAudioProfileFlags b) noexcept {
+    a = a | b;
+    return a;
+}
+
+[[nodiscard]] constexpr bool HasBluetoothAudioProfile(
+    BluetoothAudioProfileFlags flags,
+    BluetoothAudioProfileFlags test) noexcept {
+    return (static_cast<uint8_t>(flags) & static_cast<uint8_t>(test)) != 0;
+}
+
 struct BluetoothDeviceEntry {
     std::wstring id;                        // Canonical UI key (MAC "AA:BB:..." or fallback ID)
     std::wstring primary_aep_id;            // Primary WinRT AssociationEndpoint ID
@@ -54,7 +114,9 @@ struct BluetoothDeviceEntry {
     bool has_classic = false;
     bool has_ble = false;
     BluetoothDeviceCategory category = BluetoothDeviceCategory::Other;
-    std::optional<uint8_t> battery_percent; // 0..100 when reported; nullopt otherwise
+    std::optional<uint8_t> battery_percent; // Canonical summary 0..100 when reported; nullopt otherwise
+    std::vector<BluetoothBatteryReading> batteries; // Structured multi-battery readings (PnP + BLE BAS v1.0/v1.1)
+    BluetoothAudioProfileFlags audio_profiles = BluetoothAudioProfileFlags::None;
     int16_t rssi = -127;
     std::vector<std::wstring> com_ports;    // Virtual Bluetooth COM ports (e.g. "COM4", "COM5")
 
@@ -65,6 +127,39 @@ struct BluetoothDeviceEntry {
 
     [[nodiscard]] constexpr bool CanManualConnect() const noexcept {
         return !IsHostPeer();
+    }
+
+    [[nodiscard]] bool HasMultiBattery() const noexcept {
+        return batteries.size() > 1;
+    }
+
+    [[nodiscard]] bool IsAnyBatteryCharging() const noexcept {
+        for (const auto& b : batteries) {
+            if (b.charging == BluetoothChargingState::Charging) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::optional<uint8_t> ResolveSummaryBatteryPercent() const noexcept {
+        if (!batteries.empty()) {
+            std::optional<uint8_t> min_active;
+            std::optional<uint8_t> min_all;
+            for (const auto& b : batteries) {
+                const uint8_t pct = (std::min)(uint8_t{100}, b.percent);
+                if (!min_all.has_value() || pct < *min_all) {
+                    min_all = pct;
+                }
+                if (b.role != BluetoothBatteryRole::Case) {
+                    if (!min_active.has_value() || pct < *min_active) {
+                        min_active = pct;
+                    }
+                }
+            }
+            return min_active.has_value() ? min_active : min_all;
+        }
+        return battery_percent;
     }
 };
 
@@ -79,6 +174,10 @@ struct BluetoothSnapshot {
     uint32_t connected_count = 0;
     std::wstring local_adapter_name;
     std::wstring primary_connected_name;
+    std::optional<uint8_t> primary_connected_battery_percent;
+    bool primary_connected_charging = false;
+    BluetoothAudioProfileFlags primary_connected_audio_profiles = BluetoothAudioProfileFlags::None;
+    std::vector<BluetoothBatteryReading> primary_connected_batteries;
 
     std::wstring busy_device_id;
     std::wstring busy_action_text;
@@ -149,10 +248,15 @@ private:
 } // namespace liteshell::os
 
 namespace liteshell {
+using os::BluetoothAudioProfileFlags;
+using os::BluetoothBatteryReading;
+using os::BluetoothBatteryRole;
+using os::BluetoothChargingState;
 using os::BluetoothDeviceCategory;
 using os::BluetoothDeviceEntry;
 using os::BluetoothPairingMode;
 using os::BluetoothPairingPrompt;
 using os::BluetoothService;
 using os::BluetoothSnapshot;
+using os::HasBluetoothAudioProfile;
 } // namespace liteshell

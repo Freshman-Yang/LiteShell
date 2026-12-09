@@ -741,15 +741,145 @@ FluentIconGlyph BluetoothSubView::SelectCategoryGlyph(BluetoothDeviceCategory ca
     }
 }
 
-FluentIconGlyph BluetoothSubView::SelectPeripheralBatteryGlyph(uint8_t battery_percent) noexcept {
+FluentIconGlyph BluetoothSubView::SelectPeripheralBatteryGlyph(
+    uint8_t battery_percent,
+    bool is_charging) noexcept {
     const uint8_t clamped = (std::min)(uint8_t{100}, battery_percent);
     const uint32_t level = (static_cast<uint32_t>(clamped) + 5u) / 10u; // 0..10 (11 levels)
+    if (is_charging) {
+        return static_cast<FluentIconGlyph>(
+            static_cast<wchar_t>(FluentIconGlyph::MobBatteryCharging0) + static_cast<wchar_t>(level));
+    }
     if (level >= 10u) {
         return FluentIconGlyph::Battery10; // 0xE83F
     }
     // Segoe Fluent Icons / MDL2 Assets Battery0..Battery9 are contiguous 0xE850..0xE859
     return static_cast<FluentIconGlyph>(
         static_cast<wchar_t>(FluentIconGlyph::Battery0) + static_cast<wchar_t>(level));
+}
+
+std::wstring_view BluetoothSubView::ResolveConnectedStatusLabel(
+    const BluetoothDeviceEntry& dev) noexcept {
+    const bool has_music = HasBluetoothAudioProfile(dev.audio_profiles, BluetoothAudioProfileFlags::Music);
+    const bool has_voice = HasBluetoothAudioProfile(dev.audio_profiles, BluetoothAudioProfileFlags::Voice);
+    const bool has_le = HasBluetoothAudioProfile(dev.audio_profiles, BluetoothAudioProfileFlags::LeAudio);
+
+    if (has_le) {
+        return TrZhEn(L"已连接（LE 音频）", L"Connected (LE Audio)");
+    }
+    if (has_voice && !has_music) {
+        return TrZhEn(L"已连接（仅通话）", L"Connected (Voice only)");
+    }
+    return TrZhEn(L"已连接", L"Connected");
+}
+
+std::wstring_view BluetoothSubView::ResolveAudioProfileDetailLabel(
+    const BluetoothDeviceEntry& dev) noexcept {
+    const bool has_music = HasBluetoothAudioProfile(dev.audio_profiles, BluetoothAudioProfileFlags::Music);
+    const bool has_voice = HasBluetoothAudioProfile(dev.audio_profiles, BluetoothAudioProfileFlags::Voice);
+    const bool has_le = HasBluetoothAudioProfile(dev.audio_profiles, BluetoothAudioProfileFlags::LeAudio);
+
+    if (has_le) {
+        if (has_voice && has_music) {
+            return TrZhEn(L"LE 音频（媒体与通话）", L"LE Audio (Media & Voice)");
+        }
+        if (has_music) {
+            return TrZhEn(L"LE 音频（媒体）", L"LE Audio (Media)");
+        }
+        if (has_voice) {
+            return TrZhEn(L"LE 音频（通话）", L"LE Audio (Voice)");
+        }
+        return TrZhEn(L"LE 音频", L"LE Audio");
+    }
+    if (has_voice && has_music) {
+        return TrZhEn(L"媒体与通话 (A2DP / HFP)", L"Media & Voice (A2DP / HFP)");
+    }
+    if (has_music) {
+        return TrZhEn(L"媒体音频 (A2DP)", L"Media audio (A2DP)");
+    }
+    if (has_voice) {
+        return TrZhEn(L"通话音频 (HFP)", L"Voice audio (HFP)");
+    }
+    return {};
+}
+
+std::wstring BluetoothSubView::ResolveBatteryRoleShortLabel(
+    const BluetoothBatteryReading& reading) {
+    switch (reading.role) {
+        case BluetoothBatteryRole::Left:
+            return TrZhEnC(L"左", L"L");
+        case BluetoothBatteryRole::Right:
+            return TrZhEnC(L"右", L"R");
+        case BluetoothBatteryRole::Case:
+            return TrZhEnC(L"仓", L"Case");
+        case BluetoothBatteryRole::Primary:
+            return TrZhEnC(L"主", L"Main");
+        case BluetoothBatteryRole::Internal:
+            return TrZhEnC(L"内置", L"Int");
+        case BluetoothBatteryRole::Supplementary:
+            return TrZhEnC(L"副", L"Aux");
+        case BluetoothBatteryRole::Custom:
+        default:
+            return reading.custom_label.empty() ? TrZhEnC(L"电池", L"Bat") : reading.custom_label;
+    }
+}
+
+std::wstring BluetoothSubView::ResolveBatteryRoleDetailLabel(
+    const BluetoothBatteryReading& reading) {
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    switch (reading.role) {
+        case BluetoothBatteryRole::Left:
+            return is_en ? L"Battery (Left)" : L"电量 (左)";
+        case BluetoothBatteryRole::Right:
+            return is_en ? L"Battery (Right)" : L"电量 (右)";
+        case BluetoothBatteryRole::Case:
+            return is_en ? L"Battery (Case)" : L"电量 (充电仓)";
+        case BluetoothBatteryRole::Primary:
+            return is_en ? L"Battery (Main)" : L"电量 (主)";
+        case BluetoothBatteryRole::Internal:
+            return is_en ? L"Battery (Internal)" : L"电量 (内置)";
+        case BluetoothBatteryRole::Supplementary:
+            return is_en ? L"Battery (Auxiliary)" : L"电量 (副)";
+        case BluetoothBatteryRole::Custom:
+        default:
+            if (reading.custom_label.empty()) {
+                return is_en ? L"Battery" : L"电量";
+            }
+            return is_en
+                ? std::format(L"Battery ({})", reading.custom_label)
+                : std::format(L"电量 ({})", reading.custom_label);
+    }
+}
+
+std::wstring BluetoothSubView::FormatBatteryValueWithCharging(
+    const BluetoothBatteryReading& reading) {
+    const uint8_t pct = (std::min)(uint8_t{100}, reading.percent);
+    if (reading.charging == BluetoothChargingState::Charging) {
+        return std::format(L"{}% · {}", pct, TrZhEn(L"充电中", L"Charging"));
+    }
+    if (reading.charging == BluetoothChargingState::Full) {
+        return std::format(L"{}% · {}", pct, TrZhEn(L"已充满", L"Full"));
+    }
+    return std::format(L"{}%", pct);
+}
+
+std::wstring BluetoothSubView::FormatMultiBatterySummary(
+    const std::vector<BluetoothBatteryReading>& batteries) {
+    std::wstring out;
+    for (size_t i = 0; i < batteries.size(); ++i) {
+        if (i > 0) {
+            out.append(L" · ");
+        }
+        const auto& b = batteries[i];
+        const uint8_t pct = (std::min)(uint8_t{100}, b.percent);
+        out.append(ResolveBatteryRoleShortLabel(b));
+        out.push_back(L' ');
+        out.append(std::format(L"{}%", pct));
+        if (b.charging == BluetoothChargingState::Charging) {
+            out.append(TrZhEn(L" (充电中)", L" (Charging)"));
+        }
+    }
+    return out;
 }
 
 std::wstring_view BluetoothSubView::ResolveCategoryLabel(BluetoothDeviceCategory cat) noexcept {
@@ -810,6 +940,15 @@ std::vector<BluetoothSubView::DetailPropertyRow> BluetoothSubView::BuildDeviceDe
         TrZhEnC(L"连接状态", L"Status"),
         dev.is_connected ? TrZhEnC(L"已连接", L"Connected") : TrZhEnC(L"已配对", L"Paired"),
     });
+    if (dev.is_connected) {
+        const std::wstring_view audio_prof = ResolveAudioProfileDetailLabel(dev);
+        if (!audio_prof.empty()) {
+            rows.push_back({
+                TrZhEnC(L"音频通道", L"Audio profiles"),
+                std::wstring(audio_prof),
+            });
+        }
+    }
     rows.push_back({
         TrZhEnC(L"连接模式", L"Mode"),
         std::wstring(ResolveTransportModeLabel(dev)),
@@ -820,7 +959,19 @@ std::vector<BluetoothSubView::DetailPropertyRow> BluetoothSubView::BuildDeviceDe
             FormatBluetoothAddress(dev.address),
         });
     }
-    if (dev.battery_percent.has_value()) {
+    if (dev.batteries.size() > 1) {
+        for (const auto& b : dev.batteries) {
+            rows.push_back({
+                ResolveBatteryRoleDetailLabel(b),
+                FormatBatteryValueWithCharging(b),
+            });
+        }
+    } else if (dev.batteries.size() == 1) {
+        rows.push_back({
+            TrZhEnC(L"电量", L"Battery"),
+            FormatBatteryValueWithCharging(dev.batteries[0]),
+        });
+    } else if (dev.battery_percent.has_value()) {
         const uint8_t pct = (std::min)(uint8_t{100}, *dev.battery_percent);
         rows.push_back({
             TrZhEnC(L"电量", L"Battery"),
@@ -1100,8 +1251,10 @@ RectF BluetoothSubView::GetListViewportRectLocal() const noexcept {
 }
 
 float BluetoothSubView::GetRowHeightForEntry(const BluetoothDeviceEntry& dev) const noexcept {
-    if (dev.is_connected ||
-        (dev.is_paired && !selected_device_id_.empty() && dev.id == selected_device_id_)) {
+    if (dev.is_connected) {
+        return dev.HasMultiBattery() ? kExpandedMultiBatteryRowHeightDip : kExpandedRowHeightDip;
+    }
+    if (dev.is_paired && !selected_device_id_.empty() && dev.id == selected_device_id_) {
         return kExpandedRowHeightDip;
     }
     return kCollapsedRowHeightDip;
@@ -1155,7 +1308,7 @@ void BluetoothSubView::ComputeCardActionRects(
     const float inner_left = row_rc.left + 12.0f;
     const float inner_right = row_rc.right - 10.0f;
     const float avail_w = (std::max)(120.0f, inner_right - inner_left);
-    const float btn_y = row_rc.top + 59.0f;
+    const float btn_y = row_rc.bottom - 37.0f;
     const float btn_h = 28.0f;
     const float gap = 6.0f;
 
@@ -1589,7 +1742,7 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
         DWRITE_WORD_WRAPPING_NO_WRAP);
     auto* list_sub_fmt = ctx.brushes->GetOrCreateTextFormat(
         L"",
-        (std::max)(10.5f, base_font - 1.5f),
+        (std::max)(10.0f, base_font - 2.0f),
         DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_FONT_STYLE_NORMAL,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -1705,12 +1858,15 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
         // - Paired Disconnected: ChevronUp / ChevronDown (12 DIP in TextSecondary at row_rc.right - 26.0f)
         // - Unpaired Available: Always-visible subtle "配对" / "Pair" pill when !busy
         float right_reserved_dip = 12.0f;
-        if (dev.is_connected && dev.battery_percent.has_value()) {
-            const uint8_t pct = (std::min)(uint8_t{100}, *dev.battery_percent);
+        const std::optional<uint8_t> summary_bat =
+            dev.is_connected ? dev.ResolveSummaryBatteryPercent() : std::nullopt;
+        if (dev.is_connected && summary_bat.has_value()) {
+            const uint8_t pct = (std::min)(uint8_t{100}, *summary_bat);
+            const bool any_charging = dev.IsAnyBatteryCharging();
             const std::wstring pct_str = std::format(L"{}%", pct);
-            ID2D1SolidColorBrush* bat_br = (pct <= 15)
-                ? mod_brush(ThemeBrushRole::Warning)
-                : text_secondary;
+            ID2D1SolidColorBrush* bat_br = any_charging
+                ? mod_brush(ThemeBrushRole::Success)
+                : ((pct <= 15) ? mod_brush(ThemeBrushRole::Warning) : text_secondary);
 
             float measured_pct_w = 26.0f;
             if (bat_br != nullptr) {
@@ -1729,7 +1885,7 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
                 const float bat_icon_x = row_rc.right - 10.0f - measured_pct_w - 4.0f - 16.0f;
                 ctx.brushes->DrawIconGlyph(
                     ctx.dc,
-                    SelectPeripheralBatteryGlyph(pct),
+                    SelectPeripheralBatteryGlyph(pct, any_charging),
                     RectF::FromXYWH(bat_icon_x, row_rc.top, 16.0f, kCollapsedRowHeightDip),
                     bat_br,
                     14.0f);
@@ -1794,7 +1950,7 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
         if (is_this_dev_busy) {
             sub_str = snapshot_.busy_action_text;
         } else if (dev.is_connected) {
-            sub_str = TrZhEn(L"已连接", L"Connected");
+            sub_str = ResolveConnectedStatusLabel(dev);
         } else if (dev.is_paired) {
             sub_str = TrZhEn(L"已配对", L"Paired");
         } else {
@@ -1814,9 +1970,79 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
             }
         }
 
-        // 2b. Expanded Inline Action Strip (permanently shown on Connected cards; toggle-shown on Paired cards)
+        // 2b. Multi-Battery Component Strip (connected multi-battery devices only)
+        if (dev.is_connected && dev.HasMultiBattery()) {
+            const float strip_y = row_rc.top + 54.0f;
+            const float chip_h = 22.0f;
+            float chip_x = row_rc.left + 12.0f;
+            const float max_x = row_rc.right - 10.0f;
+            const float chip_gap = 6.0f;
+            ID2D1SolidColorBrush* chip_bg = ctx.brushes->GetOrCreateSolidBrush(
+                qs_style::ResolveCardFill(is_dark_theme, false, false, op));
+
+            for (size_t bi = 0; bi < dev.batteries.size(); ++bi) {
+                const BluetoothBatteryReading& b = dev.batteries[bi];
+                const uint8_t bpct = (std::min)(uint8_t{100}, b.percent);
+                const bool bchg = (b.charging == BluetoothChargingState::Charging);
+                const std::wstring chip_text =
+                    std::format(L"{} {}%", ResolveBatteryRoleShortLabel(b), bpct);
+
+                float text_w_chip = 42.0f;
+                auto chip_layout = ctx.brushes->CreateTextLayout(
+                    chip_text, TextFormatRole::Caption, 110.0f, chip_h, true);
+                if (chip_layout) {
+                    DWRITE_TEXT_METRICS tm{};
+                    if (SUCCEEDED(chip_layout->GetMetrics(&tm))) {
+                        text_w_chip = (std::min)(106.0f, (std::max)(24.0f, std::ceil(tm.width)));
+                    }
+                }
+                const float chip_w = 6.0f + 13.0f + 3.0f + text_w_chip + 7.0f;
+                if (chip_x + chip_w > max_x && bi > 0) {
+                    const size_t rem = dev.batteries.size() - bi;
+                    const std::wstring more_str = std::format(L"+{}", rem);
+                    if (max_x - chip_x >= 26.0f && text_secondary != nullptr) {
+                        if (auto ml = ctx.brushes->CreateTextLayout(
+                                more_str, TextFormatRole::Caption, max_x - chip_x, chip_h, false)) {
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(chip_x + 2.0f, strip_y), ml.Get(), text_secondary);
+                        }
+                    }
+                    break;
+                }
+
+                const RectF chip_rc = RectF::FromXYWH(
+                    chip_x, strip_y, (std::min)(chip_w, max_x - chip_x), chip_h);
+                if (chip_bg != nullptr) {
+                    ctx.dc->FillRoundedRectangle(
+                        D2D1::RoundedRect(
+                            D2D1::RectF(chip_rc.left, chip_rc.top, chip_rc.right, chip_rc.bottom),
+                            6.0f,
+                            6.0f),
+                        chip_bg);
+                }
+                ID2D1SolidColorBrush* chip_fg = bchg
+                    ? mod_brush(ThemeBrushRole::Success)
+                    : ((bpct <= 15) ? mod_brush(ThemeBrushRole::Warning) : text_secondary);
+                if (chip_fg != nullptr) {
+                    ctx.brushes->DrawIconGlyph(
+                        ctx.dc,
+                        SelectPeripheralBatteryGlyph(bpct, bchg),
+                        RectF::FromXYWH(chip_rc.left + 6.0f, chip_rc.top, 13.0f, chip_h),
+                        chip_fg,
+                        12.0f);
+                    if (chip_layout) {
+                        ctx.dc->DrawTextLayout(
+                            D2D1::Point2F(chip_rc.left + 22.0f, chip_rc.top),
+                            chip_layout.Get(),
+                            chip_fg);
+                    }
+                }
+                chip_x = chip_rc.right + chip_gap;
+            }
+        }
+
+        // 2c. Expanded Inline Action Strip (permanently shown on Connected cards; toggle-shown on Paired cards)
         if (is_expanded) {
-            const float sep_y = LayoutEngine::SnapDipToPixel(row_rc.top + 54.0f, ctx.dpi);
+            const float sep_y = LayoutEngine::SnapDipToPixel(row_rc.bottom - 42.0f, ctx.dpi);
             ID2D1SolidColorBrush* sep_br = dev.is_connected
                 ? mod_brush(ThemeBrushRole::Accent, 0.18f)
                 : mod_brush(ThemeBrushRole::BorderSubtle, 0.55f);
@@ -1939,7 +2165,7 @@ void BluetoothSubView::PaintDeviceDetailsBody(const PaintContext& ctx, const Rec
         DWRITE_WORD_WRAPPING_NO_WRAP);
     auto* list_sub_fmt = ctx.brushes->GetOrCreateTextFormat(
         L"",
-        (std::max)(10.5f, base_font - 1.5f),
+        (std::max)(10.0f, base_font - 2.0f),
         DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_FONT_STYLE_NORMAL,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -1985,12 +2211,14 @@ void BluetoothSubView::PaintDeviceDetailsBody(const PaintContext& ctx, const Rec
             }
 
             float right_reserved_dip = 12.0f;
-            if (dev->battery_percent.has_value()) {
-                const uint8_t pct = (std::min)(uint8_t{100}, *dev->battery_percent);
+            const std::optional<uint8_t> detail_summary_bat = dev->ResolveSummaryBatteryPercent();
+            if (detail_summary_bat.has_value()) {
+                const uint8_t pct = (std::min)(uint8_t{100}, *detail_summary_bat);
+                const bool any_charging = dev->IsAnyBatteryCharging();
                 const std::wstring pct_str = std::format(L"{}%", pct);
-                ID2D1SolidColorBrush* bat_br = (pct <= 15)
-                    ? mod_brush(ThemeBrushRole::Warning)
-                    : text_secondary;
+                ID2D1SolidColorBrush* bat_br = any_charging
+                    ? mod_brush(ThemeBrushRole::Success)
+                    : ((pct <= 15) ? mod_brush(ThemeBrushRole::Warning) : text_secondary);
 
                 float measured_pct_w = 26.0f;
                 if (bat_br != nullptr) {
@@ -2009,7 +2237,7 @@ void BluetoothSubView::PaintDeviceDetailsBody(const PaintContext& ctx, const Rec
                     const float bat_icon_x = card_rc.right - 10.0f - measured_pct_w - 4.0f - 16.0f;
                     ctx.brushes->DrawIconGlyph(
                         ctx.dc,
-                        SelectPeripheralBatteryGlyph(pct),
+                        SelectPeripheralBatteryGlyph(pct, any_charging),
                         RectF::FromXYWH(bat_icon_x, card_rc.top, 16.0f, kDetailsHeaderCardHeightDip),
                         bat_br,
                         14.0f);
@@ -2032,7 +2260,7 @@ void BluetoothSubView::PaintDeviceDetailsBody(const PaintContext& ctx, const Rec
             }
 
             const std::wstring_view status_sub = dev->is_connected
-                ? TrZhEn(L"已连接", L"Connected")
+                ? ResolveConnectedStatusLabel(*dev)
                 : TrZhEn(L"已配对", L"Paired");
             ID2D1SolidColorBrush* sub_br = (dev->is_connected && accent_brush != nullptr)
                 ? accent_brush
@@ -2217,6 +2445,15 @@ std::wstring BluetoothSubView::GetTooltipTextAt(PointF local_pos_dip) const {
                 }
                 if (truncated) {
                     return hdr_status;
+                }
+            }
+        }
+        if (!HitTestInlineActionButton(local_pos_dip).has_value()) {
+            if (const auto row_idx = HitTestDeviceRow(local_pos_dip);
+                row_idx.has_value() && *row_idx < snapshot_.devices.size()) {
+                const BluetoothDeviceEntry& dev = snapshot_.devices[*row_idx];
+                if (dev.is_connected && dev.HasMultiBattery()) {
+                    return FormatMultiBatterySummary(dev.batteries);
                 }
             }
         }

@@ -108,12 +108,36 @@ constexpr wchar_t kPropAepBtCodMinor[]        = L"System.Devices.Aep.Bluetooth.C
 constexpr DEVPROPKEY kDevPkeyBluetoothBattery = {
     {0x104ea319, 0x6ee2, 0x4701, {0xbd, 0x47, 0x8d, 0xdb, 0xf4, 0x25, 0xbb, 0xe5}}, 2};
 
+// DEVPKEY_Bluetooth_Battery last update timestamp (FILETIME): {104EA319-6EE2-4701-BD47-8DDBF425BBE5}, 7
+constexpr DEVPROPKEY kDevPkeyBluetoothBatteryUpdated = {
+    {0x104ea319, 0x6ee2, 0x4701, {0xbd, 0x47, 0x8d, 0xdb, 0xf4, 0x25, 0xbb, 0xe5}}, 7};
+
+// DEVPKEY_Device_Service: {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 6
+constexpr DEVPROPKEY kDevPkeyDeviceService = {
+    {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 6};
+
+// DEVPKEY_Device_FriendlyName: {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 14
+constexpr DEVPROPKEY kDevPkeyDeviceFriendlyName = {
+    {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
+
+// DEVPKEY_Device_EnumeratorName: {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 24
+constexpr DEVPROPKEY kDevPkeyDeviceEnumeratorName = {
+    {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 24};
+
 // DEVPKEY_Device_ContainerId / PKEY_Device_ContainerId: {8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C}, 2
 constexpr DEVPROPKEY kDevPkeyDeviceContainerId = {
     {0x8c7ed206, 0x3f8a, 0x4827, {0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c}}, 2};
 
 constexpr PROPERTYKEY kPkeyDeviceContainerId = {
     {0x8c7ed206, 0x3f8a, 0x4827, {0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c}}, 2};
+
+// PKEY_Device_InstanceId: {78C34FC8-104A-4ACA-9EA4-524D52996E57}, 256
+constexpr PROPERTYKEY kPkeyDeviceInstanceId = {
+    {0x78c34fc8, 0x104a, 0x4aca, {0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57}}, 256};
+
+// Bluetooth SIG Battery Service v1.1 Battery Level Status characteristic UUID (0x2BED)
+constexpr winrt::guid kGattBatteryLevelStatusUuid{
+    0x00002bed, 0x0000, 0x1000, {0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb}};
 
 // Classic Bluetooth Peripheral Service Class UUIDs (for BLUETOOTH_SERVICE_ENABLE when needed)
 constexpr GUID kBtAudioSinkServiceUuid = {
@@ -1132,10 +1156,206 @@ struct ActiveBlePnpSnapshot {
     return snap;
 }
 
+[[nodiscard]] std::wstring QueryDevNodeWideStringProperty(
+    DEVINST dev_inst,
+    const DEVPROPKEY& prop_key) noexcept {
+    DEVPROPTYPE prop_type = 0;
+    ULONG prop_size = 0;
+    const CONFIGRET sz_cr = ::CM_Get_DevNode_PropertyW(
+        dev_inst, &prop_key, &prop_type, nullptr, &prop_size, 0);
+    if ((sz_cr != CR_BUFFER_SMALL && sz_cr != CR_SUCCESS) ||
+        prop_type != DEVPROP_TYPE_STRING ||
+        prop_size < sizeof(wchar_t) ||
+        prop_size > 4096u) {
+        return {};
+    }
+    std::wstring buf(prop_size / sizeof(wchar_t), L'\0');
+    if (::CM_Get_DevNode_PropertyW(
+            dev_inst,
+            &prop_key,
+            &prop_type,
+            reinterpret_cast<PBYTE>(buf.data()),
+            &prop_size,
+            0) != CR_SUCCESS ||
+        prop_type != DEVPROP_TYPE_STRING) {
+        return {};
+    }
+    while (!buf.empty() && buf.back() == L'\0') {
+        buf.pop_back();
+    }
+    return buf;
+}
+
+[[nodiscard]] std::wstring TrimWideCopy(std::wstring_view s) {
+    size_t start = 0;
+    while (start < s.size() && std::iswspace(s[start])) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && std::iswspace(s[end - 1])) {
+        --end;
+    }
+    return std::wstring(s.substr(start, end - start));
+}
+
+[[nodiscard]] bool ContainsAsciiWordCaseInsensitive(
+    std::wstring_view haystack,
+    std::wstring_view needle) noexcept {
+    if (needle.empty() || haystack.size() < needle.size()) {
+        return false;
+    }
+    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        bool match = true;
+        for (size_t j = 0; j < needle.size(); ++j) {
+            if (std::towlower(haystack[i + j]) != std::towlower(needle[j])) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) {
+            continue;
+        }
+        const bool left_ok = (i == 0) || !std::iswalnum(haystack[i - 1]);
+        const bool right_ok =
+            (i + needle.size() == haystack.size()) || !std::iswalnum(haystack[i + needle.size()]);
+        if (left_ok && right_ok) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] BluetoothBatteryRole InferBatteryRoleFromLabel(
+    std::wstring_view raw_label,
+    std::wstring& out_custom_label,
+    bool allow_custom_fallback) {
+    out_custom_label.clear();
+    const std::wstring trimmed = TrimWideCopy(raw_label);
+    if (trimmed.empty()) {
+        return BluetoothBatteryRole::Primary;
+    }
+
+    if (ContainsAsciiWordCaseInsensitive(trimmed, L"left") ||
+        ContainsAsciiWordCaseInsensitive(trimmed, L"l") ||
+        trimmed.find(L"左") != std::wstring::npos) {
+        return BluetoothBatteryRole::Left;
+    }
+    if (ContainsAsciiWordCaseInsensitive(trimmed, L"right") ||
+        ContainsAsciiWordCaseInsensitive(trimmed, L"r") ||
+        trimmed.find(L"右") != std::wstring::npos) {
+        return BluetoothBatteryRole::Right;
+    }
+    if (ContainsAsciiWordCaseInsensitive(trimmed, L"case") ||
+        ContainsAsciiWordCaseInsensitive(trimmed, L"cradle") ||
+        ContainsAsciiWordCaseInsensitive(trimmed, L"dock") ||
+        trimmed.find(L"充电仓") != std::wstring::npos ||
+        trimmed.find(L"充电盒") != std::wstring::npos ||
+        trimmed.find(L"电池仓") != std::wstring::npos) {
+        return BluetoothBatteryRole::Case;
+    }
+    if (ContainsAsciiWordCaseInsensitive(trimmed, L"main") ||
+        ContainsAsciiWordCaseInsensitive(trimmed, L"primary") ||
+        ContainsAsciiWordCaseInsensitive(trimmed, L"central")) {
+        return BluetoothBatteryRole::Primary;
+    }
+    if (ContainsAsciiWordCaseInsensitive(trimmed, L"supplementary") ||
+        ContainsAsciiWordCaseInsensitive(trimmed, L"secondary") ||
+        ContainsAsciiWordCaseInsensitive(trimmed, L"peripheral") ||
+        ContainsAsciiWordCaseInsensitive(trimmed, L"external") ||
+        ContainsAsciiWordCaseInsensitive(trimmed, L"aux")) {
+        return BluetoothBatteryRole::Supplementary;
+    }
+    if (ContainsAsciiWordCaseInsensitive(trimmed, L"internal")) {
+        return BluetoothBatteryRole::Internal;
+    }
+
+    if (allow_custom_fallback) {
+        out_custom_label = (trimmed.size() > 24u) ? trimmed.substr(0, 24u) : trimmed;
+        return BluetoothBatteryRole::Custom;
+    }
+    return BluetoothBatteryRole::Primary;
+}
+
+[[nodiscard]] std::optional<BluetoothBatteryRole> InferBatteryRoleFromPresentationFormat(
+    uint8_t ns,
+    uint16_t desc,
+    std::wstring& out_custom_label) {
+    out_custom_label.clear();
+    if (ns != 0x01u || desc == 0x0000u) {
+        return std::nullopt;
+    }
+    switch (desc) {
+        case 0x010Du: // Bluetooth SIG GATT Namespace Description: Left
+            return BluetoothBatteryRole::Left;
+        case 0x010Eu: // Bluetooth SIG GATT Namespace Description: Right
+            return BluetoothBatteryRole::Right;
+        case 0x0106u: // Main
+            return BluetoothBatteryRole::Primary;
+        case 0x0107u: // Supplementary
+        case 0x0110u: // External
+            return BluetoothBatteryRole::Supplementary;
+        case 0x010Fu: // Internal
+            return BluetoothBatteryRole::Internal;
+        default:
+            if (desc >= 0x0001u && desc <= 0x000Fu) {
+                out_custom_label = std::format(L"#{}", desc);
+                return BluetoothBatteryRole::Custom;
+            }
+            return std::nullopt;
+    }
+}
+
+[[nodiscard]] constexpr int BatteryRoleSortRank(BluetoothBatteryRole role) noexcept {
+    switch (role) {
+        case BluetoothBatteryRole::Left:          return 0;
+        case BluetoothBatteryRole::Right:         return 1;
+        case BluetoothBatteryRole::Case:          return 2;
+        case BluetoothBatteryRole::Primary:       return 3;
+        case BluetoothBatteryRole::Internal:      return 4;
+        case BluetoothBatteryRole::Supplementary: return 5;
+        case BluetoothBatteryRole::Custom:        return 6;
+        default:                                  return 7;
+    }
+}
+
+void NormalizeAndSortBatteries(std::vector<BluetoothBatteryReading>& list) {
+    for (auto& b : list) {
+        b.percent = (std::min)(uint8_t{100}, b.percent);
+    }
+    if (list.size() == 1 &&
+        list[0].role == BluetoothBatteryRole::Custom &&
+        (list[0].custom_label == L"#1" || list[0].custom_label.empty())) {
+        list[0].role = BluetoothBatteryRole::Primary;
+        list[0].custom_label.clear();
+    }
+    std::stable_sort(
+        list.begin(),
+        list.end(),
+        [](const BluetoothBatteryReading& a, const BluetoothBatteryReading& b) {
+            const int ra = BatteryRoleSortRank(a.role);
+            const int rb = BatteryRoleSortRank(b.role);
+            if (ra != rb) {
+                return ra < rb;
+            }
+            return a.custom_label < b.custom_label;
+        });
+}
+
+void SyncEntryBatterySummary(BluetoothDeviceEntry& entry) {
+    NormalizeAndSortBatteries(entry.batteries);
+    entry.battery_percent = entry.ResolveSummaryBatteryPercent();
+}
+
 void PopulatePnpBatteryLevels(std::vector<BluetoothDeviceEntry>& devices) noexcept {
+    struct PnpBatteryCandidate {
+        BluetoothBatteryReading reading{};
+        uint64_t updated_ft = 0;
+        std::wstring dedup_key;
+    };
     struct ConnectedPairedTarget {
         size_t index = 0;
         std::wstring mac12;
+        std::vector<PnpBatteryCandidate> candidates;
     };
     std::vector<ConnectedPairedTarget> paired_targets;
     for (size_t i = 0; i < devices.size(); ++i) {
@@ -1214,6 +1434,28 @@ void PopulatePnpBatteryLevels(std::vector<BluetoothDeviceEntry>& devices) noexce
                 continue;
             }
 
+            uint64_t updated_ft = 0;
+            {
+                DEVPROPTYPE ft_type = 0;
+                FILETIME ft{};
+                ULONG ft_size = sizeof(ft);
+                if (::CM_Get_DevNode_PropertyW(
+                        dev_inst,
+                        &kDevPkeyBluetoothBatteryUpdated,
+                        &ft_type,
+                        reinterpret_cast<PBYTE>(&ft),
+                        &ft_size,
+                        0) == CR_SUCCESS &&
+                    ft_type == DEVPROP_TYPE_FILETIME &&
+                    ft_size == sizeof(ft)) {
+                    updated_ft = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) |
+                                 static_cast<uint64_t>(ft.dwLowDateTime);
+                }
+            }
+
+            const std::wstring node_friendly =
+                QueryDevNodeWideStringProperty(dev_inst, kDevPkeyDeviceFriendlyName);
+
             GUID node_container = GUID_NULL;
             DEVPROPTYPE cid_type = 0;
             ULONG cid_size = sizeof(node_container);
@@ -1228,7 +1470,10 @@ void PopulatePnpBatteryLevels(std::vector<BluetoothDeviceEntry>& devices) noexce
                 node_container = GUID_NULL;
             }
 
-            for (const auto& target : paired_targets) {
+            const bool is_ble_bas_node =
+                ContainsCaseInsensitive(inst_id, L"0000180f-0000-1000-8000-00805f9b34fb");
+
+            for (auto& target : paired_targets) {
                 BluetoothDeviceEntry& entry = devices[target.index];
                 bool matched = false;
                 if (!IsNullGuid(node_container) && !IsNullGuid(entry.container_id) &&
@@ -1238,10 +1483,113 @@ void PopulatePnpBatteryLevels(std::vector<BluetoothDeviceEntry>& devices) noexce
                     matched = true;
                 }
 
-                if (matched) {
-                    entry.battery_percent = static_cast<uint8_t>(battery_val);
+                if (!matched) {
+                    continue;
+                }
+
+                // Only infer Left/Right/Case from DevNode friendly name when that hint is not
+                // already part of the base device name (avoids false positives on device names).
+                BluetoothBatteryRole role = BluetoothBatteryRole::Primary;
+                std::wstring custom_label;
+                if (!node_friendly.empty()) {
+                    std::wstring dummy_base;
+                    const BluetoothBatteryRole base_role =
+                        InferBatteryRoleFromLabel(entry.name, dummy_base, false);
+                    const BluetoothBatteryRole node_role =
+                        InferBatteryRoleFromLabel(node_friendly, custom_label, false);
+                    if (node_role != BluetoothBatteryRole::Primary && node_role != base_role) {
+                        role = node_role;
+                    }
+                }
+
+                PnpBatteryCandidate cand{};
+                cand.reading.role = role;
+                cand.reading.percent = static_cast<uint8_t>(battery_val);
+                cand.reading.charging = BluetoothChargingState::Unknown;
+                cand.reading.custom_label = std::move(custom_label);
+                cand.updated_ft = updated_ft;
+                // Distinct BAS 0x180F DevNodes keep unique instance IDs when unnamed;
+                // otherwise collapse duplicate Primary nodes by role.
+                if (role == BluetoothBatteryRole::Primary && is_ble_bas_node) {
+                    cand.dedup_key = std::wstring(L"BAS:") + std::wstring(inst_id);
+                } else {
+                    cand.dedup_key = std::format(L"ROLE:{}", static_cast<unsigned>(role));
+                }
+
+                bool replaced = false;
+                for (auto& existing : target.candidates) {
+                    if (existing.dedup_key == cand.dedup_key) {
+                        if (cand.updated_ft >= existing.updated_ft) {
+                            existing = std::move(cand);
+                        }
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) {
+                    target.candidates.push_back(std::move(cand));
                 }
             }
+        }
+    }
+
+    for (auto& target : paired_targets) {
+        if (target.candidates.empty()) {
+            continue;
+        }
+        BluetoothDeviceEntry& entry = devices[target.index];
+        // If we have distinct BAS nodes plus a generic Primary HFP/BTH node, keep the BAS nodes
+        // when there are >= 2 distinct BAS nodes, otherwise keep distinct roles.
+        size_t bas_count = 0;
+        for (const auto& c : target.candidates) {
+            if (c.dedup_key.rfind(L"BAS:", 0) == 0) {
+                ++bas_count;
+            }
+        }
+        std::vector<BluetoothBatteryReading> readings;
+        if (bas_count >= 2) {
+            uint32_t unnamed_idx = 1;
+            for (auto& c : target.candidates) {
+                if (c.dedup_key.rfind(L"BAS:", 0) != 0) {
+                    continue;
+                }
+                if (c.reading.role == BluetoothBatteryRole::Primary) {
+                    c.reading.role = BluetoothBatteryRole::Custom;
+                    c.reading.custom_label = std::format(L"#{}", unnamed_idx++);
+                }
+                readings.push_back(std::move(c.reading));
+            }
+        } else {
+            for (auto& c : target.candidates) {
+                readings.push_back(std::move(c.reading));
+            }
+            // Collapse multiple unnamed Primary candidates (e.g. 1 BAS + 1 HFP) into a single Primary.
+            if (readings.size() > 1) {
+                bool all_primary = true;
+                for (const auto& r : readings) {
+                    if (r.role != BluetoothBatteryRole::Primary) {
+                        all_primary = false;
+                        break;
+                    }
+                }
+                if (all_primary) {
+                    const auto best_it = std::max_element(
+                        target.candidates.begin(),
+                        target.candidates.end(),
+                        [](const PnpBatteryCandidate& a, const PnpBatteryCandidate& b) {
+                            return a.updated_ft < b.updated_ft;
+                        });
+                    readings.clear();
+                    if (best_it != target.candidates.end()) {
+                        readings.push_back(best_it->reading);
+                    }
+                }
+            }
+        }
+
+        if (!readings.empty()) {
+            entry.batteries = std::move(readings);
+            SyncEntryBatterySummary(entry);
         }
     }
 }
@@ -1455,16 +1803,16 @@ void PopulateBluetoothComPorts(std::vector<BluetoothDeviceEntry>& entries) noexc
     return false;
 }
 
-[[nodiscard]] std::optional<uint8_t> QueryBleGattBatteryCached(
+[[nodiscard]] std::vector<BluetoothBatteryReading> QueryBleGattBatteriesCached(
     uint64_t address,
     const std::unordered_map<uint64_t, BluetoothLEDevice>& active_ble_devices) noexcept {
     if (address == 0) {
-        return std::nullopt;
+        return {};
     }
 
     BluetoothLEDevice ble_dev{nullptr};
     bool opened_temp = false;
-    std::optional<uint8_t> result;
+    std::vector<BluetoothBatteryReading> results;
 
     try {
         auto existing_it = active_ble_devices.find(address);
@@ -1475,7 +1823,7 @@ void PopulateBluetoothComPorts(std::vector<BluetoothDeviceEntry>& entries) noexc
             opened_temp = true;
         }
         if (!ble_dev) {
-            return std::nullopt;
+            return {};
         }
 
         // Strictly BluetoothCacheMode::Cached: never initiate over-the-air GATT links for battery
@@ -1487,34 +1835,141 @@ void PopulateBluetoothComPorts(std::vector<BluetoothDeviceEntry>& entries) noexc
                     if (!svc) {
                         continue;
                     }
-                    auto chr_res = svc.GetCharacteristicsForUuidAsync(
-                        GattCharacteristicUuids::BatteryLevel(), BluetoothCacheMode::Cached).get();
-                    if (!chr_res || chr_res.Status() != GattCommunicationStatus::Success) {
-                        continue;
-                    }
-                    const auto chars = chr_res.Characteristics();
-                    if (!chars) {
-                        continue;
-                    }
-                    for (const auto& chr : chars) {
-                        if (!chr) {
-                            continue;
-                        }
-                        auto read_res = chr.ReadValueAsync(BluetoothCacheMode::Cached).get();
-                        if (read_res && read_res.Status() == GattCommunicationStatus::Success) {
-                            const auto buf = read_res.Value();
-                            if (buf && buf.Length() >= 1) {
-                                auto reader = DataReader::FromBuffer(buf);
-                                const uint8_t pct = reader.ReadByte();
-                                if (pct <= 100u) {
-                                    result = pct;
-                                    break;
+
+                    // Standard BAS v1.1 Battery Level Status (0x2BED): charging & power flags
+                    BluetoothChargingState svc_charging = BluetoothChargingState::Unknown;
+                    std::optional<uint8_t> status_level_fallback;
+                    try {
+                        auto st_res = svc.GetCharacteristicsForUuidAsync(
+                            kGattBatteryLevelStatusUuid, BluetoothCacheMode::Cached).get();
+                        if (st_res && st_res.Status() == GattCommunicationStatus::Success) {
+                            if (const auto st_chars = st_res.Characteristics()) {
+                                for (const auto& st_chr : st_chars) {
+                                    if (!st_chr) {
+                                        continue;
+                                    }
+                                    auto rd = st_chr.ReadValueAsync(BluetoothCacheMode::Cached).get();
+                                    if (rd && rd.Status() == GattCommunicationStatus::Success) {
+                                        const auto buf = rd.Value();
+                                        if (buf && buf.Length() >= 3u) {
+                                            auto reader = DataReader::FromBuffer(buf);
+                                            const uint8_t flags = reader.ReadByte();
+                                            const uint8_t ps_lo = reader.ReadByte();
+                                            const uint8_t ps_hi = reader.ReadByte();
+                                            const uint16_t power_state =
+                                                static_cast<uint16_t>(ps_lo) |
+                                                (static_cast<uint16_t>(ps_hi) << 8);
+                                            const uint8_t wired = (power_state >> 2) & 0x03u;
+                                            const uint8_t wireless = (power_state >> 4) & 0x03u;
+                                            const uint8_t charge_state = (power_state >> 6) & 0x03u;
+                                            const bool ext_power = (wired == 1u) || (wireless == 1u);
+                                            if (charge_state == 1u) {
+                                                svc_charging = BluetoothChargingState::Charging;
+                                            } else if (charge_state == 2u || charge_state == 3u) {
+                                                svc_charging = ext_power
+                                                    ? BluetoothChargingState::Full
+                                                    : BluetoothChargingState::NotCharging;
+                                            }
+                                            // Optional fields: bit 0 = Identifier (2B), bit 1 = Battery Level (1B)
+                                            uint32_t need_bytes = 3u;
+                                            if ((flags & 0x01u) != 0) {
+                                                need_bytes += 2u;
+                                            }
+                                            if ((flags & 0x02u) != 0 && buf.Length() >= need_bytes + 1u) {
+                                                if ((flags & 0x01u) != 0) {
+                                                    (void)reader.ReadByte();
+                                                    (void)reader.ReadByte();
+                                                }
+                                                const uint8_t st_pct = reader.ReadByte();
+                                                if (st_pct <= 100u) {
+                                                    status_level_fallback = st_pct;
+                                                }
+                                            }
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
+                    } catch (...) {
                     }
-                    if (result.has_value()) {
-                        break;
+
+                    bool added_in_service = false;
+                    auto chr_res = svc.GetCharacteristicsForUuidAsync(
+                        GattCharacteristicUuids::BatteryLevel(), BluetoothCacheMode::Cached).get();
+                    if (chr_res && chr_res.Status() == GattCommunicationStatus::Success) {
+                        if (const auto chars = chr_res.Characteristics()) {
+                            for (const auto& chr : chars) {
+                                if (!chr) {
+                                    continue;
+                                }
+                                auto read_res = chr.ReadValueAsync(BluetoothCacheMode::Cached).get();
+                                if (!read_res || read_res.Status() != GattCommunicationStatus::Success) {
+                                    continue;
+                                }
+                                const auto buf = read_res.Value();
+                                if (!buf || buf.Length() < 1u) {
+                                    continue;
+                                }
+                                auto reader = DataReader::FromBuffer(buf);
+                                const uint8_t pct = reader.ReadByte();
+                                if (pct > 100u) {
+                                    continue;
+                                }
+
+                                BluetoothBatteryReading reading{};
+                                reading.percent = pct;
+                                reading.charging =
+                                    (svc_charging == BluetoothChargingState::Full && pct < 100u)
+                                        ? BluetoothChargingState::NotCharging
+                                        : svc_charging;
+
+                                // 1. Try Characteristic User Description (0x2901)
+                                bool role_resolved = false;
+                                try {
+                                    const std::wstring udesc(chr.UserDescription());
+                                    if (!TrimWideCopy(udesc).empty()) {
+                                        reading.role = InferBatteryRoleFromLabel(
+                                            udesc, reading.custom_label, true);
+                                        role_resolved = true;
+                                    }
+                                } catch (...) {
+                                }
+
+                                // 2. Fallback to Characteristic Presentation Format (0x2904)
+                                if (!role_resolved) {
+                                    try {
+                                        if (const auto fmts = chr.PresentationFormats()) {
+                                            for (const auto& fmt : fmts) {
+                                                if (!fmt) {
+                                                    continue;
+                                                }
+                                                if (auto role = InferBatteryRoleFromPresentationFormat(
+                                                        fmt.Namespace(),
+                                                        fmt.Description(),
+                                                        reading.custom_label)) {
+                                                    reading.role = *role;
+                                                    role_resolved = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    } catch (...) {
+                                    }
+                                }
+
+                                results.push_back(std::move(reading));
+                                added_in_service = true;
+                            }
+                        }
+                    }
+
+                    if (!added_in_service && status_level_fallback.has_value()) {
+                        BluetoothBatteryReading reading{};
+                        reading.role = BluetoothBatteryRole::Primary;
+                        reading.percent = *status_level_fallback;
+                        reading.charging = svc_charging;
+                        results.push_back(std::move(reading));
                     }
                 }
             }
@@ -1528,7 +1983,168 @@ void PopulateBluetoothComPorts(std::vector<BluetoothDeviceEntry>& entries) noexc
         } catch (...) {
         }
     }
+
+    // If multiple unnamed Primary batteries were discovered across BAS instances,
+    // preserve them as #1, #2, ... instead of losing instances.
+    if (results.size() > 1) {
+        size_t primary_count = 0;
+        for (const auto& r : results) {
+            if (r.role == BluetoothBatteryRole::Primary) {
+                ++primary_count;
+            }
+        }
+        if (primary_count > 1) {
+            uint32_t idx = 1;
+            for (auto& r : results) {
+                if (r.role == BluetoothBatteryRole::Primary) {
+                    r.role = BluetoothBatteryRole::Custom;
+                    r.custom_label = std::format(L"#{}", idx++);
+                }
+            }
+        }
+    }
+
+    NormalizeAndSortBatteries(results);
+    return results;
+}
+
+[[nodiscard]] GUID QueryAudioEndpointContainerId(IMMDevice* endpoint) noexcept;
+
+[[nodiscard]] std::wstring QueryAudioEndpointInstanceId(IMMDevice* endpoint) noexcept {
+    if (endpoint == nullptr) {
+        return {};
+    }
+    ComPtr<IPropertyStore> store;
+    if (FAILED(endpoint->OpenPropertyStore(STGM_READ, &store)) || !store) {
+        return {};
+    }
+    PROPVARIANT pv{};
+    ::PropVariantInit(&pv);
+    std::wstring result;
+    if (SUCCEEDED(store->GetValue(kPkeyDeviceInstanceId, &pv))) {
+        if (pv.vt == VT_LPWSTR && pv.pwszVal != nullptr) {
+            result = pv.pwszVal;
+        }
+        (void)::PropVariantClear(&pv);
+    }
     return result;
+}
+
+void PopulateBluetoothAudioProfiles(std::vector<BluetoothDeviceEntry>& devices) noexcept {
+    bool any_connected = false;
+    for (BluetoothDeviceEntry& d : devices) {
+        d.audio_profiles = BluetoothAudioProfileFlags::None;
+        if (d.is_paired && d.is_connected && !IsNullGuid(d.container_id)) {
+            any_connected = true;
+        }
+    }
+    if (!any_connected) {
+        return;
+    }
+
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(::CoCreateInstance(
+            __uuidof(MMDeviceEnumerator),
+            nullptr,
+            CLSCTX_ALL,
+            IID_PPV_ARGS(&enumerator))) ||
+        !enumerator) {
+        return;
+    }
+
+    ComPtr<IMMDeviceCollection> collection;
+    if (FAILED(enumerator->EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE, &collection)) || !collection) {
+        return;
+    }
+
+    UINT count = 0;
+    if (FAILED(collection->GetCount(&count)) || count == 0) {
+        return;
+    }
+
+    for (UINT i = 0; i < count; ++i) {
+        ComPtr<IMMDevice> dev;
+        if (FAILED(collection->Item(i, &dev)) || !dev) {
+            continue;
+        }
+
+        const GUID ep_cid = QueryAudioEndpointContainerId(dev.Get());
+        if (IsNullGuid(ep_cid)) {
+            continue;
+        }
+
+        BluetoothDeviceEntry* matched = nullptr;
+        for (BluetoothDeviceEntry& entry : devices) {
+            if (entry.is_paired && entry.is_connected &&
+                !IsNullGuid(entry.container_id) &&
+                ::IsEqualGUID(entry.container_id, ep_cid)) {
+                matched = &entry;
+                break;
+            }
+        }
+        if (matched == nullptr) {
+            continue;
+        }
+
+        EDataFlow flow = eRender;
+        {
+            ComPtr<IMMEndpoint> ep;
+            if (SUCCEEDED(dev.As(&ep)) && ep) {
+                (void)ep->GetDataFlow(&flow);
+            }
+        }
+
+        BluetoothAudioProfileFlags ep_flags = BluetoothAudioProfileFlags::None;
+        const std::wstring ep_inst_id = QueryAudioEndpointInstanceId(dev.Get());
+        if (!ep_inst_id.empty()) {
+            DEVINST ep_node = 0;
+            if (::CM_Locate_DevNodeW(
+                    &ep_node,
+                    const_cast<DEVINSTID_W>(ep_inst_id.c_str()),
+                    CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) {
+                DEVINST parent_node = 0;
+                if (::CM_Get_Parent(&parent_node, ep_node, 0) == CR_SUCCESS) {
+                    const std::wstring parent_svc =
+                        QueryDevNodeWideStringProperty(parent_node, kDevPkeyDeviceService);
+                    const std::wstring parent_enum =
+                        QueryDevNodeWideStringProperty(parent_node, kDevPkeyDeviceEnumeratorName);
+                    wchar_t parent_id_buf[512]{};
+                    std::wstring_view parent_id;
+                    if (::CM_Get_Device_IDW(parent_node, parent_id_buf, 512, 0) == CR_SUCCESS) {
+                        parent_id = parent_id_buf;
+                    }
+
+                    if (ContainsCaseInsensitive(parent_svc, L"BthLE") ||
+                        ContainsCaseInsensitive(parent_svc, L"LEAudio") ||
+                        ContainsCaseInsensitive(parent_enum, L"BTHLE") ||
+                        ContainsCaseInsensitive(parent_id, L"0000184e") ||
+                        ContainsCaseInsensitive(parent_id, L"00001850") ||
+                        ContainsCaseInsensitive(parent_id, L"00001855")) {
+                        ep_flags |= BluetoothAudioProfileFlags::LeAudio;
+                        ep_flags |= (flow == eCapture)
+                            ? BluetoothAudioProfileFlags::Voice
+                            : BluetoothAudioProfileFlags::Music;
+                    } else if (ContainsCaseInsensitive(parent_svc, L"BthA2dp") ||
+                               ContainsCaseInsensitive(parent_id, L"0000110b") ||
+                               ContainsCaseInsensitive(parent_id, L"0000110a")) {
+                        ep_flags |= BluetoothAudioProfileFlags::Music;
+                    } else if (ContainsCaseInsensitive(parent_svc, L"BthHFAud") ||
+                               ContainsCaseInsensitive(parent_enum, L"BTHHFENUM") ||
+                               ContainsCaseInsensitive(parent_id, L"0000111e") ||
+                               ContainsCaseInsensitive(parent_id, L"00001108")) {
+                        ep_flags |= BluetoothAudioProfileFlags::Voice;
+                    }
+                }
+            }
+        }
+
+        if (ep_flags == BluetoothAudioProfileFlags::None) {
+            ep_flags |= (flow == eCapture)
+                ? BluetoothAudioProfileFlags::Voice
+                : BluetoothAudioProfileFlags::Music;
+        }
+        matched->audio_profiles |= ep_flags;
+    }
 }
 
 [[nodiscard]] GUID QueryAudioEndpointContainerId(IMMDevice* endpoint) noexcept {
@@ -1781,6 +2397,8 @@ void PopulateBluetoothComPorts(std::vector<BluetoothDeviceEntry>& entries) noexc
             a[i].has_ble != b[i].has_ble ||
             a[i].category != b[i].category ||
             a[i].battery_percent != b[i].battery_percent ||
+            a[i].batteries != b[i].batteries ||
+            a[i].audio_profiles != b[i].audio_profiles ||
             a[i].rssi != b[i].rssi ||
             a[i].com_ports != b[i].com_ports) {
             return false;
@@ -1902,7 +2520,8 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
     };
 
     struct CachedBattery {
-        uint8_t percent = 0;
+        std::optional<uint8_t> percent;
+        std::vector<BluetoothBatteryReading> batteries;
         std::chrono::steady_clock::time_point updated_at{};
     };
 
@@ -3383,6 +4002,7 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
         for (BluetoothDeviceEntry& d : out) {
             if (!d.is_connected || d.IsHostPeer()) {
                 d.battery_percent.reset();
+                d.batteries.clear();
                 battery_cache_.erase(d.id);
                 if (d.address != 0) {
                     gatt_battery_attempt_.erase(d.address);
@@ -3391,6 +4011,7 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
             }
             if (!d.is_paired) {
                 d.battery_percent.reset();
+                d.batteries.clear();
                 continue;
             }
 
@@ -3398,14 +4019,18 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
             if (!allow_expensive_battery_io) {
                 if (cache_it != battery_cache_.end()) {
                     d.battery_percent = cache_it->second.percent;
+                    d.batteries = cache_it->second.batteries;
                 } else {
                     d.battery_percent.reset();
+                    d.batteries.clear();
                 }
             } else if (cache_it != battery_cache_.end() &&
                        (now - cache_it->second.updated_at) < kBatteryCacheTtl) {
                 d.battery_percent = cache_it->second.percent;
+                d.batteries = cache_it->second.batteries;
             } else {
                 d.battery_percent.reset();
+                d.batteries.clear();
                 any_connected_needs_query = true;
             }
         }
@@ -3416,39 +4041,59 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
             for (BluetoothDeviceEntry& d : out) {
                 if (!d.is_connected || !d.is_paired || d.IsHostPeer()) {
                     d.battery_percent.reset();
-                    continue;
-                }
-                if (d.battery_percent.has_value()) {
-                    battery_cache_[d.id] = CachedBattery{*d.battery_percent, now};
+                    d.batteries.clear();
                     continue;
                 }
                 if (stop_requested_.load(std::memory_order_acquire)) {
                     break;
                 }
 
-                auto cache_it = battery_cache_.find(d.id);
-                if (d.address != 0 && HasBleAepForDevice(d)) {
+                // For BLE-capable devices, also check strictly-cached GATT BAS v1.0/v1.1
+                // so multi-battery peripherals (split keyboards / dual-battery) and charging
+                // status (0x2BED) upgrade single-value PnP readings without radio wakeups.
+                const bool pnp_already_multi = d.batteries.size() > 1;
+                if (!pnp_already_multi && d.address != 0 && HasBleAepForDevice(d)) {
                     auto gatt_it = gatt_battery_attempt_.find(d.address);
                     if (gatt_it == gatt_battery_attempt_.end() ||
                         (now - gatt_it->second) >= kBatteryCacheTtl) {
                         gatt_battery_attempt_[d.address] = now;
-                        const auto queried = QueryBleGattBatteryCached(
+                        auto gatt_readings = QueryBleGattBatteriesCached(
                             d.address, active_ble_devices_);
-                        if (queried.has_value()) {
-                            d.battery_percent = *queried;
-                            battery_cache_[d.id] = CachedBattery{*queried, now};
-                            continue;
+                        if (!gatt_readings.empty()) {
+                            const bool gatt_richer =
+                                d.batteries.empty() ||
+                                gatt_readings.size() > d.batteries.size() ||
+                                std::any_of(
+                                    gatt_readings.begin(),
+                                    gatt_readings.end(),
+                                    [](const BluetoothBatteryReading& r) {
+                                        return r.charging != BluetoothChargingState::Unknown ||
+                                               r.role != BluetoothBatteryRole::Primary;
+                                    });
+                            if (gatt_richer) {
+                                d.batteries = std::move(gatt_readings);
+                                SyncEntryBatterySummary(d);
+                            }
                         }
                     }
                 }
 
+                if (d.battery_percent.has_value() || !d.batteries.empty()) {
+                    SyncEntryBatterySummary(d);
+                    battery_cache_[d.id] = CachedBattery{d.battery_percent, d.batteries, now};
+                    continue;
+                }
+
+                auto cache_it = battery_cache_.find(d.id);
                 if (cache_it != battery_cache_.end()) {
                     d.battery_percent = cache_it->second.percent;
+                    d.batteries = cache_it->second.batteries;
                     cache_it->second.updated_at = now;
                 }
             }
         }
 
+        PopulateBluetoothAudioProfiles(out);
         PopulateBluetoothComPorts(out);
 
         std::sort(out.begin(), out.end(), [](const BluetoothDeviceEntry& a, const BluetoothDeviceEntry& b) {
@@ -3474,22 +4119,35 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
     static void PopulateConnectionSummary(BluetoothSnapshot& snap) {
         snap.connected_count = 0;
         snap.primary_connected_name.clear();
-        std::wstring first_connected_name;
+        snap.primary_connected_battery_percent.reset();
+        snap.primary_connected_charging = false;
+        snap.primary_connected_audio_profiles = BluetoothAudioProfileFlags::None;
+        snap.primary_connected_batteries.clear();
+
+        const BluetoothDeviceEntry* first_connected = nullptr;
+        const BluetoothDeviceEntry* primary_audio = nullptr;
 
         for (const BluetoothDeviceEntry& d : snap.devices) {
             if (d.is_paired && d.is_connected) {
                 ++snap.connected_count;
-                if (first_connected_name.empty()) {
-                    first_connected_name = d.name;
+                if (first_connected == nullptr) {
+                    first_connected = &d;
                 }
-                if (snap.primary_connected_name.empty() &&
+                if (primary_audio == nullptr &&
                     d.category == BluetoothDeviceCategory::Audio) {
-                    snap.primary_connected_name = d.name;
+                    primary_audio = &d;
                 }
             }
         }
-        if (snap.primary_connected_name.empty()) {
-            snap.primary_connected_name = std::move(first_connected_name);
+
+        const BluetoothDeviceEntry* primary =
+            (primary_audio != nullptr) ? primary_audio : first_connected;
+        if (primary != nullptr) {
+            snap.primary_connected_name = primary->name;
+            snap.primary_connected_battery_percent = primary->ResolveSummaryBatteryPercent();
+            snap.primary_connected_charging = primary->IsAnyBatteryCharging();
+            snap.primary_connected_audio_profiles = primary->audio_profiles;
+            snap.primary_connected_batteries = primary->batteries;
         }
         snap.connected = (snap.connected_count > 0);
     }
@@ -3665,6 +4323,10 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
                     s.connected = false;
                     s.connected_count = 0;
                     s.primary_connected_name.clear();
+                    s.primary_connected_battery_percent.reset();
+                    s.primary_connected_charging = false;
+                    s.primary_connected_audio_profiles = BluetoothAudioProfileFlags::None;
+                    s.primary_connected_batteries.clear();
                     s.pairing_prompt = {};
                     s.devices.clear();
                     return changed;

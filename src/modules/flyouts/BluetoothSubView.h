@@ -37,6 +37,7 @@ public:
     inline static constexpr float kHorizontalPaddingDip = 16.0f;
     inline static constexpr float kCollapsedRowHeightDip = 56.0f;
     inline static constexpr float kExpandedRowHeightDip = 96.0f;
+    inline static constexpr float kExpandedMultiBatteryRowHeightDip = 124.0f;
     inline static constexpr float kRowGapDip = 6.0f;
     inline static constexpr float kDetailsHeaderCardHeightDip = 56.0f;
     inline static constexpr float kDetailDividerHeightDip = 10.0f;
@@ -128,8 +129,17 @@ private:
     [[nodiscard]] std::optional<size_t> HitTestDeviceRow(PointF local_pt) const noexcept;
     [[nodiscard]] std::optional<size_t> HitTestDetailRow(PointF local_pt) const noexcept;
     [[nodiscard]] static FluentIconGlyph SelectCategoryGlyph(BluetoothDeviceCategory cat) noexcept;
-    [[nodiscard]] static FluentIconGlyph SelectPeripheralBatteryGlyph(uint8_t battery_percent) noexcept;
+    [[nodiscard]] static FluentIconGlyph SelectPeripheralBatteryGlyph(
+        uint8_t battery_percent,
+        bool is_charging = false) noexcept;
     [[nodiscard]] static std::wstring_view ResolveCategoryLabel(BluetoothDeviceCategory cat) noexcept;
+    [[nodiscard]] static std::wstring_view ResolveConnectedStatusLabel(const BluetoothDeviceEntry& dev) noexcept;
+    [[nodiscard]] static std::wstring_view ResolveAudioProfileDetailLabel(const BluetoothDeviceEntry& dev) noexcept;
+    [[nodiscard]] static std::wstring ResolveBatteryRoleShortLabel(const BluetoothBatteryReading& reading);
+    [[nodiscard]] static std::wstring ResolveBatteryRoleDetailLabel(const BluetoothBatteryReading& reading);
+    [[nodiscard]] static std::wstring FormatBatteryValueWithCharging(const BluetoothBatteryReading& reading);
+    [[nodiscard]] static std::wstring FormatMultiBatterySummary(
+        const std::vector<BluetoothBatteryReading>& batteries);
     [[nodiscard]] static std::wstring_view ResolveTransportModeLabel(const BluetoothDeviceEntry& dev) noexcept;
     [[nodiscard]] static std::wstring FormatBluetoothAddress(uint64_t address);
 
