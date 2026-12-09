@@ -29,6 +29,35 @@ struct DefenderQuarantineItem {
     std::wstring quarantine_time_utc;
 };
 
+enum class SecurityHealthPillar : uint8_t {
+    Unknown = 0,
+    VirusAndThreat = 1,
+    FirewallAndNetwork = 2,
+    DevicePerformance = 3,
+    AppAndBrowser = 4,
+    AccountProtection = 5,
+    DeviceSecurity = 6,
+    DataProtection = 7,
+    OsProtection = 8,
+    WebProtection = 9,
+    PuaProtection = 10,
+};
+
+enum class SecurityHealthSeverity : uint8_t {
+    Unknown = 0,
+    Healthy = 1,
+    Info = 2,
+    Warning = 3,
+    Error = 4,
+};
+
+struct SecurityHealthAlert {
+    SecurityHealthPillar pillar = SecurityHealthPillar::Unknown;
+    SecurityHealthSeverity severity = SecurityHealthSeverity::Warning;
+    uint32_t status_code = 0;  // Native SecurityHealthService status code (e.g. 2004 = Hardware_HVCI_Off)
+    bool dismissible = false;  // True when native Shield Broker supports DismissWarningState(status_code)
+};
+
 struct DefenderStatusSnapshot {
     bool available = false;
     bool query_succeeded = false;
@@ -63,6 +92,11 @@ struct DefenderStatusSnapshot {
 
     // From MSFT_MpThreat + MSFT_MpThreatDetection (readable at Medium-IL)
     std::vector<DefenderThreatRecord> recent_threats;
+
+    // From Windows SecurityHealthService COM brokers (same source as SecurityHealthSystray.exe)
+    bool security_health_queried = false;
+    SecurityHealthSeverity overall_security_health = SecurityHealthSeverity::Unknown;
+    std::vector<SecurityHealthAlert> security_health_alerts;
 };
 
 struct DefenderAdminSnapshot {
@@ -111,6 +145,13 @@ enum class DefenderExclusionKind : uint8_t {
 [[nodiscard]] DefenderOpResult RunDefenderFullScan() noexcept;
 [[nodiscard]] DefenderOpResult RunDefenderCustomScan(const std::wstring& target_path) noexcept;
 [[nodiscard]] DefenderOpResult RunDefenderSignatureUpdate() noexcept;
+
+// Medium-IL (no UAC) native dismissal of a Windows SecurityHealthService warning
+// (DeviceSecurity / AccountProtection). Persists in SecurityHealthService and updates
+// SecurityHealthSystray.exe immediately via IDashboardSink.
+[[nodiscard]] DefenderOpResult DismissSecurityHealthAlert(
+    SecurityHealthPillar pillar,
+    uint32_t status_code) noexcept;
 
 // Elevated operations (auto-elevates via one-shot `LiteShell.Host.exe --defender-op ...` when non-admin).
 [[nodiscard]] DefenderAdminSnapshot QueryDefenderAdminSnapshotElevated() noexcept;

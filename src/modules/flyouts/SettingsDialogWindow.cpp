@@ -743,6 +743,7 @@ public:
         float progress_ratio = -1.0f;
         bool exclude_from_unified_width = false;
         bool stack_header_buttons = false;
+        uint8_t alert_tone = 0;  // 0=Normal row, 1=Warning glyph, 2=Error glyph
     };
 
     struct HitTarget {
@@ -3711,6 +3712,273 @@ private:
                 default: return TrZhEn(L"默认", L"Default");
             }
         };
+
+        // --------------------------------------------------------------------
+        // Top InfoBar: Active Windows Security status alerts (same source as systray icon)
+        // Rendered as a standalone top status banner without a settings section header.
+        // --------------------------------------------------------------------
+        if (!st.security_health_alerts.empty()) {
+            auto format_pillar_name = [](os::SecurityHealthPillar pillar) -> std::wstring_view {
+                using P = os::SecurityHealthPillar;
+                switch (pillar) {
+                    case P::VirusAndThreat:     return TrZhEn(L"病毒与威胁防护", L"Virus & threat");
+                    case P::FirewallAndNetwork: return TrZhEn(L"防火墙与网络", L"Firewall & network");
+                    case P::DevicePerformance:  return TrZhEn(L"设备性能与运行状况", L"Device performance");
+                    case P::AppAndBrowser:      return TrZhEn(L"应用和浏览器控制", L"App & browser control");
+                    case P::AccountProtection:  return TrZhEn(L"账户保护", L"Account protection");
+                    case P::DeviceSecurity:     return TrZhEn(L"设备安全性", L"Device security");
+                    case P::DataProtection:     return TrZhEn(L"数据保护", L"Data protection");
+                    case P::OsProtection:       return TrZhEn(L"系统保护", L"OS protection");
+                    case P::WebProtection:      return TrZhEn(L"网页保护", L"Web protection");
+                    case P::PuaProtection:      return TrZhEn(L"应用保护", L"App protection");
+                    default:                    return TrZhEn(L"Windows 安全中心", L"Windows Security");
+                }
+            };
+
+            auto describe_alert = [&](const os::SecurityHealthAlert& alert,
+                                      std::wstring& out_title,
+                                      std::wstring& out_detail) {
+                const std::wstring_view pillar_name = format_pillar_name(alert.pillar);
+                std::wstring_view sub_view;
+                switch (alert.status_code) {
+                    // Device Security (HardwareShield)
+                    case 2004:
+                        out_title = std::wstring(TrZhEn(L"内存完整性已关闭", L"Memory integrity is off"));
+                        sub_view = TrZhEn(L"内核隔离未启用", L"Core isolation");
+                        break;
+                    case 2038:
+                        out_title = std::wstring(TrZhEn(L"内核堆栈保护已关闭", L"Hardware stack protection is off"));
+                        sub_view = TrZhEn(L"内核隔离未启用", L"Core isolation");
+                        break;
+                    case 2030:
+                        out_title = std::wstring(TrZhEn(L"内核隔离保护已关闭", L"Core isolation is off"));
+                        sub_view = TrZhEn(L"多项保护未启用", L"Multiple features off");
+                        break;
+                    case 2032:
+                        out_title = std::wstring(TrZhEn(L"本地安全机构保护已关闭", L"LSA protection is off"));
+                        sub_view = TrZhEn(L"内核隔离未启用", L"Core isolation");
+                        break;
+                    case 2000:
+                        out_title = std::wstring(TrZhEn(L"安全启动已关闭", L"Secure Boot is off"));
+                        sub_view = TrZhEn(L"UEFI 安全启动未启用", L"UEFI Secure Boot");
+                        break;
+                    case 2048:
+                    case 2049:
+                    case 2052:
+                    case 2054:
+                    case 2059:
+                    case 2060:
+                        out_title = std::wstring(TrZhEn(L"安全启动状态异常", L"Secure Boot needs attention"));
+                        sub_view = TrZhEn(L"证书或固件更新警告", L"Certificate or firmware");
+                        break;
+                    case 2009:
+                    case 2037:
+                        out_title = std::wstring(TrZhEn(L"设备加密建议", L"Device encryption"));
+                        sub_view = TrZhEn(L"建议备份恢复密钥", L"Backup recovery key");
+                        break;
+                    case 2024:
+                    case 2042:
+                        out_title = std::wstring(TrZhEn(L"安全处理器 (TPM) 异常", L"TPM needs attention"));
+                        sub_view = TrZhEn(L"安全芯片状态警告", L"Security processor");
+                        break;
+                    case 2026:
+                        out_title = std::wstring(TrZhEn(L"固件保护已关闭", L"Firmware protection is off"));
+                        sub_view = TrZhEn(L"System Guard 未启用", L"System Guard");
+                        break;
+                    case 2014:
+                    case 2016:
+                    case 2018:
+                    case 2020:
+                        out_title = std::wstring(TrZhEn(L"平台完整性异常", L"Platform resiliency alert"));
+                        sub_view = TrZhEn(L"硬件启动状态警告", L"Boot health warning");
+                        break;
+
+                    // Account Protection
+                    case 104:
+                        out_title = std::wstring(TrZhEn(L"未登录 Microsoft 账户", L"Sign in with Microsoft account"));
+                        sub_view = TrZhEn(L"系统账户建议", L"Account suggestion");
+                        break;
+                    case 110:
+                        out_title = std::wstring(TrZhEn(L"Microsoft 账户待验证", L"Verify Microsoft account"));
+                        sub_view = TrZhEn(L"账户身份验证提醒", L"Verification needed");
+                        break;
+                    case 113:
+                        out_title = std::wstring(TrZhEn(L"建议设置 Windows Hello", L"Set up Windows Hello"));
+                        sub_view = TrZhEn(L"快捷登录建议", L"Sign-in suggestion");
+                        break;
+                    case 117:
+                    case 118:
+                    case 119:
+                        out_title = std::wstring(TrZhEn(L"Windows Hello 异常", L"Windows Hello needs attention"));
+                        sub_view = TrZhEn(L"登录选项需处理", L"Sign-in options");
+                        break;
+
+                    // Virus & Threat Protection / PUA
+                    case 4:
+                    case 5:
+                        out_title = std::wstring(TrZhEn(L"Defender 服务异常", L"Defender service stopped"));
+                        sub_view = TrZhEn(L"防护引擎不可用", L"Engine unavailable");
+                        break;
+                    case 6:
+                    case 22:
+                        out_title = std::wstring(TrZhEn(L"检测到活跃威胁", L"Active threats detected"));
+                        sub_view = TrZhEn(L"请在下方隔离区处理", L"Review in quarantine below");
+                        break;
+                    case 7:
+                        out_title = std::wstring(TrZhEn(L"实时保护已关闭", L"Real-time protection is off"));
+                        sub_view = TrZhEn(L"可在下方设置中开启", L"Re-enable below");
+                        break;
+                    case 8:
+                    case 13:
+                    case 14:
+                        out_title = std::wstring(TrZhEn(L"建议执行病毒扫描", L"Virus scan recommended"));
+                        sub_view = TrZhEn(L"定期安全检查", L"Scan due");
+                        break;
+                    case 9:
+                    case 137:
+                        out_title = std::wstring(TrZhEn(L"需要重启设备", L"Restart required"));
+                        sub_view = TrZhEn(L"重启以完成安全操作", L"Finish security actions");
+                        break;
+                    case 11:
+                    case 12:
+                    case 18:
+                        out_title = std::wstring(TrZhEn(L"病毒定义库已过期", L"Definitions out of date"));
+                        sub_view = TrZhEn(L"建议更新定义库", L"Update recommended");
+                        break;
+                    case 15:
+                        out_title = std::wstring(TrZhEn(L"云保护已关闭", L"Cloud protection is off"));
+                        sub_view = TrZhEn(L"可在下方设置中开启", L"Re-enable below");
+                        break;
+                    case 16:
+                        out_title = std::wstring(TrZhEn(L"自动样本提交已关闭", L"Sample submission is off"));
+                        sub_view = TrZhEn(L"可在下方设置中调整", L"Adjust below");
+                        break;
+                    case 17:
+                        out_title = std::wstring(TrZhEn(L"防篡改保护已关闭", L"Tamper protection is off"));
+                        sub_view = TrZhEn(L"安全保护未启用", L"Protection disabled");
+                        break;
+                    case 21:
+                        out_title = std::wstring(TrZhEn(L"PUA 拦截已关闭", L"PUA blocking is off"));
+                        sub_view = TrZhEn(L"可在下方设置中开启", L"Re-enable below");
+                        break;
+
+                    // Firewall & Network
+                    case 25:
+                    case 26:
+                    case 28:
+                    case 29:
+                    case 30:
+                    case 31:
+                        out_title = std::wstring(TrZhEn(L"Windows 防火墙已关闭", L"Windows Firewall is off"));
+                        sub_view = TrZhEn(L"部分网络防护未启用", L"Profile disabled");
+                        break;
+
+                    // App & Browser Control
+                    case 47:
+                    case 48:
+                    case 49:
+                    case 50:
+                        out_title = std::wstring(TrZhEn(L"SmartScreen 保护已关闭", L"SmartScreen is off"));
+                        sub_view = TrZhEn(L"基于声誉的保护未开启", L"Reputation protection");
+                        break;
+
+                    // Device Performance & Health
+                    case 36:
+                    case 37:
+                        out_title = std::wstring(TrZhEn(L"存储健康状态警告", L"Storage health alert"));
+                        sub_view = TrZhEn(L"磁盘空间或状态异常", L"Low space or issue");
+                        break;
+                    case 39:
+                    case 40:
+                        out_title = std::wstring(TrZhEn(L"电池续航设置建议", L"Battery life suggestion"));
+                        sub_view = TrZhEn(L"亮度或睡眠超时建议", L"Power settings");
+                        break;
+                    case 41:
+                    case 42:
+                        out_title = std::wstring(TrZhEn(L"设备驱动程序异常", L"Device driver issue"));
+                        sub_view = TrZhEn(L"驱动异常或待更新", L"Update or repair driver");
+                        break;
+                    case 43:
+                        out_title = std::wstring(TrZhEn(L"应用可靠性警告", L"App reliability alert"));
+                        sub_view = TrZhEn(L"近期存在应用异常", L"Recent app errors");
+                        break;
+                    case 44:
+                        out_title = std::wstring(TrZhEn(L"Windows 时间服务已禁用", L"Time service disabled"));
+                        sub_view = TrZhEn(L"时间同步未启用", L"Time sync off");
+                        break;
+
+                    // Data Protection (OneDrive)
+                    case 132:
+                    case 133:
+                        out_title = std::wstring(TrZhEn(L"勒索软件恢复建议", L"Ransomware data recovery"));
+                        sub_view = TrZhEn(L"建议启用 OneDrive 备份", L"OneDrive backup");
+                        break;
+
+                    default:
+                        out_title = I18n::IsEnglish()
+                            ? std::format(L"{} alert", pillar_name)
+                            : ZhUiStr(std::format(L"{} 存在警告", pillar_name));
+                        out_detail = I18n::IsEnglish()
+                            ? std::format(L"Status #{}", alert.status_code)
+                            : ZhUiStr(std::format(L"状态码 #{}", alert.status_code));
+                        return;
+                }
+
+                out_detail = I18n::IsEnglish()
+                    ? std::format(L"{} · {}", pillar_name, sub_view)
+                    : ZhUiStr(std::format(L"{} · {}", pillar_name, sub_view));
+            };
+
+            for (const auto& alert : st.security_health_alerts) {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.height_dip = kCardRowTallHeightDip;
+                r.exclude_from_unified_width = true;
+                r.alert_tone = (alert.severity == os::SecurityHealthSeverity::Error) ? 2u : 1u;
+                describe_alert(alert, r.title, r.subtitle);
+
+                if (alert.dismissible) {
+                    InlineActionBtn dismiss_btn{};
+                    dismiss_btn.label = std::wstring(TrZhEn(L"忽略", L"Dismiss"));
+                    dismiss_btn.enabled = !owner_->defender_op_busy_;
+                    const auto pillar = alert.pillar;
+                    const uint32_t code = alert.status_code;
+                    dismiss_btn.on_click = [this, pillar, code](const RectI&) {
+                        if (owner_) {
+                            owner_->DismissSecurityHealthAlertAsync(pillar, code);
+                        }
+                    };
+                    r.buttons.push_back(std::move(dismiss_btn));
+                } else if (alert.pillar == os::SecurityHealthPillar::FirewallAndNetwork) {
+                    InlineActionBtn fw_btn{};
+                    fw_btn.label = std::wstring(TrZhEn(L"打开防火墙", L"Open Firewall"));
+                    fw_btn.on_click = [this](const RectI&) {
+                        if (owner_) owner_->LaunchWindowsFirewallCpl();
+                    };
+                    r.buttons.push_back(std::move(fw_btn));
+                } else if (alert.pillar == os::SecurityHealthPillar::VirusAndThreat &&
+                           (alert.status_code == 11u || alert.status_code == 12u || alert.status_code == 18u)) {
+                    InlineActionBtn upd_btn{};
+                    upd_btn.label = std::wstring(TrZhEn(L"更新病毒库", L"Update definitions"));
+                    upd_btn.enabled = !busy;
+                    upd_btn.on_click = [this](const RectI&) {
+                        if (owner_) owner_->RunDefenderSignatureUpdateAsync();
+                    };
+                    r.buttons.push_back(std::move(upd_btn));
+                } else if (alert.pillar == os::SecurityHealthPillar::VirusAndThreat &&
+                           (alert.status_code == 8u || alert.status_code == 13u || alert.status_code == 14u)) {
+                    InlineActionBtn scan_btn{};
+                    scan_btn.label = std::wstring(TrZhEn(L"快速扫描", L"Quick scan"));
+                    scan_btn.enabled = !busy;
+                    scan_btn.on_click = [this](const RectI&) {
+                        if (owner_) owner_->RunDefenderScanAsync(1);
+                    };
+                    r.buttons.push_back(std::move(scan_btn));
+                }
+
+                rows_.push_back(std::move(r));
+            }
+        }
 
         // --------------------------------------------------------------------
         // Group 1: Protection overview & on-demand scans
@@ -8281,15 +8549,13 @@ private:
                 const float g_top = oy + rows_[idx].top_dip;
                 const float g_bot = oy + rows_[end_idx].top_dip + rows_[end_idx].height_dip;
                 if (g_bot > vp.top && g_top < vp.bottom && card_br) {
+                    const D2D1_RECT_F group_rc = D2D1::RectF(card_left, g_top, card_right, g_bot);
                     if (under_modal) {
-                        ctx.dc->FillRectangle(D2D1::RectF(card_left, g_top, card_right, g_bot), card_br);
+                        ctx.dc->FillRectangle(group_rc, card_br);
                     } else {
-                        ctx.dc->FillRoundedRectangle(
-                            D2D1::RoundedRect(
-                                D2D1::RectF(card_left, g_top, card_right, g_bot),
-                                kCardRadiusDip,
-                                kCardRadiusDip),
-                            card_br);
+                        const D2D1_ROUNDED_RECT group_rr =
+                            D2D1::RoundedRect(group_rc, kCardRadiusDip, kCardRadiusDip);
+                        ctx.dc->FillRoundedRectangle(group_rr, card_br);
                     }
                 }
                 idx = end_idx + 1;
@@ -8721,6 +8987,12 @@ private:
                     hov_cb,
                     row.enabled ? 1.0f : 0.45f);
                 text_x = card_left + 42.0f;
+            } else if (row.alert_tone != 0u) {
+                const RectF icon_rc = RectF::FromXYWH(card_left + 14.0f, row_top, 18.0f, row.height_dip);
+                const core::ThemeBrushRole icon_role =
+                    (row.alert_tone == 2u) ? core::ThemeBrushRole::Danger : core::ThemeBrushRole::Warning;
+                ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::Warning, icon_rc, icon_role, 15.0f);
+                text_x = card_left + 40.0f;
             }
             const float avail_text_w = (std::max)(40.0f, right_ctrl_left - text_x);
             auto* text_dis = row.enabled ? nullptr : ctx.brushes->GetBrush(core::ThemeBrushRole::TextDisabled);
@@ -8771,6 +9043,7 @@ private:
                         title_max_w,
                         title_h,
                         true)) {
+                    tlayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                     tlayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, title_y), tlayout.Get(), row_title_br);
                     DWRITE_TEXT_METRICS tm{};
@@ -12019,6 +12292,67 @@ void SettingsDialogWindow::SetDefenderPreferenceAsync(
                     }
                 });
             });
+    }
+}
+
+void SettingsDialogWindow::DismissSecurityHealthAlertAsync(
+    os::SecurityHealthPillar pillar,
+    uint32_t status_code) {
+    if (defender_op_busy_) {
+        return;
+    }
+    defender_op_busy_ = true;
+    if (root_widget_ && active_tab_ == NavTab::Security) {
+        root_widget_->RebuildRows();
+    }
+
+    if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+        std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+        auto* bus = ctx_.eventBus;
+        ctx_.threadPool->SubmitMta([this, weak_alive, bus, pillar, status_code]() {
+            os::DefenderOpResult res = os::DismissSecurityHealthAlert(pillar, status_code);
+            bus->PostCallbackToMainThread(
+                [this, weak_alive, pillar, status_code, res = std::move(res)]() {
+                    auto guard = weak_alive.lock();
+                    if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    defender_op_busy_ = false;
+                    if (res.ok) {
+                        auto& alerts = defender_status_.security_health_alerts;
+                        alerts.erase(
+                            std::remove_if(
+                                alerts.begin(),
+                                alerts.end(),
+                                [pillar, status_code](const os::SecurityHealthAlert& a) {
+                                    return a.pillar == pillar && a.status_code == status_code;
+                                }),
+                            alerts.end());
+                        ShowToastInfo(std::wstring(TrZhEn(
+                            L"已忽略该安全提醒",
+                            L"Security alert dismissed")));
+                        if (root_widget_ && active_tab_ == NavTab::Security) {
+                            root_widget_->RebuildRows();
+                        }
+                        RefreshDefenderStatusAsync();
+                    } else if (!res.user_cancelled) {
+                        ShowToastWarning(std::wstring(TrZhEn(
+                            L"忽略安全提醒失败",
+                            L"Failed to dismiss security alert")));
+                        if (root_widget_ && active_tab_ == NavTab::Security) {
+                            root_widget_->RebuildRows();
+                        }
+                    } else if (root_widget_ && active_tab_ == NavTab::Security) {
+                        root_widget_->RebuildRows();
+                    }
+                });
+        });
+    } else {
+        const os::DefenderOpResult res = os::DismissSecurityHealthAlert(pillar, status_code);
+        defender_op_busy_ = false;
+        if (res.ok) {
+            RefreshDefenderStatusAsync();
+        }
     }
 }
 

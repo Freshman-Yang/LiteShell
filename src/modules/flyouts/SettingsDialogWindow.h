@@ -190,6 +190,7 @@ private:
     void BrowseAndAddDefenderExclusion(bool pick_folder);
     void RemoveDefenderExclusionAsync(os::DefenderExclusionKind kind, std::wstring value);
     void SetDefenderPreferenceAsync(std::wstring pref_key, int32_t value, std::wstring display_label);
+    void DismissSecurityHealthAlertAsync(os::SecurityHealthPillar pillar, uint32_t status_code);
     void LaunchWindowsFirewallCpl();
 
     // Windows Update tab async operations & modal confirmations
