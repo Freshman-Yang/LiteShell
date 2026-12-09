@@ -4663,7 +4663,9 @@ private:
         const auto& cat = owner_->wu_catalog_;
         const bool busy = owner_->wu_scanning_online_ || owner_->wu_installing_ || owner_->wu_op_busy_;
         const bool reboot_pending =
-            (pol.pending_reboot != os::PendingUpdateRebootState::None) || cat.wua_reboot_required;
+            (pol.pending_reboot != os::PendingUpdateRebootState::None) ||
+            cat.wua_reboot_required ||
+            !cat.pending_reboot_updates.empty();
 
         auto format_size = [](uint64_t bytes) -> std::wstring {
             if (bytes == 0) {
@@ -4709,7 +4711,30 @@ private:
             r.kind = RowKind::ActionPair;
             r.title = std::wstring(TrZhEn(L"需要重启以完成更新", L"Restart required"));
             r.badge_text = std::wstring(TrZhEn(L"待重启", L"Pending"));
-            r.height_dip = kCardRowCompactHeightDip;
+            if (!cat.pending_reboot_updates.empty()) {
+                std::wstring joined;
+                const size_t show_cnt = (std::min<size_t>)(cat.pending_reboot_updates.size(), 3u);
+                for (size_t i = 0; i < show_cnt; ++i) {
+                    if (i > 0) {
+                        joined += I18n::IsEnglish() ? L", " : L"、";
+                    }
+                    const auto& item = cat.pending_reboot_updates[i];
+                    joined += !item.kb_article.empty() ? item.kb_article : item.title;
+                }
+                if (cat.pending_reboot_updates.size() > show_cnt) {
+                    joined += I18n::IsEnglish()
+                        ? std::format(L" +{} more", cat.pending_reboot_updates.size() - show_cnt)
+                        : std::format(L" 等 {} 项", cat.pending_reboot_updates.size());
+                }
+                r.subtitle = I18n::IsEnglish()
+                    ? std::format(L"{} update(s) installed ({}) — restart to finish",
+                                  cat.pending_reboot_updates.size(),
+                                  joined)
+                    : ZhUiStr(std::format(L"已安装 {} 项更新（{}），重启后生效",
+                                          cat.pending_reboot_updates.size(),
+                                          joined));
+            }
+            r.height_dip = r.subtitle.empty() ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
             r.exclude_from_unified_width = true;
 
             InlineActionBtn reboot_btn{};
@@ -4800,6 +4825,8 @@ private:
                         r.badge_text = I18n::IsEnglish()
                             ? std::format(L"{} available", cat.pending_updates.size())
                             : ZhUiStr(std::format(L"{} 项可用", cat.pending_updates.size()));
+                    } else if (reboot_pending) {
+                        r.badge_text = std::wstring(TrZhEn(L"等待重启", L"Restart pending"));
                     } else {
                         r.badge_text = std::wstring(TrZhEn(L"已是最新", L"Up to date"));
                     }
@@ -4851,11 +4878,15 @@ private:
         // --------------------------------------------------------------------
         if (!cat.pending_updates.empty()) {
             size_t selected_count = 0;
+            bool all_selected_downloaded = true;
             bool has_driver = false;
             bool has_non_driver = false;
             for (const auto& u : cat.pending_updates) {
                 if (is_id_selected(u.update_id)) {
                     ++selected_count;
+                    if (!u.is_downloaded) {
+                        all_selected_downloaded = false;
+                    }
                 }
                 if (u.category == os::WindowsUpdateCategory::Driver) {
                     has_driver = true;
@@ -4902,9 +4933,14 @@ private:
                 hdr_btns.push_back(std::move(all_btn));
             }
 
+            const bool install_only = (selected_count > 0 && all_selected_downloaded);
             InlineActionBtn install_btn{};
-            install_btn.label = std::wstring(TrZhEn(L"下载并安装", L"Download & install"));
-            install_btn.icon = core::FluentIconGlyph::Download;
+            install_btn.label = install_only
+                ? std::wstring(TrZhEn(L"安装", L"Install"))
+                : std::wstring(TrZhEn(L"下载并安装", L"Download & install"));
+            install_btn.icon = install_only
+                ? core::FluentIconGlyph::WindowsUpdate
+                : core::FluentIconGlyph::Download;
             install_btn.accent = true;
             install_btn.enabled = !busy && selected_count > 0;
             install_btn.on_click = [this](const RectI&) {
@@ -5364,6 +5400,8 @@ private:
                             hr.badge_text = std::wstring(TrZhEn(L"失败", L"Failed"));
                         } else if (h.result_code == 5) {
                             hr.badge_text = std::wstring(TrZhEn(L"已取消", L"Aborted"));
+                        } else if (h.result_code == 1 && os::IsPendingRebootWuHResult(h.hresult)) {
+                            hr.badge_text = std::wstring(TrZhEn(L"待重启", L"Pending restart"));
                         } else {
                             hr.badge_text = std::wstring(TrZhEn(L"进行中", L"In progress"));
                         }
@@ -12442,9 +12480,17 @@ void SettingsDialogWindow::RefreshWindowsUpdateSnapshotAsync(bool online_scan) {
 
                         if (online_scan) {
                             if (wu_catalog_.pending_updates.empty()) {
-                                ShowToastInfo(std::wstring(TrZhEn(
-                                    L"检查完成，当前已是最新",
-                                    L"Up to date — no new updates found")));
+                                const bool needs_reboot =
+                                    (wu_policy_.pending_reboot != os::PendingUpdateRebootState::None) ||
+                                    wu_catalog_.wua_reboot_required ||
+                                    !wu_catalog_.pending_reboot_updates.empty();
+                                ShowToastInfo(needs_reboot
+                                    ? std::wstring(TrZhEn(
+                                          L"暂无新更新，已安装的更新需重启后生效",
+                                          L"No new updates — restart required to finish installed updates"))
+                                    : std::wstring(TrZhEn(
+                                          L"检查完成，当前已是最新",
+                                          L"Up to date — no new updates found")));
                             } else {
                                 ShowToastInfo(I18n::IsEnglish()
                                     ? std::format(L"Found {} available update(s)", wu_catalog_.pending_updates.size())

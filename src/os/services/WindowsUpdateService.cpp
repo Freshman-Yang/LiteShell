@@ -3,6 +3,7 @@
 
 #include <oleauto.h>
 #include <shellapi.h>
+#include <winevt.h>
 #include <wuapi.h>
 #include <wuerror.h>
 #include <wrl/client.h>
@@ -405,19 +406,74 @@ private:
     return FormatSystemTimeYmdHm(st_local);
 }
 
-[[nodiscard]] std::wstring FormatOleDateUtcToLocalYmdHm(DATE ole_date) {
+[[nodiscard]] uint64_t OleDateUtcToFileTimeU64(DATE ole_date) noexcept {
     if (ole_date <= 1.0) {
-        return {};
+        return 0;
     }
     SYSTEMTIME st_utc{};
     if (!::VariantTimeToSystemTime(ole_date, &st_utc)) {
-        return {};
+        return 0;
     }
     FILETIME ft_utc{};
     if (!::SystemTimeToFileTime(&st_utc, &ft_utc)) {
+        return 0;
+    }
+    return FileTimeToU64(ft_utc);
+}
+
+[[nodiscard]] std::wstring FormatOleDateUtcToLocalYmdHm(DATE ole_date) {
+    const uint64_t ft_u64 = OleDateUtcToFileTimeU64(ole_date);
+    if (ft_u64 == 0) {
         return {};
     }
-    return FormatFileTimeUtcToLocalYmdHm(ft_utc);
+    return FormatFileTimeUtcToLocalYmdHm(U64ToFileTime(ft_u64));
+}
+
+// Reads the latest Windows Update online scan completion timestamp (Event ID 26)
+// from Microsoft-Windows-WindowsUpdateClient/Operational. Unlike
+// IAutomaticUpdatesResults::LastSearchSuccessDate (which only updates on scheduled
+// background AU scans), Event ID 26 captures manual online scans from LiteShell,
+// Windows Settings, and background AU alike.
+[[nodiscard]] uint64_t QueryLatestWuOnlineScanUtcFileTime() noexcept {
+    static constexpr LPCWSTR kChannel = L"Microsoft-Windows-WindowsUpdateClient/Operational";
+    static constexpr LPCWSTR kQuery = L"*[System[EventID=26]]";
+    LPCWSTR prop_path = L"Event/System/TimeCreated/@SystemTime";
+
+    EVT_HANDLE hQuery = ::EvtQuery(
+        nullptr, kChannel, kQuery, EvtQueryChannelPath | EvtQueryReverseDirection);
+    if (hQuery == nullptr) {
+        return 0;
+    }
+
+    uint64_t result_ft = 0;
+    EVT_HANDLE hEvent = nullptr;
+    DWORD returned = 0;
+    if (::EvtNext(hQuery, 1, &hEvent, 500, 0, &returned) && returned == 1 && hEvent != nullptr) {
+        EVT_HANDLE hContext = ::EvtCreateRenderContext(1, &prop_path, EvtRenderContextValues);
+        if (hContext != nullptr) {
+            alignas(EVT_VARIANT) uint8_t buf[256]{};
+            DWORD buf_used = 0;
+            DWORD prop_count = 0;
+            if (::EvtRender(
+                    hContext,
+                    hEvent,
+                    EvtRenderEventValues,
+                    static_cast<DWORD>(sizeof(buf)),
+                    buf,
+                    &buf_used,
+                    &prop_count) &&
+                prop_count >= 1) {
+                const auto* vals = reinterpret_cast<const EVT_VARIANT*>(buf);
+                if (vals[0].Type == EvtVarTypeFileTime) {
+                    result_ft = vals[0].FileTimeVal;
+                }
+            }
+            ::EvtClose(hContext);
+        }
+        ::EvtClose(hEvent);
+    }
+    ::EvtClose(hQuery);
+    return result_ft;
 }
 
 [[nodiscard]] bool ParseIso8601UtcToFileTime(std::wstring_view iso, uint64_t& out_ft_utc) noexcept {
@@ -696,12 +752,36 @@ void TriggerUsoRefreshSettings() noexcept {
         }
     }
 
-    DECIMAL dec{};
-    if (SUCCEEDED(upd->get_MaxDownloadSize(&dec))) {
-        ULONGLONG bytes = 0;
-        if (SUCCEEDED(::VarUI8FromDec(&dec, &bytes))) {
-            item.max_download_bytes = bytes;
+    item.category = ClassifyUpdate(upd, item.title);
+
+    bool is_uup_os_installer = false;
+    {
+        ScopedBstr handler_bstr;
+        if (SUCCEEDED(upd->get_HandlerID(handler_bstr.Put()))) {
+            is_uup_os_installer = ContainsIgnoreCaseW(
+                handler_bstr.ToWString(), L"UpdateHandlers/OSInstaller");
         }
+    }
+
+    ULONGLONG max_bytes = 0;
+    DECIMAL max_dec{};
+    if (SUCCEEDED(upd->get_MaxDownloadSize(&max_dec))) {
+        (void)::VarUI8FromDec(&max_dec, &max_bytes);
+    }
+    ULONGLONG min_bytes = 0;
+    DECIMAL min_dec{};
+    if (SUCCEEDED(upd->get_MinDownloadSize(&min_dec))) {
+        (void)::VarUI8FromDec(&min_dec, &min_bytes);
+    }
+    // Windows 11 UUP (OSInstaller) updates report MaxDownloadSize as the sum of all
+    // candidate SKU/language/FOD/delta files in the catalog (often tens of GB) while
+    // MinDownloadSize is 0 until per-machine differential resolution runs during download.
+    // Omit dynamic catalog aggregates for UUP updates and keep MaxDownloadSize for
+    // traditional non-UUP packages (drivers, Defender, standalone installers).
+    if (is_uup_os_installer && min_bytes != max_bytes) {
+        item.max_download_bytes = 0;
+    } else {
+        item.max_download_bytes = max_bytes;
     }
 
     VARIANT_BOOL vb = VARIANT_FALSE;
@@ -728,7 +808,6 @@ void TriggerUsoRefreshSettings() noexcept {
         item.is_hidden = (vb != VARIANT_FALSE);
     }
 
-    item.category = ClassifyUpdate(upd, item.title);
     return item;
 }
 
@@ -1766,11 +1845,19 @@ struct ParsedInstallProgressFile {
                 if (SUCCEEDED(inst_res->GetUpdateResult(i, &ur)) && ur) {
                     OperationResultCode urc = orcFailed;
                     (void)ur->get_ResultCode(&urc);
+                    LONG uhr = 0;
+                    (void)ur->get_HResult(&uhr);
                     VARIANT_BOOL urr = VARIANT_FALSE;
                     if (SUCCEEDED(ur->get_RebootRequired(&urr)) && urr != VARIANT_FALSE) {
                         reboot_req = true;
                     }
-                    if (urc == orcSucceeded || urc == orcSucceededWithErrors) {
+                    const bool staged_pending_reboot =
+                        (urc == orcInProgress) &&
+                        (IsPendingRebootWuHResult(static_cast<int32_t>(uhr)) || urr != VARIANT_FALSE);
+                    if (staged_pending_reboot) {
+                        reboot_req = true;
+                        ++ok_cnt;
+                    } else if (urc == orcSucceeded || urc == orcSucceededWithErrors) {
                         ++ok_cnt;
                     } else {
                         ++fail_cnt;
@@ -2224,7 +2311,8 @@ WindowsUpdateCatalogSnapshot QueryWindowsUpdateCatalogSnapshot(
             }
         }
 
-        // 2. WUA AutomaticUpdates2 -> Last search & install timestamps
+        // 2. WUA AutomaticUpdates2 + Event Log (Event ID 26) -> Last search & install timestamps
+        uint64_t last_search_ft = QueryLatestWuOnlineScanUtcFileTime();
         {
             ComPtr<IAutomaticUpdates2> au;
             if (SUCCEEDED(::CoCreateInstance(
@@ -2236,7 +2324,10 @@ WindowsUpdateCatalogSnapshot QueryWindowsUpdateCatalogSnapshot(
                     ::VariantInit(&v);
                     if (SUCCEEDED(results->get_LastSearchSuccessDate(&v))) {
                         if (v.vt == VT_DATE) {
-                            snap.last_search_local = FormatOleDateUtcToLocalYmdHm(v.date);
+                            const uint64_t au_ft = OleDateUtcToFileTimeU64(v.date);
+                            if (au_ft > last_search_ft) {
+                                last_search_ft = au_ft;
+                            }
                         }
                         ::VariantClear(&v);
                     }
@@ -2248,6 +2339,9 @@ WindowsUpdateCatalogSnapshot QueryWindowsUpdateCatalogSnapshot(
                     }
                 }
             }
+        }
+        if (last_search_ft != 0) {
+            snap.last_search_local = FormatFileTimeUtcToLocalYmdHm(U64ToFileTime(last_search_ft));
         }
 
         // 3. WUA Session & UpdateSearcher
@@ -2270,13 +2364,19 @@ WindowsUpdateCatalogSnapshot QueryWindowsUpdateCatalogSnapshot(
 
         // 3a. Recent update history (fast local read, deduplicate excessive Defender spam)
         // Also track latest per-(UpdateID, Revision) outcome so stale offline WUA driver caches
-        // do not keep re-listing updates that have already succeeded installation.
+        // do not keep re-listing updates that have already succeeded installation, and updates
+        // already staged for post-reboot commit (orcInProgress + 0x80242014) are separated from
+        // installable pending_updates while the system is awaiting restart.
+        const bool system_reboot_pending =
+            snap.wua_reboot_required ||
+            (QueryPendingUpdateRebootStateFast() != PendingUpdateRebootState::None);
         struct HistoryIdKey {
             std::wstring update_id;
             int32_t revision = 0;
         };
         std::vector<HistoryIdKey> seen_hist_ids;
         std::vector<HistoryIdKey> installed_hist_ids;
+        std::vector<HistoryIdKey> pending_reboot_hist_ids;
         auto has_hist_key = [](const std::vector<HistoryIdKey>& vec,
                                const std::wstring& uid,
                                int32_t rev) -> bool {
@@ -2302,6 +2402,8 @@ WindowsUpdateCatalogSnapshot QueryWindowsUpdateCatalogSnapshot(
                         (void)entry->get_Operation(&op);
                         OperationResultCode rc = orcNotStarted;
                         (void)entry->get_ResultCode(&rc);
+                        LONG hres = 0;
+                        (void)entry->get_HResult(&hres);
 
                         ComPtr<IUpdateIdentity> hident;
                         if (SUCCEEDED(entry->get_UpdateIdentity(&hident)) && hident) {
@@ -2315,6 +2417,12 @@ WindowsUpdateCatalogSnapshot QueryWindowsUpdateCatalogSnapshot(
                                     if (op == uoInstallation &&
                                         (rc == orcSucceeded || rc == orcSucceededWithErrors)) {
                                         installed_hist_ids.push_back(
+                                            HistoryIdKey{std::move(huid), static_cast<int32_t>(hrev)});
+                                    } else if (op == uoInstallation &&
+                                               rc == orcInProgress &&
+                                               system_reboot_pending &&
+                                               (IsPendingRebootWuHResult(static_cast<int32_t>(hres)) || hres == S_OK)) {
+                                        pending_reboot_hist_ids.push_back(
                                             HistoryIdKey{std::move(huid), static_cast<int32_t>(hrev)});
                                     }
                                 }
@@ -2348,10 +2456,7 @@ WindowsUpdateCatalogSnapshot QueryWindowsUpdateCatalogSnapshot(
                         }
                         he.operation = (op == uoUninstallation) ? 2u : 1u;
                         he.result_code = static_cast<uint8_t>(rc);
-                        LONG hres = 0;
-                        if (SUCCEEDED(entry->get_HResult(&hres))) {
-                            he.hresult = static_cast<int32_t>(hres);
-                        }
+                        he.hresult = static_cast<int32_t>(hres);
                         snap.recent_history.push_back(std::move(he));
                     }
                 }
@@ -2405,6 +2510,10 @@ WindowsUpdateCatalogSnapshot QueryWindowsUpdateCatalogSnapshot(
                 ComPtr<IUpdate> upd;
                 if (SUCCEEDED(updates->get_Item(i, &upd)) && upd) {
                     WindowsUpdateItem item = ExtractUpdateItem(upd.Get());
+                    if (has_hist_key(pending_reboot_hist_ids, item.update_id, item.revision_number)) {
+                        snap.pending_reboot_updates.push_back(std::move(item));
+                        continue;
+                    }
                     if (!online &&
                         has_hist_key(installed_hist_ids, item.update_id, item.revision_number)) {
                         continue;
@@ -2444,23 +2553,14 @@ WindowsUpdateCatalogSnapshot QueryWindowsUpdateCatalogSnapshot(
             }
         }
 
-        // Refresh LastSearchSuccessDate after an online scan
+        // Refresh last-checked timestamp after an online scan completes
+        // (IAutomaticUpdatesResults::LastSearchSuccessDate is not updated by manual BeginSearch).
         if (online) {
-            ComPtr<IAutomaticUpdates2> au;
-            if (SUCCEEDED(::CoCreateInstance(
-                    kClsidAutomaticUpdates, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&au))) &&
-                au) {
-                ComPtr<IAutomaticUpdatesResults> results;
-                if (SUCCEEDED(au->get_Results(&results)) && results) {
-                    VARIANT v{};
-                    ::VariantInit(&v);
-                    if (SUCCEEDED(results->get_LastSearchSuccessDate(&v))) {
-                        if (v.vt == VT_DATE) {
-                            snap.last_search_local = FormatOleDateUtcToLocalYmdHm(v.date);
-                        }
-                        ::VariantClear(&v);
-                    }
-                }
+            const uint64_t ev_ft = QueryLatestWuOnlineScanUtcFileTime();
+            const uint64_t now_ft = GetNowUtcFileTime();
+            last_search_ft = (std::max)(last_search_ft, (std::max)(ev_ft, now_ft));
+            if (last_search_ft != 0) {
+                snap.last_search_local = FormatFileTimeUtcToLocalYmdHm(U64ToFileTime(last_search_ft));
             }
         }
 

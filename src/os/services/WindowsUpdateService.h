@@ -46,6 +46,14 @@ struct WindowsUpdateHistoryEntry {
     int32_t hresult = 0;
 };
 
+[[nodiscard]] constexpr bool IsPendingRebootWuHResult(int32_t hr) noexcept {
+    const uint32_t u = static_cast<uint32_t>(hr);
+    return u == 0x80242014u || // WU_E_UH_POSTREBOOTSTILLPENDING (staged, waiting for reboot)
+           u == 0x00240005u || // WU_S_REBOOT_REQUIRED
+           u == 0x00000BC2u || // ERROR_SUCCESS_REBOOT_REQUIRED (3010)
+           u == 0x80070BC2u;   // HRESULT_FROM_WIN32(ERROR_SUCCESS_REBOOT_REQUIRED)
+}
+
 struct UninstallableKbItem {
     std::wstring package_identity; // CBS package identity (e.g. Package_for_RollupFix~...)
     std::wstring kb_digits;        // Numeric KB without "KB" prefix (e.g. L"5132061")
@@ -96,6 +104,7 @@ struct WindowsUpdateCatalogSnapshot {
     std::wstring last_search_local;
     std::wstring last_install_local;
     std::vector<WindowsUpdateItem> pending_updates;
+    std::vector<WindowsUpdateItem> pending_reboot_updates;
     std::vector<WindowsUpdateItem> hidden_updates;
     std::vector<WindowsUpdateHistoryEntry> recent_history;
 };

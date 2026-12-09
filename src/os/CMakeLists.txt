@@ -100,6 +100,7 @@ target_link_libraries(LiteShell.OS
     PRIVATE
         winhttp
         bcrypt
+        wevtapi
 )
 
 # Generate shared Precompiled Header for LiteShell.OS and downstream L2~L5 targets
