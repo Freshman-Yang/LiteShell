@@ -369,6 +369,14 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
         return false;
     }
 
+    // If booting without a WDDM hardware GPU driver (e.g. Microsoft Basic Render Driver
+    // right after uninstalling a GPU driver), cleanly degrade shell surfaces to opaque solid
+    // until a real hardware GPU adapter comes online.
+    if (render_engine_.IsUsingSoftwareRendering()) {
+        theme_manager_.SetBackdropDegraded(true);
+        (void)theme_manager_.RefreshTheme(/*force_broadcast=*/false);
+    }
+
     if (!brush_font_cache_.Initialize(&render_engine_, &theme_manager_)) {
         LS_LOG_ERROR("Host", "BrushAndFontCache::Initialize failed");
         return false;
@@ -497,6 +505,11 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
             RequestExit(ev.exitCode);
         });
 
+    device_recovered_sub_ = event_bus_.SubscribeScoped<events::D2DDeviceLostRecoveredEvent>(
+        [this](const events::D2DDeviceLostRecoveredEvent&) {
+            OnGpuDeviceLostRecovered();
+        });
+
     os::ProcessLauncher::SetUnassociatedFileCallback(
         [this](const std::wstring& file_path) {
             if (file_path.empty()) {
@@ -620,6 +633,10 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
         }
     }
 
+    if (render_engine_.IsUsingSoftwareRendering()) {
+        ScheduleGpuHardwareUpgradeCheck(/*reset_retry_budget=*/true);
+    }
+
     initialized_ = true;
     rollback_guard.committed = true;
     return true;
@@ -668,6 +685,8 @@ void ShellHostApp::Shutdown() noexcept {
     if (ctrl_hwnd != nullptr && ::IsWindow(ctrl_hwnd)) {
         ::KillTimer(ctrl_hwnd, kStartupPipelineTimerId);
         ::KillTimer(ctrl_hwnd, kTouchPostureDebounceTimerId);
+        ::KillTimer(ctrl_hwnd, kDwmBackdropReapplyTimerId);
+        ::KillTimer(ctrl_hwnd, kGpuHardwareUpgradeTimerId);
     }
     startup_pipeline_.Stop();
     StopDropBridgePipeServer();
@@ -680,6 +699,7 @@ void ShellHostApp::Shutdown() noexcept {
     config_reload_sub_.Reset();
     flyout_vis_sub_.Reset();
     host_exit_sub_.Reset();
+    device_recovered_sub_.Reset();
     os::ProcessLauncher::SetUnassociatedFileCallback(nullptr);
     os::ProcessLauncher::SetWindowsDefenderUiCallback(nullptr);
 
@@ -854,6 +874,8 @@ void ShellHostApp::DestroyHostControlWindow() noexcept {
         ::KillTimer(hwnd, kHeartbeatTimerId);
         ::KillTimer(hwnd, kStartupPipelineTimerId);
         ::KillTimer(hwnd, kTouchPostureDebounceTimerId);
+        ::KillTimer(hwnd, kDwmBackdropReapplyTimerId);
+        ::KillTimer(hwnd, kGpuHardwareUpgradeTimerId);
         if (wts_registered_) {
             ::WTSUnRegisterSessionNotification(hwnd);
             wts_registered_ = false;
@@ -1008,6 +1030,26 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
                 EvaluateTabletPosture(false);
                 return 0;
             }
+            if (wparam == kDwmBackdropReapplyTimerId) {
+                ::KillTimer(hwnd, kDwmBackdropReapplyTimerId);
+                theme_manager_.SetBackdropDegraded(render_engine_.IsUsingSoftwareRendering());
+                (void)theme_manager_.ReapplyAllWindowMaterials(/*force_republish_wnf=*/true);
+                return 0;
+            }
+            if (wparam == kGpuHardwareUpgradeTimerId) {
+                ::KillTimer(hwnd, kGpuHardwareUpgradeTimerId);
+                if (!render_engine_.IsUsingSoftwareRendering()) {
+                    gpu_hw_upgrade_retries_left_ = 0;
+                    return 0;
+                }
+                if (render_engine_.TryRecoverHardwareAdapter()) {
+                    gpu_hw_upgrade_retries_left_ = 0;
+                } else if (gpu_hw_upgrade_retries_left_ > 0) {
+                    --gpu_hw_upgrade_retries_left_;
+                    ::SetTimer(hwnd, kGpuHardwareUpgradeTimerId, kGpuHardwareUpgradeRetryMs, nullptr);
+                }
+                return 0;
+            }
             break;
 
         case os::InputHookThread::kDefaultHotkeyWindowMessage: {
@@ -1084,6 +1126,10 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
             if (night_light_service_.IsRunning()) {
                 night_light_service_.OnDisplayChange();
             }
+            if (render_engine_.IsUsingSoftwareRendering()) {
+                ScheduleGpuHardwareUpgradeCheck(/*reset_retry_budget=*/true, 1500u);
+                ScheduleDwmBackdropReapply(350u);
+            }
             return 0;
 
         case WM_SETTINGCHANGE:
@@ -1103,11 +1149,21 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
                 wparam == DBT_DEVICEREMOVECOMPLETE ||
                 wparam == DBT_DEVNODES_CHANGED) {
                 ScheduleTabletPostureCheck();
+                if (render_engine_.IsUsingSoftwareRendering()) {
+                    ScheduleGpuHardwareUpgradeCheck(/*reset_retry_budget=*/true, 2000u);
+                }
             }
             return TRUE;
 
         case kMsgCheckTabletPosture:
             ScheduleTabletPostureCheck();
+            return 0;
+
+        case WM_DWMCOMPOSITIONCHANGED:
+            ScheduleDwmBackdropReapply();
+            if (render_engine_.IsUsingSoftwareRendering()) {
+                ScheduleGpuHardwareUpgradeCheck(/*reset_retry_budget=*/true, 1500u);
+            }
             return 0;
 
         case WM_DWMCOLORIZATIONCOLORCHANGED:
@@ -1122,6 +1178,8 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
                 posture_apply_gen_.fetch_add(1u, std::memory_order_acq_rel);
                 ::KillTimer(hwnd, kStartupPipelineTimerId);
                 ::KillTimer(hwnd, kTouchPostureDebounceTimerId);
+                ::KillTimer(hwnd, kDwmBackdropReapplyTimerId);
+                ::KillTimer(hwnd, kGpuHardwareUpgradeTimerId);
                 startup_pipeline_.Stop();
                 (void)ime_compat::RestoreManagedImeAtRoot(HKEY_CURRENT_USER, false);
                 SetPreserveImeOnCleanExit(true);
@@ -1158,6 +1216,42 @@ void ShellHostApp::SignalHeartbeat() noexcept {
     input_hook_.NotifyMainThreadHeartbeat();
     if (heartbeat_event_ != nullptr) {
         ::SetEvent(heartbeat_event_);
+    }
+}
+
+void ShellHostApp::ScheduleDwmBackdropReapply(UINT delay_ms) noexcept {
+    const HWND hwnd = host_control_window_.GetHwnd();
+    if (hwnd != nullptr && ::IsWindow(hwnd)) {
+        ::SetTimer(hwnd, kDwmBackdropReapplyTimerId, delay_ms, nullptr);
+    }
+}
+
+void ShellHostApp::ScheduleGpuHardwareUpgradeCheck(
+    bool reset_retry_budget,
+    UINT delay_ms) noexcept {
+    const HWND hwnd = host_control_window_.GetHwnd();
+    if (hwnd == nullptr || !::IsWindow(hwnd)) {
+        return;
+    }
+    if (reset_retry_budget) {
+        gpu_hw_upgrade_retries_left_ = kGpuHardwareUpgradeMaxRetries;
+    }
+    ::SetTimer(hwnd, kGpuHardwareUpgradeTimerId, delay_ms, nullptr);
+}
+
+void ShellHostApp::OnGpuDeviceLostRecovered() noexcept {
+    const bool software_rendering = render_engine_.IsUsingSoftwareRendering();
+    theme_manager_.SetBackdropDegraded(software_rendering);
+    ScheduleDwmBackdropReapply();
+
+    if (software_rendering) {
+        ScheduleGpuHardwareUpgradeCheck(/*reset_retry_budget=*/true);
+    } else {
+        gpu_hw_upgrade_retries_left_ = 0;
+        const HWND hwnd = host_control_window_.GetHwnd();
+        if (hwnd != nullptr && ::IsWindow(hwnd)) {
+            ::KillTimer(hwnd, kGpuHardwareUpgradeTimerId);
+        }
     }
 }
 

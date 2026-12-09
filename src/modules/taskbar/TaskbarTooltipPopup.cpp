@@ -332,9 +332,11 @@ void TaskbarTooltipPopup::PaintTooltipFrame() {
     const SizeF size_dip = surface_.GetSizeDip();
     const float op = std::clamp(opacity_, 0.0f, 1.0f);
 
+    float corner_radius = kCornerRadiusDip;
     ColorRgba bg_col = ctx_.brushFontCache->GetBrushColor(core::ThemeBrushRole::BgElevated);
     if (ctx_.themeManager) {
         const auto theme = ctx_.themeManager->GetResolvedTheme();
+        corner_radius = std::clamp(theme.corner_radius_dip, 0.0f, 24.0f);
         bg_col = core::ThemeManager::ResolveWindowSurfaceTint(
             theme, core::ShellSurfaceKind::Flyout, backdrop_active_, true);
         bg_col.a = (std::max)(bg_col.a, 0.88f);
@@ -345,8 +347,8 @@ void TaskbarTooltipPopup::PaintTooltipFrame() {
 
     const D2D1_ROUNDED_RECT outer_rr = D2D1::RoundedRect(
         D2D1::RectF(0.0f, 0.0f, size_dip.width, size_dip.height),
-        kCornerRadiusDip,
-        kCornerRadiusDip);
+        corner_radius,
+        corner_radius);
     if (auto* bg_br = ctx_.brushFontCache->GetOrCreateSolidBrush(bg_col)) {
         dc->FillRoundedRectangle(outer_rr, bg_br);
     }
@@ -362,8 +364,8 @@ void TaskbarTooltipPopup::PaintTooltipFrame() {
                 px_half,
                 size_dip.width - px_half,
                 size_dip.height - px_half),
-            kCornerRadiusDip,
-            kCornerRadiusDip);
+            corner_radius,
+            corner_radius);
         dc->DrawRoundedRectangle(border_rr, border_br, px_stroke);
     }
 

@@ -93,7 +93,23 @@ public:
     // If anything changed, updates BrushAndFontCache in-place and publishes ThemeAndMaterialChangedEvent.
     bool RefreshTheme(bool force_broadcast = false);
 
-    // Handles WM_SETTINGCHANGE ("ImmersiveColorSet" / SPI_SETDESKWALLPAPER) and WM_DWMCOLORIZATIONCOLORCHANGED.
+    // Forces WNF transparency policy synchronization and broadcasts ThemeAndMaterialChangedEvent
+    // so every shell window re-attaches its DWM Acrylic/Blur backdrop (e.g., after DWM restart
+    // or GPU driver reset).
+    bool ReapplyAllWindowMaterials(bool force_republish_wnf = true);
+
+    // Marks DWM backdrop as temporarily unavailable (e.g., running on WARP / Microsoft Basic
+    // Render Driver while a GPU driver is uninstalled or resetting), forcing clean opaque solid
+    // surfaces instead of unblurred low-alpha transparent panels.
+    void SetBackdropDegraded(bool degraded) noexcept {
+        backdrop_degraded_.store(degraded, std::memory_order_release);
+    }
+    [[nodiscard]] bool IsBackdropDegraded() const noexcept {
+        return backdrop_degraded_.load(std::memory_order_acquire);
+    }
+
+    // Handles WM_SETTINGCHANGE ("ImmersiveColorSet" / SPI_SETDESKWALLPAPER),
+    // WM_DWMCOLORIZATIONCOLORCHANGED, and WM_DWMCOMPOSITIONCHANGED.
     bool HandleSystemBroadcastMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 
     // Applies DWM dark mode, backdrop composition (Blur for "blur", Acrylic for "win11", Opaque fallback),
@@ -130,7 +146,9 @@ public:
     [[nodiscard]] static bool QuerySystemDarkMode() noexcept;
     [[nodiscard]] static bool QuerySystemTransparencyEnabled() noexcept;
     [[nodiscard]] static bool QuerySystemColorPrevalence() noexcept;
-    static bool PublishSystemTransparencyPolicy(bool enabled) noexcept;
+    static bool PublishSystemTransparencyPolicy(
+        bool enabled,
+        bool force_update = false) noexcept;
     static bool ApplySystemAccentColor(
         ColorRgba accent_color,
         std::optional<bool> show_on_titlebars = std::nullopt) noexcept;
@@ -165,6 +183,7 @@ private:
     mutable std::shared_mutex theme_mutex_;
     ResolvedTheme resolved_theme_;
     BrushUpdateCallback brush_update_callback_;
+    std::atomic<bool> backdrop_degraded_{false};
 
     HWND broadcast_hwnd_{nullptr};
 };

@@ -87,7 +87,13 @@ private:
     static inline constexpr UINT_PTR kHeartbeatTimerId = 0x4C5301u;
     static inline constexpr UINT_PTR kStartupPipelineTimerId = 0x4C5303u;
     static inline constexpr UINT_PTR kTouchPostureDebounceTimerId = 0x4C5304u;
+    static inline constexpr UINT_PTR kDwmBackdropReapplyTimerId = 0x4C5305u;
+    static inline constexpr UINT_PTR kGpuHardwareUpgradeTimerId = 0x4C5306u;
     static inline constexpr UINT kTouchPostureDebounceMs = 450u;
+    static inline constexpr UINT kDwmBackdropReapplyDebounceMs = 250u;
+    static inline constexpr UINT kGpuHardwareUpgradeInitialMs = 3000u;
+    static inline constexpr UINT kGpuHardwareUpgradeRetryMs = 5000u;
+    static inline constexpr uint32_t kGpuHardwareUpgradeMaxRetries = 12u;
     static inline constexpr UINT kMsgHostRequestExit = WM_APP + 0x50u;
     static inline constexpr UINT kMsgStartupPipelineFinished = WM_APP + 0x51u;
     static inline constexpr UINT kMsgCheckTabletPosture = WM_APP + 0x52u;
@@ -106,6 +112,9 @@ private:
         BOOLEAN timer_or_wait_fired) noexcept;
 
     void SignalHeartbeat() noexcept;
+    void ScheduleDwmBackdropReapply(UINT delay_ms = kDwmBackdropReapplyDebounceMs) noexcept;
+    void ScheduleGpuHardwareUpgradeCheck(bool reset_retry_budget, UINT delay_ms = kGpuHardwareUpgradeInitialMs) noexcept;
+    void OnGpuDeviceLostRecovered() noexcept;
     void BridgeWorkAreaTopologyCallback();
     void OnConfigReloaded(ConfigReloadDomain domain_mask);
     void OnFlyoutVisibilityChanged(const events::FlyoutVisibilityChangedEvent& ev);
@@ -167,7 +176,9 @@ private:
     core::EventBus::ScopedSubscription config_reload_sub_;
     core::EventBus::ScopedSubscription flyout_vis_sub_;
     core::EventBus::ScopedSubscription host_exit_sub_;
+    core::EventBus::ScopedSubscription device_recovered_sub_;
     uint64_t work_area_topology_cb_id_{0};
+    uint32_t gpu_hw_upgrade_retries_left_{0};
 
     // Hidden host control window, heartbeat event & WTS session notification
     os::Win32Window host_control_window_;

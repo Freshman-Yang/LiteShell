@@ -2267,12 +2267,15 @@ public:
             ctx.dc->FillRoundedRectangle(main_rr, bg_brush);
         }
 
-        // ONLY the outermost flyout card gets a 1px DrawRoundedRectangle border
+        // ONLY the outermost flyout card gets a 1px DrawRoundedRectangle border.
+        // When DWM hardware chrome/rounding is unavailable (radius <= 0.5, e.g. Basic Display Driver),
+        // fall back to BorderSubtle instead of the bright white glass inner rim so there is no stark
+        // white outer box without DWM's drop shadow.
         const bool is_dark = (ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary).r > 0.5f);
         const ColorRgba raw_border = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderSubtle);
         const ColorRgba border_col = qs_style::ResolveGlassInnerRimColor(
             is_dark,
-            translucent_glass,
+            translucent_glass && radius > 0.5f,
             raw_border,
             ctx.accumulated_opacity);
         if (ID2D1SolidColorBrush* border_brush = ctx.brushes->GetOrCreateSolidBrush(border_col)) {

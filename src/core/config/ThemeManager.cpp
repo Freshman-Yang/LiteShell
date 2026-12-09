@@ -376,7 +376,8 @@ bool ThemeManager::RefreshTheme(bool force_broadcast) {
 
     // Keep uDWM's session WNF_IMSN_TRANSPARENCYPOLICY synchronized with OS Personalize\EnableTransparency
     // (critical when explorer.exe is not running in Production shell replacement mode).
-    (void)PublishSystemTransparencyPolicy(next_theme.system_transparency_enabled);
+    // Always mirror the actual OS setting rather than local backdrop_degraded_ fallback state.
+    (void)PublishSystemTransparencyPolicy(QuerySystemTransparencyEnabled());
 
     if (!changed && !force_broadcast) {
         return false;
@@ -407,8 +408,20 @@ bool ThemeManager::RefreshTheme(bool force_broadcast) {
     return true;
 }
 
+bool ThemeManager::ReapplyAllWindowMaterials(bool force_republish_wnf) {
+    if (force_republish_wnf) {
+        const bool os_transparency = QuerySystemTransparencyEnabled();
+        (void)PublishSystemTransparencyPolicy(os_transparency, /*force_update=*/true);
+    }
+    return RefreshTheme(/*force_broadcast=*/true);
+}
+
 bool ThemeManager::HandleSystemBroadcastMessage(
     UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_DWMCOMPOSITIONCHANGED) {
+        return ReapplyAllWindowMaterials(/*force_republish_wnf=*/true);
+    }
+
     if (msg == WM_DWMCOLORIZATIONCOLORCHANGED ||
         msg == WM_THEMECHANGED ||
         msg == WM_SYSCOLORCHANGE) {
@@ -818,7 +831,9 @@ bool ThemeManager::ApplySystemWallpaperFitStyle(WallpaperFitMode fit_mode) noexc
     return ok;
 }
 
-bool ThemeManager::PublishSystemTransparencyPolicy(bool enabled) noexcept {
+bool ThemeManager::PublishSystemTransparencyPolicy(
+    bool enabled,
+    bool force_update) noexcept {
     static const auto query_fn = []() noexcept -> NtQueryWnfStateDataFn {
         HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
         if (ntdll == nullptr) {
@@ -843,7 +858,7 @@ bool ThemeManager::PublishSystemTransparencyPolicy(bool enabled) noexcept {
 
     const int32_t desired_policy = enabled ? 1 : 0;
 
-    if (query_fn != nullptr) {
+    if (!force_update && query_fn != nullptr) {
         ULONG change_stamp = 0;
         int32_t current_policy = 0;
         ULONG buffer_size = sizeof(current_policy);
@@ -1226,8 +1241,13 @@ ResolvedTheme ThemeManager::ComputeResolvedTheme(const ThemeConfig& cfg) const {
     resolved.show_shortcut_arrow = cfg.wallpaper.show_shortcut_arrow;
 
     // 5. Resolve Unified Shell Material Style & Corner Radius
+    // On software DWM (e.g. Microsoft Basic Display Driver / WARP without a WDDM GPU driver),
+    // DWM disables DWMWCP_ROUND hardware corner clipping while WCA blur still works; forcing
+    // corner_radius_dip = 0 avoids exposing 4 unpainted grey redirection-surface corner triangles.
     resolved.material_style = cfg.materials.GetStyleEnum();
-    resolved.corner_radius_dip = cfg.materials.corner_radius_dip;
+    resolved.corner_radius_dip = backdrop_degraded_.load(std::memory_order_acquire)
+        ? 0.0f
+        : cfg.materials.corner_radius_dip;
 
     // 6. Typography
     resolved.font_family = cfg.typography.font_family;
@@ -1293,6 +1313,7 @@ LRESULT CALLBACK ThemeManager::BroadcastWndProc(
     if (self != nullptr) {
         if (msg == WM_SETTINGCHANGE ||
             msg == WM_DWMCOLORIZATIONCOLORCHANGED ||
+            msg == WM_DWMCOMPOSITIONCHANGED ||
             msg == WM_THEMECHANGED ||
             msg == WM_SYSCOLORCHANGE) {
             self->HandleSystemBroadcastMessage(msg, wParam, lParam);

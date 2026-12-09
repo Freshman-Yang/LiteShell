@@ -6,6 +6,22 @@ namespace liteshell::core {
 
 using Microsoft::WRL::ComPtr;
 
+namespace {
+
+[[nodiscard]] bool IsMicrosoftBasicRenderDriver(uint32_t vendor_id, uint32_t device_id) noexcept {
+    // Microsoft Basic Render Driver (WARP) PCI IDs: VendorId=0x1414, DeviceId=0x008C.
+    // On Windows 11 with no WDDM GPU driver installed (Microsoft Basic Display Adapter),
+    // DXGI exposes Adapter[0] with these IDs and Flags == 0 (without DXGI_ADAPTER_FLAG_SOFTWARE).
+    return vendor_id == 0x1414u && device_id == 0x008Cu;
+}
+
+[[nodiscard]] bool IsSoftwareDxgiAdapter(const DXGI_ADAPTER_DESC1& desc1) noexcept {
+    return ((desc1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) ||
+           IsMicrosoftBasicRenderDriver(desc1.VendorId, desc1.DeviceId);
+}
+
+} // namespace
+
 RenderEngine::RenderEngine() = default;
 
 RenderEngine::~RenderEngine() {
@@ -44,6 +60,8 @@ void RenderEngine::Shutdown() noexcept {
     {
         std::unique_lock lock(device_mutex_);
         ReleaseGpuDevicePipeline();
+        using_warp_fallback_.store(false, std::memory_order_release);
+        using_software_adapter_.store(false, std::memory_order_release);
         force_warp_fallback_ = false;
         last_failed_recovery_tick_ms_ = 0;
         last_successful_recovery_tick_ms_ = 0;
@@ -200,15 +218,43 @@ bool RenderEngine::CreateGpuDevicePipeline() {
         return false;
     }
 
-    DXGI_ADAPTER_DESC adapter_desc{};
-    if (SUCCEEDED(dxgi_adapter->GetDesc(&adapter_desc))) {
-        LS_LOG_INFO(
-            "Render",
-            "GPU pipeline ready: mode={} adapter=\"{}\" FL=0x{:X}",
-            using_warp_fallback_.load(std::memory_order_relaxed) ? "WARP" : "HW",
-            Logger::WideToUtf8(adapter_desc.Description),
-            static_cast<uint32_t>(achieved_level));
+    bool is_software_adapter = using_warp_fallback_.load(std::memory_order_relaxed);
+    ComPtr<IDXGIAdapter1> dxgi_adapter1;
+    if (SUCCEEDED(dxgi_adapter.As(&dxgi_adapter1)) && dxgi_adapter1) {
+        DXGI_ADAPTER_DESC1 adapter_desc1{};
+        if (SUCCEEDED(dxgi_adapter1->GetDesc1(&adapter_desc1))) {
+            if (IsSoftwareDxgiAdapter(adapter_desc1)) {
+                is_software_adapter = true;
+            }
+            LS_LOG_INFO(
+                "Render",
+                "GPU pipeline ready: mode={} adapter=\"{}\" vid=0x{:04X} did=0x{:04X} flags=0x{:X} software={} FL=0x{:X}",
+                using_warp_fallback_.load(std::memory_order_relaxed) ? "WARP" : "HW",
+                Logger::WideToUtf8(adapter_desc1.Description),
+                adapter_desc1.VendorId,
+                adapter_desc1.DeviceId,
+                adapter_desc1.Flags,
+                is_software_adapter,
+                static_cast<uint32_t>(achieved_level));
+        }
+    } else {
+        DXGI_ADAPTER_DESC adapter_desc{};
+        if (SUCCEEDED(dxgi_adapter->GetDesc(&adapter_desc))) {
+            if (IsMicrosoftBasicRenderDriver(adapter_desc.VendorId, adapter_desc.DeviceId)) {
+                is_software_adapter = true;
+            }
+            LS_LOG_INFO(
+                "Render",
+                "GPU pipeline ready: mode={} adapter=\"{}\" vid=0x{:04X} did=0x{:04X} software={} FL=0x{:X}",
+                using_warp_fallback_.load(std::memory_order_relaxed) ? "WARP" : "HW",
+                Logger::WideToUtf8(adapter_desc.Description),
+                adapter_desc.VendorId,
+                adapter_desc.DeviceId,
+                is_software_adapter,
+                static_cast<uint32_t>(achieved_level));
+        }
     }
+    using_software_adapter_.store(is_software_adapter, std::memory_order_release);
 
     hr = dxgi_adapter->GetParent(IID_PPV_ARGS(&dxgi_factory_));
     if (FAILED(hr) || !dxgi_factory_) {
@@ -557,6 +603,161 @@ bool RenderEngine::HandleDeviceLost(HRESULT reason_hr, uint64_t failed_generatio
     }
 
     return true;
+}
+
+bool RenderEngine::TryRecoverHardwareAdapter() {
+    if (!initialized_.load(std::memory_order_acquire) || !IsUsingSoftwareRendering()) {
+        return false;
+    }
+
+    bool expected = false;
+    if (!recovering_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return false;
+    }
+
+    struct ScopedAtomicFlagReset {
+        std::atomic<bool>& flag;
+        ~ScopedAtomicFlagReset() noexcept { flag.store(false, std::memory_order_release); }
+    } reset_guard{recovering_};
+
+    // Wait for a brief quiet period after a recent device-loss burst before probing hardware
+    // so we do not fight an actively resetting display driver mid-install.
+    constexpr uint64_t kMinQuietAfterResetMs = 2500ULL;
+    {
+        std::shared_lock lock(device_mutex_);
+        const uint64_t now_tick = ::GetTickCount64();
+        if (force_warp_fallback_ &&
+            last_successful_recovery_tick_ms_ != 0 &&
+            now_tick >= last_successful_recovery_tick_ms_ &&
+            (now_tick - last_successful_recovery_tick_ms_) < kMinQuietAfterResetMs) {
+            return false;
+        }
+    }
+
+    // 1. Probe DXGI via a fresh factory to confirm a real non-software WDDM hardware adapter exists.
+    ComPtr<IDXGIFactory1> probe_factory;
+    if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&probe_factory))) || !probe_factory) {
+        return false;
+    }
+
+    bool has_hardware_adapter = false;
+    for (UINT idx = 0;; ++idx) {
+        ComPtr<IDXGIAdapter1> adapter;
+        const HRESULT enum_hr = probe_factory->EnumAdapters1(idx, &adapter);
+        if (enum_hr == DXGI_ERROR_NOT_FOUND) {
+            break;
+        }
+        if (FAILED(enum_hr) || !adapter) {
+            continue;
+        }
+        DXGI_ADAPTER_DESC1 desc1{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc1)) && !IsSoftwareDxgiAdapter(desc1)) {
+            has_hardware_adapter = true;
+            break;
+        }
+    }
+    if (!has_hardware_adapter) {
+        return false;
+    }
+
+    // 2. Dry-run D3D11CreateDevice(HARDWARE) off the live pipeline so we never disrupt a healthy
+    //    WARP fallback if the newly installed WDDM driver is still initializing.
+    static constexpr D3D_FEATURE_LEVEL kProbeLevels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    };
+    ComPtr<ID3D11Device> probe_dev;
+    ComPtr<ID3D11DeviceContext> probe_ctx;
+    D3D_FEATURE_LEVEL probe_fl = D3D_FEATURE_LEVEL_11_0;
+    const HRESULT probe_hr = ::D3D11CreateDevice(
+        nullptr,
+        D3D_DRIVER_TYPE_HARDWARE,
+        nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        kProbeLevels,
+        static_cast<UINT>(std::size(kProbeLevels)),
+        D3D11_SDK_VERSION,
+        &probe_dev,
+        &probe_fl,
+        &probe_ctx);
+    if (FAILED(probe_hr) || !probe_dev || FAILED(probe_dev->GetDeviceRemovedReason())) {
+        return false;
+    }
+
+    bool probe_is_real_hw = false;
+    ComPtr<IDXGIDevice> probe_dxgi_dev;
+    if (SUCCEEDED(probe_dev.As(&probe_dxgi_dev)) && probe_dxgi_dev) {
+        ComPtr<IDXGIAdapter> probe_adapter;
+        if (SUCCEEDED(probe_dxgi_dev->GetAdapter(&probe_adapter)) && probe_adapter) {
+            ComPtr<IDXGIAdapter1> probe_adapter1;
+            DXGI_ADAPTER_DESC1 desc1{};
+            if (SUCCEEDED(probe_adapter.As(&probe_adapter1)) &&
+                probe_adapter1 &&
+                SUCCEEDED(probe_adapter1->GetDesc1(&desc1)) &&
+                !IsSoftwareDxgiAdapter(desc1)) {
+                probe_is_real_hw = true;
+            }
+        }
+    }
+    probe_ctx.Reset();
+    probe_dev.Reset();
+
+    if (!probe_is_real_hw) {
+        return false;
+    }
+
+    // 3. Hardware GPU driver is healthy -> promote the live pipeline back from software/WARP to HW.
+    uint64_t new_generation = 0;
+    {
+        std::unique_lock lock(device_mutex_);
+        LS_LOG_INFO("Render", "Healthy hardware GPU adapter detected; upgrading from software/WARP to HW");
+        force_warp_fallback_ = false;
+        recent_recovery_ticks_ms_.clear();
+        if (!CreateGpuDevicePipeline()) {
+            last_failed_recovery_tick_ms_ = ::GetTickCount64();
+            LS_LOG_ERROR("Render", "Hardware GPU upgrade failed; unable to rebuild render pipeline");
+            return false;
+        }
+        const uint64_t done_tick = ::GetTickCount64();
+        last_failed_recovery_tick_ms_ = 0;
+        last_successful_recovery_tick_ms_ = done_tick;
+        new_generation = device_generation_id_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        LS_LOG_INFO(
+            "Render",
+            "GPU pipeline upgraded (new_gen={}, software={})",
+            new_generation,
+            IsUsingSoftwareRendering());
+    }
+
+    std::vector<DeviceRecoveredCallback> callbacks;
+    {
+        std::lock_guard lock(listeners_mutex_);
+        callbacks.reserve(recovery_listeners_.size());
+        for (const auto& entry : recovery_listeners_) {
+            if (entry.callback) {
+                callbacks.push_back(entry.callback);
+            }
+        }
+    }
+    for (const auto& cb : callbacks) {
+        try {
+            cb(new_generation);
+        } catch (...) {
+        }
+    }
+
+    if (event_bus_ != nullptr) {
+        const events::D2DDeviceLostRecoveredEvent ev{new_generation};
+        if (event_bus_->IsMainThread()) {
+            event_bus_->Publish(ev);
+        } else {
+            event_bus_->PostToMainThread(ev);
+        }
+    }
+
+    return !IsUsingSoftwareRendering();
 }
 
 uint64_t RenderEngine::AddDeviceRecoveredListener(DeviceRecoveredCallback callback) {

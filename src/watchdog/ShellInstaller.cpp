@@ -2082,14 +2082,18 @@ bool ShellInstaller::LaunchSystemExplorer(bool preserve_winlogon_after_start) no
             ? (std::filesystem::path(win_dir) / L"explorer.exe")
             : std::filesystem::path(L"C:\\Windows\\explorer.exe");
 
-    // Step D: Spawn explorer.exe under Medium-IL user token and poll Shell_TrayWnd up to ~4.5s (with 1 retry)
+    // Step D: Spawn explorer.exe under Medium-IL user token and poll Shell_TrayWnd (with 1 retry).
+    // Allow extra time during Safe Mode cold logon so explorer.exe finishes creating Shell_TrayWnd
+    // before we restore HKCU Winlogon\Shell or attempt a second spawn.
+    const bool is_safe_mode = (::GetSystemMetrics(SM_CLEANBOOT) != 0);
+    const uint64_t per_attempt_wait_ms = is_safe_mode ? 6000ULL : 2500ULL;
     bool launched_any = false;
     bool taskbar_ready = false;
     for (int attempt = 0; attempt < 2 && !taskbar_ready; ++attempt) {
         if (SpawnExplorerProcessDeElevatedOrDirect(explorer_path, win_dir, self_session_id)) {
             launched_any = true;
         }
-        const uint64_t tray_deadline = ::GetTickCount64() + 2500ULL;
+        const uint64_t tray_deadline = ::GetTickCount64() + per_attempt_wait_ms;
         while (::GetTickCount64() < tray_deadline) {
             if (HasHealthyExplorerTaskbarInSession(self_session_id)) {
                 taskbar_ready = true;

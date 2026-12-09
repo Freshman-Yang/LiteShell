@@ -245,10 +245,12 @@ public:
         const float op = ctx.accumulated_opacity;
 
         // 0. Translucent frosted-glass card fill (with automatic solid fallback if Opaque)
+        float window_corner_radius = kWindowCornerRadiusDip;
         {
             ColorRgba bg_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::BgElevated);
             if (owner_->services_.theme_manager != nullptr) {
                 const auto theme = owner_->services_.theme_manager->GetResolvedTheme();
+                window_corner_radius = std::clamp(theme.corner_radius_dip, 0.0f, 24.0f);
                 bg_col = core::ThemeManager::ResolveWindowSurfaceTint(
                     theme, core::ShellSurfaceKind::Flyout, owner_->backdrop_active_, true);
             }
@@ -256,8 +258,8 @@ public:
             if (auto* bg_br = ctx.brushes->GetOrCreateSolidBrush(bg_col)) {
                 const D2D1_ROUNDED_RECT bg_rr = D2D1::RoundedRect(
                     D2D1::RectF(0.0f, 0.0f, local.Width(), local.Height()),
-                    kWindowCornerRadiusDip,
-                    kWindowCornerRadiusDip);
+                    window_corner_radius,
+                    window_corner_radius);
                 ctx.dc->FillRoundedRectangle(bg_rr, bg_br);
             }
         }
@@ -478,7 +480,7 @@ public:
                 18.0f);
         }
 
-        // Outer subtle 1px rounded border (8 DIP radius)
+        // Outer subtle 1px rounded border (matches resolved theme corner radius)
         ColorRgba border_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::BorderSubtle);
         border_col.a *= op;
         if (auto* border_br = ctx.brushes->GetOrCreateSolidBrush(border_col)) {
@@ -488,8 +490,8 @@ public:
                     half_px,
                     (std::max)(half_px, local.Width() - half_px),
                     (std::max)(half_px, local.Height() - half_px)),
-                kWindowCornerRadiusDip,
-                kWindowCornerRadiusDip);
+                window_corner_radius,
+                window_corner_radius);
             ctx.dc->DrawRoundedRectangle(outer_rr, border_br, px_dip);
         }
     }

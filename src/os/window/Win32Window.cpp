@@ -579,6 +579,11 @@ bool Win32Window::ApplyWindowBackdrop(
             hwnd, kDwmwaSystemBackdropType, &dwm_none, sizeof(dwm_none));
     }
 
+    // Reset WCA_ACCENT_POLICY to Disabled before applying Blur/Acrylic so uDWM's
+    // CWindowData::SetAccentPolicy cannot short-circuit as a no-op when re-applying an
+    // identical policy after a GPU driver reset (especially on hidden flyouts).
+    (void)apply_wca_policy(AccentState::Disabled, 0u, 0x00000000u);
+
     if (mode == WindowBackdropMode::Blur) {
         return apply_wca_policy(AccentState::EnableBlurBehind, 0u, 0x00000000u);
     }

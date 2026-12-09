@@ -719,6 +719,30 @@ int WINAPI wWinMain(
     // Watchdog's own event-driven supervisor/hotkey thread above Normal CPU-bound loads.
     (void)liteshell::ElevateInteractiveUiThreadPriority();
 
+    // 3.5. Windows Safe Mode (SM_CLEANBOOT: 1 = Minimal, 2 = Networking) is an emergency
+    //      recovery environment without GPU drivers or most system services. Hand the desktop
+    //      shell cleanly back to native explorer.exe for this session while preserving
+    //      HKCU Winlogon\Shell so the next normal boot resumes LiteShell seamlessly.
+    const int clean_boot_mode = ::GetSystemMetrics(SM_CLEANBOOT);
+    if (clean_boot_mode != 0) {
+        LS_LOG_INFO(
+            "Watchdog",
+            "Windows Safe Mode detected (SM_CLEANBOOT={}); handing off desktop shell to native explorer.exe",
+            clean_boot_mode);
+        TriggerCircuitBreakerFallbackToExplorer(false);
+        HANDLE switch_ev = ::OpenEventW(EVENT_MODIFY_STATE, FALSE, L"ShellDesktopSwitchEvent");
+        if (switch_ev != nullptr) {
+            ::SetEvent(switch_ev);
+            ::CloseHandle(switch_ev);
+        }
+        liteshell::Logger::Instance().Shutdown();
+        if (watchdog_mutex != nullptr) {
+            ::ReleaseMutex(watchdog_mutex);
+            ::CloseHandle(watchdog_mutex);
+        }
+        return 0;
+    }
+
     // 4. Verify co-located LiteShell.Host.exe exists; fallback immediately if missing
     const std::filesystem::path host_exe = ShellInstaller::GetCoLocatedHostExecutablePath();
     std::error_code ec;

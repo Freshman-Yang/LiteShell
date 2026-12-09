@@ -83,6 +83,13 @@ public:
         return using_warp_fallback_.load(std::memory_order_acquire);
     }
 
+    // Returns true when rendering on either explicit D3D11 WARP or a software DXGI adapter
+    // such as Microsoft Basic Render Driver (e.g., while a GPU driver is uninstalled/resetting).
+    [[nodiscard]] bool IsUsingSoftwareRendering() const noexcept {
+        return using_warp_fallback_.load(std::memory_order_acquire) ||
+               using_software_adapter_.load(std::memory_order_acquire);
+    }
+
     // ------------------------------------------------------------------------
     // Global Shared Factory & Device Accessors
     // ------------------------------------------------------------------------
@@ -198,6 +205,11 @@ public:
         HRESULT reason_hr = DXGI_ERROR_DEVICE_REMOVED,
         uint64_t failed_generation_id = 0);
 
+    // Probes whether a healthy non-software WDDM hardware GPU adapter is now available
+    // (e.g., after a GPU driver finishes installing) and promotes the pipeline back from
+    // WARP / Basic Render Driver to hardware acceleration.
+    bool TryRecoverHardwareAdapter();
+
     // Registers an internal synchronous recovery listener (invoked before EventBus broadcast).
     uint64_t AddDeviceRecoveredListener(DeviceRecoveredCallback callback);
     void RemoveDeviceRecoveredListener(uint64_t listener_id) noexcept;
@@ -217,6 +229,7 @@ private:
     EventBus* event_bus_{nullptr};
     std::atomic<bool> initialized_{false};
     std::atomic<bool> using_warp_fallback_{false};
+    std::atomic<bool> using_software_adapter_{false};
     std::atomic<bool> recovering_{false};
     std::atomic<uint64_t> device_generation_id_{0};
 
