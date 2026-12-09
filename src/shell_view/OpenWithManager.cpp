@@ -1701,10 +1701,6 @@ void AppendArchiveManagerFallbacks(CandidateAppCollector& collector) {
         sei.nShow = SW_SHOWNORMAL;
         if (::ShellExecuteExW(&sei)) {
             if (sei.hProcess != nullptr) {
-                const DWORD pid = ::GetProcessId(sei.hProcess);
-                if (pid != 0) {
-                    ::AllowSetForegroundWindow(pid);
-                }
                 ::CloseHandle(sei.hProcess);
             }
             return true;
@@ -1764,10 +1760,6 @@ void AppendArchiveManagerFallbacks(CandidateAppCollector& collector) {
         return false;
     }
     if (sei.hProcess != nullptr) {
-        const DWORD pid = ::GetProcessId(sei.hProcess);
-        if (pid != 0) {
-            ::AllowSetForegroundWindow(pid);
-        }
         ::CloseHandle(sei.hProcess);
     }
     return true;

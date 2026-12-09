@@ -1566,10 +1566,22 @@ private:
         }
     }
 
-    void CloseStartMenu(bool notify_bus, bool restore_previous_focus = false) {
+    void CloseStartMenu(
+        bool notify_bus,
+        bool restore_previous_focus = false,
+        bool preserve_foreground_for_launch = false) {
+        if (is_closing_start_menu_) {
+            return;
+        }
         if (!is_visible_ && !is_closing_anim_ && !IsVisible()) {
             return;
         }
+
+        struct ScopedCloseGuard {
+            bool& flag;
+            explicit ScopedCloseGuard(bool& f) noexcept : flag(f) { flag = true; }
+            ~ScopedCloseGuard() noexcept { flag = false; }
+        } close_guard(is_closing_start_menu_);
 
         if (ctx_.inputHook != nullptr && GetHwnd() != nullptr) {
             ctx_.inputHook->ClearTransientNavigationWindow(GetHwnd());
@@ -1603,7 +1615,25 @@ private:
             root_widget_->SetOpacity(1.0f);
         }
 
+        if (preserve_foreground_for_launch && owned_foreground) {
+            // Hand foreground to LiteShell's own HWND_BOTTOM shell window before hiding so
+            // ShowWindow(SW_HIDE) does not trigger ActivateOtherWindow onto an external app
+            // (which would revoke our foreground right and wipe ASFW_ANY).
+            const HWND shell_wnd = ::GetShellWindow();
+            if (shell_wnd != nullptr && shell_wnd != GetHwnd() &&
+                ::IsWindow(shell_wnd) != FALSE && ::IsWindowVisible(shell_wnd) != FALSE) {
+                DWORD shell_pid = 0;
+                (void)::GetWindowThreadProcessId(shell_wnd, &shell_pid);
+                if (shell_pid == ::GetCurrentProcessId()) {
+                    (void)::SetForegroundWindow(shell_wnd);
+                }
+            }
+        }
+
         Hide();
+        if (preserve_foreground_for_launch) {
+            (void)::AllowSetForegroundWindow(ASFW_ANY);
+        }
         if (grid_view_ != nullptr) {
             grid_view_->ClearRequestedIconTracking();
         }
@@ -1715,7 +1745,7 @@ private:
             return;
         }
 
-        CloseStartMenu(true, false);
+        CloseStartMenu(true, false, true);
 
         const std::shared_ptr<AsyncModuleLifetime> lifetime = async_lifetime_;
         core::PinnedAppItem item_copy = item;
@@ -1833,7 +1863,7 @@ private:
         if (updated_item.has_value() && ctx_.configCenter->SavePinnedConfig(cfg)) {
             ctx_.pinnedMgr->EnsureMissingIconCachesBakedAsync();
             RefreshAllPinStates(true);
-            CloseStartMenu(true);
+            CloseStartMenu(true, false, true);
             (void)ctx_.pinnedMgr->LaunchPinnedItem(*updated_item, force_admin);
         }
     }
@@ -2141,7 +2171,7 @@ private:
                     if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
                         return;
                     }
-                    CloseStartMenu(true, false);
+                    CloseStartMenu(true, false, true);
                     if (is_uwp_app) {
                         os::ProcessLauncher::OpenUriAsync(L"ms-settings:appsfeatures");
                     } else if (is_this_pc) {
@@ -2185,7 +2215,7 @@ private:
     void HandleActivateAllAppsItem(
         shell_view::CatalogAppEntry entry,
         bool run_as_admin) {
-        CloseStartMenu(true, false);
+        CloseStartMenu(true, false, true);
         if (ctx_.appCatalog != nullptr) {
             ctx_.appCatalog->LaunchApp(entry, run_as_admin);
         }
@@ -2371,7 +2401,7 @@ private:
                     if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
                         return;
                     }
-                    CloseStartMenu(true, false);
+                    CloseStartMenu(true, false, true);
                     if (is_uwp && !entry_copy.action_path.empty()) {
                         const std::wstring app_name =
                             entry_copy.name.empty() ? entry_copy.action_path : entry_copy.name;
@@ -2431,7 +2461,7 @@ private:
                     if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
                         return;
                     }
-                    CloseStartMenu(true, false);
+                    CloseStartMenu(true, false, true);
                     if (is_uwp) {
                         os::ProcessLauncher::OpenUriAsync(L"ms-settings:appsfeatures");
                     } else if (!expanded_fs_path.empty()) {
@@ -2823,6 +2853,7 @@ private:
     bool is_visible_ = false;
     bool is_opening_ = false;
     bool is_closing_anim_ = false;
+    bool is_closing_start_menu_ = false;
     bool backdrop_active_ = false;
     bool drag_hover_noactivate_ = false;
     bool in_outbound_ole_drag_ = false;

@@ -839,9 +839,6 @@ private:
 
         if (sei.hProcess != nullptr) {
             out_pid = ::GetProcessId(sei.hProcess);
-            if (out_pid != 0) {
-                ::AllowSetForegroundWindow(out_pid);
-            }
             ::CloseHandle(sei.hProcess);
         }
         return true;
@@ -1495,9 +1492,6 @@ private:
                     AO_NONE,
                     &pid);
                 if (SUCCEEDED(hr)) {
-                    if (pid != 0) {
-                        ::AllowSetForegroundWindow(pid);
-                    }
                     return Result<LaunchOutcome>::Ok(LaunchOutcome{pid, false});
                 }
             }
@@ -1555,9 +1549,6 @@ private:
             AO_NONE,
             &pid);
         if (SUCCEEDED(hr)) {
-            if (pid != 0) {
-                ::AllowSetForegroundWindow(pid);
-            }
             return Result<LaunchOutcome>::Ok(LaunchOutcome{pid, false});
         }
     }
@@ -1802,9 +1793,6 @@ ProcessLauncher::WindowsDefenderUiCallback& GetWindowsDefenderUiCallbackSlot() {
         if (::ShellExecuteExW(&sei)) {
             if (sei.hProcess != nullptr) {
                 out_pid = ::GetProcessId(sei.hProcess);
-                if (out_pid != 0) {
-                    ::AllowSetForegroundWindow(out_pid);
-                }
                 ::CloseHandle(sei.hProcess);
             }
             return true;
@@ -2638,9 +2626,6 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
                 hr);
         }
 
-        if (pid != 0) {
-            ::AllowSetForegroundWindow(pid);
-        }
         return Result<LaunchOutcome>::Ok(LaunchOutcome{pid, false});
     }
 
@@ -2691,9 +2676,6 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
                             expanded_args.empty() ? nullptr : expanded_args.c_str(),
                             AO_NONE,
                             &pid))) {
-                        if (pid != 0) {
-                            ::AllowSetForegroundWindow(pid);
-                        }
                         return Result<LaunchOutcome>::Ok(LaunchOutcome{pid, false});
                     }
                 }
@@ -3086,6 +3068,11 @@ void ProcessLauncher::LaunchAsync(LaunchRequest request, LaunchCallback on_compl
     if (request.target.empty()) {
         return;
     }
+
+    // Grant universal foreground activation permission synchronously on the caller (UI) thread
+    // while LiteShell still holds foreground ownership or the last input event (e.g. taskbar
+    // WS_EX_NOACTIVATE click, desktop/file manager double-click, Start Menu / Launcher).
+    (void)::AllowSetForegroundWindow(ASFW_ANY);
 
     static std::mutex s_debounce_mutex;
     static uint64_t s_last_key = 0;

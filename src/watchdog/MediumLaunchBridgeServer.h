@@ -21,6 +21,12 @@ public:
     void Start() noexcept;
     void Stop() noexcept;
 
+    // Runs a single launch request piped via inherited stdin/stdout inside a short-lived
+    // `LiteShell.Watchdog.exe --exec-detached` child process and exits so launched apps
+    // & logon startup items have a terminated parent PID and are NOT grouped under
+    // long-lived LiteShell in Windows Task Manager.
+    static int RunDetachedLauncherFromStdHandles() noexcept;
+
 private:
     static DWORD WINAPI AcceptThreadProc(LPVOID param) noexcept;
     void RunAcceptLoop() noexcept;

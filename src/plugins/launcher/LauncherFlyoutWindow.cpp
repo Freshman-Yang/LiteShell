@@ -1673,7 +1673,7 @@ void LauncherFlyoutWindow::ExecuteContextMenuCommand(int index, UINT cmdId) {
     if (cmdId == IDM_OPEN || cmdId == IDM_COPY_RESULT) {
         ExecuteItem(targetItem);
     } else if (cmdId == IDM_RUN_AS_ADMIN) {
-        HideWindow(true);
+        HideWindow(true, true);
         if (!targetItem.target_exe_path.empty() &&
             !EndsWithIgnoreCaseWide(actionPath, L".lnk") &&
             actionPath.size() > targetItem.target_exe_path.size() + 1 &&
@@ -1732,7 +1732,7 @@ void LauncherFlyoutWindow::ExecuteContextMenuCommand(int index, UINT cmdId) {
             (void)ctx_.pinnedMgr->PinItem(area, pinSource, targetItem.name);
         }
     } else if (cmdId == IDM_PROPERTIES) {
-        HideWindow(true);
+        HideWindow(true, true);
         const std::wstring propTarget = resolveFsTarget();
         if (!propTarget.empty()) {
             if (ctx_.fileOpEngine != nullptr) {
@@ -1744,10 +1744,10 @@ void LauncherFlyoutWindow::ExecuteContextMenuCommand(int index, UINT cmdId) {
             }
         }
     } else if (cmdId == IDM_APP_SETTINGS) {
-        HideWindow(true);
+        HideWindow(true, true);
         os::ProcessLauncher::OpenUriAsync(L"ms-settings:appsfeatures");
     } else if (cmdId == IDM_UNINSTALL) {
-        HideWindow(true);
+        HideWindow(true, true);
         if (targetItem.type == AppItemType::UWP && !actionPath.empty()) {
             const bool isEn = (I18n::GetLanguage() == Language::EnUS);
             const std::wstring appName = targetItem.name.empty() ? actionPath : targetItem.name;
@@ -2228,7 +2228,7 @@ void LauncherFlyoutWindow::ExecuteItem(const SearchItem& item) {
     if (is_explorer_exe) {
         if (StartsWithIgnoreCaseWide(shell_arg, L"shell:::{") ||
             shell_arg.starts_with(L"::{")) {
-            HideWindow(true);
+            HideWindow(true, true);
             os::LaunchRequest req{};
             req.target = L"explorer.exe";
             req.arguments = shell_arg;
@@ -2268,8 +2268,9 @@ void LauncherFlyoutWindow::ExecuteItem(const SearchItem& item) {
         }
     }
 
-    SearchManager::LaunchItem(item);
-    HideWindow(true);
+    const SearchItem item_copy = item;
+    HideWindow(true, true);
+    SearchManager::LaunchItem(item_copy);
 }
 
 void LauncherFlyoutWindow::ShowAndFocus(
@@ -2382,10 +2383,18 @@ void LauncherFlyoutWindow::ShowAndFocus(
     ::InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
-void LauncherFlyoutWindow::HideWindow(bool notify_bus) {
-    if (!m_hwnd || !::IsWindowVisible(m_hwnd)) {
+void LauncherFlyoutWindow::HideWindow(bool notify_bus, bool preserve_foreground_for_launch) {
+    if (m_isHiding || !m_hwnd || !::IsWindowVisible(m_hwnd)) {
         return;
     }
+
+    struct ScopedHidingGuard {
+        bool& flag;
+        explicit ScopedHidingGuard(bool& f) noexcept : flag(f) { flag = true; }
+        ~ScopedHidingGuard() noexcept { flag = false; }
+    } hidingGuard(m_isHiding);
+
+    const bool ownedForeground = (::GetForegroundWindow() == m_hwnd);
 
     m_isDraggingWindow = false;
     CloseContextMenu();
@@ -2396,7 +2405,24 @@ void LauncherFlyoutWindow::HideWindow(bool notify_bus) {
     m_widgetHost.SetFocusedWidget(nullptr);
     m_widgetHost.SuspendAnimationTimer();
 
+    if (preserve_foreground_for_launch && ownedForeground) {
+        // Transfer foreground to LiteShell's own HWND_BOTTOM shell window before hiding so
+        // ShowWindow(SW_HIDE) does not trigger ActivateOtherWindow onto an external app.
+        const HWND shellWnd = ::GetShellWindow();
+        if (shellWnd != nullptr && shellWnd != m_hwnd &&
+            ::IsWindow(shellWnd) != FALSE && ::IsWindowVisible(shellWnd) != FALSE) {
+            DWORD shellPid = 0;
+            (void)::GetWindowThreadProcessId(shellWnd, &shellPid);
+            if (shellPid == ::GetCurrentProcessId()) {
+                (void)::SetForegroundWindow(shellWnd);
+            }
+        }
+    }
+
     ::ShowWindow(m_hwnd, SW_HIDE);
+    if (preserve_foreground_for_launch) {
+        (void)::AllowSetForegroundWindow(ASFW_ANY);
+    }
 
     if (m_searchEdit) {
         m_searchEdit->SetPredictionSuffix(L"");
@@ -2652,7 +2678,7 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
 
         case WM_ACTIVATE: {
             if (LOWORD(wParam) == WA_INACTIVE) {
-                if (m_isShowing || m_isDraggingWindow) {
+                if (m_isShowing || m_isHiding || m_isDraggingWindow) {
                     return 0;
                 }
                 const HWND activatedHwnd = reinterpret_cast<HWND>(lParam);

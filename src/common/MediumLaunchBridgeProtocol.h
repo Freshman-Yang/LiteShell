@@ -224,9 +224,10 @@ namespace detail {
     out_succeeded = (resp.succeeded != 0);
     out_err = resp.win32_error;
     out_pid = resp.child_pid;
-    if (out_pid != 0) {
-        (void)::AllowSetForegroundWindow(out_pid);
-    }
+    // Keep ASFW_ANY intact instead of narrowing it to out_pid: AllowSetForegroundWindow
+    // is a single-slot override, and narrowing to a launcher/stub PID (e.g. Win11 Notepad
+    // launcher -> real session process, or single-instance forwarding apps) strips
+    // foreground activation rights from the process that actually creates the window.
     return BridgeCallStatus::Executed;
 }
 

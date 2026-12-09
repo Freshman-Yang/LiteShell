@@ -594,13 +594,57 @@ int HandleSwitchToLiteShellCommand() noexcept {
 
 } // namespace
 
+namespace {
+
+[[nodiscard]] bool HasExecDetachedSwitch(const wchar_t* cmd_line) noexcept {
+    if (cmd_line == nullptr || cmd_line[0] == L'\0') {
+        return false;
+    }
+    constexpr wchar_t kSwitch[] = L"--exec-detached";
+    constexpr size_t kSwitchLen = 15;
+    const wchar_t* p = cmd_line;
+    while (*p != L'\0') {
+        while (*p == L' ' || *p == L'\t') {
+            ++p;
+        }
+        if (*p == L'\0') {
+            break;
+        }
+        const bool quoted = (*p == L'"');
+        if (quoted) {
+            ++p;
+        }
+        const wchar_t* start = p;
+        while (*p != L'\0' && (quoted ? (*p != L'"') : (*p != L' ' && *p != L'\t'))) {
+            ++p;
+        }
+        const size_t len = static_cast<size_t>(p - start);
+        if (len == kSwitchLen && ::_wcsnicmp(start, kSwitch, kSwitchLen) == 0) {
+            return true;
+        }
+        if (quoted && *p == L'"') {
+            ++p;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 int WINAPI wWinMain(
     _In_ HINSTANCE /*hInstance*/,
     _In_opt_ HINSTANCE /*hPrevInstance*/,
-    _In_ LPWSTR /*lpCmdLine*/,
+    _In_ LPWSTR lpCmdLine,
     _In_ int /*nShowCmd*/) {
     // 0. Harden process-wide DLL search order against CWD / binary planting hijacks
     ::SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
+    // Fast-path: short-lived detached launcher trampoline (`LiteShell.Watchdog.exe --exec-detached`).
+    // Bypass all supervisor initialization to minimize launch latency and keep foreground activation intact.
+    if (HasExecDetachedSwitch(lpCmdLine)) {
+        ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+        return liteshell::watchdog::MediumLaunchBridgeServer::RunDetachedLauncherFromStdHandles();
+    }
 
     // 1. Lock working directory to System32, normalize any degraded inherited scheduling
     //    priority (e.g. Task Scheduler default Priority=7), and register crash handler

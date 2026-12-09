@@ -56,7 +56,7 @@ public:
     void HideFlyout(bool notify_bus = true);
 
     void ShowAndFocus(HMONITOR target_monitor = nullptr, std::wstring_view initial_query = {});
-    void HideWindow(bool notify_bus = true);
+    void HideWindow(bool notify_bus = true, bool preserve_foreground_for_launch = false);
 
     [[nodiscard]] bool IsVisible() const noexcept {
         return m_hwnd != nullptr && ::IsWindowVisible(m_hwnd) != FALSE;
@@ -152,6 +152,7 @@ private:
     int m_scrollbarDragStartOffset = 0;
     bool m_isTrackingMouse = false;
     bool m_isShowing = false;
+    bool m_isHiding = false;
     bool m_isDraggingWindow = false;
 
     // Direct2D / DirectWrite 核心接口（优先借用 RenderEngine 共享工厂）

@@ -471,6 +471,366 @@ private:
     return true;
 }
 
+bool ReadAllHandleSync(HANDLE h, void* buf, DWORD size) noexcept {
+    if (h == nullptr || h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    auto* dst = static_cast<uint8_t*>(buf);
+    DWORD total = 0;
+    while (total < size) {
+        DWORD got = 0;
+        if (::ReadFile(h, dst + total, size - total, &got, nullptr) == FALSE || got == 0) {
+            return false;
+        }
+        total += got;
+    }
+    return true;
+}
+
+bool WriteAllHandleSync(HANDLE h, const void* buf, DWORD size) noexcept {
+    if (h == nullptr || h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    const auto* src = static_cast<const uint8_t*>(buf);
+    DWORD total = 0;
+    while (total < size) {
+        DWORD written = 0;
+        if (::WriteFile(h, src + total, size - total, &written, nullptr) == FALSE || written == 0) {
+            return false;
+        }
+        total += written;
+    }
+    return true;
+}
+
+void PumpStaMessagesForMs(uint32_t duration_ms) noexcept {
+    const ULONGLONG deadline = ::GetTickCount64() + duration_ms;
+    for (;;) {
+        MSG msg{};
+        while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE) != FALSE) {
+            if (msg.message == WM_QUIT) {
+                return;
+            }
+            ::TranslateMessage(&msg);
+            ::DispatchMessageW(&msg);
+        }
+        const ULONGLONG now = ::GetTickCount64();
+        if (now >= deadline) {
+            break;
+        }
+        const DWORD rem = static_cast<DWORD>(deadline - now);
+        (void)::MsgWaitForMultipleObjectsEx(0, nullptr, rem, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+}
+
+struct LaunchExecutionContext {
+    DynamicLaunchApis apis;
+    HRESULT co_hr{E_FAIL};
+    IUnknown* folder_site{nullptr};
+    bool needs_com_grace{false};
+
+    void Cleanup() noexcept {
+        if (folder_site != nullptr) {
+            folder_site->Release();
+            folder_site = nullptr;
+        }
+        if (SUCCEEDED(co_hr) && apis.co_uninit != nullptr) {
+            apis.co_uninit();
+            co_hr = E_FAIL;
+        }
+        apis.Unload();
+    }
+};
+
+void ExecuteLaunchPayload(
+    const liteshell::launch_bridge::LaunchBridgeRequestHeader& hdr,
+    const std::vector<wchar_t>& blob,
+    liteshell::launch_bridge::LaunchBridgeResponse& resp,
+    LaunchExecutionContext& exec_ctx) noexcept {
+    using namespace liteshell::launch_bridge;
+
+    size_t pos = 0;
+    auto slice_str = [&](uint32_t count) -> std::wstring {
+        if (count == 0 || pos + count > blob.size()) return {};
+        std::wstring s(blob.data() + pos, count);
+        pos += count;
+        return s;
+    };
+    const std::wstring verb = slice_str(hdr.verb_chars);
+    const std::wstring file = slice_str(hdr.file_chars);
+    const std::wstring params = slice_str(hdr.params_chars);
+    const std::wstring dir = slice_str(hdr.dir_chars);
+    const std::wstring cls = slice_str(hdr.class_chars);
+
+    if (hdr.op == static_cast<uint32_t>(LaunchBridgeOp::ShellExecute)) {
+        const bool apis_loaded = exec_ctx.apis.Load();
+        if (exec_ctx.apis.co_init != nullptr) {
+            exec_ctx.co_hr = exec_ctx.apis.co_init(
+                nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        if (apis_loaded && exec_ctx.apis.shell_execute_ex != nullptr && !file.empty()) {
+            IUnknown* folder_site = nullptr;
+            if ((hdr.flags & kFlagAttachFolderSite) != 0) {
+                folder_site = TryCreateDynamicFolderSite(
+                    exec_ctx.apis,
+                    file,
+                    hdr.folder_sort_field,
+                    (hdr.flags & kFlagFolderSortAscending) != 0);
+            }
+
+            auto invoke_once = [&](IUnknown* site_ptr, DWORD& err_out, uint32_t& pid_out, bool& has_process) noexcept -> bool {
+                SHELLEXECUTEINFOW sei{};
+                sei.cbSize = sizeof(SHELLEXECUTEINFOW);
+                sei.fMask = (hdr.f_mask & kSafeShellExecuteMask) | SEE_MASK_NOCLOSEPROCESS;
+                if (!cls.empty()) {
+                    sei.fMask |= SEE_MASK_CLASSNAME;
+                    sei.lpClass = cls.c_str();
+                }
+                if (site_ptr != nullptr) {
+                    sei.fMask |= SEE_MASK_FLAG_HINST_IS_SITE;
+                    sei.hInstApp = reinterpret_cast<HINSTANCE>(site_ptr);
+                }
+                sei.hwnd = nullptr;
+                sei.lpVerb = verb.empty() ? nullptr : verb.c_str();
+                sei.lpFile = file.c_str();
+                sei.lpParameters = params.empty() ? nullptr : params.c_str();
+                sei.lpDirectory = dir.empty() ? nullptr : dir.c_str();
+                sei.nShow = hdr.show_cmd;
+
+                if (exec_ctx.apis.shell_execute_ex(&sei) == FALSE) {
+                    err_out = ::GetLastError();
+                    return false;
+                }
+                if (sei.hProcess != nullptr) {
+                    has_process = true;
+                    pid_out = ::GetProcessId(sei.hProcess);
+                    ::CloseHandle(sei.hProcess);
+                }
+                err_out = ERROR_SUCCESS;
+                return true;
+            };
+
+            DWORD exec_err = ERROR_SUCCESS;
+            uint32_t child_pid = 0;
+            bool has_process = false;
+            bool ok = false;
+            bool used_folder_site = false;
+            if (folder_site != nullptr) {
+                ok = invoke_once(folder_site, exec_err, child_pid, has_process);
+                if (ok) {
+                    used_folder_site = true;
+                } else if (exec_err != ERROR_CANCELLED) {
+                    exec_err = ERROR_SUCCESS;
+                    child_pid = 0;
+                    has_process = false;
+                    ok = invoke_once(nullptr, exec_err, child_pid, has_process);
+                }
+                if (used_folder_site) {
+                    // Keep folder_site alive during post-response COM grace period so
+                    // out-of-proc viewers (e.g. Photos) can query IFolderView2 sort order.
+                    exec_ctx.folder_site = folder_site;
+                    folder_site = nullptr;
+                } else {
+                    folder_site->Release();
+                    folder_site = nullptr;
+                }
+            } else {
+                ok = invoke_once(nullptr, exec_err, child_pid, has_process);
+            }
+
+            resp.succeeded = ok ? 1u : 0u;
+            resp.win32_error = ok ? ERROR_SUCCESS : exec_err;
+            resp.child_pid = child_pid;
+            // Asynchronous COM/DDE/protocol activations return no hProcess or rely on folder_site.
+            exec_ctx.needs_com_grace = ok && (used_folder_site || !has_process);
+        } else {
+            resp.win32_error = ERROR_MOD_NOT_FOUND;
+        }
+    } else if (hdr.op == static_cast<uint32_t>(LaunchBridgeOp::CreateProcessCmd)) {
+        if (!file.empty()) {
+            std::wstring mutable_cmd = file;
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = static_cast<WORD>(hdr.show_cmd);
+            PROCESS_INFORMATION pi{};
+            const wchar_t* cwd = dir.empty() ? nullptr : dir.c_str();
+            if (::CreateProcessW(
+                    nullptr,
+                    mutable_cmd.data(),
+                    nullptr,
+                    nullptr,
+                    FALSE,
+                    CREATE_DEFAULT_ERROR_MODE,
+                    nullptr,
+                    cwd,
+                    &si,
+                    &pi) != FALSE) {
+                resp.succeeded = 1u;
+                resp.win32_error = ERROR_SUCCESS;
+                resp.child_pid = pi.dwProcessId;
+                ::CloseHandle(pi.hThread);
+                ::CloseHandle(pi.hProcess);
+            } else {
+                resp.succeeded = 0u;
+                resp.win32_error = ::GetLastError();
+            }
+        }
+    }
+}
+
+// Spawns a short-lived `LiteShell.Watchdog.exe --exec-detached` trampoline so launched apps and
+// logon startup items have a terminated parent PID (just like explorer.exe under userinit.exe)
+// and therefore appear as independent top-level processes in Windows Task Manager rather than
+// collapsing under the long-lived LiteShell Watchdog process tree.
+bool TryExecuteViaDetachedTrampoline(
+    const liteshell::launch_bridge::LaunchBridgeRequestHeader& hdr,
+    const std::vector<wchar_t>& blob,
+    liteshell::launch_bridge::LaunchBridgeResponse& resp) noexcept {
+    wchar_t self_path[MAX_PATH * 2]{};
+    const DWORD self_len = ::GetModuleFileNameW(
+        nullptr, self_path, static_cast<DWORD>(sizeof(self_path) / sizeof(self_path[0])));
+    if (self_len == 0 || self_len >= (sizeof(self_path) / sizeof(self_path[0]))) {
+        return false;
+    }
+
+    SECURITY_ATTRIBUTES inherit_sa{};
+    inherit_sa.nLength = sizeof(inherit_sa);
+    inherit_sa.bInheritHandle = TRUE;
+
+    HANDLE req_rd = nullptr;
+    HANDLE req_wr = nullptr;
+    HANDLE resp_rd = nullptr;
+    HANDLE resp_wr = nullptr;
+    if (::CreatePipe(&req_rd, &req_wr, &inherit_sa, 0) == FALSE) {
+        return false;
+    }
+    if (::CreatePipe(&resp_rd, &resp_wr, &inherit_sa, 0) == FALSE) {
+        ::CloseHandle(req_rd);
+        ::CloseHandle(req_wr);
+        return false;
+    }
+
+    (void)::SetHandleInformation(req_wr, HANDLE_FLAG_INHERIT, 0);
+    (void)::SetHandleInformation(resp_rd, HANDLE_FLAG_INHERIT, 0);
+
+    SIZE_T attr_size = 0;
+    (void)::InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+    std::vector<uint8_t> attr_buf;
+    try {
+        attr_buf.resize(attr_size);
+    } catch (...) {
+        ::CloseHandle(req_rd);
+        ::CloseHandle(req_wr);
+        ::CloseHandle(resp_rd);
+        ::CloseHandle(resp_wr);
+        return false;
+    }
+
+    auto* attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+    if (::InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size) == FALSE) {
+        ::CloseHandle(req_rd);
+        ::CloseHandle(req_wr);
+        ::CloseHandle(resp_rd);
+        ::CloseHandle(resp_wr);
+        return false;
+    }
+
+    HANDLE inherited_handles[2] = {req_rd, resp_wr};
+    const bool attr_ok = ::UpdateProcThreadAttribute(
+        attr_list,
+        0,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        inherited_handles,
+        sizeof(inherited_handles),
+        nullptr,
+        nullptr) != FALSE;
+
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    // STARTF_FORCEOFFFEEDBACK prevents Win32 from flashing the app-starting wait cursor
+    // for the invisible trampoline process.
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK;
+    si.StartupInfo.hStdInput = req_rd;
+    si.StartupInfo.hStdOutput = resp_wr;
+    si.StartupInfo.hStdError = nullptr;
+    si.lpAttributeList = attr_list;
+
+    std::wstring cmd = L"\"";
+    cmd.append(self_path, self_len);
+    cmd.append(L"\" --exec-detached");
+
+    PROCESS_INFORMATION pi{};
+    BOOL created = FALSE;
+    if (attr_ok) {
+        const DWORD base_flags =
+            CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_DEFAULT_ERROR_MODE;
+        // Best-effort breakaway when Watchdog itself runs inside a breakaway-capable Job
+        // (falls back automatically if the enclosing Job forbids breakaway).
+        std::wstring cmd_try = cmd;
+        created = ::CreateProcessW(
+            self_path,
+            cmd_try.data(),
+            nullptr,
+            nullptr,
+            TRUE,
+            base_flags | CREATE_BREAKAWAY_FROM_JOB,
+            nullptr,
+            nullptr,
+            &si.StartupInfo,
+            &pi);
+        if (created == FALSE && ::GetLastError() == ERROR_ACCESS_DENIED) {
+            std::wstring cmd_fallback = cmd;
+            created = ::CreateProcessW(
+                self_path,
+                cmd_fallback.data(),
+                nullptr,
+                nullptr,
+                TRUE,
+                base_flags,
+                nullptr,
+                nullptr,
+                &si.StartupInfo,
+                &pi);
+        }
+    }
+
+    ::DeleteProcThreadAttributeList(attr_list);
+    ::CloseHandle(req_rd);
+    ::CloseHandle(resp_wr);
+
+    if (created == FALSE) {
+        ::CloseHandle(req_wr);
+        ::CloseHandle(resp_rd);
+        return false;
+    }
+
+    ::CloseHandle(pi.hThread);
+
+    bool io_ok = WriteAllHandleSync(req_wr, &hdr, static_cast<DWORD>(sizeof(hdr)));
+    if (io_ok && !blob.empty()) {
+        io_ok = WriteAllHandleSync(
+            req_wr, blob.data(), static_cast<DWORD>(blob.size() * sizeof(wchar_t)));
+    }
+    ::CloseHandle(req_wr);
+
+    liteshell::launch_bridge::LaunchBridgeResponse child_resp{};
+    if (io_ok) {
+        io_ok = ReadAllHandleSync(
+            resp_rd, &child_resp, static_cast<DWORD>(sizeof(child_resp))) &&
+            child_resp.magic == liteshell::launch_bridge::kProtocolMagic;
+    }
+    ::CloseHandle(resp_rd);
+    ::CloseHandle(pi.hProcess);
+
+    if (!io_ok) {
+        return false;
+    }
+
+    resp = child_resp;
+    return true;
+}
+
 void HandleClientPipeConnection(HANDLE pipe) noexcept {
     using namespace liteshell::launch_bridge;
 
@@ -520,132 +880,11 @@ void HandleClientPipeConnection(HANDLE pipe) noexcept {
         }
 
         if (payload_ok) {
-            size_t pos = 0;
-            auto slice_str = [&](uint32_t count) -> std::wstring {
-                if (count == 0) return {};
-                std::wstring s(blob.data() + pos, count);
-                pos += count;
-                return s;
-            };
-            const std::wstring verb = slice_str(hdr.verb_chars);
-            const std::wstring file = slice_str(hdr.file_chars);
-            const std::wstring params = slice_str(hdr.params_chars);
-            const std::wstring dir = slice_str(hdr.dir_chars);
-            const std::wstring cls = slice_str(hdr.class_chars);
-
-            DynamicLaunchApis apis;
-            const bool apis_loaded = apis.Load();
-            HRESULT co_hr = E_FAIL;
-            if (apis.co_init != nullptr) {
-                co_hr = apis.co_init(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            if (!TryExecuteViaDetachedTrampoline(hdr, blob, resp)) {
+                LaunchExecutionContext fallback_ctx{};
+                ExecuteLaunchPayload(hdr, blob, resp, fallback_ctx);
+                fallback_ctx.Cleanup();
             }
-
-            if (hdr.op == static_cast<uint32_t>(LaunchBridgeOp::ShellExecute)) {
-                if (apis_loaded && apis.shell_execute_ex != nullptr && !file.empty()) {
-                    IUnknown* folder_site = nullptr;
-                    if ((hdr.flags & kFlagAttachFolderSite) != 0) {
-                        folder_site = TryCreateDynamicFolderSite(
-                            apis,
-                            file,
-                            hdr.folder_sort_field,
-                            (hdr.flags & kFlagFolderSortAscending) != 0);
-                    }
-
-                    auto invoke_once = [&](IUnknown* site_ptr, DWORD& err_out, uint32_t& pid_out) noexcept -> bool {
-                        SHELLEXECUTEINFOW sei{};
-                        sei.cbSize = sizeof(SHELLEXECUTEINFOW);
-                        sei.fMask = (hdr.f_mask & kSafeShellExecuteMask) | SEE_MASK_NOCLOSEPROCESS;
-                        if (!cls.empty()) {
-                            sei.fMask |= SEE_MASK_CLASSNAME;
-                            sei.lpClass = cls.c_str();
-                        }
-                        if (site_ptr != nullptr) {
-                            sei.fMask |= SEE_MASK_FLAG_HINST_IS_SITE;
-                            sei.hInstApp = reinterpret_cast<HINSTANCE>(site_ptr);
-                        }
-                        sei.hwnd = nullptr;
-                        sei.lpVerb = verb.empty() ? nullptr : verb.c_str();
-                        sei.lpFile = file.c_str();
-                        sei.lpParameters = params.empty() ? nullptr : params.c_str();
-                        sei.lpDirectory = dir.empty() ? nullptr : dir.c_str();
-                        sei.nShow = hdr.show_cmd;
-
-                        if (apis.shell_execute_ex(&sei) == FALSE) {
-                            err_out = ::GetLastError();
-                            return false;
-                        }
-                        if (sei.hProcess != nullptr) {
-                            pid_out = ::GetProcessId(sei.hProcess);
-                            if (pid_out != 0) {
-                                (void)::AllowSetForegroundWindow(pid_out);
-                            }
-                            ::CloseHandle(sei.hProcess);
-                        }
-                        err_out = ERROR_SUCCESS;
-                        return true;
-                    };
-
-                    DWORD exec_err = ERROR_SUCCESS;
-                    uint32_t child_pid = 0;
-                    bool ok = false;
-                    if (folder_site != nullptr) {
-                        ok = invoke_once(folder_site, exec_err, child_pid);
-                        if (!ok && exec_err != ERROR_CANCELLED) {
-                            exec_err = ERROR_SUCCESS;
-                            child_pid = 0;
-                            ok = invoke_once(nullptr, exec_err, child_pid);
-                        }
-                        folder_site->Release();
-                        folder_site = nullptr;
-                    } else {
-                        ok = invoke_once(nullptr, exec_err, child_pid);
-                    }
-
-                    resp.succeeded = ok ? 1u : 0u;
-                    resp.win32_error = ok ? ERROR_SUCCESS : exec_err;
-                    resp.child_pid = child_pid;
-                } else {
-                    resp.win32_error = ERROR_MOD_NOT_FOUND;
-                }
-            } else if (hdr.op == static_cast<uint32_t>(LaunchBridgeOp::CreateProcessCmd)) {
-                if (!file.empty()) {
-                    std::wstring mutable_cmd = file;
-                    STARTUPINFOW si{};
-                    si.cb = sizeof(si);
-                    si.dwFlags = STARTF_USESHOWWINDOW;
-                    si.wShowWindow = static_cast<WORD>(hdr.show_cmd);
-                    PROCESS_INFORMATION pi{};
-                    const wchar_t* cwd = dir.empty() ? nullptr : dir.c_str();
-                    if (::CreateProcessW(
-                            nullptr,
-                            mutable_cmd.data(),
-                            nullptr,
-                            nullptr,
-                            FALSE,
-                            CREATE_DEFAULT_ERROR_MODE,
-                            nullptr,
-                            cwd,
-                            &si,
-                            &pi) != FALSE) {
-                        resp.succeeded = 1u;
-                        resp.win32_error = ERROR_SUCCESS;
-                        resp.child_pid = pi.dwProcessId;
-                        if (pi.dwProcessId != 0) {
-                            (void)::AllowSetForegroundWindow(pi.dwProcessId);
-                        }
-                        ::CloseHandle(pi.hThread);
-                        ::CloseHandle(pi.hProcess);
-                    } else {
-                        resp.succeeded = 0u;
-                        resp.win32_error = ::GetLastError();
-                    }
-                }
-            }
-
-            if (SUCCEEDED(co_hr) && apis.co_uninit != nullptr) {
-                apis.co_uninit();
-            }
-            apis.Unload();
         }
     }
 
@@ -657,6 +896,64 @@ void HandleClientPipeConnection(HANDLE pipe) noexcept {
 }
 
 } // namespace
+
+int MediumLaunchBridgeServer::RunDetachedLauncherFromStdHandles() noexcept {
+    using namespace liteshell::launch_bridge;
+
+    HANDLE h_in = ::GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE h_out = ::GetStdHandle(STD_OUTPUT_HANDLE);
+
+    LaunchBridgeResponse resp{};
+    resp.magic = kProtocolMagic;
+    resp.succeeded = 0;
+    resp.win32_error = ERROR_INVALID_PARAMETER;
+    resp.child_pid = 0;
+
+    LaunchExecutionContext exec_ctx{};
+    LaunchBridgeRequestHeader hdr{};
+    if (ReadAllHandleSync(h_in, &hdr, static_cast<DWORD>(sizeof(hdr))) &&
+        hdr.magic == kProtocolMagic) {
+        const uint64_t total_chars =
+            static_cast<uint64_t>(hdr.verb_chars) +
+            static_cast<uint64_t>(hdr.file_chars) +
+            static_cast<uint64_t>(hdr.params_chars) +
+            static_cast<uint64_t>(hdr.dir_chars) +
+            static_cast<uint64_t>(hdr.class_chars);
+        if (total_chars * sizeof(wchar_t) <= kMaxPayloadBytes) {
+            std::vector<wchar_t> blob;
+            bool payload_ok = true;
+            if (total_chars > 0) {
+                try {
+                    blob.resize(static_cast<size_t>(total_chars));
+                    payload_ok = ReadAllHandleSync(
+                        h_in,
+                        blob.data(),
+                        static_cast<DWORD>(total_chars * sizeof(wchar_t)));
+                } catch (...) {
+                    payload_ok = false;
+                }
+            }
+            if (payload_ok) {
+                ExecuteLaunchPayload(hdr, blob, resp, exec_ctx);
+            }
+        }
+    }
+
+    // Write response and close stdout BEFORE any post-launch COM grace period so
+    // Watchdog and Host return immediately with zero added latency.
+    (void)WriteAllHandleSync(h_out, &resp, static_cast<DWORD>(sizeof(resp)));
+    if (h_out != nullptr && h_out != INVALID_HANDLE_VALUE) {
+        (void)::FlushFileBuffers(h_out);
+        ::CloseHandle(h_out);
+        (void)::SetStdHandle(STD_OUTPUT_HANDLE, nullptr);
+    }
+
+    if (exec_ctx.needs_com_grace) {
+        PumpStaMessagesForMs(400);
+    }
+    exec_ctx.Cleanup();
+    return resp.succeeded ? 0 : 1;
+}
 
 void MediumLaunchBridgeServer::Start() noexcept {
     if (accept_thread_ != nullptr) {
