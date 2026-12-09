@@ -609,13 +609,19 @@ public:
 
         const RectF local = GetLocalBounds();
         float radius = 8.0f;
+        bool is_dark_mode = true;
         {
             ColorRgba bg_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::BgElevated);
             if (owner_->ctx_.themeManager != nullptr) {
                 const auto theme = owner_->ctx_.themeManager->GetResolvedTheme();
                 radius = theme.corner_radius_dip;
+                is_dark_mode = theme.is_dark_mode;
                 bg_col = core::ThemeManager::ResolveWindowSurfaceTint(
                     theme, core::ShellSurfaceKind::Flyout, owner_->backdrop_active_, true);
+            } else {
+                const float bg_luma =
+                    0.2126f * bg_col.r + 0.7152f * bg_col.g + 0.0722f * bg_col.b;
+                is_dark_mode = (bg_luma < 0.5f);
             }
             if (auto* bg_br = ctx.brushes->GetOrCreateSolidBrush(bg_col)) {
                 const D2D1_ROUNDED_RECT bg_rr = D2D1::RoundedRect(
@@ -851,7 +857,8 @@ public:
                     }
                 }
 
-                if (ID2D1Bitmap1* btn_bmp = owner_->ResolveDecodedIconBitmap(btn.icon)) {
+                if (ID2D1Bitmap1* btn_bmp =
+                        owner_->ResolveThumbBarIconBitmap(btn.icon, is_dark_mode)) {
                     const float icon_dim = (std::min)(
                         kThumbBtnIconDip,
                         (std::max)(8.0f, (std::min)(btn_rc.Width(), btn_rc.Height()) - 4.0f));
@@ -2044,6 +2051,149 @@ ID2D1Bitmap1* ThumbnailPeekFlyout::ResolveDecodedIconBitmap(
     return raw_ptr;
 }
 
+namespace {
+
+[[nodiscard]] bool ShouldInvertMonochromeThumbBarIcon(
+    const os::DecodedIconBitmap& bmp,
+    bool is_dark_mode) noexcept {
+    if (!bmp.IsValid()) {
+        return false;
+    }
+
+    const uint8_t* px = bmp.premultiplied_bgra.data();
+    const size_t byte_count = bmp.premultiplied_bgra.size();
+    float total_w = 0.0f;
+    float sum_chroma = 0.0f;
+    float sum_luma = 0.0f;
+    float colorful_w = 0.0f;
+    float bright_w = 0.0f;
+    float dark_w = 0.0f;
+
+    for (size_t i = 0; i + 3 < byte_count; i += 4) {
+        const uint8_t a = px[i + 3];
+        if (a < 16u) {
+            continue;
+        }
+        const float w = static_cast<float>(a) * (1.0f / 255.0f);
+        const float inv_a = 1.0f / static_cast<float>(a);
+        const float b = std::clamp(static_cast<float>(px[i + 0]) * inv_a, 0.0f, 1.0f);
+        const float g = std::clamp(static_cast<float>(px[i + 1]) * inv_a, 0.0f, 1.0f);
+        const float r = std::clamp(static_cast<float>(px[i + 2]) * inv_a, 0.0f, 1.0f);
+
+        const float max_c = (std::max)({r, g, b});
+        const float min_c = (std::min)({r, g, b});
+        const float chroma = max_c - min_c;
+        const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+
+        total_w += w;
+        sum_chroma += chroma * w;
+        sum_luma += luma * w;
+        if (chroma > 0.20f) {
+            colorful_w += w;
+        }
+        if (luma >= 0.58f) {
+            bright_w += w;
+        }
+        if (luma <= 0.42f) {
+            dark_w += w;
+        }
+    }
+
+    if (total_w <= 0.0f) {
+        return false;
+    }
+
+    const float avg_chroma = sum_chroma / total_w;
+    const float avg_luma = sum_luma / total_w;
+    const float colorful_ratio = colorful_w / total_w;
+    const float bright_ratio = bright_w / total_w;
+    const float dark_ratio = dark_w / total_w;
+
+    const bool is_achromatic = (avg_chroma <= 0.12f) && (colorful_ratio <= 0.08f);
+    if (!is_achromatic) {
+        return false;
+    }
+
+    if (is_dark_mode) {
+        return (avg_luma <= 0.42f) && (bright_ratio <= 0.05f);
+    }
+    return (avg_luma >= 0.72f) && (dark_ratio <= 0.05f);
+}
+
+} // namespace
+
+ID2D1Bitmap1* ThumbnailPeekFlyout::ResolveThumbBarIconBitmap(
+    const os::DecodedIconBitmap& bmp,
+    bool is_dark_mode) {
+    if (!bmp.IsValid() || !ctx_.renderEngine) {
+        return nullptr;
+    }
+
+    const uint64_t theme_salt =
+        is_dark_mode ? 0x9E3779B97F4A7C15ull : 0xBF58476D1CE4E5B9ull;
+    uint64_t cache_key = bmp.pixel_hash ^ theme_salt;
+    if (cache_key == 0) {
+        cache_key = theme_salt;
+    }
+
+    if (auto it = icon_cache_.find(cache_key);
+        it != icon_cache_.end() && it->second != nullptr) {
+        return it->second.Get();
+    }
+
+    if (!ShouldInvertMonochromeThumbBarIcon(bmp, is_dark_mode)) {
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> raw = ResolveDecodedIconBitmap(bmp);
+        if (raw != nullptr) {
+            if (icon_cache_.size() > 64) {
+                icon_cache_.clear();
+            }
+            ID2D1Bitmap1* raw_ptr = raw.Get();
+            icon_cache_[cache_key] = std::move(raw);
+            return raw_ptr;
+        }
+        return nullptr;
+    }
+
+    const uint8_t* src = bmp.premultiplied_bgra.data();
+    const size_t byte_count = bmp.premultiplied_bgra.size();
+    std::vector<uint8_t> adapted(byte_count);
+    for (size_t i = 0; i + 3 < byte_count; i += 4) {
+        const uint32_t a = src[i + 3];
+        if (a == 0u) {
+            adapted[i + 0] = 0u;
+            adapted[i + 1] = 0u;
+            adapted[i + 2] = 0u;
+            adapted[i + 3] = 0u;
+            continue;
+        }
+        const uint32_t luma_p =
+            (54u * static_cast<uint32_t>(src[i + 2]) +
+             183u * static_cast<uint32_t>(src[i + 1]) +
+             19u * static_cast<uint32_t>(src[i + 0]) + 128u) >> 8;
+        const uint8_t inv = static_cast<uint8_t>(a - (std::min)(luma_p, a));
+        adapted[i + 0] = inv;
+        adapted[i + 1] = inv;
+        adapted[i + 2] = inv;
+        adapted[i + 3] = static_cast<uint8_t>(a);
+    }
+
+    auto bmp_res = ctx_.renderEngine->CreateBitmapFromMemory(
+        static_cast<uint32_t>(bmp.width),
+        static_cast<uint32_t>(bmp.height),
+        static_cast<uint32_t>(bmp.width) * 4u,
+        adapted.data());
+    if (!bmp_res.IsOk() || !bmp_res.Value()) {
+        return ResolveDecodedIconBitmap(bmp);
+    }
+
+    ID2D1Bitmap1* raw_ptr = bmp_res.Value().Get();
+    if (icon_cache_.size() > 64) {
+        icon_cache_.clear();
+    }
+    icon_cache_[cache_key] = std::move(bmp_res.Value());
+    return raw_ptr;
+}
+
 ID2D1Bitmap1* ThumbnailPeekFlyout::ResolveCardIconBitmap(const TrackedWindowInstance& inst) {
     return ResolveDecodedIconBitmap(inst.runtime_icon_bitmap);
 }
@@ -2852,6 +3002,8 @@ void ThumbnailPeekFlyout::ApplyThemeAndMaterial() {
     if (!IsValid()) {
         return;
     }
+
+    icon_cache_.clear();
 
     if (ctx_.themeManager) {
         backdrop_active_ = ctx_.themeManager->ApplyWindowMaterial(

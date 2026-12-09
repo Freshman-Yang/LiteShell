@@ -205,6 +205,9 @@ private:
     static void SendCloseToWindowSafe(HWND hwnd) noexcept;
 
     ID2D1Bitmap1* ResolveDecodedIconBitmap(const os::DecodedIconBitmap& bmp);
+    ID2D1Bitmap1* ResolveThumbBarIconBitmap(
+        const os::DecodedIconBitmap& bmp,
+        bool is_dark_mode);
     ID2D1Bitmap1* ResolveCardIconBitmap(const TrackedWindowInstance& inst);
     ID2D1Bitmap1* ResolveCardHighResIconBitmap(
         const TrackedWindowInstance& inst,
