@@ -89,6 +89,11 @@ namespace {
            EqualsCaseInsensitiveAsciiW(aumid, L"Microsoft.Windows.Explorer");
 }
 
+[[nodiscard]] bool IsSettingsTargetOrAumid(std::wstring_view raw) noexcept {
+    return EqualsCaseInsensitiveAsciiW(raw, kSettingsAumid) ||
+           EqualsCaseInsensitiveAsciiW(raw, kSettingsTargetUri);
+}
+
 [[nodiscard]] std::wstring TrimQuotesAndSpaces(std::wstring_view input) {
     while (!input.empty() &&
            (input.front() == L' ' || input.front() == L'\t' || input.front() == L'"')) {
@@ -210,6 +215,9 @@ namespace {
     }
     if (IsControlPanelVirtualPath(stripped) || IsControlPanelExecutablePath(stripped)) {
         return is_en ? L"Control Panel" : ZhUiC(L"控制面板");
+    }
+    if (IsSettingsTargetOrAumid(stripped)) {
+        return std::wstring(TrZhEn(L"设置", L"Settings"));
     }
 
     // Drive root ("C:" or "C:\" or "C:/")
@@ -710,7 +718,9 @@ bool PinnedItemsManager::PinItem(
     // Prefer extracting the 256px icon from the original shortcut/path before the user deletes it,
     // except for UWP shortcuts where shell:AppsFolder\<AUMID> avoids grabbing explorer.exe's icon.
     const std::wstring icon_source =
-        (unpacked.target == kVirtualPathControlPanel)
+        (unpacked.target == kVirtualPathControlPanel ||
+         IsSettingsTargetOrAumid(unpacked.target) ||
+         IsSettingsTargetOrAumid(unpacked.aumid))
             ? unpacked.target
             : (is_uwp && !unpacked.aumid.empty()
                    ? unpacked.aumid
@@ -840,6 +850,10 @@ bool PinnedItemsManager::PinRunningWindow(
         return PinItem(area, kVirtualPathThisPc, ExtractStemDisplayName(kVirtualPathThisPc));
     }
 
+    if (IsSettingsTargetOrAumid(aumid)) {
+        return PinItem(area, kSettingsTargetUri, ExtractStemDisplayName(kSettingsTargetUri));
+    }
+
     if (IsHostExecutablePath(exe_path)) {
         wchar_t cls_buf[128]{};
         const int cls_len = ::GetClassNameW(hwnd, cls_buf, static_cast<int>(std::size(cls_buf)));
@@ -847,6 +861,9 @@ bool PinnedItemsManager::PinRunningWindow(
         if (cls.find(L"FileExplorer") != std::wstring_view::npos ||
             cls.find(L"FileManager") != std::wstring_view::npos) {
             return PinItem(area, kVirtualPathThisPc, ExtractStemDisplayName(kVirtualPathThisPc));
+        }
+        if (cls.find(L"SettingsWnd") != std::wstring_view::npos) {
+            return PinItem(area, kSettingsTargetUri, ExtractStemDisplayName(kSettingsTargetUri));
         }
         return false;
     }
@@ -1099,6 +1116,24 @@ bool PinnedItemsManager::LaunchPinnedItem(const core::PinnedAppItem& item, bool 
         req.run_as_admin = force_admin || item.run_as_admin;
         ProcessLauncher::LaunchAsync(std::move(req));
         return true;
+    }
+
+    if (IsSettingsTargetOrAumid(item.aumid) || IsSettingsTargetOrAumid(item.target)) {
+        if (event_bus_ != nullptr) {
+            POINT pt{};
+            ::GetCursorPos(&pt);
+            events::RequestToggleFlyoutEvent ev{};
+            ev.target = events::FlyoutKind::SettingsDialog;
+            ev.mode = events::FlyoutToggleMode::OpenOnly;
+            ev.anchorMonitor = ::MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if (event_bus_->IsMainThread()) {
+                event_bus_->Publish(ev);
+            } else {
+                event_bus_->PostToMainThread(std::move(ev));
+            }
+            return true;
+        }
+        return false;
     }
 
     if (IsFileManagerAumid(item.aumid) || IsHostExecutablePath(item.target)) {
@@ -1368,6 +1403,18 @@ core::PinnedAppItem PinnedItemsManager::UnpackAndDecoupleTarget(
         item.aumid = kFileManagerAumid;
         if (explicit_display_name.empty()) {
             item.name = ExtractStemDisplayName(kVirtualPathThisPc);
+        }
+        item.id = ComputeShortHashId(item.target);
+        item.icon_cache = L"cache/icons/" + FileSystemUtils::Utf8ToWide(item.id) + L".png";
+        return item;
+    }
+
+    if (IsSettingsTargetOrAumid(clean_input)) {
+        item.type = "uri";
+        item.target = std::wstring(kSettingsTargetUri);
+        item.aumid = kSettingsAumid;
+        if (explicit_display_name.empty()) {
+            item.name = ExtractStemDisplayName(kSettingsTargetUri);
         }
         item.id = ComputeShortHashId(item.target);
         item.icon_cache = L"cache/icons/" + FileSystemUtils::Utf8ToWide(item.id) + L".png";

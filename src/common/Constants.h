@@ -133,6 +133,10 @@ inline constexpr wchar_t kFileMgrStateTomlFileName[] = L"filemgr_state.toml";
 inline constexpr wchar_t kHostExecutableName[] = L"LiteShell.Host.exe";
 inline constexpr wchar_t kWatchdogExecutableName[] = L"LiteShell.Watchdog.exe";
 inline constexpr wchar_t kFileManagerAumid[] = L"LiteShell.FileManager";
+inline constexpr wchar_t kSettingsAumid[] = L"LiteShell.Settings";
+inline constexpr wchar_t kSettingsTargetUri[] = L"internal://settings";
+inline constexpr wchar_t kNativeSettingsAppsFolderPath[] =
+    L"shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
 inline constexpr const wchar_t* kControlPanelAumid = L"Microsoft.Windows.ControlPanel";
 
 [[nodiscard]] inline constexpr bool EqualsCaseInsensitiveAsciiW(

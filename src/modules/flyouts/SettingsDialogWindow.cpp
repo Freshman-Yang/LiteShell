@@ -2,6 +2,7 @@
 #include "SettingsDialogWindow.h"
 #include "common/I18n.h"
 #include "common/Logger.h"
+#include "shell_view/IconExtractionPipeline.h"
 #include "shell_view/ShellContextExtensionManager.h"
 #include "ui/controls/InlineEditBox.h"
 #include "ui/controls/ItemCheckboxPainter.h"
@@ -9,6 +10,8 @@
 #include "ui/controls/ScrollBarControl.h"
 
 #include <knownfolders.h>
+#include <propkey.h>
+#include <propvarutil.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <winrt/base.h>
@@ -17,7 +20,454 @@ namespace liteshell::modules {
 
 namespace {
 
-constexpr wchar_t kSettingsDialogWindowClass[] = L"LiteShell_SettingsDialogWnd";
+inline constexpr wchar_t kSettingsWindowClass[] = L"LiteShell_SettingsWnd";
+constexpr wchar_t kUninstallDialogWindowClass[] = L"LiteShell_UninstallDialogWnd";
+
+[[nodiscard]] float QueryMonitorLandscapeAspect(HMONITOR monitor) noexcept {
+    HMONITOR target = monitor;
+    if (target == nullptr) {
+        target = ::MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    }
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (target != nullptr && ::GetMonitorInfoW(target, &mi) != FALSE) {
+        const int w = std::abs(mi.rcMonitor.right - mi.rcMonitor.left);
+        const int h = std::abs(mi.rcMonitor.bottom - mi.rcMonitor.top);
+        if (w > 0 && h > 0) {
+            const float long_side = static_cast<float>((std::max)(w, h));
+            const float short_side = static_cast<float>((std::min)(w, h));
+            return std::clamp(long_side / short_side, 1.25f, 2.40f);
+        }
+    }
+    return 16.0f / 9.0f;
+}
+
+struct WallpaperPreviewLayout {
+    float row_height_dip = 144.0f;
+    float main_x = 0.0f;
+    float main_y_rel = 12.0f;
+    float main_w = 200.0f;
+    float main_h = 112.0f;
+    bool show_portrait = false;
+    float port_x = 0.0f;
+    float port_w = 0.0f;
+    float port_h = 112.0f;
+    float btn_x = 0.0f;
+    float btn_y_rel = 57.0f;
+    float btn_w = 104.0f;
+    float btn_h = 30.0f;
+};
+
+[[nodiscard]] WallpaperPreviewLayout ComputeWallpaperPreviewLayout(
+    float card_left,
+    float card_right,
+    float landscape_aspect,
+    bool has_portrait,
+    float desired_btn_w) noexcept {
+    WallpaperPreviewLayout out{};
+    const float card_w = (std::max)(220.0f, card_right - card_left);
+    const float inner_w = (std::max)(180.0f, card_w - 28.0f);
+    const float aspect = std::clamp(landscape_aspect, 1.25f, 2.40f);
+    const float portrait_aspect = 1.0f / aspect;
+
+    out.btn_h = 30.0f;
+    out.btn_w = std::clamp(desired_btn_w, 96.0f, (std::max)(112.0f, inner_w * 0.34f));
+
+    const float gap_before_btn = 16.0f;
+    const float port_gap = has_portrait ? 10.0f : 0.0f;
+    const float avail_preview_w = (std::max)(120.0f, inner_w - out.btn_w - gap_before_btn);
+    const float desired_h = std::clamp(114.0f + (card_w - 480.0f) * 0.10f, 110.0f, 154.0f);
+    const float total_aspect = has_portrait ? (aspect + portrait_aspect) : aspect;
+    const float max_h_for_w = (avail_preview_w - port_gap) / total_aspect;
+    const float preview_h = std::round(std::clamp((std::min)(desired_h, max_h_for_w), 74.0f, 154.0f));
+
+    out.main_h = preview_h;
+    out.main_w = std::round(preview_h * aspect);
+    out.main_x = card_left + 14.0f;
+    out.main_y_rel = 12.0f;
+
+    out.show_portrait = has_portrait;
+    if (has_portrait) {
+        out.port_h = preview_h;
+        out.port_w = std::round(preview_h * portrait_aspect);
+        out.port_x = out.main_x + out.main_w + port_gap;
+    }
+
+    out.row_height_dip = preview_h + 24.0f;
+    out.btn_x = card_right - 14.0f - out.btn_w;
+    out.btn_y_rel = out.main_y_rel + out.main_h - out.btn_h;
+    return out;
+}
+
+// Decodes an image file via WIC according to WallpaperFitMode and bakes 4x4 supersampled
+// rounded corners + subtle 1px translucent bezel directly into premultiplied BGRA pixels
+// so D2D renders a pure textured quad with zero curve VB overhead on Adreno.
+[[nodiscard]] std::vector<uint8_t> DecodeRoundedWallpaperThumbPbgra(
+    const std::wstring& path,
+    uint32_t thumb_w,
+    uint32_t thumb_h,
+    float radius_px,
+    core::WallpaperFitMode fit_mode = core::WallpaperFitMode::Fill,
+    ColorRgba bg_color = ColorRgba::FromHex("#1E1E2E")) {
+    std::vector<uint8_t> pixels;
+    if (path.empty() || thumb_w == 0u || thumb_h == 0u) {
+        return pixels;
+    }
+
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+    if (FAILED(::CoCreateInstance(
+            CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+        !factory) {
+        return pixels;
+    }
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(factory->CreateDecoderFromFilename(
+            path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) ||
+        !decoder) {
+        return pixels;
+    }
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame)) || !frame) {
+        return pixels;
+    }
+    UINT src_w = 0, src_h = 0;
+    if (FAILED(frame->GetSize(&src_w, &src_h)) || src_w == 0 || src_h == 0) {
+        return pixels;
+    }
+
+    const uint32_t stride = thumb_w * 4u;
+    pixels.resize(static_cast<size_t>(stride) * static_cast<size_t>(thumb_h));
+
+    auto fill_canvas_solid = [&]() {
+        const uint8_t b = static_cast<uint8_t>(std::clamp(std::lround(bg_color.b * 255.0f), 0L, 255L));
+        const uint8_t g = static_cast<uint8_t>(std::clamp(std::lround(bg_color.g * 255.0f), 0L, 255L));
+        const uint8_t r = static_cast<uint8_t>(std::clamp(std::lround(bg_color.r * 255.0f), 0L, 255L));
+        for (size_t i = 0; i < pixels.size(); i += 4u) {
+            pixels[i + 0u] = b;
+            pixels[i + 1u] = g;
+            pixels[i + 2u] = r;
+            pixels[i + 3u] = 255u;
+        }
+    };
+
+    auto decode_scaled_source = [&](IWICBitmapSource* src, UINT dst_w, UINT dst_h, std::vector<uint8_t>& out_buf) -> bool {
+        Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+        if (FAILED(factory->CreateBitmapScaler(&scaler)) || !scaler ||
+            FAILED(scaler->Initialize(src, dst_w, dst_h, WICBitmapInterpolationModeFant))) {
+            return false;
+        }
+        Microsoft::WRL::ComPtr<IWICFormatConverter> conv;
+        if (FAILED(factory->CreateFormatConverter(&conv)) || !conv ||
+            FAILED(conv->Initialize(
+                scaler.Get(),
+                GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                nullptr,
+                0.0,
+                WICBitmapPaletteTypeCustom))) {
+            return false;
+        }
+        const uint32_t s_stride = dst_w * 4u;
+        out_buf.resize(static_cast<size_t>(s_stride) * static_cast<size_t>(dst_h));
+        return SUCCEEDED(conv->CopyPixels(nullptr, s_stride, static_cast<UINT>(out_buf.size()), out_buf.data()));
+    };
+
+    const double sx = static_cast<double>(thumb_w) / static_cast<double>(src_w);
+    const double sy = static_cast<double>(thumb_h) / static_cast<double>(src_h);
+
+    if (fit_mode == core::WallpaperFitMode::Stretch) {
+        if (!decode_scaled_source(frame.Get(), thumb_w, thumb_h, pixels)) {
+            pixels.clear();
+            return pixels;
+        }
+    } else if (fit_mode == core::WallpaperFitMode::Fit) {
+        fill_canvas_solid();
+        const double scale = (std::min)(sx, sy);
+        const UINT draw_w = std::clamp<UINT>(static_cast<UINT>(std::lround(static_cast<double>(src_w) * scale)), 1u, thumb_w);
+        const UINT draw_h = std::clamp<UINT>(static_cast<UINT>(std::lround(static_cast<double>(src_h) * scale)), 1u, thumb_h);
+        std::vector<uint8_t> sub;
+        if (!decode_scaled_source(frame.Get(), draw_w, draw_h, sub)) {
+            pixels.clear();
+            return pixels;
+        }
+        const uint32_t ox = (thumb_w - draw_w) / 2u;
+        const uint32_t oy = (thumb_h - draw_h) / 2u;
+        for (uint32_t y = 0; y < draw_h; ++y) {
+            std::memcpy(
+                pixels.data() + (static_cast<size_t>(oy + y) * thumb_w + ox) * 4u,
+                sub.data() + (static_cast<size_t>(y) * draw_w) * 4u,
+                static_cast<size_t>(draw_w) * 4u);
+        }
+    } else if (fit_mode == core::WallpaperFitMode::Center) {
+        fill_canvas_solid();
+        // Represent a nominal 1920x1080 desktop scaled to thumb size so Center accurately conveys proportion
+        const double desk_scale = static_cast<double>(thumb_h) / 1080.0;
+        const UINT scaled_w = std::max<UINT>(1u, static_cast<UINT>(std::lround(static_cast<double>(src_w) * desk_scale)));
+        const UINT scaled_h = std::max<UINT>(1u, static_cast<UINT>(std::lround(static_cast<double>(src_h) * desk_scale)));
+        std::vector<uint8_t> sub;
+        if (!decode_scaled_source(frame.Get(), scaled_w, scaled_h, sub)) {
+            pixels.clear();
+            return pixels;
+        }
+        const int dst_ox = (static_cast<int>(thumb_w) - static_cast<int>(scaled_w)) / 2;
+        const int dst_oy = (static_cast<int>(thumb_h) - static_cast<int>(scaled_h)) / 2;
+        const int copy_x0 = (std::max)(0, dst_ox);
+        const int copy_y0 = (std::max)(0, dst_oy);
+        const int copy_x1 = (std::min)(static_cast<int>(thumb_w), dst_ox + static_cast<int>(scaled_w));
+        const int copy_y1 = (std::min)(static_cast<int>(thumb_h), dst_oy + static_cast<int>(scaled_h));
+        if (copy_x1 > copy_x0 && copy_y1 > copy_y0) {
+            const uint32_t copy_w = static_cast<uint32_t>(copy_x1 - copy_x0);
+            for (int y = copy_y0; y < copy_y1; ++y) {
+                const uint32_t src_y = static_cast<uint32_t>(y - dst_oy);
+                const uint32_t src_x = static_cast<uint32_t>(copy_x0 - dst_ox);
+                std::memcpy(
+                    pixels.data() + (static_cast<size_t>(y) * thumb_w + static_cast<size_t>(copy_x0)) * 4u,
+                    sub.data() + (static_cast<size_t>(src_y) * scaled_w + src_x) * 4u,
+                    static_cast<size_t>(copy_w) * 4u);
+            }
+        }
+    } else if (fit_mode == core::WallpaperFitMode::Tile) {
+        const double desk_scale = static_cast<double>(thumb_h) / 1080.0;
+        const UINT tile_w = std::clamp<UINT>(
+            static_cast<UINT>(std::lround(static_cast<double>(src_w) * desk_scale)),
+            16u,
+            std::max<UINT>(16u, thumb_w / 2u));
+        const UINT tile_h = std::clamp<UINT>(
+            static_cast<UINT>(std::lround(static_cast<double>(src_h) * desk_scale)),
+            16u,
+            std::max<UINT>(16u, thumb_h / 2u));
+        std::vector<uint8_t> tile;
+        if (!decode_scaled_source(frame.Get(), tile_w, tile_h, tile)) {
+            pixels.clear();
+            return pixels;
+        }
+        for (uint32_t y = 0; y < thumb_h; ++y) {
+            const uint32_t ty = y % tile_h;
+            uint32_t x = 0;
+            while (x < thumb_w) {
+                const uint32_t chunk = (std::min)(tile_w, thumb_w - x);
+                std::memcpy(
+                    pixels.data() + (static_cast<size_t>(y) * thumb_w + x) * 4u,
+                    tile.data() + (static_cast<size_t>(ty) * tile_w) * 4u,
+                    static_cast<size_t>(chunk) * 4u);
+                x += chunk;
+            }
+        }
+    } else {
+        // Fill (default): center-cover crop
+        const double scale = (std::max)(sx, sy);
+        const UINT scaled_w = (std::max)(thumb_w, static_cast<UINT>(std::lround(static_cast<double>(src_w) * scale)));
+        const UINT scaled_h = (std::max)(thumb_h, static_cast<UINT>(std::lround(static_cast<double>(src_h) * scale)));
+
+        Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+        if (FAILED(factory->CreateBitmapScaler(&scaler)) || !scaler ||
+            FAILED(scaler->Initialize(frame.Get(), scaled_w, scaled_h, WICBitmapInterpolationModeFant))) {
+            pixels.clear();
+            return pixels;
+        }
+
+        Microsoft::WRL::ComPtr<IWICBitmapClipper> clipper;
+        WICRect crop{};
+        crop.X = static_cast<INT>((scaled_w - thumb_w) / 2u);
+        crop.Y = static_cast<INT>((scaled_h - thumb_h) / 2u);
+        crop.Width = static_cast<INT>(thumb_w);
+        crop.Height = static_cast<INT>(thumb_h);
+        if (FAILED(factory->CreateBitmapClipper(&clipper)) || !clipper ||
+            FAILED(clipper->Initialize(scaler.Get(), &crop))) {
+            pixels.clear();
+            return pixels;
+        }
+
+        Microsoft::WRL::ComPtr<IWICFormatConverter> conv;
+        if (FAILED(factory->CreateFormatConverter(&conv)) || !conv ||
+            FAILED(conv->Initialize(
+                clipper.Get(),
+                GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                nullptr,
+                0.0,
+                WICBitmapPaletteTypeCustom))) {
+            pixels.clear();
+            return pixels;
+        }
+
+        if (FAILED(conv->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()), pixels.data()))) {
+            pixels.clear();
+            return pixels;
+        }
+    }
+
+    const float r = std::clamp(radius_px, 0.0f, static_cast<float>((std::min)(thumb_w, thumb_h)) * 0.5f);
+    const float r2 = r * r;
+    const uint32_t margin = static_cast<uint32_t>(std::ceil(r)) + 1u;
+    const float wf = static_cast<float>(thumb_w);
+    const float hf = static_cast<float>(thumb_h);
+    for (uint32_t py = 0; py < thumb_h; ++py) {
+        const bool near_y = (py < margin || py >= thumb_h - margin);
+        for (uint32_t px = 0; px < thumb_w; ++px) {
+            uint8_t* p = pixels.data() + (static_cast<size_t>(py) * thumb_w + px) * 4u;
+            const bool near_x = (px < margin || px >= thumb_w - margin);
+            float cov = 1.0f;
+            if (r > 0.5f && near_x && near_y) {
+                int hits = 0;
+                for (int sy_i = 0; sy_i < 4; ++sy_i) {
+                    const float y_s = static_cast<float>(py) + (static_cast<float>(sy_i) + 0.5f) * 0.25f;
+                    const float dy = (y_s < r) ? (y_s - r) : ((y_s > hf - r) ? (y_s - (hf - r)) : 0.0f);
+                    for (int sx_i = 0; sx_i < 4; ++sx_i) {
+                        const float x_s = static_cast<float>(px) + (static_cast<float>(sx_i) + 0.5f) * 0.25f;
+                        const float dx = (x_s < r) ? (x_s - r) : ((x_s > wf - r) ? (x_s - (wf - r)) : 0.0f);
+                        if (dx == 0.0f || dy == 0.0f || (dx * dx + dy * dy <= r2)) {
+                            ++hits;
+                        }
+                    }
+                }
+                cov = static_cast<float>(hits) * (1.0f / 16.0f);
+                if (hits == 0) {
+                    p[0] = p[1] = p[2] = p[3] = 0;
+                    continue;
+                }
+            }
+            bool on_edge = (px == 0u || py == 0u || px + 1u == thumb_w || py + 1u == thumb_h);
+            if (!on_edge && r > 0.5f && near_x && near_y) {
+                const float cx = (px < margin) ? r : (wf - r);
+                const float cy = (py < margin) ? r : (hf - r);
+                const float dx = (static_cast<float>(px) + 0.5f) - cx;
+                const float dy = (static_cast<float>(py) + 0.5f) - cy;
+                const float d2 = dx * dx + dy * dy;
+                if (d2 >= (r - 1.5f) * (r - 1.5f) && d2 <= r2) {
+                    on_edge = true;
+                }
+            }
+            if (on_edge) {
+                p[0] = static_cast<uint8_t>(std::min<int>(255, static_cast<int>(p[0] * 0.84f + 255.0f * 0.16f)));
+                p[1] = static_cast<uint8_t>(std::min<int>(255, static_cast<int>(p[1] * 0.84f + 255.0f * 0.16f)));
+                p[2] = static_cast<uint8_t>(std::min<int>(255, static_cast<int>(p[2] * 0.84f + 255.0f * 0.16f)));
+            }
+            if (cov < 0.999f) {
+                p[0] = static_cast<uint8_t>(std::lround(static_cast<float>(p[0]) * cov));
+                p[1] = static_cast<uint8_t>(std::lround(static_cast<float>(p[1]) * cov));
+                p[2] = static_cast<uint8_t>(std::lround(static_cast<float>(p[2]) * cov));
+                p[3] = static_cast<uint8_t>(std::lround(static_cast<float>(p[3]) * cov));
+            }
+        }
+    }
+    return pixels;
+}
+
+[[nodiscard]] std::wstring ExtractWallpaperDisplayName(std::wstring_view full_path) {
+    if (full_path.empty()) {
+        return {};
+    }
+    const size_t slash = full_path.find_last_of(L"\\/");
+    return std::wstring(slash == std::wstring_view::npos ? full_path : full_path.substr(slash + 1u));
+}
+
+void StampSettingsWindowAumid(HWND hwnd) noexcept {
+    if (hwnd == nullptr || !::IsWindow(hwnd)) {
+        return;
+    }
+    Microsoft::WRL::ComPtr<IPropertyStore> prop_store;
+    if (SUCCEEDED(::SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&prop_store))) &&
+        prop_store != nullptr) {
+        PROPVARIANT pv{};
+        if (SUCCEEDED(::InitPropVariantFromString(kSettingsAumid, &pv))) {
+            (void)prop_store->SetValue(PKEY_AppUserModel_ID, pv);
+            (void)prop_store->Commit();
+            (void)::PropVariantClear(&pv);
+        }
+    }
+}
+
+// Creates a native Windows 11 Settings Fluent HICON at the requested size via
+// IconExtractionPipeline (IShellItemImageFactory / ImmersiveControlPanel unplated asset).
+[[nodiscard]] HICON CreateNativeSettingsWindowIcon(int size_px) noexcept {
+    if (size_px <= 0) {
+        return nullptr;
+    }
+
+    shell_view::IconExtractionRequest req{};
+    req.path_or_aumid = kSettingsAumid;
+    req.target_size_px = static_cast<uint32_t>(size_px);
+    req.is_uwp_aumid = false;
+    req.allow_content_thumbnail = false;
+    req.suppress_auto_overlays = true;
+
+    auto bmp_res = shell_view::IconExtractionPipeline::ExtractIconCpuBitmapSync(req);
+    if (bmp_res.IsError() || !bmp_res.Value().IsValid()) {
+        return nullptr;
+    }
+
+    const core::CpuBitmapData& src = bmp_res.Value();
+    const int w = static_cast<int>(src.width);
+    const int h = static_cast<int>(src.height);
+    if (w <= 0 || h <= 0 || src.stride < static_cast<uint32_t>(w) * 4u) {
+        return nullptr;
+    }
+
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(bi);
+    bi.bV5Width = w;
+    bi.bV5Height = -h; // top-down DIB
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask = 0x00FF0000u;
+    bi.bV5GreenMask = 0x0000FF00u;
+    bi.bV5BlueMask = 0x000000FFu;
+    bi.bV5AlphaMask = 0xFF000000u;
+
+    void* bits = nullptr;
+    HDC hdc = ::GetDC(nullptr);
+    HBITMAP hbm_color = ::CreateDIBSection(
+        hdc, reinterpret_cast<const BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
+    ::ReleaseDC(nullptr, hdc);
+    if (hbm_color == nullptr || bits == nullptr) {
+        return nullptr;
+    }
+
+    const uint8_t* src_bytes = src.PixelData();
+    if (src_bytes == nullptr) {
+        ::DeleteObject(hbm_color);
+        return nullptr;
+    }
+    auto* dst_pixels = static_cast<uint32_t*>(bits);
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* row = src_bytes + static_cast<size_t>(y) * src.stride;
+        for (int x = 0; x < w; ++x) {
+            const uint8_t pb = row[x * 4 + 0];
+            const uint8_t pg = row[x * 4 + 1];
+            const uint8_t pr = row[x * 4 + 2];
+            const uint8_t a = row[x * 4 + 3];
+            uint8_t r8 = 0;
+            uint8_t g8 = 0;
+            uint8_t b8 = 0;
+            if (a > 0) {
+                // Convert premultiplied PBGRA to straight BGRA for CreateIconIndirect alpha DIB.
+                const uint32_t half_a = a / 2u;
+                r8 = static_cast<uint8_t>((std::min)(255u, (static_cast<uint32_t>(pr) * 255u + half_a) / a));
+                g8 = static_cast<uint8_t>((std::min)(255u, (static_cast<uint32_t>(pg) * 255u + half_a) / a));
+                b8 = static_cast<uint8_t>((std::min)(255u, (static_cast<uint32_t>(pb) * 255u + half_a) / a));
+            }
+            dst_pixels[y * w + x] =
+                (static_cast<uint32_t>(a) << 24) |
+                (static_cast<uint32_t>(r8) << 16) |
+                (static_cast<uint32_t>(g8) << 8) |
+                static_cast<uint32_t>(b8);
+        }
+    }
+
+    HBITMAP hbm_mask = ::CreateBitmap(w, h, 1, 1, nullptr);
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmMask = hbm_mask;
+    ii.hbmColor = hbm_color;
+    HICON hicon = ::CreateIconIndirect(&ii);
+    if (hbm_mask != nullptr) {
+        ::DeleteObject(hbm_mask);
+    }
+    ::DeleteObject(hbm_color);
+    return hicon;
+}
 constexpr wchar_t kPersonalizeRegSubKey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 constexpr UINT_PTR kResolutionRevertTimerId = 0x5101;
@@ -30,12 +480,16 @@ constexpr float kMinSidebarWidthDip = 152.0f;
 constexpr float kMaxSidebarWidthDip = 224.0f;
 constexpr float kCloseBtnWidthDip = 44.0f;
 constexpr float kCloseBtnHeightDip = 32.0f;
+constexpr float kCaptionBtnWidthDip = 46.0f;
+constexpr float kCaptionBtnHeightDip = 32.0f;
 
-constexpr float kNavRowHeightDip = 38.0f;
-constexpr float kNavRowGapDip = 4.0f;
+constexpr float kNavRowHeightDip = 36.0f;
+constexpr float kNavRowGapDip = 3.0f;
+constexpr float kNavDividerHeightDip = 12.0f;
 constexpr float kNavHorzInsetDip = 10.0f;
 
 constexpr float kContentPadHorzDip = 18.0f;
+constexpr float kMaxCardColumnWidthDip = 920.0f;
 constexpr float kContentPadTopDip = 6.0f;
 constexpr float kContentPadBottomDip = 18.0f;
 constexpr float kSectionHeaderHeightDip = 32.0f;
@@ -664,6 +1118,7 @@ void LaunchHardwareTool(std::wstring target, std::wstring arguments = {}) {
 // ============================================================================
 
 class SettingsDialogWindow::SettingsRootWidget final : public ui::Widget {
+    friend class SettingsDialogWindow;
 public:
     enum class RowKind : uint8_t {
         SectionHeader = 0,
@@ -679,6 +1134,24 @@ public:
         ButtonStrip,
         TagChips,
         EmptyHint,
+        AboutHero,
+        AboutSpecCards,
+        SpecGrid,
+        HotspotEditCard,
+        WifiConnectCard,
+        AdapterIpDnsEditCard,
+        VpnAddCard,
+        WallpaperPreview,
+        WallpaperGallery,
+    };
+
+    struct SpecField {
+        std::wstring label;
+        std::wstring value;
+        bool full_width = false;
+        std::wstring copy_value; // Optional override copied to clipboard (e.g. unmasked password)
+        std::wstring sub_value;  // Optional secondary line (used by AboutSpecCards tiles)
+        RectF hit_rect_dip{}; // In content-scroll coordinates (y includes row.top_dip)
     };
 
     struct InlineActionBtn {
@@ -708,11 +1181,24 @@ public:
         RectF btn_rect_dip{};  // In content-scroll coordinates
     };
 
+    struct WallpaperGalleryTile {
+        std::wstring path;
+        size_t recent_index = 0;
+        bool is_active = false;
+        RectF hit_rect_dip{}; // In content-scroll coordinates
+    };
+
     struct SettingRow {
         RowKind kind = RowKind::Toggle;
         std::wstring title;
         std::wstring subtitle;
         std::wstring badge_text;
+        uint8_t badge_tone = 0; // 0=Accent, 1=Success, 2=Warning, 3=Danger, 4=Neutral
+        std::wstring hero_meta_text;
+        std::vector<SpecField> spec_fields;
+        bool spec_single_column = false;
+        bool spec_inline_kv = false;
+        bool spec_frameless = false;
         float top_dip = 0.0f;
         float height_dip = kCardRowHeightDip;
 
@@ -738,14 +1224,31 @@ public:
         // Power timeout matrix (with battery: headers + 2x2 dropdowns)
         std::vector<TimeoutGridCell> grid_cells;
 
+        // Personalization wallpaper & lock screen preview / recent-5 gallery
+        std::vector<WallpaperGalleryTile> gallery_tiles;
+        bool wallpaper_preview_is_solid = false;
+        bool wallpaper_preview_has_portrait = false;
+        bool wallpaper_preview_is_lock_screen = false;
+        bool gallery_is_lock_screen = false;
+        ColorRgba wallpaper_preview_solid_color{};
+
         // Inline buttons / dropdowns / color pill buttons
         std::vector<InlineActionBtn> buttons;
 
         // Optional inline progress bar along bottom edge of card (negative = hidden, 0..1 = ratio)
         float progress_ratio = -1.0f;
+        uint8_t progress_tone = 0; // 0=Accent, 2=Warning, 3=Danger
         bool exclude_from_unified_width = false;
         bool stack_header_buttons = false;
+        bool requires_elevation = false;
+        bool row_clickable = false;
+        bool row_expanded = false;
+        bool reserve_chevron_indent = false;
+        std::function<void()> on_row_click;
         uint8_t alert_tone = 0;  // 0=Normal row, 1=Warning glyph, 2=Error glyph
+        core::FluentIconGlyph leading_icon = core::FluentIconGlyph::None;
+        bool leading_icon_accent = false;
+        bool leading_icon_lock_badge = false;
 
         // Optional inline detail text rendered below the header band inside the same card row
         // (e.g. LiteShell update release notes: 3-line preview by default, expandable inline).
@@ -762,12 +1265,15 @@ public:
     struct HitTarget {
         enum class Zone : uint8_t {
             None = 0,
+            MinimizeButton,
             CloseButton,
             NavItem,
             RowSegment,
             RowToggle,
             RowCheckbox,
             RowButton,
+            RowBody,
+            SpecGridCell,
             GridCellButton,
             ScrollbarThumb,
             ModalKeepConfigToggle,
@@ -778,6 +1284,7 @@ public:
             ColorPickerHueBar,
             ColorPickerPreset,
             ActiveHoursWheel,
+            WallpaperGalleryItem,
         };
 
         Zone zone = Zone::None;
@@ -791,6 +1298,10 @@ public:
         : owner_(owner) {
         SetId("flyouts.settings_root");
         SetFocusable(true);
+        InitWifiConnectInputs();
+        InitHotspotEditInputs();
+        InitNetAdvEditInputs();
+        InitVpnAddInputs();
         InitColorPickerInputs();
     }
 
@@ -807,8 +1318,51 @@ public:
             }
         }
         if (!visible) {
+            if (prompt_edit_ != nullptr) {
+                prompt_edit_->SetVisible(false);
+            }
             dragging_sv_ = false;
             dragging_hue_ = false;
+        }
+    }
+
+    void OpenTextPromptModal(
+        OverlayModalKind kind,
+        const std::wstring& initial_text,
+        size_t max_len) {
+        if (owner_ == nullptr) {
+            return;
+        }
+        SetColorPickerInputsVisible(false);
+        ReleaseColorPickerGradientCaches();
+        owner_->prompt_modal_error_.clear();
+        owner_->active_modal_ = kind;
+        ArrangeHotspotEditInputs();
+        LayoutColorPickerInputs();
+        if (prompt_edit_ != nullptr) {
+            prompt_edit_->SetMaxLength(max_len);
+            prompt_edit_->SetText(initial_text, false);
+            prompt_edit_->SetVisible(true);
+            prompt_edit_->RequestFocus();
+        }
+        Invalidate();
+    }
+
+    void CommitTextPromptModal() {
+        if (owner_ == nullptr) {
+            return;
+        }
+        const std::wstring text = (prompt_edit_ != nullptr) ? prompt_edit_->GetText() : std::wstring{};
+        if (owner_->active_modal_ == OverlayModalKind::RenamePcPrompt) {
+            owner_->CommitRenamePcFromModal(text);
+        } else if (owner_->active_modal_ == OverlayModalKind::ProxyEditPrompt) {
+            owner_->CommitProxyEditFromModal(text);
+        } else if (owner_->active_modal_ == OverlayModalKind::ProxyBypassPrompt) {
+            owner_->CommitProxyBypassFromModal(text);
+        } else if (owner_->active_modal_ == OverlayModalKind::ProxyPacPrompt) {
+            owner_->CommitProxyPacFromModal(text);
+        } else if (owner_->active_modal_ == OverlayModalKind::ProductKeyPrompt) {
+            owner_->CommitProductKeyFromModal(text);
         }
     }
 
@@ -818,6 +1372,7 @@ public:
         }
         owner_->color_picker_target_ = target;
         owner_->active_modal_ = OverlayModalKind::ColorPicker;
+        ArrangeHotspotEditInputs();
 
         picker_initial_color_ = ColorRgba{initial_color.r, initial_color.g, initial_color.b, 1.0f};
         picker_current_color_ = picker_initial_color_;
@@ -851,6 +1406,8 @@ public:
         ah_end_drag_offset_dip_ = 0.0f;
         ah_wheel_accum_ = 0.0f;
         owner_->active_modal_ = OverlayModalKind::None;
+        owner_->ClearWifiSecretModalState();
+        ArrangeHotspotEditInputs();
         RequestFocus();
         Invalidate();
     }
@@ -871,6 +1428,7 @@ public:
         hovered_ = {};
         pressed_ = {};
         owner_->active_modal_ = OverlayModalKind::WuActiveHoursPicker;
+        ArrangeHotspotEditInputs();
         RequestFocus();
         Invalidate();
     }
@@ -894,14 +1452,17 @@ public:
         SetColorPickerInputsVisible(false);
         ReleaseColorPickerGradientCaches();
         owner_->active_modal_ = OverlayModalKind::None;
+        ArrangeHotspotEditInputs();
         RequestFocus();
         owner_->ApplyColorPickerResult(target, chosen);
     }
 
     void ClearAllRows() noexcept {
         ReleaseColorPickerGradientCaches();
+        ReleaseCornerSpriteCache();
         rows_.clear();
         rows_.shrink_to_fit();
+        updates_section_row_index_.reset();
         content_height_dip_ = 0.0f;
         scroll_y_dip_ = 0.0f;
         hovered_ = {};
@@ -910,6 +1471,24 @@ public:
         dragging_hue_ = false;
         scrollbar_.Reset();
         SetColorPickerInputsVisible(false);
+        if (hotspot_edit_host_ != nullptr) {
+            hotspot_edit_host_->SetVisible(false);
+        }
+        if (wifi_connect_host_ != nullptr) {
+            wifi_connect_host_->SetVisible(false);
+        }
+        if (net_adv_edit_host_ != nullptr) {
+            net_adv_edit_host_->SetVisible(false);
+        }
+        if (vpn_add_host_ != nullptr) {
+            vpn_add_host_->SetVisible(false);
+        }
+    }
+
+    void ReleaseCornerSpriteCache() noexcept {
+        corner_sprite_cache_.clear();
+        corner_sprite_cache_.shrink_to_fit();
+        corner_sprite_dc_ = nullptr;
     }
 
     void ResetScroll() noexcept {
@@ -918,6 +1497,19 @@ public:
 
     void ScrollToBottom() noexcept {
         scroll_y_dip_ = GetMaxScrollDip();
+        ArrangeHotspotEditInputs();
+    }
+
+    void ScrollToUpdatesSection() noexcept {
+        if (updates_section_row_index_.has_value() &&
+            *updates_section_row_index_ < rows_.size()) {
+            const float target_y =
+                (std::max)(0.0f, rows_[*updates_section_row_index_].top_dip - kContentPadTopDip);
+            scroll_y_dip_ = std::clamp(target_y, 0.0f, GetMaxScrollDip());
+            ArrangeHotspotEditInputs();
+            return;
+        }
+        ScrollToBottom();
     }
 
     [[nodiscard]] bool IsRebuildingRows() const noexcept { return rebuilding_rows_; }
@@ -925,6 +1517,7 @@ public:
     void RebuildRows() {
         ScopedFlagGuard rebuild_guard(rebuilding_rows_);
         rows_.clear();
+        updates_section_row_index_.reset();
         content_height_dip_ = 0.0f;
         if (owner_ == nullptr || owner_->mode_ == DialogMode::StandaloneUninstall) {
             Invalidate();
@@ -947,25 +1540,35 @@ public:
             case NavTab::TaskbarAndPanels:
                 BuildTaskbarAndPanelsTab(app_cfg);
                 break;
-            case NavTab::Launcher:
-                BuildLauncherTab(app_cfg);
-                break;
             case NavTab::Display:
                 BuildDisplayTab();
+                break;
+            case NavTab::Devices:
+                BuildDevicesTab();
+                break;
+            case NavTab::Network:
+                BuildNetworkTab();
+                break;
+            case NavTab::TimeAndLanguage:
+                BuildTimeAndLanguageTab();
                 break;
             case NavTab::Security:
                 if (os::IsDefenderAvailable()) {
                     BuildSecurityTab();
                 } else {
-                    BuildSystemTab(app_cfg);
+                    BuildPersonalizationTab(app_cfg, theme_cfg);
                 }
                 break;
             case NavTab::WindowsUpdate:
                 BuildWindowsUpdateTab();
                 break;
-            case NavTab::System:
+            case NavTab::About:
+                BuildAboutTab();
+                break;
+            case NavTab::Launcher:
+            case NavTab::LiteShell:
             default:
-                BuildSystemTab(app_cfg);
+                BuildLiteShellTab(app_cfg);
                 break;
         }
 
@@ -981,8 +1584,34 @@ public:
         LayoutColorPickerInputs();
     }
 
+    void SetWindowMaximizedState(bool maximized) noexcept {
+        if (is_window_maximized_ != maximized) {
+            is_window_maximized_ = maximized;
+            Invalidate();
+        }
+    }
+
+    void SetMaximizeButtonNcState(bool hovered, bool pressed) noexcept {
+        if (nc_max_btn_hovered_ != hovered || nc_max_btn_pressed_ != pressed) {
+            nc_max_btn_hovered_ = hovered;
+            nc_max_btn_pressed_ = pressed;
+            Invalidate();
+        }
+    }
+
+    [[nodiscard]] bool IsResizableMode() const noexcept {
+        return owner_ != nullptr && owner_->mode_ == DialogMode::FullSettings;
+    }
+
     [[nodiscard]] RectF GetCloseButtonRectLocal() const noexcept {
         const RectF b = GetLocalBounds();
+        if (IsResizableMode()) {
+            return RectF::FromXYWH(
+                b.right - kCaptionBtnWidthDip,
+                0.0f,
+                kCaptionBtnWidthDip,
+                kCaptionBtnHeightDip);
+        }
         const float top = (kHeaderHeightDip - kCloseBtnHeightDip) * 0.5f;
         return RectF::FromXYWH(
             b.right - 8.0f - kCloseBtnWidthDip,
@@ -991,11 +1620,55 @@ public:
             kCloseBtnHeightDip);
     }
 
+    [[nodiscard]] RectF GetMaximizeButtonRectLocal() const noexcept {
+        if (!IsResizableMode()) {
+            return {};
+        }
+        const RectF b = GetLocalBounds();
+        return RectF::FromXYWH(
+            b.right - kCaptionBtnWidthDip * 2.0f,
+            0.0f,
+            kCaptionBtnWidthDip,
+            kCaptionBtnHeightDip);
+    }
+
+    [[nodiscard]] RectF GetMinimizeButtonRectLocal() const noexcept {
+        if (!IsResizableMode()) {
+            return {};
+        }
+        const RectF b = GetLocalBounds();
+        return RectF::FromXYWH(
+            b.right - kCaptionBtnWidthDip * 3.0f,
+            0.0f,
+            kCaptionBtnWidthDip,
+            kCaptionBtnHeightDip);
+    }
+
+    [[nodiscard]] LRESULT HitTestHeaderNonClient(PointF pt_dip) const noexcept {
+        if (!IsResizableMode() || owner_ == nullptr ||
+            owner_->active_modal_ != OverlayModalKind::None) {
+            return HTCLIENT;
+        }
+        if (pt_dip.y < 0.0f || pt_dip.y >= kHeaderHeightDip) {
+            return HTCLIENT;
+        }
+        if (GetMaximizeButtonRectLocal().Contains(pt_dip)) {
+            return HTMAXBUTTON;
+        }
+        if (GetMinimizeButtonRectLocal().Contains(pt_dip) ||
+            GetCloseButtonRectLocal().Contains(pt_dip)) {
+            return HTCLIENT;
+        }
+        return HTCAPTION;
+    }
+
     [[nodiscard]] bool IsHeaderDragPoint(PointF pt_dip) const noexcept {
         if (pt_dip.y < 0.0f || pt_dip.y >= kHeaderHeightDip) {
             return false;
         }
-        return !GetCloseButtonRectLocal().Contains(pt_dip);
+        return !GetCloseButtonRectLocal().Contains(pt_dip) &&
+               !GetMaximizeButtonRectLocal().Contains(pt_dip) &&
+               !GetMinimizeButtonRectLocal().Contains(pt_dip);
     }
 
     void OnPaint(const ui::PaintContext& ctx) override {
@@ -1037,7 +1710,7 @@ public:
             PaintHeaderBar(
                 ctx,
                 local,
-                TrZhEn(L"LiteShell 设置", L"LiteShell Settings"),
+                TrZhEn(L"设置", L"Settings"),
                 core::FluentIconGlyph::Settings);
             PaintNavigationSidebar(ctx, local, is_dark);
             PaintContentViewport(ctx, local, is_dark);
@@ -1049,18 +1722,21 @@ public:
 
         PaintInlineToast(ctx, local, is_dark);
 
-        // Outer 1px subtle window frame border (sole DrawRoundedRectangle in window)
-        ColorRgba border_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::BorderSubtle);
-        border_col.a *= op;
-        if (auto* border_br = ctx.brushes->GetOrCreateSolidBrush(border_col)) {
-            const float stroke_r = (std::max)(0.0f, radius - 0.5f);
-            ctx.dc->DrawRoundedRectangle(
-                D2D1::RoundedRect(
-                    D2D1::RectF(0.5f, 0.5f, local.Width() - 0.5f, local.Height() - 0.5f),
-                    stroke_r,
-                    stroke_r),
-                border_br,
-                1.0f);
+        // WS_OVERLAPPEDWINDOW uses Win11 DWM's native 1px rounded window border; only draw an
+        // explicit inner border stroke for the WS_POPUP StandaloneUninstall modal.
+        if (owner_->mode_ == DialogMode::StandaloneUninstall) {
+            ColorRgba border_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::BorderSubtle);
+            border_col.a *= op;
+            if (auto* border_br = ctx.brushes->GetOrCreateSolidBrush(border_col)) {
+                const float stroke_r = (std::max)(0.0f, radius - 0.5f);
+                ctx.dc->DrawRoundedRectangle(
+                    D2D1::RoundedRect(
+                        D2D1::RectF(0.5f, 0.5f, local.Width() - 0.5f, local.Height() - 0.5f),
+                        stroke_r,
+                        stroke_r),
+                    border_br,
+                    1.0f);
+            }
         }
     }
 
@@ -1143,6 +1819,408 @@ public:
             Invalidate();
         }
         event.handled = true;
+    }
+
+    [[nodiscard]] bool IsTextTruncatedDip(
+        std::wstring_view text,
+        core::TextFormatRole role,
+        float avail_w_dip,
+        float avail_h_dip) const noexcept {
+        if (text.empty() || avail_w_dip <= 1.0f) {
+            return false;
+        }
+        const ui::WidgetHost* host = GetHost();
+        core::BrushAndFontCache* brushes = (host != nullptr) ? host->GetBrushes() : nullptr;
+        if (brushes == nullptr && owner_ != nullptr) {
+            brushes = owner_->ctx_.brushFontCache;
+        }
+        if (brushes != nullptr) {
+            if (auto tl = brushes->CreateTextLayout(
+                    text, role, 8192.0f, (std::max)(16.0f, avail_h_dip), false)) {
+                tl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                DWRITE_TEXT_METRICS tm{};
+                if (SUCCEEDED(tl->GetMetrics(&tm))) {
+                    return tm.widthIncludingTrailingWhitespace > (avail_w_dip - 1.0f);
+                }
+            }
+        }
+        return EstimateTextWidthDip(text, 7.2f, role) > (avail_w_dip - 1.0f);
+    }
+
+    [[nodiscard]] static float ComputeInlineButtonTextAvailWidthDip(
+        const InlineActionBtn& btn,
+        float btn_w_dip) noexcept {
+        if (btn.has_color_preview) {
+            return (std::max)(8.0f, btn_w_dip - (9.0f + 14.0f + 8.0f + 8.0f));
+        }
+        if (btn.icon == core::FluentIconGlyph::None) {
+            if (btn.dropdown_chevron) {
+                return (std::max)(8.0f, btn_w_dip - 30.0f);
+            }
+            return (std::max)(8.0f, btn_w_dip - 8.0f);
+        }
+        return (std::max)(8.0f, btn_w_dip - 32.0f);
+    }
+
+    [[nodiscard]] std::wstring GetTooltipTextAt(PointF local_pos_dip) const override {
+        if (owner_ == nullptr || owner_->active_modal_ != OverlayModalKind::None) {
+            return {};
+        }
+
+        // Header caption button tooltips
+        if (GetCloseButtonRectLocal().Contains(local_pos_dip)) {
+            return std::wstring(TrZhEn(L"关闭", L"Close"));
+        }
+        if (IsResizableMode() && GetMinimizeButtonRectLocal().Contains(local_pos_dip)) {
+            return std::wstring(TrZhEn(L"最小化", L"Minimize"));
+        }
+
+        if (owner_->mode_ != DialogMode::FullSettings) {
+            return {};
+        }
+
+        const RectF vp = GetContentViewportRect();
+        if (!vp.Contains(local_pos_dip)) {
+            return {};
+        }
+        if (HasScrollbar() && GetScrollbarTrackRect(vp).Contains(local_pos_dip)) {
+            return {};
+        }
+
+        const auto [card_left, card_right] = GetCardColumnBoundsDip(vp);
+        const PointF content_pt{
+            local_pos_dip.x - vp.left,
+            local_pos_dip.y - vp.top + scroll_y_dip_,
+        };
+        if (content_pt.x < card_left || content_pt.x > card_right) {
+            return {};
+        }
+
+        for (const auto& row : rows_) {
+            if (content_pt.y < row.top_dip || content_pt.y > row.top_dip + row.height_dip) {
+                continue;
+            }
+
+            if (row.kind == RowKind::SectionHeader) {
+                float right_limit = card_right;
+                for (const auto& btn : row.buttons) {
+                    if (!row.stack_header_buttons) {
+                        right_limit = (std::min)(right_limit, btn.hit_rect_dip.left - 8.0f);
+                    }
+                    if (!btn.hidden && !btn.label.empty() && btn.hit_rect_dip.Contains(content_pt)) {
+                        const float avail_w =
+                            ComputeInlineButtonTextAvailWidthDip(btn, btn.hit_rect_dip.Width());
+                        const auto role = btn.has_color_preview
+                            ? core::TextFormatRole::Monospace
+                            : core::TextFormatRole::Caption;
+                        if (IsTextTruncatedDip(btn.label, role, avail_w, btn.hit_rect_dip.Height())) {
+                            return btn.label;
+                        }
+                        return {};
+                    }
+                }
+                if (row.subtitle.empty()) {
+                    const float title_h =
+                        row.stack_header_buttons ? kSectionHeaderHeightDip : row.height_dip;
+                    if (content_pt.y <= row.top_dip + title_h &&
+                        IsTextTruncatedDip(
+                            row.title,
+                            core::TextFormatRole::BodyStrong,
+                            (std::max)(40.0f, right_limit - card_left),
+                            title_h)) {
+                        return row.title;
+                    }
+                } else {
+                    if (content_pt.y >= row.top_dip + 28.0f) {
+                        if (IsTextTruncatedDip(
+                                row.subtitle,
+                                core::TextFormatRole::Caption,
+                                (std::max)(40.0f, card_right - card_left - 4.0f),
+                                18.0f)) {
+                            return row.subtitle;
+                        }
+                    } else if (IsTextTruncatedDip(
+                                   row.title,
+                                   core::TextFormatRole::BodyStrong,
+                                   (std::max)(40.0f, right_limit - card_left),
+                                   22.0f)) {
+                        return row.title;
+                    }
+                }
+                return {};
+            }
+
+            if (row.kind == RowKind::EmptyHint) {
+                const float hint_left = card_left + (row.is_child_row ? 26.0f : 14.0f);
+                if (IsTextTruncatedDip(
+                        row.title,
+                        core::TextFormatRole::Caption,
+                        (std::max)(40.0f, (card_right - hint_left) - 14.0f),
+                        row.height_dip)) {
+                    return row.title;
+                }
+                return {};
+            }
+
+            if (row.kind == RowKind::ButtonStrip) {
+                for (const auto& btn : row.buttons) {
+                    if (!btn.hidden && !btn.label.empty() && btn.hit_rect_dip.Contains(content_pt)) {
+                        const float avail_w =
+                            ComputeInlineButtonTextAvailWidthDip(btn, btn.hit_rect_dip.Width());
+                        if (IsTextTruncatedDip(
+                                btn.label, core::TextFormatRole::Caption, avail_w, btn.hit_rect_dip.Height())) {
+                            return btn.label;
+                        }
+                        return {};
+                    }
+                }
+                if (!row.title.empty() && content_pt.y <= row.top_dip + 28.0f &&
+                    IsTextTruncatedDip(
+                        row.title,
+                        core::TextFormatRole::Body,
+                        (std::max)(40.0f, (card_right - card_left) - 28.0f),
+                        24.0f)) {
+                    return row.title;
+                }
+                return {};
+            }
+
+            if (row.kind == RowKind::TagChips) {
+                for (const auto& chip : row.buttons) {
+                    if (!chip.hidden && !chip.label.empty() && chip.hit_rect_dip.Contains(content_pt)) {
+                        const float label_w = (std::max)(12.0f, chip.hit_rect_dip.Width() - 32.0f);
+                        if (IsTextTruncatedDip(
+                                chip.label, core::TextFormatRole::Caption, label_w, chip.hit_rect_dip.Height())) {
+                            return chip.label;
+                        }
+                        return {};
+                    }
+                }
+                const float text_w = (std::max)(40.0f, (card_right - card_left) - 28.0f);
+                if (content_pt.y <= row.top_dip + 30.0f) {
+                    if (IsTextTruncatedDip(row.title, core::TextFormatRole::Body, text_w, 20.0f)) {
+                        return row.title;
+                    }
+                } else if (row.buttons.empty() && !row.subtitle.empty()) {
+                    if (IsTextTruncatedDip(row.subtitle, core::TextFormatRole::Caption, text_w, 18.0f)) {
+                        return row.subtitle;
+                    }
+                }
+                return {};
+            }
+
+            if (row.kind == RowKind::PowerTimeoutGrid) {
+                const float pad_x = 14.0f;
+                const float pad_y = 8.0f;
+                const float inner_left = card_left + pad_x;
+                const float inner_right = card_right - pad_x;
+                const float inner_w = (std::max)(180.0f, inner_right - inner_left);
+                if (row.grid_cells.size() >= 2u && (row.grid_cells.size() % 2u) == 0u) {
+                    const size_t grid_rows = row.grid_cells.size() / 2u;
+                    constexpr float kHeaderH = 30.0f;
+                    constexpr float kDataRowH = 44.0f;
+                    const PowerGridMetrics gm = ComputePowerGridMetrics(inner_w);
+                    for (const auto& cell : row.grid_cells) {
+                        if (cell.btn_rect_dip.Contains(content_pt)) {
+                            const float avail_w = (std::max)(8.0f, cell.btn_rect_dip.Width() - 30.0f);
+                            if (IsTextTruncatedDip(
+                                    cell.value_label,
+                                    core::TextFormatRole::Caption,
+                                    avail_w,
+                                    cell.btn_rect_dip.Height())) {
+                                return cell.value_label;
+                            }
+                            return {};
+                        }
+                    }
+                    const float header_y = row.top_dip + pad_y;
+                    if (content_pt.x >= inner_left && content_pt.x < inner_left + gm.label_col_w) {
+                        for (size_t r_idx = 0; r_idx < grid_rows; ++r_idx) {
+                            const float r_y = header_y + kHeaderH + static_cast<float>(r_idx) * kDataRowH;
+                            if (content_pt.y >= r_y && content_pt.y < r_y + kDataRowH) {
+                                const auto& lbl = row.grid_cells[r_idx * 2u].label;
+                                if (IsTextTruncatedDip(
+                                        lbl,
+                                        core::TextFormatRole::Body,
+                                        (std::max)(40.0f, gm.label_col_w - 10.0f),
+                                        kDataRowH)) {
+                                    return lbl;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                return {};
+            }
+
+            // Standard card rows (Toggle, Segmented, ActionPair, Dropdown, Disclosure, WU/Defender/Path rows)
+            float right_ctrl_left = card_right - 14.0f;
+            if (row.kind == RowKind::Segmented && !row.segment_rects_dip.empty()) {
+                right_ctrl_left = row.segment_rects_dip.front().left - 12.0f;
+                for (size_t s = 0; s < row.segment_rects_dip.size(); ++s) {
+                    if (row.segment_rects_dip[s].Contains(content_pt)) {
+                        const float seg_w = (std::max)(8.0f, row.segment_rects_dip[s].Width() - 4.0f);
+                        if (IsTextTruncatedDip(
+                                row.segments[s],
+                                core::TextFormatRole::Caption,
+                                seg_w,
+                                row.segment_rects_dip[s].Height())) {
+                            return row.segments[s];
+                        }
+                        return {};
+                    }
+                }
+            } else if (row.kind == RowKind::Toggle) {
+                right_ctrl_left = row.toggle_rect_dip.left - 12.0f;
+            } else if (row.kind == RowKind::Disclosure) {
+                right_ctrl_left = card_right - 14.0f - 20.0f - 10.0f;
+            } else if (!row.buttons.empty()) {
+                const bool has_inline_detail =
+                    (row.header_height_dip > 0.0f && !row.detail_display_text.empty());
+                const size_t header_btn_cnt = has_inline_detail
+                    ? (std::min)(row.header_button_count, row.buttons.size())
+                    : row.buttons.size();
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    const auto& btn = row.buttons[b];
+                    if (btn.hidden) {
+                        continue;
+                    }
+                    if (b < header_btn_cnt) {
+                        right_ctrl_left = (std::min)(right_ctrl_left, btn.hit_rect_dip.left - 10.0f);
+                    }
+                    if (!btn.label.empty() && btn.hit_rect_dip.Contains(content_pt)) {
+                        const float avail_w =
+                            ComputeInlineButtonTextAvailWidthDip(btn, btn.hit_rect_dip.Width());
+                        const auto role = btn.has_color_preview
+                            ? core::TextFormatRole::Monospace
+                            : core::TextFormatRole::Caption;
+                        if (IsTextTruncatedDip(btn.label, role, avail_w, btn.hit_rect_dip.Height())) {
+                            return btn.label;
+                        }
+                        return {};
+                    }
+                }
+            }
+
+            if (row.requires_elevation) {
+                right_ctrl_left -= 23.0f;
+            }
+
+            if (content_pt.x > right_ctrl_left) {
+                return {};
+            }
+
+            const bool has_inline_detail =
+                (row.header_height_dip > 0.0f && !row.detail_display_text.empty());
+            const float band_h = has_inline_detail ? row.header_height_dip : row.height_dip;
+            if (content_pt.y > row.top_dip + band_h) {
+                return {};
+            }
+
+            float text_x = card_left + (row.is_child_row ? 26.0f : 14.0f);
+            if (row.checkable) {
+                text_x = card_left + 42.0f;
+            } else if (row.alert_tone != 0u) {
+                text_x = card_left + 40.0f;
+            } else if (row.row_clickable) {
+                text_x += 20.0f;
+            } else if (row.leading_icon != core::FluentIconGlyph::None) {
+                text_x += 34.0f;
+            }
+            const float avail_text_w = (std::max)(40.0f, right_ctrl_left - text_x);
+
+            constexpr float kBadgeGapDip = 8.0f;
+            constexpr float kBadgePadXDip = 7.0f;
+            constexpr float kBadgeHeightDip = 18.0f;
+            constexpr float kMinTitleWithBadgeDip = 80.0f;
+            bool show_badge = false;
+            float badge_w = 0.0f;
+            if (!row.badge_text.empty()) {
+                float measured_badge_text_w =
+                    EstimateTextWidthDip(row.badge_text, 6.8f, core::TextFormatRole::Caption);
+                const ui::WidgetHost* host = GetHost();
+                core::BrushAndFontCache* brushes = (host != nullptr) ? host->GetBrushes() : nullptr;
+                if (brushes == nullptr && owner_ != nullptr) {
+                    brushes = owner_->ctx_.brushFontCache;
+                }
+                if (brushes != nullptr) {
+                    if (auto mlayout = brushes->CreateTextLayout(
+                            row.badge_text, core::TextFormatRole::Caption, 400.0f, kBadgeHeightDip, false)) {
+                        DWRITE_TEXT_METRICS btm{};
+                        if (SUCCEEDED(mlayout->GetMetrics(&btm))) {
+                            measured_badge_text_w = std::ceil(btm.widthIncludingTrailingWhitespace);
+                        }
+                    }
+                }
+                const float desired_badge_w = (std::max)(34.0f, measured_badge_text_w + kBadgePadXDip * 2.0f);
+                const float max_badge_w = avail_text_w - kMinTitleWithBadgeDip - kBadgeGapDip;
+                if (max_badge_w >= 34.0f) {
+                    badge_w = (std::min)(desired_badge_w, max_badge_w);
+                    show_badge = true;
+                }
+            }
+
+            const float title_max_w = show_badge
+                ? (std::max)(40.0f, avail_text_w - badge_w - kBadgeGapDip)
+                : avail_text_w;
+            const bool has_subtitle = !row.subtitle.empty();
+            const float title_y = has_subtitle
+                ? (row.top_dip + std::floor((band_h - 41.0f) * 0.5f))
+                : row.top_dip;
+            const float title_h = has_subtitle ? 22.0f : band_h;
+
+            if (has_subtitle && content_pt.y >= title_y + 22.0f) {
+                if (IsTextTruncatedDip(row.subtitle, core::TextFormatRole::Caption, avail_text_w, 18.0f)) {
+                    return row.subtitle;
+                }
+                return {};
+            }
+
+            if (show_badge) {
+                float title_used_w = (std::min)(
+                    title_max_w, EstimateTextWidthDip(row.title, 7.2f, core::TextFormatRole::Body));
+                const ui::WidgetHost* host = GetHost();
+                core::BrushAndFontCache* brushes = (host != nullptr) ? host->GetBrushes() : nullptr;
+                if (brushes == nullptr && owner_ != nullptr) {
+                    brushes = owner_->ctx_.brushFontCache;
+                }
+                if (brushes != nullptr) {
+                    if (auto tlayout = brushes->CreateTextLayout(
+                            row.title, core::TextFormatRole::Body, title_max_w, title_h, true)) {
+                        tlayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                        DWRITE_TEXT_METRICS tm{};
+                        if (SUCCEEDED(tlayout->GetMetrics(&tm))) {
+                            title_used_w =
+                                (std::min)(title_max_w, std::ceil(tm.widthIncludingTrailingWhitespace));
+                        }
+                    }
+                }
+                const float bx = text_x + title_used_w + kBadgeGapDip;
+                const float clamped_bw = (std::min)(badge_w, right_ctrl_left - bx);
+                const float badge_y = has_subtitle
+                    ? (title_y + (22.0f - kBadgeHeightDip) * 0.5f)
+                    : (row.top_dip + (band_h - kBadgeHeightDip) * 0.5f);
+                if (clamped_bw >= 24.0f) {
+                    const RectF badge_rc = RectF::FromXYWH(bx, badge_y, clamped_bw, kBadgeHeightDip);
+                    if (badge_rc.Contains(content_pt)) {
+                        const float inner_w = (std::max)(1.0f, clamped_bw - 8.0f);
+                        if (IsTextTruncatedDip(
+                                row.badge_text, core::TextFormatRole::Caption, inner_w, kBadgeHeightDip)) {
+                            return row.badge_text;
+                        }
+                        return {};
+                    }
+                }
+            }
+
+            if (IsTextTruncatedDip(row.title, core::TextFormatRole::Body, title_max_w, title_h)) {
+                return row.title;
+            }
+            return {};
+        }
+
+        return {};
     }
 
     void OnMouseDown(ui::MouseEvent& event) override {
@@ -1401,6 +2479,26 @@ public:
                 } else {
                     CloseActiveModal();
                 }
+            } else if (owner_->mode_ == DialogMode::FullSettings &&
+                       owner_->active_tab_ == NavTab::Network &&
+                       owner_->wifi_connect_mode_ != SettingsDialogWindow::WifiConnectMode::None) {
+                ExitWifiConnectMode();
+            } else if (owner_->mode_ == DialogMode::FullSettings &&
+                       owner_->active_tab_ == NavTab::Network &&
+                       owner_->hotspot_editing_) {
+                ExitHotspotEditMode();
+            } else if (owner_->mode_ == DialogMode::FullSettings &&
+                       owner_->active_tab_ == NavTab::Network &&
+                       owner_->net_edit_mode_ != SettingsDialogWindow::NetEditMode::None) {
+                if (!owner_->net_edit_busy_) {
+                    ExitNetIpDnsEditMode();
+                }
+            } else if (owner_->mode_ == DialogMode::FullSettings &&
+                       owner_->active_tab_ == NavTab::Network &&
+                       owner_->vpn_adding_) {
+                if (!owner_->vpn_create_busy_) {
+                    ExitVpnAddMode();
+                }
             } else {
                 owner_->RequestCloseWithUnsavedCheck();
             }
@@ -1504,6 +2602,1175 @@ private:
         return out;
     }
 
+    struct WifiConnectCardMetrics {
+        bool has_primary = false;
+        bool has_security_pills = false;
+        bool has_password = false;
+        float primary_label_y = 0.0f;
+        float primary_edit_y = 0.0f;
+        float sec_label_y = 0.0f;
+        float sec_pills_y = 0.0f;
+        float pwd_label_y = 0.0f;
+        float pwd_edit_y = 0.0f;
+        float error_y = 0.0f;
+        float action_y = 0.0f;
+        float total_h = 0.0f;
+    };
+
+    [[nodiscard]] std::wstring ResolveActiveWifiConnectError() const {
+        if (!owner_) return {};
+        if (!owner_->wifi_connect_error_.empty()) {
+            return owner_->wifi_connect_error_;
+        }
+        const auto& net = owner_->radio_snapshot_;
+        if (net.wifi_status_is_error && !net.wifi_status_message.empty() &&
+            !owner_->wifi_connect_ssid_.empty() && net.wifi_error_ssid == owner_->wifi_connect_ssid_) {
+            return net.wifi_status_message;
+        }
+        return {};
+    }
+
+    [[nodiscard]] WifiConnectCardMetrics ComputeWifiConnectCardMetrics() const {
+        WifiConnectCardMetrics m{};
+        const auto mode = owner_ ? owner_->wifi_connect_mode_ : SettingsDialogWindow::WifiConnectMode::None;
+        const bool has_err = !ResolveActiveWifiConnectError().empty();
+        float y = 10.0f;
+        if (mode == SettingsDialogWindow::WifiConnectMode::Hidden ||
+            mode == SettingsDialogWindow::WifiConnectMode::Enterprise) {
+            m.has_primary = true;
+            m.primary_label_y = y;
+            m.primary_edit_y = y + 20.0f;
+            y += 58.0f;
+        }
+        if (mode == SettingsDialogWindow::WifiConnectMode::Hidden) {
+            m.has_security_pills = true;
+            m.sec_label_y = y;
+            m.sec_pills_y = y + 20.0f;
+            y += 56.0f;
+        }
+        const bool need_pwd =
+            (mode == SettingsDialogWindow::WifiConnectMode::Password) ||
+            (mode == SettingsDialogWindow::WifiConnectMode::Enterprise) ||
+            (mode == SettingsDialogWindow::WifiConnectMode::Hidden &&
+             owner_ != nullptr &&
+             owner_->wifi_hidden_security_ != os::HiddenWifiSecurity::Open);
+        if (need_pwd) {
+            m.has_password = true;
+            m.pwd_label_y = y;
+            m.pwd_edit_y = y + 20.0f;
+            y += 58.0f;
+        }
+        if (has_err) {
+            m.error_y = y;
+            y += 22.0f;
+        }
+        m.action_y = y + 4.0f;
+        m.total_h = m.action_y + 28.0f + 12.0f;
+        return m;
+    }
+
+    void InitWifiConnectInputs() {
+        wifi_connect_host_ = std::make_shared<ui::Widget>();
+        wifi_connect_host_->SetId("flyouts.settings_wifi_connect_host");
+        wifi_connect_host_->SetClipToBounds(true);
+        wifi_connect_host_->SetHitTestVisible(false);
+        wifi_connect_host_->SetVisible(false);
+
+        wifi_primary_edit_ = std::make_shared<ui::InlineEditBox>();
+        wifi_primary_edit_->SetId("flyouts.settings_wifi_primary");
+        wifi_primary_edit_->SetMaxLength(64);
+        wifi_primary_edit_->SetTextFormatRole(core::TextFormatRole::Body);
+        wifi_primary_edit_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        wifi_primary_edit_->SetShowClearButton(true);
+        wifi_primary_edit_->SetPasswordMode(false);
+        wifi_primary_edit_->SetCancelOnFocusLost(false);
+        wifi_primary_edit_->SetCommitOnFocusLost(false);
+        wifi_primary_edit_->SetOnTextChanged([this](ui::InlineEditBox*, const std::wstring&) {
+            if (owner_ != nullptr && !owner_->wifi_connect_error_.empty()) {
+                owner_->wifi_connect_error_.clear();
+                RebuildRows();
+            }
+        });
+        wifi_primary_edit_->SetOnCommit([this](ui::InlineEditBox*, const std::wstring&) {
+            CommitWifiConnect();
+        });
+        wifi_primary_edit_->SetOnCancel([this](ui::InlineEditBox*) {
+            ExitWifiConnectMode();
+        });
+        wifi_connect_host_->AddChild(wifi_primary_edit_);
+
+        wifi_password_edit_ = std::make_shared<ui::InlineEditBox>();
+        wifi_password_edit_->SetId("flyouts.settings_wifi_password");
+        wifi_password_edit_->SetMaxLength(64);
+        wifi_password_edit_->SetTextFormatRole(core::TextFormatRole::Body);
+        wifi_password_edit_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        wifi_password_edit_->SetShowClearButton(false);
+        wifi_password_edit_->SetShowPasswordRevealButton(true);
+        wifi_password_edit_->SetPasswordMode(true);
+        wifi_password_edit_->SetCancelOnFocusLost(false);
+        wifi_password_edit_->SetCommitOnFocusLost(false);
+        wifi_password_edit_->SetOnTextChanged([this](ui::InlineEditBox*, const std::wstring&) {
+            if (owner_ != nullptr && !owner_->wifi_connect_error_.empty()) {
+                owner_->wifi_connect_error_.clear();
+                RebuildRows();
+            }
+        });
+        wifi_password_edit_->SetOnCommit([this](ui::InlineEditBox*, const std::wstring&) {
+            CommitWifiConnect();
+        });
+        wifi_password_edit_->SetOnCancel([this](ui::InlineEditBox*) {
+            ExitWifiConnectMode();
+        });
+        wifi_connect_host_->AddChild(wifi_password_edit_);
+
+        AddChild(wifi_connect_host_);
+    }
+
+    void EnterWifiPasswordConnectMode(const std::wstring& ssid, uint32_t auth_algo) {
+        if (!owner_ || ssid.empty()) return;
+        if (owner_->hotspot_editing_) {
+            ExitHotspotEditMode(false);
+        }
+        if (owner_->net_edit_mode_ != SettingsDialogWindow::NetEditMode::None && !owner_->net_edit_busy_) {
+            ExitNetIpDnsEditMode(false);
+        }
+        if (owner_->vpn_adding_ && !owner_->vpn_create_busy_) {
+            ExitVpnAddMode(false);
+        }
+        owner_->wifi_networks_expanded_ = true;
+        owner_->wifi_connect_mode_ = SettingsDialogWindow::WifiConnectMode::Password;
+        owner_->wifi_connect_ssid_ = ssid;
+        owner_->wifi_connect_auth_algo_ = auth_algo;
+        owner_->wifi_connect_auto_ = true;
+        owner_->wifi_connect_error_.clear();
+
+        if (wifi_primary_edit_) {
+            wifi_primary_edit_->CancelActiveImeComposition();
+            wifi_primary_edit_->SetText(L"", false);
+        }
+        if (wifi_password_edit_) {
+            wifi_password_edit_->CancelActiveImeComposition();
+            wifi_password_edit_->SetPasswordMode(true);
+            wifi_password_edit_->SetText(L"", false);
+        }
+        RebuildRows();
+        if (wifi_password_edit_ && wifi_connect_host_ && wifi_connect_host_->IsVisible()) {
+            wifi_password_edit_->RequestFocus();
+        }
+    }
+
+    void EnterWifiEnterpriseConnectMode(const std::wstring& ssid) {
+        if (!owner_ || ssid.empty()) return;
+        if (owner_->hotspot_editing_) {
+            ExitHotspotEditMode(false);
+        }
+        if (owner_->net_edit_mode_ != SettingsDialogWindow::NetEditMode::None && !owner_->net_edit_busy_) {
+            ExitNetIpDnsEditMode(false);
+        }
+        if (owner_->vpn_adding_ && !owner_->vpn_create_busy_) {
+            ExitVpnAddMode(false);
+        }
+        owner_->wifi_networks_expanded_ = true;
+        owner_->wifi_connect_mode_ = SettingsDialogWindow::WifiConnectMode::Enterprise;
+        owner_->wifi_connect_ssid_ = ssid;
+        owner_->wifi_connect_auth_algo_ = 0;
+        owner_->wifi_connect_auto_ = true;
+        owner_->wifi_connect_error_.clear();
+
+        if (wifi_primary_edit_) {
+            wifi_primary_edit_->CancelActiveImeComposition();
+            wifi_primary_edit_->SetMaxLength(128);
+            wifi_primary_edit_->SetText(L"", false);
+        }
+        if (wifi_password_edit_) {
+            wifi_password_edit_->CancelActiveImeComposition();
+            wifi_password_edit_->SetPasswordMode(true);
+            wifi_password_edit_->SetText(L"", false);
+        }
+        RebuildRows();
+        if (wifi_primary_edit_ && wifi_connect_host_ && wifi_connect_host_->IsVisible()) {
+            wifi_primary_edit_->RequestFocus();
+        }
+    }
+
+    void EnterWifiHiddenConnectMode() {
+        if (!owner_) return;
+        if (owner_->hotspot_editing_) {
+            ExitHotspotEditMode(false);
+        }
+        if (owner_->net_edit_mode_ != SettingsDialogWindow::NetEditMode::None && !owner_->net_edit_busy_) {
+            ExitNetIpDnsEditMode(false);
+        }
+        if (owner_->vpn_adding_ && !owner_->vpn_create_busy_) {
+            ExitVpnAddMode(false);
+        }
+        owner_->wifi_networks_expanded_ = true;
+        owner_->wifi_connect_mode_ = SettingsDialogWindow::WifiConnectMode::Hidden;
+        owner_->wifi_connect_ssid_.clear();
+        owner_->wifi_connect_auth_algo_ = 0;
+        owner_->wifi_connect_auto_ = true;
+        owner_->wifi_hidden_security_ = os::HiddenWifiSecurity::Wpa2Personal;
+        owner_->wifi_connect_error_.clear();
+
+        if (wifi_primary_edit_) {
+            wifi_primary_edit_->CancelActiveImeComposition();
+            wifi_primary_edit_->SetMaxLength(32);
+            wifi_primary_edit_->SetText(L"", false);
+        }
+        if (wifi_password_edit_) {
+            wifi_password_edit_->CancelActiveImeComposition();
+            wifi_password_edit_->SetPasswordMode(true);
+            wifi_password_edit_->SetText(L"", false);
+        }
+        RebuildRows();
+        if (wifi_primary_edit_ && wifi_connect_host_ && wifi_connect_host_->IsVisible()) {
+            wifi_primary_edit_->RequestFocus();
+        }
+    }
+
+    void ExitWifiConnectMode(bool rebuild_and_focus = true) {
+        if (wifi_primary_edit_) wifi_primary_edit_->CancelActiveImeComposition();
+        if (wifi_password_edit_) wifi_password_edit_->CancelActiveImeComposition();
+        if (!owner_) return;
+        const bool was_active = (owner_->wifi_connect_mode_ != SettingsDialogWindow::WifiConnectMode::None);
+        owner_->wifi_connect_mode_ = SettingsDialogWindow::WifiConnectMode::None;
+        owner_->wifi_connect_ssid_.clear();
+        owner_->wifi_connect_error_.clear();
+        if (wifi_connect_host_) {
+            wifi_connect_host_->SetVisible(false);
+        }
+        if (was_active && rebuild_and_focus) {
+            RebuildRows();
+            RequestFocus();
+        }
+    }
+
+    void CommitWifiConnect() {
+        if (!owner_ || owner_->ctx_.radioService == nullptr) return;
+        const auto mode = owner_->wifi_connect_mode_;
+        if (mode == SettingsDialogWindow::WifiConnectMode::None) return;
+
+        const auto& net = owner_->radio_snapshot_;
+        if (!owner_->wifi_connect_ssid_.empty() &&
+            net.wifi_connecting_ssid == owner_->wifi_connect_ssid_) {
+            return;
+        }
+
+        if (mode == SettingsDialogWindow::WifiConnectMode::Hidden) {
+            const std::wstring ssid = wifi_primary_edit_ ? wifi_primary_edit_->GetText() : std::wstring{};
+            if (ssid.empty()) {
+                owner_->wifi_connect_error_ = std::wstring(TrZhEn(
+                    L"请输入网络名称 (SSID)", L"Please enter the network name (SSID)"));
+                RebuildRows();
+                if (wifi_primary_edit_ && wifi_primary_edit_->IsVisible()) {
+                    wifi_primary_edit_->RequestFocus();
+                }
+                return;
+            }
+            if (!ValidateHotspotSsidUtf8(ssid)) {
+                owner_->wifi_connect_error_ = std::wstring(TrZhEn(
+                    L"网络名称需为 1-32 字节（中文约 10 字内）",
+                    L"Name must be 1\u201332 UTF-8 bytes"));
+                RebuildRows();
+                if (wifi_primary_edit_ && wifi_primary_edit_->IsVisible()) {
+                    wifi_primary_edit_->RequestFocus();
+                }
+                return;
+            }
+            std::optional<std::wstring> pw_opt;
+            if (owner_->wifi_hidden_security_ != os::HiddenWifiSecurity::Open) {
+                const std::wstring pw = wifi_password_edit_ ? wifi_password_edit_->GetText() : std::wstring{};
+                if (pw.empty()) {
+                    owner_->wifi_connect_error_ = std::wstring(TrZhEn(
+                        L"请输入网络安全密钥", L"Please enter the security key"));
+                    RebuildRows();
+                    if (wifi_password_edit_ && wifi_password_edit_->IsVisible()) {
+                        wifi_password_edit_->RequestFocus();
+                    }
+                    return;
+                }
+                if (pw.size() < 8) {
+                    owner_->wifi_connect_error_ = std::wstring(TrZhEn(
+                        L"密码长度至少为 8 个字符", L"Password must be at least 8 characters"));
+                    RebuildRows();
+                    if (wifi_password_edit_ && wifi_password_edit_->IsVisible()) {
+                        wifi_password_edit_->RequestFocus();
+                    }
+                    return;
+                }
+                pw_opt = pw;
+            }
+            if (wifi_primary_edit_) wifi_primary_edit_->CancelActiveImeComposition();
+            if (wifi_password_edit_) wifi_password_edit_->CancelActiveImeComposition();
+            owner_->wifi_connect_error_.clear();
+            owner_->wifi_connect_ssid_ = ssid;
+            owner_->ctx_.radioService->ConnectHiddenWifiNetworkAsync(
+                ssid, std::move(pw_opt), owner_->wifi_hidden_security_, owner_->wifi_connect_auto_);
+            RebuildRows();
+            return;
+        }
+
+        if (mode == SettingsDialogWindow::WifiConnectMode::Enterprise) {
+            const std::wstring username = wifi_primary_edit_ ? wifi_primary_edit_->GetText() : std::wstring{};
+            const std::wstring pw = wifi_password_edit_ ? wifi_password_edit_->GetText() : std::wstring{};
+            if (username.empty()) {
+                owner_->wifi_connect_error_ = std::wstring(TrZhEn(
+                    L"请输入用户名", L"Please enter your username"));
+                RebuildRows();
+                if (wifi_primary_edit_ && wifi_primary_edit_->IsVisible()) {
+                    wifi_primary_edit_->RequestFocus();
+                }
+                return;
+            }
+            if (pw.empty()) {
+                owner_->wifi_connect_error_ = std::wstring(TrZhEn(
+                    L"请输入密码", L"Please enter your password"));
+                RebuildRows();
+                if (wifi_password_edit_ && wifi_password_edit_->IsVisible()) {
+                    wifi_password_edit_->RequestFocus();
+                }
+                return;
+            }
+            if (wifi_primary_edit_) wifi_primary_edit_->CancelActiveImeComposition();
+            if (wifi_password_edit_) wifi_password_edit_->CancelActiveImeComposition();
+            owner_->wifi_connect_error_.clear();
+            owner_->ctx_.radioService->ConnectEnterpriseWifiNetworkAsync(
+                owner_->wifi_connect_ssid_, username, pw, owner_->wifi_connect_auto_);
+            RebuildRows();
+            return;
+        }
+
+        // WifiConnectMode::Password
+        const std::wstring pw = wifi_password_edit_ ? wifi_password_edit_->GetText() : std::wstring{};
+        if (pw.empty()) {
+            owner_->wifi_connect_error_ = std::wstring(TrZhEn(
+                L"请输入网络安全密钥", L"Please enter the security key"));
+            RebuildRows();
+            if (wifi_password_edit_ && wifi_password_edit_->IsVisible()) {
+                wifi_password_edit_->RequestFocus();
+            }
+            return;
+        }
+        if (owner_->wifi_connect_auth_algo_ != 1u && owner_->wifi_connect_auth_algo_ != 2u && pw.size() < 8) {
+            owner_->wifi_connect_error_ = std::wstring(TrZhEn(
+                L"密码长度至少为 8 个字符", L"Password must be at least 8 characters"));
+            RebuildRows();
+            if (wifi_password_edit_ && wifi_password_edit_->IsVisible()) {
+                wifi_password_edit_->RequestFocus();
+            }
+            return;
+        }
+        if (wifi_password_edit_) wifi_password_edit_->CancelActiveImeComposition();
+        owner_->wifi_connect_error_.clear();
+        owner_->ctx_.radioService->ConnectWifiNetworkAsync(
+            owner_->wifi_connect_ssid_, pw, owner_->wifi_connect_auto_);
+        RebuildRows();
+    }
+
+    void ArrangeWifiConnectInputs() {
+        if (!wifi_connect_host_) return;
+        if (!owner_ ||
+            owner_->mode_ != DialogMode::FullSettings ||
+            owner_->active_tab_ != NavTab::Network ||
+            owner_->active_modal_ != OverlayModalKind::None ||
+            owner_->wifi_connect_mode_ == SettingsDialogWindow::WifiConnectMode::None) {
+            wifi_connect_host_->SetVisible(false);
+            return;
+        }
+
+        const SettingRow* card_row = nullptr;
+        for (const auto& row : rows_) {
+            if (row.kind == RowKind::WifiConnectCard) {
+                card_row = &row;
+                break;
+            }
+        }
+        if (card_row == nullptr) {
+            wifi_connect_host_->SetVisible(false);
+            return;
+        }
+
+        const RectF vp = GetContentViewportRect();
+        if (vp.IsEmpty()) {
+            wifi_connect_host_->SetVisible(false);
+            return;
+        }
+
+        wifi_connect_host_->SetBounds(vp);
+        wifi_connect_host_->SetVisible(true);
+
+        const auto [card_left, card_right] = GetCardColumnBoundsDip(vp);
+        const float inner_left = card_left + 60.0f;
+        const float inner_right = card_right - 16.0f;
+        const float inner_w = (std::max)(120.0f, inner_right - inner_left);
+        const float row_y_vp = card_row->top_dip - scroll_y_dip_;
+        const WifiConnectCardMetrics m = ComputeWifiConnectCardMetrics();
+
+        if (wifi_primary_edit_) {
+            if (m.has_primary) {
+                wifi_primary_edit_->SetPlaceholderText(
+                    (owner_->wifi_connect_mode_ == SettingsDialogWindow::WifiConnectMode::Hidden)
+                        ? TrZhEnC(L"输入网络名称 (SSID)", L"Enter network name (SSID)")
+                        : TrZhEnC(L"输入用户名", L"Enter username"));
+                wifi_primary_edit_->SetVisible(true);
+                wifi_primary_edit_->SetBounds(RectF::FromXYWH(
+                    inner_left, row_y_vp + m.primary_edit_y, inner_w, 30.0f));
+            } else {
+                wifi_primary_edit_->SetVisible(false);
+            }
+        }
+        if (wifi_password_edit_) {
+            if (m.has_password) {
+                wifi_password_edit_->SetPlaceholderText(
+                    (owner_->wifi_connect_mode_ == SettingsDialogWindow::WifiConnectMode::Enterprise)
+                        ? TrZhEnC(L"输入密码", L"Enter password")
+                        : TrZhEnC(L"输入网络安全密钥", L"Enter security key"));
+                wifi_password_edit_->SetVisible(true);
+                wifi_password_edit_->SetBounds(RectF::FromXYWH(
+                    inner_left, row_y_vp + m.pwd_edit_y, inner_w, 30.0f));
+            } else {
+                wifi_password_edit_->SetVisible(false);
+            }
+        }
+    }
+
+    void InitHotspotEditInputs() {
+        hotspot_edit_host_ = std::make_shared<ui::Widget>();
+        hotspot_edit_host_->SetId("flyouts.settings_hotspot_edit_host");
+        hotspot_edit_host_->SetClipToBounds(true);
+        hotspot_edit_host_->SetHitTestVisible(false);
+        hotspot_edit_host_->SetVisible(false);
+
+        hotspot_ssid_edit_ = std::make_shared<ui::InlineEditBox>();
+        hotspot_ssid_edit_->SetId("flyouts.settings_hotspot_ssid");
+        hotspot_ssid_edit_->SetMaxLength(32);
+        hotspot_ssid_edit_->SetTextFormatRole(core::TextFormatRole::Body);
+        hotspot_ssid_edit_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        hotspot_ssid_edit_->SetShowClearButton(true);
+        hotspot_ssid_edit_->SetPasswordMode(false);
+        hotspot_ssid_edit_->SetCancelOnFocusLost(false);
+        hotspot_ssid_edit_->SetCommitOnFocusLost(false);
+        hotspot_ssid_edit_->SetOnTextChanged([this](ui::InlineEditBox*, const std::wstring&) {
+            if (owner_ != nullptr && !owner_->hotspot_validation_error_.empty()) {
+                owner_->hotspot_validation_error_.clear();
+                RebuildRows();
+            }
+        });
+        hotspot_ssid_edit_->SetOnCommit([this](ui::InlineEditBox*, const std::wstring&) {
+            CommitHotspotEdit();
+        });
+        hotspot_ssid_edit_->SetOnCancel([this](ui::InlineEditBox*) {
+            ExitHotspotEditMode();
+        });
+        hotspot_edit_host_->AddChild(hotspot_ssid_edit_);
+
+        hotspot_pwd_edit_ = std::make_shared<ui::InlineEditBox>();
+        hotspot_pwd_edit_->SetId("flyouts.settings_hotspot_pwd");
+        hotspot_pwd_edit_->SetMaxLength(64);
+        hotspot_pwd_edit_->SetTextFormatRole(core::TextFormatRole::Body);
+        hotspot_pwd_edit_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        hotspot_pwd_edit_->SetShowClearButton(false);
+        hotspot_pwd_edit_->SetShowPasswordRevealButton(true);
+        hotspot_pwd_edit_->SetPasswordMode(true);
+        hotspot_pwd_edit_->SetCancelOnFocusLost(false);
+        hotspot_pwd_edit_->SetCommitOnFocusLost(false);
+        hotspot_pwd_edit_->SetOnTextChanged([this](ui::InlineEditBox*, const std::wstring&) {
+            if (owner_ != nullptr && !owner_->hotspot_validation_error_.empty()) {
+                owner_->hotspot_validation_error_.clear();
+                RebuildRows();
+            }
+        });
+        hotspot_pwd_edit_->SetOnCommit([this](ui::InlineEditBox*, const std::wstring&) {
+            CommitHotspotEdit();
+        });
+        hotspot_pwd_edit_->SetOnCancel([this](ui::InlineEditBox*) {
+            ExitHotspotEditMode();
+        });
+        hotspot_edit_host_->AddChild(hotspot_pwd_edit_);
+
+        AddChild(hotspot_edit_host_);
+    }
+
+    [[nodiscard]] static bool ValidateHotspotSsidUtf8(std::wstring_view ssid) noexcept {
+        if (ssid.empty()) {
+            return false;
+        }
+        for (wchar_t ch : ssid) {
+            if (ch < 0x20) {
+                return false;
+            }
+        }
+        const int utf8_bytes = ::WideCharToMultiByte(
+            CP_UTF8,
+            WC_ERR_INVALID_CHARS,
+            ssid.data(),
+            static_cast<int>(ssid.size()),
+            nullptr,
+            0,
+            nullptr,
+            nullptr);
+        return utf8_bytes >= 1 && utf8_bytes <= 32;
+    }
+
+    [[nodiscard]] static bool ValidateHotspotWpa2Passphrase(std::wstring_view passphrase) noexcept {
+        if (passphrase.size() >= 8 && passphrase.size() <= 63) {
+            for (wchar_t ch : passphrase) {
+                if (ch < 0x20 || ch > 0x7E) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (passphrase.size() == 64) {
+            for (wchar_t ch : passphrase) {
+                const bool is_hex =
+                    (ch >= L'0' && ch <= L'9') ||
+                    (ch >= L'a' && ch <= L'f') ||
+                    (ch >= L'A' && ch <= L'F');
+                if (!is_hex) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] static std::vector<os::HotspotBand> GetEditableHotspotBands(
+        const os::RadioNetworkSnapshot& net,
+        os::HotspotBand editing_band) {
+        constexpr size_t kMaxBands = 4;
+        std::vector<os::HotspotBand> bands;
+        if (!net.hotspot_supported_bands.empty()) {
+            for (os::HotspotBand b : net.hotspot_supported_bands) {
+                if (std::find(bands.begin(), bands.end(), b) == bands.end() &&
+                    bands.size() < kMaxBands) {
+                    bands.push_back(b);
+                }
+            }
+        } else {
+            bands = {os::HotspotBand::Auto, os::HotspotBand::Band2_4GHz, os::HotspotBand::Band5GHz};
+        }
+        if (std::find(bands.begin(), bands.end(), editing_band) == bands.end()) {
+            if (bands.size() < kMaxBands) {
+                bands.push_back(editing_band);
+            } else if (!bands.empty()) {
+                bands.back() = editing_band;
+            }
+        }
+        return bands;
+    }
+
+    [[nodiscard]] static std::wstring_view FormatHotspotBandDisplay(os::HotspotBand band) noexcept {
+        switch (band) {
+            case os::HotspotBand::Band2_4GHz: return L"2.4 GHz";
+            case os::HotspotBand::Band5GHz:   return L"5 GHz";
+            case os::HotspotBand::Band6GHz:   return L"6 GHz";
+            case os::HotspotBand::Auto:
+            default:                          return TrZhEn(L"任何可用频段", L"Any available");
+        }
+    }
+
+    [[nodiscard]] static std::wstring_view FormatHotspotBandShort(os::HotspotBand band) noexcept {
+        switch (band) {
+            case os::HotspotBand::Band2_4GHz: return L"2.4 GHz";
+            case os::HotspotBand::Band5GHz:   return L"5 GHz";
+            case os::HotspotBand::Band6GHz:   return L"6 GHz";
+            case os::HotspotBand::Auto:
+            default:                          return TrZhEn(L"自动", L"Auto");
+        }
+    }
+
+    void EnterHotspotEditMode() {
+        if (!owner_) return;
+        const auto& net = owner_->radio_snapshot_;
+        if (!net.hotspot_supported || net.hotspot_busy) return;
+        if (owner_->wifi_connect_mode_ != SettingsDialogWindow::WifiConnectMode::None) {
+            ExitWifiConnectMode(false);
+        }
+        if (owner_->net_edit_mode_ != SettingsDialogWindow::NetEditMode::None && !owner_->net_edit_busy_) {
+            ExitNetIpDnsEditMode(false);
+        }
+        if (owner_->vpn_adding_ && !owner_->vpn_create_busy_) {
+            ExitVpnAddMode(false);
+        }
+        owner_->hotspot_details_expanded_ = true;
+        owner_->hotspot_editing_ = true;
+        owner_->hotspot_editing_band_ = net.hotspot_band;
+        owner_->hotspot_validation_error_.clear();
+
+        if (hotspot_ssid_edit_) {
+            hotspot_ssid_edit_->CancelActiveImeComposition();
+            hotspot_ssid_edit_->SetPlaceholderText(TrZhEnC(L"请输入网络名称", L"1\u201332 UTF-8 bytes"));
+            hotspot_ssid_edit_->SetText(net.hotspot_ssid, false);
+        }
+        if (hotspot_pwd_edit_) {
+            hotspot_pwd_edit_->CancelActiveImeComposition();
+            hotspot_pwd_edit_->SetPlaceholderText(TrZhEnC(L"请输入至少 8 位密码", L"8\u201363 ASCII characters"));
+            hotspot_pwd_edit_->SetPasswordMode(!owner_->hotspot_show_password_);
+            hotspot_pwd_edit_->SetText(net.hotspot_passphrase, false);
+        }
+        RebuildRows();
+        if (hotspot_ssid_edit_ && hotspot_edit_host_ && hotspot_edit_host_->IsVisible()) {
+            hotspot_ssid_edit_->RequestFocus();
+            hotspot_ssid_edit_->SelectAll();
+        }
+    }
+
+    void ExitHotspotEditMode(bool rebuild_and_focus = true) {
+        if (hotspot_ssid_edit_) hotspot_ssid_edit_->CancelActiveImeComposition();
+        if (hotspot_pwd_edit_) hotspot_pwd_edit_->CancelActiveImeComposition();
+        if (!owner_) return;
+        const bool was_editing = owner_->hotspot_editing_;
+        owner_->hotspot_editing_ = false;
+        owner_->hotspot_validation_error_.clear();
+        if (hotspot_edit_host_) {
+            hotspot_edit_host_->SetVisible(false);
+        }
+        if (was_editing && rebuild_and_focus) {
+            RebuildRows();
+            RequestFocus();
+        }
+    }
+
+    void CommitHotspotEdit() {
+        if (!owner_ || !owner_->hotspot_editing_ ||
+            owner_->radio_snapshot_.hotspot_busy ||
+            owner_->ctx_.radioService == nullptr) {
+            return;
+        }
+        const std::wstring ssid = hotspot_ssid_edit_ ? hotspot_ssid_edit_->GetText() : std::wstring{};
+        const std::wstring passphrase = hotspot_pwd_edit_ ? hotspot_pwd_edit_->GetText() : std::wstring{};
+
+        if (!ValidateHotspotSsidUtf8(ssid)) {
+            owner_->hotspot_validation_error_ = std::wstring(TrZhEn(
+                L"网络名称需为 1-32 字节（中文约 10 字内）",
+                L"Name must be 1\u201332 UTF-8 bytes"));
+            RebuildRows();
+            if (hotspot_ssid_edit_ && hotspot_edit_host_ && hotspot_edit_host_->IsVisible()) {
+                hotspot_ssid_edit_->RequestFocus();
+            }
+            return;
+        }
+        if (!ValidateHotspotWpa2Passphrase(passphrase)) {
+            owner_->hotspot_validation_error_ = std::wstring(TrZhEn(
+                L"密码需为 8-63 个英文/符号/数字字符",
+                L"Password must be 8\u201363 ASCII characters"));
+            RebuildRows();
+            if (hotspot_pwd_edit_ && hotspot_edit_host_ && hotspot_edit_host_->IsVisible()) {
+                hotspot_pwd_edit_->RequestFocus();
+            }
+            return;
+        }
+
+        if (hotspot_ssid_edit_) hotspot_ssid_edit_->CancelActiveImeComposition();
+        if (hotspot_pwd_edit_) hotspot_pwd_edit_->CancelActiveImeComposition();
+
+        const os::HotspotBand target_band = owner_->hotspot_editing_band_;
+        owner_->hotspot_editing_ = false;
+        owner_->hotspot_validation_error_.clear();
+        if (hotspot_edit_host_) {
+            hotspot_edit_host_->SetVisible(false);
+        }
+        RebuildRows();
+
+        owner_->ctx_.radioService->ConfigureHotspotAsync(ssid, passphrase, target_band);
+        RequestFocus();
+    }
+
+    void ArrangeHotspotEditInputs() {
+        ArrangeWifiConnectInputs();
+        ArrangeNetAdvEditInputs();
+        ArrangeVpnAddInputs();
+        if (!hotspot_edit_host_) return;
+        if (!owner_ ||
+            owner_->mode_ != DialogMode::FullSettings ||
+            owner_->active_tab_ != NavTab::Network ||
+            owner_->active_modal_ != OverlayModalKind::None ||
+            !owner_->hotspot_editing_) {
+            hotspot_edit_host_->SetVisible(false);
+            return;
+        }
+
+        const SettingRow* edit_row = nullptr;
+        for (const auto& row : rows_) {
+            if (row.kind == RowKind::HotspotEditCard) {
+                edit_row = &row;
+                break;
+            }
+        }
+        if (edit_row == nullptr) {
+            hotspot_edit_host_->SetVisible(false);
+            return;
+        }
+
+        const RectF vp = GetContentViewportRect();
+        if (vp.IsEmpty()) {
+            hotspot_edit_host_->SetVisible(false);
+            return;
+        }
+
+        hotspot_edit_host_->SetBounds(vp);
+        hotspot_edit_host_->SetVisible(true);
+
+        const auto [card_left, card_right] = GetCardColumnBoundsDip(vp);
+        const float inner_left = card_left + 26.0f;
+        const float inner_right = card_right - 16.0f;
+        const float inner_w = (std::max)(120.0f, inner_right - inner_left);
+        const float row_y_vp = edit_row->top_dip - scroll_y_dip_;
+
+        if (hotspot_ssid_edit_) {
+            hotspot_ssid_edit_->SetPlaceholderText(TrZhEnC(L"请输入网络名称", L"1\u201332 UTF-8 bytes"));
+            hotspot_ssid_edit_->SetBounds(RectF::FromXYWH(inner_left, row_y_vp + 30.0f, inner_w, 30.0f));
+        }
+        if (hotspot_pwd_edit_) {
+            hotspot_pwd_edit_->SetPlaceholderText(TrZhEnC(L"请输入至少 8 位密码", L"8\u201363 ASCII characters"));
+            hotspot_pwd_edit_->SetBounds(RectF::FromXYWH(inner_left, row_y_vp + 88.0f, inner_w, 30.0f));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Adapter IP / DNS Inline Editor (Ethernet & WLAN)
+    // ------------------------------------------------------------------------
+
+    void InitNetAdvEditInputs() {
+        net_adv_edit_host_ = std::make_shared<ui::Widget>();
+        net_adv_edit_host_->SetId("flyouts.settings_net_adv_edit_host");
+        net_adv_edit_host_->SetClipToBounds(true);
+        net_adv_edit_host_->SetHitTestVisible(false);
+        net_adv_edit_host_->SetVisible(false);
+
+        auto make_box = [this](const char* id, size_t max_len) -> std::shared_ptr<ui::InlineEditBox> {
+            auto box = std::make_shared<ui::InlineEditBox>();
+            box->SetId(id);
+            box->SetMaxLength(max_len);
+            box->SetTextFormatRole(core::TextFormatRole::Monospace);
+            box->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            box->SetShowClearButton(true);
+            box->SetPasswordMode(false);
+            box->SetCancelOnFocusLost(false);
+            box->SetCommitOnFocusLost(false);
+            box->SetOnTextChanged([this](ui::InlineEditBox*, const std::wstring&) {
+                if (owner_ != nullptr && !owner_->net_edit_error_.empty()) {
+                    owner_->net_edit_error_.clear();
+                    RebuildRows();
+                }
+            });
+            box->SetOnCommit([this](ui::InlineEditBox*, const std::wstring&) {
+                CommitNetIpDnsEdit();
+            });
+            box->SetOnCancel([this](ui::InlineEditBox*) {
+                if (owner_ != nullptr && !owner_->net_edit_busy_) {
+                    ExitNetIpDnsEditMode();
+                }
+            });
+            net_adv_edit_host_->AddChild(box);
+            return box;
+        };
+
+        net_edit_f1_ = make_box("flyouts.settings_net_edit_f1", 45);
+        net_edit_f2_ = make_box("flyouts.settings_net_edit_f2", 45);
+        net_edit_f3_ = make_box("flyouts.settings_net_edit_f3", 45);
+        AddChild(net_adv_edit_host_);
+    }
+
+    void EnterNetIpDnsEditMode(
+        SettingsDialogWindow::NetEditMode mode,
+        const os::AdapterNetDetails& d,
+        bool is_wifi) {
+        if (!owner_ || owner_->net_edit_busy_ ||
+            mode == SettingsDialogWindow::NetEditMode::None || d.if_index == 0) {
+            return;
+        }
+        if (owner_->hotspot_editing_) ExitHotspotEditMode(false);
+        if (owner_->vpn_adding_ && !owner_->vpn_create_busy_) ExitVpnAddMode(false);
+        if (owner_->wifi_connect_mode_ != SettingsDialogWindow::WifiConnectMode::None) {
+            ExitWifiConnectMode(false);
+        }
+
+        owner_->net_edit_mode_ = mode;
+        owner_->net_edit_adapter_guid_ = d.adapter_guid;
+        owner_->net_edit_if_index_ = d.if_index;
+        owner_->net_edit_is_wifi_ = is_wifi;
+        owner_->net_edit_error_.clear();
+
+        if (net_edit_f1_) net_edit_f1_->CancelActiveImeComposition();
+        if (net_edit_f2_) net_edit_f2_->CancelActiveImeComposition();
+        if (net_edit_f3_) net_edit_f3_->CancelActiveImeComposition();
+
+        if (mode == SettingsDialogWindow::NetEditMode::Ip) {
+            owner_->net_edit_dhcp_ = d.ipv4_dhcp_enabled;
+            if (net_edit_f1_) net_edit_f1_->SetText(d.ipv4_address, false);
+            if (net_edit_f2_) {
+                net_edit_f2_->SetText(
+                    d.ipv4_subnet_mask.empty() ? L"255.255.255.0" : d.ipv4_subnet_mask, false);
+            }
+            if (net_edit_f3_) net_edit_f3_->SetText(d.ipv4_gateway, false);
+        } else {
+            owner_->net_edit_dhcp_ = d.dns_dhcp_enabled;
+            if (net_edit_f1_) net_edit_f1_->SetText(d.dns_primary, false);
+            if (net_edit_f2_) net_edit_f2_->SetText(d.dns_secondary, false);
+            if (net_edit_f3_) net_edit_f3_->SetText(L"", false);
+        }
+
+        RebuildRows();
+        if (!owner_->net_edit_dhcp_ && net_edit_f1_ && net_adv_edit_host_ && net_adv_edit_host_->IsVisible()) {
+            net_edit_f1_->RequestFocus();
+        }
+    }
+
+    void ExitNetIpDnsEditMode(bool rebuild = true) {
+        if (net_edit_f1_) net_edit_f1_->CancelActiveImeComposition();
+        if (net_edit_f2_) net_edit_f2_->CancelActiveImeComposition();
+        if (net_edit_f3_) net_edit_f3_->CancelActiveImeComposition();
+        if (!owner_) return;
+        const bool was_editing = (owner_->net_edit_mode_ != SettingsDialogWindow::NetEditMode::None);
+        owner_->net_edit_mode_ = SettingsDialogWindow::NetEditMode::None;
+        owner_->net_edit_adapter_guid_.clear();
+        owner_->net_edit_if_index_ = 0;
+        owner_->net_edit_error_.clear();
+        if (net_adv_edit_host_) {
+            net_adv_edit_host_->SetVisible(false);
+        }
+        if (was_editing && rebuild) {
+            RebuildRows();
+            RequestFocus();
+        }
+    }
+
+    void CommitNetIpDnsEdit() {
+        if (!owner_ || owner_->net_edit_busy_ ||
+            owner_->net_edit_mode_ == SettingsDialogWindow::NetEditMode::None) {
+            return;
+        }
+        if (net_edit_f1_) net_edit_f1_->CancelActiveImeComposition();
+        if (net_edit_f2_) net_edit_f2_->CancelActiveImeComposition();
+        if (net_edit_f3_) net_edit_f3_->CancelActiveImeComposition();
+
+        const auto mode = owner_->net_edit_mode_;
+        const std::wstring guid = owner_->net_edit_adapter_guid_;
+        const uint32_t if_index = owner_->net_edit_if_index_;
+        const bool is_wifi = owner_->net_edit_is_wifi_;
+        const bool dhcp = owner_->net_edit_dhcp_;
+        const std::wstring f1 = net_edit_f1_ ? net_edit_f1_->GetText() : std::wstring{};
+        const std::wstring f2 = net_edit_f2_ ? net_edit_f2_->GetText() : std::wstring{};
+        const std::wstring f3 = net_edit_f3_ ? net_edit_f3_->GetText() : std::wstring{};
+
+        auto focus_if_visible = [this](const std::shared_ptr<ui::InlineEditBox>& box) {
+            if (box && net_adv_edit_host_ && net_adv_edit_host_->IsVisible()) {
+                box->RequestFocus();
+            }
+        };
+        auto trim_ws = [](std::wstring s) {
+            while (!s.empty() && std::iswspace(s.front())) s.erase(s.begin());
+            while (!s.empty() && std::iswspace(s.back())) s.pop_back();
+            return s;
+        };
+
+        if (!dhcp) {
+            const std::wstring f1_trim = trim_ws(f1);
+            const std::wstring f2_trim = trim_ws(f2);
+            const std::wstring f3_trim = trim_ws(f3);
+            if (mode == SettingsDialogWindow::NetEditMode::Ip) {
+                auto is_loopback = [](std::wstring_view s) {
+                    return s.starts_with(L"127.");
+                };
+                if (!os::IsValidIpv4Address(f1_trim) || is_loopback(f1_trim)) {
+                    owner_->net_edit_error_ = std::wstring(TrZhEn(L"IPv4 地址格式无效", L"Invalid IPv4 address"));
+                    RebuildRows();
+                    focus_if_visible(net_edit_f1_);
+                    return;
+                }
+                if (!os::IsValidIpv4SubnetMask(f2_trim)) {
+                    owner_->net_edit_error_ = std::wstring(TrZhEn(L"子网掩码格式无效", L"Invalid subnet mask"));
+                    RebuildRows();
+                    focus_if_visible(net_edit_f2_);
+                    return;
+                }
+                if (!f3_trim.empty() && (!os::IsValidIpv4Address(f3_trim) || is_loopback(f3_trim))) {
+                    owner_->net_edit_error_ = std::wstring(TrZhEn(L"默认网关格式无效", L"Invalid default gateway"));
+                    RebuildRows();
+                    focus_if_visible(net_edit_f3_);
+                    return;
+                }
+            } else {
+                if (!os::IsValidIpv4Address(f1_trim)) {
+                    owner_->net_edit_error_ = std::wstring(TrZhEn(L"首选 DNS 格式无效", L"Invalid primary DNS"));
+                    RebuildRows();
+                    focus_if_visible(net_edit_f1_);
+                    return;
+                }
+                if (!f2_trim.empty() && !os::IsValidIpv4Address(f2_trim)) {
+                    owner_->net_edit_error_ = std::wstring(TrZhEn(L"备用 DNS 格式无效", L"Invalid secondary DNS"));
+                    RebuildRows();
+                    focus_if_visible(net_edit_f2_);
+                    return;
+                }
+                if (!f2_trim.empty() && ::_wcsicmp(f1_trim.c_str(), f2_trim.c_str()) == 0) {
+                    owner_->net_edit_error_ = std::wstring(TrZhEn(
+                        L"备用 DNS 不能与首选 DNS 相同", L"Alternate DNS cannot match preferred DNS"));
+                    RebuildRows();
+                    focus_if_visible(net_edit_f2_);
+                    return;
+                }
+            }
+        }
+
+        owner_->net_edit_error_.clear();
+        if (mode == SettingsDialogWindow::NetEditMode::Ip) {
+            owner_->RequestApplyAdapterIpConfig(guid, if_index, is_wifi, dhcp, f1, f2, f3);
+        } else {
+            owner_->RequestApplyAdapterDnsConfig(guid, if_index, is_wifi, dhcp, f1, f2);
+        }
+    }
+
+    void ArrangeNetAdvEditInputs() {
+        if (!net_adv_edit_host_) return;
+        if (!owner_ ||
+            owner_->mode_ != DialogMode::FullSettings ||
+            owner_->active_tab_ != NavTab::Network ||
+            owner_->active_modal_ != OverlayModalKind::None ||
+            owner_->net_edit_mode_ == SettingsDialogWindow::NetEditMode::None ||
+            owner_->net_edit_dhcp_) {
+            net_adv_edit_host_->SetVisible(false);
+            return;
+        }
+        const SettingRow* edit_row = nullptr;
+        for (const auto& row : rows_) {
+            if (row.kind == RowKind::AdapterIpDnsEditCard) {
+                edit_row = &row;
+                break;
+            }
+        }
+        if (edit_row == nullptr) {
+            net_adv_edit_host_->SetVisible(false);
+            return;
+        }
+        const RectF vp = GetContentViewportRect();
+        if (vp.IsEmpty()) {
+            net_adv_edit_host_->SetVisible(false);
+            return;
+        }
+        net_adv_edit_host_->SetBounds(vp);
+        net_adv_edit_host_->SetVisible(true);
+
+        const auto [card_left, card_right] = GetCardColumnBoundsDip(vp);
+        const float inner_left = card_left + 26.0f;
+        const float inner_right = card_right - 16.0f;
+        const float inner_w = (std::max)(120.0f, inner_right - inner_left);
+        const float row_y_vp = edit_row->top_dip - scroll_y_dip_;
+
+        const bool is_ip = (owner_->net_edit_mode_ == SettingsDialogWindow::NetEditMode::Ip);
+        if (net_edit_f1_) {
+            net_edit_f1_->SetPlaceholderText(is_ip ? L"192.168.1.100" : L"223.5.5.5");
+            net_edit_f1_->SetVisible(true);
+            net_edit_f1_->SetBounds(RectF::FromXYWH(inner_left, row_y_vp + 70.0f, inner_w, 30.0f));
+        }
+        if (net_edit_f2_) {
+            net_edit_f2_->SetPlaceholderText(is_ip ? L"255.255.255.0" : L"119.29.29.29");
+            net_edit_f2_->SetVisible(true);
+            net_edit_f2_->SetBounds(RectF::FromXYWH(inner_left, row_y_vp + 128.0f, inner_w, 30.0f));
+        }
+        if (net_edit_f3_) {
+            net_edit_f3_->SetPlaceholderText(L"192.168.1.1");
+            net_edit_f3_->SetVisible(is_ip);
+            if (is_ip) {
+                net_edit_f3_->SetBounds(RectF::FromXYWH(inner_left, row_y_vp + 186.0f, inner_w, 30.0f));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Built-in VPN Add Inline Form
+    // ------------------------------------------------------------------------
+
+    void InitVpnAddInputs() {
+        vpn_add_host_ = std::make_shared<ui::Widget>();
+        vpn_add_host_->SetId("flyouts.settings_vpn_add_host");
+        vpn_add_host_->SetClipToBounds(true);
+        vpn_add_host_->SetHitTestVisible(false);
+        vpn_add_host_->SetVisible(false);
+
+        auto make_box = [this](const char* id, size_t max_len, bool is_pwd) -> std::shared_ptr<ui::InlineEditBox> {
+            auto box = std::make_shared<ui::InlineEditBox>();
+            box->SetId(id);
+            box->SetMaxLength(max_len);
+            box->SetTextFormatRole(core::TextFormatRole::Body);
+            box->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            box->SetShowClearButton(!is_pwd);
+            box->SetShowPasswordRevealButton(is_pwd);
+            box->SetPasswordMode(is_pwd);
+            box->SetCancelOnFocusLost(false);
+            box->SetCommitOnFocusLost(false);
+            box->SetOnTextChanged([this](ui::InlineEditBox*, const std::wstring&) {
+                if (owner_ != nullptr && !owner_->vpn_add_error_.empty()) {
+                    owner_->vpn_add_error_.clear();
+                    RebuildRows();
+                }
+            });
+            box->SetOnCommit([this](ui::InlineEditBox*, const std::wstring&) {
+                CommitVpnAdd();
+            });
+            box->SetOnCancel([this](ui::InlineEditBox*) {
+                if (owner_ != nullptr && !owner_->vpn_create_busy_) {
+                    ExitVpnAddMode();
+                }
+            });
+            vpn_add_host_->AddChild(box);
+            return box;
+        };
+
+        vpn_name_edit_ = make_box("flyouts.settings_vpn_name", 64, false);
+        vpn_server_edit_ = make_box("flyouts.settings_vpn_server", 128, false);
+        vpn_user_edit_ = make_box("flyouts.settings_vpn_user", 128, false);
+        vpn_pwd_edit_ = make_box("flyouts.settings_vpn_pwd", 128, true);
+        vpn_psk_edit_ = make_box("flyouts.settings_vpn_psk", 128, true);
+        AddChild(vpn_add_host_);
+    }
+
+    void EnterVpnAddMode() {
+        if (!owner_ || owner_->vpn_create_busy_) return;
+        if (owner_->hotspot_editing_) ExitHotspotEditMode(false);
+        if (owner_->net_edit_mode_ != SettingsDialogWindow::NetEditMode::None && !owner_->net_edit_busy_) {
+            ExitNetIpDnsEditMode(false);
+        }
+        if (owner_->wifi_connect_mode_ != SettingsDialogWindow::WifiConnectMode::None) {
+            ExitWifiConnectMode(false);
+        }
+        owner_->vpn_adding_ = true;
+        owner_->vpn_add_type_ = os::VpnTunnelType::Auto;
+        owner_->vpn_add_error_.clear();
+        if (vpn_name_edit_) {
+            vpn_name_edit_->CancelActiveImeComposition();
+            vpn_name_edit_->SetText(L"", false);
+        }
+        if (vpn_server_edit_) {
+            vpn_server_edit_->CancelActiveImeComposition();
+            vpn_server_edit_->SetText(L"", false);
+        }
+        if (vpn_user_edit_) {
+            vpn_user_edit_->CancelActiveImeComposition();
+            vpn_user_edit_->SetText(L"", false);
+        }
+        if (vpn_pwd_edit_) {
+            vpn_pwd_edit_->CancelActiveImeComposition();
+            vpn_pwd_edit_->SetPasswordMode(true);
+            vpn_pwd_edit_->SetText(L"", false);
+        }
+        if (vpn_psk_edit_) {
+            vpn_psk_edit_->CancelActiveImeComposition();
+            vpn_psk_edit_->SetPasswordMode(true);
+            vpn_psk_edit_->SetText(L"", false);
+        }
+        RebuildRows();
+        if (vpn_name_edit_ && vpn_add_host_ && vpn_add_host_->IsVisible()) {
+            vpn_name_edit_->RequestFocus();
+        }
+    }
+
+    void ExitVpnAddMode(bool rebuild = true) {
+        if (vpn_name_edit_) vpn_name_edit_->CancelActiveImeComposition();
+        if (vpn_server_edit_) vpn_server_edit_->CancelActiveImeComposition();
+        if (vpn_user_edit_) vpn_user_edit_->CancelActiveImeComposition();
+        if (vpn_pwd_edit_) vpn_pwd_edit_->CancelActiveImeComposition();
+        if (vpn_psk_edit_) vpn_psk_edit_->CancelActiveImeComposition();
+        if (!owner_) return;
+        const bool was_adding = owner_->vpn_adding_;
+        owner_->vpn_adding_ = false;
+        owner_->vpn_add_error_.clear();
+        if (vpn_add_host_) {
+            vpn_add_host_->SetVisible(false);
+        }
+        if (was_adding && rebuild) {
+            RebuildRows();
+            RequestFocus();
+        }
+    }
+
+    void CommitVpnAdd() {
+        if (!owner_ || !owner_->vpn_adding_ || owner_->vpn_create_busy_) {
+            return;
+        }
+        if (vpn_name_edit_) vpn_name_edit_->CancelActiveImeComposition();
+        if (vpn_server_edit_) vpn_server_edit_->CancelActiveImeComposition();
+        if (vpn_user_edit_) vpn_user_edit_->CancelActiveImeComposition();
+        if (vpn_pwd_edit_) vpn_pwd_edit_->CancelActiveImeComposition();
+        if (vpn_psk_edit_) vpn_psk_edit_->CancelActiveImeComposition();
+        os::VpnCreateRequest req{};
+        req.name = vpn_name_edit_ ? vpn_name_edit_->GetText() : std::wstring{};
+        req.server_address = vpn_server_edit_ ? vpn_server_edit_->GetText() : std::wstring{};
+        req.tunnel_type = owner_->vpn_add_type_;
+        req.username = vpn_user_edit_ ? vpn_user_edit_->GetText() : std::wstring{};
+        req.password = vpn_pwd_edit_ ? vpn_pwd_edit_->GetText() : std::wstring{};
+        req.preshared_key = (req.tunnel_type == os::VpnTunnelType::L2tp && vpn_psk_edit_)
+            ? vpn_psk_edit_->GetText()
+            : std::wstring{};
+        owner_->RequestCreateVpnEntry(req);
+    }
+
+    void ArrangeVpnAddInputs() {
+        if (!vpn_add_host_) return;
+        if (!owner_ ||
+            owner_->mode_ != DialogMode::FullSettings ||
+            owner_->active_tab_ != NavTab::Network ||
+            owner_->active_modal_ != OverlayModalKind::None ||
+            !owner_->vpn_adding_) {
+            vpn_add_host_->SetVisible(false);
+            return;
+        }
+        const SettingRow* add_row = nullptr;
+        for (const auto& row : rows_) {
+            if (row.kind == RowKind::VpnAddCard) {
+                add_row = &row;
+                break;
+            }
+        }
+        if (add_row == nullptr) {
+            vpn_add_host_->SetVisible(false);
+            return;
+        }
+        const RectF vp = GetContentViewportRect();
+        if (vp.IsEmpty()) {
+            vpn_add_host_->SetVisible(false);
+            return;
+        }
+        vpn_add_host_->SetBounds(vp);
+        vpn_add_host_->SetVisible(true);
+
+        const auto [card_left, card_right] = GetCardColumnBoundsDip(vp);
+        const float inner_left = card_left + 16.0f;
+        const float inner_right = card_right - 16.0f;
+        const float inner_w = (std::max)(120.0f, inner_right - inner_left);
+        const float half_gap = 8.0f;
+        const float half_w = (std::max)(80.0f, (inner_w - half_gap) * 0.5f);
+        const float row_y_vp = add_row->top_dip - scroll_y_dip_;
+
+        if (vpn_name_edit_) {
+            vpn_name_edit_->SetPlaceholderText(TrZhEnC(L"连接名称", L"Connection name"));
+            vpn_name_edit_->SetBounds(RectF::FromXYWH(inner_left, row_y_vp + 30.0f, half_w, 30.0f));
+        }
+        if (vpn_server_edit_) {
+            vpn_server_edit_->SetPlaceholderText(L"vpn.example.com");
+            vpn_server_edit_->SetBounds(RectF::FromXYWH(inner_left + half_w + half_gap, row_y_vp + 30.0f, half_w, 30.0f));
+        }
+        if (vpn_user_edit_) {
+            vpn_user_edit_->SetPlaceholderText(TrZhEnC(L"可选", L"Optional"));
+            vpn_user_edit_->SetBounds(RectF::FromXYWH(inner_left, row_y_vp + 146.0f, half_w, 30.0f));
+        }
+        if (vpn_pwd_edit_) {
+            vpn_pwd_edit_->SetPlaceholderText(TrZhEnC(L"可选", L"Optional"));
+            vpn_pwd_edit_->SetBounds(RectF::FromXYWH(inner_left + half_w + half_gap, row_y_vp + 146.0f, half_w, 30.0f));
+        }
+        const bool show_psk = (owner_->vpn_add_type_ == os::VpnTunnelType::L2tp);
+        if (vpn_psk_edit_) {
+            vpn_psk_edit_->SetPlaceholderText(TrZhEnC(L"L2TP 预共享密钥（可选）", L"Pre-shared key (optional)"));
+            vpn_psk_edit_->SetVisible(show_psk);
+            if (show_psk) {
+                vpn_psk_edit_->SetBounds(RectF::FromXYWH(inner_left, row_y_vp + 204.0f, inner_w, 30.0f));
+            }
+        }
+    }
+
     void InitColorPickerInputs() {
         auto configure_edit = [this](
                                   const char* id,
@@ -1597,6 +3864,29 @@ private:
         bind_rgb_channel(picker_r_edit_.get(), 0);
         bind_rgb_channel(picker_g_edit_.get(), 1);
         bind_rgb_channel(picker_b_edit_.get(), 2);
+
+        prompt_edit_ = std::make_shared<ui::InlineEditBox>();
+        prompt_edit_->SetId("flyouts.settings_text_prompt");
+        prompt_edit_->SetMaxLength(128);
+        prompt_edit_->SetTextFormatRole(core::TextFormatRole::Body);
+        prompt_edit_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        prompt_edit_->SetFillOnlyBorder(true);
+        prompt_edit_->SetCancelOnFocusLost(false);
+        prompt_edit_->SetCommitOnFocusLost(false);
+        prompt_edit_->SetVisible(false);
+        prompt_edit_->SetOnCancel([this](ui::InlineEditBox*) {
+            CloseActiveModal();
+        });
+        prompt_edit_->SetOnTextChanged([this](ui::InlineEditBox*, const std::wstring&) {
+            if (owner_ != nullptr && !owner_->prompt_modal_error_.empty()) {
+                owner_->prompt_modal_error_.clear();
+                Invalidate();
+            }
+        });
+        prompt_edit_->SetOnCommit([this](ui::InlineEditBox*, const std::wstring&) {
+            CommitTextPromptModal();
+        });
+        AddChild(prompt_edit_);
     }
 
     void LayoutColorPickerInputs() {
@@ -1609,6 +3899,16 @@ private:
         if (picker_r_edit_) picker_r_edit_->SetBounds(cp.r_edit_rc);
         if (picker_g_edit_) picker_g_edit_->SetBounds(cp.g_edit_rc);
         if (picker_b_edit_) picker_b_edit_->SetBounds(cp.b_edit_rc);
+        if (prompt_edit_ && owner_ &&
+            (owner_->active_modal_ == OverlayModalKind::RenamePcPrompt ||
+             owner_->active_modal_ == OverlayModalKind::ProxyEditPrompt ||
+             owner_->active_modal_ == OverlayModalKind::ProxyBypassPrompt ||
+             owner_->active_modal_ == OverlayModalKind::ProxyPacPrompt ||
+             owner_->active_modal_ == OverlayModalKind::ProductKeyPrompt)) {
+            const RectF card = GetModalCardRect(local);
+            const RectF inner{card.left + 18.0f, card.top + 46.0f, card.right - 18.0f, card.bottom - 16.0f};
+            prompt_edit_->SetBounds(RectF::FromXYWH(inner.left, inner.top + 54.0f, inner.Width(), 34.0f));
+        }
     }
 
     void SyncColorPickerInputs(const ui::InlineEditBox* skip_box) {
@@ -1675,6 +3975,13 @@ private:
         return sidebar_width_dip_;
     }
 
+    [[nodiscard]] std::pair<float, float> GetCardColumnBoundsDip(const RectF& vp) const noexcept {
+        const float avail_w = (std::max)(120.0f, vp.Width() - kContentPadHorzDip * 2.0f);
+        const float col_w = (std::min)(avail_w, kMaxCardColumnWidthDip);
+        const float left = std::floor((vp.Width() - col_w) * 0.5f);
+        return {left, left + col_w};
+    }
+
     [[nodiscard]] RectF GetContentViewportRect() const noexcept {
         const RectF b = GetLocalBounds();
         const float sidebar_w = GetSidebarWidthDip();
@@ -1691,8 +3998,9 @@ private:
         return (std::max)(0.0f, content_height_dip_ - vp.Height());
     }
 
-    void ClampScroll() noexcept {
+    void ClampScroll() {
         scroll_y_dip_ = std::clamp(scroll_y_dip_, 0.0f, GetMaxScrollDip());
+        ArrangeHotspotEditInputs();
     }
 
     [[nodiscard]] bool HasScrollbar() const noexcept {
@@ -1716,9 +4024,22 @@ private:
         return RectF{track.left, top, track.right, top + thumb_h};
     }
 
+    [[nodiscard]] static constexpr bool HasNavDividerBefore(NavTab tab) noexcept {
+        return tab == NavTab::LiteShell;
+    }
+
     [[nodiscard]] RectF GetNavItemRect(size_t nav_idx) const noexcept {
-        const float y = kHeaderHeightDip + 8.0f +
-                        static_cast<float>(nav_idx) * (kNavRowHeightDip + kNavRowGapDip);
+        const auto visible_tabs = GetVisibleNavTabs();
+        float y = kHeaderHeightDip + 8.0f;
+        for (size_t i = 0; i < visible_tabs.size(); ++i) {
+            if (HasNavDividerBefore(visible_tabs[i])) {
+                y += kNavDividerHeightDip;
+            }
+            if (i == nav_idx) {
+                break;
+            }
+            y += kNavRowHeightDip + kNavRowGapDip;
+        }
         return RectF::FromXYWH(
             kNavHorzInsetDip,
             y,
@@ -1803,16 +4124,29 @@ private:
         if (owner_ && owner_->active_modal_ == OverlayModalKind::WuActiveHoursPicker) {
             return ComputeActiveHoursPickerLayout(local).card_rc;
         }
-        const float w = (std::min)(416.0f, local.Width() - 32.0f);
+        float w = (std::min)(416.0f, local.Width() - 32.0f);
         float h = 168.0f;
         if (owner_) {
-            if (owner_->active_modal_ == OverlayModalKind::UninstallConfirm) {
+            if (owner_->active_modal_ == OverlayModalKind::WifiPasswordQr) {
+                w = (std::min)(384.0f, local.Width() - 32.0f);
+                h = (std::min)(392.0f, local.Height() - 28.0f);
+            } else if (owner_->active_modal_ == OverlayModalKind::UninstallConfirm) {
                 h = 196.0f;
             } else if (owner_->active_modal_ == OverlayModalKind::UpdateDeployConfirm ||
                        owner_->active_modal_ == OverlayModalKind::WuUninstallConfirm ||
                        owner_->active_modal_ == OverlayModalKind::WuRebootConfirm ||
-                       owner_->active_modal_ == OverlayModalKind::WuShutdownConfirm) {
+                       owner_->active_modal_ == OverlayModalKind::WuShutdownConfirm ||
+                       owner_->active_modal_ == OverlayModalKind::VpnDeleteConfirm ||
+                       owner_->active_modal_ == OverlayModalKind::NetResetStackConfirm ||
+                       owner_->active_modal_ == OverlayModalKind::NetResetFullConfirm ||
+                       owner_->active_modal_ == OverlayModalKind::NetRebootConfirm) {
                 h = 184.0f;
+            } else if (owner_->active_modal_ == OverlayModalKind::RenamePcPrompt ||
+                       owner_->active_modal_ == OverlayModalKind::ProxyEditPrompt ||
+                       owner_->active_modal_ == OverlayModalKind::ProxyBypassPrompt ||
+                       owner_->active_modal_ == OverlayModalKind::ProxyPacPrompt ||
+                       owner_->active_modal_ == OverlayModalKind::ProductKeyPrompt) {
+                h = 236.0f;
             }
         }
         return RectF::FromXYWH(
@@ -1835,6 +4169,21 @@ private:
         out.confirm_btn_rc = RectF::FromXYWH(body_rc.right - btn_w, btn_y, btn_w, btn_h);
         out.cancel_btn_rc = RectF::FromXYWH(
             out.confirm_btn_rc.left - 10.0f - 96.0f, btn_y, 96.0f, btn_h);
+        return out;
+    }
+
+    struct WifiQrLayout {
+        RectF pwd_box_rc{};
+        RectF close_btn_rc{};
+    };
+
+    [[nodiscard]] static WifiQrLayout ComputeWifiQrLayout(const RectF& body_rc) noexcept {
+        WifiQrLayout out{};
+        constexpr float kBtnH = 32.0f;
+        constexpr float kCloseW = 96.0f;
+        const float btn_y = body_rc.bottom - kBtnH;
+        out.close_btn_rc = RectF::FromXYWH(body_rc.right - kCloseW, btn_y, kCloseW, kBtnH);
+        out.pwd_box_rc = RectF::FromXYWH(body_rc.left, btn_y - 48.0f, body_rc.Width(), 36.0f);
         return out;
     }
 
@@ -1929,21 +4278,27 @@ private:
                 const bool want_dark = (idx == 1);
                 (void)SettingsDialogWindow::SetSystemAppsAndShellDarkMode(want_dark);
                 auto th = owner_->ctx_.configCenter->GetThemeConfig();
-                th.mode.color_mode = want_dark ? "dark" : "light";
-                (void)owner_->ctx_.configCenter->SaveThemeConfig(th, true);
+                if (th.mode.color_mode != "system") {
+                    th.mode.color_mode = "system";
+                    (void)owner_->ctx_.configCenter->SaveThemeConfig(th, true);
+                }
+                if (owner_->ctx_.themeManager != nullptr) {
+                    (void)owner_->ctx_.themeManager->RefreshTheme(true);
+                }
+                RebuildRows();
             };
             rows_.push_back(std::move(r));
         }
 
-        // 2. Window Material (Glass Blur / Win11)
+        // 2. Window Material (Frosted glass / Win11)
         {
             SettingRow r{};
             r.kind = RowKind::Segmented;
             r.title = std::wstring(TrZhEn(L"窗口材质", L"Window material"));
             r.height_dip = kCardRowCompactHeightDip;
             r.segments = {
-                std::wstring(TrZhEn(L"毛玻璃", L"Glass blur")),
-                L"Win11",
+                std::wstring(TrZhEn(L"毛玻璃", L"Frosted")),
+                std::wstring(TrZhEn(L"Win11", L"Win11")),
             };
             r.active_segment =
                 (theme_cfg.materials.GetStyleEnum() == core::ShellMaterialStyle::Win11) ? 1 : 0;
@@ -1961,7 +4316,10 @@ private:
             SettingRow r{};
             r.kind = RowKind::Toggle;
             r.title = std::wstring(TrZhEn(L"透明效果", L"Transparency effects"));
-            r.height_dip = kCardRowCompactHeightDip;
+            r.subtitle = std::wstring(TrZhEn(
+                L"关闭后所有窗口与面板将改为纯色不透明",
+                L"Turn off to make all windows and panels opaque"));
+            r.height_dip = kCardRowTallHeightDip;
             r.toggle_on = core::ThemeManager::QuerySystemTransparencyEnabled();
             r.on_toggle = [this](bool on) {
                 (void)SettingsDialogWindow::SetSystemTransparencyEnabled(on);
@@ -2018,6 +4376,65 @@ private:
         AddSectionHeader(std::wstring(TrZhEn(L"桌面背景", L"Desktop background")));
 
         const core::WallpaperMode wp_mode = theme_cfg.wallpaper.GetModeEnum();
+        const core::WallpaperFitMode cur_fit = theme_cfg.wallpaper.GetFitModeEnum();
+        std::wstring effective_landscape = theme_cfg.wallpaper.wallpaper_landscape;
+        if (effective_landscape.empty() && owner_ && owner_->ctx_.themeManager != nullptr) {
+            effective_landscape = owner_->ctx_.themeManager->GetResolvedTheme().landscape_wallpaper_path;
+        }
+        const bool has_portrait_wp = !theme_cfg.wallpaper.wallpaper_portrait.empty();
+
+        if (owner_) {
+            owner_->EnsurePersonalizationWallpapersLoaded(false);
+        }
+
+        // Visual live desktop preview card (true monitor aspect ratio + optional portrait preview + primary action)
+        {
+            SettingRow r{};
+            r.kind = RowKind::WallpaperPreview;
+            r.height_dip = 148.0f;
+            r.wallpaper_preview_is_solid = (wp_mode == core::WallpaperMode::Solid);
+            r.wallpaper_preview_has_portrait = (wp_mode == core::WallpaperMode::Image && has_portrait_wp);
+            r.wallpaper_preview_solid_color = theme_cfg.wallpaper.fallback_solid_color;
+
+            if (wp_mode == core::WallpaperMode::Image) {
+                InlineActionBtn browse_btn{};
+                browse_btn.label = std::wstring(TrZhEn(L"浏览图片", L"Browse photos"));
+                browse_btn.icon = core::FluentIconGlyph::FolderOpen;
+                browse_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->BrowseWallpaperPath(false);
+                };
+                r.buttons.push_back(std::move(browse_btn));
+            } else {
+                const ColorRgba active_solid = theme_cfg.wallpaper.fallback_solid_color;
+                InlineActionBtn color_btn{};
+                color_btn.label = std::wstring(TrZhEn(L"选择颜色", L"Choose color"));
+                color_btn.has_color_preview = true;
+                color_btn.preview_color = active_solid;
+                color_btn.on_click = [this, active_solid](const RectI&) {
+                    OpenColorPickerModal(ColorPickerTarget::SolidWallpaper, active_solid);
+                };
+                r.buttons.push_back(std::move(color_btn));
+            }
+            rows_.push_back(std::move(r));
+        }
+
+        // Recent images thumbnail strip (native Windows BackgroundHistoryPath0..4 + built-in fallback)
+        if (wp_mode == core::WallpaperMode::Image && owner_ && !owner_->pers_wp_recent_.empty()) {
+            SettingRow r{};
+            r.kind = RowKind::WallpaperGallery;
+            r.title = std::wstring(TrZhEn(L"最近使用的图像", L"Recent images"));
+            r.height_dip = 98.0f;
+            r.gallery_tiles.reserve(owner_->pers_wp_recent_.size());
+            for (size_t idx = 0; idx < owner_->pers_wp_recent_.size(); ++idx) {
+                WallpaperGalleryTile tile{};
+                tile.path = owner_->pers_wp_recent_[idx].path;
+                tile.recent_index = idx;
+                tile.is_active = (!effective_landscape.empty() &&
+                    ::_wcsicmp(tile.path.c_str(), effective_landscape.c_str()) == 0);
+                r.gallery_tiles.push_back(std::move(tile));
+            }
+            rows_.push_back(std::move(r));
+        }
 
         // Background Type (Image / Solid — always preserves OS wallpaper path!)
         {
@@ -2041,6 +4458,7 @@ private:
                         }
                     }
                     updated.wallpaper.mode = "solid";
+                    (void)owner_->ctx_.configCenter->SaveThemeConfig(updated, true);
                     (void)core::ThemeManager::ApplySystemSolidColorWallpaper(
                         updated.wallpaper.fallback_solid_color);
                 } else {
@@ -2051,11 +4469,12 @@ private:
                         SettingsDialogWindow::SetSystemDesktopWallpaper(
                             updated.wallpaper.wallpaper_landscape);
                     }
+                    (void)owner_->ctx_.configCenter->SaveThemeConfig(updated, true);
                 }
-                (void)owner_->ctx_.configCenter->SaveThemeConfig(updated, true);
                 if (owner_->ctx_.themeManager) {
                     (void)owner_->ctx_.themeManager->RefreshTheme(true);
                 }
+                owner_->EnsurePersonalizationWallpapersLoaded(false);
                 RebuildRows();
             };
             rows_.push_back(std::move(r));
@@ -2063,37 +4482,24 @@ private:
 
         if (wp_mode == core::WallpaperMode::Image) {
             {
-                std::wstring effective_landscape = theme_cfg.wallpaper.wallpaper_landscape;
-                if (effective_landscape.empty() && owner_ && owner_->ctx_.themeManager != nullptr) {
-                    effective_landscape = owner_->ctx_.themeManager->GetResolvedTheme().landscape_wallpaper_path;
-                }
-
-                SettingRow r{};
-                r.kind = RowKind::ActionPair;
-                r.title = std::wstring(TrZhEn(L"横屏壁纸", L"Landscape wallpaper"));
-                r.subtitle = effective_landscape.empty()
-                    ? std::wstring(TrZhEn(L"未指定图片，点击浏览选择桌面壁纸", L"No image selected, click Browse to choose one"))
-                    : effective_landscape;
-                r.height_dip = kCardRowTallHeightDip;
-
-                InlineActionBtn browse_btn{};
-                browse_btn.label = std::wstring(TrZhEn(L"浏览", L"Browse"));
-                browse_btn.icon = core::FluentIconGlyph::FolderOpen;
-                browse_btn.on_click = [this](const RectI&) {
-                    if (owner_) owner_->BrowseWallpaperPath(false);
-                };
-                r.buttons.push_back(std::move(browse_btn));
-                rows_.push_back(std::move(r));
-            }
-
-            {
                 SettingRow r{};
                 r.kind = RowKind::ActionPair;
                 r.title = std::wstring(TrZhEn(L"竖屏壁纸", L"Portrait wallpaper"));
-                r.subtitle = theme_cfg.wallpaper.wallpaper_portrait.empty()
-                    ? std::wstring(TrZhEn(L"未单独设置（自动居中裁剪横屏壁纸）", L"Auto center-crops landscape wallpaper"))
-                    : theme_cfg.wallpaper.wallpaper_portrait;
-                r.height_dip = kCardRowTallHeightDip;
+                if (!has_portrait_wp) {
+                    r.subtitle = std::wstring(TrZhEn(
+                        L"跟随横屏壁纸（自动居中裁剪）",
+                        L"Follows landscape wallpaper (center-cropped)"));
+                }
+                r.height_dip = has_portrait_wp ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
+
+                if (has_portrait_wp) {
+                    InlineActionBtn clear_btn{};
+                    clear_btn.label = std::wstring(TrZhEn(L"恢复跟随", L"Reset"));
+                    clear_btn.on_click = [this](const RectI&) {
+                        if (owner_) owner_->ClearPortraitWallpaperPath();
+                    };
+                    r.buttons.push_back(std::move(clear_btn));
+                }
 
                 InlineActionBtn browse_btn{};
                 browse_btn.label = std::wstring(TrZhEn(L"浏览", L"Browse"));
@@ -2106,36 +4512,106 @@ private:
             }
 
             {
-                const core::WallpaperFitMode cur_fit = theme_cfg.wallpaper.GetFitModeEnum();
                 SettingRow r{};
                 r.kind = RowKind::Dropdown;
                 r.title = std::wstring(TrZhEn(L"填充方式", L"Wallpaper fit"));
                 r.height_dip = kCardRowCompactHeightDip;
 
                 InlineActionBtn combo{};
-                combo.label = std::wstring(FormatWallpaperFitLabel(cur_fit)) + L"  \u25BE";
+                combo.label = std::wstring(FormatWallpaperFitLabel(cur_fit));
+                combo.dropdown_chevron = true;
                 combo.on_click = [this, cur_fit](const RectI& anchor_px) {
                     ShowWallpaperFitDropdownMenu(cur_fit, anchor_px);
                 };
                 r.buttons.push_back(std::move(combo));
                 rows_.push_back(std::move(r));
             }
-        } else {
-            const ColorRgba active_solid = theme_cfg.wallpaper.fallback_solid_color;
-            SettingRow r{};
-            r.kind = RowKind::ColorButton;
-            r.title = std::wstring(TrZhEn(L"背景纯色", L"Background color"));
-            r.height_dip = kCardRowCompactHeightDip;
+        }
 
-            InlineActionBtn color_btn{};
-            color_btn.label = FormatColorHexW(active_solid);
-            color_btn.has_color_preview = true;
-            color_btn.preview_color = active_solid;
-            color_btn.on_click = [this, active_solid](const RectI&) {
-                OpenColorPickerModal(ColorPickerTarget::SolidWallpaper, active_solid);
-            };
-            r.buttons.push_back(std::move(color_btn));
-            rows_.push_back(std::move(r));
+        // Group 2.5: Lock screen background & sign-in preferences
+        {
+            if (!owner_->lock_screen_loaded_) {
+                owner_->RefreshLockScreenInfo();
+            }
+            if (owner_) {
+                owner_->EnsurePersonalizationLockScreenLoaded(false);
+            }
+            AddSectionHeader(std::wstring(TrZhEn(L"锁屏界面", L"Lock screen")));
+
+            // Visual lock screen preview card (true monitor aspect ratio + bottom-right Browse button)
+            {
+                SettingRow r{};
+                r.kind = RowKind::WallpaperPreview;
+                r.height_dip = 148.0f;
+                r.wallpaper_preview_is_lock_screen = true;
+
+                InlineActionBtn browse_btn{};
+                browse_btn.label = owner_->lock_screen_busy_
+                    ? std::wstring(TrZhEn(L"正在应用...", L"Applying..."))
+                    : std::wstring(TrZhEn(L"浏览图片", L"Browse photos"));
+                browse_btn.icon = core::FluentIconGlyph::FolderOpen;
+                browse_btn.enabled = !owner_->lock_screen_busy_;
+                browse_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->BrowseLockScreenWallpaper();
+                };
+                r.buttons.push_back(std::move(browse_btn));
+                rows_.push_back(std::move(r));
+            }
+
+            // Recent lock screen images thumbnail strip (native SystemProtectedUserData MRU + Web\Screen)
+            if (owner_ && !owner_->pers_lock_recent_.empty()) {
+                SettingRow r{};
+                r.kind = RowKind::WallpaperGallery;
+                r.gallery_is_lock_screen = true;
+                r.title = std::wstring(TrZhEn(L"最近使用的图像", L"Recent images"));
+                r.height_dip = 98.0f;
+                r.gallery_tiles.reserve(owner_->pers_lock_recent_.size());
+                const auto& cur_lock = owner_->lock_screen_info_.current_image_path;
+                for (size_t idx = 0; idx < owner_->pers_lock_recent_.size(); ++idx) {
+                    WallpaperGalleryTile tile{};
+                    tile.path = owner_->pers_lock_recent_[idx].path;
+                    tile.recent_index = idx;
+                    tile.is_active = (!cur_lock.empty() &&
+                        ::_wcsicmp(tile.path.c_str(), cur_lock.c_str()) == 0);
+                    r.gallery_tiles.push_back(std::move(tile));
+                }
+                rows_.push_back(std::move(r));
+            }
+
+            // Show lock screen background picture on the sign-in (PIN) screen
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.title = std::wstring(TrZhEn(
+                    L"在登录界面显示锁屏背景图片",
+                    L"Show lock screen background on sign-in screen"));
+                r.height_dip = kCardRowCompactHeightDip;
+                r.requires_elevation = true;
+                r.enabled = !owner_->lock_screen_policy_busy_;
+                r.toggle_on = owner_->lock_screen_info_.show_background_on_signin;
+                r.on_toggle = [this](bool on) {
+                    if (owner_) owner_->ToggleLockScreenPolicyAsync(0, on);
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            // Sign-in screen acrylic background blur
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.title = std::wstring(TrZhEn(
+                    L"登录界面背景模糊",
+                    L"Sign-in screen background blur"));
+                r.height_dip = kCardRowCompactHeightDip;
+                r.requires_elevation = true;
+                r.enabled = !owner_->lock_screen_policy_busy_ &&
+                            owner_->lock_screen_info_.show_background_on_signin;
+                r.toggle_on = owner_->lock_screen_info_.signin_background_blur;
+                r.on_toggle = [this](bool on) {
+                    if (owner_) owner_->ToggleLockScreenPolicyAsync(1, on);
+                };
+                rows_.push_back(std::move(r));
+            }
         }
 
         // Group 3: Desktop icons
@@ -2185,7 +4661,10 @@ private:
             SettingRow r{};
             r.kind = RowKind::Toggle;
             r.title = std::wstring(TrZhEn(L"快捷方式角标", L"Shortcut arrow overlay"));
-            r.height_dip = kCardRowCompactHeightDip;
+            r.subtitle = std::wstring(TrZhEn(
+                L"显示桌面快捷方式左下角的小箭头",
+                L"Show the small arrow badge on desktop shortcuts"));
+            r.height_dip = kCardRowTallHeightDip;
             r.toggle_on = theme_cfg.wallpaper.show_shortcut_arrow;
             r.on_toggle = [this](bool on) {
                 if (!owner_ || !owner_->ctx_.configCenter) return;
@@ -2221,14 +4700,14 @@ private:
             rows_.push_back(std::move(r));
         }
 
-        // 2. Taskbar visibility (Always / Half-hidden / Auto-hide)
+        // 2. Taskbar behavior (Always / Half-hidden / Auto-hide)
         {
             SettingRow r{};
             r.kind = RowKind::Segmented;
-            r.title = std::wstring(TrZhEn(L"显示模式", L"Visibility mode"));
+            r.title = std::wstring(TrZhEn(L"任务栏行为", L"Taskbar behavior"));
             r.subtitle = std::wstring(TrZhEn(
-                L"半隐藏保留 24 DIP 触控热区",
-                L"Half-hide keeps a 24 DIP touch strip"));
+                L"自动半隐藏会保留状态区以显示时间等信息",
+                L"Half-hide keeps a compact status strip to show time and status"));
             r.height_dip = kCardRowTallHeightDip;
             r.segments = {
                 std::wstring(TrZhEn(L"始终显示", L"Always")),
@@ -2290,13 +4769,13 @@ private:
             rows_.push_back(std::move(r));
         }
 
-        // Group 2: Start & Quick Settings
-        AddSectionHeader(std::wstring(TrZhEn(L"开始菜单与快捷设置", L"Start & Quick Settings")));
+        // Group 2: Flyout panels
+        AddSectionHeader(std::wstring(TrZhEn(L"弹出面板", L"Flyout panels")));
 
         {
             SettingRow r{};
             r.kind = RowKind::Segmented;
-            r.title = std::wstring(TrZhEn(L"快捷设置布局风格", L"Quick Settings layout"));
+            r.title = std::wstring(TrZhEn(L"快捷设置布局", L"Quick Settings layout"));
             r.height_dip = kCardRowCompactHeightDip;
             r.segments = {
                 std::wstring(TrZhEn(L"现代卡片", L"Modern Bento")),
@@ -2316,7 +4795,7 @@ private:
         {
             SettingRow r{};
             r.kind = RowKind::Toggle;
-            r.title = std::wstring(TrZhEn(L"隐藏用户头像", L"Hide user avatar"));
+            r.title = std::wstring(TrZhEn(L"隐藏开始菜单用户头像", L"Hide Start menu user avatar"));
             r.height_dip = kCardRowCompactHeightDip;
             r.toggle_on = app_cfg.start_menu.hide_user_avatar;
             r.on_toggle = [this](bool on) {
@@ -2331,7 +4810,7 @@ private:
         {
             SettingRow r{};
             r.kind = RowKind::Toggle;
-            r.title = std::wstring(TrZhEn(L"隐藏用户名", L"Hide user name"));
+            r.title = std::wstring(TrZhEn(L"隐藏开始菜单用户名", L"Hide Start menu user name"));
             r.height_dip = kCardRowCompactHeightDip;
             r.toggle_on = app_cfg.start_menu.hide_user_name;
             r.on_toggle = [this](bool on) {
@@ -2366,10 +4845,7 @@ private:
                 SettingRow r{};
                 r.kind = RowKind::Toggle;
                 r.title = std::wstring(TrZhEn(L"通知提示音", L"Notification sound"));
-                r.subtitle = std::wstring(TrZhEn(
-                    L"弹出通知时播放 Windows 系统提示音（遵循系统声音方案与静音标记）",
-                    L"Play Windows notification sound on popups (respects sound scheme & silent flag)"));
-                r.height_dip = kCardRowTallHeightDip;
+                r.height_dip = kCardRowCompactHeightDip;
                 r.toggle_on = app_cfg.flyouts.notification_sound_enabled;
                 r.on_toggle = [this](bool on) {
                     if (!owner_ || !owner_->ctx_.configCenter) return;
@@ -2386,8 +4862,8 @@ private:
                 r.kind = RowKind::Toggle;
                 r.title = std::wstring(TrZhEn(L"勿扰模式", L"Do not disturb"));
                 r.subtitle = std::wstring(TrZhEn(
-                    L"隐藏通知弹窗与提示音，通知静默收纳到通知中心",
-                    L"Suppress toast banners & sounds; archive silently in Notification Center"));
+                    L"静音并隐藏弹窗，通知仅收纳到通知中心",
+                    L"Silence banners and sounds; keep notifications in Notification Center"));
                 r.height_dip = kCardRowTallHeightDip;
                 r.toggle_on = app_cfg.flyouts.notification_do_not_disturb;
                 r.on_toggle = [this](bool on) {
@@ -2405,8 +4881,8 @@ private:
                 r.kind = RowKind::TagChips;
                 r.title = std::wstring(TrZhEn(L"已屏蔽应用", L"Blocked apps"));
                 r.subtitle = std::wstring(TrZhEn(
-                    L"暂无已屏蔽应用（鼠标悬停通知卡片右上角可一键屏蔽）",
-                    L"No blocked apps (hover a notification card and click the block icon)"));
+                    L"暂无已屏蔽应用，可在通知卡片右上角屏蔽",
+                    L"None (block an app from the top-right of its notification)"));
                 r.height_dip = kCardRowTallHeightDip;
                 for (const auto& muted_utf8 : app_cfg.flyouts.notification_muted_apps) {
                     if (muted_utf8.empty()) {
@@ -2458,16 +4934,16 @@ private:
                 ext_hdr_btns.push_back(std::move(rescan_btn));
             }
             AddSectionHeader(
-                std::wstring(TrZhEn(L"右键菜单扩展", L"Context menu extensions")),
+                std::wstring(TrZhEn(L"右键菜单", L"Context menu")),
                 std::move(ext_hdr_btns));
 
             {
                 SettingRow r{};
                 r.kind = RowKind::Toggle;
-                r.title = std::wstring(TrZhEn(L"启用第三方右键扩展", L"Enable third-party context menu extensions"));
+                r.title = std::wstring(TrZhEn(L"启用第三方右键扩展", L"Enable third-party context menu items"));
                 r.subtitle = std::wstring(TrZhEn(
-                    L"自动识别静态、现代与 COM 扩展（仅在 LiteShell 内生效）",
-                    L"Auto-detect static, modern & COM handlers (LiteShell only)"));
+                    L"显示其他软件注册的右键菜单项（如压缩、终端、编辑器等）",
+                    L"Show context menu items registered by third-party apps"));
                 r.height_dip = kCardRowTallHeightDip;
                 r.toggle_on = app_cfg.file_manager.enable_third_party_context_menu;
                 r.on_toggle = [this](bool on) {
@@ -2486,6 +4962,7 @@ private:
                 if (extensions.empty()) {
                     SettingRow r{};
                     r.kind = RowKind::EmptyHint;
+                    r.is_child_row = true;
                     r.title = std::wstring(TrZhEn(
                         L"未检测到第三方右键扩展",
                         L"No third-party context menu extensions detected"));
@@ -2495,6 +4972,7 @@ private:
                     for (const auto& ext : extensions) {
                         SettingRow r{};
                         r.kind = RowKind::Toggle;
+                        r.is_child_row = true;
                         r.title = ext.display_name;
                         r.subtitle = ext.source_detail;
                         r.height_dip = kCardRowTallHeightDip;
@@ -2549,18 +5027,15 @@ private:
         }
 
         AddSectionHeader(
-            std::wstring(TrZhEn(L"搜索索引目录", L"Search index folders")),
-            std::move(hdr_btns),
-            std::wstring(TrZhEn(
-                L"配置 Win+S 启动器扫描的应用目录与递归深度（支持 .lnk 与 .exe）",
-                L"Configure folders and recursion depth indexed by Win+S launcher (.lnk & .exe)")));
+            std::wstring(TrZhEn(L"启动器检索目录 (Win+S)", L"Launcher search folders (Win+S)")),
+            std::move(hdr_btns));
 
         if (effective_roots.empty()) {
             SettingRow empty_r{};
             empty_r.kind = RowKind::EmptyHint;
             empty_r.title = std::wstring(TrZhEn(
-                L"当前没有索引目录，点击右上角“添加目录”或“恢复默认”开始扫描",
-                L"No index folders configured. Click 'Add folder' or 'Restore defaults' above."));
+                L"暂无搜索目录，可点击上方“添加目录”或“恢复默认”",
+                L"No folders configured. Click 'Add folder' or 'Restore defaults' above."));
             empty_r.height_dip = 48.0f;
             rows_.push_back(std::move(empty_r));
         } else {
@@ -2575,7 +5050,7 @@ private:
                 InlineActionBtn depth_btn{};
                 depth_btn.label = I18n::IsEnglish()
                     ? std::format(L"Depth {} \u25BE", root.max_depth)
-                    : ZhUiStr(std::format(L"深度 {} 层 \u25BE", root.max_depth));
+                    : ZhUiStr(std::format(L"{} 层 \u25BE", root.max_depth));
                 const int32_t cur_depth = root.max_depth;
                 depth_btn.on_click = [this, i, cur_depth](const RectI& anchor_px) {
                     ShowDepthDropdownMenu(i, cur_depth, anchor_px);
@@ -2811,16 +5286,42 @@ private:
         }
 
         {
+            const std::string& cur_q = app_cfg.screen_capture_plugin.record_quality;
+            const bool high_fps = is_hw_encoder && (app_cfg.screen_capture_plugin.record_fps > 60u);
             SettingRow quality_row{};
             quality_row.kind = RowKind::Segmented;
             quality_row.title = std::wstring(TrZhEn(L"画质", L"Video quality"));
-            quality_row.height_dip = kCardRowCompactHeightDip;
+            if (cur_q == "standard") {
+                quality_row.subtitle = high_fps
+                    ? std::wstring(TrZhEn(
+                          L"较低码率（最高 24 Mbps），体积小，适合日常分享",
+                          L"Lower bitrate (up to 24 Mbps), smaller files for everyday sharing"))
+                    : std::wstring(TrZhEn(
+                          L"较低码率（最高 16 Mbps），体积小，适合日常分享",
+                          L"Lower bitrate (up to 16 Mbps), smaller files for everyday sharing"));
+            } else if (cur_q == "high") {
+                quality_row.subtitle = high_fps
+                    ? std::wstring(TrZhEn(
+                          L"均衡码率（最高 40 Mbps），兼顾清晰度与文件体积",
+                          L"Balanced bitrate (up to 40 Mbps) for clarity and file size"))
+                    : std::wstring(TrZhEn(
+                          L"均衡码率（最高 28 Mbps），兼顾清晰度与文件体积",
+                          L"Balanced bitrate (up to 28 Mbps) for clarity and file size"));
+            } else {
+                quality_row.subtitle = high_fps
+                    ? std::wstring(TrZhEn(
+                          L"高码率（最高 80 Mbps），最大程度保留画面细节，文件较大",
+                          L"High bitrate (up to 80 Mbps), preserves fine detail with larger files"))
+                    : std::wstring(TrZhEn(
+                          L"高码率（最高 60 Mbps），最大程度保留画面细节，文件较大",
+                          L"High bitrate (up to 60 Mbps), preserves fine detail with larger files"));
+            }
+            quality_row.height_dip = kCardRowTallHeightDip;
             quality_row.segments = {
                 std::wstring(TrZhEn(L"标准", L"Standard")),
                 std::wstring(TrZhEn(L"高", L"High")),
                 std::wstring(TrZhEn(L"原画", L"Original")),
             };
-            const std::string& cur_q = app_cfg.screen_capture_plugin.record_quality;
             quality_row.active_segment =
                 (cur_q == "standard") ? 0u : ((cur_q == "high") ? 1u : 2u);
             quality_row.on_segment_selected = [this](size_t idx) {
@@ -3066,16 +5567,16 @@ private:
         SettingRow ocr_row{};
         ocr_row.kind = RowKind::Toggle;
         ocr_row.title = std::wstring(TrZhEn(
-            L"使用 PP-OCRv5 增强 OCR",
-            L"Use PP-OCRv5 enhanced OCR"));
+            L"高精度离线识别",
+            L"Enhanced offline OCR"));
         ocr_row.height_dip = kCardRowTallHeightDip;
 
         if (!runtime_ok) {
             ocr_row.enabled = false;
             ocr_row.toggle_on = false;
             ocr_row.subtitle = std::wstring(TrZhEn(
-                L"未检测到系统 onnxruntime.dll",
-                L"System onnxruntime.dll not found"));
+                L"缺少运行组件，无法启用增强识别",
+                L"Required OCR runtime not found"));
         } else if (is_downloading) {
             ocr_row.enabled = false;
             ocr_row.toggle_on = true;
@@ -3101,8 +5602,8 @@ private:
                 ? L"PP-OCRv5"
                 : std::wstring(TrZhEn(L"已下载", L"Downloaded"));
             ocr_row.subtitle = ocr_row.toggle_on
-                ? std::wstring(TrZhEn(L"已替换系统 OCR", L"Replaces system OCR"))
-                : std::wstring(TrZhEn(L"当前使用系统 OCR", L"Using system OCR"));
+                ? std::wstring(TrZhEn(L"当前使用 PP-OCRv5 离线引擎，准确率更高", L"Using PP-OCRv5 offline engine"))
+                : std::wstring(TrZhEn(L"当前使用系统自带识别", L"Using built-in Windows OCR"));
             ocr_row.on_toggle = [this](bool on) {
                 if (!owner_ || !owner_->ctx_.configCenter) return;
                 auto cfg = owner_->ctx_.configCenter->GetConfig();
@@ -3120,8 +5621,8 @@ private:
                     L"Download failed, toggle to retry"));
             } else {
                 ocr_row.subtitle = std::wstring(TrZhEn(
-                    L"开启后下载离线模型（约 20.5 MB）",
-                    L"Downloads offline models (~20.5 MB) when enabled"));
+                    L"相比系统默认识别准确率更高，开启后需下载离线模型（约 20.5 MB）",
+                    L"Higher accuracy than built-in OCR; downloads offline models (~20.5 MB)"));
             }
             ocr_row.on_toggle = [this](bool on) {
                 if (on && owner_) {
@@ -3136,12 +5637,12 @@ private:
         if (owner_->displays_.empty()) {
             owner_->RefreshDisplaySnapshots();
         }
-        if (!owner_->hardware_loaded_) {
-            owner_->RefreshHardwareSnapshots();
+        if (!owner_->system_power_snapshots_loaded_) {
+            owner_->RefreshSystemAndPowerSnapshots();
         }
 
-        // Group 1: Display device
-        AddSectionHeader(std::wstring(TrZhEn(L"显示设备", L"Display device")));
+        // Group 1: Display
+        AddSectionHeader(std::wstring(TrZhEn(L"显示器", L"Display")));
 
         if (owner_->displays_.empty()) {
             SettingRow empty_r{};
@@ -3159,14 +5660,18 @@ private:
             {
                 SettingRow r{};
                 r.kind = RowKind::Dropdown;
-                r.title = std::wstring(TrZhEn(L"目标显示器", L"Target display"));
+                r.title = std::wstring(TrZhEn(L"当前显示器", L"Select display"));
                 r.subtitle = disp.is_primary
                     ? std::wstring(TrZhEn(L"当前主显示器", L"Primary display"))
-                    : disp.device_name;
+                    : std::format(
+                          L"{} {}",
+                          TrZhEn(L"扩展显示器 · 显示器", L"Secondary display · Display"),
+                          owner_->selected_display_index_ + 1);
                 r.height_dip = kCardRowTallHeightDip;
 
                 InlineActionBtn combo{};
-                combo.label = disp.friendly_name + (owner_->displays_.size() > 1 ? L"  \u25BE" : L"");
+                combo.label = disp.friendly_name;
+                combo.dropdown_chevron = (owner_->displays_.size() > 1);
                 combo.enabled = (owner_->displays_.size() > 1);
                 combo.on_click = [this](const RectI& anchor_px) {
                     ShowMonitorDropdownMenu(anchor_px);
@@ -3211,7 +5716,16 @@ private:
                 r.height_dip = kCardRowCompactHeightDip;
 
                 InlineActionBtn combo{};
-                combo.label = std::format(L"{} \u00D7 {}  \u25BE", disp.current_width, disp.current_height);
+                const bool is_rec_res =
+                    (disp.adv.preferred_width > 0u && disp.adv.preferred_height > 0u &&
+                     disp.current_width == disp.adv.preferred_width &&
+                     disp.current_height == disp.adv.preferred_height);
+                combo.label = std::format(
+                    L"{} \u00D7 {}{}",
+                    disp.current_width,
+                    disp.current_height,
+                    is_rec_res ? TrZhEn(L" (推荐)", L" (Recommended)") : std::wstring_view{});
+                combo.dropdown_chevron = true;
                 combo.enabled = !disp.supported_resolutions.empty();
                 combo.on_click = [this](const RectI& anchor_px) {
                     ShowResolutionDropdownMenu(anchor_px);
@@ -3230,9 +5744,10 @@ private:
                 InlineActionBtn combo{};
                 const bool is_rec = (disp.adv.current_dpi_percent == disp.adv.recommended_dpi_percent);
                 combo.label = std::format(
-                    L"{}%{}  \u25BE",
+                    L"{}%{}",
                     disp.adv.current_dpi_percent,
                     is_rec ? TrZhEn(L" (推荐)", L" (Recommended)") : std::wstring_view{});
+                combo.dropdown_chevron = true;
                 combo.on_click = [this](const RectI& anchor_px) {
                     ShowDpiScaleDropdownMenu(anchor_px);
                 };
@@ -3248,7 +5763,8 @@ private:
                 r.height_dip = kCardRowCompactHeightDip;
 
                 InlineActionBtn combo{};
-                combo.label = std::wstring(FormatOrientationLabel(disp.adv.orientation)) + L"  \u25BE";
+                combo.label = std::wstring(FormatOrientationLabel(disp.adv.orientation));
+                combo.dropdown_chevron = true;
                 combo.on_click = [this](const RectI& anchor_px) {
                     ShowOrientationDropdownMenu(anchor_px);
                 };
@@ -3269,13 +5785,14 @@ private:
                 InlineActionBtn combo{};
                 if (disp.adv.drr_enabled) {
                     combo.label = std::format(
-                        L"{} ({}\u2013{} Hz)  \u25BE",
+                        L"{} ({}\u2013{} Hz)",
                         TrZhEn(L"动态", L"Dynamic"),
                         disp.adv.drr_virtual_hz,
                         disp.adv.drr_physical_hz);
                 } else {
-                    combo.label = std::format(L"{} Hz  \u25BE", disp.current_hz);
+                    combo.label = std::format(L"{} Hz", disp.current_hz);
                 }
+                combo.dropdown_chevron = true;
                 combo.enabled = !disp.supported_hz.empty();
                 combo.on_click = [this](const RectI& anchor_px) {
                     ShowRefreshRateDropdownMenu(anchor_px);
@@ -3301,12 +5818,12 @@ private:
                         cur_phys_hz);
                 } else if (cur_phys_hz < 119u) {
                     r.subtitle = std::wstring(TrZhEn(
-                        L"不受支持（当前刷新率过低，需要至少 120 Hz）",
-                        L"Not supported (current refresh rate is too low; requires at least 120 Hz)"));
+                        L"需先将刷新率设为 120 Hz 及以上",
+                        L"Requires refresh rate of 120 Hz or higher"));
                 } else {
                     r.subtitle = std::wstring(TrZhEn(
-                        L"不受支持（显示器硬件或驱动未启用可变刷新率）",
-                        L"Not supported (VRR/DRR is not enabled on this display or driver)"));
+                        L"当前显示器或驱动不支持",
+                        L"Not supported by this display or driver"));
                 }
                 r.height_dip = kCardRowTallHeightDip;
                 if (r.enabled) {
@@ -3334,8 +5851,8 @@ private:
                 r.toggle_on = disp.adv.hdr_supported && disp.adv.hdr_enabled;
                 if (!disp.adv.hdr_supported) {
                     r.subtitle = std::wstring(TrZhEn(
-                        L"不受支持（当前显示器不支持 HDR）",
-                        L"Not supported (HDR is not supported on this display)"));
+                        L"当前显示器不支持",
+                        L"Not supported on this display"));
                 }
                 r.height_dip = r.subtitle.empty() ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
                 if (r.enabled) {
@@ -3354,7 +5871,25 @@ private:
             }
         }
 
-        // Group 4: Precision Touchpad (only when touchpad hardware is present)
+        // Group 4: Graphics & performance
+        BuildGraphicsSection();
+
+        // Group 5: Power & sleep
+        BuildPowerSection();
+
+        // Group 6: Storage
+        BuildStorageSection();
+    }
+
+    void BuildDevicesTab() {
+        if (!owner_->hardware_loaded_) {
+            owner_->RefreshHardwareSnapshots();
+        }
+
+        // Group 1: Bluetooth (only when Bluetooth hardware is present)
+        BuildBluetoothSection();
+
+        // Group 2: Precision Touchpad (only when touchpad hardware is present)
         if (owner_->touchpad_snapshot_.present) {
             const auto& tp = owner_->touchpad_snapshot_;
             AddSectionHeader(std::wstring(TrZhEn(L"触控板", L"Touchpad")));
@@ -3476,23 +6011,132 @@ private:
             }
         }
 
-        // Group 5: Printers & scanners
+        // Group 7: Mouse essentials (placed right next to Touchpad)
+        {
+            if (!owner_->mouse_snapshot_loaded_) {
+                owner_->RefreshMouseSettingsSnapshot();
+            }
+            const auto& ms = owner_->mouse_snapshot_;
+
+            std::vector<InlineActionBtn> mouse_hdr_btns;
+            {
+                InlineActionBtn more_btn{};
+                more_btn.label = std::wstring(TrZhEn(L"高级鼠标设置", L"More mouse settings"));
+                more_btn.icon = core::FluentIconGlyph::Mouse;
+                more_btn.on_click = [](const RectI&) {
+                    LaunchHardwareTool(L"rundll32.exe", L"shell32.dll,Control_RunDLL main.cpl,,0");
+                };
+                mouse_hdr_btns.push_back(std::move(more_btn));
+            }
+            AddSectionHeader(std::wstring(TrZhEn(L"鼠标", L"Mouse")), std::move(mouse_hdr_btns));
+
+            // 1. Primary mouse button
+            {
+                SettingRow r{};
+                r.kind = RowKind::Segmented;
+                r.title = std::wstring(TrZhEn(L"主鼠标按钮", L"Primary mouse button"));
+                r.height_dip = kCardRowCompactHeightDip;
+                r.segments = {
+                    std::wstring(TrZhEn(L"左键", L"Left")),
+                    std::wstring(TrZhEn(L"右键", L"Right")),
+                };
+                r.active_segment = ms.swap_buttons ? 1 : 0;
+                r.on_segment_selected = [this](size_t idx) {
+                    if (!owner_) return;
+                    if (!os::SetMouseSwapButtons(idx == 1)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"主鼠标按钮设置失败", L"Failed to update primary mouse button")));
+                    }
+                    owner_->RefreshMouseSettingsSnapshot();
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            // 2. Pointer speed (1..20)
+            {
+                SettingRow r{};
+                r.kind = RowKind::Dropdown;
+                r.title = std::wstring(TrZhEn(L"鼠标指针速度", L"Mouse pointer speed"));
+                r.height_dip = kCardRowCompactHeightDip;
+
+                InlineActionBtn combo{};
+                combo.label = (ms.pointer_speed == 10u)
+                    ? std::wstring(TrZhEn(L"10 (默认)", L"10 (Default)"))
+                    : std::format(L"{}", ms.pointer_speed);
+                combo.dropdown_chevron = true;
+                combo.min_width_dip = 112.0f;
+                combo.on_click = [this](const RectI& anchor_px) {
+                    ShowMouseSpeedDropdownMenu(anchor_px);
+                };
+                r.buttons.push_back(std::move(combo));
+                rows_.push_back(std::move(r));
+            }
+
+            // 3. Enhance pointer precision
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.title = std::wstring(TrZhEn(L"提高指针精确度", L"Enhance pointer precision"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"移动越快指针加速越明显",
+                    L"Accelerate pointer based on movement speed"));
+                r.height_dip = kCardRowTallHeightDip;
+                r.toggle_on = ms.enhance_pointer_precision;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_) return;
+                    if (!os::SetMouseEnhancePrecision(on)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"指针精确度设置失败", L"Failed to update pointer precision")));
+                    }
+                    owner_->RefreshMouseSettingsSnapshot();
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            // 4. Wheel scroll lines
+            {
+                SettingRow r{};
+                r.kind = RowKind::Dropdown;
+                r.title = std::wstring(TrZhEn(L"滚轮每次滚动行数", L"Lines to scroll at a time"));
+                r.height_dip = kCardRowCompactHeightDip;
+
+                InlineActionBtn combo{};
+                if (ms.wheel_scroll_lines == WHEEL_PAGESCROLL) {
+                    combo.label = std::wstring(TrZhEn(L"每次一屏", L"One screen"));
+                } else if (ms.wheel_scroll_lines == 3u) {
+                    combo.label = std::wstring(TrZhEn(L"3 行 (默认)", L"3 lines (Default)"));
+                } else {
+                    combo.label = I18n::IsEnglish()
+                        ? std::format(L"{} lines", ms.wheel_scroll_lines)
+                        : ZhUiStr(std::format(L"{} 行", ms.wheel_scroll_lines));
+                }
+                combo.dropdown_chevron = true;
+                combo.min_width_dip = 112.0f;
+                combo.on_click = [this](const RectI& anchor_px) {
+                    ShowMouseWheelLinesDropdownMenu(anchor_px);
+                };
+                r.buttons.push_back(std::move(combo));
+                rows_.push_back(std::move(r));
+            }
+        }
+
+        // Group 8: Printers & scanners
         {
             std::vector<InlineActionBtn> prt_hdr_btns;
             {
                 InlineActionBtn add_btn{};
                 add_btn.label = std::wstring(TrZhEn(L"添加打印机", L"Add printer"));
                 add_btn.icon = core::FluentIconGlyph::Add;
-                add_btn.on_click = [this](const RectI&) {
-                    if (owner_) owner_->HideDialog(true);
+                add_btn.on_click = [](const RectI&) {
                     os::LaunchPrinterAddWizard();
                 };
                 prt_hdr_btns.push_back(std::move(add_btn));
 
                 InlineActionBtn scan_btn{};
                 scan_btn.label = std::wstring(TrZhEn(L"扫描", L"Scan"));
-                scan_btn.on_click = [this](const RectI&) {
-                    if (owner_) owner_->HideDialog(true);
+                scan_btn.on_click = [](const RectI&) {
                     os::LaunchScannerWizard();
                 };
                 prt_hdr_btns.push_back(std::move(scan_btn));
@@ -3525,16 +6169,16 @@ private:
                 SettingRow hint{};
                 hint.kind = RowKind::EmptyHint;
                 hint.title = std::wstring(TrZhEn(
-                    L"打印后台处理程序 (Spooler) 已禁用",
-                    L"Print Spooler service is disabled"));
+                    L"打印服务已禁用",
+                    L"Print Spooler is disabled"));
                 hint.height_dip = 48.0f;
                 rows_.push_back(std::move(hint));
             } else if (prt.spooler_state != os::SpoolerServiceState::Running) {
                 SettingRow hint{};
                 hint.kind = RowKind::EmptyHint;
                 hint.title = std::wstring(TrZhEn(
-                    L"打印后台处理程序 (Spooler) 未运行",
-                    L"Print Spooler service is not running"));
+                    L"打印服务未运行",
+                    L"Print Spooler is not running"));
                 hint.height_dip = 48.0f;
                 rows_.push_back(std::move(hint));
             } else if (prt.printers.empty()) {
@@ -3562,8 +6206,7 @@ private:
                     InlineActionBtn queue_btn{};
                     queue_btn.label = std::wstring(TrZhEn(L"队列", L"Queue"));
                     queue_btn.icon = core::FluentIconGlyph::Print;
-                    queue_btn.on_click = [this, printer_name](const RectI&) {
-                        if (owner_) owner_->HideDialog(true);
+                    queue_btn.on_click = [printer_name](const RectI&) {
                         os::LaunchPrinterQueue(printer_name);
                     };
                     r.buttons.push_back(std::move(queue_btn));
@@ -3581,24 +6224,14 @@ private:
             }
         }
 
-        // Group 6: Input devices (buttons stacked on a new flush-left line below header, no shared card box)
+        // Group 9: Other device dialogs
         {
             std::vector<InlineActionBtn> input_hdr_btns;
             {
-                InlineActionBtn mouse_btn{};
-                mouse_btn.label = std::wstring(TrZhEn(L"鼠标属性", L"Mouse properties"));
-                mouse_btn.icon = core::FluentIconGlyph::Mouse;
-                mouse_btn.on_click = [this](const RectI&) {
-                    if (owner_) owner_->HideDialog(true);
-                    LaunchHardwareTool(L"rundll32.exe", L"shell32.dll,Control_RunDLL main.cpl,,0");
-                };
-                input_hdr_btns.push_back(std::move(mouse_btn));
-
                 InlineActionBtn kb_btn{};
                 kb_btn.label = std::wstring(TrZhEn(L"键盘属性", L"Keyboard properties"));
                 kb_btn.icon = core::FluentIconGlyph::Keyboard;
-                kb_btn.on_click = [this](const RectI&) {
-                    if (owner_) owner_->HideDialog(true);
+                kb_btn.on_click = [](const RectI&) {
                     LaunchHardwareTool(L"rundll32.exe", L"shell32.dll,Control_RunDLL main.cpl,@1");
                 };
                 input_hdr_btns.push_back(std::move(kb_btn));
@@ -3606,14 +6239,13 @@ private:
                 InlineActionBtn sound_btn{};
                 sound_btn.label = std::wstring(TrZhEn(L"声音设备", L"Sound devices"));
                 sound_btn.icon = core::FluentIconGlyph::AudioOutput;
-                sound_btn.on_click = [this](const RectI&) {
-                    if (owner_) owner_->HideDialog(true);
+                sound_btn.on_click = [](const RectI&) {
                     LaunchHardwareTool(L"rundll32.exe", L"shell32.dll,Control_RunDLL mmsys.cpl");
                 };
                 input_hdr_btns.push_back(std::move(sound_btn));
             }
             AddSectionHeader(
-                std::wstring(TrZhEn(L"输入设备", L"Input devices")),
+                std::wstring(TrZhEn(L"其他设备", L"Other devices")),
                 std::move(input_hdr_btns),
                 {},
                 true);
@@ -3633,10 +6265,9 @@ private:
                                            : core::FluentIconGlyph::None;
             it.on_invoke = [dlg = owner_, pct]() {
                 if (dlg) {
-                    dlg->SetDefenderPreferenceAsync(
-                        L"ScanAvgCPULoadFactor",
-                        static_cast<int32_t>(pct),
-                        std::wstring(TrZhEn(L"扫描最大 CPU 占用", L"Max scan CPU usage")));
+                    dlg->UpdateDefenderPrefsDraft([pct](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                        d.scan_avg_cpu_load_factor = pct;
+                    });
                 }
             };
             items.push_back(std::move(it));
@@ -3675,10 +6306,9 @@ private:
             const uint8_t val = opt.val;
             it.on_invoke = [dlg = owner_, val]() {
                 if (dlg) {
-                    dlg->SetDefenderPreferenceAsync(
-                        L"SubmitSamplesConsent",
-                        static_cast<int32_t>(val),
-                        std::wstring(TrZhEn(L"自动样本提交", L"Automatic sample submission")));
+                    dlg->UpdateDefenderPrefsDraft([val](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                        d.submit_samples_consent = val;
+                    });
                 }
             };
             items.push_back(std::move(it));
@@ -3727,9 +6357,12 @@ private:
         };
 
         // --------------------------------------------------------------------
-        // Top InfoBar: Active Windows Security status alerts (same source as systray icon)
-        // Rendered as a standalone top status banner without a settings section header.
+        // Group 1: Protection overview & on-demand scans
         // --------------------------------------------------------------------
+        AddSectionHeader(
+            std::wstring(TrZhEn(L"病毒与威胁防护", L"Virus & threat protection")));
+
+        // Top InfoBar: Active Windows Security status alerts (placed directly under section header)
         if (!st.security_health_alerts.empty()) {
             auto format_pillar_name = [](os::SecurityHealthPillar pillar) -> std::wstring_view {
                 using P = os::SecurityHealthPillar;
@@ -3993,12 +6626,6 @@ private:
             }
         }
 
-        // --------------------------------------------------------------------
-        // Group 1: Protection overview & on-demand scans
-        // --------------------------------------------------------------------
-        AddSectionHeader(
-            std::wstring(TrZhEn(L"病毒与威胁防护", L"Virus & threat protection")));
-
         // Status summary + Quick Scan / Update Definitions (Medium-IL, no UAC)
         {
             SettingRow r{};
@@ -4155,8 +6782,8 @@ private:
             r.kind = RowKind::ActionPair;
             r.title = std::wstring(TrZhEn(L"隔离区项目", L"Quarantined items"));
             r.subtitle = std::wstring(TrZhEn(
-                L"需要管理员权限以查看隔离区与排除项",
-                L"Admin permission required to view quarantine & exclusions"));
+                L"需管理员权限以查看已隔离项目",
+                L"Admin permission required to view quarantined items"));
             r.height_dip = kCardRowTallHeightDip;
 
             InlineActionBtn btn{};
@@ -4268,8 +6895,8 @@ private:
             r.kind = RowKind::ActionPair;
             r.title = std::wstring(TrZhEn(L"系统排除项", L"System exclusions"));
             r.subtitle = std::wstring(TrZhEn(
-                L"同步读写 Windows Defender 排除列表，需管理员权限以查看现有项",
-                L"Synced with Windows Defender; admin permission required to view existing items"));
+                L"需管理员权限以查看现有排除项",
+                L"Admin permission required to view exclusions"));
             r.height_dip = kCardRowTallHeightDip;
 
             InlineActionBtn btn{};
@@ -4329,12 +6956,50 @@ private:
 
         // --------------------------------------------------------------------
         // Group 4: Defender protection & scan settings
+        // Staged locally and applied in a single UAC batch to avoid per-click elevation.
         // --------------------------------------------------------------------
         if (st.has_preferences) {
             const bool tamper_locked = st.tamper_protected;
+            SettingsDialogWindow::DefenderPrefsDraft eff{};
+            if (owner_->defender_prefs_draft_dirty_) {
+                eff = owner_->defender_prefs_draft_;
+            } else {
+                eff.disable_realtime_monitoring = st.disable_realtime_monitoring;
+                eff.disable_behavior_monitoring = st.disable_behavior_monitoring;
+                eff.disable_ioav_protection = st.disable_ioav_protection;
+                eff.disable_archive_scanning = st.disable_archive_scanning;
+                eff.disable_removable_drive_scanning = st.disable_removable_drive_scanning;
+                eff.maps_reporting = st.maps_reporting;
+                eff.submit_samples_consent = st.submit_samples_consent;
+                eff.pua_protection = st.pua_protection;
+                eff.controlled_folder_access = st.controlled_folder_access;
+                eff.network_protection = st.network_protection;
+                eff.scan_avg_cpu_load_factor = st.scan_avg_cpu_load_factor;
+            }
+
+            std::vector<InlineActionBtn> pref_hdr_btns;
+            if (owner_->defender_prefs_draft_dirty_) {
+                InlineActionBtn discard_btn{};
+                discard_btn.label = std::wstring(TrZhEn(L"撤销", L"Discard"));
+                discard_btn.enabled = !owner_->defender_op_busy_;
+                discard_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->DiscardDefenderPrefsDraft();
+                };
+                pref_hdr_btns.push_back(std::move(discard_btn));
+
+                InlineActionBtn apply_btn{};
+                apply_btn.label = std::wstring(TrZhEn(L"应用设置", L"Apply settings"));
+                apply_btn.icon = core::FluentIconGlyph::ShieldAdmin;
+                apply_btn.accent = true;
+                apply_btn.enabled = !owner_->defender_op_busy_;
+                apply_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->ApplyDefenderPrefsBatchAsync();
+                };
+                pref_hdr_btns.push_back(std::move(apply_btn));
+            }
             AddSectionHeader(
                 std::wstring(TrZhEn(L"防护设置", L"Protection settings")),
-                {},
+                std::move(pref_hdr_btns),
                 tamper_locked
                     ? std::wstring(TrZhEn(
                           L"核心保护受系统篡改防护锁定",
@@ -4348,13 +7013,12 @@ private:
                 r.title = std::wstring(TrZhEn(L"实时保护", L"Real-time protection"));
                 r.height_dip = kCardRowCompactHeightDip;
                 r.enabled = !tamper_locked && !owner_->defender_op_busy_;
-                r.toggle_on = !st.disable_realtime_monitoring;
+                r.toggle_on = !eff.disable_realtime_monitoring;
                 r.on_toggle = [this](bool on) {
                     if (owner_) {
-                        owner_->SetDefenderPreferenceAsync(
-                            L"DisableRealtimeMonitoring",
-                            on ? 0 : 1,
-                            std::wstring(TrZhEn(L"实时保护", L"Real-time protection")));
+                        owner_->UpdateDefenderPrefsDraft([on](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                            d.disable_realtime_monitoring = !on;
+                        });
                     }
                 };
                 rows_.push_back(std::move(r));
@@ -4372,13 +7036,13 @@ private:
                     std::wstring(TrZhEn(L"基本", L"Basic")),
                     std::wstring(TrZhEn(L"高级", L"Advanced")),
                 };
-                r.active_segment = (st.maps_reporting <= 2) ? static_cast<size_t>(st.maps_reporting) : 2;
+                r.active_segment = (eff.maps_reporting <= 2) ? static_cast<size_t>(eff.maps_reporting) : 2;
                 r.on_segment_selected = [this](size_t idx) {
                     if (owner_) {
-                        owner_->SetDefenderPreferenceAsync(
-                            L"MAPSReporting",
-                            static_cast<int32_t>(idx),
-                            std::wstring(TrZhEn(L"云提供的保护", L"Cloud-delivered protection")));
+                        const uint8_t val = static_cast<uint8_t>(idx);
+                        owner_->UpdateDefenderPrefsDraft([val](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                            d.maps_reporting = val;
+                        });
                     }
                 };
                 rows_.push_back(std::move(r));
@@ -4391,10 +7055,10 @@ private:
                 r.title = std::wstring(TrZhEn(L"自动样本提交", L"Automatic sample submission"));
                 r.height_dip = kCardRowCompactHeightDip;
                 InlineActionBtn btn{};
-                btn.label = std::wstring(format_samples_label(st.submit_samples_consent));
+                btn.label = std::wstring(format_samples_label(eff.submit_samples_consent));
                 btn.dropdown_chevron = true;
                 btn.enabled = !tamper_locked && !owner_->defender_op_busy_;
-                const uint8_t cur = st.submit_samples_consent;
+                const uint8_t cur = eff.submit_samples_consent;
                 btn.on_click = [this, cur](const RectI& anchor_px) {
                     ShowDefenderSamplesConsentMenu(cur, anchor_px);
                 };
@@ -4409,13 +7073,12 @@ private:
                 r.title = std::wstring(TrZhEn(L"行为监视", L"Behavior monitoring"));
                 r.height_dip = kCardRowCompactHeightDip;
                 r.enabled = !tamper_locked && !owner_->defender_op_busy_;
-                r.toggle_on = !st.disable_behavior_monitoring;
+                r.toggle_on = !eff.disable_behavior_monitoring;
                 r.on_toggle = [this](bool on) {
                     if (owner_) {
-                        owner_->SetDefenderPreferenceAsync(
-                            L"DisableBehaviorMonitoring",
-                            on ? 0 : 1,
-                            std::wstring(TrZhEn(L"行为监视", L"Behavior monitoring")));
+                        owner_->UpdateDefenderPrefsDraft([on](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                            d.disable_behavior_monitoring = !on;
+                        });
                     }
                 };
                 rows_.push_back(std::move(r));
@@ -4427,13 +7090,12 @@ private:
                 r.title = std::wstring(TrZhEn(L"下载与脚本扫描", L"Downloads & script scanning"));
                 r.height_dip = kCardRowCompactHeightDip;
                 r.enabled = !tamper_locked && !owner_->defender_op_busy_;
-                r.toggle_on = !st.disable_ioav_protection;
+                r.toggle_on = !eff.disable_ioav_protection;
                 r.on_toggle = [this](bool on) {
                     if (owner_) {
-                        owner_->SetDefenderPreferenceAsync(
-                            L"DisableIOAVProtection",
-                            on ? 0 : 1,
-                            std::wstring(TrZhEn(L"下载与脚本扫描", L"Downloads & script scanning")));
+                        owner_->UpdateDefenderPrefsDraft([on](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                            d.disable_ioav_protection = !on;
+                        });
                     }
                 };
                 rows_.push_back(std::move(r));
@@ -4443,21 +7105,24 @@ private:
             {
                 SettingRow r{};
                 r.kind = RowKind::Segmented;
-                r.title = std::wstring(TrZhEn(L"潜在不受欢迎应用 (PUA)", L"Potentially unwanted apps"));
-                r.height_dip = kCardRowCompactHeightDip;
+                r.title = std::wstring(TrZhEn(L"潜在不受欢迎应用", L"Potentially unwanted apps"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"拦截捆绑软件或广告程序",
+                    L"Block bundled adware or unwanted software"));
+                r.height_dip = kCardRowTallHeightDip;
                 r.enabled = !owner_->defender_op_busy_;
                 r.segments = {
                     std::wstring(TrZhEn(L"关闭", L"Off")),
                     std::wstring(TrZhEn(L"阻止", L"Block")),
                     std::wstring(TrZhEn(L"审核", L"Audit")),
                 };
-                r.active_segment = (st.pua_protection <= 2) ? static_cast<size_t>(st.pua_protection) : 0;
+                r.active_segment = (eff.pua_protection <= 2) ? static_cast<size_t>(eff.pua_protection) : 0;
                 r.on_segment_selected = [this](size_t idx) {
                     if (owner_) {
-                        owner_->SetDefenderPreferenceAsync(
-                            L"PUAProtection",
-                            static_cast<int32_t>(idx),
-                            std::wstring(TrZhEn(L"PUA 防护", L"PUA protection")));
+                        const uint8_t val = static_cast<uint8_t>(idx);
+                        owner_->UpdateDefenderPrefsDraft([val](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                            d.pua_protection = val;
+                        });
                     }
                 };
                 rows_.push_back(std::move(r));
@@ -4468,7 +7133,9 @@ private:
                 SettingRow r{};
                 r.kind = RowKind::Segmented;
                 r.title = std::wstring(TrZhEn(L"受控文件夹访问", L"Controlled folder access"));
-                r.subtitle = std::wstring(TrZhEn(L"勒索软件防护", L"Ransomware protection"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"防止未知应用修改受保护的文件夹",
+                    L"Protect folders from unauthorized apps"));
                 r.height_dip = kCardRowTallHeightDip;
                 r.enabled = !owner_->defender_op_busy_;
                 r.segments = {
@@ -4477,13 +7144,13 @@ private:
                     std::wstring(TrZhEn(L"审核", L"Audit")),
                 };
                 r.active_segment =
-                    (st.controlled_folder_access <= 2) ? static_cast<size_t>(st.controlled_folder_access) : 0;
+                    (eff.controlled_folder_access <= 2) ? static_cast<size_t>(eff.controlled_folder_access) : 0;
                 r.on_segment_selected = [this](size_t idx) {
                     if (owner_) {
-                        owner_->SetDefenderPreferenceAsync(
-                            L"EnableControlledFolderAccess",
-                            static_cast<int32_t>(idx),
-                            std::wstring(TrZhEn(L"受控文件夹访问", L"Controlled folder access")));
+                        const uint8_t val = static_cast<uint8_t>(idx);
+                        owner_->UpdateDefenderPrefsDraft([val](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                            d.controlled_folder_access = val;
+                        });
                     }
                 };
                 rows_.push_back(std::move(r));
@@ -4502,13 +7169,13 @@ private:
                     std::wstring(TrZhEn(L"审核", L"Audit")),
                 };
                 r.active_segment =
-                    (st.network_protection <= 2) ? static_cast<size_t>(st.network_protection) : 0;
+                    (eff.network_protection <= 2) ? static_cast<size_t>(eff.network_protection) : 0;
                 r.on_segment_selected = [this](size_t idx) {
                     if (owner_) {
-                        owner_->SetDefenderPreferenceAsync(
-                            L"EnableNetworkProtection",
-                            static_cast<int32_t>(idx),
-                            std::wstring(TrZhEn(L"网络防护", L"Network protection")));
+                        const uint8_t val = static_cast<uint8_t>(idx);
+                        owner_->UpdateDefenderPrefsDraft([val](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                            d.network_protection = val;
+                        });
                     }
                 };
                 rows_.push_back(std::move(r));
@@ -4521,13 +7188,12 @@ private:
                 r.title = std::wstring(TrZhEn(L"扫描压缩包", L"Scan archive files"));
                 r.height_dip = kCardRowCompactHeightDip;
                 r.enabled = !owner_->defender_op_busy_;
-                r.toggle_on = !st.disable_archive_scanning;
+                r.toggle_on = !eff.disable_archive_scanning;
                 r.on_toggle = [this](bool on) {
                     if (owner_) {
-                        owner_->SetDefenderPreferenceAsync(
-                            L"DisableArchiveScanning",
-                            on ? 0 : 1,
-                            std::wstring(TrZhEn(L"扫描压缩包", L"Scan archive files")));
+                        owner_->UpdateDefenderPrefsDraft([on](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                            d.disable_archive_scanning = !on;
+                        });
                     }
                 };
                 rows_.push_back(std::move(r));
@@ -4540,13 +7206,12 @@ private:
                 r.title = std::wstring(TrZhEn(L"扫描可移动驱动器", L"Scan removable drives"));
                 r.height_dip = kCardRowCompactHeightDip;
                 r.enabled = !owner_->defender_op_busy_;
-                r.toggle_on = !st.disable_removable_drive_scanning;
+                r.toggle_on = !eff.disable_removable_drive_scanning;
                 r.on_toggle = [this](bool on) {
                     if (owner_) {
-                        owner_->SetDefenderPreferenceAsync(
-                            L"DisableRemovableDriveScanning",
-                            on ? 0 : 1,
-                            std::wstring(TrZhEn(L"扫描可移动驱动器", L"Scan removable drives")));
+                        owner_->UpdateDefenderPrefsDraft([on](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                            d.disable_removable_drive_scanning = !on;
+                        });
                     }
                 };
                 rows_.push_back(std::move(r));
@@ -4559,12 +7224,12 @@ private:
                 r.title = std::wstring(TrZhEn(L"扫描 CPU 占用上限", L"Max CPU usage during scan"));
                 r.height_dip = kCardRowCompactHeightDip;
                 InlineActionBtn btn{};
-                btn.label = (st.scan_avg_cpu_load_factor == 0)
+                btn.label = (eff.scan_avg_cpu_load_factor == 0)
                     ? std::wstring(TrZhEn(L"无限制", L"Unlimited"))
-                    : std::format(L"{}%", st.scan_avg_cpu_load_factor);
+                    : std::format(L"{}%", eff.scan_avg_cpu_load_factor);
                 btn.dropdown_chevron = true;
                 btn.enabled = !owner_->defender_op_busy_;
-                const uint8_t cur_cpu = st.scan_avg_cpu_load_factor;
+                const uint8_t cur_cpu = eff.scan_avg_cpu_load_factor;
                 btn.on_click = [this, cur_cpu](const RectI& anchor_px) {
                     ShowDefenderCpuLoadMenu(cur_cpu, anchor_px);
                 };
@@ -4717,8 +7382,11 @@ private:
         };
 
         // --------------------------------------------------------------------
-        // Top Banner: Pending Reboot / Shutdown Commit
+        // Group 1: Windows Update Status Overview
         // --------------------------------------------------------------------
+        AddSectionHeader(std::wstring(TrZhEn(L"Windows 更新", L"Windows Update")));
+
+        // Top Banner: Pending Reboot / Shutdown Commit (placed directly under section header)
         if (reboot_pending) {
             SettingRow r{};
             r.kind = RowKind::ActionPair;
@@ -4777,11 +7445,6 @@ private:
 
             rows_.push_back(std::move(r));
         }
-
-        // --------------------------------------------------------------------
-        // Group 1: Windows Update Status Overview
-        // --------------------------------------------------------------------
-        AddSectionHeader(std::wstring(TrZhEn(L"Windows 更新", L"Windows Update")));
 
         {
             SettingRow r{};
@@ -4911,7 +7574,7 @@ private:
             std::vector<InlineActionBtn> hdr_btns;
             if (cat.pending_updates.size() > 1 && has_driver && has_non_driver) {
                 InlineActionBtn non_drv_btn{};
-                non_drv_btn.label = std::wstring(TrZhEn(L"仅非驱动", L"Non-drivers"));
+                non_drv_btn.label = std::wstring(TrZhEn(L"排除驱动", L"Exclude drivers"));
                 non_drv_btn.enabled = !busy;
                 non_drv_btn.on_click = [this](const RectI&) {
                     if (!owner_) return;
@@ -5282,10 +7945,10 @@ private:
             {
                 SettingRow r{};
                 r.kind = RowKind::Toggle;
-                r.title = std::wstring(TrZhEn(L"禁止 P2P 传递优化", L"Disable Delivery Optimization P2P"));
+                r.title = std::wstring(TrZhEn(L"禁止向其他设备分发更新", L"Disable update sharing (P2P)"));
                 r.subtitle = std::wstring(TrZhEn(
-                    L"不向局域网或外网其他设备分发更新缓存",
-                    L"Don't upload update cache to other PCs"));
+                    L"不将本机下载的更新缓存上传给其他电脑",
+                    L"Don't upload cached updates to other PCs"));
                 r.height_dip = kCardRowTallHeightDip;
                 r.enabled = !busy;
                 r.toggle_on = eff.p2p_delivery_disabled;
@@ -5467,7 +8130,7 @@ private:
         }
     }
 
-    void BuildSystemTab(const core::AppConfig& app_cfg) {
+    void BuildPowerSection() {
         if (!owner_->system_power_snapshots_loaded_) {
             owner_->RefreshSystemAndPowerSnapshots();
         }
@@ -5485,8 +8148,8 @@ private:
             const std::wstring battery_lbl(TrZhEn(L"使用电池", L"On battery"));
             const std::wstring plugged_lbl(TrZhEn(L"接通电源", L"Plugged in"));
             const std::wstring power_mode_lbl(TrZhEn(L"电源模式", L"Power mode"));
-            const std::wstring screen_lbl(TrZhEn(L"在以下时间后关闭屏幕", L"Turn off screen after"));
-            const std::wstring sleep_lbl(TrZhEn(L"在以下时间后进入睡眠", L"Put device to sleep after"));
+            const std::wstring screen_lbl(TrZhEn(L"关闭屏幕", L"Turn off screen"));
+            const std::wstring sleep_lbl(TrZhEn(L"进入睡眠", L"Put device to sleep"));
 
             auto make_mode_click = [this](os::PowerPerformanceMode current_mode, bool on_battery) {
                 return [this, current_mode, on_battery](const RectI& anchor_px) {
@@ -5596,6 +8259,64 @@ private:
                     plugged_lbl, sleep_lbl, core::FluentIconGlyph::LightningBolt,
                     pwr.ac_sleep_timeout_sec, true, false));
 
+                auto make_btn_action_cell = [&](std::wstring group_label,
+                                                std::wstring label,
+                                                core::FluentIconGlyph icon,
+                                                os::PowerButtonAction cur_act,
+                                                bool is_lid,
+                                                bool on_battery) -> TimeoutGridCell {
+                    TimeoutGridCell cell{};
+                    cell.group_label = std::move(group_label);
+                    cell.label = std::move(label);
+                    cell.value_label = FormatPowerButtonActionLabel(cur_act);
+                    cell.group_icon = icon;
+                    cell.on_click = [this, cur_act, is_lid, on_battery](const RectI& anchor_px) {
+                        ShowPowerButtonActionDropdownMenu(cur_act, is_lid, on_battery, anchor_px);
+                    };
+                    return cell;
+                };
+
+                if (pwr.power_button_supported) {
+                    const std::wstring pbtn_lbl(TrZhEn(L"按下电源按钮时", L"When pressing the power button"));
+                    grid_row.grid_cells.push_back(make_btn_action_cell(
+                        battery_lbl, pbtn_lbl, core::FluentIconGlyph::MobBattery10,
+                        pwr.dc_power_button_action, false, true));
+                    grid_row.grid_cells.push_back(make_btn_action_cell(
+                        plugged_lbl, pbtn_lbl, core::FluentIconGlyph::LightningBolt,
+                        pwr.ac_power_button_action, false, false));
+                }
+                if (pwr.lid_present) {
+                    const std::wstring lid_lbl(TrZhEn(L"合上盖子时", L"When closing the lid"));
+                    grid_row.grid_cells.push_back(make_btn_action_cell(
+                        battery_lbl, lid_lbl, core::FluentIconGlyph::MobBattery10,
+                        pwr.dc_lid_close_action, true, true));
+                    grid_row.grid_cells.push_back(make_btn_action_cell(
+                        plugged_lbl, lid_lbl, core::FluentIconGlyph::LightningBolt,
+                        pwr.ac_lid_close_action, true, false));
+                }
+                if (pwr.console_lock_supported) {
+                    const std::wstring wake_lbl(TrZhEn(L"唤醒后需要登录", L"Require sign-in on wake"));
+                    auto make_lock_cell = [&](std::wstring group_label,
+                                              core::FluentIconGlyph icon,
+                                              bool cur_val,
+                                              bool on_battery) -> TimeoutGridCell {
+                        TimeoutGridCell cell{};
+                        cell.group_label = std::move(group_label);
+                        cell.label = wake_lbl;
+                        cell.value_label = std::wstring(
+                            cur_val ? TrZhEn(L"是", L"Yes") : TrZhEn(L"否", L"No"));
+                        cell.group_icon = icon;
+                        cell.on_click = [this, cur_val, on_battery](const RectI& anchor_px) {
+                            ShowConsoleLockDropdownMenu(cur_val, on_battery, anchor_px);
+                        };
+                        return cell;
+                    };
+                    grid_row.grid_cells.push_back(make_lock_cell(
+                        battery_lbl, core::FluentIconGlyph::MobBattery10, pwr.dc_console_lock, true));
+                    grid_row.grid_cells.push_back(make_lock_cell(
+                        plugged_lbl, core::FluentIconGlyph::LightningBolt, pwr.ac_console_lock, false));
+                }
+
                 rows_.push_back(std::move(grid_row));
             } else {
                 if (pwr.overlay_supported) {
@@ -5632,10 +8353,963 @@ private:
 
                 add_ac_timeout_row(screen_lbl, pwr.ac_screen_timeout_sec, false);
                 add_ac_timeout_row(sleep_lbl, pwr.ac_sleep_timeout_sec, true);
+
+                if (pwr.power_button_supported) {
+                    SettingRow r{};
+                    r.kind = RowKind::Dropdown;
+                    r.title = std::wstring(TrZhEn(L"按下电源按钮时", L"When pressing the power button"));
+                    r.height_dip = kCardRowCompactHeightDip;
+
+                    InlineActionBtn combo{};
+                    combo.label = FormatPowerButtonActionLabel(pwr.ac_power_button_action);
+                    combo.dropdown_chevron = true;
+                    combo.min_width_dip = 140.0f;
+                    combo.on_click = [this, cur_act = pwr.ac_power_button_action](const RectI& anchor_px) {
+                        ShowPowerButtonActionDropdownMenu(cur_act, false, false, anchor_px);
+                    };
+                    r.buttons.push_back(std::move(combo));
+                    rows_.push_back(std::move(r));
+                }
+                if (pwr.console_lock_supported) {
+                    SettingRow r{};
+                    r.kind = RowKind::Toggle;
+                    r.title = std::wstring(TrZhEn(L"唤醒后需要登录", L"Require sign-in on wake"));
+                    r.toggle_on = pwr.ac_console_lock;
+                    r.enabled = !owner_->console_lock_busy_;
+                    r.requires_elevation = true;
+                    r.height_dip = kCardRowCompactHeightDip;
+                    r.on_toggle = [this](bool next) {
+                        if (owner_) {
+                            owner_->SetConsoleLockOnWakeAsync(false, next);
+                        }
+                    };
+                    rows_.push_back(std::move(r));
+                }
+            }
+        }
+    }
+
+    [[nodiscard]] static std::wstring FormatStorageBytes(uint64_t bytes) {
+        constexpr double kKiB = 1024.0;
+        constexpr double kMiB = 1024.0 * 1024.0;
+        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+        constexpr double kTiB = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+        const double v = static_cast<double>(bytes);
+        if (v >= kTiB) {
+            return std::format(L"{:.2f} TB", v / kTiB);
+        }
+        if (v >= kGiB) {
+            const double gb = v / kGiB;
+            return (gb >= 100.0) ? std::format(L"{:.0f} GB", gb) : std::format(L"{:.1f} GB", gb);
+        }
+        if (v >= kMiB) {
+            const double mb = v / kMiB;
+            return (mb >= 100.0) ? std::format(L"{:.0f} MB", mb) : std::format(L"{:.1f} MB", mb);
+        }
+        if (v >= kKiB) {
+            return std::format(L"{:.0f} KB", v / kKiB);
+        }
+        return std::format(L"{} B", bytes);
+    }
+
+    void BuildGraphicsSection() {
+        if (!owner_->graphics_loaded_) {
+            owner_->graphics_snapshot_ = os::QueryGraphicsSettings();
+            owner_->graphics_loaded_ = true;
+        }
+        const auto& gfx = owner_->graphics_snapshot_;
+
+        AddSectionHeader(std::wstring(TrZhEn(L"图形与性能", L"Graphics & performance")));
+
+        if (gfx.hags_supported) {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"硬件加速 GPU 计划", L"Hardware-accelerated GPU scheduling"));
+            r.toggle_on = gfx.hags_enabled;
+            r.enabled = !owner_->hags_busy_;
+            r.requires_elevation = true;
+            if (gfx.hags_reboot_pending) {
+                r.badge_text = std::wstring(TrZhEn(L"需重启", L"Restart required"));
+                r.badge_tone = 2;
+            }
+            r.height_dip = kCardRowCompactHeightDip;
+            r.on_toggle = [this](bool next) {
+                if (owner_) {
+                    owner_->ToggleHagsAsync(next);
+                }
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"游戏模式", L"Game Mode"));
+            r.toggle_on = gfx.game_mode_enabled;
+            r.height_dip = kCardRowCompactHeightDip;
+            r.on_toggle = [this](bool next) {
+                if (!owner_) return;
+                if (!os::SetGameModeEnabled(next)) {
+                    owner_->ShowToastWarning(std::wstring(TrZhEn(
+                        L"游戏模式切换失败", L"Failed to update Game Mode")));
+                }
+                owner_->graphics_snapshot_ = os::QueryGraphicsSettings();
+                RebuildRows();
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"窗口化游戏优化", L"Optimizations for windowed games"));
+            r.toggle_on = gfx.windowed_opt_enabled;
+            r.height_dip = kCardRowCompactHeightDip;
+            r.on_toggle = [this](bool next) {
+                if (!owner_) return;
+                if (!os::SetWindowedGameOptimizationEnabled(next)) {
+                    owner_->ShowToastWarning(std::wstring(TrZhEn(
+                        L"窗口化游戏优化切换失败",
+                        L"Failed to update windowed game optimization")));
+                }
+                owner_->graphics_snapshot_ = os::QueryGraphicsSettings();
+                RebuildRows();
+            };
+            rows_.push_back(std::move(r));
+        }
+    }
+
+    void BuildStorageSection() {
+        if (!owner_->storage_sense_loaded_) {
+            owner_->storage_sense_ = os::QueryStorageSenseSettings();
+            owner_->storage_sense_loaded_ = true;
+        }
+        if (!owner_->storage_overview_loaded_ && !owner_->storage_overview_loading_) {
+            owner_->RefreshStorageOverviewAsync();
+        }
+
+        const auto& overview = owner_->storage_overview_;
+        const auto& sense = owner_->storage_sense_;
+
+        std::vector<InlineActionBtn> hdr_btns;
+        {
+            InlineActionBtn opt_btn{};
+            opt_btn.label = std::wstring(TrZhEn(L"优化驱动器", L"Optimize"));
+            opt_btn.on_click = [](const RectI&) { os::LaunchOptimizeDrives(); };
+            hdr_btns.push_back(std::move(opt_btn));
+
+            InlineActionBtn clean_btn{};
+            clean_btn.label = std::wstring(TrZhEn(L"磁盘清理", L"Cleanup"));
+            clean_btn.on_click = [](const RectI&) { os::LaunchDiskCleanup(); };
+            hdr_btns.push_back(std::move(clean_btn));
+
+            InlineActionBtn mgmt_btn{};
+            mgmt_btn.label = std::wstring(TrZhEn(L"磁盘管理", L"Disk Mgmt"));
+            mgmt_btn.on_click = [](const RectI&) { os::LaunchDiskManagement(); };
+            hdr_btns.push_back(std::move(mgmt_btn));
+
+            if (overview.bitlocker_cpl_available) {
+                InlineActionBtn bl_btn{};
+                bl_btn.label = L"BitLocker";
+                bl_btn.on_click = [](const RectI&) { os::LaunchBitLockerControlPanel(); };
+                hdr_btns.push_back(std::move(bl_btn));
+            }
+        }
+        AddSectionHeader(std::wstring(TrZhEn(L"存储", L"Storage")), std::move(hdr_btns));
+
+        // 1. Local Disk Volumes
+        if (!owner_->storage_overview_loaded_ && owner_->storage_overview_loading_) {
+            SettingRow hint{};
+            hint.kind = RowKind::EmptyHint;
+            hint.title = std::wstring(TrZhEn(L"正在读取磁盘信息...", L"Loading drives..."));
+            hint.height_dip = kCardRowCompactHeightDip;
+            rows_.push_back(std::move(hint));
+        } else {
+            for (const auto& vol : overview.volumes) {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.leading_icon = core::FluentIconGlyph::HardDrive;
+                r.exclude_from_unified_width = true;
+
+                const std::wstring base_label = vol.label.empty()
+                    ? std::wstring(TrZhEn(L"本地磁盘", L"Local Disk"))
+                    : vol.label;
+                r.title = std::format(L"{} ({}:)", base_label, vol.drive_letter);
+
+                std::wstring enc_label;
+                uint8_t enc_tone = 0;
+                switch (vol.encryption) {
+                    case os::VolumeEncryptionStatus::On:
+                        enc_label = std::wstring(TrZhEn(L"已加密", L"Encrypted"));
+                        enc_tone = 1;
+                        break;
+                    case os::VolumeEncryptionStatus::Suspended:
+                        enc_label = std::wstring(TrZhEn(L"保护已暂停", L"Paused"));
+                        enc_tone = 2;
+                        break;
+                    case os::VolumeEncryptionStatus::Encrypting:
+                        enc_label = std::wstring(TrZhEn(L"加密中", L"Encrypting"));
+                        enc_tone = 0;
+                        break;
+                    case os::VolumeEncryptionStatus::Decrypting:
+                        enc_label = std::wstring(TrZhEn(L"解密中", L"Decrypting"));
+                        enc_tone = 0;
+                        break;
+                    case os::VolumeEncryptionStatus::WaitingActivation:
+                        enc_label = std::wstring(TrZhEn(L"等待激活", L"Waiting"));
+                        enc_tone = 2;
+                        break;
+                    case os::VolumeEncryptionStatus::Locked:
+                        enc_label = std::wstring(TrZhEn(L"已锁定", L"Locked"));
+                        enc_tone = 2;
+                        break;
+                    case os::VolumeEncryptionStatus::Off:
+                    default:
+                        break;
+                }
+
+                const bool low_space = (vol.used_ratio >= 0.90f);
+                const bool warn_space = (vol.used_ratio >= 0.80f);
+                if (low_space) {
+                    r.badge_text = std::wstring(TrZhEn(L"空间不足", L"Low space"));
+                    r.badge_tone = 3;
+                } else if (!enc_label.empty()) {
+                    r.badge_text = enc_label;
+                    r.badge_tone = enc_tone;
+                }
+
+                std::wstring sub;
+                if (vol.media_type == os::StorageMediaType::Ssd) {
+                    sub += L"SSD · ";
+                } else if (vol.media_type == os::StorageMediaType::Hdd) {
+                    sub += L"HDD · ";
+                }
+                if (low_space && !enc_label.empty()) {
+                    sub += enc_label;
+                    sub += L" · ";
+                }
+                if (I18n::IsEnglish()) {
+                    sub += std::format(
+                        L"{} / {} used · {} free",
+                        FormatStorageBytes(vol.used_bytes),
+                        FormatStorageBytes(vol.total_bytes),
+                        FormatStorageBytes(vol.free_bytes));
+                } else {
+                    sub += ZhUiStr(std::format(
+                        L"已用 {} / {} · 可用 {}",
+                        FormatStorageBytes(vol.used_bytes),
+                        FormatStorageBytes(vol.total_bytes),
+                        FormatStorageBytes(vol.free_bytes)));
+                }
+                r.subtitle = std::move(sub);
+                r.progress_ratio = std::clamp(vol.used_ratio, 0.01f, 1.0f);
+                r.progress_tone = low_space ? 3u : (warn_space ? 2u : 0u);
+                r.height_dip = kCardRowTallHeightDip + 6.0f;
+
+                const bool can_disable_dev_enc =
+                    !overview.bitlocker_cpl_available &&
+                    (vol.encryption == os::VolumeEncryptionStatus::On ||
+                     vol.encryption == os::VolumeEncryptionStatus::Suspended ||
+                     vol.encryption == os::VolumeEncryptionStatus::WaitingActivation);
+                if (can_disable_dev_enc) {
+                    const bool decrypt_busy = (owner_->storage_decrypt_busy_letter_ == vol.drive_letter);
+                    InlineActionBtn dec_btn{};
+                    dec_btn.label = decrypt_busy
+                        ? std::wstring(TrZhEn(L"正在关闭...", L"Disabling..."))
+                        : std::wstring(TrZhEn(L"关闭加密", L"Turn off encryption"));
+                    dec_btn.enabled = (owner_->storage_decrypt_busy_letter_ == 0);
+                    dec_btn.on_click = [this, letter = vol.drive_letter, title = r.title](const RectI&) {
+                        if (owner_) {
+                            owner_->RequestDisableVolumeEncryption(letter, title);
+                        }
+                    };
+                    r.buttons.push_back(std::move(dec_btn));
+                }
+
+                InlineActionBtn open_btn{};
+                open_btn.label = std::wstring(TrZhEn(L"打开", L"Open"));
+                open_btn.on_click = [this, root = vol.root_path](const RectI&) {
+                    if (owner_) {
+                        owner_->OpenStorageDriveInExplorer(root);
+                    }
+                };
+                r.buttons.push_back(std::move(open_btn));
+
+                rows_.push_back(std::move(r));
             }
         }
 
-        // Group 2: Language & Windows Input
+        // 2. On-Demand Temporary Files Cleanup (collapsed by default, never auto-scans)
+        {
+            const bool scanning = owner_->temp_cleanup_scanning_;
+            const bool cleaning = owner_->temp_cleanup_cleaning_;
+            const bool busy = scanning || cleaning;
+            const auto& scan = owner_->temp_cleanup_scan_;
+
+            auto is_cat_selected = [&](os::CleanupCategoryId id) {
+                const auto& sel = owner_->temp_cleanup_selected_;
+                return std::find(sel.begin(), sel.end(), id) != sel.end();
+            };
+
+            uint64_t selected_bytes = 0;
+            size_t selected_count = 0;
+            if (scan.scanned) {
+                for (const auto& cat : scan.categories) {
+                    if (is_cat_selected(cat.id) && cat.bytes > 0) {
+                        selected_bytes += cat.bytes;
+                        ++selected_count;
+                    }
+                }
+            }
+
+            SettingRow r{};
+            r.kind = RowKind::ActionPair;
+            r.title = std::wstring(TrZhEn(L"临时文件", L"Temporary files"));
+            r.row_clickable = true;
+            r.row_expanded = owner_->temp_cleanup_expanded_;
+            r.exclude_from_unified_width = true;
+            if (cleaning) {
+                r.subtitle = std::wstring(TrZhEn(L"正在清理所选临时文件...", L"Cleaning selected files..."));
+            } else if (scanning) {
+                r.subtitle = std::wstring(TrZhEn(L"正在扫描可释放空间...", L"Scanning temporary files..."));
+            } else if (scan.scanned) {
+                if (scan.total_bytes > 0) {
+                    r.subtitle = I18n::IsEnglish()
+                        ? std::format(L"{} reclaimable", FormatStorageBytes(scan.total_bytes))
+                        : ZhUiStr(std::format(L"可释放 {}", FormatStorageBytes(scan.total_bytes)));
+                } else {
+                    r.subtitle = std::wstring(TrZhEn(L"暂无可清理项", L"No temporary files to clean"));
+                }
+            } else {
+                r.subtitle = std::wstring(TrZhEn(L"点击扫描可释放空间", L"Scan to calculate reclaimable space"));
+            }
+            r.height_dip = kCardRowTallHeightDip;
+            r.on_row_click = [this]() {
+                if (!owner_) return;
+                owner_->temp_cleanup_expanded_ = !owner_->temp_cleanup_expanded_;
+                if (owner_->temp_cleanup_expanded_ &&
+                    !owner_->temp_cleanup_scan_.scanned &&
+                    !owner_->temp_cleanup_scanning_ &&
+                    !owner_->temp_cleanup_cleaning_) {
+                    owner_->ScanTempFilesAsync();
+                    return;
+                }
+                RebuildRows();
+            };
+
+            if (scan.scanned && !scanning) {
+                InlineActionBtn clean_btn{};
+                clean_btn.label = cleaning
+                    ? std::wstring(TrZhEn(L"清理中...", L"Cleaning..."))
+                    : (selected_bytes > 0
+                           ? (I18n::IsEnglish()
+                                  ? std::format(L"Clean ({})", FormatStorageBytes(selected_bytes))
+                                  : ZhUiStr(std::format(L"清理 ({})", FormatStorageBytes(selected_bytes))))
+                           : std::wstring(TrZhEn(L"清理所选", L"Clean selected")));
+                clean_btn.accent = true;
+                clean_btn.enabled = !busy && selected_count > 0;
+                clean_btn.on_click = [this](const RectI&) {
+                    if (owner_) {
+                        owner_->CleanSelectedTempFilesAsync();
+                    }
+                };
+                r.buttons.push_back(std::move(clean_btn));
+
+                InlineActionBtn rescan_btn{};
+                rescan_btn.label = std::wstring(TrZhEn(L"重新扫描", L"Rescan"));
+                rescan_btn.enabled = !busy;
+                rescan_btn.on_click = [this](const RectI&) {
+                    if (owner_) {
+                        owner_->ScanTempFilesAsync();
+                    }
+                };
+                r.buttons.push_back(std::move(rescan_btn));
+            } else {
+                InlineActionBtn scan_btn{};
+                scan_btn.label = scanning
+                    ? std::wstring(TrZhEn(L"扫描中...", L"Scanning..."))
+                    : std::wstring(TrZhEn(L"扫描", L"Scan"));
+                scan_btn.enabled = !busy;
+                scan_btn.on_click = [this](const RectI&) {
+                    if (owner_) {
+                        owner_->temp_cleanup_expanded_ = true;
+                        owner_->ScanTempFilesAsync();
+                    }
+                };
+                r.buttons.push_back(std::move(scan_btn));
+            }
+            rows_.push_back(std::move(r));
+
+            if (owner_->temp_cleanup_expanded_ && !scan.scanned) {
+                SettingRow hint{};
+                hint.kind = RowKind::EmptyHint;
+                hint.is_child_row = true;
+                hint.title = scanning
+                    ? std::wstring(TrZhEn(L"正在扫描临时文件...", L"Scanning temporary files..."))
+                    : std::wstring(TrZhEn(L"点击「扫描」查看可清理项", L"Click Scan to check reclaimable files"));
+                hint.height_dip = kCardRowCompactHeightDip;
+                rows_.push_back(std::move(hint));
+            } else if (owner_->temp_cleanup_expanded_ && scan.scanned) {
+                auto cat_label = [](os::CleanupCategoryId id) -> std::wstring {
+                    switch (id) {
+                        case os::CleanupCategoryId::RecycleBin:
+                            return std::wstring(TrZhEn(L"回收站", L"Recycle Bin"));
+                        case os::CleanupCategoryId::TempFiles:
+                            return std::wstring(TrZhEn(L"临时文件", L"Temporary files"));
+                        case os::CleanupCategoryId::ThumbnailCache:
+                            return std::wstring(TrZhEn(L"缩略图缓存", L"Thumbnails"));
+                        case os::CleanupCategoryId::DirectXShaderCache:
+                            return std::wstring(TrZhEn(L"DirectX 着色器缓存", L"DirectX Shader Cache"));
+                        case os::CleanupCategoryId::WindowsUpdateCache:
+                            return std::wstring(TrZhEn(L"Windows 更新缓存", L"Windows Update cache"));
+                    }
+                    return {};
+                };
+
+                for (const auto& cat : scan.categories) {
+                    SettingRow cr{};
+                    cr.kind = RowKind::ActionPair;
+                    cr.is_child_row = true;
+                    cr.checkable = true;
+                    cr.checked = is_cat_selected(cat.id);
+                    cr.enabled = !busy;
+                    cr.requires_elevation = cat.requires_elevation;
+                    cr.title = cat_label(cat.id);
+                    cr.badge_text = FormatStorageBytes(cat.bytes);
+                    cr.badge_tone = 4;
+                    cr.height_dip = kCardRowCompactHeightDip;
+                    cr.on_check = [this, id = cat.id](bool next_checked) {
+                        if (!owner_) return;
+                        auto& vec = owner_->temp_cleanup_selected_;
+                        if (!next_checked) {
+                            vec.erase(std::remove(vec.begin(), vec.end(), id), vec.end());
+                        } else if (std::find(vec.begin(), vec.end(), id) == vec.end()) {
+                            vec.push_back(id);
+                        }
+                        RebuildRows();
+                    };
+                    rows_.push_back(std::move(cr));
+                }
+            }
+        }
+
+        // 3. Native Windows Storage Sense Policy (HKCU StoragePolicy -> StorageUsage.dll)
+        {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"存储感知", L"Storage Sense"));
+            r.toggle_on = sense.enabled;
+            r.height_dip = kCardRowCompactHeightDip;
+            r.on_toggle = [this](bool next) {
+                if (!owner_) return;
+                auto updated = owner_->storage_sense_;
+                updated.enabled = next;
+                if (!os::ApplyStorageSenseSettings(updated)) {
+                    owner_->ShowToastWarning(std::wstring(TrZhEn(
+                        L"存储感知设置保存失败", L"Failed to save Storage Sense setting")));
+                }
+                owner_->storage_sense_ = os::QueryStorageSenseSettings();
+                RebuildRows();
+            };
+            rows_.push_back(std::move(r));
+
+            if (sense.enabled) {
+                auto format_cadence = [](uint32_t c) -> std::wstring {
+                    switch (c) {
+                        case 1:  return std::wstring(TrZhEn(L"每天", L"Every day"));
+                        case 7:  return std::wstring(TrZhEn(L"每周", L"Every week"));
+                        case 30: return std::wstring(TrZhEn(L"每月", L"Every month"));
+                        default: return std::wstring(TrZhEn(L"磁盘空间不足时", L"Low disk space"));
+                    }
+                };
+                auto format_days = [](uint32_t d) -> std::wstring {
+                    if (d == 0) return std::wstring(TrZhEn(L"从不", L"Never"));
+                    if (d == 1) return std::wstring(TrZhEn(L"超过 1 天", L"Over 1 day"));
+                    return I18n::IsEnglish()
+                        ? std::format(L"Over {} days", d)
+                        : ZhUiStr(std::format(L"超过 {} 天", d));
+                };
+
+                {
+                    SettingRow cr{};
+                    cr.kind = RowKind::Dropdown;
+                    cr.is_child_row = true;
+                    cr.title = std::wstring(TrZhEn(L"运行频率", L"Run Storage Sense"));
+                    cr.height_dip = kCardRowCompactHeightDip;
+                    InlineActionBtn combo{};
+                    combo.label = format_cadence(sense.run_cadence);
+                    combo.dropdown_chevron = true;
+                    combo.min_width_dip = 132.0f;
+                    combo.on_click = [this, cur = sense.run_cadence](const RectI& anchor_px) {
+                        ShowStorageSenseCadenceMenu(cur, anchor_px);
+                    };
+                    cr.buttons.push_back(std::move(combo));
+                    rows_.push_back(std::move(cr));
+                }
+                {
+                    SettingRow cr{};
+                    cr.kind = RowKind::Toggle;
+                    cr.is_child_row = true;
+                    cr.title = std::wstring(TrZhEn(L"自动删除临时应用文件", L"Delete temporary app files"));
+                    cr.toggle_on = sense.clean_temp_files;
+                    cr.height_dip = kCardRowCompactHeightDip;
+                    cr.on_toggle = [this](bool next) {
+                        if (!owner_) return;
+                        auto updated = owner_->storage_sense_;
+                        updated.clean_temp_files = next;
+                        (void)os::ApplyStorageSenseSettings(updated);
+                        owner_->storage_sense_ = os::QueryStorageSenseSettings();
+                        RebuildRows();
+                    };
+                    rows_.push_back(std::move(cr));
+                }
+                {
+                    SettingRow cr{};
+                    cr.kind = RowKind::Dropdown;
+                    cr.is_child_row = true;
+                    cr.title = std::wstring(TrZhEn(L"删除回收站中的旧文件", L"Delete old files in Recycle Bin"));
+                    cr.height_dip = kCardRowCompactHeightDip;
+                    InlineActionBtn combo{};
+                    combo.label = format_days(sense.recycle_bin_days);
+                    combo.dropdown_chevron = true;
+                    combo.min_width_dip = 132.0f;
+                    combo.on_click = [this, cur = sense.recycle_bin_days](const RectI& anchor_px) {
+                        ShowStorageSenseDaysMenu(cur, false, anchor_px);
+                    };
+                    cr.buttons.push_back(std::move(combo));
+                    rows_.push_back(std::move(cr));
+                }
+                {
+                    SettingRow cr{};
+                    cr.kind = RowKind::Dropdown;
+                    cr.is_child_row = true;
+                    cr.title = std::wstring(TrZhEn(L"删除“下载”中未打开的旧文件", L"Delete unopened files in Downloads"));
+                    cr.height_dip = kCardRowCompactHeightDip;
+                    InlineActionBtn combo{};
+                    combo.label = format_days(sense.downloads_days);
+                    combo.dropdown_chevron = true;
+                    combo.min_width_dip = 132.0f;
+                    combo.on_click = [this, cur = sense.downloads_days](const RectI& anchor_px) {
+                        ShowStorageSenseDaysMenu(cur, true, anchor_px);
+                    };
+                    cr.buttons.push_back(std::move(combo));
+                    rows_.push_back(std::move(cr));
+                }
+            }
+        }
+    }
+
+    void BuildBluetoothSection() {
+        if (!owner_->bluetooth_snapshot_loaded_) {
+            owner_->EnsureBluetoothLoaded();
+        }
+        const auto& bt = owner_->bluetooth_snapshot_;
+        if (!bt.supported) {
+            return;
+        }
+
+        std::vector<InlineActionBtn> bt_hdr_btns;
+        {
+            InlineActionBtn add_btn{};
+            add_btn.label = std::wstring(TrZhEn(L"添加设备", L"Add device"));
+            add_btn.icon = core::FluentIconGlyph::Add;
+            add_btn.enabled = bt.enabled && !bt.radio_busy;
+            add_btn.on_click = [this](const RectI&) {
+                if (owner_) {
+                    owner_->OpenQuickSettingsPage(events::QuickSettingsTargetPage::Bluetooth);
+                }
+            };
+            bt_hdr_btns.push_back(std::move(add_btn));
+
+            InlineActionBtn send_btn{};
+            send_btn.label = std::wstring(TrZhEn(L"传文件", L"Send files"));
+            send_btn.icon = core::FluentIconGlyph::Send;
+            send_btn.enabled = bt.enabled && !bt.radio_busy;
+            send_btn.on_click = [this](const RectI&) {
+                if (owner_) {
+                    owner_->LaunchBluetoothFileTransfer();
+                }
+            };
+            bt_hdr_btns.push_back(std::move(send_btn));
+        }
+        AddSectionHeader(std::wstring(TrZhEn(L"蓝牙", L"Bluetooth")), std::move(bt_hdr_btns));
+
+        // 1. Bluetooth master power toggle
+        {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"蓝牙", L"Bluetooth"));
+            if (!bt.status_message.empty()) {
+                r.subtitle = bt.status_message;
+            } else if (bt.enabled) {
+                std::wstring sub;
+                if (bt.connected_count > 0) {
+                    sub = I18n::IsEnglish()
+                        ? std::format(L"{} connected", bt.connected_count)
+                        : ZhUiStr(std::format(L"已连接 {} 台设备", bt.connected_count));
+                } else {
+                    sub = std::wstring(TrZhEn(L"已开启", L"On"));
+                }
+                if (!bt.local_adapter_name.empty()) {
+                    sub += L" · " + bt.local_adapter_name;
+                }
+                r.subtitle = std::move(sub);
+            } else {
+                r.subtitle = std::wstring(TrZhEn(L"已关闭", L"Off"));
+            }
+            r.height_dip = kCardRowTallHeightDip;
+            r.enabled = !bt.radio_busy;
+            r.toggle_on = bt.enabled;
+            r.on_toggle = [this](bool on) {
+                if (!owner_ || owner_->ctx_.bluetoothService == nullptr) return;
+                owner_->bt_confirm_unpair_id_.clear();
+                owner_->ctx_.bluetoothService->SetEnabledAsync(on);
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        if (!bt.enabled) {
+            return;
+        }
+
+        // 2. Paired devices (connected first)
+        std::vector<const os::BluetoothDeviceEntry*> paired_devices;
+        paired_devices.reserve(bt.devices.size());
+        for (const auto& dev : bt.devices) {
+            if (dev.is_paired) {
+                paired_devices.push_back(&dev);
+            }
+        }
+        std::stable_sort(
+            paired_devices.begin(),
+            paired_devices.end(),
+            [](const os::BluetoothDeviceEntry* a, const os::BluetoothDeviceEntry* b) noexcept {
+                return a->is_connected && !b->is_connected;
+            });
+
+        if (paired_devices.empty()) {
+            SettingRow hint{};
+            hint.kind = RowKind::EmptyHint;
+            hint.title = std::wstring(TrZhEn(L"暂无已配对的蓝牙设备", L"No paired Bluetooth devices"));
+            hint.height_dip = 44.0f;
+            rows_.push_back(std::move(hint));
+            return;
+        }
+
+        auto format_bt_category = [](os::BluetoothDeviceCategory cat) -> std::wstring_view {
+            switch (cat) {
+                case os::BluetoothDeviceCategory::Audio:    return TrZhEn(L"音频", L"Audio");
+                case os::BluetoothDeviceCategory::Keyboard: return TrZhEn(L"键盘", L"Keyboard");
+                case os::BluetoothDeviceCategory::Mouse:    return TrZhEn(L"鼠标", L"Mouse");
+                case os::BluetoothDeviceCategory::Input:    return TrZhEn(L"输入设备", L"Input");
+                case os::BluetoothDeviceCategory::Phone:    return TrZhEn(L"手机", L"Phone");
+                case os::BluetoothDeviceCategory::Computer: return TrZhEn(L"电脑", L"Computer");
+                default:                                    return TrZhEn(L"蓝牙设备", L"Bluetooth device");
+            }
+        };
+
+        auto format_bt_battery = [](const os::BluetoothDeviceEntry& dev) -> std::wstring {
+            if (!dev.batteries.empty() && dev.HasMultiBattery()) {
+                std::wstring out;
+                for (const auto& b : dev.batteries) {
+                    std::wstring_view role_lbl;
+                    switch (b.role) {
+                        case os::BluetoothBatteryRole::Left:          role_lbl = TrZhEn(L"左", L"L"); break;
+                        case os::BluetoothBatteryRole::Right:         role_lbl = TrZhEn(L"右", L"R"); break;
+                        case os::BluetoothBatteryRole::Case:          role_lbl = TrZhEn(L"充电盒", L"Case"); break;
+                        case os::BluetoothBatteryRole::Supplementary: role_lbl = TrZhEn(L"副电池", L"Aux"); break;
+                        case os::BluetoothBatteryRole::Internal:      role_lbl = TrZhEn(L"机身", L"Main"); break;
+                        case os::BluetoothBatteryRole::Custom:
+                            role_lbl = b.custom_label.empty() ? TrZhEn(L"电量", L"Bat") : std::wstring_view(b.custom_label);
+                            break;
+                        case os::BluetoothBatteryRole::Primary:
+                        default:
+                            role_lbl = TrZhEn(L"电量", L"Bat");
+                            break;
+                    }
+                    if (!out.empty()) out += L" · ";
+                    out += std::format(L"{} {}%", role_lbl, static_cast<unsigned>(b.percent));
+                    if (b.charging == os::BluetoothChargingState::Charging) {
+                        out += TrZhEn(L" (充电中)", L" (Charging)");
+                    }
+                }
+                return out;
+            }
+            if (const auto pct = dev.ResolveSummaryBatteryPercent(); pct.has_value()) {
+                std::wstring s = I18n::IsEnglish()
+                    ? std::format(L"Battery {}%", static_cast<unsigned>(*pct))
+                    : ZhUiStr(std::format(L"电量 {}%", static_cast<unsigned>(*pct)));
+                if (dev.IsAnyBatteryCharging()) {
+                    s += TrZhEn(L" (充电中)", L" (Charging)");
+                }
+                return s;
+            }
+            return {};
+        };
+
+        for (const auto* dev_ptr : paired_devices) {
+            const auto& dev = *dev_ptr;
+            const bool is_busy =
+                (!bt.busy_device_id.empty() && bt.busy_device_id == dev.id) || bt.radio_busy;
+
+            const bool is_expanded = (owner_->bt_expanded_device_id_ == dev.id);
+            SettingRow r{};
+            r.kind = RowKind::ActionPair;
+            r.exclude_from_unified_width = true;
+            r.row_clickable = true;
+            r.row_expanded = is_expanded;
+            {
+                const std::wstring dev_id = dev.id;
+                r.on_row_click = [this, dev_id]() {
+                    if (!owner_) return;
+                    owner_->bt_expanded_device_id_ =
+                        (owner_->bt_expanded_device_id_ == dev_id) ? std::wstring{} : dev_id;
+                    RebuildRows();
+                };
+            }
+            r.title = dev.name.empty()
+                ? std::wstring(TrZhEn(L"蓝牙设备", L"Bluetooth device"))
+                : dev.name;
+
+            if (dev.is_connected) {
+                r.badge_text = std::wstring(TrZhEn(L"已连接", L"Connected"));
+                r.badge_tone = 1;
+            } else {
+                r.badge_text = std::wstring(TrZhEn(L"已配对", L"Paired"));
+                r.badge_tone = 4;
+            }
+
+            if (!bt.busy_device_id.empty() && bt.busy_device_id == dev.id && !bt.busy_action_text.empty()) {
+                r.subtitle = bt.busy_action_text;
+            } else {
+                std::vector<std::wstring> parts;
+                if (dev.is_connected && dev.audio_profiles != os::BluetoothAudioProfileFlags::None) {
+                    const bool music = os::HasBluetoothAudioProfile(
+                        dev.audio_profiles, os::BluetoothAudioProfileFlags::Music);
+                    const bool voice = os::HasBluetoothAudioProfile(
+                        dev.audio_profiles, os::BluetoothAudioProfileFlags::Voice);
+                    const bool le = os::HasBluetoothAudioProfile(
+                        dev.audio_profiles, os::BluetoothAudioProfileFlags::LeAudio);
+                    std::wstring prof_txt;
+                    if (voice && music) {
+                        prof_txt = std::wstring(TrZhEn(L"语音与音乐", L"Voice & music"));
+                    } else if (music) {
+                        prof_txt = std::wstring(TrZhEn(L"音乐", L"Music"));
+                    } else if (voice) {
+                        prof_txt = std::wstring(TrZhEn(L"语音", L"Voice"));
+                    }
+                    if (le) {
+                        if (!prof_txt.empty()) prof_txt += L" · ";
+                        prof_txt += L"LE Audio";
+                    }
+                    if (!prof_txt.empty()) {
+                        parts.push_back(std::move(prof_txt));
+                    }
+                }
+                if (dev.is_connected) {
+                    if (std::wstring bat_txt = format_bt_battery(dev); !bat_txt.empty()) {
+                        parts.push_back(std::move(bat_txt));
+                    }
+                }
+                if (!dev.com_ports.empty()) {
+                    std::wstring coms;
+                    for (const auto& cp : dev.com_ports) {
+                        if (!coms.empty()) coms += L", ";
+                        coms += cp;
+                    }
+                    parts.push_back(std::move(coms));
+                }
+                if (parts.empty()) {
+                    parts.emplace_back(format_bt_category(dev.category));
+                }
+                for (size_t i = 0; i < parts.size(); ++i) {
+                    if (i > 0) r.subtitle += L" · ";
+                    r.subtitle += parts[i];
+                }
+            }
+            r.height_dip = kCardRowTallHeightDip;
+
+            if (dev.CanManualConnect()) {
+                InlineActionBtn conn_btn{};
+                conn_btn.label = dev.is_connected
+                    ? std::wstring(TrZhEn(L"断开", L"Disconnect"))
+                    : std::wstring(TrZhEn(L"连接", L"Connect"));
+                conn_btn.enabled = !is_busy;
+                const std::wstring dev_id = dev.id;
+                const bool currently_connected = dev.is_connected;
+                conn_btn.on_click = [this, dev_id, currently_connected](const RectI&) {
+                    if (!owner_ || owner_->ctx_.bluetoothService == nullptr) return;
+                    owner_->bt_confirm_unpair_id_.clear();
+                    if (currently_connected) {
+                        owner_->ctx_.bluetoothService->DisconnectDeviceAsync(dev_id);
+                    } else {
+                        owner_->ctx_.bluetoothService->ConnectDeviceAsync(dev_id);
+                    }
+                };
+                r.buttons.push_back(std::move(conn_btn));
+            }
+
+            {
+                const bool confirming = (owner_->bt_confirm_unpair_id_ == dev.id);
+                InlineActionBtn rem_btn{};
+                rem_btn.label = confirming
+                    ? std::wstring(TrZhEn(L"确认移除", L"Confirm"))
+                    : std::wstring(TrZhEn(L"移除", L"Remove"));
+                rem_btn.icon = confirming ? core::FluentIconGlyph::Delete : core::FluentIconGlyph::None;
+                rem_btn.danger = confirming;
+                rem_btn.enabled = !is_busy;
+                const std::wstring dev_id = dev.id;
+                rem_btn.on_click = [this, dev_id, confirming](const RectI&) {
+                    if (!owner_ || owner_->ctx_.bluetoothService == nullptr) return;
+                    if (!confirming) {
+                        owner_->bt_confirm_unpair_id_ = dev_id;
+                        RebuildRows();
+                    } else {
+                        owner_->bt_confirm_unpair_id_.clear();
+                        owner_->ctx_.bluetoothService->UnpairDeviceAsync(dev_id);
+                    }
+                };
+                r.buttons.push_back(std::move(rem_btn));
+            }
+
+            rows_.push_back(std::move(r));
+
+            if (is_expanded) {
+                SettingRow grid{};
+                grid.kind = RowKind::SpecGrid;
+                grid.is_child_row = true;
+                grid.spec_single_column = true;
+
+                grid.spec_fields.push_back(SpecField{
+                    std::wstring(TrZhEn(L"设备类别", L"Category")),
+                    std::wstring(format_bt_category(dev.category)),
+                    false});
+                grid.spec_fields.push_back(SpecField{
+                    std::wstring(TrZhEn(L"连接状态", L"Status")),
+                    std::wstring(dev.is_connected ? TrZhEn(L"已连接", L"Connected")
+                                                  : TrZhEn(L"已配对", L"Paired")),
+                    false});
+
+                std::wstring_view mode_lbl;
+                if (dev.has_classic && dev.has_ble) {
+                    mode_lbl = TrZhEn(L"双模 (经典 + BLE)", L"Dual mode (Classic + BLE)");
+                } else if (dev.is_ble_only || (dev.has_ble && !dev.has_classic)) {
+                    mode_lbl = TrZhEn(L"低功耗蓝牙 (BLE)", L"Bluetooth LE");
+                } else {
+                    mode_lbl = TrZhEn(L"经典蓝牙", L"Classic Bluetooth");
+                }
+                grid.spec_fields.push_back(SpecField{
+                    std::wstring(TrZhEn(L"连接模式", L"Mode")),
+                    std::wstring(mode_lbl),
+                    false});
+
+                if (dev.address != 0) {
+                    grid.spec_fields.push_back(SpecField{
+                        std::wstring(TrZhEn(L"蓝牙地址", L"Bluetooth address")),
+                        std::format(
+                            L"{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                            static_cast<unsigned>((dev.address >> 40) & 0xFFULL),
+                            static_cast<unsigned>((dev.address >> 32) & 0xFFULL),
+                            static_cast<unsigned>((dev.address >> 24) & 0xFFULL),
+                            static_cast<unsigned>((dev.address >> 16) & 0xFFULL),
+                            static_cast<unsigned>((dev.address >> 8) & 0xFFULL),
+                            static_cast<unsigned>(dev.address & 0xFFULL)),
+                        false});
+                }
+
+                if (dev.is_connected && dev.audio_profiles != os::BluetoothAudioProfileFlags::None) {
+                    const bool music = os::HasBluetoothAudioProfile(
+                        dev.audio_profiles, os::BluetoothAudioProfileFlags::Music);
+                    const bool voice = os::HasBluetoothAudioProfile(
+                        dev.audio_profiles, os::BluetoothAudioProfileFlags::Voice);
+                    const bool le = os::HasBluetoothAudioProfile(
+                        dev.audio_profiles, os::BluetoothAudioProfileFlags::LeAudio);
+                    std::wstring ap;
+                    if (voice && music) ap = std::wstring(TrZhEn(L"语音与音乐", L"Voice & music"));
+                    else if (music) ap = std::wstring(TrZhEn(L"音乐", L"Music"));
+                    else if (voice) ap = std::wstring(TrZhEn(L"语音", L"Voice"));
+                    if (le) {
+                        if (!ap.empty()) ap += L" · ";
+                        ap += L"LE Audio";
+                    }
+                    if (!ap.empty()) {
+                        grid.spec_fields.push_back(SpecField{
+                            std::wstring(TrZhEn(L"音频通道", L"Audio profiles")),
+                            std::move(ap),
+                            false});
+                    }
+                }
+
+                if (dev.batteries.size() > 1) {
+                    for (const auto& b : dev.batteries) {
+                        std::wstring_view role_lbl;
+                        switch (b.role) {
+                            case os::BluetoothBatteryRole::Left:          role_lbl = TrZhEn(L"左耳电量", L"Left battery"); break;
+                            case os::BluetoothBatteryRole::Right:         role_lbl = TrZhEn(L"右耳电量", L"Right battery"); break;
+                            case os::BluetoothBatteryRole::Case:          role_lbl = TrZhEn(L"充电盒电量", L"Case battery"); break;
+                            case os::BluetoothBatteryRole::Supplementary: role_lbl = TrZhEn(L"副电池", L"Aux battery"); break;
+                            case os::BluetoothBatteryRole::Internal:      role_lbl = TrZhEn(L"机身电量", L"Main battery"); break;
+                            case os::BluetoothBatteryRole::Custom:
+                                role_lbl = b.custom_label.empty() ? TrZhEn(L"电量", L"Battery") : std::wstring_view(b.custom_label);
+                                break;
+                            default:                                      role_lbl = TrZhEn(L"电量", L"Battery"); break;
+                        }
+                        std::wstring val = std::format(L"{}%", static_cast<unsigned>(b.percent));
+                        if (b.charging == os::BluetoothChargingState::Charging) {
+                            val += TrZhEn(L" (充电中)", L" (Charging)");
+                        }
+                        grid.spec_fields.push_back(SpecField{std::wstring(role_lbl), std::move(val), false});
+                    }
+                } else if (const auto pct = dev.ResolveSummaryBatteryPercent(); pct.has_value()) {
+                    std::wstring val = std::format(L"{}%", static_cast<unsigned>(*pct));
+                    if (dev.IsAnyBatteryCharging()) {
+                        val += TrZhEn(L" (充电中)", L" (Charging)");
+                    }
+                    grid.spec_fields.push_back(SpecField{
+                        std::wstring(TrZhEn(L"电量", L"Battery")),
+                        std::move(val),
+                        false});
+                }
+
+                if (!dev.com_ports.empty()) {
+                    std::wstring coms;
+                    for (const auto& cp : dev.com_ports) {
+                        if (!coms.empty()) coms += L", ";
+                        coms += cp;
+                    }
+                    grid.spec_fields.push_back(SpecField{
+                        std::wstring(TrZhEn(L"虚拟串口", L"Serial port")),
+                        std::move(coms),
+                        false});
+                }
+
+                std::wstring all_text;
+                all_text += std::format(L"{}: {}\r\n", TrZhEn(L"设备名称", L"Device name"),
+                    dev.name.empty() ? std::wstring(TrZhEn(L"蓝牙设备", L"Bluetooth device")) : dev.name);
+                for (const auto& f : grid.spec_fields) {
+                    all_text += std::format(L"{}: {}\r\n", f.label, f.value);
+                }
+                InlineActionBtn copy_all{};
+                copy_all.label = std::wstring(TrZhEn(L"复制全部", L"Copy all"));
+                copy_all.icon = core::FluentIconGlyph::Copy;
+                copy_all.on_click = [this, all_text](const RectI&) {
+                    if (owner_) {
+                        owner_->CopyTextToClipboardWithToast(
+                            all_text, std::wstring(TrZhEn(L"设备属性", L"Device properties")));
+                    }
+                };
+                grid.buttons.push_back(std::move(copy_all));
+
+                rows_.push_back(std::move(grid));
+            }
+        }
+    }
+
+    void BuildLanguageAndInputSection() {
+        if (!owner_->system_power_snapshots_loaded_ && owner_->input_snapshot_.enabled_profiles.empty()) {
+            owner_->input_snapshot_ = os::QueryInputSettingsSnapshot();
+        }
+        // Windows Input Methods & Keyboards
         {
             std::vector<InlineActionBtn> lang_hdr_btns;
             InlineActionBtn add_kbd_btn{};
@@ -5647,35 +9321,17 @@ private:
             lang_hdr_btns.push_back(std::move(add_kbd_btn));
 
             AddSectionHeader(
-                std::wstring(TrZhEn(L"语言与输入", L"Language & input")),
+                std::wstring(TrZhEn(L"输入法与键盘", L"Input & keyboards")),
                 std::move(lang_hdr_btns));
         }
 
-        // 1. LiteShell Display Language (zh-CN / zh-TW / en-US)
-        {
-            SettingRow r{};
-            r.kind = RowKind::Segmented;
-            r.title = std::wstring(TrZhEn(L"LiteShell 显示语言", L"LiteShell display language"));
-            r.height_dip = kCardRowCompactHeightDip;
-            r.segments = {L"简体中文", L"繁體中文", L"English"};
-            const Language cur_lang = ParseLanguageCode(app_cfg.general.language);
-            r.active_segment = (cur_lang == Language::ZhTW) ? 1 : ((cur_lang == Language::EnUS) ? 2 : 0);
-            r.on_segment_selected = [this](size_t idx) {
-                if (!owner_ || !owner_->ctx_.configCenter) return;
-                auto cfg = owner_->ctx_.configCenter->GetConfig();
-                cfg.general.language = (idx == 1) ? "zh-TW" : ((idx == 2) ? "en-US" : "zh-CN");
-                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
-            };
-            rows_.push_back(std::move(r));
-        }
-
-        // 2. Collapsible Windows Input Methods & Keyboards list
+        // 1. Collapsible Windows Input Methods & Keyboards list
         {
             const auto& inp = owner_->input_snapshot_;
             {
                 SettingRow r{};
                 r.kind = RowKind::Disclosure;
-                r.title = std::wstring(TrZhEn(L"已启用输入法与键盘", L"Enabled input methods"));
+                r.title = std::wstring(TrZhEn(L"已启用的输入法", L"Enabled input methods"));
                 r.subtitle = FormatInputProfilesSummary(inp);
                 r.toggle_on = input_profiles_expanded_;
                 r.height_dip = kCardRowTallHeightDip;
@@ -5815,7 +9471,7 @@ private:
                     r.kind = RowKind::ActionPair;
                     r.is_child_row = true;
                     r.exclude_from_unified_width = true;
-                    r.title = std::wstring(TrZhEn(L"系统输入设置", L"System input dialogs"));
+                    r.title = std::wstring(TrZhEn(L"更多区域与输入设置", L"More language & region settings"));
                     r.height_dip = kCardRowCompactHeightDip;
 
                     InlineActionBtn adv_keys_btn{};
@@ -6185,169 +9841,2142 @@ private:
                 }
             }
         }
+    }
 
-        // Group 3: Configuration, logs & maintenance
-        AddSectionHeader(std::wstring(TrZhEn(L"配置与维护", L"Configuration & maintenance")));
-
-        const std::wstring cfg_dir_str =
-            (owner_->ctx_.configCenter != nullptr)
-                ? owner_->ctx_.configCenter->GetConfigDir().wstring()
-                : std::wstring{};
-
-        // 1. Config Folder
+    void BuildTimeAndLanguageTab() {
+        // Group 1: Date & Time
         {
-            SettingRow r{};
-            r.kind = RowKind::ActionPair;
-            r.title = std::wstring(TrZhEn(L"配置目录", L"Configuration folder"));
-            r.subtitle = cfg_dir_str;
-            r.height_dip = kCardRowTallHeightDip;
+            if (!owner_->datetime_loaded_) {
+                owner_->RefreshDateTimeSnapshot();
+            }
+            const auto& dt = owner_->datetime_snapshot_;
 
-            InlineActionBtn open_dir_btn{};
-            open_dir_btn.label = std::wstring(TrZhEn(L"打开目录", L"Open folder"));
-            open_dir_btn.icon = core::FluentIconGlyph::FolderOpen;
-            open_dir_btn.on_click = [this](const RectI&) {
-                if (owner_) owner_->OpenConfigFolderInFileManager();
-            };
-            r.buttons.push_back(std::move(open_dir_btn));
-            rows_.push_back(std::move(r));
+            std::vector<InlineActionBtn> dt_hdr_btns;
+            {
+                InlineActionBtn dlg_btn{};
+                dlg_btn.label = std::wstring(TrZhEn(L"手动设置", L"Manual settings"));
+                dlg_btn.icon = core::FluentIconGlyph::Clock;
+                dlg_btn.on_click = [](const RectI&) {
+                    os::LaunchLegacyDateTimeDialog();
+                };
+                dt_hdr_btns.push_back(std::move(dlg_btn));
+            }
+            AddSectionHeader(std::wstring(TrZhEn(L"日期与时间", L"Date & time")), std::move(dt_hdr_btns));
+
+            // 1. Time zone
+            {
+                SettingRow r{};
+                r.kind = RowKind::Dropdown;
+                r.title = std::wstring(TrZhEn(L"时区", L"Time zone"));
+                r.height_dip = kCardRowCompactHeightDip;
+
+                InlineActionBtn combo{};
+                combo.label = dt.current_tz_display;
+                combo.dropdown_chevron = true;
+                combo.min_width_dip = 220.0f;
+                combo.enabled = !dt.time_zones.empty();
+                combo.on_click = [this](const RectI& anchor_px) {
+                    ShowTimeZoneDropdownMenu(anchor_px);
+                };
+                r.buttons.push_back(std::move(combo));
+                rows_.push_back(std::move(r));
+            }
+
+            // 2. Auto DST (only when current timezone supports DST)
+            if (dt.current_tz_supports_dst) {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.title = std::wstring(TrZhEn(L"自动调整夏令时", L"Adjust for daylight saving time"));
+                r.height_dip = kCardRowCompactHeightDip;
+                r.toggle_on = dt.auto_dst_enabled;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_) return;
+                    std::wstring err;
+                    if (!os::SetTimeZoneByKey(owner_->datetime_snapshot_.current_tz_key, on, err)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"夏令时设置更新失败", L"Failed to update daylight saving time")));
+                    }
+                    owner_->datetime_snapshot_ = os::QueryDateTimeSnapshot();
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            // 3. Sync clock now
+            {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.title = std::wstring(TrZhEn(L"同步网络时间", L"Sync clock now"));
+                r.subtitle = I18n::IsEnglish()
+                    ? std::format(L"Time server: {}", dt.ntp_server)
+                    : ZhUiStr(std::format(L"时间服务器：{}", dt.ntp_server));
+                r.height_dip = kCardRowTallHeightDip;
+
+                InlineActionBtn sync_btn{};
+                sync_btn.label = owner_->datetime_syncing_
+                    ? std::wstring(TrZhEn(L"同步中...", L"Syncing..."))
+                    : std::wstring(TrZhEn(L"立即同步", L"Sync now"));
+                sync_btn.icon = core::FluentIconGlyph::Refresh;
+                sync_btn.enabled = !owner_->datetime_syncing_;
+                sync_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->SyncSystemTimeAsync();
+                };
+                r.buttons.push_back(std::move(sync_btn));
+                rows_.push_back(std::move(r));
+            }
         }
 
-        // 2. Restore Default Settings
-        {
-            SettingRow r{};
-            r.kind = RowKind::ActionPair;
-            r.title = std::wstring(TrZhEn(L"恢复默认配置", L"Restore default settings"));
-            r.subtitle = std::wstring(TrZhEn(
-                L"保留壁纸与固定项",
-                L"Keeps wallpaper and pinned items"));
-            r.height_dip = kCardRowTallHeightDip;
+        // Group 2: Windows Input & Keyboards
+        BuildLanguageAndInputSection();
+    }
 
-            InlineActionBtn reset_btn{};
-            reset_btn.label = std::wstring(TrZhEn(L"恢复默认", L"Reset"));
-            reset_btn.icon = core::FluentIconGlyph::History;
-            reset_btn.on_click = [this](const RectI&) {
-                if (owner_) {
-                    SetColorPickerInputsVisible(false);
-                    owner_->active_modal_ = OverlayModalKind::RestoreDefaultsConfirm;
-                    Invalidate();
+    void BuildNetworkTab() {
+        if (!owner_->radio_snapshot_loaded_) {
+            owner_->EnsureRadioNetworkLoaded();
+        }
+        if (!owner_->proxy_loaded_) {
+            owner_->RefreshProxySnapshot();
+        }
+        if (!owner_->vpn_loaded_) {
+            owner_->RefreshVpnEntriesAsync();
+        }
+        const auto& net = owner_->radio_snapshot_;
+        const auto& px = owner_->proxy_snapshot_;
+
+        auto append_ip_dns_edit_card = [&]() {
+            SettingRow card{};
+            card.kind = RowKind::AdapterIpDnsEditCard;
+            card.is_child_row = true;
+
+            InlineActionBtn dhcp_btn{};
+            dhcp_btn.label = std::wstring(TrZhEn(L"自动 (DHCP)", L"Automatic (DHCP)"));
+            dhcp_btn.accent = owner_->net_edit_dhcp_;
+            dhcp_btn.enabled = !owner_->net_edit_busy_;
+            dhcp_btn.on_click = [this](const RectI&) {
+                if (!owner_) return;
+                if (net_edit_f1_) net_edit_f1_->CancelActiveImeComposition();
+                if (net_edit_f2_) net_edit_f2_->CancelActiveImeComposition();
+                if (net_edit_f3_) net_edit_f3_->CancelActiveImeComposition();
+                owner_->net_edit_dhcp_ = true;
+                owner_->net_edit_error_.clear();
+                RebuildRows();
+            };
+            card.buttons.push_back(std::move(dhcp_btn));
+
+            InlineActionBtn manual_btn{};
+            manual_btn.label = std::wstring(TrZhEn(L"手动", L"Manual"));
+            manual_btn.accent = !owner_->net_edit_dhcp_;
+            manual_btn.enabled = !owner_->net_edit_busy_;
+            manual_btn.on_click = [this](const RectI&) {
+                if (!owner_) return;
+                owner_->net_edit_dhcp_ = false;
+                owner_->net_edit_error_.clear();
+                RebuildRows();
+                if (net_edit_f1_ && net_adv_edit_host_ && net_adv_edit_host_->IsVisible()) {
+                    net_edit_f1_->RequestFocus();
                 }
             };
-            r.buttons.push_back(std::move(reset_btn));
-            rows_.push_back(std::move(r));
+            card.buttons.push_back(std::move(manual_btn));
+
+            InlineActionBtn cancel_btn{};
+            cancel_btn.label = std::wstring(Tr(StringId::RunDialogCancel));
+            cancel_btn.enabled = !owner_->net_edit_busy_;
+            cancel_btn.on_click = [this](const RectI&) {
+                ExitNetIpDnsEditMode();
+            };
+            card.buttons.push_back(std::move(cancel_btn));
+
+            InlineActionBtn save_btn{};
+            save_btn.label = owner_->net_edit_busy_
+                ? std::wstring(TrZhEn(L"保存中...", L"Saving..."))
+                : std::wstring(TrZhEn(L"保存", L"Save"));
+            save_btn.icon = core::FluentIconGlyph::ShieldAdmin;
+            save_btn.accent = true;
+            save_btn.enabled = !owner_->net_edit_busy_;
+            save_btn.on_click = [this](const RectI&) {
+                CommitNetIpDnsEdit();
+            };
+            card.buttons.push_back(std::move(save_btn));
+            rows_.push_back(std::move(card));
+        };
+
+        auto append_ip_dns_rows = [&](const os::AdapterNetDetails& ad_det, bool is_wifi) {
+            if (!ad_det.valid || ad_det.if_index == 0) {
+                return;
+            }
+            const bool editing_this_ip =
+                (owner_->net_edit_mode_ == SettingsDialogWindow::NetEditMode::Ip &&
+                 owner_->net_edit_adapter_guid_ == ad_det.adapter_guid);
+            const bool editing_this_dns =
+                (owner_->net_edit_mode_ == SettingsDialogWindow::NetEditMode::Dns &&
+                 owner_->net_edit_adapter_guid_ == ad_det.adapter_guid);
+
+            // IP assignment row
+            {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.is_child_row = true;
+                r.requires_elevation = true;
+                r.title = std::wstring(TrZhEn(L"IP 分配", L"IP assignment"));
+                if (ad_det.ipv4_dhcp_enabled) {
+                    r.subtitle = std::wstring(TrZhEn(L"自动 (DHCP)", L"Automatic (DHCP)"));
+                } else {
+                    r.subtitle = ad_det.ipv4_address.empty()
+                        ? std::wstring(TrZhEn(L"手动", L"Manual"))
+                        : std::format(L"{} · {}", TrZhEn(L"手动", L"Manual"), ad_det.ipv4_address);
+                }
+                r.height_dip = kCardRowTallHeightDip;
+                InlineActionBtn edit_btn{};
+                edit_btn.label = editing_this_ip
+                    ? std::wstring(Tr(StringId::RunDialogCancel))
+                    : std::wstring(TrZhEn(L"编辑", L"Edit"));
+                edit_btn.icon = editing_this_ip ? core::FluentIconGlyph::None : core::FluentIconGlyph::Rename;
+                edit_btn.enabled = !owner_->net_edit_busy_;
+                const os::AdapterNetDetails det_copy = ad_det;
+                edit_btn.on_click = [this, det_copy, is_wifi, editing_this_ip](const RectI&) {
+                    if (editing_this_ip) {
+                        ExitNetIpDnsEditMode();
+                    } else {
+                        EnterNetIpDnsEditMode(SettingsDialogWindow::NetEditMode::Ip, det_copy, is_wifi);
+                    }
+                };
+                r.buttons.push_back(std::move(edit_btn));
+                rows_.push_back(std::move(r));
+                if (editing_this_ip) {
+                    append_ip_dns_edit_card();
+                }
+            }
+
+            // DNS server assignment row
+            {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.is_child_row = true;
+                r.requires_elevation = true;
+                r.title = std::wstring(TrZhEn(L"DNS 服务器", L"DNS server assignment"));
+                if (ad_det.dns_dhcp_enabled) {
+                    r.subtitle = std::wstring(TrZhEn(L"自动 (DHCP)", L"Automatic (DHCP)"));
+                } else {
+                    r.subtitle = ad_det.dns_primary.empty()
+                        ? std::wstring(TrZhEn(L"手动", L"Manual"))
+                        : std::format(L"{} · {}", TrZhEn(L"手动", L"Manual"), ad_det.dns_primary);
+                }
+                r.height_dip = kCardRowTallHeightDip;
+                InlineActionBtn edit_btn{};
+                edit_btn.label = editing_this_dns
+                    ? std::wstring(Tr(StringId::RunDialogCancel))
+                    : std::wstring(TrZhEn(L"编辑", L"Edit"));
+                edit_btn.icon = editing_this_dns ? core::FluentIconGlyph::None : core::FluentIconGlyph::Rename;
+                edit_btn.enabled = !owner_->net_edit_busy_;
+                const os::AdapterNetDetails det_copy = ad_det;
+                edit_btn.on_click = [this, det_copy, is_wifi, editing_this_dns](const RectI&) {
+                    if (editing_this_dns) {
+                        ExitNetIpDnsEditMode();
+                    } else {
+                        EnterNetIpDnsEditMode(SettingsDialogWindow::NetEditMode::Dns, det_copy, is_wifi);
+                    }
+                };
+                r.buttons.push_back(std::move(edit_btn));
+                rows_.push_back(std::move(r));
+                if (editing_this_dns) {
+                    append_ip_dns_edit_card();
+                }
+            }
+        };
+
+        // Group 1: Network status & active/disabled adapters + Airplane mode
+        {
+            std::vector<InlineActionBtn> status_hdr_btns;
+            {
+                InlineActionBtn ref_btn{};
+                ref_btn.label = std::wstring(TrZhEn(L"刷新", L"Refresh"));
+                ref_btn.icon = core::FluentIconGlyph::Refresh;
+                ref_btn.on_click = [this](const RectI&) {
+                    if (!owner_) return;
+                    owner_->RefreshProxySnapshot();
+                    owner_->RefreshVpnEntriesAsync();
+                    if (!owner_->expanded_adapter_guid_.empty()) {
+                        owner_->RefreshAdapterDetailsAsync(owner_->expanded_adapter_guid_, true);
+                    }
+                    if (owner_->ctx_.radioService != nullptr) {
+                        owner_->ctx_.radioService->RequestRefreshAsync();
+                        if (owner_->radio_snapshot_.wlan_connected) {
+                            owner_->ctx_.radioService->RefreshConnectionDetailsAsync();
+                        }
+                    }
+                    RebuildRows();
+                };
+                status_hdr_btns.push_back(std::move(ref_btn));
+
+                InlineActionBtn more_btn{};
+                more_btn.label = std::wstring(TrZhEn(L"更多", L"More"));
+                more_btn.icon = core::FluentIconGlyph::OpenInNewWindow;
+                more_btn.on_click = [](const RectI&) {
+                    os::LaunchNetworkConnectionsDialog();
+                };
+                status_hdr_btns.push_back(std::move(more_btn));
+            }
+            AddSectionHeader(std::wstring(TrZhEn(L"网络状态", L"Network status")), std::move(status_hdr_btns));
+
+            // 1. Standalone list of connected & disabled network adapters (Ethernet, WLAN(SSID), tun0, etc.)
+            if (net.airplane_mode_enabled && net.network_adapters.empty()) {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.exclude_from_unified_width = true;
+                r.title = std::wstring(TrZhEn(L"飞行模式已开启", L"Airplane mode is on"));
+                r.badge_text = std::wstring(TrZhEn(L"飞行模式", L"Airplane mode"));
+                r.badge_tone = 2;
+                r.subtitle = std::wstring(TrZhEn(
+                    L"无线通信已关闭",
+                    L"Wireless communications are turned off"));
+                r.height_dip = kCardRowTallHeightDip;
+                rows_.push_back(std::move(r));
+            } else if (net.network_adapters.empty()) {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.exclude_from_unified_width = true;
+                r.title = std::wstring(TrZhEn(L"未连接网络", L"Not connected"));
+                r.badge_text = std::wstring(TrZhEn(L"离线", L"Offline"));
+                r.badge_tone = 4;
+                r.subtitle = std::wstring(TrZhEn(
+                    L"未检测到已连接的网络适配器",
+                    L"No connected network adapters detected"));
+                r.height_dip = kCardRowTallHeightDip;
+                rows_.push_back(std::move(r));
+            } else {
+                for (const auto& ad : net.network_adapters) {
+                    SettingRow r{};
+                    r.kind = RowKind::ActionPair;
+                    r.exclude_from_unified_width = true;
+
+                    if (ad.kind == os::NetworkAdapterKind::Wifi && ad.is_connected && !net.wlan_ssid.empty()) {
+                        r.title = std::format(L"{} ({})", ad.alias, net.wlan_ssid);
+                    } else {
+                        r.title = ad.alias;
+                    }
+
+                    if (!ad.admin_enabled) {
+                        r.badge_text = std::wstring(TrZhEn(L"已禁用", L"Disabled"));
+                        r.badge_tone = 4;
+                    } else if (!ad.is_connected) {
+                        if (ad.kind == os::NetworkAdapterKind::Wifi && !net.wlan_enabled) {
+                            r.badge_text = std::wstring(TrZhEn(L"已关闭", L"Off"));
+                        } else {
+                            r.badge_text = std::wstring(TrZhEn(L"未连接", L"Disconnected"));
+                        }
+                        r.badge_tone = 4;
+                    } else if (ad.has_internet) {
+                        r.badge_text = std::wstring(TrZhEn(L"已连接", L"Connected"));
+                        r.badge_tone = 1;
+                    } else {
+                        r.badge_text = std::wstring(TrZhEn(L"无 Internet", L"No Internet"));
+                        r.badge_tone = 2;
+                    }
+
+                    const bool is_busy = (!owner_->adapter_busy_alias_.empty() &&
+                                          owner_->adapter_busy_alias_ == ad.alias);
+                    if (is_busy) {
+                        r.subtitle = ad.admin_enabled
+                            ? std::wstring(TrZhEn(L"正在禁用适配器...", L"Disabling adapter..."))
+                            : std::wstring(TrZhEn(L"正在启用适配器...", L"Enabling adapter..."));
+                    } else if (!ad.admin_enabled) {
+                        r.subtitle = !ad.description.empty()
+                            ? ad.description
+                            : std::wstring(TrZhEn(L"网络适配器已禁用", L"Adapter is disabled"));
+                    } else if (!ad.is_connected) {
+                        if (!ad.description.empty()) {
+                            r.subtitle = ad.description;
+                        } else if (ad.kind == os::NetworkAdapterKind::Wifi && !net.wlan_enabled) {
+                            r.subtitle = std::wstring(TrZhEn(L"WLAN 已关闭", L"WLAN is turned off"));
+                        } else {
+                            r.subtitle = std::wstring(TrZhEn(L"未连接网络", L"Not connected"));
+                        }
+                    } else {
+                        std::vector<std::wstring> parts;
+                        if (!ad.ipv4_address.empty()) {
+                            parts.push_back(ad.ipv4_address);
+                        }
+                        if (ad.link_speed_mbps > 0 && ad.kind != os::NetworkAdapterKind::VirtualTun) {
+                            if (ad.link_speed_mbps >= 1000 && (ad.link_speed_mbps % 1000) == 0) {
+                                parts.push_back(std::format(L"{} Gbps", ad.link_speed_mbps / 1000));
+                            } else {
+                                parts.push_back(std::format(L"{} Mbps", ad.link_speed_mbps));
+                            }
+                        }
+                        if (parts.empty() && !ad.description.empty()) {
+                            parts.push_back(ad.description);
+                        }
+                        for (size_t i = 0; i < parts.size(); ++i) {
+                            if (i > 0) r.subtitle += L" · ";
+                            r.subtitle += parts[i];
+                        }
+                    }
+                    r.height_dip = r.subtitle.empty() ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
+
+                    InlineActionBtn toggle_btn{};
+                    toggle_btn.label = ad.admin_enabled
+                        ? std::wstring(TrZhEn(L"禁用", L"Disable"))
+                        : std::wstring(TrZhEn(L"启用", L"Enable"));
+                    toggle_btn.icon = core::FluentIconGlyph::ShieldAdmin;
+                    toggle_btn.enabled = owner_->adapter_busy_alias_.empty();
+                    const std::wstring alias_copy = ad.alias;
+                    const bool want_enable = !ad.admin_enabled;
+                    toggle_btn.on_click = [this, alias_copy, want_enable](const RectI&) {
+                        if (owner_) {
+                            owner_->RequestToggleNetworkAdapter(alias_copy, want_enable);
+                        }
+                    };
+                    r.buttons.push_back(std::move(toggle_btn));
+
+                    const bool can_expand =
+                        (ad.admin_enabled && ad.is_connected && !ad.adapter_guid.empty());
+                    const bool is_expanded =
+                        can_expand &&
+                        (!owner_->expanded_adapter_guid_.empty() &&
+                         owner_->expanded_adapter_guid_ == ad.adapter_guid);
+                    if (can_expand) {
+                        r.row_clickable = true;
+                        r.row_expanded = is_expanded;
+                        const std::wstring guid_copy = ad.adapter_guid;
+                        const bool is_wifi_ad = (ad.kind == os::NetworkAdapterKind::Wifi);
+                        r.on_row_click = [this, guid_copy, is_wifi_ad]() {
+                            if (!owner_) return;
+                            if (owner_->expanded_adapter_guid_ == guid_copy) {
+                                owner_->expanded_adapter_guid_.clear();
+                                if (owner_->net_edit_mode_ != SettingsDialogWindow::NetEditMode::None &&
+                                    !owner_->net_edit_busy_) {
+                                    ExitNetIpDnsEditMode(false);
+                                }
+                            } else {
+                                if (owner_->net_edit_mode_ != SettingsDialogWindow::NetEditMode::None &&
+                                    owner_->net_edit_adapter_guid_ != guid_copy &&
+                                    !owner_->net_edit_busy_) {
+                                    ExitNetIpDnsEditMode(false);
+                                }
+                                owner_->expanded_adapter_guid_ = guid_copy;
+                                owner_->RefreshAdapterDetailsAsync(guid_copy, false);
+                                if (is_wifi_ad && owner_->ctx_.radioService != nullptr) {
+                                    owner_->ctx_.radioService->RefreshConnectionDetailsAsync();
+                                }
+                            }
+                            RebuildRows();
+                        };
+                    } else {
+                        r.reserve_chevron_indent = true;
+                    }
+                    rows_.push_back(std::move(r));
+
+                    if (is_expanded) {
+                        const auto& ed = owner_->expanded_adapter_details_;
+                        const bool has_ed = (ed.valid && ed.adapter_guid == ad.adapter_guid);
+                        const bool is_loading = (!has_ed && owner_->adapter_details_inflight_guid_ == ad.adapter_guid);
+
+                        if (ad.kind == os::NetworkAdapterKind::Wifi) {
+                            const auto& wd = net.wifi_connection_details;
+                            const bool has_wd =
+                                net.wlan_connected &&
+                                (wd.adapter_guid.empty() || wd.adapter_guid == ad.adapter_guid);
+                            const auto cat = (has_wd && wd.network_category != os::WifiNetworkCategory::Unknown)
+                                ? wd.network_category
+                                : (has_ed ? ed.network_category : os::WifiNetworkCategory::Unknown);
+
+                            if (cat == os::WifiNetworkCategory::Public || cat == os::WifiNetworkCategory::Private) {
+                                SettingRow cr{};
+                                cr.kind = RowKind::Segmented;
+                                cr.is_child_row = true;
+                                cr.requires_elevation = true;
+                                cr.title = std::wstring(TrZhEn(L"网络配置文件类型", L"Network profile type"));
+                                cr.subtitle = std::wstring(TrZhEn(
+                                    L"专用网络允许局域网设备发现此电脑",
+                                    L"Private networks allow other devices on the LAN to discover this PC"));
+                                cr.height_dip = kCardRowTallHeightDip;
+                                cr.segments = {
+                                    std::wstring(TrZhEn(L"公用", L"Public")),
+                                    std::wstring(TrZhEn(L"专用", L"Private")),
+                                };
+                                cr.active_segment = (cat == os::WifiNetworkCategory::Private) ? 1u : 0u;
+                                cr.enabled = !owner_->net_category_busy_;
+                                const std::wstring guid_copy = ad.adapter_guid;
+                                cr.on_segment_selected = [this, guid_copy](size_t idx) {
+                                    if (!owner_) return;
+                                    const auto target = (idx == 1u)
+                                        ? os::WifiNetworkCategory::Private
+                                        : os::WifiNetworkCategory::Public;
+                                    owner_->RequestSetAdapterNetworkCategory(guid_copy, target);
+                                };
+                                rows_.push_back(std::move(cr));
+                            }
+
+                            if (has_wd && !wd.profile_name.empty()) {
+                                SettingRow mr{};
+                                mr.kind = RowKind::Toggle;
+                                mr.is_child_row = true;
+                                mr.requires_elevation = true;
+                                mr.title = std::wstring(TrZhEn(L"按流量计费的连接", L"Metered connection"));
+                                mr.subtitle = std::wstring(TrZhEn(
+                                    L"限制部分后台下载以节省流量",
+                                    L"Limit background downloads to help save data"));
+                                mr.height_dip = kCardRowTallHeightDip;
+                                mr.toggle_on = wd.is_metered;
+                                const std::wstring prof_name = wd.profile_name;
+                                const std::wstring guid_copy = ad.adapter_guid;
+                                mr.on_toggle = [this, prof_name, guid_copy](bool on) {
+                                    if (!owner_ || owner_->ctx_.radioService == nullptr || prof_name.empty()) return;
+                                    owner_->ctx_.radioService->SetWifiMeteredAsync(prof_name, on, guid_copy);
+                                };
+                                rows_.push_back(std::move(mr));
+                            }
+
+                            if (has_ed) {
+                                append_ip_dns_rows(ed, true);
+                            }
+
+                            SettingRow grid{};
+                            grid.kind = RowKind::SpecGrid;
+                            grid.is_child_row = true;
+                            grid.spec_single_column = true;
+
+                            if (has_wd) {
+                                std::wstring proto_band;
+                                if (!wd.protocol_text.empty()) proto_band = wd.protocol_text;
+                                if (!wd.band_text.empty()) {
+                                    if (!proto_band.empty()) proto_band += L" · ";
+                                    proto_band += wd.band_text;
+                                }
+                                if (wd.channel > 0) {
+                                    proto_band += I18n::IsEnglish()
+                                        ? std::format(L" (Ch {})", wd.channel)
+                                        : ZhUiStr(std::format(L"（信道 {}）", wd.channel));
+                                }
+                                if (!proto_band.empty()) {
+                                    grid.spec_fields.push_back(SpecField{
+                                        std::wstring(TrZhEn(L"协议与频段", L"Protocol & band")),
+                                        std::move(proto_band),
+                                        false});
+                                }
+                                if (wd.rx_rate_mbps > 0 || wd.tx_rate_mbps > 0) {
+                                    grid.spec_fields.push_back(SpecField{
+                                        std::wstring(TrZhEn(L"链接速度（接收/传输）", L"Link speed (Rx/Tx)")),
+                                        std::format(L"{} / {} Mbps", wd.rx_rate_mbps, wd.tx_rate_mbps),
+                                        false});
+                                }
+                                if (!wd.security_text.empty()) {
+                                    grid.spec_fields.push_back(SpecField{
+                                        std::wstring(TrZhEn(L"安全类型", L"Security")),
+                                        wd.security_text,
+                                        false});
+                                }
+                            }
+                            const std::wstring ipv4_val = (has_ed && !ed.ipv4_address.empty())
+                                ? ed.ipv4_address
+                                : (has_wd ? wd.ipv4_address : ad.ipv4_address);
+                            const std::wstring mask_val = has_ed ? ed.ipv4_subnet_mask : std::wstring{};
+                            const std::wstring gw_val = (has_ed && !ed.ipv4_gateway.empty())
+                                ? ed.ipv4_gateway
+                                : (has_wd ? wd.gateway : std::wstring{});
+                            const std::wstring ipv6_val = (has_ed && !ed.ipv6_address.empty())
+                                ? ed.ipv6_address
+                                : (has_wd ? wd.ipv6_address : std::wstring{});
+                            const std::wstring dns_val = (has_ed && !ed.dns_display.empty())
+                                ? ed.dns_display
+                                : (has_wd ? wd.dns_servers : std::wstring{});
+                            const std::wstring mac_val = (has_ed && !ed.mac_address.empty())
+                                ? ed.mac_address
+                                : (has_wd ? wd.mac_address : std::wstring{});
+
+                            if (!ipv4_val.empty()) {
+                                grid.spec_fields.push_back(SpecField{L"IPv4", ipv4_val, false});
+                            }
+                            if (!mask_val.empty()) {
+                                grid.spec_fields.push_back(SpecField{
+                                    std::wstring(TrZhEn(L"子网掩码", L"Subnet mask")), mask_val, false});
+                            }
+                            if (!gw_val.empty()) {
+                                grid.spec_fields.push_back(SpecField{
+                                    std::wstring(TrZhEn(L"默认网关", L"Gateway")), gw_val, false});
+                            }
+                            if (!ipv6_val.empty()) {
+                                grid.spec_fields.push_back(SpecField{L"IPv6", ipv6_val, false});
+                            }
+                            if (!dns_val.empty()) {
+                                grid.spec_fields.push_back(SpecField{L"DNS", dns_val, false});
+                            }
+                            if (!mac_val.empty()) {
+                                grid.spec_fields.push_back(SpecField{
+                                    std::wstring(TrZhEn(L"物理地址 (MAC)", L"MAC address")), mac_val, false});
+                            }
+                            if (!grid.spec_fields.empty()) {
+                                std::wstring all_text;
+                                if (!net.wlan_ssid.empty()) {
+                                    all_text += std::format(L"SSID: {}\r\n", net.wlan_ssid);
+                                }
+                                for (const auto& f : grid.spec_fields) {
+                                    all_text += std::format(L"{}: {}\r\n", f.label, f.value);
+                                }
+                                InlineActionBtn copy_all{};
+                                copy_all.label = std::wstring(TrZhEn(L"复制全部", L"Copy all"));
+                                copy_all.icon = core::FluentIconGlyph::Copy;
+                                copy_all.on_click = [this, all_text](const RectI&) {
+                                    if (owner_) {
+                                        owner_->CopyTextToClipboardWithToast(
+                                            all_text, std::wstring(TrZhEn(L"网络属性", L"Network properties")));
+                                    }
+                                };
+                                grid.buttons.push_back(std::move(copy_all));
+                                rows_.push_back(std::move(grid));
+                            } else if (is_loading) {
+                                SettingRow hint{};
+                                hint.kind = RowKind::EmptyHint;
+                                hint.is_child_row = true;
+                                hint.title = std::wstring(TrZhEn(L"正在加载网络属性...", L"Loading network properties..."));
+                                hint.height_dip = 40.0f;
+                                rows_.push_back(std::move(hint));
+                            }
+                        } else if (has_ed) {
+                            const bool is_virtual_tun = (ad.kind == os::NetworkAdapterKind::VirtualTun);
+                            if (!is_virtual_tun) {
+                                // Network profile type (Public / Private — shown only when NLM reports a known non-domain category)
+                                if (ed.network_category == os::WifiNetworkCategory::Public ||
+                                    ed.network_category == os::WifiNetworkCategory::Private) {
+                                    SettingRow cr{};
+                                    cr.kind = RowKind::Segmented;
+                                    cr.is_child_row = true;
+                                    cr.requires_elevation = true;
+                                    cr.title = std::wstring(TrZhEn(L"网络配置文件类型", L"Network profile type"));
+                                    cr.height_dip = kCardRowCompactHeightDip;
+                                    cr.segments = {
+                                        std::wstring(TrZhEn(L"公用", L"Public")),
+                                        std::wstring(TrZhEn(L"专用", L"Private")),
+                                    };
+                                    cr.active_segment = (ed.network_category == os::WifiNetworkCategory::Private) ? 1u : 0u;
+                                    cr.enabled = !owner_->net_category_busy_;
+                                    const std::wstring guid_copy = ed.adapter_guid;
+                                    cr.on_segment_selected = [this, guid_copy](size_t idx) {
+                                        if (!owner_) return;
+                                        const auto target = (idx == 1u)
+                                            ? os::WifiNetworkCategory::Private
+                                            : os::WifiNetworkCategory::Public;
+                                        owner_->RequestSetAdapterNetworkCategory(guid_copy, target);
+                                    };
+                                    rows_.push_back(std::move(cr));
+                                }
+
+                                append_ip_dns_rows(ed, false);
+                            }
+
+                            // Adapter technical details SpecGrid
+                            SettingRow grid{};
+                            grid.kind = RowKind::SpecGrid;
+                            grid.is_child_row = true;
+                            grid.spec_single_column = true;
+                            if (is_virtual_tun && !ed.description.empty() && ed.description != ad.alias) {
+                                grid.spec_fields.push_back(SpecField{
+                                    std::wstring(TrZhEn(L"接口描述", L"Description")), ed.description, false});
+                            }
+                            if (!ed.ipv4_address.empty()) {
+                                grid.spec_fields.push_back(SpecField{L"IPv4", ed.ipv4_address, false});
+                            }
+                            if (!ed.ipv4_subnet_mask.empty()) {
+                                grid.spec_fields.push_back(SpecField{
+                                    std::wstring(TrZhEn(L"子网掩码", L"Subnet mask")), ed.ipv4_subnet_mask, false});
+                            }
+                            if (!ed.ipv4_gateway.empty()) {
+                                grid.spec_fields.push_back(SpecField{
+                                    std::wstring(TrZhEn(L"默认网关", L"Gateway")), ed.ipv4_gateway, false});
+                            }
+                            if (!ed.ipv6_address.empty()) {
+                                grid.spec_fields.push_back(SpecField{L"IPv6", ed.ipv6_address, false});
+                            }
+                            if (!ed.dns_display.empty()) {
+                                grid.spec_fields.push_back(SpecField{L"DNS", ed.dns_display, false});
+                            }
+                            if (!ed.mac_address.empty()) {
+                                grid.spec_fields.push_back(SpecField{
+                                    std::wstring(TrZhEn(L"物理地址 (MAC)", L"MAC address")), ed.mac_address, false});
+                            }
+                            if (!grid.spec_fields.empty()) {
+                                std::wstring all_text = std::format(L"{}\r\n", ad.alias);
+                                for (const auto& f : grid.spec_fields) {
+                                    all_text += std::format(L"{}: {}\r\n", f.label, f.value);
+                                }
+                                InlineActionBtn copy_all{};
+                                copy_all.label = std::wstring(TrZhEn(L"复制全部", L"Copy all"));
+                                copy_all.icon = core::FluentIconGlyph::Copy;
+                                copy_all.on_click = [this, all_text](const RectI&) {
+                                    if (owner_) {
+                                        owner_->CopyTextToClipboardWithToast(
+                                            all_text, std::wstring(TrZhEn(L"网络属性", L"Network properties")));
+                                    }
+                                };
+                                grid.buttons.push_back(std::move(copy_all));
+                                rows_.push_back(std::move(grid));
+                            }
+                        } else if (is_loading) {
+                            SettingRow hint{};
+                            hint.kind = RowKind::EmptyHint;
+                            hint.is_child_row = true;
+                            hint.title = std::wstring(TrZhEn(L"正在加载网络属性...", L"Loading network properties..."));
+                            hint.height_dip = 40.0f;
+                            rows_.push_back(std::move(hint));
+                        }
+                    }
+                }
+            }
         }
 
-        // 3. Log Level (off / error / warn / info / debug)
-        {
-            const LogLevel cur_level = ParseLogLevel(app_cfg.general.log_level);
-            SettingRow r{};
-            r.kind = RowKind::Dropdown;
-            r.title = std::wstring(TrZhEn(L"日志级别", L"Log level"));
-            r.subtitle = std::wstring(TrZhEn(
-                L"单文件上限 1 MB 自动轮转，闲时零写入，修改后立即生效",
-                L"Auto-rotates at 1 MB with zero idle writes; applies immediately"));
-            r.height_dip = kCardRowTallHeightDip;
+        // Group 2: WLAN (only when WLAN adapter is present)
+        if (net.wlan_supported) {
+            std::vector<InlineActionBtn> wlan_hdr_btns;
+            if (net.wlan_enabled && !net.airplane_mode_enabled) {
+                InlineActionBtn scan_btn{};
+                scan_btn.label = net.wifi_scanning
+                    ? std::wstring(TrZhEn(L"扫描中...", L"Scanning..."))
+                    : std::wstring(TrZhEn(L"刷新", L"Refresh"));
+                scan_btn.icon = core::FluentIconGlyph::Refresh;
+                scan_btn.enabled = !net.wifi_scanning;
+                scan_btn.on_click = [this](const RectI&) {
+                    if (!owner_ || owner_->ctx_.radioService == nullptr) return;
+                    owner_->ctx_.radioService->ScanWifiNetworksAsync();
+                };
+                wlan_hdr_btns.push_back(std::move(scan_btn));
+            }
+            AddSectionHeader(L"WLAN", std::move(wlan_hdr_btns));
 
-            InlineActionBtn combo{};
-            combo.label = std::wstring(FormatLogLevelLabel(cur_level)) + L"  \u25BE";
-            combo.on_click = [this, cur_level](const RectI& anchor_px) {
-                ShowLogLevelDropdownMenu(cur_level, anchor_px);
-            };
-            r.buttons.push_back(std::move(combo));
-            rows_.push_back(std::move(r));
+            // 1. WLAN power toggle (click row body to expand inline available networks)
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.row_clickable = net.wlan_enabled;
+                r.row_expanded = net.wlan_enabled && owner_->wifi_networks_expanded_;
+                r.on_row_click = [this]() {
+                    if (!owner_ || !owner_->radio_snapshot_.wlan_enabled) return;
+                    owner_->wifi_networks_expanded_ = !owner_->wifi_networks_expanded_;
+                    if (owner_->wifi_networks_expanded_) {
+                        if (owner_->ctx_.radioService != nullptr) {
+                            owner_->ctx_.radioService->ScanWifiNetworksAsync();
+                        }
+                        RebuildRows();
+                    } else {
+                        owner_->wifi_networks_show_all_ = false;
+                        if (owner_->wifi_connect_mode_ != SettingsDialogWindow::WifiConnectMode::None) {
+                            ExitWifiConnectMode();
+                            return;
+                        }
+                        RebuildRows();
+                    }
+                };
+                r.title = L"WLAN";
+                if (net.wlan_connected && !net.wlan_ssid.empty()) {
+                    r.subtitle = I18n::IsEnglish()
+                        ? std::format(L"Connected to {}", net.wlan_ssid)
+                        : ZhUiStr(std::format(L"已连接到 {}", net.wlan_ssid));
+                } else if (!net.wifi_connecting_ssid.empty()) {
+                    r.subtitle = I18n::IsEnglish()
+                        ? std::format(L"Connecting to {}...", net.wifi_connecting_ssid)
+                        : ZhUiStr(std::format(L"正在连接到 {}...", net.wifi_connecting_ssid));
+                } else if (net.wlan_enabled) {
+                    r.subtitle = std::wstring(TrZhEn(L"已开启，未连接网络", L"On, not connected"));
+                } else {
+                    r.subtitle = std::wstring(TrZhEn(L"已关闭", L"Off"));
+                }
+                r.height_dip = kCardRowTallHeightDip;
+                r.toggle_on = net.wlan_enabled;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_ || owner_->ctx_.radioService == nullptr) return;
+                    if (!on) {
+                        owner_->wifi_networks_expanded_ = false;
+                        owner_->wifi_networks_show_all_ = false;
+                        ExitWifiConnectMode(false);
+                    }
+                    owner_->ctx_.radioService->SetWlanEnabledAsync(on);
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            // 1b. Inline available networks + Hidden network (when WLAN row is expanded)
+            if (net.wlan_enabled && owner_->wifi_networks_expanded_) {
+                auto append_wifi_connect_card = [&](bool is_connecting) {
+                    const auto mode = owner_->wifi_connect_mode_;
+                    SettingRow card{};
+                    card.kind = RowKind::WifiConnectCard;
+                    card.is_child_row = true;
+                    card.checkable = true;
+                    card.checked = owner_->wifi_connect_auto_;
+                    card.enabled = !is_connecting;
+                    card.on_check = [this](bool checked) {
+                        if (!owner_) return;
+                        owner_->wifi_connect_auto_ = checked;
+                        RebuildRows();
+                    };
+
+                    // [0..2] Hidden security pills (Hidden mode only)
+                    if (mode == SettingsDialogWindow::WifiConnectMode::Hidden) {
+                        const std::array<std::pair<os::HiddenWifiSecurity, std::wstring_view>, 3> sec_opts = {{
+                            {os::HiddenWifiSecurity::Wpa2Personal, L"WPA2"},
+                            {os::HiddenWifiSecurity::Wpa3Personal, L"WPA3"},
+                            {os::HiddenWifiSecurity::Open, TrZhEn(L"开放", L"Open")},
+                        }};
+                        for (const auto& [sec_val, sec_lbl] : sec_opts) {
+                            InlineActionBtn sbtn{};
+                            sbtn.label = std::wstring(sec_lbl);
+                            sbtn.accent = (owner_->wifi_hidden_security_ == sec_val);
+                            sbtn.enabled = !is_connecting;
+                            sbtn.on_click = [this, sec_val](const RectI&) {
+                                if (!owner_) return;
+                                owner_->wifi_hidden_security_ = sec_val;
+                                owner_->wifi_connect_error_.clear();
+                                RebuildRows();
+                            };
+                            card.buttons.push_back(std::move(sbtn));
+                        }
+                    }
+
+                    // [n-2] Cancel button
+                    InlineActionBtn cancel_btn{};
+                    cancel_btn.label = std::wstring(TrZhEn(L"取消", L"Cancel"));
+                    cancel_btn.on_click = [this](const RectI&) {
+                        ExitWifiConnectMode();
+                    };
+                    card.buttons.push_back(std::move(cancel_btn));
+
+                    // [n-1] Connect button
+                    InlineActionBtn connect_btn{};
+                    connect_btn.label = is_connecting
+                        ? std::wstring(TrZhEn(L"连接中...", L"Connecting..."))
+                        : std::wstring(TrZhEn(L"连接", L"Connect"));
+                    connect_btn.accent = true;
+                    connect_btn.enabled = !is_connecting;
+                    connect_btn.on_click = [this](const RectI&) {
+                        CommitWifiConnect();
+                    };
+                    card.buttons.push_back(std::move(connect_btn));
+
+                    rows_.push_back(std::move(card));
+                };
+
+                std::vector<const os::WifiNetworkEntry*> sorted_nets;
+                sorted_nets.reserve(net.wifi_networks.size());
+                for (const auto& entry : net.wifi_networks) {
+                    if (!entry.ssid.empty()) {
+                        sorted_nets.push_back(&entry);
+                    }
+                }
+                std::stable_sort(
+                    sorted_nets.begin(),
+                    sorted_nets.end(),
+                    [](const os::WifiNetworkEntry* a, const os::WifiNetworkEntry* b) noexcept {
+                        return a->is_connected && !b->is_connected;
+                    });
+
+                constexpr size_t kWifiPreviewLimit = 5u;
+                const size_t visible_count =
+                    (owner_->wifi_networks_show_all_ || sorted_nets.size() <= kWifiPreviewLimit)
+                        ? sorted_nets.size()
+                        : kWifiPreviewLimit;
+
+                if (sorted_nets.empty()) {
+                    SettingRow hint{};
+                    hint.kind = RowKind::EmptyHint;
+                    hint.is_child_row = true;
+                    hint.title = net.wifi_scanning
+                        ? std::wstring(TrZhEn(L"正在扫描可用网络...", L"Scanning for networks..."))
+                        : std::wstring(TrZhEn(L"未发现可用网络", L"No available networks found"));
+                    hint.height_dip = 42.0f;
+                    rows_.push_back(std::move(hint));
+                } else {
+                    for (size_t ni = 0; ni < visible_count; ++ni) {
+                        const auto& entry = *sorted_nets[ni];
+                        const bool is_connecting =
+                            (!net.wifi_connecting_ssid.empty() && net.wifi_connecting_ssid == entry.ssid);
+                        const bool is_card_open =
+                            (owner_->wifi_connect_mode_ == SettingsDialogWindow::WifiConnectMode::Password ||
+                             owner_->wifi_connect_mode_ == SettingsDialogWindow::WifiConnectMode::Enterprise) &&
+                            owner_->wifi_connect_ssid_ == entry.ssid;
+
+                        SettingRow nr{};
+                        nr.kind = RowKind::ActionPair;
+                        nr.is_child_row = true;
+                        nr.exclude_from_unified_width = true;
+                        nr.leading_icon = core::ResolveWifiSignalGlyph(entry.signal_quality);
+                        nr.leading_icon_accent = entry.is_connected;
+                        nr.leading_icon_lock_badge = (entry.is_secured || entry.is_enterprise);
+                        nr.title = entry.ssid;
+
+                        if (entry.is_connected) {
+                            nr.badge_text = entry.has_internet
+                                ? std::wstring(TrZhEn(L"已连接", L"Connected"))
+                                : std::wstring(TrZhEn(L"无 Internet", L"No Internet"));
+                            nr.badge_tone = entry.has_internet ? 1 : 2;
+                        } else if (is_connecting) {
+                            nr.badge_text = std::wstring(TrZhEn(L"连接中...", L"Connecting..."));
+                            nr.badge_tone = 4;
+                        }
+
+                        if (!is_card_open && net.wifi_status_is_error &&
+                            !net.wifi_status_message.empty() && net.wifi_error_ssid == entry.ssid) {
+                            nr.subtitle = net.wifi_status_message;
+                        } else if (is_connecting) {
+                            nr.subtitle = std::wstring(TrZhEn(L"正在连接...", L"Connecting..."));
+                        } else if (entry.is_connected) {
+                            if (entry.has_internet) {
+                                nr.subtitle = std::wstring(entry.is_secured
+                                    ? TrZhEn(L"已连接，安全", L"Connected, secured")
+                                    : TrZhEn(L"已连接，开放", L"Connected, open"));
+                            } else {
+                                nr.subtitle = std::wstring(entry.is_secured
+                                    ? TrZhEn(L"无 Internet，安全", L"No internet, secured")
+                                    : TrZhEn(L"无 Internet，开放", L"No internet, open"));
+                            }
+                        } else if (entry.has_saved_profile) {
+                            nr.subtitle = std::wstring(TrZhEn(L"已保存", L"Saved"));
+                        } else if (entry.is_enterprise) {
+                            nr.subtitle = std::wstring(TrZhEn(L"企业网络 (802.1X)", L"Enterprise (802.1X)"));
+                        } else {
+                            nr.subtitle = std::wstring(entry.is_secured
+                                ? TrZhEn(L"安全", L"Secured")
+                                : TrZhEn(L"开放", L"Open"));
+                        }
+                        nr.height_dip = kCardRowTallHeightDip;
+
+                        if (entry.is_connected) {
+                            InlineActionBtn disc_btn{};
+                            disc_btn.label = std::wstring(TrZhEn(L"断开", L"Disconnect"));
+                            disc_btn.on_click = [this](const RectI&) {
+                                if (!owner_ || owner_->ctx_.radioService == nullptr) return;
+                                owner_->ctx_.radioService->DisconnectWifiAsync();
+                            };
+                            nr.buttons.push_back(std::move(disc_btn));
+                        } else if (is_connecting) {
+                            InlineActionBtn busy_btn{};
+                            busy_btn.label = std::wstring(TrZhEn(L"连接中...", L"Connecting..."));
+                            busy_btn.enabled = false;
+                            nr.buttons.push_back(std::move(busy_btn));
+                        } else if (is_card_open) {
+                            InlineActionBtn close_btn{};
+                            close_btn.label = std::wstring(TrZhEn(L"收起", L"Close"));
+                            close_btn.on_click = [this](const RectI&) {
+                                ExitWifiConnectMode();
+                            };
+                            nr.buttons.push_back(std::move(close_btn));
+                        } else {
+                            InlineActionBtn conn_btn{};
+                            conn_btn.label = std::wstring(TrZhEn(L"连接", L"Connect"));
+                            const std::wstring ssid_copy = entry.ssid;
+                            const bool needs_pwd =
+                                (entry.is_secured || entry.is_enterprise) && !entry.has_saved_profile;
+                            const bool is_ent = entry.is_enterprise;
+                            const uint32_t auth_algo = entry.auth_algo;
+                            conn_btn.on_click = [this, ssid_copy, needs_pwd, is_ent, auth_algo](const RectI&) {
+                                if (!owner_ || owner_->ctx_.radioService == nullptr) return;
+                                if (!needs_pwd) {
+                                    ExitWifiConnectMode(false);
+                                    owner_->ctx_.radioService->ConnectWifiNetworkAsync(
+                                        ssid_copy, std::nullopt, true);
+                                    RebuildRows();
+                                } else if (is_ent) {
+                                    EnterWifiEnterpriseConnectMode(ssid_copy);
+                                } else {
+                                    EnterWifiPasswordConnectMode(ssid_copy, auth_algo);
+                                }
+                            };
+                            nr.buttons.push_back(std::move(conn_btn));
+                        }
+
+                        rows_.push_back(std::move(nr));
+
+                        if (is_card_open) {
+                            append_wifi_connect_card(is_connecting);
+                        }
+                    }
+
+                    if (!owner_->wifi_networks_show_all_ && sorted_nets.size() > kWifiPreviewLimit) {
+                        SettingRow more_row{};
+                        more_row.kind = RowKind::ActionPair;
+                        more_row.is_child_row = true;
+                        more_row.exclude_from_unified_width = true;
+                        more_row.title = I18n::IsEnglish()
+                            ? std::format(L"Show all available networks ({} total)", sorted_nets.size())
+                            : ZhUiStr(std::format(L"还有 {} 个可用网络", sorted_nets.size() - kWifiPreviewLimit));
+                        more_row.height_dip = kCardRowCompactHeightDip;
+                        InlineActionBtn show_all_btn{};
+                        show_all_btn.label = std::wstring(TrZhEn(L"显示全部", L"Show all"));
+                        show_all_btn.text_link = true;
+                        show_all_btn.on_click = [this](const RectI&) {
+                            if (!owner_) return;
+                            owner_->wifi_networks_show_all_ = true;
+                            RebuildRows();
+                        };
+                        more_row.buttons.push_back(std::move(show_all_btn));
+                        rows_.push_back(std::move(more_row));
+                    }
+                }
+
+                // Hidden network entry at the bottom of the expanded WLAN list
+                {
+                    const bool is_hidden_open =
+                        (owner_->wifi_connect_mode_ == SettingsDialogWindow::WifiConnectMode::Hidden);
+                    const bool is_hidden_connecting =
+                        is_hidden_open && !owner_->wifi_connect_ssid_.empty() &&
+                        net.wifi_connecting_ssid == owner_->wifi_connect_ssid_;
+
+                    SettingRow hr{};
+                    hr.kind = RowKind::ActionPair;
+                    hr.is_child_row = true;
+                    hr.exclude_from_unified_width = true;
+                    hr.leading_icon = core::FluentIconGlyph::Add;
+                    hr.title = std::wstring(TrZhEn(L"隐藏的网络", L"Hidden network"));
+                    if (is_hidden_connecting) {
+                        hr.subtitle = std::wstring(TrZhEn(L"正在连接...", L"Connecting..."));
+                        hr.height_dip = kCardRowTallHeightDip;
+                    } else {
+                        hr.height_dip = kCardRowCompactHeightDip;
+                    }
+
+                    InlineActionBtn hbtn{};
+                    if (is_hidden_open) {
+                        hbtn.label = std::wstring(TrZhEn(L"收起", L"Close"));
+                        hbtn.on_click = [this](const RectI&) {
+                            ExitWifiConnectMode();
+                        };
+                    } else {
+                        hbtn.label = std::wstring(TrZhEn(L"连接", L"Connect"));
+                        hbtn.on_click = [this](const RectI&) {
+                            EnterWifiHiddenConnectMode();
+                        };
+                    }
+                    hr.buttons.push_back(std::move(hbtn));
+                    rows_.push_back(std::move(hr));
+
+                    if (is_hidden_open) {
+                        append_wifi_connect_card(is_hidden_connecting);
+                    }
+                }
+            }
+
+            // 2. Saved networks (only when WLAN is on and saved profiles exist;
+            //    connected WLAN properties are unified directly under the WLAN adapter card in Network status)
+            if (net.wlan_enabled && !net.saved_wifi_profiles.empty()) {
+                SettingRow hdr{};
+                hdr.kind = RowKind::Disclosure;
+                hdr.title = std::wstring(TrZhEn(L"已保存的网络", L"Saved networks"));
+                hdr.badge_text = std::format(L"{}", net.saved_wifi_profiles.size());
+                hdr.badge_tone = 4;
+                hdr.height_dip = kCardRowCompactHeightDip;
+                hdr.toggle_on = owner_->wifi_known_expanded_;
+                hdr.on_toggle = [this](bool expanded) {
+                    if (!owner_) return;
+                    owner_->wifi_known_expanded_ = expanded;
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(hdr));
+
+                if (owner_->wifi_known_expanded_) {
+                    for (const auto& prof : net.saved_wifi_profiles) {
+                        SettingRow r{};
+                        r.kind = RowKind::ActionPair;
+                        r.is_child_row = true;
+                        r.exclude_from_unified_width = true;
+                        const std::wstring display_ssid =
+                            prof.ssid.empty() ? prof.profile_name : prof.ssid;
+                        r.title = display_ssid;
+                        std::vector<std::wstring> parts;
+                        if (!prof.auth_display.empty()) {
+                            parts.push_back(prof.auth_display);
+                        }
+                        parts.emplace_back(prof.is_auto_connect
+                            ? TrZhEn(L"自动连接", L"Auto-connect")
+                            : TrZhEn(L"手动连接", L"Manual"));
+                        if (prof.is_hidden) {
+                            parts.emplace_back(TrZhEn(L"隐藏网络", L"Hidden"));
+                        }
+                        for (size_t i = 0; i < parts.size(); ++i) {
+                            if (i > 0) r.subtitle += L" · ";
+                            r.subtitle += parts[i];
+                        }
+                        r.height_dip = kCardRowTallHeightDip;
+
+                        const std::wstring prof_name = prof.profile_name;
+                        {
+                            InlineActionBtn qr_btn{};
+                            qr_btn.label = std::wstring(TrZhEn(L"密码与二维码", L"Password & QR"));
+                            qr_btn.icon = core::FluentIconGlyph::QrCode;
+                            qr_btn.enabled = !owner_->wifi_secret_loading_;
+                            qr_btn.on_click = [this, prof_name](const RectI&) {
+                                if (owner_) {
+                                    owner_->RequestWifiProfilePasswordModal(prof_name);
+                                }
+                            };
+                            r.buttons.push_back(std::move(qr_btn));
+                        }
+
+                        InlineActionBtn auto_btn{};
+                        auto_btn.label = prof.is_auto_connect
+                            ? std::wstring(TrZhEn(L"关闭自动连接", L"Manual"))
+                            : std::wstring(TrZhEn(L"开启自动连接", L"Auto"));
+                        auto_btn.enabled = !prof.is_group_policy;
+                        const bool next_auto = !prof.is_auto_connect;
+                        auto_btn.on_click = [this, prof_name, next_auto](const RectI&) {
+                            if (!owner_ || owner_->ctx_.radioService == nullptr) return;
+                            owner_->ctx_.radioService->SetWifiProfileAutoConnectAsync(prof_name, next_auto);
+                        };
+                        r.buttons.push_back(std::move(auto_btn));
+
+                        InlineActionBtn forget_btn{};
+                        forget_btn.label = std::wstring(TrZhEn(L"忘记", L"Forget"));
+                        forget_btn.danger = true;
+                        forget_btn.enabled = !prof.is_group_policy;
+                        forget_btn.on_click = [this, display_ssid](const RectI&) {
+                            if (!owner_ || owner_->ctx_.radioService == nullptr) return;
+                            owner_->ctx_.radioService->ForgetWifiNetworkAsync(display_ssid);
+                        };
+                        r.buttons.push_back(std::move(forget_btn));
+
+                        rows_.push_back(std::move(r));
+                    }
+                }
+            }
         }
 
-        // 2. Logs & Crash Dumps Folder + Clear
-        {
-            SettingRow r{};
-            r.kind = RowKind::ActionPair;
-            r.title = std::wstring(TrZhEn(L"日志与转储目录", L"Logs & crash dumps"));
-            r.subtitle = Logger::ResolveLogsDirectory();
-            r.height_dip = kCardRowTallHeightDip;
+        // Group 3: Mobile Hotspot (only when supported by hardware)
+        if (net.hotspot_supported) {
+            AddSectionHeader(std::wstring(TrZhEn(L"移动热点", L"Mobile hotspot")));
 
-            InlineActionBtn clear_btn{};
-            clear_btn.label = std::wstring(TrZhEn(L"清空日志", L"Clear"));
-            clear_btn.icon = core::FluentIconGlyph::Delete;
-            clear_btn.on_click = [this](const RectI&) {
-                if (owner_) owner_->ClearLogsAndDumpsWithToast();
-            };
-            r.buttons.push_back(std::move(clear_btn));
-
-            InlineActionBtn open_logs_btn{};
-            open_logs_btn.label = std::wstring(TrZhEn(L"打开目录", L"Open folder"));
-            open_logs_btn.icon = core::FluentIconGlyph::FolderOpen;
-            open_logs_btn.on_click = [this](const RectI&) {
-                if (owner_) owner_->OpenLogsFolderInFileManager();
-            };
-            r.buttons.push_back(std::move(open_logs_btn));
-            rows_.push_back(std::move(r));
-        }
-
-        // 3. Restart LiteShell
-        {
-            SettingRow r{};
-            r.kind = RowKind::ActionPair;
-            r.title = std::wstring(TrZhEn(L"重启 LiteShell", L"Restart LiteShell"));
-            r.height_dip = kCardRowCompactHeightDip;
-
-            InlineActionBtn restart_btn{};
-            restart_btn.label = std::wstring(TrZhEn(L"重启 Shell", L"Restart"));
-            restart_btn.icon = core::FluentIconGlyph::Restart;
-            restart_btn.on_click = [this](const RectI&) {
-                if (owner_) owner_->RequestHostRestart();
-            };
-            r.buttons.push_back(std::move(restart_btn));
-            rows_.push_back(std::move(r));
-        }
-
-        // 4. Uninstall LiteShell
-        {
-            SettingRow r{};
-            r.kind = RowKind::ActionPair;
-            r.title = std::wstring(TrZhEn(L"卸载 LiteShell", L"Uninstall LiteShell"));
-            r.subtitle = std::wstring(TrZhEn(
-                L"恢复系统原生桌面 (explorer.exe)",
-                L"Restores Windows Explorer"));
-            r.height_dip = kCardRowTallHeightDip;
-
-            InlineActionBtn uninst_btn{};
-            uninst_btn.label = std::wstring(TrZhEn(L"卸载 Shell", L"Uninstall"));
-            uninst_btn.icon = core::FluentIconGlyph::Delete;
-            uninst_btn.danger = true;
-            uninst_btn.on_click = [this](const RectI&) {
-                if (owner_) {
-                    SetColorPickerInputsVisible(false);
-                    owner_->keep_user_config_ = false;
-                    owner_->active_modal_ = OverlayModalKind::UninstallConfirm;
-                    Invalidate();
+            auto format_band = [](os::HotspotBand band) -> std::wstring_view {
+                switch (band) {
+                    case os::HotspotBand::Band2_4GHz: return L"2.4 GHz";
+                    case os::HotspotBand::Band5GHz:   return L"5 GHz";
+                    case os::HotspotBand::Band6GHz:   return L"6 GHz";
+                    case os::HotspotBand::Auto:
+                    default:                          return TrZhEn(L"自动频段", L"Auto band");
                 }
             };
-            r.buttons.push_back(std::move(uninst_btn));
-            rows_.push_back(std::move(r));
-        }
 
-        // Group 4: About & updates (kept last so update notifications' scrollToBottom lands here)
-        AddSectionHeader(std::wstring(TrZhEn(L"关于与更新", L"About & updates")));
-
-        // 1. Auto-check updates at startup
-        {
             SettingRow r{};
             r.kind = RowKind::Toggle;
-            r.title = std::wstring(TrZhEn(L"启动时自动检查更新", L"Check for updates at startup"));
-            r.subtitle = std::wstring(TrZhEn(
-                L"开机联网检测新版本并通过通知提醒",
-                L"Silently check GitHub Releases after startup and notify when available"));
+            r.row_clickable = true;
+            r.row_expanded = owner_->hotspot_details_expanded_;
+            r.on_row_click = [this]() {
+                if (!owner_) return;
+                owner_->hotspot_details_expanded_ = !owner_->hotspot_details_expanded_;
+                if (!owner_->hotspot_details_expanded_ && owner_->hotspot_editing_) {
+                    ExitHotspotEditMode();
+                    return;
+                }
+                RebuildRows();
+            };
+            r.title = std::wstring(TrZhEn(L"与其他设备共享网络连接", L"Share my Internet connection"));
+            if (!net.hotspot_status_message.empty()) {
+                r.subtitle = net.hotspot_status_message;
+            } else if (net.hotspot_enabled) {
+                const uint32_t max_c = (net.hotspot_max_client_count > 0) ? net.hotspot_max_client_count : 8;
+                std::wstring sub = net.hotspot_ssid.empty()
+                    ? std::wstring(TrZhEn(L"移动热点", L"Mobile hotspot"))
+                    : net.hotspot_ssid;
+                sub += std::format(L" · {} · ", format_band(net.hotspot_band));
+                sub += I18n::IsEnglish()
+                    ? std::format(L"{}/{} connected", net.hotspot_client_count, max_c)
+                    : ZhUiStr(std::format(L"已连接 {}/{} 台设备", net.hotspot_client_count, max_c));
+                r.subtitle = std::move(sub);
+            } else if (!net.hotspot_ssid.empty()) {
+                r.subtitle = I18n::IsEnglish()
+                    ? std::format(L"Network name: {} · {}", net.hotspot_ssid, format_band(net.hotspot_band))
+                    : ZhUiStr(std::format(L"网络名称：{} · {}", net.hotspot_ssid, format_band(net.hotspot_band)));
+            } else {
+                r.subtitle = std::wstring(TrZhEn(L"已关闭", L"Off"));
+            }
             r.height_dip = kCardRowTallHeightDip;
-            r.toggle_on = app_cfg.general.auto_check_updates;
+            r.enabled = !net.hotspot_busy && !net.airplane_mode_enabled;
+            r.toggle_on = net.hotspot_enabled;
             r.on_toggle = [this](bool on) {
+                if (!owner_ || owner_->ctx_.radioService == nullptr) return;
+                owner_->ctx_.radioService->SetHotspotEnabledAsync(on);
+            };
+            rows_.push_back(std::move(r));
+
+            if (owner_->hotspot_details_expanded_) {
+                if (!owner_->hotspot_editing_) {
+                    SettingRow grid{};
+                    grid.kind = RowKind::SpecGrid;
+                    grid.is_child_row = true;
+                    grid.spec_single_column = true;
+
+                    grid.spec_fields.push_back(SpecField{
+                        std::wstring(TrZhEn(L"网络名称", L"Name")),
+                        net.hotspot_ssid.empty() ? std::wstring(L"\u2014") : net.hotspot_ssid,
+                        false});
+
+                    std::wstring pwd_disp;
+                    if (net.hotspot_passphrase.empty()) {
+                        pwd_disp = L"\u2014";
+                    } else if (owner_->hotspot_show_password_) {
+                        pwd_disp = net.hotspot_passphrase;
+                    } else {
+                        const size_t mask_len = std::clamp<size_t>(net.hotspot_passphrase.size(), 8, 12);
+                        pwd_disp.assign(mask_len, L'\u2022');
+                    }
+                    grid.spec_fields.push_back(SpecField{
+                        std::wstring(TrZhEn(L"网络密码", L"Password")),
+                        std::move(pwd_disp),
+                        false,
+                        net.hotspot_passphrase});
+
+                    grid.spec_fields.push_back(SpecField{
+                        std::wstring(TrZhEn(L"网络频段", L"Band")),
+                        std::wstring(FormatHotspotBandDisplay(net.hotspot_band)),
+                        false});
+
+                    InlineActionBtn toggle_pwd_btn{};
+                    toggle_pwd_btn.label = owner_->hotspot_show_password_
+                        ? std::wstring(TrZhEn(L"隐藏密码", L"Hide password"))
+                        : std::wstring(TrZhEn(L"显示密码", L"Show password"));
+                    toggle_pwd_btn.enabled = !net.hotspot_passphrase.empty();
+                    toggle_pwd_btn.on_click = [this](const RectI&) {
+                        if (!owner_) return;
+                        owner_->hotspot_show_password_ = !owner_->hotspot_show_password_;
+                        RebuildRows();
+                    };
+                    grid.buttons.push_back(std::move(toggle_pwd_btn));
+
+                    InlineActionBtn edit_btn{};
+                    edit_btn.label = std::wstring(TrZhEn(L"编辑", L"Edit"));
+                    edit_btn.enabled = !net.hotspot_busy;
+                    edit_btn.on_click = [this](const RectI&) {
+                        EnterHotspotEditMode();
+                    };
+                    grid.buttons.push_back(std::move(edit_btn));
+
+                    rows_.push_back(std::move(grid));
+                } else {
+                    SettingRow edit_row{};
+                    edit_row.kind = RowKind::HotspotEditCard;
+                    edit_row.is_child_row = true;
+
+                    // [0..k-1] Band selection pills
+                    const auto bands = GetEditableHotspotBands(net, owner_->hotspot_editing_band_);
+                    for (os::HotspotBand b : bands) {
+                        InlineActionBtn bbtn{};
+                        bbtn.label = std::wstring(FormatHotspotBandShort(b));
+                        bbtn.accent = (b == owner_->hotspot_editing_band_);
+                        bbtn.enabled = !net.hotspot_busy;
+                        bbtn.on_click = [this, b](const RectI&) {
+                            if (!owner_) return;
+                            owner_->hotspot_editing_band_ = b;
+                            RebuildRows();
+                        };
+                        edit_row.buttons.push_back(std::move(bbtn));
+                    }
+
+                    // [n-2] Cancel button
+                    InlineActionBtn cancel_btn{};
+                    cancel_btn.label = std::wstring(TrZhEn(L"取消", L"Cancel"));
+                    cancel_btn.on_click = [this](const RectI&) {
+                        ExitHotspotEditMode();
+                    };
+                    edit_row.buttons.push_back(std::move(cancel_btn));
+
+                    // [n-1] Save button
+                    InlineActionBtn save_btn{};
+                    save_btn.label = std::wstring(TrZhEn(L"保存", L"Save"));
+                    save_btn.accent = true;
+                    save_btn.enabled = !net.hotspot_busy;
+                    save_btn.on_click = [this](const RectI&) {
+                        CommitHotspotEdit();
+                    };
+                    edit_row.buttons.push_back(std::move(save_btn));
+
+                    rows_.push_back(std::move(edit_row));
+                }
+
+                if (net.hotspot_enabled && !net.hotspot_clients.empty()) {
+                    for (const auto& client : net.hotspot_clients) {
+                        SettingRow cr{};
+                        cr.kind = RowKind::ActionPair;
+                        cr.is_child_row = true;
+                        cr.title = !client.device_name.empty()
+                            ? client.device_name
+                            : (!client.ip_address.empty()
+                                   ? client.ip_address
+                                   : std::wstring(TrZhEn(L"已连接设备", L"Connected device")));
+                        std::wstring sub;
+                        if (!client.ip_address.empty() && client.ip_address != cr.title) {
+                            sub = client.ip_address;
+                        }
+                        if (!client.mac_address.empty()) {
+                            if (!sub.empty()) sub += L" · ";
+                            sub += client.mac_address;
+                        }
+                        cr.subtitle = std::move(sub);
+                        cr.height_dip = cr.subtitle.empty() ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
+                        rows_.push_back(std::move(cr));
+                    }
+                }
+            }
+        }
+
+        // Group 4: Airplane mode (only when supported by hardware)
+        if (net.airplane_mode_supported) {
+            AddSectionHeader(std::wstring(TrZhEn(L"飞行模式", L"Airplane mode")));
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"飞行模式", L"Airplane mode"));
+            r.subtitle = std::wstring(TrZhEn(
+                L"关闭 WLAN、蓝牙等所有无线通信",
+                L"Turn off all wireless communications"));
+            r.height_dip = kCardRowTallHeightDip;
+            r.enabled = !net.airplane_mode_busy;
+            r.toggle_on = net.airplane_mode_enabled;
+            r.on_toggle = [this](bool on) {
+                if (!owner_ || owner_->ctx_.radioService == nullptr) return;
+                owner_->ctx_.radioService->SetAirplaneModeEnabledAsync(on);
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        // Group 4.5: Built-in VPN (RAS — zero-cost fast path when no .pbk exists)
+        {
+            std::vector<InlineActionBtn> vpn_hdr_btns;
+            {
+                InlineActionBtn add_btn{};
+                add_btn.label = owner_->vpn_adding_
+                    ? std::wstring(Tr(StringId::RunDialogCancel))
+                    : std::wstring(TrZhEn(L"添加", L"Add"));
+                add_btn.icon = owner_->vpn_adding_
+                    ? core::FluentIconGlyph::None
+                    : core::FluentIconGlyph::Add;
+                add_btn.enabled = !owner_->vpn_create_busy_;
+                add_btn.on_click = [this](const RectI&) {
+                    if (!owner_) return;
+                    if (owner_->vpn_adding_) {
+                        ExitVpnAddMode();
+                    } else {
+                        EnterVpnAddMode();
+                    }
+                };
+                vpn_hdr_btns.push_back(std::move(add_btn));
+            }
+            AddSectionHeader(L"VPN", std::move(vpn_hdr_btns));
+
+            if (owner_->vpn_adding_) {
+                SettingRow card{};
+                card.kind = RowKind::VpnAddCard;
+                const std::array<std::pair<os::VpnTunnelType, std::wstring_view>, 5> types = {{
+                    {os::VpnTunnelType::Auto, TrZhEn(L"自动", L"Auto")},
+                    {os::VpnTunnelType::Ikev2, L"IKEv2"},
+                    {os::VpnTunnelType::L2tp, L"L2TP"},
+                    {os::VpnTunnelType::Sstp, L"SSTP"},
+                    {os::VpnTunnelType::Pptp, L"PPTP"},
+                }};
+                for (const auto& [tt, lbl] : types) {
+                    InlineActionBtn tb{};
+                    tb.label = std::wstring(lbl);
+                    tb.accent = (owner_->vpn_add_type_ == tt);
+                    tb.enabled = !owner_->vpn_create_busy_;
+                    tb.on_click = [this, tt](const RectI&) {
+                        if (!owner_) return;
+                        owner_->vpn_add_type_ = tt;
+                        owner_->vpn_add_error_.clear();
+                        RebuildRows();
+                    };
+                    card.buttons.push_back(std::move(tb));
+                }
+                InlineActionBtn cancel_btn{};
+                cancel_btn.label = std::wstring(Tr(StringId::RunDialogCancel));
+                cancel_btn.enabled = !owner_->vpn_create_busy_;
+                cancel_btn.on_click = [this](const RectI&) {
+                    ExitVpnAddMode();
+                };
+                card.buttons.push_back(std::move(cancel_btn));
+
+                InlineActionBtn save_btn{};
+                save_btn.label = owner_->vpn_create_busy_
+                    ? std::wstring(TrZhEn(L"保存中...", L"Saving..."))
+                    : std::wstring(TrZhEn(L"保存", L"Save"));
+                save_btn.accent = true;
+                save_btn.enabled = !owner_->vpn_create_busy_;
+                save_btn.on_click = [this](const RectI&) {
+                    CommitVpnAdd();
+                };
+                card.buttons.push_back(std::move(save_btn));
+                rows_.push_back(std::move(card));
+            }
+
+            if (owner_->vpn_entries_.empty() && !owner_->vpn_adding_) {
+                SettingRow hint{};
+                hint.kind = RowKind::EmptyHint;
+                hint.title = std::wstring(TrZhEn(L"暂无 VPN 连接", L"No VPN connections"));
+                hint.height_dip = kCardRowCompactHeightDip;
+                rows_.push_back(std::move(hint));
+            } else {
+                for (const auto& vpn : owner_->vpn_entries_) {
+                    SettingRow r{};
+                    r.kind = RowKind::ActionPair;
+                    r.exclude_from_unified_width = true;
+                    r.title = vpn.name;
+
+                    const bool is_busy = (!owner_->vpn_busy_name_.empty() &&
+                                          owner_->vpn_busy_name_ == vpn.name);
+                    if (is_busy) {
+                        r.badge_text = owner_->vpn_busy_connecting_
+                            ? std::wstring(TrZhEn(L"正在连接", L"Connecting"))
+                            : std::wstring(TrZhEn(L"正在断开", L"Disconnecting"));
+                        r.badge_tone = 2;
+                    } else if (vpn.is_connected) {
+                        r.badge_text = std::wstring(TrZhEn(L"已连接", L"Connected"));
+                        r.badge_tone = 1;
+                    }
+
+                    const std::wstring type_str = os::FormatVpnTunnelType(vpn.tunnel_type, I18n::IsEnglish());
+                    if (vpn.is_connected && !vpn.connected_ip.empty()) {
+                        r.subtitle = std::format(L"{} · {}", type_str, vpn.connected_ip);
+                    } else if (!vpn.server_address.empty()) {
+                        r.subtitle = std::format(L"{} · {}", type_str, vpn.server_address);
+                    } else {
+                        r.subtitle = type_str;
+                    }
+                    r.height_dip = kCardRowTallHeightDip;
+
+                    const std::wstring name_copy = vpn.name;
+                    const std::wstring pbk_copy = vpn.phonebook_path;
+
+                    InlineActionBtn props_btn{};
+                    props_btn.label = std::wstring(TrZhEn(L"属性", L"Properties"));
+                    props_btn.enabled = !is_busy && !owner_->vpn_props_busy_;
+                    props_btn.on_click = [this, name_copy, pbk_copy](const RectI&) {
+                        if (owner_) {
+                            owner_->RequestOpenVpnProperties(name_copy, pbk_copy);
+                        }
+                    };
+                    r.buttons.push_back(std::move(props_btn));
+
+                    InlineActionBtn del_btn{};
+                    del_btn.label = std::wstring(TrZhEn(L"删除", L"Delete"));
+                    del_btn.enabled = !is_busy && owner_->vpn_busy_name_.empty();
+                    del_btn.on_click = [this, name_copy, pbk_copy](const RectI&) {
+                        if (!owner_) return;
+                        owner_->vpn_pending_delete_name_ = name_copy;
+                        owner_->vpn_pending_delete_pbk_ = pbk_copy;
+                        owner_->active_modal_ = OverlayModalKind::VpnDeleteConfirm;
+                        ArrangeHotspotEditInputs();
+                        RequestFocus();
+                        Invalidate();
+                    };
+                    r.buttons.push_back(std::move(del_btn));
+
+                    InlineActionBtn conn_btn{};
+                    conn_btn.label = vpn.is_connected
+                        ? std::wstring(TrZhEn(L"断开", L"Disconnect"))
+                        : std::wstring(TrZhEn(L"连接", L"Connect"));
+                    conn_btn.accent = !vpn.is_connected;
+                    conn_btn.enabled = owner_->vpn_busy_name_.empty();
+                    const bool want_connect = !vpn.is_connected;
+                    conn_btn.on_click = [this, name_copy, pbk_copy, want_connect](const RectI&) {
+                        if (owner_) {
+                            owner_->RequestToggleVpnConnection(name_copy, pbk_copy, want_connect);
+                        }
+                    };
+                    r.buttons.push_back(std::move(conn_btn));
+                    rows_.push_back(std::move(r));
+                }
+            }
+        }
+
+        // Group 5: System Proxy
+        {
+            AddSectionHeader(std::wstring(TrZhEn(L"系统代理", L"Proxy")));
+
+            // 1. Proxy enable toggle
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.title = std::wstring(TrZhEn(L"使用系统代理服务器", L"Use a proxy server"));
+                if (px.enabled && !px.server.empty()) {
+                    r.subtitle = px.server;
+                    r.height_dip = kCardRowTallHeightDip;
+                } else {
+                    r.height_dip = kCardRowCompactHeightDip;
+                }
+                r.toggle_on = px.enabled;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_) return;
+                    if (on && owner_->proxy_snapshot_.server.empty()) {
+                        owner_->OpenProxyEditModal();
+                        return;
+                    }
+                    os::SystemProxySnapshot next = owner_->proxy_snapshot_;
+                    next.enabled = on;
+                    if (!os::ApplySystemProxy(next)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"系统代理设置失败", L"Failed to update system proxy")));
+                    }
+                    owner_->proxy_snapshot_ = os::QuerySystemProxy();
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            // 2. Proxy server address
+            {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.title = std::wstring(TrZhEn(L"代理服务器地址", L"Proxy server address"));
+                r.subtitle = px.server.empty()
+                    ? std::wstring(TrZhEn(L"未设置", L"Not set"))
+                    : px.server;
+                r.height_dip = kCardRowTallHeightDip;
+
+                InlineActionBtn edit_btn{};
+                edit_btn.label = std::wstring(TrZhEn(L"编辑", L"Edit"));
+                edit_btn.icon = core::FluentIconGlyph::Rename;
+                edit_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->OpenProxyEditModal();
+                };
+                r.buttons.push_back(std::move(edit_btn));
+                rows_.push_back(std::move(r));
+            }
+
+            // 3. Bypass proxy for local addresses (self-explanatory, no subtitle)
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.title = std::wstring(TrZhEn(L"对本地地址不使用代理", L"Bypass proxy for local addresses"));
+                r.height_dip = kCardRowCompactHeightDip;
+                r.toggle_on = px.bypass_local;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_) return;
+                    os::SystemProxySnapshot next = owner_->proxy_snapshot_;
+                    next.bypass_local = on;
+                    if (!os::ApplySystemProxy(next)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"系统代理设置失败", L"Failed to update system proxy")));
+                    }
+                    owner_->proxy_snapshot_ = os::QuerySystemProxy();
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            // 4. Proxy bypass list
+            {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.title = std::wstring(TrZhEn(L"代理绕过列表", L"Proxy bypass list"));
+                r.subtitle = px.bypass_list.empty()
+                    ? std::wstring(TrZhEn(L"未设置", L"Not set"))
+                    : px.bypass_list;
+                r.height_dip = kCardRowTallHeightDip;
+
+                InlineActionBtn edit_btn{};
+                edit_btn.label = std::wstring(TrZhEn(L"编辑", L"Edit"));
+                edit_btn.icon = core::FluentIconGlyph::Rename;
+                edit_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->OpenProxyBypassModal();
+                };
+                r.buttons.push_back(std::move(edit_btn));
+                rows_.push_back(std::move(r));
+            }
+
+            // 5. Auto configuration script (PAC)
+            {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.exclude_from_unified_width = true;
+                r.title = std::wstring(TrZhEn(L"自动配置脚本 (PAC)", L"Setup script (PAC)"));
+                r.subtitle = (px.pac_enabled && !px.pac_url.empty())
+                    ? px.pac_url
+                    : std::wstring(TrZhEn(L"未设置", L"Not set"));
+                r.height_dip = kCardRowTallHeightDip;
+
+                if (px.pac_enabled && !px.pac_url.empty()) {
+                    InlineActionBtn clr_btn{};
+                    clr_btn.label = std::wstring(TrZhEn(L"清除", L"Clear"));
+                    clr_btn.on_click = [this](const RectI&) {
+                        if (!owner_) return;
+                        os::SystemProxySnapshot next = owner_->proxy_snapshot_;
+                        next.pac_enabled = false;
+                        next.pac_url.clear();
+                        if (!os::ApplySystemProxy(next)) {
+                            owner_->ShowToastWarning(std::wstring(TrZhEn(
+                                L"清除 PAC 脚本失败", L"Failed to clear PAC script")));
+                        } else {
+                            owner_->ShowToastInfo(std::wstring(TrZhEn(
+                                L"已清除 PAC 脚本", L"PAC script cleared")));
+                        }
+                        owner_->proxy_snapshot_ = os::QuerySystemProxy();
+                        RebuildRows();
+                    };
+                    r.buttons.push_back(std::move(clr_btn));
+                }
+
+                InlineActionBtn edit_btn{};
+                edit_btn.label = (px.pac_enabled && !px.pac_url.empty())
+                    ? std::wstring(TrZhEn(L"编辑", L"Edit"))
+                    : std::wstring(TrZhEn(L"设置", L"Set up"));
+                edit_btn.icon = core::FluentIconGlyph::Rename;
+                edit_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->OpenProxyPacModal();
+                };
+                r.buttons.push_back(std::move(edit_btn));
+                rows_.push_back(std::move(r));
+            }
+        }
+
+        // Group 6: Network maintenance & reset
+        {
+            AddSectionHeader(std::wstring(TrZhEn(L"网络维护", L"Network maintenance")));
+
+            // 1. Flush DNS cache (no subtitle, instant)
+            {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.title = std::wstring(TrZhEn(L"清除 DNS 缓存", L"Flush DNS cache"));
+                r.height_dip = kCardRowCompactHeightDip;
+                InlineActionBtn flush_btn{};
+                flush_btn.label = std::wstring(TrZhEn(L"清除", L"Flush"));
+                flush_btn.enabled = !owner_->net_reset_busy_;
+                flush_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->RequestFlushDnsCache();
+                };
+                r.buttons.push_back(std::move(flush_btn));
+                rows_.push_back(std::move(r));
+            }
+
+            // 2. Reset Winsock & TCP/IP stack
+            {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.title = std::wstring(TrZhEn(L"重置网络协议栈", L"Reset network stack"));
+                r.subtitle = std::wstring(TrZhEn(L"Winsock 与 TCP/IP", L"Winsock & TCP/IP"));
+                r.height_dip = kCardRowTallHeightDip;
+                InlineActionBtn reset_btn{};
+                reset_btn.label = std::wstring(TrZhEn(L"重置", L"Reset"));
+                reset_btn.icon = core::FluentIconGlyph::ShieldAdmin;
+                reset_btn.enabled = !owner_->net_reset_busy_;
+                reset_btn.on_click = [this](const RectI&) {
+                    if (!owner_) return;
+                    owner_->active_modal_ = OverlayModalKind::NetResetStackConfirm;
+                    ArrangeHotspotEditInputs();
+                    RequestFocus();
+                    Invalidate();
+                };
+                r.buttons.push_back(std::move(reset_btn));
+                rows_.push_back(std::move(r));
+            }
+
+            // 3. Full Windows network reset (netcfg -d)
+            {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.title = std::wstring(TrZhEn(L"网络重置", L"Network reset"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"还原所有适配器，需重启电脑",
+                    L"Resets all adapters, restart required"));
+                r.height_dip = kCardRowTallHeightDip;
+                InlineActionBtn reset_btn{};
+                reset_btn.label = std::wstring(TrZhEn(L"重置", L"Reset"));
+                reset_btn.icon = core::FluentIconGlyph::ShieldAdmin;
+                reset_btn.enabled = !owner_->net_reset_busy_;
+                reset_btn.on_click = [this](const RectI&) {
+                    if (!owner_) return;
+                    owner_->active_modal_ = OverlayModalKind::NetResetFullConfirm;
+                    ArrangeHotspotEditInputs();
+                    RequestFocus();
+                    Invalidate();
+                };
+                r.buttons.push_back(std::move(reset_btn));
+                rows_.push_back(std::move(r));
+            }
+        }
+    }
+
+    void BuildAboutTab() {
+        if (!owner_->device_about_loaded_) {
+            owner_->RefreshDeviceAboutSnapshot();
+        }
+        owner_->EnsureAboutWallpaperPreviewLoaded();
+        const auto& dev = owner_->device_about_;
+        const bool is_en = I18n::IsEnglish();
+
+        const std::wstring edition_display = is_en
+            ? os::ResolveDeviceWindowsEdition(dev, true)
+            : ZhUiStr(os::ResolveDeviceWindowsEdition(dev, false));
+
+        const std::wstring model_val = !dev.model_display.empty()
+            ? dev.model_display
+            : ((!dev.manufacturer.empty() && !dev.product_model.empty())
+                ? (dev.manufacturer + L" " + dev.product_model)
+                : (!dev.product_model.empty() ? dev.product_model : dev.manufacturer));
+
+        std::wstring hero_os_line = edition_display;
+        if (!dev.windows_display_version.empty()) {
+            hero_os_line += L" · " + dev.windows_display_version;
+        }
+
+        // Core / thread compact summary (avoid redundant "12C / 12T" on non-SMT / ARM64)
+        std::wstring cores_short;
+        if (dev.physical_cores > 0u && dev.logical_cores > 0u) {
+            if (dev.logical_cores > dev.physical_cores) {
+                cores_short = is_en
+                    ? std::format(L"{}C / {}T", dev.physical_cores, dev.logical_cores)
+                    : ZhUiStr(std::format(L"{} 核 {} 线程", dev.physical_cores, dev.logical_cores));
+            } else {
+                cores_short = is_en
+                    ? std::format(L"{} cores", dev.physical_cores)
+                    : ZhUiStr(std::format(L"{} 核", dev.physical_cores));
+            }
+        } else if (dev.logical_cores > 0u) {
+            cores_short = is_en
+                ? std::format(L"{} cores", dev.logical_cores)
+                : ZhUiStr(std::format(L"{} 核", dev.logical_cores));
+        }
+
+        auto contains_ci = [](std::wstring_view hay, std::wstring_view needle) noexcept -> bool {
+            if (needle.empty() || hay.size() < needle.size()) {
+                return false;
+            }
+            for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+                bool match = true;
+                for (size_t j = 0; j < needle.size(); ++j) {
+                    if (std::towlower(hay[i + j]) != std::towlower(needle[j])) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        std::wstring cpu_full = dev.cpu_name.empty()
+            ? std::wstring(TrZhEn(L"未知", L"Unknown"))
+            : dev.cpu_name;
+        if (!dev.cpu_name.empty()) {
+            if (!dev.cpu_freq_display.empty() &&
+                !contains_ci(dev.cpu_name, L"GHz") &&
+                !contains_ci(dev.cpu_name, L"MHz")) {
+                cpu_full += L" · " + dev.cpu_freq_display;
+            }
+            if (!cores_short.empty()) {
+                cpu_full += is_en
+                    ? std::format(L" ({})", cores_short)
+                    : ZhUiStr(std::format(L"（{}）", cores_short));
+            }
+        }
+
+        std::wstring cpu_card_sub;
+        if (!cores_short.empty() && !dev.cpu_freq_display.empty()) {
+            cpu_card_sub = cores_short + L" · " + dev.cpu_freq_display;
+        } else if (!cores_short.empty()) {
+            cpu_card_sub = cores_short;
+        } else if (!dev.cpu_freq_display.empty()) {
+            cpu_card_sub = dev.cpu_freq_display;
+        } else {
+            cpu_card_sub = dev.arch_name;
+        }
+
+        const std::wstring ram_full = !dev.ram_detail_display.empty()
+            ? dev.ram_detail_display
+            : (dev.ram_display.empty() ? std::wstring(L"\u2014") : dev.ram_display);
+
+        auto format_gpu_spec_line = [is_en](const os::DeviceGpuInfo& g) -> std::wstring {
+            if (g.name.empty()) {
+                return {};
+            }
+            if (!g.vram_display.empty()) {
+                return g.is_integrated
+                    ? (is_en
+                        ? std::format(L"{} ({}, Integrated)", g.name, g.vram_display)
+                        : ZhUiStr(std::format(L"{}（{}，集成显卡）", g.name, g.vram_display)))
+                    : std::format(L"{} ({})", g.name, g.vram_display);
+            }
+            if (g.is_integrated) {
+                return is_en
+                    ? std::format(L"{} (Integrated)", g.name)
+                    : ZhUiStr(std::format(L"{}（集成显卡）", g.name));
+            }
+            return g.name;
+        };
+
+        std::wstring gpu_full_multiline;
+        if (!dev.gpus.empty()) {
+            for (const auto& g : dev.gpus) {
+                const std::wstring line = format_gpu_spec_line(g);
+                if (!line.empty()) {
+                    if (!gpu_full_multiline.empty()) {
+                        gpu_full_multiline += L"\n";
+                    }
+                    gpu_full_multiline += line;
+                }
+            }
+        } else if (!dev.gpu_name.empty()) {
+            gpu_full_multiline = !dev.gpu_vram_display.empty()
+                ? std::format(L"{} ({})", dev.gpu_name, dev.gpu_vram_display)
+                : dev.gpu_name;
+        }
+
+        std::wstring storage_used_summary;
+        if (!dev.storage_total_display.empty() && !dev.storage_used_display.empty()) {
+            storage_used_summary = is_en
+                ? std::format(L"{} of {} used", dev.storage_used_display, dev.storage_total_display)
+                : ZhUiStr(std::format(L"已使用 {} 中的 {}", dev.storage_total_display, dev.storage_used_display));
+        }
+        const std::wstring storage_full = !storage_used_summary.empty()
+            ? storage_used_summary
+            : dev.storage_total_display;
+
+        // Group 1: Frameless Device Identity Hero (image-mode wallpaper thumbnail only; concise OS subtitle)
+        {
+            SettingRow hero{};
+            hero.kind = RowKind::AboutHero;
+            const bool pending = dev.has_pending_rename && !dev.pending_computer_name.empty();
+            hero.title = pending
+                ? dev.pending_computer_name
+                : (dev.computer_name.empty()
+                    ? std::wstring(TrZhEn(L"此电脑", L"This PC"))
+                    : dev.computer_name);
+            if (pending) {
+                hero.badge_text = std::wstring(TrZhEn(L"重启后生效", L"Restart to apply"));
+            }
+            hero.subtitle = std::move(hero_os_line);
+
+            InlineActionBtn ren_btn{};
+            ren_btn.label = owner_->device_renaming_
+                ? std::wstring(TrZhEn(L"重命名中...", L"Renaming..."))
+                : std::wstring(TrZhEn(L"重命名", L"Rename"));
+            ren_btn.icon = core::FluentIconGlyph::Rename;
+            ren_btn.enabled = !owner_->device_renaming_;
+            ren_btn.on_click = [this](const RectI&) {
+                if (owner_) owner_->OpenRenamePcModal();
+            };
+            hero.buttons.push_back(std::move(ren_btn));
+
+            InlineActionBtn copy_btn{};
+            copy_btn.label = std::wstring(TrZhEn(L"复制规格", L"Copy specs"));
+            copy_btn.icon = core::FluentIconGlyph::Copy;
+            copy_btn.on_click = [this](const RectI&) {
+                if (owner_) owner_->CopyDeviceSpecsToClipboard();
+            };
+            hero.buttons.push_back(std::move(copy_btn));
+
+            rows_.push_back(std::move(hero));
+        }
+
+        // Group 2: Spacious 4-card Hardware Overview (Processor, Graphics, Memory, Storage)
+        {
+            SettingRow cards{};
+            cards.kind = RowKind::AboutSpecCards;
+
+            // Card 1: Processor (model name first, cores/threads + base frequency second)
+            {
+                SpecField sf{};
+                sf.label = std::wstring(TrZhEn(L"处理器", L"Processor"));
+                const std::wstring cpu_title = !dev.cpu_short_name.empty()
+                    ? dev.cpu_short_name
+                    : dev.cpu_name;
+                sf.value = cpu_title.empty() ? std::wstring(L"\u2014") : cpu_title;
+                sf.sub_value = cpu_card_sub;
+                sf.copy_value = cpu_full;
+                cards.spec_fields.push_back(std::move(sf));
+            }
+
+            // Card 2: Graphics (model name first; handles iGPU, dGPU, hybrid iGPU+dGPU, and multi-dGPU)
+            {
+                SpecField sf{};
+                sf.label = std::wstring(TrZhEn(L"显卡", L"Graphics"));
+                if (dev.gpus.empty()) {
+                    sf.value = dev.gpu_name.empty() ? std::wstring(L"\u2014") : dev.gpu_name;
+                } else {
+                    const auto& g0 = dev.gpus.front();
+                    const std::wstring g0_title = !g0.short_name.empty() ? g0.short_name : g0.name;
+                    if (dev.gpus.size() == 1u) {
+                        sf.value = g0_title;
+                        if (!g0.vram_display.empty()) {
+                            if (g0.is_integrated) {
+                                sf.sub_value = is_en
+                                    ? std::format(L"Integrated · {} dedicated", g0.vram_display)
+                                    : ZhUiStr(std::format(L"集成显卡 · {} 专用", g0.vram_display));
+                            } else {
+                                sf.sub_value = is_en
+                                    ? std::format(L"{} VRAM", g0.vram_display)
+                                    : ZhUiStr(std::format(L"{} 显存", g0.vram_display));
+                            }
+                        } else if (g0.is_integrated) {
+                            sf.sub_value = std::wstring(TrZhEn(L"集成显卡 · 共享显存", L"Integrated · Shared memory"));
+                        } else {
+                            sf.sub_value = std::wstring(TrZhEn(L"独立显卡", L"Dedicated GPU"));
+                        }
+                    } else {
+                        bool all_same = true;
+                        for (size_t gi = 1u; gi < dev.gpus.size(); ++gi) {
+                            if (dev.gpus[gi].name != g0.name) {
+                                all_same = false;
+                                break;
+                            }
+                        }
+                        if (all_same) {
+                            sf.value = std::format(L"{}\u00D7 {}", dev.gpus.size(), g0_title);
+                            if (!g0.vram_display.empty()) {
+                                sf.sub_value = is_en
+                                    ? std::format(L"{} VRAM each", g0.vram_display)
+                                    : ZhUiStr(std::format(L"每卡 {} 显存", g0.vram_display));
+                            } else {
+                                sf.sub_value = is_en
+                                    ? std::format(L"{} GPUs", dev.gpus.size())
+                                    : ZhUiStr(std::format(L"共 {} 块显卡", dev.gpus.size()));
+                            }
+                        } else {
+                            sf.value = g0_title;
+                            std::wstring primary_meta;
+                            if (!g0.vram_display.empty()) {
+                                primary_meta = is_en
+                                    ? std::format(L"{} VRAM", g0.vram_display)
+                                    : ZhUiStr(std::format(L"{} 显存", g0.vram_display));
+                            } else if (g0.is_integrated) {
+                                primary_meta = std::wstring(TrZhEn(L"集成显卡", L"Integrated"));
+                            }
+                            if (dev.gpus.size() == 2u) {
+                                const auto& g1 = dev.gpus[1];
+                                const std::wstring g1_title = !g1.short_name.empty() ? g1.short_name : g1.name;
+                                sf.sub_value = !primary_meta.empty()
+                                    ? std::format(L"{} · + {}", primary_meta, g1_title)
+                                    : std::format(L"+ {}", g1_title);
+                            } else {
+                                const std::wstring count_tag = is_en
+                                    ? std::format(L"{} GPUs", dev.gpus.size())
+                                    : ZhUiStr(std::format(L"共 {} 块显卡", dev.gpus.size()));
+                                sf.sub_value = !primary_meta.empty()
+                                    ? (primary_meta + L" · " + count_tag)
+                                    : count_tag;
+                            }
+                        }
+                    }
+                }
+                sf.copy_value = gpu_full_multiline;
+                cards.spec_fields.push_back(std::move(sf));
+            }
+
+            // Card 3: Memory
+            {
+                SpecField sf{};
+                sf.label = std::wstring(TrZhEn(L"内存", L"Memory"));
+                sf.value = dev.ram_display.empty() ? std::wstring(L"\u2014") : dev.ram_display;
+                if (dev.ram_speed_mts > 0u && !dev.ram_type.empty()) {
+                    sf.sub_value = std::format(L"{} · {} MT/s", dev.ram_type, dev.ram_speed_mts);
+                } else if (dev.ram_speed_mts > 0u) {
+                    sf.sub_value = std::format(L"{} MT/s", dev.ram_speed_mts);
+                } else if (!dev.ram_type.empty()) {
+                    sf.sub_value = dev.ram_type;
+                } else {
+                    sf.sub_value = dev.arch_name;
+                }
+                sf.copy_value = ram_full;
+                cards.spec_fields.push_back(std::move(sf));
+            }
+
+            // Card 4: Storage
+            {
+                SpecField sf{};
+                sf.label = std::wstring(TrZhEn(L"存储", L"Storage"));
+                sf.value = dev.storage_total_display.empty()
+                    ? std::wstring(L"\u2014")
+                    : dev.storage_total_display;
+                sf.sub_value = storage_used_summary;
+                sf.copy_value = storage_full;
+                cards.spec_fields.push_back(std::move(sf));
+            }
+
+            rows_.push_back(std::move(cards));
+        }
+
+        // Group 3: Frameless Device Information (static read-only info, click any row to copy)
+        {
+            AddSectionHeader(std::wstring(TrZhEn(L"设备信息", L"Device information")));
+
+            SettingRow grid{};
+            grid.kind = RowKind::SpecGrid;
+            grid.spec_inline_kv = true;
+            grid.spec_frameless = true;
+
+            {
+                SpecField name_f{};
+                name_f.label = std::wstring(TrZhEn(L"设备名称", L"Device name"));
+                if (dev.has_pending_rename && !dev.pending_computer_name.empty()) {
+                    name_f.value = is_en
+                        ? std::format(L"{} (Pending restart · current: {})",
+                            dev.pending_computer_name, dev.computer_name)
+                        : ZhUiStr(std::format(L"{}（重启后生效 · 当前：{}）",
+                            dev.pending_computer_name, dev.computer_name));
+                    name_f.copy_value = dev.pending_computer_name;
+                } else {
+                    name_f.value = dev.computer_name.empty() ? std::wstring(L"\u2014") : dev.computer_name;
+                }
+                grid.spec_fields.push_back(std::move(name_f));
+            }
+
+            grid.spec_fields.push_back(SpecField{
+                std::wstring(TrZhEn(L"处理器", L"Processor")),
+                cpu_full,
+                true});
+
+            grid.spec_fields.push_back(SpecField{
+                std::wstring(TrZhEn(L"已安装内存", L"Installed RAM")),
+                ram_full,
+                true});
+
+            if (!gpu_full_multiline.empty()) {
+                grid.spec_fields.push_back(SpecField{
+                    std::wstring(TrZhEn(L"图形卡", L"Graphics card")),
+                    gpu_full_multiline,
+                    true});
+            }
+
+            if (!storage_full.empty()) {
+                grid.spec_fields.push_back(SpecField{
+                    std::wstring(TrZhEn(L"存储空间", L"Storage")),
+                    storage_full,
+                    true});
+            }
+
+            grid.spec_fields.push_back(SpecField{
+                std::wstring(TrZhEn(L"系统类型", L"System type")),
+                is_en
+                    ? std::format(L"64-bit operating system, {}-based processor", dev.arch_name)
+                    : ZhUiStr(std::format(L"64 位操作系统，基于 {} 的处理器", dev.arch_name)),
+                true});
+
+            if (!model_val.empty()) {
+                grid.spec_fields.push_back(SpecField{
+                    dev.model_is_motherboard
+                        ? std::wstring(TrZhEn(L"主板", L"Motherboard"))
+                        : std::wstring(TrZhEn(L"设备型号", L"Device model")),
+                    model_val,
+                    true});
+            }
+
+            if (!dev.device_id.empty()) {
+                grid.spec_fields.push_back(SpecField{
+                    std::wstring(TrZhEn(L"设备 ID", L"Device ID")),
+                    dev.device_id,
+                    true});
+            }
+
+            if (!dev.product_id.empty()) {
+                grid.spec_fields.push_back(SpecField{
+                    std::wstring(TrZhEn(L"产品 ID", L"Product ID")),
+                    dev.product_id,
+                    true});
+            }
+
+            rows_.push_back(std::move(grid));
+        }
+
+        // Group 4: Frameless Windows Specifications & Activation (unified column alignment)
+        {
+            AddSectionHeader(std::wstring(TrZhEn(L"Windows 规格与激活", L"Windows specifications & activation")));
+
+            SettingRow wgrid{};
+            wgrid.kind = RowKind::SpecGrid;
+            wgrid.spec_inline_kv = true;
+            wgrid.spec_frameless = true;
+            wgrid.spec_fields.push_back(SpecField{
+                std::wstring(TrZhEn(L"版本", L"Edition")),
+                edition_display,
+                true});
+            wgrid.spec_fields.push_back(SpecField{
+                std::wstring(TrZhEn(L"版本号", L"Version")),
+                dev.windows_display_version.empty() ? std::wstring(L"\u2014") : dev.windows_display_version,
+                true});
+            wgrid.spec_fields.push_back(SpecField{
+                std::wstring(TrZhEn(L"操作系统内部版本", L"OS build")),
+                dev.windows_build.empty() ? std::wstring(L"\u2014") : dev.windows_build,
+                true});
+            if (!dev.install_date_display.empty()) {
+                wgrid.spec_fields.push_back(SpecField{
+                    std::wstring(TrZhEn(L"安装日期", L"Installed on")),
+                    dev.install_date_display,
+                    true});
+            }
+            rows_.push_back(std::move(wgrid));
+
+            // Frameless Activation row aligned directly with Windows specs columns above
+            {
+                const auto& act = owner_->activation_snapshot_;
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.spec_frameless = true;
+                r.title = std::wstring(TrZhEn(L"激活状态", L"Activation state"));
+                if (owner_->product_key_installing_) {
+                    r.badge_text = std::wstring(TrZhEn(L"安装中...", L"Installing..."));
+                    r.badge_tone = 0;
+                } else if (owner_->activation_loading_ && !act.queried) {
+                    r.badge_text = std::wstring(TrZhEn(L"检测中...", L"Checking..."));
+                    r.badge_tone = 4;
+                } else if (act.queried && act.query_succeeded) {
+                    if (act.status == os::WindowsLicenseStatus::Licensed) {
+                        r.badge_text = std::wstring(TrZhEn(L"已激活", L"Active"));
+                        r.badge_tone = 1; // Success green
+                    } else if (act.status == os::WindowsLicenseStatus::OobGrace ||
+                               act.status == os::WindowsLicenseStatus::OotGrace ||
+                               act.status == os::WindowsLicenseStatus::ExtendedGrace) {
+                        r.badge_text = std::wstring(TrZhEn(L"宽限期", L"Grace period"));
+                        r.badge_tone = 2; // Warning amber
+                    } else {
+                        r.badge_text = std::wstring(TrZhEn(L"未激活", L"Not active"));
+                        r.badge_tone = 3; // Danger red
+                    }
+                } else {
+                    r.badge_text = std::wstring(TrZhEn(L"未知", L"Unknown"));
+                    r.badge_tone = 4;
+                }
+                r.height_dip = 38.0f;
+                r.exclude_from_unified_width = true;
+
+                InlineActionBtn key_btn{};
+                key_btn.label = std::wstring(TrZhEn(L"更改产品密钥", L"Change product key"));
+                key_btn.icon = core::FluentIconGlyph::ShieldAdmin;
+                key_btn.enabled = !owner_->product_key_installing_;
+                key_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->OpenProductKeyModal();
+                };
+                r.buttons.push_back(std::move(key_btn));
+                rows_.push_back(std::move(r));
+            }
+        }
+    }
+
+    void BuildLiteShellTab(const core::AppConfig& app_cfg) {
+        // Group 1: General (LiteShell UI Language)
+        {
+            AddSectionHeader(std::wstring(TrZhEn(L"常规", L"General")));
+
+            SettingRow r{};
+            r.kind = RowKind::Segmented;
+            r.title = std::wstring(TrZhEn(L"界面语言", L"Interface language"));
+            r.subtitle = std::wstring(TrZhEn(
+                L"仅影响 LiteShell 界面",
+                L"LiteShell UI only"));
+            r.height_dip = kCardRowTallHeightDip;
+            r.segments = {L"简体中文", L"繁體中文", L"English"};
+            const Language cur_lang = ParseLanguageCode(app_cfg.general.language);
+            r.active_segment = (cur_lang == Language::ZhTW) ? 1 : ((cur_lang == Language::EnUS) ? 2 : 0);
+            r.on_segment_selected = [this](size_t idx) {
                 if (!owner_ || !owner_->ctx_.configCenter) return;
                 auto cfg = owner_->ctx_.configCenter->GetConfig();
-                cfg.general.auto_check_updates = on;
+                cfg.general.language = (idx == 1) ? "zh-TW" : ((idx == 2) ? "en-US" : "zh-CN");
                 (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
             };
             rows_.push_back(std::move(r));
         }
 
-        // 7. Version & Check for Updates (last item of System tab)
+        // Built-in tools (Launcher, Clipboard, Screenshots, Screen recording, OCR) right after General
+        BuildLauncherTab(app_cfg);
+
+        // Group 2: Updates
+        updates_section_row_index_ = rows_.size();
+        AddSectionHeader(std::wstring(TrZhEn(L"更新", L"Updates")));
+
+        // 1. Version & Check / Download / Install
         {
             const UpdateSnapshot& upd = owner_->update_snapshot_;
             const std::string cur_ver_utf8 = !upd.current_version.empty()
@@ -6542,8 +12171,8 @@ private:
                         r.buttons.push_back(std::move(check_btn));
                     } else {
                         r.subtitle = I18n::IsEnglish()
-                            ? std::format(L"v{} downloaded and verified, ready to deploy", latest_ver_w)
-                            : ZhUiStr(std::format(L"v{} 已下载并校验完成，点击立即部署", latest_ver_w));
+                            ? std::format(L"v{} is ready to install", latest_ver_w)
+                            : ZhUiStr(std::format(L"v{} 已准备就绪，点击立即更新", latest_ver_w));
 
                         InlineActionBtn refresh_btn{};
                         refresh_btn.icon = core::FluentIconGlyph::Refresh;
@@ -6568,7 +12197,7 @@ private:
                         r.buttons.push_back(std::move(del_btn));
 
                         InlineActionBtn deploy_btn{};
-                        deploy_btn.label = std::wstring(TrZhEn(L"立即部署", L"Deploy now"));
+                        deploy_btn.label = std::wstring(TrZhEn(L"立即更新", L"Install now"));
                         deploy_btn.icon = core::FluentIconGlyph::CheckMark;
                         deploy_btn.accent = true;
                         deploy_btn.on_click = [this](const RectI&) {
@@ -6588,11 +12217,11 @@ private:
                         case UpdateErrorKind::RateLimited:
                             r.subtitle = std::wstring(TrZhEn(
                                 L"请求过于频繁，请稍后重试",
-                                L"GitHub API rate limit reached, try again later"));
+                                L"Too many requests, please try again later"));
                             break;
                         case UpdateErrorKind::NoMatchingAsset:
                             r.subtitle = std::wstring(TrZhEn(
-                                L"发布页未找到当前架构的更新包",
+                                L"未找到适用于当前系统的更新包",
                                 L"No matching package for this architecture"));
                             break;
                         case UpdateErrorKind::DownloadFailed:
@@ -6602,23 +12231,23 @@ private:
                             break;
                         case UpdateErrorKind::ChecksumMismatch:
                             r.subtitle = std::wstring(TrZhEn(
-                                L"更新包 SHA-256 校验失败，请重新下载",
-                                L"Package SHA-256 verification failed"));
+                                L"安装包校验失败，请重试",
+                                L"Package verification failed, please retry"));
                             break;
                         case UpdateErrorKind::ExtractFailed:
                             r.subtitle = std::wstring(TrZhEn(
                                 L"更新包解压失败，请重试",
-                                L"Failed to extract update archive"));
+                                L"Failed to extract update package"));
                             break;
                         case UpdateErrorKind::DeployScriptMissing:
                             r.subtitle = std::wstring(TrZhEn(
-                                L"更新包缺少 Deploy.ps1 部署脚本",
-                                L"Deploy.ps1 was not found in the update package"));
+                                L"更新包不完整，请重新下载",
+                                L"Update package is incomplete, please download again"));
                             break;
                         case UpdateErrorKind::DeployLaunchFailed:
                             r.subtitle = std::wstring(TrZhEn(
-                                L"启动更新部署失败，请重试",
-                                L"Failed to launch update deployment"));
+                                L"无法启动更新程序，请重试",
+                                L"Failed to start update installer"));
                             break;
                         case UpdateErrorKind::NetworkFailed:
                         default:
@@ -6659,8 +12288,8 @@ private:
                             ? std::format(L"Skipped notifications for v{}", ignored_ver_w)
                             : ZhUiStr(std::format(L"已忽略版本 v{} 的更新提醒", ignored_ver_w)))
                         : std::wstring(TrZhEn(
-                            L"从 GitHub Releases 检查并热部署新版本",
-                            L"Check GitHub Releases for new versions"));
+                            L"检查是否有可用更新",
+                            L"Check for available updates"));
 
                     if (!ignored_ver_w.empty()) {
                         InlineActionBtn unignore_btn{};
@@ -6700,9 +12329,9 @@ private:
             if (show_update_details) {
                 r.header_button_count = r.buttons.size();
                 r.detail_text = !localized_notes.empty()
-                    ? os::FileSystemUtils::Utf8ToWide(localized_notes)
+                    ? ZhUiStr(os::FileSystemUtils::Utf8ToWide(localized_notes))
                     : std::wstring(TrZhEn(
-                          L"此版本未附带简要说明，可在 GitHub 发布页查看完整变更。",
+                          L"此版本未附带简要说明，可在 GitHub 查看完整变更。",
                           L"No summary provided; view full release notes on GitHub."));
                 r.detail_expanded = update_notes_expanded_;
                 r.detail_collapsed_lines = 3;
@@ -6719,9 +12348,6 @@ private:
                 toggle_btn.on_click = [this](const RectI&) {
                     update_notes_expanded_ = !update_notes_expanded_;
                     RebuildRows();
-                    if (update_notes_expanded_) {
-                        ScrollToBottom();
-                    }
                 };
                 r.buttons.push_back(std::move(toggle_btn));
 
@@ -6739,6 +12365,179 @@ private:
             }
 
             rows_.push_back(std::move(r));
+        }
+
+        // 2. Auto-check updates at startup
+        {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"启动时自动检查更新", L"Check for updates at startup"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.toggle_on = app_cfg.general.auto_check_updates;
+            r.on_toggle = [this](bool on) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.general.auto_check_updates = on;
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        // Group 3: Maintenance
+        AddSectionHeader(std::wstring(TrZhEn(L"维护", L"Maintenance")));
+
+        // 1. Restart LiteShell
+        {
+            SettingRow r{};
+            r.kind = RowKind::ActionPair;
+            r.title = std::wstring(TrZhEn(L"重启桌面环境", L"Restart LiteShell"));
+            r.subtitle = std::wstring(TrZhEn(
+                L"不影响已打开的应用",
+                L"Open apps remain unaffected"));
+            r.height_dip = kCardRowTallHeightDip;
+
+            InlineActionBtn restart_btn{};
+            restart_btn.label = std::wstring(TrZhEn(L"立即重启", L"Restart"));
+            restart_btn.icon = core::FluentIconGlyph::Restart;
+            restart_btn.on_click = [this](const RectI&) {
+                if (owner_) owner_->RequestHostRestart();
+            };
+            r.buttons.push_back(std::move(restart_btn));
+            rows_.push_back(std::move(r));
+        }
+
+        // 2. Restore Default Settings (promoted from Diagnostics for discoverability)
+        {
+            SettingRow r{};
+            r.kind = RowKind::ActionPair;
+            r.title = std::wstring(TrZhEn(L"恢复默认设置", L"Restore default settings"));
+            r.subtitle = std::wstring(TrZhEn(
+                L"保留壁纸与固定项",
+                L"Keeps wallpaper and pinned items"));
+            r.height_dip = kCardRowTallHeightDip;
+
+            InlineActionBtn reset_btn{};
+            reset_btn.label = std::wstring(TrZhEn(L"恢复默认", L"Reset"));
+            reset_btn.icon = core::FluentIconGlyph::History;
+            reset_btn.on_click = [this](const RectI&) {
+                if (owner_) {
+                    SetColorPickerInputsVisible(false);
+                    owner_->active_modal_ = OverlayModalKind::RestoreDefaultsConfirm;
+                    Invalidate();
+                }
+            };
+            r.buttons.push_back(std::move(reset_btn));
+            rows_.push_back(std::move(r));
+        }
+
+        // 3. Uninstall LiteShell
+        {
+            SettingRow r{};
+            r.kind = RowKind::ActionPair;
+            r.title = std::wstring(TrZhEn(L"卸载 LiteShell", L"Uninstall LiteShell"));
+            r.height_dip = kCardRowCompactHeightDip;
+
+            InlineActionBtn uninst_btn{};
+            uninst_btn.label = std::wstring(TrZhEn(L"卸载", L"Uninstall"));
+            uninst_btn.icon = core::FluentIconGlyph::Delete;
+            uninst_btn.danger = true;
+            uninst_btn.on_click = [this](const RectI&) {
+                if (owner_) {
+                    SetColorPickerInputsVisible(false);
+                    owner_->keep_user_config_ = false;
+                    owner_->active_modal_ = OverlayModalKind::UninstallConfirm;
+                    Invalidate();
+                }
+            };
+            r.buttons.push_back(std::move(uninst_btn));
+            rows_.push_back(std::move(r));
+        }
+
+        // Group 4: Diagnostics & advanced (collapsed by default)
+        {
+            SettingRow r{};
+            r.kind = RowKind::Disclosure;
+            r.title = std::wstring(TrZhEn(L"诊断与高级", L"Diagnostics & advanced"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.toggle_on = owner_->system_advanced_expanded_;
+            r.on_toggle = [this](bool expanded) {
+                if (!owner_) return;
+                owner_->system_advanced_expanded_ = expanded;
+                RebuildRows();
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        if (owner_->system_advanced_expanded_) {
+            const std::wstring cfg_dir_str =
+                (owner_->ctx_.configCenter != nullptr)
+                    ? owner_->ctx_.configCenter->GetConfigDir().wstring()
+                    : std::wstring{};
+
+            // Config Folder
+            {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"配置文件目录", L"Configuration folder"));
+                r.subtitle = cfg_dir_str;
+                r.height_dip = kCardRowTallHeightDip;
+
+                InlineActionBtn open_dir_btn{};
+                open_dir_btn.label = std::wstring(TrZhEn(L"打开目录", L"Open folder"));
+                open_dir_btn.icon = core::FluentIconGlyph::FolderOpen;
+                open_dir_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->OpenConfigFolderInFileManager();
+                };
+                r.buttons.push_back(std::move(open_dir_btn));
+                rows_.push_back(std::move(r));
+            }
+
+            // Log Level
+            {
+                const LogLevel cur_level = ParseLogLevel(app_cfg.general.log_level);
+                SettingRow r{};
+                r.kind = RowKind::Dropdown;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"诊断日志级别", L"Diagnostic log level"));
+                r.height_dip = kCardRowCompactHeightDip;
+
+                InlineActionBtn combo{};
+                combo.label = std::wstring(FormatLogLevelLabel(cur_level));
+                combo.dropdown_chevron = true;
+                combo.on_click = [this, cur_level](const RectI& anchor_px) {
+                    ShowLogLevelDropdownMenu(cur_level, anchor_px);
+                };
+                r.buttons.push_back(std::move(combo));
+                rows_.push_back(std::move(r));
+            }
+
+            // Logs & Crash Dumps Folder + Clear
+            {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"日志与崩溃报告", L"Logs & crash reports"));
+                r.subtitle = Logger::ResolveLogsDirectory();
+                r.height_dip = kCardRowTallHeightDip;
+
+                InlineActionBtn clear_btn{};
+                clear_btn.label = std::wstring(TrZhEn(L"清空日志", L"Clear"));
+                clear_btn.icon = core::FluentIconGlyph::Delete;
+                clear_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->ClearLogsAndDumpsWithToast();
+                };
+                r.buttons.push_back(std::move(clear_btn));
+
+                InlineActionBtn open_logs_btn{};
+                open_logs_btn.label = std::wstring(TrZhEn(L"打开目录", L"Open folder"));
+                open_logs_btn.icon = core::FluentIconGlyph::FolderOpen;
+                open_logs_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->OpenLogsFolderInFileManager();
+                };
+                r.buttons.push_back(std::move(open_logs_btn));
+                rows_.push_back(std::move(r));
+            }
         }
     }
 
@@ -6827,8 +12626,8 @@ private:
         for (int32_t d = 1; d <= 6; ++d) {
             ui::PopupMenuItem item{};
             item.label = I18n::IsEnglish()
-                ? std::format(L"Depth {} {}", d, d == 1 ? L"(Root only)" : L"levels")
-                : ZhUiStr(std::format(L"扫描深度 {} 层{}", d, d == 1 ? L" (仅当前层)" : L""));
+                ? std::format(L"{} {}", d, d == 1 ? L"level (folder only)" : L"levels")
+                : ZhUiStr(std::format(L"{} 层{}", d, d == 1 ? L"（仅当前目录）" : L""));
             item.is_checked = (d == current_depth);
             item.is_radio_check = true;
             item.on_invoke = [this, alive, root_idx, d]() {
@@ -7236,7 +13035,14 @@ private:
         auto alive = owner_->alive_token_;
         for (const auto& res : disp.supported_resolutions) {
             ui::PopupMenuItem item{};
-            item.label = std::format(L"{} \u00D7 {}", res.width, res.height);
+            const bool is_rec =
+                (disp.adv.preferred_width > 0u && disp.adv.preferred_height > 0u &&
+                 res.width == disp.adv.preferred_width && res.height == disp.adv.preferred_height);
+            item.label = std::format(
+                L"{} \u00D7 {}{}",
+                res.width,
+                res.height,
+                is_rec ? TrZhEn(L" (推荐)", L" (Recommended)") : std::wstring_view{});
             item.is_checked =
                 (res.width == disp.current_width && res.height == disp.current_height);
             item.is_radio_check = true;
@@ -7254,6 +13060,308 @@ private:
         placement.monitor = owner_->active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
         placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    [[nodiscard]] static std::wstring FormatPowerButtonActionLabel(os::PowerButtonAction act) {
+        switch (act) {
+            case os::PowerButtonAction::DoNothing: return std::wstring(TrZhEn(L"无操作", L"Do nothing"));
+            case os::PowerButtonAction::Sleep:     return std::wstring(TrZhEn(L"睡眠", L"Sleep"));
+            case os::PowerButtonAction::Hibernate: return std::wstring(TrZhEn(L"休眠", L"Hibernate"));
+            case os::PowerButtonAction::ShutDown:  return std::wstring(TrZhEn(L"关机", L"Shut down"));
+        }
+        return std::wstring(TrZhEn(L"睡眠", L"Sleep"));
+    }
+
+    void ShowPowerButtonActionDropdownMenu(
+        os::PowerButtonAction current,
+        bool is_lid,
+        bool on_battery,
+        const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        std::vector<os::PowerButtonAction> opts = {
+            os::PowerButtonAction::DoNothing,
+            os::PowerButtonAction::Sleep,
+        };
+        if (owner_->power_snapshot_.hibernate_supported || current == os::PowerButtonAction::Hibernate) {
+            opts.push_back(os::PowerButtonAction::Hibernate);
+        }
+        opts.push_back(os::PowerButtonAction::ShutDown);
+
+        std::vector<ui::PopupMenuItem> items;
+        auto alive = owner_->alive_token_;
+        for (const auto act : opts) {
+            ui::PopupMenuItem it{};
+            it.label = FormatPowerButtonActionLabel(act);
+            it.is_checked = (act == current);
+            it.is_radio_check = true;
+            it.on_invoke = [this, alive, is_lid, on_battery, act]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                const bool ok = is_lid
+                    ? os::SetLidCloseAction(on_battery, act)
+                    : os::SetPowerButtonAction(on_battery, act);
+                if (!ok) {
+                    owner_->ShowToastWarning(std::wstring(TrZhEn(
+                        L"电源操作设置失败", L"Failed to update power action")));
+                }
+                owner_->RefreshSystemAndPowerSnapshots();
+                RebuildRows();
+            };
+            items.push_back(std::move(it));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowConsoleLockDropdownMenu(bool current, bool on_battery, const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        std::vector<ui::PopupMenuItem> items;
+        auto alive = owner_->alive_token_;
+        for (const bool opt : {true, false}) {
+            ui::PopupMenuItem it{};
+            it.label = std::wstring(opt ? TrZhEn(L"是", L"Yes") : TrZhEn(L"否", L"No"));
+            it.is_checked = (opt == current);
+            it.is_radio_check = true;
+            it.on_invoke = [this, alive, on_battery, opt]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                owner_->SetConsoleLockOnWakeAsync(on_battery, opt);
+            };
+            items.push_back(std::move(it));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowStorageSenseCadenceMenu(uint32_t current, const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        struct CadenceOpt {
+            uint32_t value;
+            const wchar_t* zh;
+            const wchar_t* en;
+        };
+        static constexpr std::array<CadenceOpt, 4> kOpts = {{
+            {0u,  L"磁盘空间不足时", L"Low disk space"},
+            {1u,  L"每天",           L"Every day"},
+            {7u,  L"每周",           L"Every week"},
+            {30u, L"每月",           L"Every month"},
+        }};
+
+        std::vector<ui::PopupMenuItem> items;
+        auto alive = owner_->alive_token_;
+        for (const auto& opt : kOpts) {
+            ui::PopupMenuItem it{};
+            it.label = std::wstring(TrZhEn(opt.zh, opt.en));
+            it.is_checked = (opt.value == current);
+            it.is_radio_check = true;
+            it.on_invoke = [this, alive, v = opt.value]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                auto updated = owner_->storage_sense_;
+                updated.run_cadence = v;
+                (void)os::ApplyStorageSenseSettings(updated);
+                owner_->storage_sense_ = os::QueryStorageSenseSettings();
+                RebuildRows();
+            };
+            items.push_back(std::move(it));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowStorageSenseDaysMenu(uint32_t current, bool is_downloads, const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        static constexpr std::array<uint32_t, 5> kDays = {0u, 1u, 14u, 30u, 60u};
+        std::vector<ui::PopupMenuItem> items;
+        auto alive = owner_->alive_token_;
+        for (const uint32_t d : kDays) {
+            ui::PopupMenuItem it{};
+            if (d == 0u) {
+                it.label = std::wstring(TrZhEn(L"从不", L"Never"));
+            } else if (d == 1u) {
+                it.label = std::wstring(TrZhEn(L"超过 1 天", L"Over 1 day"));
+            } else {
+                it.label = I18n::IsEnglish()
+                    ? std::format(L"Over {} days", d)
+                    : ZhUiStr(std::format(L"超过 {} 天", d));
+            }
+            it.is_checked = (d == current);
+            it.is_radio_check = true;
+            it.on_invoke = [this, alive, is_downloads, d]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                auto updated = owner_->storage_sense_;
+                if (is_downloads) {
+                    updated.downloads_days = d;
+                } else {
+                    updated.recycle_bin_days = d;
+                }
+                (void)os::ApplyStorageSenseSettings(updated);
+                owner_->storage_sense_ = os::QueryStorageSenseSettings();
+                RebuildRows();
+            };
+            items.push_back(std::move(it));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowMouseSpeedDropdownMenu(const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        const uint32_t current = owner_->mouse_snapshot_.pointer_speed;
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(20);
+        auto alive = owner_->alive_token_;
+        for (uint32_t spd = 1u; spd <= 20u; ++spd) {
+            ui::PopupMenuItem it{};
+            it.label = (spd == 10u)
+                ? std::wstring(TrZhEn(L"10 (默认)", L"10 (Default)"))
+                : std::format(L"{}", spd);
+            it.is_checked = (spd == current);
+            it.is_radio_check = true;
+            it.on_invoke = [this, alive, spd]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                if (!os::SetMousePointerSpeed(spd)) {
+                    owner_->ShowToastWarning(std::wstring(TrZhEn(
+                        L"鼠标指针速度设置失败", L"Failed to update pointer speed")));
+                }
+                owner_->RefreshMouseSettingsSnapshot();
+                RebuildRows();
+            };
+            items.push_back(std::move(it));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowMouseWheelLinesDropdownMenu(const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        constexpr std::array<uint32_t, 10> kPresets = {1, 2, 3, 5, 6, 8, 10, 15, 20, WHEEL_PAGESCROLL};
+        const uint32_t current = owner_->mouse_snapshot_.wheel_scroll_lines;
+        std::vector<ui::PopupMenuItem> items;
+        auto alive = owner_->alive_token_;
+        for (const uint32_t val : kPresets) {
+            ui::PopupMenuItem it{};
+            if (val == WHEEL_PAGESCROLL) {
+                it.label = std::wstring(TrZhEn(L"每次一屏", L"One screen"));
+            } else if (val == 3u) {
+                it.label = std::wstring(TrZhEn(L"3 行 (默认)", L"3 lines (Default)"));
+            } else {
+                it.label = I18n::IsEnglish()
+                    ? std::format(L"{} lines", val)
+                    : ZhUiStr(std::format(L"{} 行", val));
+            }
+            it.is_checked = (val == current);
+            it.is_radio_check = true;
+            it.on_invoke = [this, alive, val]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                if (!os::SetMouseWheelScrollLines(val)) {
+                    owner_->ShowToastWarning(std::wstring(TrZhEn(
+                        L"滚轮行数设置失败", L"Failed to update wheel scroll lines")));
+                }
+                owner_->RefreshMouseSettingsSnapshot();
+                RebuildRows();
+            };
+            items.push_back(std::move(it));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowTimeZoneDropdownMenu(const RectI& anchor_px) {
+        if (!owner_ || owner_->datetime_snapshot_.time_zones.empty()) return;
+        EnsureSharedPopupReady();
+
+        const auto& dt = owner_->datetime_snapshot_;
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(dt.time_zones.size());
+        auto alive = owner_->alive_token_;
+        for (const auto& tz : dt.time_zones) {
+            ui::PopupMenuItem it{};
+            it.label = tz.display_name;
+            it.is_checked = (::_wcsicmp(tz.key_name.c_str(), dt.current_tz_key.c_str()) == 0);
+            it.is_radio_check = true;
+            it.on_invoke = [this, alive, key = tz.key_name, auto_dst = dt.auto_dst_enabled]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                std::wstring err;
+                if (!os::SetTimeZoneByKey(key, auto_dst, err)) {
+                    owner_->ShowToastWarning(std::wstring(TrZhEn(
+                        L"切换时区失败", L"Failed to change time zone")));
+                } else {
+                    owner_->ShowToastInfo(std::wstring(TrZhEn(
+                        L"时区已更新", L"Time zone updated")));
+                }
+                owner_->datetime_snapshot_ = os::QueryDateTimeSnapshot();
+                RebuildRows();
+            };
+            items.push_back(std::move(it));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = (std::max)(300.0f, ComputeDropdownMenuMinWidthDip(anchor_px));
         placement.dismiss_other_flyouts = false;
         (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
             owner_->GetHwnd(), placement, std::move(items));
@@ -7633,8 +13741,7 @@ private:
             ui::PopupMenuItem queue_item{};
             queue_item.label = std::wstring(TrZhEn(L"打开打印队列", L"Open print queue"));
             queue_item.icon = core::FluentIconGlyph::Print;
-            queue_item.on_invoke = [dlg = owner_, printer_name]() {
-                if (dlg) dlg->HideDialog(true);
+            queue_item.on_invoke = [printer_name]() {
                 os::LaunchPrinterQueue(printer_name);
             };
             items.push_back(std::move(queue_item));
@@ -7644,8 +13751,7 @@ private:
             ui::PopupMenuItem pref_item{};
             pref_item.label = std::wstring(TrZhEn(L"打印首选项", L"Printing preferences"));
             pref_item.icon = core::FluentIconGlyph::Settings;
-            pref_item.on_invoke = [dlg = owner_, printer_name]() {
-                if (dlg) dlg->HideDialog(true);
+            pref_item.on_invoke = [printer_name]() {
                 os::LaunchPrinterPreferences(printer_name);
             };
             items.push_back(std::move(pref_item));
@@ -7655,8 +13761,7 @@ private:
             ui::PopupMenuItem prop_item{};
             prop_item.label = std::wstring(TrZhEn(L"打印机属性", L"Printer properties"));
             prop_item.icon = core::FluentIconGlyph::Properties;
-            prop_item.on_invoke = [dlg = owner_, printer_name]() {
-                if (dlg) dlg->HideDialog(true);
+            prop_item.on_invoke = [printer_name]() {
                 os::LaunchPrinterProperties(printer_name);
             };
             items.push_back(std::move(prop_item));
@@ -7686,25 +13791,32 @@ private:
     static constexpr std::array<NavMeta, static_cast<size_t>(NavTab::Count)> kNavTabs = {{
         {core::FluentIconGlyph::Personalize, L"个性化", L"Personalization"},
         {core::FluentIconGlyph::TaskbarPanels, L"任务栏与面板", L"Taskbar & panels"},
-        {core::FluentIconGlyph::AllApps, L"LiteShell 组件", L"LiteShell components"},
-        {core::FluentIconGlyph::Devices, L"硬件与设备", L"Hardware & devices"},
+        {core::FluentIconGlyph::SecondScreen, L"显示与设备", L"Display & hardware"},
+        {core::FluentIconGlyph::Bluetooth, L"蓝牙与连接", L"Bluetooth & connections"},
+        {core::FluentIconGlyph::Wifi, L"网络", L"Network"},
+        {core::FluentIconGlyph::Clock, L"时间与语言", L"Time & language"},
         {core::FluentIconGlyph::ShieldAdmin, L"Windows 安全中心", L"Windows Security"},
         {core::FluentIconGlyph::WindowsUpdate, L"Windows 更新", L"Windows Update"},
-        {core::FluentIconGlyph::SystemDevice, L"系统", L"System"},
+        {core::FluentIconGlyph::Info, L"关于", L"About"},
+        {core::FluentIconGlyph::AllApps, L"内置工具", L"Built-in tools"},
+        {core::FluentIconGlyph::Settings, L"LiteShell", L"LiteShell"},
     }};
 
     [[nodiscard]] static std::vector<NavTab> GetVisibleNavTabs() {
         std::vector<NavTab> tabs = {
             NavTab::Personalization,
             NavTab::TaskbarAndPanels,
-            NavTab::Launcher,
             NavTab::Display,
+            NavTab::Devices,
+            NavTab::Network,
+            NavTab::TimeAndLanguage,
         };
         if (os::IsDefenderAvailable()) {
             tabs.push_back(NavTab::Security);
         }
         tabs.push_back(NavTab::WindowsUpdate);
-        tabs.push_back(NavTab::System);
+        tabs.push_back(NavTab::About);
+        tabs.push_back(NavTab::LiteShell);
         return tabs;
     }
 
@@ -7776,8 +13888,7 @@ private:
     void LayoutRowCoordinates() {
         sidebar_width_dip_ = ComputeSidebarWidthDip();
         const RectF vp = GetContentViewportRect();
-        const float card_left = kContentPadHorzDip;
-        const float card_right = (std::max)(card_left + 120.0f, vp.Width() - kContentPadHorzDip);
+        const auto [card_left, card_right] = GetCardColumnBoundsDip(vp);
         const float max_action_pair_btn_w = (std::max)(66.0f, (card_right - card_left) - 140.0f);
         float unified_action_pair_btn_w = 0.0f;
         for (const auto& row : rows_) {
@@ -7789,19 +13900,29 @@ private:
         }
         unified_action_pair_btn_w = (std::min)(unified_action_pair_btn_w, max_action_pair_btn_w);
 
-        float y = kContentPadTopDip;
+        float y = kContentPadTopDip + 38.0f; // Reserve space for Win11-style page title header
 
         for (size_t i = 0; i < rows_.size(); ++i) {
             auto& row = rows_[i];
             if (row.kind == RowKind::SectionHeader && i > 0) {
+                const bool after_about_block =
+                    rows_[i - 1].kind == RowKind::AboutSpecCards ||
+                    rows_[i - 1].spec_frameless;
+                y += after_about_block ? 18.0f : 10.0f;
+            } else if (row.kind == RowKind::AboutSpecCards && i > 0) {
+                y += 16.0f;
+            } else if (i > 0 && rows_[i - 1].spec_frameless && !row.spec_frameless) {
                 y += 10.0f;
             }
             row.top_dip = y;
 
             if (row.checkable) {
+                const float cb_band_h = (!row.detail_text.empty() && row.header_height_dip > 0.0f)
+                    ? row.header_height_dip
+                    : row.height_dip;
                 row.checkbox_rect_dip = RectF::FromXYWH(
                     card_left + 14.0f,
-                    row.top_dip + std::round((row.height_dip - 16.0f) * 0.5f),
+                    row.top_dip + std::round((cb_band_h - 16.0f) * 0.5f),
                     16.0f,
                     16.0f);
             }
@@ -7881,6 +14002,332 @@ private:
                     }
                     row.height_dip = (cy + chip_h + 12.0f) - row.top_dip;
                 }
+            } else if (row.kind == RowKind::WallpaperPreview) {
+                const float aspect = QueryMonitorLandscapeAspect(owner_ ? owner_->active_monitor_ : nullptr);
+                float desired_btn_w = 104.0f;
+                if (!row.buttons.empty()) {
+                    desired_btn_w = ComputeInlineButtonWidthDip(row.buttons[0]);
+                }
+                const WallpaperPreviewLayout pl = ComputeWallpaperPreviewLayout(
+                    card_left,
+                    card_right,
+                    aspect,
+                    row.wallpaper_preview_has_portrait,
+                    desired_btn_w);
+                row.height_dip = pl.row_height_dip;
+                float bx = pl.btn_x;
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    const float bw = (b == 0u) ? pl.btn_w : (std::max)(96.0f, ComputeInlineButtonWidthDip(row.buttons[b]));
+                    row.buttons[b].hit_rect_dip = RectF::FromXYWH(
+                        bx, row.top_dip + pl.btn_y_rel, bw, pl.btn_h);
+                    bx -= bw + 8.0f;
+                }
+            } else if (row.kind == RowKind::WallpaperGallery) {
+                const float aspect = QueryMonitorLandscapeAspect(owner_ ? owner_->active_monitor_ : nullptr);
+                const float inner_left = card_left + 14.0f;
+                const float inner_w = (std::max)(180.0f, (card_right - 14.0f) - inner_left);
+                const size_t n = row.gallery_tiles.size();
+                if (n > 0u) {
+                    const size_t slots = std::max<size_t>(5u, n);
+                    const float gap = 8.0f;
+                    const float tile_w = (inner_w - gap * static_cast<float>(slots - 1u)) / static_cast<float>(slots);
+                    const float tile_h = std::round((std::max)(36.0f, tile_w / aspect));
+                    const float tile_y = row.top_dip + 32.0f;
+                    for (size_t idx = 0; idx < n; ++idx) {
+                        const float tx = inner_left + static_cast<float>(idx) * (tile_w + gap);
+                        row.gallery_tiles[idx].hit_rect_dip = RectF::FromXYWH(tx, tile_y, tile_w, tile_h);
+                    }
+                    row.height_dip = 32.0f + tile_h + 14.0f;
+                } else {
+                    row.height_dip = 96.0f;
+                }
+            } else if (row.kind == RowKind::AboutHero) {
+                // Keep Rename & Copy specs consistently stacked in 2 equal-width rows at all window widths
+                const float col_w = (std::max)(180.0f, card_right - card_left);
+                row.height_dip = 72.0f;
+                const float btn_h = 28.0f;
+                const float stack_gap = 6.0f;
+                if (!row.buttons.empty()) {
+                    const float total_h = static_cast<float>(row.buttons.size()) * btn_h +
+                        static_cast<float>(row.buttons.size() - 1u) * stack_gap;
+                    float by = row.top_dip + std::round((row.height_dip - total_h) * 0.5f);
+                    float max_bw = 96.0f;
+                    for (const auto& b : row.buttons) {
+                        max_bw = (std::max)(max_bw, ComputeInlineButtonWidthDip(b));
+                    }
+                    max_bw = (std::min)(max_bw, (std::max)(104.0f, col_w * 0.30f));
+                    const float bx = card_right - max_bw;
+                    for (auto& b : row.buttons) {
+                        b.hit_rect_dip = RectF::FromXYWH(bx, by, max_bw, btn_h);
+                        by += btn_h + stack_gap;
+                    }
+                }
+            } else if (row.kind == RowKind::AboutSpecCards) {
+                const float total_w = (std::max)(180.0f, card_right - card_left);
+                const size_t n = row.spec_fields.size();
+                // Use 4-across only when spacious (>= 820 DIP); otherwise balanced 2x2 grid so CPU/GPU names breathe.
+                const size_t cols = (total_w >= 820.0f && n >= 4u) ? 4u : 2u;
+                const float gap = 12.0f;
+                const float tile_w = (total_w - gap * static_cast<float>(cols - 1u)) / static_cast<float>(cols);
+                const float tile_h = (cols == 4u) ? 100.0f : 96.0f;
+                const size_t num_rows = (n + cols - 1u) / cols;
+                for (size_t idx = 0; idx < n; ++idx) {
+                    const size_t r = idx / cols;
+                    const size_t c = idx % cols;
+                    const float tx = card_left + static_cast<float>(c) * (tile_w + gap);
+                    const float ty = row.top_dip + static_cast<float>(r) * (tile_h + gap);
+                    row.spec_fields[idx].hit_rect_dip = RectF::FromXYWH(tx, ty, tile_w, tile_h);
+                }
+                row.height_dip = (num_rows > 0)
+                    ? (static_cast<float>(num_rows) * tile_h + static_cast<float>(num_rows - 1u) * gap)
+                    : 0.0f;
+            } else if (row.kind == RowKind::SpecGrid) {
+                const float left_pad = row.spec_frameless ? 2.0f : (row.is_child_row ? 26.0f : 16.0f);
+                const float right_pad = row.spec_frameless ? 2.0f : 16.0f;
+                const float inner_left = card_left + left_pad;
+                const float inner_w = (std::max)(180.0f, (card_right - inner_left) - right_pad);
+                if (row.spec_inline_kv) {
+                    const float label_col_w = std::clamp(
+                        I18n::IsEnglish() ? 132.0f : 120.0f,
+                        88.0f,
+                        inner_w * 0.36f);
+                    const float val_col_w = (std::max)(80.0f, inner_w - label_col_w - 14.0f - 28.0f);
+                    float total_h = row.spec_frameless ? 2.0f : 4.0f;
+                    for (size_t idx = 0; idx < row.spec_fields.size(); ++idx) {
+                        auto& f = row.spec_fields[idx];
+                        float vh = 20.0f;
+                        if (owner_ && owner_->ctx_.brushFontCache && !f.value.empty()) {
+                            if (auto vl = owner_->ctx_.brushFontCache->CreateTextLayout(
+                                    f.value, core::TextFormatRole::Body, val_col_w, 200.0f, false)) {
+                                vl->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                                DWRITE_TEXT_METRICS tm{};
+                                if (SUCCEEDED(vl->GetMetrics(&tm))) {
+                                    vh = (std::max)(20.0f, std::ceil(tm.height));
+                                }
+                            }
+                        }
+                        const float ch = row.spec_frameless
+                            ? (std::max)(34.0f, vh + 14.0f)
+                            : (std::max)(36.0f, vh + 16.0f);
+                        f.hit_rect_dip = RectF::FromXYWH(
+                            row.spec_frameless ? (card_left - 6.0f) : (inner_left - 8.0f),
+                            row.top_dip + total_h + 1.0f,
+                            row.spec_frameless ? (card_right - card_left + 12.0f) : (inner_w + 16.0f),
+                            ch - 2.0f);
+                        total_h += ch;
+                    }
+                    row.height_dip = (std::max)(36.0f, total_h + (row.spec_frameless ? 2.0f : 4.0f));
+                } else {
+                const bool two_col = !row.spec_single_column && (inner_w >= 340.0f);
+                const float col_gap = 20.0f;
+                const float col_w = two_col ? ((inner_w - col_gap) * 0.5f) : inner_w;
+                const float text_right_reserve = row.spec_single_column ? 30.0f : 18.0f;
+                float total_h = row.spec_single_column ? 6.0f : 10.0f;
+                size_t idx = 0;
+                while (idx < row.spec_fields.size()) {
+                    const bool span_full = !two_col || row.spec_fields[idx].full_width ||
+                        (idx + 1u >= row.spec_fields.size()) || row.spec_fields[idx + 1u].full_width;
+                    auto measure_cell = [&](const SpecField& f, float w) -> float {
+                        float vh = 20.0f;
+                        if (owner_ && owner_->ctx_.brushFontCache && !f.value.empty()) {
+                            if (auto vl = owner_->ctx_.brushFontCache->CreateTextLayout(
+                                    f.value, core::TextFormatRole::Body, (std::max)(60.0f, w - text_right_reserve), 80.0f, false)) {
+                                vl->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                                DWRITE_TEXT_METRICS tm{};
+                                if (SUCCEEDED(vl->GetMetrics(&tm))) {
+                                    vh = (std::max)(20.0f, std::ceil(tm.height));
+                                }
+                            }
+                        }
+                        return row.spec_single_column ? (6.0f + 16.0f + 2.0f + vh + 8.0f) : (18.0f + vh + 14.0f);
+                    };
+                    if (span_full) {
+                        const float ch = measure_cell(row.spec_fields[idx], inner_w);
+                        if (row.spec_single_column) {
+                            row.spec_fields[idx].hit_rect_dip = RectF::FromXYWH(
+                                inner_left - 8.0f,
+                                row.top_dip + total_h,
+                                inner_w + 16.0f,
+                                ch - 2.0f);
+                        } else {
+                            row.spec_fields[idx].hit_rect_dip = RectF::FromXYWH(
+                                inner_left - 6.0f,
+                                row.top_dip + total_h - 4.0f,
+                                inner_w + 12.0f,
+                                ch - 4.0f);
+                        }
+                        total_h += ch;
+                        ++idx;
+                    } else {
+                        const float h_left = measure_cell(row.spec_fields[idx], col_w);
+                        const float h_right = measure_cell(row.spec_fields[idx + 1u], col_w);
+                        const float band_h = (std::max)(h_left, h_right);
+                        row.spec_fields[idx].hit_rect_dip = RectF::FromXYWH(
+                            inner_left - 6.0f,
+                            row.top_dip + total_h - 4.0f,
+                            col_w + 10.0f,
+                            band_h - 4.0f);
+                        row.spec_fields[idx + 1u].hit_rect_dip = RectF::FromXYWH(
+                            inner_left + col_w + col_gap - 6.0f,
+                            row.top_dip + total_h - 4.0f,
+                            col_w + 10.0f,
+                            band_h - 4.0f);
+                        total_h += band_h;
+                        idx += 2u;
+                    }
+                }
+                if (!row.buttons.empty()) {
+                    constexpr float kFooterBtnH = 28.0f;
+                    constexpr float kBtnGap = 8.0f;
+                    float bx = card_right - 14.0f;
+                    const float by = row.top_dip + total_h + (row.spec_single_column ? 6.0f : 2.0f);
+                    for (size_t b = row.buttons.size(); b-- > 0;) {
+                        auto& btn = row.buttons[b];
+                        if (btn.hidden) continue;
+                        const float bw = ComputeInlineButtonWidthDip(btn);
+                        bx -= bw;
+                        btn.hit_rect_dip = RectF::FromXYWH(bx, by, bw, kFooterBtnH);
+                        bx -= kBtnGap;
+                    }
+                    total_h += kFooterBtnH + (row.spec_single_column ? 14.0f : 10.0f);
+                }
+                row.height_dip = (std::max)(56.0f, total_h + 4.0f);
+                }
+            } else if (row.kind == RowKind::HotspotEditCard) {
+                const float inner_left = card_left + 26.0f;
+                const float inner_right = card_right - 16.0f;
+                const float inner_w = (std::max)(120.0f, inner_right - inner_left);
+                // buttons layout: [0..n-3]=Band pills, [n-2]=Cancel, [n-1]=Save
+                const size_t total_btns = row.buttons.size();
+                if (total_btns >= 2u) {
+                    const size_t band_count = (total_btns > 2u) ? (total_btns - 2u) : 0u;
+                    if (band_count > 0u) {
+                        constexpr float kBandGap = 6.0f;
+                        const float band_w = (inner_w - kBandGap * static_cast<float>(band_count - 1u)) /
+                            static_cast<float>(band_count);
+                        for (size_t k = 0; k < band_count; ++k) {
+                            row.buttons[k].hit_rect_dip = RectF::FromXYWH(
+                                inner_left + static_cast<float>(k) * (band_w + kBandGap),
+                                row.top_dip + 146.0f,
+                                band_w,
+                                28.0f);
+                        }
+                    }
+
+                    const bool has_err = (owner_ != nullptr && !owner_->hotspot_validation_error_.empty());
+                    const float action_y = row.top_dip + (has_err ? 204.0f : 186.0f);
+                    const float save_w = (std::max)(68.0f, ComputeInlineButtonWidthDip(row.buttons[total_btns - 1u]));
+                    const float cancel_w = (std::max)(68.0f, ComputeInlineButtonWidthDip(row.buttons[total_btns - 2u]));
+                    row.buttons[total_btns - 1u].hit_rect_dip = RectF::FromXYWH(
+                        inner_right - save_w, action_y, save_w, 28.0f);
+                    row.buttons[total_btns - 2u].hit_rect_dip = RectF::FromXYWH(
+                        inner_right - save_w - 8.0f - cancel_w, action_y, cancel_w, 28.0f);
+                    row.height_dip = (action_y - row.top_dip) + 28.0f + 12.0f;
+                } else {
+                    row.height_dip = 220.0f;
+                }
+            } else if (row.kind == RowKind::AdapterIpDnsEditCard) {
+                const float inner_left = card_left + 26.0f;
+                const float inner_right = card_right - 16.0f;
+                const float inner_w = (std::max)(120.0f, inner_right - inner_left);
+                // buttons: [0]=DHCP, [1]=Manual, [2]=Cancel, [3]=Save
+                if (row.buttons.size() >= 4u) {
+                    constexpr float kPillGap = 6.0f;
+                    const float pill_w = (inner_w - kPillGap) * 0.5f;
+                    row.buttons[0].hit_rect_dip = RectF::FromXYWH(inner_left, row.top_dip + 14.0f, pill_w, 28.0f);
+                    row.buttons[1].hit_rect_dip = RectF::FromXYWH(
+                        inner_left + pill_w + kPillGap, row.top_dip + 14.0f, pill_w, 28.0f);
+
+                    const bool is_dhcp = (owner_ == nullptr || owner_->net_edit_dhcp_);
+                    const bool is_ip = (owner_ != nullptr &&
+                                        owner_->net_edit_mode_ == SettingsDialogWindow::NetEditMode::Ip);
+                    const bool has_err = (owner_ != nullptr && !owner_->net_edit_error_.empty());
+                    float body_bottom = 52.0f;
+                    if (!is_dhcp) {
+                        body_bottom = is_ip ? 228.0f : 170.0f;
+                    }
+                    const float action_y = row.top_dip + body_bottom + (has_err ? 24.0f : 6.0f);
+                    const float save_w = (std::max)(74.0f, ComputeInlineButtonWidthDip(row.buttons[3]));
+                    const float cancel_w = (std::max)(68.0f, ComputeInlineButtonWidthDip(row.buttons[2]));
+                    row.buttons[3].hit_rect_dip = RectF::FromXYWH(inner_right - save_w, action_y, save_w, 28.0f);
+                    row.buttons[2].hit_rect_dip = RectF::FromXYWH(
+                        inner_right - save_w - 8.0f - cancel_w, action_y, cancel_w, 28.0f);
+                    row.height_dip = (action_y - row.top_dip) + 28.0f + 12.0f;
+                } else {
+                    row.height_dip = 120.0f;
+                }
+            } else if (row.kind == RowKind::VpnAddCard) {
+                const float inner_left = card_left + 16.0f;
+                const float inner_right = card_right - 16.0f;
+                const float inner_w = (std::max)(120.0f, inner_right - inner_left);
+                // buttons: [0..4]=Tunnel type pills, [5]=Cancel, [6]=Save
+                const size_t total_btns = row.buttons.size();
+                if (total_btns >= 7u) {
+                    constexpr float kGap = 6.0f;
+                    constexpr size_t kTypeCount = 5u;
+                    const float pill_w = (inner_w - kGap * static_cast<float>(kTypeCount - 1u)) /
+                        static_cast<float>(kTypeCount);
+                    for (size_t k = 0; k < kTypeCount; ++k) {
+                        row.buttons[k].hit_rect_dip = RectF::FromXYWH(
+                            inner_left + static_cast<float>(k) * (pill_w + kGap),
+                            row.top_dip + 88.0f,
+                            pill_w,
+                            28.0f);
+                    }
+                    const bool show_psk = (owner_ != nullptr &&
+                                           owner_->vpn_add_type_ == os::VpnTunnelType::L2tp);
+                    const bool has_err = (owner_ != nullptr && !owner_->vpn_add_error_.empty());
+                    const float base_y = show_psk ? 246.0f : 188.0f;
+                    const float action_y = row.top_dip + base_y + (has_err ? 24.0f : 6.0f);
+                    const float save_w = (std::max)(68.0f, ComputeInlineButtonWidthDip(row.buttons[total_btns - 1u]));
+                    const float cancel_w = (std::max)(68.0f, ComputeInlineButtonWidthDip(row.buttons[total_btns - 2u]));
+                    row.buttons[total_btns - 1u].hit_rect_dip = RectF::FromXYWH(
+                        inner_right - save_w, action_y, save_w, 28.0f);
+                    row.buttons[total_btns - 2u].hit_rect_dip = RectF::FromXYWH(
+                        inner_right - save_w - 8.0f - cancel_w, action_y, cancel_w, 28.0f);
+                    row.height_dip = (action_y - row.top_dip) + 28.0f + 12.0f;
+                } else {
+                    row.height_dip = 230.0f;
+                }
+            } else if (row.kind == RowKind::WifiConnectCard) {
+                const float inner_left = card_left + 60.0f;
+                const float inner_right = card_right - 16.0f;
+                const float inner_w = (std::max)(120.0f, inner_right - inner_left);
+                const WifiConnectCardMetrics m = ComputeWifiConnectCardMetrics();
+                // buttons layout: [0..n-3]=Hidden security pills (0 or 3), [n-2]=Cancel, [n-1]=Connect
+                const size_t total_btns = row.buttons.size();
+                if (total_btns >= 2u) {
+                    const size_t sec_count = (total_btns > 2u) ? (total_btns - 2u) : 0u;
+                    if (m.has_security_pills && sec_count > 0u) {
+                        constexpr float kSecGap = 6.0f;
+                        const float sec_w = (inner_w - kSecGap * static_cast<float>(sec_count - 1u)) /
+                            static_cast<float>(sec_count);
+                        for (size_t k = 0; k < sec_count; ++k) {
+                            row.buttons[k].hit_rect_dip = RectF::FromXYWH(
+                                inner_left + static_cast<float>(k) * (sec_w + kSecGap),
+                                row.top_dip + m.sec_pills_y,
+                                sec_w,
+                                28.0f);
+                        }
+                    }
+
+                    const float action_y = row.top_dip + m.action_y;
+                    const float conn_w = (std::max)(68.0f, ComputeInlineButtonWidthDip(row.buttons[total_btns - 1u]));
+                    const float cancel_w = (std::max)(68.0f, ComputeInlineButtonWidthDip(row.buttons[total_btns - 2u]));
+                    row.buttons[total_btns - 1u].hit_rect_dip = RectF::FromXYWH(
+                        inner_right - conn_w, action_y, conn_w, 28.0f);
+                    row.buttons[total_btns - 2u].hit_rect_dip = RectF::FromXYWH(
+                        inner_right - conn_w - 8.0f - cancel_w, action_y, cancel_w, 28.0f);
+
+                    const float cb_max_w = (std::max)(
+                        40.0f,
+                        (row.buttons[total_btns - 2u].hit_rect_dip.left - 12.0f) - inner_left);
+                    const float cb_w = (std::min)(cb_max_w, I18n::IsEnglish() ? 168.0f : 96.0f);
+                    row.checkbox_rect_dip = RectF::FromXYWH(inner_left, action_y, cb_w, 28.0f);
+                    row.height_dip = m.total_h;
+                } else {
+                    row.height_dip = 112.0f;
+                }
             } else if (row.kind == RowKind::PowerTimeoutGrid) {
                 const float pad_x = 14.0f;
                 const float pad_y = 8.0f;
@@ -7934,17 +14381,23 @@ private:
                 const size_t header_btn_cnt = has_inline_detail
                     ? (std::min)(row.header_button_count, row.buttons.size())
                     : row.buttons.size();
-                const float header_h = row.height_dip;
+                const float header_h = (has_inline_detail && row.header_height_dip > 0.0f)
+                    ? row.header_height_dip
+                    : row.height_dip;
                 if (has_inline_detail) {
                     row.header_height_dip = header_h;
                 }
 
                 if (header_btn_cnt > 0u) {
-                    const float btn_h = (row.kind == RowKind::SectionHeader) ? 26.0f : 30.0f;
+                    const float btn_h = (row.kind == RowKind::SectionHeader)
+                        ? 26.0f
+                        : (row.spec_frameless ? 28.0f : 30.0f);
                     const float btn_y = (row.kind == RowKind::SectionHeader && !row.subtitle.empty())
                         ? (row.top_dip + 1.0f)
                         : (row.top_dip + (header_h - btn_h) * 0.5f);
-                    float right_cursor = (row.kind == RowKind::SectionHeader) ? card_right : (card_right - 12.0f);
+                    float right_cursor = (row.kind == RowKind::SectionHeader || row.spec_frameless)
+                        ? card_right
+                        : (card_right - 12.0f);
 
                     const float card_w = card_right - card_left;
                     const float max_dropdown_btn_w = (std::max)(110.0f, card_w * 0.52f);
@@ -8111,6 +14564,11 @@ private:
         if (GetCloseButtonRectLocal().Contains(pt)) {
             return {HitTarget::Zone::CloseButton, 0, 0};
         }
+        if (IsResizableMode() &&
+            owner_->active_modal_ == OverlayModalKind::None &&
+            GetMinimizeButtonRectLocal().Contains(pt)) {
+            return {HitTarget::Zone::MinimizeButton, 0, 0};
+        }
 
         if (owner_->mode_ == DialogMode::StandaloneUninstall) {
             const RectF body_rc{18.0f, kHeaderHeightDip + 2.0f, local.Width() - 18.0f, local.Height() - 14.0f};
@@ -8195,6 +14653,16 @@ private:
                 if (ul.toggle_row_rc.Contains(pt)) {
                     return {HitTarget::Zone::ModalKeepConfigToggle, 0, 0};
                 }
+            } else if (owner_->active_modal_ == OverlayModalKind::WifiPasswordQr) {
+                const auto ql = ComputeWifiQrLayout(inner);
+                const bool can_copy = !owner_->wifi_secret_loading_ &&
+                    !owner_->wifi_secret_result_.password.empty();
+                if (can_copy && ql.pwd_box_rc.Contains(pt)) {
+                    return {HitTarget::Zone::ModalConfirmBtn, 0, 0};
+                }
+                if (ql.close_btn_rc.Contains(pt)) {
+                    return {HitTarget::Zone::ModalCancelBtn, 0, 0};
+                }
             } else {
                 const auto sl = ComputeSimpleConfirmLayout(inner);
                 if (sl.confirm_btn_rc.Contains(pt)) {
@@ -8228,6 +14696,7 @@ private:
             return {HitTarget::Zone::ScrollbarThumb, 0, 0};
         }
 
+        const auto [card_left, card_right] = GetCardColumnBoundsDip(vp);
         const PointF content_pt{pt.x - vp.left, pt.y - vp.top + scroll_y_dip_};
         for (size_t i = 0; i < rows_.size(); ++i) {
             const auto& row = rows_[i];
@@ -8244,17 +14713,69 @@ private:
                         return {HitTarget::Zone::RowSegment, i, s};
                     }
                 }
-            } else if (row.kind == RowKind::Toggle || row.kind == RowKind::Disclosure) {
+            } else if (row.kind == RowKind::Toggle) {
+                if (row.enabled) {
+                    const RectF toggle_hit{
+                        row.toggle_rect_dip.left - 6.0f,
+                        row.toggle_rect_dip.top - 6.0f,
+                        row.toggle_rect_dip.right + 6.0f,
+                        row.toggle_rect_dip.bottom + 6.0f};
+                    if (toggle_hit.Contains(content_pt)) {
+                        return {HitTarget::Zone::RowToggle, i, 0};
+                    }
+                }
+                if (row.row_clickable && row.on_row_click) {
+                    const RectF card_rc{
+                        card_left,
+                        row.top_dip,
+                        card_right,
+                        row.top_dip + row.height_dip};
+                    if (card_rc.Contains(content_pt)) {
+                        return {HitTarget::Zone::RowBody, i, 0};
+                    }
+                }
+            } else if (row.kind == RowKind::Disclosure) {
                 if (!row.enabled) {
                     continue;
                 }
                 const RectF card_rc{
-                    kContentPadHorzDip,
+                    card_left,
                     row.top_dip,
-                    vp.Width() - kContentPadHorzDip,
+                    card_right,
                     row.top_dip + row.height_dip};
                 if (card_rc.Contains(content_pt)) {
                     return {HitTarget::Zone::RowToggle, i, 0};
+                }
+            } else if (row.kind == RowKind::SpecGrid || row.kind == RowKind::AboutSpecCards) {
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    if (!row.buttons[b].hidden && row.buttons[b].enabled &&
+                        row.buttons[b].hit_rect_dip.Contains(content_pt)) {
+                        return {HitTarget::Zone::RowButton, i, b};
+                    }
+                }
+                for (size_t f = 0; f < row.spec_fields.size(); ++f) {
+                    const auto& sf = row.spec_fields[f];
+                    const bool can_copy = !sf.value.empty() &&
+                        (!sf.copy_value.empty() || sf.value != L"\u2014");
+                    if (can_copy && sf.hit_rect_dip.Contains(content_pt)) {
+                        return {HitTarget::Zone::SpecGridCell, i, f};
+                    }
+                }
+            } else if (row.kind == RowKind::WifiConnectCard) {
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    if (!row.buttons[b].hidden && row.buttons[b].enabled &&
+                        row.buttons[b].hit_rect_dip.Contains(content_pt)) {
+                        return {HitTarget::Zone::RowButton, i, b};
+                    }
+                }
+                if (row.checkable && row.enabled && row.checkbox_rect_dip.Contains(content_pt)) {
+                    return {HitTarget::Zone::RowCheckbox, i, 0};
+                }
+            } else if (row.kind == RowKind::WallpaperGallery) {
+                for (size_t t = 0; t < row.gallery_tiles.size(); ++t) {
+                    if (row.gallery_tiles[t].hit_rect_dip.Contains(content_pt)) {
+                        return {HitTarget::Zone::WallpaperGalleryItem, i, t};
+                    }
                 }
             } else if (row.kind == RowKind::PowerTimeoutGrid) {
                 for (size_t c = 0; c < row.grid_cells.size(); ++c) {
@@ -8271,12 +14792,21 @@ private:
                 }
                 if (row.checkable && row.enabled) {
                     const RectF card_rc{
-                        kContentPadHorzDip,
+                        card_left,
                         row.top_dip,
-                        vp.Width() - kContentPadHorzDip,
+                        card_right,
                         row.top_dip + row.height_dip};
                     if (card_rc.Contains(content_pt)) {
                         return {HitTarget::Zone::RowCheckbox, i, 0};
+                    }
+                } else if (row.row_clickable && row.enabled && row.on_row_click) {
+                    const RectF card_rc{
+                        card_left,
+                        row.top_dip,
+                        card_right,
+                        row.top_dip + row.height_dip};
+                    if (card_rc.Contains(content_pt)) {
+                        return {HitTarget::Zone::RowBody, i, 0};
                     }
                 }
             }
@@ -8289,6 +14819,12 @@ private:
         if (!owner_) return;
 
         switch (hit.zone) {
+            case HitTarget::Zone::MinimizeButton:
+                if (owner_->IsValid()) {
+                    ::ShowWindow(owner_->GetHwnd(), SW_MINIMIZE);
+                }
+                return;
+
             case HitTarget::Zone::CloseButton:
                 owner_->RequestCloseWithUnsavedCheck();
                 return;
@@ -8333,6 +14869,24 @@ private:
                 }
                 return;
 
+            case HitTarget::Zone::WallpaperGalleryItem:
+                if (hit.primary_index < rows_.size()) {
+                    const auto& row = rows_[hit.primary_index];
+                    if (hit.secondary_index < row.gallery_tiles.size()) {
+                        const std::wstring chosen_path = row.gallery_tiles[hit.secondary_index].path;
+                        if (owner_ && !chosen_path.empty()) {
+                            if (row.gallery_is_lock_screen) {
+                                if (!owner_->lock_screen_busy_) {
+                                    owner_->ApplyLockScreenWallpaperPath(chosen_path);
+                                }
+                            } else {
+                                owner_->ApplyLandscapeWallpaperPath(chosen_path);
+                            }
+                        }
+                    }
+                }
+                return;
+
             case HitTarget::Zone::GridCellButton:
                 if (hit.primary_index < rows_.size()) {
                     const auto& row = rows_[hit.primary_index];
@@ -8345,6 +14899,30 @@ private:
                             const RectI screen_rc = LocalDipToScreenPx(local_btn_rc);
                             auto cb = cell.on_click;
                             cb(screen_rc);
+                        }
+                    }
+                }
+                return;
+
+            case HitTarget::Zone::RowBody:
+                if (hit.primary_index < rows_.size()) {
+                    const auto& row = rows_[hit.primary_index];
+                    if (row.row_clickable && row.on_row_click &&
+                        (row.enabled || row.kind == RowKind::Toggle)) {
+                        auto cb = row.on_row_click;
+                        cb();
+                    }
+                }
+                return;
+
+            case HitTarget::Zone::SpecGridCell:
+                if (hit.primary_index < rows_.size()) {
+                    const auto& row = rows_[hit.primary_index];
+                    if (hit.secondary_index < row.spec_fields.size()) {
+                        const auto& f = row.spec_fields[hit.secondary_index];
+                        const std::wstring& to_copy = !f.copy_value.empty() ? f.copy_value : f.value;
+                        if (!to_copy.empty()) {
+                            owner_->CopyTextToClipboardWithToast(to_copy, f.label);
                         }
                     }
                 }
@@ -8409,10 +14987,31 @@ private:
                     owner_->ExecuteConfirmedWuPowerAction(true);
                 } else if (owner_->active_modal_ == OverlayModalKind::WuShutdownConfirm) {
                     owner_->ExecuteConfirmedWuPowerAction(false);
+                } else if (owner_->active_modal_ == OverlayModalKind::VpnDeleteConfirm) {
+                    owner_->ExecuteConfirmedVpnDelete();
+                } else if (owner_->active_modal_ == OverlayModalKind::NetResetStackConfirm) {
+                    owner_->ExecuteConfirmedNetResetStack();
+                } else if (owner_->active_modal_ == OverlayModalKind::NetResetFullConfirm) {
+                    owner_->ExecuteConfirmedNetResetFull();
+                } else if (owner_->active_modal_ == OverlayModalKind::NetRebootConfirm) {
+                    owner_->ExecuteConfirmedNetReboot();
                 } else if (owner_->active_modal_ == OverlayModalKind::WuActiveHoursPicker) {
                     CommitActiveHoursPickerModal();
                 } else if (owner_->active_modal_ == OverlayModalKind::ColorPicker) {
                     CommitColorPickerModal();
+                } else if (owner_->active_modal_ == OverlayModalKind::RenamePcPrompt ||
+                           owner_->active_modal_ == OverlayModalKind::ProxyEditPrompt ||
+                           owner_->active_modal_ == OverlayModalKind::ProxyBypassPrompt ||
+                           owner_->active_modal_ == OverlayModalKind::ProxyPacPrompt ||
+                           owner_->active_modal_ == OverlayModalKind::ProductKeyPrompt) {
+                    CommitTextPromptModal();
+                } else if (owner_->active_modal_ == OverlayModalKind::WifiPasswordQr) {
+                    if (!owner_->wifi_secret_loading_ &&
+                        !owner_->wifi_secret_result_.password.empty()) {
+                        owner_->CopyTextToClipboardWithToast(
+                            owner_->wifi_secret_result_.password,
+                            std::wstring(TrZhEn(L"Wi-Fi 密码", L"Wi-Fi password")));
+                    }
                 }
                 return;
 
@@ -8434,10 +15033,11 @@ private:
         ctx.brushes->DrawIconGlyph(
             ctx.dc, icon_glyph, icon_rc, core::ThemeBrushRole::AccentTextFill, 16.0f);
 
+        const float title_right_reserve = IsResizableMode() ? 190.0f : 100.0f;
         if (auto layout = ctx.brushes->CreateTextLayout(
                 title_text,
                 core::TextFormatRole::BodyStrong,
-                local.Width() - 100.0f,
+                (std::max)(40.0f, local.Width() - title_right_reserve),
                 kHeaderHeightDip,
                 true)) {
             layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -8446,40 +15046,99 @@ private:
             }
         }
 
-        // Top-right close button
-        const RectF close_rc = GetCloseButtonRectLocal();
-        const bool close_hov = (hovered_.zone == HitTarget::Zone::CloseButton);
-        const bool close_prs = (pressed_.zone == HitTarget::Zone::CloseButton);
-        if (close_hov || close_prs) {
-            const ColorRgba danger_fill = close_prs
-                ? ColorRgba::FromBytes(178, 38, 26, 240)
-                : ColorRgba::FromBytes(196, 43, 28, 255);
-            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(danger_fill)) {
-                ctx.dc->FillRoundedRectangle(
-                    D2D1::RoundedRect(
-                        D2D1::RectF(close_rc.left, close_rc.top, close_rc.right, close_rc.bottom),
-                        6.0f,
-                        6.0f),
-                    br);
+        if (IsResizableMode()) {
+            auto draw_win11_caption_btn = [&](const RectF& rc,
+                                              core::FluentIconGlyph glyph,
+                                              bool is_close,
+                                              bool hov,
+                                              bool prs) {
+                if (hov || prs) {
+                    ID2D1Brush* bg_brush = nullptr;
+                    if (is_close) {
+                        const ColorRgba close_red = prs
+                            ? ColorRgba::FromBytes(178, 38, 26, 240)
+                            : ColorRgba::FromBytes(196, 43, 28, 255);
+                        bg_brush = ctx.brushes->GetOrCreateSolidBrush(close_red);
+                    } else {
+                        bg_brush = ctx.brushes->GetBrush(
+                            prs ? core::ThemeBrushRole::PressedOverlay
+                                : core::ThemeBrushRole::HoverOverlay);
+                    }
+                    if (bg_brush != nullptr) {
+                        ctx.dc->FillRectangle(D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom), bg_brush);
+                    }
+                }
+                const core::ThemeBrushRole fg_role = (is_close && (hov || prs))
+                    ? core::ThemeBrushRole::White
+                    : core::ThemeBrushRole::TextPrimary;
+                ctx.brushes->DrawIconGlyph(ctx.dc, glyph, rc, fg_role, 10.0f);
+            };
+
+            draw_win11_caption_btn(
+                GetMinimizeButtonRectLocal(),
+                core::FluentIconGlyph::ChromeMinimize,
+                false,
+                hovered_.zone == HitTarget::Zone::MinimizeButton,
+                pressed_.zone == HitTarget::Zone::MinimizeButton);
+            draw_win11_caption_btn(
+                GetMaximizeButtonRectLocal(),
+                is_window_maximized_ ? core::FluentIconGlyph::ChromeRestore : core::FluentIconGlyph::ChromeMaximize,
+                false,
+                nc_max_btn_hovered_,
+                nc_max_btn_pressed_);
+            draw_win11_caption_btn(
+                GetCloseButtonRectLocal(),
+                core::FluentIconGlyph::ChromeClose,
+                true,
+                hovered_.zone == HitTarget::Zone::CloseButton,
+                pressed_.zone == HitTarget::Zone::CloseButton);
+        } else {
+            // Top-right close button (compact modal dialog mode)
+            const RectF close_rc = GetCloseButtonRectLocal();
+            const bool close_hov = (hovered_.zone == HitTarget::Zone::CloseButton);
+            const bool close_prs = (pressed_.zone == HitTarget::Zone::CloseButton);
+            if (close_hov || close_prs) {
+                const ColorRgba danger_fill = close_prs
+                    ? ColorRgba::FromBytes(178, 38, 26, 240)
+                    : ColorRgba::FromBytes(196, 43, 28, 255);
+                if (auto* br = ctx.brushes->GetOrCreateSolidBrush(danger_fill)) {
+                    ctx.dc->FillRoundedRectangle(
+                        D2D1::RoundedRect(
+                            D2D1::RectF(close_rc.left, close_rc.top, close_rc.right, close_rc.bottom),
+                            6.0f,
+                            6.0f),
+                        br);
+                }
             }
+            ctx.brushes->DrawIconGlyph(
+                ctx.dc,
+                core::FluentIconGlyph::ChromeClose,
+                close_rc,
+                (close_hov || close_prs) ? core::ThemeBrushRole::White : core::ThemeBrushRole::TextPrimary,
+                11.0f);
         }
-        ctx.brushes->DrawIconGlyph(
-            ctx.dc,
-            core::FluentIconGlyph::ChromeClose,
-            close_rc,
-            (close_hov || close_prs) ? core::ThemeBrushRole::White : core::ThemeBrushRole::TextPrimary,
-            11.0f);
     }
 
     void PaintNavigationSidebar(
         const ui::PaintContext& ctx,
-        const RectF& local,
+        const RectF& /*local*/,
         bool is_dark) const {
         const auto visible_tabs = GetVisibleNavTabs();
         for (size_t vis_idx = 0; vis_idx < visible_tabs.size(); ++vis_idx) {
             const NavTab tab_id = visible_tabs[vis_idx];
             const size_t tab_raw = static_cast<size_t>(tab_id);
             const RectF rc = GetNavItemRect(vis_idx);
+            if (HasNavDividerBefore(tab_id)) {
+                const float div_y = rc.top - (kNavDividerHeightDip + kNavRowGapDip) * 0.5f;
+                const ColorRgba div_col = is_dark
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, 0.09f}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, 0.09f};
+                if (auto* div_br = ctx.brushes->GetOrCreateSolidBrush(div_col)) {
+                    ctx.dc->FillRectangle(
+                        D2D1::RectF(rc.left + 8.0f, div_y, rc.right - 8.0f, div_y + 1.0f),
+                        div_br);
+                }
+            }
             const bool selected = (owner_->active_tab_ == tab_id);
             const bool hovered =
                 (hovered_.zone == HitTarget::Zone::NavItem && hovered_.primary_index == tab_raw);
@@ -8490,12 +15149,8 @@ private:
                 ColorRgba fill = is_dark
                     ? ColorRgba{1.0f, 1.0f, 1.0f, selected ? 0.09f : (pressed ? 0.05f : 0.06f)}
                     : ColorRgba{0.0f, 0.0f, 0.0f, selected ? 0.065f : (pressed ? 0.035f : 0.045f)};
-                if (auto* br = ctx.brushes->GetOrCreateSolidBrush(fill)) {
-                    ctx.dc->FillRoundedRectangle(
-                        D2D1::RoundedRect(
-                            D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom), 6.0f, 6.0f),
-                        br);
-                }
+                FillRoundedRectZeroCurve(
+                    ctx, D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom), 6.0f, fill);
             }
 
             if (selected) {
@@ -8519,7 +15174,7 @@ private:
             const std::wstring_view label = TrZhEn(kNavTabs[tab_raw].zh, kNavTabs[tab_raw].en);
             if (auto layout = ctx.brushes->CreateTextLayout(
                     label,
-                    selected ? core::TextFormatRole::BodyStrong : core::TextFormatRole::Body,
+                    core::TextFormatRole::Body,
                     rc.Width() - 42.0f,
                     rc.Height(),
                     true)) {
@@ -8528,14 +15183,6 @@ private:
                     ctx.dc->DrawTextLayout(D2D1::Point2F(rc.left + 38.0f, rc.top), layout.Get(), fg);
                 }
             }
-        }
-
-        // Subtle vertical divider between sidebar and right sheet
-        if (auto* sep_br = ctx.brushes->GetBrush(core::ThemeBrushRole::BorderSubtle)) {
-            const float sidebar_w = GetSidebarWidthDip();
-            ctx.dc->FillRectangle(
-                D2D1::RectF(sidebar_w - 1.0f, kHeaderHeightDip + 4.0f, sidebar_w, local.Height() - 8.0f),
-                sep_br);
         }
     }
 
@@ -8547,22 +15194,21 @@ private:
         bool is_dark,
         bool flat_rect = false,
         bool is_enabled = true) const {
-        // Track uses FillRoundedRectangle (or FillRectangle when obscured under modal scrim);
-        // circular thumb uses Segoe Fluent Icons CircleFill (0xEA3B) glyph atlas mask so scrolling
-        // across 6+ toggles stays well below Adreno's ~20-curve dynamic vertex buffer cliff.
+        // Track uses zero-curve 9-slice rounded fill (0 D2D curve primitives -> immune to Adreno
+        // ~20-curve dynamic VB cliff); circular thumb uses Segoe Fluent Icons CircleFill (0xEA3B).
         const D2D1_RECT_F track_rc = D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom);
-        const D2D1_ROUNDED_RECT track_rr = D2D1::RoundedRect(
-            track_rc,
-            rc.Height() * 0.5f,
-            rc.Height() * 0.5f);
+        const float track_r = rc.Height() * 0.5f;
 
         if (!is_enabled) {
             const ColorRgba track_fill = is_dark
                 ? ColorRgba{1.0f, 1.0f, 1.0f, 0.055f}
                 : ColorRgba{0.0f, 0.0f, 0.0f, 0.045f};
-            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(track_fill)) {
-                if (flat_rect) ctx.dc->FillRectangle(track_rc, br);
-                else ctx.dc->FillRoundedRectangle(track_rr, br);
+            if (flat_rect) {
+                if (auto* br = ctx.brushes->GetOrCreateSolidBrush(track_fill)) {
+                    ctx.dc->FillRectangle(track_rc, br);
+                }
+            } else {
+                FillRoundedRectZeroCurve(ctx, track_rc, track_r, track_fill);
             }
             const ColorRgba knob_col = is_dark
                 ? ColorRgba{1.0f, 1.0f, 1.0f, 0.28f}
@@ -8579,9 +15225,12 @@ private:
         if (is_on) {
             ColorRgba fill = ctx.brushes->GetBrushColor(
                 is_hovered ? core::ThemeBrushRole::AccentLight : core::ThemeBrushRole::Accent);
-            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(fill)) {
-                if (flat_rect) ctx.dc->FillRectangle(track_rc, br);
-                else ctx.dc->FillRoundedRectangle(track_rr, br);
+            if (flat_rect) {
+                if (auto* br = ctx.brushes->GetOrCreateSolidBrush(fill)) {
+                    ctx.dc->FillRectangle(track_rc, br);
+                }
+            } else {
+                FillRoundedRectZeroCurve(ctx, track_rc, track_r, fill);
             }
             const RectF krc{rc.right - 20.0f, rc.top, rc.right, rc.bottom};
             if (auto* kbr = ctx.brushes->GetBrush(core::ThemeBrushRole::AccentText)) {
@@ -8591,9 +15240,12 @@ private:
             const ColorRgba track_fill = is_dark
                 ? ColorRgba{1.0f, 1.0f, 1.0f, is_hovered ? 0.17f : 0.12f}
                 : ColorRgba{0.0f, 0.0f, 0.0f, is_hovered ? 0.145f : 0.10f};
-            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(track_fill)) {
-                if (flat_rect) ctx.dc->FillRectangle(track_rc, br);
-                else ctx.dc->FillRoundedRectangle(track_rr, br);
+            if (flat_rect) {
+                if (auto* br = ctx.brushes->GetOrCreateSolidBrush(track_fill)) {
+                    ctx.dc->FillRectangle(track_rc, br);
+                }
+            } else {
+                FillRoundedRectZeroCurve(ctx, track_rc, track_r, track_fill);
             }
             const ColorRgba knob_col = is_dark
                 ? ColorRgba{1.0f, 1.0f, 1.0f, is_hovered ? 0.92f : 0.80f}
@@ -8657,12 +15309,13 @@ private:
         }
 
         if (fill.a > 0.005f) {
-            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(fill)) {
-                if (flat_rect) {
-                    ctx.dc->FillRectangle(D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom), br);
-                } else {
-                    ctx.dc->FillRoundedRectangle(rr, br);
+            const D2D1_RECT_F btn_rect = D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom);
+            if (flat_rect) {
+                if (auto* br = ctx.brushes->GetOrCreateSolidBrush(fill)) {
+                    ctx.dc->FillRectangle(btn_rect, br);
                 }
+            } else {
+                FillRoundedRectZeroCurve(ctx, btn_rect, 5.0f, fill);
             }
         }
 
@@ -8782,26 +15435,41 @@ private:
         const RectF& /*local*/,
         bool is_dark) const {
         const RectF vp = GetContentViewportRect();
-        const float scale = (ctx.scale_factor > 0.0f) ? ctx.scale_factor : 1.0f;
-        const auto snap_px = [scale](float dip) noexcept -> float {
-            return std::round(dip * scale) / scale;
-        };
-        const RectF clip_vp{
-            snap_px(vp.left),
-            snap_px(vp.top),
-            snap_px(vp.right),
-            snap_px(vp.bottom),
-        };
-        // Pixel-snapped hardware scissor clip (at fractional DPI scales like 225%, 46 DIP = 103.5 px
-        // would otherwise force Direct2D to allocate a 16 MB intermediate clip mask + 65 MB Adreno pool)
-        ctx.dc->PushAxisAlignedClip(
-            D2D1::RectF(clip_vp.left, clip_vp.top, clip_vp.right, clip_vp.bottom),
-            D2D1_ANTIALIAS_MODE_ALIASED);
+        // Pixel-snapped hardware scissor clip via core::PushPixelSnappedClip (avoids 16 MB
+        // intermediate AA clip mask + 65 MB Adreno pool on fractional DPI scales like 200%/225%).
+        core::PushPixelSnappedClip(ctx.dc, vp, ctx.scale_factor);
 
         const float ox = vp.left;
         const float oy = vp.top - scroll_y_dip_;
-        const float card_left = ox + kContentPadHorzDip;
-        const float card_right = ox + vp.Width() - kContentPadHorzDip;
+        const auto [card_col_left, card_col_right] = GetCardColumnBoundsDip(vp);
+        const float card_left = ox + card_col_left;
+        const float card_right = ox + card_col_right;
+
+        // Win11-style bold Page Title Header aligned cleanly with the card column
+        if (owner_ != nullptr) {
+            const size_t tab_idx = static_cast<size_t>(owner_->active_tab_);
+            if (tab_idx < kNavTabs.size()) {
+                const std::wstring_view page_title =
+                    TrZhEn(kNavTabs[tab_idx].zh, kNavTabs[tab_idx].en);
+                const float title_y = oy + kContentPadTopDip;
+                if (title_y + 36.0f >= vp.top && title_y <= vp.bottom) {
+                    if (auto layout = ctx.brushes->CreateTextLayout(
+                            page_title,
+                            core::TextFormatRole::Header,
+                            (std::max)(60.0f, card_right - card_left),
+                            34.0f,
+                            true)) {
+                        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
+                            ctx.dc->DrawTextLayout(
+                                D2D1::Point2F(card_left + 2.0f, title_y),
+                                layout.Get(),
+                                fg);
+                        }
+                    }
+                }
+            }
+        }
 
         const bool glass = owner_->backdrop_active_;
         const ColorRgba card_fill = is_dark
@@ -8814,29 +15482,33 @@ private:
 
         const bool under_modal = (owner_ != nullptr && owner_->active_modal_ != OverlayModalKind::None);
 
-        // Render 1 grouped rounded card per contiguous section block (keeps per-frame
-        // curved primitive count well below Adreno's ~20-curve dynamic VB cliff).
+        // Render 1 grouped rounded card per contiguous section block via zero-curve 9-slice sprites
+        // so all cards keep consistent rounded corners without consuming Adreno's dynamic curve VB.
+        auto breaks_card_group = [](const SettingRow& r) noexcept {
+            return r.kind == RowKind::SectionHeader ||
+                   r.kind == RowKind::AboutHero ||
+                   r.kind == RowKind::AboutSpecCards ||
+                   r.spec_frameless;
+        };
         {
             size_t idx = 0;
             while (idx < rows_.size()) {
-                if (rows_[idx].kind == RowKind::SectionHeader) {
+                if (breaks_card_group(rows_[idx])) {
                     ++idx;
                     continue;
                 }
                 size_t end_idx = idx;
-                while (end_idx + 1 < rows_.size() && rows_[end_idx + 1].kind != RowKind::SectionHeader) {
+                while (end_idx + 1 < rows_.size() && !breaks_card_group(rows_[end_idx + 1])) {
                     ++end_idx;
                 }
                 const float g_top = oy + rows_[idx].top_dip;
                 const float g_bot = oy + rows_[end_idx].top_dip + rows_[end_idx].height_dip;
-                if (g_bot > vp.top && g_top < vp.bottom && card_br) {
+                if (g_bot > vp.top && g_top < vp.bottom) {
                     const D2D1_RECT_F group_rc = D2D1::RectF(card_left, g_top, card_right, g_bot);
                     if (under_modal) {
-                        ctx.dc->FillRectangle(group_rc, card_br);
+                        if (card_br) ctx.dc->FillRectangle(group_rc, card_br);
                     } else {
-                        const D2D1_ROUNDED_RECT group_rr =
-                            D2D1::RoundedRect(group_rc, kCardRadiusDip, kCardRadiusDip);
-                        ctx.dc->FillRoundedRectangle(group_rr, card_br);
+                        FillRoundedRectZeroCurve(ctx, group_rc, kCardRadiusDip, card_fill);
                     }
                 }
                 idx = end_idx + 1;
@@ -8911,7 +15583,17 @@ private:
                 continue;
             }
 
-            if (i > 0 && rows_[i - 1].kind != RowKind::SectionHeader && row_sep_br) {
+            if (row.is_child_row) {
+                const ColorRgba child_bg = is_dark
+                    ? ColorRgba{0.0f, 0.0f, 0.0f, 0.14f}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, 0.024f};
+                if (auto* cbr = ctx.brushes->GetOrCreateSolidBrush(child_bg)) {
+                    ctx.dc->FillRectangle(D2D1::RectF(card_left, row_top, card_right, row_bot), cbr);
+                }
+            }
+
+            if (i > 0 && !breaks_card_group(rows_[i - 1]) &&
+                !breaks_card_group(row) && row_sep_br) {
                 const float sep_left = card_left + (row.is_child_row ? 26.0f : 14.0f);
                 ctx.dc->FillRectangle(
                     D2D1::RectF(sep_left, row_top - 1.0f, card_right - 14.0f, row_top),
@@ -8990,10 +15672,7 @@ private:
                                           pressed_.primary_index == i && pressed_.secondary_index == b);
 
                         const float r_pill = crc.Height() * 0.5f;
-                        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
-                            D2D1::RectF(crc.left, crc.top, crc.right, crc.bottom),
-                            r_pill,
-                            r_pill);
+                        const D2D1_RECT_F chip_rect = D2D1::RectF(crc.left, crc.top, crc.right, crc.bottom);
 
                         ColorRgba chip_bg = is_dark
                             ? (prs ? ColorRgba{1.0f, 1.0f, 1.0f, 0.16f}
@@ -9002,12 +15681,12 @@ private:
                             : (prs ? ColorRgba{0.0f, 0.0f, 0.0f, 0.12f}
                                    : (hov ? ColorRgba{0.0f, 0.0f, 0.0f, 0.08f}
                                           : ColorRgba{0.0f, 0.0f, 0.0f, 0.045f}));
-                        if (auto* bg_br = ctx.brushes->GetOrCreateSolidBrush(chip_bg)) {
-                            if (under_modal) {
-                                ctx.dc->FillRectangle(D2D1::RectF(crc.left, crc.top, crc.right, crc.bottom), bg_br);
-                            } else {
-                                ctx.dc->FillRoundedRectangle(rr, bg_br);
+                        if (under_modal) {
+                            if (auto* bg_br = ctx.brushes->GetOrCreateSolidBrush(chip_bg)) {
+                                ctx.dc->FillRectangle(chip_rect, bg_br);
                             }
+                        } else {
+                            FillRoundedRectZeroCurve(ctx, chip_rect, r_pill, chip_bg);
                         }
 
                         const float close_w = 18.0f;
@@ -9041,6 +15720,1062 @@ private:
                                 9.5f);
                         }
                     }
+                }
+                continue;
+            }
+
+            if (row.kind == RowKind::ActionPair && row.spec_frameless) {
+                const float inner_left = card_left + 2.0f;
+                const float inner_w = (std::max)(180.0f, (card_right - inner_left) - 2.0f);
+                const float label_col_w = std::clamp(
+                    I18n::IsEnglish() ? 132.0f : 120.0f,
+                    88.0f,
+                    inner_w * 0.36f);
+                const float val_x = inner_left + label_col_w + 14.0f;
+
+                float right_limit = card_right;
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    if (row.buttons[b].hidden) continue;
+                    const RectF brc = row.buttons[b].hit_rect_dip.Offset(ox, oy);
+                    right_limit = (std::min)(right_limit, brc.left - 12.0f);
+                    const bool hov = (hovered_.zone == HitTarget::Zone::RowButton &&
+                                      hovered_.primary_index == i && hovered_.secondary_index == b);
+                    const bool prs = (pressed_.zone == HitTarget::Zone::RowButton &&
+                                      pressed_.primary_index == i && pressed_.secondary_index == b);
+                    PaintInlineButton(ctx, row.buttons[b], brc, hov, prs, is_dark, under_modal);
+                }
+
+                if (text_sec && !row.title.empty()) {
+                    if (auto ll = ctx.brushes->CreateTextLayout(
+                            row.title, core::TextFormatRole::Body, label_col_w, row.height_dip, true)) {
+                        ll->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                        ll->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, row_top), ll.Get(), text_sec);
+                    }
+                }
+
+                float cur_x = val_x;
+                if (!row.badge_text.empty() && cur_x < right_limit) {
+                    constexpr float kBadgeH = 20.0f;
+                    const float badge_w = std::clamp(EstimateTextWidthDip(row.badge_text) + 14.0f, 44.0f, 124.0f);
+                    const float clamped_bw = (std::min)(badge_w, right_limit - cur_x);
+                    if (clamped_bw >= 24.0f) {
+                        const float by = row_top + std::round((row.height_dip - kBadgeH) * 0.5f);
+                        ColorRgba badge_bg{};
+                        core::ThemeBrushRole badge_fg_role = core::ThemeBrushRole::TextPrimary;
+                        switch (row.badge_tone) {
+                            case 1:
+                                badge_bg = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Success);
+                                badge_bg.a = is_dark ? 0.22f : 0.16f;
+                                badge_fg_role = core::ThemeBrushRole::Success;
+                                break;
+                            case 2:
+                                badge_bg = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Warning);
+                                badge_bg.a = is_dark ? 0.24f : 0.18f;
+                                badge_fg_role = core::ThemeBrushRole::Warning;
+                                break;
+                            case 3:
+                                badge_bg = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Danger);
+                                badge_bg.a = is_dark ? 0.24f : 0.16f;
+                                badge_fg_role = core::ThemeBrushRole::Danger;
+                                break;
+                            case 4:
+                                badge_bg = is_dark ? ColorRgba{1.0f, 1.0f, 1.0f, 0.10f}
+                                                   : ColorRgba{0.0f, 0.0f, 0.0f, 0.07f};
+                                badge_fg_role = core::ThemeBrushRole::TextSecondary;
+                                break;
+                            case 0:
+                            default:
+                                badge_bg = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Accent);
+                                badge_bg.a = is_dark ? 0.20f : 0.14f;
+                                badge_fg_role = core::ThemeBrushRole::TextPrimary;
+                                break;
+                        }
+                        const D2D1_RECT_F badge_d2d = D2D1::RectF(cur_x, by, cur_x + clamped_bw, by + kBadgeH);
+                        if (under_modal) {
+                            if (auto* bbr = ctx.brushes->GetOrCreateSolidBrush(badge_bg)) {
+                                ctx.dc->FillRectangle(badge_d2d, bbr);
+                            }
+                        } else {
+                            FillRoundedRectZeroCurve(ctx, badge_d2d, 4.0f, badge_bg);
+                        }
+                        if (auto bl = ctx.brushes->CreateTextLayout(
+                                row.badge_text, core::TextFormatRole::Caption,
+                                (std::max)(1.0f, clamped_bw - 8.0f), kBadgeH, true)) {
+                            bl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                            bl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                            if (auto* afg = ctx.brushes->GetBrush(badge_fg_role)) {
+                                ctx.dc->DrawTextLayout(D2D1::Point2F(cur_x + 4.0f, by), bl.Get(), afg);
+                            }
+                        }
+                        cur_x += clamped_bw + 10.0f;
+                    }
+                }
+
+                if (text_pri && !row.subtitle.empty() && right_limit - cur_x > 24.0f) {
+                    if (auto vl = ctx.brushes->CreateTextLayout(
+                            row.subtitle, core::TextFormatRole::Body, right_limit - cur_x, row.height_dip, true)) {
+                        vl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                        vl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        ctx.dc->DrawTextLayout(D2D1::Point2F(cur_x, row_top), vl.Get(), text_pri);
+                    }
+                }
+                continue;
+            }
+
+            if (row.kind == RowKind::WallpaperPreview) {
+                const float aspect = QueryMonitorLandscapeAspect(owner_ ? owner_->active_monitor_ : nullptr);
+                float desired_btn_w = 104.0f;
+                if (!row.buttons.empty()) {
+                    desired_btn_w = ComputeInlineButtonWidthDip(row.buttons[0]);
+                }
+                const WallpaperPreviewLayout pl = ComputeWallpaperPreviewLayout(
+                    card_left,
+                    card_right,
+                    aspect,
+                    row.wallpaper_preview_has_portrait,
+                    desired_btn_w);
+
+                const float main_x = pl.main_x;
+                const float main_y = row_top + pl.main_y_rel;
+                const float main_w = pl.main_w;
+                const float main_h = pl.main_h;
+                const D2D1_RECT_F main_rc = D2D1::RectF(main_x, main_y, main_x + main_w, main_y + main_h);
+
+                auto draw_thumb_entry = [&](WallpaperThumbEntry& entry, const D2D1_RECT_F& dest_rc) -> bool {
+                    if (entry.pixels.empty() || entry.px_w == 0u || entry.px_h == 0u) {
+                        return false;
+                    }
+                    if (entry.bitmap_dc != ctx.dc) {
+                        entry.bitmap.Reset();
+                        entry.bitmap_dc = ctx.dc;
+                    }
+                    if (!entry.bitmap) {
+                        D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+                            D2D1_BITMAP_OPTIONS_NONE,
+                            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                            96.0f,
+                            96.0f);
+                        (void)ctx.dc->CreateBitmap(
+                            D2D1::SizeU(entry.px_w, entry.px_h),
+                            entry.pixels.data(),
+                            entry.px_w * 4u,
+                            &props,
+                            &entry.bitmap);
+                    }
+                    if (entry.bitmap) {
+                        ctx.dc->DrawBitmap(
+                            entry.bitmap.Get(),
+                            dest_rc,
+                            1.0f,
+                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                        return true;
+                    }
+                    return false;
+                };
+
+                if (row.wallpaper_preview_is_solid && !row.wallpaper_preview_is_lock_screen) {
+                    if (under_modal) {
+                        if (auto* sb = ctx.brushes->GetOrCreateSolidBrush(row.wallpaper_preview_solid_color)) {
+                            ctx.dc->FillRectangle(main_rc, sb);
+                        }
+                    } else {
+                        FillRoundedRectZeroCurve(ctx, main_rc, 6.0f, row.wallpaper_preview_solid_color);
+                    }
+                } else {
+                    bool drew_main = (owner_ != nullptr) &&
+                        draw_thumb_entry(
+                            row.wallpaper_preview_is_lock_screen ? owner_->pers_lock_main_ : owner_->pers_wp_main_,
+                            main_rc);
+                    if (!drew_main) {
+                        const ColorRgba ph_col = is_dark
+                            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.06f}
+                            : ColorRgba{0.0f, 0.0f, 0.0f, 0.05f};
+                        if (under_modal) {
+                            if (auto* pb = ctx.brushes->GetOrCreateSolidBrush(ph_col)) {
+                                ctx.dc->FillRectangle(main_rc, pb);
+                            }
+                        } else {
+                            FillRoundedRectZeroCurve(ctx, main_rc, 6.0f, ph_col);
+                        }
+                    }
+                }
+
+                // Miniature Win11 preview overlay (pure rectangles/text, zero D2D curve VB overhead)
+                const ColorRgba accent_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Accent);
+                const ColorRgba win_bg = is_dark
+                    ? ColorRgba{0.13f, 0.13f, 0.15f, 0.92f}
+                    : ColorRgba{0.97f, 0.97f, 0.98f, 0.94f};
+                const ColorRgba win_line = is_dark
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, 0.22f}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, 0.16f};
+                const ColorRgba tb_bg = is_dark
+                    ? ColorRgba{0.10f, 0.10f, 0.12f, 0.86f}
+                    : ColorRgba{0.95f, 0.96f, 0.98f, 0.88f};
+                if (row.wallpaper_preview_is_lock_screen) {
+                    // Centered Win11 lock screen clock mockup
+                    SYSTEMTIME st{};
+                    ::GetLocalTime(&st);
+                    const std::wstring clock_text = std::format(L"{:02d}:{:02d}", st.wHour, st.wMinute);
+                    if (auto tl = ctx.brushes->CreateTextLayout(
+                            clock_text,
+                            core::TextFormatRole::Title,
+                            main_w - 16.0f,
+                            30.0f,
+                            true)) {
+                        tl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        tl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        const float clock_y = main_y + std::round(main_h * 0.20f);
+                        if (auto* shb = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{0.0f, 0.0f, 0.0f, 0.42f})) {
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(main_x + 8.0f, clock_y + 1.0f), tl.Get(), shb);
+                        }
+                        if (auto* wtb = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{1.0f, 1.0f, 1.0f, 0.96f})) {
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(main_x + 8.0f, clock_y), tl.Get(), wtb);
+                        }
+                        const float bar_w = std::round((std::min)(54.0f, main_w * 0.28f));
+                        const float bar_x = main_x + (main_w - bar_w) * 0.5f;
+                        const float bar_y = clock_y + 31.0f;
+                        if (auto* shb = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{0.0f, 0.0f, 0.0f, 0.30f})) {
+                            ctx.dc->FillRectangle(D2D1::RectF(bar_x, bar_y + 1.0f, bar_x + bar_w, bar_y + 4.5f), shb);
+                        }
+                        if (auto* dbb = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{1.0f, 1.0f, 1.0f, 0.82f})) {
+                            ctx.dc->FillRectangle(D2D1::RectF(bar_x, bar_y, bar_x + bar_w, bar_y + 3.5f), dbb);
+                        }
+                    }
+                } else {
+                    const float mw = std::round(main_w * 0.36f);
+                    const float mh = std::round(main_h * 0.42f);
+                    const D2D1_RECT_F mini_win = D2D1::RectF(
+                        main_x + 12.0f, main_y + 12.0f, main_x + 12.0f + mw, main_y + 12.0f + mh);
+                    if (auto* wb = ctx.brushes->GetOrCreateSolidBrush(win_bg)) {
+                        ctx.dc->FillRectangle(mini_win, wb);
+                    }
+                    if (auto* lb = ctx.brushes->GetOrCreateSolidBrush(win_line)) {
+                        ctx.dc->DrawRectangle(mini_win, lb, 1.0f);
+                        ctx.dc->FillRectangle(
+                            D2D1::RectF(mini_win.left + 7.0f, mini_win.top + 9.0f, mini_win.left + mw * 0.56f, mini_win.top + 13.0f),
+                            lb);
+                        ctx.dc->FillRectangle(
+                            D2D1::RectF(mini_win.left + 7.0f, mini_win.top + 18.0f, mini_win.right - 9.0f, mini_win.top + 22.0f),
+                            lb);
+                    }
+                    if (auto* ab = ctx.brushes->GetOrCreateSolidBrush(accent_col)) {
+                        ctx.dc->FillRectangle(
+                            D2D1::RectF(mini_win.left + 7.0f, mini_win.bottom - 13.0f, mini_win.left + 29.0f, mini_win.bottom - 6.0f),
+                            ab);
+                    }
+
+                    const D2D1_RECT_F tb_rc = D2D1::RectF(
+                        main_x + 6.0f, main_y + main_h - 14.0f, main_x + main_w - 6.0f, main_y + main_h - 4.0f);
+                    if (auto* tbb = ctx.brushes->GetOrCreateSolidBrush(tb_bg)) {
+                        ctx.dc->FillRectangle(tb_rc, tbb);
+                    }
+                    const float cx = main_x + main_w * 0.5f;
+                    const float iy = tb_rc.top + 2.5f;
+                    if (auto* ab = ctx.brushes->GetOrCreateSolidBrush(accent_col)) {
+                        ctx.dc->FillRectangle(D2D1::RectF(cx - 15.0f, iy, cx - 10.0f, iy + 5.0f), ab);
+                    }
+                    if (auto* lb = ctx.brushes->GetOrCreateSolidBrush(win_line)) {
+                        ctx.dc->FillRectangle(D2D1::RectF(cx - 6.5f, iy, cx - 1.5f, iy + 5.0f), lb);
+                        ctx.dc->FillRectangle(D2D1::RectF(cx + 1.5f, iy, cx + 6.5f, iy + 5.0f), lb);
+                        ctx.dc->FillRectangle(D2D1::RectF(cx + 10.0f, iy, cx + 15.0f, iy + 5.0f), lb);
+                    }
+                }
+
+                // Side-by-side portrait wallpaper preview at exact inverted monitor aspect ratio (no label)
+                if (pl.show_portrait && owner_ != nullptr) {
+                    const D2D1_RECT_F port_rc = D2D1::RectF(
+                        pl.port_x, main_y, pl.port_x + pl.port_w, main_y + pl.port_h);
+                    if (!draw_thumb_entry(owner_->pers_wp_portrait_, port_rc)) {
+                        const ColorRgba ph_col = is_dark
+                            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.06f}
+                            : ColorRgba{0.0f, 0.0f, 0.0f, 0.05f};
+                        if (under_modal) {
+                            if (auto* pb = ctx.brushes->GetOrCreateSolidBrush(ph_col)) {
+                                ctx.dc->FillRectangle(port_rc, pb);
+                            }
+                        } else {
+                            FillRoundedRectZeroCurve(ctx, port_rc, 6.0f, ph_col);
+                        }
+                    }
+                    // Subtle matching mini bottom taskbar strip on portrait preview
+                    const D2D1_RECT_F ptb_rc = D2D1::RectF(
+                        pl.port_x + 4.0f, main_y + pl.port_h - 13.0f, pl.port_x + pl.port_w - 4.0f, main_y + pl.port_h - 4.0f);
+                    if (auto* tbb = ctx.brushes->GetOrCreateSolidBrush(tb_bg)) {
+                        ctx.dc->FillRectangle(ptb_rc, tbb);
+                    }
+                    const float pcx = pl.port_x + pl.port_w * 0.5f;
+                    const float piy = ptb_rc.top + 2.5f;
+                    if (auto* ab = ctx.brushes->GetOrCreateSolidBrush(accent_col)) {
+                        ctx.dc->FillRectangle(D2D1::RectF(pcx - 9.0f, piy, pcx - 5.0f, piy + 4.0f), ab);
+                    }
+                    if (auto* lb = ctx.brushes->GetOrCreateSolidBrush(win_line)) {
+                        ctx.dc->FillRectangle(D2D1::RectF(pcx - 2.0f, piy, pcx + 2.0f, piy + 4.0f), lb);
+                        ctx.dc->FillRectangle(D2D1::RectF(pcx + 5.0f, piy, pcx + 9.0f, piy + 4.0f), lb);
+                    }
+                }
+
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    if (row.buttons[b].hidden) continue;
+                    const RectF brc = row.buttons[b].hit_rect_dip.Offset(ox, oy);
+                    const bool hov = (hovered_.zone == HitTarget::Zone::RowButton &&
+                                      hovered_.primary_index == i && hovered_.secondary_index == b);
+                    const bool prs = (pressed_.zone == HitTarget::Zone::RowButton &&
+                                      pressed_.primary_index == i && pressed_.secondary_index == b);
+                    PaintInlineButton(ctx, row.buttons[b], brc, hov, prs, is_dark, under_modal);
+                }
+                continue;
+            }
+
+            if (row.kind == RowKind::WallpaperGallery) {
+                if (text_sec && !row.title.empty()) {
+                    if (auto tl = ctx.brushes->CreateTextLayout(
+                            row.title,
+                            core::TextFormatRole::Caption,
+                            (std::max)(80.0f, (card_right - card_left) - 28.0f),
+                            20.0f,
+                            true)) {
+                        tl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        ctx.dc->DrawTextLayout(D2D1::Point2F(card_left + 14.0f, row_top + 8.0f), tl.Get(), text_sec);
+                    }
+                }
+
+                const ColorRgba accent_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Accent);
+                const ColorRgba ph_col = is_dark
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, 0.06f}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, 0.05f};
+                for (size_t t = 0; t < row.gallery_tiles.size(); ++t) {
+                    const auto& tile = row.gallery_tiles[t];
+                    const RectF trc = tile.hit_rect_dip.Offset(ox, oy);
+                    const D2D1_RECT_F drc = D2D1::RectF(trc.left, trc.top, trc.right, trc.bottom);
+                    const bool hov = (hovered_.zone == HitTarget::Zone::WallpaperGalleryItem &&
+                                      hovered_.primary_index == i && hovered_.secondary_index == t);
+                    const bool prs = (pressed_.zone == HitTarget::Zone::WallpaperGalleryItem &&
+                                      pressed_.primary_index == i && pressed_.secondary_index == t);
+
+                    bool drew_tile = false;
+                    if (owner_ != nullptr) {
+                        auto& gallery_entries = row.gallery_is_lock_screen
+                            ? owner_->pers_lock_recent_
+                            : owner_->pers_wp_recent_;
+                        if (tile.recent_index < gallery_entries.size()) {
+                            auto& entry = gallery_entries[tile.recent_index];
+                            if (!entry.pixels.empty() && entry.px_w > 0u && entry.px_h > 0u) {
+                                if (entry.bitmap_dc != ctx.dc) {
+                                    entry.bitmap.Reset();
+                                    entry.bitmap_dc = ctx.dc;
+                                }
+                                if (!entry.bitmap) {
+                                    D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+                                        D2D1_BITMAP_OPTIONS_NONE,
+                                        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                                        96.0f,
+                                        96.0f);
+                                    (void)ctx.dc->CreateBitmap(
+                                        D2D1::SizeU(entry.px_w, entry.px_h),
+                                        entry.pixels.data(),
+                                        entry.px_w * 4u,
+                                        &props,
+                                        &entry.bitmap);
+                                }
+                                if (entry.bitmap) {
+                                    const float inset = prs ? 1.0f : 0.0f;
+                                    ctx.dc->DrawBitmap(
+                                        entry.bitmap.Get(),
+                                        D2D1::RectF(drc.left + inset, drc.top + inset, drc.right - inset, drc.bottom - inset),
+                                        prs ? 0.88f : 1.0f,
+                                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                                    drew_tile = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!drew_tile) {
+                        if (under_modal) {
+                            if (auto* pb = ctx.brushes->GetOrCreateSolidBrush(ph_col)) {
+                                ctx.dc->FillRectangle(drc, pb);
+                            }
+                        } else {
+                            FillRoundedRectZeroCurve(ctx, drc, 5.0f, ph_col);
+                        }
+                    }
+
+                    // Active selection accent frame / hover outline (pure crisp frame)
+                    if (tile.is_active) {
+                        if (auto* ab = ctx.brushes->GetOrCreateSolidBrush(accent_col)) {
+                            ctx.dc->DrawRectangle(
+                                D2D1::RectF(drc.left + 1.0f, drc.top + 1.0f, drc.right - 1.0f, drc.bottom - 1.0f),
+                                ab,
+                                2.0f);
+                            // Compact active check badge in top-right corner
+                            const D2D1_RECT_F badge_rc = D2D1::RectF(
+                                drc.right - 17.0f, drc.top + 4.0f, drc.right - 4.0f, drc.top + 17.0f);
+                            ctx.dc->FillRectangle(badge_rc, ab);
+                        }
+                        if (auto* check_br = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{1.0f, 1.0f, 1.0f, 0.96f})) {
+                            const std::wstring glyph_str(1u, static_cast<wchar_t>(core::FluentIconGlyph::CheckMark));
+                            if (auto gl = ctx.brushes->CreateTextLayout(
+                                    glyph_str, core::TextFormatRole::IconSmall, 13.0f, 13.0f, false)) {
+                                gl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                                gl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                                ctx.dc->DrawTextLayout(
+                                    D2D1::Point2F(drc.right - 17.0f, drc.top + 4.0f),
+                                    gl.Get(),
+                                    check_br);
+                            }
+                        }
+                    } else if (hov) {
+                        const ColorRgba hov_border = is_dark
+                            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.55f}
+                            : ColorRgba{0.0f, 0.0f, 0.0f, 0.38f};
+                        if (auto* hb = ctx.brushes->GetOrCreateSolidBrush(hov_border)) {
+                            ctx.dc->DrawRectangle(
+                                D2D1::RectF(drc.left + 0.5f, drc.top + 0.5f, drc.right - 0.5f, drc.bottom - 0.5f),
+                                hb,
+                                1.5f);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if (row.kind == RowKind::AboutHero) {
+                // Frameless hero banner: show desktop wallpaper thumbnail ONLY in Image mode;
+                // in Solid color mode omit thumbnail completely so device name aligns flush left.
+                const bool show_thumb = (owner_ != nullptr && !owner_->about_wp_is_solid_);
+                float text_x = card_left + 2.0f;
+
+                if (show_thumb) {
+                    const float thumb_w = 112.0f;
+                    const float thumb_h = 63.0f;
+                    const float thumb_x = card_left;
+                    const float thumb_y = row_top + std::round((row.height_dip - thumb_h) * 0.5f);
+                    const D2D1_RECT_F thumb_rc = D2D1::RectF(
+                        thumb_x, thumb_y, thumb_x + thumb_w, thumb_y + thumb_h);
+
+                    bool drew_wp_bitmap = false;
+                    if (!owner_->about_wp_pixels_.empty() &&
+                        owner_->about_wp_px_w_ > 0u && owner_->about_wp_px_h_ > 0u) {
+                        if (owner_->about_wp_bitmap_dc_ != ctx.dc) {
+                            owner_->about_wp_bitmap_.Reset();
+                            owner_->about_wp_bitmap_dc_ = ctx.dc;
+                        }
+                        if (!owner_->about_wp_bitmap_) {
+                            D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+                                D2D1_BITMAP_OPTIONS_NONE,
+                                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                                96.0f,
+                                96.0f);
+                            (void)ctx.dc->CreateBitmap(
+                                D2D1::SizeU(owner_->about_wp_px_w_, owner_->about_wp_px_h_),
+                                owner_->about_wp_pixels_.data(),
+                                owner_->about_wp_px_w_ * 4u,
+                                &props,
+                                &owner_->about_wp_bitmap_);
+                        }
+                        if (owner_->about_wp_bitmap_) {
+                            ctx.dc->DrawBitmap(
+                                owner_->about_wp_bitmap_.Get(),
+                                thumb_rc,
+                                1.0f,
+                                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                            drew_wp_bitmap = true;
+                        }
+                    }
+                    if (!drew_wp_bitmap) {
+                        // Subtle rounded surface placeholder while image wallpaper decodes asynchronously
+                        const ColorRgba ph_col = is_dark
+                            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.06f}
+                            : ColorRgba{0.0f, 0.0f, 0.0f, 0.05f};
+                        if (under_modal) {
+                            if (auto* pb = ctx.brushes->GetOrCreateSolidBrush(ph_col)) {
+                                ctx.dc->FillRectangle(thumb_rc, pb);
+                            }
+                        } else {
+                            FillRoundedRectZeroCurve(ctx, thumb_rc, 6.0f, ph_col);
+                        }
+                    }
+                    text_x = thumb_x + thumb_w + 18.0f;
+                }
+
+                float right_limit = card_right;
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    if (row.buttons[b].hidden) continue;
+                    const RectF brc = row.buttons[b].hit_rect_dip.Offset(ox, oy);
+                    right_limit = (std::min)(right_limit, brc.left - 14.0f);
+                    const bool hov = (hovered_.zone == HitTarget::Zone::RowButton &&
+                                      hovered_.primary_index == i && hovered_.secondary_index == b);
+                    const bool prs = (pressed_.zone == HitTarget::Zone::RowButton &&
+                                      pressed_.primary_index == i && pressed_.secondary_index == b);
+                    PaintInlineButton(ctx, row.buttons[b], brc, hov, prs, is_dark, under_modal);
+                }
+
+                const float text_w = (std::max)(80.0f, right_limit - text_x);
+                const bool has_sub = !row.subtitle.empty();
+                const float block_h = has_sub ? 50.0f : 26.0f;
+                const float title_y = row_top + std::round((row.height_dip - block_h) * 0.5f);
+                float title_used_w = 0.0f;
+                const bool show_hero_badge = !row.badge_text.empty();
+                const float badge_w = show_hero_badge
+                    ? std::clamp(EstimateTextWidthDip(row.badge_text) + 14.0f, 48.0f, 118.0f)
+                    : 0.0f;
+                const float title_max_w = show_hero_badge
+                    ? (std::max)(60.0f, text_w - badge_w - 8.0f)
+                    : text_w;
+                if (text_pri) {
+                    if (auto tl = ctx.brushes->CreateTextLayout(
+                            row.title, core::TextFormatRole::Title, title_max_w, 26.0f, true)) {
+                        tl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                        tl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, title_y), tl.Get(), text_pri);
+                        DWRITE_TEXT_METRICS tm{};
+                        if (SUCCEEDED(tl->GetMetrics(&tm))) {
+                            title_used_w = (std::min)(title_max_w, std::ceil(tm.widthIncludingTrailingWhitespace));
+                        }
+                    }
+                }
+                if (show_hero_badge) {
+                    const float bx = text_x + title_used_w + 8.0f;
+                    const float by = title_y + 3.0f;
+                    const float bh = 20.0f;
+                    ColorRgba bg = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Warning);
+                    bg.a = is_dark ? 0.24f : 0.18f;
+                    if (!under_modal) {
+                        FillRoundedRectZeroCurve(ctx, D2D1::RectF(bx, by, bx + badge_w, by + bh), 4.0f, bg);
+                    }
+                    if (auto bl = ctx.brushes->CreateTextLayout(
+                            row.badge_text, core::TextFormatRole::Caption, badge_w - 8.0f, bh, true)) {
+                        bl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        bl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::Warning)) {
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(bx + 4.0f, by), bl.Get(), fg);
+                        }
+                    }
+                }
+                if (text_sec && has_sub) {
+                    if (auto sl = ctx.brushes->CreateTextLayout(
+                            row.subtitle, core::TextFormatRole::Body, text_w, 20.0f, true)) {
+                        sl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                        sl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, title_y + 30.0f), sl.Get(), text_sec);
+                    }
+                }
+                continue;
+            }
+
+            if (row.kind == RowKind::AboutSpecCards) {
+                for (size_t f = 0; f < row.spec_fields.size(); ++f) {
+                    const auto& sf = row.spec_fields[f];
+                    const RectF trc = sf.hit_rect_dip.Offset(ox, oy);
+                    const bool can_copy = !sf.value.empty() &&
+                        (!sf.copy_value.empty() || sf.value != L"\u2014");
+                    const bool hov = can_copy &&
+                        hovered_.zone == HitTarget::Zone::SpecGridCell &&
+                        hovered_.primary_index == i && hovered_.secondary_index == f;
+                    const bool prs = can_copy &&
+                        pressed_.zone == HitTarget::Zone::SpecGridCell &&
+                        pressed_.primary_index == i && pressed_.secondary_index == f;
+
+                    ColorRgba tile_fill = is_dark
+                        ? ColorRgba{1.0f, 1.0f, 1.0f, glass ? 0.068f : 0.056f}
+                        : (glass ? ColorRgba{1.0f, 1.0f, 1.0f, 0.78f}
+                                 : ColorRgba{0.0f, 0.0f, 0.0f, 0.042f});
+                    if (prs) {
+                        tile_fill = is_dark
+                            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.115f}
+                            : ColorRgba{1.0f, 1.0f, 1.0f, glass ? 0.92f : 0.085f};
+                    } else if (hov) {
+                        tile_fill = is_dark
+                            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.095f}
+                            : ColorRgba{1.0f, 1.0f, 1.0f, glass ? 0.86f : 0.065f};
+                    }
+                    const D2D1_RECT_F d2d_rc = D2D1::RectF(trc.left, trc.top, trc.right, trc.bottom);
+                    if (under_modal) {
+                        if (auto* tb = ctx.brushes->GetOrCreateSolidBrush(tile_fill)) {
+                            ctx.dc->FillRectangle(d2d_rc, tb);
+                        }
+                    } else {
+                        FillRoundedRectZeroCurve(ctx, d2d_rc, 8.0f, tile_fill);
+                    }
+
+                    const float pad_x = 16.0f;
+                    const float inner_w = (std::max)(40.0f, trc.Width() - pad_x * 2.0f);
+                    const float tile_h = trc.Height();
+                    const float lbl_y = trc.top + (tile_h >= 98.0f ? 14.0f : 12.0f);
+                    const float val_y = lbl_y + 24.0f;
+                    const float sub_y = val_y + 30.0f;
+
+                    if (text_sec && !sf.label.empty()) {
+                        const float lbl_w = hov ? (std::max)(30.0f, inner_w - 18.0f) : inner_w;
+                        if (auto ll = ctx.brushes->CreateTextLayout(
+                                sf.label, core::TextFormatRole::Caption, lbl_w, 16.0f, true)) {
+                            ll->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(trc.left + pad_x, lbl_y), ll.Get(), text_sec);
+                        }
+                    }
+                    if (hov && text_sec) {
+                        ctx.brushes->DrawIconGlyph(
+                            ctx.dc,
+                            core::FluentIconGlyph::Copy,
+                            RectF::FromXYWH(trc.right - pad_x - 14.0f, lbl_y, 14.0f, 14.0f),
+                            text_sec,
+                            11.5f);
+                    }
+                    if (text_pri && !sf.value.empty()) {
+                        if (auto vl = ctx.brushes->CreateTextLayout(
+                                sf.value, core::TextFormatRole::Subtitle, inner_w, 24.0f, true)) {
+                            vl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                            vl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(trc.left + pad_x, val_y), vl.Get(), text_pri);
+                        }
+                    }
+                    if (text_sec && !sf.sub_value.empty()) {
+                        if (auto sl = ctx.brushes->CreateTextLayout(
+                                sf.sub_value, core::TextFormatRole::Caption, inner_w, 18.0f, true)) {
+                            sl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                            sl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(trc.left + pad_x, sub_y), sl.Get(), text_sec);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if (row.kind == RowKind::SpecGrid) {
+                const float left_pad = row.spec_frameless ? 2.0f : (row.is_child_row ? 26.0f : 16.0f);
+                const float right_pad = row.spec_frameless ? 2.0f : 16.0f;
+                const float inner_left = card_left + left_pad;
+                const float inner_w = (std::max)(180.0f, (card_right - inner_left) - right_pad);
+                if (row.spec_inline_kv) {
+                    const float label_col_w = std::clamp(
+                        I18n::IsEnglish() ? 132.0f : 120.0f,
+                        88.0f,
+                        inner_w * 0.36f);
+                    const float val_x = inner_left + label_col_w + 14.0f;
+                    const float val_col_w = (std::max)(80.0f, inner_w - label_col_w - 14.0f - 28.0f);
+                    for (size_t idx = 0; idx < row.spec_fields.size(); ++idx) {
+                        const auto& f = row.spec_fields[idx];
+                        const RectF hrc = f.hit_rect_dip.Offset(ox, oy);
+                        if (!row.spec_frameless && idx > 0u && row_sep_br) {
+                            ctx.dc->FillRectangle(
+                                D2D1::RectF(inner_left, hrc.top - 1.0f, card_right - 16.0f, hrc.top),
+                                row_sep_br);
+                        }
+                        const bool can_copy = !f.value.empty() &&
+                            (!f.copy_value.empty() || f.value != L"\u2014");
+                        const bool hov = can_copy &&
+                            hovered_.zone == HitTarget::Zone::SpecGridCell &&
+                            hovered_.primary_index == i && hovered_.secondary_index == idx;
+                        const bool prs = can_copy &&
+                            pressed_.zone == HitTarget::Zone::SpecGridCell &&
+                            pressed_.primary_index == i && pressed_.secondary_index == idx;
+                        if (hov || prs) {
+                            const ColorRgba wash = is_dark
+                                ? ColorRgba{1.0f, 1.0f, 1.0f, prs ? 0.08f : 0.048f}
+                                : ColorRgba{0.0f, 0.0f, 0.0f, prs ? 0.06f : 0.032f};
+                            if (!under_modal) {
+                                FillRoundedRectZeroCurve(
+                                    ctx,
+                                    D2D1::RectF(hrc.left, hrc.top, hrc.right, hrc.bottom),
+                                    6.0f,
+                                    wash);
+                            }
+                        }
+                        const float row_h = hrc.Height();
+                        const bool single_line_row = (row_h <= 40.0f);
+                        const float lbl_y = single_line_row ? hrc.top : (hrc.top + 7.0f);
+                        const float lbl_h = single_line_row ? row_h : 20.0f;
+                        if (text_sec && !f.label.empty()) {
+                            if (auto ll = ctx.brushes->CreateTextLayout(
+                                    f.label, core::TextFormatRole::Body, label_col_w, lbl_h, true)) {
+                                ll->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                                ll->SetParagraphAlignment(single_line_row
+                                    ? DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                                    : DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                                ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, lbl_y), ll.Get(), text_sec);
+                            }
+                        }
+                        if (text_pri && !f.value.empty()) {
+                            if (auto vl = ctx.brushes->CreateTextLayout(
+                                    f.value, core::TextFormatRole::Body, val_col_w,
+                                    single_line_row ? row_h : (row_h - 10.0f), false)) {
+                                vl->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                                vl->SetParagraphAlignment(single_line_row
+                                    ? DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                                    : DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                                ctx.dc->DrawTextLayout(
+                                    D2D1::Point2F(val_x, single_line_row ? hrc.top : (hrc.top + 7.0f)),
+                                    vl.Get(),
+                                    text_pri);
+                            }
+                        }
+                        if (can_copy && hov) {
+                            ID2D1SolidColorBrush* icon_br = prs ? text_pri : text_sec;
+                            if (icon_br != nullptr) {
+                                const RectF copy_rc = RectF::FromXYWH(
+                                    hrc.right - 24.0f,
+                                    hrc.top + (row_h - 16.0f) * 0.5f,
+                                    16.0f,
+                                    16.0f);
+                                ctx.brushes->DrawIconGlyph(
+                                    ctx.dc,
+                                    core::FluentIconGlyph::Copy,
+                                    copy_rc,
+                                    icon_br,
+                                    12.0f);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                const bool two_col = !row.spec_single_column && (inner_w >= 340.0f);
+                const float col_gap = 20.0f;
+                const float col_w = two_col ? ((inner_w - col_gap) * 0.5f) : inner_w;
+                const float text_right_reserve = row.spec_single_column ? 30.0f : 18.0f;
+                float cy = row_top + (row.spec_single_column ? 6.0f : 10.0f);
+                size_t idx = 0;
+                bool first_band = true;
+                while (idx < row.spec_fields.size()) {
+                    const bool span_full = !two_col || row.spec_fields[idx].full_width ||
+                        (idx + 1u >= row.spec_fields.size()) || row.spec_fields[idx + 1u].full_width;
+                    if (!first_band && row_sep_br && !row.spec_single_column) {
+                        ctx.dc->FillRectangle(
+                            D2D1::RectF(inner_left, cy - 4.0f, card_right - 16.0f, cy - 3.0f),
+                            row_sep_br);
+                    }
+                    first_band = false;
+                    auto paint_cell = [&](size_t field_idx, float x, float w) -> float {
+                        const auto& f = row.spec_fields[field_idx];
+                        const bool can_copy = !f.value.empty() &&
+                            (f.copy_value.empty() ? (f.value != L"\u2014") : true);
+                        const bool hov = can_copy &&
+                            hovered_.zone == HitTarget::Zone::SpecGridCell &&
+                            hovered_.primary_index == i && hovered_.secondary_index == field_idx;
+                        const bool prs = can_copy &&
+                            pressed_.zone == HitTarget::Zone::SpecGridCell &&
+                            pressed_.primary_index == i && pressed_.secondary_index == field_idx;
+                        const RectF hrc = f.hit_rect_dip.Offset(ox, oy);
+                        if (hov || prs) {
+                            const ColorRgba wash = is_dark
+                                ? ColorRgba{1.0f, 1.0f, 1.0f, prs ? 0.08f : 0.05f}
+                                : ColorRgba{0.0f, 0.0f, 0.0f, prs ? 0.06f : 0.035f};
+                            if (!under_modal) {
+                                FillRoundedRectZeroCurve(
+                                    ctx,
+                                    D2D1::RectF(hrc.left, hrc.top, hrc.right, hrc.bottom),
+                                    row.spec_single_column ? 6.0f : 5.0f,
+                                    wash);
+                            }
+                        }
+                        const float lbl_y = row.spec_single_column ? (cy + 6.0f) : cy;
+                        if (text_sec && !f.label.empty()) {
+                            if (auto ll = ctx.brushes->CreateTextLayout(
+                                    f.label,
+                                    core::TextFormatRole::Caption,
+                                    (std::max)(40.0f, w - text_right_reserve),
+                                    row.spec_single_column ? 16.0f : 18.0f,
+                                    true)) {
+                                ll->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                                ctx.dc->DrawTextLayout(D2D1::Point2F(x, lbl_y), ll.Get(), text_sec);
+                            }
+                        }
+                        float vh = 20.0f;
+                        const float val_y = row.spec_single_column ? (cy + 24.0f) : (cy + 18.0f);
+                        if (text_pri && !f.value.empty()) {
+                            if (auto vl = ctx.brushes->CreateTextLayout(
+                                    f.value,
+                                    core::TextFormatRole::Body,
+                                    (std::max)(60.0f, w - text_right_reserve),
+                                    80.0f,
+                                    false)) {
+                                vl->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                                vl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                                DWRITE_TEXT_METRICS tm{};
+                                if (SUCCEEDED(vl->GetMetrics(&tm))) {
+                                    vh = (std::max)(20.0f, std::ceil(tm.height));
+                                }
+                                ctx.dc->DrawTextLayout(D2D1::Point2F(x, val_y), vl.Get(), text_pri);
+                            }
+                        }
+                        if (row.spec_single_column) {
+                            if (can_copy) {
+                                ID2D1SolidColorBrush* icon_br = (hov || prs) ? text_pri : text_sec;
+                                if (icon_br != nullptr) {
+                                    const RectF copy_rc = RectF::FromXYWH(
+                                        hrc.right - 26.0f,
+                                        hrc.top + (hrc.Height() - 18.0f) * 0.5f,
+                                        18.0f,
+                                        18.0f);
+                                    ctx.brushes->DrawIconGlyph(
+                                        ctx.dc,
+                                        core::FluentIconGlyph::Copy,
+                                        copy_rc,
+                                        icon_br,
+                                        13.0f);
+                                }
+                            }
+                            return 6.0f + 16.0f + 2.0f + vh + 8.0f;
+                        }
+                        if (hov && text_sec) {
+                            ctx.brushes->DrawIconGlyph(
+                                ctx.dc,
+                                core::FluentIconGlyph::Copy,
+                                RectF::FromXYWH(x + w - 16.0f, cy, 16.0f, 16.0f),
+                                text_sec,
+                                11.0f);
+                        }
+                        return 18.0f + vh + 14.0f;
+                    };
+                    if (span_full) {
+                        cy += paint_cell(idx, inner_left, inner_w);
+                        ++idx;
+                    } else {
+                        const float hl = paint_cell(idx, inner_left, col_w);
+                        const float hr = paint_cell(idx + 1u, inner_left + col_w + col_gap, col_w);
+                        const float band_h = (std::max)(hl, hr);
+                        if (row_sep_br) {
+                            const float mid_x = std::round(inner_left + col_w + col_gap * 0.5f);
+                            ctx.dc->FillRectangle(
+                                D2D1::RectF(mid_x, cy + 2.0f, mid_x + 1.0f, cy + band_h - 10.0f),
+                                row_sep_br);
+                        }
+                        cy += band_h;
+                        idx += 2u;
+                    }
+                }
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    if (row.buttons[b].hidden) continue;
+                    const RectF brc = row.buttons[b].hit_rect_dip.Offset(ox, oy);
+                    const bool hov = (hovered_.zone == HitTarget::Zone::RowButton &&
+                                      hovered_.primary_index == i && hovered_.secondary_index == b);
+                    const bool prs = (pressed_.zone == HitTarget::Zone::RowButton &&
+                                      pressed_.primary_index == i && pressed_.secondary_index == b);
+                    PaintInlineButton(ctx, row.buttons[b], brc, hov, prs, is_dark, under_modal);
+                }
+                continue;
+            }
+
+            if (row.kind == RowKind::HotspotEditCard) {
+                const float inner_left = card_left + 26.0f;
+                const float inner_w = (std::max)(120.0f, (card_right - 16.0f) - inner_left);
+                auto draw_lbl = [&](float y_off, std::wstring_view lbl) {
+                    if (text_sec) {
+                        if (auto ll = ctx.brushes->CreateTextLayout(
+                                lbl, core::TextFormatRole::Caption, inner_w, 18.0f, true)) {
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, row_top + y_off), ll.Get(), text_sec);
+                        }
+                    }
+                };
+                draw_lbl(10.0f, TrZhEn(L"网络名称 (SSID)", L"Network name (SSID)"));
+                draw_lbl(68.0f, TrZhEn(L"网络密码 (至少 8 位)", L"Password (8+ characters)"));
+                draw_lbl(126.0f, TrZhEn(L"网络频段", L"Network band"));
+
+                if (owner_ != nullptr && !owner_->hotspot_validation_error_.empty()) {
+                    if (auto* err_br = ctx.brushes->GetBrush(core::ThemeBrushRole::Danger)) {
+                        if (auto el = ctx.brushes->CreateTextLayout(
+                                owner_->hotspot_validation_error_,
+                                core::TextFormatRole::Caption,
+                                inner_w,
+                                18.0f,
+                                true)) {
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, row_top + 180.0f), el.Get(), err_br);
+                        }
+                    }
+                }
+
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    if (row.buttons[b].hidden) continue;
+                    const RectF brc = row.buttons[b].hit_rect_dip.Offset(ox, oy);
+                    const bool hov = (hovered_.zone == HitTarget::Zone::RowButton &&
+                                      hovered_.primary_index == i && hovered_.secondary_index == b);
+                    const bool prs = (pressed_.zone == HitTarget::Zone::RowButton &&
+                                      pressed_.primary_index == i && pressed_.secondary_index == b);
+                    PaintInlineButton(ctx, row.buttons[b], brc, hov, prs, is_dark, under_modal);
+                }
+                continue;
+            }
+
+            if (row.kind == RowKind::AdapterIpDnsEditCard) {
+                const float inner_left = card_left + 26.0f;
+                const float inner_w = (std::max)(120.0f, (card_right - 16.0f) - inner_left);
+                const bool is_dhcp = (owner_ == nullptr || owner_->net_edit_dhcp_);
+                const bool is_ip = (owner_ != nullptr &&
+                                    owner_->net_edit_mode_ == SettingsDialogWindow::NetEditMode::Ip);
+
+                auto draw_lbl = [&](float y_off, std::wstring_view lbl) {
+                    if (text_sec) {
+                        if (auto ll = ctx.brushes->CreateTextLayout(
+                                lbl, core::TextFormatRole::Caption, inner_w, 18.0f, true)) {
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, row_top + y_off), ll.Get(), text_sec);
+                        }
+                    }
+                };
+                if (!is_dhcp) {
+                    if (is_ip) {
+                        draw_lbl(50.0f, TrZhEn(L"IPv4 地址", L"IPv4 address"));
+                        draw_lbl(108.0f, TrZhEn(L"子网掩码", L"Subnet mask"));
+                        draw_lbl(166.0f, TrZhEn(L"默认网关（可选）", L"Default gateway (optional)"));
+                    } else {
+                        draw_lbl(50.0f, TrZhEn(L"首选 DNS", L"Preferred DNS"));
+                        draw_lbl(108.0f, TrZhEn(L"备用 DNS（可选）", L"Alternate DNS (optional)"));
+                    }
+                }
+                if (owner_ != nullptr && !owner_->net_edit_error_.empty()) {
+                    const float err_y = is_dhcp ? 50.0f : (is_ip ? 226.0f : 168.0f);
+                    if (auto* err_br = ctx.brushes->GetBrush(core::ThemeBrushRole::Danger)) {
+                        if (auto el = ctx.brushes->CreateTextLayout(
+                                owner_->net_edit_error_,
+                                core::TextFormatRole::Caption,
+                                inner_w,
+                                18.0f,
+                                true)) {
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, row_top + err_y), el.Get(), err_br);
+                        }
+                    }
+                }
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    if (row.buttons[b].hidden) continue;
+                    const RectF brc = row.buttons[b].hit_rect_dip.Offset(ox, oy);
+                    const bool hov = (hovered_.zone == HitTarget::Zone::RowButton &&
+                                      hovered_.primary_index == i && hovered_.secondary_index == b);
+                    const bool prs = (pressed_.zone == HitTarget::Zone::RowButton &&
+                                      pressed_.primary_index == i && pressed_.secondary_index == b);
+                    PaintInlineButton(ctx, row.buttons[b], brc, hov, prs, is_dark, under_modal);
+                }
+                continue;
+            }
+
+            if (row.kind == RowKind::VpnAddCard) {
+                const float inner_left = card_left + 16.0f;
+                const float inner_w = (std::max)(120.0f, (card_right - 16.0f) - inner_left);
+                const float half_gap = 8.0f;
+                const float half_w = (std::max)(80.0f, (inner_w - half_gap) * 0.5f);
+                auto draw_lbl = [&](float x_pos, float y_off, float w, std::wstring_view lbl) {
+                    if (text_sec) {
+                        if (auto ll = ctx.brushes->CreateTextLayout(
+                                lbl, core::TextFormatRole::Caption, w, 18.0f, true)) {
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(x_pos, row_top + y_off), ll.Get(), text_sec);
+                        }
+                    }
+                };
+                draw_lbl(inner_left, 10.0f, half_w, TrZhEn(L"连接名称", L"Connection name"));
+                draw_lbl(inner_left + half_w + half_gap, 10.0f, half_w, TrZhEn(L"服务器地址", L"Server address"));
+                draw_lbl(inner_left, 68.0f, inner_w, TrZhEn(L"VPN 类型", L"VPN type"));
+                draw_lbl(inner_left, 126.0f, half_w, TrZhEn(L"用户名（可选）", L"Username (optional)"));
+                draw_lbl(inner_left + half_w + half_gap, 126.0f, half_w, TrZhEn(L"密码（可选）", L"Password (optional)"));
+                const bool show_psk = (owner_ != nullptr &&
+                                       owner_->vpn_add_type_ == os::VpnTunnelType::L2tp);
+                if (show_psk) {
+                    draw_lbl(inner_left, 184.0f, inner_w, TrZhEn(L"预共享密钥（可选）", L"Pre-shared key (optional)"));
+                }
+                if (owner_ != nullptr && !owner_->vpn_add_error_.empty()) {
+                    const float err_y = show_psk ? 244.0f : 186.0f;
+                    if (auto* err_br = ctx.brushes->GetBrush(core::ThemeBrushRole::Danger)) {
+                        if (auto el = ctx.brushes->CreateTextLayout(
+                                owner_->vpn_add_error_,
+                                core::TextFormatRole::Caption,
+                                inner_w,
+                                18.0f,
+                                true)) {
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, row_top + err_y), el.Get(), err_br);
+                        }
+                    }
+                }
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    if (row.buttons[b].hidden) continue;
+                    const RectF brc = row.buttons[b].hit_rect_dip.Offset(ox, oy);
+                    const bool hov = (hovered_.zone == HitTarget::Zone::RowButton &&
+                                      hovered_.primary_index == i && hovered_.secondary_index == b);
+                    const bool prs = (pressed_.zone == HitTarget::Zone::RowButton &&
+                                      pressed_.primary_index == i && pressed_.secondary_index == b);
+                    PaintInlineButton(ctx, row.buttons[b], brc, hov, prs, is_dark, under_modal);
+                }
+                continue;
+            }
+
+            if (row.kind == RowKind::WifiConnectCard) {
+                const float inner_left = card_left + 60.0f;
+                const float inner_w = (std::max)(120.0f, (card_right - 16.0f) - inner_left);
+                const WifiConnectCardMetrics m = ComputeWifiConnectCardMetrics();
+                const auto mode = owner_
+                    ? owner_->wifi_connect_mode_
+                    : SettingsDialogWindow::WifiConnectMode::None;
+
+                auto draw_lbl = [&](float y_off, std::wstring_view lbl) {
+                    if (text_sec) {
+                        if (auto ll = ctx.brushes->CreateTextLayout(
+                                lbl, core::TextFormatRole::Caption, inner_w, 18.0f, true)) {
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, row_top + y_off), ll.Get(), text_sec);
+                        }
+                    }
+                };
+                if (m.has_primary) {
+                    draw_lbl(
+                        m.primary_label_y,
+                        (mode == SettingsDialogWindow::WifiConnectMode::Hidden)
+                            ? TrZhEn(L"网络名称 (SSID)", L"Network name (SSID)")
+                            : TrZhEn(L"用户名", L"Username"));
+                }
+                if (m.has_security_pills) {
+                    draw_lbl(m.sec_label_y, TrZhEn(L"安全类型", L"Security type"));
+                }
+                if (m.has_password) {
+                    draw_lbl(
+                        m.pwd_label_y,
+                        (mode == SettingsDialogWindow::WifiConnectMode::Enterprise)
+                            ? TrZhEn(L"密码", L"Password")
+                            : ((mode == SettingsDialogWindow::WifiConnectMode::Hidden)
+                                   ? TrZhEn(L"网络密码 (至少 8 位)", L"Password (8+ characters)")
+                                   : TrZhEn(L"网络安全密钥", L"Network security key")));
+                }
+
+                const std::wstring err_text = ResolveActiveWifiConnectError();
+                if (!err_text.empty()) {
+                    if (auto* err_br = ctx.brushes->GetBrush(core::ThemeBrushRole::Danger)) {
+                        if (auto el = ctx.brushes->CreateTextLayout(
+                                err_text, core::TextFormatRole::Caption, inner_w, 18.0f, true)) {
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, row_top + m.error_y), el.Get(), err_br);
+                        }
+                    }
+                }
+
+                if (row.checkable && !row.checkbox_rect_dip.IsEmpty()) {
+                    const RectF hit_rc = row.checkbox_rect_dip.Offset(ox, oy);
+                    const bool hov_cb = (hovered_.zone == HitTarget::Zone::RowCheckbox && hovered_.primary_index == i);
+                    const RectF box_rc = RectF::FromXYWH(
+                        hit_rc.left,
+                        hit_rc.top + (hit_rc.Height() - ui::kItemCheckBoxSizeDip) * 0.5f,
+                        ui::kItemCheckBoxSizeDip,
+                        ui::kItemCheckBoxSizeDip);
+                    ui::DrawItemCheckBox(
+                        ctx,
+                        box_rc,
+                        row.checked ? ui::ItemCheckBoxState::Checked : ui::ItemCheckBoxState::Unchecked,
+                        hov_cb,
+                        row.enabled ? 1.0f : 0.45f);
+                    const float lbl_x = box_rc.right + 8.0f;
+                    const float lbl_w = (std::max)(24.0f, hit_rc.right - lbl_x);
+                    if (auto* cb_br = row.enabled ? text_pri : text_sec) {
+                        if (auto cl = ctx.brushes->CreateTextLayout(
+                                TrZhEn(L"自动连接", L"Connect automatically"),
+                                core::TextFormatRole::Caption,
+                                lbl_w,
+                                hit_rc.Height(),
+                                true)) {
+                            cl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(lbl_x, hit_rc.top), cl.Get(), cb_br);
+                        }
+                    }
+                }
+
+                for (size_t b = 0; b < row.buttons.size(); ++b) {
+                    if (row.buttons[b].hidden) continue;
+                    const RectF brc = row.buttons[b].hit_rect_dip.Offset(ox, oy);
+                    const bool hov = (hovered_.zone == HitTarget::Zone::RowButton &&
+                                      hovered_.primary_index == i && hovered_.secondary_index == b);
+                    const bool prs = (pressed_.zone == HitTarget::Zone::RowButton &&
+                                      pressed_.primary_index == i && pressed_.secondary_index == b);
+                    PaintInlineButton(ctx, row.buttons[b], brc, hov, prs, is_dark, under_modal);
                 }
                 continue;
             }
@@ -9131,11 +16866,27 @@ private:
                 continue;
             }
 
+            // Optional row-body hover wash for clickable rows (e.g. expandable Bluetooth device / Hotspot)
+            if (row.row_clickable && (row.enabled || row.kind == RowKind::Toggle)) {
+                const bool hov_body = (hovered_.zone == HitTarget::Zone::RowBody && hovered_.primary_index == i);
+                const bool prs_body = (pressed_.zone == HitTarget::Zone::RowBody && pressed_.primary_index == i);
+                if (hov_body || prs_body) {
+                    const ColorRgba row_wash = is_dark
+                        ? ColorRgba{1.0f, 1.0f, 1.0f, prs_body ? 0.055f : 0.032f}
+                        : ColorRgba{0.0f, 0.0f, 0.0f, prs_body ? 0.048f : 0.026f};
+                    if (auto* wbr = ctx.brushes->GetOrCreateSolidBrush(row_wash)) {
+                        ctx.dc->FillRectangle(D2D1::RectF(card_left, row_top, card_right, row_bot), wbr);
+                    }
+                }
+            }
+
             // Compute right-hand control left boundary so title/subtitle never overlap controls
             float right_ctrl_left = card_right - 14.0f;
+            float right_ctrl_edge = card_right - 14.0f;
             if (row.kind == RowKind::Segmented && !row.segment_rects_dip.empty()) {
                 const RectF first_seg = row.segment_rects_dip.front().Offset(ox, oy);
                 const RectF last_seg = row.segment_rects_dip.back().Offset(ox, oy);
+                right_ctrl_edge = first_seg.left - 3.0f;
                 right_ctrl_left = first_seg.left - 12.0f;
 
                 const D2D1_RECT_F track_rc = D2D1::RectF(
@@ -9143,13 +16894,15 @@ private:
                     first_seg.top - 2.0f,
                     last_seg.right + 3.0f,
                     last_seg.bottom + 2.0f);
-                const D2D1_ROUNDED_RECT track_rr = D2D1::RoundedRect(track_rc, 6.0f, 6.0f);
                 const ColorRgba track_col = is_dark
                     ? ColorRgba{0.0f, 0.0f, 0.0f, 0.26f}
                     : ColorRgba{0.0f, 0.0f, 0.0f, 0.055f};
-                if (auto* tbr = ctx.brushes->GetOrCreateSolidBrush(track_col)) {
-                    if (under_modal) ctx.dc->FillRectangle(track_rc, tbr);
-                    else ctx.dc->FillRoundedRectangle(track_rr, tbr);
+                if (under_modal) {
+                    if (auto* tbr = ctx.brushes->GetOrCreateSolidBrush(track_col)) {
+                        ctx.dc->FillRectangle(track_rc, tbr);
+                    }
+                } else {
+                    FillRoundedRectZeroCurve(ctx, track_rc, 6.0f, track_col);
                 }
 
                 for (size_t s = 0; s < row.segment_rects_dip.size(); ++s) {
@@ -9165,13 +16918,13 @@ private:
                         if (active && !row.enabled) {
                             seg_fill.a *= 0.42f;
                         }
-                        if (auto* sbr = ctx.brushes->GetOrCreateSolidBrush(seg_fill)) {
-                            const D2D1_RECT_F seg_rc = D2D1::RectF(src.left, src.top, src.right, src.bottom);
-                            if (under_modal) {
+                        const D2D1_RECT_F seg_rc = D2D1::RectF(src.left, src.top, src.right, src.bottom);
+                        if (under_modal) {
+                            if (auto* sbr = ctx.brushes->GetOrCreateSolidBrush(seg_fill)) {
                                 ctx.dc->FillRectangle(seg_rc, sbr);
-                            } else {
-                                ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(seg_rc, 5.0f, 5.0f), sbr);
                             }
+                        } else {
+                            FillRoundedRectZeroCurve(ctx, seg_rc, 5.0f, seg_fill);
                         }
                     }
 
@@ -9194,6 +16947,7 @@ private:
                 }
             } else if (row.kind == RowKind::Toggle) {
                 const RectF trc = row.toggle_rect_dip.Offset(ox, oy);
+                right_ctrl_edge = trc.left;
                 right_ctrl_left = trc.left - 12.0f;
                 const bool hov = row.enabled &&
                     (hovered_.zone == HitTarget::Zone::RowToggle && hovered_.primary_index == i);
@@ -9207,14 +16961,13 @@ private:
                     const ColorRgba row_wash = is_dark
                         ? ColorRgba{1.0f, 1.0f, 1.0f, prs ? 0.06f : 0.04f}
                         : ColorRgba{0.0f, 0.0f, 0.0f, prs ? 0.055f : 0.032f};
-                    if (auto* wbr = ctx.brushes->GetOrCreateSolidBrush(row_wash)) {
-                        const D2D1_RECT_F wash_rc = D2D1::RectF(card_left, row_top, card_right, row_bot);
-                        if (under_modal) {
+                    const D2D1_RECT_F wash_rc = D2D1::RectF(card_left, row_top, card_right, row_bot);
+                    if (under_modal) {
+                        if (auto* wbr = ctx.brushes->GetOrCreateSolidBrush(row_wash)) {
                             ctx.dc->FillRectangle(wash_rc, wbr);
-                        } else {
-                            ctx.dc->FillRoundedRectangle(
-                                D2D1::RoundedRect(wash_rc, kCardRadiusDip, kCardRadiusDip), wbr);
                         }
+                    } else {
+                        FillRoundedRectZeroCurve(ctx, wash_rc, kCardRadiusDip, row_wash);
                     }
                 }
                 constexpr float kChevronBoxW = 20.0f;
@@ -9244,6 +16997,7 @@ private:
                     }
                     const RectF brc = row.buttons[b].hit_rect_dip.Offset(ox, oy);
                     if (b < header_btn_cnt) {
+                        right_ctrl_edge = (std::min)(right_ctrl_edge, brc.left);
                         right_ctrl_left = (std::min)(right_ctrl_left, brc.left - 10.0f);
                     }
                     const bool hov = (hovered_.zone == HitTarget::Zone::RowButton &&
@@ -9252,6 +17006,24 @@ private:
                                       pressed_.primary_index == i && pressed_.secondary_index == b);
                     PaintInlineButton(ctx, row.buttons[b], brc, hov, prs, is_dark, under_modal);
                 }
+            }
+
+            // Admin elevation shield right before the right-hand control
+            if (row.requires_elevation) {
+                const RectF sh_rc = RectF::FromXYWH(
+                    right_ctrl_edge - 8.0f - 15.0f,
+                    row_top,
+                    15.0f,
+                    row.height_dip);
+                if (auto* sh_br = text_sec) {
+                    ctx.brushes->DrawIconGlyph(
+                        ctx.dc,
+                        core::FluentIconGlyph::ShieldAdmin,
+                        sh_rc,
+                        sh_br,
+                        12.5f);
+                }
+                right_ctrl_left = (std::min)(right_ctrl_left, sh_rc.left - 8.0f);
             }
 
             // Left title + optional checkbox + optional badge + optional subtitle
@@ -9284,6 +17056,43 @@ private:
                     (row.alert_tone == 2u) ? core::ThemeBrushRole::Danger : core::ThemeBrushRole::Warning;
                 ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::Warning, icon_rc, icon_role, 15.0f);
                 text_x = card_left + 40.0f;
+            } else if (row.row_clickable) {
+                const RectF chev_rc = RectF::FromXYWH(text_x, row_top, 14.0f, row.height_dip);
+                if (auto* chev_br = text_sec) {
+                    ctx.brushes->DrawIconGlyph(
+                        ctx.dc,
+                        row.row_expanded ? core::FluentIconGlyph::ChevronUp : core::FluentIconGlyph::ChevronDown,
+                        chev_rc,
+                        chev_br,
+                        10.0f);
+                }
+                text_x += 20.0f;
+            } else if (row.reserve_chevron_indent) {
+                text_x += 20.0f;
+            } else if (row.leading_icon != core::FluentIconGlyph::None) {
+                const RectF icon_rc = RectF::FromXYWH(
+                    text_x,
+                    row_top + (row.height_dip - 32.0f) * 0.5f,
+                    28.0f,
+                    32.0f);
+                ID2D1SolidColorBrush* icon_br = row.leading_icon_accent
+                    ? ctx.brushes->GetBrush(core::ThemeBrushRole::AccentTextFill)
+                    : ((row.leading_icon == core::FluentIconGlyph::Add) ? text_sec : text_pri);
+                if (icon_br != nullptr) {
+                    ctx.brushes->DrawIconGlyph(
+                        ctx.dc,
+                        row.leading_icon,
+                        icon_rc,
+                        icon_br,
+                        (row.leading_icon == core::FluentIconGlyph::Add) ? 17.0f : 18.0f);
+                }
+                if (row.leading_icon_lock_badge && text_sec != nullptr) {
+                    const RectF lock_rc = RectF::FromXYWH(
+                        icon_rc.right - 10.5f, icon_rc.bottom - 12.5f, 12.0f, 12.0f);
+                    ctx.brushes->DrawIconGlyph(
+                        ctx.dc, core::FluentIconGlyph::Lock, lock_rc, text_sec, 10.0f);
+                }
+                text_x += 34.0f;
             }
             const float avail_text_w = (std::max)(40.0f, right_ctrl_left - text_x);
             auto* text_dis = row.enabled ? nullptr : ctx.brushes->GetBrush(core::ThemeBrushRole::TextDisabled);
@@ -9352,21 +17161,44 @@ private:
                 const float clamped_bw = (std::min)(badge_w, right_ctrl_left - bx);
                 if (clamped_bw >= 24.0f) {
                     const RectF badge_rc = RectF::FromXYWH(bx, badge_y, clamped_bw, kBadgeHeightDip);
-                    ColorRgba badge_bg = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Accent);
-                    badge_bg.a = is_dark ? 0.20f : 0.14f;
-                    if (auto* bbr = ctx.brushes->GetOrCreateSolidBrush(badge_bg)) {
-                        if (under_modal) {
-                            ctx.dc->FillRectangle(
-                                D2D1::RectF(badge_rc.left, badge_rc.top, badge_rc.right, badge_rc.bottom),
-                                bbr);
-                        } else {
-                            ctx.dc->FillRoundedRectangle(
-                                D2D1::RoundedRect(
-                                    D2D1::RectF(badge_rc.left, badge_rc.top, badge_rc.right, badge_rc.bottom),
-                                    4.0f,
-                                    4.0f),
-                                bbr);
+                    ColorRgba badge_bg{};
+                    core::ThemeBrushRole badge_fg_role = core::ThemeBrushRole::TextPrimary;
+                    switch (row.badge_tone) {
+                        case 1: // Success
+                            badge_bg = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Success);
+                            badge_bg.a = is_dark ? 0.22f : 0.16f;
+                            badge_fg_role = core::ThemeBrushRole::Success;
+                            break;
+                        case 2: // Warning
+                            badge_bg = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Warning);
+                            badge_bg.a = is_dark ? 0.24f : 0.18f;
+                            badge_fg_role = core::ThemeBrushRole::Warning;
+                            break;
+                        case 3: // Danger
+                            badge_bg = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Danger);
+                            badge_bg.a = is_dark ? 0.24f : 0.16f;
+                            badge_fg_role = core::ThemeBrushRole::Danger;
+                            break;
+                        case 4: // Neutral
+                            badge_bg = is_dark ? ColorRgba{1.0f, 1.0f, 1.0f, 0.10f}
+                                               : ColorRgba{0.0f, 0.0f, 0.0f, 0.07f};
+                            badge_fg_role = core::ThemeBrushRole::TextSecondary;
+                            break;
+                        case 0:
+                        default:
+                            badge_bg = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Accent);
+                            badge_bg.a = is_dark ? 0.20f : 0.14f;
+                            badge_fg_role = core::ThemeBrushRole::TextPrimary;
+                            break;
+                    }
+                    const D2D1_RECT_F badge_d2d = D2D1::RectF(
+                        badge_rc.left, badge_rc.top, badge_rc.right, badge_rc.bottom);
+                    if (under_modal) {
+                        if (auto* bbr = ctx.brushes->GetOrCreateSolidBrush(badge_bg)) {
+                            ctx.dc->FillRectangle(badge_d2d, bbr);
                         }
+                    } else {
+                        FillRoundedRectZeroCurve(ctx, badge_d2d, 4.0f, badge_bg);
                     }
                     constexpr float kInnerPadDip = 4.0f;
                     const float inner_w = (std::max)(1.0f, clamped_bw - kInnerPadDip * 2.0f);
@@ -9374,7 +17206,7 @@ private:
                             row.badge_text, core::TextFormatRole::Caption, inner_w, kBadgeHeightDip, true)) {
                         blayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                         blayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                        if (auto* afg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
+                        if (auto* afg = ctx.brushes->GetBrush(badge_fg_role)) {
                             ctx.dc->DrawTextLayout(
                                 D2D1::Point2F(badge_rc.left + kInnerPadDip, badge_rc.top), blayout.Get(), afg);
                         }
@@ -9407,7 +17239,13 @@ private:
                 }
                 const float fill_w = bar_w * std::clamp(row.progress_ratio, 0.0f, 1.0f);
                 if (fill_w > 1.0f) {
-                    if (auto* abr = ctx.brushes->GetBrush(core::ThemeBrushRole::Accent)) {
+                    core::ThemeBrushRole bar_role = core::ThemeBrushRole::Accent;
+                    if (row.progress_tone == 2u) {
+                        bar_role = core::ThemeBrushRole::Warning;
+                    } else if (row.progress_tone == 3u) {
+                        bar_role = core::ThemeBrushRole::Danger;
+                    }
+                    if (auto* abr = ctx.brushes->GetBrush(bar_role)) {
                         ctx.dc->FillRectangle(D2D1::RectF(bar_left, bar_top, bar_left + fill_w, bar_bot), abr);
                     }
                 }
@@ -9464,8 +17302,8 @@ private:
         const auto ul = ComputeUninstallBodyLayout(body_rc);
 
         const std::wstring_view desc = TrZhEn(
-            L"即将停止 LiteShell 并自动恢复 Windows 原生桌面与任务栏 (explorer.exe)。继续执行需要管理员提权。",
-            L"This will stop LiteShell and restore native Windows Explorer (explorer.exe). Administrator permission is required.");
+            L"即将停止 LiteShell 并恢复 Windows 默认桌面与任务栏。继续执行需要管理员权限。",
+            L"This will stop LiteShell and restore the default Windows desktop and taskbar. Administrator permission is required.");
         if (auto dlayout = ctx.brushes->CreateTextLayout(
                 desc,
                 core::TextFormatRole::Body,
@@ -9496,8 +17334,8 @@ private:
         }
 
         const std::wstring_view keep_lbl = TrZhEn(
-            L"保留个人配置文件与固定项 (config / pinned)",
-            L"Keep personal TOML configs & pinned items");
+            L"保留个人配置与固定项",
+            L"Keep personal settings and pinned items");
         if (auto klayout = ctx.brushes->CreateTextLayout(
                 keep_lbl,
                 core::TextFormatRole::Body,
@@ -9538,6 +17376,72 @@ private:
             ctx,
             confirm_b,
             ul.confirm_btn_rc,
+            hovered_.zone == HitTarget::Zone::ModalConfirmBtn,
+            pressed_.zone == HitTarget::Zone::ModalConfirmBtn,
+            is_dark);
+    }
+
+    void PaintTextPromptBody(
+        const ui::PaintContext& ctx,
+        const RectF& body_rc,
+        std::wstring_view desc_text,
+        std::wstring_view cancel_label,
+        std::wstring_view confirm_label,
+        core::FluentIconGlyph confirm_icon,
+        bool is_dark) const {
+        const auto sl = ComputeSimpleConfirmLayout(body_rc);
+
+        if (auto dlayout = ctx.brushes->CreateTextLayout(
+                desc_text,
+                core::TextFormatRole::Caption,
+                body_rc.Width(),
+                46.0f,
+                false)) {
+            dlayout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            dlayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextSecondary)) {
+                ctx.dc->DrawTextLayout(D2D1::Point2F(body_rc.left, body_rc.top), dlayout.Get(), fg);
+            }
+        }
+
+        if (owner_ != nullptr && !owner_->prompt_modal_error_.empty()) {
+            if (auto err_layout = ctx.brushes->CreateTextLayout(
+                    owner_->prompt_modal_error_,
+                    core::TextFormatRole::Caption,
+                    body_rc.Width(),
+                    34.0f,
+                    false)) {
+                err_layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                err_layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                if (auto* err_br = ctx.brushes->GetOrCreateSolidBrush(
+                        is_dark ? ColorRgba::FromBytes(255, 138, 128, 255)
+                                : ColorRgba::FromBytes(196, 43, 28, 255))) {
+                    ctx.dc->DrawTextLayout(
+                        D2D1::Point2F(body_rc.left + 2.0f, body_rc.top + 94.0f),
+                        err_layout.Get(),
+                        err_br);
+                }
+            }
+        }
+
+        InlineActionBtn cancel_b{};
+        cancel_b.label.assign(cancel_label);
+        PaintInlineButton(
+            ctx,
+            cancel_b,
+            sl.cancel_btn_rc,
+            hovered_.zone == HitTarget::Zone::ModalCancelBtn,
+            pressed_.zone == HitTarget::Zone::ModalCancelBtn,
+            is_dark);
+
+        InlineActionBtn confirm_b{};
+        confirm_b.label.assign(confirm_label);
+        confirm_b.icon = confirm_icon;
+        confirm_b.accent = true;
+        PaintInlineButton(
+            ctx,
+            confirm_b,
+            sl.confirm_btn_rc,
             hovered_.zone == HitTarget::Zone::ModalConfirmBtn,
             pressed_.zone == HitTarget::Zone::ModalConfirmBtn,
             is_dark);
@@ -9873,12 +17777,6 @@ private:
         const std::array<int32_t, 2> col_hours = {ah_start_hour_, ah_end_hour_};
         const std::array<float, 2> col_offsets = {ah_start_drag_offset_dip_, ah_end_drag_offset_dip_};
 
-        const uint32_t dpi = (owner_ != nullptr) ? owner_->GetDpi() : 96u;
-        const float inv_scale = 96.0f / static_cast<float>((std::max)(96u, dpi));
-        auto snap_px = [dpi, inv_scale](float dip) noexcept -> float {
-            return std::round(dip * (static_cast<float>(dpi) / 96.0f)) * inv_scale;
-        };
-
         constexpr float kWheelItemH = 28.0f;
         const ColorRgba pri_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::TextPrimary);
 
@@ -9929,10 +17827,8 @@ private:
                     bbr);
             }
 
-            // Wheel numbers (-3..+3 clipped strictly inside drum)
-            ctx.dc->PushAxisAlignedClip(
-                D2D1::RectF(snap_px(wrc.left), snap_px(wrc.top), snap_px(wrc.right), snap_px(wrc.bottom)),
-                D2D1_ANTIALIAS_MODE_ALIASED);
+            // Wheel numbers (-3..+3 clipped strictly inside drum via hardware pixel-snapped scissor)
+            core::PushPixelSnappedClip(ctx.dc, wrc, ctx.scale_factor);
 
             const float center_y = wrc.Center().y;
             for (int off = -3; off <= 3; ++off) {
@@ -10076,13 +17972,37 @@ private:
         } else if (owner_->active_modal_ == OverlayModalKind::RestoreDefaultsConfirm) {
             hdr_text = TrZhEn(L"确认恢复默认配置？", L"Restore default settings?");
         } else if (owner_->active_modal_ == OverlayModalKind::UpdateDeployConfirm) {
-            hdr_text = TrZhEn(L"确认部署 LiteShell 更新？", L"Deploy LiteShell update?");
+            hdr_text = TrZhEn(L"确认更新 LiteShell？", L"Install LiteShell update?");
         } else if (owner_->active_modal_ == OverlayModalKind::WuUninstallConfirm) {
             hdr_text = TrZhEn(L"确认卸载此 Windows 更新？", L"Uninstall this Windows update?");
         } else if (owner_->active_modal_ == OverlayModalKind::WuRebootConfirm) {
             hdr_text = TrZhEn(L"立即更新并重启电脑？", L"Update and restart now?");
         } else if (owner_->active_modal_ == OverlayModalKind::WuShutdownConfirm) {
             hdr_text = TrZhEn(L"立即更新并关闭电脑？", L"Update and shut down now?");
+        } else if (owner_->active_modal_ == OverlayModalKind::RenamePcPrompt) {
+            hdr_text = TrZhEn(L"重命名此电脑", L"Rename your PC");
+        } else if (owner_->active_modal_ == OverlayModalKind::ProxyEditPrompt) {
+            hdr_text = TrZhEn(L"编辑系统代理服务器", L"Edit proxy server");
+        } else if (owner_->active_modal_ == OverlayModalKind::ProxyBypassPrompt) {
+            hdr_text = TrZhEn(L"编辑代理绕过列表", L"Edit proxy bypass list");
+        } else if (owner_->active_modal_ == OverlayModalKind::ProxyPacPrompt) {
+            hdr_text = TrZhEn(L"设置自动配置脚本 (PAC)", L"Set up PAC script");
+        } else if (owner_->active_modal_ == OverlayModalKind::VpnDeleteConfirm) {
+            hdr_text = TrZhEn(L"删除 VPN 连接？", L"Delete VPN connection?");
+        } else if (owner_->active_modal_ == OverlayModalKind::NetResetStackConfirm) {
+            hdr_text = TrZhEn(L"重置网络协议栈？", L"Reset network stack?");
+        } else if (owner_->active_modal_ == OverlayModalKind::NetResetFullConfirm) {
+            hdr_text = TrZhEn(L"确认重置网络？", L"Reset network settings?");
+        } else if (owner_->active_modal_ == OverlayModalKind::NetRebootConfirm) {
+            hdr_text = TrZhEn(L"网络重置已完成", L"Network reset complete");
+        } else if (owner_->active_modal_ == OverlayModalKind::ProductKeyPrompt) {
+            hdr_text = TrZhEn(L"更改 Windows 产品密钥", L"Change Windows product key");
+        } else if (owner_->active_modal_ == OverlayModalKind::WifiPasswordQr) {
+            hdr_text = !owner_->wifi_secret_result_.ssid.empty()
+                ? std::wstring_view(owner_->wifi_secret_result_.ssid)
+                : (!owner_->wifi_secret_busy_profile_.empty()
+                       ? std::wstring_view(owner_->wifi_secret_busy_profile_)
+                       : TrZhEn(L"WLAN 密码与二维码", L"WLAN password & QR code"));
         } else {
             hdr_text = TrZhEn(L"确认卸载 LiteShell？", L"Uninstall LiteShell?");
         }
@@ -10116,6 +18036,221 @@ private:
                 false,
                 true,
                 is_dark);
+        } else if (owner_->active_modal_ == OverlayModalKind::RenamePcPrompt) {
+            const RectF prompt_inner{card.left + 18.0f, card.top + 46.0f, card.right - 18.0f, card.bottom - 16.0f};
+            const std::wstring_view desc = TrZhEn(
+                L"输入新的设备名称（最多 15 个字符，仅支持英文字母、数字和连字符 -），重启后生效。",
+                L"Enter a new name (up to 15 characters: letters, numbers, and hyphens). Takes effect after restart.");
+            PaintTextPromptBody(
+                ctx,
+                prompt_inner,
+                desc,
+                Tr(StringId::RunDialogCancel),
+                TrZhEn(L"确定", L"Rename"),
+                core::FluentIconGlyph::CheckMark,
+                is_dark);
+        } else if (owner_->active_modal_ == OverlayModalKind::ProxyEditPrompt) {
+            const RectF prompt_inner{card.left + 18.0f, card.top + 46.0f, card.right - 18.0f, card.bottom - 16.0f};
+            const std::wstring_view desc = TrZhEn(
+                L"输入代理服务器地址与端口（例如 127.0.0.1:7890）。",
+                L"Enter proxy host and port (e.g. 127.0.0.1:7890).");
+            PaintTextPromptBody(
+                ctx,
+                prompt_inner,
+                desc,
+                Tr(StringId::RunDialogCancel),
+                TrZhEn(L"保存", L"Save"),
+                core::FluentIconGlyph::CheckMark,
+                is_dark);
+        } else if (owner_->active_modal_ == OverlayModalKind::ProxyBypassPrompt) {
+            const RectF prompt_inner{card.left + 18.0f, card.top + 46.0f, card.right - 18.0f, card.bottom - 16.0f};
+            const std::wstring_view desc = TrZhEn(
+                L"输入不使用代理的地址，多个条目用分号 ; 分隔（例如 *.local;10.*）。",
+                L"Enter addresses to bypass, separated by semicolons (e.g. *.local;10.*).");
+            PaintTextPromptBody(
+                ctx,
+                prompt_inner,
+                desc,
+                Tr(StringId::RunDialogCancel),
+                TrZhEn(L"保存", L"Save"),
+                core::FluentIconGlyph::CheckMark,
+                is_dark);
+        } else if (owner_->active_modal_ == OverlayModalKind::ProxyPacPrompt) {
+            const RectF prompt_inner{card.left + 18.0f, card.top + 46.0f, card.right - 18.0f, card.bottom - 16.0f};
+            const std::wstring_view desc = TrZhEn(
+                L"输入 PAC 脚本地址（http://、https:// 或 file://），留空则清除。",
+                L"Enter a PAC script URL (http://, https://, or file://). Leave empty to clear.");
+            PaintTextPromptBody(
+                ctx,
+                prompt_inner,
+                desc,
+                Tr(StringId::RunDialogCancel),
+                TrZhEn(L"保存", L"Save"),
+                core::FluentIconGlyph::CheckMark,
+                is_dark);
+        } else if (owner_->active_modal_ == OverlayModalKind::ProductKeyPrompt) {
+            const RectF prompt_inner{card.left + 18.0f, card.top + 46.0f, card.right - 18.0f, card.bottom - 16.0f};
+            const std::wstring_view desc = TrZhEn(
+                L"输入 25 位 Windows 产品密钥（XXXXX-XXXXX-XXXXX-XXXXX-XXXXX），点击安装后将通过管理员权限应用。",
+                L"Enter a 25-character Windows product key (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX). Requires administrator permission.");
+            PaintTextPromptBody(
+                ctx,
+                prompt_inner,
+                desc,
+                Tr(StringId::RunDialogCancel),
+                TrZhEn(L"安装密钥", L"Install"),
+                core::FluentIconGlyph::ShieldAdmin,
+                is_dark);
+        } else if (owner_->active_modal_ == OverlayModalKind::WifiPasswordQr) {
+            const auto ql = ComputeWifiQrLayout(inner);
+            auto* text_pri = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary);
+            auto* text_sec = ctx.brushes->GetBrush(core::ThemeBrushRole::TextSecondary);
+            const auto& sec = owner_->wifi_secret_result_;
+            const bool can_copy = !owner_->wifi_secret_loading_ && !sec.password.empty();
+
+            if (owner_->wifi_secret_loading_) {
+                if (text_sec) {
+                    if (auto ll = ctx.brushes->CreateTextLayout(
+                            TrZhEn(L"正在通过管理员权限获取网络密码...", L"Retrieving network password..."),
+                            core::TextFormatRole::Body,
+                            inner.Width(),
+                            60.0f,
+                            false)) {
+                        ll->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        ll->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        ctx.dc->DrawTextLayout(
+                            D2D1::Point2F(inner.left, inner.top + 80.0f), ll.Get(), text_sec);
+                    }
+                }
+            } else {
+                // Security subtitle at top of body
+                if (text_sec && !sec.auth_display.empty()) {
+                    std::wstring meta = sec.auth_display;
+                    if (sec.is_hidden) {
+                        meta += TrZhEn(L" · 隐藏网络", L" · Hidden");
+                    }
+                    if (auto ml = ctx.brushes->CreateTextLayout(
+                            meta, core::TextFormatRole::Caption, inner.Width(), 18.0f, true)) {
+                        ctx.dc->DrawTextLayout(D2D1::Point2F(inner.left, inner.top), ml.Get(), text_sec);
+                    }
+                }
+
+                // Crisp vector QR Code (white quiet zone + pure black modules)
+                const auto& qr = owner_->wifi_qr_matrix_;
+                if (qr.IsValid()) {
+                    constexpr float kQrBoxSize = 188.0f;
+                    const float box_x = std::floor(inner.left + (inner.Width() - kQrBoxSize) * 0.5f);
+                    const float box_y = std::floor(inner.top + 24.0f);
+                    const D2D1_RECT_F qr_bg = D2D1::RectF(box_x, box_y, box_x + kQrBoxSize, box_y + kQrBoxSize);
+                    FillRoundedRectZeroCurve(ctx, qr_bg, 8.0f, ColorRgba{1.0f, 1.0f, 1.0f, 1.0f});
+
+                    const int quiet_modules = 2;
+                    const int total_mods = qr.size + quiet_modules * 2;
+                    const float pad = 8.0f;
+                    const float avail = kQrBoxSize - pad * 2.0f;
+                    const float mod_sz = std::floor(avail / static_cast<float>(total_mods));
+                    const float grid_px = mod_sz * static_cast<float>(qr.size);
+                    const float gx0 = std::floor(box_x + (kQrBoxSize - grid_px) * 0.5f);
+                    const float gy0 = std::floor(box_y + (kQrBoxSize - grid_px) * 0.5f);
+
+                    if (auto* black_br = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{0.0f, 0.0f, 0.0f, 1.0f})) {
+                        for (int y = 0; y < qr.size; ++y) {
+                            int x = 0;
+                            while (x < qr.size) {
+                                if (!qr.Get(x, y)) {
+                                    ++x;
+                                    continue;
+                                }
+                                int run_end = x + 1;
+                                while (run_end < qr.size && qr.Get(run_end, y)) {
+                                    ++run_end;
+                                }
+                                ctx.dc->FillRectangle(
+                                    D2D1::RectF(
+                                        gx0 + static_cast<float>(x) * mod_sz,
+                                        gy0 + static_cast<float>(y) * mod_sz,
+                                        gx0 + static_cast<float>(run_end) * mod_sz,
+                                        gy0 + static_cast<float>(y + 1) * mod_sz),
+                                    black_br);
+                                x = run_end;
+                            }
+                        }
+                    }
+
+                    if (text_sec) {
+                        if (auto hint = ctx.brushes->CreateTextLayout(
+                                TrZhEn(L"使用手机扫码连接此网络", L"Scan with your phone to join this network"),
+                                core::TextFormatRole::Caption,
+                                inner.Width(),
+                                18.0f,
+                                true)) {
+                            hint->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                            ctx.dc->DrawTextLayout(
+                                D2D1::Point2F(inner.left, box_y + kQrBoxSize + 6.0f), hint.Get(), text_sec);
+                        }
+                    }
+                }
+
+                // Password display box (clickable to copy + right-aligned copy icon)
+                const bool pwd_hov = can_copy && hovered_.zone == HitTarget::Zone::ModalConfirmBtn;
+                const bool pwd_prs = can_copy && pressed_.zone == HitTarget::Zone::ModalConfirmBtn;
+                const D2D1_RECT_F pwd_rc = D2D1::RectF(
+                    ql.pwd_box_rc.left, ql.pwd_box_rc.top, ql.pwd_box_rc.right, ql.pwd_box_rc.bottom);
+                const ColorRgba pwd_bg = is_dark
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, pwd_prs ? 0.12f : (pwd_hov ? 0.095f : 0.06f)}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, pwd_prs ? 0.09f : (pwd_hov ? 0.07f : 0.045f)};
+                FillRoundedRectZeroCurve(ctx, pwd_rc, 6.0f, pwd_bg);
+
+                std::wstring pwd_text;
+                if (sec.is_open) {
+                    pwd_text = std::wstring(TrZhEn(L"开放网络（无需密码）", L"Open network (no password)"));
+                } else if (sec.is_enterprise) {
+                    pwd_text = std::wstring(TrZhEn(
+                        L"企业认证网络不支持导出明文密码",
+                        L"Enterprise networks do not store a shared password"));
+                } else if (!sec.password.empty()) {
+                    pwd_text = sec.password;
+                } else {
+                    pwd_text = std::wstring(TrZhEn(L"未找到已保存的明文密码", L"No saved password available"));
+                }
+                const float side_pad = can_copy ? 34.0f : 12.0f;
+                if (auto pl = ctx.brushes->CreateTextLayout(
+                        pwd_text,
+                        !sec.password.empty() ? core::TextFormatRole::BodyStrong : core::TextFormatRole::Caption,
+                        (std::max)(40.0f, ql.pwd_box_rc.Width() - side_pad * 2.0f),
+                        ql.pwd_box_rc.Height(),
+                        true)) {
+                    pl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    pl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    if (auto* fg = !sec.password.empty() ? text_pri : text_sec) {
+                        ctx.dc->DrawTextLayout(
+                            D2D1::Point2F(ql.pwd_box_rc.left + side_pad, ql.pwd_box_rc.top), pl.Get(), fg);
+                    }
+                }
+                if (can_copy) {
+                    ID2D1SolidColorBrush* icon_br = (pwd_hov || pwd_prs) ? text_pri : text_sec;
+                    if (icon_br != nullptr) {
+                        const RectF copy_rc = RectF::FromXYWH(
+                            ql.pwd_box_rc.right - 28.0f,
+                            ql.pwd_box_rc.top + (ql.pwd_box_rc.Height() - 18.0f) * 0.5f,
+                            18.0f,
+                            18.0f);
+                        ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::Copy, copy_rc, icon_br, 13.0f);
+                    }
+                }
+            }
+
+            // Bottom-right Close button
+            InlineActionBtn close_btn{};
+            close_btn.label = std::wstring(TrZhEn(L"关闭", L"Close"));
+            PaintInlineButton(
+                ctx,
+                close_btn,
+                ql.close_btn_rc,
+                hovered_.zone == HitTarget::Zone::ModalCancelBtn,
+                pressed_.zone == HitTarget::Zone::ModalCancelBtn,
+                is_dark,
+                false);
         } else if (owner_->active_modal_ == OverlayModalKind::RestoreDefaultsConfirm) {
             const std::wstring_view desc = TrZhEn(
                 L"将常规与外观配置重置为初始默认值，同时保留当前壁纸与固定项，是否继续？",
@@ -10131,27 +18266,21 @@ private:
                 false,
                 is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::UpdateDeployConfirm) {
-            const std::wstring cur_w = os::FileSystemUtils::Utf8ToWide(
-                !owner_->update_snapshot_.current_version.empty()
-                    ? owner_->update_snapshot_.current_version
-                    : UpdateService::GetCurrentVersionString());
             const std::wstring tgt_w = os::FileSystemUtils::Utf8ToWide(
                 owner_->update_snapshot_.latest_version);
             const std::wstring desc = I18n::IsEnglish()
                 ? std::format(
-                      L"Upgrade LiteShell from v{} to v{}. Deployment will request UAC elevation and briefly restart the shell. Continue?",
-                      cur_w,
+                      L"Update LiteShell to v{}. This requires administrator permission and will briefly restart the desktop without closing open apps.",
                       tgt_w)
                 : ZhUiStr(std::format(
-                      L"将从 v{} 升级到 v{}。部署过程将弹出 UAC 提权确认，并短暂重启桌面外壳，是否继续？",
-                      cur_w,
+                      L"即将更新到 v{}。过程需要管理员权限，并会短暂重启桌面，不影响已打开的软件。",
                       tgt_w));
             PaintSimpleConfirmBody(
                 ctx,
                 inner,
                 desc,
                 Tr(StringId::RunDialogCancel),
-                TrZhEn(L"立即部署", L"Deploy now"),
+                TrZhEn(L"立即更新", L"Install now"),
                 core::FluentIconGlyph::CheckMark,
                 false,
                 true,
@@ -10203,6 +18332,62 @@ private:
                 Tr(StringId::RunDialogCancel),
                 TrZhEn(L"更新并关机", L"Update & shut down"),
                 core::FluentIconGlyph::PowerButton,
+                false,
+                true,
+                is_dark);
+        } else if (owner_->active_modal_ == OverlayModalKind::VpnDeleteConfirm) {
+            const std::wstring desc = I18n::IsEnglish()
+                ? std::format(L"Remove VPN connection \"{}\"?", owner_->vpn_pending_delete_name_)
+                : ZhUiStr(std::format(L"确认删除 VPN 连接“{}”？", owner_->vpn_pending_delete_name_));
+            PaintSimpleConfirmBody(
+                ctx,
+                inner,
+                desc,
+                Tr(StringId::RunDialogCancel),
+                TrZhEn(L"删除", L"Delete"),
+                core::FluentIconGlyph::Delete,
+                true,
+                false,
+                is_dark);
+        } else if (owner_->active_modal_ == OverlayModalKind::NetResetStackConfirm) {
+            const std::wstring_view desc = TrZhEn(
+                L"将重置 Winsock 目录与 TCP/IP 协议栈，不删除网络适配器与已保存的 WLAN，部分更改重启后完全生效。",
+                L"Resets Winsock and TCP/IP stack without removing adapters or saved Wi-Fi. A restart is recommended.");
+            PaintSimpleConfirmBody(
+                ctx,
+                inner,
+                desc,
+                Tr(StringId::RunDialogCancel),
+                TrZhEn(L"立即重置", L"Reset now"),
+                core::FluentIconGlyph::ShieldAdmin,
+                false,
+                true,
+                is_dark);
+        } else if (owner_->active_modal_ == OverlayModalKind::NetResetFullConfirm) {
+            const std::wstring_view desc = TrZhEn(
+                L"将清理并重建所有网络适配器，同时还原自定义 IP、DNS 与协议栈配置。执行后必须重启电脑生效。",
+                L"Cleans up and reinstalls all network adapters and resets custom IP/DNS settings. A restart is required.");
+            PaintSimpleConfirmBody(
+                ctx,
+                inner,
+                desc,
+                Tr(StringId::RunDialogCancel),
+                TrZhEn(L"立即重置", L"Reset now"),
+                core::FluentIconGlyph::ShieldAdmin,
+                true,
+                false,
+                is_dark);
+        } else if (owner_->active_modal_ == OverlayModalKind::NetRebootConfirm) {
+            const std::wstring_view desc = TrZhEn(
+                L"网络重置已提交，请保存当前工作并重启电脑以完成适配器重建。",
+                L"Network reset has been queued. Save your work and restart your PC to finish reinstalling adapters.");
+            PaintSimpleConfirmBody(
+                ctx,
+                inner,
+                desc,
+                TrZhEn(L"稍后重启", L"Restart later"),
+                TrZhEn(L"立即重启", L"Restart now"),
+                core::FluentIconGlyph::Restart,
                 false,
                 true,
                 is_dark);
@@ -10260,20 +18445,8 @@ private:
 
         const float op = ctx.accumulated_opacity;
 
-        // Subtle outer drop shadow for visual separation above scrolling settings cards
-        ColorRgba shadow_col = is_dark
-            ? ColorRgba{0.0f, 0.0f, 0.0f, 0.32f * op}
-            : ColorRgba{0.0f, 0.0f, 0.0f, 0.12f * op};
-        if (auto* sbr = ctx.brushes->GetOrCreateSolidBrush(shadow_col)) {
-            ctx.dc->FillRoundedRectangle(
-                D2D1::RoundedRect(
-                    D2D1::RectF(rc.left - 1.0f, rc.top + 2.0f, rc.right + 1.0f, rc.bottom + 3.0f),
-                    9.0f,
-                    9.0f),
-                sbr);
-        }
-
-        // Elevated toast surface pill
+        // Elevated toast surface pill (single FillRoundedRectangle; zero extra shadow/stroke curves
+        // to stay strictly within Adreno's <=18 curved primitive budget and 1-DrawRoundedRect rule).
         ColorRgba bg_col = is_dark
             ? ColorRgba{0.17f, 0.17f, 0.19f, 0.96f * op}
             : ColorRgba{0.98f, 0.98f, 0.99f, 0.97f * op};
@@ -10281,19 +18454,6 @@ private:
             ctx.dc->FillRoundedRectangle(
                 D2D1::RoundedRect(D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom), 8.0f, 8.0f),
                 bg_br);
-        }
-
-        ColorRgba border_col = is_dark
-            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.14f * op}
-            : ColorRgba{0.0f, 0.0f, 0.0f, 0.12f * op};
-        if (auto* bd_br = ctx.brushes->GetOrCreateSolidBrush(border_col)) {
-            ctx.dc->DrawRoundedRectangle(
-                D2D1::RoundedRect(
-                    D2D1::RectF(rc.left + 0.5f, rc.top + 0.5f, rc.right - 0.5f, rc.bottom - 0.5f),
-                    7.5f,
-                    7.5f),
-                bd_br,
-                1.0f);
         }
 
         const bool is_warn = (owner_->inline_toast_kind_ == InlineToastKind::Warning);
@@ -10322,6 +18482,7 @@ private:
 
     SettingsDialogWindow* owner_ = nullptr;
     std::vector<SettingRow> rows_;
+    std::optional<size_t> updates_section_row_index_;
     bool rebuilding_rows_ = false;
     float sidebar_width_dip_ = kDefaultSidebarWidthDip;
     float content_height_dip_ = 0.0f;
@@ -10346,6 +18507,23 @@ private:
     std::shared_ptr<ui::InlineEditBox> picker_r_edit_;
     std::shared_ptr<ui::InlineEditBox> picker_g_edit_;
     std::shared_ptr<ui::InlineEditBox> picker_b_edit_;
+    std::shared_ptr<ui::InlineEditBox> prompt_edit_;
+    std::shared_ptr<ui::Widget> wifi_connect_host_;
+    std::shared_ptr<ui::InlineEditBox> wifi_primary_edit_;
+    std::shared_ptr<ui::InlineEditBox> wifi_password_edit_;
+    std::shared_ptr<ui::Widget> hotspot_edit_host_;
+    std::shared_ptr<ui::InlineEditBox> hotspot_ssid_edit_;
+    std::shared_ptr<ui::InlineEditBox> hotspot_pwd_edit_;
+    std::shared_ptr<ui::Widget> net_adv_edit_host_;
+    std::shared_ptr<ui::InlineEditBox> net_edit_f1_;
+    std::shared_ptr<ui::InlineEditBox> net_edit_f2_;
+    std::shared_ptr<ui::InlineEditBox> net_edit_f3_;
+    std::shared_ptr<ui::Widget> vpn_add_host_;
+    std::shared_ptr<ui::InlineEditBox> vpn_name_edit_;
+    std::shared_ptr<ui::InlineEditBox> vpn_server_edit_;
+    std::shared_ptr<ui::InlineEditBox> vpn_user_edit_;
+    std::shared_ptr<ui::InlineEditBox> vpn_pwd_edit_;
+    std::shared_ptr<ui::InlineEditBox> vpn_psk_edit_;
     mutable Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> picker_v_stops_;
     mutable Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> picker_hue_stops_;
 
@@ -10363,8 +18541,176 @@ private:
 
     HitTarget hovered_{};
     HitTarget pressed_{};
+    bool is_window_maximized_ = false;
+    bool nc_max_btn_hovered_ = false;
+    bool nc_max_btn_pressed_ = false;
+    struct CornerDiskCacheEntry {
+        uint32_t r_px = 0;
+        uint32_t premul_bgra = 0;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
+    };
+
+    void FillRoundedRectZeroCurve(
+        const ui::PaintContext& ctx,
+        const D2D1_RECT_F& rect_dip,
+        float radius_dip,
+        ColorRgba color) const noexcept {
+        if (!ctx.IsValid() || color.a <= 0.002f ||
+            rect_dip.right <= rect_dip.left || rect_dip.bottom <= rect_dip.top) {
+            return;
+        }
+        const float scale = (std::max)(0.5f, ctx.scale_factor);
+        D2D1_MATRIX_3X2_F tf{};
+        ctx.dc->GetTransform(&tf);
+        const int px_l = static_cast<int>(std::lround((rect_dip.left + tf.dx) * scale));
+        const int px_t = static_cast<int>(std::lround((rect_dip.top + tf.dy) * scale));
+        const int px_r = static_cast<int>(std::lround((rect_dip.right + tf.dx) * scale));
+        const int px_b = static_cast<int>(std::lround((rect_dip.bottom + tf.dy) * scale));
+        const int px_w = px_r - px_l;
+        const int px_h = px_b - px_t;
+        if (px_w <= 0 || px_h <= 0) {
+            return;
+        }
+
+        const float inv_s = 1.0f / scale;
+        const float x0 = static_cast<float>(px_l) * inv_s - tf.dx;
+        const float y0 = static_cast<float>(px_t) * inv_s - tf.dy;
+        const float x1 = static_cast<float>(px_r) * inv_s - tf.dx;
+        const float y1 = static_cast<float>(px_b) * inv_s - tf.dy;
+
+        const int max_r_px = (std::min)(px_w, px_h) / 2;
+        const int r_px = std::clamp(static_cast<int>(std::lround(radius_dip * scale)), 0, max_r_px);
+        if (r_px <= 0) {
+            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(color)) {
+                const auto prev_aa = ctx.dc->GetAntialiasMode();
+                ctx.dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                ctx.dc->FillRectangle(D2D1::RectF(x0, y0, x1, y1), br);
+                ctx.dc->SetAntialiasMode(prev_aa);
+            }
+            return;
+        }
+
+        if (corner_sprite_dc_ != ctx.dc) {
+            corner_sprite_cache_.clear();
+            corner_sprite_dc_ = ctx.dc;
+        }
+
+        const float cr = std::clamp(color.r, 0.0f, 1.0f);
+        const float cg = std::clamp(color.g, 0.0f, 1.0f);
+        const float cb = std::clamp(color.b, 0.0f, 1.0f);
+        const float ca = std::clamp(color.a, 0.0f, 1.0f);
+        const uint32_t ab = static_cast<uint32_t>(std::lround(ca * 255.0f));
+        const uint32_t rb = static_cast<uint32_t>(std::lround(cr * ca * 255.0f));
+        const uint32_t gb = static_cast<uint32_t>(std::lround(cg * ca * 255.0f));
+        const uint32_t bb = static_cast<uint32_t>(std::lround(cb * ca * 255.0f));
+        const uint32_t premul_key = (ab << 24) | (rb << 16) | (gb << 8) | bb;
+
+        ID2D1Bitmap1* bmp = nullptr;
+        for (const auto& e : corner_sprite_cache_) {
+            if (e.r_px == static_cast<uint32_t>(r_px) && e.premul_bgra == premul_key) {
+                bmp = e.bitmap.Get();
+                break;
+            }
+        }
+        if (bmp == nullptr) {
+            const int dim = r_px * 2;
+            std::vector<uint32_t> pixels(static_cast<size_t>(dim) * static_cast<size_t>(dim), 0u);
+            const float rf = static_cast<float>(r_px);
+            const float r2 = rf * rf;
+            for (int py = 0; py < dim; ++py) {
+                for (int px = 0; px < dim; ++px) {
+                    int hits = 0;
+                    for (int sy = 0; sy < 4; ++sy) {
+                        const float dy =
+                            (static_cast<float>(py) + (static_cast<float>(sy) + 0.5f) * 0.25f) - rf;
+                        for (int sx = 0; sx < 4; ++sx) {
+                            const float dx =
+                                (static_cast<float>(px) + (static_cast<float>(sx) + 0.5f) * 0.25f) - rf;
+                            if (dx * dx + dy * dy <= r2) {
+                                ++hits;
+                            }
+                        }
+                    }
+                    if (hits > 0) {
+                        const float cov = static_cast<float>(hits) * (1.0f / 16.0f);
+                        const float a = std::clamp(ca * cov, 0.0f, 1.0f);
+                        const uint32_t pab = static_cast<uint32_t>(std::lround(a * 255.0f));
+                        const uint32_t prb = static_cast<uint32_t>(std::lround(cr * a * 255.0f));
+                        const uint32_t pgb = static_cast<uint32_t>(std::lround(cg * a * 255.0f));
+                        const uint32_t pbb = static_cast<uint32_t>(std::lround(cb * a * 255.0f));
+                        pixels[static_cast<size_t>(py) * static_cast<size_t>(dim) +
+                               static_cast<size_t>(px)] =
+                            (pab << 24) | (prb << 16) | (pgb << 8) | pbb;
+                    }
+                }
+            }
+
+            D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                96.0f,
+                96.0f);
+            Microsoft::WRL::ComPtr<ID2D1Bitmap1> created;
+            if (SUCCEEDED(ctx.dc->CreateBitmap(
+                    D2D1::SizeU(static_cast<UINT32>(dim), static_cast<UINT32>(dim)),
+                    pixels.data(),
+                    static_cast<UINT32>(dim * 4),
+                    &props,
+                    &created)) &&
+                created != nullptr) {
+                if (corner_sprite_cache_.size() >= 32u) {
+                    corner_sprite_cache_.erase(corner_sprite_cache_.begin());
+                }
+                bmp = created.Get();
+                corner_sprite_cache_.push_back(
+                    CornerDiskCacheEntry{static_cast<uint32_t>(r_px), premul_key, std::move(created)});
+            }
+        }
+
+        if (bmp == nullptr) {
+            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(color)) {
+                ctx.dc->FillRectangle(D2D1::RectF(x0, y0, x1, y1), br);
+            }
+            return;
+        }
+
+        const float r_dip = static_cast<float>(r_px) * inv_s;
+        const float r_src = static_cast<float>(r_px);
+        const float d_src = static_cast<float>(r_px * 2);
+
+        const D2D1_RECT_F s_tl = D2D1::RectF(0.0f, 0.0f, r_src, r_src);
+        const D2D1_RECT_F s_tr = D2D1::RectF(r_src, 0.0f, d_src, r_src);
+        const D2D1_RECT_F s_bl = D2D1::RectF(0.0f, r_src, r_src, d_src);
+        const D2D1_RECT_F s_br = D2D1::RectF(r_src, r_src, d_src, d_src);
+
+        const D2D1_RECT_F d_tl = D2D1::RectF(x0, y0, x0 + r_dip, y0 + r_dip);
+        const D2D1_RECT_F d_tr = D2D1::RectF(x1 - r_dip, y0, x1, y0 + r_dip);
+        const D2D1_RECT_F d_bl = D2D1::RectF(x0, y1 - r_dip, x0 + r_dip, y1);
+        const D2D1_RECT_F d_br = D2D1::RectF(x1 - r_dip, y1 - r_dip, x1, y1);
+
+        ctx.dc->DrawBitmap(bmp, &d_tl, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &s_tl);
+        ctx.dc->DrawBitmap(bmp, &d_tr, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &s_tr);
+        ctx.dc->DrawBitmap(bmp, &d_bl, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &s_bl);
+        ctx.dc->DrawBitmap(bmp, &d_br, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &s_br);
+
+        if (auto* br = ctx.brushes->GetOrCreateSolidBrush(color)) {
+            const auto prev_aa = ctx.dc->GetAntialiasMode();
+            ctx.dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            if (px_w > r_px * 2) {
+                ctx.dc->FillRectangle(D2D1::RectF(x0 + r_dip, y0, x1 - r_dip, y0 + r_dip), br);
+                ctx.dc->FillRectangle(D2D1::RectF(x0 + r_dip, y1 - r_dip, x1 - r_dip, y1), br);
+            }
+            if (px_h > r_px * 2) {
+                ctx.dc->FillRectangle(D2D1::RectF(x0, y0 + r_dip, x1, y1 - r_dip), br);
+            }
+            ctx.dc->SetAntialiasMode(prev_aa);
+        }
+    }
+
     ui::InlineVerticalScrollbar scrollbar_;
     mutable RectF inline_toast_rc_dip_{};
+    mutable ID2D1DeviceContext* corner_sprite_dc_ = nullptr;
+    mutable std::vector<CornerDiskCacheEntry> corner_sprite_cache_;
 };
 
 // ============================================================================
@@ -10396,6 +18742,19 @@ void SettingsDialogWindow::Shutdown() noexcept {
     }
 
     ++lifecycle_seq_;
+    SetRadioFullModeHold(false);
+    ClearWifiSecretModalState();
+    wifi_connect_mode_ = WifiConnectMode::None;
+    wifi_connect_ssid_.clear();
+    wifi_connect_error_.clear();
+    hotspot_editing_ = false;
+    hotspot_validation_error_.clear();
+    net_edit_mode_ = NetEditMode::None;
+    net_edit_adapter_guid_.clear();
+    net_edit_if_index_ = 0;
+    net_edit_error_.clear();
+    vpn_adding_ = false;
+    vpn_add_error_.clear();
     is_visible_ = false;
     is_opening_ = false;
     is_dragging_window_ = false;
@@ -10403,6 +18762,8 @@ void SettingsDialogWindow::Shutdown() noexcept {
     active_modal_ = OverlayModalKind::None;
     inline_toast_kind_ = InlineToastKind::None;
     inline_toast_message_.clear();
+    ReleaseAboutWallpaperPreview(false);
+    ReleasePersonalizationWallpaperPreviews(false);
 
     if (IsValid()) {
         ::KillTimer(GetHwnd(), kResolutionRevertTimerId);
@@ -10442,6 +18803,7 @@ void SettingsDialogWindow::ShowUninstallConfirm(HMONITOR preferred_monitor) {
         active_modal_ = OverlayModalKind::UninstallConfirm;
         if (root_widget_) {
             root_widget_->SetColorPickerInputsVisible(false);
+            root_widget_->ArrangeHotspotEditInputs();
             root_widget_->Invalidate();
         }
         if (surface_.IsValid()) {
@@ -10457,7 +18819,8 @@ void SettingsDialogWindow::ShowUninstallConfirm(HMONITOR preferred_monitor) {
 void SettingsDialogWindow::ToggleSettings(
     HMONITOR preferred_monitor,
     std::optional<NavTab> target_tab) {
-    if (is_visible_ && mode_ == DialogMode::FullSettings &&
+    const bool is_minimized = IsValid() && (::IsIconic(GetHwnd()) != FALSE);
+    if (is_visible_ && !is_minimized && mode_ == DialogMode::FullSettings &&
         (!target_tab.has_value() || active_tab_ == *target_tab)) {
         HideDialog(true);
     } else {
@@ -10487,10 +18850,14 @@ bool SettingsDialogWindow::OpenInternal(
     recording_gpus_loading_ = false;
     ++recording_gpus_seq_;
 
+    if (target_tab.has_value() && *target_tab == NavTab::Launcher) {
+        target_tab = NavTab::LiteShell;
+    }
     if (target_tab.has_value() && *target_tab == NavTab::Security && !os::IsDefenderAvailable()) {
-        target_tab = NavTab::System;
+        target_tab = NavTab::Personalization;
     }
 
+    const bool was_visible = is_visible_;
     const bool mode_changed = (mode_ != desired_mode);
     const bool has_target_tab =
         (desired_mode == DialogMode::FullSettings && target_tab.has_value());
@@ -10502,8 +18869,11 @@ bool SettingsDialogWindow::OpenInternal(
     if (tab_changed) {
         active_tab_ = *target_tab;
     }
+    if (active_tab_ == NavTab::Launcher) {
+        active_tab_ = NavTab::LiteShell;
+    }
     if (active_tab_ == NavTab::Security && !os::IsDefenderAvailable()) {
-        active_tab_ = NavTab::System;
+        active_tab_ = NavTab::Personalization;
     }
     if (mode_ == DialogMode::StandaloneUninstall) {
         keep_user_config_ = false;
@@ -10517,11 +18887,46 @@ bool SettingsDialogWindow::OpenInternal(
         active_modal_ = OverlayModalKind::None;
         if (root_widget_) {
             root_widget_->SetColorPickerInputsVisible(false);
+            if (mode_changed || tab_changed) {
+                if (wifi_connect_mode_ != WifiConnectMode::None) {
+                    root_widget_->ExitWifiConnectMode(false);
+                }
+                if (hotspot_editing_) {
+                    root_widget_->ExitHotspotEditMode(false);
+                }
+                if (net_edit_mode_ != NetEditMode::None && !net_edit_busy_) {
+                    root_widget_->ExitNetIpDnsEditMode(false);
+                }
+                if (vpn_adding_ && !vpn_create_busy_) {
+                    root_widget_->ExitVpnAddMode(false);
+                }
+            }
         }
     }
 
-    if (mode_changed || !is_visible_) {
+    if (mode_changed || !was_visible) {
         user_dragged_position_ = false;
+    }
+
+    const bool desired_resizable = (mode_ == DialogMode::FullSettings);
+    if (IsValid() && window_is_resizable_mode_ != desired_resizable) {
+        widget_host_.SuspendAnimationTimer();
+        widget_host_.GetAnimations().CancelAll(false);
+        widget_host_.SetFocusedWidget(nullptr);
+        widget_host_.SetRootWidget(nullptr);
+        if (root_widget_) {
+            root_widget_->ClearAllRows();
+            root_widget_.reset();
+        }
+        widget_host_.SetInvalidateCallback(nullptr);
+        widget_host_.BindWindowAndSurface(nullptr, nullptr, nullptr, nullptr, nullptr);
+        surface_.Shutdown();
+        Destroy();
+        DestroyWindowIcons();
+        backdrop_active_ = false;
+        is_window_maximized_ = false;
+        tracking_nc_mouse_leave_ = false;
+        nc_max_btn_pressed_ = false;
     }
 
     active_monitor_ = ResolveTargetMonitor(preferred_monitor);
@@ -10534,48 +18939,166 @@ bool SettingsDialogWindow::OpenInternal(
     }
 
     if (mode_ == DialogMode::FullSettings) {
-        if (active_tab_ == NavTab::Display) {
+        if (active_tab_ == NavTab::Personalization) {
+            RefreshLockScreenInfo();
+            EnsurePersonalizationWallpapersLoaded(true);
+            EnsurePersonalizationLockScreenLoaded(true);
+        } else if (active_tab_ == NavTab::Display) {
             RefreshDisplaySnapshots();
+            RefreshSystemAndPowerSnapshots();
+            RefreshStorageOverviewAsync();
+        } else if (active_tab_ == NavTab::Devices) {
             RefreshHardwareSnapshots();
+            EnsureBluetoothLoaded();
+        } else if (active_tab_ == NavTab::Network) {
+            RefreshProxySnapshot();
+            EnsureRadioNetworkLoaded();
+            RefreshVpnEntriesAsync();
+        } else if (active_tab_ == NavTab::TimeAndLanguage) {
+            RefreshDateTimeSnapshot();
+            RefreshInputSnapshot();
         } else if (active_tab_ == NavTab::Security) {
             RefreshDefenderStatusAsync();
         } else if (active_tab_ == NavTab::WindowsUpdate) {
             RefreshWindowsUpdateSnapshotAsync(false);
-        } else if (active_tab_ == NavTab::System) {
-            RefreshSystemAndPowerSnapshots();
+        } else if (active_tab_ == NavTab::About) {
+            RefreshDeviceAboutSnapshot();
+            if (!activation_loading_ &&
+                (!activation_snapshot_.queried || !activation_snapshot_.query_succeeded ||
+                 activation_snapshot_.status != os::WindowsLicenseStatus::Licensed)) {
+                RefreshWindowsActivationAsync();
+            }
+        } else if (active_tab_ == NavTab::LiteShell) {
             if (update_service_ != nullptr) {
                 update_snapshot_ = update_service_->GetSnapshot();
             }
+            if (!recording_gpus_loaded_ && !recording_gpus_loading_) {
+                RefreshRecordingGpusAsync();
+            }
         }
+        SetRadioFullModeHold(active_tab_ == NavTab::Network);
+    } else {
+        SetRadioFullModeHold(false);
     }
 
-    if (!user_dragged_position_ || mode_changed) {
+    if (!was_visible || mode_changed) {
         ApplyWindowGeometryForCurrentState();
-    }
-
-    if (root_widget_) {
-        if (mode_changed || tab_changed) {
-            root_widget_->ResetScroll();
-        }
-        root_widget_->RebuildRows();
-        if (scroll_to_bottom) {
-            root_widget_->ScrollToBottom();
-        }
     }
 
     const wchar_t* win_title = (mode_ == DialogMode::StandaloneUninstall)
         ? TrZhEnC(L"卸载 LiteShell", L"Uninstall LiteShell")
-        : TrZhEnC(L"LiteShell 设置", L"LiteShell Settings");
+        : TrZhEnC(L"设置", L"Settings");
     ::SetWindowTextW(GetHwnd(), win_title);
 
+    auto zero_redirection_surface = [hwnd = GetHwnd()]() noexcept {
+        if (hwnd == nullptr || !::IsWindow(hwnd)) {
+            return;
+        }
+        if ((::GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0) {
+            return;
+        }
+        if (HDC hdc = ::GetDC(hwnd); hdc != nullptr) {
+            RECT rc{};
+            if (::GetClientRect(hwnd, &rc)) {
+                ::PatBlt(hdc, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, BLACKNESS);
+            }
+            ::ReleaseDC(hwnd, hdc);
+        }
+    };
+
+    auto apply_initial_scroll = [&]() noexcept {
+        if (!scroll_to_bottom || !root_widget_) {
+            return;
+        }
+        if (active_tab_ == NavTab::LiteShell) {
+            root_widget_->ScrollToUpdatesSection();
+        } else {
+            root_widget_->ScrollToBottom();
+        }
+    };
+
     is_visible_ = true;
-    Show(::IsIconic(GetHwnd()) ? SW_RESTORE : SW_SHOW);
-    SetZOrder(HWND_TOPMOST);
+    if (mode_ == DialogMode::FullSettings) {
+        const bool opening_maximized = (!was_visible || mode_changed) && saved_maximized_;
+        if (opening_maximized) {
+            (void)SetCloaked(true);
+            Show(SW_MAXIMIZE);
+            SetZOrder(HWND_NOTOPMOST);
+            is_window_maximized_ = (::IsZoomed(GetHwnd()) != FALSE);
+            const SizeI client_px = GetClientSizePx();
+            if (surface_.IsValid() && client_px.width > 0 && client_px.height > 0) {
+                surface_.Resize(client_px.width, client_px.height, GetDpi());
+                widget_host_.SetDpi(GetDpi());
+                widget_host_.UpdateLayout(surface_.GetSizeDip());
+            }
+            if (root_widget_) {
+                root_widget_->SetWindowMaximizedState(is_window_maximized_);
+                root_widget_->SetMaximizeButtonNcState(false, false);
+                if (mode_changed || tab_changed) {
+                    root_widget_->ResetScroll();
+                }
+                root_widget_->RebuildRows();
+                apply_initial_scroll();
+            }
+            zero_redirection_surface();
+            surface_.Invalidate();
+            widget_host_.RenderToSurface();
+            (void)SetCloaked(false);
+        } else {
+            is_window_maximized_ = (was_visible && !mode_changed && ::IsZoomed(GetHwnd()) != FALSE);
+            const SizeI client_px = GetClientSizePx();
+            if (surface_.IsValid() && client_px.width > 0 && client_px.height > 0) {
+                surface_.Resize(client_px.width, client_px.height, GetDpi());
+                widget_host_.SetDpi(GetDpi());
+                widget_host_.UpdateLayout(surface_.GetSizeDip());
+            }
+            if (root_widget_) {
+                root_widget_->SetWindowMaximizedState(is_window_maximized_);
+                root_widget_->SetMaximizeButtonNcState(false, false);
+                if (mode_changed || tab_changed) {
+                    root_widget_->ResetScroll();
+                }
+                root_widget_->RebuildRows();
+                apply_initial_scroll();
+            }
+            zero_redirection_surface();
+            surface_.Invalidate();
+            widget_host_.RenderToSurface();
+
+            const bool was_iconic = (::IsIconic(GetHwnd()) != FALSE);
+            if (was_iconic) {
+                Show(SW_RESTORE);
+            } else {
+                Show(SW_SHOW);
+            }
+            SetZOrder(HWND_NOTOPMOST);
+            is_window_maximized_ = (::IsZoomed(GetHwnd()) != FALSE);
+            if (was_iconic && scroll_to_bottom && root_widget_) {
+                apply_initial_scroll();
+                surface_.Invalidate();
+                widget_host_.RenderToSurface();
+            }
+        }
+    } else {
+        is_window_maximized_ = false;
+        if (root_widget_) {
+            root_widget_->SetWindowMaximizedState(false);
+            root_widget_->SetMaximizeButtonNcState(false, false);
+            if (mode_changed || tab_changed) {
+                root_widget_->ResetScroll();
+            }
+            root_widget_->RebuildRows();
+        }
+        zero_redirection_surface();
+        surface_.Invalidate();
+        widget_host_.RenderToSurface();
+        Show(::IsIconic(GetHwnd()) ? SW_RESTORE : SW_SHOW);
+        SetZOrder(HWND_TOPMOST);
+    }
+
     (void)ForceActivateWindow(GetHwnd());
     ::SetFocus(GetHwnd());
-
-    surface_.Invalidate();
-    widget_host_.RenderToSurface();
+    ::InvalidateRect(GetHwnd(), nullptr, TRUE);
 
     is_opening_ = false;
 
@@ -10605,16 +19128,45 @@ void SettingsDialogWindow::HideDialog(bool notify_bus) {
         }
     }
 
+    if (mode_ == DialogMode::FullSettings && IsValid()) {
+        SaveCurrentWindowGeometry();
+    }
+
     is_visible_ = false;
     is_opening_ = false;
+    SetRadioFullModeHold(false);
+    ClearWifiSecretModalState();
+    if (root_widget_) {
+        root_widget_->ExitWifiConnectMode(false);
+        root_widget_->ExitHotspotEditMode(false);
+        root_widget_->ExitNetIpDnsEditMode(false);
+        root_widget_->ExitVpnAddMode(false);
+        root_widget_->SetColorPickerInputsVisible(false);
+        root_widget_->ArrangeHotspotEditInputs();
+    } else {
+        wifi_connect_mode_ = WifiConnectMode::None;
+        wifi_connect_ssid_.clear();
+        wifi_connect_error_.clear();
+        hotspot_editing_ = false;
+        hotspot_validation_error_.clear();
+        net_edit_mode_ = NetEditMode::None;
+        net_edit_adapter_guid_.clear();
+        net_edit_if_index_ = 0;
+        net_edit_error_.clear();
+        vpn_adding_ = false;
+        vpn_add_error_.clear();
+    }
+    is_window_maximized_ = false;
+    tracking_nc_mouse_leave_ = false;
+    nc_max_btn_pressed_ = false;
     active_modal_ = OverlayModalKind::None;
     inline_toast_kind_ = InlineToastKind::None;
     inline_toast_message_.clear();
+    ReleaseAboutWallpaperPreview(false);
+    ReleasePersonalizationWallpaperPreviews(false);
     user_dragged_position_ = false;
+    defender_prefs_draft_dirty_ = false;
     wu_policy_draft_dirty_ = false;
-    if (root_widget_) {
-        root_widget_->SetColorPickerInputsVisible(false);
-    }
 
     if (IsValid()) {
         ::KillTimer(GetHwnd(), kResolutionRevertTimerId);
@@ -10640,11 +19192,20 @@ bool SettingsDialogWindow::EnsureWindowAndSurface(
     const uint32_t fallback_dpi = (initial_dpi > 0) ? initial_dpi : kDefaultSystemDpi;
 
     if (!IsValid()) {
+        const bool resizable = (mode_ == DialogMode::FullSettings);
         os::WindowCreateParams params{};
-        params.class_name = kSettingsDialogWindowClass;
-        params.window_name = TrZhEnC(L"LiteShell 设置", L"LiteShell Settings");
-        params.style = WS_POPUP;
-        params.ex_style = WS_EX_TOPMOST | WS_EX_APPWINDOW;
+        params.class_name = resizable ? kSettingsWindowClass : kUninstallDialogWindowClass;
+        params.window_name = resizable
+            ? TrZhEnC(L"设置", L"Settings")
+            : TrZhEnC(L"卸载 LiteShell", L"Uninstall LiteShell");
+        if (resizable) {
+            params.style =
+                (WS_OVERLAPPEDWINDOW & ~WS_SYSMENU) | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+            params.ex_style = WS_EX_APPWINDOW;
+        } else {
+            params.style = WS_POPUP;
+            params.ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        }
         params.bounds = !initial_bounds_px.IsEmpty()
                             ? initial_bounds_px
                             : RectI::FromXYWH(
@@ -10655,6 +19216,46 @@ bool SettingsDialogWindow::EnsureWindowAndSurface(
 
         if (!Create(params)) {
             return false;
+        }
+        window_is_resizable_mode_ = resizable;
+
+        if (resizable) {
+            HWND hwnd = GetHwnd();
+            StampSettingsWindowAumid(hwnd);
+            DestroyWindowIcons();
+            window_icon_big_ = CreateNativeSettingsWindowIcon(48);
+            window_icon_small_ = CreateNativeSettingsWindowIcon(24);
+            if (window_icon_big_ != nullptr) {
+                (void)::SendMessageW(
+                    hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(window_icon_big_));
+            }
+            if (window_icon_small_ != nullptr) {
+                (void)::SendMessageW(
+                    hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(window_icon_small_));
+            }
+
+            const BOOL disable_dwm_transitions = TRUE;
+            (void)::DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &disable_dwm_transitions,
+                sizeof(disable_dwm_transitions));
+
+            const DWORD wtnca_flags =
+                WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP;
+            (void)::SetWindowThemeNonClientAttributes(hwnd, wtnca_flags, WTNCA_VALIDBITS);
+
+            const MARGINS dwm_margins{0, 0, 0, 1};
+            (void)::DwmExtendFrameIntoClientArea(hwnd, &dwm_margins);
+
+            ::SetWindowPos(
+                hwnd,
+                nullptr,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
         (void)SetCornerPreference(os::WindowCornerMode::Round);
     }
@@ -10714,6 +19315,12 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
 
     displays_.clear();
     displays_.shrink_to_fit();
+    touchpad_snapshot_ = {};
+    printers_snapshot_ = {};
+    hardware_loaded_ = false;
+    printers_loading_ = false;
+    ++printers_query_seq_;
+    power_snapshot_ = {};
     input_catalog_.clear();
     input_catalog_.shrink_to_fit();
     input_catalog_loaded_ = false;
@@ -10724,13 +19331,139 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
     recording_gpus_loading_ = false;
     ++recording_gpus_seq_;
     system_power_snapshots_loaded_ = false;
+    lock_screen_loaded_ = false;
+    lock_screen_info_ = {};
+    lock_screen_policy_busy_ = false;
+    mouse_snapshot_ = {};
+    mouse_snapshot_loaded_ = false;
+    datetime_loaded_ = false;
+    datetime_snapshot_ = {};
+    proxy_snapshot_ = {};
+    proxy_loaded_ = false;
+    device_about_loaded_ = false;
+    device_about_ = {};
+    ReleaseAboutWallpaperPreview(false);
+    ReleasePersonalizationWallpaperPreviews(false);
+    activation_snapshot_ = {};
+    activation_loading_ = false;
+    product_key_installing_ = false;
+    ++activation_query_seq_;
+    radio_snapshot_ = {};
+    radio_snapshot_loaded_ = false;
+    SetRadioFullModeHold(false);
+    ClearWifiSecretModalState();
+    wifi_networks_expanded_ = false;
+    wifi_networks_show_all_ = false;
+    wifi_connect_mode_ = WifiConnectMode::None;
+    wifi_connect_ssid_.clear();
+    wifi_connect_error_.clear();
+    hotspot_editing_ = false;
+    hotspot_validation_error_.clear();
+    expanded_adapter_guid_.clear();
+    expanded_adapter_details_ = {};
+    ++adapter_details_seq_;
+    adapter_details_inflight_guid_.clear();
+    adapter_details_queried_guid_.clear();
+    net_category_busy_ = false;
+    net_edit_mode_ = NetEditMode::None;
+    net_edit_adapter_guid_.clear();
+    net_edit_if_index_ = 0;
+    net_edit_busy_ = false;
+    net_edit_error_.clear();
+    vpn_entries_.clear();
+    vpn_entries_.shrink_to_fit();
+    vpn_loaded_ = false;
+    ++vpn_query_seq_;
+    vpn_adding_ = false;
+    vpn_create_busy_ = false;
+    vpn_props_busy_ = false;
+    vpn_add_error_.clear();
+    vpn_busy_name_.clear();
+    vpn_pending_delete_name_.clear();
+    vpn_pending_delete_pbk_.clear();
+    net_reset_busy_ = false;
+    adapter_busy_alias_.clear();
+    adapter_busy_alias_.shrink_to_fit();
+    bluetooth_snapshot_ = {};
+    bluetooth_snapshot_loaded_ = false;
+    bt_confirm_unpair_id_.clear();
+    bt_confirm_unpair_id_.shrink_to_fit();
+    bt_expanded_device_id_.clear();
+    bt_expanded_device_id_.shrink_to_fit();
+    wifi_known_expanded_ = false;
+    prompt_modal_error_.clear();
+    prompt_modal_error_.shrink_to_fit();
+
+    defender_status_ = {};
+    defender_admin_ = {};
+    defender_status_loaded_ = false;
+    defender_status_loading_ = false;
+    defender_admin_loading_ = false;
+    defender_prefs_draft_ = {};
+    defender_prefs_draft_dirty_ = false;
+    defender_busy_label_.clear();
+    defender_busy_label_.shrink_to_fit();
+    ++defender_status_seq_;
+
+    if (wu_cancel_token_) {
+        wu_cancel_token_->store(true, std::memory_order_release);
+        wu_cancel_token_.reset();
+    }
+    wu_policy_ = {};
+    wu_policy_draft_ = {};
+    wu_policy_draft_dirty_ = false;
+    wu_catalog_ = {};
+    wu_uninstallable_.clear();
+    wu_uninstallable_.shrink_to_fit();
+    wu_selected_ids_.clear();
+    wu_selected_ids_.shrink_to_fit();
+    wu_loaded_ = false;
+    wu_loading_ = false;
+    wu_scanning_online_ = false;
+    wu_busy_label_.clear();
+    wu_busy_label_.shrink_to_fit();
+    wu_pending_uninstall_item_ = {};
+    ++wu_query_seq_;
+
+    if (storage_scan_cancel_token_) {
+        storage_scan_cancel_token_->store(true, std::memory_order_release);
+        storage_scan_cancel_token_.reset();
+    }
+    graphics_snapshot_ = {};
+    graphics_loaded_ = false;
+    hags_busy_ = false;
+    console_lock_busy_ = false;
+    storage_overview_ = {};
+    storage_overview_loaded_ = false;
+    storage_overview_loading_ = false;
+    ++storage_overview_seq_;
+    storage_decrypt_busy_letter_ = 0;
+    storage_sense_ = {};
+    storage_sense_loaded_ = false;
+    temp_cleanup_expanded_ = false;
+    temp_cleanup_scanning_ = false;
+    temp_cleanup_cleaning_ = false;
+    ++temp_cleanup_seq_;
+    temp_cleanup_scan_ = {};
+    temp_cleanup_selected_.clear();
+    temp_cleanup_selected_.shrink_to_fit();
+
+    update_snapshot_ = {};
+    ocr_download_snapshot_ = {};
+    os::OcrModelManager::Instance().SetProgressCallback({});
 
     surface_.Shutdown();
     Destroy();
+    DestroyWindowIcons();
     backdrop_active_ = false;
 
-    if (used_shell_file_dialog_) {
+    if (ctx_.brushFontCache != nullptr) {
+        ctx_.brushFontCache->ClearTextLayoutCache();
+    }
+
+    if (used_shell_file_dialog_ || used_winrt_apis_) {
         used_shell_file_dialog_ = false;
+        used_winrt_apis_ = false;
         winrt::clear_factory_cache();
         ::CoFreeUnusedLibrariesEx(0, 0);
     }
@@ -10779,6 +19512,8 @@ void SettingsDialogWindow::TrimResources() {
     recording_gpus_loading_ = false;
     ++recording_gpus_seq_;
     system_power_snapshots_loaded_ = false;
+    ReleaseAboutWallpaperPreview(false);
+    ReleasePersonalizationWallpaperPreviews(false);
     if (root_widget_) {
         root_widget_->ClearAllRows();
     }
@@ -10797,7 +19532,7 @@ void SettingsDialogWindow::OnConfigReloaded(ConfigReloadDomain /*domain_mask*/) 
     }
     const wchar_t* win_title = (mode_ == DialogMode::StandaloneUninstall)
         ? TrZhEnC(L"卸载 LiteShell", L"Uninstall LiteShell")
-        : TrZhEnC(L"LiteShell 设置", L"LiteShell Settings");
+        : TrZhEnC(L"设置", L"Settings");
     wchar_t cur_title[128]{};
     ::GetWindowTextW(GetHwnd(), cur_title, static_cast<int>(std::size(cur_title)));
     if (std::wstring_view(cur_title) != std::wstring_view(win_title)) {
@@ -10805,6 +19540,12 @@ void SettingsDialogWindow::OnConfigReloaded(ConfigReloadDomain /*domain_mask*/) 
     }
 
     if (root_widget_) {
+        if (active_tab_ == NavTab::About) {
+            EnsureAboutWallpaperPreviewLoaded();
+        } else if (active_tab_ == NavTab::Personalization) {
+            EnsurePersonalizationWallpapersLoaded(false);
+            EnsurePersonalizationLockScreenLoaded(false);
+        }
         root_widget_->RebuildRows();
     }
     if (surface_.IsValid()) {
@@ -10818,21 +19559,47 @@ void SettingsDialogWindow::RefreshThemeAndMaterial() {
         return;
     }
 
+    HWND hwnd = GetHwnd();
+    const DWORD wtnca_flags =
+        WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP;
+    if (window_is_resizable_mode_) {
+        (void)::SetWindowThemeNonClientAttributes(hwnd, wtnca_flags, WTNCA_VALIDBITS);
+    }
+
     if (ctx_.themeManager != nullptr) {
         const auto theme = ctx_.themeManager->GetResolvedTheme();
         corner_radius_dip_ = std::clamp(theme.corner_radius_dip, 0.0f, 24.0f);
         backdrop_active_ =
-            ctx_.themeManager->ApplyWindowMaterial(GetHwnd(), core::ShellSurfaceKind::Flyout, true);
+            ctx_.themeManager->ApplyWindowMaterial(hwnd, core::ShellSurfaceKind::Flyout, true);
     } else {
         (void)SetCornerPreference(os::WindowCornerMode::Round);
     }
 
+    if (window_is_resizable_mode_) {
+        (void)::SetWindowThemeNonClientAttributes(hwnd, wtnca_flags, WTNCA_VALIDBITS);
+    }
+
+    if ((::GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) == 0) {
+        if (HDC hdc = ::GetDC(hwnd); hdc != nullptr) {
+            RECT rc{};
+            if (::GetClientRect(hwnd, &rc)) {
+                ::PatBlt(hdc, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, BLACKNESS);
+            }
+            ::ReleaseDC(hwnd, hdc);
+        }
+    }
+
     if (is_visible_ && root_widget_) {
+        if (active_tab_ == NavTab::Personalization) {
+            EnsurePersonalizationWallpapersLoaded(true);
+            EnsurePersonalizationLockScreenLoaded(false);
+        }
         root_widget_->RebuildRows();
     }
     if (is_visible_ && surface_.IsValid()) {
         surface_.Invalidate();
         widget_host_.RenderToSurface();
+        ::InvalidateRect(hwnd, nullptr, TRUE);
     }
 }
 
@@ -10840,6 +19607,11 @@ void SettingsDialogWindow::OnDeviceLostRecovered() {
     if (!surface_.IsValid()) {
         return;
     }
+    if (root_widget_) {
+        root_widget_->ReleaseCornerSpriteCache();
+    }
+    ReleaseAboutWallpaperPreview(true);
+    ReleasePersonalizationWallpaperPreviews(true);
     surface_.RecreateSurfaceResources();
     widget_host_.UpdateLayout(surface_.GetSizeDip());
     if (root_widget_) {
@@ -10858,12 +19630,20 @@ void SettingsDialogWindow::OnDisplayTopologyChanged() {
     if (!is_visible_ || !IsValid()) {
         return;
     }
-    if (mode_ == DialogMode::FullSettings && active_tab_ == NavTab::Display) {
+    if (mode_ == DialogMode::FullSettings && active_tab_ == NavTab::Personalization) {
+        pers_wp_state_key_.clear();
+        pers_lock_state_key_.clear();
+        EnsurePersonalizationWallpapersLoaded(false);
+        EnsurePersonalizationLockScreenLoaded(false);
+        if (root_widget_) {
+            root_widget_->RebuildRows();
+        }
+    } else if (mode_ == DialogMode::FullSettings && active_tab_ == NavTab::Display) {
         RefreshDisplaySnapshots();
         if (root_widget_) {
             root_widget_->RebuildRows();
         }
-    } else if (mode_ == DialogMode::FullSettings && active_tab_ == NavTab::Launcher) {
+    } else if (mode_ == DialogMode::FullSettings && active_tab_ == NavTab::LiteShell) {
         RefreshRecordingGpusAsync();
     }
     RepositionOnActiveMonitor();
@@ -10908,10 +19688,12 @@ RectI SettingsDialogWindow::ComputeCenteredBounds(
     const int32_t avail_w = (std::max)(320, work_rect.Width() - margin_px * 2);
     const int32_t avail_h = (std::max)(220, work_rect.Height() - margin_px * 2);
 
-    const float nom_w_dip =
-        (mode == DialogMode::StandaloneUninstall) ? kUninstallWidthDip : kSettingsWidthDip;
-    const float nom_h_dip =
-        (mode == DialogMode::StandaloneUninstall) ? kUninstallHeightDip : kSettingsHeightDip;
+    const float nom_w_dip = (mode == DialogMode::StandaloneUninstall)
+        ? kUninstallWidthDip
+        : (std::max)(kMinSettingsWidthDip, saved_normal_size_dip_.width);
+    const float nom_h_dip = (mode == DialogMode::StandaloneUninstall)
+        ? kUninstallHeightDip
+        : (std::max)(kMinSettingsHeightDip, saved_normal_size_dip_.height);
 
     const int32_t w_px = (std::min)(DipToPhysical(nom_w_dip, out_dpi), avail_w);
     const int32_t h_px = (std::min)(DipToPhysical(nom_h_dip, out_dpi), avail_h);
@@ -10944,6 +19726,9 @@ void SettingsDialogWindow::RepositionOnActiveMonitor() {
     if (!is_visible_ || !IsValid() || is_dragging_window_) {
         return;
     }
+    if (window_is_resizable_mode_ && (::IsZoomed(GetHwnd()) || ::IsIconic(GetHwnd()))) {
+        return;
+    }
     active_monitor_ = ResolveTargetMonitor(active_monitor_);
     if (!user_dragged_position_) {
         ApplyWindowGeometryForCurrentState();
@@ -10952,6 +19737,81 @@ void SettingsDialogWindow::RepositionOnActiveMonitor() {
         surface_.Invalidate();
         widget_host_.RenderToSurface();
     }
+}
+
+void SettingsDialogWindow::SaveCurrentWindowGeometry() noexcept {
+    if (!window_is_resizable_mode_ || mode_ != DialogMode::FullSettings || !IsValid()) {
+        return;
+    }
+    HWND hwnd = GetHwnd();
+    if (::IsIconic(hwnd) != FALSE) {
+        return;
+    }
+    saved_maximized_ = (::IsZoomed(hwnd) != FALSE);
+
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    if (::GetWindowPlacement(hwnd, &wp) != FALSE) {
+        const uint32_t dpi = GetDpi();
+        const int32_t norm_w_px = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+        const int32_t norm_h_px = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+        if (norm_w_px > 0 && norm_h_px > 0) {
+            saved_normal_size_dip_.width = std::clamp(
+                PhysicalToDip(norm_w_px, dpi), kMinSettingsWidthDip, 2400.0f);
+            saved_normal_size_dip_.height = std::clamp(
+                PhysicalToDip(norm_h_px, dpi), kMinSettingsHeightDip, 1800.0f);
+        }
+    }
+}
+
+LRESULT SettingsDialogWindow::PerformNcHitTest(POINT screen_pt) const noexcept {
+    HWND hwnd = GetHwnd();
+    if (hwnd == nullptr || !window_is_resizable_mode_) {
+        return HTCLIENT;
+    }
+
+    RECT win_rc{};
+    ::GetWindowRect(hwnd, &win_rc);
+    if (!::PtInRect(&win_rc, screen_pt)) {
+        return HTNOWHERE;
+    }
+
+    const bool allow_frame_ops = (active_modal_ == OverlayModalKind::None);
+    const bool is_zoomed = (::IsZoomed(hwnd) != FALSE);
+    if (allow_frame_ops && !is_zoomed) {
+        const uint32_t dpi = GetDpi();
+        const int32_t side_border_px = DipToPhysical(6.0f, dpi);
+        const int32_t right_body_border_px = DipToPhysical(4.0f, dpi);
+        const int32_t top_border_px = DipToPhysical(4.0f, dpi);
+        const bool top = (screen_pt.y < win_rc.top + top_border_px);
+        const bool bottom = (screen_pt.y >= win_rc.bottom - side_border_px);
+        const bool corner_y = (screen_pt.y < win_rc.top + side_border_px) || bottom;
+        const bool left = (screen_pt.x < win_rc.left + side_border_px);
+        const bool right =
+            (screen_pt.x >= win_rc.right - (corner_y ? side_border_px : right_body_border_px));
+
+        if (top && left) return HTTOPLEFT;
+        if (top && right) return HTTOPRIGHT;
+        if (bottom && left) return HTBOTTOMLEFT;
+        if (bottom && right) return HTBOTTOMRIGHT;
+        if (left) return HTLEFT;
+        if (right) return HTRIGHT;
+        if (top) return HTTOP;
+        if (bottom) return HTBOTTOM;
+    }
+
+    POINT client_pt = screen_pt;
+    ::ScreenToClient(hwnd, &client_pt);
+    const uint32_t dpi = GetDpi();
+    const PointF win_dip{
+        PhysicalToDip(client_pt.x, dpi),
+        PhysicalToDip(client_pt.y, dpi),
+    };
+
+    if (root_widget_ != nullptr && win_dip.y < kHeaderHeightDip) {
+        return root_widget_->HitTestHeaderNonClient(win_dip);
+    }
+    return HTCLIENT;
 }
 
 void SettingsDialogWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
@@ -10970,6 +19830,7 @@ void SettingsDialogWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested
         surface_.Invalidate();
         if (is_visible_) {
             widget_host_.RenderToSurface();
+            ::ValidateRect(GetHwnd(), nullptr);
         }
     }
 }
@@ -10987,8 +19848,141 @@ void SettingsDialogWindow::OnPaint() {
 
 std::optional<LRESULT> SettingsDialogWindow::HandleMessage(
     UINT msg, WPARAM wparam, LPARAM lparam) {
-    if (msg == WM_ERASEBKGND) {
-        return 1;
+    // Let Win32Window::HandleMessage handle WM_ERASEBKGND via PatBlt(BLACKNESS) so DWM
+    // WS_OVERLAPPEDWINDOW glass composition always sees a transparent 0x00000000 redirection base.
+    if (window_is_resizable_mode_) {
+        if (msg == WM_NCCALCSIZE) {
+            if (wparam == FALSE) {
+                return 0;
+            }
+            if (lparam != 0 && ::IsZoomed(GetHwnd())) {
+                auto* ncp = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+                const uint32_t dpi = GetDpi();
+                const int frame_x = ::GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) +
+                                    ::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                const int frame_y = ::GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) +
+                                    ::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                ncp->rgrc[0].left += frame_x;
+                ncp->rgrc[0].top += frame_y;
+                ncp->rgrc[0].right -= frame_x;
+                ncp->rgrc[0].bottom -= frame_y;
+
+                if (HMONITOR hmon = ::MonitorFromWindow(GetHwnd(), MONITOR_DEFAULTTONEAREST)) {
+                    MONITORINFO mi{};
+                    mi.cbSize = sizeof(mi);
+                    if (::GetMonitorInfoW(hmon, &mi) != FALSE) {
+                        ncp->rgrc[0].left = (std::max)(ncp->rgrc[0].left, mi.rcWork.left);
+                        ncp->rgrc[0].top = (std::max)(ncp->rgrc[0].top, mi.rcWork.top);
+                        ncp->rgrc[0].right = (std::min)(ncp->rgrc[0].right, mi.rcWork.right);
+                        ncp->rgrc[0].bottom = (std::min)(ncp->rgrc[0].bottom, mi.rcWork.bottom);
+                    }
+                }
+            }
+            return 0;
+        }
+
+        if (msg == WM_NCACTIVATE) {
+            return ::DefWindowProcW(GetHwnd(), WM_NCACTIVATE, wparam, static_cast<LPARAM>(-1));
+        }
+
+        if (msg == WM_NCHITTEST) {
+            const POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            return PerformNcHitTest(pt);
+        }
+
+        if (msg == WM_NCMOUSEMOVE) {
+            if (!tracking_nc_mouse_leave_ && IsValid()) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE | TME_NONCLIENT;
+                tme.hwndTrack = GetHwnd();
+                if (::TrackMouseEvent(&tme) != FALSE) {
+                    tracking_nc_mouse_leave_ = true;
+                }
+            }
+            const bool over_max = (wparam == HTMAXBUTTON);
+            if (!over_max) {
+                nc_max_btn_pressed_ = false;
+            }
+            if (root_widget_ != nullptr) {
+                root_widget_->SetMaximizeButtonNcState(over_max, over_max && nc_max_btn_pressed_);
+            }
+            if (over_max) {
+                return 0;
+            }
+        } else if (msg == WM_NCMOUSELEAVE) {
+            tracking_nc_mouse_leave_ = false;
+            nc_max_btn_pressed_ = false;
+            if (root_widget_ != nullptr) {
+                root_widget_->SetMaximizeButtonNcState(false, false);
+            }
+            return 0;
+        } else if (msg == WM_MOUSEMOVE) {
+            if (nc_max_btn_pressed_ || root_widget_ != nullptr) {
+                nc_max_btn_pressed_ = false;
+                if (root_widget_ != nullptr) {
+                    root_widget_->SetMaximizeButtonNcState(false, false);
+                }
+            }
+        } else if (msg == WM_NCLBUTTONDOWN || msg == WM_NCRBUTTONDOWN) {
+            ui::PopupMenuWindow::Shared().DismissIfOwnedBy(GetHwnd());
+            if (msg == WM_NCLBUTTONDOWN && wparam == HTMAXBUTTON) {
+                nc_max_btn_pressed_ = true;
+                if (root_widget_ != nullptr) {
+                    root_widget_->SetMaximizeButtonNcState(true, true);
+                }
+                return 0;
+            }
+        } else if (msg == WM_NCLBUTTONUP && wparam == HTMAXBUTTON) {
+            nc_max_btn_pressed_ = false;
+            if (root_widget_ != nullptr) {
+                root_widget_->SetMaximizeButtonNcState(true, false);
+            }
+            ::ShowWindow(GetHwnd(), ::IsZoomed(GetHwnd()) ? SW_RESTORE : SW_MAXIMIZE);
+            return 0;
+        } else if (msg == WM_GETMINMAXINFO) {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+            if (mmi != nullptr) {
+                const uint32_t dpi = GetDpi();
+                mmi->ptMinTrackSize.x = DipToPhysical(kMinSettingsWidthDip, dpi);
+                mmi->ptMinTrackSize.y = DipToPhysical(kMinSettingsHeightDip, dpi);
+            }
+            return 0;
+        } else if (msg == WM_SIZE) {
+            const int32_t w_px = (std::max)(1, static_cast<int32_t>(LOWORD(lparam)));
+            const int32_t h_px = (std::max)(1, static_cast<int32_t>(HIWORD(lparam)));
+            const bool is_max = (wparam == SIZE_MAXIMIZED);
+            is_window_maximized_ = is_max;
+            ui::PopupMenuWindow::Shared().DismissIfOwnedBy(GetHwnd());
+            if (root_widget_ != nullptr) {
+                root_widget_->SetWindowMaximizedState(is_max);
+            }
+            if (wparam == SIZE_MINIMIZED) {
+                if (root_widget_ != nullptr) {
+                    root_widget_->ReleaseColorPickerGradientCaches();
+                }
+                surface_.SuspendSurfaceResources();
+            } else if (surface_.IsValid()) {
+                surface_.Resize(w_px, h_px, GetDpi());
+                widget_host_.SetDpi(GetDpi());
+                widget_host_.UpdateLayout(surface_.GetSizeDip());
+                if (!is_opening_ && is_visible_) {
+                    SaveCurrentWindowGeometry();
+                    if (!in_paint_) {
+                        ScopedFlagGuard paint_guard(in_paint_);
+                        widget_host_.RenderToSurface();
+                        ::ValidateRect(GetHwnd(), nullptr);
+                    }
+                }
+            }
+            return 0;
+        } else if (msg == WM_MOVE) {
+            active_monitor_ = ::MonitorFromWindow(GetHwnd(), MONITOR_DEFAULTTONEAREST);
+            if (!is_opening_ && is_visible_ && !::IsIconic(GetHwnd()) && !::IsZoomed(GetHwnd())) {
+                user_dragged_position_ = true;
+                target_bounds_px_ = GetWindowBounds();
+            }
+        }
     }
 
     if (msg == WM_DISPLAYCHANGE) {
@@ -10998,7 +19992,7 @@ std::optional<LRESULT> SettingsDialogWindow::HandleMessage(
 
     if (msg == WM_POWERBROADCAST &&
         (wparam == PBT_APMPOWERSTATUSCHANGE || wparam == PBT_POWERSETTINGCHANGE)) {
-        if (is_visible_ && mode_ == DialogMode::FullSettings && active_tab_ == NavTab::System) {
+        if (is_visible_ && mode_ == DialogMode::FullSettings && active_tab_ == NavTab::Display) {
             RefreshSystemAndPowerSnapshots();
             if (root_widget_) {
                 root_widget_->RebuildRows();
@@ -11038,8 +20032,8 @@ std::optional<LRESULT> SettingsDialogWindow::HandleMessage(
         return 0;
     }
 
-    // Header bar drag support
-    if (msg == WM_LBUTTONDOWN && root_widget_ != nullptr) {
+    // Header bar drag support (compact non-resizable popup mode; FullSettings uses native HTCAPTION)
+    if (!window_is_resizable_mode_ && msg == WM_LBUTTONDOWN && root_widget_ != nullptr) {
         const PointF pt_dip{
             PhysicalToDip(GET_X_LPARAM(lparam), GetDpi()),
             PhysicalToDip(GET_Y_LPARAM(lparam), GetDpi()),
@@ -11252,6 +20246,8 @@ void SettingsDialogWindow::RefreshDisplaySnapshots() {
 
 void SettingsDialogWindow::RefreshHardwareSnapshots() {
     touchpad_snapshot_ = os::QueryTouchpadSettings();
+    mouse_snapshot_ = os::QueryMouseSettings();
+    mouse_snapshot_loaded_ = true;
     hardware_loaded_ = true;
     RefreshPrintersAsync();
 }
@@ -11274,7 +20270,7 @@ void SettingsDialogWindow::RefreshPrintersAsync() {
                     printers_snapshot_ = std::move(snap);
                     printers_loading_ = false;
                     if (is_visible_ && mode_ == DialogMode::FullSettings &&
-                        active_tab_ == NavTab::Display && root_widget_) {
+                        active_tab_ == NavTab::Devices && root_widget_) {
                         root_widget_->RebuildRows();
                     }
                 });
@@ -11287,14 +20283,321 @@ void SettingsDialogWindow::RefreshPrintersAsync() {
 
 void SettingsDialogWindow::RefreshSystemAndPowerSnapshots() {
     power_snapshot_ = os::QueryPowerSettings();
+    graphics_snapshot_ = os::QueryGraphicsSettings();
+    graphics_loaded_ = true;
+    storage_sense_ = os::QueryStorageSenseSettings();
+    storage_sense_loaded_ = true;
     input_snapshot_ = os::QueryInputSettingsSnapshot();
     system_power_snapshots_loaded_ = true;
+}
+
+void SettingsDialogWindow::RefreshStorageOverviewAsync() {
+    if (ctx_.threadPool == nullptr || ctx_.eventBus == nullptr || !alive_token_) {
+        storage_overview_ = os::QueryStorageOverview();
+        storage_overview_loaded_ = true;
+        storage_overview_loading_ = false;
+        return;
+    }
+    storage_overview_loading_ = true;
+    const uint64_t seq = ++storage_overview_seq_;
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    ctx_.threadPool->SubmitMta([this, weak_alive, bus, seq]() {
+        os::StorageOverviewSnapshot snap = os::QueryStorageOverview();
+        bus->PostCallbackToMainThread([this, weak_alive, seq, snap = std::move(snap)]() mutable {
+            auto alive = weak_alive.lock();
+            if (!alive || !alive->alive.load(std::memory_order_acquire) || seq != storage_overview_seq_) {
+                return;
+            }
+            storage_overview_ = std::move(snap);
+            storage_overview_loaded_ = true;
+            storage_overview_loading_ = false;
+            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                active_tab_ == NavTab::Display && root_widget_) {
+                root_widget_->RebuildRows();
+            }
+        });
+    });
+}
+
+void SettingsDialogWindow::ToggleHagsAsync(bool enabled) {
+    if (hags_busy_) return;
+    if (ctx_.threadPool == nullptr || ctx_.eventBus == nullptr || !alive_token_) {
+        bool cancelled = false;
+        if (!os::SetHagsEnabled(enabled, cancelled) && !cancelled) {
+            ShowToastWarning(std::wstring(TrZhEn(
+                L"硬件加速 GPU 计划设置失败",
+                L"Failed to update hardware-accelerated GPU scheduling")));
+        }
+        graphics_snapshot_ = os::QueryGraphicsSettings();
+        if (root_widget_) root_widget_->RebuildRows();
+        return;
+    }
+    hags_busy_ = true;
+    if (root_widget_) root_widget_->RebuildRows();
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    ctx_.threadPool->SubmitMta([this, weak_alive, bus, enabled]() {
+        bool cancelled = false;
+        const bool ok = os::SetHagsEnabled(enabled, cancelled);
+        os::GraphicsSettingsSnapshot next_snap = os::QueryGraphicsSettings();
+        bus->PostCallbackToMainThread([this, weak_alive, ok, cancelled, next_snap]() {
+            auto alive = weak_alive.lock();
+            if (!alive || !alive->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            hags_busy_ = false;
+            graphics_snapshot_ = next_snap;
+            if (ok && next_snap.hags_reboot_pending) {
+                ShowToastInfo(std::wstring(TrZhEn(
+                    L"已保存更改，重启电脑后生效",
+                    L"Saved. Restart your PC for changes to take effect")));
+            } else if (!ok && !cancelled) {
+                ShowToastWarning(std::wstring(TrZhEn(
+                    L"硬件加速 GPU 计划设置失败",
+                    L"Failed to update hardware-accelerated GPU scheduling")));
+            }
+            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                active_tab_ == NavTab::Display && root_widget_) {
+                root_widget_->RebuildRows();
+            }
+        });
+    });
+}
+
+void SettingsDialogWindow::SetConsoleLockOnWakeAsync(bool on_battery, bool require_signin) {
+    if (console_lock_busy_) return;
+    if (ctx_.threadPool == nullptr || ctx_.eventBus == nullptr || !alive_token_) {
+        bool cancelled = false;
+        if (!os::SetConsoleLockOnWake(on_battery, require_signin, &cancelled) && !cancelled) {
+            ShowToastWarning(std::wstring(TrZhEn(
+                L"唤醒登录设置更新失败",
+                L"Failed to update wake sign-in setting")));
+        }
+        RefreshSystemAndPowerSnapshots();
+        if (root_widget_) root_widget_->RebuildRows();
+        return;
+    }
+
+    console_lock_busy_ = true;
+    if (root_widget_) root_widget_->RebuildRows();
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    ctx_.threadPool->SubmitMta([this, weak_alive, bus, on_battery, require_signin]() {
+        bool cancelled = false;
+        const bool ok = os::SetConsoleLockOnWake(on_battery, require_signin, &cancelled);
+        os::PowerSettingsSnapshot next_pwr = os::QueryPowerSettings();
+        bus->PostCallbackToMainThread([this, weak_alive, ok, cancelled, next_pwr]() {
+            auto alive = weak_alive.lock();
+            if (!alive || !alive->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            console_lock_busy_ = false;
+            power_snapshot_ = next_pwr;
+            if (!ok && !cancelled) {
+                ShowToastWarning(std::wstring(TrZhEn(
+                    L"唤醒登录设置更新失败",
+                    L"Failed to update wake sign-in setting")));
+            }
+            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                active_tab_ == NavTab::Display && root_widget_) {
+                root_widget_->RebuildRows();
+            }
+        });
+    });
+}
+
+void SettingsDialogWindow::ScanTempFilesAsync() {
+    if (temp_cleanup_scanning_ || temp_cleanup_cleaning_) return;
+    if (storage_scan_cancel_token_) {
+        storage_scan_cancel_token_->store(true, std::memory_order_release);
+    }
+    storage_scan_cancel_token_ = std::make_shared<std::atomic<bool>>(false);
+    auto cancel_tok = storage_scan_cancel_token_;
+    const uint64_t seq = ++temp_cleanup_seq_;
+    temp_cleanup_scanning_ = true;
+    if (root_widget_) root_widget_->RebuildRows();
+
+    if (ctx_.threadPool == nullptr || ctx_.eventBus == nullptr || !alive_token_) {
+        temp_cleanup_scan_ = os::ScanTemporaryFiles(cancel_tok.get());
+        temp_cleanup_scanning_ = false;
+        temp_cleanup_selected_.clear();
+        for (const auto& cat : temp_cleanup_scan_.categories) {
+            if (cat.default_selected && cat.bytes > 0) {
+                temp_cleanup_selected_.push_back(cat.id);
+            }
+        }
+        if (root_widget_) root_widget_->RebuildRows();
+        return;
+    }
+
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    ctx_.threadPool->SubmitMta([this, weak_alive, bus, seq, cancel_tok]() {
+        os::TempCleanupScanSnapshot snap = os::ScanTemporaryFiles(cancel_tok.get());
+        bus->PostCallbackToMainThread([this, weak_alive, seq, snap = std::move(snap)]() mutable {
+            auto alive = weak_alive.lock();
+            if (!alive || !alive->alive.load(std::memory_order_acquire) || seq != temp_cleanup_seq_) {
+                return;
+            }
+            temp_cleanup_scanning_ = false;
+            temp_cleanup_scan_ = std::move(snap);
+            temp_cleanup_selected_.clear();
+            for (const auto& cat : temp_cleanup_scan_.categories) {
+                if (cat.default_selected && cat.bytes > 0) {
+                    temp_cleanup_selected_.push_back(cat.id);
+                }
+            }
+            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                active_tab_ == NavTab::Display && root_widget_) {
+                root_widget_->RebuildRows();
+            }
+        });
+    });
+}
+
+void SettingsDialogWindow::CleanSelectedTempFilesAsync() {
+    if (temp_cleanup_scanning_ || temp_cleanup_cleaning_ || temp_cleanup_selected_.empty()) return;
+    if (storage_scan_cancel_token_) {
+        storage_scan_cancel_token_->store(true, std::memory_order_release);
+    }
+    storage_scan_cancel_token_ = std::make_shared<std::atomic<bool>>(false);
+    auto cancel_tok = storage_scan_cancel_token_;
+    const uint64_t seq = ++temp_cleanup_seq_;
+    auto selected_copy = temp_cleanup_selected_;
+    temp_cleanup_cleaning_ = true;
+    if (root_widget_) root_widget_->RebuildRows();
+
+    if (ctx_.threadPool == nullptr || ctx_.eventBus == nullptr || !alive_token_) {
+        (void)os::CleanSelectedTemporaryFiles(selected_copy, cancel_tok.get());
+        temp_cleanup_cleaning_ = false;
+        ScanTempFilesAsync();
+        RefreshStorageOverviewAsync();
+        return;
+    }
+
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    ctx_.threadPool->SubmitMta([this, weak_alive, bus, seq, cancel_tok, selected_copy = std::move(selected_copy)]() {
+        os::TempCleanupExecResult res = os::CleanSelectedTemporaryFiles(selected_copy, cancel_tok.get());
+        os::TempCleanupScanSnapshot rescan = os::ScanTemporaryFiles(cancel_tok.get());
+        bus->PostCallbackToMainThread([this, weak_alive, seq, res = std::move(res), rescan = std::move(rescan)]() mutable {
+            auto alive = weak_alive.lock();
+            if (!alive || !alive->alive.load(std::memory_order_acquire) || seq != temp_cleanup_seq_) {
+                return;
+            }
+            temp_cleanup_cleaning_ = false;
+            temp_cleanup_scan_ = std::move(rescan);
+            temp_cleanup_selected_.clear();
+            for (const auto& cat : temp_cleanup_scan_.categories) {
+                if (cat.default_selected && cat.bytes > 0) {
+                    temp_cleanup_selected_.push_back(cat.id);
+                }
+            }
+            if (res.succeeded && res.freed_bytes > 0) {
+                ShowToastInfo(I18n::IsEnglish()
+                    ? std::format(L"Freed {}", SettingsRootWidget::FormatStorageBytes(res.freed_bytes))
+                    : ZhUiStr(std::format(L"已释放 {}", SettingsRootWidget::FormatStorageBytes(res.freed_bytes))));
+            } else if (!res.succeeded && !res.user_cancelled) {
+                ShowToastWarning(std::wstring(TrZhEn(L"临时文件清理未完成", L"Cleanup did not complete")));
+            }
+            RefreshStorageOverviewAsync();
+            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                active_tab_ == NavTab::Display && root_widget_) {
+                root_widget_->RebuildRows();
+            }
+        });
+    });
+}
+
+void SettingsDialogWindow::RequestDisableVolumeEncryption(
+    wchar_t drive_letter,
+    std::wstring drive_label) {
+    if (storage_decrypt_busy_letter_ != 0) return;
+
+    if (ui::MessageDialogWindow::IsInitialized()) {
+        auto alive = alive_token_;
+        ui::MessageDialogRequest req{};
+        req.owner_hwnd = is_visible_ ? GetHwnd() : nullptr;
+        req.tone = ui::MessageDialogTone::Warning;
+        req.title = std::wstring(TrZhEn(L"关闭设备加密？", L"Turn off device encryption?"));
+        req.message = I18n::IsEnglish()
+            ? std::format(
+                  L"Decrypt {} in the background? Administrator permission is required, and decryption may take several minutes.",
+                  drive_label)
+            : ZhUiStr(std::format(
+                  L"确定要关闭「{}」的设备加密吗？需要管理员权限，后台解密可能需要几分钟时间。",
+                  drive_label));
+        req.buttons.push_back(ui::MessageDialogButton{
+            2, std::wstring(TrZhEn(L"取消", L"Cancel")), ui::MessageDialogButtonStyle::Secondary});
+        req.buttons.push_back(ui::MessageDialogButton{
+            1, std::wstring(TrZhEn(L"关闭加密", L"Turn off")), ui::MessageDialogButtonStyle::Danger});
+        req.default_button_id = 2;
+        req.cancel_button_id = 2;
+
+        ui::MessageDialogResult mr{};
+        {
+            ScopedFlagGuard modal_guard(browse_modal_open_);
+            mr = ui::MessageDialogWindow::ShowModal(req);
+        }
+        if (!alive || !alive->alive.load(std::memory_order_acquire) || mr.button_id != 1) {
+            return;
+        }
+    }
+
+    storage_decrypt_busy_letter_ = drive_letter;
+    if (root_widget_) root_widget_->RebuildRows();
+
+    if (ctx_.threadPool == nullptr || ctx_.eventBus == nullptr || !alive_token_) {
+        bool cancelled = false;
+        std::wstring err;
+        (void)os::DisableVolumeEncryptionElevated(drive_letter, cancelled, err);
+        storage_decrypt_busy_letter_ = 0;
+        RefreshStorageOverviewAsync();
+        return;
+    }
+
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    ctx_.threadPool->SubmitMta([this, weak_alive, bus, drive_letter]() {
+        bool cancelled = false;
+        std::wstring err;
+        const bool ok = os::DisableVolumeEncryptionElevated(drive_letter, cancelled, err);
+        bus->PostCallbackToMainThread([this, weak_alive, ok, cancelled]() {
+            auto alive = weak_alive.lock();
+            if (!alive || !alive->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            storage_decrypt_busy_letter_ = 0;
+            if (ok) {
+                ShowToastInfo(std::wstring(TrZhEn(
+                    L"已开始后台解密，期间可正常使用电脑",
+                    L"Decryption started in the background")));
+            } else if (!cancelled) {
+                ShowToastWarning(std::wstring(TrZhEn(
+                    L"关闭设备加密失败", L"Failed to turn off device encryption")));
+            }
+            RefreshStorageOverviewAsync();
+            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                active_tab_ == NavTab::Display && root_widget_) {
+                root_widget_->RebuildRows();
+            }
+        });
+    });
+}
+
+void SettingsDialogWindow::OpenStorageDriveInExplorer(const std::wstring& root_path) {
+    if (ctx_.eventBus == nullptr || root_path.empty()) return;
+    events::RequestNavigateAndSelectEvent ev{};
+    ev.folderOrVirtualPath = root_path;
+    ev.openInNewTab = true;
+    ctx_.eventBus->Publish(ev);
 }
 
 void SettingsDialogWindow::RefreshInputSnapshot() {
     input_snapshot_ = os::QueryInputSettingsSnapshot();
     if (is_visible_ && mode_ == DialogMode::FullSettings &&
-        active_tab_ == NavTab::System && root_widget_) {
+        active_tab_ == NavTab::TimeAndLanguage && root_widget_) {
         root_widget_->RebuildRows();
     }
 }
@@ -11322,6 +20625,7 @@ void SettingsDialogWindow::ApplyColorPickerResult(ColorPickerTarget target, Colo
         updated.mode.use_system_accent = true;
         updated.mode.custom_accent_color = opaque;
         updated.mode.custom_accent_color_hex = FormatColorHex(opaque);
+        (void)ctx_.configCenter->SaveThemeConfig(updated, true);
     } else {
         if (updated.wallpaper.wallpaper_landscape.empty()) {
             const std::wstring sys_wp = core::ThemeManager::QuerySystemDesktopWallpaperPath();
@@ -11332,11 +20636,14 @@ void SettingsDialogWindow::ApplyColorPickerResult(ColorPickerTarget target, Colo
         updated.wallpaper.mode = "solid";
         updated.wallpaper.fallback_solid_color = opaque;
         updated.wallpaper.fallback_solid_color_hex = FormatColorHex(opaque);
+        (void)ctx_.configCenter->SaveThemeConfig(updated, true);
         (void)core::ThemeManager::ApplySystemSolidColorWallpaper(opaque);
     }
-    (void)ctx_.configCenter->SaveThemeConfig(updated, true);
     if (ctx_.themeManager != nullptr) {
         (void)ctx_.themeManager->RefreshTheme(true);
+    }
+    if (active_tab_ == NavTab::Personalization) {
+        EnsurePersonalizationWallpapersLoaded(false);
     }
     if (root_widget_) {
         root_widget_->RebuildRows();
@@ -11672,6 +20979,53 @@ void SettingsDialogWindow::SetSystemDesktopWallpaper(std::wstring_view wallpaper
         0,
         const_cast<wchar_t*>(path_str.c_str()),
         SPIF_UPDATEINIFILE);
+    core::ThemeManager::RecordSystemWallpaperHistory(wallpaper_path);
+}
+
+void SettingsDialogWindow::ApplyLandscapeWallpaperPath(const std::wstring& path) {
+    if (ctx_.configCenter == nullptr || path.empty()) {
+        return;
+    }
+    auto updated = ctx_.configCenter->GetThemeConfig();
+    updated.wallpaper.mode = "image";
+    updated.wallpaper.wallpaper_landscape = path;
+    (void)core::ThemeManager::ApplySystemWallpaperFitStyle(updated.wallpaper.GetFitModeEnum());
+    SetSystemDesktopWallpaper(path);
+    (void)ctx_.configCenter->SaveThemeConfig(updated, true);
+    if (ctx_.themeManager != nullptr) {
+        (void)ctx_.themeManager->RefreshTheme(true);
+    }
+    EnsurePersonalizationWallpapersLoaded(true);
+    if (root_widget_) {
+        root_widget_->RebuildRows();
+    }
+    if (is_visible_ && surface_.IsValid()) {
+        surface_.Invalidate();
+        widget_host_.RenderToSurface();
+    }
+}
+
+void SettingsDialogWindow::ClearPortraitWallpaperPath() {
+    if (ctx_.configCenter == nullptr) {
+        return;
+    }
+    auto updated = ctx_.configCenter->GetThemeConfig();
+    if (updated.wallpaper.wallpaper_portrait.empty()) {
+        return;
+    }
+    updated.wallpaper.wallpaper_portrait.clear();
+    (void)ctx_.configCenter->SaveThemeConfig(updated, true);
+    if (ctx_.themeManager != nullptr) {
+        (void)ctx_.themeManager->RefreshTheme(true);
+    }
+    EnsurePersonalizationWallpapersLoaded(false);
+    if (root_widget_) {
+        root_widget_->RebuildRows();
+    }
+    if (is_visible_ && surface_.IsValid()) {
+        surface_.Invalidate();
+        widget_host_.RenderToSurface();
+    }
 }
 
 void SettingsDialogWindow::BrowseWallpaperPath(bool is_portrait) {
@@ -11701,19 +21055,2033 @@ void SettingsDialogWindow::BrowseWallpaperPath(bool is_portrait) {
         return;
     }
 
-    auto updated = ctx_.configCenter->GetThemeConfig();
     if (is_portrait) {
+        auto updated = ctx_.configCenter->GetThemeConfig();
         updated.wallpaper.wallpaper_portrait = *picked;
+        (void)ctx_.configCenter->SaveThemeConfig(updated, true);
+        if (ctx_.themeManager != nullptr) {
+            (void)ctx_.themeManager->RefreshTheme(true);
+        }
+        EnsurePersonalizationWallpapersLoaded(false);
+        if (root_widget_) {
+            root_widget_->RebuildRows();
+        }
     } else {
-        SetSystemDesktopWallpaper(*picked);
-        updated.wallpaper.wallpaper_landscape = *picked;
+        ApplyLandscapeWallpaperPath(*picked);
     }
-    (void)ctx_.configCenter->SaveThemeConfig(updated, true);
-    if (ctx_.themeManager != nullptr) {
-        (void)ctx_.themeManager->RefreshTheme(true);
+}
+
+void SettingsDialogWindow::DestroyWindowIcons() noexcept {
+    if (window_icon_big_ != nullptr) {
+        ::DestroyIcon(window_icon_big_);
+        window_icon_big_ = nullptr;
     }
+    if (window_icon_small_ != nullptr) {
+        ::DestroyIcon(window_icon_small_);
+        window_icon_small_ = nullptr;
+    }
+}
+
+void SettingsDialogWindow::RefreshLockScreenInfo() {
+    used_winrt_apis_ = true;
+    lock_screen_info_ = os::QueryLockScreenWallpaperInfo();
+    lock_screen_loaded_ = true;
+}
+
+void SettingsDialogWindow::BrowseLockScreenWallpaper() {
+    if (browse_modal_open_ || lock_screen_busy_) {
+        return;
+    }
+
+    ScopedFlagGuard modal_guard(browse_modal_open_);
+    used_shell_file_dialog_ = true;
+
+    const std::wstring title(TrZhEn(L"选择锁屏壁纸", L"Select Lock Screen Image"));
+    const auto picked = RunShellFileOrFolderDialog(
+        GetHwnd(), false, title, lock_screen_info_.current_image_path);
+    ::CoFreeUnusedLibrariesEx(0, 0);
+
+    if (!picked.has_value() || picked->empty()) {
+        return;
+    }
+
+    ApplyLockScreenWallpaperPath(*picked);
+}
+
+void SettingsDialogWindow::ApplyLockScreenWallpaperPath(const std::wstring& chosen_path) {
+    if (chosen_path.empty() || lock_screen_busy_) {
+        return;
+    }
+
+    lock_screen_busy_ = true;
     if (root_widget_) {
         root_widget_->RebuildRows();
+    }
+
+    if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+        std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+        auto* bus = ctx_.eventBus;
+        ctx_.threadPool->SubmitMta([this, weak_alive, bus, chosen_path]() {
+            std::wstring err;
+            const bool ok = os::SetLockScreenWallpaper(chosen_path, err);
+            os::LockScreenWallpaperInfo next_info{};
+            if (ok) {
+                next_info = os::QueryLockScreenWallpaperInfo();
+                if (next_info.current_image_path.empty()) {
+                    next_info.current_image_path = chosen_path;
+                }
+            }
+            bus->PostCallbackToMainThread([this, weak_alive, ok, chosen_path, next_info = std::move(next_info)]() mutable {
+                auto guard = weak_alive.lock();
+                if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                lock_screen_busy_ = false;
+                if (ok) {
+                    lock_screen_info_ = std::move(next_info);
+                    lock_screen_loaded_ = true;
+                    EnsurePersonalizationLockScreenLoaded(true);
+                    ShowToastInfo(std::wstring(TrZhEn(
+                        L"锁屏壁纸已更新", L"Lock screen image updated")));
+                } else {
+                    ShowToastWarning(std::wstring(TrZhEn(
+                        L"锁屏壁纸设置失败，请确认图片格式有效",
+                        L"Failed to update lock screen image")));
+                }
+                if (is_visible_ && root_widget_) {
+                    root_widget_->RebuildRows();
+                }
+            });
+        });
+    } else {
+        std::wstring err;
+        const bool ok = os::SetLockScreenWallpaper(chosen_path, err);
+        lock_screen_busy_ = false;
+        if (ok) {
+            RefreshLockScreenInfo();
+            if (lock_screen_info_.current_image_path.empty()) {
+                lock_screen_info_.current_image_path = chosen_path;
+            }
+            EnsurePersonalizationLockScreenLoaded(true);
+            ShowToastInfo(std::wstring(TrZhEn(L"锁屏壁纸已更新", L"Lock screen image updated")));
+        } else {
+            ShowToastWarning(std::wstring(TrZhEn(
+                L"锁屏壁纸设置失败", L"Failed to update lock screen image")));
+        }
+        if (root_widget_) {
+            root_widget_->RebuildRows();
+        }
+    }
+}
+
+void SettingsDialogWindow::ToggleLockScreenPolicyAsync(uint8_t policy_kind, bool enable) {
+    if (lock_screen_policy_busy_) {
+        return;
+    }
+    auto apply_policy = [policy_kind, enable](bool* cancelled) -> bool {
+        switch (policy_kind) {
+            case 0: return os::SetShowLockScreenBackgroundOnSignIn(enable, cancelled);
+            case 1: return os::SetSignInBackgroundBlur(enable, cancelled);
+            default: return false;
+        }
+    };
+
+    if (ctx_.threadPool == nullptr || ctx_.eventBus == nullptr || !alive_token_) {
+        bool cancelled = false;
+        if (!apply_policy(&cancelled) && !cancelled) {
+            ShowToastWarning(std::wstring(TrZhEn(
+                L"锁屏登录设置更新失败",
+                L"Failed to update lock screen sign-in setting")));
+        }
+        RefreshLockScreenInfo();
+        if (root_widget_) root_widget_->RebuildRows();
+        return;
+    }
+
+    lock_screen_policy_busy_ = true;
+    if (root_widget_) root_widget_->RebuildRows();
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    ctx_.threadPool->SubmitMta([this, weak_alive, bus, apply_policy]() {
+        bool cancelled = false;
+        const bool ok = apply_policy(&cancelled);
+        os::LockScreenWallpaperInfo next_info = os::QueryLockScreenWallpaperInfo();
+        bus->PostCallbackToMainThread([this, weak_alive, ok, cancelled, next_info = std::move(next_info)]() mutable {
+            auto guard = weak_alive.lock();
+            if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            lock_screen_policy_busy_ = false;
+            lock_screen_info_ = std::move(next_info);
+            lock_screen_loaded_ = true;
+            if (!ok && !cancelled) {
+                ShowToastWarning(std::wstring(TrZhEn(
+                    L"锁屏登录设置更新失败",
+                    L"Failed to update lock screen sign-in setting")));
+            }
+            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                active_tab_ == NavTab::Personalization && root_widget_) {
+                root_widget_->RebuildRows();
+            }
+        });
+    });
+}
+
+void SettingsDialogWindow::RefreshMouseSettingsSnapshot() {
+    mouse_snapshot_ = os::QueryMouseSettings();
+    mouse_snapshot_loaded_ = true;
+}
+
+void SettingsDialogWindow::RefreshDateTimeSnapshot() {
+    datetime_snapshot_ = os::QueryDateTimeSnapshot();
+    datetime_loaded_ = true;
+}
+
+void SettingsDialogWindow::RefreshProxySnapshot() {
+    proxy_snapshot_ = os::QuerySystemProxy();
+    proxy_loaded_ = true;
+}
+
+void SettingsDialogWindow::RefreshDeviceAboutSnapshot() {
+    device_about_ = os::QueryDeviceAboutSnapshot();
+    device_about_loaded_ = true;
+}
+
+void SettingsDialogWindow::ReleaseAboutWallpaperPreview(bool keep_cpu_pixels) noexcept {
+    about_wp_bitmap_.Reset();
+    about_wp_bitmap_dc_ = nullptr;
+    if (!keep_cpu_pixels) {
+        ++about_wp_seq_;
+        about_wp_loading_ = false;
+        about_wp_key_.clear();
+        about_wp_px_w_ = 0;
+        about_wp_px_h_ = 0;
+        about_wp_pixels_.clear();
+        about_wp_pixels_.shrink_to_fit();
+    }
+}
+
+void SettingsDialogWindow::EnsureAboutWallpaperPreviewLoaded() {
+    core::WallpaperMode wp_mode = core::WallpaperMode::Image;
+    std::wstring wp_path;
+    ColorRgba fallback_col = ColorRgba::FromHex("#1E1E2E");
+
+    if (ctx_.configCenter != nullptr) {
+        const auto theme_cfg = ctx_.configCenter->GetThemeConfig();
+        wp_mode = theme_cfg.wallpaper.GetModeEnum();
+        fallback_col = theme_cfg.wallpaper.fallback_solid_color;
+        wp_path = theme_cfg.wallpaper.wallpaper_landscape;
+    }
+    if (wp_mode == core::WallpaperMode::Image && wp_path.empty() && ctx_.themeManager != nullptr) {
+        wp_path = ctx_.themeManager->GetResolvedTheme().landscape_wallpaper_path;
+    }
+    if (wp_mode == core::WallpaperMode::Image && wp_path.empty()) {
+        wchar_t sys_wp[MAX_PATH]{};
+        if (::SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, sys_wp, 0) != FALSE && sys_wp[0] != L'\0') {
+            wp_path = sys_wp;
+        }
+    }
+
+    about_wp_fallback_color_ = fallback_col;
+
+    if (wp_mode == core::WallpaperMode::Solid || wp_path.empty()) {
+        about_wp_is_solid_ = true;
+        about_wp_loading_ = false;
+        about_wp_key_ = L"solid";
+        about_wp_bitmap_.Reset();
+        about_wp_bitmap_dc_ = nullptr;
+        about_wp_pixels_.clear();
+        about_wp_px_w_ = 0;
+        about_wp_px_h_ = 0;
+        return;
+    }
+
+    if (about_wp_key_ == wp_path && !about_wp_is_solid_ &&
+        (!about_wp_pixels_.empty() || about_wp_loading_)) {
+        return;
+    }
+
+    about_wp_key_ = wp_path;
+    about_wp_is_solid_ = false;
+    about_wp_loading_ = true;
+    const uint64_t req_seq = ++about_wp_seq_;
+
+    auto decode_thumb = [](const std::wstring& path) -> std::vector<uint8_t> {
+        return DecodeRoundedWallpaperThumbPbgra(path, 224u, 126u, 12.0f);
+    };
+
+    if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+        std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+        auto* bus = ctx_.eventBus;
+        ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq, path = wp_path, decode_thumb]() {
+            std::vector<uint8_t> decoded = decode_thumb(path);
+            bus->PostCallbackToMainThread(
+                [this, weak_alive, req_seq, decoded = std::move(decoded)]() mutable {
+                    auto guard = weak_alive.lock();
+                    if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                        req_seq != about_wp_seq_) {
+                        return;
+                    }
+                    about_wp_loading_ = false;
+                    about_wp_bitmap_.Reset();
+                    about_wp_bitmap_dc_ = nullptr;
+                    const bool became_solid = decoded.empty();
+                    if (!became_solid) {
+                        about_wp_pixels_ = std::move(decoded);
+                        about_wp_px_w_ = 224u;
+                        about_wp_px_h_ = 126u;
+                    } else {
+                        about_wp_is_solid_ = true;
+                        about_wp_pixels_.clear();
+                        about_wp_px_w_ = 0;
+                        about_wp_px_h_ = 0;
+                    }
+                    if (is_visible_ && active_tab_ == NavTab::About && root_widget_) {
+                        if (became_solid) {
+                            root_widget_->RebuildRows();
+                        }
+                        root_widget_->Invalidate();
+                        if (surface_.IsValid()) {
+                            surface_.Invalidate();
+                            widget_host_.RenderToSurface();
+                        }
+                    }
+                });
+        });
+    } else {
+        std::vector<uint8_t> decoded = decode_thumb(wp_path);
+        about_wp_loading_ = false;
+        about_wp_bitmap_.Reset();
+        about_wp_bitmap_dc_ = nullptr;
+        if (!decoded.empty()) {
+            about_wp_pixels_ = std::move(decoded);
+            about_wp_px_w_ = 224u;
+            about_wp_px_h_ = 126u;
+        } else {
+            about_wp_is_solid_ = true;
+        }
+    }
+}
+
+void SettingsDialogWindow::ReleasePersonalizationWallpaperPreviews(bool keep_cpu_pixels) noexcept {
+    pers_wp_main_.bitmap.Reset();
+    pers_wp_main_.bitmap_dc = nullptr;
+    pers_wp_portrait_.bitmap.Reset();
+    pers_wp_portrait_.bitmap_dc = nullptr;
+    for (auto& entry : pers_wp_recent_) {
+        entry.bitmap.Reset();
+        entry.bitmap_dc = nullptr;
+    }
+    pers_lock_main_.bitmap.Reset();
+    pers_lock_main_.bitmap_dc = nullptr;
+    for (auto& entry : pers_lock_recent_) {
+        entry.bitmap.Reset();
+        entry.bitmap_dc = nullptr;
+    }
+    if (!keep_cpu_pixels) {
+        ++pers_wp_seq_;
+        pers_wp_loading_ = false;
+        pers_wp_state_key_.clear();
+        pers_wp_main_ = {};
+        pers_wp_main_.pixels.shrink_to_fit();
+        pers_wp_portrait_ = {};
+        pers_wp_portrait_.pixels.shrink_to_fit();
+        pers_wp_recent_.clear();
+        pers_wp_recent_.shrink_to_fit();
+
+        ++pers_lock_seq_;
+        pers_lock_loading_ = false;
+        pers_lock_state_key_.clear();
+        pers_lock_main_ = {};
+        pers_lock_main_.pixels.shrink_to_fit();
+        pers_lock_recent_.clear();
+        pers_lock_recent_.shrink_to_fit();
+    }
+}
+
+void SettingsDialogWindow::EnsurePersonalizationWallpapersLoaded(bool force_refresh_history) {
+    core::WallpaperMode wp_mode = core::WallpaperMode::Image;
+    core::WallpaperFitMode fit_mode = core::WallpaperFitMode::Fill;
+    ColorRgba fallback_col = ColorRgba::FromHex("#1E1E2E");
+    std::wstring landscape_path;
+    std::wstring portrait_path;
+
+    if (ctx_.configCenter != nullptr) {
+        const auto theme_cfg = ctx_.configCenter->GetThemeConfig();
+        wp_mode = theme_cfg.wallpaper.GetModeEnum();
+        fit_mode = theme_cfg.wallpaper.GetFitModeEnum();
+        fallback_col = theme_cfg.wallpaper.fallback_solid_color;
+        landscape_path = theme_cfg.wallpaper.wallpaper_landscape;
+        portrait_path = theme_cfg.wallpaper.wallpaper_portrait;
+    }
+    if (landscape_path.empty() && ctx_.themeManager != nullptr) {
+        landscape_path = ctx_.themeManager->GetResolvedTheme().landscape_wallpaper_path;
+    }
+    if (landscape_path.empty()) {
+        landscape_path = core::ThemeManager::QuerySystemDesktopWallpaperPath();
+    }
+
+    if (wp_mode == core::WallpaperMode::Solid) {
+        if (pers_wp_state_key_ != L"solid") {
+            ++pers_wp_seq_;
+            pers_wp_loading_ = false;
+            pers_wp_main_ = {};
+            pers_wp_main_.pixels.shrink_to_fit();
+            pers_wp_portrait_ = {};
+            pers_wp_portrait_.pixels.shrink_to_fit();
+            pers_wp_recent_.clear();
+            pers_wp_recent_.shrink_to_fit();
+            pers_wp_state_key_ = L"solid";
+        }
+        return;
+    }
+
+    const float aspect = QueryMonitorLandscapeAspect(active_monitor_);
+    const float portrait_aspect = 1.0f / aspect;
+    const uint32_t main_px_h = 240u;
+    const uint32_t main_px_w = std::max<uint32_t>(160u, static_cast<uint32_t>(std::lround(static_cast<float>(main_px_h) * aspect)));
+    const uint32_t port_px_h = 240u;
+    const uint32_t port_px_w = std::max<uint32_t>(96u, static_cast<uint32_t>(std::lround(static_cast<float>(port_px_h) * portrait_aspect)));
+    const uint32_t rec_px_w = 288u;
+    const uint32_t rec_px_h = std::max<uint32_t>(96u, static_cast<uint32_t>(std::lround(static_cast<float>(rec_px_w) / aspect)));
+
+    // Build ordered recent list (active landscape first if valid, followed by OS BackgroundHistoryPath0..4 + built-in fallback)
+    std::vector<std::wstring> desired_recent;
+    desired_recent.reserve(5);
+    auto append_unique_valid = [&](const std::wstring& p) {
+        if (desired_recent.size() >= 5u || p.empty()) return;
+        const DWORD attrs = ::GetFileAttributesW(p.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) return;
+        for (const auto& cur : desired_recent) {
+            if (::_wcsicmp(cur.c_str(), p.c_str()) == 0) return;
+        }
+        desired_recent.push_back(p);
+    };
+
+    if (!force_refresh_history && !pers_wp_recent_.empty()) {
+        append_unique_valid(landscape_path);
+        for (const auto& existing : pers_wp_recent_) {
+            append_unique_valid(existing.path);
+        }
+    } else {
+        append_unique_valid(landscape_path);
+        const auto os_recent = core::ThemeManager::QuerySystemRecentWallpaperPaths(5);
+        for (const auto& p : os_recent) {
+            append_unique_valid(p);
+        }
+    }
+
+    const uint32_t bg_packed = core::ThemeManager::PackColorRgbaToUint32(fallback_col);
+    std::wstring next_key = std::format(
+        L"{}x{}|{}x{}|{}|{:08X}|{}|{}|",
+        main_px_w,
+        main_px_h,
+        port_px_w,
+        port_px_h,
+        static_cast<int>(fit_mode),
+        bg_packed,
+        landscape_path,
+        portrait_path);
+    for (const auto& p : desired_recent) {
+        next_key += p;
+        next_key.push_back(L';');
+    }
+
+    if (!force_refresh_history && pers_wp_state_key_ == next_key) {
+        return;
+    }
+    const bool preview_params_changed =
+        (pers_wp_main_.px_w != main_px_w || pers_wp_main_.px_h != main_px_h ||
+         (!portrait_path.empty() && (pers_wp_portrait_.px_w != port_px_w || pers_wp_portrait_.px_h != port_px_h)) ||
+         pers_wp_state_key_.find(std::format(L"|{}|{:08X}|", static_cast<int>(fit_mode), bg_packed)) == std::wstring::npos);
+    pers_wp_state_key_ = next_key;
+
+    struct DecodeJob {
+        enum class Target : uint8_t { Main = 0, Portrait = 1, Recent = 2 };
+        Target target = Target::Main;
+        size_t recent_index = 0;
+        std::wstring path;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        float radius = 8.0f;
+        core::WallpaperFitMode fit = core::WallpaperFitMode::Fill;
+        ColorRgba bg{};
+    };
+    std::vector<DecodeJob> jobs;
+
+    // Preserve already-decoded pixel buffers across refreshes when dimensions & fit mode match.
+    if (preview_params_changed ||
+        ::_wcsicmp(pers_wp_main_.path.c_str(), landscape_path.c_str()) != 0 ||
+        (pers_wp_main_.pixels.empty() && !pers_wp_main_.failed && !landscape_path.empty())) {
+        pers_wp_main_ = {};
+        pers_wp_main_.path = landscape_path;
+        if (!landscape_path.empty()) {
+            jobs.push_back({DecodeJob::Target::Main, 0, landscape_path, main_px_w, main_px_h, 10.0f, fit_mode, fallback_col});
+        }
+    }
+
+    if (portrait_path.empty()) {
+        pers_wp_portrait_ = {};
+        pers_wp_portrait_.pixels.shrink_to_fit();
+    } else if (preview_params_changed ||
+               ::_wcsicmp(pers_wp_portrait_.path.c_str(), portrait_path.c_str()) != 0 ||
+               (pers_wp_portrait_.pixels.empty() && !pers_wp_portrait_.failed)) {
+        pers_wp_portrait_ = {};
+        pers_wp_portrait_.path = portrait_path;
+        jobs.push_back({DecodeJob::Target::Portrait, 0, portrait_path, port_px_w, port_px_h, 10.0f, fit_mode, fallback_col});
+    }
+
+    std::vector<WallpaperThumbEntry> next_recent;
+    next_recent.reserve(desired_recent.size());
+    for (size_t idx = 0; idx < desired_recent.size(); ++idx) {
+        const auto& p = desired_recent[idx];
+        bool reused = false;
+        for (auto& old : pers_wp_recent_) {
+            if (::_wcsicmp(old.path.c_str(), p.c_str()) == 0 &&
+                !old.pixels.empty() &&
+                old.px_w == rec_px_w && old.px_h == rec_px_h) {
+                next_recent.push_back(std::move(old));
+                reused = true;
+                break;
+            }
+        }
+        if (!reused) {
+            WallpaperThumbEntry entry{};
+            entry.path = p;
+            next_recent.push_back(std::move(entry));
+            jobs.push_back({DecodeJob::Target::Recent, idx, p, rec_px_w, rec_px_h, 8.0f, core::WallpaperFitMode::Fill, fallback_col});
+        }
+    }
+    pers_wp_recent_ = std::move(next_recent);
+
+    if (jobs.empty()) {
+        pers_wp_loading_ = false;
+        return;
+    }
+
+    pers_wp_loading_ = true;
+    const uint64_t req_seq = ++pers_wp_seq_;
+
+    struct DecodedResult {
+        DecodeJob::Target target = DecodeJob::Target::Main;
+        size_t recent_index = 0;
+        std::wstring path;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        std::vector<uint8_t> pixels;
+    };
+
+    auto run_jobs = [jobs = std::move(jobs)]() -> std::vector<DecodedResult> {
+        std::vector<DecodedResult> results;
+        results.reserve(jobs.size());
+        for (const auto& j : jobs) {
+            DecodedResult res{};
+            res.target = j.target;
+            res.recent_index = j.recent_index;
+            res.path = j.path;
+            res.w = j.w;
+            res.h = j.h;
+            res.pixels = DecodeRoundedWallpaperThumbPbgra(j.path, j.w, j.h, j.radius, j.fit, j.bg);
+            results.push_back(std::move(res));
+        }
+        return results;
+    };
+
+    auto apply_results = [this](std::vector<DecodedResult>&& results) {
+        for (auto& r : results) {
+            WallpaperThumbEntry* dst = nullptr;
+            if (r.target == DecodeJob::Target::Main) {
+                if (::_wcsicmp(pers_wp_main_.path.c_str(), r.path.c_str()) == 0) {
+                    dst = &pers_wp_main_;
+                }
+            } else if (r.target == DecodeJob::Target::Portrait) {
+                if (::_wcsicmp(pers_wp_portrait_.path.c_str(), r.path.c_str()) == 0) {
+                    dst = &pers_wp_portrait_;
+                }
+            } else if (r.recent_index < pers_wp_recent_.size() &&
+                       ::_wcsicmp(pers_wp_recent_[r.recent_index].path.c_str(), r.path.c_str()) == 0) {
+                dst = &pers_wp_recent_[r.recent_index];
+            }
+            if (dst != nullptr) {
+                dst->bitmap.Reset();
+                dst->bitmap_dc = nullptr;
+                if (!r.pixels.empty()) {
+                    dst->pixels = std::move(r.pixels);
+                    dst->px_w = r.w;
+                    dst->px_h = r.h;
+                    dst->failed = false;
+                } else {
+                    dst->pixels.clear();
+                    dst->px_w = 0;
+                    dst->px_h = 0;
+                    dst->failed = true;
+                }
+            }
+        }
+    };
+
+    if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+        std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+        auto* bus = ctx_.eventBus;
+        ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq, run_jobs = std::move(run_jobs), apply_results]() mutable {
+            auto results = run_jobs();
+            bus->PostCallbackToMainThread(
+                [this, weak_alive, req_seq, results = std::move(results), apply_results]() mutable {
+                    auto guard = weak_alive.lock();
+                    if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                        req_seq != pers_wp_seq_) {
+                        return;
+                    }
+                    pers_wp_loading_ = false;
+                    apply_results(std::move(results));
+                    if (is_visible_ && active_tab_ == NavTab::Personalization && root_widget_) {
+                        root_widget_->Invalidate();
+                        if (surface_.IsValid()) {
+                            surface_.Invalidate();
+                            widget_host_.RenderToSurface();
+                        }
+                    }
+                });
+        });
+    } else {
+        auto results = run_jobs();
+        pers_wp_loading_ = false;
+        apply_results(std::move(results));
+    }
+}
+
+void SettingsDialogWindow::EnsurePersonalizationLockScreenLoaded(bool force_refresh) {
+    if (!lock_screen_loaded_) {
+        RefreshLockScreenInfo();
+    }
+
+    const float aspect = QueryMonitorLandscapeAspect(active_monitor_);
+    const uint32_t main_px_h = 240u;
+    const uint32_t main_px_w = std::max<uint32_t>(
+        160u, static_cast<uint32_t>(std::lround(static_cast<float>(main_px_h) * aspect)));
+    const uint32_t rec_px_w = 288u;
+    const uint32_t rec_px_h = std::max<uint32_t>(
+        96u, static_cast<uint32_t>(std::lround(static_cast<float>(rec_px_w) / aspect)));
+
+    const std::wstring current_path = lock_screen_info_.current_image_path;
+    std::vector<std::wstring> desired_recent;
+    desired_recent.reserve(5);
+    auto append_unique_valid = [&](const std::wstring& p) {
+        if (desired_recent.size() >= 5u || p.empty()) return;
+        const DWORD attrs = ::GetFileAttributesW(p.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) return;
+        for (const auto& cur : desired_recent) {
+            if (::_wcsicmp(cur.c_str(), p.c_str()) == 0) return;
+        }
+        desired_recent.push_back(p);
+    };
+
+    append_unique_valid(current_path);
+    for (const auto& p : lock_screen_info_.recent_paths) {
+        append_unique_valid(p);
+    }
+
+    std::wstring next_key = std::format(L"{}x{}|{}|", main_px_w, main_px_h, current_path);
+    for (const auto& p : desired_recent) {
+        next_key += p;
+        next_key.push_back(L';');
+    }
+
+    if (!force_refresh && pers_lock_state_key_ == next_key) {
+        return;
+    }
+    const bool dims_changed = (pers_lock_main_.px_w != main_px_w || pers_lock_main_.px_h != main_px_h);
+    pers_lock_state_key_ = next_key;
+
+    struct LockDecodeJob {
+        bool is_main = false;
+        size_t recent_index = 0;
+        std::wstring path;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        float radius = 8.0f;
+    };
+    std::vector<LockDecodeJob> jobs;
+
+    if (dims_changed ||
+        ::_wcsicmp(pers_lock_main_.path.c_str(), current_path.c_str()) != 0 ||
+        (pers_lock_main_.pixels.empty() && !pers_lock_main_.failed && !current_path.empty())) {
+        pers_lock_main_ = {};
+        pers_lock_main_.path = current_path;
+        if (!current_path.empty()) {
+            jobs.push_back({true, 0, current_path, main_px_w, main_px_h, 10.0f});
+        }
+    }
+
+    std::vector<WallpaperThumbEntry> next_recent;
+    next_recent.reserve(desired_recent.size());
+    for (size_t idx = 0; idx < desired_recent.size(); ++idx) {
+        const auto& p = desired_recent[idx];
+        bool reused = false;
+        for (auto& old : pers_lock_recent_) {
+            if (::_wcsicmp(old.path.c_str(), p.c_str()) == 0 &&
+                !old.pixels.empty() &&
+                old.px_w == rec_px_w && old.px_h == rec_px_h) {
+                next_recent.push_back(std::move(old));
+                reused = true;
+                break;
+            }
+        }
+        if (!reused) {
+            WallpaperThumbEntry entry{};
+            entry.path = p;
+            next_recent.push_back(std::move(entry));
+            jobs.push_back({false, idx, p, rec_px_w, rec_px_h, 8.0f});
+        }
+    }
+    pers_lock_recent_ = std::move(next_recent);
+
+    if (jobs.empty()) {
+        pers_lock_loading_ = false;
+        return;
+    }
+
+    pers_lock_loading_ = true;
+    const uint64_t req_seq = ++pers_lock_seq_;
+    const ColorRgba bg_col = ColorRgba::FromHex("#14161D");
+
+    struct LockDecodedResult {
+        bool is_main = false;
+        size_t recent_index = 0;
+        std::wstring path;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        std::vector<uint8_t> pixels;
+    };
+
+    auto run_jobs = [jobs = std::move(jobs), bg_col]() -> std::vector<LockDecodedResult> {
+        std::vector<LockDecodedResult> results;
+        results.reserve(jobs.size());
+        for (const auto& j : jobs) {
+            LockDecodedResult res{};
+            res.is_main = j.is_main;
+            res.recent_index = j.recent_index;
+            res.path = j.path;
+            res.w = j.w;
+            res.h = j.h;
+            res.pixels = DecodeRoundedWallpaperThumbPbgra(
+                j.path, j.w, j.h, j.radius, core::WallpaperFitMode::Fill, bg_col);
+            results.push_back(std::move(res));
+        }
+        return results;
+    };
+
+    auto apply_results = [this](std::vector<LockDecodedResult>&& results) {
+        for (auto& r : results) {
+            WallpaperThumbEntry* dst = nullptr;
+            if (r.is_main) {
+                if (::_wcsicmp(pers_lock_main_.path.c_str(), r.path.c_str()) == 0) {
+                    dst = &pers_lock_main_;
+                }
+            } else if (r.recent_index < pers_lock_recent_.size() &&
+                       ::_wcsicmp(pers_lock_recent_[r.recent_index].path.c_str(), r.path.c_str()) == 0) {
+                dst = &pers_lock_recent_[r.recent_index];
+            }
+            if (dst != nullptr) {
+                dst->bitmap.Reset();
+                dst->bitmap_dc = nullptr;
+                if (!r.pixels.empty()) {
+                    dst->pixels = std::move(r.pixels);
+                    dst->px_w = r.w;
+                    dst->px_h = r.h;
+                    dst->failed = false;
+                } else {
+                    dst->pixels.clear();
+                    dst->px_w = 0;
+                    dst->px_h = 0;
+                    dst->failed = true;
+                }
+            }
+        }
+    };
+
+    if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+        std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+        auto* bus = ctx_.eventBus;
+        ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq, run_jobs = std::move(run_jobs), apply_results]() mutable {
+            auto results = run_jobs();
+            bus->PostCallbackToMainThread(
+                [this, weak_alive, req_seq, results = std::move(results), apply_results]() mutable {
+                    auto guard = weak_alive.lock();
+                    if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                        req_seq != pers_lock_seq_) {
+                        return;
+                    }
+                    pers_lock_loading_ = false;
+                    apply_results(std::move(results));
+                    if (is_visible_ && active_tab_ == NavTab::Personalization && root_widget_) {
+                        root_widget_->Invalidate();
+                        if (surface_.IsValid()) {
+                            surface_.Invalidate();
+                            widget_host_.RenderToSurface();
+                        }
+                    }
+                });
+        });
+    } else {
+        auto results = run_jobs();
+        pers_lock_loading_ = false;
+        apply_results(std::move(results));
+    }
+}
+
+void SettingsDialogWindow::RefreshSystemExtrasSnapshots() {
+    RefreshDateTimeSnapshot();
+    RefreshProxySnapshot();
+    RefreshDeviceAboutSnapshot();
+}
+
+void SettingsDialogWindow::EnsureRadioNetworkLoaded() {
+    if (ctx_.radioService == nullptr) {
+        radio_snapshot_loaded_ = true;
+        return;
+    }
+    if (!ctx_.radioService->IsRunning()) {
+        (void)ctx_.radioService->Start();
+    }
+    radio_snapshot_ = ctx_.radioService->GetSnapshot();
+    radio_snapshot_loaded_ = true;
+    ctx_.radioService->RequestRefreshAsync();
+    if (radio_snapshot_.wlan_connected) {
+        ctx_.radioService->RefreshConnectionDetailsAsync();
+    }
+}
+
+void SettingsDialogWindow::EnsureBluetoothLoaded() {
+    if (ctx_.bluetoothService == nullptr) {
+        bluetooth_snapshot_loaded_ = true;
+        return;
+    }
+    if (!ctx_.bluetoothService->IsRunning()) {
+        (void)ctx_.bluetoothService->Start();
+    }
+    bluetooth_snapshot_ = ctx_.bluetoothService->GetSnapshot();
+    bluetooth_snapshot_loaded_ = true;
+    ctx_.bluetoothService->RequestRefreshAsync();
+}
+
+void SettingsDialogWindow::OnRadioNetworkStateChanged(const os::RadioNetworkSnapshot& snapshot) {
+    const bool newly_connected = !radio_snapshot_.wlan_connected && snapshot.wlan_connected;
+    const bool ssid_changed =
+        snapshot.wlan_connected && radio_snapshot_.wlan_connected &&
+        radio_snapshot_.wlan_ssid != snapshot.wlan_ssid;
+    radio_snapshot_ = snapshot;
+    radio_snapshot_loaded_ = true;
+    if (!snapshot.wlan_enabled) {
+        wifi_networks_expanded_ = false;
+        wifi_networks_show_all_ = false;
+        if (root_widget_) {
+            root_widget_->ExitWifiConnectMode(false);
+        } else {
+            wifi_connect_mode_ = WifiConnectMode::None;
+            wifi_connect_ssid_.clear();
+            wifi_connect_error_.clear();
+        }
+    } else if (wifi_connect_mode_ != WifiConnectMode::None &&
+               snapshot.wlan_connected &&
+               !wifi_connect_ssid_.empty() &&
+               snapshot.wlan_ssid == wifi_connect_ssid_) {
+        if (root_widget_) {
+            root_widget_->ExitWifiConnectMode(false);
+        } else {
+            wifi_connect_mode_ = WifiConnectMode::None;
+            wifi_connect_ssid_.clear();
+            wifi_connect_error_.clear();
+        }
+    }
+    if (!snapshot.hotspot_supported && hotspot_editing_) {
+        if (root_widget_) {
+            root_widget_->ExitHotspotEditMode(false);
+        } else {
+            hotspot_editing_ = false;
+            hotspot_validation_error_.clear();
+        }
+    }
+    if (!expanded_adapter_guid_.empty()) {
+        bool still_connected = false;
+        bool expanded_is_wifi = false;
+        for (const auto& ad : snapshot.network_adapters) {
+            if (ad.adapter_guid == expanded_adapter_guid_ && ad.admin_enabled && ad.is_connected) {
+                still_connected = true;
+                expanded_is_wifi = (ad.kind == os::NetworkAdapterKind::Wifi);
+                break;
+            }
+        }
+        if (!still_connected) {
+            expanded_adapter_guid_.clear();
+            if (net_edit_mode_ != NetEditMode::None && !net_edit_busy_) {
+                if (root_widget_) {
+                    root_widget_->ExitNetIpDnsEditMode(false);
+                } else {
+                    net_edit_mode_ = NetEditMode::None;
+                    net_edit_adapter_guid_.clear();
+                    net_edit_if_index_ = 0;
+                    net_edit_error_.clear();
+                }
+            }
+        } else if (expanded_is_wifi && (newly_connected || ssid_changed)) {
+            RefreshAdapterDetailsAsync(expanded_adapter_guid_, true);
+        }
+    }
+    if ((newly_connected || ssid_changed) && ctx_.radioService != nullptr) {
+        ctx_.radioService->RefreshConnectionDetailsAsync();
+    }
+    if (is_visible_ && mode_ == DialogMode::FullSettings &&
+        active_tab_ == NavTab::Network && root_widget_) {
+        root_widget_->RebuildRows();
+    }
+}
+
+void SettingsDialogWindow::SetRadioFullModeHold(bool hold) noexcept {
+    if (holding_radio_full_mode_ == hold) {
+        return;
+    }
+    holding_radio_full_mode_ = hold;
+    if (ctx_.radioService != nullptr) {
+        if (hold) {
+            ctx_.radioService->AcquireFullModeHold();
+        } else {
+            ctx_.radioService->ReleaseFullModeHold();
+        }
+    }
+}
+
+void SettingsDialogWindow::ClearWifiSecretModalState() noexcept {
+    ++wifi_secret_seq_;
+    wifi_secret_loading_ = false;
+    wifi_secret_busy_profile_.clear();
+    if (!wifi_secret_result_.password.empty()) {
+        ::SecureZeroMemory(
+            wifi_secret_result_.password.data(),
+            wifi_secret_result_.password.size() * sizeof(wchar_t));
+    }
+    wifi_secret_result_ = {};
+    wifi_qr_matrix_ = {};
+}
+
+void SettingsDialogWindow::CopyTextToClipboardWithToast(
+    const std::wstring& text,
+    const std::wstring& toast_label) {
+    if (text.empty()) {
+        return;
+    }
+    if (::OpenClipboard(GetHwnd()) != FALSE) {
+        ::EmptyClipboard();
+        const size_t bytes = (text.size() + 1u) * sizeof(wchar_t);
+        if (HGLOBAL hmem = ::GlobalAlloc(GMEM_MOVEABLE, bytes); hmem != nullptr) {
+            if (void* dst = ::GlobalLock(hmem); dst != nullptr) {
+                std::memcpy(dst, text.c_str(), bytes);
+                ::GlobalUnlock(hmem);
+            }
+            if (::SetClipboardData(CF_UNICODETEXT, hmem) == nullptr) {
+                ::GlobalFree(hmem);
+            }
+        }
+        ::CloseClipboard();
+        if (!toast_label.empty()) {
+            ShowToastInfo(I18n::IsEnglish()
+                ? std::format(L"Copied {}", toast_label)
+                : ZhUiStr(std::format(L"已复制 {}", toast_label)));
+        } else {
+            ShowToastInfo(std::wstring(TrZhEn(L"已复制到剪贴板", L"Copied to clipboard")));
+        }
+    }
+}
+
+void SettingsDialogWindow::RequestToggleNetworkAdapter(const std::wstring& alias, bool enable) {
+    if (alias.empty() || ctx_.radioService == nullptr || ctx_.eventBus == nullptr || !adapter_busy_alias_.empty()) {
+        return;
+    }
+    adapter_busy_alias_ = alias;
+    if (root_widget_) {
+        root_widget_->RebuildRows();
+    }
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    ctx_.radioService->SetNetworkAdapterEnabledAsync(
+        alias,
+        enable,
+        [this, weak_alive, bus, alias, enable](bool ok, bool uac_cancelled) {
+            auto finish = [this, weak_alive, alias, enable, ok, uac_cancelled]() {
+                auto guard = weak_alive.lock();
+                if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (adapter_busy_alias_ == alias) {
+                    adapter_busy_alias_.clear();
+                }
+                if (!ok && !uac_cancelled) {
+                    ShowToastWarning(I18n::IsEnglish()
+                        ? std::format(L"Failed to {} {}", enable ? L"enable" : L"disable", alias)
+                        : ZhUiStr(std::format(L"{} {} 失败", enable ? L"启用" : L"禁用", alias)));
+                }
+                if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                    active_tab_ == NavTab::Network && root_widget_) {
+                    root_widget_->RebuildRows();
+                }
+            };
+            if (bus != nullptr) {
+                bus->PostCallbackToMainThread(std::move(finish));
+            }
+        });
+}
+
+void SettingsDialogWindow::RequestWifiProfilePasswordModal(const std::wstring& profile_name) {
+    if (profile_name.empty() || ctx_.radioService == nullptr || ctx_.eventBus == nullptr || wifi_secret_loading_) {
+        return;
+    }
+    ClearWifiSecretModalState();
+    const uint64_t req_seq = ++wifi_secret_seq_;
+    wifi_secret_loading_ = true;
+    wifi_secret_busy_profile_ = profile_name;
+    if (root_widget_) {
+        root_widget_->SetColorPickerInputsVisible(false);
+    }
+    active_modal_ = OverlayModalKind::WifiPasswordQr;
+    if (root_widget_) {
+        root_widget_->ArrangeHotspotEditInputs();
+        root_widget_->Invalidate();
+    }
+
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    ctx_.radioService->QueryWifiProfilePasswordAsync(
+        profile_name,
+        [this, weak_alive, bus, req_seq](os::WifiProfileSecretResult res) {
+            auto finish = [this, weak_alive, req_seq, res = std::move(res)]() mutable {
+                auto guard = weak_alive.lock();
+                if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (req_seq != wifi_secret_seq_ || active_modal_ != OverlayModalKind::WifiPasswordQr) {
+                    return;
+                }
+                wifi_secret_loading_ = false;
+                if (!res.ok) {
+                    const bool cancelled = res.uac_cancelled;
+                    active_modal_ = OverlayModalKind::None;
+                    ClearWifiSecretModalState();
+                    if (!cancelled) {
+                        ShowToastWarning(std::wstring(TrZhEn(
+                            L"获取 WLAN 密码失败", L"Failed to retrieve WLAN password")));
+                    }
+                    if (root_widget_) {
+                        root_widget_->ArrangeHotspotEditInputs();
+                        root_widget_->Invalidate();
+                    }
+                    return;
+                }
+                wifi_secret_result_ = std::move(res);
+                if (!wifi_secret_result_.is_enterprise &&
+                    (wifi_secret_result_.is_open || !wifi_secret_result_.password.empty())) {
+                    const std::string ssid_utf8 =
+                        os::FileSystemUtils::WideToUtf8(wifi_secret_result_.ssid);
+                    const std::string pwd_utf8 =
+                        os::FileSystemUtils::WideToUtf8(wifi_secret_result_.password);
+                    const std::string auth_ascii =
+                        os::FileSystemUtils::WideToUtf8(wifi_secret_result_.auth_type);
+                    const std::string payload = FormatWifiQrPayloadUtf8(
+                        ssid_utf8, pwd_utf8, auth_ascii, wifi_secret_result_.is_hidden);
+                    wifi_qr_matrix_ = EncodeQrCodeUtf8(payload);
+                } else {
+                    wifi_qr_matrix_ = {};
+                }
+                if (root_widget_) {
+                    root_widget_->Invalidate();
+                }
+            };
+            if (bus != nullptr) {
+                bus->PostCallbackToMainThread(std::move(finish));
+            }
+        });
+}
+
+void SettingsDialogWindow::OnBluetoothStateChanged(const os::BluetoothSnapshot& snapshot) {
+    bluetooth_snapshot_ = snapshot;
+    bluetooth_snapshot_loaded_ = true;
+    if (!bt_confirm_unpair_id_.empty()) {
+        bool still_paired = false;
+        for (const auto& d : bluetooth_snapshot_.devices) {
+            if (d.is_paired && d.id == bt_confirm_unpair_id_) {
+                still_paired = true;
+                break;
+            }
+        }
+        if (!still_paired) {
+            bt_confirm_unpair_id_.clear();
+        }
+    }
+    if (!bt_expanded_device_id_.empty()) {
+        bool still_paired = false;
+        for (const auto& d : bluetooth_snapshot_.devices) {
+            if (d.is_paired && d.id == bt_expanded_device_id_) {
+                still_paired = true;
+                break;
+            }
+        }
+        if (!still_paired) {
+            bt_expanded_device_id_.clear();
+        }
+    }
+    if (is_visible_ && mode_ == DialogMode::FullSettings &&
+        active_tab_ == NavTab::Devices && root_widget_) {
+        root_widget_->RebuildRows();
+    }
+}
+
+void SettingsDialogWindow::OpenQuickSettingsPage(events::QuickSettingsTargetPage page) {
+    if (ctx_.eventBus == nullptr) {
+        return;
+    }
+    events::RequestToggleFlyoutEvent ev{};
+    ev.target = events::FlyoutKind::QuickSettings;
+    ev.mode = events::FlyoutToggleMode::OpenOnly;
+    ev.anchorMonitor = active_monitor_;
+    ev.quickSettingsPage = page;
+    ctx_.eventBus->Publish(ev);
+}
+
+void SettingsDialogWindow::LaunchBluetoothFileTransfer() {
+    os::LaunchRequest req{};
+    req.target = L"fsquirt.exe";
+    req.kind = os::LaunchTargetKind::Win32App;
+    os::ProcessLauncher::LaunchAsync(std::move(req));
+}
+
+void SettingsDialogWindow::SyncSystemTimeAsync() {
+    if (datetime_syncing_) {
+        return;
+    }
+    datetime_syncing_ = true;
+    if (root_widget_) {
+        root_widget_->RebuildRows();
+    }
+    if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+        std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+        auto* bus = ctx_.eventBus;
+        ctx_.threadPool->SubmitMta([this, weak_alive, bus]() {
+            std::wstring err;
+            const bool ok = os::SyncSystemTimeNow(err);
+            bus->PostCallbackToMainThread([this, weak_alive, ok]() {
+                auto guard = weak_alive.lock();
+                if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                datetime_syncing_ = false;
+                if (ok) {
+                    ShowToastInfo(std::wstring(TrZhEn(
+                        L"系统时间已同步", L"System clock synchronized")));
+                } else {
+                    ShowToastWarning(std::wstring(TrZhEn(
+                        L"时间同步失败，请检查网络连接",
+                        L"Time synchronization failed")));
+                }
+                if (is_visible_ && root_widget_) {
+                    root_widget_->RebuildRows();
+                }
+            });
+        });
+    } else {
+        std::wstring err;
+        const bool ok = os::SyncSystemTimeNow(err);
+        datetime_syncing_ = false;
+        if (ok) {
+            ShowToastInfo(std::wstring(TrZhEn(L"系统时间已同步", L"System clock synchronized")));
+        } else {
+            ShowToastWarning(std::wstring(TrZhEn(L"时间同步失败", L"Time synchronization failed")));
+        }
+        if (root_widget_) {
+            root_widget_->RebuildRows();
+        }
+    }
+}
+
+void SettingsDialogWindow::RefreshWindowsActivationAsync() {
+    activation_loading_ = true;
+    const uint64_t req_seq = ++activation_query_seq_;
+    if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+        std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+        auto* bus = ctx_.eventBus;
+        ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq]() {
+            os::WindowsActivationSnapshot snap = os::QueryWindowsActivationSnapshot();
+            bus->PostCallbackToMainThread(
+                [this, weak_alive, req_seq, snap = std::move(snap)]() mutable {
+                    auto guard = weak_alive.lock();
+                    if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                        req_seq != activation_query_seq_) {
+                        return;
+                    }
+                    activation_snapshot_ = std::move(snap);
+                    activation_loading_ = false;
+                    if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                        active_tab_ == NavTab::About && root_widget_) {
+                        root_widget_->RebuildRows();
+                    }
+                });
+        });
+    } else {
+        activation_snapshot_ = os::QueryWindowsActivationSnapshot();
+        activation_loading_ = false;
+    }
+}
+
+void SettingsDialogWindow::OpenRenamePcModal() {
+    if (!root_widget_) {
+        return;
+    }
+    const std::wstring initial = device_about_.has_pending_rename && !device_about_.pending_computer_name.empty()
+        ? device_about_.pending_computer_name
+        : device_about_.computer_name;
+    root_widget_->OpenTextPromptModal(OverlayModalKind::RenamePcPrompt, initial, 15);
+}
+
+void SettingsDialogWindow::CommitRenamePcFromModal(const std::wstring& new_name) {
+    if (device_renaming_) {
+        return;
+    }
+    std::wstring trimmed = new_name;
+    while (!trimmed.empty() && std::iswspace(trimmed.front())) trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && std::iswspace(trimmed.back())) trimmed.pop_back();
+
+    std::wstring reason;
+    if (!os::ValidateComputerName(trimmed, reason, I18n::IsEnglish())) {
+        prompt_modal_error_ = std::move(reason);
+        if (root_widget_) {
+            root_widget_->Invalidate();
+        }
+        return;
+    }
+
+    if (trimmed == device_about_.computer_name && !device_about_.has_pending_rename) {
+        if (root_widget_) {
+            root_widget_->CloseActiveModal();
+        }
+        return;
+    }
+    if (device_about_.has_pending_rename && trimmed == device_about_.pending_computer_name) {
+        if (root_widget_) {
+            root_widget_->CloseActiveModal();
+        }
+        return;
+    }
+
+    if (root_widget_) {
+        root_widget_->CloseActiveModal();
+    }
+
+    device_renaming_ = true;
+    if (root_widget_) {
+        root_widget_->RebuildRows();
+    }
+
+    if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+        std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+        auto* bus = ctx_.eventBus;
+        ctx_.threadPool->SubmitMta([this, weak_alive, bus, target = trimmed]() {
+            std::wstring err;
+            const bool ok = os::RenameComputer(target, err);
+            os::DeviceAboutSnapshot refreshed = os::QueryDeviceAboutSnapshot();
+            bus->PostCallbackToMainThread(
+                [this, weak_alive, ok, refreshed = std::move(refreshed)]() mutable {
+                    auto guard = weak_alive.lock();
+                    if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    device_renaming_ = false;
+                    device_about_ = std::move(refreshed);
+                    if (ok) {
+                        if (device_about_.has_pending_rename) {
+                            ShowToastInfo(std::wstring(TrZhEn(
+                                L"设备名称已更新，重启电脑后生效",
+                                L"Device renamed. Restart your PC to apply.")));
+                        } else {
+                            ShowToastInfo(std::wstring(TrZhEn(
+                                L"设备名称已恢复为当前名称",
+                                L"Device name restored to current name.")));
+                        }
+                    } else {
+                        ShowToastWarning(std::wstring(TrZhEn(
+                            L"重命名失败（需要管理员权限）",
+                            L"Failed to rename PC (admin permission required)")));
+                    }
+                    if (is_visible_ && root_widget_) {
+                        root_widget_->RebuildRows();
+                    }
+                });
+        });
+    } else {
+        std::wstring err;
+        const bool ok = os::RenameComputer(trimmed, err);
+        device_renaming_ = false;
+        device_about_ = os::QueryDeviceAboutSnapshot();
+        if (ok) {
+            ShowToastInfo(std::wstring(TrZhEn(
+                L"设备名称已更新，重启电脑后生效",
+                L"Device renamed. Restart your PC to apply.")));
+        } else {
+            ShowToastWarning(std::wstring(TrZhEn(
+                L"重命名失败（需要管理员权限）",
+                L"Failed to rename PC (admin permission required)")));
+        }
+        if (root_widget_) {
+            root_widget_->RebuildRows();
+        }
+    }
+}
+
+void SettingsDialogWindow::OpenProxyEditModal() {
+    if (!root_widget_) {
+        return;
+    }
+    root_widget_->OpenTextPromptModal(OverlayModalKind::ProxyEditPrompt, proxy_snapshot_.server, 128);
+}
+
+void SettingsDialogWindow::CommitProxyEditFromModal(const std::wstring& server_text) {
+    std::wstring trimmed = server_text;
+    while (!trimmed.empty() && std::iswspace(trimmed.front())) trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && std::iswspace(trimmed.back())) trimmed.pop_back();
+
+    std::wstring reason;
+    if (!os::ValidateProxyServerAddress(trimmed, reason, I18n::IsEnglish())) {
+        prompt_modal_error_ = std::move(reason);
+        if (root_widget_) {
+            root_widget_->Invalidate();
+        }
+        return;
+    }
+
+    os::SystemProxySnapshot next = proxy_snapshot_;
+    next.server = trimmed;
+    next.enabled = !trimmed.empty();
+    if (!os::ApplySystemProxy(next)) {
+        prompt_modal_error_ = std::wstring(TrZhEn(
+            L"保存系统代理失败", L"Failed to save system proxy"));
+        if (root_widget_) {
+            root_widget_->Invalidate();
+        }
+        return;
+    }
+    proxy_snapshot_ = os::QuerySystemProxy();
+    if (root_widget_) {
+        root_widget_->CloseActiveModal();
+        root_widget_->RebuildRows();
+    }
+    ShowToastInfo(std::wstring(
+        proxy_snapshot_.enabled
+            ? TrZhEn(L"系统代理已启用", L"System proxy enabled")
+            : TrZhEn(L"系统代理已关闭", L"System proxy disabled")));
+}
+
+void SettingsDialogWindow::OpenProxyBypassModal() {
+    if (!root_widget_) {
+        return;
+    }
+    root_widget_->OpenTextPromptModal(OverlayModalKind::ProxyBypassPrompt, proxy_snapshot_.bypass_list, 512);
+}
+
+void SettingsDialogWindow::CommitProxyBypassFromModal(const std::wstring& bypass_text) {
+    std::wstring trimmed = bypass_text;
+    while (!trimmed.empty() && std::iswspace(trimmed.front())) trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && std::iswspace(trimmed.back())) trimmed.pop_back();
+
+    for (wchar_t ch : trimmed) {
+        if (ch < 0x20 || ch == L'"') {
+            prompt_modal_error_ = std::wstring(TrZhEn(
+                L"绕过列表包含无效字符。", L"Bypass list contains invalid characters."));
+            if (root_widget_) root_widget_->Invalidate();
+            return;
+        }
+    }
+
+    os::SystemProxySnapshot next = proxy_snapshot_;
+    next.bypass_list = trimmed;
+    if (!os::ApplySystemProxy(next)) {
+        prompt_modal_error_ = std::wstring(TrZhEn(
+            L"保存绕过列表失败", L"Failed to save bypass list"));
+        if (root_widget_) root_widget_->Invalidate();
+        return;
+    }
+    proxy_snapshot_ = os::QuerySystemProxy();
+    if (root_widget_) {
+        root_widget_->CloseActiveModal();
+        root_widget_->RebuildRows();
+    }
+    ShowToastInfo(std::wstring(TrZhEn(L"代理绕过列表已更新", L"Proxy bypass list updated")));
+}
+
+void SettingsDialogWindow::OpenProxyPacModal() {
+    if (!root_widget_) {
+        return;
+    }
+    root_widget_->OpenTextPromptModal(OverlayModalKind::ProxyPacPrompt, proxy_snapshot_.pac_url, 512);
+}
+
+void SettingsDialogWindow::CommitProxyPacFromModal(const std::wstring& pac_text) {
+    std::wstring trimmed = pac_text;
+    while (!trimmed.empty() && std::iswspace(trimmed.front())) trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && std::iswspace(trimmed.back())) trimmed.pop_back();
+
+    std::wstring reason;
+    if (!os::ValidatePacUrl(trimmed, reason, I18n::IsEnglish())) {
+        prompt_modal_error_ = std::move(reason);
+        if (root_widget_) root_widget_->Invalidate();
+        return;
+    }
+
+    os::SystemProxySnapshot next = proxy_snapshot_;
+    next.pac_url = trimmed;
+    next.pac_enabled = !trimmed.empty();
+    if (!os::ApplySystemProxy(next)) {
+        prompt_modal_error_ = std::wstring(TrZhEn(
+            L"保存 PAC 脚本失败", L"Failed to save PAC script"));
+        if (root_widget_) root_widget_->Invalidate();
+        return;
+    }
+    proxy_snapshot_ = os::QuerySystemProxy();
+    if (root_widget_) {
+        root_widget_->CloseActiveModal();
+        root_widget_->RebuildRows();
+    }
+    ShowToastInfo(std::wstring(
+        proxy_snapshot_.pac_enabled
+            ? TrZhEn(L"PAC 脚本已应用", L"PAC script saved")
+            : TrZhEn(L"已清除 PAC 脚本", L"PAC script cleared")));
+}
+
+void SettingsDialogWindow::RefreshAdapterDetailsAsync(const std::wstring& adapter_guid, bool force) {
+    if (adapter_guid.empty() || ctx_.eventBus == nullptr) {
+        return;
+    }
+    if (!force) {
+        if (adapter_details_inflight_guid_ == adapter_guid) {
+            return;
+        }
+        if (adapter_details_queried_guid_ == adapter_guid &&
+            expanded_adapter_details_.adapter_guid == adapter_guid) {
+            return;
+        }
+    }
+    const uint64_t req_seq = ++adapter_details_seq_;
+    adapter_details_inflight_guid_ = adapter_guid;
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    std::thread([this, weak_alive, bus, adapter_guid, req_seq]() {
+        os::AdapterNetDetails det = os::QueryAdapterNetDetails(adapter_guid);
+        bus->PostCallbackToMainThread([this, weak_alive, adapter_guid, req_seq, det = std::move(det)]() mutable {
+            auto guard = weak_alive.lock();
+            if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (req_seq != adapter_details_seq_) {
+                return;
+            }
+            adapter_details_inflight_guid_.clear();
+            adapter_details_queried_guid_ = adapter_guid;
+            if (expanded_adapter_guid_ == adapter_guid) {
+                expanded_adapter_details_ = std::move(det);
+            }
+            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                active_tab_ == NavTab::Network && root_widget_) {
+                root_widget_->RebuildRows();
+            }
+        });
+    }).detach();
+}
+
+void SettingsDialogWindow::RequestSetAdapterNetworkCategory(
+    const std::wstring& adapter_guid,
+    os::WifiNetworkCategory target) {
+    if (net_category_busy_ || adapter_guid.empty() || ctx_.eventBus == nullptr) {
+        return;
+    }
+    net_category_busy_ = true;
+    if (root_widget_) root_widget_->RebuildRows();
+
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    std::thread([this, weak_alive, bus, adapter_guid, target]() {
+        bool uac_cancelled = false;
+        const bool ok = os::ApplyAdapterNetworkCategory(adapter_guid, target, uac_cancelled);
+        os::AdapterNetDetails refreshed{};
+        if (ok) {
+            for (const DWORD delay_ms : {150u, 300u, 450u}) {
+                ::Sleep(delay_ms);
+                refreshed = os::QueryAdapterNetDetails(adapter_guid);
+                if (refreshed.valid && refreshed.network_category == target) {
+                    break;
+                }
+            }
+        }
+        bus->PostCallbackToMainThread(
+            [this, weak_alive, adapter_guid, ok, uac_cancelled, refreshed = std::move(refreshed)]() mutable {
+                auto guard = weak_alive.lock();
+                if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                net_category_busy_ = false;
+                if (ok) {
+                    if (refreshed.valid && expanded_adapter_guid_ == adapter_guid) {
+                        expanded_adapter_details_ = std::move(refreshed);
+                        adapter_details_queried_guid_ = adapter_guid;
+                    }
+                    if (ctx_.radioService != nullptr) {
+                        ctx_.radioService->RefreshConnectionDetailsAsync();
+                    }
+                } else if (!uac_cancelled) {
+                    ShowToastWarning(std::wstring(TrZhEn(
+                        L"切换网络配置文件类型失败", L"Failed to change network profile")));
+                }
+                if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                    active_tab_ == NavTab::Network && root_widget_) {
+                    root_widget_->RebuildRows();
+                }
+            });
+    }).detach();
+}
+
+void SettingsDialogWindow::RequestApplyAdapterIpConfig(
+    const std::wstring& adapter_guid,
+    uint32_t if_index,
+    bool is_wifi,
+    bool dhcp,
+    const std::wstring& ipv4,
+    const std::wstring& mask,
+    const std::wstring& gateway) {
+    if (net_edit_busy_ || if_index == 0 || ctx_.eventBus == nullptr) {
+        return;
+    }
+    net_edit_busy_ = true;
+    if (root_widget_) root_widget_->RebuildRows();
+
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    const bool is_en = I18n::IsEnglish();
+    std::thread([this, weak_alive, bus, adapter_guid, if_index, is_wifi, dhcp, ipv4, mask, gateway, is_en]() {
+        bool uac_cancelled = false;
+        std::wstring err;
+        const bool ok = os::ApplyAdapterIpConfig(
+            if_index, dhcp, ipv4, mask, gateway, uac_cancelled, err, is_en);
+        os::AdapterNetDetails refreshed{};
+        if (ok) {
+            ::Sleep(400);
+            refreshed = os::QueryAdapterNetDetails(adapter_guid);
+        }
+        bus->PostCallbackToMainThread(
+            [this, weak_alive, adapter_guid, dhcp, ok, uac_cancelled, err = std::move(err),
+             refreshed = std::move(refreshed), is_wifi]() mutable {
+                auto guard = weak_alive.lock();
+                if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                net_edit_busy_ = false;
+                if (ok) {
+                    const bool static_needs_dns =
+                        (!dhcp && refreshed.valid && refreshed.dns_dhcp_enabled && refreshed.dns_display.empty());
+                    if (refreshed.valid && expanded_adapter_guid_ == adapter_guid) {
+                        expanded_adapter_details_ = std::move(refreshed);
+                        adapter_details_queried_guid_ = adapter_guid;
+                    }
+                    if (root_widget_) root_widget_->ExitNetIpDnsEditMode(false);
+                    if (ctx_.radioService != nullptr) {
+                        ctx_.radioService->RequestRefreshAsync();
+                        if (is_wifi) ctx_.radioService->RefreshConnectionDetailsAsync();
+                    }
+                    ShowToastInfo(static_needs_dns
+                        ? std::wstring(TrZhEn(
+                              L"IP 设置已应用（手动 IP 模式下请同时配置 DNS）",
+                              L"IP settings saved (configure DNS servers for static IP)"))
+                        : std::wstring(TrZhEn(L"IP 设置已应用", L"IP settings saved")));
+                } else if (!uac_cancelled) {
+                    const std::wstring msg = !err.empty()
+                        ? std::move(err)
+                        : std::wstring(TrZhEn(L"应用 IP 设置失败", L"Failed to apply IP settings"));
+                    if (net_edit_mode_ == NetEditMode::Ip && net_edit_adapter_guid_ == adapter_guid &&
+                        is_visible_ && active_tab_ == NavTab::Network) {
+                        net_edit_error_ = msg;
+                    } else {
+                        ShowToastWarning(msg);
+                    }
+                }
+                if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                    active_tab_ == NavTab::Network && root_widget_) {
+                    root_widget_->RebuildRows();
+                }
+            });
+    }).detach();
+}
+
+void SettingsDialogWindow::RequestApplyAdapterDnsConfig(
+    const std::wstring& adapter_guid,
+    uint32_t if_index,
+    bool is_wifi,
+    bool dhcp,
+    const std::wstring& dns1,
+    const std::wstring& dns2) {
+    if (net_edit_busy_ || if_index == 0 || ctx_.eventBus == nullptr) {
+        return;
+    }
+    net_edit_busy_ = true;
+    if (root_widget_) root_widget_->RebuildRows();
+
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    const bool is_en = I18n::IsEnglish();
+    std::thread([this, weak_alive, bus, adapter_guid, if_index, is_wifi, dhcp, dns1, dns2, is_en]() {
+        bool uac_cancelled = false;
+        std::wstring err;
+        const bool ok = os::ApplyAdapterDnsConfig(
+            if_index, dhcp, dns1, dns2, uac_cancelled, err, is_en);
+        os::AdapterNetDetails refreshed{};
+        if (ok) {
+            ::Sleep(300);
+            refreshed = os::QueryAdapterNetDetails(adapter_guid);
+        }
+        bus->PostCallbackToMainThread(
+            [this, weak_alive, adapter_guid, ok, uac_cancelled, err = std::move(err),
+             refreshed = std::move(refreshed), is_wifi]() mutable {
+                auto guard = weak_alive.lock();
+                if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                net_edit_busy_ = false;
+                if (ok) {
+                    if (refreshed.valid && expanded_adapter_guid_ == adapter_guid) {
+                        expanded_adapter_details_ = std::move(refreshed);
+                        adapter_details_queried_guid_ = adapter_guid;
+                    }
+                    if (root_widget_) root_widget_->ExitNetIpDnsEditMode(false);
+                    if (ctx_.radioService != nullptr) {
+                        ctx_.radioService->RequestRefreshAsync();
+                        if (is_wifi) ctx_.radioService->RefreshConnectionDetailsAsync();
+                    }
+                    ShowToastInfo(std::wstring(TrZhEn(L"DNS 设置已应用", L"DNS settings saved")));
+                } else if (!uac_cancelled) {
+                    const std::wstring msg = !err.empty()
+                        ? std::move(err)
+                        : std::wstring(TrZhEn(L"应用 DNS 设置失败", L"Failed to apply DNS settings"));
+                    if (net_edit_mode_ == NetEditMode::Dns && net_edit_adapter_guid_ == adapter_guid &&
+                        is_visible_ && active_tab_ == NavTab::Network) {
+                        net_edit_error_ = msg;
+                    } else {
+                        ShowToastWarning(msg);
+                    }
+                }
+                if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                    active_tab_ == NavTab::Network && root_widget_) {
+                    root_widget_->RebuildRows();
+                }
+            });
+    }).detach();
+}
+
+void SettingsDialogWindow::RefreshVpnEntriesAsync() {
+    if (ctx_.eventBus == nullptr) {
+        return;
+    }
+    vpn_loaded_ = true;
+    const uint64_t req_seq = ++vpn_query_seq_;
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    std::thread([this, weak_alive, bus, req_seq]() {
+        auto entries = os::QueryVpnEntries();
+        bus->PostCallbackToMainThread([this, weak_alive, req_seq, entries = std::move(entries)]() mutable {
+            auto guard = weak_alive.lock();
+            if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (req_seq != vpn_query_seq_) {
+                return;
+            }
+            if (vpn_entries_ != entries) {
+                vpn_entries_ = std::move(entries);
+                if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                    active_tab_ == NavTab::Network && root_widget_) {
+                    root_widget_->RebuildRows();
+                }
+            }
+        });
+    }).detach();
+}
+
+void SettingsDialogWindow::RequestToggleVpnConnection(
+    const std::wstring& entry_name,
+    const std::wstring& pbk_path,
+    bool connect) {
+    if (entry_name.empty() || !vpn_busy_name_.empty() || ctx_.eventBus == nullptr) {
+        return;
+    }
+    vpn_busy_name_ = entry_name;
+    vpn_busy_connecting_ = connect;
+    if (root_widget_) root_widget_->RebuildRows();
+
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    const HWND owner_hwnd = GetHwnd();
+    const bool is_en = I18n::IsEnglish();
+    std::thread([this, weak_alive, bus, entry_name, pbk_path, connect, owner_hwnd, is_en]() {
+        std::wstring err;
+        const bool ok = connect
+            ? os::ConnectVpnEntry(entry_name, pbk_path, owner_hwnd, err, is_en)
+            : os::DisconnectVpnEntry(entry_name, err, is_en, pbk_path);
+        auto entries = os::QueryVpnEntries();
+        bus->PostCallbackToMainThread(
+            [this, weak_alive, entry_name, connect, ok, err = std::move(err),
+             entries = std::move(entries)]() mutable {
+                auto guard = weak_alive.lock();
+                if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (vpn_busy_name_ == entry_name) {
+                    vpn_busy_name_.clear();
+                }
+                ++vpn_query_seq_;
+                vpn_entries_ = std::move(entries);
+                if (!ok && !err.empty()) {
+                    ShowToastWarning(std::move(err));
+                } else if (ok) {
+                    ShowToastInfo(connect
+                        ? std::wstring(TrZhEn(L"VPN 已连接", L"VPN connected"))
+                        : std::wstring(TrZhEn(L"VPN 已断开", L"VPN disconnected")));
+                }
+                if (ctx_.radioService != nullptr) {
+                    ctx_.radioService->RequestRefreshAsync();
+                }
+                if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                    active_tab_ == NavTab::Network && root_widget_) {
+                    root_widget_->RebuildRows();
+                }
+            });
+    }).detach();
+}
+
+void SettingsDialogWindow::RequestCreateVpnEntry(const os::VpnCreateRequest& req) {
+    if (vpn_create_busy_ || ctx_.eventBus == nullptr) {
+        return;
+    }
+    vpn_create_busy_ = true;
+    vpn_add_error_.clear();
+    if (root_widget_) root_widget_->RebuildRows();
+
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    const bool is_en = I18n::IsEnglish();
+    std::thread([this, weak_alive, bus, req, is_en]() {
+        std::wstring err;
+        const bool ok = os::CreateVpnEntry(req, err, is_en);
+        auto entries = ok ? os::QueryVpnEntries() : std::vector<os::VpnEntry>{};
+        bus->PostCallbackToMainThread(
+            [this, weak_alive, ok, err = std::move(err), entries = std::move(entries)]() mutable {
+                auto guard = weak_alive.lock();
+                if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                vpn_create_busy_ = false;
+                if (ok) {
+                    ++vpn_query_seq_;
+                    vpn_entries_ = std::move(entries);
+                    if (root_widget_) root_widget_->ExitVpnAddMode(false);
+                    ShowToastInfo(std::wstring(TrZhEn(L"已添加 VPN 连接", L"VPN connection added")));
+                } else {
+                    const std::wstring msg = !err.empty()
+                        ? std::move(err)
+                        : std::wstring(TrZhEn(L"添加 VPN 失败", L"Failed to add VPN"));
+                    if (vpn_adding_ && is_visible_ && active_tab_ == NavTab::Network) {
+                        vpn_add_error_ = msg;
+                    } else {
+                        ShowToastWarning(msg);
+                    }
+                }
+                if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                    active_tab_ == NavTab::Network && root_widget_) {
+                    root_widget_->RebuildRows();
+                }
+            });
+    }).detach();
+}
+
+void SettingsDialogWindow::ExecuteConfirmedVpnDelete() {
+    const std::wstring name = vpn_pending_delete_name_;
+    const std::wstring pbk = vpn_pending_delete_pbk_;
+    vpn_pending_delete_name_.clear();
+    vpn_pending_delete_pbk_.clear();
+    if (root_widget_) {
+        root_widget_->CloseActiveModal();
+    }
+    if (name.empty() || ctx_.eventBus == nullptr) {
+        return;
+    }
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    const bool is_en = I18n::IsEnglish();
+    std::thread([this, weak_alive, bus, name, pbk, is_en]() {
+        bool uac_cancelled = false;
+        std::wstring err;
+        const bool ok = os::DeleteVpnEntry(name, pbk, uac_cancelled, err, is_en);
+        auto entries = os::QueryVpnEntries();
+        bus->PostCallbackToMainThread(
+            [this, weak_alive, ok, uac_cancelled, err = std::move(err), entries = std::move(entries)]() mutable {
+                auto guard = weak_alive.lock();
+                if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                ++vpn_query_seq_;
+                vpn_entries_ = std::move(entries);
+                if (ok) {
+                    ShowToastInfo(std::wstring(TrZhEn(L"已删除 VPN 连接", L"VPN connection deleted")));
+                } else if (!uac_cancelled) {
+                    ShowToastWarning(!err.empty()
+                        ? std::move(err)
+                        : std::wstring(TrZhEn(L"删除 VPN 连接失败", L"Failed to delete VPN connection")));
+                }
+                if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                    active_tab_ == NavTab::Network && root_widget_) {
+                    root_widget_->RebuildRows();
+                }
+            });
+    }).detach();
+}
+
+void SettingsDialogWindow::RequestOpenVpnProperties(
+    const std::wstring& entry_name,
+    const std::wstring& pbk_path) {
+    if (vpn_props_busy_ || entry_name.empty() || ctx_.eventBus == nullptr) {
+        return;
+    }
+    vpn_props_busy_ = true;
+    if (root_widget_) root_widget_->RebuildRows();
+
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    const HWND owner_hwnd = GetHwnd();
+    std::thread([this, weak_alive, bus, entry_name, pbk_path, owner_hwnd]() {
+        (void)os::OpenVpnPropertiesDialog(owner_hwnd, entry_name, pbk_path);
+        auto entries = os::QueryVpnEntries();
+        bus->PostCallbackToMainThread([this, weak_alive, entries = std::move(entries)]() mutable {
+            auto guard = weak_alive.lock();
+            if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            vpn_props_busy_ = false;
+            ++vpn_query_seq_;
+            vpn_entries_ = std::move(entries);
+            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                active_tab_ == NavTab::Network && root_widget_) {
+                root_widget_->RebuildRows();
+            }
+        });
+    }).detach();
+}
+
+void SettingsDialogWindow::RequestFlushDnsCache() {
+    std::wstring err;
+    if (os::FlushDnsResolverCache(err, I18n::IsEnglish())) {
+        ShowToastInfo(std::wstring(TrZhEn(L"已清除 DNS 缓存", L"DNS cache flushed")));
+    } else {
+        ShowToastWarning(!err.empty()
+            ? std::move(err)
+            : std::wstring(TrZhEn(L"清除 DNS 缓存失败", L"Failed to flush DNS cache")));
+    }
+}
+
+void SettingsDialogWindow::ExecuteConfirmedNetResetStack() {
+    if (root_widget_) {
+        root_widget_->CloseActiveModal();
+    }
+    if (net_reset_busy_ || ctx_.eventBus == nullptr) {
+        return;
+    }
+    net_reset_busy_ = true;
+    if (root_widget_) root_widget_->RebuildRows();
+
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    const bool is_en = I18n::IsEnglish();
+    std::thread([this, weak_alive, bus, is_en]() {
+        bool uac_cancelled = false;
+        std::wstring err;
+        const bool ok = os::ResetNetworkStack(uac_cancelled, err, is_en);
+        bus->PostCallbackToMainThread([this, weak_alive, ok, uac_cancelled, err = std::move(err)]() mutable {
+            auto guard = weak_alive.lock();
+            if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            net_reset_busy_ = false;
+            if (ok) {
+                ShowToastInfo(std::wstring(TrZhEn(
+                    L"网络协议栈已重置，建议重启生效",
+                    L"Network stack reset; restart recommended")));
+            } else if (!uac_cancelled) {
+                ShowToastWarning(!err.empty()
+                    ? std::move(err)
+                    : std::wstring(TrZhEn(L"重置网络协议栈失败", L"Failed to reset network stack")));
+            }
+            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                active_tab_ == NavTab::Network && root_widget_) {
+                root_widget_->RebuildRows();
+            }
+        });
+    }).detach();
+}
+
+void SettingsDialogWindow::ExecuteConfirmedNetResetFull() {
+    if (root_widget_) {
+        root_widget_->CloseActiveModal();
+    }
+    if (net_reset_busy_ || ctx_.eventBus == nullptr) {
+        return;
+    }
+    net_reset_busy_ = true;
+    if (root_widget_) root_widget_->RebuildRows();
+
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    const bool is_en = I18n::IsEnglish();
+    std::thread([this, weak_alive, bus, is_en]() {
+        bool uac_cancelled = false;
+        std::wstring err;
+        const bool ok = os::ResetNetworkFull(uac_cancelled, err, is_en);
+        bus->PostCallbackToMainThread([this, weak_alive, ok, uac_cancelled, err = std::move(err)]() mutable {
+            auto guard = weak_alive.lock();
+            if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            net_reset_busy_ = false;
+            if (ok) {
+                if (is_visible_ && mode_ == DialogMode::FullSettings && root_widget_) {
+                    active_modal_ = OverlayModalKind::NetRebootConfirm;
+                    root_widget_->SetColorPickerInputsVisible(false);
+                    root_widget_->ArrangeHotspotEditInputs();
+                    root_widget_->RebuildRows();
+                    root_widget_->RequestFocus();
+                    root_widget_->Invalidate();
+                } else {
+                    ShowToastInfo(std::wstring(TrZhEn(
+                        L"网络重置已完成，请重启电脑",
+                        L"Network reset complete; please restart")));
+                }
+                return;
+            } else if (!uac_cancelled) {
+                ShowToastWarning(!err.empty()
+                    ? std::move(err)
+                    : std::wstring(TrZhEn(L"网络重置失败", L"Network reset failed")));
+            }
+            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                active_tab_ == NavTab::Network && root_widget_) {
+                root_widget_->RebuildRows();
+            }
+        });
+    }).detach();
+}
+
+void SettingsDialogWindow::ExecuteConfirmedNetReboot() {
+    if (root_widget_) {
+        root_widget_->CloseActiveModal();
+    }
+    HideDialog(true);
+    (void)os::PowerAndSession::RestartSystem(false);
+}
+
+void SettingsDialogWindow::OpenProductKeyModal() {
+    if (!root_widget_ || product_key_installing_) {
+        return;
+    }
+    root_widget_->OpenTextPromptModal(OverlayModalKind::ProductKeyPrompt, L"", 29);
+}
+
+void SettingsDialogWindow::CommitProductKeyFromModal(const std::wstring& key_text) {
+    if (product_key_installing_) {
+        return;
+    }
+    std::wstring formatted;
+    std::wstring reason;
+    if (!os::ValidateProductKey(key_text, formatted, reason, I18n::IsEnglish())) {
+        prompt_modal_error_ = std::move(reason);
+        if (root_widget_) {
+            root_widget_->Invalidate();
+        }
+        return;
+    }
+
+    if (root_widget_) {
+        root_widget_->CloseActiveModal();
+    }
+
+    product_key_installing_ = true;
+    if (root_widget_) {
+        root_widget_->RebuildRows();
+    }
+
+    const bool is_english = I18n::IsEnglish();
+    if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+        std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+        auto* bus = ctx_.eventBus;
+        ctx_.threadPool->SubmitMta([this, weak_alive, bus, formatted, is_english]() {
+            std::wstring msg;
+            bool cancelled = false;
+            const bool ok = os::InstallWindowsProductKey(formatted, msg, cancelled, is_english);
+            os::WindowsActivationSnapshot refreshed = ok
+                ? os::QueryWindowsActivationSnapshot()
+                : os::WindowsActivationSnapshot{};
+            bus->PostCallbackToMainThread(
+                [this, weak_alive, ok, cancelled, msg = std::move(msg), refreshed = std::move(refreshed)]() mutable {
+                    auto guard = weak_alive.lock();
+                    if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    product_key_installing_ = false;
+                    if (ok) {
+                        activation_snapshot_ = std::move(refreshed);
+                        ShowToastInfo(std::move(msg));
+                    } else if (!cancelled) {
+                        ShowToastWarning(std::move(msg));
+                    }
+                    if (is_visible_ && root_widget_) {
+                        root_widget_->RebuildRows();
+                    }
+                });
+        });
+    } else {
+        std::wstring msg;
+        bool cancelled = false;
+        const bool ok = os::InstallWindowsProductKey(formatted, msg, cancelled, is_english);
+        product_key_installing_ = false;
+        if (ok) {
+            activation_snapshot_ = os::QueryWindowsActivationSnapshot();
+            ShowToastInfo(std::move(msg));
+        } else if (!cancelled) {
+            ShowToastWarning(std::move(msg));
+        }
+        if (root_widget_) {
+            root_widget_->RebuildRows();
+        }
+    }
+}
+
+void SettingsDialogWindow::CopyDeviceSpecsToClipboard() {
+    const std::wstring text = os::FormatDeviceSpecsText(device_about_, I18n::IsEnglish());
+    if (text.empty()) {
+        return;
+    }
+    if (::OpenClipboard(GetHwnd()) != FALSE) {
+        ::EmptyClipboard();
+        const size_t bytes = (text.size() + 1u) * sizeof(wchar_t);
+        if (HGLOBAL hmem = ::GlobalAlloc(GMEM_MOVEABLE, bytes); hmem != nullptr) {
+            if (void* dst = ::GlobalLock(hmem); dst != nullptr) {
+                std::memcpy(dst, text.c_str(), bytes);
+                ::GlobalUnlock(hmem);
+            }
+            if (::SetClipboardData(CF_UNICODETEXT, hmem) == nullptr) {
+                ::GlobalFree(hmem);
+            }
+        }
+        ::CloseClipboard();
+        ShowToastInfo(std::wstring(TrZhEn(
+            L"已复制设备规格到剪贴板", L"Device specs copied to clipboard")));
     }
 }
 
@@ -11796,7 +23164,6 @@ void SettingsDialogWindow::OpenConfigFolderInFileManager() {
     nav.folderOrVirtualPath = ctx_.configCenter->GetConfigDir().wstring();
     nav.forceNewWindow = false;
     nav.openInNewTab = true;
-    HideDialog(true);
     ctx_.eventBus->Publish(nav);
 }
 
@@ -11812,7 +23179,6 @@ void SettingsDialogWindow::OpenLogsFolderInFileManager() {
     nav.folderOrVirtualPath = logs_dir;
     nav.forceNewWindow = false;
     nav.openInNewTab = true;
-    HideDialog(true);
     ctx_.eventBus->Publish(nav);
 }
 
@@ -11947,7 +23313,7 @@ void SettingsDialogWindow::OnUpdateStateChanged(const UpdateSnapshot& snapshot) 
         snapshot.state != UpdateState::ReadyToDeploy) {
         active_modal_ = OverlayModalKind::None;
     }
-    if (is_visible_ && mode_ == DialogMode::FullSettings && active_tab_ == NavTab::System && root_widget_) {
+    if (is_visible_ && mode_ == DialogMode::FullSettings && active_tab_ == NavTab::LiteShell && root_widget_) {
         root_widget_->RebuildRows();
         if (surface_.IsValid() && !in_paint_) {
             ScopedFlagGuard paint_guard(in_paint_);
@@ -11961,8 +23327,8 @@ void SettingsDialogWindow::StartEnhancedOcrDownload() {
     auto& mgr = os::OcrModelManager::Instance();
     if (!mgr.IsRuntimeAvailable()) {
         ShowToastWarning(std::wstring(TrZhEn(
-            L"系统缺少 onnxruntime.dll，无法启用离线 OCR",
-            L"System onnxruntime.dll unavailable; cannot enable offline OCR")));
+            L"缺少运行组件，无法启用增强识别",
+            L"Required runtime is missing; cannot enable enhanced OCR")));
         return;
     }
 
@@ -12022,7 +23388,7 @@ void SettingsDialogWindow::OnOcrDownloadProgressMainThread(const os::OcrDownload
             L"Model download cancelled")));
     }
 
-    if (is_visible_ && mode_ == DialogMode::FullSettings && active_tab_ == NavTab::Launcher && root_widget_) {
+    if (is_visible_ && mode_ == DialogMode::FullSettings && active_tab_ == NavTab::LiteShell && root_widget_) {
         root_widget_->RebuildRows();
         if (surface_.IsValid() && !in_paint_) {
             ScopedFlagGuard paint_guard(in_paint_);
@@ -12132,7 +23498,7 @@ void SettingsDialogWindow::RefreshRecordingGpusAsync() {
                     recording_gpus_loaded_ = true;
                     recording_gpus_loading_ = false;
                     if (is_visible_ && mode_ == DialogMode::FullSettings &&
-                        active_tab_ == NavTab::Launcher && root_widget_) {
+                        active_tab_ == NavTab::LiteShell && root_widget_) {
                         root_widget_->RebuildRows();
                     }
                 });
@@ -12166,6 +23532,11 @@ void SettingsDialogWindow::RefreshDefenderStatusAsync() {
                     defender_status_ = std::move(snap);
                     defender_status_loaded_ = true;
                     defender_status_loading_ = false;
+                    if (!defender_prefs_draft_dirty_) {
+                        SyncDefenderPrefsDraftFromSnapshot();
+                    } else {
+                        defender_prefs_draft_dirty_ = HasDefenderPrefsDraftChanges();
+                    }
                     if (is_visible_ && mode_ == DialogMode::FullSettings &&
                         active_tab_ == NavTab::Security && root_widget_) {
                         root_widget_->RebuildRows();
@@ -12176,6 +23547,11 @@ void SettingsDialogWindow::RefreshDefenderStatusAsync() {
         defender_status_ = os::QueryDefenderStatusSnapshot();
         defender_status_loaded_ = true;
         defender_status_loading_ = false;
+        if (!defender_prefs_draft_dirty_) {
+            SyncDefenderPrefsDraftFromSnapshot();
+        } else {
+            defender_prefs_draft_dirty_ = HasDefenderPrefsDraftChanges();
+        }
     }
 }
 
@@ -12614,6 +23990,165 @@ void SettingsDialogWindow::SetDefenderPreferenceAsync(
     }
 }
 
+void SettingsDialogWindow::SyncDefenderPrefsDraftFromSnapshot() {
+    defender_prefs_draft_.disable_realtime_monitoring = defender_status_.disable_realtime_monitoring;
+    defender_prefs_draft_.disable_behavior_monitoring = defender_status_.disable_behavior_monitoring;
+    defender_prefs_draft_.disable_ioav_protection = defender_status_.disable_ioav_protection;
+    defender_prefs_draft_.disable_archive_scanning = defender_status_.disable_archive_scanning;
+    defender_prefs_draft_.disable_removable_drive_scanning = defender_status_.disable_removable_drive_scanning;
+    defender_prefs_draft_.maps_reporting = defender_status_.maps_reporting;
+    defender_prefs_draft_.submit_samples_consent = defender_status_.submit_samples_consent;
+    defender_prefs_draft_.pua_protection = defender_status_.pua_protection;
+    defender_prefs_draft_.controlled_folder_access = defender_status_.controlled_folder_access;
+    defender_prefs_draft_.network_protection = defender_status_.network_protection;
+    defender_prefs_draft_.scan_avg_cpu_load_factor = defender_status_.scan_avg_cpu_load_factor;
+    defender_prefs_draft_dirty_ = false;
+}
+
+std::vector<os::DefenderPreferenceChange> SettingsDialogWindow::CollectDefenderPrefsDraftChanges() const {
+    std::vector<os::DefenderPreferenceChange> changes;
+    if (!defender_status_.has_preferences) {
+        return changes;
+    }
+    const auto& st = defender_status_;
+    const auto& dr = defender_prefs_draft_;
+    if (!st.tamper_protected) {
+        if (dr.disable_realtime_monitoring != st.disable_realtime_monitoring) {
+            changes.push_back({L"DisableRealtimeMonitoring", dr.disable_realtime_monitoring ? 1 : 0});
+        }
+        if (dr.maps_reporting != st.maps_reporting) {
+            changes.push_back({L"MAPSReporting", static_cast<int32_t>(dr.maps_reporting)});
+        }
+        if (dr.submit_samples_consent != st.submit_samples_consent) {
+            changes.push_back({L"SubmitSamplesConsent", static_cast<int32_t>(dr.submit_samples_consent)});
+        }
+        if (dr.disable_behavior_monitoring != st.disable_behavior_monitoring) {
+            changes.push_back({L"DisableBehaviorMonitoring", dr.disable_behavior_monitoring ? 1 : 0});
+        }
+        if (dr.disable_ioav_protection != st.disable_ioav_protection) {
+            changes.push_back({L"DisableIOAVProtection", dr.disable_ioav_protection ? 1 : 0});
+        }
+    }
+    if (dr.pua_protection != st.pua_protection) {
+        changes.push_back({L"PUAProtection", static_cast<int32_t>(dr.pua_protection)});
+    }
+    if (dr.controlled_folder_access != st.controlled_folder_access) {
+        changes.push_back({L"EnableControlledFolderAccess", static_cast<int32_t>(dr.controlled_folder_access)});
+    }
+    if (dr.network_protection != st.network_protection) {
+        changes.push_back({L"EnableNetworkProtection", static_cast<int32_t>(dr.network_protection)});
+    }
+    if (dr.disable_archive_scanning != st.disable_archive_scanning) {
+        changes.push_back({L"DisableArchiveScanning", dr.disable_archive_scanning ? 1 : 0});
+    }
+    if (dr.disable_removable_drive_scanning != st.disable_removable_drive_scanning) {
+        changes.push_back({L"DisableRemovableDriveScanning", dr.disable_removable_drive_scanning ? 1 : 0});
+    }
+    if (dr.scan_avg_cpu_load_factor != st.scan_avg_cpu_load_factor) {
+        changes.push_back({L"ScanAvgCPULoadFactor", static_cast<int32_t>(dr.scan_avg_cpu_load_factor)});
+    }
+    return changes;
+}
+
+bool SettingsDialogWindow::HasDefenderPrefsDraftChanges() const noexcept {
+    try {
+        return !CollectDefenderPrefsDraftChanges().empty();
+    } catch (...) {
+        return false;
+    }
+}
+
+void SettingsDialogWindow::UpdateDefenderPrefsDraft(
+    const std::function<void(DefenderPrefsDraft&)>& mutator) {
+    if (defender_op_busy_ || !defender_status_.has_preferences) {
+        return;
+    }
+    if (!defender_prefs_draft_dirty_) {
+        SyncDefenderPrefsDraftFromSnapshot();
+    }
+    mutator(defender_prefs_draft_);
+    defender_prefs_draft_dirty_ = HasDefenderPrefsDraftChanges();
+    if (root_widget_ && active_tab_ == NavTab::Security) {
+        root_widget_->RebuildRows();
+    }
+}
+
+void SettingsDialogWindow::DiscardDefenderPrefsDraft() {
+    if (defender_op_busy_) {
+        return;
+    }
+    SyncDefenderPrefsDraftFromSnapshot();
+    if (root_widget_ && active_tab_ == NavTab::Security) {
+        root_widget_->RebuildRows();
+    }
+}
+
+void SettingsDialogWindow::ApplyDefenderPrefsBatchAsync(std::function<void()> on_applied) {
+    if (!os::IsDefenderAvailable() || defender_op_busy_ || !defender_prefs_draft_dirty_) {
+        return;
+    }
+    std::vector<os::DefenderPreferenceChange> changes = CollectDefenderPrefsDraftChanges();
+    if (changes.empty()) {
+        SyncDefenderPrefsDraftFromSnapshot();
+        if (on_applied) {
+            on_applied();
+            return;
+        }
+        if (root_widget_ && active_tab_ == NavTab::Security) {
+            root_widget_->RebuildRows();
+        }
+        return;
+    }
+    defender_op_busy_ = true;
+    defender_busy_label_ = std::wstring(TrZhEn(L"正在应用防护设置...", L"Applying protection settings..."));
+    if (root_widget_ && active_tab_ == NavTab::Security) {
+        root_widget_->RebuildRows();
+    }
+    if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+        std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+        auto* bus = ctx_.eventBus;
+        ctx_.threadPool->SubmitMta(
+            [this, weak_alive, bus, changes = std::move(changes), on_applied = std::move(on_applied)]() mutable {
+                os::DefenderOpResult res = os::SetDefenderPreferencesBatchElevated(changes);
+                os::DefenderStatusSnapshot snap = os::QueryDefenderStatusSnapshot();
+                bus->PostCallbackToMainThread(
+                    [this, weak_alive, res = std::move(res), snap = std::move(snap),
+                     on_applied = std::move(on_applied)]() mutable {
+                        auto guard = weak_alive.lock();
+                        if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                            return;
+                        }
+                        defender_op_busy_ = false;
+                        defender_busy_label_.clear();
+                        defender_status_ = std::move(snap);
+                        defender_status_loaded_ = true;
+                        if (res.ok) {
+                            SyncDefenderPrefsDraftFromSnapshot();
+                            if (on_applied) {
+                                on_applied();
+                                return;
+                            }
+                        } else {
+                            defender_prefs_draft_dirty_ = HasDefenderPrefsDraftChanges();
+                            if (res.tamper_blocked) {
+                                ShowToastWarning(std::wstring(TrZhEn(
+                                    L"系统篡改防护已阻止修改部分设置",
+                                    L"Some changes were blocked by Windows Tamper Protection")));
+                            } else if (!res.user_cancelled) {
+                                ShowToastWarning(std::wstring(TrZhEn(
+                                    L"防护设置应用失败",
+                                    L"Failed to apply protection settings")));
+                            }
+                        }
+                        if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                            active_tab_ == NavTab::Security && root_widget_) {
+                            root_widget_->RebuildRows();
+                        }
+                    });
+            });
+    }
+}
+
 void SettingsDialogWindow::DismissSecurityHealthAlertAsync(
     os::SecurityHealthPillar pillar,
     uint32_t status_code) {
@@ -12676,7 +24211,6 @@ void SettingsDialogWindow::DismissSecurityHealthAlertAsync(
 }
 
 void SettingsDialogWindow::LaunchWindowsFirewallCpl() {
-    HideDialog(true);
     os::LaunchRequest req{};
     req.target = L"control.exe";
     req.arguments = L"firewall.cpl";
@@ -12861,10 +24395,23 @@ void SettingsDialogWindow::SetWindowsUpdateUxPrefAsync(
     if (wu_op_busy_ || wu_installing_) {
         return;
     }
-    wu_op_busy_ = true;
+    // Optimistically reflect UX preference in local snapshot before graying/writing,
+    // so non-admin HKLM UX\Settings toggles respond immediately without a grey flash.
+    if (::_wcsicmp(pref_key.c_str(), L"continuous_innovation") == 0) {
+        wu_policy_.continuous_innovation_opted_in = (v1 != 0);
+    } else if (::_wcsicmp(pref_key.c_str(), L"restart_notify") == 0) {
+        wu_policy_.restart_notifications_allowed = (v1 != 0);
+    } else if (::_wcsicmp(pref_key.c_str(), L"smart_active_hours") == 0) {
+        wu_policy_.smart_active_hours = (v1 != 0);
+    } else if (::_wcsicmp(pref_key.c_str(), L"active_hours") == 0) {
+        wu_policy_.active_hours_start = std::clamp(v1, 0, 23);
+        wu_policy_.active_hours_end = std::clamp(v2, 0, 23);
+        wu_policy_.smart_active_hours = false;
+    }
     if (root_widget_ && active_tab_ == NavTab::WindowsUpdate) {
         root_widget_->RebuildRows();
     }
+    wu_op_busy_ = true;
     if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
         std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
         auto* bus = ctx_.eventBus;
@@ -12894,6 +24441,8 @@ void SettingsDialogWindow::SetWindowsUpdateUxPrefAsync(
                         }
                     });
             });
+    } else {
+        wu_op_busy_ = false;
     }
 }
 
@@ -13003,25 +24552,63 @@ void SettingsDialogWindow::ApplyWindowsUpdatePolicyBatchAsync(std::function<void
 }
 
 void SettingsDialogWindow::SwitchNavTabImmediate(NavTab next_tab) {
+    if (next_tab == NavTab::Launcher) {
+        next_tab = NavTab::LiteShell;
+    }
     if (active_tab_ == next_tab) {
         return;
     }
-    active_tab_ = next_tab;
-    if (next_tab == NavTab::Launcher) {
-        if (!recording_gpus_loaded_ && !recording_gpus_loading_) {
-            RefreshRecordingGpusAsync();
+    if (active_tab_ == NavTab::Network && root_widget_) {
+        if (wifi_connect_mode_ != WifiConnectMode::None) {
+            root_widget_->ExitWifiConnectMode(false);
         }
+        if (hotspot_editing_) {
+            root_widget_->ExitHotspotEditMode(false);
+        }
+        if (net_edit_mode_ != NetEditMode::None && !net_edit_busy_) {
+            root_widget_->ExitNetIpDnsEditMode(false);
+        }
+        if (vpn_adding_ && !vpn_create_busy_) {
+            root_widget_->ExitVpnAddMode(false);
+        }
+    }
+    active_tab_ = next_tab;
+    SetRadioFullModeHold(is_visible_ && mode_ == DialogMode::FullSettings && next_tab == NavTab::Network);
+    if (next_tab == NavTab::Personalization) {
+        RefreshLockScreenInfo();
+        EnsurePersonalizationWallpapersLoaded(true);
+        EnsurePersonalizationLockScreenLoaded(true);
     } else if (next_tab == NavTab::Display) {
         RefreshDisplaySnapshots();
+        RefreshSystemAndPowerSnapshots();
+        RefreshStorageOverviewAsync();
+    } else if (next_tab == NavTab::Devices) {
         RefreshHardwareSnapshots();
+        EnsureBluetoothLoaded();
+    } else if (next_tab == NavTab::Network) {
+        RefreshProxySnapshot();
+        EnsureRadioNetworkLoaded();
+        RefreshVpnEntriesAsync();
+    } else if (next_tab == NavTab::TimeAndLanguage) {
+        RefreshDateTimeSnapshot();
+        RefreshInputSnapshot();
     } else if (next_tab == NavTab::Security) {
         RefreshDefenderStatusAsync();
     } else if (next_tab == NavTab::WindowsUpdate) {
         RefreshWindowsUpdateSnapshotAsync(false);
-    } else if (next_tab == NavTab::System) {
-        RefreshSystemAndPowerSnapshots();
+    } else if (next_tab == NavTab::About) {
+        RefreshDeviceAboutSnapshot();
+        if (!activation_loading_ &&
+            (!activation_snapshot_.queried || !activation_snapshot_.query_succeeded ||
+             activation_snapshot_.status != os::WindowsLicenseStatus::Licensed)) {
+            RefreshWindowsActivationAsync();
+        }
+    } else if (next_tab == NavTab::LiteShell) {
         if (update_service_ != nullptr) {
             update_snapshot_ = update_service_->GetSnapshot();
+        }
+        if (!recording_gpus_loaded_ && !recording_gpus_loading_) {
+            RefreshRecordingGpusAsync();
         }
     }
     if (root_widget_) {
@@ -13032,6 +24619,49 @@ void SettingsDialogWindow::SwitchNavTabImmediate(NavTab next_tab) {
 
 void SettingsDialogWindow::RequestSwitchNavTab(NavTab next_tab) {
     if (active_tab_ == next_tab || browse_modal_open_) {
+        return;
+    }
+    if (mode_ == DialogMode::FullSettings &&
+        active_tab_ == NavTab::Security &&
+        defender_prefs_draft_dirty_ &&
+        !defender_op_busy_ &&
+        ui::MessageDialogWindow::IsInitialized()) {
+        auto alive = alive_token_;
+        ui::MessageDialogRequest req{};
+        req.owner_hwnd = is_visible_ ? GetHwnd() : nullptr;
+        req.tone = ui::MessageDialogTone::Warning;
+        req.title = std::wstring(TrZhEn(L"有未应用的防护设置", L"Unapplied protection settings"));
+        req.message = std::wstring(TrZhEn(
+            L"「防护设置」中有尚未应用的更改，是否立即应用（需要管理员权限）？",
+            L"You have unapplied changes in Protection settings. Apply them now (requires administrator permission)?"));
+        req.buttons.push_back(ui::MessageDialogButton{
+            3, std::wstring(TrZhEn(L"取消", L"Cancel")), ui::MessageDialogButtonStyle::Secondary});
+        req.buttons.push_back(ui::MessageDialogButton{
+            2, std::wstring(TrZhEn(L"放弃更改", L"Discard")), ui::MessageDialogButtonStyle::Secondary});
+        req.buttons.push_back(ui::MessageDialogButton{
+            1, std::wstring(TrZhEn(L"应用", L"Apply")), ui::MessageDialogButtonStyle::Primary});
+        req.default_button_id = 1;
+        req.cancel_button_id = 3;
+
+        ui::MessageDialogResult mr{};
+        {
+            ScopedFlagGuard modal_guard(browse_modal_open_);
+            mr = ui::MessageDialogWindow::ShowModal(req);
+        }
+        if (!alive || !alive->alive.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (mr.button_id == 1) {
+            ApplyDefenderPrefsBatchAsync([this, next_tab]() {
+                SwitchNavTabImmediate(next_tab);
+            });
+            return;
+        }
+        if (mr.button_id == 2) {
+            SyncDefenderPrefsDraftFromSnapshot();
+            SwitchNavTabImmediate(next_tab);
+            return;
+        }
         return;
     }
     if (mode_ == DialogMode::FullSettings &&
@@ -13083,6 +24713,48 @@ void SettingsDialogWindow::RequestSwitchNavTab(NavTab next_tab) {
 
 void SettingsDialogWindow::RequestCloseWithUnsavedCheck() {
     if (browse_modal_open_) {
+        return;
+    }
+    if (mode_ == DialogMode::FullSettings &&
+        defender_prefs_draft_dirty_ &&
+        !defender_op_busy_ &&
+        ui::MessageDialogWindow::IsInitialized()) {
+        auto alive = alive_token_;
+        ui::MessageDialogRequest req{};
+        req.owner_hwnd = is_visible_ ? GetHwnd() : nullptr;
+        req.tone = ui::MessageDialogTone::Warning;
+        req.title = std::wstring(TrZhEn(L"有未应用的防护设置", L"Unapplied protection settings"));
+        req.message = std::wstring(TrZhEn(
+            L"「防护设置」中有尚未应用的更改，关闭前是否立即应用（需要管理员权限）？",
+            L"You have unapplied changes in Protection settings. Apply them before closing (requires administrator permission)?"));
+        req.buttons.push_back(ui::MessageDialogButton{
+            3, std::wstring(TrZhEn(L"取消", L"Cancel")), ui::MessageDialogButtonStyle::Secondary});
+        req.buttons.push_back(ui::MessageDialogButton{
+            2, std::wstring(TrZhEn(L"放弃并关闭", L"Discard & close")), ui::MessageDialogButtonStyle::Secondary});
+        req.buttons.push_back(ui::MessageDialogButton{
+            1, std::wstring(TrZhEn(L"应用并关闭", L"Apply & close")), ui::MessageDialogButtonStyle::Primary});
+        req.default_button_id = 1;
+        req.cancel_button_id = 3;
+
+        ui::MessageDialogResult mr{};
+        {
+            ScopedFlagGuard modal_guard(browse_modal_open_);
+            mr = ui::MessageDialogWindow::ShowModal(req);
+        }
+        if (!alive || !alive->alive.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (mr.button_id == 1) {
+            ApplyDefenderPrefsBatchAsync([this]() {
+                HideDialog(true);
+            });
+            return;
+        }
+        if (mr.button_id == 2) {
+            SyncDefenderPrefsDraftFromSnapshot();
+            HideDialog(true);
+            return;
+        }
         return;
     }
     if (mode_ == DialogMode::FullSettings &&

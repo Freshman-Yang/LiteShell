@@ -47,6 +47,13 @@ namespace {
             group.pinned_item.args.empty());
 }
 
+[[nodiscard]] bool IsSettingsGroup(const TaskbarAppGroup& group) noexcept {
+    return EqualsCaseInsensitiveAsciiW(group.aumid, kSettingsAumid) ||
+           EqualsCaseInsensitiveAsciiW(group.pinned_item.aumid, kSettingsAumid) ||
+           EqualsCaseInsensitiveAsciiW(group.pinned_item.target, kSettingsTargetUri) ||
+           EqualsCaseInsensitiveAsciiW(group.exe_or_target_path, kSettingsTargetUri);
+}
+
 } // namespace
 
 AppButtonsStripView::AppButtonsStripView() {
@@ -777,6 +784,16 @@ void AppButtonsStripView::LaunchGroupNewInstance(const TaskbarAppGroup& group) {
     }
 
     const bool is_control_panel_group = IsControlPanelGroup(group);
+    const bool is_settings_group = IsSettingsGroup(group);
+
+    if (is_settings_group && ctx_.eventBus) {
+        events::RequestToggleFlyoutEvent ev{};
+        ev.target = events::FlyoutKind::SettingsDialog;
+        ev.mode = events::FlyoutToggleMode::OpenOnly;
+        ev.anchorMonitor = monitor_;
+        ctx_.eventBus->Publish(ev);
+        return;
+    }
 
     const bool is_file_manager_group =
         (group.aumid == kFileManagerAumid) ||
@@ -1278,6 +1295,7 @@ ID2D1Bitmap1* AppButtonsStripView::ResolveGroupIconBitmap(
         (group.pinned_item.aumid == kFileManagerAumid) ||
         (group.pinned_item.id == "builtin-filemgr");
     const bool is_control_panel_group = IsControlPanelGroup(group);
+    const bool is_settings_group = IsSettingsGroup(group);
     const bool skip_stale_control_panel_cache =
         is_control_panel_group && IsExplorerBinaryTarget(group.pinned_item.target);
 
@@ -1311,7 +1329,7 @@ ID2D1Bitmap1* AppButtonsStripView::ResolveGroupIconBitmap(
     // 2. High-DPI IconExtractionPipeline (EXE / .lnk / UWP AUMID) into Pinned Pool
     if (ctx_.iconPipeline &&
         (!group.exe_or_target_path.empty() || !group.aumid.empty() ||
-         is_file_manager_group || is_control_panel_group)) {
+         is_file_manager_group || is_control_panel_group || is_settings_group)) {
         shell_view::IconExtractionRequest req{};
         if (is_file_manager_group) {
             wchar_t win_dir[MAX_PATH]{};
@@ -1322,6 +1340,9 @@ ID2D1Bitmap1* AppButtonsStripView::ResolveGroupIconBitmap(
             req.is_uwp_aumid = false;
         } else if (is_control_panel_group) {
             req.path_or_aumid = std::wstring(shell_view::kVirtualPathControlPanel);
+            req.is_uwp_aumid = false;
+        } else if (is_settings_group) {
+            req.path_or_aumid = kSettingsAumid;
             req.is_uwp_aumid = false;
         } else {
             req.path_or_aumid = !group.aumid.empty() && group.is_uwp
@@ -1716,8 +1737,11 @@ void AppButtonsStripView::DrawAppSlotButton(
     } else {
         const bool is_folder_like =
             (group.pinned_item.type == "folder" || group.aumid == kFileManagerAumid);
+        const bool is_settings_like = IsSettingsGroup(group);
         const core::FluentIconGlyph fallback =
-            is_folder_like ? core::FluentIconGlyph::Folder : core::FluentIconGlyph::AppWindow;
+            is_settings_like
+                ? core::FluentIconGlyph::Settings
+                : (is_folder_like ? core::FluentIconGlyph::Folder : core::FluentIconGlyph::AppWindow);
         const core::ThemeBrushRole fallback_role =
             is_folder_like ? core::ThemeBrushRole::Warning : core::ThemeBrushRole::TextPrimary;
         ctx.brushes->DrawIconGlyph(

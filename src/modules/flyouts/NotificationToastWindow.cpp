@@ -1408,7 +1408,7 @@ std::optional<LRESULT> NotificationToastWindow::HandleMessage(
                             events::RequestToggleFlyoutEvent open_ev{};
                             open_ev.target = events::FlyoutKind::SettingsDialog;
                             open_ev.mode = events::FlyoutToggleMode::OpenOnly;
-                            open_ev.settingsTab = events::SettingsTargetTab::System;
+                            open_ev.settingsTab = events::SettingsTargetTab::LiteShell;
                             open_ev.scrollToBottom = true;
                             ctx_.eventBus->Publish(open_ev);
                         }

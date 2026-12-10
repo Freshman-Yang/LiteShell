@@ -1936,6 +1936,9 @@ private:
         const bool is_folder = (item.type == "folder");
         const std::wstring expanded_target = os::ProcessLauncher::ExpandEnvStrings(item.target);
         const bool is_control_panel = shell_view::IsControlPanelVirtualPath(item.target);
+        const bool is_inproc_settings =
+            EqualsCaseInsensitiveAsciiW(item.aumid, kSettingsAumid) ||
+            EqualsCaseInsensitiveAsciiW(item.target, kSettingsTargetUri);
         const bool is_this_pc =
             EqualsCaseInsensitiveAsciiW(item.target, shell_view::kVirtualPathThisPc) ||
             EqualsCaseInsensitiveAsciiW(item.target, shell_view::kClsidThisPc);
@@ -1949,13 +1952,15 @@ private:
         const bool has_filesystem_path =
             (is_win32_app || is_folder) &&
             !is_control_panel &&
+            !is_inproc_settings &&
             (IsDriveLetterPath(expanded_target) || expanded_target.starts_with(L"\\\\"));
 
         const bool is_exe_target =
-            is_win32_app && !is_control_panel && EndsWithExtIgnoreCase(expanded_target, L".exe");
+            is_win32_app && !is_control_panel && !is_inproc_settings &&
+            EndsWithExtIgnoreCase(expanded_target, L".exe");
 
         const bool is_elevatable_exe =
-            is_win32_app && !is_control_panel &&
+            is_win32_app && !is_control_panel && !is_inproc_settings &&
             (is_exe_target ||
              EndsWithExtIgnoreCase(expanded_target, L".msi") ||
              EndsWithExtIgnoreCase(expanded_target, L".bat") ||
@@ -1971,9 +1976,11 @@ private:
         const bool is_pinned_on_taskbar =
             (ctx_.pinnedMgr != nullptr) &&
             (ctx_.pinnedMgr->IsPinned(events::PinTargetArea::Taskbar, id_wide) ||
-             ctx_.pinnedMgr->IsPinned(events::PinTargetArea::Taskbar, pin_lookup_key));
+             ctx_.pinnedMgr->IsPinned(events::PinTargetArea::Taskbar, pin_lookup_key) ||
+             (!item.aumid.empty() &&
+              ctx_.pinnedMgr->IsPinned(events::PinTargetArea::Taskbar, item.aumid)));
         const bool can_pin_taskbar =
-            is_pinned_on_taskbar || is_uwp_app || is_exe_target || is_control_panel;
+            is_pinned_on_taskbar || is_uwp_app || is_exe_target || is_control_panel || is_inproc_settings;
 
         const bool has_properties =
             has_filesystem_path || is_uwp_app || is_virtual_properties_folder || is_this_pc;

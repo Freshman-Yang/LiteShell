@@ -100,6 +100,31 @@ constexpr GUID kGuidSleepSubgroup = {
 constexpr GUID kGuidStandbyTimeout = {
     0x29F6C1DBu, 0x86DAu, 0x48C5u, {0x9Fu, 0xDBu, 0xF2u, 0xB6u, 0x7Bu, 0x1Fu, 0x44u, 0xDAu}
 };
+constexpr GUID kGuidSystemButtonsSubgroup = {
+    0x4F971E89u, 0xEEBDu, 0x4455u, {0xA8u, 0xDEu, 0x9Eu, 0x59u, 0x04u, 0x0Eu, 0x73u, 0x47u}
+};
+constexpr GUID kGuidPowerButtonAction = {
+    0x7648EFA3u, 0xDD9Cu, 0x4E3Eu, {0xB5u, 0x66u, 0x50u, 0xF9u, 0x29u, 0x38u, 0x62u, 0x80u}
+};
+constexpr GUID kGuidNoSubgroup = {
+    0xFEA3413Eu, 0x7E05u, 0x4911u, {0x9Au, 0x71u, 0x70u, 0x03u, 0x31u, 0xF1u, 0xC2u, 0x94u}
+};
+constexpr GUID kGuidConsoleLock = {
+    0x0E796BDBu, 0x100Du, 0x47D6u, {0xA2u, 0xD5u, 0xF7u, 0xD2u, 0xDAu, 0xA5u, 0x1Fu, 0x51u}
+};
+constexpr GUID kGuidLidCloseAction = {
+    0x5CA83367u, 0x6E45u, 0x459Fu, {0xA2u, 0x7Bu, 0x47u, 0x6Bu, 0x1Du, 0x01u, 0xC9u, 0x36u}
+};
+
+[[nodiscard]] PowerButtonAction PowerButtonActionFromIndex(DWORD idx) noexcept {
+    switch (idx) {
+        case 0:  return PowerButtonAction::DoNothing;
+        case 1:  return PowerButtonAction::Sleep;
+        case 2:  return PowerButtonAction::Hibernate;
+        case 3:  return PowerButtonAction::ShutDown;
+        default: return PowerButtonAction::Sleep;
+    }
+}
 
 using PfnPowerGetEffectiveOverlayScheme = DWORD(WINAPI*)(GUID* EffectiveOverlayGuid);
 using PfnPowerGetActualOverlayScheme = DWORD(WINAPI*)(GUID* ActualOverlayGuid);
@@ -543,6 +568,22 @@ DisplayAdvancedInfo QueryDisplayAdvancedInfo(std::wstring_view gdi_device_name) 
         info.is_primary = (pos.x == 0 && pos.y == 0);
     }
 
+    // 0. Native Preferred Resolution (DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE)
+    {
+        DISPLAYCONFIG_TARGET_PREFERRED_MODE pref_mode{};
+        pref_mode.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE;
+        pref_mode.header.size = sizeof(pref_mode);
+        pref_mode.header.adapterId = path.targetInfo.adapterId;
+        pref_mode.header.id = path.targetInfo.id;
+        if (::DisplayConfigGetDeviceInfo(&pref_mode.header) == ERROR_SUCCESS &&
+            pref_mode.width > 0u && pref_mode.height > 0u) {
+            const bool is_rotated_90_270 =
+                (info.orientation == DMDO_90 || info.orientation == DMDO_270);
+            info.preferred_width = is_rotated_90_270 ? pref_mode.height : pref_mode.width;
+            info.preferred_height = is_rotated_90_270 ? pref_mode.width : pref_mode.height;
+        }
+    }
+
     // 1. DPI Scale (DisplayConfigGetDeviceInfo type = -3)
     {
         DisplayConfigSourceDpiScaleGet dpi_get{};
@@ -925,6 +966,13 @@ PowerSettingsSnapshot QueryPowerSettings() {
         }
     }
 
+    SYSTEM_POWER_CAPABILITIES pwr_caps{};
+    if (::GetPwrCapabilities(&pwr_caps) != FALSE) {
+        snap.lid_present = (pwr_caps.LidPresent != FALSE);
+        snap.hibernate_supported =
+            (pwr_caps.SystemS4 != FALSE && pwr_caps.HiberFilePresent != FALSE);
+    }
+
     GUID* active_scheme = nullptr;
     if (::PowerGetActiveScheme(nullptr, &active_scheme) == ERROR_SUCCESS &&
         active_scheme != nullptr) {
@@ -948,6 +996,42 @@ PowerSettingsSnapshot QueryPowerSettings() {
                 nullptr, active_scheme, &kGuidSleepSubgroup, &kGuidStandbyTimeout, &val) ==
             ERROR_SUCCESS) {
             snap.dc_sleep_timeout_sec = val;
+        }
+        if (::PowerReadACValueIndex(
+                nullptr, active_scheme, &kGuidSystemButtonsSubgroup, &kGuidPowerButtonAction, &val) ==
+            ERROR_SUCCESS) {
+            snap.power_button_supported = true;
+            snap.ac_power_button_action = PowerButtonActionFromIndex(val);
+        }
+        if (::PowerReadDCValueIndex(
+                nullptr, active_scheme, &kGuidSystemButtonsSubgroup, &kGuidPowerButtonAction, &val) ==
+            ERROR_SUCCESS) {
+            snap.power_button_supported = true;
+            snap.dc_power_button_action = PowerButtonActionFromIndex(val);
+        }
+        if (snap.lid_present) {
+            if (::PowerReadACValueIndex(
+                    nullptr, active_scheme, &kGuidSystemButtonsSubgroup, &kGuidLidCloseAction, &val) ==
+                ERROR_SUCCESS) {
+                snap.ac_lid_close_action = PowerButtonActionFromIndex(val);
+            }
+            if (::PowerReadDCValueIndex(
+                    nullptr, active_scheme, &kGuidSystemButtonsSubgroup, &kGuidLidCloseAction, &val) ==
+                ERROR_SUCCESS) {
+                snap.dc_lid_close_action = PowerButtonActionFromIndex(val);
+            }
+        }
+        if (::PowerReadACValueIndex(
+                nullptr, active_scheme, &kGuidNoSubgroup, &kGuidConsoleLock, &val) ==
+            ERROR_SUCCESS) {
+            snap.console_lock_supported = true;
+            snap.ac_console_lock = (val != 0u);
+        }
+        if (::PowerReadDCValueIndex(
+                nullptr, active_scheme, &kGuidNoSubgroup, &kGuidConsoleLock, &val) ==
+            ERROR_SUCCESS) {
+            snap.console_lock_supported = true;
+            snap.dc_console_lock = (val != 0u);
         }
         ::LocalFree(active_scheme);
     }
@@ -994,6 +1078,104 @@ bool SetScreenTimeoutSeconds(bool on_battery, uint32_t seconds) {
 bool SetSleepTimeoutSeconds(bool on_battery, uint32_t seconds) {
     return WritePowerTimeoutSeconds(
         kGuidSleepSubgroup, kGuidStandbyTimeout, on_battery, seconds);
+}
+
+bool SetPowerButtonAction(bool on_battery, PowerButtonAction action) {
+    return WritePowerTimeoutSeconds(
+        kGuidSystemButtonsSubgroup,
+        kGuidPowerButtonAction,
+        on_battery,
+        static_cast<uint32_t>(action));
+}
+
+bool SetLidCloseAction(bool on_battery, PowerButtonAction action) {
+    return WritePowerTimeoutSeconds(
+        kGuidSystemButtonsSubgroup,
+        kGuidLidCloseAction,
+        on_battery,
+        static_cast<uint32_t>(action));
+}
+
+bool SetConsoleLockOnWake(
+    bool on_battery,
+    bool require_signin,
+    bool* out_user_cancelled) {
+    if (out_user_cancelled != nullptr) {
+        *out_user_cancelled = false;
+    }
+
+    GUID* active_scheme = nullptr;
+    if (::PowerGetActiveScheme(nullptr, &active_scheme) != ERROR_SUCCESS ||
+        active_scheme == nullptr) {
+        return false;
+    }
+
+    const DWORD target_val = require_signin ? 1u : 0u;
+    const DWORD write_rc = on_battery
+                               ? ::PowerWriteDCValueIndex(
+                                     nullptr, active_scheme, &kGuidNoSubgroup, &kGuidConsoleLock, target_val)
+                               : ::PowerWriteACValueIndex(
+                                     nullptr, active_scheme, &kGuidNoSubgroup, &kGuidConsoleLock, target_val);
+    if (write_rc == ERROR_SUCCESS) {
+        const bool ok = (::PowerSetActiveScheme(nullptr, active_scheme) == ERROR_SUCCESS);
+        ::LocalFree(active_scheme);
+        return ok;
+    }
+
+    // CONSOLELOCK is protected by Windows power ACLs against Medium-IL writes (ERROR_ACCESS_DENIED).
+    // Fall back to a hidden elevated powercfg call targeting the exact active scheme GUID.
+    if (write_rc != ERROR_ACCESS_DENIED) {
+        ::LocalFree(active_scheme);
+        return false;
+    }
+
+    wchar_t guid_buf[64]{};
+    const int guid_len = ::StringFromGUID2(*active_scheme, guid_buf, 64);
+    ::LocalFree(active_scheme);
+    if (guid_len <= 2) {
+        return false;
+    }
+    // Strip surrounding '{' and '}' for powercfg.
+    std::wstring scheme_guid(guid_buf + 1, static_cast<size_t>(guid_len - 3));
+
+    wchar_t sys_dir[MAX_PATH]{};
+    const UINT n = ::GetSystemDirectoryW(sys_dir, MAX_PATH);
+    std::wstring sys_prefix = (n > 0 && n < MAX_PATH) ? std::wstring(sys_dir, n) : L"C:\\Windows\\System32";
+    if (!sys_prefix.empty() && sys_prefix.back() != L'\\') {
+        sys_prefix.push_back(L'\\');
+    }
+    const std::wstring cmd_exe = sys_prefix + L"cmd.exe";
+    const std::wstring powercfg_exe = sys_prefix + L"powercfg.exe";
+    const wchar_t* verb = on_battery ? L"/setdcvalueindex" : L"/setacvalueindex";
+    const std::wstring params = std::format(
+        L"/c \"\"{}\" {} {} SUB_NONE CONSOLELOCK {} && \"{}\" /setactive {}\"",
+        powercfg_exe,
+        verb,
+        scheme_guid,
+        target_val,
+        powercfg_exe,
+        scheme_guid);
+
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    sei.lpVerb = L"runas";
+    sei.lpFile = cmd_exe.c_str();
+    sei.lpParameters = params.c_str();
+    sei.nShow = SW_HIDE;
+    if (::ShellExecuteExW(&sei) == FALSE || sei.hProcess == nullptr) {
+        if (::GetLastError() == ERROR_CANCELLED && out_user_cancelled != nullptr) {
+            *out_user_cancelled = true;
+        }
+        return false;
+    }
+    const DWORD wait_rc = ::WaitForSingleObject(sei.hProcess, 30000);
+    DWORD exit_code = 1;
+    if (wait_rc == WAIT_OBJECT_0) {
+        (void)::GetExitCodeProcess(sei.hProcess, &exit_code);
+    }
+    ::CloseHandle(sei.hProcess);
+    return wait_rc == WAIT_OBJECT_0 && exit_code == 0;
 }
 
 // ============================================================================

@@ -243,7 +243,16 @@ WifiSubView::WifiSubView() {
     more_settings_btn_->SetTextFormatRole(TextFormatRole::Caption);
     more_settings_btn_->SetCornerRadius(6.0f);
     more_settings_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
-        ProcessLauncher::OpenUriAsync(L"ms-settings:network-wifi");
+        if (ctx_.eventBus != nullptr) {
+            events::RequestToggleFlyoutEvent ev{};
+            ev.target = events::FlyoutKind::SettingsDialog;
+            ev.mode = events::FlyoutToggleMode::OpenOnly;
+            ev.settingsTab = events::SettingsTargetTab::Network;
+            if (WidgetHost* host = GetHost(); host != nullptr && host->GetHwnd() != nullptr) {
+                ev.anchorMonitor = ::MonitorFromWindow(host->GetHwnd(), MONITOR_DEFAULTTONEAREST);
+            }
+            ctx_.eventBus->Publish(ev);
+        }
         if (on_external_settings_) {
             on_external_settings_();
         }

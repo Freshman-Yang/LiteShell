@@ -1,5 +1,6 @@
 #include "plugins/launcher/LauncherFlyoutWindow.h"
 
+#include "common/Constants.h"
 #include "common/I18n.h"
 #include "core/bus/EventBus.h"
 #include "core/config/ConfigCenter.h"
@@ -1574,6 +1575,22 @@ void LauncherFlyoutWindow::ShowContextMenu(int index, POINT ptClient) {
         addItem(IDM_APP_SETTINGS, core::FluentIconGlyph::Settings, MenuAppSettingsText());
     } else if (itemType == AppItemType::Settings || itemType == AppItemType::Command) {
         addItem(IDM_OPEN, core::FluentIconGlyph::OpenInNewWindow, MenuOpenText());
+        if (ctx_.pinnedMgr != nullptr &&
+            EqualsCaseInsensitiveAsciiW(menuTarget.action_path, kSettingsTargetUri)) {
+            const bool isPinnedStart =
+                ctx_.pinnedMgr->IsPinned(events::PinTargetArea::StartMenu, kSettingsTargetUri);
+            const bool isPinnedTaskbar =
+                ctx_.pinnedMgr->IsPinned(events::PinTargetArea::Taskbar, kSettingsTargetUri);
+            items.push_back(ui::PopupMenuItem::Separator());
+            addItem(
+                IDM_PIN_START,
+                isPinnedStart ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin,
+                MenuPinStartText(isPinnedStart));
+            addItem(
+                IDM_PIN_TASKBAR,
+                isPinnedTaskbar ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin,
+                MenuPinTaskbarText(isPinnedTaskbar));
+        }
     } else if (itemType == AppItemType::Calculator) {
         addItem(IDM_COPY_RESULT, core::FluentIconGlyph::Copy, MenuCopyResultText());
     } else {
@@ -1659,7 +1676,8 @@ void LauncherFlyoutWindow::ExecuteContextMenuCommand(int index, UINT cmdId) {
     };
 
     auto resolvePinSource = [&](const std::wstring& expandedFsTarget) -> std::wstring {
-        if (targetItem.type == AppItemType::UWP) {
+        if (targetItem.type == AppItemType::UWP ||
+            EqualsCaseInsensitiveAsciiW(actionPath, kSettingsTargetUri)) {
             return actionPath;
         }
         if ((IsDriveLetterPath(actionPath) || actionPath.starts_with(L"\\\\")) &&
@@ -1716,7 +1734,10 @@ void LauncherFlyoutWindow::ExecuteContextMenuCommand(int index, UINT cmdId) {
             (cmdId == IDM_PIN_TASKBAR) ? events::PinTargetArea::Taskbar
                                        : events::PinTargetArea::StartMenu;
         const std::wstring expandedFsTarget =
-            (targetItem.type == AppItemType::UWP) ? std::wstring{} : resolveFsTarget();
+            (targetItem.type == AppItemType::UWP ||
+             EqualsCaseInsensitiveAsciiW(actionPath, kSettingsTargetUri))
+                ? std::wstring{}
+                : resolveFsTarget();
         const std::wstring pinSource = resolvePinSource(expandedFsTarget);
         if (pinSource.empty()) {
             return;

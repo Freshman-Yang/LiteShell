@@ -155,6 +155,10 @@ public:
     static bool ApplySystemColorPrevalence(bool show_on_titlebars) noexcept;
     static bool ApplySystemSolidColorWallpaper(ColorRgba color, bool persist_to_registry = true) noexcept;
     static bool ApplySystemWallpaperFitStyle(WallpaperFitMode fit_mode) noexcept;
+    [[nodiscard]] static WallpaperFitMode QuerySystemWallpaperFitStyle() noexcept;
+    [[nodiscard]] static std::optional<ColorRgba> QuerySystemSolidBackgroundColor() noexcept;
+    [[nodiscard]] static std::vector<std::wstring> QuerySystemRecentWallpaperPaths(size_t max_count = 5);
+    static void RecordSystemWallpaperHistory(std::wstring_view wallpaper_path) noexcept;
     [[nodiscard]] static ColorRgba DecodeDwmAbgrColor(uint32_t abgr) noexcept;
     [[nodiscard]] static std::optional<ColorRgba> ParseWin32RgbTripletString(std::wstring_view rgb_text) noexcept;
     [[nodiscard]] static ColorRgba ResolveEffectiveSystemAccentColor(
@@ -171,6 +175,7 @@ public:
 
 private:
     [[nodiscard]] ResolvedTheme ComputeResolvedTheme(const ThemeConfig& cfg) const;
+    void SyncExternalSystemChangesToConfig(bool sync_color_mode, bool sync_wallpaper);
     bool CreateBroadcastListenerWindow() noexcept;
     void DestroyBroadcastListenerWindow() noexcept;
     static LRESULT CALLBACK BroadcastWndProc(

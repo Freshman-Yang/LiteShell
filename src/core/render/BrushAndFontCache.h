@@ -207,6 +207,7 @@ enum class FluentIconGlyph : wchar_t {
     BellFilled         = 0xF2A5, // Win11 Segoe Fluent Icons filled notification bell
     RedEye             = 0xE7B3,
     Hide               = 0xED1A,
+    QrCode             = 0xED14,
     Headphone          = 0xE7F6,
     Keyboard           = 0xE765,
     Mouse              = 0xE962,

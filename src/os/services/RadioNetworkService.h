@@ -15,6 +15,40 @@ struct ActiveNetworkConnectionEntry {
     bool operator==(const ActiveNetworkConnectionEntry&) const = default;
 };
 
+enum class NetworkAdapterKind : uint8_t {
+    Other = 0,
+    Ethernet,
+    Wifi,
+    VirtualTun,
+};
+
+struct NetworkAdapterEntry {
+    std::wstring alias;
+    std::wstring description;
+    std::wstring adapter_guid;
+    std::wstring ipv4_address;
+    NetworkAdapterKind kind = NetworkAdapterKind::Other;
+    bool admin_enabled = true;
+    bool is_connected = false;
+    bool has_internet = false;
+    uint64_t link_speed_mbps = 0;
+
+    bool operator==(const NetworkAdapterEntry&) const = default;
+};
+
+struct WifiProfileSecretResult {
+    bool ok = false;
+    bool uac_cancelled = false;
+    bool is_open = false;
+    bool is_enterprise = false;
+    bool is_hidden = false;
+    std::wstring profile_name;
+    std::wstring ssid;
+    std::wstring auth_type; // e.g. L"WPA", L"WEP", L"nopass"
+    std::wstring auth_display;
+    std::wstring password;
+};
+
 enum class HiddenWifiSecurity : uint8_t {
     Wpa2Personal = 0,
     Wpa3Personal = 1,
@@ -103,6 +137,7 @@ struct RadioNetworkSnapshot {
     bool ethernet_connected = false;
     bool ethernet_has_internet = false;
     std::vector<ActiveNetworkConnectionEntry> active_connections;
+    std::vector<NetworkAdapterEntry> network_adapters;
 
     // Inline Wi-Fi Sub-View State
     bool wifi_scanning = false;
@@ -188,6 +223,10 @@ public:
     void RefreshLightweightIfNeeded() noexcept;
     bool DowngradeToLightweightIfIdle() noexcept;
 
+    // Prevents DowngradeToLightweightIfIdle() while a caller (e.g. Settings Network tab) is open.
+    void AcquireFullModeHold() noexcept;
+    void ReleaseFullModeHold() noexcept;
+
     // Starts full background MTA monitoring of WLAN, Ethernet, and Mobile Hotspot states.
     bool Start(StateChangedCallback callback = nullptr);
     void Stop() noexcept;
@@ -230,6 +269,13 @@ public:
         std::wstring profile_name,
         bool metered,
         std::wstring adapter_guid = {});
+    void SetNetworkAdapterEnabledAsync(
+        std::wstring adapter_alias,
+        bool enable,
+        std::function<void(bool ok, bool uac_cancelled)> on_done = nullptr);
+    void QueryWifiProfilePasswordAsync(
+        std::wstring profile_name,
+        std::function<void(WifiProfileSecretResult)> on_done);
     void ForgetWifiNetworkAsync(std::wstring ssid);
     void DisconnectWifiAsync();
 
@@ -280,6 +326,7 @@ private:
         HotspotBand band = HotspotBand::Auto;
     };
 
+    void EnqueueCommandEnsureRunning(QueuedCommand cmd);
     void RefreshLightweightConnectivity() noexcept;
     void StopLightweightMonitor() noexcept;
 
@@ -298,6 +345,9 @@ private:
     PTP_TIMER lightweight_ncsi_retry_timer_{nullptr};
     std::atomic<uint8_t> lightweight_ncsi_retry_count_{0};
     std::atomic<uint64_t> last_lightweight_refresh_tick_ms_{0};
+    std::atomic<int32_t> full_mode_hold_count_{0};
+    std::atomic<int32_t> elevated_op_in_flight_{0};
+    std::shared_ptr<std::atomic<bool>> service_alive_;
     std::atomic<bool> running_{false};
     std::thread worker_thread_;
 };
@@ -309,10 +359,13 @@ using os::ActiveNetworkConnectionEntry;
 using os::HiddenWifiSecurity;
 using os::HotspotBand;
 using os::HotspotClientEntry;
+using os::NetworkAdapterEntry;
+using os::NetworkAdapterKind;
 using os::RadioNetworkService;
 using os::RadioNetworkSnapshot;
 using os::SavedWifiProfileEntry;
 using os::WifiConnectionDetails;
 using os::WifiNetworkCategory;
 using os::WifiNetworkEntry;
+using os::WifiProfileSecretResult;
 } // namespace liteshell

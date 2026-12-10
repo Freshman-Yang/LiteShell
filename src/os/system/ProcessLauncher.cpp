@@ -1453,7 +1453,7 @@ private:
     if (matches(L"windowsdefender")) {
         return L"firewall.cpl";
     }
-    if (matches(L"yourinfo") || matches(L"otherusers")) {
+    if (matches(L"yourinfo") || matches(L"otherusers") || matches(L"accounts")) {
         return L"/name Microsoft.UserAccounts";
     }
     return nullptr;

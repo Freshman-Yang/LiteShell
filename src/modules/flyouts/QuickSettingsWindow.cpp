@@ -2000,7 +2000,7 @@ private:
         if (owner_ == nullptr) {
             return;
         }
-        auto openDevicesSettings = [owner = owner_]() {
+        auto openSettingsTab = [owner = owner_](events::SettingsTargetTab tab) {
             const HMONITOR mon = owner->GetActiveMonitor();
             EventBus* bus = owner->ctx_.eventBus;
             owner->HideFlyout(true);
@@ -2009,29 +2009,27 @@ private:
                 ev.target = events::FlyoutKind::SettingsDialog;
                 ev.mode = events::FlyoutToggleMode::OpenOnly;
                 ev.anchorMonitor = mon;
-                ev.settingsTab = events::SettingsTargetTab::Display;
+                ev.settingsTab = tab;
                 bus->Publish(ev);
             }
         };
         switch (ht.kind) {
             case HitKind::WlanCircle:
             case HitKind::WlanRow:
-                ProcessLauncher::OpenUriAsync(L"ms-settings:network-wifi");
-                owner_->HideFlyout(true);
+                openSettingsTab(events::SettingsTargetTab::Network);
                 break;
             case HitKind::BtCircle:
             case HitKind::BtRow:
-                openDevicesSettings();
+                openSettingsTab(events::SettingsTargetTab::Devices);
                 break;
             case HitKind::TileIcon:
             case HitKind::TileLabel:
                 switch (ht.tile_id) {
                     case SmallTileId::Wlan:
-                        ProcessLauncher::OpenUriAsync(L"ms-settings:network-wifi");
-                        owner_->HideFlyout(true);
+                        openSettingsTab(events::SettingsTargetTab::Network);
                         break;
                     case SmallTileId::Bluetooth:
-                        openDevicesSettings();
+                        openSettingsTab(events::SettingsTargetTab::Devices);
                         break;
                     case SmallTileId::Hotspot:
                         owner_->SwitchToSubView(QuickSettingsSubView::Hotspot, true);
@@ -2732,8 +2730,17 @@ void QuickSettingsWindow::BuildWidgetTree() {
     settings_btn_->SetIconGlyph(FluentIconGlyph::Settings, 15.0f);
     settings_btn_->SetTooltipText(TrZhEnC(L"设置", L"Settings"));
     settings_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
-        ProcessLauncher::OpenUriAsync(L"ms-settings:");
+        const HMONITOR mon = active_monitor_;
+        EventBus* bus = ctx_.eventBus;
         HideFlyout(true);
+        if (bus != nullptr) {
+            events::RequestToggleFlyoutEvent ev{};
+            ev.target = events::FlyoutKind::SettingsDialog;
+            ev.mode = events::FlyoutToggleMode::OpenOnly;
+            ev.anchorMonitor = mon;
+            ev.settingsTab = events::SettingsTargetTab::Personalization;
+            bus->Publish(ev);
+        }
     });
     settings_btn_->SetOnRightClick([this](ButtonControl*, const MouseEvent&) {
         os::LaunchRequest req{};

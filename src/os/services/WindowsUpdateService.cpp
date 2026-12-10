@@ -626,10 +626,11 @@ void TriggerUsoRefreshSettings() noexcept {
         si.dwFlags = STARTF_USESHOWWINDOW;
         si.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi{};
+        // Fire-and-forget: registry writes are already persisted; waiting on UsoClient.exe
+        // stalls UI callbacks for ~1.3-2.5s while UsoSvc wakes up.
         if (::CreateProcessW(
                 uso.c_str(), cmd.data(), nullptr, nullptr, FALSE,
                 CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            (void)::WaitForSingleObject(pi.hProcess, 2500);
             ::CloseHandle(pi.hThread);
             ::CloseHandle(pi.hProcess);
         }

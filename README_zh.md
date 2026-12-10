@@ -6,6 +6,8 @@
 
 <p>面向 Windows 11 24H2+（Build 26100+，x64 / ARM64）的轻量级自定义系统 Shell 替代方案。</p>
 
+<p><strong>更轻量、更流畅的 Windows 体验</strong></p>
+
 <p>
   <img src="https://img.shields.io/badge/C%2B%2B20-00599C?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20" />
   <img src="https://img.shields.io/badge/Win32%20%2F%20WinRT-0078D4?style=flat-square" alt="Win32 / WinRT" />
@@ -80,7 +82,7 @@ powershell -ExecutionPolicy Bypass -File "C:\Program Files\LiteShell\Uninstall.p
 
 ## 注意事项与已知限制
 
-- 替换 `explorer.exe` 后，依赖原生 Shell 宿主的系统组件将失效，包括**系统设置**、**Windows 安全中心（Defender）面板**、**微软商店**及**部分 UWP 应用**。建议在部署前完成常用系统设置。
+- 替换 `explorer.exe` 后，依赖原生 Shell 宿主的系统组件将失效，包括**系统设置**、**Windows 安全中心（Defender）面板**、**微软商店**及**部分 UWP 应用**；其中设置与 Defender 的常用功能已由 **LiteShell 设置面板**接管。
 - 若使用 **Windows 11 自带微软输入法**（拼音 / 五笔），在 LiteShell 运行期间会自动回退至 **Windows 10 兼容模式**，正常退出或卸载后自动恢复。
 - 生产模式部署会在本机安装用于 `uiAccess` 签名的自签名证书，并关闭 `AutoRestartShell`，运行 `Uninstall.ps1` 会自动还原。
 

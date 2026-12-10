@@ -124,6 +124,11 @@ enum class DefenderExclusionKind : uint8_t {
     Extension = 2,
 };
 
+struct DefenderPreferenceChange {
+    std::wstring key;
+    int32_t value = 0;
+};
+
 // Fast (<1ms, cached) detection of whether Microsoft Defender is installed on this machine.
 // Returns false on Windows installations where Defender has been removed/stripped.
 [[nodiscard]] bool IsDefenderAvailable() noexcept;
@@ -166,6 +171,8 @@ enum class DefenderExclusionKind : uint8_t {
 [[nodiscard]] DefenderOpResult SetDefenderPreferenceElevated(
     std::wstring_view pref_key,
     int32_t value) noexcept;
+[[nodiscard]] DefenderOpResult SetDefenderPreferencesBatchElevated(
+    const std::vector<DefenderPreferenceChange>& changes) noexcept;
 [[nodiscard]] DefenderOpResult CancelDefenderScanElevated() noexcept;
 
 // One-shot elevated CLI dispatcher invoked from LiteShell.Host.exe main() for `--defender-op ...`.

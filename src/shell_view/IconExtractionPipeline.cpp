@@ -3145,6 +3145,23 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
                 return conv;
             }
         }
+    } else if (EqualsIgnoreCaseW(req.path_or_aumid, kSettingsAumid) ||
+               EqualsIgnoreCaseW(req.path_or_aumid, kSettingsTargetUri)) {
+        if (auto res = ExtractViaShellItemImageFactory(
+                kNativeSettingsAppsFolderPath, size_px, false, false);
+            res.IsOk()) {
+            return res;
+        }
+        wchar_t win_dir[MAX_PATH]{};
+        const UINT win_len = ::GetWindowsDirectoryW(win_dir, MAX_PATH);
+        const std::wstring fallback_png =
+            ((win_len > 0 && win_len < MAX_PATH) ? std::wstring(win_dir, win_len) : L"C:\\Windows") +
+            L"\\ImmersiveControlPanel\\images\\logo.targetsize-256_altform-unplated.png";
+        if (auto wic_res = core::TextureResourcePool::DecodeWicFileToCpuPixels(
+                fallback_png, size_px, size_px);
+            wic_res.IsOk()) {
+            return wic_res;
+        }
     }
 
     IconOverlayFlags effective_overlays = req.overlay_flags;
@@ -3621,6 +3638,10 @@ Status IconExtractionPipeline::Bake256PngToCacheFile(
                IsControlPanelExecutablePath(target_or_aumid)) {
         req.item_kind = ShellItemKind::VirtualControlPanel;
         req.path_or_aumid = std::wstring(kVirtualPathControlPanel);
+        req.is_uwp_aumid = false;
+    } else if (EqualsIgnoreCaseW(target_or_aumid, kSettingsAumid) ||
+               EqualsIgnoreCaseW(target_or_aumid, kSettingsTargetUri)) {
+        req.path_or_aumid = std::wstring(kSettingsAumid);
         req.is_uwp_aumid = false;
     } else if (!is_uwp_aumid && !AnalyzePathRemoteCharacteristics(target_or_aumid).is_remote) {
         const DWORD attrs = ::GetFileAttributesW(

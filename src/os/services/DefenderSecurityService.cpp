@@ -957,10 +957,37 @@ constexpr std::array<PrefKeySpec, 12> kAllowedPrefSpecs = {{
     }
 }
 
-[[nodiscard]] int ExecuteSetPrefInProcess(std::wstring_view key, int32_t value) noexcept {
-    const PrefKeySpec* spec = FindPrefKeySpec(key);
-    if (!spec || value < spec->min_val || value > spec->max_val) {
-        return kExitError;
+[[nodiscard]] int ExecuteSetPrefsBatchInProcess(
+    const std::vector<DefenderPreferenceChange>& changes) noexcept {
+    if (changes.empty()) {
+        return kExitOk;
+    }
+
+    struct ValidatedPref {
+        const PrefKeySpec* spec = nullptr;
+        int32_t value = 0;
+    };
+    std::vector<ValidatedPref> validated;
+    validated.reserve(changes.size());
+    for (const auto& ch : changes) {
+        const PrefKeySpec* spec = FindPrefKeySpec(ch.key);
+        if (!spec || ch.value < spec->min_val || ch.value > spec->max_val) {
+            return kExitError;
+        }
+        bool updated_existing = false;
+        for (auto& existing : validated) {
+            if (existing.spec == spec) {
+                existing.value = ch.value;
+                updated_existing = true;
+                break;
+            }
+        }
+        if (!updated_existing) {
+            validated.push_back(ValidatedPref{spec, ch.value});
+        }
+    }
+    if (validated.empty()) {
+        return kExitOk;
     }
 
     try {
@@ -984,16 +1011,18 @@ constexpr std::array<PrefKeySpec, 12> kAllowedPrefSpecs = {{
             return kExitError;
         }
 
-        ScopedVariant val_var;
-        if (spec->type == PrefValueType::Bool) {
-            val_var.Mut().vt = VT_BOOL;
-            val_var.Mut().boolVal = (value != 0) ? VARIANT_TRUE : VARIANT_FALSE;
-        } else {
-            val_var.Mut().vt = VT_UI1;
-            val_var.Mut().bVal = static_cast<BYTE>(value);
-        }
-        if (FAILED(in_params->Put(spec->name, 0, &val_var.Mut(), 0))) {
-            return kExitError;
+        for (const auto& item : validated) {
+            ScopedVariant val_var;
+            if (item.spec->type == PrefValueType::Bool) {
+                val_var.Mut().vt = VT_BOOL;
+                val_var.Mut().boolVal = (item.value != 0) ? VARIANT_TRUE : VARIANT_FALSE;
+            } else {
+                val_var.Mut().vt = VT_UI1;
+                val_var.Mut().bVal = static_cast<BYTE>(item.value);
+            }
+            if (FAILED(in_params->Put(item.spec->name, 0, &val_var.Mut(), 0))) {
+                return kExitError;
+            }
         }
 
         ScopedVariant force_var;
@@ -1009,17 +1038,29 @@ constexpr std::array<PrefKeySpec, 12> kAllowedPrefSpecs = {{
             return (hr == WBEM_E_ACCESS_DENIED || hr == E_ACCESSDENIED) ? kExitTamperBlocked : kExitError;
         }
 
-        // Verify readback to detect silent Tamper Protection reversion!
+        // Verify readback to detect silent Tamper Protection reversion on any updated key!
         ComPtr<IWbemClassObject> pref_obj;
         if (QueryFirstWmiInstance(svc.Get(), L"MSFT_MpPreference", pref_obj)) {
-            const int32_t actual = (spec->type == PrefValueType::Bool)
-                ? (ReadWmiBool(pref_obj.Get(), spec->name, false) ? 1 : 0)
-                : static_cast<int32_t>(ReadWmiUInt8(pref_obj.Get(), spec->name, 0));
-            if (actual != value) {
-                return kExitTamperBlocked;
+            for (const auto& item : validated) {
+                const int32_t actual = (item.spec->type == PrefValueType::Bool)
+                    ? (ReadWmiBool(pref_obj.Get(), item.spec->name, false) ? 1 : 0)
+                    : static_cast<int32_t>(ReadWmiUInt8(pref_obj.Get(), item.spec->name, 0));
+                if (actual != item.value) {
+                    return kExitTamperBlocked;
+                }
             }
         }
         return kExitOk;
+    } catch (...) {
+        return kExitError;
+    }
+}
+
+[[nodiscard]] int ExecuteSetPrefInProcess(std::wstring_view key, int32_t value) noexcept {
+    try {
+        std::vector<DefenderPreferenceChange> single;
+        single.push_back(DefenderPreferenceChange{std::wstring(key), value});
+        return ExecuteSetPrefsBatchInProcess(single);
     } catch (...) {
         return kExitError;
     }
@@ -2098,6 +2139,62 @@ DefenderOpResult SetDefenderPreferenceElevated(
     }
 }
 
+DefenderOpResult SetDefenderPreferencesBatchElevated(
+    const std::vector<DefenderPreferenceChange>& changes) noexcept {
+    DefenderOpResult res{};
+    if (!IsDefenderAvailable()) {
+        return res;
+    }
+    if (changes.empty()) {
+        res.ok = true;
+        res.exit_code = kExitOk;
+        return res;
+    }
+    try {
+        std::vector<DefenderPreferenceChange> validated;
+        validated.reserve(changes.size());
+        for (const auto& ch : changes) {
+            const PrefKeySpec* spec = FindPrefKeySpec(ch.key);
+            if (!spec || ch.value < spec->min_val || ch.value > spec->max_val) {
+                return res;
+            }
+            bool updated_existing = false;
+            for (auto& existing : validated) {
+                if (EqualsIgnoreCaseW(existing.key, spec->name)) {
+                    existing.value = ch.value;
+                    updated_existing = true;
+                    break;
+                }
+            }
+            if (!updated_existing) {
+                validated.push_back(DefenderPreferenceChange{std::wstring(spec->name), ch.value});
+            }
+        }
+        if (validated.empty()) {
+            res.ok = true;
+            res.exit_code = kExitOk;
+            return res;
+        }
+        if (IsCurrentProcessElevated()) {
+            const int rc = ExecuteSetPrefsBatchInProcess(validated);
+            res.exit_code = rc;
+            res.ok = (rc == kExitOk);
+            res.tamper_blocked = (rc == kExitTamperBlocked);
+            return res;
+        }
+        std::wstring params = L"--defender-op set-prefs";
+        for (const auto& item : validated) {
+            params.push_back(L' ');
+            params.append(item.key);
+            params.push_back(L' ');
+            params.append(std::to_wstring(item.value));
+        }
+        return RunElevatedSelfDefenderOp(params, 25000);
+    } catch (...) {
+        return res;
+    }
+}
+
 DefenderOpResult CancelDefenderScanElevated() noexcept {
     DefenderOpResult res{};
     if (!IsDefenderAvailable()) {
@@ -2144,6 +2241,22 @@ int ExecuteElevatedDefenderOpCommand(int argc, wchar_t** argv) noexcept {
         try {
             const int32_t val = std::stoi(argv[4]);
             return ExecuteSetPrefInProcess(argv[3], val);
+        } catch (...) {
+            return kExitError;
+        }
+    }
+    if (EqualsIgnoreCaseW(op, L"set-prefs") && argc >= 5 && ((argc - 3) % 2 == 0)) {
+        try {
+            std::vector<DefenderPreferenceChange> changes;
+            changes.reserve(static_cast<size_t>((argc - 3) / 2));
+            for (int i = 3; i + 1 < argc; i += 2) {
+                if (argv[i] == nullptr || argv[i + 1] == nullptr) {
+                    return kExitError;
+                }
+                const int32_t val = std::stoi(argv[i + 1]);
+                changes.push_back(DefenderPreferenceChange{std::wstring(argv[i]), val});
+            }
+            return ExecuteSetPrefsBatchInProcess(changes);
         } catch (...) {
             return kExitError;
         }

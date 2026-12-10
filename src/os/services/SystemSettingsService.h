@@ -16,6 +16,8 @@ struct DisplayAdvancedInfo {
     std::wstring gdi_device_name;
     bool is_primary{false};
     uint32_t orientation{DMDO_DEFAULT}; // 0=0°, 1=90°, 2=180°, 3=270°
+    uint32_t preferred_width{0};        // Native preferred resolution (orientation-adjusted to match GDI DEVMODE)
+    uint32_t preferred_height{0};
     bool dpi_supported{false};
     std::vector<uint32_t> dpi_values;   // e.g. {100, 125, 150, 175, 200, ...}
     uint32_t current_dpi_percent{100};
@@ -44,6 +46,13 @@ enum class PowerPerformanceMode : uint8_t {
     BestPerformance = 2,
 };
 
+enum class PowerButtonAction : uint8_t {
+    DoNothing = 0,
+    Sleep = 1,
+    Hibernate = 2,
+    ShutDown = 3,
+};
+
 struct PowerSettingsSnapshot {
     bool overlay_supported{false};
     bool split_mode_supported{false};
@@ -51,10 +60,20 @@ struct PowerSettingsSnapshot {
     PowerPerformanceMode ac_mode{PowerPerformanceMode::Balanced};
     PowerPerformanceMode dc_mode{PowerPerformanceMode::Balanced};
     bool has_battery{false};
+    bool lid_present{false};
+    bool hibernate_supported{false};
+    bool power_button_supported{false};
+    PowerButtonAction ac_power_button_action{PowerButtonAction::ShutDown};
+    PowerButtonAction dc_power_button_action{PowerButtonAction::Sleep};
+    PowerButtonAction ac_lid_close_action{PowerButtonAction::Sleep};
+    PowerButtonAction dc_lid_close_action{PowerButtonAction::Sleep};
     uint32_t ac_screen_timeout_sec{600};
     uint32_t dc_screen_timeout_sec{300};
     uint32_t ac_sleep_timeout_sec{1800};
     uint32_t dc_sleep_timeout_sec{600};
+    bool console_lock_supported{false};
+    bool ac_console_lock{true};
+    bool dc_console_lock{true};
 };
 
 [[nodiscard]] PowerSettingsSnapshot QueryPowerSettings();
@@ -62,6 +81,12 @@ struct PowerSettingsSnapshot {
 [[nodiscard]] bool SetPowerPerformanceModeForSource(bool on_battery, PowerPerformanceMode mode);
 [[nodiscard]] bool SetScreenTimeoutSeconds(bool on_battery, uint32_t seconds);
 [[nodiscard]] bool SetSleepTimeoutSeconds(bool on_battery, uint32_t seconds);
+[[nodiscard]] bool SetPowerButtonAction(bool on_battery, PowerButtonAction action);
+[[nodiscard]] bool SetLidCloseAction(bool on_battery, PowerButtonAction action);
+[[nodiscard]] bool SetConsoleLockOnWake(
+    bool on_battery,
+    bool require_signin,
+    bool* out_user_cancelled = nullptr);
 
 // ============================================================================
 // Precision Touchpad Settings
@@ -132,6 +157,7 @@ using os::LaunchPrinterPreferences;
 using os::LaunchPrinterProperties;
 using os::LaunchPrinterQueue;
 using os::LaunchScannerWizard;
+using os::PowerButtonAction;
 using os::PowerPerformanceMode;
 using os::PowerSettingsSnapshot;
 using os::PrinterEntry;
@@ -140,11 +166,14 @@ using os::QueryDisplayAdvancedInfo;
 using os::QueryPowerSettings;
 using os::QueryPrintersSnapshot;
 using os::QueryTouchpadSettings;
+using os::SetConsoleLockOnWake;
 using os::SetDefaultPrinterByName;
 using os::SetDisplayDpiScale;
 using os::SetDisplayDrrEnabled;
 using os::SetDisplayHdrEnabled;
 using os::SetDisplayOrientation;
+using os::SetLidCloseAction;
+using os::SetPowerButtonAction;
 using os::SetPowerPerformanceMode;
 using os::SetPowerPerformanceModeForSource;
 using os::SetPrimaryDisplay;

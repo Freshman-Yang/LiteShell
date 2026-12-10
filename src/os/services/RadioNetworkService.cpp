@@ -5,7 +5,10 @@
 #include <ws2ipdef.h>
 #include <iphlpapi.h>
 #include <netlistmgr.h>
+#include <objbase.h>
 #include <roapi.h>
+#include <sddl.h>
+#include <setupapi.h>
 #include <wlanapi.h>
 #include <winhttp.h>
 #include <winsvc.h>
@@ -1862,7 +1865,12 @@ void EnsureDusmSvcRunningIfNotDisabled() noexcept {
     }
 }
 
-[[nodiscard]] bool RunElevatedSelfNetApply(const std::wstring& params) noexcept {
+[[nodiscard]] bool RunElevatedSelfNetApplyEx(
+    const std::wstring& params,
+    bool* out_uac_cancelled = nullptr) noexcept {
+    if (out_uac_cancelled != nullptr) {
+        *out_uac_cancelled = false;
+    }
     try {
         std::wstring exe_path(MAX_PATH, L'\0');
         DWORD len = 0;
@@ -1890,6 +1898,9 @@ void EnsureDusmSvcRunningIfNotDisabled() noexcept {
         sei.nShow = SW_HIDE;
 
         if (!::ShellExecuteExW(&sei)) {
+            if (out_uac_cancelled != nullptr && ::GetLastError() == ERROR_CANCELLED) {
+                *out_uac_cancelled = true;
+            }
             return false;
         }
 
@@ -1906,7 +1917,7 @@ void EnsureDusmSvcRunningIfNotDisabled() noexcept {
             }
         } proc_guard{sei.hProcess};
 
-        const DWORD wait_res = ::WaitForSingleObject(sei.hProcess, 15000);
+        const DWORD wait_res = ::WaitForSingleObject(sei.hProcess, 20000);
         if (wait_res != WAIT_OBJECT_0) {
             return false;
         }
@@ -1918,6 +1929,508 @@ void EnsureDusmSvcRunningIfNotDisabled() noexcept {
         return exit_code == 0;
     } catch (...) {
         return false;
+    }
+}
+
+[[nodiscard]] bool RunElevatedSelfNetApply(const std::wstring& params) noexcept {
+    return RunElevatedSelfNetApplyEx(params, nullptr);
+}
+
+[[nodiscard]] int ApplyNetworkAdapterEnabledInternal(
+    std::wstring_view adapter_alias,
+    bool enable) noexcept {
+    if (!IsValidSafeProfileNameArg(adapter_alias)) {
+        return 1;
+    }
+
+    wchar_t sys_dir[MAX_PATH]{};
+    const UINT sys_len = ::GetSystemDirectoryW(sys_dir, MAX_PATH);
+    if (sys_len == 0 || sys_len >= MAX_PATH) {
+        return 1;
+    }
+
+    try {
+        std::wstring netsh_path(sys_dir, sys_len);
+        netsh_path.append(L"\\netsh.exe");
+
+        std::wstring name_arg = L"name=";
+        name_arg.append(adapter_alias);
+        const std::wstring quoted_name_arg = QuoteWin32CmdArg(name_arg);
+
+        std::wstring cmd_line;
+        cmd_line.reserve(netsh_path.size() + quoted_name_arg.size() + 64u);
+        cmd_line.push_back(L'"');
+        cmd_line.append(netsh_path);
+        cmd_line.append(L"\" interface set interface ");
+        cmd_line.append(quoted_name_arg);
+        cmd_line.append(enable ? L" admin=enabled" : L" admin=disabled");
+
+        std::vector<wchar_t> cmd_buf(cmd_line.begin(), cmd_line.end());
+        cmd_buf.push_back(L'\0');
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!::CreateProcessW(
+                netsh_path.c_str(),
+                cmd_buf.data(),
+                nullptr,
+                nullptr,
+                FALSE,
+                CREATE_NO_WINDOW,
+                nullptr,
+                sys_dir,
+                &si,
+                &pi)) {
+            return 1;
+        }
+
+        if (pi.hThread != nullptr) {
+            ::CloseHandle(pi.hThread);
+        }
+        struct ProcessHandleGuard {
+            HANDLE h = nullptr;
+            ~ProcessHandleGuard() noexcept {
+                if (h != nullptr) {
+                    ::CloseHandle(h);
+                }
+            }
+        } proc_guard{pi.hProcess};
+
+        const DWORD wait_res = ::WaitForSingleObject(pi.hProcess, 10000);
+        if (wait_res != WAIT_OBJECT_0) {
+            (void)::TerminateProcess(pi.hProcess, 1);
+            return 1;
+        }
+
+        DWORD exit_code = 1;
+        if (!::GetExitCodeProcess(pi.hProcess, &exit_code)) {
+            return 1;
+        }
+        return (exit_code == 0) ? 0 : 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
+[[nodiscard]] bool PerformSetNetworkAdapterEnabled(
+    const std::wstring& adapter_alias,
+    bool enable,
+    bool* out_uac_cancelled = nullptr) noexcept {
+    if (out_uac_cancelled != nullptr) {
+        *out_uac_cancelled = false;
+    }
+    if (!IsValidSafeProfileNameArg(adapter_alias)) {
+        return false;
+    }
+    if (IsCurrentProcessElevated()) {
+        return ApplyNetworkAdapterEnabledInternal(adapter_alias, enable) == 0;
+    }
+    try {
+        const std::wstring params = std::format(
+            L"--net-apply adapter {} {}",
+            QuoteWin32CmdArg(adapter_alias),
+            enable ? L"enable" : L"disable");
+        return RunElevatedSelfNetApplyEx(params, out_uac_cancelled);
+    } catch (...) {
+        return false;
+    }
+}
+
+[[nodiscard]] WifiProfileSecretResult QueryWifiProfileSecretInternal(
+    std::wstring_view profile_name) noexcept {
+    WifiProfileSecretResult res{};
+    res.profile_name = std::wstring(profile_name);
+    if (!IsValidSafeProfileNameArg(profile_name)) {
+        return res;
+    }
+
+    WlanDynamicApi wlan;
+    if (!wlan.IsValid() || !wlan.GetProfile) {
+        return res;
+    }
+
+    DWORD negotiated = 0;
+    HANDLE h_client = nullptr;
+    if (wlan.OpenHandle(2, nullptr, &negotiated, &h_client) != ERROR_SUCCESS || h_client == nullptr) {
+        return res;
+    }
+    struct WlanGuard {
+        const WlanDynamicApi& api;
+        HANDLE h = nullptr;
+        ~WlanGuard() noexcept {
+            if (h != nullptr) {
+                api.CloseHandle(h, nullptr);
+            }
+        }
+    } wlan_guard{wlan, h_client};
+
+    PWLAN_INTERFACE_INFO_LIST if_list = nullptr;
+    if (wlan.EnumInterfaces(h_client, nullptr, &if_list) != ERROR_SUCCESS || if_list == nullptr) {
+        return res;
+    }
+    struct IfListGuard {
+        const WlanDynamicApi& api;
+        PWLAN_INTERFACE_INFO_LIST list = nullptr;
+        ~IfListGuard() noexcept {
+            if (list != nullptr) {
+                api.FreeMemory(list);
+            }
+        }
+    } if_guard{wlan, if_list};
+
+    const std::wstring prof_copy(profile_name);
+    for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+        const GUID& if_guid = if_list->InterfaceInfo[i].InterfaceGuid;
+        LPWSTR raw_xml = nullptr;
+        DWORD flags = WLAN_PROFILE_GET_PLAINTEXT_KEY;
+        DWORD access = 0;
+        const DWORD err = wlan.GetProfile(
+            h_client,
+            &if_guid,
+            prof_copy.c_str(),
+            nullptr,
+            &raw_xml,
+            &flags,
+            &access);
+        if (err == ERROR_SUCCESS && raw_xml != nullptr) {
+            const std::wstring_view xml(raw_xml);
+            res.ok = true;
+            res.ssid = ParseProfileSsid(xml, profile_name);
+            res.is_hidden = ParseProfileIsHidden(xml);
+            const std::wstring_view auth_val =
+                ExtractXmlTagText(xml, L"<authentication>", L"</authentication>");
+            res.auth_display = FormatProfileAuthDisplay(auth_val);
+
+            if (EqualsAsciiIgnoreCase(auth_val, L"open") ||
+                EqualsAsciiIgnoreCase(auth_val, L"OWE")) {
+                res.is_open = true;
+                res.auth_type = L"nopass";
+            } else if (EqualsAsciiIgnoreCase(auth_val, L"WEP") ||
+                       EqualsAsciiIgnoreCase(auth_val, L"shared")) {
+                res.auth_type = L"WEP";
+            } else if (EqualsAsciiIgnoreCase(auth_val, L"WPA3ENT") ||
+                       EqualsAsciiIgnoreCase(auth_val, L"WPA3ENT192") ||
+                       EqualsAsciiIgnoreCase(auth_val, L"WPA2") ||
+                       EqualsAsciiIgnoreCase(auth_val, L"WPA")) {
+                res.is_enterprise = true;
+                res.auth_type = L"WPA2-EAP";
+            } else {
+                res.auth_type = L"WPA";
+            }
+
+            if (!res.is_open && !res.is_enterprise) {
+                const std::wstring_view prot_val =
+                    ExtractXmlTagText(xml, L"<protected>", L"</protected>");
+                const std::wstring_view key_val =
+                    ExtractXmlTagText(xml, L"<keyMaterial>", L"</keyMaterial>");
+                if (!key_val.empty() && !EqualsAsciiIgnoreCase(prot_val, L"true")) {
+                    res.password = UnescapeXmlText(key_val);
+                }
+            }
+
+            const size_t xml_chars = std::wcslen(raw_xml);
+            ::SecureZeroMemory(raw_xml, xml_chars * sizeof(wchar_t));
+            wlan.FreeMemory(raw_xml);
+            return res;
+        }
+    }
+    return res;
+}
+
+[[nodiscard]] std::vector<uint8_t> SerializeWifiSecretPayload(
+    const WifiProfileSecretResult& r) {
+    std::vector<uint8_t> out;
+    auto push_u32 = [&out](uint32_t v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        out.insert(out.end(), p, p + sizeof(uint32_t));
+    };
+    auto push_wstr = [&](const std::wstring& s) {
+        const uint32_t chars = static_cast<uint32_t>(s.size());
+        push_u32(chars);
+        if (chars > 0) {
+            const auto* p = reinterpret_cast<const uint8_t*>(s.data());
+            out.insert(out.end(), p, p + static_cast<size_t>(chars) * sizeof(wchar_t));
+        }
+    };
+
+    const uint32_t flags =
+        (r.ok ? 1u : 0u) |
+        (r.is_open ? 2u : 0u) |
+        (r.is_enterprise ? 4u : 0u) |
+        (r.is_hidden ? 8u : 0u);
+    push_u32(0x4C53574Bu); // 'LSWK'
+    push_u32(flags);
+    push_wstr(r.ssid);
+    push_wstr(r.auth_type);
+    push_wstr(r.auth_display);
+    push_wstr(r.password);
+    return out;
+}
+
+[[nodiscard]] bool DeserializeWifiSecretPayload(
+    const uint8_t* data,
+    size_t len,
+    WifiProfileSecretResult& out) {
+    size_t pos = 0;
+    auto read_u32 = [&](uint32_t& v) -> bool {
+        if (pos + sizeof(uint32_t) > len) return false;
+        std::memcpy(&v, data + pos, sizeof(uint32_t));
+        pos += sizeof(uint32_t);
+        return true;
+    };
+    auto read_wstr = [&](std::wstring& s) -> bool {
+        uint32_t chars = 0;
+        if (!read_u32(chars) || chars > 4096u) return false;
+        const size_t bytes = static_cast<size_t>(chars) * sizeof(wchar_t);
+        if (pos + bytes > len) return false;
+        s.resize(chars);
+        if (bytes > 0) {
+            std::memcpy(s.data(), data + pos, bytes);
+            pos += bytes;
+        }
+        return true;
+    };
+
+    uint32_t magic = 0;
+    uint32_t flags = 0;
+    if (!read_u32(magic) || magic != 0x4C53574Bu || !read_u32(flags)) {
+        return false;
+    }
+    if (!read_wstr(out.ssid) ||
+        !read_wstr(out.auth_type) ||
+        !read_wstr(out.auth_display) ||
+        !read_wstr(out.password)) {
+        return false;
+    }
+    out.ok = (flags & 1u) != 0;
+    out.is_open = (flags & 2u) != 0;
+    out.is_enterprise = (flags & 4u) != 0;
+    out.is_hidden = (flags & 8u) != 0;
+    return true;
+}
+
+[[nodiscard]] int WriteWifiProfileSecretToPipeInternal(
+    std::wstring_view profile_name,
+    std::wstring_view pipe_name) noexcept {
+    constexpr std::wstring_view kPrefix = L"\\\\.\\pipe\\LiteShellWifiKey_";
+    if (!pipe_name.starts_with(kPrefix) || pipe_name.size() > 128u ||
+        !IsValidSafeProfileNameArg(profile_name)) {
+        return 2;
+    }
+
+    WifiProfileSecretResult secret = QueryWifiProfileSecretInternal(profile_name);
+    std::vector<uint8_t> payload = SerializeWifiSecretPayload(secret);
+    if (!secret.password.empty()) {
+        ::SecureZeroMemory(secret.password.data(), secret.password.size() * sizeof(wchar_t));
+    }
+
+    const std::wstring pipe_copy(pipe_name);
+    HANDLE h_pipe = ::CreateFileW(
+        pipe_copy.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        OPEN_EXISTING,
+        0,
+        nullptr);
+    if (h_pipe == INVALID_HANDLE_VALUE) {
+        if (!payload.empty()) {
+            ::SecureZeroMemory(payload.data(), payload.size());
+        }
+        return 1;
+    }
+
+    DWORD written = 0;
+    const BOOL ok = ::WriteFile(
+        h_pipe,
+        payload.data(),
+        static_cast<DWORD>(payload.size()),
+        &written,
+        nullptr);
+    (void)::FlushFileBuffers(h_pipe);
+    ::CloseHandle(h_pipe);
+    if (!payload.empty()) {
+        ::SecureZeroMemory(payload.data(), payload.size());
+    }
+    return (ok && written == payload.size() && secret.ok) ? 0 : 1;
+}
+
+[[nodiscard]] WifiProfileSecretResult RunElevatedQueryWifiProfileSecret(
+    const std::wstring& profile_name) noexcept {
+    WifiProfileSecretResult res{};
+    res.profile_name = profile_name;
+    if (!IsValidSafeProfileNameArg(profile_name)) {
+        return res;
+    }
+    if (IsCurrentProcessElevated()) {
+        return QueryWifiProfileSecretInternal(profile_name);
+    }
+
+    try {
+        GUID rand_guid{};
+        if (FAILED(::CoCreateGuid(&rand_guid))) {
+            return res;
+        }
+        const std::wstring pipe_name = std::format(
+            L"\\\\.\\pipe\\LiteShellWifiKey_{:08X}{:04X}{:04X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+            static_cast<uint32_t>(rand_guid.Data1),
+            static_cast<uint16_t>(rand_guid.Data2),
+            static_cast<uint16_t>(rand_guid.Data3),
+            static_cast<uint8_t>(rand_guid.Data4[0]),
+            static_cast<uint8_t>(rand_guid.Data4[1]),
+            static_cast<uint8_t>(rand_guid.Data4[2]),
+            static_cast<uint8_t>(rand_guid.Data4[3]),
+            static_cast<uint8_t>(rand_guid.Data4[4]),
+            static_cast<uint8_t>(rand_guid.Data4[5]),
+            static_cast<uint8_t>(rand_guid.Data4[6]),
+            static_cast<uint8_t>(rand_guid.Data4[7]));
+
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        // Grant access exclusively to Built-in Administrators and Creator/Owner
+        if (::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:(A;;GA;;;BA)(A;;GA;;;OW)",
+                SDDL_REVISION_1,
+                &sd,
+                nullptr)) {
+            sa.lpSecurityDescriptor = sd;
+        }
+        struct SdGuard {
+            PSECURITY_DESCRIPTOR ptr = nullptr;
+            ~SdGuard() noexcept {
+                if (ptr != nullptr) {
+                    ::LocalFree(ptr);
+                }
+            }
+        } sd_guard{sd};
+
+        HANDLE h_pipe = ::CreateNamedPipeW(
+            pipe_name.c_str(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            1,
+            0,
+            8192,
+            10000,
+            sd ? &sa : nullptr);
+        if (h_pipe == INVALID_HANDLE_VALUE) {
+            return res;
+        }
+        struct HandleGuard {
+            HANDLE h = nullptr;
+            ~HandleGuard() noexcept {
+                if (h != nullptr && h != INVALID_HANDLE_VALUE) {
+                    ::CloseHandle(h);
+                }
+            }
+        } pipe_guard{h_pipe};
+
+        HANDLE h_evt = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (h_evt == nullptr) {
+            return res;
+        }
+        HandleGuard evt_guard{h_evt};
+
+        OVERLAPPED ov{};
+        ov.hEvent = h_evt;
+        bool connected = false;
+        if (::ConnectNamedPipe(h_pipe, &ov)) {
+            connected = true;
+        } else {
+            const DWORD conn_err = ::GetLastError();
+            if (conn_err == ERROR_PIPE_CONNECTED) {
+                connected = true;
+            } else if (conn_err != ERROR_IO_PENDING) {
+                return res;
+            }
+        }
+
+        std::wstring exe_path(MAX_PATH, L'\0');
+        DWORD len = 0;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            len = ::GetModuleFileNameW(nullptr, exe_path.data(), static_cast<DWORD>(exe_path.size()));
+            if (len == 0) return res;
+            if (len < exe_path.size()) {
+                exe_path.resize(len);
+                break;
+            }
+            exe_path.resize(exe_path.size() * 2u);
+        }
+
+        const std::wstring params = std::format(
+            L"--net-apply wifi-key {} {}",
+            QuoteWin32CmdArg(profile_name),
+            QuoteWin32CmdArg(pipe_name));
+
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        sei.lpVerb = L"runas";
+        sei.lpFile = exe_path.c_str();
+        sei.lpParameters = params.c_str();
+        sei.nShow = SW_HIDE;
+
+        if (!::ShellExecuteExW(&sei)) {
+            if (::GetLastError() == ERROR_CANCELLED) {
+                res.uac_cancelled = true;
+            }
+            (void)::CancelIo(h_pipe);
+            return res;
+        }
+        HandleGuard proc_guard{sei.hProcess};
+
+        if (!connected && sei.hProcess != nullptr) {
+            HANDLE waits[2] = {h_evt, sei.hProcess};
+            const DWORD wr = ::WaitForMultipleObjects(2, waits, FALSE, 15000);
+            if (wr == WAIT_OBJECT_0) {
+                DWORD dummy = 0;
+                connected = (::GetOverlappedResult(h_pipe, &ov, &dummy, FALSE) != FALSE);
+            } else {
+                (void)::CancelIo(h_pipe);
+            }
+        }
+
+        if (connected) {
+            std::vector<uint8_t> buf;
+            uint8_t chunk[2048]{};
+            for (int iter = 0; iter < 16 && buf.size() < 16384u; ++iter) {
+                ::ResetEvent(h_evt);
+                OVERLAPPED read_ov{};
+                read_ov.hEvent = h_evt;
+                DWORD bytes_read = 0;
+                const BOOL r_ok = ::ReadFile(h_pipe, chunk, sizeof(chunk), &bytes_read, &read_ov);
+                if (!r_ok) {
+                    const DWORD err = ::GetLastError();
+                    if (err == ERROR_IO_PENDING) {
+                        if (::WaitForSingleObject(h_evt, 5000) != WAIT_OBJECT_0 ||
+                            !::GetOverlappedResult(h_pipe, &read_ov, &bytes_read, FALSE)) {
+                            (void)::CancelIo(h_pipe);
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if (bytes_read == 0) {
+                    break;
+                }
+                buf.insert(buf.end(), chunk, chunk + bytes_read);
+            }
+            ::SecureZeroMemory(chunk, sizeof(chunk));
+            if (!buf.empty()) {
+                (void)DeserializeWifiSecretPayload(buf.data(), buf.size(), res);
+                ::SecureZeroMemory(buf.data(), buf.size());
+            }
+        }
+
+        if (sei.hProcess != nullptr) {
+            (void)::WaitForSingleObject(sei.hProcess, 5000);
+        }
+        return res;
+    } catch (...) {
+        return res;
     }
 }
 
@@ -2266,10 +2779,26 @@ void QueryActiveConnectionsAndWlanInternet(
                             *out_ethernet_has_internet = true;
                         }
                     } else {
-                        // Exclude virtual / TUN / software adapters (e.g. sing-tun, WSL, Hyper-V)
-                        // from physical connectivity and hover summaries when physical adapters are known.
-                        if (!ethernet_connected || ethernet_interface_guids != nullptr) {
+                        // Virtual / TUN / VPN adapters (e.g. tun0, sing-tun, WireGuard):
+                        // Do NOT mark as physical Ethernet (keeps taskbar icon physical-only),
+                        // but preserve active non-vEthernet connections in active_connections
+                        // so taskbar hover tooltips and Settings reflect active VPN/TUN links.
+                        std::wstring alias_check;
+                        if (has_adapter_id) {
+                            alias_check = ResolveInterfaceAliasFromGuid(adapter_id);
+                        }
+                        auto starts_with_ci = [](std::wstring_view s, std::wstring_view prefix) noexcept {
+                            if (s.size() < prefix.size()) return false;
+                            return ::_wcsnicmp(s.data(), prefix.data(), prefix.size()) == 0;
+                        };
+                        const bool is_vethernet =
+                            starts_with_ci(alias_check, L"vEthernet") ||
+                            starts_with_ci(conn_name, L"vEthernet");
+                        if (is_vethernet && !has_inet) {
                             continue;
+                        }
+                        if (conn_name.empty() && !alias_check.empty()) {
+                            conn_name = std::move(alias_check);
                         }
                     }
 
@@ -2381,6 +2910,389 @@ void QueryActiveConnectionsAndWlanInternet(
         }
     } catch (...) {
     }
+}
+
+[[nodiscard]] bool ContainsAsciiIgnoreCase(std::wstring_view haystack, std::wstring_view needle) noexcept {
+    if (needle.empty() || haystack.size() < needle.size()) {
+        return false;
+    }
+    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        if (::_wcsnicmp(haystack.data() + i, needle.data(), needle.size()) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Enumerates currently present (non-phantom), non-hidden GUID_DEVCLASS_NET PnP devices.
+// - User-disabled present adapters (CM_PROB_DISABLED) remain DIGCF_PRESENT, so disabled
+//   WLAN/Ethernet still appears in Network Status with an Enable button.
+// - Unplugged USB NICs and destroyed Wintun tunnels (CM_PROB_PHANTOM) are excluded by DIGCF_PRESENT.
+// - Secondary WDI/Wi-Fi 7 sub-ports (e.g. Qualcomm FastConnect 7800 WLAN 2..5) share one parent
+//   PnP devnode and have no own NetCfgInstanceId, so they are excluded.
+// - Hidden system pseudo-adapters (Kernel Debug, WAN Miniport) carry NCF_HIDDEN (0x8) and are excluded.
+[[nodiscard]] bool QueryPresentVisibleNetAdapterGuids(std::vector<GUID>& out_guids) noexcept {
+    out_guids.clear();
+    static constexpr GUID kDevClassNetGuid = {
+        0x4d36e972u, 0xe325u, 0x11ceu, {0xbfu, 0xc1u, 0x08u, 0x00u, 0x2bu, 0xe1u, 0x03u, 0x18u}
+    };
+    static constexpr DWORD kNcfHidden = 0x00000008u;
+
+    HDEVINFO hdev = ::SetupDiGetClassDevsW(&kDevClassNetGuid, nullptr, nullptr, DIGCF_PRESENT);
+    if (hdev == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    struct DevInfoGuard {
+        HDEVINFO h = INVALID_HANDLE_VALUE;
+        ~DevInfoGuard() noexcept {
+            if (h != INVALID_HANDLE_VALUE) {
+                ::SetupDiDestroyDeviceInfoList(h);
+            }
+        }
+    } guard{hdev};
+
+    SP_DEVINFO_DATA dev_data{};
+    dev_data.cbSize = sizeof(dev_data);
+    for (DWORD idx = 0; ::SetupDiEnumDeviceInfo(hdev, idx, &dev_data) != FALSE; ++idx) {
+        HKEY hkey = ::SetupDiOpenDevRegKey(
+            hdev, &dev_data, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ);
+        if (hkey == INVALID_HANDLE_VALUE || hkey == nullptr) {
+            continue;
+        }
+        struct RegKeyGuard {
+            HKEY k = nullptr;
+            ~RegKeyGuard() noexcept {
+                if (k != nullptr && k != INVALID_HANDLE_VALUE) {
+                    ::RegCloseKey(k);
+                }
+            }
+        } key_guard{hkey};
+
+        DWORD chars = 0;
+        DWORD chars_cb = sizeof(chars);
+        DWORD chars_type = 0;
+        if (::RegQueryValueExW(
+                hkey, L"Characteristics", nullptr, &chars_type,
+                reinterpret_cast<BYTE*>(&chars), &chars_cb) == ERROR_SUCCESS &&
+            chars_type == REG_DWORD &&
+            (chars & kNcfHidden) != 0) {
+            continue;
+        }
+
+        wchar_t guid_buf[64]{};
+        DWORD guid_cb = sizeof(guid_buf) - sizeof(wchar_t);
+        DWORD guid_type = 0;
+        if (::RegQueryValueExW(
+                hkey, L"NetCfgInstanceId", nullptr, &guid_type,
+                reinterpret_cast<BYTE*>(guid_buf), &guid_cb) != ERROR_SUCCESS ||
+            guid_type != REG_SZ) {
+            continue;
+        }
+        guid_buf[63] = L'\0';
+        GUID aid{};
+        if (SUCCEEDED(::CLSIDFromString(guid_buf, &aid)) && !IsZeroGuid(aid)) {
+            out_guids.push_back(aid);
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::vector<NetworkAdapterEntry> QueryNetworkAdaptersSnapshot(
+    bool wlan_connected,
+    const std::wstring& wlan_ssid,
+    bool wlan_has_internet,
+    bool ethernet_has_internet) noexcept {
+    std::vector<NetworkAdapterEntry> adapters;
+    try {
+        // 1. Collect per-adapter NLM Internet connectivity map
+        std::vector<std::pair<GUID, bool>> nlm_internet_map;
+        {
+            const HRESULT com_hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            const bool should_uninit = (com_hr == S_OK || com_hr == S_FALSE);
+            if (SUCCEEDED(com_hr) || com_hr == RPC_E_CHANGED_MODE) {
+                Microsoft::WRL::ComPtr<INetworkListManager> nlm;
+                Microsoft::WRL::ComPtr<IEnumNetworkConnections> enum_conn;
+                if (SUCCEEDED(::CoCreateInstance(
+                        CLSID_NetworkListManager, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&nlm))) &&
+                    nlm && SUCCEEDED(nlm->GetNetworkConnections(&enum_conn)) && enum_conn) {
+                    for (int guard_idx = 0; guard_idx < 64; ++guard_idx) {
+                        Microsoft::WRL::ComPtr<INetworkConnection> conn;
+                        ULONG fetched = 0;
+                        if (enum_conn->Next(1, conn.ReleaseAndGetAddressOf(), &fetched) != S_OK ||
+                            fetched == 0 || !conn) {
+                            break;
+                        }
+                        VARIANT_BOOL is_conn = VARIANT_FALSE;
+                        if (FAILED(conn->get_IsConnected(&is_conn)) || is_conn == VARIANT_FALSE) {
+                            continue;
+                        }
+                        GUID aid{};
+                        if (FAILED(conn->GetAdapterId(&aid)) || IsZeroGuid(aid)) {
+                            continue;
+                        }
+                        NLM_CONNECTIVITY flags = NLM_CONNECTIVITY_DISCONNECTED;
+                        bool inet = false;
+                        if (SUCCEEDED(conn->GetConnectivity(&flags))) {
+                            inet = (flags & (NLM_CONNECTIVITY_IPV4_INTERNET |
+                                             NLM_CONNECTIVITY_IPV6_INTERNET)) != 0;
+                        }
+                        if (!inet) {
+                            VARIANT_BOOL vb = VARIANT_FALSE;
+                            if (SUCCEEDED(conn->get_IsConnectedToInternet(&vb)) && vb != VARIANT_FALSE) {
+                                inet = true;
+                            }
+                        }
+                        nlm_internet_map.emplace_back(aid, inet);
+                    }
+                }
+                if (should_uninit) {
+                    ::CoUninitialize();
+                }
+            }
+        }
+
+        // 2. Collect IPv4 addresses by InterfaceGuid
+        std::vector<std::pair<GUID, std::wstring>> ipv4_map;
+        {
+            ULONG buf_len = 16384u;
+            std::vector<uint8_t> buf;
+            DWORD ga_err = ERROR_BUFFER_OVERFLOW;
+            for (int attempt = 0; attempt < 3 && ga_err == ERROR_BUFFER_OVERFLOW; ++attempt) {
+                if (buf_len > 2u * 1024u * 1024u) break;
+                buf.resize(buf_len);
+                ga_err = ::GetAdaptersAddresses(
+                    AF_INET,
+                    GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                    nullptr,
+                    reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()),
+                    &buf_len);
+            }
+            if (ga_err == ERROR_SUCCESS && !buf.empty()) {
+                for (PIP_ADAPTER_ADDRESSES aa = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
+                     aa != nullptr;
+                     aa = aa->Next) {
+                    if (aa->AdapterName == nullptr) continue;
+                    std::wstring guid_w;
+                    const int wlen = ::MultiByteToWideChar(CP_UTF8, 0, aa->AdapterName, -1, nullptr, 0);
+                    if (wlen > 1) {
+                        guid_w.resize(static_cast<size_t>(wlen - 1));
+                        ::MultiByteToWideChar(CP_UTF8, 0, aa->AdapterName, -1, guid_w.data(), wlen);
+                    }
+                    GUID aid{};
+                    if (guid_w.empty() || FAILED(::CLSIDFromString(guid_w.c_str(), &aid)) || IsZeroGuid(aid)) {
+                        continue;
+                    }
+                    for (PIP_ADAPTER_UNICAST_ADDRESS ua = aa->FirstUnicastAddress;
+                         ua != nullptr;
+                         ua = ua->Next) {
+                        if (ua->Address.lpSockaddr && ua->Address.lpSockaddr->sa_family == AF_INET) {
+                            std::wstring ip = FormatIpv4Address(
+                                reinterpret_cast<const SOCKADDR_IN*>(ua->Address.lpSockaddr));
+                            if (!ip.empty() && !ip.starts_with(L"169.254.")) {
+                                ipv4_map.emplace_back(aid, std::move(ip));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Enumerate currently present, non-hidden PnP Net adapters to distinguish real
+        //    user-disabled adapters from phantom/unplugged devices and WDI secondary Wi-Fi ports.
+        std::vector<GUID> present_visible_guids;
+        const bool has_pnp_net_set = QueryPresentVisibleNetAdapterGuids(present_visible_guids);
+        auto is_present_visible_pnp = [&](const GUID& gid) noexcept {
+            for (const GUID& pg : present_visible_guids) {
+                if (IsSameGuid(pg, gid)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // 4. Enumerate interfaces via GetIfTable2: include connected interfaces + present physical/disabled ones
+        MIB_IF_TABLE2* table = nullptr;
+        if (::GetIfTable2(&table) != NO_ERROR || table == nullptr) {
+            return adapters;
+        }
+        struct TableGuard {
+            MIB_IF_TABLE2* t = nullptr;
+            ~TableGuard() noexcept {
+                if (t != nullptr) {
+                    ::FreeMibTable(t);
+                }
+            }
+        } tbl_guard{table};
+
+        auto is_noisy_system_pseudo_adapter = [](std::wstring_view alias, std::wstring_view desc) noexcept {
+            if (ContainsAsciiIgnoreCase(desc, L"WAN Miniport") ||
+                ContainsAsciiIgnoreCase(desc, L"Kernel Debug") ||
+                ContainsAsciiIgnoreCase(desc, L"Teredo") ||
+                ContainsAsciiIgnoreCase(desc, L"ISATAP") ||
+                ContainsAsciiIgnoreCase(desc, L"6TO4") ||
+                ContainsAsciiIgnoreCase(desc, L"IP-HTTPS") ||
+                ContainsAsciiIgnoreCase(desc, L"Wi-Fi Direct Virtual") ||
+                ContainsAsciiIgnoreCase(desc, L"Bluetooth Device (Personal Area") ||
+                ContainsAsciiIgnoreCase(desc, L"Hyper-V Virtual Ethernet") ||
+                ContainsAsciiIgnoreCase(desc, L"Npcap Loopback") ||
+                ContainsAsciiIgnoreCase(desc, L"Loopback")) {
+                return true;
+            }
+            if (alias.starts_with(L"Local Area Connection*") ||
+                alias.starts_with(L"本地连接*") ||
+                alias.starts_with(L"vEthernet")) {
+                return true;
+            }
+            return false;
+        };
+
+        for (ULONG i = 0; i < table->NumEntries; ++i) {
+            const MIB_IF_ROW2& row = table->Table[i];
+            if (row.InterfaceAndOperStatusFlags.FilterInterface) {
+                continue;
+            }
+            if (row.Type == IF_TYPE_SOFTWARE_LOOPBACK) {
+                continue;
+            }
+            if (IsZeroGuid(row.InterfaceGuid)) {
+                continue;
+            }
+
+            const std::wstring alias = TrimWhitespace(row.Alias);
+            const std::wstring desc = TrimWhitespace(row.Description);
+            if (alias.empty()) {
+                continue;
+            }
+            if (is_noisy_system_pseudo_adapter(alias, desc)) {
+                continue;
+            }
+
+            const bool is_admin_down = (row.AdminStatus == NET_IF_ADMIN_STATUS_DOWN);
+            const bool is_up = (row.OperStatus == IfOperStatusUp);
+            const bool is_wifi_row =
+                row.Type == IF_TYPE_IEEE80211 ||
+                row.PhysicalMediumType == NdisPhysicalMediumNative802_11 ||
+                row.PhysicalMediumType == NdisPhysicalMediumWirelessLan;
+            const bool is_physical_eth_row =
+                row.Type == IF_TYPE_ETHERNET_CSMACD &&
+                row.InterfaceAndOperStatusFlags.HardwareInterface;
+            const bool in_present_pnp =
+                has_pnp_net_set && is_present_visible_pnp(row.InterfaceGuid);
+
+            if (has_pnp_net_set && is_wifi_row && !in_present_pnp) {
+                continue;
+            }
+            if (is_admin_down) {
+                if (has_pnp_net_set) {
+                    if (!in_present_pnp) {
+                        continue;
+                    }
+                } else if (row.Type == IF_TYPE_TUNNEL &&
+                           !row.InterfaceAndOperStatusFlags.HardwareInterface) {
+                    continue;
+                }
+            }
+
+            const bool is_present_visible_disconnected =
+                row.OperStatus != IfOperStatusNotPresent &&
+                (has_pnp_net_set
+                     ? in_present_pnp
+                     : (row.InterfaceAndOperStatusFlags.HardwareInterface &&
+                        (is_wifi_row || is_physical_eth_row)));
+            if (!is_up && !is_admin_down && !is_present_visible_disconnected) {
+                continue;
+            }
+
+            NetworkAdapterEntry entry{};
+            entry.alias = alias;
+            entry.description = desc;
+            entry.adapter_guid = FormatGuidBracedUpperW(row.InterfaceGuid);
+            entry.admin_enabled = !is_admin_down;
+            entry.is_connected = is_up && !is_admin_down;
+
+            if (is_wifi_row) {
+                entry.kind = NetworkAdapterKind::Wifi;
+                if (entry.is_connected && wlan_connected && !wlan_ssid.empty()) {
+                    entry.description = wlan_ssid;
+                }
+            } else if (is_physical_eth_row) {
+                entry.kind = NetworkAdapterKind::Ethernet;
+            } else if (row.Type == IF_TYPE_PROP_VIRTUAL ||
+                       row.Type == IF_TYPE_TUNNEL ||
+                       row.Type == IF_TYPE_PPP ||
+                       ContainsAsciiIgnoreCase(alias, L"tun") ||
+                       ContainsAsciiIgnoreCase(desc, L"Wintun") ||
+                       ContainsAsciiIgnoreCase(desc, L"WireGuard") ||
+                       ContainsAsciiIgnoreCase(desc, L"Tailscale") ||
+                       ContainsAsciiIgnoreCase(desc, L"TAP-") ||
+                       ContainsAsciiIgnoreCase(desc, L"VPN")) {
+                entry.kind = NetworkAdapterKind::VirtualTun;
+            } else {
+                entry.kind = NetworkAdapterKind::Other;
+            }
+
+            if (entry.is_connected) {
+                const uint64_t rx_bps = (row.ReceiveLinkSpeed < (1ULL << 60)) ? row.ReceiveLinkSpeed : 0ULL;
+                const uint64_t tx_bps = (row.TransmitLinkSpeed < (1ULL << 60)) ? row.TransmitLinkSpeed : 0ULL;
+                const uint64_t speed_bps = (std::max)(rx_bps, tx_bps);
+                if (speed_bps > 0) {
+                    entry.link_speed_mbps = speed_bps / 1'000'000ULL;
+                }
+                for (const auto& [gid, ip] : ipv4_map) {
+                    if (IsSameGuid(gid, row.InterfaceGuid)) {
+                        entry.ipv4_address = ip;
+                        break;
+                    }
+                }
+                bool found_nlm = false;
+                for (const auto& [gid, inet] : nlm_internet_map) {
+                    if (IsSameGuid(gid, row.InterfaceGuid)) {
+                        found_nlm = true;
+                        entry.has_internet = entry.has_internet || inet;
+                    }
+                }
+                if (!found_nlm && !entry.has_internet) {
+                    if (entry.kind == NetworkAdapterKind::Wifi && wlan_has_internet) {
+                        entry.has_internet = true;
+                    } else if (entry.kind == NetworkAdapterKind::Ethernet && ethernet_has_internet) {
+                        entry.has_internet = true;
+                    }
+                }
+            }
+
+            adapters.push_back(std::move(entry));
+        }
+
+        auto kind_rank = [](NetworkAdapterKind k) noexcept -> int {
+            switch (k) {
+                case NetworkAdapterKind::Ethernet:   return 0;
+                case NetworkAdapterKind::Wifi:       return 1;
+                case NetworkAdapterKind::VirtualTun: return 2;
+                case NetworkAdapterKind::Other:
+                default:                             return 3;
+            }
+        };
+        std::stable_sort(
+            adapters.begin(),
+            adapters.end(),
+            [&](const NetworkAdapterEntry& a, const NetworkAdapterEntry& b) {
+                if (a.is_connected != b.is_connected) {
+                    return a.is_connected && !b.is_connected;
+                }
+                if (a.admin_enabled != b.admin_enabled) {
+                    return a.admin_enabled && !b.admin_enabled;
+                }
+                const int ra = kind_rank(a.kind);
+                const int rb = kind_rank(b.kind);
+                if (ra != rb) {
+                    return ra < rb;
+                }
+                return a.alias < b.alias;
+            });
+    } catch (...) {
+    }
+    return adapters;
 }
 
 [[nodiscard]] std::vector<WifiNetworkEntry> EnumerateAvailableWifiNetworks(
@@ -4068,25 +4980,27 @@ struct WlanConnectWaitResult {
     return outcome;
 }
 
-void QueryWlanRadioStateViaWlanApi(bool& out_supported, bool& out_enabled) noexcept {
+[[nodiscard]] bool QueryWlanRadioStateViaWlanApi(bool& out_supported, bool& out_enabled) noexcept {
     out_supported = false;
     out_enabled = false;
 
     WlanDynamicApi wlan;
     if (!wlan.IsValid() || !wlan.QueryInterface) {
-        return;
+        return false;
     }
 
     DWORD negotiated_ver = 0;
     HANDLE client_handle = nullptr;
     if (wlan.OpenHandle(2, nullptr, &negotiated_ver, &client_handle) != ERROR_SUCCESS ||
         client_handle == nullptr) {
-        return;
+        return false;
     }
 
+    bool queried = false;
     PWLAN_INTERFACE_INFO_LIST if_list = nullptr;
     if (wlan.EnumInterfaces(client_handle, nullptr, &if_list) == ERROR_SUCCESS &&
         if_list != nullptr) {
+        queried = true;
         out_supported = (if_list->dwNumberOfItems > 0);
         for (DWORD i = 0; i < if_list->dwNumberOfItems && !out_enabled; ++i) {
             const GUID& if_guid = if_list->InterfaceInfo[i].InterfaceGuid;
@@ -4120,6 +5034,7 @@ void QueryWlanRadioStateViaWlanApi(bool& out_supported, bool& out_enabled) noexc
     }
 
     wlan.CloseHandle(client_handle, nullptr);
+    return queried;
 }
 
 void SetWlanInterfaceRadioAndAutoconf(
@@ -4938,6 +5853,22 @@ int RadioNetworkService::ExecuteElevatedNetApplyCommand(int argc, wchar_t** argv
         return ApplyWifiMeteredInternal(argv[3], is_fixed, guid_arg);
     }
 
+    if (argc == 5 && ::_wcsicmp(argv[2], L"adapter") == 0) {
+        bool enable = false;
+        if (::_wcsicmp(argv[4], L"enable") == 0) {
+            enable = true;
+        } else if (::_wcsicmp(argv[4], L"disable") == 0) {
+            enable = false;
+        } else {
+            return 2;
+        }
+        return ApplyNetworkAdapterEnabledInternal(argv[3], enable);
+    }
+
+    if (argc == 5 && ::_wcsicmp(argv[2], L"wifi-key") == 0) {
+        return WriteWifiProfileSecretToPipeInternal(argv[3], argv[4]);
+    }
+
     return 2;
 }
 
@@ -4950,6 +5881,7 @@ struct RadioNetworkService::SharedQueue {
     std::condition_variable cv;
     std::vector<QueuedCommand> pending;
     std::atomic<bool> stop_requested{false};
+    std::atomic<bool> radios_dirty{false};
 
     // Active Wi-Fi connection attempt state (guarded by mutex)
     bool connect_attempt_active = false;
@@ -4982,10 +5914,34 @@ struct RadioNetworkService::SharedQueue {
     }
 };
 
-RadioNetworkService::RadioNetworkService() = default;
+RadioNetworkService::RadioNetworkService()
+    : service_alive_(std::make_shared<std::atomic<bool>>(true)) {}
 
 RadioNetworkService::~RadioNetworkService() noexcept {
+    if (service_alive_) {
+        service_alive_->store(false, std::memory_order_release);
+    }
     Stop();
+}
+
+void RadioNetworkService::AcquireFullModeHold() noexcept {
+    full_mode_hold_count_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void RadioNetworkService::ReleaseFullModeHold() noexcept {
+    int32_t prev = full_mode_hold_count_.load(std::memory_order_acquire);
+    while (prev > 0 &&
+           !full_mode_hold_count_.compare_exchange_weak(prev, prev - 1, std::memory_order_acq_rel)) {
+    }
+}
+
+void RadioNetworkService::EnqueueCommandEnsureRunning(QueuedCommand cmd) {
+    if (!running_.load(std::memory_order_acquire) || !queue_) {
+        (void)Start();
+    }
+    if (auto q = queue_) {
+        q->Enqueue(std::move(cmd));
+    }
 }
 
 void RadioNetworkService::RefreshLightweightIfNeeded() noexcept {
@@ -5022,13 +5978,15 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
         if (row.InterfaceAndOperStatusFlags.FilterInterface) {
             continue;
         }
-        if (row.Type == IF_TYPE_IEEE80211 && row.OperStatus != IfOperStatusNotPresent) {
+        if (row.Type == IF_TYPE_IEEE80211 &&
+            row.InterfaceAndOperStatusFlags.HardwareInterface &&
+            row.AdminStatus == NET_IF_ADMIN_STATUS_UP &&
+            row.OperStatus != IfOperStatusNotPresent) {
             wlan_present = true;
             if (!IsZeroGuid(row.InterfaceGuid)) {
                 wlan_all_guids.push_back(row.InterfaceGuid);
             }
-            if (row.AdminStatus == NET_IF_ADMIN_STATUS_UP &&
-                row.OperStatus != IfOperStatusDown &&
+            if (row.OperStatus != IfOperStatusDown &&
                 row.OperStatus != IfOperStatusLowerLayerDown) {
                 wlan_up_or_dormant = true;
             }
@@ -5061,14 +6019,13 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
         disconnected_wlan_guids = std::move(wlan_all_guids);
     }
     if (wlan_present && !wlan_connected) {
-        // When Wi-Fi radio is ON but not associated with any AP, MIB_IF_ROW2.OperStatus is
-        // IfOperStatusDown; query the true hardware/software radio state via WlanQueryInterface
-        // so lightweight snapshots never falsely flip wlan_enabled to false.
+        // When Wi-Fi radio is ON (or OFF) and not associated with any AP, MIB_IF_ROW2.OperStatus
+        // is IfOperStatusDown; query the live hardware/software radio state via WlanQueryInterface.
         bool api_supported = false;
         bool api_enabled = false;
-        QueryWlanRadioStateViaWlanApi(api_supported, api_enabled);
-        if (api_supported) {
-            wlan_up_or_dormant = api_enabled;
+        if (QueryWlanRadioStateViaWlanApi(api_supported, api_enabled)) {
+            wlan_present = api_supported;
+            wlan_up_or_dormant = api_supported && api_enabled;
         }
     }
 
@@ -5091,6 +6048,8 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
     bool reg_airplane_enabled = false;
     const bool has_reg_airplane = QueryAirplaneModeFromRegistry(reg_airplane_enabled);
     const bool lightweight_hotspot_supported = wlan_present && !IsHotspotDisabledByPolicy();
+    std::vector<NetworkAdapterEntry> network_adapters = QueryNetworkAdaptersSnapshot(
+        wlan_connected, wlan_ssid, wlan_has_internet, ethernet_has_internet);
 
     RadioNetworkSnapshot snap_copy;
     StateChangedCallback cb;
@@ -5121,6 +6080,7 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
             current_snapshot_.wlan_ssid != wlan_ssid ||
             current_snapshot_.wlan_signal_quality != wlan_sig ||
             current_snapshot_.active_connections != active_connections ||
+            current_snapshot_.network_adapters != network_adapters ||
             current_snapshot_.airplane_mode_supported != next_airplane_supported ||
             current_snapshot_.airplane_mode_enabled != next_airplane_enabled ||
             current_snapshot_.hotspot_supported != next_hotspot_supported) {
@@ -5140,6 +6100,7 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
             current_snapshot_.wlan_ssid = std::move(wlan_ssid);
             current_snapshot_.wlan_signal_quality = wlan_sig;
             current_snapshot_.active_connections = std::move(active_connections);
+            current_snapshot_.network_adapters = std::move(network_adapters);
             current_snapshot_.airplane_mode_supported = next_airplane_supported;
             current_snapshot_.airplane_mode_enabled = next_airplane_enabled;
             current_snapshot_.hotspot_supported = next_hotspot_supported;
@@ -5404,12 +6365,25 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                         if (notif_data == nullptr || context == nullptr) {
                             return;
                         }
+                        auto* sq = static_cast<SharedQueue*>(context);
+
+                        if (notif_data->NotificationSource == WLAN_NOTIFICATION_SOURCE_MSM) {
+                            if (notif_data->NotificationCode == wlan_notification_msm_radio_state_change) {
+                                sq->Enqueue(QueuedCommand{ActionType::Refresh});
+                            }
+                            return;
+                        }
                         if (notif_data->NotificationSource != WLAN_NOTIFICATION_SOURCE_ACM) {
                             return;
                         }
-                        auto* sq = static_cast<SharedQueue*>(context);
 
                         const DWORD code = notif_data->NotificationCode;
+                        if (code == wlan_notification_acm_interface_arrival ||
+                            code == wlan_notification_acm_interface_removal) {
+                            sq->radios_dirty.store(true, std::memory_order_release);
+                            sq->Enqueue(QueuedCommand{ActionType::Refresh});
+                            return;
+                        }
                         if (code != wlan_notification_acm_connection_attempt_fail &&
                             code != wlan_notification_acm_connection_complete &&
                             code != wlan_notification_acm_disconnected) {
@@ -5489,7 +6463,7 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                         DWORD prev_source = 0;
                         if (notif_wlan.RegisterNotification(
                                 notif_client_handle,
-                                WLAN_NOTIFICATION_SOURCE_ACM,
+                                WLAN_NOTIFICATION_SOURCE_ACM | WLAN_NOTIFICATION_SOURCE_MSM,
                                 TRUE,
                                 &WlanNotifThunk::Callback,
                                 q.get(),
@@ -5504,6 +6478,33 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                 }
 
                 enumerate_radios();
+
+                // Zero-polling IP interface change watch in full mode so external adapter
+                // disable/enable (e.g. ncpa.cpl) updates the Settings Network tab immediately.
+                HANDLE full_ip_notify_handle = nullptr;
+                struct FullIpChangeCtx {
+                    std::weak_ptr<SharedQueue> weak_q;
+                } full_ip_change_ctx{weak_q};
+                struct FullIpChangeThunk {
+                    static VOID NETIOAPI_API_ Callback(
+                        PVOID caller_ctx,
+                        PMIB_IPINTERFACE_ROW,
+                        MIB_NOTIFICATION_TYPE) noexcept {
+                        auto* ctx = static_cast<FullIpChangeCtx*>(caller_ctx);
+                        if (ctx == nullptr) {
+                            return;
+                        }
+                        if (auto sq = ctx->weak_q.lock()) {
+                            sq->Enqueue(QueuedCommand{ActionType::Refresh});
+                        }
+                    }
+                };
+                (void)::NotifyIpInterfaceChange(
+                    AF_UNSPEC,
+                    &FullIpChangeThunk::Callback,
+                    &full_ip_change_ctx,
+                    FALSE,
+                    &full_ip_notify_handle);
 
                 // Zero-polling registry watch for external Airplane Mode changes
                 // (HKLM\SYSTEM\CurrentControlSet\Control\RadioManagement\SystemRadioState).
@@ -5571,9 +6572,13 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                 }
 
                 auto set_wlan_power = [&](bool turn_on) noexcept {
-                    if (wifi_radios.empty()) {
-                        enumerate_radios();
-                    }
+                    // Always re-enumerate WinRT Radio proxies before toggling power: a cached Radio
+                    // object from before a NIC disable/re-enable keeps a stale in-proc State() and
+                    // can silently short-circuit SetStateAsync(On) -> Allowed without turning the
+                    // real software radio on.
+                    q->radios_dirty.store(false, std::memory_order_release);
+                    enumerate_radios();
+
                     const RadioState target = turn_on ? RadioState::On : RadioState::Off;
                     bool any_winrt_ok = false;
                     for (Radio& r : wifi_radios) {
@@ -5584,13 +6589,25 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                         } catch (...) {
                         }
                     }
-                    const bool need_sw_radio_fallback = wifi_radios.empty() || !any_winrt_ok;
+                    bool need_sw_radio_fallback = wifi_radios.empty() || !any_winrt_ok;
+                    if (!need_sw_radio_fallback) {
+                        bool api_sup = false;
+                        bool api_on = false;
+                        if (QueryWlanRadioStateViaWlanApi(api_sup, api_on) && api_sup && api_on != turn_on) {
+                            need_sw_radio_fallback = true;
+                        }
+                    }
                     if (turn_on || need_sw_radio_fallback) {
                         SetWlanInterfaceRadioAndAutoconf(turn_on, need_sw_radio_fallback);
                     }
                 };
 
                 auto is_wlan_currently_on = [&]() noexcept -> bool {
+                    bool api_sup = false;
+                    bool api_on = false;
+                    if (QueryWlanRadioStateViaWlanApi(api_sup, api_on)) {
+                        return api_sup && api_on;
+                    }
                     if (wifi_radios.empty()) {
                         enumerate_radios();
                     }
@@ -5602,10 +6619,7 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                         } catch (...) {
                         }
                     }
-                    bool api_sup = false;
-                    bool api_on = false;
-                    QueryWlanRadioStateViaWlanApi(api_sup, api_on);
-                    return api_on;
+                    return false;
                 };
 
                 std::wstring retained_wifi_msg;
@@ -5659,7 +6673,7 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                                               const std::wstring& hotspot_msg,
                                               bool hotspot_msg_is_error,
                                               bool force_portal_probe = false) noexcept -> RadioNetworkSnapshot {
-                    if (wifi_radios.empty()) {
+                    if (q->radios_dirty.exchange(false, std::memory_order_acq_rel) || wifi_radios.empty()) {
                         enumerate_radios();
                     }
 
@@ -5680,26 +6694,38 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                     }
 
                     // 1. WLAN state + available networks
-                    snap.wlan_supported = !wifi_radios.empty();
+                    // Query WlanApi directly as the live kernel/driver source of truth so stale
+                    // WinRT Radio proxies (after NIC disable/re-enable) never report a phantom ON
+                    // state; self-heal WinRT Radio subscriptions whenever they diverge.
+                    bool api_supported = false;
+                    bool api_enabled = false;
+                    const bool api_queried = QueryWlanRadioStateViaWlanApi(api_supported, api_enabled);
+
+                    bool winrt_any_on = false;
+                    bool winrt_read_failed = false;
                     for (const Radio& r : wifi_radios) {
                         try {
                             if (r.State() == RadioState::On) {
-                                snap.wlan_enabled = true;
+                                winrt_any_on = true;
                                 break;
                             }
                         } catch (...) {
+                            winrt_read_failed = true;
                         }
                     }
-                    if (!snap.wlan_enabled) {
-                        bool api_supported = false;
-                        bool api_enabled = false;
-                        QueryWlanRadioStateViaWlanApi(api_supported, api_enabled);
-                        if (api_supported) {
-                            snap.wlan_supported = true;
-                            if (api_enabled) {
-                                snap.wlan_enabled = true;
-                            }
+
+                    if (api_queried) {
+                        snap.wlan_supported = api_supported;
+                        snap.wlan_enabled = api_supported && api_enabled;
+                        const bool winrt_supported = !wifi_radios.empty();
+                        if (winrt_read_failed ||
+                            winrt_supported != api_supported ||
+                            (api_supported && winrt_any_on != api_enabled)) {
+                            enumerate_radios();
                         }
+                    } else {
+                        snap.wlan_supported = !wifi_radios.empty();
+                        snap.wlan_enabled = winrt_any_on;
                     }
 
                     if (snap.wlan_enabled) {
@@ -5821,6 +6847,10 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                     // 3. System Airplane Mode state (RmSvc / Registry fallback)
                     QueryAirplaneModeState(snap.airplane_mode_supported, snap.airplane_mode_enabled);
                     snap.airplane_mode_busy = false;
+
+                    // 4. Connected & administratively disabled network adapters
+                    snap.network_adapters = QueryNetworkAdaptersSnapshot(
+                        snap.wlan_connected, snap.wlan_ssid, snap.wlan_has_internet, snap.ethernet_has_internet);
 
                     if (q->stop_requested.load(std::memory_order_acquire)) {
                         return snap;
@@ -6568,6 +7598,10 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                     }
                 }
 
+                if (full_ip_notify_handle != nullptr) {
+                    ::CancelMibChangeNotify2(full_ip_notify_handle);
+                    full_ip_notify_handle = nullptr;
+                }
                 if (airplane_reg_wait != nullptr) {
                     (void)::UnregisterWaitEx(airplane_reg_wait, INVALID_HANDLE_VALUE);
                     airplane_reg_wait = nullptr;
@@ -6646,6 +7680,10 @@ bool RadioNetworkService::DowngradeToLightweightIfIdle() noexcept {
     if (!running_.load(std::memory_order_acquire)) {
         return false;
     }
+    if (full_mode_hold_count_.load(std::memory_order_acquire) > 0 ||
+        elevated_op_in_flight_.load(std::memory_order_acquire) > 0) {
+        return false;
+    }
     {
         std::lock_guard lock(state_mutex_);
         if (current_snapshot_.hotspot_busy ||
@@ -6681,41 +7719,31 @@ RadioNetworkSnapshot RadioNetworkService::GetSnapshot() const {
 }
 
 void RadioNetworkService::RequestRefreshAsync() {
-    if (auto q = queue_) {
-        q->Enqueue(QueuedCommand{ActionType::Refresh});
-    }
+    EnqueueCommandEnsureRunning(QueuedCommand{ActionType::Refresh});
 }
 
 void RadioNetworkService::SetWlanEnabledAsync(bool enabled) {
-    if (auto q = queue_) {
-        q->Enqueue(QueuedCommand{enabled ? ActionType::SetWlanOn : ActionType::SetWlanOff});
-    }
+    EnqueueCommandEnsureRunning(QueuedCommand{enabled ? ActionType::SetWlanOn : ActionType::SetWlanOff});
 }
 
 void RadioNetworkService::ToggleWlanAsync() {
-    if (auto q = queue_) {
-        q->Enqueue(QueuedCommand{ActionType::ToggleWlan});
-    }
+    EnqueueCommandEnsureRunning(QueuedCommand{ActionType::ToggleWlan});
 }
 
 void RadioNetworkService::ScanWifiNetworksAsync() {
-    if (auto q = queue_) {
-        q->Enqueue(QueuedCommand{ActionType::ScanWifi});
-    }
+    EnqueueCommandEnsureRunning(QueuedCommand{ActionType::ScanWifi});
 }
 
 void RadioNetworkService::ConnectWifiNetworkAsync(
     std::wstring ssid,
     std::optional<std::wstring> password_opt,
     bool auto_connect) {
-    if (auto q = queue_) {
-        QueuedCommand cmd{};
-        cmd.type = ActionType::ConnectWifi;
-        cmd.ssid = std::move(ssid);
-        cmd.password_opt = std::move(password_opt);
-        cmd.auto_connect = auto_connect;
-        q->Enqueue(std::move(cmd));
-    }
+    QueuedCommand cmd{};
+    cmd.type = ActionType::ConnectWifi;
+    cmd.ssid = std::move(ssid);
+    cmd.password_opt = std::move(password_opt);
+    cmd.auto_connect = auto_connect;
+    EnqueueCommandEnsureRunning(std::move(cmd));
 }
 
 void RadioNetworkService::ConnectHiddenWifiNetworkAsync(
@@ -6726,15 +7754,13 @@ void RadioNetworkService::ConnectHiddenWifiNetworkAsync(
     if (ssid.empty()) {
         return;
     }
-    if (auto q = queue_) {
-        QueuedCommand cmd{};
-        cmd.type = ActionType::ConnectHiddenWifi;
-        cmd.ssid = std::move(ssid);
-        cmd.password_opt = std::move(password_opt);
-        cmd.hidden_security = security;
-        cmd.auto_connect = auto_connect;
-        q->Enqueue(std::move(cmd));
-    }
+    QueuedCommand cmd{};
+    cmd.type = ActionType::ConnectHiddenWifi;
+    cmd.ssid = std::move(ssid);
+    cmd.password_opt = std::move(password_opt);
+    cmd.hidden_security = security;
+    cmd.auto_connect = auto_connect;
+    EnqueueCommandEnsureRunning(std::move(cmd));
 }
 
 void RadioNetworkService::ConnectEnterpriseWifiNetworkAsync(
@@ -6745,15 +7771,13 @@ void RadioNetworkService::ConnectEnterpriseWifiNetworkAsync(
     if (ssid.empty()) {
         return;
     }
-    if (auto q = queue_) {
-        QueuedCommand cmd{};
-        cmd.type = ActionType::ConnectEnterpriseWifi;
-        cmd.ssid = std::move(ssid);
-        cmd.username = std::move(username);
-        cmd.password_opt = std::move(password);
-        cmd.auto_connect = auto_connect;
-        q->Enqueue(std::move(cmd));
-    }
+    QueuedCommand cmd{};
+    cmd.type = ActionType::ConnectEnterpriseWifi;
+    cmd.ssid = std::move(ssid);
+    cmd.username = std::move(username);
+    cmd.password_opt = std::move(password);
+    cmd.auto_connect = auto_connect;
+    EnqueueCommandEnsureRunning(std::move(cmd));
 }
 
 void RadioNetworkService::SetWifiProfileAutoConnectAsync(
@@ -6762,25 +7786,19 @@ void RadioNetworkService::SetWifiProfileAutoConnectAsync(
     if (profile_name.empty()) {
         return;
     }
-    if (auto q = queue_) {
-        QueuedCommand cmd{};
-        cmd.type = ActionType::SetWifiProfileAutoConnect;
-        cmd.ssid = std::move(profile_name);
-        cmd.auto_connect = auto_connect;
-        q->Enqueue(std::move(cmd));
-    }
+    QueuedCommand cmd{};
+    cmd.type = ActionType::SetWifiProfileAutoConnect;
+    cmd.ssid = std::move(profile_name);
+    cmd.auto_connect = auto_connect;
+    EnqueueCommandEnsureRunning(std::move(cmd));
 }
 
 void RadioNetworkService::ProbeCaptivePortalAsync() {
-    if (auto q = queue_) {
-        q->Enqueue(QueuedCommand{ActionType::ProbeCaptivePortal});
-    }
+    EnqueueCommandEnsureRunning(QueuedCommand{ActionType::ProbeCaptivePortal});
 }
 
 void RadioNetworkService::RefreshConnectionDetailsAsync() {
-    if (auto q = queue_) {
-        q->Enqueue(QueuedCommand{ActionType::RefreshConnectionDetails});
-    }
+    EnqueueCommandEnsureRunning(QueuedCommand{ActionType::RefreshConnectionDetails});
 }
 
 void RadioNetworkService::SetWifiNetworkCategoryAsync(
@@ -6791,12 +7809,40 @@ void RadioNetworkService::SetWifiNetworkCategoryAsync(
          target_category != WifiNetworkCategory::Private)) {
         return;
     }
-    if (auto q = queue_) {
-        QueuedCommand cmd{};
-        cmd.type = ActionType::SetWifiNetworkCategory;
-        cmd.ssid = std::move(adapter_guid);
-        cmd.target_category = target_category;
-        q->Enqueue(std::move(cmd));
+    // Run UAC-elevated apply off the serial worker thread so prompts never stall other commands.
+    auto alive = service_alive_;
+    elevated_op_in_flight_.fetch_add(1, std::memory_order_acq_rel);
+    try {
+        std::thread([this, alive = std::move(alive), adapter_guid = std::move(adapter_guid), target_category]() {
+            struct FlightGuard {
+                RadioNetworkService* svc;
+                std::shared_ptr<std::atomic<bool>> alive_tok;
+                ~FlightGuard() noexcept {
+                    if (alive_tok && alive_tok->load(std::memory_order_acquire)) {
+                        svc->elevated_op_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+                    }
+                }
+            } guard{this, alive};
+
+            const bool ok = PerformSetWifiNetworkCategory(adapter_guid, target_category);
+            if (!ok || !alive || !alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            constexpr int kWaitStepsMs[] = {150, 300, 450};
+            for (const int wait_ms : kWaitStepsMs) {
+                ::Sleep(static_cast<DWORD>(wait_ms));
+                if (!alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                RefreshConnectionDetailsAsync();
+                const auto cur = GetSnapshot();
+                if (cur.wifi_connection_details.network_category == target_category) {
+                    break;
+                }
+            }
+        }).detach();
+    } catch (...) {
+        elevated_op_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
     }
 }
 
@@ -6807,13 +7853,133 @@ void RadioNetworkService::SetWifiMeteredAsync(
     if (profile_name.empty()) {
         return;
     }
-    if (auto q = queue_) {
-        QueuedCommand cmd{};
-        cmd.type = ActionType::SetWifiMetered;
-        cmd.ssid = std::move(profile_name);
-        cmd.adapter_guid = std::move(adapter_guid);
-        cmd.metered = metered;
-        q->Enqueue(std::move(cmd));
+    auto alive = service_alive_;
+    elevated_op_in_flight_.fetch_add(1, std::memory_order_acq_rel);
+    try {
+        std::thread([this,
+                     alive = std::move(alive),
+                     profile_name = std::move(profile_name),
+                     metered,
+                     adapter_guid = std::move(adapter_guid)]() {
+            struct FlightGuard {
+                RadioNetworkService* svc;
+                std::shared_ptr<std::atomic<bool>> alive_tok;
+                ~FlightGuard() noexcept {
+                    if (alive_tok && alive_tok->load(std::memory_order_acquire)) {
+                        svc->elevated_op_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+                    }
+                }
+            } guard{this, alive};
+
+            const bool ok = PerformSetWifiMetered(profile_name, metered, adapter_guid);
+            if (!ok || !alive || !alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            constexpr int kWaitStepsMs[] = {150, 300, 450};
+            for (const int wait_ms : kWaitStepsMs) {
+                ::Sleep(static_cast<DWORD>(wait_ms));
+                if (!alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                RefreshConnectionDetailsAsync();
+                const auto cur = GetSnapshot();
+                if (cur.wifi_connection_details.metered_known &&
+                    cur.wifi_connection_details.is_metered == metered) {
+                    break;
+                }
+            }
+        }).detach();
+    } catch (...) {
+        elevated_op_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+}
+
+void RadioNetworkService::SetNetworkAdapterEnabledAsync(
+    std::wstring adapter_alias,
+    bool enable,
+    std::function<void(bool ok, bool uac_cancelled)> on_done) {
+    if (adapter_alias.empty()) {
+        if (on_done) on_done(false, false);
+        return;
+    }
+    auto alive = service_alive_;
+    elevated_op_in_flight_.fetch_add(1, std::memory_order_acq_rel);
+    try {
+        std::thread([this,
+                     alive = std::move(alive),
+                     adapter_alias = std::move(adapter_alias),
+                     enable,
+                     on_done = std::move(on_done)]() {
+            struct FlightGuard {
+                RadioNetworkService* svc;
+                std::shared_ptr<std::atomic<bool>> alive_tok;
+                ~FlightGuard() noexcept {
+                    if (alive_tok && alive_tok->load(std::memory_order_acquire)) {
+                        svc->elevated_op_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+                    }
+                }
+            } guard{this, alive};
+
+            bool uac_cancelled = false;
+            const bool ok = PerformSetNetworkAdapterEnabled(adapter_alias, enable, &uac_cancelled);
+            if (alive && alive->load(std::memory_order_acquire)) {
+                if (ok) {
+                    ::Sleep(300);
+                    RequestRefreshAsync();
+                    ::Sleep(700);
+                    if (alive->load(std::memory_order_acquire)) {
+                        RequestRefreshAsync();
+                    }
+                }
+                if (on_done) {
+                    try {
+                        on_done(ok, uac_cancelled);
+                    } catch (...) {
+                    }
+                }
+            }
+        }).detach();
+    } catch (...) {
+        elevated_op_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+        if (on_done) on_done(false, false);
+    }
+}
+
+void RadioNetworkService::QueryWifiProfilePasswordAsync(
+    std::wstring profile_name,
+    std::function<void(WifiProfileSecretResult)> on_done) {
+    if (profile_name.empty()) {
+        if (on_done) on_done(WifiProfileSecretResult{});
+        return;
+    }
+    auto alive = service_alive_;
+    elevated_op_in_flight_.fetch_add(1, std::memory_order_acq_rel);
+    try {
+        std::thread([this,
+                     alive = std::move(alive),
+                     profile_name = std::move(profile_name),
+                     on_done = std::move(on_done)]() {
+            struct FlightGuard {
+                RadioNetworkService* svc;
+                std::shared_ptr<std::atomic<bool>> alive_tok;
+                ~FlightGuard() noexcept {
+                    if (alive_tok && alive_tok->load(std::memory_order_acquire)) {
+                        svc->elevated_op_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+                    }
+                }
+            } guard{this, alive};
+
+            WifiProfileSecretResult res = RunElevatedQueryWifiProfileSecret(profile_name);
+            if (alive && alive->load(std::memory_order_acquire) && on_done) {
+                try {
+                    on_done(std::move(res));
+                } catch (...) {
+                }
+            }
+        }).detach();
+    } catch (...) {
+        elevated_op_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+        if (on_done) on_done(WifiProfileSecretResult{});
     }
 }
 
@@ -6821,57 +7987,44 @@ void RadioNetworkService::ForgetWifiNetworkAsync(std::wstring ssid) {
     if (ssid.empty()) {
         return;
     }
-    if (auto q = queue_) {
-        QueuedCommand cmd{};
-        cmd.type = ActionType::ForgetWifi;
-        cmd.ssid = std::move(ssid);
-        q->Enqueue(std::move(cmd));
-    }
+    QueuedCommand cmd{};
+    cmd.type = ActionType::ForgetWifi;
+    cmd.ssid = std::move(ssid);
+    EnqueueCommandEnsureRunning(std::move(cmd));
 }
 
 void RadioNetworkService::DisconnectWifiAsync() {
-    if (auto q = queue_) {
-        q->Enqueue(QueuedCommand{ActionType::DisconnectWifi});
-    }
+    EnqueueCommandEnsureRunning(QueuedCommand{ActionType::DisconnectWifi});
 }
 
 void RadioNetworkService::SetHotspotEnabledAsync(bool enabled) {
-    if (auto q = queue_) {
-        q->Enqueue(QueuedCommand{enabled ? ActionType::SetHotspotOn : ActionType::SetHotspotOff});
-    }
+    EnqueueCommandEnsureRunning(
+        QueuedCommand{enabled ? ActionType::SetHotspotOn : ActionType::SetHotspotOff});
 }
 
 void RadioNetworkService::ToggleHotspotAsync() {
-    if (auto q = queue_) {
-        q->Enqueue(QueuedCommand{ActionType::ToggleHotspot});
-    }
+    EnqueueCommandEnsureRunning(QueuedCommand{ActionType::ToggleHotspot});
 }
 
 void RadioNetworkService::ConfigureHotspotAsync(
     std::wstring ssid,
     std::wstring passphrase,
     HotspotBand band) {
-    if (auto q = queue_) {
-        QueuedCommand cmd{};
-        cmd.type = ActionType::ConfigureHotspot;
-        cmd.ssid = std::move(ssid);
-        cmd.passphrase = std::move(passphrase);
-        cmd.band = band;
-        q->Enqueue(std::move(cmd));
-    }
+    QueuedCommand cmd{};
+    cmd.type = ActionType::ConfigureHotspot;
+    cmd.ssid = std::move(ssid);
+    cmd.passphrase = std::move(passphrase);
+    cmd.band = band;
+    EnqueueCommandEnsureRunning(std::move(cmd));
 }
 
 void RadioNetworkService::ToggleAirplaneModeAsync() {
-    if (auto q = queue_) {
-        q->Enqueue(QueuedCommand{ActionType::ToggleAirplaneMode});
-    }
+    EnqueueCommandEnsureRunning(QueuedCommand{ActionType::ToggleAirplaneMode});
 }
 
 void RadioNetworkService::SetAirplaneModeEnabledAsync(bool enabled) {
-    if (auto q = queue_) {
-        q->Enqueue(
-            QueuedCommand{enabled ? ActionType::SetAirplaneModeOn : ActionType::SetAirplaneModeOff});
-    }
+    EnqueueCommandEnsureRunning(
+        QueuedCommand{enabled ? ActionType::SetAirplaneModeOn : ActionType::SetAirplaneModeOff});
 }
 
 } // namespace liteshell::os

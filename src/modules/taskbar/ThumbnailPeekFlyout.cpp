@@ -2208,6 +2208,12 @@ ID2D1Bitmap1* ThumbnailPeekFlyout::ResolveCardHighResIconBitmap(
         (current_group_.pinned_item.aumid == kFileManagerAumid) ||
         (current_group_.pinned_item.id == "builtin-filemgr");
 
+    const bool is_settings_window =
+        (current_group_.aumid == kSettingsAumid) ||
+        (inst.aumid == kSettingsAumid) ||
+        (current_group_.pinned_item.aumid == kSettingsAumid) ||
+        EqualsCaseInsensitiveAsciiW(current_group_.pinned_item.target, kSettingsTargetUri);
+
     const bool is_control_panel =
         IsControlPanelAumid(inst.aumid) ||
         IsControlPanelAumid(current_group_.aumid) ||
@@ -2228,7 +2234,8 @@ ID2D1Bitmap1* ThumbnailPeekFlyout::ResolveCardHighResIconBitmap(
 
     const bool is_cabinet_explorer =
         (inst.class_name == L"CabinetWClass" && !is_control_panel);
-    if (!is_file_manager && !is_control_panel && !is_cabinet_explorer && !inst.is_uwp &&
+    if (!is_file_manager && !is_settings_window && !is_control_panel && !is_cabinet_explorer &&
+        !inst.is_uwp &&
         inst.runtime_icon_bitmap.IsValid() &&
         ((inst.runtime_icon_changed &&
           (desired_dip <= 24.0f || inst.runtime_icon_bitmap.width >= 32)) ||
@@ -2249,6 +2256,9 @@ ID2D1Bitmap1* ThumbnailPeekFlyout::ResolveCardHighResIconBitmap(
             req.is_uwp_aumid = false;
         } else if (is_control_panel) {
             req.path_or_aumid = std::wstring(shell_view::kVirtualPathControlPanel);
+            req.is_uwp_aumid = false;
+        } else if (is_settings_window) {
+            req.path_or_aumid = kSettingsAumid;
             req.is_uwp_aumid = false;
         } else if (inst.is_uwp && !inst.aumid.empty()) {
             req.path_or_aumid = inst.aumid;

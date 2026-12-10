@@ -752,6 +752,7 @@ bool ShellHooks::IsShellOwnedClass(std::wstring_view class_name) noexcept {
         class_name.substr(0, kLiteShellPrefix.size()) == kLiteShellPrefix) {
         if (class_name.find(L"FileExplorer") == std::wstring_view::npos &&
             class_name.find(L"FileManager") == std::wstring_view::npos &&
+            class_name.find(L"SettingsWnd") == std::wstring_view::npos &&
             class_name.find(L"Test") == std::wstring_view::npos) {
             return true;
         }

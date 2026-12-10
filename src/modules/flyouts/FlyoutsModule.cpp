@@ -833,14 +833,23 @@ private:
                         return SettingsDialogWindow::NavTab::Personalization;
                     case events::SettingsTargetTab::TaskbarAndPanels:
                         return SettingsDialogWindow::NavTab::TaskbarAndPanels;
-                    case events::SettingsTargetTab::Launcher:
-                        return SettingsDialogWindow::NavTab::Launcher;
                     case events::SettingsTargetTab::Display:
                         return SettingsDialogWindow::NavTab::Display;
+                    case events::SettingsTargetTab::Devices:
+                        return SettingsDialogWindow::NavTab::Devices;
+                    case events::SettingsTargetTab::Network:
+                        return SettingsDialogWindow::NavTab::Network;
+                    case events::SettingsTargetTab::TimeAndLanguage:
+                        return SettingsDialogWindow::NavTab::TimeAndLanguage;
                     case events::SettingsTargetTab::Security:
                         return SettingsDialogWindow::NavTab::Security;
-                    case events::SettingsTargetTab::System:
-                        return SettingsDialogWindow::NavTab::System;
+                    case events::SettingsTargetTab::WindowsUpdate:
+                        return SettingsDialogWindow::NavTab::WindowsUpdate;
+                    case events::SettingsTargetTab::About:
+                        return SettingsDialogWindow::NavTab::About;
+                    case events::SettingsTargetTab::Launcher:
+                    case events::SettingsTargetTab::LiteShell:
+                        return SettingsDialogWindow::NavTab::LiteShell;
                     case events::SettingsTargetTab::KeepCurrent:
                     default:
                         return std::nullopt;
@@ -1014,6 +1023,9 @@ private:
                         if (quick_settings_window_) {
                             quick_settings_window_->OnRadioNetworkStateChanged(snapshot);
                         }
+                        if (settings_window_ && settings_window_->IsFlyoutVisible()) {
+                            settings_window_->OnRadioNetworkStateChanged(snapshot);
+                        }
                         if (ctx_.eventBus != nullptr) {
                             ctx_.eventBus->Publish(events::SystemStatusChangedEvent{});
                         }
@@ -1033,6 +1045,9 @@ private:
                     if (!shutting_down_.load(std::memory_order_acquire)) {
                         if (quick_settings_window_) {
                             quick_settings_window_->OnBluetoothStateChanged(snapshot);
+                        }
+                        if (settings_window_ && settings_window_->IsFlyoutVisible()) {
+                            settings_window_->OnBluetoothStateChanged(snapshot);
                         }
                         if (ctx_.eventBus != nullptr) {
                             ctx_.eventBus->Publish(events::SystemStatusChangedEvent{});

@@ -46,10 +46,15 @@ enum class SettingsTargetTab : uint8_t {
     KeepCurrent = 0,
     Personalization,
     TaskbarAndPanels,
-    Launcher,
     Display,
+    Devices,
+    Network,
+    TimeAndLanguage,
     Security,
-    System,
+    WindowsUpdate,
+    About,
+    Launcher,
+    LiteShell,
 };
 
 enum class PinTargetArea : uint32_t {

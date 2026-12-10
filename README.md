@@ -6,6 +6,8 @@
 
 <p>A lightweight custom shell replacement for Windows 11 24H2+ (Build 26100+, x64 / ARM64).</p>
 
+<p><strong>A lighter, smoother Windows experience</strong></p>
+
 <p>
   <img src="https://img.shields.io/badge/C%2B%2B20-00599C?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20" />
   <img src="https://img.shields.io/badge/Win32%20%2F%20WinRT-0078D4?style=flat-square" alt="Win32 / WinRT" />
@@ -80,7 +82,7 @@ Add `-KeepUserConfig` to preserve configuration files under `%APPDATA%\LiteShell
 
 ## Known Limitations
 
-- Replacing `explorer.exe` disables Windows components that depend on the Explorer shell host, including **Windows Settings**, the **Windows Security (Defender) UI**, **Microsoft Store**, and **some UWP apps**. Complete common system settings before deploying.
+- Replacing `explorer.exe` disables Windows components that depend on the Explorer shell host, including **Windows Settings**, the **Windows Security (Defender) UI**, **Microsoft Store**, and **some UWP apps**; common Settings and Defender options are taken over by **LiteShell's Settings panel**.
 - Built-in **Windows 11 Microsoft IME** (Simplified Chinese Pinyin/Wubi) automatically falls back to **Windows 10 compatibility mode** while LiteShell is active, and is restored upon clean exit or uninstallation.
 - Production deployment installs a local self-signed code-signing certificate for `uiAccess` and disables `AutoRestartShell`. All changes are reverted by `Uninstall.ps1`.
 

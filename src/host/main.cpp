@@ -4,6 +4,7 @@
 #include "common/ProcessPriority.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/services/RadioNetworkService.h"
+#include "os/services/NetworkAdvancedService.h"
 #include "os/services/DefenderSecurityService.h"
 #include "os/services/WindowsUpdateService.h"
 #include "host/ShellHostApp.h"
@@ -877,6 +878,13 @@ int WINAPI wWinMain(
         if (early_argv != nullptr && early_argc >= 2 && early_argv[1] != nullptr) {
             if (::_wcsicmp(early_argv[1], L"--net-apply") == 0) {
                 const int rc = liteshell::os::RadioNetworkService::ExecuteElevatedNetApplyCommand(
+                    early_argc,
+                    early_argv);
+                ::LocalFree(early_argv);
+                return rc;
+            }
+            if (::_wcsicmp(early_argv[1], L"--net-adv") == 0) {
+                const int rc = liteshell::os::ExecuteElevatedNetAdvCommand(
                     early_argc,
                     early_argv);
                 ::LocalFree(early_argv);

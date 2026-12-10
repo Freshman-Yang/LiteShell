@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "StartPinnedGridView.h"
+#include "common/Constants.h"
 #include "common/I18n.h"
 
 #include <cwctype>
@@ -9,6 +10,10 @@ namespace liteshell::modules {
 namespace {
 
 [[nodiscard]] FluentIconGlyph ResolveFallbackGlyphForItem(const core::PinnedAppItem& item) noexcept {
+    if (EqualsCaseInsensitiveAsciiW(item.aumid, kSettingsAumid) ||
+        EqualsCaseInsensitiveAsciiW(item.target, kSettingsTargetUri)) {
+        return FluentIconGlyph::Settings;
+    }
     if (item.type == "folder") {
         return FluentIconGlyph::Folder;
     }

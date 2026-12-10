@@ -423,20 +423,33 @@ bool ThemeManager::HandleSystemBroadcastMessage(
     }
 
     if (msg == WM_DWMCOLORIZATIONCOLORCHANGED ||
-        msg == WM_THEMECHANGED ||
         msg == WM_SYSCOLORCHANGE) {
         return RefreshTheme(/*force_broadcast=*/false);
     }
 
+    if (msg == WM_THEMECHANGED) {
+        SyncExternalSystemChangesToConfig(/*sync_color_mode=*/true, /*sync_wallpaper=*/true);
+        return RefreshTheme(/*force_broadcast=*/false);
+    }
+
     if (msg == WM_SETTINGCHANGE) {
-        if (wParam == SPI_SETDESKWALLPAPER || wParam == SPI_SETHIGHCONTRAST) {
+        if (wParam == SPI_SETDESKWALLPAPER) {
+            SyncExternalSystemChangesToConfig(/*sync_color_mode=*/false, /*sync_wallpaper=*/true);
+            return RefreshTheme(/*force_broadcast=*/false);
+        }
+        if (wParam == SPI_SETHIGHCONTRAST) {
             return RefreshTheme(/*force_broadcast=*/false);
         }
         if (lParam != 0) {
             const auto* setting_name = reinterpret_cast<const wchar_t*>(lParam);
             if (::_wcsicmp(setting_name, L"ImmersiveColorSet") == 0 ||
-                ::_wcsicmp(setting_name, L"WindowsThemeElement") == 0 ||
-                ::_wcsicmp(setting_name, L"ColorPrevalence") == 0 ||
+                ::_wcsicmp(setting_name, L"WindowsThemeElement") == 0) {
+                SyncExternalSystemChangesToConfig(
+                    /*sync_color_mode=*/true,
+                    /*sync_wallpaper=*/::_wcsicmp(setting_name, L"WindowsThemeElement") == 0);
+                return RefreshTheme(/*force_broadcast=*/false);
+            }
+            if (::_wcsicmp(setting_name, L"ColorPrevalence") == 0 ||
                 ::_wcsicmp(setting_name, L"WindowMetrics") == 0) {
                 return RefreshTheme(/*force_broadcast=*/false);
             }
@@ -769,6 +782,22 @@ bool ThemeManager::ApplySystemSolidColorWallpaper(ColorRgba color, bool persist_
             reg_ok = WriteRegistrySzValue(colors_key, L"Background", rgb_buf);
             ::RegCloseKey(colors_key);
         }
+
+        HKEY wp_hist_key = nullptr;
+        if (::RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers",
+                0,
+                nullptr,
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                nullptr,
+                &wp_hist_key,
+                nullptr) == ERROR_SUCCESS &&
+            wp_hist_key != nullptr) {
+            (void)WriteRegistryDwordValue(wp_hist_key, L"BackgroundType", 1u);
+            ::RegCloseKey(wp_hist_key);
+        }
     }
 
     COLORREF cr = RGB(r, g, b);
@@ -829,6 +858,193 @@ bool ThemeManager::ApplySystemWallpaperFitStyle(WallpaperFitMode fit_mode) noexc
         ::RegCloseKey(desktop_key);
     }
     return ok;
+}
+
+WallpaperFitMode ThemeManager::QuerySystemWallpaperFitStyle() noexcept {
+    wchar_t tile_buf[16]{};
+    DWORD tile_cb = sizeof(tile_buf);
+    if (::RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Control Panel\\Desktop",
+            L"TileWallpaper",
+            RRF_RT_REG_SZ,
+            nullptr,
+            tile_buf,
+            &tile_cb) == ERROR_SUCCESS &&
+        std::wcscmp(tile_buf, L"1") == 0) {
+        return WallpaperFitMode::Tile;
+    }
+
+    wchar_t style_buf[16]{};
+    DWORD style_cb = sizeof(style_buf);
+    if (::RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Control Panel\\Desktop",
+            L"WallpaperStyle",
+            RRF_RT_REG_SZ,
+            nullptr,
+            style_buf,
+            &style_cb) == ERROR_SUCCESS) {
+        if (std::wcscmp(style_buf, L"6") == 0) {
+            return WallpaperFitMode::Fit;
+        }
+        if (std::wcscmp(style_buf, L"2") == 0) {
+            return WallpaperFitMode::Stretch;
+        }
+        if (std::wcscmp(style_buf, L"0") == 0) {
+            return WallpaperFitMode::Center;
+        }
+    }
+    return WallpaperFitMode::Fill;
+}
+
+std::optional<ColorRgba> ThemeManager::QuerySystemSolidBackgroundColor() noexcept {
+    wchar_t rgb_buf[64]{};
+    DWORD cb = sizeof(rgb_buf);
+    if (::RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Control Panel\\Colors",
+            L"Background",
+            RRF_RT_REG_SZ,
+            nullptr,
+            rgb_buf,
+            &cb) == ERROR_SUCCESS &&
+        rgb_buf[0] != L'\0') {
+        if (auto parsed = ParseWin32RgbTripletString(rgb_buf)) {
+            return parsed;
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<std::wstring> ThemeManager::QuerySystemRecentWallpaperPaths(size_t max_count) {
+    std::vector<std::wstring> out;
+    if (max_count == 0u) {
+        return out;
+    }
+    out.reserve(max_count);
+
+    auto is_existing_file = [](const std::wstring& path) noexcept -> bool {
+        if (path.empty()) return false;
+        const DWORD attrs = ::GetFileAttributesW(path.c_str());
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    };
+
+    auto append_unique = [&](const std::wstring& candidate) {
+        if (out.size() >= max_count || !is_existing_file(candidate)) {
+            return;
+        }
+        for (const auto& existing : out) {
+            if (::_wcsicmp(existing.c_str(), candidate.c_str()) == 0) {
+                return;
+            }
+        }
+        out.push_back(candidate);
+    };
+
+    // 1. Read Windows native recent wallpaper history (BackgroundHistoryPath0..4)
+    for (int i = 0; i < 5 && out.size() < max_count; ++i) {
+        wchar_t val_name[32]{};
+        std::swprintf(val_name, std::size(val_name), L"BackgroundHistoryPath%d", i);
+        wchar_t path_buf[MAX_PATH * 2]{};
+        DWORD cb = sizeof(path_buf);
+        if (::RegGetValueW(
+                HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers",
+                val_name,
+                RRF_RT_REG_SZ,
+                nullptr,
+                path_buf,
+                &cb) == ERROR_SUCCESS &&
+            path_buf[0] != L'\0') {
+            append_unique(path_buf);
+        }
+    }
+
+    // 2. Pad remaining slots with built-in Windows 11 wallpapers so the gallery is never sparse
+    if (out.size() < max_count) {
+        wchar_t win_dir[MAX_PATH]{};
+        const UINT len = ::GetWindowsDirectoryW(win_dir, static_cast<UINT>(std::size(win_dir)));
+        if (len > 0 && len < std::size(win_dir)) {
+            const std::wstring root(win_dir, len);
+            static constexpr std::array<const wchar_t*, 6> kBuiltinRelPaths = {
+                L"\\Web\\Wallpaper\\Windows\\img0.jpg",
+                L"\\Web\\Wallpaper\\Windows\\img19.jpg",
+                L"\\Web\\Wallpaper\\ThemeA\\img20.jpg",
+                L"\\Web\\Wallpaper\\ThemeB\\img24.jpg",
+                L"\\Web\\Wallpaper\\ThemeC\\img28.jpg",
+                L"\\Web\\Wallpaper\\ThemeD\\img32.jpg",
+            };
+            for (const wchar_t* rel : kBuiltinRelPaths) {
+                if (out.size() >= max_count) break;
+                append_unique(root + rel);
+            }
+        }
+    }
+
+    return out;
+}
+
+void ThemeManager::RecordSystemWallpaperHistory(std::wstring_view wallpaper_path) noexcept {
+    if (wallpaper_path.empty()) {
+        return;
+    }
+
+    std::wstring new_path(wallpaper_path);
+    std::vector<std::wstring> history;
+    history.reserve(5);
+    history.push_back(new_path);
+
+    for (int i = 0; i < 5 && history.size() < 5u; ++i) {
+        wchar_t val_name[32]{};
+        std::swprintf(val_name, std::size(val_name), L"BackgroundHistoryPath%d", i);
+        wchar_t path_buf[MAX_PATH * 2]{};
+        DWORD cb = sizeof(path_buf);
+        if (::RegGetValueW(
+                HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers",
+                val_name,
+                RRF_RT_REG_SZ,
+                nullptr,
+                path_buf,
+                &cb) == ERROR_SUCCESS &&
+            path_buf[0] != L'\0') {
+            bool dup = false;
+            for (const auto& item : history) {
+                if (::_wcsicmp(item.c_str(), path_buf) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                history.emplace_back(path_buf);
+            }
+        }
+    }
+
+    HKEY wp_key = nullptr;
+    if (::RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers",
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            nullptr,
+            &wp_key,
+            nullptr) != ERROR_SUCCESS ||
+        wp_key == nullptr) {
+        return;
+    }
+
+    (void)WriteRegistryDwordValue(wp_key, L"BackgroundType", 0u);
+    (void)WriteRegistrySzValue(wp_key, L"CurrentWallpaperPath", new_path.c_str());
+    for (size_t i = 0; i < history.size(); ++i) {
+        wchar_t val_name[32]{};
+        std::swprintf(val_name, std::size(val_name), L"BackgroundHistoryPath%zu", i);
+        (void)WriteRegistrySzValue(wp_key, val_name, history[i].c_str());
+    }
+    ::RegCloseKey(wp_key);
 }
 
 bool ThemeManager::PublishSystemTransparencyPolicy(
@@ -1256,6 +1472,108 @@ ResolvedTheme ThemeManager::ComputeResolvedTheme(const ThemeConfig& cfg) const {
     resolved.base_font_size_dip = cfg.typography.base_font_size_dip;
 
     return resolved;
+}
+
+void ThemeManager::SyncExternalSystemChangesToConfig(
+    bool sync_color_mode,
+    bool sync_wallpaper) {
+    if (config_center_ == nullptr) {
+        return;
+    }
+
+    ThemeConfig cfg = config_center_->GetThemeConfig();
+    bool dirty = false;
+
+    if (sync_color_mode) {
+        const ThemeColorMode cfg_mode = cfg.mode.GetColorModeEnum();
+        if (cfg_mode != ThemeColorMode::System) {
+            const bool sys_dark = QuerySystemDarkMode();
+            const bool cfg_dark = (cfg_mode == ThemeColorMode::Dark);
+            if (sys_dark != cfg_dark) {
+                cfg.mode.color_mode = "system";
+                dirty = true;
+            }
+        }
+    }
+
+    if (sync_wallpaper) {
+        // Read active OS wallpaper directly (without TranscodedImageCache fallback) so
+        // an empty path accurately reflects an external switch to Solid color background.
+        wchar_t wp_buf[MAX_PATH * 2]{};
+        bool queried_ok = false;
+        if (::SystemParametersInfoW(
+                SPI_GETDESKWALLPAPER,
+                static_cast<UINT>(std::size(wp_buf)),
+                wp_buf,
+                0) != FALSE) {
+            queried_ok = true;
+        } else {
+            DWORD cb = sizeof(wp_buf);
+            if (::RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    L"Control Panel\\Desktop",
+                    L"WallPaper",
+                    RRF_RT_REG_SZ,
+                    nullptr,
+                    wp_buf,
+                    &cb) == ERROR_SUCCESS) {
+                queried_ok = true;
+            }
+        }
+
+        if (queried_ok) {
+            if (wp_buf[0] != L'\0') {
+                const DWORD attrs = ::GetFileAttributesW(wp_buf);
+                const bool exists_file =
+                    (attrs != INVALID_FILE_ATTRIBUTES) &&
+                    ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0);
+                if (exists_file) {
+                    const WallpaperFitMode sys_fit = QuerySystemWallpaperFitStyle();
+                    const char* fit_str = "fill";
+                    switch (sys_fit) {
+                        case WallpaperFitMode::Fill:    fit_str = "fill"; break;
+                        case WallpaperFitMode::Fit:     fit_str = "fit"; break;
+                        case WallpaperFitMode::Stretch: fit_str = "stretch"; break;
+                        case WallpaperFitMode::Tile:    fit_str = "tile"; break;
+                        case WallpaperFitMode::Center:  fit_str = "center"; break;
+                    }
+                    if (cfg.wallpaper.mode != "image" ||
+                        ::_wcsicmp(cfg.wallpaper.wallpaper_landscape.c_str(), wp_buf) != 0 ||
+                        cfg.wallpaper.fit_mode != fit_str) {
+                        cfg.wallpaper.mode = "image";
+                        cfg.wallpaper.wallpaper_landscape = wp_buf;
+                        cfg.wallpaper.fit_mode = fit_str;
+                        dirty = true;
+                    }
+                }
+            } else {
+                const auto sys_bg = QuerySystemSolidBackgroundColor();
+                const bool color_changed =
+                    sys_bg.has_value() &&
+                    !ColorsApproximatelyEqual(*sys_bg, cfg.wallpaper.fallback_solid_color, 1.5f / 255.0f);
+                if (cfg.wallpaper.mode != "solid" || color_changed) {
+                    cfg.wallpaper.mode = "solid";
+                    if (sys_bg.has_value()) {
+                        cfg.wallpaper.fallback_solid_color = *sys_bg;
+                        char hex_buf[16]{};
+                        std::snprintf(
+                            hex_buf,
+                            std::size(hex_buf),
+                            "#%02X%02X%02X",
+                            static_cast<unsigned int>(ColorChannelToByte(sys_bg->r)),
+                            static_cast<unsigned int>(ColorChannelToByte(sys_bg->g)),
+                            static_cast<unsigned int>(ColorChannelToByte(sys_bg->b)));
+                        cfg.wallpaper.fallback_solid_color_hex = hex_buf;
+                    }
+                    dirty = true;
+                }
+            }
+        }
+    }
+
+    if (dirty) {
+        (void)config_center_->SaveThemeConfig(cfg, /*notify_listeners=*/false);
+    }
 }
 
 bool ThemeManager::CreateBroadcastListenerWindow() noexcept {

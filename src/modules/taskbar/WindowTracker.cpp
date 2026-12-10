@@ -902,7 +902,8 @@ bool WindowTracker::UpsertTrackedWindow(
         visual_changed = true;
     }
     if (is_new_creation && !inst.is_uwp && !inst.is_packaged_app &&
-        !IsControlPanelAumid(inst.aumid) && inst.aumid != kFileManagerAumid) {
+        !IsControlPanelAumid(inst.aumid) && inst.aumid != kFileManagerAumid &&
+        inst.aumid != kSettingsAumid) {
         inst.exe_missing_embedded_icon = IsLocalExeMissingEmbeddedIcon(inst.exe_path);
     }
 
@@ -1331,9 +1332,12 @@ void WindowTracker::RebuildGroups() {
             new_group.display_name = !inst->title.empty()
                                          ? inst->title
                                          : ExtractFileStemOrName(inst->exe_path);
+            const bool inst_is_settings = (inst->aumid == kSettingsAumid);
             new_group.exe_or_target_path = inst_is_control_panel
                                                ? std::wstring(shell_view::kVirtualPathControlPanel)
-                                               : inst->exe_path;
+                                               : (inst_is_settings
+                                                      ? std::wstring(kSettingsTargetUri)
+                                                      : inst->exe_path);
             new_group.aumid = inst->aumid;
             new_group.is_uwp = inst->is_uwp;
             new_group.instances.push_back(*inst);
@@ -1413,21 +1417,25 @@ void WindowTracker::RebuildGroups() {
         if (const auto* primary_inst = group.GetPrimaryInstance()) {
             const bool is_control_panel_group =
                 IsControlPanelAumid(primary_inst->aumid) || IsControlPanelAumid(group.aumid);
+            const bool is_settings_group =
+                (primary_inst->aumid == kSettingsAumid) || (group.aumid == kSettingsAumid);
             const bool suppress_explorer_folder_icon =
                 (primary_inst->class_name == L"CabinetWClass" && !is_control_panel_group);
             const bool prefer_missing_exe_icon =
                 !group.is_pinned &&
                 !is_control_panel_group &&
+                !is_settings_group &&
                 (group.aumid != kFileManagerAumid) &&
                 primary_inst->exe_missing_embedded_icon;
             group.has_dynamic_runtime_icon =
-                !suppress_explorer_folder_icon &&
-                !primary_inst->is_uwp &&
-                primary_inst->runtime_icon_bitmap.IsValid() &&
-                ((primary_inst->runtime_icon_changed &&
-                  primary_inst->runtime_icon_bitmap.width >= 24) ||
-                 (prefer_missing_exe_icon &&
-                  primary_inst->runtime_icon_bitmap.width >= 16));
+                (!is_settings_group &&
+                 !suppress_explorer_folder_icon &&
+                 !primary_inst->is_uwp &&
+                 primary_inst->runtime_icon_bitmap.IsValid() &&
+                 ((primary_inst->runtime_icon_changed &&
+                   primary_inst->runtime_icon_bitmap.width >= 24) ||
+                  (prefer_missing_exe_icon &&
+                   primary_inst->runtime_icon_bitmap.width >= 16)));
         }
     }
 }
@@ -2106,11 +2114,14 @@ std::wstring WindowTracker::QueryWindowAumid(HWND hwnd, DWORD process_id) {
         }
     }
 
-    // Check if the window belongs to LiteShell's own FileExplorerWindow / FileManager
+    // Check if the window belongs to LiteShell's own FileExplorerWindow / SettingsWnd
     if (aumid.empty() && process_id == ::GetCurrentProcessId()) {
         if (cls.find(L"FileExplorer") != std::wstring::npos ||
             cls.find(L"FileManager") != std::wstring::npos) {
             return kFileManagerAumid;
+        }
+        if (cls.find(L"SettingsWnd") != std::wstring::npos) {
+            return kSettingsAumid;
         }
     }
 

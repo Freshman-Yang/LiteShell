@@ -35,6 +35,8 @@ add_library(LiteShell.OS STATIC
     services/LunarCalendarService.cpp
     services/RadioNetworkService.h
     services/RadioNetworkService.cpp
+    services/NetworkAdvancedService.h
+    services/NetworkAdvancedService.cpp
     services/BluetoothService.h
     services/BluetoothService.cpp
     services/AudioEndpointService.h
@@ -51,6 +53,10 @@ add_library(LiteShell.OS STATIC
     services/NotificationListenerService.cpp
     services/SystemSettingsService.h
     services/SystemSettingsService.cpp
+    services/StorageAndGraphicsService.h
+    services/StorageAndGraphicsService.cpp
+    services/SystemExtrasService.h
+    services/SystemExtrasService.cpp
     services/DefenderSecurityService.h
     services/DefenderSecurityService.cpp
     services/WindowsUpdateService.h

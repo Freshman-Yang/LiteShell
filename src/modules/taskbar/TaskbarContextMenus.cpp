@@ -111,7 +111,25 @@ constexpr UINT_PTR kTimerIdOutsideWatch = 0x3301;
     return false;
 }
 
+[[nodiscard]] bool IsSettingsGroupMenu(const TaskbarAppGroup& group) noexcept {
+    if (EqualsCaseInsensitiveAsciiW(group.aumid, kSettingsAumid) ||
+        EqualsCaseInsensitiveAsciiW(group.pinned_item.aumid, kSettingsAumid) ||
+        EqualsCaseInsensitiveAsciiW(group.pinned_item.target, kSettingsTargetUri) ||
+        EqualsCaseInsensitiveAsciiW(group.exe_or_target_path, kSettingsTargetUri)) {
+        return true;
+    }
+    if (const auto* primary = group.GetPrimaryInstance()) {
+        if (EqualsCaseInsensitiveAsciiW(primary->aumid, kSettingsAumid)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] std::wstring ResolveGroupTargetOrAumid(const TaskbarAppGroup& group) {
+    if (IsSettingsGroupMenu(group)) {
+        return std::wstring(kSettingsTargetUri);
+    }
     if (IsControlPanelGroupMenu(group)) {
         if (group.is_pinned && !group.pinned_item.target.empty() &&
             !IsExplorerBinaryTargetMenu(group.pinned_item.target)) {
@@ -1279,6 +1297,7 @@ void TaskbarContextMenus::ShowAppGroupMenu(
            ctx_.pinnedMgr->IsPinned(events::PinTargetArea::Taskbar, group.aumid))));
 
     const bool is_inproc_file_manager = (group.aumid == kFileManagerAumid);
+    const bool is_inproc_settings = IsSettingsGroupMenu(group);
     const bool is_control_panel_group = IsControlPanelGroupMenu(group);
     const std::wstring raw_file_target =
         !group.exe_or_target_path.empty()
@@ -1286,12 +1305,13 @@ void TaskbarContextMenus::ShowAppGroupMenu(
             : (group.is_pinned ? group.pinned_item.target : std::wstring{});
     const bool is_shell_virtual_uri =
         is_control_panel_group ||
+        is_inproc_settings ||
         raw_file_target.starts_with(L"shell:") ||
         raw_file_target.starts_with(L"::{") ||
         raw_file_target.starts_with(L"ms-");
     const bool has_file_location =
-        !is_inproc_file_manager && !group.is_uwp && !raw_file_target.empty() &&
-        !is_shell_virtual_uri;
+        !is_inproc_file_manager && !is_inproc_settings && !group.is_uwp &&
+        !raw_file_target.empty() && !is_shell_virtual_uri;
 
     auto add_item = [&](std::wstring label,
                         core::FluentIconGlyph icon,
@@ -1321,7 +1341,7 @@ void TaskbarContextMenus::ShowAppGroupMenu(
             core::FluentIconGlyph::ArrowRight,
             [this, group]() { LaunchGroupInstance(group, false); });
 
-        if (!group.is_uwp && !is_inproc_file_manager) {
+        if (!group.is_uwp && !is_inproc_file_manager && !is_inproc_settings) {
             add_item(
                 SelectZhEn(L"以管理员身份运行", L"Run as administrator"),
                 core::FluentIconGlyph::ShieldAdmin,
@@ -1351,54 +1371,75 @@ void TaskbarContextMenus::ShowAppGroupMenu(
         // --------------------------------------------------------------------
         // Case B: Has running instance(s) (Single or multi-instance active app)
         // --------------------------------------------------------------------
-        add_item(
-            SelectZhEn(L"打开新窗口", L"Open new window"),
-            core::FluentIconGlyph::Add,
-            [this, group]() { LaunchGroupInstance(group, false); });
-
-        if (!group.is_uwp && !is_inproc_file_manager) {
+        if (is_inproc_settings) {
             add_item(
-                SelectZhEn(L"以管理员身份运行", L"Run as administrator"),
-                core::FluentIconGlyph::ShieldAdmin,
-                [this, group]() { LaunchGroupInstance(group, true); });
-        }
+                pinned_to_start ? SelectZhEn(L"从开始菜单取消固定", L"Unpin from Start")
+                                : SelectZhEn(L"固定到开始菜单", L"Pin to Start"),
+                pinned_to_start ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin,
+                [this, group]() { TogglePinGroupToStartMenu(group); });
 
-        if (has_file_location) {
             add_item(
-                SelectZhEn(L"打开文件所在的位置", L"Open file location"),
-                core::FluentIconGlyph::FolderOpen,
-                [this, group]() { OpenGroupFileLocation(group); });
-        }
+                pinned_to_taskbar ? SelectZhEn(L"从任务栏取消固定", L"Unpin from taskbar")
+                                  : SelectZhEn(L"固定到任务栏", L"Pin to taskbar"),
+                pinned_to_taskbar ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin,
+                [this, group]() { TogglePinGroupToTaskbar(group); });
 
-        add_separator();
+            add_separator();
 
-        add_item(
-            pinned_to_start ? SelectZhEn(L"从开始菜单取消固定", L"Unpin from Start")
-                            : SelectZhEn(L"固定到开始菜单", L"Pin to Start"),
-            pinned_to_start ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin,
-            [this, group]() { TogglePinGroupToStartMenu(group); });
-
-        add_item(
-            pinned_to_taskbar ? SelectZhEn(L"从任务栏取消固定", L"Unpin from taskbar")
-                              : SelectZhEn(L"固定到任务栏", L"Pin to taskbar"),
-            pinned_to_taskbar ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin,
-            [this, group]() { TogglePinGroupToTaskbar(group); });
-
-        add_separator();
-
-        const bool multi_instances = (group.GetInstanceCount() > 1);
-        add_item(
-            multi_instances ? SelectZhEn(L"关闭所有窗口", L"Close all windows")
-                            : SelectZhEn(L"关闭窗口", L"Close window"),
-            core::FluentIconGlyph::Cancel,
-            [group]() { CloseAllGroupWindowsGracefully(group); });
-
-        if (!is_inproc_file_manager) {
             add_item(
-                SelectZhEn(L"结束任务", L"End task"),
-                core::FluentIconGlyph::EndTask,
-                [group]() { ForceTerminateGroupProcesses(group); },
-                false /* is_danger */);
+                SelectZhEn(L"关闭窗口", L"Close window"),
+                core::FluentIconGlyph::Cancel,
+                [group]() { CloseAllGroupWindowsGracefully(group); });
+        } else {
+            add_item(
+                SelectZhEn(L"打开新窗口", L"Open new window"),
+                core::FluentIconGlyph::Add,
+                [this, group]() { LaunchGroupInstance(group, false); });
+
+            if (!group.is_uwp && !is_inproc_file_manager) {
+                add_item(
+                    SelectZhEn(L"以管理员身份运行", L"Run as administrator"),
+                    core::FluentIconGlyph::ShieldAdmin,
+                    [this, group]() { LaunchGroupInstance(group, true); });
+            }
+
+            if (has_file_location) {
+                add_item(
+                    SelectZhEn(L"打开文件所在的位置", L"Open file location"),
+                    core::FluentIconGlyph::FolderOpen,
+                    [this, group]() { OpenGroupFileLocation(group); });
+            }
+
+            add_separator();
+
+            add_item(
+                pinned_to_start ? SelectZhEn(L"从开始菜单取消固定", L"Unpin from Start")
+                                : SelectZhEn(L"固定到开始菜单", L"Pin to Start"),
+                pinned_to_start ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin,
+                [this, group]() { TogglePinGroupToStartMenu(group); });
+
+            add_item(
+                pinned_to_taskbar ? SelectZhEn(L"从任务栏取消固定", L"Unpin from taskbar")
+                                  : SelectZhEn(L"固定到任务栏", L"Pin to taskbar"),
+                pinned_to_taskbar ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin,
+                [this, group]() { TogglePinGroupToTaskbar(group); });
+
+            add_separator();
+
+            const bool multi_instances = (group.GetInstanceCount() > 1);
+            add_item(
+                multi_instances ? SelectZhEn(L"关闭所有窗口", L"Close all windows")
+                                : SelectZhEn(L"关闭窗口", L"Close window"),
+                core::FluentIconGlyph::Cancel,
+                [group]() { CloseAllGroupWindowsGracefully(group); });
+
+            if (!is_inproc_file_manager) {
+                add_item(
+                    SelectZhEn(L"结束任务", L"End task"),
+                    core::FluentIconGlyph::EndTask,
+                    [group]() { ForceTerminateGroupProcesses(group); },
+                    false /* is_danger */);
+            }
         }
     }
 
@@ -1657,7 +1698,7 @@ void TaskbarContextMenus::ShowStatusAreaMenu(
                         ev.target = events::FlyoutKind::SettingsDialog;
                         ev.mode = events::FlyoutToggleMode::OpenOnly;
                         ev.anchorMonitor = monitor;
-                        ev.settingsTab = events::SettingsTargetTab::System;
+                        ev.settingsTab = events::SettingsTargetTab::TimeAndLanguage;
                         ctx_.eventBus->Publish(ev);
                     }
                 });
@@ -2043,6 +2084,17 @@ void TaskbarContextMenus::LaunchPreferredTerminal(bool as_admin) {
 }
 
 void TaskbarContextMenus::LaunchGroupInstance(const TaskbarAppGroup& group, bool as_admin) {
+    if (IsSettingsGroupMenu(group) && ctx_.eventBus) {
+        POINT pt{};
+        ::GetCursorPos(&pt);
+        events::RequestToggleFlyoutEvent ev{};
+        ev.target = events::FlyoutKind::SettingsDialog;
+        ev.mode = events::FlyoutToggleMode::OpenOnly;
+        ev.anchorMonitor = ::MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        ctx_.eventBus->Publish(ev);
+        return;
+    }
+
     const bool is_file_manager_group =
         (group.aumid == kFileManagerAumid) ||
         (group.pinned_item.aumid == kFileManagerAumid) ||
