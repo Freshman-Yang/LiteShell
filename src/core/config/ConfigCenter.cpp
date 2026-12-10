@@ -47,6 +47,7 @@ auto_hide_delay_ms = 400                        # 鼠标离开后延迟折叠/�
 show_on_secondary_monitors = true               # 是否在副屏显示任务栏
 multi_monitor_filter = "all_monitors"           # 多屏任务栏图标范围: "all_monitors" | "current_monitor_only"
 touch_keyboard_icon = "auto"                    # 触摸键盘图标显示策略: "auto" (仅无物理键盘时) | "always" (始终) | "never" (从不)
+enable_alt_tab_switcher = true                  # 启用 LiteShell 自定义 Alt+Tab 窗口切换器
 
 [start_menu]
 grid_columns = 6                                # 固定项网格列数 (锁定 6)
@@ -1776,6 +1777,8 @@ bool ConfigCenter::ParseConfigTomlFile(
                 cfg.taskbar.touch_keyboard_icon,
                 {"auto", "always", "never"},
                 issue);
+            cfg.taskbar.enable_alt_tab_switcher = ReadBoolField(
+                *tb, "enable_alt_tab_switcher", cfg.taskbar.enable_alt_tab_switcher, issue);
         } else {
             issue.Record(tb_node, "'[taskbar]' must be a table");
         }
@@ -3156,7 +3159,8 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         "auto_hide_delay_ms = {}\n"
         "show_on_secondary_monitors = {}\n"
         "multi_monitor_filter = \"{}\"\n"
-        "touch_keyboard_icon = \"{}\"\n\n"
+        "touch_keyboard_icon = \"{}\"\n"
+        "enable_alt_tab_switcher = {}\n\n"
         "[start_menu]\n"
         "grid_columns = {}\n"
         "grid_rows = {}\n"
@@ -3232,6 +3236,7 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         cfg.taskbar.show_on_secondary_monitors,
         EscapeTomlString(cfg.taskbar.multi_monitor_filter),
         EscapeTomlString(cfg.taskbar.touch_keyboard_icon),
+        cfg.taskbar.enable_alt_tab_switcher,
         cfg.start_menu.grid_columns,
         cfg.start_menu.grid_rows,
         cfg.start_menu.hide_user_avatar,

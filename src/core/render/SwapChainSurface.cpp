@@ -1,17 +1,61 @@
 #include "os/pch.h"
 #include "core/render/SwapChainSurface.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
+
 namespace liteshell::core {
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
 
+std::mutex g_surface_registry_mutex;
+std::unordered_map<HWND, SwapChainSurface*> g_surface_registry;
+SwapChainSurface::PreMinimizeCaptureCallback g_pre_minimize_capture_cb = nullptr;
+void* g_pre_minimize_capture_user = nullptr;
+
 [[nodiscard]] D2D1_COLOR_F ToD2DColorF(const ColorRgba& c) noexcept {
     return D2D1::ColorF(c.r, c.g, c.b, c.a);
 }
 
 } // namespace
+
+SwapChainSurface* SwapChainSurface::FindByHwnd(HWND hwnd) noexcept {
+    if (hwnd == nullptr) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_surface_registry_mutex);
+    auto it = g_surface_registry.find(hwnd);
+    return (it != g_surface_registry.end()) ? it->second : nullptr;
+}
+
+void SwapChainSurface::SetPreMinimizeCaptureCallback(
+    PreMinimizeCaptureCallback callback,
+    void* user_data) noexcept {
+    std::lock_guard<std::mutex> lock(g_surface_registry_mutex);
+    g_pre_minimize_capture_cb = callback;
+    g_pre_minimize_capture_user = user_data;
+}
+
+void SwapChainSurface::NotifyWindowBeforeMinimize(HWND hwnd) noexcept {
+    if (hwnd == nullptr) {
+        return;
+    }
+    PreMinimizeCaptureCallback cb = nullptr;
+    void* user = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_surface_registry_mutex);
+        cb = g_pre_minimize_capture_cb;
+        user = g_pre_minimize_capture_user;
+    }
+    if (cb != nullptr) {
+        cb(hwnd, user);
+    }
+}
 
 SwapChainSurface::SwapChainSurface() = default;
 
@@ -50,10 +94,22 @@ bool SwapChainSurface::Initialize(
         Shutdown();
         return false;
     }
+    {
+        std::lock_guard<std::mutex> lock(g_surface_registry_mutex);
+        g_surface_registry[hwnd_] = this;
+    }
     return true;
 }
 
 void SwapChainSurface::Shutdown() noexcept {
+    if (hwnd_ != nullptr) {
+        std::lock_guard<std::mutex> lock(g_surface_registry_mutex);
+        auto it = g_surface_registry.find(hwnd_);
+        if (it != g_surface_registry.end() && it->second == this) {
+            g_surface_registry.erase(it);
+        }
+    }
+    pending_capture_ = nullptr;
     const bool had_active_resources =
         (d2d_context_ != nullptr || swap_chain_ != nullptr || target_bitmap_ != nullptr ||
          dcomp_visual_ != nullptr || dcomp_target_ != nullptr);
@@ -521,6 +577,13 @@ bool SwapChainSurface::EndDrawAndPresent(bool wait_for_vblank) {
         if (FAILED(hr)) {
             end_draw_failed = true;
         } else {
+            if (pending_capture_ != nullptr && device_lock.has_value()) {
+                CaptureBackBufferBeforePresentLocked(
+                    *pending_capture_,
+                    device_lock->GetSharedD2DContext(),
+                    device_lock->GetD3DImmediateContext());
+                pending_capture_ = nullptr;
+            }
             const UINT sync_interval = wait_for_vblank ? 1u : 0u;
             hr = swap_chain_->Present(sync_interval, 0);
         }
@@ -538,6 +601,226 @@ bool SwapChainSurface::EndDrawAndPresent(bool wait_for_vblank) {
     full_surface_dirty_ = false;
     dirty_rects_px_.clear();
     return true;
+}
+
+bool SwapChainSurface::CaptureDownsampledPbgra(
+    int32_t max_width,
+    int32_t max_height,
+    std::optional<ColorRgba> composite_backdrop,
+    std::vector<uint8_t>& out_pbgra,
+    uint32_t& out_width,
+    uint32_t& out_height) {
+    if (!IsValid() || is_suspended_ || is_drawing_ || pending_capture_ != nullptr ||
+        max_width <= 0 || max_height <= 0 || width_px_ <= 16 || height_px_ <= 16 ||
+        !::IsWindow(hwnd_) || !::IsWindowVisible(hwnd_) || ::IsIconic(hwnd_)) {
+        return false;
+    }
+
+    PendingSnapshotCapture req{};
+    req.max_width = max_width;
+    req.max_height = max_height;
+    req.composite_backdrop = composite_backdrop;
+    req.out_pbgra = &out_pbgra;
+    req.out_width = &out_width;
+    req.out_height = &out_height;
+
+    pending_capture_ = &req;
+    struct ScopedCaptureReset {
+        PendingSnapshotCapture*& slot;
+        ~ScopedCaptureReset() noexcept { slot = nullptr; }
+    } reset_guard{pending_capture_};
+
+    Invalidate();
+    ::InvalidateRect(hwnd_, nullptr, FALSE);
+    ::UpdateWindow(hwnd_);
+
+    return req.succeeded;
+}
+
+void SwapChainSurface::CaptureBackBufferBeforePresentLocked(
+    PendingSnapshotCapture& req,
+    ID2D1DeviceContext* shared_dc,
+    ID3D11DeviceContext* d3d_ctx) noexcept {
+    if (!swap_chain_ || shared_dc == nullptr || d3d_ctx == nullptr ||
+        req.out_pbgra == nullptr || req.out_width == nullptr || req.out_height == nullptr) {
+        return;
+    }
+
+    ComPtr<ID3D11Texture2D> backbuf;
+    if (FAILED(swap_chain_->GetBuffer(0, IID_PPV_ARGS(&backbuf))) || !backbuf) {
+        return;
+    }
+
+    D3D11_TEXTURE2D_DESC src_desc{};
+    backbuf->GetDesc(&src_desc);
+    if (src_desc.Width <= 16u || src_desc.Height <= 16u ||
+        src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+        return;
+    }
+
+    ComPtr<ID3D11Device> d3d_dev;
+    backbuf->GetDevice(&d3d_dev);
+    if (!d3d_dev) {
+        return;
+    }
+
+    const double scale_x = static_cast<double>(req.max_width) / static_cast<double>(src_desc.Width);
+    const double scale_y = static_cast<double>(req.max_height) / static_cast<double>(src_desc.Height);
+    const double scale = (std::min)(1.0, (std::min)(scale_x, scale_y));
+    const uint32_t dst_w = static_cast<uint32_t>(
+        (std::max)(16L, std::lround(static_cast<double>(src_desc.Width) * scale)));
+    const uint32_t dst_h = static_cast<uint32_t>(
+        (std::max)(16L, std::lround(static_cast<double>(src_desc.Height) * scale)));
+
+    D3D11_TEXTURE2D_DESC copy_desc{};
+    copy_desc.Width = src_desc.Width;
+    copy_desc.Height = src_desc.Height;
+    copy_desc.MipLevels = 1;
+    copy_desc.ArraySize = 1;
+    copy_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    copy_desc.SampleDesc.Count = 1;
+    copy_desc.SampleDesc.Quality = 0;
+    copy_desc.Usage = D3D11_USAGE_DEFAULT;
+    copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    ComPtr<ID3D11Texture2D> src_copy;
+    if (FAILED(d3d_dev->CreateTexture2D(&copy_desc, nullptr, &src_copy)) || !src_copy) {
+        return;
+    }
+    d3d_ctx->CopyResource(src_copy.Get(), backbuf.Get());
+
+    ComPtr<IDXGISurface> src_dxgi_surface;
+    if (FAILED(src_copy.As(&src_dxgi_surface)) || !src_dxgi_surface) {
+        return;
+    }
+
+    const D2D1_BITMAP_PROPERTIES1 src_bmp_props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE,
+        D2D1::PixelFormat(
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            using_dcomp_ ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+        96.0f,
+        96.0f);
+    ComPtr<ID2D1Bitmap1> src_bmp;
+    if (FAILED(shared_dc->CreateBitmapFromDxgiSurface(
+            src_dxgi_surface.Get(), &src_bmp_props, &src_bmp)) ||
+        !src_bmp) {
+        return;
+    }
+
+    D3D11_TEXTURE2D_DESC rt_desc{};
+    rt_desc.Width = dst_w;
+    rt_desc.Height = dst_h;
+    rt_desc.MipLevels = 1;
+    rt_desc.ArraySize = 1;
+    rt_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    rt_desc.SampleDesc.Count = 1;
+    rt_desc.SampleDesc.Quality = 0;
+    rt_desc.Usage = D3D11_USAGE_DEFAULT;
+    rt_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+    ComPtr<ID3D11Texture2D> dst_rt;
+    if (FAILED(d3d_dev->CreateTexture2D(&rt_desc, nullptr, &dst_rt)) || !dst_rt) {
+        return;
+    }
+
+    ComPtr<IDXGISurface> dst_dxgi_surface;
+    if (FAILED(dst_rt.As(&dst_dxgi_surface)) || !dst_dxgi_surface) {
+        return;
+    }
+
+    const D2D1_BITMAP_PROPERTIES1 dst_bmp_props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f,
+        96.0f);
+    ComPtr<ID2D1Bitmap1> dst_bmp;
+    if (FAILED(shared_dc->CreateBitmapFromDxgiSurface(
+            dst_dxgi_surface.Get(), &dst_bmp_props, &dst_bmp)) ||
+        !dst_bmp) {
+        return;
+    }
+
+    ComPtr<ID2D1Image> prev_target;
+    shared_dc->GetTarget(&prev_target);
+    const D2D1_UNIT_MODE prev_unit_mode = shared_dc->GetUnitMode();
+    float prev_dpi_x = 96.0f;
+    float prev_dpi_y = 96.0f;
+    shared_dc->GetDpi(&prev_dpi_x, &prev_dpi_y);
+    D2D1_MATRIX_3X2_F prev_transform{};
+    shared_dc->GetTransform(&prev_transform);
+
+    shared_dc->SetTarget(dst_bmp.Get());
+    shared_dc->SetDpi(96.0f, 96.0f);
+    shared_dc->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+    shared_dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    shared_dc->BeginDraw();
+    if (req.composite_backdrop.has_value()) {
+        shared_dc->Clear(ToD2DColorF(*req.composite_backdrop));
+    } else {
+        shared_dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    }
+    shared_dc->DrawBitmap(
+        src_bmp.Get(),
+        D2D1::RectF(0.0f, 0.0f, static_cast<float>(dst_w), static_cast<float>(dst_h)),
+        1.0f,
+        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+    const HRESULT draw_hr = shared_dc->EndDraw();
+
+    shared_dc->SetTarget(prev_target.Get());
+    shared_dc->SetDpi(prev_dpi_x, prev_dpi_y);
+    shared_dc->SetUnitMode(prev_unit_mode);
+    shared_dc->SetTransform(prev_transform);
+
+    if (FAILED(draw_hr)) {
+        return;
+    }
+
+    D3D11_TEXTURE2D_DESC staging_desc = rt_desc;
+    staging_desc.Usage = D3D11_USAGE_STAGING;
+    staging_desc.BindFlags = 0;
+    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(d3d_dev->CreateTexture2D(&staging_desc, nullptr, &staging)) || !staging) {
+        return;
+    }
+    d3d_ctx->CopyResource(staging.Get(), dst_rt.Get());
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(d3d_ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) ||
+        mapped.pData == nullptr) {
+        return;
+    }
+
+    const size_t row_bytes = static_cast<size_t>(dst_w) * 4u;
+    const size_t total_bytes = row_bytes * static_cast<size_t>(dst_h);
+    try {
+        req.out_pbgra->resize(total_bytes);
+    } catch (...) {
+        d3d_ctx->Unmap(staging.Get(), 0);
+        return;
+    }
+
+    const uint8_t* src_row = static_cast<const uint8_t*>(mapped.pData);
+    uint8_t* dst_row = req.out_pbgra->data();
+    for (uint32_t y = 0; y < dst_h; ++y) {
+        std::memcpy(dst_row, src_row, row_bytes);
+        src_row += mapped.RowPitch;
+        dst_row += row_bytes;
+    }
+    d3d_ctx->Unmap(staging.Get(), 0);
+
+    if (req.composite_backdrop.has_value()) {
+        uint8_t* px = req.out_pbgra->data();
+        for (size_t i = 0; i < total_bytes; i += 4u) {
+            px[i + 3] = 255;
+        }
+    }
+
+    *req.out_width = dst_w;
+    *req.out_height = dst_h;
+    req.succeeded = true;
 }
 
 } // namespace liteshell::core

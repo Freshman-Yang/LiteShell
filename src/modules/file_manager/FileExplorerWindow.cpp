@@ -1234,6 +1234,7 @@ void FileExplorerWindow::BuildUiTree() {
             return;
         }
         if (sys_cmd == SC_MINIMIZE) {
+            core::SwapChainSurface::NotifyWindowBeforeMinimize(GetHwnd());
             ::ShowWindow(GetHwnd(), SW_MINIMIZE);
         } else if (sys_cmd == SC_MAXIMIZE) {
             ::ShowWindow(GetHwnd(), SW_MAXIMIZE);
@@ -3464,6 +3465,13 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
             if (HandleWindowAcceleratorKey(vk, mods)) {
                 RenderFrame();
                 return 0;
+            }
+            break;
+        }
+
+        case WM_SYSCOMMAND: {
+            if ((wparam & 0xFFF0) == SC_MINIMIZE) {
+                core::SwapChainSurface::NotifyWindowBeforeMinimize(GetHwnd());
             }
             break;
         }

@@ -45,6 +45,7 @@ struct TaskbarConfig {
     bool show_on_secondary_monitors{true};
     std::string multi_monitor_filter{"all_monitors"}; // "all_monitors" | "current_monitor_only"
     std::string touch_keyboard_icon{"auto"};          // "auto" | "always" | "never"
+    bool enable_alt_tab_switcher{true};
 
     [[nodiscard]] events::TaskbarVisibilityMode GetVisibilityModeEnum() const noexcept {
         return events::ParseTaskbarVisibilityMode(visibility_mode);

@@ -15,6 +15,7 @@
 #include "TaskbarTooltipPopup.h"
 #include "TaskbarWindow.h"
 #include "ThumbnailPeekFlyout.h"
+#include "AltTabSwitcherWindow.h"
 #include "TrayOverflowFlyout.h"
 #include "UsbEjectController.h"
 #include "WindowTracker.h"
@@ -139,6 +140,7 @@ public:
                 }
             }
             thumbnail_peek_flyout_.OnTrackedWindowsChanged();
+            alt_tab_switcher_.OnTrackedWindowsChanged();
         });
 
         window_tracker_.SetDeferredGroupsRefreshCallback([this]() {
@@ -164,7 +166,7 @@ public:
 
         window_tracker_.SetPreMinimizeCallback([this](HWND hwnd) {
             if (!shutting_down_) {
-                thumbnail_peek_flyout_.CapturePreMinimizeSnapshot(hwnd);
+                thumbnail_peek_flyout_.CapturePreMinimizeSnapshot(hwnd, /*force_refresh=*/true);
             }
         });
 
@@ -185,6 +187,7 @@ public:
                     }
                 }
                 thumbnail_peek_flyout_.OnWindowTitleUpdated(hwnd, new_title);
+                alt_tab_switcher_.OnWindowTitleUpdated(hwnd, new_title);
             });
 
         if (!window_tracker_.Initialize(ctx_, &taskbar_list_protocol_)) {
@@ -293,6 +296,7 @@ public:
             SyncTaskbarWindowsWithTopology();
             BindPrimaryTaskbarProtocols(true);
             SyncTouchKeyboardButtonVisibility();
+            alt_tab_switcher_.SetEnabled(tb_cfg.enable_alt_tab_switcher);
         }
 
         if (HasReloadDomain(domainMask, ConfigReloadDomain::Theme)) {
@@ -303,6 +307,7 @@ public:
             }
             tray_overflow_flyout_.ApplyThemeAndMaterial();
             thumbnail_peek_flyout_.ApplyThemeAndMaterial();
+            alt_tab_switcher_.ApplyThemeAndMaterial();
             context_menus_.ApplyThemeAndMaterial();
             tooltip_popup_.ApplyThemeAndMaterial();
             usb_eject_controller_.OnThemeChanged();
@@ -320,6 +325,7 @@ public:
         taskbar_list_protocol_.PruneDeadWindows();
         (void)tray_parser_.ReapZombieIcons();
         thumbnail_peek_flyout_.TrimSnapshots();
+        alt_tab_switcher_.TrimResources();
         tray_overflow_flyout_.TrimIcons();
         for (auto& [mon, window] : taskbar_windows_) {
             (void)mon;
@@ -392,6 +398,7 @@ public:
         tray_drag_ghost_.Shutdown();
         tooltip_popup_.Shutdown();
         context_menus_.Shutdown();
+        alt_tab_switcher_.Shutdown();
         thumbnail_peek_flyout_.Shutdown();
         tray_overflow_flyout_.Shutdown();
         tray_parser_.Shutdown();
@@ -425,6 +432,11 @@ private:
         (void)tooltip_popup_.Initialize(ctx_);
         (void)tray_overflow_flyout_.Initialize(ctx_, &tray_parser_, &pinned_tray_store_);
         (void)thumbnail_peek_flyout_.Initialize(ctx_, &window_tracker_);
+        (void)alt_tab_switcher_.Initialize(
+            ctx_,
+            &window_tracker_,
+            &thumbnail_peek_flyout_,
+            GetCurrentTaskbarConfig().enable_alt_tab_switcher);
         (void)context_menus_.Initialize(ctx_, &window_tracker_);
 
         tray_overflow_flyout_.SetHoverTooltipCallback(
@@ -852,6 +864,10 @@ private:
                     !tray_overflow_flyout_.IsDraggingIcon()) {
                     tray_overflow_flyout_.HideFlyout();
                 }
+                if (ev.isVisible && ev.source != events::FlyoutKind::AltTabSwitcher &&
+                    alt_tab_switcher_.IsSessionActive()) {
+                    alt_tab_switcher_.DismissImmediately();
+                }
                 for (auto& [mon, window] : taskbar_windows_) {
                     if (window) {
                         window->OnFlyoutVisibilityChanged(ev);
@@ -909,6 +925,7 @@ private:
                 }
                 tray_overflow_flyout_.ApplyThemeAndMaterial();
                 thumbnail_peek_flyout_.ApplyThemeAndMaterial();
+                alt_tab_switcher_.ApplyThemeAndMaterial();
                 context_menus_.ApplyThemeAndMaterial();
                 tooltip_popup_.ApplyThemeAndMaterial();
                 usb_eject_controller_.OnThemeChanged();
@@ -923,6 +940,7 @@ private:
                 }
                 tray_overflow_flyout_.OnDeviceLostRecovered();
                 thumbnail_peek_flyout_.OnDeviceLostRecovered();
+                alt_tab_switcher_.OnDeviceLostRecovered();
                 context_menus_.OnDeviceLostRecovered();
                 tooltip_popup_.OnDeviceLostRecovered();
             });
@@ -1333,6 +1351,7 @@ private:
 
     taskbar::TrayOverflowFlyout tray_overflow_flyout_;
     taskbar::ThumbnailPeekFlyout thumbnail_peek_flyout_;
+    taskbar::AltTabSwitcherWindow alt_tab_switcher_;
     taskbar::TaskbarContextMenus context_menus_;
     taskbar::TaskbarTooltipPopup tooltip_popup_;
     taskbar::TrayDragGhostWindow tray_drag_ghost_;

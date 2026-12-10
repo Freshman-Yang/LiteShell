@@ -14832,6 +14832,7 @@ private:
         switch (hit.zone) {
             case HitTarget::Zone::MinimizeButton:
                 if (owner_->IsValid()) {
+                    core::SwapChainSurface::NotifyWindowBeforeMinimize(owner_->GetHwnd());
                     ::ShowWindow(owner_->GetHwnd(), SW_MINIMIZE);
                 }
                 return;
@@ -19959,6 +19960,10 @@ std::optional<LRESULT> SettingsDialogWindow::HandleMessage(
                 mmi->ptMinTrackSize.y = DipToPhysical(kMinSettingsHeightDip, dpi);
             }
             return 0;
+        } else if (msg == WM_SYSCOMMAND) {
+            if ((wparam & 0xFFF0) == SC_MINIMIZE) {
+                core::SwapChainSurface::NotifyWindowBeforeMinimize(GetHwnd());
+            }
         } else if (msg == WM_SIZE) {
             const int32_t w_px = (std::max)(1, static_cast<int32_t>(LOWORD(lparam)));
             const int32_t h_px = (std::max)(1, static_cast<int32_t>(HIWORD(lparam)));

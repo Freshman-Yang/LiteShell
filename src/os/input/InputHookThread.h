@@ -27,6 +27,21 @@ struct HotkeyChord {
 [[nodiscard]] std::optional<HotkeyChord> ParseHotkeyString(std::string_view chord_str) noexcept;
 [[nodiscard]] std::optional<HotkeyChord> ParseHotkeyString(std::wstring_view chord_str) noexcept;
 
+enum class AltTabHookCommand : uint32_t {
+    StepForward = 1,
+    StepBackward = 2,
+    MoveLeft = 3,
+    MoveRight = 4,
+    MoveUp = 5,
+    MoveDown = 6,
+    MoveHome = 7,
+    MoveEnd = 8,
+    PageUp = 9,
+    PageDown = 10,
+    Commit = 11,
+    Cancel = 12,
+};
+
 class InputHookThread {
 public:
     // Reserved action ID fired when single Win key is cleanly pressed and released
@@ -40,6 +55,7 @@ public:
     // wParam = action_id, lParam = PackChord(modifiers, vk_code)
     static inline constexpr UINT kDefaultHotkeyWindowMessage = WM_APP + 0x150;
     static inline constexpr UINT kDefaultImeToggleCandidateMessage = WM_APP + 0x151;
+    static inline constexpr UINT kDefaultAltTabMessage = WM_APP + 0x152;
 
     using HotkeyTriggeredCallback = std::function<void(uint32_t action_id)>;
     // Returns true to force passthrough via CallNextHookEx (e.g., emergency rescue hotkeys
@@ -108,6 +124,34 @@ public:
     void ClearTransientNavigationWindow(HWND expected_hwnd) noexcept {
         transient_nav_hwnd_.compare_exchange_strong(
             expected_hwnd, nullptr, std::memory_order_acq_rel);
+    }
+
+    // Registers/clears the lightweight custom Alt+Tab switcher target window.
+    // While enabled, pure Alt+Tab / Alt+Shift+Tab starts a modal keyboard session on the hook thread
+    // and posts AltTabHookCommand values via notify_msg (wParam = static_cast<WPARAM>(cmd)).
+    void SetAltTabTargetWindow(
+        HWND target_hwnd,
+        UINT notify_msg = kDefaultAltTabMessage) noexcept {
+        alt_tab_msg_.store(notify_msg, std::memory_order_release);
+        alt_tab_target_hwnd_.store(target_hwnd, std::memory_order_release);
+    }
+
+    void ClearAltTabTargetWindow(HWND expected_hwnd) noexcept {
+        if (alt_tab_target_hwnd_.compare_exchange_strong(
+                expected_hwnd, nullptr, std::memory_order_acq_rel)) {
+            alt_tab_session_active_.store(false, std::memory_order_release);
+        }
+    }
+
+    void SetAltTabEnabled(bool enabled) noexcept {
+        alt_tab_enabled_.store(enabled, std::memory_order_release);
+        if (!enabled && alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
+            PostAltTabCommand(AltTabHookCommand::Cancel);
+        }
+    }
+
+    void EndAltTabSessionFromUi() noexcept {
+        alt_tab_session_active_.store(false, std::memory_order_release);
     }
 
     // Updates the lock-free pre-hashed process name whitelist for fullscreen RDP/VM passthrough.
@@ -185,6 +229,7 @@ private:
     void ReconcileModifierStateWithOs() noexcept;
     void PostActionToTarget(uint32_t action_id, HotkeyChord chord) noexcept;
     void PostImeToggleCandidate() noexcept;
+    void PostAltTabCommand(AltTabHookCommand cmd) noexcept;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> hook_installed_{false};
@@ -194,6 +239,10 @@ private:
     std::atomic<HWND> ime_observer_hwnd_{nullptr};
     std::atomic<UINT> ime_observer_msg_{kDefaultImeToggleCandidateMessage};
     std::atomic<HWND> transient_nav_hwnd_{nullptr};
+    std::atomic<HWND> alt_tab_target_hwnd_{nullptr};
+    std::atomic<UINT> alt_tab_msg_{kDefaultAltTabMessage};
+    std::atomic<bool> alt_tab_enabled_{false};
+    std::atomic<bool> alt_tab_session_active_{false};
     std::atomic<bool> single_win_enabled_{true};
     std::atomic<bool> win_passthrough_enabled_{true};
     std::atomic<uint64_t> last_main_heartbeat_ms_{0};

@@ -444,12 +444,31 @@ void WindowTracker::RefreshAllWindows() {
         UpsertTrackedWindow(hwnd, is_new);
     }
 
+    // Seed initial MRU sequence for newly discovered windows using Win32 Z-order
+    // (eligible_hwnds is front-to-back): minimized windows first, then non-minimized
+    // windows from back to front so topmost normal windows get higher mru_sequence.
+    for (auto it = eligible_hwnds.rbegin(); it != eligible_hwnds.rend(); ++it) {
+        auto found = tracked_windows_.find(*it);
+        if (found != tracked_windows_.end() && found->second.mru_sequence == 0 &&
+            found->second.is_minimized) {
+            found->second.mru_sequence = next_mru_sequence_++;
+        }
+    }
+    for (auto it = eligible_hwnds.rbegin(); it != eligible_hwnds.rend(); ++it) {
+        auto found = tracked_windows_.find(*it);
+        if (found != tracked_windows_.end() && found->second.mru_sequence == 0 &&
+            !found->second.is_minimized) {
+            found->second.mru_sequence = next_mru_sequence_++;
+        }
+    }
+
     active_hwnd_ = ResolveEffectiveActiveWindow(::GetForegroundWindow());
 
     for (auto& [hwnd, inst] : tracked_windows_) {
         inst.is_active = (hwnd == active_hwnd_);
         if (inst.is_active) {
             inst.last_active_tick_ms = ::GetTickCount64();
+            inst.mru_sequence = next_mru_sequence_++;
             inst.is_flashing = false;
         }
     }
@@ -533,6 +552,7 @@ void WindowTracker::HandleShellWindowEvent(const os::ShellWindowEvent& event) {
                 }
                 if (now_active) {
                     inst.last_active_tick_ms = now_tick;
+                    inst.mru_sequence = next_mru_sequence_++;
                     if (inst.is_flashing) {
                         inst.is_flashing = false;
                         changed = true;
@@ -1519,6 +1539,34 @@ std::vector<TaskbarAppGroup> WindowTracker::GetGroupsForMonitor(
 const TrackedWindowInstance* WindowTracker::FindWindow(HWND hwnd) const noexcept {
     auto it = tracked_windows_.find(hwnd);
     return (it != tracked_windows_.end()) ? &it->second : nullptr;
+}
+
+std::vector<TrackedWindowInstance> WindowTracker::GetTrackedWindowsSortedByMru() const {
+    std::vector<TrackedWindowInstance> list;
+    list.reserve(tracked_windows_.size());
+    for (const auto& [hwnd, inst] : tracked_windows_) {
+        if (hwnd == nullptr || !::IsWindow(hwnd)) {
+            continue;
+        }
+        if (os::ShellHooks::IsWindowCloaked(hwnd) || !IsWindowOnCurrentDesktop(hwnd)) {
+            continue;
+        }
+        list.push_back(inst);
+    }
+
+    std::stable_sort(
+        list.begin(),
+        list.end(),
+        [](const TrackedWindowInstance& a, const TrackedWindowInstance& b) noexcept {
+            if (a.mru_sequence != b.mru_sequence) {
+                return a.mru_sequence > b.mru_sequence;
+            }
+            if (a.last_active_tick_ms != b.last_active_tick_ms) {
+                return a.last_active_tick_ms > b.last_active_tick_ms;
+            }
+            return a.created_sequence > b.created_sequence;
+        });
+    return list;
 }
 
 bool WindowTracker::HasVisibleUnminimizedWindowOnMonitor(HMONITOR monitor) const noexcept {

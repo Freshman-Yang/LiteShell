@@ -90,12 +90,24 @@ public:
 
     // Captures a pre-minimize last-frame bitmap snapshot for an unminimized window
     // so minimized preview cards never show black or collapsed surfaces.
-    void CapturePreMinimizeSnapshot(HWND hwnd);
+    void CapturePreMinimizeSnapshot(HWND hwnd, bool force_refresh = false);
     void RemoveCachedSnapshot(HWND hwnd) noexcept;
     void TrimSnapshots() noexcept;
     [[nodiscard]] bool HasCachedSnapshot(HWND hwnd) const noexcept {
         return snapshot_cache_.find(hwnd) != snapshot_cache_.end();
     }
+    // Read-only GPU bitmap lookup for already-captured pre-minimize snapshots (shared with AltTabSwitcher).
+    [[nodiscard]] ID2D1Bitmap1* GetCachedSnapshotBitmap(HWND hwnd);
+
+    // Validates whether DwmQueryThumbnailSourceSize represents a real live/iconic surface
+    // rather than a collapsed classic minimized titlebar or DWM's 200x110 DIP synthetic
+    // grey-gradient placeholder (emitted when DWM has evicted a minimized window's surface).
+    [[nodiscard]] static bool IsDwmThumbnailSourceUsable(
+        HWND src_hwnd,
+        SIZE src_size,
+        bool is_iconic,
+        bool has_iconic_bmp,
+        HMONITOR fallback_mon = nullptr) noexcept;
 
     [[nodiscard]] static constexpr PreviewCardRenderMode ResolvePreviewRenderMode(
         bool dwm_thumb_valid,

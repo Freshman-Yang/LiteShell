@@ -37,6 +37,7 @@ public:
     void DiscardSurfaceResources() noexcept { SuspendSurfaceResources(); }
 
     [[nodiscard]] bool IsSuspended() const noexcept { return is_suspended_; }
+    [[nodiscard]] bool IsDrawing() const noexcept { return is_drawing_; }
 
     [[nodiscard]] bool IsValid() const noexcept {
         return render_engine_ != nullptr && hwnd_ != nullptr;
@@ -117,9 +118,46 @@ public:
     // If a GPU device reset is detected, automatically invokes RenderEngine::HandleDeviceLost.
     bool EndDrawAndPresent(bool wait_for_vblank = false);
 
+    // ------------------------------------------------------------------------
+    // In-Process DirectComposition Snapshot Capture (Preserves True Alpha)
+    // ------------------------------------------------------------------------
+
+    [[nodiscard]] static SwapChainSurface* FindByHwnd(HWND hwnd) noexcept;
+
+    using PreMinimizeCaptureCallback = void (*)(HWND hwnd, void* user_data);
+    static void SetPreMinimizeCaptureCallback(
+        PreMinimizeCaptureCallback callback,
+        void* user_data) noexcept;
+    static void NotifyWindowBeforeMinimize(HWND hwnd) noexcept;
+
+    // Synchronously captures a downsampled 32-bit PBGRA snapshot of this surface by
+    // reading the freshly rendered backbuffer right before Present(), avoiding
+    // PrintWindow's premultiplied-over-black flattening on translucent glass windows.
+    bool CaptureDownsampledPbgra(
+        int32_t max_width,
+        int32_t max_height,
+        std::optional<ColorRgba> composite_backdrop,
+        std::vector<uint8_t>& out_pbgra,
+        uint32_t& out_width,
+        uint32_t& out_height);
+
 private:
+    struct PendingSnapshotCapture {
+        int32_t max_width{480};
+        int32_t max_height{270};
+        std::optional<ColorRgba> composite_backdrop;
+        std::vector<uint8_t>* out_pbgra{nullptr};
+        uint32_t* out_width{nullptr};
+        uint32_t* out_height{nullptr};
+        bool succeeded{false};
+    };
+
     bool CreateBackBufferTargetBitmap();
     void ReleaseSurfaceResources() noexcept;
+    void CaptureBackBufferBeforePresentLocked(
+        PendingSnapshotCapture& req,
+        ID2D1DeviceContext* shared_dc,
+        ID3D11DeviceContext* d3d_ctx) noexcept;
     [[nodiscard]] RectI ClampToSurfacePx(const RectI& rect) const noexcept;
 
     RenderEngine* render_engine_{nullptr};
@@ -136,6 +174,7 @@ private:
     bool first_present_after_resize_{true};
     bool full_surface_dirty_{true};
     std::vector<RECT> dirty_rects_px_;
+    PendingSnapshotCapture* pending_capture_{nullptr};
 
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> d2d_context_;
     Microsoft::WRL::ComPtr<IDXGISwapChain1> swap_chain_;

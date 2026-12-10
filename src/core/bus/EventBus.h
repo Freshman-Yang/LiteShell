@@ -22,6 +22,7 @@ enum class FlyoutKind : uint8_t {
     RunDialog,
     OpenWithDialog,
     SettingsDialog,
+    AltTabSwitcher,
 };
 
 enum class FlyoutToggleMode : uint8_t {

@@ -1,6 +1,8 @@
 #include "ThumbnailPeekFlyout.h"
 
+#include <algorithm>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <thread>
 
@@ -352,13 +354,20 @@ public:
         }
 
         // 2. Register 1:1 DWM live thumbnail for target_hwnd on top of desktop_bg_thumbs_
-        const int32_t min_iconic_bar_h = ::GetSystemMetrics(SM_CYMINIMIZED) + 16;
+        BOOL has_iconic_bmp = FALSE;
+        if (is_minimized) {
+            (void)::DwmGetWindowAttribute(
+                target_hwnd,
+                DWMWA_HAS_ICONIC_BITMAP,
+                &has_iconic_bmp,
+                sizeof(has_iconic_bmp));
+        }
         if (SUCCEEDED(::DwmRegisterThumbnail(GetHwnd(), target_hwnd, &dwm_thumb_)) &&
             dwm_thumb_ != nullptr) {
             SIZE src_sz{};
             if (SUCCEEDED(::DwmQueryThumbnailSourceSize(dwm_thumb_, &src_sz)) &&
-                src_sz.cx > 32 &&
-                src_sz.cy > (is_minimized ? min_iconic_bar_h : 0)) {
+                ThumbnailPeekFlyout::IsDwmThumbnailSourceUsable(
+                    target_hwnd, src_sz, is_minimized, has_iconic_bmp != FALSE, target_mon)) {
                 if (!is_minimized && !raw_win_rc.IsEmpty() && !ext_frame_rc.IsEmpty()) {
                     const int32_t diff_raw =
                         std::abs(static_cast<int32_t>(src_sz.cx) - raw_win_rc.Width());
@@ -1202,7 +1211,7 @@ private:
 struct ThumbnailPeekFlyout::AsyncSnapshotWorker {
     std::mutex mutex;
     std::condition_variable cv;
-    HWND pending_hwnd = nullptr;
+    std::deque<HWND> pending_queue;
     bool stop = false;
     bool thread_started = false;
     EventBus* event_bus = nullptr;
@@ -1238,6 +1247,14 @@ bool ThumbnailPeekFlyout::Initialize(
                 }
             });
     }
+
+    core::SwapChainSurface::SetPreMinimizeCaptureCallback(
+        [](HWND hwnd, void* user_data) {
+            if (auto* self = static_cast<ThumbnailPeekFlyout*>(user_data)) {
+                self->CapturePreMinimizeSnapshot(hwnd, /*force_refresh=*/true);
+            }
+        },
+        this);
 
     return true;
 }
@@ -1306,6 +1323,7 @@ bool ThumbnailPeekFlyout::EnsureOverlayWindow() {
 }
 
 void ThumbnailPeekFlyout::Shutdown() noexcept {
+    core::SwapChainSurface::SetPreMinimizeCaptureCallback(nullptr, nullptr);
     hover_changed_cb_ = nullptr;
     visibility_changed_cb_ = nullptr;
     cursor_on_hot_switch_slot_cb_ = nullptr;
@@ -1313,7 +1331,7 @@ void ThumbnailPeekFlyout::Shutdown() noexcept {
         {
             std::lock_guard<std::mutex> lock(snapshot_worker_->mutex);
             snapshot_worker_->stop = true;
-            snapshot_worker_->pending_hwnd = nullptr;
+            snapshot_worker_->pending_queue.clear();
             snapshot_worker_->owner = nullptr;
             snapshot_worker_->event_bus = nullptr;
         }
@@ -1620,9 +1638,10 @@ void ThumbnailPeekFlyout::DismissImmediately() noexcept {
 // Pre-Minimize Last-Frame Snapshot Cache
 // ============================================================================
 
-void ThumbnailPeekFlyout::CapturePreMinimizeSnapshot(HWND hwnd) {
+void ThumbnailPeekFlyout::CapturePreMinimizeSnapshot(HWND hwnd, bool force_refresh) {
     if (!ctx_.eventBus || !hwnd || !::IsWindow(hwnd) || ::IsIconic(hwnd) ||
-        !::IsWindowVisible(hwnd) || ::IsHungAppWindow(hwnd)) {
+        !::IsWindowVisible(hwnd) || os::ShellHooks::IsWindowCloaked(hwnd) ||
+        ::IsHungAppWindow(hwnd)) {
         return;
     }
 
@@ -1638,11 +1657,45 @@ void ThumbnailPeekFlyout::CapturePreMinimizeSnapshot(HWND hwnd) {
 
     const RectI current_bounds = os::Win32Window::FromWin32Rect(win_rc);
     const uint64_t now_ms = ::GetTickCount64();
-    if (auto existing_it = snapshot_cache_.find(hwnd); existing_it != snapshot_cache_.end()) {
-        if ((now_ms - existing_it->second.captured_tick_ms) < 400 &&
-            existing_it->second.normal_screen_rect == current_bounds) {
-            return;
+    if (!force_refresh) {
+        if (auto existing_it = snapshot_cache_.find(hwnd); existing_it != snapshot_cache_.end()) {
+            if ((now_ms - existing_it->second.captured_tick_ms) < 400 &&
+                existing_it->second.normal_screen_rect == current_bounds) {
+                return;
+            }
         }
+    }
+
+    // Fast-path for in-process DirectComposition windows (e.g. FileExplorerWindow, SettingsDialogWindow):
+    // Capture synchronously on the UI thread directly from SwapChainSurface right before Present(),
+    // compositing premultiplied translucent glass over a clean opaque theme backdrop.
+    // This completely avoids two Win32/DWM failure modes:
+    //   1. PrintWindow(PW_RENDERFULLCONTENT) flattens premultiplied DComp surfaces over solid black,
+    //      turning Light-mode frosted glass into muddy grey.
+    //   2. Async worker SendMessageTimeoutW(WM_NULL) races against synchronous same-thread
+    //      SWP_HIDEWINDOW (workspace switch) / SW_MINIMIZE (SuspendSurfaceResources).
+    if (core::SwapChainSurface* local_surface = core::SwapChainSurface::FindByHwnd(hwnd)) {
+        constexpr int32_t kMaxLocalSnapWidth = 480;
+        constexpr int32_t kMaxLocalSnapHeight = 270;
+        const bool is_dark =
+            ctx_.themeManager ? ctx_.themeManager->GetResolvedTheme().is_dark_mode : true;
+        const ColorRgba composite_backdrop = is_dark
+            ? ColorRgba{0.110f, 0.114f, 0.133f, 1.0f}  // #1C1D22
+            : ColorRgba{0.957f, 0.965f, 0.980f, 1.0f}; // #F4F6FA
+
+        CachedWindowSnapshot snap{};
+        if (local_surface->CaptureDownsampledPbgra(
+                kMaxLocalSnapWidth,
+                kMaxLocalSnapHeight,
+                composite_backdrop,
+                snap.pixels_pbgra,
+                snap.width,
+                snap.height)) {
+            snap.normal_screen_rect = current_bounds;
+            snap.captured_tick_ms = now_ms;
+            ApplyCapturedSnapshotOnMainThread(hwnd, std::move(snap));
+        }
+        return;
     }
 
     if (!snapshot_worker_) {
@@ -1657,7 +1710,13 @@ void ThumbnailPeekFlyout::CapturePreMinimizeSnapshot(HWND hwnd) {
         }
         snapshot_worker_->owner = this;
         snapshot_worker_->event_bus = ctx_.eventBus;
-        snapshot_worker_->pending_hwnd = hwnd;
+        auto& q = snapshot_worker_->pending_queue;
+        q.erase(std::remove(q.begin(), q.end(), hwnd), q.end());
+        constexpr size_t kMaxPendingSnapshots = 12;
+        if (q.size() >= kMaxPendingSnapshots) {
+            q.pop_front();
+        }
+        q.push_back(hwnd);
         if (!snapshot_worker_->thread_started) {
             snapshot_worker_->thread_started = true;
             should_start_thread = true;
@@ -1675,17 +1734,18 @@ void ThumbnailPeekFlyout::CapturePreMinimizeSnapshot(HWND hwnd) {
                 {
                     std::unique_lock<std::mutex> lock(state->mutex);
                     state->cv.wait(lock, [&state]() {
-                        return state->stop || state->pending_hwnd != nullptr;
+                        return state->stop || !state->pending_queue.empty();
                     });
                     if (state->stop) {
                         return;
                     }
-                    target_hwnd = state->pending_hwnd;
-                    state->pending_hwnd = nullptr;
+                    target_hwnd = state->pending_queue.front();
+                    state->pending_queue.pop_front();
                 }
 
                 if (!target_hwnd || !::IsWindow(target_hwnd) || ::IsIconic(target_hwnd) ||
-                    !::IsWindowVisible(target_hwnd) || ::IsHungAppWindow(target_hwnd)) {
+                    !::IsWindowVisible(target_hwnd) || os::ShellHooks::IsWindowCloaked(target_hwnd) ||
+                    ::IsHungAppWindow(target_hwnd)) {
                     continue;
                 }
 
@@ -1713,6 +1773,16 @@ void ThumbnailPeekFlyout::CapturePreMinimizeSnapshot(HWND hwnd) {
                     continue;
                 }
 
+                // Re-check visibility/iconic/cloaked state AFTER SendMessageTimeoutW:
+                // for same-thread LiteShell windows (e.g. FileExplorerWindow / SettingsDialogWindow),
+                // SwitchToWorkspace calls SWP_HIDEWINDOW synchronously before WM_NULL can return.
+                // Calling PrintWindow on a newly hidden/minimized DirectComposition window yields a
+                // solid-black WM_ERASEBKGND frame that would poison snapshot_cache_.
+                if (!::IsWindow(target_hwnd) || ::IsIconic(target_hwnd) ||
+                    !::IsWindowVisible(target_hwnd) || os::ShellHooks::IsWindowCloaked(target_hwnd)) {
+                    continue;
+                }
+
                 const float scale_x = static_cast<float>(kMaxSnapWidth) / static_cast<float>(cap_src_w);
                 const float scale_y = static_cast<float>(kMaxSnapHeight) / static_cast<float>(cap_src_h);
                 const float scale = (std::min)(1.0f, (std::min)(scale_x, scale_y));
@@ -1737,6 +1807,13 @@ void ThumbnailPeekFlyout::CapturePreMinimizeSnapshot(HWND hwnd) {
                     }
                 }
 
+                // Discard if the window was hidden, minimized, or cloaked mid-capture.
+                if (captured &&
+                    (!::IsWindow(target_hwnd) || ::IsIconic(target_hwnd) ||
+                     !::IsWindowVisible(target_hwnd) || os::ShellHooks::IsWindowCloaked(target_hwnd))) {
+                    captured = FALSE;
+                }
+
                 std::optional<CachedWindowSnapshot> result_snap;
                 if (captured) {
                     BITMAPINFO bmi{};
@@ -1758,21 +1835,40 @@ void ThumbnailPeekFlyout::CapturePreMinimizeSnapshot(HWND hwnd) {
                             scaled_dc, 0, 0, dst_w, dst_h, full_dc, 0, 0, cap_src_w, cap_src_h, SRCCOPY);
                         ::GdiFlush();
 
-                        const size_t byte_count =
-                            static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4u;
-                        CachedWindowSnapshot snap{};
-                        snap.width = static_cast<uint32_t>(dst_w);
-                        snap.height = static_cast<uint32_t>(dst_h);
-                        snap.normal_screen_rect = os::Win32Window::FromWin32Rect(rc);
-                        snap.captured_tick_ms = ::GetTickCount64();
-                        snap.pixels_pbgra.resize(byte_count);
-                        std::memcpy(snap.pixels_pbgra.data(), dib_bits, byte_count);
-
-                        uint8_t* px = snap.pixels_pbgra.data();
-                        for (size_t i = 0; i < byte_count; i += 4) {
-                            px[i + 3] = 255;
+                        // Reject completely black unrendered captures (e.g. detached DirectComposition
+                        // swapchain / WM_ERASEBKGND BLACKNESS) so we never poison a valid snapshot.
+                        const uint8_t* raw_px = static_cast<const uint8_t*>(dib_bits);
+                        bool has_non_black_pixel = false;
+                        const int32_t step_y = (std::max)(1, dst_h / 32);
+                        const int32_t step_x = (std::max)(1, dst_w / 32);
+                        for (int32_t y = 0; y < dst_h && !has_non_black_pixel; y += step_y) {
+                            const uint8_t* row = raw_px + static_cast<size_t>(y) * static_cast<size_t>(dst_w) * 4u;
+                            for (int32_t x = 0; x < dst_w; x += step_x) {
+                                const uint8_t* p = row + static_cast<size_t>(x) * 4u;
+                                if (p[0] > 2 || p[1] > 2 || p[2] > 2) {
+                                    has_non_black_pixel = true;
+                                    break;
+                                }
+                            }
                         }
-                        result_snap = std::move(snap);
+
+                        if (has_non_black_pixel) {
+                            const size_t byte_count =
+                                static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4u;
+                            CachedWindowSnapshot snap{};
+                            snap.width = static_cast<uint32_t>(dst_w);
+                            snap.height = static_cast<uint32_t>(dst_h);
+                            snap.normal_screen_rect = os::Win32Window::FromWin32Rect(rc);
+                            snap.captured_tick_ms = ::GetTickCount64();
+                            snap.pixels_pbgra.resize(byte_count);
+                            std::memcpy(snap.pixels_pbgra.data(), dib_bits, byte_count);
+
+                            uint8_t* px = snap.pixels_pbgra.data();
+                            for (size_t i = 0; i < byte_count; i += 4) {
+                                px[i + 3] = 255;
+                            }
+                            result_snap = std::move(snap);
+                        }
 
                         ::SelectObject(scaled_dc, old_scaled);
                         ::DeleteObject(scaled_bmp);
@@ -1817,7 +1913,7 @@ void ThumbnailPeekFlyout::ApplyCapturedSnapshotOnMainThread(
         return;
     }
 
-    constexpr size_t kMaxPreMinimizeSnapshots = 8;
+    constexpr size_t kMaxPreMinimizeSnapshots = 12;
 
     // Defer GPU ID2D1Bitmap1 upload until ThumbnailPeekFlyout is actually opened!
     if (is_open_ && ctx_.renderEngine && !snap.pixels_pbgra.empty()) {
@@ -1851,7 +1947,7 @@ void ThumbnailPeekFlyout::ApplyCapturedSnapshotOnMainThread(
     }
     snapshot_cache_[hwnd] = std::move(snap);
 
-    if (is_open_ && surface_.IsValid()) {
+    if (is_open_ && surface_.IsValid() && !surface_.IsDrawing()) {
         for (const auto& card : cards_) {
             if (card.instance.hwnd == hwnd && !card.dwm_thumb_valid) {
                 widget_host_.InvalidateAll();
@@ -1868,7 +1964,16 @@ void ThumbnailPeekFlyout::RemoveCachedSnapshot(HWND hwnd) noexcept {
 
 void ThumbnailPeekFlyout::TrimSnapshots() noexcept {
     if (!is_open_) {
-        snapshot_cache_.clear();
+        // Release all GPU snapshot textures and dead window entries so idle VRAM stays zero,
+        // while retaining compact CPU pre-minimize bitmaps for live windows across flyout closes.
+        for (auto it = snapshot_cache_.begin(); it != snapshot_cache_.end();) {
+            if (!::IsWindow(it->first)) {
+                it = snapshot_cache_.erase(it);
+            } else {
+                it->second.gpu_bitmap.Reset();
+                ++it;
+            }
+        }
         icon_cache_.clear();
         if (peek_overlay_window_) {
             peek_overlay_window_->StopPeek();
@@ -1883,6 +1988,78 @@ void ThumbnailPeekFlyout::TrimSnapshots() noexcept {
             }
         }
     }
+}
+
+bool ThumbnailPeekFlyout::IsDwmThumbnailSourceUsable(
+    HWND src_hwnd,
+    SIZE src_size,
+    bool is_iconic,
+    bool has_iconic_bmp,
+    HMONITOR fallback_mon) noexcept {
+    if (src_size.cx <= 32 || src_size.cy <= 16) {
+        return false;
+    }
+    if (!is_iconic || has_iconic_bmp) {
+        return true;
+    }
+
+    const int32_t min_iconic_bar_h = (std::max)(48, ::GetSystemMetrics(SM_CYMINIMIZED) + 16);
+    if (src_size.cy <= min_iconic_bar_h) {
+        return false;
+    }
+
+    // When DWM has evicted/hibernated a minimized window's surface (e.g. AlwaysHibernateThumbnails == 0
+    // or GPU swapchain suspended on minimize), DwmQueryThumbnailSourceSize reports a synthetic
+    // 200x110 DIP grey-gradient iconic placeholder scaled by DPI (e.g. 250x138 @ 125% DPI).
+    HMONITOR mon = (src_hwnd != nullptr)
+        ? ::MonitorFromWindow(src_hwnd, MONITOR_DEFAULTTONEAREST)
+        : nullptr;
+    if (mon == nullptr) {
+        mon = fallback_mon;
+    }
+
+    const uint32_t candidate_dpis[4] = {
+        (src_hwnd != nullptr) ? os::Win32Window::GetDpiForWindowSafe(src_hwnd) : 96u,
+        (mon != nullptr) ? os::Win32Window::GetDpiForMonitorSafe(mon) : 96u,
+        ::GetDpiForSystem(),
+        96u
+    };
+
+    bool matches_dwm_placeholder_size = false;
+    for (uint32_t dpi : candidate_dpis) {
+        if (dpi < 96u) {
+            dpi = 96u;
+        }
+        const int32_t ph_w = static_cast<int32_t>(std::lround(200.0 * static_cast<double>(dpi) / 96.0));
+        const int32_t ph_h = static_cast<int32_t>(std::lround(110.0 * static_cast<double>(dpi) / 96.0));
+        if (std::abs(static_cast<int32_t>(src_size.cx) - ph_w) <= 3 &&
+            std::abs(static_cast<int32_t>(src_size.cy) - ph_h) <= 3) {
+            matches_dwm_placeholder_size = true;
+            break;
+        }
+    }
+
+    if (!matches_dwm_placeholder_size) {
+        return true;
+    }
+
+    // Safety guard: if the window's genuine normal bounds are themselves ~200x110 DIP, allow it.
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    if (src_hwnd != nullptr && ::GetWindowPlacement(src_hwnd, &wp)) {
+        if ((wp.flags & WPF_RESTORETOMAXIMIZED) != 0 || wp.showCmd == SW_SHOWMAXIMIZED) {
+            return false;
+        }
+        const int32_t normal_w = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+        const int32_t normal_h = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+        if (normal_w > 0 && normal_h > 0 &&
+            std::abs(normal_w - static_cast<int32_t>(src_size.cx)) <= 24 &&
+            std::abs(normal_h - static_cast<int32_t>(src_size.cy)) <= 24) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 void ThumbnailPeekFlyout::OnWindowTitleUpdated(HWND hwnd, std::wstring_view new_title) {
@@ -1992,28 +2169,32 @@ void ThumbnailPeekFlyout::OnTrackedWindowsChanged() {
     }
 }
 
-ID2D1Bitmap1* ThumbnailPeekFlyout::ResolveOrCaptureSnapshotBitmap(HWND hwnd) {
+ID2D1Bitmap1* ThumbnailPeekFlyout::GetCachedSnapshotBitmap(HWND hwnd) {
     auto it = snapshot_cache_.find(hwnd);
-    if (it != snapshot_cache_.end()) {
-        if (!it->second.gpu_bitmap && !it->second.pixels_pbgra.empty() && ctx_.renderEngine) {
-            auto gpu_res = ctx_.renderEngine->CreateBitmapFromMemory(
-                it->second.width,
-                it->second.height,
-                it->second.width * 4u,
-                it->second.pixels_pbgra.data());
-            if (gpu_res.IsOk()) {
-                it->second.gpu_bitmap = std::move(gpu_res.Value());
-            }
+    if (it == snapshot_cache_.end()) {
+        return nullptr;
+    }
+    if (!it->second.gpu_bitmap && !it->second.pixels_pbgra.empty() && ctx_.renderEngine) {
+        auto gpu_res = ctx_.renderEngine->CreateBitmapFromMemory(
+            it->second.width,
+            it->second.height,
+            it->second.width * 4u,
+            it->second.pixels_pbgra.data());
+        if (gpu_res.IsOk()) {
+            it->second.gpu_bitmap = std::move(gpu_res.Value());
         }
-        return it->second.gpu_bitmap.Get();
+    }
+    return it->second.gpu_bitmap.Get();
+}
+
+ID2D1Bitmap1* ThumbnailPeekFlyout::ResolveOrCaptureSnapshotBitmap(HWND hwnd) {
+    if (ID2D1Bitmap1* existing = GetCachedSnapshotBitmap(hwnd)) {
+        return existing;
     }
 
     if (hwnd && ::IsWindow(hwnd) && !::IsIconic(hwnd)) {
         CapturePreMinimizeSnapshot(hwnd);
-        auto it2 = snapshot_cache_.find(hwnd);
-        if (it2 != snapshot_cache_.end()) {
-            return it2->second.gpu_bitmap.Get();
-        }
+        return GetCachedSnapshotBitmap(hwnd);
     }
     return nullptr;
 }
@@ -2583,8 +2764,6 @@ void ThumbnailPeekFlyout::RebuildCardsAndThumbnails() {
         strip_widget_->ResetScrollbar();
     }
 
-    const int32_t min_iconic_bar_h = ::GetSystemMetrics(SM_CYMINIMIZED) + 16;
-
     // Pass 1: Register live DWM thumbnails first so actual source aspect ratios drive adaptive card widths.
     for (size_t i = 0; i < total_instances; ++i) {
         CardEntry card{};
@@ -2602,17 +2781,18 @@ void ThumbnailPeekFlyout::RebuildCardsAndThumbnails() {
                 (void)::DwmInvalidateIconicBitmaps(card.instance.hwnd);
             }
 
-            // Tier 1: Always register DWM thumbnail first; Windows 11 DWM retains live
-            // composition surfaces for minimized windows when AlwaysHibernateThumbnails == 0.
-            // If DWM only returns (0,0) or a collapsed classic iconic titlebar, fall back cleanly
-            // to Tier 2 (cached pre-minimize snapshot) or Tier 3 (48 DIP high-res fallback card).
+            // Tier 1: Always register DWM thumbnail first; Windows 11 DWM may retain a live
+            // composition surface for recently minimized windows (or when AlwaysHibernateThumbnails == 1).
+            // If DWM only returns (0,0), a collapsed classic iconic titlebar, or its synthetic
+            // 200x110 DIP grey iconic placeholder, fall back cleanly to Tier 2 (cached pre-minimize
+            // snapshot) or Tier 3 (48 DIP high-res fallback card).
             HTHUMBNAIL thumb = nullptr;
             if (SUCCEEDED(::DwmRegisterThumbnail(GetHwnd(), card.instance.hwnd, &thumb)) &&
                 thumb != nullptr) {
                 SIZE src_size{};
                 if (SUCCEEDED(::DwmQueryThumbnailSourceSize(thumb, &src_size)) &&
-                    src_size.cx > 32 &&
-                    src_size.cy > (is_iconic && !has_iconic_bmp ? min_iconic_bar_h : 16)) {
+                    IsDwmThumbnailSourceUsable(
+                        card.instance.hwnd, src_size, is_iconic, has_iconic_bmp != FALSE, mon)) {
                     card.dwm_thumbnail = thumb;
                     card.source_size_px = SizeI{src_size.cx, src_size.cy};
                     card.dwm_thumb_valid = true;

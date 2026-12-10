@@ -35,6 +35,7 @@ struct TrackedWindowInstance {
 
     uint64_t created_sequence = 0;
     uint64_t last_active_tick_ms = 0;
+    uint64_t mru_sequence = 0;
 
     // ITaskbarList3/4 state
     os::TaskbarProgressState progress_state = os::TaskbarProgressState::NoProgress;
@@ -189,6 +190,7 @@ public:
         bool filter_current_monitor_only) const;
 
     [[nodiscard]] const TrackedWindowInstance* FindWindow(HWND hwnd) const noexcept;
+    [[nodiscard]] std::vector<TrackedWindowInstance> GetTrackedWindowsSortedByMru() const;
     [[nodiscard]] HWND GetActiveWindow() const noexcept { return active_hwnd_; }
 
     // Checks if the given monitor has at least one visible, non-minimized normal window
@@ -284,6 +286,7 @@ private:
 
     HWND active_hwnd_ = nullptr;
     uint64_t next_window_sequence_ = 1;
+    uint64_t next_mru_sequence_ = 1;
 
     // Show Desktop snapshot stack (ordered from top Z-order to bottom Z-order)
     std::vector<ShowDesktopSnapshotEntry> show_desktop_snapshot_;

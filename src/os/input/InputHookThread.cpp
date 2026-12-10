@@ -743,6 +743,9 @@ LRESULT InputHookThread::HandleKeyboardHook(
 
     // 2. Single Win key state machine: NEVER swallow VK_LWIN or VK_RWIN
     if (vk == VK_LWIN || vk == VK_RWIN) {
+        if (is_key_down && alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
+            PostAltTabCommand(AltTabHookCommand::Cancel);
+        }
         if (is_key_down) {
             const bool was_any_win_down =
                 lwin_down_.load(std::memory_order_relaxed) ||
@@ -825,6 +828,16 @@ LRESULT InputHookThread::HandleKeyboardHook(
         if (vk == VK_RMENU) ralt_down_.store(is_key_down, std::memory_order_relaxed);
         if (vk == VK_LSHIFT || vk == VK_SHIFT) lshift_down_.store(is_key_down, std::memory_order_relaxed);
         if (vk == VK_RSHIFT) rshift_down_.store(is_key_down, std::memory_order_relaxed);
+
+        if (is_key_up && (vk == VK_LMENU || vk == VK_RMENU || vk == VK_MENU)) {
+            const bool still_alt_down =
+                lalt_down_.load(std::memory_order_relaxed) ||
+                ralt_down_.load(std::memory_order_relaxed);
+            if (!still_alt_down &&
+                alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
+                PostAltTabCommand(AltTabHookCommand::Commit);
+            }
+        }
 
         if (is_shift_vk) {
             if (is_key_down && !was_any_shift_down) {
@@ -934,6 +947,90 @@ LRESULT InputHookThread::HandleKeyboardHook(
             UnhookMouseHookIfActive();
         }
 
+        // Custom Alt+Tab switcher state machine (pure Alt+Tab / Alt+Shift+Tab + modal navigation).
+        // Must run in WH_KEYBOARD_LL because Windows reserves MOD_ALT+VK_TAB from RegisterHotKey.
+        {
+            const bool session_active = alt_tab_session_active_.load(std::memory_order_acquire);
+            if (session_active && (active_mods & kModAlt) == 0) {
+                if (alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
+                    PostAltTabCommand(AltTabHookCommand::Commit);
+                }
+            } else {
+                const HWND alt_tab_hwnd = alt_tab_target_hwnd_.load(std::memory_order_acquire);
+                const bool alt_tab_ready =
+                    alt_tab_enabled_.load(std::memory_order_acquire) &&
+                    alt_tab_hwnd != nullptr;
+                const uint64_t hb_ms = last_main_heartbeat_ms_.load(std::memory_order_relaxed);
+                const uint64_t now_ms = ::GetTickCount64();
+                const bool host_responsive =
+                    (hb_ms == 0 || now_ms < hb_ms || (now_ms - hb_ms) <= kHeartbeatTimeoutMs);
+
+                if (session_active) {
+                    if (!alt_tab_ready || !host_responsive) {
+                        if (alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
+                            PostAltTabCommand(AltTabHookCommand::Cancel);
+                        }
+                    } else if (vk == VK_TAB && (active_mods & (kModCtrl | kModWin)) == 0) {
+                        swallowed_key_down_[vk] = true;
+                        transient_nav_key_down_[vk] = false;
+                        PostAltTabCommand(
+                            (active_mods & kModShift) != 0
+                                ? AltTabHookCommand::StepBackward
+                                : AltTabHookCommand::StepForward);
+                        return 1;
+                    } else if (vk == VK_ESCAPE) {
+                        alt_tab_session_active_.store(false, std::memory_order_release);
+                        swallowed_key_down_[vk] = true;
+                        transient_nav_key_down_[vk] = false;
+                        PostAltTabCommand(AltTabHookCommand::Cancel);
+                        return 1;
+                    } else if (vk == VK_RETURN || vk == VK_SPACE) {
+                        alt_tab_session_active_.store(false, std::memory_order_release);
+                        swallowed_key_down_[vk] = true;
+                        transient_nav_key_down_[vk] = false;
+                        PostAltTabCommand(AltTabHookCommand::Commit);
+                        return 1;
+                    } else if (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN ||
+                               vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT) {
+                        swallowed_key_down_[vk] = true;
+                        transient_nav_key_down_[vk] = false;
+                        AltTabHookCommand nav_cmd = AltTabHookCommand::MoveRight;
+                        if (vk == VK_LEFT) nav_cmd = AltTabHookCommand::MoveLeft;
+                        else if (vk == VK_RIGHT) nav_cmd = AltTabHookCommand::MoveRight;
+                        else if (vk == VK_UP) nav_cmd = AltTabHookCommand::MoveUp;
+                        else if (vk == VK_DOWN) nav_cmd = AltTabHookCommand::MoveDown;
+                        else if (vk == VK_HOME) nav_cmd = AltTabHookCommand::MoveHome;
+                        else if (vk == VK_END) nav_cmd = AltTabHookCommand::MoveEnd;
+                        else if (vk == VK_PRIOR) nav_cmd = AltTabHookCommand::PageUp;
+                        else if (vk == VK_NEXT) nav_cmd = AltTabHookCommand::PageDown;
+                        PostAltTabCommand(nav_cmd);
+                        return 1;
+                    } else {
+                        if (alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
+                            PostAltTabCommand(AltTabHookCommand::Cancel);
+                        }
+                    }
+                } else if (vk == VK_TAB &&
+                           (active_mods & kModAlt) != 0 &&
+                           (active_mods & (kModCtrl | kModWin)) == 0 &&
+                           alt_tab_ready &&
+                           host_responsive &&
+                           !IsForegroundFullscreenPassthroughClient()) {
+                    alt_tab_session_active_.store(true, std::memory_order_release);
+                    // Inject unassigned mask key 0xE8 while Alt is held so releasing Alt
+                    // never activates the foreground application's menu bar / ribbon KeyTips.
+                    InjectDummyMaskKey();
+                    swallowed_key_down_[vk] = true;
+                    transient_nav_key_down_[vk] = false;
+                    PostAltTabCommand(
+                        (active_mods & kModShift) != 0
+                            ? AltTabHookCommand::StepBackward
+                            : AltTabHookCommand::StepForward);
+                    return 1;
+                }
+            }
+        }
+
         // O(1) nanosecond lookup in precomputed 256x16 table
         const size_t idx = ComputeTableIndex(active_mods, static_cast<uint8_t>(vk));
         const uint32_t action_id =
@@ -1037,6 +1134,9 @@ void InputHookThread::ResetModifierTracking() noexcept {
     lshift_down_.store(false, std::memory_order_relaxed);
     rshift_down_.store(false, std::memory_order_relaxed);
     win_cycle_state_.store(WinKeyCycleState::Idle, std::memory_order_release);
+    if (alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
+        PostAltTabCommand(AltTabHookCommand::Cancel);
+    }
 }
 
 void InputHookThread::ReconcileModifierStateWithOs() noexcept {
@@ -1079,6 +1179,14 @@ void InputHookThread::PostImeToggleCandidate() noexcept {
     const UINT msg = ime_observer_msg_.load(std::memory_order_acquire);
     if (hwnd != nullptr && msg != 0) {
         ::PostMessageW(hwnd, msg, 0, 0);
+    }
+}
+
+void InputHookThread::PostAltTabCommand(AltTabHookCommand cmd) noexcept {
+    HWND hwnd = alt_tab_target_hwnd_.load(std::memory_order_acquire);
+    const UINT msg = alt_tab_msg_.load(std::memory_order_acquire);
+    if (hwnd != nullptr && msg != 0) {
+        ::PostMessageW(hwnd, msg, static_cast<WPARAM>(cmd), 0);
     }
 }
 
