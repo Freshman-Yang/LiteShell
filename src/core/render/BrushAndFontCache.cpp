@@ -29,6 +29,27 @@ namespace {
     };
 }
 
+// Hue- and saturation-preserving brightness lift (HSV Value scaling, with gentle
+// white-blend residual only if the dominant channel already saturates at 1.0).
+[[nodiscard]] ColorRgba LiftColorPreservingHue(const ColorRgba& c, float scale) noexcept {
+    const float max_ch = (std::max)(c.r, (std::max)(c.g, c.b));
+    if (max_ch <= 0.001f) {
+        return LightenColor(c, std::clamp((scale - 1.0f) * 0.5f, 0.0f, 1.0f));
+    }
+    const float clamped_scale = (std::min)(scale, 1.0f / max_ch);
+    ColorRgba out{
+        std::clamp(c.r * clamped_scale, 0.0f, 1.0f),
+        std::clamp(c.g * clamped_scale, 0.0f, 1.0f),
+        std::clamp(c.b * clamped_scale, 0.0f, 1.0f),
+        c.a,
+    };
+    if (scale > clamped_scale) {
+        const float residual = std::clamp((scale - clamped_scale) * 0.35f, 0.0f, 0.35f);
+        out = LightenColor(out, residual);
+    }
+    return out;
+}
+
 [[nodiscard]] uint32_t PackColorKey(const ColorRgba& c) noexcept {
     const auto r = static_cast<uint32_t>(std::clamp(std::lround(c.r * 255.0f), 0L, 255L));
     const auto g = static_cast<uint32_t>(std::clamp(std::lround(c.g * 255.0f), 0L, 255L));
@@ -1184,51 +1205,96 @@ void BrushAndFontCache::DrawWindowsStartLogoShaded(
         return;
     }
 
-    ColorRgba base_accent = GetBrushColor(ThemeBrushRole::Accent);
-    if (base_accent.a <= 0.01f) {
-        base_accent = ColorRgba::FromBytes(0, 120, 212, 255);
-    }
-    if (brighten_active) {
-        base_accent = LightenColor(base_accent, 0.10f);
+    bool is_dark_mode = true;
+    {
+        std::shared_lock lock(cache_mutex_);
+        is_dark_mode = active_theme_.is_dark_mode;
     }
 
-    // Authentic Win11 4-quadrant tonal shading (top-left sky cyan-blue -> bottom-right deep accent)
-    const ColorRgba tl_col = LightenColor(base_accent, 0.34f);
-    const ColorRgba tr_col = LightenColor(base_accent, 0.18f);
-    const ColorRgba bl_col = LightenColor(base_accent, 0.14f);
-    const ColorRgba br_col = base_accent;
+    // Use luminance-calibrated AccentTextFill (matching File Explorer navigation tree icons)
+    // so the 4-pane Start logo stays crisp over translucent glass even on same-accent wallpapers.
+    ColorRgba base_accent = GetBrushColor(ThemeBrushRole::AccentTextFill);
+    if (base_accent.a <= 0.01f) {
+        base_accent = GetBrushColor(ThemeBrushRole::Accent);
+    }
+    if (base_accent.a <= 0.01f) {
+        base_accent = is_dark_mode
+            ? ColorRgba::FromBytes(96, 205, 255, 255)
+            : ColorRgba::FromBytes(0, 90, 158, 255);
+    }
+    if (brighten_active) {
+        base_accent = is_dark_mode
+            ? LightenColor(base_accent, 0.10f)
+            : LiftColorPreservingHue(base_accent, 1.08f);
+    }
+
+    // Authentic Win11 4-quadrant tonal shading (brighter top-left -> deeper bottom-right),
+    // staying inside the calibrated sweet spot in both modes without overshooting:
+    // - Dark mode: AccentTextFill is already calibrated bright (L >= 0.52), so anchor TL at
+    //   AccentTextFill and shade TR/BL/BR gently downward instead of double-lightening into glare.
+    // - Light mode: AccentTextFill is already calibrated deep (L <= 0.11), so anchor BR at
+    //   AccentTextFill and lift TL/TR/BL via HSV value scaling so solid panes stay vivid.
+    const ColorRgba tl_col = is_dark_mode
+        ? base_accent
+        : LiftColorPreservingHue(base_accent, 1.24f);
+    const ColorRgba tr_col = is_dark_mode
+        ? DarkenColor(base_accent, 0.08f)
+        : LiftColorPreservingHue(base_accent, 1.13f);
+    const ColorRgba bl_col = is_dark_mode
+        ? DarkenColor(base_accent, 0.12f)
+        : LiftColorPreservingHue(base_accent, 1.08f);
+    const ColorRgba br_col = is_dark_mode
+        ? DarkenColor(base_accent, 0.20f)
+        : base_accent;
 
     ID2D1SolidColorBrush* tl_br = GetOrCreateSolidBrush(tl_col);
     ID2D1SolidColorBrush* tr_br = GetOrCreateSolidBrush(tr_col);
     ID2D1SolidColorBrush* bl_br = GetOrCreateSolidBrush(bl_col);
     ID2D1SolidColorBrush* br_br = GetOrCreateSolidBrush(br_col);
     if (!tl_br || !tr_br || !bl_br || !br_br) {
-        DrawWindowsStartLogo(render_target, bounds_dip, GetBrush(ThemeBrushRole::Accent), logo_size_dip);
+        ID2D1Brush* fallback_br = GetBrush(ThemeBrushRole::AccentTextFill);
+        if (fallback_br == nullptr) {
+            fallback_br = GetBrush(ThemeBrushRole::Accent);
+        }
+        DrawWindowsStartLogo(render_target, bounds_dip, fallback_br, logo_size_dip);
         return;
     }
 
+    float dpi_x = 96.0f;
+    float dpi_y = 96.0f;
+    render_target->GetDpi(&dpi_x, &dpi_y);
+    const float scale_x = (dpi_x > 1.0f) ? (dpi_x / 96.0f) : 1.0f;
+    const float scale_y = (dpi_y > 1.0f) ? (dpi_y / 96.0f) : 1.0f;
+
     const float total_size = std::clamp(logo_size_dip, 6.0f, 96.0f);
-    const float gap = (std::max)(1.5f, total_size * 0.10f);
-    const float pane = (std::max)(2.0f, (total_size - gap) * 0.5f);
+    const float gap_dip_raw = (std::max)(1.5f, total_size * 0.10f);
+    const float pane_dip_raw = (std::max)(2.0f, (total_size - gap_dip_raw) * 0.5f);
+
+    const float gap_x = (std::max)(1.0f, std::round(gap_dip_raw * scale_x)) / scale_x;
+    const float gap_y = (std::max)(1.0f, std::round(gap_dip_raw * scale_y)) / scale_y;
+    const float pane_x = (std::max)(2.0f, std::round(pane_dip_raw * scale_x)) / scale_x;
+    const float pane_y = (std::max)(2.0f, std::round(pane_dip_raw * scale_y)) / scale_y;
+    const float snapped_w = pane_x * 2.0f + gap_x;
+    const float snapped_h = pane_y * 2.0f + gap_y;
     const float radius = std::clamp(total_size * 0.085f, 0.9f, 2.5f);
 
     const PointF center = bounds_dip.Center();
-    const float x0 = center.x - total_size * 0.5f;
-    const float y0 = center.y - total_size * 0.5f;
-    const float x1 = x0 + pane + gap;
-    const float y1 = y0 + pane + gap;
+    const float x0 = std::round((center.x - snapped_w * 0.5f) * scale_x) / scale_x;
+    const float y0 = std::round((center.y - snapped_h * 0.5f) * scale_y) / scale_y;
+    const float x1 = x0 + pane_x + gap_x;
+    const float y1 = y0 + pane_y + gap_y;
 
     render_target->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(x0, y0, x0 + pane, y0 + pane), radius, radius),
+        D2D1::RoundedRect(D2D1::RectF(x0, y0, x0 + pane_x, y0 + pane_y), radius, radius),
         tl_br);
     render_target->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(x1, y0, x1 + pane, y0 + pane), radius, radius),
+        D2D1::RoundedRect(D2D1::RectF(x1, y0, x1 + pane_x, y0 + pane_y), radius, radius),
         tr_br);
     render_target->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(x0, y1, x0 + pane, y1 + pane), radius, radius),
+        D2D1::RoundedRect(D2D1::RectF(x0, y1, x0 + pane_x, y1 + pane_y), radius, radius),
         bl_br);
     render_target->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(x1, y1, x1 + pane, y1 + pane), radius, radius),
+        D2D1::RoundedRect(D2D1::RectF(x1, y1, x1 + pane_x, y1 + pane_y), radius, radius),
         br_br);
 }
 
