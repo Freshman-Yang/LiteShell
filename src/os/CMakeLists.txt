@@ -18,6 +18,8 @@ add_library(LiteShell.OS STATIC
     input/InputHookThread.cpp
     system/ProcessLauncher.h
     system/ProcessLauncher.cpp
+    system/WorkerProcess.h
+    system/WorkerProcess.cpp
     system/FileSystemUtils.h
     system/FileSystemUtils.cpp
     system/DriveStorageUtils.h

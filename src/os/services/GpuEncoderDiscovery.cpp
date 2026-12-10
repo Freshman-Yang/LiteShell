@@ -1,6 +1,9 @@
 #include "os/pch.h"
 #include "os/services/GpuEncoderDiscovery.h"
 
+#include "common/WorkerProtocol.h"
+#include "os/system/WorkerProcess.h"
+#include <atomic>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <unordered_map>
@@ -292,6 +295,75 @@ struct DynamicMfProber {
     return cleaned.empty() ? std::wstring(raw_name) : cleaned;
 }
 
+std::atomic<int> g_sw_hevc_cache{-1};
+
+[[nodiscard]] bool ProbeEncodersViaWorker(
+    std::vector<GpuAdapterOption>& out_adapters,
+    bool& out_has_sw_hevc) noexcept {
+    try {
+        WorkerProcess worker;
+        if (!worker.Launch(L"--probe-encoders")) {
+            return false;
+        }
+        worker.CloseWritePipe();
+
+        worker::WorkerMessageType resp_type{};
+        std::vector<uint8_t> resp_payload;
+        if (!worker.ReadFrameWithTimeout(resp_type, resp_payload, 5000u) ||
+            resp_type != worker::WorkerMessageType::ProbeEncodersResponse) {
+            worker.Terminate();
+            return false;
+        }
+        (void)worker.WaitAndShutdown(1000u);
+
+        worker::ByteReader r(resp_payload);
+        uint8_t sw_hevc = 0;
+        uint32_t count = 0;
+        if (!r.ReadU8(sw_hevc) || !r.ReadU32(count) || count > 64u) {
+            return false;
+        }
+
+        std::vector<GpuAdapterOption> parsed;
+        parsed.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            GpuAdapterOption opt{};
+            uint32_t luid_low = 0;
+            int32_t luid_high = 0;
+            uint8_t h264 = 0;
+            uint8_t hevc = 0;
+            uint8_t av1 = 0;
+            if (!r.ReadString(opt.id) ||
+                !r.ReadWString(opt.name) ||
+                !r.ReadU32(opt.vendor_id) ||
+                !r.ReadU32(opt.device_id) ||
+                !r.ReadU32(opt.subsys_id) ||
+                !r.ReadU32(opt.revision) ||
+                !r.ReadU32(luid_low) ||
+                !r.ReadI32(luid_high) ||
+                !r.ReadU64(opt.dedicated_vram_bytes) ||
+                !r.ReadU32(opt.attached_outputs) ||
+                !r.ReadU8(h264) ||
+                !r.ReadU8(hevc) ||
+                !r.ReadU8(av1)) {
+                return false;
+            }
+            opt.luid.LowPart = luid_low;
+            opt.luid.HighPart = luid_high;
+            opt.supports_hw_h264 = (h264 != 0);
+            opt.supports_hw_hevc = (hevc != 0);
+            opt.supports_hw_av1 = (av1 != 0);
+            parsed.push_back(std::move(opt));
+        }
+
+        out_has_sw_hevc = (sw_hevc != 0);
+        g_sw_hevc_cache.store(out_has_sw_hevc ? 1 : 0, std::memory_order_release);
+        out_adapters = std::move(parsed);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 } // namespace
 
 std::string FormatGpuPersistentId(const DXGI_ADAPTER_DESC1& desc) {
@@ -303,7 +375,7 @@ std::string FormatGpuPersistentId(const DXGI_ADAPTER_DESC1& desc) {
         static_cast<uint32_t>(desc.Revision));
 }
 
-std::vector<GpuAdapterOption> EnumerateEncodingGpuAdapters(bool probe_codecs) noexcept {
+std::vector<GpuAdapterOption> EnumerateEncodingGpuAdaptersInProcess(bool probe_codecs) noexcept {
     std::vector<GpuAdapterOption> result;
     try {
         ComPtr<IDXGIFactory1> factory = CreateFactory1Dynamic();
@@ -369,6 +441,20 @@ std::vector<GpuAdapterOption> EnumerateEncodingGpuAdapters(bool probe_codecs) no
     } catch (...) {
     }
     return result;
+}
+
+std::vector<GpuAdapterOption> EnumerateEncodingGpuAdapters(bool probe_codecs) noexcept {
+    if (!probe_codecs) {
+        return EnumerateEncodingGpuAdaptersInProcess(false);
+    }
+
+    std::vector<GpuAdapterOption> adapters;
+    bool sw_hevc = false;
+    if (ProbeEncodersViaWorker(adapters, sw_hevc)) {
+        return adapters;
+    }
+    // Safe fallback if worker is unavailable or crashed: pure DXGI hardware list (zero MF in Host).
+    return EnumerateEncodingGpuAdaptersInProcess(false);
 }
 
 ComPtr<IDXGIAdapter1> FindGpuAdapterByPersistentId(std::string_view persistent_id) noexcept {
@@ -451,13 +537,26 @@ std::wstring FormatGpuAdapterCodecsSummary(const GpuAdapterOption& adapter) {
     return out;
 }
 
-bool HasSoftwareHevcEncoder() noexcept {
+bool HasSoftwareHevcEncoderInProcess() noexcept {
     try {
         DynamicMfProber prober;
         return prober.started && prober.SupportsSoftwareCodec(kMfVideoFormatHevc);
     } catch (...) {
         return false;
     }
+}
+
+bool HasSoftwareHevcEncoder() noexcept {
+    const int cached = g_sw_hevc_cache.load(std::memory_order_acquire);
+    if (cached >= 0) {
+        return cached != 0;
+    }
+    std::vector<GpuAdapterOption> adapters;
+    bool sw_hevc = false;
+    if (ProbeEncodersViaWorker(adapters, sw_hevc)) {
+        return sw_hevc;
+    }
+    return false;
 }
 
 } // namespace liteshell::os

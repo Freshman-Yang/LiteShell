@@ -4,24 +4,23 @@ add_library(LiteShell.Plugin.ScreenCapture STATIC
     common/CaptureTypes.h
     common/CaptureCommon.h
     common/CaptureCommon.cpp
+    common/RecordPathUtils.h
+    common/RecordPathUtils.cpp
     common/SelectionOverlayWindow.h
     common/SelectionOverlayWindow.cpp
     snip/SnipSession.h
     snip/SnipSession.cpp
+    record/CaptureClock.h
+    record/CaptureClock.cpp
+    record/AudioDeviceEnumerator.cpp
     record/RecordSession.h
     record/RecordSession.cpp
-    record/WgcVideoCapturer.h
-    record/WgcVideoCapturer.cpp
-    record/WasapiAudioCapturer.h
-    record/WasapiAudioCapturer.cpp
-    record/MediaOutputMuxer.h
-    record/MediaOutputMuxer.cpp
     record/RecordControlWindow.h
     record/RecordControlWindow.cpp
     record/RecordTargetIndicatorWindow.h
     record/RecordTargetIndicatorWindow.cpp
     ocr/PpOcrEngine.h
-    ocr/PpOcrEngine.cpp
+    ocr/PpOcrWorkerClient.cpp
     ocr/TextExtractSession.h
     ocr/TextExtractSession.cpp
 )
@@ -35,7 +34,6 @@ target_include_directories(LiteShell.Plugin.ScreenCapture
         ${CMAKE_SOURCE_DIR}/src
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/third_party/onnxruntime/include
 )
 
 target_link_libraries(LiteShell.Plugin.ScreenCapture
@@ -45,10 +43,5 @@ target_link_libraries(LiteShell.Plugin.ScreenCapture
         dwmapi
         ole32
         mmdevapi
-        avrt
-        mfplat
-        mfreadwrite
-        mfuuid
         propsys
-        $<$<CXX_COMPILER_ID:MSVC>:delayimp>
 )

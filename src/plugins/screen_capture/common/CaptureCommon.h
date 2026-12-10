@@ -1,6 +1,7 @@
 #pragma once
 
 #include "plugins/screen_capture/common/CaptureTypes.h"
+#include "plugins/screen_capture/common/RecordPathUtils.h"
 #include "core/render/BrushAndFontCache.h"
 #include "core/render/RenderEngine.h"
 #include <filesystem>
@@ -275,21 +276,7 @@ void ShutdownCaptureClipboardHost() noexcept;
     std::wstring_view custom_dir = {},
     bool ensure_exists = true);
 
-// Resolves Screen Recordings save directory (custom_dir when valid, else <FOLDERID_Videos>\屏幕录制).
-[[nodiscard]] std::filesystem::path ResolveScreenRecordingsSaveDir(
-    std::wstring_view custom_dir = {},
-    bool ensure_exists = true);
-
-// Builds a collision-free timestamped path: "<dir>\<prefix>_YYYYMMDD_HHMMSS[_N]<extension_with_dot>".
-[[nodiscard]] std::filesystem::path BuildUniqueTimestampedFilePath(
-    const std::filesystem::path& dir,
-    std::wstring_view prefix,
-    std::wstring_view extension_with_dot);
-
-// Sanitizes an arbitrary app/device display name for safe inclusion in a Windows filename.
-[[nodiscard]] std::wstring SanitizeFileComponent(std::wstring_view raw_name);
-
-// Trims DXGI staging buffers, WinRT activation factory cache, unused COM/delay-loaded DLLs, and CRT/process heaps.
+// Trims DXGI staging buffers, WinRT activation factory cache, and unused COM libraries.
 void TrimTransientCaptureMemory(
     core::RenderEngine* render_engine,
     bool unload_delay_dlls = false) noexcept;

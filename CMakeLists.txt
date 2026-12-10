@@ -118,6 +118,7 @@ endif()
 # -----------------------------------------------------------------------------
 set(LITESHELL_RESOURCES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/resources")
 set(LITESHELL_CONFIG_DEFAULTS_DIR "${LITESHELL_RESOURCES_DIR}/config_defaults")
+set(LITESHELL_WORKER_MANIFEST "${LITESHELL_RESOURCES_DIR}/manifests/worker.manifest")
 if(LITESHELL_ENABLE_UIACCESS)
     set(LITESHELL_WATCHDOG_MANIFEST "${LITESHELL_RESOURCES_DIR}/manifests/watchdog.prod.manifest")
     set(LITESHELL_HOST_MANIFEST "${LITESHELL_RESOURCES_DIR}/manifests/host.prod.manifest")
@@ -198,6 +199,10 @@ endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/watchdog/CMakeLists.txt")
     add_subdirectory(src/watchdog)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/worker/CMakeLists.txt")
+    add_subdirectory(src/worker)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/setup/CMakeLists.txt")

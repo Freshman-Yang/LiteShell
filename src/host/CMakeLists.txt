@@ -60,14 +60,8 @@ target_precompile_headers(LiteShell.Host REUSE_FROM LiteShell.OS)
 if(MSVC)
     # Disable linker's auto-generated default UAC snippet (uiAccess='false') so mt.exe
     # cleanly embeds host.debug.manifest / host.prod.manifest (uiAccess='true') without LNK1327.
-    # Delay-load screen-recording Media Foundation / MMCSS libraries with unload support so they
-    # cost zero memory until recording starts and can be unloaded after recording finishes.
     target_link_options(LiteShell.Host PRIVATE
         /MANIFESTUAC:NO
-        /DELAYLOAD:mfplat.dll
-        /DELAYLOAD:mfreadwrite.dll
-        /DELAYLOAD:avrt.dll
-        /DELAY:UNLOAD
     )
 endif()
 

@@ -5518,7 +5518,12 @@ private:
 
         // --- Screen Capture / Text Extraction (OCR) Component ---
         auto& ocr_mgr = os::OcrModelManager::Instance();
-        const bool runtime_ok = ocr_mgr.IsRuntimeAvailable();
+        const std::optional<bool> cached_runtime_ok = ocr_mgr.GetCachedRuntimeAvailable();
+        const bool runtime_checking = !cached_runtime_ok.has_value();
+        const bool runtime_ok = cached_runtime_ok.value_or(false);
+        if (runtime_checking && !owner_->recording_gpus_loading_) {
+            owner_->RefreshRecordingGpusAsync();
+        }
         const bool models_installed = ocr_mgr.AreModelsInstalled();
         const os::OcrDownloadSnapshot ocr_snap = owner_->ocr_download_snapshot_;
         const bool is_downloading =
@@ -5571,7 +5576,13 @@ private:
             L"Enhanced offline OCR"));
         ocr_row.height_dip = kCardRowTallHeightDip;
 
-        if (!runtime_ok) {
+        if (runtime_checking) {
+            ocr_row.enabled = false;
+            ocr_row.toggle_on = app_cfg.screen_capture_plugin.use_enhanced_ocr && models_installed;
+            ocr_row.subtitle = std::wstring(TrZhEn(
+                L"正在检测运行组件…",
+                L"Checking OCR runtime…"));
+        } else if (!runtime_ok) {
             ocr_row.enabled = false;
             ocr_row.toggle_on = false;
             ocr_row.subtitle = std::wstring(TrZhEn(
@@ -23484,6 +23495,20 @@ void SettingsDialogWindow::RefreshRecordingGpusAsync() {
         std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
         auto* bus = ctx_.eventBus;
         ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq]() {
+            if (!os::OcrModelManager::Instance().GetCachedRuntimeAvailable().has_value()) {
+                (void)os::OcrModelManager::Instance().IsRuntimeAvailable();
+                bus->PostCallbackToMainThread([this, weak_alive, req_seq]() {
+                    auto guard = weak_alive.lock();
+                    if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                        req_seq != recording_gpus_seq_) {
+                        return;
+                    }
+                    if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                        active_tab_ == NavTab::LiteShell && root_widget_) {
+                        root_widget_->RebuildRows();
+                    }
+                });
+            }
             std::vector<os::GpuAdapterOption> adapters = os::EnumerateEncodingGpuAdapters(true);
             const bool sw_hevc = os::HasSoftwareHevcEncoder();
             bus->PostCallbackToMainThread(

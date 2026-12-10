@@ -353,6 +353,7 @@ function Invoke-PresetBuild {
         Assert-StaticMsvcRuntime -BinaryPaths @(
             (Join-Path $binDirLocal "LiteShell.Host.exe"),
             (Join-Path $binDirLocal "LiteShell.Watchdog.exe"),
+            (Join-Path $binDirLocal "LiteShell.Worker.exe"),
             (Join-Path $binDirLocal "LiteShell.Setup.exe")
         )
 
@@ -366,9 +367,11 @@ function Invoke-PresetBuild {
     $binDir = Join-Path $RepoRoot "out\build\$presetName\bin"
     $hostExe = Join-Path $binDir "LiteShell.Host.exe"
     $watchdogExe = Join-Path $binDir "LiteShell.Watchdog.exe"
+    $workerExe = Join-Path $binDir "LiteShell.Worker.exe"
     $setupExe = Join-Path $binDir "LiteShell.Setup.exe"
     if (-not (Test-Path -LiteralPath $hostExe -PathType Leaf) -or
         -not (Test-Path -LiteralPath $watchdogExe -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $workerExe -PathType Leaf) -or
         -not (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
         throw "Expected binaries missing in '$binDir' after building '$presetName'."
     }
@@ -431,6 +434,7 @@ function New-ArchPackage {
     # Payload binaries and uninstaller
     Copy-Item -LiteralPath (Join-Path $BinDir "LiteShell.Host.exe") -Destination (Join-Path $payloadDir "LiteShell.Host.exe") -Force
     Copy-Item -LiteralPath (Join-Path $BinDir "LiteShell.Watchdog.exe") -Destination (Join-Path $payloadDir "LiteShell.Watchdog.exe") -Force
+    Copy-Item -LiteralPath (Join-Path $BinDir "LiteShell.Worker.exe") -Destination (Join-Path $payloadDir "LiteShell.Worker.exe") -Force
     Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\Uninstall.ps1") -Destination (Join-Path $payloadDir "Uninstall.ps1") -Force
 
     # Default TOML configurations

@@ -1852,8 +1852,8 @@ try {
         }
     }
 
-    # 2d. Force-terminate any remaining Watchdog and Host processes, and poll up to 3s for lock release
-    foreach ($procName in @("LiteShell.Watchdog", "LiteShell.Host")) {
+    # 2d. Force-terminate any remaining Watchdog, Host, and Worker processes, and poll up to 3s for lock release
+    foreach ($procName in @("LiteShell.Watchdog", "LiteShell.Host", "LiteShell.Worker")) {
         $remProcs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue)
         foreach ($rp in $remProcs) {
             Stop-Process -Id $rp.Id -Force -ErrorAction SilentlyContinue
@@ -1863,13 +1863,15 @@ try {
         }
     }
 
+    $workerExe = if (-not [string]::IsNullOrWhiteSpace($DeployDir)) { Join-Path $DeployDir "LiteShell.Worker.exe" } else { "" }
     $unlockDeadline = (Get-Date).AddMilliseconds(3000)
     while ((Get-Date) -lt $unlockDeadline) {
-        $aliveAny = @(Get-Process -Name "LiteShell.Watchdog", "LiteShell.Host" -ErrorAction SilentlyContinue)
+        $aliveAny = @(Get-Process -Name "LiteShell.Watchdog", "LiteShell.Host", "LiteShell.Worker" -ErrorAction SilentlyContinue)
         if ($aliveAny.Count -eq 0) {
             $wdUnlocked = Test-FileUnlocked -FilePath $watchdogExe
             $hostUnlocked = Test-FileUnlocked -FilePath $hostExe
-            if ($wdUnlocked -and $hostUnlocked) {
+            $workerUnlocked = [string]::IsNullOrWhiteSpace($workerExe) -or (-not (Test-Path -LiteralPath $workerExe)) -or (Test-FileUnlocked -FilePath $workerExe)
+            if ($wdUnlocked -and $hostUnlocked -and $workerUnlocked) {
                 break
             }
         }

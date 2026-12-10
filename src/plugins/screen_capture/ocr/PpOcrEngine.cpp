@@ -731,7 +731,8 @@ public:
 
 } // namespace
 
-bool RunPpOcrOnSnapshot(
+bool RunPpOcrOnSnapshotWithPaths(
+    const os::OcrModelPaths& paths,
     const CpuDesktopSnapshot& cropped,
     const RectI& selection_local_px,
     const std::atomic<bool>& alive_flag,
@@ -740,12 +741,6 @@ bool RunPpOcrOnSnapshot(
     if (!cropped.IsValid() || !alive_flag.load(std::memory_order_acquire)) {
         return false;
     }
-
-    auto& mgr = os::OcrModelManager::Instance();
-    if (!mgr.IsReady()) {
-        return false;
-    }
-    const os::OcrModelPaths paths = mgr.ResolvePaths();
 
     std::vector<std::wstring> dict;
     if (!LoadDictionary(paths.dict_file, dict)) {
@@ -789,6 +784,23 @@ bool RunPpOcrOnSnapshot(
     }
 
     return true;
+}
+
+bool RunPpOcrOnSnapshot(
+    const CpuDesktopSnapshot& cropped,
+    const RectI& selection_local_px,
+    const std::atomic<bool>& alive_flag,
+    std::vector<PpOcrTextBox>& out_boxes) {
+    auto& mgr = os::OcrModelManager::Instance();
+    if (!mgr.IsReady()) {
+        return false;
+    }
+    return RunPpOcrOnSnapshotWithPaths(
+        mgr.ResolvePaths(),
+        cropped,
+        selection_local_px,
+        alive_flag,
+        out_boxes);
 }
 
 } // namespace liteshell::plugins::screen_capture

@@ -1,15 +1,22 @@
 #include "os/pch.h"
 #include "plugins/screen_capture/record/RecordSession.h"
 
+#include "common/I18n.h"
+#include "common/Logger.h"
+#include "common/WorkerProtocol.h"
 #include "core/bus/EventBus.h"
 #include "core/config/ConfigCenter.h"
+#include "os/system/WorkerProcess.h"
 #include "plugins/screen_capture/common/CaptureCommon.h"
 #include "plugins/screen_capture/common/SelectionOverlayWindow.h"
-#include "plugins/screen_capture/record/MediaOutputMuxer.h"
+#include "plugins/screen_capture/record/CaptureClock.h"
 #include "plugins/screen_capture/record/RecordControlWindow.h"
 #include "plugins/screen_capture/record/RecordTargetIndicatorWindow.h"
 #include "plugins/screen_capture/record/WasapiAudioCapturer.h"
-#include "plugins/screen_capture/record/WgcVideoCapturer.h"
+
+#include <atomic>
+#include <mutex>
+#include <thread>
 
 namespace liteshell::plugins::screen_capture {
 
@@ -18,6 +25,22 @@ namespace {
 struct SessionAsyncGuard {
     std::atomic<bool> alive{true};
 };
+
+void WriteAudioConfig(worker::ByteWriter& w, const AudioCaptureConfig& cfg) {
+    w.WriteU8(cfg.enable_microphone ? 1u : 0u);
+    w.WriteWString(cfg.microphone_device_id);
+    w.WriteU8(cfg.enable_desktop_audio ? 1u : 0u);
+    w.WriteU8(static_cast<uint8_t>(cfg.desktop_scope));
+    const uint32_t app_count = static_cast<uint32_t>((std::min<size_t>)(cfg.selected_apps.size(), 128u));
+    w.WriteU32(app_count);
+    for (uint32_t i = 0; i < app_count; ++i) {
+        const auto& app = cfg.selected_apps[i];
+        w.WriteU32(app.pid);
+        w.WriteWString(app.display_name);
+        w.WriteWString(app.window_title);
+        w.WriteU8(app.is_active_now ? 1u : 0u);
+    }
+}
 
 class RecordSessionImpl final : public IRecordSession {
 public:
@@ -92,7 +115,7 @@ public:
         async_guard_->alive.store(false, std::memory_order_release);
         theme_sub_.Reset();
 
-        StopCapturePipeline();
+        StopCapturePipeline(/*finalize_timeout_ms=*/3000u);
 
         if (indicator_window_ != nullptr) {
             indicator_window_->CloseIndicator();
@@ -155,8 +178,8 @@ private:
             return BeginRecordingSession(audio_cfg);
         };
         cbs.on_audio_config_changed = [this](const AudioCaptureConfig& audio_cfg) {
-            if (recording_active_ && audio_capturer_ != nullptr) {
-                audio_capturer_->UpdateConfig(audio_cfg);
+            if (recording_active_) {
+                SendAudioConfigUpdate(audio_cfg);
             }
         };
         cbs.on_pause_changed = [this](bool paused) {
@@ -235,110 +258,72 @@ private:
             sc_cfg = ctx_.configCenter->GetConfig().screen_capture_plugin;
         }
 
-        const bool is_sw_encoder = (sc_cfg.record_encoder_mode == "software");
-        const uint32_t effective_record_fps = is_sw_encoder
-            ? ((sc_cfg.record_fps <= 45u) ? 30u : 60u)
-            : ((sc_cfg.record_fps <= 45u) ? 30u : ((sc_cfg.record_fps <= 90u) ? 60u : 120u));
+        // Launch isolated LiteShell.Worker.exe --record so WGC/DXGI/WASAPI/MF hardware
+        // encoders execute out-of-process with zero-copy GPU input and full crash isolation.
+        if (!worker_.Launch(L"--record")) {
+            LS_LOG_WARN("RecordSession", "Failed to launch LiteShell.Worker.exe --record");
+            return false;
+        }
 
-        // 1. Prepare WGC video capturer (if video mode) to resolve exact even-aligned dimensions
-        if (!is_audio_only) {
-            video_capturer_ = std::make_unique<WgcVideoCapturer>();
-            VideoCaptureConfig vcfg{};
-            vcfg.shape = selection_.shape;
-            vcfg.target_window = selection_.target_window;
-            vcfg.target_monitor = selection_.target_monitor;
-            vcfg.selection_rect_px = selection_.rect_px;
-            vcfg.target_fps = effective_record_fps;
+        worker::ByteWriter w;
+        w.Reserve(512);
+        w.WriteU8(static_cast<uint8_t>(I18n::GetLanguage()));
+        w.WriteU8(static_cast<uint8_t>(selection_.shape));
+        w.WriteU64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(selection_.target_window)));
+        w.WriteU64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(selection_.target_monitor)));
+        w.WriteI32(selection_.rect_px.left);
+        w.WriteI32(selection_.rect_px.top);
+        w.WriteI32(selection_.rect_px.right);
+        w.WriteI32(selection_.rect_px.bottom);
+        w.WriteU32(sc_cfg.record_fps);
+        w.WriteString(sc_cfg.record_quality);
+        w.WriteString(sc_cfg.record_encoder_mode);
+        w.WriteString(sc_cfg.record_codec);
+        w.WriteString(sc_cfg.record_gpu_id);
+        w.WriteWString(sc_cfg.record_save_dir);
+        WriteAudioConfig(w, initial_audio_cfg);
 
-            if (!video_capturer_->Prepare(vcfg)) {
-                video_capturer_.reset();
+        {
+            std::scoped_lock lock(worker_send_mutex_);
+            if (!worker_.SendFrame(worker::WorkerMessageType::RecordStartRequest, w.Data())) {
+                worker_.Terminate();
                 return false;
             }
         }
 
-        // 2. Always prepare WASAPI dynamic audio capturer (even if all sources start muted in video mode)
-        //    so sources can be unmuted/switched/added mid-recording without interrupting the timeline.
-        audio_capturer_ = std::make_unique<WasapiAudioCapturer>();
-        if (!audio_capturer_->Prepare(initial_audio_cfg)) {
-            audio_capturer_.reset();
-            if (video_capturer_ != nullptr) {
-                video_capturer_->Stop();
-                video_capturer_.reset();
-            }
-            return false;
-        }
-        if (is_audio_only && audio_capturer_->GetActiveClientCount() == 0) {
-            audio_capturer_->Stop();
-            audio_capturer_.reset();
+        worker::WorkerMessageType resp_type{};
+        std::vector<uint8_t> resp_payload;
+        constexpr uint32_t kRecordStartTimeoutMs = 10000u;
+        if (!worker_.ReadFrameWithTimeout(resp_type, resp_payload, kRecordStartTimeoutMs) ||
+            resp_type != worker::WorkerMessageType::RecordStartResponse) {
+            LS_LOG_WARN("RecordSession", "Recording worker failed or timed out during startup");
+            worker_.Terminate();
             return false;
         }
 
-        // 3. Initialize output MP4/WAV muxer inside its dedicated timestamped folder
-        muxer_ = std::make_unique<MediaOutputMuxer>();
-        MediaMuxerConfig mux_cfg{};
-        mux_cfg.is_audio_only = is_audio_only;
-        mux_cfg.video_width = is_audio_only ? 0u : video_capturer_->GetOutputWidth();
-        mux_cfg.video_height = is_audio_only ? 0u : video_capturer_->GetOutputHeight();
-        mux_cfg.video_fps = effective_record_fps;
-        mux_cfg.video_quality = sc_cfg.record_quality;
-        mux_cfg.encoder_mode = sc_cfg.record_encoder_mode;
-        mux_cfg.video_codec = sc_cfg.record_codec;
-        mux_cfg.preferred_gpu_id = sc_cfg.record_gpu_id;
-        mux_cfg.custom_save_dir = sc_cfg.record_save_dir;
-        mux_cfg.has_audio = true;
-        mux_cfg.d3d_device = is_audio_only ? nullptr : video_capturer_->GetD3DDevice();
-
-        if (!muxer_->Initialize(mux_cfg)) {
-            StopCapturePipeline();
+        worker::ByteReader r(resp_payload);
+        uint8_t started_ok = 0;
+        std::wstring output_path;
+        if (!r.ReadU8(started_ok) || started_ok == 0 || !r.ReadWString(output_path)) {
+            (void)worker_.WaitAndShutdown(1000u);
             return false;
         }
 
-        // 4. Lock t = 00:00 on shared QPC clock and start audio + video producers simultaneously
+        // Start local UI elapsed-time clock and monitor worker async events / unexpected crash.
+        stop_requested_.store(false, std::memory_order_release);
         clock_->Start();
-        MediaOutputMuxer* raw_muxer = muxer_.get();
 
-        if (audio_capturer_ != nullptr) {
-            if (!audio_capturer_->Start(
-                    clock_,
-                    [raw_muxer](
-                        std::span<const float> mixed_stereo,
-                        std::span<const UnmixedAudioTrackView> unmixed_tracks,
-                        int64_t timestamp_hns,
-                        int64_t duration_hns) {
-                        (void)raw_muxer->WriteAudioChunk(
-                            mixed_stereo, unmixed_tracks, timestamp_hns, duration_hns);
-                    })) {
-                StopCapturePipeline();
-                return false;
-            }
-        }
-
-        if (video_capturer_ != nullptr) {
-            auto guard = async_guard_;
-            core::EventBus* bus = ctx_.eventBus;
-            WgcVideoCapturer::GpuFrameCallback gpu_cb;
-            if (raw_muxer->IsZeroCopyGpuInputSupported()) {
-                gpu_cb = [raw_muxer](
-                             ID3D11Texture2D* bgra_tex,
-                             int64_t timestamp_hns,
-                             int64_t duration_hns) {
-                    (void)raw_muxer->WriteVideoFrameTexture(
-                        bgra_tex, timestamp_hns, duration_hns);
-                };
-            }
-            if (!video_capturer_->Start(
-                    clock_,
-                    [raw_muxer](
-                        const uint8_t* bgra_pixels,
-                        uint32_t /*width*/,
-                        uint32_t /*height*/,
-                        uint32_t stride,
-                        int64_t timestamp_hns,
-                        int64_t duration_hns) {
-                        (void)raw_muxer->WriteVideoFrame(
-                            bgra_pixels, stride, timestamp_hns, duration_hns);
-                    },
-                    [this, guard, bus]() {
+        auto guard = async_guard_;
+        core::EventBus* bus = ctx_.eventBus;
+        event_reader_thread_ = std::thread([this, guard, bus]() {
+            for (;;) {
+                worker::WorkerMessageType ev_type{};
+                std::vector<uint8_t> ev_payload;
+                if (!worker_.ReadFrame(ev_type, ev_payload)) {
+                    if (!stop_requested_.load(std::memory_order_acquire)) {
+                        LS_LOG_WARN(
+                            "RecordSession",
+                            "Recording worker exited unexpectedly; closing recording UI cleanly");
                         if (bus != nullptr) {
                             bus->PostCallbackToMainThread([this, guard]() {
                                 if (guard->alive.load(std::memory_order_acquire)) {
@@ -346,12 +331,25 @@ private:
                                 }
                             });
                         }
-                    },
-                    std::move(gpu_cb))) {
-                StopCapturePipeline();
-                return false;
+                    }
+                    break;
+                }
+
+                if (ev_type == worker::WorkerMessageType::RecordEventTargetClosed) {
+                    if (bus != nullptr) {
+                        bus->PostCallbackToMainThread([this, guard]() {
+                            if (guard->alive.load(std::memory_order_acquire)) {
+                                StopAndFinishSession();
+                            }
+                        });
+                    }
+                    break;
+                }
+                if (ev_type == worker::WorkerMessageType::RecordStoppedAck) {
+                    break;
+                }
             }
-        }
+        });
 
         recording_active_ = true;
         if (indicator_window_ != nullptr) {
@@ -370,51 +368,52 @@ private:
         return true;
     }
 
+    void SendAudioConfigUpdate(const AudioCaptureConfig& audio_cfg) noexcept {
+        if (!worker_.IsLaunched()) {
+            return;
+        }
+        try {
+            worker::ByteWriter w;
+            WriteAudioConfig(w, audio_cfg);
+            std::scoped_lock lock(worker_send_mutex_);
+            (void)worker_.SendFrame(worker::WorkerMessageType::RecordUpdateAudio, w.Data());
+        } catch (...) {
+        }
+    }
+
     void SetRecordingPaused(bool paused) noexcept {
         if (!recording_active_ || clock_ == nullptr) {
             return;
         }
-        if (paused) {
-            clock_->SetPaused(true);
-            if (video_capturer_ != nullptr) {
-                video_capturer_->SetPaused(true);
-            }
-            if (audio_capturer_ != nullptr) {
-                audio_capturer_->SetPaused(true);
-            }
-            if (indicator_window_ != nullptr) {
-                indicator_window_->SetPhase(IndicatorPhase::Paused);
-            }
-        } else {
-            clock_->SetPaused(false);
-            if (audio_capturer_ != nullptr) {
-                audio_capturer_->SetPaused(false);
-            }
-            if (video_capturer_ != nullptr) {
-                video_capturer_->SetPaused(false);
-            }
-            if (indicator_window_ != nullptr) {
-                indicator_window_->SetPhase(IndicatorPhase::Recording);
-            }
+        clock_->SetPaused(paused);
+        if (indicator_window_ != nullptr) {
+            indicator_window_->SetPhase(paused ? IndicatorPhase::Paused : IndicatorPhase::Recording);
+        }
+        if (worker_.IsLaunched()) {
+            const uint8_t flag = paused ? 1u : 0u;
+            std::scoped_lock lock(worker_send_mutex_);
+            (void)worker_.SendFrame(worker::WorkerMessageType::RecordSetPaused, &flag, sizeof(flag));
         }
     }
 
-    void StopCapturePipeline() noexcept {
-        if (video_capturer_ != nullptr) {
-            video_capturer_->Stop();
+    void StopCapturePipeline(uint32_t finalize_timeout_ms) noexcept {
+        stop_requested_.store(true, std::memory_order_release);
+
+        if (worker_.IsLaunched()) {
+            {
+                std::scoped_lock lock(worker_send_mutex_);
+                (void)worker_.SendFrame(worker::WorkerMessageType::RecordStopRequest);
+            }
+            // Wait for graceful MP4 Finalize + worker exit (or kill Job Object on timeout)
+            // BEFORE closing host_read_pipe_ so event_reader_thread_ observes EOF cleanly.
+            (void)worker_.WaitForExitOrKill(finalize_timeout_ms);
         }
-        if (audio_capturer_ != nullptr) {
-            audio_capturer_->Stop();
-            audio_capturer_.reset();
+
+        if (event_reader_thread_.joinable()) {
+            event_reader_thread_.join();
         }
-        if (muxer_ != nullptr) {
-            muxer_->Finalize();
-            muxer_.reset();
-        }
-        if (video_capturer_ != nullptr) {
-            video_capturer_->ReleaseDevice();
-            video_capturer_.reset();
-        }
+
+        worker_.Terminate();
         recording_active_ = false;
     }
 
@@ -422,8 +421,8 @@ private:
         async_guard_->alive.store(false, std::memory_order_release);
         theme_sub_.Reset();
 
-        StopCapturePipeline();
-
+        // Dismiss overlay/control UI immediately for snappy feedback while the worker
+        // finishes flushing the MP4 moov atom right behind it.
         if (indicator_window_ != nullptr) {
             indicator_window_->CloseIndicator();
             indicator_window_.reset();
@@ -436,6 +435,8 @@ private:
             overlay_->CloseOverlay();
             overlay_.reset();
         }
+
+        StopCapturePipeline(/*finalize_timeout_ms=*/8000u);
 
         in_control_or_recording_.store(false, std::memory_order_release);
         NotifyFinishedOnce();
@@ -459,6 +460,7 @@ private:
     core::EventBus::ScopedSubscription theme_sub_;
 
     std::atomic<bool> in_control_or_recording_{false};
+    std::atomic<bool> stop_requested_{false};
     bool recording_active_{false};
     bool finished_notified_{false};
 
@@ -466,9 +468,10 @@ private:
     std::unique_ptr<SelectionOverlayWindow> overlay_;
     std::unique_ptr<RecordTargetIndicatorWindow> indicator_window_;
     std::unique_ptr<RecordControlWindow> control_window_;
-    std::unique_ptr<WgcVideoCapturer> video_capturer_;
-    std::unique_ptr<WasapiAudioCapturer> audio_capturer_;
-    std::unique_ptr<MediaOutputMuxer> muxer_;
+
+    std::mutex worker_send_mutex_;
+    os::WorkerProcess worker_;
+    std::thread event_reader_thread_;
 };
 
 } // namespace

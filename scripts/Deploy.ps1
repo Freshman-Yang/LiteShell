@@ -1513,12 +1513,15 @@ function Stop-RunningLiteShellGracefully {
         Start-Sleep -Milliseconds 120
     }
 
-    # 2. Force-terminate Watchdog FIRST (prevents Watchdog respawning Host or tripping Explorer fallback), then Host
+    # 2. Force-terminate Watchdog FIRST (prevents Watchdog respawning Host or tripping Explorer fallback), then Host & any Worker
     Get-Process -Name "LiteShell.Watchdog" -ErrorAction SilentlyContinue |
         Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId } |
         Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 100
     Get-Process -Name "LiteShell.Host" -ErrorAction SilentlyContinue |
+        Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId } |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name "LiteShell.Worker" -ErrorAction SilentlyContinue |
         Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId } |
         Stop-Process -Force -ErrorAction SilentlyContinue
 
@@ -1529,7 +1532,9 @@ function Stop-RunningLiteShellGracefully {
             Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })
         $remH = @(Get-Process -Name "LiteShell.Host" -ErrorAction SilentlyContinue |
             Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })
-        if ($remW.Count -eq 0 -and $remH.Count -eq 0) {
+        $remWk = @(Get-Process -Name "LiteShell.Worker" -ErrorAction SilentlyContinue |
+            Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })
+        if ($remW.Count -eq 0 -and $remH.Count -eq 0 -and $remWk.Count -eq 0) {
             break
         }
         Start-Sleep -Milliseconds 100
@@ -1897,9 +1902,11 @@ function Deploy-And-SignBinaries {
 
     $hostSrc = Join-Path $SourcePayloadDir "LiteShell.Host.exe"
     $watchdogSrc = Join-Path $SourcePayloadDir "LiteShell.Watchdog.exe"
+    $workerSrc = Join-Path $SourcePayloadDir "LiteShell.Worker.exe"
 
     $hostDst = Join-Path $TargetDeployDir "LiteShell.Host.exe"
     $watchdogDst = Join-Path $TargetDeployDir "LiteShell.Watchdog.exe"
+    $workerDst = Join-Path $TargetDeployDir "LiteShell.Worker.exe"
     $uninstallDst = Join-Path $TargetDeployDir "Uninstall.ps1"
     $staleRestoreDst = Join-Path $TargetDeployDir "Restore-Explorer.ps1"
 
@@ -1917,16 +1924,18 @@ function Deploy-And-SignBinaries {
 
     $hostStaged = Join-Path $stagingDir "LiteShell.Host.exe"
     $watchdogStaged = Join-Path $stagingDir "LiteShell.Watchdog.exe"
+    $workerStaged = Join-Path $stagingDir "LiteShell.Worker.exe"
     $uninstallStaged = Join-Path $stagingDir "Uninstall.ps1"
 
     try {
         Copy-FileWithRetry -Source $hostSrc -Destination $hostStaged
         Copy-FileWithRetry -Source $watchdogSrc -Destination $watchdogStaged
+        Copy-FileWithRetry -Source $workerSrc -Destination $workerStaged
         Copy-FileWithRetry -Source $UninstallSourcePath -Destination $uninstallStaged
 
         # Clear Mark-of-the-Web (Zone.Identifier) inherited from browser-downloaded ZIP archives
         # before Authenticode signing and Winlogon\Shell registration.
-        foreach ($stagedFile in @($hostStaged, $watchdogStaged, $uninstallStaged)) {
+        foreach ($stagedFile in @($hostStaged, $watchdogStaged, $workerStaged, $uninstallStaged)) {
             try {
                 Unblock-File -LiteralPath $stagedFile -ErrorAction SilentlyContinue
             } catch {
@@ -1935,7 +1944,7 @@ function Deploy-And-SignBinaries {
 
         if ($SignForUIAccess) {
             $cert = Ensure-UIAccessCodeSigningCert
-            foreach ($bin in @($hostStaged, $watchdogStaged)) {
+            foreach ($bin in @($hostStaged, $watchdogStaged, $workerStaged)) {
                 $sig = Set-AuthenticodeSignature -FilePath $bin -Certificate $cert -HashAlgorithm SHA256
                 if ($sig.Status -ne "Valid") {
                     throw "Authenticode signing failed for '$bin': $($sig.StatusMessage)"
@@ -1958,7 +1967,7 @@ function Deploy-And-SignBinaries {
 
         $backedUpFiles = @()
         New-Item -ItemType Directory -Path $rollbackDir -Force | Out-Null
-        foreach ($liveFile in @($hostDst, $watchdogDst, $uninstallDst)) {
+        foreach ($liveFile in @($hostDst, $watchdogDst, $workerDst, $uninstallDst)) {
             if (Test-Path -LiteralPath $liveFile -PathType Leaf) {
                 $backupTarget = Join-Path $rollbackDir (Split-Path -Leaf $liveFile)
                 Copy-FileWithRetry -Source $liveFile -Destination $backupTarget
@@ -1969,6 +1978,7 @@ function Deploy-And-SignBinaries {
         try {
             Copy-FileWithRetry -Source $hostStaged -Destination $hostDst
             Copy-FileWithRetry -Source $watchdogStaged -Destination $watchdogDst
+            Copy-FileWithRetry -Source $workerStaged -Destination $workerDst
             Copy-FileWithRetry -Source $uninstallStaged -Destination $uninstallDst
         } catch {
             Write-Warning "[Deploy] Failed to swap staged binaries into '$TargetDeployDir'; restoring previous binaries..."
@@ -2350,6 +2360,7 @@ try {
 
     $hostPayloadExe = Join-Path $PayloadDir "LiteShell.Host.exe"
     $watchdogPayloadExe = Join-Path $PayloadDir "LiteShell.Watchdog.exe"
+    $workerPayloadExe = Join-Path $PayloadDir "LiteShell.Worker.exe"
     $uninstallPayloadPs1 = Join-Path $PayloadDir "Uninstall.ps1"
     $cfgDefaultsDir = Join-Path $PayloadDir "resources\config_defaults"
     $cfgDefaultMain = Join-Path $cfgDefaultsDir "config.toml"
@@ -2359,6 +2370,9 @@ try {
     }
     if (-not (Test-Path -LiteralPath $watchdogPayloadExe -PathType Leaf)) {
         throw "Required payload binary missing: '$watchdogPayloadExe'. Please extract the entire ZIP archive intact before running Deploy.ps1."
+    }
+    if (-not (Test-Path -LiteralPath $workerPayloadExe -PathType Leaf)) {
+        throw "Required payload binary missing: '$workerPayloadExe'. Please extract the entire ZIP archive intact before running Deploy.ps1."
     }
     if (-not (Test-Path -LiteralPath $uninstallPayloadPs1 -PathType Leaf)) {
         $repoUninstallFallback = Join-Path $PSScriptRoot "Uninstall.ps1"
@@ -2376,7 +2390,7 @@ try {
     # -------------------------------------------------------------------------
     # Defense 3: Binary PE Architecture & UIAccess Manifest Consistency
     # -------------------------------------------------------------------------
-    foreach ($binPath in @($hostPayloadExe, $watchdogPayloadExe)) {
+    foreach ($binPath in @($hostPayloadExe, $watchdogPayloadExe, $workerPayloadExe)) {
         $binArch = Get-PeBinaryArchitecture -FilePath $binPath
         if ($binArch -ne $nativeOsArch) {
             $binName = [System.IO.Path]::GetFileName($binPath)

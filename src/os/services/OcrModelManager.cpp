@@ -2,7 +2,9 @@
 
 #include "common/I18n.h"
 #include "common/Logger.h"
+#include "common/WorkerProtocol.h"
 #include "os/system/FileSystemUtils.h"
+#include "os/system/WorkerProcess.h"
 
 #include <bcrypt.h>
 #include <winhttp.h>
@@ -364,6 +366,31 @@ OcrModelPaths OcrModelManager::ResolvePaths() const {
     return paths;
 }
 
+bool OcrModelManager::ProbeRuntimeInProcess(const OcrModelPaths& paths) noexcept {
+    try {
+        std::error_code ec;
+        if (!paths.custom_ort_dll.empty() &&
+            std::filesystem::is_regular_file(paths.custom_ort_dll, ec)) {
+            if (ProbeOrtDll(
+                    paths.custom_ort_dll.c_str(),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) {
+                return true;
+            }
+        }
+        return ProbeOrtDll(L"onnxruntime.dll", LOAD_LIBRARY_SEARCH_SYSTEM32);
+    } catch (...) {
+        return false;
+    }
+}
+
+std::optional<bool> OcrModelManager::GetCachedRuntimeAvailable() const noexcept {
+    const int cached = runtime_available_cache_.load(std::memory_order_acquire);
+    if (cached < 0) {
+        return std::nullopt;
+    }
+    return cached != 0;
+}
+
 bool OcrModelManager::IsRuntimeAvailable() const noexcept {
     const int cached = runtime_available_cache_.load(std::memory_order_acquire);
     if (cached >= 0) {
@@ -371,14 +398,31 @@ bool OcrModelManager::IsRuntimeAvailable() const noexcept {
     }
 
     bool ok = false;
-    const OcrModelPaths paths = ResolvePaths();
-    std::error_code ec;
-    if (std::filesystem::is_regular_file(paths.custom_ort_dll, ec)) {
-        ok = ProbeOrtDll(paths.custom_ort_dll.c_str(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    try {
+        const OcrModelPaths paths = ResolvePaths();
+        WorkerProcess worker;
+        if (worker.Launch(L"--probe-ocr")) {
+            worker::ByteWriter w;
+            w.WriteWString(paths.custom_ort_dll.wstring());
+            if (worker.SendFrame(worker::WorkerMessageType::ProbeOcrRequest, w.Data())) {
+                worker.CloseWritePipe();
+                worker::WorkerMessageType resp_type{};
+                std::vector<uint8_t> resp_payload;
+                if (worker.ReadFrameWithTimeout(resp_type, resp_payload, 4000u) &&
+                    resp_type == worker::WorkerMessageType::ProbeOcrResponse) {
+                    worker::ByteReader r(resp_payload);
+                    uint8_t avail = 0;
+                    if (r.ReadU8(avail)) {
+                        ok = (avail != 0);
+                    }
+                }
+            }
+            (void)worker.WaitAndShutdown(1000u);
+        }
+    } catch (...) {
+        ok = false;
     }
-    if (!ok) {
-        ok = ProbeOrtDll(L"onnxruntime.dll", LOAD_LIBRARY_SEARCH_SYSTEM32);
-    }
+
     runtime_available_cache_.store(ok ? 1 : 0, std::memory_order_release);
     return ok;
 }

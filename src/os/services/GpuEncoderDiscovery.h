@@ -34,9 +34,14 @@ struct GpuAdapterOption {
 
 // Enumerates physical (non-software) DXGI adapters, deduplicating virtual/IDD render-only clones
 // that share identical PCI hardware IDs while preferring adapters with attached desktop outputs.
-// When probe_codecs is true, dynamically probes Media Foundation hardware encoder support
-// (H.264 / HEVC / AV1) per adapter without eagerly linking mfplat.dll at shell startup.
+// When probe_codecs is true, delegates Media Foundation hardware encoder probing to an ephemeral
+// LiteShell.Worker.exe --probe-encoders child process so LiteShell.Host.exe never loads mfplat.dll.
 [[nodiscard]] std::vector<GpuAdapterOption> EnumerateEncodingGpuAdapters(
+    bool probe_codecs = true) noexcept;
+
+// Direct in-process enumeration (used inside LiteShell.Worker.exe --probe-encoders or when
+// probe_codecs is false for pure-DXGI lookup).
+[[nodiscard]] std::vector<GpuAdapterOption> EnumerateEncodingGpuAdaptersInProcess(
     bool probe_codecs = true) noexcept;
 
 // Resolves a saved persistent GPU ID back to a live hardware IDXGIAdapter1 (preferring the
@@ -50,7 +55,11 @@ struct GpuAdapterOption {
 // Formats supported hardware codecs summary such as "H.264 · H.265 · AV1".
 [[nodiscard]] std::wstring FormatGpuAdapterCodecsSummary(const GpuAdapterOption& adapter);
 
-// Probes whether a software H.265 (HEVC) Media Foundation encoder is installed on the system.
+// Probes whether a software H.265 (HEVC) Media Foundation encoder is installed on the system
+// (delegates to LiteShell.Worker.exe --probe-encoders and caches the result).
 [[nodiscard]] bool HasSoftwareHevcEncoder() noexcept;
+
+// Direct in-process software HEVC probe invoked inside LiteShell.Worker.exe --probe-encoders.
+[[nodiscard]] bool HasSoftwareHevcEncoderInProcess() noexcept;
 
 } // namespace liteshell::os
