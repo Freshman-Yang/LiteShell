@@ -12,6 +12,21 @@ static const struct {
     int            IconId;
 } g_settings_maps[] = {
     // =========================================================================
+    // 0. LiteShell 设置面板原生托管项 (LiteShell Settings Panel Tabs)
+    // =========================================================================
+    { L"设置", L"Settings", L"SheZhi", L"系统设置 XiTongSheZhi settings config preferences shezhi sheding", L"internal://settings", L"", L"", static_cast<int>(core::FluentIconGlyph::Settings) },
+    { L"个性化", L"Personalization", L"GeXingHua", L"壁纸 BiZhi Wallpaper 桌面背景 ZhuoMianBeiJing 锁屏 SuoPing Lock Screen 主题 ZhuTi Theme 深色模式 ShenSeMoShi 浅色模式 Dark Mode Light Mode 强调色 QiangDiaoSe Accent Color 外观 材质 Mica Acrylic 桌面图标", L"internal://settings/personalization", L"", L"", static_cast<int>(core::FluentIconGlyph::Personalize) },
+    { L"任务栏与面板", L"Taskbar & panels", L"RenWuLanYuMianBan", L"任务栏设置 RenWuLanSheZhi Taskbar Settings 开始菜单 KaiShiCaiDan Start Menu 弹出面板 通知中心 控制中心 截屏 JiePing 录屏 LuPing Screenshot Screen Capture", L"internal://settings/taskbar", L"", L"", static_cast<int>(core::FluentIconGlyph::TaskbarPanels) },
+    { L"显示与设备", L"Display & hardware", L"XianShiYuSheBei", L"显示器 XianShiQi Display 显示设置 XianShiSheZhi 硬件与设备 YingJianYuSheBei Hardware 分辨率 FenBianLv Resolution 缩放 SuoFang Scale 刷新率 ShuaXinLv Refresh Rate 屏幕方向 HDR 夜间模式 YeJianMoShi Night Light 图形与性能 TuXingYuXingNeng Graphics GPU HAGS 电源与睡眠 DianYuanYuShuiMian Power Sleep 存储 CunChu Storage 临时文件清理 存储感知", L"internal://settings/display", L"", L"", static_cast<int>(core::FluentIconGlyph::SecondScreen) },
+    { L"蓝牙与连接", L"Bluetooth & connections", L"LanYaYuLianJie", L"蓝牙 LanYa Bluetooth 设备配对 外设 触控板 ChuKongBan Touchpad 鼠标 ShuBiao Mouse 打印机与扫描仪 DaYinJiHeSaoMiaoYi Printers Scanners", L"internal://settings/devices", L"", L"", static_cast<int>(core::FluentIconGlyph::Bluetooth) },
+    { L"网络设置", L"Network & Internet", L"WangLuoSheZhi", L"网络 WangLuo Network Internet Wi-Fi WLAN 无线网络 WuXianWangLuo 以太网 Ethernet 移动热点 YiDongReDian Hotspot 飞行模式 FeiXingMoShi Airplane Mode VPN 系统代理 XiTongDaiLi Proxy 网络维护 网络重置 DNS IP", L"internal://settings/network", L"", L"", static_cast<int>(core::FluentIconGlyph::Wifi) },
+    { L"时间与语言", L"Time & language", L"ShiJianYuYuYan", L"日期和时间 RiQiHeShiJian Date Time 时区 ShiQu Timezone 夏令时 时间同步 NTP 语言与输入法 YuYanYuShuRuFa Language Input 输入法 ShuRuFa IME 键盘布局 Keyboard", L"internal://settings/time-language", L"", L"", static_cast<int>(core::FluentIconGlyph::Clock) },
+    { L"Windows 安全中心", L"Windows Security", L"WindowsAnQuanZhongXin", L"安全中心 AnQuanZhongXin Security Center windowsdefender defender 病毒和威胁防护 BingDuHeWeiXieFangHu Virus Threat Protection 杀毒 ShaDu 实时保护 隔离区 排除项 保护历史 扫描", L"internal://settings/security", L"", L"", static_cast<int>(core::FluentIconGlyph::ShieldAdmin) },
+    { L"Windows 更新", L"Windows Update", L"WindowsGengXin", L"windowsupdate wu 检查更新 JianChaGengXin 系统更新 XiTongGengXin 暂停更新 ZanTingGengXin 活动时间 更新选项 更新历史 卸载更新 Check for updates", L"internal://settings/windows-update", L"", L"", static_cast<int>(core::FluentIconGlyph::WindowsUpdate) },
+    { L"关于与激活", L"About & activation", L"GuanYuYuJiHuo", L"关于 GuanYu About 此电脑规格 设备信息 SheBeiXinXi 设备规格 重命名电脑 Rename PC Windows 激活 JiHuo Activation 产品密钥 Product Key 系统规格", L"internal://settings/about", L"", L"", static_cast<int>(core::FluentIconGlyph::Info) },
+    { L"LiteShell 设置", L"LiteShell Settings", L"LiteShellSheZhi", L"启动器设置 QiDongQiSheZhi Launcher Settings 扫描目录 更新 维护 日志 配置", L"internal://settings/liteshell", L"", L"", static_cast<int>(core::FluentIconGlyph::Settings) },
+
+    // =========================================================================
     // 1. 控制面板主入口与帐户设置 (Accounts & User Profiles)
     // =========================================================================
     { L"控制面板", L"Control Panel", L"KongZhiMianBan", L"control.exe 所有控制面板项 SuoYouKongZhiMianBanXiang", L"control.exe", L"", L"shell32.dll", -137 },
@@ -33,7 +48,6 @@ static const struct {
     // 3. 设备、蓝牙、打印机、鼠标键盘与输入外设 (Devices & Peripherals)
     // =========================================================================
     { L"设备和打印机", L"Devices and Printers", L"SheBeiHeDaYinJi", L"printers 打印机和扫描仪 DaYinJiHeSaoMiaoYi 打印队列 默认打印机 扫描仪 scanner 外设管理 Devices", L"explorer.exe", L"shell:::{A8A91A66-3A7D-4424-8D24-04E180695C7A}", L"DeviceCenter.dll", -1 },
-    { L"硬件与设备", L"Hardware and Devices", L"YingJianYuSheBei", L"显示器 XianShiQi Display 触控板 ChuKongBan Touchpad HDR 夜间模式 刷新率 缩放", L"internal://settings/devices", L"", L"DeviceCenter.dll", -1 },
     { L"触控板", L"Touchpad", L"ChuKongBan", L"精确式触控板 Precision Touchpad 手势 滚动方向 轻击 灵敏度", L"internal://settings/devices", L"", L"main.cpl", 0 },
     { L"添加打印机", L"Add a printer", L"TianJiaDaYinJi", L"printui 添加打印机向导", L"rundll32.exe", L"printui.dll,PrintUIEntryDPIAware /il", L"imageres.dll", -51 },
     { L"添加设备", L"Add a device", L"TianJiaSheBei", L"DevicePairingWizard 配对设备 外设连接", L"DevicePairingWizard.exe", L"", L"DeviceCenter.dll", -1 },
@@ -70,7 +84,7 @@ static const struct {
     // =========================================================================
     // 6. 个性化、主题、字体与桌面图标 (Personalization & Fonts)
     // =========================================================================
-    { L"主题", L"Themes", L"ZhuTi", L"个性化 GeXingHua Personalization 桌面主题 声音方案 鼠标指针方案", L"explorer.exe", L"shell:::{ED834ED6-4B5A-4bfe-8F11-A626DCB6A921}", L"themecpl.dll", -1 },
+    { L"主题", L"Themes", L"ZhuTi", L"桌面主题 声音方案 鼠标指针方案", L"explorer.exe", L"shell:::{ED834ED6-4B5A-4bfe-8F11-A626DCB6A921}", L"themecpl.dll", -1 },
     { L"桌面图标设置", L"Desktop Icon Settings", L"ZhuoMianTuBiaoSheZhi", L"desk.cpl 显示桌面图标 XianShiZhuoMianTuBiao 计算机图标 JiSuanJiTuBiao", L"rundll32.exe", L"shell32.dll,Control_RunDLL desk.cpl,,0", L"desk.cpl", 0 },
     { L"更改屏幕保护程序", L"Screen saver settings", L"GengGaiPingMuBaoHuChengXu", L"desk.cpl 更改屏幕保护 屏保 PingBao 超时 ChaoShi Timeout", L"rundll32.exe", L"shell32.dll,Control_RunDLL desk.cpl,,1", L"desk.cpl", 0 },
     { L"字体", L"Fonts", L"ZiTi", L"shell:Fonts 字体管理 字体设置", L"explorer.exe", L"shell:Fonts", L"fontext.dll", 0 },
@@ -108,9 +122,9 @@ static const struct {
     // =========================================================================
     // 9. 安全和维护、防火墙、激活、备份与恢复 (Security, Activation, Backup & Recovery)
     // =========================================================================
-    { L"安全和维护", L"Security and Maintenance", L"AnQuanHeWeiHu", L"wscui.cpl ActionCenter 操作中心 CaoZuoZhongXin 安全中心 WindowsSecurity", L"control.exe", L"/name Microsoft.ActionCenter", L"wscui.cpl", 0 },
+    { L"安全和维护", L"Security and Maintenance", L"AnQuanHeWeiHu", L"wscui.cpl ActionCenter 操作中心 CaoZuoZhongXin", L"control.exe", L"/name Microsoft.ActionCenter", L"wscui.cpl", 0 },
     { L"Windows 防火墙", L"Windows Firewall", L"WindowsFangHuoQiang", L"firewall.cpl Microsoft.WindowsFirewall", L"control.exe", L"firewall.cpl", L"FirewallControlPanel.dll", -1 },
-    { L"BitLocker 驱动器加密", L"BitLocker Drive Encryption", L"BitlockerQuDongQiJiaMi", L"fvewiz 加密 JiaMi Encryption", L"control.exe", L"/name Microsoft.BitLockerDriveEncryption", L"fvecpl.dll", -1 },
+    { L"BitLocker 驱动器加密", L"BitLocker Drive Encryption", L"BitlockerQuDongQiJiaMi", L"fvewiz 加密 JiaMi Encryption 驱动加密", L"explorer.exe", L"shell:::{D9EF8727-CAC2-4e60-809E-86F80A666C91}", L"fvecpl.dll", -1 },
     { L"备份和还原", L"Backup and Restore", L"BeiFenHeHaiYuan", L"sdclt 备份 BeiFen Backup Windows 7", L"control.exe", L"/name Microsoft.BackupAndRestore", L"sdcpl.dll", -1 },
     { L"恢复", L"Recovery", L"HuiFu", L"Microsoft.Recovery 系统恢复 配置系统还原", L"control.exe", L"/name Microsoft.Recovery", L"imageres.dll", -1022 },
     { L"系统还原", L"System Restore", L"XiTongHaiYuan", L"rstrui 还原系统 HaiYuanXiTong 恢复系统点", L"rstrui.exe", L"", L"rstrui.exe", 0 },

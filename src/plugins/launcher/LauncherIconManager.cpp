@@ -322,8 +322,7 @@ ID2D1Bitmap* LauncherIconManager::GetIcon(
     }
 
     if (item.type == AppItemType::Command) {
-        if (item.action_path == L"internal://settings" ||
-            item.action_path == L"internal://uninstall") {
+        if (item.action_path == L"internal://uninstall") {
             return GetCommandD2DBitmap(pRT);
         }
         return nullptr;
@@ -333,12 +332,13 @@ ID2D1Bitmap* LauncherIconManager::GetIcon(
         return nullptr;
     }
 
-    if (item.type == AppItemType::Settings && (!item.icon_path || item.icon_path[0] == L'\0')) {
-        return nullptr;
-    }
+    const bool is_native_settings_icon =
+        (item.type == AppItemType::Settings && item.action_path == L"internal://settings");
 
-    // Shared AppIconLru path for Win32 & UWP apps: shares decoded 48x48 GPU icons with Start Menu All Apps.
-    if ((item.type == AppItemType::Win32 || item.type == AppItemType::UWP) &&
+    // Shared AppIconLru path for Win32, UWP, and native Windows Settings icon:
+    // shares decoded 48x48 GPU icons with Start Menu & Taskbar.
+    if ((item.type == AppItemType::Win32 || item.type == AppItemType::UWP ||
+         is_native_settings_icon) &&
         s_iconPipeline != nullptr && s_texturePool != nullptr && !item.action_path.empty()) {
         const auto req = shell_view::BuildSharedAppIconRequest(
             item.action_path, item.type == AppItemType::UWP);
@@ -365,6 +365,10 @@ ID2D1Bitmap* LauncherIconManager::GetIcon(
                     }
                 });
         }
+        return nullptr;
+    }
+
+    if (item.type == AppItemType::Settings && (!item.icon_path || item.icon_path[0] == L'\0')) {
         return nullptr;
     }
 

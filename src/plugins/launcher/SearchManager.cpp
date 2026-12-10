@@ -601,18 +601,7 @@ int EvaluateItemMatch(
 }
 
 void AppendBuiltinCommands(std::vector<SearchItem>& out_items) {
-    const Language lang = I18n::GetLanguage();
-    const bool is_en = (lang == Language::EnUS);
-
-    SearchItem settings_cmd;
-    settings_cmd.name = std::wstring(TrZhEn(L"设置", L"Settings"));
-    settings_cmd.alt_name = is_en ? L"设置" : L"Settings";
-    settings_cmd.pinyin = (lang == Language::ZhTW) ? L"SheDing" : L"SheZhi";
-    settings_cmd.keywords = L"liteshell settings config preferences shell shezhi sheding";
-    settings_cmd.type = AppItemType::Command;
-    settings_cmd.action_path = L"internal://settings";
-    settings_cmd.icon_id = static_cast<uint32_t>(core::FluentIconGlyph::Settings);
-    out_items.push_back(std::move(settings_cmd));
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
 
     SearchItem uninstall_cmd;
     uninstall_cmd.name = std::wstring(TrZhEn(L"卸载 LiteShell", L"Uninstall LiteShell"));

@@ -1,7 +1,9 @@
 #pragma once
 
 #include "common/I18n.h"
+#include "core/render/BrushAndFontCache.h"
 #include "core/text/PinyinMatcher.h"
+#include "os/services/DefenderSecurityService.h"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -88,6 +90,11 @@ public:
             const std::wstring_view raw_exe_view(m.Executable);
             const std::wstring_view args_view =
                 (m.Arguments != nullptr) ? std::wstring_view(m.Arguments) : std::wstring_view{};
+
+            if (EqualsIgnoreCase(raw_exe_view, L"internal://settings/security") &&
+                !os::IsDefenderAvailable()) {
+                continue;
+            }
 
             std::wstring resolved_wow64_exe;
             std::wstring_view effective_exe_view = raw_exe_view;
@@ -349,6 +356,14 @@ private:
             args_view.remove_prefix(1);
         }
         if (args_view.empty()) {
+            return true;
+        }
+
+        if (EqualsIgnoreCase(exe_view, L"explorer.exe") || EqualsIgnoreCase(exe_view, L"explorer")) {
+            if (EqualsIgnoreCase(args_view, L"shell:::{D9EF8727-CAC2-4e60-809E-86F80A666C91}")) {
+                return !IsWindowsHomeEdition() &&
+                       ExistsInSystemDirs(L"fvecpl.dll", sys_dir, win_dir, nullptr);
+            }
             return true;
         }
 

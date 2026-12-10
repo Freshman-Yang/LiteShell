@@ -2081,19 +2081,6 @@ void LauncherFlyoutWindow::ExecuteItem(const SearchItem& item) {
             m_searchManager.RebuildIndexAsync();
             return;
         }
-        if (item.action_path == L"internal://settings") {
-            const HMONITOR mon =
-                (m_hwnd != nullptr) ? ::MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
-            HideWindow(true);
-            if (ctx_.eventBus != nullptr) {
-                events::RequestToggleFlyoutEvent ev{};
-                ev.target = events::FlyoutKind::SettingsDialog;
-                ev.mode = events::FlyoutToggleMode::OpenOnly;
-                ev.anchorMonitor = mon;
-                ctx_.eventBus->Publish(ev);
-            }
-            return;
-        }
         if (item.action_path == L"internal://uninstall") {
             const HMONITOR mon =
                 (m_hwnd != nullptr) ? ::MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
@@ -2107,20 +2094,46 @@ void LauncherFlyoutWindow::ExecuteItem(const SearchItem& item) {
         }
     }
 
-    if ((item.type == AppItemType::Settings || item.type == AppItemType::Command) &&
-        item.action_path == L"internal://settings/devices") {
-        const HMONITOR mon =
-            (m_hwnd != nullptr) ? ::MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
-        HideWindow(true);
-        if (ctx_.eventBus != nullptr) {
-            events::RequestToggleFlyoutEvent ev{};
-            ev.target = events::FlyoutKind::SettingsDialog;
-            ev.mode = events::FlyoutToggleMode::OpenOnly;
-            ev.anchorMonitor = mon;
-            ev.settingsTab = events::SettingsTargetTab::Display;
-            ctx_.eventBus->Publish(ev);
+    if (item.type == AppItemType::Settings || item.type == AppItemType::Command) {
+        std::optional<events::SettingsTargetTab> target_tab;
+        if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings") ||
+            EqualsIgnoreCaseWide(item.action_path, L"internal://settings/personalization")) {
+            target_tab = events::SettingsTargetTab::Personalization;
+        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/taskbar")) {
+            target_tab = events::SettingsTargetTab::TaskbarAndPanels;
+        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/display")) {
+            target_tab = events::SettingsTargetTab::Display;
+        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/devices")) {
+            target_tab = events::SettingsTargetTab::Devices;
+        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/network")) {
+            target_tab = events::SettingsTargetTab::Network;
+        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/time-language")) {
+            target_tab = events::SettingsTargetTab::TimeAndLanguage;
+        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/security")) {
+            target_tab = events::SettingsTargetTab::Security;
+        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/windows-update")) {
+            target_tab = events::SettingsTargetTab::WindowsUpdate;
+        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/about")) {
+            target_tab = events::SettingsTargetTab::About;
+        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/liteshell") ||
+                   EqualsIgnoreCaseWide(item.action_path, L"internal://settings/launcher")) {
+            target_tab = events::SettingsTargetTab::LiteShell;
         }
-        return;
+
+        if (target_tab.has_value()) {
+            const HMONITOR mon =
+                (m_hwnd != nullptr) ? ::MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+            HideWindow(true);
+            if (ctx_.eventBus != nullptr) {
+                events::RequestToggleFlyoutEvent ev{};
+                ev.target = events::FlyoutKind::SettingsDialog;
+                ev.mode = events::FlyoutToggleMode::OpenOnly;
+                ev.anchorMonitor = mon;
+                ev.settingsTab = *target_tab;
+                ctx_.eventBus->Publish(ev);
+            }
+            return;
+        }
     }
 
     auto OpenInLiteShellFileManager = [this](const std::wstring& path) {
