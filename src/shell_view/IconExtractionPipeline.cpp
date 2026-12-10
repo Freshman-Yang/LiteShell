@@ -2916,6 +2916,308 @@ bool IconExtractionPipeline::ConfirmOpenInternetRemoteShortcut(
     return std::nullopt;
 }
 
+[[nodiscard]] std::optional<core::CpuBitmapData> ExtractIconPixelsFromFileAndIndex(
+    const std::wstring& icon_file,
+    int icon_index,
+    uint32_t size_px) {
+    if (icon_file.empty() || size_px == 0) {
+        return std::nullopt;
+    }
+
+    if (icon_index != -1) {
+        HICON hicon = nullptr;
+        UINT icon_id = 0;
+        const UINT extracted = ::PrivateExtractIconsW(
+            icon_file.c_str(),
+            icon_index,
+            static_cast<int>(size_px),
+            static_cast<int>(size_px),
+            &hicon,
+            &icon_id,
+            1,
+            LR_DEFAULTCOLOR);
+        if (extracted > 0 && extracted != static_cast<UINT>(-1) && hicon != nullptr) {
+            auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, size_px);
+            ::DestroyIcon(hicon);
+            if (conv.IsOk() && conv.Value().IsValid()) {
+                return std::move(conv.Value());
+            }
+        }
+    }
+
+    if (icon_index == 0 &&
+        (EndsWithIgnoreCaseW(icon_file, L".ico") ||
+         EndsWithIgnoreCaseW(icon_file, L".png") ||
+         EndsWithIgnoreCaseW(icon_file, L".bmp"))) {
+        auto wic_res = core::TextureResourcePool::DecodeWicFileToCpuPixels(icon_file, size_px, size_px);
+        if (wic_res.IsOk() && wic_res.Value().IsValid()) {
+            return std::move(wic_res.Value());
+        }
+    }
+
+    HICON hicon = nullptr;
+    if (SUCCEEDED(::SHDefExtractIconW(
+            icon_file.c_str(),
+            icon_index,
+            0,
+            &hicon,
+            nullptr,
+            size_px)) &&
+        hicon != nullptr) {
+        auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, size_px);
+        ::DestroyIcon(hicon);
+        if (conv.IsOk() && conv.Value().IsValid()) {
+            return std::move(conv.Value());
+        }
+    }
+
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<core::CpuBitmapData> ExtractSystemDllIconPixels(
+    const wchar_t* dll_filename,
+    int positive_resource_id,
+    uint32_t size_px) {
+    if (dll_filename == nullptr || positive_resource_id <= 0 || size_px == 0) {
+        return std::nullopt;
+    }
+    wchar_t sys_dir[MAX_PATH]{};
+    const UINT len = ::GetSystemDirectoryW(sys_dir, static_cast<UINT>(std::size(sys_dir)));
+    if (len == 0 || len >= std::size(sys_dir)) {
+        return std::nullopt;
+    }
+    std::wstring dll_path(sys_dir, len);
+    if (!dll_path.empty() && dll_path.back() != L'\\') {
+        dll_path.push_back(L'\\');
+    }
+    dll_path.append(dll_filename);
+    return ExtractIconPixelsFromFileAndIndex(dll_path, -positive_resource_id, size_px);
+}
+
+[[nodiscard]] bool ParseAutorunInfIconLocation(
+    wchar_t drive_letter,
+    std::wstring& out_icon_file,
+    int& out_icon_index) {
+    out_icon_file.clear();
+    out_icon_index = 0;
+
+    const std::wstring drive_root = {drive_letter, L':', L'\\'};
+    const std::wstring ini_path = drive_root + L"autorun.inf";
+    const std::wstring ext_ini = FileSystemUtils::ToExtendedLengthPath(ini_path);
+    const DWORD attrs = ::GetFileAttributesW(ext_ini.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false;
+    }
+
+    HANDLE hFile = ::CreateFileW(
+        ext_ini.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    LARGE_INTEGER file_size{};
+    if (::GetFileSizeEx(hFile, &file_size) == FALSE ||
+        file_size.QuadPart <= 0 ||
+        static_cast<uint64_t>(file_size.QuadPart) > kMaxDesktopIniBytes) {
+        ::CloseHandle(hFile);
+        return false;
+    }
+
+    std::vector<uint8_t> raw(static_cast<size_t>(file_size.QuadPart));
+    DWORD bytes_read = 0;
+    const BOOL ok = ::ReadFile(hFile, raw.data(), static_cast<DWORD>(raw.size()), &bytes_read, nullptr);
+    ::CloseHandle(hFile);
+    if (ok == FALSE || bytes_read == 0) {
+        return false;
+    }
+    raw.resize(bytes_read);
+
+    const std::wstring content = DecodeIniBytesToWide(raw);
+    if (content.empty()) {
+        return false;
+    }
+
+    // Priority: native arch section -> Amd64 (covers x64 Win11 ESD-USB on ARM64 Surface) -> generic [AutoRun]
+    std::wstring icon_arm64;
+    std::wstring icon_amd64;
+    std::wstring icon_generic;
+
+    enum class AutorunSection : uint8_t { Other, Arm64, Amd64, Generic };
+    AutorunSection cur_section = AutorunSection::Other;
+
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t end = content.find(L'\n', pos);
+        if (end == std::wstring::npos) {
+            end = content.size();
+        }
+        std::wstring_view line = TrimWideSv(std::wstring_view(content).substr(pos, end - pos));
+        pos = (end < content.size()) ? (end + 1) : content.size();
+        if (line.empty() || line.front() == L';' || line.front() == L'#') {
+            continue;
+        }
+        if (line.front() == L'[' && line.back() == L']') {
+            const std::wstring_view sec = TrimWideSv(line.substr(1, line.size() - 2));
+            if (EqualsIgnoreCaseW(sec, L"AutoRun.Arm64")) {
+                cur_section = AutorunSection::Arm64;
+            } else if (EqualsIgnoreCaseW(sec, L"AutoRun.Amd64")) {
+                cur_section = AutorunSection::Amd64;
+            } else if (EqualsIgnoreCaseW(sec, L"AutoRun")) {
+                cur_section = AutorunSection::Generic;
+            } else {
+                cur_section = AutorunSection::Other;
+            }
+            continue;
+        }
+        if (cur_section == AutorunSection::Other) {
+            continue;
+        }
+        const size_t eq = line.find(L'=');
+        if (eq == std::wstring_view::npos) {
+            continue;
+        }
+        const std::wstring_view key = TrimWideSv(line.substr(0, eq));
+        const std::wstring_view val = TrimWideSv(line.substr(eq + 1));
+        if (!EqualsIgnoreCaseW(key, L"icon") || val.empty()) {
+            continue;
+        }
+        if (cur_section == AutorunSection::Arm64 && icon_arm64.empty()) {
+            icon_arm64.assign(val);
+        } else if (cur_section == AutorunSection::Amd64 && icon_amd64.empty()) {
+            icon_amd64.assign(val);
+        } else if (cur_section == AutorunSection::Generic && icon_generic.empty()) {
+            icon_generic.assign(val);
+        }
+    }
+
+    auto try_resolve_spec = [&](const std::wstring& raw_spec) -> bool {
+        if (raw_spec.empty()) {
+            return false;
+        }
+        std::wstring_view spec = TrimWideSv(raw_spec);
+        int parsed_idx = 0;
+        const size_t comma = spec.rfind(L',');
+        if (comma != std::wstring_view::npos) {
+            const std::wstring_view idx_sv = TrimWideSv(spec.substr(comma + 1));
+            if (!idx_sv.empty()) {
+                wchar_t* end_ptr = nullptr;
+                const std::wstring idx_str(idx_sv);
+                const long v = std::wcstol(idx_str.c_str(), &end_ptr, 10);
+                if (end_ptr != nullptr && *end_ptr == L'\0') {
+                    parsed_idx = static_cast<int>(v);
+                    spec = TrimWideSv(spec.substr(0, comma));
+                }
+            }
+        }
+        if (spec.size() >= 2 && spec.front() == L'"' && spec.back() == L'"') {
+            spec = TrimWideSv(spec.substr(1, spec.size() - 2));
+        }
+        if (spec.empty()) {
+            return false;
+        }
+
+        // Security guard: strictly disallow UNC, parent directory traversal, or escaping the volume.
+        if (spec.starts_with(L"\\\\") || spec.starts_with(L"//") ||
+            spec.find(L"..") != std::wstring_view::npos) {
+            return false;
+        }
+        std::wstring resolved;
+        if (spec.size() >= 2 && spec[1] == L':') {
+            if (static_cast<wchar_t>(std::towupper(spec[0])) != drive_letter) {
+                return false;
+            }
+            resolved.assign(spec);
+        } else {
+            while (!spec.empty() && (spec.front() == L'\\' || spec.front() == L'/')) {
+                spec.remove_prefix(1);
+            }
+            if (spec.empty()) {
+                return false;
+            }
+            resolved = drive_root;
+            resolved.append(spec);
+        }
+        for (wchar_t& ch : resolved) {
+            if (ch == L'/') {
+                ch = L'\\';
+            }
+        }
+
+        const DWORD target_attrs = ::GetFileAttributesW(
+            FileSystemUtils::ToExtendedLengthPath(resolved).c_str());
+        if (target_attrs == INVALID_FILE_ATTRIBUTES ||
+            (target_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            return false;
+        }
+        out_icon_file = std::move(resolved);
+        out_icon_index = parsed_idx;
+        return true;
+    };
+
+#if defined(_M_ARM64)
+    if (try_resolve_spec(icon_arm64)) return true;
+    if (try_resolve_spec(icon_amd64)) return true;
+    if (try_resolve_spec(icon_generic)) return true;
+#else
+    if (try_resolve_spec(icon_amd64)) return true;
+    if (try_resolve_spec(icon_generic)) return true;
+    if (try_resolve_spec(icon_arm64)) return true;
+#endif
+    return false;
+}
+
+[[nodiscard]] bool PathExistsOnDriveFast(
+    wchar_t drive_letter,
+    std::wstring_view rel_path,
+    bool expect_dir = false) noexcept {
+    std::wstring full = {drive_letter, L':', L'\\'};
+    full.append(rel_path);
+    const DWORD attrs = ::GetFileAttributesW(full.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    return expect_dir ? ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                      : ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0);
+}
+
+[[nodiscard]] bool IsBootableUsbVolumeFast(
+    wchar_t drive_letter,
+    bool& out_has_windows_setup) noexcept {
+    out_has_windows_setup = false;
+
+    const bool has_boot_wim = PathExistsOnDriveFast(drive_letter, L"sources\\boot.wim");
+    const bool has_bootmgr =
+        PathExistsOnDriveFast(drive_letter, L"bootmgr") ||
+        PathExistsOnDriveFast(drive_letter, L"bootmgr.efi");
+    const bool has_efi_boot =
+        PathExistsOnDriveFast(drive_letter, L"efi\\boot\\bootx64.efi") ||
+        PathExistsOnDriveFast(drive_letter, L"efi\\boot\\bootaa64.efi") ||
+        PathExistsOnDriveFast(drive_letter, L"efi\\boot\\bootia32.efi");
+
+    if (PathExistsOnDriveFast(drive_letter, L"setup.exe") &&
+        (has_boot_wim || has_bootmgr || has_efi_boot)) {
+        out_has_windows_setup = true;
+        return true;
+    }
+
+    if (has_efi_boot || has_bootmgr ||
+        PathExistsOnDriveFast(drive_letter, L"efi\\microsoft\\boot\\bcd") ||
+        PathExistsOnDriveFast(drive_letter, L"ventoy", true) ||
+        PathExistsOnDriveFast(drive_letter, L"boot\\grub\\grub.cfg") ||
+        PathExistsOnDriveFast(drive_letter, L"isolinux\\isolinux.cfg") ||
+        PathExistsOnDriveFast(drive_letter, L"syslinux.cfg")) {
+        return true;
+    }
+
+    return false;
+}
+
 [[nodiscard]] bool HasFolderPreviewVisibleContent(const std::wstring& folder_path) noexcept {
     if (folder_path.empty()) {
         return false;
@@ -3444,6 +3746,21 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
     // 5. Primary high-DPI extraction via IShellItemImageFactory with Cloud Placeholder SIIGBF_INCACHEONLY Guard
     const std::wstring clean_path = FileSystemUtils::StripExtendedLengthPrefix(req.path_or_aumid);
     const bool is_remote_file = AnalyzePathRemoteCharacteristics(clean_path).is_remote;
+
+    // 5a. Specialized local drive icons (OS system drive Windows badge, BitLocker lock/unlock/warning,
+    //     autorun.inf Windows Setup / PE USB icon, and UEFI/BIOS bootable USB exclusive icon).
+    //     Runs before GetFileAttributesW/IShellItemImageFactory so locked BitLocker drives and sessions
+    //     without explorer.exe MountPoints2 cache still render crisp native Windows 11 drive icons.
+    if (!is_remote_file && IsDriveOrShareRootPath(clean_path)) {
+        const wchar_t drive_letter = os::DriveStorageUtils::TryExtractDriveLetter(clean_path);
+        if (drive_letter >= L'A' && drive_letter <= L'Z') {
+            if (auto drive_bmp = TryExtractSpecializedDriveIconPixels(drive_letter, size_px);
+                drive_bmp.has_value() && drive_bmp->IsValid()) {
+                CompositeOverlaysInPlace(*drive_bmp, effective_overlays);
+                return Result<core::CpuBitmapData>::Ok(std::move(*drive_bmp));
+            }
+        }
+    }
 
     uint32_t effective_attrs = req.file_attributes;
     const bool is_local_physical_path =
@@ -4235,6 +4552,107 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractCachedTypeIconByAttri
     return ExtractStockIconPixels(
         (file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ? SIID_FOLDER : SIID_DOCNOASSOC,
         target_size_px);
+}
+
+std::optional<core::CpuBitmapData> IconExtractionPipeline::TryExtractSpecializedDriveIconPixels(
+    wchar_t drive_letter,
+    uint32_t target_size_px) {
+    const wchar_t upper = static_cast<wchar_t>(std::towupper(drive_letter));
+    if (upper < L'A' || upper > L'Z' || target_size_px == 0) {
+        return std::nullopt;
+    }
+
+    const wchar_t root[4] = {upper, L':', L'\\', L'\0'};
+    const UINT dtype = ::GetDriveTypeW(root);
+    if (dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR ||
+        dtype == DRIVE_REMOTE || dtype == DRIVE_RAMDISK) {
+        return std::nullopt;
+    }
+
+    os::ScopedThreadErrorMode err_guard{};
+
+    // 1. Resolve BitLocker state for fixed/removable volumes (uses cached state when populated,
+    //    or queries Windows Shell System.Volume.BitLockerProtection on the worker thread).
+    os::DriveBitLockerStatus bl_status = os::DriveBitLockerStatus::Unencrypted;
+    if (dtype == DRIVE_FIXED || dtype == DRIVE_REMOVABLE) {
+        bl_status = os::DriveStorageUtils::GetDriveBitLockerStatusCached(upper);
+        if (bl_status == os::DriveBitLockerStatus::Unknown) {
+            bl_status = os::DriveStorageUtils::QueryVolumeBitLockerStatus(upper, dtype);
+            os::DriveStorageUtils::UpdateCachedBitLockerStatus(upper, bl_status);
+        }
+    }
+
+    const bool is_removable_type = (dtype == DRIVE_REMOVABLE);
+
+    // 2. Locked BitLocker volume: gold closed padlock (native Win11 imageres.dll -1031 / -1036).
+    if (bl_status == os::DriveBitLockerStatus::Locked) {
+        return ExtractSystemDllIconPixels(L"imageres.dll", is_removable_type ? 1036 : 1031, target_size_px);
+    }
+
+    // 3. Windows OS system drive (e.g., C:): top-left Windows logo (+ BitLocker status if encrypted).
+    //    imageres.dll: -36 = OS drive, -1033 = OS drive + BitLocker Unlocked, -1034 = OS drive + BitLocker Warning.
+    if (os::DriveStorageUtils::IsSystemDriveLetter(upper)) {
+        int res_id = 36;
+        if (bl_status == os::DriveBitLockerStatus::Unlocked) {
+            res_id = 1033;
+        } else if (bl_status == os::DriveBitLockerStatus::Suspended) {
+            res_id = 1034;
+        }
+        return ExtractSystemDllIconPixels(L"imageres.dll", res_id, target_size_px);
+    }
+
+    // 4. Non-system BitLocker-protected volumes:
+    //    Unlocked -> silver/blue open padlock (-1030 / -1035)
+    //    Suspended / Waiting for activation -> open padlock + yellow warning triangle (-1032 / -1037)
+    if (bl_status == os::DriveBitLockerStatus::Unlocked) {
+        return ExtractSystemDllIconPixels(L"imageres.dll", is_removable_type ? 1035 : 1030, target_size_px);
+    }
+    if (bl_status == os::DriveBitLockerStatus::Suspended) {
+        return ExtractSystemDllIconPixels(L"imageres.dll", is_removable_type ? 1037 : 1032, target_size_px);
+    }
+
+    // 5. Bootable USB & optical/ISO autorun.inf icons (e.g., Windows 11 ESD-USB / Rufus / WinPE / Ventoy).
+    const auto media_kind = os::DriveStorageUtils::GetDriveMediaKindCached(upper);
+    const bool is_usb_removable = is_removable_type || (media_kind == os::DriveMediaKind::RemovableUsb);
+
+    if (is_usb_removable || dtype == DRIVE_CDROM) {
+        std::wstring autorun_icon_file;
+        int autorun_icon_index = 0;
+        if (ParseAutorunInfIconLocation(upper, autorun_icon_file, autorun_icon_index)) {
+            if (auto autorun_bmp = ExtractIconPixelsFromFileAndIndex(
+                    autorun_icon_file, autorun_icon_index, target_size_px);
+                autorun_bmp.has_value() && autorun_bmp->IsValid()) {
+                return autorun_bmp;
+            }
+        }
+    }
+
+    if (is_usb_removable) {
+        bool has_windows_setup = false;
+        if (IsBootableUsbVolumeFast(upper, has_windows_setup)) {
+            if (has_windows_setup) {
+                const std::wstring setup_path = std::wstring{upper, L':', L'\\'} + L"setup.exe";
+                if (auto setup_bmp = ExtractIconPixelsFromFileAndIndex(setup_path, 0, target_size_px);
+                    setup_bmp.has_value() && setup_bmp->IsValid()) {
+                    return setup_bmp;
+                }
+            }
+            // Generic UEFI/BIOS/Linux/Ventoy/Recovery bootable USB exclusive icon:
+            // Native Win11 USB flash drive (ddores.dll,-2389) + crisp blue boot play badge (imageres.dll,-5341).
+            if (auto usb_bmp = ExtractSystemDllIconPixels(L"ddores.dll", 2389, target_size_px);
+                usb_bmp.has_value() && usb_bmp->IsValid()) {
+                const uint32_t min_dim = (std::min)(usb_bmp->width, usb_bmp->height);
+                const uint32_t badge_px = (std::max)(12u, (min_dim * 40u + 50u) / 100u);
+                if (auto boot_badge = ExtractSystemDllIconPixels(L"imageres.dll", 5341, badge_px);
+                    boot_badge.has_value() && boot_badge->IsValid()) {
+                    AlphaBlendOverlayBottomRight(*usb_bmp, *boot_badge, false);
+                }
+                return usb_bmp;
+            }
+        }
+    }
+
+    return std::nullopt;
 }
 
 Result<core::CpuBitmapData> IconExtractionPipeline::ExtractStockIconPixels(

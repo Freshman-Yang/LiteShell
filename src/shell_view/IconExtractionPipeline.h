@@ -302,6 +302,10 @@ private:
         SHSTOCKICONID stock_id,
         uint32_t target_size_px);
 
+    [[nodiscard]] static std::optional<core::CpuBitmapData> TryExtractSpecializedDriveIconPixels(
+        wchar_t drive_letter,
+        uint32_t target_size_px);
+
     static void CompositeOverlaysInPlace(
         core::CpuBitmapData& base_bitmap,
         IconOverlayFlags overlays);

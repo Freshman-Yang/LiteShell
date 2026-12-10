@@ -19,8 +19,9 @@ namespace liteshell::modules::file_manager {
 
 enum class DriveBitLockerState : uint8_t {
     Unencrypted = 0,
-    Unlocked = 1,
-    Locked = 2, // Shows lock badge; double-click launches native BitLocker unlock UI
+    Unlocked = 1,  // BitLocker On / Encrypting (unlocked & protected)
+    Suspended = 2, // BitLocker Suspended / Waiting for activation
+    Locked = 3,    // Shows lock badge; double-click launches native BitLocker unlock UI
 };
 
 struct QuickFolderTileEntry {

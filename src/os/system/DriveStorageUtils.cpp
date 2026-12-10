@@ -5,6 +5,7 @@
 #include <array>
 #include <cwctype>
 #include <dbt.h>
+#include <oleauto.h>
 #include <setupapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -12,6 +13,7 @@
 #include <vector>
 #include <virtdisk.h>
 #include <winioctl.h>
+#include <wrl/client.h>
 
 #pragma comment(lib, "cfgmgr32.lib")
 #pragma comment(lib, "setupapi.lib")
@@ -27,6 +29,7 @@ struct DriveCacheSlot {
     bool is_virtual_disk = false;
     bool is_ejectable = false;
     bool is_read_only_volume = false;
+    DriveBitLockerStatus bitlocker_status = DriveBitLockerStatus::Unknown;
 };
 
 struct GlobalDriveCache {
@@ -698,6 +701,124 @@ StorageDriveInfo DriveStorageUtils::QueryStorageDriveInfo(
         info.is_read_only_volume);
 
     return info;
+}
+
+DriveBitLockerStatus DriveStorageUtils::QueryVolumeBitLockerStatus(
+    wchar_t drive_letter,
+    UINT drive_type) noexcept {
+    const wchar_t upper = static_cast<wchar_t>(std::towupper(drive_letter));
+    if (upper < L'A' || upper > L'Z') {
+        return DriveBitLockerStatus::Unencrypted;
+    }
+
+    const wchar_t root[4] = {upper, L':', L'\\', L'\0'};
+    if (drive_type == DRIVE_UNKNOWN) {
+        drive_type = ::GetDriveTypeW(root);
+    }
+    if (drive_type != DRIVE_FIXED && drive_type != DRIVE_REMOVABLE) {
+        return DriveBitLockerStatus::Unencrypted;
+    }
+
+    ScopedThreadErrorMode err_guard{};
+
+    // PKEY_Volume_BitLockerProtection = {2D15A9A1-A556-4189-91AD-027458F11A07}, pid 1717
+    // Canonical Windows 11 values (verified via propsys.dll):
+    //   1 = On (Unlocked/Protected), 2 = Off, 3 = Encrypting, 4 = Decrypting,
+    //   5 = Suspended, 6 = Locked, 7 = Unencryptable, 8 = Waiting for activation.
+    static constexpr SHCOLUMNID kPkeyBitLockerProtection = {
+        {0x2D15A9A1u, 0xA556u, 0x4189u, {0x91u, 0xADu, 0x02u, 0x74u, 0x58u, 0xF1u, 0x1Au, 0x07u}},
+        1717u
+    };
+
+    const HRESULT com_hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool com_uninit = SUCCEEDED(com_hr);
+
+    DriveBitLockerStatus resolved = DriveBitLockerStatus::Unknown;
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    if (SUCCEEDED(::SHParseDisplayName(root, nullptr, &pidl, 0, nullptr)) && pidl != nullptr) {
+        Microsoft::WRL::ComPtr<IShellFolder2> sf2;
+        PCUITEMID_CHILD child_pidl = nullptr;
+        if (SUCCEEDED(::SHBindToParent(pidl, IID_PPV_ARGS(&sf2), &child_pidl)) &&
+            sf2 && child_pidl != nullptr) {
+            VARIANT vt{};
+            ::VariantInit(&vt);
+            if (SUCCEEDED(sf2->GetDetailsEx(child_pidl, &kPkeyBitLockerProtection, &vt))) {
+                int32_t code = -1;
+                if (vt.vt == VT_I4) {
+                    code = vt.lVal;
+                } else if (vt.vt == VT_UI4) {
+                    code = static_cast<int32_t>(vt.ulVal);
+                } else if (vt.vt == VT_I2) {
+                    code = vt.iVal;
+                } else if (vt.vt == VT_UI2) {
+                    code = vt.uiVal;
+                }
+                switch (code) {
+                    case 1: // BitLocker On (Unlocked)
+                    case 3: // Encrypting
+                        resolved = DriveBitLockerStatus::Unlocked;
+                        break;
+                    case 5: // Suspended
+                    case 8: // Waiting for activation (common on Win11 Device Encryption)
+                        resolved = DriveBitLockerStatus::Suspended;
+                        break;
+                    case 6: // Locked
+                        resolved = DriveBitLockerStatus::Locked;
+                        break;
+                    case 2: // Off
+                    case 4: // Decrypting
+                    case 7: // Unencryptable
+                        resolved = DriveBitLockerStatus::Unencrypted;
+                        break;
+                    default:
+                        break;
+                }
+            }
+            ::VariantClear(&vt);
+        }
+        ::CoTaskMemFree(pidl);
+    }
+
+    if (com_uninit) {
+        ::CoUninitialize();
+    }
+
+    if (resolved == DriveBitLockerStatus::Unknown) {
+        // Fallback check for locked BitLocker volumes (FVE_E_LOCKED_VOLUME = 0x80310000)
+        // in case the Shell property returned 0/empty before MountPoints cache populated.
+        DWORD fs_flags = 0;
+        if (!::GetVolumeInformationW(root, nullptr, 0, nullptr, nullptr, &fs_flags, nullptr, 0)) {
+            if (::GetLastError() == static_cast<DWORD>(0x80310000u)) {
+                return DriveBitLockerStatus::Locked;
+            }
+        }
+        return DriveBitLockerStatus::Unencrypted;
+    }
+
+    return resolved;
+}
+
+void DriveStorageUtils::UpdateCachedBitLockerStatus(
+    wchar_t drive_letter,
+    DriveBitLockerStatus status) noexcept {
+    const wchar_t upper = static_cast<wchar_t>(std::towupper(drive_letter));
+    if (upper < L'A' || upper > L'Z') {
+        return;
+    }
+    auto& cache = GetDriveCache();
+    std::unique_lock lock(cache.mutex);
+    cache.slots[static_cast<size_t>(upper - L'A')].bitlocker_status = status;
+}
+
+DriveBitLockerStatus DriveStorageUtils::GetDriveBitLockerStatusCached(
+    wchar_t drive_letter) noexcept {
+    const wchar_t upper = static_cast<wchar_t>(std::towupper(drive_letter));
+    if (upper < L'A' || upper > L'Z') {
+        return DriveBitLockerStatus::Unknown;
+    }
+    auto& cache = GetDriveCache();
+    std::shared_lock lock(cache.mutex);
+    return cache.slots[static_cast<size_t>(upper - L'A')].bitlocker_status;
 }
 
 void DriveStorageUtils::UpdateCachedDriveInfo(

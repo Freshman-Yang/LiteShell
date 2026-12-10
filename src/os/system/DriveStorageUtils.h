@@ -45,6 +45,14 @@ enum class DriveMediaKind : uint8_t {
     RamDisk,          // DRIVE_RAMDISK
 };
 
+enum class DriveBitLockerStatus : uint8_t {
+    Unknown = 0,
+    Unencrypted = 1,
+    Unlocked = 2,   // BitLocker On / Encrypting (unlocked & protected)
+    Suspended = 3,  // BitLocker Suspended / Waiting for activation (warning badge)
+    Locked = 4,     // BitLocker Locked (requires unlock)
+};
+
 struct StorageDriveInfo {
     wchar_t drive_letter = 0;
     UINT drive_type = DRIVE_UNKNOWN;
@@ -92,6 +100,20 @@ public:
         wchar_t drive_letter,
         DEVINST* out_devinst = nullptr,
         bool resolve_backing_image = false);
+
+    // Queries BitLocker protection status without requiring elevation via Windows Shell
+    // System.Volume.BitLockerProtection (plus FVE_E_LOCKED_VOLUME fallback).
+    // Safe on worker threads; returns Unencrypted immediately for remote/optical/RAM drives.
+    [[nodiscard]] static DriveBitLockerStatus QueryVolumeBitLockerStatus(
+        wchar_t drive_letter,
+        UINT drive_type = DRIVE_UNKNOWN) noexcept;
+
+    // Updates or queries the cached BitLocker status slot for a drive letter ('A'-'Z').
+    static void UpdateCachedBitLockerStatus(
+        wchar_t drive_letter,
+        DriveBitLockerStatus status) noexcept;
+    [[nodiscard]] static DriveBitLockerStatus GetDriveBitLockerStatusCached(
+        wchar_t drive_letter) noexcept;
 
     // Updates the process-wide lightweight drive capability cache (thread-safe).
     static void UpdateCachedDriveInfo(

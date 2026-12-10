@@ -73,6 +73,19 @@ std::array<std::atomic<bool>, 26> g_remote_drive_probe_inflight{};
     return os::DriveStorageUtils::IsSystemDriveLetter(drive_letter);
 }
 
+[[nodiscard]] DriveBitLockerState MapBitLockerStatusToState(os::DriveBitLockerStatus status) noexcept {
+    switch (status) {
+        case os::DriveBitLockerStatus::Unlocked:
+            return DriveBitLockerState::Unlocked;
+        case os::DriveBitLockerStatus::Suspended:
+            return DriveBitLockerState::Suspended;
+        case os::DriveBitLockerStatus::Locked:
+            return DriveBitLockerState::Locked;
+        default:
+            return DriveBitLockerState::Unencrypted;
+    }
+}
+
 [[nodiscard]] FluentIconGlyph ResolveDriveFallbackGlyph(
     UINT drive_type,
     os::DriveMediaKind media_kind) noexcept {
@@ -538,6 +551,7 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
     } else {
         refresh_gen_token_->store(gen, std::memory_order_release);
     }
+    const bool is_subsequent_refresh = !drives_.empty();
     const DWORD mask = ::GetLogicalDrives();
 
     std::vector<DriveTileEntry> initial_drives;
@@ -566,6 +580,8 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
         tile.is_removable_ejectable = (dtype == DRIVE_REMOVABLE || dtype == DRIVE_CDROM);
         tile.is_read_only_volume = (dtype == DRIVE_CDROM);
         tile.media_kind = os::DriveStorageUtils::GetDriveMediaKindCached(letter);
+        tile.bitlocker_state = MapBitLockerStatusToState(
+            os::DriveStorageUtils::GetDriveBitLockerStatusCached(letter));
         initial_drives.push_back(std::move(tile));
     }
 
@@ -593,7 +609,7 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
         const std::wstring root = drives_[idx].root_path;
         const UINT dtype = drives_[idx].drive_type;
 
-        thread_pool_->SubmitMta([weak_self, alive, gen_token, ev_bus, gen, idx, letter, root, dtype]() {
+        thread_pool_->SubmitMta([weak_self, alive, gen_token, ev_bus, gen, idx, letter, root, dtype, is_subsequent_refresh]() {
             if (!alive || !gen_token || !alive->load(std::memory_order_acquire) ||
                 gen_token->load(std::memory_order_acquire) != gen || !ev_bus) {
                 return;
@@ -606,6 +622,8 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
                 uint64_t free_bytes = 0;
                 bool space_ok = false;
                 bool is_locked_bitlocker = false;
+                bool bitlocker_changed = false;
+                os::DriveBitLockerStatus bitlocker_status = os::DriveBitLockerStatus::Unencrypted;
                 bool is_usb_ejectable = false;
                 bool is_virtual_disk = false;
                 bool is_read_only_volume = false;
@@ -650,6 +668,13 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
                     res.media_kind = sinfo.media_kind;
                 }
 
+                if (dtype == DRIVE_FIXED || dtype == DRIVE_REMOVABLE) {
+                    res.bitlocker_status = os::DriveStorageUtils::QueryVolumeBitLockerStatus(letter, dtype);
+                    if (res.bitlocker_status == os::DriveBitLockerStatus::Locked) {
+                        res.is_locked_bitlocker = true;
+                    }
+                }
+
                 os::ScopedThreadErrorMode err_guard{};
 
                 wchar_t vol_name[MAX_PATH + 1]{};
@@ -675,6 +700,7 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
                     const DWORD err = ::GetLastError();
                     if (err == static_cast<DWORD>(0x80310000u)) { // FVE_E_LOCKED_VOLUME
                         res.is_locked_bitlocker = true;
+                        res.bitlocker_status = os::DriveBitLockerStatus::Locked;
                     }
                 }
 
@@ -689,8 +715,14 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
                     const DWORD err = ::GetLastError();
                     if (err == static_cast<DWORD>(0x80310000u)) { // FVE_E_LOCKED_VOLUME
                         res.is_locked_bitlocker = true;
+                        res.bitlocker_status = os::DriveBitLockerStatus::Locked;
                     }
                 }
+
+                const auto prev_bl = os::DriveStorageUtils::GetDriveBitLockerStatusCached(letter);
+                res.bitlocker_changed =
+                    (prev_bl != os::DriveBitLockerStatus::Unknown && prev_bl != res.bitlocker_status);
+                os::DriveStorageUtils::UpdateCachedBitLockerStatus(letter, res.bitlocker_status);
 
                 os::DriveStorageUtils::UpdateCachedDriveInfo(
                     letter,
@@ -745,7 +777,7 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
             }
 
             ev_bus->PostCallbackToMainThread(
-                [weak_self, alive, gen_token, gen, idx, letter, dtype, final_res, timed_out]() {
+                [weak_self, alive, gen_token, gen, idx, letter, dtype, final_res, timed_out, is_subsequent_refresh]() {
                     auto locked = weak_self.lock();
                     if (!locked || !alive || !gen_token ||
                         !alive->load(std::memory_order_acquire) ||
@@ -772,6 +804,8 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
                         entry.volume_label = DefaultVolumeTypeLabel(dtype);
                     }
                     entry.display_title = entry.volume_label + L" (" + std::wstring(1, letter) + L":)";
+
+                    entry.bitlocker_state = MapBitLockerStatusToState(final_res.bitlocker_status);
 
                     if (final_res.is_locked_bitlocker) {
                         entry.bitlocker_state = DriveBitLockerState::Locked;
@@ -801,6 +835,15 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
                         entry.capacity_text = FormatCapacitySummaryText(entry.free_bytes, entry.total_bytes);
                     }
 
+                    if (self->icon_pipeline_ != nullptr) {
+                        const bool is_removable_or_optical =
+                            (dtype == DRIVE_REMOVABLE || dtype == DRIVE_CDROM ||
+                             final_res.media_kind == os::DriveMediaKind::RemovableUsb);
+                        if (final_res.bitlocker_changed || (is_subsequent_refresh && is_removable_or_optical)) {
+                            self->icon_pipeline_->InvalidatePath(entry.root_path);
+                        }
+                    }
+
                     if (ejectable_changed) {
                         self->LayoutDriveCards();
                     }
@@ -812,10 +855,23 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
 }
 
 void ThisPcDrivesView::OnDeviceChange(WPARAM wparam, LPARAM lparam) {
-    (void)lparam;
     if (wparam == DBT_DEVICEARRIVAL ||
         wparam == DBT_DEVICEREMOVECOMPLETE ||
         wparam == DBT_DEVNODES_CHANGED) {
+        DWORD unit_mask = 0;
+        bool is_media_event = false;
+        if (os::DriveStorageUtils::TryParseDeviceChangeVolumeBroadcast(lparam, unit_mask, is_media_event) &&
+            unit_mask != 0) {
+            for (int i = 0; i < 26; ++i) {
+                if ((unit_mask & (1u << i)) != 0) {
+                    const wchar_t letter = static_cast<wchar_t>(L'A' + i);
+                    os::DriveStorageUtils::InvalidateCachedDriveInfo(letter);
+                    if (icon_pipeline_ != nullptr) {
+                        icon_pipeline_->InvalidatePath(std::wstring{letter, L':', L'\\'});
+                    }
+                }
+            }
+        }
         RefreshDrivesAsync();
     }
 }
@@ -1701,8 +1757,9 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                 34.0f);
         }
 
-        // BitLocker Lock Badge on bottom-right of drive icon
-        if (drv.bitlocker_state == DriveBitLockerState::Locked) {
+        // Fallback BitLocker badge when shell bitmap has not loaded yet
+        // (native imageres.dll drive bitmaps already include the official Win11 padlock overlay).
+        if (!icon_bmp && drv.bitlocker_state != DriveBitLockerState::Unencrypted) {
             const RectF badge_rc = RectF::FromXYWH(icon_rc.right - 16.0f, icon_rc.bottom - 16.0f, 16.0f, 16.0f);
             ctx.dc->FillEllipse(
                 D2D1::Ellipse(
@@ -1710,11 +1767,15 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                     9.0f,
                     9.0f),
                 ctx.brushes->GetBrush(ThemeBrushRole::BgElevated));
+            const ThemeBrushRole lock_role =
+                (drv.bitlocker_state == DriveBitLockerState::Unlocked)
+                    ? ThemeBrushRole::AccentTextFill
+                    : ThemeBrushRole::Warning;
             ctx.brushes->DrawIconGlyph(
                 ctx.dc,
                 FluentIconGlyph::Lock,
                 badge_rc,
-                ThemeBrushRole::Warning,
+                lock_role,
                 11.0f);
         }
 
