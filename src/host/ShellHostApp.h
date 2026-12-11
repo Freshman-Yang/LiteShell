@@ -89,10 +89,12 @@ private:
     static inline constexpr UINT_PTR kTouchPostureDebounceTimerId = 0x4C5304u;
     static inline constexpr UINT_PTR kDwmBackdropReapplyTimerId = 0x4C5305u;
     static inline constexpr UINT_PTR kGpuHardwareUpgradeTimerId = 0x4C5306u;
+    static inline constexpr UINT_PTR kDelayedResourceTrimTimerId = 0x4C5307u;
     static inline constexpr UINT kTouchPostureDebounceMs = 450u;
     static inline constexpr UINT kDwmBackdropReapplyDebounceMs = 250u;
     static inline constexpr UINT kGpuHardwareUpgradeInitialMs = 3000u;
     static inline constexpr UINT kGpuHardwareUpgradeRetryMs = 5000u;
+    static inline constexpr UINT kDelayedResourceTrimDebounceMs = 2500u;
     static inline constexpr uint32_t kGpuHardwareUpgradeMaxRetries = 12u;
     static inline constexpr UINT kMsgHostRequestExit = WM_APP + 0x50u;
     static inline constexpr UINT kMsgStartupPipelineFinished = WM_APP + 0x51u;
@@ -119,6 +121,10 @@ private:
     void OnConfigReloaded(ConfigReloadDomain domain_mask);
     void OnFlyoutVisibilityChanged(const events::FlyoutVisibilityChangedEvent& ev);
     void SyncLockScreenForCurrentOrientation(bool force_query_current = true) noexcept;
+    [[nodiscard]] bool HasAnyOpenTransientPanelOrWindow() const noexcept;
+    void ScheduleDelayedResourceTrim(UINT delay_ms = kDelayedResourceTrimDebounceMs) noexcept;
+    void CancelDelayedResourceTrim() noexcept;
+    void PerformDelayedResourceTrim() noexcept;
     void TrimAllModulesAndGpu() noexcept;
 
     void StartIpcPipeServer();
@@ -178,6 +184,7 @@ private:
     core::EventBus::ScopedSubscription flyout_vis_sub_;
     core::EventBus::ScopedSubscription host_exit_sub_;
     core::EventBus::ScopedSubscription device_recovered_sub_;
+    core::EventBus::ScopedSubscription idle_trim_sub_;
     uint64_t work_area_topology_cb_id_{0};
     uint32_t gpu_hw_upgrade_retries_left_{0};
 

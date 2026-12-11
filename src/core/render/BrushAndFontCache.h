@@ -401,6 +401,7 @@ public:
         bool enable_ellipsis_trimming = true);
 
     void ClearTextLayoutCache() noexcept;
+    void TrimTransientCaches() noexcept;
     [[nodiscard]] size_t GetCachedTextLayoutCount() const noexcept;
 
     // ------------------------------------------------------------------------

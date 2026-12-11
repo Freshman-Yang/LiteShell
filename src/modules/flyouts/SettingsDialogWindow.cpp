@@ -19564,10 +19564,14 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
         used_winrt_apis_ = false;
         winrt::clear_factory_cache();
         ::CoFreeUnusedLibrariesEx(0, 0);
+        ::CoFreeUnusedLibrariesEx(0, 0);
     }
 
     if (ctx_.renderEngine != nullptr) {
         ctx_.renderEngine->TrimDxgiDevice();
+    }
+    if (ctx_.eventBus != nullptr) {
+        ctx_.eventBus->Publish(events::RequestIdleMemoryTrimEvent{});
     }
 }
 

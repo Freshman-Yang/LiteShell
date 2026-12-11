@@ -218,6 +218,10 @@ struct RequestDismissAllFlyoutsEvent {
     FlyoutKind except{FlyoutKind::None};
 };
 
+struct RequestIdleMemoryTrimEvent {
+    uint32_t delayMs{2500};
+};
+
 // ----------------------------------------------------------------------------
 // 2. File Manager Global Navigation & Item Selection
 // ----------------------------------------------------------------------------
@@ -655,6 +659,7 @@ using events::PinnedItemsChangedEvent;
 using events::PinTargetArea;
 using events::RecycleBinStateChangedEvent;
 using events::RequestDismissAllFlyoutsEvent;
+using events::RequestIdleMemoryTrimEvent;
 using events::RequestNavigateAndSelectEvent;
 using events::RequestOpenWithDialogEvent;
 using events::RequestHostExitEvent;

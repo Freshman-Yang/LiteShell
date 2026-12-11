@@ -1152,9 +1152,31 @@ ComPtr<IDWriteTextLayout> BrushAndFontCache::GetOrCreateTextLayout(
 }
 
 void BrushAndFontCache::ClearTextLayoutCache() noexcept {
-    std::unique_lock lock(cache_mutex_);
-    text_layout_lru_.clear();
-    text_layout_cache_.clear();
+    std::list<uint64_t> old_lru;
+    std::unordered_map<uint64_t, CachedTextLayoutEntry> old_cache;
+    {
+        std::unique_lock lock(cache_mutex_);
+        old_lru.swap(text_layout_lru_);
+        old_cache.swap(text_layout_cache_);
+    }
+}
+
+void BrushAndFontCache::TrimTransientCaches() noexcept {
+    std::list<uint64_t> old_lru;
+    std::unordered_map<uint64_t, CachedTextLayoutEntry> old_layouts;
+    std::unordered_map<uint32_t, ComPtr<ID2D1SolidColorBrush>> old_custom_brushes;
+    std::unordered_map<uint32_t, ComPtr<ID2D1SolidColorBrush>> old_prev_brushes;
+    std::array<ComPtr<IDWriteTextFormat>, static_cast<size_t>(TextFormatRole::Count)> old_prev_semantic_formats{};
+    std::unordered_map<uint64_t, ComPtr<IDWriteTextFormat>> old_prev_formats;
+    {
+        std::unique_lock lock(cache_mutex_);
+        old_lru.swap(text_layout_lru_);
+        old_layouts.swap(text_layout_cache_);
+        old_custom_brushes.swap(custom_solid_brushes_);
+        old_prev_brushes.swap(previous_solid_brushes_);
+        old_prev_semantic_formats.swap(previous_semantic_formats_);
+        old_prev_formats.swap(previous_formats_);
+    }
 }
 
 size_t BrushAndFontCache::GetCachedTextLayoutCount() const noexcept {

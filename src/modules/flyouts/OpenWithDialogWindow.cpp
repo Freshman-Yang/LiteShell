@@ -1115,6 +1115,9 @@ void OpenWithDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
     if (ctx_.renderEngine != nullptr) {
         ctx_.renderEngine->TrimDxgiDevice();
     }
+    if (ctx_.eventBus != nullptr) {
+        ctx_.eventBus->Publish(events::RequestIdleMemoryTrimEvent{});
+    }
 }
 
 void OpenWithDialogWindow::BuildWidgetTree() {

@@ -350,7 +350,7 @@ public:
                 grid_view_->ClearRequestedIconTracking();
             }
             if (all_apps_view_ != nullptr) {
-                all_apps_view_->ResetTransientUiState();
+                all_apps_view_->ReleaseAllMemory();
             }
             surface_.SuspendSurfaceResources();
         }

@@ -3675,9 +3675,12 @@ private:
                             trim_ctx.texturePool->TrimDynamicPool(0);
                         }
                         if (trim_ctx.brushFontCache != nullptr) {
-                            trim_ctx.brushFontCache->ClearTextLayoutCache();
+                            trim_ctx.brushFontCache->TrimTransientCaches();
                         }
                         trim_ctx.renderEngine->TrimDxgiDevice();
+                        if (trim_ctx.eventBus != nullptr) {
+                            trim_ctx.eventBus->Publish(events::RequestIdleMemoryTrimEvent{});
+                        }
                     }
                 });
             }

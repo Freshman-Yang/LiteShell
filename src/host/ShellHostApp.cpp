@@ -10,6 +10,7 @@
 #include "os/services/SystemExtrasService.h"
 #include "core/render/WallpaperThumbCache.h"
 #include <sddl.h>
+#include <winrt/base.h>
 
 // L4 Module & Plugin Public Entry Headers
 #include "modules/desktop/DesktopModule.h"
@@ -59,6 +60,13 @@ uint32_t UpgradeStoredExitCode(std::atomic<uint32_t>& target, uint32_t candidate
 
 [[nodiscard]] ShellHostApp::ExitDeadManSwitchCallback GetExitDeadManSwitchCallback() noexcept {
     return g_exit_deadman_cb.load(std::memory_order_acquire);
+}
+
+void OptimizeProcessHeapsBestEffort() noexcept {
+    HEAP_OPTIMIZE_RESOURCES_INFORMATION opt{};
+    opt.Version = HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION;
+    opt.Flags = 0;
+    (void)::HeapSetInformation(nullptr, HeapOptimizeResources, &opt, sizeof(opt));
 }
 
 [[nodiscard]] std::wstring TrimWideQuotesAndSpaces(std::wstring_view sv) {
@@ -512,6 +520,11 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
             OnGpuDeviceLostRecovered();
         });
 
+    idle_trim_sub_ = event_bus_.SubscribeScoped<events::RequestIdleMemoryTrimEvent>(
+        [this](const events::RequestIdleMemoryTrimEvent& ev) {
+            ScheduleDelayedResourceTrim(ev.delayMs > 0 ? ev.delayMs : kDelayedResourceTrimDebounceMs);
+        });
+
     os::ProcessLauncher::SetUnassociatedFileCallback(
         [this](const std::wstring& file_path) {
             if (file_path.empty()) {
@@ -692,6 +705,7 @@ void ShellHostApp::Shutdown() noexcept {
         ::KillTimer(ctrl_hwnd, kTouchPostureDebounceTimerId);
         ::KillTimer(ctrl_hwnd, kDwmBackdropReapplyTimerId);
         ::KillTimer(ctrl_hwnd, kGpuHardwareUpgradeTimerId);
+        ::KillTimer(ctrl_hwnd, kDelayedResourceTrimTimerId);
     }
     startup_pipeline_.Stop();
     StopDropBridgePipeServer();
@@ -705,6 +719,7 @@ void ShellHostApp::Shutdown() noexcept {
     flyout_vis_sub_.Reset();
     host_exit_sub_.Reset();
     device_recovered_sub_.Reset();
+    idle_trim_sub_.Reset();
     os::ProcessLauncher::SetUnassociatedFileCallback(nullptr);
     os::ProcessLauncher::SetWindowsDefenderUiCallback(nullptr);
 
@@ -882,6 +897,7 @@ void ShellHostApp::DestroyHostControlWindow() noexcept {
         ::KillTimer(hwnd, kTouchPostureDebounceTimerId);
         ::KillTimer(hwnd, kDwmBackdropReapplyTimerId);
         ::KillTimer(hwnd, kGpuHardwareUpgradeTimerId);
+        ::KillTimer(hwnd, kDelayedResourceTrimTimerId);
         if (wts_registered_) {
             ::WTSUnRegisterSessionNotification(hwnd);
             wts_registered_ = false;
@@ -1056,6 +1072,11 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
                 }
                 return 0;
             }
+            if (wparam == kDelayedResourceTrimTimerId) {
+                ::KillTimer(hwnd, kDelayedResourceTrimTimerId);
+                PerformDelayedResourceTrim();
+                return 0;
+            }
             break;
 
         case os::InputHookThread::kDefaultHotkeyWindowMessage: {
@@ -1188,6 +1209,7 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
                 ::KillTimer(hwnd, kTouchPostureDebounceTimerId);
                 ::KillTimer(hwnd, kDwmBackdropReapplyTimerId);
                 ::KillTimer(hwnd, kGpuHardwareUpgradeTimerId);
+                ::KillTimer(hwnd, kDelayedResourceTrimTimerId);
                 startup_pipeline_.Stop();
                 (void)ime_compat::RestoreManagedImeAtRoot(HKEY_CURRENT_USER, false);
                 SetPreserveImeOnCleanExit(true);
@@ -1405,12 +1427,90 @@ void ShellHostApp::OnFlyoutVisibilityChanged(const events::FlyoutVisibilityChang
     const uint32_t bit = 1u << source_idx;
     if (ev.isVisible) {
         active_flyout_mask_ |= bit;
+        CancelDelayedResourceTrim();
     } else {
         active_flyout_mask_ &= ~bit;
         if (active_flyout_mask_ == 0) {
             TrimAllModulesAndGpu();
         }
     }
+}
+
+bool ShellHostApp::HasAnyOpenTransientPanelOrWindow() const noexcept {
+    if (active_flyout_mask_ != 0) {
+        return true;
+    }
+
+    bool has_open = false;
+    ::EnumThreadWindows(
+        ::GetCurrentThreadId(),
+        [](HWND hwnd, LPARAM lparam) -> BOOL {
+            auto* found = reinterpret_cast<bool*>(lparam);
+            wchar_t cls_buf[96]{};
+            const int len = ::GetClassNameW(hwnd, cls_buf, static_cast<int>(std::size(cls_buf)));
+            if (len <= 0) {
+                return TRUE;
+            }
+            const std::wstring_view cls(cls_buf, static_cast<size_t>(len));
+            if (cls == L"LiteShell_FileExplorerWnd") {
+                *found = true;
+                return FALSE;
+            }
+            if (!::IsWindowVisible(hwnd)) {
+                return TRUE;
+            }
+            if (cls == L"Shell_TrayWnd" ||
+                cls == L"Shell_SecondaryTrayWnd" ||
+                cls == L"LiteShell_DesktopHostWnd" ||
+                cls == L"LiteShell_HostControlWnd" ||
+                cls == L"LiteShell_ThemeBroadcastListenerWnd" ||
+                cls == L"LiteShell_UsbEjectTrayWnd" ||
+                cls == L"Progman" ||
+                cls == L"WorkerW") {
+                return TRUE;
+            }
+            if (StartsWithIgnoreCaseW(cls, L"LiteShell_") ||
+                StartsWithIgnoreCaseW(cls, L"LiteLauncher_")) {
+                *found = true;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&has_open));
+    return has_open;
+}
+
+void ShellHostApp::ScheduleDelayedResourceTrim(UINT delay_ms) noexcept {
+    const HWND hwnd = host_control_window_.GetHwnd();
+    if (hwnd == nullptr || !::IsWindow(hwnd)) {
+        return;
+    }
+    ::SetTimer(
+        hwnd,
+        kDelayedResourceTrimTimerId,
+        (delay_ms > 0) ? delay_ms : kDelayedResourceTrimDebounceMs,
+        nullptr);
+}
+
+void ShellHostApp::CancelDelayedResourceTrim() noexcept {
+    const HWND hwnd = host_control_window_.GetHwnd();
+    if (hwnd != nullptr && ::IsWindow(hwnd)) {
+        ::KillTimer(hwnd, kDelayedResourceTrimTimerId);
+    }
+}
+
+void ShellHostApp::PerformDelayedResourceTrim() noexcept {
+    if (!initialized_ || HasAnyOpenTransientPanelOrWindow()) {
+        return;
+    }
+    brush_font_cache_.TrimTransientCaches();
+    render_engine_.TrimDxgiDevice();
+    winrt::clear_factory_cache();
+    // COM's CoFreeUnusedLibrariesEx(0, 0) uses a two-pass state machine:
+    // the first pass releases idle class factories and the second pass unloads unused DLLs.
+    ::CoFreeUnusedLibrariesEx(0, 0);
+    ::CoFreeUnusedLibrariesEx(0, 0);
+    OptimizeProcessHeapsBestEffort();
 }
 
 void ShellHostApp::TrimAllModulesAndGpu() noexcept {
@@ -1420,7 +1520,11 @@ void ShellHostApp::TrimAllModulesAndGpu() noexcept {
             mod->TrimResources();
         }
     }
+    if (!HasAnyOpenTransientPanelOrWindow()) {
+        brush_font_cache_.TrimTransientCaches();
+    }
     render_engine_.TrimDxgiDevice();
+    ScheduleDelayedResourceTrim();
 }
 
 void ShellHostApp::HandleExternalCommandLine(std::wstring_view raw_command_line) {

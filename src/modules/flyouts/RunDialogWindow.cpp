@@ -1227,6 +1227,9 @@ void RunDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
     if (had_active_surface && ctx_.renderEngine != nullptr) {
         ctx_.renderEngine->TrimDxgiDevice();
     }
+    if (ctx_.eventBus != nullptr) {
+        ctx_.eventBus->Publish(events::RequestIdleMemoryTrimEvent{});
+    }
 }
 
 void RunDialogWindow::BuildWidgetTree() {
