@@ -5,13 +5,12 @@
 #include "common/I18n.h"
 #include "core/async/ThreadPool.h"
 #include "core/config/ConfigCenter.h"
+#include "core/render/WallpaperThumbCache.h"
 #include "os/window/ShellHooks.h"
 #include "os/window/WorkAreaManager.h"
 #include "shell_view/DesktopNamespaceModel.h"
 #include "shell_view/IconExtractionPipeline.h"
 #include "ui/controls/PopupMenuWindow.h"
-
-#include <wincodec.h>
 
 #include <algorithm>
 #include <array>
@@ -28,246 +27,6 @@ constexpr uint64_t kDeactivateToggleDebounceMs = 220;
 
 [[nodiscard]] bool PointInRectF(const RectF& rc, PointF pt) noexcept {
     return pt.x >= rc.left && pt.x <= rc.right && pt.y >= rc.top && pt.y <= rc.bottom;
-}
-
-struct DecodedOverviewWallpapers {
-    std::vector<uint8_t> tile_pixels;
-    uint32_t tile_w = 0;
-    uint32_t tile_h = 0;
-    std::vector<uint8_t> bg_pixels;
-    uint32_t bg_w = 0;
-    uint32_t bg_h = 0;
-};
-
-// Separable 3-pass box blur (Gaussian approximation) with clamp-to-edge sampling.
-// Operates on an opaque PBGRA buffer and preserves alpha = 255 on every pixel.
-void ApplySeparableBoxBlurOpaquePbgra(
-    std::vector<uint8_t>& pixels,
-    uint32_t width,
-    uint32_t height,
-    int32_t radius,
-    int32_t passes) {
-    if (pixels.size() != static_cast<size_t>(width) * static_cast<size_t>(height) * 4u ||
-        width < 2u || height < 2u || radius <= 0 || passes <= 0) {
-        return;
-    }
-
-    const int32_t w = static_cast<int32_t>(width);
-    const int32_t h = static_cast<int32_t>(height);
-    const int32_t window = 2 * radius + 1;
-    const int32_t half_win = window / 2;
-    std::vector<uint8_t> tmp(pixels.size());
-
-    for (int32_t pass = 0; pass < passes; ++pass) {
-        // Horizontal pass: pixels -> tmp
-        for (int32_t y = 0; y < h; ++y) {
-            const uint8_t* src_row = pixels.data() + static_cast<size_t>(y) * width * 4u;
-            uint8_t* dst_row = tmp.data() + static_cast<size_t>(y) * width * 4u;
-            int32_t sum_b = 0;
-            int32_t sum_g = 0;
-            int32_t sum_r = 0;
-            for (int32_t k = -radius; k <= radius; ++k) {
-                const int32_t sx = std::clamp(k, 0, w - 1);
-                const uint8_t* p = src_row + static_cast<size_t>(sx) * 4u;
-                sum_b += p[0];
-                sum_g += p[1];
-                sum_r += p[2];
-            }
-            for (int32_t x = 0; x < w; ++x) {
-                uint8_t* out = dst_row + static_cast<size_t>(x) * 4u;
-                out[0] = static_cast<uint8_t>((sum_b + half_win) / window);
-                out[1] = static_cast<uint8_t>((sum_g + half_win) / window);
-                out[2] = static_cast<uint8_t>((sum_r + half_win) / window);
-                out[3] = 255u;
-
-                const int32_t rem_x = std::clamp(x - radius, 0, w - 1);
-                const int32_t add_x = std::clamp(x + radius + 1, 0, w - 1);
-                const uint8_t* p_rem = src_row + static_cast<size_t>(rem_x) * 4u;
-                const uint8_t* p_add = src_row + static_cast<size_t>(add_x) * 4u;
-                sum_b += static_cast<int32_t>(p_add[0]) - static_cast<int32_t>(p_rem[0]);
-                sum_g += static_cast<int32_t>(p_add[1]) - static_cast<int32_t>(p_rem[1]);
-                sum_r += static_cast<int32_t>(p_add[2]) - static_cast<int32_t>(p_rem[2]);
-            }
-        }
-
-        // Vertical pass: tmp -> pixels
-        const size_t stride = static_cast<size_t>(width) * 4u;
-        for (int32_t x = 0; x < w; ++x) {
-            const size_t x_off = static_cast<size_t>(x) * 4u;
-            int32_t sum_b = 0;
-            int32_t sum_g = 0;
-            int32_t sum_r = 0;
-            for (int32_t k = -radius; k <= radius; ++k) {
-                const int32_t sy = std::clamp(k, 0, h - 1);
-                const uint8_t* p = tmp.data() + static_cast<size_t>(sy) * stride + x_off;
-                sum_b += p[0];
-                sum_g += p[1];
-                sum_r += p[2];
-            }
-            for (int32_t y = 0; y < h; ++y) {
-                uint8_t* out = pixels.data() + static_cast<size_t>(y) * stride + x_off;
-                out[0] = static_cast<uint8_t>((sum_b + half_win) / window);
-                out[1] = static_cast<uint8_t>((sum_g + half_win) / window);
-                out[2] = static_cast<uint8_t>((sum_r + half_win) / window);
-                out[3] = 255u;
-
-                const int32_t rem_y = std::clamp(y - radius, 0, h - 1);
-                const int32_t add_y = std::clamp(y + radius + 1, 0, h - 1);
-                const uint8_t* p_rem = tmp.data() + static_cast<size_t>(rem_y) * stride + x_off;
-                const uint8_t* p_add = tmp.data() + static_cast<size_t>(add_y) * stride + x_off;
-                sum_b += static_cast<int32_t>(p_add[0]) - static_cast<int32_t>(p_rem[0]);
-                sum_g += static_cast<int32_t>(p_add[1]) - static_cast<int32_t>(p_rem[1]);
-                sum_r += static_cast<int32_t>(p_add[2]) - static_cast<int32_t>(p_rem[2]);
-            }
-        }
-    }
-}
-
-[[nodiscard]] DecodedOverviewWallpapers DecodeOverviewWallpapersPbgra(
-    const std::wstring& path,
-    uint32_t thumb_w,
-    uint32_t thumb_h,
-    float radius_px) {
-    DecodedOverviewWallpapers out{};
-    if (path.empty() || thumb_w == 0u || thumb_h == 0u) {
-        return out;
-    }
-
-    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
-    if (FAILED(::CoCreateInstance(
-            CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
-        !factory) {
-        return out;
-    }
-    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(factory->CreateDecoderFromFilename(
-            path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) ||
-        !decoder) {
-        return out;
-    }
-    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(decoder->GetFrame(0, &frame)) || !frame) {
-        return out;
-    }
-    UINT src_w = 0, src_h = 0;
-    if (FAILED(frame->GetSize(&src_w, &src_h)) || src_w == 0 || src_h == 0) {
-        return out;
-    }
-
-    // 1. Sharp 16:9 center-cropped tile thumbnail for the bottom desktop strip
-    {
-        const double dst_ar = static_cast<double>(thumb_w) / static_cast<double>(thumb_h);
-        const double src_ar = static_cast<double>(src_w) / static_cast<double>(src_h);
-        WICRect crop{};
-        if (src_ar > dst_ar) {
-            const UINT crop_w = (std::max)(1u, static_cast<UINT>(std::lround(static_cast<double>(src_h) * dst_ar)));
-            crop.X = static_cast<INT>((src_w > crop_w) ? ((src_w - crop_w) / 2u) : 0u);
-            crop.Y = 0;
-            crop.Width = static_cast<INT>((std::min)(crop_w, src_w));
-            crop.Height = static_cast<INT>(src_h);
-        } else {
-            const UINT crop_h = (std::max)(1u, static_cast<UINT>(std::lround(static_cast<double>(src_w) / dst_ar)));
-            crop.X = 0;
-            crop.Y = static_cast<INT>((src_h > crop_h) ? ((src_h - crop_h) / 2u) : 0u);
-            crop.Width = static_cast<INT>(src_w);
-            crop.Height = static_cast<INT>((std::min)(crop_h, src_h));
-        }
-
-        Microsoft::WRL::ComPtr<IWICBitmapClipper> clipper;
-        Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
-        Microsoft::WRL::ComPtr<IWICFormatConverter> conv;
-        if (SUCCEEDED(factory->CreateBitmapClipper(&clipper)) && clipper &&
-            SUCCEEDED(clipper->Initialize(frame.Get(), &crop)) &&
-            SUCCEEDED(factory->CreateBitmapScaler(&scaler)) && scaler &&
-            SUCCEEDED(scaler->Initialize(clipper.Get(), thumb_w, thumb_h, WICBitmapInterpolationModeFant)) &&
-            SUCCEEDED(factory->CreateFormatConverter(&conv)) && conv &&
-            SUCCEEDED(conv->Initialize(
-                scaler.Get(),
-                GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                nullptr,
-                0.0,
-                WICBitmapPaletteTypeCustom))) {
-            const uint32_t stride = thumb_w * 4u;
-            std::vector<uint8_t> pixels(static_cast<size_t>(stride) * static_cast<size_t>(thumb_h));
-            if (SUCCEEDED(conv->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()), pixels.data()))) {
-                if (radius_px > 0.5f) {
-                    const float r = (std::min)(radius_px, static_cast<float>((std::min)(thumb_w, thumb_h)) * 0.5f);
-                    const uint32_t r_ceil = static_cast<uint32_t>(std::ceil(r)) + 1u;
-                    for (uint32_t y = 0; y < thumb_h; ++y) {
-                        const bool in_top = (y < r_ceil);
-                        const bool in_bot = (y + r_ceil >= thumb_h);
-                        if (!in_top && !in_bot) {
-                            continue;
-                        }
-                        const float cy = in_top ? r : (static_cast<float>(thumb_h) - r);
-                        const float dy = (static_cast<float>(y) + 0.5f) - cy;
-                        for (uint32_t x = 0; x < thumb_w; ++x) {
-                            const bool in_left = (x < r_ceil);
-                            const bool in_right = (x + r_ceil >= thumb_w);
-                            if (!in_left && !in_right) {
-                                continue;
-                            }
-                            const float cx = in_left ? r : (static_cast<float>(thumb_w) - r);
-                            const float dx = (static_cast<float>(x) + 0.5f) - cx;
-                            const float dist = std::sqrt(dx * dx + dy * dy);
-                            if (dist > r - 0.5f) {
-                                const float cov = std::clamp(r + 0.5f - dist, 0.0f, 1.0f);
-                                uint8_t* px = pixels.data() + (static_cast<size_t>(y) * thumb_w + x) * 4u;
-                                px[0] = static_cast<uint8_t>(std::lround(static_cast<float>(px[0]) * cov));
-                                px[1] = static_cast<uint8_t>(std::lround(static_cast<float>(px[1]) * cov));
-                                px[2] = static_cast<uint8_t>(std::lround(static_cast<float>(px[2]) * cov));
-                                px[3] = static_cast<uint8_t>(std::lround(static_cast<float>(px[3]) * cov));
-                            }
-                        }
-                    }
-                }
-                out.tile_pixels = std::move(pixels);
-                out.tile_w = thumb_w;
-                out.tile_h = thumb_h;
-            }
-        }
-    }
-
-    // 2. Opaque pre-blurred wallpaper backdrop (preserving native aspect ratio; drawn aspect-fill)
-    {
-        constexpr double kMaxBgLongEdge = 320.0;
-        const double long_edge = static_cast<double>((std::max)(src_w, src_h));
-        const double scale = (std::min)(1.0, kMaxBgLongEdge / (std::max)(1.0, long_edge));
-        const uint32_t bg_w = static_cast<uint32_t>((std::max)(16L, std::lround(static_cast<double>(src_w) * scale)));
-        const uint32_t bg_h = static_cast<uint32_t>((std::max)(16L, std::lround(static_cast<double>(src_h) * scale)));
-
-        Microsoft::WRL::ComPtr<IWICBitmapScaler> bg_scaler;
-        Microsoft::WRL::ComPtr<IWICFormatConverter> bg_conv;
-        if (SUCCEEDED(factory->CreateBitmapScaler(&bg_scaler)) && bg_scaler &&
-            SUCCEEDED(bg_scaler->Initialize(frame.Get(), bg_w, bg_h, WICBitmapInterpolationModeFant)) &&
-            SUCCEEDED(factory->CreateFormatConverter(&bg_conv)) && bg_conv &&
-            SUCCEEDED(bg_conv->Initialize(
-                bg_scaler.Get(),
-                GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                nullptr,
-                0.0,
-                WICBitmapPaletteTypeCustom))) {
-            const uint32_t stride = bg_w * 4u;
-            std::vector<uint8_t> bg_pixels(static_cast<size_t>(stride) * static_cast<size_t>(bg_h));
-            if (SUCCEEDED(bg_conv->CopyPixels(nullptr, stride, static_cast<UINT>(bg_pixels.size()), bg_pixels.data()))) {
-                for (size_t i = 3u; i < bg_pixels.size(); i += 4u) {
-                    bg_pixels[i] = 255u;
-                }
-                const int32_t blur_radius = std::clamp(
-                    static_cast<int32_t>(std::lround(static_cast<double>((std::max)(bg_w, bg_h)) / 28.0)),
-                    4,
-                    14);
-                ApplySeparableBoxBlurOpaquePbgra(bg_pixels, bg_w, bg_h, blur_radius, 3);
-                out.bg_pixels = std::move(bg_pixels);
-                out.bg_w = bg_w;
-                out.bg_h = bg_h;
-            }
-        }
-    }
-
-    return out;
 }
 
 } // namespace
@@ -296,9 +55,16 @@ bool WorkspaceOverviewWindow::Initialize(
                     Dismiss();
                 }
             });
+        wallpaper_thumb_sub_ = ctx_.eventBus->SubscribeScoped<events::DesktopWallpaperThumbUpdatedEvent>(
+            [this](const events::DesktopWallpaperThumbUpdatedEvent&) {
+                EnsureWallpaperThumbLoaded();
+                if (is_open_) {
+                    PaintFrame();
+                }
+            });
     }
-    // Pre-warm the ~460 KB decoded wallpaper + pre-blurred backdrop asynchronously at boot
-    // so the very first Win+Tab open paints immediately with zero blank/black tile pop-in.
+    // Bind to the shared resident DesktopWallpaperThumbCache (warmed by ThemeManager at boot)
+    // so Win+Tab opens immediately with zero blank tile pop-in and zero duplicate WIC decode.
     EnsureWallpaperThumbLoaded();
     return true;
 }
@@ -308,6 +74,7 @@ void WorkspaceOverviewWindow::Shutdown() noexcept {
         alive_token_->alive.store(false, std::memory_order_release);
         alive_token_.reset();
     }
+    wallpaper_thumb_sub_.Reset();
     dismiss_flyouts_sub_.Reset();
     Dismiss();
     rename_widget_host_.SetInvalidateCallback(nullptr);
@@ -317,6 +84,7 @@ void WorkspaceOverviewWindow::Shutdown() noexcept {
     rename_edit_box_.reset();
     rename_root_widget_.reset();
     icon_cache_.Clear();
+    shared_wallpaper_snap_.reset();
     wallpaper_thumb_bitmap_.Reset();
     wallpaper_thumb_pixels_.clear();
     wallpaper_thumb_pixels_.shrink_to_fit();
@@ -394,9 +162,11 @@ void WorkspaceOverviewWindow::OnDeviceLostRecovered() {
 void WorkspaceOverviewWindow::TrimResources() noexcept {
     icon_cache_.Clear();
     if (!is_open_) {
-        // Release the fullscreen swapchain VRAM, but keep the tiny (~460 KB) decoded wallpaper
-        // tile + pre-blurred backdrop bitmaps resident across idle trims (only released on
-        // wallpaper change, device lost, or shutdown) for instant zero-pop-in Win+Tab opens.
+        // Release the fullscreen swapchain and GPU wallpaper bitmaps (0 idle VRAM).
+        // CPU pixels stay warm in ThemeManager's shared DesktopWallpaperThumbCache and
+        // re-upload in <0.3 ms on the next Win+Tab open.
+        wallpaper_thumb_bitmap_.Reset();
+        wallpaper_bg_bitmap_.Reset();
         UnregisterAllDwmThumbnails();
         surface_.SuspendSurfaceResources();
     }
@@ -1044,16 +814,40 @@ void WorkspaceOverviewWindow::ComputeWorkspaceStripLayout() {
     const float avail_w = (std::max)(200.0f, strip_w - kOuterPadDip * 2.0f);
     const size_t ws_count = workspaces.size();
 
+    // Size virtual desktop preview cards to match the target monitor's actual orientation & aspect ratio.
+    bool is_portrait_mon = false;
+    float actual_aspect = 16.0f / 9.0f;
+    if (!target_bounds_px_.IsEmpty() && target_bounds_px_.Width() > 0 && target_bounds_px_.Height() > 0) {
+        const float mw = static_cast<float>(target_bounds_px_.Width());
+        const float mh = static_cast<float>(target_bounds_px_.Height());
+        is_portrait_mon = (mh > mw);
+        const float long_side = (std::max)(mw, mh);
+        const float short_side = (std::min)(mw, mh);
+        const float land_aspect = std::clamp(long_side / short_side, 1.25f, 2.40f);
+        actual_aspect = is_portrait_mon ? (1.0f / land_aspect) : land_aspect;
+    } else {
+        const auto orient = core::QueryMonitorOrientationAspect(target_monitor_);
+        is_portrait_mon = orient.is_portrait;
+        actual_aspect = orient.actual_aspect;
+    }
+
+    const float base_tile_h = is_portrait_mon ? 108.0f : kWsTileHeightDip;
+    const float base_tile_w = is_portrait_mon
+        ? std::clamp(std::round(base_tile_h * actual_aspect), 60.0f, 96.0f)
+        : std::clamp(std::round(base_tile_h * actual_aspect), 124.0f, 198.0f);
+    const float base_new_tile_w = is_portrait_mon ? (std::max)(base_tile_w, 72.0f) : base_tile_w;
+
     float total_inline_w = 0.0f;
     for (size_t i = 0; i < ws_tiles_.size(); ++i) {
-        total_inline_w += ws_tiles_[i].is_new_button ? kWsNewTileWidthDip : kWsTileWidthDip;
+        total_inline_w += ws_tiles_[i].is_new_button ? base_new_tile_w : base_tile_w;
         if (i > 0) {
             total_inline_w += kWsTileGapDip;
         }
     }
 
-    ws_strip_tile_w_dip_ = kWsTileWidthDip;
-    ws_strip_tile_h_dip_ = kWsTileHeightDip;
+    ws_strip_tile_w_dip_ = base_tile_w;
+    ws_strip_tile_h_dip_ = base_tile_h;
+    ws_strip_new_tile_w_dip_ = base_new_tile_w;
 
     const float block_h = kWsTileLabelHeightDip + kWsTileLabelGapDip + ws_strip_tile_h_dip_;
     ws_strip_label_y_dip_ = bottom_strip_rect_dip_.top +
@@ -1061,7 +855,7 @@ void WorkspaceOverviewWindow::ComputeWorkspaceStripLayout() {
     ws_strip_tile_y_dip_ = ws_strip_label_y_dip_ + kWsTileLabelHeightDip + kWsTileLabelGapDip;
 
     if (total_inline_w <= avail_w) {
-        // Fits comfortably without overflow: centered inline layout at full 16:9 scale.
+        // Fits comfortably without overflow: centered inline layout at true monitor aspect ratio.
         ws_strip_overflow_ = false;
         ws_strip_scroll_x_dip_ = 0.0f;
         ws_strip_max_scroll_x_dip_ = 0.0f;
@@ -1074,7 +868,7 @@ void WorkspaceOverviewWindow::ComputeWorkspaceStripLayout() {
 
         float cur_x = (std::max)(kOuterPadDip, std::floor((strip_w - total_inline_w) * 0.5f));
         for (auto& tile : ws_tiles_) {
-            const float tw = tile.is_new_button ? kWsNewTileWidthDip : ws_strip_tile_w_dip_;
+            const float tw = tile.is_new_button ? ws_strip_new_tile_w_dip_ : ws_strip_tile_w_dip_;
             tile.label_rect_dip = RectF::FromXYWH(cur_x, ws_strip_label_y_dip_, tw, kWsTileLabelHeightDip);
             tile.tile_rect_dip = RectF::FromXYWH(cur_x, ws_strip_tile_y_dip_, tw, ws_strip_tile_h_dip_);
             tile.close_btn_rect_dip = RectF::FromXYWH(
@@ -1087,10 +881,12 @@ void WorkspaceOverviewWindow::ComputeWorkspaceStripLayout() {
         return;
     }
 
-    // Overflow mode: horizontal scrollable viewport preserving full 16:9 desktop cards,
+    // Overflow mode: horizontal scrollable viewport preserving true monitor aspect desktop cards,
     // flanked by '<' and '>' scroll chevrons and an always-reachable pinned '+ New desktop' card.
     ws_strip_overflow_ = true;
-    const float pinned_new_w = (avail_w < 540.0f) ? 76.0f : kWsPinnedNewTileWidthDip;
+    const float pinned_new_w = is_portrait_mon
+        ? (std::min)(base_new_tile_w, (avail_w < 540.0f) ? 68.0f : 84.0f)
+        : ((avail_w < 540.0f) ? 76.0f : kWsPinnedNewTileWidthDip);
     const float right_edge = strip_w - kOuterPadDip;
 
     float right_btn_x = right_edge - kWsNavBtnWidthDip;
@@ -1123,12 +919,12 @@ void WorkspaceOverviewWindow::ComputeWorkspaceStripLayout() {
         bottom_strip_rect_dip_.bottom,
     };
 
-    // Preserve 16:9 aspect ratio even on ultra-narrow windows.
+    // Preserve monitor aspect ratio even on ultra-narrow windows.
     const float vp_w = ws_strip_viewport_dip_.Width();
-    if (vp_w < kWsTileWidthDip) {
-        const float uniform_scale = std::clamp(vp_w / kWsTileWidthDip, 0.55f, 1.0f);
-        ws_strip_tile_w_dip_ = std::floor(kWsTileWidthDip * uniform_scale);
-        ws_strip_tile_h_dip_ = std::floor(kWsTileHeightDip * uniform_scale);
+    if (vp_w < base_tile_w) {
+        const float uniform_scale = std::clamp(vp_w / base_tile_w, 0.55f, 1.0f);
+        ws_strip_tile_w_dip_ = std::floor(base_tile_w * uniform_scale);
+        ws_strip_tile_h_dip_ = std::floor(base_tile_h * uniform_scale);
         const float scaled_block_h = kWsTileLabelHeightDip + kWsTileLabelGapDip + ws_strip_tile_h_dip_;
         ws_strip_label_y_dip_ = bottom_strip_rect_dip_.top +
                                 std::floor((bottom_strip_rect_dip_.Height() - scaled_block_h) * 0.5f);
@@ -2421,9 +2217,32 @@ void WorkspaceOverviewWindow::EnsureWallpaperThumbLoaded() {
     std::wstring wp_path;
     ColorRgba fallback_col{0.12f, 0.14f, 0.20f, 1.0f};
 
-    const bool is_portrait_monitor = !target_bounds_px_.IsEmpty()
-        ? (target_bounds_px_.Height() > target_bounds_px_.Width())
-        : (::GetSystemMetrics(SM_CYSCREEN) > ::GetSystemMetrics(SM_CXSCREEN));
+    bool is_portrait_monitor = false;
+    float actual_aspect = 16.0f / 9.0f;
+    if (!target_bounds_px_.IsEmpty() && target_bounds_px_.Width() > 0 && target_bounds_px_.Height() > 0) {
+        const float mw = static_cast<float>(target_bounds_px_.Width());
+        const float mh = static_cast<float>(target_bounds_px_.Height());
+        is_portrait_monitor = (mh > mw);
+        const float long_side = (std::max)(mw, mh);
+        const float short_side = (std::min)(mw, mh);
+        const float land_aspect = std::clamp(long_side / short_side, 1.25f, 2.40f);
+        actual_aspect = is_portrait_monitor ? (1.0f / land_aspect) : land_aspect;
+    } else {
+        const auto orient = core::QueryMonitorOrientationAspect(target_monitor_);
+        is_portrait_monitor = orient.is_portrait;
+        actual_aspect = orient.actual_aspect;
+    }
+
+    const float tile_h_dip = is_portrait_monitor ? 108.0f : kWsTileHeightDip;
+    const float tile_w_dip = is_portrait_monitor
+        ? std::clamp(std::round(tile_h_dip * actual_aspect), 60.0f, 96.0f)
+        : std::clamp(std::round(tile_h_dip * actual_aspect), 124.0f, 198.0f);
+    const uint32_t target_w = std::max<uint32_t>(96u, static_cast<uint32_t>(std::lround(tile_w_dip * 2.0f)));
+    const uint32_t target_h = std::max<uint32_t>(96u, static_cast<uint32_t>(std::lround(tile_h_dip * 2.0f)));
+    constexpr float kTileRadiusPx = 16.0f;
+    wallpaper_thumb_target_w_ = target_w;
+    wallpaper_thumb_target_h_ = target_h;
+
     if (ctx_.configCenter != nullptr) {
         const auto theme_cfg = ctx_.configCenter->GetThemeConfig();
         wp_mode = theme_cfg.wallpaper.GetModeEnum();
@@ -2450,26 +2269,160 @@ void WorkspaceOverviewWindow::EnsureWallpaperThumbLoaded() {
     wallpaper_fallback_color_ = fallback_col;
 
     if (wp_mode == core::WallpaperMode::Solid || wp_path.empty()) {
+        ++wallpaper_thumb_seq_;
+        shared_wallpaper_snap_.reset();
         wallpaper_thumb_is_solid_ = true;
         wallpaper_thumb_loading_ = false;
         wallpaper_thumb_key_ = L"solid";
         wallpaper_thumb_bitmap_.Reset();
         wallpaper_thumb_pixels_.clear();
+        wallpaper_thumb_pixels_.shrink_to_fit();
         wallpaper_thumb_w_ = 0;
         wallpaper_thumb_h_ = 0;
         wallpaper_bg_bitmap_.Reset();
         wallpaper_bg_pixels_.clear();
+        wallpaper_bg_pixels_.shrink_to_fit();
         wallpaper_bg_w_ = 0;
         wallpaper_bg_h_ = 0;
         return;
     }
 
-    if (wallpaper_thumb_key_ == wp_path && !wallpaper_thumb_is_solid_ &&
+    const std::wstring desired_key = std::format(L"{}|{}x{}", wp_path, target_w, target_h);
+
+    // 1. Prefer the shared resident DesktopWallpaperThumbCache (zero private CPU copy, 0ms cold start).
+    if (ctx_.themeManager != nullptr) {
+        if (auto snap = ctx_.themeManager->GetDesktopWallpaperThumb();
+            snap && snap->mode == core::WallpaperMode::Image &&
+            ::_wcsicmp(snap->path.c_str(), wp_path.c_str()) == 0) {
+            if (snap->failed) {
+                ++wallpaper_thumb_seq_;
+                shared_wallpaper_snap_ = std::move(snap);
+                wallpaper_thumb_is_solid_ = true;
+                wallpaper_thumb_loading_ = false;
+                wallpaper_thumb_key_ = desired_key;
+                wallpaper_thumb_bitmap_.Reset();
+                wallpaper_thumb_pixels_.clear();
+                wallpaper_thumb_pixels_.shrink_to_fit();
+                wallpaper_thumb_w_ = 0;
+                wallpaper_thumb_h_ = 0;
+                wallpaper_bg_bitmap_.Reset();
+                wallpaper_bg_pixels_.clear();
+                wallpaper_bg_pixels_.shrink_to_fit();
+                wallpaper_bg_w_ = 0;
+                wallpaper_bg_h_ = 0;
+                return;
+            }
+            if (!snap->bg_pixels.empty()) {
+                const bool snap_changed =
+                    (shared_wallpaper_snap_ != snap) ||
+                    (::_wcsicmp(wallpaper_thumb_key_.c_str(), desired_key.c_str()) != 0) ||
+                    wallpaper_thumb_is_solid_;
+                const bool snap_orient_matches =
+                    !snap->main_pixels.empty() &&
+                    snap->main_w > 0u && snap->main_h > 0u &&
+                    ((snap->main_h > snap->main_w) == is_portrait_monitor);
+                const bool can_derive_tile_from_snap =
+                    (snap->fit_mode == core::WallpaperFitMode::Fill && snap_orient_matches);
+
+                if (can_derive_tile_from_snap) {
+                    if (!snap_changed && !wallpaper_thumb_loading_) {
+                        return;
+                    }
+                    ++wallpaper_thumb_seq_;
+                    shared_wallpaper_snap_ = std::move(snap);
+                    wallpaper_thumb_key_ = desired_key;
+                    wallpaper_thumb_is_solid_ = false;
+                    wallpaper_thumb_loading_ = false;
+                    wallpaper_thumb_bitmap_.Reset();
+                    wallpaper_bg_bitmap_.Reset();
+                    wallpaper_thumb_pixels_.clear();
+                    wallpaper_thumb_pixels_.shrink_to_fit();
+                    wallpaper_thumb_w_ = 0;
+                    wallpaper_thumb_h_ = 0;
+                    wallpaper_bg_pixels_.clear();
+                    wallpaper_bg_pixels_.shrink_to_fit();
+                    wallpaper_bg_w_ = 0;
+                    wallpaper_bg_h_ = 0;
+                    return;
+                }
+
+                // Non-Fill desktop mode or secondary monitor with opposite orientation:
+                // reuse shared blurred backdrop immediately, and decode only the monitor-aspect Fill tile.
+                if (shared_wallpaper_snap_ != snap) {
+                    shared_wallpaper_snap_ = snap;
+                    wallpaper_bg_bitmap_.Reset();
+                    wallpaper_bg_pixels_.clear();
+                    wallpaper_bg_pixels_.shrink_to_fit();
+                    wallpaper_bg_w_ = 0;
+                    wallpaper_bg_h_ = 0;
+                }
+                if (::_wcsicmp(wallpaper_thumb_key_.c_str(), desired_key.c_str()) == 0 &&
+                    !wallpaper_thumb_is_solid_ &&
+                    (!wallpaper_thumb_pixels_.empty() || wallpaper_thumb_loading_)) {
+                    return;
+                }
+
+                wallpaper_thumb_key_ = desired_key;
+                wallpaper_thumb_is_solid_ = false;
+                wallpaper_thumb_loading_ = true;
+                const uint64_t req_seq = ++wallpaper_thumb_seq_;
+                if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+                    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+                    auto* bus = ctx_.eventBus;
+                    ctx_.threadPool->SubmitMta(
+                        [this, weak_alive, bus, req_seq, path = wp_path, fallback_col, target_w, target_h]() {
+                            std::vector<uint8_t> tile = core::DecodeWallpaperThumbPbgra(
+                                path, target_w, target_h, core::WallpaperFitMode::Fill, fallback_col);
+                            if (!tile.empty()) {
+                                core::BakeRoundedCornersAndBezelPbgra(tile, target_w, target_h, kTileRadiusPx, false);
+                            }
+                            bus->PostCallbackToMainThread(
+                                [this, weak_alive, req_seq, target_w, target_h, tile = std::move(tile)]() mutable {
+                                    auto guard = weak_alive.lock();
+                                    if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                                        req_seq != wallpaper_thumb_seq_) {
+                                        return;
+                                    }
+                                    wallpaper_thumb_loading_ = false;
+                                    wallpaper_thumb_bitmap_.Reset();
+                                    if (!tile.empty()) {
+                                        wallpaper_thumb_pixels_ = std::move(tile);
+                                        wallpaper_thumb_w_ = target_w;
+                                        wallpaper_thumb_h_ = target_h;
+                                    } else {
+                                        wallpaper_thumb_pixels_.clear();
+                                        wallpaper_thumb_w_ = 0;
+                                        wallpaper_thumb_h_ = 0;
+                                    }
+                                    if (is_open_) {
+                                        PaintFrame();
+                                    }
+                                });
+                        });
+                }
+                return;
+            }
+        }
+
+        // If the shared cache is already decoding this exact wallpaper path & orientation, wait for
+        // DesktopWallpaperThumbUpdatedEvent instead of firing a duplicate WIC decode.
+        if (ctx_.themeManager->IsDesktopWallpaperThumbPendingForPathAndOrientation(wp_path, is_portrait_monitor)) {
+            wallpaper_thumb_key_ = desired_key;
+            wallpaper_thumb_is_solid_ = false;
+            wallpaper_thumb_loading_ = true;
+            return;
+        }
+    }
+
+    // 2. Fallback path (e.g. secondary monitor with different orientation/wallpaper than primary).
+    if (::_wcsicmp(wallpaper_thumb_key_.c_str(), desired_key.c_str()) == 0 &&
+        !wallpaper_thumb_is_solid_ &&
         ((!wallpaper_thumb_pixels_.empty() && !wallpaper_bg_pixels_.empty()) || wallpaper_thumb_loading_)) {
         return;
     }
 
-    wallpaper_thumb_key_ = wp_path;
+    shared_wallpaper_snap_.reset();
+    wallpaper_thumb_key_ = desired_key;
     wallpaper_thumb_is_solid_ = false;
     wallpaper_thumb_loading_ = true;
     const uint64_t req_seq = ++wallpaper_thumb_seq_;
@@ -2477,81 +2430,151 @@ void WorkspaceOverviewWindow::EnsureWallpaperThumbLoaded() {
     if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
         std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
         auto* bus = ctx_.eventBus;
-        ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq, path = wp_path]() {
-            constexpr uint32_t kThumbW = 320u;
-            constexpr uint32_t kThumbH = 180u;
-            DecodedOverviewWallpapers decoded =
-                DecodeOverviewWallpapersPbgra(path, kThumbW, kThumbH, 14.0f);
-            bus->PostCallbackToMainThread(
-                [this, weak_alive, req_seq, decoded = std::move(decoded)]() mutable {
-                    auto guard = weak_alive.lock();
-                    if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                        req_seq != wallpaper_thumb_seq_) {
-                        return;
-                    }
-                    wallpaper_thumb_loading_ = false;
-                    wallpaper_thumb_bitmap_.Reset();
-                    wallpaper_bg_bitmap_.Reset();
-                    if (!decoded.tile_pixels.empty()) {
-                        wallpaper_thumb_pixels_ = std::move(decoded.tile_pixels);
-                        wallpaper_thumb_w_ = decoded.tile_w;
-                        wallpaper_thumb_h_ = decoded.tile_h;
-                        wallpaper_bg_pixels_ = std::move(decoded.bg_pixels);
-                        wallpaper_bg_w_ = decoded.bg_w;
-                        wallpaper_bg_h_ = decoded.bg_h;
-                    } else {
-                        wallpaper_thumb_is_solid_ = true;
-                        wallpaper_thumb_pixels_.clear();
-                        wallpaper_thumb_w_ = 0;
-                        wallpaper_thumb_h_ = 0;
-                        wallpaper_bg_pixels_.clear();
-                        wallpaper_bg_w_ = 0;
-                        wallpaper_bg_h_ = 0;
-                    }
-                    if (is_open_) {
-                        PaintFrame();
-                    }
-                });
-        });
+        ctx_.threadPool->SubmitMta(
+            [this, weak_alive, bus, req_seq, path = wp_path, fallback_col, target_w, target_h]() {
+                std::vector<uint8_t> tile_pixels;
+                std::vector<uint8_t> bg_pixels;
+                uint32_t bg_w = 0u;
+                uint32_t bg_h = 0u;
+                const bool ok = core::DecodeWallpaperThumbAndBackdropPbgra(
+                    path,
+                    target_w,
+                    target_h,
+                    core::WallpaperFitMode::Fill,
+                    fallback_col,
+                    &tile_pixels,
+                    &bg_pixels,
+                    &bg_w,
+                    &bg_h);
+                if (ok && !tile_pixels.empty()) {
+                    core::BakeRoundedCornersAndBezelPbgra(tile_pixels, target_w, target_h, kTileRadiusPx, false);
+                } else {
+                    tile_pixels.clear();
+                    bg_pixels.clear();
+                    bg_w = 0u;
+                    bg_h = 0u;
+                }
+                bus->PostCallbackToMainThread(
+                    [this,
+                     weak_alive,
+                     req_seq,
+                     target_w,
+                     target_h,
+                     tile_pixels = std::move(tile_pixels),
+                     bg_pixels = std::move(bg_pixels),
+                     bg_w,
+                     bg_h]() mutable {
+                        auto guard = weak_alive.lock();
+                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                            req_seq != wallpaper_thumb_seq_) {
+                            return;
+                        }
+                        wallpaper_thumb_loading_ = false;
+                        wallpaper_thumb_bitmap_.Reset();
+                        wallpaper_bg_bitmap_.Reset();
+                        if (!tile_pixels.empty()) {
+                            wallpaper_thumb_pixels_ = std::move(tile_pixels);
+                            wallpaper_thumb_w_ = target_w;
+                            wallpaper_thumb_h_ = target_h;
+                            wallpaper_bg_pixels_ = std::move(bg_pixels);
+                            wallpaper_bg_w_ = bg_w;
+                            wallpaper_bg_h_ = bg_h;
+                        } else {
+                            wallpaper_thumb_is_solid_ = true;
+                            wallpaper_thumb_pixels_.clear();
+                            wallpaper_thumb_w_ = 0;
+                            wallpaper_thumb_h_ = 0;
+                            wallpaper_bg_pixels_.clear();
+                            wallpaper_bg_w_ = 0;
+                            wallpaper_bg_h_ = 0;
+                        }
+                        if (is_open_) {
+                            PaintFrame();
+                        }
+                    });
+            });
     }
 }
 
 ID2D1Bitmap1* WorkspaceOverviewWindow::ResolveWallpaperThumbBitmap() {
-    if (wallpaper_thumb_is_solid_ || wallpaper_thumb_pixels_.empty() ||
-        wallpaper_thumb_w_ == 0u || wallpaper_thumb_h_ == 0u || !ctx_.renderEngine) {
+    if (wallpaper_thumb_is_solid_ || !ctx_.renderEngine) {
         return nullptr;
     }
     if (wallpaper_thumb_bitmap_) {
         return wallpaper_thumb_bitmap_.Get();
     }
-    auto res = ctx_.renderEngine->CreateBitmapFromMemory(
-        wallpaper_thumb_w_,
-        wallpaper_thumb_h_,
-        wallpaper_thumb_w_ * 4u,
-        wallpaper_thumb_pixels_.data());
-    if (res.IsOk()) {
-        wallpaper_thumb_bitmap_ = res.Value();
-        return wallpaper_thumb_bitmap_.Get();
+    if (!wallpaper_thumb_pixels_.empty() && wallpaper_thumb_w_ > 0u && wallpaper_thumb_h_ > 0u) {
+        auto res = ctx_.renderEngine->CreateBitmapFromMemory(
+            wallpaper_thumb_w_,
+            wallpaper_thumb_h_,
+            wallpaper_thumb_w_ * 4u,
+            wallpaper_thumb_pixels_.data());
+        if (res.IsOk()) {
+            wallpaper_thumb_bitmap_ = res.Value();
+            return wallpaper_thumb_bitmap_.Get();
+        }
+        return nullptr;
+    }
+    if (shared_wallpaper_snap_ &&
+        !shared_wallpaper_snap_->failed &&
+        shared_wallpaper_snap_->fit_mode == core::WallpaperFitMode::Fill &&
+        !shared_wallpaper_snap_->main_pixels.empty() &&
+        shared_wallpaper_snap_->main_w > 0u &&
+        shared_wallpaper_snap_->main_h > 0u) {
+        const uint32_t dst_w = (wallpaper_thumb_target_w_ > 0u) ? wallpaper_thumb_target_w_ : 320u;
+        const uint32_t dst_h = (wallpaper_thumb_target_h_ > 0u) ? wallpaper_thumb_target_h_ : 180u;
+        std::vector<uint8_t> tile = core::CropAndScalePbgra(
+            shared_wallpaper_snap_->main_pixels,
+            shared_wallpaper_snap_->main_w,
+            shared_wallpaper_snap_->main_h,
+            dst_w,
+            dst_h);
+        if (!tile.empty()) {
+            core::BakeRoundedCornersAndBezelPbgra(tile, dst_w, dst_h, 16.0f, false);
+            auto res = ctx_.renderEngine->CreateBitmapFromMemory(
+                dst_w, dst_h, dst_w * 4u, tile.data());
+            if (res.IsOk()) {
+                wallpaper_thumb_bitmap_ = res.Value();
+                return wallpaper_thumb_bitmap_.Get();
+            }
+        }
     }
     return nullptr;
 }
 
 ID2D1Bitmap1* WorkspaceOverviewWindow::ResolveWallpaperBgBitmap() {
-    if (wallpaper_thumb_is_solid_ || wallpaper_bg_pixels_.empty() ||
-        wallpaper_bg_w_ == 0u || wallpaper_bg_h_ == 0u || !ctx_.renderEngine) {
+    if (wallpaper_thumb_is_solid_ || !ctx_.renderEngine) {
         return nullptr;
     }
     if (wallpaper_bg_bitmap_) {
         return wallpaper_bg_bitmap_.Get();
     }
-    auto res = ctx_.renderEngine->CreateBitmapFromMemory(
-        wallpaper_bg_w_,
-        wallpaper_bg_h_,
-        wallpaper_bg_w_ * 4u,
-        wallpaper_bg_pixels_.data());
-    if (res.IsOk()) {
-        wallpaper_bg_bitmap_ = res.Value();
-        return wallpaper_bg_bitmap_.Get();
+    if (shared_wallpaper_snap_ &&
+        !shared_wallpaper_snap_->failed &&
+        !shared_wallpaper_snap_->bg_pixels.empty() &&
+        shared_wallpaper_snap_->bg_w > 0u &&
+        shared_wallpaper_snap_->bg_h > 0u) {
+        auto res = ctx_.renderEngine->CreateBitmapFromMemory(
+            shared_wallpaper_snap_->bg_w,
+            shared_wallpaper_snap_->bg_h,
+            shared_wallpaper_snap_->bg_w * 4u,
+            shared_wallpaper_snap_->bg_pixels.data());
+        if (res.IsOk()) {
+            wallpaper_bg_bitmap_ = res.Value();
+            return wallpaper_bg_bitmap_.Get();
+        }
+        return nullptr;
+    }
+    if (!wallpaper_bg_pixels_.empty() && wallpaper_bg_w_ > 0u && wallpaper_bg_h_ > 0u) {
+        auto res = ctx_.renderEngine->CreateBitmapFromMemory(
+            wallpaper_bg_w_,
+            wallpaper_bg_h_,
+            wallpaper_bg_w_ * 4u,
+            wallpaper_bg_pixels_.data());
+        if (res.IsOk()) {
+            wallpaper_bg_bitmap_ = res.Value();
+            return wallpaper_bg_bitmap_.Get();
+        }
     }
     return nullptr;
 }

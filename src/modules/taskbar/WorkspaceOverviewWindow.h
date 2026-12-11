@@ -5,6 +5,7 @@
 #include "core/bus/EventBus.h"
 #include "core/bus/IShellModule.h"
 #include "core/render/SwapChainSurface.h"
+#include "core/render/WallpaperThumbCache.h"
 #include "WindowCardHelpers.h"
 #include "WindowTracker.h"
 #include "WorkspaceManager.h"
@@ -202,13 +203,15 @@ private:
     WorkspaceManager* workspace_manager_ = nullptr;
     ThumbnailPeekFlyout* thumbnail_peek_flyout_ = nullptr;
     EventBus::ScopedSubscription dismiss_flyouts_sub_;
+    EventBus::ScopedSubscription wallpaper_thumb_sub_;
 
     core::SwapChainSurface surface_;
     std::shared_ptr<AsyncLifetime> alive_token_;
     WindowCardIconCache icon_cache_;
 
-    // Async-decoded wallpaper cache: sharp rounded tile thumb (bottom strip) +
-    // opaque pre-blurred fullscreen backdrop (authentic Win11/macOS Task View style).
+    // Wallpaper cache: prefers shared resident DesktopWallpaperThumbCache (zero private CPU copy);
+    // private pixel vectors are populated only for fallback paths (e.g. custom portrait wallpaper or non-Fill tile).
+    std::shared_ptr<const core::CachedDesktopWallpaperThumb> shared_wallpaper_snap_;
     std::wstring wallpaper_thumb_key_;
     bool wallpaper_thumb_is_solid_ = false;
     bool wallpaper_thumb_loading_ = false;
@@ -217,6 +220,8 @@ private:
     std::vector<uint8_t> wallpaper_thumb_pixels_;
     uint32_t wallpaper_thumb_w_ = 0;
     uint32_t wallpaper_thumb_h_ = 0;
+    uint32_t wallpaper_thumb_target_w_ = 0;
+    uint32_t wallpaper_thumb_target_h_ = 0;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> wallpaper_thumb_bitmap_;
     std::vector<uint8_t> wallpaper_bg_pixels_;
     uint32_t wallpaper_bg_w_ = 0;
@@ -257,6 +262,7 @@ private:
     bool ws_strip_overflow_ = false;
     float ws_strip_tile_w_dip_ = kWsTileWidthDip;
     float ws_strip_tile_h_dip_ = kWsTileHeightDip;
+    float ws_strip_new_tile_w_dip_ = kWsNewTileWidthDip;
     float ws_strip_label_y_dip_ = 0.0f;
     float ws_strip_tile_y_dip_ = 0.0f;
     float ws_strip_scroll_x_dip_ = 0.0f;

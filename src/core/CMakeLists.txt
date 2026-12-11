@@ -23,6 +23,8 @@ add_library(LiteShell.Core STATIC
     render/BrushAndFontCache.cpp
     render/TextureResourcePool.h
     render/TextureResourcePool.cpp
+    render/WallpaperThumbCache.h
+    render/WallpaperThumbCache.cpp
 )
 
 target_compile_features(LiteShell.Core PUBLIC cxx_std_20)

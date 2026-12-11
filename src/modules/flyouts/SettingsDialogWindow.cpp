@@ -22,25 +22,7 @@ namespace {
 
 inline constexpr wchar_t kSettingsWindowClass[] = L"LiteShell_SettingsWnd";
 constexpr wchar_t kUninstallDialogWindowClass[] = L"LiteShell_UninstallDialogWnd";
-
-[[nodiscard]] float QueryMonitorLandscapeAspect(HMONITOR monitor) noexcept {
-    HMONITOR target = monitor;
-    if (target == nullptr) {
-        target = ::MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    }
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (target != nullptr && ::GetMonitorInfoW(target, &mi) != FALSE) {
-        const int w = std::abs(mi.rcMonitor.right - mi.rcMonitor.left);
-        const int h = std::abs(mi.rcMonitor.bottom - mi.rcMonitor.top);
-        if (w > 0 && h > 0) {
-            const float long_side = static_cast<float>((std::max)(w, h));
-            const float short_side = static_cast<float>((std::min)(w, h));
-            return std::clamp(long_side / short_side, 1.25f, 2.40f);
-        }
-    }
-    return 16.0f / 9.0f;
-}
+constexpr float kRecentThumbRadiusPx = 10.0f;
 
 struct WallpaperPreviewLayout {
     float row_height_dip = 144.0f;
@@ -61,36 +43,42 @@ struct WallpaperPreviewLayout {
 [[nodiscard]] WallpaperPreviewLayout ComputeWallpaperPreviewLayout(
     float card_left,
     float card_right,
-    float landscape_aspect,
-    bool has_portrait,
+    float primary_aspect_raw,
+    bool has_secondary,
     float desired_btn_w) noexcept {
     WallpaperPreviewLayout out{};
     const float card_w = (std::max)(220.0f, card_right - card_left);
     const float inner_w = (std::max)(180.0f, card_w - 28.0f);
-    const float aspect = std::clamp(landscape_aspect, 1.25f, 2.40f);
-    const float portrait_aspect = 1.0f / aspect;
+    const bool primary_is_portrait = (primary_aspect_raw < 1.0f);
+    const float primary_aspect = primary_is_portrait
+        ? std::clamp(primary_aspect_raw, 1.0f / 2.40f, 1.0f / 1.25f)
+        : std::clamp(primary_aspect_raw, 1.25f, 2.40f);
+    const float secondary_aspect = 1.0f / primary_aspect;
 
     out.btn_h = 30.0f;
     out.btn_w = std::clamp(desired_btn_w, 96.0f, (std::max)(112.0f, inner_w * 0.34f));
 
     const float gap_before_btn = 16.0f;
-    const float port_gap = has_portrait ? 10.0f : 0.0f;
+    const float sec_gap = has_secondary ? 10.0f : 0.0f;
     const float avail_preview_w = (std::max)(120.0f, inner_w - out.btn_w - gap_before_btn);
-    const float desired_h = std::clamp(114.0f + (card_w - 480.0f) * 0.10f, 110.0f, 154.0f);
-    const float total_aspect = has_portrait ? (aspect + portrait_aspect) : aspect;
-    const float max_h_for_w = (avail_preview_w - port_gap) / total_aspect;
-    const float preview_h = std::round(std::clamp((std::min)(desired_h, max_h_for_w), 74.0f, 154.0f));
+    const float max_h_cap = primary_is_portrait ? 164.0f : 154.0f;
+    const float desired_h = primary_is_portrait
+        ? std::clamp(132.0f + (card_w - 480.0f) * 0.08f, 126.0f, max_h_cap)
+        : std::clamp(114.0f + (card_w - 480.0f) * 0.10f, 110.0f, max_h_cap);
+    const float total_aspect = has_secondary ? (primary_aspect + secondary_aspect) : primary_aspect;
+    const float max_h_for_w = (avail_preview_w - sec_gap) / total_aspect;
+    const float preview_h = std::round(std::clamp((std::min)(desired_h, max_h_for_w), 74.0f, max_h_cap));
 
     out.main_h = preview_h;
-    out.main_w = std::round(preview_h * aspect);
+    out.main_w = std::round(preview_h * primary_aspect);
     out.main_x = card_left + 14.0f;
     out.main_y_rel = 12.0f;
 
-    out.show_portrait = has_portrait;
-    if (has_portrait) {
+    out.show_portrait = has_secondary;
+    if (has_secondary) {
         out.port_h = preview_h;
-        out.port_w = std::round(preview_h * portrait_aspect);
-        out.port_x = out.main_x + out.main_w + port_gap;
+        out.port_w = std::round(preview_h * secondary_aspect);
+        out.port_x = out.main_x + out.main_w + sec_gap;
     }
 
     out.row_height_dip = preview_h + 24.0f;
@@ -99,267 +87,78 @@ struct WallpaperPreviewLayout {
     return out;
 }
 
-// Decodes an image file via WIC according to WallpaperFitMode and bakes 4x4 supersampled
-// rounded corners + subtle 1px translucent bezel directly into premultiplied BGRA pixels
-// so D2D renders a pure textured quad with zero curve VB overhead on Adreno.
-[[nodiscard]] std::vector<uint8_t> DecodeRoundedWallpaperThumbPbgra(
-    const std::wstring& path,
-    uint32_t thumb_w,
-    uint32_t thumb_h,
-    float radius_px,
-    core::WallpaperFitMode fit_mode = core::WallpaperFitMode::Fill,
-    ColorRgba bg_color = ColorRgba::FromHex("#1E1E2E")) {
-    std::vector<uint8_t> pixels;
-    if (path.empty() || thumb_w == 0u || thumb_h == 0u) {
-        return pixels;
-    }
+struct AboutHeroThumbSizeDip {
+    float row_h = 72.0f;
+    float thumb_w = 112.0f;
+    float thumb_h = 63.0f;
+};
 
-    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
-    if (FAILED(::CoCreateInstance(
-            CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
-        !factory) {
-        return pixels;
-    }
-    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(factory->CreateDecoderFromFilename(
-            path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) ||
-        !decoder) {
-        return pixels;
-    }
-    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(decoder->GetFrame(0, &frame)) || !frame) {
-        return pixels;
-    }
-    UINT src_w = 0, src_h = 0;
-    if (FAILED(frame->GetSize(&src_w, &src_h)) || src_w == 0 || src_h == 0) {
-        return pixels;
-    }
-
-    const uint32_t stride = thumb_w * 4u;
-    pixels.resize(static_cast<size_t>(stride) * static_cast<size_t>(thumb_h));
-
-    auto fill_canvas_solid = [&]() {
-        const uint8_t b = static_cast<uint8_t>(std::clamp(std::lround(bg_color.b * 255.0f), 0L, 255L));
-        const uint8_t g = static_cast<uint8_t>(std::clamp(std::lround(bg_color.g * 255.0f), 0L, 255L));
-        const uint8_t r = static_cast<uint8_t>(std::clamp(std::lround(bg_color.r * 255.0f), 0L, 255L));
-        for (size_t i = 0; i < pixels.size(); i += 4u) {
-            pixels[i + 0u] = b;
-            pixels[i + 1u] = g;
-            pixels[i + 2u] = r;
-            pixels[i + 3u] = 255u;
-        }
-    };
-
-    auto decode_scaled_source = [&](IWICBitmapSource* src, UINT dst_w, UINT dst_h, std::vector<uint8_t>& out_buf) -> bool {
-        Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
-        if (FAILED(factory->CreateBitmapScaler(&scaler)) || !scaler ||
-            FAILED(scaler->Initialize(src, dst_w, dst_h, WICBitmapInterpolationModeFant))) {
-            return false;
-        }
-        Microsoft::WRL::ComPtr<IWICFormatConverter> conv;
-        if (FAILED(factory->CreateFormatConverter(&conv)) || !conv ||
-            FAILED(conv->Initialize(
-                scaler.Get(),
-                GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                nullptr,
-                0.0,
-                WICBitmapPaletteTypeCustom))) {
-            return false;
-        }
-        const uint32_t s_stride = dst_w * 4u;
-        out_buf.resize(static_cast<size_t>(s_stride) * static_cast<size_t>(dst_h));
-        return SUCCEEDED(conv->CopyPixels(nullptr, s_stride, static_cast<UINT>(out_buf.size()), out_buf.data()));
-    };
-
-    const double sx = static_cast<double>(thumb_w) / static_cast<double>(src_w);
-    const double sy = static_cast<double>(thumb_h) / static_cast<double>(src_h);
-
-    if (fit_mode == core::WallpaperFitMode::Stretch) {
-        if (!decode_scaled_source(frame.Get(), thumb_w, thumb_h, pixels)) {
-            pixels.clear();
-            return pixels;
-        }
-    } else if (fit_mode == core::WallpaperFitMode::Fit) {
-        fill_canvas_solid();
-        const double scale = (std::min)(sx, sy);
-        const UINT draw_w = std::clamp<UINT>(static_cast<UINT>(std::lround(static_cast<double>(src_w) * scale)), 1u, thumb_w);
-        const UINT draw_h = std::clamp<UINT>(static_cast<UINT>(std::lround(static_cast<double>(src_h) * scale)), 1u, thumb_h);
-        std::vector<uint8_t> sub;
-        if (!decode_scaled_source(frame.Get(), draw_w, draw_h, sub)) {
-            pixels.clear();
-            return pixels;
-        }
-        const uint32_t ox = (thumb_w - draw_w) / 2u;
-        const uint32_t oy = (thumb_h - draw_h) / 2u;
-        for (uint32_t y = 0; y < draw_h; ++y) {
-            std::memcpy(
-                pixels.data() + (static_cast<size_t>(oy + y) * thumb_w + ox) * 4u,
-                sub.data() + (static_cast<size_t>(y) * draw_w) * 4u,
-                static_cast<size_t>(draw_w) * 4u);
-        }
-    } else if (fit_mode == core::WallpaperFitMode::Center) {
-        fill_canvas_solid();
-        // Represent a nominal 1920x1080 desktop scaled to thumb size so Center accurately conveys proportion
-        const double desk_scale = static_cast<double>(thumb_h) / 1080.0;
-        const UINT scaled_w = std::max<UINT>(1u, static_cast<UINT>(std::lround(static_cast<double>(src_w) * desk_scale)));
-        const UINT scaled_h = std::max<UINT>(1u, static_cast<UINT>(std::lround(static_cast<double>(src_h) * desk_scale)));
-        std::vector<uint8_t> sub;
-        if (!decode_scaled_source(frame.Get(), scaled_w, scaled_h, sub)) {
-            pixels.clear();
-            return pixels;
-        }
-        const int dst_ox = (static_cast<int>(thumb_w) - static_cast<int>(scaled_w)) / 2;
-        const int dst_oy = (static_cast<int>(thumb_h) - static_cast<int>(scaled_h)) / 2;
-        const int copy_x0 = (std::max)(0, dst_ox);
-        const int copy_y0 = (std::max)(0, dst_oy);
-        const int copy_x1 = (std::min)(static_cast<int>(thumb_w), dst_ox + static_cast<int>(scaled_w));
-        const int copy_y1 = (std::min)(static_cast<int>(thumb_h), dst_oy + static_cast<int>(scaled_h));
-        if (copy_x1 > copy_x0 && copy_y1 > copy_y0) {
-            const uint32_t copy_w = static_cast<uint32_t>(copy_x1 - copy_x0);
-            for (int y = copy_y0; y < copy_y1; ++y) {
-                const uint32_t src_y = static_cast<uint32_t>(y - dst_oy);
-                const uint32_t src_x = static_cast<uint32_t>(copy_x0 - dst_ox);
-                std::memcpy(
-                    pixels.data() + (static_cast<size_t>(y) * thumb_w + static_cast<size_t>(copy_x0)) * 4u,
-                    sub.data() + (static_cast<size_t>(src_y) * scaled_w + src_x) * 4u,
-                    static_cast<size_t>(copy_w) * 4u);
-            }
-        }
-    } else if (fit_mode == core::WallpaperFitMode::Tile) {
-        const double desk_scale = static_cast<double>(thumb_h) / 1080.0;
-        const UINT tile_w = std::clamp<UINT>(
-            static_cast<UINT>(std::lround(static_cast<double>(src_w) * desk_scale)),
-            16u,
-            std::max<UINT>(16u, thumb_w / 2u));
-        const UINT tile_h = std::clamp<UINT>(
-            static_cast<UINT>(std::lround(static_cast<double>(src_h) * desk_scale)),
-            16u,
-            std::max<UINT>(16u, thumb_h / 2u));
-        std::vector<uint8_t> tile;
-        if (!decode_scaled_source(frame.Get(), tile_w, tile_h, tile)) {
-            pixels.clear();
-            return pixels;
-        }
-        for (uint32_t y = 0; y < thumb_h; ++y) {
-            const uint32_t ty = y % tile_h;
-            uint32_t x = 0;
-            while (x < thumb_w) {
-                const uint32_t chunk = (std::min)(tile_w, thumb_w - x);
-                std::memcpy(
-                    pixels.data() + (static_cast<size_t>(y) * thumb_w + x) * 4u,
-                    tile.data() + (static_cast<size_t>(ty) * tile_w) * 4u,
-                    static_cast<size_t>(chunk) * 4u);
-                x += chunk;
-            }
-        }
+[[nodiscard]] AboutHeroThumbSizeDip ComputeAboutHeroThumbSizeDip(
+    const core::MonitorOrientationAspect& orient) noexcept {
+    AboutHeroThumbSizeDip out{};
+    if (orient.is_portrait) {
+        out.row_h = 100.0f;
+        out.thumb_h = 92.0f;
+        out.thumb_w = std::clamp(std::round(out.thumb_h * orient.actual_aspect), 52.0f, 82.0f);
     } else {
-        // Fill (default): center-cover crop
-        const double scale = (std::max)(sx, sy);
-        const UINT scaled_w = (std::max)(thumb_w, static_cast<UINT>(std::lround(static_cast<double>(src_w) * scale)));
-        const UINT scaled_h = (std::max)(thumb_h, static_cast<UINT>(std::lround(static_cast<double>(src_h) * scale)));
-
-        Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
-        if (FAILED(factory->CreateBitmapScaler(&scaler)) || !scaler ||
-            FAILED(scaler->Initialize(frame.Get(), scaled_w, scaled_h, WICBitmapInterpolationModeFant))) {
-            pixels.clear();
-            return pixels;
-        }
-
-        Microsoft::WRL::ComPtr<IWICBitmapClipper> clipper;
-        WICRect crop{};
-        crop.X = static_cast<INT>((scaled_w - thumb_w) / 2u);
-        crop.Y = static_cast<INT>((scaled_h - thumb_h) / 2u);
-        crop.Width = static_cast<INT>(thumb_w);
-        crop.Height = static_cast<INT>(thumb_h);
-        if (FAILED(factory->CreateBitmapClipper(&clipper)) || !clipper ||
-            FAILED(clipper->Initialize(scaler.Get(), &crop))) {
-            pixels.clear();
-            return pixels;
-        }
-
-        Microsoft::WRL::ComPtr<IWICFormatConverter> conv;
-        if (FAILED(factory->CreateFormatConverter(&conv)) || !conv ||
-            FAILED(conv->Initialize(
-                clipper.Get(),
-                GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                nullptr,
-                0.0,
-                WICBitmapPaletteTypeCustom))) {
-            pixels.clear();
-            return pixels;
-        }
-
-        if (FAILED(conv->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()), pixels.data()))) {
-            pixels.clear();
-            return pixels;
-        }
+        out.row_h = 72.0f;
+        out.thumb_h = 63.0f;
+        out.thumb_w = std::clamp(std::round(out.thumb_h * orient.actual_aspect), 72.0f, 128.0f);
     }
-
-    const float r = std::clamp(radius_px, 0.0f, static_cast<float>((std::min)(thumb_w, thumb_h)) * 0.5f);
-    const float r2 = r * r;
-    const uint32_t margin = static_cast<uint32_t>(std::ceil(r)) + 1u;
-    const float wf = static_cast<float>(thumb_w);
-    const float hf = static_cast<float>(thumb_h);
-    for (uint32_t py = 0; py < thumb_h; ++py) {
-        const bool near_y = (py < margin || py >= thumb_h - margin);
-        for (uint32_t px = 0; px < thumb_w; ++px) {
-            uint8_t* p = pixels.data() + (static_cast<size_t>(py) * thumb_w + px) * 4u;
-            const bool near_x = (px < margin || px >= thumb_w - margin);
-            float cov = 1.0f;
-            if (r > 0.5f && near_x && near_y) {
-                int hits = 0;
-                for (int sy_i = 0; sy_i < 4; ++sy_i) {
-                    const float y_s = static_cast<float>(py) + (static_cast<float>(sy_i) + 0.5f) * 0.25f;
-                    const float dy = (y_s < r) ? (y_s - r) : ((y_s > hf - r) ? (y_s - (hf - r)) : 0.0f);
-                    for (int sx_i = 0; sx_i < 4; ++sx_i) {
-                        const float x_s = static_cast<float>(px) + (static_cast<float>(sx_i) + 0.5f) * 0.25f;
-                        const float dx = (x_s < r) ? (x_s - r) : ((x_s > wf - r) ? (x_s - (wf - r)) : 0.0f);
-                        if (dx == 0.0f || dy == 0.0f || (dx * dx + dy * dy <= r2)) {
-                            ++hits;
-                        }
-                    }
-                }
-                cov = static_cast<float>(hits) * (1.0f / 16.0f);
-                if (hits == 0) {
-                    p[0] = p[1] = p[2] = p[3] = 0;
-                    continue;
-                }
-            }
-            bool on_edge = (px == 0u || py == 0u || px + 1u == thumb_w || py + 1u == thumb_h);
-            if (!on_edge && r > 0.5f && near_x && near_y) {
-                const float cx = (px < margin) ? r : (wf - r);
-                const float cy = (py < margin) ? r : (hf - r);
-                const float dx = (static_cast<float>(px) + 0.5f) - cx;
-                const float dy = (static_cast<float>(py) + 0.5f) - cy;
-                const float d2 = dx * dx + dy * dy;
-                if (d2 >= (r - 1.5f) * (r - 1.5f) && d2 <= r2) {
-                    on_edge = true;
-                }
-            }
-            if (on_edge) {
-                p[0] = static_cast<uint8_t>(std::min<int>(255, static_cast<int>(p[0] * 0.84f + 255.0f * 0.16f)));
-                p[1] = static_cast<uint8_t>(std::min<int>(255, static_cast<int>(p[1] * 0.84f + 255.0f * 0.16f)));
-                p[2] = static_cast<uint8_t>(std::min<int>(255, static_cast<int>(p[2] * 0.84f + 255.0f * 0.16f)));
-            }
-            if (cov < 0.999f) {
-                p[0] = static_cast<uint8_t>(std::lround(static_cast<float>(p[0]) * cov));
-                p[1] = static_cast<uint8_t>(std::lround(static_cast<float>(p[1]) * cov));
-                p[2] = static_cast<uint8_t>(std::lround(static_cast<float>(p[2]) * cov));
-                p[3] = static_cast<uint8_t>(std::lround(static_cast<float>(p[3]) * cov));
-            }
-        }
-    }
-    return pixels;
+    return out;
 }
 
-[[nodiscard]] std::wstring ExtractWallpaperDisplayName(std::wstring_view full_path) {
-    if (full_path.empty()) {
-        return {};
+void RecordPortraitHistoryEntry(std::vector<std::wstring>& history, const std::wstring& path) {
+    if (path.empty()) {
+        return;
     }
-    const size_t slash = full_path.find_last_of(L"\\/");
-    return std::wstring(slash == std::wstring_view::npos ? full_path : full_path.substr(slash + 1u));
+    std::vector<std::wstring> next;
+    next.reserve(5);
+    next.push_back(path);
+    for (const auto& existing : history) {
+        if (next.size() >= 5u) {
+            break;
+        }
+        if (existing.empty() || ::_wcsicmp(existing.c_str(), path.c_str()) == 0) {
+            continue;
+        }
+        next.push_back(existing);
+    }
+    history = std::move(next);
+}
+
+template <typename AppendFn>
+void AppendBuiltinDesktopWallpapers(AppendFn&& append_fn) {
+    wchar_t win_dir[MAX_PATH]{};
+    const UINT len = ::GetWindowsDirectoryW(win_dir, static_cast<UINT>(std::size(win_dir)));
+    if (len == 0u || len >= std::size(win_dir)) {
+        return;
+    }
+    const std::wstring root(win_dir, len);
+    static constexpr std::array<const wchar_t*, 6> kBuiltinRelPaths = {
+        L"\\Web\\Wallpaper\\Windows\\img0.jpg",
+        L"\\Web\\Wallpaper\\Windows\\img19.jpg",
+        L"\\Web\\Wallpaper\\ThemeA\\img20.jpg",
+        L"\\Web\\Wallpaper\\ThemeB\\img24.jpg",
+        L"\\Web\\Wallpaper\\ThemeC\\img28.jpg",
+        L"\\Web\\Wallpaper\\ThemeD\\img32.jpg",
+    };
+    for (const wchar_t* rel : kBuiltinRelPaths) {
+        append_fn(root + rel);
+    }
+}
+
+template <typename AppendFn>
+void AppendBuiltinLockScreenWallpapers(AppendFn&& append_fn) {
+    wchar_t win_dir[MAX_PATH]{};
+    const UINT len = ::GetWindowsDirectoryW(win_dir, static_cast<UINT>(std::size(win_dir)));
+    if (len == 0u || len >= std::size(win_dir)) {
+        return;
+    }
+    const std::wstring root(win_dir, len);
+    for (int img_num = 100; img_num <= 105; ++img_num) {
+        append_fn(std::format(L"{}\\Web\\Screen\\img{}.jpg", root, img_num));
+    }
 }
 
 void StampSettingsWindowAumid(HWND hwnd) noexcept {
@@ -1230,6 +1029,7 @@ public:
         bool wallpaper_preview_has_portrait = false;
         bool wallpaper_preview_is_lock_screen = false;
         bool gallery_is_lock_screen = false;
+        bool gallery_targets_portrait = false;
         ColorRgba wallpaper_preview_solid_color{};
 
         // Inline buttons / dropdowns / color pill buttons
@@ -1958,6 +1758,44 @@ public:
                         (std::max)(40.0f, (card_right - hint_left) - 14.0f),
                         row.height_dip)) {
                     return row.title;
+                }
+                return {};
+            }
+
+            if (row.kind == RowKind::AboutSpecCards) {
+                const ui::WidgetHost* host = GetHost();
+                core::BrushAndFontCache* brushes = (host != nullptr) ? host->GetBrushes() : nullptr;
+                if (brushes == nullptr && owner_ != nullptr) {
+                    brushes = owner_->ctx_.brushFontCache;
+                }
+                for (const auto& sf : row.spec_fields) {
+                    if (!sf.hit_rect_dip.Contains(content_pt)) {
+                        continue;
+                    }
+                    const float inner_w = (std::max)(40.0f, sf.hit_rect_dip.Width() - 36.0f);
+                    bool val_trunc = false;
+                    if (!sf.value.empty() && brushes != nullptr) {
+                        if (auto vl = brushes->CreateTextLayout(
+                                sf.value, core::TextFormatRole::Subtitle, inner_w, 200.0f, false)) {
+                            vl->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+                            DWRITE_TEXT_METRICS tm{};
+                            if (SUCCEEDED(vl->GetMetrics(&tm))) {
+                                val_trunc = (tm.lineCount > 2u);
+                            }
+                        }
+                    }
+                    const bool sub_trunc = !sf.sub_value.empty() &&
+                        IsTextTruncatedDip(sf.sub_value, core::TextFormatRole::Caption, inner_w, 18.0f);
+                    if (val_trunc && sub_trunc) {
+                        return sf.value + L"\n" + sf.sub_value;
+                    }
+                    if (val_trunc) {
+                        return sf.value;
+                    }
+                    if (sub_trunc) {
+                        return sf.sub_value;
+                    }
+                    return {};
                 }
                 return {};
             }
@@ -4375,6 +4213,10 @@ private:
         // Group 2: Desktop background
         AddSectionHeader(std::wstring(TrZhEn(L"桌面背景", L"Desktop background")));
 
+        const core::MonitorOrientationAspect mon_orient =
+            core::QueryMonitorOrientationAspect(owner_ ? owner_->active_monitor_ : nullptr);
+        const bool mon_is_portrait = mon_orient.is_portrait;
+
         const core::WallpaperMode wp_mode = theme_cfg.wallpaper.GetModeEnum();
         const core::WallpaperFitMode cur_fit = theme_cfg.wallpaper.GetFitModeEnum();
         std::wstring effective_landscape = theme_cfg.wallpaper.wallpaper_landscape;
@@ -4382,12 +4224,15 @@ private:
             effective_landscape = owner_->ctx_.themeManager->GetResolvedTheme().landscape_wallpaper_path;
         }
         const bool has_portrait_wp = !theme_cfg.wallpaper.wallpaper_portrait.empty();
+        const bool edit_wp_portrait_primary = (mon_is_portrait && has_portrait_wp);
+        const std::wstring& active_primary_wp =
+            edit_wp_portrait_primary ? theme_cfg.wallpaper.wallpaper_portrait : effective_landscape;
 
         if (owner_) {
             owner_->EnsurePersonalizationWallpapersLoaded(false);
         }
 
-        // Visual live desktop preview card (true monitor aspect ratio + optional portrait preview + primary action)
+        // Visual live desktop preview card (current monitor orientation first + paired orientation + primary action)
         {
             SettingRow r{};
             r.kind = RowKind::WallpaperPreview;
@@ -4400,8 +4245,8 @@ private:
                 InlineActionBtn browse_btn{};
                 browse_btn.label = std::wstring(TrZhEn(L"浏览图片", L"Browse photos"));
                 browse_btn.icon = core::FluentIconGlyph::FolderOpen;
-                browse_btn.on_click = [this](const RectI&) {
-                    if (owner_) owner_->BrowseWallpaperPath(false);
+                browse_btn.on_click = [this, edit_wp_portrait_primary](const RectI&) {
+                    if (owner_) owner_->BrowseWallpaperPath(edit_wp_portrait_primary);
                 };
                 r.buttons.push_back(std::move(browse_btn));
             } else {
@@ -4418,10 +4263,11 @@ private:
             rows_.push_back(std::move(r));
         }
 
-        // Recent images thumbnail strip (native Windows BackgroundHistoryPath0..4 + built-in fallback)
+        // Recent images thumbnail strip (matches current monitor orientation; uses portrait history when editing portrait)
         if (wp_mode == core::WallpaperMode::Image && owner_ && !owner_->pers_wp_recent_.empty()) {
             SettingRow r{};
             r.kind = RowKind::WallpaperGallery;
+            r.gallery_targets_portrait = edit_wp_portrait_primary;
             r.title = std::wstring(TrZhEn(L"最近使用的图像", L"Recent images"));
             r.height_dip = 98.0f;
             r.gallery_tiles.reserve(owner_->pers_wp_recent_.size());
@@ -4429,8 +4275,8 @@ private:
                 WallpaperGalleryTile tile{};
                 tile.path = owner_->pers_wp_recent_[idx].path;
                 tile.recent_index = idx;
-                tile.is_active = (!effective_landscape.empty() &&
-                    ::_wcsicmp(tile.path.c_str(), effective_landscape.c_str()) == 0);
+                tile.is_active = (!active_primary_wp.empty() &&
+                    ::_wcsicmp(tile.path.c_str(), active_primary_wp.c_str()) == 0);
                 r.gallery_tiles.push_back(std::move(tile));
             }
             rows_.push_back(std::move(r));
@@ -4484,30 +4330,57 @@ private:
             {
                 SettingRow r{};
                 r.kind = RowKind::ActionPair;
-                r.title = std::wstring(TrZhEn(L"竖屏壁纸", L"Portrait wallpaper"));
-                if (!has_portrait_wp) {
-                    r.subtitle = std::wstring(TrZhEn(
-                        L"跟随横屏壁纸（自动居中裁剪）",
-                        L"Follows landscape wallpaper (center-cropped)"));
-                }
-                r.height_dip = has_portrait_wp ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
+                if (mon_is_portrait) {
+                    r.title = std::wstring(TrZhEn(L"横屏壁纸", L"Landscape wallpaper"));
+                    if (!has_portrait_wp) {
+                        r.subtitle = std::wstring(TrZhEn(
+                            L"与当前竖屏共用同一张壁纸",
+                            L"Shared with current portrait wallpaper"));
+                    }
+                    r.height_dip = has_portrait_wp ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
 
-                if (has_portrait_wp) {
-                    InlineActionBtn clear_btn{};
-                    clear_btn.label = std::wstring(TrZhEn(L"恢复跟随", L"Reset"));
-                    clear_btn.on_click = [this](const RectI&) {
-                        if (owner_) owner_->ClearPortraitWallpaperPath();
+                    if (has_portrait_wp) {
+                        InlineActionBtn clear_btn{};
+                        clear_btn.label = std::wstring(TrZhEn(L"恢复跟随", L"Reset"));
+                        clear_btn.on_click = [this](const RectI&) {
+                            if (owner_) owner_->ClearPortraitWallpaperPath();
+                        };
+                        r.buttons.push_back(std::move(clear_btn));
+                    }
+
+                    InlineActionBtn browse_btn{};
+                    browse_btn.label = std::wstring(TrZhEn(L"浏览", L"Browse"));
+                    browse_btn.icon = core::FluentIconGlyph::FolderOpen;
+                    browse_btn.on_click = [this](const RectI&) {
+                        if (owner_) owner_->BrowseWallpaperPath(false, true);
                     };
-                    r.buttons.push_back(std::move(clear_btn));
-                }
+                    r.buttons.push_back(std::move(browse_btn));
+                } else {
+                    r.title = std::wstring(TrZhEn(L"竖屏壁纸", L"Portrait wallpaper"));
+                    if (!has_portrait_wp) {
+                        r.subtitle = std::wstring(TrZhEn(
+                            L"跟随横屏壁纸（自动居中裁剪）",
+                            L"Follows landscape wallpaper (center-cropped)"));
+                    }
+                    r.height_dip = has_portrait_wp ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
 
-                InlineActionBtn browse_btn{};
-                browse_btn.label = std::wstring(TrZhEn(L"浏览", L"Browse"));
-                browse_btn.icon = core::FluentIconGlyph::FolderOpen;
-                browse_btn.on_click = [this](const RectI&) {
-                    if (owner_) owner_->BrowseWallpaperPath(true);
-                };
-                r.buttons.push_back(std::move(browse_btn));
+                    if (has_portrait_wp) {
+                        InlineActionBtn clear_btn{};
+                        clear_btn.label = std::wstring(TrZhEn(L"恢复跟随", L"Reset"));
+                        clear_btn.on_click = [this](const RectI&) {
+                            if (owner_) owner_->ClearPortraitWallpaperPath();
+                        };
+                        r.buttons.push_back(std::move(clear_btn));
+                    }
+
+                    InlineActionBtn browse_btn{};
+                    browse_btn.label = std::wstring(TrZhEn(L"浏览", L"Browse"));
+                    browse_btn.icon = core::FluentIconGlyph::FolderOpen;
+                    browse_btn.on_click = [this](const RectI&) {
+                        if (owner_) owner_->BrowseWallpaperPath(true);
+                    };
+                    r.buttons.push_back(std::move(browse_btn));
+                }
                 rows_.push_back(std::move(r));
             }
 
@@ -4538,12 +4411,23 @@ private:
             }
             AddSectionHeader(std::wstring(TrZhEn(L"锁屏界面", L"Lock screen")));
 
-            // Visual lock screen preview card (true monitor aspect ratio + bottom-right Browse button)
+            const bool has_portrait_lock = !theme_cfg.wallpaper.lockscreen_portrait.empty();
+            const bool edit_lock_portrait_primary = (mon_is_portrait && has_portrait_lock);
+            std::wstring effective_lock_landscape = theme_cfg.wallpaper.lockscreen_landscape;
+            if (effective_lock_landscape.empty()) {
+                effective_lock_landscape = owner_->lock_screen_info_.current_image_path;
+            }
+            const std::wstring& active_primary_lock = edit_lock_portrait_primary
+                ? theme_cfg.wallpaper.lockscreen_portrait
+                : effective_lock_landscape;
+
+            // Visual lock screen preview card (current monitor orientation first + optional paired orientation)
             {
                 SettingRow r{};
                 r.kind = RowKind::WallpaperPreview;
                 r.height_dip = 148.0f;
                 r.wallpaper_preview_is_lock_screen = true;
+                r.wallpaper_preview_has_portrait = has_portrait_lock;
 
                 InlineActionBtn browse_btn{};
                 browse_btn.label = owner_->lock_screen_busy_
@@ -4551,29 +4435,91 @@ private:
                     : std::wstring(TrZhEn(L"浏览图片", L"Browse photos"));
                 browse_btn.icon = core::FluentIconGlyph::FolderOpen;
                 browse_btn.enabled = !owner_->lock_screen_busy_;
-                browse_btn.on_click = [this](const RectI&) {
-                    if (owner_) owner_->BrowseLockScreenWallpaper();
+                browse_btn.on_click = [this, edit_lock_portrait_primary](const RectI&) {
+                    if (owner_) owner_->BrowseLockScreenWallpaper(edit_lock_portrait_primary);
                 };
                 r.buttons.push_back(std::move(browse_btn));
                 rows_.push_back(std::move(r));
             }
 
-            // Recent lock screen images thumbnail strip (native SystemProtectedUserData MRU + Web\Screen)
+            // Recent lock screen images thumbnail strip (orientation-aware + portrait history when editing portrait)
             if (owner_ && !owner_->pers_lock_recent_.empty()) {
                 SettingRow r{};
                 r.kind = RowKind::WallpaperGallery;
                 r.gallery_is_lock_screen = true;
+                r.gallery_targets_portrait = edit_lock_portrait_primary;
                 r.title = std::wstring(TrZhEn(L"最近使用的图像", L"Recent images"));
                 r.height_dip = 98.0f;
                 r.gallery_tiles.reserve(owner_->pers_lock_recent_.size());
-                const auto& cur_lock = owner_->lock_screen_info_.current_image_path;
                 for (size_t idx = 0; idx < owner_->pers_lock_recent_.size(); ++idx) {
                     WallpaperGalleryTile tile{};
                     tile.path = owner_->pers_lock_recent_[idx].path;
                     tile.recent_index = idx;
-                    tile.is_active = (!cur_lock.empty() &&
-                        ::_wcsicmp(tile.path.c_str(), cur_lock.c_str()) == 0);
+                    tile.is_active = (!active_primary_lock.empty() &&
+                        ::_wcsicmp(tile.path.c_str(), active_primary_lock.c_str()) == 0);
                     r.gallery_tiles.push_back(std::move(tile));
+                }
+                rows_.push_back(std::move(r));
+            }
+
+            // Paired-orientation lock screen action row (rotates OS lock screen automatically on orientation change)
+            {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                if (mon_is_portrait) {
+                    r.title = std::wstring(TrZhEn(L"横屏锁屏", L"Landscape lock screen"));
+                    if (!has_portrait_lock) {
+                        r.subtitle = std::wstring(TrZhEn(
+                            L"与当前竖屏共用同一张锁屏",
+                            L"Shared with current portrait lock screen"));
+                    }
+                    r.height_dip = has_portrait_lock ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
+
+                    if (has_portrait_lock) {
+                        InlineActionBtn clear_btn{};
+                        clear_btn.label = std::wstring(TrZhEn(L"恢复跟随", L"Reset"));
+                        clear_btn.enabled = !owner_->lock_screen_busy_;
+                        clear_btn.on_click = [this](const RectI&) {
+                            if (owner_) owner_->ClearPortraitLockScreenPath();
+                        };
+                        r.buttons.push_back(std::move(clear_btn));
+                    }
+
+                    InlineActionBtn browse_btn{};
+                    browse_btn.label = std::wstring(TrZhEn(L"浏览", L"Browse"));
+                    browse_btn.icon = core::FluentIconGlyph::FolderOpen;
+                    browse_btn.enabled = !owner_->lock_screen_busy_;
+                    browse_btn.on_click = [this](const RectI&) {
+                        if (owner_) owner_->BrowseLockScreenWallpaper(false, true);
+                    };
+                    r.buttons.push_back(std::move(browse_btn));
+                } else {
+                    r.title = std::wstring(TrZhEn(L"竖屏锁屏", L"Portrait lock screen"));
+                    if (!has_portrait_lock) {
+                        r.subtitle = std::wstring(TrZhEn(
+                            L"跟随横屏锁屏（旋转屏幕时自动切换）",
+                            L"Follows landscape lock screen (auto-switches on rotation)"));
+                    }
+                    r.height_dip = has_portrait_lock ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
+
+                    if (has_portrait_lock) {
+                        InlineActionBtn clear_btn{};
+                        clear_btn.label = std::wstring(TrZhEn(L"恢复跟随", L"Reset"));
+                        clear_btn.enabled = !owner_->lock_screen_busy_;
+                        clear_btn.on_click = [this](const RectI&) {
+                            if (owner_) owner_->ClearPortraitLockScreenPath();
+                        };
+                        r.buttons.push_back(std::move(clear_btn));
+                    }
+
+                    InlineActionBtn browse_btn{};
+                    browse_btn.label = std::wstring(TrZhEn(L"浏览", L"Browse"));
+                    browse_btn.icon = core::FluentIconGlyph::FolderOpen;
+                    browse_btn.enabled = !owner_->lock_screen_busy_;
+                    browse_btn.on_click = [this](const RectI&) {
+                        if (owner_) owner_->BrowseLockScreenWallpaper(true);
+                    };
+                    r.buttons.push_back(std::move(browse_btn));
                 }
                 rows_.push_back(std::move(r));
             }
@@ -14033,7 +13979,7 @@ private:
                     row.height_dip = (cy + chip_h + 12.0f) - row.top_dip;
                 }
             } else if (row.kind == RowKind::WallpaperPreview) {
-                const float aspect = QueryMonitorLandscapeAspect(owner_ ? owner_->active_monitor_ : nullptr);
+                const auto orient = core::QueryMonitorOrientationAspect(owner_ ? owner_->active_monitor_ : nullptr);
                 float desired_btn_w = 104.0f;
                 if (!row.buttons.empty()) {
                     desired_btn_w = ComputeInlineButtonWidthDip(row.buttons[0]);
@@ -14041,7 +13987,7 @@ private:
                 const WallpaperPreviewLayout pl = ComputeWallpaperPreviewLayout(
                     card_left,
                     card_right,
-                    aspect,
+                    orient.actual_aspect,
                     row.wallpaper_preview_has_portrait,
                     desired_btn_w);
                 row.height_dip = pl.row_height_dip;
@@ -14053,15 +13999,22 @@ private:
                     bx -= bw + 8.0f;
                 }
             } else if (row.kind == RowKind::WallpaperGallery) {
-                const float aspect = QueryMonitorLandscapeAspect(owner_ ? owner_->active_monitor_ : nullptr);
+                const auto orient = core::QueryMonitorOrientationAspect(owner_ ? owner_->active_monitor_ : nullptr);
                 const float inner_left = card_left + 14.0f;
                 const float inner_w = (std::max)(180.0f, (card_right - 14.0f) - inner_left);
                 const size_t n = row.gallery_tiles.size();
                 if (n > 0u) {
                     const size_t slots = std::max<size_t>(5u, n);
                     const float gap = 8.0f;
-                    const float tile_w = (inner_w - gap * static_cast<float>(slots - 1u)) / static_cast<float>(slots);
-                    const float tile_h = std::round((std::max)(36.0f, tile_w / aspect));
+                    float tile_w = (inner_w - gap * static_cast<float>(slots - 1u)) / static_cast<float>(slots);
+                    float tile_h = std::round((std::max)(36.0f, tile_w / orient.actual_aspect));
+                    if (orient.is_portrait) {
+                        constexpr float kMaxPortraitTileH = 126.0f;
+                        if (tile_h > kMaxPortraitTileH) {
+                            tile_h = kMaxPortraitTileH;
+                            tile_w = std::round((std::max)(44.0f, tile_h * orient.actual_aspect));
+                        }
+                    }
                     const float tile_y = row.top_dip + 32.0f;
                     for (size_t idx = 0; idx < n; ++idx) {
                         const float tx = inner_left + static_cast<float>(idx) * (tile_w + gap);
@@ -14074,7 +14027,12 @@ private:
             } else if (row.kind == RowKind::AboutHero) {
                 // Keep Rename & Copy specs consistently stacked in 2 equal-width rows at all window widths
                 const float col_w = (std::max)(180.0f, card_right - card_left);
-                row.height_dip = 72.0f;
+                const core::MonitorOrientationAspect hero_orient =
+                    core::QueryMonitorOrientationAspect(owner_ ? owner_->active_monitor_ : nullptr);
+                const bool hero_show_thumb = (owner_ != nullptr && !owner_->about_wp_is_solid_);
+                row.height_dip = (hero_show_thumb && hero_orient.is_portrait)
+                    ? ComputeAboutHeroThumbSizeDip(hero_orient).row_h
+                    : 72.0f;
                 const float btn_h = 28.0f;
                 const float stack_gap = 6.0f;
                 if (!row.buttons.empty()) {
@@ -14095,11 +14053,11 @@ private:
             } else if (row.kind == RowKind::AboutSpecCards) {
                 const float total_w = (std::max)(180.0f, card_right - card_left);
                 const size_t n = row.spec_fields.size();
-                // Use 4-across only when spacious (>= 820 DIP); otherwise balanced 2x2 grid so CPU/GPU names breathe.
-                const size_t cols = (total_w >= 820.0f && n >= 4u) ? 4u : 2u;
-                const float gap = 12.0f;
+                // Use 4-across only on wide canvases (>= 860 DIP); otherwise airy 2x2 Bento cards.
+                const size_t cols = (total_w >= 860.0f && n >= 4u) ? 4u : 2u;
+                const float gap = 14.0f;
                 const float tile_w = (total_w - gap * static_cast<float>(cols - 1u)) / static_cast<float>(cols);
-                const float tile_h = (cols == 4u) ? 100.0f : 96.0f;
+                const float tile_h = 118.0f;
                 const size_t num_rows = (n + cols - 1u) / cols;
                 for (size_t idx = 0; idx < n; ++idx) {
                     const size_t r = idx / cols;
@@ -14908,8 +14866,11 @@ private:
                         if (owner_ && !chosen_path.empty()) {
                             if (row.gallery_is_lock_screen) {
                                 if (!owner_->lock_screen_busy_) {
-                                    owner_->ApplyLockScreenWallpaperPath(chosen_path);
+                                    owner_->ApplyLockScreenWallpaperPath(
+                                        chosen_path, row.gallery_targets_portrait);
                                 }
+                            } else if (row.gallery_targets_portrait) {
+                                owner_->ApplyPortraitWallpaperPath(chosen_path);
                             } else {
                                 owner_->ApplyLandscapeWallpaperPath(chosen_path);
                             }
@@ -15855,7 +15816,7 @@ private:
             }
 
             if (row.kind == RowKind::WallpaperPreview) {
-                const float aspect = QueryMonitorLandscapeAspect(owner_ ? owner_->active_monitor_ : nullptr);
+                const auto orient = core::QueryMonitorOrientationAspect(owner_ ? owner_->active_monitor_ : nullptr);
                 float desired_btn_w = 104.0f;
                 if (!row.buttons.empty()) {
                     desired_btn_w = ComputeInlineButtonWidthDip(row.buttons[0]);
@@ -15863,7 +15824,7 @@ private:
                 const WallpaperPreviewLayout pl = ComputeWallpaperPreviewLayout(
                     card_left,
                     card_right,
-                    aspect,
+                    orient.actual_aspect,
                     row.wallpaper_preview_has_portrait,
                     desired_btn_w);
 
@@ -15932,7 +15893,7 @@ private:
                     }
                 }
 
-                // Miniature Win11 preview overlay (pure rectangles/text, zero D2D curve VB overhead)
+                // Miniature Win11 preview overlay (adapts cleanly to both landscape and portrait preview rects)
                 const ColorRgba accent_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Accent);
                 const ColorRgba win_bg = is_dark
                     ? ColorRgba{0.13f, 0.13f, 0.15f, 0.92f}
@@ -15943,106 +15904,126 @@ private:
                 const ColorRgba tb_bg = is_dark
                     ? ColorRgba{0.10f, 0.10f, 0.12f, 0.86f}
                     : ColorRgba{0.95f, 0.96f, 0.98f, 0.88f};
-                if (row.wallpaper_preview_is_lock_screen) {
-                    // Centered Win11 lock screen clock mockup
+
+                auto draw_lock_clock_overlay = [&](const D2D1_RECT_F& rc, bool compact) {
+                    const float rw = rc.right - rc.left;
+                    const float rh = rc.bottom - rc.top;
                     SYSTEMTIME st{};
                     ::GetLocalTime(&st);
                     const std::wstring clock_text = std::format(L"{:02d}:{:02d}", st.wHour, st.wMinute);
+                    const core::TextFormatRole role =
+                        (compact || rw < 96.0f) ? core::TextFormatRole::Subtitle : core::TextFormatRole::Title;
+                    const float text_h = (role == core::TextFormatRole::Subtitle) ? 22.0f : 30.0f;
                     if (auto tl = ctx.brushes->CreateTextLayout(
-                            clock_text,
-                            core::TextFormatRole::Title,
-                            main_w - 16.0f,
-                            30.0f,
-                            true)) {
+                            clock_text, role, (std::max)(24.0f, rw - 10.0f), text_h, true)) {
                         tl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                         tl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                        const float clock_y = main_y + std::round(main_h * 0.20f);
+                        const float clock_y = rc.top + std::round(rh * 0.20f);
                         if (auto* shb = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{0.0f, 0.0f, 0.0f, 0.42f})) {
-                            ctx.dc->DrawTextLayout(D2D1::Point2F(main_x + 8.0f, clock_y + 1.0f), tl.Get(), shb);
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(rc.left + 5.0f, clock_y + 1.0f), tl.Get(), shb);
                         }
                         if (auto* wtb = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{1.0f, 1.0f, 1.0f, 0.96f})) {
-                            ctx.dc->DrawTextLayout(D2D1::Point2F(main_x + 8.0f, clock_y), tl.Get(), wtb);
+                            ctx.dc->DrawTextLayout(D2D1::Point2F(rc.left + 5.0f, clock_y), tl.Get(), wtb);
                         }
-                        const float bar_w = std::round((std::min)(54.0f, main_w * 0.28f));
-                        const float bar_x = main_x + (main_w - bar_w) * 0.5f;
-                        const float bar_y = clock_y + 31.0f;
+                        const float bar_w = std::round((std::min)(54.0f, rw * 0.36f));
+                        const float bar_x = rc.left + (rw - bar_w) * 0.5f;
+                        const float bar_y = clock_y + text_h + 1.0f;
                         if (auto* shb = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{0.0f, 0.0f, 0.0f, 0.30f})) {
-                            ctx.dc->FillRectangle(D2D1::RectF(bar_x, bar_y + 1.0f, bar_x + bar_w, bar_y + 4.5f), shb);
+                            ctx.dc->FillRectangle(D2D1::RectF(bar_x, bar_y + 1.0f, bar_x + bar_w, bar_y + 4.0f), shb);
                         }
                         if (auto* dbb = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{1.0f, 1.0f, 1.0f, 0.82f})) {
-                            ctx.dc->FillRectangle(D2D1::RectF(bar_x, bar_y, bar_x + bar_w, bar_y + 3.5f), dbb);
+                            ctx.dc->FillRectangle(D2D1::RectF(bar_x, bar_y, bar_x + bar_w, bar_y + 3.0f), dbb);
                         }
                     }
-                } else {
-                    const float mw = std::round(main_w * 0.36f);
-                    const float mh = std::round(main_h * 0.42f);
-                    const D2D1_RECT_F mini_win = D2D1::RectF(
-                        main_x + 12.0f, main_y + 12.0f, main_x + 12.0f + mw, main_y + 12.0f + mh);
-                    if (auto* wb = ctx.brushes->GetOrCreateSolidBrush(win_bg)) {
-                        ctx.dc->FillRectangle(mini_win, wb);
-                    }
-                    if (auto* lb = ctx.brushes->GetOrCreateSolidBrush(win_line)) {
-                        ctx.dc->DrawRectangle(mini_win, lb, 1.0f);
-                        ctx.dc->FillRectangle(
-                            D2D1::RectF(mini_win.left + 7.0f, mini_win.top + 9.0f, mini_win.left + mw * 0.56f, mini_win.top + 13.0f),
-                            lb);
-                        ctx.dc->FillRectangle(
-                            D2D1::RectF(mini_win.left + 7.0f, mini_win.top + 18.0f, mini_win.right - 9.0f, mini_win.top + 22.0f),
-                            lb);
-                    }
-                    if (auto* ab = ctx.brushes->GetOrCreateSolidBrush(accent_col)) {
-                        ctx.dc->FillRectangle(
-                            D2D1::RectF(mini_win.left + 7.0f, mini_win.bottom - 13.0f, mini_win.left + 29.0f, mini_win.bottom - 6.0f),
-                            ab);
-                    }
+                };
 
+                auto draw_desktop_overlay = [&](const D2D1_RECT_F& rc, bool draw_mini_window) {
+                    const float rw = rc.right - rc.left;
+                    const float rh = rc.bottom - rc.top;
+                    const bool is_tall = (rh > rw);
+                    if (draw_mini_window) {
+                        const float mw = std::round(rw * (is_tall ? 0.62f : 0.36f));
+                        const float mh = std::round(rh * (is_tall ? 0.34f : 0.42f));
+                        const float pad_x = is_tall ? 9.0f : 12.0f;
+                        const float pad_y = is_tall ? 12.0f : 12.0f;
+                        const D2D1_RECT_F mini_win = D2D1::RectF(
+                            rc.left + pad_x, rc.top + pad_y, rc.left + pad_x + mw, rc.top + pad_y + mh);
+                        if (auto* wb = ctx.brushes->GetOrCreateSolidBrush(win_bg)) {
+                            ctx.dc->FillRectangle(mini_win, wb);
+                        }
+                        if (auto* lb = ctx.brushes->GetOrCreateSolidBrush(win_line)) {
+                            ctx.dc->DrawRectangle(mini_win, lb, 1.0f);
+                            ctx.dc->FillRectangle(
+                                D2D1::RectF(mini_win.left + 6.0f, mini_win.top + 8.0f, mini_win.left + mw * 0.56f, mini_win.top + 12.0f),
+                                lb);
+                            ctx.dc->FillRectangle(
+                                D2D1::RectF(mini_win.left + 6.0f, mini_win.top + 16.0f, mini_win.right - 7.0f, mini_win.top + 20.0f),
+                                lb);
+                        }
+                        if (auto* ab = ctx.brushes->GetOrCreateSolidBrush(accent_col)) {
+                            const float accent_r = (std::min)(mini_win.right - 6.0f, mini_win.left + 26.0f);
+                            ctx.dc->FillRectangle(
+                                D2D1::RectF(mini_win.left + 6.0f, mini_win.bottom - 12.0f, accent_r, mini_win.bottom - 6.0f),
+                                ab);
+                        }
+                    }
+                    const float tb_pad = is_tall ? 4.0f : 6.0f;
                     const D2D1_RECT_F tb_rc = D2D1::RectF(
-                        main_x + 6.0f, main_y + main_h - 14.0f, main_x + main_w - 6.0f, main_y + main_h - 4.0f);
+                        rc.left + tb_pad, rc.bottom - 13.0f, rc.right - tb_pad, rc.bottom - 4.0f);
                     if (auto* tbb = ctx.brushes->GetOrCreateSolidBrush(tb_bg)) {
                         ctx.dc->FillRectangle(tb_rc, tbb);
                     }
-                    const float cx = main_x + main_w * 0.5f;
+                    const float cx = rc.left + rw * 0.5f;
                     const float iy = tb_rc.top + 2.5f;
-                    if (auto* ab = ctx.brushes->GetOrCreateSolidBrush(accent_col)) {
-                        ctx.dc->FillRectangle(D2D1::RectF(cx - 15.0f, iy, cx - 10.0f, iy + 5.0f), ab);
+                    if (is_tall) {
+                        if (auto* ab = ctx.brushes->GetOrCreateSolidBrush(accent_col)) {
+                            ctx.dc->FillRectangle(D2D1::RectF(cx - 9.0f, iy, cx - 5.0f, iy + 4.0f), ab);
+                        }
+                        if (auto* lb = ctx.brushes->GetOrCreateSolidBrush(win_line)) {
+                            ctx.dc->FillRectangle(D2D1::RectF(cx - 2.0f, iy, cx + 2.0f, iy + 4.0f), lb);
+                            ctx.dc->FillRectangle(D2D1::RectF(cx + 5.0f, iy, cx + 9.0f, iy + 4.0f), lb);
+                        }
+                    } else {
+                        if (auto* ab = ctx.brushes->GetOrCreateSolidBrush(accent_col)) {
+                            ctx.dc->FillRectangle(D2D1::RectF(cx - 15.0f, iy, cx - 10.0f, iy + 5.0f), ab);
+                        }
+                        if (auto* lb = ctx.brushes->GetOrCreateSolidBrush(win_line)) {
+                            ctx.dc->FillRectangle(D2D1::RectF(cx - 6.5f, iy, cx - 1.5f, iy + 5.0f), lb);
+                            ctx.dc->FillRectangle(D2D1::RectF(cx + 1.5f, iy, cx + 6.5f, iy + 5.0f), lb);
+                            ctx.dc->FillRectangle(D2D1::RectF(cx + 10.0f, iy, cx + 15.0f, iy + 5.0f), lb);
+                        }
                     }
-                    if (auto* lb = ctx.brushes->GetOrCreateSolidBrush(win_line)) {
-                        ctx.dc->FillRectangle(D2D1::RectF(cx - 6.5f, iy, cx - 1.5f, iy + 5.0f), lb);
-                        ctx.dc->FillRectangle(D2D1::RectF(cx + 1.5f, iy, cx + 6.5f, iy + 5.0f), lb);
-                        ctx.dc->FillRectangle(D2D1::RectF(cx + 10.0f, iy, cx + 15.0f, iy + 5.0f), lb);
-                    }
+                };
+
+                if (row.wallpaper_preview_is_lock_screen) {
+                    draw_lock_clock_overlay(main_rc, false);
+                } else {
+                    draw_desktop_overlay(main_rc, true);
                 }
 
-                // Side-by-side portrait wallpaper preview at exact inverted monitor aspect ratio (no label)
+                // Side-by-side paired orientation preview at exact inverted monitor aspect ratio
                 if (pl.show_portrait && owner_ != nullptr) {
-                    const D2D1_RECT_F port_rc = D2D1::RectF(
+                    const D2D1_RECT_F sec_rc = D2D1::RectF(
                         pl.port_x, main_y, pl.port_x + pl.port_w, main_y + pl.port_h);
-                    if (!draw_thumb_entry(owner_->pers_wp_portrait_, port_rc)) {
+                    WallpaperThumbEntry& sec_entry = row.wallpaper_preview_is_lock_screen
+                        ? owner_->pers_lock_secondary_
+                        : owner_->pers_wp_portrait_;
+                    if (!draw_thumb_entry(sec_entry, sec_rc)) {
                         const ColorRgba ph_col = is_dark
                             ? ColorRgba{1.0f, 1.0f, 1.0f, 0.06f}
                             : ColorRgba{0.0f, 0.0f, 0.0f, 0.05f};
                         if (under_modal) {
                             if (auto* pb = ctx.brushes->GetOrCreateSolidBrush(ph_col)) {
-                                ctx.dc->FillRectangle(port_rc, pb);
+                                ctx.dc->FillRectangle(sec_rc, pb);
                             }
                         } else {
-                            FillRoundedRectZeroCurve(ctx, port_rc, 6.0f, ph_col);
+                            FillRoundedRectZeroCurve(ctx, sec_rc, 6.0f, ph_col);
                         }
                     }
-                    // Subtle matching mini bottom taskbar strip on portrait preview
-                    const D2D1_RECT_F ptb_rc = D2D1::RectF(
-                        pl.port_x + 4.0f, main_y + pl.port_h - 13.0f, pl.port_x + pl.port_w - 4.0f, main_y + pl.port_h - 4.0f);
-                    if (auto* tbb = ctx.brushes->GetOrCreateSolidBrush(tb_bg)) {
-                        ctx.dc->FillRectangle(ptb_rc, tbb);
-                    }
-                    const float pcx = pl.port_x + pl.port_w * 0.5f;
-                    const float piy = ptb_rc.top + 2.5f;
-                    if (auto* ab = ctx.brushes->GetOrCreateSolidBrush(accent_col)) {
-                        ctx.dc->FillRectangle(D2D1::RectF(pcx - 9.0f, piy, pcx - 5.0f, piy + 4.0f), ab);
-                    }
-                    if (auto* lb = ctx.brushes->GetOrCreateSolidBrush(win_line)) {
-                        ctx.dc->FillRectangle(D2D1::RectF(pcx - 2.0f, piy, pcx + 2.0f, piy + 4.0f), lb);
-                        ctx.dc->FillRectangle(D2D1::RectF(pcx + 5.0f, piy, pcx + 9.0f, piy + 4.0f), lb);
+                    if (row.wallpaper_preview_is_lock_screen) {
+                        draw_lock_clock_overlay(sec_rc, true);
+                    } else {
+                        draw_desktop_overlay(sec_rc, false);
                     }
                 }
 
@@ -16075,6 +16056,12 @@ private:
                 const ColorRgba ph_col = is_dark
                     ? ColorRgba{1.0f, 1.0f, 1.0f, 0.06f}
                     : ColorRgba{0.0f, 0.0f, 0.0f, 0.05f};
+                const ColorRgba card_base = is_dark
+                    ? ColorRgba{0.14f, 0.15f, 0.17f, 1.0f}
+                    : ColorRgba{0.94f, 0.95f, 0.97f, 1.0f};
+                const ColorRgba hov_border = is_dark
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, 0.55f}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, 0.38f};
                 for (size_t t = 0; t < row.gallery_tiles.size(); ++t) {
                     const auto& tile = row.gallery_tiles[t];
                     const RectF trc = tile.hit_rect_dip.Offset(ox, oy);
@@ -16083,6 +16070,27 @@ private:
                                       hovered_.primary_index == i && hovered_.secondary_index == t);
                     const bool prs = (pressed_.zone == HitTarget::Zone::WallpaperGalleryItem &&
                                       pressed_.primary_index == i && pressed_.secondary_index == t);
+
+                    const float border_dip = tile.is_active ? 2.0f : (hov ? 1.5f : 0.0f);
+                    const float thumb_inset = border_dip + (prs ? 1.0f : 0.0f);
+                    const D2D1_RECT_F thumb_rc = D2D1::RectF(
+                        drc.left + thumb_inset,
+                        drc.top + thumb_inset,
+                        drc.right - thumb_inset,
+                        drc.bottom - thumb_inset);
+                    const float inner_w = (std::max)(1.0f, thumb_rc.right - thumb_rc.left);
+                    const float ref_px_w = (thumb_rc.bottom - thumb_rc.top > inner_w) ? 160.0f : 288.0f;
+                    const float inner_r_dip = std::clamp(kRecentThumbRadiusPx * (inner_w / ref_px_w), 3.0f, 8.0f);
+                    const float outer_r_dip = inner_r_dip + border_dip;
+
+                    // Draw concentric zero-curve rounded selection/hover backing frame BEFORE the
+                    // rounded thumbnail so active & hovered tiles preserve crisp matching R-corners
+                    // with zero D2D DrawRoundedRectangle curve VB overhead on Adreno.
+                    if (tile.is_active) {
+                        FillRoundedRectZeroCurve(ctx, drc, outer_r_dip, accent_col);
+                    } else if (hov) {
+                        FillRoundedRectZeroCurve(ctx, drc, outer_r_dip, hov_border);
+                    }
 
                     bool drew_tile = false;
                     if (owner_ != nullptr) {
@@ -16110,10 +16118,9 @@ private:
                                         &entry.bitmap);
                                 }
                                 if (entry.bitmap) {
-                                    const float inset = prs ? 1.0f : 0.0f;
                                     ctx.dc->DrawBitmap(
                                         entry.bitmap.Get(),
-                                        D2D1::RectF(drc.left + inset, drc.top + inset, drc.right - inset, drc.bottom - inset),
+                                        thumb_rc,
                                         prs ? 0.88f : 1.0f,
                                         D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
                                     drew_tile = true;
@@ -16122,27 +16129,23 @@ private:
                         }
                     }
                     if (!drew_tile) {
+                        if (border_dip > 0.0f) {
+                            FillRoundedRectZeroCurve(ctx, thumb_rc, inner_r_dip, card_base);
+                        }
                         if (under_modal) {
                             if (auto* pb = ctx.brushes->GetOrCreateSolidBrush(ph_col)) {
-                                ctx.dc->FillRectangle(drc, pb);
+                                ctx.dc->FillRectangle(thumb_rc, pb);
                             }
                         } else {
-                            FillRoundedRectZeroCurve(ctx, drc, 5.0f, ph_col);
+                            FillRoundedRectZeroCurve(ctx, thumb_rc, inner_r_dip, ph_col);
                         }
                     }
 
-                    // Active selection accent frame / hover outline (pure crisp frame)
+                    // Compact rounded active check badge in top-right corner
                     if (tile.is_active) {
-                        if (auto* ab = ctx.brushes->GetOrCreateSolidBrush(accent_col)) {
-                            ctx.dc->DrawRectangle(
-                                D2D1::RectF(drc.left + 1.0f, drc.top + 1.0f, drc.right - 1.0f, drc.bottom - 1.0f),
-                                ab,
-                                2.0f);
-                            // Compact active check badge in top-right corner
-                            const D2D1_RECT_F badge_rc = D2D1::RectF(
-                                drc.right - 17.0f, drc.top + 4.0f, drc.right - 4.0f, drc.top + 17.0f);
-                            ctx.dc->FillRectangle(badge_rc, ab);
-                        }
+                        const D2D1_RECT_F badge_rc = D2D1::RectF(
+                            drc.right - 18.0f, drc.top + 5.0f, drc.right - 5.0f, drc.top + 18.0f);
+                        FillRoundedRectZeroCurve(ctx, badge_rc, 3.0f, accent_col);
                         if (auto* check_br = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{1.0f, 1.0f, 1.0f, 0.96f})) {
                             const std::wstring glyph_str(1u, static_cast<wchar_t>(core::FluentIconGlyph::CheckMark));
                             if (auto gl = ctx.brushes->CreateTextLayout(
@@ -16150,20 +16153,10 @@ private:
                                 gl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                                 gl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                                 ctx.dc->DrawTextLayout(
-                                    D2D1::Point2F(drc.right - 17.0f, drc.top + 4.0f),
+                                    D2D1::Point2F(badge_rc.left, badge_rc.top),
                                     gl.Get(),
                                     check_br);
                             }
-                        }
-                    } else if (hov) {
-                        const ColorRgba hov_border = is_dark
-                            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.55f}
-                            : ColorRgba{0.0f, 0.0f, 0.0f, 0.38f};
-                        if (auto* hb = ctx.brushes->GetOrCreateSolidBrush(hov_border)) {
-                            ctx.dc->DrawRectangle(
-                                D2D1::RectF(drc.left + 0.5f, drc.top + 0.5f, drc.right - 0.5f, drc.bottom - 0.5f),
-                                hb,
-                                1.5f);
                         }
                     }
                 }
@@ -16177,8 +16170,10 @@ private:
                 float text_x = card_left + 2.0f;
 
                 if (show_thumb) {
-                    const float thumb_w = 112.0f;
-                    const float thumb_h = 63.0f;
+                    const auto orient = core::QueryMonitorOrientationAspect(owner_->active_monitor_);
+                    const auto thumb_sz = ComputeAboutHeroThumbSizeDip(orient);
+                    const float thumb_h = thumb_sz.thumb_h;
+                    const float thumb_w = thumb_sz.thumb_w;
                     const float thumb_x = card_left;
                     const float thumb_y = row_top + std::round((row.height_dip - thumb_h) * 0.5f);
                     const D2D1_RECT_F thumb_rc = D2D1::RectF(
@@ -16326,15 +16321,17 @@ private:
                             ctx.dc->FillRectangle(d2d_rc, tb);
                         }
                     } else {
-                        FillRoundedRectZeroCurve(ctx, d2d_rc, 8.0f, tile_fill);
+                        FillRoundedRectZeroCurve(ctx, d2d_rc, 10.0f, tile_fill);
                     }
 
-                    const float pad_x = 16.0f;
+                    const float pad_x = 18.0f;
+                    const float pad_y = 14.0f;
                     const float inner_w = (std::max)(40.0f, trc.Width() - pad_x * 2.0f);
-                    const float tile_h = trc.Height();
-                    const float lbl_y = trc.top + (tile_h >= 98.0f ? 14.0f : 12.0f);
-                    const float val_y = lbl_y + 24.0f;
-                    const float sub_y = val_y + 30.0f;
+                    const float lbl_y = trc.top + pad_y;
+                    const bool has_sub = !sf.sub_value.empty();
+                    const float val_y = lbl_y + 22.0f;
+                    const float sub_y = trc.bottom - pad_y - 18.0f;
+                    const float max_val_h = 46.0f;
 
                     if (text_sec && !sf.label.empty()) {
                         const float lbl_w = hov ? (std::max)(30.0f, inner_w - 18.0f) : inner_w;
@@ -16354,13 +16351,58 @@ private:
                     }
                     if (text_pri && !sf.value.empty()) {
                         if (auto vl = ctx.brushes->CreateTextLayout(
-                                sf.value, core::TextFormatRole::Subtitle, inner_w, 24.0f, true)) {
-                            vl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                            vl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                            ctx.dc->DrawTextLayout(D2D1::Point2F(trc.left + pad_x, val_y), vl.Get(), text_pri);
+                                sf.value, core::TextFormatRole::Subtitle, inner_w, 200.0f, false)) {
+                            vl->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+                            vl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                            DWRITE_TEXT_METRICS tm{};
+                            if (SUCCEEDED(vl->GetMetrics(&tm)) && tm.lineCount > 2u) {
+                                std::array<DWRITE_LINE_METRICS, 2> lm{};
+                                UINT32 actual_lines = 0u;
+                                (void)vl->GetLineMetrics(lm.data(), 2u, &actual_lines);
+                                if (actual_lines >= 1u && lm[0].length < sf.value.size()) {
+                                    const size_t split = lm[0].length;
+                                    const float l1_h = (std::max)(20.0f, std::ceil(lm[0].height));
+                                    const float l2_h = (actual_lines >= 2u)
+                                        ? (std::max)(20.0f, std::ceil(lm[1].height))
+                                        : l1_h;
+                                    const std::wstring_view line1(sf.value.data(), split);
+                                    const std::wstring_view line2(sf.value.data() + split, sf.value.size() - split);
+                                    if (auto tl1 = ctx.brushes->CreateTextLayout(
+                                            line1, core::TextFormatRole::Subtitle, inner_w, l1_h, false)) {
+                                        tl1->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                                        tl1->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                                        ctx.dc->DrawTextLayout(
+                                            D2D1::Point2F(trc.left + pad_x, val_y), tl1.Get(), text_pri);
+                                    }
+                                    if (auto tl2 = ctx.brushes->CreateTextLayout(
+                                            line2, core::TextFormatRole::Subtitle, inner_w, l2_h, true)) {
+                                        tl2->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                                        tl2->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                                        ctx.dc->DrawTextLayout(
+                                            D2D1::Point2F(trc.left + pad_x, val_y + l1_h), tl2.Get(), text_pri);
+                                    }
+                                } else {
+                                    vl->SetMaxHeight(max_val_h);
+                                    ctx.dc->DrawTextLayout(
+                                        D2D1::Point2F(trc.left + pad_x, val_y),
+                                        vl.Get(),
+                                        text_pri,
+                                        D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                }
+                            } else {
+                                const float val_h = (tm.height > 0.0f)
+                                    ? (std::min)(max_val_h, std::ceil(tm.height) + 1.0f)
+                                    : 23.0f;
+                                vl->SetMaxHeight(val_h);
+                                ctx.dc->DrawTextLayout(
+                                    D2D1::Point2F(trc.left + pad_x, val_y),
+                                    vl.Get(),
+                                    text_pri,
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                            }
                         }
                     }
-                    if (text_sec && !sf.sub_value.empty()) {
+                    if (text_sec && has_sub) {
                         if (auto sl = ctx.brushes->CreateTextLayout(
                                 sf.sub_value, core::TextFormatRole::Caption, inner_w, 18.0f, true)) {
                             sl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -18757,6 +18799,30 @@ SettingsDialogWindow::~SettingsDialogWindow() noexcept {
 bool SettingsDialogWindow::Initialize(const ShellHostContext& ctx) {
     ctx_ = ctx;
     alive_token_ = std::make_shared<AsyncLifetime>();
+    if (ctx_.eventBus != nullptr) {
+        wallpaper_thumb_sub_ = ctx_.eventBus->SubscribeScoped<events::DesktopWallpaperThumbUpdatedEvent>(
+            [this](const events::DesktopWallpaperThumbUpdatedEvent&) {
+                if (!is_visible_ || !IsValid() || !root_widget_) {
+                    return;
+                }
+                if (active_tab_ == NavTab::About) {
+                    EnsureAboutWallpaperPreviewLoaded();
+                    root_widget_->RebuildRows();
+                    root_widget_->Invalidate();
+                    if (surface_.IsValid()) {
+                        surface_.Invalidate();
+                        widget_host_.RenderToSurface();
+                    }
+                } else if (active_tab_ == NavTab::Personalization) {
+                    EnsurePersonalizationWallpapersLoaded(false);
+                    root_widget_->Invalidate();
+                    if (surface_.IsValid()) {
+                        surface_.Invalidate();
+                        widget_host_.RenderToSurface();
+                    }
+                }
+            });
+    }
     return true;
 }
 
@@ -18766,6 +18832,7 @@ void SettingsDialogWindow::Shutdown() noexcept {
     }
 
     os::OcrModelManager::Instance().SetProgressCallback({});
+    wallpaper_thumb_sub_.Reset();
 
     if (alive_token_) {
         alive_token_->alive.store(false, std::memory_order_release);
@@ -19621,7 +19688,9 @@ void SettingsDialogWindow::RefreshThemeAndMaterial() {
     }
 
     if (is_visible_ && root_widget_) {
-        if (active_tab_ == NavTab::Personalization) {
+        if (active_tab_ == NavTab::About) {
+            EnsureAboutWallpaperPreviewLoaded();
+        } else if (active_tab_ == NavTab::Personalization) {
             EnsurePersonalizationWallpapersLoaded(true);
             EnsurePersonalizationLockScreenLoaded(false);
         }
@@ -19664,8 +19733,15 @@ void SettingsDialogWindow::OnDisplayTopologyChanged() {
     if (mode_ == DialogMode::FullSettings && active_tab_ == NavTab::Personalization) {
         pers_wp_state_key_.clear();
         pers_lock_state_key_.clear();
-        EnsurePersonalizationWallpapersLoaded(false);
-        EnsurePersonalizationLockScreenLoaded(false);
+        EnsurePersonalizationWallpapersLoaded(true);
+        EnsurePersonalizationLockScreenLoaded(true);
+        if (root_widget_) {
+            root_widget_->RebuildRows();
+        }
+    } else if (mode_ == DialogMode::FullSettings && active_tab_ == NavTab::About) {
+        about_wp_key_.clear();
+        about_wp_snap_gen_ = 0;
+        EnsureAboutWallpaperPreviewLoaded();
         if (root_widget_) {
             root_widget_->RebuildRows();
         }
@@ -21017,15 +21093,61 @@ void SettingsDialogWindow::SetSystemDesktopWallpaper(std::wstring_view wallpaper
     core::ThemeManager::RecordSystemWallpaperHistory(wallpaper_path);
 }
 
-void SettingsDialogWindow::ApplyLandscapeWallpaperPath(const std::wstring& path) {
+void SettingsDialogWindow::ApplyLandscapeWallpaperPath(
+    const std::wstring& path,
+    bool separate_from_portrait) {
     if (ctx_.configCenter == nullptr || path.empty()) {
         return;
     }
     auto updated = ctx_.configCenter->GetThemeConfig();
+    std::wstring prev_landscape = updated.wallpaper.wallpaper_landscape;
+    if (prev_landscape.empty()) {
+        prev_landscape = core::ThemeManager::QuerySystemDesktopWallpaperPath();
+    }
+    bool moved_prev_to_portrait = false;
+    if (separate_from_portrait && updated.wallpaper.wallpaper_portrait.empty() &&
+        !prev_landscape.empty() && ::_wcsicmp(prev_landscape.c_str(), path.c_str()) != 0) {
+        // Move the currently displayed portrait wallpaper to portrait ownership and remove it
+        // from Windows' landscape BackgroundHistoryPath0..4 so it never leaks into landscape history.
+        updated.wallpaper.wallpaper_portrait = prev_landscape;
+        RecordPortraitHistoryEntry(updated.wallpaper.wallpaper_portrait_history, prev_landscape);
+        core::ThemeManager::RemoveSystemWallpaperHistory(prev_landscape);
+        moved_prev_to_portrait = true;
+    }
     updated.wallpaper.mode = "image";
     updated.wallpaper.wallpaper_landscape = path;
     (void)core::ThemeManager::ApplySystemWallpaperFitStyle(updated.wallpaper.GetFitModeEnum());
+    if (!moved_prev_to_portrait &&
+        !prev_landscape.empty() && ::_wcsicmp(prev_landscape.c_str(), path.c_str()) != 0) {
+        core::ThemeManager::RecordSystemWallpaperHistory(prev_landscape);
+    }
     SetSystemDesktopWallpaper(path);
+    (void)ctx_.configCenter->SaveThemeConfig(updated, true);
+    if (ctx_.themeManager != nullptr) {
+        (void)ctx_.themeManager->RefreshTheme(true);
+    }
+    EnsurePersonalizationWallpapersLoaded(true);
+    if (root_widget_) {
+        root_widget_->RebuildRows();
+    }
+    if (is_visible_ && surface_.IsValid()) {
+        surface_.Invalidate();
+        widget_host_.RenderToSurface();
+    }
+}
+
+void SettingsDialogWindow::ApplyPortraitWallpaperPath(const std::wstring& path) {
+    if (ctx_.configCenter == nullptr || path.empty()) {
+        return;
+    }
+    auto updated = ctx_.configCenter->GetThemeConfig();
+    const std::wstring prev_portrait = updated.wallpaper.wallpaper_portrait;
+    updated.wallpaper.mode = "image";
+    updated.wallpaper.wallpaper_portrait = path;
+    if (!prev_portrait.empty() && ::_wcsicmp(prev_portrait.c_str(), path.c_str()) != 0) {
+        RecordPortraitHistoryEntry(updated.wallpaper.wallpaper_portrait_history, prev_portrait);
+    }
+    RecordPortraitHistoryEntry(updated.wallpaper.wallpaper_portrait_history, path);
     (void)ctx_.configCenter->SaveThemeConfig(updated, true);
     if (ctx_.themeManager != nullptr) {
         (void)ctx_.themeManager->RefreshTheme(true);
@@ -21048,12 +21170,26 @@ void SettingsDialogWindow::ClearPortraitWallpaperPath() {
     if (updated.wallpaper.wallpaper_portrait.empty()) {
         return;
     }
-    updated.wallpaper.wallpaper_portrait.clear();
+    const std::wstring prev_portrait = updated.wallpaper.wallpaper_portrait;
+    RecordPortraitHistoryEntry(updated.wallpaper.wallpaper_portrait_history, prev_portrait);
+    const bool mon_is_portrait = core::QueryMonitorOrientationAspect(active_monitor_).is_portrait;
+    if (mon_is_portrait) {
+        // In portrait mode, "Landscape wallpaper -> Reset" makes landscape follow the active portrait wallpaper.
+        const std::wstring prev_landscape = updated.wallpaper.wallpaper_landscape;
+        updated.wallpaper.wallpaper_landscape = prev_portrait;
+        updated.wallpaper.wallpaper_portrait.clear();
+        if (!prev_landscape.empty() && ::_wcsicmp(prev_landscape.c_str(), prev_portrait.c_str()) != 0) {
+            core::ThemeManager::RecordSystemWallpaperHistory(prev_landscape);
+        }
+        SetSystemDesktopWallpaper(prev_portrait);
+    } else {
+        updated.wallpaper.wallpaper_portrait.clear();
+    }
     (void)ctx_.configCenter->SaveThemeConfig(updated, true);
     if (ctx_.themeManager != nullptr) {
         (void)ctx_.themeManager->RefreshTheme(true);
     }
-    EnsurePersonalizationWallpapersLoaded(false);
+    EnsurePersonalizationWallpapersLoaded(true);
     if (root_widget_) {
         root_widget_->RebuildRows();
     }
@@ -21063,7 +21199,7 @@ void SettingsDialogWindow::ClearPortraitWallpaperPath() {
     }
 }
 
-void SettingsDialogWindow::BrowseWallpaperPath(bool is_portrait) {
+void SettingsDialogWindow::BrowseWallpaperPath(bool is_portrait, bool separate_from_portrait) {
     if (browse_modal_open_ || ctx_.configCenter == nullptr) {
         return;
     }
@@ -21071,6 +21207,7 @@ void SettingsDialogWindow::BrowseWallpaperPath(bool is_portrait) {
     ScopedFlagGuard modal_guard(browse_modal_open_);
     used_shell_file_dialog_ = true;
 
+    const bool mon_is_portrait = core::QueryMonitorOrientationAspect(active_monitor_).is_portrait;
     const auto cur_theme = ctx_.configCenter->GetThemeConfig();
     std::wstring init_path = is_portrait
         ? cur_theme.wallpaper.wallpaper_portrait
@@ -21081,7 +21218,9 @@ void SettingsDialogWindow::BrowseWallpaperPath(bool is_portrait) {
     const std::wstring title(
         is_portrait
             ? TrZhEn(L"选择竖屏桌面壁纸", L"Select Portrait Wallpaper")
-            : TrZhEn(L"选择横屏桌面壁纸", L"Select Landscape Wallpaper"));
+            : ((mon_is_portrait && !separate_from_portrait)
+                ? TrZhEn(L"选择桌面壁纸", L"Select Desktop Wallpaper")
+                : TrZhEn(L"选择横屏桌面壁纸", L"Select Landscape Wallpaper")));
 
     const auto picked = RunShellFileOrFolderDialog(GetHwnd(), false, title, init_path);
     ::CoFreeUnusedLibrariesEx(0, 0);
@@ -21091,18 +21230,9 @@ void SettingsDialogWindow::BrowseWallpaperPath(bool is_portrait) {
     }
 
     if (is_portrait) {
-        auto updated = ctx_.configCenter->GetThemeConfig();
-        updated.wallpaper.wallpaper_portrait = *picked;
-        (void)ctx_.configCenter->SaveThemeConfig(updated, true);
-        if (ctx_.themeManager != nullptr) {
-            (void)ctx_.themeManager->RefreshTheme(true);
-        }
-        EnsurePersonalizationWallpapersLoaded(false);
-        if (root_widget_) {
-            root_widget_->RebuildRows();
-        }
+        ApplyPortraitWallpaperPath(*picked);
     } else {
-        ApplyLandscapeWallpaperPath(*picked);
+        ApplyLandscapeWallpaperPath(*picked, separate_from_portrait);
     }
 }
 
@@ -21123,7 +21253,7 @@ void SettingsDialogWindow::RefreshLockScreenInfo() {
     lock_screen_loaded_ = true;
 }
 
-void SettingsDialogWindow::BrowseLockScreenWallpaper() {
+void SettingsDialogWindow::BrowseLockScreenWallpaper(bool is_portrait, bool separate_from_portrait) {
     if (browse_modal_open_ || lock_screen_busy_) {
         return;
     }
@@ -21131,20 +21261,92 @@ void SettingsDialogWindow::BrowseLockScreenWallpaper() {
     ScopedFlagGuard modal_guard(browse_modal_open_);
     used_shell_file_dialog_ = true;
 
-    const std::wstring title(TrZhEn(L"选择锁屏壁纸", L"Select Lock Screen Image"));
+    std::wstring init_path = lock_screen_info_.current_image_path;
+    if (ctx_.configCenter != nullptr) {
+        const auto cur_theme = ctx_.configCenter->GetThemeConfig();
+        if (is_portrait && !cur_theme.wallpaper.lockscreen_portrait.empty()) {
+            init_path = cur_theme.wallpaper.lockscreen_portrait;
+        } else if (!is_portrait && !cur_theme.wallpaper.lockscreen_landscape.empty()) {
+            init_path = cur_theme.wallpaper.lockscreen_landscape;
+        }
+    }
+
+    const std::wstring title(
+        is_portrait
+            ? TrZhEn(L"选择竖屏锁屏壁纸", L"Select Portrait Lock Screen Image")
+            : (separate_from_portrait
+                ? TrZhEn(L"选择横屏锁屏壁纸", L"Select Landscape Lock Screen Image")
+                : TrZhEn(L"选择锁屏壁纸", L"Select Lock Screen Image")));
     const auto picked = RunShellFileOrFolderDialog(
-        GetHwnd(), false, title, lock_screen_info_.current_image_path);
+        GetHwnd(), false, title, init_path);
     ::CoFreeUnusedLibrariesEx(0, 0);
 
     if (!picked.has_value() || picked->empty()) {
         return;
     }
 
-    ApplyLockScreenWallpaperPath(*picked);
+    ApplyLockScreenWallpaperPath(*picked, is_portrait, separate_from_portrait);
 }
 
-void SettingsDialogWindow::ApplyLockScreenWallpaperPath(const std::wstring& chosen_path) {
+void SettingsDialogWindow::ApplyLockScreenWallpaperPath(
+    const std::wstring& chosen_path,
+    bool is_portrait,
+    bool separate_from_portrait) {
     if (chosen_path.empty() || lock_screen_busy_) {
+        return;
+    }
+
+    const bool mon_is_portrait = core::QueryMonitorOrientationAspect(active_monitor_).is_portrait;
+    bool has_portrait_lock = is_portrait;
+
+    if (ctx_.configCenter != nullptr) {
+        auto updated = ctx_.configCenter->GetThemeConfig();
+        if (is_portrait) {
+            const std::wstring prev_portrait = updated.wallpaper.lockscreen_portrait;
+            if (updated.wallpaper.lockscreen_landscape.empty() &&
+                !lock_screen_info_.current_image_path.empty() &&
+                ::_wcsicmp(lock_screen_info_.current_image_path.c_str(), chosen_path.c_str()) != 0) {
+                updated.wallpaper.lockscreen_landscape = lock_screen_info_.current_image_path;
+            }
+            updated.wallpaper.lockscreen_portrait = chosen_path;
+            if (!prev_portrait.empty() && ::_wcsicmp(prev_portrait.c_str(), chosen_path.c_str()) != 0) {
+                RecordPortraitHistoryEntry(updated.wallpaper.lockscreen_portrait_history, prev_portrait);
+            }
+            RecordPortraitHistoryEntry(updated.wallpaper.lockscreen_portrait_history, chosen_path);
+        } else {
+            if (separate_from_portrait && updated.wallpaper.lockscreen_portrait.empty()) {
+                const std::wstring prev_active = !updated.wallpaper.lockscreen_landscape.empty()
+                    ? updated.wallpaper.lockscreen_landscape
+                    : lock_screen_info_.current_image_path;
+                if (!prev_active.empty() && ::_wcsicmp(prev_active.c_str(), chosen_path.c_str()) != 0) {
+                    updated.wallpaper.lockscreen_portrait = prev_active;
+                    RecordPortraitHistoryEntry(updated.wallpaper.lockscreen_portrait_history, prev_active);
+                }
+            }
+            updated.wallpaper.lockscreen_landscape = chosen_path;
+        }
+        has_portrait_lock = !updated.wallpaper.lockscreen_portrait.empty();
+        (void)ctx_.configCenter->SaveThemeConfig(updated, true);
+    }
+
+    // Only apply immediately to Windows LockScreen when editing the currently active orientation.
+    // Otherwise keep the active OS lock screen untouched; ShellHostApp swaps on WM_DISPLAYCHANGE.
+    const bool apply_to_os_now =
+        (is_portrait && mon_is_portrait) ||
+        (!is_portrait && (!mon_is_portrait || !has_portrait_lock));
+
+    if (!apply_to_os_now) {
+        EnsurePersonalizationLockScreenLoaded(true);
+        ShowToastInfo(std::wstring(TrZhEn(
+            L"已保存，旋转屏幕时将自动切换",
+            L"Saved; will switch automatically on rotation")));
+        if (is_visible_ && root_widget_) {
+            root_widget_->RebuildRows();
+        }
+        if (is_visible_ && surface_.IsValid()) {
+            surface_.Invalidate();
+            widget_host_.RenderToSurface();
+        }
         return;
     }
 
@@ -21206,6 +21408,44 @@ void SettingsDialogWindow::ApplyLockScreenWallpaperPath(const std::wstring& chos
         if (root_widget_) {
             root_widget_->RebuildRows();
         }
+    }
+}
+
+void SettingsDialogWindow::ClearPortraitLockScreenPath() {
+    if (ctx_.configCenter == nullptr || lock_screen_busy_) {
+        return;
+    }
+    auto updated = ctx_.configCenter->GetThemeConfig();
+    if (updated.wallpaper.lockscreen_portrait.empty()) {
+        return;
+    }
+    const std::wstring prev_portrait = updated.wallpaper.lockscreen_portrait;
+    RecordPortraitHistoryEntry(updated.wallpaper.lockscreen_portrait_history, prev_portrait);
+    const bool mon_is_portrait = core::QueryMonitorOrientationAspect(active_monitor_).is_portrait;
+    if (mon_is_portrait) {
+        // In portrait mode, "Landscape lock screen -> Reset" makes landscape follow the active portrait lock screen.
+        updated.wallpaper.lockscreen_landscape = prev_portrait;
+        updated.wallpaper.lockscreen_portrait.clear();
+        (void)ctx_.configCenter->SaveThemeConfig(updated, true);
+
+        const DWORD attrs = ::GetFileAttributesW(prev_portrait.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+            ::_wcsicmp(lock_screen_info_.current_image_path.c_str(), prev_portrait.c_str()) != 0) {
+            ApplyLockScreenWallpaperPath(prev_portrait, false, false);
+            return;
+        }
+    } else {
+        updated.wallpaper.lockscreen_portrait.clear();
+        (void)ctx_.configCenter->SaveThemeConfig(updated, true);
+    }
+
+    EnsurePersonalizationLockScreenLoaded(true);
+    if (root_widget_) {
+        root_widget_->RebuildRows();
+    }
+    if (is_visible_ && surface_.IsValid()) {
+        surface_.Invalidate();
+        widget_host_.RenderToSurface();
     }
 }
 
@@ -21289,6 +21529,7 @@ void SettingsDialogWindow::ReleaseAboutWallpaperPreview(bool keep_cpu_pixels) no
         ++about_wp_seq_;
         about_wp_loading_ = false;
         about_wp_key_.clear();
+        about_wp_snap_gen_ = 0;
         about_wp_px_w_ = 0;
         about_wp_px_h_ = 0;
         about_wp_pixels_.clear();
@@ -21298,31 +21539,45 @@ void SettingsDialogWindow::ReleaseAboutWallpaperPreview(bool keep_cpu_pixels) no
 
 void SettingsDialogWindow::EnsureAboutWallpaperPreviewLoaded() {
     core::WallpaperMode wp_mode = core::WallpaperMode::Image;
+    core::WallpaperFitMode fit_mode = core::WallpaperFitMode::Fill;
     std::wstring wp_path;
     ColorRgba fallback_col = ColorRgba::FromHex("#1E1E2E");
+
+    const core::MonitorOrientationAspect orient = core::QueryMonitorOrientationAspect(active_monitor_);
+    const AboutHeroThumbSizeDip thumb_sz = ComputeAboutHeroThumbSizeDip(orient);
+    const uint32_t target_px_w = std::max<uint32_t>(72u, static_cast<uint32_t>(std::lround(thumb_sz.thumb_w * 2.0f)));
+    const uint32_t target_px_h = std::max<uint32_t>(72u, static_cast<uint32_t>(std::lround(thumb_sz.thumb_h * 2.0f)));
 
     if (ctx_.configCenter != nullptr) {
         const auto theme_cfg = ctx_.configCenter->GetThemeConfig();
         wp_mode = theme_cfg.wallpaper.GetModeEnum();
+        fit_mode = theme_cfg.wallpaper.GetFitModeEnum();
         fallback_col = theme_cfg.wallpaper.fallback_solid_color;
-        wp_path = theme_cfg.wallpaper.wallpaper_landscape;
+        if (orient.is_portrait && !theme_cfg.wallpaper.wallpaper_portrait.empty()) {
+            wp_path = theme_cfg.wallpaper.wallpaper_portrait;
+        } else {
+            wp_path = theme_cfg.wallpaper.wallpaper_landscape;
+        }
     }
     if (wp_mode == core::WallpaperMode::Image && wp_path.empty() && ctx_.themeManager != nullptr) {
-        wp_path = ctx_.themeManager->GetResolvedTheme().landscape_wallpaper_path;
+        const auto resolved = ctx_.themeManager->GetResolvedTheme();
+        fit_mode = resolved.wallpaper_fit_mode;
+        wp_path = (orient.is_portrait && !resolved.portrait_wallpaper_path.empty())
+            ? resolved.portrait_wallpaper_path
+            : resolved.landscape_wallpaper_path;
     }
     if (wp_mode == core::WallpaperMode::Image && wp_path.empty()) {
-        wchar_t sys_wp[MAX_PATH]{};
-        if (::SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, sys_wp, 0) != FALSE && sys_wp[0] != L'\0') {
-            wp_path = sys_wp;
-        }
+        wp_path = core::ThemeManager::QuerySystemDesktopWallpaperPath();
     }
 
     about_wp_fallback_color_ = fallback_col;
 
     if (wp_mode == core::WallpaperMode::Solid || wp_path.empty()) {
+        ++about_wp_seq_;
         about_wp_is_solid_ = true;
         about_wp_loading_ = false;
         about_wp_key_ = L"solid";
+        about_wp_snap_gen_ = 0;
         about_wp_bitmap_.Reset();
         about_wp_bitmap_dc_ = nullptr;
         about_wp_pixels_.clear();
@@ -21331,58 +21586,124 @@ void SettingsDialogWindow::EnsureAboutWallpaperPreviewLoaded() {
         return;
     }
 
-    if (about_wp_key_ == wp_path && !about_wp_is_solid_ &&
+    const std::wstring desired_key = std::format(L"{}|{}x{}", wp_path, target_px_w, target_px_h);
+
+    // Fast path: derive monitor-aspect rounded thumbnail synchronously (<0.2ms) from
+    // ThemeManager's resident DesktopWallpaperThumbCache for 0ms cold-start paint.
+    if (ctx_.themeManager != nullptr) {
+        if (auto snap = ctx_.themeManager->GetDesktopWallpaperThumb();
+            snap && snap->mode == core::WallpaperMode::Image &&
+            ::_wcsicmp(snap->path.c_str(), wp_path.c_str()) == 0) {
+            if (snap->failed) {
+                ++about_wp_seq_;
+                about_wp_key_ = desired_key;
+                about_wp_snap_gen_ = snap->generation;
+                about_wp_is_solid_ = true;
+                about_wp_loading_ = false;
+                about_wp_bitmap_.Reset();
+                about_wp_bitmap_dc_ = nullptr;
+                about_wp_pixels_.clear();
+                about_wp_px_w_ = 0;
+                about_wp_px_h_ = 0;
+                return;
+            }
+            const bool snap_orient_matches =
+                !snap->main_pixels.empty() &&
+                snap->main_w > 0u && snap->main_h > 0u &&
+                ((snap->main_h > snap->main_w) == orient.is_portrait);
+            if (snap->fit_mode == core::WallpaperFitMode::Fill && snap_orient_matches) {
+                if (::_wcsicmp(about_wp_key_.c_str(), desired_key.c_str()) == 0 &&
+                    about_wp_snap_gen_ == snap->generation &&
+                    !about_wp_is_solid_ && !about_wp_pixels_.empty()) {
+                    return;
+                }
+                std::vector<uint8_t> derived = core::CropAndScalePbgra(
+                    snap->main_pixels, snap->main_w, snap->main_h, target_px_w, target_px_h);
+                if (!derived.empty()) {
+                    core::BakeRoundedCornersAndBezelPbgra(derived, target_px_w, target_px_h, 12.0f, true);
+                    ++about_wp_seq_;
+                    about_wp_key_ = desired_key;
+                    about_wp_snap_gen_ = snap->generation;
+                    about_wp_is_solid_ = false;
+                    about_wp_loading_ = false;
+                    about_wp_bitmap_.Reset();
+                    about_wp_bitmap_dc_ = nullptr;
+                    about_wp_pixels_ = std::move(derived);
+                    about_wp_px_w_ = target_px_w;
+                    about_wp_px_h_ = target_px_h;
+                    return;
+                }
+            }
+        }
+
+        if (fit_mode == core::WallpaperFitMode::Fill &&
+            ctx_.themeManager->IsDesktopWallpaperThumbPendingForPathAndOrientation(wp_path, orient.is_portrait)) {
+            about_wp_key_ = desired_key;
+            about_wp_is_solid_ = false;
+            about_wp_loading_ = true;
+            return;
+        }
+    }
+
+    if (::_wcsicmp(about_wp_key_.c_str(), desired_key.c_str()) == 0 && !about_wp_is_solid_ &&
         (!about_wp_pixels_.empty() || about_wp_loading_)) {
         return;
     }
 
-    about_wp_key_ = wp_path;
+    about_wp_key_ = desired_key;
+    about_wp_snap_gen_ = 0;
     about_wp_is_solid_ = false;
     about_wp_loading_ = true;
     const uint64_t req_seq = ++about_wp_seq_;
 
-    auto decode_thumb = [](const std::wstring& path) -> std::vector<uint8_t> {
-        return DecodeRoundedWallpaperThumbPbgra(path, 224u, 126u, 12.0f);
+    auto decode_thumb = [fallback_col, target_px_w, target_px_h](const std::wstring& path) -> std::vector<uint8_t> {
+        std::vector<uint8_t> pixels = core::DecodeWallpaperThumbPbgra(
+            path, target_px_w, target_px_h, core::WallpaperFitMode::Fill, fallback_col);
+        if (!pixels.empty()) {
+            core::BakeRoundedCornersAndBezelPbgra(pixels, target_px_w, target_px_h, 12.0f, true);
+        }
+        return pixels;
     };
 
     if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
         std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
         auto* bus = ctx_.eventBus;
-        ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq, path = wp_path, decode_thumb]() {
-            std::vector<uint8_t> decoded = decode_thumb(path);
-            bus->PostCallbackToMainThread(
-                [this, weak_alive, req_seq, decoded = std::move(decoded)]() mutable {
-                    auto guard = weak_alive.lock();
-                    if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                        req_seq != about_wp_seq_) {
-                        return;
-                    }
-                    about_wp_loading_ = false;
-                    about_wp_bitmap_.Reset();
-                    about_wp_bitmap_dc_ = nullptr;
-                    const bool became_solid = decoded.empty();
-                    if (!became_solid) {
-                        about_wp_pixels_ = std::move(decoded);
-                        about_wp_px_w_ = 224u;
-                        about_wp_px_h_ = 126u;
-                    } else {
-                        about_wp_is_solid_ = true;
-                        about_wp_pixels_.clear();
-                        about_wp_px_w_ = 0;
-                        about_wp_px_h_ = 0;
-                    }
-                    if (is_visible_ && active_tab_ == NavTab::About && root_widget_) {
-                        if (became_solid) {
-                            root_widget_->RebuildRows();
+        ctx_.threadPool->SubmitMta(
+            [this, weak_alive, bus, req_seq, target_px_w, target_px_h, path = wp_path, decode_thumb]() {
+                std::vector<uint8_t> decoded = decode_thumb(path);
+                bus->PostCallbackToMainThread(
+                    [this, weak_alive, req_seq, target_px_w, target_px_h, decoded = std::move(decoded)]() mutable {
+                        auto guard = weak_alive.lock();
+                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                            req_seq != about_wp_seq_) {
+                            return;
                         }
-                        root_widget_->Invalidate();
-                        if (surface_.IsValid()) {
-                            surface_.Invalidate();
-                            widget_host_.RenderToSurface();
+                        about_wp_loading_ = false;
+                        about_wp_bitmap_.Reset();
+                        about_wp_bitmap_dc_ = nullptr;
+                        const bool became_solid = decoded.empty();
+                        if (!became_solid) {
+                            about_wp_pixels_ = std::move(decoded);
+                            about_wp_px_w_ = target_px_w;
+                            about_wp_px_h_ = target_px_h;
+                        } else {
+                            about_wp_is_solid_ = true;
+                            about_wp_pixels_.clear();
+                            about_wp_px_w_ = 0;
+                            about_wp_px_h_ = 0;
                         }
-                    }
-                });
-        });
+                        if (is_visible_ && active_tab_ == NavTab::About && root_widget_) {
+                            if (became_solid) {
+                                root_widget_->RebuildRows();
+                            }
+                            root_widget_->Invalidate();
+                            if (surface_.IsValid()) {
+                                surface_.Invalidate();
+                                widget_host_.RenderToSurface();
+                            }
+                        }
+                    });
+            });
     } else {
         std::vector<uint8_t> decoded = decode_thumb(wp_path);
         about_wp_loading_ = false;
@@ -21390,8 +21711,8 @@ void SettingsDialogWindow::EnsureAboutWallpaperPreviewLoaded() {
         about_wp_bitmap_dc_ = nullptr;
         if (!decoded.empty()) {
             about_wp_pixels_ = std::move(decoded);
-            about_wp_px_w_ = 224u;
-            about_wp_px_h_ = 126u;
+            about_wp_px_w_ = target_px_w;
+            about_wp_px_h_ = target_px_h;
         } else {
             about_wp_is_solid_ = true;
         }
@@ -21409,12 +21730,15 @@ void SettingsDialogWindow::ReleasePersonalizationWallpaperPreviews(bool keep_cpu
     }
     pers_lock_main_.bitmap.Reset();
     pers_lock_main_.bitmap_dc = nullptr;
+    pers_lock_secondary_.bitmap.Reset();
+    pers_lock_secondary_.bitmap_dc = nullptr;
     for (auto& entry : pers_lock_recent_) {
         entry.bitmap.Reset();
         entry.bitmap_dc = nullptr;
     }
     if (!keep_cpu_pixels) {
         ++pers_wp_seq_;
+        pers_wp_main_waiting_shared_ = false;
         pers_wp_loading_ = false;
         pers_wp_state_key_.clear();
         pers_wp_main_ = {};
@@ -21429,6 +21753,8 @@ void SettingsDialogWindow::ReleasePersonalizationWallpaperPreviews(bool keep_cpu
         pers_lock_state_key_.clear();
         pers_lock_main_ = {};
         pers_lock_main_.pixels.shrink_to_fit();
+        pers_lock_secondary_ = {};
+        pers_lock_secondary_.pixels.shrink_to_fit();
         pers_lock_recent_.clear();
         pers_lock_recent_.shrink_to_fit();
     }
@@ -21440,6 +21766,7 @@ void SettingsDialogWindow::EnsurePersonalizationWallpapersLoaded(bool force_refr
     ColorRgba fallback_col = ColorRgba::FromHex("#1E1E2E");
     std::wstring landscape_path;
     std::wstring portrait_path;
+    std::vector<std::wstring> portrait_history;
 
     if (ctx_.configCenter != nullptr) {
         const auto theme_cfg = ctx_.configCenter->GetThemeConfig();
@@ -21448,6 +21775,7 @@ void SettingsDialogWindow::EnsurePersonalizationWallpapersLoaded(bool force_refr
         fallback_col = theme_cfg.wallpaper.fallback_solid_color;
         landscape_path = theme_cfg.wallpaper.wallpaper_landscape;
         portrait_path = theme_cfg.wallpaper.wallpaper_portrait;
+        portrait_history = theme_cfg.wallpaper.wallpaper_portrait_history;
     }
     if (landscape_path.empty() && ctx_.themeManager != nullptr) {
         landscape_path = ctx_.themeManager->GetResolvedTheme().landscape_wallpaper_path;
@@ -21459,6 +21787,7 @@ void SettingsDialogWindow::EnsurePersonalizationWallpapersLoaded(bool force_refr
     if (wp_mode == core::WallpaperMode::Solid) {
         if (pers_wp_state_key_ != L"solid") {
             ++pers_wp_seq_;
+            pers_wp_main_waiting_shared_ = false;
             pers_wp_loading_ = false;
             pers_wp_main_ = {};
             pers_wp_main_.pixels.shrink_to_fit();
@@ -21471,16 +21800,26 @@ void SettingsDialogWindow::EnsurePersonalizationWallpapersLoaded(bool force_refr
         return;
     }
 
-    const float aspect = QueryMonitorLandscapeAspect(active_monitor_);
-    const float portrait_aspect = 1.0f / aspect;
-    const uint32_t main_px_h = 240u;
-    const uint32_t main_px_w = std::max<uint32_t>(160u, static_cast<uint32_t>(std::lround(static_cast<float>(main_px_h) * aspect)));
-    const uint32_t port_px_h = 240u;
-    const uint32_t port_px_w = std::max<uint32_t>(96u, static_cast<uint32_t>(std::lround(static_cast<float>(port_px_h) * portrait_aspect)));
-    const uint32_t rec_px_w = 288u;
-    const uint32_t rec_px_h = std::max<uint32_t>(96u, static_cast<uint32_t>(std::lround(static_cast<float>(rec_px_w) / aspect)));
+    const core::MonitorOrientationAspect orient = core::QueryMonitorOrientationAspect(active_monitor_);
+    const bool mon_is_portrait = orient.is_portrait;
+    const bool has_portrait_wp = !portrait_path.empty();
+    const bool edit_portrait_primary = (mon_is_portrait && has_portrait_wp);
 
-    // Build ordered recent list (active landscape first if valid, followed by OS BackgroundHistoryPath0..4 + built-in fallback)
+    const std::wstring& primary_path = edit_portrait_primary ? portrait_path : landscape_path;
+    const std::wstring secondary_path = has_portrait_wp
+        ? (mon_is_portrait ? landscape_path : portrait_path)
+        : std::wstring{};
+
+    const auto [main_px_w, main_px_h] = core::ComputeDesktopWallpaperMainThumbSize(orient.actual_aspect);
+    const auto [sec_px_w, sec_px_h] = core::ComputeDesktopWallpaperMainThumbSize(1.0f / orient.actual_aspect);
+    const uint32_t rec_px_w = mon_is_portrait ? 160u : 288u;
+    const uint32_t rec_px_h = mon_is_portrait
+        ? std::max<uint32_t>(160u, static_cast<uint32_t>(std::lround(static_cast<float>(rec_px_w) / orient.actual_aspect)))
+        : std::max<uint32_t>(96u, static_cast<uint32_t>(std::lround(static_cast<float>(rec_px_w) / orient.actual_aspect)));
+
+    // Build ordered recent-5 list matching the active editing orientation:
+    // - Portrait + independent portrait wallpaper: portrait_wallpaper + wallpaper_portrait_history (padded with OS recent)
+    // - Otherwise (landscape, or single-wallpaper portrait): landscape_path + OS BackgroundHistoryPath0..4
     std::vector<std::wstring> desired_recent;
     desired_recent.reserve(5);
     auto append_unique_valid = [&](const std::wstring& p) {
@@ -21493,7 +21832,15 @@ void SettingsDialogWindow::EnsurePersonalizationWallpapersLoaded(bool force_refr
         desired_recent.push_back(p);
     };
 
-    if (!force_refresh_history && !pers_wp_recent_.empty()) {
+    if (edit_portrait_primary) {
+        append_unique_valid(portrait_path);
+        for (const auto& p : portrait_history) {
+            append_unique_valid(p);
+        }
+        if (desired_recent.size() < 5u) {
+            AppendBuiltinDesktopWallpapers(append_unique_valid);
+        }
+    } else if (!force_refresh_history && !pers_wp_recent_.empty()) {
         append_unique_valid(landscape_path);
         for (const auto& existing : pers_wp_recent_) {
             append_unique_valid(existing.path);
@@ -21507,16 +21854,24 @@ void SettingsDialogWindow::EnsurePersonalizationWallpapersLoaded(bool force_refr
     }
 
     const uint32_t bg_packed = core::ThemeManager::PackColorRgbaToUint32(fallback_col);
+    const auto shared_snap = (ctx_.themeManager != nullptr)
+        ? ctx_.themeManager->GetDesktopWallpaperThumb()
+        : nullptr;
+    const uint64_t snap_gen = shared_snap ? shared_snap->generation : 0u;
+
     std::wstring next_key = std::format(
-        L"{}x{}|{}x{}|{}|{:08X}|{}|{}|",
+        L"{}x{}|{}x{}|{}x{}|{}|{:08X}|{}|{}|{}|",
         main_px_w,
         main_px_h,
-        port_px_w,
-        port_px_h,
+        sec_px_w,
+        sec_px_h,
+        rec_px_w,
+        rec_px_h,
         static_cast<int>(fit_mode),
         bg_packed,
-        landscape_path,
-        portrait_path);
+        snap_gen,
+        primary_path,
+        secondary_path);
     for (const auto& p : desired_recent) {
         next_key += p;
         next_key.push_back(L';');
@@ -21527,7 +21882,7 @@ void SettingsDialogWindow::EnsurePersonalizationWallpapersLoaded(bool force_refr
     }
     const bool preview_params_changed =
         (pers_wp_main_.px_w != main_px_w || pers_wp_main_.px_h != main_px_h ||
-         (!portrait_path.empty() && (pers_wp_portrait_.px_w != port_px_w || pers_wp_portrait_.px_h != port_px_h)) ||
+         (!secondary_path.empty() && (pers_wp_portrait_.px_w != sec_px_w || pers_wp_portrait_.px_h != sec_px_h)) ||
          pers_wp_state_key_.find(std::format(L"|{}|{:08X}|", static_cast<int>(fit_mode), bg_packed)) == std::wstring::npos);
     pers_wp_state_key_ = next_key;
 
@@ -21538,34 +21893,86 @@ void SettingsDialogWindow::EnsurePersonalizationWallpapersLoaded(bool force_refr
         std::wstring path;
         uint32_t w = 0;
         uint32_t h = 0;
-        float radius = 8.0f;
+        float radius = kRecentThumbRadiusPx;
         core::WallpaperFitMode fit = core::WallpaperFitMode::Fill;
         ColorRgba bg{};
     };
     std::vector<DecodeJob> jobs;
 
-    // Preserve already-decoded pixel buffers across refreshes when dimensions & fit mode match.
+    // 1. Primary (current monitor orientation) preview: hit shared DesktopWallpaperThumbCache
+    // synchronously (<0.15ms) whenever path, orientation, fit_mode, fallback_color & dimensions match.
     if (preview_params_changed ||
-        ::_wcsicmp(pers_wp_main_.path.c_str(), landscape_path.c_str()) != 0 ||
-        (pers_wp_main_.pixels.empty() && !pers_wp_main_.failed && !landscape_path.empty())) {
-        pers_wp_main_ = {};
-        pers_wp_main_.path = landscape_path;
-        if (!landscape_path.empty()) {
-            jobs.push_back({DecodeJob::Target::Main, 0, landscape_path, main_px_w, main_px_h, 10.0f, fit_mode, fallback_col});
+        pers_wp_main_waiting_shared_ ||
+        ::_wcsicmp(pers_wp_main_.path.c_str(), primary_path.c_str()) != 0 ||
+        (pers_wp_main_.pixels.empty() && !pers_wp_main_.failed && !primary_path.empty())) {
+        bool main_resolved = false;
+        if (!primary_path.empty() && shared_snap &&
+            shared_snap->mode == core::WallpaperMode::Image &&
+            ::_wcsicmp(shared_snap->path.c_str(), primary_path.c_str()) == 0 &&
+            shared_snap->fit_mode == fit_mode &&
+            shared_snap->fallback_solid_rgba == bg_packed &&
+            shared_snap->is_portrait == mon_is_portrait) {
+            if (shared_snap->failed) {
+                pers_wp_main_ = {};
+                pers_wp_main_.path = primary_path;
+                pers_wp_main_.failed = true;
+                pers_wp_main_waiting_shared_ = false;
+                main_resolved = true;
+            } else if (!shared_snap->main_pixels.empty() &&
+                       ((shared_snap->main_w == main_px_w && shared_snap->main_h == main_px_h) ||
+                        (fit_mode == core::WallpaperFitMode::Fill &&
+                         shared_snap->main_w >= main_px_w && shared_snap->main_h >= main_px_h))) {
+                std::vector<uint8_t> derived = core::CropAndScalePbgra(
+                    shared_snap->main_pixels, shared_snap->main_w, shared_snap->main_h, main_px_w, main_px_h);
+                if (!derived.empty()) {
+                    core::BakeRoundedCornersAndBezelPbgra(derived, main_px_w, main_px_h, 10.0f, true);
+                    pers_wp_main_.bitmap.Reset();
+                    pers_wp_main_.bitmap_dc = nullptr;
+                    pers_wp_main_.path = primary_path;
+                    pers_wp_main_.px_w = main_px_w;
+                    pers_wp_main_.px_h = main_px_h;
+                    pers_wp_main_.pixels = std::move(derived);
+                    pers_wp_main_.failed = false;
+                    pers_wp_main_waiting_shared_ = false;
+                    main_resolved = true;
+                }
+            }
+        }
+        if (!main_resolved) {
+            const bool shared_pending =
+                !primary_path.empty() &&
+                ctx_.themeManager != nullptr &&
+                ctx_.themeManager->IsDesktopWallpaperThumbPendingFor(
+                    primary_path, main_px_w, main_px_h, fit_mode, bg_packed);
+            if (shared_pending) {
+                pers_wp_main_.path = primary_path;
+                pers_wp_main_.failed = false;
+                pers_wp_main_waiting_shared_ = true;
+            } else {
+                pers_wp_main_waiting_shared_ = false;
+                pers_wp_main_ = {};
+                pers_wp_main_.path = primary_path;
+                if (!primary_path.empty()) {
+                    jobs.push_back({DecodeJob::Target::Main, 0, primary_path, main_px_w, main_px_h, 10.0f, fit_mode, fallback_col});
+                }
+            }
         }
     }
 
-    if (portrait_path.empty()) {
+    // 2. Optional secondary (paired opposite orientation) preview (strictly on-demand, released on close).
+    if (secondary_path.empty()) {
         pers_wp_portrait_ = {};
         pers_wp_portrait_.pixels.shrink_to_fit();
     } else if (preview_params_changed ||
-               ::_wcsicmp(pers_wp_portrait_.path.c_str(), portrait_path.c_str()) != 0 ||
+               ::_wcsicmp(pers_wp_portrait_.path.c_str(), secondary_path.c_str()) != 0 ||
                (pers_wp_portrait_.pixels.empty() && !pers_wp_portrait_.failed)) {
         pers_wp_portrait_ = {};
-        pers_wp_portrait_.path = portrait_path;
-        jobs.push_back({DecodeJob::Target::Portrait, 0, portrait_path, port_px_w, port_px_h, 10.0f, fit_mode, fallback_col});
+        pers_wp_portrait_.path = secondary_path;
+        jobs.push_back({DecodeJob::Target::Portrait, 0, secondary_path, sec_px_w, sec_px_h, 10.0f, fit_mode, fallback_col});
     }
 
+    // 3. Recent-5 gallery: reuse existing entries, derive any matching active wallpaper
+    // synchronously from the shared resident cache when orientation & fit_mode == Fill match.
     std::vector<WallpaperThumbEntry> next_recent;
     next_recent.reserve(desired_recent.size());
     for (size_t idx = 0; idx < desired_recent.size(); ++idx) {
@@ -21580,11 +21987,37 @@ void SettingsDialogWindow::EnsurePersonalizationWallpapersLoaded(bool force_refr
                 break;
             }
         }
+        if (!reused && shared_snap && !shared_snap->failed &&
+            shared_snap->mode == core::WallpaperMode::Image &&
+            shared_snap->fit_mode == core::WallpaperFitMode::Fill &&
+            shared_snap->is_portrait == mon_is_portrait &&
+            !shared_snap->main_pixels.empty() &&
+            ::_wcsicmp(shared_snap->path.c_str(), p.c_str()) == 0) {
+            std::vector<uint8_t> derived = core::CropAndScalePbgra(
+                shared_snap->main_pixels, shared_snap->main_w, shared_snap->main_h, rec_px_w, rec_px_h);
+            if (!derived.empty()) {
+                core::BakeRoundedCornersAndBezelPbgra(derived, rec_px_w, rec_px_h, kRecentThumbRadiusPx, true);
+                WallpaperThumbEntry entry{};
+                entry.path = p;
+                entry.px_w = rec_px_w;
+                entry.px_h = rec_px_h;
+                entry.pixels = std::move(derived);
+                entry.failed = false;
+                next_recent.push_back(std::move(entry));
+                reused = true;
+            }
+        }
         if (!reused) {
             WallpaperThumbEntry entry{};
             entry.path = p;
             next_recent.push_back(std::move(entry));
-            jobs.push_back({DecodeJob::Target::Recent, idx, p, rec_px_w, rec_px_h, 8.0f, core::WallpaperFitMode::Fill, fallback_col});
+            const bool wait_shared =
+                (fit_mode == core::WallpaperFitMode::Fill) &&
+                (ctx_.themeManager != nullptr) &&
+                ctx_.themeManager->IsDesktopWallpaperThumbPendingForPathAndOrientation(p, mon_is_portrait);
+            if (!wait_shared) {
+                jobs.push_back({DecodeJob::Target::Recent, idx, p, rec_px_w, rec_px_h, kRecentThumbRadiusPx, core::WallpaperFitMode::Fill, fallback_col});
+            }
         }
     }
     pers_wp_recent_ = std::move(next_recent);
@@ -21606,82 +22039,120 @@ void SettingsDialogWindow::EnsurePersonalizationWallpapersLoaded(bool force_refr
         std::vector<uint8_t> pixels;
     };
 
-    auto run_jobs = [jobs = std::move(jobs)]() -> std::vector<DecodedResult> {
-        std::vector<DecodedResult> results;
-        results.reserve(jobs.size());
-        for (const auto& j : jobs) {
-            DecodedResult res{};
-            res.target = j.target;
-            res.recent_index = j.recent_index;
-            res.path = j.path;
-            res.w = j.w;
-            res.h = j.h;
-            res.pixels = DecodeRoundedWallpaperThumbPbgra(j.path, j.w, j.h, j.radius, j.fit, j.bg);
-            results.push_back(std::move(res));
+    auto apply_one = [this](DecodedResult&& r) {
+        WallpaperThumbEntry* dst = nullptr;
+        if (r.target == DecodeJob::Target::Main) {
+            if (::_wcsicmp(pers_wp_main_.path.c_str(), r.path.c_str()) == 0) {
+                dst = &pers_wp_main_;
+            }
+        } else if (r.target == DecodeJob::Target::Portrait) {
+            if (::_wcsicmp(pers_wp_portrait_.path.c_str(), r.path.c_str()) == 0) {
+                dst = &pers_wp_portrait_;
+            }
+        } else if (r.recent_index < pers_wp_recent_.size() &&
+                   ::_wcsicmp(pers_wp_recent_[r.recent_index].path.c_str(), r.path.c_str()) == 0) {
+            dst = &pers_wp_recent_[r.recent_index];
         }
-        return results;
+        if (dst != nullptr) {
+            dst->bitmap.Reset();
+            dst->bitmap_dc = nullptr;
+            if (!r.pixels.empty()) {
+                dst->pixels = std::move(r.pixels);
+                dst->px_w = r.w;
+                dst->px_h = r.h;
+                dst->failed = false;
+            } else {
+                dst->pixels.clear();
+                dst->px_w = 0;
+                dst->px_h = 0;
+                dst->failed = true;
+            }
+        }
     };
 
-    auto apply_results = [this](std::vector<DecodedResult>&& results) {
-        for (auto& r : results) {
-            WallpaperThumbEntry* dst = nullptr;
-            if (r.target == DecodeJob::Target::Main) {
-                if (::_wcsicmp(pers_wp_main_.path.c_str(), r.path.c_str()) == 0) {
-                    dst = &pers_wp_main_;
-                }
-            } else if (r.target == DecodeJob::Target::Portrait) {
-                if (::_wcsicmp(pers_wp_portrait_.path.c_str(), r.path.c_str()) == 0) {
-                    dst = &pers_wp_portrait_;
-                }
-            } else if (r.recent_index < pers_wp_recent_.size() &&
-                       ::_wcsicmp(pers_wp_recent_[r.recent_index].path.c_str(), r.path.c_str()) == 0) {
-                dst = &pers_wp_recent_[r.recent_index];
-            }
-            if (dst != nullptr) {
-                dst->bitmap.Reset();
-                dst->bitmap_dc = nullptr;
-                if (!r.pixels.empty()) {
-                    dst->pixels = std::move(r.pixels);
-                    dst->px_w = r.w;
-                    dst->px_h = r.h;
-                    dst->failed = false;
-                } else {
-                    dst->pixels.clear();
-                    dst->px_w = 0;
-                    dst->px_h = 0;
-                    dst->failed = true;
-                }
+    auto decode_one = [](const DecodeJob& j,
+                         std::wstring& cached_fill_path,
+                         std::vector<uint8_t>& cached_fill_raw,
+                         uint32_t& cached_fill_w,
+                         uint32_t& cached_fill_h) -> DecodedResult {
+        DecodedResult res{};
+        res.target = j.target;
+        res.recent_index = j.recent_index;
+        res.path = j.path;
+        res.w = j.w;
+        res.h = j.h;
+
+        std::vector<uint8_t> raw;
+        if (j.fit == core::WallpaperFitMode::Fill &&
+            !cached_fill_raw.empty() &&
+            ::_wcsicmp(cached_fill_path.c_str(), j.path.c_str()) == 0) {
+            raw = core::CropAndScalePbgra(cached_fill_raw, cached_fill_w, cached_fill_h, j.w, j.h);
+        } else {
+            raw = core::DecodeWallpaperThumbPbgra(j.path, j.w, j.h, j.fit, j.bg);
+            if (!raw.empty() && j.target == DecodeJob::Target::Main && j.fit == core::WallpaperFitMode::Fill) {
+                cached_fill_path = j.path;
+                cached_fill_raw = raw;
+                cached_fill_w = j.w;
+                cached_fill_h = j.h;
             }
         }
+        if (!raw.empty()) {
+            core::BakeRoundedCornersAndBezelPbgra(raw, j.w, j.h, j.radius, true);
+            res.pixels = std::move(raw);
+        }
+        return res;
     };
 
     if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
         std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
         auto* bus = ctx_.eventBus;
-        ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq, run_jobs = std::move(run_jobs), apply_results]() mutable {
-            auto results = run_jobs();
-            bus->PostCallbackToMainThread(
-                [this, weak_alive, req_seq, results = std::move(results), apply_results]() mutable {
+        // Stream each decoded thumbnail back to the main thread immediately as it finishes
+        // so Main/Portrait previews are never blocked behind slow history images.
+        ctx_.threadPool->SubmitMta(
+            [this, weak_alive, bus, req_seq, jobs = std::move(jobs), apply_one, decode_one]() mutable {
+                std::wstring cached_fill_path;
+                std::vector<uint8_t> cached_fill_raw;
+                uint32_t cached_fill_w = 0u;
+                uint32_t cached_fill_h = 0u;
+                const size_t total = jobs.size();
+                for (size_t idx = 0; idx < total; ++idx) {
                     auto guard = weak_alive.lock();
-                    if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                        req_seq != pers_wp_seq_) {
+                    if (!guard || !guard->alive.load(std::memory_order_acquire)) {
                         return;
                     }
-                    pers_wp_loading_ = false;
-                    apply_results(std::move(results));
-                    if (is_visible_ && active_tab_ == NavTab::Personalization && root_widget_) {
-                        root_widget_->Invalidate();
-                        if (surface_.IsValid()) {
-                            surface_.Invalidate();
-                            widget_host_.RenderToSurface();
-                        }
-                    }
-                });
-        });
+                    DecodedResult res = decode_one(
+                        jobs[idx], cached_fill_path, cached_fill_raw, cached_fill_w, cached_fill_h);
+                    const bool is_last = (idx + 1u == total);
+                    bus->PostCallbackToMainThread(
+                        [this, weak_alive, req_seq, res = std::move(res), is_last, apply_one]() mutable {
+                            auto inner_guard = weak_alive.lock();
+                            if (!inner_guard || !inner_guard->alive.load(std::memory_order_acquire) ||
+                                req_seq != pers_wp_seq_) {
+                                return;
+                            }
+                            if (is_last) {
+                                pers_wp_loading_ = false;
+                            }
+                            apply_one(std::move(res));
+                            if (is_visible_ && active_tab_ == NavTab::Personalization && root_widget_) {
+                                root_widget_->Invalidate();
+                                if (surface_.IsValid()) {
+                                    surface_.Invalidate();
+                                    widget_host_.RenderToSurface();
+                                }
+                            }
+                        });
+                }
+            });
     } else {
-        auto results = run_jobs();
+        std::wstring cached_fill_path;
+        std::vector<uint8_t> cached_fill_raw;
+        uint32_t cached_fill_w = 0u;
+        uint32_t cached_fill_h = 0u;
+        for (const auto& j : jobs) {
+            apply_one(decode_one(j, cached_fill_path, cached_fill_raw, cached_fill_w, cached_fill_h));
+        }
         pers_wp_loading_ = false;
-        apply_results(std::move(results));
     }
 }
 
@@ -21690,15 +22161,36 @@ void SettingsDialogWindow::EnsurePersonalizationLockScreenLoaded(bool force_refr
         RefreshLockScreenInfo();
     }
 
-    const float aspect = QueryMonitorLandscapeAspect(active_monitor_);
-    const uint32_t main_px_h = 240u;
-    const uint32_t main_px_w = std::max<uint32_t>(
-        160u, static_cast<uint32_t>(std::lround(static_cast<float>(main_px_h) * aspect)));
-    const uint32_t rec_px_w = 288u;
-    const uint32_t rec_px_h = std::max<uint32_t>(
-        96u, static_cast<uint32_t>(std::lround(static_cast<float>(rec_px_w) / aspect)));
+    std::wstring landscape_path;
+    std::wstring portrait_path;
+    std::vector<std::wstring> portrait_history;
+    if (ctx_.configCenter != nullptr) {
+        const auto theme_cfg = ctx_.configCenter->GetThemeConfig();
+        landscape_path = theme_cfg.wallpaper.lockscreen_landscape;
+        portrait_path = theme_cfg.wallpaper.lockscreen_portrait;
+        portrait_history = theme_cfg.wallpaper.lockscreen_portrait_history;
+    }
+    if (landscape_path.empty()) {
+        landscape_path = lock_screen_info_.current_image_path;
+    }
 
-    const std::wstring current_path = lock_screen_info_.current_image_path;
+    const core::MonitorOrientationAspect orient = core::QueryMonitorOrientationAspect(active_monitor_);
+    const bool mon_is_portrait = orient.is_portrait;
+    const bool has_portrait_lock = !portrait_path.empty();
+    const bool edit_portrait_primary = (mon_is_portrait && has_portrait_lock);
+
+    const std::wstring& primary_path = edit_portrait_primary ? portrait_path : landscape_path;
+    const std::wstring secondary_path = has_portrait_lock
+        ? (mon_is_portrait ? landscape_path : portrait_path)
+        : std::wstring{};
+
+    const auto [main_px_w, main_px_h] = core::ComputeDesktopWallpaperMainThumbSize(orient.actual_aspect);
+    const auto [sec_px_w, sec_px_h] = core::ComputeDesktopWallpaperMainThumbSize(1.0f / orient.actual_aspect);
+    const uint32_t rec_px_w = mon_is_portrait ? 160u : 288u;
+    const uint32_t rec_px_h = mon_is_portrait
+        ? std::max<uint32_t>(160u, static_cast<uint32_t>(std::lround(static_cast<float>(rec_px_w) / orient.actual_aspect)))
+        : std::max<uint32_t>(96u, static_cast<uint32_t>(std::lround(static_cast<float>(rec_px_w) / orient.actual_aspect)));
+
     std::vector<std::wstring> desired_recent;
     desired_recent.reserve(5);
     auto append_unique_valid = [&](const std::wstring& p) {
@@ -21711,12 +22203,31 @@ void SettingsDialogWindow::EnsurePersonalizationLockScreenLoaded(bool force_refr
         desired_recent.push_back(p);
     };
 
-    append_unique_valid(current_path);
-    for (const auto& p : lock_screen_info_.recent_paths) {
-        append_unique_valid(p);
+    if (edit_portrait_primary) {
+        append_unique_valid(portrait_path);
+        for (const auto& p : portrait_history) {
+            append_unique_valid(p);
+        }
+        if (desired_recent.size() < 5u) {
+            AppendBuiltinLockScreenWallpapers(append_unique_valid);
+        }
+    } else {
+        append_unique_valid(landscape_path);
+        for (const auto& p : lock_screen_info_.recent_paths) {
+            append_unique_valid(p);
+        }
     }
 
-    std::wstring next_key = std::format(L"{}x{}|{}|", main_px_w, main_px_h, current_path);
+    std::wstring next_key = std::format(
+        L"{}x{}|{}x{}|{}x{}|{}|{}|",
+        main_px_w,
+        main_px_h,
+        sec_px_w,
+        sec_px_h,
+        rec_px_w,
+        rec_px_h,
+        primary_path,
+        secondary_path);
     for (const auto& p : desired_recent) {
         next_key += p;
         next_key.push_back(L';');
@@ -21725,27 +22236,41 @@ void SettingsDialogWindow::EnsurePersonalizationLockScreenLoaded(bool force_refr
     if (!force_refresh && pers_lock_state_key_ == next_key) {
         return;
     }
-    const bool dims_changed = (pers_lock_main_.px_w != main_px_w || pers_lock_main_.px_h != main_px_h);
+    const bool dims_changed =
+        (pers_lock_main_.px_w != main_px_w || pers_lock_main_.px_h != main_px_h ||
+         (!secondary_path.empty() && (pers_lock_secondary_.px_w != sec_px_w || pers_lock_secondary_.px_h != sec_px_h)));
     pers_lock_state_key_ = next_key;
 
     struct LockDecodeJob {
-        bool is_main = false;
+        enum class Target : uint8_t { Main = 0, Secondary = 1, Recent = 2 };
+        Target target = Target::Main;
         size_t recent_index = 0;
         std::wstring path;
         uint32_t w = 0;
         uint32_t h = 0;
-        float radius = 8.0f;
+        float radius = kRecentThumbRadiusPx;
     };
     std::vector<LockDecodeJob> jobs;
 
     if (dims_changed ||
-        ::_wcsicmp(pers_lock_main_.path.c_str(), current_path.c_str()) != 0 ||
-        (pers_lock_main_.pixels.empty() && !pers_lock_main_.failed && !current_path.empty())) {
+        ::_wcsicmp(pers_lock_main_.path.c_str(), primary_path.c_str()) != 0 ||
+        (pers_lock_main_.pixels.empty() && !pers_lock_main_.failed && !primary_path.empty())) {
         pers_lock_main_ = {};
-        pers_lock_main_.path = current_path;
-        if (!current_path.empty()) {
-            jobs.push_back({true, 0, current_path, main_px_w, main_px_h, 10.0f});
+        pers_lock_main_.path = primary_path;
+        if (!primary_path.empty()) {
+            jobs.push_back({LockDecodeJob::Target::Main, 0, primary_path, main_px_w, main_px_h, 10.0f});
         }
+    }
+
+    if (secondary_path.empty()) {
+        pers_lock_secondary_ = {};
+        pers_lock_secondary_.pixels.shrink_to_fit();
+    } else if (dims_changed ||
+               ::_wcsicmp(pers_lock_secondary_.path.c_str(), secondary_path.c_str()) != 0 ||
+               (pers_lock_secondary_.pixels.empty() && !pers_lock_secondary_.failed)) {
+        pers_lock_secondary_ = {};
+        pers_lock_secondary_.path = secondary_path;
+        jobs.push_back({LockDecodeJob::Target::Secondary, 0, secondary_path, sec_px_w, sec_px_h, 10.0f});
     }
 
     std::vector<WallpaperThumbEntry> next_recent;
@@ -21766,7 +22291,7 @@ void SettingsDialogWindow::EnsurePersonalizationLockScreenLoaded(bool force_refr
             WallpaperThumbEntry entry{};
             entry.path = p;
             next_recent.push_back(std::move(entry));
-            jobs.push_back({false, idx, p, rec_px_w, rec_px_h, 8.0f});
+            jobs.push_back({LockDecodeJob::Target::Recent, idx, p, rec_px_w, rec_px_h, kRecentThumbRadiusPx});
         }
     }
     pers_lock_recent_ = std::move(next_recent);
@@ -21781,7 +22306,7 @@ void SettingsDialogWindow::EnsurePersonalizationLockScreenLoaded(bool force_refr
     const ColorRgba bg_col = ColorRgba::FromHex("#14161D");
 
     struct LockDecodedResult {
-        bool is_main = false;
+        LockDecodeJob::Target target = LockDecodeJob::Target::Main;
         size_t recent_index = 0;
         std::wstring path;
         uint32_t w = 0;
@@ -21789,79 +22314,118 @@ void SettingsDialogWindow::EnsurePersonalizationLockScreenLoaded(bool force_refr
         std::vector<uint8_t> pixels;
     };
 
-    auto run_jobs = [jobs = std::move(jobs), bg_col]() -> std::vector<LockDecodedResult> {
-        std::vector<LockDecodedResult> results;
-        results.reserve(jobs.size());
-        for (const auto& j : jobs) {
-            LockDecodedResult res{};
-            res.is_main = j.is_main;
-            res.recent_index = j.recent_index;
-            res.path = j.path;
-            res.w = j.w;
-            res.h = j.h;
-            res.pixels = DecodeRoundedWallpaperThumbPbgra(
-                j.path, j.w, j.h, j.radius, core::WallpaperFitMode::Fill, bg_col);
-            results.push_back(std::move(res));
+    auto apply_one = [this](LockDecodedResult&& r) {
+        WallpaperThumbEntry* dst = nullptr;
+        if (r.target == LockDecodeJob::Target::Main) {
+            if (::_wcsicmp(pers_lock_main_.path.c_str(), r.path.c_str()) == 0) {
+                dst = &pers_lock_main_;
+            }
+        } else if (r.target == LockDecodeJob::Target::Secondary) {
+            if (::_wcsicmp(pers_lock_secondary_.path.c_str(), r.path.c_str()) == 0) {
+                dst = &pers_lock_secondary_;
+            }
+        } else if (r.recent_index < pers_lock_recent_.size() &&
+                   ::_wcsicmp(pers_lock_recent_[r.recent_index].path.c_str(), r.path.c_str()) == 0) {
+            dst = &pers_lock_recent_[r.recent_index];
         }
-        return results;
+        if (dst != nullptr) {
+            dst->bitmap.Reset();
+            dst->bitmap_dc = nullptr;
+            if (!r.pixels.empty()) {
+                dst->pixels = std::move(r.pixels);
+                dst->px_w = r.w;
+                dst->px_h = r.h;
+                dst->failed = false;
+            } else {
+                dst->pixels.clear();
+                dst->px_w = 0;
+                dst->px_h = 0;
+                dst->failed = true;
+            }
+        }
     };
 
-    auto apply_results = [this](std::vector<LockDecodedResult>&& results) {
-        for (auto& r : results) {
-            WallpaperThumbEntry* dst = nullptr;
-            if (r.is_main) {
-                if (::_wcsicmp(pers_lock_main_.path.c_str(), r.path.c_str()) == 0) {
-                    dst = &pers_lock_main_;
-                }
-            } else if (r.recent_index < pers_lock_recent_.size() &&
-                       ::_wcsicmp(pers_lock_recent_[r.recent_index].path.c_str(), r.path.c_str()) == 0) {
-                dst = &pers_lock_recent_[r.recent_index];
-            }
-            if (dst != nullptr) {
-                dst->bitmap.Reset();
-                dst->bitmap_dc = nullptr;
-                if (!r.pixels.empty()) {
-                    dst->pixels = std::move(r.pixels);
-                    dst->px_w = r.w;
-                    dst->px_h = r.h;
-                    dst->failed = false;
-                } else {
-                    dst->pixels.clear();
-                    dst->px_w = 0;
-                    dst->px_h = 0;
-                    dst->failed = true;
-                }
+    auto decode_one = [bg_col](const LockDecodeJob& j,
+                               std::wstring& cached_main_path,
+                               std::vector<uint8_t>& cached_main_raw,
+                               uint32_t& cached_main_w,
+                               uint32_t& cached_main_h) -> LockDecodedResult {
+        LockDecodedResult res{};
+        res.target = j.target;
+        res.recent_index = j.recent_index;
+        res.path = j.path;
+        res.w = j.w;
+        res.h = j.h;
+
+        std::vector<uint8_t> raw;
+        if (j.target == LockDecodeJob::Target::Recent && !cached_main_raw.empty() &&
+            ::_wcsicmp(cached_main_path.c_str(), j.path.c_str()) == 0) {
+            raw = core::CropAndScalePbgra(cached_main_raw, cached_main_w, cached_main_h, j.w, j.h);
+        } else {
+            raw = core::DecodeWallpaperThumbPbgra(
+                j.path, j.w, j.h, core::WallpaperFitMode::Fill, bg_col);
+            if (!raw.empty() && j.target == LockDecodeJob::Target::Main) {
+                cached_main_path = j.path;
+                cached_main_raw = raw;
+                cached_main_w = j.w;
+                cached_main_h = j.h;
             }
         }
+        if (!raw.empty()) {
+            core::BakeRoundedCornersAndBezelPbgra(raw, j.w, j.h, j.radius, true);
+            res.pixels = std::move(raw);
+        }
+        return res;
     };
 
     if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
         std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
         auto* bus = ctx_.eventBus;
-        ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq, run_jobs = std::move(run_jobs), apply_results]() mutable {
-            auto results = run_jobs();
-            bus->PostCallbackToMainThread(
-                [this, weak_alive, req_seq, results = std::move(results), apply_results]() mutable {
+        ctx_.threadPool->SubmitMta(
+            [this, weak_alive, bus, req_seq, jobs = std::move(jobs), apply_one, decode_one]() mutable {
+                std::wstring cached_main_path;
+                std::vector<uint8_t> cached_main_raw;
+                uint32_t cached_main_w = 0u;
+                uint32_t cached_main_h = 0u;
+                const size_t total = jobs.size();
+                for (size_t idx = 0; idx < total; ++idx) {
                     auto guard = weak_alive.lock();
-                    if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                        req_seq != pers_lock_seq_) {
+                    if (!guard || !guard->alive.load(std::memory_order_acquire)) {
                         return;
                     }
-                    pers_lock_loading_ = false;
-                    apply_results(std::move(results));
-                    if (is_visible_ && active_tab_ == NavTab::Personalization && root_widget_) {
-                        root_widget_->Invalidate();
-                        if (surface_.IsValid()) {
-                            surface_.Invalidate();
-                            widget_host_.RenderToSurface();
-                        }
-                    }
-                });
-        });
+                    LockDecodedResult res = decode_one(
+                        jobs[idx], cached_main_path, cached_main_raw, cached_main_w, cached_main_h);
+                    const bool is_last = (idx + 1u == total);
+                    bus->PostCallbackToMainThread(
+                        [this, weak_alive, req_seq, res = std::move(res), is_last, apply_one]() mutable {
+                            auto inner_guard = weak_alive.lock();
+                            if (!inner_guard || !inner_guard->alive.load(std::memory_order_acquire) ||
+                                req_seq != pers_lock_seq_) {
+                                return;
+                            }
+                            if (is_last) {
+                                pers_lock_loading_ = false;
+                            }
+                            apply_one(std::move(res));
+                            if (is_visible_ && active_tab_ == NavTab::Personalization && root_widget_) {
+                                root_widget_->Invalidate();
+                                if (surface_.IsValid()) {
+                                    surface_.Invalidate();
+                                    widget_host_.RenderToSurface();
+                                }
+                            }
+                        });
+                }
+            });
     } else {
-        auto results = run_jobs();
+        std::wstring cached_main_path;
+        std::vector<uint8_t> cached_main_raw;
+        uint32_t cached_main_w = 0u;
+        uint32_t cached_main_h = 0u;
+        for (const auto& j : jobs) {
+            apply_one(decode_one(j, cached_main_path, cached_main_raw, cached_main_w, cached_main_h));
+        }
         pers_lock_loading_ = false;
-        apply_results(std::move(results));
     }
 }
 

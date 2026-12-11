@@ -118,6 +118,7 @@ private:
     void BridgeWorkAreaTopologyCallback();
     void OnConfigReloaded(ConfigReloadDomain domain_mask);
     void OnFlyoutVisibilityChanged(const events::FlyoutVisibilityChangedEvent& ev);
+    void SyncLockScreenForCurrentOrientation(bool force_query_current = true) noexcept;
     void TrimAllModulesAndGpu() noexcept;
 
     void StartIpcPipeServer();
@@ -196,6 +197,10 @@ private:
     bool is_tablet_posture_{false};
     bool applied_touch_keyboard_auto_{false};
     std::string applied_touch_keyboard_mode_;
+
+    // Orientation-aware lock screen wallpaper sync (only active when lockscreen_portrait is configured)
+    std::atomic<uint64_t> lockscreen_sync_gen_{0};
+    std::wstring last_synced_lockscreen_path_;
 
     // Named Pipe IPC server for secondary instance CLI forwarding
     std::atomic<bool> ipc_stop_requested_{false};

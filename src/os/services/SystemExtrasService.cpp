@@ -503,12 +503,21 @@ LockScreenWallpaperInfo QueryLockScreenWallpaperInfo() {
         }
     }
 
-    // Fallback: inspect Lock Screen Creative asset path in HKCU
+    // Fallback: inspect Lock Screen Creative asset path in HKCU (orientation-aware)
     if (info.current_image_path.empty()) {
-        const std::wstring creative = ReadRegString(
+        const bool is_portrait = ::GetSystemMetrics(SM_CYSCREEN) > ::GetSystemMetrics(SM_CXSCREEN);
+        const wchar_t* const primary_val = is_portrait ? L"PortraitAssetPath" : L"LandscapeAssetPath";
+        const wchar_t* const fallback_val = is_portrait ? L"LandscapeAssetPath" : L"PortraitAssetPath";
+        std::wstring creative = ReadRegString(
             HKEY_CURRENT_USER,
             L"Software\\Microsoft\\Windows\\CurrentVersion\\Lock Screen\\Creative",
-            L"LandscapeAssetPath");
+            primary_val);
+        if (creative.empty() || !std::filesystem::is_regular_file(creative, ec)) {
+            creative = ReadRegString(
+                HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Lock Screen\\Creative",
+                fallback_val);
+        }
         if (!creative.empty() && std::filesystem::is_regular_file(creative, ec)) {
             info.current_image_path = creative;
             push_unique(creative);

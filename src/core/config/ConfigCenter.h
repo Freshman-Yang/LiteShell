@@ -354,6 +354,10 @@ struct ThemeWallpaperConfig {
     std::string fit_mode{"fill"}; // "fill" | "fit" | "stretch" | "tile" | "center"
     std::wstring wallpaper_landscape;
     std::wstring wallpaper_portrait;
+    std::vector<std::wstring> wallpaper_portrait_history;
+    std::wstring lockscreen_landscape;
+    std::wstring lockscreen_portrait;
+    std::vector<std::wstring> lockscreen_portrait_history;
     std::string fallback_solid_color_hex{"#1E1E2E"};
     ColorRgba fallback_solid_color{ColorRgba::FromHex("#1E1E2E")};
     bool show_shortcut_arrow{true};

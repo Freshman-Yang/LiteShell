@@ -261,7 +261,8 @@ ThemeManager::~ThemeManager() {
 bool ThemeManager::Initialize(
     ConfigCenter* config_center,
     EventBus* event_bus,
-    bool create_broadcast_window) {
+    bool create_broadcast_window,
+    ThreadPool* thread_pool) {
     Shutdown();
 
     config_center_ = config_center;
@@ -270,16 +271,19 @@ bool ThemeManager::Initialize(
     const ThemeConfig initial_cfg =
         (config_center_ != nullptr) ? config_center_->GetThemeConfig() : ThemeConfig{};
 
-    bool initial_transparency = true;
+    ResolvedTheme initial_resolved{};
     {
         std::unique_lock<std::shared_mutex> lock(theme_mutex_);
         resolved_theme_ = ComputeResolvedTheme(initial_cfg);
-        initial_transparency = resolved_theme_.system_transparency_enabled;
+        initial_resolved = resolved_theme_;
     }
+
+    wallpaper_thumb_cache_.Initialize(thread_pool, event_bus_);
+    wallpaper_thumb_cache_.RequestRefresh(initial_resolved);
 
     // Publish WNF_IMSN_TRANSPARENCYPOLICY immediately so uDWM enables CWindowList+0x2BA
     // on cold boot before any LiteShell window applies Blur / Acrylic / Mica backdrops.
-    (void)PublishSystemTransparencyPolicy(initial_transparency);
+    (void)PublishSystemTransparencyPolicy(initial_resolved.system_transparency_enabled);
 
     if (event_bus_ != nullptr) {
         config_reload_sub_ = event_bus_->SubscribeScoped<events::ConfigReloadedEvent>(
@@ -298,6 +302,7 @@ bool ThemeManager::Initialize(
 }
 
 void ThemeManager::Shutdown() noexcept {
+    wallpaper_thumb_cache_.Shutdown();
     config_reload_sub_.Reset();
     DestroyBroadcastListenerWindow();
 
@@ -348,6 +353,34 @@ ThemePalette ThemeManager::GetActivePalette() const noexcept {
     return resolved_theme_.palette;
 }
 
+std::shared_ptr<const CachedDesktopWallpaperThumb> ThemeManager::GetDesktopWallpaperThumb() const noexcept {
+    return wallpaper_thumb_cache_.GetSnapshot();
+}
+
+bool ThemeManager::IsDesktopWallpaperThumbPendingFor(
+    std::wstring_view path,
+    uint32_t main_w,
+    uint32_t main_h,
+    WallpaperFitMode fit_mode,
+    uint32_t fallback_solid_rgba) const noexcept {
+    return wallpaper_thumb_cache_.IsPendingFor(path, main_w, main_h, fit_mode, fallback_solid_rgba);
+}
+
+bool ThemeManager::IsDesktopWallpaperThumbPendingForPath(std::wstring_view path) const noexcept {
+    return wallpaper_thumb_cache_.IsPendingForPath(path);
+}
+
+bool ThemeManager::IsDesktopWallpaperThumbPendingForPathAndOrientation(
+    std::wstring_view path,
+    bool is_portrait) const noexcept {
+    return wallpaper_thumb_cache_.IsPendingForPathAndOrientation(path, is_portrait);
+}
+
+void ThemeManager::RefreshDesktopWallpaperThumbCache() {
+    const ResolvedTheme snapshot = GetResolvedTheme();
+    wallpaper_thumb_cache_.RequestRefresh(snapshot);
+}
+
 bool ThemeManager::RefreshTheme(bool force_broadcast) {
     const ThemeConfig cfg =
         (config_center_ != nullptr) ? config_center_->GetThemeConfig() : ThemeConfig{};
@@ -381,6 +414,10 @@ bool ThemeManager::RefreshTheme(bool force_broadcast) {
 
     if (!changed && !force_broadcast) {
         return false;
+    }
+
+    if (wallpaper_changed || force_broadcast) {
+        wallpaper_thumb_cache_.RequestRefresh(next_theme);
     }
 
     // 1. Update global BrushAndFontCache in-place first.
@@ -1043,6 +1080,74 @@ void ThemeManager::RecordSystemWallpaperHistory(std::wstring_view wallpaper_path
         wchar_t val_name[32]{};
         std::swprintf(val_name, std::size(val_name), L"BackgroundHistoryPath%zu", i);
         (void)WriteRegistrySzValue(wp_key, val_name, history[i].c_str());
+    }
+    ::RegCloseKey(wp_key);
+}
+
+void ThemeManager::RemoveSystemWallpaperHistory(std::wstring_view wallpaper_path) noexcept {
+    if (wallpaper_path.empty()) {
+        return;
+    }
+
+    const std::wstring target(wallpaper_path);
+    std::vector<std::wstring> kept;
+    kept.reserve(5);
+    bool removed_any = false;
+
+    for (int i = 0; i < 5; ++i) {
+        wchar_t val_name[32]{};
+        std::swprintf(val_name, std::size(val_name), L"BackgroundHistoryPath%d", i);
+        wchar_t path_buf[MAX_PATH * 2]{};
+        DWORD cb = sizeof(path_buf);
+        if (::RegGetValueW(
+                HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers",
+                val_name,
+                RRF_RT_REG_SZ,
+                nullptr,
+                path_buf,
+                &cb) == ERROR_SUCCESS &&
+            path_buf[0] != L'\0') {
+            if (::_wcsicmp(path_buf, target.c_str()) == 0) {
+                removed_any = true;
+                continue;
+            }
+            bool dup = false;
+            for (const auto& item : kept) {
+                if (::_wcsicmp(item.c_str(), path_buf) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup && kept.size() < 5u) {
+                kept.emplace_back(path_buf);
+            }
+        }
+    }
+
+    if (!removed_any) {
+        return;
+    }
+
+    HKEY wp_key = nullptr;
+    if (::RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers",
+            0,
+            KEY_SET_VALUE,
+            &wp_key) != ERROR_SUCCESS ||
+        wp_key == nullptr) {
+        return;
+    }
+
+    for (size_t i = 0; i < 5u; ++i) {
+        wchar_t val_name[32]{};
+        std::swprintf(val_name, std::size(val_name), L"BackgroundHistoryPath%zu", i);
+        if (i < kept.size()) {
+            (void)WriteRegistrySzValue(wp_key, val_name, kept[i].c_str());
+        } else {
+            (void)::RegDeleteValueW(wp_key, val_name);
+        }
     }
     ::RegCloseKey(wp_key);
 }

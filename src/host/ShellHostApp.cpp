@@ -7,6 +7,8 @@
 #include "shell_view/ShellContextExtensionManager.h"
 #include <dbt.h>
 #include "os/system/ProcessLauncher.h"
+#include "os/services/SystemExtrasService.h"
+#include "core/render/WallpaperThumbCache.h"
 #include <sddl.h>
 
 // L4 Module & Plugin Public Entry Headers
@@ -359,7 +361,7 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
         }
     }
 
-    if (!theme_manager_.Initialize(&config_center_, &event_bus_, true)) {
+    if (!theme_manager_.Initialize(&config_center_, &event_bus_, true, &thread_pool_)) {
         LS_LOG_ERROR("Host", "ThemeManager::Initialize failed");
         return false;
     }
@@ -603,6 +605,9 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
     // Release temporary D3D11/DXGI staging upload heaps after initial Desktop & Taskbar startup
     render_engine_.TrimDxgiDevice();
 
+    // Sync lock screen wallpaper to current display orientation if user configured separate portrait lock screen
+    SyncLockScreenForCurrentOrientation(/*force_query_current=*/true);
+
     // 10. Start Named Pipe IPC Server for secondary Host.exe CLI forwarding
     StartIpcPipeServer();
     StartDropBridgePipeServer();
@@ -723,6 +728,7 @@ void ShellHostApp::Shutdown() noexcept {
     modules_.clear();
 
     // 3. Destroy Host Control Window & Heartbeat Timer
+    ++lockscreen_sync_gen_;
     DestroyHostControlWindow();
 
     // 3.5. Drain background worker threads before tearing down L3.5/L2 services they reference.
@@ -1120,6 +1126,8 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
 
         case WM_DISPLAYCHANGE:
             work_area_mgr_.OnDisplayOrSettingChange(msg, wparam, lparam);
+            theme_manager_.RefreshDesktopWallpaperThumbCache();
+            SyncLockScreenForCurrentOrientation(/*force_query_current=*/true);
             if (brightness_service_.IsRunning()) {
                 brightness_service_.OnDisplayChange();
             }
@@ -1293,6 +1301,56 @@ void ShellHostApp::BridgeWorkAreaTopologyCallback() {
                 event_bus_.Publish(wa_ev);
             }
         });
+}
+
+void ShellHostApp::SyncLockScreenForCurrentOrientation(bool force_query_current) noexcept {
+    try {
+        const auto theme_cfg = config_center_.GetThemeConfig();
+        if (theme_cfg.wallpaper.lockscreen_portrait.empty()) {
+            last_synced_lockscreen_path_.clear();
+            return;
+        }
+        const auto orient = core::QueryMonitorOrientationAspect(nullptr);
+        const std::wstring target_path = orient.is_portrait
+            ? theme_cfg.wallpaper.lockscreen_portrait
+            : theme_cfg.wallpaper.lockscreen_landscape;
+        if (target_path.empty()) {
+            return;
+        }
+        const DWORD attrs = ::GetFileAttributesW(target_path.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            return;
+        }
+        if (!force_query_current && !last_synced_lockscreen_path_.empty() &&
+            ::_wcsicmp(last_synced_lockscreen_path_.c_str(), target_path.c_str()) == 0) {
+            return;
+        }
+        last_synced_lockscreen_path_ = target_path;
+        const uint64_t seq = ++lockscreen_sync_gen_;
+        thread_pool_.SubmitMta([this, seq, target_path, force_query_current]() {
+            if (lockscreen_sync_gen_.load(std::memory_order_acquire) != seq) {
+                return;
+            }
+            if (force_query_current) {
+                const auto cur_info = os::QueryLockScreenWallpaperInfo();
+                if (!cur_info.current_image_path.empty() &&
+                    ::_wcsicmp(cur_info.current_image_path.c_str(), target_path.c_str()) == 0) {
+                    return;
+                }
+            }
+            if (lockscreen_sync_gen_.load(std::memory_order_acquire) != seq) {
+                return;
+            }
+            std::wstring err;
+            if (!os::SetLockScreenWallpaper(target_path, err)) {
+                LS_LOG_WARN(
+                    "Host",
+                    "SyncLockScreenForCurrentOrientation failed: {}",
+                    FileSystemUtils::WideToUtf8(err));
+            }
+        });
+    } catch (...) {
+    }
 }
 
 void ShellHostApp::OnConfigReloaded(ConfigReloadDomain domain_mask) {

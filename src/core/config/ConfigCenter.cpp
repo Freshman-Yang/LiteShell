@@ -123,6 +123,10 @@ mode = "image"                                  # 壁纸模式: "image" (静态�
 fit_mode = "fill"                               # 图片适应方式: "fill" (填充) | "fit" (适应) | "stretch" (拉伸) | "tile" (平铺) | "center" (居中)
 wallpaper_landscape = ""                        # 横屏静态壁纸绝对路径 (留空则回退读取系统注册表壁纸)
 wallpaper_portrait = ""                         # 竖屏静态壁纸绝对路径 (留空则对横屏壁纸做居中裁剪)
+wallpaper_portrait_history = []                 # 独立竖屏壁纸最近使用记录 (最多 5 条)
+lockscreen_landscape = ""                       # 横屏锁屏壁纸绝对路径 (留空则跟随系统锁屏)
+lockscreen_portrait = ""                        # 竖屏锁屏壁纸绝对路径 (留空则跟随横屏锁屏)
+lockscreen_portrait_history = []                # 独立竖屏锁屏最近使用记录 (最多 5 条)
 fallback_solid_color = "#1E1E2E"                # 壁纸文件缺失或损坏时的三级兜底纯色 (或纯色模式背景色)
 show_shortcut_arrow = true                      # 桌面与文件管理器快捷方式是否叠加小箭头角标
 
@@ -915,6 +919,45 @@ void NormalizeLauncherPluginConfig(LauncherPluginConfig& launcher_cfg) {
                 *wp, "wallpaper_landscape", theme.wallpaper.wallpaper_landscape, issue);
             theme.wallpaper.wallpaper_portrait = ReadWideStringField(
                 *wp, "wallpaper_portrait", theme.wallpaper.wallpaper_portrait, issue);
+            auto read_history_array = [&](std::string_view key, std::vector<std::wstring>& dst) {
+                if (const toml::node* arr_node = wp->get(key)) {
+                    if (const auto* arr = arr_node->as_array()) {
+                        dst.clear();
+                        dst.reserve((std::min)(arr->size(), size_t{5}));
+                        for (const toml::node& elem : *arr) {
+                            if (dst.size() >= 5u) {
+                                break;
+                            }
+                            if (auto s = elem.value<std::string_view>()) {
+                                std::wstring w = FileSystemUtils::Utf8ToWide(*s);
+                                if (w.empty()) {
+                                    continue;
+                                }
+                                bool dup = false;
+                                for (const auto& cur : dst) {
+                                    if (::_wcsicmp(cur.c_str(), w.c_str()) == 0) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!dup) {
+                                    dst.push_back(std::move(w));
+                                }
+                            } else {
+                                issue.Record(&elem, std::format("'wallpaper.{}' entry expects string", key));
+                            }
+                        }
+                    } else {
+                        issue.Record(arr_node, std::format("'wallpaper.{}' expects string array", key));
+                    }
+                }
+            };
+            read_history_array("wallpaper_portrait_history", theme.wallpaper.wallpaper_portrait_history);
+            theme.wallpaper.lockscreen_landscape = ReadWideStringField(
+                *wp, "lockscreen_landscape", theme.wallpaper.lockscreen_landscape, issue);
+            theme.wallpaper.lockscreen_portrait = ReadWideStringField(
+                *wp, "lockscreen_portrait", theme.wallpaper.lockscreen_portrait, issue);
+            read_history_array("lockscreen_portrait_history", theme.wallpaper.lockscreen_portrait_history);
             ReadHexColorField(
                 *wp,
                 "fallback_solid_color",
@@ -3333,6 +3376,21 @@ std::string ConfigCenter::SerializeThemeConfigToToml(const ThemeConfig& theme) {
         ? theme.wallpaper.fallback_solid_color_hex
         : FormatColorRgbaHex(theme.wallpaper.fallback_solid_color);
 
+    auto serialize_wide_array = [](const std::vector<std::wstring>& items) -> std::string {
+        std::string out = "[";
+        const size_t limit = (std::min)(items.size(), size_t{5});
+        for (size_t i = 0; i < limit; ++i) {
+            if (i > 0) {
+                out += ", ";
+            }
+            out += '"';
+            out += EscapeTomlString(FileSystemUtils::WideToUtf8(items[i]));
+            out += '"';
+        }
+        out += "]";
+        return out;
+    };
+
     return std::format(
         "[mode]\n"
         "color_mode = \"{}\"\n"
@@ -3343,6 +3401,10 @@ std::string ConfigCenter::SerializeThemeConfigToToml(const ThemeConfig& theme) {
         "fit_mode = \"{}\"\n"
         "wallpaper_landscape = \"{}\"\n"
         "wallpaper_portrait = \"{}\"\n"
+        "wallpaper_portrait_history = {}\n"
+        "lockscreen_landscape = \"{}\"\n"
+        "lockscreen_portrait = \"{}\"\n"
+        "lockscreen_portrait_history = {}\n"
         "fallback_solid_color = \"{}\"\n"
         "show_shortcut_arrow = {}\n\n"
         "[materials]\n"
@@ -3362,6 +3424,10 @@ std::string ConfigCenter::SerializeThemeConfigToToml(const ThemeConfig& theme) {
         EscapeTomlString(theme.wallpaper.fit_mode),
         EscapeTomlString(FileSystemUtils::WideToUtf8(theme.wallpaper.wallpaper_landscape)),
         EscapeTomlString(FileSystemUtils::WideToUtf8(theme.wallpaper.wallpaper_portrait)),
+        serialize_wide_array(theme.wallpaper.wallpaper_portrait_history),
+        EscapeTomlString(FileSystemUtils::WideToUtf8(theme.wallpaper.lockscreen_landscape)),
+        EscapeTomlString(FileSystemUtils::WideToUtf8(theme.wallpaper.lockscreen_portrait)),
+        serialize_wide_array(theme.wallpaper.lockscreen_portrait_history),
         EscapeTomlString(fallback_hex),
         theme.wallpaper.show_shortcut_arrow,
         EscapeTomlString(theme.materials.style),

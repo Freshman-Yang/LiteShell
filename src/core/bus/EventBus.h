@@ -404,6 +404,10 @@ struct ThemeAndMaterialChangedEvent {
     bool wallpaperChanged{false};
 };
 
+struct DesktopWallpaperThumbUpdatedEvent {
+    uint64_t generation{0};
+};
+
 struct D2DDeviceLostRecoveredEvent {
     uint64_t deviceGenerationId{0};
 };
@@ -672,6 +676,7 @@ using events::SlotModifier;
 using events::TaskbarVisibilityMode;
 #endif
 using events::ThemeAndMaterialChangedEvent;
+using events::DesktopWallpaperThumbUpdatedEvent;
 using events::WindowBatchArrangeMode;
 using events::WorkAreaChangedEvent;
 using events::WorkspaceActionKind;

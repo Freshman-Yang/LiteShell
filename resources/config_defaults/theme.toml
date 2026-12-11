@@ -8,6 +8,10 @@ mode = "image"                                  # 壁纸模式: "image" (静态�
 fit_mode = "fill"                               # 图片适应方式: "fill" (填充) | "fit" (适应) | "stretch" (拉伸) | "tile" (平铺) | "center" (居中)
 wallpaper_landscape = ""                        # 横屏静态壁纸绝对路径 (留空则回退读取系统注册表壁纸)
 wallpaper_portrait = ""                         # 竖屏静态壁纸绝对路径 (留空则对横屏壁纸做居中裁剪)
+wallpaper_portrait_history = []                 # 独立竖屏壁纸最近使用记录 (最多 5 条)
+lockscreen_landscape = ""                       # 横屏锁屏壁纸绝对路径 (留空则跟随系统锁屏)
+lockscreen_portrait = ""                        # 竖屏锁屏壁纸绝对路径 (留空则跟随横屏锁屏)
+lockscreen_portrait_history = []                # 独立竖屏锁屏最近使用记录 (最多 5 条)
 fallback_solid_color = "#1E1E2E"                # 壁纸文件缺失或损坏时的三级兜底纯色 (或纯色模式背景色)
 show_shortcut_arrow = true                      # 桌面与文件管理器快捷方式是否叠加小箭头角标
 

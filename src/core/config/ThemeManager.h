@@ -3,8 +3,11 @@
 #include "os/pch.h"
 #include "core/bus/EventBus.h"
 #include "core/config/ConfigCenter.h"
+#include "core/render/WallpaperThumbCache.h"
 
 namespace liteshell::core {
+
+class ThreadPool;
 
 // ============================================================================
 // Resolved Runtime Theme Snapshot (System State + theme.toml Overrides)
@@ -74,7 +77,8 @@ public:
     bool Initialize(
         ConfigCenter* config_center,
         EventBus* event_bus,
-        bool create_broadcast_window = true);
+        bool create_broadcast_window = true,
+        ThreadPool* thread_pool = nullptr);
 
     void Shutdown() noexcept;
 
@@ -88,6 +92,20 @@ public:
     [[nodiscard]] ColorRgba GetAccentColor() const noexcept;
     [[nodiscard]] uint32_t GetAccentColorRgba() const noexcept;
     [[nodiscard]] ThemePalette GetActivePalette() const noexcept;
+
+    // Shared resident CPU-only cache for the active desktop wallpaper (0ms startup reads).
+    [[nodiscard]] std::shared_ptr<const CachedDesktopWallpaperThumb> GetDesktopWallpaperThumb() const noexcept;
+    [[nodiscard]] bool IsDesktopWallpaperThumbPendingFor(
+        std::wstring_view path,
+        uint32_t main_w,
+        uint32_t main_h,
+        WallpaperFitMode fit_mode,
+        uint32_t fallback_solid_rgba) const noexcept;
+    [[nodiscard]] bool IsDesktopWallpaperThumbPendingForPath(std::wstring_view path) const noexcept;
+    [[nodiscard]] bool IsDesktopWallpaperThumbPendingForPathAndOrientation(
+        std::wstring_view path,
+        bool is_portrait) const noexcept;
+    void RefreshDesktopWallpaperThumbCache();
 
     // Recomputes ResolvedTheme from current system state and ConfigCenter::GetThemeConfig().
     // If anything changed, updates BrushAndFontCache in-place and publishes ThemeAndMaterialChangedEvent.
@@ -159,6 +177,7 @@ public:
     [[nodiscard]] static std::optional<ColorRgba> QuerySystemSolidBackgroundColor() noexcept;
     [[nodiscard]] static std::vector<std::wstring> QuerySystemRecentWallpaperPaths(size_t max_count = 5);
     static void RecordSystemWallpaperHistory(std::wstring_view wallpaper_path) noexcept;
+    static void RemoveSystemWallpaperHistory(std::wstring_view wallpaper_path) noexcept;
     [[nodiscard]] static ColorRgba DecodeDwmAbgrColor(uint32_t abgr) noexcept;
     [[nodiscard]] static std::optional<ColorRgba> ParseWin32RgbTripletString(std::wstring_view rgb_text) noexcept;
     [[nodiscard]] static ColorRgba ResolveEffectiveSystemAccentColor(
@@ -191,6 +210,7 @@ private:
     std::atomic<bool> backdrop_degraded_{false};
 
     HWND broadcast_hwnd_{nullptr};
+    DesktopWallpaperThumbCache wallpaper_thumb_cache_;
 };
 
 } // namespace liteshell::core

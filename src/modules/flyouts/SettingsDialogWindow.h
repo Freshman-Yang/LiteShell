@@ -24,6 +24,7 @@
 #include "core/render/BrushAndFontCache.h"
 #include "core/render/RenderEngine.h"
 #include "core/render/SwapChainSurface.h"
+#include "core/render/WallpaperThumbCache.h"
 #include "ui/Widget.h"
 #include "UpdateService.h"
 #include "WifiQrCode.h"
@@ -263,11 +264,13 @@ private:
     static void SetSystemDesktopWallpaper(std::wstring_view wallpaper_path) noexcept;
 
     // File / Folder pickers & actions
-    void BrowseWallpaperPath(bool is_portrait);
-    void ApplyLandscapeWallpaperPath(const std::wstring& path);
+    void BrowseWallpaperPath(bool is_portrait, bool separate_from_portrait = false);
+    void ApplyLandscapeWallpaperPath(const std::wstring& path, bool separate_from_portrait = false);
+    void ApplyPortraitWallpaperPath(const std::wstring& path);
     void ClearPortraitWallpaperPath();
-    void BrowseLockScreenWallpaper();
-    void ApplyLockScreenWallpaperPath(const std::wstring& path);
+    void BrowseLockScreenWallpaper(bool is_portrait = false, bool separate_from_portrait = false);
+    void ApplyLockScreenWallpaperPath(const std::wstring& path, bool is_portrait = false, bool separate_from_portrait = false);
+    void ClearPortraitLockScreenPath();
     void ToggleLockScreenPolicyAsync(uint8_t policy_kind, bool enable);
     void RefreshLockScreenInfo();
     void RefreshMouseSettingsSnapshot();
@@ -503,7 +506,9 @@ private:
         bool failed = false;
     };
 
+    EventBus::ScopedSubscription wallpaper_thumb_sub_;
     std::wstring about_wp_key_;
+    uint64_t about_wp_snap_gen_ = 0;
     ColorRgba about_wp_fallback_color_{ColorRgba::FromHex("#1E1E2E")};
     bool about_wp_is_solid_ = false;
     bool about_wp_loading_ = false;
@@ -519,10 +524,12 @@ private:
     WallpaperThumbEntry pers_wp_portrait_{};
     std::vector<WallpaperThumbEntry> pers_wp_recent_;
     std::wstring pers_wp_state_key_;
+    bool pers_wp_main_waiting_shared_ = false;
     bool pers_wp_loading_ = false;
     uint64_t pers_wp_seq_ = 0;
 
     WallpaperThumbEntry pers_lock_main_{};
+    WallpaperThumbEntry pers_lock_secondary_{};
     std::vector<WallpaperThumbEntry> pers_lock_recent_;
     std::wstring pers_lock_state_key_;
     bool pers_lock_loading_ = false;
