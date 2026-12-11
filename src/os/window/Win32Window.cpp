@@ -282,6 +282,38 @@ bool Win32Window::ForceActivateWindow(HWND hwnd) noexcept {
         return true;
     }
 
+    // 1. Direct activation first (works cleanly for UIAccess/Shell windows without AttachThreadInput).
+    ::BringWindowToTop(hwnd);
+    ::SetForegroundWindow(hwnd);
+    if (::GetForegroundWindow() == hwnd) {
+        if (::GetFocus() != hwnd) {
+            ::SetFocus(hwnd);
+        }
+        return true;
+    }
+
+    // 2. Unassigned mask-key pulse to unlock foreground lock without detaching foreign thread queues.
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = 0xE8;
+    inputs[0].ki.dwExtraInfo = kInputInjectionSignature;
+    inputs[1].type = INPUT_KEYBOARD;
+    inputs[1].ki.wVk = 0xE8;
+    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    inputs[1].ki.dwExtraInfo = kInputInjectionSignature;
+    (void)::SendInput(2, inputs, sizeof(INPUT));
+    ::BringWindowToTop(hwnd);
+    ::SetForegroundWindow(hwnd);
+    if (::GetForegroundWindow() == hwnd) {
+        if (::GetFocus() != hwnd) {
+            ::SetFocus(hwnd);
+        }
+        return true;
+    }
+
+    // 3. Last-resort AttachThreadInput fallback. Detaching a foreign thread allocates a fresh Win32k
+    // thread queue whose initial cursor is SYSCUR(WAIT), so immediately post WM_SETCURSOR to fg
+    // afterward to prevent a lingering spinning cursor when our overlay hides without mouse movement.
     const DWORD fg_tid = (fg != nullptr) ? ::GetWindowThreadProcessId(fg, nullptr) : 0;
     const DWORD cur_tid = ::GetCurrentThreadId();
     bool attached = false;
@@ -295,21 +327,13 @@ bool Win32Window::ForceActivateWindow(HWND hwnd) noexcept {
 
     if (attached) {
         ::AttachThreadInput(fg_tid, cur_tid, FALSE);
-    }
-
-    if (::GetForegroundWindow() != hwnd) {
-        INPUT inputs[2]{};
-        inputs[0].type = INPUT_KEYBOARD;
-        inputs[0].ki.wVk = 0xE8;
-        inputs[0].ki.dwExtraInfo = kInputInjectionSignature;
-        inputs[1].type = INPUT_KEYBOARD;
-        inputs[1].ki.wVk = 0xE8;
-        inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
-        inputs[1].ki.dwExtraInfo = kInputInjectionSignature;
-        (void)::SendInput(2, inputs, sizeof(INPUT));
-        ::BringWindowToTop(hwnd);
-        ::SetForegroundWindow(hwnd);
-        ::SetFocus(hwnd);
+        if (fg != nullptr && ::IsWindow(fg)) {
+            (void)::PostMessageW(
+                fg,
+                WM_SETCURSOR,
+                reinterpret_cast<WPARAM>(fg),
+                MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+        }
     }
 
     return ::GetForegroundWindow() == hwnd;

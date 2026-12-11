@@ -45,6 +45,7 @@ public:
         events::FlyoutKind kind) noexcept {
         switch (kind) {
             case events::FlyoutKind::StartMenu:
+            case events::FlyoutKind::TaskView:
             case events::FlyoutKind::Calendar:
             case events::FlyoutKind::QuickSettings:
             case events::FlyoutKind::WinXMenu:
@@ -195,6 +196,7 @@ private:
 
     os::TaskbarVisibilityMode visibility_mode_ = os::TaskbarVisibilityMode::AlwaysVisible;
     bool center_aligned_ = true;
+    bool show_task_view_button_ = true;
     bool filter_current_monitor_only_ = false;
     float full_height_dip_ = os::WorkAreaManager::kDefaultFullTaskbarHeightDip;
     float half_height_dip_ = os::WorkAreaManager::kDefaultHalfTaskbarHeightDip;

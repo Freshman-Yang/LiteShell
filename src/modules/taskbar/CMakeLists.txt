@@ -13,8 +13,14 @@ add_library(LiteShell.Module.Taskbar STATIC
     TrayOverflowFlyout.cpp
     ThumbnailPeekFlyout.h
     ThumbnailPeekFlyout.cpp
+    WindowCardHelpers.h
+    WindowCardHelpers.cpp
     AltTabSwitcherWindow.h
     AltTabSwitcherWindow.cpp
+    WorkspaceManager.h
+    WorkspaceManager.cpp
+    WorkspaceOverviewWindow.h
+    WorkspaceOverviewWindow.cpp
     TaskbarContextMenus.h
     TaskbarContextMenus.cpp
     PinnedTrayStateStore.h

@@ -6,7 +6,11 @@
 #include "core/bus/EventBus.h"
 #include "core/bus/IShellModule.h"
 #include "core/render/SwapChainSurface.h"
+#include "WindowCardHelpers.h"
 #include "WindowTracker.h"
+
+#include <atomic>
+#include <memory>
 
 namespace liteshell::modules::taskbar {
 
@@ -131,7 +135,6 @@ private:
     [[nodiscard]] size_t FindClosestCardInRow(size_t target_row, float ref_center_x_dip) const noexcept;
     [[nodiscard]] HMONITOR ResolveTargetMonitor() const noexcept;
     [[nodiscard]] std::optional<size_t> HitTestCard(PointF local_dip, bool* out_on_close_btn) const noexcept;
-    [[nodiscard]] ID2D1Bitmap1* ResolveDecodedIconBitmap(const os::DecodedIconBitmap& bmp);
     [[nodiscard]] ID2D1Bitmap1* ResolveCardIconBitmap(
         const TrackedWindowInstance& inst,
         uint32_t dpi,
@@ -143,8 +146,11 @@ private:
     EventBus::ScopedSubscription dismiss_flyouts_sub_;
 
     core::SwapChainSurface surface_;
-    std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID2D1Bitmap1>> icon_cache_;
-    std::vector<Microsoft::WRL::ComPtr<ID2D1Bitmap1>> transient_frame_icons_;
+    struct AsyncLifetime {
+        std::atomic<bool> alive{true};
+    };
+    std::shared_ptr<AsyncLifetime> alive_token_;
+    WindowCardIconCache icon_cache_;
 
     bool enabled_ = true;
     bool session_active_ = false;

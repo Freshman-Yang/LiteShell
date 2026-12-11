@@ -9,6 +9,7 @@
 #include "core/bus/EventBus.h"
 #include "core/config/ConfigCenter.h"
 #include "core/config/ThemeManager.h"
+#include "core/render/SwapChainSurface.h"
 #include "PinnedTrayStateStore.h"
 #include "StatusAreaStripView.h"
 #include "TaskbarContextMenus.h"
@@ -16,6 +17,8 @@
 #include "TaskbarWindow.h"
 #include "ThumbnailPeekFlyout.h"
 #include "AltTabSwitcherWindow.h"
+#include "WorkspaceManager.h"
+#include "WorkspaceOverviewWindow.h"
 #include "TrayOverflowFlyout.h"
 #include "UsbEjectController.h"
 #include "WindowTracker.h"
@@ -141,6 +144,9 @@ public:
             }
             thumbnail_peek_flyout_.OnTrackedWindowsChanged();
             alt_tab_switcher_.OnTrackedWindowsChanged();
+            if (!suppress_overview_groups_refresh_) {
+                workspace_overview_.OnTrackedWindowsChanged();
+            }
         });
 
         window_tracker_.SetDeferredGroupsRefreshCallback([this]() {
@@ -188,11 +194,49 @@ public:
                 }
                 thumbnail_peek_flyout_.OnWindowTitleUpdated(hwnd, new_title);
                 alt_tab_switcher_.OnWindowTitleUpdated(hwnd, new_title);
+                workspace_overview_.OnWindowTitleUpdated(hwnd, new_title);
             });
 
         if (!window_tracker_.Initialize(ctx_, &taskbar_list_protocol_)) {
             return false;
         }
+        (void)workspace_manager_.Initialize(ctx_, &window_tracker_);
+        window_tracker_.SetWorkspaceManager(&workspace_manager_);
+        workspace_manager_.SetStateChangedCallback([this]() {
+            if (shutting_down_) {
+                return;
+            }
+            suppress_overview_groups_refresh_ = true;
+            window_tracker_.RefreshForWorkspaceChange();
+            suppress_overview_groups_refresh_ = false;
+            workspace_overview_.OnWorkspaceStateChanged();
+        });
+        workspace_manager_.SetBeforeLeaveWorkspaceCallback(
+            [this](uint32_t /*leaving_ws_id*/, const std::vector<HWND>& hwnds_to_hide) {
+                if (shutting_down_) {
+                    return;
+                }
+                // Trigger non-blocking pre-hide snapshots for uncached visible windows (capped at 4
+                // per switch so switching stays snappy, falling back to refreshing the MRU window).
+                size_t captured = 0;
+                HWND fallback_top = nullptr;
+                for (HWND h : hwnds_to_hide) {
+                    if (h != nullptr && ::IsWindow(h) && ::IsWindowVisible(h) && !::IsIconic(h)) {
+                        if (fallback_top == nullptr) {
+                            fallback_top = h;
+                        }
+                        if (!thumbnail_peek_flyout_.HasCachedSnapshot(h)) {
+                            thumbnail_peek_flyout_.CapturePreMinimizeSnapshot(h, /*force_refresh=*/true);
+                            if (++captured >= 4) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (captured == 0 && fallback_top != nullptr) {
+                    thumbnail_peek_flyout_.CapturePreMinimizeSnapshot(fallback_top, /*force_refresh=*/true);
+                }
+            });
 
         SubscribeEvents();
         shutting_down_ = false;
@@ -238,6 +282,10 @@ public:
                     }
                 });
         }
+
+        // Adopt polite-restart workspace snapshot BEFORE RefreshAllWindows so parked HWNDs
+        // are recognized and tracked seamlessly without visual flash.
+        (void)workspace_manager_.AdoptRestartSnapshot(ResolveWorkspaceRestartSnapshotPath());
 
         window_tracker_.RefreshAllWindows();
         started_ = true;
@@ -308,6 +356,7 @@ public:
             tray_overflow_flyout_.ApplyThemeAndMaterial();
             thumbnail_peek_flyout_.ApplyThemeAndMaterial();
             alt_tab_switcher_.ApplyThemeAndMaterial();
+            workspace_overview_.ApplyThemeAndMaterial();
             context_menus_.ApplyThemeAndMaterial();
             tooltip_popup_.ApplyThemeAndMaterial();
             usb_eject_controller_.OnThemeChanged();
@@ -318,14 +367,18 @@ public:
         if (!initialized_ || shutting_down_) {
             return;
         }
+        prepared_for_restart_ = true;
         (void)tray_parser_.SaveRestartSnapshot(ResolveTrayRestartSnapshotPath());
+        (void)workspace_manager_.SaveRestartSnapshot(ResolveWorkspaceRestartSnapshotPath());
     }
 
     void TrimResources() override {
         taskbar_list_protocol_.PruneDeadWindows();
         (void)tray_parser_.ReapZombieIcons();
+        workspace_manager_.PruneDeadWindows();
         thumbnail_peek_flyout_.TrimSnapshots();
         alt_tab_switcher_.TrimResources();
+        workspace_overview_.TrimResources();
         tray_overflow_flyout_.TrimIcons();
         for (auto& [mon, window] : taskbar_windows_) {
             (void)mon;
@@ -344,6 +397,7 @@ public:
         flyout_vis_sub_.Reset();
         occlusion_sub_.Reset();
         slot_action_sub_.Reset();
+        workspace_action_sub_.Reset();
         theme_changed_sub_.Reset();
         device_recovered_sub_.Reset();
         mini_osd_sub_.Reset();
@@ -398,6 +452,7 @@ public:
         tray_drag_ghost_.Shutdown();
         tooltip_popup_.Shutdown();
         context_menus_.Shutdown();
+        workspace_overview_.Shutdown();
         alt_tab_switcher_.Shutdown();
         thumbnail_peek_flyout_.Shutdown();
         tray_overflow_flyout_.Shutdown();
@@ -411,6 +466,8 @@ public:
         taskbar_windows_.clear();
         primary_taskbar_ = nullptr;
 
+        window_tracker_.SetWorkspaceManager(nullptr);
+        workspace_manager_.Shutdown(prepared_for_restart_);
         window_tracker_.Shutdown();
         overflow_hovered_ = false;
         peek_hovered_ = false;
@@ -437,7 +494,13 @@ private:
             &window_tracker_,
             &thumbnail_peek_flyout_,
             GetCurrentTaskbarConfig().enable_alt_tab_switcher);
+        (void)workspace_overview_.Initialize(
+            ctx_,
+            &window_tracker_,
+            &workspace_manager_,
+            &thumbnail_peek_flyout_);
         (void)context_menus_.Initialize(ctx_, &window_tracker_);
+        context_menus_.SetWorkspaceManager(&workspace_manager_);
 
         tray_overflow_flyout_.SetHoverTooltipCallback(
             [this](const taskbar::TaskbarHoverTooltipTarget& target) {
@@ -916,6 +979,39 @@ private:
                 }
             });
 
+        workspace_action_sub_ = ctx_.eventBus->SubscribeScoped<events::RequestWorkspaceActionEvent>(
+            [this](const events::RequestWorkspaceActionEvent& ev) {
+                if (shutting_down_) {
+                    return;
+                }
+                switch (ev.action) {
+                    case events::WorkspaceActionKind::ToggleOverview:
+                        workspace_overview_.Toggle(ev.anchorMonitor, ev.fromKeyboard);
+                        break;
+                    case events::WorkspaceActionKind::SwitchPrev:
+                        ctx_.eventBus->Publish(
+                            events::RequestDismissAllFlyoutsEvent{events::FlyoutKind::None});
+                        (void)workspace_manager_.SwitchRelative(-1, true);
+                        break;
+                    case events::WorkspaceActionKind::SwitchNext:
+                        ctx_.eventBus->Publish(
+                            events::RequestDismissAllFlyoutsEvent{events::FlyoutKind::None});
+                        (void)workspace_manager_.SwitchRelative(+1, true);
+                        break;
+                    case events::WorkspaceActionKind::Create:
+                        ctx_.eventBus->Publish(
+                            events::RequestDismissAllFlyoutsEvent{events::FlyoutKind::None});
+                        (void)workspace_manager_.CreateWorkspace(true, true);
+                        break;
+                    case events::WorkspaceActionKind::CloseCurrent:
+                        ctx_.eventBus->Publish(
+                            events::RequestDismissAllFlyoutsEvent{events::FlyoutKind::None});
+                        (void)workspace_manager_.CloseWorkspace(
+                            workspace_manager_.GetActiveWorkspaceId(), true);
+                        break;
+                }
+            });
+
         theme_changed_sub_ = ctx_.eventBus->SubscribeScoped<events::ThemeAndMaterialChangedEvent>(
             [this](const events::ThemeAndMaterialChangedEvent&) {
                 for (auto& [mon, window] : taskbar_windows_) {
@@ -926,6 +1022,7 @@ private:
                 tray_overflow_flyout_.ApplyThemeAndMaterial();
                 thumbnail_peek_flyout_.ApplyThemeAndMaterial();
                 alt_tab_switcher_.ApplyThemeAndMaterial();
+                workspace_overview_.ApplyThemeAndMaterial();
                 context_menus_.ApplyThemeAndMaterial();
                 tooltip_popup_.ApplyThemeAndMaterial();
                 usb_eject_controller_.OnThemeChanged();
@@ -941,6 +1038,7 @@ private:
                 tray_overflow_flyout_.OnDeviceLostRecovered();
                 thumbnail_peek_flyout_.OnDeviceLostRecovered();
                 alt_tab_switcher_.OnDeviceLostRecovered();
+                workspace_overview_.OnDeviceLostRecovered();
                 context_menus_.OnDeviceLostRecovered();
                 tooltip_popup_.OnDeviceLostRecovered();
             });
@@ -1174,14 +1272,23 @@ private:
                         return;
                     }
                     window_tracker_.HandleShellWindowEvent(ev);
+                    // Transition-only snapshot policy for in-process SwapChainSurface windows:
+                    // avoid synchronous UI-thread GPU readback on focus/move/restore events
+                    // (live DWM thumbnails serve visible windows; deterministic hooks capture
+                    // right before minimize, workspace leave, and single-window workspace moves).
+                    const bool is_in_process_surface =
+                        (ev.hwnd != nullptr && core::SwapChainSurface::FindByHwnd(ev.hwnd) != nullptr);
                     if ((ev.type == os::ShellWindowEventType::WindowMinimizeStart ||
-                         ev.type == os::ShellWindowEventType::WindowActivated ||
-                         ev.type == os::ShellWindowEventType::WindowMoveSizeEnd ||
-                         ev.type == os::ShellWindowEventType::WindowMinimizeEnd) &&
+                         (!is_in_process_surface &&
+                          (ev.type == os::ShellWindowEventType::WindowActivated ||
+                           ev.type == os::ShellWindowEventType::WindowMoveSizeEnd ||
+                           ev.type == os::ShellWindowEventType::WindowMinimizeEnd))) &&
                         window_tracker_.FindWindow(ev.hwnd) != nullptr) {
                         thumbnail_peek_flyout_.CapturePreMinimizeSnapshot(ev.hwnd);
                     } else if (ev.type == os::ShellWindowEventType::WindowDestroyed) {
-                        thumbnail_peek_flyout_.RemoveCachedSnapshot(ev.hwnd);
+                        if (!::IsWindow(ev.hwnd) || !workspace_manager_.IsWindowParkedHidden(ev.hwnd)) {
+                            thumbnail_peek_flyout_.RemoveCachedSnapshot(ev.hwnd);
+                        }
                     }
                     tray_overflow_flyout_.OnShellWindowEvent(ev);
                     if (ev.type == os::ShellWindowEventType::WindowActivated &&
@@ -1283,6 +1390,7 @@ private:
         SyncTaskbarWindowsWithTopology();
         BindPrimaryTaskbarProtocols(true);
         window_tracker_.UpdateMonitorAssignmentsAndOcclusion();
+        workspace_overview_.OnMonitorTopologyChanged();
     }
 
     void BroadcastWorkAreasToEventBus() {
@@ -1317,6 +1425,7 @@ private:
     bool initialized_ = false;
     bool started_ = false;
     bool shutting_down_ = false;
+    bool prepared_for_restart_ = false;
     bool owns_shell_hooks_binding_ = false;
     bool coalesced_groups_timer_armed_ = false;
     bool overflow_hovered_ = false;
@@ -1333,10 +1442,22 @@ private:
     os::TaskbarListProtocol taskbar_list_protocol_;
     os::TrayProtocolParser tray_parser_;
     taskbar::PinnedTrayStateStore pinned_tray_store_;
+    taskbar::WorkspaceManager workspace_manager_;
     taskbar::WindowTracker window_tracker_;
 
     std::unordered_map<HMONITOR, std::unique_ptr<taskbar::TaskbarWindow>> taskbar_windows_;
     taskbar::TaskbarWindow* primary_taskbar_ = nullptr;
+
+    [[nodiscard]] std::filesystem::path ResolveWorkspaceRestartSnapshotPath() const {
+        std::filesystem::path dir;
+        if (ctx_.configCenter != nullptr && !ctx_.configCenter->GetStateDir().empty()) {
+            dir = ctx_.configCenter->GetStateDir();
+        } else {
+            dir = os::FileSystemUtils::ResolveConfigRootDirectory() / kStateSubDirName;
+        }
+        (void)os::FileSystemUtils::EnsureDirectoryExists(dir);
+        return dir / L"workspace_restart_snapshot.txt";
+    }
 
     [[nodiscard]] std::wstring ResolveTrayRestartSnapshotPath() const {
         std::filesystem::path dir;
@@ -1352,6 +1473,7 @@ private:
     taskbar::TrayOverflowFlyout tray_overflow_flyout_;
     taskbar::ThumbnailPeekFlyout thumbnail_peek_flyout_;
     taskbar::AltTabSwitcherWindow alt_tab_switcher_;
+    taskbar::WorkspaceOverviewWindow workspace_overview_;
     taskbar::TaskbarContextMenus context_menus_;
     taskbar::TaskbarTooltipPopup tooltip_popup_;
     taskbar::TrayDragGhostWindow tray_drag_ghost_;
@@ -1363,9 +1485,11 @@ private:
     EventBus::ScopedSubscription tablet_posture_sub_;
     EventBus::ScopedSubscription occlusion_sub_;
     EventBus::ScopedSubscription slot_action_sub_;
+    EventBus::ScopedSubscription workspace_action_sub_;
     EventBus::ScopedSubscription theme_changed_sub_;
     EventBus::ScopedSubscription device_recovered_sub_;
     bool last_tablet_posture_{false};
+    bool suppress_overview_groups_refresh_{false};
 };
 
 } // namespace

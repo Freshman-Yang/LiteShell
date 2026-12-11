@@ -49,6 +49,10 @@
 | `Win + D` | Toggle Show Desktop |
 | `Win + M` / `Win + Shift + M` | Minimize All / Restore All Windows |
 | `Win + Home` | Minimize Other Windows |
+| `Alt + Tab` | Switch Windows (`+Shift` reverse) |
+| `Win + Tab` | Toggle Task View (Virtual Desktops) |
+| `Win + Ctrl + ←` / `→` | Switch Virtual Desktop |
+| `Win + Ctrl + D` / `F4` | Create / Close Virtual Desktop |
 | `Win + ←` / `→` / `↑` / `↓` | Snap Window / Maximize / Minimize |
 | `Win + Shift + ←` / `→` | Move Window to Adjacent Monitor |
 | `Win + 1`–`9`, `0` | Focus / Launch Taskbar Slot 1–10 (`+Shift` new instance, `+Ctrl` cycle, `+Alt` menu) |

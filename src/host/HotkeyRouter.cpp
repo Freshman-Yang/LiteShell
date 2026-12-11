@@ -275,6 +275,13 @@ void HotkeyRouter::ReloadBindings(bool report_conflicts_osd) {
     bind_action("restore_all", b.restore_all, HotkeyActionId::RestoreAll);
     bind_action("minimize_others", b.minimize_others, HotkeyActionId::MinimizeOthers);
 
+    // Virtual workspaces
+    bind_action("toggle_task_view", b.toggle_task_view, HotkeyActionId::ToggleTaskView);
+    bind_action("workspace_prev", b.workspace_prev, HotkeyActionId::WorkspaceSwitchPrev);
+    bind_action("workspace_next", b.workspace_next, HotkeyActionId::WorkspaceSwitchNext);
+    bind_action("workspace_create", b.workspace_create, HotkeyActionId::WorkspaceCreate);
+    bind_action("workspace_close", b.workspace_close, HotkeyActionId::WorkspaceClose);
+
     // Keyboard window snap & cross-monitor migration
     bind_action("snap_left", b.snap_left, HotkeyActionId::SnapLeft);
     bind_action("snap_right", b.snap_right, HotkeyActionId::SnapRight);
@@ -726,6 +733,47 @@ void HotkeyRouter::DispatchHotkeyAction(uint32_t raw_action_id) {
         case HotkeyActionId::MinimizeOthers:
             request_batch_arrange(events::WindowBatchArrangeMode::ToggleMinimizeOthers);
             break;
+
+        case HotkeyActionId::ToggleTaskView: {
+            events::RequestWorkspaceActionEvent ev{};
+            ev.action = events::WorkspaceActionKind::ToggleOverview;
+            ev.anchorMonitor = active_mon;
+            ev.fromKeyboard = true;
+            event_bus_->Publish(ev);
+            break;
+        }
+        case HotkeyActionId::WorkspaceSwitchPrev: {
+            events::RequestWorkspaceActionEvent ev{};
+            ev.action = events::WorkspaceActionKind::SwitchPrev;
+            ev.anchorMonitor = active_mon;
+            ev.fromKeyboard = true;
+            event_bus_->Publish(ev);
+            break;
+        }
+        case HotkeyActionId::WorkspaceSwitchNext: {
+            events::RequestWorkspaceActionEvent ev{};
+            ev.action = events::WorkspaceActionKind::SwitchNext;
+            ev.anchorMonitor = active_mon;
+            ev.fromKeyboard = true;
+            event_bus_->Publish(ev);
+            break;
+        }
+        case HotkeyActionId::WorkspaceCreate: {
+            events::RequestWorkspaceActionEvent ev{};
+            ev.action = events::WorkspaceActionKind::Create;
+            ev.anchorMonitor = active_mon;
+            ev.fromKeyboard = true;
+            event_bus_->Publish(ev);
+            break;
+        }
+        case HotkeyActionId::WorkspaceClose: {
+            events::RequestWorkspaceActionEvent ev{};
+            ev.action = events::WorkspaceActionKind::CloseCurrent;
+            ev.anchorMonitor = active_mon;
+            ev.fromKeyboard = true;
+            event_bus_->Publish(ev);
+            break;
+        }
 
         case HotkeyActionId::SnapLeft:
             if (snap_manager_ != nullptr) {

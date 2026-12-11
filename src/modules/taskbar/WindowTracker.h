@@ -10,6 +10,8 @@
 
 namespace liteshell::modules::taskbar {
 
+class WorkspaceManager;
+
 // ============================================================================
 // 3.2.2 Tracked Window Instance & Merged Application Group Descriptors
 // ============================================================================
@@ -155,6 +157,16 @@ public:
     void SetPreMinimizeCallback(PreMinimizeCallback callback);
     void SetWindowSnapshotRetiredCallback(WindowSnapshotRetiredCallback callback);
     void SetWindowTitleChangedCallback(WindowTitleChangedCallback callback);
+    void SetWorkspaceManager(WorkspaceManager* workspace_manager) noexcept {
+        workspace_manager_ = workspace_manager;
+    }
+    void RefreshForWorkspaceChange();
+    void InvalidateShowDesktopSnapshot() noexcept {
+        show_desktop_snapshot_.clear();
+        minimize_others_snapshot_.clear();
+        minimize_others_keep_hwnd_ = nullptr;
+    }
+    [[nodiscard]] HWND ResolveEffectiveActiveWindow(HWND fg_hwnd) const noexcept;
     void NotifyPreMinimizeWindow(HWND hwnd);
     void ResetVirtualDesktopManagerState() noexcept;
     void UpdateUnpinnedGroupOrder(const std::vector<std::string>& ordered_unpinned_keys);
@@ -191,6 +203,14 @@ public:
 
     [[nodiscard]] const TrackedWindowInstance* FindWindow(HWND hwnd) const noexcept;
     [[nodiscard]] std::vector<TrackedWindowInstance> GetTrackedWindowsSortedByMru() const;
+    [[nodiscard]] std::vector<TrackedWindowInstance> GetWindowsForWorkspace(
+        uint32_t workspace_id) const;
+    [[nodiscard]] size_t CountWindowsForWorkspace(uint32_t workspace_id) const noexcept;
+    [[nodiscard]] HWND FindTopWindowForWorkspace(
+        uint32_t workspace_id,
+        HWND exclude_hwnd = nullptr,
+        bool require_currently_visible = false,
+        const std::unordered_set<HWND>* pending_show_set = nullptr) const noexcept;
     [[nodiscard]] HWND GetActiveWindow() const noexcept { return active_hwnd_; }
 
     // Checks if the given monitor has at least one visible, non-minimized normal window
@@ -250,11 +270,11 @@ private:
     };
 
     [[nodiscard]] bool IsWindowOnCurrentDesktop(HWND hwnd) const noexcept;
-    [[nodiscard]] HWND ResolveEffectiveActiveWindow(HWND fg_hwnd) const noexcept;
     bool UpsertTrackedWindow(
         HWND hwnd,
         bool is_new_creation = false,
-        bool* out_visual_changed = nullptr);
+        bool* out_visual_changed = nullptr,
+        bool allow_parked_hidden = false);
     bool RemoveTrackedWindow(HWND hwnd);
     void UpdateTrackedWindowTitleInPlace(HWND hwnd) noexcept;
     void SyncWindowProgressState(TrackedWindowInstance& instance) const;
@@ -270,6 +290,7 @@ private:
 
     ShellHostContext ctx_{};
     os::TaskbarListProtocol* taskbar_list_protocol_ = nullptr;
+    WorkspaceManager* workspace_manager_ = nullptr;
     mutable Microsoft::WRL::ComPtr<IVirtualDesktopManager> virtual_desktop_mgr_;
     mutable bool vdm_unavailable_ = false;
     bool in_move_size_ = false;

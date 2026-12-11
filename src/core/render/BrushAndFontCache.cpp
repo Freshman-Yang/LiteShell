@@ -1298,6 +1298,123 @@ void BrushAndFontCache::DrawWindowsStartLogoShaded(
         br_br);
 }
 
+void BrushAndFontCache::DrawWin11TaskViewIcon(
+    ID2D1RenderTarget* render_target,
+    const RectF& bounds_dip,
+    float icon_size_dip,
+    bool hovered_or_active) {
+    if (render_target == nullptr || bounds_dip.IsEmpty()) {
+        return;
+    }
+
+    bool is_dark_mode = true;
+    {
+        std::shared_lock lock(cache_mutex_);
+        is_dark_mode = active_theme_.is_dark_mode;
+    }
+
+    float dpi_x = 96.0f;
+    float dpi_y = 96.0f;
+    render_target->GetDpi(&dpi_x, &dpi_y);
+    const float scale_x = (dpi_x > 1.0f) ? (dpi_x / 96.0f) : 1.0f;
+    const float scale_y = (dpi_y > 1.0f) ? (dpi_y / 96.0f) : 1.0f;
+    auto snap_x = [scale_x](float v) noexcept { return std::round(v * scale_x) / scale_x; };
+    auto snap_y = [scale_y](float v) noexcept { return std::round(v * scale_y) / scale_y; };
+
+    const float box = std::clamp(icon_size_dip, 10.0f, 64.0f);
+    const float card_w = (std::max)(6.0f, snap_x(box * 0.66f));
+    const float card_h = (std::max)(5.0f, snap_y(box * 0.56f));
+    const float offset_x = (std::max)(3.0f, snap_x(box * 0.28f));
+    const float offset_y = (std::max)(3.0f, snap_y(box * 0.28f));
+    const float total_w = card_w + offset_x;
+    const float total_h = card_h + offset_y;
+    const float radius = std::clamp(box * 0.135f, 1.5f, 4.0f);
+    const float gap_x = (std::max)(1.0f, snap_x(std::clamp(box * 0.082f, 1.35f, 2.4f)));
+    const float gap_y = (std::max)(1.0f, snap_y(std::clamp(box * 0.082f, 1.35f, 2.4f)));
+
+    const PointF center = bounds_dip.Center();
+    const float bx = snap_x(center.x - total_w * 0.5f);
+    const float by = snap_y(center.y - total_h * 0.5f);
+    const float fx = bx + offset_x;
+    const float fy = by + offset_y;
+
+    // Use luminance-calibrated AccentTextFill (mirroring DrawWindowsStartLogoShaded)
+    // to pair deep and light accent tones cleanly in both dark and light modes.
+    ColorRgba base_accent = GetBrushColor(ThemeBrushRole::AccentTextFill);
+    if (base_accent.a <= 0.01f) {
+        base_accent = GetBrushColor(ThemeBrushRole::Accent);
+    }
+    if (base_accent.a <= 0.01f) {
+        base_accent = is_dark_mode
+            ? ColorRgba::FromBytes(96, 205, 255, 255)
+            : ColorRgba::FromBytes(0, 90, 158, 255);
+    }
+    if (hovered_or_active) {
+        base_accent = is_dark_mode
+            ? LightenColor(base_accent, 0.10f)
+            : LiftColorPreservingHue(base_accent, 1.08f);
+    }
+
+    // Two-tone solid accent cards separated by a true transparent negative-space cutout
+    // (same visual language as the 4-pane Start logo: real taskbar glass shines cleanly
+    // through the gap, with zero opaque halo or clashing border).
+    const ColorRgba front_fill = is_dark_mode
+        ? base_accent.WithAlpha(1.0f)
+        : LiftColorPreservingHue(base_accent, 1.14f).WithAlpha(1.0f);
+    const ColorRgba back_fill = is_dark_mode
+        ? DarkenColor(base_accent, 0.30f).WithAlpha(1.0f)
+        : LightenColor(LiftColorPreservingHue(base_accent, 1.24f), 0.38f).WithAlpha(1.0f);
+
+    ID2D1SolidColorBrush* back_fill_br = GetOrCreateSolidBrush(back_fill);
+    ID2D1SolidColorBrush* front_fill_br = GetOrCreateSolidBrush(front_fill);
+
+    const D2D1_ROUNDED_RECT back_rr = D2D1::RoundedRect(
+        D2D1::RectF(bx, by, bx + card_w, by + card_h), radius, radius);
+    const D2D1_ROUNDED_RECT front_rr = D2D1::RoundedRect(
+        D2D1::RectF(fx, fy, fx + card_w, fy + card_h), radius, radius);
+    const float cutout_r = radius + (std::max)(gap_x, gap_y) * 0.65f;
+    const D2D1_ROUNDED_RECT cutout_rr = D2D1::RoundedRect(
+        D2D1::RectF(fx - gap_x, fy - gap_y, fx + card_w + gap_x, fy + card_h + gap_y),
+        cutout_r,
+        cutout_r);
+
+    if (back_fill_br) {
+        bool drew_cutout = false;
+        ComPtr<ID2D1Factory> factory;
+        render_target->GetFactory(&factory);
+        if (factory) {
+            ComPtr<ID2D1RoundedRectangleGeometry> back_geom;
+            ComPtr<ID2D1RoundedRectangleGeometry> cutout_geom;
+            ComPtr<ID2D1PathGeometry> clipped_back;
+            if (SUCCEEDED(factory->CreateRoundedRectangleGeometry(back_rr, &back_geom)) &&
+                SUCCEEDED(factory->CreateRoundedRectangleGeometry(cutout_rr, &cutout_geom)) &&
+                SUCCEEDED(factory->CreatePathGeometry(&clipped_back)) &&
+                back_geom && cutout_geom && clipped_back) {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(clipped_back->Open(&sink)) && sink) {
+                    sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+                    const HRESULT hr = back_geom->CombineWithGeometry(
+                        cutout_geom.Get(),
+                        D2D1_COMBINE_MODE_EXCLUDE,
+                        nullptr,
+                        sink.Get());
+                    (void)sink->Close();
+                    if (SUCCEEDED(hr)) {
+                        render_target->FillGeometry(clipped_back.Get(), back_fill_br);
+                        drew_cutout = true;
+                    }
+                }
+            }
+        }
+        if (!drew_cutout) {
+            render_target->FillRoundedRectangle(back_rr, back_fill_br);
+        }
+    }
+    if (front_fill_br) {
+        render_target->FillRoundedRectangle(front_rr, front_fill_br);
+    }
+}
+
 void BrushAndFontCache::DrawLauncherSearchLogo(
     ID2D1RenderTarget* render_target,
     const RectF& bounds_dip,

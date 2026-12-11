@@ -47,6 +47,7 @@ auto_hide_delay_ms = 400                        # 鼠标离开后延迟折叠/�
 show_on_secondary_monitors = true               # 是否在副屏显示任务栏
 multi_monitor_filter = "all_monitors"           # 多屏任务栏图标范围: "all_monitors" | "current_monitor_only"
 touch_keyboard_icon = "auto"                    # 触摸键盘图标显示策略: "auto" (仅无物理键盘时) | "always" (始终) | "never" (从不)
+show_task_view_button = true                    # 在任务栏显示 Win11 风格任务视图(虚拟桌面)按钮
 enable_alt_tab_switcher = true                  # 启用 LiteShell 自定义 Alt+Tab 窗口切换器
 
 [start_menu]
@@ -215,6 +216,13 @@ show_desktop = "Win+D"                          # 切换显示桌面快照栈
 minimize_all = "Win+M"                          # 最小化所有可见普通窗口
 restore_all = "Win+Shift+M"                     # 还原已最小化窗口
 minimize_others = "Win+Home"                    # 最小化除当前焦点窗口外的所有窗口
+
+# 虚拟桌面 / 多工作区调度 (零 twinui.pcshell / DCOM 依赖)
+toggle_task_view = "Win+Tab"                    # 打开/关闭多桌面任务视图
+workspace_prev = "Win+Ctrl+Left"                # 切换到上一个工作区
+workspace_next = "Win+Ctrl+Right"               # 切换到下一个工作区
+workspace_create = "Win+Ctrl+D"                 # 新建并切换到新工作区
+workspace_close = "Win+Ctrl+F4"                 # 关闭当前工作区（窗口并入相邻工作区）
 
 # 键盘窗口分屏 (含 DWM 隐形阴影零缝隙补偿) 与跨显示器迁移
 snap_left = "Win+Left"                          # 左半屏贴靠 / 跨屏接力流转
@@ -1401,6 +1409,10 @@ std::string ConfigCenter::LoadDefaultTemplateContent(
                 replace_toml_value(content, "[taskbar]", "multi_monitor_filter",
                     (*mm_mode == 1u || *mm_mode == 2u) ? "\"current_monitor_only\"" : "\"all_monitors\"");
             }
+            if (const auto show_tv = query_hkcu_dword(kAdvSubKey, L"ShowTaskViewButton"); show_tv.has_value()) {
+                replace_toml_value(content, "[taskbar]", "show_task_view_button",
+                    (*show_tv != 0u) ? "true" : "false");
+            }
 
             // 4. Calendar first day of week
             if (const auto first_dow = query_hkcu_sz(L"Control Panel\\International", L"iFirstDayOfWeek");
@@ -1777,6 +1789,8 @@ bool ConfigCenter::ParseConfigTomlFile(
                 cfg.taskbar.touch_keyboard_icon,
                 {"auto", "always", "never"},
                 issue);
+            cfg.taskbar.show_task_view_button = ReadBoolField(
+                *tb, "show_task_view_button", cfg.taskbar.show_task_view_button, issue);
             cfg.taskbar.enable_alt_tab_switcher = ReadBoolField(
                 *tb, "enable_alt_tab_switcher", cfg.taskbar.enable_alt_tab_switcher, issue);
         } else {
@@ -2390,6 +2404,12 @@ bool ConfigCenter::ParseHotkeysTomlFile(
             read_binding("minimize_all", hk.bindings.minimize_all);
             read_binding("restore_all", hk.bindings.restore_all);
             read_binding("minimize_others", hk.bindings.minimize_others);
+
+            read_binding("toggle_task_view", hk.bindings.toggle_task_view, "task_view");
+            read_binding("workspace_prev", hk.bindings.workspace_prev);
+            read_binding("workspace_next", hk.bindings.workspace_next);
+            read_binding("workspace_create", hk.bindings.workspace_create);
+            read_binding("workspace_close", hk.bindings.workspace_close);
 
             read_binding("snap_left", hk.bindings.snap_left);
             read_binding("snap_right", hk.bindings.snap_right);
@@ -3160,6 +3180,7 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         "show_on_secondary_monitors = {}\n"
         "multi_monitor_filter = \"{}\"\n"
         "touch_keyboard_icon = \"{}\"\n"
+        "show_task_view_button = {}\n"
         "enable_alt_tab_switcher = {}\n\n"
         "[start_menu]\n"
         "grid_columns = {}\n"
@@ -3236,6 +3257,7 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         cfg.taskbar.show_on_secondary_monitors,
         EscapeTomlString(cfg.taskbar.multi_monitor_filter),
         EscapeTomlString(cfg.taskbar.touch_keyboard_icon),
+        cfg.taskbar.show_task_view_button,
         cfg.taskbar.enable_alt_tab_switcher,
         cfg.start_menu.grid_columns,
         cfg.start_menu.grid_rows,

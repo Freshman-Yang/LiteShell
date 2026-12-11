@@ -10,6 +10,8 @@
 
 namespace liteshell::modules::taskbar {
 
+class WorkspaceManager;
+
 // ============================================================================
 // 3.2.4 TaskbarContextMenus: Four-Area Taskbar Context Menu System
 // 1. Start Button Right-Click / Win+X Super Menu (3 groups + Power/Session)
@@ -114,6 +116,9 @@ public:
     void SetStartAnchorProviderCallback(StartAnchorProviderCallback cb) {
         start_anchor_provider_cb_ = std::move(cb);
     }
+    void SetWorkspaceManager(WorkspaceManager* workspace_manager) noexcept {
+        workspace_manager_ = workspace_manager;
+    }
 
 protected:
     std::optional<LRESULT> HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) override;
@@ -177,6 +182,7 @@ private:
 
     ShellHostContext ctx_{};
     WindowTracker* window_tracker_ = nullptr;
+    WorkspaceManager* workspace_manager_ = nullptr;
 
     bool is_open_ = false;
     bool backdrop_active_ = false;

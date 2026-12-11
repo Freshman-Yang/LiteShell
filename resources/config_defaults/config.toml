@@ -27,6 +27,7 @@ auto_hide_delay_ms = 400                        # 鼠标离开后延迟折叠/�
 show_on_secondary_monitors = true               # 是否在副屏显示任务栏
 multi_monitor_filter = "all_monitors"           # 多屏任务栏图标范围: "all_monitors" | "current_monitor_only"
 touch_keyboard_icon = "auto"                    # 触摸键盘图标显示策略: "auto" (仅无物理键盘时) | "always" (始终) | "never" (从不)
+show_task_view_button = true                    # 在任务栏显示 Win11 风格任务视图(虚拟桌面)按钮
 enable_alt_tab_switcher = true                  # 启用 LiteShell 自定义 Alt+Tab 窗口切换器
 
 [start_menu]

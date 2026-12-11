@@ -4745,7 +4745,26 @@ private:
             rows_.push_back(std::move(r));
         }
 
-        // 4. Taskbar touch keyboard icon policy (auto / always / never)
+        // 4. Task View (virtual desktops) taskbar button
+        {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"任务视图", L"Task View"));
+            r.subtitle = std::wstring(TrZhEn(
+                L"在任务栏显示虚拟桌面与任务视图按钮 (Win+Tab)",
+                L"Show the Task View button for virtual desktops on the taskbar (Win+Tab)"));
+            r.height_dip = kCardRowTallHeightDip;
+            r.toggle_on = app_cfg.taskbar.show_task_view_button;
+            r.on_toggle = [this](bool on) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.taskbar.show_task_view_button = on;
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        // 5. Taskbar touch keyboard icon policy (auto / always / never)
         {
             SettingRow r{};
             r.kind = RowKind::Segmented;

@@ -34,6 +34,13 @@ minimize_all = "Win+M"                          # 最小化所有可见普通窗
 restore_all = "Win+Shift+M"                     # 还原已最小化窗口
 minimize_others = "Win+Home"                    # 最小化除当前焦点窗口外的所有窗口
 
+# 虚拟桌面 / 多工作区调度 (零 twinui.pcshell / DCOM 依赖)
+toggle_task_view = "Win+Tab"                    # 打开/关闭多桌面任务视图
+workspace_prev = "Win+Ctrl+Left"                # 切换到上一个工作区
+workspace_next = "Win+Ctrl+Right"               # 切换到下一个工作区
+workspace_create = "Win+Ctrl+D"                 # 新建并切换到新工作区
+workspace_close = "Win+Ctrl+F4"                 # 关闭当前工作区（窗口并入相邻工作区）
+
 # 键盘窗口分屏 (含 DWM 隐形阴影零缝隙补偿) 与跨显示器迁移
 snap_left = "Win+Left"                          # 左半屏贴靠 / 跨屏接力流转
 snap_right = "Win+Right"                        # 右半屏贴靠 / 跨屏接力流转

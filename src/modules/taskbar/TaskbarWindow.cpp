@@ -340,6 +340,7 @@ bool TaskbarWindow::Initialize(
 
     visibility_mode_ = ToOsVisibilityMode(config.visibility_mode);
     center_aligned_ = (config.alignment != "left");
+    show_task_view_button_ = config.show_task_view_button;
     filter_current_monitor_only_ = (config.multi_monitor_filter == "current_monitor_only");
     full_height_dip_ = static_cast<float>((std::max)(36, config.height_dip));
     half_height_dip_ = static_cast<float>((std::max)(20, config.half_hidden_height_dip));
@@ -397,6 +398,7 @@ bool TaskbarWindow::Initialize(
     app_strip_ = std::make_shared<AppButtonsStripView>();
     app_strip_->Initialize(ctx_, window_tracker_, monitor_info_.handle, monitor_info_.is_primary);
     app_strip_->SetCenterAligned(center_aligned_);
+    app_strip_->SetShowTaskViewButton(show_task_view_button_);
     root_widget_->AddChild(app_strip_);
 
     status_strip_ = std::make_shared<StatusAreaStripView>();
@@ -573,6 +575,7 @@ void TaskbarWindow::ApplyTaskbarConfig(const core::TaskbarConfig& config) {
     const os::TaskbarVisibilityMode prev_mode = visibility_mode_;
     visibility_mode_ = ToOsVisibilityMode(config.visibility_mode);
     center_aligned_ = (config.alignment != "left");
+    show_task_view_button_ = config.show_task_view_button;
     filter_current_monitor_only_ = (config.multi_monitor_filter == "current_monitor_only");
     full_height_dip_ = static_cast<float>((std::max)(36, config.height_dip));
     half_height_dip_ = static_cast<float>((std::max)(20, config.half_hidden_height_dip));
@@ -580,6 +583,7 @@ void TaskbarWindow::ApplyTaskbarConfig(const core::TaskbarConfig& config) {
 
     if (app_strip_) {
         app_strip_->SetCenterAligned(center_aligned_);
+        app_strip_->SetShowTaskViewButton(show_task_view_button_);
     }
     if (status_strip_) {
         status_strip_->RefreshClockText();

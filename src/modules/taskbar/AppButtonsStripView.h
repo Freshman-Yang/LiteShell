@@ -66,6 +66,9 @@ public:
     void SetCenterAligned(bool center_aligned);
     [[nodiscard]] bool IsCenterAligned() const noexcept { return center_aligned_; }
 
+    void SetShowTaskViewButton(bool show_task_view_button);
+    [[nodiscard]] bool IsTaskViewButtonShown() const noexcept { return show_task_view_button_; }
+
     // Updates the total width of the taskbar and the reserved right status area width
     // so centered alignment is computed relative to the taskbar while never overlapping the status area.
     void SetTaskbarLayoutMetrics(float total_taskbar_width_dip, float right_status_reserved_width_dip);
@@ -97,6 +100,7 @@ public:
 
     // Screen-space geometry queries for flyout anchoring
     [[nodiscard]] RectI GetStartButtonScreenRect() const noexcept;
+    [[nodiscard]] RectI GetTaskViewButtonScreenRect() const noexcept;
     [[nodiscard]] RectI GetAppButtonScreenRect(size_t index) const noexcept;
     [[nodiscard]] bool IsScreenPointOnPreviewableAppSlot(PointI screen_pt) const noexcept;
 
@@ -152,6 +156,7 @@ public:
     void OnMouseLeave(ui::MouseEvent& event) override;
     void OnMouseDown(ui::MouseEvent& event) override;
     void OnMouseUp(ui::MouseEvent& event) override;
+    void OnMouseCaptureLost() override;
     void OnMouseWheel(ui::MouseEvent& event) override;
     [[nodiscard]] std::wstring GetTooltipTextAt(PointF local_pos_dip) const override;
 
@@ -171,9 +176,11 @@ private:
     [[nodiscard]] RectF GetSlotViewportLocalRect(size_t index) const noexcept;
     [[nodiscard]] std::optional<size_t> HitTestAppSlot(PointF local_pos_dip) const noexcept;
     [[nodiscard]] bool HitTestStartButton(PointF local_pos_dip) const noexcept;
+    [[nodiscard]] bool HitTestTaskViewButton(PointF local_pos_dip) const noexcept;
 
     void InvokeStartButtonLeftClick();
     void InvokeStartButtonRightClick(PointI screen_pt);
+    void InvokeTaskViewButtonLeftClick();
     void InvokeAppSlotLeftClick(
         size_t index,
         ui::KeyModifiers modifiers,
@@ -206,6 +213,7 @@ private:
         float stroke_dip);
 
     void DrawStartButton(const ui::PaintContext& ctx);
+    void DrawTaskViewButton(const ui::PaintContext& ctx);
     void DrawAppSlotButton(
         const ui::PaintContext& ctx,
         size_t index,
@@ -219,6 +227,7 @@ private:
     bool is_primary_monitor_ = true;
 
     bool center_aligned_ = true;
+    bool show_task_view_button_ = true;
     float total_taskbar_width_dip_ = 0.0f;
     float right_status_reserved_width_dip_ = 160.0f;
 
@@ -227,6 +236,7 @@ private:
 
     // Computed layout geometry in local DIP coordinates
     RectF start_button_rect_dip_{};
+    RectF task_view_button_rect_dip_{};
     RectF app_strip_clip_rect_dip_{};
     float slot_width_dip_ = kStandardButtonWidthDip;
     float slot_gap_dip_ = kStandardButtonGapDip;
@@ -239,6 +249,8 @@ private:
     // Hover & Press state
     bool start_hovered_ = false;
     bool start_pressed_ = false;
+    bool task_view_hovered_ = false;
+    bool task_view_pressed_ = false;
     std::optional<size_t> hovered_slot_index_;
     std::optional<size_t> pressed_slot_index_;
     PointF press_down_pos_dip_{};
@@ -262,6 +274,7 @@ private:
     uint64_t last_right_click_tick_ms_ = 0;
     bool start_menu_visible_ = false;
     uint64_t last_start_menu_dismiss_tick_ms_ = 0;
+    bool task_view_visible_ = false;
 
     // External OLE drag-hover state (400ms Start Menu wake / 500ms Window restore)
     bool external_drag_active_ = false;

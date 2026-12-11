@@ -89,6 +89,18 @@ void AppButtonsStripView::SetCenterAligned(bool center_aligned) {
     }
 }
 
+void AppButtonsStripView::SetShowTaskViewButton(bool show_task_view_button) {
+    if (show_task_view_button_ != show_task_view_button) {
+        show_task_view_button_ = show_task_view_button;
+        if (!show_task_view_button_) {
+            task_view_hovered_ = false;
+            task_view_pressed_ = false;
+        }
+        RecalculateButtonLayout();
+        Invalidate();
+    }
+}
+
 void AppButtonsStripView::UpdateWindowTitleInPlace(
     HWND hwnd,
     std::wstring_view new_title) noexcept {
@@ -230,6 +242,9 @@ void AppButtonsStripView::NotifyFlyoutVisibilityChanged(
         }
         start_menu_visible_ = is_visible;
         Invalidate();
+    } else if (kind == events::FlyoutKind::TaskView) {
+        task_view_visible_ = is_visible;
+        Invalidate();
     } else if (kind == events::FlyoutKind::WinXMenu) {
         SetContextMenuOpenState(is_visible);
     }
@@ -282,19 +297,24 @@ void AppButtonsStripView::RecalculateButtonLayout() {
         return static_cast<float>(n) * w + static_cast<float>(n - 1) * gap;
     };
 
-    const float start_plus_gap_dip = kStandardButtonWidthDip + kStandardButtonGapDip;
+    const float system_buttons_w_dip = show_task_view_button_
+        ? (kStandardButtonWidthDip * 2.0f + kStandardButtonGapDip)
+        : kStandardButtonWidthDip;
+    const float system_prefix_dip =
+        system_buttons_w_dip + ((n > 0) ? kStandardButtonGapDip : 0.0f);
     float app_width_dip = compute_total_app_width(slot_width_dip_, slot_gap_dip_);
 
     // When too many windows are open or on narrow portrait display,
     // first compact button spacing/width before activating horizontal wheel overflow paging.
-    if (start_plus_gap_dip + app_width_dip > available_width_dip && n > 0) {
+    if (system_prefix_dip + app_width_dip > available_width_dip && n > 0) {
         slot_width_dip_ = kCompactButtonWidthDip;
         slot_gap_dip_ = kCompactButtonGapDip;
         app_width_dip = compute_total_app_width(slot_width_dip_, slot_gap_dip_);
     }
 
     total_slots_content_width_dip_ = app_width_dip;
-    const float total_cluster_width_dip = start_plus_gap_dip + app_width_dip;
+    const float total_cluster_width_dip =
+        system_buttons_w_dip + ((n > 0) ? (slot_gap_dip_ + app_width_dip) : 0.0f);
 
     float cluster_start_x_dip = kHorizontalMarginDip;
     if (center_aligned_) {
@@ -315,7 +335,19 @@ void AppButtonsStripView::RecalculateButtonLayout() {
         kStandardButtonWidthDip,
         kButtonHeightDip);
 
-    const float app_strip_left = start_button_rect_dip_.right + slot_gap_dip_;
+    float last_system_btn_right = start_button_rect_dip_.right;
+    if (show_task_view_button_) {
+        task_view_button_rect_dip_ = RectF::FromXYWH(
+            start_button_rect_dip_.right + kStandardButtonGapDip,
+            button_top_dip,
+            kStandardButtonWidthDip,
+            kButtonHeightDip);
+        last_system_btn_right = task_view_button_rect_dip_.right;
+    } else {
+        task_view_button_rect_dip_ = {};
+    }
+
+    const float app_strip_left = last_system_btn_right + slot_gap_dip_;
     const float app_strip_right = (std::max)(app_strip_left, local.Width() - kHorizontalMarginDip);
     app_strip_clip_rect_dip_ = RectF{
         app_strip_left,
@@ -360,6 +392,18 @@ bool AppButtonsStripView::HitTestStartButton(PointF local_pos_dip) const noexcep
     return local_pos_dip.x >= min_x && local_pos_dip.x <= start_button_rect_dip_.right;
 }
 
+bool AppButtonsStripView::HitTestTaskViewButton(PointF local_pos_dip) const noexcept {
+    if (!show_task_view_button_ || task_view_button_rect_dip_.IsEmpty()) {
+        return false;
+    }
+    const RectF local = GetLocalBounds();
+    if (local_pos_dip.y < 0.0f || local_pos_dip.y > local.Height()) {
+        return false;
+    }
+    return local_pos_dip.x >= task_view_button_rect_dip_.left &&
+           local_pos_dip.x <= task_view_button_rect_dip_.right;
+}
+
 std::optional<size_t> AppButtonsStripView::HitTestAppSlot(PointF local_pos_dip) const noexcept {
     if (!app_strip_clip_rect_dip_.Contains(local_pos_dip) || groups_.empty()) {
         return std::nullopt;
@@ -382,6 +426,23 @@ RectI AppButtonsStripView::GetStartButtonScreenRect() const noexcept {
     const uint32_t dpi = GetHost()->GetDpi();
     const PointF win_tl = LocalToWindow(start_button_rect_dip_.TopLeft());
     const PointF win_br = LocalToWindow(PointF{start_button_rect_dip_.right, start_button_rect_dip_.bottom});
+
+    POINT pt_tl{DipToPhysical(win_tl.x, dpi), DipToPhysical(win_tl.y, dpi)};
+    POINT pt_br{DipToPhysical(win_br.x, dpi), DipToPhysical(win_br.y, dpi)};
+    ::ClientToScreen(hwnd, &pt_tl);
+    ::ClientToScreen(hwnd, &pt_br);
+    return RectI{pt_tl.x, pt_tl.y, pt_br.x, pt_br.y};
+}
+
+RectI AppButtonsStripView::GetTaskViewButtonScreenRect() const noexcept {
+    if (!show_task_view_button_ || task_view_button_rect_dip_.IsEmpty() ||
+        !GetHost() || !GetHost()->GetHwnd()) {
+        return {};
+    }
+    const HWND hwnd = GetHost()->GetHwnd();
+    const uint32_t dpi = GetHost()->GetDpi();
+    const PointF win_tl = LocalToWindow(task_view_button_rect_dip_.TopLeft());
+    const PointF win_br = LocalToWindow(PointF{task_view_button_rect_dip_.right, task_view_button_rect_dip_.bottom});
 
     POINT pt_tl{DipToPhysical(win_tl.x, dpi), DipToPhysical(win_tl.y, dpi)};
     POINT pt_br{DipToPhysical(win_br.x, dpi), DipToPhysical(win_br.y, dpi)};
@@ -625,6 +686,17 @@ void AppButtonsStripView::InvokeStartButtonLeftClick() {
     ev.mode = events::FlyoutToggleMode::Toggle;
     ev.anchorMonitor = monitor_;
     ev.anchorButtonRect = os::Win32Window::ToWin32Rect(start_rc);
+    ev.fromKeyboard = false;
+    ctx_.eventBus->Publish(ev);
+}
+
+void AppButtonsStripView::InvokeTaskViewButtonLeftClick() {
+    if (!ctx_.eventBus) {
+        return;
+    }
+    events::RequestWorkspaceActionEvent ev{};
+    ev.action = events::WorkspaceActionKind::ToggleOverview;
+    ev.anchorMonitor = monitor_;
     ev.fromKeyboard = false;
     ctx_.eventBus->Publish(ev);
 }
@@ -943,10 +1015,14 @@ void AppButtonsStripView::OnMouseMove(ui::MouseEvent& event) {
     }
 
     const bool new_start_hover = HitTestStartButton(pos);
+    const bool new_task_view_hover = HitTestTaskViewButton(pos);
     const std::optional<size_t> new_slot_hover = HitTestAppSlot(pos);
 
-    if (new_start_hover != start_hovered_ || new_slot_hover != hovered_slot_index_) {
+    if (new_start_hover != start_hovered_ ||
+        new_task_view_hover != task_view_hovered_ ||
+        new_slot_hover != hovered_slot_index_) {
         start_hovered_ = new_start_hover;
+        task_view_hovered_ = new_task_view_hover;
         hovered_slot_index_ = new_slot_hover;
         slot_hover_elapsed_ms_ = 0.0f;
         last_hover_move_pos_dip_ = pos;
@@ -1002,8 +1078,9 @@ void AppButtonsStripView::OnMouseMove(ui::MouseEvent& event) {
 
 void AppButtonsStripView::OnMouseLeave(ui::MouseEvent& event) {
     last_hover_move_pos_dip_ = PointF{-10000.0f, -10000.0f};
-    if (start_hovered_ || hovered_slot_index_.has_value()) {
+    if (start_hovered_ || task_view_hovered_ || hovered_slot_index_.has_value()) {
         start_hovered_ = false;
+        task_view_hovered_ = false;
         hovered_slot_index_.reset();
         slot_hover_elapsed_ms_ = 0.0f;
         hover_preview_latched_for_slot_ = false;
@@ -1032,6 +1109,18 @@ void AppButtonsStripView::OnMouseDown(ui::MouseEvent& event) {
                     events::RequestDismissAllFlyoutsEvent{events::FlyoutKind::StartMenu});
             }
             start_pressed_ = true;
+            CaptureMouse();
+            Invalidate();
+            event.handled = true;
+            return;
+        }
+
+        if (HitTestTaskViewButton(pos)) {
+            if (ctx_.eventBus) {
+                ctx_.eventBus->Publish(
+                    events::RequestDismissAllFlyoutsEvent{events::FlyoutKind::TaskView});
+            }
+            task_view_pressed_ = true;
             CaptureMouse();
             Invalidate();
             event.handled = true;
@@ -1103,6 +1192,16 @@ void AppButtonsStripView::OnMouseUp(ui::MouseEvent& event) {
             return;
         }
 
+        if (task_view_pressed_) {
+            task_view_pressed_ = false;
+            Invalidate();
+            if (HitTestTaskViewButton(pos)) {
+                InvokeTaskViewButtonLeftClick();
+            }
+            event.handled = true;
+            return;
+        }
+
         if (pressed_slot_index_.has_value()) {
             const size_t slot_idx = *pressed_slot_index_;
             const bool was_reordering = is_reordering_;
@@ -1165,6 +1264,18 @@ void AppButtonsStripView::OnMouseUp(ui::MouseEvent& event) {
     }
 }
 
+void AppButtonsStripView::OnMouseCaptureLost() {
+    if (start_pressed_ || task_view_pressed_ || pressed_slot_index_.has_value() || is_reordering_) {
+        start_pressed_ = false;
+        task_view_pressed_ = false;
+        pressed_slot_index_.reset();
+        peek_was_open_for_pressed_slot_ = false;
+        is_reordering_ = false;
+        reorder_drag_offset_x_dip_ = 0.0f;
+        Invalidate();
+    }
+}
+
 void AppButtonsStripView::OnMouseWheel(ui::MouseEvent& event) {
     // Horizontal wheel overflow paging when app icons exceed available width
     if (max_scroll_offset_x_dip_ <= 0.5f) {
@@ -1210,6 +1321,14 @@ TaskbarHoverTooltipTarget AppButtonsStripView::QueryHoverTooltipTargetAt(PointF 
         }
         out.text = std::wstring(Tr(StringId::TaskbarStartTooltip));
         out.anchor_screen_rect = GetStartButtonScreenRect();
+        return out;
+    }
+    if (HitTestTaskViewButton(local_pos_dip)) {
+        if (task_view_visible_) {
+            return {};
+        }
+        out.text = std::wstring(Tr(StringId::TaskbarTaskViewTooltip));
+        out.anchor_screen_rect = GetTaskViewButtonScreenRect();
         return out;
     }
     if (auto slot = HitTestAppSlot(local_pos_dip); slot.has_value() && *slot < groups_.size()) {
@@ -1412,6 +1531,11 @@ void AppButtonsStripView::OnPaint(const ui::PaintContext& ctx) {
         DrawStartButton(ctx);
     }
 
+    if (show_task_view_button_ && !task_view_button_rect_dip_.IsEmpty() &&
+        (!has_clip || task_view_button_rect_dip_.Intersects(local_clip))) {
+        DrawTaskViewButton(ctx);
+    }
+
     if (groups_.empty() || app_strip_clip_rect_dip_.IsEmpty()) {
         return;
     }
@@ -1579,6 +1703,31 @@ void AppButtonsStripView::DrawStartButton(const ui::PaintContext& ctx) {
     const bool brighten = start_hovered_ || start_menu_visible_ || external_drag_on_start_;
 
     ctx.brushes->DrawWindowsStartLogoShaded(ctx.dc, rc, icon_size, brighten);
+}
+
+void AppButtonsStripView::DrawTaskViewButton(const ui::PaintContext& ctx) {
+    if (!show_task_view_button_ || task_view_button_rect_dip_.IsEmpty()) {
+        return;
+    }
+    const RectF rc = ui::LayoutEngine::SnapRectToPixels(task_view_button_rect_dip_, ctx.dpi);
+    const D2D1_ROUNDED_RECT rrect = D2D1::RoundedRect(
+        D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom), 6.0f, 6.0f);
+
+    if (task_view_pressed_) {
+        if (auto* br = ctx.brushes->GetBrush(core::ThemeBrushRole::PressedOverlay)) {
+            ctx.dc->FillRoundedRectangle(rrect, br);
+        }
+    } else if (task_view_hovered_ || task_view_visible_) {
+        if (auto* br = ctx.brushes->GetBrush(core::ThemeBrushRole::HoverOverlay)) {
+            ctx.dc->FillRoundedRectangle(rrect, br);
+        }
+    }
+
+    const float press_scale = task_view_pressed_ ? 0.90f : 1.0f;
+    const float icon_size = kStartIconSizeDip * press_scale;
+    const bool active_or_hovered = task_view_hovered_ || task_view_visible_;
+
+    ctx.brushes->DrawWin11TaskViewIcon(ctx.dc, rc, icon_size, active_or_hovered);
 }
 
 void AppButtonsStripView::DrawAppSlotButton(

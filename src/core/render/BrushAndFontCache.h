@@ -428,6 +428,13 @@ public:
         float logo_size_dip = 18.5f,
         bool brighten_active = false);
 
+    // Draws the Windows 11 dual-card Task View taskbar icon with crisp pixel-snapped vector geometry.
+    void DrawWin11TaskViewIcon(
+        ID2D1RenderTarget* render_target,
+        const RectF& bounds_dip,
+        float icon_size_dip = 22.0f,
+        bool hovered_or_active = false);
+
     // Draws the modern Fluent magnifying glass search logo using cached accent gradient/solid brushes.
     void DrawLauncherSearchLogo(
         ID2D1RenderTarget* render_target,

@@ -1,4 +1,5 @@
 #include "WindowTracker.h"
+#include "WorkspaceManager.h"
 
 #include "common/Constants.h"
 #include "common/Hash.h"
@@ -276,6 +277,7 @@ void WindowTracker::Shutdown() noexcept {
     snapshot_retired_cb_ = nullptr;
     title_changed_cb_ = nullptr;
     taskbar_list_protocol_ = nullptr;
+    workspace_manager_ = nullptr;
     ctx_ = {};
 }
 
@@ -408,10 +410,24 @@ void WindowTracker::ReloadPinnedItems() {
     NotifyGroupsChanged();
 }
 
+void WindowTracker::RefreshForWorkspaceChange() {
+    active_hwnd_ = ResolveEffectiveActiveWindow(::GetForegroundWindow());
+    for (auto& [hwnd, inst] : tracked_windows_) {
+        inst.is_active = (hwnd == active_hwnd_);
+    }
+    RebuildGroups();
+    UpdateMonitorAssignmentsAndOcclusion();
+    NotifyGroupsChanged();
+}
+
 void WindowTracker::RefreshAllWindows() {
     std::erase_if(suppressed_tab_hwnds_, [](HWND h) noexcept {
         return h == nullptr || !::IsWindow(h);
     });
+
+    if (workspace_manager_ != nullptr) {
+        workspace_manager_->PruneDeadWindows();
+    }
 
     const std::vector<HWND> raw_eligible = os::ShellHooks::EnumerateTaskbarWindows();
     std::vector<HWND> eligible_hwnds;
@@ -424,9 +440,30 @@ void WindowTracker::RefreshAllWindows() {
     }
     std::unordered_set<HWND> alive_set(eligible_hwnds.begin(), eligible_hwnds.end());
 
+    // Keep windows parked on inactive workspaces (or recently issued async SWP_SHOWWINDOW)
+    // alive in tracked_windows_ so switching preserves MRU, icons, ITaskbarList3 state,
+    // and pinned-workspace metadata across async Win32k visibility transitions.
+    std::vector<HWND> adopted_parked_hwnds;
+    if (workspace_manager_ != nullptr) {
+        adopted_parked_hwnds = workspace_manager_->GetParkedHiddenHwnds();
+        for (HWND parked_hwnd : adopted_parked_hwnds) {
+            if (parked_hwnd != nullptr && ::IsWindow(parked_hwnd)) {
+                alive_set.insert(parked_hwnd);
+            }
+        }
+        for (HWND recent_hwnd : workspace_manager_->GetRecentlyShownHwnds()) {
+            if (recent_hwnd != nullptr && ::IsWindow(recent_hwnd)) {
+                alive_set.insert(recent_hwnd);
+            }
+        }
+    }
+
     for (auto it = tracked_windows_.begin(); it != tracked_windows_.end();) {
         if (alive_set.find(it->first) == alive_set.end()) {
             const HWND dead_hwnd = it->first;
+            if (workspace_manager_ != nullptr) {
+                workspace_manager_->OnWindowDestroyed(dead_hwnd);
+            }
             if (taskbar_list_protocol_) {
                 taskbar_list_protocol_->RemoveWindow(dead_hwnd);
             }
@@ -442,6 +479,14 @@ void WindowTracker::RefreshAllWindows() {
     for (HWND hwnd : eligible_hwnds) {
         const bool is_new = (tracked_windows_.find(hwnd) == tracked_windows_.end());
         UpsertTrackedWindow(hwnd, is_new);
+    }
+
+    // Populate metadata for any parked windows adopted across a polite restart
+    for (HWND parked_hwnd : adopted_parked_hwnds) {
+        if (parked_hwnd != nullptr && ::IsWindow(parked_hwnd) && !::IsWindowVisible(parked_hwnd) &&
+            tracked_windows_.find(parked_hwnd) == tracked_windows_.end()) {
+            UpsertTrackedWindow(parked_hwnd, true, nullptr, true /* allow_parked_hidden */);
+        }
     }
 
     // Seed initial MRU sequence for newly discovered windows using Win32 Z-order
@@ -490,6 +535,11 @@ void WindowTracker::HandleShellWindowEvent(const os::ShellWindowEvent& event) {
         case os::ShellWindowEventType::WindowShown:
         case os::ShellWindowEventType::WindowUncloaked: {
             if (hwnd != nullptr) {
+                if (workspace_manager_ != nullptr &&
+                    event.type != os::ShellWindowEventType::WindowCreated &&
+                    workspace_manager_->OnWindowExternallyShownOrActivated(hwnd, false)) {
+                    break;
+                }
                 if (event.type == os::ShellWindowEventType::WindowCreated &&
                     !os::ShellHooks::IsTaskListDeleted(hwnd)) {
                     suppressed_tab_hwnds_.erase(hwnd);
@@ -512,14 +562,26 @@ void WindowTracker::HandleShellWindowEvent(const os::ShellWindowEvent& event) {
         case os::ShellWindowEventType::WindowHidden:
         case os::ShellWindowEventType::WindowCloaked: {
             if (hwnd != nullptr) {
-                if (event.type == os::ShellWindowEventType::WindowDestroyed &&
-                    !::IsWindow(hwnd)) {
-                    suppressed_tab_hwnds_.erase(hwnd);
-                }
-                if (event.type != os::ShellWindowEventType::WindowDestroyed &&
-                    suppressed_tab_hwnds_.find(hwnd) == suppressed_tab_hwnds_.end() &&
-                    os::ShellHooks::IsEligibleTaskbarWindow(hwnd)) {
+                if (workspace_manager_ != nullptr &&
+                    workspace_manager_->IsWindowProtectedFromEviction(hwnd) &&
+                    ::IsWindow(hwnd)) {
+                    // Intentionally parked on an inactive workspace or awaiting async SWP_SHOWWINDOW:
+                    // HSHELL_WINDOWDESTROYED, EVENT_OBJECT_HIDE, and EVENT_OBJECT_CLOAKED fire while
+                    // ::IsWindow(hwnd) stays TRUE. Real destruction arrives with ::IsWindow == FALSE.
                     break;
+                }
+                if (event.type == os::ShellWindowEventType::WindowDestroyed) {
+                    if (workspace_manager_ != nullptr) {
+                        workspace_manager_->OnWindowDestroyed(hwnd);
+                    }
+                    if (!::IsWindow(hwnd)) {
+                        suppressed_tab_hwnds_.erase(hwnd);
+                    }
+                } else {
+                    if (suppressed_tab_hwnds_.find(hwnd) == suppressed_tab_hwnds_.end() &&
+                        os::ShellHooks::IsEligibleTaskbarWindow(hwnd)) {
+                        break;
+                    }
                 }
                 if (RemoveTrackedWindow(hwnd)) {
                     RebuildGroups();
@@ -533,6 +595,12 @@ void WindowTracker::HandleShellWindowEvent(const os::ShellWindowEvent& event) {
         case os::ShellWindowEventType::WindowActivated: {
             bool changed = false;
             const uint64_t now_tick = ::GetTickCount64();
+
+            if (hwnd != nullptr && workspace_manager_ != nullptr) {
+                if (workspace_manager_->OnWindowExternallyShownOrActivated(hwnd, true)) {
+                    changed = true;
+                }
+            }
 
             if (hwnd != nullptr && os::ShellHooks::IsEligibleTaskbarWindow(hwnd)) {
                 const bool is_new = (tracked_windows_.find(hwnd) == tracked_windows_.end());
@@ -570,6 +638,11 @@ void WindowTracker::HandleShellWindowEvent(const os::ShellWindowEvent& event) {
 
         case os::ShellWindowEventType::WindowRedraw: {
             if (hwnd != nullptr) {
+                if (workspace_manager_ != nullptr &&
+                    workspace_manager_->IsWindowProtectedFromEviction(hwnd) &&
+                    ::IsWindow(hwnd)) {
+                    break;
+                }
                 if (suppressed_tab_hwnds_.find(hwnd) == suppressed_tab_hwnds_.end() &&
                     os::ShellHooks::IsEligibleTaskbarWindow(hwnd) &&
                     IsWindowOnCurrentDesktop(hwnd)) {
@@ -851,13 +924,14 @@ void WindowTracker::FlushDeferredGroupsRefresh() {
 bool WindowTracker::UpsertTrackedWindow(
     HWND hwnd,
     bool is_new_creation,
-    bool* out_visual_changed) {
+    bool* out_visual_changed,
+    bool allow_parked_hidden) {
     if (out_visual_changed) {
         *out_visual_changed = false;
     }
     if (hwnd == nullptr || !::IsWindow(hwnd) ||
         suppressed_tab_hwnds_.find(hwnd) != suppressed_tab_hwnds_.end() ||
-        !os::ShellHooks::IsEligibleTaskbarWindow(hwnd) ||
+        (!allow_parked_hidden && !os::ShellHooks::IsEligibleTaskbarWindow(hwnd)) ||
         !IsWindowOnCurrentDesktop(hwnd)) {
         return false;
     }
@@ -890,6 +964,9 @@ bool WindowTracker::UpsertTrackedWindow(
         EndsWithCaseInsensitive(inst.exe_path, L"\\shellexperiencehost.exe") ||
         EndsWithCaseInsensitive(inst.exe_path, L"\\startmenuexperiencehost.exe")) {
         tracked_windows_.erase(hwnd);
+        if (workspace_manager_ != nullptr) {
+            workspace_manager_->OnWindowDestroyed(hwnd);
+        }
         return false;
     }
 
@@ -942,8 +1019,15 @@ bool WindowTracker::UpsertTrackedWindow(
                 : next_title.empty();
         if (title_empty && QueryWindowHIconHandle(hwnd) == nullptr) {
             tracked_windows_.erase(hwnd);
+            if (workspace_manager_ != nullptr) {
+                workspace_manager_->OnWindowDestroyed(hwnd);
+            }
             return false;
         }
+    }
+
+    if (workspace_manager_ != nullptr) {
+        (void)workspace_manager_->AssignWindowIfUnassigned(hwnd);
     }
 
     if (next_title.empty()) {
@@ -1138,6 +1222,10 @@ bool WindowTracker::RemoveTrackedWindow(HWND hwnd) {
         return false;
     }
 
+    if (workspace_manager_ != nullptr &&
+        (!::IsWindow(hwnd) || !workspace_manager_->IsWindowProtectedFromEviction(hwnd))) {
+        workspace_manager_->OnWindowDestroyed(hwnd);
+    }
     if (taskbar_list_protocol_) {
         taskbar_list_protocol_->RemoveWindow(hwnd);
     }
@@ -1264,13 +1352,18 @@ void WindowTracker::RebuildGroups() {
         }
     }
 
-    // 2. Collect all tracked windows sorted by creation order
+    // 2. Collect all tracked windows visible on the active workspace sorted by creation order
     std::vector<const TrackedWindowInstance*> sorted_windows;
     sorted_windows.reserve(tracked_windows_.size());
     for (const auto& [hwnd, inst] : tracked_windows_) {
-        if (::IsWindow(hwnd)) {
-            sorted_windows.push_back(&inst);
+        if (!::IsWindow(hwnd)) {
+            continue;
         }
+        if (workspace_manager_ != nullptr &&
+            !workspace_manager_->IsWindowVisibleOnActiveWorkspace(hwnd)) {
+            continue;
+        }
+        sorted_windows.push_back(&inst);
     }
 
     std::sort(
@@ -1548,6 +1641,10 @@ std::vector<TrackedWindowInstance> WindowTracker::GetTrackedWindowsSortedByMru()
         if (hwnd == nullptr || !::IsWindow(hwnd)) {
             continue;
         }
+        if (workspace_manager_ != nullptr &&
+            !workspace_manager_->IsWindowVisibleOnActiveWorkspace(hwnd)) {
+            continue;
+        }
         if (os::ShellHooks::IsWindowCloaked(hwnd) || !IsWindowOnCurrentDesktop(hwnd)) {
             continue;
         }
@@ -1569,8 +1666,126 @@ std::vector<TrackedWindowInstance> WindowTracker::GetTrackedWindowsSortedByMru()
     return list;
 }
 
+std::vector<TrackedWindowInstance> WindowTracker::GetWindowsForWorkspace(
+    uint32_t workspace_id) const {
+    std::vector<TrackedWindowInstance> list;
+    list.reserve(tracked_windows_.size());
+    for (const auto& [hwnd, inst] : tracked_windows_) {
+        if (hwnd == nullptr || !::IsWindow(hwnd)) {
+            continue;
+        }
+        if (workspace_manager_ != nullptr) {
+            if (!workspace_manager_->IsWindowVisibleOnWorkspace(hwnd, workspace_id)) {
+                continue;
+            }
+            if (!workspace_manager_->IsWindowParkedHidden(hwnd) && os::ShellHooks::IsWindowCloaked(hwnd)) {
+                continue;
+            }
+        } else {
+            if (!IsWindowOnCurrentDesktop(hwnd) || os::ShellHooks::IsWindowCloaked(hwnd)) {
+                continue;
+            }
+        }
+        list.push_back(inst);
+    }
+
+    std::stable_sort(
+        list.begin(),
+        list.end(),
+        [](const TrackedWindowInstance& a, const TrackedWindowInstance& b) noexcept {
+            if (a.mru_sequence != b.mru_sequence) {
+                return a.mru_sequence > b.mru_sequence;
+            }
+            if (a.last_active_tick_ms != b.last_active_tick_ms) {
+                return a.last_active_tick_ms > b.last_active_tick_ms;
+            }
+            return a.created_sequence > b.created_sequence;
+        });
+    return list;
+}
+
+size_t WindowTracker::CountWindowsForWorkspace(uint32_t workspace_id) const noexcept {
+    size_t count = 0;
+    for (const auto& [hwnd, inst] : tracked_windows_) {
+        (void)inst;
+        if (hwnd == nullptr || !::IsWindow(hwnd)) {
+            continue;
+        }
+        if (workspace_manager_ != nullptr) {
+            if (!workspace_manager_->IsWindowVisibleOnWorkspace(hwnd, workspace_id)) {
+                continue;
+            }
+            if (!workspace_manager_->IsWindowProtectedFromEviction(hwnd) &&
+                os::ShellHooks::IsWindowCloaked(hwnd)) {
+                continue;
+            }
+        } else {
+            if (!IsWindowOnCurrentDesktop(hwnd) || os::ShellHooks::IsWindowCloaked(hwnd)) {
+                continue;
+            }
+        }
+        ++count;
+    }
+    return count;
+}
+
+HWND WindowTracker::FindTopWindowForWorkspace(
+    uint32_t workspace_id,
+    HWND exclude_hwnd,
+    bool require_currently_visible,
+    const std::unordered_set<HWND>* pending_show_set) const noexcept {
+    HWND best_hwnd = nullptr;
+    uint64_t best_mru = 0;
+    uint64_t best_tick = 0;
+    uint64_t best_created = 0;
+
+    for (const auto& [hwnd, inst] : tracked_windows_) {
+        if (hwnd == nullptr || hwnd == exclude_hwnd || !::IsWindow(hwnd) || ::IsIconic(hwnd)) {
+            continue;
+        }
+        if (workspace_manager_ != nullptr) {
+            if (!workspace_manager_->IsWindowVisibleOnWorkspace(hwnd, workspace_id)) {
+                continue;
+            }
+            if (!workspace_manager_->IsWindowProtectedFromEviction(hwnd) &&
+                os::ShellHooks::IsWindowCloaked(hwnd)) {
+                continue;
+            }
+        } else {
+            if (!IsWindowOnCurrentDesktop(hwnd) || os::ShellHooks::IsWindowCloaked(hwnd)) {
+                continue;
+            }
+        }
+        if (require_currently_visible && !::IsWindowVisible(hwnd)) {
+            continue;
+        }
+        if (pending_show_set != nullptr &&
+            pending_show_set->find(hwnd) == pending_show_set->end() &&
+            !::IsWindowVisible(hwnd)) {
+            continue;
+        }
+        const bool better =
+            (best_hwnd == nullptr) ||
+            (inst.mru_sequence > best_mru) ||
+            (inst.mru_sequence == best_mru && inst.last_active_tick_ms > best_tick) ||
+            (inst.mru_sequence == best_mru && inst.last_active_tick_ms == best_tick &&
+             inst.created_sequence > best_created);
+        if (better) {
+            best_hwnd = hwnd;
+            best_mru = inst.mru_sequence;
+            best_tick = inst.last_active_tick_ms;
+            best_created = inst.created_sequence;
+        }
+    }
+    return best_hwnd;
+}
+
 bool WindowTracker::HasVisibleUnminimizedWindowOnMonitor(HMONITOR monitor) const noexcept {
     for (const auto& [hwnd, inst] : tracked_windows_) {
+        if (workspace_manager_ != nullptr &&
+            !workspace_manager_->IsWindowVisibleOnActiveWorkspace(hwnd)) {
+            continue;
+        }
         if (!inst.is_minimized && ::IsWindowVisible(hwnd) && !os::ShellHooks::IsWindowCloaked(hwnd)) {
             if (monitor == nullptr || inst.monitor == monitor) {
                 return true;
@@ -1582,6 +1797,10 @@ bool WindowTracker::HasVisibleUnminimizedWindowOnMonitor(HMONITOR monitor) const
 
 bool WindowTracker::HasFlashingWindowOnMonitor(HMONITOR monitor) const noexcept {
     for (const auto& [hwnd, inst] : tracked_windows_) {
+        if (workspace_manager_ != nullptr &&
+            !workspace_manager_->IsWindowVisibleOnActiveWorkspace(hwnd)) {
+            continue;
+        }
         if (inst.is_flashing) {
             if (monitor == nullptr || inst.monitor == monitor) {
                 return true;
@@ -1753,6 +1972,10 @@ events::OcclusionState WindowTracker::ProbeSingleMonitorOcclusion(
 
     // 2. Check if any visible non-cloaked tracked window on this monitor is maximized
     for (const auto& [hwnd, inst] : tracked_windows_) {
+        if (workspace_manager_ != nullptr &&
+            !workspace_manager_->IsWindowVisibleOnActiveWorkspace(hwnd)) {
+            continue;
+        }
         if (inst.monitor == mon.handle && !inst.is_minimized && inst.is_maximized &&
             ::IsWindowVisible(hwnd) && !os::ShellHooks::IsWindowCloaked(hwnd) &&
             !os::ShellHooks::IsShellOwnedClass(inst.class_name)) {

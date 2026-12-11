@@ -2119,6 +2119,11 @@ public:
                     ScheduleBlurBudgetReconcile(16u);
                 });
 
+            workspace_sub_ = ctx_.eventBus->SubscribeScoped<events::WorkspaceStateChangedEvent>(
+                [this](const events::WorkspaceStateChangedEvent&) {
+                    ScheduleBlurBudgetReconcile(30u);
+                });
+
             occlusion_sub_ = ctx_.eventBus->SubscribeScoped<events::MonitorOcclusionChangedEvent>(
                 [this](const events::MonitorOcclusionChangedEvent&) {
                     ScheduleBlurBudgetReconcile(30u);
@@ -2212,6 +2217,7 @@ public:
 
         nav_select_sub_.Reset();
         theme_sub_.Reset();
+        workspace_sub_.Reset();
         occlusion_sub_.Reset();
         display_topology_sub_.Reset();
         device_lost_sub_.Reset();
@@ -3881,11 +3887,6 @@ private:
         const std::wstring_view cls =
             (cls_len > 0) ? std::wstring_view(cls_buf, static_cast<size_t>(cls_len)) : std::wstring_view{};
 
-        // Fullscreen Task View / Workspace Overview always occludes all desktop folders beneath it.
-        if (cls == L"LiteShell_WorkspaceOverviewWnd") {
-            return true;
-        }
-
         if (cls == L"Progman" || cls == L"WorkerW" ||
             cls == L"Shell_TrayWnd" || cls == L"Shell_SecondaryTrayWnd" ||
             cls == L"LiteShell_DesktopHostWnd") {
@@ -3895,8 +3896,9 @@ private:
         DWORD pid = 0;
         ::GetWindowThreadProcessId(hwnd, &pid);
         if (pid == self_pid) {
-            // Other own-process windows (StartMenu, QuickSettings, Calendar, Launcher, OSD,
-            // TabDragGhost, PopupMenu) are transient small flyouts; do not flash folders opaque.
+            // Own-process shell overlays (WorkspaceOverview, StartMenu, QuickSettings, Calendar,
+            // Launcher, OSD, TabDragGhost, PopupMenu) are transient; WorkspaceOverview is already
+            // an opaque fullscreen surface so DWM culls behind it without freezing/unfreezing folders.
             return false;
         }
 
@@ -4097,6 +4099,7 @@ private:
 
     core::EventBus::ScopedSubscription nav_select_sub_;
     core::EventBus::ScopedSubscription theme_sub_;
+    core::EventBus::ScopedSubscription workspace_sub_;
     core::EventBus::ScopedSubscription occlusion_sub_;
     core::EventBus::ScopedSubscription display_topology_sub_;
     core::EventBus::ScopedSubscription device_lost_sub_;

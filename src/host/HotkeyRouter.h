@@ -46,6 +46,13 @@ enum class HotkeyActionId : uint32_t {
     RestoreAll = 22,
     MinimizeOthers = 23,
 
+    // Virtual Workspaces (Win+Tab / Win+Ctrl+Left/Right/D/F4)
+    ToggleTaskView = 25,
+    WorkspaceSwitchPrev = 26,
+    WorkspaceSwitchNext = 27,
+    WorkspaceCreate = 28,
+    WorkspaceClose = 29,
+
     // Keyboard Window Snap & Cross-Monitor Migration
     SnapLeft = 30,
     SnapRight = 31,

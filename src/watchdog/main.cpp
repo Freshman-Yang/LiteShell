@@ -19,6 +19,7 @@
 #include "common/Logger.h"
 #include "common/ProcessPriority.h"
 #include "common/Types.h"
+#include "common/WorkspaceRecoveryShm.h"
 #include "watchdog/EmergencyHotkeys.h"
 #include "watchdog/MediumShellBridgeServer.h"
 #include "watchdog/MediumLaunchBridgeServer.h"
@@ -354,7 +355,37 @@ void ReadCustomWatchdogHotkeysIfPresent(
     }
 }
 
+void RestoreWorkspaceHiddenWindowsBestEffort(bool invoke_uiaccess_helper_if_denied) noexcept {
+    const auto res = liteshell::workspace_recovery::RestoreHiddenWindowsFromShmEx();
+    if (res.restored > 0) {
+        LS_LOG_INFO(
+            "Watchdog",
+            "Restored {} Medium-IL workspace-hidden windows (access_denied={})",
+            res.restored,
+            res.access_denied);
+    }
+    if (res.access_denied > 0 && invoke_uiaccess_helper_if_denied) {
+        const std::filesystem::path host_exe =
+            ShellInstaller::GetCurrentExecutablePath().parent_path() / L"LiteShell.Host.exe";
+        std::error_code ec;
+        if (std::filesystem::exists(host_exe, ec)) {
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+            sei.lpVerb = L"open";
+            sei.lpFile = host_exe.c_str();
+            sei.lpParameters = L"--restore-workspaces-only";
+            sei.nShow = SW_HIDE;
+            if (InvokeShellExecuteExDynamic(&sei) != FALSE && sei.hProcess != nullptr) {
+                (void)::WaitForSingleObject(sei.hProcess, 2500);
+                ::CloseHandle(sei.hProcess);
+            }
+        }
+    }
+}
+
 void TriggerCircuitBreakerFallbackToExplorer(bool clear_winlogon_shell_permanently) noexcept {
+    RestoreWorkspaceHiddenWindowsBestEffort(true);
     if (clear_winlogon_shell_permanently) {
         ShellInstaller::ClearWinlogonShellIfManaged();
         ShellInstaller::EnsureDesktopSwitchShortcut();
@@ -366,7 +397,9 @@ void TriggerCircuitBreakerFallbackToExplorer(bool clear_winlogon_shell_permanent
     (void)ShellInstaller::LaunchSystemExplorer(!clear_winlogon_shell_permanently);
 }
 
-void StopSupervisedHostGracefullyOrForce(
+// Returns true if Host exited gracefully after the polite IPC request,
+// or false if Watchdog had to force-terminate a hung Host process.
+bool StopSupervisedHostGracefullyOrForce(
     HANDLE hProcess,
     DWORD process_id,
     const wchar_t* ipc_command,
@@ -381,7 +414,7 @@ void StopSupervisedHostGracefullyOrForce(
         // 2. Wait up to 3000ms on hProcess (SYNCHRONIZE is granted even when spawned via ShellExecuteExW)
         if (hProcess != nullptr && ::WaitForSingleObject(hProcess, 3000) == WAIT_OBJECT_0) {
             ShellInstaller::WaitForLiteShellWindowsTeardown(1500);
-            return;
+            return true;
         }
     }
 
@@ -393,7 +426,7 @@ void StopSupervisedHostGracefullyOrForce(
     if (hProcess != nullptr && ::TerminateProcess(hProcess, fallback_exit_code) != FALSE) {
         if (::WaitForSingleObject(hProcess, 800) == WAIT_OBJECT_0) {
             ShellInstaller::WaitForLiteShellWindowsTeardown(1500);
-            return;
+            return false;
         }
     }
 
@@ -402,6 +435,7 @@ void StopSupervisedHostGracefullyOrForce(
         ::WaitForSingleObject(hProcess, 1000);
     }
     ShellInstaller::WaitForLiteShellWindowsTeardown(2000);
+    return false;
 }
 
 struct ScopedKernelSecurityAttributes {
@@ -871,6 +905,11 @@ int WINAPI wWinMain(
         return EmergencyHotkeyAction::None;
     };
 
+    // Pin the session workspace-recovery SHM section for the entire Watchdog lifetime
+    // so it survives Host crash, TerminateProcess, and polite restart handoffs.
+    liteshell::workspace_recovery::WatchdogWorkspaceRecoveryPin workspace_shm_pin;
+    (void)workspace_shm_pin.EnsurePinned();
+
     while (keep_supervising) {
         // Gracefully dismiss any running Explorer desktop/taskbar shell (posting 0x05B4 to
         // Shell_TrayWnd and waiting for Progman / GetShellWindow teardown) so LiteShell.Host.exe
@@ -966,6 +1005,7 @@ int WINAPI wWinMain(
         bool desktop_switch_failsafe_signaled = false;
         bool hung_warning_logged = false;
         bool forced_restart_by_hotkey = false;
+        bool forced_kill_on_restart = false;
         bool forced_fallback_by_hotkey = false;
 
         // Monitor Host process handle + Heartbeat event + Emergency Hotkey messages
@@ -1027,7 +1067,7 @@ int WINAPI wWinMain(
             const EmergencyHotkeyAction hk_action = emergency_hotkeys.PollPendingAction();
             if (hk_action == EmergencyHotkeyAction::RestartHost) {
                 // Ctrl+Alt+Shift+R: Request clean restart over IPC, falling back to force-kill if hung
-                StopSupervisedHostGracefullyOrForce(
+                const bool exited_gracefully = StopSupervisedHostGracefullyOrForce(
                     pi.hProcess,
                     pi.dwProcessId,
                     L"LiteShell.Host.exe --restart",
@@ -1035,6 +1075,7 @@ int WINAPI wWinMain(
                     "emergency_restart_hung_host",
                     host_heartbeat_stalled);
                 forced_restart_by_hotkey = true;
+                forced_kill_on_restart = !exited_gracefully;
                 break;
             }
 
@@ -1047,7 +1088,7 @@ int WINAPI wWinMain(
                     pi.dwProcessId,
                     ToExitCodeValue(HostExitCode::FallbackToExplorer),
                     "emergency_hotkey_fallback");
-                StopSupervisedHostGracefullyOrForce(
+                (void)StopSupervisedHostGracefullyOrForce(
                     pi.hProcess,
                     pi.dwProcessId,
                     L"LiteShell.Host.exe --fallback-explorer",
@@ -1063,11 +1104,23 @@ int WINAPI wWinMain(
         if (::GetExitCodeProcess(pi.hProcess, &raw_exit_code) == FALSE) {
             raw_exit_code = ToExitCodeValue(HostExitCode::UnhandledCrash);
         }
+        const bool host_completed_polite_restart =
+            !forced_kill_on_restart &&
+            (raw_exit_code == ToExitCodeValue(HostExitCode::RestartRequested));
 
         if (forced_fallback_by_hotkey) {
             raw_exit_code = ToExitCodeValue(HostExitCode::FallbackToExplorer);
         } else if (forced_restart_by_hotkey) {
             raw_exit_code = ToExitCodeValue(HostExitCode::RestartRequested);
+        }
+
+        // Restore any windows parked on inactive workspaces unless Host itself completed
+        // a polite restart (PrepareForRestart saved snapshot for seamless handoff to new Host).
+        if (!host_completed_polite_restart) {
+            const bool host_will_not_relaunch =
+                (raw_exit_code == ToExitCodeValue(HostExitCode::CleanExit) ||
+                 raw_exit_code == ToExitCodeValue(HostExitCode::FallbackToExplorer));
+            RestoreWorkspaceHiddenWindowsBestEffort(host_will_not_relaunch);
         }
 
         // Dispatch according to 7.2.1 (2) HostExitCode Contract

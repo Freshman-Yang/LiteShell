@@ -45,6 +45,7 @@ struct TaskbarConfig {
     bool show_on_secondary_monitors{true};
     std::string multi_monitor_filter{"all_monitors"}; // "all_monitors" | "current_monitor_only"
     std::string touch_keyboard_icon{"auto"};          // "auto" | "always" | "never"
+    bool show_task_view_button{true};
     bool enable_alt_tab_switcher{true};
 
     [[nodiscard]] events::TaskbarVisibilityMode GetVisibilityModeEnum() const noexcept {
@@ -508,6 +509,13 @@ struct HotkeyBindings {
     std::string minimize_all{"Win+M"};
     std::string restore_all{"Win+Shift+M"};
     std::string minimize_others{"Win+Home"};
+
+    // Virtual workspaces (Task View & multi-workspace switching)
+    std::string toggle_task_view{"Win+Tab"};
+    std::string workspace_prev{"Win+Ctrl+Left"};
+    std::string workspace_next{"Win+Ctrl+Right"};
+    std::string workspace_create{"Win+Ctrl+D"};
+    std::string workspace_close{"Win+Ctrl+F4"};
 
     // Keyboard window snap & cross-monitor migration
     std::string snap_left{"Win+Left"};

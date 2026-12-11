@@ -1,4 +1,5 @@
 #include "TaskbarContextMenus.h"
+#include "WorkspaceManager.h"
 
 #include "common/I18n.h"
 #include "os/input/InputHookThread.h"
@@ -583,18 +584,34 @@ public:
             y_dip += h_dip;
         }
         const float total_h_dip = y_dip + kOuterPaddingDip;
+        float visible_h_dip = total_h_dip;
+        scroll_y_dip_ = 0.0f;
+        max_scroll_y_dip_ = 0.0f;
+
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        const bool has_mon_info = (::GetMonitorInfoW(mon, &mi) != FALSE);
+        const int32_t margin_px = DipToPhysical(6.0f, dpi);
+        if (has_mon_info) {
+            const float scale = (dpi > 0) ? (static_cast<float>(dpi) / 96.0f) : 1.0f;
+            const int32_t max_work_h_px = (std::max)(
+                DipToPhysical(160.0f, dpi),
+                static_cast<int32_t>(mi.rcWork.bottom - mi.rcMonitor.top) - margin_px * 2);
+            const float max_h_dip = static_cast<float>(max_work_h_px) / scale;
+            if (total_h_dip > max_h_dip) {
+                visible_h_dip = max_h_dip;
+                max_scroll_y_dip_ = (std::max)(0.0f, total_h_dip - visible_h_dip);
+            }
+        }
 
         const int32_t w_px = (std::max)(112, DipToPhysical(sub_width_dip, dpi));
-        const int32_t h_px = (std::max)(44, DipToPhysical(total_h_dip, dpi));
+        const int32_t h_px = (std::max)(44, DipToPhysical(visible_h_dip, dpi));
         const int32_t gap_px = DipToPhysical(4.0f, dpi);
 
         int32_t x_px = parent_menu_bounds.right + gap_px;
         int32_t y_px = parent_item_screen_rect.bottom - h_px;
 
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (::GetMonitorInfoW(mon, &mi)) {
-            const int32_t margin_px = DipToPhysical(6.0f, dpi);
+        if (has_mon_info) {
             if (x_px + w_px > mi.rcMonitor.right - margin_px) {
                 x_px = parent_menu_bounds.left - w_px - gap_px;
             }
@@ -678,6 +695,21 @@ protected:
                     }
                 }
             }
+        } else if (msg == WM_MOUSEWHEEL && max_scroll_y_dip_ > 0.5f) {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wparam);
+            const float step = kItemHeightDip * 2.0f;
+            const float next_scroll = std::clamp(
+                scroll_y_dip_ - (static_cast<float>(delta) / 120.0f) * step,
+                0.0f,
+                max_scroll_y_dip_);
+            if (std::abs(next_scroll - scroll_y_dip_) > 0.1f) {
+                scroll_y_dip_ = next_scroll;
+                if (widget_) {
+                    widget_->Invalidate();
+                }
+                PaintFrame();
+            }
+            return 0;
         } else if (msg == WM_KEYDOWN && wparam == VK_ESCAPE) {
             if (owner_) {
                 owner_->CloseSubmenu();
@@ -745,9 +777,37 @@ private:
                 ctx.dc->DrawRoundedRectangle(outer_rr, border_br, 1.0f);
             }
 
+            const float scroll_y = sub_->scroll_y_dip_;
+            const bool scrollable = (sub_->max_scroll_y_dip_ > 0.5f);
+            ctx.dc->PushAxisAlignedClip(
+                D2D1::RectF(
+                    kOuterPaddingDip,
+                    kOuterPaddingDip,
+                    local.Width() - kOuterPaddingDip,
+                    local.Height() - kOuterPaddingDip),
+                D2D1_ANTIALIAS_MODE_ALIASED);
+
             for (size_t i = 0; i < sub_->items_.size(); ++i) {
                 const auto& item = sub_->items_[i];
-                const RectF& rc = item.item_rect_dip;
+                const RectF rc = RectF::FromXYWH(
+                    item.item_rect_dip.left,
+                    item.item_rect_dip.top - scroll_y,
+                    item.item_rect_dip.Width() - (scrollable ? 6.0f : 0.0f),
+                    item.item_rect_dip.Height());
+                if (rc.bottom < 0.0f || rc.top > local.Height()) {
+                    continue;
+                }
+                if (item.is_separator) {
+                    if (auto* sep_br = ctx.brushes->GetBrush(core::ThemeBrushRole::BorderSubtle)) {
+                        const float y = std::floor(rc.Center().y) + 0.5f;
+                        ctx.dc->DrawLine(
+                            D2D1::Point2F(rc.left + 8.0f, y),
+                            D2D1::Point2F(rc.right - 8.0f, y),
+                            sep_br,
+                            1.0f);
+                    }
+                    continue;
+                }
                 const bool hovered = (sub_->hovered_idx_.has_value() && *sub_->hovered_idx_ == i);
                 const bool pressed = (sub_->pressed_idx_.has_value() && *sub_->pressed_idx_ == i);
 
@@ -792,14 +852,34 @@ private:
                     }
                 }
             }
+
+            ctx.dc->PopAxisAlignedClip();
+
+            if (scrollable) {
+                const float track_top = kOuterPaddingDip + 2.0f;
+                const float track_h = (std::max)(20.0f, local.Height() - (kOuterPaddingDip + 2.0f) * 2.0f);
+                const float total_content_h = local.Height() + sub_->max_scroll_y_dip_;
+                const float thumb_h = (std::max)(22.0f, track_h * (local.Height() / total_content_h));
+                const float ratio = sub_->scroll_y_dip_ / sub_->max_scroll_y_dip_;
+                const float thumb_y = track_top + (track_h - thumb_h) * ratio;
+                if (auto* sb_br = ctx.brushes->GetOrCreateSolidBrush(
+                        ctx.brushes->GetBrushColor(core::ThemeBrushRole::TextSecondary).WithAlpha(0.45f))) {
+                    const D2D1_ROUNDED_RECT sb_rr = D2D1::RoundedRect(
+                        D2D1::RectF(local.Width() - 6.0f, thumb_y, local.Width() - 2.5f, thumb_y + thumb_h),
+                        1.75f,
+                        1.75f);
+                    ctx.dc->FillRoundedRectangle(sb_rr, sb_br);
+                }
+            }
         }
 
         void OnMouseMove(ui::MouseEvent& event) override {
             if (!sub_) return;
+            const PointF content_pt{event.local_pos_dip.x, event.local_pos_dip.y + sub_->scroll_y_dip_};
             std::optional<size_t> hit;
             for (size_t i = 0; i < sub_->items_.size(); ++i) {
                 if (!sub_->items_[i].is_separator &&
-                    sub_->items_[i].item_rect_dip.Contains(event.local_pos_dip)) {
+                    sub_->items_[i].item_rect_dip.Contains(content_pt)) {
                     hit = i;
                     break;
                 }
@@ -870,6 +950,8 @@ private:
     std::vector<MenuItemEntry> items_;
     std::optional<size_t> hovered_idx_;
     std::optional<size_t> pressed_idx_;
+    float scroll_y_dip_ = 0.0f;
+    float max_scroll_y_dip_ = 0.0f;
     core::SwapChainSurface surface_;
     ui::WidgetHost widget_host_;
     std::shared_ptr<SubmenuListWidget> widget_;
@@ -1014,6 +1096,7 @@ void TaskbarContextMenus::Shutdown() noexcept {
     surface_.Shutdown();
     Destroy();
     window_tracker_ = nullptr;
+    workspace_manager_ = nullptr;
     ctx_ = {};
 }
 
@@ -1371,6 +1454,96 @@ void TaskbarContextMenus::ShowAppGroupMenu(
         // --------------------------------------------------------------------
         // Case B: Has running instance(s) (Single or multi-instance active app)
         // --------------------------------------------------------------------
+        auto append_workspace_menu_items = [&]() {
+            if (workspace_manager_ == nullptr || group.instances.empty()) {
+                return;
+            }
+            std::vector<HWND> group_hwnds;
+            group_hwnds.reserve(group.instances.size());
+            bool all_pinned = true;
+            for (const auto& inst : group.instances) {
+                if (inst.hwnd != nullptr && ::IsWindow(inst.hwnd)) {
+                    group_hwnds.push_back(inst.hwnd);
+                    if (!workspace_manager_->IsWindowPinnedAllWorkspaces(inst.hwnd)) {
+                        all_pinned = false;
+                    }
+                }
+            }
+            if (group_hwnds.empty()) {
+                return;
+            }
+
+            add_separator();
+
+            // Submenu: Move to workspace -> [Other workspaces..., New desktop]
+            MenuItemEntry move_entry{};
+            move_entry.label = std::wstring(Tr(StringId::WorkspaceMoveTo));
+            move_entry.icon = core::FluentIconGlyph::TaskView;
+            move_entry.has_icon = true;
+
+            const uint32_t active_ws_id = workspace_manager_->GetActiveWorkspaceId();
+            for (const auto& ws : workspace_manager_->GetWorkspaces()) {
+                if (ws.id == active_ws_id) {
+                    continue;
+                }
+                MenuItemEntry sub{};
+                sub.label = ws.name;
+                sub.icon = core::FluentIconGlyph::TaskView;
+                sub.has_icon = true;
+                const uint32_t target_id = ws.id;
+                sub.on_invoke = [this, group_hwnds, target_id]() {
+                    if (workspace_manager_ == nullptr) {
+                        return;
+                    }
+                    for (HWND h : group_hwnds) {
+                        (void)workspace_manager_->MoveWindowToWorkspace(h, target_id);
+                    }
+                };
+                move_entry.submenu_items.push_back(std::move(sub));
+            }
+            if (!move_entry.submenu_items.empty()) {
+                MenuItemEntry sep{};
+                sep.is_separator = true;
+                move_entry.submenu_items.push_back(std::move(sep));
+            }
+            if (workspace_manager_->GetWorkspaceCount() < WorkspaceManager::kMaxWorkspaces) {
+                MenuItemEntry new_sub{};
+                new_sub.label = std::wstring(Tr(StringId::WorkspaceMoveToNew));
+                new_sub.icon = core::FluentIconGlyph::Add;
+                new_sub.has_icon = true;
+                new_sub.on_invoke = [this, group_hwnds]() {
+                    if (workspace_manager_ == nullptr) {
+                        return;
+                    }
+                    const uint32_t new_id = workspace_manager_->CreateWorkspace(false, false);
+                    if (new_id != 0) {
+                        for (HWND h : group_hwnds) {
+                            (void)workspace_manager_->MoveWindowToWorkspace(h, new_id);
+                        }
+                    }
+                };
+                move_entry.submenu_items.push_back(std::move(new_sub));
+            }
+            if (!move_entry.submenu_items.empty()) {
+                items_.push_back(std::move(move_entry));
+            }
+
+            MenuItemEntry pin_all{};
+            pin_all.label = std::wstring(Tr(StringId::WorkspacePinAllDesktops));
+            pin_all.icon = core::FluentIconGlyph::Pin;
+            pin_all.has_icon = true;
+            pin_all.is_checked = all_pinned;
+            pin_all.on_invoke = [this, group_hwnds, target_pin = !all_pinned]() {
+                if (workspace_manager_ == nullptr) {
+                    return;
+                }
+                for (HWND h : group_hwnds) {
+                    (void)workspace_manager_->SetWindowPinnedAllWorkspaces(h, target_pin);
+                }
+            };
+            items_.push_back(std::move(pin_all));
+        };
+
         if (is_inproc_settings) {
             add_item(
                 pinned_to_start ? SelectZhEn(L"从开始菜单取消固定", L"Unpin from Start")
@@ -1383,6 +1556,8 @@ void TaskbarContextMenus::ShowAppGroupMenu(
                                   : SelectZhEn(L"固定到任务栏", L"Pin to taskbar"),
                 pinned_to_taskbar ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin,
                 [this, group]() { TogglePinGroupToTaskbar(group); });
+
+            append_workspace_menu_items();
 
             add_separator();
 
@@ -1423,6 +1598,8 @@ void TaskbarContextMenus::ShowAppGroupMenu(
                                   : SelectZhEn(L"固定到任务栏", L"Pin to taskbar"),
                 pinned_to_taskbar ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin,
                 [this, group]() { TogglePinGroupToTaskbar(group); });
+
+            append_workspace_menu_items();
 
             add_separator();
 

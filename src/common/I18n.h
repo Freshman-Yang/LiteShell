@@ -190,6 +190,7 @@ enum class StringId : uint16_t {
 
     // Taskbar & Start Menu
     TaskbarStartTooltip,
+    TaskbarTaskViewTooltip,
     TaskbarShowDesktopTooltip,
     TaskbarTrayOverflowTooltip,
     TaskbarManager,
@@ -260,6 +261,20 @@ enum class StringId : uint16_t {
     RunDialogBrowseFilterPrograms,
     RunDialogBrowseFilterAll,
     RunDialogLaunchNotFoundFmt,
+
+    // Virtual Workspaces & Task View
+    WorkspaceDefaultNameFmt,
+    WorkspaceNewDesktop,
+    WorkspaceMoveTo,
+    WorkspaceMoveToNew,
+    WorkspacePinAllDesktops,
+    WorkspaceEmptyHint,
+    WorkspaceWindowCountFmt,
+    WorkspaceCloseTooltip,
+    WorkspaceElevatedStickyHint,
+    WorkspaceRename,
+    WorkspaceMoveLeft,
+    WorkspaceMoveRight,
     Count
 };
 
@@ -294,6 +309,7 @@ inline constexpr std::array<LocalizedEntry, static_cast<size_t>(StringId::Count)
 
     // Taskbar & Start Menu
     LITESHELL_I18N_ENTRY("taskbar.start", L"开始", L"Start"),
+    LITESHELL_I18N_ENTRY("taskbar.task_view", L"任务视图", L"Task View"),
     LITESHELL_I18N_ENTRY("taskbar.show_desktop", L"显示桌面", L"Show desktop"),
     LITESHELL_I18N_ENTRY("taskbar.tray_overflow", L"显示隐藏的图标", L"Show hidden icons"),
     LITESHELL_I18N_ENTRY("taskbar.task_manager", L"任务管理器", L"Task Manager"),
@@ -364,10 +380,26 @@ inline constexpr std::array<LocalizedEntry, static_cast<size_t>(StringId::Count)
     LITESHELL_I18N_ENTRY("run.browse_programs", L"程序", L"Programs"),
     LITESHELL_I18N_ENTRY("run.browse_all", L"所有文件", L"All Files"),
     LITESHELL_I18N_ENTRY("run.err_not_found", L"找不到“{}”，请检查名称后重试", L"Cannot find '{}'. Check the name and try again"),
+
+    // Virtual Workspaces & Task View
+    LITESHELL_I18N_ENTRY("ws.default_name_fmt", L"桌面 {}", L"Desktop {}"),
+    LITESHELL_I18N_ENTRY("ws.new_desktop", L"新建桌面", L"New desktop"),
+    LITESHELL_I18N_ENTRY("ws.move_to", L"移至工作区", L"Move to"),
+    LITESHELL_I18N_ENTRY("ws.move_to_new", L"新建桌面并移入", L"New desktop"),
+    LITESHELL_I18N_ENTRY("ws.pin_all_desktops", L"在所有桌面显示", L"Show on all desktops"),
+    LITESHELL_I18N_ENTRY("ws.empty_hint", L"当前桌面暂无打开的窗口", L"No open windows on this desktop"),
+    LITESHELL_I18N_ENTRY("ws.window_count_fmt", L"{} 个窗口", L"{} windows"),
+    LITESHELL_I18N_ENTRY("ws.close_tooltip", L"关闭此桌面", L"Close desktop"),
+    LITESHELL_I18N_ENTRY("ws.elevated_sticky", L"管理员窗口自动跨桌面显示", L"Elevated window stays on all desktops"),
+    LITESHELL_I18N_ENTRY("ws.rename", L"重命名", L"Rename"),
+    LITESHELL_I18N_ENTRY("ws.move_left", L"向左移动", L"Move left"),
+    LITESHELL_I18N_ENTRY("ws.move_right", L"向右移动", L"Move right"),
 }};
 
 static_assert(kStringTable[static_cast<size_t>(StringId::RunDialogTitle)].key == "run.title");
 static_assert(kStringTable[static_cast<size_t>(StringId::RunDialogLaunchNotFoundFmt)].key == "run.err_not_found");
+static_assert(kStringTable[static_cast<size_t>(StringId::WorkspaceDefaultNameFmt)].key == "ws.default_name_fmt");
+static_assert(kStringTable[static_cast<size_t>(StringId::WorkspaceMoveRight)].key == "ws.move_right");
 
 #undef LITESHELL_I18N_ENTRY
 

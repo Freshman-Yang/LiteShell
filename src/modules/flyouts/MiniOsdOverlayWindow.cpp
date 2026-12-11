@@ -76,7 +76,8 @@ public:
         const bool is_toast =
             (kind == MiniOsdKind::ToastSuccess ||
              kind == MiniOsdKind::ToastWarning ||
-             kind == MiniOsdKind::ToastError);
+             kind == MiniOsdKind::ToastError ||
+             kind == MiniOsdKind::Workspace);
 
         if (!is_toast) {
             // Mode A: Numeric Hardware Feedback ([Icon] + [Smooth Progress Bar] + [0~100])
@@ -142,6 +143,8 @@ public:
                 badge_role = ThemeBrushRole::Danger;
             } else if (kind == MiniOsdKind::ToastSuccess) {
                 badge_role = ThemeBrushRole::Success;
+            } else if (kind == MiniOsdKind::Workspace) {
+                badge_role = ThemeBrushRole::Accent;
             }
             ID2D1SolidColorBrush* badge_brush = mod_brush(badge_role);
             if (badge_brush == nullptr) {
@@ -303,7 +306,8 @@ void MiniOsdOverlayWindow::ShowOsd(const ShowMiniOsdEvent& event) {
     const bool is_toast =
         (current_kind_ == MiniOsdKind::ToastSuccess ||
          current_kind_ == MiniOsdKind::ToastWarning ||
-         current_kind_ == MiniOsdKind::ToastError);
+         current_kind_ == MiniOsdKind::ToastError ||
+         current_kind_ == MiniOsdKind::Workspace);
     if ((current_kind_ == MiniOsdKind::ToastWarning || current_kind_ == MiniOsdKind::ToastError) &&
         message_text_.empty()) {
         message_text_ = std::wstring(Tr(StringId::OsdConfigReloadError));
@@ -488,7 +492,8 @@ void MiniOsdOverlayWindow::DisarmVSyncTimer() noexcept {
 float MiniOsdOverlayWindow::ComputeDesiredPillWidthDip() const noexcept {
     if (current_kind_ != MiniOsdKind::ToastSuccess &&
         current_kind_ != MiniOsdKind::ToastWarning &&
-        current_kind_ != MiniOsdKind::ToastError) {
+        current_kind_ != MiniOsdKind::ToastError &&
+        current_kind_ != MiniOsdKind::Workspace) {
         return kNumericPillWidthDip;
     }
 
@@ -597,6 +602,8 @@ FluentIconGlyph MiniOsdOverlayWindow::ResolveCurrentGlyph() const noexcept {
             return FluentIconGlyph::Warning;
         case MiniOsdKind::ToastError:
             return FluentIconGlyph::ErrorBadge;
+        case MiniOsdKind::Workspace:
+            return FluentIconGlyph::TaskView;
         default:
             return FluentIconGlyph::Info;
     }

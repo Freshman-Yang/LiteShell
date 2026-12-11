@@ -23,6 +23,7 @@ enum class FlyoutKind : uint8_t {
     OpenWithDialog,
     SettingsDialog,
     AltTabSwitcher,
+    TaskView,
 };
 
 enum class FlyoutToggleMode : uint8_t {
@@ -100,6 +101,15 @@ enum class MiniOsdKind : uint8_t {
     ToastWarning,
     ToastError,
     ToastSuccess,
+    Workspace,
+};
+
+enum class WorkspaceActionKind : uint8_t {
+    ToggleOverview = 0,
+    SwitchPrev,
+    SwitchNext,
+    Create,
+    CloseCurrent,
 };
 
 enum class NotificationToastSource : uint8_t {
@@ -273,6 +283,19 @@ struct ShowMiniOsdEvent {
     int32_t valuePercent{0};
     std::wstring messageText;
     uint32_t durationMs{1500};
+};
+
+struct RequestWorkspaceActionEvent {
+    WorkspaceActionKind action{WorkspaceActionKind::ToggleOverview};
+    HMONITOR anchorMonitor{nullptr};
+    bool fromKeyboard{true};
+};
+
+struct WorkspaceStateChangedEvent {
+    uint32_t activeWorkspaceId{1};
+    uint32_t activeWorkspaceIndex{0};
+    uint32_t workspaceCount{1};
+    std::wstring activeWorkspaceName;
 };
 
 struct ShowNotificationToastEvent {
@@ -637,6 +660,7 @@ using events::RequestShowDesktopToggleEvent;
 using events::RequestScreenCaptureEvent;
 using events::RequestTaskbarSlotActionEvent;
 using events::RequestToggleFlyoutEvent;
+using events::RequestWorkspaceActionEvent;
 using events::ScreenCaptureKind;
 using events::ItemCheckboxesChangedEvent;
 using events::ShellViewOptionsChangedEvent;
@@ -650,4 +674,6 @@ using events::TaskbarVisibilityMode;
 using events::ThemeAndMaterialChangedEvent;
 using events::WindowBatchArrangeMode;
 using events::WorkAreaChangedEvent;
+using events::WorkspaceActionKind;
+using events::WorkspaceStateChangedEvent;
 } // namespace liteshell

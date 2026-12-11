@@ -2,6 +2,7 @@
 #include "common/ImeCompat.h"
 #include "common/Logger.h"
 #include "common/ProcessPriority.h"
+#include "common/WorkspaceRecoveryShm.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/services/RadioNetworkService.h"
 #include "os/services/NetworkAdvancedService.h"
@@ -57,6 +58,10 @@ void RelaxProcessMandatoryLabelForSameUserWatchdog() noexcept {
 }
 
 LONG WINAPI HostUnhandledExceptionFilter(EXCEPTION_POINTERS* ex_info) noexcept {
+    // Immediately restore all workspace-hidden windows (including High-IL apps) in-process
+    // using Host's own UIAccess=1 token without touching the heap before writing crash artifacts.
+    (void)liteshell::workspace_recovery::RestoreHostHiddenWindowsNoAlloc();
+
     const std::wstring dumps_dir_w = liteshell::Logger::EnsureDumpsDirectory();
     const std::filesystem::path dumps_dir(dumps_dir_w);
 
@@ -795,18 +800,23 @@ DWORD WINAPI ExitDeadManThreadProc(LPVOID /*param*/) noexcept {
     const uint32_t exit_code = g_deadman_exit_code.load(std::memory_order_acquire);
 
     if (exit_code == liteshell::ToExitCodeValue(liteshell::HostExitCode::FallbackToExplorer)) {
+        (void)liteshell::workspace_recovery::RestoreHostHiddenWindowsNoAlloc();
         ClearManagedShellRegistryEntriesFromHost();
         if (!IsWatchdogActiveInSession()) {
             SpawnDetachedExplorerFallbackFromHungHost();
         }
     } else if (exit_code == liteshell::ToExitCodeValue(liteshell::HostExitCode::RestartRequested)) {
         if (!IsWatchdogActiveInSession()) {
+            (void)liteshell::workspace_recovery::RestoreHostHiddenWindowsNoAlloc();
             RelaunchStandaloneHost();
         }
     } else if (exit_code == liteshell::ToExitCodeValue(liteshell::HostExitCode::CleanExit)) {
+        (void)liteshell::workspace_recovery::RestoreHostHiddenWindowsNoAlloc();
         if (!liteshell::host::ShellHostApp::ShouldPreserveImeOnCleanExit()) {
             (void)liteshell::ime_compat::RestoreManagedImeAtRoot(HKEY_CURRENT_USER, true);
         }
+    } else {
+        (void)liteshell::workspace_recovery::RestoreHostHiddenWindowsNoAlloc();
     }
 
     liteshell::Logger::Instance().WriteCrashSummaryBestEffort(
@@ -921,6 +931,11 @@ int WINAPI wWinMain(
     const LPCWSTR full_cmd_line = ::GetCommandLineW();
     int argc = 0;
     LPWSTR* argv = ::CommandLineToArgvW(full_cmd_line, &argc);
+    if (argv != nullptr && HasCommandLineSwitch(argc, argv, L"--restore-workspaces-only")) {
+        ::LocalFree(argv);
+        (void)liteshell::workspace_recovery::RestoreHiddenWindowsFromShmEx();
+        return 0;
+    }
     const bool wait_prev_exit =
         (argv != nullptr) && HasCommandLineSwitch(argc, argv, kArgWaitPrevExit);
     if (argv != nullptr) {
