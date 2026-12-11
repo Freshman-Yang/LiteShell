@@ -277,7 +277,7 @@ public:
             ctx.dc->SetPrimitiveBlend(prev_blend);
         }
 
-        const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+        const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
         if (auto* bar_br = ctx.brushes->GetOrCreateSolidBrush(surf_pal.toolbar_deck)) {
             ctx.dc->FillRoundedRectangle(rrect, bar_br);
         }
@@ -1713,7 +1713,7 @@ void AddressBreadcrumbBar::OnPaint(const ui::PaintContext& ctx) {
     }
 
     const RectF local_bounds = GetLocalBounds();
-    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
     const bool is_dark_theme = surf_pal.is_dark_mode;
     const bool is_glass_mode = surf_pal.is_glass_mode;
 

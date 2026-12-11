@@ -1859,7 +1859,7 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
     }
 
     const RectF local_rc = GetLocalBounds();
-    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
     const bool is_glass_mode = surf_pal.is_glass_mode;
     if (auto* surf_br = ctx.brushes->GetOrCreateSolidBrush(surf_pal.preview_canvas)) {
         ctx.dc->FillRectangle(
@@ -1941,9 +1941,11 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
 
         const float gutter_w = 44.0f;
         if (!is_glass_mode) {
-            ctx.dc->FillRectangle(
-                D2D1::RectF(0.0f, 0.0f, gutter_w, body_rc.bottom),
-                ctx.brushes->GetBrush(ThemeBrushRole::BgPrimary));
+            if (auto* gutter_br = ctx.brushes->GetOrCreateSolidBrush(surf_pal.content_canvas)) {
+                ctx.dc->FillRectangle(
+                    D2D1::RectF(0.0f, 0.0f, gutter_w, body_rc.bottom),
+                    gutter_br);
+            }
         }
         ctx.dc->DrawLine(
             D2D1::Point2F(gutter_w, 0.0f),

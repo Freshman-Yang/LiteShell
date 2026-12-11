@@ -414,13 +414,16 @@ RectF Win32Window::PxToDipRect(const RectI& px_rect) const noexcept {
     };
 }
 
-bool Win32Window::ApplyBackdropMaterial(WindowBackdropMode mode, ColorRgba tint_color) noexcept {
+bool Win32Window::ApplyBackdropMaterial(
+    WindowBackdropMode mode,
+    ColorRgba tint_color,
+    bool extend_glass_frame) noexcept {
     backdrop_mode_ = mode;
     backdrop_tint_ = tint_color;
     if (!IsValid()) {
         return false;
     }
-    return ApplyWindowBackdrop(hwnd_, mode, tint_color);
+    return ApplyWindowBackdrop(hwnd_, mode, tint_color, extend_glass_frame);
 }
 
 bool Win32Window::SetCornerPreference(WindowCornerMode corner_mode) noexcept {
@@ -519,7 +522,7 @@ bool Win32Window::ApplyWindowBackdrop(
     };
 
     auto disable_legacy_blur = [&]() noexcept {
-        DWM_BLURBEHIND bb{DWM_BB_ENABLE, FALSE, nullptr, FALSE};
+        DWM_BLURBEHIND bb{DWM_BB_ENABLE | DWM_BB_BLURREGION, FALSE, nullptr, FALSE};
         (void)::DwmEnableBlurBehindWindow(hwnd, &bb);
         (void)apply_wca_policy(AccentState::Disabled, 0, 0);
     };
@@ -528,7 +531,8 @@ bool Win32Window::ApplyWindowBackdrop(
         const uint32_t dwm_none = 1u;
         (void)::DwmSetWindowAttribute(
             hwnd, kDwmwaSystemBackdropType, &dwm_none, sizeof(dwm_none));
-        const MARGINS margins = is_resizable_top_level ? MARGINS{0, 0, 0, 1} : MARGINS{0, 0, 0, 0};
+        const MARGINS margins =
+            (is_resizable_top_level && extend_glass_frame) ? MARGINS{0, 0, 0, 1} : MARGINS{0, 0, 0, 0};
         const HRESULT hr_m = ::DwmExtendFrameIntoClientArea(hwnd, &margins);
         disable_legacy_blur();
         return SUCCEEDED(hr_m);

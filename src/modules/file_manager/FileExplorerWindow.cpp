@@ -198,7 +198,7 @@ public:
                         }
                     }
                     if (local.bottom > tab_bottom) {
-                        if (auto* body_br = ctx.brushes->GetBrush(ThemeBrushRole::BgPrimary)) {
+                        if (auto* body_br = ctx.brushes->GetOrCreateSolidBrush(surf_pal.content_canvas)) {
                             ctx.dc->FillRectangle(
                                 D2D1::RectF(local.left, tab_bottom, local.right, local.bottom),
                                 body_br);
@@ -1012,6 +1012,8 @@ void FileExplorerWindow::CloseAndDestroy() noexcept {
         return;
     }
     is_closed_ = true;
+    gdi_snapshot_frozen_ = false;
+    ReleaseFrozenGdiSnapshot();
 
     view_options_sub_.Reset();
     item_checkboxes_sub_.Reset();
@@ -2867,27 +2869,222 @@ void FileExplorerWindow::ApplyThemeAndMaterial() {
     if (!IsValid()) {
         return;
     }
+    if (gdi_snapshot_frozen_ && blur_suppressed_by_occlusion_) {
+        const bool is_dark =
+            (host_ctx_.themeManager != nullptr)
+                ? host_ctx_.themeManager->GetResolvedTheme().is_dark_mode
+                : true;
+        frozen_gdi_fallback_color_ = is_dark ? RGB(25, 25, 25) : RGB(255, 255, 255);
+        if (IsVisible() && !::IsIconic(GetHwnd())) {
+            gdi_snapshot_frozen_ = false;
+            blur_suppressed_by_occlusion_ = false;
+            ReleaseFrozenGdiSnapshot();
+            (void)SetBlurSuppressedByOcclusion(true, false);
+        }
+        return;
+    }
     const DWORD wtnca_flags =
         WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP;
     (void)::SetWindowThemeNonClientAttributes(GetHwnd(), wtnca_flags, WTNCA_VALIDBITS);
     if (host_ctx_.themeManager != nullptr) {
-        backdrop_active_ = host_ctx_.themeManager->ApplyWindowMaterial(
-            GetHwnd(),
-            core::ShellSurfaceKind::FileManager,
-            true);
+        const auto theme = host_ctx_.themeManager->GetResolvedTheme();
+        const bool blur_theme_active =
+            (theme.material_style == core::ShellMaterialStyle::Blur &&
+             theme.system_transparency_enabled);
+        if (blur_theme_active && blur_suppressed_by_occlusion_) {
+            (void)SetDarkModeAttribute(theme.is_dark_mode);
+            const os::WindowCornerMode corner_mode =
+                (theme.corner_radius_dip > 0.5f)
+                    ? os::WindowCornerMode::Round
+                    : os::WindowCornerMode::DoNotRound;
+            (void)SetCornerPreference(corner_mode);
+            (void)ApplyBackdropMaterial(os::WindowBackdropMode::Opaque);
+            backdrop_active_ = false;
+        } else {
+            backdrop_active_ = host_ctx_.themeManager->ApplyWindowMaterial(
+                GetHwnd(),
+                core::ShellSurfaceKind::FileManager,
+                true);
+        }
     } else {
         (void)SetDarkModeAttribute(true);
         (void)SetCornerPreference(os::WindowCornerMode::Round);
-        backdrop_active_ = ApplyBackdropMaterial(os::WindowBackdropMode::Blur);
+        if (blur_suppressed_by_occlusion_) {
+            (void)ApplyBackdropMaterial(os::WindowBackdropMode::Opaque);
+            backdrop_active_ = false;
+        } else {
+            backdrop_active_ = ApplyBackdropMaterial(os::WindowBackdropMode::Blur);
+        }
     }
+    widget_host_.SetForceOpaqueSurface(!backdrop_active_);
     (void)::SetWindowThemeNonClientAttributes(GetHwnd(), wtnca_flags, WTNCA_VALIDBITS);
     widget_host_.InvalidateAll();
-    if (IsVisible()) {
+    if (IsVisible() && !::IsIconic(GetHwnd())) {
         RenderFrame();
     }
 }
 
+void FileExplorerWindow::ReleaseFrozenGdiSnapshot() noexcept {
+    if (frozen_gdi_bitmap_ != nullptr) {
+        ::DeleteObject(frozen_gdi_bitmap_);
+        frozen_gdi_bitmap_ = nullptr;
+    }
+    frozen_gdi_width_px_ = 0;
+    frozen_gdi_height_px_ = 0;
+}
+
+void FileExplorerWindow::PaintFrozenGdiSnapshot(HDC hdc) const noexcept {
+    if (hdc == nullptr || !IsValid()) {
+        return;
+    }
+    RECT rc{};
+    if (!::GetClientRect(GetHwnd(), &rc) || rc.right <= rc.left || rc.bottom <= rc.top) {
+        return;
+    }
+    const int dst_w = rc.right - rc.left;
+    const int dst_h = rc.bottom - rc.top;
+    if (frozen_gdi_bitmap_ != nullptr && frozen_gdi_width_px_ > 0 && frozen_gdi_height_px_ > 0) {
+        HDC mem_dc = ::CreateCompatibleDC(hdc);
+        if (mem_dc != nullptr) {
+            HGDIOBJ old_obj = ::SelectObject(mem_dc, frozen_gdi_bitmap_);
+            if (frozen_gdi_width_px_ == dst_w && frozen_gdi_height_px_ == dst_h) {
+                ::BitBlt(hdc, 0, 0, dst_w, dst_h, mem_dc, 0, 0, SRCCOPY);
+            } else {
+                ::SetStretchBltMode(hdc, HALFTONE);
+                ::StretchBlt(
+                    hdc, 0, 0, dst_w, dst_h,
+                    mem_dc, 0, 0, frozen_gdi_width_px_, frozen_gdi_height_px_, SRCCOPY);
+            }
+            ::SelectObject(mem_dc, old_obj);
+            ::DeleteDC(mem_dc);
+            return;
+        }
+    }
+    HBRUSH br = ::CreateSolidBrush(frozen_gdi_fallback_color_);
+    if (br != nullptr) {
+        ::FillRect(hdc, &rc, br);
+        ::DeleteObject(br);
+    }
+}
+
+void FileExplorerWindow::ClearGdiRedirectionBitmap() noexcept {
+    if (!IsValid()) {
+        return;
+    }
+    if (HDC hdc = ::GetDC(GetHwnd())) {
+        RECT rc{};
+        if (::GetClientRect(GetHwnd(), &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+            ::PatBlt(hdc, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, BLACKNESS);
+        }
+        ::ReleaseDC(GetHwnd(), hdc);
+    }
+}
+
+bool FileExplorerWindow::SetBlurSuppressedByOcclusion(bool suppressed, bool trim_dxgi) {
+    if (!IsValid()) {
+        return false;
+    }
+
+    if (suppressed) {
+        if (blur_suppressed_by_occlusion_ && gdi_snapshot_frozen_) {
+            return false;
+        }
+
+        const bool is_dark =
+            (host_ctx_.themeManager != nullptr)
+                ? host_ctx_.themeManager->GetResolvedTheme().is_dark_mode
+                : true;
+        frozen_gdi_fallback_color_ = is_dark ? RGB(25, 25, 25) : RGB(255, 255, 255);
+        blur_suppressed_by_occlusion_ = true;
+        backdrop_active_ = false;
+        widget_host_.SetForceOpaqueSurface(true);
+
+        const DWORD wtnca_flags =
+            WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP;
+
+        if (IsVisible() && !::IsIconic(GetHwnd())) {
+            // Render an opaque D2D frame and capture its exact 1:1 BGRA backbuffer right
+            // before Present(), then blit it into the native Win32 GDI redirection surface
+            // and detach IDCompositionTarget + DXGI SwapChain. This eliminates both DWM
+            // live blur chains and Win11 per-window DComp+DWMWCP_ROUND offscreen layers.
+            std::vector<uint8_t> bgra;
+            uint32_t cap_w = 0;
+            uint32_t cap_h = 0;
+            core::SwapChainSurface::PendingRawBgraCapture cap_req{};
+            cap_req.out_bgra = &bgra;
+            cap_req.out_width = &cap_w;
+            cap_req.out_height = &cap_h;
+
+            if (surface_.IsValid() && !surface_.IsSuspended()) {
+                gdi_snapshot_frozen_ = false;
+                surface_.ArmOneShotRawCapture(&cap_req);
+                widget_host_.InvalidateAll();
+                RenderFrame();
+                surface_.ArmOneShotRawCapture(nullptr);
+            }
+
+            ReleaseFrozenGdiSnapshot();
+            if (cap_req.succeeded && cap_w > 0 && cap_h > 0 &&
+                bgra.size() == static_cast<size_t>(cap_w) * static_cast<size_t>(cap_h) * 4u) {
+                BITMAPINFO bmi{};
+                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bmi.bmiHeader.biWidth = static_cast<LONG>(cap_w);
+                bmi.bmiHeader.biHeight = -static_cast<LONG>(cap_h);
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                void* dib_bits = nullptr;
+                HBITMAP hbmp =
+                    ::CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &dib_bits, nullptr, 0);
+                if (hbmp != nullptr && dib_bits != nullptr) {
+                    std::memcpy(dib_bits, bgra.data(), bgra.size());
+                    frozen_gdi_bitmap_ = hbmp;
+                    frozen_gdi_width_px_ = static_cast<int32_t>(cap_w);
+                    frozen_gdi_height_px_ = static_cast<int32_t>(cap_h);
+                } else if (hbmp != nullptr) {
+                    ::DeleteObject(hbmp);
+                }
+            }
+
+            (void)::SetWindowThemeNonClientAttributes(GetHwnd(), wtnca_flags, WTNCA_VALIDBITS);
+            (void)ApplyBackdropMaterial(os::WindowBackdropMode::Opaque, ColorRgba{}, false);
+            (void)::SetWindowThemeNonClientAttributes(GetHwnd(), wtnca_flags, WTNCA_VALIDBITS);
+
+            gdi_snapshot_frozen_ = true;
+            ::InvalidateRect(GetHwnd(), nullptr, FALSE);
+            ::UpdateWindow(GetHwnd());
+        } else {
+            gdi_snapshot_frozen_ = true;
+            ReleaseFrozenGdiSnapshot();
+            (void)::SetWindowThemeNonClientAttributes(GetHwnd(), wtnca_flags, WTNCA_VALIDBITS);
+            (void)ApplyBackdropMaterial(os::WindowBackdropMode::Opaque, ColorRgba{}, false);
+            (void)::SetWindowThemeNonClientAttributes(GetHwnd(), wtnca_flags, WTNCA_VALIDBITS);
+        }
+
+        const bool was_live = !surface_.IsSuspended();
+        surface_.SuspendSurfaceResources(trim_dxgi);
+        return was_live;
+    }
+
+    if (!blur_suppressed_by_occlusion_ && !gdi_snapshot_frozen_) {
+        return false;
+    }
+    const bool was_frozen = gdi_snapshot_frozen_;
+    blur_suppressed_by_occlusion_ = false;
+    gdi_snapshot_frozen_ = false;
+    dirty_while_frozen_ = false;
+    ReleaseFrozenGdiSnapshot();
+    ApplyThemeAndMaterial();
+    if (was_frozen) {
+        ClearGdiRedirectionBitmap();
+    }
+    return false;
+}
+
 void FileExplorerWindow::OnDeviceLostRecovered() {
+    if (gdi_snapshot_frozen_) {
+        return;
+    }
     if (surface_.RecreateSurfaceResources()) {
         widget_host_.InvalidateAll();
         RenderFrame();
@@ -3113,6 +3310,20 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
         }
     }
 
+    // Wake immediately from GDI snapshot freeze on any direct user interaction so clicks,
+    // scrolls, drags, and keyboard shortcuts act on a live D2D/DComp surface with zero lag.
+    if (gdi_snapshot_frozen_ &&
+        (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN ||
+         msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL ||
+         msg == WM_NCLBUTTONDOWN || msg == WM_NCRBUTTONDOWN ||
+         msg == WM_XBUTTONDOWN || msg == WM_NCXBUTTONDOWN ||
+         msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)) {
+        (void)SetBlurSuppressedByOcclusion(false);
+        if (on_blur_budget_state_changed_) {
+            on_blur_budget_state_changed_();
+        }
+    }
+
     switch (msg) {
         case WM_NCCALCSIZE: {
             if (wparam == FALSE) {
@@ -3152,14 +3363,52 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
             return ::DefWindowProcW(GetHwnd(), WM_NCACTIVATE, wparam, static_cast<LPARAM>(-1));
         }
 
+        case WM_ERASEBKGND: {
+            if (gdi_snapshot_frozen_) {
+                return 1;
+            }
+            break;
+        }
+
         case WM_ACTIVATE: {
-            if (LOWORD(wparam) != WA_INACTIVE && command_bar_) {
-                last_clipboard_seq_ = ::GetClipboardSequenceNumber();
-                command_bar_->RefreshPasteCapability(
-                    shell_view::FileOperationEngine::CanPasteFilesFromClipboard());
-                if (surface_.HasDirtyRegion()) {
-                    RenderFrame();
+            if (LOWORD(wparam) != WA_INACTIVE) {
+                if (gdi_snapshot_frozen_ || blur_suppressed_by_occlusion_) {
+                    (void)SetBlurSuppressedByOcclusion(false);
                 }
+                if (command_bar_) {
+                    last_clipboard_seq_ = ::GetClipboardSequenceNumber();
+                    command_bar_->RefreshPasteCapability(
+                        shell_view::FileOperationEngine::CanPasteFilesFromClipboard());
+                    if (surface_.HasDirtyRegion()) {
+                        RenderFrame();
+                    }
+                }
+            }
+            if (on_blur_budget_state_changed_) {
+                on_blur_budget_state_changed_();
+            }
+            break;
+        }
+
+        case WM_ENTERSIZEMOVE: {
+            in_size_move_loop_ = true;
+            if (gdi_snapshot_frozen_ || blur_suppressed_by_occlusion_) {
+                (void)SetBlurSuppressedByOcclusion(false);
+            }
+            break;
+        }
+
+        case WM_EXITSIZEMOVE: {
+            in_size_move_loop_ = false;
+            if (on_blur_budget_state_changed_) {
+                on_blur_budget_state_changed_();
+            }
+            break;
+        }
+
+        case WM_SHOWWINDOW: {
+            if (on_blur_budget_state_changed_) {
+                on_blur_budget_state_changed_();
             }
             break;
         }
@@ -3265,12 +3514,19 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
                 tab_bar_->SetWindowMaximizedState(is_max);
             }
             if (wparam == SIZE_MINIMIZED) {
+                ReleaseFrozenGdiSnapshot();
                 surface_.SuspendSurfaceResources();
             } else {
+                if (gdi_snapshot_frozen_) {
+                    (void)SetBlurSuppressedByOcclusion(false);
+                }
                 surface_.Resize(w_px, h_px, GetDpi());
                 ArrangeFiveZones();
                 SaveWindowGeometryToStateStore();
                 RenderFrame();
+            }
+            if (!in_size_move_loop_ && on_blur_budget_state_changed_) {
+                on_blur_budget_state_changed_();
             }
             return 0;
         }
@@ -3547,6 +3803,9 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
 void FileExplorerWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
     Win32Window::OnDpiChanged(new_dpi, suggested_rect);
     widget_host_.SetDpi(new_dpi);
+    if (gdi_snapshot_frozen_) {
+        (void)SetBlurSuppressedByOcclusion(false);
+    }
     const SizeI client_px = GetClientSizePx();
     surface_.Resize((std::max)(1, client_px.width), (std::max)(1, client_px.height), new_dpi);
     ArrangeFiveZones();
@@ -3555,8 +3814,12 @@ void FileExplorerWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_r
 
 void FileExplorerWindow::OnPaint() {
     PAINTSTRUCT ps{};
-    ::BeginPaint(GetHwnd(), &ps);
-    RenderFrame();
+    HDC hdc = ::BeginPaint(GetHwnd(), &ps);
+    if (gdi_snapshot_frozen_) {
+        PaintFrozenGdiSnapshot(hdc);
+    } else {
+        RenderFrame();
+    }
     ::EndPaint(GetHwnd(), &ps);
 }
 
@@ -3564,6 +3827,11 @@ void FileExplorerWindow::RenderFrame() {
     if (!IsValid() || !surface_.IsValid()) {
         return;
     }
+    if (gdi_snapshot_frozen_) {
+        dirty_while_frozen_ = true;
+        return;
+    }
+    widget_host_.SetForceOpaqueSurface(!backdrop_active_);
     if (command_bar_ && show_command_bar_) {
         const DWORD seq = ::GetClipboardSequenceNumber();
         if (seq != last_clipboard_seq_) {

@@ -1688,7 +1688,7 @@ void FileListViewport::OnPaint(const ui::PaintContext& ctx) {
         brush_cache_ = ctx.brushes;
     }
     const RectF local = GetLocalBounds();
-    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
     if (auto* bg = ctx.brushes->GetOrCreateSolidBrush(surf_pal.content_canvas)) {
         ctx.dc->FillRectangle(D2D1::RectF(local.left, local.top, local.right, local.bottom), bg);
     }
@@ -1808,7 +1808,7 @@ void FileListViewport::PaintDetailsHeaderBar(const ui::PaintContext& ctx) {
     const RectF local = GetLocalBounds();
     const RectF hdr_rect = RectF::FromXYWH(0.0f, 0.0f, local.Width(), kDetailsHeaderHeightDip);
 
-    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
     if (auto* surf = ctx.brushes->GetOrCreateSolidBrush(surf_pal.details_header)) {
         ctx.dc->FillRectangle(
             D2D1::RectF(hdr_rect.left, hdr_rect.top, hdr_rect.right, hdr_rect.bottom),

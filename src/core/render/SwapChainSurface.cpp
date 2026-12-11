@@ -110,6 +110,7 @@ void SwapChainSurface::Shutdown() noexcept {
         }
     }
     pending_capture_ = nullptr;
+    pending_raw_capture_ = nullptr;
     const bool had_active_resources =
         (d2d_context_ != nullptr || swap_chain_ != nullptr || target_bitmap_ != nullptr ||
          dcomp_visual_ != nullptr || dcomp_target_ != nullptr);
@@ -124,7 +125,7 @@ void SwapChainSurface::Shutdown() noexcept {
     }
 }
 
-void SwapChainSurface::SuspendSurfaceResources() noexcept {
+void SwapChainSurface::SuspendSurfaceResources(bool trim_dxgi) noexcept {
     const bool had_active_resources =
         (d2d_context_ != nullptr || swap_chain_ != nullptr || target_bitmap_ != nullptr ||
          dcomp_visual_ != nullptr || dcomp_target_ != nullptr);
@@ -135,7 +136,7 @@ void SwapChainSurface::SuspendSurfaceResources() noexcept {
     dirty_rects_px_.clear();
     if (render_engine_ != nullptr && hwnd_ != nullptr) {
         is_suspended_ = true;
-        if (had_active_resources) {
+        if (had_active_resources && trim_dxgi) {
             render_engine_->TrimDxgiDevice();
         }
     } else {
@@ -584,6 +585,12 @@ bool SwapChainSurface::EndDrawAndPresent(bool wait_for_vblank) {
                     device_lock->GetD3DImmediateContext());
                 pending_capture_ = nullptr;
             }
+            if (pending_raw_capture_ != nullptr && device_lock.has_value()) {
+                CaptureRawBackBufferBeforePresentLocked(
+                    *pending_raw_capture_,
+                    device_lock->GetD3DImmediateContext());
+                pending_raw_capture_ = nullptr;
+            }
             const UINT sync_interval = wait_for_vblank ? 1u : 0u;
             hr = swap_chain_->Present(sync_interval, 0);
         }
@@ -635,6 +642,79 @@ bool SwapChainSurface::CaptureDownsampledPbgra(
     ::UpdateWindow(hwnd_);
 
     return req.succeeded;
+}
+
+void SwapChainSurface::CaptureRawBackBufferBeforePresentLocked(
+    PendingRawBgraCapture& req,
+    ID3D11DeviceContext* d3d_ctx) noexcept {
+    if (!swap_chain_ || d3d_ctx == nullptr ||
+        req.out_bgra == nullptr || req.out_width == nullptr || req.out_height == nullptr) {
+        return;
+    }
+
+    ComPtr<ID3D11Texture2D> backbuf;
+    if (FAILED(swap_chain_->GetBuffer(0, IID_PPV_ARGS(&backbuf))) || !backbuf) {
+        return;
+    }
+
+    D3D11_TEXTURE2D_DESC src_desc{};
+    backbuf->GetDesc(&src_desc);
+    if (src_desc.Width == 0u || src_desc.Height == 0u ||
+        src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+        return;
+    }
+
+    ComPtr<ID3D11Device> d3d_dev;
+    backbuf->GetDevice(&d3d_dev);
+    if (!d3d_dev) {
+        return;
+    }
+
+    D3D11_TEXTURE2D_DESC staging_desc{};
+    staging_desc.Width = src_desc.Width;
+    staging_desc.Height = src_desc.Height;
+    staging_desc.MipLevels = 1;
+    staging_desc.ArraySize = 1;
+    staging_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    staging_desc.SampleDesc.Count = 1;
+    staging_desc.SampleDesc.Quality = 0;
+    staging_desc.Usage = D3D11_USAGE_STAGING;
+    staging_desc.BindFlags = 0;
+    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(d3d_dev->CreateTexture2D(&staging_desc, nullptr, &staging)) || !staging) {
+        return;
+    }
+
+    d3d_ctx->CopyResource(staging.Get(), backbuf.Get());
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(d3d_ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) ||
+        mapped.pData == nullptr) {
+        return;
+    }
+
+    const size_t row_bytes = static_cast<size_t>(src_desc.Width) * 4u;
+    try {
+        req.out_bgra->resize(row_bytes * static_cast<size_t>(src_desc.Height));
+        const auto* src_bytes = static_cast<const uint8_t*>(mapped.pData);
+        uint8_t* dst_bytes = req.out_bgra->data();
+        for (uint32_t y = 0; y < src_desc.Height; ++y) {
+            std::memcpy(
+                dst_bytes + static_cast<size_t>(y) * row_bytes,
+                src_bytes + static_cast<size_t>(y) * mapped.RowPitch,
+                row_bytes);
+        }
+        *req.out_width = src_desc.Width;
+        *req.out_height = src_desc.Height;
+        req.succeeded = true;
+    } catch (...) {
+        req.out_bgra->clear();
+        req.succeeded = false;
+    }
+
+    d3d_ctx->Unmap(staging.Get(), 0);
 }
 
 void SwapChainSurface::CaptureBackBufferBeforePresentLocked(

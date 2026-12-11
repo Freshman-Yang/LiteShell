@@ -98,7 +98,8 @@ public:
     // DWM Composition & Backdrop Material Helpers
     bool ApplyBackdropMaterial(
         WindowBackdropMode mode,
-        ColorRgba tint_color = ColorRgba{0.10f, 0.10f, 0.12f, 0.78f}) noexcept;
+        ColorRgba tint_color = ColorRgba{0.10f, 0.10f, 0.12f, 0.78f},
+        bool extend_glass_frame = true) noexcept;
     bool SetCornerPreference(WindowCornerMode corner_mode) noexcept;
     bool SetDarkModeAttribute(bool dark_mode) noexcept;
     bool SetCloaked(bool cloaked) noexcept;

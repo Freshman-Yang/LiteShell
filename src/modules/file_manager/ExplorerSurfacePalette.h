@@ -39,6 +39,13 @@ struct ExplorerSurfacePalette {
     // Anchored bottom status bar
     ColorRgba status_bar{};
 
+    template <typename PaintCtxT>
+    [[nodiscard]] static ExplorerSurfacePalette ResolveForContext(const PaintCtxT& ctx) noexcept {
+        return ctx.force_opaque_surface
+            ? Resolve(ctx.brushes, /*glass_override_valid=*/true, /*glass_override=*/false)
+            : Resolve(ctx.brushes);
+    }
+
     [[nodiscard]] static ExplorerSurfacePalette Resolve(
         const core::BrushAndFontCache* brushes,
         bool glass_override_valid = false,
@@ -99,19 +106,24 @@ struct ExplorerSurfacePalette {
                 p.status_bar          = ColorRgba{0.953f, 0.961f, 0.976f, 0.42f};
             }
         } else {
-            // "win11" style & opaque solid fallback: crisp Fluent 2 layered tones
-            p.toolbar_deck = bg_surf;
-            p.address_well = bg_elev;
-            p.address_well_hover = bg_elev;
-            p.content_canvas = bg_pri;
-
+            // "win11" style & per-window opaque fallback (including occlusion-suppressed windows
+            // while global BrushAndFontCache remains in translucent "blur" mode): crisp opaque Fluent 2.
+            const bool brushes_opaque = (bg_pri.a >= 0.95f);
             if (p.is_dark_mode) {
+                p.content_canvas      = brushes_opaque ? bg_pri  : ColorRgba::FromHex("#191919");
+                p.toolbar_deck        = brushes_opaque ? bg_surf : ColorRgba::FromHex("#2C2C2C");
+                p.address_well        = brushes_opaque ? bg_elev : ColorRgba::FromHex("#353535");
+                p.address_well_hover  = p.address_well;
                 p.nav_sidebar         = ColorRgba::FromHex("#222224");
                 p.details_header      = ColorRgba{1.0f, 1.0f, 1.0f, 0.020f};
                 p.preview_canvas      = ColorRgba::FromHex("#202022");
                 p.preview_meta_footer = ColorRgba::FromHex("#27272A");
                 p.status_bar          = ColorRgba::FromHex("#222224");
             } else {
+                p.content_canvas      = brushes_opaque ? bg_pri  : ColorRgba::FromHex("#FFFFFF");
+                p.toolbar_deck        = brushes_opaque ? bg_surf : ColorRgba::FromHex("#F8F8F8");
+                p.address_well        = brushes_opaque ? bg_elev : ColorRgba::FromHex("#FDFDFD");
+                p.address_well_hover  = p.address_well;
                 p.nav_sidebar         = ColorRgba::FromHex("#F2F3F5");
                 p.details_header      = ColorRgba{0.0f, 0.0f, 0.0f, 0.018f};
                 p.preview_canvas      = ColorRgba::FromHex("#F7F8FA");

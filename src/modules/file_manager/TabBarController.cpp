@@ -1390,7 +1390,9 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
 
     const ColorRgba txt_pri_col = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
     const bool is_dark_theme = (txt_pri_col.r > 0.5f);
-    const bool is_glass_mode = (ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary).a < 0.95f);
+    const bool is_glass_mode =
+        !ctx.force_opaque_surface &&
+        (ctx.brushes->GetBrushColor(ThemeBrushRole::BgPrimary).a < 0.95f);
     const ColorRgba folder_gold_col = is_dark_theme
         ? ColorRgba::FromHex("#F5BA45")
         : ColorRgba::FromHex("#D9961A");
@@ -1442,7 +1444,7 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
         if (is_active) {
             // Active tab (and incoming merge preview tab) shares the unified toolbar deck surface
             // of AddressBreadcrumbBar & ExplorerCommandBar below it and leaves its bottom edge open.
-            const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+            const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
             if (auto* elev_brush = ctx.brushes->GetOrCreateSolidBrush(surf_pal.toolbar_deck)) {
                 ctx.dc->FillRoundedRectangle(rr_fill, elev_brush);
             }

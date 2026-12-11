@@ -65,6 +65,7 @@ public:
         const ui::Widget::Ptr& active_custom_view,
         PointF window_pos_dip,
         std::span<const std::wstring> dragged_files)>;
+    using BlurBudgetStateChangedCallback = std::function<void()>;
 
     struct CustomViewCommandAdapter {
         std::function<void()> on_recycle_empty;
@@ -119,6 +120,12 @@ public:
 
     void RefreshActiveView();
     void ApplyThemeAndMaterial();
+    bool SetBlurSuppressedByOcclusion(bool suppressed, bool trim_dxgi = true);
+    [[nodiscard]] bool IsBlurSuppressedByOcclusion() const noexcept {
+        return blur_suppressed_by_occlusion_ || gdi_snapshot_frozen_;
+    }
+    [[nodiscard]] bool IsGdiSnapshotFrozen() const noexcept { return gdi_snapshot_frozen_; }
+    [[nodiscard]] bool IsInSizeMoveLoop() const noexcept { return in_size_move_loop_; }
     void OnDeviceLostRecovered();
 
     // ------------------------------------------------------------------------
@@ -182,6 +189,9 @@ public:
     void SetCustomViewCommandAdapter(CustomViewCommandAdapter adapter) {
         custom_cmd_adapter_ = std::move(adapter);
     }
+    void SetOnBlurBudgetStateChanged(BlurBudgetStateChangedCallback cb) {
+        on_blur_budget_state_changed_ = std::move(cb);
+    }
     void UpdateStatusSummaryFromCustomView(const ViewportSelectionSummary& summary) {
         UpdateStatusBarSummary(summary);
     }
@@ -210,6 +220,9 @@ private:
     void BuildUiTree();
     void ArrangeFiveZones();
     void RenderFrame();
+    void ReleaseFrozenGdiSnapshot() noexcept;
+    void PaintFrozenGdiSnapshot(HDC hdc) const noexcept;
+    void ClearGdiRedirectionBitmap() noexcept;
 
     void OnActiveTabSwitched(const ExplorerTabState& active_tab, bool restore_viewport_anchor);
     void HandleNavigationRequest(const std::wstring& target_path, SidebarOpenDisposition disposition);
@@ -292,6 +305,14 @@ private:
     bool pending_restore_anchor_ = false;
     float pending_scroll_y_dip_ = 0.0f;
     bool backdrop_active_ = false;
+    bool blur_suppressed_by_occlusion_ = false;
+    bool gdi_snapshot_frozen_ = false;
+    bool dirty_while_frozen_ = false;
+    bool in_size_move_loop_ = false;
+    HBITMAP frozen_gdi_bitmap_ = nullptr;
+    int32_t frozen_gdi_width_px_ = 0;
+    int32_t frozen_gdi_height_px_ = 0;
+    COLORREF frozen_gdi_fallback_color_ = RGB(25, 25, 25);
     std::vector<std::wstring> pending_select_paths_;
     std::wstring pending_focused_path_;
     bool pending_center_selection_ = false;
@@ -313,6 +334,7 @@ private:
     CustomViewActionCallback on_custom_view_properties_;
     CustomViewActionCallback on_custom_view_rename_;
     CustomViewOleDropHitTestCallback on_custom_view_ole_drop_hit_test_;
+    BlurBudgetStateChangedCallback on_blur_budget_state_changed_;
     CustomViewCommandAdapter custom_cmd_adapter_;
 };
 

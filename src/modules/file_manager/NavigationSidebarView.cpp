@@ -1169,7 +1169,7 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
     }
 
     const RectF local_bounds = GetLocalBounds();
-    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
     if (surf_pal.nav_sidebar.a > 0.001f) {
         if (auto* bg_br = ctx.brushes->GetOrCreateSolidBrush(surf_pal.nav_sidebar)) {
             ctx.dc->FillRectangle(

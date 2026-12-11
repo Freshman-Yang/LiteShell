@@ -1068,6 +1068,7 @@ bool WidgetHost::RenderToSurface(std::optional<ColorRgba> clear_color, bool wait
     ctx.scale_factor = surface_->GetScaleFactor();
     ctx.clip_rect_dip = surface_->GetDirtyBoundsDip();
     ctx.accumulated_opacity = 1.0f;
+    ctx.force_opaque_surface = force_opaque_surface_;
 
     PaintTree(ctx);
 

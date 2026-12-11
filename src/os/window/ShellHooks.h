@@ -40,6 +40,7 @@ class ShellHooks {
 public:
     using EventCallback = std::function<void(const ShellWindowEvent&)>;
     using GetMinRectCallback = std::function<bool(HWND target_hwnd, RECT& out_screen_rect)>;
+    using ObserverId = uint64_t;
 
     ShellHooks() = default;
     ~ShellHooks() noexcept;
@@ -58,6 +59,11 @@ public:
     void SetGetMinRectCallback(GetMinRectCallback cb) {
         get_min_rect_callback_ = std::move(cb);
     }
+
+    // Registers an additional read-only observer on the main UI thread without creating
+    // extra WinEventHooks. Safe to call before or after Initialize().
+    [[nodiscard]] ObserverId AddEventObserver(EventCallback callback);
+    void RemoveEventObserver(ObserverId id) noexcept;
 
     // Processes incoming window messages on host_hwnd to intercept WM_SHELLHOOK.
     // Returns true if the message was a ShellHook message and was handled.
@@ -141,8 +147,15 @@ private:
     std::vector<HWND> pending_location_hwnds_;
     std::vector<HWND> pending_title_hwnds_;
     std::vector<HWINEVENTHOOK> win_event_hooks_;
+    struct EventObserverEntry {
+        ObserverId id = 0;
+        EventCallback callback;
+    };
+
     EventCallback callback_;
     GetMinRectCallback get_min_rect_callback_;
+    ObserverId next_observer_id_ = 1;
+    std::vector<EventObserverEntry> observers_;
 };
 
 } // namespace liteshell::os

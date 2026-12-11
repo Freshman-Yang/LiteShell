@@ -140,6 +140,7 @@ struct PaintContext {
     float scale_factor = 1.0f;
     RectF clip_rect_dip{};
     float accumulated_opacity = 1.0f;
+    bool force_opaque_surface = false;
 
     [[nodiscard]] bool IsValid() const noexcept {
         return dc != nullptr && brushes != nullptr;
@@ -516,6 +517,8 @@ public:
     void StopCaretBlinkTimer() noexcept;
 
     // Renders the root widget tree and active tooltip overlay onto the given PaintContext or SwapChainSurface.
+    void SetForceOpaqueSurface(bool force_opaque) noexcept { force_opaque_surface_ = force_opaque; }
+    [[nodiscard]] bool IsForceOpaqueSurface() const noexcept { return force_opaque_surface_; }
     void PaintTree(const PaintContext& ctx);
     bool RenderToSurface(
         std::optional<ColorRgba> clear_color = ColorRgba{0.0f, 0.0f, 0.0f, 0.0f},
@@ -567,6 +570,7 @@ private:
     BrushAndFontCache* brushes_ = nullptr;
     TextureResourcePool* textures_ = nullptr;
     uint32_t dpi_ = kDefaultSystemDpi;
+    bool force_opaque_surface_ = false;
 
     Widget::Ptr root_;
     Widget* hovered_widget_ = nullptr;

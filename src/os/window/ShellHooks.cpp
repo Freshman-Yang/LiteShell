@@ -338,6 +338,7 @@ void ShellHooks::Shutdown() noexcept {
     host_hwnd_ = nullptr;
     callback_ = nullptr;
     get_min_rect_callback_ = nullptr;
+    observers_.clear();
     initialized_ = false;
 }
 
@@ -1332,11 +1333,42 @@ void ShellHooks::FlushCoalescedTitleEvents() noexcept {
     }
 }
 
+ShellHooks::ObserverId ShellHooks::AddEventObserver(EventCallback callback) {
+    if (!callback) {
+        return 0;
+    }
+    const ObserverId id = next_observer_id_++;
+    observers_.push_back(EventObserverEntry{id, std::move(callback)});
+    return id;
+}
+
+void ShellHooks::RemoveEventObserver(ObserverId id) noexcept {
+    if (id == 0) {
+        return;
+    }
+    std::erase_if(observers_, [id](const EventObserverEntry& entry) noexcept {
+        return entry.id == id;
+    });
+}
+
 void ShellHooks::EmitEvent(const ShellWindowEvent& ev) noexcept {
     if (callback_) {
         try {
             callback_(ev);
         } catch (...) {
+        }
+    }
+    if (!observers_.empty()) {
+        // Snapshot so observers may safely unsubscribe during dispatch.
+        const auto snapshot = observers_;
+        for (const auto& entry : snapshot) {
+            if (!entry.callback) {
+                continue;
+            }
+            try {
+                entry.callback(ev);
+            } catch (...) {
+            }
         }
     }
 }

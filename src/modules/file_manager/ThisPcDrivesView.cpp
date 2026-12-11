@@ -1490,7 +1490,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
     }
 
     const RectF local_bounds = GetLocalBounds();
-    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
     const bool is_glass_mode = surf_pal.is_glass_mode;
     if (auto* bg = ctx.brushes->GetOrCreateSolidBrush(surf_pal.content_canvas)) {
         ctx.dc->FillRectangle(
@@ -1520,7 +1520,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
             return ctx.brushes->GetOrCreateSolidBrush(base);
         }
 
-        ColorRgba base = ctx.brushes->GetBrushColor(ThemeBrushRole::BgElevated);
+        ColorRgba base = surf_pal.address_well;
         if (is_sel) {
             const ColorRgba sel = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
             const float mix = is_hov ? 0.24f : 0.18f;
@@ -1761,12 +1761,14 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
         // (native imageres.dll drive bitmaps already include the official Win11 padlock overlay).
         if (!icon_bmp && drv.bitlocker_state != DriveBitLockerState::Unencrypted) {
             const RectF badge_rc = RectF::FromXYWH(icon_rc.right - 16.0f, icon_rc.bottom - 16.0f, 16.0f, 16.0f);
-            ctx.dc->FillEllipse(
-                D2D1::Ellipse(
-                    D2D1::Point2F(badge_rc.Center().x, badge_rc.Center().y),
-                    9.0f,
-                    9.0f),
-                ctx.brushes->GetBrush(ThemeBrushRole::BgElevated));
+            if (auto* badge_br = ctx.brushes->GetOrCreateSolidBrush(surf_pal.address_well)) {
+                ctx.dc->FillEllipse(
+                    D2D1::Ellipse(
+                        D2D1::Point2F(badge_rc.Center().x, badge_rc.Center().y),
+                        9.0f,
+                        9.0f),
+                    badge_br);
+            }
             const ThemeBrushRole lock_role =
                 (drv.bitlocker_state == DriveBitLockerState::Unlocked)
                     ? ThemeBrushRole::AccentTextFill

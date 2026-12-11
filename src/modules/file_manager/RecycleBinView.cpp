@@ -1422,7 +1422,7 @@ void RecycleBinView::OnPaint(const ui::PaintContext& ctx) {
         return;
     }
     const RectF local_rc = GetLocalBounds();
-    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
     const float content_top = embedded_toolbar_visible_ ? kActionToolbarHeightDip : local_rc.top;
     if (local_rc.bottom > content_top) {
         if (auto* bg = ctx.brushes->GetOrCreateSolidBrush(surf_pal.content_canvas)) {
@@ -1477,7 +1477,7 @@ void RecycleBinView::OnPaintOverlay(const ui::PaintContext& ctx) {
 
 void RecycleBinView::PaintActionToolbar(const ui::PaintContext& ctx) {
     const RectF bar_rc = RectF::FromXYWH(0.0f, 0.0f, GetBounds().Width(), kActionToolbarHeightDip);
-    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
     if (surf_pal.toolbar_deck.a > 0.001f) {
         if (auto* surf_br = ctx.brushes->GetOrCreateSolidBrush(surf_pal.toolbar_deck)) {
             ctx.dc->FillRectangle(
@@ -1500,7 +1500,7 @@ void RecycleBinView::PaintColumnHeaderBar(const ui::PaintContext& ctx) {
         GetBounds().Width(),
         kHeaderBarHeightDip);
 
-    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
     if (auto* surf_br = ctx.brushes->GetOrCreateSolidBrush(surf_pal.details_header)) {
         ctx.dc->FillRectangle(
             D2D1::RectF(header_rc.left, header_rc.top, header_rc.right, header_rc.bottom),

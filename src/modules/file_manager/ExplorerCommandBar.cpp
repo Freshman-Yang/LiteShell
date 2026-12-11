@@ -1071,7 +1071,7 @@ void ExplorerCommandBar::OnPaint(const ui::PaintContext& ctx) {
     }
 
     const RectF local = GetLocalBounds();
-    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::Resolve(ctx.brushes);
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
     if (surf_pal.toolbar_deck.a > 0.001f) {
         if (auto* surf = ctx.brushes->GetOrCreateSolidBrush(surf_pal.toolbar_deck)) {
             ctx.dc->FillRectangle(D2D1::RectF(local.left, local.top, local.right, local.bottom), surf);

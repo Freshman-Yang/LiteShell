@@ -33,8 +33,8 @@ public:
     // Releases heavy GPU/DComp surface resources (swap chain, target bitmap, D2D context)
     // when a popup/panel window is hidden, while retaining HWND, RenderEngine, size, and DPI
     // bindings so subsequent BeginDraw() or Resize() calls transparently recreate them.
-    void SuspendSurfaceResources() noexcept;
-    void DiscardSurfaceResources() noexcept { SuspendSurfaceResources(); }
+    void SuspendSurfaceResources(bool trim_dxgi = true) noexcept;
+    void DiscardSurfaceResources() noexcept { SuspendSurfaceResources(true); }
 
     [[nodiscard]] bool IsSuspended() const noexcept { return is_suspended_; }
     [[nodiscard]] bool IsDrawing() const noexcept { return is_drawing_; }
@@ -141,6 +141,19 @@ public:
         uint32_t& out_width,
         uint32_t& out_height);
 
+    // One-shot full-resolution 1:1 backbuffer readback right before Present().
+    // Used to freeze inactive occluded DirectComposition windows into static GDI bitmaps
+    // before suspending their swap chain and detaching IDCompositionTarget.
+    struct PendingRawBgraCapture {
+        std::vector<uint8_t>* out_bgra{nullptr};
+        uint32_t* out_width{nullptr};
+        uint32_t* out_height{nullptr};
+        bool succeeded{false};
+    };
+    void ArmOneShotRawCapture(PendingRawBgraCapture* req) noexcept {
+        pending_raw_capture_ = req;
+    }
+
 private:
     struct PendingSnapshotCapture {
         int32_t max_width{480};
@@ -157,6 +170,9 @@ private:
     void CaptureBackBufferBeforePresentLocked(
         PendingSnapshotCapture& req,
         ID2D1DeviceContext* shared_dc,
+        ID3D11DeviceContext* d3d_ctx) noexcept;
+    void CaptureRawBackBufferBeforePresentLocked(
+        PendingRawBgraCapture& req,
         ID3D11DeviceContext* d3d_ctx) noexcept;
     [[nodiscard]] RectI ClampToSurfacePx(const RectI& rect) const noexcept;
 
@@ -175,6 +191,7 @@ private:
     bool full_surface_dirty_{true};
     std::vector<RECT> dirty_rects_px_;
     PendingSnapshotCapture* pending_capture_{nullptr};
+    PendingRawBgraCapture* pending_raw_capture_{nullptr};
 
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> d2d_context_;
     Microsoft::WRL::ComPtr<IDXGISwapChain1> swap_chain_;
