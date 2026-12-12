@@ -8,6 +8,7 @@
 #include <dbt.h>
 #include "os/system/ProcessLauncher.h"
 #include "os/services/SystemExtrasService.h"
+#include "os/services/SystemSettingsService.h"
 #include "core/render/WallpaperThumbCache.h"
 #include <sddl.h>
 #include <winrt/base.h>
@@ -543,6 +544,11 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
             ScheduleDelayedResourceTrim(ev.delayMs > 0 ? ev.delayMs : kDelayedResourceTrimDebounceMs);
         });
 
+    power_saver_policy_sub_ = event_bus_.SubscribeScoped<events::PowerSaverPolicyChangedEvent>(
+        [this](const events::PowerSaverPolicyChangedEvent& ev) {
+            EvaluateBatteryAutoPowerSaver(ev.thresholdChanged);
+        });
+
     os::ProcessLauncher::SetUnassociatedFileCallback(
         [this](const std::wstring& file_path) {
             if (file_path.empty()) {
@@ -638,6 +644,9 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
 
     // Sync lock screen wallpaper to current display orientation if user configured separate portrait lock screen
     SyncLockScreenForCurrentOrientation(/*force_query_current=*/true);
+
+    // Evaluate battery auto-power-saver policy once on startup (e.g., plugged in overnight after auto-saver)
+    EvaluateBatteryAutoPowerSaver(/*is_threshold_change=*/false);
 
     // 10. Start Named Pipe IPC Server for secondary Host.exe CLI forwarding
     StartIpcPipeServer();
@@ -942,11 +951,24 @@ bool ShellHostApp::CreateHostControlWindow() {
     dbi.dbcc_classguid = ime_compat::detail::kGuidDevInterfaceKeyboard;
     kbd_dev_notify_ = ::RegisterDeviceNotificationW(hwnd, &dbi, DEVICE_NOTIFY_WINDOW_HANDLE);
 
+    battery_pct_notify_ = ::RegisterPowerSettingNotification(
+        hwnd, &GUID_BATTERY_PERCENTAGE_REMAINING, DEVICE_NOTIFY_WINDOW_HANDLE);
+    acdc_power_notify_ = ::RegisterPowerSettingNotification(
+        hwnd, &GUID_ACDC_POWER_SOURCE, DEVICE_NOTIFY_WINDOW_HANDLE);
+
     return true;
 }
 
 void ShellHostApp::DestroyHostControlWindow() noexcept {
     StopTabletPostureWatcher();
+    if (battery_pct_notify_ != nullptr) {
+        ::UnregisterPowerSettingNotification(battery_pct_notify_);
+        battery_pct_notify_ = nullptr;
+    }
+    if (acdc_power_notify_ != nullptr) {
+        ::UnregisterPowerSettingNotification(acdc_power_notify_);
+        acdc_power_notify_ = nullptr;
+    }
     if (kbd_dev_notify_ != nullptr) {
         ::UnregisterDeviceNotification(kbd_dev_notify_);
         kbd_dev_notify_ = nullptr;
@@ -1199,10 +1221,19 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
                     night_light_service_.OnDisplayChange();
                 }
                 event_bus_.Publish(events::SystemStatusChangedEvent{});
+                EvaluateBatteryAutoPowerSaver(/*is_threshold_change=*/false);
                 ScheduleTabletPostureCheck();
                 SignalHeartbeat();
             } else if (wparam == PBT_APMPOWERSTATUSCHANGE) {
+                EvaluateBatteryAutoPowerSaver(/*is_threshold_change=*/false);
                 event_bus_.Publish(events::SystemStatusChangedEvent{});
+            } else if (wparam == PBT_POWERSETTINGCHANGE && lparam != 0) {
+                const auto* pbs = reinterpret_cast<const POWERBROADCAST_SETTING*>(lparam);
+                if (::IsEqualGUID(pbs->PowerSetting, GUID_BATTERY_PERCENTAGE_REMAINING) ||
+                    ::IsEqualGUID(pbs->PowerSetting, GUID_ACDC_POWER_SOURCE)) {
+                    EvaluateBatteryAutoPowerSaver(/*is_threshold_change=*/false);
+                    event_bus_.Publish(events::SystemStatusChangedEvent{});
+                }
             }
             return TRUE;
 
@@ -1485,6 +1516,65 @@ void ShellHostApp::OnConfigReloaded(ConfigReloadDomain domain_mask) {
     }
 }
 
+void ShellHostApp::EvaluateBatteryAutoPowerSaver(bool is_threshold_change) noexcept {
+    const auto bat = os::PowerAndSession::QueryBatteryStatus();
+    if (!bat.has_battery) {
+        return;
+    }
+    const uint32_t threshold = os::QueryEnergySaverBatteryThresholdPercent();
+    const bool auto_disable_on_ac =
+        config_center_.GetConfig().general.power_saver_auto_disable_on_ac;
+    const auto decision = os::PowerAndSession::EvaluateAutoPowerSaverTransition(
+        bat, threshold, auto_disable_on_ac, is_threshold_change);
+    if (decision.should_change) {
+        LS_LOG_INFO(
+            "Power",
+            "Auto power saver transition -> {} (battery={}%, ac={}, threshold={}%, auto_disable_on_ac={})",
+            decision.target_enable ? "ON" : "OFF",
+            static_cast<int>(bat.percent),
+            (bat.ac_online || bat.is_charging) ? "true" : "false",
+            threshold,
+            auto_disable_on_ac ? "true" : "false");
+        ApplyAutoPowerSaverAsync(decision.target_enable);
+    }
+}
+
+void ShellHostApp::ApplyAutoPowerSaverAsync(bool enable) noexcept {
+    os::PowerAndSession::SetCustomPowerSaverDesired(enable);
+    event_bus_.Publish(events::SystemStatusChangedEvent{});
+
+    os::DisplayBrightnessService* brightness_svc = &brightness_service_;
+    core::EventBus* bus = &event_bus_;
+    thread_pool_.SubmitMta([brightness_svc, bus]() {
+        auto query_brightness = [brightness_svc]() -> std::optional<int32_t> {
+            if (brightness_svc == nullptr) {
+                return std::nullopt;
+            }
+            for (int i = 0; i < 10 && !brightness_svc->IsSupported(); ++i) {
+                if (!brightness_svc->IsRunning()) {
+                    break;
+                }
+                ::Sleep(10);
+            }
+            if (!brightness_svc->IsSupported()) {
+                return std::nullopt;
+            }
+            return std::clamp(brightness_svc->GetBrightnessPercent(), 0, 100);
+        };
+
+        auto apply_brightness = [brightness_svc](int32_t pct) {
+            if (brightness_svc != nullptr && brightness_svc->IsSupported()) {
+                brightness_svc->SetBrightnessPercent(pct, /*suppressOsd=*/true, nullptr);
+            }
+        };
+
+        os::PowerAndSession::SyncCustomPowerSaverOnWorker(query_brightness, apply_brightness);
+        if (bus != nullptr) {
+            bus->PostToMainThread(events::SystemStatusChangedEvent{});
+        }
+    });
+}
+
 void ShellHostApp::OnFlyoutVisibilityChanged(const events::FlyoutVisibilityChangedEvent& ev) {
     const auto source_idx = static_cast<uint32_t>(ev.source);
     if (source_idx == 0 || source_idx >= 32) {
@@ -1570,6 +1660,11 @@ void ShellHostApp::PerformDelayedResourceTrim() noexcept {
     if (!initialized_ || HasAnyOpenTransientPanelOrWindow()) {
         return;
     }
+    // Reclaim any late-arriving DynamicLru thumbnails/large icons and oversized SharedTypeIcon
+    // bitmaps (e.g. 128/256px File Explorer LargeIcons) once all transient windows are closed.
+    // Desktop & Taskbar pinned textures remain untouched in TextureCacheTier::Pinned.
+    texture_pool_.TrimDynamicPool(0);
+    texture_pool_.TrimSharedTypePool(0);
     brush_font_cache_.TrimTransientCaches();
     render_engine_.TrimDxgiDevice();
     winrt::clear_factory_cache();

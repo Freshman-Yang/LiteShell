@@ -11,6 +11,7 @@ add_library(LiteShell.LiteUI STATIC
     VirtualizedViewport.cpp
     AnimationScheduler.h
     AnimationScheduler.cpp
+    SmoothScrollController.h
     controls/ButtonControl.h
     controls/ButtonControl.cpp
     controls/SplitTileControl.h

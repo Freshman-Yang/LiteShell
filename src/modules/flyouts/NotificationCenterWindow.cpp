@@ -124,6 +124,11 @@ void NotificationCenterWindow::Shutdown() noexcept {
     hovered_item_index_ = -1;
     pressed_zone_ = HitZone::None;
     pressed_item_index_ = -1;
+    smooth_scroll_.Cancel(&anim_host_, 0.0f);
+    anim_host_.SuspendAnimationTimer();
+    anim_host_.BindWindowAndSurface(nullptr, nullptr, nullptr, nullptr);
+    anim_host_.SetRootWidget(nullptr);
+    anim_owner_.reset();
     scrollbar_.Reset();
     for (auto& item : items_) {
         item.icon_bitmap.Reset();
@@ -185,6 +190,7 @@ void NotificationCenterWindow::RecordNotification(const ShowNotificationToastEve
 
     if (is_visible_) {
         scroll_offset_dip_ = 0.0f;
+        smooth_scroll_.Cancel(&anim_host_, 0.0f);
         ApplyDockedGeometry();
         RenderFrame();
     }
@@ -298,6 +304,7 @@ void NotificationCenterWindow::ClearAll() {
     }
     items_.clear();
     scroll_offset_dip_ = 0.0f;
+    smooth_scroll_.Cancel(&anim_host_, 0.0f);
     scrollbar_.Reset();
     DismissTooltip();
     hovered_zone_ = HitZone::None;
@@ -346,6 +353,19 @@ bool NotificationCenterWindow::EnsureWindowAndSurface() {
         RefreshThemeAndMaterial();
     }
 
+    if (!anim_owner_) {
+        anim_owner_ = std::make_shared<ui::Widget>();
+        anim_host_.SetInternalTooltipEnabled(false);
+        anim_host_.SetRootWidget(anim_owner_);
+        smooth_scroll_.SetOnSettledCallback([this]() {
+            if (is_visible_ && IsValid()) {
+                UpdateHoverFromCursor();
+            }
+        });
+    }
+    anim_host_.BindWindowAndSurface(GetHwnd(), nullptr, ctx_.renderEngine, ctx_.brushFontCache);
+    anim_host_.SetDpi((surface_.GetDpi() > 0) ? surface_.GetDpi() : active_dpi_);
+
     return true;
 }
 
@@ -364,6 +384,8 @@ void NotificationCenterWindow::ShowDockedAbove(
     anchor_calendar_bounds_px_ = calendar_bounds_px;
 
     scroll_offset_dip_ = 0.0f;
+    smooth_scroll_.Cancel(&anim_host_, 0.0f);
+    anim_host_.SetDpi(active_dpi_);
     scrollbar_.Reset();
     DismissTooltip();
     hovered_zone_ = HitZone::None;
@@ -417,6 +439,8 @@ void NotificationCenterWindow::HidePanel() noexcept {
     hovered_item_index_ = -1;
     pressed_zone_ = HitZone::None;
     pressed_item_index_ = -1;
+    smooth_scroll_.Cancel(&anim_host_, scroll_offset_dip_);
+    anim_host_.SuspendAnimationTimer();
     scrollbar_.Reset();
     for (auto& item : items_) {
         item.icon_bitmap.Reset();
@@ -632,6 +656,8 @@ void NotificationCenterWindow::ApplyDockedGeometry() {
     if (bounds.IsEmpty()) {
         hidden_for_insufficient_space_ = true;
         DismissTooltip();
+        smooth_scroll_.Cancel(&anim_host_, scroll_offset_dip_);
+        anim_host_.SuspendAnimationTimer();
         if (::IsWindowVisible(GetHwnd()) != FALSE) {
             Hide();
         }
@@ -677,6 +703,20 @@ void NotificationCenterWindow::SyncDockedZOrder(bool include_show_flag) noexcept
 void NotificationCenterWindow::ClampScrollOffset() noexcept {
     const float max_scroll = (std::max)(0.0f, total_content_height_dip_ - viewport_height_dip_);
     scroll_offset_dip_ = std::clamp(scroll_offset_dip_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(&anim_host_, scroll_offset_dip_, max_scroll);
+}
+
+void NotificationCenterWindow::UpdateHoverFromCursor() {
+    if (!IsValid()) {
+        return;
+    }
+    POINT pt{};
+    if (::GetCursorPos(&pt) != FALSE && ::ScreenToClient(GetHwnd(), &pt) != FALSE) {
+        RECT client_rc{};
+        if (::GetClientRect(GetHwnd(), &client_rc) != FALSE && ::PtInRect(&client_rc, pt) != FALSE) {
+            UpdateHoverFromDip(ClientPxToDip(PointI{pt.x, pt.y}));
+        }
+    }
 }
 
 RectF NotificationCenterWindow::GetScrollbarTrackRect(
@@ -1172,7 +1212,7 @@ void NotificationCenterWindow::RenderFrame() {
                 icon_x, icon_y, icon_x + kIconBoxDip, icon_y + kIconBoxDip);
 
             if (ID2D1Bitmap1* bmp = EnsureItemIconBitmap(item)) {
-                dc->DrawBitmap(bmp, icon_dest, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                dc->DrawBitmap(bmp, icon_dest, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
             } else {
                 ColorRgba badge_bg = accent_subtle;
                 ThemeBrushRole glyph_role = ThemeBrushRole::AccentTextFill;
@@ -1583,6 +1623,7 @@ std::optional<LRESULT> NotificationCenterWindow::HandleMessage(
                         ui::ScrollbarStyle::kMinThumbLengthDip)) {
                     if (sb_changed && is_visible_) {
                         ClampScrollOffset();
+                        smooth_scroll_.Cancel(&anim_host_, scroll_offset_dip_);
                         RenderFrame();
                     }
                     return 0;
@@ -1625,6 +1666,10 @@ std::optional<LRESULT> NotificationCenterWindow::HandleMessage(
                 }
                 return 0;
             }
+            if (auto res = anim_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam);
+                res.has_value()) {
+                return res;
+            }
             break;
         }
 
@@ -1648,17 +1693,39 @@ std::optional<LRESULT> NotificationCenterWindow::HandleMessage(
         case WM_MOUSEWHEEL: {
             DismissTooltip();
             if (HasScrollbar()) {
-                const int16_t delta = GET_WHEEL_DELTA_WPARAM(wparam);
-                const float notches = static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA);
-                const float prev = scroll_offset_dip_;
-                scroll_offset_dip_ -= notches * kScrollWheelStepDip;
-                ClampScrollOffset();
-                if (std::fabs(scroll_offset_dip_ - prev) > 0.25f) {
+                const int16_t raw_delta = GET_WHEEL_DELTA_WPARAM(wparam);
+                const float notches = static_cast<float>(raw_delta) / static_cast<float>(WHEEL_DELTA);
+                const float max_scroll = (std::max)(0.0f, total_content_height_dip_ - viewport_height_dip_);
+                const float notch_dist = ui::SmoothScrollController::ComputeWheelNotchDistanceDip(
+                    kScrollWheelStepDip / 3.0f,
+                    viewport_height_dip_);
+                in_wheel_dispatch_ = true;
+                wheel_frame0_changed_ = false;
+                smooth_scroll_.HandleWheel(
+                    anim_owner_.get(),
+                    scroll_offset_dip_,
+                    max_scroll,
+                    notches,
+                    notch_dist,
+                    [this](float new_offset_dip) {
+                        const float clamped_max =
+                            (std::max)(0.0f, total_content_height_dip_ - viewport_height_dip_);
+                        const float next_offset = std::clamp(new_offset_dip, 0.0f, clamped_max);
+                        if (std::fabs(next_offset - scroll_offset_dip_) > 0.05f) {
+                            scroll_offset_dip_ = next_offset;
+                            if (in_wheel_dispatch_) {
+                                wheel_frame0_changed_ = true;
+                            } else if (is_visible_ && IsValid()) {
+                                surface_.Invalidate();
+                                ::InvalidateRect(GetHwnd(), nullptr, FALSE);
+                            }
+                        }
+                    },
+                    raw_delta);
+                in_wheel_dispatch_ = false;
+                if (wheel_frame0_changed_ && is_visible_) {
                     RenderFrame();
-                    POINT pt{};
-                    if (::GetCursorPos(&pt) != FALSE && ::ScreenToClient(GetHwnd(), &pt) != FALSE) {
-                        UpdateHoverFromDip(ClientPxToDip(PointI{pt.x, pt.y}));
-                    }
+                    UpdateHoverFromCursor();
                 }
             }
             return 0;
@@ -1680,6 +1747,7 @@ std::optional<LRESULT> NotificationCenterWindow::HandleMessage(
                         scroll_offset_dip_,
                         ui::ScrollbarStyle::kMinThumbLengthDip)) {
                     ClampScrollOffset();
+                    smooth_scroll_.Cancel(&anim_host_, scroll_offset_dip_);
                     hovered_zone_ = HitZone::None;
                     hovered_item_index_ = -1;
                     pressed_zone_ = HitZone::None;
@@ -1795,6 +1863,7 @@ std::optional<LRESULT> NotificationCenterWindow::HandleMessage(
 void NotificationCenterWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
     (void)suggested_rect;
     active_dpi_ = (new_dpi > 0) ? new_dpi : active_dpi_;
+    anim_host_.SetDpi(active_dpi_);
     if (is_visible_) {
         ApplyDockedGeometry();
         RenderFrame();

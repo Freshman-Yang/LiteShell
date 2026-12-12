@@ -285,6 +285,19 @@ bool ClipboardFlyoutWindow::EnsureFlyoutWindowCreated() {
         }
     }
 
+    if (!anim_owner_) {
+        anim_owner_ = std::make_shared<ui::Widget>();
+    }
+    anim_host_.BindWindowAndSurface(
+        hwnd,
+        nullptr,
+        ctx_.renderEngine,
+        ctx_.brushFontCache,
+        ctx_.texturePool);
+    anim_host_.SetDpi(dpi);
+    anim_host_.SetRootWidget(anim_owner_);
+    anim_host_.SetInternalTooltipEnabled(false);
+
     ApplyWindowBackdropAndPalette();
     return EnsureSurfaceBrushes() && EnsureTextFormats();
 }
@@ -486,9 +499,7 @@ void ClipboardFlyoutWindow::ShowFlyout(HMONITOR anchor_monitor) {
     input_injector_.Initialize();
 
     ReloadActiveItems(true);
-    scroll_offset_y_ = 0.0f;
-    target_scroll_offset_y_ = 0.0f;
-    view_state_.scrollOffsetY = 0.0f;
+    CancelSmoothScroll(0.0f);
     view_state_.hoveredItemId = 0;
     view_state_.hoveredRegion = HitRegionType::None;
     view_state_.draggingItemId = 0;
@@ -593,6 +604,8 @@ void ClipboardFlyoutWindow::HideFlyout(bool publish_event) {
     tooltip_text_.clear();
     tooltip_text_.shrink_to_fit();
     StopEntranceAnimation();
+    CancelSmoothScroll(view_state_.scrollOffsetY);
+    anim_host_.SuspendAnimationTimer();
     CancelReordering(false);
 
     const HWND hwnd = GetHwnd();
@@ -648,17 +661,13 @@ void ClipboardFlyoutWindow::ReloadActiveItems(bool reset_selection) {
         active_items_.shrink_to_fit();
     }
     list_layout_.InvalidateCache();
-    view_state_.scrollOffsetY = ClampScrollOffset(view_state_.scrollOffsetY);
-    scroll_offset_y_ = view_state_.scrollOffsetY;
-    target_scroll_offset_y_ = view_state_.scrollOffsetY;
+    CancelSmoothScroll(ClampScrollOffset(view_state_.scrollOffsetY));
 
     if (reset_selection || view_state_.selectedItemId == 0) {
         view_state_.selectedItemId = active_items_.empty() ? 0 : active_items_.front().id;
         selected_item_id_ = view_state_.selectedItemId;
         if (reset_selection) {
-            view_state_.scrollOffsetY = 0.0f;
-            scroll_offset_y_ = 0.0f;
-            target_scroll_offset_y_ = 0.0f;
+            CancelSmoothScroll(0.0f);
         }
         return;
     }
@@ -691,8 +700,7 @@ void ClipboardFlyoutWindow::ScrollSelectedIntoView() {
     } else if (bottom_y + Layout::LIST_PAD_BOTTOM > view_bottom) {
         view_state_.scrollOffsetY = ClampScrollOffset((bottom_y + Layout::LIST_PAD_BOTTOM) - Layout::VIEWPORT_HEIGHT);
     }
-    scroll_offset_y_ = view_state_.scrollOffsetY;
-    target_scroll_offset_y_ = view_state_.scrollOffsetY;
+    CancelSmoothScroll(view_state_.scrollOffsetY);
 }
 
 void ClipboardFlyoutWindow::MoveSelectionBy(int delta) {
@@ -990,10 +998,8 @@ void ClipboardFlyoutWindow::ClearActiveTabAll() {
     text_layout_cache_.clear();
     text_layout_cache_.rehash(0);
     text_layout_lru_.clear();
-    scroll_offset_y_ = 0.0f;
-    target_scroll_offset_y_ = 0.0f;
+    CancelSmoothScroll(0.0f);
     selected_item_id_ = 0;
-    view_state_.scrollOffsetY = 0.0f;
     view_state_.selectedItemId = 0;
     view_state_.hoveredItemId = 0;
     view_state_.hoveredRegion = HitRegionType::None;
@@ -1206,9 +1212,7 @@ void ClipboardFlyoutWindow::OnDragScrollTimer() {
         return;
     }
     const float prev = view_state_.scrollOffsetY;
-    view_state_.scrollOffsetY = ClampScrollOffset(prev + drag_auto_scroll_speed_dip_);
-    scroll_offset_y_ = view_state_.scrollOffsetY;
-    target_scroll_offset_y_ = view_state_.scrollOffsetY;
+    CancelSmoothScroll(ClampScrollOffset(prev + drag_auto_scroll_speed_dip_));
     if (std::abs(view_state_.scrollOffsetY - prev) > 0.1f) {
         const DropTargetSlot slot = list_layout_.CalculateDropSlot(
             PxToDip(last_reorder_client_pt_.y), view_state_.draggingItemId, active_items_, view_state_);
@@ -1221,9 +1225,7 @@ void ClipboardFlyoutWindow::OnDragScrollTimer() {
 void ClipboardFlyoutWindow::SwitchActiveTab(Tab tab) {
     if (view_state_.activeTab == tab) return;
     view_state_.activeTab = tab;
-    view_state_.scrollOffsetY = 0.0f;
-    scroll_offset_y_ = 0.0f;
-    target_scroll_offset_y_ = 0.0f;
+    CancelSmoothScroll(0.0f);
     ReloadActiveItems(true);
     RenderFrame();
 }
@@ -1298,9 +1300,7 @@ void ClipboardFlyoutWindow::OnMouseMove(int px_x, int px_y) {
                 PxToDip(px_y) - scrollbar_drag_grab_offset_dip_, sb.trackTop, sb.trackBottom - sb.thumbHeight);
             const float next_scroll = ((thumb_top - sb.trackTop) / sb.scrollableTrackHeight) * sb.maxScroll;
             if (std::abs(next_scroll - view_state_.scrollOffsetY) > 0.1f) {
-                view_state_.scrollOffsetY = ClampScrollOffset(next_scroll);
-                scroll_offset_y_ = view_state_.scrollOffsetY;
-                target_scroll_offset_y_ = view_state_.scrollOffsetY;
+                CancelSmoothScroll(ClampScrollOffset(next_scroll));
                 RenderFrame();
             }
         }
@@ -1374,6 +1374,7 @@ void ClipboardFlyoutWindow::OnLButtonDown(int px_x, int px_y) {
             const float total_h = list_layout_.CalculateTotalContentHeight(active_items_);
             const ScrollbarMetrics sb = CalculateScrollbarMetrics(total_h, view_state_.scrollOffsetY);
             if (sb.isVisible) {
+                CancelSmoothScroll(view_state_.scrollOffsetY);
                 view_state_.isDraggingScrollbar = true;
                 if (dip_y >= sb.thumbTop && dip_y <= sb.thumbBottom) {
                     scrollbar_drag_grab_offset_dip_ = dip_y - sb.thumbTop;
@@ -1381,10 +1382,8 @@ void ClipboardFlyoutWindow::OnLButtonDown(int px_x, int px_y) {
                     scrollbar_drag_grab_offset_dip_ = sb.thumbHeight * 0.5f;
                     const float thumb_top = std::clamp(
                         dip_y - scrollbar_drag_grab_offset_dip_, sb.trackTop, sb.trackBottom - sb.thumbHeight);
-                    view_state_.scrollOffsetY =
-                        ClampScrollOffset(((thumb_top - sb.trackTop) / sb.scrollableTrackHeight) * sb.maxScroll);
-                    scroll_offset_y_ = view_state_.scrollOffsetY;
-                    target_scroll_offset_y_ = view_state_.scrollOffsetY;
+                    CancelSmoothScroll(
+                        ClampScrollOffset(((thumb_top - sb.trackTop) / sb.scrollableTrackHeight) * sb.maxScroll));
                     const ScrollbarMetrics updated_sb =
                         CalculateScrollbarMetrics(total_h, view_state_.scrollOffsetY);
                     scrollbar_drag_grab_offset_dip_ = dip_y - updated_sb.thumbTop;
@@ -1553,14 +1552,14 @@ void ClipboardFlyoutWindow::OnRButtonUp(int px_x, int px_y) {
     }
 }
 
-void ClipboardFlyoutWindow::OnMouseWheel(short wheel_delta) {
-    if (!visible_ || active_items_.empty() || wheel_delta == 0) return;
-    HideActionTooltip();
-    const float steps = static_cast<float>(wheel_delta) / static_cast<float>(WHEEL_DELTA);
-    view_state_.scrollOffsetY = ClampScrollOffset(view_state_.scrollOffsetY - steps * 42.0f);
-    scroll_offset_y_ = view_state_.scrollOffsetY;
-    target_scroll_offset_y_ = view_state_.scrollOffsetY;
+void ClipboardFlyoutWindow::CancelSmoothScroll(float synced_offset_y) noexcept {
+    smooth_scroll_.Cancel(&anim_host_, synced_offset_y);
+    view_state_.scrollOffsetY = synced_offset_y;
+    scroll_offset_y_ = synced_offset_y;
+    target_scroll_offset_y_ = synced_offset_y;
+}
 
+void ClipboardFlyoutWindow::UpdateHoverAfterScroll() {
     POINT cur{};
     if (IsValid() && ::GetCursorPos(&cur) && ::ScreenToClient(GetHwnd(), &cur)) {
         if (is_reordering_) {
@@ -1572,7 +1571,57 @@ void ClipboardFlyoutWindow::OnMouseWheel(short wheel_delta) {
         view_state_.hoveredItemId = hit.itemId;
         view_state_.hoveredRegion = hit.region;
     }
-    RenderFrame();
+}
+
+void ClipboardFlyoutWindow::OnMouseWheel(short wheel_delta) {
+    if (!visible_ || active_items_.empty() || wheel_delta == 0) return;
+    HideActionTooltip();
+
+    const float steps = static_cast<float>(wheel_delta) / static_cast<float>(WHEEL_DELTA);
+    const float total_h = list_layout_.CalculateTotalContentHeight(active_items_);
+    const float max_scroll = (std::max)(0.0f, total_h - Layout::VIEWPORT_HEIGHT);
+    const float notch_dist = ui::SmoothScrollController::ComputeWheelNotchDistanceDip(14.0f, Layout::VIEWPORT_HEIGHT);
+
+    if (is_reordering_ || max_scroll <= 0.05f || !anim_owner_) {
+        const float direct_target = std::clamp(view_state_.scrollOffsetY - steps * notch_dist, 0.0f, max_scroll);
+        CancelSmoothScroll(direct_target);
+        UpdateHoverAfterScroll();
+        if (!is_reordering_) {
+            RenderFrame();
+        }
+        return;
+    }
+
+    in_wheel_dispatch_ = true;
+    wheel_frame0_changed_ = false;
+    smooth_scroll_.HandleWheel(
+        anim_owner_.get(),
+        view_state_.scrollOffsetY,
+        max_scroll,
+        steps,
+        notch_dist,
+        [this](float new_offset_dip) {
+            const float cur_total_h = list_layout_.CalculateTotalContentHeight(active_items_);
+            const float cur_max_scroll = (std::max)(0.0f, cur_total_h - Layout::VIEWPORT_HEIGHT);
+            const float clamped = std::clamp(new_offset_dip, 0.0f, cur_max_scroll);
+            if (std::abs(clamped - view_state_.scrollOffsetY) > 0.05f) {
+                view_state_.scrollOffsetY = clamped;
+                scroll_offset_y_ = clamped;
+                target_scroll_offset_y_ = clamped;
+                UpdateHoverAfterScroll();
+                if (in_wheel_dispatch_) {
+                    wheel_frame0_changed_ = true;
+                } else if (visible_ && IsValid()) {
+                    surface_.Invalidate();
+                    ::InvalidateRect(GetHwnd(), nullptr, FALSE);
+                }
+            }
+        },
+        wheel_delta);
+    in_wheel_dispatch_ = false;
+    if (wheel_frame0_changed_ && visible_) {
+        RenderFrame();
+    }
 }
 
 void ClipboardFlyoutWindow::OnPaint() {
@@ -1599,15 +1648,14 @@ void ClipboardFlyoutWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggeste
     if (::GetWindowRect(GetHwnd(), &win_rc)) {
         input_injector_.SetPopupMonitoring(GetHwnd(), true, win_rc, target_foreground_hwnd_);
     }
-    view_state_.scrollOffsetY = ClampScrollOffset(view_state_.scrollOffsetY);
-    scroll_offset_y_ = view_state_.scrollOffsetY;
-    target_scroll_offset_y_ = view_state_.scrollOffsetY;
+    CancelSmoothScroll(ClampScrollOffset(view_state_.scrollOffsetY));
     RenderFrame();
 }
 
 std::optional<LRESULT> ClipboardFlyoutWindow::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
     switch (msg) {
         case WM_DESTROY:
+            CancelSmoothScroll(0.0f);
             DestroyActionTooltipWindow();
             if (drop_target_registered_ && GetHwnd()) {
                 OleDragDrop::RevokeInternalDropTarget(GetHwnd());
@@ -1697,6 +1745,10 @@ std::optional<LRESULT> ClipboardFlyoutWindow::HandleMessage(UINT msg, WPARAM wpa
                 if (t >= 1.0f) StopEntranceAnimation();
                 if (visible_) RenderFrame();
                 return 0;
+            }
+            if (auto anim_res = anim_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam);
+                anim_res.has_value()) {
+                return anim_res;
             }
             break;
 

@@ -1511,6 +1511,27 @@ void TextureResourcePool::TrimAppIconPool(size_t target_bytes) noexcept {
     }
 }
 
+void TextureResourcePool::TrimSharedTypePool(size_t target_bytes) noexcept {
+    std::unique_lock lock(pool_mutex_);
+    if (target_bytes == 0) {
+        shared_type_order_.clear();
+        shared_type_pool_.clear();
+        shared_type_total_bytes_ = 0;
+    } else {
+        while (!shared_type_order_.empty() && shared_type_total_bytes_ > target_bytes) {
+            const uint64_t oldest_key = shared_type_order_.front();
+            shared_type_order_.pop_front();
+            auto it = shared_type_pool_.find(oldest_key);
+            if (it != shared_type_pool_.end()) {
+                shared_type_total_bytes_ = (shared_type_total_bytes_ >= it->second.byte_size)
+                                               ? (shared_type_total_bytes_ - it->second.byte_size)
+                                               : 0;
+                shared_type_pool_.erase(it);
+            }
+        }
+    }
+}
+
 void TextureResourcePool::SetDynamicPoolLimits(size_t max_items, size_t max_bytes) noexcept {
     std::unique_lock lock(pool_mutex_);
     max_dynamic_items_ = (std::max)(static_cast<size_t>(1), max_items);

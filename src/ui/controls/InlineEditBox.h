@@ -170,7 +170,8 @@ private:
         std::wstring_view str,
         float max_width_dip,
         float max_height_dip,
-        bool enable_ellipsis_trimming) const;
+        bool enable_ellipsis_trimming,
+        bool allow_cache = false) const;
     [[nodiscard]] Microsoft::WRL::ComPtr<IDWriteTextLayout> CreateWrappedLayout(
         BrushAndFontCache* brushes,
         std::wstring_view str,

@@ -3791,7 +3791,7 @@ private:
                 icon_format_.Get(),
                 ToD2DRectF(rc),
                 text_brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                D2D1_DRAW_TEXT_OPTIONS_NONE);
             return;
         }
 

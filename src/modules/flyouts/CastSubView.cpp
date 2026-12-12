@@ -143,6 +143,7 @@ public:
                 owner_->scroll_offset_y_,
                 &sb_changed)) {
             if (sb_changed) {
+                owner_->smooth_scroll_.Cancel(owner_->GetHost(), owner_->scroll_offset_y_);
                 owner_->ArrangeBodyControls();
                 Invalidate();
             }
@@ -210,6 +211,7 @@ public:
                 local.Height(),
                 event.local_pos_dip,
                 owner_->scroll_offset_y_)) {
+            owner_->smooth_scroll_.Cancel(owner_->GetHost(), owner_->scroll_offset_y_);
             CaptureMouse();
             owner_->ArrangeBodyControls();
             Invalidate();
@@ -420,6 +422,7 @@ void CastSubView::Initialize(const ShellHostContext& ctx) {
 void CastSubView::OnSubViewShown() {
     subview_visible_ = true;
     scroll_offset_y_ = 0.0f;
+    smooth_scroll_.Cancel(GetHost(), 0.0f);
     scrollbar_.Reset();
     uibc_hovered_ = false;
     uibc_pressed_ = false;
@@ -457,6 +460,7 @@ void CastSubView::OnSubViewHidden() {
     }
 
     scroll_offset_y_ = 0.0f;
+    smooth_scroll_.Cancel(GetHost(), 0.0f);
     ArrangeBodyControls();
     Invalidate();
 }
@@ -498,7 +502,9 @@ void CastSubView::OnCastStateChanged(const CastSnapshot& snapshot) {
         CancelPinInput(subview_visible_);
     }
 
-    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
     ArrangeBodyControls();
 
     if (subview_visible_ && entered_pin_entry &&
@@ -747,7 +753,9 @@ void CastSubView::Arrange(const RectF& final_rect_dip) {
         body_viewport_->SetBounds(GetBodyViewportRectLocal());
     }
 
-    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
     ArrangeBodyControls();
 }
 
@@ -871,7 +879,7 @@ void CastSubView::OnPaint(const PaintContext& ctx) {
     const float title_x = kHorizontalPaddingDip + 34.0f;
     const float title_w = (std::max)(60.0f, local.Width() - title_x - kHorizontalPaddingDip - 36.0f);
     if (text_primary != nullptr) {
-        if (auto tl = ctx.brushes->CreateTextLayout(
+        if (auto tl = ctx.brushes->GetOrCreateTextLayout(
                 TrZhEn(L"投放", L"Cast"),
                 TextFormatRole::Body,
                 title_w,
@@ -964,7 +972,7 @@ void CastSubView::PaintBodyContent(const PaintContext& ctx) {
                 : std::wstring_view(snapshot_.active_device_name);
 
             if (text_primary != nullptr) {
-                if (auto tl = ctx.brushes->CreateTextLayout(
+                if (auto tl = ctx.brushes->GetOrCreateTextLayout(
                         dev_title, TextFormatRole::Body, text_w, 20.0f, true)) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, card_rc.top + 9.0f), tl.Get(), text_primary);
                 }
@@ -976,7 +984,7 @@ void CastSubView::PaintBodyContent(const PaintContext& ctx) {
                     ? accent_brush
                     : text_secondary;
             if (!sub_text.empty() && sub_br != nullptr) {
-                if (auto sl = ctx.brushes->CreateTextLayout(
+                if (auto sl = ctx.brushes->GetOrCreateTextLayout(
                         sub_text, TextFormatRole::Caption, text_w, 16.0f, true)) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, card_rc.top + 30.0f), sl.Get(), sub_br);
                 }
@@ -1024,7 +1032,7 @@ void CastSubView::PaintBodyContent(const PaintContext& ctx) {
                     const float lbl_x = uibc_rc.left + 6.0f;
                     const float lbl_w = (std::max)(40.0f, sw_rc.left - 8.0f - lbl_x);
                     if (text_primary != nullptr) {
-                        if (auto ul = ctx.brushes->CreateTextLayout(
+                        if (auto ul = ctx.brushes->GetOrCreateTextLayout(
                                 TrZhEn(L"允许鼠标、键盘和触控输入", L"Allow mouse, keyboard & touch input"),
                                 TextFormatRole::Caption,
                                 lbl_w,
@@ -1110,7 +1118,7 @@ void CastSubView::PaintBodyContent(const PaintContext& ctx) {
                 }
             } else if (snapshot_.ceremony_kind == CastCeremonyKind::PinEntry) {
                 if (text_secondary != nullptr) {
-                    if (auto pl = ctx.brushes->CreateTextLayout(
+                    if (auto pl = ctx.brushes->GetOrCreateTextLayout(
                             TrZhEn(L"请输入目标设备上显示的 PIN 码", L"Enter PIN shown on target display"),
                             TextFormatRole::Caption,
                             inner_w,
@@ -1176,7 +1184,7 @@ void CastSubView::PaintBodyContent(const PaintContext& ctx) {
         if (text_secondary != nullptr) {
             const float scan_w = snapshot_.is_scanning ? 76.0f : 0.0f;
             const float sec_w = (std::max)(80.0f, layout.card_width - scan_w - 4.0f);
-            if (auto hl = ctx.brushes->CreateTextLayout(
+            if (auto hl = ctx.brushes->GetOrCreateTextLayout(
                     TrZhEn(L"可用的无线显示器", L"Available wireless displays"),
                     TextFormatRole::Caption,
                     sec_w,
@@ -1281,7 +1289,7 @@ void CastSubView::PaintBodyContent(const PaintContext& ctx) {
                 ? TrZhEn(L"无线显示器", L"Wireless display")
                 : std::wstring_view(dev.display_name);
             if (text_primary != nullptr) {
-                if (auto tl = ctx.brushes->CreateTextLayout(
+                if (auto tl = ctx.brushes->GetOrCreateTextLayout(
                         title_sv, TextFormatRole::Body, text_w, 20.0f, true)) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 6.0f), tl.Get(), text_primary);
                 }
@@ -1290,7 +1298,7 @@ void CastSubView::PaintBodyContent(const PaintContext& ctx) {
             ID2D1SolidColorBrush* sub_br =
                 (dev.is_connected && accent_brush != nullptr) ? accent_brush : text_secondary;
             if (sub_br != nullptr) {
-                if (auto sl = ctx.brushes->CreateTextLayout(
+                if (auto sl = ctx.brushes->GetOrCreateTextLayout(
                         FormatDeviceSubtitle(dev), TextFormatRole::Caption, text_w, 16.0f, true)) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 26.0f), sl.Get(), sub_br);
                 }
@@ -1319,12 +1327,22 @@ void CastSubView::PaintBodyContent(const PaintContext& ctx) {
 void CastSubView::OnMouseWheel(MouseEvent& event) {
     const float max_scroll = GetMaxScrollY();
     if (max_scroll > 0.5f && std::abs(event.wheel_delta) > 0.01f) {
-        const float next = std::clamp(scroll_offset_y_ - event.wheel_delta * 36.0f, 0.0f, max_scroll);
-        if (std::abs(next - scroll_offset_y_) > 0.1f) {
-            scroll_offset_y_ = next;
-            ArrangeBodyControls();
-            Invalidate();
-        }
+        const float notch_dist = ui::SmoothScrollController::ComputeWheelNotchDistanceDip(
+            20.0f, GetBodyViewportRectLocal().Height());
+        smooth_scroll_.HandleWheel(
+            this,
+            scroll_offset_y_,
+            max_scroll,
+            event.wheel_delta,
+            notch_dist,
+            [this](float new_y) {
+                if (std::abs(new_y - scroll_offset_y_) > 0.05f) {
+                    scroll_offset_y_ = new_y;
+                    ArrangeBodyControls();
+                    Invalidate();
+                }
+            },
+            event.raw_wheel_delta);
         event.handled = true;
     }
 }

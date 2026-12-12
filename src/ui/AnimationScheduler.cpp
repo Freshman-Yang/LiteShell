@@ -1,4 +1,5 @@
 #include "os/pch.h"
+#include "os/system/PowerAndSession.h"
 #include "ui/AnimationScheduler.h"
 
 namespace liteshell::ui {
@@ -120,6 +121,10 @@ void AnimationScheduler::NotifyActiveStateIfChanged() {
     }
 }
 
+bool AnimationScheduler::AreUiAnimationsEnabled() noexcept {
+    return os::PowerAndSession::AreSystemUiAnimationsEnabled();
+}
+
 AnimationHandle AnimationScheduler::EnqueueTrack(
     float duration_ms,
     float delay_ms,
@@ -131,8 +136,30 @@ AnimationHandle AnimationScheduler::EnqueueTrack(
         return kInvalidAnimationHandle;
     }
 
+    // Power Saver / Reduced Motion / RDP: collapse pure visual transitions directly to final
+    // state with zero animation frames, while preserving explicit delay_ms timer semantics.
+    if (!AreUiAnimationsEnabled()) {
+        if (delay_ms <= 0.0f) {
+            duration_ms = 0.0f;
+        } else {
+            duration_ms = 0.001f;
+        }
+    }
+
     // Immediate completion if duration and delay are non-positive.
     if (duration_ms <= 0.0f && delay_ms <= 0.0f) {
+        // Defense-in-depth: prevent unbounded synchronous recursion if a caller's on_complete
+        // erroneously re-enqueues a 0ms animation loop (e.g. when Power Saver collapses tracks).
+        constexpr uint32_t kMaxImmediateCompleteDepth = 8;
+        if (immediate_complete_depth_ >= kMaxImmediateCompleteDepth) {
+            return kInvalidAnimationHandle;
+        }
+        ++immediate_complete_depth_;
+        struct DepthGuard {
+            uint32_t& depth;
+            ~DepthGuard() { --depth; }
+        } guard{immediate_complete_depth_};
+
         evaluate_fn(1.0f);
         if (on_complete) {
             on_complete(true);
@@ -258,6 +285,37 @@ AnimationHandle AnimationScheduler::StartColor(
             cb(LerpColor(from, to, eased_t));
         },
         std::move(on_complete));
+}
+
+AnimationHandle AnimationScheduler::StartTick(
+    TickCallback on_tick,
+    CompletionCallback on_complete,
+    uint64_t owner_tag) {
+    if (!on_tick) {
+        return kInvalidAnimationHandle;
+    }
+
+    const AnimationHandle handle = next_handle_++;
+    AnimationTrack track{};
+    track.handle = handle;
+    track.owner_tag = owner_tag;
+    track.elapsed_ms = 0.0f;
+    track.delay_ms = 0.0f;
+    track.duration_ms = 0.0f;
+    track.tick_fn = std::move(on_tick);
+    track.on_complete = std::move(on_complete);
+
+    if (is_ticking_) {
+        pending_additions_.push_back(std::move(track));
+    } else {
+        if (!HasActiveAnimations()) {
+            has_last_tick_time_ = false;
+        }
+        animations_.push_back(std::move(track));
+        NotifyActiveStateIfChanged();
+    }
+
+    return handle;
 }
 
 bool AnimationScheduler::Cancel(AnimationHandle handle, bool invoke_completion) {
@@ -417,6 +475,20 @@ bool AnimationScheduler::Tick(float delta_ms) {
 
     for (auto& track : animations_) {
         if (track.cancelled) {
+            continue;
+        }
+
+        if (track.tick_fn) {
+            track.elapsed_ms += delta_ms;
+            track.started = true;
+            const bool keep_running = track.tick_fn(delta_ms);
+            any_updated = true;
+            if (!keep_running && !track.cancelled) {
+                track.cancelled = true;
+                if (track.on_complete) {
+                    completed_callbacks.push_back(std::move(track.on_complete));
+                }
+            }
             continue;
         }
 

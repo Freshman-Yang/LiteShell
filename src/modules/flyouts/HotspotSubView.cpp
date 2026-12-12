@@ -54,6 +54,7 @@ public:
                 owner_->scroll_offset_y_,
                 &sb_changed)) {
             if (sb_changed) {
+                owner_->smooth_scroll_.Cancel(owner_->GetHost(), owner_->scroll_offset_y_);
                 owner_->ArrangeBodyControls();
                 Invalidate();
             }
@@ -84,6 +85,7 @@ public:
                     local.Height(),
                     event.local_pos_dip,
                     owner_->scroll_offset_y_)) {
+                owner_->smooth_scroll_.Cancel(owner_->GetHost(), owner_->scroll_offset_y_);
                 CaptureMouse();
                 owner_->ArrangeBodyControls();
                 Invalidate();
@@ -159,7 +161,9 @@ HotspotSubView::HotspotSubView() {
     ssid_edit_->SetOnTextChanged([this](InlineEditBox*, const std::wstring&) {
         if (is_editing_ && !validation_error_.empty()) {
             validation_error_.clear();
-            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+            const float max_scroll = GetMaxScrollY();
+            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+            smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
             ArrangeBodyControls();
             Invalidate();
         }
@@ -182,7 +186,9 @@ HotspotSubView::HotspotSubView() {
     password_edit_->SetOnTextChanged([this](InlineEditBox*, const std::wstring&) {
         if (is_editing_ && !validation_error_.empty()) {
             validation_error_.clear();
-            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+            const float max_scroll = GetMaxScrollY();
+            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+            smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
             ArrangeBodyControls();
             Invalidate();
         }
@@ -289,6 +295,7 @@ void HotspotSubView::Initialize(const ShellHostContext& ctx) {
 
 void HotspotSubView::OnSubViewShown() {
     scroll_offset_y_ = 0.0f;
+    smooth_scroll_.Cancel(GetHost(), 0.0f);
     scrollbar_.Reset();
     switch_hovered_ = false;
     switch_pressed_ = false;
@@ -316,6 +323,8 @@ void HotspotSubView::OnSubViewHidden() {
     }
     ExitEditMode(false);
     scroll_offset_y_ = 0.0f;
+    smooth_scroll_.Cancel(GetHost(), 0.0f);
+    scrollbar_.Reset();
     ArrangeBodyControls();
     Invalidate();
 }
@@ -336,7 +345,9 @@ void HotspotSubView::UpdateSnapshot(const RadioNetworkSnapshot& snapshot) {
         }
     }
 
-    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
     ArrangeBodyControls();
     Invalidate();
 }
@@ -520,6 +531,7 @@ void HotspotSubView::EnterEditMode() {
     editing_band_ = snapshot_.hotspot_band;
     validation_error_.clear();
     scroll_offset_y_ = 0.0f;
+    smooth_scroll_.Cancel(GetHost(), 0.0f);
 
     if (ssid_edit_) {
         ssid_edit_->CancelActiveImeComposition();
@@ -551,7 +563,9 @@ void HotspotSubView::ExitEditMode(bool restore_focus_to_self) {
     validation_error_.clear();
 
     if (was_editing) {
-        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+        const float max_scroll = GetMaxScrollY();
+        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+        smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
         ArrangeBodyControls();
         if (restore_focus_to_self && IsEffectivelyVisible()) {
             RequestFocus();
@@ -572,7 +586,9 @@ void HotspotSubView::SubmitEditSave() {
         validation_error_ = TrZhEnC(
             L"网络名称需为 1-32 字节（中文约 10 字内）",
             L"Name must be 1\u201332 UTF-8 bytes");
-        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+        const float max_scroll = GetMaxScrollY();
+        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+        smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
         ArrangeBodyControls();
         if (ssid_edit_ && ssid_edit_->IsVisible()) {
             ssid_edit_->RequestFocus();
@@ -585,7 +601,9 @@ void HotspotSubView::SubmitEditSave() {
         validation_error_ = TrZhEnC(
             L"密码需为 8-63 个英文/符号/数字字符",
             L"Password must be 8\u201363 ASCII characters");
-        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+        const float max_scroll = GetMaxScrollY();
+        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+        smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
         ArrangeBodyControls();
         if (password_edit_ && password_edit_->IsVisible()) {
             password_edit_->RequestFocus();
@@ -607,7 +625,9 @@ void HotspotSubView::SubmitEditSave() {
 
     is_editing_ = false;
     validation_error_.clear();
-    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
     ArrangeBodyControls();
 
     if (ctx_.radioService != nullptr) {
@@ -633,7 +653,9 @@ SizeF HotspotSubView::Measure(const SizeF& available_size_dip) {
 
 void HotspotSubView::Arrange(const RectF& final_rect_dip) {
     SetBounds(final_rect_dip);
-    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
 
     if (back_btn_) {
         back_btn_->Arrange(RectF::FromXYWH(
@@ -820,7 +842,7 @@ void HotspotSubView::OnPaint(const PaintContext& ctx) {
     const float title_x = kHorizontalPaddingDip + 34.0f;
     float title_measured_w = is_en ? 104.0f : 60.0f;
     if (text_primary != nullptr) {
-        if (auto tl = ctx.brushes->CreateTextLayout(
+        if (auto tl = ctx.brushes->GetOrCreateTextLayout(
                 Tr(StringId::QuickSettingsHotspot), TextFormatRole::Body, 130.0f, kHeaderHeightDip, true)) {
             DWRITE_TEXT_METRICS tm{};
             if (SUCCEEDED(tl->GetMetrics(&tm))) {
@@ -855,7 +877,7 @@ void HotspotSubView::OnPaint(const PaintContext& ctx) {
 
     if (!hdr_status.empty() && st_right > st_x + 12.0f) {
         if (ID2D1SolidColorBrush* st_br = mod_brush(hdr_status_role)) {
-            if (auto sl = ctx.brushes->CreateTextLayout(
+            if (auto sl = ctx.brushes->GetOrCreateTextLayout(
                     hdr_status, TextFormatRole::Caption, st_w, kHeaderHeightDip, true)) {
                 ctx.dc->DrawTextLayout(D2D1::Point2F(st_x, 0.0f), sl.Get(), st_br);
             }
@@ -917,7 +939,7 @@ void HotspotSubView::PaintBodyContent(const PaintContext& ctx) {
         if (!is_editing_) {
             // Card top bar caption
             if (text_secondary != nullptr) {
-                if (auto hdr_l = ctx.brushes->CreateTextLayout(
+                if (auto hdr_l = ctx.brushes->GetOrCreateTextLayout(
                         TrZhEn(L"网络属性", L"Properties"), TextFormatRole::Caption, 140.0f, 24.0f, true)) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, prop_top + 6.0f), hdr_l.Get(), text_secondary);
                 }
@@ -935,13 +957,13 @@ void HotspotSubView::PaintBodyContent(const PaintContext& ctx) {
                                    std::wstring_view val_text,
                                    TextFormatRole val_role) {
                 if (text_secondary != nullptr) {
-                    if (auto kl = ctx.brushes->CreateTextLayout(
+                    if (auto kl = ctx.brushes->GetOrCreateTextLayout(
                             key_label, TextFormatRole::Caption, 74.0f, 26.0f, true)) {
                         ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, row_y), kl.Get(), text_secondary);
                     }
                 }
                 if (text_primary != nullptr) {
-                    if (auto vl = ctx.brushes->CreateTextLayout(
+                    if (auto vl = ctx.brushes->GetOrCreateTextLayout(
                             val_text, val_role, val_w, 26.0f, true)) {
                         ctx.dc->DrawTextLayout(D2D1::Point2F(val_x, row_y), vl.Get(), text_primary);
                     }
@@ -982,7 +1004,7 @@ void HotspotSubView::PaintBodyContent(const PaintContext& ctx) {
             // Edit Mode field captions & inline validation message
             auto draw_field_label = [&](float y, std::wstring_view label) {
                 if (text_secondary != nullptr) {
-                    if (auto ll = ctx.brushes->CreateTextLayout(
+                    if (auto ll = ctx.brushes->GetOrCreateTextLayout(
                             label, TextFormatRole::Caption, inner_w, 18.0f, true)) {
                         ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, y), ll.Get(), text_secondary);
                     }
@@ -1001,7 +1023,7 @@ void HotspotSubView::PaintBodyContent(const PaintContext& ctx) {
 
             if (!validation_error_.empty()) {
                 if (ID2D1SolidColorBrush* err_br = mod_brush(ThemeBrushRole::Danger)) {
-                    if (auto el = ctx.brushes->CreateTextLayout(
+                    if (auto el = ctx.brushes->GetOrCreateTextLayout(
                             validation_error_, TextFormatRole::Caption, inner_w, 18.0f, true)) {
                         ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, prop_top + 174.0f), el.Get(), err_br);
                     }
@@ -1022,7 +1044,7 @@ void HotspotSubView::PaintBodyContent(const PaintContext& ctx) {
 
     if (sec2_top + kClientHeaderHeightDip >= -2.0f && sec2_top <= vp.Height() + 2.0f) {
         if (text_secondary != nullptr) {
-            if (auto hl = ctx.brushes->CreateTextLayout(
+            if (auto hl = ctx.brushes->GetOrCreateTextLayout(
                     TrZhEn(L"已连接设备", L"Connected devices"),
                     TextFormatRole::Caption,
                     200.0f,
@@ -1090,12 +1112,12 @@ void HotspotSubView::PaintBodyContent(const PaintContext& ctx) {
             const float tx = row_rc.left + 44.0f;
             const float tw = (std::max)(60.0f, row_rc.right - 12.0f - tx);
             if (text_primary != nullptr) {
-                if (auto nl = ctx.brushes->CreateTextLayout(title, TextFormatRole::Body, tw, 20.0f, true)) {
+                if (auto nl = ctx.brushes->GetOrCreateTextLayout(title, TextFormatRole::Body, tw, 20.0f, true)) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(tx, row_rc.top + 6.0f), nl.Get(), text_primary);
                 }
             }
             if (text_secondary != nullptr) {
-                if (auto sl = ctx.brushes->CreateTextLayout(subtitle, TextFormatRole::Caption, tw, 18.0f, true)) {
+                if (auto sl = ctx.brushes->GetOrCreateTextLayout(subtitle, TextFormatRole::Caption, tw, 18.0f, true)) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(tx, row_rc.top + 26.0f), sl.Get(), text_secondary);
                 }
             }
@@ -1211,12 +1233,22 @@ void HotspotSubView::OnMouseCaptureLost() {
 void HotspotSubView::OnMouseWheel(MouseEvent& event) {
     const float max_scroll = GetMaxScrollY();
     if (max_scroll > 0.5f && std::abs(event.wheel_delta) > 0.01f) {
-        const float next = std::clamp(scroll_offset_y_ - event.wheel_delta * 38.0f, 0.0f, max_scroll);
-        if (std::abs(next - scroll_offset_y_) > 0.1f) {
-            scroll_offset_y_ = next;
-            ArrangeBodyControls();
-            Invalidate();
-        }
+        const float notch_dist = ui::SmoothScrollController::ComputeWheelNotchDistanceDip(
+            20.0f, GetBodyViewportRectLocal().Height());
+        smooth_scroll_.HandleWheel(
+            this,
+            scroll_offset_y_,
+            max_scroll,
+            event.wheel_delta,
+            notch_dist,
+            [this](float new_y) {
+                if (std::abs(new_y - scroll_offset_y_) > 0.05f) {
+                    scroll_offset_y_ = new_y;
+                    ArrangeBodyControls();
+                    Invalidate();
+                }
+            },
+            event.raw_wheel_delta);
         event.handled = true;
     }
 }

@@ -98,6 +98,7 @@ struct MouseEvent {
     MouseButton button = MouseButton::None;
     KeyModifiers modifiers = KeyModifiers::None;
     float wheel_delta = 0.0f; // Normalized wheel notches (1.0f = +120 WHEEL_DELTA)
+    int16_t raw_wheel_delta = 0; // Raw Win32 GET_WHEEL_DELTA_WPARAM (120 = 1 discrete notch)
     bool is_horizontal_wheel = false;
     int32_t click_count = 1;
     bool handled = false;
@@ -159,6 +160,7 @@ struct IconLabelRenderParams {
     float icon_size_dip = 48.0f;
     float corner_radius_dip = 6.0f;
     uint32_t collapsed_max_lines = 2;
+    IDWriteTextFormat* pre_resolved_text_format = nullptr;
 };
 
 // ============================================================================
@@ -498,6 +500,9 @@ public:
     [[nodiscard]] TooltipOverlay* GetTooltipOverlay() const noexcept { return tooltip_.get(); }
     void SetInternalTooltipEnabled(bool enabled);
     [[nodiscard]] bool IsInternalTooltipEnabled() const noexcept { return tooltip_ != nullptr; }
+    void SetExternalFrameDriver(bool external) noexcept;
+    [[nodiscard]] bool HasExternalFrameDriver() const noexcept { return external_frame_driver_; }
+    [[nodiscard]] float GetEstimatedFrameIntervalMs() const noexcept { return smoothed_present_interval_ms_; }
     void DismissTooltipWithInvalidate(bool clear_suppression = false) noexcept;
     void SuppressTooltipWithInvalidate(Widget* target_widget, std::wstring text) noexcept;
     [[nodiscard]] bool HasActiveFrameWork() const noexcept;
@@ -551,6 +556,7 @@ public:
 private:
     inline static constexpr UINT_PTR kInternalFrameTimerId = 0x4C554956u; // 'LUIV'
     inline static constexpr UINT_PTR kInternalCaretTimerId = 0x4C554943u; // 'LUIC'
+    inline static constexpr UINT_PTR kInternalTooltipTimerId = 0x4C554954u; // 'LUIT'
 
     void UpdateHoveredWidget(Widget* new_hovered, const MouseEvent& base_event);
     bool DispatchMouseButtonDown(MouseButton button, PointF window_pos_dip, int32_t click_count);
@@ -558,8 +564,11 @@ private:
     void CancelMouseCaptureAndPress(bool release_os_capture) noexcept;
     void CancelSubtreeAnimations(Widget* subtree_root) noexcept;
     void SyncFrameTimerState(std::optional<bool> visibility_override = std::nullopt) noexcept;
+    void StopFramePacing(HWND target_hwnd) noexcept;
+    void StopTooltipDelayTimer(HWND target_hwnd) noexcept;
     void SyncCaretTimerState(std::optional<bool> visibility_override = std::nullopt) noexcept;
     [[nodiscard]] uint32_t QueryMonitorFrameIntervalMs() const noexcept;
+    [[nodiscard]] float QueryMonitorFramePeriodMs() const noexcept;
     void UpdateImeCandidateWindowPosition() noexcept;
     void ApplyWidgetCursor(Widget* target, PointF window_pos_dip) noexcept;
     void CollectFocusableWidgets(Widget* node, std::vector<Widget*>& out_list);
@@ -580,8 +589,12 @@ private:
     bool focus_from_keyboard_ = false;
 
     uint32_t active_pointer_id_ = 0;
+    bool external_frame_driver_ = false;
     bool internal_timer_running_ = false;
+    bool using_fallback_wm_timer_ = false;
+    bool tooltip_delay_timer_running_ = false;
     bool caret_timer_running_ = false;
+    std::shared_ptr<std::atomic<bool>> vsync_tick_pending_;
     bool in_render_pass_ = false;
     bool in_animation_tick_ = false;
     bool frame_dirty_rect_recorded_ = false;
@@ -591,6 +604,11 @@ private:
 
     std::chrono::steady_clock::time_point last_vsync_tick_time_{};
     bool has_last_vsync_tick_time_ = false;
+    std::chrono::steady_clock::time_point last_present_time_{};
+    bool has_last_present_time_ = false;
+    float smoothed_present_interval_ms_ = 16.667f;
+    std::chrono::steady_clock::time_point last_tooltip_timer_time_{};
+    bool has_last_tooltip_timer_time_ = false;
 
     AnimationScheduler animations_;
     std::unique_ptr<TooltipOverlay> tooltip_;

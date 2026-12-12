@@ -211,6 +211,9 @@ public:
     // Trims the shared AppIcon LRU Pool down to target_bytes (0 clears all app icon textures).
     void TrimAppIconPool(size_t target_bytes = 0) noexcept;
 
+    // Trims the SharedTypeIcon Pool down to target_bytes (0 clears all shared type textures).
+    void TrimSharedTypePool(size_t target_bytes = 0) noexcept;
+
     void SetDynamicPoolLimits(size_t max_items, size_t max_bytes) noexcept;
 
     [[nodiscard]] size_t GetPinnedCount() const noexcept;

@@ -422,6 +422,10 @@ struct ConfigReloadedEvent {
 
 struct SystemStatusChangedEvent {};
 
+struct PowerSaverPolicyChangedEvent {
+    bool thresholdChanged{false};
+};
+
 struct TabletPostureChangedEvent {
     bool isTabletPosture{false};
 };

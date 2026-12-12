@@ -4,6 +4,7 @@
 #include "core/bus/EventBus.h"
 #include "core/config/ConfigCenter.h"
 #include "ui/VirtualizedViewport.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/controls/ButtonControl.h"
 #include "ui/controls/ScrollBarControl.h"
 #include "shell_view/DesktopNamespaceModel.h"
@@ -181,6 +182,7 @@ public:
     void SetCustomOleDragHandler(CustomOleDragHandler cb);
 
     void OpenToolbarActionsMenu(const ui::PopupMenuPlacement& placement);
+    void CancelPendingIconRequests() noexcept;
 
     // Widget overrides
     [[nodiscard]] ui::Widget* HitTest(PointF window_pos_dip) override;
@@ -271,6 +273,10 @@ private:
         shift_range_active_ = false;
     }
     void RequestCoalescedIconRepaint();
+    [[nodiscard]] shell_view::IconExtractionRequest BuildIconExtractionRequest(
+        const DirectoryEntry& entry,
+        uint32_t dpi) const;
+    void PrefetchIconsForScrollTarget(float target_offset_y_dip, float direction_sign);
 
     std::shared_ptr<std::atomic<bool>> alive_token_;
     core::ConfigCenter* config_center_ = nullptr;
@@ -293,6 +299,7 @@ private:
     FileExplorerViewMode view_mode_ = FileExplorerViewMode::Details;
     FileManagerColumnsState columns_{};
     float horizontal_scroll_dip_ = 0.0f;
+    ui::SmoothScrollController h_smooth_scroll_;
 
     // Selection state keyed by deterministic id_hash (survives incremental refresh & re-sorting!)
     std::unordered_set<uint64_t> selected_id_hashes_;
@@ -306,10 +313,25 @@ private:
     size_t shift_range_lo_ = 0;
     size_t shift_range_hi_ = 0;
     bool icon_repaint_queued_ = false;
+    bool deferred_icon_fetch_during_scroll_ = false;
 
     // Scoped icon extraction cancellation token (bumped on directory/view-mode/large-scroll jump)
     std::shared_ptr<std::atomic<uint64_t>> icon_cancel_gen_ = std::make_shared<std::atomic<uint64_t>>(1);
     float last_icon_window_scroll_y_dip_ = 0.0f;
+    float last_prefetch_target_y_dip_ = -1.0f;
+    uint32_t last_paint_dpi_ = 96u;
+
+    // Per-viewport hot icon key cache (eliminates per-cell wstring alloc & path analysis at 180Hz)
+    struct CachedIconKeySlot {
+        uint64_t primary_key = 0;
+        uint64_t fallback_type_key = 0;
+        bool pure_shared_type = false;
+    };
+    uint64_t icon_key_cache_snap_gen_ = 0;
+    FileExplorerViewMode icon_key_cache_view_mode_ = FileExplorerViewMode::Details;
+    uint32_t icon_key_cache_dpi_ = 0;
+    std::unordered_map<uint64_t, CachedIconKeySlot> icon_key_cache_;
+    IDWriteTextFormat* frame_grid_label_format_ = nullptr;
 
     // Cached OLE drag source hashes for O(1) self-drop checking on DragOver
     bool ole_drag_hashes_valid_ = false;

@@ -330,7 +330,7 @@ void ButtonControl::OnPaint(const PaintContext& ctx) {
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 DWRITE_WORD_WRAPPING_NO_WRAP);
-            auto layout = ctx.brushes->CreateTextLayout(
+            auto layout = ctx.brushes->GetOrCreateTextLayout(
                 text_, fmt, content_rc.Width(), content_rc.Height(), true);
             if (layout && fg_brush != nullptr) {
                 ctx.dc->DrawTextLayout(
@@ -365,7 +365,7 @@ void ButtonControl::OnPaint(const PaintContext& ctx) {
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
                 DWRITE_WORD_WRAPPING_NO_WRAP);
-            auto layout = ctx.brushes->CreateTextLayout(
+            auto layout = ctx.brushes->GetOrCreateTextLayout(
                 text_, fmt, text_rc.Width(), text_rc.Height(), true);
             if (layout && fg_brush != nullptr) {
                 ctx.dc->DrawTextLayout(
@@ -391,7 +391,7 @@ void ButtonControl::OnPaint(const PaintContext& ctx) {
             content_rc.bottom,
         };
         if (!text_rc.IsEmpty()) {
-            auto layout = ctx.brushes->CreateTextLayout(
+            auto layout = ctx.brushes->GetOrCreateTextLayout(
                 text_, text_role_, text_rc.Width(), text_rc.Height(), true);
             if (layout && fg_brush != nullptr) {
                 ctx.dc->DrawTextLayout(

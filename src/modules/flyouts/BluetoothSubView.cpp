@@ -395,6 +395,7 @@ void BluetoothSubView::OnSubViewShown() {
     details_device_id_.clear();
     ClearCopiedFeedback(false);
     scroll_offset_y_ = 0.0f;
+    smooth_scroll_.Cancel(GetHost(), 0.0f);
     scrollbar_.Reset();
     hovered_action_.reset();
     pressed_action_.reset();
@@ -421,6 +422,8 @@ void BluetoothSubView::OnSubViewShown() {
 
 void BluetoothSubView::OnSubViewHidden() {
     subview_active_ = false;
+    smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+    scrollbar_.Reset();
     StopRefreshSpinAnimation();
     ClearCopiedFeedback(false);
 
@@ -525,7 +528,9 @@ void BluetoothSubView::UpdateSnapshot(const BluetoothSnapshot& snapshot) {
         switch_pressed_ = false;
     }
 
-    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
 
     const bool is_new_modal_request =
         modal_active && (snapshot_.pairing_prompt.request_id != active_modal_request_id_);
@@ -608,6 +613,10 @@ void BluetoothSubView::SyncRefreshSpinAnimation() {
 void BluetoothSubView::StartRefreshSpinRevolution() {
     WidgetHost* host = GetHost();
     if (host == nullptr) {
+        return;
+    }
+    if (!ui::AnimationScheduler::AreUiAnimationsEnabled()) {
+        StopRefreshSpinAnimation();
         return;
     }
 
@@ -1000,6 +1009,7 @@ void BluetoothSubView::SwitchViewMode(ViewMode mode, bool restore_focus) {
         details_device_id_.clear();
     }
     scroll_offset_y_ = 0.0f;
+    smooth_scroll_.Cancel(GetHost(), 0.0f);
     scrollbar_.Reset();
     hovered_action_.reset();
     pressed_action_.reset();
@@ -1446,7 +1456,9 @@ SizeF BluetoothSubView::Measure(const SizeF& available_size_dip) {
 
 void BluetoothSubView::Arrange(const RectF& final_rect_dip) {
     SetBounds(final_rect_dip);
-    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
 
     if (back_btn_) {
         back_btn_->Arrange(RectF::FromXYWH(
@@ -1573,6 +1585,7 @@ void BluetoothSubView::EnsureExpandedRowVisible() {
                 scroll_offset_y_ -= (vp.top - row_top_vis);
             }
             scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+            smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
             return;
         }
         content_y += h + kRowGapDip;
@@ -1934,8 +1947,8 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
 
         if (text_primary != nullptr) {
             auto nl = list_title_fmt != nullptr
-                ? ctx.brushes->CreateTextLayout(display_name, list_title_fmt, text_w, 22.0f, true)
-                : ctx.brushes->CreateTextLayout(display_name, TextFormatRole::Body, text_w, 22.0f, true);
+                ? ctx.brushes->GetOrCreateTextLayout(display_name, list_title_fmt, text_w, 22.0f, true)
+                : ctx.brushes->GetOrCreateTextLayout(display_name, TextFormatRole::Body, text_w, 22.0f, true);
             if (nl) {
                 ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 7.0f), nl.Get(), text_primary);
             }
@@ -1963,8 +1976,8 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
                 : text_secondary;
         if (sub_br != nullptr) {
             auto sl = list_sub_fmt != nullptr
-                ? ctx.brushes->CreateTextLayout(sub_str, list_sub_fmt, text_w, 18.0f, true)
-                : ctx.brushes->CreateTextLayout(sub_str, TextFormatRole::Caption, text_w, 18.0f, true);
+                ? ctx.brushes->GetOrCreateTextLayout(sub_str, list_sub_fmt, text_w, 18.0f, true)
+                : ctx.brushes->GetOrCreateTextLayout(sub_str, TextFormatRole::Caption, text_w, 18.0f, true);
             if (sl) {
                 ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 31.0f), sl.Get(), sub_br);
             }
@@ -1988,7 +2001,7 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
                     std::format(L"{} {}%", ResolveBatteryRoleShortLabel(b), bpct);
 
                 float text_w_chip = 42.0f;
-                auto chip_layout = ctx.brushes->CreateTextLayout(
+                auto chip_layout = ctx.brushes->GetOrCreateTextLayout(
                     chip_text, TextFormatRole::Caption, 110.0f, chip_h, true);
                 if (chip_layout) {
                     DWRITE_TEXT_METRICS tm{};
@@ -2001,7 +2014,7 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
                     const size_t rem = dev.batteries.size() - bi;
                     const std::wstring more_str = std::format(L"+{}", rem);
                     if (max_x - chip_x >= 26.0f && text_secondary != nullptr) {
-                        if (auto ml = ctx.brushes->CreateTextLayout(
+                        if (auto ml = ctx.brushes->GetOrCreateTextLayout(
                                 more_str, TextFormatRole::Caption, max_x - chip_x, chip_h, false)) {
                             ctx.dc->DrawTextLayout(D2D1::Point2F(chip_x + 2.0f, strip_y), ml.Get(), text_secondary);
                         }
@@ -2252,8 +2265,8 @@ void BluetoothSubView::PaintDeviceDetailsBody(const PaintContext& ctx, const Rec
                 : std::wstring_view(dev->name);
             if (text_primary != nullptr) {
                 auto name_l = list_title_fmt != nullptr
-                    ? ctx.brushes->CreateTextLayout(display_name, list_title_fmt, text_w, 22.0f, true)
-                    : ctx.brushes->CreateTextLayout(display_name, TextFormatRole::Body, text_w, 22.0f, true);
+                    ? ctx.brushes->GetOrCreateTextLayout(display_name, list_title_fmt, text_w, 22.0f, true)
+                    : ctx.brushes->GetOrCreateTextLayout(display_name, TextFormatRole::Body, text_w, 22.0f, true);
                 if (name_l) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, card_rc.top + 7.0f), name_l.Get(), text_primary);
                 }
@@ -2267,8 +2280,8 @@ void BluetoothSubView::PaintDeviceDetailsBody(const PaintContext& ctx, const Rec
                 : text_secondary;
             if (sub_br != nullptr) {
                 auto sub_l = list_sub_fmt != nullptr
-                    ? ctx.brushes->CreateTextLayout(status_sub, list_sub_fmt, text_w, 18.0f, true)
-                    : ctx.brushes->CreateTextLayout(status_sub, TextFormatRole::Caption, text_w, 18.0f, true);
+                    ? ctx.brushes->GetOrCreateTextLayout(status_sub, list_sub_fmt, text_w, 18.0f, true)
+                    : ctx.brushes->GetOrCreateTextLayout(status_sub, TextFormatRole::Caption, text_w, 18.0f, true);
                 if (sub_l) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, card_rc.top + 31.0f), sub_l.Get(), sub_br);
                 }
@@ -2324,7 +2337,7 @@ void BluetoothSubView::PaintDeviceDetailsBody(const PaintContext& ctx, const Rec
             const float text_w = (std::max)(60.0f, row_rc.right - right_reserve - text_x);
 
             if (text_secondary != nullptr) {
-                if (auto lbl_l = ctx.brushes->CreateTextLayout(
+                if (auto lbl_l = ctx.brushes->GetOrCreateTextLayout(
                         rows[i].label, TextFormatRole::Caption, text_w, 16.0f, true)) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 5.0f), lbl_l.Get(), text_secondary);
                 }
@@ -2332,8 +2345,8 @@ void BluetoothSubView::PaintDeviceDetailsBody(const PaintContext& ctx, const Rec
 
             if (text_primary != nullptr) {
                 auto val_l = detail_val_fmt != nullptr
-                    ? ctx.brushes->CreateTextLayout(rows[i].value, detail_val_fmt, text_w, 19.0f, true)
-                    : ctx.brushes->CreateTextLayout(rows[i].value, TextFormatRole::Body, text_w, 19.0f, true);
+                    ? ctx.brushes->GetOrCreateTextLayout(rows[i].value, detail_val_fmt, text_w, 19.0f, true)
+                    : ctx.brushes->GetOrCreateTextLayout(rows[i].value, TextFormatRole::Body, text_w, 19.0f, true);
                 if (val_l) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 21.0f), val_l.Get(), text_primary);
                 }
@@ -2523,6 +2536,7 @@ void BluetoothSubView::OnMouseMove(MouseEvent& event) {
             scroll_offset_y_,
             &sb_changed)) {
         if (sb_changed) {
+            smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
             Invalidate();
         }
         event.handled = true;
@@ -2598,6 +2612,7 @@ void BluetoothSubView::OnMouseDown(MouseEvent& event) {
                 vp.Height(),
                 event.local_pos_dip,
                 scroll_offset_y_)) {
+            smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
             confirming_unpair_id_.clear();
             pressed_action_.reset();
             pressed_index_.reset();
@@ -2781,7 +2796,9 @@ void BluetoothSubView::OnMouseUp(MouseEvent& event) {
                                 selected_device_id_.clear();
                             }
                             ctx_.bluetoothService->UnpairDeviceAsync(target_id);
-                            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+                            const float max_scroll = GetMaxScrollY();
+                            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+                            smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
                         }
                     }
                 }
@@ -2818,7 +2835,9 @@ void BluetoothSubView::OnMouseUp(MouseEvent& event) {
                 } else {
                     selected_device_id_ = dev.id;
                 }
-                scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+                const float max_scroll = GetMaxScrollY();
+                scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+                smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
                 EnsureExpandedRowVisible();
             }
         }
@@ -2840,12 +2859,23 @@ void BluetoothSubView::OnMouseWheel(MouseEvent& event) {
     }
     const float max_scroll = GetMaxScrollY();
     if (max_scroll > 0.5f && std::abs(event.wheel_delta) > 0.01f) {
-        const float next = std::clamp(scroll_offset_y_ - event.wheel_delta * 38.0f, 0.0f, max_scroll);
-        if (std::abs(next - scroll_offset_y_) > 0.1f) {
-            scroll_offset_y_ = next;
-            RefreshHoverState(event.local_pos_dip);
-            dirty = true;
-        }
+        const PointF cursor_pt = event.local_pos_dip;
+        const float notch_dist = ui::SmoothScrollController::ComputeWheelNotchDistanceDip(
+            20.0f, GetListViewportRectLocal().Height());
+        smooth_scroll_.HandleWheel(
+            this,
+            scroll_offset_y_,
+            max_scroll,
+            event.wheel_delta,
+            notch_dist,
+            [this, cursor_pt](float new_y) {
+                if (std::abs(new_y - scroll_offset_y_) > 0.05f) {
+                    scroll_offset_y_ = new_y;
+                    RefreshHoverState(cursor_pt);
+                    Invalidate();
+                }
+            },
+            event.raw_wheel_delta);
         event.handled = true;
     }
     if (dirty) {
@@ -2926,8 +2956,10 @@ void BluetoothSubView::OnKeyDown(KeyEvent& event) {
         }
         if (row_top + row_h > vp.bottom) {
             scroll_offset_y_ = std::clamp(scroll_offset_y_ + (row_top + row_h - vp.bottom), 0.0f, GetMaxScrollY());
+            smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
         } else if (row_top < vp.top) {
             scroll_offset_y_ = std::clamp(scroll_offset_y_ - (vp.top - row_top), 0.0f, GetMaxScrollY());
+            smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
         }
         Invalidate();
         event.handled = true;
@@ -2954,7 +2986,9 @@ void BluetoothSubView::OnKeyDown(KeyEvent& event) {
             }
         } else {
             selected_device_id_ = dev.id;
-            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+            const float max_scroll = GetMaxScrollY();
+            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+            smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
             EnsureExpandedRowVisible();
         }
         Invalidate();

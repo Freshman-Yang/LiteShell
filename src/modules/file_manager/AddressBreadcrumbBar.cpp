@@ -361,7 +361,7 @@ private:
 
         const float text_x = icon_rc.right + 8.0f;
         const float text_w = (std::max)(8.0f, item_rc.right - 8.0f - text_x);
-        auto layout = ctx.brushes->CreateTextLayout(
+        auto layout = ctx.brushes->GetOrCreateTextLayout(
             items_[idx].first,
             TextFormatRole::Body,
             text_w,
@@ -1431,7 +1431,7 @@ void AddressBreadcrumbBar::Arrange(const RectF& final_rect_dip) {
         const std::wstring& text = btn->GetText();
         float text_w = 0.0f;
         if (brushes != nullptr && !text.empty()) {
-            auto layout = brushes->CreateTextLayout(
+            auto layout = brushes->GetOrCreateTextLayout(
                 text,
                 btn->GetTextFormatRole(),
                 600.0f,
@@ -1590,7 +1590,7 @@ void AddressBreadcrumbBar::RebuildSegmentLayout(BrushAndFontCache* brushes) {
     for (size_t i = 0; i < n; ++i) {
         float text_w = 0.0f;
         if (brushes != nullptr) {
-            auto layout = brushes->CreateTextLayout(
+            auto layout = brushes->GetOrCreateTextLayout(
                 segments_[i].label,
                 TextFormatRole::Body,
                 400.0f,
@@ -1855,7 +1855,7 @@ void AddressBreadcrumbBar::OnPaint(const ui::PaintContext& ctx) {
         }
 
         const bool is_last = (i + 1 == segments_.size());
-        auto layout = ctx.brushes->CreateTextLayout(
+        auto layout = ctx.brushes->GetOrCreateTextLayout(
             seg.label,
             TextFormatRole::Body,
             (std::max)(8.0f, seg.capsule_rect_local.Width() - 14.0f),
@@ -1870,7 +1870,7 @@ void AddressBreadcrumbBar::OnPaint(const ui::PaintContext& ctx) {
                     D2D1::Point2F(seg.capsule_rect_local.left + 8.0f, seg.capsule_rect_local.top),
                     layout.Get(),
                     txt_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             }
         }
 

@@ -2,6 +2,7 @@
 
 #include "os/pch.h"
 #include "core/bus/IShellModule.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/Widget.h"
 #include "ui/controls/ButtonControl.h"
 
@@ -75,6 +76,7 @@ private:
 
     std::optional<size_t> hovered_index_;
     std::optional<size_t> pressed_index_;
+    ui::SmoothScrollController smooth_scroll_;
     float scroll_offset_y_ = 0.0f;
 
     std::shared_ptr<ButtonControl> back_btn_;

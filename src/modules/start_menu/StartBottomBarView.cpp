@@ -515,7 +515,7 @@ void StartBottomBarView::OnPaint(const PaintContext& ctx) {
                 avatar_bmp,
                 D2D1::RectF(avatar_rc.left, avatar_rc.top, avatar_rc.right, avatar_rc.bottom),
                 ctx.accumulated_opacity,
-                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                D2D1_INTERPOLATION_MODE_LINEAR);
             ColorRgba ring_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderSubtle);
             ring_col.a *= ctx.accumulated_opacity;
             if (auto* ring_br = ctx.brushes->GetOrCreateSolidBrush(ring_col)) {

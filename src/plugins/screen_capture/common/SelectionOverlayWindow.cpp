@@ -783,7 +783,7 @@ struct SelectionOverlayWindow::Impl {
                                             close_icon_format.Get(),
                                             ToD2DRectF(rc),
                                             br,
-                                            D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                            D2D1_DRAW_TEXT_OPTIONS_NONE);
                                     }
                                 }
                             } else if (label_format && !item.label.empty()) {

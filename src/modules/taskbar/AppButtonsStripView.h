@@ -1,6 +1,7 @@
 #pragma once
 
 #include "os/pch.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/Widget.h"
 #include "TaskbarTooltipPopup.h"
 #include "WindowTracker.h"
@@ -245,8 +246,7 @@ private:
     float total_slots_content_width_dip_ = 0.0f;
     float max_scroll_offset_x_dip_ = 0.0f;
     float scroll_offset_x_dip_ = 0.0f;
-    float target_scroll_offset_x_dip_ = 0.0f;
-    ui::AnimationHandle scroll_anim_handle_ = ui::kInvalidAnimationHandle;
+    ui::SmoothScrollController smooth_scroll_;
 
     // Hover & Press state
     bool start_hovered_ = false;

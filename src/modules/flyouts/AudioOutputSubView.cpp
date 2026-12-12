@@ -70,6 +70,7 @@ public:
                 owner_->scroll_offset_y_,
                 &changed);
             if (changed) {
+                owner_->smooth_scroll_.Cancel(owner_->GetHost(), owner_->scroll_offset_y_);
                 owner_->LayoutSessionSliders();
                 Invalidate();
             }
@@ -119,6 +120,7 @@ public:
                 vp.Height(),
                 event.local_pos_dip,
                 owner_->scroll_offset_y_)) {
+            owner_->smooth_scroll_.Cancel(owner_->GetHost(), owner_->scroll_offset_y_);
             owner_->pressed_hit_.reset();
             owner_->hovered_hit_.reset();
             CaptureMouse();
@@ -187,7 +189,7 @@ public:
 
     void OnMouseWheel(MouseEvent& event) override {
         if (owner_ != nullptr && std::abs(event.wheel_delta) > 0.01f) {
-            owner_->ScrollByWheelDelta(event.wheel_delta, event.local_pos_dip);
+            owner_->ScrollByWheelDelta(event.wheel_delta, event.raw_wheel_delta, event.local_pos_dip);
             event.handled = true;
         }
     }
@@ -335,7 +337,9 @@ void AudioOutputSubView::SetDevices(const std::vector<AudioDeviceInfo>& devices)
         pressed_hit_.reset();
     }
     SyncOutputSliderVisuals();
-    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
     LayoutSessionSliders();
     NotifyContentHeightChangedIfNeeded();
     Invalidate();
@@ -366,7 +370,9 @@ void AudioOutputSubView::SetOutputState(
     }
 
     SyncOutputSliderVisuals();
-    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
     LayoutSessionSliders();
     NotifyContentHeightChangedIfNeeded();
     Invalidate();
@@ -397,7 +403,9 @@ void AudioOutputSubView::SetCaptureState(
     }
 
     SyncMicSliderVisuals();
-    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
     LayoutSessionSliders();
     NotifyContentHeightChangedIfNeeded();
     Invalidate();
@@ -445,7 +453,9 @@ void AudioOutputSubView::SetAppSessions(const std::vector<AudioAppSessionInfo>& 
     }
 
     SyncSessionSliders();
-    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
     LayoutSessionSliders();
     NotifyContentHeightChangedIfNeeded();
     Invalidate();
@@ -530,6 +540,7 @@ void AudioOutputSubView::RefreshAllFromService() {
 
 void AudioOutputSubView::OnSubViewShown() {
     scroll_offset_y_ = 0.0f;
+    smooth_scroll_.Cancel(GetHost(), 0.0f);
     hovered_hit_.reset();
     pressed_hit_.reset();
     scrollbar_.Reset();
@@ -548,6 +559,7 @@ void AudioOutputSubView::OnSubViewShown() {
 }
 
 void AudioOutputSubView::OnSubViewHidden() {
+    smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
     scrollbar_.Reset();
     smoothed_output_peak_ = 0.0f;
     smoothed_capture_peak_ = 0.0f;
@@ -1071,7 +1083,9 @@ void AudioOutputSubView::Arrange(const RectF& final_rect_dip) {
         scroll_viewport_->Arrange(RectF::FromXYWH(0.0f, vp_top, width, vp_h));
     }
 
-    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
     LayoutSessionSliders();
 }
 
@@ -1100,7 +1114,7 @@ void AudioOutputSubView::OnPaint(const PaintContext& ctx) {
     const float right_reserve = kHorizontalPaddingDip + 34.0f;
     const float title_w = (std::max)(60.0f, local.Width() - title_x - right_reserve);
     if (text_primary != nullptr) {
-        if (auto title_layout = ctx.brushes->CreateTextLayout(
+        if (auto title_layout = ctx.brushes->GetOrCreateTextLayout(
                 TrZhEnC(L"音频与音量合成", L"Sound & volume mixer"),
                 TextFormatRole::Body,
                 title_w,
@@ -1189,7 +1203,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
     // ------------------------------------------------------------------------
     const float dev_cap_y = m.devices_caption_y - scroll_offset_y_;
     if (text_secondary != nullptr && dev_cap_y + kSectionCaptionHeightDip >= 0.0f && dev_cap_y <= vp.bottom) {
-        if (auto cap_layout = ctx.brushes->CreateTextLayout(
+        if (auto cap_layout = ctx.brushes->GetOrCreateTextLayout(
                 TrZhEnC(L"输出设备", L"Output device"),
                 caption_fmt,
                 content_w,
@@ -1204,7 +1218,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
         const RectF empty_rc = RectF::FromXYWH(content_x, empty_y, content_w, kRowHeightDip);
         if (empty_rc.bottom >= -2.0f && empty_rc.top <= vp.bottom + 2.0f) {
             if (text_secondary != nullptr) {
-                if (auto empty_layout = ctx.brushes->CreateTextLayout(
+                if (auto empty_layout = ctx.brushes->GetOrCreateTextLayout(
                         TrZhEnC(L"未检测到可用的音频输出设备", L"No audio output devices found"),
                         empty_fmt,
                         content_w - 16.0f,
@@ -1249,7 +1263,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
             const float text_left = icon_rc.right + 8.0f;
             const float text_right = row_rc.right - (dev.is_default ? 32.0f : 10.0f);
             if (text_primary != nullptr && text_right > text_left) {
-                if (auto name_layout = ctx.brushes->CreateTextLayout(
+                if (auto name_layout = ctx.brushes->GetOrCreateTextLayout(
                         dev.friendly_name,
                         label_fmt,
                         text_right - text_left,
@@ -1277,7 +1291,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
         if (text_secondary != nullptr &&
             cap_caption_y + kSectionCaptionHeightDip >= 0.0f &&
             cap_caption_y <= vp.bottom) {
-            if (auto cap_layout = ctx.brushes->CreateTextLayout(
+            if (auto cap_layout = ctx.brushes->GetOrCreateTextLayout(
                     TrZhEn(L"输入设备（麦克风）", L"Input device (Microphone)"),
                     caption_fmt,
                     content_w,
@@ -1324,7 +1338,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
             const float text_left = icon_rc.right + 8.0f;
             const float text_right = row_rc.right - (dev.is_default ? 32.0f : 10.0f);
             if (text_primary != nullptr && text_right > text_left) {
-                if (auto name_layout = ctx.brushes->CreateTextLayout(
+                if (auto name_layout = ctx.brushes->GetOrCreateTextLayout(
                         dev.friendly_name,
                         label_fmt,
                         text_right - text_left,
@@ -1349,7 +1363,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
     // ------------------------------------------------------------------------
     const float app_cap_y = m.apps_caption_y - scroll_offset_y_;
     if (text_secondary != nullptr && app_cap_y + kSectionCaptionHeightDip >= 0.0f && app_cap_y <= vp.bottom) {
-        if (auto cap_layout = ctx.brushes->CreateTextLayout(
+        if (auto cap_layout = ctx.brushes->GetOrCreateTextLayout(
                 TrZhEnC(L"应用音量合成器", L"App volume mixer"),
                 caption_fmt,
                 (std::max)(40.0f, content_w - 28.0f),
@@ -1364,7 +1378,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
         const RectF empty_rc = RectF::FromXYWH(content_x, empty_y, content_w, kAppCardHeightDip);
         if (empty_rc.bottom >= -2.0f && empty_rc.top <= vp.bottom + 2.0f) {
             if (text_secondary != nullptr) {
-                if (auto empty_layout = ctx.brushes->CreateTextLayout(
+                if (auto empty_layout = ctx.brushes->GetOrCreateTextLayout(
                         TrZhEnC(L"当前没有发声的应用", L"No active audio apps"),
                         empty_fmt,
                         empty_rc.Width() - 16.0f,
@@ -1431,7 +1445,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
             : (session.is_active ? 22.0f : 10.0f);
         const float name_right = card_rc.right - right_reserve;
         if (text_primary != nullptr && name_right > name_x) {
-            if (auto name_layout = ctx.brushes->CreateTextLayout(
+            if (auto name_layout = ctx.brushes->GetOrCreateTextLayout(
                     session.display_name,
                     label_fmt,
                     name_right - name_x,
@@ -1531,7 +1545,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
                 const float lbl_x = glyph_rc.right + 5.0f;
                 const float lbl_w = 48.0f;
                 if (text_secondary != nullptr) {
-                    if (auto lbl_layout = ctx.brushes->CreateTextLayout(
+                    if (auto lbl_layout = ctx.brushes->GetOrCreateTextLayout(
                             row_label,
                             caption_fmt,
                             lbl_w,
@@ -1552,7 +1566,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
                     ? accent_brush
                     : text_primary;
                 if (val_br != nullptr && pill_fmt != nullptr) {
-                    if (auto val_layout = ctx.brushes->CreateTextLayout(
+                    if (auto val_layout = ctx.brushes->GetOrCreateTextLayout(
                             dev_name,
                             pill_fmt,
                             val_w,
@@ -1636,7 +1650,9 @@ void AudioOutputSubView::HandleViewportHitClicked(ViewportHit hit) {
             NotifyContentHeightChangedIfNeeded();
             EnsureAppCardVisible(hit.index);
         }
-        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+        const float max_scroll = GetMaxScrollY();
+        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+        smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
         LayoutSessionSliders();
         Invalidate();
         return;
@@ -1934,21 +1950,32 @@ void AudioOutputSubView::HandleSessionMuteToggled(
 
 void AudioOutputSubView::ScrollByWheelDelta(
     float wheel_delta,
+    int16_t raw_wheel_delta,
     std::optional<PointF> viewport_cursor_pt) {
     const float max_scroll = GetMaxScrollY();
     if (max_scroll <= 0.5f || std::abs(wheel_delta) <= 0.01f) {
         return;
     }
 
-    const float next = std::clamp(scroll_offset_y_ - wheel_delta * 34.0f, 0.0f, max_scroll);
-    if (std::abs(next - scroll_offset_y_) > 0.1f) {
-        scroll_offset_y_ = next;
-        LayoutSessionSliders();
-        if (viewport_cursor_pt.has_value()) {
-            hovered_hit_ = HitTestViewport(*viewport_cursor_pt);
-        }
-        Invalidate();
-    }
+    const float notch_dist = ui::SmoothScrollController::ComputeWheelNotchDistanceDip(
+        20.0f, GetViewportHeightDip());
+    smooth_scroll_.HandleWheel(
+        this,
+        scroll_offset_y_,
+        max_scroll,
+        wheel_delta,
+        notch_dist,
+        [this, viewport_cursor_pt](float new_y) {
+            if (std::abs(new_y - scroll_offset_y_) > 0.05f) {
+                scroll_offset_y_ = new_y;
+                LayoutSessionSliders();
+                if (viewport_cursor_pt.has_value()) {
+                    hovered_hit_ = HitTestViewport(*viewport_cursor_pt);
+                }
+                Invalidate();
+            }
+        },
+        raw_wheel_delta);
 }
 
 void AudioOutputSubView::EnsureDeviceRowVisible(ViewportHit hit) {
@@ -1980,6 +2007,7 @@ void AudioOutputSubView::EnsureDeviceRowVisible(ViewportHit hit) {
     next_scroll = std::clamp(next_scroll, 0.0f, GetMaxScrollY());
     if (std::abs(next_scroll - scroll_offset_y_) > 0.1f) {
         scroll_offset_y_ = next_scroll;
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
         LayoutSessionSliders();
     }
 }
@@ -2005,13 +2033,14 @@ void AudioOutputSubView::EnsureAppCardVisible(size_t session_index) {
     next_scroll = std::clamp(next_scroll, 0.0f, GetMaxScrollY());
     if (std::abs(next_scroll - scroll_offset_y_) > 0.1f) {
         scroll_offset_y_ = next_scroll;
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
     }
 }
 
 void AudioOutputSubView::OnMouseWheel(MouseEvent& event) {
     const float max_scroll = GetMaxScrollY();
     if (max_scroll > 0.5f && std::abs(event.wheel_delta) > 0.01f) {
-        ScrollByWheelDelta(event.wheel_delta, std::nullopt);
+        ScrollByWheelDelta(event.wheel_delta, event.raw_wheel_delta, std::nullopt);
         event.handled = true;
     }
 }

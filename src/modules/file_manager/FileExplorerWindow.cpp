@@ -227,14 +227,21 @@ public:
                 }
                 const bool is_en = (I18n::GetLanguage() == Language::EnUS);
                 const std::wstring hint = is_en ? L"Select a file to preview" : ZhUiC(L"选择一个文件以预览");
-                auto layout = ctx.brushes->CreateTextLayout(
+                auto* center_caption_fmt = ctx.brushes->GetOrCreateTextFormat(
+                    L"Segoe UI Variable Text",
+                    12.0f,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    DWRITE_WORD_WRAPPING_NO_WRAP);
+                auto layout = ctx.brushes->GetOrCreateTextLayout(
                     hint,
-                    TextFormatRole::Caption,
+                    center_caption_fmt,
                     (std::max)(40.0f, prc.Width() - 24.0f),
                     32.0f,
                     true);
                 if (layout) {
-                    layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                     if (auto* sec = ctx.brushes->GetBrush(ThemeBrushRole::TextSecondary)) {
                         ctx.dc->DrawTextLayout(
                             D2D1::Point2F(prc.left + 12.0f, prc.Center().y - 16.0f),
@@ -265,7 +272,7 @@ public:
             if (!owner_->status_bar_left_text_.empty()) {
                 const float max_w = (std::max)(0.0f, sb_rc.Width() - 128.0f);
                 if (max_w > 16.0f) {
-                    auto layout = ctx.brushes->CreateTextLayout(
+                    auto layout = ctx.brushes->GetOrCreateTextLayout(
                         owner_->status_bar_left_text_,
                         TextFormatRole::Caption,
                         max_w,
@@ -2667,6 +2674,9 @@ void FileExplorerWindow::SetCustomCenterViewWidget(const ui::Widget::Ptr& custom
     }
     custom_center_view_ = custom_view;
     if (custom_center_view_) {
+        if (file_list_viewport_) {
+            file_list_viewport_->CancelPendingIconRequests();
+        }
         custom_center_view_->SetVisible(true);
         if (root_widget_) {
             root_widget_->AddChild(custom_center_view_);
@@ -3771,10 +3781,11 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
         }
         if (GetHwnd() != nullptr && ::IsWindow(GetHwnd()) && surface_.IsValid() &&
             surface_.HasDirtyRegion()) {
-            const bool pure_hover_move =
-                (msg == WM_MOUSEMOVE) &&
-                ((wparam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0);
-            if (!pure_hover_move) {
+            const bool defer_to_wm_paint =
+                ((msg == WM_MOUSEMOVE) &&
+                 ((wparam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0)) ||
+                (msg == WM_TIMER);
+            if (!defer_to_wm_paint) {
                 RenderFrame();
             }
         }

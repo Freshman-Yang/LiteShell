@@ -112,7 +112,9 @@ WifiSubView::WifiSubView() {
         if (!local_error_ssid_.empty() || !local_error_message_.empty()) {
             local_error_ssid_.clear();
             local_error_message_.clear();
-            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+            const float max_scroll = GetMaxScrollY();
+            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+            smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
             ArrangeInlineControls();
             Invalidate();
         }
@@ -153,7 +155,9 @@ WifiSubView::WifiSubView() {
         if (!local_error_ssid_.empty() || !local_error_message_.empty()) {
             local_error_ssid_.clear();
             local_error_message_.clear();
-            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+            const float max_scroll = GetMaxScrollY();
+            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+            smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
             ArrangeInlineControls();
             Invalidate();
         }
@@ -316,6 +320,7 @@ void WifiSubView::OnSubViewShown() {
 void WifiSubView::SwitchViewMode(ViewMode mode, bool restore_focus) {
     view_mode_ = mode;
     scroll_offset_y_ = 0.0f;
+    smooth_scroll_.Cancel(GetHost(), 0.0f);
     scrollbar_.Reset();
     hovered_index_.reset();
     pressed_index_.reset();
@@ -539,7 +544,9 @@ void WifiSubView::CollapseSelection() {
         password_edit_->SetPasswordMode(true);
     }
 
-    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
     ArrangeInlineControls();
     Invalidate();
 }
@@ -664,7 +671,9 @@ void WifiSubView::UpdateSnapshot(const RadioNetworkSnapshot& snapshot) {
     if (ensure_selected_visible) {
         EnsureSelectedRowVisible();
     } else {
-        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+        const float max_scroll = GetMaxScrollY();
+        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+        smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
     }
     ArrangeInlineControls();
     if (focus_secondary_box && secondary_edit_ && secondary_edit_->IsVisible() && secondary_edit_->IsEnabled()) {
@@ -1064,6 +1073,7 @@ void WifiSubView::EnsureSelectedRowVisible() noexcept {
         scroll_offset_y_ -= ((vp.top + 4.0f) - adjusted_top);
     }
     scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
 }
 
 float WifiSubView::GetDetailRowsStartOffsetInContent() const noexcept {
@@ -1234,7 +1244,9 @@ SizeF WifiSubView::Measure(const SizeF& available_size_dip) {
 
 void WifiSubView::Arrange(const RectF& final_rect_dip) {
     SetBounds(final_rect_dip);
-    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
     UpdateModeChrome();
     ArrangeHeaderAndFooter();
     ArrangeInlineControls();
@@ -1502,7 +1514,9 @@ void WifiSubView::HandlePrimaryActionClicked() {
             const std::wstring profile_name = it->profile_name;
             ctx_.radioService->ForgetWifiNetworkAsync(profile_name);
             selected_known_profile_.clear();
-            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+            const float max_scroll = GetMaxScrollY();
+            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+            smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
             ArrangeInlineControls();
             Invalidate();
         }
@@ -1578,7 +1592,9 @@ void WifiSubView::SubmitHiddenNetworkConnect() {
     local_error_ssid_.clear();
     local_error_message_.clear();
     hidden_connecting_ssid_ = ssid;
-    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
     ArrangeInlineControls();
     Invalidate();
     ctx_.radioService->ConnectHiddenWifiNetworkAsync(
@@ -1641,7 +1657,9 @@ void WifiSubView::SubmitConnectForSelected() {
         local_error_ssid_.clear();
         local_error_message_.clear();
         hide_auto_connect_for_selection_ = true;
-        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+        const float max_scroll = GetMaxScrollY();
+        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+        smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
         ArrangeInlineControls();
         Invalidate();
         ctx_.radioService->ConnectEnterpriseWifiNetworkAsync(
@@ -1677,7 +1695,9 @@ void WifiSubView::SubmitConnectForSelected() {
         local_error_ssid_.clear();
         local_error_message_.clear();
         hide_auto_connect_for_selection_ = true;
-        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+        const float max_scroll = GetMaxScrollY();
+        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+        smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
         ArrangeInlineControls();
         Invalidate();
         ctx_.radioService->ConnectWifiNetworkAsync(it->ssid, pw, auto_connect_checked_);
@@ -1685,7 +1705,9 @@ void WifiSubView::SubmitConnectForSelected() {
         local_error_ssid_.clear();
         local_error_message_.clear();
         hide_auto_connect_for_selection_ = true;
-        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+        const float max_scroll = GetMaxScrollY();
+        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+        smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
         ArrangeInlineControls();
         Invalidate();
         ctx_.radioService->ConnectWifiNetworkAsync(it->ssid, std::nullopt, auto_connect_checked_);
@@ -2164,8 +2186,8 @@ void WifiSubView::PaintNetworkListBody(const PaintContext& ctx, const RectF& vp)
         const float text_w = (std::max)(60.0f, row_rc.right - 12.0f - text_x);
         if (text_primary != nullptr) {
             auto name_l = list_title_fmt != nullptr
-                ? ctx.brushes->CreateTextLayout(entry.ssid, list_title_fmt, text_w, 22.0f, true)
-                : ctx.brushes->CreateTextLayout(entry.ssid, TextFormatRole::Body, text_w, 22.0f, true);
+                ? ctx.brushes->GetOrCreateTextLayout(entry.ssid, list_title_fmt, text_w, 22.0f, true)
+                : ctx.brushes->GetOrCreateTextLayout(entry.ssid, TextFormatRole::Body, text_w, 22.0f, true);
             if (name_l) {
                 ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 7.0f), name_l.Get(), text_primary);
             }
@@ -2204,8 +2226,8 @@ void WifiSubView::PaintNetworkListBody(const PaintContext& ctx, const RectF& vp)
 
         if (sub_br != nullptr) {
             auto sub_l = list_sub_fmt != nullptr
-                ? ctx.brushes->CreateTextLayout(sub_text, list_sub_fmt, text_w, 18.0f, true)
-                : ctx.brushes->CreateTextLayout(sub_text, TextFormatRole::Caption, text_w, 18.0f, true);
+                ? ctx.brushes->GetOrCreateTextLayout(sub_text, list_sub_fmt, text_w, 18.0f, true)
+                : ctx.brushes->GetOrCreateTextLayout(sub_text, TextFormatRole::Caption, text_w, 18.0f, true);
             if (sub_l) {
                 ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 31.0f), sub_l.Get(), sub_br);
             }
@@ -2471,8 +2493,8 @@ void WifiSubView::PaintKnownNetworksBody(const PaintContext& ctx, const RectF& v
         const std::wstring& title_str = !entry.ssid.empty() ? entry.ssid : entry.profile_name;
         if (text_primary != nullptr) {
             auto name_l = list_title_fmt != nullptr
-                ? ctx.brushes->CreateTextLayout(title_str, list_title_fmt, text_w, 22.0f, true)
-                : ctx.brushes->CreateTextLayout(title_str, TextFormatRole::Body, text_w, 22.0f, true);
+                ? ctx.brushes->GetOrCreateTextLayout(title_str, list_title_fmt, text_w, 22.0f, true)
+                : ctx.brushes->GetOrCreateTextLayout(title_str, TextFormatRole::Body, text_w, 22.0f, true);
             if (name_l) {
                 ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 7.0f), name_l.Get(), text_primary);
             }
@@ -2500,8 +2522,8 @@ void WifiSubView::PaintKnownNetworksBody(const PaintContext& ctx, const RectF& v
 
         if (text_secondary != nullptr) {
             auto sub_l = list_sub_fmt != nullptr
-                ? ctx.brushes->CreateTextLayout(sub_str, list_sub_fmt, text_w, 18.0f, true)
-                : ctx.brushes->CreateTextLayout(sub_str, TextFormatRole::Caption, text_w, 18.0f, true);
+                ? ctx.brushes->GetOrCreateTextLayout(sub_str, list_sub_fmt, text_w, 18.0f, true)
+                : ctx.brushes->GetOrCreateTextLayout(sub_str, TextFormatRole::Caption, text_w, 18.0f, true);
             if (sub_l) {
                 ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 31.0f), sub_l.Get(), text_secondary);
             }
@@ -2618,8 +2640,8 @@ void WifiSubView::PaintConnectionDetailsBody(const PaintContext& ctx, const Rect
                 : snapshot_.wlan_ssid;
             if (text_primary != nullptr) {
                 auto name_l = list_title_fmt != nullptr
-                    ? ctx.brushes->CreateTextLayout(ssid, list_title_fmt, text_w, 22.0f, true)
-                    : ctx.brushes->CreateTextLayout(ssid, TextFormatRole::Body, text_w, 22.0f, true);
+                    ? ctx.brushes->GetOrCreateTextLayout(ssid, list_title_fmt, text_w, 22.0f, true)
+                    : ctx.brushes->GetOrCreateTextLayout(ssid, TextFormatRole::Body, text_w, 22.0f, true);
                 if (name_l) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, card_rc.top + 7.0f), name_l.Get(), text_primary);
                 }
@@ -2632,8 +2654,8 @@ void WifiSubView::PaintConnectionDetailsBody(const PaintContext& ctx, const Rect
                        : TrZhEn(L"无 Internet", L"No internet"));
             if (text_secondary != nullptr) {
                 auto sub_l = list_sub_fmt != nullptr
-                    ? ctx.brushes->CreateTextLayout(sec_sub, list_sub_fmt, text_w, 18.0f, true)
-                    : ctx.brushes->CreateTextLayout(sec_sub, TextFormatRole::Caption, text_w, 18.0f, true);
+                    ? ctx.brushes->GetOrCreateTextLayout(sec_sub, list_sub_fmt, text_w, 18.0f, true)
+                    : ctx.brushes->GetOrCreateTextLayout(sec_sub, TextFormatRole::Caption, text_w, 18.0f, true);
                 if (sub_l) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, card_rc.top + 31.0f), sub_l.Get(), text_secondary);
                 }
@@ -2671,7 +2693,7 @@ void WifiSubView::PaintConnectionDetailsBody(const PaintContext& ctx, const Rect
             const float text_w = (std::max)(60.0f, text_right - text_x);
 
             if (text_primary != nullptr) {
-                if (auto title_l = ctx.brushes->CreateTextLayout(
+                if (auto title_l = ctx.brushes->GetOrCreateTextLayout(
                         TrZhEn(L"网络配置文件", L"Network profile"),
                         TextFormatRole::Body,
                         text_w,
@@ -2684,8 +2706,8 @@ void WifiSubView::PaintConnectionDetailsBody(const PaintContext& ctx, const Rect
             if (text_secondary != nullptr) {
                 const std::wstring_view cat_sub = ResolveNetworkCategoryLabel(d.network_category);
                 auto sub_l = list_sub_fmt != nullptr
-                    ? ctx.brushes->CreateTextLayout(cat_sub, list_sub_fmt, text_w, 18.0f, true)
-                    : ctx.brushes->CreateTextLayout(cat_sub, TextFormatRole::Caption, text_w, 18.0f, true);
+                    ? ctx.brushes->GetOrCreateTextLayout(cat_sub, list_sub_fmt, text_w, 18.0f, true)
+                    : ctx.brushes->GetOrCreateTextLayout(cat_sub, TextFormatRole::Caption, text_w, 18.0f, true);
                 if (sub_l) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 29.0f), sub_l.Get(), text_secondary);
                 }
@@ -2777,7 +2799,7 @@ void WifiSubView::PaintConnectionDetailsBody(const PaintContext& ctx, const Rect
             const float text_w = (std::max)(60.0f, text_right - text_x);
 
             if (text_primary != nullptr) {
-                if (auto title_l = ctx.brushes->CreateTextLayout(
+                if (auto title_l = ctx.brushes->GetOrCreateTextLayout(
                         TrZhEn(L"按流量计费", L"Metered connection"),
                         TextFormatRole::Body,
                         text_w,
@@ -2790,8 +2812,8 @@ void WifiSubView::PaintConnectionDetailsBody(const PaintContext& ctx, const Rect
             if (text_secondary != nullptr) {
                 const std::wstring_view met_sub = TrZhEn(L"帮助减少后台数据流量", L"Limit background data");
                 auto sub_l = list_sub_fmt != nullptr
-                    ? ctx.brushes->CreateTextLayout(met_sub, list_sub_fmt, text_w, 18.0f, true)
-                    : ctx.brushes->CreateTextLayout(met_sub, TextFormatRole::Caption, text_w, 18.0f, true);
+                    ? ctx.brushes->GetOrCreateTextLayout(met_sub, list_sub_fmt, text_w, 18.0f, true)
+                    : ctx.brushes->GetOrCreateTextLayout(met_sub, TextFormatRole::Caption, text_w, 18.0f, true);
                 if (sub_l) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 29.0f), sub_l.Get(), text_secondary);
                 }
@@ -2872,7 +2894,7 @@ void WifiSubView::PaintConnectionDetailsBody(const PaintContext& ctx, const Rect
         const float text_w = (std::max)(60.0f, row_rc.right - right_reserve - text_x);
 
         if (text_secondary != nullptr) {
-            if (auto lbl_l = ctx.brushes->CreateTextLayout(
+            if (auto lbl_l = ctx.brushes->GetOrCreateTextLayout(
                     rows[i].label, TextFormatRole::Caption, text_w, 16.0f, true)) {
                 ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 5.0f), lbl_l.Get(), text_secondary);
             }
@@ -2880,8 +2902,8 @@ void WifiSubView::PaintConnectionDetailsBody(const PaintContext& ctx, const Rect
 
         if (text_primary != nullptr) {
             auto val_l = detail_val_fmt != nullptr
-                ? ctx.brushes->CreateTextLayout(rows[i].value, detail_val_fmt, text_w, 19.0f, true)
-                : ctx.brushes->CreateTextLayout(rows[i].value, TextFormatRole::Body, text_w, 19.0f, true);
+                ? ctx.brushes->GetOrCreateTextLayout(rows[i].value, detail_val_fmt, text_w, 19.0f, true)
+                : ctx.brushes->GetOrCreateTextLayout(rows[i].value, TextFormatRole::Body, text_w, 19.0f, true);
             if (val_l) {
                 ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, row_rc.top + 21.0f), val_l.Get(), text_primary);
             }
@@ -2925,6 +2947,7 @@ void WifiSubView::OnMouseMove(MouseEvent& event) {
             scroll_offset_y_,
             &sb_changed)) {
         if (sb_changed) {
+            smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
             ArrangeInlineControls();
             Invalidate();
         }
@@ -3071,6 +3094,7 @@ void WifiSubView::OnMouseDown(MouseEvent& event) {
                 vp.Height(),
                 event.local_pos_dip,
                 scroll_offset_y_)) {
+            smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
             pressed_index_.reset();
             CaptureMouse();
             ArrangeInlineControls();
@@ -3471,12 +3495,22 @@ void WifiSubView::OnMouseUp(MouseEvent& event) {
 void WifiSubView::OnMouseWheel(MouseEvent& event) {
     const float max_scroll = GetMaxScrollY();
     if (max_scroll > 0.5f && std::abs(event.wheel_delta) > 0.01f) {
-        const float next = std::clamp(scroll_offset_y_ - event.wheel_delta * 38.0f, 0.0f, max_scroll);
-        if (std::abs(next - scroll_offset_y_) > 0.1f) {
-            scroll_offset_y_ = next;
-            ArrangeInlineControls();
-            Invalidate();
-        }
+        const float notch_dist = ui::SmoothScrollController::ComputeWheelNotchDistanceDip(
+            20.0f, GetListViewportRectLocal().Height());
+        smooth_scroll_.HandleWheel(
+            this,
+            scroll_offset_y_,
+            max_scroll,
+            event.wheel_delta,
+            notch_dist,
+            [this](float new_y) {
+                if (std::abs(new_y - scroll_offset_y_) > 0.05f) {
+                    scroll_offset_y_ = new_y;
+                    ArrangeInlineControls();
+                    Invalidate();
+                }
+            },
+            event.raw_wheel_delta);
         event.handled = true;
     }
 }
@@ -3542,8 +3576,10 @@ void WifiSubView::OnKeyDown(KeyEvent& event) {
             const RectF row_rc = GetKnownProfileRowRectLocal(next);
             if (row_rc.bottom > vp.bottom) {
                 scroll_offset_y_ = std::clamp(scroll_offset_y_ + (row_rc.bottom - vp.bottom), 0.0f, GetMaxScrollY());
+                smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
             } else if (row_rc.top < vp.top) {
                 scroll_offset_y_ = std::clamp(scroll_offset_y_ - (vp.top - row_rc.top), 0.0f, GetMaxScrollY());
+                smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
             }
             ArrangeInlineControls();
             Invalidate();
@@ -3601,8 +3637,10 @@ void WifiSubView::OnKeyDown(KeyEvent& event) {
         const RectF row_rc = GetNetworkRowRectLocal(next);
         if (row_rc.bottom > vp.bottom) {
             scroll_offset_y_ = std::clamp(scroll_offset_y_ + (row_rc.bottom - vp.bottom), 0.0f, GetMaxScrollY());
+            smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
         } else if (row_rc.top < vp.top) {
             scroll_offset_y_ = std::clamp(scroll_offset_y_ - (vp.top - row_rc.top), 0.0f, GetMaxScrollY());
+            smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
         }
         ArrangeInlineControls();
         Invalidate();

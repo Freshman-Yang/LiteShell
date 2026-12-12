@@ -115,6 +115,7 @@ public:
     void OnConfigReloaded();
     void RefreshThemeAndMaterial();
     void OnDeviceLostRecovered();
+    void OnExternalPowerSaverStateChanged();
     void RepositionOnActiveMonitor();
     void TrimResources();
 

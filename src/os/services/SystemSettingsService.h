@@ -75,6 +75,8 @@ struct PowerSettingsSnapshot {
     bool console_lock_supported{false};
     bool ac_console_lock{true};
     bool dc_console_lock{true};
+    bool energy_saver_threshold_supported{false};
+    uint32_t energy_saver_threshold_percent{30};
 };
 
 [[nodiscard]] PowerSettingsSnapshot QueryPowerSettings();
@@ -84,6 +86,8 @@ struct PowerSettingsSnapshot {
 [[nodiscard]] bool SetSleepTimeoutSeconds(bool on_battery, uint32_t seconds);
 [[nodiscard]] bool SetPowerButtonAction(bool on_battery, PowerButtonAction action);
 [[nodiscard]] bool SetLidCloseAction(bool on_battery, PowerButtonAction action);
+[[nodiscard]] uint32_t QueryEnergySaverBatteryThresholdPercent();
+[[nodiscard]] bool SetEnergySaverBatteryThresholdPercent(uint32_t percent);
 [[nodiscard]] bool SetConsoleLockOnWake(
     bool on_battery,
     bool require_signin,
@@ -164,6 +168,7 @@ using os::PowerSettingsSnapshot;
 using os::PrinterEntry;
 using os::PrintersSnapshot;
 using os::QueryDisplayAdvancedInfo;
+using os::QueryEnergySaverBatteryThresholdPercent;
 using os::QueryPowerSettings;
 using os::QueryPrintersSnapshot;
 using os::QueryTouchpadSettings;
@@ -173,6 +178,7 @@ using os::SetDisplayDpiScale;
 using os::SetDisplayDrrEnabled;
 using os::SetDisplayHdrEnabled;
 using os::SetDisplayOrientation;
+using os::SetEnergySaverBatteryThresholdPercent;
 using os::SetLidCloseAction;
 using os::SetPowerButtonAction;
 using os::SetPowerPerformanceMode;

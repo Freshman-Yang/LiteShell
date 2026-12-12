@@ -160,6 +160,7 @@ NavigationSidebarView::NavigationSidebarView()
     SetFocusable(true);
 
     v_scrollbar_ = std::make_shared<ui::ScrollBarControl>(ui::ScrollOrientation::Vertical);
+    v_scrollbar_->SetDelegateWheelToParent(true);
     v_scrollbar_->SetOnScrollOffsetChanged([this](float new_offset) {
         if (rename_controller_.IsRenaming()) {
             rename_controller_.CommitCurrentRename();
@@ -171,6 +172,7 @@ NavigationSidebarView::NavigationSidebarView()
             }
         }
         scroll_offset_y_dip_ = new_offset;
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_dip_);
         LayoutEntryRects();
         Invalidate();
     });
@@ -828,6 +830,7 @@ void NavigationSidebarView::LayoutEntryRects() {
         const float sb_w = ui::ScrollBarControl::kTrackSlotThicknessDip;
         v_scrollbar_->Arrange(RectF::FromXYWH(local.Width() - sb_w, 0.0f, sb_w, local.Height()));
         v_scrollbar_->SetVisible(v_scrollbar_->IsScrollable());
+        smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_dip_, v_scrollbar_->GetMaxScrollOffset());
     }
 }
 
@@ -1334,7 +1337,7 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
         const float text_w = (std::max)(0.0f, rc.right - text_left - 6.0f);
         if (text_w > 4.0f && !is_renaming_entry) {
             const TextFormatRole fmt_role = TextFormatRole::Body;
-            auto layout = ctx.brushes->CreateTextLayout(
+            auto layout = ctx.brushes->GetOrCreateTextLayout(
                 entry.display_name,
                 fmt_role,
                 text_w,
@@ -1352,7 +1355,7 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
                         D2D1::Point2F(text_left, rc.top),
                         layout.Get(),
                         fg,
-                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                 }
             }
         }
@@ -1574,22 +1577,29 @@ void NavigationSidebarView::OnMouseDoubleClick(ui::MouseEvent& event) {
 
 void NavigationSidebarView::OnMouseWheel(ui::MouseEvent& event) {
     if (v_scrollbar_ && v_scrollbar_->IsScrollable()) {
-        const float next_offset = std::clamp(
-            scroll_offset_y_dip_ - event.wheel_delta * 48.0f,
-            0.0f,
-            v_scrollbar_->GetMaxScrollOffset());
-        if (std::abs(next_offset - scroll_offset_y_dip_) > 0.1f) {
+        if (rename_controller_.IsRenaming()) {
+            rename_controller_.CommitCurrentRename();
             if (rename_controller_.IsRenaming()) {
-                rename_controller_.CommitCurrentRename();
-                if (rename_controller_.IsRenaming()) {
-                    event.handled = true;
-                    return;
-                }
+                event.handled = true;
+                return;
             }
-            scroll_offset_y_dip_ = next_offset;
-            LayoutEntryRects();
-            Invalidate();
         }
+        const float notch_dist = ui::SmoothScrollController::ComputeWheelNotchDistanceDip(
+            kRowHeightDip + 2.0f, GetLocalBounds().Height());
+        smooth_scroll_.HandleWheel(
+            this,
+            scroll_offset_y_dip_,
+            v_scrollbar_->GetMaxScrollOffset(),
+            event.wheel_delta,
+            notch_dist,
+            [this](float new_offset) {
+                if (std::abs(new_offset - scroll_offset_y_dip_) > 0.05f) {
+                    scroll_offset_y_dip_ = new_offset;
+                    LayoutEntryRects();
+                    Invalidate();
+                }
+            },
+            event.raw_wheel_delta);
         event.handled = true;
     }
 }

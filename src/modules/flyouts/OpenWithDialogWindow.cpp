@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "OpenWithDialogWindow.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/controls/ScrollBarControl.h"
 
 namespace liteshell::modules {
@@ -169,6 +170,9 @@ public:
         scrollbar_.Reset();
         if (reset_scroll) {
             scroll_y_dip_ = 0.0f;
+            smooth_scroll_.Cancel(GetHost(), 0.0f);
+        } else {
+            smooth_scroll_.Cancel(GetHost(), scroll_y_dip_);
         }
     }
 
@@ -177,6 +181,7 @@ public:
         visual_rows_.shrink_to_fit();
         total_content_height_dip_ = 0.0f;
         scroll_y_dip_ = 0.0f;
+        smooth_scroll_.Cancel(GetHost(), 0.0f);
     }
 
     void RebuildVisualRowsLayout() {
@@ -262,7 +267,9 @@ public:
     }
 
     void ClampScrollOffset() noexcept {
-        scroll_y_dip_ = std::clamp(scroll_y_dip_, 0.0f, GetMaxScrollDip());
+        const float max_scroll = GetMaxScrollDip();
+        scroll_y_dip_ = std::clamp(scroll_y_dip_, 0.0f, max_scroll);
+        smooth_scroll_.UpdateBounds(GetHost(), scroll_y_dip_, max_scroll);
     }
 
     void ScrollSelectableIntoView(size_t selectable_idx) noexcept {
@@ -292,6 +299,7 @@ public:
                 scroll_y_dip_ = target_bottom - view_h;
             }
             ClampScrollOffset();
+            smooth_scroll_.Cancel(GetHost(), scroll_y_dip_);
             InvalidateLocalRect(viewport);
             break;
         }
@@ -452,6 +460,7 @@ public:
                 &sb_changed)) {
             if (sb_changed) {
                 ClampScrollOffset();
+                smooth_scroll_.Cancel(GetHost(), scroll_y_dip_);
                 InvalidateLocalRect(viewport);
             }
             event.handled = true;
@@ -493,6 +502,7 @@ public:
                     event.local_pos_dip,
                     scroll_y_dip_)) {
                 ClampScrollOffset();
+                smooth_scroll_.Cancel(GetHost(), scroll_y_dip_);
                 pressed_selectable_index_.reset();
                 CaptureMouse();
                 InvalidateLocalRect(viewport);
@@ -582,21 +592,29 @@ public:
             return;
         }
 
-        const float old_scroll = scroll_y_dip_;
-        scroll_y_dip_ = std::clamp(
-            scroll_y_dip_ - event.wheel_delta * (kAppRowHeightDip * 1.25f),
-            0.0f,
-            GetMaxScrollDip());
-
-        if (std::abs(scroll_y_dip_ - old_scroll) > 0.05f) {
-            scrollbar_.UpdateHover(true, GetScrollbarTrackRectLocal(), event.local_pos_dip);
-            hovered_selectable_index_ =
-                scrollbar_.hovered ? std::nullopt : HitTestSelectableRow(event.local_pos_dip);
-            InvalidateLocalRect(GetListViewportLocal());
-            if (scroll_y_dip_ <= 1.0f || old_scroll <= 1.0f) {
-                Invalidate();
-            }
-        }
+        const PointF cursor_pt = event.local_pos_dip;
+        const float notch_dist = ui::SmoothScrollController::ComputeWheelNotchDistanceDip(
+            24.0f, GetListViewportLocal().Height());
+        smooth_scroll_.HandleWheel(
+            this,
+            scroll_y_dip_,
+            GetMaxScrollDip(),
+            event.wheel_delta,
+            notch_dist,
+            [this, cursor_pt](float new_y) {
+                const float old_scroll = scroll_y_dip_;
+                if (std::abs(new_y - old_scroll) > 0.05f) {
+                    scroll_y_dip_ = new_y;
+                    scrollbar_.UpdateHover(HasVerticalScrollbar(), GetScrollbarTrackRectLocal(), cursor_pt);
+                    hovered_selectable_index_ =
+                        scrollbar_.hovered ? std::nullopt : HitTestSelectableRow(cursor_pt);
+                    InvalidateLocalRect(GetListViewportLocal());
+                    if (scroll_y_dip_ <= 1.0f || old_scroll <= 1.0f) {
+                        Invalidate();
+                    }
+                }
+            },
+            event.raw_wheel_delta);
         event.handled = true;
     }
 
@@ -709,7 +727,7 @@ private:
 
             const float max_w =
                 (std::max)(60.0f, local.Width() - kHorizontalPaddingDip * 2.0f);
-            if (auto layout = ctx.brushes->CreateTextLayout(
+            if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                     owner_->header_title_text_,
                     title_fmt,
                     max_w,
@@ -795,7 +813,7 @@ private:
                         : TrZhEn(L"更多选项", L"More options");
                     const float hdr_x = kHorizontalPaddingDip;
                     const float hdr_w = (std::max)(40.0f, row_rc.right - hdr_x - 4.0f);
-                    if (auto hdr_layout = ctx.brushes->CreateTextLayout(
+                    if (auto hdr_layout = ctx.brushes->GetOrCreateTextLayout(
                             hdr_text, section_fmt, hdr_w, row_rc.Height(), true)) {
                         ctx.dc->DrawTextLayout(
                             D2D1::Point2F(hdr_x, row_rc.top),
@@ -872,7 +890,7 @@ private:
                         app.bitmap_icon.Get(),
                         D2D1::RectF(icon_rc.left, icon_rc.top, icon_rc.right, icon_rc.bottom),
                         op,
-                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                        D2D1_INTERPOLATION_MODE_LINEAR);
                 } else if (secondary_brush != nullptr) {
                     ctx.brushes->DrawIconGlyph(
                         ctx.dc,
@@ -891,7 +909,7 @@ private:
 
                 if (app.is_current_default) {
                     if (primary_brush != nullptr && !app_title.empty()) {
-                        if (auto name_layout = ctx.brushes->CreateTextLayout(
+                        if (auto name_layout = ctx.brushes->GetOrCreateTextLayout(
                                 app_title, name_fmt, text_w, 20.0f, true)) {
                             ctx.dc->DrawTextLayout(
                                 D2D1::Point2F(text_x, pill_rc.top + 4.0f),
@@ -902,7 +920,7 @@ private:
                     }
                     if (secondary_brush != nullptr) {
                         const std::wstring_view def_caption = TrZhEn(L"默认", L"Default");
-                        if (auto sub_layout = ctx.brushes->CreateTextLayout(
+                        if (auto sub_layout = ctx.brushes->GetOrCreateTextLayout(
                                 def_caption, sub_fmt, text_w, 17.0f, true)) {
                             ctx.dc->DrawTextLayout(
                                 D2D1::Point2F(text_x, pill_rc.top + 23.0f),
@@ -911,7 +929,7 @@ private:
                         }
                     }
                 } else if (primary_brush != nullptr && !app_title.empty()) {
-                    if (auto name_layout = ctx.brushes->CreateTextLayout(
+                    if (auto name_layout = ctx.brushes->GetOrCreateTextLayout(
                             app_title, name_fmt, text_w, pill_rc.Height(), true)) {
                         ctx.dc->DrawTextLayout(
                             D2D1::Point2F(text_x, pill_rc.top),
@@ -935,7 +953,7 @@ private:
                 if (primary_brush != nullptr) {
                     const std::wstring_view browse_text =
                         TrZhEn(L"在电脑上选择应用", L"Choose an app on your PC");
-                    if (auto browse_layout = ctx.brushes->CreateTextLayout(
+                    if (auto browse_layout = ctx.brushes->GetOrCreateTextLayout(
                             browse_text, name_fmt, text_w, pill_rc.Height(), true)) {
                         ctx.dc->DrawTextLayout(
                             D2D1::Point2F(text_x, pill_rc.top),
@@ -969,6 +987,7 @@ private:
     std::optional<size_t> hovered_selectable_index_;
     std::optional<size_t> pressed_selectable_index_;
     ui::InlineVerticalScrollbar scrollbar_;
+    ui::SmoothScrollController smooth_scroll_;
 };
 
 // ============================================================================
@@ -2086,7 +2105,15 @@ std::optional<LRESULT> OpenWithDialogWindow::HandleMessage(
     if (is_flyout_visible_ || msg == WM_TIMER || msg == WM_SHOWWINDOW || msg == WM_DESTROY) {
         if (auto ui_res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam)) {
             if (is_flyout_visible_ && surface_.HasDirtyRegion()) {
-                widget_host_.RenderToSurface();
+                const bool defer_to_wm_paint =
+                    ((msg == WM_MOUSEMOVE) &&
+                     ((wparam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0)) ||
+                    (msg == WM_TIMER);
+                if (!defer_to_wm_paint) {
+                    if (widget_host_.RenderToSurface()) {
+                        ::ValidateRect(GetHwnd(), nullptr);
+                    }
+                }
             }
             return ui_res;
         }

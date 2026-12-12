@@ -572,30 +572,32 @@ RectF Widget::DrawExpandableIconLabelCell(
     const float collapsed_text_h = static_cast<float>((std::max)(1u, params.collapsed_max_lines)) * 16.5f;
     const float max_text_h = expand_full_label ? 160.0f : collapsed_text_h;
 
-    auto* base_format = ctx.brushes->GetOrCreateTextFormat(
-        L"Segoe UI Variable Text",
-        12.0f,
-        DWRITE_FONT_WEIGHT_NORMAL,
-        DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-        DWRITE_WORD_WRAPPING_WRAP);
+    auto* base_format = params.pre_resolved_text_format
+                            ? params.pre_resolved_text_format
+                            : ctx.brushes->GetOrCreateTextFormat(
+                                  L"Segoe UI Variable Text",
+                                  12.0f,
+                                  DWRITE_FONT_WEIGHT_NORMAL,
+                                  DWRITE_FONT_STYLE_NORMAL,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER,
+                                  DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                                  DWRITE_WORD_WRAPPING_WRAP);
 
-    auto layout = ctx.brushes->GetOrCreateTextLayout(
-        params.label_text,
-        base_format,
-        text_max_w,
-        max_text_h,
-        !expand_full_label);
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+    if (!params.label_text.empty() && base_format != nullptr) {
+        layout = ctx.brushes->GetOrCreateTextLayout(
+            params.label_text,
+            base_format,
+            text_max_w,
+            max_text_h,
+            !expand_full_label);
+    }
 
     float measured_text_h = collapsed_text_h;
-    if (layout) {
+    if (expand_full_label && layout) {
         DWRITE_TEXT_METRICS tm{};
         if (SUCCEEDED(layout->GetMetrics(&tm))) {
             measured_text_h = std::ceil(tm.height);
-            if (!expand_full_label) {
-                measured_text_h = (std::min)(measured_text_h, collapsed_text_h);
-            }
         }
     }
 
@@ -654,7 +656,7 @@ RectF Widget::DrawExpandableIconLabelCell(
             params.icon_bitmap,
             &d2d_rc,
             item_opacity,
-            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+            D2D1_INTERPOLATION_MODE_LINEAR,
             nullptr);
     } else {
         ColorRgba icon_col = ctx.brushes->GetBrushColor(ThemeBrushRole::AccentLight).WithAlpha(item_opacity);
@@ -701,11 +703,17 @@ RectF Widget::DrawExpandableIconLabelCell(
         };
         // Native Windows 10/11 Desktop icon labels always render crisp pure white (#FFFFFF)
         // over a soft dark halo in both Light and Dark themes so labels stay legible over wallpapers.
-        const ColorRgba text_col =
-            params.draw_desktop_text_shadow
-                ? ColorRgba{1.0f, 1.0f, 1.0f, item_opacity}
-                : ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary).WithAlpha(item_opacity);
-        if (auto* text_brush = ctx.brushes->GetOrCreateSolidBrush(text_col)) {
+        ID2D1Brush* text_brush = nullptr;
+        if (!params.draw_desktop_text_shadow && item_opacity >= 0.999f) {
+            text_brush = ctx.brushes->GetBrush(ThemeBrushRole::TextPrimary);
+        } else {
+            const ColorRgba text_col =
+                params.draw_desktop_text_shadow
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, item_opacity}
+                    : ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary).WithAlpha(item_opacity);
+            text_brush = ctx.brushes->GetOrCreateSolidBrush(text_col);
+        }
+        if (text_brush != nullptr) {
             if (params.draw_desktop_text_shadow) {
                 DrawShadowedText(ctx, layout.Get(), text_origin, text_brush, 1.0f, 0.78f);
             } else {
@@ -737,10 +745,170 @@ namespace {
     return chain;
 }
 
+// Shared on-demand DwmFlush() VSync frame pacer for all active WidgetHosts.
+// - While >=1 window has active animations, posts coalesced WM_TIMER(kInternalFrameTimerId)
+//   messages locked to DWM VBlank (full 60/120/144/180/240Hz instead of 63Hz SetTimer).
+// - When idle, sleeps on a condition variable (0% CPU, 0 CS/s) and exits its worker thread
+//   cleanly after 5 seconds of inactivity so idle thread count stays 0.
+class SharedVsyncFramePacer final {
+public:
+    static SharedVsyncFramePacer& Instance() noexcept {
+        static auto* s_instance = new SharedVsyncFramePacer();
+        return *s_instance;
+    }
+
+    bool Register(HWND hwnd, UINT_PTR timer_id, std::shared_ptr<std::atomic<bool>> pending_flag) noexcept {
+        if (hwnd == nullptr || !pending_flag) {
+            return false;
+        }
+        try {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto& t : targets_) {
+                if (t.hwnd == hwnd && t.timer_id == timer_id) {
+                    t.pending = std::move(pending_flag);
+                    cv_.notify_one();
+                    return true;
+                }
+            }
+            targets_.push_back(Target{hwnd, timer_id, std::move(pending_flag)});
+            if (!thread_running_) {
+                if (worker_.joinable()) {
+                    worker_.join();
+                }
+                thread_running_ = true;
+                worker_ = std::thread([this]() { ThreadMain(); });
+            }
+            cv_.notify_one();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void Unregister(HWND hwnd, UINT_PTR timer_id) noexcept {
+        if (hwnd == nullptr) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::erase_if(targets_, [hwnd, timer_id](const Target& t) {
+            return t.hwnd == hwnd && t.timer_id == timer_id;
+        });
+    }
+
+private:
+    struct Target {
+        HWND hwnd = nullptr;
+        UINT_PTR timer_id = 0;
+        std::shared_ptr<std::atomic<bool>> pending;
+        uint32_t skipped_pulses = 0;
+    };
+
+    SharedVsyncFramePacer() = default;
+
+    static void WaitFallbackHighResMs(HANDLE& h_timer, uint32_t delay_ms) noexcept {
+        if (h_timer == nullptr) {
+            h_timer = ::CreateWaitableTimerExW(
+                nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            if (h_timer == nullptr) {
+                h_timer = ::CreateWaitableTimerW(nullptr, FALSE, nullptr);
+            }
+        }
+        if (h_timer != nullptr) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>(delay_ms) * 10000LL;
+            if (::SetWaitableTimer(h_timer, &due, 0, nullptr, nullptr, FALSE) != FALSE) {
+                ::WaitForSingleObject(h_timer, delay_ms + 16u);
+                return;
+            }
+        }
+        ::Sleep(delay_ms);
+    }
+
+    void ThreadMain() noexcept {
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        HANDLE fallback_timer = nullptr;
+        LARGE_INTEGER freq{};
+        ::QueryPerformanceFrequency(&freq);
+        std::vector<HWND> stale_hwnds;
+
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                if (targets_.empty()) {
+                    const bool woke_with_work = cv_.wait_for(
+                        lock,
+                        std::chrono::seconds(5),
+                        [this]() { return !targets_.empty(); });
+                    if (!woke_with_work) {
+                        thread_running_ = false;
+                        break;
+                    }
+                }
+            }
+
+            LARGE_INTEGER t0{}, t1{};
+            ::QueryPerformanceCounter(&t0);
+            const HRESULT hr = ::DwmFlush();
+            ::QueryPerformanceCounter(&t1);
+            const double flush_ms = (freq.QuadPart > 0)
+                ? (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                   static_cast<double>(freq.QuadPart))
+                : 0.0;
+            if (FAILED(hr) || flush_ms < 0.8) {
+                // Guard against headless/RDP/display-off where DwmFlush returns immediately.
+                WaitFallbackHighResMs(fallback_timer, 8u);
+            }
+
+            stale_hwnds.clear();
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (auto& t : targets_) {
+                    if (!t.pending) {
+                        continue;
+                    }
+                    if (t.pending->load(std::memory_order_acquire)) {
+                        // Deadman guard: if a window deferred RenderToSurface (e.g. occluded/modal)
+                        // for > 24 VBlanks, release the gate so animations can never stall permanently.
+                        if (++t.skipped_pulses < 24u) {
+                            continue;
+                        }
+                        t.pending->store(false, std::memory_order_release);
+                    }
+                    t.skipped_pulses = 0;
+                    if (!t.pending->exchange(true, std::memory_order_acq_rel)) {
+                        if (::PostMessageW(t.hwnd, WM_TIMER, t.timer_id, 0) == FALSE) {
+                            t.pending->store(false, std::memory_order_release);
+                            if (::IsWindow(t.hwnd) == FALSE) {
+                                stale_hwnds.push_back(t.hwnd);
+                            }
+                        }
+                    }
+                }
+                if (!stale_hwnds.empty()) {
+                    std::erase_if(targets_, [&stale_hwnds](const Target& t) {
+                        return std::find(stale_hwnds.begin(), stale_hwnds.end(), t.hwnd) != stale_hwnds.end();
+                    });
+                }
+            }
+        }
+
+        if (fallback_timer != nullptr) {
+            ::CloseHandle(fallback_timer);
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::vector<Target> targets_;
+    std::thread worker_;
+    bool thread_running_ = false;
+};
+
 } // namespace
 
 WidgetHost::WidgetHost()
-    : tooltip_(std::make_unique<TooltipOverlay>()) {
+    : vsync_tick_pending_(std::make_shared<std::atomic<bool>>(false)),
+      tooltip_(std::make_unique<TooltipOverlay>()) {
     animations_.SetFrameInvalidationCallback([this]() {
         // Only fall back to full-window InvalidateAll() if no animation callback
         // in the current tick recorded a partial Widget::Invalidate() dirty rect.
@@ -758,10 +926,8 @@ WidgetHost::WidgetHost()
 }
 
 WidgetHost::~WidgetHost() {
-    if (internal_timer_running_ && hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
-        ::KillTimer(hwnd_, kInternalFrameTimerId);
-    }
-    internal_timer_running_ = false;
+    StopFramePacing(hwnd_);
+    StopTooltipDelayTimer(hwnd_);
     StopCaretBlinkTimer();
     animations_.SetActiveStateChangedCallback(nullptr);
     animations_.SetFrameInvalidationCallback(nullptr);
@@ -778,11 +944,10 @@ void WidgetHost::BindWindowAndSurface(
     BrushAndFontCache* brushes,
     TextureResourcePool* textures) {
     if (hwnd_ != hwnd) {
-        if (internal_timer_running_ && hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
-            ::KillTimer(hwnd_, kInternalFrameTimerId);
-            internal_timer_running_ = false;
-        }
+        StopFramePacing(hwnd_);
+        StopTooltipDelayTimer(hwnd_);
         StopCaretBlinkTimer();
+        has_last_present_time_ = false;
     }
     hwnd_ = hwnd;
     surface_ = surface;
@@ -792,7 +957,21 @@ void WidgetHost::BindWindowAndSurface(
     if (surface_ != nullptr) {
         dpi_ = surface_->GetDpi();
     }
+    smoothed_present_interval_ms_ = QueryMonitorFramePeriodMs();
     SyncFrameTimerState();
+}
+
+void WidgetHost::SetExternalFrameDriver(bool external) noexcept {
+    if (external_frame_driver_ == external) {
+        return;
+    }
+    external_frame_driver_ = external;
+    if (external_frame_driver_) {
+        StopFramePacing(hwnd_);
+        StopTooltipDelayTimer(hwnd_);
+    } else {
+        SyncFrameTimerState();
+    }
 }
 
 bool WidgetHost::HasActiveFrameWork() const noexcept {
@@ -811,7 +990,7 @@ void WidgetHost::SetInternalTooltipEnabled(bool enabled) {
     }
 }
 
-uint32_t WidgetHost::QueryMonitorFrameIntervalMs() const noexcept {
+float WidgetHost::QueryMonitorFramePeriodMs() const noexcept {
     if (hwnd_ != nullptr) {
         HMONITOR hmon = ::MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
         if (hmon != nullptr) {
@@ -822,12 +1001,38 @@ uint32_t WidgetHost::QueryMonitorFrameIntervalMs() const noexcept {
                 dm.dmSize = sizeof(dm);
                 if (::EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) != FALSE &&
                     dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 500) {
-                    return (std::max)(4u, static_cast<uint32_t>(1000u / dm.dmDisplayFrequency));
+                    return 1000.0f / static_cast<float>(dm.dmDisplayFrequency);
                 }
             }
         }
     }
-    return 15u;
+    return 16.667f;
+}
+
+uint32_t WidgetHost::QueryMonitorFrameIntervalMs() const noexcept {
+    return (std::max)(4u, static_cast<uint32_t>(QueryMonitorFramePeriodMs()));
+}
+
+void WidgetHost::StopFramePacing(HWND target_hwnd) noexcept {
+    if (target_hwnd != nullptr) {
+        SharedVsyncFramePacer::Instance().Unregister(target_hwnd, kInternalFrameTimerId);
+        if (using_fallback_wm_timer_ && ::IsWindow(target_hwnd) != FALSE) {
+            ::KillTimer(target_hwnd, kInternalFrameTimerId);
+        }
+    }
+    if (vsync_tick_pending_) {
+        vsync_tick_pending_->store(false, std::memory_order_release);
+    }
+    internal_timer_running_ = false;
+    using_fallback_wm_timer_ = false;
+}
+
+void WidgetHost::StopTooltipDelayTimer(HWND target_hwnd) noexcept {
+    if (tooltip_delay_timer_running_ && target_hwnd != nullptr && ::IsWindow(target_hwnd) != FALSE) {
+        ::KillTimer(target_hwnd, kInternalTooltipTimerId);
+    }
+    tooltip_delay_timer_running_ = false;
+    has_last_tooltip_timer_time_ = false;
 }
 
 void WidgetHost::SyncFrameTimerState(std::optional<bool> visibility_override) noexcept {
@@ -837,23 +1042,63 @@ void WidgetHost::SyncFrameTimerState(std::optional<bool> visibility_override) no
                                     : (window_valid &&
                                        (::IsWindowVisible(hwnd_) != FALSE) &&
                                        (::IsIconic(hwnd_) == FALSE));
-    const bool should_run = window_valid &&
-                            window_visible &&
-                            HasActiveFrameWork();
-    if (should_run && !internal_timer_running_) {
-        if (::SetTimer(hwnd_, kInternalFrameTimerId, QueryMonitorFrameIntervalMs(), nullptr) != 0) {
+    const bool tooltip_fading = tooltip_ && tooltip_->IsVisible() && tooltip_->IsAnimating();
+    const bool tooltip_waiting_delay = tooltip_ && tooltip_->HasPendingTimer() && !tooltip_fading;
+
+    // Only engage the high-frequency VSync pacer for actual visual animations (never for
+    // silent 450ms hover tooltip delays, and never when a window already drives TickFrame itself).
+    const bool should_run_vsync =
+        !external_frame_driver_ &&
+        window_valid &&
+        window_visible &&
+        (animations_.HasActiveAnimations() || tooltip_fading);
+
+    if (should_run_vsync && !internal_timer_running_) {
+        if (vsync_tick_pending_) {
+            vsync_tick_pending_->store(false, std::memory_order_release);
+        }
+        bool started = SharedVsyncFramePacer::Instance().Register(
+            hwnd_, kInternalFrameTimerId, vsync_tick_pending_);
+        if (started) {
+            using_fallback_wm_timer_ = false;
+        } else if (::SetTimer(hwnd_, kInternalFrameTimerId, QueryMonitorFrameIntervalMs(), nullptr) != 0) {
+            started = true;
+            using_fallback_wm_timer_ = true;
+        }
+        if (started) {
             internal_timer_running_ = true;
-            has_last_vsync_tick_time_ = false;
+            if (smoothed_present_interval_ms_ <= 1.0f) {
+                smoothed_present_interval_ms_ = QueryMonitorFramePeriodMs();
+            }
+            last_vsync_tick_time_ = std::chrono::steady_clock::now();
+            has_last_vsync_tick_time_ = true;
+            has_last_present_time_ = false;
             animations_.ResetClock();
         }
-    } else if (!should_run && internal_timer_running_) {
-        if (window_valid) {
-            ::KillTimer(hwnd_, kInternalFrameTimerId);
-        }
-        internal_timer_running_ = false;
+    } else if (!should_run_vsync && internal_timer_running_) {
+        StopFramePacing(hwnd_);
         has_last_vsync_tick_time_ = false;
+        has_last_present_time_ = false;
         animations_.ResetClock();
     }
+
+    // Use a lightweight 60ms Win32 timer for silent tooltip hover delay countdowns (zero VSync wakeups).
+    const bool should_run_tooltip_delay =
+        !external_frame_driver_ &&
+        window_valid &&
+        window_visible &&
+        tooltip_waiting_delay &&
+        !should_run_vsync;
+    if (should_run_tooltip_delay && !tooltip_delay_timer_running_) {
+        if (::SetTimer(hwnd_, kInternalTooltipTimerId, 60u, nullptr) != 0) {
+            tooltip_delay_timer_running_ = true;
+            last_tooltip_timer_time_ = std::chrono::steady_clock::now();
+            has_last_tooltip_timer_time_ = true;
+        }
+    } else if (!should_run_tooltip_delay && tooltip_delay_timer_running_) {
+        StopTooltipDelayTimer(hwnd_);
+    }
+
     SyncCaretTimerState(visibility_override);
 }
 
@@ -1004,28 +1249,46 @@ bool WidgetHost::TickFrame(float delta_ms) {
 
 bool WidgetHost::TickVSyncFrame() {
     const auto now = std::chrono::steady_clock::now();
-    float delta_ms = 16.667f;
-    if (has_last_vsync_tick_time_) {
-        const std::chrono::duration<float, std::milli> elapsed = now - last_vsync_tick_time_;
-        delta_ms = std::clamp(elapsed.count(), 0.1f, 100.0f);
+    // Predict the actual presentation time of the frame we are about to draw so that
+    // asynchronous DwmFlush() wakeups beating against DXGI Present() / VRR cadence never
+    // produce alternating short/long dt steps (eliminates beat-frequency judder on any display).
+    auto target_display_time = now;
+    if (has_last_present_time_) {
+        const std::chrono::duration<float, std::milli> since_present = now - last_present_time_;
+        const float period_ms = std::clamp(smoothed_present_interval_ms_, 3.5f, 33.333f);
+        if (since_present.count() >= 0.0f && since_present.count() < period_ms * 1.5f) {
+            const auto predicted_present =
+                last_present_time_ +
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                    std::chrono::duration<float, std::milli>(period_ms));
+            const auto min_future = now + std::chrono::microseconds(500);
+            target_display_time = (predicted_present > min_future) ? predicted_present : min_future;
+        }
     }
-    last_vsync_tick_time_ = now;
+
+    float delta_ms = std::clamp(smoothed_present_interval_ms_, 4.0f, 16.667f);
+    if (has_last_vsync_tick_time_) {
+        const std::chrono::duration<float, std::milli> elapsed =
+            target_display_time - last_vsync_tick_time_;
+        delta_ms = std::clamp(elapsed.count(), 1.0f, 50.0f);
+    }
+    last_vsync_tick_time_ = target_display_time;
     has_last_vsync_tick_time_ = true;
 
     const bool updated = TickFrame(delta_ms);
     if (!HasActiveFrameWork()) {
         has_last_vsync_tick_time_ = false;
+        has_last_present_time_ = false;
     }
     return updated;
 }
 
 void WidgetHost::SuspendAnimationTimer() noexcept {
-    if (internal_timer_running_ && hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
-        ::KillTimer(hwnd_, kInternalFrameTimerId);
-    }
-    internal_timer_running_ = false;
+    StopFramePacing(hwnd_);
+    StopTooltipDelayTimer(hwnd_);
     StopCaretBlinkTimer();
     has_last_vsync_tick_time_ = false;
+    has_last_present_time_ = false;
     animations_.ResetClock();
 }
 
@@ -1041,6 +1304,9 @@ void WidgetHost::PaintTree(const PaintContext& ctx) {
     }
     if (HasActiveFrameWork() != internal_timer_running_) {
         SyncFrameTimerState();
+    }
+    if (!in_render_pass_ && vsync_tick_pending_) {
+        vsync_tick_pending_->store(false, std::memory_order_release);
     }
 }
 
@@ -1072,7 +1338,28 @@ bool WidgetHost::RenderToSurface(std::optional<ColorRgba> clear_color, bool wait
 
     PaintTree(ctx);
 
-    return surface_->EndDrawAndPresent(wait_for_vblank);
+    const bool presented = surface_->EndDrawAndPresent(wait_for_vblank);
+    if (presented) {
+        const auto present_now = std::chrono::steady_clock::now();
+        if (has_last_present_time_) {
+            const std::chrono::duration<float, std::milli> present_dt = present_now - last_present_time_;
+            if (present_dt.count() >= 3.0f && present_dt.count() <= 40.0f) {
+                smoothed_present_interval_ms_ =
+                    smoothed_present_interval_ms_ * 0.7f + present_dt.count() * 0.3f;
+            }
+        } else if (internal_timer_running_) {
+            // Anchor Frame-0 synchronous presentation (e.g. inside WM_MOUSEWHEEL) so Frame-1
+            // advances by exactly one display period with zero initial phase jump.
+            last_vsync_tick_time_ = present_now;
+            has_last_vsync_tick_time_ = true;
+        }
+        last_present_time_ = present_now;
+        has_last_present_time_ = true;
+    }
+    if (vsync_tick_pending_) {
+        vsync_tick_pending_->store(false, std::memory_order_release);
+    }
+    return presented;
 }
 
 void WidgetHost::InvalidateRectDip(const RectF& dirty_rect_dip) {
@@ -1683,11 +1970,61 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
     LPARAM lparam) {
     if (msg == WM_TIMER) {
         if (wparam == kInternalFrameTimerId) {
+            if (!internal_timer_running_) {
+                if (vsync_tick_pending_) {
+                    vsync_tick_pending_->store(false, std::memory_order_release);
+                }
+                return 0;
+            }
             const bool updated = TickVSyncFrame();
             if (updated && !frame_dirty_rect_recorded_ &&
                 (surface_ == nullptr || !surface_->HasDirtyRegion())) {
                 InvalidateAll();
             }
+            // If nothing marked the surface dirty (so no RenderToSurface will follow),
+            // or if this host has no bound surface, release the VSync gate immediately.
+            // Otherwise RenderToSurface() releases it right after Present() completes so
+            // posted VSync ticks can never outpace rendering or starve Win32 input messages.
+            if (vsync_tick_pending_ &&
+                (!updated || surface_ == nullptr || !surface_->HasDirtyRegion())) {
+                vsync_tick_pending_->store(false, std::memory_order_release);
+            }
+            return 0;
+        }
+        if (wparam == kInternalTooltipTimerId) {
+            if (!tooltip_delay_timer_running_ || !tooltip_) {
+                StopTooltipDelayTimer(hwnd);
+                return 0;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            float delta_ms = 60.0f;
+            if (has_last_tooltip_timer_time_) {
+                const std::chrono::duration<float, std::milli> elapsed = now - last_tooltip_timer_time_;
+                delta_ms = std::clamp(elapsed.count(), 1.0f, 500.0f);
+            }
+            last_tooltip_timer_time_ = now;
+            has_last_tooltip_timer_time_ = true;
+
+            SizeF host_size{};
+            if (surface_ != nullptr) {
+                host_size = surface_->GetSizeDip();
+            } else if (root_) {
+                host_size = root_->GetBounds().Size();
+            }
+
+            bool tooltip_updated = false;
+            if (PopupMenuWindow::IsSharedMenuOpenForOwner(hwnd_)) {
+                if (tooltip_->IsVisible() || tooltip_->HasPendingTimer()) {
+                    DismissTooltipWithInvalidate();
+                    tooltip_updated = true;
+                }
+            } else {
+                tooltip_updated = tooltip_->Tick(delta_ms, host_size, brushes_);
+                if (tooltip_updated) {
+                    InvalidateRectDip(tooltip_->GetBoundsDip().Inflate(4.0f, 4.0f));
+                }
+            }
+            SyncFrameTimerState();
             return 0;
         }
         if (wparam == kInternalCaretTimerId) {
@@ -1970,7 +2307,9 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
                 MouseEvent ev{};
                 ev.window_pos_dip = pos_dip;
                 ev.modifiers = QueryCurrentKeyModifiers();
-                ev.wheel_delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wparam)) /
+                const short raw_delta = GET_WHEEL_DELTA_WPARAM(wparam);
+                ev.raw_wheel_delta = static_cast<int16_t>(raw_delta);
+                ev.wheel_delta = static_cast<float>(raw_delta) /
                                  static_cast<float>(WHEEL_DELTA);
                 ev.is_horizontal_wheel = (msg == WM_MOUSEHWHEEL);
 
@@ -2216,10 +2555,8 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
 
         case WM_DESTROY: {
             CancelMouseCaptureAndPress(false);
-            if (internal_timer_running_ && hwnd != nullptr) {
-                ::KillTimer(hwnd, kInternalFrameTimerId);
-                internal_timer_running_ = false;
-            }
+            StopFramePacing(hwnd);
+            StopTooltipDelayTimer(hwnd);
             if (caret_timer_running_ && hwnd != nullptr) {
                 ::KillTimer(hwnd, kInternalCaretTimerId);
                 caret_timer_running_ = false;

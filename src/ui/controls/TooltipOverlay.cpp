@@ -255,7 +255,7 @@ void TooltipOverlay::Paint(const PaintContext& ctx) {
                 D2D1::Point2F(text_rect.left, text_rect.top),
                 layout.Get(),
                 text_brush,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             ctx.dc->PopAxisAlignedClip();
         }
     }

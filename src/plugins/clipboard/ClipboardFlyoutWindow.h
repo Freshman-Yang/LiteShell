@@ -9,7 +9,10 @@
 #include "plugins/clipboard/storage/StorageManager.h"
 #include "plugins/clipboard/ui/ThemeAndLayout.h"
 #include "plugins/clipboard/ui/VirtualListLayout.h"
+#include "ui/SmoothScrollController.h"
+#include "ui/Widget.h"
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -191,6 +194,11 @@ private:
     bool drop_target_registered_{false};
     float scroll_offset_y_{0.0f};
     float target_scroll_offset_y_{0.0f};
+    ui::WidgetHost anim_host_;
+    std::shared_ptr<ui::Widget> anim_owner_;
+    ui::SmoothScrollController smooth_scroll_;
+    bool in_wheel_dispatch_{false};
+    bool wheel_frame0_changed_{false};
     uint64_t selected_item_id_{0};
     uint64_t last_restored_item_id_{0};
     POINT drag_start_cursor_pt_{0, 0};
@@ -233,6 +241,8 @@ private:
     void OnLButtonUp(int px_x, int px_y);
     void OnRButtonUp(int px_x, int px_y);
     void OnMouseWheel(short wheel_delta);
+    void CancelSmoothScroll(float synced_offset_y) noexcept;
+    void UpdateHoverAfterScroll();
     void EnqueueUiCompletion(std::function<void()> fn);
     void DrainUiCompletions();
 

@@ -16,6 +16,7 @@ struct GeneralConfig {
     std::string log_level{"info"};  // "debug" | "info" | "warn" | "error"
     bool auto_check_updates{true};
     std::string ignored_update_version;
+    bool power_saver_auto_disable_on_ac{true};
 
     bool operator==(const GeneralConfig&) const noexcept = default;
 };

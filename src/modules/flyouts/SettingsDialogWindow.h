@@ -198,11 +198,27 @@ private:
     void SaveCurrentWindowGeometry() noexcept;
 
     // Display & hardware queries & live mode switching
+    [[nodiscard]] static std::vector<DisplayAdapterSnapshot> CollectDisplaySnapshots(bool is_english);
+    void ApplyCollectedDisplaySnapshots(std::vector<DisplayAdapterSnapshot> collected);
     void RefreshDisplaySnapshots();
     void RefreshHardwareSnapshots();
     void RefreshPrintersAsync();
     void RefreshSystemAndPowerSnapshots();
     void RefreshStorageOverviewAsync();
+    void RefreshLockScreenInfoAsync(bool force = false);
+    void RefreshDisplayAndPowerAsync(bool force = false);
+    void RefreshHardwareAsync(bool force = false);
+    void RefreshTimeAndInputAsync(bool force = false);
+    void RefreshProxyAsync(bool force = false);
+    void RefreshDeviceAboutAsync(bool force = false);
+    void PrewarmSettingsStatesAsync(NavTab priority_tab);
+    void ClearCachedSnapshotsOnShutdown() noexcept;
+    [[nodiscard]] static bool IsSnapshotFresh(
+        std::chrono::steady_clock::time_point ts,
+        std::chrono::seconds ttl) noexcept {
+        return ts.time_since_epoch().count() != 0 &&
+               (std::chrono::steady_clock::now() - ts) < ttl;
+    }
     void ToggleHagsAsync(bool enabled);
     void SetConsoleLockOnWakeAsync(bool on_battery, bool require_signin);
     void ScanTempFilesAsync();
@@ -621,6 +637,42 @@ private:
     bool recording_gpus_loading_ = false;
     bool recording_sw_hevc_supported_ = false;
     uint64_t recording_gpus_seq_ = 0;
+
+    // Prewarmed lightweight OS state cache metadata (preserved across close/reopen; cleared in Shutdown).
+    // Heavy UI/GPU resources (HWND, SwapChain, D2D bitmaps, wallpaper pixels, widget rows) are still
+    // torn down immediately on close so idle VRAM/PrivWS stays minimal while tab switches stay instant.
+    bool displays_loaded_ = false;
+    bool input_snapshot_loaded_ = false;
+    bool printers_loaded_ = false;
+    bool lock_screen_loading_ = false;
+    bool window_icons_loading_ = false;
+    bool display_power_loading_ = false;
+    bool hardware_loading_ = false;
+    bool time_input_loading_ = false;
+    bool proxy_loading_ = false;
+    bool device_about_loading_ = false;
+    bool prewarm_in_flight_ = false;
+    uint64_t lock_screen_query_seq_ = 0;
+    uint64_t display_power_query_seq_ = 0;
+    uint64_t hardware_query_seq_ = 0;
+    uint64_t time_input_query_seq_ = 0;
+    uint64_t proxy_query_seq_ = 0;
+    uint64_t device_about_query_seq_ = 0;
+    uint64_t prewarm_seq_ = 0;
+    std::chrono::steady_clock::time_point displays_refreshed_at_{};
+    std::chrono::steady_clock::time_point system_power_refreshed_at_{};
+    std::chrono::steady_clock::time_point hardware_refreshed_at_{};
+    std::chrono::steady_clock::time_point lock_screen_refreshed_at_{};
+    std::chrono::steady_clock::time_point datetime_refreshed_at_{};
+    std::chrono::steady_clock::time_point input_refreshed_at_{};
+    std::chrono::steady_clock::time_point proxy_refreshed_at_{};
+    std::chrono::steady_clock::time_point device_about_refreshed_at_{};
+    std::chrono::steady_clock::time_point recording_gpus_refreshed_at_{};
+    std::chrono::steady_clock::time_point storage_overview_refreshed_at_{};
+    std::chrono::steady_clock::time_point printers_refreshed_at_{};
+    std::chrono::steady_clock::time_point vpn_refreshed_at_{};
+    std::chrono::steady_clock::time_point defender_refreshed_at_{};
+    std::chrono::steady_clock::time_point wu_refreshed_at_{};
 };
 
 } // namespace liteshell::modules

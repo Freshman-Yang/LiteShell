@@ -2,6 +2,8 @@
 #include "QuickSettingsWindow.h"
 #include "QuickSettingsStyle.h"
 #include "os/input/InputHookThread.h"
+#include "os/services/SystemSettingsService.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/controls/PopupMenuWindow.h"
 
 namespace liteshell::modules {
@@ -2186,11 +2188,14 @@ public:
 
     void ResetScroll() noexcept {
         scroll_offset_y_ = 0.0f;
+        smooth_scroll_.Cancel(GetHost(), 0.0f);
     }
 
     void Arrange(const RectF& final_rect_dip) override {
         SetBounds(final_rect_dip);
-        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+        const float max_scroll = GetMaxScrollY();
+        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+        smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
 
         const RectF main_card_rect = RectF{
             0.0f,
@@ -2290,13 +2295,23 @@ public:
     void OnMouseWheel(MouseEvent& event) override {
         const float max_scroll = GetMaxScrollY();
         if (max_scroll > 0.5f && std::abs(event.wheel_delta) > 0.01f) {
-            const float next = std::clamp(scroll_offset_y_ - event.wheel_delta * 36.0f, 0.0f, max_scroll);
-            if (std::abs(next - scroll_offset_y_) > 0.1f) {
-                scroll_offset_y_ = next;
-                Arrange(GetBounds());
-                Invalidate();
-                event.handled = true;
-            }
+            const float notch_dist = ui::SmoothScrollController::ComputeWheelNotchDistanceDip(
+                20.0f, GetLocalBounds().Height());
+            smooth_scroll_.HandleWheel(
+                this,
+                scroll_offset_y_,
+                max_scroll,
+                event.wheel_delta,
+                notch_dist,
+                [this](float new_y) {
+                    if (std::abs(new_y - scroll_offset_y_) > 0.05f) {
+                        scroll_offset_y_ = new_y;
+                        Arrange(GetBounds());
+                        Invalidate();
+                    }
+                },
+                event.raw_wheel_delta);
+            event.handled = true;
         }
     }
 
@@ -2435,6 +2450,7 @@ private:
     }
 
     QuickSettingsWindow* owner_ = nullptr;
+    ui::SmoothScrollController smooth_scroll_;
     float scroll_offset_y_ = 0.0f;
 };
 
@@ -3626,9 +3642,28 @@ void QuickSettingsWindow::UpdateTileLabelsAndStates(bool /*animate*/) {
     }
 }
 
+void QuickSettingsWindow::OnExternalPowerSaverStateChanged() {
+    const bool now_active = os::PowerAndSession::IsCustomPowerSaverActive();
+    if (now_active == battery_saver_active_) {
+        return;
+    }
+    battery_saver_active_ = now_active;
+    power_saver_display_switch_until_ms_.store(::GetTickCount64() + 1200ULL, std::memory_order_release);
+    battery_snapshot_ = os::PowerAndSession::QueryBatteryStatus();
+    UpdateTileLabelsAndStates(is_flyout_visible_);
+    if (is_flyout_visible_) {
+        widget_host_.RenderToSurface();
+    }
+}
+
 void QuickSettingsWindow::ToggleBatterySaverAsync() {
     const bool target_enable = !battery_saver_active_;
     battery_saver_active_ = target_enable;
+    battery_snapshot_ = os::PowerAndSession::QueryBatteryStatus();
+    os::PowerAndSession::NotifyManualCustomPowerSaverToggle(
+        target_enable,
+        battery_snapshot_,
+        os::QueryEnergySaverBatteryThresholdPercent());
     os::PowerAndSession::SetCustomPowerSaverDesired(target_enable);
 
     battery_snapshot_ = os::PowerAndSession::QueryBatteryStatus();
@@ -4354,8 +4389,8 @@ std::optional<LRESULT> QuickSettingsWindow::HandleMessage(
                 }
                 cross_page_timer_active_ = false;
                 if (is_flyout_visible_ && bento_board_ && bento_board_->TickWin11CrossPageDragHover()) {
-                    if (surface_.HasDirtyRegion()) {
-                        widget_host_.RenderToSurface();
+                    if (surface_.HasDirtyRegion() && IsValid()) {
+                        ::InvalidateRect(GetHwnd(), nullptr, FALSE);
                     }
                 }
                 return 0;
@@ -4506,7 +4541,15 @@ std::optional<LRESULT> QuickSettingsWindow::HandleMessage(
     if (is_flyout_visible_ || msg == WM_TIMER || msg == WM_SHOWWINDOW || msg == WM_DESTROY) {
         if (auto ui_res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam)) {
             if (is_flyout_visible_ && surface_.HasDirtyRegion()) {
-                widget_host_.RenderToSurface();
+                const bool defer_to_wm_paint =
+                    ((msg == WM_MOUSEMOVE) &&
+                     ((wparam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0)) ||
+                    (msg == WM_TIMER);
+                if (!defer_to_wm_paint) {
+                    if (widget_host_.RenderToSurface()) {
+                        ::ValidateRect(GetHwnd(), nullptr);
+                    }
+                }
             }
             return ui_res;
         }

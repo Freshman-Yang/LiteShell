@@ -10,6 +10,7 @@
 #include "core/render/BrushAndFontCache.h"
 #include "core/render/RenderEngine.h"
 #include "core/render/SwapChainSurface.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/controls/ScrollBarControl.h"
 
 #include <deque>
@@ -137,6 +138,7 @@ private:
     void DismissTooltip() noexcept;
     void PaintHoverTooltip(ID2D1DeviceContext* dc, BrushAndFontCache* brushes, const SizeF& size_dip) const;
     void ClampScrollOffset() noexcept;
+    void UpdateHoverFromCursor();
 
     ShellHostContext ctx_{};
     SwapChainSurface surface_;
@@ -160,6 +162,11 @@ private:
     float viewport_height_dip_ = 0.0f;
     float scroll_offset_dip_ = 0.0f;
     ui::InlineVerticalScrollbar scrollbar_;
+    ui::WidgetHost anim_host_;
+    ui::Widget::Ptr anim_owner_;
+    ui::SmoothScrollController smooth_scroll_;
+    bool in_wheel_dispatch_ = false;
+    bool wheel_frame0_changed_ = false;
 
     // Header button cached rects (DIP)
     RectF dnd_btn_rect_{};

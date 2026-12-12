@@ -8,6 +8,7 @@ VirtualizedViewport::VirtualizedViewport() {
     focusable_ = true;
 
     v_scrollbar_ = std::make_shared<ScrollBarControl>(ScrollOrientation::Vertical);
+    v_scrollbar_->SetDelegateWheelToParent(true);
     v_scrollbar_->SetOnScrollOffsetChanged([this](float new_offset) {
         ScrollToOffset(new_offset, false);
     });
@@ -43,6 +44,7 @@ void VirtualizedViewport::SetItemCount(size_t count) {
         item_count_);
 
     scroll_offset_y_dip_ = std::clamp(scroll_offset_y_dip_, 0.0f, GetMaxScrollOffsetY());
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_dip_, GetMaxScrollOffsetY());
     SyncScrollBarMetrics();
     SyncRecycledWidgets();
     Invalidate();
@@ -59,6 +61,7 @@ void VirtualizedViewport::SetViewMode(VirtualizedViewMode mode) {
         grid_cell_params_,
         item_count_);
     scroll_offset_y_dip_ = std::clamp(scroll_offset_y_dip_, 0.0f, GetMaxScrollOffsetY());
+    smooth_scroll_.Cancel(GetHost(), scroll_offset_y_dip_);
     SyncScrollBarMetrics();
     SyncRecycledWidgets();
     Invalidate();
@@ -98,6 +101,7 @@ void VirtualizedViewport::SetHeaderHeight(float header_height_dip) {
         grid_cell_params_,
         item_count_);
     scroll_offset_y_dip_ = std::clamp(scroll_offset_y_dip_, 0.0f, GetMaxScrollOffsetY());
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_dip_, GetMaxScrollOffsetY());
 
     if (v_scrollbar_) {
         const RectF local_rc = GetLocalBounds();
@@ -174,21 +178,28 @@ PointF VirtualizedViewport::DocumentToViewportLocal(PointF doc_pt_dip) const noe
 }
 
 VisibleIndexRange VirtualizedViewport::ComputeVisibleIndexRange() const noexcept {
+    return ComputeVisibleIndexRangeAtOffset(scroll_offset_y_dip_, overscan_rows_, overscan_rows_);
+}
+
+VisibleIndexRange VirtualizedViewport::ComputeVisibleIndexRangeAtOffset(
+    float offset_y_dip,
+    uint32_t leading_overscan_rows,
+    uint32_t trailing_overscan_rows) const noexcept {
     if (item_count_ == 0) {
         return VisibleIndexRange{0, 0};
     }
 
     const RectF content_rc = GetViewportContentLocalRect();
     const float view_h = (std::max)(1.0f, content_rc.Height());
-    const float top_doc = (std::max)(0.0f, scroll_offset_y_dip_);
+    const float top_doc = std::clamp(offset_y_dip, 0.0f, GetMaxScrollOffsetY());
     const float bottom_doc = top_doc + view_h;
 
     if (view_mode_ == VirtualizedViewMode::List) {
         const float step = (std::max)(1.0f, GetListRowStep());
         const int64_t raw_first_row = static_cast<int64_t>(std::floor(top_doc / step)) -
-                                      static_cast<int64_t>(overscan_rows_);
+                                      static_cast<int64_t>(leading_overscan_rows);
         const int64_t raw_end_row = static_cast<int64_t>(std::ceil(bottom_doc / step)) +
-                                    static_cast<int64_t>(overscan_rows_);
+                                    static_cast<int64_t>(trailing_overscan_rows);
 
         const size_t first_idx = static_cast<size_t>((std::max)(int64_t{0}, raw_first_row));
         const size_t end_idx = (std::min)(
@@ -201,9 +212,9 @@ VisibleIndexRange VirtualizedViewport::ComputeVisibleIndexRange() const noexcept
     const float row_step = (std::max)(1.0f, cached_grid_metrics_.row_step_dip);
 
     const int64_t raw_first_row = static_cast<int64_t>(std::floor(top_doc / row_step)) -
-                                  static_cast<int64_t>(overscan_rows_);
+                                  static_cast<int64_t>(leading_overscan_rows);
     const int64_t raw_end_row = static_cast<int64_t>(std::ceil(bottom_doc / row_step)) +
-                                static_cast<int64_t>(overscan_rows_);
+                                static_cast<int64_t>(trailing_overscan_rows);
 
     const size_t first_row = static_cast<size_t>((std::max)(int64_t{0}, raw_first_row));
     const size_t end_row = static_cast<size_t>((std::max)(int64_t{0}, raw_end_row));
@@ -311,31 +322,8 @@ void VirtualizedViewport::QueryItemsIntersectingDocumentRect(
     }
 }
 
-void VirtualizedViewport::ScrollToOffset(float scroll_y_dip, bool animate) {
+void VirtualizedViewport::ApplyScrollOffsetImmediate(float scroll_y_dip) {
     const float clamped = std::clamp(scroll_y_dip, 0.0f, GetMaxScrollOffsetY());
-    if (animate) {
-        if (auto* host = GetHost()) {
-            if (smooth_scroll_anim_handle_ != kInvalidAnimationHandle) {
-                host->GetAnimations().Cancel(smooth_scroll_anim_handle_);
-                smooth_scroll_anim_handle_ = kInvalidAnimationHandle;
-            }
-            smooth_scroll_anim_handle_ = host->GetAnimations().StartFloat(
-                scroll_offset_y_dip_,
-                clamped,
-                140.0f,
-                EasingType::EaseOutCubic,
-                [this](float val) {
-                    ScrollToOffset(val, false);
-                },
-                [this](bool) {
-                    smooth_scroll_anim_handle_ = kInvalidAnimationHandle;
-                },
-                0.0f,
-                reinterpret_cast<uint64_t>(this));
-            return;
-        }
-    }
-
     if (std::abs(scroll_offset_y_dip_ - clamped) > 0.05f) {
         scroll_offset_y_dip_ = clamped;
         SyncScrollBarMetrics();
@@ -344,13 +332,47 @@ void VirtualizedViewport::ScrollToOffset(float scroll_y_dip, bool animate) {
         // If marquee selection is active, update its document-space endpoint as viewport scrolls!
         if (marquee_box_.IsArmed()) {
             marquee_box_.UpdateDocumentPoint(ViewportLocalToDocument(last_pointer_local_pos_dip_));
+        } else if (IsHovered() && !pressed_item_index_.has_value()) {
+            const auto hit_idx = ShouldAllowItemHoverAtViewportPoint(last_pointer_local_pos_dip_)
+                                     ? HitTestItemAtViewportLocalPoint(last_pointer_local_pos_dip_)
+                                     : std::nullopt;
+            if (hovered_item_index_ != hit_idx) {
+                hovered_item_index_ = hit_idx;
+            }
         }
         Invalidate();
     }
 }
 
+void VirtualizedViewport::ScrollToOffset(float scroll_y_dip, bool animate) {
+    const float clamped = std::clamp(scroll_y_dip, 0.0f, GetMaxScrollOffsetY());
+    if (animate) {
+        smooth_scroll_.ScrollTo(
+            this,
+            scroll_offset_y_dip_,
+            GetMaxScrollOffsetY(),
+            clamped,
+            true,
+            [this](float val) { ApplyScrollOffsetImmediate(val); });
+        return;
+    }
+
+    smooth_scroll_.Cancel(GetHost(), clamped);
+    ApplyScrollOffsetImmediate(clamped);
+}
+
 void VirtualizedViewport::ScrollByDelta(float delta_y_dip, bool animate) {
-    ScrollToOffset(scroll_offset_y_dip_ + delta_y_dip, animate);
+    if (animate) {
+        smooth_scroll_.ScrollByDelta(
+            this,
+            scroll_offset_y_dip_,
+            GetMaxScrollOffsetY(),
+            delta_y_dip,
+            true,
+            [this](float val) { ApplyScrollOffsetImmediate(val); });
+        return;
+    }
+    ScrollToOffset(scroll_offset_y_dip_ + delta_y_dip, false);
 }
 
 void VirtualizedViewport::EnsureItemVisible(size_t item_index, bool animate) {
@@ -403,7 +425,6 @@ void VirtualizedViewport::UpdateExternalDragPointer(PointF local_pos_dip) noexce
 
 void VirtualizedViewport::StopEdgeAutoScroll() noexcept {
     edge_auto_scroll_velocity_dip_per_sec_ = 0.0f;
-    auto_scroll_last_progress_ms_ = 0.0f;
     if (auto_scroll_anim_handle_ != kInvalidAnimationHandle) {
         const AnimationHandle handle = auto_scroll_anim_handle_;
         auto_scroll_anim_handle_ = kInvalidAnimationHandle;
@@ -423,23 +444,23 @@ void VirtualizedViewport::StartOrStopEdgeAutoScrollLoop() {
     }
     if (auto* host = GetHost()) {
         // Refresh-rate-independent VSync ticker while edge auto-scrolling is active
-        auto_scroll_last_progress_ms_ = 0.0f;
-        constexpr float kPumpDurationMs = 600000.0f;
-        auto_scroll_anim_handle_ = host->GetAnimations().StartFloat(
-            0.0f,
-            kPumpDurationMs,
-            kPumpDurationMs,
-            EasingType::Linear,
-            [this](float elapsed_ms) {
-                const float step_ms = std::clamp(elapsed_ms - auto_scroll_last_progress_ms_, 0.1f, 100.0f);
-                auto_scroll_last_progress_ms_ = elapsed_ms;
-                TickEdgeAutoScroll(step_ms);
+        // (functional drag-scroll pump via StartTick so it remains active in Power Saver).
+        std::weak_ptr<Widget> weak_self = weak_from_this();
+        auto_scroll_anim_handle_ = host->GetAnimations().StartTick(
+            [this, weak_self](float delta_ms) -> bool {
+                auto locked = weak_self.lock();
+                if (!locked) {
+                    return false;
+                }
+                const float step_ms = std::clamp(delta_ms, 0.1f, 100.0f);
+                (void)TickEdgeAutoScroll(step_ms);
+                return IsEdgeAutoScrolling();
             },
-            [this](bool) {
-                auto_scroll_anim_handle_ = kInvalidAnimationHandle;
-                auto_scroll_last_progress_ms_ = 0.0f;
+            [this, weak_self](bool) {
+                if (auto locked = weak_self.lock()) {
+                    auto_scroll_anim_handle_ = kInvalidAnimationHandle;
+                }
             },
-            0.0f,
             reinterpret_cast<uint64_t>(this));
     }
 }
@@ -520,6 +541,7 @@ void VirtualizedViewport::Arrange(const RectF& final_rect_dip) {
         item_count_);
 
     scroll_offset_y_dip_ = std::clamp(scroll_offset_y_dip_, 0.0f, GetMaxScrollOffsetY());
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_dip_, GetMaxScrollOffsetY());
 
     if (v_scrollbar_) {
         const RectF local_rc = GetLocalBounds();
@@ -863,10 +885,27 @@ void VirtualizedViewport::OnMouseWheel(MouseEvent& event) {
         HasKeyModifier(event.modifiers, KeyModifiers::Shift)) {
         return;
     }
+    last_pointer_local_pos_dip_ = event.local_pos_dip;
     const float row_step = (view_mode_ == VirtualizedViewMode::List)
                                ? (std::max)(28.0f, GetListRowStep())
                                : (std::max)(48.0f, cached_grid_metrics_.row_step_dip * 0.5f);
-    ScrollByDelta(-event.wheel_delta * row_step * 3.0f, false);
+    const float notch_dist = SmoothScrollController::ComputeWheelNotchDistanceDip(
+        row_step, GetViewportContentLocalRect().Height());
+    smooth_scroll_.HandleWheel(
+        this,
+        scroll_offset_y_dip_,
+        GetMaxScrollOffsetY(),
+        event.wheel_delta,
+        notch_dist,
+        [this](float val) { ApplyScrollOffsetImmediate(val); },
+        event.raw_wheel_delta);
+    if (on_scroll_target_changed_cb_) {
+        const float target_y = smooth_scroll_.IsAnimating()
+            ? smooth_scroll_.GetTargetOffset()
+            : scroll_offset_y_dip_;
+        const float dir_sign = (event.wheel_delta < 0.0f) ? 1.0f : -1.0f;
+        on_scroll_target_changed_cb_(target_y, dir_sign);
+    }
     event.handled = true;
 }
 

@@ -145,8 +145,10 @@ PreviewPaneHost::PreviewPaneHost()
     SetClipToBounds(true);
 
     v_scrollbar_ = std::make_shared<ui::ScrollBarControl>(ui::ScrollOrientation::Vertical);
+    v_scrollbar_->SetDelegateWheelToParent(true);
     v_scrollbar_->SetOnScrollOffsetChanged([this](float new_y) {
         text_scroll_y_dip_ = new_y;
+        smooth_scroll_.Cancel(GetHost(), text_scroll_y_dip_);
         Invalidate();
     });
     v_scrollbar_->SetVisible(false);
@@ -482,6 +484,7 @@ void PreviewPaneHost::UpdatePreviewTarget(const std::wstring& file_path, bool pa
     metadata_rows_.clear();
     text_lines_.clear();
     text_scroll_y_dip_ = 0.0f;
+    smooth_scroll_.Cancel(GetHost(), 0.0f);
     if (v_scrollbar_) {
         v_scrollbar_->SetVisible(false);
     }
@@ -1057,6 +1060,7 @@ void PreviewPaneHost::LoadTextLightPreviewAsync(
                 self->text_truncated_at_64kb_ = truncated;
                 self->file_size_bytes_ = total_bytes;
                 self->text_scroll_y_dip_ = 0.0f;
+                self->smooth_scroll_.Cancel(self->GetHost(), 0.0f);
                 self->content_kind_ = PreviewContentKind::TextCodeLightPreview;
 
                 const bool is_en = (I18n::GetLanguage() == Language::EnUS);
@@ -1847,6 +1851,7 @@ void PreviewPaneHost::Arrange(const RectF& final_rect_dip) {
             v_scrollbar_->SetMetrics(content_h, view_h, text_scroll_y_dip_);
             text_scroll_y_dip_ = v_scrollbar_->GetScrollOffset();
             v_scrollbar_->SetVisible(v_scrollbar_->IsScrollable());
+            smooth_scroll_.UpdateBounds(GetHost(), text_scroll_y_dip_, v_scrollbar_->GetMaxScrollOffset());
         }
     }
 
@@ -1890,13 +1895,21 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
             32.0f);
 
         const std::wstring hint = is_en ? L"Select an item to preview" : ZhUiC(L"选择一个项目以查看预览或详细信息");
-        if (auto layout = ctx.brushes->CreateTextLayout(
+        auto* cap_base = ctx.brushes->GetTextFormat(TextFormatRole::Caption);
+        auto* hint_fmt = ctx.brushes->GetOrCreateTextFormat(
+            L"Segoe UI Variable Text",
+            cap_base ? cap_base->GetFontSize() : 12.0f,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            DWRITE_WORD_WRAPPING_NO_WRAP);
+        if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                 hint,
-                TextFormatRole::Caption,
+                hint_fmt,
                 (std::max)(60.0f, local_rc.Width() - 24.0f),
                 24.0f,
                 true)) {
-            layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             ctx.dc->DrawTextLayout(
                 D2D1::Point2F(12.0f, local_rc.Center().y + 8.0f),
                 layout.Get(),
@@ -1976,7 +1989,7 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
                     D2D1::Point2F(2.0f, y),
                     num_layout.Get(),
                     ctx.brushes->GetBrush(ThemeBrushRole::TextDisabled),
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
 
             // Line content
@@ -1991,7 +2004,7 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
                         D2D1::Point2F(gutter_w + 8.0f, y),
                         code_layout.Get(),
                         ctx.brushes->GetBrush(ThemeBrushRole::TextPrimary),
-                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                 }
             }
         }
@@ -2023,13 +2036,21 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
 
         if (!active_display_name_.empty()) {
             const float title_w = (std::max)(48.0f, body_rc.Width() - 24.0f);
-            if (auto title_layout = ctx.brushes->CreateTextLayout(
+            auto* strong_base = ctx.brushes->GetTextFormat(TextFormatRole::BodyStrong);
+            auto* title_fmt = ctx.brushes->GetOrCreateTextFormat(
+                L"Segoe UI Variable Text",
+                strong_base ? strong_base->GetFontSize() : 14.0f,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                DWRITE_WORD_WRAPPING_NO_WRAP);
+            if (auto title_layout = ctx.brushes->GetOrCreateTextLayout(
                     active_display_name_,
-                    TextFormatRole::BodyStrong,
+                    title_fmt,
                     title_w,
                     24.0f,
                     true)) {
-                title_layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                 ctx.dc->DrawTextLayout(
                     D2D1::Point2F(12.0f, icon_rc.bottom + 10.0f),
                     title_layout.Get(),
@@ -2065,7 +2086,7 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
         float row_y = footer_rc.top + 8.0f;
 
         for (const auto& row : metadata_rows_) {
-            if (auto lbl_layout = ctx.brushes->CreateTextLayout(
+            if (auto lbl_layout = ctx.brushes->GetOrCreateTextLayout(
                     row.label,
                     TextFormatRole::Caption,
                     label_w,
@@ -2077,7 +2098,7 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
                     ctx.brushes->GetBrush(ThemeBrushRole::TextSecondary),
                     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             }
-            if (auto val_layout = ctx.brushes->CreateTextLayout(
+            if (auto val_layout = ctx.brushes->GetOrCreateTextLayout(
                     row.value,
                     TextFormatRole::Caption,
                     val_w,
@@ -2094,7 +2115,7 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
     } else {
         const float meta_w = (std::max)(40.0f, footer_rc.Width() - 24.0f);
         if (!footer_meta_line1_.empty()) {
-            if (auto l1 = ctx.brushes->CreateTextLayout(
+            if (auto l1 = ctx.brushes->GetOrCreateTextLayout(
                     footer_meta_line1_,
                     TextFormatRole::BodyStrong,
                     meta_w,
@@ -2108,7 +2129,7 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
             }
         }
         if (!footer_meta_line2_.empty()) {
-            if (auto l2 = ctx.brushes->CreateTextLayout(
+            if (auto l2 = ctx.brushes->GetOrCreateTextLayout(
                     footer_meta_line2_,
                     TextFormatRole::Caption,
                     meta_w,
@@ -2129,15 +2150,25 @@ void PreviewPaneHost::OnMouseWheel(ui::MouseEvent& event) {
         !v_scrollbar_ || !v_scrollbar_->IsScrollable()) {
         return;
     }
-    const float next_y = std::clamp(
-        text_scroll_y_dip_ - event.wheel_delta * (kTextLineHeightDip * 3.0f),
-        0.0f,
-        v_scrollbar_->GetMaxScrollOffset());
-    if (std::abs(next_y - text_scroll_y_dip_) > 0.1f) {
-        text_scroll_y_dip_ = next_y;
-        v_scrollbar_->SetScrollOffset(text_scroll_y_dip_);
-        Invalidate();
-    }
+    const float view_h = (std::max)(0.0f, GetLocalBounds().Height() - ComputeDetailsZoneHeightDip());
+    const float notch_dist = ui::SmoothScrollController::ComputeWheelNotchDistanceDip(
+        kTextLineHeightDip, view_h);
+    smooth_scroll_.HandleWheel(
+        this,
+        text_scroll_y_dip_,
+        v_scrollbar_->GetMaxScrollOffset(),
+        event.wheel_delta,
+        notch_dist,
+        [this](float new_y) {
+            if (std::abs(new_y - text_scroll_y_dip_) > 0.05f) {
+                text_scroll_y_dip_ = new_y;
+                if (v_scrollbar_) {
+                    v_scrollbar_->SetScrollOffset(text_scroll_y_dip_);
+                }
+                Invalidate();
+            }
+        },
+        event.raw_wheel_delta);
     event.handled = true;
 }
 

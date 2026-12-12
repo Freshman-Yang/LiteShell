@@ -6,6 +6,7 @@
 #include "os/pch.h"
 #include "plugins/launcher/LauncherIconManager.h"
 #include "plugins/launcher/SearchManager.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/Widget.h"
 #include "ui/controls/InlineEditBox.h"
 #include <atomic>
@@ -120,6 +121,9 @@ private:
     int HitTestItem(POINT ptClient) const;
     [[nodiscard]] bool HasScrollbar() const noexcept;
     [[nodiscard]] bool HitTestScrollbarTrack(POINT ptClient) const noexcept;
+    [[nodiscard]] float GetMaxScrollOffsetDip() const noexcept;
+    void SetScrollOffsetDipImmediate(float newOffsetDip, bool rebuildLayouts = true);
+    void ApplyScrollOffsetDip(float newOffsetDip);
 
 private:
     ShellHostContext ctx_{};
@@ -145,11 +149,13 @@ private:
     std::vector<SearchItem> m_results;
     int m_selectedIndex = -1;
     int m_hoveredIndex = -1;
-    int m_scrollOffset = 0; // 滚动偏移项数 (0 ~ count - 5)
+    int m_scrollOffset = 0; // 滚动偏移项数 (floor(m_scrollOffsetDip / kItemStepDip))
+    float m_scrollOffsetDip = 0.0f; // 像素级平滑滚动偏移 (DIP)
+    ui::SmoothScrollController m_smoothScroll;
     bool m_isScrollbarHovered = false;
     bool m_isDraggingScrollbar = false;
     float m_scrollbarGrabOffsetPx = 0.0f;
-    int m_scrollbarDragStartOffset = 0;
+    float m_scrollbarDragStartOffsetDip = 0.0f;
     bool m_isTrackingMouse = false;
     bool m_isShowing = false;
     bool m_isHiding = false;
@@ -178,12 +184,13 @@ private:
     winrt::com_ptr<IDWriteTextFormat> m_itemGlyphFormat;
     winrt::com_ptr<IDWriteInlineObject> m_pathEllipsis;
 
-    // 可见列表项 (最多 5 项) 的预排版 TextLayout 缓存
+    // 可见列表项 (最多 kMaxVisibleItems + 1 项，支持平滑滚动过渡) 的预排版 TextLayout 缓存
     struct VisibleItemLayout {
         winrt::com_ptr<IDWriteTextLayout> nameLayout;
         winrt::com_ptr<IDWriteTextLayout> pathLayout;
     };
-    VisibleItemLayout m_visibleLayouts[5];
+    VisibleItemLayout m_visibleLayouts[kMaxVisibleItems + 1];
+    int m_visibleLayoutStartIdx = -1;
 
     struct AliveToken {
         std::atomic<bool> alive{true};

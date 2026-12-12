@@ -187,6 +187,9 @@ public:
     // Computes a deterministic texture cache key incorporating path, size, overlays, and dynamic state.
     [[nodiscard]] uint64_t ComputeRequestKey(const IconExtractionRequest& req) const noexcept;
 
+    // Lock-light direct TextureResourcePool lookup by pre-computed key hash (zero allocations).
+    [[nodiscard]] ID2D1Bitmap1* FindCachedTexture(uint64_t key_hash) const noexcept;
+
     // Queries or asynchronously extracts an icon for a ShellNamespaceItem into TextureResourcePool.
     // Desktop items default to TextureCacheTier::Pinned; File Manager items use DynamicLru.
     ID2D1Bitmap1* RequestNamespaceItemIcon(
@@ -202,6 +205,13 @@ public:
         const IconExtractionRequest& req,
         core::TextureCacheTier cache_tier = core::TextureCacheTier::DynamicLru,
         IconReadyCallback on_ready = nullptr);
+
+    // Non-submitting cache + fast-type lookup used during high-velocity smooth scrolling
+    // so transient off-screen-bound rows never flood the shared MTA decode ThreadPool.
+    [[nodiscard]] ID2D1Bitmap1* TryGetCachedOrFastTypeIcon(
+        const IconExtractionRequest& req,
+        core::TextureCacheTier cache_tier = core::TextureCacheTier::DynamicLru,
+        bool* out_needs_async_decode = nullptr);
 
     // Synchronously resolves or uploads a shared type-based GPU bitmap keyed by
     // (is_dir, lowercase_ext, target_size_px, overlay_flags) via SHGetFileInfoW(SHGFI_USEFILEATTRIBUTES)

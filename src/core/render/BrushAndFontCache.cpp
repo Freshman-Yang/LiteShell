@@ -2085,7 +2085,7 @@ bool BrushAndFontCache::TryDrawCustomVectorGlyph(
                 bounds_dip.left, bounds_dip.top, bounds_dip.right, bounds_dip.bottom);
             render_target->DrawText(
                 bin_str, 1, icon_format, layout_rect, brush,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
         return true;
     }
@@ -2161,7 +2161,7 @@ void BrushAndFontCache::DrawIconGlyph(
                     icon_format,
                     layout_rect,
                     track_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             }
         }
     }
@@ -2172,7 +2172,7 @@ void BrushAndFontCache::DrawIconGlyph(
         icon_format,
         layout_rect,
         brush,
-        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
 }
 
 } // namespace liteshell::core

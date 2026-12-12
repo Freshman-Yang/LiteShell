@@ -666,6 +666,9 @@ private:
 
         system_status_sub_ = ctx_.eventBus->SubscribeScoped<events::SystemStatusChangedEvent>(
             [this](const events::SystemStatusChangedEvent&) {
+                if (quick_settings_window_) {
+                    quick_settings_window_->OnExternalPowerSaverStateChanged();
+                }
                 if (settings_window_) {
                     settings_window_->OnPowerSaverStateMaybeChanged();
                 }

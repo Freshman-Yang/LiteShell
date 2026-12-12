@@ -2433,7 +2433,7 @@ void DesktopGridView::PaintDragGhostPreview(const ui::PaintContext& ctx) {
             ghost_bmp,
             &d2d_icon_rc,
             0.82f,
-            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+            D2D1_INTERPOLATION_MODE_LINEAR,
             nullptr);
     } else if (auto* fg_b = ctx.brushes->GetOrCreateSolidBrush(
                    ctx.brushes->GetBrushColor(core::ThemeBrushRole::AccentLight).WithAlpha(0.80f))) {
@@ -2724,7 +2724,7 @@ void DesktopGridView::PaintSingleDesktopItem(
             icon_bmp,
             &d2d_icon_rc,
             item_opacity,
-            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+            D2D1_INTERPOLATION_MODE_LINEAR,
             nullptr);
     } else {
         const ColorRgba icon_col =

@@ -1086,7 +1086,7 @@ void NotificationToastWindow::RenderFrame() {
             icon_x, icon_y, icon_x + kIconBoxDip, icon_y + kIconBoxDip);
 
         if (ID2D1Bitmap1* bmp = EnsureCardIconBitmap(card)) {
-            dc->DrawBitmap(bmp, icon_dest, op, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            dc->DrawBitmap(bmp, icon_dest, op, D2D1_INTERPOLATION_MODE_LINEAR);
         } else {
             // Clean tinted circular fallback badge
             ColorRgba badge_bg = brushes->GetBrushColor(ThemeBrushRole::AccentSubtle);

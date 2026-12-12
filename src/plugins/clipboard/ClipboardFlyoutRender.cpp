@@ -179,6 +179,7 @@ bool ClipboardFlyoutWindow::EnsureTextFormats() {
         small_btn_format_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         small_btn_format_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         small_btn_format_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        attach_ellipsis(small_btn_format_.Get());
     }
 
     tooltip_format_ = make_ui_fmt(11.5f, DWRITE_FONT_WEIGHT_NORMAL);
@@ -698,7 +699,7 @@ void ClipboardFlyoutWindow::DrawClipboardCard(
                 small_btn_format_.Get(),
                 img_rc,
                 brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
     } else if (IsMixedPreviewClipItem(item)) {
         constexpr float kColGap = 10.0f;
@@ -791,12 +792,20 @@ void ClipboardFlyoutWindow::DrawClipboardCard(
         }
 
         if (tl) {
+            const float mixed_clip_h = (std::min)(mixed_text_h, 7.0f * 19.0f + 1.0f);
+            const D2D1_RECT_F mixed_clip = D2D1::RectF(
+                text_left,
+                mixed_text_top,
+                text_left + layout_max_w,
+                mixed_text_top + mixed_clip_h);
+            liteshell::core::PushPixelSnappedClip(dc, mixed_clip);
             brush->SetColor(palette_.text_primary);
             dc->DrawTextLayout(
                 D2D1::Point2F(text_left, mixed_text_top),
                 tl,
                 brush,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            dc->PopAxisAlignedClip();
         }
 
         ID2D1Bitmap1* bmp = ResolveOrUploadThumbnail(
@@ -810,7 +819,7 @@ void ClipboardFlyoutWindow::DrawClipboardCard(
                 small_btn_format_.Get(),
                 thumb_rc,
                 brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
     } else {
         // 3 lines * 19.0 DIP uniform line spacing = 57.0 DIP; provide 58.0 DIP height centered at +9.5 DIP
@@ -818,12 +827,20 @@ void ClipboardFlyoutWindow::DrawClipboardCard(
         const float text_h = (std::max)(20.0f, card_height - 18.0f);
         const float text_w = (std::max)(40.0f, content_right - content_left);
         if (IDWriteTextLayout* tl = GetOrCreateCardTextLayout(item, text_w, text_h, 3)) {
+            const float text_clip_h = (std::min)(text_h, 3.0f * 19.0f + 1.0f);
+            const D2D1_RECT_F text_clip = D2D1::RectF(
+                content_left,
+                text_top,
+                content_left + text_w,
+                text_top + text_clip_h);
+            liteshell::core::PushPixelSnappedClip(dc, text_clip);
             brush->SetColor(palette_.text_primary);
             dc->DrawTextLayout(
                 D2D1::Point2F(content_left, text_top),
                 tl,
                 brush,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            dc->PopAxisAlignedClip();
         }
     }
 

@@ -2006,6 +2006,14 @@ bool StartPinnedGridView::AdvanceSlotOffsetsToNow() {
         return false;
     }
 
+    if (!ui::AnimationScheduler::AreUiAnimationsEnabled()) {
+        for (size_t i = 0; i < n; ++i) {
+            slot_visual_offsets_dip_[i] = slot_target_offsets_dip_[i];
+        }
+        slot_anim_clock_valid_ = false;
+        return false;
+    }
+
     const auto now = std::chrono::steady_clock::now();
     float dt_sec = 0.0f;
     if (slot_anim_clock_valid_) {
@@ -2063,7 +2071,8 @@ void StartPinnedGridView::EnsureSlotOffsetDriverRunning() {
         return;
     }
 
-    if (GetHost() == nullptr || !IsEffectivelyVisible()) {
+    if (GetHost() == nullptr || !IsEffectivelyVisible() ||
+        !ui::AnimationScheduler::AreUiAnimationsEnabled()) {
         slot_visual_offsets_dip_ = slot_target_offsets_dip_;
         StopSlotOffsetDriver();
         Invalidate();
@@ -2075,36 +2084,27 @@ void StartPinnedGridView::EnsureSlotOffsetDriverRunning() {
         slot_anim_clock_valid_ = true;
     }
 
-    // Keep a SINGLE persistent animation driver alive without ever Cancel/Start resetting WM_TIMER
+    // Keep a SINGLE persistent tick driver alive without artificial timeout or recursive restart
     if (slot_shift_anim_handle_ != ui::kInvalidAnimationHandle) {
         return;
     }
 
     std::weak_ptr<ui::Widget> weak_self = weak_from_this();
-    slot_shift_anim_handle_ = GetHost()->GetAnimations().StartFloat(
-        0.0f,
-        1.0f,
-        60000.0f,
-        ui::EasingType::Linear,
-        [weak_self](float) {
+    slot_shift_anim_handle_ = GetHost()->GetAnimations().StartTick(
+        [weak_self](float) -> bool {
             if (auto locked = weak_self.lock()) {
                 auto* self = static_cast<StartPinnedGridView*>(locked.get());
                 const bool still_moving = self->AdvanceSlotOffsetsToNow();
                 self->Invalidate();
-                if (!still_moving) {
-                    self->StopSlotOffsetDriver();
-                }
+                return still_moving;
             }
+            return false;
         },
         [weak_self](bool) {
             if (auto locked = weak_self.lock()) {
                 auto* self = static_cast<StartPinnedGridView*>(locked.get());
                 self->slot_shift_anim_handle_ = ui::kInvalidAnimationHandle;
-                if (self->HasPendingSlotOffsetMotion()) {
-                    self->EnsureSlotOffsetDriverRunning();
-                } else {
-                    self->slot_anim_clock_valid_ = false;
-                }
+                self->slot_anim_clock_valid_ = false;
             }
         });
 }
@@ -2118,7 +2118,8 @@ void StartPinnedGridView::StopSlotOffsetDriver() noexcept {
 }
 
 void StartPinnedGridView::ResetSlotOffsets(bool animate) {
-    if (!animate || GetHost() == nullptr || !IsEffectivelyVisible()) {
+    if (!animate || GetHost() == nullptr || !IsEffectivelyVisible() ||
+        !ui::AnimationScheduler::AreUiAnimationsEnabled()) {
         StopSlotOffsetDriver();
         slot_visual_offsets_dip_.assign(items_.size(), PointF{0.0f, 0.0f});
         slot_target_offsets_dip_.assign(items_.size(), PointF{0.0f, 0.0f});
@@ -2264,7 +2265,7 @@ void StartPinnedGridView::PaintGridCell(
             icon_bmp,
             D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom),
             (is_dragged_ghost ? 0.88f : 1.0f) * ctx.accumulated_opacity,
-            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            D2D1_INTERPOLATION_MODE_LINEAR);
     } else {
         ColorRgba ic = ctx.brushes->GetBrushColor(ThemeBrushRole::AccentTextFill);
         ic.a *= ctx.accumulated_opacity;
@@ -2325,7 +2326,7 @@ void StartPinnedGridView::PaintGridCell(
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
             wrapping)) {
-        auto layout = ctx.brushes->CreateTextLayout(
+        auto layout = ctx.brushes->GetOrCreateTextLayout(
             item.name,
             wrap_fmt,
             label_max_w,
@@ -2352,7 +2353,7 @@ void StartPinnedGridView::PaintGridCell(
                     truncated.reserve(keep + 1);
                     truncated.append(item.name.data(), keep);
                     truncated.push_back(L'\x2026');
-                    auto candidate = ctx.brushes->CreateTextLayout(
+                    auto candidate = ctx.brushes->GetOrCreateTextLayout(
                         truncated,
                         wrap_fmt,
                         label_max_w,
@@ -2383,7 +2384,7 @@ void StartPinnedGridView::PaintGridCell(
                     D2D1::Point2F(cell_rect_dip.left + 6.0f, label_top),
                     layout.Get(),
                     txt_br,
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             }
         }
     }

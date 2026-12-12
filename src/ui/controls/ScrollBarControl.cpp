@@ -278,7 +278,7 @@ void ScrollBarControl::OnMouseUp(MouseEvent& event) {
 }
 
 void ScrollBarControl::OnMouseWheel(MouseEvent& event) {
-    if (!IsScrollable()) {
+    if (delegate_wheel_to_parent_ || !IsScrollable()) {
         return;
     }
     constexpr float kWheelStepDip = 48.0f * 3.0f;

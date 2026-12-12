@@ -7,6 +7,7 @@
 #include "os/system/PowerAndSession.h"
 #include "os/system/ProcessLauncher.h"
 #include "shell_view/PinnedItemsManager.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/controls/PopupMenuWindow.h"
 
 namespace liteshell::modules::taskbar {
@@ -603,6 +604,8 @@ public:
                 max_scroll_y_dip_ = (std::max)(0.0f, total_h_dip - visible_h_dip);
             }
         }
+        smooth_scroll_.Cancel(&widget_host_, 0.0f);
+        smooth_scroll_.UpdateBounds(&widget_host_, 0.0f, max_scroll_y_dip_);
 
         const int32_t w_px = (std::max)(112, DipToPhysical(sub_width_dip, dpi));
         const int32_t h_px = (std::max)(44, DipToPhysical(visible_h_dip, dpi));
@@ -651,6 +654,8 @@ public:
         if (!is_open_ && !IsVisible()) {
             return;
         }
+        smooth_scroll_.Cancel(&widget_host_, 0.0f);
+        scroll_y_dip_ = 0.0f;
         widget_host_.GetAnimations().CancelAll(false);
         if (widget_) {
             widget_->SetOpacity(1.0f);
@@ -695,18 +700,27 @@ protected:
                     }
                 }
             }
-        } else if (msg == WM_MOUSEWHEEL && max_scroll_y_dip_ > 0.5f) {
-            const int delta = GET_WHEEL_DELTA_WPARAM(wparam);
+        } else if (msg == WM_MOUSEWHEEL && max_scroll_y_dip_ > 0.5f && widget_) {
+            const int16_t raw_delta = GET_WHEEL_DELTA_WPARAM(wparam);
+            const float wheel_delta = static_cast<float>(raw_delta) / static_cast<float>(WHEEL_DELTA);
             const float step = kItemHeightDip * 2.0f;
-            const float next_scroll = std::clamp(
-                scroll_y_dip_ - (static_cast<float>(delta) / 120.0f) * step,
-                0.0f,
-                max_scroll_y_dip_);
-            if (std::abs(next_scroll - scroll_y_dip_) > 0.1f) {
-                scroll_y_dip_ = next_scroll;
-                if (widget_) {
-                    widget_->Invalidate();
-                }
+            smooth_scroll_.HandleWheel(
+                widget_.get(),
+                scroll_y_dip_,
+                max_scroll_y_dip_,
+                wheel_delta,
+                step,
+                [this](float new_y) {
+                    const float clamped = std::clamp(new_y, 0.0f, max_scroll_y_dip_);
+                    if (std::abs(clamped - scroll_y_dip_) > 0.05f) {
+                        scroll_y_dip_ = clamped;
+                        if (widget_) {
+                            widget_->Invalidate();
+                        }
+                    }
+                },
+                raw_delta);
+            if (is_open_ && surface_.HasDirtyRegion()) {
                 PaintFrame();
             }
             return 0;
@@ -720,7 +734,13 @@ protected:
         if (auto ui_res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam);
             ui_res.has_value()) {
             if (is_open_ && surface_.HasDirtyRegion()) {
-                PaintFrame();
+                const bool defer_to_wm_paint =
+                    ((msg == WM_MOUSEMOVE) &&
+                     ((wparam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0)) ||
+                    (msg == WM_TIMER);
+                if (!defer_to_wm_paint) {
+                    PaintFrame();
+                }
             }
             return ui_res;
         }
@@ -952,6 +972,7 @@ private:
     std::optional<size_t> pressed_idx_;
     float scroll_y_dip_ = 0.0f;
     float max_scroll_y_dip_ = 0.0f;
+    ui::SmoothScrollController smooth_scroll_;
     core::SwapChainSurface surface_;
     ui::WidgetHost widget_host_;
     std::shared_ptr<SubmenuListWidget> widget_;

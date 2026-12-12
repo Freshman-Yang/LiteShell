@@ -417,8 +417,10 @@ RecycleBinView::RecycleBinView()
     AddChild(viewport_);
 
     h_scrollbar_ = std::make_shared<ui::ScrollBarControl>(ui::ScrollOrientation::Horizontal);
+    h_scrollbar_->SetDelegateWheelToParent(true);
     h_scrollbar_->SetOnScrollOffsetChanged([this](float new_x) {
         horizontal_scroll_dip_ = new_x;
+        h_smooth_scroll_.Cancel(GetHost(), horizontal_scroll_dip_);
         Invalidate();
     });
     AddChild(h_scrollbar_);
@@ -495,6 +497,7 @@ void RecycleBinView::Initialize(
 }
 
 void RecycleBinView::Shutdown() noexcept {
+    h_smooth_scroll_.Cancel(GetHost(), horizontal_scroll_dip_);
     if (alive_token_) {
         alive_token_->store(false, std::memory_order_release);
     }
@@ -1326,6 +1329,7 @@ void RecycleBinView::LayoutViewportAndScrollBars() {
         const float total_w = GetTotalColumnsWidthDip();
         h_scrollbar_->SetMetrics(total_w, (std::max)(0.0f, avail_w), horizontal_scroll_dip_);
         horizontal_scroll_dip_ = h_scrollbar_->GetScrollOffset();
+        h_smooth_scroll_.UpdateBounds(GetHost(), horizontal_scroll_dip_, h_scrollbar_->GetMaxScrollOffset());
         const bool scrollable = h_scrollbar_->IsScrollable();
         h_scrollbar_->SetVisible(scrollable);
         return scrollable;
@@ -1462,9 +1466,17 @@ void RecycleBinView::OnPaintOverlay(const ui::PaintContext& ctx) {
             const bool is_en = (I18n::GetLanguage() == Language::EnUS);
             const std::wstring hint = is_en ? L"Recycle Bin is empty." : ZhUiC(L"回收站为空");
             const float box_w = (std::min)(360.0f, local.Width() - 32.0f);
-            if (auto layout = ctx.brushes->CreateTextLayout(
-                    hint, TextFormatRole::Body, box_w, 32.0f, true)) {
-                layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            auto* body_base = ctx.brushes->GetTextFormat(TextFormatRole::Body);
+            auto* empty_fmt = ctx.brushes->GetOrCreateTextFormat(
+                L"Segoe UI Variable Text",
+                body_base ? body_base->GetFontSize() : 14.0f,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                DWRITE_WORD_WRAPPING_NO_WRAP);
+            if (auto layout = ctx.brushes->GetOrCreateTextLayout(
+                    hint, empty_fmt, box_w, 32.0f, true)) {
                 ctx.dc->DrawTextLayout(
                     D2D1::Point2F((local.Width() - box_w) * 0.5f, center_y + 2.0f),
                     layout.Get(),
@@ -1559,20 +1571,29 @@ void RecycleBinView::PaintColumnHeaderBar(const ui::PaintContext& ctx) {
                 !items_.empty() ? 1.0f : 0.45f);
         }
         if (text_rc.Width() > 4.0f) {
-            if (auto layout = ctx.brushes->CreateTextLayout(
-                    titles[i],
-                    TextFormatRole::Caption,
-                    text_rc.Width(),
-                    text_rc.Height(),
-                    true)) {
-                if (i == 3) {
-                    layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                }
+            Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+            if (i == 3) {
+                auto* cap_base = ctx.brushes->GetTextFormat(TextFormatRole::Caption);
+                auto* trail_fmt = ctx.brushes->GetOrCreateTextFormat(
+                    L"Segoe UI Variable Text",
+                    cap_base ? cap_base->GetFontSize() : 12.0f,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    DWRITE_WORD_WRAPPING_NO_WRAP);
+                layout = ctx.brushes->GetOrCreateTextLayout(
+                    titles[i], trail_fmt, text_rc.Width(), text_rc.Height(), true);
+            } else {
+                layout = ctx.brushes->GetOrCreateTextLayout(
+                    titles[i], TextFormatRole::Caption, text_rc.Width(), text_rc.Height(), true);
+            }
+            if (layout) {
                 ctx.dc->DrawTextLayout(
                     D2D1::Point2F(text_rc.left, text_rc.top),
                     layout.Get(),
                     ctx.brushes->GetBrush(is_sorted ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextSecondary),
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             }
         }
 
@@ -1698,7 +1719,7 @@ void RecycleBinView::PaintRowItem(
             col0_rc.top,
             (std::max)(10.0f, col0_rc.right - (icon_rc.right + 12.0f)),
             col0_rc.Height());
-        if (auto layout = ctx.brushes->CreateTextLayout(
+        if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                 entry.display_name,
                 TextFormatRole::Body,
                 name_rc.Width(),
@@ -1728,7 +1749,7 @@ void RecycleBinView::PaintRowItem(
         if (sub_texts[c].empty()) {
             continue;
         }
-        if (auto layout = ctx.brushes->CreateTextLayout(
+        if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                 sub_texts[c],
                 TextFormatRole::Caption,
                 cell_rc.Width(),
@@ -2018,6 +2039,30 @@ void RecycleBinView::OnMouseDoubleClick(ui::MouseEvent& event) {
 }
 
 void RecycleBinView::OnMouseWheel(ui::MouseEvent& event) {
+    if ((ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift) || event.is_horizontal_wheel) &&
+        h_scrollbar_ && h_scrollbar_->IsVisible()) {
+        const float max_x = h_scrollbar_->GetMaxScrollOffset();
+        if (max_x > 0.5f) {
+            h_smooth_scroll_.HandleWheel(
+                this,
+                horizontal_scroll_dip_,
+                max_x,
+                event.wheel_delta,
+                64.0f,
+                [this](float new_x) {
+                    if (std::abs(new_x - horizontal_scroll_dip_) > 0.05f) {
+                        horizontal_scroll_dip_ = new_x;
+                        if (h_scrollbar_) {
+                            h_scrollbar_->SetScrollOffset(horizontal_scroll_dip_);
+                        }
+                        Invalidate();
+                    }
+                },
+                event.raw_wheel_delta);
+        }
+        event.handled = true;
+        return;
+    }
     if (viewport_) {
         viewport_->OnMouseWheel(event);
     }

@@ -2,6 +2,7 @@
 
 #include "core/config/ThemeManager.h"
 #include "os/services/DefenderSecurityService.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/controls/PopupMenuWindow.h"
 
 namespace liteshell::modules::taskbar {
@@ -408,7 +409,7 @@ public:
                     bmp,
                     icon_dest,
                     icon_alpha,
-                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                    D2D1_INTERPOLATION_MODE_LINEAR);
             } else {
                 ctx.brushes->DrawIconGlyph(
                     ctx.dc,
@@ -438,6 +439,17 @@ public:
 
     void ResetScrollbar() noexcept {
         scrollbar_.Reset();
+        smooth_scroll_.Cancel(GetHost(), 0.0f);
+        pointer_inside_ = false;
+    }
+
+    void UpdateScrollBounds() noexcept {
+        if (owner_ != nullptr) {
+            smooth_scroll_.UpdateBounds(
+                GetHost(),
+                owner_->scroll_offset_y_dip_,
+                owner_->max_scroll_y_dip_);
+        }
     }
 
     [[nodiscard]] bool IsDraggingScrollbar() const noexcept {
@@ -479,12 +491,16 @@ public:
                 owner_->scroll_offset_y_dip_,
                 &sb_changed,
                 20.0f)) {
+            smooth_scroll_.Cancel(GetHost(), owner_->scroll_offset_y_dip_);
             if (sb_changed) {
                 Invalidate();
             }
             event.handled = true;
             return;
         }
+
+        pointer_inside_ = true;
+        last_pointer_local_pos_dip_ = event.local_pos_dip;
 
         // Handle drag-to-pin onto TaskbarWindow!
         if (owner_->pressed_index_.has_value() &&
@@ -566,6 +582,7 @@ public:
         if (!owner_) {
             return;
         }
+        pointer_inside_ = false;
         if (!owner_->is_dragging_icon_ && !scrollbar_.dragging) {
             const bool sb_was_hovered = scrollbar_.hovered;
             scrollbar_.hovered = false;
@@ -595,6 +612,7 @@ public:
                     event.local_pos_dip,
                     owner_->scroll_offset_y_dip_,
                     20.0f)) {
+                smooth_scroll_.Cancel(GetHost(), owner_->scroll_offset_y_dip_);
                 owner_->hovered_index_.reset();
                 owner_->pressed_index_.reset();
                 owner_->is_dragging_icon_ = false;
@@ -787,22 +805,35 @@ public:
         if (!owner_ || !HasScrollbar() || event.is_horizontal_wheel) {
             return;
         }
+        pointer_inside_ = true;
+        last_pointer_local_pos_dip_ = event.local_pos_dip;
         const float step = kCellSizeDip + kCellGapDip;
-        const float prev = owner_->scroll_offset_y_dip_;
-        owner_->scroll_offset_y_dip_ = std::clamp(
-            prev - event.wheel_delta * step,
-            0.0f,
-            owner_->max_scroll_y_dip_);
-        if (std::abs(owner_->scroll_offset_y_dip_ - prev) > 0.05f) {
-            const auto hit = owner_->HitTestCellIndex(event.local_pos_dip);
-            if (hit != owner_->hovered_index_) {
-                owner_->hovered_index_ = hit;
-                if (owner_->hover_tooltip_cb_) {
-                    owner_->hover_tooltip_cb_({});
+        smooth_scroll_.HandleWheel(
+            this,
+            owner_->scroll_offset_y_dip_,
+            owner_->max_scroll_y_dip_,
+            event.wheel_delta,
+            step,
+            [this](float new_y) {
+                if (!owner_) {
+                    return;
                 }
-            }
-            Invalidate();
-        }
+                const float clamped = std::clamp(new_y, 0.0f, owner_->max_scroll_y_dip_);
+                if (std::abs(clamped - owner_->scroll_offset_y_dip_) > 0.05f) {
+                    owner_->scroll_offset_y_dip_ = clamped;
+                    if (pointer_inside_ && !scrollbar_.dragging) {
+                        const auto hit = owner_->HitTestCellIndex(last_pointer_local_pos_dip_);
+                        if (hit != owner_->hovered_index_) {
+                            owner_->hovered_index_ = hit;
+                            if (owner_->hover_tooltip_cb_) {
+                                owner_->hover_tooltip_cb_({});
+                            }
+                        }
+                    }
+                    Invalidate();
+                }
+            },
+            event.raw_wheel_delta);
         event.handled = true;
     }
 
@@ -816,6 +847,9 @@ public:
 private:
     TrayOverflowFlyout* owner_ = nullptr;
     ui::InlineVerticalScrollbar scrollbar_;
+    bool pointer_inside_ = false;
+    PointF last_pointer_local_pos_dip_{};
+    ui::SmoothScrollController smooth_scroll_;
 };
 
 // ============================================================================
@@ -1161,6 +1195,9 @@ void TrayOverflowFlyout::UpdateFlyoutWindowPlacement() {
     viewport_height_dip_ = flyout_h_dip;
     max_scroll_y_dip_ = (std::max)(0.0f, content_height_dip_ - viewport_height_dip_);
     scroll_offset_y_dip_ = std::clamp(scroll_offset_y_dip_, 0.0f, max_scroll_y_dip_);
+    if (grid_widget_) {
+        grid_widget_->UpdateScrollBounds();
+    }
 
     const float extra_right_dip = (max_scroll_y_dip_ > 0.5f) ? kScrollbarExtraRightPadDip : 0.0f;
     const float flyout_w_dip =
@@ -1944,7 +1981,13 @@ std::optional<LRESULT> TrayOverflowFlyout::HandleMessage(
     if (auto ui_res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam);
         ui_res.has_value()) {
         if (surface_.HasDirtyRegion()) {
-            PaintFlyoutFrame();
+            const bool defer_to_wm_paint =
+                ((msg == WM_MOUSEMOVE) &&
+                 ((wparam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0)) ||
+                (msg == WM_TIMER);
+            if (!defer_to_wm_paint) {
+                PaintFlyoutFrame();
+            }
         }
         return ui_res;
     }

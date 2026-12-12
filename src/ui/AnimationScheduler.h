@@ -74,6 +74,7 @@ public:
     using PointUpdateCallback = std::function<void(const PointF& value)>;
     using RectUpdateCallback = std::function<void(const RectF& value)>;
     using ColorUpdateCallback = std::function<void(const ColorRgba& value)>;
+    using TickCallback = std::function<bool(float delta_ms)>;
     using CompletionCallback = std::function<void(bool completed_naturally)>;
     using FrameInvalidationCallback = std::function<void()>;
     using ActiveStateChangedCallback = std::function<void(bool has_active_animations)>;
@@ -83,6 +84,10 @@ public:
 
     AnimationScheduler(const AnimationScheduler&) = delete;
     AnimationScheduler& operator=(const AnimationScheduler&) = delete;
+
+    // Unified UI motion policy: returns false when Power/Energy Saver is active,
+    // inside a Remote Desktop session, or when Windows client-area animations are disabled.
+    [[nodiscard]] static bool AreUiAnimationsEnabled() noexcept;
 
     // Registers an optional callback invoked whenever a VSync tick updates at least one animation.
     void SetFrameInvalidationCallback(FrameInvalidationCallback callback);
@@ -135,6 +140,13 @@ public:
         float delay_ms = 0.0f,
         uint64_t owner_tag = 0);
 
+    // Starts a continuous per-frame callback (e.g. physics-driven smooth scroll).
+    // The callback receives elapsed frame delta_ms and returns true to continue or false to finish.
+    AnimationHandle StartTick(
+        TickCallback on_tick,
+        CompletionCallback on_complete = nullptr,
+        uint64_t owner_tag = 0);
+
     // Cancels a specific animation by handle.
     bool Cancel(AnimationHandle handle, bool invoke_completion = false);
 
@@ -173,6 +185,7 @@ private:
         bool started{false};
 
         std::function<void(float eased_t)> evaluate_fn;
+        TickCallback tick_fn;
         CompletionCallback on_complete;
     };
 
@@ -188,6 +201,7 @@ private:
 
     AnimationHandle next_handle_{1};
     bool is_ticking_{false};
+    uint32_t immediate_complete_depth_{0};
     bool last_notified_active_{false};
     std::chrono::steady_clock::time_point last_tick_time_{};
     bool has_last_tick_time_{false};

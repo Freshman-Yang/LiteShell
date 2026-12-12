@@ -9,6 +9,7 @@
 #include "ui/controls/InlineEditBox.h"
 #include "ui/controls/ItemCheckboxPainter.h"
 #include "ui/controls/MessageDialogWindow.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/controls/ScrollBarControl.h"
 
 #include <knownfolders.h>
@@ -709,6 +710,16 @@ constexpr size_t kColorPickerPresetCount = 8;
         : ZhUiStr(std::format(L"{} 分 {} 秒", mins, rem));
 }
 
+[[nodiscard]] std::wstring FormatEnergySaverThresholdLabel(uint32_t percent) {
+    if (percent == 0u) {
+        return std::wstring(TrZhEn(L"从不", L"Never"));
+    }
+    if (percent >= 100u) {
+        return std::wstring(TrZhEn(L"始终", L"Always"));
+    }
+    return std::format(L"{}%", percent);
+}
+
 [[nodiscard]] std::wstring_view FormatTouchpadSensitivityLabel(uint32_t level) noexcept {
     switch (level) {
         case 0u:
@@ -1107,6 +1118,43 @@ public:
         InitNetAdvEditInputs();
         InitVpnAddInputs();
         InitColorPickerInputs();
+        smooth_scroll_.SetOnSettledCallback([this]() {
+            if (owner_ == nullptr || owner_->active_modal_ != OverlayModalKind::None) {
+                return;
+            }
+            bool need_content_repaint =
+                (owner_->active_tab_ == NavTab::Personalization || owner_->active_tab_ == NavTab::About);
+            if (const ui::WidgetHost* host = GetHost(); host != nullptr && host->GetHwnd() != nullptr) {
+                POINT pt{};
+                RECT client_rc{};
+                if (::GetCursorPos(&pt) != FALSE &&
+                    ::ScreenToClient(host->GetHwnd(), &pt) != FALSE &&
+                    ::GetClientRect(host->GetHwnd(), &client_rc) != FALSE &&
+                    ::PtInRect(&client_rc, pt) != FALSE) {
+                    const uint32_t dpi = host->GetDpi();
+                    const PointF local_pt{
+                        PhysicalToDip(pt.x, dpi),
+                        PhysicalToDip(pt.y, dpi),
+                    };
+                    const HitTarget hit = HitTestAt(local_pt);
+                    if (hit != hovered_) {
+                        const bool both_in_content =
+                            IsContentAreaZone(hovered_.zone) && IsContentAreaZone(hit.zone);
+                        hovered_ = hit;
+                        SetCursor(IsInteractiveZone(hit.zone) ? ui::CursorType::Hand : ui::CursorType::Arrow);
+                        if (both_in_content) {
+                            need_content_repaint = true;
+                        } else {
+                            Invalidate();
+                            need_content_repaint = false;
+                        }
+                    }
+                }
+            }
+            if (need_content_repaint) {
+                InvalidateContentViewport();
+            }
+        });
     }
 
     void SetColorPickerInputsVisible(bool visible) {
@@ -1269,6 +1317,7 @@ public:
         updates_section_row_index_.reset();
         content_height_dip_ = 0.0f;
         scroll_y_dip_ = 0.0f;
+        smooth_scroll_.Cancel(GetHost(), 0.0f);
         hovered_ = {};
         pressed_ = {};
         dragging_sv_ = false;
@@ -1293,14 +1342,87 @@ public:
         corner_sprite_cache_.clear();
         corner_sprite_cache_.shrink_to_fit();
         corner_sprite_dc_ = nullptr;
+        centered_format_cache_.fill({});
+    }
+
+    [[nodiscard]] static bool IsContentAreaZone(HitTarget::Zone zone) noexcept {
+        return zone != HitTarget::Zone::CloseButton &&
+               zone != HitTarget::Zone::MinimizeButton &&
+               zone != HitTarget::Zone::NavItem;
+    }
+
+    void InvalidateContentViewport() {
+        if (owner_ == nullptr ||
+            owner_->mode_ != DialogMode::FullSettings ||
+            owner_->active_modal_ != OverlayModalKind::None ||
+            owner_->inline_toast_kind_ != InlineToastKind::None) {
+            Invalidate();
+            return;
+        }
+        if (auto* host = GetHost()) {
+            const RectF vp = GetContentViewportRect();
+            if (!vp.IsEmpty()) {
+                host->InvalidateRectDip(vp);
+                return;
+            }
+        }
+        Invalidate();
+    }
+
+    [[nodiscard]] IDWriteTextFormat* GetCenteredTextFormat(
+        core::BrushAndFontCache* brushes,
+        core::TextFormatRole role) const noexcept {
+        if (brushes == nullptr) {
+            return nullptr;
+        }
+        size_t slot = 0;
+        if (role == core::TextFormatRole::Caption) {
+            slot = 0;
+        } else if (role == core::TextFormatRole::Subtitle) {
+            slot = 1;
+        } else if (role == core::TextFormatRole::Title) {
+            slot = 2;
+        } else {
+            return brushes->GetTextFormat(role);
+        }
+        IDWriteTextFormat* base_fmt = brushes->GetTextFormat(role);
+        if (base_fmt == nullptr) {
+            return nullptr;
+        }
+        auto& entry = centered_format_cache_[slot];
+        if (entry.base_fmt == base_fmt && entry.centered_fmt != nullptr) {
+            return entry.centered_fmt;
+        }
+        const UINT32 name_len = base_fmt->GetFontFamilyNameLength();
+        std::wstring family(name_len + 1u, L'\0');
+        if (FAILED(base_fmt->GetFontFamilyName(family.data(), name_len + 1u))) {
+            return base_fmt;
+        }
+        family.resize(name_len);
+        IDWriteTextFormat* centered = brushes->GetOrCreateTextFormat(
+            family,
+            base_fmt->GetFontSize(),
+            base_fmt->GetFontWeight(),
+            base_fmt->GetFontStyle(),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            DWRITE_WORD_WRAPPING_NO_WRAP);
+        if (centered != nullptr) {
+            entry.base_fmt = base_fmt;
+            entry.centered_fmt = centered;
+            return centered;
+        }
+        return base_fmt;
     }
 
     void ResetScroll() noexcept {
         scroll_y_dip_ = 0.0f;
+        smooth_scroll_.Cancel(GetHost(), 0.0f);
     }
 
     void ScrollToBottom() noexcept {
         scroll_y_dip_ = GetMaxScrollDip();
+        smooth_scroll_.Cancel(GetHost(), scroll_y_dip_);
         ArrangeHotspotEditInputs();
     }
 
@@ -1310,6 +1432,7 @@ public:
             const float target_y =
                 (std::max)(0.0f, rows_[*updates_section_row_index_].top_dip - kContentPadTopDip);
             scroll_y_dip_ = std::clamp(target_y, 0.0f, GetMaxScrollDip());
+            smooth_scroll_.Cancel(GetHost(), scroll_y_dip_);
             ArrangeHotspotEditInputs();
             return;
         }
@@ -1511,13 +1634,24 @@ public:
             const RectF body_rc{18.0f, kHeaderHeightDip + 2.0f, local.Width() - 18.0f, local.Height() - 14.0f};
             PaintUninstallCardBody(ctx, body_rc, is_dark);
         } else {
-            PaintHeaderBar(
-                ctx,
-                local,
-                TrZhEn(L"设置", L"Settings"),
-                core::FluentIconGlyph::Settings);
-            PaintNavigationSidebar(ctx, local, is_dark);
-            PaintContentViewport(ctx, local, is_dark);
+            const RectF& dirty = ctx.clip_rect_dip;
+            const bool full_dirty = dirty.IsEmpty() ||
+                (dirty.Width() >= local.Width() - 1.0f && dirty.Height() >= local.Height() - 1.0f);
+            // Header elements sit strictly above kHeaderHeightDip - 2.0f and Sidebar items sit
+            // strictly left of GetSidebarWidthDip() - 2.0f, so content-viewport scroll frames skip both safely.
+            if (full_dirty || dirty.top < kHeaderHeightDip - 2.0f) {
+                PaintHeaderBar(
+                    ctx,
+                    local,
+                    TrZhEn(L"设置", L"Settings"),
+                    core::FluentIconGlyph::Settings);
+            }
+            if (full_dirty || dirty.left < GetSidebarWidthDip() - 2.0f) {
+                PaintNavigationSidebar(ctx, local, is_dark);
+            }
+            if (full_dirty || dirty.Intersects(GetContentViewportRect())) {
+                PaintContentViewport(ctx, local, is_dark);
+            }
 
             if (owner_->active_modal_ != OverlayModalKind::None) {
                 PaintModalOverlay(ctx, local, is_dark);
@@ -1598,7 +1732,8 @@ public:
                 sb_track, content_height_dip_, vp.Height(), event.local_pos_dip, scroll_y_dip_, &sb_changed, 28.0f)) {
             if (sb_changed) {
                 ClampScroll();
-                Invalidate();
+                smooth_scroll_.Cancel(GetHost(), scroll_y_dip_);
+                InvalidateContentViewport();
             }
             event.handled = true;
             return;
@@ -2134,9 +2269,10 @@ public:
                 scrollbar_.HandleMouseDown(
                     sb_track, content_height_dip_, vp.Height(), event.local_pos_dip, scroll_y_dip_, 28.0f)) {
                 ClampScroll();
+                smooth_scroll_.Cancel(GetHost(), scroll_y_dip_);
                 pressed_ = {};
                 CaptureMouse();
-                Invalidate();
+                InvalidateContentViewport();
                 event.handled = true;
                 return;
             }
@@ -2262,18 +2398,43 @@ public:
         if (owner_->active_modal_ != OverlayModalKind::None) {
             return;
         }
-        if (GetMaxScrollDip() <= 0.5f) {
+        const float max_scroll = GetMaxScrollDip();
+        if (max_scroll <= 0.5f) {
             return;
         }
-        UINT wheel_lines = 3;
-        (void)::SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &wheel_lines, 0);
-        const float step_dip = (wheel_lines == WHEEL_PAGESCROLL)
-            ? (std::max)(120.0f, GetContentViewportRect().Height() * 0.85f)
-            : static_cast<float>(std::clamp<UINT>(wheel_lines, 1u, 12u)) * 32.0f;
-        scroll_y_dip_ -= event.wheel_delta * step_dip;
-        ClampScroll();
-        hovered_ = HitTestAt(event.local_pos_dip);
-        Invalidate();
+        const float notch_dist = ui::SmoothScrollController::ComputeWheelNotchDistanceDip(
+            32.0f, GetContentViewportRect().Height());
+        smooth_scroll_.HandleWheel(
+            this,
+            scroll_y_dip_,
+            max_scroll,
+            event.wheel_delta,
+            notch_dist,
+            [this](float new_y) {
+                if (owner_ == nullptr || owner_->active_modal_ != OverlayModalKind::None) {
+                    smooth_scroll_.Cancel(GetHost(), scroll_y_dip_);
+                    return;
+                }
+                const float clamped = std::clamp(new_y, 0.0f, GetMaxScrollDip());
+                if (std::abs(clamped - scroll_y_dip_) > 0.05f) {
+                    scroll_y_dip_ = clamped;
+                    ArrangeHotspotEditInputs();
+                    InvalidateContentViewport();
+                }
+            },
+            event.raw_wheel_delta);
+        const HitTarget hit = HitTestAt(event.local_pos_dip);
+        if (hit != hovered_) {
+            const bool both_in_content =
+                IsContentAreaZone(hovered_.zone) && IsContentAreaZone(hit.zone);
+            hovered_ = hit;
+            SetCursor(IsInteractiveZone(hit.zone) ? ui::CursorType::Hand : ui::CursorType::Arrow);
+            if (both_in_content) {
+                InvalidateContentViewport();
+            } else {
+                Invalidate();
+            }
+        }
         event.handled = true;
     }
 
@@ -3844,7 +4005,9 @@ private:
     }
 
     void ClampScroll() {
-        scroll_y_dip_ = std::clamp(scroll_y_dip_, 0.0f, GetMaxScrollDip());
+        const float max_scroll = GetMaxScrollDip();
+        scroll_y_dip_ = std::clamp(scroll_y_dip_, 0.0f, max_scroll);
+        smooth_scroll_.UpdateBounds(GetHost(), scroll_y_dip_, max_scroll);
         ArrangeHotspotEditInputs();
     }
 
@@ -4218,7 +4381,67 @@ private:
             rows_.push_back(std::move(r));
         }
 
-        // 4. Accent Color (sleek color preview pill + in-app Fluent Color Picker modal)
+        // 4. Animation Effects
+        {
+            const bool rdp_active = os::PowerAndSession::IsRemoteDesktopSession();
+            const bool sys_anim_pref = os::PowerAndSession::QuerySystemUiAnimationsPreference();
+            const bool suppressed_by_power_saver =
+                !rdp_active &&
+                sys_anim_pref &&
+                os::PowerAndSession::IsPowerSaverAnimationsSuppressed();
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"动画效果", L"Animation effects"));
+            if (rdp_active) {
+                r.subtitle = std::wstring(TrZhEn(
+                    L"远程桌面会话中已临时关闭",
+                    L"Temporarily off in Remote Desktop"));
+            } else if (suppressed_by_power_saver) {
+                r.subtitle = std::wstring(TrZhEn(
+                    L"已由节电模式临时关闭",
+                    L"Temporarily off in Energy Saver"));
+            } else {
+                r.subtitle = std::wstring(TrZhEn(
+                    L"控制平滑滚动与界面过渡动画",
+                    L"Smooth scrolling and UI transition animations"));
+            }
+            r.height_dip = kCardRowTallHeightDip;
+            r.enabled = !rdp_active;
+            r.toggle_on = os::PowerAndSession::AreSystemUiAnimationsEnabled();
+            r.on_toggle = [this](bool on) {
+                if (os::PowerAndSession::IsRemoteDesktopSession()) {
+                    RebuildRows();
+                    return;
+                }
+                const bool saver_active = os::PowerAndSession::IsEffectivePowerSaverActive();
+                if (saver_active) {
+                    if (on) {
+                        const bool sys_pref_already_on =
+                            os::PowerAndSession::QuerySystemUiAnimationsPreference();
+                        os::PowerAndSession::SetPowerSaverAnimationsOverride(
+                            true,
+                            /*mutated_system_pref=*/!sys_pref_already_on);
+                        if (!sys_pref_already_on) {
+                            (void)os::PowerAndSession::SetSystemUiAnimationsPreference(true);
+                        }
+                    } else {
+                        const bool had_mutated_pref =
+                            os::PowerAndSession::DidPowerSaverAnimationsOverrideMutateSystemPref();
+                        os::PowerAndSession::SetPowerSaverAnimationsOverride(false);
+                        if (had_mutated_pref) {
+                            (void)os::PowerAndSession::SetSystemUiAnimationsPreference(false);
+                        }
+                    }
+                } else {
+                    os::PowerAndSession::SetPowerSaverAnimationsOverride(false);
+                    (void)os::PowerAndSession::SetSystemUiAnimationsPreference(on);
+                }
+                RebuildRows();
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        // 5. Accent Color (sleek color preview pill + in-app Fluent Color Picker modal)
         {
             const ColorRgba active_accent = (owner_ && owner_->ctx_.themeManager != nullptr)
                 ? owner_->ctx_.themeManager->GetResolvedTheme().accent_base
@@ -4240,7 +4463,7 @@ private:
             rows_.push_back(std::move(r));
         }
 
-        // 5. Accent on title bars & borders
+        // 6. Accent on title bars & borders
         {
             SettingRow r{};
             r.kind = RowKind::Toggle;
@@ -4453,7 +4676,7 @@ private:
         // Group 2.5: Lock screen background & sign-in preferences
         {
             if (!owner_->lock_screen_loaded_) {
-                owner_->RefreshLockScreenInfo();
+                owner_->RefreshLockScreenInfoAsync(false);
             }
             if (owner_) {
                 owner_->EnsurePersonalizationLockScreenLoaded(false);
@@ -5716,11 +5939,8 @@ private:
     }
 
     void BuildDisplayTab() {
-        if (owner_->displays_.empty()) {
-            owner_->RefreshDisplaySnapshots();
-        }
-        if (!owner_->system_power_snapshots_loaded_) {
-            owner_->RefreshSystemAndPowerSnapshots();
+        if (!owner_->displays_loaded_ || !owner_->system_power_snapshots_loaded_) {
+            owner_->RefreshDisplayAndPowerAsync(false);
         }
 
         // Group 1: Display
@@ -5729,7 +5949,9 @@ private:
         if (owner_->displays_.empty()) {
             SettingRow empty_r{};
             empty_r.kind = RowKind::EmptyHint;
-            empty_r.title = std::wstring(TrZhEn(L"未检测到活动显示器", L"No active display detected"));
+            empty_r.title = !owner_->displays_loaded_
+                ? std::wstring(TrZhEn(L"正在读取显示器信息...", L"Loading display info..."))
+                : std::wstring(TrZhEn(L"未检测到活动显示器", L"No active display detected"));
             empty_r.height_dip = 48.0f;
             rows_.push_back(std::move(empty_r));
         } else {
@@ -5965,7 +6187,7 @@ private:
 
     void BuildDevicesTab() {
         if (!owner_->hardware_loaded_) {
-            owner_->RefreshHardwareSnapshots();
+            owner_->RefreshHardwareAsync(false);
         }
 
         // Group 1: Bluetooth (only when Bluetooth hardware is present)
@@ -8214,7 +8436,7 @@ private:
 
     void BuildPowerSection() {
         if (!owner_->system_power_snapshots_loaded_) {
-            owner_->RefreshSystemAndPowerSnapshots();
+            owner_->RefreshDisplayAndPowerAsync(false);
         }
 
         const auto& pwr = owner_->power_snapshot_;
@@ -8400,6 +8622,74 @@ private:
                 }
 
                 rows_.push_back(std::move(grid_row));
+
+                // Battery Energy Saver automation options (only shown on battery-equipped devices)
+                if (pwr.energy_saver_threshold_supported) {
+                    SettingRow r{};
+                    r.kind = RowKind::Dropdown;
+                    r.title = std::wstring(TrZhEn(
+                        L"低电量自动开启节电模式",
+                        L"Automatically turn on energy saver at"));
+                    r.subtitle = std::wstring(TrZhEn(
+                        L"与系统节能阈值同步，低于设定电量时自动启用节电",
+                        L"Synced with Windows Energy Saver threshold"));
+                    r.height_dip = kCardRowTallHeightDip;
+
+                    InlineActionBtn combo{};
+                    combo.label = FormatEnergySaverThresholdLabel(pwr.energy_saver_threshold_percent);
+                    combo.dropdown_chevron = true;
+                    combo.min_width_dip = 128.0f;
+                    combo.on_click = [this, cur_pct = pwr.energy_saver_threshold_percent](const RectI& anchor_px) {
+                        ShowEnergySaverThresholdDropdownMenu(
+                            cur_pct,
+                            anchor_px,
+                            [this](uint32_t pct) {
+                                if (!owner_) return;
+                                if (!os::SetEnergySaverBatteryThresholdPercent(pct)) {
+                                    owner_->ShowToastWarning(std::wstring(TrZhEn(
+                                        L"节电电量阈值更新失败",
+                                        L"Failed to update energy saver threshold")));
+                                }
+                                owner_->RefreshSystemAndPowerSnapshots();
+                                if (owner_->ctx_.eventBus != nullptr) {
+                                    owner_->ctx_.eventBus->Publish(
+                                        events::PowerSaverPolicyChangedEvent{/*thresholdChanged=*/true});
+                                }
+                                RebuildRows();
+                            });
+                    };
+                    r.buttons.push_back(std::move(combo));
+                    rows_.push_back(std::move(r));
+                }
+
+                {
+                    const bool auto_disable_on_ac =
+                        (owner_ && owner_->ctx_.configCenter != nullptr)
+                            ? owner_->ctx_.configCenter->GetConfig().general.power_saver_auto_disable_on_ac
+                            : true;
+                    SettingRow r{};
+                    r.kind = RowKind::Toggle;
+                    r.title = std::wstring(TrZhEn(
+                        L"接通电源后自动关闭节电模式",
+                        L"Turn off energy saver when plugged in"));
+                    r.subtitle = std::wstring(TrZhEn(
+                        L"插入电源时自动恢复亮度、刷新率与界面动效",
+                        L"Restore brightness, refresh rate, and animations on AC power"));
+                    r.height_dip = kCardRowTallHeightDip;
+                    r.toggle_on = auto_disable_on_ac;
+                    r.on_toggle = [this](bool on) {
+                        if (!owner_ || !owner_->ctx_.configCenter) return;
+                        auto cfg = owner_->ctx_.configCenter->GetConfig();
+                        cfg.general.power_saver_auto_disable_on_ac = on;
+                        (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                        if (owner_->ctx_.eventBus != nullptr) {
+                            owner_->ctx_.eventBus->Publish(
+                                events::PowerSaverPolicyChangedEvent{/*thresholdChanged=*/false});
+                        }
+                        RebuildRows();
+                    };
+                    rows_.push_back(std::move(r));
+                }
             } else {
                 if (pwr.overlay_supported) {
                     SettingRow r{};
@@ -9388,8 +9678,8 @@ private:
     }
 
     void BuildLanguageAndInputSection() {
-        if (!owner_->system_power_snapshots_loaded_ && owner_->input_snapshot_.enabled_profiles.empty()) {
-            owner_->input_snapshot_ = os::QueryInputSettingsSnapshot();
+        if (!owner_->input_snapshot_loaded_) {
+            owner_->RefreshTimeAndInputAsync(false);
         }
         // Windows Input Methods & Keyboards
         {
@@ -9929,7 +10219,7 @@ private:
         // Group 1: Date & Time
         {
             if (!owner_->datetime_loaded_) {
-                owner_->RefreshDateTimeSnapshot();
+                owner_->RefreshTimeAndInputAsync(false);
             }
             const auto& dt = owner_->datetime_snapshot_;
 
@@ -10017,7 +10307,7 @@ private:
             owner_->EnsureRadioNetworkLoaded();
         }
         if (!owner_->proxy_loaded_) {
-            owner_->RefreshProxySnapshot();
+            owner_->RefreshProxyAsync(false);
         }
         if (!owner_->vpn_loaded_) {
             owner_->RefreshVpnEntriesAsync();
@@ -11572,7 +11862,7 @@ private:
 
     void BuildAboutTab() {
         if (!owner_->device_about_loaded_) {
-            owner_->RefreshDeviceAboutSnapshot();
+            owner_->RefreshDeviceAboutAsync(false);
         }
         owner_->EnsureAboutWallpaperPreviewLoaded();
         const auto& dev = owner_->device_about_;
@@ -13214,6 +13504,45 @@ private:
                 if (!alive || !alive->alive.load(std::memory_order_acquire)) return;
                 if (on_pick) {
                     on_pick(sec);
+                }
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    void ShowEnergySaverThresholdDropdownMenu(
+        uint32_t current_pct,
+        const RectI& anchor_px,
+        std::function<void(uint32_t)> on_pick) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        static constexpr std::array<uint32_t, 7> kPresets = {
+            0u, 10u, 20u, 30u, 40u, 50u, 100u,
+        };
+
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(kPresets.size());
+        auto alive = owner_->alive_token_;
+        for (uint32_t pct : kPresets) {
+            ui::PopupMenuItem item{};
+            item.label = FormatEnergySaverThresholdLabel(pct);
+            item.is_checked = (pct == current_pct);
+            item.is_radio_check = true;
+            item.on_invoke = [alive, on_pick, pct]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire)) return;
+                if (on_pick) {
+                    on_pick(pct);
                 }
             };
             items.push_back(std::move(item));
@@ -15254,13 +15583,12 @@ private:
             ctx.dc, icon_glyph, icon_rc, core::ThemeBrushRole::AccentTextFill, 16.0f);
 
         const float title_right_reserve = IsResizableMode() ? 190.0f : 100.0f;
-        if (auto layout = ctx.brushes->CreateTextLayout(
+        if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                 title_text,
                 core::TextFormatRole::BodyStrong,
                 (std::max)(40.0f, local.Width() - title_right_reserve),
                 kHeaderHeightDip,
                 true)) {
-            layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
                 ctx.dc->DrawTextLayout(D2D1::Point2F(44.0f, 0.0f), layout.Get(), fg);
             }
@@ -15392,13 +15720,12 @@ private:
                 15.0f);
 
             const std::wstring_view label = TrZhEn(kNavTabs[tab_raw].zh, kNavTabs[tab_raw].en);
-            if (auto layout = ctx.brushes->CreateTextLayout(
+            if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                     label,
                     core::TextFormatRole::Body,
                     rc.Width() - 42.0f,
                     rc.Height(),
                     true)) {
-                layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(rc.left + 38.0f, rc.top), layout.Get(), fg);
                 }
@@ -15564,9 +15891,8 @@ private:
             }
             const float text_x = sw_x + kSwatchSizeDip + kSwatchGapDip;
             const float text_w = (std::max)(8.0f, rc.right - text_x - 8.0f);
-            if (auto layout = ctx.brushes->CreateTextLayout(
+            if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                     btn.label, core::TextFormatRole::Monospace, text_w, rc.Height(), true)) {
-                layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, rc.top), layout.Get(), fg_br);
             }
             return;
@@ -15600,28 +15926,32 @@ private:
                 const float avail_w = (std::max)(8.0f, rc.Width() - 8.0f - kChevronReserve);
                 const float sym_w = rc.Width() - kChevronReserve * 2.0f;
                 float draw_left = rc.left + 8.0f;
-                float draw_w = avail_w;
+                IDWriteTextFormat* cap_center =
+                    GetCenteredTextFormat(ctx.brushes, core::TextFormatRole::Caption);
 
-                if (auto measure = ctx.brushes->CreateTextLayout(
-                        btn.label, core::TextFormatRole::Caption, avail_w, rc.Height(), true)) {
+                if (auto measure = ctx.brushes->GetOrCreateTextLayout(
+                        btn.label, cap_center, avail_w, rc.Height(), true)) {
+                    IDWriteTextLayout* draw_layout = measure.Get();
+                    Microsoft::WRL::ComPtr<IDWriteTextLayout> sym_layout;
                     DWRITE_TEXT_METRICS tm{};
                     if (sym_w >= 8.0f && SUCCEEDED(measure->GetMetrics(&tm)) && (tm.width + 1.0f) <= sym_w) {
-                        draw_left = rc.left + kChevronReserve;
-                        draw_w = sym_w;
-                        measure->SetMaxWidth(draw_w);
+                        if (auto sl = ctx.brushes->GetOrCreateTextLayout(
+                                btn.label, cap_center, sym_w, rc.Height(), true)) {
+                            draw_left = rc.left + kChevronReserve;
+                            sym_layout = std::move(sl);
+                            draw_layout = sym_layout.Get();
+                        }
                     }
-                    measure->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    measure->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                    ctx.dc->DrawTextLayout(D2D1::Point2F(draw_left, rc.top), measure.Get(), fg_br);
+                    ctx.dc->DrawTextLayout(D2D1::Point2F(draw_left, rc.top), draw_layout, fg_br);
                 }
                 return;
             }
 
             const float text_w = (std::max)(8.0f, rc.Width() - 8.0f);
-            if (auto layout = ctx.brushes->CreateTextLayout(
-                    btn.label, core::TextFormatRole::Caption, text_w, rc.Height(), true)) {
-                layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            IDWriteTextFormat* cap_center =
+                GetCenteredTextFormat(ctx.brushes, core::TextFormatRole::Caption);
+            if (auto layout = ctx.brushes->GetOrCreateTextLayout(
+                    btn.label, cap_center, text_w, rc.Height(), true)) {
                 ctx.dc->DrawTextLayout(D2D1::Point2F(rc.left + 4.0f, rc.top), layout.Get(), fg_br);
             }
             return;
@@ -15631,9 +15961,8 @@ private:
         constexpr float kIconTextGapDip = 4.0f;
         const float max_text_w =
             (std::max)(8.0f, rc.Width() - 12.0f - kIconBoxWidthDip - kIconTextGapDip);
-        if (auto layout = ctx.brushes->CreateTextLayout(
+        if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                 btn.label, core::TextFormatRole::Caption, max_text_w, rc.Height(), true)) {
-            layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             DWRITE_TEXT_METRICS tm{};
             float measured_w = max_text_w;
             if (SUCCEEDED(layout->GetMetrics(&tm))) {
@@ -15673,13 +16002,12 @@ private:
                     TrZhEn(kNavTabs[tab_idx].zh, kNavTabs[tab_idx].en);
                 const float title_y = oy + kContentPadTopDip;
                 if (title_y + 36.0f >= vp.top && title_y <= vp.bottom) {
-                    if (auto layout = ctx.brushes->CreateTextLayout(
+                    if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                             page_title,
                             core::TextFormatRole::Header,
                             (std::max)(60.0f, card_right - card_left),
                             34.0f,
                             true)) {
-                        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                         if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
                             ctx.dc->DrawTextLayout(
                                 D2D1::Point2F(card_left + 2.0f, title_y),
@@ -15765,37 +16093,33 @@ private:
                 if (row.subtitle.empty()) {
                     const float title_h = row.stack_header_buttons ? kSectionHeaderHeightDip : row.height_dip;
                     if (text_pri) {
-                        if (auto layout = ctx.brushes->CreateTextLayout(
+                        if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                                 row.title,
                                 core::TextFormatRole::BodyStrong,
                                 (std::max)(40.0f, right_limit - card_left),
                                 title_h,
                                 true)) {
-                            layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                             ctx.dc->DrawTextLayout(D2D1::Point2F(card_left + 2.0f, row_top), layout.Get(), text_pri);
                         }
                     }
                 } else {
                     if (text_pri) {
-                        if (auto layout = ctx.brushes->CreateTextLayout(
+                        if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                                 row.title,
                                 core::TextFormatRole::BodyStrong,
                                 (std::max)(40.0f, right_limit - card_left),
                                 22.0f,
                                 true)) {
-                            layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                             ctx.dc->DrawTextLayout(D2D1::Point2F(card_left + 2.0f, row_top + 2.0f), layout.Get(), text_pri);
                         }
                     }
                     if (text_sec) {
-                        if (auto slayout = ctx.brushes->CreateTextLayout(
+                        if (auto slayout = ctx.brushes->GetOrCreateTextLayout(
                                 row.subtitle,
                                 core::TextFormatRole::Caption,
                                 (std::max)(40.0f, card_right - card_left - 4.0f),
                                 18.0f,
                                 true)) {
-                            slayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                            slayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                             ctx.dc->DrawTextLayout(D2D1::Point2F(card_left + 2.0f, row_top + 33.0f), slayout.Get(), text_sec);
                         }
                     }
@@ -15823,13 +16147,12 @@ private:
             if (row.kind == RowKind::EmptyHint) {
                 const float hint_left = card_left + (row.is_child_row ? 26.0f : 14.0f);
                 if (text_sec) {
-                    if (auto layout = ctx.brushes->CreateTextLayout(
+                    if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                             row.title,
                             core::TextFormatRole::Caption,
                             (std::max)(40.0f, (card_right - hint_left) - 14.0f),
                             row.height_dip,
                             true)) {
-                        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                         ctx.dc->DrawTextLayout(D2D1::Point2F(hint_left, row_top), layout.Get(), text_sec);
                     }
                 }
@@ -15838,13 +16161,12 @@ private:
 
             if (row.kind == RowKind::ButtonStrip) {
                 if (text_pri && !row.title.empty()) {
-                    if (auto layout = ctx.brushes->CreateTextLayout(
+                    if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                             row.title,
                             core::TextFormatRole::Body,
                             (std::max)(40.0f, (card_right - card_left) - 28.0f),
                             24.0f,
                             true)) {
-                        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                         ctx.dc->DrawTextLayout(D2D1::Point2F(card_left + 14.0f, row_top + 4.0f), layout.Get(), text_pri);
                     }
                 }
@@ -15862,9 +16184,8 @@ private:
             if (row.kind == RowKind::TagChips) {
                 const float text_w = (std::max)(40.0f, (card_right - card_left) - 28.0f);
                 if (text_pri) {
-                    if (auto layout = ctx.brushes->CreateTextLayout(
+                    if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                             row.title, core::TextFormatRole::Body, text_w, 20.0f, true)) {
-                        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                         ctx.dc->DrawTextLayout(
                             D2D1::Point2F(card_left + 14.0f, row_top + 10.0f),
                             layout.Get(),
@@ -15873,9 +16194,8 @@ private:
                 }
                 if (row.buttons.empty()) {
                     if (text_sec && !row.subtitle.empty()) {
-                        if (auto layout = ctx.brushes->CreateTextLayout(
+                        if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                                 row.subtitle, core::TextFormatRole::Caption, text_w, 18.0f, true)) {
-                            layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                             ctx.dc->DrawTextLayout(
                                 D2D1::Point2F(card_left + 14.0f, row_top + 32.0f),
                                 layout.Get(),
@@ -15966,10 +16286,8 @@ private:
                 }
 
                 if (text_sec && !row.title.empty()) {
-                    if (auto ll = ctx.brushes->CreateTextLayout(
+                    if (auto ll = ctx.brushes->GetOrCreateTextLayout(
                             row.title, core::TextFormatRole::Body, label_col_w, row.height_dip, true)) {
-                        ll->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                        ll->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                         ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, row_top), ll.Get(), text_sec);
                     }
                 }
@@ -16033,10 +16351,8 @@ private:
                 }
 
                 if (text_pri && !row.subtitle.empty() && right_limit - cur_x > 24.0f) {
-                    if (auto vl = ctx.brushes->CreateTextLayout(
+                    if (auto vl = ctx.brushes->GetOrCreateTextLayout(
                             row.subtitle, core::TextFormatRole::Body, right_limit - cur_x, row.height_dip, true)) {
-                        vl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                        vl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                         ctx.dc->DrawTextLayout(D2D1::Point2F(cur_x, row_top), vl.Get(), text_pri);
                     }
                 }
@@ -16088,7 +16404,9 @@ private:
                             entry.bitmap.Get(),
                             dest_rc,
                             1.0f,
-                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                            smooth_scroll_.IsAnimating()
+                                ? D2D1_INTERPOLATION_MODE_LINEAR
+                                : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
                         return true;
                     }
                     return false;
@@ -16142,10 +16460,9 @@ private:
                     const core::TextFormatRole role =
                         (compact || rw < 96.0f) ? core::TextFormatRole::Subtitle : core::TextFormatRole::Title;
                     const float text_h = (role == core::TextFormatRole::Subtitle) ? 22.0f : 30.0f;
-                    if (auto tl = ctx.brushes->CreateTextLayout(
-                            clock_text, role, (std::max)(24.0f, rw - 10.0f), text_h, true)) {
-                        tl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                        tl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    IDWriteTextFormat* clock_fmt = GetCenteredTextFormat(ctx.brushes, role);
+                    if (auto tl = ctx.brushes->GetOrCreateTextLayout(
+                            clock_text, clock_fmt, (std::max)(24.0f, rw - 10.0f), text_h, true)) {
                         const float clock_y = rc.top + std::round(rh * 0.20f);
                         if (auto* shb = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{0.0f, 0.0f, 0.0f, 0.42f})) {
                             ctx.dc->DrawTextLayout(D2D1::Point2F(rc.left + 5.0f, clock_y + 1.0f), tl.Get(), shb);
@@ -16269,13 +16586,12 @@ private:
 
             if (row.kind == RowKind::WallpaperGallery) {
                 if (text_sec && !row.title.empty()) {
-                    if (auto tl = ctx.brushes->CreateTextLayout(
+                    if (auto tl = ctx.brushes->GetOrCreateTextLayout(
                             row.title,
                             core::TextFormatRole::Caption,
                             (std::max)(80.0f, (card_right - card_left) - 28.0f),
                             20.0f,
                             true)) {
-                        tl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                         ctx.dc->DrawTextLayout(D2D1::Point2F(card_left + 14.0f, row_top + 8.0f), tl.Get(), text_sec);
                     }
                 }
@@ -16350,7 +16666,9 @@ private:
                                         entry.bitmap.Get(),
                                         thumb_rc,
                                         prs ? 0.88f : 1.0f,
-                                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                                        smooth_scroll_.IsAnimating()
+                                            ? D2D1_INTERPOLATION_MODE_LINEAR
+                                            : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
                                     drew_tile = true;
                                 }
                             }
@@ -16375,16 +16693,12 @@ private:
                             drc.right - 18.0f, drc.top + 5.0f, drc.right - 5.0f, drc.top + 18.0f);
                         FillRoundedRectZeroCurve(ctx, badge_rc, 3.0f, accent_col);
                         if (auto* check_br = ctx.brushes->GetOrCreateSolidBrush(ColorRgba{1.0f, 1.0f, 1.0f, 0.96f})) {
-                            const std::wstring glyph_str(1u, static_cast<wchar_t>(core::FluentIconGlyph::CheckMark));
-                            if (auto gl = ctx.brushes->CreateTextLayout(
-                                    glyph_str, core::TextFormatRole::IconSmall, 13.0f, 13.0f, false)) {
-                                gl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                                gl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                                ctx.dc->DrawTextLayout(
-                                    D2D1::Point2F(badge_rc.left, badge_rc.top),
-                                    gl.Get(),
-                                    check_br);
-                            }
+                            ctx.brushes->DrawIconGlyph(
+                                ctx.dc,
+                                core::FluentIconGlyph::CheckMark,
+                                RectF{badge_rc.left, badge_rc.top, badge_rc.right, badge_rc.bottom},
+                                check_br,
+                                9.5f);
                         }
                     }
                 }
@@ -16432,7 +16746,9 @@ private:
                                 owner_->about_wp_bitmap_.Get(),
                                 thumb_rc,
                                 1.0f,
-                                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                                smooth_scroll_.IsAnimating()
+                                    ? D2D1_INTERPOLATION_MODE_LINEAR
+                                    : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
                             drew_wp_bitmap = true;
                         }
                     }
@@ -16477,10 +16793,8 @@ private:
                     ? (std::max)(60.0f, text_w - badge_w - 8.0f)
                     : text_w;
                 if (text_pri) {
-                    if (auto tl = ctx.brushes->CreateTextLayout(
+                    if (auto tl = ctx.brushes->GetOrCreateTextLayout(
                             row.title, core::TextFormatRole::Title, title_max_w, 26.0f, true)) {
-                        tl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                        tl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                         ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, title_y), tl.Get(), text_pri);
                         DWRITE_TEXT_METRICS tm{};
                         if (SUCCEEDED(tl->GetMetrics(&tm))) {
@@ -16507,10 +16821,8 @@ private:
                     }
                 }
                 if (text_sec && has_sub) {
-                    if (auto sl = ctx.brushes->CreateTextLayout(
+                    if (auto sl = ctx.brushes->GetOrCreateTextLayout(
                             row.subtitle, core::TextFormatRole::Body, text_w, 20.0f, true)) {
-                        sl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                        sl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                         ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, title_y + 30.0f), sl.Get(), text_sec);
                     }
                 }
@@ -16563,9 +16875,8 @@ private:
 
                     if (text_sec && !sf.label.empty()) {
                         const float lbl_w = hov ? (std::max)(30.0f, inner_w - 18.0f) : inner_w;
-                        if (auto ll = ctx.brushes->CreateTextLayout(
+                        if (auto ll = ctx.brushes->GetOrCreateTextLayout(
                                 sf.label, core::TextFormatRole::Caption, lbl_w, 16.0f, true)) {
-                            ll->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                             ctx.dc->DrawTextLayout(D2D1::Point2F(trc.left + pad_x, lbl_y), ll.Get(), text_sec);
                         }
                     }
@@ -16611,30 +16922,42 @@ private:
                                     }
                                 } else {
                                     vl->SetMaxHeight(max_val_h);
+                                    core::PushPixelSnappedClip(
+                                        ctx.dc,
+                                        RectF::FromXYWH(trc.left + pad_x, val_y, inner_w, max_val_h),
+                                        ctx.scale_factor);
                                     ctx.dc->DrawTextLayout(
                                         D2D1::Point2F(trc.left + pad_x, val_y),
                                         vl.Get(),
-                                        text_pri,
-                                        D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                        text_pri);
+                                    ctx.dc->PopAxisAlignedClip();
                                 }
                             } else {
                                 const float val_h = (tm.height > 0.0f)
                                     ? (std::min)(max_val_h, std::ceil(tm.height) + 1.0f)
                                     : 23.0f;
                                 vl->SetMaxHeight(val_h);
+                                const bool needs_clip =
+                                    (tm.height > max_val_h + 0.5f) || (tm.width > inner_w + 0.5f);
+                                if (needs_clip) {
+                                    core::PushPixelSnappedClip(
+                                        ctx.dc,
+                                        RectF::FromXYWH(trc.left + pad_x, val_y, inner_w, val_h),
+                                        ctx.scale_factor);
+                                }
                                 ctx.dc->DrawTextLayout(
                                     D2D1::Point2F(trc.left + pad_x, val_y),
                                     vl.Get(),
-                                    text_pri,
-                                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                    text_pri);
+                                if (needs_clip) {
+                                    ctx.dc->PopAxisAlignedClip();
+                                }
                             }
                         }
                     }
                     if (text_sec && has_sub) {
-                        if (auto sl = ctx.brushes->CreateTextLayout(
+                        if (auto sl = ctx.brushes->GetOrCreateTextLayout(
                                 sf.sub_value, core::TextFormatRole::Caption, inner_w, 18.0f, true)) {
-                            sl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                            sl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                             ctx.dc->DrawTextLayout(D2D1::Point2F(trc.left + pad_x, sub_y), sl.Get(), text_sec);
                         }
                     }
@@ -16861,7 +17184,7 @@ private:
                 const float inner_w = (std::max)(120.0f, (card_right - 16.0f) - inner_left);
                 auto draw_lbl = [&](float y_off, std::wstring_view lbl) {
                     if (text_sec) {
-                        if (auto ll = ctx.brushes->CreateTextLayout(
+                        if (auto ll = ctx.brushes->GetOrCreateTextLayout(
                                 lbl, core::TextFormatRole::Caption, inner_w, 18.0f, true)) {
                             ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, row_top + y_off), ll.Get(), text_sec);
                         }
@@ -16905,7 +17228,7 @@ private:
 
                 auto draw_lbl = [&](float y_off, std::wstring_view lbl) {
                     if (text_sec) {
-                        if (auto ll = ctx.brushes->CreateTextLayout(
+                        if (auto ll = ctx.brushes->GetOrCreateTextLayout(
                                 lbl, core::TextFormatRole::Caption, inner_w, 18.0f, true)) {
                             ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, row_top + y_off), ll.Get(), text_sec);
                         }
@@ -17004,7 +17327,7 @@ private:
 
                 auto draw_lbl = [&](float y_off, std::wstring_view lbl) {
                     if (text_sec) {
-                        if (auto ll = ctx.brushes->CreateTextLayout(
+                        if (auto ll = ctx.brushes->GetOrCreateTextLayout(
                                 lbl, core::TextFormatRole::Caption, inner_w, 18.0f, true)) {
                             ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, row_top + y_off), ll.Get(), text_sec);
                         }
@@ -17033,7 +17356,7 @@ private:
                 const std::wstring err_text = ResolveActiveWifiConnectError();
                 if (!err_text.empty()) {
                     if (auto* err_br = ctx.brushes->GetBrush(core::ThemeBrushRole::Danger)) {
-                        if (auto el = ctx.brushes->CreateTextLayout(
+                        if (auto el = ctx.brushes->GetOrCreateTextLayout(
                                 err_text, core::TextFormatRole::Caption, inner_w, 18.0f, true)) {
                             ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, row_top + m.error_y), el.Get(), err_br);
                         }
@@ -17057,13 +17380,12 @@ private:
                     const float lbl_x = box_rc.right + 8.0f;
                     const float lbl_w = (std::max)(24.0f, hit_rc.right - lbl_x);
                     if (auto* cb_br = row.enabled ? text_pri : text_sec) {
-                        if (auto cl = ctx.brushes->CreateTextLayout(
+                        if (auto cl = ctx.brushes->GetOrCreateTextLayout(
                                 TrZhEn(L"自动连接", L"Connect automatically"),
                                 core::TextFormatRole::Caption,
                                 lbl_w,
                                 hit_rc.Height(),
                                 true)) {
-                            cl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                             ctx.dc->DrawTextLayout(D2D1::Point2F(lbl_x, hit_rc.top), cl.Get(), cb_br);
                         }
                     }
@@ -17118,9 +17440,8 @@ private:
                                 cur_x += icon_stride;
                             }
                             const float lbl_w = (std::max)(24.0f, col_left + gm.val_col_w - cur_x);
-                            if (auto glayout = ctx.brushes->CreateTextLayout(
+                            if (auto glayout = ctx.brushes->GetOrCreateTextLayout(
                                     hdr_cell.group_label, core::TextFormatRole::Caption, lbl_w, kHeaderH, true)) {
-                                glayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                                 ctx.dc->DrawTextLayout(D2D1::Point2F(cur_x, header_y), glayout.Get(), text_sec);
                             }
                         }
@@ -17139,13 +17460,12 @@ private:
                         const float r_y = header_y + kHeaderH + static_cast<float>(r_idx) * kDataRowH;
                         const auto& row_hdr_cell = row.grid_cells[r_idx * 2u];
                         if (text_pri) {
-                            if (auto rlayout = ctx.brushes->CreateTextLayout(
+                            if (auto rlayout = ctx.brushes->GetOrCreateTextLayout(
                                     row_hdr_cell.label,
                                     core::TextFormatRole::Body,
                                     (std::max)(40.0f, gm.label_col_w - 10.0f),
                                     kDataRowH,
                                     true)) {
-                                rlayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                                 ctx.dc->DrawTextLayout(D2D1::Point2F(inner_left, r_y), rlayout.Get(), text_pri);
                             }
                         }
@@ -17229,14 +17549,14 @@ private:
                         }
                     }
 
-                    if (auto slayout = ctx.brushes->CreateTextLayout(
+                    IDWriteTextFormat* seg_fmt =
+                        GetCenteredTextFormat(ctx.brushes, core::TextFormatRole::Caption);
+                    if (auto slayout = ctx.brushes->GetOrCreateTextLayout(
                             row.segments[s],
-                            active ? core::TextFormatRole::Caption : core::TextFormatRole::Caption,
+                            seg_fmt,
                             src.Width(),
                             src.Height(),
                             true)) {
-                        slayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                        slayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                         const core::ThemeBrushRole seg_fg_role = !row.enabled
                             ? core::ThemeBrushRole::TextDisabled
                             : (active ? core::ThemeBrushRole::AccentText : core::ThemeBrushRole::TextPrimary);
@@ -17409,7 +17729,7 @@ private:
             if (!row.badge_text.empty()) {
                 float measured_badge_text_w =
                     EstimateTextWidthDip(row.badge_text, 6.8f, core::TextFormatRole::Caption);
-                if (auto mlayout = ctx.brushes->CreateTextLayout(
+                if (auto mlayout = ctx.brushes->GetOrCreateTextLayout(
                         row.badge_text, core::TextFormatRole::Caption, 400.0f, kBadgeHeightDip, false)) {
                     DWRITE_TEXT_METRICS btm{};
                     if (SUCCEEDED(mlayout->GetMetrics(&btm))) {
@@ -17441,18 +17761,18 @@ private:
 
             float title_used_w = 0.0f;
             if (row_title_br) {
-                if (auto tlayout = ctx.brushes->CreateTextLayout(
+                if (auto tlayout = ctx.brushes->GetOrCreateTextLayout(
                         row.title,
                         core::TextFormatRole::Body,
                         title_max_w,
                         title_h,
                         true)) {
-                    tlayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                    tlayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, title_y), tlayout.Get(), row_title_br);
-                    DWRITE_TEXT_METRICS tm{};
-                    if (SUCCEEDED(tlayout->GetMetrics(&tm))) {
-                        title_used_w = (std::min)(title_max_w, std::ceil(tm.widthIncludingTrailingWhitespace));
+                    if (show_badge) {
+                        DWRITE_TEXT_METRICS tm{};
+                        if (SUCCEEDED(tlayout->GetMetrics(&tm))) {
+                            title_used_w = (std::min)(title_max_w, std::ceil(tm.widthIncludingTrailingWhitespace));
+                        }
                     }
                 }
             }
@@ -17503,10 +17823,10 @@ private:
                     }
                     constexpr float kInnerPadDip = 4.0f;
                     const float inner_w = (std::max)(1.0f, clamped_bw - kInnerPadDip * 2.0f);
-                    if (auto blayout = ctx.brushes->CreateTextLayout(
-                            row.badge_text, core::TextFormatRole::Caption, inner_w, kBadgeHeightDip, true)) {
-                        blayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                        blayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    IDWriteTextFormat* badge_fmt =
+                        GetCenteredTextFormat(ctx.brushes, core::TextFormatRole::Caption);
+                    if (auto blayout = ctx.brushes->GetOrCreateTextLayout(
+                            row.badge_text, badge_fmt, inner_w, kBadgeHeightDip, true)) {
                         if (auto* afg = ctx.brushes->GetBrush(badge_fg_role)) {
                             ctx.dc->DrawTextLayout(
                                 D2D1::Point2F(badge_rc.left + kInnerPadDip, badge_rc.top), blayout.Get(), afg);
@@ -17517,10 +17837,8 @@ private:
 
             if (has_subtitle && row_sub_br) {
                 const float sub_y = title_y + 23.0f;
-                if (auto slayout = ctx.brushes->CreateTextLayout(
+                if (auto slayout = ctx.brushes->GetOrCreateTextLayout(
                         row.subtitle, core::TextFormatRole::Caption, avail_text_w, 18.0f, true)) {
-                    slayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                    slayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, sub_y), slayout.Get(), row_sub_br);
                 }
             }
@@ -19009,7 +19327,13 @@ private:
     }
 
     ui::InlineVerticalScrollbar scrollbar_;
+    ui::SmoothScrollController smooth_scroll_;
     mutable RectF inline_toast_rc_dip_{};
+    struct CenteredFormatSlot {
+        IDWriteTextFormat* base_fmt = nullptr;
+        IDWriteTextFormat* centered_fmt = nullptr;
+    };
+    mutable std::array<CenteredFormatSlot, 3> centered_format_cache_{};
     mutable ID2D1DeviceContext* corner_sprite_dc_ = nullptr;
     mutable std::vector<CornerDiskCacheEntry> corner_sprite_cache_;
 };
@@ -19098,19 +19422,9 @@ void SettingsDialogWindow::Shutdown() noexcept {
         Hide();
     }
 
-    displays_.clear();
-    displays_.shrink_to_fit();
-    input_catalog_.clear();
-    input_catalog_.shrink_to_fit();
-    input_catalog_loaded_ = false;
-    input_snapshot_ = {};
-    recording_gpu_adapters_.clear();
-    recording_gpu_adapters_.shrink_to_fit();
-    recording_gpus_loaded_ = false;
-    recording_gpus_loading_ = false;
-    ++recording_gpus_seq_;
-    system_power_snapshots_loaded_ = false;
+    ClearCachedSnapshotsOnShutdown();
     ReleaseIdleWindowAndWidgets();
+    DestroyWindowIcons();
 }
 
 void SettingsDialogWindow::ShowSettings(
@@ -19171,10 +19485,6 @@ bool SettingsDialogWindow::OpenInternal(
     is_opening_ = true;
     uninstall_launched_ = false;
     ocr_download_snapshot_ = os::OcrModelManager::Instance().GetSnapshot();
-    recording_gpu_adapters_.clear();
-    recording_gpus_loaded_ = false;
-    recording_gpus_loading_ = false;
-    ++recording_gpus_seq_;
 
     if (target_tab.has_value() && *target_tab == NavTab::Launcher) {
         target_tab = NavTab::LiteShell;
@@ -19248,7 +19558,6 @@ bool SettingsDialogWindow::OpenInternal(
         widget_host_.BindWindowAndSurface(nullptr, nullptr, nullptr, nullptr, nullptr);
         surface_.Shutdown();
         Destroy();
-        DestroyWindowIcons();
         backdrop_active_ = false;
         is_window_maximized_ = false;
         tracking_nc_mouse_leave_ = false;
@@ -19265,30 +19574,42 @@ bool SettingsDialogWindow::OpenInternal(
     }
 
     if (mode_ == DialogMode::FullSettings) {
+        constexpr auto kDynamicTtl = std::chrono::seconds(30);
+        constexpr auto kHeavyServiceTtl = std::chrono::seconds(120);
+        constexpr auto kStaticHwTtl = std::chrono::seconds(300);
         if (active_tab_ == NavTab::Personalization) {
-            RefreshLockScreenInfo();
+            RefreshLockScreenInfoAsync(false);
             EnsurePersonalizationWallpapersLoaded(true);
-            EnsurePersonalizationLockScreenLoaded(true);
+            EnsurePersonalizationLockScreenLoaded(false);
         } else if (active_tab_ == NavTab::Display) {
-            RefreshDisplaySnapshots();
-            RefreshSystemAndPowerSnapshots();
-            RefreshStorageOverviewAsync();
+            RefreshDisplayAndPowerAsync(false);
+            if (!storage_overview_loaded_ || !IsSnapshotFresh(storage_overview_refreshed_at_, kDynamicTtl)) {
+                RefreshStorageOverviewAsync();
+            }
         } else if (active_tab_ == NavTab::Devices) {
-            RefreshHardwareSnapshots();
+            RefreshHardwareAsync(false);
+            if (!printers_loaded_ || !IsSnapshotFresh(printers_refreshed_at_, kDynamicTtl)) {
+                RefreshPrintersAsync();
+            }
             EnsureBluetoothLoaded();
         } else if (active_tab_ == NavTab::Network) {
-            RefreshProxySnapshot();
+            RefreshProxyAsync(false);
             EnsureRadioNetworkLoaded();
-            RefreshVpnEntriesAsync();
+            if (!vpn_loaded_ || !IsSnapshotFresh(vpn_refreshed_at_, kDynamicTtl)) {
+                RefreshVpnEntriesAsync();
+            }
         } else if (active_tab_ == NavTab::TimeAndLanguage) {
-            RefreshDateTimeSnapshot();
-            RefreshInputSnapshot();
+            RefreshTimeAndInputAsync(false);
         } else if (active_tab_ == NavTab::Security) {
-            RefreshDefenderStatusAsync();
+            if (!defender_status_loaded_ || !IsSnapshotFresh(defender_refreshed_at_, kHeavyServiceTtl)) {
+                RefreshDefenderStatusAsync();
+            }
         } else if (active_tab_ == NavTab::WindowsUpdate) {
-            RefreshWindowsUpdateSnapshotAsync(false);
+            if (!wu_loaded_ || !IsSnapshotFresh(wu_refreshed_at_, kHeavyServiceTtl)) {
+                RefreshWindowsUpdateSnapshotAsync(false);
+            }
         } else if (active_tab_ == NavTab::About) {
-            RefreshDeviceAboutSnapshot();
+            RefreshDeviceAboutAsync(false);
             if (!activation_loading_ &&
                 (!activation_snapshot_.queried || !activation_snapshot_.query_succeeded ||
                  activation_snapshot_.status != os::WindowsLicenseStatus::Licensed)) {
@@ -19298,7 +19619,8 @@ bool SettingsDialogWindow::OpenInternal(
             if (update_service_ != nullptr) {
                 update_snapshot_ = update_service_->GetSnapshot();
             }
-            if (!recording_gpus_loaded_ && !recording_gpus_loading_) {
+            if ((!recording_gpus_loaded_ || !IsSnapshotFresh(recording_gpus_refreshed_at_, kStaticHwTtl)) &&
+                !recording_gpus_loading_) {
                 RefreshRecordingGpusAsync();
             }
         }
@@ -19428,8 +19750,8 @@ bool SettingsDialogWindow::OpenInternal(
 
     is_opening_ = false;
 
-    if (mode_ == DialogMode::FullSettings && !recording_gpus_loaded_ && !recording_gpus_loading_) {
-        RefreshRecordingGpusAsync();
+    if (mode_ == DialogMode::FullSettings) {
+        PrewarmSettingsStatesAsync(active_tab_);
     }
 
     if (visibility_changed_cb_) {
@@ -19548,9 +19870,6 @@ bool SettingsDialogWindow::EnsureWindowAndSurface(
         if (resizable) {
             HWND hwnd = GetHwnd();
             StampSettingsWindowAumid(hwnd);
-            DestroyWindowIcons();
-            window_icon_big_ = CreateNativeSettingsWindowIcon(48);
-            window_icon_small_ = CreateNativeSettingsWindowIcon(24);
             if (window_icon_big_ != nullptr) {
                 (void)::SendMessageW(
                     hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(window_icon_big_));
@@ -19558,6 +19877,57 @@ bool SettingsDialogWindow::EnsureWindowAndSurface(
             if (window_icon_small_ != nullptr) {
                 (void)::SendMessageW(
                     hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(window_icon_small_));
+            }
+            if (window_icon_big_ == nullptr && window_icon_small_ == nullptr && !window_icons_loading_) {
+                if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+                    window_icons_loading_ = true;
+                    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+                    auto* bus = ctx_.eventBus;
+                    ctx_.threadPool->SubmitMta([this, weak_alive, bus]() {
+                        HICON big_ic = CreateNativeSettingsWindowIcon(48);
+                        HICON small_ic = CreateNativeSettingsWindowIcon(24);
+                        bus->PostCallbackToMainThread([this, weak_alive, big_ic, small_ic]() noexcept {
+                            auto guard = weak_alive.lock();
+                            if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                                if (big_ic != nullptr) ::DestroyIcon(big_ic);
+                                if (small_ic != nullptr) ::DestroyIcon(small_ic);
+                                return;
+                            }
+                            window_icons_loading_ = false;
+                            if (window_icon_big_ == nullptr) {
+                                window_icon_big_ = big_ic;
+                            } else if (big_ic != nullptr) {
+                                ::DestroyIcon(big_ic);
+                            }
+                            if (window_icon_small_ == nullptr) {
+                                window_icon_small_ = small_ic;
+                            } else if (small_ic != nullptr) {
+                                ::DestroyIcon(small_ic);
+                            }
+                            if (IsValid() && window_is_resizable_mode_) {
+                                if (window_icon_big_ != nullptr) {
+                                    (void)::SendMessageW(
+                                        GetHwnd(), WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(window_icon_big_));
+                                }
+                                if (window_icon_small_ != nullptr) {
+                                    (void)::SendMessageW(
+                                        GetHwnd(), WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(window_icon_small_));
+                                }
+                            }
+                        });
+                    });
+                } else {
+                    window_icon_big_ = CreateNativeSettingsWindowIcon(48);
+                    window_icon_small_ = CreateNativeSettingsWindowIcon(24);
+                    if (window_icon_big_ != nullptr) {
+                        (void)::SendMessageW(
+                            hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(window_icon_big_));
+                    }
+                    if (window_icon_small_ != nullptr) {
+                        (void)::SendMessageW(
+                            hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(window_icon_small_));
+                    }
+                }
             }
 
             const BOOL disable_dwm_transitions = TRUE;
@@ -19607,9 +19977,20 @@ bool SettingsDialogWindow::EnsureWindowAndSurface(
         ctx_.brushFontCache,
         ctx_.texturePool);
     widget_host_.SetDpi(surface_.GetDpi());
-    widget_host_.SetInvalidateCallback([this](const RectF&) {
+    widget_host_.SetInvalidateCallback([this](const RectF& dirty_dip) {
         if (IsValid() && is_visible_) {
-            ::InvalidateRect(GetHwnd(), nullptr, FALSE);
+            if (!dirty_dip.IsEmpty() && surface_.IsValid()) {
+                const float scale = surface_.GetScaleFactor();
+                const RECT rc_px{
+                    static_cast<LONG>(std::floor(dirty_dip.left * scale)),
+                    static_cast<LONG>(std::floor(dirty_dip.top * scale)),
+                    static_cast<LONG>(std::ceil(dirty_dip.right * scale)),
+                    static_cast<LONG>(std::ceil(dirty_dip.bottom * scale)),
+                };
+                ::InvalidateRect(GetHwnd(), &rc_px, FALSE);
+            } else {
+                ::InvalidateRect(GetHwnd(), nullptr, FALSE);
+            }
         }
     });
 
@@ -19639,43 +20020,38 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
     widget_host_.SetInvalidateCallback(nullptr);
     widget_host_.BindWindowAndSurface(nullptr, nullptr, nullptr, nullptr, nullptr);
 
-    displays_.clear();
-    displays_.shrink_to_fit();
-    touchpad_snapshot_ = {};
-    printers_snapshot_ = {};
-    hardware_loaded_ = false;
+    // Stop any in-flight background prewarm/scans and release heavy UI/GPU resources (HWND,
+    // SwapChain, D2D bitmaps, wallpaper pixel buffers, widget rows, transient edit/catalog lists).
+    // Lightweight prewarmed OS state snapshots (~20-30 KB, zero handles/VRAM) are intentionally
+    // preserved across close/reopen so reopening & tab switching never stall on OS queries;
+    // ClearCachedSnapshotsOnShutdown() frees them completely at process exit.
+    ++prewarm_seq_;
+    prewarm_in_flight_ = false;
     printers_loading_ = false;
     ++printers_query_seq_;
-    power_snapshot_ = {};
+    recording_gpus_loading_ = false;
+    ++recording_gpus_seq_;
+    lock_screen_loading_ = false;
+    ++lock_screen_query_seq_;
+    display_power_loading_ = false;
+    ++display_power_query_seq_;
+    hardware_loading_ = false;
+    ++hardware_query_seq_;
+    time_input_loading_ = false;
+    ++time_input_query_seq_;
+    proxy_loading_ = false;
+    ++proxy_query_seq_;
+    device_about_loading_ = false;
+    ++device_about_query_seq_;
     input_catalog_.clear();
     input_catalog_.shrink_to_fit();
     input_catalog_loaded_ = false;
-    input_snapshot_ = {};
-    recording_gpu_adapters_.clear();
-    recording_gpu_adapters_.shrink_to_fit();
-    recording_gpus_loaded_ = false;
-    recording_gpus_loading_ = false;
-    ++recording_gpus_seq_;
-    system_power_snapshots_loaded_ = false;
-    lock_screen_loaded_ = false;
-    lock_screen_info_ = {};
     lock_screen_policy_busy_ = false;
-    mouse_snapshot_ = {};
-    mouse_snapshot_loaded_ = false;
-    datetime_loaded_ = false;
-    datetime_snapshot_ = {};
-    proxy_snapshot_ = {};
-    proxy_loaded_ = false;
-    device_about_loaded_ = false;
-    device_about_ = {};
     ReleaseAboutWallpaperPreview(false);
     ReleasePersonalizationWallpaperPreviews(false);
-    activation_snapshot_ = {};
     activation_loading_ = false;
     product_key_installing_ = false;
     ++activation_query_seq_;
-    radio_snapshot_ = {};
-    radio_snapshot_loaded_ = false;
     SetRadioFullModeHold(false);
     ClearWifiSecretModalState();
     wifi_networks_expanded_ = false;
@@ -19696,9 +20072,6 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
     net_edit_if_index_ = 0;
     net_edit_busy_ = false;
     net_edit_error_.clear();
-    vpn_entries_.clear();
-    vpn_entries_.shrink_to_fit();
-    vpn_loaded_ = false;
     ++vpn_query_seq_;
     vpn_adding_ = false;
     vpn_create_busy_ = false;
@@ -19710,8 +20083,6 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
     net_reset_busy_ = false;
     adapter_busy_alias_.clear();
     adapter_busy_alias_.shrink_to_fit();
-    bluetooth_snapshot_ = {};
-    bluetooth_snapshot_loaded_ = false;
     bt_confirm_unpair_id_.clear();
     bt_confirm_unpair_id_.shrink_to_fit();
     bt_expanded_device_id_.clear();
@@ -19720,12 +20091,9 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
     prompt_modal_error_.clear();
     prompt_modal_error_.shrink_to_fit();
 
-    defender_status_ = {};
     defender_admin_ = {};
-    defender_status_loaded_ = false;
     defender_status_loading_ = false;
     defender_admin_loading_ = false;
-    defender_prefs_draft_ = {};
     defender_prefs_draft_dirty_ = false;
     defender_busy_label_.clear();
     defender_busy_label_.shrink_to_fit();
@@ -19735,15 +20103,7 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
         wu_cancel_token_->store(true, std::memory_order_release);
         wu_cancel_token_.reset();
     }
-    wu_policy_ = {};
-    wu_policy_draft_ = {};
     wu_policy_draft_dirty_ = false;
-    wu_catalog_ = {};
-    wu_uninstallable_.clear();
-    wu_uninstallable_.shrink_to_fit();
-    wu_selected_ids_.clear();
-    wu_selected_ids_.shrink_to_fit();
-    wu_loaded_ = false;
     wu_loading_ = false;
     wu_scanning_online_ = false;
     wu_busy_label_.clear();
@@ -19755,17 +20115,11 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
         storage_scan_cancel_token_->store(true, std::memory_order_release);
         storage_scan_cancel_token_.reset();
     }
-    graphics_snapshot_ = {};
-    graphics_loaded_ = false;
     hags_busy_ = false;
     console_lock_busy_ = false;
-    storage_overview_ = {};
-    storage_overview_loaded_ = false;
     storage_overview_loading_ = false;
     ++storage_overview_seq_;
     storage_decrypt_busy_letter_ = 0;
-    storage_sense_ = {};
-    storage_sense_loaded_ = false;
     temp_cleanup_expanded_ = false;
     temp_cleanup_scanning_ = false;
     temp_cleanup_cleaning_ = false;
@@ -19780,17 +20134,14 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
 
     surface_.Shutdown();
     Destroy();
-    DestroyWindowIcons();
     backdrop_active_ = false;
 
     if (ctx_.brushFontCache != nullptr) {
         ctx_.brushFontCache->ClearTextLayoutCache();
     }
 
-    if (used_shell_file_dialog_ || used_winrt_apis_) {
+    if (used_shell_file_dialog_) {
         used_shell_file_dialog_ = false;
-        used_winrt_apis_ = false;
-        winrt::clear_factory_cache();
         ::CoFreeUnusedLibrariesEx(0, 0);
         ::CoFreeUnusedLibrariesEx(0, 0);
     }
@@ -19824,24 +20175,91 @@ void SettingsDialogWindow::ScheduleIdleTeardown() noexcept {
     }
 }
 
+void SettingsDialogWindow::ClearCachedSnapshotsOnShutdown() noexcept {
+    displays_.clear();
+    displays_.shrink_to_fit();
+    displays_loaded_ = false;
+    touchpad_snapshot_ = {};
+    mouse_snapshot_ = {};
+    mouse_snapshot_loaded_ = false;
+    hardware_loaded_ = false;
+    printers_snapshot_ = {};
+    printers_loaded_ = false;
+    power_snapshot_ = {};
+    graphics_snapshot_ = {};
+    graphics_loaded_ = false;
+    storage_overview_ = {};
+    storage_overview_loaded_ = false;
+    storage_sense_ = {};
+    storage_sense_loaded_ = false;
+    system_power_snapshots_loaded_ = false;
+    input_catalog_.clear();
+    input_catalog_.shrink_to_fit();
+    input_catalog_loaded_ = false;
+    input_snapshot_ = {};
+    input_snapshot_loaded_ = false;
+    datetime_snapshot_ = {};
+    datetime_loaded_ = false;
+    lock_screen_info_ = {};
+    lock_screen_loaded_ = false;
+    proxy_snapshot_ = {};
+    proxy_loaded_ = false;
+    device_about_ = {};
+    device_about_loaded_ = false;
+    activation_snapshot_ = {};
+    radio_snapshot_ = {};
+    radio_snapshot_loaded_ = false;
+    bluetooth_snapshot_ = {};
+    bluetooth_snapshot_loaded_ = false;
+    vpn_entries_.clear();
+    vpn_entries_.shrink_to_fit();
+    vpn_loaded_ = false;
+    defender_status_ = {};
+    defender_admin_ = {};
+    defender_status_loaded_ = false;
+    defender_prefs_draft_ = {};
+    wu_policy_ = {};
+    wu_policy_draft_ = {};
+    wu_catalog_ = {};
+    wu_uninstallable_.clear();
+    wu_uninstallable_.shrink_to_fit();
+    wu_selected_ids_.clear();
+    wu_selected_ids_.shrink_to_fit();
+    wu_loaded_ = false;
+    recording_gpu_adapters_.clear();
+    recording_gpu_adapters_.shrink_to_fit();
+    recording_gpus_loaded_ = false;
+    displays_refreshed_at_ = {};
+    system_power_refreshed_at_ = {};
+    hardware_refreshed_at_ = {};
+    lock_screen_refreshed_at_ = {};
+    datetime_refreshed_at_ = {};
+    input_refreshed_at_ = {};
+    proxy_refreshed_at_ = {};
+    device_about_refreshed_at_ = {};
+    recording_gpus_refreshed_at_ = {};
+    storage_overview_refreshed_at_ = {};
+    printers_refreshed_at_ = {};
+    vpn_refreshed_at_ = {};
+    defender_refreshed_at_ = {};
+    wu_refreshed_at_ = {};
+    if (used_winrt_apis_) {
+        used_winrt_apis_ = false;
+        winrt::clear_factory_cache();
+    }
+}
+
 void SettingsDialogWindow::TrimResources() {
     if (is_visible_ || is_opening_ || browse_modal_open_) {
         return;
     }
 
     widget_host_.SuspendAnimationTimer();
-    displays_.clear();
-    displays_.shrink_to_fit();
+    ++prewarm_seq_;
+    prewarm_in_flight_ = false;
     input_catalog_.clear();
     input_catalog_.shrink_to_fit();
     input_catalog_loaded_ = false;
-    input_snapshot_ = {};
-    recording_gpu_adapters_.clear();
-    recording_gpu_adapters_.shrink_to_fit();
-    recording_gpus_loaded_ = false;
-    recording_gpus_loading_ = false;
-    ++recording_gpus_seq_;
-    system_power_snapshots_loaded_ = false;
     ReleaseAboutWallpaperPreview(false);
     ReleasePersonalizationWallpaperPreviews(false);
     if (root_widget_) {
@@ -19943,11 +20361,12 @@ void SettingsDialogWindow::OnPowerSaverStateMaybeChanged() {
         return;
     }
     last_known_power_saver_active_ = now_saver;
+    system_power_refreshed_at_ = {};
     if (!is_visible_ || mode_ != DialogMode::FullSettings || !root_widget_) {
         return;
     }
     if (active_tab_ == NavTab::Display) {
-        RefreshSystemAndPowerSnapshots();
+        RefreshDisplayAndPowerAsync(true);
         root_widget_->RebuildRows();
     } else if (active_tab_ == NavTab::Personalization) {
         root_widget_->RebuildRows();
@@ -19975,6 +20394,8 @@ void SettingsDialogWindow::OnDeviceLostRecovered() {
 }
 
 void SettingsDialogWindow::OnDisplayTopologyChanged() {
+    displays_refreshed_at_ = {};
+    recording_gpus_refreshed_at_ = {};
     recording_gpus_loaded_ = false;
     recording_gpus_loading_ = false;
     ++recording_gpus_seq_;
@@ -19997,10 +20418,7 @@ void SettingsDialogWindow::OnDisplayTopologyChanged() {
             root_widget_->RebuildRows();
         }
     } else if (mode_ == DialogMode::FullSettings && active_tab_ == NavTab::Display) {
-        RefreshDisplaySnapshots();
-        if (root_widget_) {
-            root_widget_->RebuildRows();
-        }
+        RefreshDisplayAndPowerAsync(true);
     } else if (mode_ == DialogMode::FullSettings && active_tab_ == NavTab::LiteShell) {
         RefreshRecordingGpusAsync();
     }
@@ -20370,6 +20788,16 @@ std::optional<LRESULT> SettingsDialogWindow::HandleMessage(
         return TRUE;
     }
 
+    if (msg == WM_SETTINGCHANGE &&
+        (wparam == SPI_SETCLIENTAREAANIMATION || (wparam == 0 && lparam == 0))) {
+        os::PowerAndSession::InvalidateSystemUiAnimationCache();
+        if (is_visible_ && mode_ == DialogMode::FullSettings &&
+            active_tab_ == NavTab::Personalization && root_widget_) {
+            root_widget_->RebuildRows();
+        }
+        return 0;
+    }
+
     if (msg == WM_TIMER && wparam == kInlineToastTimerId) {
         DismissInlineToast();
         return 0;
@@ -20454,8 +20882,9 @@ std::optional<LRESULT> SettingsDialogWindow::HandleMessage(
 // Display Mode Enumeration & Switching (Pure Win32 Display APIs)
 // ============================================================================
 
-void SettingsDialogWindow::RefreshDisplaySnapshots() {
-    displays_.clear();
+std::vector<SettingsDialogWindow::DisplayAdapterSnapshot>
+SettingsDialogWindow::CollectDisplaySnapshots(bool is_english) {
+    std::vector<DisplayAdapterSnapshot> collected;
 
     // Query friendly monitor names via QueryDisplayConfig
     struct PathFriendlyInfo {
@@ -20526,16 +20955,16 @@ void SettingsDialogWindow::RefreshDisplaySnapshots() {
         snap.current_height = cur_dm.dmPelsHeight;
         snap.current_hz = (cur_dm.dmDisplayFrequency > 1) ? cur_dm.dmDisplayFrequency : 60;
 
-        const size_t disp_num = displays_.size() + 1;
+        const size_t disp_num = collected.size() + 1;
         auto fit = gdi_to_friendly.find(snap.device_name);
         if (fit != gdi_to_friendly.end() && !fit->second.friendly_name.empty()) {
             snap.friendly_name = std::format(L"{}: {}", disp_num, fit->second.friendly_name);
         } else if (fit != gdi_to_friendly.end() && fit->second.is_internal) {
             snap.friendly_name = std::format(
-                L"{}: {}", disp_num, TrZhEn(L"内建显示器", L"Internal Display"));
+                L"{}: {}", disp_num, is_english ? L"Internal Display" : L"内建显示器");
         } else {
             snap.friendly_name = std::format(
-                L"{}: {}", disp_num, TrZhEn(L"外接显示器", L"External Display"));
+                L"{}: {}", disp_num, is_english ? L"External Display" : L"外接显示器");
         }
 
         const bool cur_landscape = (cur_dm.dmPelsWidth >= cur_dm.dmPelsHeight);
@@ -20599,9 +21028,17 @@ void SettingsDialogWindow::RefreshDisplaySnapshots() {
             });
 
         snap.adv = os::QueryDisplayAdvancedInfo(snap.device_name);
-        displays_.push_back(std::move(snap));
+        collected.push_back(std::move(snap));
     }
 
+    return collected;
+}
+
+void SettingsDialogWindow::ApplyCollectedDisplaySnapshots(
+    std::vector<DisplayAdapterSnapshot> collected) {
+    displays_ = std::move(collected);
+    displays_loaded_ = true;
+    displays_refreshed_at_ = std::chrono::steady_clock::now();
     if (selected_display_index_ >= displays_.size()) {
         selected_display_index_ = 0;
         for (size_t i = 0; i < displays_.size(); ++i) {
@@ -20613,11 +21050,16 @@ void SettingsDialogWindow::RefreshDisplaySnapshots() {
     }
 }
 
+void SettingsDialogWindow::RefreshDisplaySnapshots() {
+    ApplyCollectedDisplaySnapshots(CollectDisplaySnapshots(I18n::IsEnglish()));
+}
+
 void SettingsDialogWindow::RefreshHardwareSnapshots() {
     touchpad_snapshot_ = os::QueryTouchpadSettings();
     mouse_snapshot_ = os::QueryMouseSettings();
     mouse_snapshot_loaded_ = true;
     hardware_loaded_ = true;
+    hardware_refreshed_at_ = std::chrono::steady_clock::now();
     RefreshPrintersAsync();
 }
 
@@ -20637,7 +21079,9 @@ void SettingsDialogWindow::RefreshPrintersAsync() {
                         return;
                     }
                     printers_snapshot_ = std::move(snap);
+                    printers_loaded_ = true;
                     printers_loading_ = false;
+                    printers_refreshed_at_ = std::chrono::steady_clock::now();
                     if (is_visible_ && mode_ == DialogMode::FullSettings &&
                         active_tab_ == NavTab::Devices && root_widget_) {
                         root_widget_->RebuildRows();
@@ -20646,7 +21090,9 @@ void SettingsDialogWindow::RefreshPrintersAsync() {
         });
     } else {
         printers_snapshot_ = os::QueryPrintersSnapshot();
+        printers_loaded_ = true;
         printers_loading_ = false;
+        printers_refreshed_at_ = std::chrono::steady_clock::now();
     }
 }
 
@@ -20656,8 +21102,8 @@ void SettingsDialogWindow::RefreshSystemAndPowerSnapshots() {
     graphics_loaded_ = true;
     storage_sense_ = os::QueryStorageSenseSettings();
     storage_sense_loaded_ = true;
-    input_snapshot_ = os::QueryInputSettingsSnapshot();
     system_power_snapshots_loaded_ = true;
+    system_power_refreshed_at_ = std::chrono::steady_clock::now();
 }
 
 void SettingsDialogWindow::RefreshStorageOverviewAsync() {
@@ -20665,6 +21111,7 @@ void SettingsDialogWindow::RefreshStorageOverviewAsync() {
         storage_overview_ = os::QueryStorageOverview();
         storage_overview_loaded_ = true;
         storage_overview_loading_ = false;
+        storage_overview_refreshed_at_ = std::chrono::steady_clock::now();
         return;
     }
     storage_overview_loading_ = true;
@@ -20681,12 +21128,499 @@ void SettingsDialogWindow::RefreshStorageOverviewAsync() {
             storage_overview_ = std::move(snap);
             storage_overview_loaded_ = true;
             storage_overview_loading_ = false;
+            storage_overview_refreshed_at_ = std::chrono::steady_clock::now();
             if (is_visible_ && mode_ == DialogMode::FullSettings &&
                 active_tab_ == NavTab::Display && root_widget_) {
                 root_widget_->RebuildRows();
             }
         });
     });
+}
+
+void SettingsDialogWindow::RefreshLockScreenInfoAsync(bool force) {
+    constexpr auto kTtl = std::chrono::seconds(30);
+    if (!force && lock_screen_loaded_ && IsSnapshotFresh(lock_screen_refreshed_at_, kTtl)) {
+        return;
+    }
+    if (lock_screen_loading_ && !force) {
+        return;
+    }
+    if (ctx_.threadPool == nullptr || ctx_.eventBus == nullptr || !alive_token_) {
+        RefreshLockScreenInfo();
+        return;
+    }
+    used_winrt_apis_ = true;
+    lock_screen_loading_ = true;
+    const uint64_t req_seq = ++lock_screen_query_seq_;
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq]() {
+        os::LockScreenWallpaperInfo info = os::QueryLockScreenWallpaperInfo();
+        bus->PostCallbackToMainThread([this, weak_alive, req_seq, info = std::move(info)]() mutable {
+            auto guard = weak_alive.lock();
+            if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                req_seq != lock_screen_query_seq_) {
+                return;
+            }
+            const bool changed = !lock_screen_loaded_ ||
+                lock_screen_info_.current_image_path != info.current_image_path ||
+                lock_screen_info_.show_background_on_signin != info.show_background_on_signin ||
+                lock_screen_info_.signin_background_blur != info.signin_background_blur ||
+                lock_screen_info_.recent_paths != info.recent_paths;
+            lock_screen_info_ = std::move(info);
+            lock_screen_loaded_ = true;
+            lock_screen_loading_ = false;
+            lock_screen_refreshed_at_ = std::chrono::steady_clock::now();
+            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                active_tab_ == NavTab::Personalization) {
+                EnsurePersonalizationLockScreenLoaded(changed);
+                if (changed && root_widget_) {
+                    root_widget_->RebuildRows();
+                }
+            }
+        });
+    });
+}
+
+void SettingsDialogWindow::RefreshDisplayAndPowerAsync(bool force) {
+    constexpr auto kTtl = std::chrono::seconds(30);
+    const bool displays_fresh = displays_loaded_ && IsSnapshotFresh(displays_refreshed_at_, kTtl);
+    const bool power_fresh = system_power_snapshots_loaded_ && IsSnapshotFresh(system_power_refreshed_at_, kTtl);
+    if (!force && displays_fresh && power_fresh) {
+        return;
+    }
+    if (display_power_loading_ && !force) {
+        return;
+    }
+    if (ctx_.threadPool == nullptr || ctx_.eventBus == nullptr || !alive_token_) {
+        RefreshDisplaySnapshots();
+        RefreshSystemAndPowerSnapshots();
+        return;
+    }
+    display_power_loading_ = true;
+    const uint64_t req_seq = ++display_power_query_seq_;
+    const bool is_english = I18n::IsEnglish();
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq, is_english]() {
+        auto disps = CollectDisplaySnapshots(is_english);
+        auto pwr = os::QueryPowerSettings();
+        auto gfx = os::QueryGraphicsSettings();
+        auto sense = os::QueryStorageSenseSettings();
+        bus->PostCallbackToMainThread(
+            [this, weak_alive, req_seq,
+             disps = std::move(disps),
+             pwr = std::move(pwr),
+             gfx = std::move(gfx),
+             sense = std::move(sense)]() mutable {
+                auto guard = weak_alive.lock();
+                if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                    req_seq != display_power_query_seq_) {
+                    return;
+                }
+                ApplyCollectedDisplaySnapshots(std::move(disps));
+                power_snapshot_ = std::move(pwr);
+                graphics_snapshot_ = std::move(gfx);
+                graphics_loaded_ = true;
+                storage_sense_ = std::move(sense);
+                storage_sense_loaded_ = true;
+                system_power_snapshots_loaded_ = true;
+                system_power_refreshed_at_ = std::chrono::steady_clock::now();
+                display_power_loading_ = false;
+                if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                    active_tab_ == NavTab::Display && root_widget_) {
+                    root_widget_->RebuildRows();
+                }
+            });
+    });
+}
+
+void SettingsDialogWindow::RefreshHardwareAsync(bool force) {
+    constexpr auto kTtl = std::chrono::seconds(30);
+    if (!force && hardware_loaded_ && IsSnapshotFresh(hardware_refreshed_at_, kTtl)) {
+        return;
+    }
+    if (hardware_loading_ && !force) {
+        return;
+    }
+    if (ctx_.threadPool == nullptr || ctx_.eventBus == nullptr || !alive_token_) {
+        touchpad_snapshot_ = os::QueryTouchpadSettings();
+        mouse_snapshot_ = os::QueryMouseSettings();
+        mouse_snapshot_loaded_ = true;
+        hardware_loaded_ = true;
+        hardware_refreshed_at_ = std::chrono::steady_clock::now();
+        return;
+    }
+    hardware_loading_ = true;
+    const uint64_t req_seq = ++hardware_query_seq_;
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq]() {
+        auto tp = os::QueryTouchpadSettings();
+        auto ms = os::QueryMouseSettings();
+        bus->PostCallbackToMainThread(
+            [this, weak_alive, req_seq, tp = std::move(tp), ms = std::move(ms)]() mutable {
+                auto guard = weak_alive.lock();
+                if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                    req_seq != hardware_query_seq_) {
+                    return;
+                }
+                touchpad_snapshot_ = std::move(tp);
+                mouse_snapshot_ = std::move(ms);
+                mouse_snapshot_loaded_ = true;
+                hardware_loaded_ = true;
+                hardware_loading_ = false;
+                hardware_refreshed_at_ = std::chrono::steady_clock::now();
+                if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                    active_tab_ == NavTab::Devices && root_widget_) {
+                    root_widget_->RebuildRows();
+                }
+            });
+    });
+}
+
+void SettingsDialogWindow::RefreshTimeAndInputAsync(bool force) {
+    constexpr auto kTtl = std::chrono::seconds(30);
+    const bool dt_fresh = datetime_loaded_ && IsSnapshotFresh(datetime_refreshed_at_, kTtl);
+    const bool inp_fresh = input_snapshot_loaded_ && IsSnapshotFresh(input_refreshed_at_, kTtl);
+    if (!force && dt_fresh && inp_fresh) {
+        return;
+    }
+    if (time_input_loading_ && !force) {
+        return;
+    }
+    if (ctx_.threadPool == nullptr || ctx_.eventBus == nullptr || !alive_token_) {
+        RefreshDateTimeSnapshot();
+        RefreshInputSnapshot();
+        return;
+    }
+    time_input_loading_ = true;
+    const uint64_t req_seq = ++time_input_query_seq_;
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq]() {
+        auto dt = os::QueryDateTimeSnapshot();
+        auto inp = os::QueryInputSettingsSnapshot();
+        bus->PostCallbackToMainThread(
+            [this, weak_alive, req_seq, dt = std::move(dt), inp = std::move(inp)]() mutable {
+                auto guard = weak_alive.lock();
+                if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                    req_seq != time_input_query_seq_) {
+                    return;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                datetime_snapshot_ = std::move(dt);
+                datetime_loaded_ = true;
+                datetime_refreshed_at_ = now;
+                input_snapshot_ = std::move(inp);
+                input_snapshot_loaded_ = true;
+                input_refreshed_at_ = now;
+                time_input_loading_ = false;
+                if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                    active_tab_ == NavTab::TimeAndLanguage && root_widget_) {
+                    root_widget_->RebuildRows();
+                }
+            });
+    });
+}
+
+void SettingsDialogWindow::RefreshProxyAsync(bool force) {
+    constexpr auto kTtl = std::chrono::seconds(30);
+    if (!force && proxy_loaded_ && IsSnapshotFresh(proxy_refreshed_at_, kTtl)) {
+        return;
+    }
+    if (proxy_loading_ && !force) {
+        return;
+    }
+    if (ctx_.threadPool == nullptr || ctx_.eventBus == nullptr || !alive_token_) {
+        RefreshProxySnapshot();
+        return;
+    }
+    proxy_loading_ = true;
+    const uint64_t req_seq = ++proxy_query_seq_;
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq]() {
+        auto px = os::QuerySystemProxy();
+        bus->PostCallbackToMainThread([this, weak_alive, req_seq, px = std::move(px)]() mutable {
+            auto guard = weak_alive.lock();
+            if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                req_seq != proxy_query_seq_) {
+                return;
+            }
+            proxy_snapshot_ = std::move(px);
+            proxy_loaded_ = true;
+            proxy_loading_ = false;
+            proxy_refreshed_at_ = std::chrono::steady_clock::now();
+            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                active_tab_ == NavTab::Network && root_widget_ &&
+                active_modal_ == OverlayModalKind::None &&
+                wifi_connect_mode_ == WifiConnectMode::None &&
+                !hotspot_editing_ &&
+                net_edit_mode_ == NetEditMode::None &&
+                !vpn_adding_) {
+                root_widget_->RebuildRows();
+            }
+        });
+    });
+}
+
+void SettingsDialogWindow::RefreshDeviceAboutAsync(bool force) {
+    constexpr auto kTtl = std::chrono::seconds(300);
+    if (!force && device_about_loaded_ && IsSnapshotFresh(device_about_refreshed_at_, kTtl)) {
+        return;
+    }
+    if (device_about_loading_ && !force) {
+        return;
+    }
+    if (ctx_.threadPool == nullptr || ctx_.eventBus == nullptr || !alive_token_) {
+        RefreshDeviceAboutSnapshot();
+        return;
+    }
+    device_about_loading_ = true;
+    const uint64_t req_seq = ++device_about_query_seq_;
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq]() {
+        auto dev = os::QueryDeviceAboutSnapshot();
+        bus->PostCallbackToMainThread([this, weak_alive, req_seq, dev = std::move(dev)]() mutable {
+            auto guard = weak_alive.lock();
+            if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                req_seq != device_about_query_seq_) {
+                return;
+            }
+            device_about_ = std::move(dev);
+            device_about_loaded_ = true;
+            device_about_loading_ = false;
+            device_about_refreshed_at_ = std::chrono::steady_clock::now();
+            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                active_tab_ == NavTab::About && root_widget_) {
+                root_widget_->RebuildRows();
+            }
+        });
+    });
+}
+
+void SettingsDialogWindow::PrewarmSettingsStatesAsync(NavTab priority_tab) {
+    if (ctx_.threadPool == nullptr || ctx_.eventBus == nullptr || !alive_token_) {
+        return;
+    }
+    constexpr auto kDynamicTtl = std::chrono::seconds(30);
+    constexpr auto kStaticHwTtl = std::chrono::seconds(300);
+
+    const bool need_lock = (priority_tab != NavTab::Personalization) &&
+        (!lock_screen_loaded_ || !IsSnapshotFresh(lock_screen_refreshed_at_, kDynamicTtl)) &&
+        !lock_screen_loading_;
+    const bool need_disp_pwr = (priority_tab != NavTab::Display) &&
+        (!displays_loaded_ || !IsSnapshotFresh(displays_refreshed_at_, kDynamicTtl) ||
+         !system_power_snapshots_loaded_ || !IsSnapshotFresh(system_power_refreshed_at_, kDynamicTtl)) &&
+        !display_power_loading_;
+    const bool need_hw = (priority_tab != NavTab::Devices) &&
+        (!hardware_loaded_ || !IsSnapshotFresh(hardware_refreshed_at_, kDynamicTtl)) &&
+        !hardware_loading_;
+    const bool need_proxy = (priority_tab != NavTab::Network) &&
+        (!proxy_loaded_ || !IsSnapshotFresh(proxy_refreshed_at_, kDynamicTtl)) &&
+        !proxy_loading_;
+    const bool need_time_input = (priority_tab != NavTab::TimeAndLanguage) &&
+        (!datetime_loaded_ || !IsSnapshotFresh(datetime_refreshed_at_, kDynamicTtl) ||
+         !input_snapshot_loaded_ || !IsSnapshotFresh(input_refreshed_at_, kDynamicTtl)) &&
+        !time_input_loading_;
+    const bool need_about = (priority_tab != NavTab::About) &&
+        (!device_about_loaded_ || !IsSnapshotFresh(device_about_refreshed_at_, kStaticHwTtl)) &&
+        !device_about_loading_;
+    const bool need_rec_gpus =
+        (!recording_gpus_loaded_ || !IsSnapshotFresh(recording_gpus_refreshed_at_, kStaticHwTtl)) &&
+        !recording_gpus_loading_;
+
+    if (need_rec_gpus) {
+        RefreshRecordingGpusAsync();
+    }
+
+    if (!need_lock && !need_disp_pwr && !need_hw && !need_proxy && !need_time_input && !need_about) {
+        return;
+    }
+    if (prewarm_in_flight_) {
+        return;
+    }
+
+    prewarm_in_flight_ = true;
+    const uint64_t seq = ++prewarm_seq_;
+    const bool is_english = I18n::IsEnglish();
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+
+    ctx_.threadPool->SubmitMta(
+        [this, weak_alive, bus, seq, is_english,
+         need_lock, need_disp_pwr, need_hw, need_proxy, need_time_input, need_about]() {
+            auto is_still_alive = [&]() -> bool {
+                auto g = weak_alive.lock();
+                return g && g->alive.load(std::memory_order_acquire);
+            };
+
+            if (need_disp_pwr && is_still_alive()) {
+                auto disps = CollectDisplaySnapshots(is_english);
+                auto pwr = os::QueryPowerSettings();
+                auto gfx = os::QueryGraphicsSettings();
+                auto sense = os::QueryStorageSenseSettings();
+                bus->PostCallbackToMainThread(
+                    [this, weak_alive, seq,
+                     disps = std::move(disps),
+                     pwr = std::move(pwr),
+                     gfx = std::move(gfx),
+                     sense = std::move(sense)]() mutable {
+                        auto guard = weak_alive.lock();
+                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                            seq != prewarm_seq_) {
+                            return;
+                        }
+                        if (!display_power_loading_) {
+                            ApplyCollectedDisplaySnapshots(std::move(disps));
+                            power_snapshot_ = std::move(pwr);
+                            graphics_snapshot_ = std::move(gfx);
+                            graphics_loaded_ = true;
+                            storage_sense_ = std::move(sense);
+                            storage_sense_loaded_ = true;
+                            system_power_snapshots_loaded_ = true;
+                            system_power_refreshed_at_ = std::chrono::steady_clock::now();
+                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                                active_tab_ == NavTab::Display && root_widget_) {
+                                root_widget_->RebuildRows();
+                            }
+                        }
+                    });
+            }
+
+            if (need_hw && is_still_alive()) {
+                auto tp = os::QueryTouchpadSettings();
+                auto ms = os::QueryMouseSettings();
+                bus->PostCallbackToMainThread(
+                    [this, weak_alive, seq, tp = std::move(tp), ms = std::move(ms)]() mutable {
+                        auto guard = weak_alive.lock();
+                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                            seq != prewarm_seq_) {
+                            return;
+                        }
+                        if (!hardware_loading_) {
+                            touchpad_snapshot_ = std::move(tp);
+                            mouse_snapshot_ = std::move(ms);
+                            mouse_snapshot_loaded_ = true;
+                            hardware_loaded_ = true;
+                            hardware_refreshed_at_ = std::chrono::steady_clock::now();
+                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                                active_tab_ == NavTab::Devices && root_widget_) {
+                                root_widget_->RebuildRows();
+                            }
+                        }
+                    });
+            }
+
+            if (need_proxy && is_still_alive()) {
+                auto px = os::QuerySystemProxy();
+                bus->PostCallbackToMainThread(
+                    [this, weak_alive, seq, px = std::move(px)]() mutable {
+                        auto guard = weak_alive.lock();
+                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                            seq != prewarm_seq_) {
+                            return;
+                        }
+                        if (!proxy_loading_) {
+                            proxy_snapshot_ = std::move(px);
+                            proxy_loaded_ = true;
+                            proxy_refreshed_at_ = std::chrono::steady_clock::now();
+                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                                active_tab_ == NavTab::Network && root_widget_ &&
+                                active_modal_ == OverlayModalKind::None &&
+                                wifi_connect_mode_ == WifiConnectMode::None &&
+                                !hotspot_editing_ &&
+                                net_edit_mode_ == NetEditMode::None &&
+                                !vpn_adding_) {
+                                root_widget_->RebuildRows();
+                            }
+                        }
+                    });
+            }
+
+            if (need_time_input && is_still_alive()) {
+                auto dt = os::QueryDateTimeSnapshot();
+                auto inp = os::QueryInputSettingsSnapshot();
+                bus->PostCallbackToMainThread(
+                    [this, weak_alive, seq, dt = std::move(dt), inp = std::move(inp)]() mutable {
+                        auto guard = weak_alive.lock();
+                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                            seq != prewarm_seq_) {
+                            return;
+                        }
+                        if (!time_input_loading_) {
+                            const auto now = std::chrono::steady_clock::now();
+                            datetime_snapshot_ = std::move(dt);
+                            datetime_loaded_ = true;
+                            datetime_refreshed_at_ = now;
+                            input_snapshot_ = std::move(inp);
+                            input_snapshot_loaded_ = true;
+                            input_refreshed_at_ = now;
+                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                                active_tab_ == NavTab::TimeAndLanguage && root_widget_) {
+                                root_widget_->RebuildRows();
+                            }
+                        }
+                    });
+            }
+
+            if (need_about && is_still_alive()) {
+                auto dev = os::QueryDeviceAboutSnapshot();
+                bus->PostCallbackToMainThread(
+                    [this, weak_alive, seq, dev = std::move(dev)]() mutable {
+                        auto guard = weak_alive.lock();
+                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                            seq != prewarm_seq_) {
+                            return;
+                        }
+                        if (!device_about_loading_) {
+                            device_about_ = std::move(dev);
+                            device_about_loaded_ = true;
+                            device_about_refreshed_at_ = std::chrono::steady_clock::now();
+                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                                active_tab_ == NavTab::About && root_widget_) {
+                                root_widget_->RebuildRows();
+                            }
+                        }
+                    });
+            }
+
+            if (need_lock && is_still_alive()) {
+                auto info = os::QueryLockScreenWallpaperInfo();
+                bus->PostCallbackToMainThread(
+                    [this, weak_alive, seq, info = std::move(info)]() mutable {
+                        auto guard = weak_alive.lock();
+                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                            seq != prewarm_seq_) {
+                            return;
+                        }
+                        if (!lock_screen_loading_) {
+                            used_winrt_apis_ = true;
+                            lock_screen_info_ = std::move(info);
+                            lock_screen_loaded_ = true;
+                            lock_screen_refreshed_at_ = std::chrono::steady_clock::now();
+                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                                active_tab_ == NavTab::Personalization) {
+                                EnsurePersonalizationLockScreenLoaded(true);
+                                if (root_widget_) {
+                                    root_widget_->RebuildRows();
+                                }
+                            }
+                        }
+                    });
+            }
+
+            bus->PostCallbackToMainThread([this, weak_alive, seq]() {
+                auto guard = weak_alive.lock();
+                if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                    seq != prewarm_seq_) {
+                    return;
+                }
+                prewarm_in_flight_ = false;
+            });
+        });
 }
 
 void SettingsDialogWindow::ToggleHagsAsync(bool enabled) {
@@ -20965,6 +21899,8 @@ void SettingsDialogWindow::OpenStorageDriveInExplorer(const std::wstring& root_p
 
 void SettingsDialogWindow::RefreshInputSnapshot() {
     input_snapshot_ = os::QueryInputSettingsSnapshot();
+    input_snapshot_loaded_ = true;
+    input_refreshed_at_ = std::chrono::steady_clock::now();
     if (is_visible_ && mode_ == DialogMode::FullSettings &&
         active_tab_ == NavTab::TimeAndLanguage && root_widget_) {
         root_widget_->RebuildRows();
@@ -21510,6 +22446,7 @@ void SettingsDialogWindow::RefreshLockScreenInfo() {
     used_winrt_apis_ = true;
     lock_screen_info_ = os::QueryLockScreenWallpaperInfo();
     lock_screen_loaded_ = true;
+    lock_screen_refreshed_at_ = std::chrono::steady_clock::now();
 }
 
 void SettingsDialogWindow::BrowseLockScreenWallpaper(bool is_portrait, bool separate_from_portrait) {
@@ -21764,21 +22701,25 @@ void SettingsDialogWindow::ToggleLockScreenPolicyAsync(uint8_t policy_kind, bool
 void SettingsDialogWindow::RefreshMouseSettingsSnapshot() {
     mouse_snapshot_ = os::QueryMouseSettings();
     mouse_snapshot_loaded_ = true;
+    hardware_refreshed_at_ = std::chrono::steady_clock::now();
 }
 
 void SettingsDialogWindow::RefreshDateTimeSnapshot() {
     datetime_snapshot_ = os::QueryDateTimeSnapshot();
     datetime_loaded_ = true;
+    datetime_refreshed_at_ = std::chrono::steady_clock::now();
 }
 
 void SettingsDialogWindow::RefreshProxySnapshot() {
     proxy_snapshot_ = os::QuerySystemProxy();
     proxy_loaded_ = true;
+    proxy_refreshed_at_ = std::chrono::steady_clock::now();
 }
 
 void SettingsDialogWindow::RefreshDeviceAboutSnapshot() {
     device_about_ = os::QueryDeviceAboutSnapshot();
     device_about_loaded_ = true;
+    device_about_refreshed_at_ = std::chrono::steady_clock::now();
 }
 
 void SettingsDialogWindow::ReleaseAboutWallpaperPreview(bool keep_cpu_pixels) noexcept {
@@ -22417,7 +23358,7 @@ void SettingsDialogWindow::EnsurePersonalizationWallpapersLoaded(bool force_refr
 
 void SettingsDialogWindow::EnsurePersonalizationLockScreenLoaded(bool force_refresh) {
     if (!lock_screen_loaded_) {
-        RefreshLockScreenInfo();
+        RefreshLockScreenInfoAsync(false);
     }
 
     std::wstring landscape_path;
@@ -23541,11 +24482,10 @@ void SettingsDialogWindow::RefreshVpnEntriesAsync() {
     if (ctx_.eventBus == nullptr) {
         return;
     }
-    vpn_loaded_ = true;
     const uint64_t req_seq = ++vpn_query_seq_;
     std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
     auto* bus = ctx_.eventBus;
-    std::thread([this, weak_alive, bus, req_seq]() {
+    auto run_query = [this, weak_alive, bus, req_seq]() {
         auto entries = os::QueryVpnEntries();
         bus->PostCallbackToMainThread([this, weak_alive, req_seq, entries = std::move(entries)]() mutable {
             auto guard = weak_alive.lock();
@@ -23555,6 +24495,8 @@ void SettingsDialogWindow::RefreshVpnEntriesAsync() {
             if (req_seq != vpn_query_seq_) {
                 return;
             }
+            vpn_loaded_ = true;
+            vpn_refreshed_at_ = std::chrono::steady_clock::now();
             if (vpn_entries_ != entries) {
                 vpn_entries_ = std::move(entries);
                 if (is_visible_ && mode_ == DialogMode::FullSettings &&
@@ -23563,7 +24505,12 @@ void SettingsDialogWindow::RefreshVpnEntriesAsync() {
                 }
             }
         });
-    }).detach();
+    };
+    if (ctx_.threadPool != nullptr) {
+        ctx_.threadPool->SubmitMta(std::move(run_query));
+    } else {
+        std::thread(std::move(run_query)).detach();
+    }
 }
 
 void SettingsDialogWindow::RequestToggleVpnConnection(
@@ -24407,6 +25354,7 @@ void SettingsDialogWindow::RefreshRecordingGpusAsync() {
                     recording_sw_hevc_supported_ = sw_hevc;
                     recording_gpus_loaded_ = true;
                     recording_gpus_loading_ = false;
+                    recording_gpus_refreshed_at_ = std::chrono::steady_clock::now();
                     if (is_visible_ && mode_ == DialogMode::FullSettings &&
                         active_tab_ == NavTab::LiteShell && root_widget_) {
                         root_widget_->RebuildRows();
@@ -24418,6 +25366,7 @@ void SettingsDialogWindow::RefreshRecordingGpusAsync() {
         recording_sw_hevc_supported_ = os::HasSoftwareHevcEncoder();
         recording_gpus_loaded_ = true;
         recording_gpus_loading_ = false;
+        recording_gpus_refreshed_at_ = std::chrono::steady_clock::now();
     }
 }
 
@@ -24442,6 +25391,7 @@ void SettingsDialogWindow::RefreshDefenderStatusAsync() {
                     defender_status_ = std::move(snap);
                     defender_status_loaded_ = true;
                     defender_status_loading_ = false;
+                    defender_refreshed_at_ = std::chrono::steady_clock::now();
                     if (!defender_prefs_draft_dirty_) {
                         SyncDefenderPrefsDraftFromSnapshot();
                     } else {
@@ -24457,6 +25407,7 @@ void SettingsDialogWindow::RefreshDefenderStatusAsync() {
         defender_status_ = os::QueryDefenderStatusSnapshot();
         defender_status_loaded_ = true;
         defender_status_loading_ = false;
+        defender_refreshed_at_ = std::chrono::steady_clock::now();
         if (!defender_prefs_draft_dirty_) {
             SyncDefenderPrefsDraftFromSnapshot();
         } else {
@@ -25181,6 +26132,7 @@ void SettingsDialogWindow::RefreshWindowsUpdateSnapshotAsync(bool online_scan) {
                     } else if (cat.query_succeeded) {
                         wu_catalog_ = std::move(cat);
                         wu_loaded_ = true;
+                        wu_refreshed_at_ = std::chrono::steady_clock::now();
                         // Keep only still-present selections; on fresh scan auto-select non-drivers if none selected
                         std::vector<std::wstring> kept;
                         for (const auto& u : wu_catalog_.pending_updates) {
@@ -25484,30 +26436,42 @@ void SettingsDialogWindow::SwitchNavTabImmediate(NavTab next_tab) {
     }
     active_tab_ = next_tab;
     SetRadioFullModeHold(is_visible_ && mode_ == DialogMode::FullSettings && next_tab == NavTab::Network);
+    constexpr auto kDynamicTtl = std::chrono::seconds(30);
+    constexpr auto kHeavyServiceTtl = std::chrono::seconds(120);
+    constexpr auto kStaticHwTtl = std::chrono::seconds(300);
     if (next_tab == NavTab::Personalization) {
-        RefreshLockScreenInfo();
+        RefreshLockScreenInfoAsync(false);
         EnsurePersonalizationWallpapersLoaded(true);
-        EnsurePersonalizationLockScreenLoaded(true);
+        EnsurePersonalizationLockScreenLoaded(false);
     } else if (next_tab == NavTab::Display) {
-        RefreshDisplaySnapshots();
-        RefreshSystemAndPowerSnapshots();
-        RefreshStorageOverviewAsync();
+        RefreshDisplayAndPowerAsync(false);
+        if (!storage_overview_loaded_ || !IsSnapshotFresh(storage_overview_refreshed_at_, kDynamicTtl)) {
+            RefreshStorageOverviewAsync();
+        }
     } else if (next_tab == NavTab::Devices) {
-        RefreshHardwareSnapshots();
+        RefreshHardwareAsync(false);
+        if (!printers_loaded_ || !IsSnapshotFresh(printers_refreshed_at_, kDynamicTtl)) {
+            RefreshPrintersAsync();
+        }
         EnsureBluetoothLoaded();
     } else if (next_tab == NavTab::Network) {
-        RefreshProxySnapshot();
+        RefreshProxyAsync(false);
         EnsureRadioNetworkLoaded();
-        RefreshVpnEntriesAsync();
+        if (!vpn_loaded_ || !IsSnapshotFresh(vpn_refreshed_at_, kDynamicTtl)) {
+            RefreshVpnEntriesAsync();
+        }
     } else if (next_tab == NavTab::TimeAndLanguage) {
-        RefreshDateTimeSnapshot();
-        RefreshInputSnapshot();
+        RefreshTimeAndInputAsync(false);
     } else if (next_tab == NavTab::Security) {
-        RefreshDefenderStatusAsync();
+        if (!defender_status_loaded_ || !IsSnapshotFresh(defender_refreshed_at_, kHeavyServiceTtl)) {
+            RefreshDefenderStatusAsync();
+        }
     } else if (next_tab == NavTab::WindowsUpdate) {
-        RefreshWindowsUpdateSnapshotAsync(false);
+        if (!wu_loaded_ || !IsSnapshotFresh(wu_refreshed_at_, kHeavyServiceTtl)) {
+            RefreshWindowsUpdateSnapshotAsync(false);
+        }
     } else if (next_tab == NavTab::About) {
-        RefreshDeviceAboutSnapshot();
+        RefreshDeviceAboutAsync(false);
         if (!activation_loading_ &&
             (!activation_snapshot_.queried || !activation_snapshot_.query_succeeded ||
              activation_snapshot_.status != os::WindowsLicenseStatus::Licensed)) {
@@ -25517,7 +26481,8 @@ void SettingsDialogWindow::SwitchNavTabImmediate(NavTab next_tab) {
         if (update_service_ != nullptr) {
             update_snapshot_ = update_service_->GetSnapshot();
         }
-        if (!recording_gpus_loaded_ && !recording_gpus_loading_) {
+        if ((!recording_gpus_loaded_ || !IsSnapshotFresh(recording_gpus_refreshed_at_, kStaticHwTtl)) &&
+            !recording_gpus_loading_) {
             RefreshRecordingGpusAsync();
         }
     }

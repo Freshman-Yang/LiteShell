@@ -737,7 +737,8 @@ Microsoft::WRL::ComPtr<IDWriteTextLayout> InlineEditBox::CreateSingleLineLayout(
     std::wstring_view str,
     float max_width_dip,
     float max_height_dip,
-    bool enable_ellipsis_trimming) const {
+    bool enable_ellipsis_trimming,
+    bool allow_cache) const {
     if (brushes == nullptr) {
         return nullptr;
     }
@@ -750,7 +751,13 @@ Microsoft::WRL::ComPtr<IDWriteTextLayout> InlineEditBox::CreateSingleLineLayout(
             text_alignment_,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             DWRITE_WORD_WRAPPING_NO_WRAP);
-        return brushes->CreateTextLayout(str, fmt, max_width_dip, max_height_dip, enable_ellipsis_trimming);
+        return allow_cache
+            ? brushes->GetOrCreateTextLayout(str, fmt, max_width_dip, max_height_dip, enable_ellipsis_trimming)
+            : brushes->CreateTextLayout(str, fmt, max_width_dip, max_height_dip, enable_ellipsis_trimming);
+    }
+    if (allow_cache && text_alignment_ == DWRITE_TEXT_ALIGNMENT_LEADING) {
+        return brushes->GetOrCreateTextLayout(
+            str, text_role_, max_width_dip, max_height_dip, enable_ellipsis_trimming);
     }
     auto layout = brushes->CreateTextLayout(
         str, text_role_, max_width_dip, max_height_dip, enable_ellipsis_trimming);
@@ -1162,7 +1169,7 @@ void InlineEditBox::OnPaint(const PaintContext& ctx) {
 
     if (display_str.empty() && !placeholder_.empty() && !is_focused) {
         auto layout = CreateSingleLineLayout(
-            ctx.brushes, placeholder_, text_rc.Width(), text_rc.Height(), true);
+            ctx.brushes, placeholder_, text_rc.Width(), text_rc.Height(), true, true);
         if (layout) {
             ColorRgba ph_col = ctx.brushes->GetBrushColor(ThemeBrushRole::TextDisabled);
             ph_col.a *= ctx.accumulated_opacity;
@@ -1296,8 +1303,9 @@ void InlineEditBox::OnPaint(const PaintContext& ctx) {
                 ? (std::max)(8.0f, text_rc.right - text_draw_x)
                 : 10000.0f;
 
+            const bool can_cache_layout = ime_composition_.empty() && !show_prediction;
             auto layout = CreateSingleLineLayout(
-                ctx.brushes, layout_view, layout_max_w, text_rc.Height(), show_prediction);
+                ctx.brushes, layout_view, layout_max_w, text_rc.Height(), show_prediction, can_cache_layout);
             if (layout) {
                 if (!ime_composition_.empty()) {
                     const DWRITE_TEXT_RANGE comp_range{

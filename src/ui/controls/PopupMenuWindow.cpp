@@ -274,6 +274,19 @@ public:
             (std::max)(kOuterPaddingDip, local.Height() - kOuterPaddingDip));
         core::PushPixelSnappedClip(ctx.dc, content_clip, ctx.scale_factor);
 
+        float caption_size_dip = 12.0f;
+        if (auto* cap_fmt = ctx.brushes->GetTextFormat(core::TextFormatRole::Caption)) {
+            caption_size_dip = cap_fmt->GetFontSize();
+        }
+        IDWriteTextFormat* hint_fmt = ctx.brushes->GetOrCreateTextFormat(
+            L"",
+            caption_size_dip,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            DWRITE_WORD_WRAPPING_NO_WRAP);
+
         for (size_t i = 0; i < owner_->slots_.size(); ++i) {
             const auto& slot = owner_->slots_[i];
             const PopupMenuItem& item = slot.data;
@@ -382,7 +395,7 @@ public:
                     bmp,
                     &bmp_rc,
                     alpha_mul,
-                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                    D2D1_INTERPOLATION_MODE_LINEAR);
             } else if (item.icon != core::FluentIconGlyph::None && fg_brush != nullptr) {
                 const ColorRgba icon_col =
                     item.is_danger
@@ -418,25 +431,27 @@ public:
             } else if (!item.shortcut_hint.empty()) {
                 const float max_hint_w = (std::max)(48.0f, (std::min)(116.0f, rc.Width() * 0.48f));
                 const RectF hint_rc{rc.right - 10.0f - max_hint_w, rc.top, rc.right - 10.0f, rc.bottom};
-                if (auto hint_layout = ctx.brushes->CreateTextLayout(
-                        item.shortcut_hint,
-                        core::TextFormatRole::Caption,
-                        hint_rc.Width(),
-                        hint_rc.Height(),
-                        false)) {
-                    DWRITE_TEXT_METRICS htm{};
-                    if (SUCCEEDED(hint_layout->GetMetrics(&htm))) {
-                        right_reserve = std::ceil(htm.widthIncludingTrailingWhitespace) + 22.0f;
+                if (hint_fmt != nullptr) {
+                    if (auto hint_layout = ctx.brushes->GetOrCreateTextLayout(
+                            item.shortcut_hint,
+                            hint_fmt,
+                            hint_rc.Width(),
+                            hint_rc.Height(),
+                            false)) {
+                        DWRITE_TEXT_METRICS htm{};
+                        if (SUCCEEDED(hint_layout->GetMetrics(&htm))) {
+                            right_reserve = std::ceil(htm.widthIncludingTrailingWhitespace) + 22.0f;
+                        } else {
+                            right_reserve = 78.0f;
+                        }
+                        if (auto* sec_br = ctx.brushes->GetOrCreateSolidBrush(sec_col)) {
+                            ctx.dc->DrawTextLayout(
+                                D2D1::Point2F(hint_rc.left, hint_rc.top),
+                                hint_layout.Get(),
+                                sec_br);
+                        }
                     } else {
                         right_reserve = 78.0f;
-                    }
-                    hint_layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                    hint_layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                    if (auto* sec_br = ctx.brushes->GetOrCreateSolidBrush(sec_col)) {
-                        ctx.dc->DrawTextLayout(
-                            D2D1::Point2F(hint_rc.left, hint_rc.top),
-                            hint_layout.Get(),
-                            sec_br);
                     }
                 } else {
                     right_reserve = 78.0f;
@@ -449,13 +464,12 @@ public:
             if (text_right > text_left && fg_brush != nullptr && !item.label.empty()) {
                 const core::TextFormatRole fmt_role =
                     item.is_default ? core::TextFormatRole::BodyStrong : core::TextFormatRole::Body;
-                if (auto layout = ctx.brushes->CreateTextLayout(
+                if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                         item.label,
                         fmt_role,
                         text_right - text_left,
                         rc.Height(),
                         true)) {
-                    layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     ctx.dc->DrawTextLayout(
                         D2D1::Point2F(text_left, rc.top),
                         layout.Get(),
@@ -528,9 +542,10 @@ public:
                 owner_->scroll_offset_y_dip_,
                 &sb_changed,
                 18.0f)) {
+            owner_->scroll_offset_y_dip_ =
+                std::clamp(owner_->scroll_offset_y_dip_, 0.0f, owner_->max_scroll_y_dip_);
+            owner_->smooth_scroll_.Cancel(&owner_->widget_host_, owner_->scroll_offset_y_dip_);
             if (sb_changed) {
-                owner_->scroll_offset_y_dip_ =
-                    std::clamp(owner_->scroll_offset_y_dip_, 0.0f, owner_->max_scroll_y_dip_);
                 owner_->CloseChildSubmenu();
                 Invalidate();
             }
@@ -622,6 +637,7 @@ public:
                     18.0f)) {
                 owner_->scroll_offset_y_dip_ =
                     std::clamp(owner_->scroll_offset_y_dip_, 0.0f, owner_->max_scroll_y_dip_);
+                owner_->smooth_scroll_.Cancel(&owner_->widget_host_, owner_->scroll_offset_y_dip_);
                 owner_->pressed_index_.reset();
                 owner_->hovered_index_.reset();
                 owner_->CloseChildSubmenu();
@@ -678,7 +694,7 @@ public:
 
     void OnMouseWheel(MouseEvent& event) override {
         if (owner_ != nullptr && !event.is_horizontal_wheel && std::fabs(event.wheel_delta) > 0.01f) {
-            owner_->ScrollByDip(-event.wheel_delta * 48.0f);
+            owner_->HandleWheelInput(event.wheel_delta, event.raw_wheel_delta);
             event.handled = true;
         }
     }
@@ -851,8 +867,8 @@ bool PopupMenuWindow::EnsureWindowAndSurface() {
             services_.texture_pool);
         widget_host_.SetDpi(GetDpi());
         widget_host_.SetInvalidateCallback([this](const RectF&) {
-            if (is_open_ && surface_.IsValid()) {
-                PaintMenuFrame();
+            if (is_open_ && IsValid()) {
+                ::InvalidateRect(GetHwnd(), nullptr, FALSE);
             }
         });
 
@@ -966,6 +982,7 @@ bool PopupMenuWindow::ShowWithPlacement(
     pressed_index_.reset();
     open_submenu_index_.reset();
     scroll_offset_y_dip_ = 0.0f;
+    smooth_scroll_.Cancel(&widget_host_, 0.0f);
 
     static constexpr uint64_t kPopupEntranceTag = 0x90900001ULL;
     widget_host_.GetAnimations().CancelByOwnerTag(kPopupEntranceTag, false);
@@ -1030,6 +1047,7 @@ bool PopupMenuWindow::ShowAsSubmenu(
     pressed_index_.reset();
     open_submenu_index_.reset();
     scroll_offset_y_dip_ = 0.0f;
+    smooth_scroll_.Cancel(&widget_host_, 0.0f);
 
     static constexpr uint64_t kPopupSubEntranceTag = 0x90900002ULL;
     widget_host_.GetAnimations().CancelByOwnerTag(kPopupSubEntranceTag, false);
@@ -1050,6 +1068,7 @@ bool PopupMenuWindow::ShowAsSubmenu(
 
 void PopupMenuWindow::Dismiss() noexcept {
     CloseChildSubmenu();
+    smooth_scroll_.Cancel(&widget_host_, 0.0f);
     widget_host_.GetAnimations().CancelAll(false);
     if (canvas_widget_) {
         canvas_widget_->SetOpacity(1.0f);
@@ -1076,6 +1095,7 @@ void PopupMenuWindow::Dismiss() noexcept {
     pressed_index_.reset();
     open_submenu_index_.reset();
     scroll_offset_y_dip_ = 0.0f;
+    smooth_scroll_.Cancel(&widget_host_, 0.0f);
     max_scroll_y_dip_ = 0.0f;
     if (canvas_widget_) {
         canvas_widget_->ResetScrollbar();
@@ -1143,7 +1163,7 @@ float PopupMenuWindow::MeasureIdealMenuWidthDip(
             return 0.0f;
         }
         if (services_.brush_cache != nullptr) {
-            if (auto layout = services_.brush_cache->CreateTextLayout(
+            if (auto layout = services_.brush_cache->GetOrCreateTextLayout(
                     text, role, 600.0f, kItemHeightDip, false)) {
                 DWRITE_TEXT_METRICS tm{};
                 if (SUCCEEDED(layout->GetMetrics(&tm))) {
@@ -1264,6 +1284,7 @@ void PopupMenuWindow::LayoutAndPositionRoot(const PopupMenuPlacement& placement)
     const SizeF size_dip = surface_.GetSizeDip();
     viewport_height_dip_ = size_dip.height;
     max_scroll_y_dip_ = (std::max)(0.0f, total_content_height_dip_ - viewport_height_dip_);
+    smooth_scroll_.UpdateBounds(&widget_host_, scroll_offset_y_dip_, max_scroll_y_dip_);
 
     if (canvas_widget_) {
         canvas_widget_->SetBounds(RectF{0.0f, 0.0f, size_dip.width, size_dip.height});
@@ -1335,6 +1356,8 @@ void PopupMenuWindow::LayoutAndPositionSubmenu(
     viewport_height_dip_ = size_dip.height;
     max_scroll_y_dip_ = (std::max)(0.0f, total_content_height_dip_ - viewport_height_dip_);
     scroll_offset_y_dip_ = 0.0f;
+    smooth_scroll_.Cancel(&widget_host_, 0.0f);
+    smooth_scroll_.UpdateBounds(&widget_host_, scroll_offset_y_dip_, max_scroll_y_dip_);
 
     if (canvas_widget_) {
         canvas_widget_->SetBounds(RectF{0.0f, 0.0f, size_dip.width, size_dip.height});
@@ -1597,12 +1620,39 @@ void PopupMenuWindow::ScrollByDip(float delta_y_dip) {
         return;
     }
     const float next_scroll = std::clamp(scroll_offset_y_dip_ + delta_y_dip, 0.0f, max_scroll_y_dip_);
+    smooth_scroll_.Cancel(&widget_host_, next_scroll);
     if (std::fabs(next_scroll - scroll_offset_y_dip_) > 0.25f) {
         scroll_offset_y_dip_ = next_scroll;
         CloseChildSubmenu();
         if (canvas_widget_) {
             canvas_widget_->Invalidate();
         }
+        PaintMenuFrame();
+    }
+}
+
+void PopupMenuWindow::HandleWheelInput(float wheel_delta, int16_t raw_wheel_delta) {
+    if (max_scroll_y_dip_ <= 0.5f || !canvas_widget_) {
+        return;
+    }
+    smooth_scroll_.HandleWheel(
+        canvas_widget_.get(),
+        scroll_offset_y_dip_,
+        max_scroll_y_dip_,
+        wheel_delta,
+        48.0f,
+        [this](float new_y) {
+            const float clamped = std::clamp(new_y, 0.0f, max_scroll_y_dip_);
+            if (std::fabs(clamped - scroll_offset_y_dip_) > 0.05f) {
+                scroll_offset_y_dip_ = clamped;
+                CloseChildSubmenu();
+                if (canvas_widget_) {
+                    canvas_widget_->Invalidate();
+                }
+            }
+        },
+        raw_wheel_delta);
+    if (is_open_ && surface_.HasDirtyRegion()) {
         PaintMenuFrame();
     }
 }
@@ -1624,6 +1674,7 @@ void PopupMenuWindow::EnsureItemVisible(size_t index) {
     next_scroll = std::clamp(next_scroll, 0.0f, max_scroll_y_dip_);
     if (std::fabs(next_scroll - scroll_offset_y_dip_) > 0.25f) {
         scroll_offset_y_dip_ = next_scroll;
+        smooth_scroll_.Cancel(&widget_host_, scroll_offset_y_dip_);
     }
 }
 
@@ -2003,9 +2054,9 @@ LRESULT CALLBACK PopupMenuWindow::ThreadMouseHookProc(
             if (auto* target_menu = g_hooked_root_menu->FindMenuContainingScreenPoint(pt)) {
                 if (mhs->hwnd != target_menu->GetHwnd() && target_menu->max_scroll_y_dip_ > 0.0f) {
                     const auto* mhs_ex = reinterpret_cast<const MOUSEHOOKSTRUCTEX*>(lparam);
-                    const short wheel_raw = static_cast<short>(HIWORD(mhs_ex->mouseData));
+                    const int16_t wheel_raw = static_cast<int16_t>(HIWORD(mhs_ex->mouseData));
                     const float notches = static_cast<float>(wheel_raw) / static_cast<float>(WHEEL_DELTA);
-                    target_menu->ScrollByDip(-notches * 48.0f);
+                    target_menu->HandleWheelInput(notches, wheel_raw);
                     return 1;
                 }
             }
@@ -2111,7 +2162,13 @@ std::optional<LRESULT> PopupMenuWindow::HandleMessage(UINT msg, WPARAM wparam, L
     if (auto ui_res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam);
         ui_res.has_value()) {
         if (is_open_ && surface_.HasDirtyRegion()) {
-            PaintMenuFrame();
+            const bool defer_to_wm_paint =
+                ((msg == WM_MOUSEMOVE) &&
+                 ((wparam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0)) ||
+                (msg == WM_TIMER);
+            if (!defer_to_wm_paint) {
+                PaintMenuFrame();
+            }
         }
         return ui_res;
     }

@@ -1,0 +1,504 @@
+#pragma once
+
+#include "os/pch.h"
+#include "os/system/PowerAndSession.h"
+#include "ui/AnimationScheduler.h"
+#include "ui/Widget.h"
+
+namespace liteshell::ui {
+
+// ============================================================================
+// SmoothScrollController: Impulse-Seeded Analytical Critically Damped Spring
+// - Zero-lag Frame-0 onset: advances immediately inside WM_MOUSEWHEEL so pixels
+//   move on the very first VBlank (no waiting for a background timer wakeup)
+// - Crisp, front-loaded ~115-130ms settle across 60Hz-240Hz+ displays
+// - C1 velocity-continuous retargeting across rapid discrete mouse wheel ticks
+// - Mathematically guaranteed zero overshoot (velocity bounded <= 0.95*w*|d|)
+// - Stream-aware input classifier:
+//   * Non-120-multiple deltas (Precision Touchpad / Hi-Res free-spin wheels) ->
+//     1:1 direct immediate scroll with 250ms sticky window (no double-inertia)
+//   * High-frequency mechanical free-spin +-120 streams -> tightened spring
+//   * Power/Energy Saver, Remote Desktop, or disabled OS animations -> 1:1 direct
+// ============================================================================
+
+enum class WheelMotionMode : uint8_t {
+    DirectImmediate = 0, // PTP / Hi-Res wheel / Power Saver / RDP / Reduced Motion
+    DiscreteSmooth,      // Standard discrete +-120 mouse wheel notch
+    FastFreeSpinSmooth,  // High-frequency mechanical free-spin +-120 stream
+};
+
+class SmoothScrollController {
+public:
+    using ApplyOffsetCallback = std::function<void(float new_offset_dip)>;
+    using SettledCallback = std::function<void()>;
+
+    inline static constexpr float kSpringOmegaRadPerSec = 34.0f;
+    inline static constexpr float kFastFreeSpinOmegaRadPerSec = 54.0f;
+    inline static constexpr float kWheelImpulseKickRatio = 0.28f;
+    inline static constexpr float kSettlePosEpsDip = 0.35f;
+    inline static constexpr float kSettleVelEpsDipPerSec = 18.0f;
+    inline static constexpr uint64_t kHiResStreamStickyWindowMs = 250u;
+    inline static constexpr uint64_t kFastFreeSpinIntervalMs = 24u;
+    inline static constexpr uint32_t kFastFreeSpinMinStreak = 3u;
+
+    SmoothScrollController() = default;
+    ~SmoothScrollController() = default;
+
+    SmoothScrollController(const SmoothScrollController&) = delete;
+    SmoothScrollController& operator=(const SmoothScrollController&) = delete;
+
+    void SetOnSettledCallback(SettledCallback cb) {
+        on_settled_cb_ = std::move(cb);
+    }
+
+    // Queries Windows SPI_GETWHEELSCROLLLINES (cached for 2s).
+    // Returns 0xFFFFFFFF (WHEEL_PAGESCROLL) when user enabled page-at-a-time wheel scroll.
+    [[nodiscard]] static uint32_t QuerySystemWheelScrollLines() noexcept {
+        static std::atomic<uint64_t> s_last_query_ms{0};
+        static std::atomic<uint32_t> s_cached_lines{3u};
+        const uint64_t now = ::GetTickCount64();
+        const uint64_t prev = s_last_query_ms.load(std::memory_order_relaxed);
+        if (prev == 0 || (now - prev) >= 2000u) {
+            UINT lines = 3u;
+            if (::SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0) != FALSE) {
+                if (lines == 0u) {
+                    lines = 3u;
+                }
+                s_cached_lines.store(lines, std::memory_order_relaxed);
+            }
+            s_last_query_ms.store(now, std::memory_order_relaxed);
+        }
+        return s_cached_lines.load(std::memory_order_relaxed);
+    }
+
+    // Unified reduced-motion check (Energy/Power Saver, RDP, SPI_GETCLIENTAREAANIMATION).
+    [[nodiscard]] static bool AreSystemAnimationsEnabled() noexcept {
+        return AnimationScheduler::AreUiAnimationsEnabled();
+    }
+
+    // Resolves exact raw Win32 WHEEL_DELTA units (120 = 1 discrete notch).
+    [[nodiscard]] static int32_t ResolveRawWheelDelta(
+        float wheel_delta,
+        int16_t raw_wheel_delta = 0) noexcept {
+        if (raw_wheel_delta != 0) {
+            return static_cast<int32_t>(raw_wheel_delta);
+        }
+        return static_cast<int32_t>(std::lround(wheel_delta * static_cast<float>(WHEEL_DELTA)));
+    }
+
+    // Classifies an incoming WM_MOUSEWHEEL / WM_MOUSEHWHEEL stream:
+    // - Non-120-multiple deltas (PTP at any speed, Logitech MagSpeed/Hi-Res wheels) bypass
+    //   immediately and arm a 250ms sticky window so incidental +-120 frames mid-gesture do not
+    //   trigger spring interpolation or double-inertia.
+    // - Sustained high-frequency +-120 bursts (legacy optical free-spin wheels) tighten spring
+    //   stiffness so the viewport stays locked tightly to rapid wheel flicks.
+    [[nodiscard]] WheelMotionMode ClassifyWheelInput(
+        float wheel_delta,
+        int16_t raw_wheel_delta = 0,
+        uint64_t now_ms = ::GetTickCount64()) noexcept {
+        if (!AreSystemAnimationsEnabled()) {
+            discrete_fast_streak_ = 0;
+            return WheelMotionMode::DirectImmediate;
+        }
+
+        const int32_t raw_delta = ResolveRawWheelDelta(wheel_delta, raw_wheel_delta);
+        if (raw_delta == 0) {
+            return WheelMotionMode::DirectImmediate;
+        }
+
+        const int32_t abs_raw = std::abs(raw_delta);
+        const bool is_exact_notch_multiple =
+            (abs_raw >= WHEEL_DELTA) && ((abs_raw % WHEEL_DELTA) == 0);
+
+        if (!is_exact_notch_multiple) {
+            last_hires_input_ms_ = now_ms;
+            discrete_fast_streak_ = 0;
+            return WheelMotionMode::DirectImmediate;
+        }
+
+        if (last_hires_input_ms_ != 0u &&
+            now_ms >= last_hires_input_ms_ &&
+            (now_ms - last_hires_input_ms_) <= kHiResStreamStickyWindowMs) {
+            last_hires_input_ms_ = now_ms;
+            discrete_fast_streak_ = 0;
+            return WheelMotionMode::DirectImmediate;
+        }
+
+        const int8_t sign = (raw_delta > 0) ? 1 : -1;
+        if (last_discrete_input_ms_ != 0u &&
+            now_ms >= last_discrete_input_ms_ &&
+            (now_ms - last_discrete_input_ms_) <= kFastFreeSpinIntervalMs &&
+            sign == last_discrete_sign_) {
+            discrete_fast_streak_ = (std::min)(discrete_fast_streak_ + 1u, 16u);
+        } else {
+            discrete_fast_streak_ = 1u;
+        }
+        last_discrete_input_ms_ = now_ms;
+        last_discrete_sign_ = sign;
+
+        if (discrete_fast_streak_ >= kFastFreeSpinMinStreak) {
+            return WheelMotionMode::FastFreeSpinSmooth;
+        }
+        return WheelMotionMode::DiscreteSmooth;
+    }
+
+    // Stateless helper retained for simple callers.
+    [[nodiscard]] static bool ShouldAnimateWheelDelta(
+        float wheel_delta,
+        int16_t raw_wheel_delta = 0) noexcept {
+        if (!AreSystemAnimationsEnabled()) {
+            return false;
+        }
+        const int32_t abs_raw = std::abs(ResolveRawWheelDelta(wheel_delta, raw_wheel_delta));
+        return (abs_raw >= WHEEL_DELTA) && ((abs_raw % WHEEL_DELTA) == 0);
+    }
+
+    // Computes scroll step (DIP) for 1 full wheel notch given line/row step and viewport height.
+    [[nodiscard]] static float ComputeWheelNotchDistanceDip(
+        float line_step_dip,
+        float viewport_extent_dip) noexcept {
+        const uint32_t sys_lines = QuerySystemWheelScrollLines();
+        if (sys_lines == WHEEL_PAGESCROLL) {
+            return (std::max)(line_step_dip, viewport_extent_dip * 0.9f);
+        }
+        const float clamped_lines = static_cast<float>(std::clamp(sys_lines, 1u, 12u));
+        return line_step_dip * clamped_lines;
+    }
+
+    [[nodiscard]] bool IsAnimating() const noexcept {
+        return anim_handle_ != kInvalidAnimationHandle;
+    }
+
+    [[nodiscard]] float GetVelocityDipPerSec() const noexcept {
+        return IsAnimating() ? velocity_dip_per_sec_ : 0.0f;
+    }
+
+    // True while actively gliding so transient rows use cached/fast-type icons
+    // instead of triggering mid-scroll async decode spikes; exact icons fill in on settle.
+    [[nodiscard]] bool IsFastScrolling() const noexcept {
+        return IsAnimating();
+    }
+
+    [[nodiscard]] float GetTargetOffset() const noexcept {
+        return target_dip_;
+    }
+
+    // Immediately stops any active scroll animation and syncs internal state to synced_offset_dip.
+    // Must be called when user drags scrollbar, clicks track, changes directory/mode, or scrolls directly.
+    void Cancel(WidgetHost* host, float synced_offset_dip) noexcept {
+        if (anim_handle_ != kInvalidAnimationHandle) {
+            if (host != nullptr) {
+                host->GetAnimations().Cancel(anim_handle_, false);
+            }
+            anim_handle_ = kInvalidAnimationHandle;
+        }
+        position_dip_ = synced_offset_dip;
+        target_dip_ = synced_offset_dip;
+        velocity_dip_per_sec_ = 0.0f;
+        active_omega_rad_per_sec_ = kSpringOmegaRadPerSec;
+    }
+
+    // Updates scroll bounds (e.g. after resize or item count change) while keeping any active
+    // animation clamped safely within [0, max_scroll_dip].
+    void UpdateBounds(WidgetHost* host, float current_offset_dip, float max_scroll_dip) noexcept {
+        max_dip_ = (std::max)(0.0f, max_scroll_dip);
+        if (max_dip_ <= 0.05f) {
+            Cancel(host, 0.0f);
+            return;
+        }
+        if (IsAnimating()) {
+            position_dip_ = std::clamp(current_offset_dip, 0.0f, max_dip_);
+            target_dip_ = std::clamp(target_dip_, 0.0f, max_dip_);
+        } else {
+            position_dip_ = std::clamp(current_offset_dip, 0.0f, max_dip_);
+            target_dip_ = position_dip_;
+            velocity_dip_per_sec_ = 0.0f;
+        }
+    }
+
+    // Handles a mouse wheel event by converting wheel_delta (in notch units) into DIP offset.
+    // Returns true if the target offset changed or an animation was armed/applied.
+    bool HandleWheel(
+        Widget* owner,
+        float current_offset_dip,
+        float max_scroll_dip,
+        float wheel_delta,
+        float notch_distance_dip,
+        ApplyOffsetCallback apply_offset,
+        int16_t raw_wheel_delta = 0) {
+        if (std::abs(wheel_delta) <= 1e-4f || notch_distance_dip <= 0.0f) {
+            return false;
+        }
+        const WheelMotionMode mode = ClassifyWheelInput(wheel_delta, raw_wheel_delta);
+        const bool animate = (mode != WheelMotionMode::DirectImmediate);
+        active_omega_rad_per_sec_ =
+            (mode == WheelMotionMode::FastFreeSpinSmooth)
+                ? kFastFreeSpinOmegaRadPerSec
+                : kSpringOmegaRadPerSec;
+        const float delta_dip = -wheel_delta * notch_distance_dip;
+        return ScrollByDelta(
+            owner,
+            current_offset_dip,
+            max_scroll_dip,
+            delta_dip,
+            animate,
+            std::move(apply_offset));
+    }
+
+    // Scrolls by delta_dip relative to the current target (if animating) or current_offset_dip.
+    bool ScrollByDelta(
+        Widget* owner,
+        float current_offset_dip,
+        float max_scroll_dip,
+        float delta_dip,
+        bool animate,
+        ApplyOffsetCallback apply_offset) {
+        max_dip_ = (std::max)(0.0f, max_scroll_dip);
+        WidgetHost* host = (owner != nullptr) ? owner->GetHost() : nullptr;
+
+        if (!animate || owner == nullptr || host == nullptr) {
+            // Direct 1:1 mode (PTP / Hi-Res / Power Saver / Reduced Motion):
+            // always anchor to current visible offset so taking over mid-spring never jumps.
+            const float direct_target = std::clamp(current_offset_dip + delta_dip, 0.0f, max_dip_);
+            Cancel(host, direct_target);
+            if (apply_offset && std::abs(direct_target - current_offset_dip) > 0.05f) {
+                apply_offset(direct_target);
+                return true;
+            }
+            return false;
+        }
+
+        const bool was_running =
+            (anim_handle_ != kInvalidAnimationHandle) &&
+            host->GetAnimations().IsRunning(anim_handle_);
+        if (!was_running) {
+            anim_handle_ = kInvalidAnimationHandle;
+            position_dip_ = std::clamp(current_offset_dip, 0.0f, max_dip_);
+            target_dip_ = position_dip_;
+            velocity_dip_per_sec_ = 0.0f;
+        }
+
+        const float next_target = std::clamp(target_dip_ + delta_dip, 0.0f, max_dip_);
+        return DriveToTarget(
+            owner,
+            host,
+            was_running,
+            current_offset_dip,
+            next_target,
+            delta_dip,
+            true,
+            std::move(apply_offset));
+    }
+
+    // Scrolls directly or smoothly to an absolute target offset in DIP.
+    bool ScrollTo(
+        Widget* owner,
+        float current_offset_dip,
+        float max_scroll_dip,
+        float new_target_dip,
+        bool animate,
+        ApplyOffsetCallback apply_offset) {
+        max_dip_ = (std::max)(0.0f, max_scroll_dip);
+        WidgetHost* host = (owner != nullptr) ? owner->GetHost() : nullptr;
+        const bool was_running =
+            (anim_handle_ != kInvalidAnimationHandle) &&
+            (host != nullptr) &&
+            host->GetAnimations().IsRunning(anim_handle_);
+        if (!was_running) {
+            anim_handle_ = kInvalidAnimationHandle;
+            position_dip_ = std::clamp(current_offset_dip, 0.0f, max_dip_);
+            target_dip_ = position_dip_;
+            velocity_dip_per_sec_ = 0.0f;
+        }
+
+        const float clamped_target = std::clamp(new_target_dip, 0.0f, max_dip_);
+        const float delta_dip = clamped_target - target_dip_;
+        return DriveToTarget(
+            owner,
+            host,
+            was_running,
+            current_offset_dip,
+            clamped_target,
+            delta_dip,
+            animate && AreSystemAnimationsEnabled(),
+            std::move(apply_offset));
+    }
+
+private:
+    bool DriveToTarget(
+        Widget* owner,
+        WidgetHost* host,
+        bool was_running,
+        float current_offset_dip,
+        float next_target,
+        float impulse_delta_dip,
+        bool animate,
+        ApplyOffsetCallback apply_offset) {
+        if (!apply_offset) {
+            return false;
+        }
+
+        if (!was_running && std::abs(next_target - current_offset_dip) <= 0.05f) {
+            return false;
+        }
+
+        if (!animate || owner == nullptr || host == nullptr) {
+            Cancel(host, next_target);
+            if (std::abs(next_target - current_offset_dip) > 0.05f) {
+                apply_offset(next_target);
+                return true;
+            }
+            return false;
+        }
+
+        const float target_change = next_target - target_dip_;
+        target_dip_ = next_target;
+        const float remaining = target_dip_ - position_dip_;
+
+        if (std::abs(remaining) <= kSettlePosEpsDip &&
+            std::abs(velocity_dip_per_sec_) <= kSettleVelEpsDipPerSec) {
+            Cancel(host, target_dip_);
+            if (std::abs(target_dip_ - current_offset_dip) > 0.05f) {
+                apply_offset(target_dip_);
+                return true;
+            }
+            return false;
+        }
+
+        if (std::abs(target_change) > 0.01f) {
+            // Crisp direction reversal: damp opposing momentum immediately.
+            if (velocity_dip_per_sec_ * remaining < 0.0f) {
+                velocity_dip_per_sec_ *= 0.2f;
+            }
+
+            // Add initial velocity kick for instant tactile response,
+            // strictly bounded <= 0.95 * omega * |remaining| to guarantee zero overshoot.
+            const float omega = active_omega_rad_per_sec_;
+            const float kick_delta =
+                (std::abs(impulse_delta_dip) > 0.01f) ? target_change : 0.0f;
+            velocity_dip_per_sec_ += kWheelImpulseKickRatio * omega * kick_delta;
+
+            const float max_safe_vel = 0.95f * omega * std::abs(remaining);
+            if (remaining > 0.0f) {
+                velocity_dip_per_sec_ = (std::min)(velocity_dip_per_sec_, max_safe_vel);
+            } else if (remaining < 0.0f) {
+                velocity_dip_per_sec_ = (std::max)(velocity_dip_per_sec_, -max_safe_vel);
+            }
+        }
+
+        apply_cb_ = std::move(apply_offset);
+
+        if (!was_running) {
+            // Immediate Frame-0 step matching exactly one display period so the viewport
+            // begins moving on the very first frame with zero Frame-0 -> Frame-1 velocity cliff.
+            const float first_step_ms =
+                std::clamp(host->GetEstimatedFrameIntervalMs(), 4.0f, 16.667f);
+            const bool keep_running = StepSpring(first_step_ms);
+            if (!keep_running) {
+                return true;
+            }
+
+            std::weak_ptr<Widget> weak_owner = owner->weak_from_this();
+            const uint64_t owner_tag = reinterpret_cast<uint64_t>(owner);
+            anim_handle_ = host->GetAnimations().StartTick(
+                [this, weak_owner](float delta_ms) -> bool {
+                    auto locked = weak_owner.lock();
+                    if (!locked) {
+                        return false;
+                    }
+                    return StepSpring(delta_ms);
+                },
+                [this, weak_owner](bool) {
+                    if (auto locked = weak_owner.lock()) {
+                        anim_handle_ = kInvalidAnimationHandle;
+                    }
+                },
+                owner_tag);
+        }
+
+        return true;
+    }
+
+    bool StepSpring(float delta_ms) {
+        if (!AreSystemAnimationsEnabled()) {
+            position_dip_ = target_dip_;
+            velocity_dip_per_sec_ = 0.0f;
+            active_omega_rad_per_sec_ = kSpringOmegaRadPerSec;
+            anim_handle_ = kInvalidAnimationHandle;
+            if (apply_cb_) {
+                auto cb = apply_cb_;
+                cb(position_dip_);
+            }
+            if (on_settled_cb_) {
+                auto settled_cb = on_settled_cb_;
+                settled_cb();
+            }
+            return false;
+        }
+
+        const float dt = std::clamp(delta_ms, 0.5f, 50.0f) * 0.001f;
+        const float omega = active_omega_rad_per_sec_;
+        const float d0 = position_dip_ - target_dip_;
+        const float v0 = velocity_dip_per_sec_;
+        const float exp_term = std::exp(-omega * dt);
+        const float c2 = v0 + omega * d0;
+
+        position_dip_ = target_dip_ + exp_term * (d0 + c2 * dt);
+        velocity_dip_per_sec_ = exp_term * (v0 - omega * c2 * dt);
+
+        if (position_dip_ <= 0.0f) {
+            position_dip_ = 0.0f;
+            if (velocity_dip_per_sec_ < 0.0f) {
+                velocity_dip_per_sec_ = 0.0f;
+            }
+        } else if (position_dip_ >= max_dip_) {
+            position_dip_ = max_dip_;
+            if (velocity_dip_per_sec_ > 0.0f) {
+                velocity_dip_per_sec_ = 0.0f;
+            }
+        }
+
+        const bool settled =
+            (std::abs(target_dip_ - position_dip_) <= kSettlePosEpsDip) &&
+            (std::abs(velocity_dip_per_sec_) <= kSettleVelEpsDipPerSec);
+
+        if (settled) {
+            position_dip_ = target_dip_;
+            velocity_dip_per_sec_ = 0.0f;
+            active_omega_rad_per_sec_ = kSpringOmegaRadPerSec;
+            anim_handle_ = kInvalidAnimationHandle;
+        }
+
+        if (apply_cb_) {
+            auto cb = apply_cb_;
+            cb(position_dip_);
+        }
+
+        if (settled && on_settled_cb_) {
+            auto settled_cb = on_settled_cb_;
+            settled_cb();
+        }
+
+        return !settled;
+    }
+
+    float position_dip_ = 0.0f;
+    float target_dip_ = 0.0f;
+    float velocity_dip_per_sec_ = 0.0f;
+    float max_dip_ = 0.0f;
+    float active_omega_rad_per_sec_ = kSpringOmegaRadPerSec;
+    uint64_t last_hires_input_ms_ = 0u;
+    uint64_t last_discrete_input_ms_ = 0u;
+    uint32_t discrete_fast_streak_ = 0u;
+    int8_t last_discrete_sign_ = 0;
+    AnimationHandle anim_handle_ = kInvalidAnimationHandle;
+    ApplyOffsetCallback apply_cb_;
+    SettledCallback on_settled_cb_;
+};
+
+} // namespace liteshell::ui
+
+namespace liteshell {
+using ui::SmoothScrollController;
+using ui::WheelMotionMode;
+} // namespace liteshell

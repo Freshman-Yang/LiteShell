@@ -64,16 +64,47 @@ public:
         const std::filesystem::path& state_dir = {}) noexcept;
     static void ReapplyPersistedPowerSaverOnWorker() noexcept;
 
+    struct AutoPowerSaverDecision {
+        bool should_change{false};
+        bool target_enable{false};
+    };
+
     [[nodiscard]] static bool IsCustomPowerSaverActive() noexcept;
     static void SetCustomPowerSaverDesired(bool enabled) noexcept;
+    static void ResetAutoPowerSaverPolicyState() noexcept;
+    static void NotifyManualCustomPowerSaverToggle(
+        bool enabled,
+        const BatteryStatusSnapshot& battery,
+        uint32_t threshold_percent) noexcept;
+    [[nodiscard]] static AutoPowerSaverDecision EvaluateAutoPowerSaverTransition(
+        const BatteryStatusSnapshot& battery,
+        uint32_t threshold_percent,
+        bool auto_disable_on_ac,
+        bool is_threshold_change = false) noexcept;
+    [[nodiscard]] static bool WasCustomPowerSaverAutoEnabled() noexcept;
 
     // Unified OS Energy Saver (Win11 24H2+ GUID_ENERGY_SAVER_STATUS / legacy GUID_POWER_SAVING_STATUS)
     // and LiteShell custom power saver query (works on both laptops and desktops without batteries).
     static void UpdateOsEnergySaverStatus(bool active) noexcept;
     static void UpdateOsPowerSavingStatus(bool active) noexcept;
+    static void RefreshOsPowerSaverFallback() noexcept;
     [[nodiscard]] static bool IsOsPowerSaverActive() noexcept;
     [[nodiscard]] static bool IsEffectivePowerSaverActive() noexcept;
     [[nodiscard]] static uint64_t GetEffectivePowerSaverEpoch() noexcept;
+
+    // Unified reduced-motion / UI animation policy:
+    // - QuerySystemUiAnimationsPreference(): raw Windows SPI_GETCLIENTAREAANIMATION preference (cached)
+    // - IsPowerSaverAnimationsSuppressed(): true while Energy/Power Saver is active and not overridden for the current epoch
+    // - AreSystemUiAnimationsEnabled(): effective policy (false in RDP, when OS preference is off, or suppressed by Power Saver)
+    [[nodiscard]] static bool QuerySystemUiAnimationsPreference() noexcept;
+    [[nodiscard]] static bool IsPowerSaverAnimationsSuppressed() noexcept;
+    [[nodiscard]] static bool AreSystemUiAnimationsEnabled() noexcept;
+    static void SetPowerSaverAnimationsOverride(
+        bool allow_animations,
+        bool mutated_system_pref = false) noexcept;
+    [[nodiscard]] static bool DidPowerSaverAnimationsOverrideMutateSystemPref() noexcept;
+    static bool SetSystemUiAnimationsPreference(bool enabled) noexcept;
+    static void InvalidateSystemUiAnimationCache() noexcept;
 
     static void SyncCustomPowerSaverOnWorker(
         const BrightnessQueryFn& query_brightness = nullptr,

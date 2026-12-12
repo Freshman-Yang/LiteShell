@@ -65,18 +65,28 @@ struct PowerSaverSnapshotData {
     std::string power_mode_guid;
     int32_t original_brightness = -1;
     int32_t applied_brightness = -1;
+    bool auto_enabled = false;
     std::vector<SavedDisplayRefreshEntry> displays;
 };
 
 std::atomic<bool> g_custom_saver_desired{false};
 std::atomic<bool> g_custom_saver_applied{false};
+std::atomic<bool> g_custom_saver_auto_enabled{false};
 std::atomic<bool> g_os_energy_saver_known{false};
 std::atomic<bool> g_os_energy_saver_active{false};
 std::atomic<bool> g_os_power_saving_known{false};
 std::atomic<bool> g_os_power_saving_active{false};
+std::atomic<uint64_t> g_client_anim_cache_tick_ms{0};
+std::atomic<bool> g_client_anim_cached_enabled{true};
+std::atomic<uint64_t> g_power_saver_anim_override_epoch{0};
+std::atomic<bool> g_power_saver_anim_override_mutated_pref{false};
 std::atomic<bool> g_effective_saver_last_active{false};
 std::atomic<uint64_t> g_effective_saver_epoch{0};
 std::mutex g_custom_saver_mutex;
+std::mutex g_auto_saver_policy_mutex;
+bool g_auto_policy_has_prev_sample = false;
+bool g_auto_policy_prev_plugged_in = true;
+bool g_auto_policy_low_batt_suppressed = false;
 std::filesystem::path g_saver_snapshot_path;
 PowerSaverSnapshotData g_cached_saver_snapshot;
 bool g_has_cached_saver_snapshot = false;
@@ -183,6 +193,7 @@ bool g_has_cached_saver_snapshot = false;
     out += "power_mode_guid = \"" + EscapeTomlBasicString(snap.power_mode_guid) + "\"\n";
     out += "original_brightness = " + std::to_string(snap.original_brightness) + "\n";
     out += "applied_brightness = " + std::to_string(snap.applied_brightness) + "\n";
+    out += "auto_enabled = " + std::string(snap.auto_enabled ? "true" : "false") + "\n";
 
     for (const auto& disp : snap.displays) {
         if (disp.device_name.empty() || (disp.refresh_hz == 0 && !disp.was_drr)) {
@@ -254,6 +265,8 @@ bool g_has_cached_saver_snapshot = false;
                 out_snap.original_brightness = std::clamp(iv, -1, 100);
             } else if (key == "applied_brightness" && ParseTomlInt32(raw_val, iv)) {
                 out_snap.applied_brightness = std::clamp(iv, -1, 100);
+            } else if (key == "auto_enabled") {
+                out_snap.auto_enabled = (raw_val == "true");
             }
         } else {
             int32_t iv = 0;
@@ -609,6 +622,7 @@ bool PowerAndSession::InitializeCustomPowerSaverState(
         ParsePowerSaverSnapshot(raw_utf8, parsed)) {
         g_cached_saver_snapshot = std::move(parsed);
         g_has_cached_saver_snapshot = true;
+        g_custom_saver_auto_enabled.store(g_cached_saver_snapshot.auto_enabled, std::memory_order_release);
         g_custom_saver_desired.store(true, std::memory_order_release);
         g_custom_saver_applied.store(true, std::memory_order_release);
         (void)IsEffectivePowerSaverActive();
@@ -617,6 +631,7 @@ bool PowerAndSession::InitializeCustomPowerSaverState(
 
     g_cached_saver_snapshot = {};
     g_has_cached_saver_snapshot = false;
+    g_custom_saver_auto_enabled.store(false, std::memory_order_release);
     g_custom_saver_desired.store(false, std::memory_order_release);
     g_custom_saver_applied.store(false, std::memory_order_release);
     (void)IsEffectivePowerSaverActive();
@@ -663,7 +678,109 @@ bool PowerAndSession::IsCustomPowerSaverActive() noexcept {
 
 void PowerAndSession::SetCustomPowerSaverDesired(bool enabled) noexcept {
     g_custom_saver_desired.store(enabled, std::memory_order_release);
+    if (!enabled) {
+        g_custom_saver_auto_enabled.store(false, std::memory_order_release);
+    }
     (void)IsEffectivePowerSaverActive();
+}
+
+void PowerAndSession::ResetAutoPowerSaverPolicyState() noexcept {
+    std::lock_guard lock(g_auto_saver_policy_mutex);
+    g_auto_policy_has_prev_sample = false;
+    g_auto_policy_prev_plugged_in = true;
+    g_auto_policy_low_batt_suppressed = false;
+    g_custom_saver_auto_enabled.store(false, std::memory_order_release);
+}
+
+bool PowerAndSession::WasCustomPowerSaverAutoEnabled() noexcept {
+    return g_custom_saver_auto_enabled.load(std::memory_order_acquire);
+}
+
+void PowerAndSession::NotifyManualCustomPowerSaverToggle(
+    bool enabled,
+    const BatteryStatusSnapshot& battery,
+    uint32_t threshold_percent) noexcept {
+    std::lock_guard lock(g_auto_saver_policy_mutex);
+    g_custom_saver_auto_enabled.store(false, std::memory_order_release);
+    if (!battery.has_battery) {
+        g_auto_policy_low_batt_suppressed = false;
+        return;
+    }
+    const bool is_plugged_in = battery.ac_online || battery.is_charging;
+    g_auto_policy_has_prev_sample = true;
+    g_auto_policy_prev_plugged_in = is_plugged_in;
+
+    const uint32_t clamped_threshold = (std::min<uint32_t>)(100u, threshold_percent);
+    if (!enabled && !is_plugged_in && clamped_threshold > 0u &&
+        static_cast<uint32_t>(battery.percent) <= clamped_threshold) {
+        // User explicitly dismissed power saver while below threshold on battery:
+        // do not re-enable automatically until plugged in, charged above threshold, or threshold changed.
+        g_auto_policy_low_batt_suppressed = true;
+    } else {
+        g_auto_policy_low_batt_suppressed = false;
+    }
+}
+
+PowerAndSession::AutoPowerSaverDecision PowerAndSession::EvaluateAutoPowerSaverTransition(
+    const BatteryStatusSnapshot& battery,
+    uint32_t threshold_percent,
+    bool auto_disable_on_ac,
+    bool is_threshold_change) noexcept {
+    AutoPowerSaverDecision decision{};
+    if (!battery.has_battery) {
+        return decision;
+    }
+
+    std::lock_guard lock(g_auto_saver_policy_mutex);
+    const bool is_plugged_in = battery.ac_online || battery.is_charging;
+    const bool on_dc = !is_plugged_in;
+    const uint32_t pct = (std::min<uint32_t>)(100u, static_cast<uint32_t>(battery.percent));
+    const uint32_t clamped_threshold = (std::min<uint32_t>)(100u, threshold_percent);
+    const bool custom_active = IsCustomPowerSaverActive();
+
+    const bool was_known = g_auto_policy_has_prev_sample;
+    const bool transitioned_dc_to_ac = was_known && !g_auto_policy_prev_plugged_in && is_plugged_in;
+    const bool transitioned_ac_to_dc = was_known && g_auto_policy_prev_plugged_in && on_dc;
+    g_auto_policy_has_prev_sample = true;
+    g_auto_policy_prev_plugged_in = is_plugged_in;
+
+    if (is_plugged_in || transitioned_ac_to_dc || clamped_threshold == 0u ||
+        pct > clamped_threshold || is_threshold_change) {
+        g_auto_policy_low_batt_suppressed = false;
+    }
+
+    if (is_plugged_in) {
+        if (auto_disable_on_ac && custom_active) {
+            const bool should_turn_off =
+                transitioned_dc_to_ac ||
+                (!was_known && g_custom_saver_auto_enabled.load(std::memory_order_acquire));
+            if (should_turn_off) {
+                g_custom_saver_auto_enabled.store(false, std::memory_order_release);
+                decision.should_change = true;
+                decision.target_enable = false;
+            }
+        }
+        return decision;
+    }
+
+    // Discharging on battery
+    if (clamped_threshold > 0u && pct <= clamped_threshold) {
+        if (!custom_active && !g_auto_policy_low_batt_suppressed) {
+            g_custom_saver_auto_enabled.store(true, std::memory_order_release);
+            decision.should_change = true;
+            decision.target_enable = true;
+        }
+        return decision;
+    }
+
+    if (is_threshold_change && custom_active &&
+        g_custom_saver_auto_enabled.load(std::memory_order_acquire) &&
+        (clamped_threshold == 0u || pct > clamped_threshold)) {
+        g_custom_saver_auto_enabled.store(false, std::memory_order_release);
+        decision.should_change = true;
+        decision.target_enable = false;
+    }
+    return decision;
 }
 
 void PowerAndSession::UpdateOsEnergySaverStatus(bool active) noexcept {
@@ -678,12 +795,22 @@ void PowerAndSession::UpdateOsPowerSavingStatus(bool active) noexcept {
     (void)IsEffectivePowerSaverActive();
 }
 
-bool PowerAndSession::IsOsPowerSaverActive() noexcept {
-    if (g_os_energy_saver_known.load(std::memory_order_acquire)) {
-        return g_os_energy_saver_active.load(std::memory_order_acquire);
+void PowerAndSession::RefreshOsPowerSaverFallback() noexcept {
+    if (!g_os_energy_saver_known.load(std::memory_order_acquire) &&
+        !g_os_power_saving_known.load(std::memory_order_acquire)) {
+        (void)IsEffectivePowerSaverActive();
     }
-    if (g_os_power_saving_known.load(std::memory_order_acquire)) {
-        return g_os_power_saving_active.load(std::memory_order_acquire);
+}
+
+bool PowerAndSession::IsOsPowerSaverActive() noexcept {
+    const bool energy_known = g_os_energy_saver_known.load(std::memory_order_acquire);
+    const bool legacy_known = g_os_power_saving_known.load(std::memory_order_acquire);
+    if (energy_known || legacy_known) {
+        const bool energy_active =
+            energy_known && g_os_energy_saver_active.load(std::memory_order_acquire);
+        const bool legacy_active =
+            legacy_known && g_os_power_saving_active.load(std::memory_order_acquire);
+        return energy_active || legacy_active;
     }
     SYSTEM_POWER_STATUS sps{};
     return (::GetSystemPowerStatus(&sps) != FALSE) && (sps.SystemStatusFlag == 1u);
@@ -701,6 +828,88 @@ bool PowerAndSession::IsEffectivePowerSaverActive() noexcept {
 uint64_t PowerAndSession::GetEffectivePowerSaverEpoch() noexcept {
     (void)IsEffectivePowerSaverActive();
     return g_effective_saver_epoch.load(std::memory_order_acquire);
+}
+
+void PowerAndSession::InvalidateSystemUiAnimationCache() noexcept {
+    g_client_anim_cache_tick_ms.store(0u, std::memory_order_release);
+}
+
+bool PowerAndSession::QuerySystemUiAnimationsPreference() noexcept {
+    const uint64_t now = ::GetTickCount64();
+    const uint64_t prev = g_client_anim_cache_tick_ms.load(std::memory_order_acquire);
+    if (prev == 0u || (now - prev) >= 2000u) {
+        BOOL enabled = TRUE;
+        if (::SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) != FALSE) {
+            g_client_anim_cached_enabled.store(enabled != FALSE, std::memory_order_release);
+        }
+        g_client_anim_cache_tick_ms.store(now, std::memory_order_release);
+    }
+    return g_client_anim_cached_enabled.load(std::memory_order_acquire);
+}
+
+bool PowerAndSession::IsPowerSaverAnimationsSuppressed() noexcept {
+    if (!IsEffectivePowerSaverActive()) {
+        return false;
+    }
+    const uint64_t epoch = GetEffectivePowerSaverEpoch();
+    return g_power_saver_anim_override_epoch.load(std::memory_order_acquire) != epoch;
+}
+
+bool PowerAndSession::AreSystemUiAnimationsEnabled() noexcept {
+    if (IsRemoteDesktopSession()) {
+        return false;
+    }
+    if (IsPowerSaverAnimationsSuppressed()) {
+        return false;
+    }
+    return QuerySystemUiAnimationsPreference();
+}
+
+void PowerAndSession::SetPowerSaverAnimationsOverride(
+    bool allow_animations,
+    bool mutated_system_pref) noexcept {
+    if (!allow_animations || !IsEffectivePowerSaverActive()) {
+        g_power_saver_anim_override_epoch.store(0u, std::memory_order_release);
+        g_power_saver_anim_override_mutated_pref.store(false, std::memory_order_release);
+        return;
+    }
+    const uint64_t epoch = GetEffectivePowerSaverEpoch();
+    g_power_saver_anim_override_mutated_pref.store(
+        mutated_system_pref,
+        std::memory_order_release);
+    g_power_saver_anim_override_epoch.store(epoch, std::memory_order_release);
+}
+
+bool PowerAndSession::DidPowerSaverAnimationsOverrideMutateSystemPref() noexcept {
+    if (!IsEffectivePowerSaverActive()) {
+        return false;
+    }
+    const uint64_t epoch = GetEffectivePowerSaverEpoch();
+    if (g_power_saver_anim_override_epoch.load(std::memory_order_acquire) != epoch) {
+        return false;
+    }
+    return g_power_saver_anim_override_mutated_pref.load(std::memory_order_acquire);
+}
+
+bool PowerAndSession::SetSystemUiAnimationsPreference(bool enabled) noexcept {
+    // Persist to HKCU\Control Panel\Desktop\UserPreferencesMask without SPIF_SENDWININICHANGE
+    // (avoids synchronous SendMessageTimeout stalls on hung 3rd-party windows), then notify asynchronously.
+    const BOOL ok = ::SystemParametersInfoW(
+        SPI_SETCLIENTAREAANIMATION,
+        0,
+        reinterpret_cast<PVOID>(static_cast<uintptr_t>(enabled ? TRUE : FALSE)),
+        SPIF_UPDATEINIFILE);
+    if (ok == FALSE) {
+        return false;
+    }
+    g_client_anim_cached_enabled.store(enabled, std::memory_order_release);
+    g_client_anim_cache_tick_ms.store(::GetTickCount64(), std::memory_order_release);
+    (void)::SendNotifyMessageW(
+        HWND_BROADCAST,
+        WM_SETTINGCHANGE,
+        SPI_SETCLIENTAREAANIMATION,
+        0);
+    return true;
 }
 
 void PowerAndSession::SyncCustomPowerSaverOnWorker(
@@ -807,6 +1016,7 @@ void PowerAndSession::SyncCustomPowerSaverOnWorker(
             }
 
             // 4. Persist snapshot atomically BEFORE mutating hardware/OS states
+            snap.auto_enabled = g_custom_saver_auto_enabled.load(std::memory_order_acquire);
             (void)FileSystemUtils::EnsureDirectoryExists(g_saver_snapshot_path.parent_path());
             (void)FileSystemUtils::WriteTextFileAtomic(
                 g_saver_snapshot_path, SerializePowerSaverSnapshot(snap));

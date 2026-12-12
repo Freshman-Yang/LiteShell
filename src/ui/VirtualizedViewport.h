@@ -2,6 +2,7 @@
 
 #include "os/pch.h"
 #include "ui/Widget.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/controls/MarqueeSelectionBox.h"
 #include "ui/controls/ScrollBarControl.h"
 
@@ -105,6 +106,10 @@ public:
 
     // Computes O(1) visible index range [first_index, end_index) including overscan buffer.
     [[nodiscard]] VisibleIndexRange ComputeVisibleIndexRange() const noexcept;
+    [[nodiscard]] VisibleIndexRange ComputeVisibleIndexRangeAtOffset(
+        float offset_y_dip,
+        uint32_t leading_overscan_rows,
+        uint32_t trailing_overscan_rows) const noexcept;
 
     // Computes O(1) item bounds in Document Space or Viewport Local Space.
     [[nodiscard]] RectF GetItemDocumentRect(size_t item_index) const noexcept;
@@ -155,7 +160,15 @@ public:
     void SetHoveredItemIndex(std::optional<size_t> index);
     [[nodiscard]] std::optional<size_t> GetHoveredItemIndex() const noexcept { return hovered_item_index_; }
 
+    using ScrollTargetCallback = std::function<void(float target_offset_y_dip, float direction_sign)>;
     [[nodiscard]] ScrollBarControl* GetVerticalScrollBar() const noexcept { return v_scrollbar_.get(); }
+    [[nodiscard]] bool IsFastSmoothScrolling() const noexcept { return smooth_scroll_.IsFastScrolling(); }
+    void SetOnSmoothScrollSettled(SmoothScrollController::SettledCallback cb) {
+        smooth_scroll_.SetOnSettledCallback(std::move(cb));
+    }
+    void SetOnScrollTargetChanged(ScrollTargetCallback cb) {
+        on_scroll_target_changed_cb_ = std::move(cb);
+    }
     [[nodiscard]] MarqueeSelectionBox& GetMarqueeBox() noexcept { return marquee_box_; }
     [[nodiscard]] const MarqueeSelectionBox& GetMarqueeBox() const noexcept { return marquee_box_; }
 
@@ -177,6 +190,7 @@ public:
     void OnMouseCaptureLost() override;
 
 private:
+    void ApplyScrollOffsetImmediate(float scroll_y_dip);
     void SyncScrollBarMetrics();
     void SyncRecycledWidgets();
     void StartOrStopEdgeAutoScrollLoop();
@@ -202,9 +216,8 @@ private:
     PointF last_pointer_local_pos_dip_{0.0f, 0.0f};
 
     float edge_auto_scroll_velocity_dip_per_sec_ = 0.0f;
-    float auto_scroll_last_progress_ms_ = 0.0f;
     AnimationHandle auto_scroll_anim_handle_ = kInvalidAnimationHandle;
-    AnimationHandle smooth_scroll_anim_handle_ = kInvalidAnimationHandle;
+    SmoothScrollController smooth_scroll_;
 
     std::shared_ptr<ScrollBarControl> v_scrollbar_;
     MarqueeSelectionBox marquee_box_;
@@ -217,6 +230,7 @@ private:
     ItemDragHitTestCallback item_drag_hittest_cb_;
     OleDragStartCallback ole_drag_start_cb_;
     MarqueeSelectionCallback marquee_selection_cb_;
+    ScrollTargetCallback on_scroll_target_changed_cb_;
 
     ItemWidgetFactory widget_factory_;
     ItemWidgetBinder widget_binder_;

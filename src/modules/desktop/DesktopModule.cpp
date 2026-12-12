@@ -489,6 +489,7 @@ protected:
 
         if (is_occluded_) {
             if (msg == WM_TIMER) {
+                widget_host_.SuspendAnimationTimer();
                 ::KillTimer(GetHwnd(), wparam);
                 return 0;
             }

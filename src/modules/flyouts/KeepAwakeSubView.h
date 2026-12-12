@@ -3,6 +3,7 @@
 #include "os/pch.h"
 #include "os/services/KeepAwakeService.h"
 #include "core/bus/IShellModule.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/Widget.h"
 #include "ui/controls/ButtonControl.h"
 
@@ -78,6 +79,7 @@ private:
 
     HitZone hovered_zone_ = HitZone::None;
     HitZone pressed_zone_ = HitZone::None;
+    ui::SmoothScrollController smooth_scroll_;
     float scroll_offset_y_ = 0.0f;
 
     std::shared_ptr<ButtonControl> back_btn_;

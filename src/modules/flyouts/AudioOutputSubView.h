@@ -3,6 +3,7 @@
 #include "os/pch.h"
 #include "os/services/AudioEndpointService.h"
 #include "core/bus/IShellModule.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/Widget.h"
 #include "ui/controls/ButtonControl.h"
 #include "ui/controls/ScrollBarControl.h"
@@ -164,7 +165,7 @@ private:
     void HandleSessionVolumeChanged(const std::wstring& session_id, SliderControl* slider, float value);
     void HandleSessionMuteToggled(const std::wstring& session_id, SliderControl* slider);
     void ShowAppDevicePickerMenu(size_t session_index, bool is_output);
-    void ScrollByWheelDelta(float wheel_delta, std::optional<PointF> viewport_cursor_pt);
+    void ScrollByWheelDelta(float wheel_delta, int16_t raw_wheel_delta, std::optional<PointF> viewport_cursor_pt);
     void EnsureDeviceRowVisible(ViewportHit hit);
     void EnsureAppCardVisible(size_t session_index);
     void ApplyStyleToSlider(SliderControl* slider) const;
@@ -203,6 +204,7 @@ private:
     std::optional<ViewportHit> hovered_hit_;
     std::optional<ViewportHit> pressed_hit_;
     ui::InlineVerticalScrollbar scrollbar_;
+    ui::SmoothScrollController smooth_scroll_;
     float scroll_offset_y_ = 0.0f;
     float last_reported_desired_height_dip_ = 0.0f;
     bool suppress_height_change_notify_ = false;

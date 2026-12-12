@@ -6,6 +6,7 @@
 #include "core/bus/EventBus.h"
 #include "core/config/ConfigCenter.h"
 #include "ui/Widget.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/controls/ScrollBarControl.h"
 #include "shell_view/FileOperationEngine.h"
 #include "shell_view/IconExtractionPipeline.h"
@@ -231,6 +232,7 @@ private:
     float scroll_offset_y_dip_ = 0.0f;
     float total_content_height_dip_ = 0.0f;
     std::shared_ptr<ui::ScrollBarControl> v_scrollbar_;
+    ui::SmoothScrollController smooth_scroll_;
 
     NavigateDriveCallback on_navigate_drive_;
     SelectionSummaryCallback on_selection_summary_;

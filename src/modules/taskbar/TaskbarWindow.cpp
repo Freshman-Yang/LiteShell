@@ -388,6 +388,7 @@ bool TaskbarWindow::Initialize(
     }
 
     widget_host_.SetInternalTooltipEnabled(false);
+    widget_host_.SetExternalFrameDriver(true);
     widget_host_.BindWindowAndSurface(
         GetHwnd(),
         &surface_,
@@ -1157,6 +1158,7 @@ void TaskbarWindow::UpdateWindowBoundsForState(bool animate) {
     const RectI prev_bounds = GetWindowBounds();
     const bool can_animate =
         animate &&
+        ui::AnimationScheduler::AreUiAnimationsEnabled() &&
         IsVisible() &&
         !prev_bounds.IsEmpty() &&
         prev_bounds.Width() == target_bounds.Width() &&

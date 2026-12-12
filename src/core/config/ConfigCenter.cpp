@@ -23,6 +23,7 @@ language = "zh-CN"                              # 界面语言: "zh-CN" | "zh-TW
 log_level = "info"                              # 日志级别: "off" | "error" | "warn" | "info" | "debug"
 auto_check_updates = true                       # 启动时自动联网检查更新
 ignored_update_version = ""                     # 已忽略提醒的版本号 (如 "1.0.1")
+power_saver_auto_disable_on_ac = true           # 笔记本接通电源后自动关闭节电模式
 
 [desktop]
 # 注：桌面图标尺寸/排序/对齐等高频交互开关在首次启动时由此处初始化，运行期动态变更独立持久化于 state/desktop_state.toml [view]
@@ -1762,6 +1763,11 @@ bool ConfigCenter::ParseConfigTomlFile(
                 *gen, "auto_check_updates", cfg.general.auto_check_updates, issue);
             cfg.general.ignored_update_version = ReadStringField(
                 *gen, "ignored_update_version", cfg.general.ignored_update_version, issue);
+            cfg.general.power_saver_auto_disable_on_ac = ReadBoolField(
+                *gen,
+                "power_saver_auto_disable_on_ac",
+                cfg.general.power_saver_auto_disable_on_ac,
+                issue);
         } else {
             issue.Record(gen_node, "'[general]' must be a table");
         }
@@ -3226,7 +3232,8 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         "language = \"{}\"\n"
         "log_level = \"{}\"\n"
         "auto_check_updates = {}\n"
-        "ignored_update_version = \"{}\"\n\n"
+        "ignored_update_version = \"{}\"\n"
+        "power_saver_auto_disable_on_ac = {}\n\n"
         "[desktop]\n"
         "default_show_icons = {}\n"
         "default_auto_arrange = {}\n"
@@ -3309,6 +3316,7 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         EscapeTomlString(cfg.general.log_level),
         cfg.general.auto_check_updates,
         EscapeTomlString(cfg.general.ignored_update_version),
+        cfg.general.power_saver_auto_disable_on_ac,
         cfg.desktop.default_show_icons,
         cfg.desktop.default_auto_arrange,
         cfg.desktop.default_align_to_grid,

@@ -380,7 +380,7 @@ public:
                     ID2D1SolidColorBrush* wd_br = is_weekend ? wd_weekend_br : wd_weekday_br;
                     if (wd_br != nullptr) {
                         const float col_x = shifted_grid.left + static_cast<float>(col) * col_w;
-                        if (auto wd_layout = ctx.brushes->CreateTextLayout(
+                        if (auto wd_layout = ctx.brushes->GetOrCreateTextLayout(
                                 weekday_labels[col], wd_fmt, col_w, kWeekdayBarHeightDip, false)) {
                             ctx.dc->DrawTextLayout(D2D1::Point2F(col_x, weekday_top), wd_layout.Get(), wd_br);
                         }
@@ -886,7 +886,7 @@ private:
                 const bool has_sub = !cell.sub_label_text.empty();
                 const float day_y = has_sub ? (cell_rc.top + 3.0f) : pill_rc.top;
                 const float day_h = has_sub ? 19.0f : pill_rc.Height();
-                if (auto day_layout = ctx.brushes->CreateTextLayout(
+                if (auto day_layout = ctx.brushes->GetOrCreateTextLayout(
                         cell.day_number_text,
                         (cell.is_today || cell.is_selected) ? day_fmt_semi : day_fmt_norm,
                         cell_rc.Width(),
@@ -913,7 +913,7 @@ private:
 
                 if (auto* sub_br = ctx.brushes->GetOrCreateSolidBrush(sub_col)) {
                     const float sub_h = (std::max)(14.0f, (cell_rc.bottom - 3.0f) - (cell_rc.top + 21.0f));
-                    if (auto sub_layout = ctx.brushes->CreateTextLayout(
+                    if (auto sub_layout = ctx.brushes->GetOrCreateTextLayout(
                             cell.sub_label_text,
                             (cell.highlight_sub_label || cell.is_today) ? sub_fmt_accent : sub_fmt_norm,
                             cell_rc.Width(),
@@ -1027,7 +1027,7 @@ private:
                 ? ColorRgba{1.0f, 1.0f, 1.0f, base_op}
                 : col_text_primary.WithAlpha(col_text_primary.a * base_op);
             if (auto* fg_br = ctx.brushes->GetOrCreateSolidBrush(fg)) {
-                if (auto layout = ctx.brushes->CreateTextLayout(
+                if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                         label, is_current_month ? fmt_bold : fmt_norm, pill_rc.Width(), pill_rc.Height(), false)) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(pill_rc.left, pill_rc.top), layout.Get(), fg_br);
                 }
@@ -1137,7 +1137,7 @@ private:
                 ? ColorRgba{1.0f, 1.0f, 1.0f, base_op}
                 : col_text_primary.WithAlpha(col_text_primary.a * base_op * fade);
             if (auto* fg_br = ctx.brushes->GetOrCreateSolidBrush(fg)) {
-                if (auto layout = ctx.brushes->CreateTextLayout(
+                if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                         label, is_current_year ? fmt_bold : fmt_norm, pill_rc.Width(), pill_rc.Height(), false)) {
                     ctx.dc->DrawTextLayout(D2D1::Point2F(pill_rc.left, pill_rc.top), layout.Get(), fg_br);
                 }
@@ -2317,7 +2317,6 @@ std::optional<LRESULT> CalendarFlyoutWindow::HandleMessage(
                                 RectF::FromXYWH(0.0f, 0.0f, kFlyoutWidthDip, kHeaderHeightDip));
                         }
                     }
-                    widget_host_.RenderToSurface();
                 } else {
                     DisarmClockTimer();
                 }
@@ -2365,7 +2364,15 @@ std::optional<LRESULT> CalendarFlyoutWindow::HandleMessage(
         if (auto ui_res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam)) {
             ArmVSyncTimerIfNeeded();
             if ((is_flyout_visible_ || is_closing_anim_) && surface_.HasDirtyRegion()) {
-                widget_host_.RenderToSurface();
+                const bool defer_to_wm_paint =
+                    ((msg == WM_MOUSEMOVE) &&
+                     ((wparam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0)) ||
+                    (msg == WM_TIMER);
+                if (!defer_to_wm_paint) {
+                    if (widget_host_.RenderToSurface()) {
+                        ::ValidateRect(GetHwnd(), nullptr);
+                    }
+                }
             }
             return ui_res;
         }

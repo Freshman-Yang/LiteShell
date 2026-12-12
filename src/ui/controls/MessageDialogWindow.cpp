@@ -1154,11 +1154,20 @@ private:
                     1.0f);
             }
             if (title_brush != nullptr) {
+                core::PushPixelSnappedClip(
+                    dc,
+                    D2D1::RectF(
+                        detail_text_rect_.left,
+                        detail_text_rect_.top,
+                        detail_text_rect_.right,
+                        detail_text_rect_.bottom),
+                    surface_.GetScaleFactor());
                 dc->DrawTextLayout(
                     D2D1::Point2F(detail_text_rect_.left, detail_text_rect_.top),
                     detail_layout_.Get(),
                     title_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    D2D1_DRAW_TEXT_OPTIONS_NONE);
+                dc->PopAxisAlignedClip();
             }
         }
 
@@ -1296,7 +1305,7 @@ private:
                         D2D1::Point2F(rc.left + 6.0f, rc.top),
                         button_layouts_[i].Get(),
                         txt_b,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
             }
         }

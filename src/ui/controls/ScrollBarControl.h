@@ -306,6 +306,12 @@ public:
 
     void SetOnScrollOffsetChanged(ScrollOffsetChangedCallback callback);
 
+    // When true, wheel events over the scrollbar bubble up to the parent scrollable container
+    // so parent smooth-scroll physics handles wheel ticks uniformly.
+    void SetDelegateWheelToParent(bool delegate) noexcept {
+        delegate_wheel_to_parent_ = delegate;
+    }
+
     // Visual width/thickness interpolation (4.0 DIP <-> 12.0 DIP).
     void SetVisualThicknessDip(float thickness_dip);
     [[nodiscard]] float GetVisualThicknessDip() const noexcept { return visual_thickness_dip_; }
@@ -344,6 +350,7 @@ private:
 
     bool is_proximity_expanded_ = false;
     bool is_dragging_thumb_ = false;
+    bool delegate_wheel_to_parent_ = false;
     PointF drag_start_local_pos_dip_{0.0f, 0.0f};
     float drag_start_scroll_offset_dip_ = 0.0f;
 

@@ -75,6 +75,7 @@ void ProjectionSubView::Initialize(const ShellHostContext& ctx) {
 
 void ProjectionSubView::OnSubViewShown() noexcept {
     scroll_offset_y_ = 0.0f;
+    smooth_scroll_.Cancel(GetHost(), 0.0f);
     hovered_index_.reset();
     pressed_index_.reset();
     RefreshCurrentTopology();
@@ -278,7 +279,9 @@ SizeF ProjectionSubView::Measure(const SizeF& available_size_dip) {
 
 void ProjectionSubView::Arrange(const RectF& final_rect_dip) {
     SetBounds(final_rect_dip);
-    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, GetMaxScrollY());
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
 
     if (back_btn_) {
         back_btn_->Arrange(RectF::FromXYWH(
@@ -315,7 +318,7 @@ void ProjectionSubView::OnPaint(const PaintContext& ctx) {
     // Header Title ("投影" / "Project")
     const float title_x = kHorizontalPaddingDip + 34.0f;
     if (text_primary != nullptr) {
-        if (auto tl = ctx.brushes->CreateTextLayout(
+        if (auto tl = ctx.brushes->GetOrCreateTextLayout(
                 TrZhEn(L"投影", L"Project"),
                 TextFormatRole::Body,
                 120.0f,
@@ -373,7 +376,7 @@ void ProjectionSubView::OnPaint(const PaintContext& ctx) {
         const float text_x = icon_rc.right + 10.0f;
         const float text_w = (std::max)(60.0f, row_rc.right - (is_active ? 34.0f : 12.0f) - text_x);
         if (text_primary != nullptr) {
-            if (auto tl = ctx.brushes->CreateTextLayout(
+            if (auto tl = ctx.brushes->GetOrCreateTextLayout(
                     is_en ? std::wstring_view(opt.title_en) : ZhUi(opt.title_zh),
                     TextFormatRole::Body,
                     text_w,
@@ -383,7 +386,7 @@ void ProjectionSubView::OnPaint(const PaintContext& ctx) {
             }
         }
         if (text_secondary != nullptr) {
-            if (auto dl = ctx.brushes->CreateTextLayout(
+            if (auto dl = ctx.brushes->GetOrCreateTextLayout(
                     is_en ? std::wstring_view(opt.desc_en) : ZhUi(opt.desc_zh),
                     TextFormatRole::Caption,
                     text_w,
@@ -451,11 +454,21 @@ void ProjectionSubView::OnMouseUp(MouseEvent& event) {
 void ProjectionSubView::OnMouseWheel(MouseEvent& event) {
     const float max_scroll = GetMaxScrollY();
     if (max_scroll > 0.5f && std::abs(event.wheel_delta) > 0.01f) {
-        const float next = std::clamp(scroll_offset_y_ - event.wheel_delta * 34.0f, 0.0f, max_scroll);
-        if (std::abs(next - scroll_offset_y_) > 0.1f) {
-            scroll_offset_y_ = next;
-            Invalidate();
-        }
+        const float notch_dist = ui::SmoothScrollController::ComputeWheelNotchDistanceDip(
+            18.0f, GetListViewportRectLocal().Height());
+        smooth_scroll_.HandleWheel(
+            this,
+            scroll_offset_y_,
+            max_scroll,
+            event.wheel_delta,
+            notch_dist,
+            [this](float new_y) {
+                if (std::abs(new_y - scroll_offset_y_) > 0.05f) {
+                    scroll_offset_y_ = new_y;
+                    Invalidate();
+                }
+            },
+            event.raw_wheel_delta);
         event.handled = true;
     }
 }

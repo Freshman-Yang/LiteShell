@@ -498,6 +498,7 @@ bool ThemeManager::HandleSystemBroadcastMessage(
     }
 
     if (msg == WM_SETTINGCHANGE) {
+        os::PowerAndSession::InvalidateSystemUiAnimationCache();
         if (wParam == SPI_SETDESKWALLPAPER) {
             SyncExternalSystemChangesToConfig(/*sync_color_mode=*/false, /*sync_wallpaper=*/true);
             return RefreshTheme(/*force_broadcast=*/false);
@@ -539,6 +540,8 @@ bool ThemeManager::HandleSystemBroadcastMessage(
         } else if (wParam == PBT_APMPOWERSTATUSCHANGE ||
                    wParam == PBT_APMRESUMEAUTOMATIC ||
                    wParam == PBT_APMRESUMESUSPEND) {
+            os::PowerAndSession::RefreshOsPowerSaverFallback();
+            os::PowerAndSession::InvalidateSystemUiAnimationCache();
             return RefreshTheme(/*force_broadcast=*/false);
         }
     }

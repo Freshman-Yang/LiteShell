@@ -744,6 +744,7 @@ void StartAllAppsView::LoadFromCatalog(bool preserve_state) {
     if (!preserve_state) {
         expanded_folder_keys_.clear();
         scroll_offset_dip_ = 0.0f;
+        smooth_scroll_.Cancel(GetHost(), 0.0f);
         jump_overlay_active_ = false;
         hovered_row_ = -1;
         pressed_row_ = -1;
@@ -1136,6 +1137,7 @@ void StartAllAppsView::ResetTransientUiState() noexcept {
     }
 
     scroll_offset_dip_ = 0.0f;
+    smooth_scroll_.Cancel(GetHost(), 0.0f);
     hovered_row_ = -1;
     pressed_row_ = -1;
     selected_row_ = -1;
@@ -1146,6 +1148,7 @@ void StartAllAppsView::ResetTransientUiState() noexcept {
     pressed_jump_tile_ = -1;
     scrollbar_hovered_ = false;
     scrollbar_dragging_ = false;
+    pointer_inside_ = false;
 }
 
 void StartAllAppsView::ReleaseAllMemory() noexcept {
@@ -1166,6 +1169,7 @@ void StartAllAppsView::ReleaseAllMemory() noexcept {
 
     total_content_height_dip_ = 0.0f;
     scroll_offset_dip_ = 0.0f;
+    smooth_scroll_.Cancel(GetHost(), 0.0f);
     hovered_row_ = -1;
     pressed_row_ = -1;
     selected_row_ = -1;
@@ -1176,6 +1180,7 @@ void StartAllAppsView::ReleaseAllMemory() noexcept {
     pressed_jump_tile_ = -1;
     scrollbar_hovered_ = false;
     scrollbar_dragging_ = false;
+    pointer_inside_ = false;
 }
 
 void StartAllAppsView::OnDeviceLost() noexcept {
@@ -1300,8 +1305,15 @@ float StartAllAppsView::GetMaxScrollDip() const noexcept {
     return (std::max)(0.0f, total_content_height_dip_ - vp_h);
 }
 
+void StartAllAppsView::Arrange(const RectF& final_rect_dip) {
+    ui::Widget::Arrange(final_rect_dip);
+    ClampScrollOffset();
+}
+
 void StartAllAppsView::ClampScrollOffset() noexcept {
-    scroll_offset_dip_ = std::clamp(scroll_offset_dip_, 0.0f, GetMaxScrollDip());
+    const float max_scroll = GetMaxScrollDip();
+    scroll_offset_dip_ = std::clamp(scroll_offset_dip_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_dip_, max_scroll);
 }
 
 int32_t StartAllAppsView::HitTestRowAt(PointF local_pos_dip) const noexcept {
@@ -1453,6 +1465,7 @@ void StartAllAppsView::EnsureRowVisible(int32_t row_index) {
         scroll_offset_dip_ = row.top_dip + row.height_dip - vp_h;
     }
     ClampScrollOffset();
+    smooth_scroll_.Cancel(GetHost(), scroll_offset_dip_);
 }
 
 ID2D1Bitmap1* StartAllAppsView::FindCachedIcon(
@@ -1809,7 +1822,7 @@ void StartAllAppsView::PaintJumpOverlay(const ui::PaintContext& ctx) {
                         D2D1::Point2F(tile_rc.left, tile_rc.top),
                         layout.Get(),
                         fg,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
             }
         }
@@ -1851,11 +1864,14 @@ void StartAllAppsView::OnMouseMove(ui::MouseEvent& event) {
         const float frac = std::clamp((thumb_top - track.top) / travel, 0.0f, 1.0f);
         scroll_offset_dip_ = frac * GetMaxScrollDip();
         ClampScrollOffset();
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_dip_);
         Invalidate();
         event.handled = true;
         return;
     }
 
+    pointer_inside_ = true;
+    last_pointer_local_pos_dip_ = event.local_pos_dip;
     const bool sb_hover = GetScrollTrackRect().Contains(event.local_pos_dip) && GetMaxScrollDip() > 0.5f;
     const int32_t row_hit = sb_hover ? -1 : HitTestRowAt(event.local_pos_dip);
     if (sb_hover != scrollbar_hovered_ || row_hit != hovered_row_) {
@@ -1867,6 +1883,7 @@ void StartAllAppsView::OnMouseMove(ui::MouseEvent& event) {
 
 void StartAllAppsView::OnMouseLeave(ui::MouseEvent& event) {
     (void)event;
+    pointer_inside_ = false;
     if (!scrollbar_dragging_ &&
         (hovered_row_ != -1 || hovered_jump_tile_ != -1 || scrollbar_hovered_)) {
         hovered_row_ = -1;
@@ -1897,6 +1914,7 @@ void StartAllAppsView::OnMouseDown(ui::MouseEvent& event) {
 
     if (event.button == ui::MouseButton::Left) {
         if (GetMaxScrollDip() > 0.5f && GetScrollTrackRect().Contains(event.local_pos_dip)) {
+            smooth_scroll_.Cancel(GetHost(), scroll_offset_dip_);
             const RectF thumb = GetScrollThumbRect();
             if (thumb.Contains(event.local_pos_dip)) {
                 scrollbar_dragging_ = true;
@@ -1910,6 +1928,7 @@ void StartAllAppsView::OnMouseDown(ui::MouseEvent& event) {
                     0.0f, 1.0f);
                 scroll_offset_dip_ = frac * GetMaxScrollDip();
                 ClampScrollOffset();
+                smooth_scroll_.Cancel(GetHost(), scroll_offset_dip_);
                 scrollbar_dragging_ = true;
                 scrollbar_drag_grab_y_ = thumb.Height() * 0.5f;
                 CaptureMouse();
@@ -1977,6 +1996,7 @@ void StartAllAppsView::OnMouseUp(ui::MouseEvent& event) {
             if (row_idx >= 0 && static_cast<size_t>(row_idx) < rows_.size()) {
                 scroll_offset_dip_ = rows_[static_cast<size_t>(row_idx)].top_dip;
                 ClampScrollOffset();
+                smooth_scroll_.Cancel(GetHost(), scroll_offset_dip_);
             }
         }
         Invalidate();
@@ -1993,6 +2013,7 @@ void StartAllAppsView::OnMouseUp(ui::MouseEvent& event) {
         if (hit == target && static_cast<size_t>(target) < rows_.size()) {
             const DisplayRow row = rows_[static_cast<size_t>(target)];
             if (row.kind == RowKind::SectionHeader) {
+                smooth_scroll_.Cancel(GetHost(), scroll_offset_dip_);
                 jump_overlay_active_ = true;
                 hovered_jump_tile_ = -1;
                 pressed_jump_tile_ = -1;
@@ -2024,14 +2045,31 @@ void StartAllAppsView::OnMouseWheel(ui::MouseEvent& event) {
     if (jump_overlay_active_ || event.is_horizontal_wheel || std::abs(event.wheel_delta) < 1e-4f) {
         return;
     }
-    const float step = 3.0f * kItemRowHeightDip;
-    const float old_scroll = scroll_offset_dip_;
-    scroll_offset_dip_ -= event.wheel_delta * step;
-    ClampScrollOffset();
-    if (std::abs(scroll_offset_dip_ - old_scroll) > 0.01f) {
-        hovered_row_ = HitTestRowAt(event.local_pos_dip);
-        Invalidate();
+    const float max_scroll = GetMaxScrollDip();
+    if (max_scroll <= 0.5f) {
+        return;
     }
+    pointer_inside_ = true;
+    last_pointer_local_pos_dip_ = event.local_pos_dip;
+    const float notch_dist = ui::SmoothScrollController::ComputeWheelNotchDistanceDip(
+        kItemRowHeightDip, GetLocalBounds().Height());
+    smooth_scroll_.HandleWheel(
+        this,
+        scroll_offset_dip_,
+        max_scroll,
+        event.wheel_delta,
+        notch_dist,
+        [this](float new_offset) {
+            const float clamped = std::clamp(new_offset, 0.0f, GetMaxScrollDip());
+            if (std::abs(clamped - scroll_offset_dip_) > 0.05f) {
+                scroll_offset_dip_ = clamped;
+                if (pointer_inside_ && !scrollbar_dragging_) {
+                    hovered_row_ = HitTestRowAt(last_pointer_local_pos_dip_);
+                }
+                Invalidate();
+            }
+        },
+        event.raw_wheel_delta);
     event.handled = true;
 }
 
@@ -2094,6 +2132,7 @@ void StartAllAppsView::OnKeyDown(ui::KeyEvent& event) {
         case VK_NEXT: {
             scroll_offset_dip_ += (std::max)(kItemRowHeightDip, GetLocalBounds().Height() - kItemRowHeightDip);
             ClampScrollOffset();
+            smooth_scroll_.Cancel(GetHost(), scroll_offset_dip_);
             Invalidate();
             event.handled = true;
             break;
@@ -2101,18 +2140,21 @@ void StartAllAppsView::OnKeyDown(ui::KeyEvent& event) {
         case VK_PRIOR: {
             scroll_offset_dip_ -= (std::max)(kItemRowHeightDip, GetLocalBounds().Height() - kItemRowHeightDip);
             ClampScrollOffset();
+            smooth_scroll_.Cancel(GetHost(), scroll_offset_dip_);
             Invalidate();
             event.handled = true;
             break;
         }
         case VK_HOME: {
             scroll_offset_dip_ = 0.0f;
+            smooth_scroll_.Cancel(GetHost(), scroll_offset_dip_);
             Invalidate();
             event.handled = true;
             break;
         }
         case VK_END: {
             scroll_offset_dip_ = GetMaxScrollDip();
+            smooth_scroll_.Cancel(GetHost(), scroll_offset_dip_);
             Invalidate();
             event.handled = true;
             break;

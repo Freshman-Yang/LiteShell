@@ -283,7 +283,7 @@ private:
                         D2D1::Point2F(text_left, 0.0f),
                         layout.Get(),
                         tb,
-                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                 }
             }
         }
@@ -2206,6 +2206,9 @@ public:
         state_store_.FlushIfDue();
         if (ctx_.texturePool) {
             ctx_.texturePool->TrimDynamicPool(windows_.empty() ? 0 : (16 * 1024 * 1024));
+            if (windows_.empty()) {
+                ctx_.texturePool->TrimSharedTypePool(0);
+            }
         }
     }
 
@@ -3659,6 +3662,7 @@ private:
 
             if (windows_.empty() && ctx_.texturePool != nullptr) {
                 ctx_.texturePool->TrimDynamicPool(0);
+                ctx_.texturePool->TrimSharedTypePool(0);
             }
 
             // Defer C++ object deletion to next main-thread tick so HandleMessage(WM_CLOSE) unwinds safely
@@ -3673,6 +3677,7 @@ private:
                         trim_ctx.renderEngine->IsInitialized()) {
                         if (trim_ctx.texturePool != nullptr) {
                             trim_ctx.texturePool->TrimDynamicPool(0);
+                            trim_ctx.texturePool->TrimSharedTypePool(0);
                         }
                         if (trim_ctx.brushFontCache != nullptr) {
                             trim_ctx.brushFontCache->TrimTransientCaches();

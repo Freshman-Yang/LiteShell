@@ -542,7 +542,19 @@ FileListViewport::FileListViewport()
             HandleMarqueeSelection(doc_rect, mode);
         });
 
+    viewport_->SetOnSmoothScrollSettled([this]() {
+        if (deferred_icon_fetch_during_scroll_) {
+            deferred_icon_fetch_during_scroll_ = false;
+            Invalidate();
+        }
+    });
+
+    viewport_->SetOnScrollTargetChanged([this](float target_offset_y_dip, float direction_sign) {
+        PrefetchIconsForScrollTarget(target_offset_y_dip, direction_sign);
+    });
+
     h_scrollbar_ = std::make_shared<ui::ScrollBarControl>(ui::ScrollOrientation::Horizontal);
+    h_scrollbar_->SetDelegateWheelToParent(true);
     h_scrollbar_->SetVisible(false);
     h_scrollbar_->SetOnScrollOffsetChanged([this](float new_x) {
         CancelSlowRenameTimer();
@@ -554,6 +566,7 @@ FileListViewport::FileListViewport()
             return;
         }
         horizontal_scroll_dip_ = new_x;
+        h_smooth_scroll_.Cancel(GetHost(), horizontal_scroll_dip_);
         Invalidate();
     });
 
@@ -699,6 +712,7 @@ void FileListViewport::Initialize(
 
             if (view_mode_ == FileExplorerViewMode::Details && horizontal_scroll_dip_ > 0.5f) {
                 horizontal_scroll_dip_ = 0.0f;
+                h_smooth_scroll_.Cancel(GetHost(), 0.0f);
                 if (h_scrollbar_) {
                     h_scrollbar_->SetScrollOffset(0.0f);
                 }
@@ -773,6 +787,11 @@ void FileListViewport::Shutdown() noexcept {
     if (alive_token_) {
         alive_token_->store(false, std::memory_order_release);
     }
+    if (icon_cancel_gen_) {
+        icon_cancel_gen_->fetch_add(1, std::memory_order_acq_rel);
+    }
+    icon_key_cache_.clear();
+    frame_grid_label_format_ = nullptr;
     CancelSlowRenameTimer();
     item_checkboxes_sub_ = {};
     tablet_posture_sub_ = {};
@@ -1330,6 +1349,11 @@ void FileListViewport::SetViewMode(FileExplorerViewMode mode, bool notify_callba
         rename_controller_.CommitCurrentRename();
     }
     view_mode_ = mode;
+    if (icon_cancel_gen_) {
+        icon_cancel_gen_->fetch_add(1, std::memory_order_acq_rel);
+    }
+    icon_key_cache_.clear();
+    last_prefetch_target_y_dip_ = -1.0f;
     if (state_store_ != nullptr) {
         state_store_->SetViewMode(mode);
     }
@@ -1581,12 +1605,14 @@ void FileListViewport::LayoutViewportAndScrollBars() {
         }
         if (view_mode_ != FileExplorerViewMode::Details) {
             horizontal_scroll_dip_ = 0.0f;
+            h_smooth_scroll_.Cancel(GetHost(), 0.0f);
             h_scrollbar_->SetVisible(false);
             return false;
         }
         const float total_cols_w = GetTotalColumnsWidthDip();
         h_scrollbar_->SetMetrics(total_cols_w, (std::max)(0.0f, avail_w), horizontal_scroll_dip_);
         horizontal_scroll_dip_ = h_scrollbar_->GetScrollOffset();
+        h_smooth_scroll_.UpdateBounds(GetHost(), horizontal_scroll_dip_, h_scrollbar_->GetMaxScrollOffset());
         const bool scrollable = h_scrollbar_->IsScrollable();
         h_scrollbar_->SetVisible(scrollable);
         return scrollable;
@@ -1667,6 +1693,155 @@ void FileListViewport::NotifyHostPointerSessionEnded() noexcept {
     marquee_base_selected_hashes_.clear();
 }
 
+void FileListViewport::CancelPendingIconRequests() noexcept {
+    if (icon_cancel_gen_) {
+        icon_cancel_gen_->fetch_add(1, std::memory_order_acq_rel);
+    }
+    deferred_icon_fetch_during_scroll_ = false;
+    last_prefetch_target_y_dip_ = -1.0f;
+}
+
+shell_view::IconExtractionRequest FileListViewport::BuildIconExtractionRequest(
+    const DirectoryEntry& entry,
+    uint32_t dpi) const {
+    shell_view::IconExtractionRequest req{};
+    req.path_or_aumid = std::wstring(entry.full_path);
+    req.item_kind = entry.kind;
+    if (view_mode_ == FileExplorerViewMode::Details) {
+        const int32_t raw_px = DipToPhysical(kDetailsRowIconSizeDip, dpi);
+        req.target_size_px = (raw_px <= 32) ? 32u : ((raw_px <= 48) ? 48u : 64u);
+    } else {
+        const shell_view::IconSizeTier tier = MapViewModeToIconTier(view_mode_);
+        req.target_size_px = shell_view::ResolveTierPhysicalSizePx(tier, dpi);
+    }
+    req.file_attributes = entry.file_attributes;
+    if (entry.kind == shell_view::ShellItemKind::Directory) {
+        req.folder_content_stamp = entry.last_write_time_100ns;
+    }
+    if (entry.kind == shell_view::ShellItemKind::VirtualRecycleBin) {
+        if (desktop_model_ != nullptr) {
+            req.is_recycle_bin_empty = desktop_model_->IsRecycleBinEmpty();
+        } else {
+            SHQUERYRBINFO rb_info{};
+            rb_info.cbSize = sizeof(rb_info);
+            if (SUCCEEDED(::SHQueryRecycleBinW(nullptr, &rb_info))) {
+                req.is_recycle_bin_empty = (rb_info.i64NumItems <= 0 && rb_info.i64Size <= 0);
+            }
+        }
+    }
+    if (entry.is_shortcut || entry.is_reparse_point) {
+        req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::ShortcutArrow;
+    }
+    if (entry.is_cloud_placeholder) {
+        req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::CloudPending;
+    } else if (entry.file_attributes != INVALID_FILE_ATTRIBUTES &&
+               (entry.file_attributes & 0x00080000u) != 0) { // FILE_ATTRIBUTE_PINNED
+        req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::CloudSynced;
+    }
+    // Deep-Water Guard 1: Never read file stream for cloud placeholders or virtual .zip entries!
+    req.allow_content_thumbnail =
+        (view_mode_ != FileExplorerViewMode::Details) &&
+        !entry.is_cloud_placeholder &&
+        !(snapshot_ && snapshot_->is_zip_archive_view);
+    req.callback_owner_id = reinterpret_cast<uint64_t>(this);
+    return req;
+}
+
+void FileListViewport::PrefetchIconsForScrollTarget(
+    float target_offset_y_dip,
+    float direction_sign) {
+    if (icon_pipeline_ == nullptr || !snapshot_ || !viewport_) {
+        return;
+    }
+    // During active fast smooth scrolling, OnPaint already defers heavy icon/thumbnail decodes
+    // until scroll settles; avoid stampeding the MTA pool with transient mid-scroll thumbnails.
+    if (viewport_->IsFastSmoothScrolling()) {
+        deferred_icon_fetch_during_scroll_ = true;
+        return;
+    }
+    const size_t total = snapshot_->GetVisibleCount();
+    if (total == 0) {
+        return;
+    }
+    if (last_prefetch_target_y_dip_ >= 0.0f &&
+        std::abs(target_offset_y_dip - last_prefetch_target_y_dip_) < 16.0f) {
+        return;
+    }
+    last_prefetch_target_y_dip_ = target_offset_y_dip;
+
+    const float vp_h = (std::max)(200.0f, viewport_->GetViewportContentLocalRect().Height());
+    if (icon_cancel_gen_ &&
+        std::abs(target_offset_y_dip - last_icon_window_scroll_y_dip_) > vp_h * 2.0f) {
+        icon_cancel_gen_->fetch_add(1, std::memory_order_acq_rel);
+        last_icon_window_scroll_y_dip_ = target_offset_y_dip;
+    }
+    const uint64_t cancel_gen =
+        icon_cancel_gen_ ? icon_cancel_gen_->load(std::memory_order_acquire) : 0u;
+
+    // Look ahead along the scroll direction around the analytical spring landing viewport
+    // so thumbnails and custom icons are already decoded by the time the scroll settles.
+    // Grid views pack 6..10 items per row, so 1 row lookahead already matches Details' 4 rows.
+    const bool is_grid = (view_mode_ != FileExplorerViewMode::Details);
+    const uint32_t leading_rows = is_grid ? 1u : ((direction_sign < 0.0f) ? 4u : 1u);
+    const uint32_t trailing_rows = is_grid ? 1u : ((direction_sign >= 0.0f) ? 4u : 1u);
+    const ui::VisibleIndexRange target_range =
+        viewport_->ComputeVisibleIndexRangeAtOffset(
+            target_offset_y_dip, leading_rows, trailing_rows);
+    const size_t end_idx = (std::min)(target_range.end_index, total);
+
+    const auto alive = alive_token_;
+    const uint64_t snap_gen = snapshot_->generation_id;
+    const uint32_t max_prefetch = is_grid ? 12u : 24u;
+    uint32_t dispatched = 0u;
+    const bool key_cache_valid =
+        (icon_key_cache_snap_gen_ == snap_gen &&
+         icon_key_cache_view_mode_ == view_mode_ &&
+         icon_key_cache_dpi_ == last_paint_dpi_);
+
+    for (size_t idx = target_range.first_index; idx < end_idx && dispatched < max_prefetch; ++idx) {
+        const DirectoryEntry& entry_ref = snapshot_->GetSortedEntry(idx);
+        if (key_cache_valid) {
+            if (auto it = icon_key_cache_.find(entry_ref.id_hash); it != icon_key_cache_.end()) {
+                const uint64_t lookup_key = it->second.pure_shared_type
+                                                ? it->second.fallback_type_key
+                                                : it->second.primary_key;
+                if (lookup_key != 0 && icon_pipeline_->FindCachedTexture(lookup_key) != nullptr) {
+                    continue;
+                }
+            }
+        }
+        shell_view::IconExtractionRequest req = BuildIconExtractionRequest(entry_ref, last_paint_dpi_);
+        if (icon_cancel_gen_) {
+            req.cancel_token = icon_cancel_gen_;
+            req.cancel_generation = cancel_gen;
+        }
+        bool needs_async = false;
+        (void)icon_pipeline_->TryGetCachedOrFastTypeIcon(
+            req,
+            core::TextureCacheTier::DynamicLru,
+            &needs_async);
+        if (!needs_async) {
+            continue;
+        }
+        ++dispatched;
+        (void)icon_pipeline_->RequestIconAsync(
+            req,
+            core::TextureCacheTier::DynamicLru,
+            [this, alive, snap_gen, idx](uint64_t, ID2D1Bitmap1*) {
+                if (!alive || !alive->load(std::memory_order_acquire) || !snapshot_ || !viewport_) {
+                    return;
+                }
+                if (snapshot_->generation_id != snap_gen) {
+                    return;
+                }
+                const ui::VisibleIndexRange vis = viewport_->ComputeVisibleIndexRange();
+                if (idx >= vis.first_index && idx < vis.end_index) {
+                    RequestCoalescedIconRepaint();
+                }
+            });
+    }
+}
+
 void FileListViewport::RequestCoalescedIconRepaint() {
     if (icon_repaint_queued_) {
         return;
@@ -1687,6 +1862,26 @@ void FileListViewport::OnPaint(const ui::PaintContext& ctx) {
     if (brush_cache_ == nullptr) {
         brush_cache_ = ctx.brushes;
     }
+    const uint64_t cur_snap_gen = snapshot_ ? snapshot_->generation_id : 0u;
+    if (icon_key_cache_snap_gen_ != cur_snap_gen ||
+        icon_key_cache_view_mode_ != view_mode_ ||
+        icon_key_cache_dpi_ != ctx.dpi) {
+        icon_key_cache_.clear();
+        icon_key_cache_snap_gen_ = cur_snap_gen;
+        icon_key_cache_view_mode_ = view_mode_;
+        icon_key_cache_dpi_ = ctx.dpi;
+    }
+    frame_grid_label_format_ =
+        (view_mode_ != FileExplorerViewMode::Details)
+            ? ctx.brushes->GetOrCreateTextFormat(
+                  L"Segoe UI Variable Text",
+                  12.0f,
+                  DWRITE_FONT_WEIGHT_NORMAL,
+                  DWRITE_FONT_STYLE_NORMAL,
+                  DWRITE_TEXT_ALIGNMENT_CENTER,
+                  DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                  DWRITE_WORD_WRAPPING_WRAP)
+            : nullptr;
     const RectF local = GetLocalBounds();
     const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
     if (auto* bg = ctx.brushes->GetOrCreateSolidBrush(surf_pal.content_canvas)) {
@@ -1695,6 +1890,7 @@ void FileListViewport::OnPaint(const ui::PaintContext& ctx) {
 }
 
 void FileListViewport::OnPaintOverlay(const ui::PaintContext& ctx) {
+    frame_grid_label_format_ = nullptr;
     if (!ctx.IsValid()) {
         return;
     }
@@ -1903,7 +2099,7 @@ void FileListViewport::PaintDetailsHeaderBar(const ui::PaintContext& ctx) {
                         D2D1::Point2F(col_rc.left + text_pad_left, 0.0f),
                         layout.Get(),
                         fg,
-                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                 }
             }
         }
@@ -1965,78 +2161,91 @@ void FileListViewport::PaintListOrGridItem(
     const DirectoryEntry& entry = snapshot_->GetSortedEntry(display_index);
 
     // Viewport-only asynchronous icon/thumbnail request
+    last_paint_dpi_ = ctx.dpi;
     ID2D1Bitmap1* icon_bmp = nullptr;
     if (icon_pipeline_ != nullptr) {
-        shell_view::IconExtractionRequest req{};
-        req.path_or_aumid = std::wstring(entry.full_path);
-        req.item_kind = entry.kind;
-        if (view_mode_ == FileExplorerViewMode::Details) {
-            const int32_t raw_px = DipToPhysical(kDetailsRowIconSizeDip, ctx.dpi);
-            req.target_size_px = (raw_px <= 32) ? 32u : ((raw_px <= 48) ? 48u : 64u);
-        } else {
-            const shell_view::IconSizeTier tier = MapViewModeToIconTier(view_mode_);
-            req.target_size_px = shell_view::ResolveTierPhysicalSizePx(tier, ctx.dpi);
+        const bool fast_scrolling = (viewport_ != nullptr && viewport_->IsFastSmoothScrolling());
+        const bool can_cache_key = (entry.kind != shell_view::ShellItemKind::VirtualRecycleBin);
+        bool resolved_from_key_cache = false;
+
+        if (can_cache_key) {
+            if (auto it = icon_key_cache_.find(entry.id_hash); it != icon_key_cache_.end()) {
+                const CachedIconKeySlot& slot = it->second;
+                if (slot.pure_shared_type) {
+                    icon_bmp = icon_pipeline_->FindCachedTexture(slot.fallback_type_key);
+                    resolved_from_key_cache = (icon_bmp != nullptr);
+                } else {
+                    icon_bmp = icon_pipeline_->FindCachedTexture(slot.primary_key);
+                    if (icon_bmp != nullptr) {
+                        resolved_from_key_cache = true;
+                    } else if (fast_scrolling && slot.fallback_type_key != 0) {
+                        icon_bmp = icon_pipeline_->FindCachedTexture(slot.fallback_type_key);
+                        if (icon_bmp != nullptr) {
+                            deferred_icon_fetch_during_scroll_ = true;
+                            resolved_from_key_cache = true;
+                        }
+                    }
+                }
+            }
         }
-        req.file_attributes = entry.file_attributes;
-        if (entry.kind == shell_view::ShellItemKind::Directory) {
-            req.folder_content_stamp = entry.last_write_time_100ns;
-        }
-        if (entry.kind == shell_view::ShellItemKind::VirtualRecycleBin) {
-            if (desktop_model_ != nullptr) {
-                req.is_recycle_bin_empty = desktop_model_->IsRecycleBinEmpty();
+
+        if (!resolved_from_key_cache) {
+            shell_view::IconExtractionRequest req = BuildIconExtractionRequest(entry, ctx.dpi);
+
+            // Cancel stale off-screen icon/thumbnail decodes when user rapidly jumps > 2 viewport heights.
+            if (viewport_ && icon_cancel_gen_) {
+                const float cur_scroll_y = viewport_->GetScrollOffsetY();
+                const float vp_h = (std::max)(200.0f, viewport_->GetViewportContentLocalRect().Height());
+                if (std::abs(cur_scroll_y - last_icon_window_scroll_y_dip_) > vp_h * 2.0f) {
+                    icon_cancel_gen_->fetch_add(1, std::memory_order_acq_rel);
+                    last_icon_window_scroll_y_dip_ = cur_scroll_y;
+                }
+                req.cancel_token = icon_cancel_gen_;
+                req.cancel_generation = icon_cancel_gen_->load(std::memory_order_acquire);
+            }
+
+            const auto alive = alive_token_;
+            const uint64_t snap_gen = snapshot_->generation_id;
+            if (fast_scrolling) {
+                bool needs_async = false;
+                icon_bmp = icon_pipeline_->TryGetCachedOrFastTypeIcon(
+                    req,
+                    core::TextureCacheTier::DynamicLru,
+                    &needs_async);
+                if (needs_async) {
+                    deferred_icon_fetch_during_scroll_ = true;
+                }
             } else {
-                SHQUERYRBINFO rb_info{};
-                rb_info.cbSize = sizeof(rb_info);
-                if (SUCCEEDED(::SHQueryRecycleBinW(nullptr, &rb_info))) {
-                    req.is_recycle_bin_empty = (rb_info.i64NumItems <= 0 && rb_info.i64Size <= 0);
+                icon_bmp = icon_pipeline_->RequestIconAsync(
+                    req,
+                    core::TextureCacheTier::DynamicLru,
+                    [this, alive, snap_gen, display_index](uint64_t, ID2D1Bitmap1*) {
+                        if (!alive || !alive->load(std::memory_order_acquire) || !snapshot_ || !viewport_) {
+                            return;
+                        }
+                        if (snapshot_->generation_id != snap_gen) {
+                            return;
+                        }
+                        const ui::VisibleIndexRange vis = viewport_->ComputeVisibleIndexRange();
+                        if (display_index >= vis.first_index && display_index < vis.end_index) {
+                            RequestCoalescedIconRepaint();
+                        }
+                    });
+            }
+
+            if (can_cache_key) {
+                if (icon_key_cache_.size() >= 2048u) {
+                    icon_key_cache_.clear();
                 }
+                CachedIconKeySlot slot{};
+                slot.pure_shared_type = shell_view::IconExtractionPipeline::CanUsePureSharedTypeIcon(req);
+                slot.fallback_type_key = shell_view::IconExtractionPipeline::ComputeSharedTypeIconKey(req);
+                slot.primary_key = slot.pure_shared_type
+                                       ? slot.fallback_type_key
+                                       : icon_pipeline_->ComputeRequestKey(req);
+                icon_key_cache_[entry.id_hash] = slot;
             }
         }
-        if (entry.is_shortcut || entry.is_reparse_point) {
-            req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::ShortcutArrow;
-        }
-        if (entry.is_cloud_placeholder) {
-            req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::CloudPending;
-        } else if (entry.file_attributes != INVALID_FILE_ATTRIBUTES &&
-                   (entry.file_attributes & 0x00080000u) != 0) { // FILE_ATTRIBUTE_PINNED
-            req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::CloudSynced;
-        }
-        // Deep-Water Guard 1: Never read file stream for cloud placeholders or virtual .zip entries!
-        req.allow_content_thumbnail =
-            (view_mode_ != FileExplorerViewMode::Details) &&
-            !entry.is_cloud_placeholder &&
-            !(snapshot_ && snapshot_->is_zip_archive_view);
-
-        // Cancel stale off-screen icon/thumbnail decodes when user rapidly jumps > 2 viewport heights.
-        if (viewport_ && icon_cancel_gen_) {
-            const float cur_scroll_y = viewport_->GetScrollOffsetY();
-            const float vp_h = (std::max)(200.0f, viewport_->GetViewportContentLocalRect().Height());
-            if (std::abs(cur_scroll_y - last_icon_window_scroll_y_dip_) > vp_h * 2.0f) {
-                icon_cancel_gen_->fetch_add(1, std::memory_order_acq_rel);
-                last_icon_window_scroll_y_dip_ = cur_scroll_y;
-            }
-            req.cancel_token = icon_cancel_gen_;
-            req.cancel_generation = icon_cancel_gen_->load(std::memory_order_acquire);
-        }
-        req.callback_owner_id = reinterpret_cast<uint64_t>(this);
-
-        const auto alive = alive_token_;
-        const uint64_t snap_gen = snapshot_->generation_id;
-        icon_bmp = icon_pipeline_->RequestIconAsync(
-            req,
-            core::TextureCacheTier::DynamicLru,
-            [this, alive, snap_gen, display_index](uint64_t, ID2D1Bitmap1*) {
-                if (!alive || !alive->load(std::memory_order_acquire) || !snapshot_ || !viewport_) {
-                    return;
-                }
-                if (snapshot_->generation_id != snap_gen) {
-                    return;
-                }
-                const ui::VisibleIndexRange vis = viewport_->ComputeVisibleIndexRange();
-                if (display_index >= vis.first_index && display_index < vis.end_index) {
-                    RequestCoalescedIconRepaint();
-                }
-            });
     }
 
     const FluentIconGlyph fallback_glyph = entry.is_directory
@@ -2079,6 +2288,7 @@ void FileListViewport::PaintListOrGridItem(
         params.icon_size_dip = icon_sz;
         params.corner_radius_dip = 5.0f;
         params.collapsed_max_lines = 2;
+        params.pre_resolved_text_format = frame_grid_label_format_;
         (void)ui::Widget::DrawExpandableIconLabelCell(ctx, params);
 
         if (has_search_hl) {
@@ -2110,11 +2320,13 @@ void FileListViewport::PaintListOrGridItem(
                     ColorRgba txt_color = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
                     txt_color.a *= content_opacity;
                     if (auto* fg = ctx.brushes->GetOrCreateSolidBrush(txt_color)) {
+                        core::PushPixelSnappedClip(ctx.dc, text_rc, ctx.scale_factor);
                         ctx.dc->DrawTextLayout(
                             D2D1::Point2F(text_rc.left, text_rc.top),
                             grid_layout.Get(),
                             fg,
-                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                        ctx.dc->PopAxisAlignedClip();
                     }
                 }
             }
@@ -2228,7 +2440,7 @@ void FileListViewport::PaintListOrGridItem(
                 icon_bmp,
                 &d2d_rc,
                 content_opacity,
-                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                D2D1_INTERPOLATION_MODE_LINEAR,
                 nullptr);
         } else {
             const ColorRgba txt_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
@@ -2282,7 +2494,7 @@ void FileListViewport::PaintListOrGridItem(
                         D2D1::Point2F(name_left, item_local_rect_dip.top),
                         layout.Get(),
                         fg,
-                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                 }
             }
         }
@@ -2325,7 +2537,7 @@ void FileListViewport::PaintListOrGridItem(
                     D2D1::Point2F(col_x + 8.0f, item_local_rect_dip.top),
                     layout.Get(),
                     sec_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             }
         }
         col_x += cw;
@@ -2851,19 +3063,31 @@ void FileListViewport::OnMouseWheel(ui::MouseEvent& event) {
     // Shift + MouseWheel scrolls horizontally when columns overflow
     if ((ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift) || event.is_horizontal_wheel) &&
         h_scrollbar_ && h_scrollbar_->IsVisible()) {
-        const float next_x = std::clamp(
-            horizontal_scroll_dip_ - event.wheel_delta * 64.0f,
-            0.0f,
-            h_scrollbar_->GetMaxScrollOffset());
-        if (std::abs(next_x - horizontal_scroll_dip_) > 0.1f) {
-            CommitInlineRenameIfActive();
+        const float max_x = h_scrollbar_->GetMaxScrollOffset();
+        if (max_x > 0.5f) {
             if (IsInlineRenaming()) {
-                event.handled = true;
-                return;
+                CommitInlineRenameIfActive();
+                if (IsInlineRenaming()) {
+                    event.handled = true;
+                    return;
+                }
             }
-            horizontal_scroll_dip_ = next_x;
-            h_scrollbar_->SetScrollOffset(next_x);
-            Invalidate();
+            h_smooth_scroll_.HandleWheel(
+                this,
+                horizontal_scroll_dip_,
+                max_x,
+                event.wheel_delta,
+                64.0f,
+                [this](float new_x) {
+                    if (std::abs(new_x - horizontal_scroll_dip_) > 0.05f) {
+                        horizontal_scroll_dip_ = new_x;
+                        if (h_scrollbar_) {
+                            h_scrollbar_->SetScrollOffset(horizontal_scroll_dip_);
+                        }
+                        Invalidate();
+                    }
+                },
+                event.raw_wheel_delta);
         }
         event.handled = true;
     }
@@ -3831,6 +4055,7 @@ bool FileListViewport::BeginInlineRenameFocusedItem() {
     }
     if (view_mode_ == FileExplorerViewMode::Details && horizontal_scroll_dip_ > 0.5f) {
         horizontal_scroll_dip_ = 0.0f;
+        h_smooth_scroll_.Cancel(GetHost(), 0.0f);
         if (h_scrollbar_) {
             h_scrollbar_->SetScrollOffset(0.0f);
         }

@@ -6,6 +6,7 @@
 #include "core/render/TextureResourcePool.h"
 #include "shell_view/AppCatalogBridge.h"
 #include "shell_view/IconExtractionPipeline.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/Widget.h"
 
 #include <array>
@@ -106,6 +107,7 @@ public:
     void SetOnActivateApp(ActivateAppCallback cb) { on_activate_app_ = std::move(cb); }
     void SetOnAppContextMenu(AppContextMenuCallback cb) { on_app_context_menu_ = std::move(cb); }
 
+    void Arrange(const RectF& final_rect_dip) override;
     void OnPaint(const ui::PaintContext& ctx) override;
     void OnMouseMove(ui::MouseEvent& event) override;
     void OnMouseLeave(ui::MouseEvent& event) override;
@@ -198,6 +200,9 @@ private:
     bool scrollbar_hovered_ = false;
     bool scrollbar_dragging_ = false;
     float scrollbar_drag_grab_y_ = 0.0f;
+    bool pointer_inside_ = false;
+    PointF last_pointer_local_pos_dip_{};
+    ui::SmoothScrollController smooth_scroll_;
 
     std::unordered_set<uint64_t> pending_icon_keys_;
 

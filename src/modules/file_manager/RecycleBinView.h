@@ -4,6 +4,7 @@
 #include "core/async/ThreadPool.h"
 #include "core/bus/EventBus.h"
 #include "core/config/ConfigCenter.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/VirtualizedViewport.h"
 #include "ui/Widget.h"
 #include "ui/controls/ButtonControl.h"
@@ -211,6 +212,7 @@ private:
 
     FileManagerColumnsState columns_{};
     float horizontal_scroll_dip_ = 0.0f;
+    ui::SmoothScrollController h_smooth_scroll_;
 
     std::unordered_set<uint64_t> selected_hashes_;
     std::unordered_set<uint64_t> marquee_base_hashes_;

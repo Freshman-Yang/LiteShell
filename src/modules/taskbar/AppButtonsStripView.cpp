@@ -360,8 +360,7 @@ void AppButtonsStripView::RecalculateButtonLayout() {
     max_scroll_offset_x_dip_ =
         (std::max)(0.0f, total_slots_content_width_dip_ - visible_app_strip_width);
     scroll_offset_x_dip_ = std::clamp(scroll_offset_x_dip_, 0.0f, max_scroll_offset_x_dip_);
-    target_scroll_offset_x_dip_ =
-        std::clamp(target_scroll_offset_x_dip_, 0.0f, max_scroll_offset_x_dip_);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_x_dip_, max_scroll_offset_x_dip_);
 }
 
 RectF AppButtonsStripView::GetSlotViewportLocalRect(size_t index) const noexcept {
@@ -1295,28 +1294,20 @@ void AppButtonsStripView::OnMouseWheel(ui::MouseEvent& event) {
     }
 
     const float page_step_dip = (slot_width_dip_ + slot_gap_dip_) * 2.0f;
-    target_scroll_offset_x_dip_ = std::clamp(
-        target_scroll_offset_x_dip_ - event.wheel_delta * page_step_dip,
-        0.0f,
-        max_scroll_offset_x_dip_);
-
-    if (GetHost()) {
-        if (scroll_anim_handle_ != ui::kInvalidAnimationHandle) {
-            GetHost()->GetAnimations().Cancel(scroll_anim_handle_);
-        }
-        scroll_anim_handle_ = GetHost()->GetAnimations().StartFloat(
-            scroll_offset_x_dip_,
-            target_scroll_offset_x_dip_,
-            160.0f,
-            ui::EasingType::EaseOutCubic,
-            [this](float val) {
-                scroll_offset_x_dip_ = val;
+    smooth_scroll_.HandleWheel(
+        this,
+        scroll_offset_x_dip_,
+        max_scroll_offset_x_dip_,
+        event.wheel_delta,
+        page_step_dip,
+        [this](float val) {
+            const float clamped = std::clamp(val, 0.0f, max_scroll_offset_x_dip_);
+            if (std::abs(clamped - scroll_offset_x_dip_) > 0.05f) {
+                scroll_offset_x_dip_ = clamped;
                 Invalidate();
-            });
-    } else {
-        scroll_offset_x_dip_ = target_scroll_offset_x_dip_;
-        Invalidate();
-    }
+            }
+        },
+        event.raw_wheel_delta);
 
     event.handled = true;
 }
@@ -1894,7 +1885,7 @@ void AppButtonsStripView::DrawAppSlotButton(
             icon_bmp,
             D2D1::RectF(icon_rc.left, icon_rc.top, icon_rc.right, icon_rc.bottom),
             1.0f,
-            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            D2D1_INTERPOLATION_MODE_LINEAR);
     } else {
         const bool is_folder_like =
             (group.pinned_item.type == "folder" || group.aumid == kFileManagerAumid);
@@ -1925,7 +1916,7 @@ void AppButtonsStripView::DrawAppSlotButton(
             overlay_bmp,
             D2D1::RectF(overlay_rc.left, overlay_rc.top, overlay_rc.right, overlay_rc.bottom),
             1.0f,
-            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            D2D1_INTERPOLATION_MODE_LINEAR);
     }
 
     // 5. ITaskbarList3 Progress Bar

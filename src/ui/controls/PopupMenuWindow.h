@@ -8,6 +8,7 @@
 #include "core/render/RenderEngine.h"
 #include "core/render/SwapChainSurface.h"
 #include "core/render/TextureResourcePool.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/Widget.h"
 
 namespace liteshell::ui {
@@ -176,6 +177,7 @@ private:
 
     void PaintMenuFrame();
     void ScrollByDip(float delta_y_dip);
+    void HandleWheelInput(float wheel_delta, int16_t raw_wheel_delta);
     void EnsureItemVisible(size_t index);
 
     [[nodiscard]] RectF GetItemVisualRectDip(size_t index) const noexcept;
@@ -226,6 +228,7 @@ private:
     float viewport_height_dip_ = 0.0f;
     float scroll_offset_y_dip_ = 0.0f;
     float max_scroll_y_dip_ = 0.0f;
+    SmoothScrollController smooth_scroll_;
 
     uint32_t prev_mouse_mask_ = 0;
     PointI last_observed_cursor_pt_{-32000, -32000};

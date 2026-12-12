@@ -1528,7 +1528,7 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
         const float text_left = icon_rect.right + 7.0f;
         const float text_right = close_rc.left - 4.0f;
         if (text_right > text_left && !title.empty()) {
-            auto layout = ctx.brushes->CreateTextLayout(
+            auto layout = ctx.brushes->GetOrCreateTextLayout(
                 title,
                 TextFormatRole::Body,
                 text_right - text_left,
@@ -1542,7 +1542,7 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
                         D2D1::Point2F(text_left, rect.top),
                         layout.Get(),
                         txt_brush,
-                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                 }
             }
         }

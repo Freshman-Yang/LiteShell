@@ -6,6 +6,7 @@
 #include "core/render/RenderEngine.h"
 #include "core/render/TextureResourcePool.h"
 #include "ui/Widget.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/controls/ScrollBarControl.h"
 
 namespace liteshell::modules::file_manager {
@@ -159,6 +160,7 @@ private:
     bool text_truncated_at_64kb_ = false;
     float text_scroll_y_dip_ = 0.0f;
     std::shared_ptr<ui::ScrollBarControl> v_scrollbar_;
+    ui::SmoothScrollController smooth_scroll_;
 
     // Layer 2: Dedicated Background STA Thread & Main-Thread-Owned WS_CHILD Surrogate Window
     HWND preview_child_hwnd_ = nullptr;

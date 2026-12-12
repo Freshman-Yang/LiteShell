@@ -2094,7 +2094,7 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
                         bmp,
                         D2D1::RectF(icon_rc.left, icon_rc.top, icon_rc.right, icon_rc.bottom),
                         icon_alpha,
-                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                        D2D1_INTERPOLATION_MODE_LINEAR);
                 } else {
                     ctx.brushes->DrawIconGlyph(
                         ctx.dc,

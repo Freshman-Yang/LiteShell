@@ -3,6 +3,7 @@
 #include "os/pch.h"
 #include "os/services/CastService.h"
 #include "core/bus/IShellModule.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/Widget.h"
 #include "ui/controls/ButtonControl.h"
 #include "ui/controls/InlineEditBox.h"
@@ -117,6 +118,7 @@ private:
 
     float scroll_offset_y_ = 0.0f;
     ui::InlineVerticalScrollbar scrollbar_;
+    ui::SmoothScrollController smooth_scroll_;
 
     // Header child controls
     std::shared_ptr<ButtonControl> back_btn_;

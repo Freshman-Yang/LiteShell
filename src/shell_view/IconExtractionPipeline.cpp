@@ -1454,6 +1454,43 @@ ID2D1Bitmap1* IconExtractionPipeline::GetOrCreateFastTypeFallbackBitmap(
     return uploaded;
 }
 
+ID2D1Bitmap1* IconExtractionPipeline::FindCachedTexture(uint64_t key_hash) const noexcept {
+    if (key_hash == 0 || !initialized_.load(std::memory_order_acquire) || texture_pool_ == nullptr) {
+        return nullptr;
+    }
+    return texture_pool_->FindTexture(key_hash);
+}
+
+ID2D1Bitmap1* IconExtractionPipeline::TryGetCachedOrFastTypeIcon(
+    const IconExtractionRequest& req,
+    core::TextureCacheTier cache_tier,
+    bool* out_needs_async_decode) {
+    if (out_needs_async_decode != nullptr) {
+        *out_needs_async_decode = false;
+    }
+    if (!initialized_.load(std::memory_order_acquire) || texture_pool_ == nullptr) {
+        return nullptr;
+    }
+    if (CanUsePureSharedTypeIcon(req)) {
+        if (ID2D1Bitmap1* shared_type_bmp = GetOrCreateFastTypeFallbackBitmap(req, cache_tier);
+            shared_type_bmp != nullptr) {
+            return shared_type_bmp;
+        }
+    }
+    const uint64_t key_hash = ComputeRequestKey(req);
+    if (ID2D1Bitmap1* cached = texture_pool_->FindTexture(key_hash); cached != nullptr) {
+        return cached;
+    }
+    if (out_needs_async_decode != nullptr) {
+        *out_needs_async_decode = true;
+    }
+    if (ID2D1Bitmap1* fast_type_bmp = GetOrCreateFastTypeFallbackBitmap(req, cache_tier);
+        fast_type_bmp != nullptr) {
+        return fast_type_bmp;
+    }
+    return texture_pool_->GetPlaceholderBitmap();
+}
+
 ID2D1Bitmap1* IconExtractionPipeline::RequestIconAsync(
     const IconExtractionRequest& req,
     core::TextureCacheTier cache_tier,

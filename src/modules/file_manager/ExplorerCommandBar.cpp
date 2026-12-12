@@ -692,7 +692,7 @@ float ExplorerCommandBar::MeasureButtonWidthDip(
     float text_w = 0.0f;
     BrushAndFontCache* brushes = (GetHost() != nullptr) ? GetHost()->GetBrushes() : nullptr;
     if (brushes != nullptr && !text.empty()) {
-        auto layout = brushes->CreateTextLayout(
+        auto layout = brushes->GetOrCreateTextLayout(
             text,
             btn->GetTextFormatRole(),
             600.0f,

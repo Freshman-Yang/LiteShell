@@ -94,6 +94,13 @@ constexpr GUID kGuidVideoSubgroup = {
 constexpr GUID kGuidVideoPowerdownTimeout = {
     0x3C0BC021u, 0xC8A8u, 0x4E07u, {0xA9u, 0x73u, 0x6Bu, 0x14u, 0xCBu, 0xCBu, 0x2Bu, 0x7Eu}
 };
+// Windows Energy Saver subgroup (SUB_ENERGYSAVER) & DC battery threshold (ESBATTTHRESHOLD)
+constexpr GUID kGuidEnergySaverSubgroup = {
+    0xDE830923u, 0xA562u, 0x41AFu, {0xA0u, 0x86u, 0xE3u, 0xA2u, 0xC6u, 0xBAu, 0xD2u, 0xDAu}
+};
+constexpr GUID kGuidEnergySaverBatteryThreshold = {
+    0xE69653CAu, 0xCF7Fu, 0x4F05u, {0xAAu, 0x73u, 0xCBu, 0x83u, 0x3Fu, 0xA9u, 0x0Au, 0xD4u}
+};
 constexpr GUID kGuidSleepSubgroup = {
     0x238C9FA8u, 0x0AADu, 0x41EDu, {0x83u, 0xF4u, 0x97u, 0xBEu, 0x24u, 0x2Cu, 0x8Fu, 0x20u}
 };
@@ -1044,6 +1051,12 @@ PowerSettingsSnapshot QueryPowerSettings() {
             snap.console_lock_supported = true;
             snap.dc_console_lock = (val != 0u);
         }
+        if (::PowerReadDCValueIndex(
+                nullptr, active_scheme, &kGuidEnergySaverSubgroup, &kGuidEnergySaverBatteryThreshold, &val) ==
+            ERROR_SUCCESS) {
+            snap.energy_saver_threshold_supported = true;
+            snap.energy_saver_threshold_percent = (std::min<uint32_t>)(100u, val);
+        }
         ::LocalFree(active_scheme);
     }
 
@@ -1105,6 +1118,32 @@ bool SetLidCloseAction(bool on_battery, PowerButtonAction action) {
         kGuidLidCloseAction,
         on_battery,
         static_cast<uint32_t>(action));
+}
+
+uint32_t QueryEnergySaverBatteryThresholdPercent() {
+    GUID* active_scheme = nullptr;
+    if (::PowerGetActiveScheme(nullptr, &active_scheme) != ERROR_SUCCESS ||
+        active_scheme == nullptr) {
+        return 0u;
+    }
+    DWORD val = 0u;
+    uint32_t result = 0u;
+    if (::PowerReadDCValueIndex(
+            nullptr, active_scheme, &kGuidEnergySaverSubgroup, &kGuidEnergySaverBatteryThreshold, &val) ==
+        ERROR_SUCCESS) {
+        result = (std::min<uint32_t>)(100u, val);
+    }
+    ::LocalFree(active_scheme);
+    return result;
+}
+
+bool SetEnergySaverBatteryThresholdPercent(uint32_t percent) {
+    const uint32_t clamped = (std::min<uint32_t>)(100u, percent);
+    return WritePowerTimeoutSeconds(
+        kGuidEnergySaverSubgroup,
+        kGuidEnergySaverBatteryThreshold,
+        /*on_battery=*/true,
+        clamped);
 }
 
 bool SetConsoleLockOnWake(

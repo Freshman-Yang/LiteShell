@@ -4,6 +4,7 @@
 #include "os/services/BluetoothService.h"
 #include "os/system/ProcessLauncher.h"
 #include "core/bus/IShellModule.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/Widget.h"
 #include "ui/controls/ButtonControl.h"
 #include "ui/controls/InlineEditBox.h"
@@ -192,6 +193,7 @@ private:
     bool switch_pressed_ = false;
     float scroll_offset_y_ = 0.0f;
     ui::InlineVerticalScrollbar scrollbar_;
+    ui::SmoothScrollController smooth_scroll_;
 
     std::shared_ptr<ButtonControl> back_btn_;
     std::shared_ptr<ButtonControl> refresh_btn_;

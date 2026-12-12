@@ -481,6 +481,9 @@ void LauncherFlyoutWindow::Shutdown() noexcept {
         ctx_.appCatalog->UnbindProvider();
     }
 
+    m_smoothScroll.Cancel(&m_widgetHost, 0.0f);
+    m_scrollOffsetDip = 0.0f;
+    m_scrollOffset = 0;
     m_widgetHost.SetFocusedWidget(nullptr);
     m_widgetHost.SuspendAnimationTimer();
     m_widgetHost.SetInvalidateCallback(nullptr);
@@ -741,6 +744,14 @@ void LauncherFlyoutWindow::UpdateDpiResources() {
     if (m_itemNameFormat) {
         m_itemNameFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         m_itemNameFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        DWRITE_TRIMMING trimming = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        winrt::com_ptr<IDWriteInlineObject> nameEllipsis;
+        if (SUCCEEDED(m_dwriteFactory->CreateEllipsisTrimmingSign(
+                m_itemNameFormat.get(), nameEllipsis.put())) &&
+            nameEllipsis) {
+            m_itemNameFormat->SetTrimming(&trimming, nameEllipsis.get());
+        }
     }
 
     m_dwriteFactory->CreateTextFormat(
@@ -800,6 +811,7 @@ void LauncherFlyoutWindow::ClearVisibleItemLayouts() {
         slot.nameLayout = nullptr;
         slot.pathLayout = nullptr;
     }
+    m_visibleLayoutStartIdx = -1;
 }
 
 void LauncherFlyoutWindow::RebuildVisibleItemLayouts() {
@@ -821,10 +833,13 @@ void LauncherFlyoutWindow::RebuildVisibleItemLayouts() {
     const float pathH = 20.0f * s;
 
     const int totalCount = static_cast<int>(m_results.size());
-    const int visibleCount = (std::min)(totalCount, m_maxVisibleItems);
+    const int firstIdx = std::clamp(m_scrollOffset, 0, (std::max)(0, totalCount - 1));
+    const int slotLimit = (std::min)(m_maxVisibleItems + 1, kMaxVisibleItems + 1);
+    const int visibleCount = (std::min)(totalCount - firstIdx, slotLimit);
+    m_visibleLayoutStartIdx = firstIdx;
 
     for (int i = 0; i < visibleCount; ++i) {
-        const int itemIdx = m_scrollOffset + i;
+        const int itemIdx = firstIdx + i;
         if (itemIdx < 0 || itemIdx >= totalCount) {
             break;
         }
@@ -898,11 +913,10 @@ void LauncherFlyoutWindow::UpdateMetricsForWorkArea(const RECT& rcWork) noexcept
     m_maxVisibleItems = nextMaxVisible;
 
     if (changed) {
-        const int totalCount = static_cast<int>(m_results.size());
-        const int maxOffset = (std::max)(0, totalCount - m_maxVisibleItems);
-        if (m_scrollOffset > maxOffset) {
-            m_scrollOffset = maxOffset;
-        }
+        const float maxScrollDip = GetMaxScrollOffsetDip();
+        m_scrollOffsetDip = std::clamp(m_scrollOffsetDip, 0.0f, maxScrollDip);
+        m_scrollOffset = static_cast<int>(std::floor(m_scrollOffsetDip / static_cast<float>(kItemStepDip)));
+        m_smoothScroll.UpdateBounds(&m_widgetHost, m_scrollOffsetDip, maxScrollDip);
     }
 }
 
@@ -1252,10 +1266,26 @@ void LauncherFlyoutWindow::OnPaint(const RECT& /*rcPaint*/) {
         // 列表起始 Y 坐标: 80(搜索栏) + 1(分割线) + 4(ListView Top Margin) = 85 DIP
         const float listStartY = 85.0f * s;
         const int totalCount = static_cast<int>(m_results.size());
-        const int visibleCount = (std::min)(totalCount, m_maxVisibleItems);
+        const int visibleCap = (std::min)(totalCount, m_maxVisibleItems);
+        const float listViewportH = visibleCap * kItemStepDip * s;
+        const float maxScrollDip = GetMaxScrollOffsetDip();
+        const float clampedScrollDip = std::clamp(m_scrollOffsetDip, 0.0f, maxScrollDip);
+        const int firstIdx = static_cast<int>(std::floor(clampedScrollDip / static_cast<float>(kItemStepDip)));
+        const float fracOffsetDip = clampedScrollDip - static_cast<float>(firstIdx) * static_cast<float>(kItemStepDip);
+        const int slotLimit = (std::min)(m_maxVisibleItems + 1, kMaxVisibleItems + 1);
+        const int renderSlots = (std::min)((std::max)(0, totalCount - firstIdx), slotLimit);
 
-        for (int i = 0; i < visibleCount; ++i) {
-            const int itemIdx = m_scrollOffset + i;
+        if (m_visibleLayoutStartIdx != firstIdx) {
+            m_scrollOffset = firstIdx;
+            RebuildVisibleItemLayouts();
+        }
+
+        core::PushPixelSnappedClip(
+            dc,
+            D2D1::RectF(0.0f, listStartY, winW, listStartY + listViewportH));
+
+        for (int i = 0; i < renderSlots; ++i) {
+            const int itemIdx = firstIdx + i;
             if (itemIdx >= totalCount) {
                 break;
             }
@@ -1263,7 +1293,10 @@ void LauncherFlyoutWindow::OnPaint(const RECT& /*rcPaint*/) {
             const auto& item = m_results[itemIdx];
 
             // 每项步进 72 DIP (上下外边距各 4 DIP，实际高亮框高 64 DIP，左右外边距 12 DIP)
-            const float slotTop = listStartY + (i * kItemStepDip) * s;
+            const float slotTop = listStartY + (i * kItemStepDip - fracOffsetDip) * s;
+            if (slotTop >= listStartY + listViewportH || slotTop + kItemStepDip * s <= listStartY) {
+                continue;
+            }
             const float itemTop = slotTop + 4.0f * s;
             const float itemBottom = itemTop + 64.0f * s;
             const float itemLeft = 12.0f * s;
@@ -1365,16 +1398,18 @@ void LauncherFlyoutWindow::OnPaint(const RECT& /*rcPaint*/) {
                     D2D1::Point2F(textLeft, itemTop + 10.0f * s),
                     m_visibleLayouts[i].nameLayout.get(),
                     m_textPrimaryBrush.get(),
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
             if (m_visibleLayouts[i].pathLayout) {
                 dc->DrawTextLayout(
                     D2D1::Point2F(textLeft, itemTop + 36.0f * s),
                     m_visibleLayouts[i].pathLayout.get(),
                     m_textSecondaryBrush.get(),
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
         }
+
+        dc->PopAxisAlignedClip();
 
         // 若总结果数超过可见项数，在右侧边缘绘制统一现代风格滚动条
         if (totalCount > m_maxVisibleItems && m_scrollbarBrush) {
@@ -1385,9 +1420,10 @@ void LauncherFlyoutWindow::OnPaint(const RECT& /*rcPaint*/) {
                 trackHeight * (static_cast<float>(m_maxVisibleItems) / totalCount),
                 minThumb,
                 trackHeight);
-            const float maxScroll = static_cast<float>(totalCount - m_maxVisibleItems);
-            const float thumbTop =
-                trackTop + (trackHeight - thumbHeight) * (m_scrollOffset / maxScroll);
+            const float scrollRatio = (maxScrollDip > 0.0f)
+                ? std::clamp(clampedScrollDip / maxScrollDip, 0.0f, 1.0f)
+                : 0.0f;
+            const float thumbTop = trackTop + (trackHeight - thumbHeight) * scrollRatio;
 
             const ui::ScrollbarVisualState visState = m_isDraggingScrollbar
                 ? ui::ScrollbarVisualState::Dragging
@@ -1831,7 +1867,7 @@ void LauncherFlyoutWindow::OnSearchTextChanged() {
         ClearVisibleItemLayouts();
         m_selectedIndex = -1;
         m_hoveredIndex = -1;
-        m_scrollOffset = 0;
+        SetScrollOffsetDipImmediate(0.0f, false);
 
         LauncherIconManager::ClearResultCache();
     } else {
@@ -1856,7 +1892,7 @@ void LauncherFlyoutWindow::OnSearchTextChanged() {
             m_searchEdit->SetPredictionSuffix(L"");
             m_selectedIndex = -1;
             m_hoveredIndex = -1;
-            m_scrollOffset = 0;
+            SetScrollOffsetDipImmediate(0.0f, false);
             ClearVisibleItemLayouts();
             LauncherIconManager::ClearResultCache();
         } else if (CalculatorEvaluator::IsCalculatorQuery(effectiveQuery)) {
@@ -1866,7 +1902,7 @@ void LauncherFlyoutWindow::OnSearchTextChanged() {
             m_results.clear();
             m_searchEdit->SetPredictionSuffix(L"");
             m_hoveredIndex = -1;
-            m_scrollOffset = 0;
+            SetScrollOffsetDipImmediate(0.0f, false);
 
             if (auto calcRes = CalculatorEvaluator::TryEvaluate(effectiveQuery)) {
                 SearchItem calcItem{};
@@ -1889,7 +1925,7 @@ void LauncherFlyoutWindow::OnSearchTextChanged() {
 
             if (!m_results.empty()) {
                 m_selectedIndex = 0;
-                m_scrollOffset = 0;
+                SetScrollOffsetDipImmediate(0.0f, false);
 
                 if (imeComp.empty() && !m_currentQuery.empty()) {
                     const std::wstring& topMatch = m_results[0].name;
@@ -1909,7 +1945,7 @@ void LauncherFlyoutWindow::OnSearchTextChanged() {
             } else {
                 m_results.shrink_to_fit();
                 m_selectedIndex = -1;
-                m_scrollOffset = 0;
+                SetScrollOffsetDipImmediate(0.0f, false);
             }
             m_searchEdit->SetPredictionSuffix(std::move(nextPrediction));
             RebuildVisibleItemLayouts();
@@ -1980,18 +2016,58 @@ void LauncherFlyoutWindow::UpdateWindowSize() {
     }
 }
 
+float LauncherFlyoutWindow::GetMaxScrollOffsetDip() const noexcept {
+    const int totalCount = static_cast<int>(m_results.size());
+    return static_cast<float>((std::max)(0, totalCount - m_maxVisibleItems)) *
+           static_cast<float>(kItemStepDip);
+}
+
+void LauncherFlyoutWindow::SetScrollOffsetDipImmediate(float newOffsetDip, bool rebuildLayouts) {
+    const float clamped = std::clamp(newOffsetDip, 0.0f, GetMaxScrollOffsetDip());
+    m_smoothScroll.Cancel(&m_widgetHost, clamped);
+    m_scrollOffsetDip = clamped;
+    const int nextFirstIdx =
+        static_cast<int>(std::floor(m_scrollOffsetDip / static_cast<float>(kItemStepDip)));
+    const bool firstIdxChanged = (nextFirstIdx != m_scrollOffset || m_visibleLayoutStartIdx != nextFirstIdx);
+    m_scrollOffset = nextFirstIdx;
+    if (rebuildLayouts && firstIdxChanged) {
+        RebuildVisibleItemLayouts();
+    }
+}
+
+void LauncherFlyoutWindow::ApplyScrollOffsetDip(float newOffsetDip) {
+    const float clamped = std::clamp(newOffsetDip, 0.0f, GetMaxScrollOffsetDip());
+    if (std::abs(clamped - m_scrollOffsetDip) <= 0.05f) {
+        return;
+    }
+    m_scrollOffsetDip = clamped;
+    const int nextFirstIdx =
+        static_cast<int>(std::floor(m_scrollOffsetDip / static_cast<float>(kItemStepDip)));
+    if (nextFirstIdx != m_scrollOffset || m_visibleLayoutStartIdx != nextFirstIdx) {
+        m_scrollOffset = nextFirstIdx;
+        RebuildVisibleItemLayouts();
+    }
+    if (m_hwnd != nullptr && ::IsWindowVisible(m_hwnd)) {
+        POINT ptClient = {0, 0};
+        if (::GetCursorPos(&ptClient) && ::ScreenToClient(m_hwnd, &ptClient)) {
+            m_hoveredIndex = HitTestItem(ptClient);
+        }
+        ::InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
 void LauncherFlyoutWindow::EnsureSelectedVisible() {
     if (m_selectedIndex < 0) {
         return;
     }
-    const int oldOffset = m_scrollOffset;
-    if (m_selectedIndex < m_scrollOffset) {
-        m_scrollOffset = m_selectedIndex;
-    } else if (m_selectedIndex >= m_scrollOffset + m_maxVisibleItems) {
-        m_scrollOffset = m_selectedIndex - m_maxVisibleItems + 1;
-    }
-    if (m_scrollOffset != oldOffset) {
-        RebuildVisibleItemLayouts();
+    const float itemTopDip = static_cast<float>(m_selectedIndex * kItemStepDip);
+    const float itemBottomDip = static_cast<float>((m_selectedIndex + 1) * kItemStepDip);
+    const float viewportDip = static_cast<float>(m_maxVisibleItems * kItemStepDip);
+
+    if (itemTopDip < m_scrollOffsetDip) {
+        SetScrollOffsetDipImmediate(itemTopDip, true);
+    } else if (itemBottomDip > m_scrollOffsetDip + viewportDip) {
+        SetScrollOffsetDipImmediate(itemBottomDip - viewportDip, true);
     }
 }
 
@@ -2004,28 +2080,27 @@ int LauncherFlyoutWindow::HitTestItem(POINT ptClient) const {
     const float listStartY = 85.0f * s;
     const float itemLeft = 12.0f * s;
     const float itemRight = (m_windowWidthDip - 12.0f) * s;
+    const int visibleCap = (std::min)(static_cast<int>(m_results.size()), m_maxVisibleItems);
+    const float listViewportH = visibleCap * kItemStepDip * s;
 
-    if (ptClient.x < itemLeft || ptClient.x > itemRight || ptClient.y < listStartY) {
+    if (ptClient.x < itemLeft || ptClient.x > itemRight ||
+        ptClient.y < listStartY || ptClient.y >= listStartY + listViewportH) {
         return -1;
     }
 
-    const float relY = ptClient.y - listStartY;
+    const float contentY = (ptClient.y - listStartY) + m_scrollOffsetDip * s;
     const float stepPx = kItemStepDip * s;
-    const int visibleSlot = static_cast<int>(relY / stepPx);
-    if (visibleSlot < 0 || visibleSlot >= m_maxVisibleItems) {
+    const int actualIndex = static_cast<int>(contentY / stepPx);
+    if (actualIndex < 0 || actualIndex >= static_cast<int>(m_results.size())) {
         return -1;
     }
 
-    const float offsetInSlot = relY - visibleSlot * stepPx;
+    const float offsetInSlot = contentY - actualIndex * stepPx;
     if (offsetInSlot < 4.0f * s || offsetInSlot > (kItemStepDip - 4.0f) * s) {
         return -1;
     }
 
-    const int actualIndex = m_scrollOffset + visibleSlot;
-    if (actualIndex >= 0 && actualIndex < static_cast<int>(m_results.size())) {
-        return actualIndex;
-    }
-    return -1;
+    return actualIndex;
 }
 
 bool LauncherFlyoutWindow::HasScrollbar() const noexcept {
@@ -2341,7 +2416,7 @@ void LauncherFlyoutWindow::ShowAndFocus(
     ClearVisibleItemLayouts();
     m_selectedIndex = -1;
     m_hoveredIndex = -1;
-    m_scrollOffset = 0;
+    SetScrollOffsetDipImmediate(0.0f, false);
     CloseContextMenu();
     LauncherIconManager::ClearResultCache();
 
@@ -2436,6 +2511,9 @@ void LauncherFlyoutWindow::HideWindow(bool notify_bus, bool preserve_foreground_
     if (m_searchEdit) {
         m_searchEdit->CancelActiveImeComposition();
     }
+    m_smoothScroll.Cancel(&m_widgetHost, 0.0f);
+    m_scrollOffsetDip = 0.0f;
+    m_scrollOffset = 0;
     m_widgetHost.SetFocusedWidget(nullptr);
     m_widgetHost.SuspendAnimationTimer();
 
@@ -2469,7 +2547,7 @@ void LauncherFlyoutWindow::HideWindow(bool notify_bus, bool preserve_foreground_
     m_results.shrink_to_fit();
     m_selectedIndex = -1;
     m_hoveredIndex = -1;
-    m_scrollOffset = 0;
+    SetScrollOffsetDipImmediate(0.0f, false);
     m_isTrackingMouse = false;
     m_isScrollbarHovered = false;
     if (m_isDraggingScrollbar) {
@@ -2771,7 +2849,7 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
                 if (HasScrollbar()) {
                     const float s = m_dpiScale;
                     const int totalCount = static_cast<int>(m_results.size());
-                    const int maxOffset = totalCount - m_maxVisibleItems;
+                    const float maxScrollDip = GetMaxScrollOffsetDip();
                     const float trackLeft = (m_windowWidthDip - ui::ScrollbarStyle::kHitTrackWidthDip) * s;
                     const float trackRight = m_windowWidthDip * s;
                     const float trackTop = 89.0f * s;
@@ -2790,20 +2868,16 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
                         crossDev = static_cast<float>(pt.x) - trackRight;
                     }
 
-                    int nextOffset = m_scrollbarDragStartOffset;
+                    float nextOffsetDip = m_scrollbarDragStartOffsetDip;
                     if (crossDev <= ui::ScrollbarStyle::kDragToleranceDip * s) {
                         const float relY = std::clamp(
                             static_cast<float>(pt.y) - m_scrollbarGrabOffsetPx - trackTop,
                             0.0f,
                             travel);
-                        nextOffset = std::clamp(
-                            static_cast<int>(std::lround((relY / travel) * maxOffset)),
-                            0,
-                            maxOffset);
+                        nextOffsetDip = std::clamp((relY / travel) * maxScrollDip, 0.0f, maxScrollDip);
                     }
-                    if (nextOffset != m_scrollOffset) {
-                        m_scrollOffset = nextOffset;
-                        RebuildVisibleItemLayouts();
+                    if (std::abs(nextOffsetDip - m_scrollOffsetDip) > 0.05f) {
+                        SetScrollOffsetDipImmediate(nextOffsetDip, true);
                         ::InvalidateRect(m_hwnd, nullptr, FALSE);
                     }
                 }
@@ -2874,7 +2948,7 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
             if (HitTestScrollbarTrack(pt)) {
                 const float s = m_dpiScale;
                 const int totalCount = static_cast<int>(m_results.size());
-                const int maxOffset = totalCount - m_maxVisibleItems;
+                const float maxScrollDip = GetMaxScrollOffsetDip();
                 const float trackTop = 89.0f * s;
                 const float trackHeight = (m_maxVisibleItems * kItemStepDip - 8.0f) * s;
                 const float minThumb = (std::min)(ui::ScrollbarStyle::kMinThumbLengthDip * s, trackHeight);
@@ -2883,13 +2957,16 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
                     minThumb,
                     trackHeight);
                 const float travel = (std::max)(1.0f, trackHeight - thumbHeight);
-                const float thumbTop =
-                    trackTop + travel * (static_cast<float>(m_scrollOffset) / maxOffset);
+                const float scrollRatio = (maxScrollDip > 0.0f)
+                    ? std::clamp(m_scrollOffsetDip / maxScrollDip, 0.0f, 1.0f)
+                    : 0.0f;
+                const float thumbTop = trackTop + travel * scrollRatio;
 
+                m_smoothScroll.Cancel(&m_widgetHost, m_scrollOffsetDip);
                 m_isDraggingScrollbar = true;
                 m_isScrollbarHovered = true;
                 m_hoveredIndex = -1;
-                m_scrollbarDragStartOffset = m_scrollOffset;
+                m_scrollbarDragStartOffsetDip = m_scrollOffsetDip;
 
                 if (pt.y >= thumbTop && pt.y <= thumbTop + thumbHeight) {
                     m_scrollbarGrabOffsetPx = static_cast<float>(pt.y) - thumbTop;
@@ -2898,16 +2975,15 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
                         static_cast<float>(pt.y) - thumbHeight * 0.5f - trackTop,
                         0.0f,
                         travel);
-                    const int nextOffset = std::clamp(
-                        static_cast<int>(std::lround((centeredTop / travel) * maxOffset)),
-                        0,
-                        maxOffset);
-                    if (nextOffset != m_scrollOffset) {
-                        m_scrollOffset = nextOffset;
-                        RebuildVisibleItemLayouts();
-                    }
-                    const float updatedThumbTop =
-                        trackTop + travel * (static_cast<float>(m_scrollOffset) / maxOffset);
+                    const float nextOffsetDip = std::clamp(
+                        (centeredTop / travel) * maxScrollDip,
+                        0.0f,
+                        maxScrollDip);
+                    SetScrollOffsetDipImmediate(nextOffsetDip, true);
+                    const float updatedRatio = (maxScrollDip > 0.0f)
+                        ? std::clamp(m_scrollOffsetDip / maxScrollDip, 0.0f, 1.0f)
+                        : 0.0f;
+                    const float updatedThumbTop = trackTop + travel * updatedRatio;
                     m_scrollbarGrabOffsetPx = static_cast<float>(pt.y) - updatedThumbTop;
                 }
 
@@ -3014,10 +3090,11 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
             const POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             if (pt.x == -1 && pt.y == -1 && m_selectedIndex >= 0) {
                 const float s = m_dpiScale;
-                const int visIdx = m_selectedIndex - m_scrollOffset;
+                const float itemCenterYDip =
+                    85.0f + static_cast<float>(m_selectedIndex * kItemStepDip) - m_scrollOffsetDip + 32.0f;
                 const POINT clientPt = {
-                    static_cast<LONG>(100 * s),
-                    static_cast<LONG>((85 + visIdx * kItemStepDip + 32) * s),
+                    static_cast<LONG>(100.0f * s),
+                    static_cast<LONG>(itemCenterYDip * s),
                 };
                 ShowContextMenu(m_selectedIndex, clientPt);
                 return 0;
@@ -3031,25 +3108,20 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
             }
             const int totalCount = static_cast<int>(m_results.size());
             if (totalCount > m_maxVisibleItems) {
-                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                const int maxOffset = totalCount - m_maxVisibleItems;
-                const int oldOffset = m_scrollOffset;
-
-                if (delta < 0 && m_scrollOffset < maxOffset) {
-                    m_scrollOffset++;
-                } else if (delta > 0 && m_scrollOffset > 0) {
-                    m_scrollOffset--;
-                }
-
-                if (m_scrollOffset != oldOffset) {
-                    RebuildVisibleItemLayouts();
-                    POINT ptClient = {0, 0};
-                    if (::GetCursorPos(&ptClient) &&
-                        ::ScreenToClient(m_hwnd, &ptClient)) {
-                        m_hoveredIndex = HitTestItem(ptClient);
-                    }
-                    ::InvalidateRect(m_hwnd, nullptr, FALSE);
-                }
+                const int16_t rawDelta = static_cast<int16_t>(GET_WHEEL_DELTA_WPARAM(wParam));
+                const float wheelDelta = static_cast<float>(rawDelta) / static_cast<float>(WHEEL_DELTA);
+                const float maxScrollDip = GetMaxScrollOffsetDip();
+                const float notchDistDip = static_cast<float>(kItemStepDip);
+                m_smoothScroll.HandleWheel(
+                    m_searchRoot.get(),
+                    m_scrollOffsetDip,
+                    maxScrollDip,
+                    wheelDelta,
+                    notchDistDip,
+                    [this](float newOffsetDip) {
+                        ApplyScrollOffsetDip(newOffsetDip);
+                    },
+                    rawDelta);
             }
             return 0;
         }

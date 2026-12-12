@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "RunDialogWindow.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/controls/ScrollBarControl.h"
 
 namespace liteshell::modules {
@@ -491,12 +492,14 @@ public:
         pressed_row_index_.reset();
         pressed_delete_btn_ = false;
         history_scroll_y_ = 0.0f;
+        smooth_scroll_.Cancel(GetHost(), 0.0f);
         scrollbar_.Reset();
     }
 
     void ClampScrollOffset() noexcept {
         const float max_scroll = GetMaxHistoryScrollDip();
         history_scroll_y_ = std::clamp(history_scroll_y_, 0.0f, max_scroll);
+        smooth_scroll_.UpdateBounds(GetHost(), history_scroll_y_, max_scroll);
     }
 
     void ScrollRowIntoView(size_t index) noexcept {
@@ -517,6 +520,7 @@ public:
             history_scroll_y_ = item_bottom - viewport_h;
         }
         ClampScrollOffset();
+        smooth_scroll_.Cancel(GetHost(), history_scroll_y_);
         InvalidateLocalRect(GetHistoryListBoxRectLocal());
     }
 
@@ -690,7 +694,7 @@ public:
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             const float title_x = kHorizontalPaddingDip + 24.0f;
             const float title_max_w = (std::max)(60.0f, local.Width() - title_x - kHorizontalPaddingDip);
-            if (auto title_layout = ctx.brushes->CreateTextLayout(
+            if (auto title_layout = ctx.brushes->GetOrCreateTextLayout(
                     title_sv, title_fmt, title_max_w, kHeaderHeightDip, true)) {
                 ctx.dc->DrawTextLayout(
                     D2D1::Point2F(title_x, 0.0f),
@@ -737,6 +741,7 @@ public:
                 18.0f)) {
             if (sb_changed) {
                 ClampScrollOffset();
+                smooth_scroll_.Cancel(GetHost(), history_scroll_y_);
                 InvalidateLocalRect(GetHistoryListBoxRectLocal());
             }
             event.handled = true;
@@ -782,6 +787,7 @@ public:
                         history_scroll_y_,
                         18.0f)) {
                     ClampScrollOffset();
+                    smooth_scroll_.Cancel(GetHost(), history_scroll_y_);
                     pressed_row_index_.reset();
                     pressed_delete_btn_ = false;
                     CaptureMouse();
@@ -863,18 +869,25 @@ public:
             return;
         }
 
-        const float old_scroll = history_scroll_y_;
-        history_scroll_y_ = std::clamp(
-            history_scroll_y_ - event.wheel_delta * (kHistoryItemHeightDip * 1.5f),
-            0.0f,
-            GetMaxHistoryScrollDip());
-
-        if (std::abs(history_scroll_y_ - old_scroll) > 0.05f) {
-            bool on_delete = false;
-            hovered_row_index_ = HitTestHistoryRow(event.local_pos_dip, &on_delete);
-            hovered_delete_btn_ = on_delete;
-            InvalidateLocalRect(GetHistoryListBoxRectLocal());
-        }
+        const PointF cursor_pt = event.local_pos_dip;
+        const float notch_dist = ui::SmoothScrollController::ComputeWheelNotchDistanceDip(
+            18.0f, GetHistoryItemsViewportLocal().Height());
+        smooth_scroll_.HandleWheel(
+            this,
+            history_scroll_y_,
+            GetMaxHistoryScrollDip(),
+            event.wheel_delta,
+            notch_dist,
+            [this, cursor_pt](float new_y) {
+                if (std::abs(new_y - history_scroll_y_) > 0.05f) {
+                    history_scroll_y_ = new_y;
+                    bool on_delete = false;
+                    hovered_row_index_ = HitTestHistoryRow(cursor_pt, &on_delete);
+                    hovered_delete_btn_ = on_delete;
+                    InvalidateLocalRect(GetHistoryListBoxRectLocal());
+                }
+            },
+            event.raw_wheel_delta);
         event.handled = true;
     }
 
@@ -1043,7 +1056,7 @@ private:
             const float text_x = row_rc.left + 10.0f;
             const float text_w = (std::max)(20.0f, row_rc.Width() - 10.0f - right_reserve);
             if (text_brush != nullptr) {
-                if (auto item_layout = ctx.brushes->CreateTextLayout(
+                if (auto item_layout = ctx.brushes->GetOrCreateTextLayout(
                         owner_->mru_items_[idx],
                         item_fmt,
                         text_w,
@@ -1110,6 +1123,7 @@ private:
     std::optional<size_t> pressed_row_index_;
     bool pressed_delete_btn_ = false;
     ui::InlineVerticalScrollbar scrollbar_;
+    ui::SmoothScrollController smooth_scroll_;
 };
 
 // ============================================================================
@@ -3065,7 +3079,15 @@ std::optional<LRESULT> RunDialogWindow::HandleMessage(
     if (is_flyout_visible_ || msg == WM_TIMER || msg == WM_SHOWWINDOW || msg == WM_DESTROY) {
         if (auto ui_res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam)) {
             if (is_flyout_visible_ && surface_.HasDirtyRegion()) {
-                widget_host_.RenderToSurface();
+                const bool defer_to_wm_paint =
+                    ((msg == WM_MOUSEMOVE) &&
+                     ((wparam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0)) ||
+                    (msg == WM_TIMER);
+                if (!defer_to_wm_paint) {
+                    if (widget_host_.RenderToSurface()) {
+                        ::ValidateRect(GetHwnd(), nullptr);
+                    }
+                }
             }
             return ui_res;
         }
