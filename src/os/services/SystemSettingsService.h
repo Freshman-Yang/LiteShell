@@ -15,6 +15,7 @@ namespace liteshell::os {
 struct DisplayAdvancedInfo {
     std::wstring gdi_device_name;
     bool is_primary{false};
+    bool is_internal{false};            // Built-in laptop/tablet/handheld panel (eDP / LVDS / Internal)
     uint32_t orientation{DMDO_DEFAULT}; // 0=0°, 1=90°, 2=180°, 3=270°
     uint32_t preferred_width{0};        // Native preferred resolution (orientation-adjusted to match GDI DEVMODE)
     uint32_t preferred_height{0};

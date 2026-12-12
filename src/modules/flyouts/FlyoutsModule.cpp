@@ -380,6 +380,7 @@ public:
         topology_changed_sub_.Reset();
         workarea_changed_sub_.Reset();
         theme_changed_sub_.Reset();
+        system_status_sub_.Reset();
         device_recovered_sub_.Reset();
 
         if (update_service_) {
@@ -660,6 +661,13 @@ private:
                 }
                 if (settings_window_) {
                     settings_window_->RefreshThemeAndMaterial();
+                }
+            });
+
+        system_status_sub_ = ctx_.eventBus->SubscribeScoped<events::SystemStatusChangedEvent>(
+            [this](const events::SystemStatusChangedEvent&) {
+                if (settings_window_) {
+                    settings_window_->OnPowerSaverStateMaybeChanged();
                 }
             });
 
@@ -1221,6 +1229,7 @@ private:
     EventBus::ScopedSubscription topology_changed_sub_;
     EventBus::ScopedSubscription workarea_changed_sub_;
     EventBus::ScopedSubscription theme_changed_sub_;
+    EventBus::ScopedSubscription system_status_sub_;
     EventBus::ScopedSubscription device_recovered_sub_;
 };
 

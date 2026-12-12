@@ -560,6 +560,17 @@ DisplayAdvancedInfo QueryDisplayAdvancedInfo(std::wstring_view gdi_device_name) 
     const size_t path_idx = *path_idx_opt;
     const auto& path = ccd.paths[path_idx];
 
+    {
+        const DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY tech = path.targetInfo.outputTechnology;
+        const uint32_t raw_tech = static_cast<uint32_t>(tech);
+        info.is_internal =
+            (tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS) ||
+            (tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED) ||
+            (tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED) ||
+            (tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL) ||
+            (raw_tech != 0xFFFFFFFFu && (raw_tech & 0x80000000u) != 0u);
+    }
+
     // Primary check from CCD source mode position
     if (path.sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
         path.sourceInfo.modeInfoIdx < ccd.modes.size() &&

@@ -98,6 +98,7 @@ public:
 
     void OnConfigReloaded(ConfigReloadDomain domain_mask);
     void RefreshThemeAndMaterial();
+    void OnPowerSaverStateMaybeChanged();
     void OnDeviceLostRecovered();
     void OnDisplayTopologyChanged();
     void RepositionOnActiveMonitor();
@@ -358,6 +359,7 @@ private:
     NavTab active_tab_ = NavTab::Personalization;
 
     bool is_visible_ = false;
+    bool last_known_power_saver_active_ = false;
     bool is_opening_ = false;
     bool is_dragging_window_ = false;
     bool user_dragged_position_ = false;

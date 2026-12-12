@@ -163,6 +163,12 @@ public:
     // Static OS queries & decoders for system dark mode, transparency, accent palette, and wallpaper.
     [[nodiscard]] static bool QuerySystemDarkMode() noexcept;
     [[nodiscard]] static bool QuerySystemTransparencyEnabled() noexcept;
+    [[nodiscard]] static bool IsPowerSaverTransparencySuppressed() noexcept;
+    [[nodiscard]] static bool QueryEffectiveTransparencyEnabled() noexcept;
+    static void SetPowerSaverTransparencyOverride(
+        bool allow_transparency,
+        bool mutated_registry = false) noexcept;
+    [[nodiscard]] static bool DidPowerSaverTransparencyOverrideMutateRegistry() noexcept;
     [[nodiscard]] static bool QuerySystemColorPrevalence() noexcept;
     static bool PublishSystemTransparencyPolicy(
         bool enabled,
@@ -203,13 +209,17 @@ private:
     ConfigCenter* config_center_{nullptr};
     EventBus* event_bus_{nullptr};
     EventBus::ScopedSubscription config_reload_sub_;
+    EventBus::ScopedSubscription system_status_sub_;
 
     mutable std::shared_mutex theme_mutex_;
     ResolvedTheme resolved_theme_;
     BrushUpdateCallback brush_update_callback_;
     std::atomic<bool> backdrop_degraded_{false};
+    bool initialized_{false};
 
     HWND broadcast_hwnd_{nullptr};
+    HPOWERNOTIFY energy_saver_notify_handle_{nullptr};
+    HPOWERNOTIFY power_saving_notify_handle_{nullptr};
     DesktopWallpaperThumbCache wallpaper_thumb_cache_;
 };
 

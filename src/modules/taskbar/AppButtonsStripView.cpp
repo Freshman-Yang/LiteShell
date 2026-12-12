@@ -645,7 +645,7 @@ void AppButtonsStripView::OnExternalDragLeave() noexcept {
     }
 }
 
-bool AppButtonsStripView::NeedsFrameTick() const noexcept {
+bool AppButtonsStripView::NeedsInteractiveFrameTick() const noexcept {
     if (!IsVisible()) {
         return external_drag_active_ && !external_drag_triggered_;
     }
@@ -662,6 +662,14 @@ bool AppButtonsStripView::NeedsFrameTick() const noexcept {
         return true;
     }
 
+    return false;
+}
+
+bool AppButtonsStripView::HasIndeterminateProgress() const noexcept {
+    if (!IsVisible()) {
+        return false;
+    }
+
     for (const auto& group : groups_) {
         if (group.aggregate_progress_state == os::TaskbarProgressState::Indeterminate) {
             return true;
@@ -669,6 +677,10 @@ bool AppButtonsStripView::NeedsFrameTick() const noexcept {
     }
 
     return false;
+}
+
+bool AppButtonsStripView::NeedsFrameTick() const noexcept {
+    return NeedsInteractiveFrameTick() || HasIndeterminateProgress();
 }
 
 // ============================================================================

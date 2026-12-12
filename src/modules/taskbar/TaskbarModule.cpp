@@ -955,6 +955,11 @@ private:
                 if (primary_taskbar_ && primary_taskbar_->GetStatusAreaStrip()) {
                     primary_taskbar_->GetStatusAreaStrip()->RefreshStatusSnapshots();
                 }
+                for (auto& [mon, window] : taskbar_windows_) {
+                    if (window) {
+                        window->SyncFrameTimerForPowerState();
+                    }
+                }
             });
 
         tablet_posture_sub_ = ctx_.eventBus->SubscribeScoped<events::TabletPostureChangedEvent>(

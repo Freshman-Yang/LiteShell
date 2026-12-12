@@ -70,6 +70,12 @@ struct PowerSaverSnapshotData {
 
 std::atomic<bool> g_custom_saver_desired{false};
 std::atomic<bool> g_custom_saver_applied{false};
+std::atomic<bool> g_os_energy_saver_known{false};
+std::atomic<bool> g_os_energy_saver_active{false};
+std::atomic<bool> g_os_power_saving_known{false};
+std::atomic<bool> g_os_power_saving_active{false};
+std::atomic<bool> g_effective_saver_last_active{false};
+std::atomic<uint64_t> g_effective_saver_epoch{0};
 std::mutex g_custom_saver_mutex;
 std::filesystem::path g_saver_snapshot_path;
 PowerSaverSnapshotData g_cached_saver_snapshot;
@@ -378,11 +384,27 @@ void RestorePowerModeFromSnapshot(const PowerSaverSnapshotData& snap) noexcept {
     }
     const auto& overlay_api = GetOverlayPowerApi();
     if (snap.power_mode_kind == "overlay") {
-        if (overlay_api.set_active != nullptr) {
-            (void)overlay_api.set_active(&guid);
+        if (overlay_api.get_actual != nullptr && overlay_api.set_active != nullptr) {
+            // Only restore if the user did not manually switch away from Best Power Efficiency
+            // while Power Saver was active.
+            GUID cur_overlay{};
+            if (overlay_api.get_actual(&cur_overlay) == ERROR_SUCCESS &&
+                ::IsEqualGUID(cur_overlay, kGuidOverlayBestPowerEfficiency) != FALSE) {
+                (void)overlay_api.set_active(&guid);
+            }
         }
     } else if (snap.power_mode_kind == "scheme") {
-        (void)::PowerSetActiveScheme(nullptr, &guid);
+        GUID* active_scheme = nullptr;
+        const bool still_on_saver_scheme =
+            (::PowerGetActiveScheme(nullptr, &active_scheme) == ERROR_SUCCESS &&
+             active_scheme != nullptr &&
+             ::IsEqualGUID(*active_scheme, kGuidSchemePowerSaver) != FALSE);
+        if (active_scheme != nullptr) {
+            ::LocalFree(active_scheme);
+        }
+        if (still_on_saver_scheme) {
+            (void)::PowerSetActiveScheme(nullptr, &guid);
+        }
     }
 }
 
@@ -589,6 +611,7 @@ bool PowerAndSession::InitializeCustomPowerSaverState(
         g_has_cached_saver_snapshot = true;
         g_custom_saver_desired.store(true, std::memory_order_release);
         g_custom_saver_applied.store(true, std::memory_order_release);
+        (void)IsEffectivePowerSaverActive();
         return true;
     }
 
@@ -596,6 +619,7 @@ bool PowerAndSession::InitializeCustomPowerSaverState(
     g_has_cached_saver_snapshot = false;
     g_custom_saver_desired.store(false, std::memory_order_release);
     g_custom_saver_applied.store(false, std::memory_order_release);
+    (void)IsEffectivePowerSaverActive();
     return false;
 }
 
@@ -612,7 +636,11 @@ void PowerAndSession::ReapplyPersistedPowerSaverOnWorker() noexcept {
         if (live_dev.empty()) {
             continue;
         }
-        if (entry.was_drr && QueryDisplayAdvancedInfo(live_dev).drr_enabled) {
+        const DisplayAdvancedInfo live_adv = QueryDisplayAdvancedInfo(live_dev);
+        if (!live_adv.is_internal) {
+            continue;
+        }
+        if (entry.was_drr && live_adv.drr_enabled) {
             (void)SetDisplayDrrEnabled(live_dev, false);
         }
         DEVMODEW cur_dm{};
@@ -635,6 +663,44 @@ bool PowerAndSession::IsCustomPowerSaverActive() noexcept {
 
 void PowerAndSession::SetCustomPowerSaverDesired(bool enabled) noexcept {
     g_custom_saver_desired.store(enabled, std::memory_order_release);
+    (void)IsEffectivePowerSaverActive();
+}
+
+void PowerAndSession::UpdateOsEnergySaverStatus(bool active) noexcept {
+    g_os_energy_saver_active.store(active, std::memory_order_release);
+    g_os_energy_saver_known.store(true, std::memory_order_release);
+    (void)IsEffectivePowerSaverActive();
+}
+
+void PowerAndSession::UpdateOsPowerSavingStatus(bool active) noexcept {
+    g_os_power_saving_active.store(active, std::memory_order_release);
+    g_os_power_saving_known.store(true, std::memory_order_release);
+    (void)IsEffectivePowerSaverActive();
+}
+
+bool PowerAndSession::IsOsPowerSaverActive() noexcept {
+    if (g_os_energy_saver_known.load(std::memory_order_acquire)) {
+        return g_os_energy_saver_active.load(std::memory_order_acquire);
+    }
+    if (g_os_power_saving_known.load(std::memory_order_acquire)) {
+        return g_os_power_saving_active.load(std::memory_order_acquire);
+    }
+    SYSTEM_POWER_STATUS sps{};
+    return (::GetSystemPowerStatus(&sps) != FALSE) && (sps.SystemStatusFlag == 1u);
+}
+
+bool PowerAndSession::IsEffectivePowerSaverActive() noexcept {
+    const bool active = IsCustomPowerSaverActive() || IsOsPowerSaverActive();
+    const bool prev = g_effective_saver_last_active.exchange(active, std::memory_order_acq_rel);
+    if (!prev && active) {
+        g_effective_saver_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    return active;
+}
+
+uint64_t PowerAndSession::GetEffectivePowerSaverEpoch() noexcept {
+    (void)IsEffectivePowerSaverActive();
+    return g_effective_saver_epoch.load(std::memory_order_acquire);
 }
 
 void PowerAndSession::SyncCustomPowerSaverOnWorker(
@@ -698,6 +764,12 @@ void PowerAndSession::SyncCustomPowerSaverOnWorker(
                 }
 
                 const DisplayAdvancedInfo adv_info = QueryDisplayAdvancedInfo(dd.DeviceName);
+                // Only lock built-in panels (eDP/LVDS/Internal) to 60Hz during power saver.
+                // External monitors are AC-powered and switching refresh rate forces a 1-3s
+                // Link Training blackout and DDC/CI dropout without meaningful battery savings.
+                if (!adv_info.is_internal) {
+                    continue;
+                }
                 const bool is_drr = adv_info.drr_enabled;
                 if (!is_drr && cur_dm.dmDisplayFrequency <= 62u) {
                     continue;
@@ -786,7 +858,8 @@ void PowerAndSession::SyncCustomPowerSaverOnWorker(
             // 1. Restore Power Mode
             RestorePowerModeFromSnapshot(snap);
 
-            // 2. Restore Display Refresh Rates & DRR (preserving current live resolution & orientation)
+            // 2. Restore Display Refresh Rates & DRR only if still at the 60Hz non-DRR state
+            //    injected by Power Saver (respecting any manual refresh/DRR change by the user).
             for (const auto& entry : snap.displays) {
                 if (entry.refresh_hz == 0 && !entry.was_drr) {
                     continue;
@@ -795,16 +868,24 @@ void PowerAndSession::SyncCustomPowerSaverOnWorker(
                 if (live_dev.empty()) {
                     continue;
                 }
-                if (entry.refresh_hz > 0) {
-                    DEVMODEW cur_dm{};
-                    cur_dm.dmSize = sizeof(cur_dm);
-                    if (::EnumDisplaySettingsExW(live_dev.c_str(), ENUM_CURRENT_SETTINGS, &cur_dm, 0) &&
-                        cur_dm.dmDisplayFrequency != entry.refresh_hz) {
-                        DEVMODEW restore_dm{};
-                        if (FindTestableRefreshMode(live_dev.c_str(), cur_dm, entry.refresh_hz, restore_dm)) {
-                            (void)::ChangeDisplaySettingsExW(
-                                live_dev.c_str(), &restore_dm, nullptr, 0, nullptr);
-                        }
+                DEVMODEW cur_dm{};
+                cur_dm.dmSize = sizeof(cur_dm);
+                if (!::EnumDisplaySettingsExW(live_dev.c_str(), ENUM_CURRENT_SETTINGS, &cur_dm, 0)) {
+                    continue;
+                }
+                const DisplayAdvancedInfo live_adv = QueryDisplayAdvancedInfo(live_dev);
+                const bool still_at_saver_lock =
+                    !live_adv.drr_enabled &&
+                    cur_dm.dmDisplayFrequency >= 58u &&
+                    cur_dm.dmDisplayFrequency <= 62u;
+                if (!still_at_saver_lock) {
+                    continue;
+                }
+                if (entry.refresh_hz > 0 && cur_dm.dmDisplayFrequency != entry.refresh_hz) {
+                    DEVMODEW restore_dm{};
+                    if (FindTestableRefreshMode(live_dev.c_str(), cur_dm, entry.refresh_hz, restore_dm)) {
+                        (void)::ChangeDisplaySettingsExW(
+                            live_dev.c_str(), &restore_dm, nullptr, 0, nullptr);
                     }
                 }
                 if (entry.was_drr) {

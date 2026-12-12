@@ -4,6 +4,7 @@
 #include "common/I18n.h"
 #include "os/input/InputHookThread.h"
 #include "os/system/GlobalMemoryGuard.h"
+#include "os/system/PowerAndSession.h"
 #include "ui/controls/TooltipOverlay.h"
 
 namespace liteshell::modules::taskbar {
@@ -19,6 +20,8 @@ constexpr UINT_PTR kTimerIdAutoHideEdgePoll = 0x3006;
 constexpr UINT kImeProbeDelayStage1Ms = 60;
 constexpr UINT kImeProbeDelayStage2Ms = 180;
 constexpr UINT kAutoHideEdgePollIntervalMs = 65;
+constexpr UINT kFrameTickNormalMs = 16;
+constexpr UINT kFrameTickPowerSaverIndeterminateMs = 100;
 constexpr uint64_t kTaskbarExpandAnimTag = 0x7A5BB001ULL;
 
 #ifndef MSGFLT_ALLOW
@@ -494,6 +497,7 @@ void TaskbarWindow::Shutdown() noexcept {
         ::RevokeDragDrop(GetHwnd());
     }
     frame_timer_running_ = false;
+    frame_timer_interval_ms_ = 0u;
     edge_poll_timer_running_ = false;
 
     if (ole_drop_target_) {
@@ -679,6 +683,7 @@ void TaskbarWindow::ApplyThemeAndMaterial() {
     }
 
     widget_host_.InvalidateAll();
+    StartOrStopFrameTimer();
     PaintTaskbarFrame();
 }
 
@@ -1762,25 +1767,47 @@ void TaskbarWindow::StartOrStopFrameTimer() {
         return;
     }
 
-    const bool need_timer =
+    const bool can_tick =
         !is_fullscreen_retreated_ &&
         !is_display_off_ &&
         IsVisible() &&
-        occlusion_state_ != events::OcclusionState::FullscreenExclusiveGame &&
+        occlusion_state_ != events::OcclusionState::FullscreenExclusiveGame;
+
+    const bool need_high_freq_timer =
+        can_tick &&
         (deferred_paint_pending_ ||
          widget_host_.GetAnimations().HasActiveAnimations() ||
          (widget_host_.GetTooltipOverlay() &&
           widget_host_.GetTooltipOverlay()->HasPendingTimer()) ||
-         (app_strip_ && app_strip_->NeedsFrameTick()) ||
+         (app_strip_ && app_strip_->NeedsInteractiveFrameTick()) ||
          (status_strip_ && status_strip_->NeedsFrameTick()));
 
-    if (need_timer && !frame_timer_running_) {
-        last_frame_tick_ms_ = ::GetTickCount64();
-        ::SetTimer(GetHwnd(), kTimerIdFrameTick, 16, nullptr);
-        frame_timer_running_ = true;
-    } else if (!need_timer && frame_timer_running_) {
+    const bool need_indeterminate_timer =
+        can_tick &&
+        (app_strip_ && app_strip_->HasIndeterminateProgress());
+
+    UINT desired_interval_ms = 0u;
+    if (need_high_freq_timer) {
+        desired_interval_ms = kFrameTickNormalMs;
+    } else if (need_indeterminate_timer) {
+        desired_interval_ms = os::PowerAndSession::IsEffectivePowerSaverActive()
+                                  ? kFrameTickPowerSaverIndeterminateMs
+                                  : kFrameTickNormalMs;
+    }
+
+    if (desired_interval_ms > 0u) {
+        if (!frame_timer_running_ || frame_timer_interval_ms_ != desired_interval_ms) {
+            if (!frame_timer_running_) {
+                last_frame_tick_ms_ = ::GetTickCount64();
+            }
+            ::SetTimer(GetHwnd(), kTimerIdFrameTick, desired_interval_ms, nullptr);
+            frame_timer_running_ = true;
+            frame_timer_interval_ms_ = desired_interval_ms;
+        }
+    } else if (frame_timer_running_) {
         ::KillTimer(GetHwnd(), kTimerIdFrameTick);
         frame_timer_running_ = false;
+        frame_timer_interval_ms_ = 0u;
     }
 }
 
@@ -1794,7 +1821,7 @@ void TaskbarWindow::OnFrameTimerTick() {
     const uint64_t now_ms = ::GetTickCount64();
     const float delta_ms =
         (last_frame_tick_ms_ > 0 && now_ms >= last_frame_tick_ms_)
-            ? static_cast<float>((std::min<uint64_t>)(100, now_ms - last_frame_tick_ms_))
+            ? static_cast<float>((std::min<uint64_t>)(150, now_ms - last_frame_tick_ms_))
             : 16.0f;
     last_frame_tick_ms_ = now_ms;
 
@@ -2019,6 +2046,7 @@ std::optional<LRESULT> TaskbarWindow::HandleMessage(
                 if (status_strip_) {
                     status_strip_->RefreshBatteryState();
                 }
+                StartOrStopFrameTimer();
                 widget_host_.InvalidateAll();
                 PaintTaskbarFrame();
             }
@@ -2033,6 +2061,7 @@ std::optional<LRESULT> TaskbarWindow::HandleMessage(
                 (void)status_strip_->RefreshImeState();
             }
             ArmMinuteAlignedClockTimer();
+            StartOrStopFrameTimer();
             widget_host_.InvalidateAll();
             PaintTaskbarFrame();
             return TRUE;

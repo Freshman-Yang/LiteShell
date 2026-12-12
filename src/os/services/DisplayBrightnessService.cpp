@@ -646,11 +646,16 @@ struct DisplayBrightnessService::Impl final {
                 }
             }
 
-            if (!new_group.supports_ddc_brightness && !new_group.monitors.empty()) {
-                (void)::DestroyPhysicalMonitors(
-                    static_cast<DWORD>(new_group.monitors.size()),
-                    new_group.monitors.data());
-                new_group.monitors.clear();
+            if (!new_group.supports_ddc_brightness) {
+                if (!new_group.monitors.empty()) {
+                    (void)::DestroyPhysicalMonitors(
+                        static_cast<DWORD>(new_group.monitors.size()),
+                        new_group.monitors.data());
+                    new_group.monitors.clear();
+                }
+                // Do NOT negative-cache failed DDC/CI probes: external DP/HDMI monitors reject
+                // I2C requests while blanked during refresh-rate / link-training transitions.
+                return nullptr;
             }
 
             ddc_cache.push_back(std::move(new_group));
@@ -679,7 +684,8 @@ struct DisplayBrightnessService::Impl final {
             return write_wmi_brightness(target_percent);
         };
 
-        auto probe_capabilities = [&]() noexcept {
+        auto probe_capabilities = [&](bool suppress_unsupported_publish = false,
+                                      bool preserve_pending_write_percent = false) noexcept -> bool {
             HMONITOR active_mon = nullptr;
             DisplayBrightnessSnapshot prev_snap{};
             bool had_known = false;
@@ -727,8 +733,25 @@ struct DisplayBrightnessService::Impl final {
                 }
             }
 
-            if (has_pending_write_.load(std::memory_order_acquire)) {
-                return;
+            if (!snap.is_supported && suppress_unsupported_publish) {
+                return false;
+            }
+
+            const bool write_pending_now =
+                preserve_pending_write_percent ||
+                has_pending_write_.load(std::memory_order_acquire);
+            if (write_pending_now) {
+                if (!snap.is_supported) {
+                    return false;
+                }
+                // Keep the optimistic target brightness intact while updating live backend & support.
+                is_supported_.store(true, std::memory_order_release);
+                std::lock_guard lock(state_mutex_);
+                snapshot_.is_supported = true;
+                snapshot_.backend = snap.backend;
+                snapshot_.active_monitor = snap.active_monitor;
+                has_known_brightness_ = true;
+                return true;
             }
 
             is_supported_.store(snap.is_supported, std::memory_order_release);
@@ -749,6 +772,7 @@ struct DisplayBrightnessService::Impl final {
                 } catch (...) {
                 }
             }
+            return snap.is_supported;
         };
 
         while (!stop_requested_.load(std::memory_order_acquire)) {
@@ -784,24 +808,61 @@ struct DisplayBrightnessService::Impl final {
             }
 
             if (do_invalidate) {
+                // High-refresh external DP/HDMI monitors can take 1.5~3s to finish link training
+                // after a refresh-rate change (e.g. 180Hz <-> 60Hz). Retry with bounded backoff
+                // before declaring brightness unsupported, and absorb any pending writes queued
+                // during the blackout so hardware brightness updates are never dropped.
+                constexpr uint32_t kInvalidateRetryDelaysMs[] = {250u, 600u, 1000u, 1500u};
+                const bool prev_was_supported = is_supported_.load(std::memory_order_acquire);
+                bool probe_ok = false;
+                int invalidate_resets = 0;
+
                 destroy_ddc_cache();
                 close_lcd_handle();
-                // Allow external DisplayPort/HDMI monitor MCU ~200ms after WM_DISPLAYCHANGE / wake
-                // so DDC/CI I2C bus link training finishes before probing capabilities.
-                std::unique_lock lock(worker_mutex_);
-                (void)worker_cv_.wait_for(
-                    lock,
-                    std::chrono::milliseconds(200),
-                    [this]() { return stop_requested_.load(std::memory_order_relaxed); });
+
+                for (size_t attempt = 0; attempt < std::size(kInvalidateRetryDelaysMs); ++attempt) {
+                    {
+                        std::unique_lock lock(worker_mutex_);
+                        (void)worker_cv_.wait_for(
+                            lock,
+                            std::chrono::milliseconds(kInvalidateRetryDelaysMs[attempt]),
+                            [this]() { return stop_requested_.load(std::memory_order_relaxed); });
+                        if (stop_requested_.load(std::memory_order_relaxed)) {
+                            break;
+                        }
+                        if (has_pending_write_.exchange(false, std::memory_order_acq_rel)) {
+                            do_write = true;
+                            write_percent = pending_write_percent_;
+                            write_suppress_osd = pending_write_suppress_osd_;
+                            write_monitor = pending_write_monitor_;
+                        }
+                        if (invalidate_handles_requested_.exchange(false, std::memory_order_acq_rel)) {
+                            destroy_ddc_cache();
+                            close_lcd_handle();
+                            if (invalidate_resets < 2) {
+                                ++invalidate_resets;
+                                attempt = 0;
+                            }
+                        }
+                    }
+
+                    const bool is_last_attempt =
+                        (attempt + 1u == std::size(kInvalidateRetryDelaysMs));
+                    probe_ok = probe_capabilities(
+                        /*suppress_unsupported_publish=*/prev_was_supported && !is_last_attempt,
+                        /*preserve_pending_write_percent=*/do_write);
+                    if (probe_ok) {
+                        break;
+                    }
+                }
                 if (stop_requested_.load(std::memory_order_relaxed)) {
                     break;
                 }
-                (void)invalidate_handles_requested_.exchange(false, std::memory_order_acq_rel);
-                do_reprobe = true;
+                do_reprobe = false;
             }
 
             if (do_reprobe) {
-                probe_capabilities();
+                (void)probe_capabilities(false, do_write);
             }
 
             if (do_write && !stop_requested_.load(std::memory_order_acquire)) {

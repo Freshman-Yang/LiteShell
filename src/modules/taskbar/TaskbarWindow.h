@@ -104,6 +104,9 @@ public:
     // Applies updated theme & DWM backdrop material (Acrylic / Blur / Opaque).
     void ApplyThemeAndMaterial();
 
+    // Re-evaluates frame timer cadence when power saver state changes.
+    void SyncFrameTimerForPowerState() { StartOrStopFrameTimer(); }
+
     // Recreates SwapChainSurface after GPU Device Lost recovery.
     void OnDeviceLostRecovered();
 
@@ -262,6 +265,7 @@ private:
     Microsoft::WRL::ComPtr<IDropTarget> ole_drop_target_;
 
     bool frame_timer_running_ = false;
+    UINT frame_timer_interval_ms_ = 0u;
     bool deferred_paint_pending_ = false;
     uint64_t last_frame_tick_ms_ = 0;
     uint64_t last_paint_tick_ms_ = 0;

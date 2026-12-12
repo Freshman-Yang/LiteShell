@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "core/config/ThemeManager.h"
+#include "os/system/PowerAndSession.h"
 #include "os/window/Win32Window.h"
 
 namespace liteshell::core {
@@ -8,11 +9,18 @@ namespace {
 
 inline constexpr wchar_t kThemeBroadcastWndClass[] = L"LiteShell_ThemeBroadcastListenerWnd";
 
+// Windows 11 24H2+ Energy Saver notification GUID (winnt.h GUID_ENERGY_SAVER_STATUS)
+inline constexpr GUID kGuidEnergySaverStatus = {
+    0x550e8400, 0xe29b, 0x41d4, {0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00}
+};
+
 #ifndef DWMWA_SYSTEMBACKDROP_TYPE
 #define DWMWA_SYSTEMBACKDROP_TYPE 38
 #endif
 
 std::once_flag g_register_theme_broadcast_class_once;
+std::atomic<uint64_t> g_power_saver_transparency_override_epoch{0};
+std::atomic<bool> g_power_saver_transparency_override_mutated_reg{false};
 
 void EnsureThemeBroadcastClassRegistered(WNDPROC wnd_proc) noexcept {
     std::call_once(g_register_theme_broadcast_class_once, [wnd_proc]() {
@@ -281,8 +289,19 @@ bool ThemeManager::Initialize(
     wallpaper_thumb_cache_.Initialize(thread_pool, event_bus_);
     wallpaper_thumb_cache_.RequestRefresh(initial_resolved);
 
-    // Publish WNF_IMSN_TRANSPARENCYPOLICY immediately so uDWM enables CWindowList+0x2BA
-    // on cold boot before any LiteShell window applies Blur / Acrylic / Mica backdrops.
+    if (create_broadcast_window) {
+        (void)CreateBroadcastListenerWindow();
+    }
+
+    // Re-resolve after power notification registration (which may synchronously report
+    // an active OS Energy Saver state) and publish WNF_IMSN_TRANSPARENCYPOLICY so uDWM
+    // reflects the effective policy on cold boot before shell windows apply backdrops.
+    {
+        const ResolvedTheme synced_resolved = ComputeResolvedTheme(initial_cfg);
+        std::unique_lock<std::shared_mutex> lock(theme_mutex_);
+        resolved_theme_ = synced_resolved;
+        initial_resolved = synced_resolved;
+    }
     (void)PublishSystemTransparencyPolicy(initial_resolved.system_transparency_enabled);
 
     if (event_bus_ != nullptr) {
@@ -292,19 +311,28 @@ bool ThemeManager::Initialize(
                     RefreshTheme(/*force_broadcast=*/false);
                 }
             });
+        system_status_sub_ = event_bus_->SubscribeScoped<events::SystemStatusChangedEvent>(
+            [this](const events::SystemStatusChangedEvent&) {
+                RefreshTheme(/*force_broadcast=*/false);
+            });
     }
 
-    if (create_broadcast_window) {
-        (void)CreateBroadcastListenerWindow();
-    }
-
+    initialized_ = true;
     return true;
 }
 
 void ThemeManager::Shutdown() noexcept {
+    const bool was_initialized = std::exchange(initialized_, false);
     wallpaper_thumb_cache_.Shutdown();
     config_reload_sub_.Reset();
+    system_status_sub_.Reset();
     DestroyBroadcastListenerWindow();
+
+    if (was_initialized && !os::PowerAndSession::IsOsPowerSaverActive()) {
+        // Restore uDWM's session transparency policy to the user's registry preference
+        // so exiting Dev mode while custom power saver was active does not leave explorer opaque.
+        (void)PublishSystemTransparencyPolicy(QuerySystemTransparencyEnabled());
+    }
 
     std::unique_lock<std::shared_mutex> lock(theme_mutex_);
     brush_update_callback_ = nullptr;
@@ -407,10 +435,10 @@ bool ThemeManager::RefreshTheme(bool force_broadcast) {
         brush_cb = brush_update_callback_;
     }
 
-    // Keep uDWM's session WNF_IMSN_TRANSPARENCYPOLICY synchronized with OS Personalize\EnableTransparency
-    // (critical when explorer.exe is not running in Production shell replacement mode).
-    // Always mirror the actual OS setting rather than local backdrop_degraded_ fallback state.
-    (void)PublishSystemTransparencyPolicy(QuerySystemTransparencyEnabled());
+    // Keep uDWM's session WNF_IMSN_TRANSPARENCYPOLICY synchronized with the effective
+    // transparency policy (OS Personalize\EnableTransparency suppressed while Energy/Power Saver
+    // is active, matching native Win11 behavior when explorer.exe is not running).
+    (void)PublishSystemTransparencyPolicy(next_theme.system_transparency_enabled);
 
     if (!changed && !force_broadcast) {
         return false;
@@ -447,8 +475,8 @@ bool ThemeManager::RefreshTheme(bool force_broadcast) {
 
 bool ThemeManager::ReapplyAllWindowMaterials(bool force_republish_wnf) {
     if (force_republish_wnf) {
-        const bool os_transparency = QuerySystemTransparencyEnabled();
-        (void)PublishSystemTransparencyPolicy(os_transparency, /*force_update=*/true);
+        const bool effective_transparency = QueryEffectiveTransparencyEnabled();
+        (void)PublishSystemTransparencyPolicy(effective_transparency, /*force_update=*/true);
     }
     return RefreshTheme(/*force_broadcast=*/true);
 }
@@ -490,6 +518,28 @@ bool ThemeManager::HandleSystemBroadcastMessage(
                 ::_wcsicmp(setting_name, L"WindowMetrics") == 0) {
                 return RefreshTheme(/*force_broadcast=*/false);
             }
+        }
+    }
+
+    if (msg == WM_POWERBROADCAST) {
+        if (wParam == PBT_POWERSETTINGCHANGE && lParam != 0) {
+            const auto* pbs = reinterpret_cast<const POWERBROADCAST_SETTING*>(lParam);
+            if (pbs->DataLength >= sizeof(DWORD)) {
+                DWORD value = 0;
+                std::memcpy(&value, pbs->Data, sizeof(value));
+                if (pbs->PowerSetting == kGuidEnergySaverStatus) {
+                    os::PowerAndSession::UpdateOsEnergySaverStatus(value != 0u);
+                    return RefreshTheme(/*force_broadcast=*/false);
+                }
+                if (pbs->PowerSetting == GUID_POWER_SAVING_STATUS) {
+                    os::PowerAndSession::UpdateOsPowerSavingStatus(value != 0u);
+                    return RefreshTheme(/*force_broadcast=*/false);
+                }
+            }
+        } else if (wParam == PBT_APMPOWERSTATUSCHANGE ||
+                   wParam == PBT_APMRESUMEAUTOMATIC ||
+                   wParam == PBT_APMRESUMESUSPEND) {
+            return RefreshTheme(/*force_broadcast=*/false);
         }
     }
 
@@ -630,6 +680,44 @@ bool ThemeManager::QuerySystemTransparencyEnabled() noexcept {
         return value != 0;
     }
     return true;
+}
+
+bool ThemeManager::IsPowerSaverTransparencySuppressed() noexcept {
+    if (!os::PowerAndSession::IsEffectivePowerSaverActive()) {
+        return false;
+    }
+    const uint64_t epoch = os::PowerAndSession::GetEffectivePowerSaverEpoch();
+    return g_power_saver_transparency_override_epoch.load(std::memory_order_acquire) != epoch;
+}
+
+bool ThemeManager::QueryEffectiveTransparencyEnabled() noexcept {
+    return QuerySystemTransparencyEnabled() && !IsPowerSaverTransparencySuppressed();
+}
+
+void ThemeManager::SetPowerSaverTransparencyOverride(
+    bool allow_transparency,
+    bool mutated_registry) noexcept {
+    if (!allow_transparency || !os::PowerAndSession::IsEffectivePowerSaverActive()) {
+        g_power_saver_transparency_override_epoch.store(0u, std::memory_order_release);
+        g_power_saver_transparency_override_mutated_reg.store(false, std::memory_order_release);
+        return;
+    }
+    const uint64_t epoch = os::PowerAndSession::GetEffectivePowerSaverEpoch();
+    g_power_saver_transparency_override_mutated_reg.store(
+        mutated_registry,
+        std::memory_order_release);
+    g_power_saver_transparency_override_epoch.store(epoch, std::memory_order_release);
+}
+
+bool ThemeManager::DidPowerSaverTransparencyOverrideMutateRegistry() noexcept {
+    if (!os::PowerAndSession::IsEffectivePowerSaverActive()) {
+        return false;
+    }
+    const uint64_t epoch = os::PowerAndSession::GetEffectivePowerSaverEpoch();
+    if (g_power_saver_transparency_override_epoch.load(std::memory_order_acquire) != epoch) {
+        return false;
+    }
+    return g_power_saver_transparency_override_mutated_reg.load(std::memory_order_acquire);
 }
 
 bool ThemeManager::QuerySystemColorPrevalence() noexcept {
@@ -1532,7 +1620,7 @@ ResolvedTheme ThemeManager::ComputeResolvedTheme(const ThemeConfig& cfg) const {
     } else {
         resolved.is_dark_mode = QuerySystemDarkMode();
     }
-    resolved.system_transparency_enabled = QuerySystemTransparencyEnabled();
+    resolved.system_transparency_enabled = QueryEffectiveTransparencyEnabled();
 
     // 2. Resolve Accent Color & Win11 Dark/Light Tonal Shades
     const SystemAccentPalette accent_pal = cfg.mode.use_system_accent
@@ -1704,10 +1792,33 @@ bool ThemeManager::CreateBroadcastListenerWindow() noexcept {
         ::GetModuleHandleW(nullptr),
         this);
 
+    if (broadcast_hwnd_ != nullptr) {
+        if (energy_saver_notify_handle_ == nullptr) {
+            energy_saver_notify_handle_ = ::RegisterPowerSettingNotification(
+                broadcast_hwnd_,
+                &kGuidEnergySaverStatus,
+                DEVICE_NOTIFY_WINDOW_HANDLE);
+        }
+        if (power_saving_notify_handle_ == nullptr) {
+            power_saving_notify_handle_ = ::RegisterPowerSettingNotification(
+                broadcast_hwnd_,
+                &GUID_POWER_SAVING_STATUS,
+                DEVICE_NOTIFY_WINDOW_HANDLE);
+        }
+    }
+
     return broadcast_hwnd_ != nullptr;
 }
 
 void ThemeManager::DestroyBroadcastListenerWindow() noexcept {
+    if (energy_saver_notify_handle_ != nullptr) {
+        ::UnregisterPowerSettingNotification(energy_saver_notify_handle_);
+        energy_saver_notify_handle_ = nullptr;
+    }
+    if (power_saving_notify_handle_ != nullptr) {
+        ::UnregisterPowerSettingNotification(power_saving_notify_handle_);
+        power_saving_notify_handle_ = nullptr;
+    }
     if (broadcast_hwnd_ != nullptr) {
         HWND hwnd = std::exchange(broadcast_hwnd_, nullptr);
         if (::IsWindow(hwnd)) {
@@ -1734,6 +1845,10 @@ LRESULT CALLBACK ThemeManager::BroadcastWndProc(
 
     auto* self = reinterpret_cast<ThemeManager*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (self != nullptr) {
+        if (msg == WM_POWERBROADCAST) {
+            self->HandleSystemBroadcastMessage(msg, wParam, lParam);
+            return TRUE;
+        }
         if (msg == WM_SETTINGCHANGE ||
             msg == WM_DWMCOLORIZATIONCOLORCHANGED ||
             msg == WM_DWMCOMPOSITIONCHANGED ||

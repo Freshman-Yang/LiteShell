@@ -3,6 +3,7 @@
 #include "DiagnosticBundleExporter.h"
 #include "common/I18n.h"
 #include "common/Logger.h"
+#include "os/system/PowerAndSession.h"
 #include "shell_view/IconExtractionPipeline.h"
 #include "shell_view/ShellContextExtensionManager.h"
 #include "ui/controls/InlineEditBox.h"
@@ -4134,6 +4135,11 @@ private:
             rows_.push_back(std::move(r));
         }
 
+        if (owner_) {
+            owner_->last_known_power_saver_active_ =
+                os::PowerAndSession::IsEffectivePowerSaverActive();
+        }
+
         // 2. Window Material (Frosted glass / Win11)
         {
             SettingRow r{};
@@ -4157,16 +4163,53 @@ private:
 
         // 3. Transparency Effects
         {
+            const bool suppressed_by_power_saver =
+                core::ThemeManager::QuerySystemTransparencyEnabled() &&
+                core::ThemeManager::IsPowerSaverTransparencySuppressed();
             SettingRow r{};
             r.kind = RowKind::Toggle;
             r.title = std::wstring(TrZhEn(L"透明效果", L"Transparency effects"));
-            r.subtitle = std::wstring(TrZhEn(
-                L"关闭后所有窗口与面板将改为纯色不透明",
-                L"Turn off to make all windows and panels opaque"));
+            r.subtitle = suppressed_by_power_saver
+                ? std::wstring(TrZhEn(
+                      L"已由节电模式临时关闭",
+                      L"Temporarily off in Energy Saver"))
+                : std::wstring(TrZhEn(
+                      L"关闭后所有窗口与面板将改为纯色不透明",
+                      L"Turn off to make all windows and panels opaque"));
             r.height_dip = kCardRowTallHeightDip;
-            r.toggle_on = core::ThemeManager::QuerySystemTransparencyEnabled();
+            r.toggle_on = core::ThemeManager::QueryEffectiveTransparencyEnabled();
             r.on_toggle = [this](bool on) {
-                (void)SettingsDialogWindow::SetSystemTransparencyEnabled(on);
+                const bool saver_active = os::PowerAndSession::IsEffectivePowerSaverActive();
+                if (saver_active) {
+                    if (on) {
+                        const bool sys_pref_already_on =
+                            core::ThemeManager::QuerySystemTransparencyEnabled();
+                        core::ThemeManager::SetPowerSaverTransparencyOverride(
+                            true,
+                            /*mutated_registry=*/!sys_pref_already_on);
+                        if (!sys_pref_already_on) {
+                            (void)SettingsDialogWindow::SetSystemTransparencyEnabled(true);
+                        } else {
+                            (void)core::ThemeManager::PublishSystemTransparencyPolicy(
+                                core::ThemeManager::QueryEffectiveTransparencyEnabled(),
+                                /*force_update=*/true);
+                        }
+                    } else {
+                        const bool had_mutated_reg =
+                            core::ThemeManager::DidPowerSaverTransparencyOverrideMutateRegistry();
+                        core::ThemeManager::SetPowerSaverTransparencyOverride(false);
+                        if (had_mutated_reg) {
+                            (void)SettingsDialogWindow::SetSystemTransparencyEnabled(false);
+                        } else {
+                            (void)core::ThemeManager::PublishSystemTransparencyPolicy(
+                                core::ThemeManager::QueryEffectiveTransparencyEnabled(),
+                                /*force_update=*/true);
+                        }
+                    }
+                } else {
+                    core::ThemeManager::SetPowerSaverTransparencyOverride(false);
+                    (void)SettingsDialogWindow::SetSystemTransparencyEnabled(on);
+                }
                 if (owner_ && owner_->ctx_.themeManager) {
                     (void)owner_->ctx_.themeManager->RefreshTheme(true);
                 }
@@ -19876,6 +19919,8 @@ void SettingsDialogWindow::RefreshThemeAndMaterial() {
         }
     }
 
+    last_known_power_saver_active_ = os::PowerAndSession::IsEffectivePowerSaverActive();
+
     if (is_visible_ && root_widget_) {
         if (active_tab_ == NavTab::About) {
             EnsureAboutWallpaperPreviewLoaded();
@@ -19889,6 +19934,23 @@ void SettingsDialogWindow::RefreshThemeAndMaterial() {
         surface_.Invalidate();
         widget_host_.RenderToSurface();
         ::InvalidateRect(hwnd, nullptr, TRUE);
+    }
+}
+
+void SettingsDialogWindow::OnPowerSaverStateMaybeChanged() {
+    const bool now_saver = os::PowerAndSession::IsEffectivePowerSaverActive();
+    if (now_saver == last_known_power_saver_active_) {
+        return;
+    }
+    last_known_power_saver_active_ = now_saver;
+    if (!is_visible_ || mode_ != DialogMode::FullSettings || !root_widget_) {
+        return;
+    }
+    if (active_tab_ == NavTab::Display) {
+        RefreshSystemAndPowerSnapshots();
+        root_widget_->RebuildRows();
+    } else if (active_tab_ == NavTab::Personalization) {
+        root_widget_->RebuildRows();
     }
 }
 
@@ -20292,10 +20354,17 @@ std::optional<LRESULT> SettingsDialogWindow::HandleMessage(
 
     if (msg == WM_POWERBROADCAST &&
         (wparam == PBT_APMPOWERSTATUSCHANGE || wparam == PBT_POWERSETTINGCHANGE)) {
-        if (is_visible_ && mode_ == DialogMode::FullSettings && active_tab_ == NavTab::Display) {
-            RefreshSystemAndPowerSnapshots();
-            if (root_widget_) {
-                root_widget_->RebuildRows();
+        last_known_power_saver_active_ = os::PowerAndSession::IsEffectivePowerSaverActive();
+        if (is_visible_ && mode_ == DialogMode::FullSettings) {
+            if (active_tab_ == NavTab::Display) {
+                RefreshSystemAndPowerSnapshots();
+                if (root_widget_) {
+                    root_widget_->RebuildRows();
+                }
+            } else if (active_tab_ == NavTab::Personalization) {
+                if (root_widget_) {
+                    root_widget_->RebuildRows();
+                }
             }
         }
         return TRUE;
@@ -21261,7 +21330,8 @@ bool SettingsDialogWindow::SetSystemTransparencyEnabled(bool enabled) noexcept {
         sizeof(trans_val));
     ::RegCloseKey(hkey);
 
-    (void)core::ThemeManager::PublishSystemTransparencyPolicy(enabled);
+    (void)core::ThemeManager::PublishSystemTransparencyPolicy(
+        core::ThemeManager::QueryEffectiveTransparencyEnabled());
     (void)::SendNotifyMessageW(
         HWND_BROADCAST,
         WM_SETTINGCHANGE,

@@ -87,6 +87,8 @@ public:
     // Executes Win+1~9/0 slot action.
     void ExecuteSlotAction(uint8_t slot_index, events::SlotModifier modifier);
 
+    [[nodiscard]] bool NeedsInteractiveFrameTick() const noexcept;
+    [[nodiscard]] bool HasIndeterminateProgress() const noexcept;
     [[nodiscard]] bool NeedsFrameTick() const noexcept;
 
     // Advances drag-hover wake timers, thumbnail hover timers, and indeterminate progress animations.

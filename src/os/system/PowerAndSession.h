@@ -67,6 +67,14 @@ public:
     [[nodiscard]] static bool IsCustomPowerSaverActive() noexcept;
     static void SetCustomPowerSaverDesired(bool enabled) noexcept;
 
+    // Unified OS Energy Saver (Win11 24H2+ GUID_ENERGY_SAVER_STATUS / legacy GUID_POWER_SAVING_STATUS)
+    // and LiteShell custom power saver query (works on both laptops and desktops without batteries).
+    static void UpdateOsEnergySaverStatus(bool active) noexcept;
+    static void UpdateOsPowerSavingStatus(bool active) noexcept;
+    [[nodiscard]] static bool IsOsPowerSaverActive() noexcept;
+    [[nodiscard]] static bool IsEffectivePowerSaverActive() noexcept;
+    [[nodiscard]] static uint64_t GetEffectivePowerSaverEpoch() noexcept;
+
     static void SyncCustomPowerSaverOnWorker(
         const BrightnessQueryFn& query_brightness = nullptr,
         const BrightnessApplyFn& apply_brightness = nullptr) noexcept;

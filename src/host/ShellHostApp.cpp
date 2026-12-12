@@ -383,6 +383,10 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
         (void)Logger::Instance().ApplyConfigLevel(cfg_level);
     }
 
+    // Load persisted custom power saver state before ThemeManager::Initialize() so
+    // cold boot immediately applies opaque power-saving backdrop & WNF policy with zero flash.
+    (void)os::PowerAndSession::InitializeCustomPowerSaverState(config_center_.GetStateDir());
+
     if (!theme_manager_.Initialize(&config_center_, &event_bus_, true, &thread_pool_)) {
         LS_LOG_ERROR("Host", "ThemeManager::Initialize failed");
         return false;
