@@ -9,11 +9,14 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <sddl.h>
 
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
+#include <cwctype>
 #include <vector>
 
 namespace liteshell {
@@ -22,6 +25,7 @@ namespace {
 struct LoggerState {
     SRWLOCK lock = SRWLOCK_INIT;
     HANDLE file_handle = INVALID_HANDLE_VALUE;
+    HANDLE rotate_mutex = nullptr;
     std::wstring process_name;
     std::wstring log_file_name;
     std::wstring log_path;
@@ -30,6 +34,107 @@ struct LoggerState {
     bool initialized = false;
     bool banner_written = false;
 };
+
+wchar_t g_cached_crash_dumps_dir[1024]{};
+std::atomic<bool> g_cached_crash_dumps_dir_ready{false};
+thread_local uint32_t g_slow_op_suppress_depth = 0;
+
+[[nodiscard]] double QueryQpcMsPerTick() noexcept {
+    static const double ms_per_tick = []() noexcept -> double {
+        LARGE_INTEGER freq{};
+        if (!::QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
+            return 0.0;
+        }
+        return 1000.0 / static_cast<double>(freq.QuadPart);
+    }();
+    return ms_per_tick;
+}
+
+[[nodiscard]] DWORD CurrentProcessIdCached() noexcept {
+    static const DWORD pid = ::GetCurrentProcessId();
+    return pid;
+}
+
+[[nodiscard]] std::string_view ExtractSourceBasename(const char* path) noexcept {
+    if (path == nullptr || path[0] == '\0') {
+        return {};
+    }
+    const std::string_view sv(path);
+    const size_t slash = sv.find_last_of("\\/");
+    return (slash != std::string_view::npos) ? sv.substr(slash + 1) : sv;
+}
+
+[[nodiscard]] std::string FormatLocalTimezoneOffset() {
+    TIME_ZONE_INFORMATION tzi{};
+    const DWORD tz_id = ::GetTimeZoneInformation(&tzi);
+    if (tz_id == TIME_ZONE_ID_INVALID) {
+        return "+00:00";
+    }
+    LONG bias_min = tzi.Bias;
+    if (tz_id == TIME_ZONE_ID_DAYLIGHT) {
+        bias_min += tzi.DaylightBias;
+    } else if (tz_id == TIME_ZONE_ID_STANDARD) {
+        bias_min += tzi.StandardBias;
+    }
+    // Win32 Bias satisfies: UTC = local + bias => local offset from UTC = -bias.
+    const int offset_min = -static_cast<int>(bias_min);
+    const char sign = (offset_min >= 0) ? '+' : '-';
+    const int abs_min = (offset_min >= 0) ? offset_min : -offset_min;
+    return std::format("{}{:02}:{:02}", sign, abs_min / 60, abs_min % 60);
+}
+
+[[nodiscard]] HANDLE CreateRotateMutexForFile(std::wstring_view log_file_name) noexcept {
+    if (log_file_name.empty()) {
+        return nullptr;
+    }
+    std::wstring mutex_name = L"Local\\LiteShell_LogRotate_";
+    for (wchar_t ch : log_file_name) {
+        if ((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') ||
+            (ch >= L'0' && ch <= L'9') || ch == L'_' || ch == L'-' || ch == L'.') {
+            mutex_name.push_back(static_cast<wchar_t>(::towlower(ch)));
+        } else {
+            mutex_name.push_back(L'_');
+        }
+    }
+
+    // Build Same-User + Medium-IL security descriptor so Medium-IL Watchdog/Worker,
+    // UIAccess Host, and Elevated CLI invocations can synchronize on the same mutex.
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    HANDLE token = nullptr;
+    if (::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token) && token != nullptr) {
+        DWORD needed = 0;
+        (void)::GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+        if (needed > 0) {
+            std::vector<uint8_t> buf(needed);
+            if (::GetTokenInformation(token, TokenUser, buf.data(), needed, &needed)) {
+                const auto* user = reinterpret_cast<const TOKEN_USER*>(buf.data());
+                LPWSTR sid_str = nullptr;
+                if (user->User.Sid != nullptr && ::ConvertSidToStringSidW(user->User.Sid, &sid_str)) {
+                    std::wstring sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;";
+                    sddl += sid_str;
+                    sddl += L")S:(ML;;NW;;;ME)";
+                    ::LocalFree(sid_str);
+                    if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                            sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+                        sd = nullptr;
+                    }
+                }
+            }
+        }
+        ::CloseHandle(token);
+    }
+
+    HANDLE h = nullptr;
+    if (sd != nullptr) {
+        SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), sd, FALSE};
+        h = ::CreateMutexW(&sa, FALSE, mutex_name.c_str());
+        ::LocalFree(sd);
+    }
+    if (h == nullptr) {
+        h = ::CreateMutexW(nullptr, FALSE, mutex_name.c_str());
+    }
+    return h;
+}
 
 LoggerState& State() noexcept {
     static LoggerState s;
@@ -253,6 +358,7 @@ std::string BuildSessionBanner(const LoggerState& st, LogLevel current_level) {
     const bool portable = IsPortableMode();
     const std::string proc_utf8 = Logger::WideToUtf8(st.process_name);
     const std::string os_ver = QueryOsVersionString();
+    const std::string tz_offset = FormatLocalTimezoneOffset();
 
 #ifdef LITESHELL_VERSION_STR
     const char* version_str = LITESHELL_VERSION_STR;
@@ -261,7 +367,7 @@ std::string BuildSessionBanner(const LoggerState& st, LogLevel current_level) {
 #endif
 
     return std::format(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} === Session Start: {} v{} ({}) pid={} os={} uiaccess={} elevated={} portable={} level={} ===\r\n",
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} === Session Start: {} v{} ({}) pid={} os={} tz={} uiaccess={} elevated={} portable={} level={} ===\r\n",
         now.wYear,
         now.wMonth,
         now.wDay,
@@ -272,8 +378,9 @@ std::string BuildSessionBanner(const LoggerState& st, LogLevel current_level) {
         proc_utf8,
         version_str,
         CurrentArchName(),
-        static_cast<unsigned long>(::GetCurrentProcessId()),
+        static_cast<unsigned long>(CurrentProcessIdCached()),
         os_ver,
+        tz_offset,
         uiaccess ? 1 : 0,
         elevated ? 1 : 0,
         portable ? 1 : 0,
@@ -291,7 +398,7 @@ bool OpenLogFileLocked(LoggerState& st) {
 
     HANDLE h = ::CreateFileW(
         st.log_path.c_str(),
-        FILE_APPEND_DATA | SYNCHRONIZE,
+        FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_ALWAYS,
@@ -311,6 +418,47 @@ bool OpenLogFileLocked(LoggerState& st) {
     return true;
 }
 
+// Detects whether the currently open handle was unlinked or renamed away (e.g. rotated to .old
+// by a peer process sharing watchdog.log or worker.log) and refreshes st.current_bytes from disk.
+[[nodiscard]] bool IsOpenLogHandleStaleLocked(LoggerState& st) noexcept {
+    if (st.file_handle == INVALID_HANDLE_VALUE || st.log_file_name.empty()) {
+        return false;
+    }
+
+    BY_HANDLE_FILE_INFORMATION bhfi{};
+    if (!::GetFileInformationByHandle(st.file_handle, &bhfi)) {
+        return true;
+    }
+    if (bhfi.nNumberOfLinks == 0) {
+        return true;
+    }
+    st.current_bytes =
+        (static_cast<uint64_t>(bhfi.nFileSizeHigh) << 32) | static_cast<uint64_t>(bhfi.nFileSizeLow);
+
+    wchar_t final_path[1024]{};
+    const DWORD len = ::GetFinalPathNameByHandleW(
+        st.file_handle,
+        final_path,
+        static_cast<DWORD>(std::size(final_path)),
+        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (len == 0 || len >= std::size(final_path)) {
+        return false;
+    }
+    const std::wstring_view path_view(final_path, len);
+    const size_t slash = path_view.find_last_of(L"\\/");
+    const std::wstring_view leaf =
+        (slash != std::wstring_view::npos) ? path_view.substr(slash + 1) : path_view;
+    return !EqualsCaseInsensitiveAsciiW(leaf, st.log_file_name);
+}
+
+void ReopenIfHandleStaleLocked(LoggerState& st) {
+    if (st.file_handle != INVALID_HANDLE_VALUE && IsOpenLogHandleStaleLocked(st)) {
+        CloseFileLocked(st);
+        st.current_bytes = 0;
+        (void)OpenLogFileLocked(st);
+    }
+}
+
 void RotateIfOversizedLocked(LoggerState& st) {
     if (st.file_handle == INVALID_HANDLE_VALUE || st.max_file_bytes == 0) {
         return;
@@ -319,23 +467,66 @@ void RotateIfOversizedLocked(LoggerState& st) {
         return;
     }
 
-    // Re-check actual file size on disk in case another process truncated the log in-place.
+    bool mutex_held = false;
+    if (st.rotate_mutex != nullptr) {
+        const DWORD wait_res = ::WaitForSingleObject(st.rotate_mutex, 1000);
+        mutex_held = (wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED);
+    }
+
+    auto release_mutex = [&]() noexcept {
+        if (mutex_held && st.rotate_mutex != nullptr) {
+            (void)::ReleaseMutex(st.rotate_mutex);
+            mutex_held = false;
+        }
+    };
+
+    // Re-check whether a peer process already rotated/replaced the file while we waited.
+    if (IsOpenLogHandleStaleLocked(st)) {
+        CloseFileLocked(st);
+        st.current_bytes = 0;
+        (void)OpenLogFileLocked(st);
+        release_mutex();
+        return;
+    }
+
+    // Re-check actual file size on disk in case another process truncated or rotated the log.
     LARGE_INTEGER actual_sz{};
     if (::GetFileSizeEx(st.file_handle, &actual_sz) && actual_sz.QuadPart >= 0) {
         st.current_bytes = static_cast<uint64_t>(actual_sz.QuadPart);
         if (st.current_bytes < st.max_file_bytes) {
+            release_mutex();
             return;
         }
     }
 
     CloseFileLocked(st);
     const std::wstring old_path = st.log_path + L".old";
-    (void)::MoveFileExW(
+    const BOOL moved = ::MoveFileExW(
         st.log_path.c_str(),
         old_path.c_str(),
         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!moved) {
+        // Fallback if an idle peer process still holds an old handle on .old:
+        // truncate the active log in-place so disk usage never grows unbounded.
+        HANDLE trunc_h = ::CreateFileW(
+            st.log_path.c_str(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (trunc_h != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER zero{};
+            (void)::SetFilePointerEx(trunc_h, zero, nullptr, FILE_BEGIN);
+            (void)::SetEndOfFile(trunc_h);
+            ::CloseHandle(trunc_h);
+        }
+    }
+
     st.current_bytes = 0;
     (void)OpenLogFileLocked(st);
+    release_mutex();
 }
 
 void EnsureReadyAndBannerLocked(LoggerState& st, LogLevel current_level) {
@@ -343,6 +534,8 @@ void EnsureReadyAndBannerLocked(LoggerState& st, LogLevel current_level) {
         if (!OpenLogFileLocked(st)) {
             return;
         }
+    } else {
+        ReopenIfHandleStaleLocked(st);
     }
     RotateIfOversizedLocked(st);
     if (!st.banner_written && st.file_handle != INVALID_HANDLE_VALUE) {
@@ -481,9 +674,16 @@ void Logger::Initialize(
     std::wstring_view log_file_name,
     uint64_t max_file_bytes,
     LogLevel initial_level) {
+    const std::optional<LogLevel> env_override = ReadEnvLogLevelOverride();
+    const LogLevel effective_level = env_override.value_or(initial_level);
+
     auto& st = State();
     ::AcquireSRWLockExclusive(&st.lock);
     CloseFileLocked(st);
+    if (st.rotate_mutex != nullptr) {
+        ::CloseHandle(st.rotate_mutex);
+        st.rotate_mutex = nullptr;
+    }
 
     st.process_name.assign(process_name.begin(), process_name.end());
     st.log_file_name.assign(log_file_name.begin(), log_file_name.end());
@@ -491,6 +691,7 @@ void Logger::Initialize(
     st.current_bytes = 0;
     st.banner_written = false;
     st.initialized = true;
+    st.rotate_mutex = CreateRotateMutexForFile(st.log_file_name);
 
     const std::wstring logs_dir = ResolveLogsDirectory();
     if (!logs_dir.empty() && !st.log_file_name.empty()) {
@@ -499,9 +700,10 @@ void Logger::Initialize(
         st.log_path.clear();
     }
 
-    level_.store(static_cast<uint8_t>(initial_level), std::memory_order_relaxed);
-    if (initial_level != LogLevel::Off) {
-        EnsureReadyAndBannerLocked(st, initial_level);
+    env_level_override_.store(env_override.has_value(), std::memory_order_relaxed);
+    level_.store(static_cast<uint8_t>(effective_level), std::memory_order_relaxed);
+    if (effective_level != LogLevel::Off) {
+        EnsureReadyAndBannerLocked(st, effective_level);
     }
     ::ReleaseSRWLockExclusive(&st.lock);
 }
@@ -516,6 +718,17 @@ void Logger::SetLevel(LogLevel level) {
     ::ReleaseSRWLockExclusive(&st.lock);
 }
 
+bool Logger::ApplyConfigLevel(LogLevel level) {
+    if (HasEnvLevelOverride()) {
+        return false;
+    }
+    if (GetLevel() == level) {
+        return false;
+    }
+    SetLevel(level);
+    return true;
+}
+
 void Logger::Log(LogLevel level, std::string_view tag, std::string_view message) {
     if (!IsEnabled(level)) {
         return;
@@ -523,6 +736,7 @@ void Logger::Log(LogLevel level, std::string_view tag, std::string_view message)
 
     SYSTEMTIME now{};
     ::GetLocalTime(&now);
+    const DWORD pid = CurrentProcessIdCached();
     const DWORD tid = ::GetCurrentThreadId();
 
     // Format single-line entry outside the lock; sanitize embedded newlines.
@@ -539,7 +753,7 @@ void Logger::Log(LogLevel level, std::string_view tag, std::string_view message)
     }
 
     const std::string line = std::format(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} [{}] [tid:{}] [{}] {}\r\n",
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} [{}] [pid:{} tid:{}] [{}] {}\r\n",
         now.wYear,
         now.wMonth,
         now.wDay,
@@ -548,6 +762,7 @@ void Logger::Log(LogLevel level, std::string_view tag, std::string_view message)
         now.wSecond,
         now.wMilliseconds,
         LevelTag(level),
+        static_cast<unsigned long>(pid),
         static_cast<unsigned long>(tid),
         tag.empty() ? std::string_view("App") : tag,
         clean_msg);
@@ -569,6 +784,33 @@ void Logger::LogW(LogLevel level, std::string_view tag, std::wstring_view messag
         return;
     }
     Log(level, tag, WideToUtf8(message));
+}
+
+void Logger::LogWithLocation(
+    LogLevel level,
+    std::string_view tag,
+    std::source_location loc,
+    std::string_view message) {
+    if (!IsEnabled(level)) {
+        return;
+    }
+    const std::string_view file = ExtractSourceBasename(loc.file_name());
+    if (file.empty() || loc.line() == 0) {
+        Log(level, tag, message);
+        return;
+    }
+    Log(level, tag, std::format("({}:{}) {}", file, loc.line(), message));
+}
+
+void Logger::LogWWithLocation(
+    LogLevel level,
+    std::string_view tag,
+    std::source_location loc,
+    std::wstring_view message) {
+    if (!IsEnabled(level)) {
+        return;
+    }
+    LogWithLocation(level, tag, loc, WideToUtf8(message));
 }
 
 void Logger::Flush() {
@@ -600,6 +842,10 @@ void Logger::Shutdown() {
         WriteRawBytesLocked(st, footer.data(), footer.size(), true);
     }
     CloseFileLocked(st);
+    if (st.rotate_mutex != nullptr) {
+        ::CloseHandle(st.rotate_mutex);
+        st.rotate_mutex = nullptr;
+    }
     st.initialized = false;
     st.banner_written = false;
     ::ReleaseSRWLockExclusive(&st.lock);
@@ -622,7 +868,7 @@ void Logger::WriteCrashSummaryBestEffort(std::string_view message) noexcept {
         const int prefix_len = std::snprintf(
             buf,
             sizeof(buf),
-            "%04u-%02u-%02u %02u:%02u:%02u.%03u [ERROR] [tid:%lu] [Crash] ",
+            "%04u-%02u-%02u %02u:%02u:%02u.%03u [ERROR] [pid:%lu tid:%lu] [Crash] ",
             static_cast<unsigned>(now.wYear),
             static_cast<unsigned>(now.wMonth),
             static_cast<unsigned>(now.wDay),
@@ -630,6 +876,7 @@ void Logger::WriteCrashSummaryBestEffort(std::string_view message) noexcept {
             static_cast<unsigned>(now.wMinute),
             static_cast<unsigned>(now.wSecond),
             static_cast<unsigned>(now.wMilliseconds),
+            static_cast<unsigned long>(CurrentProcessIdCached()),
             static_cast<unsigned long>(::GetCurrentThreadId()));
 
         if (prefix_len > 0 && static_cast<size_t>(prefix_len) < sizeof(buf) - 4) {
@@ -672,6 +919,7 @@ ClearLogsResult Logger::ClearLogsAndDumps() {
 
         const std::wstring host_log = logs_dir + L"\\" + kHostLogFileName;
         const std::wstring watchdog_log = logs_dir + L"\\" + kWatchdogLogFileName;
+        const std::wstring worker_log = logs_dir + L"\\" + kWorkerLogFileName;
         if (host_log != st.log_path) {
             DeleteOrTruncatePossiblySharedLog(host_log, result);
             (void)TryDeleteFileWithSize(host_log + L".old", result);
@@ -679,6 +927,10 @@ ClearLogsResult Logger::ClearLogsAndDumps() {
         if (watchdog_log != st.log_path) {
             DeleteOrTruncatePossiblySharedLog(watchdog_log, result);
             (void)TryDeleteFileWithSize(watchdog_log + L".old", result);
+        }
+        if (worker_log != st.log_path) {
+            DeleteOrTruncatePossiblySharedLog(worker_log, result);
+            (void)TryDeleteFileWithSize(worker_log + L".old", result);
         }
     }
 
@@ -749,10 +1001,22 @@ std::wstring Logger::EnsureDumpsDirectory() {
     return dir;
 }
 
-LogLevel Logger::ReadConfiguredLogLevelFromDisk() {
+std::optional<LogLevel> Logger::ReadEnvLogLevelOverride() {
     const std::wstring env_override = GetEnvVarW(L"LITESHELL_LOG_LEVEL");
-    if (!env_override.empty()) {
-        return ParseLogLevel(WideToUtf8(env_override));
+    if (env_override.empty()) {
+        return std::nullopt;
+    }
+    const std::string utf8 = WideToUtf8(env_override);
+    if (TrimAscii(utf8).empty()) {
+        return std::nullopt;
+    }
+    return ParseLogLevel(utf8);
+}
+
+LogLevel Logger::ReadConfiguredLogLevelFromDisk() {
+    if (const std::optional<LogLevel> env_override = ReadEnvLogLevelOverride();
+        env_override.has_value()) {
+        return *env_override;
     }
 
     std::wstring config_path;
@@ -847,6 +1111,26 @@ LogLevel Logger::ReadConfiguredLogLevelFromDisk() {
     return LogLevel::Info;
 }
 
+void Logger::PrepareCrashDumpsDirectory(size_t max_retained) noexcept {
+    try {
+        const std::wstring dir = EnsureDumpsDirectory();
+        if (!dir.empty() && dir.size() < std::size(g_cached_crash_dumps_dir)) {
+            std::wmemcpy(g_cached_crash_dumps_dir, dir.data(), dir.size());
+            g_cached_crash_dumps_dir[dir.size()] = L'\0';
+            g_cached_crash_dumps_dir_ready.store(true, std::memory_order_release);
+            PruneOldMiniDumps(dir, max_retained);
+        }
+    } catch (...) {
+    }
+}
+
+const wchar_t* Logger::GetCachedCrashDumpsDirectory() noexcept {
+    if (!g_cached_crash_dumps_dir_ready.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    return g_cached_crash_dumps_dir[0] != L'\0' ? g_cached_crash_dumps_dir : nullptr;
+}
+
 void Logger::PruneOldMiniDumps(std::wstring_view dumps_dir, size_t max_retained) noexcept {
     if (dumps_dir.empty()) {
         return;
@@ -924,6 +1208,33 @@ std::string Logger::WideToUtf8(std::wstring_view wide) {
 
 uint64_t Logger::NowTickMs() noexcept {
     return ::GetTickCount64();
+}
+
+int64_t Logger::NowQpcTicks() noexcept {
+    LARGE_INTEGER li{};
+    ::QueryPerformanceCounter(&li);
+    return li.QuadPart;
+}
+
+double Logger::QpcElapsedMs(int64_t start_ticks, int64_t end_ticks) noexcept {
+    if (end_ticks <= start_ticks) {
+        return 0.0;
+    }
+    return static_cast<double>(end_ticks - start_ticks) * QueryQpcMsPerTick();
+}
+
+Logger::ScopedSlowOpSuppress::ScopedSlowOpSuppress() noexcept {
+    ++g_slow_op_suppress_depth;
+}
+
+Logger::ScopedSlowOpSuppress::~ScopedSlowOpSuppress() noexcept {
+    if (g_slow_op_suppress_depth > 0) {
+        --g_slow_op_suppress_depth;
+    }
+}
+
+bool Logger::IsSlowOpSuppressed() noexcept {
+    return g_slow_op_suppress_depth > 0;
 }
 
 bool LogRateLimiter::Allow(uint32_t& out_suppressed) noexcept {

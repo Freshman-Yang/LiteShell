@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "SettingsDialogWindow.h"
+#include "DiagnosticBundleExporter.h"
 #include "common/I18n.h"
 #include "common/Logger.h"
 #include "shell_view/IconExtractionPipeline.h"
@@ -364,6 +365,7 @@ struct ScopedFlagGuard final {
     const std::wstring& title,
     const std::wstring& initial_path,
     bool images_only = true) {
+    Logger::ScopedSlowOpSuppress slow_op_suppress;
     std::optional<std::wstring> chosen;
     Microsoft::WRL::ComPtr<IFileOpenDialog> dlg;
     if (FAILED(::CoCreateInstance(
@@ -12514,6 +12516,27 @@ private:
                 r.buttons.push_back(std::move(open_logs_btn));
                 rows_.push_back(std::move(r));
             }
+
+            // One-Click Export Diagnostic Bundle (ZIP)
+            {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"导出诊断包", L"Export diagnostic bundle"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"一键打包日志、崩溃列表、脱敏配置与系统/GPU 信息为 ZIP",
+                    L"Pack logs, dump list, sanitized config & system/GPU info into a ZIP"));
+                r.height_dip = kCardRowTallHeightDip;
+
+                InlineActionBtn export_btn{};
+                export_btn.label = std::wstring(TrZhEn(L"导出 ZIP", L"Export ZIP"));
+                export_btn.icon = core::FluentIconGlyph::ZipFolder;
+                export_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->ExportDiagnosticBundleWithToast();
+                };
+                r.buttons.push_back(std::move(export_btn));
+                rows_.push_back(std::move(r));
+            }
         }
     }
 
@@ -23807,6 +23830,44 @@ void SettingsDialogWindow::ClearLogsAndDumpsWithToast() {
         I18n::IsEnglish()
             ? std::format(L"Cleared logs and dumps (freed {})", size_str)
             : ZhUiStr(std::format(L"已清理日志与转储文件（释放 {}）", size_str)));
+}
+
+void SettingsDialogWindow::ExportDiagnosticBundleWithToast() {
+    const flyouts::DiagnosticExportResult res =
+        flyouts::ExportDiagnosticBundleZip(ctx_.configCenter, ctx_.renderEngine);
+    if (!res.ok) {
+        LS_LOG_WARN(
+            "Diagnostics",
+            "Diagnostic bundle export failed: {}",
+            Logger::WideToUtf8(res.error_message));
+        ShowToastInfo(std::wstring(TrZhEn(
+            L"导出诊断包失败，请检查桌面写入权限",
+            L"Failed to export diagnostic bundle")));
+        return;
+    }
+
+    std::wstring size_str;
+    if (res.total_bytes >= 1024ULL * 1024ULL) {
+        size_str = std::format(L"{:.1f} MB", static_cast<double>(res.total_bytes) / (1024.0 * 1024.0));
+    } else if (res.total_bytes >= 1024ULL) {
+        size_str = std::format(L"{:.1f} KB", static_cast<double>(res.total_bytes) / 1024.0);
+    } else {
+        size_str = std::format(L"{} B", res.total_bytes);
+    }
+
+    ShowToastInfo(
+        I18n::IsEnglish()
+            ? std::format(L"Exported {} ({})", res.file_name, size_str)
+            : ZhUiStr(std::format(L"已导出诊断包：{}（{}）", res.file_name, size_str)));
+
+    if (ctx_.eventBus != nullptr && !res.folder_path.empty() && !res.zip_path.empty()) {
+        events::RequestNavigateAndSelectEvent nav{};
+        nav.folderOrVirtualPath = res.folder_path;
+        nav.selectItemPaths.push_back(res.zip_path);
+        nav.forceNewWindow = false;
+        nav.openInNewTab = true;
+        ctx_.eventBus->Publish(nav);
+    }
 }
 
 void SettingsDialogWindow::ExecuteConfirmedRestoreDefaults() {

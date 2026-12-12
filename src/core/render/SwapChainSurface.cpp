@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "core/render/SwapChainSurface.h"
+#include "common/Logger.h"
 
 #include <algorithm>
 #include <cmath>
@@ -545,6 +546,8 @@ bool SwapChainSurface::BeginDraw(std::optional<ColorRgba> clear_color) {
     d2d_context_->SetTransform(D2D1::Matrix3x2F::Identity());
     is_drawing_ = true;
     clip_pushed_in_draw_ = false;
+    frame_begin_qpc_ =
+        Logger::Instance().IsEnabled(LogLevel::Warn) ? Logger::NowQpcTicks() : 0;
 
     if (clear_color.has_value()) {
         d2d_context_->Clear(ToD2DColorF(*clear_color));
@@ -567,6 +570,7 @@ bool SwapChainSurface::EndDrawAndPresent(bool wait_for_vblank) {
 
     HRESULT hr = S_OK;
     bool end_draw_failed = false;
+    const int64_t present_start_qpc = (frame_begin_qpc_ != 0) ? Logger::NowQpcTicks() : 0;
     {
         std::optional<RenderEngine::ScopedDeviceLock> device_lock;
         if (render_engine_ != nullptr) {
@@ -596,12 +600,40 @@ bool SwapChainSurface::EndDrawAndPresent(bool wait_for_vblank) {
         }
     }
 
+    const bool was_first_after_resize = first_present_after_resize_;
+    const int64_t begin_qpc = frame_begin_qpc_;
+    frame_begin_qpc_ = 0;
+
     if (end_draw_failed || FAILED(hr)) {
         if (RenderEngine::IsDeviceLostHResult(hr) && render_engine_ != nullptr) {
             (void)render_engine_->HandleDeviceLost(hr, bound_generation_id_);
         }
         Invalidate();
         return false;
+    }
+
+    if (begin_qpc != 0 && !Logger::IsSlowOpSuppressed()) {
+        static LogRateLimiter slow_frame_limiter(3, 15000);
+        constexpr double kSlowFrameThresholdMs = 100.0;
+        const int64_t end_qpc = Logger::NowQpcTicks();
+        const double total_ms = Logger::QpcElapsedMs(begin_qpc, end_qpc);
+        if (total_ms >= kSlowFrameThresholdMs) {
+            const double present_ms =
+                (present_start_qpc != 0) ? Logger::QpcElapsedMs(present_start_qpc, end_qpc) : 0.0;
+            uint32_t suppressed = 0;
+            if (slow_frame_limiter.Allow(suppressed)) {
+                LS_LOG_WARN(
+                    "Perf",
+                    "Slow frame render: hwnd=0x{:X} size={}x{} total={:.1f}ms present={:.1f}ms resize={} (suppressed={})",
+                    reinterpret_cast<uintptr_t>(hwnd_),
+                    width_px_,
+                    height_px_,
+                    total_ms,
+                    present_ms,
+                    was_first_after_resize ? 1 : 0,
+                    suppressed);
+            }
+        }
     }
 
     first_present_after_resize_ = false;

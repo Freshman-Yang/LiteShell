@@ -1,5 +1,6 @@
 #include "os/pch.h"
 
+#include "common/Constants.h"
 #include "common/I18n.h"
 #include "common/Logger.h"
 #include "common/WorkerProtocol.h"
@@ -40,9 +41,6 @@ void LockWorkingDirectoryToSystem32() noexcept {
 }
 
 LONG WINAPI WorkerUnhandledExceptionFilter(EXCEPTION_POINTERS* ex_info) noexcept {
-    const std::wstring dumps_dir_w = Logger::EnsureDumpsDirectory();
-    const std::filesystem::path dumps_dir(dumps_dir_w);
-
     SYSTEMTIME st{};
     ::GetLocalTime(&st);
     const DWORD pid = ::GetCurrentProcessId();
@@ -50,60 +48,88 @@ LONG WINAPI WorkerUnhandledExceptionFilter(EXCEPTION_POINTERS* ex_info) noexcept
                               ? ex_info->ExceptionRecord->ExceptionCode
                               : 0xC0000005u;
 
-    wchar_t file_name[128]{};
-    ::swprintf_s(
-        file_name,
-        L"LiteShell.Worker_%04u%02u%02u_%02u%02u%02u_pid%lu_0x%08lX.dmp",
-        st.wYear,
-        st.wMonth,
-        st.wDay,
-        st.wHour,
-        st.wMinute,
-        st.wSecond,
-        pid,
-        ex_code);
+    BOOL dumped = FALSE;
+    const wchar_t* dumps_dir = Logger::GetCachedCrashDumpsDirectory();
+    if (dumps_dir != nullptr && dumps_dir[0] != L'\0') {
+        wchar_t dump_path[1280]{};
+        const int path_len = ::swprintf_s(
+            dump_path,
+            L"%ls\\LiteShell.Worker_%04u%02u%02u_%02u%02u%02u_pid%lu_0x%08lX.dmp",
+            dumps_dir,
+            st.wYear,
+            st.wMonth,
+            st.wDay,
+            st.wHour,
+            st.wMinute,
+            st.wSecond,
+            pid,
+            ex_code);
 
-    const std::filesystem::path dump_path = dumps_dir / file_name;
-    HANDLE hFile = ::CreateFileW(
-        dump_path.c_str(),
-        GENERIC_WRITE,
-        FILE_SHARE_READ,
-        nullptr,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-    if (hFile != INVALID_HANDLE_VALUE) {
-        HMODULE hDbgHelp = ::LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (hDbgHelp != nullptr) {
-            using MiniDumpWriteDumpFn = BOOL(WINAPI*)(
-                HANDLE,
-                DWORD,
-                HANDLE,
-                MINIDUMP_TYPE,
-                PMINIDUMP_EXCEPTION_INFORMATION,
-                PMINIDUMP_USER_STREAM_INFORMATION,
-                PMINIDUMP_CALLBACK_INFORMATION);
-            const auto write_dump = reinterpret_cast<MiniDumpWriteDumpFn>(
-                ::GetProcAddress(hDbgHelp, "MiniDumpWriteDump"));
-            if (write_dump != nullptr) {
-                MINIDUMP_EXCEPTION_INFORMATION mei{};
-                mei.ThreadId = ::GetCurrentThreadId();
-                mei.ExceptionPointers = ex_info;
-                mei.ClientPointers = FALSE;
-                (void)write_dump(
-                    ::GetCurrentProcess(),
-                    pid,
-                    hFile,
-                    static_cast<MINIDUMP_TYPE>(
-                        MiniDumpWithDataSegs | MiniDumpWithHandleData |
-                        MiniDumpWithUnloadedModules | MiniDumpWithThreadInfo),
-                    &mei,
-                    nullptr,
-                    nullptr);
+        if (path_len > 0) {
+            HANDLE hFile = ::CreateFileW(
+                dump_path,
+                GENERIC_WRITE,
+                FILE_SHARE_READ,
+                nullptr,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                HMODULE hDbgHelp =
+                    ::LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+                if (hDbgHelp != nullptr) {
+                    using MiniDumpWriteDumpFn = BOOL(WINAPI*)(
+                        HANDLE,
+                        DWORD,
+                        HANDLE,
+                        MINIDUMP_TYPE,
+                        PMINIDUMP_EXCEPTION_INFORMATION,
+                        PMINIDUMP_USER_STREAM_INFORMATION,
+                        PMINIDUMP_CALLBACK_INFORMATION);
+                    const auto write_dump = reinterpret_cast<MiniDumpWriteDumpFn>(
+                        ::GetProcAddress(hDbgHelp, "MiniDumpWriteDump"));
+                    if (write_dump != nullptr) {
+                        MINIDUMP_EXCEPTION_INFORMATION mei{};
+                        mei.ThreadId = ::GetCurrentThreadId();
+                        mei.ExceptionPointers = ex_info;
+                        mei.ClientPointers = FALSE;
+                        dumped = write_dump(
+                            ::GetCurrentProcess(),
+                            pid,
+                            hFile,
+                            static_cast<MINIDUMP_TYPE>(
+                                MiniDumpWithDataSegs | MiniDumpWithHandleData |
+                                MiniDumpWithUnloadedModules | MiniDumpWithThreadInfo),
+                            &mei,
+                            nullptr,
+                            nullptr);
+                    }
+                    ::FreeLibrary(hDbgHelp);
+                }
+                ::CloseHandle(hFile);
+
+                if (dumped == FALSE) {
+                    WIN32_FILE_ATTRIBUTE_DATA fad{};
+                    if (::GetFileAttributesExW(dump_path, GetFileExInfoStandard, &fad) &&
+                        fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 0) {
+                        (void)::DeleteFileW(dump_path);
+                    }
+                }
             }
-            ::FreeLibrary(hDbgHelp);
         }
-        ::CloseHandle(hFile);
+    }
+
+    char summary[256]{};
+    const int n = std::snprintf(
+        summary,
+        sizeof(summary),
+        "Worker unhandled SEH exception 0x%08lX (pid=%lu, minidump=%s)",
+        ex_code,
+        pid,
+        dumped ? "ok" : "failed");
+    if (n > 0) {
+        Logger::Instance().WriteCrashSummaryBestEffort(
+            std::string_view(summary, static_cast<size_t>(n)));
     }
 
     ::TerminateProcess(::GetCurrentProcess(), ex_code);
@@ -576,6 +602,7 @@ int RunRecordMode(HANDLE in_pipe, HANDLE out_pipe) {
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    Logger::PrepareCrashDumpsDirectory(kMaxRetainedMiniDumps);
     ::SetUnhandledExceptionFilter(&WorkerUnhandledExceptionFilter);
     LockWorkingDirectoryToSystem32();
 
@@ -619,8 +646,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (enable_worker_log) {
         Logger::Instance().Initialize(
             L"Worker",
-            L"worker.log",
-            2ULL * 1024ULL * 1024ULL,
+            kWorkerLogFileName,
+            kMaxWorkerLogBytes,
             Logger::ReadConfiguredLogLevelFromDisk());
     }
 

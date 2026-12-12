@@ -104,9 +104,6 @@ private:
 }
 
 LONG WINAPI WatchdogUnhandledExceptionFilter(EXCEPTION_POINTERS* ex_info) noexcept {
-    const std::wstring dumps_dir_w = liteshell::Logger::EnsureDumpsDirectory();
-    const std::filesystem::path dumps_dir(dumps_dir_w);
-
     SYSTEMTIME st{};
     ::GetLocalTime(&st);
     const DWORD pid = ::GetCurrentProcessId();
@@ -114,53 +111,57 @@ LONG WINAPI WatchdogUnhandledExceptionFilter(EXCEPTION_POINTERS* ex_info) noexce
                               ? ex_info->ExceptionRecord->ExceptionCode
                               : 0xC0000005u;
 
-    wchar_t dump_name[128]{};
-    ::swprintf_s(
-        dump_name,
-        L"LiteShell.Watchdog_%04u%02u%02u_%02u%02u%02u_pid%lu_0x%08lX.dmp",
-        st.wYear,
-        st.wMonth,
-        st.wDay,
-        st.wHour,
-        st.wMinute,
-        st.wSecond,
-        pid,
-        ex_code);
-
-    const std::filesystem::path dump_path = dumps_dir / dump_name;
     BOOL dumped = FALSE;
-    HANDLE hFile = ::CreateFileW(
-        dump_path.c_str(),
-        GENERIC_WRITE,
-        FILE_SHARE_READ,
-        nullptr,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-    if (hFile != INVALID_HANDLE_VALUE) {
-        MINIDUMP_EXCEPTION_INFORMATION mei{};
-        mei.ThreadId = ::GetCurrentThreadId();
-        mei.ExceptionPointers = ex_info;
-        mei.ClientPointers = FALSE;
-
-        dumped = ::MiniDumpWriteDump(
-            ::GetCurrentProcess(),
+    const wchar_t* dumps_dir = liteshell::Logger::GetCachedCrashDumpsDirectory();
+    if (dumps_dir != nullptr && dumps_dir[0] != L'\0') {
+        wchar_t dump_path[1280]{};
+        const int path_len = ::swprintf_s(
+            dump_path,
+            L"%ls\\LiteShell.Watchdog_%04u%02u%02u_%02u%02u%02u_pid%lu_0x%08lX.dmp",
+            dumps_dir,
+            st.wYear,
+            st.wMonth,
+            st.wDay,
+            st.wHour,
+            st.wMinute,
+            st.wSecond,
             pid,
-            hFile,
-            static_cast<MINIDUMP_TYPE>(
-                MiniDumpNormal | MiniDumpWithHandleData | MiniDumpWithUnloadedModules),
-            (ex_info != nullptr) ? &mei : nullptr,
-            nullptr,
-            nullptr);
-        ::CloseHandle(hFile);
+            ex_code);
 
-        if (dumped == FALSE) {
-            std::error_code ec;
-            if (std::filesystem::file_size(dump_path, ec) == 0) {
-                std::filesystem::remove(dump_path, ec);
+        if (path_len > 0) {
+            HANDLE hFile = ::CreateFileW(
+                dump_path,
+                GENERIC_WRITE,
+                FILE_SHARE_READ,
+                nullptr,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                MINIDUMP_EXCEPTION_INFORMATION mei{};
+                mei.ThreadId = ::GetCurrentThreadId();
+                mei.ExceptionPointers = ex_info;
+                mei.ClientPointers = FALSE;
+
+                dumped = ::MiniDumpWriteDump(
+                    ::GetCurrentProcess(),
+                    pid,
+                    hFile,
+                    static_cast<MINIDUMP_TYPE>(
+                        MiniDumpNormal | MiniDumpWithHandleData | MiniDumpWithUnloadedModules),
+                    (ex_info != nullptr) ? &mei : nullptr,
+                    nullptr,
+                    nullptr);
+                ::CloseHandle(hFile);
+
+                if (dumped == FALSE) {
+                    WIN32_FILE_ATTRIBUTE_DATA fad{};
+                    if (::GetFileAttributesExW(dump_path, GetFileExInfoStandard, &fad) &&
+                        fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 0) {
+                        (void)::DeleteFileW(dump_path);
+                    }
+                }
             }
-        } else {
-            liteshell::Logger::PruneOldMiniDumps(dumps_dir_w, liteshell::kMaxRetainedMiniDumps);
         }
     }
 
@@ -686,6 +687,7 @@ int WINAPI wWinMain(
     const liteshell::ProcessPriorityNormalizationResult prio_norm =
         liteshell::EnsureNormalProcessSchedulingPriority();
     ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    liteshell::Logger::PrepareCrashDumpsDirectory(liteshell::kMaxRetainedMiniDumps);
     ::SetUnhandledExceptionFilter(&WatchdogUnhandledExceptionFilter);
 
     // 2. Parse CLI management switches (--install / --defer-directory-verbs / --uninstall / --restore-explorer / --no-launch / --switch-to-liteshell)
@@ -843,9 +845,11 @@ int WINAPI wWinMain(
     ShellInstaller::RemoveDesktopSwitchShortcutIfManaged();
     ShellInstaller::ApplyWin11ImeCompatibilityFallback();
 
-    // 5. Create Heartbeat Auto-Reset Event & Register Kernel Emergency Hotkeys
+    // 5. Create Heartbeat & Log-Level Sync Auto-Reset Events & Register Kernel Emergency Hotkeys
     HANDLE heartbeat_event =
         CreateEventSameUser(kernel_sec, FALSE, FALSE, liteshell::kHeartbeatEventName);
+    HANDLE log_level_sync_event =
+        CreateEventSameUser(kernel_sec, FALSE, FALSE, liteshell::kLogLevelSyncEventName);
 
     std::string restart_chord;
     std::string fallback_chord;
@@ -1008,10 +1012,22 @@ int WINAPI wWinMain(
         bool forced_kill_on_restart = false;
         bool forced_fallback_by_hotkey = false;
 
-        // Monitor Host process handle + Heartbeat event + Emergency Hotkey messages
+        // Monitor Host process handle + Heartbeat event + Log-Level Sync event + Emergency Hotkey messages
         while (true) {
-            HANDLE wait_handles[2] = {pi.hProcess, heartbeat_event};
-            const DWORD handle_count = (heartbeat_event != nullptr) ? 2u : 1u;
+            HANDLE wait_handles[3]{};
+            DWORD handle_count = 0;
+            const DWORD host_idx = handle_count++;
+            wait_handles[host_idx] = pi.hProcess;
+            DWORD hb_idx = WAIT_FAILED;
+            if (heartbeat_event != nullptr) {
+                hb_idx = handle_count++;
+                wait_handles[hb_idx] = heartbeat_event;
+            }
+            DWORD log_sync_idx = WAIT_FAILED;
+            if (log_level_sync_event != nullptr) {
+                log_sync_idx = handle_count++;
+                wait_handles[log_sync_idx] = log_level_sync_event;
+            }
 
             const DWORD wait_res = ::MsgWaitForMultipleObjectsEx(
                 handle_count,
@@ -1020,7 +1036,7 @@ int WINAPI wWinMain(
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE);
 
-            if (wait_res == WAIT_OBJECT_0) {
+            if (wait_res == WAIT_OBJECT_0 + host_idx) {
                 // LiteShell.Host.exe terminated; ensure LogonUI desktop switch is never blocked
                 signal_desktop_switch_failsafe();
                 // Drain any trailing WM_HOTKEY that arrived concurrently with Host exit so a
@@ -1031,13 +1047,34 @@ int WINAPI wWinMain(
                 break;
             }
 
+            if (log_sync_idx != WAIT_FAILED && wait_res == WAIT_OBJECT_0 + log_sync_idx) {
+                const auto prev_level = liteshell::Logger::Instance().GetLevel();
+                const auto disk_level = liteshell::Logger::ReadConfiguredLogLevelFromDisk();
+                if (!liteshell::Logger::Instance().HasEnvLevelOverride() &&
+                    disk_level != prev_level) {
+                    if (disk_level == liteshell::LogLevel::Off) {
+                        LS_LOG_INFO(
+                            "Watchdog",
+                            "Log level hot-synced: {} -> off",
+                            liteshell::LogLevelToString(prev_level));
+                        (void)liteshell::Logger::Instance().ApplyConfigLevel(disk_level);
+                    } else if (liteshell::Logger::Instance().ApplyConfigLevel(disk_level)) {
+                        LS_LOG_INFO(
+                            "Watchdog",
+                            "Log level hot-synced: {} -> {}",
+                            liteshell::LogLevelToString(prev_level),
+                            liteshell::LogLevelToString(disk_level));
+                    }
+                }
+            }
+
             const uint64_t now_ms = ::GetTickCount64();
             if (!desktop_switch_failsafe_signaled && (now_ms - launch_tick_ms) >= 3000ULL) {
                 signal_desktop_switch_failsafe();
                 desktop_switch_failsafe_signaled = true;
             }
 
-            if (heartbeat_event != nullptr && wait_res == WAIT_OBJECT_0 + 1) {
+            if (hb_idx != WAIT_FAILED && wait_res == WAIT_OBJECT_0 + hb_idx) {
                 // Received 2000ms heartbeat signal from LiteShell.Host.exe main UI thread
                 last_heartbeat_tick_ms = now_ms;
                 if (hung_warning_logged) {
@@ -1202,6 +1239,9 @@ int WINAPI wWinMain(
 
     if (heartbeat_event != nullptr) {
         ::CloseHandle(heartbeat_event);
+    }
+    if (log_level_sync_event != nullptr) {
+        ::CloseHandle(log_level_sync_event);
     }
 
     if (watchdog_mutex != nullptr) {

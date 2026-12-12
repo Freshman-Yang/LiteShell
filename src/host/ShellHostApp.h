@@ -114,6 +114,7 @@ private:
         BOOLEAN timer_or_wait_fired) noexcept;
 
     void SignalHeartbeat() noexcept;
+    void SignalWatchdogLogLevelSync() noexcept;
     void ScheduleDwmBackdropReapply(UINT delay_ms = kDwmBackdropReapplyDebounceMs) noexcept;
     void ScheduleGpuHardwareUpgradeCheck(bool reset_retry_budget, UINT delay_ms = kGpuHardwareUpgradeInitialMs) noexcept;
     void OnGpuDeviceLostRecovered() noexcept;
@@ -191,6 +192,7 @@ private:
     // Hidden host control window, heartbeat event & WTS session notification
     os::Win32Window host_control_window_;
     HANDLE heartbeat_event_{nullptr};
+    HANDLE log_level_sync_event_{nullptr};
     HANDLE shell_ready_event_{nullptr};
     bool wts_registered_{false};
 

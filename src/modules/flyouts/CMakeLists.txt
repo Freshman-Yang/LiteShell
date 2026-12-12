@@ -40,6 +40,8 @@ add_library(LiteShell.Module.Flyouts STATIC
     OpenWithDialogWindow.cpp
     SettingsDialogWindow.h
     SettingsDialogWindow.cpp
+    DiagnosticBundleExporter.h
+    DiagnosticBundleExporter.cpp
     UpdateService.h
     UpdateService.cpp
 )

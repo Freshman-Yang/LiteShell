@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "os/window/ShellHooks.h"
+#include "common/Logger.h"
 
 namespace liteshell::os {
 
@@ -1352,6 +1353,12 @@ void ShellHooks::RemoveEventObserver(ObserverId id) noexcept {
 }
 
 void ShellHooks::EmitEvent(const ShellWindowEvent& ev) noexcept {
+    static LogRateLimiter slow_hook_limiter(3, 15000);
+    constexpr double kSlowShellHookThresholdMs = 100.0;
+    const bool measure = Logger::Instance().IsEnabled(LogLevel::Warn);
+    const int64_t start_qpc = measure ? Logger::NowQpcTicks() : 0;
+    const size_t observer_count = observers_.size();
+
     if (callback_) {
         try {
             callback_(ev);
@@ -1368,6 +1375,23 @@ void ShellHooks::EmitEvent(const ShellWindowEvent& ev) noexcept {
             try {
                 entry.callback(ev);
             } catch (...) {
+            }
+        }
+    }
+
+    if (measure && !Logger::IsSlowOpSuppressed()) {
+        const double elapsed_ms = Logger::QpcElapsedMs(start_qpc, Logger::NowQpcTicks());
+        if (elapsed_ms >= kSlowShellHookThresholdMs) {
+            uint32_t suppressed = 0;
+            if (slow_hook_limiter.Allow(suppressed)) {
+                LS_LOG_WARN(
+                    "Perf",
+                    "Slow ShellHooks dispatch: type={} hwnd=0x{:X} observers={} elapsed={:.1f}ms (suppressed={})",
+                    static_cast<unsigned int>(ev.type),
+                    reinterpret_cast<uintptr_t>(ev.hwnd),
+                    observer_count,
+                    elapsed_ms,
+                    suppressed);
             }
         }
     }

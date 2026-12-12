@@ -62,9 +62,6 @@ LONG WINAPI HostUnhandledExceptionFilter(EXCEPTION_POINTERS* ex_info) noexcept {
     // using Host's own UIAccess=1 token without touching the heap before writing crash artifacts.
     (void)liteshell::workspace_recovery::RestoreHostHiddenWindowsNoAlloc();
 
-    const std::wstring dumps_dir_w = liteshell::Logger::EnsureDumpsDirectory();
-    const std::filesystem::path dumps_dir(dumps_dir_w);
-
     SYSTEMTIME st{};
     ::GetLocalTime(&st);
     const DWORD pid = ::GetCurrentProcessId();
@@ -72,72 +69,77 @@ LONG WINAPI HostUnhandledExceptionFilter(EXCEPTION_POINTERS* ex_info) noexcept {
                               ? ex_info->ExceptionRecord->ExceptionCode
                               : 0xC0000005u;
 
-    wchar_t file_name[128]{};
-    ::swprintf_s(
-        file_name,
-        L"LiteShell.Host_%04u%02u%02u_%02u%02u%02u_pid%lu_0x%08lX.dmp",
-        st.wYear,
-        st.wMonth,
-        st.wDay,
-        st.wHour,
-        st.wMinute,
-        st.wSecond,
-        pid,
-        ex_code);
-
-    const std::filesystem::path dump_path = dumps_dir / file_name;
     BOOL dumped = FALSE;
-    HANDLE hFile = ::CreateFileW(
-        dump_path.c_str(),
-        GENERIC_WRITE,
-        FILE_SHARE_READ,
-        nullptr,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
+    const wchar_t* dumps_dir = liteshell::Logger::GetCachedCrashDumpsDirectory();
+    if (dumps_dir != nullptr && dumps_dir[0] != L'\0') {
+        wchar_t dump_path[1280]{};
+        const int path_len = ::swprintf_s(
+            dump_path,
+            L"%ls\\LiteShell.Host_%04u%02u%02u_%02u%02u%02u_pid%lu_0x%08lX.dmp",
+            dumps_dir,
+            st.wYear,
+            st.wMonth,
+            st.wDay,
+            st.wHour,
+            st.wMinute,
+            st.wSecond,
+            pid,
+            ex_code);
 
-    if (hFile != INVALID_HANDLE_VALUE) {
-        HMODULE hDbgHelp = ::LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (hDbgHelp != nullptr) {
-            using MiniDumpWriteDumpFn = BOOL(WINAPI*)(
-                HANDLE,
-                DWORD,
-                HANDLE,
-                MINIDUMP_TYPE,
-                PMINIDUMP_EXCEPTION_INFORMATION,
-                PMINIDUMP_USER_STREAM_INFORMATION,
-                PMINIDUMP_CALLBACK_INFORMATION);
+        if (path_len > 0) {
+            HANDLE hFile = ::CreateFileW(
+                dump_path,
+                GENERIC_WRITE,
+                FILE_SHARE_READ,
+                nullptr,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr);
 
-            const auto write_dump = reinterpret_cast<MiniDumpWriteDumpFn>(
-                ::GetProcAddress(hDbgHelp, "MiniDumpWriteDump"));
-            if (write_dump != nullptr) {
-                MINIDUMP_EXCEPTION_INFORMATION mei{};
-                mei.ThreadId = ::GetCurrentThreadId();
-                mei.ExceptionPointers = ex_info;
-                mei.ClientPointers = FALSE;
+            if (hFile != INVALID_HANDLE_VALUE) {
+                HMODULE hDbgHelp =
+                    ::LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+                if (hDbgHelp != nullptr) {
+                    using MiniDumpWriteDumpFn = BOOL(WINAPI*)(
+                        HANDLE,
+                        DWORD,
+                        HANDLE,
+                        MINIDUMP_TYPE,
+                        PMINIDUMP_EXCEPTION_INFORMATION,
+                        PMINIDUMP_USER_STREAM_INFORMATION,
+                        PMINIDUMP_CALLBACK_INFORMATION);
 
-                dumped = write_dump(
-                    ::GetCurrentProcess(),
-                    pid,
-                    hFile,
-                    static_cast<MINIDUMP_TYPE>(
-                        MiniDumpWithDataSegs | MiniDumpWithHandleData |
-                        MiniDumpWithUnloadedModules | MiniDumpWithThreadInfo),
-                    (ex_info != nullptr) ? &mei : nullptr,
-                    nullptr,
-                    nullptr);
+                    const auto write_dump = reinterpret_cast<MiniDumpWriteDumpFn>(
+                        ::GetProcAddress(hDbgHelp, "MiniDumpWriteDump"));
+                    if (write_dump != nullptr) {
+                        MINIDUMP_EXCEPTION_INFORMATION mei{};
+                        mei.ThreadId = ::GetCurrentThreadId();
+                        mei.ExceptionPointers = ex_info;
+                        mei.ClientPointers = FALSE;
+
+                        dumped = write_dump(
+                            ::GetCurrentProcess(),
+                            pid,
+                            hFile,
+                            static_cast<MINIDUMP_TYPE>(
+                                MiniDumpWithDataSegs | MiniDumpWithHandleData |
+                                MiniDumpWithUnloadedModules | MiniDumpWithThreadInfo),
+                            (ex_info != nullptr) ? &mei : nullptr,
+                            nullptr,
+                            nullptr);
+                    }
+                    ::FreeLibrary(hDbgHelp);
+                }
+                ::CloseHandle(hFile);
+
+                if (dumped == FALSE) {
+                    WIN32_FILE_ATTRIBUTE_DATA fad{};
+                    if (::GetFileAttributesExW(dump_path, GetFileExInfoStandard, &fad) &&
+                        fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 0) {
+                        (void)::DeleteFileW(dump_path);
+                    }
+                }
             }
-            ::FreeLibrary(hDbgHelp);
-        }
-        ::CloseHandle(hFile);
-
-        if (dumped == FALSE) {
-            std::error_code ec;
-            if (std::filesystem::file_size(dump_path, ec) == 0) {
-                std::filesystem::remove(dump_path, ec);
-            }
-        } else {
-            liteshell::Logger::PruneOldMiniDumps(dumps_dir_w, liteshell::kMaxRetainedMiniDumps);
         }
     }
 
@@ -925,6 +927,7 @@ int WINAPI wWinMain(
     // 2. Enable Per-Monitor DPI Awareness V2 & Crash MiniDump handler
     ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    liteshell::Logger::PrepareCrashDumpsDirectory(liteshell::kMaxRetainedMiniDumps);
     ::SetUnhandledExceptionFilter(&HostUnhandledExceptionFilter);
 
     // 3. Parse CLI arguments

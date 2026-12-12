@@ -347,6 +347,22 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
     }
     SignalHeartbeat();
 
+    // Open or create the Watchdog log-level sync auto-reset event (Same-User + Medium-IL ACL)
+    PSECURITY_DESCRIPTOR ls_sd = nullptr;
+    if (BuildSameUserSecurityDescriptor(&ls_sd, true)) {
+        SECURITY_ATTRIBUTES ls_sa{sizeof(SECURITY_ATTRIBUTES), ls_sd, FALSE};
+        log_level_sync_event_ = ::CreateEventW(&ls_sa, FALSE, FALSE, kLogLevelSyncEventName);
+        ::LocalFree(ls_sd);
+    }
+    if (log_level_sync_event_ == nullptr && BuildSameUserSecurityDescriptor(&ls_sd, false)) {
+        SECURITY_ATTRIBUTES ls_sa{sizeof(SECURITY_ATTRIBUTES), ls_sd, FALSE};
+        log_level_sync_event_ = ::CreateEventW(&ls_sa, FALSE, FALSE, kLogLevelSyncEventName);
+        ::LocalFree(ls_sd);
+    }
+    if (log_level_sync_event_ == nullptr) {
+        log_level_sync_event_ = ::CreateEventW(nullptr, FALSE, FALSE, kLogLevelSyncEventName);
+    }
+
     // 2. Initialize L2 Core Services
     const uint64_t init_start_ms = Logger::NowTickMs();
     if (!event_bus_.BindMainThread()) {
@@ -364,9 +380,7 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
     I18n::SetLanguageByCode(initial_general_cfg.language);
     {
         const LogLevel cfg_level = ParseLogLevel(initial_general_cfg.log_level);
-        if (Logger::Instance().GetLevel() != cfg_level) {
-            Logger::Instance().SetLevel(cfg_level);
-        }
+        (void)Logger::Instance().ApplyConfigLevel(cfg_level);
     }
 
     if (!theme_manager_.Initialize(&config_center_, &event_bus_, true, &thread_pool_)) {
@@ -661,6 +675,24 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
 }
 
 uint32_t ShellHostApp::RunMessageLoop() {
+    static LogRateLimiter slow_msg_limiter(3, 15000);
+    constexpr double kSlowUiDispatchThresholdMs = 100.0;
+
+    auto is_expected_modal_msg = [](UINT m) noexcept -> bool {
+        switch (m) {
+            case WM_SYSCOMMAND:
+            case WM_NCLBUTTONDOWN:
+            case WM_NCRBUTTONDOWN:
+            case WM_NCLBUTTONDBLCLK:
+            case WM_ENTERSIZEMOVE:
+            case WM_ENTERMENULOOP:
+            case WM_CONTEXTMENU:
+                return true;
+            default:
+                return false;
+        }
+    };
+
     MSG msg{};
     while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
         // Notify InputHookThread when mouse click or wheel occurs while Win key may be held
@@ -672,8 +704,29 @@ uint32_t ShellHostApp::RunMessageLoop() {
             input_hook_.NotifyMouseOrPointerActivity();
         }
 
+        const bool measure =
+            Logger::Instance().IsEnabled(LogLevel::Warn) && !is_expected_modal_msg(msg.message);
+        const int64_t dispatch_start_qpc = measure ? Logger::NowQpcTicks() : 0;
+
         ::TranslateMessage(&msg);
         ::DispatchMessageW(&msg);
+
+        if (measure && !Logger::IsSlowOpSuppressed()) {
+            const double elapsed_ms =
+                Logger::QpcElapsedMs(dispatch_start_qpc, Logger::NowQpcTicks());
+            if (elapsed_ms >= kSlowUiDispatchThresholdMs) {
+                uint32_t suppressed = 0;
+                if (slow_msg_limiter.Allow(suppressed)) {
+                    LS_LOG_WARN(
+                        "Perf",
+                        "Slow UI message dispatch: msg=0x{:04X} hwnd=0x{:X} elapsed={:.1f}ms (suppressed={})",
+                        static_cast<unsigned int>(msg.message),
+                        reinterpret_cast<uintptr_t>(msg.hwnd),
+                        elapsed_ms,
+                        suppressed);
+                }
+            }
+        }
     }
 
     if (msg.message == WM_QUIT && msg.wParam != 0) {
@@ -791,6 +844,10 @@ void ShellHostApp::Shutdown() noexcept {
     if (heartbeat_event_ != nullptr) {
         ::CloseHandle(heartbeat_event_);
         heartbeat_event_ = nullptr;
+    }
+    if (log_level_sync_event_ != nullptr) {
+        ::CloseHandle(log_level_sync_event_);
+        log_level_sync_event_ = nullptr;
     }
 
     lifecycle_active_ = false;
@@ -1249,6 +1306,12 @@ void ShellHostApp::SignalHeartbeat() noexcept {
     }
 }
 
+void ShellHostApp::SignalWatchdogLogLevelSync() noexcept {
+    if (log_level_sync_event_ != nullptr) {
+        ::SetEvent(log_level_sync_event_);
+    }
+}
+
 void ShellHostApp::ScheduleDwmBackdropReapply(UINT delay_ms) noexcept {
     const HWND hwnd = host_control_window_.GetHwnd();
     if (hwnd != nullptr && ::IsWindow(hwnd)) {
@@ -1386,12 +1449,11 @@ void ShellHostApp::OnConfigReloaded(ConfigReloadDomain domain_mask) {
 
         const LogLevel prev_level = Logger::Instance().GetLevel();
         const LogLevel next_level = ParseLogLevel(app_cfg.general.log_level);
-        if (next_level != prev_level) {
+        if (!Logger::Instance().HasEnvLevelOverride() && next_level != prev_level) {
             if (next_level == LogLevel::Off) {
                 LS_LOG_INFO("Host", "Log level updated: {} -> off", LogLevelToString(prev_level));
-                Logger::Instance().SetLevel(next_level);
-            } else {
-                Logger::Instance().SetLevel(next_level);
+                (void)Logger::Instance().ApplyConfigLevel(next_level);
+            } else if (Logger::Instance().ApplyConfigLevel(next_level)) {
                 LS_LOG_INFO(
                     "Host",
                     "Log level updated: {} -> {}",
@@ -1399,6 +1461,7 @@ void ShellHostApp::OnConfigReloaded(ConfigReloadDomain domain_mask) {
                     LogLevelToString(next_level));
             }
         }
+        SignalWatchdogLogLevelSync();
 
         const auto vis_mode = os::ParseTaskbarVisibilityMode(app_cfg.taskbar.visibility_mode);
         work_area_mgr_.SetVisibilityMode(

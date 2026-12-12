@@ -189,6 +189,7 @@ private:
     bool clip_pushed_in_draw_{false};
     bool first_present_after_resize_{true};
     bool full_surface_dirty_{true};
+    int64_t frame_begin_qpc_{0};
     std::vector<RECT> dirty_rects_px_;
     PendingSnapshotCapture* pending_capture_{nullptr};
     PendingRawBgraCapture* pending_raw_capture_{nullptr};

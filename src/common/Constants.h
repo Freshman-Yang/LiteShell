@@ -49,6 +49,9 @@ inline constexpr uint32_t kMaxIpcPipeInstances = 8;
 // Auto-reset event signaled every 2000ms by Host.exe main UI thread for Watchdog liveness probing.
 inline constexpr wchar_t kHeartbeatEventName[] = L"Local\\LiteShell_Host_Heartbeat_Event";
 
+// Auto-reset event signaled by Host.exe when config.toml updates log_level so Watchdog hot-syncs.
+inline constexpr wchar_t kLogLevelSyncEventName[] = L"Local\\LiteShell_LogLevel_Sync_Event";
+
 // Global input injection signature ("LSHL_INP") written into KEYBDINPUT::dwExtraInfo
 // when InputHookThread injects dummy 0xFF key or Clipboard injects Ctrl+V, preventing WH_KEYBOARD_LL self-loop.
 inline constexpr ULONG_PTR kInputInjectionSignature = static_cast<ULONG_PTR>(0x4C53484C5F494E50ULL);
@@ -81,6 +84,7 @@ inline constexpr size_t kMaxRetainedMiniDumps = 10;
 inline constexpr uint64_t kMaxRecoveryLogBytes = 1024ULL * 1024ULL; // 1 MB (legacy alias)
 inline constexpr uint64_t kMaxHostLogBytes = 1024ULL * 1024ULL;     // 1 MB (+ 1 MB .old)
 inline constexpr uint64_t kMaxWatchdogLogBytes = 512ULL * 1024ULL;  // 512 KB (+ 512 KB .old)
+inline constexpr uint64_t kMaxWorkerLogBytes = 2ULL * 1024ULL * 1024ULL; // 2 MB (+ 2 MB .old)
 
 // ============================================================================
 // Command-Line Switch Constants
@@ -122,6 +126,7 @@ inline constexpr wchar_t kLogsSubDirName[] = L"logs";
 inline constexpr wchar_t kDumpsSubDirName[] = L"logs\\dumps";
 inline constexpr wchar_t kHostLogFileName[] = L"host.log";
 inline constexpr wchar_t kWatchdogLogFileName[] = L"watchdog.log";
+inline constexpr wchar_t kWorkerLogFileName[] = L"worker.log";
 
 inline constexpr wchar_t kConfigTomlFileName[] = L"config.toml";
 inline constexpr wchar_t kThemeTomlFileName[] = L"theme.toml";
@@ -181,10 +186,13 @@ using ::liteshell::kLiteShellParentSubKey;
 using ::liteshell::kLiteShellStartupAuthLuidValue;
 using ::liteshell::kLiteShellVolatileLeafName;
 using ::liteshell::kLiteShellVolatileSessionSubKey;
+using ::liteshell::kLogLevelSyncEventName;
 using ::liteshell::kMaxIpcCommandChars;
 using ::liteshell::kMaxIpcPipeInstances;
 using ::liteshell::kMaxRecoveryLogBytes;
 using ::liteshell::kMaxRetainedMiniDumps;
+using ::liteshell::kMaxWorkerLogBytes;
+using ::liteshell::kWorkerLogFileName;
 using ::liteshell::kSecondaryTaskbarWindowClass;
 using ::liteshell::kSystemTrayWindowClass;
 using ::liteshell::kTrayNotifyWindowClass;

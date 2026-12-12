@@ -337,6 +337,7 @@ private:
     void OpenConfigFolderInFileManager();
     void OpenLogsFolderInFileManager();
     void ClearLogsAndDumpsWithToast();
+    void ExportDiagnosticBundleWithToast();
     void ExecuteConfirmedRestoreDefaults();
     void RequestHostRestart();
     void ExecuteConfirmedUninstall();
