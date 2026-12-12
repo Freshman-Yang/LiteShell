@@ -112,6 +112,30 @@ BOOL CALLBACK CheckUwpFrameChildProc(HWND child_hwnd, LPARAM lparam) noexcept {
     return TRUE;
 }
 
+[[nodiscard]] bool IsIgnoredFloatingOverlayWindow(HWND hwnd, LONG_PTR ex_style) noexcept {
+    if ((ex_style & WS_EX_APPWINDOW) != 0) {
+        return false;
+    }
+    const bool is_tool_window = (ex_style & WS_EX_TOOLWINDOW) != 0;
+    const bool is_no_activate = (ex_style & WS_EX_NOACTIVATE) != 0;
+    const bool is_transparent = (ex_style & WS_EX_TRANSPARENT) != 0;
+    if ((is_tool_window && (is_transparent || is_no_activate)) ||
+        (is_no_activate && is_transparent)) {
+        return true;
+    }
+    // Reject UpdateLayeredWindow per-pixel alpha tool overlays (e.g. unlocked
+    // desktop lyrics / widgets / OSDs) that emit EVENT_OBJECT_LOCATIONCHANGE on
+    // every animation frame even without WS_EX_TRANSPARENT / WS_EX_NOACTIVATE.
+    if (is_tool_window && (ex_style & WS_EX_LAYERED) != 0) {
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (::GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &flags) == FALSE) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void ClampMisplacedOpenWithDialog(HWND hwnd) noexcept {
     if (hwnd == nullptr || !::IsWindow(hwnd)) {
         return;
@@ -1139,6 +1163,15 @@ void CALLBACK ShellHooks::WinEventProc(
         if ((::GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD) != 0 ||
             ::GetAncestor(hwnd, GA_ROOT) != hwnd) {
             return;
+        }
+        // Fast-reject high-frequency location/title updates from third-party
+        // non-interactive floating overlays (e.g. desktop lyrics, OSDs, tooltips)
+        // before taking g_active_instances_mutex, clamping, or arming coalesced timers.
+        if (event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_OBJECT_NAMECHANGE) {
+            const LONG_PTR ex_style = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (IsIgnoredFloatingOverlayWindow(hwnd, ex_style)) {
+                return;
+            }
         }
         // Fast-reject own-process shell chrome / flyout / tool windows while allowing
         // real in-process app windows (e.g., FileExplorerWindow with WS_EX_APPWINDOW)
