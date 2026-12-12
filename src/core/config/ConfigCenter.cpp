@@ -49,6 +49,9 @@ multi_monitor_filter = "all_monitors"           # 多屏任务栏图标范围: "
 touch_keyboard_icon = "auto"                    # 触摸键盘图标显示策略: "auto" (仅无物理键盘时) | "always" (始终) | "never" (从不)
 show_task_view_button = true                    # 在任务栏显示 Win11 风格任务视图(虚拟桌面)按钮
 enable_alt_tab_switcher = true                  # 启用 LiteShell 自定义 Alt+Tab 窗口切换器
+show_clock_seconds = false                      # 在展开/全高任务栏时钟中显示秒数 (半高折叠态固定仅显示时分)
+clock_date_format = "yyyy/MM/dd"                # 任务栏日期格式: "yyyy/MM/dd" | "yyyy-MM-dd" | "yyyy.MM.dd" | "yy/MM/dd" | "MM/dd/yyyy" | "MM/dd" | "MM/dd_weekday"
+clock_date_pad_zero = true                      # 任务栏日期的月和日个位数时是否补零 (如 03/05 vs 3/5)
 
 [start_menu]
 grid_columns = 6                                # 固定项网格列数 (锁定 6)
@@ -1456,6 +1459,10 @@ std::string ConfigCenter::LoadDefaultTemplateContent(
                 replace_toml_value(content, "[taskbar]", "show_task_view_button",
                     (*show_tv != 0u) ? "true" : "false");
             }
+            if (const auto show_sec = query_hkcu_dword(kAdvSubKey, L"ShowSecondsInSystemClock"); show_sec.has_value()) {
+                replace_toml_value(content, "[taskbar]", "show_clock_seconds",
+                    (*show_sec != 0u) ? "true" : "false");
+            }
 
             // 4. Calendar first day of week
             if (const auto first_dow = query_hkcu_sz(L"Control Panel\\International", L"iFirstDayOfWeek");
@@ -1836,6 +1843,24 @@ bool ConfigCenter::ParseConfigTomlFile(
                 *tb, "show_task_view_button", cfg.taskbar.show_task_view_button, issue);
             cfg.taskbar.enable_alt_tab_switcher = ReadBoolField(
                 *tb, "enable_alt_tab_switcher", cfg.taskbar.enable_alt_tab_switcher, issue);
+            cfg.taskbar.show_clock_seconds = ReadBoolField(
+                *tb, "show_clock_seconds", cfg.taskbar.show_clock_seconds, issue);
+            cfg.taskbar.clock_date_format = ReadEnumField(
+                *tb,
+                "clock_date_format",
+                cfg.taskbar.clock_date_format,
+                {
+                    "yyyy/MM/dd",
+                    "yyyy-MM-dd",
+                    "yyyy.MM.dd",
+                    "yy/MM/dd",
+                    "MM/dd/yyyy",
+                    "MM/dd",
+                    "MM/dd_weekday",
+                },
+                issue);
+            cfg.taskbar.clock_date_pad_zero = ReadBoolField(
+                *tb, "clock_date_pad_zero", cfg.taskbar.clock_date_pad_zero, issue);
         } else {
             issue.Record(tb_node, "'[taskbar]' must be a table");
         }
@@ -3224,7 +3249,10 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         "multi_monitor_filter = \"{}\"\n"
         "touch_keyboard_icon = \"{}\"\n"
         "show_task_view_button = {}\n"
-        "enable_alt_tab_switcher = {}\n\n"
+        "enable_alt_tab_switcher = {}\n"
+        "show_clock_seconds = {}\n"
+        "clock_date_format = \"{}\"\n"
+        "clock_date_pad_zero = {}\n\n"
         "[start_menu]\n"
         "grid_columns = {}\n"
         "grid_rows = {}\n"
@@ -3302,6 +3330,9 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         EscapeTomlString(cfg.taskbar.touch_keyboard_icon),
         cfg.taskbar.show_task_view_button,
         cfg.taskbar.enable_alt_tab_switcher,
+        cfg.taskbar.show_clock_seconds,
+        EscapeTomlString(cfg.taskbar.clock_date_format),
+        cfg.taskbar.clock_date_pad_zero,
         cfg.start_menu.grid_columns,
         cfg.start_menu.grid_rows,
         cfg.start_menu.hide_user_avatar,

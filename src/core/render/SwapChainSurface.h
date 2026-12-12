@@ -70,6 +70,18 @@ public:
         return target_bitmap_.Get();
     }
 
+    [[nodiscard]] bool IsUsingDComp() const noexcept {
+        return using_dcomp_;
+    }
+
+    [[nodiscard]] IDCompositionVisual* GetDCompVisual() const noexcept {
+        return dcomp_visual_.Get();
+    }
+
+    [[nodiscard]] uint64_t GetBoundDeviceGenerationId() const noexcept {
+        return bound_generation_id_;
+    }
+
     // ------------------------------------------------------------------------
     // Resize, DPI Updates & Device Lost Recreation
     // ------------------------------------------------------------------------

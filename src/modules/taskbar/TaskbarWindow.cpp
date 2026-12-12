@@ -341,6 +341,9 @@ bool TaskbarWindow::Initialize(
     visibility_mode_ = ToOsVisibilityMode(config.visibility_mode);
     center_aligned_ = (config.alignment != "left");
     show_task_view_button_ = config.show_task_view_button;
+    show_clock_seconds_ = config.show_clock_seconds;
+    clock_date_format_ = config.clock_date_format;
+    clock_date_pad_zero_ = config.clock_date_pad_zero;
     filter_current_monitor_only_ = (config.multi_monitor_filter == "current_monitor_only");
     full_height_dip_ = static_cast<float>((std::max)(36, config.height_dip));
     half_height_dip_ = static_cast<float>((std::max)(20, config.half_hidden_height_dip));
@@ -408,6 +411,11 @@ bool TaskbarWindow::Initialize(
         GetHwnd(),
         monitor_info_.handle,
         monitor_info_.is_primary);
+    status_strip_->SetClockDisplayOptions(
+        show_clock_seconds_,
+        clock_date_format_,
+        clock_date_pad_zero_,
+        false);
     status_strip_->SetPreferredWidthChangedCallback([this]() {
         if (IsValid() && !is_fullscreen_retreated_) {
             UpdateWindowBoundsForState(false);
@@ -498,6 +506,7 @@ void TaskbarWindow::Shutdown() noexcept {
     status_strip_.reset();
     status_area_widget_.reset();
     root_widget_.reset();
+    ReleaseClockOverlayResources();
     surface_.Shutdown();
 
     Destroy();
@@ -576,6 +585,9 @@ void TaskbarWindow::ApplyTaskbarConfig(const core::TaskbarConfig& config) {
     visibility_mode_ = ToOsVisibilityMode(config.visibility_mode);
     center_aligned_ = (config.alignment != "left");
     show_task_view_button_ = config.show_task_view_button;
+    show_clock_seconds_ = config.show_clock_seconds;
+    clock_date_format_ = config.clock_date_format;
+    clock_date_pad_zero_ = config.clock_date_pad_zero;
     filter_current_monitor_only_ = (config.multi_monitor_filter == "current_monitor_only");
     full_height_dip_ = static_cast<float>((std::max)(36, config.height_dip));
     half_height_dip_ = static_cast<float>((std::max)(20, config.half_hidden_height_dip));
@@ -586,7 +598,12 @@ void TaskbarWindow::ApplyTaskbarConfig(const core::TaskbarConfig& config) {
         app_strip_->SetShowTaskViewButton(show_task_view_button_);
     }
     if (status_strip_) {
-        status_strip_->RefreshClockText();
+        status_strip_->SetClockDisplayOptions(
+        show_clock_seconds_,
+        clock_date_format_,
+        clock_date_pad_zero_,
+        false);
+        (void)status_strip_->RefreshClockText(false);
         (void)status_strip_->RefreshImeState(false);
     }
 
@@ -605,9 +622,14 @@ void TaskbarWindow::ApplyTaskbarConfig(const core::TaskbarConfig& config) {
         }
     }
 
+    if (!show_clock_seconds_) {
+        ReleaseClockOverlayResources();
+    }
+
     RefreshAppGroups();
     EvaluatePinOpenStateMachine();
     UpdateWindowBoundsForState(false);
+    ArmMinuteAlignedClockTimer();
     PaintTaskbarFrame();
 }
 
@@ -661,6 +683,7 @@ void TaskbarWindow::ApplyThemeAndMaterial() {
 }
 
 void TaskbarWindow::OnDeviceLostRecovered() {
+    ReleaseClockOverlayResources();
     if (surface_.RecreateSurfaceResources()) {
         widget_host_.InvalidateAll();
         PaintTaskbarFrame();
@@ -704,11 +727,24 @@ void TaskbarWindow::AttachStatusAreaWidget(const ui::Widget::Ptr& status_widget)
     PaintTaskbarFrame();
 }
 
+bool TaskbarWindow::IsPerSecondClockActive() const noexcept {
+    if (!show_clock_seconds_ || is_fullscreen_retreated_ || is_display_off_) {
+        return false;
+    }
+    if (!is_expanded_ &&
+        (visibility_mode_ == os::TaskbarVisibilityMode::AutoHide ||
+         visibility_mode_ == os::TaskbarVisibilityMode::HalfHidden)) {
+        return false;
+    }
+    return true;
+}
+
 void TaskbarWindow::ArmMinuteAlignedClockTimer() noexcept {
     if (!IsValid() || is_fullscreen_retreated_ || is_display_off_) {
         return;
     }
-    const uint32_t delay_ms = StatusAreaStripView::ComputeMsUntilNextMinuteBoundary();
+    const uint32_t delay_ms =
+        StatusAreaStripView::ComputeMsUntilNextClockTick(IsPerSecondClockActive());
     ::SetTimer(GetHwnd(), kTimerIdClockMinuteAlign, delay_ms, nullptr);
 }
 
@@ -1031,6 +1067,10 @@ void TaskbarWindow::ExpandTaskbarOverlay() {
     // Expand full 48 DIP taskbar as top-level overlay WITHOUT recalculating SPI_SETWORKAREA!
     // Apply target HWND geometry immediately so rapid clicks never desync between HWND and widget coordinates.
     UpdateWindowBoundsForState(false);
+    if (status_strip_) {
+        (void)status_strip_->RefreshClockText(false);
+    }
+    ArmMinuteAlignedClockTimer();
     PaintTaskbarFrame();
 }
 
@@ -1070,6 +1110,7 @@ void TaskbarWindow::CollapseTaskbarIfAllowed() {
     pill_handle_width_dip_ = kPillHandleWidthNormalDip;
     SyncAutoHideEdgePollTimer();
     UpdateWindowBoundsForState(true);
+    ArmMinuteAlignedClockTimer();
     PaintTaskbarFrame();
 }
 
@@ -1256,6 +1297,254 @@ void TaskbarWindow::RequestCoalescedPaint() {
     StartOrStopFrameTimer();
 }
 
+bool TaskbarWindow::CanUseClockOverlay() const noexcept {
+    if (!IsPerSecondClockActive() || !IsValid() || !status_strip_ || !ctx_.renderEngine ||
+        !ctx_.brushFontCache) {
+        return false;
+    }
+    if (!surface_.IsUsingDComp() || surface_.GetDCompVisual() == nullptr) {
+        return false;
+    }
+    if (ctx_.renderEngine->GetDCompDesktopDevice() == nullptr) {
+        return false;
+    }
+    return !status_strip_->GetClockLocalRectDip().IsEmpty();
+}
+
+void TaskbarWindow::HideClockOverlay() noexcept {
+    if (clock_overlay_attached_ && clock_overlay_parent_visual_ && clock_overlay_visual_) {
+        (void)clock_overlay_parent_visual_->RemoveVisual(clock_overlay_visual_.Get());
+        clock_overlay_attached_ = false;
+        if (ctx_.renderEngine) {
+            if (IDCompositionDesktopDevice* dcomp = ctx_.renderEngine->GetDCompDesktopDevice()) {
+                (void)dcomp->Commit();
+            }
+        }
+    }
+}
+
+void TaskbarWindow::ReleaseClockOverlayResources() noexcept {
+    const bool same_generation =
+        ctx_.renderEngine != nullptr &&
+        clock_overlay_generation_id_ != 0 &&
+        clock_overlay_generation_id_ == ctx_.renderEngine->GetDeviceGenerationId();
+    if (same_generation &&
+        clock_overlay_attached_ &&
+        clock_overlay_parent_visual_ &&
+        clock_overlay_visual_) {
+        (void)clock_overlay_parent_visual_->RemoveVisual(clock_overlay_visual_.Get());
+        if (IDCompositionDesktopDevice* dcomp = ctx_.renderEngine->GetDCompDesktopDevice()) {
+            (void)dcomp->Commit();
+        }
+    }
+    clock_overlay_attached_ = false;
+    clock_overlay_surface_.Reset();
+    clock_overlay_visual_.Reset();
+    clock_overlay_parent_visual_.Reset();
+    clock_overlay_generation_id_ = 0;
+    clock_overlay_width_px_ = 0;
+    clock_overlay_height_px_ = 0;
+    clock_overlay_offset_x_px_ = INT32_MIN;
+    clock_overlay_offset_y_px_ = INT32_MIN;
+    clock_overlay_dpi_ = 0;
+    clock_overlay_painted_epoch_ = 0;
+    clock_overlay_painted_color_ = {};
+    clock_overlay_painted_compact_ = false;
+}
+
+bool TaskbarWindow::SyncAndPaintClockOverlay(bool force_repaint) {
+    if (!CanUseClockOverlay()) {
+        HideClockOverlay();
+        if (status_strip_) {
+            status_strip_->SetExternalClockOverlayActive(false);
+        }
+        return false;
+    }
+
+    IDCompositionDesktopDevice* dcomp = ctx_.renderEngine->GetDCompDesktopDevice();
+    IDCompositionVisual* root_visual = surface_.GetDCompVisual();
+    const uint64_t cur_gen = surface_.GetBoundDeviceGenerationId();
+    if (dcomp == nullptr || root_visual == nullptr) {
+        if (status_strip_) {
+            status_strip_->SetExternalClockOverlayActive(false);
+        }
+        return false;
+    }
+
+    if (clock_overlay_generation_id_ != cur_gen ||
+        clock_overlay_parent_visual_.Get() != root_visual) {
+        ReleaseClockOverlayResources();
+        clock_overlay_generation_id_ = cur_gen;
+        clock_overlay_parent_visual_ = root_visual;
+    }
+
+    const RectF strip_bounds = status_strip_->GetBounds();
+    const RectF clock_local = status_strip_->GetClockLocalRectDip();
+    const RectF clock_win_dip{
+        strip_bounds.left + clock_local.left,
+        strip_bounds.top + clock_local.top,
+        strip_bounds.left + clock_local.right,
+        strip_bounds.top + clock_local.bottom,
+    };
+
+    const uint32_t dpi = (monitor_info_.dpi > 0) ? monitor_info_.dpi : 96u;
+    const float scale = static_cast<float>(dpi) / 96.0f;
+    const int32_t origin_x_px = static_cast<int32_t>(std::floor(clock_win_dip.left * scale));
+    const int32_t origin_y_px = static_cast<int32_t>(std::floor(clock_win_dip.top * scale));
+    const int32_t right_px = static_cast<int32_t>(std::ceil(clock_win_dip.right * scale)) + 1;
+    const int32_t bottom_px = static_cast<int32_t>(std::ceil(clock_win_dip.bottom * scale)) + 1;
+    const int32_t surf_w_px = (std::max)(1, right_px - origin_x_px);
+    const int32_t surf_h_px = (std::max)(1, bottom_px - origin_y_px);
+
+    bool need_commit = false;
+    bool need_paint = force_repaint;
+
+    if (!clock_overlay_visual_) {
+        Microsoft::WRL::ComPtr<IDCompositionVisual2> vis2;
+        HRESULT hr = dcomp->CreateVisual(&vis2);
+        if (FAILED(hr) || !vis2) {
+            if (core::RenderEngine::IsDeviceLostHResult(hr)) {
+                (void)ctx_.renderEngine->HandleDeviceLost(hr, cur_gen);
+            }
+            ReleaseClockOverlayResources();
+            status_strip_->SetExternalClockOverlayActive(false);
+            return false;
+        }
+        clock_overlay_visual_ = vis2;
+        clock_overlay_attached_ = false;
+        clock_overlay_offset_x_px_ = INT32_MIN;
+        clock_overlay_offset_y_px_ = INT32_MIN;
+        need_commit = true;
+        need_paint = true;
+    }
+
+    if (!clock_overlay_surface_ ||
+        clock_overlay_width_px_ != surf_w_px ||
+        clock_overlay_height_px_ != surf_h_px ||
+        clock_overlay_dpi_ != dpi) {
+        Microsoft::WRL::ComPtr<IDCompositionSurface> new_surface;
+        HRESULT hr = dcomp->CreateSurface(
+            static_cast<UINT>(surf_w_px),
+            static_cast<UINT>(surf_h_px),
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED,
+            &new_surface);
+        if (FAILED(hr) || !new_surface) {
+            if (core::RenderEngine::IsDeviceLostHResult(hr)) {
+                (void)ctx_.renderEngine->HandleDeviceLost(hr, cur_gen);
+            }
+            ReleaseClockOverlayResources();
+            status_strip_->SetExternalClockOverlayActive(false);
+            return false;
+        }
+        clock_overlay_surface_ = std::move(new_surface);
+        clock_overlay_width_px_ = surf_w_px;
+        clock_overlay_height_px_ = surf_h_px;
+        clock_overlay_dpi_ = dpi;
+        (void)clock_overlay_visual_->SetContent(clock_overlay_surface_.Get());
+        need_commit = true;
+        need_paint = true;
+    }
+
+    if (clock_overlay_offset_x_px_ != origin_x_px ||
+        clock_overlay_offset_y_px_ != origin_y_px) {
+        (void)clock_overlay_visual_->SetOffsetX(static_cast<float>(origin_x_px));
+        (void)clock_overlay_visual_->SetOffsetY(static_cast<float>(origin_y_px));
+        clock_overlay_offset_x_px_ = origin_x_px;
+        clock_overlay_offset_y_px_ = origin_y_px;
+        need_commit = true;
+    }
+
+    if (!clock_overlay_attached_) {
+        HRESULT hr = clock_overlay_parent_visual_->AddVisual(
+            clock_overlay_visual_.Get(),
+            TRUE,
+            nullptr);
+        if (FAILED(hr)) {
+            ReleaseClockOverlayResources();
+            status_strip_->SetExternalClockOverlayActive(false);
+            return false;
+        }
+        clock_overlay_attached_ = true;
+        need_commit = true;
+    }
+
+    status_strip_->SetExternalClockOverlayActive(true);
+
+    const bool is_compact =
+        (visibility_mode_ == os::TaskbarVisibilityMode::HalfHidden && !is_expanded_) ||
+        (status_strip_->GetLocalBounds().Height() <= 30.0f);
+    const ColorRgba text_color =
+        ctx_.brushFontCache->GetBrushColor(core::ThemeBrushRole::TextPrimary);
+    const uint64_t cur_epoch = status_strip_->GetClockRenderEpoch();
+    if (!need_paint &&
+        (clock_overlay_painted_epoch_ != cur_epoch ||
+         clock_overlay_painted_compact_ != is_compact ||
+         clock_overlay_painted_color_ != text_color)) {
+        need_paint = true;
+    }
+
+    if (need_paint) {
+        const float sub_dx_dip = clock_win_dip.left - PhysicalToDip(origin_x_px, dpi);
+        const float sub_dy_dip = clock_win_dip.top - PhysicalToDip(origin_y_px, dpi);
+
+        HRESULT begin_hr = S_OK;
+        HRESULT end_hr = S_OK;
+        {
+            auto device_lock = ctx_.renderEngine->AcquireDeviceLock();
+            Microsoft::WRL::ComPtr<ID2D1DeviceContext> dc;
+            POINT atlas_offset_px{};
+            begin_hr = clock_overlay_surface_->BeginDraw(
+                nullptr,
+                IID_PPV_ARGS(&dc),
+                &atlas_offset_px);
+            if (SUCCEEDED(begin_hr) && dc) {
+                dc->SetDpi(static_cast<float>(dpi), static_cast<float>(dpi));
+                dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                const float atlas_dx_dip = PhysicalToDip(atlas_offset_px.x, dpi);
+                const float atlas_dy_dip = PhysicalToDip(atlas_offset_px.y, dpi);
+                dc->SetTransform(D2D1::Matrix3x2F::Translation(atlas_dx_dip, atlas_dy_dip));
+                dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+                (void)status_strip_->PaintClockOverlayContent(
+                    dc.Get(),
+                    ctx_.brushFontCache,
+                    text_color,
+                    is_compact,
+                    sub_dx_dip,
+                    sub_dy_dip);
+                end_hr = clock_overlay_surface_->EndDraw();
+            }
+        }
+        if (FAILED(begin_hr) || FAILED(end_hr)) {
+            const HRESULT fail_hr = FAILED(begin_hr) ? begin_hr : end_hr;
+            if (core::RenderEngine::IsDeviceLostHResult(fail_hr)) {
+                (void)ctx_.renderEngine->HandleDeviceLost(fail_hr, cur_gen);
+            }
+            ReleaseClockOverlayResources();
+            status_strip_->SetExternalClockOverlayActive(false);
+            return false;
+        }
+        clock_overlay_painted_epoch_ = cur_epoch;
+        clock_overlay_painted_color_ = text_color;
+        clock_overlay_painted_compact_ = is_compact;
+        need_commit = true;
+    }
+
+    if (need_commit) {
+        const HRESULT commit_hr = dcomp->Commit();
+        if (FAILED(commit_hr)) {
+            if (core::RenderEngine::IsDeviceLostHResult(commit_hr)) {
+                (void)ctx_.renderEngine->HandleDeviceLost(commit_hr, cur_gen);
+            }
+            ReleaseClockOverlayResources();
+            status_strip_->SetExternalClockOverlayActive(false);
+            return false;
+        }
+    }
+
+    return true;
+}
+
 void TaskbarWindow::PaintTaskbarFrame() {
     deferred_paint_pending_ = false;
     if (!IsValid() || is_fullscreen_retreated_) {
@@ -1264,11 +1553,17 @@ void TaskbarWindow::PaintTaskbarFrame() {
     last_paint_tick_ms_ = ::GetTickCount64();
 
     if (visibility_mode_ == os::TaskbarVisibilityMode::AutoHide && !is_expanded_) {
+        HideClockOverlay();
         // 2px wake strip is nearly transparent
         if (surface_.BeginDraw(ColorRgba{0.0f, 0.0f, 0.0f, 0.01f})) {
             (void)surface_.EndDrawAndPresent(false);
         }
         return;
+    }
+
+    const bool use_overlay = CanUseClockOverlay();
+    if (status_strip_) {
+        status_strip_->SetExternalClockOverlayActive(use_overlay);
     }
 
     ColorRgba bg_clear{0.118f, 0.118f, 0.133f, 0.58f};
@@ -1284,6 +1579,16 @@ void TaskbarWindow::PaintTaskbarFrame() {
     }
 
     (void)widget_host_.RenderToSurface(bg_clear, false);
+
+    if (use_overlay) {
+        if (!SyncAndPaintClockOverlay(false)) {
+            // Fallback inline repaint if DComp overlay creation failed mid-frame
+            widget_host_.InvalidateAll();
+            (void)widget_host_.RenderToSurface(bg_clear, false);
+        }
+    } else {
+        HideClockOverlay();
+    }
 }
 
 void TaskbarWindow::PaintHalfHiddenCollapsedContent(const ui::PaintContext& ctx) {
@@ -1503,6 +1808,13 @@ void TaskbarWindow::OnFrameTimerTick() {
 
     if (dirty || deferred_paint_pending_ || surface_.HasDirtyRegion()) {
         PaintTaskbarFrame();
+    } else if (status_strip_ &&
+               clock_overlay_attached_ &&
+               clock_overlay_painted_epoch_ != status_strip_->GetClockRenderEpoch()) {
+        if (!SyncAndPaintClockOverlay(false)) {
+            widget_host_.InvalidateAll();
+            PaintTaskbarFrame();
+        }
     }
 
     StartOrStopFrameTimer();
@@ -1631,14 +1943,38 @@ std::optional<LRESULT> TaskbarWindow::HandleMessage(
             return 0;
         }
         if (wparam == kTimerIdClockMinuteAlign) {
+            bool need_full_repaint = false;
+            bool clock_text_changed = false;
             if (status_strip_) {
-                status_strip_->RefreshClockText();
-                status_strip_->RefreshBatteryState();
-                (void)status_strip_->RefreshImeState();
+                const auto clock_res = status_strip_->RefreshClockText(false);
+                clock_text_changed = clock_res.text_changed;
+                if (clock_res.width_changed) {
+                    UpdateWindowBoundsForState(false);
+                    need_full_repaint = true;
+                }
+                if (clock_res.minute_changed) {
+                    if (status_strip_->RefreshBatteryState()) {
+                        need_full_repaint = true;
+                    }
+                    if (status_strip_->RefreshImeState()) {
+                        need_full_repaint = true;
+                    }
+                }
             }
             ArmMinuteAlignedClockTimer();
-            widget_host_.InvalidateAll();
-            PaintTaskbarFrame();
+            const bool overlay_epoch_stale =
+                status_strip_ &&
+                clock_overlay_attached_ &&
+                (clock_overlay_painted_epoch_ != status_strip_->GetClockRenderEpoch());
+            if (need_full_repaint) {
+                widget_host_.InvalidateAll();
+                PaintTaskbarFrame();
+            } else if (clock_text_changed || overlay_epoch_stale) {
+                if (!SyncAndPaintClockOverlay(true)) {
+                    widget_host_.InvalidateAll();
+                    PaintTaskbarFrame();
+                }
+            }
             return 0;
         }
         if (wparam == kTimerIdImeProbeStage1 || wparam == kTimerIdImeProbeStage2) {
@@ -1703,7 +2039,7 @@ std::optional<LRESULT> TaskbarWindow::HandleMessage(
         }
     } else if (msg == WM_TIMECHANGE || msg == WM_INPUTLANGCHANGE) {
         if (status_strip_) {
-            status_strip_->RefreshClockText();
+            (void)status_strip_->RefreshClockText(false);
             (void)status_strip_->RefreshImeState();
         }
         ArmMinuteAlignedClockTimer();

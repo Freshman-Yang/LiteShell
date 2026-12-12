@@ -175,8 +175,153 @@ void StatusAreaStripView::Initialize(
     }
 
     RefreshStatusSnapshots();
-    RefreshClockText();
+    RecomputeClockWidthDip();
+    (void)RefreshClockText(false);
     RecalculateSlotRects();
+}
+
+void StatusAreaStripView::SetCompactMode(bool compact) noexcept {
+    if (is_half_hidden_mode_ == compact) {
+        return;
+    }
+    is_half_hidden_mode_ = compact;
+    ++clock_render_epoch_;
+    (void)RefreshClockText(false);
+    RecalculateSlotRects();
+}
+
+void StatusAreaStripView::SetClockDisplayOptions(
+    bool show_seconds,
+    std::string_view date_format,
+    bool date_pad_zero,
+    bool notify_width_change) {
+    const ClockDateFormat parsed_fmt = ParseClockDateFormat(date_format);
+    const bool options_changed =
+        (show_clock_seconds_ != show_seconds) ||
+        (clock_date_format_ != parsed_fmt) ||
+        (clock_date_pad_zero_ != date_pad_zero);
+    if (!options_changed) {
+        return;
+    }
+
+    const float prev_pref_w = GetPreferredWidthDip();
+    show_clock_seconds_ = show_seconds;
+    clock_date_format_ = parsed_fmt;
+    clock_date_pad_zero_ = date_pad_zero;
+
+    (void)RefreshClockText(false);
+    RecomputeClockWidthDip();
+    RecalculateSlotRects();
+    ++clock_render_epoch_;
+
+    const float new_pref_w = GetPreferredWidthDip();
+    if (notify_width_change &&
+        std::abs(new_pref_w - prev_pref_w) > 0.5f &&
+        preferred_width_changed_cb_) {
+        preferred_width_changed_cb_();
+    }
+    Invalidate();
+}
+
+StatusAreaStripView::ClockDateFormat StatusAreaStripView::ParseClockDateFormat(
+    std::string_view raw) noexcept {
+    if (raw == "yyyy-MM-dd" || raw == "yyyy-M-d") return ClockDateFormat::YyyyMmDdDash;
+    if (raw == "yyyy.MM.dd" || raw == "yyyy.M.d") return ClockDateFormat::YyyyMmDdDot;
+    if (raw == "yy/MM/dd" || raw == "yy/M/d") return ClockDateFormat::YyMmDdSlash;
+    if (raw == "MM/dd/yyyy" || raw == "M/d/yyyy") return ClockDateFormat::MmDdYyyySlash;
+    if (raw == "MM/dd" || raw == "M/d") return ClockDateFormat::MmDdSlash;
+    if (raw == "MM/dd_weekday") return ClockDateFormat::MmDdWeekday;
+    return ClockDateFormat::YyyyMmDdSlash;
+}
+
+std::wstring StatusAreaStripView::FormatClockDate(
+    const SYSTEMTIME& st,
+    ClockDateFormat fmt,
+    bool pad_zero,
+    Language lang) {
+    wchar_t buf[64]{};
+    const unsigned yy = static_cast<unsigned>(st.wYear % 100u);
+    switch (fmt) {
+        case ClockDateFormat::YyyyMmDdDash:
+            std::swprintf(
+                buf,
+                std::size(buf),
+                pad_zero ? L"%04u-%02u-%02u" : L"%04u-%u-%u",
+                st.wYear,
+                st.wMonth,
+                st.wDay);
+            return buf;
+
+        case ClockDateFormat::YyyyMmDdDot:
+            std::swprintf(
+                buf,
+                std::size(buf),
+                pad_zero ? L"%04u.%02u.%02u" : L"%04u.%u.%u",
+                st.wYear,
+                st.wMonth,
+                st.wDay);
+            return buf;
+
+        case ClockDateFormat::YyMmDdSlash:
+            std::swprintf(
+                buf,
+                std::size(buf),
+                pad_zero ? L"%02u/%02u/%02u" : L"%02u/%u/%u",
+                yy,
+                st.wMonth,
+                st.wDay);
+            return buf;
+
+        case ClockDateFormat::MmDdYyyySlash:
+            std::swprintf(
+                buf,
+                std::size(buf),
+                pad_zero ? L"%02u/%02u/%04u" : L"%u/%u/%04u",
+                st.wMonth,
+                st.wDay,
+                st.wYear);
+            return buf;
+
+        case ClockDateFormat::MmDdSlash:
+            std::swprintf(
+                buf,
+                std::size(buf),
+                pad_zero ? L"%02u/%02u" : L"%u/%u",
+                st.wMonth,
+                st.wDay);
+            return buf;
+
+        case ClockDateFormat::MmDdWeekday: {
+            static constexpr std::array<std::wstring_view, 7> kShortWeekdaysZh = {
+                L"周日", L"周一", L"周二", L"周三", L"周四", L"周五", L"周六"
+            };
+            static constexpr std::array<std::wstring_view, 7> kShortWeekdaysEn = {
+                L"Sun", L"Mon", L"Tue", L"Wed", L"Thu", L"Fri", L"Sat"
+            };
+            const size_t wday_idx = (st.wDayOfWeek < 7) ? st.wDayOfWeek : 0;
+            const std::wstring md = pad_zero
+                ? std::format(L"{:02}/{:02}", st.wMonth, st.wDay)
+                : std::format(L"{}/{}", st.wMonth, st.wDay);
+            if (lang == Language::EnUS) {
+                return std::format(L"{} {}", md, kShortWeekdaysEn[wday_idx]);
+            }
+            std::wstring formatted = std::format(L"{} {}", md, kShortWeekdaysZh[wday_idx]);
+            return (lang == Language::ZhTW)
+                ? I18n::ToTraditionalUiString(std::move(formatted))
+                : formatted;
+        }
+
+        case ClockDateFormat::YyyyMmDdSlash:
+        default:
+            std::swprintf(
+                buf,
+                std::size(buf),
+                pad_zero ? L"%04u/%02u/%02u" : L"%04u/%u/%u",
+                st.wYear,
+                st.wMonth,
+                st.wDay);
+            return buf;
+    }
 }
 
 void StatusAreaStripView::SetShowTouchKeyboardButton(bool show) noexcept {
@@ -223,6 +368,17 @@ uint32_t StatusAreaStripView::ComputeMsUntilNextMinuteBoundary() noexcept {
         return 1000u;
     }
     return (60000u - elapsed_in_minute_ms) + 50u;
+}
+
+uint32_t StatusAreaStripView::ComputeMsUntilNextClockTick(bool per_second) noexcept {
+    if (!per_second) {
+        return ComputeMsUntilNextMinuteBoundary();
+    }
+    SYSTEMTIME st{};
+    ::GetLocalTime(&st);
+    const uint32_t ms = (st.wMilliseconds < 1000u) ? static_cast<uint32_t>(st.wMilliseconds) : 0u;
+    const uint32_t remaining = (1000u - ms) + 20u;
+    return std::clamp(remaining, 50u, 1050u);
 }
 
 void StatusAreaStripView::SetChevronExpanded(bool expanded) {
@@ -565,7 +721,7 @@ void StatusAreaStripView::RefreshStatusSnapshots() {
     }
 }
 
-void StatusAreaStripView::RefreshBatteryState() noexcept {
+bool StatusAreaStripView::RefreshBatteryState() noexcept {
     const os::BatteryStatusSnapshot prev_bat = battery_snapshot_;
     battery_snapshot_ = os::PowerAndSession::QueryBatteryStatus();
     if (battery_snapshot_.has_battery != prev_bat.has_battery) {
@@ -573,7 +729,9 @@ void StatusAreaStripView::RefreshBatteryState() noexcept {
     }
     if (battery_snapshot_ != prev_bat) {
         Invalidate();
+        return true;
     }
+    return false;
 }
 
 bool StatusAreaStripView::RefreshImeState(bool notify_width_change) noexcept {
@@ -686,33 +844,95 @@ bool StatusAreaStripView::RefreshImeState(bool notify_width_change) noexcept {
     return false;
 }
 
-void StatusAreaStripView::RefreshClockText() noexcept {
+StatusAreaStripView::ClockRefreshResult StatusAreaStripView::RefreshClockText(
+    bool notify_width_change) noexcept {
+    ClockRefreshResult res{};
     SYSTEMTIME st{};
     ::GetLocalTime(&st);
     const Language cur_lang = I18n::GetLanguage();
+    const bool effective_seconds = IsClockShowingSecondsEffective();
 
-    if (cached_year_ == st.wYear && cached_month_ == st.wMonth &&
-        cached_day_ == st.wDay && cached_hour_ == st.wHour &&
-        cached_minute_ == st.wMinute && cached_clock_lang_ == cur_lang &&
-        !time_text_.empty()) {
-        return;
+    const bool date_key_changed =
+        cached_year_ != st.wYear ||
+        cached_month_ != st.wMonth ||
+        cached_day_ != st.wDay ||
+        cached_clock_lang_ != cur_lang ||
+        cached_date_format_ != clock_date_format_ ||
+        cached_date_pad_zero_ != clock_date_pad_zero_ ||
+        date_text_.empty();
+    const bool minute_key_changed =
+        date_key_changed ||
+        cached_hour_ != st.wHour ||
+        cached_minute_ != st.wMinute;
+    const bool second_key_changed =
+        cached_show_seconds_ != effective_seconds ||
+        (effective_seconds && cached_second_ != st.wSecond);
+
+    if (!minute_key_changed && !second_key_changed && !time_text_.empty()) {
+        return res;
     }
+
+    const bool lang_or_format_changed =
+        (cached_clock_lang_ != cur_lang) ||
+        (cached_date_format_ != clock_date_format_) ||
+        (cached_date_pad_zero_ != clock_date_pad_zero_);
+
+    res.minute_changed = minute_key_changed;
+
     cached_year_ = st.wYear;
     cached_month_ = st.wMonth;
     cached_day_ = st.wDay;
     cached_hour_ = st.wHour;
     cached_minute_ = st.wMinute;
+    cached_second_ = st.wSecond;
+    cached_show_seconds_ = effective_seconds;
+    cached_date_format_ = clock_date_format_;
+    cached_date_pad_zero_ = clock_date_pad_zero_;
     cached_clock_lang_ = cur_lang;
 
     wchar_t time_buf[16]{};
-    std::swprintf(time_buf, std::size(time_buf), L"%02u:%02u", st.wHour, st.wMinute);
-    time_text_ = time_buf;
+    wchar_t sec_buf[8]{};
+    if (effective_seconds) {
+        std::swprintf(time_buf, std::size(time_buf), L"%02u:%02u:", st.wHour, st.wMinute);
+        std::swprintf(sec_buf, std::size(sec_buf), L"%02u", st.wSecond);
+    } else {
+        std::swprintf(time_buf, std::size(time_buf), L"%02u:%02u", st.wHour, st.wMinute);
+    }
+    if (time_text_ != time_buf) {
+        time_text_ = time_buf;
+        res.text_changed = true;
+    }
+    if (time_seconds_text_ != sec_buf) {
+        time_seconds_text_ = sec_buf;
+        res.text_changed = true;
+    }
 
-    wchar_t date_buf[32]{};
-    std::swprintf(date_buf, std::size(date_buf), L"%04u/%02u/%02u", st.wYear, st.wMonth, st.wDay);
-    date_text_ = date_buf;
+    if (date_key_changed) {
+        std::wstring new_date = FormatClockDate(st, clock_date_format_, clock_date_pad_zero_, cur_lang);
+        if (date_text_ != new_date) {
+            date_text_ = std::move(new_date);
+            res.text_changed = true;
+        }
+        full_clock_tooltip_ = FormatClockTooltip(st, cur_lang);
 
-    full_clock_tooltip_ = FormatClockTooltip(st, cur_lang);
+        if (lang_or_format_changed) {
+            const float prev_pref_w = GetPreferredWidthDip();
+            RecomputeClockWidthDip();
+            if (std::abs(GetPreferredWidthDip() - prev_pref_w) > 0.5f) {
+                RecalculateSlotRects();
+                res.width_changed = true;
+                if (notify_width_change && preferred_width_changed_cb_) {
+                    preferred_width_changed_cb_();
+                }
+            }
+        }
+    }
+
+    if (res.text_changed) {
+        ++clock_render_epoch_;
+    }
+
+    return res;
 }
 
 bool StatusAreaStripView::TickTimers(float delta_ms) {
@@ -750,9 +970,8 @@ bool StatusAreaStripView::TickTimers(float delta_ms) {
         }
     }
 
-    const uint16_t prev_min = cached_minute_;
-    RefreshClockText();
-    if (prev_min != cached_minute_) {
+    const auto clock_res = RefreshClockText();
+    if (clock_res.text_changed && !external_clock_overlay_active_) {
         visual_changed = true;
     }
 
@@ -811,10 +1030,7 @@ float StatusAreaStripView::GetBaseWidthWithoutPinnedTrayDip() const noexcept {
     const float leading_pad = compact ? kCompactLeadingMarginDip : kLeadingMarginDip;
     const float gap = compact ? kCompactSlotGapDip : kSlotGapDip;
     const float trailing_pad = compact ? kCompactTrailingMarginDip : kTrailingMarginDip;
-    const float clock_w = compact
-                              ? kClockWidthCompactDip
-                              : (is_primary_monitor_ ? kClockWidthPrimaryDip
-                                                     : kClockWidthSecondaryDip);
+    const float clock_w = compact ? kClockWidthCompactDip : full_clock_width_dip_;
 
     if (!is_primary_monitor_) {
         return leading_pad + clock_w + trailing_pad;
@@ -888,11 +1104,8 @@ void StatusAreaStripView::RecalculateSlotRects() noexcept {
     const float btn_top = v_margin;
     const float btn_bottom = (std::max)(btn_top + 1.0f, h - v_margin);
 
-    // 1. Clock box anchored to the right edge with existing trailing padding (positions unchanged)
-    const float clock_w = is_compact
-                              ? kClockWidthCompactDip
-                              : (is_primary_monitor_ ? kClockWidthPrimaryDip
-                                                     : kClockWidthSecondaryDip);
+    // 1. Clock box anchored to the right edge with existing trailing padding
+    const float clock_w = is_compact ? kClockWidthCompactDip : full_clock_width_dip_;
     const float clock_right = (std::max)(0.0f, w - trailing_pad);
     const float clock_left = (std::max)(0.0f, clock_right - clock_w);
     clock_rect_dip_ = RectF{clock_left, btn_top, clock_right, btn_bottom};
@@ -1362,6 +1575,101 @@ core::ThemeBrushRole StatusAreaStripView::ResolveBatteryColorRole() const noexce
     return core::ResolveBatteryBrushRole(battery_snapshot_);
 }
 
+void StatusAreaStripView::ApplyClockColonSpacing(
+    IDWriteTextLayout* layout,
+    std::wstring_view text,
+    float colon_spacing_dip) {
+    if (layout == nullptr || text.empty()) {
+        return;
+    }
+
+    Microsoft::WRL::ComPtr<IDWriteTextLayout1> layout1;
+    if (SUCCEEDED(layout->QueryInterface(IID_PPV_ARGS(&layout1))) && layout1) {
+        for (size_t pos = text.find(L':'); pos != std::wstring_view::npos;
+             pos = text.find(L':', pos + 1u)) {
+            (void)layout1->SetCharacterSpacing(
+                colon_spacing_dip,
+                colon_spacing_dip,
+                0.0f,
+                DWRITE_TEXT_RANGE{static_cast<UINT32>(pos), 1u});
+        }
+    }
+}
+
+void StatusAreaStripView::RecomputeClockWidthDip() noexcept {
+    if (ctx_.brushFontCache == nullptr) {
+        full_clock_width_dip_ = kClockWidthPrimaryDip;
+        seconds_slot_width_dip_ = 15.0f;
+        return;
+    }
+
+    IDWriteTextFormat* clock_fmt = ctx_.brushFontCache->GetOrCreateTextFormat(
+        L"",
+        12.5f,
+        DWRITE_FONT_WEIGHT_REGULAR,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP);
+    if (clock_fmt == nullptr) {
+        full_clock_width_dip_ = kClockWidthPrimaryDip;
+        seconds_slot_width_dip_ = 15.0f;
+        return;
+    }
+
+    auto measure_width = [this, clock_fmt](std::wstring_view sample, bool with_colons) -> float {
+        if (sample.empty()) {
+            return 0.0f;
+        }
+        auto layout = ctx_.brushFontCache->CreateTextLayout(
+            sample,
+            clock_fmt,
+            240.0f,
+            32.0f,
+            false);
+        if (!layout) {
+            return 0.0f;
+        }
+        if (with_colons) {
+            ApplyClockColonSpacing(layout.Get(), sample, 0.35f);
+        }
+        DWRITE_TEXT_METRICS metrics{};
+        if (FAILED(layout->GetMetrics(&metrics))) {
+            return 0.0f;
+        }
+        return metrics.widthIncludingTrailingWhitespace;
+    };
+
+    // Anchor the two-digit seconds slot to the widest proportional two-digit pair ("88")
+    // so ticking seconds never push HH:mm: left or right.
+    const float raw_sec_w = measure_width(L"88", false);
+    seconds_slot_width_dip_ = (raw_sec_w > 1.0f) ? (std::ceil(raw_sec_w) + 0.5f) : 15.0f;
+
+    const float time_w = show_clock_seconds_
+        ? (measure_width(L"88:88:", true) + seconds_slot_width_dip_)
+        : measure_width(L"88:88", true);
+
+    SYSTEMTIME wide_date_st{};
+    wide_date_st.wYear = 2028;
+    wide_date_st.wMonth = 12;
+    wide_date_st.wDay = 28;
+    wide_date_st.wDayOfWeek = 3; // Wed / 周三
+    const Language cur_lang = I18n::GetLanguage();
+    const std::wstring wide_date_sample =
+        FormatClockDate(wide_date_st, clock_date_format_, clock_date_pad_zero_, cur_lang);
+    const float date_w = measure_width(wide_date_sample, false);
+
+    const float content_w = (std::max)(time_w, date_w);
+    if (content_w <= 0.5f) {
+        full_clock_width_dip_ = kClockWidthPrimaryDip;
+        return;
+    }
+    full_clock_width_dip_ = std::clamp(
+        std::ceil(content_w) + kClockHorizontalPadDip,
+        kClockMinWidthFullDip,
+        kClockMaxWidthFullDip);
+}
+
 void StatusAreaStripView::EnsureClockTextLayouts(
     core::BrushAndFontCache* brushes,
     bool is_compact) {
@@ -1402,29 +1710,23 @@ void StatusAreaStripView::EnsureClockTextLayouts(
             box_w,
             box_h,
             false);
+        cached_seconds_layout_.Reset();
         cached_date_layout_.Reset();
 
         if (cached_time_layout_) {
-            Microsoft::WRL::ComPtr<IDWriteTextLayout1> layout1;
-            if (SUCCEEDED(cached_time_layout_.As(&layout1)) && layout1) {
-                if (const size_t colon_pos = time_text_.find(L':');
-                    colon_pos != std::wstring::npos) {
-                    (void)layout1->SetCharacterSpacing(
-                        0.30f,
-                        0.30f,
-                        0.0f,
-                        DWRITE_TEXT_RANGE{static_cast<UINT32>(colon_pos), 1u});
-                }
-            }
+            ApplyClockColonSpacing(cached_time_layout_.Get(), time_text_, 0.30f);
         }
 
         layout_is_compact_ = true;
         layout_time_fmt_ = time_fmt;
+        layout_seconds_fmt_ = nullptr;
         layout_date_fmt_ = nullptr;
         layout_time_key_ = time_text_;
+        layout_seconds_key_.clear();
         layout_date_key_.clear();
         layout_clock_w_ = box_w;
         layout_clock_h_ = box_h;
+        layout_seconds_slot_w_ = 0.0f;
         return;
     }
 
@@ -1440,39 +1742,60 @@ void StatusAreaStripView::EnsureClockTextLayouts(
         return;
     }
 
-    const bool geom_changed =
-        layout_is_compact_ ||
-        layout_time_fmt_ != clock_fmt ||
-        layout_date_fmt_ != clock_fmt ||
-        std::fabs(layout_clock_w_ - box_w) > 0.1f ||
-        std::fabs(layout_clock_h_ - box_h) > 0.1f;
+    const bool has_seconds = !time_seconds_text_.empty();
+    IDWriteTextFormat* sec_fmt = has_seconds
+        ? brushes->GetOrCreateTextFormat(
+              L"",
+              12.5f,
+              DWRITE_FONT_WEIGHT_REGULAR,
+              DWRITE_FONT_STYLE_NORMAL,
+              DWRITE_TEXT_ALIGNMENT_LEADING,
+              DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+              DWRITE_WORD_WRAPPING_NO_WRAP)
+        : nullptr;
 
     const float line_w = (std::max)(1.0f, box_w - 10.0f);
+    const float sec_slot_w = has_seconds ? (std::min)(seconds_slot_width_dip_, line_w * 0.45f) : 0.0f;
+    const float time_line_w = (std::max)(1.0f, line_w - sec_slot_w);
     const float half_h = box_h * 0.5f;
     const float top_line_h = (std::max)(1.0f, half_h - 1.0f);
     const float bot_line_h = (std::max)(1.0f, (box_h - 2.0f) - (half_h - 1.0f));
+
+    const bool geom_changed =
+        layout_is_compact_ ||
+        layout_time_fmt_ != clock_fmt ||
+        layout_seconds_fmt_ != sec_fmt ||
+        layout_date_fmt_ != clock_fmt ||
+        std::fabs(layout_clock_w_ - box_w) > 0.1f ||
+        std::fabs(layout_clock_h_ - box_h) > 0.1f ||
+        std::fabs(layout_seconds_slot_w_ - sec_slot_w) > 0.1f;
 
     if (!cached_time_layout_ || geom_changed || layout_time_key_ != time_text_) {
         cached_time_layout_ = brushes->CreateTextLayout(
             time_text_,
             clock_fmt,
-            line_w,
+            time_line_w,
             top_line_h,
             false);
         if (cached_time_layout_) {
-            Microsoft::WRL::ComPtr<IDWriteTextLayout1> layout1;
-            if (SUCCEEDED(cached_time_layout_.As(&layout1)) && layout1) {
-                if (const size_t colon_pos = time_text_.find(L':');
-                    colon_pos != std::wstring::npos) {
-                    (void)layout1->SetCharacterSpacing(
-                        0.35f,
-                        0.35f,
-                        0.0f,
-                        DWRITE_TEXT_RANGE{static_cast<UINT32>(colon_pos), 1u});
-                }
-            }
+            ApplyClockColonSpacing(cached_time_layout_.Get(), time_text_, 0.35f);
         }
         layout_time_key_ = time_text_;
+    }
+
+    if (has_seconds && sec_fmt != nullptr) {
+        if (!cached_seconds_layout_ || geom_changed || layout_seconds_key_ != time_seconds_text_) {
+            cached_seconds_layout_ = brushes->CreateTextLayout(
+                time_seconds_text_,
+                sec_fmt,
+                (std::max)(1.0f, sec_slot_w),
+                top_line_h,
+                false);
+            layout_seconds_key_ = time_seconds_text_;
+        }
+    } else {
+        cached_seconds_layout_.Reset();
+        layout_seconds_key_.clear();
     }
 
     if (!cached_date_layout_ || geom_changed || layout_date_key_ != date_text_) {
@@ -1487,9 +1810,77 @@ void StatusAreaStripView::EnsureClockTextLayouts(
 
     layout_is_compact_ = false;
     layout_time_fmt_ = clock_fmt;
+    layout_seconds_fmt_ = sec_fmt;
     layout_date_fmt_ = clock_fmt;
     layout_clock_w_ = box_w;
     layout_clock_h_ = box_h;
+    layout_seconds_slot_w_ = sec_slot_w;
+}
+
+bool StatusAreaStripView::PaintClockOverlayContent(
+    ID2D1DeviceContext* dc,
+    core::BrushAndFontCache* brushes,
+    const ColorRgba& text_color,
+    bool is_compact,
+    float origin_offset_x_dip,
+    float origin_offset_y_dip) {
+    if (dc == nullptr || brushes == nullptr || clock_rect_dip_.IsEmpty()) {
+        return false;
+    }
+
+    EnsureClockTextLayouts(brushes, is_compact);
+
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> text_br;
+    const D2D1_COLOR_F d2d_color = D2D1::ColorF(
+        text_color.r, text_color.g, text_color.b, text_color.a);
+    if (FAILED(dc->CreateSolidColorBrush(d2d_color, &text_br)) || !text_br) {
+        return false;
+    }
+
+    if (is_compact) {
+        if (cached_time_layout_) {
+            dc->DrawTextLayout(
+                D2D1::Point2F(
+                    origin_offset_x_dip,
+                    origin_offset_y_dip + kCompactClockOpticalOffsetYDip),
+                cached_time_layout_.Get(),
+                text_br.Get(),
+                D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+    } else {
+        const float line_w = (std::max)(1.0f, clock_rect_dip_.Width() - 10.0f);
+        const float time_line_w = (std::max)(1.0f, line_w - layout_seconds_slot_w_);
+        const float half_h = clock_rect_dip_.Height() * 0.5f;
+        if (cached_time_layout_) {
+            dc->DrawTextLayout(
+                D2D1::Point2F(
+                    origin_offset_x_dip + 4.0f,
+                    origin_offset_y_dip + 2.0f),
+                cached_time_layout_.Get(),
+                text_br.Get(),
+                D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+        if (cached_seconds_layout_) {
+            dc->DrawTextLayout(
+                D2D1::Point2F(
+                    origin_offset_x_dip + 4.0f + time_line_w,
+                    origin_offset_y_dip + 2.0f),
+                cached_seconds_layout_.Get(),
+                text_br.Get(),
+                D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+        if (cached_date_layout_) {
+            dc->DrawTextLayout(
+                D2D1::Point2F(
+                    origin_offset_x_dip + 4.0f,
+                    origin_offset_y_dip + half_h - 1.0f),
+                cached_date_layout_.Get(),
+                text_br.Get(),
+                D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+    }
+
+    return true;
 }
 
 void StatusAreaStripView::DrawVolumeIconWithWaves(
@@ -1787,40 +2178,53 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
         }
     }
 
-    // 5. Clock & Date (Cached minute-aligned TextLayouts with relaxed ':' spacing)
+    // 5. Clock & Date (Cached TextLayouts; rendered inline only when DComp overlay is inactive)
     draw_hover_plate(clock_rect_dip_, HitZone::ClockBox);
-    EnsureClockTextLayouts(ctx.brushes, is_compact);
+    if (!external_clock_overlay_active_) {
+        EnsureClockTextLayouts(ctx.brushes, is_compact);
 
-    if (auto* text_br = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
-        if (is_compact) {
-            if (cached_time_layout_) {
-                ctx.dc->DrawTextLayout(
-                    D2D1::Point2F(
-                        clock_rect_dip_.left,
-                        clock_rect_dip_.top + kCompactClockOpticalOffsetYDip),
-                    cached_time_layout_.Get(),
-                    text_br,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE);
-            }
-        } else {
-            const float half_h = clock_rect_dip_.Height() * 0.5f;
-            if (cached_time_layout_) {
-                ctx.dc->DrawTextLayout(
-                    D2D1::Point2F(
-                        clock_rect_dip_.left + 4.0f,
-                        clock_rect_dip_.top + 2.0f),
-                    cached_time_layout_.Get(),
-                    text_br,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE);
-            }
-            if (cached_date_layout_) {
-                ctx.dc->DrawTextLayout(
-                    D2D1::Point2F(
-                        clock_rect_dip_.left + 4.0f,
-                        clock_rect_dip_.top + half_h - 1.0f),
-                    cached_date_layout_.Get(),
-                    text_br,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE);
+        if (auto* text_br = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
+            if (is_compact) {
+                if (cached_time_layout_) {
+                    ctx.dc->DrawTextLayout(
+                        D2D1::Point2F(
+                            clock_rect_dip_.left,
+                            clock_rect_dip_.top + kCompactClockOpticalOffsetYDip),
+                        cached_time_layout_.Get(),
+                        text_br,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+            } else {
+                const float line_w = (std::max)(1.0f, clock_rect_dip_.Width() - 10.0f);
+                const float time_line_w = (std::max)(1.0f, line_w - layout_seconds_slot_w_);
+                const float half_h = clock_rect_dip_.Height() * 0.5f;
+                if (cached_time_layout_) {
+                    ctx.dc->DrawTextLayout(
+                        D2D1::Point2F(
+                            clock_rect_dip_.left + 4.0f,
+                            clock_rect_dip_.top + 2.0f),
+                        cached_time_layout_.Get(),
+                        text_br,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+                if (cached_seconds_layout_) {
+                    ctx.dc->DrawTextLayout(
+                        D2D1::Point2F(
+                            clock_rect_dip_.left + 4.0f + time_line_w,
+                            clock_rect_dip_.top + 2.0f),
+                        cached_seconds_layout_.Get(),
+                        text_br,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+                if (cached_date_layout_) {
+                    ctx.dc->DrawTextLayout(
+                        D2D1::Point2F(
+                            clock_rect_dip_.left + 4.0f,
+                            clock_rect_dip_.top + half_h - 1.0f),
+                        cached_date_layout_.Get(),
+                        text_br,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
             }
         }
     }

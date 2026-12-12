@@ -957,6 +957,7 @@ public:
 
     struct InlineActionBtn {
         std::wstring label;
+        std::wstring tooltip;
         core::FluentIconGlyph icon = core::FluentIconGlyph::None;
         bool enabled = true;
         bool hidden = false;
@@ -1929,7 +1930,10 @@ public:
                     if (b < header_btn_cnt) {
                         right_ctrl_left = (std::min)(right_ctrl_left, btn.hit_rect_dip.left - 10.0f);
                     }
-                    if (!btn.label.empty() && btn.hit_rect_dip.Contains(content_pt)) {
+                    if ((!btn.label.empty() || !btn.tooltip.empty()) && btn.hit_rect_dip.Contains(content_pt)) {
+                        if (!btn.tooltip.empty()) {
+                            return btn.tooltip;
+                        }
                         const float avail_w =
                             ComputeInlineButtonTextAvailWidthDip(btn, btn.hit_rect_dip.Width());
                         const auto role = btn.has_color_preview
@@ -4733,6 +4737,63 @@ private:
                     : ((idx == 2u) ? "never" : "auto");
                 (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
             };
+            rows_.push_back(std::move(r));
+        }
+
+        // 6. Show seconds in taskbar clock
+        {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"在时钟中显示秒数", L"Show seconds in taskbar clock"));
+            r.subtitle = std::wstring(TrZhEn(
+                L"会略微增加电量消耗",
+                L"Uses slightly more power"));
+            r.height_dip = kCardRowTallHeightDip;
+            r.toggle_on = app_cfg.taskbar.show_clock_seconds;
+            r.on_toggle = [this](bool on) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.taskbar.show_clock_seconds = on;
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        // 7. Taskbar clock date format (inline zero-padding toggle + real-time date dropdown)
+        {
+            const std::string cur_fmt = app_cfg.taskbar.clock_date_format;
+            const bool pad_zero = app_cfg.taskbar.clock_date_pad_zero;
+            SettingRow r{};
+            r.kind = RowKind::Dropdown;
+            r.title = std::wstring(TrZhEn(L"任务栏日期格式", L"Taskbar date format"));
+            r.height_dip = kCardRowCompactHeightDip;
+
+            InlineActionBtn pad_btn{};
+            pad_btn.label = std::wstring(TrZhEn(L"补零", L"Pad 0"));
+            pad_btn.accent = pad_zero;
+            pad_btn.tooltip = std::wstring(pad_zero
+                ? TrZhEn(
+                      L"日期补零：已开启（月和日为个位数时补零，如 03/05）",
+                      L"Zero-padding: On (pads single-digit month and day, e.g. 03/05)")
+                : TrZhEn(
+                      L"日期补零：已关闭（月和日为个位数时不补零，如 3/5）",
+                      L"Zero-padding: Off (omits leading zeros, e.g. 3/5)"));
+            pad_btn.on_click = [this, pad_zero](const RectI&) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.taskbar.clock_date_pad_zero = !pad_zero;
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                RebuildRows();
+            };
+            r.buttons.push_back(std::move(pad_btn));
+
+            InlineActionBtn combo{};
+            combo.label = FormatClockDateFormatLabel(cur_fmt, pad_zero);
+            combo.dropdown_chevron = true;
+            combo.on_click = [this, cur_fmt, pad_zero](const RectI& anchor_px) {
+                ShowClockDateFormatDropdownMenu(cur_fmt, pad_zero, anchor_px);
+            };
+            r.buttons.push_back(std::move(combo));
             rows_.push_back(std::move(r));
         }
 
@@ -12645,6 +12706,107 @@ private:
                     cfg.launcher_plugin.disabled_default_sources.clear();
                     (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
                 }
+            };
+            items.push_back(std::move(item));
+        }
+
+        ui::PopupMenuPlacement placement{};
+        placement.anchor_pt = PointI{anchor_px.left, anchor_px.bottom + 2};
+        placement.exclude_rect = anchor_px;
+        placement.monitor = owner_->active_monitor_;
+        placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+        placement.dismiss_other_flyouts = false;
+        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+            owner_->GetHwnd(), placement, std::move(items));
+    }
+
+    std::wstring FormatClockDateFormatLabel(std::string_view fmt_key, bool pad_zero) const {
+        SYSTEMTIME st{};
+        ::GetLocalTime(&st);
+
+        const unsigned yy = static_cast<unsigned>(st.wYear % 100u);
+        if (fmt_key == "yyyy-MM-dd") {
+            return pad_zero
+                ? std::format(L"{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay)
+                : std::format(L"{:04}-{}-{}", st.wYear, st.wMonth, st.wDay);
+        }
+        if (fmt_key == "yyyy.MM.dd") {
+            return pad_zero
+                ? std::format(L"{:04}.{:02}.{:02}", st.wYear, st.wMonth, st.wDay)
+                : std::format(L"{:04}.{}.{}", st.wYear, st.wMonth, st.wDay);
+        }
+        if (fmt_key == "yy/MM/dd") {
+            return pad_zero
+                ? std::format(L"{:02}/{:02}/{:02}", yy, st.wMonth, st.wDay)
+                : std::format(L"{:02}/{}/{}", yy, st.wMonth, st.wDay);
+        }
+        if (fmt_key == "MM/dd/yyyy") {
+            return pad_zero
+                ? std::format(L"{:02}/{:02}/{:04}", st.wMonth, st.wDay, st.wYear)
+                : std::format(L"{}/{}/{:04}", st.wMonth, st.wDay, st.wYear);
+        }
+        if (fmt_key == "MM/dd") {
+            return pad_zero
+                ? std::format(L"{:02}/{:02}", st.wMonth, st.wDay)
+                : std::format(L"{}/{}", st.wMonth, st.wDay);
+        }
+        if (fmt_key == "MM/dd_weekday") {
+            static constexpr std::array<std::wstring_view, 7> kShortWeekdaysZh = {
+                L"周日", L"周一", L"周二", L"周三", L"周四", L"周五", L"周六"
+            };
+            static constexpr std::array<std::wstring_view, 7> kShortWeekdaysEn = {
+                L"Sun", L"Mon", L"Tue", L"Wed", L"Thu", L"Fri", L"Sat"
+            };
+            const size_t wday_idx = (st.wDayOfWeek < 7) ? st.wDayOfWeek : 0;
+            const std::wstring md = pad_zero
+                ? std::format(L"{:02}/{:02}", st.wMonth, st.wDay)
+                : std::format(L"{}/{}", st.wMonth, st.wDay);
+            const Language lang = I18n::GetLanguage();
+            if (lang == Language::EnUS) {
+                return std::format(L"{} {}", md, kShortWeekdaysEn[wday_idx]);
+            }
+            std::wstring text = std::format(L"{} {}", md, kShortWeekdaysZh[wday_idx]);
+            return (lang == Language::ZhTW) ? I18n::ToTraditionalUiString(std::move(text)) : text;
+        }
+        return pad_zero
+            ? std::format(L"{:04}/{:02}/{:02}", st.wYear, st.wMonth, st.wDay)
+            : std::format(L"{:04}/{}/{}", st.wYear, st.wMonth, st.wDay);
+    }
+
+    void ShowClockDateFormatDropdownMenu(
+        const std::string& current_fmt,
+        bool pad_zero,
+        const RectI& anchor_px) {
+        if (!owner_) return;
+        EnsureSharedPopupReady();
+
+        static constexpr std::array<const char*, 7> kFormats = {
+            "yyyy/MM/dd",
+            "yyyy-MM-dd",
+            "yyyy.MM.dd",
+            "yy/MM/dd",
+            "MM/dd/yyyy",
+            "MM/dd",
+            "MM/dd_weekday",
+        };
+        std::vector<ui::PopupMenuItem> items;
+        items.reserve(kFormats.size());
+        auto alive = owner_->alive_token_;
+        for (const char* fmt_cstr : kFormats) {
+            std::string fmt_key(fmt_cstr);
+            ui::PopupMenuItem item{};
+            item.label = FormatClockDateFormatLabel(fmt_key, pad_zero);
+            item.is_checked = (fmt_key == current_fmt);
+            item.is_radio_check = true;
+            item.on_invoke = [this, alive, fmt_key]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) ||
+                    !owner_ || !owner_->ctx_.configCenter) {
+                    return;
+                }
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                cfg.taskbar.clock_date_format = fmt_key;
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                RebuildRows();
             };
             items.push_back(std::move(item));
         }

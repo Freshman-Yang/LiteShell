@@ -47,6 +47,9 @@ struct TaskbarConfig {
     std::string touch_keyboard_icon{"auto"};          // "auto" | "always" | "never"
     bool show_task_view_button{true};
     bool enable_alt_tab_switcher{true};
+    bool show_clock_seconds{false};
+    std::string clock_date_format{"yyyy/MM/dd"};      // "yyyy/MM/dd" | "yyyy-MM-dd" | "yyyy.MM.dd" | "yy/MM/dd" | "MM/dd/yyyy" | "MM/dd" | "MM/dd_weekday"
+    bool clock_date_pad_zero{true};
 
     [[nodiscard]] events::TaskbarVisibilityMode GetVisibilityModeEnum() const noexcept {
         return events::ParseTaskbarVisibilityMode(visibility_mode);

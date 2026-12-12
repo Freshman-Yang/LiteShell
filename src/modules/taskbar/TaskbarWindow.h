@@ -182,6 +182,12 @@ private:
     void PaintHalfHiddenCollapsedContent(const ui::PaintContext& paint_ctx);
     void PaintBuiltInStatusFallback(const ui::PaintContext& paint_ctx);
 
+    [[nodiscard]] bool IsPerSecondClockActive() const noexcept;
+    [[nodiscard]] bool CanUseClockOverlay() const noexcept;
+    bool SyncAndPaintClockOverlay(bool force_repaint);
+    void HideClockOverlay() noexcept;
+    void ReleaseClockOverlayResources() noexcept;
+
     void HandleOleDragEnterOrOver(POINTL pt_screen);
     void HandleOleDragLeave() noexcept;
     void HandleOleDropFiles(const std::vector<std::wstring>& dropped_paths, POINTL pt_screen);
@@ -197,6 +203,9 @@ private:
     os::TaskbarVisibilityMode visibility_mode_ = os::TaskbarVisibilityMode::AlwaysVisible;
     bool center_aligned_ = true;
     bool show_task_view_button_ = true;
+    bool show_clock_seconds_ = false;
+    std::string clock_date_format_{"yyyy/MM/dd"};
+    bool clock_date_pad_zero_ = true;
     bool filter_current_monitor_only_ = false;
     float full_height_dip_ = os::WorkAreaManager::kDefaultFullTaskbarHeightDip;
     float half_height_dip_ = os::WorkAreaManager::kDefaultHalfTaskbarHeightDip;
@@ -232,6 +241,19 @@ private:
 
     // Rendering & UI tree
     core::SwapChainSurface surface_;
+    Microsoft::WRL::ComPtr<IDCompositionVisual> clock_overlay_parent_visual_;
+    Microsoft::WRL::ComPtr<IDCompositionVisual> clock_overlay_visual_;
+    Microsoft::WRL::ComPtr<IDCompositionSurface> clock_overlay_surface_;
+    uint64_t clock_overlay_generation_id_ = 0;
+    int32_t clock_overlay_width_px_ = 0;
+    int32_t clock_overlay_height_px_ = 0;
+    int32_t clock_overlay_offset_x_px_ = INT32_MIN;
+    int32_t clock_overlay_offset_y_px_ = INT32_MIN;
+    uint32_t clock_overlay_dpi_ = 0;
+    uint64_t clock_overlay_painted_epoch_ = 0;
+    ColorRgba clock_overlay_painted_color_{};
+    bool clock_overlay_painted_compact_ = false;
+    bool clock_overlay_attached_ = false;
     ui::WidgetHost widget_host_;
     std::shared_ptr<TaskbarRootWidget> root_widget_;
     std::shared_ptr<AppButtonsStripView> app_strip_;

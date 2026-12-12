@@ -40,6 +40,22 @@ public:
     using StatusContextMenuCallback =
         std::function<void(StatusContextTarget target, const RectI& anchor_screen_rect, PointI screen_pt)>;
 
+    enum class ClockDateFormat : uint8_t {
+        YyyyMmDdSlash = 0, // "yyyy/MM/dd"
+        YyyyMmDdDash,      // "yyyy-MM-dd"
+        YyyyMmDdDot,       // "yyyy.MM.dd"
+        YyMmDdSlash,       // "yy/MM/dd"
+        MmDdYyyySlash,     // "MM/dd/yyyy"
+        MmDdSlash,         // "MM/dd"
+        MmDdWeekday,       // "MM/dd_weekday"
+    };
+
+    struct ClockRefreshResult {
+        bool text_changed = false;
+        bool minute_changed = false;
+        bool width_changed = false;
+    };
+
     inline static constexpr float kLeadingMarginDip = 6.0f;
     inline static constexpr float kCompactLeadingMarginDip = 6.0f;
     inline static constexpr float kTrailingMarginDip = 8.0f;
@@ -69,6 +85,9 @@ public:
     inline static constexpr float kCompactSystemPillIconGapDip = 8.5f;
     inline static constexpr float kClockWidthPrimaryDip = 74.0f;
     inline static constexpr float kClockWidthSecondaryDip = 74.0f;
+    inline static constexpr float kClockMinWidthFullDip = 52.0f;
+    inline static constexpr float kClockMaxWidthFullDip = 116.0f;
+    inline static constexpr float kClockHorizontalPadDip = 12.0f;
     inline static constexpr float kClockWidthCompactDip = 40.0f;
     inline static constexpr float kBatteryIconFontSizeDip = 16.5f;
     inline static constexpr float kCompactClockFontSizeDip = 13.6f;
@@ -120,12 +139,36 @@ public:
         RecalculateSlotRects();
     }
 
-    void SetCompactMode(bool compact) noexcept {
-        if (is_half_hidden_mode_ != compact) {
-            is_half_hidden_mode_ = compact;
-            RecalculateSlotRects();
-        }
+    void SetCompactMode(bool compact) noexcept;
+
+    void SetClockDisplayOptions(
+        bool show_seconds,
+        std::string_view date_format,
+        bool date_pad_zero = true,
+        bool notify_width_change = true);
+    [[nodiscard]] bool IsClockShowingSecondsEffective() const noexcept {
+        return show_clock_seconds_ && !is_half_hidden_mode_;
     }
+    [[nodiscard]] bool GetShowClockSeconds() const noexcept { return show_clock_seconds_; }
+    [[nodiscard]] ClockDateFormat GetClockDateFormat() const noexcept { return clock_date_format_; }
+    [[nodiscard]] float GetFullClockWidthDip() const noexcept { return full_clock_width_dip_; }
+    [[nodiscard]] RectF GetClockLocalRectDip() const noexcept { return clock_rect_dip_; }
+    void SetExternalClockOverlayActive(bool active) noexcept {
+        external_clock_overlay_active_ = active;
+    }
+    [[nodiscard]] bool IsExternalClockOverlayActive() const noexcept {
+        return external_clock_overlay_active_;
+    }
+    [[nodiscard]] uint64_t GetClockRenderEpoch() const noexcept {
+        return clock_render_epoch_;
+    }
+    bool PaintClockOverlayContent(
+        ID2D1DeviceContext* dc,
+        core::BrushAndFontCache* brushes,
+        const ColorRgba& text_color,
+        bool is_compact,
+        float origin_offset_x_dip = 0.0f,
+        float origin_offset_y_dip = 0.0f);
 
     [[nodiscard]] float GetPreferredWidthDip() const noexcept;
     [[nodiscard]] float GetBaseWidthWithoutPinnedTrayDip() const noexcept;
@@ -170,8 +213,8 @@ public:
     void RefreshStatusSnapshots();
     bool RefreshImeState(bool notify_width_change = true) noexcept;
     void SetShowTouchKeyboardButton(bool show) noexcept;
-    void RefreshBatteryState() noexcept;
-    void RefreshClockText() noexcept;
+    bool RefreshBatteryState() noexcept;
+    ClockRefreshResult RefreshClockText(bool notify_width_change = false) noexcept;
 
     // Testable snapshot overrides & rich hover summary formatters
     void SetSnapshotsForTesting(
@@ -217,6 +260,13 @@ public:
     void PruneStaleIconCache() noexcept;
 
     [[nodiscard]] static uint32_t ComputeMsUntilNextMinuteBoundary() noexcept;
+    [[nodiscard]] static uint32_t ComputeMsUntilNextClockTick(bool per_second) noexcept;
+    [[nodiscard]] static ClockDateFormat ParseClockDateFormat(std::string_view raw) noexcept;
+    [[nodiscard]] static std::wstring FormatClockDate(
+        const SYSTEMTIME& st,
+        ClockDateFormat fmt,
+        bool pad_zero,
+        Language lang);
     static void SuppressSystemFloatingLanguageBar() noexcept;
     static void DrawVolumeIconWithWaves(
         const ui::PaintContext& ctx,
@@ -284,6 +334,8 @@ private:
     [[nodiscard]] core::FluentIconGlyph ResolveBatteryGlyph() const noexcept;
     [[nodiscard]] core::ThemeBrushRole ResolveBatteryColorRole() const noexcept;
     void EnsureClockTextLayouts(core::BrushAndFontCache* brushes, bool is_compact);
+    static void ApplyClockColonSpacing(IDWriteTextLayout* layout, std::wstring_view text, float colon_spacing_dip);
+    void RecomputeClockWidthDip() noexcept;
 
     ShellHostContext ctx_{};
     WindowTracker* window_tracker_ = nullptr;
@@ -347,24 +399,40 @@ private:
     int32_t last_wheel_volume_percent_ = 0;
     uint64_t last_tray_click_tick_ms_ = 0;
 
-    // Cached clock strings & once-per-minute DirectWrite text layouts
+    // Cached clock strings & DirectWrite text layouts
+    bool show_clock_seconds_ = false;
+    ClockDateFormat clock_date_format_ = ClockDateFormat::YyyyMmDdSlash;
+    bool clock_date_pad_zero_ = true;
+    bool external_clock_overlay_active_ = false;
+    uint64_t clock_render_epoch_ = 1;
+    float full_clock_width_dip_ = kClockWidthPrimaryDip;
+    float seconds_slot_width_dip_ = 15.0f;
     uint16_t cached_year_ = 0xFFFF;
     uint16_t cached_month_ = 0xFFFF;
     uint16_t cached_day_ = 0xFFFF;
     uint16_t cached_hour_ = 0xFFFF;
     uint16_t cached_minute_ = 0xFFFF;
+    uint16_t cached_second_ = 0xFFFF;
+    bool cached_show_seconds_ = false;
+    ClockDateFormat cached_date_format_ = ClockDateFormat::YyyyMmDdSlash;
+    bool cached_date_pad_zero_ = true;
     Language cached_clock_lang_ = Language::ZhCN;
     std::wstring time_text_;
+    std::wstring time_seconds_text_;
     std::wstring date_text_;
     std::wstring full_clock_tooltip_;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> cached_time_layout_;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> cached_seconds_layout_;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> cached_date_layout_;
     std::wstring layout_time_key_;
+    std::wstring layout_seconds_key_;
     std::wstring layout_date_key_;
     IDWriteTextFormat* layout_time_fmt_ = nullptr;
+    IDWriteTextFormat* layout_seconds_fmt_ = nullptr;
     IDWriteTextFormat* layout_date_fmt_ = nullptr;
     float layout_clock_w_ = 0.0f;
     float layout_clock_h_ = 0.0f;
+    float layout_seconds_slot_w_ = 0.0f;
     bool layout_is_compact_ = false;
 
     ToggleTrayOverflowCallback toggle_overflow_cb_;

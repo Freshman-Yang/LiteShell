@@ -29,6 +29,9 @@ multi_monitor_filter = "all_monitors"           # 多屏任务栏图标范围: "
 touch_keyboard_icon = "auto"                    # 触摸键盘图标显示策略: "auto" (仅无物理键盘时) | "always" (始终) | "never" (从不)
 show_task_view_button = true                    # 在任务栏显示 Win11 风格任务视图(虚拟桌面)按钮
 enable_alt_tab_switcher = true                  # 启用 LiteShell 自定义 Alt+Tab 窗口切换器
+show_clock_seconds = false                      # 在展开/全高任务栏时钟中显示秒数 (半高折叠态固定仅显示时分)
+clock_date_format = "yyyy/MM/dd"                # 任务栏日期格式: "yyyy/MM/dd" | "yyyy-MM-dd" | "yyyy.MM.dd" | "yy/MM/dd" | "MM/dd/yyyy" | "MM/dd" | "MM/dd_weekday"
+clock_date_pad_zero = true                      # 任务栏日期的月和日个位数时是否补零 (如 03/05 vs 3/5)
 
 [start_menu]
 grid_columns = 6                                # 固定项网格列数 (锁定 6)
