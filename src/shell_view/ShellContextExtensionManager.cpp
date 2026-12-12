@@ -2143,7 +2143,7 @@ struct ShellContextExtensionManager::Impl {
 
             if (sta_wake_event != nullptr) {
                 (void)::MsgWaitForMultipleObjectsEx(
-                    1, &sta_wake_event, 200, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    1, &sta_wake_event, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             } else {
                 ::Sleep(10);
             }

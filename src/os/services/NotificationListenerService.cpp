@@ -22,7 +22,60 @@ namespace {
 
 constexpr DWORD kFallbackPollMsWithoutEvents = 1500;
 constexpr DWORD kFallbackPollMsWithEvents = 5000;
+constexpr uint64_t kShmSafetyReconcileMs = 60000ULL;
 constexpr uint32_t kMaxDecodedLogoDim = 64;
+
+struct WpnShmStamp {
+    bool valid = false;
+    std::array<uint8_t, 48> header{};
+    bool operator==(const WpnShmStamp& other) const noexcept {
+        return valid == other.valid && header == other.header;
+    }
+};
+
+[[nodiscard]] std::wstring ResolveWpnShmPath() {
+    PWSTR local_app_data = nullptr;
+    if (FAILED(::SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local_app_data)) ||
+        local_app_data == nullptr) {
+        return {};
+    }
+    std::wstring path(local_app_data);
+    ::CoTaskMemFree(local_app_data);
+    path += L"\\Microsoft\\Windows\\Notifications\\wpndatabase.db-shm";
+    return path;
+}
+
+// Reads the 48-byte SQLite WAL-index header (iChange / mxFrame) from OS page cache
+// without holding the handle open, avoiding COM/RPC GetNotificationsAsync wakeups when idle.
+[[nodiscard]] WpnShmStamp ReadWpnShmStamp(const std::wstring& shm_path) noexcept {
+    WpnShmStamp stamp{};
+    if (shm_path.empty()) {
+        return stamp;
+    }
+    HANDLE file = ::CreateFileW(
+        shm_path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return stamp;
+    }
+    DWORD bytes_read = 0;
+    const BOOL ok = ::ReadFile(
+        file,
+        stamp.header.data(),
+        static_cast<DWORD>(stamp.header.size()),
+        &bytes_read,
+        nullptr);
+    ::CloseHandle(file);
+    if (ok != FALSE && bytes_read == stamp.header.size()) {
+        stamp.valid = true;
+    }
+    return stamp;
+}
 
 [[nodiscard]] uint64_t ComputeFnv1a64(const uint8_t* data, size_t size) noexcept {
     uint64_t hash = 14695981039346656037ULL;
@@ -1349,6 +1402,10 @@ struct NotificationListenerService::Impl {
                 subscribed = false;
             }
 
+            const std::wstring wpn_shm_path = ResolveWpnShmPath();
+            WpnShmStamp last_shm_stamp = ReadWpnShmStamp(wpn_shm_path);
+            uint64_t last_full_query_tick = ::GetTickCount64();
+
             HANDLE wait_handles[2] = {stop_event, wake_event};
             while (running_flag.load(std::memory_order_acquire)) {
                 const DWORD timeout_ms = event_fired.load(std::memory_order_acquire)
@@ -1360,6 +1417,20 @@ struct NotificationListenerService::Impl {
                 }
 
                 DrainPendingRemovals(listener);
+
+                const uint64_t now_tick = ::GetTickCount64();
+                const WpnShmStamp cur_shm_stamp = ReadWpnShmStamp(wpn_shm_path);
+                const bool woken_by_event = (wait_res == WAIT_OBJECT_0 + 1);
+                const bool shm_unchanged =
+                    cur_shm_stamp.valid && last_shm_stamp.valid && (cur_shm_stamp == last_shm_stamp);
+                const bool safety_reconcile_due =
+                    (now_tick - last_full_query_tick) >= kShmSafetyReconcileMs;
+
+                if (!woken_by_event && shm_unchanged && !safety_reconcile_due) {
+                    continue;
+                }
+                last_shm_stamp = cur_shm_stamp;
+                last_full_query_tick = now_tick;
 
                 try {
                     auto current = listener.GetNotificationsAsync(NotificationKinds::Toast).get();
