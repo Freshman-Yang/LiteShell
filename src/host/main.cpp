@@ -813,6 +813,7 @@ DWORD WINAPI ExitDeadManThreadProc(LPVOID /*param*/) noexcept {
             RelaunchStandaloneHost();
         }
     } else if (exit_code == liteshell::ToExitCodeValue(liteshell::HostExitCode::CleanExit)) {
+        liteshell::host::ShellHostApp::SignalWatchdogCleanExitAck();
         (void)liteshell::workspace_recovery::RestoreHostHiddenWindowsNoAlloc();
         if (!liteshell::host::ShellHostApp::ShouldPreserveImeOnCleanExit()) {
             (void)liteshell::ime_compat::RestoreManagedImeAtRoot(HKEY_CURRENT_USER, true);
@@ -1056,6 +1057,7 @@ int WINAPI wWinMain(
             RelaunchStandaloneHost();
         }
     } else if (exit_code == liteshell::ToExitCodeValue(liteshell::HostExitCode::CleanExit)) {
+        liteshell::host::ShellHostApp::SignalWatchdogCleanExitAck();
         if (!liteshell::host::ShellHostApp::ShouldPreserveImeOnCleanExit()) {
             (void)liteshell::ime_compat::RestoreManagedImeAtRoot(HKEY_CURRENT_USER, true);
         }

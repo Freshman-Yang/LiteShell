@@ -1477,7 +1477,7 @@ public:
                 BuildNetworkTab();
                 break;
             case NavTab::TimeAndLanguage:
-                BuildTimeAndLanguageTab();
+                BuildTimeAndLanguageTab(app_cfg);
                 break;
             case NavTab::Security:
                 if (os::IsDefenderAvailable()) {
@@ -4140,7 +4140,8 @@ private:
                 h = (std::min)(392.0f, local.Height() - 28.0f);
             } else if (owner_->active_modal_ == OverlayModalKind::UninstallConfirm) {
                 h = 196.0f;
-            } else if (owner_->active_modal_ == OverlayModalKind::UpdateDeployConfirm ||
+            } else if (owner_->active_modal_ == OverlayModalKind::ExitLiteShellConfirm ||
+                       owner_->active_modal_ == OverlayModalKind::UpdateDeployConfirm ||
                        owner_->active_modal_ == OverlayModalKind::WuUninstallConfirm ||
                        owner_->active_modal_ == OverlayModalKind::WuRebootConfirm ||
                        owner_->active_modal_ == OverlayModalKind::WuShutdownConfirm ||
@@ -5003,63 +5004,6 @@ private:
                     : ((idx == 2u) ? "never" : "auto");
                 (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
             };
-            rows_.push_back(std::move(r));
-        }
-
-        // 6. Show seconds in taskbar clock
-        {
-            SettingRow r{};
-            r.kind = RowKind::Toggle;
-            r.title = std::wstring(TrZhEn(L"在时钟中显示秒数", L"Show seconds in taskbar clock"));
-            r.subtitle = std::wstring(TrZhEn(
-                L"会略微增加电量消耗",
-                L"Uses slightly more power"));
-            r.height_dip = kCardRowTallHeightDip;
-            r.toggle_on = app_cfg.taskbar.show_clock_seconds;
-            r.on_toggle = [this](bool on) {
-                if (!owner_ || !owner_->ctx_.configCenter) return;
-                auto cfg = owner_->ctx_.configCenter->GetConfig();
-                cfg.taskbar.show_clock_seconds = on;
-                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
-            };
-            rows_.push_back(std::move(r));
-        }
-
-        // 7. Taskbar clock date format (inline zero-padding toggle + real-time date dropdown)
-        {
-            const std::string cur_fmt = app_cfg.taskbar.clock_date_format;
-            const bool pad_zero = app_cfg.taskbar.clock_date_pad_zero;
-            SettingRow r{};
-            r.kind = RowKind::Dropdown;
-            r.title = std::wstring(TrZhEn(L"任务栏日期格式", L"Taskbar date format"));
-            r.height_dip = kCardRowCompactHeightDip;
-
-            InlineActionBtn pad_btn{};
-            pad_btn.label = std::wstring(TrZhEn(L"补零", L"Pad 0"));
-            pad_btn.accent = pad_zero;
-            pad_btn.tooltip = std::wstring(pad_zero
-                ? TrZhEn(
-                      L"日期补零：已开启（月和日为个位数时补零，如 03/05）",
-                      L"Zero-padding: On (pads single-digit month and day, e.g. 03/05)")
-                : TrZhEn(
-                      L"日期补零：已关闭（月和日为个位数时不补零，如 3/5）",
-                      L"Zero-padding: Off (omits leading zeros, e.g. 3/5)"));
-            pad_btn.on_click = [this, pad_zero](const RectI&) {
-                if (!owner_ || !owner_->ctx_.configCenter) return;
-                auto cfg = owner_->ctx_.configCenter->GetConfig();
-                cfg.taskbar.clock_date_pad_zero = !pad_zero;
-                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
-                RebuildRows();
-            };
-            r.buttons.push_back(std::move(pad_btn));
-
-            InlineActionBtn combo{};
-            combo.label = FormatClockDateFormatLabel(cur_fmt, pad_zero);
-            combo.dropdown_chevron = true;
-            combo.on_click = [this, cur_fmt, pad_zero](const RectI& anchor_px) {
-                ShowClockDateFormatDropdownMenu(cur_fmt, pad_zero, anchor_px);
-            };
-            r.buttons.push_back(std::move(combo));
             rows_.push_back(std::move(r));
         }
 
@@ -10215,7 +10159,7 @@ private:
         }
     }
 
-    void BuildTimeAndLanguageTab() {
+    void BuildTimeAndLanguageTab(const core::AppConfig& app_cfg) {
         // Group 1: Date & Time
         {
             if (!owner_->datetime_loaded_) {
@@ -10294,6 +10238,63 @@ private:
                     if (owner_) owner_->SyncSystemTimeAsync();
                 };
                 r.buttons.push_back(std::move(sync_btn));
+                rows_.push_back(std::move(r));
+            }
+
+            // 4. Show seconds in taskbar clock
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.title = std::wstring(TrZhEn(L"在任务栏时钟中显示秒数", L"Show seconds in taskbar clock"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"会略微增加电量消耗",
+                    L"Uses slightly more power"));
+                r.height_dip = kCardRowTallHeightDip;
+                r.toggle_on = app_cfg.taskbar.show_clock_seconds;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.taskbar.show_clock_seconds = on;
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            // 5. Taskbar clock date format (inline zero-padding toggle + real-time date dropdown)
+            {
+                const std::string cur_fmt = app_cfg.taskbar.clock_date_format;
+                const bool pad_zero = app_cfg.taskbar.clock_date_pad_zero;
+                SettingRow r{};
+                r.kind = RowKind::Dropdown;
+                r.title = std::wstring(TrZhEn(L"任务栏日期格式", L"Taskbar date format"));
+                r.height_dip = kCardRowCompactHeightDip;
+
+                InlineActionBtn pad_btn{};
+                pad_btn.label = std::wstring(TrZhEn(L"补零", L"Pad 0"));
+                pad_btn.accent = pad_zero;
+                pad_btn.tooltip = std::wstring(pad_zero
+                    ? TrZhEn(
+                          L"日期补零：已开启（月和日为个位数时补零，如 03/05）",
+                          L"Zero-padding: On (pads single-digit month and day, e.g. 03/05)")
+                    : TrZhEn(
+                          L"日期补零：已关闭（月和日为个位数时不补零，如 3/5）",
+                          L"Zero-padding: Off (omits leading zeros, e.g. 3/5)"));
+                pad_btn.on_click = [this, pad_zero](const RectI&) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.taskbar.clock_date_pad_zero = !pad_zero;
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                    RebuildRows();
+                };
+                r.buttons.push_back(std::move(pad_btn));
+
+                InlineActionBtn combo{};
+                combo.label = FormatClockDateFormatLabel(cur_fmt, pad_zero);
+                combo.dropdown_chevron = true;
+                combo.on_click = [this, cur_fmt, pad_zero](const RectI& anchor_px) {
+                    ShowClockDateFormatDropdownMenu(cur_fmt, pad_zero, anchor_px);
+                };
+                r.buttons.push_back(std::move(combo));
                 rows_.push_back(std::move(r));
             }
         }
@@ -12762,10 +12763,10 @@ private:
         {
             SettingRow r{};
             r.kind = RowKind::ActionPair;
-            r.title = std::wstring(TrZhEn(L"重启桌面环境", L"Restart LiteShell"));
+            r.title = std::wstring(TrZhEn(L"重启 LiteShell", L"Restart LiteShell"));
             r.subtitle = std::wstring(TrZhEn(
-                L"不影响已打开的应用",
-                L"Open apps remain unaffected"));
+                L"不影响已打开的应用 · Ctrl+Alt+Shift+R",
+                L"Open apps remain unaffected · Ctrl+Alt+Shift+R"));
             r.height_dip = kCardRowTallHeightDip;
 
             InlineActionBtn restart_btn{};
@@ -12775,6 +12776,30 @@ private:
                 if (owner_) owner_->RequestHostRestart();
             };
             r.buttons.push_back(std::move(restart_btn));
+            rows_.push_back(std::move(r));
+        }
+
+        // 2. Exit LiteShell (fallback to Windows Explorer without uninstalling)
+        {
+            SettingRow r{};
+            r.kind = RowKind::ActionPair;
+            r.title = std::wstring(TrZhEn(L"退出 LiteShell", L"Exit LiteShell"));
+            r.subtitle = std::wstring(TrZhEn(
+                L"切回 Windows 默认桌面，不卸载 · Ctrl+Alt+Shift+E",
+                L"Switch back to Windows Explorer without uninstalling · Ctrl+Alt+Shift+E"));
+            r.height_dip = kCardRowTallHeightDip;
+
+            InlineActionBtn exit_btn{};
+            exit_btn.label = std::wstring(TrZhEn(L"退出", L"Exit"));
+            exit_btn.icon = core::FluentIconGlyph::SignOut;
+            exit_btn.on_click = [this](const RectI&) {
+                if (owner_) {
+                    SetColorPickerInputsVisible(false);
+                    owner_->active_modal_ = OverlayModalKind::ExitLiteShellConfirm;
+                    Invalidate();
+                }
+            };
+            r.buttons.push_back(std::move(exit_btn));
             rows_.push_back(std::move(r));
         }
 
@@ -15526,6 +15551,8 @@ private:
                     owner_->ExecuteConfirmedUninstall();
                 } else if (owner_->active_modal_ == OverlayModalKind::ResolutionRevertConfirm) {
                     owner_->ConfirmPendingResolutionChange();
+                } else if (owner_->active_modal_ == OverlayModalKind::ExitLiteShellConfirm) {
+                    owner_->ExecuteConfirmedExitLiteShell();
                 } else if (owner_->active_modal_ == OverlayModalKind::RestoreDefaultsConfirm) {
                     owner_->ExecuteConfirmedRestoreDefaults();
                 } else if (owner_->active_modal_ == OverlayModalKind::UpdateDeployConfirm) {
@@ -18588,6 +18615,8 @@ private:
         std::wstring_view hdr_text;
         if (owner_->active_modal_ == OverlayModalKind::ResolutionRevertConfirm) {
             hdr_text = TrZhEn(L"保留这些显示设置吗？", L"Keep these display settings?");
+        } else if (owner_->active_modal_ == OverlayModalKind::ExitLiteShellConfirm) {
+            hdr_text = TrZhEn(L"确认退出 LiteShell？", L"Exit LiteShell?");
         } else if (owner_->active_modal_ == OverlayModalKind::RestoreDefaultsConfirm) {
             hdr_text = TrZhEn(L"确认恢复默认配置？", L"Restore default settings?");
         } else if (owner_->active_modal_ == OverlayModalKind::UpdateDeployConfirm) {
@@ -18870,6 +18899,20 @@ private:
                 pressed_.zone == HitTarget::Zone::ModalCancelBtn,
                 is_dark,
                 false);
+        } else if (owner_->active_modal_ == OverlayModalKind::ExitLiteShellConfirm) {
+            const std::wstring_view desc = TrZhEn(
+                L"将退出 LiteShell 并恢复 Windows 默认桌面与任务栏，不会卸载程序或清除配置；桌面将保留切回快捷方式。",
+                L"Exit LiteShell and restore the default Windows desktop and taskbar. Your installation and settings stay intact, with a shortcut on the desktop to switch back.");
+            PaintSimpleConfirmBody(
+                ctx,
+                inner,
+                desc,
+                Tr(StringId::RunDialogCancel),
+                TrZhEn(L"确认退出", L"Exit"),
+                core::FluentIconGlyph::SignOut,
+                true,
+                false,
+                is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::RestoreDefaultsConfirm) {
             const std::wstring_view desc = TrZhEn(
                 L"将常规与外观配置重置为初始默认值，同时保留当前壁纸与固定项，是否继续？",
@@ -25086,6 +25129,14 @@ void SettingsDialogWindow::RequestHostRestart() {
     HideDialog(true);
     if (ctx_.eventBus != nullptr) {
         ctx_.eventBus->Publish(events::RequestHostExitEvent{HostExitCode::RestartRequested});
+    }
+}
+
+void SettingsDialogWindow::ExecuteConfirmedExitLiteShell() {
+    active_modal_ = OverlayModalKind::None;
+    HideDialog(true);
+    if (ctx_.eventBus != nullptr) {
+        ctx_.eventBus->Publish(events::RequestHostExitEvent{HostExitCode::FallbackToExplorer});
     }
 }
 

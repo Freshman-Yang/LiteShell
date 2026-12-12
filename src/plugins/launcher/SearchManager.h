@@ -83,6 +83,7 @@ public:
         std::wstring_view ExtraKeywords;
         AppItemType Type = AppItemType::Win32;
         bool Searchable = true;
+        int8_t ScoreBias = 0;
     };
 
 private:

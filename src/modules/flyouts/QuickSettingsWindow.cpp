@@ -116,11 +116,6 @@ constexpr std::array<QuickSettingsSubView, 9> kAllQuickSettingsViews = {
     QuickSettingsSubView::KeepAwake,
 };
 
-// Windows 11 24H2+ Energy Saver notification GUID (winnt.h GUID_ENERGY_SAVER_STATUS)
-constexpr GUID kGuidEnergySaverStatus = {
-    0x550e8400, 0xe29b, 0x41d4, {0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00}
-};
-
 // Auto-rotation Win32 definitions (user32.dll / win32u.dll)
 #ifndef AR_ENABLED
 enum AcAutoRotationState : int {
@@ -2530,19 +2525,6 @@ bool QuickSettingsWindow::EnsureWindowAndSurface() {
             return false;
         }
 
-        if (power_setting_notify_handle_ == nullptr) {
-            power_setting_notify_handle_ = ::RegisterPowerSettingNotification(
-                GetHwnd(),
-                &GUID_POWER_SAVING_STATUS,
-                DEVICE_NOTIFY_WINDOW_HANDLE);
-        }
-        if (energy_saver_notify_handle_ == nullptr) {
-            energy_saver_notify_handle_ = ::RegisterPowerSettingNotification(
-                GetHwnd(),
-                &kGuidEnergySaverStatus,
-                DEVICE_NOTIFY_WINDOW_HANDLE);
-        }
-
         widget_host_.BindWindowAndSurface(
             GetHwnd(),
             &surface_,
@@ -2621,14 +2603,6 @@ void QuickSettingsWindow::Shutdown() noexcept {
     settings_btn_.reset();
     backdrop_active_ = false;
     surface_.Shutdown();
-    if (energy_saver_notify_handle_ != nullptr) {
-        ::UnregisterPowerSettingNotification(energy_saver_notify_handle_);
-        energy_saver_notify_handle_ = nullptr;
-    }
-    if (power_setting_notify_handle_ != nullptr) {
-        ::UnregisterPowerSettingNotification(power_setting_notify_handle_);
-        power_setting_notify_handle_ = nullptr;
-    }
     Destroy();
 }
 
@@ -3644,16 +3618,41 @@ void QuickSettingsWindow::UpdateTileLabelsAndStates(bool /*animate*/) {
 
 void QuickSettingsWindow::OnExternalPowerSaverStateChanged() {
     const bool now_active = os::PowerAndSession::IsCustomPowerSaverActive();
-    if (now_active == battery_saver_active_) {
+    const bool saver_changed = (now_active != battery_saver_active_);
+    if (saver_changed) {
+        battery_saver_active_ = now_active;
+        power_saver_display_switch_until_ms_.store(
+            ::GetTickCount64() + 1200ULL, std::memory_order_release);
+    }
+
+    // When hidden, ShowFlyoutAtAnchor() refreshes full power & battery state on open;
+    // skip background battery queries and layout work to stay zero-overhead.
+    if (!is_flyout_visible_) {
         return;
     }
-    battery_saver_active_ = now_active;
-    power_saver_display_switch_until_ms_.store(::GetTickCount64() + 1200ULL, std::memory_order_release);
-    battery_snapshot_ = os::PowerAndSession::QueryBatteryStatus();
-    UpdateTileLabelsAndStates(is_flyout_visible_);
-    if (is_flyout_visible_) {
-        widget_host_.RenderToSurface();
+
+    const os::BatteryStatusSnapshot prev_bat = battery_snapshot_;
+    const os::BatteryStatusSnapshot new_bat = os::PowerAndSession::QueryBatteryStatus();
+    const bool bat_changed = (new_bat != prev_bat);
+    if (!saver_changed && !bat_changed) {
+        return;
     }
+
+    battery_snapshot_ = new_bat;
+    const bool has_battery_changed = (has_battery_ != new_bat.has_battery);
+    has_battery_ = new_bat.has_battery;
+    is_on_dc_battery_ =
+        new_bat.has_battery &&
+        !new_bat.ac_online &&
+        !new_bat.is_charging;
+    is_charging_ = new_bat.is_charging;
+    battery_percent_ = static_cast<int32_t>(new_bat.percent);
+
+    UpdateTileLabelsAndStates(true);
+    if (has_battery_changed) {
+        SyncDynamicLayoutAndHeight(true);
+    }
+    widget_host_.RenderToSurface();
 }
 
 void QuickSettingsWindow::ToggleBatterySaverAsync() {
@@ -4481,24 +4480,16 @@ std::optional<LRESULT> QuickSettingsWindow::HandleMessage(
         }
 
         case WM_POWERBROADCAST: {
-            if (wparam == PBT_APMPOWERSTATUSCHANGE ||
-                wparam == PBT_POWERSETTINGCHANGE ||
-                wparam == PBT_APMRESUMEAUTOMATIC ||
+            if (wparam == PBT_APMRESUMEAUTOMATIC ||
                 wparam == PBT_APMRESUMESUSPEND) {
-                RefreshPowerAndRotationStates();
-                if (wparam != PBT_APMPOWERSTATUSCHANGE &&
-                    wparam != PBT_POWERSETTINGCHANGE) {
-                    if (ctx_.brightnessService != nullptr) {
-                        ctx_.brightnessService->OnDisplayChange();
-                    }
-                    if (ctx_.nightLightService != nullptr) {
-                        ctx_.nightLightService->OnDisplayChange();
-                    }
+                if (ctx_.brightnessService != nullptr) {
+                    ctx_.brightnessService->OnDisplayChange();
                 }
-                if (ctx_.eventBus != nullptr) {
-                    ctx_.eventBus->Publish(events::SystemStatusChangedEvent{});
+                if (ctx_.nightLightService != nullptr) {
+                    ctx_.nightLightService->OnDisplayChange();
                 }
                 if (is_flyout_visible_) {
+                    RefreshPowerAndRotationStates();
                     widget_host_.RenderToSurface();
                 }
             }

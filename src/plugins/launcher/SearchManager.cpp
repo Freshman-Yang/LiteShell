@@ -126,6 +126,8 @@ inline void CopyItemReuseCapacity(SearchItem& dst, const SearchItem& src) {
     dst.icon_path = src.icon_path;
     dst.icon_id = src.icon_id;
     dst.type = src.type;
+    dst.source_tag = src.source_tag;
+    dst.score_bias = src.score_bias;
 }
 
 // 判断 text[index] 是否为“单词/音节首字母或驼峰锚点”
@@ -501,8 +503,7 @@ int EvaluateKeywordList(
 int EvaluatePrimaryNameMatch(
     std::wstring_view primaryName,
     std::wstring_view rawQuery,
-    std::wstring_view lowerQuery,
-    AppItemType type) noexcept {
+    std::wstring_view lowerQuery) noexcept {
     if (primaryName.empty()) {
         return 0;
     }
@@ -515,7 +516,7 @@ int EvaluatePrimaryNameMatch(
     const int namePos = FindSubstringCaseInsensitive(primaryName, rawQuery);
     if (namePos == 0) {
         if (nameLen == qLen) {
-            return (type == AppItemType::Command) ? 1030 : 1000;
+            return 1000;
         } else {
             const int prefixScore = (std::max)(400, 650 - (nameLen - qLen) * 2);
             bestScore = (std::max)(bestScore, prefixScore);
@@ -546,55 +547,51 @@ int EvaluateItemMatch(
     std::wstring_view rawQuery,
     std::wstring_view lowerQuery) noexcept {
     const int qLen = static_cast<int>(lowerQuery.size());
-    const int exactFullScore = (item.Type == AppItemType::Command) ? 1030 : 1000;
+    constexpr int kExactFullScore = 1000;
 
     // 1. 匹配当前展示主名称 Name（连续子串/前缀 + 跨词首字母/同词辅音跳字子序列）
-    int bestScore = EvaluatePrimaryNameMatch(item.Name, rawQuery, lowerQuery, item.Type);
-    if (bestScore >= exactFullScore) {
-        return bestScore;
-    }
+    int bestScore = EvaluatePrimaryNameMatch(item.Name, rawQuery, lowerQuery);
 
     // 2. 双语核心名称同权匹配：若条目拥有另一语言核心主名称 AltName，以完全相同的 Primary Name 级别参与匹配
-    if (!item.AltName.empty()) {
-        const int altScore = EvaluatePrimaryNameMatch(item.AltName, rawQuery, lowerQuery, item.Type);
-        if (altScore >= exactFullScore) {
-            return altScore;
-        }
+    if (bestScore < kExactFullScore && !item.AltName.empty()) {
+        const int altScore = EvaluatePrimaryNameMatch(item.AltName, rawQuery, lowerQuery);
         bestScore = (std::max)(bestScore, altScore);
     }
 
-    // 3. 大一统匹配驼峰全拼 Pinyin（仅含汉字的条目 Pinyin 非空，如 "WeiXin"、"KongZhiMianBan"）
-    //    - 严禁音节内部跳字 (allowInternalJumps = false)
-    //    - 允许单音节前缀/单声母匹配 (allowSingleAnchorPrefix = true)
-    if (!item.Pinyin.empty()) {
-        const int pyLen = static_cast<int>(item.Pinyin.size());
+    if (bestScore < kExactFullScore) {
+        // 3. 大一统匹配驼峰全拼 Pinyin（仅含汉字的条目 Pinyin 非空，如 "WeiXin"、"KongZhiMianBan"）
+        //    - 严禁音节内部跳字 (allowInternalJumps = false)
+        //    - 允许单音节前缀/单声母匹配 (allowSingleAnchorPrefix = true)
+        if (!item.Pinyin.empty()) {
+            const int pyLen = static_cast<int>(item.Pinyin.size());
 
-        // 3.1 快速检测全拼完全相等（如输入 "weixin" 匹配 "WeiXin"）
-        if (pyLen == qLen && FindSubstringCaseInsensitive(item.Pinyin, rawQuery) == 0) {
-            bestScore = (std::max)(bestScore, 920);
-        } else {
-            const int pyScore = EvaluateWordSubsequence(item.Pinyin, lowerQuery, false, true);
-            bestScore = (std::max)(bestScore, pyScore);
+            // 3.1 快速检测全拼完全相等（如输入 "weixin" 匹配 "WeiXin"）
+            if (pyLen == qLen && FindSubstringCaseInsensitive(item.Pinyin, rawQuery) == 0) {
+                bestScore = (std::max)(bestScore, 920);
+            } else {
+                const int pyScore = EvaluateWordSubsequence(item.Pinyin, lowerQuery, false, true);
+                bestScore = (std::max)(bestScore, pyScore);
+            }
+        }
+
+        // 4. 匹配静态关键词 Keywords 与动态提取关键词 ExtraKeywords
+        const int nameLen = item.AltName.empty()
+            ? static_cast<int>(item.Name.size())
+            : static_cast<int>((std::min)(item.Name.size(), item.AltName.size()));
+        if (!item.Keywords.empty()) {
+            const int kwScore = EvaluateKeywordList(item.Keywords, rawQuery, lowerQuery, nameLen);
+            bestScore = (std::max)(bestScore, kwScore);
+        }
+        if (!item.ExtraKeywords.empty()) {
+            const int extraKwScore =
+                EvaluateKeywordList(item.ExtraKeywords, rawQuery, lowerQuery, nameLen);
+            bestScore = (std::max)(bestScore, extraKwScore);
         }
     }
 
-    // 4. 匹配静态关键词 Keywords 与动态提取关键词 ExtraKeywords
-    const int nameLen = item.AltName.empty()
-        ? static_cast<int>(item.Name.size())
-        : static_cast<int>((std::min)(item.Name.size(), item.AltName.size()));
-    if (!item.Keywords.empty()) {
-        const int kwScore = EvaluateKeywordList(item.Keywords, rawQuery, lowerQuery, nameLen);
-        bestScore = (std::max)(bestScore, kwScore);
-    }
-    if (!item.ExtraKeywords.empty()) {
-        const int extraKwScore =
-            EvaluateKeywordList(item.ExtraKeywords, rawQuery, lowerQuery, nameLen);
-        bestScore = (std::max)(bestScore, extraKwScore);
-    }
-
-    // 内置指令微调加权
-    if (bestScore > 0 && item.Type == AppItemType::Command) {
-        bestScore += 30;
+    // 条目静态权重微调（内置指令按常用度与安全度分层，非零命中下限保底为 1）
+    if (bestScore > 0 && item.ScoreBias != 0) {
+        bestScore = (std::max)(1, bestScore + static_cast<int>(item.ScoreBias));
     }
 
     return bestScore;
@@ -603,25 +600,52 @@ int EvaluateItemMatch(
 void AppendBuiltinCommands(std::vector<SearchItem>& out_items) {
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
 
-    SearchItem uninstall_cmd;
-    uninstall_cmd.name = std::wstring(TrZhEn(L"卸载 LiteShell", L"Uninstall LiteShell"));
-    uninstall_cmd.alt_name = is_en ? L"卸载 LiteShell" : L"Uninstall LiteShell";
-    uninstall_cmd.pinyin = L"XieZaiLiteShell";
-    uninstall_cmd.keywords = L"liteshell uninstall remove restore explorer xiezai";
-    uninstall_cmd.type = AppItemType::Command;
-    uninstall_cmd.action_path = L"internal://uninstall";
-    uninstall_cmd.icon_id = static_cast<uint32_t>(core::FluentIconGlyph::Delete);
-    out_items.push_back(std::move(uninstall_cmd));
-
+    // 内置 LiteShell 指令主名称均已包含 "LiteShell"，不将其重复写入 keywords，
+    // 以免触发 850 分档关键词精确命中而压过主名前缀匹配的 "LiteShell 设置"；
+    // 同族指令间通过 score_bias 严格按 刷新 > 重启 > 退出 > 卸载 分层排序。
     SearchItem refresh_cmd;
     refresh_cmd.name = std::wstring(TrZhEn(L"刷新 LiteShell 搜索索引", L"Refresh LiteShell Search Index"));
     refresh_cmd.alt_name = is_en ? L"刷新 LiteShell 搜索索引" : L"Refresh LiteShell Search Index";
     refresh_cmd.pinyin = L"ShuaXinLiteShellSouSuoSuoYin";
-    refresh_cmd.keywords = L"liteshell refresh reload search index reindex rebuild sousuo suoyin chongjian";
+    refresh_cmd.keywords = L"refresh reload search index reindex rebuild sousuo suoyin chongjian";
     refresh_cmd.type = AppItemType::Command;
+    refresh_cmd.score_bias = 35;
     refresh_cmd.action_path = L"internal://refresh";
     refresh_cmd.icon_id = static_cast<uint32_t>(core::FluentIconGlyph::Refresh);
     out_items.push_back(std::move(refresh_cmd));
+
+    SearchItem restart_cmd;
+    restart_cmd.name = std::wstring(TrZhEn(L"重启 LiteShell", L"Restart LiteShell"));
+    restart_cmd.alt_name = is_en ? L"重启 LiteShell" : L"Restart LiteShell";
+    restart_cmd.pinyin = L"ChongQiLiteShell";
+    restart_cmd.keywords = L"restart reload host desktop chongqi";
+    restart_cmd.type = AppItemType::Command;
+    restart_cmd.score_bias = 10;
+    restart_cmd.action_path = L"internal://restart";
+    restart_cmd.icon_id = static_cast<uint32_t>(core::FluentIconGlyph::Restart);
+    out_items.push_back(std::move(restart_cmd));
+
+    SearchItem exit_cmd;
+    exit_cmd.name = std::wstring(TrZhEn(L"退出 LiteShell", L"Exit LiteShell"));
+    exit_cmd.alt_name = is_en ? L"退出 LiteShell" : L"Exit LiteShell";
+    exit_cmd.pinyin = L"TuiChuLiteShell";
+    exit_cmd.keywords = L"exit quit fallback restore explorer switch desktop tuichu qiehui huifu";
+    exit_cmd.type = AppItemType::Command;
+    exit_cmd.score_bias = -10;
+    exit_cmd.action_path = L"internal://exit";
+    exit_cmd.icon_id = static_cast<uint32_t>(core::FluentIconGlyph::SignOut);
+    out_items.push_back(std::move(exit_cmd));
+
+    SearchItem uninstall_cmd;
+    uninstall_cmd.name = std::wstring(TrZhEn(L"卸载 LiteShell", L"Uninstall LiteShell"));
+    uninstall_cmd.alt_name = is_en ? L"卸载 LiteShell" : L"Uninstall LiteShell";
+    uninstall_cmd.pinyin = L"XieZaiLiteShell";
+    uninstall_cmd.keywords = L"uninstall remove xiezai";
+    uninstall_cmd.type = AppItemType::Command;
+    uninstall_cmd.score_bias = -35;
+    uninstall_cmd.action_path = L"internal://uninstall";
+    uninstall_cmd.icon_id = static_cast<uint32_t>(core::FluentIconGlyph::Delete);
+    out_items.push_back(std::move(uninstall_cmd));
 
     SearchItem calc_cmd;
     calc_cmd.name = std::wstring(TrZhEn(L"计算器", L"Calculator"));
@@ -629,6 +653,7 @@ void AppendBuiltinCommands(std::vector<SearchItem>& out_items) {
     calc_cmd.pinyin = L"JiSuanQi";
     calc_cmd.keywords = L"calc calculator math JiSuanJi 計算機 计算器";
     calc_cmd.type = AppItemType::Command;
+    calc_cmd.score_bias = 30;
     calc_cmd.action_path = L"internal://calculator";
     calc_cmd.icon_id = static_cast<uint32_t>(core::FluentIconGlyph::Calculator);
     out_items.push_back(std::move(calc_cmd));
@@ -899,6 +924,7 @@ void SearchManager::BuildCacheTables(
         hot.ExtraKeywords = src.extra_keywords;
         hot.Type = src.type;
         hot.Searchable = (src.source_tag != 2);
+        hot.ScoreBias = src.score_bias;
 
         uint64_t mask = ComputeAsciiMask(hot.Name);
         mask = ComputeAsciiMask(hot.AltName, mask);
@@ -1727,6 +1753,9 @@ void SearchManager::Search(
             }
             if (hotB.Type == AppItemType::Command && hotA.Type != AppItemType::Command) {
                 return false;
+            }
+            if (hotA.ScoreBias != hotB.ScoreBias) {
+                return hotA.ScoreBias > hotB.ScoreBias;
             }
             if (hotA.Name != hotB.Name) {
                 return hotA.Name < hotB.Name;

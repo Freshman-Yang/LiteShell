@@ -722,10 +722,17 @@ void StatusAreaStripView::RefreshStatusSnapshots() {
 }
 
 bool StatusAreaStripView::RefreshBatteryState() noexcept {
+    if (!is_primary_monitor_) {
+        return false;
+    }
+
     const os::BatteryStatusSnapshot prev_bat = battery_snapshot_;
     battery_snapshot_ = os::PowerAndSession::QueryBatteryStatus();
     if (battery_snapshot_.has_battery != prev_bat.has_battery) {
         RecalculateSlotRects();
+        if (preferred_width_changed_cb_) {
+            preferred_width_changed_cb_();
+        }
     }
     if (battery_snapshot_ != prev_bat) {
         Invalidate();

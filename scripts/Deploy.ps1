@@ -2317,11 +2317,18 @@ try {
     # -------------------------------------------------------------------------
     # Defense 2: Must-Extract-First Guard & Payload Resolution
     # -------------------------------------------------------------------------
+    $uiLang = Get-DeployUiLanguage
     if (-not $explicitPayloadDir) {
         if ((Test-IsTemporaryArchivePreviewPath -CandidatePath $PSScriptRoot) -or
             (Test-IsTemporaryArchivePreviewPath -CandidatePath $PSCommandPath)) {
-            throw ("Deploy.ps1 appears to be running from inside a temporary ZIP/archive preview folder ('$PSScriptRoot'). " +
-                   "Please extract the ENTIRE ZIP archive to a regular folder (keeping Deploy.ps1 and the 'payload' directory together) before running Deploy.ps1.")
+            switch ($uiLang) {
+                "zh-CN" { throw "检测到脚本正在临时压缩包预览目录（'$PSScriptRoot'）中运行。请先将整个 ZIP 压缩包完整解压到普通文件夹（保持 Deploy.ps1 与 payload 目录在同一目录下）后再运行安装。" }
+                "zh-TW" { throw "偵測到指令碼正在暫存壓縮檔預覽目錄（'$PSScriptRoot'）中執行。請先將整個 ZIP 壓縮檔完整解壓縮到一般資料夾（保持 Deploy.ps1 與 payload 目錄在同一目錄下）後再執行安裝。" }
+                default {
+                    throw ("Deploy.ps1 appears to be running from inside a temporary ZIP/archive preview folder ('$PSScriptRoot'). " +
+                           "Please extract the ENTIRE ZIP archive to a regular folder (keeping Deploy.ps1 and the 'payload' directory together) before running Deploy.ps1.")
+                }
+            }
         }
 
         $bundledPayload = Join-Path $PSScriptRoot "payload"
@@ -2346,8 +2353,14 @@ try {
                        "Please run '.\scripts\Build-Package.ps1' first (or pass -PayloadDir explicitly).")
             }
         } else {
-            throw ("Payload directory not found at '$PSScriptRoot\payload'. " +
-                   "Please extract the entire ZIP archive (keeping Deploy.ps1 and the 'payload' folder together) before running Deploy.ps1.")
+            switch ($uiLang) {
+                "zh-CN" { throw "未找到 payload 目录（'$PSScriptRoot\payload'）。请先将整个 ZIP 压缩包完整解压（保持 Deploy.ps1 与 payload 目录在同一目录下）后再运行安装。" }
+                "zh-TW" { throw "找不到 payload 目錄（'$PSScriptRoot\payload'）。請先將整個 ZIP 壓縮檔完整解壓縮（保持 Deploy.ps1 與 payload 目錄在同一目錄下）後再執行安裝。" }
+                default {
+                    throw ("Payload directory not found at '$PSScriptRoot\payload'. " +
+                           "Please extract the entire ZIP archive (keeping Deploy.ps1 and the 'payload' folder together) before running Deploy.ps1.")
+                }
+            }
         }
     } else {
         $PayloadDir = Clear-TrailingPathSeparator -PathValue ([System.IO.Path]::GetFullPath($PayloadDir))
@@ -2365,26 +2378,34 @@ try {
     $cfgDefaultsDir = Join-Path $PayloadDir "resources\config_defaults"
     $cfgDefaultMain = Join-Path $cfgDefaultsDir "config.toml"
 
-    if (-not (Test-Path -LiteralPath $hostPayloadExe -PathType Leaf)) {
-        throw "Required payload binary missing: '$hostPayloadExe'. Please extract the entire ZIP archive intact before running Deploy.ps1."
-    }
-    if (-not (Test-Path -LiteralPath $watchdogPayloadExe -PathType Leaf)) {
-        throw "Required payload binary missing: '$watchdogPayloadExe'. Please extract the entire ZIP archive intact before running Deploy.ps1."
-    }
-    if (-not (Test-Path -LiteralPath $workerPayloadExe -PathType Leaf)) {
-        throw "Required payload binary missing: '$workerPayloadExe'. Please extract the entire ZIP archive intact before running Deploy.ps1."
+    foreach ($requiredBin in @($hostPayloadExe, $watchdogPayloadExe, $workerPayloadExe)) {
+        if (-not (Test-Path -LiteralPath $requiredBin -PathType Leaf)) {
+            switch ($uiLang) {
+                "zh-CN" { throw "缺少必需的安装文件：'$requiredBin'。请确认已完整解压整个 ZIP 压缩包后再运行安装。" }
+                "zh-TW" { throw "缺少必要的安裝檔案：'$requiredBin'。請確認已完整解壓縮整個 ZIP 壓縮檔後再執行安裝。" }
+                default { throw "Required payload binary missing: '$requiredBin'. Please extract the entire ZIP archive intact before running Deploy.ps1." }
+            }
+        }
     }
     if (-not (Test-Path -LiteralPath $uninstallPayloadPs1 -PathType Leaf)) {
         $repoUninstallFallback = Join-Path $PSScriptRoot "Uninstall.ps1"
         if ($explicitPayloadDir -and $isRepoScriptsDir -and (Test-Path -LiteralPath $repoUninstallFallback -PathType Leaf)) {
             $uninstallPayloadPs1 = [System.IO.Path]::GetFullPath($repoUninstallFallback)
         } else {
-            throw "Required payload script missing: '$uninstallPayloadPs1'. Please extract the entire ZIP archive intact before running Deploy.ps1."
+            switch ($uiLang) {
+                "zh-CN" { throw "缺少必需的卸载脚本：'$uninstallPayloadPs1'。请确认已完整解压整个 ZIP 压缩包后再运行安装。" }
+                "zh-TW" { throw "缺少必要的解除安裝指令碼：'$uninstallPayloadPs1'。請確認已完整解壓縮整個 ZIP 壓縮檔後再執行安裝。" }
+                default { throw "Required payload script missing: '$uninstallPayloadPs1'. Please extract the entire ZIP archive intact before running Deploy.ps1." }
+            }
         }
     }
     $tomlFiles = @(Get-ChildItem -Path (Join-Path $cfgDefaultsDir "*.toml") -File -ErrorAction SilentlyContinue)
     if ((-not (Test-Path -LiteralPath $cfgDefaultMain -PathType Leaf)) -or ($tomlFiles.Count -lt 1)) {
-        throw "Required default configuration missing at '$cfgDefaultMain'. Please extract the entire ZIP archive intact before running Deploy.ps1."
+        switch ($uiLang) {
+            "zh-CN" { throw "缺少默认配置文件：'$cfgDefaultMain'。请确认已完整解压整个 ZIP 压缩包后再运行安装。" }
+            "zh-TW" { throw "缺少預設設定檔：'$cfgDefaultMain'。請確認已完整解壓縮整個 ZIP 壓縮檔後再執行安裝。" }
+            default { throw "Required default configuration missing at '$cfgDefaultMain'. Please extract the entire ZIP archive intact before running Deploy.ps1." }
+        }
     }
 
     # -------------------------------------------------------------------------
@@ -2394,9 +2415,15 @@ try {
         $binArch = Get-PeBinaryArchitecture -FilePath $binPath
         if ($binArch -ne $nativeOsArch) {
             $binName = [System.IO.Path]::GetFileName($binPath)
-            throw ("Binary architecture mismatch: '$binName' targets '$binArch', " +
-                   "but this Windows installation is native '$nativeOsArch'. " +
-                   "Please use the 'LiteShell-win-$nativeOsArch.zip' package instead.")
+            switch ($uiLang) {
+                "zh-CN" { throw "安装包架构不匹配：'$binName' 为 '$binArch' 版本，但当前 Windows 为原生 '$nativeOsArch' 架构。请改用 'LiteShell-win-$nativeOsArch.zip' 安装包。" }
+                "zh-TW" { throw "安裝包架構不符：'$binName' 為 '$binArch' 版本，但目前 Windows 為原生 '$nativeOsArch' 架構。請改用 'LiteShell-win-$nativeOsArch.zip' 安裝包。" }
+                default {
+                    throw ("Binary architecture mismatch: '$binName' targets '$binArch', " +
+                           "but this Windows installation is native '$nativeOsArch'. " +
+                           "Please use the 'LiteShell-win-$nativeOsArch.zip' package instead.")
+                }
+            }
         }
     }
 

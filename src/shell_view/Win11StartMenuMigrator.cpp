@@ -892,8 +892,17 @@ void ExtractPinnedCandidatesRecursive(
            EqualsCaseInsensitiveAsciiW(raw, kShellClsidQuickAccess);
 }
 
+[[nodiscard]] bool IsNativeSettingsAumid(std::wstring_view aumid) noexcept {
+    return ContainsIgnoreCaseAsciiW(aumid, L"windows.immersivecontrolpanel");
+}
+
+[[nodiscard]] bool IsNativeSettingsRootUri(std::wstring_view uri) noexcept {
+    return EqualsCaseInsensitiveAsciiW(uri, L"ms-settings:") ||
+           EqualsCaseInsensitiveAsciiW(uri, L"ms-settings://");
+}
+
 [[nodiscard]] bool IsKnownNativeShellOnlyAumid(std::wstring_view aumid) noexcept {
-    return ContainsIgnoreCaseAsciiW(aumid, L"windows.immersivecontrolpanel") ||
+    return IsNativeSettingsAumid(aumid) ||
            ContainsIgnoreCaseAsciiW(aumid, L"microsoft.windowsstore") ||
            ContainsIgnoreCaseAsciiW(aumid, L"microsoft.windowscalculator") ||
            ContainsIgnoreCaseAsciiW(aumid, L"microsoft.sechealthui") ||
@@ -1024,6 +1033,27 @@ void RecomputeItemIdAndCache(core::PinnedAppItem& item) {
     return entry;
 }
 
+[[nodiscard]] std::optional<MigratedPinnedEntry> BuildNativeSettingsEntry(
+    std::wstring_view display_name) {
+    core::PinnedAppItem unpacked =
+        PinnedItemsManager::UnpackAndDecoupleTarget(kSettingsTargetUri, display_name);
+    if (unpacked.id.empty()) {
+        return std::nullopt;
+    }
+    unpacked.type = "uri";
+    unpacked.target = std::wstring(kSettingsTargetUri);
+    unpacked.aumid = kSettingsAumid;
+    unpacked.args.clear();
+    unpacked.working_dir.clear();
+    RecomputeItemIdAndCache(unpacked);
+
+    MigratedPinnedEntry entry{};
+    entry.item = std::move(unpacked);
+    entry.preferred_icon_source = std::wstring(kSettingsAumid);
+    entry.preferred_icon_is_uwp = false;
+    return entry;
+}
+
 [[nodiscard]] std::optional<MigratedPinnedEntry> FinalizeMigratedEntry(MigratedPinnedEntry entry) {
     if (entry.item.id.empty()) {
         return std::nullopt;
@@ -1097,6 +1127,9 @@ void RecomputeItemIdAndCache(core::PinnedAppItem& item) {
 
     if (StartsWithIgnoreCaseW(arg, L"shell:AppsFolder\\")) {
         const std::wstring aumid = arg.substr(17);
+        if (IsNativeSettingsAumid(aumid)) {
+            return BuildNativeSettingsEntry(display_name);
+        }
         if (!IsPackagedAumidUsableWithoutNativeShell(aumid)) {
             return std::nullopt;
         }
@@ -1155,6 +1188,10 @@ void RecomputeItemIdAndCache(core::PinnedAppItem& item) {
         return std::nullopt;
     }
 
+    if (IsNativeSettingsRootUri(arg)) {
+        return BuildNativeSettingsEntry(display_name);
+    }
+
     if (LocalDirectoryExistsOnDisk(arg)) {
         core::PinnedAppItem dir_item = PinnedItemsManager::UnpackAndDecoupleTarget(arg, display_name);
         if (!dir_item.id.empty()) {
@@ -1192,6 +1229,9 @@ void RecomputeItemIdAndCache(core::PinnedAppItem& item) {
                     IsNativeFileExplorerVirtualClsid(parsed_target)) {
                     return BuildNativeFileExplorerEntry(cand.fallback_name);
                 }
+                if (IsNativeSettingsAumid(parsed.aumid) || IsNativeSettingsRootUri(parsed_target)) {
+                    return BuildNativeSettingsEntry(cand.fallback_name);
+                }
                 if (IsExplorerExePath(parsed_target)) {
                     return TryResolveExplorerExePin(parsed.arguments, cand.fallback_name);
                 }
@@ -1200,6 +1240,11 @@ void RecomputeItemIdAndCache(core::PinnedAppItem& item) {
         core::PinnedAppItem unpacked = PinnedItemsManager::UnpackAndDecoupleTarget(expanded, cand.fallback_name);
         if (unpacked.id.empty()) {
             return std::nullopt;
+        }
+        if (IsNativeSettingsAumid(unpacked.aumid) ||
+            IsNativeSettingsAumid(unpacked.target) ||
+            IsNativeSettingsRootUri(unpacked.target)) {
+            return BuildNativeSettingsEntry(unpacked.name);
         }
         if (unpacked.type == "win32_app" && IsExplorerExePath(unpacked.target)) {
             return TryResolveExplorerExePin(unpacked.args, unpacked.name);
@@ -1254,7 +1299,10 @@ void RecomputeItemIdAndCache(core::PinnedAppItem& item) {
             (target_path.empty() && cand.value.find(L'!') != std::wstring::npos && !IsUriSchemePath(cand.value));
 
         if (is_packaged) {
-            // Pure UWP CoreWindow apps (HostEnv == 1: Store, Settings, Calculator, Security, etc.)
+            if (IsNativeSettingsAumid(cand.value)) {
+                return BuildNativeSettingsEntry(display_name);
+            }
+            // Pure UWP CoreWindow apps (HostEnv == 1: Store, Calculator, Security, etc.)
             // require native Explorer's ImmersiveShell/ApplicationFrameHost and fail under LiteShell.
             if ((has_host_env && host_env == 1u) || IsKnownNativeShellOnlyAumid(cand.value)) {
                 return std::nullopt;
@@ -1285,6 +1333,9 @@ void RecomputeItemIdAndCache(core::PinnedAppItem& item) {
             return std::nullopt;
         }
 
+        if (IsNativeSettingsAumid(cand.value) || IsNativeSettingsRootUri(target_path)) {
+            return BuildNativeSettingsEntry(display_name);
+        }
         if (EqualsCaseInsensitiveAsciiW(cand.value, L"Microsoft.Windows.Explorer") ||
             IsNativeFileExplorerVirtualClsid(target_path)) {
             return BuildNativeFileExplorerEntry(display_name);
@@ -1348,6 +1399,9 @@ void RecomputeItemIdAndCache(core::PinnedAppItem& item) {
     }
 
     // 3. Not found in shell:AppsFolder
+    if (IsNativeSettingsAumid(cand.value)) {
+        return BuildNativeSettingsEntry(cand.fallback_name);
+    }
     // If it was a packaged UWP app (P~... or AUMID with '!'), it is uninstalled or a ghost stub -> skip.
     if (cand.kind == RawPinKind::AppsFolderPackaged ||
         (cand.value.find(L'!') != std::wstring::npos &&
@@ -1365,6 +1419,9 @@ void RecomputeItemIdAndCache(core::PinnedAppItem& item) {
         return std::nullopt;
     }
 
+    if (IsNativeSettingsRootUri(expanded)) {
+        return BuildNativeSettingsEntry(cand.fallback_name);
+    }
     if (IsNativeFileExplorerVirtualClsid(expanded) || IsExplorerExePath(expanded)) {
         return BuildNativeFileExplorerEntry(cand.fallback_name);
     }

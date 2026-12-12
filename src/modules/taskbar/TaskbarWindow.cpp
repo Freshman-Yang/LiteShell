@@ -436,17 +436,13 @@ bool TaskbarWindow::Initialize(
     ole_drop_target_.Attach(raw_drop_target);
     ::RegisterDragDrop(GetHwnd(), ole_drop_target_.Get());
 
-    // Subscribe to console display power state so minute clock suspends while screen is off
+    // Subscribe to console display power state so minute clock suspends while screen is off.
+    // OS Energy Saver / Power Saving / Battery % / AC-DC notifications are centrally owned by
+    // ThemeManager & ShellHostApp and fanned out via SystemStatusChangedEvent in deterministic order.
     power_notify_handle_ = ::RegisterPowerSettingNotification(
         GetHwnd(),
         &GUID_CONSOLE_DISPLAY_STATE,
         DEVICE_NOTIFY_WINDOW_HANDLE);
-    if (monitor_info_.is_primary) {
-        power_saving_notify_handle_ = ::RegisterPowerSettingNotification(
-            GetHwnd(),
-            &GUID_POWER_SAVING_STATUS,
-            DEVICE_NOTIFY_WINDOW_HANDLE);
-    }
 
     if (monitor_info_.is_primary && ctx_.inputHook) {
         ctx_.inputHook->SetImeToggleObserverWindow(
@@ -482,10 +478,6 @@ void TaskbarWindow::Shutdown() noexcept {
     if (power_notify_handle_ != nullptr) {
         ::UnregisterPowerSettingNotification(power_notify_handle_);
         power_notify_handle_ = nullptr;
-    }
-    if (power_saving_notify_handle_ != nullptr) {
-        ::UnregisterPowerSettingNotification(power_saving_notify_handle_);
-        power_saving_notify_handle_ = nullptr;
     }
 
     if (IsValid()) {
@@ -563,15 +555,6 @@ void TaskbarWindow::UpdateMonitorGeometry(const os::MonitorInfo& monitor_info) {
             } else {
                 ctx_.inputHook->ClearImeToggleObserverWindow(GetHwnd());
             }
-        }
-        if (monitor_info_.is_primary && power_saving_notify_handle_ == nullptr) {
-            power_saving_notify_handle_ = ::RegisterPowerSettingNotification(
-                GetHwnd(),
-                &GUID_POWER_SAVING_STATUS,
-                DEVICE_NOTIFY_WINDOW_HANDLE);
-        } else if (!monitor_info_.is_primary && power_saving_notify_handle_ != nullptr) {
-            ::UnregisterPowerSettingNotification(power_saving_notify_handle_);
-            power_saving_notify_handle_ = nullptr;
         }
     }
     if (app_strip_) {
@@ -1982,9 +1965,6 @@ std::optional<LRESULT> TaskbarWindow::HandleMessage(
                     need_full_repaint = true;
                 }
                 if (clock_res.minute_changed) {
-                    if (status_strip_->RefreshBatteryState()) {
-                        need_full_repaint = true;
-                    }
                     if (status_strip_->RefreshImeState()) {
                         need_full_repaint = true;
                     }
@@ -2044,18 +2024,18 @@ std::optional<LRESULT> TaskbarWindow::HandleMessage(
                         PaintTaskbarFrame();
                     }
                 }
-            } else if (pbs->PowerSetting == GUID_POWER_SAVING_STATUS && !is_display_off_) {
-                if (status_strip_) {
-                    status_strip_->RefreshBatteryState();
-                }
-                StartOrStopFrameTimer();
+            }
+            return TRUE;
+        }
+        if (wparam == PBT_APMPOWERSTATUSCHANGE) {
+            StartOrStopFrameTimer();
+            if (!is_display_off_ && status_strip_ && status_strip_->RefreshBatteryState()) {
                 widget_host_.InvalidateAll();
                 PaintTaskbarFrame();
             }
             return TRUE;
         }
-        if (wparam == PBT_APMPOWERSTATUSCHANGE ||
-            wparam == PBT_APMRESUMEAUTOMATIC ||
+        if (wparam == PBT_APMRESUMEAUTOMATIC ||
             wparam == PBT_APMRESUMESUSPEND) {
             if (status_strip_) {
                 status_strip_->RefreshClockText();

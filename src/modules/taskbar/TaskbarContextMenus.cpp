@@ -1735,6 +1735,17 @@ void TaskbarContextMenus::ShowStatusAreaMenu(
         items_.push_back(std::move(entry));
     };
 
+    auto open_settings_tab = [this, monitor](events::SettingsTargetTab tab) {
+        if (ctx_.eventBus != nullptr) {
+            events::RequestToggleFlyoutEvent ev{};
+            ev.target = events::FlyoutKind::SettingsDialog;
+            ev.mode = events::FlyoutToggleMode::OpenOnly;
+            ev.anchorMonitor = monitor;
+            ev.settingsTab = tab;
+            ctx_.eventBus->Publish(ev);
+        }
+    };
+
     const RectI resolved_anchor =
         !anchor_screen_rect.IsEmpty()
             ? anchor_screen_rect
@@ -1745,7 +1756,7 @@ void TaskbarContextMenus::ShowStatusAreaMenu(
             add_item(
                 SelectZhEn(L"网络和 Internet 设置", L"Network & Internet settings"),
                 core::FluentIconGlyph::NetworkEthernet,
-                [launch_cpl]() { launch_cpl(L"ncpa.cpl"); });
+                [open_settings_tab]() { open_settings_tab(events::SettingsTargetTab::Network); });
             break;
 
         case StatusAreaMenuTarget::Volume:
@@ -1781,7 +1792,7 @@ void TaskbarContextMenus::ShowStatusAreaMenu(
             add_item(
                 SelectZhEn(L"调整日期和时间", L"Adjust date and time"),
                 core::FluentIconGlyph::Clock,
-                [launch_cpl]() { launch_cpl(L"timedate.cpl"); });
+                [open_settings_tab]() { open_settings_tab(events::SettingsTargetTab::TimeAndLanguage); });
             break;
 
         case StatusAreaMenuTarget::Ime: {
@@ -1890,16 +1901,7 @@ void TaskbarContextMenus::ShowStatusAreaMenu(
             add_item(
                 SelectZhEn(L"语言与输入设置", L"Language & input settings"),
                 core::FluentIconGlyph::Settings,
-                [this, monitor]() {
-                    if (ctx_.eventBus != nullptr) {
-                        events::RequestToggleFlyoutEvent ev{};
-                        ev.target = events::FlyoutKind::SettingsDialog;
-                        ev.mode = events::FlyoutToggleMode::OpenOnly;
-                        ev.anchorMonitor = monitor;
-                        ev.settingsTab = events::SettingsTargetTab::TimeAndLanguage;
-                        ctx_.eventBus->Publish(ev);
-                    }
-                });
+                [open_settings_tab]() { open_settings_tab(events::SettingsTargetTab::TimeAndLanguage); });
             add_item(
                 SelectZhEn(L"切换快捷键", L"Input hotkeys"),
                 core::FluentIconGlyph::Keyboard,

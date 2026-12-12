@@ -528,13 +528,20 @@ bool ThemeManager::HandleSystemBroadcastMessage(
             if (pbs->DataLength >= sizeof(DWORD)) {
                 DWORD value = 0;
                 std::memcpy(&value, pbs->Data, sizeof(value));
-                if (pbs->PowerSetting == kGuidEnergySaverStatus) {
-                    os::PowerAndSession::UpdateOsEnergySaverStatus(value != 0u);
-                    return RefreshTheme(/*force_broadcast=*/false);
-                }
-                if (pbs->PowerSetting == GUID_POWER_SAVING_STATUS) {
-                    os::PowerAndSession::UpdateOsPowerSavingStatus(value != 0u);
-                    return RefreshTheme(/*force_broadcast=*/false);
+                if (pbs->PowerSetting == kGuidEnergySaverStatus ||
+                    pbs->PowerSetting == GUID_POWER_SAVING_STATUS) {
+                    const bool prev_os_saver = os::PowerAndSession::IsOsPowerSaverActive();
+                    if (pbs->PowerSetting == kGuidEnergySaverStatus) {
+                        os::PowerAndSession::UpdateOsEnergySaverStatus(value != 0u);
+                    } else {
+                        os::PowerAndSession::UpdateOsPowerSavingStatus(value != 0u);
+                    }
+                    const bool theme_changed = RefreshTheme(/*force_broadcast=*/false);
+                    const bool next_os_saver = os::PowerAndSession::IsOsPowerSaverActive();
+                    if (event_bus_ != nullptr && next_os_saver != prev_os_saver) {
+                        event_bus_->Publish(events::SystemStatusChangedEvent{});
+                    }
+                    return theme_changed;
                 }
             }
         } else if (wParam == PBT_APMPOWERSTATUSCHANGE ||

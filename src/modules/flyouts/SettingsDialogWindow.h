@@ -125,6 +125,7 @@ private:
     enum class OverlayModalKind : uint8_t {
         None = 0,
         UninstallConfirm,
+        ExitLiteShellConfirm,
         RestoreDefaultsConfirm,
         ResolutionRevertConfirm,
         UpdateDeployConfirm,
@@ -357,6 +358,7 @@ private:
     void ExportDiagnosticBundleWithToast();
     void ExecuteConfirmedRestoreDefaults();
     void RequestHostRestart();
+    void ExecuteConfirmedExitLiteShell();
     void ExecuteConfirmedUninstall();
     void ExecuteConfirmedUpdateDeploy();
     void StartEnhancedOcrDownload();

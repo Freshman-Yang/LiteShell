@@ -52,6 +52,10 @@ inline constexpr wchar_t kHeartbeatEventName[] = L"Local\\LiteShell_Host_Heartbe
 // Auto-reset event signaled by Host.exe when config.toml updates log_level so Watchdog hot-syncs.
 inline constexpr wchar_t kLogLevelSyncEventName[] = L"Local\\LiteShell_LogLevel_Sync_Event";
 
+// Manual-reset event signaled by Host.exe right before an intentional CleanExit (WM_ENDSESSION / --exit)
+// so Watchdog can distinguish planned shutdown from external TerminateProcess(h, 0).
+inline constexpr wchar_t kCleanExitAckEventName[] = L"Local\\LiteShell_Host_CleanExit_Ack_Event";
+
 // Global input injection signature ("LSHL_INP") written into KEYBDINPUT::dwExtraInfo
 // when InputHookThread injects dummy 0xFF key or Clipboard injects Ctrl+V, preventing WH_KEYBOARD_LL self-loop.
 inline constexpr ULONG_PTR kInputInjectionSignature = static_cast<ULONG_PTR>(0x4C53484C5F494E50ULL);
@@ -172,6 +176,7 @@ inline constexpr const wchar_t* kControlPanelAumid = L"Microsoft.Windows.Control
 
 namespace constants {
 using ::liteshell::BuildSessionHostIpcPipeName;
+using ::liteshell::kCleanExitAckEventName;
 using ::liteshell::kDesktopWindowClass;
 using ::liteshell::kExplorerSessionInfoSubKeyPrefix;
 using ::liteshell::kExplorerStartupHasBeenRunSubKeyName;

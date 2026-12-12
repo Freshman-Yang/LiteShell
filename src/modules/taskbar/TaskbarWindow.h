@@ -230,7 +230,6 @@ private:
     uint32_t active_flyout_mask_ = 0;
     events::OcclusionState occlusion_state_ = events::OcclusionState::Normal;
     HPOWERNOTIFY power_notify_handle_ = nullptr;
-    HPOWERNOTIFY power_saving_notify_handle_ = nullptr;
 
     // Touch swipe-up & Pill Handle hover state
     bool pill_handle_hovered_ = false;

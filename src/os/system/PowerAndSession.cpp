@@ -517,7 +517,7 @@ BatteryStatusSnapshot PowerAndSession::QueryBatteryStatus() noexcept {
     }
 
     const bool on_dc = !out.ac_online && !out.is_charging;
-    const bool os_saver = on_dc && (sps.SystemStatusFlag == 1u);
+    const bool os_saver = IsOsPowerSaverActive() || (on_dc && (sps.SystemStatusFlag == 1u));
     out.battery_saver = IsCustomPowerSaverActive() || os_saver;
     out.is_critical = on_dc && (out.percent <= 10u || (sps.BatteryFlag & 4u) != 0u);
     out.is_low = on_dc && (out.is_critical || out.percent <= 20u || (sps.BatteryFlag & 2u) != 0u);

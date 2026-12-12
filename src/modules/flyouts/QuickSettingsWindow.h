@@ -248,8 +248,6 @@ private:
     CastSnapshot cast_snapshot_{};
 
     // Power, Rotation & Projection states
-    HPOWERNOTIFY power_setting_notify_handle_ = nullptr;
-    HPOWERNOTIFY energy_saver_notify_handle_ = nullptr;
     os::BatteryStatusSnapshot battery_snapshot_{};
     bool has_battery_ = false;
     bool is_on_dc_battery_ = false;

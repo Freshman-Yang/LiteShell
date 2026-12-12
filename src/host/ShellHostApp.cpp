@@ -879,6 +879,14 @@ void ShellHostApp::SetPreserveImeOnCleanExit(bool preserve) noexcept {
     g_preserve_ime_on_clean_exit.store(preserve, std::memory_order_release);
 }
 
+void ShellHostApp::SignalWatchdogCleanExitAck() noexcept {
+    if (HANDLE ev = ::OpenEventW(EVENT_MODIFY_STATE, FALSE, kCleanExitAckEventName);
+        ev != nullptr) {
+        (void)::SetEvent(ev);
+        ::CloseHandle(ev);
+    }
+}
+
 bool ShellHostApp::OnImmediateHookAction(uint32_t action_id, void* context) noexcept {
     HostExitCode urgent_code = HostExitCode::CleanExit;
     if (action_id == static_cast<uint32_t>(HotkeyActionId::EmergencyFallbackExplorer)) {
@@ -909,6 +917,9 @@ bool ShellHostApp::OnImmediateHookAction(uint32_t action_id, void* context) noex
 
 void ShellHostApp::RequestExit(HostExitCode exit_code) noexcept {
     const uint32_t effective_val = UpgradeStoredExitCode(exit_code_, ToExitCodeValue(exit_code));
+    if (effective_val == ToExitCodeValue(HostExitCode::CleanExit)) {
+        SignalWatchdogCleanExitAck();
+    }
     if (auto cb = GetExitDeadManSwitchCallback(); cb != nullptr) {
         cb(static_cast<HostExitCode>(effective_val), false);
     }
@@ -1305,6 +1316,7 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
                 startup_pipeline_.Stop();
                 (void)ime_compat::RestoreManagedImeAtRoot(HKEY_CURRENT_USER, false);
                 SetPreserveImeOnCleanExit(true);
+                SignalWatchdogCleanExitAck();
                 exit_code_.store(ToExitCodeValue(HostExitCode::CleanExit), std::memory_order_release);
                 ::PostQuitMessage(static_cast<int>(HostExitCode::CleanExit));
             }

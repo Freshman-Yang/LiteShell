@@ -189,6 +189,7 @@ private:
     float scroll_offset_dip_ = 0.0f;
     int32_t hovered_row_ = -1;
     int32_t pressed_row_ = -1;
+    std::optional<ui::MouseButton> pressed_row_button_;
     int32_t selected_row_ = -1;
     size_t last_visible_first_ = 0;
     size_t last_visible_last_ = 0;

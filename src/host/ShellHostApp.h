@@ -67,6 +67,7 @@ public:
 
     [[nodiscard]] static bool ShouldPreserveImeOnCleanExit() noexcept;
     static void SetPreserveImeOnCleanExit(bool preserve) noexcept;
+    static void SignalWatchdogCleanExitAck() noexcept;
 
     // Parses explorer.exe-compatible CLI arguments (e.g. "/select,<path>", "<folder_path>")
     // and dispatches RequestNavigateAndSelectEvent on the main UI thread.

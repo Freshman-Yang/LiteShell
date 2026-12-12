@@ -44,6 +44,7 @@ struct SearchItem {
 
     AppItemType type = AppItemType::Win32;
     uint8_t source_tag = 0; // 0 = scanned catalog item, 1 = pinned-only supplement, 2 = start-menu-only scanned item (deduped against Settings in Launcher)
+    int8_t score_bias = 0;  // Optional static ranking bias (e.g. built-in command priority/safety ordering)
 };
 
 using AppItem = SearchItem;

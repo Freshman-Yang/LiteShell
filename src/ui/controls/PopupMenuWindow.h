@@ -49,6 +49,7 @@ struct PopupMenuPlacement {
     float min_width_dip = 204.0f;
     float max_width_dip = 340.0f;
     bool dismiss_other_flyouts = true;
+    bool toggle_on_right_click = false;
 };
 
 struct PopupMenuItem {

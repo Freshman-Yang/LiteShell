@@ -748,6 +748,7 @@ void StartAllAppsView::LoadFromCatalog(bool preserve_state) {
         jump_overlay_active_ = false;
         hovered_row_ = -1;
         pressed_row_ = -1;
+        pressed_row_button_.reset();
         selected_row_ = -1;
         hovered_jump_tile_ = -1;
         pressed_jump_tile_ = -1;
@@ -1140,6 +1141,7 @@ void StartAllAppsView::ResetTransientUiState() noexcept {
     smooth_scroll_.Cancel(GetHost(), 0.0f);
     hovered_row_ = -1;
     pressed_row_ = -1;
+    pressed_row_button_.reset();
     selected_row_ = -1;
     last_visible_first_ = 0;
     last_visible_last_ = 0;
@@ -1172,6 +1174,7 @@ void StartAllAppsView::ReleaseAllMemory() noexcept {
     smooth_scroll_.Cancel(GetHost(), 0.0f);
     hovered_row_ = -1;
     pressed_row_ = -1;
+    pressed_row_button_.reset();
     selected_row_ = -1;
     last_visible_first_ = 0;
     last_visible_last_ = 0;
@@ -1939,8 +1942,9 @@ void StartAllAppsView::OnMouseDown(ui::MouseEvent& event) {
         }
 
         const int32_t hit = HitTestRowAt(event.local_pos_dip);
-        if (hit >= 0) {
+        if (hit >= 0 && !pressed_row_button_.has_value()) {
             pressed_row_ = hit;
+            pressed_row_button_ = ui::MouseButton::Left;
             CaptureMouse();
             Invalidate();
             event.handled = true;
@@ -1951,7 +1955,18 @@ void StartAllAppsView::OnMouseDown(ui::MouseEvent& event) {
     if (event.button == ui::MouseButton::Right) {
         const int32_t hit = HitTestRowAt(event.local_pos_dip);
         if (hit >= 0 && static_cast<size_t>(hit) < rows_.size()) {
-            const auto* app = GetRowAppEntry(rows_[static_cast<size_t>(hit)]);
+            const DisplayRow& row = rows_[static_cast<size_t>(hit)];
+            if (row.kind == RowKind::FolderItem) {
+                if (!scrollbar_dragging_ && !pressed_row_button_.has_value()) {
+                    pressed_row_ = hit;
+                    pressed_row_button_ = ui::MouseButton::Right;
+                    CaptureMouse();
+                    Invalidate();
+                    event.handled = true;
+                }
+                return;
+            }
+            const auto* app = GetRowAppEntry(row);
             if (app != nullptr && on_app_context_menu_) {
                 PointI screen_pt{};
                 if (GetHost() != nullptr && GetHost()->GetHwnd() != nullptr) {
@@ -1971,11 +1986,11 @@ void StartAllAppsView::OnMouseDown(ui::MouseEvent& event) {
 }
 
 void StartAllAppsView::OnMouseUp(ui::MouseEvent& event) {
-    if (event.button != ui::MouseButton::Left) {
+    if (event.button != ui::MouseButton::Left && event.button != ui::MouseButton::Right) {
         return;
     }
 
-    if (scrollbar_dragging_) {
+    if (event.button == ui::MouseButton::Left && scrollbar_dragging_) {
         scrollbar_dragging_ = false;
         ReleaseMouseCapture();
         Invalidate();
@@ -1983,7 +1998,7 @@ void StartAllAppsView::OnMouseUp(ui::MouseEvent& event) {
         return;
     }
 
-    if (jump_overlay_active_ && pressed_jump_tile_ >= 0) {
+    if (event.button == ui::MouseButton::Left && jump_overlay_active_ && pressed_jump_tile_ >= 0) {
         const int32_t target = pressed_jump_tile_;
         const int32_t hit = HitTestJumpTileAt(event.local_pos_dip);
         pressed_jump_tile_ = -1;
@@ -2003,21 +2018,18 @@ void StartAllAppsView::OnMouseUp(ui::MouseEvent& event) {
         return;
     }
 
-    if (pressed_row_ >= 0) {
+    if (pressed_row_ >= 0 && pressed_row_button_.has_value() && event.button == *pressed_row_button_) {
         const int32_t target = pressed_row_;
+        const ui::MouseButton active_button = *pressed_row_button_;
         const int32_t hit = HitTestRowAt(event.local_pos_dip);
         pressed_row_ = -1;
+        pressed_row_button_.reset();
         ReleaseMouseCapture();
         event.handled = true;
 
         if (hit == target && static_cast<size_t>(target) < rows_.size()) {
             const DisplayRow row = rows_[static_cast<size_t>(target)];
-            if (row.kind == RowKind::SectionHeader) {
-                smooth_scroll_.Cancel(GetHost(), scroll_offset_dip_);
-                jump_overlay_active_ = true;
-                hovered_jump_tile_ = -1;
-                pressed_jump_tile_ = -1;
-            } else if (row.kind == RowKind::FolderItem) {
+            if (row.kind == RowKind::FolderItem) {
                 auto& folder = folders_[top_entries_[row.top_index].folder_index];
                 folder.expanded = !folder.expanded;
                 if (folder.expanded) {
@@ -2027,13 +2039,20 @@ void StartAllAppsView::OnMouseUp(ui::MouseEvent& event) {
                 }
                 RebuildDisplayRows();
                 ClampScrollOffset();
-            } else if (const auto* app = GetRowAppEntry(row); app != nullptr) {
-                const shell_view::CatalogAppEntry app_copy = *app;
-                const bool run_admin =
-                    ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl) &&
-                    ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
-                if (on_activate_app_) {
-                    on_activate_app_(app_copy, run_admin);
+            } else if (active_button == ui::MouseButton::Left) {
+                if (row.kind == RowKind::SectionHeader) {
+                    smooth_scroll_.Cancel(GetHost(), scroll_offset_dip_);
+                    jump_overlay_active_ = true;
+                    hovered_jump_tile_ = -1;
+                    pressed_jump_tile_ = -1;
+                } else if (const auto* app = GetRowAppEntry(row); app != nullptr) {
+                    const shell_view::CatalogAppEntry app_copy = *app;
+                    const bool run_admin =
+                        ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl) &&
+                        ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+                    if (on_activate_app_) {
+                        on_activate_app_(app_copy, run_admin);
+                    }
                 }
             }
         }
@@ -2076,6 +2095,7 @@ void StartAllAppsView::OnMouseWheel(ui::MouseEvent& event) {
 void StartAllAppsView::OnMouseCaptureLost() {
     scrollbar_dragging_ = false;
     pressed_row_ = -1;
+    pressed_row_button_.reset();
     pressed_jump_tile_ = -1;
     Invalidate();
 }

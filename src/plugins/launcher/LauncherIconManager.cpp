@@ -322,9 +322,6 @@ ID2D1Bitmap* LauncherIconManager::GetIcon(
     }
 
     if (item.type == AppItemType::Command) {
-        if (item.action_path == L"internal://uninstall") {
-            return GetCommandD2DBitmap(pRT);
-        }
         return nullptr;
     }
 

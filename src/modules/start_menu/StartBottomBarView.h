@@ -136,6 +136,7 @@ public:
     void OnMouseLeave(ui::MouseEvent& event) override;
     void OnMouseDown(ui::MouseEvent& event) override;
     void OnMouseUp(ui::MouseEvent& event) override;
+    void OnMouseCaptureLost() override;
     void OnKeyDown(ui::KeyEvent& event) override;
     void OnFocusGained() override;
     void OnFocusLost() override;
@@ -160,6 +161,7 @@ private:
     BottomBarFocusStop focused_stop_ = BottomBarFocusStop::UserCard;
     std::optional<BottomBarFocusStop> hovered_stop_;
     std::optional<BottomBarFocusStop> pressed_stop_;
+    std::optional<ui::MouseButton> pressed_button_;
 
     OpenMenuCallback on_open_menu_;
     DismissStartMenuCallback on_dismiss_start_menu_;

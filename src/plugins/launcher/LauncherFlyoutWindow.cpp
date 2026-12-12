@@ -1331,15 +1331,8 @@ void LauncherFlyoutWindow::OnPaint(const RECT& /*rcPaint*/) {
             const D2D1_RECT_F iconRect = D2D1::RectF(
                 iconLeft, iconTop, iconLeft + 36.0f * s, iconTop + 36.0f * s);
 
-            if (item.type == AppItemType::Command &&
-                item.action_path == L"internal://refresh" &&
-                ctx_.brushFontCache != nullptr) {
-                ctx_.brushFontCache->DrawLauncherSearchLogo(
-                    dc,
-                    RectF{iconRect.left, iconRect.top, iconRect.right, iconRect.bottom},
-                    32.0f * s);
-            } else if (ID2D1Bitmap* pIcon =
-                           LauncherIconManager::GetIcon(item, dc, m_hwnd)) {
+            if (ID2D1Bitmap* pIcon =
+                    LauncherIconManager::GetIcon(item, dc, m_hwnd)) {
                 dc->DrawBitmap(
                     pIcon, iconRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             } else if (ctx_.brushFontCache != nullptr || m_itemGlyphFormat) {
@@ -2154,6 +2147,34 @@ void LauncherFlyoutWindow::ExecuteItem(const SearchItem& item) {
         if (item.action_path == L"internal://refresh") {
             HideWindow(true);
             m_searchManager.RebuildIndexAsync();
+            return;
+        }
+        if (item.action_path == L"internal://restart") {
+            HideWindow(true);
+            if (ctx_.eventBus != nullptr) {
+                ctx_.eventBus->Publish(events::RequestHostExitEvent{HostExitCode::RestartRequested});
+            }
+            return;
+        }
+        if (item.action_path == L"internal://exit") {
+            HideWindow(true, true);
+            const bool isEn = (I18n::GetLanguage() == Language::EnUS);
+            ui::MessageDialogRequest dlg{};
+            dlg.tone = ui::MessageDialogTone::Warning;
+            dlg.custom_icon = core::FluentIconGlyph::SignOut;
+            dlg.title = isEn ? L"Exit LiteShell?" : std::wstring(ZhUiC(L"确认退出 LiteShell？"));
+            dlg.message = isEn
+                ? L"Exit LiteShell and restore the default Windows desktop and taskbar. Your installation and settings stay intact, with a shortcut on the desktop to switch back."
+                : std::wstring(ZhUiC(L"将退出 LiteShell 并恢复 Windows 默认桌面与任务栏，不会卸载程序或清除配置；桌面将保留切回快捷方式。"));
+            dlg.buttons = {
+                {IDYES, isEn ? L"Exit" : std::wstring(ZhUiC(L"确认退出")), ui::MessageDialogButtonStyle::Primary},
+                {IDCANCEL, isEn ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+            };
+            dlg.default_button_id = IDCANCEL;
+            dlg.cancel_button_id = IDCANCEL;
+            if (ui::MessageDialogWindow::ShowModal(dlg).button_id == IDYES && ctx_.eventBus != nullptr) {
+                ctx_.eventBus->Publish(events::RequestHostExitEvent{HostExitCode::FallbackToExplorer});
+            }
             return;
         }
         if (item.action_path == L"internal://uninstall") {

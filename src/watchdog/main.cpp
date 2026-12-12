@@ -850,6 +850,8 @@ int WINAPI wWinMain(
         CreateEventSameUser(kernel_sec, FALSE, FALSE, liteshell::kHeartbeatEventName);
     HANDLE log_level_sync_event =
         CreateEventSameUser(kernel_sec, FALSE, FALSE, liteshell::kLogLevelSyncEventName);
+    HANDLE clean_exit_ack_event =
+        CreateEventSameUser(kernel_sec, TRUE, FALSE, liteshell::kCleanExitAckEventName);
 
     std::string restart_chord;
     std::string fallback_chord;
@@ -919,6 +921,10 @@ int WINAPI wWinMain(
         // Shell_TrayWnd and waiting for Progman / GetShellWindow teardown) so LiteShell.Host.exe
         // exclusively owns SetShellWindow and Shell_TrayWnd.
         (void)ShellInstaller::GracefullyDismissExplorerShell(2500, 0);
+
+        if (clean_exit_ack_event != nullptr) {
+            (void)::ResetEvent(clean_exit_ack_event);
+        }
 
         PROCESS_INFORMATION pi{};
         BOOL launched = FALSE;
@@ -1149,6 +1155,18 @@ int WINAPI wWinMain(
             raw_exit_code = ToExitCodeValue(HostExitCode::FallbackToExplorer);
         } else if (forced_restart_by_hotkey) {
             raw_exit_code = ToExitCodeValue(HostExitCode::RestartRequested);
+        } else if (raw_exit_code == ToExitCodeValue(HostExitCode::CleanExit)) {
+            const bool clean_exit_verified =
+                (clean_exit_ack_event == nullptr) ||
+                (::WaitForSingleObject(clean_exit_ack_event, 0) == WAIT_OBJECT_0) ||
+                (::GetSystemMetrics(SM_SHUTTINGDOWN) != 0);
+            if (!clean_exit_verified) {
+                LS_LOG_WARN(
+                    "Watchdog",
+                    "Host exited with code 0 without clean-exit handshake (pid={}); treating as external kill",
+                    static_cast<unsigned long>(pi.dwProcessId));
+                raw_exit_code = ToExitCodeValue(HostExitCode::UnhandledCrash);
+            }
         }
 
         // Restore any windows parked on inactive workspaces unless Host itself completed
@@ -1242,6 +1260,9 @@ int WINAPI wWinMain(
     }
     if (log_level_sync_event != nullptr) {
         ::CloseHandle(log_level_sync_event);
+    }
+    if (clean_exit_ack_event != nullptr) {
+        ::CloseHandle(clean_exit_ack_event);
     }
 
     if (watchdog_mutex != nullptr) {

@@ -2029,9 +2029,10 @@ LRESULT CALLBACK PopupMenuWindow::ThreadMouseHookProc(
         const PointI pt{mhs->pt.x, mhs->pt.y};
 
         const bool is_left_down = (wparam == WM_LBUTTONDOWN || wparam == WM_LBUTTONDBLCLK);
+        const bool is_right_down = (wparam == WM_RBUTTONDOWN || wparam == WM_RBUTTONDBLCLK);
         const bool is_any_button_down =
             is_left_down ||
-            wparam == WM_RBUTTONDOWN || wparam == WM_RBUTTONDBLCLK ||
+            is_right_down ||
             wparam == WM_MBUTTONDOWN || wparam == WM_MBUTTONDBLCLK ||
             wparam == WM_XBUTTONDOWN || wparam == WM_XBUTTONDBLCLK ||
             wparam == WM_NCLBUTTONDOWN || wparam == WM_NCLBUTTONDBLCLK ||
@@ -2041,9 +2042,11 @@ LRESULT CALLBACK PopupMenuWindow::ThreadMouseHookProc(
         if (is_any_button_down) {
             if (!g_hooked_root_menu->ContainsScreenPointInHierarchy(pt)) {
                 const RectI exclude_rc = g_hooked_root_menu->active_placement_.exclude_rect;
+                const bool toggle_on_right = g_hooked_root_menu->active_placement_.toggle_on_right_click;
                 const bool clicked_toggle_anchor = !exclude_rc.IsEmpty() && exclude_rc.Contains(pt);
                 g_hooked_root_menu->Dismiss();
-                if (clicked_toggle_anchor && is_left_down) {
+                if (clicked_toggle_anchor &&
+                    (is_left_down || (toggle_on_right && is_right_down))) {
                     return 1;
                 }
             }

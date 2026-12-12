@@ -2567,6 +2567,7 @@ private:
         placement.v_align = ui::PopupMenuAlignVertical::BottomAlign;
         placement.min_width_dip = 88.0f;
         placement.dismiss_other_flyouts = false;
+        placement.toggle_on_right_click = true;
 
         widget_host_.DismissTooltipWithInvalidate();
         ScopedPopupFocusGuard guard(popup_focus_guard_depth_);
@@ -2662,6 +2663,7 @@ private:
         placement.v_align = ui::PopupMenuAlignVertical::BottomAlign;
         placement.min_width_dip = 84.0f;
         placement.dismiss_other_flyouts = false;
+        placement.toggle_on_right_click = true;
 
         widget_host_.DismissTooltipWithInvalidate();
         ScopedPopupFocusGuard guard(popup_focus_guard_depth_);

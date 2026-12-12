@@ -643,12 +643,16 @@ void StartBottomBarView::OnMouseLeave(ui::MouseEvent& event) {
 }
 
 void StartBottomBarView::OnMouseDown(ui::MouseEvent& event) {
-    if (event.button != ui::MouseButton::Left) {
+    if (event.button != ui::MouseButton::Left && event.button != ui::MouseButton::Right) {
+        return;
+    }
+    if (pressed_button_.has_value()) {
         return;
     }
     const auto hit = HitTestStop(event.local_pos_dip);
     pressed_stop_ = hit;
     if (hit.has_value()) {
+        pressed_button_ = event.button;
         focused_stop_ = *hit;
         RequestFocus();
         CaptureMouse();
@@ -658,11 +662,12 @@ void StartBottomBarView::OnMouseDown(ui::MouseEvent& event) {
 }
 
 void StartBottomBarView::OnMouseUp(ui::MouseEvent& event) {
-    if (event.button != ui::MouseButton::Left) {
+    if (!pressed_button_.has_value() || event.button != *pressed_button_) {
         return;
     }
     const auto prev_pressed = pressed_stop_;
     pressed_stop_.reset();
+    pressed_button_.reset();
     ReleaseMouseCapture();
     Invalidate();
 
@@ -670,6 +675,14 @@ void StartBottomBarView::OnMouseUp(ui::MouseEvent& event) {
     if (prev_pressed.has_value() && hit == prev_pressed) {
         ActivateStop(*hit);
         event.handled = true;
+    }
+}
+
+void StartBottomBarView::OnMouseCaptureLost() {
+    if (pressed_stop_.has_value() || pressed_button_.has_value()) {
+        pressed_stop_.reset();
+        pressed_button_.reset();
+        Invalidate();
     }
 }
 
