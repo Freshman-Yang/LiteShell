@@ -547,6 +547,51 @@ void ForEachArgPathToken(std::wstring_view args, Callback&& on_token) {
     return NormalizeFilesystemPath(raw_path);
 }
 
+// Resolve shortcuts targeting mmc.exe with a .msc snap-in argument (e.g. Hyper-V Manager ->
+// mmc.exe "%windir%\System32\virtmgmt.msc") to the actual .msc file so SearchManager neither
+// hides them as bare mmc.exe duplicates nor falls back to the generic mmc.exe PE icon, while
+// snap-ins already covered by SettingsProvider (e.g. services.msc) still deduplicate cleanly.
+[[nodiscard]] std::wstring ResolveMmcSnapinTarget(
+    std::wstring_view args_view,
+    std::wstring_view mmc_exe_path) {
+    std::wstring resolved;
+    ForEachArgPathToken(args_view, [&](std::wstring_view raw_tok) {
+        if (!resolved.empty() || raw_tok.size() < 5 ||
+            raw_tok.front() == L'/' || raw_tok.front() == L'-') {
+            return;
+        }
+        std::wstring candidate = NormalizeFilesystemPath(raw_tok);
+        if (!EqualsCaseInsensitive(ExtractExtensionView(candidate), L".msc")) {
+            return;
+        }
+        if (!LooksLikeFilesystemPath(candidate)) {
+            if (candidate.find_first_of(L"\\/:") != std::wstring::npos) {
+                return;
+            }
+            const std::wstring_view mmc_dir = ExtractParentDirView(mmc_exe_path);
+            if (mmc_dir.empty()) {
+                return;
+            }
+            std::wstring combined;
+            combined.reserve(mmc_dir.size() + 1 + candidate.size());
+            combined.append(mmc_dir);
+            if (!combined.ends_with(L'\\')) {
+                combined.push_back(L'\\');
+            }
+            combined.append(candidate);
+            candidate = std::move(combined);
+        }
+        if (!candidate.starts_with(L"\\\\")) {
+            const DWORD attr = ::GetFileAttributesW(candidate.c_str());
+            if (attr != INVALID_FILE_ATTRIBUTES &&
+                (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                resolved = std::move(candidate);
+            }
+        }
+    });
+    return resolved;
+}
+
 struct SearchPathConfig {
     std::wstring path;
     int max_depth = 4;
@@ -898,6 +943,14 @@ std::vector<SearchItem> Win32Provider::ScanUnifiedRoots(
                     }
                 } else {
                     target_path = L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+                }
+            }
+
+            if (!args_view.empty() &&
+                EqualsCaseInsensitive(ExtractFilenameView(target_path), L"mmc.exe")) {
+                std::wstring snapin_path = ResolveMmcSnapinTarget(args_view, target_path);
+                if (!snapin_path.empty()) {
+                    target_path = std::move(snapin_path);
                 }
             }
 
