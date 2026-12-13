@@ -2459,7 +2459,6 @@ void RecycleBinView::HandleItemContextMenu(
 
             ui::PopupMenuItem ext_it{};
             ext_it.label = is_en ? L"File name extensions" : ZhUiC(L"文件扩展名");
-            ext_it.shortcut_hint = L"Ctrl+Shift+E";
             ext_it.is_checked = show_ext;
             ext_it.on_invoke = [config_center]() {
                 if (config_center != nullptr) {
@@ -2472,7 +2471,6 @@ void RecycleBinView::HandleItemContextMenu(
 
             ui::PopupMenuItem hid_it{};
             hid_it.label = is_en ? L"Hidden items" : ZhUiC(L"隐藏的项目");
-            hid_it.shortcut_hint = L"Ctrl+Shift+H";
             hid_it.is_checked = show_hid;
             hid_it.on_invoke = [config_center]() {
                 if (config_center != nullptr) {

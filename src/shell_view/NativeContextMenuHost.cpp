@@ -4329,7 +4329,6 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildBackgroundContextMenu
 
         ui::PopupMenuItem show_ext{};
         show_ext.label = is_en ? L"File name extensions" : ZhUiC(L"文件扩展名");
-        show_ext.shortcut_hint = L"Ctrl+Shift+E";
         show_ext.is_checked = fm_cfg.show_file_extensions;
         show_ext.on_invoke = [config_center]() {
             if (config_center != nullptr) {
@@ -4344,7 +4343,6 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildBackgroundContextMenu
 
         ui::PopupMenuItem show_hid{};
         show_hid.label = is_en ? L"Hidden items" : ZhUiC(L"隐藏的项目");
-        show_hid.shortcut_hint = L"Ctrl+Shift+H";
         show_hid.is_checked = fm_cfg.show_hidden_files;
         show_hid.on_invoke = [config_center]() {
             if (config_center != nullptr) {

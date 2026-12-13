@@ -158,7 +158,13 @@ private:
     bool hide_user_name_ = false;
     bool pending_update_reboot_ = false;
 
+    mutable std::wstring cached_measured_name_;
+    mutable uint32_t cached_measured_dpi_ = 0;
+    mutable uint64_t cached_measured_typography_gen_ = 0;
+    mutable float cached_name_width_dip_ = -1.0f;
+
     BottomBarFocusStop focused_stop_ = BottomBarFocusStop::UserCard;
+    bool show_keyboard_focus_ring_ = false;
     std::optional<BottomBarFocusStop> hovered_stop_;
     std::optional<BottomBarFocusStop> pressed_stop_;
     std::optional<ui::MouseButton> pressed_button_;

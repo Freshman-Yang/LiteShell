@@ -389,6 +389,7 @@ void BrushAndFontCache::UpdateFromTheme(const ResolvedTheme& theme) {
         text_layout_lru_.clear();
         text_layout_cache_.clear();
         (void)RebuildSemanticTextFormats(active_theme_);
+        typography_generation_.fetch_add(1, std::memory_order_acq_rel);
     }
 }
 
@@ -407,6 +408,7 @@ void BrushAndFontCache::RefreshForLanguageChange() {
     text_layout_lru_.clear();
     text_layout_cache_.clear();
     (void)RebuildSemanticTextFormats(active_theme_);
+    typography_generation_.fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool BrushAndFontCache::RecreateDeviceResources() {

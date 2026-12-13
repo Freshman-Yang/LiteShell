@@ -602,7 +602,6 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildViewMenuItems() {
         {
             ui::PopupMenuItem ext_item{};
             ext_item.label = is_en ? L"File name extensions" : ZhUiC(L"文件扩展名");
-            ext_item.shortcut_hint = L"Ctrl+Shift+E";
             ext_item.is_checked = state_.show_file_extensions;
             const bool next_ext = !state_.show_file_extensions;
             ext_item.on_invoke = [this, weak_self, next_ext]() {
@@ -617,7 +616,6 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildViewMenuItems() {
         {
             ui::PopupMenuItem hid_item{};
             hid_item.label = is_en ? L"Hidden items" : ZhUiC(L"隐藏的项目");
-            hid_item.shortcut_hint = L"Ctrl+Shift+H";
             hid_item.is_checked = state_.show_hidden_files;
             const bool next_hid = !state_.show_hidden_files;
             hid_item.on_invoke = [this, weak_self, next_hid]() {

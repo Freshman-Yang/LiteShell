@@ -403,6 +403,9 @@ public:
     void ClearTextLayoutCache() noexcept;
     void TrimTransientCaches() noexcept;
     [[nodiscard]] size_t GetCachedTextLayoutCount() const noexcept;
+    [[nodiscard]] uint64_t GetTypographyGeneration() const noexcept {
+        return typography_generation_.load(std::memory_order_acquire);
+    }
 
     // ------------------------------------------------------------------------
     // Segoe Fluent Icons Vector Glyph Rendering Helpers
@@ -489,6 +492,7 @@ private:
     ThemeManager* theme_manager_{nullptr};
     uint64_t recovery_listener_id_{0};
     std::atomic<bool> initialized_{false};
+    std::atomic<uint64_t> typography_generation_{1};
 
     mutable std::shared_mutex cache_mutex_;
     ResolvedTheme active_theme_;

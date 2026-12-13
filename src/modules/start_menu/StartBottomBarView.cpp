@@ -181,6 +181,7 @@ void StartBottomBarView::RefreshUserProfileAsync() {
 
 void StartBottomBarView::FocusStop(BottomBarFocusStop stop) {
     focused_stop_ = stop;
+    show_keyboard_focus_ring_ = true;
     RequestFocus();
     Invalidate();
 }
@@ -294,7 +295,42 @@ RectF StartBottomBarView::GetUserCardRectLocal() const noexcept {
     const float top = (bounds.Height() - card_h) * 0.5f;
     const float max_right = GetPowerButtonRectLocal().left - 12.0f;
     const float avail_w = (std::max)(88.0f, max_right - kHorizontalPaddingDip);
-    const float card_w = (std::min)(hide_user_avatar_ ? 192.0f : 216.0f, avail_w);
+    const float max_card_w = (std::min)(hide_user_avatar_ ? 192.0f : 216.0f, avail_w);
+    const float min_card_w = (std::min)(hide_user_avatar_ ? 56.0f : 80.0f, max_card_w);
+
+    float text_w_dip = 0.0f;
+    const uint32_t dpi = (GetHost() != nullptr) ? GetHost()->GetDpi() : kDefaultSystemDpi;
+    auto* brushes = (GetHost() != nullptr) ? GetHost()->GetBrushes() : nullptr;
+    const uint64_t typography_gen = (brushes != nullptr) ? brushes->GetTypographyGeneration() : 0;
+    if (cached_name_width_dip_ >= 0.0f &&
+        cached_measured_dpi_ == dpi &&
+        cached_measured_typography_gen_ == typography_gen &&
+        cached_measured_name_ == user_profile_.display_name) {
+        text_w_dip = cached_name_width_dip_;
+    } else if (brushes != nullptr) {
+        if (auto layout = brushes->CreateTextLayout(
+                user_profile_.display_name,
+                TextFormatRole::Body,
+                1024.0f,
+                card_h,
+                false)) {
+            DWRITE_TEXT_METRICS metrics{};
+            if (SUCCEEDED(layout->GetMetrics(&metrics))) {
+                text_w_dip = std::ceil((std::max)(0.0f, metrics.widthIncludingTrailingWhitespace));
+                cached_measured_name_ = user_profile_.display_name;
+                cached_measured_dpi_ = dpi;
+                cached_measured_typography_gen_ = typography_gen;
+                cached_name_width_dip_ = text_w_dip;
+            }
+        }
+    } else {
+        text_w_dip = static_cast<float>(user_profile_.display_name.size()) * 8.0f;
+    }
+
+    const float content_w = hide_user_avatar_
+        ? (14.0f + text_w_dip + 14.0f)
+        : (6.0f + kAvatarDiameterDip + 10.0f + text_w_dip + 14.0f);
+    const float card_w = std::clamp(std::ceil(content_w), min_card_w, max_card_w);
     return RectF::FromXYWH(kHorizontalPaddingDip, top, card_w, card_h);
 }
 
@@ -476,7 +512,7 @@ void StartBottomBarView::OnPaint(const PaintContext& ctx) {
             }
         }
 
-        if (IsFocused() && focused_stop_ == stop) {
+        if (show_keyboard_focus_ring_ && IsFocused() && focused_stop_ == stop) {
             ColorRgba fc = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderFocus);
             fc.a *= ctx.accumulated_opacity;
             if (auto* fbr = ctx.brushes->GetOrCreateSolidBrush(fc)) {
@@ -654,6 +690,7 @@ void StartBottomBarView::OnMouseDown(ui::MouseEvent& event) {
     if (hit.has_value()) {
         pressed_button_ = event.button;
         focused_stop_ = *hit;
+        show_keyboard_focus_ring_ = false;
         RequestFocus();
         CaptureMouse();
         Invalidate();
@@ -688,8 +725,15 @@ void StartBottomBarView::OnMouseCaptureLost() {
 
 void StartBottomBarView::OnKeyDown(ui::KeyEvent& event) {
     const size_t idx = FindStopOrderIndex(focused_stop_);
+    auto ensure_keyboard_ring = [this]() {
+        if (!show_keyboard_focus_ring_) {
+            show_keyboard_focus_ring_ = true;
+            Invalidate();
+        }
+    };
 
     if (event.virtual_key == VK_TAB) {
+        ensure_keyboard_ring();
         const bool forward = !ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
         if (forward) {
             if (idx + 1 < kOrderedStops.size()) {
@@ -711,6 +755,7 @@ void StartBottomBarView::OnKeyDown(ui::KeyEvent& event) {
     }
 
     if (event.virtual_key == VK_LEFT) {
+        ensure_keyboard_ring();
         if (idx > 0) {
             focused_stop_ = kOrderedStops[idx - 1];
             Invalidate();
@@ -720,6 +765,7 @@ void StartBottomBarView::OnKeyDown(ui::KeyEvent& event) {
     }
 
     if (event.virtual_key == VK_RIGHT) {
+        ensure_keyboard_ring();
         if (idx + 1 < kOrderedStops.size()) {
             focused_stop_ = kOrderedStops[idx + 1];
             Invalidate();
@@ -729,6 +775,7 @@ void StartBottomBarView::OnKeyDown(ui::KeyEvent& event) {
     }
 
     if (event.virtual_key == VK_UP) {
+        ensure_keyboard_ring();
         if (on_tab_navigate_out_) {
             on_tab_navigate_out_(false);
             event.handled = true;
@@ -737,16 +784,21 @@ void StartBottomBarView::OnKeyDown(ui::KeyEvent& event) {
     }
 
     if (event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) {
+        ensure_keyboard_ring();
         ActivateStop(focused_stop_);
         event.handled = true;
     }
 }
 
 void StartBottomBarView::OnFocusGained() {
+    if (GetHost() != nullptr && GetHost()->IsFocusFromKeyboard()) {
+        show_keyboard_focus_ring_ = true;
+    }
     Invalidate();
 }
 
 void StartBottomBarView::OnFocusLost() {
+    show_keyboard_focus_ring_ = false;
     Invalidate();
 }
 
