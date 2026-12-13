@@ -4,7 +4,7 @@
 
 <h1>LiteShell</h1>
 
-<p>面向 Windows 11 24H2+（Build 26100+，x64 / ARM64）的轻量级自定义系统 Shell 替代方案。</p>
+<p>Windows 11 自定义原生系统 Shell 替代方案。</p>
 
 <p><strong>更轻量、更流畅的 Windows 体验</strong></p>
 
@@ -21,12 +21,23 @@
 
 </div>
 
+- **运行方式**：原生替代 `explorer.exe`，一站式接管桌面、任务栏、开始菜单、文件管理器、快捷控制面板、日历通知与虚拟桌面。
+- **运行环境**：Windows 11 24H2 及以上客户端版（Build 26100+），原生支持 x64 与 ARM64。
+- **技术架构**：C++20 原生实现（Direct2D / D3D11 / DirectComposition），零外部依赖，无需 WebView2、Electron、.NET 或 VC++ 运行库。
+- **内存占用**：开机登录后基础常驻约 **30–50 MB**（专用工作集）；按需加载功能模块，空闲时随系统回收进一步降低。
+- **内置工具**：集成快捷启动器、剪贴板历史、区域截图、屏幕录制与文字提取工具。
+- **守护回退**：内置 Watchdog 崩溃自启守护，支持 TOML 配置自定义、热键一键恢复 `explorer.exe` 及完整卸载。
+
 <p align="center">
-  <img src="resources/screenshots/start_menu.png" alt="LiteShell 开始菜单与任务栏" width="100%" />
+  <img src="resources/screenshots/start_menu.png" alt="LiteShell 开始菜单与完整任务栏（浅色模式）" width="100%" />
 </p>
 
 <p align="center">
-  <img src="resources/screenshots/this_pc.png" alt="LiteShell 文件管理器（此电脑）、快捷控制面板与半高任务栏" width="100%" />
+  <img src="resources/screenshots/this_pc.png" alt="LiteShell 文件管理器（此电脑）与半高任务栏（浅色模式）" width="100%" />
+</p>
+
+<p align="center">
+  <img src="resources/screenshots/dark_mode.png" alt="LiteShell 深色模式：文件管理器、快捷控制面板与完整任务栏" width="100%" />
 </p>
 
 ## 快捷键

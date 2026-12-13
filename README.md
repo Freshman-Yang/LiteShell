@@ -4,7 +4,7 @@
 
 <h1>LiteShell</h1>
 
-<p>A lightweight custom shell replacement for Windows 11 24H2+ (Build 26100+, x64 / ARM64).</p>
+<p>A custom native shell replacement for Windows 11.</p>
 
 <p><strong>A lighter, smoother Windows experience</strong></p>
 
@@ -21,12 +21,23 @@
 
 </div>
 
+- **Shell Replacement**: Directly replaces `explorer.exe` with a unified desktop, taskbar, Start menu, file manager, Quick Settings, calendar/notifications, and virtual desktops.
+- **Platform**: Windows 11 24H2 or later (Client, Build 26100+), with native x64 and ARM64 builds.
+- **Native Stack**: Built in C++20 with Direct2D / D3D11 / DirectComposition and zero external dependencies—no WebView2, Electron, .NET, or VC++ Redistributable required.
+- **Memory Footprint**: ~**30–50 MB** private working set after login; loads modules on demand and trims lower as Windows reclaims idle memory.
+- **Built-in Tools**: Quick launcher, clipboard history, region snipping, screen recording, and text extractor.
+- **Resilience & Reversibility**: Built-in Watchdog crash recovery, TOML configuration, one-hotkey fallback to `explorer.exe`, and clean uninstallation.
+
 <p align="center">
-  <img src="resources/screenshots/start_menu.png" alt="LiteShell Start Menu and Taskbar" width="100%" />
+  <img src="resources/screenshots/start_menu.png" alt="LiteShell Start Menu and Taskbar (Light Mode)" width="100%" />
 </p>
 
 <p align="center">
-  <img src="resources/screenshots/this_pc.png" alt="LiteShell File Manager (This PC), Quick Settings, and Half-Height Taskbar" width="100%" />
+  <img src="resources/screenshots/this_pc.png" alt="LiteShell File Manager (This PC) and Half-Height Taskbar (Light Mode)" width="100%" />
+</p>
+
+<p align="center">
+  <img src="resources/screenshots/dark_mode.png" alt="LiteShell Dark Mode: File Manager, Quick Settings, and Full Taskbar" width="100%" />
 </p>
 
 ## Shortcuts
