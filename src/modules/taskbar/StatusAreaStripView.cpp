@@ -1026,11 +1026,13 @@ float StatusAreaStripView::GetImeSlotWidthDip(bool is_compact) const noexcept {
 }
 
 size_t StatusAreaStripView::ComputeMaxInlinePinnedSlots(float avail_width_dip) noexcept {
-    if (avail_width_dip < kPinnedTrayCellWidthDip) {
+    constexpr float kFloatPrecisionEpsDip = 0.01f;
+    if (avail_width_dip + kFloatPrecisionEpsDip < kPinnedTrayCellWidthDip) {
         return 0;
     }
     const float step = kPinnedTrayCellWidthDip + kPinnedTrayCellGapDip;
-    return 1u + static_cast<size_t>(std::floor((avail_width_dip - kPinnedTrayCellWidthDip) / step));
+    return 1u + static_cast<size_t>(std::floor(
+                    (avail_width_dip + kFloatPrecisionEpsDip - kPinnedTrayCellWidthDip) / step));
 }
 
 size_t StatusAreaStripView::ComputeAvailableInlineSlotBudget() const noexcept {

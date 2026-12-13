@@ -821,12 +821,15 @@ float TaskbarWindow::GetStatusReservedWidthDip() const noexcept {
         status_strip_ ? status_strip_->GetPreferredWidthDip()
                       : (monitor_info_.is_primary ? kPrimaryStatusReservedDip
                                                   : kSecondaryStatusReservedDip);
+    const float scale = GetDpiScaleFactor(monitor_info_.dpi);
+    const float snapped_w =
+        (scale > 0.0f && raw_w > 0.0f) ? (std::ceil(raw_w * scale - 1e-3f) / scale) : raw_w;
     const float taskbar_w_dip =
         PhysicalToDip((std::max)(1, monitor_info_.monitor_rect.Width()), monitor_info_.dpi);
     const float abs_max = (taskbar_w_dip > kAbsoluteMinAppStripWidthDip)
                               ? (taskbar_w_dip - kAbsoluteMinAppStripWidthDip)
                               : taskbar_w_dip;
-    return std::clamp(raw_w, 0.0f, abs_max);
+    return std::clamp(snapped_w, 0.0f, abs_max);
 }
 
 RectI TaskbarWindow::GetNotificationAreaClientRectPx() const noexcept {
