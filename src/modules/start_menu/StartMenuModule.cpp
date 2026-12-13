@@ -329,13 +329,8 @@ public:
             }
         }
 
-        if (HasReloadDomain(domainMask, ConfigReloadDomain::Theme)) {
-            ApplyCurrentThemeAndMaterial();
-            if (is_visible_) {
-                widget_host_.InvalidateAll();
-                RenderFrameIfNeeded();
-            }
-        }
+        // Theme/material updates are handled via ThemeAndMaterialChangedEvent with exact
+        // materialChanged / uiPaletteChanged gating.
 
         if (HasReloadDomain(domainMask, ConfigReloadDomain::Pinned)) {
             RefreshAllPinStates(is_visible_);
@@ -793,7 +788,10 @@ private:
             });
 
         theme_sub_ = ctx_.eventBus->SubscribeScoped<events::ThemeAndMaterialChangedEvent>(
-            [this](const events::ThemeAndMaterialChangedEvent&) {
+            [this](const events::ThemeAndMaterialChangedEvent& ev) {
+                if (!ev.materialChanged && !ev.uiPaletteChanged) {
+                    return;
+                }
                 ApplyCurrentThemeAndMaterial();
                 if (is_visible_) {
                     widget_host_.InvalidateAll();

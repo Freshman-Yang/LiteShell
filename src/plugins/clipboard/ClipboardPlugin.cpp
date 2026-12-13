@@ -71,7 +71,10 @@ public:
             });
 
         theme_sub_ = ctx_.eventBus->SubscribeScoped<events::ThemeAndMaterialChangedEvent>(
-            [this](const events::ThemeAndMaterialChangedEvent&) {
+            [this](const events::ThemeAndMaterialChangedEvent& ev) {
+                if (!ev.materialChanged && !ev.uiPaletteChanged) {
+                    return;
+                }
                 if (window_) {
                     window_->OnThemeChanged();
                 }
@@ -91,9 +94,7 @@ public:
     }
 
     void OnConfigReloaded(ConfigReloadDomain domainMask) override {
-        if (HasReloadDomain(domainMask, ConfigReloadDomain::Theme) && window_) {
-            window_->OnThemeChanged();
-        }
+        // Theme/material updates are handled via ThemeAndMaterialChangedEvent.
         if (!HasReloadDomain(domainMask, ConfigReloadDomain::Config) || !ctx_.configCenter) {
             return;
         }

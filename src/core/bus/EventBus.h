@@ -406,6 +406,9 @@ struct ThemeAndMaterialChangedEvent {
     bool isDarkMode{true};
     uint32_t accentColorRgba{0x0078D4FFu};
     bool wallpaperChanged{false};
+    bool shortcutArrowChanged{false};
+    bool materialChanged{true};
+    bool uiPaletteChanged{true};
 };
 
 struct DesktopWallpaperThumbUpdatedEvent {

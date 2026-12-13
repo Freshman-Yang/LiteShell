@@ -69,7 +69,10 @@ public:
                 });
 
             theme_sub_ = ctx_.eventBus->SubscribeScoped<events::ThemeAndMaterialChangedEvent>(
-                [this](const events::ThemeAndMaterialChangedEvent&) {
+                [this](const events::ThemeAndMaterialChangedEvent& ev) {
+                    if (!ev.materialChanged && !ev.uiPaletteChanged) {
+                        return;
+                    }
                     if (window_) {
                         window_->OnThemeChanged();
                     }
@@ -98,9 +101,8 @@ public:
         if (HasReloadDomain(domainMask, ConfigReloadDomain::Pinned)) {
             window_->OnPinnedConfigChanged();
         }
-        if (HasReloadDomain(domainMask, ConfigReloadDomain::Theme)) {
-            window_->OnThemeChanged();
-        }
+        // Theme/material updates are handled via ThemeAndMaterialChangedEvent with
+        // materialChanged / uiPaletteChanged gating (avoids backdrop flicker on wallpaper edits).
     }
 
     void TrimResources() override {

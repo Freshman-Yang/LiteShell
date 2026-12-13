@@ -417,16 +417,45 @@ bool ThemeManager::RefreshTheme(bool force_broadcast) {
     BrushUpdateCallback brush_cb;
     bool changed = false;
     bool wallpaper_changed = false;
+    bool fallback_color_changed = false;
+    bool shortcut_arrow_changed = false;
+    bool material_changed = false;
+    bool ui_palette_changed = false;
 
     {
         std::unique_lock<std::shared_mutex> lock(theme_mutex_);
+        fallback_color_changed =
+            (next_theme.fallback_solid_color != resolved_theme_.fallback_solid_color);
         wallpaper_changed =
             (next_theme.wallpaper_mode != resolved_theme_.wallpaper_mode) ||
             (next_theme.wallpaper_fit_mode != resolved_theme_.wallpaper_fit_mode) ||
             (next_theme.landscape_wallpaper_path != resolved_theme_.landscape_wallpaper_path) ||
             (next_theme.portrait_wallpaper_path != resolved_theme_.portrait_wallpaper_path) ||
-            (next_theme.fallback_solid_color != resolved_theme_.fallback_solid_color) ||
+            fallback_color_changed;
+
+        shortcut_arrow_changed =
             (next_theme.show_shortcut_arrow != resolved_theme_.show_shortcut_arrow);
+
+        material_changed =
+            force_broadcast ||
+            (next_theme.is_dark_mode != resolved_theme_.is_dark_mode) ||
+            (next_theme.system_transparency_enabled != resolved_theme_.system_transparency_enabled) ||
+            (next_theme.material_style != resolved_theme_.material_style) ||
+            (std::fabs(next_theme.corner_radius_dip - resolved_theme_.corner_radius_dip) > 0.01f);
+
+        ui_palette_changed =
+            material_changed ||
+            (next_theme.accent_base != resolved_theme_.accent_base) ||
+            (next_theme.accent_color != resolved_theme_.accent_color) ||
+            (next_theme.accent_light != resolved_theme_.accent_light) ||
+            (next_theme.accent_dark != resolved_theme_.accent_dark) ||
+            (next_theme.accent_text_fill != resolved_theme_.accent_text_fill) ||
+            (next_theme.accent_color_rgba != resolved_theme_.accent_color_rgba) ||
+            (next_theme.palette != resolved_theme_.palette) ||
+            (next_theme.font_family != resolved_theme_.font_family) ||
+            (next_theme.cjk_fallback_font != resolved_theme_.cjk_fallback_font) ||
+            (next_theme.icon_font_family != resolved_theme_.icon_font_family) ||
+            (std::fabs(next_theme.base_font_size_dip - resolved_theme_.base_font_size_dip) > 0.01f);
 
         changed = (next_theme != resolved_theme_);
         if (changed) {
@@ -448,8 +477,9 @@ bool ThemeManager::RefreshTheme(bool force_broadcast) {
         wallpaper_thumb_cache_.RequestRefresh(next_theme);
     }
 
-    // 1. Update global BrushAndFontCache in-place first.
-    if (brush_cb) {
+    // 1. Update global BrushAndFontCache in-place first when UI palette/typography or
+    //    ThemeBrushRole::WallpaperFallback changed.
+    if (brush_cb && (ui_palette_changed || fallback_color_changed)) {
         try {
             brush_cb(next_theme);
         } catch (...) {
@@ -462,6 +492,9 @@ bool ThemeManager::RefreshTheme(bool force_broadcast) {
         evt.isDarkMode = next_theme.is_dark_mode;
         evt.accentColorRgba = next_theme.accent_color_rgba;
         evt.wallpaperChanged = wallpaper_changed;
+        evt.shortcutArrowChanged = shortcut_arrow_changed;
+        evt.materialChanged = material_changed;
+        evt.uiPaletteChanged = ui_palette_changed;
 
         if (event_bus_->IsMainThread()) {
             event_bus_->Publish(evt);

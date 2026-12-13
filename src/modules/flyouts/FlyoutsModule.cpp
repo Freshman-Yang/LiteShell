@@ -296,31 +296,12 @@ public:
             }
         }
 
-        if (HasReloadDomain(domainMask, ConfigReloadDomain::Theme)) {
-            if (calendar_window_) {
-                calendar_window_->RefreshThemeAndMaterial();
-            }
-            if (quick_settings_window_) {
-                quick_settings_window_->RefreshThemeAndMaterial();
-            }
-            if (mini_osd_window_) {
-                mini_osd_window_->RefreshThemeAndMaterial();
-            }
-            if (notification_toast_window_) {
-                notification_toast_window_->RefreshThemeAndMaterial();
-            }
-            if (notification_center_window_) {
-                notification_center_window_->RefreshThemeAndMaterial();
-            }
-            if (run_dialog_window_) {
-                run_dialog_window_->RefreshThemeAndMaterial();
-            }
-            if (open_with_window_) {
-                open_with_window_->RefreshThemeAndMaterial();
-            }
-            if (settings_window_) {
-                settings_window_->RefreshThemeAndMaterial();
-            }
+        // Theme/material updates are dispatched via ThemeAndMaterialChangedEvent with exact
+        // materialChanged / uiPaletteChanged flags so wallpaper or shortcut-arrow changes never
+        // tear down DWM frosted glass; only refresh Settings rows here for theme.toml-only fields
+        // (e.g. lock screen paths or history) without re-applying DWM backdrop.
+        if (HasReloadDomain(domainMask, ConfigReloadDomain::Theme) && settings_window_) {
+            settings_window_->OnConfigReloaded(ConfigReloadDomain::Theme);
         }
     }
 
@@ -637,30 +618,32 @@ private:
             });
 
         theme_changed_sub_ = ctx_.eventBus->SubscribeScoped<ThemeAndMaterialChangedEvent>(
-            [this](const ThemeAndMaterialChangedEvent&) {
-                if (calendar_window_) {
-                    calendar_window_->RefreshThemeAndMaterial();
-                }
-                if (quick_settings_window_) {
-                    quick_settings_window_->RefreshThemeAndMaterial();
-                }
-                if (mini_osd_window_) {
-                    mini_osd_window_->RefreshThemeAndMaterial();
-                }
-                if (notification_toast_window_) {
-                    notification_toast_window_->RefreshThemeAndMaterial();
-                }
-                if (notification_center_window_) {
-                    notification_center_window_->RefreshThemeAndMaterial();
-                }
-                if (run_dialog_window_) {
-                    run_dialog_window_->RefreshThemeAndMaterial();
-                }
-                if (open_with_window_) {
-                    open_with_window_->RefreshThemeAndMaterial();
+            [this](const ThemeAndMaterialChangedEvent& ev) {
+                if (ev.materialChanged || ev.uiPaletteChanged) {
+                    if (calendar_window_) {
+                        calendar_window_->RefreshThemeAndMaterial();
+                    }
+                    if (quick_settings_window_) {
+                        quick_settings_window_->RefreshThemeAndMaterial();
+                    }
+                    if (mini_osd_window_) {
+                        mini_osd_window_->RefreshThemeAndMaterial();
+                    }
+                    if (notification_toast_window_) {
+                        notification_toast_window_->RefreshThemeAndMaterial();
+                    }
+                    if (notification_center_window_) {
+                        notification_center_window_->RefreshThemeAndMaterial();
+                    }
+                    if (run_dialog_window_) {
+                        run_dialog_window_->RefreshThemeAndMaterial();
+                    }
+                    if (open_with_window_) {
+                        open_with_window_->RefreshThemeAndMaterial();
+                    }
                 }
                 if (settings_window_) {
-                    settings_window_->RefreshThemeAndMaterial();
+                    settings_window_->RefreshThemeAndMaterial(ev.materialChanged);
                 }
             });
 

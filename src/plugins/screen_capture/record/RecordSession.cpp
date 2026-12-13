@@ -68,7 +68,10 @@ public:
         }
 
         theme_sub_ = ctx_.eventBus->SubscribeScoped<events::ThemeAndMaterialChangedEvent>(
-            [this](const events::ThemeAndMaterialChangedEvent&) {
+            [this](const events::ThemeAndMaterialChangedEvent& ev) {
+                if (!ev.materialChanged && !ev.uiPaletteChanged) {
+                    return;
+                }
                 if (indicator_window_ != nullptr) {
                     indicator_window_->OnDeviceLostRecovered();
                 }

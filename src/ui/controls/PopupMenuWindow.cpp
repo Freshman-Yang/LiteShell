@@ -768,7 +768,10 @@ bool PopupMenuWindow::Initialize(const PopupMenuServices& services) {
 
     if (!is_submenu_ && services_.event_bus != nullptr) {
         theme_sub_ = services_.event_bus->SubscribeScoped<events::ThemeAndMaterialChangedEvent>(
-            [this](const events::ThemeAndMaterialChangedEvent&) {
+            [this](const events::ThemeAndMaterialChangedEvent& ev) {
+                if (!ev.materialChanged && !ev.uiPaletteChanged) {
+                    return;
+                }
                 ApplyThemeAndMaterial();
             });
 

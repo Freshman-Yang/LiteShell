@@ -97,7 +97,7 @@ public:
     [[nodiscard]] NavTab GetActiveTab() const noexcept { return active_tab_; }
 
     void OnConfigReloaded(ConfigReloadDomain domain_mask);
-    void RefreshThemeAndMaterial();
+    void RefreshThemeAndMaterial(bool reapply_material = true);
     void OnPowerSaverStateMaybeChanged();
     void OnDeviceLostRecovered();
     void OnDisplayTopologyChanged();

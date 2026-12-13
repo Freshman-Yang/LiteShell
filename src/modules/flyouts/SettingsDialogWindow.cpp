@@ -4591,7 +4591,7 @@ private:
                     (void)owner_->ctx_.configCenter->SaveThemeConfig(updated, true);
                 }
                 if (owner_->ctx_.themeManager) {
-                    (void)owner_->ctx_.themeManager->RefreshTheme(true);
+                    (void)owner_->ctx_.themeManager->RefreshTheme(false);
                 }
                 owner_->EnsurePersonalizationWallpapersLoaded(false);
                 RebuildRows();
@@ -13366,7 +13366,7 @@ private:
                 (void)core::ThemeManager::ApplySystemWallpaperFitStyle(fit);
                 (void)owner_->ctx_.configCenter->SaveThemeConfig(updated, true);
                 if (owner_->ctx_.themeManager) {
-                    (void)owner_->ctx_.themeManager->RefreshTheme(true);
+                    (void)owner_->ctx_.themeManager->RefreshTheme(false);
                 }
                 RebuildRows();
             };
@@ -20345,38 +20345,40 @@ void SettingsDialogWindow::OnConfigReloaded(ConfigReloadDomain /*domain_mask*/) 
     }
 }
 
-void SettingsDialogWindow::RefreshThemeAndMaterial() {
+void SettingsDialogWindow::RefreshThemeAndMaterial(bool reapply_material) {
     if (!IsValid()) {
         return;
     }
 
     HWND hwnd = GetHwnd();
-    const DWORD wtnca_flags =
-        WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP;
-    if (window_is_resizable_mode_) {
-        (void)::SetWindowThemeNonClientAttributes(hwnd, wtnca_flags, WTNCA_VALIDBITS);
-    }
+    if (reapply_material) {
+        const DWORD wtnca_flags =
+            WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP;
+        if (window_is_resizable_mode_) {
+            (void)::SetWindowThemeNonClientAttributes(hwnd, wtnca_flags, WTNCA_VALIDBITS);
+        }
 
-    if (ctx_.themeManager != nullptr) {
-        const auto theme = ctx_.themeManager->GetResolvedTheme();
-        corner_radius_dip_ = std::clamp(theme.corner_radius_dip, 0.0f, 24.0f);
-        backdrop_active_ =
-            ctx_.themeManager->ApplyWindowMaterial(hwnd, core::ShellSurfaceKind::Flyout, true);
-    } else {
-        (void)SetCornerPreference(os::WindowCornerMode::Round);
-    }
+        if (ctx_.themeManager != nullptr) {
+            const auto theme = ctx_.themeManager->GetResolvedTheme();
+            corner_radius_dip_ = std::clamp(theme.corner_radius_dip, 0.0f, 24.0f);
+            backdrop_active_ =
+                ctx_.themeManager->ApplyWindowMaterial(hwnd, core::ShellSurfaceKind::Flyout, true);
+        } else {
+            (void)SetCornerPreference(os::WindowCornerMode::Round);
+        }
 
-    if (window_is_resizable_mode_) {
-        (void)::SetWindowThemeNonClientAttributes(hwnd, wtnca_flags, WTNCA_VALIDBITS);
-    }
+        if (window_is_resizable_mode_) {
+            (void)::SetWindowThemeNonClientAttributes(hwnd, wtnca_flags, WTNCA_VALIDBITS);
+        }
 
-    if ((::GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) == 0) {
-        if (HDC hdc = ::GetDC(hwnd); hdc != nullptr) {
-            RECT rc{};
-            if (::GetClientRect(hwnd, &rc)) {
-                ::PatBlt(hdc, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, BLACKNESS);
+        if ((::GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) == 0) {
+            if (HDC hdc = ::GetDC(hwnd); hdc != nullptr) {
+                RECT rc{};
+                if (::GetClientRect(hwnd, &rc)) {
+                    ::PatBlt(hdc, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, BLACKNESS);
+                }
+                ::ReleaseDC(hwnd, hdc);
             }
-            ::ReleaseDC(hwnd, hdc);
         }
     }
 
@@ -20394,7 +20396,9 @@ void SettingsDialogWindow::RefreshThemeAndMaterial() {
     if (is_visible_ && surface_.IsValid()) {
         surface_.Invalidate();
         widget_host_.RenderToSurface();
-        ::InvalidateRect(hwnd, nullptr, TRUE);
+        if (reapply_material) {
+            ::InvalidateRect(hwnd, nullptr, TRUE);
+        }
     }
 }
 
@@ -21988,7 +21992,7 @@ void SettingsDialogWindow::ApplyColorPickerResult(ColorPickerTarget target, Colo
         (void)core::ThemeManager::ApplySystemSolidColorWallpaper(opaque);
     }
     if (ctx_.themeManager != nullptr) {
-        (void)ctx_.themeManager->RefreshTheme(true);
+        (void)ctx_.themeManager->RefreshTheme(false);
     }
     if (active_tab_ == NavTab::Personalization) {
         EnsurePersonalizationWallpapersLoaded(false);
@@ -22362,7 +22366,7 @@ void SettingsDialogWindow::ApplyLandscapeWallpaperPath(
     SetSystemDesktopWallpaper(path);
     (void)ctx_.configCenter->SaveThemeConfig(updated, true);
     if (ctx_.themeManager != nullptr) {
-        (void)ctx_.themeManager->RefreshTheme(true);
+        (void)ctx_.themeManager->RefreshTheme(false);
     }
     EnsurePersonalizationWallpapersLoaded(true);
     if (root_widget_) {
@@ -22388,7 +22392,7 @@ void SettingsDialogWindow::ApplyPortraitWallpaperPath(const std::wstring& path) 
     RecordPortraitHistoryEntry(updated.wallpaper.wallpaper_portrait_history, path);
     (void)ctx_.configCenter->SaveThemeConfig(updated, true);
     if (ctx_.themeManager != nullptr) {
-        (void)ctx_.themeManager->RefreshTheme(true);
+        (void)ctx_.themeManager->RefreshTheme(false);
     }
     EnsurePersonalizationWallpapersLoaded(true);
     if (root_widget_) {
@@ -22425,7 +22429,7 @@ void SettingsDialogWindow::ClearPortraitWallpaperPath() {
     }
     (void)ctx_.configCenter->SaveThemeConfig(updated, true);
     if (ctx_.themeManager != nullptr) {
-        (void)ctx_.themeManager->RefreshTheme(true);
+        (void)ctx_.themeManager->RefreshTheme(false);
     }
     EnsurePersonalizationWallpapersLoaded(true);
     if (root_widget_) {

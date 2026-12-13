@@ -346,21 +346,8 @@ public:
             SyncTouchKeyboardButtonVisibility();
             alt_tab_switcher_.SetEnabled(tb_cfg.enable_alt_tab_switcher);
         }
-
-        if (HasReloadDomain(domainMask, ConfigReloadDomain::Theme)) {
-            for (auto& [mon, window] : taskbar_windows_) {
-                if (window) {
-                    window->ApplyThemeAndMaterial();
-                }
-            }
-            tray_overflow_flyout_.ApplyThemeAndMaterial();
-            thumbnail_peek_flyout_.ApplyThemeAndMaterial();
-            alt_tab_switcher_.ApplyThemeAndMaterial();
-            workspace_overview_.ApplyThemeAndMaterial();
-            context_menus_.ApplyThemeAndMaterial();
-            tooltip_popup_.ApplyThemeAndMaterial();
-            usb_eject_controller_.OnThemeChanged();
-        }
+        // Theme/material updates are handled via ThemeAndMaterialChangedEvent with exact
+        // materialChanged / uiPaletteChanged gating (avoids DWM glass flicker on wallpaper edits).
     }
 
     void PrepareForRestart() noexcept override {
@@ -1018,7 +1005,10 @@ private:
             });
 
         theme_changed_sub_ = ctx_.eventBus->SubscribeScoped<events::ThemeAndMaterialChangedEvent>(
-            [this](const events::ThemeAndMaterialChangedEvent&) {
+            [this](const events::ThemeAndMaterialChangedEvent& ev) {
+                if (!ev.materialChanged && !ev.uiPaletteChanged) {
+                    return;
+                }
                 for (auto& [mon, window] : taskbar_windows_) {
                     if (window) {
                         window->ApplyThemeAndMaterial();

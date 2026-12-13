@@ -2109,14 +2109,23 @@ public:
                 });
 
             theme_sub_ = ctx_.eventBus->SubscribeScoped<events::ThemeAndMaterialChangedEvent>(
-                [this](const events::ThemeAndMaterialChangedEvent&) {
-                    tab_drag_ghost_.OnThemeChanged();
-                    for (auto& bundle : windows_) {
-                        if (bundle && bundle->window) {
-                            bundle->window->ApplyThemeAndMaterial();
+                [this](const events::ThemeAndMaterialChangedEvent& ev) {
+                    if (ev.materialChanged || ev.uiPaletteChanged) {
+                        tab_drag_ghost_.OnThemeChanged();
+                        for (auto& bundle : windows_) {
+                            if (bundle && bundle->window) {
+                                bundle->window->ApplyThemeAndMaterial();
+                            }
+                        }
+                        ScheduleBlurBudgetReconcile(16u);
+                    }
+                    if (ev.shortcutArrowChanged) {
+                        for (auto& bundle : windows_) {
+                            if (bundle && bundle->window) {
+                                bundle->window->RefreshActiveView();
+                            }
                         }
                     }
-                    ScheduleBlurBudgetReconcile(16u);
                 });
 
             workspace_sub_ = ctx_.eventBus->SubscribeScoped<events::WorkspaceStateChangedEvent>(
@@ -2184,15 +2193,8 @@ public:
     }
 
     void OnConfigReloaded(ConfigReloadDomain domainMask) override {
-        if (HasReloadDomain(domainMask, ConfigReloadDomain::Theme)) {
-            tab_drag_ghost_.OnThemeChanged();
-            for (auto& bundle : windows_) {
-                if (bundle && bundle->window) {
-                    bundle->window->ApplyThemeAndMaterial();
-                }
-            }
-            ScheduleBlurBudgetReconcile(16u);
-        }
+        // Theme/material updates are handled via ThemeAndMaterialChangedEvent so wallpaper or
+        // shortcut-arrow edits never tear down FileExplorerWindow's DWM frosted glass backdrop.
         if (HasReloadDomain(domainMask, ConfigReloadDomain::Config)) {
             for (auto& bundle : windows_) {
                 if (bundle && bundle->window) {

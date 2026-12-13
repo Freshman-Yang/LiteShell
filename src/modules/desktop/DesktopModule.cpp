@@ -1181,16 +1181,8 @@ public:
             }
         }
 
-        if (HasReloadDomain(domainMask, ConfigReloadDomain::Theme)) {
-            for (auto& [mon, win] : monitor_windows_) {
-                (void)mon;
-                if (win != nullptr && win->GetGridView() != nullptr) {
-                    win->GetGridView()->RefreshCellGeometry();
-                }
-            }
-            wallpaper_renderer_.RefreshAllMonitors();
-            RepaintAllMonitorWindows(true);
-        }
+        // Theme/wallpaper/shortcut-arrow updates are handled via ThemeAndMaterialChangedEvent
+        // so toggling shortcut arrows does not flush WallpaperRenderer or repaint twice.
     }
 
     void TrimResources() override {
