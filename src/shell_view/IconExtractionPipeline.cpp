@@ -71,6 +71,8 @@ constexpr size_t kMaxDesktopIniBytes = 64u * 1024u;     // 64 KB cap for folder 
     return (out.size() >= 2) ? out : std::wstring{};
 }
 
+std::atomic<bool> g_prefer_light_uwp_logos{false};
+
 struct ScopedComInit {
     HRESULT hr = E_FAIL;
     explicit ScopedComInit(DWORD coinit = COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE) noexcept {
@@ -785,7 +787,13 @@ bool IconExtractionPipeline::Initialize(
 
     device_recovered_sub_.Reset();
     assoc_changed_sub_.Reset();
+    theme_changed_sub_.Reset();
     StopShellNotifyWatcher();
+    if (theme_manager_ != nullptr) {
+        g_prefer_light_uwp_logos.store(
+            !theme_manager_->GetResolvedTheme().is_dark_mode,
+            std::memory_order_release);
+    }
     if (event_bus_ != nullptr) {
         device_recovered_sub_ = event_bus_->SubscribeScoped<events::D2DDeviceLostRecoveredEvent>(
             [this](const events::D2DDeviceLostRecoveredEvent&) {
@@ -794,6 +802,10 @@ bool IconExtractionPipeline::Initialize(
         assoc_changed_sub_ = event_bus_->SubscribeScoped<events::FileAssociationChangedEvent>(
             [this](const events::FileAssociationChangedEvent& ev) {
                 this->InvalidateExtensionIcons(ev.extensionLower);
+            });
+        theme_changed_sub_ = event_bus_->SubscribeScoped<events::ThemeAndMaterialChangedEvent>(
+            [](const events::ThemeAndMaterialChangedEvent& ev) {
+                g_prefer_light_uwp_logos.store(!ev.isDarkMode, std::memory_order_release);
             });
         StartShellNotifyWatcherIfNeeded();
     }
@@ -807,6 +819,7 @@ void IconExtractionPipeline::Shutdown() noexcept {
     initialized_.store(false, std::memory_order_release);
     device_recovered_sub_.Reset();
     assoc_changed_sub_.Reset();
+    theme_changed_sub_.Reset();
     StopShellNotifyWatcher();
     if (async_lifetime_) {
         async_lifetime_->alive.store(false, std::memory_order_release);
@@ -1284,6 +1297,14 @@ uint64_t IconExtractionPipeline::ComputeRequestKey(const IconExtractionRequest& 
     h *= kFnv1aPrime64;
     if (req.is_uwp_aumid) {
         h ^= 0x7777ULL;
+        h *= kFnv1aPrime64;
+    }
+    if (req.is_uwp_aumid ||
+        StartsWithIgnoreCaseW(req.path_or_aumid, L"shell:AppsFolder\\") ||
+        StartsWithIgnoreCaseW(req.path_or_aumid, L"ms-settings:") ||
+        req.path_or_aumid.find(L'!') != std::wstring::npos ||
+        EndsWithIgnoreCaseW(req.path_or_aumid, L".lnk")) {
+        h ^= (PreferLightUwpLogos() ? 0x3333ULL : 0x4444ULL);
         h *= kFnv1aPrime64;
     }
     if (req.item_kind == ShellItemKind::VirtualRecycleBin) {
@@ -3486,10 +3507,14 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
         }
     } else if (EqualsIgnoreCaseW(req.path_or_aumid, kSettingsAumid) ||
                EqualsIgnoreCaseW(req.path_or_aumid, kSettingsTargetUri)) {
-        if (auto res = ExtractViaShellItemImageFactory(
-                kNativeSettingsAppsFolderPath, size_px, false, false);
-            res.IsOk()) {
-            return res;
+        const std::wstring unplated_png =
+            ResolveUnplatedUwpLogoPath(kNativeSettingsAppsFolderPath, size_px);
+        if (!unplated_png.empty()) {
+            if (auto wic_res = core::TextureResourcePool::DecodeWicFileToCpuPixels(
+                    unplated_png, size_px, size_px);
+                wic_res.IsOk()) {
+                return wic_res;
+            }
         }
         wchar_t win_dir[MAX_PATH]{};
         const UINT win_len = ::GetWindowsDirectoryW(win_dir, MAX_PATH);
@@ -3500,6 +3525,11 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
                 fallback_png, size_px, size_px);
             wic_res.IsOk()) {
             return wic_res;
+        }
+        if (auto res = ExtractViaShellItemImageFactory(
+                kNativeSettingsAppsFolderPath, size_px, true, false);
+            res.IsOk()) {
+            return res;
         }
     }
 
@@ -3539,11 +3569,19 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
         if (!StartsWithIgnoreCaseW(aumid_parsing, L"shell:AppsFolder\\")) {
             aumid_parsing = L"shell:AppsFolder\\" + aumid_parsing;
         }
-        auto res = ExtractViaShellItemImageFactory(aumid_parsing, size_px, false, false);
-        if (!res.IsOk()) {
-            res = ExtractViaShellItemImageFactory(aumid_parsing, size_px, true, false);
+        const std::wstring unplated_png = ResolveUnplatedUwpLogoPath(aumid_parsing, size_px);
+        if (!unplated_png.empty()) {
+            auto wic_res = core::TextureResourcePool::DecodeWicFileToCpuPixels(
+                unplated_png, size_px, size_px);
+            if (wic_res.IsOk()) {
+                CompositeOverlaysInPlace(wic_res.Value(), effective_overlays);
+                return wic_res;
+            }
         }
-        if (res.IsOk()) {
+        // Fallback: allow_thumbnail=true omits SIIGBF_ICONONLY first (returning an unplated
+        // transparent icon on Win11 24H2+) and retries SIIGBF_ICONONLY internally if needed.
+        if (auto res = ExtractViaShellItemImageFactory(aumid_parsing, size_px, true, false);
+            res.IsOk()) {
             CompositeOverlaysInPlace(res.Value(), effective_overlays);
             return res;
         }
@@ -3552,12 +3590,33 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
     // 2.5. Raw URI scheme (e.g., "https://...", "ms-settings:...", "steam://...")
     if (is_non_shell_uri_scheme(req.path_or_aumid)) {
         if (StartsWithIgnoreCaseW(req.path_or_aumid, L"ms-settings:")) {
-            auto settings_res = ExtractViaShellItemImageFactory(
-                L"shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
-                size_px,
-                false,
-                false);
-            if (settings_res.IsOk()) {
+            const std::wstring settings_png = ResolveUnplatedUwpLogoPath(
+                kNativeSettingsAppsFolderPath, size_px);
+            if (!settings_png.empty()) {
+                auto wic_res = core::TextureResourcePool::DecodeWicFileToCpuPixels(
+                    settings_png, size_px, size_px);
+                if (wic_res.IsOk()) {
+                    CompositeOverlaysInPlace(wic_res.Value(), effective_overlays);
+                    return wic_res;
+                }
+            }
+            wchar_t win_dir[MAX_PATH]{};
+            const UINT win_len = ::GetWindowsDirectoryW(win_dir, MAX_PATH);
+            const std::wstring fallback_png =
+                ((win_len > 0 && win_len < MAX_PATH) ? std::wstring(win_dir, win_len) : L"C:\\Windows") +
+                L"\\ImmersiveControlPanel\\images\\logo.targetsize-256_altform-unplated.png";
+            if (auto wic_res = core::TextureResourcePool::DecodeWicFileToCpuPixels(
+                    fallback_png, size_px, size_px);
+                wic_res.IsOk()) {
+                CompositeOverlaysInPlace(wic_res.Value(), effective_overlays);
+                return wic_res;
+            }
+            if (auto settings_res = ExtractViaShellItemImageFactory(
+                    kNativeSettingsAppsFolderPath,
+                    size_px,
+                    true,
+                    false);
+                settings_res.IsOk()) {
                 CompositeOverlaysInPlace(settings_res.Value(), effective_overlays);
                 return settings_res;
             }
@@ -3722,11 +3781,18 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
                 if (!StartsWithIgnoreCaseW(aumid_parsing, L"shell:AppsFolder\\")) {
                     aumid_parsing = L"shell:AppsFolder\\" + aumid_parsing;
                 }
-                auto uwp_res = ExtractViaShellItemImageFactory(aumid_parsing, size_px, false, false);
-                if (!uwp_res.IsOk()) {
-                    uwp_res = ExtractViaShellItemImageFactory(aumid_parsing, size_px, true, false);
+                const std::wstring unplated_png =
+                    ResolveUnplatedUwpLogoPath(aumid_parsing, size_px);
+                if (!unplated_png.empty()) {
+                    auto wic_res = core::TextureResourcePool::DecodeWicFileToCpuPixels(
+                        unplated_png, size_px, size_px);
+                    if (wic_res.IsOk()) {
+                        CompositeOverlaysInPlace(wic_res.Value(), effective_overlays);
+                        return wic_res;
+                    }
                 }
-                if (uwp_res.IsOk()) {
+                if (auto uwp_res = ExtractViaShellItemImageFactory(aumid_parsing, size_px, true, false);
+                    uwp_res.IsOk()) {
                     CompositeOverlaysInPlace(uwp_res.Value(), effective_overlays);
                     return uwp_res;
                 }
@@ -4460,6 +4526,280 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ConvertHBitmapToCpuPixels(
     }
 
     return Result<core::CpuBitmapData>::Ok(std::move(out));
+}
+
+bool IconExtractionPipeline::PreferLightUwpLogos() noexcept {
+    return g_prefer_light_uwp_logos.load(std::memory_order_acquire);
+}
+
+std::wstring IconExtractionPipeline::ResolveUnplatedUwpLogoPath(
+    std::wstring_view aumid_or_apps_folder_path,
+    uint32_t target_size_px,
+    std::optional<bool> prefer_light) {
+    if (aumid_or_apps_folder_path.empty()) {
+        return {};
+    }
+    const bool want_light = prefer_light.value_or(PreferLightUwpLogos());
+
+    std::wstring parsing_name(aumid_or_apps_folder_path);
+    if (!StartsWithIgnoreCaseW(parsing_name, L"shell:AppsFolder\\")) {
+        parsing_name = L"shell:AppsFolder\\" + parsing_name;
+    }
+
+    Microsoft::WRL::ComPtr<IShellItem2> item2;
+    if (FAILED(::SHCreateItemFromParsingName(
+            parsing_name.c_str(), nullptr, IID_PPV_ARGS(&item2))) ||
+        !item2) {
+        return {};
+    }
+
+    // PKEY_AppUserModel_PackageInstallPath = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 15
+    constexpr PROPERTYKEY kPkeyPackageInstallPath = {
+        {0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+        15};
+    // PKEY_Tile_SmallLogoPath (Square44x44Logo) = {86D40B4D-9069-443C-819A-2A54090DCCEC}, 2
+    constexpr PROPERTYKEY kPkeyTileSmallLogoPath = {
+        {0x86D40B4D, 0x9069, 0x443C, {0x81, 0x9A, 0x2A, 0x54, 0x09, 0x0D, 0xCC, 0xEC}},
+        2};
+
+    PWSTR raw_install = nullptr;
+    PWSTR raw_logo = nullptr;
+    const HRESULT hr_inst = item2->GetString(kPkeyPackageInstallPath, &raw_install);
+    const HRESULT hr_logo = item2->GetString(kPkeyTileSmallLogoPath, &raw_logo);
+
+    std::wstring install_path;
+    std::wstring logo_rel;
+    if (SUCCEEDED(hr_inst) && raw_install != nullptr) {
+        install_path.assign(raw_install);
+    }
+    if (raw_install != nullptr) {
+        ::CoTaskMemFree(raw_install);
+    }
+    if (SUCCEEDED(hr_logo) && raw_logo != nullptr) {
+        logo_rel.assign(raw_logo);
+    }
+    if (raw_logo != nullptr) {
+        ::CoTaskMemFree(raw_logo);
+    }
+
+    if (install_path.empty() || logo_rel.empty()) {
+        return {};
+    }
+
+    for (wchar_t& ch : logo_rel) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+    }
+    while (!logo_rel.empty() && logo_rel.front() == L'\\') {
+        logo_rel.erase(logo_rel.begin());
+    }
+    while (!install_path.empty() &&
+           (install_path.back() == L'\\' || install_path.back() == L'/')) {
+        install_path.pop_back();
+    }
+
+    const bool logo_is_abs =
+        (logo_rel.size() >= 2 && std::iswalpha(logo_rel[0]) != 0 && logo_rel[1] == L':');
+    const std::wstring base_full = logo_is_abs ? logo_rel : (install_path + L"\\" + logo_rel);
+
+    const size_t slash_pos = base_full.find_last_of(L'\\');
+    if (slash_pos == std::wstring::npos || slash_pos + 1 >= base_full.size()) {
+        return {};
+    }
+    const std::wstring dir_path = base_full.substr(0, slash_pos);
+    const std::wstring leaf = base_full.substr(slash_pos + 1);
+
+    const size_t dot_pos = leaf.find_last_of(L'.');
+    const std::wstring stem = (dot_pos != std::wstring::npos) ? leaf.substr(0, dot_pos) : leaf;
+    const std::wstring ext = (dot_pos != std::wstring::npos) ? leaf.substr(dot_pos) : L".png";
+    if (stem.empty()) {
+        return {};
+    }
+
+    auto to_lower_ascii = [](std::wstring_view s) {
+        std::wstring out;
+        out.reserve(s.size());
+        for (wchar_t c : s) {
+            out.push_back((c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c - L'A' + L'a') : c);
+        }
+        return out;
+    };
+
+    const std::wstring stem_lower = to_lower_ascii(stem);
+    const std::wstring ext_lower = to_lower_ascii(ext);
+    const std::wstring exact_lower = stem_lower + ext_lower;
+    const std::wstring prefix_dot = stem_lower + L".";
+    const uint32_t desired_px = (std::max)(16u, target_size_px);
+
+    const std::wstring search_pattern =
+        FileSystemUtils::ToExtendedLengthPath(dir_path + L"\\" + stem + L"*" + ext);
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE hfind = ::FindFirstFileExW(
+        search_pattern.c_str(),
+        FindExInfoBasic,
+        &fd,
+        FindExSearchNameMatch,
+        nullptr,
+        FIND_FIRST_EX_LARGE_FETCH);
+    if (hfind == INVALID_HANDLE_VALUE) {
+        return {};
+    }
+
+    int best_tier = -1;
+    uint32_t best_px = 0;
+    std::wstring best_name;
+
+    auto is_better_size = [desired_px](uint32_t cand_px, uint32_t cur_px) noexcept -> bool {
+        const bool cand_ge = cand_px >= desired_px;
+        const bool cur_ge = cur_px >= desired_px;
+        if (cand_ge != cur_ge) {
+            return cand_ge;
+        }
+        if (cand_ge) {
+            return cand_px < cur_px; // Smallest >= target_size_px (exact or minimal downscale)
+        }
+        return cand_px > cur_px;     // Largest < target_size_px (least upscaling)
+    };
+
+    auto parse_uint = [](std::wstring_view sv) noexcept -> uint32_t {
+        if (sv.empty()) {
+            return 0;
+        }
+        uint32_t val = 0;
+        for (wchar_t c : sv) {
+            if (c < L'0' || c > L'9') {
+                return 0;
+            }
+            val = val * 10u + static_cast<uint32_t>(c - L'0');
+            if (val > 4096u) {
+                return 0;
+            }
+        }
+        return val;
+    };
+
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            continue;
+        }
+        const std::wstring_view name_view(fd.cFileName);
+        const std::wstring name_lower = to_lower_ascii(name_view);
+
+        bool exact_match = (name_lower == exact_lower);
+        std::wstring_view qual_view;
+        if (!exact_match) {
+            if (name_lower.size() <= prefix_dot.size() + ext_lower.size() ||
+                !name_lower.starts_with(prefix_dot) ||
+                !name_lower.ends_with(ext_lower)) {
+                continue;
+            }
+            qual_view = std::wstring_view(name_lower).substr(
+                prefix_dot.size(),
+                name_lower.size() - prefix_dot.size() - ext_lower.size());
+        }
+
+        bool skip_contrast = false;
+        bool has_unplated = false;
+        bool has_lightunplated = false;
+        bool has_theme_light = false;
+        bool has_theme_dark = false;
+        bool has_other_theme = false;
+        uint32_t targetsize_px = 0;
+        uint32_t scale_pct = 0;
+
+        size_t pos = 0;
+        while (pos < qual_view.size()) {
+            size_t next = qual_view.find_first_of(L"_.", pos);
+            if (next == std::wstring_view::npos) {
+                next = qual_view.size();
+            }
+            const std::wstring_view tok = qual_view.substr(pos, next - pos);
+            pos = next + 1;
+            if (tok.empty()) {
+                continue;
+            }
+            if (tok.starts_with(L"contrast-") && tok != L"contrast-standard") {
+                skip_contrast = true;
+                break;
+            }
+            if (tok == L"altform-unplated") {
+                has_unplated = true;
+            } else if (tok == L"altform-lightunplated") {
+                has_lightunplated = true;
+            } else if (tok == L"theme-light") {
+                has_theme_light = true;
+            } else if (tok == L"theme-dark") {
+                has_theme_dark = true;
+            } else if (tok.starts_with(L"theme-")) {
+                has_other_theme = true;
+            } else if (tok.starts_with(L"targetsize-")) {
+                targetsize_px = parse_uint(tok.substr(11));
+            } else if (tok.starts_with(L"scale-")) {
+                scale_pct = parse_uint(tok.substr(6));
+            }
+        }
+
+        if (skip_contrast) {
+            continue;
+        }
+
+        int tier = 0;
+        if (want_light) {
+            if (has_lightunplated && !has_theme_dark && !has_other_theme) {
+                tier = 5;
+            } else if (has_unplated && !has_theme_dark && !has_other_theme) {
+                tier = 4;
+            } else if (targetsize_px > 0 && !has_theme_dark && !has_other_theme) {
+                tier = 3;
+            } else if (has_theme_light && !has_theme_dark && !has_other_theme) {
+                tier = 2;
+            } else if (!has_theme_dark && !has_other_theme) {
+                tier = 1;
+            } else {
+                tier = 0;
+            }
+        } else {
+            if (has_unplated && !has_lightunplated && !has_theme_light && !has_other_theme) {
+                tier = 5;
+            } else if (targetsize_px > 0 && !has_lightunplated && !has_theme_light && !has_other_theme) {
+                tier = 4;
+            } else if (has_theme_dark && !has_lightunplated && !has_other_theme) {
+                tier = 3;
+            } else if (!has_lightunplated && !has_theme_light && !has_other_theme) {
+                tier = 2;
+            } else if (has_lightunplated && !has_theme_light && !has_other_theme) {
+                tier = 1;
+            } else {
+                tier = 0;
+            }
+        }
+
+        uint32_t cand_px = 44u;
+        if (targetsize_px > 0) {
+            cand_px = targetsize_px;
+        } else if (scale_pct > 0) {
+            cand_px = (44u * scale_pct + 50u) / 100u;
+        }
+
+        if (tier > best_tier || (tier == best_tier && is_better_size(cand_px, best_px))) {
+            best_tier = tier;
+            best_px = cand_px;
+            best_name.assign(name_view);
+        }
+    } while (::FindNextFileW(hfind, &fd) != FALSE);
+
+    ::FindClose(hfind);
+
+    if (best_name.empty()) {
+        return {};
+    }
+    std::wstring resolved = dir_path + L"\\" + best_name;
+    if (resolved.size() >= MAX_PATH) {
+        return FileSystemUtils::ToExtendedLengthPath(resolved);
+    }
+    return resolved;
 }
 
 Result<core::CpuBitmapData> IconExtractionPipeline::ExtractViaShellItemImageFactory(

@@ -1,4 +1,5 @@
 #include "plugins/launcher/LauncherIconManager.h"
+#include "shell_view/IconExtractionPipeline.h"
 
 #include <KnownFolders.h>
 #include <chrono>
@@ -639,6 +640,50 @@ std::unique_ptr<uint32_t[]> LauncherIconManager::ExtractUwpIcon(
     IWICImagingFactory* pWicFactory,
     UINT& outWidth,
     UINT& outHeight) {
+    // 1. Prefer direct unplated PNG asset from the UWP package (avoids Win11 24H2's
+    //    solid accent-blue tile plate returned by IShellItemImageFactory + SIIGBF_ICONONLY).
+    if (pWicFactory != nullptr && !task.ActionPath.empty()) {
+        const std::wstring unplated_png =
+            shell_view::IconExtractionPipeline::ResolveUnplatedUwpLogoPath(task.ActionPath, 64u);
+        if (!unplated_png.empty()) {
+            winrt::com_ptr<IWICBitmapDecoder> decoder;
+            if (SUCCEEDED(pWicFactory->CreateDecoderFromFilename(
+                    unplated_png.c_str(),
+                    nullptr,
+                    GENERIC_READ,
+                    WICDecodeMetadataCacheOnDemand,
+                    decoder.put())) &&
+                decoder) {
+                winrt::com_ptr<IWICBitmapFrameDecode> frame;
+                if (SUCCEEDED(decoder->GetFrame(0, frame.put())) && frame) {
+                    UINT fw = 0;
+                    UINT fh = 0;
+                    if (SUCCEEDED(frame->GetSize(&fw, &fh)) && fw > 0 && fh > 0) {
+                        IWICBitmapSource* source = frame.get();
+                        winrt::com_ptr<IWICBitmapScaler> scaler;
+                        if (fw > 64u || fh > 64u) {
+                            const double scale =
+                                (std::min)(64.0 / static_cast<double>(fw), 64.0 / static_cast<double>(fh));
+                            const UINT dst_w = (std::max)(1u, static_cast<UINT>(fw * scale + 0.5));
+                            const UINT dst_h = (std::max)(1u, static_cast<UINT>(fh * scale + 0.5));
+                            if (SUCCEEDED(pWicFactory->CreateBitmapScaler(scaler.put())) &&
+                                scaler &&
+                                SUCCEEDED(scaler->Initialize(
+                                    frame.get(), dst_w, dst_h, WICBitmapInterpolationModeFant))) {
+                                source = scaler.get();
+                            }
+                        }
+                        if (auto result = CopySourceToPBGRA(source, pWicFactory, outWidth, outHeight)) {
+                            return result;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: IShellItemImageFactory without SIIGBF_ICONONLY first (unplated on 24H2),
+    //    then SIIGBF_ICONONLY as a last resort.
     winrt::com_ptr<IShellItem> shellItem;
     if (SUCCEEDED(::SHCreateItemInKnownFolder(
             FOLDERID_AppsFolder,
@@ -647,14 +692,22 @@ std::unique_ptr<uint32_t[]> LauncherIconManager::ExtractUwpIcon(
             IID_PPV_ARGS(shellItem.put())))) {
         if (auto imageFactory = shellItem.try_as<IShellItemImageFactory>()) {
             HBITMAP hbmp = nullptr;
-            if (SUCCEEDED(imageFactory->GetImage(
-                    {64, 64}, SIIGBF_RESIZETOFIT | SIIGBF_ICONONLY, &hbmp)) &&
-                hbmp) {
+            HRESULT hr = imageFactory->GetImage({64, 64}, SIIGBF_RESIZETOFIT, &hbmp);
+            if (FAILED(hr) || !hbmp) {
+                if (hbmp) {
+                    ::DeleteObject(hbmp);
+                    hbmp = nullptr;
+                }
+                hr = imageFactory->GetImage({64, 64}, SIIGBF_RESIZETOFIT | SIIGBF_ICONONLY, &hbmp);
+            }
+            if (SUCCEEDED(hr) && hbmp) {
                 auto result = ConvertHBitmapToPBGRA(hbmp, pWicFactory, outWidth, outHeight);
                 ::DeleteObject(hbmp);
                 if (result) {
                     return result;
                 }
+            } else if (hbmp) {
+                ::DeleteObject(hbmp);
             }
         }
     }

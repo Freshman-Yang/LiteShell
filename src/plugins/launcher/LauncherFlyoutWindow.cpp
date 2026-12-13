@@ -935,6 +935,7 @@ POINT LauncherFlyoutWindow::ClampPositionToWorkArea(
 }
 
 void LauncherFlyoutWindow::UpdateTheme() {
+    const bool prev_dark_mode = m_isDarkMode;
     ColorRgba accentCol{0.38f, 0.80f, 1.0f, 1.0f};
     if (ctx_.themeManager != nullptr) {
         const auto resolved = ctx_.themeManager->GetResolvedTheme();
@@ -945,6 +946,9 @@ void LauncherFlyoutWindow::UpdateTheme() {
         if (!m_isDarkMode) {
             accentCol = ColorRgba{0.0f, 0.40f, 0.75f, 1.0f};
         }
+    }
+    if (m_isDarkMode != prev_dark_mode) {
+        LauncherIconManager::ClearCache(false);
     }
 
     if (m_hwnd) {

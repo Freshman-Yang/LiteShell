@@ -2251,19 +2251,28 @@ Result<core::CpuBitmapData> ExtractAppCpuPixelsUncached(
         if (!StartsWithIgnoreCase(parsing_name, L"shell:AppsFolder\\")) {
             parsing_name = L"shell:AppsFolder\\" + parsing_name;
         }
+        const std::wstring unplated_png =
+            IconExtractionPipeline::ResolveUnplatedUwpLogoPath(parsing_name, clamped_px);
+        if (!unplated_png.empty()) {
+            auto wic_res = core::TextureResourcePool::DecodeWicFileToCpuPixels(
+                unplated_png, clamped_px, clamped_px);
+            if (wic_res.IsOk() && wic_res.Value().IsValid()) {
+                return wic_res;
+            }
+        }
         Microsoft::WRL::ComPtr<IShellItemImageFactory> image_factory;
         if (SUCCEEDED(::SHCreateItemFromParsingName(
                 parsing_name.c_str(), nullptr, IID_PPV_ARGS(&image_factory))) &&
             image_factory) {
             const SIZE sz{static_cast<LONG>(clamped_px), static_cast<LONG>(clamped_px)};
             HBITMAP hbmp = nullptr;
-            HRESULT hr = image_factory->GetImage(sz, SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY, &hbmp);
+            HRESULT hr = image_factory->GetImage(sz, SIIGBF_BIGGERSIZEOK, &hbmp);
             if (FAILED(hr) || hbmp == nullptr) {
                 if (hbmp != nullptr) {
                     ::DeleteObject(hbmp);
                     hbmp = nullptr;
                 }
-                hr = image_factory->GetImage(sz, SIIGBF_BIGGERSIZEOK, &hbmp);
+                hr = image_factory->GetImage(sz, SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY, &hbmp);
             }
             if (SUCCEEDED(hr) && hbmp != nullptr) {
                 auto bmp_res = ConvertShellHBitmapToCpuPixels(hbmp, clamped_px);
@@ -2367,6 +2376,9 @@ Result<core::CpuBitmapData> OpenWithManager::ExtractAppCpuPixels(
     }
     if (!cache_key.empty()) {
         cache_key += L"@" + std::to_wstring(clamped_px);
+        if (!entry.aumid.empty()) {
+            cache_key += IconExtractionPipeline::PreferLightUwpLogos() ? L":L" : L":D";
+        }
     }
 
     static std::mutex s_app_icon_cache_mtx;

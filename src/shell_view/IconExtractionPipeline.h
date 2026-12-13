@@ -296,6 +296,17 @@ public:
         uint32_t target_size_px,
         bool unstamp_top_left_legacy_icon = false);
 
+    // Resolves the best unplated PNG logo file directly from a packaged UWP/MSIX app's
+    // install directory via IShellItem2 (PackageInstallPath + Tile.SmallLogoPath).
+    // Avoids the solid accent-blue tile plate returned by IShellItemImageFactory +
+    // SIIGBF_ICONONLY on Windows 11 24H2 (26100). Returns empty string if unavailable.
+    [[nodiscard]] static std::wstring ResolveUnplatedUwpLogoPath(
+        std::wstring_view aumid_or_apps_folder_path,
+        uint32_t target_size_px,
+        std::optional<bool> prefer_light = std::nullopt);
+
+    [[nodiscard]] static bool PreferLightUwpLogos() noexcept;
+
 private:
     struct AsyncLifetime {
         std::atomic<bool> alive{true};
@@ -356,6 +367,7 @@ private:
     core::EventBus* event_bus_{nullptr};
     core::EventBus::ScopedSubscription device_recovered_sub_;
     core::EventBus::ScopedSubscription assoc_changed_sub_;
+    core::EventBus::ScopedSubscription theme_changed_sub_;
 
     std::shared_ptr<AsyncLifetime> async_lifetime_;
     std::atomic<bool> initialized_{false};
