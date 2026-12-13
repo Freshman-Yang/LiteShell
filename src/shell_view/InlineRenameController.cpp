@@ -250,7 +250,7 @@ bool InlineRenameController::CommitCurrentRename() {
     };
 
     const std::wstring trimmed_stem = TrimLeadingAndTrailingSpacesAndTrailingDots(raw_edited);
-    if (trimmed_stem.empty()) {
+    if (trimmed_stem.empty() && !target_snapshot.is_volume_label) {
         // Empty input cancels and restores original name
         preserved_hidden_extension_.clear();
         invalidate_parent_around_target();
@@ -291,7 +291,7 @@ bool InlineRenameController::CommitCurrentRename() {
 
     // Guard against reserved DOS/Win32 device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9)
     // and NTFS 255-character filename component limit.
-    if (!target_snapshot.is_pinned_item_only) {
+    if (!target_snapshot.is_pinned_item_only && !target_snapshot.is_volume_label) {
         if (IsReservedDeviceFileName(final_raw_name)) {
             const bool is_en = (I18n::GetLanguage() == Language::EnUS);
             TriggerValidationWarning(

@@ -446,25 +446,47 @@ void ThisPcDrivesView::Initialize(
                 return false;
             }
             HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
-            const auto alive = alive_token_;
-            std::weak_ptr<ui::Widget> weak_self = weak_from_this();
             file_op_engine_->RenameItemAsync(
                 target.full_path_or_id,
                 new_label,
                 hwnd,
-                [weak_self, alive](const Result<shell_view::FileOperationOutcome>&) {
-                    if (alive && alive->load(std::memory_order_acquire)) {
-                        if (auto locked = weak_self.lock()) {
-                            static_cast<ThisPcDrivesView*>(locked.get())->RefreshDrivesAsync();
-                        }
-                    }
-                },
+                nullptr,
                 false);
             return true;
         });
+
+    drive_label_sub_.Reset();
+    if (event_bus_ != nullptr) {
+        const auto alive = alive_token_;
+        std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+        drive_label_sub_ = event_bus_->SubscribeScoped<events::ShellDriveLabelChangedEvent>(
+            [weak_self, alive](const events::ShellDriveLabelChangedEvent& ev) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                auto locked = weak_self.lock();
+                if (!locked) {
+                    return;
+                }
+                auto* self = static_cast<ThisPcDrivesView*>(locked.get());
+                const wchar_t upper = static_cast<wchar_t>(std::towupper(ev.drive_letter));
+                for (auto& drv : self->drives_) {
+                    if (drv.drive_letter == upper) {
+                        drv.volume_label = ev.new_label.empty()
+                                               ? DefaultVolumeTypeLabel(drv.drive_type)
+                                               : ev.new_label;
+                        drv.display_title =
+                            drv.volume_label + L" (" + std::wstring(1, upper) + L":)";
+                        self->Invalidate();
+                        break;
+                    }
+                }
+            });
+    }
 }
 
 void ThisPcDrivesView::Shutdown() noexcept {
+    drive_label_sub_.Reset();
     if (alive_token_) {
         alive_token_->store(false, std::memory_order_release);
     }
@@ -970,14 +992,22 @@ ViewportSelectionSummary ThisPcDrivesView::ComputeSelectionSummary() const {
     return summary;
 }
 
+namespace {
+
+[[nodiscard]] bool IsDriveTileRenameable(const DriveTileEntry& drv) noexcept {
+    return (drv.drive_type == DRIVE_FIXED || drv.drive_type == DRIVE_REMOVABLE) &&
+           !drv.is_read_only_volume &&
+           drv.bitlocker_state != DriveBitLockerState::Locked &&
+           !drv.is_offline_or_timeout;
+}
+
+} // namespace
+
 bool ThisPcDrivesView::CanRenameSelectedDrive() const noexcept {
     if (!selected_index_.has_value() || *selected_index_ >= drives_.size()) {
         return false;
     }
-    const auto& drv = drives_[*selected_index_];
-    return drv.drive_type != DRIVE_REMOTE && drv.drive_type != DRIVE_CDROM &&
-           !drv.is_read_only_volume &&
-           drv.bitlocker_state != DriveBitLockerState::Locked;
+    return IsDriveTileRenameable(drives_[*selected_index_]);
 }
 
 wchar_t ThisPcDrivesView::GetSelectedEjectableDriveLetter() const noexcept {
@@ -2292,8 +2322,7 @@ bool ThisPcDrivesView::BeginInlineRenameDrive(size_t index) {
         return false;
     }
     const auto& drv = drives_[index];
-    if (drv.drive_type == DRIVE_CDROM || drv.drive_type == DRIVE_REMOTE ||
-        drv.bitlocker_state == DriveBitLockerState::Locked || drv.is_offline_or_timeout) {
+    if (!IsDriveTileRenameable(drv)) {
         return false;
     }
 
@@ -2315,6 +2344,7 @@ bool ThisPcDrivesView::BeginInlineRenameDrive(size_t index) {
         edit_w,
         26.0f);
     target.is_directory = true;
+    target.is_volume_label = true;
     return rename_controller_.BeginRename(target, this);
 }
 
@@ -2486,10 +2516,7 @@ void ThisPcDrivesView::ShowDriveContextMenu(
         (drv.bitlocker_state != DriveBitLockerState::Locked && !drv.is_offline_or_timeout &&
          drv.drive_type != DRIVE_CDROM && !drv.is_read_only_volume && file_op != nullptr &&
          shell_view::FileOperationEngine::CanPasteFilesFromClipboard());
-    const bool show_rename =
-        ((drv.drive_type == DRIVE_FIXED || drv.drive_type == DRIVE_REMOVABLE) &&
-         !drv.is_read_only_volume &&
-         drv.bitlocker_state != DriveBitLockerState::Locked);
+    const bool show_rename = IsDriveTileRenameable(drv);
     if (show_paste || show_rename) {
         items.push_back(ui::PopupMenuItem::Separator());
         if (show_paste) {

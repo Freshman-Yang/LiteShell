@@ -22,6 +22,7 @@ struct InlineRenameTarget {
     bool is_directory = false;
     bool is_pinned_item_only = false; // True when renaming a Start Menu / Quick Access item in pinned.toml
     bool multiline_icon_mode = false; // True in Desktop / File Manager icon grid views (12 DIP wrapped)
+    bool is_volume_label = false;     // True for drive volume labels (allows empty to reset default, skips Win32 filename checks)
 };
 
 class InlineRenameController {

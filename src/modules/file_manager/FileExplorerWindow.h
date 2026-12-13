@@ -256,6 +256,7 @@ private:
     core::EventBus::ScopedSubscription assoc_changed_sub_;
     core::EventBus::ScopedSubscription icon_changed_sub_;
     core::EventBus::ScopedSubscription drive_topology_sub_;
+    core::EventBus::ScopedSubscription drive_label_sub_;
 
     ShellHostContext host_ctx_{};
     FileManagerStateStore* state_store_ = nullptr;

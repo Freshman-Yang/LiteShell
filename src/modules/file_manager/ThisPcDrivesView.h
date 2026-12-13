@@ -213,6 +213,7 @@ private:
     shell_view::NativeContextMenuHost* context_menu_host_ = nullptr;
     shell_view::FileOperationEngine* file_op_engine_ = nullptr;
     shell_view::InlineRenameController rename_controller_;
+    core::EventBus::ScopedSubscription drive_label_sub_;
 
     std::atomic<uint64_t> refresh_generation_{0};
     std::vector<QuickFolderTileEntry> quick_folders_;

@@ -220,7 +220,15 @@ void NavigationSidebarView::Initialize(
             if (target.full_path_or_id.size() == 3 &&
                 target.full_path_or_id[1] == L':' &&
                 target.full_path_or_id[2] == L'\\') {
-                CommitDriveVolumeRenameAsync(target.full_path_or_id[0], new_name);
+                if (file_op_engine_ != nullptr) {
+                    HWND hwnd = (GetHost() != nullptr) ? GetHost()->GetHwnd() : nullptr;
+                    file_op_engine_->RenameItemAsync(
+                        target.full_path_or_id,
+                        new_name,
+                        hwnd,
+                        nullptr,
+                        false);
+                }
                 return true;
             }
             if (file_op_engine_ != nullptr && !target.full_path_or_id.empty()) {
@@ -1122,8 +1130,11 @@ bool NavigationSidebarView::BeginInlineRenameForEntry(const SidebarEntry& entry)
         entry.row_rect_local.Height() - 4.0f);
 
     if (entry.kind == SidebarItemKind::DriveVolume &&
-        entry.drive_type != DRIVE_REMOTE &&
-        entry.drive_type != DRIVE_CDROM) {
+        (entry.drive_type == DRIVE_FIXED || entry.drive_type == DRIVE_REMOVABLE) &&
+        !(entry.drive_letter != 0 && os::DriveStorageUtils::IsDriveReadOnlyCached(entry.drive_letter)) &&
+        !(entry.drive_letter != 0 &&
+          os::DriveStorageUtils::GetDriveBitLockerStatusCached(entry.drive_letter) ==
+              os::DriveBitLockerStatus::Locked)) {
         shell_view::InlineRenameTarget target{};
         target.full_path_or_id = entry.target_path;
         const size_t paren = entry.display_name.rfind(L" (");
@@ -1133,6 +1144,7 @@ bool NavigationSidebarView::BeginInlineRenameForEntry(const SidebarEntry& entry)
         target.edit_bounds_dip = edit_bounds;
         target.is_directory = true;
         target.is_pinned_item_only = false;
+        target.is_volume_label = true;
         return rename_controller_.BeginRename(target, this);
     }
 
@@ -2266,7 +2278,10 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
              shell_view::FileOperationEngine::CanPasteFilesFromClipboard());
         const bool show_rename =
             ((entry.drive_type == DRIVE_FIXED || entry.drive_type == DRIVE_REMOVABLE) &&
-             !is_drive_read_only);
+             !is_drive_read_only &&
+             !(entry.drive_letter != 0 &&
+               os::DriveStorageUtils::GetDriveBitLockerStatusCached(entry.drive_letter) ==
+                   os::DriveBitLockerStatus::Locked));
         if (show_paste || show_rename) {
             items.push_back(ui::PopupMenuItem::Separator());
             if (show_paste) {
@@ -2629,81 +2644,6 @@ void NavigationSidebarView::DisconnectNetworkDriveAsync(wchar_t drive_letter) {
 
     if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
         thread_pool_->SubmitSta(std::move(task));
-    } else {
-        task();
-    }
-}
-
-void NavigationSidebarView::CommitDriveVolumeRenameAsync(
-    wchar_t drive_letter,
-    std::wstring new_label) {
-    const wchar_t upper = static_cast<wchar_t>(std::towupper(drive_letter));
-    if (upper < L'A' || upper > L'Z' || new_label.size() > 32) {
-        return;
-    }
-    for (wchar_t ch : new_label) {
-        if (ch < 0x20 || ch == L'"' || ch == L'*' || ch == L'?' || ch == L'/' ||
-            ch == L'\\' || ch == L'|' || ch == L':' || ch == L'<' || ch == L'>') {
-            return;
-        }
-    }
-
-    const auto alive = alive_token_;
-    core::EventBus* const ev_bus = event_bus_;
-    auto task = [this, alive, ev_bus, upper, label = std::move(new_label)]() {
-        if (!alive || !alive->load(std::memory_order_acquire)) {
-            return;
-        }
-        const wchar_t root_path[4] = {upper, L':', L'\\', L'\0'};
-        if (::SetVolumeLabelW(root_path, label.c_str()) != FALSE) {
-            DirectoryEnumerator::UpdateCachedDriveLabel(upper, label);
-            if (!alive->load(std::memory_order_acquire)) {
-                return;
-            }
-            if (ev_bus != nullptr) {
-                ev_bus->PostCallbackToMainThread([this, alive]() {
-                    if (!alive || !alive->load(std::memory_order_acquire)) {
-                        return;
-                    }
-                    RebuildVisibleEntries();
-                });
-            }
-            return;
-        }
-
-        if (::GetLastError() == ERROR_ACCESS_DENIED) {
-            if (!alive->load(std::memory_order_acquire)) {
-                return;
-            }
-            const std::wstring label_exe =
-                os::ProcessLauncher::ExpandEnvStrings(L"%SystemRoot%\\System32\\label.exe");
-            std::wstring args;
-            args.push_back(upper);
-            args.push_back(L':');
-            args.append(label);
-            os::ProcessLauncher::RunAsAdminAsync(
-                label_exe,
-                std::move(args),
-                [this, alive, ev_bus, upper, label](const Result<os::LaunchOutcome>& res) {
-                    if (!res.IsOk()) {
-                        return;
-                    }
-                    DirectoryEnumerator::UpdateCachedDriveLabel(upper, label);
-                    if (!alive || !alive->load(std::memory_order_acquire) || ev_bus == nullptr) {
-                        return;
-                    }
-                    ev_bus->PostCallbackToMainThread([this, alive]() {
-                        if (!alive || !alive->load(std::memory_order_acquire)) {
-                            return;
-                        }
-                        RebuildVisibleEntries();
-                    });
-                });
-        }
-    };
-
-    if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
-        thread_pool_->SubmitMta(std::move(task));
     } else {
         task();
     }

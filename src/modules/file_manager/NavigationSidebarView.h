@@ -94,6 +94,9 @@ public:
     // asynchronously (strictly zero blocking I/O or GetDiskFreeSpaceExW on the UI thread).
     void RefreshSidebarEntries();
 
+    // Rebuilds visible entries immediately from the in-memory drive label cache (zero disk I/O).
+    void RefreshDriveLabelsFromCache() { RebuildVisibleEntries(); }
+
     // Begins F2 inline rename if a Drive or TreeDirectory is active.
     bool BeginInlineRenameActiveItem();
 
@@ -176,7 +179,6 @@ private:
     [[nodiscard]] bool BeginInlineRenameForEntry(const SidebarEntry& entry);
     void ShowEntryContextMenu(size_t entry_index, PointI screen_pt);
     void DisconnectNetworkDriveAsync(wchar_t drive_letter);
-    void CommitDriveVolumeRenameAsync(wchar_t drive_letter, std::wstring new_label);
 
     std::shared_ptr<std::atomic<bool>> alive_token_;
     core::ConfigCenter* config_center_ = nullptr;

@@ -1469,13 +1469,28 @@ void FileOperationEngine::MoveItemsAsync(
         std::move(on_complete));
 }
 
+namespace {
+
+[[nodiscard]] bool IsDriveRootPath(std::wstring_view path) noexcept {
+    if (path.size() != 3) {
+        return false;
+    }
+    const wchar_t ch = path[0];
+    const bool is_alpha = (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z');
+    return is_alpha && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/');
+}
+
+} // namespace
+
 void FileOperationEngine::RenameItemAsync(
     std::wstring item_path,
     std::wstring new_file_name,
     HWND owner_hwnd,
     OperationCallback on_complete,
     bool record_undo) {
-    if (item_path.empty() || new_file_name.empty() || IsProtectedVirtualNodePath(item_path)) {
+    std::wstring clean_src = FileSystemUtils::StripExtendedLengthPrefix(item_path);
+    const bool is_drive_root = IsDriveRootPath(clean_src);
+    if (clean_src.empty() || (!is_drive_root && new_file_name.empty()) || IsProtectedVirtualNodePath(item_path)) {
         if (on_complete) {
             on_complete(Result<FileOperationOutcome>::Err(ErrorCode::InvalidArgument, L"Invalid or virtual rename target"));
         }
@@ -1484,11 +1499,86 @@ void FileOperationEngine::RenameItemAsync(
 
     SubmitToStaAndNotifyMain(
         [this,
-         src_path = std::move(item_path),
+         clean_src = std::move(clean_src),
+         is_drive_root,
          new_name = std::move(new_file_name),
          owner_hwnd,
          record_undo]() -> Result<FileOperationOutcome> {
-            const std::wstring clean_src = FileSystemUtils::StripExtendedLengthPrefix(src_path);
+            if (is_drive_root) {
+                const wchar_t upper_letter = static_cast<wchar_t>(std::towupper(clean_src[0]));
+                const wchar_t root_path[4] = {upper_letter, L':', L'\\', L'\0'};
+
+                // Short-circuit if the volume already has the exact requested raw label (avoids needless UAC).
+                wchar_t existing_vol[MAX_PATH + 1]{};
+                if (::GetVolumeInformationW(
+                        root_path, existing_vol, MAX_PATH + 1,
+                        nullptr, nullptr, nullptr, nullptr, 0) != FALSE &&
+                    new_name == existing_vol) {
+                    FileOperationOutcome nop{};
+                    nop.succeeded = true;
+                    nop.created_or_affected_paths.push_back(root_path);
+                    return Result<FileOperationOutcome>::Ok(std::move(nop));
+                }
+
+                // IFileOperation::RenameItem rejects drive roots with COPYENGINE_E_ROOT_DIR_SRC (0x8027001F).
+                // Use the native Shell namespace CDrivesFolder::SetNameOf API — the same path Explorer uses —
+                // which handles NTFS/FAT32 validation, empty-label reset, native UAC elevation, and SHChangeNotify.
+                const HWND valid_owner =
+                    (owner_hwnd != nullptr && ::IsWindow(owner_hwnd) != FALSE) ? owner_hwnd : nullptr;
+                FileOperationOutcome outcome{};
+                PIDLIST_ABSOLUTE pidl = nullptr;
+                HRESULT hr = ::SHParseDisplayName(root_path, nullptr, &pidl, 0, nullptr);
+                bool invoked_set_name = false;
+                if (SUCCEEDED(hr) && pidl != nullptr) {
+                    Microsoft::WRL::ComPtr<IShellFolder> parent_folder;
+                    PCUITEMID_CHILD child_pidl = nullptr;
+                    hr = ::SHBindToParent(pidl, IID_PPV_ARGS(&parent_folder), &child_pidl);
+                    if (SUCCEEDED(hr) && parent_folder && child_pidl != nullptr) {
+                        PITEMID_CHILD out_pidl = nullptr;
+                        hr = parent_folder->SetNameOf(
+                            valid_owner,
+                            child_pidl,
+                            new_name.c_str(),
+                            SHGDN_INFOLDER | SHGDN_FOREDITING,
+                            &out_pidl);
+                        invoked_set_name = true;
+                        if (out_pidl != nullptr) {
+                            ::CoTaskMemFree(out_pidl);
+                        }
+                    }
+                    ::CoTaskMemFree(pidl);
+                }
+                if (!invoked_set_name && SUCCEEDED(hr)) {
+                    hr = E_FAIL;
+                }
+
+                outcome.hr = hr;
+                if (SUCCEEDED(hr)) {
+                    outcome.succeeded = true;
+                    outcome.created_or_affected_paths.push_back(root_path);
+                    wchar_t committed_vol[MAX_PATH + 1]{};
+                    std::wstring committed_label = new_name;
+                    if (::GetVolumeInformationW(
+                            root_path, committed_vol, MAX_PATH + 1,
+                            nullptr, nullptr, nullptr, nullptr, 0) != FALSE) {
+                        committed_label.assign(committed_vol);
+                    }
+                    if (event_bus_ != nullptr) {
+                        events::ShellDriveLabelChangedEvent ev{};
+                        ev.drive_letter = upper_letter;
+                        ev.new_label = std::move(committed_label);
+                        event_bus_->PostToMainThread(std::move(ev));
+                    }
+                } else {
+                    if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) ||
+                        hr == static_cast<HRESULT>(0x80270000L)) {
+                        outcome.any_aborted = true;
+                    }
+                    outcome.succeeded = false;
+                }
+                return Result<FileOperationOutcome>::Ok(std::move(outcome));
+            }
+
             const std::wstring old_name = std::filesystem::path(clean_src).filename().wstring();
             if (old_name == new_name) {
                 FileOperationOutcome nop{};

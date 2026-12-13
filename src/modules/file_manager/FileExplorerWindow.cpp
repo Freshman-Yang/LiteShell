@@ -963,6 +963,31 @@ bool FileExplorerWindow::InitializeAndShow(
                 SyncCommandBarState();
                 RenderFrame();
             });
+
+        drive_label_sub_ = host_ctx_.eventBus->SubscribeScoped<events::ShellDriveLabelChangedEvent>(
+            [this, alive](const events::ShellDriveLabelChangedEvent& ev) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                DirectoryEnumerator::UpdateCachedDriveLabel(ev.drive_letter, ev.new_label);
+                if (nav_sidebar_) {
+                    nav_sidebar_->RefreshDriveLabelsFromCache();
+                }
+                if (tab_bar_) {
+                    tab_bar_->RefreshTabTitles();
+                    if (const ExplorerTabState* active_tab = tab_bar_->GetActiveTab()) {
+                        if (IsValid()) {
+                            ::SetWindowTextW(GetHwnd(), active_tab->title.c_str());
+                        }
+                        const wchar_t upper = static_cast<wchar_t>(std::towupper(ev.drive_letter));
+                        if (address_bar_ && !address_bar_->IsInAddressEditMode() &&
+                            os::DriveStorageUtils::TryExtractDriveLetter(active_tab->current_path) == upper) {
+                            address_bar_->SetCurrentPath(active_tab->current_path, active_tab->title);
+                        }
+                    }
+                }
+                RenderFrame();
+            });
     }
 
     if (!counted_open_window_) {
@@ -1028,6 +1053,9 @@ void FileExplorerWindow::CloseAndDestroy() noexcept {
     item_checkboxes_sub_.Reset();
     desktop_changed_sub_.Reset();
     assoc_changed_sub_.Reset();
+    icon_changed_sub_.Reset();
+    drive_topology_sub_.Reset();
+    drive_label_sub_.Reset();
 
     if (state_store_ != nullptr && state_dirty_listener_id_ != 0) {
         state_store_->RemoveDirtyListener(state_dirty_listener_id_);
