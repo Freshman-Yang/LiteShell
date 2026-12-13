@@ -130,6 +130,10 @@ SizeF ButtonControl::Measure(const SizeF& available_size_dip) {
 }
 
 void ButtonControl::OnStateChanged(WidgetStateFlags old_flags, WidgetStateFlags new_flags) {
+    if (HasWidgetState(new_flags, WidgetStateFlags::Disabled)) {
+        left_pressed_ = false;
+        right_pressed_ = false;
+    }
     const bool was_hovered = HasWidgetState(old_flags, WidgetStateFlags::Hovered);
     const bool now_hovered = HasWidgetState(new_flags, WidgetStateFlags::Hovered);
 
@@ -432,36 +436,58 @@ void ButtonControl::OnMouseDown(MouseEvent& event) {
     if (!IsEffectivelyEnabled()) {
         return;
     }
-    if (event.button == MouseButton::Left || event.button == MouseButton::Right) {
+    if (event.button == MouseButton::Left) {
+        left_pressed_ = true;
+        CaptureMouse();
+        event.handled = true;
+    } else if (event.button == MouseButton::Right) {
+        right_pressed_ = true;
         CaptureMouse();
         event.handled = true;
     }
 }
 
 void ButtonControl::OnMouseUp(MouseEvent& event) {
-    if (!IsEffectivelyEnabled()) {
-        return;
-    }
     auto self_guard = weak_from_this().lock();
-    const bool inside = ContainsLocalPoint(event.local_pos_dip);
-    ReleaseMouseCapture();
-
-    if (event.button == MouseButton::Left && inside) {
-        if (is_toggle_) {
-            SetChecked(!IsChecked());
+    if (event.button == MouseButton::Left) {
+        const bool was_pressed = left_pressed_;
+        left_pressed_ = false;
+        if (!was_pressed) {
+            return;
         }
-        if (on_click_) {
-            auto cb = on_click_;
+        if (!right_pressed_) {
+            ReleaseMouseCapture();
+        }
+        if (IsEffectivelyEnabled() && ContainsLocalPoint(event.local_pos_dip)) {
+            if (is_toggle_) {
+                SetChecked(!IsChecked());
+            }
+            if (on_click_) {
+                auto cb = on_click_;
+                cb(this, event);
+            }
+        }
+        event.handled = true;
+    } else if (event.button == MouseButton::Right) {
+        const bool was_pressed = right_pressed_;
+        right_pressed_ = false;
+        if (!was_pressed) {
+            return;
+        }
+        if (!left_pressed_) {
+            ReleaseMouseCapture();
+        }
+        if (IsEffectivelyEnabled() && ContainsLocalPoint(event.local_pos_dip) && on_right_click_) {
+            auto cb = on_right_click_;
             cb(this, event);
         }
         event.handled = true;
-    } else if (event.button == MouseButton::Right && inside) {
-        if (on_right_click_) {
-            auto cb = on_right_click_;
-            cb(this, event);
-            event.handled = true;
-        }
     }
+}
+
+void ButtonControl::OnMouseCaptureLost() {
+    left_pressed_ = false;
+    right_pressed_ = false;
 }
 
 void ButtonControl::OnKeyDown(KeyEvent& event) {

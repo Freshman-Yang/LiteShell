@@ -1864,6 +1864,7 @@ void LauncherFlyoutWindow::OnSearchTextChanged() {
         ClearVisibleItemLayouts();
         m_selectedIndex = -1;
         m_hoveredIndex = -1;
+        ClearPressedItemAndReleaseCapture();
         SetScrollOffsetDipImmediate(0.0f, false);
 
         LauncherIconManager::ClearResultCache();
@@ -1889,6 +1890,7 @@ void LauncherFlyoutWindow::OnSearchTextChanged() {
             m_searchEdit->SetPredictionSuffix(L"");
             m_selectedIndex = -1;
             m_hoveredIndex = -1;
+            ClearPressedItemAndReleaseCapture();
             SetScrollOffsetDipImmediate(0.0f, false);
             ClearVisibleItemLayouts();
             LauncherIconManager::ClearResultCache();
@@ -1899,6 +1901,7 @@ void LauncherFlyoutWindow::OnSearchTextChanged() {
             m_results.clear();
             m_searchEdit->SetPredictionSuffix(L"");
             m_hoveredIndex = -1;
+            ClearPressedItemAndReleaseCapture();
             SetScrollOffsetDipImmediate(0.0f, false);
 
             if (auto calcRes = CalculatorEvaluator::TryEvaluate(effectiveQuery)) {
@@ -1919,6 +1922,7 @@ void LauncherFlyoutWindow::OnSearchTextChanged() {
             m_searchManager.Search(effectiveQuery, m_results);
             std::wstring nextPrediction;
             m_hoveredIndex = -1;
+            ClearPressedItemAndReleaseCapture();
 
             if (!m_results.empty()) {
                 m_selectedIndex = 0;
@@ -2441,6 +2445,7 @@ void LauncherFlyoutWindow::ShowAndFocus(
     ClearVisibleItemLayouts();
     m_selectedIndex = -1;
     m_hoveredIndex = -1;
+    ClearPressedItemAndReleaseCapture();
     SetScrollOffsetDipImmediate(0.0f, false);
     CloseContextMenu();
     LauncherIconManager::ClearResultCache();
@@ -2517,6 +2522,18 @@ void LauncherFlyoutWindow::ShowAndFocus(
     ::InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
+void LauncherFlyoutWindow::ClearPressedItemAndReleaseCapture() noexcept {
+    if (m_pressedIndex >= 0) {
+        m_pressedIndex = -1;
+        if (!m_isDraggingScrollbar &&
+            m_widgetHost.GetCapturedWidget() == nullptr &&
+            m_hwnd != nullptr &&
+            ::GetCapture() == m_hwnd) {
+            ::ReleaseCapture();
+        }
+    }
+}
+
 void LauncherFlyoutWindow::HideWindow(bool notify_bus, bool preserve_foreground_for_launch) {
     if (m_isHiding || !m_hwnd || !::IsWindowVisible(m_hwnd)) {
         return;
@@ -2572,10 +2589,12 @@ void LauncherFlyoutWindow::HideWindow(bool notify_bus, bool preserve_foreground_
     m_results.shrink_to_fit();
     m_selectedIndex = -1;
     m_hoveredIndex = -1;
+    const bool had_pressed_item = (m_pressedIndex >= 0);
+    m_pressedIndex = -1;
     SetScrollOffsetDipImmediate(0.0f, false);
     m_isTrackingMouse = false;
     m_isScrollbarHovered = false;
-    if (m_isDraggingScrollbar) {
+    if (m_isDraggingScrollbar || had_pressed_item) {
         m_isDraggingScrollbar = false;
         if (::GetCapture() == m_hwnd) {
             ::ReleaseCapture();
@@ -3047,14 +3066,16 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
                 return 0;
             }
 
-            // 点击列表项执行启动
+            // 点击列表项：按下时记录并捕获，在 WM_LBUTTONUP 松开于同一项时执行启动，避免隐窗后 MouseUp 穿透到底层窗口
             const int hitIdx = HitTestItem(pt);
             if (hitIdx >= 0) {
                 m_selectedIndex = hitIdx;
+                m_pressedIndex = hitIdx;
+                ::SetCapture(m_hwnd);
                 ::InvalidateRect(m_hwnd, nullptr, FALSE);
-                LaunchSelectedItem();
                 return 0;
             }
+            m_pressedIndex = -1;
 
             // 点击窗口其余空白处时保持搜索输入框焦点不丢失
             if (m_searchEdit) {
@@ -3067,6 +3088,23 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
         case WM_LBUTTONUP: {
             if (m_widgetHost.GetCapturedWidget() != nullptr) {
                 (void)m_widgetHost.HandleWin32Message(m_hwnd, message, wParam, lParam);
+                return 0;
+            }
+            if (m_pressedIndex >= 0) {
+                const int pressedIdx = m_pressedIndex;
+                m_pressedIndex = -1;
+                if (::GetCapture() == m_hwnd) {
+                    ::ReleaseCapture();
+                }
+                const POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                const int hitIdx = HitTestItem(pt);
+                if (hitIdx == pressedIdx && hitIdx >= 0 && hitIdx < static_cast<int>(m_results.size())) {
+                    m_selectedIndex = hitIdx;
+                    ::InvalidateRect(m_hwnd, nullptr, FALSE);
+                    LaunchSelectedItem();
+                } else {
+                    ::InvalidateRect(m_hwnd, nullptr, FALSE);
+                }
                 return 0;
             }
             if (m_isDraggingScrollbar) {
@@ -3089,10 +3127,13 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
 
         case WM_CAPTURECHANGED: {
             (void)m_widgetHost.HandleWin32Message(m_hwnd, message, wParam, lParam);
-            if (m_isDraggingScrollbar && reinterpret_cast<HWND>(lParam) != m_hwnd) {
-                m_isDraggingScrollbar = false;
-                m_isScrollbarHovered = false;
-                ::InvalidateRect(m_hwnd, nullptr, FALSE);
+            if (reinterpret_cast<HWND>(lParam) != m_hwnd) {
+                m_pressedIndex = -1;
+                if (m_isDraggingScrollbar) {
+                    m_isDraggingScrollbar = false;
+                    m_isScrollbarHovered = false;
+                    ::InvalidateRect(m_hwnd, nullptr, FALSE);
+                }
             }
             break;
         }

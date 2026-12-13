@@ -223,12 +223,35 @@ void StartPinnedGridView::SetItems(std::vector<core::PinnedAppItem> items) {
     const float grid_h = GetGridViewportRectLocal().Height();
     page_scroll_offset_dip_ = static_cast<float>(current_page_) * grid_h;
 
+    bool cleared_press = false;
     if (items_.empty()) {
         focused_index_.reset();
         hovered_index_.reset();
+        if (pressed_index_.has_value() || right_pressed_index_.has_value() || drag_armed_) {
+            cleared_press = true;
+        }
+        drag_armed_ = false;
+        is_dragging_item_ = false;
         pressed_index_.reset();
-    } else if (focused_index_.has_value() && *focused_index_ >= items_.size()) {
-        focused_index_ = items_.size() - 1;
+        right_pressed_index_.reset();
+    } else {
+        if (focused_index_.has_value() && *focused_index_ >= items_.size()) {
+            focused_index_ = items_.size() - 1;
+        }
+        if (pressed_index_.has_value() && *pressed_index_ >= items_.size()) {
+            pressed_index_.reset();
+            drag_armed_ = false;
+            is_dragging_item_ = false;
+            cleared_press = true;
+        }
+        if (right_pressed_index_.has_value() && *right_pressed_index_ >= items_.size()) {
+            right_pressed_index_.reset();
+            cleared_press = true;
+        }
+    }
+    if (cleared_press && !drag_armed_ && !is_dragging_item_ &&
+        !pressed_index_.has_value() && !right_pressed_index_.has_value()) {
+        ReleaseMouseCapture();
     }
 
     Invalidate();
@@ -586,6 +609,7 @@ void StartPinnedGridView::OnOutboundReorderDragOver(
         drag_target_index_ = src_idx;
         hovered_index_.reset();
         pressed_index_.reset();
+        right_pressed_index_.reset();
         RecomputeDragTargetOffsets();
     }
 
@@ -1219,10 +1243,16 @@ void StartPinnedGridView::OnMouseDown(ui::MouseEvent& event) {
     }
 
     if (event.button == ui::MouseButton::Right) {
+        if (drag_armed_ || is_dragging_item_) {
+            event.handled = true;
+            return;
+        }
         const auto item_hit = HitTestItemAtLocalPoint(event.local_pos_dip, false);
+        right_pressed_index_.reset();
         if (item_hit.has_value() && *item_hit < items_.size()) {
             focused_index_ = item_hit;
-            pressed_index_ = item_hit;
+            right_pressed_index_ = item_hit;
+            CaptureMouse();
             Invalidate();
         }
         event.handled = true;
@@ -1247,7 +1277,9 @@ void StartPinnedGridView::OnMouseUp(ui::MouseEvent& event) {
         touch_swiped_page_ = false;
         touch_context_menu_fired_ = false;
         pressed_index_.reset();
-        ReleaseMouseCapture();
+        if (!right_pressed_index_.has_value()) {
+            ReleaseMouseCapture();
+        }
 
         if (was_touch_consumed) {
             Invalidate();
@@ -1332,9 +1364,18 @@ void StartPinnedGridView::OnMouseUp(ui::MouseEvent& event) {
     }
 
     if (event.button == ui::MouseButton::Right) {
-        pressed_index_.reset();
+        const auto prev_right = right_pressed_index_;
+        right_pressed_index_.reset();
+        if (!prev_right.has_value()) {
+            return;
+        }
+        if (!drag_armed_ && !is_dragging_item_ && !pressed_index_.has_value()) {
+            ReleaseMouseCapture();
+        }
+        Invalidate();
+
         const auto item_hit = HitTestItemAtLocalPoint(event.local_pos_dip, false);
-        if (item_hit.has_value() && *item_hit < items_.size() && on_context_menu_) {
+        if (item_hit.has_value() && item_hit == prev_right && *item_hit < items_.size() && on_context_menu_) {
             focused_index_ = item_hit;
             Invalidate();
 
@@ -1356,8 +1397,10 @@ void StartPinnedGridView::OnMouseUp(ui::MouseEvent& event) {
 
 void StartPinnedGridView::OnMouseCaptureLost() {
     const bool had_state =
-        drag_armed_ || is_dragging_item_ || pressed_index_.has_value() || touch_swiped_page_;
+        drag_armed_ || is_dragging_item_ || pressed_index_.has_value() ||
+        right_pressed_index_.has_value() || touch_swiped_page_;
     pressed_index_.reset();
+    right_pressed_index_.reset();
     if (drag_armed_ || is_dragging_item_) {
         CancelActiveDrag(true);
     } else if (had_state) {
@@ -2202,7 +2245,8 @@ void StartPinnedGridView::PaintGridCell(
 
     const bool is_any_drag = is_dragging_item_ || is_external_dragging_ || is_ole_reorder_dragging_;
     const bool is_hovered = !is_any_drag && (hovered_index_ == item_index);
-    const bool is_pressed = !is_any_drag && (pressed_index_ == item_index);
+    const bool is_pressed = !is_any_drag &&
+                            (pressed_index_ == item_index || right_pressed_index_ == item_index);
     const bool is_focused = show_keyboard_focus_ring_ && IsFocused() &&
                             !is_any_drag &&
                             (focused_index_ == item_index);

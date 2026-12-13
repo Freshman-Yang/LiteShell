@@ -222,9 +222,21 @@ void AppButtonsStripView::UpdateGroups(std::vector<TaskbarAppGroup> groups) {
             hover_preview_latched_for_slot_ = true;
         }
     }
+    bool cleared_press = false;
     if (pressed_slot_index_.has_value() && *pressed_slot_index_ >= groups_.size()) {
         pressed_slot_index_.reset();
         peek_was_open_for_pressed_slot_ = false;
+        is_reordering_ = false;
+        reorder_drag_offset_x_dip_ = 0.0f;
+        cleared_press = true;
+    }
+    if (right_pressed_slot_index_.has_value() && *right_pressed_slot_index_ >= groups_.size()) {
+        right_pressed_slot_index_.reset();
+        cleared_press = true;
+    }
+    if (cleared_press && !start_pressed_ && !right_pressed_start_ && !task_view_pressed_ &&
+        !pressed_slot_index_.has_value() && !right_pressed_slot_index_.has_value() && !is_reordering_) {
+        ReleaseMouseCapture();
     }
 
     RecalculateButtonLayout();
@@ -1172,7 +1184,17 @@ void AppButtonsStripView::OnMouseDown(ui::MouseEvent& event) {
             ctx_.eventBus->Publish(
                 events::RequestDismissAllFlyoutsEvent{events::FlyoutKind::None});
         }
-        event.handled = true;
+        right_pressed_start_ = false;
+        right_pressed_slot_index_.reset();
+        if (HitTestStartButton(pos)) {
+            right_pressed_start_ = true;
+            CaptureMouse();
+            event.handled = true;
+        } else if (auto slot = HitTestAppSlot(pos)) {
+            right_pressed_slot_index_ = *slot;
+            CaptureMouse();
+            event.handled = true;
+        }
     } else if (event.button == ui::MouseButton::Middle) {
         // Middle-click on an app icon launches a new instance
         if (auto slot = HitTestAppSlot(pos)) {
@@ -1190,11 +1212,18 @@ void AppButtonsStripView::OnMouseDown(ui::MouseEvent& event) {
 void AppButtonsStripView::OnMouseUp(ui::MouseEvent& event) {
     const PointF pos = event.local_pos_dip;
 
-    if (event.button == ui::MouseButton::Left) {
-        ReleaseMouseCapture();
+    auto release_capture_if_idle = [this]() {
+        if (!start_pressed_ && !right_pressed_start_ && !task_view_pressed_ &&
+            !pressed_slot_index_.has_value() && !right_pressed_slot_index_.has_value() &&
+            !is_reordering_) {
+            ReleaseMouseCapture();
+        }
+    };
 
+    if (event.button == ui::MouseButton::Left) {
         if (start_pressed_) {
             start_pressed_ = false;
+            release_capture_if_idle();
             Invalidate();
             if (HitTestStartButton(pos)) {
                 InvokeStartButtonLeftClick();
@@ -1205,6 +1234,7 @@ void AppButtonsStripView::OnMouseUp(ui::MouseEvent& event) {
 
         if (task_view_pressed_) {
             task_view_pressed_ = false;
+            release_capture_if_idle();
             Invalidate();
             if (HitTestTaskViewButton(pos)) {
                 InvokeTaskViewButtonLeftClick();
@@ -1221,6 +1251,7 @@ void AppButtonsStripView::OnMouseUp(ui::MouseEvent& event) {
             peek_was_open_for_pressed_slot_ = false;
             is_reordering_ = false;
             reorder_drag_offset_x_dip_ = 0.0f;
+            release_capture_if_idle();
             Invalidate();
 
             if (was_reordering) {
@@ -1257,29 +1288,40 @@ void AppButtonsStripView::OnMouseUp(ui::MouseEvent& event) {
             return;
         }
     } else if (event.button == ui::MouseButton::Right) {
+        const bool was_right_start = right_pressed_start_;
+        const auto was_right_slot = right_pressed_slot_index_;
+        right_pressed_start_ = false;
+        right_pressed_slot_index_.reset();
+        if (!was_right_start && !was_right_slot.has_value()) {
+            return;
+        }
+        release_capture_if_idle();
+
         POINT cursor_pt{};
         ::GetCursorPos(&cursor_pt);
         const PointI screen_pt{cursor_pt.x, cursor_pt.y};
 
-        if (HitTestStartButton(pos)) {
+        if (was_right_start && HitTestStartButton(pos)) {
             InvokeStartButtonRightClick(screen_pt);
-            event.handled = true;
-            return;
+        } else if (was_right_slot.has_value()) {
+            const auto up_slot = HitTestAppSlot(pos);
+            if (up_slot == was_right_slot && *up_slot < groups_.size()) {
+                InvokeAppSlotRightClick(*up_slot, screen_pt);
+            }
         }
-
-        if (auto slot = HitTestAppSlot(pos)) {
-            InvokeAppSlotRightClick(*slot, screen_pt);
-            event.handled = true;
-            return;
-        }
+        event.handled = true;
+        return;
     }
 }
 
 void AppButtonsStripView::OnMouseCaptureLost() {
-    if (start_pressed_ || task_view_pressed_ || pressed_slot_index_.has_value() || is_reordering_) {
+    if (start_pressed_ || right_pressed_start_ || task_view_pressed_ ||
+        pressed_slot_index_.has_value() || right_pressed_slot_index_.has_value() || is_reordering_) {
         start_pressed_ = false;
+        right_pressed_start_ = false;
         task_view_pressed_ = false;
         pressed_slot_index_.reset();
+        right_pressed_slot_index_.reset();
         peek_was_open_for_pressed_slot_ = false;
         is_reordering_ = false;
         reorder_drag_offset_x_dip_ = 0.0f;

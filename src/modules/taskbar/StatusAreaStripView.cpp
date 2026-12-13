@@ -337,6 +337,7 @@ void StatusAreaStripView::SetShowTouchKeyboardButton(bool show) noexcept {
         }
         if (pressed_zone_ == HitZone::TouchKeyboard) {
             pressed_zone_ = HitZone::None;
+            ReleaseCaptureIfNoActivePress();
         }
     }
     RecalculateSlotRects();
@@ -422,6 +423,26 @@ void StatusAreaStripView::UpdatePinnedTrayEntries(std::vector<os::TrayIconEntry>
     if (!is_dragging_pinned_tray_ && pressed_tray_index_.has_value() &&
         *pressed_tray_index_ >= pinned_tray_entries_.size()) {
         pressed_tray_index_.reset();
+        if (pressed_zone_ == HitZone::PinnedTrayIcon) {
+            pressed_zone_ = HitZone::None;
+        }
+        ReleaseCaptureIfNoActivePress();
+    }
+    if (middle_pressed_tray_index_.has_value() &&
+        *middle_pressed_tray_index_ >= pinned_tray_entries_.size()) {
+        middle_pressed_tray_index_.reset();
+        if (middle_pressed_zone_ == HitZone::PinnedTrayIcon) {
+            middle_pressed_zone_ = HitZone::None;
+        }
+        ReleaseCaptureIfNoActivePress();
+    }
+    if (right_pressed_tray_index_.has_value() &&
+        *right_pressed_tray_index_ >= pinned_tray_entries_.size()) {
+        right_pressed_tray_index_.reset();
+        if (right_pressed_zone_ == HitZone::PinnedTrayIcon) {
+            right_pressed_zone_ = HitZone::None;
+        }
+        ReleaseCaptureIfNoActivePress();
     }
 
     RecalculateSlotRects();
@@ -1127,6 +1148,7 @@ void StatusAreaStripView::RecalculateSlotRects() noexcept {
         }
         if (pressed_zone_ == HitZone::ShowDesktopSlice) {
             pressed_zone_ = HitZone::None;
+            ReleaseCaptureIfNoActivePress();
         }
     }
 
@@ -1270,6 +1292,23 @@ void StatusAreaStripView::RecalculateSlotRects() noexcept {
         if (pressed_zone_ == HitZone::PinnedTrayIcon) {
             pressed_zone_ = HitZone::None;
         }
+        ReleaseCaptureIfNoActivePress();
+    }
+    if (middle_pressed_tray_index_.has_value() &&
+        *middle_pressed_tray_index_ >= pinned_tray_rects_dip_.size()) {
+        middle_pressed_tray_index_.reset();
+        if (middle_pressed_zone_ == HitZone::PinnedTrayIcon) {
+            middle_pressed_zone_ = HitZone::None;
+        }
+        ReleaseCaptureIfNoActivePress();
+    }
+    if (right_pressed_tray_index_.has_value() &&
+        *right_pressed_tray_index_ >= pinned_tray_rects_dip_.size()) {
+        right_pressed_tray_index_.reset();
+        if (right_pressed_zone_ == HitZone::PinnedTrayIcon) {
+            right_pressed_zone_ = HitZone::None;
+        }
+        ReleaseCaptureIfNoActivePress();
     }
 
     // 6. Tray Overflow Chevron ('^') — visible in full (48 DIP) mode only
@@ -2483,14 +2522,15 @@ void StatusAreaStripView::OnMouseLeave(ui::MouseEvent& event) {
     tray_hover_dispatched_ = false;
     last_hover_move_pos_dip_ = PointF{-10000.0f, -10000.0f};
     if (!is_dragging_pinned_tray_) {
+        const bool is_captured = (GetHost() != nullptr && GetHost()->GetCapturedWidget() == this);
         const bool lbutton_down = ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
         if (hovered_zone_ != HitZone::None ||
-            (!lbutton_down && pressed_zone_ != HitZone::None) ||
+            (!is_captured && !lbutton_down && pressed_zone_ != HitZone::None) ||
             hovered_tray_index_.has_value()) {
             hovered_zone_ = HitZone::None;
             hovered_pill_sub_ = PillSubZone::None;
             hovered_tray_index_.reset();
-            if (!lbutton_down) {
+            if (!is_captured && !lbutton_down) {
                 pressed_zone_ = HitZone::None;
                 pressed_tray_index_.reset();
             }
@@ -2541,11 +2581,26 @@ void StatusAreaStripView::OnMouseDown(ui::MouseEvent& event) {
         }
         CaptureMouse();
         Invalidate();
-    } else if (zone == HitZone::PinnedTrayIcon &&
-               (event.button == ui::MouseButton::Right || event.button == ui::MouseButton::Middle)) {
-        pressed_zone_ = zone;
-        pressed_tray_index_ = tray_idx;
+    } else if (event.button == ui::MouseButton::Middle && zone == HitZone::PinnedTrayIcon) {
+        middle_pressed_zone_ = zone;
+        middle_pressed_tray_index_ = tray_idx;
+        CaptureMouse();
         Invalidate();
+    } else if (event.button == ui::MouseButton::Right && zone == HitZone::PinnedTrayIcon) {
+        right_pressed_zone_ = zone;
+        right_pressed_tray_index_ = tray_idx;
+        CaptureMouse();
+        Invalidate();
+    } else if (event.button == ui::MouseButton::Middle && zone == HitZone::SystemPill) {
+        middle_pressed_zone_ = zone;
+        middle_pressed_tray_index_.reset();
+        CaptureMouse();
+    } else if (event.button == ui::MouseButton::Right && status_context_menu_cb_ &&
+               (zone == HitZone::SystemPill || zone == HitZone::ClockBox ||
+                (zone == HitZone::ImeIndicator && ime_slot_mode_ != ImeSlotMode::Hidden))) {
+        right_pressed_zone_ = zone;
+        right_pressed_tray_index_.reset();
+        CaptureMouse();
     }
 
     if (zone == HitZone::PinnedTrayIcon) {
@@ -2564,24 +2619,35 @@ void StatusAreaStripView::OnMouseDown(ui::MouseEvent& event) {
 }
 
 void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
-    if (event.button == ui::MouseButton::Left || pressed_zone_ != HitZone::None) {
-        ReleaseMouseCapture();
+    const HitZone down_zone = pressed_zone_;
+    const HitZone down_middle_zone = middle_pressed_zone_;
+    const HitZone down_right_zone = right_pressed_zone_;
+    const auto down_tray = pressed_tray_index_;
+    const auto down_middle_tray = middle_pressed_tray_index_;
+    const auto down_right_tray = right_pressed_tray_index_;
+    const bool was_dragging_tray = is_dragging_pinned_tray_;
+
+    if (event.button == ui::MouseButton::Left) {
+        pressed_zone_ = HitZone::None;
+        pressed_tray_index_.reset();
+        is_dragging_pinned_tray_ = false;
+    } else if (event.button == ui::MouseButton::Middle) {
+        middle_pressed_zone_ = HitZone::None;
+        middle_pressed_tray_index_.reset();
+    } else if (event.button == ui::MouseButton::Right) {
+        right_pressed_zone_ = HitZone::None;
+        right_pressed_tray_index_.reset();
     }
 
-    const HitZone down_zone = pressed_zone_;
-    const auto down_tray = pressed_tray_index_;
-    const bool was_dragging_tray = is_dragging_pinned_tray_;
+    ReleaseCaptureIfNoActivePress();
 
     std::optional<size_t> up_tray;
     PillSubZone up_pill_sub = PillSubZone::None;
     const HitZone up_zone = HitTestZone(event.local_pos_dip, &up_tray, &up_pill_sub);
 
-    pressed_zone_ = HitZone::None;
-    pressed_tray_index_.reset();
-    is_dragging_pinned_tray_ = false;
     Invalidate();
 
-    if (was_dragging_tray) {
+    if (event.button == ui::MouseButton::Left && was_dragging_tray) {
         POINT cursor_pt{};
         ::GetCursorPos(&cursor_pt);
         const PointI screen_pt{cursor_pt.x, cursor_pt.y};
@@ -2611,9 +2677,20 @@ void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
         return;
     }
 
-    // Inline pinned tray icon click forwarding (Left / Right / Middle)
-    if (down_zone == HitZone::PinnedTrayIcon && up_zone == HitZone::PinnedTrayIcon &&
-        down_tray.has_value() && up_tray == down_tray &&
+    // Inline pinned tray icon click forwarding (Left / Right / Middle, matched strictly per button)
+    const HitZone btn_down_zone =
+        (event.button == ui::MouseButton::Left) ? down_zone
+        : (event.button == ui::MouseButton::Middle) ? down_middle_zone
+        : (event.button == ui::MouseButton::Right) ? down_right_zone
+        : HitZone::None;
+    const auto btn_down_tray =
+        (event.button == ui::MouseButton::Left) ? down_tray
+        : (event.button == ui::MouseButton::Middle) ? down_middle_tray
+        : (event.button == ui::MouseButton::Right) ? down_right_tray
+        : std::optional<size_t>{};
+
+    if (btn_down_zone == HitZone::PinnedTrayIcon && up_zone == HitZone::PinnedTrayIcon &&
+        btn_down_tray.has_value() && up_tray == btn_down_tray &&
         *up_tray < pinned_tray_entries_.size()) {
         last_tray_click_tick_ms_ = ::GetTickCount64();
         if (hover_tooltip_cb_) {
@@ -2684,7 +2761,7 @@ void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
             }
         }
     } else if (event.button == ui::MouseButton::Middle) {
-        if (up_zone == HitZone::SystemPill && ctx_.audioService) {
+        if (down_middle_zone == HitZone::SystemPill && up_zone == HitZone::SystemPill && ctx_.audioService) {
             ctx_.audioService->ToggleMute(true /* suppressOsd */);
             audio_snapshot_ = ctx_.audioService->GetSnapshot();
             last_wheel_volume_percent_ = audio_snapshot_.volume_percent;
@@ -2697,10 +2774,12 @@ void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
                 ctx_.eventBus->Publish(osd_ev);
             }
             Invalidate();
+            event.handled = true;
         }
     } else if (event.button == ui::MouseButton::Right && status_context_menu_cb_) {
-        if (up_zone == HitZone::SystemPill || up_zone == HitZone::ClockBox ||
-            (up_zone == HitZone::ImeIndicator && ime_slot_mode_ != ImeSlotMode::Hidden)) {
+        if (down_right_zone != HitZone::None && down_right_zone == up_zone &&
+            (up_zone == HitZone::SystemPill || up_zone == HitZone::ClockBox ||
+             (up_zone == HitZone::ImeIndicator && ime_slot_mode_ != ImeSlotMode::Hidden))) {
             if (hover_tooltip_cb_) {
                 hover_tooltip_cb_({});
             }
@@ -2744,8 +2823,27 @@ void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
     }
 
     if ((event.button == ui::MouseButton::Left || event.button == ui::MouseButton::Middle) &&
-        (up_zone != HitZone::None || down_zone != HitZone::None)) {
+        (up_zone != HitZone::None || down_zone != HitZone::None || down_middle_zone != HitZone::None)) {
         event.handled = true;
+    } else if (event.button == ui::MouseButton::Right && down_right_zone != HitZone::None) {
+        event.handled = true;
+    }
+}
+
+void StatusAreaStripView::OnMouseCaptureLost() {
+    if (pressed_zone_ != HitZone::None || middle_pressed_zone_ != HitZone::None ||
+        right_pressed_zone_ != HitZone::None || pressed_tray_index_.has_value() ||
+        middle_pressed_tray_index_.has_value() || right_pressed_tray_index_.has_value() ||
+        is_dragging_pinned_tray_) {
+        pressed_zone_ = HitZone::None;
+        middle_pressed_zone_ = HitZone::None;
+        right_pressed_zone_ = HitZone::None;
+        pressed_tray_index_.reset();
+        middle_pressed_tray_index_.reset();
+        right_pressed_tray_index_.reset();
+        is_dragging_pinned_tray_ = false;
+        drag_outside_to_unpin_ = false;
+        Invalidate();
     }
 }
 

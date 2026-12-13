@@ -587,6 +587,7 @@ private:
     Widget* captured_widget_ = nullptr;
     Widget* focused_widget_ = nullptr;
     bool focus_from_keyboard_ = false;
+    uint8_t suppressed_mouse_up_mask_ = 0;
 
     uint32_t active_pointer_id_ = 0;
     bool external_frame_driver_ = false;

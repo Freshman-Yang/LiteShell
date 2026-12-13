@@ -186,6 +186,7 @@ public:
         viewport_->SetViewMode(ui::VirtualizedViewMode::List);
         viewport_->SetListRowHeight(kRowHeightDip, 0.0f);
         viewport_->SetOverscanRows(2);
+        viewport_->SetClickOnMouseUpOnly(true);
         viewport_->SetItemPaintCallback(
             [this](const ui::PaintContext& ctx, size_t idx, const RectF& item_rc, ui::WidgetStateFlags state) {
                 PaintSubfolderRow(ctx, idx, item_rc, state);
@@ -298,8 +299,12 @@ public:
     void OnMouseDown(ui::MouseEvent& event) override {
         if (!card_rect_local_.Contains(event.local_pos_dip)) {
             Dismiss();
-            event.handled = true;
         }
+        event.handled = true;
+    }
+
+    void OnMouseUp(ui::MouseEvent& event) override {
+        event.handled = true;
     }
 
     void OnKeyDown(ui::KeyEvent& event) override {

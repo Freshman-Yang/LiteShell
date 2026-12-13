@@ -147,8 +147,11 @@ private:
     // 搜索数据与列表状态
     std::wstring m_currentQuery;
     std::vector<SearchItem> m_results;
+    void ClearPressedItemAndReleaseCapture() noexcept;
+
     int m_selectedIndex = -1;
     int m_hoveredIndex = -1;
+    int m_pressedIndex = -1;
     int m_scrollOffset = 0; // 滚动偏移项数 (floor(m_scrollOffsetDip / kItemStepDip))
     float m_scrollOffsetDip = 0.0f; // 像素级平滑滚动偏移 (DIP)
     ui::SmoothScrollController m_smoothScroll;

@@ -721,6 +721,21 @@ void VirtualizedViewport::OnMouseDown(MouseEvent& event) {
         return;
     }
 
+    if (click_on_mouse_up_only_) {
+        clicked_on_mouse_down_ = false;
+        pending_ole_drag_ = false;
+        marquee_box_.End();
+        if (hit_idx.has_value()) {
+            pressed_item_index_ = hit_idx;
+            CaptureMouse();
+        } else {
+            pressed_item_index_.reset();
+        }
+        Invalidate();
+        event.handled = true;
+        return;
+    }
+
     // Determine whether pressing at this point arms OLE Drag or Marquee Selection Box,
     // while ALWAYS preserving full-row click selection when released without dragging >= 4 DIP!
     bool start_ole_drag_zone = false;
@@ -825,6 +840,20 @@ void VirtualizedViewport::OnMouseUp(MouseEvent& event) {
     if (was_marquee_active) {
         pressed_item_index_.reset();
         Invalidate();
+        event.handled = true;
+        return;
+    }
+
+    if (click_on_mouse_up_only_) {
+        const auto hit_idx = HitTestItemAtViewportLocalPoint(event.local_pos_dip);
+        const auto pressed_idx = pressed_item_index_;
+        pressed_item_index_.reset();
+        Invalidate();
+        if (pressed_idx.has_value() && *pressed_idx < item_count_ &&
+            hit_idx == pressed_idx && item_click_cb_) {
+            auto cb = item_click_cb_;
+            cb(*pressed_idx, event);
+        }
         event.handled = true;
         return;
     }

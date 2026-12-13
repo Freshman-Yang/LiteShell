@@ -1543,9 +1543,23 @@ bool WidgetHost::MoveFocusByDirection(uint32_t arrow_vk) {
 }
 
 void WidgetHost::SetCapturedWidget(Widget* widget) {
+    if (captured_widget_ == widget) {
+        if (hwnd_ != nullptr && widget != nullptr && active_pointer_id_ == 0 && ::GetCapture() != hwnd_) {
+            ::SetCapture(hwnd_);
+        }
+        return;
+    }
+    Widget* prev_captured = captured_widget_;
     captured_widget_ = widget;
     if (hwnd_ != nullptr && widget != nullptr && active_pointer_id_ == 0 && ::GetCapture() != hwnd_) {
         ::SetCapture(hwnd_);
+    }
+    if (prev_captured != nullptr && !prev_captured->weak_from_this().expired()) {
+        auto prev_guard = prev_captured->weak_from_this().lock();
+        prev_captured->ModifyStateFlags(
+            WidgetStateFlags::None,
+            WidgetStateFlags::Pressed | WidgetStateFlags::Dragging);
+        prev_captured->OnMouseCaptureLost();
     }
 }
 
@@ -1604,6 +1618,7 @@ void WidgetHost::ResetPointerState(bool release_os_capture) noexcept {
 
 void WidgetHost::CancelMouseCaptureAndPress(bool release_os_capture) noexcept {
     active_pointer_id_ = 0;
+    suppressed_mouse_up_mask_ = 0;
 
     Widget* lost_capture = captured_widget_;
     captured_widget_ = nullptr;
@@ -1783,10 +1798,22 @@ void WidgetHost::ApplyWidgetCursor(Widget* target, PointF window_pos_dip) noexce
     ::SetCursor(::LoadCursorW(nullptr, cursor_id));
 }
 
+namespace {
+
+[[nodiscard]] constexpr uint8_t MouseButtonMaskBit(MouseButton button) noexcept {
+    const uint8_t idx = static_cast<uint8_t>(button);
+    return (idx >= 1u && idx <= 5u) ? static_cast<uint8_t>(1u << idx) : 0u;
+}
+
+} // namespace
+
 bool WidgetHost::DispatchMouseButtonDown(
     MouseButton button,
     PointF window_pos_dip,
     int32_t click_count) {
+    const uint8_t btn_bit = MouseButtonMaskBit(button);
+    suppressed_mouse_up_mask_ &= static_cast<uint8_t>(~btn_bit);
+
     Widget* target = captured_widget_;
     if (target == nullptr && root_) {
         target = root_->HitTest(window_pos_dip);
@@ -1866,10 +1893,28 @@ bool WidgetHost::DispatchMouseButtonDown(
             node->OnMouseDown(ev);
         }
     }
+    if (ev.handled && captured_widget_ == nullptr && target_guard &&
+        (!target_guard->IsEffectivelyVisible() || target_guard->GetHost() != this)) {
+        suppressed_mouse_up_mask_ |= btn_bit;
+    }
     return ev.handled;
 }
 
 bool WidgetHost::DispatchMouseButtonUp(MouseButton button, PointF window_pos_dip) {
+    const uint8_t btn_bit = MouseButtonMaskBit(button);
+    if ((suppressed_mouse_up_mask_ & btn_bit) != 0) {
+        suppressed_mouse_up_mask_ &= static_cast<uint8_t>(~btn_bit);
+        if (captured_widget_ == nullptr) {
+            if (button == MouseButton::Left && pressed_widget_ != nullptr) {
+                auto press_guard = pressed_widget_->weak_from_this().lock();
+                Widget* pw = pressed_widget_;
+                pressed_widget_ = nullptr;
+                pw->ModifyStateFlags(WidgetStateFlags::None, WidgetStateFlags::Pressed);
+            }
+            return true;
+        }
+    }
+
     Widget* target = captured_widget_;
     if (target == nullptr && root_) {
         target = root_->HitTest(window_pos_dip);

@@ -251,10 +251,12 @@ private:
     // Hover & Press state
     bool start_hovered_ = false;
     bool start_pressed_ = false;
+    bool right_pressed_start_ = false;
     bool task_view_hovered_ = false;
     bool task_view_pressed_ = false;
     std::optional<size_t> hovered_slot_index_;
     std::optional<size_t> pressed_slot_index_;
+    std::optional<size_t> right_pressed_slot_index_;
     PointF press_down_pos_dip_{};
 
     // Drag-to-reorder state

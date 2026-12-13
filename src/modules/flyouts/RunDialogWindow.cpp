@@ -806,7 +806,8 @@ public:
         }
 
         if (owner_->history_expanded_) {
-            owner_->SetHistoryExpanded(false);
+            pending_collapse_history_ = true;
+            CaptureMouse();
         }
         if (owner_->edit_box_) {
             owner_->edit_box_->RequestFocus();
@@ -822,6 +823,15 @@ public:
                 HasHistoryScrollbar(), GetHistoryScrollbarTrackRectLocal(), event.local_pos_dip)) {
             ReleaseMouseCapture();
             InvalidateLocalRect(GetHistoryListBoxRectLocal());
+            event.handled = true;
+            return;
+        }
+        if (pending_collapse_history_) {
+            pending_collapse_history_ = false;
+            ReleaseMouseCapture();
+            if (owner_->history_expanded_) {
+                owner_->SetHistoryExpanded(false);
+            }
             event.handled = true;
             return;
         }
@@ -854,6 +864,7 @@ public:
     }
 
     void OnMouseCaptureLost() override {
+        pending_collapse_history_ = false;
         if (scrollbar_.dragging || pressed_row_index_.has_value() || pressed_delete_btn_) {
             scrollbar_.dragging = false;
             pressed_row_index_.reset();
@@ -1122,6 +1133,7 @@ private:
     bool hovered_delete_btn_ = false;
     std::optional<size_t> pressed_row_index_;
     bool pressed_delete_btn_ = false;
+    bool pending_collapse_history_ = false;
     ui::InlineVerticalScrollbar scrollbar_;
     ui::SmoothScrollController smooth_scroll_;
 };

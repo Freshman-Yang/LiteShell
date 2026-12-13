@@ -258,6 +258,17 @@ public:
     bool TickTimers(float delta_ms);
     void ClearIconCache() noexcept { tray_icon_cache_.clear(); }
     void PruneStaleIconCache() noexcept;
+    [[nodiscard]] bool HasAnyActivePress() const noexcept {
+        return pressed_zone_ != HitZone::None ||
+               middle_pressed_zone_ != HitZone::None ||
+               right_pressed_zone_ != HitZone::None ||
+               is_dragging_pinned_tray_;
+    }
+    void ReleaseCaptureIfNoActivePress() {
+        if (!HasAnyActivePress()) {
+            ReleaseMouseCapture();
+        }
+    }
 
     [[nodiscard]] static uint32_t ComputeMsUntilNextMinuteBoundary() noexcept;
     [[nodiscard]] static uint32_t ComputeMsUntilNextClockTick(bool per_second) noexcept;
@@ -282,6 +293,7 @@ public:
     void OnMouseLeave(ui::MouseEvent& event) override;
     void OnMouseDown(ui::MouseEvent& event) override;
     void OnMouseUp(ui::MouseEvent& event) override;
+    void OnMouseCaptureLost() override;
     void OnMouseDoubleClick(ui::MouseEvent& event) override;
     void OnMouseWheel(ui::MouseEvent& event) override;
     [[nodiscard]] std::wstring GetTooltipTextAt(PointF local_pos_dip) const override;
@@ -370,7 +382,11 @@ private:
     bool tray_hover_dispatched_ = false;
     PointF last_hover_move_pos_dip_{-10000.0f, -10000.0f};
     HitZone pressed_zone_ = HitZone::None;
+    HitZone middle_pressed_zone_ = HitZone::None;
+    HitZone right_pressed_zone_ = HitZone::None;
     std::optional<size_t> pressed_tray_index_;
+    std::optional<size_t> middle_pressed_tray_index_;
+    std::optional<size_t> right_pressed_tray_index_;
     PointF press_down_pos_dip_{};
     bool chevron_expanded_ = false;
     bool quick_settings_open_ = false;

@@ -2101,11 +2101,29 @@ void ThisPcDrivesView::OnMouseDown(ui::MouseEvent& event) {
         NotifySelectionSummary();
         ActivateDriveAtIndex(*hit, SidebarOpenDisposition::NewBackgroundTab);
         event.handled = true;
+    } else if (event.button == ui::MouseButton::Right) {
+        right_pressed_ = true;
+        right_pressed_card_index_ = hit;
+        CaptureMouse();
+        event.handled = true;
     }
 }
 
 void ThisPcDrivesView::OnMouseUp(ui::MouseEvent& event) {
     if (event.button == ui::MouseButton::Right) {
+        const bool was_right_pressed = right_pressed_;
+        const auto down_card = right_pressed_card_index_;
+        right_pressed_ = false;
+        right_pressed_card_index_.reset();
+        if (!was_right_pressed) {
+            return;
+        }
+        ReleaseMouseCapture();
+        if (!ContainsLocalPoint(event.local_pos_dip)) {
+            event.handled = true;
+            return;
+        }
+
         POINT pt{
             static_cast<LONG>(event.window_pos_dip.x),
             static_cast<LONG>(event.window_pos_dip.y)};
@@ -2117,13 +2135,13 @@ void ThisPcDrivesView::OnMouseUp(ui::MouseEvent& event) {
         }
 
         const auto hit = HitTestCardIndex(event.local_pos_dip);
-        if (hit.has_value()) {
+        if (hit.has_value() && hit == down_card && *hit < drives_.size()) {
             selected_index_ = hit;
             selected_quick_folder_index_.reset();
             NotifySelectionSummary();
             Invalidate();
             ShowDriveContextMenu(*hit, PointI{pt.x, pt.y}, nullptr);
-        } else {
+        } else if (!hit.has_value() && !down_card.has_value()) {
             if (selected_index_.has_value() || selected_quick_folder_index_.has_value()) {
                 selected_index_.reset();
                 selected_quick_folder_index_.reset();
@@ -2134,6 +2152,11 @@ void ThisPcDrivesView::OnMouseUp(ui::MouseEvent& event) {
         }
         event.handled = true;
     }
+}
+
+void ThisPcDrivesView::OnMouseCaptureLost() {
+    right_pressed_ = false;
+    right_pressed_card_index_.reset();
 }
 
 void ThisPcDrivesView::OnMouseDoubleClick(ui::MouseEvent& event) {

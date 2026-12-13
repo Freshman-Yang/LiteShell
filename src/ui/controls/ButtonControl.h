@@ -106,6 +106,7 @@ public:
     void OnStateChanged(WidgetStateFlags old_flags, WidgetStateFlags new_flags) override;
     void OnMouseDown(MouseEvent& event) override;
     void OnMouseUp(MouseEvent& event) override;
+    void OnMouseCaptureLost() override;
     void OnKeyDown(KeyEvent& event) override;
 
 private:
@@ -125,6 +126,8 @@ private:
     TextFormatRole text_role_ = TextFormatRole::Body;
 
     bool is_toggle_ = false;
+    bool left_pressed_ = false;
+    bool right_pressed_ = false;
     float bottom_indicator_width_dip_ = 0.0f;
     bool bottom_indicator_accent_ = true;
 

@@ -87,6 +87,11 @@ public:
     void SetOverscanRows(uint32_t overscan_rows) noexcept { overscan_rows_ = overscan_rows; }
     [[nodiscard]] uint32_t GetOverscanRows() const noexcept { return overscan_rows_; }
 
+    // Menu/dropdown mode: trigger item click strictly on MouseUp when released on the pressed item,
+    // without arming OLE drag or marquee selection on MouseDown.
+    void SetClickOnMouseUpOnly(bool enabled) noexcept { click_on_mouse_up_only_ = enabled; }
+    [[nodiscard]] bool IsClickOnMouseUpOnly() const noexcept { return click_on_mouse_up_only_; }
+
     // ------------------------------------------------------------------------
     // Scroll Offset, Coordinate Spaces & Visible Range Queries
     // ------------------------------------------------------------------------
@@ -212,6 +217,7 @@ private:
     std::optional<size_t> middle_pressed_item_index_;
     bool pending_ole_drag_ = false;
     bool clicked_on_mouse_down_ = false;
+    bool click_on_mouse_up_only_ = false;
     PointF press_down_local_pos_dip_{0.0f, 0.0f};
     PointF last_pointer_local_pos_dip_{0.0f, 0.0f};
 

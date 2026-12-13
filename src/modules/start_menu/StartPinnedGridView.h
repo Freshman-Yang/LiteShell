@@ -198,6 +198,7 @@ private:
 
     std::optional<size_t> hovered_index_;
     std::optional<size_t> pressed_index_;
+    std::optional<size_t> right_pressed_index_;
     std::optional<size_t> focused_index_;
     std::optional<size_t> hovered_dot_page_;
 

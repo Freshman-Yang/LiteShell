@@ -134,6 +134,10 @@ public:
             event.handled = true;
             return;
         }
+        if (event.button == ui::MouseButton::Right) {
+            right_pressed_ = true;
+            CaptureMouse();
+        }
         event.handled = true;
     }
 
@@ -144,6 +148,16 @@ public:
         owner_->pill_handle_pressed_ = false;
 
         if (event.button == ui::MouseButton::Right) {
+            const bool was_right_pressed = right_pressed_;
+            right_pressed_ = false;
+            if (!was_right_pressed) {
+                return;
+            }
+            ReleaseMouseCapture();
+            if (!ContainsLocalPoint(event.local_pos_dip)) {
+                event.handled = true;
+                return;
+            }
             if (owner_->ctx_.eventBus) {
                 owner_->ctx_.eventBus->Publish(
                     events::RequestDismissAllFlyoutsEvent{events::FlyoutKind::None});
@@ -159,12 +173,17 @@ public:
         }
     }
 
+    void OnMouseCaptureLost() override {
+        right_pressed_ = false;
+    }
+
     [[nodiscard]] std::wstring GetTooltipTextAt(PointF /*local_pos_dip*/) const override {
         return {};
     }
 
 private:
     TaskbarWindow* owner_ = nullptr;
+    bool right_pressed_ = false;
 };
 
 // ============================================================================

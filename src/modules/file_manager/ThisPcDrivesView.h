@@ -181,6 +181,7 @@ public:
     void OnMouseLeave(ui::MouseEvent& event) override;
     void OnMouseDown(ui::MouseEvent& event) override;
     void OnMouseUp(ui::MouseEvent& event) override;
+    void OnMouseCaptureLost() override;
     void OnMouseDoubleClick(ui::MouseEvent& event) override;
     void OnMouseWheel(ui::MouseEvent& event) override;
     void OnKeyDown(ui::KeyEvent& event) override;
@@ -228,6 +229,8 @@ private:
     std::optional<size_t> hovered_quick_folder_index_;
     std::optional<size_t> selected_index_;
     std::optional<size_t> hovered_index_;
+    bool right_pressed_ = false;
+    std::optional<size_t> right_pressed_card_index_;
     std::optional<size_t> hovered_eject_index_;
 
     float scroll_offset_y_dip_ = 0.0f;
