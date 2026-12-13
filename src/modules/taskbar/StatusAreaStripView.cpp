@@ -2947,7 +2947,7 @@ void StatusAreaStripView::ToggleForegroundImeMode() noexcept {
 
 void StatusAreaStripView::InvokeTouchKeyboardToggle() noexcept {
     if (ctx_.threadPool) {
-        ctx_.threadPool->PostSta([]() noexcept {
+        ctx_.threadPool->PostMta([]() noexcept {
             ime_compat::ToggleTouchKeyboard();
         });
     } else {

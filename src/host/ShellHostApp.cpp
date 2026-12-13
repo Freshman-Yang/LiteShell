@@ -1105,7 +1105,7 @@ void ShellHostApp::EvaluateTabletPosture(bool force) noexcept {
 
     if (force || tabtip_policy_changed) {
         const uint64_t gen = posture_apply_gen_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-        thread_pool_.PostSta([this, allow_auto_tabtip, gen]() noexcept {
+        thread_pool_.PostMta([this, allow_auto_tabtip, gen]() noexcept {
             if (posture_apply_gen_.load(std::memory_order_acquire) != gen) {
                 return;
             }

@@ -4,15 +4,18 @@
 #include <objbase.h>
 #include <setupapi.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <tlhelp32.h>
 
 #ifdef _MSC_VER
 #pragma comment(lib, "setupapi.lib")
 #endif
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -636,18 +639,45 @@ inline void EnsureCtfmonRunningInCurrentSession() noexcept {
     return found;
 }
 
-inline void TerminateProcessesInCurrentSession(const wchar_t* proc_name) noexcept {
+inline std::mutex& TouchKeyboardOpMutex() noexcept {
+    static std::mutex s_mutex;
+    return s_mutex;
+}
+
+[[nodiscard]] inline std::wstring ResolveTabTipExePath() noexcept {
+    try {
+        PWSTR common_files = nullptr;
+        if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_ProgramFilesCommon, 0, nullptr, &common_files)) &&
+            common_files != nullptr) {
+            std::wstring path(common_files);
+            ::CoTaskMemFree(common_files);
+            if (!path.empty() && path.back() != L'\\') {
+                path.push_back(L'\\');
+            }
+            path += L"microsoft shared\\ink\\TabTip.exe";
+            return path;
+        }
+        if (common_files != nullptr) {
+            ::CoTaskMemFree(common_files);
+        }
+    } catch (...) {
+    }
+    return std::wstring(kTabTipExePath);
+}
+
+inline bool TerminateProcessesInCurrentSession(const wchar_t* proc_name) noexcept {
     if (proc_name == nullptr || proc_name[0] == L'\0') {
-        return;
+        return true;
     }
     DWORD self_session = 0;
     if (::ProcessIdToSessionId(::GetCurrentProcessId(), &self_session) == FALSE) {
-        return;
+        return false;
     }
     HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) {
-        return;
+        return false;
     }
+    bool all_terminated = true;
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
     if (::Process32FirstW(snap, &pe) != FALSE) {
@@ -660,28 +690,114 @@ inline void TerminateProcessesInCurrentSession(const wchar_t* proc_name) noexcep
                 }
                 HANDLE hproc = ::OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
                 if (hproc != nullptr) {
-                    (void)::TerminateProcess(hproc, 0);
-                    (void)::WaitForSingleObject(hproc, 500);
+                    const BOOL ok = ::TerminateProcess(hproc, 0);
+                    if (ok != FALSE) {
+                        (void)::WaitForSingleObject(hproc, 500);
+                    } else {
+                        DWORD exit_code = 0;
+                        if (::GetExitCodeProcess(hproc, &exit_code) == FALSE || exit_code == STILL_ACTIVE) {
+                            all_terminated = false;
+                        }
+                    }
                     ::CloseHandle(hproc);
+                } else {
+                    all_terminated = false;
                 }
             }
         } while (::Process32NextW(snap, &pe) != FALSE);
     }
     ::CloseHandle(snap);
+    return all_terminated;
 }
 
 inline bool LaunchTabTipHidden() noexcept {
-    if (::GetFileAttributesW(kTabTipExePath) == INVALID_FILE_ATTRIBUTES) {
+    const std::wstring tabtip_path = ResolveTabTipExePath();
+    if (tabtip_path.empty() || ::GetFileAttributesW(tabtip_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
         return false;
     }
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_FLAG_NO_UI;
     sei.lpVerb = L"open";
-    sei.lpFile = kTabTipExePath;
-    sei.lpParameters = L"/SeekDesktop:Default";
+    sei.lpFile = tabtip_path.c_str();
+    // Do not pass "/SeekDesktop:Default": on Windows 11 24H2/26H2 TabTip.exe rejects that
+    // internal service switch when launched outside TextInputManagementService (exit code 23).
+    sei.lpParameters = nullptr;
     sei.nShow = SW_HIDE;
     return ::ShellExecuteExW(&sei) != FALSE;
+}
+
+[[nodiscard]] inline bool IsTouchKeyboardWindowVisible() noexcept {
+    HWND hwnd = ::FindWindowW(L"IPTip_Main_Window", nullptr);
+    if (hwnd == nullptr || ::IsWindowVisible(hwnd) == FALSE) {
+        return false;
+    }
+    using DwmGetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
+    static DwmGetWindowAttributeFn pfn_dwm_get_attr = []() noexcept -> DwmGetWindowAttributeFn {
+        HMODULE hmod = nullptr;
+        if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"dwmapi.dll", &hmod) == FALSE ||
+            hmod == nullptr) {
+            hmod = ::LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+        return (hmod != nullptr)
+            ? reinterpret_cast<DwmGetWindowAttributeFn>(::GetProcAddress(hmod, "DwmGetWindowAttribute"))
+            : nullptr;
+    }();
+    if (pfn_dwm_get_attr != nullptr) {
+        constexpr DWORD kDwmwaCloaked = 14u;
+        DWORD cloaked = 0u;
+        if (SUCCEEDED(pfn_dwm_get_attr(hwnd, kDwmwaCloaked, &cloaked, sizeof(cloaked))) &&
+            cloaked != 0u) {
+            return false;
+        }
+    }
+    RECT rc{};
+    if (::GetWindowRect(hwnd, &rc) == FALSE) {
+        return false;
+    }
+    return (rc.right - rc.left) > 0 && (rc.bottom - rc.top) > 0;
+}
+
+[[nodiscard]] inline ITipInvocationCompat* TryCreateTipInvocation() noexcept {
+    ITipInvocationCompat* tip = nullptr;
+    const HRESULT hr = ::CoCreateInstance(
+        kClsidUiHostNoLaunch,
+        nullptr,
+        CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER,
+        kIidTipInvocation,
+        reinterpret_cast<void**>(&tip));
+    return SUCCEEDED(hr) ? tip : nullptr;
+}
+
+inline void DismissIfAutoOpenedAfterColdLaunch() noexcept {
+    const HRESULT init_hr = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool need_uninit = (init_hr == S_OK || init_hr == S_FALSE);
+
+    ITipInvocationCompat* tip = nullptr;
+    int polls_after_ready = 0;
+    for (int i = 0; i < 20; ++i) {
+        ::Sleep(100);
+        if (tip == nullptr) {
+            tip = TryCreateTipInvocation();
+        }
+        if (tip != nullptr) {
+            if (IsTouchKeyboardWindowVisible()) {
+                (void)tip->Toggle(::GetDesktopWindow());
+                break;
+            }
+            if (++polls_after_ready >= 6) {
+                // Stayed hidden for ~600ms after COM server became ready: nothing to dismiss.
+                break;
+            }
+        }
+    }
+    if (tip != nullptr) {
+        tip->Release();
+    }
+
+    if (need_uninit) {
+        ::CoUninitialize();
+    }
 }
 
 [[nodiscard]] inline bool IsSafeValidOverrideTarget(
@@ -1323,6 +1439,8 @@ inline void ApplyTouchKeyboardPosture(
         return;
     }
 
+    std::lock_guard<std::mutex> op_lock(detail::TouchKeyboardOpMutex());
+
     if (!tablet_posture) {
         (void)detail::RestoreManagedEntriesAtRoot(
             user_root,
@@ -1335,13 +1453,19 @@ inline void ApplyTouchKeyboardPosture(
 
     if (user_root == HKEY_CURRENT_USER) {
         const bool running = detail::IsProcessRunningInCurrentSession(L"TabTip.exe");
+        bool launched = false;
         if (running && compat_flags_changed) {
-            detail::TerminateProcessesInCurrentSession(L"TabTip.exe");
-            detail::TerminateProcessesInCurrentSession(L"TabTip32.exe");
-            ::Sleep(250);
-            (void)detail::LaunchTabTipHidden();
+            const bool terminated = detail::TerminateProcessesInCurrentSession(L"TabTip.exe");
+            (void)detail::TerminateProcessesInCurrentSession(L"TabTip32.exe");
+            if (terminated) {
+                ::Sleep(250);
+                launched = detail::LaunchTabTipHidden();
+            }
         } else if (!running) {
-            (void)detail::LaunchTabTipHidden();
+            launched = detail::LaunchTabTipHidden();
+        }
+        if (launched) {
+            detail::DismissIfAutoOpenedAfterColdLaunch();
         }
     }
 }
@@ -1349,52 +1473,75 @@ inline void ApplyTouchKeyboardPosture(
 // Manually toggles the system touch keyboard via ITipInvocation::Toggle, applying classic TabTip
 // compat flags and launching TabTip.exe on demand if needed (zero resident footprint on desktop).
 inline void ToggleTouchKeyboard() noexcept {
+    static std::atomic<bool> s_toggle_in_flight{false};
+    if (s_toggle_in_flight.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    struct InFlightReset {
+        std::atomic<bool>& flag;
+        ~InFlightReset() noexcept { flag.store(false, std::memory_order_release); }
+    } reset_guard{s_toggle_in_flight};
+
+    std::lock_guard<std::mutex> op_lock(detail::TouchKeyboardOpMutex());
+
     bool just_launched = false;
     const bool was_running = detail::IsProcessRunningInCurrentSession(L"TabTip.exe");
     bool compat_flags_changed = false;
     if (!IsExternalTouchImeManagerActive()) {
         compat_flags_changed = detail::ApplyClassicTabTipCompatFlags(HKEY_CURRENT_USER, false);
     }
+    bool restarted = false;
     if (was_running && compat_flags_changed) {
-        detail::TerminateProcessesInCurrentSession(L"TabTip.exe");
-        detail::TerminateProcessesInCurrentSession(L"TabTip32.exe");
-        ::Sleep(200);
-    }
-    if (!was_running || compat_flags_changed) {
-        if (detail::LaunchTabTipHidden()) {
-            just_launched = true;
-            for (int i = 0; i < 12; ++i) {
-                ::Sleep(50);
-                if (detail::IsProcessRunningInCurrentSession(L"TabTip.exe")) {
-                    ::Sleep(150);
-                    break;
-                }
-            }
+        const bool terminated = detail::TerminateProcessesInCurrentSession(L"TabTip.exe");
+        (void)detail::TerminateProcessesInCurrentSession(L"TabTip32.exe");
+        if (terminated) {
+            ::Sleep(200);
+            restarted = true;
         }
+    }
+    if (!was_running || restarted) {
+        just_launched = detail::LaunchTabTipHidden();
     }
 
     const HRESULT init_hr = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const bool need_uninit = (init_hr == S_OK || init_hr == S_FALSE);
 
-    auto try_toggle = []() noexcept -> bool {
+    auto wait_and_ensure_visible = []() noexcept {
         detail::ITipInvocationCompat* tip = nullptr;
-        const HRESULT hr = ::CoCreateInstance(
-            detail::kClsidUiHostNoLaunch,
-            nullptr,
-            CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER,
-            detail::kIidTipInvocation,
-            reinterpret_cast<void**>(&tip));
-        if (SUCCEEDED(hr) && tip != nullptr) {
-            const HRESULT thr = tip->Toggle(::GetDesktopWindow());
-            tip->Release();
-            return SUCCEEDED(thr);
+        for (int i = 0; i < 25; ++i) {
+            ::Sleep(100);
+            tip = detail::TryCreateTipInvocation();
+            if (tip != nullptr) {
+                break;
+            }
         }
-        return false;
+        if (tip == nullptr) {
+            return;
+        }
+        // Cold-launching TabTip.exe without arguments auto-opens IPTip_Main_Window on some
+        // Windows builds (e.g. 24H2) while starting hidden on others (e.g. 26H2). Wait briefly
+        // for initial presentation and only call Toggle() if not already visible.
+        for (int i = 0; i < 4 && !detail::IsTouchKeyboardWindowVisible(); ++i) {
+            ::Sleep(60);
+        }
+        if (!detail::IsTouchKeyboardWindowVisible()) {
+            (void)tip->Toggle(::GetDesktopWindow());
+        }
+        tip->Release();
     };
 
-    if (!try_toggle() && just_launched) {
-        ::Sleep(250);
-        (void)try_toggle();
+    if (just_launched) {
+        wait_and_ensure_visible();
+    } else {
+        detail::ITipInvocationCompat* tip = detail::TryCreateTipInvocation();
+        bool toggled = false;
+        if (tip != nullptr) {
+            toggled = SUCCEEDED(tip->Toggle(::GetDesktopWindow()));
+            tip->Release();
+        }
+        if (!toggled && detail::LaunchTabTipHidden()) {
+            wait_and_ensure_visible();
+        }
     }
 
     if (need_uninit) {
