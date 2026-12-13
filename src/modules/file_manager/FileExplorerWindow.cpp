@@ -1000,10 +1000,12 @@ bool FileExplorerWindow::InitializeAndShow(
     if (win_state.is_maximized) {
         (void)SetCloaked(true);
         Show(SW_SHOWMAXIMIZED);
+        ClearGdiRedirectionBitmap();
         RenderFrame();
         (void)SetCloaked(false);
         (void)ForceActivateWindow();
     } else {
+        ClearGdiRedirectionBitmap();
         RenderFrame();
         Show(SW_SHOWNORMAL);
     }
@@ -3533,6 +3535,9 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
                 surface_.Resize(w_px, h_px, GetDpi());
                 ArrangeFiveZones();
                 SaveWindowGeometryToStateStore();
+                if (IsVisible()) {
+                    ClearGdiRedirectionBitmap();
+                }
                 RenderFrame();
             }
             if (!in_size_move_loop_ && on_blur_budget_state_changed_) {
@@ -3820,6 +3825,9 @@ void FileExplorerWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_r
     const SizeI client_px = GetClientSizePx();
     surface_.Resize((std::max)(1, client_px.width), (std::max)(1, client_px.height), new_dpi);
     ArrangeFiveZones();
+    if (IsVisible()) {
+        ClearGdiRedirectionBitmap();
+    }
     RenderFrame();
 }
 
