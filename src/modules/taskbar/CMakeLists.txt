@@ -11,6 +11,8 @@ add_library(LiteShell.Module.Taskbar STATIC
     StatusAreaStripView.cpp
     TrayOverflowFlyout.h
     TrayOverflowFlyout.cpp
+    TrayPopupSessionTracker.h
+    TrayPopupSessionTracker.cpp
     ThumbnailPeekFlyout.h
     ThumbnailPeekFlyout.cpp
     WindowCardHelpers.h

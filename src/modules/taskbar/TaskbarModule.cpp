@@ -20,6 +20,7 @@
 #include "WorkspaceManager.h"
 #include "WorkspaceOverviewWindow.h"
 #include "TrayOverflowFlyout.h"
+#include "TrayPopupSessionTracker.h"
 #include "UsbEjectController.h"
 #include "WindowTracker.h"
 
@@ -409,6 +410,8 @@ public:
         tray_overflow_flyout_.SetHoverTooltipCallback(nullptr);
         tray_overflow_flyout_.SetDragToTaskbarCallbacks(nullptr, nullptr);
         tray_overflow_flyout_.SetIsEntryInlineCallback(nullptr);
+        tray_overflow_flyout_.SetTrayIconInvokeCallback(nullptr);
+        EndTrayPopupYieldSession();
         window_tracker_.SetGroupsChangedCallback(nullptr);
         window_tracker_.SetDeferredGroupsRefreshCallback(nullptr);
         window_tracker_.SetPreMinimizeCallback(nullptr);
@@ -474,7 +477,8 @@ private:
 
     void InitializeTaskbarFlyoutsAndMenus() {
         (void)tooltip_popup_.Initialize(ctx_);
-        (void)tray_overflow_flyout_.Initialize(ctx_, &tray_parser_, &pinned_tray_store_);
+        (void)tray_overflow_flyout_.Initialize(
+            ctx_, &tray_parser_, &pinned_tray_store_, &tray_popup_session_);
         (void)thumbnail_peek_flyout_.Initialize(ctx_, &window_tracker_);
         (void)alt_tab_switcher_.Initialize(
             ctx_,
@@ -503,6 +507,20 @@ private:
                     return false;
                 }
                 return primary_taskbar_->GetStatusAreaStrip()->IsEntryDisplayedInline(entry);
+            });
+
+        tray_overflow_flyout_.SetTrayIconInvokeCallback(
+            [this](
+                const os::TrayIconEntry& entry,
+                ui::MouseButton button,
+                bool is_double_click,
+                PointI screen_pt) {
+                InvokeTrayIconWithZOrderYield(
+                    entry,
+                    button,
+                    is_double_click,
+                    screen_pt,
+                    taskbar::TrayInvocationOrigin::OverflowFlyout);
             });
 
         tray_overflow_flyout_.SetDragToTaskbarCallbacks(
@@ -547,6 +565,13 @@ private:
                 tooltip_popup_.DismissImmediately();
             } else {
                 tooltip_popup_.SuppressAtCurrentCursor();
+                if (tray_popup_session_.IsActive() &&
+                    tray_popup_session_.GetOrigin() ==
+                        taskbar::TrayInvocationOrigin::OverflowFlyout &&
+                    !tray_popup_session_.IsTrayMenuOrPopupActive() &&
+                    !tray_popup_session_.IsWithinInitialGrace()) {
+                    EndTrayPopupYieldSession();
+                }
             }
             if (primary_taskbar_ && primary_taskbar_->GetStatusAreaStrip()) {
                 primary_taskbar_->GetStatusAreaStrip()->SetChevronExpanded(visible);
@@ -710,6 +735,7 @@ private:
 
         window->SetBlankAreaContextMenuCallback(
             [this](HMONITOR target_mon, PointI screen_pt) {
+                EndTrayPopupYieldSession();
                 if (ctx_.eventBus) {
                     ctx_.eventBus->Publish(
                         events::RequestDismissAllFlyoutsEvent{events::FlyoutKind::None});
@@ -721,6 +747,21 @@ private:
                     GetCurrentTaskbarConfig().GetVisibilityModeEnum();
                 context_menus_.ShowBlankAreaMenu(screen_pt, target_mon, cur_mode);
             });
+
+        window->SetTrayPopupActiveQueryCallback(
+            [this]() -> bool {
+                return !shutting_down_ && tray_popup_session_.IsTrayMenuOrPopupActive();
+            });
+
+        window->SetTrayYieldTickCallback([this]() {
+            OnTrayYieldWatchdogTick();
+        });
+
+        window->SetNonTrayInteractionCallback([this]() {
+            if (tray_popup_session_.IsActive()) {
+                EndTrayPopupYieldSession();
+            }
+        });
 
         if (auto* app_strip = window->GetAppButtonsStrip()) {
             app_strip->SetThumbnailPeekCallback(
@@ -765,6 +806,7 @@ private:
                     const taskbar::TaskbarAppGroup& group,
                     const RectI& button_rect,
                     PointI screen_pt) {
+                    EndTrayPopupYieldSession();
                     if (ctx_.eventBus) {
                         ctx_.eventBus->Publish(
                             events::RequestDismissAllFlyoutsEvent{events::FlyoutKind::None});
@@ -777,6 +819,7 @@ private:
 
             app_strip->SetStartContextMenuCallback(
                 [this, mon](const RectI& start_rect, PointI screen_pt) {
+                    EndTrayPopupYieldSession();
                     if (ctx_.eventBus) {
                         ctx_.eventBus->Publish(
                             events::RequestDismissAllFlyoutsEvent{events::FlyoutKind::WinXMenu});
@@ -791,6 +834,7 @@ private:
         if (auto* status_strip = window->GetStatusAreaStrip()) {
             status_strip->SetToggleTrayOverflowCallback(
                 [this, mon](const RectI& chevron_rect) {
+                    EndTrayPopupYieldSession();
                     if (ctx_.eventBus) {
                         ctx_.eventBus->Publish(
                             events::RequestDismissAllFlyoutsEvent{events::FlyoutKind::TrayOverflow});
@@ -807,6 +851,7 @@ private:
                     taskbar::StatusAreaStripView::StatusContextTarget target,
                     const RectI& anchor_rect,
                     PointI screen_pt) {
+                    EndTrayPopupYieldSession();
                     if (ctx_.eventBus) {
                         ctx_.eventBus->Publish(
                             events::RequestDismissAllFlyoutsEvent{events::FlyoutKind::None});
@@ -840,6 +885,23 @@ private:
 
             if (window->IsPrimaryMonitor()) {
                 status_strip->SetPinnedTrayStateStore(&pinned_tray_store_);
+                status_strip->SetPinnedTrayInvokeCallback(
+                    [this](
+                        const os::TrayIconEntry& entry,
+                        ui::MouseButton button,
+                        bool is_double_click,
+                        PointI screen_pt) {
+                        InvokeTrayIconWithZOrderYield(
+                            entry,
+                            button,
+                            is_double_click,
+                            screen_pt,
+                            taskbar::TrayInvocationOrigin::InlineTaskbar);
+                    });
+                status_strip->SetTrayPopupActiveQueryCallback(
+                    [this]() -> bool {
+                        return !shutting_down_ && tray_popup_session_.IsTrayMenuOrPopupActive();
+                    });
                 status_strip->SetPinnedTrayDragCallbacks(
                     [this, window](const os::TrayIconEntry& entry, PointI screen_pt) {
                         if (shutting_down_) {
@@ -888,6 +950,8 @@ private:
                 });
             } else {
                 status_strip->SetPinnedTrayStateStore(nullptr);
+                status_strip->SetPinnedTrayInvokeCallback(nullptr);
+                status_strip->SetTrayPopupActiveQueryCallback(nullptr);
                 status_strip->SetPinnedTrayDragCallbacks(nullptr, nullptr);
                 window->SetGeometryChangedCallback(nullptr);
             }
@@ -1286,6 +1350,7 @@ private:
                         }
                     }
                     tray_overflow_flyout_.OnShellWindowEvent(ev);
+                    OnShellWindowEventForTraySession(ev);
                     if (ev.type == os::ShellWindowEventType::WindowActivated &&
                         primary_taskbar_ && primary_taskbar_->GetStatusAreaStrip()) {
                         (void)primary_taskbar_->GetStatusAreaStrip()->RefreshImeState();
@@ -1404,6 +1469,240 @@ private:
         }
     }
 
+    void InvokeTrayIconWithZOrderYield(
+        const os::TrayIconEntry& entry,
+        ui::MouseButton button,
+        bool is_double_click,
+        PointI screen_pt,
+        taskbar::TrayInvocationOrigin origin) {
+        if (shutting_down_) {
+            return;
+        }
+
+        DWORD target_pid = 0;
+        if (entry.hwnd != nullptr && ::IsWindow(entry.hwnd)) {
+            ::GetWindowThreadProcessId(entry.hwnd, &target_pid);
+        }
+        const bool is_in_process =
+            (target_pid != 0 && target_pid == ::GetCurrentProcessId());
+
+        if (is_in_process) {
+            if (tray_popup_session_.IsYielding()) {
+                EndTrayPopupYieldSession(/*allow_post_menu_watch=*/false);
+            }
+            tray_popup_session_.SetInProcessMenuOwner(entry.hwnd);
+        } else {
+            // Snapshot pre-invoke foreground and visible windows BEFORE focus handoff.
+            tray_popup_session_.BeginInvocation(entry, button, is_double_click, origin);
+            tray_yield_mouse_was_down_ =
+                ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+                ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
+                ((::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+        }
+
+        if (is_double_click) {
+            if (target_pid != 0) {
+                (void)::AllowSetForegroundWindow(target_pid);
+            }
+            const UINT msg = (button == ui::MouseButton::Right)
+                                 ? WM_RBUTTONDBLCLK
+                                 : WM_LBUTTONDBLCLK;
+            os::TrayProtocolParser::DispatchMouseCallback(entry, msg, screen_pt);
+        } else if (button == ui::MouseButton::Left) {
+            os::TrayProtocolParser::DispatchMouseCallback(entry, WM_LBUTTONDOWN, screen_pt);
+            os::TrayProtocolParser::DispatchMouseCallback(entry, WM_LBUTTONUP, screen_pt);
+        } else if (button == ui::MouseButton::Right) {
+            os::TrayProtocolParser::DispatchMouseCallback(entry, WM_RBUTTONDOWN, screen_pt);
+            os::TrayProtocolParser::DispatchMouseCallback(entry, WM_RBUTTONUP, screen_pt);
+        } else if (button == ui::MouseButton::Middle) {
+            os::TrayProtocolParser::DispatchMouseCallback(entry, WM_MBUTTONDOWN, screen_pt);
+            os::TrayProtocolParser::DispatchMouseCallback(entry, WM_MBUTTONUP, screen_pt);
+        }
+
+        if (is_in_process) {
+            // In-process tray items (e.g. UsbEjectController) use PopupMenuWindow in band=2.
+            return;
+        }
+
+        // Demote AFTER DispatchMouseCallback (ActivateTrayTargetWindow):
+        // - Drops TaskbarWindow out of ZBID_UIACCESS (band=2) to band=1 top of non-topmost,
+        //   strictly below all band=1 WS_EX_TOPMOST tray menus and above normal app windows.
+        // - Ordering taskbar first, then overflow flyout keeps overflow above taskbar.
+        if (primary_taskbar_ && primary_taskbar_->IsValid()) {
+            primary_taskbar_->SetTrayZOrderYielded(true);
+            tray_popup_session_.DemoteWindowBehindActivePopups(primary_taskbar_->GetHwnd());
+        }
+        if (tray_overflow_flyout_.IsFlyoutOpen()) {
+            tray_overflow_flyout_.DemoteBehindActiveTrayPopups();
+        }
+    }
+
+    void EndTrayPopupYieldSession(bool allow_post_menu_watch = false) noexcept {
+        const bool keep_post_menu_watch =
+            allow_post_menu_watch &&
+            tray_popup_session_.IsYielding() &&
+            tray_popup_session_.GetOrigin() == taskbar::TrayInvocationOrigin::OverflowFlyout &&
+            tray_popup_session_.HasSeenPopupOrMenu() &&
+            !tray_popup_session_.IsMenuCancelled() &&
+            tray_overflow_flyout_.IsFlyoutOpen();
+
+        if (keep_post_menu_watch) {
+            tray_popup_session_.TransitionToPostMenuLaunchWatch(::GetTickCount64());
+        } else {
+            tray_popup_session_.Reset();
+        }
+        tray_yield_mouse_was_down_ = false;
+        if (primary_taskbar_ && primary_taskbar_->IsTrayZOrderYielded()) {
+            primary_taskbar_->SetTrayZOrderYielded(false);
+        }
+        if (tray_overflow_flyout_.IsFlyoutOpen()) {
+            tray_overflow_flyout_.RestoreTopmostAfterTraySession();
+        }
+    }
+
+    void OnTrayYieldWatchdogTick() {
+        if (shutting_down_ || !tray_popup_session_.IsYielding()) {
+            EndTrayPopupYieldSession(/*allow_post_menu_watch=*/false);
+            return;
+        }
+
+        const uint64_t now_ms = ::GetTickCount64();
+        const bool menu_active = tray_popup_session_.IsTrayMenuOrPopupActive();
+        const bool esc_down = (::GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+        if (esc_down && menu_active) {
+            tray_popup_session_.MarkMenuCancelled();
+        }
+
+        const HWND ignore_hwnd =
+            tray_overflow_flyout_.IsFlyoutOpen() ? tray_overflow_flyout_.GetHwnd() : nullptr;
+
+        // 1. Normal app window / standard dialog opened or activated (and no menu active)
+        const HWND fg_hwnd = ::GetForegroundWindow();
+        if (!menu_active && fg_hwnd != nullptr &&
+            tray_popup_session_.ShouldTreatAsOpenedAppWindow(
+                fg_hwnd, /*from_activation=*/true, ignore_hwnd)) {
+            EndTrayPopupYieldSession();
+            return;
+        }
+
+        // 2. Foreground shifted to an unrelated window/desktop (prevents persistent widgets
+        //    from holding TaskbarWindow demoted once the user switches away)
+        if (tray_popup_session_.HasForegroundShiftedToUnrelatedWindow()) {
+            EndTrayPopupYieldSession();
+            return;
+        }
+
+        // 3. Outside-click safety valve for non-activating persistent custom tray popups
+        const bool mouse_down =
+            ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+            ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
+            ((::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+        const bool just_pressed = mouse_down && !tray_yield_mouse_was_down_;
+        tray_yield_mouse_was_down_ = mouse_down;
+        if (just_pressed && menu_active && !tray_popup_session_.IsNativeMenuOrMenuModeActive()) {
+            POINT pt{};
+            if (::GetCursorPos(&pt)) {
+                const PointI spt{pt.x, pt.y};
+                const bool in_popup = tray_popup_session_.IsPointInsideActiveTrayMenu(spt);
+                const bool in_taskbar = primary_taskbar_ && primary_taskbar_->IsValid() &&
+                                        primary_taskbar_->GetWindowBounds().Contains(spt);
+                const bool in_overflow = tray_overflow_flyout_.IsFlyoutOpen() &&
+                                         tray_overflow_flyout_.ContainsScreenPoint(spt);
+                if (!in_popup && !in_taskbar && !in_overflow) {
+                    tray_popup_session_.MarkMenuCancelled();
+                    EndTrayPopupYieldSession();
+                    return;
+                }
+            }
+        }
+
+        if (menu_active) {
+            tray_popup_session_.MarkPopupOrMenuSeen(now_ms);
+            if (primary_taskbar_ && primary_taskbar_->IsValid()) {
+                tray_popup_session_.DemoteWindowBehindActivePopups(primary_taskbar_->GetHwnd());
+            }
+            if (tray_overflow_flyout_.IsFlyoutOpen()) {
+                tray_overflow_flyout_.DemoteBehindActiveTrayPopups();
+            }
+            return;
+        }
+
+        if (tray_popup_session_.HasSeenPopupOrMenu()) {
+            EndTrayPopupYieldSession(/*allow_post_menu_watch=*/true);
+        } else if (!tray_popup_session_.IsWithinInitialGrace(now_ms) ||
+                   (tray_popup_session_.GetLastActivityMs() != 0 &&
+                    now_ms >= tray_popup_session_.GetLastActivityMs() &&
+                    (now_ms - tray_popup_session_.GetLastActivityMs()) >
+                        taskbar::TrayPopupSessionTracker::kIdleActivityTimeoutMs)) {
+            EndTrayPopupYieldSession(/*allow_post_menu_watch=*/false);
+        }
+    }
+
+    void OnShellWindowEventForTraySession(const os::ShellWindowEvent& ev) {
+        if (shutting_down_ || !tray_popup_session_.IsYielding()) {
+            return;
+        }
+        const uint64_t now_ms = ::GetTickCount64();
+        const HWND ignore_hwnd =
+            tray_overflow_flyout_.IsFlyoutOpen() ? tray_overflow_flyout_.GetHwnd() : nullptr;
+
+        switch (ev.type) {
+            case os::ShellWindowEventType::WindowCreated:
+            case os::ShellWindowEventType::WindowShown:
+            case os::ShellWindowEventType::WindowUncloaked:
+            case os::ShellWindowEventType::WindowMinimizeEnd:
+                if (ev.hwnd != nullptr &&
+                    tray_popup_session_.IsActiveInvocationPopupWindow(ev.hwnd)) {
+                    tray_popup_session_.MarkPopupOrMenuSeen(now_ms);
+                    if (primary_taskbar_ && primary_taskbar_->IsValid() &&
+                        primary_taskbar_->IsTrayZOrderYielded()) {
+                        tray_popup_session_.DemoteWindowBehindActivePopups(
+                            primary_taskbar_->GetHwnd());
+                    }
+                    if (tray_overflow_flyout_.IsFlyoutOpen()) {
+                        tray_overflow_flyout_.DemoteBehindActiveTrayPopups();
+                    }
+                } else if (!tray_popup_session_.IsTrayMenuOrPopupActive() &&
+                           tray_popup_session_.ShouldTreatAsOpenedAppWindow(
+                               ev.hwnd, /*from_activation=*/false, ignore_hwnd)) {
+                    EndTrayPopupYieldSession();
+                }
+                break;
+
+            case os::ShellWindowEventType::WindowActivated:
+                if (ev.hwnd != nullptr &&
+                    tray_popup_session_.IsActiveInvocationPopupWindow(ev.hwnd)) {
+                    tray_popup_session_.MarkPopupOrMenuSeen(now_ms);
+                    if (primary_taskbar_ && primary_taskbar_->IsValid() &&
+                        primary_taskbar_->IsTrayZOrderYielded()) {
+                        tray_popup_session_.DemoteWindowBehindActivePopups(
+                            primary_taskbar_->GetHwnd());
+                    }
+                    if (tray_overflow_flyout_.IsFlyoutOpen()) {
+                        tray_overflow_flyout_.DemoteBehindActiveTrayPopups();
+                    }
+                } else if (tray_popup_session_.HasForegroundShiftedToUnrelatedWindow() ||
+                           (!tray_popup_session_.IsTrayMenuOrPopupActive() &&
+                            tray_popup_session_.ShouldTreatAsOpenedAppWindow(
+                                ev.hwnd, /*from_activation=*/true, ignore_hwnd))) {
+                    EndTrayPopupYieldSession();
+                }
+                break;
+
+            case os::ShellWindowEventType::WindowHidden:
+            case os::ShellWindowEventType::WindowDestroyed:
+            case os::ShellWindowEventType::WindowCloaked:
+                if (tray_popup_session_.HasSeenPopupOrMenu() &&
+                    !tray_popup_session_.IsTrayMenuOrPopupActive()) {
+                    EndTrayPopupYieldSession(/*allow_post_menu_watch=*/true);
+                }
+                break;
+
+            default:
+                break;
+        }
+    }
+
     [[nodiscard]] taskbar::TaskbarWindow* FindActiveOrPrimaryTaskbar() const noexcept {
         POINT pt{};
         if (::GetCursorPos(&pt)) {
@@ -1437,6 +1736,8 @@ private:
     os::TaskbarListProtocol taskbar_list_protocol_;
     os::TrayProtocolParser tray_parser_;
     taskbar::PinnedTrayStateStore pinned_tray_store_;
+    taskbar::TrayPopupSessionTracker tray_popup_session_;
+    bool tray_yield_mouse_was_down_ = false;
     taskbar::WorkspaceManager workspace_manager_;
     taskbar::WindowTracker window_tracker_;
 

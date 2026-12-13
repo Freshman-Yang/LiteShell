@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "os/protocol/TrayProtocolParser.h"
+#include "os/window/ShellHooks.h"
 
 namespace liteshell::os {
 
@@ -915,10 +916,19 @@ BOOL CALLBACK EnumTrayTargetPopupProc(HWND hwnd, LPARAM lparam) noexcept {
         return TRUE;
     }
 
+    if (ShellHooks::IsEligibleTaskbarWindow(hwnd)) {
+        return TRUE;
+    }
+
     const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
     const LONG_PTR ex_style = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if ((style & WS_CHILD) != 0 || (style & WS_CAPTION) == WS_CAPTION ||
-        (ex_style & WS_EX_TRANSPARENT) != 0) {
+    if ((style & WS_CHILD) != 0 ||
+        (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) != 0 ||
+        (ex_style & (WS_EX_APPWINDOW | WS_EX_TRANSPARENT | WS_EX_DLGMODALFRAME)) != 0) {
+        return TRUE;
+    }
+    const bool is_tool_window = (ex_style & WS_EX_TOOLWINDOW) != 0;
+    if (!is_tool_window && (style & WS_CAPTION) == WS_CAPTION) {
         return TRUE;
     }
     if ((style & WS_POPUP) != 0 || (ex_style & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST)) != 0) {
@@ -978,6 +988,27 @@ BOOL CALLBACK EnumTrayTargetPopupProc(HWND hwnd, LPARAM lparam) noexcept {
     }
     const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
     return (style & (WS_CHILD | WS_DISABLED)) != 0;
+}
+
+// Returns true when hwnd is a visible normal application window (not a hidden or 0x0/1x1
+// message helper). Native Explorer never calls SetForegroundWindow() on such a window
+// before dispatching tray callbacks, avoiding pulling background main windows to the front
+// on right-click.
+[[nodiscard]] bool IsVisibleNormalAppWindow(HWND hwnd) noexcept {
+    if (hwnd == nullptr || !::IsWindow(hwnd) || !::IsWindowVisible(hwnd) || ::IsIconic(hwnd)) {
+        return false;
+    }
+    if (ShellHooks::IsEligibleTaskbarWindow(hwnd)) {
+        return true;
+    }
+    const LONG_PTR ex_style = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((ex_style & WS_EX_TOOLWINDOW) != 0) {
+        return false;
+    }
+    RECT rc{};
+    return ::GetWindowRect(hwnd, &rc) &&
+           (rc.right - rc.left) > 4 &&
+           (rc.bottom - rc.top) > 4;
 }
 
 [[nodiscard]] bool IsWindowThreadResponsiveForAttach(HWND hwnd) noexcept {
@@ -1047,15 +1078,17 @@ void ForceSetForegroundPopupWindow(HWND popup_hwnd) noexcept {
     if (fg_hwnd == popup_hwnd) {
         return;
     }
-    if (::SetForegroundWindow(popup_hwnd)) {
+    DWORD fg_pid = 0;
+    const DWORD fg_tid =
+        (fg_hwnd != nullptr) ? ::GetWindowThreadProcessId(fg_hwnd, &fg_pid) : 0;
+    if ((fg_hwnd == nullptr || fg_pid == ::GetCurrentProcessId()) &&
+        ::SetForegroundWindow(popup_hwnd)) {
         return;
     }
 
     // Only attach to the current foreground thread (never popup_tid!) so we don't reset
     // the popup thread's Mouse.Capture / menu state (which would flash-close WPF ContextMenu).
     const DWORD cur_tid = ::GetCurrentThreadId();
-    const DWORD fg_tid =
-        (fg_hwnd != nullptr) ? ::GetWindowThreadProcessId(fg_hwnd, nullptr) : 0;
     bool attached_fg = false;
     if (fg_tid != 0 && fg_tid != cur_tid && IsWindowThreadResponsiveForAttach(fg_hwnd)) {
         attached_fg = (::AttachThreadInput(cur_tid, fg_tid, TRUE) != FALSE);
@@ -1187,8 +1220,13 @@ void ActivateTrayTargetWindow(HWND target_hwnd, DWORD target_pid, DWORD target_t
     const DWORD asfw_pid = (target_pid != 0) ? target_pid : ASFW_ANY;
     (void)::AllowSetForegroundWindow(asfw_pid);
 
-    if (!IsMessageOnlyOrUnactivatableWindow(target_hwnd)) {
-        if (::SetForegroundWindow(target_hwnd)) {
+    if (!IsMessageOnlyOrUnactivatableWindow(target_hwnd) &&
+        !IsVisibleNormalAppWindow(target_hwnd)) {
+        // Avoid bare SetForegroundWindow when LiteShell is not the foreground process:
+        // Win32 rejects it under foreground lock and automatically queues HSHELL_FLASH
+        // (yellow taskbar flash) on the target app's main window.
+        if ((fg_hwnd == nullptr || fg_pid == ::GetCurrentProcessId()) &&
+            ::SetForegroundWindow(target_hwnd)) {
             DisarmPendingPopupForegroundHook();
             return;
         }
@@ -1243,6 +1281,61 @@ void ActivateTrayTargetWindow(HWND target_hwnd, DWORD target_pid, DWORD target_t
 
 } // namespace
 
+void TrayProtocolParser::DismissActiveTrayMenuIfAny(HWND active_popup_hwnd) noexcept {
+    const DWORD self_pid = ::GetCurrentProcessId();
+
+    HWND menu_hwnd = ::FindWindowW(L"#32768", nullptr);
+    const bool native_menu_visible =
+        (menu_hwnd != nullptr && ::IsWindowVisible(menu_hwnd) != FALSE);
+
+    const HWND fg_hwnd = ::GetForegroundWindow();
+    DWORD fg_pid = 0;
+    const DWORD fg_tid =
+        (fg_hwnd != nullptr) ? ::GetWindowThreadProcessId(fg_hwnd, &fg_pid) : 0;
+
+    if (native_menu_visible || (fg_tid != 0 && IsThreadInWin32MenuMode(fg_tid))) {
+        if (fg_tid != 0) {
+            GUITHREADINFO gti{};
+            gti.cbSize = sizeof(gti);
+            if (::GetGUIThreadInfo(fg_tid, &gti) && gti.hwndMenuOwner != nullptr) {
+                ::PostMessageW(gti.hwndMenuOwner, WM_CANCELMODE, 0, 0);
+            }
+        }
+        if (native_menu_visible) {
+            ::PostMessageW(menu_hwnd, WM_CANCELMODE, 0, 0);
+        }
+        if (fg_hwnd != nullptr && fg_pid != self_pid) {
+            ::PostMessageW(fg_hwnd, WM_CANCELMODE, 0, 0);
+        }
+        return;
+    }
+
+    if (fg_hwnd == nullptr || fg_pid == 0 || fg_pid == self_pid) {
+        return;
+    }
+
+    const bool fg_is_tracked_popup =
+        (active_popup_hwnd != nullptr && fg_hwnd == active_popup_hwnd &&
+         ::IsWindowVisible(active_popup_hwnd));
+    bool fg_is_custom_popup = fg_is_tracked_popup;
+    if (!fg_is_custom_popup && !ShellHooks::IsEligibleTaskbarWindow(fg_hwnd)) {
+        const LONG_PTR style = ::GetWindowLongPtrW(fg_hwnd, GWL_STYLE);
+        const LONG_PTR ex_style = ::GetWindowLongPtrW(fg_hwnd, GWL_EXSTYLE);
+        const bool is_tool_window = (ex_style & WS_EX_TOOLWINDOW) != 0;
+        if ((style & (WS_CHILD | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) == 0 &&
+            (ex_style & (WS_EX_APPWINDOW | WS_EX_TRANSPARENT | WS_EX_DLGMODALFRAME)) == 0 &&
+            (is_tool_window || (style & WS_CAPTION) != WS_CAPTION) &&
+            ((style & WS_POPUP) != 0 || (ex_style & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST)) != 0)) {
+            fg_is_custom_popup = true;
+        }
+    }
+
+    if (fg_is_custom_popup) {
+        ::PostMessageW(fg_hwnd, WM_CANCELMODE, 0, 0);
+        (void)AcquireForegroundForShellTray(fg_hwnd, fg_tid);
+    }
+}
+
 bool TrayProtocolParser::DispatchMouseCallback(
     const TrayIconEntry& entry, UINT mouse_msg, PointI screen_pt) noexcept {
     if (entry.hwnd == nullptr || !::IsWindow(entry.hwnd) || entry.callback_message == 0) {
@@ -1277,13 +1370,15 @@ bool TrayProtocolParser::DispatchMouseCallback(
         ::SendNotifyMessageW(entry.hwnd, entry.callback_message, wp, lp);
 
         if (mouse_msg == WM_LBUTTONUP) {
-            if (!had_menu_before_msg && !IsTargetProcessPopupOrMenuActive(entry.hwnd, pid, tid)) {
+            const bool opened_by_lbutton_up =
+                !had_menu_before_msg && IsTargetProcessPopupOrMenuActive(entry.hwnd, pid, tid);
+            if (!opened_by_lbutton_up) {
                 const LPARAM select_lp =
                     MAKELPARAM(static_cast<WORD>(NIN_SELECT), static_cast<WORD>(entry.uid));
                 ::SendNotifyMessageW(entry.hwnd, entry.callback_message, wp, select_lp);
             }
         } else if (mouse_msg == WM_RBUTTONUP) {
-            if (!had_menu_before_msg && !IsTargetProcessPopupOrMenuActive(entry.hwnd, pid, tid)) {
+            if (!IsTargetProcessPopupOrMenuActive(entry.hwnd, pid, tid)) {
                 const LPARAM ctx_lp =
                     MAKELPARAM(static_cast<WORD>(WM_CONTEXTMENU), static_cast<WORD>(entry.uid));
                 ::SendNotifyMessageW(entry.hwnd, entry.callback_message, wp, ctx_lp);
@@ -1298,7 +1393,9 @@ bool TrayProtocolParser::DispatchMouseCallback(
 
         if (entry.version >= NOTIFYICON_VERSION) {
             if (mouse_msg == WM_LBUTTONUP) {
-                if (!had_menu_before_msg && !IsTargetProcessPopupOrMenuActive(entry.hwnd, pid, tid)) {
+                const bool opened_by_lbutton_up =
+                    !had_menu_before_msg && IsTargetProcessPopupOrMenuActive(entry.hwnd, pid, tid);
+                if (!opened_by_lbutton_up) {
                     ::SendNotifyMessageW(
                         entry.hwnd,
                         entry.callback_message,
@@ -1306,7 +1403,7 @@ bool TrayProtocolParser::DispatchMouseCallback(
                         static_cast<LPARAM>(NIN_SELECT));
                 }
             } else if (mouse_msg == WM_RBUTTONUP) {
-                if (!had_menu_before_msg && !IsTargetProcessPopupOrMenuActive(entry.hwnd, pid, tid)) {
+                if (!IsTargetProcessPopupOrMenuActive(entry.hwnd, pid, tid)) {
                     ::SendNotifyMessageW(
                         entry.hwnd,
                         entry.callback_message,

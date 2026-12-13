@@ -262,11 +262,15 @@ public:
         HWND receiver_hwnd, WPARAM wparam, const COPYDATASTRUCT* cds);
 
     // Dispatches mouse click / hover / context menu callbacks to a tray icon owner window.
-    // Performs SetForegroundWindow focus handoff first and formats V0~V3 vs V4 payloads.
+    // Performs focus handoff first and formats V0~V3 vs V4 payloads.
     static bool DispatchMouseCallback(
         const TrayIconEntry& entry,
         UINT mouse_msg,
         PointI screen_pt) noexcept;
+
+    // Cleanly dismisses an active third-party tray popup/menu on mouse-down (matching native
+    // Explorer activating on click) so modal TrackPopupMenu loops exit before mouse-up dispatch.
+    static void DismissActiveTrayMenuIfAny(HWND active_popup_hwnd = nullptr) noexcept;
 
     // Dispatches NIN_BALLOONSHOW / NIN_BALLOONUSERCLICK / NIN_BALLOONTIMEOUT / NIN_BALLOONHIDE
     // back to the tray icon owner window in V0~V3 or V4 payload format.

@@ -978,9 +978,11 @@ bool StatusAreaStripView::TickTimers(float delta_ms) {
         *hovered_tray_index_ < pinned_tray_entries_.size() &&
         !tray_hover_dispatched_) {
         const uint64_t now_ms = ::GetTickCount64();
+        const bool popup_menu_active =
+            tray_popup_active_query_cb_ ? tray_popup_active_query_cb_() : IsNativePopupMenuActive();
         const bool suppress_tray_hover =
             (last_tray_click_tick_ms_ != 0 && (now_ms - last_tray_click_tick_ms_) < 600) ||
-            IsNativePopupMenuActive();
+            popup_menu_active;
         if (suppress_tray_hover) {
             tray_hover_elapsed_ms_ = 0.0f;
         } else {
@@ -2471,9 +2473,11 @@ void StatusAreaStripView::OnMouseMove(ui::MouseEvent& event) {
     const HitZone zone = HitTestZone(pos, &new_tray_idx, &new_pill_sub);
 
     const uint64_t now_ms = ::GetTickCount64();
+    const bool popup_menu_active =
+        tray_popup_active_query_cb_ ? tray_popup_active_query_cb_() : IsNativePopupMenuActive();
     const bool suppress_tray_hover =
         (last_tray_click_tick_ms_ != 0 && (now_ms - last_tray_click_tick_ms_) < 600) ||
-        IsNativePopupMenuActive();
+        popup_menu_active;
 
     if (zone != hovered_zone_ ||
         new_tray_idx != hovered_tray_index_ ||
@@ -2606,6 +2610,9 @@ void StatusAreaStripView::OnMouseDown(ui::MouseEvent& event) {
     }
 
     if (zone == HitZone::PinnedTrayIcon) {
+        if (tray_popup_active_query_cb_ && tray_popup_active_query_cb_()) {
+            os::TrayProtocolParser::DismissActiveTrayMenuIfAny();
+        }
         last_tray_click_tick_ms_ = ::GetTickCount64();
         event.handled = true;
         return;
@@ -2719,7 +2726,9 @@ void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
             return;
         }
 
-        if (event.button == ui::MouseButton::Left) {
+        if (pinned_tray_invoke_cb_) {
+            pinned_tray_invoke_cb_(target, event.button, /*is_double_click=*/false, pt);
+        } else if (event.button == ui::MouseButton::Left) {
             os::TrayProtocolParser::DispatchMouseCallback(target, WM_LBUTTONDOWN, pt);
             os::TrayProtocolParser::DispatchMouseCallback(target, WM_LBUTTONUP, pt);
         } else if (event.button == ui::MouseButton::Right) {
@@ -2875,13 +2884,16 @@ void StatusAreaStripView::OnMouseDoubleClick(ui::MouseEvent& event) {
         }
         POINT screen_pt{};
         ::GetCursorPos(&screen_pt);
-        const UINT msg = (event.button == ui::MouseButton::Right)
-                             ? WM_RBUTTONDBLCLK
-                             : WM_LBUTTONDBLCLK;
-        os::TrayProtocolParser::DispatchMouseCallback(
-            dbl_target,
-            msg,
-            PointI{screen_pt.x, screen_pt.y});
+        const PointI pt{screen_pt.x, screen_pt.y};
+        if (pinned_tray_invoke_cb_) {
+            const os::TrayIconEntry target = CloneTrayEntrySnapshot(dbl_target);
+            pinned_tray_invoke_cb_(target, event.button, /*is_double_click=*/true, pt);
+        } else {
+            const UINT msg = (event.button == ui::MouseButton::Right)
+                                 ? WM_RBUTTONDBLCLK
+                                 : WM_LBUTTONDBLCLK;
+            os::TrayProtocolParser::DispatchMouseCallback(dbl_target, msg, pt);
+        }
         event.handled = true;
     }
 }

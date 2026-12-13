@@ -39,6 +39,12 @@ public:
         std::function<void(const os::TrayIconEntry& entry, PointI screen_pt, bool unpin_requested)>;
     using StatusContextMenuCallback =
         std::function<void(StatusContextTarget target, const RectI& anchor_screen_rect, PointI screen_pt)>;
+    using PinnedTrayInvokeCallback = std::function<void(
+        const os::TrayIconEntry& entry,
+        ui::MouseButton button,
+        bool is_double_click,
+        PointI screen_pt)>;
+    using TrayPopupActiveQueryCallback = std::function<bool()>;
 
     enum class ClockDateFormat : uint8_t {
         YyyyMmDdSlash = 0, // "yyyy/MM/dd"
@@ -204,6 +210,14 @@ public:
 
     void SetStatusContextMenuCallback(StatusContextMenuCallback cb) {
         status_context_menu_cb_ = std::move(cb);
+    }
+
+    void SetPinnedTrayInvokeCallback(PinnedTrayInvokeCallback cb) {
+        pinned_tray_invoke_cb_ = std::move(cb);
+    }
+
+    void SetTrayPopupActiveQueryCallback(TrayPopupActiveQueryCallback cb) {
+        tray_popup_active_query_cb_ = std::move(cb);
     }
 
     [[nodiscard]] RectI GetChevronScreenRect() const noexcept;
@@ -457,6 +471,8 @@ private:
     PinnedTrayDragMoveCallback pinned_tray_drag_move_cb_;
     PinnedTrayDragEndCallback pinned_tray_drag_end_cb_;
     StatusContextMenuCallback status_context_menu_cb_;
+    PinnedTrayInvokeCallback pinned_tray_invoke_cb_;
+    TrayPopupActiveQueryCallback tray_popup_active_query_cb_;
 };
 
 } // namespace liteshell::modules::taskbar

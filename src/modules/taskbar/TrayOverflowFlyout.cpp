@@ -54,208 +54,6 @@ inline constexpr GUID kHotPlugTrayGuid = {
     return std::wstring(raw);
 }
 
-[[nodiscard]] DWORD QueryParentProcessId(DWORD pid) noexcept {
-    if (pid == 0) {
-        return 0;
-    }
-    struct ProcessBasicInfoMin {
-        PVOID reserved1;
-        PVOID peb_base_address;
-        PVOID reserved2[2];
-        ULONG_PTR unique_process_id;
-        ULONG_PTR inherited_from_unique_process_id;
-    };
-    using NtQueryInformationProcessFn =
-        LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
-    static const auto nt_query_info_process = []() noexcept -> NtQueryInformationProcessFn {
-        HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
-        if (!ntdll) {
-            return nullptr;
-        }
-        return reinterpret_cast<NtQueryInformationProcessFn>(
-            ::GetProcAddress(ntdll, "NtQueryInformationProcess"));
-    }();
-    if (!nt_query_info_process) {
-        return 0;
-    }
-
-    HANDLE proc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!proc) {
-        return 0;
-    }
-    ProcessBasicInfoMin pbi{};
-    const LONG status = nt_query_info_process(proc, 0, &pbi, sizeof(pbi), nullptr);
-    ::CloseHandle(proc);
-    if (status < 0) {
-        return 0;
-    }
-    return static_cast<DWORD>(pbi.inherited_from_unique_process_id);
-}
-
-[[nodiscard]] std::wstring QueryProcessExePath(DWORD pid) {
-    if (pid == 0) {
-        return {};
-    }
-    HANDLE proc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!proc) {
-        return {};
-    }
-    wchar_t buf[MAX_PATH * 2]{};
-    DWORD len = static_cast<DWORD>(std::size(buf));
-    std::wstring result;
-    if (::QueryFullProcessImageNameW(proc, 0, buf, &len) && len > 0) {
-        result.assign(buf, len);
-    }
-    ::CloseHandle(proc);
-    return result;
-}
-
-[[nodiscard]] std::wstring NormalizePathLower(std::wstring_view raw_path) {
-    std::wstring out(raw_path);
-    for (wchar_t& ch : out) {
-        if (ch == L'/') {
-            ch = L'\\';
-        }
-    }
-    if (!out.empty()) {
-        ::CharLowerBuffW(out.data(), static_cast<DWORD>(out.size()));
-    }
-    return out;
-}
-
-[[nodiscard]] std::wstring ExtractAppInstallDirLower(std::wstring_view raw_path) {
-    std::wstring norm = NormalizePathLower(raw_path);
-    const size_t slash = norm.find_last_of(L'\\');
-    if (slash == std::wstring::npos || slash + 1 >= norm.size()) {
-        return {};
-    }
-    norm.resize(slash + 1);
-
-    size_t slash_count = 0;
-    for (wchar_t ch : norm) {
-        if (ch == L'\\') {
-            ++slash_count;
-        }
-    }
-    if (slash_count < 2 ||
-        norm == L"c:\\windows\\" ||
-        norm == L"c:\\windows\\system32\\" ||
-        norm == L"c:\\windows\\syswow64\\" ||
-        norm == L"c:\\program files\\" ||
-        norm == L"c:\\program files (x86)\\" ||
-        norm == L"c:\\programdata\\") {
-        return {};
-    }
-    return norm;
-}
-
-[[nodiscard]] bool IsHelperOrNonPopupClass(std::wstring_view cls) noexcept {
-    return cls == L"SysShadow" ||
-           cls == L"tooltips_class32" ||
-           cls == L"IME" ||
-           cls == L"MSCTFIME UI" ||
-           cls == L"DummyDWMListenerWindow";
-}
-
-[[nodiscard]] bool IsCandidateTrayPopupWindow(
-    HWND hwnd, HWND tray_hwnd, RECT* out_rc = nullptr) noexcept {
-    if (hwnd == nullptr || hwnd == tray_hwnd || !::IsWindow(hwnd) ||
-        !::IsWindowVisible(hwnd) || ::IsIconic(hwnd) ||
-        ::GetAncestor(hwnd, GA_ROOT) != hwnd) {
-        return false;
-    }
-    DWORD wnd_pid = 0;
-    ::GetWindowThreadProcessId(hwnd, &wnd_pid);
-    if (wnd_pid == 0 || wnd_pid == ::GetCurrentProcessId()) {
-        return false;
-    }
-    wchar_t cls_buf[128]{};
-    const int cls_len =
-        ::GetClassNameW(hwnd, cls_buf, static_cast<int>(std::size(cls_buf)));
-    if (cls_len > 0) {
-        const std::wstring_view cls(cls_buf, static_cast<size_t>(cls_len));
-        if (cls == L"#32770" || IsHelperOrNonPopupClass(cls) ||
-            os::ShellHooks::IsShellOwnedClass(cls)) {
-            return false;
-        }
-    }
-    if (os::ShellHooks::IsEligibleTaskbarWindow(hwnd)) {
-        return false;
-    }
-    const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
-    const LONG_PTR ex_style = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if ((style & WS_CHILD) != 0 ||
-        (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) != 0 ||
-        (ex_style & (WS_EX_APPWINDOW | WS_EX_TRANSPARENT | WS_EX_DLGMODALFRAME)) != 0) {
-        return false;
-    }
-    const bool is_tool_window = (ex_style & WS_EX_TOOLWINDOW) != 0;
-    if (!is_tool_window && (style & WS_CAPTION) == WS_CAPTION) {
-        return false;
-    }
-    if ((style & WS_POPUP) == 0 && (ex_style & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST)) == 0) {
-        return false;
-    }
-    if (os::ShellHooks::IsWindowCloaked(hwnd)) {
-        return false;
-    }
-    RECT rc{};
-    if (!::GetWindowRect(hwnd, &rc) ||
-        (rc.right - rc.left) <= 4 ||
-        (rc.bottom - rc.top) <= 4 ||
-        ::MonitorFromRect(&rc, MONITOR_DEFAULTTONULL) == nullptr) {
-        return false;
-    }
-    if (out_rc != nullptr) {
-        *out_rc = rc;
-    }
-    return true;
-}
-
-[[nodiscard]] bool IsOpenedAppOrDialogWindow(HWND hwnd, HWND self_hwnd) noexcept {
-    if (hwnd == nullptr || hwnd == self_hwnd || !::IsWindow(hwnd) ||
-        !::IsWindowVisible(hwnd) || ::IsIconic(hwnd) ||
-        ::GetAncestor(hwnd, GA_ROOT) != hwnd ||
-        os::Win32Window::IsTaskbarWindowHandle(hwnd) ||
-        os::ShellHooks::IsWindowCloaked(hwnd)) {
-        return false;
-    }
-    wchar_t cls_buf[128]{};
-    const int cls_len =
-        ::GetClassNameW(hwnd, cls_buf, static_cast<int>(std::size(cls_buf)));
-    std::wstring_view cls;
-    if (cls_len > 0) {
-        cls = std::wstring_view(cls_buf, static_cast<size_t>(cls_len));
-        if (cls == L"#32768" || IsHelperOrNonPopupClass(cls) ||
-            os::ShellHooks::IsShellOwnedClass(cls)) {
-            return false;
-        }
-    }
-    RECT rc{};
-    if (!::GetWindowRect(hwnd, &rc) ||
-        (rc.right - rc.left) <= 16 ||
-        (rc.bottom - rc.top) <= 16 ||
-        ::MonitorFromRect(&rc, MONITOR_DEFAULTTONULL) == nullptr) {
-        return false;
-    }
-    if (os::ShellHooks::IsEligibleTaskbarWindow(hwnd)) {
-        return true;
-    }
-    const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
-    const LONG_PTR ex_style = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if ((style & WS_CHILD) != 0 ||
-        (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) {
-        return false;
-    }
-    if (::GetWindow(hwnd, GW_OWNER) != nullptr &&
-        ((style & WS_CAPTION) == WS_CAPTION ||
-         (ex_style & WS_EX_DLGMODALFRAME) != 0 ||
-         cls == L"#32770")) {
-        return true;
-    }
-    return false;
-}
-
 } // namespace
 
 // ============================================================================
@@ -627,6 +425,15 @@ public:
         }
 
         owner_->last_tray_click_tick_ms_ = ::GetTickCount64();
+        if (owner_->session_tracker_ != nullptr && owner_->session_tracker_->IsActive()) {
+            const bool menu_was_active =
+                owner_->session_tracker_->IsYielding() &&
+                owner_->session_tracker_->IsTrayMenuOrPopupActive();
+            owner_->session_tracker_->MarkSupersededByNewTrayClick(owner_->last_tray_click_tick_ms_);
+            if (menu_was_active) {
+                os::TrayProtocolParser::DismissActiveTrayMenuIfAny();
+            }
+        }
         if (owner_->hover_tooltip_cb_) {
             owner_->hover_tooltip_cb_({});
         }
@@ -711,29 +518,31 @@ public:
                 win_bounds.top + DipToPhysical(cell_dip.top, dpi),
                 DipToPhysical(cell_dip.Width(), dpi),
                 DipToPhysical(cell_dip.Height(), dpi));
-            owner_->BeginTrayIconInvocation(
-                clicked_entry, event.button, /*is_double_click=*/false);
+            const uint64_t now_ms = ::GetTickCount64();
+            owner_->last_clicked_tick_ms_ = now_ms;
+            owner_->last_tray_click_tick_ms_ = now_ms;
+            owner_->outside_mouse_was_down_ = true;
 
             if (owner_->hover_tooltip_cb_) {
                 owner_->hover_tooltip_cb_({});
             }
 
-            // LiteShell runs in the UIAccess Z-band (ZBID_UIACCESS), which sits above all
-            // standard desktop topmost menus (#32768 / WPF / Qt / Electron). Demote to
-            // HWND_NOTOPMOST while invoking so third-party tray menus appear above the flyout;
-            // kTimerIdOutsideWatch restores HWND_TOPMOST as soon as the menu closes.
-            owner_->SetZOrder(HWND_NOTOPMOST);
-            owner_->z_order_demoted_ = true;
-
-            if (event.button == ui::MouseButton::Left) {
-                os::TrayProtocolParser::DispatchMouseCallback(clicked_entry, WM_LBUTTONDOWN, pt);
-                os::TrayProtocolParser::DispatchMouseCallback(clicked_entry, WM_LBUTTONUP, pt);
-            } else if (event.button == ui::MouseButton::Right) {
-                os::TrayProtocolParser::DispatchMouseCallback(clicked_entry, WM_RBUTTONDOWN, pt);
-                os::TrayProtocolParser::DispatchMouseCallback(clicked_entry, WM_RBUTTONUP, pt);
-            } else if (event.button == ui::MouseButton::Middle) {
-                os::TrayProtocolParser::DispatchMouseCallback(clicked_entry, WM_MBUTTONDOWN, pt);
-                os::TrayProtocolParser::DispatchMouseCallback(clicked_entry, WM_MBUTTONUP, pt);
+            if (owner_->tray_icon_invoke_cb_) {
+                owner_->tray_icon_invoke_cb_(
+                    clicked_entry, event.button, /*is_double_click=*/false, pt);
+            } else {
+                owner_->SetZOrder(HWND_NOTOPMOST);
+                owner_->z_order_demoted_ = true;
+                if (event.button == ui::MouseButton::Left) {
+                    os::TrayProtocolParser::DispatchMouseCallback(clicked_entry, WM_LBUTTONDOWN, pt);
+                    os::TrayProtocolParser::DispatchMouseCallback(clicked_entry, WM_LBUTTONUP, pt);
+                } else if (event.button == ui::MouseButton::Right) {
+                    os::TrayProtocolParser::DispatchMouseCallback(clicked_entry, WM_RBUTTONDOWN, pt);
+                    os::TrayProtocolParser::DispatchMouseCallback(clicked_entry, WM_RBUTTONUP, pt);
+                } else if (event.button == ui::MouseButton::Middle) {
+                    os::TrayProtocolParser::DispatchMouseCallback(clicked_entry, WM_MBUTTONDOWN, pt);
+                    os::TrayProtocolParser::DispatchMouseCallback(clicked_entry, WM_MBUTTONUP, pt);
+                }
             }
         }
         event.handled = true;
@@ -776,27 +585,32 @@ public:
                 win_bounds.top + DipToPhysical(cell_dip.top, dpi),
                 DipToPhysical(cell_dip.Width(), dpi),
                 DipToPhysical(cell_dip.Height(), dpi));
-            const UINT msg = (event.button == ui::MouseButton::Right)
-                                 ? WM_RBUTTONDBLCLK
-                                 : WM_LBUTTONDBLCLK;
-            owner_->BeginTrayIconInvocation(
-                clicked_entry, event.button, /*is_double_click=*/true);
+            const uint64_t now_ms = ::GetTickCount64();
+            owner_->last_clicked_tick_ms_ = now_ms;
+            owner_->last_tray_click_tick_ms_ = now_ms;
+            owner_->outside_mouse_was_down_ = true;
             if (owner_->hover_tooltip_cb_) {
                 owner_->hover_tooltip_cb_({});
             }
-            if (clicked_entry.hwnd != nullptr && ::IsWindow(clicked_entry.hwnd)) {
-                DWORD target_pid = 0;
-                ::GetWindowThreadProcessId(clicked_entry.hwnd, &target_pid);
-                if (target_pid != 0) {
-                    (void)::AllowSetForegroundWindow(target_pid);
+            const PointI pt{screen_pt.x, screen_pt.y};
+            if (owner_->tray_icon_invoke_cb_) {
+                owner_->tray_icon_invoke_cb_(
+                    clicked_entry, event.button, /*is_double_click=*/true, pt);
+            } else {
+                const UINT msg = (event.button == ui::MouseButton::Right)
+                                     ? WM_RBUTTONDBLCLK
+                                     : WM_LBUTTONDBLCLK;
+                if (clicked_entry.hwnd != nullptr && ::IsWindow(clicked_entry.hwnd)) {
+                    DWORD target_pid = 0;
+                    ::GetWindowThreadProcessId(clicked_entry.hwnd, &target_pid);
+                    if (target_pid != 0) {
+                        (void)::AllowSetForegroundWindow(target_pid);
+                    }
                 }
+                owner_->SetZOrder(HWND_NOTOPMOST);
+                owner_->z_order_demoted_ = true;
+                os::TrayProtocolParser::DispatchMouseCallback(clicked_entry, msg, pt);
             }
-            owner_->SetZOrder(HWND_NOTOPMOST);
-            owner_->z_order_demoted_ = true;
-            os::TrayProtocolParser::DispatchMouseCallback(
-                clicked_entry,
-                msg,
-                PointI{screen_pt.x, screen_pt.y});
         }
         event.handled = true;
     }
@@ -865,10 +679,12 @@ TrayOverflowFlyout::~TrayOverflowFlyout() noexcept {
 bool TrayOverflowFlyout::Initialize(
     const ShellHostContext& ctx,
     os::TrayProtocolParser* tray_parser,
-    PinnedTrayStateStore* pinned_store) {
+    PinnedTrayStateStore* pinned_store,
+    TrayPopupSessionTracker* session_tracker) {
     ctx_ = ctx;
     tray_parser_ = tray_parser;
     pinned_store_ = pinned_store;
+    session_tracker_ = session_tracker;
     widget_host_.SetInternalTooltipEnabled(false);
 
     if (ctx_.eventBus) {
@@ -986,7 +802,6 @@ void TrayOverflowFlyout::ShowFlyout(const RectI& chevron_screen_rect, HMONITOR m
     ApplyThemeAndMaterial();
 
     is_open_ = true;
-    ResetInvocationTracking();
     outside_mouse_was_down_ =
         ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
         ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
@@ -995,7 +810,6 @@ void TrayOverflowFlyout::ShowFlyout(const RectI& chevron_screen_rect, HMONITOR m
     Show(SW_SHOWNOACTIVATE);
     SetZOrder(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     z_order_demoted_ = false;
-    saw_menu_since_invoke_ = false;
     ::SetTimer(GetHwnd(), kTimerIdOutsideWatch, 60, nullptr);
 
     if (visibility_changed_cb_) {
@@ -1015,7 +829,6 @@ void TrayOverflowFlyout::HideFlyout() noexcept {
     if (grid_widget_) {
         grid_widget_->ResetScrollbar();
     }
-    ResetInvocationTracking();
 
     if (hover_tooltip_cb_) {
         hover_tooltip_cb_({});
@@ -1036,7 +849,9 @@ void TrayOverflowFlyout::HideFlyout() noexcept {
         }
     }
     z_order_demoted_ = false;
-    saw_menu_since_invoke_ = false;
+    if (session_tracker_ != nullptr && session_tracker_->IsPostMenuLaunchWatch()) {
+        session_tracker_->Reset();
+    }
     surface_.SuspendSurfaceResources();
     pending_throttled_refresh_ = false;
 
@@ -1424,274 +1239,58 @@ void TrayOverflowFlyout::PaintFlyoutFrame() {
     }
 }
 
-void TrayOverflowFlyout::BeginTrayIconInvocation(
-    const os::TrayIconEntry& entry,
-    ui::MouseButton button,
-    bool is_double_click) {
-    const uint64_t now_ms = ::GetTickCount64();
-    const uint64_t dblclk_window_ms =
-        static_cast<uint64_t>(::GetDoubleClickTime()) + 120;
-    const bool same_icon_followup =
-        invocation_active_ &&
-        last_invoked_tray_hwnd_ == entry.hwnd &&
-        last_invoked_tick_ms_ != 0 &&
-        (now_ms - last_invoked_tick_ms_ <= dblclk_window_ms);
-
-    if (!same_icon_followup) {
-        pre_invoke_fg_hwnd_ = ::GetForegroundWindow();
-        pre_invoke_visible_hwnds_.clear();
-        pre_invoke_visible_hwnds_.reserve(48);
-        ::EnumWindows(
-            [](HWND hwnd, LPARAM lparam) -> BOOL {
-                if (!::IsWindowVisible(hwnd) || ::IsIconic(hwnd) ||
-                    os::ShellHooks::IsWindowCloaked(hwnd)) {
-                    return TRUE;
-                }
-                auto* vec = reinterpret_cast<std::vector<HWND>*>(lparam);
-                vec->push_back(hwnd);
-                return TRUE;
-            },
-            reinterpret_cast<LPARAM>(&pre_invoke_visible_hwnds_));
-
-        invoked_pid_ = 0;
-        if (entry.hwnd != nullptr && ::IsWindow(entry.hwnd)) {
-            ::GetWindowThreadProcessId(entry.hwnd, &invoked_pid_);
-        }
-        invoked_parent_pid_ =
-            (invoked_pid_ != 0) ? QueryParentProcessId(invoked_pid_) : 0;
-        std::wstring exe_src = entry.exe_path;
-        if (exe_src.empty() && invoked_pid_ != 0) {
-            exe_src = QueryProcessExePath(invoked_pid_);
-        }
-        invoked_exe_dir_ = ExtractAppInstallDirLower(exe_src);
-        related_pid_cache_.clear();
-        if (invoked_pid_ != 0) {
-            related_pid_cache_.emplace(invoked_pid_, true);
-        }
-        latched_popup_hwnd_ = nullptr;
-        saw_menu_since_invoke_ = false;
-        menu_cancelled_ = false;
-    }
-
-    last_clicked_tick_ms_ = now_ms;
-    last_tray_click_tick_ms_ = now_ms;
-    last_invoked_tray_hwnd_ = entry.hwnd;
-    last_invoked_tick_ms_ = now_ms;
-    last_invocation_activity_ms_ = now_ms;
-    outside_mouse_was_down_ = true;
-    invocation_active_ = true;
-    invoked_is_right_click_ = (button == ui::MouseButton::Right);
-    invoked_is_double_click_ = is_double_click;
-}
-
-void TrayOverflowFlyout::ResetInvocationTracking() noexcept {
-    invocation_active_ = false;
-    invoked_is_right_click_ = false;
-    invoked_is_double_click_ = false;
-    menu_cancelled_ = false;
-    invoked_pid_ = 0;
-    invoked_parent_pid_ = 0;
-    invoked_exe_dir_.clear();
-    last_invocation_activity_ms_ = 0;
-    pre_invoke_fg_hwnd_ = nullptr;
-    latched_popup_hwnd_ = nullptr;
-    pre_invoke_visible_hwnds_.clear();
-    related_pid_cache_.clear();
-}
-
-bool TrayOverflowFlyout::WasVisibleUnminimizedBeforeInvoke(HWND hwnd) const noexcept {
-    if (hwnd == nullptr) {
-        return false;
-    }
-    return std::find(
-               pre_invoke_visible_hwnds_.begin(),
-               pre_invoke_visible_hwnds_.end(),
-               hwnd) != pre_invoke_visible_hwnds_.end();
-}
-
-bool TrayOverflowFlyout::IsRelatedToInvokedTrayApp(DWORD pid) const {
-    if (pid == 0 || invoked_pid_ == 0) {
-        return false;
-    }
-    if (pid == invoked_pid_) {
-        return true;
-    }
-    if (invoked_parent_pid_ != 0 && pid == invoked_parent_pid_) {
-        return true;
-    }
-    if (auto it = related_pid_cache_.find(pid); it != related_pid_cache_.end()) {
-        return it->second;
-    }
-
-    bool related = false;
-    if (QueryParentProcessId(pid) == invoked_pid_) {
-        related = true;
-    } else if (!invoked_exe_dir_.empty()) {
-        const std::wstring cand_exe = NormalizePathLower(QueryProcessExePath(pid));
-        if (cand_exe.size() > invoked_exe_dir_.size() &&
-            cand_exe.compare(0, invoked_exe_dir_.size(), invoked_exe_dir_) == 0) {
-            related = true;
-        }
-    }
-
-    if (related_pid_cache_.size() < 64) {
-        related_pid_cache_.emplace(pid, related);
-    }
-    return related;
-}
-
-bool TrayOverflowFlyout::IsActiveInvocationPopupWindow(
-    HWND hwnd,
-    RECT* out_rc) const {
-    if (hwnd == nullptr || (last_invoked_tray_hwnd_ == nullptr && invoked_pid_ == 0)) {
-        return false;
-    }
-    if (!IsCandidateTrayPopupWindow(hwnd, last_invoked_tray_hwnd_, out_rc)) {
-        return false;
-    }
-
-    const HWND fg_hwnd = ::GetForegroundWindow();
-    // Ignore pre-existing passive desktop floating widgets (e.g. speed meters / pinned images)
-    // unless clicking the tray icon explicitly shifted foreground to that popup.
-    if (WasVisibleUnminimizedBeforeInvoke(hwnd) &&
-        (hwnd != fg_hwnd || hwnd == pre_invoke_fg_hwnd_)) {
-        return false;
-    }
-
-    if (hwnd == latched_popup_hwnd_) {
-        return true;
-    }
-
-    DWORD pid = 0;
-    ::GetWindowThreadProcessId(hwnd, &pid);
-    if (IsRelatedToInvokedTrayApp(pid)) {
-        return true;
-    }
-
-    if (hwnd == fg_hwnd && hwnd != pre_invoke_fg_hwnd_ &&
-        last_invoked_tick_ms_ != 0 &&
-        (::GetTickCount64() - last_invoked_tick_ms_ <= 1500)) {
-        latched_popup_hwnd_ = hwnd;
-        return true;
-    }
-
-    return false;
+bool TrayOverflowFlyout::IsOverflowInvocationActive() const noexcept {
+    return session_tracker_ != nullptr &&
+           session_tracker_->IsActive() &&
+           session_tracker_->GetOrigin() == TrayInvocationOrigin::OverflowFlyout;
 }
 
 void TrayOverflowFlyout::DemoteBehindActiveTrayPopups() noexcept {
     if (!IsValid() || !is_open_) {
         return;
     }
-    saw_menu_since_invoke_ = true;
-    const bool has_topmost =
-        (::GetWindowLongPtrW(GetHwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-    if (!z_order_demoted_ || has_topmost) {
-        SetZOrder(HWND_NOTOPMOST);
-        z_order_demoted_ = true;
-    }
-
-    const RectI flyout_bounds = GetWindowBounds();
-    const RECT flyout_rc = os::Win32Window::ToWin32Rect(flyout_bounds);
-
-    struct ZOrderCtx {
-        const TrayOverflowFlyout* self = nullptr;
-        HWND flyout_hwnd = nullptr;
-        RECT flyout_rc{};
-        bool seen_flyout = false;
-        HWND lowest_occluded_popup = nullptr;
-    } zctx{this, GetHwnd(), flyout_rc, false, nullptr};
-
-    ::EnumWindows(
-        [](HWND hwnd, LPARAM lparam) -> BOOL {
-            auto* c = reinterpret_cast<ZOrderCtx*>(lparam);
-            if (hwnd == c->flyout_hwnd) {
-                c->seen_flyout = true;
-                return TRUE;
-            }
-            if (!c->seen_flyout || !::IsWindowVisible(hwnd)) {
-                return TRUE;
-            }
-            RECT rc{};
-            bool is_popup = false;
-            wchar_t cls_buf[32]{};
-            if (::GetClassNameW(hwnd, cls_buf, static_cast<int>(std::size(cls_buf))) > 0 &&
-                std::wcscmp(cls_buf, L"#32768") == 0) {
-                is_popup = (::GetWindowRect(hwnd, &rc) != FALSE);
-            } else {
-                is_popup = c->self->IsActiveInvocationPopupWindow(hwnd, &rc);
-            }
-            if (!is_popup) {
-                return TRUE;
-            }
-            RECT overlap{};
-            if (::IntersectRect(&overlap, &c->flyout_rc, &rc)) {
-                c->lowest_occluded_popup = hwnd;
-            }
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&zctx));
-
-    if (zctx.lowest_occluded_popup != nullptr) {
-        ::SetWindowPos(
-            GetHwnd(),
-            zctx.lowest_occluded_popup,
-            0,
-            0,
-            0,
-            0,
+    z_order_demoted_ = true;
+    if (session_tracker_ != nullptr) {
+        session_tracker_->DemoteWindowBehindActivePopups(GetHwnd());
+    } else {
+        SetZOrder(
+            HWND_NOTOPMOST,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
     }
 }
 
-bool TrayOverflowFlyout::ShouldDismissForAppWindow(
-    HWND hwnd,
-    bool from_activation) const {
-    if (!invocation_active_ || !IsOpenedAppOrDialogWindow(hwnd, GetHwnd())) {
-        return false;
+void TrayOverflowFlyout::RestoreTopmostAfterTraySession() noexcept {
+    if (!IsValid() || !is_open_) {
+        z_order_demoted_ = false;
+        return;
     }
-
-    if (!WasVisibleUnminimizedBeforeInvoke(hwnd)) {
-        return true;
+    const bool lost_topmost =
+        (::GetWindowLongPtrW(GetHwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
+    if (z_order_demoted_ || lost_topmost) {
+        SetZOrder(
+            HWND_TOPMOST,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+        z_order_demoted_ = false;
     }
-
-    if (!from_activation && hwnd != ::GetForegroundWindow()) {
-        return false;
-    }
-
-    if (hwnd != pre_invoke_fg_hwnd_) {
-        if (invoked_is_right_click_ && hwnd == last_invoked_tray_hwnd_) {
-            const bool within_pre_menu =
-                !saw_menu_since_invoke_ &&
-                last_invoked_tick_ms_ != 0 &&
-                (::GetTickCount64() - last_invoked_tick_ms_ < 600);
-            if (within_pre_menu || IsTrayPopupMenuActive() || menu_cancelled_) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    if (invoked_is_double_click_ && !saw_menu_since_invoke_ && !IsTrayPopupMenuActive()) {
-        DWORD pid = 0;
-        ::GetWindowThreadProcessId(hwnd, &pid);
-        if (IsRelatedToInvokedTrayApp(pid)) {
-            return true;
-        }
-    }
-
-    return false;
 }
 
 void TrayOverflowFlyout::OnShellWindowEvent(const os::ShellWindowEvent& ev) {
-    if (!is_open_ || !invocation_active_ || is_dragging_icon_ || external_unpin_highlight_) {
+    if (!is_open_ || !IsOverflowInvocationActive() || is_dragging_icon_ || external_unpin_highlight_) {
         return;
     }
 
     const uint64_t now_ms = ::GetTickCount64();
-    if (!IsTrayPopupMenuActive() &&
-        last_invocation_activity_ms_ != 0 &&
-        (now_ms - last_invocation_activity_ms_ > 5000)) {
-        ResetInvocationTracking();
+    if (session_tracker_->IsPostMenuLaunchWatchExpired(now_ms)) {
+        session_tracker_->Reset();
+        return;
+    }
+
+    const bool yielding = session_tracker_->IsYielding();
+    const bool menu_active = IsTrayPopupMenuActive();
+    if (yielding && !menu_active &&
+        session_tracker_->GetLastActivityMs() != 0 &&
+        (now_ms - session_tracker_->GetLastActivityMs() >
+         TrayPopupSessionTracker::kIdleActivityTimeoutMs)) {
         return;
     }
 
@@ -1700,23 +1299,29 @@ void TrayOverflowFlyout::OnShellWindowEvent(const os::ShellWindowEvent& ev) {
         case os::ShellWindowEventType::WindowShown:
         case os::ShellWindowEventType::WindowUncloaked:
         case os::ShellWindowEventType::WindowMinimizeEnd:
-            if (ev.hwnd != nullptr && IsActiveInvocationPopupWindow(ev.hwnd)) {
-                last_invocation_activity_ms_ = now_ms;
+            if (yielding && ev.hwnd != nullptr &&
+                session_tracker_->IsActiveInvocationPopupWindow(ev.hwnd)) {
+                session_tracker_->MarkPopupOrMenuSeen(now_ms);
                 DemoteBehindActiveTrayPopups();
                 return;
             }
-            if (ShouldDismissForAppWindow(ev.hwnd, /*from_activation=*/false)) {
+            if (!menu_active &&
+                session_tracker_->ShouldTreatAsOpenedAppWindow(
+                    ev.hwnd, /*from_activation=*/false, GetHwnd())) {
                 HideFlyout();
             }
             break;
 
         case os::ShellWindowEventType::WindowActivated:
-            if (ev.hwnd != nullptr && IsActiveInvocationPopupWindow(ev.hwnd)) {
-                last_invocation_activity_ms_ = now_ms;
+            if (yielding && ev.hwnd != nullptr &&
+                session_tracker_->IsActiveInvocationPopupWindow(ev.hwnd)) {
+                session_tracker_->MarkPopupOrMenuSeen(now_ms);
                 DemoteBehindActiveTrayPopups();
                 return;
             }
-            if (ShouldDismissForAppWindow(ev.hwnd, /*from_activation=*/true)) {
+            if (!menu_active &&
+                session_tracker_->ShouldTreatAsOpenedAppWindow(
+                    ev.hwnd, /*from_activation=*/true, GetHwnd())) {
                 HideFlyout();
             }
             break;
@@ -1727,100 +1332,17 @@ void TrayOverflowFlyout::OnShellWindowEvent(const os::ShellWindowEvent& ev) {
 }
 
 bool TrayOverflowFlyout::IsTrayPopupMenuActive() const noexcept {
-    if (last_invoked_tray_hwnd_ != nullptr &&
-        ui::PopupMenuWindow::IsSharedMenuOpenForOwner(last_invoked_tray_hwnd_)) {
-        return true;
+    if (session_tracker_ != nullptr) {
+        return session_tracker_->IsTrayMenuOrPopupActive();
     }
-
-    if (HWND menu_hwnd = ::FindWindowW(L"#32768", nullptr);
-        menu_hwnd != nullptr && ::IsWindowVisible(menu_hwnd)) {
-        return true;
-    }
-
-    auto is_thread_in_menu_mode = [](DWORD tid) noexcept -> bool {
-        if (tid == 0) {
-            return false;
-        }
-        GUITHREADINFO gti{};
-        gti.cbSize = sizeof(gti);
-        if (::GetGUIThreadInfo(tid, &gti)) {
-            if ((gti.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)) != 0 ||
-                gti.hwndMenuOwner != nullptr) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    const HWND fg_hwnd = ::GetForegroundWindow();
-    if (fg_hwnd != nullptr &&
-        is_thread_in_menu_mode(::GetWindowThreadProcessId(fg_hwnd, nullptr))) {
-        return true;
-    }
-
-    if (last_invoked_tray_hwnd_ != nullptr && ::IsWindow(last_invoked_tray_hwnd_)) {
-        const DWORD invoked_tid =
-            ::GetWindowThreadProcessId(last_invoked_tray_hwnd_, nullptr);
-        if (is_thread_in_menu_mode(invoked_tid)) {
-            return true;
-        }
-    }
-
-    if (fg_hwnd != nullptr && IsActiveInvocationPopupWindow(fg_hwnd)) {
-        return true;
-    }
-
-    if (last_invoked_tray_hwnd_ != nullptr || invoked_pid_ != 0) {
-        struct EnumCtx {
-            const TrayOverflowFlyout* self = nullptr;
-            bool found = false;
-        } ctx{this, false};
-
-        ::EnumWindows(
-            [](HWND hwnd, LPARAM lparam) -> BOOL {
-                auto* c = reinterpret_cast<EnumCtx*>(lparam);
-                if (!::IsWindowVisible(hwnd)) {
-                    return TRUE;
-                }
-                if (c->self->IsActiveInvocationPopupWindow(hwnd)) {
-                    c->found = true;
-                    return FALSE;
-                }
-                return TRUE;
-            },
-            reinterpret_cast<LPARAM>(&ctx));
-
-        if (ctx.found) {
-            return true;
-        }
-    }
-    return false;
+    return TrayPopupSessionTracker::IsNativePopupMenuVisible();
 }
 
 bool TrayOverflowFlyout::IsPointInsideActiveTrayMenu(PointI screen_pt) const noexcept {
-    if (last_invoked_tray_hwnd_ != nullptr &&
-        ui::PopupMenuWindow::IsSharedMenuOpenForOwner(last_invoked_tray_hwnd_) &&
-        ui::PopupMenuWindow::Shared().GetWindowBounds().Contains(screen_pt)) {
-        return true;
+    if (session_tracker_ != nullptr) {
+        return session_tracker_->IsPointInsideActiveTrayMenu(screen_pt);
     }
-
-    const POINT pt{screen_pt.x, screen_pt.y};
-    HWND hit_hwnd = ::WindowFromPoint(pt);
-    if (hit_hwnd == nullptr) {
-        return false;
-    }
-
-    for (HWND cur = hit_hwnd; cur != nullptr; cur = ::GetParent(cur)) {
-        wchar_t cls_buf[64]{};
-        if (::GetClassNameW(cur, cls_buf, static_cast<int>(std::size(cls_buf))) > 0 &&
-            std::wcscmp(cls_buf, L"#32768") == 0) {
-            return true;
-        }
-    }
-
-    const HWND root_hwnd = ::GetAncestor(hit_hwnd, GA_ROOT);
-    const HWND check_hwnd = (root_hwnd != nullptr) ? root_hwnd : hit_hwnd;
-    return IsActiveInvocationPopupWindow(check_hwnd);
+    return false;
 }
 
 std::optional<LRESULT> TrayOverflowFlyout::HandleMessage(
@@ -1876,49 +1398,54 @@ std::optional<LRESULT> TrayOverflowFlyout::HandleMessage(
             ::GetCursorPos(&pt);
             const PointI spt{pt.x, pt.y};
             const uint64_t now_ms = ::GetTickCount64();
+            const uint64_t invoked_tick =
+                (session_tracker_ != nullptr && session_tracker_->IsActive())
+                    ? session_tracker_->GetInvokedTickMs()
+                    : last_tray_click_tick_ms_;
             const bool within_invoke_grace =
-                (last_invoked_tick_ms_ != 0 && (now_ms - last_invoked_tick_ms_ < 600));
-            const bool within_demote_grace =
-                (last_invoked_tick_ms_ != 0 && (now_ms - last_invoked_tick_ms_ < 800));
+                (invoked_tick != 0 && (now_ms - invoked_tick < 600));
+            if (session_tracker_ != nullptr &&
+                session_tracker_->IsPostMenuLaunchWatchExpired(now_ms)) {
+                session_tracker_->Reset();
+            }
+
+            const bool overflow_invocation_active = IsOverflowInvocationActive();
             const bool menu_active = IsTrayPopupMenuActive();
             const bool esc_down = (::GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
 
-            if (esc_down && menu_active) {
-                menu_cancelled_ = true;
+            if (esc_down && menu_active && session_tracker_ != nullptr) {
+                session_tracker_->MarkMenuCancelled();
             }
 
-            if (invocation_active_) {
-                if (menu_active) {
-                    last_invocation_activity_ms_ = now_ms;
-                } else if (last_invocation_activity_ms_ != 0 &&
-                           (now_ms - last_invocation_activity_ms_ > 5000)) {
-                    ResetInvocationTracking();
+            if (overflow_invocation_active) {
+                if (menu_active && session_tracker_->IsYielding()) {
+                    session_tracker_->MarkPopupOrMenuSeen(now_ms);
                 }
-            }
 
-            if (invocation_active_) {
                 const HWND fg_hwnd = ::GetForegroundWindow();
-                if (fg_hwnd != nullptr &&
-                    ShouldDismissForAppWindow(fg_hwnd, /*from_activation=*/true)) {
+                if (!menu_active && fg_hwnd != nullptr &&
+                    session_tracker_->ShouldTreatAsOpenedAppWindow(
+                        fg_hwnd, /*from_activation=*/true, GetHwnd())) {
                     HideFlyout();
                     return 0;
                 }
 
                 if (!menu_active) {
                     struct NewAppWndCtx {
-                        const TrayOverflowFlyout* self = nullptr;
+                        const TrayPopupSessionTracker* tracker = nullptr;
+                        HWND self_hwnd = nullptr;
                         bool should_dismiss = false;
-                    } app_ctx{this, false};
+                    } app_ctx{session_tracker_, GetHwnd(), false};
 
                     ::EnumWindows(
                         [](HWND hwnd, LPARAM lp) -> BOOL {
                             auto* c = reinterpret_cast<NewAppWndCtx*>(lp);
                             if (!::IsWindowVisible(hwnd) || ::IsIconic(hwnd) ||
-                                c->self->WasVisibleUnminimizedBeforeInvoke(hwnd)) {
+                                c->tracker->WasVisibleUnminimizedBeforeInvoke(hwnd)) {
                                 return TRUE;
                             }
-                            if (c->self->ShouldDismissForAppWindow(
-                                    hwnd, /*from_activation=*/false)) {
+                            if (c->tracker->ShouldTreatAsOpenedAppWindow(
+                                    hwnd, /*from_activation=*/false, c->self_hwnd)) {
                                 c->should_dismiss = true;
                                 return FALSE;
                             }
@@ -1933,15 +1460,10 @@ std::optional<LRESULT> TrayOverflowFlyout::HandleMessage(
                 }
             }
 
-            if (menu_active) {
+            if (menu_active && session_tracker_ != nullptr && session_tracker_->IsYielding()) {
                 DemoteBehindActiveTrayPopups();
-            } else if (saw_menu_since_invoke_ || !within_demote_grace) {
-                const bool lost_topmost =
-                    (::GetWindowLongPtrW(GetHwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
-                if (z_order_demoted_ || lost_topmost) {
-                    SetZOrder(HWND_TOPMOST);
-                    z_order_demoted_ = false;
-                }
+            } else if (session_tracker_ == nullptr || !session_tracker_->IsYielding()) {
+                RestoreTopmostAfterTraySession();
             }
 
             if (esc_down && !menu_active) {
@@ -1958,8 +1480,8 @@ std::optional<LRESULT> TrayOverflowFlyout::HandleMessage(
 
             if (just_pressed) {
                 if (menu_active && !IsPointInsideActiveTrayMenu(spt) &&
-                    !GetWindowBounds().Contains(spt)) {
-                    menu_cancelled_ = true;
+                    !GetWindowBounds().Contains(spt) && session_tracker_ != nullptr) {
+                    session_tracker_->MarkMenuCancelled();
                 }
                 if (!menu_active &&
                     !within_invoke_grace &&

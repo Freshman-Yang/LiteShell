@@ -28,6 +28,9 @@ public:
 
     using GeometryChangedCallback = std::function<void()>;
     using HoverTooltipCallback = std::function<void(const TaskbarHoverTooltipTarget& target)>;
+    using TrayPopupActiveQueryCallback = std::function<bool()>;
+    using TrayYieldTickCallback = std::function<void()>;
+    using NonTrayInteractionCallback = std::function<void()>;
 
     struct PinOpenStateInputs {
         os::TaskbarVisibilityMode visibility_mode = os::TaskbarVisibilityMode::AlwaysVisible;
@@ -146,6 +149,17 @@ public:
     void ScheduleDebouncedImeProbes() noexcept;
     void SetAssociatedFlyoutHovered(bool hovered);
     void SetTrayDragActive(bool active);
+    void SetTrayZOrderYielded(bool yielded) noexcept;
+    [[nodiscard]] bool IsTrayZOrderYielded() const noexcept { return tray_z_order_yielded_; }
+    void SetTrayPopupActiveQueryCallback(TrayPopupActiveQueryCallback cb) {
+        tray_popup_active_query_cb_ = std::move(cb);
+    }
+    void SetTrayYieldTickCallback(TrayYieldTickCallback cb) {
+        tray_yield_tick_cb_ = std::move(cb);
+    }
+    void SetNonTrayInteractionCallback(NonTrayInteractionCallback cb) {
+        non_tray_interaction_cb_ = std::move(cb);
+    }
     void SetHoverTooltipCallback(HoverTooltipCallback cb);
     void SetBlankAreaContextMenuCallback(BlankAreaContextMenuCallback cb) {
         blank_context_menu_cb_ = std::move(cb);
@@ -202,6 +216,9 @@ private:
     BlankAreaContextMenuCallback blank_context_menu_cb_;
     GeometryChangedCallback geometry_changed_cb_;
     HoverTooltipCallback hover_tooltip_cb_;
+    TrayPopupActiveQueryCallback tray_popup_active_query_cb_;
+    TrayYieldTickCallback tray_yield_tick_cb_;
+    NonTrayInteractionCallback non_tray_interaction_cb_;
 
     os::TaskbarVisibilityMode visibility_mode_ = os::TaskbarVisibilityMode::AlwaysVisible;
     bool center_aligned_ = true;
@@ -227,6 +244,8 @@ private:
     bool is_tray_dragging_ = false;
     bool is_collapse_timer_armed_ = false;
     bool edge_poll_timer_running_ = false;
+    bool tray_z_order_yielded_ = false;
+    bool tray_yield_timer_running_ = false;
     uint32_t active_flyout_mask_ = 0;
     events::OcclusionState occlusion_state_ = events::OcclusionState::Normal;
     HPOWERNOTIFY power_notify_handle_ = nullptr;

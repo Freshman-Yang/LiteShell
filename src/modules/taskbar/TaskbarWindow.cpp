@@ -17,9 +17,11 @@ constexpr UINT_PTR kTimerIdClockMinuteAlign = 0x3003;
 constexpr UINT_PTR kTimerIdImeProbeStage1 = 0x3004;
 constexpr UINT_PTR kTimerIdImeProbeStage2 = 0x3005;
 constexpr UINT_PTR kTimerIdAutoHideEdgePoll = 0x3006;
+constexpr UINT_PTR kTimerIdTrayYieldWatch = 0x3007;
 constexpr UINT kImeProbeDelayStage1Ms = 60;
 constexpr UINT kImeProbeDelayStage2Ms = 180;
 constexpr UINT kAutoHideEdgePollIntervalMs = 65;
+constexpr UINT kTrayYieldWatchIntervalMs = 60;
 constexpr UINT kFrameTickNormalMs = 16;
 constexpr UINT kFrameTickPowerSaverIndeterminateMs = 100;
 constexpr uint64_t kTaskbarExpandAnimTag = 0x7A5BB001ULL;
@@ -122,6 +124,9 @@ public:
     void OnMouseDown(ui::MouseEvent& event) override {
         if (!owner_) {
             return;
+        }
+        if (owner_->non_tray_interaction_cb_) {
+            owner_->non_tray_interaction_cb_();
         }
         if (owner_->ctx_.eventBus) {
             owner_->ctx_.eventBus->Publish(
@@ -489,6 +494,9 @@ void TaskbarWindow::Shutdown() noexcept {
     blank_context_menu_cb_ = nullptr;
     geometry_changed_cb_ = nullptr;
     hover_tooltip_cb_ = nullptr;
+    tray_popup_active_query_cb_ = nullptr;
+    tray_yield_tick_cb_ = nullptr;
+    non_tray_interaction_cb_ = nullptr;
 
     if (ctx_.inputHook && GetHwnd() != nullptr) {
         ctx_.inputHook->ClearImeToggleObserverWindow(GetHwnd());
@@ -506,11 +514,14 @@ void TaskbarWindow::Shutdown() noexcept {
         ::KillTimer(GetHwnd(), kTimerIdImeProbeStage1);
         ::KillTimer(GetHwnd(), kTimerIdImeProbeStage2);
         ::KillTimer(GetHwnd(), kTimerIdAutoHideEdgePoll);
+        ::KillTimer(GetHwnd(), kTimerIdTrayYieldWatch);
         ::RevokeDragDrop(GetHwnd());
     }
     frame_timer_running_ = false;
     frame_timer_interval_ms_ = 0u;
     edge_poll_timer_running_ = false;
+    tray_z_order_yielded_ = false;
+    tray_yield_timer_running_ = false;
 
     if (ole_drop_target_) {
         static_cast<TaskbarDropTarget*>(ole_drop_target_.Get())->DetachOwner();
@@ -856,6 +867,10 @@ void TaskbarWindow::OnFlyoutVisibilityChanged(const events::FlyoutVisibilityChan
         status_strip_->NotifyFlyoutVisibilityChanged(ev.source, ev.isVisible && matches_monitor);
     }
 
+    if (ev.isVisible && ev.source != events::FlyoutKind::TrayOverflow && non_tray_interaction_cb_) {
+        non_tray_interaction_cb_();
+    }
+
     if (!ShouldFlyoutPinOpenTaskbar(ev.source)) {
         return;
     }
@@ -897,6 +912,14 @@ void TaskbarWindow::OnMonitorOcclusionChanged(events::OcclusionState state) {
             ::KillTimer(GetHwnd(), kTimerIdClockMinuteAlign);
             ::KillTimer(GetHwnd(), kTimerIdImeProbeStage1);
             ::KillTimer(GetHwnd(), kTimerIdImeProbeStage2);
+            if (tray_z_order_yielded_ || tray_yield_timer_running_) {
+                ::KillTimer(GetHwnd(), kTimerIdTrayYieldWatch);
+                tray_yield_timer_running_ = false;
+                tray_z_order_yielded_ = false;
+                if (non_tray_interaction_cb_) {
+                    non_tray_interaction_cb_();
+                }
+            }
             SyncAutoHideEdgePollTimer();
             StartOrStopFrameTimer();
             Hide();
@@ -959,7 +982,9 @@ void TaskbarWindow::OnAutoHideEdgePollTick() {
     if (at_bottom_edge) {
         const bool lbutton_down = ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
         if (!lbutton_down || is_ole_dragging_ || is_tray_dragging_) {
-            SetZOrder(HWND_TOPMOST);
+            if (!tray_z_order_yielded_) {
+                SetZOrder(HWND_TOPMOST);
+            }
             is_mouse_inside_ = true;
             if (monitor_info_.is_primary && status_strip_) {
                 (void)status_strip_->RefreshImeState();
@@ -995,10 +1020,51 @@ bool TaskbarWindow::IsCursorPhysicallyInsideTaskbar() const noexcept {
     return false;
 }
 
+void TaskbarWindow::SetTrayZOrderYielded(bool yielded) noexcept {
+    if (yielded) {
+        if (!IsValid() || is_fullscreen_retreated_) {
+            return;
+        }
+        const bool was_yielded = tray_z_order_yielded_;
+        tray_z_order_yielded_ = true;
+        const bool has_topmost =
+            (::GetWindowLongPtrW(GetHwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        if (!was_yielded || has_topmost) {
+            SetZOrder(
+                HWND_NOTOPMOST,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+        }
+        if (!tray_yield_timer_running_) {
+            if (::SetTimer(
+                    GetHwnd(), kTimerIdTrayYieldWatch, kTrayYieldWatchIntervalMs, nullptr) != 0) {
+                tray_yield_timer_running_ = true;
+            }
+        }
+        return;
+    }
+
+    const bool was_yielded = tray_z_order_yielded_;
+    tray_z_order_yielded_ = false;
+    if (tray_yield_timer_running_) {
+        if (IsValid()) {
+            ::KillTimer(GetHwnd(), kTimerIdTrayYieldWatch);
+        }
+        tray_yield_timer_running_ = false;
+    }
+    if (was_yielded && IsValid() && !is_fullscreen_retreated_ && IsVisible()) {
+        SetZOrder(
+            HWND_TOPMOST,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+        EvaluatePinOpenStateMachine();
+    }
+}
+
 bool TaskbarWindow::ShouldPinOpen() const noexcept {
     bool tray_popup_menu_active = false;
-    if (HWND menu_hwnd = ::FindWindowW(L"#32768", nullptr);
-        menu_hwnd != nullptr && ::IsWindowVisible(menu_hwnd)) {
+    if (tray_popup_active_query_cb_) {
+        tray_popup_menu_active = tray_popup_active_query_cb_();
+    } else if (HWND menu_hwnd = ::FindWindowW(L"#32768", nullptr);
+               menu_hwnd != nullptr && ::IsWindowVisible(menu_hwnd)) {
         tray_popup_menu_active = true;
     }
 
@@ -1033,9 +1099,10 @@ void TaskbarWindow::EvaluatePinOpenStateMachine() {
 
     if (ShouldPinOpen()) {
         const HWND menu_hwnd = ::FindWindowW(L"#32768", nullptr);
-        const bool native_popup_menu_open =
+        const bool untracked_native_menu_open =
+            !tray_z_order_yielded_ &&
             (menu_hwnd != nullptr && ::IsWindowVisible(menu_hwnd));
-        if (native_popup_menu_open && !is_mouse_inside_) {
+        if (untracked_native_menu_open && !is_mouse_inside_) {
             if (!is_collapse_timer_armed_) {
                 ::SetTimer(GetHwnd(), kTimerIdCollapseDelay, auto_hide_delay_ms_, nullptr);
                 is_collapse_timer_armed_ = true;
@@ -1176,6 +1243,8 @@ void TaskbarWindow::UpdateWindowBoundsForState(bool animate) {
 
     const HWND native_menu_hwnd = ::FindWindowW(L"#32768", nullptr);
     const bool popup_or_tray_menu_busy =
+        tray_z_order_yielded_ ||
+        (tray_popup_active_query_cb_ && tray_popup_active_query_cb_()) ||
         (native_menu_hwnd != nullptr && ::IsWindowVisible(native_menu_hwnd)) ||
         (status_strip_ && (status_strip_->IsChevronExpanded() ||
                            (status_strip_->GetLastTrayClickTickMs() != 0 &&
@@ -1976,6 +2045,14 @@ std::optional<LRESULT> TaskbarWindow::HandleMessage(
             OnAutoHideEdgePollTick();
             return 0;
         }
+        if (wparam == kTimerIdTrayYieldWatch) {
+            if (tray_yield_tick_cb_) {
+                tray_yield_tick_cb_();
+            } else {
+                SetTrayZOrderYielded(false);
+            }
+            return 0;
+        }
         if (wparam == kTimerIdClockMinuteAlign) {
             bool need_full_repaint = false;
             bool clock_text_changed = false;
@@ -2031,6 +2108,14 @@ std::optional<LRESULT> TaskbarWindow::HandleMessage(
                         ::KillTimer(GetHwnd(), kTimerIdClockMinuteAlign);
                         ::KillTimer(GetHwnd(), kTimerIdImeProbeStage1);
                         ::KillTimer(GetHwnd(), kTimerIdImeProbeStage2);
+                        if (tray_z_order_yielded_ || tray_yield_timer_running_) {
+                            ::KillTimer(GetHwnd(), kTimerIdTrayYieldWatch);
+                            tray_yield_timer_running_ = false;
+                            tray_z_order_yielded_ = false;
+                            if (non_tray_interaction_cb_) {
+                                non_tray_interaction_cb_();
+                            }
+                        }
                         SyncAutoHideEdgePollTimer();
                         StartOrStopFrameTimer();
                     } else {
