@@ -23,7 +23,7 @@
 
 - **运行方式**：原生替代 `explorer.exe`，一站式接管桌面、任务栏、开始菜单、文件管理器、快捷控制面板、日历通知与虚拟桌面。
 - **运行环境**：Windows 11 24H2 及以上客户端版（Build 26100+），原生支持 x64 与 ARM64。
-- **技术架构**：C++20 原生实现（Direct2D / D3D11 / DirectComposition），零外部依赖，无需 WebView2、Electron、.NET 或 VC++ 运行库。
+- **技术架构**：C++20 原生实现（Direct2D / D3D11 / DirectComposition），零外部运行时依赖，无需 WebView2、Electron、.NET 或 VC++ 运行库。
 - **内存占用**：开机登录后基础常驻约 **30–50 MB**（专用工作集）；按需加载功能模块，空闲时随系统回收进一步降低。
 - **内置工具**：集成快捷启动器、剪贴板历史、区域截图、屏幕录制与文字提取工具。
 - **守护回退**：内置 Watchdog 崩溃自启守护，支持 TOML 配置自定义、热键一键恢复 `explorer.exe` 及完整卸载。
@@ -99,7 +99,7 @@ powershell -ExecutionPolicy Bypass -File "C:\Program Files\LiteShell\Uninstall.p
 
 - 替换 `explorer.exe` 后，依赖原生 Shell 宿主的系统组件将失效，包括**系统设置**、**Windows 安全中心（Defender）面板**、**微软商店**及**部分 UWP 应用**；其中设置与 Defender 的常用功能已由 **LiteShell 设置面板**接管。
 - 若使用 **Windows 11 自带微软输入法**（拼音 / 五笔），在 LiteShell 运行期间会自动回退至 **Windows 10 兼容模式**，正常退出或卸载后自动恢复。
-- 生产模式部署会在本机安装用于 `uiAccess` 签名的自签名证书，并关闭 `AutoRestartShell`，运行 `Uninstall.ps1` 会自动还原。
+- 生产模式部署会在本机现场生成并安装每机独立的自签名代码签名证书（无共享私钥）用于 `uiAccess`，并关闭 `AutoRestartShell`；运行 `Uninstall.ps1` 会自动还原。
 
 ## 从源码构建
 

@@ -23,7 +23,7 @@
 
 - **Shell Replacement**: Directly replaces `explorer.exe` with a unified desktop, taskbar, Start menu, file manager, Quick Settings, calendar/notifications, and virtual desktops.
 - **Platform**: Windows 11 24H2 or later (Client, Build 26100+), with native x64 and ARM64 builds.
-- **Native Stack**: Built in C++20 with Direct2D / D3D11 / DirectComposition and zero external dependencies—no WebView2, Electron, .NET, or VC++ Redistributable required.
+- **Native Stack**: Built in C++20 with Direct2D / D3D11 / DirectComposition and zero external runtime dependencies—no WebView2, Electron, .NET, or VC++ Redistributable required.
 - **Memory Footprint**: ~**30–50 MB** private working set after login; loads modules on demand and trims lower as Windows reclaims idle memory.
 - **Built-in Tools**: Quick launcher, clipboard history, region snipping, screen recording, and text extractor.
 - **Resilience & Reversibility**: Built-in Watchdog crash recovery, TOML configuration, one-hotkey fallback to `explorer.exe`, and clean uninstallation.
@@ -99,7 +99,7 @@ Add `-KeepUserConfig` to preserve configuration files under `%APPDATA%\LiteShell
 
 - Replacing `explorer.exe` disables Windows components that depend on the Explorer shell host, including **Windows Settings**, the **Windows Security (Defender) UI**, **Microsoft Store**, and **some UWP apps**; common Settings and Defender options are taken over by **LiteShell's Settings panel**.
 - Built-in **Windows 11 Microsoft IME** (Simplified Chinese Pinyin/Wubi) automatically falls back to **Windows 10 compatibility mode** while LiteShell is active, and is restored upon clean exit or uninstallation.
-- Production deployment installs a local self-signed code-signing certificate for `uiAccess` and disables `AutoRestartShell`. All changes are reverted by `Uninstall.ps1`.
+- Production deployment generates and installs a per-machine self-signed code-signing certificate locally for `uiAccess` (no shared private key) and disables `AutoRestartShell`. All changes are reverted by `Uninstall.ps1`.
 
 ## Build from Source
 
