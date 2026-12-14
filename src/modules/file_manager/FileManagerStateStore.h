@@ -74,6 +74,7 @@ struct FileManagerLayoutState {
     float nav_sidebar_width_dip = kDefaultNavSidebarWidthDip;
     bool show_nav_pane = true;
     bool show_command_bar = true;
+    bool show_this_pc_quick_access = true;
     bool preview_pane_open = false;
     float preview_pane_width_dip = kDefaultPreviewPaneWidthDip;
     FileExplorerViewMode view_mode = FileExplorerViewMode::Details;
@@ -181,6 +182,7 @@ public:
     void SetNavSidebarWidthDip(float width_dip);
     void SetShowNavPane(bool show);
     void SetShowCommandBar(bool show);
+    void SetShowThisPcQuickAccess(bool show);
     void SetPreviewPaneOpen(bool open);
     void SetPreviewPaneWidthDip(float width_dip);
     void SetViewMode(FileExplorerViewMode mode);

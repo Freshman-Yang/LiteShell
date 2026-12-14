@@ -148,6 +148,10 @@ public:
     [[nodiscard]] bool IsCommandBarVisible() const noexcept { return show_command_bar_; }
     void SetShowNavPane(bool show);
     [[nodiscard]] bool IsNavPaneVisible() const noexcept { return show_nav_pane_; }
+    void SetShowThisPcQuickAccess(bool show, bool notify_listeners = true);
+    [[nodiscard]] bool IsThisPcQuickAccessVisible() const noexcept {
+        return show_this_pc_quick_access_;
+    }
 
     [[nodiscard]] TabBarController* GetTabBar() const noexcept { return tab_bar_.get(); }
     void SetExternalTabMergePreview(std::optional<ExternalTabMergePreview> preview);
@@ -191,6 +195,9 @@ public:
     }
     void SetOnBlurBudgetStateChanged(BlurBudgetStateChangedCallback cb) {
         on_blur_budget_state_changed_ = std::move(cb);
+    }
+    void SetOnShowThisPcQuickAccessChanged(std::function<void(bool)> cb) {
+        on_show_this_pc_quick_access_changed_ = std::move(cb);
     }
     void UpdateStatusSummaryFromCustomView(const ViewportSelectionSummary& summary) {
         UpdateStatusBarSummary(summary);
@@ -289,6 +296,7 @@ private:
     float preview_pane_width_dip_ = FileManagerLayoutState::kDefaultPreviewPaneWidthDip;
     bool show_nav_pane_ = true;
     bool show_command_bar_ = true;
+    bool show_this_pc_quick_access_ = true;
     bool preview_pane_open_ = false;
     bool last_effective_preview_visible_ = false;
     DWORD last_clipboard_seq_ = 0;
@@ -339,6 +347,7 @@ private:
     CustomViewActionCallback on_custom_view_rename_;
     CustomViewOleDropHitTestCallback on_custom_view_ole_drop_hit_test_;
     BlurBudgetStateChangedCallback on_blur_budget_state_changed_;
+    std::function<void(bool)> on_show_this_pc_quick_access_changed_;
     CustomViewCommandAdapter custom_cmd_adapter_;
 };
 

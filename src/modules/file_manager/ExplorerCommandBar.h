@@ -45,6 +45,7 @@ struct ExplorerCommandBarState {
     bool preview_pane_open = false;
     bool show_command_bar = true;
     bool show_nav_pane = true;
+    bool show_this_pc_quick_access = true;
 
     bool operator==(const ExplorerCommandBarState&) const noexcept = default;
 };
@@ -128,6 +129,9 @@ public:
     void SetOnTogglePreviewPane(BoolToggleCallback cb) { on_toggle_preview_ = std::move(cb); }
     void SetOnToggleCommandBar(BoolToggleCallback cb) { on_toggle_command_bar_ = std::move(cb); }
     void SetOnToggleNavPane(BoolToggleCallback cb) { on_toggle_nav_pane_ = std::move(cb); }
+    void SetOnToggleThisPcQuickAccess(BoolToggleCallback cb) {
+        on_toggle_this_pc_quick_access_ = std::move(cb);
+    }
     void SetOnEjectDriveClicked(EjectDriveCallback cb) { on_eject_drive_ = std::move(cb); }
     void SetOnEscapeToContent(SimpleCommandCallback cb) { on_escape_to_content_ = std::move(cb); }
 
@@ -214,6 +218,7 @@ private:
     BoolToggleCallback on_toggle_preview_;
     BoolToggleCallback on_toggle_command_bar_;
     BoolToggleCallback on_toggle_nav_pane_;
+    BoolToggleCallback on_toggle_this_pc_quick_access_;
     EjectDriveCallback on_eject_drive_;
     SimpleCommandCallback on_escape_to_content_;
 };

@@ -248,6 +248,150 @@ enum class ProbeResult : uint8_t {
 
 } // namespace
 
+std::wstring NavigationSidebarView::ResolveQuickAccessDisplayName(std::wstring_view path) {
+    if (auto known = shell_view::PinnedItemsManager::TryResolveKnownFolderLocalizedName(path)) {
+        return std::move(*known);
+    }
+    return TabBarController::ResolvePathDisplayTitle(path);
+}
+
+FluentIconGlyph NavigationSidebarView::ResolveQuickAccessIconGlyph(std::wstring_view path) {
+    return ResolveSidebarFolderIconGlyph(path);
+}
+
+std::wstring NavigationSidebarView::ResolveEffectiveQuickAccessFolderPath(
+    std::wstring_view target_path,
+    shell_view::DesktopNamespaceModel* desktop_model) {
+    if (target_path == shell_view::kVirtualPathDesktop) {
+        if (desktop_model != nullptr && !desktop_model->GetPersonalDesktopPath().empty()) {
+            return desktop_model->GetPersonalDesktopPath().wstring();
+        }
+        return QueryKnownFolderSafe(FOLDERID_Desktop);
+    }
+    return std::wstring(target_path);
+}
+
+std::vector<ui::PopupMenuItem> NavigationSidebarView::BuildQuickAccessFolderContextMenuItems(
+    const QuickAccessContextMenuParams& params) {
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    std::vector<ui::PopupMenuItem> items;
+
+    const std::wstring effective_folder =
+        ResolveEffectiveQuickAccessFolderPath(params.target_path, params.desktop_model);
+
+    {
+        ui::PopupMenuItem open_cur{};
+        open_cur.label = is_en ? L"Open" : ZhUiC(L"打开");
+        open_cur.shortcut_hint = L"Enter";
+        open_cur.icon = params.icon_glyph;
+        open_cur.on_invoke = [cb = params.on_navigate, path = params.target_path]() {
+            if (cb) {
+                cb(path, SidebarOpenDisposition::CurrentTab);
+            }
+        };
+        items.push_back(std::move(open_cur));
+    }
+    {
+        ui::PopupMenuItem open_tab{};
+        open_tab.label = is_en ? L"Open in new tab" : ZhUiC(L"在新标签页中打开");
+        open_tab.icon = core::FluentIconGlyph::Add;
+        open_tab.on_invoke = [cb = params.on_navigate, path = params.target_path]() {
+            if (cb) {
+                cb(path, SidebarOpenDisposition::NewForegroundTab);
+            }
+        };
+        items.push_back(std::move(open_tab));
+    }
+    {
+        ui::PopupMenuItem open_win{};
+        open_win.label = is_en ? L"Open in new window" : ZhUiC(L"在新窗口中打开");
+        open_win.icon = core::FluentIconGlyph::OpenInNewWindow;
+        open_win.on_invoke = [cb = params.on_navigate, path = params.target_path]() {
+            if (cb) {
+                cb(path, SidebarOpenDisposition::NewWindow);
+            }
+        };
+        items.push_back(std::move(open_win));
+    }
+    {
+        ui::PopupMenuItem term_it{};
+        term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
+        term_it.icon = core::FluentIconGlyph::Terminal;
+        term_it.on_invoke = [effective_folder]() {
+            shell_view::NativeContextMenuHost::LaunchTerminalInDirectory(effective_folder);
+        };
+        items.push_back(std::move(term_it));
+    }
+
+    items.push_back(ui::PopupMenuItem::Separator());
+
+    if (params.pinned_mgr != nullptr) {
+        ui::PopupMenuItem unpin_qa{};
+        unpin_qa.label = is_en ? L"Unpin from Quick access" : ZhUiC(L"从快速访问取消固定");
+        unpin_qa.icon = core::FluentIconGlyph::Unpin;
+        unpin_qa.on_invoke = [pinned_mgr = params.pinned_mgr,
+                              path = params.target_path,
+                              on_after_unpin = params.on_after_unpin]() {
+            (void)pinned_mgr->UnpinItem(events::PinTargetArea::QuickAccess, path);
+            if (on_after_unpin) {
+                on_after_unpin();
+            }
+        };
+        items.push_back(std::move(unpin_qa));
+    }
+
+    if (params.pinned_mgr != nullptr && !effective_folder.empty()) {
+        const bool pinned =
+            params.pinned_mgr->IsPinned(events::PinTargetArea::StartMenu, effective_folder);
+        ui::PopupMenuItem pin_start{};
+        pin_start.label = pinned ? (is_en ? L"Unpin from Start" : ZhUiC(L"从开始菜单取消固定"))
+                                 : (is_en ? L"Pin to Start" : ZhUiC(L"固定到开始菜单"));
+        pin_start.icon = pinned ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin;
+        pin_start.on_invoke = [pinned_mgr = params.pinned_mgr,
+                               effective_folder,
+                               label = params.display_name]() {
+            (void)pinned_mgr->TogglePinItem(
+                events::PinTargetArea::StartMenu, effective_folder, label);
+        };
+        items.push_back(std::move(pin_start));
+    }
+
+    if (auto send_to = shell_view::NativeContextMenuHost::BuildSendToSubmenuItem(
+            std::span<const std::wstring>(&effective_folder, 1),
+            params.owner_hwnd,
+            params.thread_pool,
+            params.file_op_engine,
+            params.desktop_model,
+            params.render_engine)) {
+        items.push_back(std::move(*send_to));
+    }
+
+    items.push_back(ui::PopupMenuItem::Separator());
+
+    {
+        ui::PopupMenuItem prop_it{};
+        prop_it.label = is_en ? L"Properties" : ZhUiC(L"属性");
+        prop_it.shortcut_hint = L"Alt+Enter";
+        prop_it.icon = core::FluentIconGlyph::Properties;
+        prop_it.on_invoke = [file_op = params.file_op_engine,
+                             effective_folder,
+                             hwnd = params.owner_hwnd]() {
+            if (effective_folder.empty()) {
+                return;
+            }
+            const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+            if (file_op != nullptr) {
+                file_op->ShowNativePropertiesDialogAsync({effective_folder}, valid_owner);
+            } else {
+                ::SHObjectProperties(valid_owner, SHOP_FILEPATH, effective_folder.c_str(), nullptr);
+            }
+        };
+        items.push_back(std::move(prop_it));
+    }
+
+    return items;
+}
+
 NavigationSidebarView::NavigationSidebarView()
     : alive_token_(std::make_shared<std::atomic<bool>>(true)) {
     SetId("filemgr.nav_sidebar");
@@ -2844,6 +2988,35 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
             ? GetHost()->GetRenderEngine()
             : (context_menu_host_ != nullptr ? context_menu_host_->GetRenderEngine() : nullptr);
 
+    if (entry.kind == SidebarItemKind::QuickAccessFolder) {
+        QuickAccessContextMenuParams params{};
+        params.target_path = entry.target_path;
+        params.display_name = entry.display_name;
+        params.icon_glyph = entry.icon_glyph;
+        params.owner_hwnd = hwnd;
+        params.pinned_mgr = pinned_mgr;
+        params.desktop_model = desktop_model;
+        params.file_op_engine = file_op;
+        params.thread_pool = thread_pool;
+        params.render_engine = render_engine;
+        params.on_navigate = [weak_self](const std::wstring& path, SidebarOpenDisposition disp) {
+            if (auto locked = weak_self.lock()) {
+                auto* self = static_cast<NavigationSidebarView*>(locked.get());
+                if (self->on_navigate_) {
+                    self->on_navigate_(path, disp);
+                }
+            }
+        };
+        params.on_after_unpin = [weak_self]() {
+            if (auto locked = weak_self.lock()) {
+                static_cast<NavigationSidebarView*>(locked.get())->RebuildVisibleEntries();
+            }
+        };
+        (void)popup.ShowAtScreenPoint(
+            hwnd, screen_pt, BuildQuickAccessFolderContextMenuItems(params));
+        return;
+    }
+
     auto make_pin_start_item = [pinned_mgr, is_en](
                                    const std::wstring& target,
                                    const std::wstring& label_override = {}) -> std::optional<ui::PopupMenuItem> {
@@ -2938,19 +3111,11 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
         items.push_back(std::move(open_win));
     }
 
-    if (entry.kind == SidebarItemKind::QuickAccessFolder ||
-        entry.kind == SidebarItemKind::TreeDirectory) {
-        const std::wstring term_dir =
-            (entry.kind == SidebarItemKind::QuickAccessFolder &&
-             entry.target_path == shell_view::kVirtualPathDesktop)
-                ? ((desktop_model != nullptr && !desktop_model->GetPersonalDesktopPath().empty())
-                       ? desktop_model->GetPersonalDesktopPath().wstring()
-                       : QueryKnownFolderSafe(FOLDERID_Desktop))
-                : entry.target_path;
+    if (entry.kind == SidebarItemKind::TreeDirectory) {
         ui::PopupMenuItem term_it{};
         term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
         term_it.icon = core::FluentIconGlyph::Terminal;
-        term_it.on_invoke = [term_dir]() {
+        term_it.on_invoke = [term_dir = entry.target_path]() {
             shell_view::NativeContextMenuHost::LaunchTerminalInDirectory(term_dir);
         };
         items.push_back(std::move(term_it));
@@ -3009,56 +3174,7 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
         return nf;
     };
 
-    if (entry.kind == SidebarItemKind::QuickAccessFolder) {
-        if (pinned_mgr != nullptr) {
-            ui::PopupMenuItem unpin_qa{};
-            unpin_qa.label = is_en ? L"Unpin from Quick access" : ZhUiC(L"从快速访问取消固定");
-            unpin_qa.icon = core::FluentIconGlyph::Unpin;
-            unpin_qa.on_invoke = [weak_self, pinned_mgr, path = entry.target_path]() {
-                (void)pinned_mgr->UnpinItem(events::PinTargetArea::QuickAccess, path);
-                if (auto locked = weak_self.lock()) {
-                    static_cast<NavigationSidebarView*>(locked.get())->RebuildVisibleEntries();
-                }
-            };
-            items.push_back(std::move(unpin_qa));
-        }
-
-        const std::wstring effective_folder =
-            (entry.target_path == shell_view::kVirtualPathDesktop)
-                ? ((desktop_model != nullptr && !desktop_model->GetPersonalDesktopPath().empty())
-                       ? desktop_model->GetPersonalDesktopPath().wstring()
-                       : QueryKnownFolderSafe(FOLDERID_Desktop))
-                : entry.target_path;
-
-        if (auto pin_start = make_pin_start_item(effective_folder, entry.display_name)) {
-            items.push_back(std::move(*pin_start));
-        }
-
-        if (auto send_to = shell_view::NativeContextMenuHost::BuildSendToSubmenuItem(
-                std::span<const std::wstring>(&effective_folder, 1),
-                hwnd,
-                thread_pool,
-                file_op,
-                desktop_model,
-                render_engine)) {
-            items.push_back(std::move(*send_to));
-        }
-
-        items.push_back(ui::PopupMenuItem::Separator());
-
-        {
-            ui::PopupMenuItem prop_it{};
-            prop_it.label = is_en ? L"Properties" : ZhUiC(L"属性");
-            prop_it.shortcut_hint = L"Alt+Enter";
-            prop_it.icon = core::FluentIconGlyph::Properties;
-            prop_it.on_invoke = [file_op, effective_folder, hwnd]() {
-                if (file_op != nullptr) {
-                    file_op->ShowNativePropertiesDialogAsync({effective_folder}, hwnd);
-                }
-            };
-            items.push_back(std::move(prop_it));
-        }
-    } else if (entry.kind == SidebarItemKind::ThisPcRoot) {
+    if (entry.kind == SidebarItemKind::ThisPcRoot) {
         {
             ui::PopupMenuItem mgmt{};
             mgmt.label = is_en ? L"Manage" : ZhUiC(L"管理");

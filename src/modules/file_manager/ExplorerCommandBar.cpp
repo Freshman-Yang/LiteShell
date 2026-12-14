@@ -581,6 +581,22 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildViewMenuItems() {
             show_sub.submenu_items.push_back(std::move(cmd_item));
             has_pane_group = true;
         }
+        if (state_.location_kind == ExplorerLocationKind::ThisPc && on_toggle_this_pc_quick_access_) {
+            ui::PopupMenuItem qa_item{};
+            qa_item.label = is_en ? L"Quick access folders" : ZhUiC(L"快速访问文件夹");
+            qa_item.is_checked = state_.show_this_pc_quick_access;
+            const bool next_qa = !state_.show_this_pc_quick_access;
+            qa_item.on_invoke = [weak_self, next_qa]() {
+                if (auto locked = weak_self.lock()) {
+                    auto* self = static_cast<ExplorerCommandBar*>(locked.get());
+                    if (self->on_toggle_this_pc_quick_access_) {
+                        self->on_toggle_this_pc_quick_access_(next_qa);
+                    }
+                }
+            };
+            show_sub.submenu_items.push_back(std::move(qa_item));
+            has_pane_group = true;
+        }
 
         if (has_pane_group) {
             show_sub.submenu_items.push_back(ui::PopupMenuItem::Separator());

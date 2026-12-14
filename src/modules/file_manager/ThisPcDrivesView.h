@@ -26,8 +26,6 @@ enum class DriveBitLockerState : uint8_t {
 };
 
 struct QuickFolderTileEntry {
-    const wchar_t* zh_title = nullptr;
-    const wchar_t* en_title = nullptr;
     std::wstring display_title;
     std::wstring target_path;
     FluentIconGlyph icon_glyph = FluentIconGlyph::Folder;
@@ -95,7 +93,9 @@ public:
         core::ThreadPool* thread_pool,
         shell_view::IconExtractionPipeline* icon_pipeline,
         shell_view::NativeContextMenuHost* context_menu_host,
-        shell_view::FileOperationEngine* file_op_engine = nullptr);
+        shell_view::FileOperationEngine* file_op_engine = nullptr,
+        shell_view::PinnedItemsManager* pinned_mgr = nullptr,
+        shell_view::DesktopNamespaceModel* desktop_model = nullptr);
 
     void Shutdown() noexcept;
 
@@ -106,6 +106,11 @@ public:
     // Immediately populates logical drive skeletons and dispatches per-drive asynchronous
     // capacity/BitLocker queries with independent timeout protection on the MTA pool.
     void RefreshDrivesAsync();
+    void RefreshQuickFolders();
+    void SetShowQuickAccessSection(bool show);
+    [[nodiscard]] bool IsQuickAccessSectionVisible() const noexcept {
+        return show_quick_access_section_;
+    }
 
     // Handles WM_DEVICECHANGE (DBT_DEVICEARRIVAL / DBT_DEVICEREMOVECOMPLETE) for USB hotplug.
     void OnDeviceChange(WPARAM wparam, LPARAM lparam);
@@ -174,6 +179,12 @@ public:
         on_toggle_command_bar_ = std::move(on_toggle_cmd_bar);
         on_toggle_nav_pane_ = std::move(on_toggle_nav_pane);
     }
+    void SetQuickAccessVisibilityHooks(
+        std::function<bool()> is_quick_access_visible,
+        std::function<void(bool)> on_toggle_quick_access) {
+        is_quick_access_section_visible_ = std::move(is_quick_access_visible);
+        on_toggle_quick_access_section_ = std::move(on_toggle_quick_access);
+    }
 
     // Widget overrides
     void Arrange(const RectF& final_rect_dip) override;
@@ -191,6 +202,12 @@ public:
     void OnFocusLost() override;
 
 private:
+    [[nodiscard]] bool HasVisibleQuickFolders() const noexcept {
+        return show_quick_access_section_ && !quick_folders_.empty();
+    }
+    [[nodiscard]] bool HasExpandedQuickFolders() const noexcept {
+        return HasVisibleQuickFolders() && folders_section_expanded_;
+    }
     void PopulateQuickFolders();
     void LayoutDriveCards();
     void EnsureSelectionVisible();
@@ -200,6 +217,11 @@ private:
 
     void ActivateDriveAtIndex(size_t index, SidebarOpenDisposition disposition);
     bool BeginInlineRenameDrive(size_t index);
+    void ShowQuickFolderContextMenu(
+        size_t index,
+        PointI screen_pt,
+        const ui::PopupMenuPlacement* custom_placement = nullptr);
+    void ShowQuickAccessHeaderContextMenu(PointI screen_pt);
     void ShowDriveContextMenu(
         size_t index,
         PointI screen_pt,
@@ -218,13 +240,17 @@ private:
     shell_view::IconExtractionPipeline* icon_pipeline_ = nullptr;
     shell_view::NativeContextMenuHost* context_menu_host_ = nullptr;
     shell_view::FileOperationEngine* file_op_engine_ = nullptr;
+    shell_view::PinnedItemsManager* pinned_mgr_ = nullptr;
+    shell_view::DesktopNamespaceModel* desktop_model_ = nullptr;
     shell_view::InlineRenameController rename_controller_;
     core::EventBus::ScopedSubscription drive_label_sub_;
+    core::EventBus::ScopedSubscription pinned_changed_sub_;
 
     std::atomic<uint64_t> refresh_generation_{0};
     std::vector<QuickFolderTileEntry> quick_folders_;
     std::vector<DriveTileEntry> drives_;
 
+    bool show_quick_access_section_ = true;
     bool folders_section_expanded_ = true;
     bool drives_section_expanded_ = true;
     RectF folders_header_rect_doc_{};
@@ -235,6 +261,8 @@ private:
     std::optional<size_t> selected_index_;
     std::optional<size_t> hovered_index_;
     bool right_pressed_ = false;
+    bool right_pressed_folders_header_ = false;
+    std::optional<size_t> right_pressed_quick_folder_index_;
     std::optional<size_t> right_pressed_card_index_;
     std::optional<size_t> hovered_eject_index_;
 
@@ -253,6 +281,8 @@ private:
     std::function<bool()> is_nav_pane_visible_;
     std::function<void(bool)> on_toggle_command_bar_;
     std::function<void(bool)> on_toggle_nav_pane_;
+    std::function<bool()> is_quick_access_section_visible_;
+    std::function<void(bool)> on_toggle_quick_access_section_;
 };
 
 } // namespace liteshell::modules::file_manager

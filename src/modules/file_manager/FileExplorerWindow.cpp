@@ -503,6 +503,7 @@ bool FileExplorerWindow::InitializeAndShow(
     nav_sidebar_width_dip_ = layout_state.nav_sidebar_width_dip;
     show_nav_pane_ = layout_state.show_nav_pane;
     show_command_bar_ = layout_state.show_command_bar;
+    show_this_pc_quick_access_ = layout_state.show_this_pc_quick_access;
     preview_pane_width_dip_ = layout_state.preview_pane_width_dip;
     preview_pane_open_ = layout_state.preview_pane_open;
 
@@ -1159,6 +1160,7 @@ void FileExplorerWindow::CloseAndDestroy() noexcept {
     on_custom_view_ole_drop_hit_test_ = nullptr;
     on_open_new_window_ = nullptr;
     on_window_closed_ = nullptr;
+    on_show_this_pc_quick_access_changed_ = nullptr;
 
     if (state_store_ != nullptr) {
         (void)state_store_->FlushNow(false);
@@ -1578,6 +1580,9 @@ void FileExplorerWindow::BuildUiTree() {
     });
     command_bar_->SetOnToggleNavPane([this](bool enabled) {
         SetShowNavPane(enabled);
+    });
+    command_bar_->SetOnToggleThisPcQuickAccess([this](bool enabled) {
+        SetShowThisPcQuickAccess(enabled);
     });
     command_bar_->SetOnEscapeToContent([this]() {
         FocusActiveCenterView(true);
@@ -2845,6 +2850,24 @@ void FileExplorerWindow::SetShowNavPane(bool show) {
     RenderFrame();
 }
 
+void FileExplorerWindow::SetShowThisPcQuickAccess(bool show, bool notify_listeners) {
+    if (show_this_pc_quick_access_ == show) {
+        return;
+    }
+    show_this_pc_quick_access_ = show;
+    if (notify_listeners) {
+        if (state_store_ != nullptr) {
+            state_store_->SetShowThisPcQuickAccess(show);
+        }
+        if (on_show_this_pc_quick_access_changed_) {
+            on_show_this_pc_quick_access_changed_(show);
+        }
+    }
+    SyncCommandBarState();
+    widget_host_.InvalidateAll();
+    RenderFrame();
+}
+
 void FileExplorerWindow::SyncCommandBarState() {
     const auto* active_tab = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
     const std::wstring current_path = active_tab ? active_tab->current_path : std::wstring{};
@@ -2869,6 +2892,7 @@ void FileExplorerWindow::SyncCommandBarState() {
     st.is_read_only_volume = is_read_only;
     st.show_command_bar = show_command_bar_;
     st.show_nav_pane = show_nav_pane_;
+    st.show_this_pc_quick_access = show_this_pc_quick_access_;
     st.preview_pane_open = preview_pane_open_;
 
     if (host_ctx_.configCenter != nullptr) {

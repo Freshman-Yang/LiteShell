@@ -424,13 +424,17 @@ void ThisPcDrivesView::Initialize(
     core::ThreadPool* thread_pool,
     shell_view::IconExtractionPipeline* icon_pipeline,
     shell_view::NativeContextMenuHost* context_menu_host,
-    shell_view::FileOperationEngine* file_op_engine) {
+    shell_view::FileOperationEngine* file_op_engine,
+    shell_view::PinnedItemsManager* pinned_mgr,
+    shell_view::DesktopNamespaceModel* desktop_model) {
     config_center_ = config_center;
     event_bus_ = event_bus;
     thread_pool_ = thread_pool;
     icon_pipeline_ = icon_pipeline;
     context_menu_host_ = context_menu_host;
     file_op_engine_ = file_op_engine;
+    pinned_mgr_ = pinned_mgr;
+    desktop_model_ = desktop_model;
     if (!alive_token_ || !alive_token_->load(std::memory_order_acquire)) {
         alive_token_ = std::make_shared<std::atomic<bool>>(true);
     }
@@ -456,6 +460,7 @@ void ThisPcDrivesView::Initialize(
         });
 
     drive_label_sub_.Reset();
+    pinned_changed_sub_.Reset();
     if (event_bus_ != nullptr) {
         const auto alive = alive_token_;
         std::weak_ptr<ui::Widget> weak_self = weak_from_this();
@@ -482,11 +487,25 @@ void ThisPcDrivesView::Initialize(
                     }
                 }
             });
+        pinned_changed_sub_ = event_bus_->SubscribeScoped<events::PinnedItemsChangedEvent>(
+            [weak_self, alive](const events::PinnedItemsChangedEvent& ev) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (!events::HasPinTargetArea(ev.affectedAreasMask, events::PinTargetArea::QuickAccess)) {
+                    return;
+                }
+                if (auto locked = weak_self.lock()) {
+                    static_cast<ThisPcDrivesView*>(locked.get())->RefreshQuickFolders();
+                }
+            });
     }
+    PopulateQuickFolders();
 }
 
 void ThisPcDrivesView::Shutdown() noexcept {
     drive_label_sub_.Reset();
+    pinned_changed_sub_.Reset();
     if (alive_token_) {
         alive_token_->store(false, std::memory_order_release);
     }
@@ -498,6 +517,8 @@ void ThisPcDrivesView::Shutdown() noexcept {
     on_navigate_drive_ = nullptr;
     on_selection_summary_ = nullptr;
     on_prepare_eject_ = nullptr;
+    is_quick_access_section_visible_ = nullptr;
+    on_toggle_quick_access_section_ = nullptr;
 }
 
 std::wstring ThisPcDrivesView::FormatCapacitySummaryText(
@@ -512,15 +533,36 @@ std::wstring ThisPcDrivesView::FormatCapacitySummaryText(
 }
 
 void ThisPcDrivesView::PopulateQuickFolders() {
-    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
-    if (!quick_folders_.empty()) {
-        for (auto& entry : quick_folders_) {
-            if (entry.zh_title != nullptr && entry.en_title != nullptr) {
-                entry.display_title = is_en ? entry.en_title : ZhUiC(entry.zh_title);
-            }
-        }
-        return;
+    std::wstring prev_selected_path;
+    if (selected_quick_folder_index_.has_value() &&
+        *selected_quick_folder_index_ < quick_folders_.size()) {
+        prev_selected_path = quick_folders_[*selected_quick_folder_index_].target_path;
     }
+
+    auto resolve_colors = [](FluentIconGlyph glyph) -> std::pair<ColorRgba, ColorRgba> {
+        switch (glyph) {
+            case FluentIconGlyph::DesktopMonitor:
+                return {ColorRgba::FromHex("#4CC2FF"), ColorRgba::FromHex("#0078D4")};
+            case FluentIconGlyph::Download:
+                return {ColorRgba::FromHex("#24C6DC"), ColorRgba::FromHex("#0097A7")};
+            case FluentIconGlyph::Document:
+                return {ColorRgba::FromHex("#6EA8FE"), ColorRgba::FromHex("#2B6CB0")};
+            case FluentIconGlyph::Pictures:
+                return {ColorRgba::FromHex("#B784FF"), ColorRgba::FromHex("#7B2CBF")};
+            case FluentIconGlyph::MusicNote:
+                return {ColorRgba::FromHex("#FF7B89"), ColorRgba::FromHex("#D6336C")};
+            case FluentIconGlyph::Video:
+                return {ColorRgba::FromHex("#FF9E5E"), ColorRgba::FromHex("#D9531E")};
+            case FluentIconGlyph::HardDrive:
+            case FluentIconGlyph::UsbDrive:
+            case FluentIconGlyph::NetworkDrive:
+            case FluentIconGlyph::OpticalDisc:
+                return {ColorRgba::FromHex("#4CC2FF"), ColorRgba::FromHex("#0078D4")};
+            default:
+                return {ColorRgba::FromHex("#F4B942"), ColorRgba::FromHex("#C98A00")};
+        }
+    };
+
     auto query_kf = [](const KNOWNFOLDERID& rfid) -> std::wstring {
         PWSTR raw = nullptr;
         std::wstring res;
@@ -534,37 +576,87 @@ void ThisPcDrivesView::PopulateQuickFolders() {
         return res;
     };
 
-    struct Spec {
-        const wchar_t* zh;
-        const wchar_t* en;
-        std::wstring path;
-        FluentIconGlyph glyph;
-        const char* dark_hex;
-        const char* light_hex;
-    };
-    const std::array<Spec, 6> specs = {{
-        {L"桌面", L"Desktop", std::wstring(shell_view::kVirtualPathDesktop), FluentIconGlyph::DesktopMonitor, "#4CC2FF", "#0078D4"},
-        {L"下载", L"Downloads", query_kf(FOLDERID_Downloads), FluentIconGlyph::Download, "#24C6DC", "#0097A7"},
-        {L"文档", L"Documents", query_kf(FOLDERID_Documents), FluentIconGlyph::Document, "#6EA8FE", "#2B6CB0"},
-        {L"图片", L"Pictures", query_kf(FOLDERID_Pictures), FluentIconGlyph::Pictures, "#B784FF", "#7B2CBF"},
-        {L"音乐", L"Music", query_kf(FOLDERID_Music), FluentIconGlyph::MusicNote, "#FF7B89", "#D6336C"},
-        {L"视频", L"Videos", query_kf(FOLDERID_Videos), FluentIconGlyph::Video, "#FF9E5E", "#D9531E"},
-    }};
+    const bool has_backing_store = (pinned_mgr_ != nullptr || config_center_ != nullptr);
+    std::vector<core::QuickAccessItem> qa_items;
+    if (pinned_mgr_ != nullptr) {
+        qa_items = pinned_mgr_->GetQuickAccessItems();
+    } else if (config_center_ != nullptr) {
+        qa_items = config_center_->GetPinnedConfig().quick_access_items;
+    }
 
-    for (const auto& s : specs) {
-        if (s.path.empty()) {
-            continue;
+    quick_folders_.clear();
+
+    auto append_path = [&](const std::wstring& path) {
+        if (path.empty()) {
+            return;
         }
         QuickFolderTileEntry entry{};
-        entry.zh_title = s.zh;
-        entry.en_title = s.en;
-        entry.display_title = is_en ? s.en : ZhUiC(s.zh);
-        entry.target_path = s.path;
-        entry.icon_glyph = s.glyph;
-        entry.icon_color_dark = ColorRgba::FromHex(s.dark_hex);
-        entry.icon_color_light = ColorRgba::FromHex(s.light_hex);
+        entry.target_path = path;
+        entry.display_title = NavigationSidebarView::ResolveQuickAccessDisplayName(path);
+        entry.icon_glyph = NavigationSidebarView::ResolveQuickAccessIconGlyph(path);
+        const auto [dark_col, light_col] = resolve_colors(entry.icon_glyph);
+        entry.icon_color_dark = dark_col;
+        entry.icon_color_light = light_col;
         quick_folders_.push_back(std::move(entry));
+    };
+
+    if (!has_backing_store) {
+        const std::array<std::wstring, 4> fallback_paths = {{
+            std::wstring(shell_view::kVirtualPathDesktop),
+            query_kf(FOLDERID_Downloads),
+            query_kf(FOLDERID_Documents),
+            query_kf(FOLDERID_Pictures),
+        }};
+        for (const auto& p : fallback_paths) {
+            append_path(p);
+        }
+    } else {
+        quick_folders_.reserve(qa_items.size());
+        for (const auto& qa : qa_items) {
+            append_path(qa.target_path);
+        }
     }
+
+    selected_quick_folder_index_.reset();
+    if (!prev_selected_path.empty() && show_quick_access_section_) {
+        for (size_t i = 0; i < quick_folders_.size(); ++i) {
+            if (EqualsIgnoreCase(quick_folders_[i].target_path, prev_selected_path)) {
+                selected_quick_folder_index_ = i;
+                break;
+            }
+        }
+    }
+    if (hovered_quick_folder_index_.has_value() &&
+        *hovered_quick_folder_index_ >= quick_folders_.size()) {
+        hovered_quick_folder_index_.reset();
+    }
+    if (right_pressed_quick_folder_index_.has_value() &&
+        *right_pressed_quick_folder_index_ >= quick_folders_.size()) {
+        right_pressed_quick_folder_index_.reset();
+    }
+}
+
+void ThisPcDrivesView::RefreshQuickFolders() {
+    PopulateQuickFolders();
+    LayoutDriveCards();
+    NotifySelectionSummary();
+    Invalidate();
+}
+
+void ThisPcDrivesView::SetShowQuickAccessSection(bool show) {
+    if (show_quick_access_section_ == show) {
+        return;
+    }
+    show_quick_access_section_ = show;
+    if (!show_quick_access_section_) {
+        selected_quick_folder_index_.reset();
+        hovered_quick_folder_index_.reset();
+        right_pressed_quick_folder_index_.reset();
+        right_pressed_folders_header_ = false;
+    }
+    LayoutDriveCards();
+    NotifySelectionSummary();
+    Invalidate();
 }
 
 void ThisPcDrivesView::RefreshDrivesAsync() {
@@ -980,11 +1072,12 @@ void ThisPcDrivesView::OnDeviceChange(WPARAM wparam, LPARAM lparam) {
 
 ViewportSelectionSummary ThisPcDrivesView::ComputeSelectionSummary() const {
     ViewportSelectionSummary summary;
-    summary.total_items = quick_folders_.size() + drives_.size();
+    summary.total_items = (HasVisibleQuickFolders() ? quick_folders_.size() : 0) + drives_.size();
     if (selected_index_.has_value() && *selected_index_ < drives_.size()) {
         summary.selected_count = 1;
         summary.single_selected_path = drives_[*selected_index_].root_path;
-    } else if (selected_quick_folder_index_.has_value() &&
+    } else if (HasVisibleQuickFolders() &&
+               selected_quick_folder_index_.has_value() &&
                *selected_quick_folder_index_ < quick_folders_.size()) {
         summary.selected_count = 1;
         summary.single_selected_path = quick_folders_[*selected_quick_folder_index_].target_path;
@@ -1438,7 +1531,9 @@ void ThisPcDrivesView::Arrange(const RectF& final_rect_dip) {
             rename_controller_.CancelRename();
         }
     }
-    PopulateQuickFolders();
+    if (quick_folders_.empty()) {
+        PopulateQuickFolders();
+    }
     LayoutDriveCards();
 
     if (v_scrollbar_) {
@@ -1476,8 +1571,8 @@ void ThisPcDrivesView::LayoutDriveCards() {
     const float start_x = pad_x;
     float cur_y = 14.0f;
 
-    // 1. Quick Folders Section ("文件夹 (6)")
-    if (!quick_folders_.empty()) {
+    // 1. Quick Access Section ("快速访问 (N)")
+    if (HasVisibleQuickFolders()) {
         folders_header_rect_doc_ = RectF::FromXYWH(start_x, cur_y, avail_w, 30.0f);
         cur_y += kSectionHeaderHeightDip;
 
@@ -1507,6 +1602,9 @@ void ThisPcDrivesView::LayoutDriveCards() {
         }
     } else {
         folders_header_rect_doc_ = {};
+        for (auto& qf : quick_folders_) {
+            qf.card_rect_local = {};
+        }
     }
 
     // 2. Devices and Drives Section ("设备和驱动器 (N)")
@@ -1563,7 +1661,7 @@ void ThisPcDrivesView::LayoutDriveCards() {
 }
 
 std::optional<size_t> ThisPcDrivesView::HitTestQuickFolderIndex(PointF local_pos_dip) const noexcept {
-    if (!folders_section_expanded_) {
+    if (!HasExpandedQuickFolders()) {
         return std::nullopt;
     }
     const PointF doc_pt{local_pos_dip.x, local_pos_dip.y + scroll_offset_y_dip_};
@@ -1729,10 +1827,10 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
         }
     };
 
-    // 1. Paint Quick Folders Section ("文件夹 (6)")
-    if (!quick_folders_.empty()) {
+    // 1. Paint Quick Access Section ("快速访问 (N)")
+    if (HasVisibleQuickFolders()) {
         const std::wstring qf_header =
-            (is_en ? L"Folders (" : ZhUiC(L"文件夹 (")) + std::to_wstring(quick_folders_.size()) + L")";
+            std::wstring(Tr(StringId::FileMgrQuickAccess)) + L" (" + std::to_wstring(quick_folders_.size()) + L")";
         draw_section_header(folders_header_rect_doc_, qf_header, folders_section_expanded_);
 
         if (folders_section_expanded_) {
@@ -1783,10 +1881,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
 
                 const float txt_x = badge_rc.right + 10.0f;
                 const float txt_w = (std::max)(8.0f, rc.right - 10.0f - txt_x);
-                const std::wstring_view qf_title =
-                    (qf.zh_title != nullptr && qf.en_title != nullptr)
-                        ? TrZhEn(qf.zh_title, qf.en_title)
-                        : std::wstring_view(qf.display_title);
+                const std::wstring_view qf_title = qf.display_title;
                 if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                         qf_title,
                         TextFormatRole::BodyStrong,
@@ -2087,6 +2182,17 @@ void ThisPcDrivesView::OnMouseDown(ui::MouseEvent& event) {
             event.handled = true;
             return;
         }
+    } else if (event.button == ui::MouseButton::Right) {
+        if (!folders_header_rect_doc_.IsEmpty() && folders_header_rect_doc_.Contains(doc_pt)) {
+            RequestFocus();
+            right_pressed_ = true;
+            right_pressed_folders_header_ = true;
+            right_pressed_quick_folder_index_.reset();
+            right_pressed_card_index_.reset();
+            CaptureMouse();
+            event.handled = true;
+            return;
+        }
     }
 
     const auto qf_hit = HitTestQuickFolderIndex(event.local_pos_dip);
@@ -2110,6 +2216,16 @@ void ThisPcDrivesView::OnMouseDown(ui::MouseEvent& event) {
                     quick_folders_[*qf_hit].target_path,
                     SidebarOpenDisposition::NewBackgroundTab);
             }
+            event.handled = true;
+            return;
+        }
+        if (event.button == ui::MouseButton::Right) {
+            RequestFocus();
+            right_pressed_ = true;
+            right_pressed_folders_header_ = false;
+            right_pressed_quick_folder_index_ = qf_hit;
+            right_pressed_card_index_.reset();
+            CaptureMouse();
             event.handled = true;
             return;
         }
@@ -2139,6 +2255,8 @@ void ThisPcDrivesView::OnMouseDown(ui::MouseEvent& event) {
     } else if (event.button == ui::MouseButton::Right) {
         RequestFocus();
         right_pressed_ = true;
+        right_pressed_folders_header_ = false;
+        right_pressed_quick_folder_index_.reset();
         right_pressed_card_index_ = hit;
         CaptureMouse();
         event.handled = true;
@@ -2148,8 +2266,12 @@ void ThisPcDrivesView::OnMouseDown(ui::MouseEvent& event) {
 void ThisPcDrivesView::OnMouseUp(ui::MouseEvent& event) {
     if (event.button == ui::MouseButton::Right) {
         const bool was_right_pressed = right_pressed_;
+        const bool was_right_folders_header = right_pressed_folders_header_;
+        const auto down_qf = right_pressed_quick_folder_index_;
         const auto down_card = right_pressed_card_index_;
         right_pressed_ = false;
+        right_pressed_folders_header_ = false;
+        right_pressed_quick_folder_index_.reset();
         right_pressed_card_index_.reset();
         if (!was_right_pressed) {
             return;
@@ -2170,14 +2292,28 @@ void ThisPcDrivesView::OnMouseUp(ui::MouseEvent& event) {
             ::ClientToScreen(GetHost()->GetHwnd(), &pt);
         }
 
+        const PointF doc_pt{event.local_pos_dip.x, event.local_pos_dip.y + scroll_offset_y_dip_};
+        const bool on_folders_header =
+            !folders_header_rect_doc_.IsEmpty() && folders_header_rect_doc_.Contains(doc_pt);
+        const auto qf_hit = HitTestQuickFolderIndex(event.local_pos_dip);
         const auto hit = HitTestCardIndex(event.local_pos_dip);
-        if (hit.has_value() && hit == down_card && *hit < drives_.size()) {
+        if (was_right_folders_header && on_folders_header) {
+            ShowQuickAccessHeaderContextMenu(PointI{pt.x, pt.y});
+        } else if (qf_hit.has_value() && qf_hit == down_qf && *qf_hit < quick_folders_.size()) {
+            selected_quick_folder_index_ = qf_hit;
+            selected_index_.reset();
+            NotifySelectionSummary();
+            Invalidate();
+            ShowQuickFolderContextMenu(*qf_hit, PointI{pt.x, pt.y}, nullptr);
+        } else if (hit.has_value() && hit == down_card && *hit < drives_.size()) {
             selected_index_ = hit;
             selected_quick_folder_index_.reset();
             NotifySelectionSummary();
             Invalidate();
             ShowDriveContextMenu(*hit, PointI{pt.x, pt.y}, nullptr);
-        } else if (!hit.has_value() && !down_card.has_value()) {
+        } else if (!was_right_folders_header && !on_folders_header &&
+                   !qf_hit.has_value() && !down_qf.has_value() &&
+                   !hit.has_value() && !down_card.has_value()) {
             if (selected_index_.has_value() || selected_quick_folder_index_.has_value()) {
                 selected_index_.reset();
                 selected_quick_folder_index_.reset();
@@ -2192,6 +2328,8 @@ void ThisPcDrivesView::OnMouseUp(ui::MouseEvent& event) {
 
 void ThisPcDrivesView::OnMouseCaptureLost() {
     right_pressed_ = false;
+    right_pressed_folders_header_ = false;
+    right_pressed_quick_folder_index_.reset();
     right_pressed_card_index_.reset();
 }
 
@@ -2262,7 +2400,7 @@ void ThisPcDrivesView::OnMouseWheel(ui::MouseEvent& event) {
 
 void ThisPcDrivesView::EnsureSelectionVisible() {
     RectF target_doc_rc{};
-    if (folders_section_expanded_ && selected_quick_folder_index_.has_value() &&
+    if (HasExpandedQuickFolders() && selected_quick_folder_index_.has_value() &&
         *selected_quick_folder_index_ < quick_folders_.size()) {
         target_doc_rc = quick_folders_[*selected_quick_folder_index_].card_rect_local;
     } else if (drives_section_expanded_ && selected_index_.has_value() &&
@@ -2294,14 +2432,14 @@ void ThisPcDrivesView::EnsureSelectionVisible() {
 
 void ThisPcDrivesView::OnFocusGained() {
     const bool has_visible_sel =
-        (folders_section_expanded_ && selected_quick_folder_index_.has_value() &&
+        (HasExpandedQuickFolders() && selected_quick_folder_index_.has_value() &&
          *selected_quick_folder_index_ < quick_folders_.size()) ||
         (drives_section_expanded_ && selected_index_.has_value() &&
          *selected_index_ < drives_.size());
     if (GetHost() != nullptr && GetHost()->IsFocusFromKeyboard() && !has_visible_sel) {
         selected_quick_folder_index_.reset();
         selected_index_.reset();
-        if (folders_section_expanded_ && !quick_folders_.empty()) {
+        if (HasExpandedQuickFolders()) {
             selected_quick_folder_index_ = 0;
         } else if (drives_section_expanded_ && !drives_.empty()) {
             selected_index_ = 0;
@@ -2330,7 +2468,7 @@ void ThisPcDrivesView::OnChar(ui::CharEvent& event) {
         return;
     }
 
-    const size_t qf_count = folders_section_expanded_ ? quick_folders_.size() : 0;
+    const size_t qf_count = HasExpandedQuickFolders() ? quick_folders_.size() : 0;
     const size_t drv_count = drives_section_expanded_ ? drives_.size() : 0;
     const size_t total = qf_count + drv_count;
     if (total == 0) {
@@ -2372,11 +2510,7 @@ void ThisPcDrivesView::OnChar(ui::CharEvent& event) {
         bool matched = false;
         if (idx < qf_count) {
             const auto& qf = quick_folders_[idx];
-            const std::wstring_view title =
-                (qf.zh_title != nullptr && qf.en_title != nullptr)
-                    ? TrZhEn(qf.zh_title, qf.en_title)
-                    : std::wstring_view(qf.display_title);
-            matched = starts_with_ci(title, type_ahead_buf_);
+            matched = starts_with_ci(qf.display_title, type_ahead_buf_);
         } else {
             const auto& drv = drives_[idx - qf_count];
             const wchar_t letter_str[2] = {drv.drive_letter, L'\0'};
@@ -2429,7 +2563,7 @@ void ThisPcDrivesView::OnKeyDown(ui::KeyEvent& event) {
             const uint32_t dpi = GetHost()->GetDpi();
             PointF target_win_pt = LocalToWindow(PointF{24.0f, 24.0f});
             const bool valid_qf =
-                folders_section_expanded_ && selected_quick_folder_index_.has_value() &&
+                HasExpandedQuickFolders() && selected_quick_folder_index_.has_value() &&
                 *selected_quick_folder_index_ < quick_folders_.size();
             const bool valid_drv =
                 drives_section_expanded_ && selected_index_.has_value() &&
@@ -2443,7 +2577,9 @@ void ThisPcDrivesView::OnKeyDown(ui::KeyEvent& event) {
             }
             POINT pt{DipToPhysical(target_win_pt.x, dpi), DipToPhysical(target_win_pt.y, dpi)};
             ::ClientToScreen(GetHost()->GetHwnd(), &pt);
-            if (valid_drv) {
+            if (valid_qf) {
+                ShowQuickFolderContextMenu(*selected_quick_folder_index_, PointI{pt.x, pt.y}, nullptr);
+            } else if (valid_drv) {
                 ShowDriveContextMenu(*selected_index_, PointI{pt.x, pt.y}, nullptr);
             } else {
                 ShowBackgroundContextMenu(PointI{pt.x, pt.y}, nullptr);
@@ -2453,7 +2589,7 @@ void ThisPcDrivesView::OnKeyDown(ui::KeyEvent& event) {
         return;
     }
 
-    const size_t qf_count = folders_section_expanded_ ? quick_folders_.size() : 0;
+    const size_t qf_count = HasExpandedQuickFolders() ? quick_folders_.size() : 0;
     const size_t drv_count = drives_section_expanded_ ? drives_.size() : 0;
     const size_t total_count = qf_count + drv_count;
     if (total_count == 0) {
@@ -2468,35 +2604,49 @@ void ThisPcDrivesView::OnKeyDown(ui::KeyEvent& event) {
         return;
     }
 
-    if (ctrl && !alt && !shift && event.virtual_key == 'V' &&
-        drives_section_expanded_ && selected_index_.has_value() && *selected_index_ < drives_.size()) {
-        const auto& drv = drives_[*selected_index_];
-        if (drv.bitlocker_state != DriveBitLockerState::Locked && !drv.is_offline_or_timeout &&
-            drv.drive_type != DRIVE_CDROM && file_op_engine_ != nullptr &&
-            shell_view::FileOperationEngine::CanPasteFilesFromClipboard()) {
-            const HWND hwnd = (GetHost() != nullptr) ? GetHost()->GetHwnd() : nullptr;
-            const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
-            std::weak_ptr<ui::Widget> weak_self = weak_from_this();
-            (void)file_op_engine_->PasteFilesFromClipboardAsync(
-                drv.root_path,
-                valid_owner,
-                [weak_self](Result<shell_view::FileOperationOutcome> res) {
-                    if (res.IsOk()) {
-                        if (auto locked = weak_self.lock()) {
-                            static_cast<ThisPcDrivesView*>(locked.get())->RefreshDrivesAsync();
-                        }
-                    }
-                });
-            event.handled = true;
+    if (ctrl && !alt && !shift && event.virtual_key == 'V') {
+        if (HasExpandedQuickFolders() && selected_quick_folder_index_.has_value() &&
+            *selected_quick_folder_index_ < quick_folders_.size()) {
+            const std::wstring target_dir = NavigationSidebarView::ResolveEffectiveQuickAccessFolderPath(
+                quick_folders_[*selected_quick_folder_index_].target_path, desktop_model_);
+            if (!target_dir.empty() && file_op_engine_ != nullptr &&
+                shell_view::FileOperationEngine::CanPasteFilesFromClipboard()) {
+                const HWND hwnd = (GetHost() != nullptr) ? GetHost()->GetHwnd() : nullptr;
+                const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                (void)file_op_engine_->PasteFilesFromClipboardAsync(target_dir, valid_owner);
+                event.handled = true;
+            }
+            return;
         }
-        return;
+        if (drives_section_expanded_ && selected_index_.has_value() && *selected_index_ < drives_.size()) {
+            const auto& drv = drives_[*selected_index_];
+            if (drv.bitlocker_state != DriveBitLockerState::Locked && !drv.is_offline_or_timeout &&
+                drv.drive_type != DRIVE_CDROM && file_op_engine_ != nullptr &&
+                shell_view::FileOperationEngine::CanPasteFilesFromClipboard()) {
+                const HWND hwnd = (GetHost() != nullptr) ? GetHost()->GetHwnd() : nullptr;
+                const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+                (void)file_op_engine_->PasteFilesFromClipboardAsync(
+                    drv.root_path,
+                    valid_owner,
+                    [weak_self](Result<shell_view::FileOperationOutcome> res) {
+                        if (res.IsOk()) {
+                            if (auto locked = weak_self.lock()) {
+                                static_cast<ThisPcDrivesView*>(locked.get())->RefreshDrivesAsync();
+                            }
+                        }
+                    });
+                event.handled = true;
+            }
+            return;
+        }
     }
 
     if (event.virtual_key == VK_RETURN && !alt) {
         const SidebarOpenDisposition disp =
             ctrl ? SidebarOpenDisposition::NewBackgroundTab
                  : (shift ? SidebarOpenDisposition::NewWindow : SidebarOpenDisposition::CurrentTab);
-        if (folders_section_expanded_ && selected_quick_folder_index_.has_value() &&
+        if (HasExpandedQuickFolders() && selected_quick_folder_index_.has_value() &&
             *selected_quick_folder_index_ < quick_folders_.size()) {
             if (on_navigate_drive_) {
                 on_navigate_drive_(quick_folders_[*selected_quick_folder_index_].target_path, disp);
@@ -2668,6 +2818,111 @@ void ThisPcDrivesView::LaunchBitLockerUnlockUi(wchar_t drive_letter) {
     req.arguments = drive_arg;
     req.kind = os::LaunchTargetKind::Win32App;
     os::ProcessLauncher::LaunchAsync(std::move(req));
+}
+
+void ThisPcDrivesView::ShowQuickFolderContextMenu(
+    size_t index,
+    PointI screen_pt,
+    const ui::PopupMenuPlacement* custom_placement) {
+    if (index >= quick_folders_.size() || GetHost() == nullptr || GetHost()->GetHwnd() == nullptr) {
+        return;
+    }
+
+    auto& popup = ui::PopupMenuWindow::Shared();
+    popup.BindServicesFromHostIfUnset(GetHost());
+
+    const auto& qf = quick_folders_[index];
+    const HWND hwnd = GetHost()->GetHwnd();
+    std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+
+    NavigationSidebarView::QuickAccessContextMenuParams params{};
+    params.target_path = qf.target_path;
+    params.display_name = qf.display_title;
+    params.icon_glyph = qf.icon_glyph;
+    params.owner_hwnd = hwnd;
+    params.pinned_mgr = pinned_mgr_;
+    params.desktop_model = desktop_model_;
+    params.file_op_engine = file_op_engine_;
+    params.thread_pool = thread_pool_;
+    params.render_engine =
+        (GetHost() != nullptr && GetHost()->GetRenderEngine() != nullptr)
+            ? GetHost()->GetRenderEngine()
+            : (context_menu_host_ != nullptr ? context_menu_host_->GetRenderEngine() : nullptr);
+    params.on_navigate = [weak_self](const std::wstring& path, SidebarOpenDisposition disp) {
+        if (auto locked = weak_self.lock()) {
+            auto* self = static_cast<ThisPcDrivesView*>(locked.get());
+            if (self->on_navigate_drive_) {
+                self->on_navigate_drive_(path, disp);
+            }
+        }
+    };
+    params.on_after_unpin = [weak_self]() {
+        if (auto locked = weak_self.lock()) {
+            static_cast<ThisPcDrivesView*>(locked.get())->RefreshQuickFolders();
+        }
+    };
+
+    auto items = NavigationSidebarView::BuildQuickAccessFolderContextMenuItems(params);
+    if (custom_placement != nullptr) {
+        (void)popup.ShowWithPlacement(hwnd, *custom_placement, std::move(items));
+    } else {
+        (void)popup.ShowAtScreenPoint(hwnd, screen_pt, std::move(items));
+    }
+}
+
+void ThisPcDrivesView::ShowQuickAccessHeaderContextMenu(PointI screen_pt) {
+    if (GetHost() == nullptr || GetHost()->GetHwnd() == nullptr) {
+        return;
+    }
+
+    auto& popup = ui::PopupMenuWindow::Shared();
+    popup.BindServicesFromHostIfUnset(GetHost());
+
+    const HWND hwnd = GetHost()->GetHwnd();
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+
+    std::vector<ui::PopupMenuItem> items;
+    {
+        ui::PopupMenuItem exp_it{};
+        exp_it.label = folders_section_expanded_
+                           ? (is_en ? L"Collapse" : ZhUiC(L"折叠"))
+                           : (is_en ? L"Expand" : ZhUiC(L"展开"));
+        exp_it.icon = folders_section_expanded_
+                          ? core::FluentIconGlyph::ChevronDown
+                          : core::FluentIconGlyph::ChevronRight;
+        exp_it.on_invoke = [weak_self]() {
+            if (auto locked = weak_self.lock()) {
+                auto* self = static_cast<ThisPcDrivesView*>(locked.get());
+                self->folders_section_expanded_ = !self->folders_section_expanded_;
+                if (!self->folders_section_expanded_ && self->selected_quick_folder_index_.has_value()) {
+                    self->selected_quick_folder_index_.reset();
+                    self->NotifySelectionSummary();
+                }
+                self->LayoutDriveCards();
+                self->Invalidate();
+            }
+        };
+        items.push_back(std::move(exp_it));
+    }
+    {
+        ui::PopupMenuItem hide_it{};
+        hide_it.label = is_en ? L"Hide Quick access folders" : ZhUiC(L"隐藏快速访问文件夹");
+        hide_it.icon = core::FluentIconGlyph::RedEye;
+        hide_it.on_invoke = [weak_self]() {
+            if (auto locked = weak_self.lock()) {
+                auto* self = static_cast<ThisPcDrivesView*>(locked.get());
+                if (self->on_toggle_quick_access_section_) {
+                    self->on_toggle_quick_access_section_(false);
+                } else {
+                    self->SetShowQuickAccessSection(false);
+                }
+            }
+        };
+        items.push_back(std::move(hide_it));
+    }
+
+    (void)popup.ShowAtScreenPoint(hwnd, screen_pt, std::move(items));
 }
 
 void ThisPcDrivesView::ShowDriveContextMenu(
@@ -2932,7 +3187,7 @@ void ThisPcDrivesView::ShowBackgroundContextMenu(
 
     std::vector<ui::PopupMenuItem> items;
 
-    if (on_toggle_nav_pane_ || on_toggle_command_bar_) {
+    if (on_toggle_nav_pane_ || on_toggle_command_bar_ || on_toggle_quick_access_section_) {
         ui::PopupMenuItem view_sub{};
         view_sub.label = is_en ? L"View" : ZhUiC(L"查看");
         view_sub.icon = core::FluentIconGlyph::ViewList;
@@ -2953,6 +3208,25 @@ void ThisPcDrivesView::ShowBackgroundContextMenu(
             auto cb = on_toggle_command_bar_;
             cmd_it.on_invoke = [cb, next = !cur_cmd]() { cb(next); };
             view_sub.submenu_items.push_back(std::move(cmd_it));
+        }
+        {
+            const bool cur_qa = is_quick_access_section_visible_
+                                    ? is_quick_access_section_visible_()
+                                    : show_quick_access_section_;
+            ui::PopupMenuItem qa_it{};
+            qa_it.label = is_en ? L"Quick access folders" : ZhUiC(L"快速访问文件夹");
+            qa_it.is_checked = cur_qa;
+            qa_it.on_invoke = [weak_self, next = !cur_qa]() {
+                if (auto locked = weak_self.lock()) {
+                    auto* self = static_cast<ThisPcDrivesView*>(locked.get());
+                    if (self->on_toggle_quick_access_section_) {
+                        self->on_toggle_quick_access_section_(next);
+                    } else {
+                        self->SetShowQuickAccessSection(next);
+                    }
+                }
+            };
+            view_sub.submenu_items.push_back(std::move(qa_it));
         }
         items.push_back(std::move(view_sub));
     }
@@ -3077,7 +3351,10 @@ void ThisPcDrivesView::ShowBackgroundContextMenu(
 }
 
 void ThisPcDrivesView::OpenToolbarActionsMenu(const ui::PopupMenuPlacement& placement) {
-    if (selected_index_.has_value() && *selected_index_ < drives_.size()) {
+    if (HasExpandedQuickFolders() && selected_quick_folder_index_.has_value() &&
+        *selected_quick_folder_index_ < quick_folders_.size()) {
+        ShowQuickFolderContextMenu(*selected_quick_folder_index_, placement.anchor_pt, &placement);
+    } else if (selected_index_.has_value() && *selected_index_ < drives_.size()) {
         ShowDriveContextMenu(*selected_index_, placement.anchor_pt, &placement);
     } else {
         ShowBackgroundContextMenu(placement.anchor_pt, &placement);
@@ -3085,11 +3362,22 @@ void ThisPcDrivesView::OpenToolbarActionsMenu(const ui::PopupMenuPlacement& plac
 }
 
 void ThisPcDrivesView::OpenPropertiesForSelectionOrThisPc() {
-    if (selected_index_.has_value() && *selected_index_ < drives_.size()) {
+    const HWND hwnd = (GetHost() && GetHost()->GetHwnd() && ::IsWindow(GetHost()->GetHwnd()))
+                          ? GetHost()->GetHwnd()
+                          : nullptr;
+    if (HasExpandedQuickFolders() && selected_quick_folder_index_.has_value() &&
+        *selected_quick_folder_index_ < quick_folders_.size()) {
+        const std::wstring effective_folder = NavigationSidebarView::ResolveEffectiveQuickAccessFolderPath(
+            quick_folders_[*selected_quick_folder_index_].target_path, desktop_model_);
+        if (!effective_folder.empty()) {
+            if (file_op_engine_ != nullptr) {
+                file_op_engine_->ShowNativePropertiesDialogAsync({effective_folder}, hwnd);
+            } else {
+                ::SHObjectProperties(hwnd, SHOP_FILEPATH, effective_folder.c_str(), nullptr);
+            }
+        }
+    } else if (selected_index_.has_value() && *selected_index_ < drives_.size()) {
         const auto& drv = drives_[*selected_index_];
-        const HWND hwnd = (GetHost() && GetHost()->GetHwnd() && ::IsWindow(GetHost()->GetHwnd()))
-                              ? GetHost()->GetHwnd()
-                              : nullptr;
         if (file_op_engine_ != nullptr) {
             file_op_engine_->ShowNativePropertiesDialogAsync({drv.root_path}, hwnd);
         } else {

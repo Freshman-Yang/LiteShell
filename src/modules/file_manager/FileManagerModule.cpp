@@ -2492,7 +2492,11 @@ private:
             ctx_.threadPool,
             ctx_.iconPipeline,
             ctx_.contextMenuHost,
-            ctx_.fileOpEngine);
+            ctx_.fileOpEngine,
+            ctx_.pinnedMgr,
+            ctx_.desktopModel);
+        bundle->this_pc_view->SetShowQuickAccessSection(
+            state_store_.GetLayoutState().show_this_pc_quick_access);
 
         bundle->this_pc_view->SetOnNavigateDrive(
             [raw_bundle, this](const std::wstring& drive_root, SidebarOpenDisposition disp) {
@@ -2837,6 +2841,26 @@ private:
                 [raw_bundle](bool show) {
                     if (raw_bundle->window) raw_bundle->window->SetShowNavPane(show);
                 });
+            bundle->this_pc_view->SetQuickAccessVisibilityHooks(
+                [raw_bundle]() {
+                    return raw_bundle->window ? raw_bundle->window->IsThisPcQuickAccessVisible() : true;
+                },
+                [raw_bundle](bool show) {
+                    if (raw_bundle->window) raw_bundle->window->SetShowThisPcQuickAccess(show);
+                });
+            bundle->window->SetOnShowThisPcQuickAccessChanged([this](bool show) {
+                for (const auto& b : windows_) {
+                    if (!b) {
+                        continue;
+                    }
+                    if (b->this_pc_view) {
+                        b->this_pc_view->SetShowQuickAccessSection(show);
+                    }
+                    if (b->window && b->window->IsThisPcQuickAccessVisible() != show) {
+                        b->window->SetShowThisPcQuickAccess(show, false);
+                    }
+                }
+            });
         }
         if (bundle->recycle_bin_view) {
             bundle->recycle_bin_view->SetChromeVisibilityHooks(

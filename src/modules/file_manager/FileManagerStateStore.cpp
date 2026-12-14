@@ -372,6 +372,21 @@ void FileManagerStateStore::SetShowCommandBar(bool show) {
     }
 }
 
+void FileManagerStateStore::SetShowThisPcQuickAccess(bool show) {
+    bool mutated = false;
+    {
+        std::unique_lock lock(mutex_);
+        if (state_.layout.show_this_pc_quick_access != show) {
+            state_.layout.show_this_pc_quick_access = show;
+            MarkDirtyLocked();
+            mutated = true;
+        }
+    }
+    if (mutated) {
+        NotifyDirtyListeners();
+    }
+}
+
 void FileManagerStateStore::SetPreviewPaneOpen(bool open) {
     bool mutated = false;
     {
@@ -650,6 +665,7 @@ std::string FileManagerStateStore::SerializeToToml(const FileManagerPersistentSt
         << static_cast<int32_t>(std::lround(state.layout.nav_sidebar_width_dip)) << "\n";
     oss << "show_nav_pane = " << (state.layout.show_nav_pane ? "true" : "false") << "\n";
     oss << "show_command_bar = " << (state.layout.show_command_bar ? "true" : "false") << "\n";
+    oss << "show_this_pc_quick_access = " << (state.layout.show_this_pc_quick_access ? "true" : "false") << "\n";
     oss << "preview_pane_open = " << (state.layout.preview_pane_open ? "true" : "false") << "\n";
     oss << "preview_pane_width_dip = "
         << static_cast<int32_t>(std::lround(state.layout.preview_pane_width_dip)) << "\n";
@@ -773,6 +789,8 @@ bool FileManagerStateStore::ParseFromToml(
                 (void)TryParseBool(raw_val, parsed.layout.show_nav_pane);
             } else if (key == "show_command_bar") {
                 (void)TryParseBool(raw_val, parsed.layout.show_command_bar);
+            } else if (key == "show_this_pc_quick_access") {
+                (void)TryParseBool(raw_val, parsed.layout.show_this_pc_quick_access);
             } else if (key == "preview_pane_open") {
                 (void)TryParseBool(raw_val, parsed.layout.preview_pane_open);
             } else if (key == "preview_pane_width_dip") {

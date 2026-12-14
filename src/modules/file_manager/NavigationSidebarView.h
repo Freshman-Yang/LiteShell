@@ -5,6 +5,7 @@
 #include "core/config/ConfigCenter.h"
 #include "ui/Widget.h"
 #include "ui/SmoothScrollController.h"
+#include "ui/controls/PopupMenuWindow.h"
 #include "ui/controls/ScrollBarControl.h"
 #include "shell_view/DesktopNamespaceModel.h"
 #include "shell_view/FileOperationEngine.h"
@@ -67,6 +68,28 @@ public:
         const std::wstring& target_path,
         SidebarOpenDisposition disposition)>;
     using BeforeEjectDriveCallback = std::function<void(wchar_t drive_letter)>;
+
+    struct QuickAccessContextMenuParams {
+        std::wstring target_path;
+        std::wstring display_name;
+        FluentIconGlyph icon_glyph = FluentIconGlyph::Folder;
+        HWND owner_hwnd = nullptr;
+        shell_view::PinnedItemsManager* pinned_mgr = nullptr;
+        shell_view::DesktopNamespaceModel* desktop_model = nullptr;
+        shell_view::FileOperationEngine* file_op_engine = nullptr;
+        core::ThreadPool* thread_pool = nullptr;
+        core::RenderEngine* render_engine = nullptr;
+        NavigateCallback on_navigate;
+        std::function<void()> on_after_unpin;
+    };
+
+    [[nodiscard]] static std::wstring ResolveQuickAccessDisplayName(std::wstring_view path);
+    [[nodiscard]] static FluentIconGlyph ResolveQuickAccessIconGlyph(std::wstring_view path);
+    [[nodiscard]] static std::wstring ResolveEffectiveQuickAccessFolderPath(
+        std::wstring_view target_path,
+        shell_view::DesktopNamespaceModel* desktop_model);
+    [[nodiscard]] static std::vector<ui::PopupMenuItem> BuildQuickAccessFolderContextMenuItems(
+        const QuickAccessContextMenuParams& params);
 
     inline static constexpr float kRowHeightDip = 32.0f;
     inline static constexpr float kHorizontalPaddingDip = 6.0f;
