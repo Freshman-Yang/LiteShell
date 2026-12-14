@@ -8,6 +8,7 @@
 #include "shell_view/IconExtractionPipeline.h"
 #include "ui/SmoothScrollController.h"
 #include "ui/Widget.h"
+#include "ui/controls/ScrollBarControl.h"
 
 #include <array>
 #include <cstdint>
@@ -160,7 +161,6 @@ private:
     [[nodiscard]] int32_t HitTestJumpTileAt(PointF local_pos_dip) const noexcept;
     [[nodiscard]] RectF GetJumpTileRect(int32_t tile_index) const noexcept;
     [[nodiscard]] RectF GetScrollTrackRect() const noexcept;
-    [[nodiscard]] RectF GetScrollThumbRect() const noexcept;
     void EnsureRowVisible(int32_t row_index);
 
     [[nodiscard]] ID2D1Bitmap1* FindCachedIcon(const shell_view::CatalogAppEntry& app) const noexcept;
@@ -198,9 +198,7 @@ private:
     int32_t hovered_jump_tile_ = -1;
     int32_t pressed_jump_tile_ = -1;
 
-    bool scrollbar_hovered_ = false;
-    bool scrollbar_dragging_ = false;
-    float scrollbar_drag_grab_y_ = 0.0f;
+    ui::InlineVerticalScrollbar scrollbar_;
     bool pointer_inside_ = false;
     PointF last_pointer_local_pos_dip_{};
     ui::SmoothScrollController smooth_scroll_;

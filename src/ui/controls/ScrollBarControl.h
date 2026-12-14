@@ -266,6 +266,207 @@ struct InlineVerticalScrollbar {
     }
 };
 
+// Lightweight stateless-metrics inline horizontal scrollbar helper for custom-painted views
+struct InlineHorizontalScrollbar {
+    bool hovered = false;
+    bool dragging = false;
+    float drag_grab_offset_dip = 0.0f;
+    float drag_start_scroll_dip = 0.0f;
+
+    void Reset() noexcept {
+        hovered = false;
+        dragging = false;
+        drag_grab_offset_dip = 0.0f;
+        drag_start_scroll_dip = 0.0f;
+    }
+
+    [[nodiscard]] ScrollbarVisualState GetVisualState() const noexcept {
+        if (dragging) {
+            return ScrollbarVisualState::Dragging;
+        }
+        if (hovered) {
+            return ScrollbarVisualState::Hovered;
+        }
+        return ScrollbarVisualState::Idle;
+    }
+
+    [[nodiscard]] static RectF MakeBottomTrackRect(
+        float track_left_dip,
+        float track_right_dip,
+        float container_bottom_dip,
+        float hit_height_dip = ScrollbarStyle::kHitTrackWidthDip) noexcept {
+        if (track_right_dip <= track_left_dip + 2.0f || container_bottom_dip <= hit_height_dip) {
+            return {};
+        }
+        return RectF{
+            track_left_dip,
+            container_bottom_dip - hit_height_dip,
+            track_right_dip,
+            container_bottom_dip,
+        };
+    }
+
+    [[nodiscard]] static float ComputeThumbWidth(
+        float track_width_dip,
+        float content_width_dip,
+        float viewport_width_dip,
+        float min_thumb_dip = ScrollbarStyle::kMinThumbLengthDip) noexcept {
+        if (track_width_dip <= 0.0f || content_width_dip <= 0.0f || viewport_width_dip <= 0.0f) {
+            return 0.0f;
+        }
+        const float ratio = std::clamp(viewport_width_dip / content_width_dip, 0.0f, 1.0f);
+        return std::clamp(
+            track_width_dip * ratio,
+            (std::min)(min_thumb_dip, track_width_dip),
+            track_width_dip);
+    }
+
+    [[nodiscard]] static RectF ComputeThumbHitRect(
+        const RectF& track_rc,
+        float content_width_dip,
+        float viewport_width_dip,
+        float scroll_offset_dip,
+        float min_thumb_dip = ScrollbarStyle::kMinThumbLengthDip) noexcept {
+        const float max_scroll = (std::max)(0.0f, content_width_dip - viewport_width_dip);
+        if (track_rc.IsEmpty() || max_scroll <= 0.5f) {
+            return {};
+        }
+        const float thumb_w = ComputeThumbWidth(
+            track_rc.Width(), content_width_dip, viewport_width_dip, min_thumb_dip);
+        const float travel = (std::max)(0.0f, track_rc.Width() - thumb_w);
+        const float ratio = std::clamp(scroll_offset_dip / max_scroll, 0.0f, 1.0f);
+        const float left = track_rc.left + travel * ratio;
+        return RectF{left, track_rc.top, left + thumb_w, track_rc.bottom};
+    }
+
+    bool UpdateHover(bool can_scroll, const RectF& track_rc, PointF local_pt) noexcept {
+        const bool next = can_scroll && !track_rc.IsEmpty() && track_rc.Contains(local_pt);
+        if (next != hovered) {
+            hovered = next;
+            return true;
+        }
+        return false;
+    }
+
+    bool HandleMouseDown(
+        const RectF& track_rc,
+        float content_width_dip,
+        float viewport_width_dip,
+        PointF local_pt,
+        float& in_out_scroll_dip,
+        float min_thumb_dip = ScrollbarStyle::kMinThumbLengthDip) noexcept {
+        const float max_scroll = (std::max)(0.0f, content_width_dip - viewport_width_dip);
+        if (max_scroll <= 0.5f || track_rc.IsEmpty() || !track_rc.Contains(local_pt)) {
+            return false;
+        }
+        const RectF thumb_rc = ComputeThumbHitRect(
+            track_rc, content_width_dip, viewport_width_dip, in_out_scroll_dip, min_thumb_dip);
+        dragging = true;
+        hovered = true;
+        drag_start_scroll_dip = in_out_scroll_dip;
+        if (local_pt.x >= thumb_rc.left && local_pt.x <= thumb_rc.right) {
+            drag_grab_offset_dip = local_pt.x - thumb_rc.left;
+        } else {
+            const float thumb_w = thumb_rc.Width();
+            const float travel = (std::max)(1.0f, track_rc.Width() - thumb_w);
+            const float centered_left = std::clamp(
+                local_pt.x - thumb_w * 0.5f - track_rc.left, 0.0f, travel);
+            in_out_scroll_dip = std::clamp((centered_left / travel) * max_scroll, 0.0f, max_scroll);
+            const RectF updated_thumb = ComputeThumbHitRect(
+                track_rc, content_width_dip, viewport_width_dip, in_out_scroll_dip, min_thumb_dip);
+            drag_grab_offset_dip = local_pt.x - updated_thumb.left;
+        }
+        return true;
+    }
+
+    bool HandleMouseMove(
+        const RectF& track_rc,
+        float content_width_dip,
+        float viewport_width_dip,
+        PointF local_pt,
+        float& in_out_scroll_dip,
+        bool* out_scroll_changed = nullptr,
+        float min_thumb_dip = ScrollbarStyle::kMinThumbLengthDip) noexcept {
+        if (out_scroll_changed != nullptr) {
+            *out_scroll_changed = false;
+        }
+        if (!dragging) {
+            return false;
+        }
+        const float max_scroll = (std::max)(0.0f, content_width_dip - viewport_width_dip);
+        if (max_scroll <= 0.5f || track_rc.IsEmpty()) {
+            return true;
+        }
+        float cross_dev = 0.0f;
+        if (local_pt.y < track_rc.top) {
+            cross_dev = track_rc.top - local_pt.y;
+        } else if (local_pt.y > track_rc.bottom) {
+            cross_dev = local_pt.y - track_rc.bottom;
+        }
+
+        float next_scroll = drag_start_scroll_dip;
+        if (cross_dev <= ScrollbarStyle::kDragToleranceDip) {
+            const float thumb_w = ComputeThumbWidth(
+                track_rc.Width(), content_width_dip, viewport_width_dip, min_thumb_dip);
+            const float travel = (std::max)(1.0f, track_rc.Width() - thumb_w);
+            const float rel_x = std::clamp(
+                local_pt.x - drag_grab_offset_dip - track_rc.left, 0.0f, travel);
+            next_scroll = std::clamp((rel_x / travel) * max_scroll, 0.0f, max_scroll);
+        }
+        if (std::abs(next_scroll - in_out_scroll_dip) > 0.05f) {
+            in_out_scroll_dip = next_scroll;
+            if (out_scroll_changed != nullptr) {
+                *out_scroll_changed = true;
+            }
+        }
+        return true;
+    }
+
+    bool HandleMouseUp(bool can_scroll, const RectF& track_rc, PointF local_pt) noexcept {
+        if (!dragging) {
+            return false;
+        }
+        dragging = false;
+        hovered = can_scroll && !track_rc.IsEmpty() && track_rc.Contains(local_pt);
+        return true;
+    }
+
+    void Paint(
+        const PaintContext& ctx,
+        const RectF& track_rc,
+        float content_width_dip,
+        float viewport_width_dip,
+        float scroll_offset_dip,
+        float bottom_edge_dip,
+        float bottom_inset_dip = ScrollbarStyle::kFlyoutRightInsetDip,
+        float min_thumb_dip = ScrollbarStyle::kMinThumbLengthDip) const {
+        if (!ctx.IsValid()) {
+            return;
+        }
+        const RectF thumb_hit = ComputeThumbHitRect(
+            track_rc, content_width_dip, viewport_width_dip, scroll_offset_dip, min_thumb_dip);
+        if (thumb_hit.IsEmpty()) {
+            return;
+        }
+        const ScrollbarVisualState st = GetVisualState();
+        const float h = ScrollbarStyle::ResolveThicknessDip(st);
+        const float bottom = bottom_edge_dip - bottom_inset_dip;
+        const float top = bottom - h;
+        const ColorRgba col = ScrollbarStyle::ResolveThumbColor(
+            ScrollbarStyle::IsDarkFromBrushes(ctx.brushes),
+            st,
+            ctx.accumulated_opacity);
+        if (ID2D1SolidColorBrush* br = ctx.brushes->GetOrCreateSolidBrush(col)) {
+            ctx.dc->FillRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(thumb_hit.left, top, thumb_hit.right, bottom),
+                    h * 0.5f,
+                    h * 0.5f),
+                br);
+        }
+    }
+};
+
 // ============================================================================
 // 4.1.3 ScrollBarControl: 3 -> 5 -> 6 DIP Dynamic Modern Capsule ScrollBar
 // Supports 150 DIP anti-drop perpendicular drag tolerance & track jump.

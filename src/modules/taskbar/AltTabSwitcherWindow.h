@@ -8,6 +8,7 @@
 #include "core/render/SwapChainSurface.h"
 #include "WindowCardHelpers.h"
 #include "WindowTracker.h"
+#include "ui/controls/ScrollBarControl.h"
 
 #include <atomic>
 #include <memory>
@@ -130,6 +131,13 @@ private:
     void SyncVisibleDwmThumbnails();
     void PaintFrame();
 
+    [[nodiscard]] bool HasScrollbar() const noexcept {
+        return max_top_row_ > 0 && !rows_.empty();
+    }
+    [[nodiscard]] float GetRowStrideDip() const noexcept {
+        return (std::max)(1.0f, card_height_dip_ + kCardGapDip);
+    }
+    [[nodiscard]] RectF GetScrollbarTrackRect() const noexcept;
     [[nodiscard]] bool IsCardInVisibleViewport(size_t card_index) const noexcept;
     [[nodiscard]] std::pair<size_t, size_t> GetVisibleCardIndexRange() const noexcept;
     [[nodiscard]] size_t FindClosestCardInRow(size_t target_row, float ref_center_x_dip) const noexcept;
@@ -166,6 +174,8 @@ private:
     size_t visible_rows_ = 1;
     size_t top_visible_row_ = 0;
     size_t max_top_row_ = 0;
+    ui::InlineVerticalScrollbar scrollbar_;
+    float scrollbar_drag_offset_dip_ = 0.0f;
 
     float preview_height_dip_ = kNormalPreviewHeightDip;
     float card_height_dip_ = kNormalHeaderHeightDip + kNormalPreviewHeightDip + kCardPreviewPadDip;

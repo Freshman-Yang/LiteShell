@@ -321,6 +321,9 @@ void WorkspaceOverviewWindow::Show(HMONITOR anchor_monitor) {
     preview_workspace_id_ = workspace_manager_->GetActiveWorkspaceId();
     top_visible_row_ = 0;
     grid_wheel_accum_ = 0;
+    grid_scrollbar_.Reset();
+    grid_scrollbar_drag_offset_dip_ = 0.0f;
+    ws_strip_scrollbar_.Reset();
     hovered_card_index_.reset();
     hovered_card_close_ = false;
     hovered_ws_tile_index_.reset();
@@ -394,6 +397,9 @@ void WorkspaceOverviewWindow::Dismiss() noexcept {
     drag_drop_tile_index_.reset();
     hovered_ws_scroll_left_ = false;
     hovered_ws_scroll_right_ = false;
+    grid_scrollbar_.Reset();
+    grid_scrollbar_drag_offset_dip_ = 0.0f;
+    ws_strip_scrollbar_.Reset();
     pending_hover_preview_ws_id_ = 0;
 
     if (IsValid()) {
@@ -488,6 +494,8 @@ void WorkspaceOverviewWindow::SetPreviewWorkspace(uint32_t workspace_id) {
     preview_workspace_id_ = workspace_id;
     top_visible_row_ = 0;
     grid_wheel_accum_ = 0;
+    grid_scrollbar_.Reset();
+    grid_scrollbar_drag_offset_dip_ = 0.0f;
     selected_card_index_.reset();
     hovered_card_index_.reset();
     RebuildDataAndLayout();
@@ -563,6 +571,23 @@ void WorkspaceOverviewWindow::RebuildDataAndLayout() {
 
     ComputeWindowGridLayout();
     ComputeWorkspaceStripLayout();
+
+    const bool had_sb_drag = grid_scrollbar_.dragging || ws_strip_scrollbar_.dragging;
+    if (!HasGridScrollbar()) {
+        grid_scrollbar_.Reset();
+        grid_scrollbar_drag_offset_dip_ = 0.0f;
+    } else if (grid_scrollbar_.dragging) {
+        const float max_scroll = static_cast<float>(max_top_row_) * GetGridRowStrideDip();
+        grid_scrollbar_drag_offset_dip_ = std::clamp(grid_scrollbar_drag_offset_dip_, 0.0f, max_scroll);
+    }
+    if (!HasWorkspaceStripScrollbar()) {
+        ws_strip_scrollbar_.Reset();
+    }
+    if (had_sb_drag && !grid_scrollbar_.dragging && !ws_strip_scrollbar_.dragging &&
+        !lbutton_down_on_card_ && rename_widget_host_.GetCapturedWidget() == nullptr &&
+        IsValid() && ::GetCapture() == GetHwnd()) {
+        ::ReleaseCapture();
+    }
 
     // Reposition active rename edit box if the desktop strip shifted around it.
     if (IsRenamingWorkspace()) {
@@ -1019,6 +1044,28 @@ bool WorkspaceOverviewWindow::ScrollWorkspaceStripBy(float delta_dip) noexcept {
     return true;
 }
 
+RectF WorkspaceOverviewWindow::GetGridScrollbarTrackRect() const noexcept {
+    if (!HasGridScrollbar()) {
+        return {};
+    }
+    return ui::InlineVerticalScrollbar::MakeRightTrackRect(
+        grid_viewport_dip_.right,
+        grid_viewport_dip_.top,
+        grid_viewport_dip_.bottom,
+        ui::ScrollbarStyle::kHitTrackWidthDip);
+}
+
+RectF WorkspaceOverviewWindow::GetWorkspaceStripScrollbarTrackRect() const noexcept {
+    if (!HasWorkspaceStripScrollbar()) {
+        return {};
+    }
+    return ui::InlineHorizontalScrollbar::MakeBottomTrackRect(
+        ws_strip_viewport_dip_.left,
+        ws_strip_viewport_dip_.right,
+        bottom_strip_rect_dip_.bottom,
+        ui::ScrollbarStyle::kHitTrackWidthDip);
+}
+
 void WorkspaceOverviewWindow::UpdateDragEdgeScrollTimer(PointF cursor_dip) noexcept {
     int desired_dir = 0;
     if (is_dragging_card_ && ws_strip_overflow_ && PointInRectF(bottom_strip_rect_dip_, cursor_dip)) {
@@ -1429,35 +1476,32 @@ void WorkspaceOverviewWindow::PaintFrame() {
 
     const bool is_dark = !ctx_.themeManager || ctx_.themeManager->GetResolvedTheme().is_dark_mode;
 
-    // 1.5 Subtle vertical scrollbar pill when multiple pages of window rows exist
-    if (max_top_row_ > 0 && !rows_.empty()) {
-        const float track_top = grid_viewport_dip_.top;
-        const float track_h = (std::max)(24.0f, grid_viewport_dip_.Height());
-        const float ratio = static_cast<float>(visible_rows_) / static_cast<float>(rows_.size());
-        const float thumb_h = (std::max)(28.0f, track_h * ratio);
-        const float scroll_frac = static_cast<float>(top_visible_row_) / static_cast<float>(max_top_row_);
-        const float thumb_y = track_top + (track_h - thumb_h) * scroll_frac;
-        const float track_x = grid_viewport_dip_.right - kGridScrollbarWidthDip;
-        const float sb_r = kGridScrollbarWidthDip * 0.5f;
+    // 1.5 Unified Modern Interactive Vertical Scrollbar when multiple pages of window rows exist
+    if (HasGridScrollbar()) {
+        ui::PaintContext sb_ctx{};
+        sb_ctx.dc = dc;
+        sb_ctx.brushes = ctx_.brushFontCache;
+        sb_ctx.engine = ctx_.renderEngine;
+        sb_ctx.dpi = dpi;
+        sb_ctx.scale_factor = surface_.GetScaleFactor();
+        sb_ctx.accumulated_opacity = 1.0f;
 
-        if (auto* track_br = ctx_.brushFontCache->GetOrCreateSolidBrush(
-                is_dark ? ColorRgba{1.0f, 1.0f, 1.0f, 0.08f} : ColorRgba{0.0f, 0.0f, 0.0f, 0.07f})) {
-            dc->FillRoundedRectangle(
-                D2D1::RoundedRect(
-                    D2D1::RectF(track_x, track_top, track_x + kGridScrollbarWidthDip, track_top + track_h),
-                    sb_r,
-                    sb_r),
-                track_br);
-        }
-        if (auto* thumb_br = ctx_.brushFontCache->GetOrCreateSolidBrush(
-                ctx_.brushFontCache->GetBrushColor(core::ThemeBrushRole::TextSecondary).WithAlpha(0.55f))) {
-            dc->FillRoundedRectangle(
-                D2D1::RoundedRect(
-                    D2D1::RectF(track_x, thumb_y, track_x + kGridScrollbarWidthDip, thumb_y + thumb_h),
-                    sb_r,
-                    sb_r),
-                thumb_br);
-        }
+        const RectF sb_track = GetGridScrollbarTrackRect();
+        const float stride = GetGridRowStrideDip();
+        const float content_h = static_cast<float>(rows_.size()) * stride;
+        const float viewport_h = static_cast<float>(visible_rows_) * stride;
+        const float scroll_dip = grid_scrollbar_.dragging
+            ? grid_scrollbar_drag_offset_dip_
+            : (static_cast<float>(top_visible_row_) * stride);
+        grid_scrollbar_.Paint(
+            sb_ctx,
+            sb_track,
+            content_h,
+            viewport_h,
+            scroll_dip,
+            grid_viewport_dip_.right,
+            ui::ScrollbarStyle::kFlyoutRightInsetDip,
+            28.0f);
     }
 
     // 2. Win11 Bottom Desktop Strip (title above each 16:9 wallpaper desktop card)
@@ -1727,30 +1771,28 @@ void WorkspaceOverviewWindow::PaintFrame() {
         }
         dc->PopAxisAlignedClip();
 
-        // Draw subtle horizontal scroll indicator below viewport tiles
-        if (ws_strip_max_scroll_x_dip_ > 0.5f) {
-            const float track_w = ws_strip_viewport_dip_.Width();
-            const float total_content_w = track_w + ws_strip_max_scroll_x_dip_;
-            const float thumb_w = (std::max)(36.0f, track_w * (track_w / total_content_w));
-            const float ratio = ws_strip_scroll_x_dip_ / ws_strip_max_scroll_x_dip_;
-            const float thumb_x = ws_strip_viewport_dip_.left + (track_w - thumb_w) * ratio;
-            const float bar_y = bottom_strip_rect_dip_.bottom - 7.0f;
-            if (auto* track_br = ctx_.brushFontCache->GetOrCreateSolidBrush(
-                    is_dark ? ColorRgba{1.0f, 1.0f, 1.0f, 0.08f} : ColorRgba{0.0f, 0.0f, 0.0f, 0.07f})) {
-                dc->FillRoundedRectangle(
-                    D2D1::RoundedRect(
-                        D2D1::RectF(ws_strip_viewport_dip_.left, bar_y, ws_strip_viewport_dip_.right, bar_y + 3.0f),
-                        1.5f, 1.5f),
-                    track_br);
-            }
-            if (auto* thumb_br = ctx_.brushFontCache->GetOrCreateSolidBrush(
-                    ctx_.brushFontCache->GetBrushColor(core::ThemeBrushRole::TextSecondary).WithAlpha(0.55f))) {
-                dc->FillRoundedRectangle(
-                    D2D1::RoundedRect(
-                        D2D1::RectF(thumb_x, bar_y, thumb_x + thumb_w, bar_y + 3.0f),
-                        1.5f, 1.5f),
-                    thumb_br);
-            }
+        // Unified Modern Interactive Horizontal Scrollbar below viewport tiles
+        if (HasWorkspaceStripScrollbar()) {
+            ui::PaintContext sb_ctx{};
+            sb_ctx.dc = dc;
+            sb_ctx.brushes = ctx_.brushFontCache;
+            sb_ctx.engine = ctx_.renderEngine;
+            sb_ctx.dpi = dpi;
+            sb_ctx.scale_factor = surface_.GetScaleFactor();
+            sb_ctx.accumulated_opacity = 1.0f;
+
+            const RectF sb_track = GetWorkspaceStripScrollbarTrackRect();
+            const float viewport_w = sb_track.Width();
+            const float content_w = viewport_w + ws_strip_max_scroll_x_dip_;
+            ws_strip_scrollbar_.Paint(
+                sb_ctx,
+                sb_track,
+                content_w,
+                viewport_w,
+                ws_strip_scroll_x_dip_,
+                bottom_strip_rect_dip_.bottom,
+                ui::ScrollbarStyle::kFlyoutRightInsetDip,
+                36.0f);
         }
 
         // Draw pinned '+ New desktop' tile outside the scroll clip so it stays always reachable
@@ -2843,6 +2885,9 @@ std::optional<LRESULT> WorkspaceOverviewWindow::HandleMessage(
                 static_cast<float>(cur_pt.y) / scale,
             };
 
+            if (grid_scrollbar_.dragging || ws_strip_scrollbar_.dragging) {
+                return 0;
+            }
             if (IsRenamingWorkspace() && PointInRectF(rename_edit_box_->GetWindowBounds(), pt)) {
                 return 0;
             }
@@ -2917,6 +2962,77 @@ std::optional<LRESULT> WorkspaceOverviewWindow::HandleMessage(
                 }
             }
 
+            if (grid_scrollbar_.dragging) {
+                if (!HasGridScrollbar()) {
+                    grid_scrollbar_.Reset();
+                    grid_scrollbar_drag_offset_dip_ = 0.0f;
+                    if (::GetCapture() == GetHwnd()) {
+                        ::ReleaseCapture();
+                    }
+                    PaintFrame();
+                    return 0;
+                }
+                const RectF sb_track = GetGridScrollbarTrackRect();
+                const float stride = GetGridRowStrideDip();
+                const float content_h = static_cast<float>(rows_.size()) * stride;
+                const float viewport_h = static_cast<float>(visible_rows_) * stride;
+                bool sb_changed = false;
+                if (grid_scrollbar_.HandleMouseMove(
+                        sb_track,
+                        content_h,
+                        viewport_h,
+                        pt,
+                        grid_scrollbar_drag_offset_dip_,
+                        &sb_changed,
+                        28.0f)) {
+                    if (sb_changed) {
+                        const int64_t rounded_row = static_cast<int64_t>(
+                            std::llround(grid_scrollbar_drag_offset_dip_ / stride));
+                        const size_t next_top = static_cast<size_t>(
+                            std::clamp<int64_t>(rounded_row, 0, static_cast<int64_t>(max_top_row_)));
+                        if (next_top != top_visible_row_) {
+                            top_visible_row_ = next_top;
+                            grid_wheel_accum_ = 0;
+                            RecalculateWindowCardRects();
+                            SyncVisibleDwmThumbnails();
+                        }
+                        PaintFrame();
+                    }
+                    return 0;
+                }
+            }
+
+            if (ws_strip_scrollbar_.dragging) {
+                if (!HasWorkspaceStripScrollbar()) {
+                    ws_strip_scrollbar_.Reset();
+                    if (::GetCapture() == GetHwnd()) {
+                        ::ReleaseCapture();
+                    }
+                    PaintFrame();
+                    return 0;
+                }
+                const RectF sb_track = GetWorkspaceStripScrollbarTrackRect();
+                const float viewport_w = sb_track.Width();
+                const float content_w = viewport_w + ws_strip_max_scroll_x_dip_;
+                float scroll_x = ws_strip_scroll_x_dip_;
+                bool sb_changed = false;
+                if (ws_strip_scrollbar_.HandleMouseMove(
+                        sb_track,
+                        content_w,
+                        viewport_w,
+                        pt,
+                        scroll_x,
+                        &sb_changed,
+                        36.0f)) {
+                    if (sb_changed) {
+                        ws_strip_scroll_x_dip_ = std::clamp(scroll_x, 0.0f, ws_strip_max_scroll_x_dip_);
+                        UpdateWorkspaceTileRectsForScroll();
+                        PaintFrame();
+                    }
+                    return 0;
+                }
+            }
+
             if (lbutton_down_on_card_) {
                 drag_cursor_dip_ = pt;
                 if (!is_dragging_card_) {
@@ -2938,17 +3054,30 @@ std::optional<LRESULT> WorkspaceOverviewWindow::HandleMessage(
                 }
             }
 
+            const bool grid_sb_hov_changed =
+                grid_scrollbar_.UpdateHover(HasGridScrollbar(), GetGridScrollbarTrackRect(), pt);
+            const bool strip_sb_hov_changed =
+                ws_strip_scrollbar_.UpdateHover(
+                    HasWorkspaceStripScrollbar(), GetWorkspaceStripScrollbarTrackRect(), pt);
+            const bool over_any_scrollbar = grid_scrollbar_.hovered || ws_strip_scrollbar_.hovered;
+
             bool on_card_close = false;
-            auto hit_card = HitTestWindowCard(pt, &on_card_close);
+            std::optional<size_t> hit_card;
             bool on_ws_close = false;
             bool on_ws_label = false;
-            auto hit_tile = HitTestWorkspaceTile(pt, &on_ws_close, &on_ws_label);
-            const bool on_scroll_left =
-                ws_strip_overflow_ && PointInRectF(ws_scroll_left_btn_dip_, pt);
-            const bool on_scroll_right =
-                ws_strip_overflow_ && PointInRectF(ws_scroll_right_btn_dip_, pt);
+            std::optional<size_t> hit_tile;
+            bool on_scroll_left = false;
+            bool on_scroll_right = false;
+            if (!over_any_scrollbar) {
+                hit_card = HitTestWindowCard(pt, &on_card_close);
+                hit_tile = HitTestWorkspaceTile(pt, &on_ws_close, &on_ws_label);
+                on_scroll_left = ws_strip_overflow_ && PointInRectF(ws_scroll_left_btn_dip_, pt);
+                on_scroll_right = ws_strip_overflow_ && PointInRectF(ws_scroll_right_btn_dip_, pt);
+            }
 
             const bool hover_changed =
+                grid_sb_hov_changed ||
+                strip_sb_hov_changed ||
                 (hit_card != hovered_card_index_) ||
                 (on_card_close != hovered_card_close_) ||
                 (hit_tile != hovered_ws_tile_index_) ||
@@ -2989,7 +3118,9 @@ std::optional<LRESULT> WorkspaceOverviewWindow::HandleMessage(
             if (IsRenamingWorkspace() || rename_widget_host_.GetHoveredWidget() != nullptr) {
                 (void)rename_widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam);
             }
-            if (!is_dragging_card_) {
+            if (!is_dragging_card_ && !grid_scrollbar_.dragging && !ws_strip_scrollbar_.dragging) {
+                grid_scrollbar_.hovered = false;
+                ws_strip_scrollbar_.hovered = false;
                 hovered_card_index_.reset();
                 hovered_card_close_ = false;
                 hovered_ws_tile_index_.reset();
@@ -3067,6 +3198,69 @@ std::optional<LRESULT> WorkspaceOverviewWindow::HandleMessage(
             const bool was_renaming = IsRenamingWorkspace();
             if (was_renaming) {
                 EndRenameWorkspaceTile(true);
+            }
+
+            if (HasGridScrollbar()) {
+                const RectF sb_track = GetGridScrollbarTrackRect();
+                const float stride = GetGridRowStrideDip();
+                const float content_h = static_cast<float>(rows_.size()) * stride;
+                const float viewport_h = static_cast<float>(visible_rows_) * stride;
+                float scroll_dip = static_cast<float>(top_visible_row_) * stride;
+                if (grid_scrollbar_.HandleMouseDown(
+                        sb_track, content_h, viewport_h, pt, scroll_dip, 28.0f)) {
+                    grid_scrollbar_drag_offset_dip_ = scroll_dip;
+                    ws_strip_scrollbar_.hovered = false;
+                    hovered_card_index_.reset();
+                    hovered_card_close_ = false;
+                    hovered_ws_tile_index_.reset();
+                    hovered_ws_tile_close_ = false;
+                    hovered_ws_tile_label_ = false;
+                    hovered_ws_scroll_left_ = false;
+                    hovered_ws_scroll_right_ = false;
+                    if (pending_hover_preview_ws_id_ != 0) {
+                        pending_hover_preview_ws_id_ = 0;
+                        ::KillTimer(GetHwnd(), kTimerIdHoverPreview);
+                    }
+                    const int64_t rounded_row = static_cast<int64_t>(std::llround(scroll_dip / stride));
+                    const size_t next_top = static_cast<size_t>(
+                        std::clamp<int64_t>(rounded_row, 0, static_cast<int64_t>(max_top_row_)));
+                    if (next_top != top_visible_row_) {
+                        top_visible_row_ = next_top;
+                        grid_wheel_accum_ = 0;
+                        RecalculateWindowCardRects();
+                        SyncVisibleDwmThumbnails();
+                    }
+                    ::SetCapture(GetHwnd());
+                    PaintFrame();
+                    return 0;
+                }
+            }
+
+            if (HasWorkspaceStripScrollbar()) {
+                const RectF sb_track = GetWorkspaceStripScrollbarTrackRect();
+                const float viewport_w = sb_track.Width();
+                const float content_w = viewport_w + ws_strip_max_scroll_x_dip_;
+                float scroll_x = ws_strip_scroll_x_dip_;
+                if (ws_strip_scrollbar_.HandleMouseDown(
+                        sb_track, content_w, viewport_w, pt, scroll_x, 36.0f)) {
+                    grid_scrollbar_.hovered = false;
+                    hovered_card_index_.reset();
+                    hovered_card_close_ = false;
+                    hovered_ws_tile_index_.reset();
+                    hovered_ws_tile_close_ = false;
+                    hovered_ws_tile_label_ = false;
+                    hovered_ws_scroll_left_ = false;
+                    hovered_ws_scroll_right_ = false;
+                    if (pending_hover_preview_ws_id_ != 0) {
+                        pending_hover_preview_ws_id_ = 0;
+                        ::KillTimer(GetHwnd(), kTimerIdHoverPreview);
+                    }
+                    ws_strip_scroll_x_dip_ = std::clamp(scroll_x, 0.0f, ws_strip_max_scroll_x_dip_);
+                    UpdateWorkspaceTileRectsForScroll();
+                    ::SetCapture(GetHwnd());
+                    PaintFrame();
+                    return 0;
+                }
             }
 
             if (ws_strip_overflow_) {
@@ -3151,6 +3345,43 @@ std::optional<LRESULT> WorkspaceOverviewWindow::HandleMessage(
                     (void)rename_widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam);
                     return 0;
                 }
+            }
+            if (grid_scrollbar_.dragging || ws_strip_scrollbar_.dragging) {
+                const float scale = (std::max)(0.5f, surface_.GetScaleFactor());
+                const PointF pt{
+                    static_cast<float>(GET_X_LPARAM(lparam)) / scale,
+                    static_cast<float>(GET_Y_LPARAM(lparam)) / scale,
+                };
+                if (grid_scrollbar_.dragging) {
+                    (void)grid_scrollbar_.HandleMouseUp(
+                        HasGridScrollbar(), GetGridScrollbarTrackRect(), pt);
+                    grid_scrollbar_drag_offset_dip_ =
+                        static_cast<float>(top_visible_row_) * GetGridRowStrideDip();
+                }
+                if (ws_strip_scrollbar_.dragging) {
+                    (void)ws_strip_scrollbar_.HandleMouseUp(
+                        HasWorkspaceStripScrollbar(), GetWorkspaceStripScrollbarTrackRect(), pt);
+                }
+                if (::GetCapture() == GetHwnd()) {
+                    ::ReleaseCapture();
+                }
+                const bool over_any_scrollbar = grid_scrollbar_.hovered || ws_strip_scrollbar_.hovered;
+                if (!over_any_scrollbar) {
+                    bool on_card_close = false;
+                    hovered_card_index_ = HitTestWindowCard(pt, &on_card_close);
+                    hovered_card_close_ = on_card_close;
+                    bool on_ws_close = false;
+                    bool on_ws_label = false;
+                    hovered_ws_tile_index_ = HitTestWorkspaceTile(pt, &on_ws_close, &on_ws_label);
+                    hovered_ws_tile_close_ = on_ws_close;
+                    hovered_ws_tile_label_ = on_ws_label;
+                    hovered_ws_scroll_left_ =
+                        ws_strip_overflow_ && PointInRectF(ws_scroll_left_btn_dip_, pt);
+                    hovered_ws_scroll_right_ =
+                        ws_strip_overflow_ && PointInRectF(ws_scroll_right_btn_dip_, pt);
+                }
+                PaintFrame();
+                return 0;
             }
             if (lbutton_down_on_card_) {
                 const float scale = (std::max)(0.5f, surface_.GetScaleFactor());
@@ -3255,6 +3486,17 @@ std::optional<LRESULT> WorkspaceOverviewWindow::HandleMessage(
             if (IsRenamingWorkspace() || rename_widget_host_.GetCapturedWidget() != nullptr) {
                 (void)rename_widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam);
             }
+            bool sb_capture_cleared = false;
+            if (grid_scrollbar_.dragging) {
+                grid_scrollbar_.dragging = false;
+                grid_scrollbar_drag_offset_dip_ =
+                    static_cast<float>(top_visible_row_) * GetGridRowStrideDip();
+                sb_capture_cleared = true;
+            }
+            if (ws_strip_scrollbar_.dragging) {
+                ws_strip_scrollbar_.dragging = false;
+                sb_capture_cleared = true;
+            }
             if (lbutton_down_on_card_ || is_dragging_card_) {
                 StopDragEdgeScrollTimer();
                 lbutton_down_on_card_ = false;
@@ -3265,6 +3507,8 @@ std::optional<LRESULT> WorkspaceOverviewWindow::HandleMessage(
                     SyncVisibleDwmThumbnails();
                     PaintFrame();
                 }
+            } else if (sb_capture_cleared && is_open_) {
+                PaintFrame();
             }
             return 0;
         }

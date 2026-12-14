@@ -11,6 +11,7 @@
 #include "WorkspaceManager.h"
 #include "ui/Widget.h"
 #include "ui/controls/InlineEditBox.h"
+#include "ui/controls/ScrollBarControl.h"
 
 #include <atomic>
 #include <memory>
@@ -60,7 +61,6 @@ public:
     inline static constexpr float kDenseMinCardWidthDip = 120.0f;
     inline static constexpr float kDenseMaxCardWidthDip = 252.0f;
 
-    inline static constexpr float kGridScrollbarWidthDip = 5.0f;
     inline static constexpr float kGridScrollbarGutterDip = 14.0f;
 
     inline static constexpr float kWsTileLabelHeightDip = 24.0f;
@@ -161,6 +161,17 @@ private:
     void UpdateWorkspaceTileRectsForScroll() noexcept;
     void EnsureWorkspaceTileVisible(uint32_t workspace_id) noexcept;
     bool ScrollWorkspaceStripBy(float delta_dip) noexcept;
+    [[nodiscard]] bool HasGridScrollbar() const noexcept {
+        return max_top_row_ > 0 && !rows_.empty();
+    }
+    [[nodiscard]] float GetGridRowStrideDip() const noexcept {
+        return (std::max)(1.0f, card_height_dip_ + kCardGapDip);
+    }
+    [[nodiscard]] RectF GetGridScrollbarTrackRect() const noexcept;
+    [[nodiscard]] bool HasWorkspaceStripScrollbar() const noexcept {
+        return ws_strip_overflow_ && ws_strip_max_scroll_x_dip_ > 0.5f;
+    }
+    [[nodiscard]] RectF GetWorkspaceStripScrollbarTrackRect() const noexcept;
     void UpdateDragEdgeScrollTimer(PointF cursor_dip) noexcept;
     void StopDragEdgeScrollTimer() noexcept;
     void UnregisterAllDwmThumbnails() noexcept;
@@ -278,6 +289,9 @@ private:
     size_t visible_rows_ = 1;
     size_t max_top_row_ = 0;
     int grid_wheel_accum_ = 0;
+    ui::InlineVerticalScrollbar grid_scrollbar_;
+    float grid_scrollbar_drag_offset_dip_ = 0.0f;
+    ui::InlineHorizontalScrollbar ws_strip_scrollbar_;
 
     std::optional<size_t> selected_card_index_;
     std::optional<size_t> hovered_card_index_;

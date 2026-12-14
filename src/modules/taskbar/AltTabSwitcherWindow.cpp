@@ -21,7 +21,6 @@ constexpr wchar_t kAltTabWindowClass[] = L"LiteShell_AltTabSwitcherWnd";
 constexpr UINT_PTR kTimerIdShowDelay = 0x7101;
 constexpr UINT_PTR kTimerIdAltAliveGuard = 0x7102;
 constexpr float kMouseHoverArmThresholdPx = 4.0f;
-constexpr float kScrollbarWidthDip = 5.0f;
 constexpr float kScrollbarGutterDip = 12.0f;
 
 } // namespace
@@ -275,6 +274,8 @@ void AltTabSwitcherWindow::BeginSession(bool forward) {
 
     top_visible_row_ = 0;
     max_top_row_ = 0;
+    scrollbar_.Reset();
+    scrollbar_drag_offset_dip_ = 0.0f;
     hovered_card_index_.reset();
     hovered_close_button_ = false;
     pressed_card_index_.reset();
@@ -327,6 +328,8 @@ void AltTabSwitcherWindow::ShowSwitcherWindow() {
     }
     mouse_hover_armed_ = false;
     mouse_tracking_active_ = false;
+    scrollbar_.Reset();
+    scrollbar_drag_offset_dip_ = 0.0f;
     hovered_card_index_.reset();
     hovered_close_button_ = false;
 
@@ -385,6 +388,9 @@ void AltTabSwitcherWindow::CloseSessionAndCleanup() noexcept {
     if (IsValid()) {
         ::KillTimer(GetHwnd(), kTimerIdShowDelay);
         ::KillTimer(GetHwnd(), kTimerIdAltAliveGuard);
+        if (::GetCapture() == GetHwnd()) {
+            ::ReleaseCapture();
+        }
     }
 
     if (ctx_.inputHook) {
@@ -397,6 +403,8 @@ void AltTabSwitcherWindow::CloseSessionAndCleanup() noexcept {
     selected_index_ = 0;
     top_visible_row_ = 0;
     max_top_row_ = 0;
+    scrollbar_.Reset();
+    scrollbar_drag_offset_dip_ = 0.0f;
     hovered_card_index_.reset();
     hovered_close_button_ = false;
     pressed_card_index_.reset();
@@ -803,6 +811,18 @@ void AltTabSwitcherWindow::ComputeAdaptiveRowLayout() {
     max_top_row_ = (rows_.size() > visible_rows_) ? (rows_.size() - visible_rows_) : 0;
     top_visible_row_ = (std::min)(top_visible_row_, max_top_row_);
 
+    const bool was_sb_dragging = scrollbar_.dragging;
+    if (!HasScrollbar()) {
+        scrollbar_.Reset();
+        scrollbar_drag_offset_dip_ = 0.0f;
+    } else if (scrollbar_.dragging) {
+        const float max_scroll = static_cast<float>(max_top_row_) * GetRowStrideDip();
+        scrollbar_drag_offset_dip_ = std::clamp(scrollbar_drag_offset_dip_, 0.0f, max_scroll);
+    }
+    if (was_sb_dragging && !scrollbar_.dragging && IsValid() && ::GetCapture() == GetHwnd()) {
+        ::ReleaseCapture();
+    }
+
     const float scrollbar_reserve = (max_top_row_ > 0) ? kScrollbarGutterDip : 0.0f;
     content_width_dip_ = widest_row;
     window_width_dip_ = kOuterPaddingDip * 2.0f + content_width_dip_ + scrollbar_reserve;
@@ -1187,28 +1207,50 @@ void AltTabSwitcherWindow::PaintFrame() {
         }
     }
 
-    // 3. Subtle vertical scrollbar pill when multiple pages of rows exist
-    if (max_top_row_ > 0 && !rows_.empty()) {
-        const float track_top = kOuterPaddingDip;
-        const float track_h = (std::max)(24.0f, size_dip.height - kOuterPaddingDip * 2.0f);
-        const float ratio = static_cast<float>(visible_rows_) / static_cast<float>(rows_.size());
-        const float thumb_h = (std::max)(28.0f, track_h * ratio);
-        const float scroll_frac =
-            static_cast<float>(top_visible_row_) / static_cast<float>(max_top_row_);
-        const float thumb_y = track_top + (track_h - thumb_h) * scroll_frac;
-        const float thumb_x = size_dip.width - kOuterPaddingDip * 0.5f - kScrollbarWidthDip * 0.5f;
+    // 3. Unified Modern Interactive Vertical Scrollbar when multiple pages of rows exist
+    if (HasScrollbar()) {
+        ui::PaintContext sb_ctx{};
+        sb_ctx.dc = dc;
+        sb_ctx.brushes = ctx_.brushFontCache;
+        sb_ctx.engine = ctx_.renderEngine;
+        sb_ctx.dpi = dpi;
+        sb_ctx.scale_factor = surface_.GetScaleFactor();
+        sb_ctx.accumulated_opacity = 1.0f;
 
-        if (auto* sb_br = ctx_.brushFontCache->GetBrush(core::ThemeBrushRole::TextSecondary)) {
-            const D2D1_ROUNDED_RECT sb_rr = D2D1::RoundedRect(
-                D2D1::RectF(thumb_x, thumb_y, thumb_x + kScrollbarWidthDip, thumb_y + thumb_h),
-                kScrollbarWidthDip * 0.5f,
-                kScrollbarWidthDip * 0.5f);
-            dc->FillRoundedRectangle(sb_rr, sb_br);
-        }
+        const RectF sb_track = GetScrollbarTrackRect();
+        const float stride = GetRowStrideDip();
+        const float content_h = static_cast<float>(rows_.size()) * stride;
+        const float viewport_h = static_cast<float>(visible_rows_) * stride;
+        const float scroll_dip = scrollbar_.dragging
+            ? scrollbar_drag_offset_dip_
+            : (static_cast<float>(top_visible_row_) * stride);
+        scrollbar_.Paint(
+            sb_ctx,
+            sb_track,
+            content_h,
+            viewport_h,
+            scroll_dip,
+            size_dip.width,
+            ui::ScrollbarStyle::kFlyoutRightInsetDip,
+            28.0f);
     }
 
     (void)surface_.EndDrawAndPresent(false);
     icon_cache_.ClearTransient();
+}
+
+RectF AltTabSwitcherWindow::GetScrollbarTrackRect() const noexcept {
+    if (!HasScrollbar()) {
+        return {};
+    }
+    const SizeF size_dip = surface_.IsValid()
+        ? surface_.GetSizeDip()
+        : SizeF{window_width_dip_, window_height_dip_};
+    return ui::InlineVerticalScrollbar::MakeRightTrackRect(
+        size_dip.width,
+        kOuterPaddingDip,
+        size_dip.height - kOuterPaddingDip,
+        ui::ScrollbarStyle::kHitTrackWidthDip);
 }
 
 std::optional<size_t> AltTabSwitcherWindow::HitTestCard(
@@ -1316,6 +1358,49 @@ std::optional<LRESULT> AltTabSwitcherWindow::HandleMessage(
                 }
             }
 
+            const PointF local_dip{
+                PxToDip(GET_X_LPARAM(lparam)),
+                PxToDip(GET_Y_LPARAM(lparam))};
+
+            if (scrollbar_.dragging) {
+                if (!HasScrollbar()) {
+                    scrollbar_.Reset();
+                    scrollbar_drag_offset_dip_ = 0.0f;
+                    if (::GetCapture() == GetHwnd()) {
+                        ::ReleaseCapture();
+                    }
+                    PaintFrame();
+                    return 0;
+                }
+                const RectF sb_track = GetScrollbarTrackRect();
+                const float stride = GetRowStrideDip();
+                const float content_h = static_cast<float>(rows_.size()) * stride;
+                const float viewport_h = static_cast<float>(visible_rows_) * stride;
+                bool sb_changed = false;
+                if (scrollbar_.HandleMouseMove(
+                        sb_track,
+                        content_h,
+                        viewport_h,
+                        local_dip,
+                        scrollbar_drag_offset_dip_,
+                        &sb_changed,
+                        28.0f)) {
+                    if (sb_changed) {
+                        const int64_t rounded_row = static_cast<int64_t>(
+                            std::llround(scrollbar_drag_offset_dip_ / stride));
+                        const size_t next_top = static_cast<size_t>(
+                            std::clamp<int64_t>(rounded_row, 0, static_cast<int64_t>(max_top_row_)));
+                        if (next_top != top_visible_row_) {
+                            top_visible_row_ = next_top;
+                            RecalculateCardRects();
+                            SyncVisibleDwmThumbnails();
+                        }
+                        PaintFrame();
+                    }
+                    return 0;
+                }
+            }
+
             if (!mouse_hover_armed_) {
                 POINT cur_pt{};
                 if (::GetCursorPos(&cur_pt)) {
@@ -1331,12 +1416,14 @@ std::optional<LRESULT> AltTabSwitcherWindow::HandleMessage(
                 return 0;
             }
 
-            const PointF local_dip{
-                PxToDip(GET_X_LPARAM(lparam)),
-                PxToDip(GET_Y_LPARAM(lparam))};
+            const bool sb_hov_changed =
+                scrollbar_.UpdateHover(HasScrollbar(), GetScrollbarTrackRect(), local_dip);
             bool on_close = false;
-            const auto hit = HitTestCard(local_dip, &on_close);
-            if (hit != hovered_card_index_ || on_close != hovered_close_button_) {
+            std::optional<size_t> hit;
+            if (!scrollbar_.hovered) {
+                hit = HitTestCard(local_dip, &on_close);
+            }
+            if (sb_hov_changed || hit != hovered_card_index_ || on_close != hovered_close_button_) {
                 hovered_card_index_ = hit;
                 hovered_close_button_ = on_close;
                 PaintFrame();
@@ -1346,7 +1433,9 @@ std::optional<LRESULT> AltTabSwitcherWindow::HandleMessage(
 
         case WM_MOUSELEAVE: {
             mouse_tracking_active_ = false;
-            if (hovered_card_index_.has_value() || hovered_close_button_) {
+            if (!scrollbar_.dragging &&
+                (scrollbar_.hovered || hovered_card_index_.has_value() || hovered_close_button_)) {
+                scrollbar_.hovered = false;
                 hovered_card_index_.reset();
                 hovered_close_button_ = false;
                 if (is_shown_) {
@@ -1357,7 +1446,7 @@ std::optional<LRESULT> AltTabSwitcherWindow::HandleMessage(
         }
 
         case WM_MOUSEWHEEL: {
-            if (is_shown_ && max_top_row_ > 0) {
+            if (is_shown_ && max_top_row_ > 0 && !scrollbar_.dragging) {
                 const int delta = GET_WHEEL_DELTA_WPARAM(wparam);
                 size_t next_top = top_visible_row_;
                 if (delta < 0 && next_top < max_top_row_) {
@@ -1385,6 +1474,32 @@ std::optional<LRESULT> AltTabSwitcherWindow::HandleMessage(
             const PointF local_dip{
                 PxToDip(GET_X_LPARAM(lparam)),
                 PxToDip(GET_Y_LPARAM(lparam))};
+            if (HasScrollbar()) {
+                const RectF sb_track = GetScrollbarTrackRect();
+                const float stride = GetRowStrideDip();
+                const float content_h = static_cast<float>(rows_.size()) * stride;
+                const float viewport_h = static_cast<float>(visible_rows_) * stride;
+                float scroll_dip = static_cast<float>(top_visible_row_) * stride;
+                if (scrollbar_.HandleMouseDown(
+                        sb_track, content_h, viewport_h, local_dip, scroll_dip, 28.0f)) {
+                    scrollbar_drag_offset_dip_ = scroll_dip;
+                    hovered_card_index_.reset();
+                    hovered_close_button_ = false;
+                    pressed_card_index_.reset();
+                    pressed_close_button_ = false;
+                    const int64_t rounded_row = static_cast<int64_t>(std::llround(scroll_dip / stride));
+                    const size_t next_top = static_cast<size_t>(
+                        std::clamp<int64_t>(rounded_row, 0, static_cast<int64_t>(max_top_row_)));
+                    if (next_top != top_visible_row_) {
+                        top_visible_row_ = next_top;
+                        RecalculateCardRects();
+                        SyncVisibleDwmThumbnails();
+                    }
+                    ::SetCapture(GetHwnd());
+                    PaintFrame();
+                    return 0;
+                }
+            }
             bool on_close = false;
             pressed_card_index_ = HitTestCard(local_dip, &on_close);
             pressed_close_button_ = on_close;
@@ -1398,6 +1513,20 @@ std::optional<LRESULT> AltTabSwitcherWindow::HandleMessage(
             const PointF local_dip{
                 PxToDip(GET_X_LPARAM(lparam)),
                 PxToDip(GET_Y_LPARAM(lparam))};
+            if (scrollbar_.dragging) {
+                (void)scrollbar_.HandleMouseUp(HasScrollbar(), GetScrollbarTrackRect(), local_dip);
+                scrollbar_drag_offset_dip_ = static_cast<float>(top_visible_row_) * GetRowStrideDip();
+                if (::GetCapture() == GetHwnd()) {
+                    ::ReleaseCapture();
+                }
+                if (!scrollbar_.hovered) {
+                    bool on_close = false;
+                    hovered_card_index_ = HitTestCard(local_dip, &on_close);
+                    hovered_close_button_ = on_close;
+                }
+                PaintFrame();
+                return 0;
+            }
             bool on_close = false;
             const auto hit = HitTestCard(local_dip, &on_close);
             const auto pressed = pressed_card_index_;
@@ -1411,6 +1540,17 @@ std::optional<LRESULT> AltTabSwitcherWindow::HandleMessage(
                 } else if (!pressed_close) {
                     selected_index_ = *hit;
                     CommitSelection();
+                }
+            }
+            return 0;
+        }
+
+        case WM_CAPTURECHANGED: {
+            if (scrollbar_.dragging) {
+                scrollbar_.dragging = false;
+                scrollbar_drag_offset_dip_ = static_cast<float>(top_visible_row_) * GetRowStrideDip();
+                if (is_shown_) {
+                    PaintFrame();
                 }
             }
             return 0;
