@@ -1684,7 +1684,9 @@ void FileOperationEngine::RenameItemAsync(
                 return Result<FileOperationOutcome>::Ok(std::move(nop));
             }
 
-            constexpr DWORD kFlags = FOFX_SHOWELEVATIONPROMPT;
+            // Include FOF_SILENT so single-item rename never spawns/tears down a hidden progress
+            // host window that steals foreground/keyboard focus (e.g., during Tab continuous rename).
+            constexpr DWORD kFlags = FOF_SILENT | FOFX_SHOWELEVATIONPROMPT;
             auto op_res = CreateConfiguredFileOperation(owner_hwnd, kFlags);
             if (op_res.IsError()) {
                 return Result<FileOperationOutcome>::Err(op_res.Error());
@@ -2072,7 +2074,10 @@ void FileOperationEngine::CreateNewItemAsync(
          record_undo]() -> Result<FileOperationOutcome> {
             const std::wstring clean_folder = FileSystemUtils::StripExtendedLengthPrefix(folder);
 
-            constexpr DWORD kFlags = FOF_RENAMEONCOLLISION | FOFX_SHOWELEVATIONPROMPT;
+            // Include FOF_SILENT so IFileOperation does not create/tear down its internal progress
+            // host window on Win11, which otherwise deactivates owner_hwnd (WM_ACTIVATE(WA_INACTIVE) /
+            // WM_KILLFOCUS) right before inline rename starts for the newly created item.
+            constexpr DWORD kFlags = FOF_SILENT | FOF_RENAMEONCOLLISION | FOFX_SHOWELEVATIONPROMPT;
             auto op_res = CreateConfiguredFileOperation(owner_hwnd, kFlags);
             if (op_res.IsError()) {
                 return Result<FileOperationOutcome>::Err(op_res.Error());

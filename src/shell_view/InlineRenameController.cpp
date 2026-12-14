@@ -105,6 +105,37 @@ void ApplyEditBoxPresentationForTarget(
     };
 }
 
+// Ensure Win32 keyboard focus is mounted on the host HWND before focusing the virtual edit box
+// (skip WS_EX_NOACTIVATE flyouts such as Start Menu, which manage activation via
+// WidgetHost::SetTextInputFocusCallback).
+void EnsureHostWindowKeyboardFocus(HWND host_hwnd) noexcept {
+    if (host_hwnd == nullptr ||
+        ::IsWindow(host_hwnd) == FALSE ||
+        ::IsWindowVisible(host_hwnd) == FALSE ||
+        ::IsWindowEnabled(host_hwnd) == FALSE ||
+        ::IsIconic(host_hwnd) != FALSE ||
+        (::GetWindowLongPtrW(host_hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0) {
+        return;
+    }
+    const HWND cur_fg = ::GetForegroundWindow();
+    if (cur_fg == host_hwnd) {
+        if (::GetFocus() != host_hwnd) {
+            (void)::SetFocus(host_hwnd);
+        }
+        return;
+    }
+    DWORD fg_pid = 0;
+    if (cur_fg != nullptr) {
+        (void)::GetWindowThreadProcessId(cur_fg, &fg_pid);
+    }
+    if (cur_fg == nullptr || fg_pid == ::GetCurrentProcessId()) {
+        (void)::SetForegroundWindow(host_hwnd);
+        if (::GetFocus() != host_hwnd) {
+            (void)::SetFocus(host_hwnd);
+        }
+    }
+}
+
 } // namespace
 
 InlineRenameController::InlineRenameController() {
@@ -205,6 +236,9 @@ bool InlineRenameController::BeginRename(
         }
     }
 
+    EnsureHostWindowKeyboardFocus(
+        (edit_box_->GetHost() != nullptr) ? edit_box_->GetHost()->GetHwnd() : owner_hwnd_);
+
     active_ = true;
     suppress_text_change_recursion_ = true;
     ApplyEditBoxPresentationForTarget(*edit_box_, target);
@@ -273,6 +307,8 @@ bool InlineRenameController::CommitCurrentRename() {
     auto reopen_edit_session_for_revision = [&]() {
         current_target_ = target_snapshot;
         preserved_hidden_extension_ = hidden_ext_snapshot;
+        EnsureHostWindowKeyboardFocus(
+            (edit_box_->GetHost() != nullptr) ? edit_box_->GetHost()->GetHwnd() : owner_hwnd_);
         active_ = true;
         suppress_text_change_recursion_ = true;
         ApplyEditBoxPresentationForTarget(*edit_box_, target_snapshot);
