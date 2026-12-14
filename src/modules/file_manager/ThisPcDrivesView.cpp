@@ -1613,6 +1613,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
     const ColorRgba txt_pri_col = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
     const bool is_dark_theme = (txt_pri_col.r > 0.5f);
+    const bool pane_focused = IsFocused();
 
     auto resolve_card_fill_brush = [&](bool is_sel, bool is_hov) -> ID2D1Brush* {
         if (is_glass_mode) {
@@ -1620,28 +1621,54 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                 ? ColorRgba{1.0f, 1.0f, 1.0f, is_hov ? 0.095f : 0.058f}
                 : ColorRgba{1.0f, 1.0f, 1.0f, is_hov ? 0.82f : 0.68f};
             if (is_sel) {
-                const ColorRgba sel = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
-                const float mix = is_hov ? 0.24f : 0.18f;
-                base = ColorRgba{
-                    LerpFloat(base.r, sel.r, mix),
-                    LerpFloat(base.g, sel.g, mix),
-                    LerpFloat(base.b, sel.b, mix),
-                    is_dark_theme ? (is_hov ? 0.18f : 0.14f) : (is_hov ? 0.84f : 0.72f),
-                };
+                if (pane_focused) {
+                    const ColorRgba sel = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+                    const float mix = is_hov ? 0.24f : 0.18f;
+                    base = ColorRgba{
+                        LerpFloat(base.r, sel.r, mix),
+                        LerpFloat(base.g, sel.g, mix),
+                        LerpFloat(base.b, sel.b, mix),
+                        is_dark_theme ? (is_hov ? 0.18f : 0.14f) : (is_hov ? 0.84f : 0.72f),
+                    };
+                } else {
+                    const ColorRgba target = is_dark_theme
+                        ? ColorRgba{1.0f, 1.0f, 1.0f, 1.0f}
+                        : ColorRgba{0.0f, 0.0f, 0.0f, 1.0f};
+                    const float mix = is_hov ? 0.13f : 0.095f;
+                    base = ColorRgba{
+                        LerpFloat(base.r, target.r, mix),
+                        LerpFloat(base.g, target.g, mix),
+                        LerpFloat(base.b, target.b, mix),
+                        is_dark_theme ? (is_hov ? 0.145f : 0.115f) : (is_hov ? 0.84f : 0.76f),
+                    };
+                }
             }
             return ctx.brushes->GetOrCreateSolidBrush(base);
         }
 
         ColorRgba base = surf_pal.address_well;
         if (is_sel) {
-            const ColorRgba sel = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
-            const float mix = is_hov ? 0.24f : 0.18f;
-            base = ColorRgba{
-                LerpFloat(base.r, sel.r, mix),
-                LerpFloat(base.g, sel.g, mix),
-                LerpFloat(base.b, sel.b, mix),
-                (std::max)(base.a, 0.94f),
-            };
+            if (pane_focused) {
+                const ColorRgba sel = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+                const float mix = is_hov ? 0.24f : 0.18f;
+                base = ColorRgba{
+                    LerpFloat(base.r, sel.r, mix),
+                    LerpFloat(base.g, sel.g, mix),
+                    LerpFloat(base.b, sel.b, mix),
+                    (std::max)(base.a, 0.94f),
+                };
+            } else {
+                const ColorRgba target = is_dark_theme
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, 1.0f}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, 1.0f};
+                const float mix = is_hov ? 0.13f : 0.095f;
+                base = ColorRgba{
+                    LerpFloat(base.r, target.r, mix),
+                    LerpFloat(base.g, target.g, mix),
+                    LerpFloat(base.b, target.b, mix),
+                    (std::max)(base.a, 0.94f),
+                };
+            }
         } else if (is_hov || !is_dark_theme) {
             const ColorRgba target = is_dark_theme
                 ? ColorRgba{1.0f, 1.0f, 1.0f, 1.0f}
@@ -1731,8 +1758,8 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                     }
                 }
                 // Use translucent fill contrast for resting/hovered grid cards;
-                // stroke only the single selected card to avoid overflowing UMA GPU inline geometry pools.
-                if (is_sel) {
+                // stroke only the single selected card when active-focused.
+                if (is_sel && pane_focused) {
                     if (ID2D1Brush* border_b = ctx.brushes->GetBrush(ThemeBrushRole::Accent)) {
                         const D2D1_ROUNDED_RECT rr_stroke = D2D1::RoundedRect(
                             D2D1::RectF(rc.left + 0.5f, rc.top + 0.5f, rc.right - 0.5f, rc.bottom - 0.5f),
@@ -1810,7 +1837,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
             ctx.dc->FillRoundedRectangle(rrect, bg_brush);
         }
 
-        if (is_sel) {
+        if (is_sel && pane_focused) {
             if (ID2D1Brush* border_brush = ctx.brushes->GetBrush(ThemeBrushRole::Accent)) {
                 const D2D1_ROUNDED_RECT stroke_rr = D2D1::RoundedRect(
                     D2D1::RectF(card_rc.left + 0.5f, card_rc.top + 0.5f, card_rc.right - 0.5f, card_rc.bottom - 0.5f),
@@ -2040,6 +2067,10 @@ void ThisPcDrivesView::OnMouseDown(ui::MouseEvent& event) {
     if (event.button == ui::MouseButton::Left) {
         if (!folders_header_rect_doc_.IsEmpty() && folders_header_rect_doc_.Contains(doc_pt)) {
             folders_section_expanded_ = !folders_section_expanded_;
+            if (!folders_section_expanded_ && selected_quick_folder_index_.has_value()) {
+                selected_quick_folder_index_.reset();
+                NotifySelectionSummary();
+            }
             LayoutDriveCards();
             Invalidate();
             event.handled = true;
@@ -2047,6 +2078,10 @@ void ThisPcDrivesView::OnMouseDown(ui::MouseEvent& event) {
         }
         if (!drives_header_rect_doc_.IsEmpty() && drives_header_rect_doc_.Contains(doc_pt)) {
             drives_section_expanded_ = !drives_section_expanded_;
+            if (!drives_section_expanded_ && selected_index_.has_value()) {
+                selected_index_.reset();
+                NotifySelectionSummary();
+            }
             LayoutDriveCards();
             Invalidate();
             event.handled = true;
@@ -2102,6 +2137,7 @@ void ThisPcDrivesView::OnMouseDown(ui::MouseEvent& event) {
         ActivateDriveAtIndex(*hit, SidebarOpenDisposition::NewBackgroundTab);
         event.handled = true;
     } else if (event.button == ui::MouseButton::Right) {
+        RequestFocus();
         right_pressed_ = true;
         right_pressed_card_index_ = hit;
         CaptureMouse();
@@ -2224,6 +2260,149 @@ void ThisPcDrivesView::OnMouseWheel(ui::MouseEvent& event) {
     event.handled = true;
 }
 
+void ThisPcDrivesView::EnsureSelectionVisible() {
+    RectF target_doc_rc{};
+    if (folders_section_expanded_ && selected_quick_folder_index_.has_value() &&
+        *selected_quick_folder_index_ < quick_folders_.size()) {
+        target_doc_rc = quick_folders_[*selected_quick_folder_index_].card_rect_local;
+    } else if (drives_section_expanded_ && selected_index_.has_value() &&
+               *selected_index_ < drives_.size()) {
+        target_doc_rc = drives_[*selected_index_].card_rect_local;
+    } else {
+        return;
+    }
+    const RectF local = GetLocalBounds();
+    if (local.Height() <= 1.0f || target_doc_rc.IsEmpty()) {
+        return;
+    }
+    float target_scroll = scroll_offset_y_dip_;
+    if (target_doc_rc.top < scroll_offset_y_dip_ + 12.0f) {
+        target_scroll = (std::max)(0.0f, target_doc_rc.top - 12.0f);
+    } else if (target_doc_rc.bottom > scroll_offset_y_dip_ + local.Height() - 12.0f) {
+        target_scroll = target_doc_rc.bottom - local.Height() + 12.0f;
+    }
+    const float max_scroll = v_scrollbar_ ? v_scrollbar_->GetMaxScrollOffset() : (std::max)(0.0f, total_content_height_dip_ - local.Height());
+    target_scroll = std::clamp(target_scroll, 0.0f, max_scroll);
+    if (std::abs(target_scroll - scroll_offset_y_dip_) > 0.05f) {
+        scroll_offset_y_dip_ = target_scroll;
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_dip_);
+        if (v_scrollbar_) {
+            v_scrollbar_->SetScrollOffset(scroll_offset_y_dip_);
+        }
+    }
+}
+
+void ThisPcDrivesView::OnFocusGained() {
+    const bool has_visible_sel =
+        (folders_section_expanded_ && selected_quick_folder_index_.has_value() &&
+         *selected_quick_folder_index_ < quick_folders_.size()) ||
+        (drives_section_expanded_ && selected_index_.has_value() &&
+         *selected_index_ < drives_.size());
+    if (GetHost() != nullptr && GetHost()->IsFocusFromKeyboard() && !has_visible_sel) {
+        selected_quick_folder_index_.reset();
+        selected_index_.reset();
+        if (folders_section_expanded_ && !quick_folders_.empty()) {
+            selected_quick_folder_index_ = 0;
+        } else if (drives_section_expanded_ && !drives_.empty()) {
+            selected_index_ = 0;
+        }
+        EnsureSelectionVisible();
+        NotifySelectionSummary();
+    }
+    Invalidate();
+}
+
+void ThisPcDrivesView::OnFocusLost() {
+    type_ahead_buf_.clear();
+    Invalidate();
+}
+
+void ThisPcDrivesView::OnChar(ui::CharEvent& event) {
+    if (rename_controller_.IsRenaming()) {
+        return;
+    }
+    if (ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl) ||
+        ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Alt)) {
+        return;
+    }
+    const wchar_t ch = event.ch;
+    if (ch < 0x20 || (ch == L' ' && type_ahead_buf_.empty())) {
+        return;
+    }
+
+    const size_t qf_count = folders_section_expanded_ ? quick_folders_.size() : 0;
+    const size_t drv_count = drives_section_expanded_ ? drives_.size() : 0;
+    const size_t total = qf_count + drv_count;
+    if (total == 0) {
+        return;
+    }
+
+    const uint64_t now_ms = ::GetTickCount64();
+    if (now_ms - type_ahead_last_tick_ms_ > 700ULL) {
+        type_ahead_buf_.clear();
+    }
+    type_ahead_last_tick_ms_ = now_ms;
+
+    const wchar_t low_ch = static_cast<wchar_t>(::towlower(ch));
+    const bool single_repeat = (type_ahead_buf_.size() == 1 && type_ahead_buf_[0] == low_ch);
+    if (!single_repeat) {
+        type_ahead_buf_.push_back(low_ch);
+    }
+
+    size_t cur = 0;
+    if (selected_quick_folder_index_.has_value() && *selected_quick_folder_index_ < qf_count) {
+        cur = *selected_quick_folder_index_;
+    } else if (selected_index_.has_value() && *selected_index_ < drv_count) {
+        cur = qf_count + *selected_index_;
+    }
+    const size_t start = single_repeat ? ((cur + 1) % total) : cur;
+
+    auto starts_with_ci = [](std::wstring_view text, const std::wstring& prefix) -> bool {
+        if (text.size() < prefix.size()) return false;
+        for (size_t i = 0; i < prefix.size(); ++i) {
+            if (static_cast<wchar_t>(::towlower(text[i])) != prefix[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    for (size_t offset = 0; offset < total; ++offset) {
+        const size_t idx = (start + offset) % total;
+        bool matched = false;
+        if (idx < qf_count) {
+            const auto& qf = quick_folders_[idx];
+            const std::wstring_view title =
+                (qf.zh_title != nullptr && qf.en_title != nullptr)
+                    ? TrZhEn(qf.zh_title, qf.en_title)
+                    : std::wstring_view(qf.display_title);
+            matched = starts_with_ci(title, type_ahead_buf_);
+        } else {
+            const auto& drv = drives_[idx - qf_count];
+            const wchar_t letter_str[2] = {drv.drive_letter, L'\0'};
+            matched = starts_with_ci(drv.display_title, type_ahead_buf_) ||
+                      starts_with_ci(std::wstring_view(letter_str, 1), type_ahead_buf_);
+        }
+        if (matched) {
+            if (auto* h = GetHost()) {
+                h->SetFocusFromKeyboard(true);
+            }
+            if (idx < qf_count) {
+                selected_quick_folder_index_ = idx;
+                selected_index_.reset();
+            } else {
+                selected_quick_folder_index_.reset();
+                selected_index_ = idx - qf_count;
+            }
+            EnsureSelectionVisible();
+            NotifySelectionSummary();
+            Invalidate();
+            event.handled = true;
+            return;
+        }
+    }
+}
+
 void ThisPcDrivesView::OnKeyDown(ui::KeyEvent& event) {
     if (rename_controller_.IsRenaming() && rename_controller_.HandleKeyDown(event)) {
         return;
@@ -2249,13 +2428,22 @@ void ThisPcDrivesView::OnKeyDown(ui::KeyEvent& event) {
         if (GetHost() != nullptr && GetHost()->GetHwnd() != nullptr) {
             const uint32_t dpi = GetHost()->GetDpi();
             PointF target_win_pt = LocalToWindow(PointF{24.0f, 24.0f});
-            if (selected_index_.has_value() && *selected_index_ < drives_.size()) {
+            const bool valid_qf =
+                folders_section_expanded_ && selected_quick_folder_index_.has_value() &&
+                *selected_quick_folder_index_ < quick_folders_.size();
+            const bool valid_drv =
+                drives_section_expanded_ && selected_index_.has_value() &&
+                *selected_index_ < drives_.size();
+            if (valid_qf) {
+                const RectF card_local = quick_folders_[*selected_quick_folder_index_].card_rect_local.Offset(0.0f, -scroll_offset_y_dip_);
+                target_win_pt = LocalToWindow(PointF{card_local.left + 36.0f, card_local.top + 36.0f});
+            } else if (valid_drv) {
                 const RectF card_local = drives_[*selected_index_].card_rect_local.Offset(0.0f, -scroll_offset_y_dip_);
                 target_win_pt = LocalToWindow(PointF{card_local.left + 36.0f, card_local.top + 36.0f});
             }
             POINT pt{DipToPhysical(target_win_pt.x, dpi), DipToPhysical(target_win_pt.y, dpi)};
             ::ClientToScreen(GetHost()->GetHwnd(), &pt);
-            if (selected_index_.has_value() && *selected_index_ < drives_.size()) {
+            if (valid_drv) {
                 ShowDriveContextMenu(*selected_index_, PointI{pt.x, pt.y}, nullptr);
             } else {
                 ShowBackgroundContextMenu(PointI{pt.x, pt.y}, nullptr);
@@ -2265,11 +2453,14 @@ void ThisPcDrivesView::OnKeyDown(ui::KeyEvent& event) {
         return;
     }
 
-    if (drives_.empty()) {
+    const size_t qf_count = folders_section_expanded_ ? quick_folders_.size() : 0;
+    const size_t drv_count = drives_section_expanded_ ? drives_.size() : 0;
+    const size_t total_count = qf_count + drv_count;
+    if (total_count == 0) {
         return;
     }
 
-    if (event.virtual_key == VK_F2 && selected_index_.has_value() &&
+    if (event.virtual_key == VK_F2 && drives_section_expanded_ && selected_index_.has_value() &&
         *selected_index_ < drives_.size()) {
         if (BeginInlineRenameDrive(*selected_index_)) {
             event.handled = true;
@@ -2278,7 +2469,7 @@ void ThisPcDrivesView::OnKeyDown(ui::KeyEvent& event) {
     }
 
     if (ctrl && !alt && !shift && event.virtual_key == 'V' &&
-        selected_index_.has_value() && *selected_index_ < drives_.size()) {
+        drives_section_expanded_ && selected_index_.has_value() && *selected_index_ < drives_.size()) {
         const auto& drv = drives_[*selected_index_];
         if (drv.bitlocker_state != DriveBitLockerState::Locked && !drv.is_offline_or_timeout &&
             drv.drive_type != DRIVE_CDROM && file_op_engine_ != nullptr &&
@@ -2301,25 +2492,123 @@ void ThisPcDrivesView::OnKeyDown(ui::KeyEvent& event) {
         return;
     }
 
-    if (event.virtual_key == VK_RETURN && selected_index_.has_value() &&
-        *selected_index_ < drives_.size()) {
+    if (event.virtual_key == VK_RETURN && !alt) {
         const SidebarOpenDisposition disp =
             ctrl ? SidebarOpenDisposition::NewBackgroundTab
                  : (shift ? SidebarOpenDisposition::NewWindow : SidebarOpenDisposition::CurrentTab);
-        ActivateDriveAtIndex(*selected_index_, disp);
-        event.handled = true;
-        return;
+        if (folders_section_expanded_ && selected_quick_folder_index_.has_value() &&
+            *selected_quick_folder_index_ < quick_folders_.size()) {
+            if (on_navigate_drive_) {
+                on_navigate_drive_(quick_folders_[*selected_quick_folder_index_].target_path, disp);
+            }
+            event.handled = true;
+            return;
+        }
+        if (drives_section_expanded_ && selected_index_.has_value() && *selected_index_ < drives_.size()) {
+            ActivateDriveAtIndex(*selected_index_, disp);
+            event.handled = true;
+            return;
+        }
     }
 
-    if (event.virtual_key == VK_LEFT || event.virtual_key == VK_UP) {
-        const size_t cur = selected_index_.value_or(0);
-        selected_index_ = (cur > 0) ? (cur - 1) : 0;
-        NotifySelectionSummary();
-        Invalidate();
-        event.handled = true;
-    } else if (event.virtual_key == VK_RIGHT || event.virtual_key == VK_DOWN) {
-        const size_t cur = selected_index_.value_or(0);
-        selected_index_ = (std::min)(drives_.size() - 1, cur + 1);
+    if (!alt && !ctrl &&
+        (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT ||
+         event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
+         event.virtual_key == VK_HOME || event.virtual_key == VK_END ||
+         event.virtual_key == VK_PRIOR || event.virtual_key == VK_NEXT)) {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
+
+        auto measure_cols = [](const auto& vec) -> size_t {
+            if (vec.empty()) return 1;
+            const float row0_top = vec[0].card_rect_local.top;
+            size_t cols = 0;
+            for (const auto& item : vec) {
+                if (std::abs(item.card_rect_local.top - row0_top) < 2.0f) {
+                    ++cols;
+                } else {
+                    break;
+                }
+            }
+            return (std::max)(size_t{1}, cols);
+        };
+
+        const size_t qf_cols = (qf_count > 0) ? measure_cols(quick_folders_) : 1;
+        const size_t drv_cols = (drv_count > 0) ? measure_cols(drives_) : 1;
+
+        const bool in_qf = (selected_quick_folder_index_.has_value() && *selected_quick_folder_index_ < qf_count);
+        const bool in_drv = (selected_index_.has_value() && *selected_index_ < drv_count);
+
+        auto select_qf = [&](size_t idx) {
+            selected_quick_folder_index_ = (std::min)(idx, qf_count - 1);
+            selected_index_.reset();
+        };
+        auto select_drv = [&](size_t idx) {
+            selected_quick_folder_index_.reset();
+            selected_index_ = (std::min)(idx, drv_count - 1);
+        };
+        auto select_linear = [&](size_t linear_idx) {
+            if (linear_idx < qf_count) {
+                select_qf(linear_idx);
+            } else {
+                select_drv(linear_idx - qf_count);
+            }
+        };
+
+        if (!in_qf && !in_drv) {
+            select_linear(event.virtual_key == VK_END ? (total_count - 1) : 0);
+        } else if (event.virtual_key == VK_HOME) {
+            select_linear(0);
+        } else if (event.virtual_key == VK_END) {
+            select_linear(total_count - 1);
+        } else if (event.virtual_key == VK_LEFT) {
+            const size_t cur = in_qf ? *selected_quick_folder_index_ : (qf_count + *selected_index_);
+            select_linear((cur > 0) ? (cur - 1) : 0);
+        } else if (event.virtual_key == VK_RIGHT) {
+            const size_t cur = in_qf ? *selected_quick_folder_index_ : (qf_count + *selected_index_);
+            select_linear((cur + 1 < total_count) ? (cur + 1) : (total_count - 1));
+        } else if (event.virtual_key == VK_UP || event.virtual_key == VK_PRIOR) {
+            const size_t rows_jump = (event.virtual_key == VK_PRIOR) ? 3 : 1;
+            if (in_qf) {
+                const size_t cur = *selected_quick_folder_index_;
+                const size_t step = qf_cols * rows_jump;
+                select_qf((cur >= step) ? (cur - step) : (cur % qf_cols));
+            } else {
+                const size_t cur = *selected_index_;
+                const size_t step = drv_cols * rows_jump;
+                if (cur >= step) {
+                    select_drv(cur - step);
+                } else if (qf_count > 0) {
+                    const size_t col = cur % drv_cols;
+                    const size_t last_qf_row = (qf_count - 1) / qf_cols;
+                    const size_t target_qf = (std::min)(qf_count - 1, last_qf_row * qf_cols + (std::min)(col, qf_cols - 1));
+                    select_qf(target_qf);
+                } else {
+                    select_drv(0);
+                }
+            }
+        } else if (event.virtual_key == VK_DOWN || event.virtual_key == VK_NEXT) {
+            const size_t rows_jump = (event.virtual_key == VK_NEXT) ? 3 : 1;
+            if (in_qf) {
+                const size_t cur = *selected_quick_folder_index_;
+                const size_t step = qf_cols * rows_jump;
+                if (cur + step < qf_count) {
+                    select_qf(cur + step);
+                } else if (drv_count > 0) {
+                    const size_t col = cur % qf_cols;
+                    select_drv((std::min)(drv_count - 1, (std::min)(col, drv_cols - 1)));
+                } else {
+                    select_qf(qf_count - 1);
+                }
+            } else {
+                const size_t cur = *selected_index_;
+                const size_t step = drv_cols * rows_jump;
+                select_drv((cur + step < drv_count) ? (cur + step) : (drv_count - 1));
+            }
+        }
+
+        EnsureSelectionVisible();
         NotifySelectionSummary();
         Invalidate();
         event.handled = true;
@@ -2816,6 +3105,19 @@ bool ThisPcDrivesView::BeginInlineRenameSelectedDrive() {
         return BeginInlineRenameDrive(*selected_index_);
     }
     return false;
+}
+
+void ThisPcDrivesView::ClearSelection() {
+    if (rename_controller_.IsRenaming()) {
+        rename_controller_.CancelRename();
+    }
+    type_ahead_buf_.clear();
+    if (selected_index_.has_value() || selected_quick_folder_index_.has_value()) {
+        selected_index_.reset();
+        selected_quick_folder_index_.reset();
+        NotifySelectionSummary();
+        Invalidate();
+    }
 }
 
 void ThisPcDrivesView::NotifySelectionSummary() {

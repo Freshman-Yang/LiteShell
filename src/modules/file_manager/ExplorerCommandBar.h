@@ -129,11 +129,18 @@ public:
     void SetOnToggleCommandBar(BoolToggleCallback cb) { on_toggle_command_bar_ = std::move(cb); }
     void SetOnToggleNavPane(BoolToggleCallback cb) { on_toggle_nav_pane_ = std::move(cb); }
     void SetOnEjectDriveClicked(EjectDriveCallback cb) { on_eject_drive_ = std::move(cb); }
+    void SetOnEscapeToContent(SimpleCommandCallback cb) { on_escape_to_content_ = std::move(cb); }
+
+    void FocusFromKeyboard(bool from_end = false);
 
     // Widget overrides
+    [[nodiscard]] bool PreservesFocusOnMouseDown() const noexcept override { return true; }
     void Arrange(const RectF& final_rect_dip) override;
     void OnPaint(const ui::PaintContext& ctx) override;
     void OnPaintOverlay(const ui::PaintContext& ctx) override;
+    void OnKeyDown(ui::KeyEvent& event) override;
+    void OnFocusGained() override;
+    void OnFocusLost() override;
 
 private:
     enum class CommandSlot : uint8_t {
@@ -151,6 +158,8 @@ private:
     };
 
     void ApplyStateToButtons();
+    [[nodiscard]] std::vector<ui::ButtonControl*> CollectNavigableButtons() const;
+    void EnsureValidFocusedButton(bool prefer_last = false);
     [[nodiscard]] float MeasureButtonWidthDip(
         const std::shared_ptr<ui::ButtonControl>& btn,
         bool icon_only,
@@ -184,6 +193,7 @@ private:
 
     std::vector<float> divider_x_positions_;
     std::vector<CommandSlot> overflow_slots_;
+    ui::ButtonControl* focused_button_ = nullptr;
 
     MenuItemsBuilderCallback new_menu_builder_;
     MenuItemsBuilderCallback more_menu_builder_;
@@ -205,6 +215,7 @@ private:
     BoolToggleCallback on_toggle_command_bar_;
     BoolToggleCallback on_toggle_nav_pane_;
     EjectDriveCallback on_eject_drive_;
+    SimpleCommandCallback on_escape_to_content_;
 };
 
 } // namespace liteshell::modules::file_manager

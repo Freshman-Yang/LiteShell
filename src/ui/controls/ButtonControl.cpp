@@ -490,22 +490,29 @@ void ButtonControl::OnMouseCaptureLost() {
     right_pressed_ = false;
 }
 
+void ButtonControl::TriggerClickFromKeyboard(KeyModifiers modifiers) {
+    if (!IsEffectivelyEnabled()) {
+        return;
+    }
+    auto self_guard = weak_from_this().lock();
+    if (is_toggle_) {
+        SetChecked(!IsChecked());
+    }
+    if (on_click_) {
+        auto cb = on_click_;
+        MouseEvent synthetic{};
+        synthetic.button = MouseButton::Left;
+        synthetic.modifiers = modifiers;
+        cb(this, synthetic);
+    }
+}
+
 void ButtonControl::OnKeyDown(KeyEvent& event) {
     if (!IsEffectivelyEnabled()) {
         return;
     }
     if (event.virtual_key == VK_SPACE || event.virtual_key == VK_RETURN) {
-        auto self_guard = weak_from_this().lock();
-        if (is_toggle_) {
-            SetChecked(!IsChecked());
-        }
-        if (on_click_) {
-            auto cb = on_click_;
-            MouseEvent synthetic{};
-            synthetic.button = MouseButton::Left;
-            synthetic.modifiers = event.modifiers;
-            cb(this, synthetic);
-        }
+        TriggerClickFromKeyboard(event.modifiers);
         event.handled = true;
     }
 }

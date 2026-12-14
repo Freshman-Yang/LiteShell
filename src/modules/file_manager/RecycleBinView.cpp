@@ -369,6 +369,7 @@ RecycleBinView::RecycleBinView()
     AddChild(btn_restore_selected_);
 
     viewport_ = std::make_shared<RecycleBinInnerViewport>(this);
+    viewport_->SetFocusable(false);
     viewport_->SetViewMode(ui::VirtualizedViewMode::List);
     viewport_->SetListRowHeight(kRowHeightDip, 0.0f);
     viewport_->SetHeaderHeight(kHeaderBarHeightDip);
@@ -389,7 +390,8 @@ RecycleBinView::RecycleBinView()
         if (selected_hashes_.contains(items_[item_index].id_hash)) {
             flags = flags | ui::WidgetStateFlags::Selected;
         }
-        if (focused_index_.has_value() && *focused_index_ == item_index) {
+        if (focused_index_.has_value() && *focused_index_ == item_index &&
+            IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard()) {
             flags = flags | ui::WidgetStateFlags::Focused;
         }
         return flags;
@@ -927,6 +929,9 @@ void RecycleBinView::RefreshRecycleBinAsync() {
                     if (self->focused_index_.has_value() && *self->focused_index_ >= self->items_.size()) {
                         self->focused_index_.reset();
                     }
+                    if (self->anchor_index_.has_value() && *self->anchor_index_ >= self->items_.size()) {
+                        self->anchor_index_.reset();
+                    }
 
                     if (self->viewport_) {
                         self->viewport_->SetItemCount(self->items_.size());
@@ -1216,8 +1221,13 @@ void RecycleBinView::SelectAll() {
 }
 
 void RecycleBinView::ClearSelection() {
-    if (!selected_hashes_.empty()) {
-        selected_hashes_.clear();
+    type_ahead_buf_.clear();
+    const bool had_state =
+        !selected_hashes_.empty() || focused_index_.has_value() || anchor_index_.has_value();
+    selected_hashes_.clear();
+    focused_index_.reset();
+    anchor_index_.reset();
+    if (had_state) {
         UpdateToolbarButtonsState();
         NotifySelectionSummary();
         Invalidate();
@@ -1650,23 +1660,36 @@ void RecycleBinView::PaintRowItem(
             5.0f,
             5.0f);
         if (is_sel) {
-            const ColorRgba accent_col = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+            const bool pane_focused = IsFocused();
             const ColorRgba txt_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
             const bool is_dark = (txt_pri.r > 0.5f);
-            const float fill_alpha = is_hov
-                ? (is_dark ? 0.30f : 0.22f)
-                : (is_dark ? 0.24f : 0.16f);
-            if (auto* sel_b = ctx.brushes->GetOrCreateSolidBrush(accent_col.WithAlpha(fill_alpha))) {
-                ctx.dc->FillRoundedRectangle(rrect, sel_b);
-            }
-            if (!is_foc && selected_hashes_.size() <= 1) {
-                if (auto* sel_border = ctx.brushes->GetOrCreateSolidBrush(
-                        accent_col.WithAlpha(is_dark ? 0.42f : 0.34f))) {
-                    const D2D1_ROUNDED_RECT rr_s = D2D1::RoundedRect(
-                        D2D1::RectF(highlight_rc.left + 0.5f, highlight_rc.top + 0.5f, highlight_rc.right - 0.5f, highlight_rc.bottom - 0.5f),
-                        4.5f,
-                        4.5f);
-                    ctx.dc->DrawRoundedRectangle(rr_s, sel_border, 1.0f);
+            if (pane_focused) {
+                const ColorRgba accent_col = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+                const float fill_alpha = is_hov
+                    ? (is_dark ? 0.30f : 0.22f)
+                    : (is_dark ? 0.24f : 0.16f);
+                if (auto* sel_b = ctx.brushes->GetOrCreateSolidBrush(accent_col.WithAlpha(fill_alpha))) {
+                    ctx.dc->FillRoundedRectangle(rrect, sel_b);
+                }
+                if (!is_foc && selected_hashes_.size() <= 1) {
+                    if (auto* sel_border = ctx.brushes->GetOrCreateSolidBrush(
+                            accent_col.WithAlpha(is_dark ? 0.42f : 0.34f))) {
+                        const D2D1_ROUNDED_RECT rr_s = D2D1::RoundedRect(
+                            D2D1::RectF(highlight_rc.left + 0.5f, highlight_rc.top + 0.5f, highlight_rc.right - 0.5f, highlight_rc.bottom - 0.5f),
+                            4.5f,
+                            4.5f);
+                        ctx.dc->DrawRoundedRectangle(rr_s, sel_border, 1.0f);
+                    }
+                }
+            } else {
+                const float inactive_alpha = is_hov
+                    ? (is_dark ? 0.15f : 0.11f)
+                    : (is_dark ? 0.11f : 0.08f);
+                const ColorRgba inactive_col = is_dark
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, inactive_alpha}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, inactive_alpha};
+                if (auto* sel_b = ctx.brushes->GetOrCreateSolidBrush(inactive_col)) {
+                    ctx.dc->FillRoundedRectangle(rrect, sel_b);
                 }
             }
         } else {
@@ -2125,6 +2148,9 @@ void RecycleBinView::OnKeyDown(ui::KeyEvent& event) {
         return;
     }
     if (!alt && event.virtual_key == VK_SPACE && !items_.empty()) {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
         const size_t idx = (focused_index_.has_value() && *focused_index_ < items_.size())
             ? *focused_index_
             : 0;
@@ -2150,6 +2176,156 @@ void RecycleBinView::OnKeyDown(ui::KeyEvent& event) {
         // Enter/Double-click in Recycle Bin strictly opens properties, never executes!
         OpenRecycleItemPropertiesSafeAsync(items_[*focused_index_]);
         event.handled = true;
+        return;
+    }
+
+    if (!alt && !ctrl && !shift &&
+        (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) &&
+        h_scrollbar_ && h_scrollbar_->IsVisible()) {
+        const float max_h = h_scrollbar_->GetMaxScrollOffset();
+        if (max_h > 0.5f) {
+            const float delta = (event.virtual_key == VK_RIGHT) ? 48.0f : -48.0f;
+            horizontal_scroll_dip_ = std::clamp(horizontal_scroll_dip_ + delta, 0.0f, max_h);
+            h_smooth_scroll_.Cancel(GetHost(), horizontal_scroll_dip_);
+            h_scrollbar_->SetScrollOffset(horizontal_scroll_dip_);
+            Invalidate();
+            event.handled = true;
+            return;
+        }
+    }
+
+    if (!alt && !items_.empty() &&
+        (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
+         event.virtual_key == VK_HOME || event.virtual_key == VK_END ||
+         event.virtual_key == VK_PRIOR || event.virtual_key == VK_NEXT)) {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
+        const size_t count = items_.size();
+        const bool had_focus = focused_index_.has_value() && *focused_index_ < count;
+        const size_t cur = had_focus ? *focused_index_ : 0;
+        size_t next = cur;
+
+        if (!had_focus) {
+            next = (event.virtual_key == VK_END) ? (count - 1) : 0;
+        } else if (event.virtual_key == VK_UP) {
+            next = (cur > 0) ? (cur - 1) : 0;
+        } else if (event.virtual_key == VK_DOWN) {
+            next = (cur + 1 < count) ? (cur + 1) : (count - 1);
+        } else if (event.virtual_key == VK_HOME) {
+            next = 0;
+        } else if (event.virtual_key == VK_END) {
+            next = count - 1;
+        } else if (event.virtual_key == VK_PRIOR) {
+            next = (cur > 10) ? (cur - 10) : 0;
+        } else if (event.virtual_key == VK_NEXT) {
+            next = (std::min)(count - 1, cur + 10);
+        }
+
+        focused_index_ = next;
+        if (ctrl && !shift) {
+            // Ctrl+Arrow moves focus cursor without altering selection
+        } else if (!shift) {
+            anchor_index_ = next;
+            selected_hashes_.clear();
+            selected_hashes_.insert(items_[next].id_hash);
+        } else {
+            const size_t anchor =
+                (anchor_index_.has_value() && *anchor_index_ < count) ? *anchor_index_ : cur;
+            const size_t lo = (std::min)(anchor, next);
+            const size_t hi = (std::max)(anchor, next);
+            if (!ctrl) {
+                selected_hashes_.clear();
+            }
+            for (size_t i = lo; i <= hi; ++i) {
+                selected_hashes_.insert(items_[i].id_hash);
+            }
+        }
+
+        if (viewport_) {
+            viewport_->EnsureItemVisible(next, false);
+        }
+        UpdateToolbarButtonsState();
+        NotifySelectionSummary();
+        Invalidate();
+        event.handled = true;
+    }
+}
+
+void RecycleBinView::OnFocusGained() {
+    if (GetHost() != nullptr && GetHost()->IsFocusFromKeyboard() &&
+        !items_.empty() && !focused_index_.has_value()) {
+        focused_index_ = 0;
+        if (viewport_) {
+            viewport_->EnsureItemVisible(0, false);
+        }
+    }
+    Invalidate();
+}
+
+void RecycleBinView::OnFocusLost() {
+    type_ahead_buf_.clear();
+    Invalidate();
+}
+
+void RecycleBinView::OnChar(ui::CharEvent& event) {
+    if (items_.empty()) {
+        return;
+    }
+    if (ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl) ||
+        ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Alt)) {
+        return;
+    }
+    const wchar_t ch = event.ch;
+    if (ch < 0x20 || (ch == L' ' && type_ahead_buf_.empty())) {
+        return;
+    }
+
+    const uint64_t now_ms = ::GetTickCount64();
+    if (now_ms - type_ahead_last_tick_ms_ > 700ULL) {
+        type_ahead_buf_.clear();
+    }
+    type_ahead_last_tick_ms_ = now_ms;
+
+    const wchar_t low_ch = static_cast<wchar_t>(::towlower(ch));
+    const bool single_repeat = (type_ahead_buf_.size() == 1 && type_ahead_buf_[0] == low_ch);
+    if (!single_repeat) {
+        type_ahead_buf_.push_back(low_ch);
+    }
+
+    const size_t count = items_.size();
+    const size_t cur = (focused_index_.has_value() && *focused_index_ < count) ? *focused_index_ : 0;
+    const size_t start = single_repeat ? ((cur + 1) % count) : cur;
+
+    auto matches = [](const std::wstring& name, const std::wstring& prefix) -> bool {
+        if (name.size() < prefix.size()) return false;
+        for (size_t i = 0; i < prefix.size(); ++i) {
+            if (static_cast<wchar_t>(::towlower(name[i])) != prefix[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    for (size_t offset = 0; offset < count; ++offset) {
+        const size_t idx = (start + offset) % count;
+        if (matches(items_[idx].display_name, type_ahead_buf_)) {
+            if (auto* h = GetHost()) {
+                h->SetFocusFromKeyboard(true);
+            }
+            focused_index_ = idx;
+            anchor_index_ = idx;
+            selected_hashes_.clear();
+            selected_hashes_.insert(items_[idx].id_hash);
+            if (viewport_) {
+                viewport_->EnsureItemVisible(idx, false);
+            }
+            UpdateToolbarButtonsState();
+            NotifySelectionSummary();
+            Invalidate();
+            event.handled = true;
+            return;
+        }
     }
 }
 
@@ -2312,6 +2488,9 @@ void RecycleBinView::HandleItemContextMenu(
     const ui::PopupMenuPlacement* custom_placement) {
     if (GetHost() == nullptr || GetHost()->GetHwnd() == nullptr) {
         return;
+    }
+    if (custom_placement == nullptr) {
+        RequestFocus();
     }
 
     auto& popup = ui::PopupMenuWindow::Shared();

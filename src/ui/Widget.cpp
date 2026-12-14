@@ -346,9 +346,9 @@ void Widget::ModifyStateFlags(WidgetStateFlags add_flags, WidgetStateFlags remov
     SetStateFlags(next);
 }
 
-void Widget::RequestFocus() {
+void Widget::RequestFocus(bool from_keyboard) {
     if (auto* h = GetHost()) {
-        h->SetFocusedWidget(this);
+        h->SetFocusedWidget(this, from_keyboard);
     }
 }
 
@@ -613,29 +613,47 @@ RectF Widget::DrawExpandableIconLabelCell(
         visual_h);
 
     // 1. Highlight background plate when Hovered or Selected
-    if (is_selected || is_hovered || is_pressed) {
+    if (is_selected || is_hovered || is_pressed || is_focused) {
         const D2D1_ROUNDED_RECT rrect = D2D1::RoundedRect(
             D2D1::RectF(plate_rect.left, plate_rect.top, plate_rect.right, plate_rect.bottom),
             params.corner_radius_dip,
             params.corner_radius_dip);
 
-        ColorRgba fill_col = is_selected
-                                 ? ctx.brushes->GetBrushColor(ThemeBrushRole::SelectionFill)
-                                 : (is_pressed
-                                        ? ctx.brushes->GetBrushColor(ThemeBrushRole::PressedOverlay)
-                                        : ctx.brushes->GetBrushColor(ThemeBrushRole::HoverOverlay));
-        fill_col.a *= item_opacity;
+        if (is_selected || is_hovered || is_pressed) {
+            ColorRgba fill_col{};
+            if (is_selected) {
+                if (params.selection_inactive) {
+                    const ColorRgba txt_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
+                    const bool is_dark = (txt_pri.r > 0.5f);
+                    const float inactive_alpha = is_hovered
+                        ? (is_dark ? 0.15f : 0.11f)
+                        : (is_dark ? 0.11f : 0.08f);
+                    fill_col = is_dark
+                        ? ColorRgba{1.0f, 1.0f, 1.0f, inactive_alpha}
+                        : ColorRgba{0.0f, 0.0f, 0.0f, inactive_alpha};
+                } else {
+                    fill_col = ctx.brushes->GetBrushColor(ThemeBrushRole::SelectionFill);
+                }
+            } else {
+                fill_col = is_pressed
+                               ? ctx.brushes->GetBrushColor(ThemeBrushRole::PressedOverlay)
+                               : ctx.brushes->GetBrushColor(ThemeBrushRole::HoverOverlay);
+            }
+            fill_col.a *= item_opacity;
 
-        if (auto* fill_brush = ctx.brushes->GetOrCreateSolidBrush(fill_col)) {
-            ctx.dc->FillRoundedRectangle(rrect, fill_brush);
+            if (auto* fill_brush = ctx.brushes->GetOrCreateSolidBrush(fill_col)) {
+                ctx.dc->FillRoundedRectangle(rrect, fill_brush);
+            }
         }
 
         // Stroke only the single focused item so Ctrl+A / marquee multi-selection
         // in grid views never stacks dozens of DrawRoundedRectangle calls in one frame.
-        if (is_selected && is_focused) {
-            ColorRgba border_col = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent).WithAlpha(0.65f * item_opacity);
+        if (is_focused) {
+            ColorRgba border_col = is_selected
+                ? ctx.brushes->GetBrushColor(ThemeBrushRole::Accent).WithAlpha(0.75f * item_opacity)
+                : ctx.brushes->GetBrushColor(ThemeBrushRole::BorderFocus).WithAlpha(0.90f * item_opacity);
             if (auto* border_brush = ctx.brushes->GetOrCreateSolidBrush(border_col)) {
-                ctx.dc->DrawRoundedRectangle(rrect, border_brush, 1.0f);
+                ctx.dc->DrawRoundedRectangle(rrect, border_brush, is_selected ? 1.25f : 1.0f);
             }
         }
     }
@@ -1450,6 +1468,16 @@ void WidgetHost::SetFocusedWidget(Widget* widget, bool from_keyboard) {
     SyncCaretTimerState();
 }
 
+void WidgetHost::SetFocusFromKeyboard(bool from_keyboard) {
+    const bool next_kb = (focused_widget_ != nullptr) ? from_keyboard : false;
+    if (focus_from_keyboard_ != next_kb) {
+        focus_from_keyboard_ = next_kb;
+        if (focused_widget_ != nullptr) {
+            focused_widget_->Invalidate();
+        }
+    }
+}
+
 void WidgetHost::CollectFocusableWidgets(Widget* node, std::vector<Widget*>& out_list) {
     if (node == nullptr || !node->IsVisible() || !node->IsEnabled()) {
         return;
@@ -1828,8 +1856,24 @@ bool WidgetHost::DispatchMouseButtonDown(
     }
 
     if (target == nullptr || !target->IsEffectivelyEnabled()) {
-        if (focused_widget_ != nullptr) {
-            SetFocusedWidget(nullptr);
+        Widget* disabled_preserve_owner = nullptr;
+        for (Widget* cur = target; cur != nullptr; cur = cur->GetParent()) {
+            if (cur->PreservesFocusOnMouseDown()) {
+                disabled_preserve_owner = cur;
+                break;
+            }
+        }
+        if (disabled_preserve_owner != nullptr) {
+            if (focus_from_keyboard_) {
+                SetFocusFromKeyboard(false);
+            }
+            if (focused_widget_ != nullptr &&
+                (focused_widget_ == disabled_preserve_owner ||
+                 focused_widget_->GetImeCaretRectDip().has_value())) {
+                SetFocusedWidget(nullptr, false);
+            }
+        } else if (focused_widget_ != nullptr) {
+            SetFocusedWidget(nullptr, false);
         }
         return false;
     }
@@ -1837,11 +1881,20 @@ bool WidgetHost::DispatchMouseButtonDown(
     auto target_guard = target->weak_from_this().lock();
 
     Widget* focus_target = nullptr;
+    Widget* preserve_owner = nullptr;
     for (Widget* cur = target; cur != nullptr; cur = cur->GetParent()) {
+        if (cur->PreservesFocusOnMouseDown()) {
+            preserve_owner = cur;
+            break;
+        }
         if (cur->IsFocusable()) {
             focus_target = cur;
             break;
         }
+    }
+
+    if (focus_from_keyboard_) {
+        SetFocusFromKeyboard(false);
     }
 
     if (button == MouseButton::Left) {
@@ -1852,8 +1905,16 @@ bool WidgetHost::DispatchMouseButtonDown(
         pressed_widget_ = target;
         target->ModifyStateFlags(WidgetStateFlags::Pressed, WidgetStateFlags::None);
         // Walk up to find closest focusable ancestor or self.
-        // If no ancestor is focusable, clear focus so any active inline edit / focused control blurs.
-        if (focus_target != nullptr) {
+        // Passive command toolbars preserve current non-text focus so clicking Copy/View/Sort
+        // keeps the main file list actively focused; if the toolbar itself had keyboard focus,
+        // blur it so Enter/Space cannot later trigger a stale toolbar button invisibly.
+        if (preserve_owner != nullptr) {
+            if (focused_widget_ != nullptr &&
+                (focused_widget_ == preserve_owner ||
+                 focused_widget_->GetImeCaretRectDip().has_value())) {
+                SetFocusedWidget(nullptr, false);
+            }
+        } else if (focus_target != nullptr) {
             SetFocusedWidget(focus_target, false);
         } else if (focused_widget_ != nullptr) {
             SetFocusedWidget(nullptr, false);
@@ -1918,6 +1979,10 @@ bool WidgetHost::DispatchMouseButtonUp(MouseButton button, PointF window_pos_dip
     Widget* target = captured_widget_;
     if (target == nullptr && root_) {
         target = root_->HitTest(window_pos_dip);
+    }
+
+    if (focus_from_keyboard_) {
+        SetFocusFromKeyboard(false);
     }
 
     if (button == MouseButton::Left) {

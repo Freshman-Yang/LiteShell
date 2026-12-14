@@ -146,6 +146,9 @@ public:
     void OnMouseWheel(ui::MouseEvent& event) override;
     void OnMouseCaptureLost() override;
     void OnKeyDown(ui::KeyEvent& event) override;
+    void OnChar(ui::CharEvent& event) override;
+    void OnFocusGained() override;
+    void OnFocusLost() override;
 
 private:
     enum class SubfolderProbeState : uint8_t {
@@ -204,6 +207,9 @@ private:
         std::optional<size_t> index,
         float y_dip = 0.0f) const noexcept;
     [[nodiscard]] std::optional<size_t> HitTestEntryIndex(PointF local_pos_dip) const noexcept;
+    [[nodiscard]] std::optional<size_t> ResolveKeyboardCursorIndex() const noexcept;
+    void EnsureEntryVisible(size_t entry_index);
+    [[nodiscard]] bool OpenPropertiesForEntry(size_t entry_index);
     [[nodiscard]] bool BeginInlineRenameForEntry(const SidebarEntry& entry);
     void ShowEntryContextMenu(size_t entry_index, PointI screen_pt);
     void DisconnectNetworkDriveAsync(wchar_t drive_letter);
@@ -244,6 +250,9 @@ private:
     bool hovered_chevron_ = false;
     std::optional<size_t> pressed_index_;
     bool pressed_on_chevron_ = false;
+    std::optional<size_t> keyboard_focused_index_;
+    std::wstring type_ahead_buf_;
+    uint64_t type_ahead_last_tick_ms_ = 0;
     bool is_reordering_quick_access_ = false;
     size_t reorder_source_entry_index_ = 0;
     float press_down_local_y_dip_ = 0.0f;

@@ -616,6 +616,19 @@ void NavigationSidebarView::SyncDirectoryHasSubfolders(
 }
 
 void NavigationSidebarView::RebuildVisibleEntries() {
+    bool had_kb_focus = false;
+    SidebarItemKind prev_kb_kind = SidebarItemKind::QuickAccessRoot;
+    std::wstring prev_kb_path;
+    std::string prev_kb_pinned_id;
+    size_t prev_kb_idx = 0;
+    if (keyboard_focused_index_.has_value() && *keyboard_focused_index_ < entries_.size()) {
+        had_kb_focus = true;
+        prev_kb_idx = *keyboard_focused_index_;
+        prev_kb_kind = entries_[prev_kb_idx].kind;
+        prev_kb_path = entries_[prev_kb_idx].target_path;
+        prev_kb_pinned_id = entries_[prev_kb_idx].pinned_id;
+    }
+
     entries_.clear();
     has_any_unprobed_entries_ = false;
     if (!is_reordering_quick_access_) {
@@ -756,6 +769,39 @@ void NavigationSidebarView::RebuildVisibleEntries() {
             ? FluentIconGlyph::RecycleBinEmpty
             : FluentIconGlyph::RecycleBinFull;
         entries_.push_back(std::move(rb));
+    }
+
+    if (had_kb_focus) {
+        std::optional<size_t> remapped;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].kind == prev_kb_kind) {
+                if (!prev_kb_pinned_id.empty() && entries_[i].pinned_id == prev_kb_pinned_id) {
+                    remapped = i;
+                    break;
+                }
+                if (!prev_kb_path.empty() && PathsMatch(entries_[i].target_path, prev_kb_path)) {
+                    remapped = i;
+                    break;
+                }
+                if (prev_kb_path.empty() && prev_kb_pinned_id.empty()) {
+                    remapped = i;
+                    break;
+                }
+            }
+        }
+        if (remapped.has_value()) {
+            keyboard_focused_index_ = remapped;
+        } else if (!entries_.empty()) {
+            keyboard_focused_index_ = (std::min)(prev_kb_idx, entries_.size() - 1);
+        } else {
+            keyboard_focused_index_.reset();
+        }
+    } else if (keyboard_focused_index_.has_value() && *keyboard_focused_index_ >= entries_.size()) {
+        if (!entries_.empty()) {
+            keyboard_focused_index_ = entries_.size() - 1;
+        } else {
+            keyboard_focused_index_.reset();
+        }
     }
 
     LayoutEntryRects();
@@ -1892,6 +1938,10 @@ bool NavigationSidebarView::BeginInlineRenameForEntry(const SidebarEntry& entry)
 }
 
 bool NavigationSidebarView::BeginInlineRenameActiveItem() {
+    if (IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard() &&
+        keyboard_focused_index_.has_value() && *keyboard_focused_index_ < entries_.size()) {
+        return BeginInlineRenameForEntry(entries_[*keyboard_focused_index_]);
+    }
     // Prefer TreeDirectory or DriveVolume over QuickAccessFolder if active_path_ matches a physical folder,
     // or rename whichever active entry is visible.
     for (const auto& entry : entries_) {
@@ -1954,8 +2004,11 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
             continue;
         }
 
+        const bool kb_mode = IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard();
+        const bool is_kb_cur = kb_mode && keyboard_focused_index_.has_value() && *keyboard_focused_index_ == i;
         const bool is_active =
             (!entry.target_path.empty() && PathsMatch(entry.target_path, active_path_));
+        const bool show_accent_bar = kb_mode ? is_kb_cur : is_active;
         const bool is_hov = (hovered_index_.has_value() && *hovered_index_ == i);
         const bool is_prs = (pressed_index_.has_value() && *pressed_index_ == i && !pressed_on_chevron_);
         const bool is_cut_ghost =
@@ -1964,20 +2017,20 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
              file_op_engine_->IsPathInCutGhostState(entry.target_path));
         const float item_opacity = (is_cut_ghost || entry.is_hidden) ? 0.50f : 1.0f;
 
-        if (is_active || is_hov || is_prs) {
+        if (is_active || is_kb_cur || is_hov || is_prs) {
             const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
                 D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom),
                 6.0f,
                 6.0f);
             const ThemeBrushRole fill_role = is_prs
                 ? ThemeBrushRole::PressedOverlay
-                : (is_active ? ThemeBrushRole::SelectionFill : ThemeBrushRole::HoverOverlay);
+                : ((is_kb_cur || is_active) ? ThemeBrushRole::SelectionFill : ThemeBrushRole::HoverOverlay);
             if (auto* b = ctx.brushes->GetBrush(fill_role)) {
                 ctx.dc->FillRoundedRectangle(rr, b);
             }
         }
 
-        if (is_active) {
+        if (show_accent_bar) {
             if (auto* accent = ctx.brushes->GetBrush(ThemeBrushRole::Accent)) {
                 ctx.dc->FillRectangle(
                     D2D1::RectF(rc.left + 2.0f, rc.top + 8.0f, rc.left + 5.0f, rc.bottom - 8.0f),
@@ -2195,6 +2248,7 @@ void NavigationSidebarView::OnMouseLeave(ui::MouseEvent& event) {
 }
 
 void NavigationSidebarView::OnMouseDown(ui::MouseEvent& event) {
+    keyboard_focused_index_.reset();
     if (rename_controller_.IsRenaming()) {
         rename_controller_.CommitCurrentRename();
     }
@@ -2360,22 +2414,71 @@ void NavigationSidebarView::OnMouseCaptureLost() {
     Invalidate();
 }
 
-bool NavigationSidebarView::OpenPropertiesForActiveEntry() {
-    if (entries_.empty() || GetHost() == nullptr || GetHost()->GetHwnd() == nullptr) {
-        return false;
+std::optional<size_t> NavigationSidebarView::ResolveKeyboardCursorIndex() const noexcept {
+    if (entries_.empty()) {
+        return std::nullopt;
     }
-    std::optional<size_t> active_idx;
+    if (keyboard_focused_index_.has_value() && *keyboard_focused_index_ < entries_.size()) {
+        return keyboard_focused_index_;
+    }
+    // 1. Exact match with active_path_
     for (size_t i = 0; i < entries_.size(); ++i) {
         if (!entries_[i].target_path.empty() && PathsMatch(entries_[i].target_path, active_path_)) {
-            active_idx = i;
-            break;
+            return i;
         }
     }
-    if (!active_idx.has_value()) {
+    // 2. Deepest visible ancestor of active_path_ (e.g. when viewing an unexpanded deep subfolder)
+    std::optional<size_t> best_ancestor;
+    size_t best_len = 0;
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        if (!entries_[i].target_path.empty() &&
+            IsPathEqualOrDescendant(active_path_, entries_[i].target_path) &&
+            entries_[i].target_path.size() >= best_len) {
+            best_ancestor = i;
+            best_len = entries_[i].target_path.size();
+        }
+    }
+    if (best_ancestor.has_value()) {
+        return best_ancestor;
+    }
+    return 0;
+}
+
+void NavigationSidebarView::EnsureEntryVisible(size_t entry_index) {
+    if (entry_index >= entries_.size()) {
+        return;
+    }
+    const RectF local = GetLocalBounds();
+    if (local.Height() <= 1.0f) {
+        return;
+    }
+    const RectF row_rc = entries_[entry_index].row_rect_local;
+    const float doc_top = row_rc.top + scroll_offset_y_dip_;
+    const float doc_bottom = row_rc.bottom + scroll_offset_y_dip_;
+    float target_scroll = scroll_offset_y_dip_;
+    if (doc_top < scroll_offset_y_dip_ + 4.0f) {
+        target_scroll = (std::max)(0.0f, doc_top - 4.0f);
+    } else if (doc_bottom > scroll_offset_y_dip_ + local.Height() - 4.0f) {
+        target_scroll = doc_bottom - local.Height() + 4.0f;
+    }
+    const float max_scroll = (std::max)(0.0f, total_content_height_dip_ - local.Height());
+    target_scroll = std::clamp(target_scroll, 0.0f, max_scroll);
+    if (std::abs(target_scroll - scroll_offset_y_dip_) > 0.05f) {
+        scroll_offset_y_dip_ = target_scroll;
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_dip_);
+        if (v_scrollbar_) {
+            v_scrollbar_->SetScrollOffset(scroll_offset_y_dip_);
+        }
+        LayoutEntryRects();
+    }
+}
+
+bool NavigationSidebarView::OpenPropertiesForEntry(size_t entry_index) {
+    if (entry_index >= entries_.size() || GetHost() == nullptr || GetHost()->GetHwnd() == nullptr) {
         return false;
     }
 
-    const SidebarEntry& cur = entries_[*active_idx];
+    const SidebarEntry& cur = entries_[entry_index];
     const HWND hwnd = GetHost()->GetHwnd();
 
     if (cur.kind == SidebarItemKind::ThisPcRoot) {
@@ -2412,6 +2515,95 @@ bool NavigationSidebarView::OpenPropertiesForActiveEntry() {
     return false;
 }
 
+bool NavigationSidebarView::OpenPropertiesForActiveEntry() {
+    if (entries_.empty()) {
+        return false;
+    }
+    if (IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard() &&
+        keyboard_focused_index_.has_value() && *keyboard_focused_index_ < entries_.size()) {
+        return OpenPropertiesForEntry(*keyboard_focused_index_);
+    }
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        if (!entries_[i].target_path.empty() && PathsMatch(entries_[i].target_path, active_path_)) {
+            return OpenPropertiesForEntry(i);
+        }
+    }
+    return false;
+}
+
+void NavigationSidebarView::OnFocusGained() {
+    if (GetHost() != nullptr && GetHost()->IsFocusFromKeyboard()) {
+        keyboard_focused_index_ = ResolveKeyboardCursorIndex();
+        if (keyboard_focused_index_.has_value()) {
+            EnsureEntryVisible(*keyboard_focused_index_);
+        }
+    } else {
+        keyboard_focused_index_.reset();
+    }
+    Invalidate();
+}
+
+void NavigationSidebarView::OnFocusLost() {
+    if (keyboard_focused_index_.has_value()) {
+        keyboard_focused_index_.reset();
+    }
+    type_ahead_buf_.clear();
+    Invalidate();
+}
+
+void NavigationSidebarView::OnChar(ui::CharEvent& event) {
+    if (rename_controller_.IsRenaming() || entries_.empty()) {
+        return;
+    }
+    if (ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl) ||
+        ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Alt)) {
+        return;
+    }
+    const wchar_t ch = event.ch;
+    if (ch < 0x20 || (ch == L' ' && type_ahead_buf_.empty())) {
+        return;
+    }
+
+    const uint64_t now_ms = ::GetTickCount64();
+    if (now_ms - type_ahead_last_tick_ms_ > 700ULL) {
+        type_ahead_buf_.clear();
+    }
+    type_ahead_last_tick_ms_ = now_ms;
+
+    const wchar_t low_ch = static_cast<wchar_t>(::towlower(ch));
+    const bool single_repeat = (type_ahead_buf_.size() == 1 && type_ahead_buf_[0] == low_ch);
+    if (!single_repeat) {
+        type_ahead_buf_.push_back(low_ch);
+    }
+
+    const size_t cur = ResolveKeyboardCursorIndex().value_or(0);
+    const size_t start = single_repeat ? ((cur + 1) % entries_.size()) : cur;
+
+    auto matches = [](const std::wstring& label, const std::wstring& prefix) -> bool {
+        if (label.size() < prefix.size()) return false;
+        for (size_t i = 0; i < prefix.size(); ++i) {
+            if (static_cast<wchar_t>(::towlower(label[i])) != prefix[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    for (size_t offset = 0; offset < entries_.size(); ++offset) {
+        const size_t idx = (start + offset) % entries_.size();
+        if (matches(entries_[idx].display_name, type_ahead_buf_)) {
+            if (auto* h = GetHost()) {
+                h->SetFocusFromKeyboard(true);
+            }
+            keyboard_focused_index_ = idx;
+            EnsureEntryVisible(idx);
+            Invalidate();
+            event.handled = true;
+            return;
+        }
+    }
+}
+
 void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
     if (rename_controller_.IsRenaming() && rename_controller_.HandleKeyDown(event)) {
         return;
@@ -2431,13 +2623,7 @@ void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
     if (entries_.empty()) {
         return;
     }
-    std::optional<size_t> active_idx;
-    for (size_t i = 0; i < entries_.size(); ++i) {
-        if (!entries_[i].target_path.empty() && PathsMatch(entries_[i].target_path, active_path_)) {
-            active_idx = i;
-            break;
-        }
-    }
+    const std::optional<size_t> active_idx = ResolveKeyboardCursorIndex();
     if (!active_idx.has_value()) {
         return;
     }
@@ -2448,9 +2634,22 @@ void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
     const SidebarEntry cur = entries_[*active_idx];
     const HWND hwnd = (GetHost() != nullptr) ? GetHost()->GetHwnd() : nullptr;
 
+    if (event.virtual_key == VK_APPS || (event.virtual_key == VK_F10 && shift && !ctrl && !alt)) {
+        if (cur.kind != SidebarItemKind::QuickAccessRoot && hwnd != nullptr && GetHost() != nullptr) {
+            const uint32_t dpi = GetHost()->GetDpi();
+            const RectF rc = cur.row_rect_local;
+            const PointF win_pt = LocalToWindow(PointF{rc.left + 32.0f, rc.top + rc.Height() * 0.5f});
+            POINT pt{DipToPhysical(win_pt.x, dpi), DipToPhysical(win_pt.y, dpi)};
+            ::ClientToScreen(hwnd, &pt);
+            ShowEntryContextMenu(*active_idx, PointI{pt.x, pt.y});
+            event.handled = true;
+        }
+        return;
+    }
+
     if (event.virtual_key == VK_RETURN) {
         if (alt && !ctrl && !shift) {
-            if (OpenPropertiesForActiveEntry()) {
+            if (OpenPropertiesForEntry(*active_idx)) {
                 event.handled = true;
             }
             return;
@@ -2461,7 +2660,25 @@ void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
                      : (shift ? SidebarOpenDisposition::NewWindow : SidebarOpenDisposition::CurrentTab);
             on_navigate_(cur.target_path, disp);
             event.handled = true;
+        } else if (!alt && cur.has_chevron) {
+            ToggleEntryExpanded(*active_idx);
+            event.handled = true;
         }
+        return;
+    }
+
+    if (event.virtual_key == VK_SPACE && !ctrl && !alt && !shift) {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
+        keyboard_focused_index_ = *active_idx;
+        if (cur.has_chevron) {
+            ToggleEntryExpanded(*active_idx);
+        } else if (!cur.target_path.empty() && on_navigate_) {
+            on_navigate_(cur.target_path, SidebarOpenDisposition::CurrentTab);
+        }
+        Invalidate();
+        event.handled = true;
         return;
     }
 
@@ -2537,37 +2754,66 @@ void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
         }
     }
 
-    if (event.virtual_key == VK_RIGHT) {
+    auto move_cursor_to = [&](size_t target_idx) {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
+        keyboard_focused_index_ = (std::min)(target_idx, entries_.size() - 1);
+        EnsureEntryVisible(*keyboard_focused_index_);
+        Invalidate();
+        event.handled = true;
+    };
+
+    if (event.virtual_key == VK_RIGHT && !ctrl && !alt) {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
+        keyboard_focused_index_ = *active_idx;
         if (cur.has_chevron && !cur.is_expanded) {
             ToggleEntryExpanded(*active_idx);
+            EnsureEntryVisible(*active_idx);
+            Invalidate();
+            event.handled = true;
+        } else if (*active_idx + 1 < entries_.size() && entries_[*active_idx + 1].depth > cur.depth) {
+            move_cursor_to(*active_idx + 1);
+        } else {
             event.handled = true;
         }
-    } else if (event.virtual_key == VK_LEFT) {
+    } else if (event.virtual_key == VK_LEFT && !ctrl && !alt) {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
+        keyboard_focused_index_ = *active_idx;
         if (cur.has_chevron && cur.is_expanded) {
             ToggleEntryExpanded(*active_idx);
+            EnsureEntryVisible(*active_idx);
+            Invalidate();
             event.handled = true;
-        } else if (cur.kind == SidebarItemKind::TreeDirectory ||
-                   cur.kind == SidebarItemKind::DriveVolume) {
-            const std::wstring parent = TabBarController::ResolveParentPath(cur.target_path);
-            if (!parent.empty() && on_navigate_) {
-                on_navigate_(parent, SidebarOpenDisposition::CurrentTab);
-                event.handled = true;
-            }
-        }
-    } else if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
-        const int64_t step = (event.virtual_key == VK_DOWN) ? 1 : -1;
-        int64_t next = static_cast<int64_t>(*active_idx) + step;
-        while (next >= 0 && next < static_cast<int64_t>(entries_.size())) {
-            const auto& cand = entries_[static_cast<size_t>(next)];
-            if (!cand.target_path.empty()) {
-                if (on_navigate_) {
-                    on_navigate_(cand.target_path, SidebarOpenDisposition::CurrentTab);
+        } else if (cur.depth > 0) {
+            for (size_t i = *active_idx; i > 0; --i) {
+                if (entries_[i - 1].depth < cur.depth) {
+                    move_cursor_to(i - 1);
+                    return;
                 }
-                event.handled = true;
-                break;
             }
-            next += step;
+            event.handled = true;
+        } else {
+            event.handled = true;
         }
+    } else if (event.virtual_key == VK_UP && !ctrl && !alt) {
+        move_cursor_to((*active_idx > 0) ? (*active_idx - 1) : 0);
+    } else if (event.virtual_key == VK_DOWN && !ctrl && !alt) {
+        move_cursor_to((*active_idx + 1 < entries_.size()) ? (*active_idx + 1) : (entries_.size() - 1));
+    } else if (event.virtual_key == VK_HOME && !ctrl && !alt) {
+        move_cursor_to(0);
+    } else if (event.virtual_key == VK_END && !ctrl && !alt) {
+        move_cursor_to(entries_.size() - 1);
+    } else if (event.virtual_key == VK_PRIOR && !ctrl && !alt) {
+        const size_t page = (std::max)(size_t{1}, static_cast<size_t>(GetLocalBounds().Height() / kRowHeightDip));
+        move_cursor_to((*active_idx > page) ? (*active_idx - page) : 0);
+    } else if (event.virtual_key == VK_NEXT && !ctrl && !alt) {
+        const size_t page = (std::max)(size_t{1}, static_cast<size_t>(GetLocalBounds().Height() / kRowHeightDip));
+        move_cursor_to((std::min)(entries_.size() - 1, *active_idx + page));
     }
 }
 

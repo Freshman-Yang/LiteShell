@@ -503,7 +503,8 @@ FileListViewport::FileListViewport()
         if (selected_id_hashes_.contains(entry.id_hash)) {
             flags = flags | ui::WidgetStateFlags::Selected;
         }
-        if (focused_display_index_.has_value() && *focused_display_index_ == idx) {
+        if (focused_display_index_.has_value() && *focused_display_index_ == idx &&
+            IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard()) {
             flags = flags | ui::WidgetStateFlags::Focused;
         }
         if (drop_highlighted_index_.has_value() && *drop_highlighted_index_ == idx) {
@@ -818,16 +819,34 @@ void FileListViewport::Shutdown() noexcept {
 
 void FileListViewport::OnFocusGained() {
     last_focus_gain_msg_time_ = ::GetMessageTime();
+    if (GetHost() != nullptr && GetHost()->IsFocusFromKeyboard() &&
+        snapshot_ && snapshot_->GetVisibleCount() > 0 && !focused_display_index_.has_value()) {
+        focused_display_index_ = 0;
+        if (viewport_) {
+            viewport_->EnsureItemVisible(0, false);
+        }
+    }
+    Invalidate();
 }
 
 void FileListViewport::OnFocusLost() {
     CancelSlowRenameTimer();
+    type_ahead_buf_.clear();
+    Invalidate();
 }
 
 void FileListViewport::OnInlineRenameFinishedFromKeyboard() {
     last_rename_end_msg_time_ = ::GetMessageTime();
     CancelSlowRenameTimer();
-    RequestFocus();
+    RequestFocus(true);
+}
+
+bool FileListViewport::IsFocusedItemSelected() const noexcept {
+    if (!snapshot_ || !focused_display_index_.has_value() ||
+        *focused_display_index_ >= snapshot_->GetVisibleCount()) {
+        return false;
+    }
+    return selected_id_hashes_.contains(snapshot_->GetSortedEntry(*focused_display_index_).id_hash);
 }
 
 void FileListViewport::CancelSlowRenameTimer() noexcept {
@@ -2287,8 +2306,11 @@ void FileListViewport::PaintListOrGridItem(
         params.draw_desktop_text_shadow = false;
         params.icon_size_dip = icon_sz;
         params.corner_radius_dip = 5.0f;
+        const bool is_drop_target =
+            drop_highlighted_index_.has_value() && *drop_highlighted_index_ == display_index;
         params.collapsed_max_lines = 2;
         params.pre_resolved_text_format = frame_grid_label_format_;
+        params.selection_inactive = !IsFocused() && !is_drop_target;
         (void)ui::Widget::DrawExpandableIconLabelCell(ctx, params);
 
         if (has_search_hl) {
@@ -2372,23 +2394,38 @@ void FileListViewport::PaintListOrGridItem(
                 5.0f,
                 5.0f);
             if (is_selected) {
-                const ColorRgba accent_col = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+                const bool is_drop_target =
+                    drop_highlighted_index_.has_value() && *drop_highlighted_index_ == display_index;
+                const bool pane_focused = IsFocused() || is_drop_target;
                 const ColorRgba txt_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
                 const bool is_dark = (txt_pri.r > 0.5f);
-                const float fill_alpha = is_hovered
-                    ? (is_dark ? 0.30f : 0.22f)
-                    : (is_dark ? 0.24f : 0.16f);
-                if (auto* sel_b = ctx.brushes->GetOrCreateSolidBrush(accent_col.WithAlpha(fill_alpha))) {
-                    ctx.dc->FillRoundedRectangle(rr, sel_b);
-                }
-                if (!is_focused && selected_id_hashes_.size() <= 1) {
-                    if (auto* sel_border = ctx.brushes->GetOrCreateSolidBrush(
-                            accent_col.WithAlpha(is_dark ? 0.42f : 0.34f))) {
-                        const D2D1_ROUNDED_RECT rr_s = D2D1::RoundedRect(
-                            D2D1::RectF(row_plate.left + 0.5f, row_plate.top + 0.5f, row_plate.right - 0.5f, row_plate.bottom - 0.5f),
-                            4.5f,
-                            4.5f);
-                        ctx.dc->DrawRoundedRectangle(rr_s, sel_border, 1.0f);
+                if (pane_focused) {
+                    const ColorRgba accent_col = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+                    const float fill_alpha = is_hovered
+                        ? (is_dark ? 0.30f : 0.22f)
+                        : (is_dark ? 0.24f : 0.16f);
+                    if (auto* sel_b = ctx.brushes->GetOrCreateSolidBrush(accent_col.WithAlpha(fill_alpha))) {
+                        ctx.dc->FillRoundedRectangle(rr, sel_b);
+                    }
+                    if (!is_focused && selected_id_hashes_.size() <= 1) {
+                        if (auto* sel_border = ctx.brushes->GetOrCreateSolidBrush(
+                                accent_col.WithAlpha(is_dark ? 0.42f : 0.34f))) {
+                            const D2D1_ROUNDED_RECT rr_s = D2D1::RoundedRect(
+                                D2D1::RectF(row_plate.left + 0.5f, row_plate.top + 0.5f, row_plate.right - 0.5f, row_plate.bottom - 0.5f),
+                                4.5f,
+                                4.5f);
+                            ctx.dc->DrawRoundedRectangle(rr_s, sel_border, 1.0f);
+                        }
+                    }
+                } else {
+                    const float inactive_alpha = is_hovered
+                        ? (is_dark ? 0.15f : 0.11f)
+                        : (is_dark ? 0.11f : 0.08f);
+                    const ColorRgba inactive_col = is_dark
+                        ? ColorRgba{1.0f, 1.0f, 1.0f, inactive_alpha}
+                        : ColorRgba{0.0f, 0.0f, 0.0f, inactive_alpha};
+                    if (auto* sel_b = ctx.brushes->GetOrCreateSolidBrush(inactive_col)) {
+                        ctx.dc->FillRoundedRectangle(rr, sel_b);
                     }
                 }
             } else if (auto* hov_b = ctx.brushes->GetBrush(ThemeBrushRole::HoverOverlay)) {
@@ -3622,6 +3659,9 @@ void FileListViewport::HandleItemContextMenu(
     if (GetHost() == nullptr || GetHost()->GetHwnd() == nullptr || !snapshot_) {
         return;
     }
+    if (custom_placement == nullptr && !rename_controller_.IsRenaming()) {
+        RequestFocus();
+    }
 
     auto& popup = ui::PopupMenuWindow::Shared();
     popup.BindServicesFromHostIfUnset(GetHost());
@@ -4698,6 +4738,9 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
 
     // Space toggles selection of the focused item (works seamlessly with checkboxes & Ctrl+Arrow)
     if (!alt && event.virtual_key == VK_SPACE && snapshot_ && snapshot_->GetVisibleCount() > 0) {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
         const size_t count = snapshot_->GetVisibleCount();
         const size_t idx = (focused_display_index_.has_value() && *focused_display_index_ < count)
             ? *focused_display_index_
@@ -4729,6 +4772,22 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
         return;
     }
 
+    // Details mode horizontal scroll with Left/Right when columns overflow horizontally
+    if (!alt && !ctrl && !shift && view_mode_ == FileExplorerViewMode::Details &&
+        (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) &&
+        h_scrollbar_ && h_scrollbar_->IsVisible()) {
+        const float max_h = h_scrollbar_->GetMaxScrollOffset();
+        if (max_h > 0.5f) {
+            const float delta = (event.virtual_key == VK_RIGHT) ? 48.0f : -48.0f;
+            horizontal_scroll_dip_ = std::clamp(horizontal_scroll_dip_ + delta, 0.0f, max_h);
+            h_smooth_scroll_.Cancel(GetHost(), horizontal_scroll_dip_);
+            h_scrollbar_->SetScrollOffset(horizontal_scroll_dip_);
+            Invalidate();
+            event.handled = true;
+            return;
+        }
+    }
+
     // Arrow key navigation within list/grid (supports 2D Left/Right/Up/Down in Icon Grid views!)
     const bool is_grid = (view_mode_ != FileExplorerViewMode::Details);
     if (!alt && snapshot_ && snapshot_->GetVisibleCount() > 0 &&
@@ -4736,8 +4795,12 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
          (is_grid && (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT)) ||
          event.virtual_key == VK_HOME || event.virtual_key == VK_END ||
          event.virtual_key == VK_PRIOR || event.virtual_key == VK_NEXT)) {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
         const size_t count = snapshot_->GetVisibleCount();
-        size_t cur = focused_display_index_.value_or(0);
+        const bool had_focus_item = focused_display_index_.has_value() && *focused_display_index_ < count;
+        size_t cur = had_focus_item ? *focused_display_index_ : 0;
         size_t next = cur;
 
         size_t row_step = 1;
@@ -4752,7 +4815,9 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
             row_step = static_cast<size_t>(cols);
         }
 
-        if (event.virtual_key == VK_LEFT) {
+        if (!had_focus_item) {
+            next = (event.virtual_key == VK_END) ? (count - 1) : 0;
+        } else if (event.virtual_key == VK_LEFT) {
             next = (cur > 0) ? (cur - 1) : 0;
         } else if (event.virtual_key == VK_RIGHT) {
             next = (cur + 1 < count) ? (cur + 1) : (count - 1);
@@ -4848,6 +4913,72 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
         NotifySelectionChanged();
         Invalidate();
         event.handled = true;
+    }
+}
+
+void FileListViewport::OnChar(ui::CharEvent& event) {
+    if (rename_controller_.IsRenaming() || !snapshot_ || snapshot_->GetVisibleCount() == 0) {
+        return;
+    }
+    if (ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl) ||
+        ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Alt)) {
+        return;
+    }
+    const wchar_t ch = event.ch;
+    if (ch < 0x20 || (ch == L' ' && type_ahead_buf_.empty())) {
+        return;
+    }
+
+    const uint64_t now_ms = ::GetTickCount64();
+    if (now_ms - type_ahead_last_tick_ms_ > 700ULL) {
+        type_ahead_buf_.clear();
+    }
+    type_ahead_last_tick_ms_ = now_ms;
+
+    const wchar_t low_ch = static_cast<wchar_t>(::towlower(ch));
+    const bool single_repeat = (type_ahead_buf_.size() == 1 && type_ahead_buf_[0] == low_ch);
+    if (!single_repeat) {
+        type_ahead_buf_.push_back(low_ch);
+    }
+
+    const size_t count = snapshot_->GetVisibleCount();
+    const size_t cur = (focused_display_index_.has_value() && *focused_display_index_ < count)
+        ? *focused_display_index_
+        : 0;
+    const size_t start = single_repeat ? ((cur + 1) % count) : cur;
+
+    auto matches = [](std::wstring_view name, const std::wstring& prefix) -> bool {
+        if (name.size() < prefix.size()) return false;
+        for (size_t i = 0; i < prefix.size(); ++i) {
+            if (static_cast<wchar_t>(::towlower(name[i])) != prefix[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    for (size_t offset = 0; offset < count; ++offset) {
+        const size_t idx = (start + offset) % count;
+        const DirectoryEntry& entry = snapshot_->GetSortedEntry(idx);
+        if (matches(entry.display_name, type_ahead_buf_)) {
+            if (auto* h = GetHost()) {
+                h->SetFocusFromKeyboard(true);
+            }
+            focused_display_index_ = idx;
+            selection_anchor_index_ = idx;
+            selected_id_hashes_.clear();
+            selected_id_hashes_.insert(entry.id_hash);
+            cached_selected_files_bytes_ = entry.is_directory ? 0ULL : entry.file_size;
+            selection_summary_cache_valid_ = true;
+            shift_range_active_ = false;
+            if (viewport_) {
+                viewport_->EnsureItemVisible(idx, false);
+            }
+            NotifySelectionChanged();
+            Invalidate();
+            event.handled = true;
+            return;
+        }
     }
 }
 

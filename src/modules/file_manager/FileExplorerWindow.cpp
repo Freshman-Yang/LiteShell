@@ -698,11 +698,19 @@ bool FileExplorerWindow::InitializeAndShow(
             if (!alive || !alive->load(std::memory_order_acquire) || !snapshot) {
                 return;
             }
+            bool restore_focus_after_bind = false;
+            bool restore_focus_kb = false;
             if (pending_directory_transition_) {
                 pending_directory_transition_ = false;
                 if (IsValid()) {
                     ::KillTimer(GetHwnd(), kTimerIdNavTransitionFallback);
                 }
+                const ui::Widget* prev_focused = widget_host_.GetFocusedWidget();
+                restore_focus_kb = widget_host_.IsFocusFromKeyboard();
+                restore_focus_after_bind =
+                    (prev_focused == nullptr) ||
+                    (prev_focused == custom_center_view_.get()) ||
+                    (prev_focused == file_list_viewport_.get());
                 if (custom_center_view_) {
                     custom_center_view_->SetVisible(false);
                 }
@@ -756,6 +764,8 @@ bool FileExplorerWindow::InitializeAndShow(
                 }
                 if (should_focus_after_center) {
                     file_list_viewport_->RequestFocus();
+                } else if (restore_focus_after_bind) {
+                    FocusActiveCenterView(restore_focus_kb);
                 }
             }
             if (nav_sidebar_ &&
@@ -1306,6 +1316,9 @@ void FileExplorerWindow::BuildUiTree() {
     });
 
     // Wire AddressBreadcrumbBar callbacks
+    address_bar_->SetOnReturnFocusToContent([this](bool from_keyboard) {
+        FocusActiveCenterView(from_keyboard);
+    });
     address_bar_->SetOnBackClicked([this]() { (void)tab_bar_->GoBack(); });
     address_bar_->SetOnForwardClicked([this]() { (void)tab_bar_->GoForward(); });
     address_bar_->SetOnUpClicked([this]() { (void)tab_bar_->GoUp(); });
@@ -1565,6 +1578,9 @@ void FileExplorerWindow::BuildUiTree() {
     });
     command_bar_->SetOnToggleNavPane([this](bool enabled) {
         SetShowNavPane(enabled);
+    });
+    command_bar_->SetOnEscapeToContent([this]() {
+        FocusActiveCenterView(true);
     });
     command_bar_->SetMoreMenuItemsBuilder([this]() -> std::vector<ui::PopupMenuItem> {
         std::vector<ui::PopupMenuItem> items;
@@ -1918,6 +1934,7 @@ void FileExplorerWindow::BuildUiTree() {
     EnsureBreadcrumbOverlayTopmost();
 
     widget_host_.SetRootWidget(root_widget_);
+    FocusActiveCenterView(false);
     SyncCommandBarState();
 }
 
@@ -2136,6 +2153,12 @@ void FileExplorerWindow::OnActiveTabSwitched(
     }
 
     auto ensure_file_list_center_visible = [this]() {
+        const ui::Widget* prev_focused = widget_host_.GetFocusedWidget();
+        const bool prev_kb = widget_host_.IsFocusFromKeyboard();
+        const bool should_focus_list =
+            (prev_focused == nullptr) ||
+            (prev_focused == custom_center_view_.get()) ||
+            (prev_focused == file_list_viewport_.get());
         if (custom_center_view_) {
             custom_center_view_->SetVisible(false);
         }
@@ -2143,6 +2166,9 @@ void FileExplorerWindow::OnActiveTabSwitched(
             file_list_viewport_->SetVisible(true);
         }
         ArrangeFiveZones();
+        if (should_focus_list) {
+            FocusActiveCenterView(prev_kb);
+        }
     };
 
     // If the tab already has a complete cached snapshot matching active_tab.current_path
@@ -2709,10 +2735,20 @@ void FileExplorerWindow::UpdateStatusBarSummary(const ViewportSelectionSummary& 
 }
 
 void FileExplorerWindow::SetCustomCenterViewWidget(const ui::Widget::Ptr& custom_view) {
+    const ui::Widget* prev_focused = widget_host_.GetFocusedWidget();
+    const bool prev_kb = widget_host_.IsFocusFromKeyboard();
+    const bool focus_was_in_center_or_null =
+        (prev_focused == nullptr) ||
+        (prev_focused == file_list_viewport_.get()) ||
+        (prev_focused == custom_center_view_.get());
+
     if (custom_center_view_ == custom_view) {
         if (custom_center_view_ && !custom_center_view_->IsVisible()) {
             custom_center_view_->SetVisible(true);
             ArrangeFiveZones();
+            if (focus_was_in_center_or_null) {
+                FocusActiveCenterView(prev_kb);
+            }
             widget_host_.InvalidateAll();
         }
         return;
@@ -2735,6 +2771,9 @@ void FileExplorerWindow::SetCustomCenterViewWidget(const ui::Widget::Ptr& custom
         }
     }
     ArrangeFiveZones();
+    if (focus_was_in_center_or_null || widget_host_.GetFocusedWidget() == nullptr) {
+        FocusActiveCenterView(prev_kb);
+    }
     widget_host_.InvalidateAll();
 }
 
@@ -3200,6 +3239,77 @@ LRESULT FileExplorerWindow::PerformNcHitTest(POINT screen_pt) const noexcept {
     return HTCLIENT;
 }
 
+void FileExplorerWindow::FocusActiveCenterView(bool from_keyboard) {
+    ui::Widget* target = nullptr;
+    if (custom_center_view_ && custom_center_view_->IsVisible() && custom_center_view_->IsFocusable()) {
+        target = custom_center_view_.get();
+    } else if (file_list_viewport_ && file_list_viewport_->IsVisible() && file_list_viewport_->IsFocusable()) {
+        target = file_list_viewport_.get();
+    }
+    if (target != nullptr) {
+        widget_host_.SetFocusedWidget(target, from_keyboard);
+    }
+}
+
+void FileExplorerWindow::CycleMajorPaneFocus(bool forward) {
+    std::vector<ui::Widget*> panes;
+    if (address_bar_ && address_bar_->IsVisible() && address_bar_->IsFocusable()) {
+        panes.push_back(address_bar_.get());
+    }
+    if (command_bar_ && command_bar_->IsVisible() && command_bar_->IsFocusable()) {
+        panes.push_back(command_bar_.get());
+    }
+    if (nav_sidebar_ && nav_sidebar_->IsVisible() && nav_sidebar_->IsFocusable()) {
+        panes.push_back(nav_sidebar_.get());
+    }
+    ui::Widget* center = nullptr;
+    if (custom_center_view_ && custom_center_view_->IsVisible() && custom_center_view_->IsFocusable()) {
+        center = custom_center_view_.get();
+    } else if (file_list_viewport_ && file_list_viewport_->IsVisible() && file_list_viewport_->IsFocusable()) {
+        center = file_list_viewport_.get();
+    }
+    if (center != nullptr) {
+        panes.push_back(center);
+    }
+    if (panes.empty()) {
+        return;
+    }
+
+    ui::Widget* focused = widget_host_.GetFocusedWidget();
+    int cur_idx = -1;
+    for (size_t i = 0; i < panes.size(); ++i) {
+        ui::Widget* w = focused;
+        while (w != nullptr) {
+            if (w == panes[i]) {
+                cur_idx = static_cast<int>(i);
+                break;
+            }
+            w = w->GetParent();
+        }
+        if (cur_idx >= 0) {
+            break;
+        }
+    }
+
+    size_t next_idx = 0;
+    if (cur_idx < 0) {
+        next_idx = forward ? 0 : (panes.size() - 1);
+    } else {
+        const size_t n = panes.size();
+        next_idx = forward ? ((static_cast<size_t>(cur_idx) + 1) % n)
+                           : ((static_cast<size_t>(cur_idx) + n - 1) % n);
+    }
+
+    ui::Widget* target = panes[next_idx];
+    if (target == address_bar_.get() && address_bar_) {
+        address_bar_->FocusBreadcrumbFromKeyboard();
+    } else if (target == command_bar_.get() && command_bar_) {
+        command_bar_->FocusFromKeyboard(false);
+    } else {
+        widget_host_.SetFocusedWidget(target, true);
+    }
+}
+
 bool FileExplorerWindow::HandleWindowAcceleratorKey(uint32_t vk, ui::KeyModifiers mods) {
     const bool ctrl = ui::HasKeyModifier(mods, ui::KeyModifiers::Ctrl);
     const bool shift = ui::HasKeyModifier(mods, ui::KeyModifiers::Shift);
@@ -3207,8 +3317,29 @@ bool FileExplorerWindow::HandleWindowAcceleratorKey(uint32_t vk, ui::KeyModifier
     const bool editing_text =
         (dynamic_cast<ui::InlineEditBox*>(widget_host_.GetFocusedWidget()) != nullptr);
 
+    // F6 / Shift+F6: Standard Explorer major pane cycling (Address -> Command -> Nav -> Content)
+    if (vk == VK_F6 && !ctrl && !alt) {
+        if (address_bar_ && address_bar_->IsInAddressEditMode()) {
+            address_bar_->ExitAddressEditMode(false, false);
+        }
+        CycleMajorPaneFocus(!shift);
+        return true;
+    }
+
     // Tab management & folder creation shortcuts
     if (ctrl && !alt) {
+        if (vk >= '1' && vk <= '9' && !shift && tab_bar_) {
+            const size_t tab_count = tab_bar_->GetTabCount();
+            if (tab_count > 0) {
+                const size_t target_idx = (vk == '9')
+                    ? (tab_count - 1)
+                    : static_cast<size_t>(vk - '1');
+                if (target_idx < tab_count) {
+                    (void)tab_bar_->ActivateTabByIndex(target_idx);
+                    return true;
+                }
+            }
+        }
         if (vk == 'T' && !shift) {
             if (tab_bar_) tab_bar_->AddNewTab(shell_view::kVirtualPathThisPc, true);
             return true;
@@ -3338,19 +3469,23 @@ bool FileExplorerWindow::HandleWindowAcceleratorKey(uint32_t vk, ui::KeyModifier
                 return true;
             }
             if (address_bar_ && address_bar_->IsSubfolderPopupOpen()) {
-                address_bar_->DismissSubfolderPopup();
+                address_bar_->DismissSubfolderPopup(true);
                 return true;
             }
             if (address_bar_ && address_bar_->IsInAddressEditMode()) {
                 address_bar_->ExitAddressEditMode(false);
                 return true;
             }
+            if (!editing_text && widget_host_.GetFocusedWidget() == nav_sidebar_.get()) {
+                FocusActiveCenterView(true);
+                return true;
+            }
         }
-        // Pressing Space when preview pane is closed opens the preview pane
+        // Pressing Space on a selected focused item in FileListViewport opens the preview pane
         if (vk == VK_SPACE && !preview_pane_open_) {
-            if (dynamic_cast<ui::InlineEditBox*>(widget_host_.GetFocusedWidget()) == nullptr &&
+            if (widget_host_.GetFocusedWidget() == file_list_viewport_.get() &&
                 file_list_viewport_ && file_list_viewport_->IsVisible() &&
-                file_list_viewport_->ComputeSelectionSummary().selected_count > 0) {
+                file_list_viewport_->IsFocusedItemSelected()) {
                 SetPreviewPaneOpen(true);
                 return true;
             }
@@ -3448,6 +3583,32 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
             if (on_blur_budget_state_changed_) {
                 on_blur_budget_state_changed_();
             }
+            break;
+        }
+
+        case WM_KILLFOCUS: {
+            ui::Widget* fw = widget_host_.GetFocusedWidget();
+            if (fw != nullptr &&
+                (fw == file_list_viewport_.get() ||
+                 fw == custom_center_view_.get() ||
+                 fw == nav_sidebar_.get())) {
+                last_focused_before_deactivate_ = fw->weak_from_this();
+            } else {
+                last_focused_before_deactivate_.reset();
+            }
+            break;
+        }
+
+        case WM_SETFOCUS: {
+            if (widget_host_.GetFocusedWidget() == nullptr) {
+                if (auto prev = last_focused_before_deactivate_.lock();
+                    prev && prev->GetHost() == &widget_host_ && prev->IsFocusable()) {
+                    widget_host_.SetFocusedWidget(prev.get(), false);
+                } else {
+                    FocusActiveCenterView(false);
+                }
+            }
+            last_focused_before_deactivate_.reset();
             break;
         }
 
@@ -3614,6 +3775,12 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
                 ::KillTimer(GetHwnd(), kTimerIdNavTransitionFallback);
                 if (pending_directory_transition_) {
                     pending_directory_transition_ = false;
+                    const ui::Widget* prev_focused = widget_host_.GetFocusedWidget();
+                    const bool prev_kb = widget_host_.IsFocusFromKeyboard();
+                    const bool should_focus_list =
+                        (prev_focused == nullptr) ||
+                        (prev_focused == custom_center_view_.get()) ||
+                        (prev_focused == file_list_viewport_.get());
                     if (custom_center_view_) {
                         custom_center_view_->SetVisible(false);
                     }
@@ -3622,6 +3789,9 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
                         file_list_viewport_->BindSnapshot(nullptr, false);
                     }
                     ArrangeFiveZones();
+                    if (should_focus_list) {
+                        FocusActiveCenterView(prev_kb);
+                    }
                     RenderFrame();
                 }
                 return 0;
@@ -3782,9 +3952,45 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
         case WM_SYSKEYDOWN: {
             const uint32_t vk = static_cast<uint32_t>(wparam);
             const ui::KeyModifiers mods = ui::QueryCurrentKeyModifiers();
+            {
+                auto& shared_popup = ui::PopupMenuWindow::Shared();
+                if (shared_popup.IsMenuOpen() && shared_popup.GetOwnerMenuHwnd() == GetHwnd()) {
+                    const bool ctrl = ui::HasKeyModifier(mods, ui::KeyModifiers::Ctrl);
+                    const bool alt = ui::HasKeyModifier(mods, ui::KeyModifiers::Alt);
+                    const bool shift = ui::HasKeyModifier(mods, ui::KeyModifiers::Shift);
+                    const bool is_repeat = ((lparam & (1LL << 30)) != 0);
+                    if (shared_popup.HandleKeyboardInput(vk, ctrl, alt, shift, is_repeat)) {
+                        if (surface_.IsValid() && surface_.HasDirtyRegion()) {
+                            RenderFrame();
+                        }
+                        return 0;
+                    }
+                    return 0;
+                }
+            }
             if (HandleWindowAcceleratorKey(vk, mods)) {
                 RenderFrame();
                 return 0;
+            }
+            // If no widget currently holds focus (e.g., after clicking blank chrome or closing a dialog),
+            // automatically route navigation/action keys to the active center view instead of dropping them.
+            if (msg == WM_KEYDOWN && widget_host_.GetFocusedWidget() == nullptr) {
+                const bool is_nav_or_action_key =
+                    (vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT ||
+                     vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT ||
+                     vk == VK_RETURN || vk == VK_SPACE || vk == VK_DELETE ||
+                     vk == VK_F2 || vk == VK_APPS ||
+                     (vk == VK_F10 && ui::HasKeyModifier(mods, ui::KeyModifiers::Shift)));
+                if (is_nav_or_action_key) {
+                    FocusActiveCenterView(true);
+                }
+            }
+            break;
+        }
+
+        case WM_CHAR: {
+            if (widget_host_.GetFocusedWidget() == nullptr && static_cast<wchar_t>(wparam) >= 0x20) {
+                FocusActiveCenterView(true);
             }
             break;
         }

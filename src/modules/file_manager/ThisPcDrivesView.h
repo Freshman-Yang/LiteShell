@@ -121,6 +121,7 @@ public:
     void OpenToolbarActionsMenu(const ui::PopupMenuPlacement& placement);
     void OpenPropertiesForSelectionOrThisPc();
     bool BeginInlineRenameSelectedDrive();
+    void ClearSelection();
 
     // ------------------------------------------------------------------------
     // Safe Eject Pipeline (Internal Handle Yield + CM_Request_Device_EjectW +
@@ -185,10 +186,14 @@ public:
     void OnMouseDoubleClick(ui::MouseEvent& event) override;
     void OnMouseWheel(ui::MouseEvent& event) override;
     void OnKeyDown(ui::KeyEvent& event) override;
+    void OnChar(ui::CharEvent& event) override;
+    void OnFocusGained() override;
+    void OnFocusLost() override;
 
 private:
     void PopulateQuickFolders();
     void LayoutDriveCards();
+    void EnsureSelectionVisible();
     [[nodiscard]] std::optional<size_t> HitTestQuickFolderIndex(PointF local_pos_dip) const noexcept;
     [[nodiscard]] std::optional<size_t> HitTestCardIndex(PointF local_pos_dip) const noexcept;
     [[nodiscard]] bool HitTestCardEjectButton(size_t card_index, PointF local_pos_dip) const noexcept;
@@ -237,6 +242,8 @@ private:
     float total_content_height_dip_ = 0.0f;
     std::shared_ptr<ui::ScrollBarControl> v_scrollbar_;
     ui::SmoothScrollController smooth_scroll_;
+    std::wstring type_ahead_buf_;
+    uint64_t type_ahead_last_tick_ms_ = 0;
 
     NavigateDriveCallback on_navigate_drive_;
     SelectionSummaryCallback on_selection_summary_;

@@ -197,8 +197,11 @@ public:
     void OnMouseDoubleClick(ui::MouseEvent& event) override;
     void OnMouseWheel(ui::MouseEvent& event) override;
     void OnKeyDown(ui::KeyEvent& event) override;
+    void OnChar(ui::CharEvent& event) override;
     void OnFocusGained() override;
     void OnFocusLost() override;
+
+    [[nodiscard]] bool IsFocusedItemSelected() const noexcept;
 
     [[nodiscard]] float GetDetailsContentRightEdgeDip() const noexcept;
     [[nodiscard]] bool IsPointInDetailsRightBlankZone(PointF local_pos_dip) const noexcept;
@@ -346,6 +349,8 @@ private:
     std::optional<size_t> focused_display_index_;
     std::optional<size_t> selection_anchor_index_;
     std::optional<size_t> drop_highlighted_index_;
+    std::wstring type_ahead_buf_;
+    uint64_t type_ahead_last_tick_ms_ = 0;
     std::unordered_map<uint64_t, CachedShortcutDropTarget> shortcut_drop_cache_;
     std::wstring pending_auto_rename_created_path_;
 

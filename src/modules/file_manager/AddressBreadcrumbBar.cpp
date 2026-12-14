@@ -175,7 +175,8 @@ namespace {
 
 class AddressBreadcrumbBar::SubfolderDropdownOverlay final : public ui::Widget {
 public:
-    using SelectCallback = std::function<void(const std::wstring& folder_path, bool open_in_new_tab)>;
+    using SelectCallback = std::function<void(const std::wstring& folder_path, bool open_in_new_tab, bool from_keyboard)>;
+    using DismissCallback = std::function<void(bool from_keyboard)>;
 
     SubfolderDropdownOverlay() {
         SetId("filemgr.breadcrumb_subfolder_popup");
@@ -199,9 +200,9 @@ public:
                     const bool open_in_new_tab =
                         (ev.button == ui::MouseButton::Middle) ||
                         ui::HasKeyModifier(ev.modifiers, ui::KeyModifiers::Ctrl);
-                    Dismiss();
+                    Dismiss(false);
                     if (on_select_) {
-                        on_select_(target, open_in_new_tab);
+                        on_select_(target, open_in_new_tab, false);
                     }
                 }
             });
@@ -212,15 +213,22 @@ public:
         on_select_ = std::move(cb);
     }
 
+    void SetOnDismiss(DismissCallback cb) {
+        on_dismiss_ = std::move(cb);
+    }
+
     void OpenAtAnchor(
         PointF anchor_window_dip,
-        std::vector<std::pair<std::wstring, std::wstring>> subfolders) {
+        std::vector<std::pair<std::wstring, std::wstring>> subfolders,
+        bool from_keyboard = false) {
         if (subfolders.empty() || GetParent() == nullptr) {
-            Dismiss();
+            Dismiss(false);
             return;
         }
 
         items_ = std::move(subfolders);
+        keyboard_nav_active_ = from_keyboard;
+        focused_index_ = from_keyboard ? std::optional<size_t>{0} : std::nullopt;
         const RectF host_rc = GetParent()->GetLocalBounds();
         Arrange(host_rc);
 
@@ -243,18 +251,31 @@ public:
         viewport_->ScrollToOffset(0.0f, false);
 
         SetVisible(true);
-        RequestFocus();
+        RequestFocus(from_keyboard);
         Invalidate();
     }
 
-    void Dismiss() noexcept {
+    void Dismiss(bool notify_keyboard_dismiss = false) {
         if (IsVisible()) {
+            const bool was_kb = keyboard_nav_active_;
             SetVisible(false);
             items_.clear();
+            focused_index_.reset();
+            keyboard_nav_active_ = false;
             viewport_->SetItemCount(0);
             if (GetParent() != nullptr) {
                 GetParent()->Invalidate();
             }
+            if (notify_keyboard_dismiss && was_kb && on_dismiss_) {
+                auto cb = on_dismiss_;
+                cb(true);
+            }
+        }
+    }
+
+    void OnFocusLost() override {
+        if (IsVisible()) {
+            Dismiss(false);
         }
     }
 
@@ -297,8 +318,12 @@ public:
     }
 
     void OnMouseDown(ui::MouseEvent& event) override {
+        if (keyboard_nav_active_) {
+            keyboard_nav_active_ = false;
+            Invalidate();
+        }
         if (!card_rect_local_.Contains(event.local_pos_dip)) {
-            Dismiss();
+            Dismiss(false);
         }
         event.handled = true;
     }
@@ -308,9 +333,73 @@ public:
     }
 
     void OnKeyDown(ui::KeyEvent& event) override {
-        if (event.virtual_key == VK_ESCAPE) {
-            Dismiss();
+        if (event.virtual_key == VK_ESCAPE || event.virtual_key == VK_LEFT) {
+            Dismiss(true);
             event.handled = true;
+            return;
+        }
+        if (items_.empty()) {
+            return;
+        }
+
+        auto move_focus = [&](size_t next_idx) {
+            keyboard_nav_active_ = true;
+            focused_index_ = (std::min)(next_idx, items_.size() - 1);
+            if (viewport_) {
+                viewport_->EnsureItemVisible(*focused_index_, false);
+            }
+            Invalidate();
+            event.handled = true;
+        };
+
+        switch (event.virtual_key) {
+            case VK_DOWN: {
+                if (!focused_index_.has_value()) {
+                    move_focus(0);
+                } else {
+                    move_focus((*focused_index_ + 1) % items_.size());
+                }
+                break;
+            }
+            case VK_UP: {
+                if (!focused_index_.has_value()) {
+                    move_focus(items_.size() - 1);
+                } else {
+                    move_focus((*focused_index_ + items_.size() - 1) % items_.size());
+                }
+                break;
+            }
+            case VK_HOME:
+                move_focus(0);
+                break;
+            case VK_END:
+                move_focus(items_.size() - 1);
+                break;
+            case VK_PRIOR: {
+                const size_t cur = focused_index_.value_or(0);
+                move_focus(cur > 8 ? (cur - 8) : 0);
+                break;
+            }
+            case VK_NEXT: {
+                const size_t cur = focused_index_.value_or(0);
+                move_focus((std::min)(items_.size() - 1, cur + 8));
+                break;
+            }
+            case VK_RETURN:
+            case VK_SPACE: {
+                if (focused_index_.has_value() && *focused_index_ < items_.size()) {
+                    const std::wstring target = items_[*focused_index_].second;
+                    const bool open_in_new_tab = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl);
+                    Dismiss(false);
+                    if (on_select_) {
+                        on_select_(target, open_in_new_tab, true);
+                    }
+                    event.handled = true;
+                }
+                break;
+            }
+            default:
+                break;
         }
     }
 
@@ -330,14 +419,27 @@ private:
         }
         const bool hovered = ui::HasWidgetState(state, ui::WidgetStateFlags::Hovered);
         const bool pressed = ui::HasWidgetState(state, ui::WidgetStateFlags::Pressed);
-        if (hovered || pressed) {
+        const bool kb_focused = keyboard_nav_active_ && focused_index_.has_value() && *focused_index_ == idx;
+        if (hovered || pressed || kb_focused) {
             const D2D1_ROUNDED_RECT pill = D2D1::RoundedRect(
                 D2D1::RectF(item_rc.left + 2.0f, item_rc.top + 1.0f, item_rc.right - 2.0f, item_rc.bottom - 1.0f),
                 5.0f,
                 5.0f);
             if (auto* b = ctx.brushes->GetBrush(
-                    pressed ? ThemeBrushRole::PressedOverlay : ThemeBrushRole::HoverOverlay)) {
+                    pressed ? ThemeBrushRole::PressedOverlay
+                            : (kb_focused ? ThemeBrushRole::SelectionFill : ThemeBrushRole::HoverOverlay))) {
                 ctx.dc->FillRoundedRectangle(pill, b);
+            }
+            if (kb_focused) {
+                ColorRgba focus_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderFocus);
+                focus_col.a *= 0.90f;
+                if (auto* fb = ctx.brushes->GetOrCreateSolidBrush(focus_col)) {
+                    const D2D1_ROUNDED_RECT focus_rr = D2D1::RoundedRect(
+                        D2D1::RectF(item_rc.left + 2.75f, item_rc.top + 1.75f, item_rc.right - 2.75f, item_rc.bottom - 1.75f),
+                        4.25f,
+                        4.25f);
+                    ctx.dc->DrawRoundedRectangle(focus_rr, fb, 1.5f);
+                }
             }
         }
 
@@ -382,12 +484,16 @@ private:
     RectF card_rect_local_{};
     std::shared_ptr<ui::VirtualizedViewport> viewport_;
     std::vector<std::pair<std::wstring, std::wstring>> items_;
+    std::optional<size_t> focused_index_;
+    bool keyboard_nav_active_ = false;
     SelectCallback on_select_;
+    DismissCallback on_dismiss_;
 };
 
 AddressBreadcrumbBar::AddressBreadcrumbBar()
     : alive_token_(std::make_shared<std::atomic<bool>>(true)) {
     SetId("filemgr.address_bar");
+    SetFocusable(true);
     MutableLayoutConstraint().preferred_height_dip = kBarHeightDip;
 
     auto make_nav_btn = [](FluentIconGlyph glyph, std::wstring tooltip) {
@@ -457,8 +563,13 @@ AddressBreadcrumbBar::AddressBreadcrumbBar()
         }
     });
     search_edit_box_->SetOnCancel([this](ui::InlineEditBox* sender) {
+        const bool was_empty = sender->GetText().empty();
         sender->CancelActiveImeComposition();
-        sender->SetText(L"", true);
+        if (!was_empty) {
+            sender->SetText(L"", true);
+        } else if (on_return_focus_to_content_) {
+            on_return_focus_to_content_(true);
+        }
     });
 
     btn_actions_ = std::make_shared<ui::ButtonControl>(
@@ -592,11 +703,20 @@ void AddressBreadcrumbBar::BindPopupOverlayContainer(ui::Widget* root_overlay_co
     if (overlay_container_ != nullptr) {
         if (!subfolder_overlay_) {
             subfolder_overlay_ = std::make_shared<SubfolderDropdownOverlay>();
-            subfolder_overlay_->SetOnSelect([this](const std::wstring& path, bool open_in_new_tab) {
+            subfolder_overlay_->SetOnSelect([this](const std::wstring& path, bool open_in_new_tab, bool from_keyboard) {
                 if (open_in_new_tab && on_navigate_new_tab_) {
                     on_navigate_new_tab_(path);
                 } else if (on_navigate_) {
                     on_navigate_(path);
+                }
+                if (from_keyboard && on_return_focus_to_content_) {
+                    on_return_focus_to_content_(true);
+                }
+            });
+            subfolder_overlay_->SetOnDismiss([this](bool from_keyboard) {
+                if (from_keyboard) {
+                    RequestFocus(true);
+                    Invalidate();
                 }
             });
         }
@@ -604,9 +724,10 @@ void AddressBreadcrumbBar::BindPopupOverlayContainer(ui::Widget* root_overlay_co
     }
 }
 
-void AddressBreadcrumbBar::DismissSubfolderPopup() noexcept {
+void AddressBreadcrumbBar::DismissSubfolderPopup(bool return_keyboard_focus) {
+    ++pending_chevron_request_id_;
     if (subfolder_overlay_) {
-        subfolder_overlay_->Dismiss();
+        subfolder_overlay_->Dismiss(return_keyboard_focus);
     }
 }
 
@@ -901,10 +1022,11 @@ void AddressBreadcrumbBar::EnterAddressEditMode() {
     Invalidate();
 }
 
-void AddressBreadcrumbBar::ExitAddressEditMode(bool commit_input) {
+void AddressBreadcrumbBar::ExitAddressEditMode(bool commit_input, bool return_focus_to_content) {
     if (!address_edit_mode_) {
         return;
     }
+    const bool had_edit_focus = (address_edit_box_ && address_edit_box_->IsFocused());
     const std::wstring text_copy = address_edit_box_->GetText();
     address_edit_mode_ = false;
     address_edit_box_->SetVisible(false);
@@ -913,13 +1035,26 @@ void AddressBreadcrumbBar::ExitAddressEditMode(bool commit_input) {
     if (commit_input) {
         CommitAddressInput(text_copy);
     }
+    if (return_focus_to_content && had_edit_focus && on_return_focus_to_content_) {
+        on_return_focus_to_content_(true);
+    }
 }
 
 void AddressBreadcrumbBar::FocusSearchBox() {
     if (search_edit_box_) {
-        search_edit_box_->RequestFocus();
+        search_edit_box_->RequestFocus(true);
         search_edit_box_->SelectAll();
     }
+}
+
+void AddressBreadcrumbBar::FocusBreadcrumbFromKeyboard() {
+    if (address_edit_mode_) {
+        ExitAddressEditMode(false, false);
+    }
+    focused_stop_.reset();
+    EnsureValidFocusStop(true);
+    RequestFocus(true);
+    Invalidate();
 }
 
 void AddressBreadcrumbBar::SetSearchQueryText(std::wstring query, bool notify) {
@@ -1934,6 +2069,29 @@ void AddressBreadcrumbBar::OnPaintOverlay(const ui::PaintContext& ctx) {
     if (search_edit_box_ && search_edit_box_->IsVisible() && search_edit_box_->IsFocused()) {
         draw_win11_focus_bottom_bar(search_edit_box_->GetBounds());
     }
+
+    // Draw crisp keyboard-only focus ring around the active address bar control/segment
+    // (strictly gated on IsFocusFromKeyboard so mouse clicks never show a focus box).
+    if (!address_edit_mode_ && IsFocused() &&
+        GetHost() != nullptr && GetHost()->IsFocusFromKeyboard()) {
+        EnsureValidFocusStop(true);
+        if (focused_stop_.has_value() && !focused_stop_->rect_local.IsEmpty()) {
+            const RectF r = focused_stop_->rect_local;
+            ColorRgba focus_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderFocus);
+            focus_col.a *= (0.90f * ctx.accumulated_opacity);
+            if (auto* focus_brush = ctx.brushes->GetOrCreateSolidBrush(focus_col)) {
+                const float rad = (focused_stop_->kind == FocusStopKind::SegmentCapsule ||
+                                   focused_stop_->kind == FocusStopKind::OverflowCapsule)
+                    ? 4.75f
+                    : 5.25f;
+                const D2D1_ROUNDED_RECT focus_rr = D2D1::RoundedRect(
+                    D2D1::RectF(r.left + 0.75f, r.top + 0.75f, r.right - 0.75f, r.bottom - 0.75f),
+                    rad,
+                    rad);
+                ctx.dc->DrawRoundedRectangle(focus_rr, focus_brush, 1.5f);
+            }
+        }
+    }
 }
 
 void AddressBreadcrumbBar::OnMouseMove(ui::MouseEvent& event) {
@@ -2066,7 +2224,220 @@ void AddressBreadcrumbBar::OnMouseUp(ui::MouseEvent& event) {
     (void)event;
 }
 
-void AddressBreadcrumbBar::OpenOverflowPopup() {
+std::vector<AddressBreadcrumbBar::FocusStop> AddressBreadcrumbBar::CollectFocusStops() const {
+    std::vector<FocusStop> out;
+    auto push_btn = [&](const std::shared_ptr<ui::ButtonControl>& btn) {
+        if (btn && btn->IsVisible() && btn->IsEffectivelyEnabled() && !btn->GetBounds().IsEmpty()) {
+            FocusStop st{};
+            st.kind = FocusStopKind::Button;
+            st.button = btn.get();
+            st.rect_local = btn->GetBounds();
+            out.push_back(st);
+        }
+    };
+
+    push_btn(btn_back_);
+    push_btn(btn_forward_);
+    push_btn(btn_up_);
+    push_btn(btn_refresh_);
+
+    if (!overflow_capsule_rect_local_.IsEmpty()) {
+        FocusStop st{};
+        st.kind = FocusStopKind::OverflowCapsule;
+        st.rect_local = overflow_capsule_rect_local_;
+        out.push_back(st);
+    }
+
+    bool added_any_segment = false;
+    for (size_t i = first_visible_segment_index_; i < segments_.size(); ++i) {
+        if (!segments_[i].capsule_rect_local.IsEmpty()) {
+            FocusStop st{};
+            st.kind = FocusStopKind::SegmentCapsule;
+            st.segment_index = i;
+            st.rect_local = segments_[i].capsule_rect_local;
+            out.push_back(st);
+            added_any_segment = true;
+        }
+    }
+    if (!added_any_segment && !breadcrumb_box_rect_local_.IsEmpty()) {
+        FocusStop st{};
+        st.kind = FocusStopKind::AddressWell;
+        st.rect_local = breadcrumb_box_rect_local_;
+        out.push_back(st);
+    }
+
+    push_btn(btn_recycle_restore_);
+    push_btn(btn_recycle_empty_);
+    push_btn(btn_eject_drive_);
+    push_btn(btn_actions_);
+    push_btn(btn_preview_toggle_);
+
+    return out;
+}
+
+void AddressBreadcrumbBar::EnsureValidFocusStop(bool prefer_breadcrumb) {
+    const auto stops = CollectFocusStops();
+    if (stops.empty()) {
+        focused_stop_.reset();
+        return;
+    }
+    if (focused_stop_.has_value()) {
+        for (const auto& st : stops) {
+            if (st.SameTarget(*focused_stop_)) {
+                focused_stop_ = st; // refresh rect_local
+                return;
+            }
+        }
+    }
+    if (prefer_breadcrumb) {
+        for (size_t i = stops.size(); i > 0; --i) {
+            if (stops[i - 1].kind == FocusStopKind::SegmentCapsule ||
+                stops[i - 1].kind == FocusStopKind::AddressWell) {
+                focused_stop_ = stops[i - 1];
+                return;
+            }
+        }
+    }
+    focused_stop_ = stops.front();
+}
+
+void AddressBreadcrumbBar::OnFocusGained() {
+    EnsureValidFocusStop(true);
+    Invalidate();
+}
+
+void AddressBreadcrumbBar::OnFocusLost() {
+    ++pending_chevron_request_id_;
+    Invalidate();
+}
+
+void AddressBreadcrumbBar::OnKeyDown(ui::KeyEvent& event) {
+    // Handle bubbled keys from search_edit_box_ (e.g. Down jumps straight to content results)
+    if (search_edit_box_ && search_edit_box_->IsFocused()) {
+        if (event.virtual_key == VK_DOWN && on_return_focus_to_content_) {
+            on_return_focus_to_content_(true);
+            event.handled = true;
+        }
+        return;
+    }
+    if (address_edit_mode_) {
+        return;
+    }
+
+    if (event.virtual_key == VK_ESCAPE) {
+        if (on_return_focus_to_content_) {
+            on_return_focus_to_content_(true);
+            event.handled = true;
+        }
+        return;
+    }
+
+    const auto stops = CollectFocusStops();
+    if (stops.empty()) {
+        return;
+    }
+    EnsureValidFocusStop(true);
+
+    auto find_index = [&]() -> size_t {
+        if (focused_stop_.has_value()) {
+            for (size_t i = 0; i < stops.size(); ++i) {
+                if (stops[i].SameTarget(*focused_stop_)) {
+                    return i;
+                }
+            }
+        }
+        return 0;
+    };
+
+    if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
+        const size_t cur = find_index();
+        const size_t next = (event.virtual_key == VK_RIGHT)
+            ? ((cur + 1) % stops.size())
+            : ((cur + stops.size() - 1) % stops.size());
+        focused_stop_ = stops[next];
+        Invalidate();
+        event.handled = true;
+        return;
+    }
+
+    if (event.virtual_key == VK_HOME || event.virtual_key == VK_END) {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
+        focused_stop_ = (event.virtual_key == VK_HOME) ? stops.front() : stops.back();
+        Invalidate();
+        event.handled = true;
+        return;
+    }
+
+    if (!focused_stop_.has_value()) {
+        return;
+    }
+    const FocusStop cur_stop = *focused_stop_;
+
+    if (event.virtual_key == VK_DOWN) {
+        if (cur_stop.kind == FocusStopKind::OverflowCapsule) {
+            OpenOverflowPopup(true);
+            event.handled = true;
+        } else if (cur_stop.kind == FocusStopKind::SegmentCapsule &&
+                   cur_stop.segment_index < segments_.size() &&
+                   segments_[cur_stop.segment_index].has_chevron &&
+                   !segments_[cur_stop.segment_index].chevron_rect_local.IsEmpty()) {
+            RequestChevronSubfolderPopup(cur_stop.segment_index, true);
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
+        if (cur_stop.kind == FocusStopKind::Button && cur_stop.button != nullptr) {
+            cur_stop.button->TriggerClickFromKeyboard(event.modifiers);
+            event.handled = true;
+            return;
+        }
+        if (cur_stop.kind == FocusStopKind::OverflowCapsule) {
+            OpenOverflowPopup(true);
+            event.handled = true;
+            return;
+        }
+        if (cur_stop.kind == FocusStopKind::AddressWell) {
+            EnterAddressEditMode();
+            event.handled = true;
+            return;
+        }
+        if (cur_stop.kind == FocusStopKind::SegmentCapsule && cur_stop.segment_index < segments_.size()) {
+            const auto& seg = segments_[cur_stop.segment_index];
+            if (event.virtual_key == VK_SPACE && seg.has_chevron && !seg.chevron_rect_local.IsEmpty()) {
+                RequestChevronSubfolderPopup(cur_stop.segment_index, true);
+                event.handled = true;
+                return;
+            }
+            if (cur_stop.segment_index + 1 == segments_.size()) {
+                EnterAddressEditMode();
+            } else {
+                const bool ctrl = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl);
+                if (ctrl && on_navigate_new_tab_) {
+                    on_navigate_new_tab_(seg.target_path);
+                } else if (on_navigate_) {
+                    on_navigate_(seg.target_path);
+                }
+                if (on_return_focus_to_content_) {
+                    on_return_focus_to_content_(true);
+                }
+            }
+            event.handled = true;
+            return;
+        }
+    }
+}
+
+void AddressBreadcrumbBar::OpenOverflowPopup(bool from_keyboard) {
     ++pending_chevron_request_id_;
     if (first_visible_segment_index_ == 0 ||
         segments_.empty() ||
@@ -2100,10 +2471,10 @@ void AddressBreadcrumbBar::OpenOverflowPopup() {
         window_bounds.left + overflow_capsule_rect_local_.left,
         window_bounds.bottom + 2.0f,
     };
-    subfolder_overlay_->OpenAtAnchor(anchor_win, std::move(omitted_items));
+    subfolder_overlay_->OpenAtAnchor(anchor_win, std::move(omitted_items), from_keyboard);
 }
 
-void AddressBreadcrumbBar::RequestChevronSubfolderPopup(size_t segment_index) {
+void AddressBreadcrumbBar::RequestChevronSubfolderPopup(size_t segment_index, bool from_keyboard) {
     if (segment_index < first_visible_segment_index_ ||
         segment_index >= segments_.size() ||
         segments_[segment_index].chevron_rect_local.IsEmpty() ||
@@ -2116,7 +2487,7 @@ void AddressBreadcrumbBar::RequestChevronSubfolderPopup(size_t segment_index) {
 
     enumerator_->EnumerateSubfoldersAsync(
         parent_path,
-        [this, alive, req_id, segment_index](
+        [this, alive, req_id, segment_index, from_keyboard](
             const std::wstring&,
             std::vector<std::pair<std::wstring, std::wstring>> subfolders) {
             if (!alive || !alive->load(std::memory_order_acquire)) {
@@ -2125,13 +2496,17 @@ void AddressBreadcrumbBar::RequestChevronSubfolderPopup(size_t segment_index) {
             if (req_id != pending_chevron_request_id_) {
                 return;
             }
-            ShowSubfolderPopupOverlay(segment_index, std::move(subfolders));
+            ShowSubfolderPopupOverlay(segment_index, std::move(subfolders), from_keyboard);
         });
 }
 
 void AddressBreadcrumbBar::ShowSubfolderPopupOverlay(
     size_t segment_index,
-    std::vector<std::pair<std::wstring, std::wstring>> subfolders) {
+    std::vector<std::pair<std::wstring, std::wstring>> subfolders,
+    bool from_keyboard) {
+    if (address_edit_mode_ || !IsEffectivelyVisible() || (from_keyboard && !IsFocused())) {
+        return;
+    }
     if (segment_index < first_visible_segment_index_ ||
         segment_index >= segments_.size() ||
         segments_[segment_index].chevron_rect_local.IsEmpty() ||
@@ -2149,7 +2524,7 @@ void AddressBreadcrumbBar::ShowSubfolderPopupOverlay(
 
     const RectF chev_rc = segments_[segment_index].chevron_rect_local;
     const PointF anchor_win = LocalToWindow(PointF{chev_rc.left, chev_rc.bottom + 4.0f});
-    subfolder_overlay_->OpenAtAnchor(anchor_win, std::move(subfolders));
+    subfolder_overlay_->OpenAtAnchor(anchor_win, std::move(subfolders), from_keyboard);
 }
 
 } // namespace liteshell::modules::file_manager

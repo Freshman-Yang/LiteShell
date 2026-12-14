@@ -116,6 +116,7 @@ public:
     void SetOnActivateItem(ActivateItemCallback callback) { on_activate_item_ = std::move(callback); }
     void SetOnItemContextMenu(ItemContextMenuCallback callback) { on_context_menu_ = std::move(callback); }
     void SetOnTabNavigateOut(TabNavigationCallback callback) { on_tab_navigate_out_ = std::move(callback); }
+    void SetOnNavigateUp(std::function<void()> callback) { on_navigate_up_ = std::move(callback); }
     void SetOnArmCrossPageTimer(ArmOneShotTimerCallback callback) { on_arm_cross_page_timer_ = std::move(callback); }
     void SetOnArmTouchHoldTimer(ArmOneShotTimerCallback callback) { on_arm_touch_hold_timer_ = std::move(callback); }
     void SetOnStartExternalDragOut(ExternalDragOutCallback callback) { on_start_external_drag_out_ = std::move(callback); }
@@ -245,6 +246,7 @@ private:
     ActivateItemCallback on_activate_item_;
     ItemContextMenuCallback on_context_menu_;
     TabNavigationCallback on_tab_navigate_out_;
+    std::function<void()> on_navigate_up_;
     ArmOneShotTimerCallback on_arm_cross_page_timer_;
     ArmOneShotTimerCallback on_arm_touch_hold_timer_;
     ExternalDragOutCallback on_start_external_drag_out_;

@@ -138,6 +138,9 @@ public:
     void OnMouseDoubleClick(ui::MouseEvent& event) override;
     void OnMouseWheel(ui::MouseEvent& event) override;
     void OnKeyDown(ui::KeyEvent& event) override;
+    void OnChar(ui::CharEvent& event) override;
+    void OnFocusGained() override;
+    void OnFocusLost() override;
 
 private:
     class RecycleBinInnerViewport;
@@ -219,6 +222,8 @@ private:
     bool marquee_base_captured_ = false;
     std::optional<size_t> focused_index_;
     std::optional<size_t> anchor_index_;
+    std::wstring type_ahead_buf_;
+    uint64_t type_ahead_last_tick_ms_ = 0;
 
     std::optional<size_t> hovered_header_col_;
     std::optional<size_t> dragging_divider_col_;

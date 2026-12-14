@@ -161,6 +161,7 @@ struct IconLabelRenderParams {
     float corner_radius_dip = 6.0f;
     uint32_t collapsed_max_lines = 2;
     IDWriteTextFormat* pre_resolved_text_format = nullptr;
+    bool selection_inactive = false;
 };
 
 // ============================================================================
@@ -311,6 +312,9 @@ public:
     [[nodiscard]] bool IsFocusable() const noexcept {
         return focusable_ && IsVisible() && IsEnabled();
     }
+    // When true, mouse-down on this widget (or its non-focusable descendants) preserves
+    // the currently focused widget unless it is an active text/IME editor.
+    [[nodiscard]] virtual bool PreservesFocusOnMouseDown() const noexcept { return false; }
     [[nodiscard]] int32_t GetTabIndex() const noexcept { return tab_index_; }
 
     void SetStateFlags(WidgetStateFlags flags);
@@ -354,7 +358,7 @@ public:
             cut_ghost ? WidgetStateFlags::None : WidgetStateFlags::CutGhost);
     }
 
-    void RequestFocus();
+    void RequestFocus(bool from_keyboard = false);
     void CaptureMouse();
     void ReleaseMouseCapture();
 
@@ -535,6 +539,7 @@ public:
 
     // Focus & Mouse Capture Management
     void SetFocusedWidget(Widget* widget, bool from_keyboard = false);
+    void SetFocusFromKeyboard(bool from_keyboard);
     [[nodiscard]] Widget* GetFocusedWidget() const noexcept { return focused_widget_; }
     [[nodiscard]] bool IsFocusFromKeyboard() const noexcept { return focus_from_keyboard_; }
     bool MoveFocusByTab(bool forward = true);

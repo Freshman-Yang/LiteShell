@@ -238,6 +238,8 @@ private:
 
     [[nodiscard]] LRESULT PerformNcHitTest(POINT screen_pt) const noexcept;
     [[nodiscard]] bool HandleWindowAcceleratorKey(uint32_t vk, ui::KeyModifiers mods);
+    void FocusActiveCenterView(bool from_keyboard);
+    void CycleMajorPaneFocus(bool forward);
 
     void RegisterWindowOleDropTarget();
     [[nodiscard]] shell_view::DropTargetHitResult HitTestWindowOleDrop(
@@ -320,6 +322,7 @@ private:
     bool pending_directory_transition_ = false;
     bool search_track2_debounce_armed_ = false;
     bool desktop_refresh_coalesce_pending_ = false;
+    std::weak_ptr<ui::Widget> last_focused_before_deactivate_;
     std::atomic<uint64_t> search_sort_generation_{0};
 
     OpenNewWindowCallback on_open_new_window_;

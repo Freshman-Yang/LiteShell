@@ -660,6 +660,8 @@ protected:
             const PointI pt{x_pos, y_pos};
 
             if (grid_view_ != nullptr &&
+                grid_view_->IsVisible() &&
+                (!from_keyboard || grid_view_->IsFocused()) &&
                 grid_view_->HandleContextMenuKeyOrGesture(pt, from_keyboard)) {
                 return 0;
             }
@@ -1067,13 +1069,23 @@ private:
         // 0. Top Win11 Header ("已固定" + "全部应用 >" / "全部应用" + "< 返回")
         header_bar_ = std::make_shared<StartHeaderBarView>();
         header_bar_->SetActiveView(StartMenuSubView::Pinned);
-        header_bar_->SetOnToggleSubView([this]() {
+        header_bar_->SetOnToggleSubView([this](bool from_keyboard) {
             if (view_ctrl_.GetActiveView() == StartMenuSubView::Pinned) {
-                SwitchToAllAppsView(true);
+                SwitchToAllAppsView(true, from_keyboard);
             } else {
-                SwitchToPinnedView(true);
+                SwitchToPinnedView(true, from_keyboard);
             }
             RenderFrameIfNeeded();
+        });
+        header_bar_->SetOnTabNavigateOut([this](bool forward) {
+            if (forward) {
+                FocusActiveContentView(true, true);
+            } else if (bottom_bar_ != nullptr) {
+                bottom_bar_->FocusStop(BottomBarFocusStop::PowerButton);
+            }
+        });
+        header_bar_->SetOnNavigateDown([this]() {
+            FocusActiveContentView(true, true);
         });
 
         // 1. Pinned Apps Grid (6 columns x 6 rows = 36 items/page)
@@ -1098,9 +1110,18 @@ private:
             });
 
         grid_view_->SetOnTabNavigateOut([this](bool forward) {
-            if (bottom_bar_ != nullptr) {
-                bottom_bar_->FocusStop(
-                    forward ? BottomBarFocusStop::UserCard : BottomBarFocusStop::PowerButton);
+            if (forward) {
+                if (bottom_bar_ != nullptr) {
+                    bottom_bar_->FocusStop(BottomBarFocusStop::UserCard);
+                }
+            } else if (header_bar_ != nullptr) {
+                header_bar_->FocusButtonFromKeyboard();
+            }
+        });
+
+        grid_view_->SetOnNavigateUp([this]() {
+            if (header_bar_ != nullptr) {
+                header_bar_->FocusButtonFromKeyboard();
             }
         });
 
@@ -1139,7 +1160,11 @@ private:
             });
 
         bottom_bar_->SetOnTabNavigateOut([this](bool forward) {
-            FocusActiveContentView(forward);
+            if (forward && header_bar_ != nullptr) {
+                header_bar_->FocusButtonFromKeyboard();
+            } else {
+                FocusActiveContentView(false, true);
+            }
         });
 
         // 3. On-Demand All Apps View (lazy loaded on first entry; icons shared via TextureResourcePool::AppIconLru)
@@ -1158,6 +1183,24 @@ private:
             [this](const shell_view::CatalogAppEntry& entry, PointI screen_pt) {
                 ShowAllAppsItemContextMenu(entry, screen_pt);
             });
+        all_apps_view_->SetOnTabNavigateOut([this](bool forward) {
+            if (forward) {
+                if (bottom_bar_ != nullptr) {
+                    bottom_bar_->FocusStop(BottomBarFocusStop::UserCard);
+                }
+            } else if (header_bar_ != nullptr) {
+                header_bar_->FocusButtonFromKeyboard();
+            }
+        });
+        all_apps_view_->SetOnNavigateUp([this]() {
+            if (header_bar_ != nullptr) {
+                header_bar_->FocusButtonFromKeyboard();
+            }
+        });
+        all_apps_view_->SetOnRequestBack([this]() {
+            SwitchToPinnedView(true, true);
+            RenderFrameIfNeeded();
+        });
 
         root_widget_->AddChild(header_bar_);
         root_widget_->AddChild(grid_view_);
@@ -1211,7 +1254,7 @@ private:
     // View State, Escape Handling & Pin Refresh
     // ------------------------------------------------------------------------
 
-    void SwitchToPinnedView(bool animate) {
+    void SwitchToPinnedView(bool animate, bool from_keyboard = false) {
         (void)view_ctrl_.ShowPinned();
         widget_host_.GetAnimations().CancelByOwnerTag(kStartSubViewTransitionTag, false);
         if (GetHwnd() != nullptr) {
@@ -1219,6 +1262,7 @@ private:
         }
         if (header_bar_ != nullptr) {
             header_bar_->SetActiveView(StartMenuSubView::Pinned);
+            header_bar_->SetShowKeyboardFocusRing(false);
         }
         if (all_apps_view_ != nullptr) {
             all_apps_view_->SetVisible(false);
@@ -1239,13 +1283,17 @@ private:
             (void)animate;
             grid_view_->SetRenderOffsetDip(PointF{0.0f, 0.0f});
             grid_view_->SetOpacity(1.0f);
-            grid_view_->RequestFocus();
+            grid_view_->SetShowKeyboardFocusRing(from_keyboard);
+            grid_view_->RequestFocus(from_keyboard);
+            if (from_keyboard && !grid_view_->GetFocusedItemIndex().has_value()) {
+                grid_view_->FocusFirstItemOnCurrentPage();
+            }
         }
         widget_host_.InvalidateAll();
         surface_.Invalidate();
     }
 
-    void SwitchToAllAppsView(bool animate) {
+    void SwitchToAllAppsView(bool animate, bool from_keyboard = false) {
         if (grid_view_ != nullptr) {
             if (grid_view_->IsInlineRenaming()) {
                 grid_view_->CancelInlineRename();
@@ -1261,6 +1309,7 @@ private:
         widget_host_.GetAnimations().CancelByOwnerTag(kStartSubViewTransitionTag, false);
         if (header_bar_ != nullptr) {
             header_bar_->SetActiveView(StartMenuSubView::AllApps);
+            header_bar_->SetShowKeyboardFocusRing(false);
         }
         if (all_apps_view_ != nullptr) {
             all_apps_view_->EnsureLoaded();
@@ -1268,7 +1317,12 @@ private:
             (void)animate;
             all_apps_view_->SetRenderOffsetDip(PointF{0.0f, 0.0f});
             all_apps_view_->SetOpacity(1.0f);
-            all_apps_view_->RequestFocus();
+            if (from_keyboard) {
+                all_apps_view_->FocusFromKeyboard(true);
+            } else {
+                all_apps_view_->SetShowKeyboardFocusRing(false);
+                all_apps_view_->RequestFocus(false);
+            }
         }
         widget_host_.InvalidateAll();
         surface_.Invalidate();
@@ -1300,21 +1354,26 @@ private:
 
         const StartEscapeOutcome outcome = view_ctrl_.HandleEscape(false);
         if (outcome == StartEscapeOutcome::ReturnToPinned) {
-            SwitchToPinnedView(true);
+            SwitchToPinnedView(true, true);
             RenderFrameIfNeeded();
         } else if (outcome == StartEscapeOutcome::DismissStartMenu) {
             CloseStartMenu(true, true);
         }
     }
 
-    void FocusActiveContentView(bool first_item) {
+    void FocusActiveContentView(bool first_item, bool from_keyboard = true) {
         if (view_ctrl_.GetActiveView() == StartMenuSubView::AllApps && all_apps_view_ != nullptr) {
-            all_apps_view_->RequestFocus();
+            if (from_keyboard) {
+                all_apps_view_->FocusFromKeyboard(first_item);
+            } else {
+                all_apps_view_->SetShowKeyboardFocusRing(false);
+                all_apps_view_->RequestFocus(false);
+            }
             return;
         }
         if (grid_view_ != nullptr) {
-            grid_view_->SetShowKeyboardFocusRing(true);
-            grid_view_->RequestFocus();
+            grid_view_->SetShowKeyboardFocusRing(from_keyboard);
+            grid_view_->RequestFocus(from_keyboard);
             if (first_item) {
                 grid_view_->FocusFirstItemOnCurrentPage();
             } else {
@@ -1551,10 +1610,7 @@ private:
         is_visible_ = true;
         StartOutsideWatchTimer();
 
-        FocusActiveContentView(from_keyboard);
-        if (grid_view_ != nullptr) {
-            grid_view_->SetShowKeyboardFocusRing(from_keyboard);
-        }
+        FocusActiveContentView(true, from_keyboard);
 
         widget_host_.InvalidateAll();
         surface_.Invalidate();

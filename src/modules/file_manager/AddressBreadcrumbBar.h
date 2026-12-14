@@ -48,7 +48,7 @@ public:
     // Binds the top-level window root container so the virtualized '>' subfolder
     // dropdown overlay can float cleanly above all five layout zones.
     void BindPopupOverlayContainer(ui::Widget* root_overlay_container);
-    void DismissSubfolderPopup() noexcept;
+    void DismissSubfolderPopup(bool return_keyboard_focus = false);
     [[nodiscard]] bool IsSubfolderPopupOpen() const noexcept;
 
     // ------------------------------------------------------------------------
@@ -79,11 +79,12 @@ public:
 
     // Enters text-editing mode on the address bar (Alt+D / Ctrl+L / F4 or click blank area).
     void EnterAddressEditMode();
-    void ExitAddressEditMode(bool commit_input);
+    void ExitAddressEditMode(bool commit_input, bool return_focus_to_content = true);
     [[nodiscard]] bool IsInAddressEditMode() const noexcept { return address_edit_mode_; }
 
     // Focuses the right-side search input box (Ctrl+F).
     void FocusSearchBox();
+    void FocusBreadcrumbFromKeyboard();
     void SetSearchQueryText(std::wstring query, bool notify = false);
     [[nodiscard]] std::wstring GetSearchQueryText() const;
 
@@ -118,6 +119,9 @@ public:
     void SetOnRecycleBinEmptyClicked(SimpleActionCallback cb) { on_recycle_empty_ = std::move(cb); }
     void SetOnRecycleBinRestoreClicked(SimpleActionCallback cb) { on_recycle_restore_ = std::move(cb); }
     void SetOnEjectDriveClicked(EjectDriveCallback cb) { on_eject_drive_ = std::move(cb); }
+    void SetOnReturnFocusToContent(std::function<void(bool from_keyboard)> cb) {
+        on_return_focus_to_content_ = std::move(cb);
+    }
 
     // Widget overrides
     void Arrange(const RectF& final_rect_dip) override;
@@ -127,19 +131,43 @@ public:
     void OnMouseLeave(ui::MouseEvent& event) override;
     void OnMouseDown(ui::MouseEvent& event) override;
     void OnMouseUp(ui::MouseEvent& event) override;
+    void OnKeyDown(ui::KeyEvent& event) override;
+    void OnFocusGained() override;
+    void OnFocusLost() override;
 
 private:
     class SubfolderDropdownOverlay;
 
+    enum class FocusStopKind : uint8_t {
+        Button = 0,
+        OverflowCapsule = 1,
+        SegmentCapsule = 2,
+        AddressWell = 3,
+    };
+
+    struct FocusStop {
+        FocusStopKind kind = FocusStopKind::AddressWell;
+        ui::ButtonControl* button = nullptr;
+        size_t segment_index = 0;
+        RectF rect_local{};
+
+        bool SameTarget(const FocusStop& other) const noexcept {
+            return kind == other.kind && button == other.button && segment_index == other.segment_index;
+        }
+    };
+
+    [[nodiscard]] std::vector<FocusStop> CollectFocusStops() const;
+    void EnsureValidFocusStop(bool prefer_breadcrumb = true);
     void RebuildSegmentLayout(BrushAndFontCache* brushes = nullptr);
     void UpdateRecycleBinActionTexts();
     void UpdateEjectActionText();
     void CommitAddressInput(const std::wstring& raw_input);
-    void OpenOverflowPopup();
-    void RequestChevronSubfolderPopup(size_t segment_index);
+    void OpenOverflowPopup(bool from_keyboard = false);
+    void RequestChevronSubfolderPopup(size_t segment_index, bool from_keyboard = false);
     void ShowSubfolderPopupOverlay(
         size_t segment_index,
-        std::vector<std::pair<std::wstring, std::wstring>> subfolders);
+        std::vector<std::pair<std::wstring, std::wstring>> subfolders,
+        bool from_keyboard = false);
 
     std::shared_ptr<std::atomic<bool>> alive_token_;
     DirectoryEnumerator* enumerator_ = nullptr;
@@ -182,6 +210,7 @@ private:
     std::optional<size_t> hovered_segment_index_;
     bool hovered_segment_chevron_ = false;
     bool hovered_overflow_capsule_ = false;
+    std::optional<FocusStop> focused_stop_;
     uint64_t pending_chevron_request_id_ = 0;
 
     SimpleActionCallback on_back_;
@@ -197,6 +226,7 @@ private:
     SimpleActionCallback on_recycle_empty_;
     SimpleActionCallback on_recycle_restore_;
     EjectDriveCallback on_eject_drive_;
+    std::function<void(bool from_keyboard)> on_return_focus_to_content_;
 };
 
 } // namespace liteshell::modules::file_manager

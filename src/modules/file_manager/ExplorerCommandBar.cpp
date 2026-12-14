@@ -72,6 +72,7 @@ ExplorerLocationKind ExplorerCommandBar::ClassifyLocationPath(
 
 ExplorerCommandBar::ExplorerCommandBar() {
     SetId("filemgr.command_bar");
+    SetFocusable(true);
     MutableLayoutConstraint().preferred_height_dip = kBarHeightDip;
 
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
@@ -1122,6 +1123,153 @@ void ExplorerCommandBar::OnPaintOverlay(const ui::PaintContext& ctx) {
     draw_trailing_chevron(btn_new_);
     draw_trailing_chevron(btn_sort_);
     draw_trailing_chevron(btn_view_);
+
+    // Draw crisp keyboard-only focus ring around the active command bar button
+    // (strictly gated on IsFocusFromKeyboard so mouse clicks never show a focus box).
+    if (IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard()) {
+        EnsureValidFocusedButton(false);
+        if (focused_button_ != nullptr &&
+            focused_button_->IsVisible() &&
+            focused_button_->IsEffectivelyEnabled()) {
+            const RectF b = focused_button_->GetBounds();
+            if (!b.IsEmpty()) {
+                ColorRgba focus_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderFocus);
+                focus_col.a *= (0.90f * ctx.accumulated_opacity);
+                if (auto* focus_brush = ctx.brushes->GetOrCreateSolidBrush(focus_col)) {
+                    const D2D1_ROUNDED_RECT focus_rr = D2D1::RoundedRect(
+                        D2D1::RectF(b.left + 0.75f, b.top + 0.75f, b.right - 0.75f, b.bottom - 0.75f),
+                        5.25f,
+                        5.25f);
+                    ctx.dc->DrawRoundedRectangle(focus_rr, focus_brush, 1.5f);
+                }
+            }
+        }
+    }
+}
+
+std::vector<ui::ButtonControl*> ExplorerCommandBar::CollectNavigableButtons() const {
+    const std::array<ui::ButtonControl*, 13> ordered = {
+        btn_new_.get(),
+        btn_cut_.get(),
+        btn_copy_.get(),
+        btn_paste_.get(),
+        btn_rename_.get(),
+        btn_delete_.get(),
+        btn_sort_.get(),
+        btn_view_.get(),
+        btn_eject_.get(),
+        btn_empty_bin_.get(),
+        btn_restore_bin_.get(),
+        btn_more_.get(),
+        btn_details_pane_.get(),
+    };
+    std::vector<ui::ButtonControl*> out;
+    out.reserve(ordered.size());
+    for (ui::ButtonControl* btn : ordered) {
+        if (btn != nullptr && btn->IsVisible() && btn->IsEffectivelyEnabled() && !btn->GetBounds().IsEmpty()) {
+            out.push_back(btn);
+        }
+    }
+    return out;
+}
+
+void ExplorerCommandBar::EnsureValidFocusedButton(bool prefer_last) {
+    const auto nav = CollectNavigableButtons();
+    if (nav.empty()) {
+        focused_button_ = nullptr;
+        return;
+    }
+    if (focused_button_ != nullptr &&
+        std::find(nav.begin(), nav.end(), focused_button_) != nav.end()) {
+        return;
+    }
+    focused_button_ = prefer_last ? nav.back() : nav.front();
+}
+
+void ExplorerCommandBar::FocusFromKeyboard(bool from_end) {
+    EnsureValidFocusedButton(from_end);
+    RequestFocus(true);
+    Invalidate();
+}
+
+void ExplorerCommandBar::OnFocusGained() {
+    EnsureValidFocusedButton(false);
+    Invalidate();
+}
+
+void ExplorerCommandBar::OnFocusLost() {
+    Invalidate();
+}
+
+void ExplorerCommandBar::OnKeyDown(ui::KeyEvent& event) {
+    if (event.virtual_key == VK_ESCAPE) {
+        if (on_escape_to_content_) {
+            on_escape_to_content_();
+            event.handled = true;
+        }
+        return;
+    }
+
+    const auto nav = CollectNavigableButtons();
+    if (nav.empty()) {
+        return;
+    }
+
+    auto find_index = [&]() -> size_t {
+        for (size_t i = 0; i < nav.size(); ++i) {
+            if (nav[i] == focused_button_) {
+                return i;
+            }
+        }
+        return 0;
+    };
+
+    if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
+        const size_t cur = find_index();
+        const size_t next = (event.virtual_key == VK_RIGHT)
+            ? ((cur + 1) % nav.size())
+            : ((cur + nav.size() - 1) % nav.size());
+        focused_button_ = nav[next];
+        Invalidate();
+        event.handled = true;
+        return;
+    }
+
+    if (event.virtual_key == VK_HOME || event.virtual_key == VK_END) {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
+        focused_button_ = (event.virtual_key == VK_HOME) ? nav.front() : nav.back();
+        Invalidate();
+        event.handled = true;
+        return;
+    }
+
+    if (event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE ||
+        event.virtual_key == VK_DOWN) {
+        EnsureValidFocusedButton(false);
+        if (focused_button_ == nullptr) {
+            return;
+        }
+        if (event.virtual_key == VK_DOWN) {
+            const bool is_dropdown =
+                (focused_button_ == btn_new_.get() ||
+                 focused_button_ == btn_sort_.get() ||
+                 focused_button_ == btn_view_.get() ||
+                 focused_button_ == btn_more_.get());
+            if (!is_dropdown) {
+                return;
+            }
+        }
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
+        focused_button_->TriggerClickFromKeyboard(event.modifiers);
+        event.handled = true;
+    }
 }
 
 } // namespace liteshell::modules::file_manager

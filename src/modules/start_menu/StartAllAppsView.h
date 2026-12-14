@@ -27,7 +27,9 @@ namespace liteshell::modules {
 
 class StartHeaderBarView final : public ui::Widget {
 public:
-    using ToggleSubViewCallback = std::function<void()>;
+    using ToggleSubViewCallback = std::function<void(bool from_keyboard)>;
+    using TabNavigateOutCallback = std::function<void(bool forward)>;
+    using NavigateDownCallback = std::function<void()>;
 
     inline static constexpr float kHorizontalPaddingDip = 52.0f;
     inline static constexpr float kButtonHeightDip = 30.0f;
@@ -38,7 +40,12 @@ public:
     void SetActiveView(StartMenuSubView view);
     [[nodiscard]] StartMenuSubView GetActiveView() const noexcept { return active_view_; }
 
+    void FocusButtonFromKeyboard();
+    void SetShowKeyboardFocusRing(bool show);
+
     void SetOnToggleSubView(ToggleSubViewCallback cb) { on_toggle_subview_ = std::move(cb); }
+    void SetOnTabNavigateOut(TabNavigateOutCallback cb) { on_tab_navigate_out_ = std::move(cb); }
+    void SetOnNavigateDown(NavigateDownCallback cb) { on_navigate_down_ = std::move(cb); }
 
     void OnPaint(const ui::PaintContext& ctx) override;
     void OnMouseMove(ui::MouseEvent& event) override;
@@ -46,6 +53,9 @@ public:
     void OnMouseDown(ui::MouseEvent& event) override;
     void OnMouseUp(ui::MouseEvent& event) override;
     void OnMouseCaptureLost() override;
+    void OnKeyDown(ui::KeyEvent& event) override;
+    void OnFocusGained() override;
+    void OnFocusLost() override;
 
 private:
     [[nodiscard]] RectF ComputeButtonRectLocal() const noexcept;
@@ -53,7 +63,10 @@ private:
     StartMenuSubView active_view_ = StartMenuSubView::Pinned;
     bool button_hovered_ = false;
     bool button_pressed_ = false;
+    bool show_keyboard_focus_ring_ = false;
     ToggleSubViewCallback on_toggle_subview_;
+    TabNavigateOutCallback on_tab_navigate_out_;
+    NavigateDownCallback on_navigate_down_;
 };
 
 // ============================================================================
@@ -67,6 +80,9 @@ public:
         std::function<void(const shell_view::CatalogAppEntry& entry, bool run_as_admin)>;
     using AppContextMenuCallback =
         std::function<void(const shell_view::CatalogAppEntry& entry, PointI screen_pt)>;
+    using TabNavigateOutCallback = std::function<void(bool forward)>;
+    using NavigateUpCallback = std::function<void()>;
+    using RequestBackCallback = std::function<void()>;
 
     inline static constexpr float kHorizontalPaddingDip = 42.0f;
     inline static constexpr float kSectionHeaderHeightDip = 32.0f;
@@ -105,8 +121,14 @@ public:
     [[nodiscard]] bool IsJumpOverlayActive() const noexcept { return jump_overlay_active_; }
     void CloseJumpOverlay();
 
+    void SetShowKeyboardFocusRing(bool show);
+    void FocusFromKeyboard(bool first_item);
+
     void SetOnActivateApp(ActivateAppCallback cb) { on_activate_app_ = std::move(cb); }
     void SetOnAppContextMenu(AppContextMenuCallback cb) { on_app_context_menu_ = std::move(cb); }
+    void SetOnTabNavigateOut(TabNavigateOutCallback cb) { on_tab_navigate_out_ = std::move(cb); }
+    void SetOnNavigateUp(NavigateUpCallback cb) { on_navigate_up_ = std::move(cb); }
+    void SetOnRequestBack(RequestBackCallback cb) { on_request_back_ = std::move(cb); }
 
     void Arrange(const RectF& final_rect_dip) override;
     void OnPaint(const ui::PaintContext& ctx) override;
@@ -117,6 +139,8 @@ public:
     void OnMouseWheel(ui::MouseEvent& event) override;
     void OnMouseCaptureLost() override;
     void OnKeyDown(ui::KeyEvent& event) override;
+    void OnFocusGained() override;
+    void OnFocusLost() override;
 
 private:
     struct FolderNode {
@@ -204,9 +228,13 @@ private:
     ui::SmoothScrollController smooth_scroll_;
 
     std::unordered_set<uint64_t> pending_icon_keys_;
+    bool show_keyboard_focus_ring_ = false;
 
     ActivateAppCallback on_activate_app_;
     AppContextMenuCallback on_app_context_menu_;
+    TabNavigateOutCallback on_tab_navigate_out_;
+    NavigateUpCallback on_navigate_up_;
+    RequestBackCallback on_request_back_;
 };
 
 } // namespace liteshell::modules

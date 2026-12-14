@@ -2603,6 +2603,15 @@ private:
                     raw_bundle->search_engine->CancelSearch();
                 }
 
+                if (raw_bundle->this_pc_view && !IsThisPcVirtualPath(path) &&
+                    wnd->GetCustomCenterViewWidget() == raw_bundle->this_pc_view) {
+                    raw_bundle->this_pc_view->ClearSelection();
+                }
+                if (raw_bundle->recycle_bin_view && !IsRecycleBinVirtualPath(path) &&
+                    wnd->GetCustomCenterViewWidget() == raw_bundle->recycle_bin_view) {
+                    raw_bundle->recycle_bin_view->ClearSelection();
+                }
+
                 if (IsThisPcVirtualPath(path)) {
                     if (raw_bundle->preview_pane) {
                         raw_bundle->preview_pane->UnloadCurrentPreview();

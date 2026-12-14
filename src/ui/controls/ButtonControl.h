@@ -96,6 +96,7 @@ public:
 
     void SetOnClick(ClickCallback callback) { on_click_ = std::move(callback); }
     void SetOnRightClick(ClickCallback callback) { on_right_click_ = std::move(callback); }
+    void TriggerClickFromKeyboard(KeyModifiers modifiers = KeyModifiers::None);
 
     // Widget overrides
     [[nodiscard]] bool WantsDirectTouchPointer(PointF /*local_pos_dip*/) const noexcept override {

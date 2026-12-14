@@ -521,7 +521,7 @@ void TokenizeNameForHeuristic(
 
 StartHeaderBarView::StartHeaderBarView() {
     SetId("start.header");
-    SetFocusable(false);
+    SetFocusable(true, 0);
 }
 
 void StartHeaderBarView::SetActiveView(StartMenuSubView view) {
@@ -529,6 +529,19 @@ void StartHeaderBarView::SetActiveView(StartMenuSubView view) {
         active_view_ = view;
         button_hovered_ = false;
         button_pressed_ = false;
+        Invalidate();
+    }
+}
+
+void StartHeaderBarView::FocusButtonFromKeyboard() {
+    show_keyboard_focus_ring_ = true;
+    RequestFocus(true);
+    Invalidate();
+}
+
+void StartHeaderBarView::SetShowKeyboardFocusRing(bool show) {
+    if (show_keyboard_focus_ring_ != show) {
+        show_keyboard_focus_ring_ = show;
         Invalidate();
     }
 }
@@ -591,6 +604,7 @@ void StartHeaderBarView::OnPaint(const ui::PaintContext& ctx) {
     // 2. Right Borderless Ghost Action ("全部应用 >" / "< 返回")
     //    Resting state has no background box or border; hover/press shows a soft rounded pill.
     if (!btn_rc.IsEmpty()) {
+        const bool kb_focused = show_keyboard_focus_ring_ && IsFocused();
         if (button_pressed_ || button_hovered_) {
             ID2D1Brush* pill_br = ctx.brushes->GetBrush(
                 button_pressed_ ? core::ThemeBrushRole::PressedOverlay : core::ThemeBrushRole::HoverOverlay);
@@ -602,9 +616,20 @@ void StartHeaderBarView::OnPaint(const ui::PaintContext& ctx) {
                 ctx.dc->FillRoundedRectangle(rr, pill_br);
             }
         }
+        if (kb_focused) {
+            ColorRgba focus_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::BorderFocus);
+            focus_col.a *= (0.90f * ctx.accumulated_opacity);
+            if (auto* focus_br = ctx.brushes->GetOrCreateSolidBrush(focus_col)) {
+                const D2D1_ROUNDED_RECT focus_rr = D2D1::RoundedRect(
+                    D2D1::RectF(btn_rc.left + 0.75f, btn_rc.top + 0.75f, btn_rc.right - 0.75f, btn_rc.bottom - 0.75f),
+                    5.25f,
+                    5.25f);
+                ctx.dc->DrawRoundedRectangle(focus_rr, focus_br, 1.5f);
+            }
+        }
 
         ColorRgba fg_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::TextPrimary);
-        fg_col.a *= (button_pressed_ ? 0.68f : (button_hovered_ ? 1.0f : 0.80f)) * ctx.accumulated_opacity;
+        fg_col.a *= (button_pressed_ ? 0.68f : ((button_hovered_ || kb_focused) ? 1.0f : 0.80f)) * ctx.accumulated_opacity;
         auto* fg_brush = ctx.brushes->GetOrCreateSolidBrush(fg_col);
         if (fg_brush != nullptr) {
             if (active_view_ == StartMenuSubView::Pinned) {
@@ -677,6 +702,10 @@ void StartHeaderBarView::OnMouseLeave(ui::MouseEvent& event) {
 }
 
 void StartHeaderBarView::OnMouseDown(ui::MouseEvent& event) {
+    if (show_keyboard_focus_ring_) {
+        show_keyboard_focus_ring_ = false;
+        Invalidate();
+    }
     if (event.button != ui::MouseButton::Left) {
         return;
     }
@@ -698,7 +727,7 @@ void StartHeaderBarView::OnMouseUp(ui::MouseEvent& event) {
     Invalidate();
     event.handled = true;
     if (inside && on_toggle_subview_) {
-        on_toggle_subview_();
+        on_toggle_subview_(false);
     }
 }
 
@@ -707,6 +736,47 @@ void StartHeaderBarView::OnMouseCaptureLost() {
         button_pressed_ = false;
         Invalidate();
     }
+}
+
+void StartHeaderBarView::OnKeyDown(ui::KeyEvent& event) {
+    if (event.virtual_key == VK_TAB) {
+        const bool forward = !ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+        if (on_tab_navigate_out_) {
+            on_tab_navigate_out_(forward);
+            event.handled = true;
+        }
+        return;
+    }
+    if (event.virtual_key == VK_DOWN) {
+        if (on_navigate_down_) {
+            on_navigate_down_();
+            event.handled = true;
+        }
+        return;
+    }
+    if (event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) {
+        if (!show_keyboard_focus_ring_) {
+            show_keyboard_focus_ring_ = true;
+            Invalidate();
+        }
+        if (on_toggle_subview_) {
+            on_toggle_subview_(true);
+        }
+        event.handled = true;
+        return;
+    }
+}
+
+void StartHeaderBarView::OnFocusGained() {
+    show_keyboard_focus_ring_ = (GetHost() != nullptr && GetHost()->IsFocusFromKeyboard());
+    Invalidate();
+}
+
+void StartHeaderBarView::OnFocusLost() {
+    if (show_keyboard_focus_ring_) {
+        show_keyboard_focus_ring_ = false;
+    }
+    Invalidate();
 }
 
 // ============================================================================
@@ -1150,6 +1220,42 @@ void StartAllAppsView::ResetTransientUiState() noexcept {
     pressed_jump_tile_ = -1;
     scrollbar_.Reset();
     pointer_inside_ = false;
+    show_keyboard_focus_ring_ = false;
+}
+
+void StartAllAppsView::SetShowKeyboardFocusRing(bool show) {
+    if (show_keyboard_focus_ring_ != show) {
+        show_keyboard_focus_ring_ = show;
+        Invalidate();
+    }
+}
+
+void StartAllAppsView::FocusFromKeyboard(bool first_item) {
+    show_keyboard_focus_ring_ = true;
+    if (!rows_.empty()) {
+        if (first_item) {
+            selected_row_ = -1;
+            for (size_t i = 0; i < rows_.size(); ++i) {
+                if (rows_[i].kind != RowKind::SectionHeader) {
+                    selected_row_ = static_cast<int32_t>(i);
+                    break;
+                }
+            }
+        } else {
+            selected_row_ = -1;
+            for (size_t i = rows_.size(); i > 0; --i) {
+                if (rows_[i - 1].kind != RowKind::SectionHeader) {
+                    selected_row_ = static_cast<int32_t>(i - 1);
+                    break;
+                }
+            }
+        }
+        if (selected_row_ >= 0) {
+            EnsureRowVisible(selected_row_);
+        }
+    }
+    RequestFocus(true);
+    Invalidate();
 }
 
 void StartAllAppsView::ReleaseAllMemory() noexcept {
@@ -1182,6 +1288,7 @@ void StartAllAppsView::ReleaseAllMemory() noexcept {
     pressed_jump_tile_ = -1;
     scrollbar_.Reset();
     pointer_inside_ = false;
+    show_keyboard_focus_ring_ = false;
 }
 
 void StartAllAppsView::OnDeviceLost() noexcept {
@@ -1258,6 +1365,37 @@ void StartAllAppsView::RebuildDisplayRows() {
     }
 
     total_content_height_dip_ = y + 8.0f;
+
+    if (hovered_row_ >= static_cast<int32_t>(rows_.size())) {
+        hovered_row_ = -1;
+    }
+    if (selected_row_ >= 0) {
+        if (rows_.empty()) {
+            selected_row_ = -1;
+        } else {
+            if (static_cast<size_t>(selected_row_) >= rows_.size()) {
+                selected_row_ = static_cast<int32_t>(rows_.size() - 1);
+            }
+            if (rows_[static_cast<size_t>(selected_row_)].kind == RowKind::SectionHeader) {
+                int32_t fixed = -1;
+                for (int32_t i = selected_row_ + 1; static_cast<size_t>(i) < rows_.size(); ++i) {
+                    if (rows_[static_cast<size_t>(i)].kind != RowKind::SectionHeader) {
+                        fixed = i;
+                        break;
+                    }
+                }
+                if (fixed < 0) {
+                    for (int32_t i = selected_row_ - 1; i >= 0; --i) {
+                        if (rows_[static_cast<size_t>(i)].kind != RowKind::SectionHeader) {
+                            fixed = i;
+                            break;
+                        }
+                    }
+                }
+                selected_row_ = fixed;
+            }
+        }
+    }
 }
 
 const shell_view::CatalogAppEntry* StartAllAppsView::GetRowAppEntry(
@@ -1653,18 +1791,32 @@ void StartAllAppsView::PaintListView(const ui::PaintContext& ctx) {
 
         // Row hover / press / selection background
         const RectF bg_rc = RectF::FromXYWH(row_rc.left, row_rc.top + 1.0f, row_rc.Width(), row_rc.Height() - 2.0f);
+        const bool kb_selected = is_selected && show_keyboard_focus_ring_ && IsFocused();
         ID2D1Brush* row_bg = nullptr;
         if (is_pressed) {
             row_bg = press_br;
         } else if (is_hovered) {
             row_bg = hover_br;
-        } else if (is_selected) {
+        } else if (kb_selected) {
             row_bg = sel_br;
         }
         if (row_bg != nullptr) {
             ctx.dc->FillRoundedRectangle(
                 D2D1::RoundedRect(D2D1::RectF(bg_rc.left, bg_rc.top, bg_rc.right, bg_rc.bottom), 5.0f, 5.0f),
                 row_bg);
+        }
+        if (kb_selected) {
+            ColorRgba focus_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::BorderFocus);
+            focus_col.a *= (0.90f * ctx.accumulated_opacity);
+            if (auto* focus_br = ctx.brushes->GetOrCreateSolidBrush(focus_col)) {
+                ctx.dc->DrawRoundedRectangle(
+                    D2D1::RoundedRect(
+                        D2D1::RectF(bg_rc.left + 0.75f, bg_rc.top + 0.75f, bg_rc.right - 0.75f, bg_rc.bottom - 0.75f),
+                        4.5f,
+                        4.5f),
+                    focus_br,
+                    1.5f);
+            }
         }
 
         const float indent = row.is_folder_child ? kFolderIndentDip : 0.0f;
@@ -1891,6 +2043,10 @@ void StartAllAppsView::OnMouseLeave(ui::MouseEvent& event) {
 }
 
 void StartAllAppsView::OnMouseDown(ui::MouseEvent& event) {
+    if (show_keyboard_focus_ring_) {
+        show_keyboard_focus_ring_ = false;
+        Invalidate();
+    }
     if (jump_overlay_active_) {
         if (event.button == ui::MouseButton::Left) {
             const int32_t hit = HitTestJumpTileAt(event.local_pos_dip);
@@ -2103,9 +2259,37 @@ void StartAllAppsView::OnKeyDown(ui::KeyEvent& event) {
         return;
     }
 
-    if (rows_.empty()) {
+    if (event.virtual_key == VK_TAB) {
+        const bool forward = !ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+        if (on_tab_navigate_out_) {
+            on_tab_navigate_out_(forward);
+            event.handled = true;
+        }
         return;
     }
+
+    if (event.virtual_key == VK_BACK) {
+        if (on_request_back_) {
+            on_request_back_();
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (rows_.empty()) {
+        if (event.virtual_key == VK_UP && on_navigate_up_) {
+            on_navigate_up_();
+            event.handled = true;
+        }
+        return;
+    }
+
+    auto ensure_kb_ring = [&]() {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
+        show_keyboard_focus_ring_ = true;
+    };
 
     auto find_next_selectable = [&](int32_t start, int32_t delta) -> int32_t {
         int32_t cur = start;
@@ -2120,8 +2304,11 @@ void StartAllAppsView::OnKeyDown(ui::KeyEvent& event) {
         }
     };
 
+    const bool shift = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+
     switch (event.virtual_key) {
         case VK_DOWN: {
+            ensure_kb_ring();
             const int32_t next = find_next_selectable(selected_row_, +1);
             if (next >= 0) {
                 selected_row_ = next;
@@ -2132,50 +2319,166 @@ void StartAllAppsView::OnKeyDown(ui::KeyEvent& event) {
             break;
         }
         case VK_UP: {
-            const int32_t prev = (selected_row_ < 0)
-                ? find_next_selectable(static_cast<int32_t>(rows_.size()), -1)
-                : find_next_selectable(selected_row_, -1);
-            if (prev >= 0) {
-                selected_row_ = prev;
+            ensure_kb_ring();
+            if (selected_row_ < 0) {
+                const int32_t first = find_next_selectable(-1, +1);
+                if (first >= 0) {
+                    selected_row_ = first;
+                    EnsureRowVisible(selected_row_);
+                    Invalidate();
+                } else if (on_navigate_up_) {
+                    on_navigate_up_();
+                }
+            } else {
+                const int32_t prev = find_next_selectable(selected_row_, -1);
+                if (prev >= 0) {
+                    selected_row_ = prev;
+                    EnsureRowVisible(selected_row_);
+                    Invalidate();
+                } else if (on_navigate_up_) {
+                    on_navigate_up_();
+                }
+            }
+            event.handled = true;
+            break;
+        }
+        case VK_RIGHT: {
+            ensure_kb_ring();
+            if (selected_row_ >= 0 && static_cast<size_t>(selected_row_) < rows_.size()) {
+                const DisplayRow row = rows_[static_cast<size_t>(selected_row_)];
+                if (row.kind == RowKind::FolderItem) {
+                    auto& folder = folders_[top_entries_[row.top_index].folder_index];
+                    if (!folder.expanded) {
+                        folder.expanded = true;
+                        expanded_folder_keys_.insert(folder.key_lower);
+                        RebuildDisplayRows();
+                        ClampScrollOffset();
+                        EnsureRowVisible(selected_row_);
+                        Invalidate();
+                    } else {
+                        const int32_t next = find_next_selectable(selected_row_, +1);
+                        if (next >= 0 && rows_[static_cast<size_t>(next)].is_folder_child) {
+                            selected_row_ = next;
+                            EnsureRowVisible(selected_row_);
+                            Invalidate();
+                        }
+                    }
+                }
+            }
+            event.handled = true;
+            break;
+        }
+        case VK_LEFT: {
+            ensure_kb_ring();
+            if (selected_row_ >= 0 && static_cast<size_t>(selected_row_) < rows_.size()) {
+                const DisplayRow row = rows_[static_cast<size_t>(selected_row_)];
+                if (row.kind == RowKind::FolderItem) {
+                    auto& folder = folders_[top_entries_[row.top_index].folder_index];
+                    if (folder.expanded) {
+                        folder.expanded = false;
+                        expanded_folder_keys_.erase(folder.key_lower);
+                        RebuildDisplayRows();
+                        ClampScrollOffset();
+                        EnsureRowVisible(selected_row_);
+                        Invalidate();
+                    }
+                } else if (row.is_folder_child) {
+                    for (int32_t i = selected_row_ - 1; i >= 0; --i) {
+                        if (rows_[static_cast<size_t>(i)].kind == RowKind::FolderItem &&
+                            rows_[static_cast<size_t>(i)].top_index == row.top_index) {
+                            selected_row_ = i;
+                            EnsureRowVisible(selected_row_);
+                            Invalidate();
+                            break;
+                        }
+                    }
+                }
+            }
+            event.handled = true;
+            break;
+        }
+        case VK_NEXT: {
+            ensure_kb_ring();
+            const int32_t page_rows = (std::max)(1, static_cast<int32_t>(GetLocalBounds().Height() / kItemRowHeightDip) - 1);
+            int32_t cur = (selected_row_ >= 0) ? selected_row_ : find_next_selectable(-1, +1);
+            for (int32_t step = 0; step < page_rows && cur >= 0; ++step) {
+                const int32_t next = find_next_selectable(cur, +1);
+                if (next < 0) break;
+                cur = next;
+            }
+            if (cur >= 0) {
+                selected_row_ = cur;
                 EnsureRowVisible(selected_row_);
                 Invalidate();
             }
             event.handled = true;
             break;
         }
-        case VK_NEXT: {
-            scroll_offset_dip_ += (std::max)(kItemRowHeightDip, GetLocalBounds().Height() - kItemRowHeightDip);
-            ClampScrollOffset();
-            smooth_scroll_.Cancel(GetHost(), scroll_offset_dip_);
-            Invalidate();
-            event.handled = true;
-            break;
-        }
         case VK_PRIOR: {
-            scroll_offset_dip_ -= (std::max)(kItemRowHeightDip, GetLocalBounds().Height() - kItemRowHeightDip);
-            ClampScrollOffset();
-            smooth_scroll_.Cancel(GetHost(), scroll_offset_dip_);
-            Invalidate();
+            ensure_kb_ring();
+            const int32_t page_rows = (std::max)(1, static_cast<int32_t>(GetLocalBounds().Height() / kItemRowHeightDip) - 1);
+            int32_t cur = (selected_row_ >= 0) ? selected_row_ : find_next_selectable(-1, +1);
+            for (int32_t step = 0; step < page_rows && cur >= 0; ++step) {
+                const int32_t prev = find_next_selectable(cur, -1);
+                if (prev < 0) break;
+                cur = prev;
+            }
+            if (cur >= 0) {
+                selected_row_ = cur;
+                EnsureRowVisible(selected_row_);
+                Invalidate();
+            }
             event.handled = true;
             break;
         }
         case VK_HOME: {
-            scroll_offset_dip_ = 0.0f;
-            smooth_scroll_.Cancel(GetHost(), scroll_offset_dip_);
-            Invalidate();
+            ensure_kb_ring();
+            const int32_t first = find_next_selectable(-1, +1);
+            if (first >= 0) {
+                selected_row_ = first;
+                EnsureRowVisible(selected_row_);
+                Invalidate();
+            }
             event.handled = true;
             break;
         }
         case VK_END: {
-            scroll_offset_dip_ = GetMaxScrollDip();
-            smooth_scroll_.Cancel(GetHost(), scroll_offset_dip_);
-            Invalidate();
+            ensure_kb_ring();
+            const int32_t last = find_next_selectable(static_cast<int32_t>(rows_.size()), -1);
+            if (last >= 0) {
+                selected_row_ = last;
+                EnsureRowVisible(selected_row_);
+                Invalidate();
+            }
             event.handled = true;
+            break;
+        }
+        case VK_APPS:
+        case VK_F10: {
+            if (event.virtual_key == VK_F10 && !shift) {
+                break;
+            }
+            if (selected_row_ >= 0 && static_cast<size_t>(selected_row_) < rows_.size() &&
+                on_app_context_menu_ && GetHost() != nullptr && GetHost()->GetHwnd() != nullptr) {
+                const DisplayRow& row = rows_[static_cast<size_t>(selected_row_)];
+                if (const auto* app = GetRowAppEntry(row); app != nullptr) {
+                    ensure_kb_ring();
+                    const RectF local = GetLocalBounds();
+                    const float y = local.top + (row.top_dip - scroll_offset_dip_) + row.height_dip * 0.5f;
+                    const PointF win_pt = LocalToWindow(PointF{local.left + kHorizontalPaddingDip + 40.0f, y});
+                    const uint32_t dpi = GetHost()->GetDpi();
+                    POINT pt{DipToPhysical(win_pt.x, dpi), DipToPhysical(win_pt.y, dpi)};
+                    ::ClientToScreen(GetHost()->GetHwnd(), &pt);
+                    on_app_context_menu_(*app, PointI{pt.x, pt.y});
+                    event.handled = true;
+                }
+            }
             break;
         }
         case VK_RETURN:
         case VK_SPACE: {
             if (selected_row_ >= 0 && static_cast<size_t>(selected_row_) < rows_.size()) {
+                ensure_kb_ring();
                 const DisplayRow row = rows_[static_cast<size_t>(selected_row_)];
                 if (row.kind == RowKind::FolderItem) {
                     auto& folder = folders_[top_entries_[row.top_index].folder_index];
@@ -2187,6 +2490,7 @@ void StartAllAppsView::OnKeyDown(ui::KeyEvent& event) {
                     }
                     RebuildDisplayRows();
                     ClampScrollOffset();
+                    EnsureRowVisible(selected_row_);
                     Invalidate();
                 } else if (const auto* app = GetRowAppEntry(row); app != nullptr && on_activate_app_) {
                     const shell_view::CatalogAppEntry app_copy = *app;
@@ -2202,6 +2506,27 @@ void StartAllAppsView::OnKeyDown(ui::KeyEvent& event) {
         default:
             break;
     }
+}
+
+void StartAllAppsView::OnFocusGained() {
+    show_keyboard_focus_ring_ = (GetHost() != nullptr && GetHost()->IsFocusFromKeyboard());
+    if (show_keyboard_focus_ring_ && selected_row_ < 0) {
+        for (size_t i = 0; i < rows_.size(); ++i) {
+            if (rows_[i].kind != RowKind::SectionHeader) {
+                selected_row_ = static_cast<int32_t>(i);
+                EnsureRowVisible(selected_row_);
+                break;
+            }
+        }
+    }
+    Invalidate();
+}
+
+void StartAllAppsView::OnFocusLost() {
+    if (show_keyboard_focus_ring_) {
+        show_keyboard_focus_ring_ = false;
+    }
+    Invalidate();
 }
 
 } // namespace liteshell::modules

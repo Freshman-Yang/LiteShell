@@ -1451,6 +1451,10 @@ void StartPinnedGridView::OnKeyDown(ui::KeyEvent& event) {
     }
 
     if (items_.empty()) {
+        if (event.virtual_key == VK_UP && on_navigate_up_) {
+            on_navigate_up_();
+            event.handled = true;
+        }
         return;
     }
 
@@ -1542,6 +1546,8 @@ void StartPinnedGridView::OnKeyDown(ui::KeyEvent& event) {
                 const size_t prev_page_last_row = static_cast<size_t>((std::max)(1, rows_) - 1);
                 const size_t candidate = (page - 1) * per_page + prev_page_last_row * cols + col;
                 SetFocusedItemIndex((std::min)(candidate, items_.size() - 1), true);
+            } else if (on_navigate_up_) {
+                on_navigate_up_();
             }
             event.handled = true;
             break;
