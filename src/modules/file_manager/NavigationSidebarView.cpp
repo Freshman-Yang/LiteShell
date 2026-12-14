@@ -2319,6 +2319,9 @@ void NavigationSidebarView::OnMouseDoubleClick(ui::MouseEvent& event) {
 }
 
 void NavigationSidebarView::OnMouseWheel(ui::MouseEvent& event) {
+    if (event.is_horizontal_wheel) {
+        return;
+    }
     if (v_scrollbar_ && v_scrollbar_->IsScrollable()) {
         if (rename_controller_.IsRenaming()) {
             rename_controller_.CommitCurrentRename();

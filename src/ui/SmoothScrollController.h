@@ -166,7 +166,7 @@ public:
     }
 
     [[nodiscard]] bool IsAnimating() const noexcept {
-        return anim_handle_ != kInvalidAnimationHandle;
+        return anim_handle_ != kInvalidAnimationHandle || in_initial_step_;
     }
 
     [[nodiscard]] float GetVelocityDipPerSec() const noexcept {
@@ -192,6 +192,7 @@ public:
             }
             anim_handle_ = kInvalidAnimationHandle;
         }
+        in_initial_step_ = false;
         position_dip_ = synced_offset_dip;
         target_dip_ = synced_offset_dip;
         velocity_dip_per_sec_ = 0.0f;
@@ -389,12 +390,17 @@ private:
         apply_cb_ = std::move(apply_offset);
 
         if (!was_running) {
+            // Mark spring active during synchronous Frame-0 step so re-entrant layout/UpdateBounds
+            // calls inside apply_cb_ preserve target_dip_ and velocity_dip_per_sec_.
+            in_initial_step_ = true;
             // Immediate Frame-0 step matching exactly one display period so the viewport
             // begins moving on the very first frame with zero Frame-0 -> Frame-1 velocity cliff.
             const float first_step_ms =
                 std::clamp(host->GetEstimatedFrameIntervalMs(), 4.0f, 16.667f);
             const bool keep_running = StepSpring(first_step_ms);
-            if (!keep_running) {
+            const bool still_active = in_initial_step_;
+            in_initial_step_ = false;
+            if (!keep_running || !still_active) {
                 return true;
             }
 
@@ -425,6 +431,7 @@ private:
             velocity_dip_per_sec_ = 0.0f;
             active_omega_rad_per_sec_ = kSpringOmegaRadPerSec;
             anim_handle_ = kInvalidAnimationHandle;
+            in_initial_step_ = false;
             if (apply_cb_) {
                 auto cb = apply_cb_;
                 cb(position_dip_);
@@ -467,6 +474,7 @@ private:
             velocity_dip_per_sec_ = 0.0f;
             active_omega_rad_per_sec_ = kSpringOmegaRadPerSec;
             anim_handle_ = kInvalidAnimationHandle;
+            in_initial_step_ = false;
         }
 
         if (apply_cb_) {
@@ -479,7 +487,7 @@ private:
             settled_cb();
         }
 
-        return !settled;
+        return !settled && (anim_handle_ != kInvalidAnimationHandle || in_initial_step_);
     }
 
     float position_dip_ = 0.0f;
@@ -491,6 +499,7 @@ private:
     uint64_t last_discrete_input_ms_ = 0u;
     uint32_t discrete_fast_streak_ = 0u;
     int8_t last_discrete_sign_ = 0;
+    bool in_initial_step_ = false;
     AnimationHandle anim_handle_ = kInvalidAnimationHandle;
     ApplyOffsetCallback apply_cb_;
     SettledCallback on_settled_cb_;
