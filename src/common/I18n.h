@@ -275,6 +275,8 @@ enum class StringId : uint16_t {
     WorkspaceRename,
     WorkspaceMoveLeft,
     WorkspaceMoveRight,
+    WorkspaceCloseOtherDesktops,
+    WorkspaceCloseRightDesktops,
     Count
 };
 
@@ -394,12 +396,16 @@ inline constexpr std::array<LocalizedEntry, static_cast<size_t>(StringId::Count)
     LITESHELL_I18N_ENTRY("ws.rename", L"重命名", L"Rename"),
     LITESHELL_I18N_ENTRY("ws.move_left", L"向左移动", L"Move left"),
     LITESHELL_I18N_ENTRY("ws.move_right", L"向右移动", L"Move right"),
+    LITESHELL_I18N_ENTRY("ws.close_others", L"关闭其他桌面", L"Close other desktops"),
+    LITESHELL_I18N_ENTRY("ws.close_right", L"关闭右侧桌面", L"Close desktops to the right"),
 }};
 
 static_assert(kStringTable[static_cast<size_t>(StringId::RunDialogTitle)].key == "run.title");
 static_assert(kStringTable[static_cast<size_t>(StringId::RunDialogLaunchNotFoundFmt)].key == "run.err_not_found");
 static_assert(kStringTable[static_cast<size_t>(StringId::WorkspaceDefaultNameFmt)].key == "ws.default_name_fmt");
 static_assert(kStringTable[static_cast<size_t>(StringId::WorkspaceMoveRight)].key == "ws.move_right");
+static_assert(kStringTable[static_cast<size_t>(StringId::WorkspaceCloseOtherDesktops)].key == "ws.close_others");
+static_assert(kStringTable[static_cast<size_t>(StringId::WorkspaceCloseRightDesktops)].key == "ws.close_right");
 
 #undef LITESHELL_I18N_ENTRY
 

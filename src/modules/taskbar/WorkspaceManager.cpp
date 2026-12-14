@@ -598,49 +598,70 @@ uint32_t WorkspaceManager::CreateWorkspace(bool switch_to, bool show_osd) {
     return created_id;
 }
 
-bool WorkspaceManager::CloseWorkspace(uint32_t workspace_id, bool show_osd, bool restore_focus) {
-    if (!initialized_ || IsSwitching() || workspaces_.size() <= 1) {
+bool WorkspaceManager::CloseWorkspacesInto(
+    const std::unordered_set<uint32_t>& close_ids,
+    uint32_t fallback_id,
+    bool show_osd,
+    bool restore_focus) {
+    if (!initialized_ || IsSwitching() || close_ids.empty() || workspaces_.size() <= 1) {
+        return false;
+    }
+    if (close_ids.find(fallback_id) != close_ids.end()) {
         return false;
     }
 
-    size_t target_idx = workspaces_.size();
+    size_t fallback_idx = workspaces_.size();
+    size_t actual_close_count = 0;
     for (size_t i = 0; i < workspaces_.size(); ++i) {
-        if (workspaces_[i].id == workspace_id) {
-            target_idx = i;
-            break;
+        const uint32_t id = workspaces_[i].id;
+        if (id == fallback_id) {
+            fallback_idx = i;
+        } else if (close_ids.find(id) != close_ids.end()) {
+            ++actual_close_count;
         }
     }
-    if (target_idx >= workspaces_.size()) {
+    if (fallback_idx >= workspaces_.size() || actual_close_count == 0 ||
+        actual_close_count >= workspaces_.size()) {
         return false;
     }
 
-    const size_t fallback_idx = (target_idx > 0) ? (target_idx - 1) : 1;
-    const uint32_t fallback_id = workspaces_[fallback_idx].id;
-    const bool closing_active = (workspace_id == active_workspace_id_);
+    const bool closing_active = (close_ids.find(active_workspace_id_) != close_ids.end());
+    const bool collapsing_to_single = (workspaces_.size() - actual_close_count == 1);
 
-    // Reassign all windows belonging to the closed workspace into fallback_id (never close user windows)
+    // Reassign all windows belonging to any closed workspace into fallback_id (never close user windows)
     std::vector<HWND> inherited_windows;
     for (auto& [hwnd, ws_id] : window_workspace_map_) {
-        if (ws_id == workspace_id) {
+        if (close_ids.find(ws_id) != close_ids.end()) {
             ws_id = fallback_id;
             inherited_windows.push_back(hwnd);
         }
     }
 
     if (closing_active) {
-        // Show fallback_id's parked windows while keeping inherited windows visible on fallback_id
+        // Show fallback_id's parked windows (including parked windows inherited from inactive closed
+        // workspaces) while keeping previously active windows visible on fallback_id.
         {
             ScopedSwitchGuard switch_guard(switch_depth_);
             std::vector<HWND> fallback_parked;
+            std::unordered_set<HWND> fallback_parked_set;
             for (const auto& [hwnd, ws_id] : window_workspace_map_) {
                 if (ws_id == fallback_id && IsWindowParkedHidden(hwnd)) {
-                    fallback_parked.push_back(hwnd);
+                    if (fallback_parked_set.insert(hwnd).second) {
+                        fallback_parked.push_back(hwnd);
+                    }
+                }
+            }
+            if (collapsing_to_single) {
+                for (const auto& [hwnd, _] : parked_hidden_hwnds_) {
+                    if (fallback_parked_set.insert(hwnd).second) {
+                        fallback_parked.push_back(hwnd);
+                    }
                 }
             }
             HWND focus_target = workspaces_[fallback_idx].last_active_hwnd;
             const bool focus_in_parked =
                 (focus_target != nullptr &&
-                 std::find(fallback_parked.begin(), fallback_parked.end(), focus_target) != fallback_parked.end());
+                 fallback_parked_set.find(focus_target) != fallback_parked_set.end());
             if (focus_target != nullptr &&
                 (!::IsWindow(focus_target) || ::IsIconic(focus_target) ||
                  (!focus_in_parked && !::IsWindowVisible(focus_target)))) {
@@ -650,7 +671,9 @@ bool WorkspaceManager::CloseWorkspace(uint32_t workspace_id, bool show_osd, bool
                 ShowWindowAndOwned(h, restore_focus && (h == focus_target));
             }
             active_workspace_id_ = fallback_id;
-            workspaces_.erase(workspaces_.begin() + static_cast<ptrdiff_t>(target_idx));
+            std::erase_if(workspaces_, [&close_ids](const WorkspaceDescriptor& ws) noexcept {
+                return close_ids.find(ws.id) != close_ids.end();
+            });
             if (restore_focus) {
                 if (focus_target == nullptr && window_tracker_ != nullptr) {
                     focus_target = window_tracker_->FindTopWindowForWorkspace(fallback_id, nullptr, false);
@@ -671,14 +694,26 @@ bool WorkspaceManager::CloseWorkspace(uint32_t workspace_id, bool show_osd, bool
             window_tracker_->InvalidateShowDesktopSnapshot();
         }
     } else {
-        // Closing an inactive workspace: if fallback_id IS the active workspace, unhide inherited windows!
+        // Closing only inactive workspaces: if fallback_id IS the active workspace, unhide inherited windows!
         if (fallback_id == active_workspace_id_) {
+            std::vector<HWND> to_unhide;
+            std::unordered_set<HWND> to_unhide_set;
+            for (HWND h : inherited_windows) {
+                if (IsWindowParkedHidden(h) && to_unhide_set.insert(h).second) {
+                    to_unhide.push_back(h);
+                }
+            }
+            if (collapsing_to_single) {
+                for (const auto& [hwnd, _] : parked_hidden_hwnds_) {
+                    if (to_unhide_set.insert(hwnd).second) {
+                        to_unhide.push_back(hwnd);
+                    }
+                }
+            }
             {
                 ScopedSwitchGuard switch_guard(switch_depth_);
-                for (HWND h : inherited_windows) {
-                    if (IsWindowParkedHidden(h)) {
-                        ShowWindowAndOwned(h);
-                    }
+                for (HWND h : to_unhide) {
+                    ShowWindowAndOwned(h);
                 }
             }
             SyncRecoverySharedMemory();
@@ -686,7 +721,9 @@ bool WorkspaceManager::CloseWorkspace(uint32_t workspace_id, bool show_osd, bool
                 window_tracker_->InvalidateShowDesktopSnapshot();
             }
         }
-        workspaces_.erase(workspaces_.begin() + static_cast<ptrdiff_t>(target_idx));
+        std::erase_if(workspaces_, [&close_ids](const WorkspaceDescriptor& ws) noexcept {
+            return close_ids.find(ws.id) != close_ids.end();
+        });
     }
 
     if (state_changed_cb_) {
@@ -694,6 +731,79 @@ bool WorkspaceManager::CloseWorkspace(uint32_t workspace_id, bool show_osd, bool
     }
     PublishWorkspaceStateChanged(show_osd);
     return true;
+}
+
+bool WorkspaceManager::CloseWorkspace(uint32_t workspace_id, bool show_osd, bool restore_focus) {
+    if (!initialized_ || IsSwitching() || workspaces_.size() <= 1) {
+        return false;
+    }
+
+    size_t target_idx = workspaces_.size();
+    for (size_t i = 0; i < workspaces_.size(); ++i) {
+        if (workspaces_[i].id == workspace_id) {
+            target_idx = i;
+            break;
+        }
+    }
+    if (target_idx >= workspaces_.size()) {
+        return false;
+    }
+
+    const size_t fallback_idx = (target_idx > 0) ? (target_idx - 1) : 1;
+    const uint32_t fallback_id = workspaces_[fallback_idx].id;
+    std::unordered_set<uint32_t> close_ids{workspace_id};
+    return CloseWorkspacesInto(close_ids, fallback_id, show_osd, restore_focus);
+}
+
+bool WorkspaceManager::CloseWorkspacesToRight(
+    uint32_t anchor_workspace_id,
+    bool show_osd,
+    bool restore_focus) {
+    if (!initialized_ || IsSwitching() || workspaces_.size() <= 1) {
+        return false;
+    }
+
+    size_t anchor_idx = workspaces_.size();
+    for (size_t i = 0; i < workspaces_.size(); ++i) {
+        if (workspaces_[i].id == anchor_workspace_id) {
+            anchor_idx = i;
+            break;
+        }
+    }
+    if (anchor_idx >= workspaces_.size() || anchor_idx + 1 >= workspaces_.size()) {
+        return false;
+    }
+
+    std::unordered_set<uint32_t> close_ids;
+    close_ids.reserve(workspaces_.size() - anchor_idx - 1);
+    for (size_t i = anchor_idx + 1; i < workspaces_.size(); ++i) {
+        close_ids.insert(workspaces_[i].id);
+    }
+    return CloseWorkspacesInto(close_ids, anchor_workspace_id, show_osd, restore_focus);
+}
+
+bool WorkspaceManager::CloseOtherWorkspaces(
+    uint32_t keep_workspace_id,
+    bool show_osd,
+    bool restore_focus) {
+    if (!initialized_ || IsSwitching() || workspaces_.size() <= 1) {
+        return false;
+    }
+
+    bool found_keep = false;
+    std::unordered_set<uint32_t> close_ids;
+    close_ids.reserve(workspaces_.size() - 1);
+    for (const auto& ws : workspaces_) {
+        if (ws.id == keep_workspace_id) {
+            found_keep = true;
+        } else {
+            close_ids.insert(ws.id);
+        }
+    }
+    if (!found_keep || close_ids.empty()) {
+        return false;
+    }
+    return CloseWorkspacesInto(close_ids, keep_workspace_id, show_osd, restore_focus);
 }
 
 bool WorkspaceManager::RenameWorkspace(uint32_t workspace_id, std::wstring new_name) {

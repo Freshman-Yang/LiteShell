@@ -53,6 +53,8 @@ public:
 
     uint32_t CreateWorkspace(bool switch_to = true, bool show_osd = true);
     bool CloseWorkspace(uint32_t workspace_id, bool show_osd = true, bool restore_focus = true);
+    bool CloseWorkspacesToRight(uint32_t anchor_workspace_id, bool show_osd = true, bool restore_focus = true);
+    bool CloseOtherWorkspaces(uint32_t keep_workspace_id, bool show_osd = true, bool restore_focus = true);
     bool RenameWorkspace(uint32_t workspace_id, std::wstring new_name);
     bool MoveWorkspace(uint32_t workspace_id, int32_t delta);
 
@@ -131,6 +133,11 @@ private:
     void ShowWindowAndOwned(HWND root_hwnd, bool sync_if_responsive = false) noexcept;
     void SyncRecoverySharedMemory() noexcept;
     void PublishWorkspaceStateChanged(bool show_osd) const;
+    bool CloseWorkspacesInto(
+        const std::unordered_set<uint32_t>& close_ids,
+        uint32_t fallback_id,
+        bool show_osd,
+        bool restore_focus);
 
     static bool SetWindowVisibilityAsync(HWND hwnd, bool visible) noexcept;
     static bool SetWindowVisibilitySyncIfResponsive(HWND hwnd, bool visible) noexcept;

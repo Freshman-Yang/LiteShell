@@ -2056,6 +2056,25 @@ void WorkspaceOverviewWindow::ShowWorkspaceTileContextMenu(size_t tile_index, Po
             }
         };
         items.push_back(std::move(close_item));
+
+        ui::PopupMenuItem close_others_item{};
+        close_others_item.label = std::wstring(Tr(StringId::WorkspaceCloseOtherDesktops));
+        close_others_item.on_invoke = [this, ws_id]() {
+            if (workspace_manager_ != nullptr) {
+                (void)workspace_manager_->CloseOtherWorkspaces(ws_id, false, false);
+            }
+        };
+        items.push_back(std::move(close_others_item));
+
+        ui::PopupMenuItem close_right_item{};
+        close_right_item.label = std::wstring(Tr(StringId::WorkspaceCloseRightDesktops));
+        close_right_item.is_enabled = (tile_index + 1 < ws_count);
+        close_right_item.on_invoke = [this, ws_id]() {
+            if (workspace_manager_ != nullptr) {
+                (void)workspace_manager_->CloseWorkspacesToRight(ws_id, false, false);
+            }
+        };
+        items.push_back(std::move(close_right_item));
     }
 
     ui::PopupMenuPlacement placement{};
