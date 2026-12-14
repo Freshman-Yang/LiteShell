@@ -3,6 +3,7 @@
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
 #include "os/system/DriveStorageUtils.h"
+#include "os/window/ShellHooks.h"
 #include "os/services/DefenderSecurityService.h"
 
 #include <appmodel.h>
@@ -3069,10 +3070,19 @@ void ProcessLauncher::LaunchAsync(LaunchRequest request, LaunchCallback on_compl
         return;
     }
 
+    const bool wants_foreground =
+        request.show_cmd != SW_HIDE &&
+        request.show_cmd != SW_SHOWMINIMIZED &&
+        request.show_cmd != SW_SHOWMINNOACTIVE &&
+        request.show_cmd != SW_SHOWNOACTIVATE &&
+        request.show_cmd != SW_SHOWNA;
+
     // Grant universal foreground activation permission synchronously on the caller (UI) thread
     // while LiteShell still holds foreground ownership or the last input event (e.g. taskbar
     // WS_EX_NOACTIVATE click, desktop/file manager double-click, Start Menu / Launcher).
-    (void)::AllowSetForegroundWindow(ASFW_ANY);
+    if (wants_foreground) {
+        (void)::AllowSetForegroundWindow(ASFW_ANY);
+    }
 
     static std::mutex s_debounce_mutex;
     static uint64_t s_last_key = 0;
@@ -3098,10 +3108,22 @@ void ProcessLauncher::LaunchAsync(LaunchRequest request, LaunchCallback on_compl
         return;
     }
 
+    const uint64_t launch_token =
+        wants_foreground ? ShellHooks::NotifyUserLaunchStarted() : 0;
+
     try {
-        std::thread([req = std::move(request), cb = std::move(on_complete)]() mutable {
+        std::thread([req = std::move(request), cb = std::move(on_complete), launch_token]() mutable {
             ActiveCountGuard slot_guard{s_active_launch_count};
             Result<LaunchOutcome> res = LaunchSync(req);
+            if (launch_token != 0) {
+                if (res.IsOk()) {
+                    if (res.Value().process_id != 0) {
+                        ShellHooks::UpdateUserLaunchPid(launch_token, res.Value().process_id);
+                    }
+                } else {
+                    ShellHooks::CancelUserLaunch(launch_token);
+                }
+            }
             if (cb) {
                 try {
                     cb(res);
@@ -3110,6 +3132,9 @@ void ProcessLauncher::LaunchAsync(LaunchRequest request, LaunchCallback on_compl
             }
         }).detach();
     } catch (...) {
+        if (launch_token != 0) {
+            ShellHooks::CancelUserLaunch(launch_token);
+        }
         s_active_launch_count.fetch_sub(1, std::memory_order_acq_rel);
     }
 }

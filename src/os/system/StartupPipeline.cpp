@@ -950,7 +950,10 @@ StartupExecutionOutcome StartupPipeline::ExecuteItem(
         }
 
         ScopedFallbackComApartment com_guard;
-        ::AllowSetForegroundWindow(ASFW_ANY);
+        // Do NOT call AllowSetForegroundWindow(ASFW_ANY / pid) during background boot
+        // startup: AllowSetForegroundWindow is a process-wide single-slot override, and
+        // narrowing it to a background startup PID strips foreground activation rights
+        // from concurrent user-initiated launches (e.g. opening Desktop files after boot).
 
         if (item.mechanism == StartupLaunchMechanism::UwpAumidActivation) {
             ComPtr<IApplicationActivationManager> aam;
@@ -971,8 +974,6 @@ StartupExecutionOutcome StartupPipeline::ExecuteItem(
                 return outcome;
             }
 
-            (void)::CoAllowSetForegroundWindow(aam.Get(), nullptr);
-
             DWORD pid = 0;
             hr = aam->ActivateApplication(
                 item.target.c_str(),
@@ -984,9 +985,6 @@ StartupExecutionOutcome StartupPipeline::ExecuteItem(
                 return outcome;
             }
 
-            if (pid != 0) {
-                ::AllowSetForegroundWindow(pid);
-            }
             outcome.launched = true;
             outcome.process_id = static_cast<uint32_t>(pid);
             return outcome;
@@ -1016,7 +1014,8 @@ StartupExecutionOutcome StartupPipeline::ExecuteItem(
             true,
             bridge_ok,
             bridge_err,
-            child_pid);
+            child_pid,
+            /*grant_foreground_rights=*/false);
 
         if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
             if (!bridge_ok) {
@@ -1052,9 +1051,6 @@ StartupExecutionOutcome StartupPipeline::ExecuteItem(
             if (child_proc_handle != nullptr) {
                 const DWORD pid = ::GetProcessId(child_proc_handle);
                 outcome.process_id = static_cast<uint32_t>(pid);
-                if (pid != 0) {
-                    ::AllowSetForegroundWindow(pid);
-                }
             }
         }
 

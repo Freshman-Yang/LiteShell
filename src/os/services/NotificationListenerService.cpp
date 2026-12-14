@@ -1024,41 +1024,52 @@ void BringWindowToForegroundReliable(HWND hwnd) noexcept {
         return;
     }
 
-    if (::IsIconic(hwnd) != FALSE) {
-        ::ShowWindow(hwnd, SW_RESTORE);
-    }
-
     DWORD target_pid = 0;
-    const DWORD target_tid = ::GetWindowThreadProcessId(hwnd, &target_pid);
+    (void)::GetWindowThreadProcessId(hwnd, &target_pid);
     if (target_pid != 0) {
         (void)::AllowSetForegroundWindow(target_pid);
     }
 
-    if (::SetForegroundWindow(hwnd) != FALSE && ::GetForegroundWindow() == hwnd) {
+    if (::IsIconic(hwnd) != FALSE) {
+        ::SwitchToThisWindow(hwnd, TRUE);
         return;
     }
 
+    // Cross-thread SetForegroundWindow posts QEVENT_ACTIVATE asynchronously, so trust a TRUE
+    // return from Win32k instead of polling GetForegroundWindow() synchronously and falling into
+    // AttachThreadInput.
+    if (::SetForegroundWindow(hwnd) != FALSE) {
+        return;
+    }
+
+    // Last-resort async shell switch + single-pair AttachThreadInput (never attach target_tid
+    // into a 3-thread PQ chain, and restore cursor via WM_SETCURSOR after detach).
     const HWND fg_hwnd = ::GetForegroundWindow();
     const DWORD fg_tid = (fg_hwnd != nullptr) ? ::GetWindowThreadProcessId(fg_hwnd, nullptr) : 0;
     const DWORD cur_tid = ::GetCurrentThreadId();
 
     bool attached_fg = false;
-    bool attached_target = false;
-    if (fg_tid != 0 && fg_tid != cur_tid) {
-        attached_fg = (::AttachThreadInput(cur_tid, fg_tid, TRUE) != FALSE);
-    }
-    if (target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid) {
-        attached_target = (::AttachThreadInput(cur_tid, target_tid, TRUE) != FALSE);
+    if (fg_tid != 0 && fg_tid != cur_tid && fg_hwnd != nullptr && !::IsHungAppWindow(fg_hwnd)) {
+        DWORD_PTR probe = 0;
+        if (::SendMessageTimeoutW(
+                fg_hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 50, &probe) != 0) {
+            attached_fg = (::AttachThreadInput(cur_tid, fg_tid, TRUE) != FALSE);
+        }
     }
 
-    (void)::BringWindowToTop(hwnd);
-    (void)::SetForegroundWindow(hwnd);
-
-    if (attached_target) {
-        (void)::AttachThreadInput(cur_tid, target_tid, FALSE);
+    if (::SetForegroundWindow(hwnd) == FALSE) {
+        ::SwitchToThisWindow(hwnd, TRUE);
     }
+
     if (attached_fg) {
         (void)::AttachThreadInput(cur_tid, fg_tid, FALSE);
+        if (fg_hwnd != nullptr && ::IsWindow(fg_hwnd)) {
+            (void)::PostMessageW(
+                fg_hwnd,
+                WM_SETCURSOR,
+                reinterpret_cast<WPARAM>(fg_hwnd),
+                MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+        }
     }
 }
 

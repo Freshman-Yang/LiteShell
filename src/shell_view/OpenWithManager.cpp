@@ -3,6 +3,7 @@
 #include "common/MediumLaunchBridgeProtocol.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
+#include "os/window/ShellHooks.h"
 #include "shell_view/IconExtractionPipeline.h"
 
 #include <commoncontrols.h>
@@ -2516,6 +2517,8 @@ void OpenWithManager::InvokeAppForFile(
     }
 
     // 3. Launch target file with selected app asynchronously on STA worker
+    (void)::AllowSetForegroundWindow(ASFW_ANY);
+    (void)os::ShellHooks::NotifyUserLaunchStarted();
     effective_entry.bitmap_icon.Reset();
     auto launch_sta_task = [clean_file, ext, app = std::move(effective_entry)]() noexcept {
         ScopedComApartment com_sta(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);

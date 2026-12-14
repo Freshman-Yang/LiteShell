@@ -394,11 +394,32 @@ protected:
                 // Once positioned at bottom, block OS-initiated Z-order promotions (e.g. on desktop click,
                 // focus change, last-window minimize, or file rename completion) with SWP_NOZORDER so DWM
                 // never executes a redundant full-screen Z-order recomposition or drops MPO planes.
+                // However, on secondary monitors (which are not GetShellWindow() / pdesk->spwndShell),
+                // verify O(1) that no visible non-desktop window has slipped below us; if one did,
+                // allow HWND_BOTTOM without SWP_NOZORDER so the desktop sinks back to true bottom.
                 auto* wp = reinterpret_cast<WINDOWPOS*>(lparam);
                 if (wp != nullptr) {
                     wp->hwndInsertAfter = HWND_BOTTOM;
                     wp->flags |= SWP_NOOWNERZORDER;
-                    if (allow_bottom_zorder_change_) {
+                    bool needs_sink_to_bottom = allow_bottom_zorder_change_;
+                    if (!needs_sink_to_bottom && GetHwnd() != nullptr &&
+                        GetHwnd() != ::GetShellWindow()) {
+                        HWND next = ::GetWindow(GetHwnd(), GW_HWNDNEXT);
+                        for (int hops = 0; next != nullptr && hops < 128; ++hops, next = ::GetWindow(next, GW_HWNDNEXT)) {
+                            if (!::IsWindowVisible(next) || ::IsIconic(next) ||
+                                os::ShellHooks::IsWindowCloaked(next)) {
+                                continue;
+                            }
+                            wchar_t cls[64]{};
+                            if (::GetClassNameW(next, cls, static_cast<int>(std::size(cls))) > 0 &&
+                                std::wcscmp(cls, kDesktopWindowClass) == 0) {
+                                continue;
+                            }
+                            needs_sink_to_bottom = true;
+                            break;
+                        }
+                    }
+                    if (needs_sink_to_bottom) {
                         wp->flags &= ~static_cast<UINT>(SWP_NOZORDER);
                     } else {
                         wp->flags |= SWP_NOZORDER;

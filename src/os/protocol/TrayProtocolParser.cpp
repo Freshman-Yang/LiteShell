@@ -1043,6 +1043,38 @@ BOOL CALLBACK EnumTrayTargetPopupProc(HWND hwnd, LPARAM lparam) noexcept {
     return is_own_window(found) ? found : nullptr;
 }
 
+void PulseForegroundMaskKey() noexcept {
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = 0xE8;
+    inputs[0].ki.dwExtraInfo = kInputInjectionSignature;
+    inputs[1].type = INPUT_KEYBOARD;
+    inputs[1].ki.wVk = 0xE8;
+    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    inputs[1].ki.dwExtraInfo = kInputInjectionSignature;
+    (void)::SendInput(2, inputs, sizeof(INPUT));
+}
+
+void PostSetCursorRecovery(HWND hwnd) noexcept {
+    if (hwnd != nullptr && ::IsWindow(hwnd)) {
+        (void)::PostMessageW(
+            hwnd,
+            WM_SETCURSOR,
+            reinterpret_cast<WPARAM>(hwnd),
+            MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+    }
+}
+
+[[nodiscard]] bool IsSelfForeground() noexcept {
+    const HWND fg = ::GetForegroundWindow();
+    if (fg == nullptr) {
+        return false;
+    }
+    DWORD pid = 0;
+    (void)::GetWindowThreadProcessId(fg, &pid);
+    return pid == ::GetCurrentProcessId();
+}
+
 // Temporarily promotes LiteShell's Shell_TrayWnd to foreground so AllowSetForegroundWindow()
 // succeeds legally before dispatching WM_CONTEXTMENU to an HWND_MESSAGE tray app (e.g. WPF/DSATray).
 bool AcquireForegroundForShellTray(HWND fg_hwnd, DWORD fg_tid) noexcept {
@@ -1050,7 +1082,13 @@ bool AcquireForegroundForShellTray(HWND fg_hwnd, DWORD fg_tid) noexcept {
     if (tray_hwnd == nullptr) {
         return false;
     }
-    if (::SetForegroundWindow(tray_hwnd)) {
+    if (::SetForegroundWindow(tray_hwnd) && IsSelfForeground()) {
+        return true;
+    }
+    // Prefer unassigned mask-key pulse over AttachThreadInput so foreign app input queues
+    // (PQ) are not detached/reallocated and Z-order/activation state stays intact.
+    PulseForegroundMaskKey();
+    if (::SetForegroundWindow(tray_hwnd) && IsSelfForeground()) {
         return true;
     }
     const DWORD cur_tid = ::GetCurrentThreadId();
@@ -1061,13 +1099,9 @@ bool AcquireForegroundForShellTray(HWND fg_hwnd, DWORD fg_tid) noexcept {
     (void)::SetForegroundWindow(tray_hwnd);
     if (attached_fg) {
         (void)::AttachThreadInput(cur_tid, fg_tid, FALSE);
+        PostSetCursorRecovery(fg_hwnd);
     }
-    const HWND after_fg = ::GetForegroundWindow();
-    DWORD after_pid = 0;
-    if (after_fg != nullptr) {
-        (void)::GetWindowThreadProcessId(after_fg, &after_pid);
-    }
-    return after_pid == ::GetCurrentProcessId();
+    return IsSelfForeground();
 }
 
 void ForceSetForegroundPopupWindow(HWND popup_hwnd) noexcept {
@@ -1081,8 +1115,16 @@ void ForceSetForegroundPopupWindow(HWND popup_hwnd) noexcept {
     DWORD fg_pid = 0;
     const DWORD fg_tid =
         (fg_hwnd != nullptr) ? ::GetWindowThreadProcessId(fg_hwnd, &fg_pid) : 0;
+    // Cross-thread SetForegroundWindow posts QEVENT_ACTIVATE asynchronously, so
+    // GetForegroundWindow() does not update synchronously on return; trust a TRUE return
+    // from Win32k when we already hold foreground or after the mask-key pulse.
     if ((fg_hwnd == nullptr || fg_pid == ::GetCurrentProcessId()) &&
-        ::SetForegroundWindow(popup_hwnd)) {
+        ::SetForegroundWindow(popup_hwnd) != FALSE) {
+        return;
+    }
+
+    PulseForegroundMaskKey();
+    if (::SetForegroundWindow(popup_hwnd) != FALSE) {
         return;
     }
 
@@ -1098,6 +1140,7 @@ void ForceSetForegroundPopupWindow(HWND popup_hwnd) noexcept {
 
     if (attached_fg) {
         (void)::AttachThreadInput(cur_tid, fg_tid, FALSE);
+        PostSetCursorRecovery(fg_hwnd);
     }
 }
 
@@ -1143,7 +1186,7 @@ void CALLBACK TrayPopupShowWinEventProc(
     if ((style & WS_CHILD) != 0 ||
         (style & WS_CAPTION) == WS_CAPTION ||
         (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) != 0 ||
-        (ex_style & (WS_EX_APPWINDOW | WS_EX_TRANSPARENT)) != 0) {
+        (ex_style & (WS_EX_APPWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) != 0) {
         return;
     }
     if ((style & WS_POPUP) == 0 && (ex_style & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST)) == 0) {
@@ -1199,7 +1242,7 @@ void ArmPendingPopupForegroundHook(DWORD target_pid, HWND callback_hwnd) noexcep
     }
 }
 
-void ActivateTrayTargetWindow(HWND target_hwnd, DWORD target_pid, DWORD target_tid) noexcept {
+void ActivateTrayTargetWindow(HWND target_hwnd, DWORD target_pid, DWORD /*target_tid*/) noexcept {
     if (target_hwnd == nullptr || !::IsWindow(target_hwnd)) {
         return;
     }
@@ -1225,33 +1268,40 @@ void ActivateTrayTargetWindow(HWND target_hwnd, DWORD target_pid, DWORD target_t
         // Avoid bare SetForegroundWindow when LiteShell is not the foreground process:
         // Win32 rejects it under foreground lock and automatically queues HSHELL_FLASH
         // (yellow taskbar flash) on the target app's main window.
+        // Note: Cross-thread SetForegroundWindow posts QEVENT_ACTIVATE asynchronously, so
+        // GetForegroundWindow() does not update synchronously on return; trust TRUE from Win32k.
         if ((fg_hwnd == nullptr || fg_pid == ::GetCurrentProcessId()) &&
-            ::SetForegroundWindow(target_hwnd)) {
+            ::SetForegroundWindow(target_hwnd) != FALSE) {
             DisarmPendingPopupForegroundHook();
             return;
         }
 
-        // Because TaskbarWindow and TrayOverflowFlyout use WS_EX_NOACTIVATE, LiteShell is often
-        // not the current foreground process when the user clicks a tray icon. Attach thread input
-        // to the active foreground thread so SetForegroundWindow(target_hwnd) succeeds reliably.
+        // Try mask-key pulse before any AttachThreadInput so we avoid detaching foreign
+        // thread input queues (PQ) and corrupting Z-order/activation state.
+        PulseForegroundMaskKey();
+        if (::SetForegroundWindow(target_hwnd) != FALSE) {
+            DisarmPendingPopupForegroundHook();
+            return;
+        }
+
+        // Last-resort single-pair AttachThreadInput (cur_tid <-> fg_tid only; never attach
+        // target_tid into a 3-thread PQ chain) with WM_SETCURSOR recovery after detach.
         const DWORD cur_tid = ::GetCurrentThreadId();
         bool attached_fg = false;
-        bool attached_target = false;
         if (fg_tid != 0 && fg_tid != cur_tid && IsWindowThreadResponsiveForAttach(fg_hwnd)) {
             attached_fg = (::AttachThreadInput(cur_tid, fg_tid, TRUE) != FALSE);
         }
-        if (target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid &&
-            IsWindowThreadResponsiveForAttach(target_hwnd)) {
-            attached_target = (::AttachThreadInput(cur_tid, target_tid, TRUE) != FALSE);
-        }
 
-        (void)::SetForegroundWindow(target_hwnd);
+        const BOOL fallback_ok = ::SetForegroundWindow(target_hwnd);
 
-        if (attached_target) {
-            (void)::AttachThreadInput(cur_tid, target_tid, FALSE);
-        }
         if (attached_fg) {
             (void)::AttachThreadInput(cur_tid, fg_tid, FALSE);
+            PostSetCursorRecovery(fg_hwnd);
+        }
+
+        if (fallback_ok != FALSE) {
+            DisarmPendingPopupForegroundHook();
+            return;
         }
 
         fg_hwnd = ::GetForegroundWindow();
@@ -1317,20 +1367,11 @@ void TrayProtocolParser::DismissActiveTrayMenuIfAny(HWND active_popup_hwnd) noex
     const bool fg_is_tracked_popup =
         (active_popup_hwnd != nullptr && fg_hwnd == active_popup_hwnd &&
          ::IsWindowVisible(active_popup_hwnd));
-    bool fg_is_custom_popup = fg_is_tracked_popup;
-    if (!fg_is_custom_popup && !ShellHooks::IsEligibleTaskbarWindow(fg_hwnd)) {
-        const LONG_PTR style = ::GetWindowLongPtrW(fg_hwnd, GWL_STYLE);
-        const LONG_PTR ex_style = ::GetWindowLongPtrW(fg_hwnd, GWL_EXSTYLE);
-        const bool is_tool_window = (ex_style & WS_EX_TOOLWINDOW) != 0;
-        if ((style & (WS_CHILD | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) == 0 &&
-            (ex_style & (WS_EX_APPWINDOW | WS_EX_TRANSPARENT | WS_EX_DLGMODALFRAME)) == 0 &&
-            (is_tool_window || (style & WS_CAPTION) != WS_CAPTION) &&
-            ((style & WS_POPUP) != 0 || (ex_style & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST)) != 0)) {
-            fg_is_custom_popup = true;
-        }
-    }
 
-    if (fg_is_custom_popup) {
+    // Only dismiss a foreground window that TrayPopupSessionTracker explicitly identified
+    // as an active tray popup; never heuristically hijack unrelated third-party tool/popup
+    // windows (IDE floating panels, PiP, PowerToys, IME/dictionary popups) to Shell_TrayWnd.
+    if (fg_is_tracked_popup) {
         ::PostMessageW(fg_hwnd, WM_CANCELMODE, 0, 0);
         (void)AcquireForegroundForShellTray(fg_hwnd, fg_tid);
     }

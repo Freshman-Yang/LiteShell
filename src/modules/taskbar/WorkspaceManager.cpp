@@ -683,9 +683,14 @@ bool WorkspaceManager::CloseWorkspacesInto(
                         (void)SetWindowVisibilitySyncIfResponsive(focus_target, true);
                     }
                     (void)os::ShellHooks::ActivateWindowWithModalFallback(focus_target);
-                } else if (HWND desktop_hwnd = ::FindWindowW(kDesktopWindowClass, nullptr);
-                           desktop_hwnd != nullptr && ::IsWindow(desktop_hwnd)) {
-                    ::SetForegroundWindow(desktop_hwnd);
+                } else {
+                    HWND desktop_hwnd = ::GetShellWindow();
+                    if (desktop_hwnd == nullptr || !::IsWindow(desktop_hwnd)) {
+                        desktop_hwnd = ::FindWindowW(kDesktopWindowClass, nullptr);
+                    }
+                    if (desktop_hwnd != nullptr && ::IsWindow(desktop_hwnd)) {
+                        ::SetForegroundWindow(desktop_hwnd);
+                    }
                 }
             }
         }
@@ -999,21 +1004,67 @@ bool WorkspaceManager::SwitchToWorkspace(uint32_t target_workspace_id, bool show
 
         const uint64_t now_tick = ::GetTickCount64();
 
-        // 3. Show target workspace windows FIRST (zero wallpaper flicker; sync for focus_target)
-        for (HWND h : hwnds_to_show) {
-            ShowWindowAndOwned(h, h == focus_target);
+        // 3. Show focus_target synchronously first and advance active_workspace_id_
+        if (focus_target != nullptr && show_set.find(focus_target) != show_set.end()) {
+            ShowWindowAndOwned(focus_target, true);
         }
 
         // 4. Advance active_workspace_id_
         active_workspace_id_ = target_workspace_id;
 
-        // 5. Move foreground focus BEFORE hiding old workspace windows
+        // 5. Move foreground focus BEFORE unhiding background windows / hiding old workspace windows
         if (focus_target != nullptr) {
             (void)os::ShellHooks::ActivateWindowWithModalFallback(focus_target);
         } else {
-            if (HWND desktop_hwnd = ::FindWindowW(kDesktopWindowClass, nullptr);
-                desktop_hwnd != nullptr && ::IsWindow(desktop_hwnd)) {
+            HWND desktop_hwnd = ::GetShellWindow();
+            if (desktop_hwnd == nullptr || !::IsWindow(desktop_hwnd)) {
+                desktop_hwnd = ::FindWindowW(kDesktopWindowClass, nullptr);
+            }
+            if (desktop_hwnd != nullptr && ::IsWindow(desktop_hwnd)) {
                 ::SetForegroundWindow(desktop_hwnd);
+            }
+        }
+
+        // 5b. Show remaining target workspace windows (preserving existing Win32 Z-order via
+        //     SWP_NOZORDER). Only if any non-topmost, non-iconic sibling from this workspace
+        //     actually sits above focus_target in Z-order, sink those specific windows below
+        //     focus_target in GW_HWNDPREV order (closest-to-focus first, highest last) so their
+        //     relative Z-order is preserved without scrambling the rest of the workspace.
+        for (HWND h : hwnds_to_show) {
+            if (h == focus_target) {
+                continue;
+            }
+            ShowWindowAndOwned(h, false);
+        }
+        const bool check_above_focus =
+            focus_target != nullptr &&
+            ::IsWindow(focus_target) &&
+            ::IsWindowVisible(focus_target) &&
+            (::GetWindowLongPtrW(focus_target, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
+        if (check_above_focus) {
+            std::vector<HWND> above_focus;
+            HWND cur = ::GetWindow(focus_target, GW_HWNDPREV);
+            for (int hops = 0; cur != nullptr && hops < 512; ++hops, cur = ::GetWindow(cur, GW_HWNDPREV)) {
+                if (cur == focus_target || show_set.find(cur) == show_set.end()) {
+                    continue;
+                }
+                if (::IsIconic(cur) ||
+                    (::GetWindowLongPtrW(cur, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+                    continue;
+                }
+                above_focus.push_back(cur);
+            }
+            for (HWND h : above_focus) {
+                if (::IsWindow(h)) {
+                    (void)::SetWindowPos(
+                        h,
+                        focus_target,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                }
             }
         }
 
@@ -1085,9 +1136,14 @@ bool WorkspaceManager::MoveWindowToWorkspace(
                 }
                 if (next_focus != nullptr) {
                     (void)os::ShellHooks::ActivateWindowWithModalFallback(next_focus);
-                } else if (HWND desktop_hwnd = ::FindWindowW(kDesktopWindowClass, nullptr);
-                           desktop_hwnd != nullptr && ::IsWindow(desktop_hwnd)) {
-                    ::SetForegroundWindow(desktop_hwnd);
+                } else {
+                    HWND desktop_hwnd = ::GetShellWindow();
+                    if (desktop_hwnd == nullptr || !::IsWindow(desktop_hwnd)) {
+                        desktop_hwnd = ::FindWindowW(kDesktopWindowClass, nullptr);
+                    }
+                    if (desktop_hwnd != nullptr && ::IsWindow(desktop_hwnd)) {
+                        ::SetForegroundWindow(desktop_hwnd);
+                    }
                 }
             }
             if (!IsWindowParkedHidden(hwnd) && ::IsWindowVisible(hwnd)) {

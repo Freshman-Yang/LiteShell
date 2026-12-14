@@ -117,6 +117,21 @@ public:
         HWND hwnd,
         bool skip_restore_animation) noexcept;
 
+    // Checks whether a non-topmost visible window is physically occluded in Z-order
+    // by another visible, non-cloaked, non-topmost sibling window (excluding owned popups).
+    [[nodiscard]] static bool IsWindowOccludedByNormalSibling(HWND hwnd) noexcept;
+
+    // Arms a short-lived, single-shot foreground handoff for a user-initiated app/document
+    // launch (e.g. Desktop / File Manager / Start Menu / Launcher via Medium Launch Bridge).
+    // If Win32k denies foreground to the launched window while LiteShell still owns foreground
+    // (such as DesktopHostWnd at HWND_BOTTOM under ForegroundLockTimeout=INT_MAX), ShellHooks
+    // hands foreground cleanly to the newly shown window without AttachThreadInput or focus theft.
+    static uint64_t NotifyUserLaunchStarted(
+        uint32_t expected_pid = 0,
+        uint32_t timeout_ms = 2500) noexcept;
+    static void UpdateUserLaunchPid(uint64_t token, uint32_t child_pid) noexcept;
+    static void CancelUserLaunch(uint64_t token) noexcept;
+
 private:
     static void CALLBACK WinEventProc(
         HWINEVENTHOOK hook,

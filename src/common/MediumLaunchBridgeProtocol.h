@@ -137,7 +137,8 @@ namespace detail {
     std::wstring_view cls,
     bool& out_succeeded,
     DWORD& out_err,
-    uint32_t& out_pid) noexcept {
+    uint32_t& out_pid,
+    bool grant_foreground_rights = true) noexcept {
     out_succeeded = false;
     out_err = ERROR_SUCCESS;
     out_pid = 0;
@@ -185,8 +186,10 @@ namespace detail {
         }
     }
 
-    // Grant foreground activation rights before delegating launch to Medium-IL Watchdog.
-    (void)::AllowSetForegroundWindow(ASFW_ANY);
+    // Grant foreground activation rights before delegating interactive launches to Medium-IL Watchdog.
+    if (grant_foreground_rights) {
+        (void)::AllowSetForegroundWindow(ASFW_ANY);
+    }
 
     std::vector<uint8_t> packet;
     const size_t payload_bytes = static_cast<size_t>(total_chars * sizeof(wchar_t));
@@ -224,10 +227,21 @@ namespace detail {
     out_succeeded = (resp.succeeded != 0);
     out_err = resp.win32_error;
     out_pid = resp.child_pid;
-    // Keep ASFW_ANY intact instead of narrowing it to out_pid: AllowSetForegroundWindow
-    // is a single-slot override, and narrowing to a launcher/stub PID (e.g. Win11 Notepad
-    // launcher -> real session process, or single-instance forwarding apps) strips
-    // foreground activation rights from the process that actually creates the window.
+    // Re-grant ASFW_ANY if this process still owns foreground (or foreground is empty):
+    // shell32!ShellExecuteExW inside Medium-IL Watchdog narrows Win32k's single-slot
+    // foreground override to the stub/launcher PID (e.g. Win11 Notepad stub -> real
+    // /SESSION process) or COM DelegateExecute broker, stripping activation rights
+    // from the downstream process that actually creates the UI window.
+    if (grant_foreground_rights && out_succeeded) {
+        const HWND fg_hwnd = ::GetForegroundWindow();
+        DWORD fg_pid = 0;
+        if (fg_hwnd != nullptr) {
+            (void)::GetWindowThreadProcessId(fg_hwnd, &fg_pid);
+        }
+        if (fg_hwnd == nullptr || fg_pid == ::GetCurrentProcessId()) {
+            (void)::AllowSetForegroundWindow(ASFW_ANY);
+        }
+    }
     return BridgeCallStatus::Executed;
 }
 
@@ -249,7 +263,8 @@ namespace detail {
     bool folder_sort_ascending,
     bool& out_succeeded,
     DWORD& out_err,
-    uint32_t& out_pid) noexcept {
+    uint32_t& out_pid,
+    bool grant_foreground_rights = true) noexcept {
     if (!IsCurrentProcessUiAccess() || file == nullptr || file[0] == L'\0') {
         return BridgeCallStatus::NotApplicable;
     }
@@ -287,7 +302,7 @@ namespace detail {
 
     return detail::SendLaunchRequest(
         hdr, verb_sv, file_sv, params_sv, dir_sv, cls_sv,
-        out_succeeded, out_err, out_pid);
+        out_succeeded, out_err, out_pid, grant_foreground_rights);
 }
 
 [[nodiscard]] inline BridgeCallStatus TryCreateProcessViaMediumBridge(
@@ -296,7 +311,8 @@ namespace detail {
     int show_cmd,
     bool& out_succeeded,
     DWORD& out_err,
-    uint32_t& out_pid) noexcept {
+    uint32_t& out_pid,
+    bool grant_foreground_rights = true) noexcept {
     if (!IsCurrentProcessUiAccess() || command_line.empty()) {
         return BridgeCallStatus::NotApplicable;
     }
@@ -310,7 +326,7 @@ namespace detail {
 
     return detail::SendLaunchRequest(
         hdr, {}, command_line, {}, working_dir, {},
-        out_succeeded, out_err, out_pid);
+        out_succeeded, out_err, out_pid, grant_foreground_rights);
 }
 
 } // namespace liteshell::launch_bridge

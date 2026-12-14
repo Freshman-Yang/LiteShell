@@ -4,6 +4,7 @@
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
+#include "os/window/ShellHooks.h"
 
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -759,15 +760,21 @@ bool DesktopNamespaceModel::OpenItem(const ShellNamespaceItem& item, bool force_
             return true;
         }
 
+        // Grant foreground activation rights & arm ShellHooks launch handoff on the UI thread
+        // before offloading the target probe & ShellExecute launch to the background worker.
+        (void)::AllowSetForegroundWindow(ASFW_ANY);
+        const uint64_t launch_token = os::ShellHooks::NotifyUserLaunchStarted();
+
         auto lifetime = async_lifetime_;
         core::EventBus* bus = event_bus_;
         std::wstring lnk_path = item.full_path;
-        auto work = [lifetime, bus, lnk_path = std::move(lnk_path), parsed = std::move(parsed), parsed_ok, force_new_window]() {
+        auto work = [lifetime, bus, launch_token, lnk_path = std::move(lnk_path), parsed = std::move(parsed), parsed_ok, force_new_window]() {
             if (parsed_ok && parsed.arguments.empty() && !parsed.run_as_admin &&
                 !parsed.target_path.empty()) {
                 const std::wstring expanded =
                     ProcessLauncher::ExpandEnvStrings(parsed.target_path);
                 if (IsVirtualFolderNavigationPath(expanded)) {
+                    os::ShellHooks::CancelUserLaunch(launch_token);
                     if (lifetime && lifetime->alive.load(std::memory_order_acquire)) {
                         PublishNavigateEvent(bus, expanded, force_new_window);
                     }
@@ -822,6 +829,7 @@ bool DesktopNamespaceModel::OpenItem(const ShellNamespaceItem& item, bool force_
                            pid.starts_with(L"LiteShell.");
                 };
                 if (target_is_dir || is_browsable_zip_target(expanded, attrs)) {
+                    os::ShellHooks::CancelUserLaunch(launch_token);
                     if (lifetime && lifetime->alive.load(std::memory_order_acquire)) {
                         PublishNavigateEvent(
                             bus,
@@ -835,7 +843,14 @@ bool DesktopNamespaceModel::OpenItem(const ShellNamespaceItem& item, bool force_
             LaunchRequest req{};
             req.target = lnk_path;
             req.kind = LaunchTargetKind::Win32App;
-            (void)ProcessLauncher::LaunchSync(req);
+            const auto res = ProcessLauncher::LaunchSync(req);
+            if (res.IsOk()) {
+                if (res.Value().process_id != 0) {
+                    os::ShellHooks::UpdateUserLaunchPid(launch_token, res.Value().process_id);
+                }
+            } else {
+                os::ShellHooks::CancelUserLaunch(launch_token);
+            }
         };
 
         if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
@@ -960,11 +975,16 @@ bool DesktopNamespaceModel::OpenPathOrVirtualNode(
         return OpenItem(synth, force_new_window);
     }
 
+    // Grant foreground activation rights & arm ShellHooks launch handoff on the UI thread
+    // before offloading the filesystem probe & ShellExecute launch to the background worker.
+    (void)::AllowSetForegroundWindow(ASFW_ANY);
+    const uint64_t launch_token = os::ShellHooks::NotifyUserLaunchStarted();
+
     // Offload filesystem attribute probe & launch so UI thread never blocks on slow/remote drives.
     auto lifetime = async_lifetime_;
     core::EventBus* bus = event_bus_;
     std::wstring raw_target(path_or_virtual);
-    auto work = [lifetime, bus, target = std::move(raw_target), force_new_window]() {
+    auto work = [lifetime, bus, launch_token, target = std::move(raw_target), force_new_window]() {
         const std::wstring ext_path = FileSystemUtils::ToExtendedLengthPath(target);
         const DWORD attrs = ::GetFileAttributesW(ext_path.c_str());
         bool open_in_fm = (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
@@ -1009,6 +1029,7 @@ bool DesktopNamespaceModel::OpenPathOrVirtualNode(
             }
         }
         if (open_in_fm) {
+            os::ShellHooks::CancelUserLaunch(launch_token);
             if (lifetime && lifetime->alive.load(std::memory_order_acquire) && bus != nullptr) {
                 PublishNavigateEvent(
                     bus,
@@ -1020,7 +1041,14 @@ bool DesktopNamespaceModel::OpenPathOrVirtualNode(
 
         LaunchRequest req{};
         req.target = target;
-        (void)ProcessLauncher::LaunchSync(req);
+        const auto res = ProcessLauncher::LaunchSync(req);
+        if (res.IsOk()) {
+            if (res.Value().process_id != 0) {
+                os::ShellHooks::UpdateUserLaunchPid(launch_token, res.Value().process_id);
+            }
+        } else {
+            os::ShellHooks::CancelUserLaunch(launch_token);
+        }
     };
 
     if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {

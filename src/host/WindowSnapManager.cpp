@@ -1047,7 +1047,10 @@ void WindowSnapManager::ActivateNextMruWindow(
     }
 
     // If no visible application windows remain, return focus smoothly to the Desktop host window.
-    const HWND desktop_hwnd = ::FindWindowW(kDesktopWindowClass, nullptr);
+    HWND desktop_hwnd = ::GetShellWindow();
+    if (desktop_hwnd == nullptr || !::IsWindow(desktop_hwnd)) {
+        desktop_hwnd = ::FindWindowW(kDesktopWindowClass, nullptr);
+    }
     if (desktop_hwnd != nullptr && ::IsWindow(desktop_hwnd)) {
         ::SetForegroundWindow(desktop_hwnd);
     }

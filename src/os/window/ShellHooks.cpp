@@ -60,6 +60,277 @@ SetTaskmanWindowFn GetSetTaskmanWindowFn() noexcept {
 }
 
 using GhostWindowFromHungWindowFn = HWND(WINAPI*)(HWND);
+using GetWindowBandFn = BOOL(WINAPI*)(HWND, DWORD*);
+
+struct NtProcessBasicInformation {
+    LONG ExitStatus;
+    PVOID PebBaseAddress;
+    ULONG_PTR AffinityMask;
+    LONG BasePriority;
+    ULONG_PTR UniqueProcessId;
+    ULONG_PTR InheritedFromUniqueProcessId;
+};
+static_assert(sizeof(NtProcessBasicInformation) == 48, "64-bit PROCESS_BASIC_INFORMATION layout");
+
+using NtQueryInformationProcessFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+GetWindowBandFn GetGetWindowBandFn() noexcept {
+    static const auto fn = []() noexcept -> GetWindowBandFn {
+        HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
+        if (!user32) {
+            return nullptr;
+        }
+        return reinterpret_cast<GetWindowBandFn>(
+            ::GetProcAddress(user32, "GetWindowBand"));
+    }();
+    return fn;
+}
+
+[[nodiscard]] DWORD GetDirectParentPid(DWORD pid) noexcept {
+    if (pid == 0) {
+        return 0;
+    }
+    static const auto pfn = []() noexcept -> NtQueryInformationProcessFn {
+        HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+        if (!ntdll) {
+            return nullptr;
+        }
+        return reinterpret_cast<NtQueryInformationProcessFn>(
+            ::GetProcAddress(ntdll, "NtQueryInformationProcess"));
+    }();
+    if (!pfn) {
+        return 0;
+    }
+    HANDLE hproc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (hproc == nullptr) {
+        return 0;
+    }
+    NtProcessBasicInformation pbi{};
+    ULONG ret_len = 0;
+    const LONG status = pfn(hproc, 0 /* ProcessBasicInformation */, &pbi, sizeof(pbi), &ret_len);
+    ::CloseHandle(hproc);
+    if (status < 0) {
+        return 0;
+    }
+    return static_cast<DWORD>(pbi.InheritedFromUniqueProcessId);
+}
+
+[[nodiscard]] bool IsSameOrDescendantPid(DWORD pid, DWORD ancestor_pid) noexcept {
+    if (pid == 0 || ancestor_pid == 0) {
+        return false;
+    }
+    if (pid == ancestor_pid) {
+        return true;
+    }
+    DWORD cur = pid;
+    for (int depth = 0; depth < 4 && cur != 0; ++depth) {
+        const DWORD parent = GetDirectParentPid(cur);
+        if (parent == 0 || parent == cur) {
+            break;
+        }
+        if (parent == ancestor_pid) {
+            return true;
+        }
+        cur = parent;
+    }
+    return false;
+}
+
+[[nodiscard]] bool IsProcessExited(DWORD pid) noexcept {
+    if (pid == 0) {
+        return true;
+    }
+    HANDLE hproc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (hproc == nullptr) {
+        return ::GetLastError() == ERROR_INVALID_PARAMETER;
+    }
+    DWORD exit_code = STILL_ACTIVE;
+    const BOOL ok = ::GetExitCodeProcess(hproc, &exit_code);
+    ::CloseHandle(hproc);
+    return ok != FALSE && exit_code != STILL_ACTIVE;
+}
+
+[[nodiscard]] bool DoesWindowMatchExpectedLaunchPid(
+    HWND hwnd,
+    DWORD wnd_pid,
+    uint32_t expected_pid) noexcept {
+    if (expected_pid == 0) {
+        return true;
+    }
+    if (IsSameOrDescendantPid(wnd_pid, expected_pid)) {
+        return true;
+    }
+    // UWP / packaged apps activated via IApplicationActivationManager host their UI inside
+    // ApplicationFrameWindow (owned by ApplicationFrameHost.exe), while expected_pid is the
+    // CoreWindow app process PID. Inspect the inner CoreWindow's PID before rejecting.
+    wchar_t cls[64]{};
+    if (::GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls))) > 0 &&
+        std::wcscmp(cls, L"ApplicationFrameWindow") == 0) {
+        if (const HWND core = ::FindWindowExW(hwnd, nullptr, L"Windows.UI.Core.CoreWindow", nullptr);
+            core != nullptr) {
+            DWORD core_pid = 0;
+            ::GetWindowThreadProcessId(core, &core_pid);
+            if (IsSameOrDescendantPid(core_pid, expected_pid)) {
+                return true;
+            }
+        }
+    }
+    // Transient stub/single-instance forwarders (e.g. Chrome/Edge/VSCode/Notepad++ opening
+    // a new window in an existing instance) exit immediately after delegating via IPC.
+    // Once expected_pid has exited, allow the newly shown window under the existing
+    // short-lived, shell-holds-foreground, single-shot guards.
+    return IsProcessExited(expected_pid);
+}
+
+[[nodiscard]] bool GetVisibleFrameRect(HWND hwnd, RECT& out_rc) noexcept {
+    if (SUCCEEDED(::DwmGetWindowAttribute(
+            hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &out_rc, sizeof(out_rc))) &&
+        (out_rc.right - out_rc.left) > 0 &&
+        (out_rc.bottom - out_rc.top) > 0) {
+        return true;
+    }
+    return ::GetWindowRect(hwnd, &out_rc) != FALSE &&
+           (out_rc.right - out_rc.left) > 0 &&
+           (out_rc.bottom - out_rc.top) > 0;
+}
+
+struct PendingUserLaunchState {
+    uint64_t token = 0;
+    uint64_t deadline_ms = 0;
+    uint32_t expected_pid = 0;
+};
+
+std::mutex g_pending_launch_mutex;
+PendingUserLaunchState g_pending_launch{};
+std::atomic<uint64_t> g_pending_launch_deadline_atomic{0};
+std::atomic<uint64_t> g_next_launch_token{1};
+
+void ClearPendingUserLaunchIfTokenMatches(uint64_t token, bool force_clear = false) noexcept {
+    std::scoped_lock lock(g_pending_launch_mutex);
+    if (force_clear || g_pending_launch.token == token) {
+        g_pending_launch = {};
+        g_pending_launch_deadline_atomic.store(0, std::memory_order_release);
+    }
+}
+
+void EnsureForegroundAndRaised(HWND target) noexcept {
+    if (target == nullptr || !::IsWindow(target)) {
+        return;
+    }
+    const bool same_thread =
+        (::GetWindowThreadProcessId(target, nullptr) == ::GetCurrentThreadId());
+    if (::GetForegroundWindow() == target) {
+        if (ShellHooks::IsWindowOccludedByNormalSibling(target)) {
+            UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            if (!same_thread) {
+                flags |= SWP_ASYNCWINDOWPOS;
+            }
+            (void)::SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, flags);
+        }
+        return;
+    }
+    const BOOL fg_ok = ::SetForegroundWindow(target);
+    if (same_thread) {
+        if (!fg_ok || ::GetForegroundWindow() != target ||
+            ShellHooks::IsWindowOccludedByNormalSibling(target)) {
+            (void)::SetWindowPos(
+                target,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            ::SwitchToThisWindow(target, TRUE);
+        }
+        return;
+    }
+    // Cross-thread SetForegroundWindow posts QEVENT_ACTIVATE asynchronously, so
+    // GetForegroundWindow() does not update synchronously on return. Never call blocking
+    // BringWindowToTop/synchronous SetWindowPos on a foreign thread (risks UI deadlock on
+    // busy/hung apps); only fall back to async SwitchToThisWindow if Win32k denied foreground.
+    if (!fg_ok) {
+        ::SwitchToThisWindow(target, TRUE);
+    }
+}
+
+void TryPromotePendingUserLaunchWindow(HWND hwnd) noexcept {
+    const uint64_t deadline_fast = g_pending_launch_deadline_atomic.load(std::memory_order_acquire);
+    if (deadline_fast == 0 || hwnd == nullptr || !::IsWindow(hwnd)) {
+        return;
+    }
+
+    const uint64_t now_ms = ::GetTickCount64();
+    if (now_ms > deadline_fast) {
+        ClearPendingUserLaunchIfTokenMatches(0, /*force_clear=*/true);
+        return;
+    }
+
+    const DWORD self_pid = ::GetCurrentProcessId();
+    DWORD wnd_pid = 0;
+    ::GetWindowThreadProcessId(hwnd, &wnd_pid);
+    if (wnd_pid == 0 || wnd_pid == self_pid || hwnd == ::GetShellWindow()) {
+        return;
+    }
+
+    if (!::IsWindowVisible(hwnd) || ::IsIconic(hwnd) || ShellHooks::IsWindowCloaked(hwnd)) {
+        return;
+    }
+
+    const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
+    const LONG_PTR ex_style = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((style & WS_CHILD) != 0 ||
+        (ex_style & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) != 0) {
+        return;
+    }
+    if (!ShellHooks::IsEligibleTaskbarWindow(hwnd)) {
+        return;
+    }
+
+    RECT rc{};
+    if (!::GetWindowRect(hwnd, &rc) || (rc.right - rc.left) < 64 || (rc.bottom - rc.top) < 64) {
+        return;
+    }
+
+    const HWND fg = ::GetForegroundWindow();
+    if (fg == hwnd) {
+        ClearPendingUserLaunchIfTokenMatches(0, /*force_clear=*/true);
+        if (ShellHooks::IsWindowOccludedByNormalSibling(hwnd)) {
+            EnsureForegroundAndRaised(hwnd);
+        }
+        return;
+    }
+
+    bool shell_holds_fg = (fg == nullptr || fg == ::GetShellWindow());
+    if (!shell_holds_fg) {
+        DWORD fg_pid = 0;
+        ::GetWindowThreadProcessId(fg, &fg_pid);
+        shell_holds_fg = (fg_pid == self_pid);
+    }
+    if (!shell_holds_fg) {
+        // User has already moved foreground to another external app; do not steal focus.
+        ClearPendingUserLaunchIfTokenMatches(0, /*force_clear=*/true);
+        return;
+    }
+
+    PendingUserLaunchState snap{};
+    {
+        std::scoped_lock lock(g_pending_launch_mutex);
+        snap = g_pending_launch;
+    }
+    if (snap.token == 0 || now_ms > snap.deadline_ms) {
+        ClearPendingUserLaunchIfTokenMatches(snap.token);
+        return;
+    }
+
+    if (!DoesWindowMatchExpectedLaunchPid(hwnd, wnd_pid, snap.expected_pid)) {
+        return;
+    }
+
+    ClearPendingUserLaunchIfTokenMatches(snap.token);
+    (void)::AllowSetForegroundWindow(wnd_pid);
+    EnsureForegroundAndRaised(hwnd);
+}
 
 GhostWindowFromHungWindowFn GetGhostWindowFromHungWindowFn() noexcept {
     static const auto fn = []() noexcept -> GhostWindowFromHungWindowFn {
@@ -418,6 +689,7 @@ bool ShellHooks::ProcessWindowMessage(
 
     switch (raw_code) {
         case HSHELL_WINDOWCREATED:
+            TryPromotePendingUserLaunchWindow(target_hwnd);
             ev.type = ShellWindowEventType::WindowCreated;
             EmitEvent(ev);
             return true;
@@ -956,9 +1228,7 @@ void ShellHooks::ActivateWindowWithModalFallback(
         if (ghost_pid != 0) {
             ::AllowSetForegroundWindow(ghost_pid);
         }
-        if (!::SetForegroundWindow(ghost)) {
-            ::SwitchToThisWindow(ghost, TRUE);
-        }
+        EnsureForegroundAndRaised(ghost);
         return;
     }
 
@@ -1048,8 +1318,8 @@ void ShellHooks::ActivateWindowWithModalFallback(
         }
         if (still_target_iconic || still_hwnd_iconic) {
             ::SwitchToThisWindow(target, TRUE);
-        } else if (!::SetForegroundWindow(target)) {
-            ::SwitchToThisWindow(target, TRUE);
+        } else {
+            EnsureForegroundAndRaised(target);
         }
 
         BOOL disable_transitions_off = FALSE;
@@ -1088,9 +1358,7 @@ void ShellHooks::ActivateWindowWithModalFallback(
             if (target_iconic) {
                 ::ShowWindow(target, SW_RESTORE);
             }
-            if (!::SetForegroundWindow(target)) {
-                ::SwitchToThisWindow(target, TRUE);
-            }
+            EnsureForegroundAndRaised(target);
             return;
         }
 
@@ -1105,9 +1373,110 @@ void ShellHooks::ActivateWindowWithModalFallback(
         return;
     }
 
-    if (!::SetForegroundWindow(target)) {
-        ::SwitchToThisWindow(target, TRUE);
+    EnsureForegroundAndRaised(target);
+}
+
+bool ShellHooks::IsWindowOccludedByNormalSibling(HWND hwnd) noexcept {
+    if (hwnd == nullptr || !::IsWindow(hwnd) || !::IsWindowVisible(hwnd) || ::IsIconic(hwnd)) {
+        return false;
     }
+    const LONG_PTR target_ex = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((target_ex & WS_EX_TOPMOST) != 0) {
+        return false;
+    }
+    RECT target_rc{};
+    if (!GetVisibleFrameRect(hwnd, target_rc)) {
+        return false;
+    }
+
+    const HWND shell_wnd = ::GetShellWindow();
+    const HWND target_root_owner = ::GetAncestor(hwnd, GA_ROOTOWNER);
+    const auto get_band = GetGetWindowBandFn();
+
+    HWND cur = ::GetWindow(hwnd, GW_HWNDPREV);
+    for (int hops = 0; cur != nullptr && hops < 512; ++hops, cur = ::GetWindow(cur, GW_HWNDPREV)) {
+        if (cur == shell_wnd || !::IsWindowVisible(cur) || ::IsIconic(cur)) {
+            continue;
+        }
+        const LONG_PTR ex = ::GetWindowLongPtrW(cur, GWL_EXSTYLE);
+        if ((ex & (WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)) != 0) {
+            continue;
+        }
+        if ((ex & WS_EX_LAYERED) != 0) {
+            BYTE alpha = 255;
+            DWORD lwa_flags = 0;
+            if (::GetLayeredWindowAttributes(cur, nullptr, &alpha, &lwa_flags) != FALSE &&
+                (lwa_flags & LWA_ALPHA) != 0 && alpha == 0) {
+                continue;
+            }
+        }
+        if (get_band != nullptr) {
+            DWORD band = 0;
+            if (get_band(cur, &band) != FALSE && band > 1u) {
+                continue;
+            }
+        }
+        if (IsWindowCloaked(cur)) {
+            continue;
+        }
+        // Ignore windows owned by hwnd or sharing the same root owner popup group.
+        bool owned_by_target = false;
+        HWND owner = ::GetWindow(cur, GW_OWNER);
+        for (int oh = 0; owner != nullptr && oh < 4; ++oh, owner = ::GetWindow(owner, GW_OWNER)) {
+            if (owner == hwnd || (target_root_owner != nullptr && owner == target_root_owner)) {
+                owned_by_target = true;
+                break;
+            }
+        }
+        if (owned_by_target) {
+            continue;
+        }
+        RECT cur_rc{};
+        if (!GetVisibleFrameRect(cur, cur_rc) ||
+            (cur_rc.right - cur_rc.left) < 16 ||
+            (cur_rc.bottom - cur_rc.top) < 16) {
+            continue;
+        }
+        RECT overlap{};
+        if (::IntersectRect(&overlap, &target_rc, &cur_rc) != FALSE &&
+            (overlap.right - overlap.left) >= 4 &&
+            (overlap.bottom - overlap.top) >= 4) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t ShellHooks::NotifyUserLaunchStarted(
+    uint32_t expected_pid,
+    uint32_t timeout_ms) noexcept {
+    const uint64_t token = g_next_launch_token.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t deadline = ::GetTickCount64() + static_cast<uint64_t>(timeout_ms);
+    {
+        std::scoped_lock lock(g_pending_launch_mutex);
+        g_pending_launch.token = token;
+        g_pending_launch.deadline_ms = deadline;
+        g_pending_launch.expected_pid = expected_pid;
+        g_pending_launch_deadline_atomic.store(deadline, std::memory_order_release);
+    }
+    return token;
+}
+
+void ShellHooks::UpdateUserLaunchPid(uint64_t token, uint32_t child_pid) noexcept {
+    if (token == 0 || child_pid == 0) {
+        return;
+    }
+    std::scoped_lock lock(g_pending_launch_mutex);
+    if (g_pending_launch.token == token) {
+        g_pending_launch.expected_pid = child_pid;
+    }
+}
+
+void ShellHooks::CancelUserLaunch(uint64_t token) noexcept {
+    if (token == 0) {
+        return;
+    }
+    ClearPendingUserLaunchIfTokenMatches(token);
 }
 
 void ShellHooks::ActivateOrToggleWindow(HWND hwnd) noexcept {
@@ -1138,8 +1507,11 @@ void ShellHooks::ActivateOrToggleWindow(
     const bool is_already_foreground =
         (foreground == hwnd) || (active_popup != nullptr && foreground == active_popup);
 
-    if (!::IsIconic(hwnd) && is_already_foreground) {
-        // Minimize when clicking an already active foreground window
+    const HWND active_target =
+        (active_popup != nullptr && foreground == active_popup) ? active_popup : hwnd;
+    if (!::IsIconic(hwnd) && is_already_foreground &&
+        !IsWindowOccludedByNormalSibling(active_target)) {
+        // Minimize when clicking an already active, unoccluded foreground window
         ::PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
         return;
     }
@@ -1226,10 +1598,20 @@ void ShellHooks::DispatchWinEvent(DWORD event, HWND hwnd) noexcept {
     ev.hwnd = hwnd;
 
     switch (event) {
-        case EVENT_SYSTEM_FOREGROUND:
+        case EVENT_SYSTEM_FOREGROUND: {
+            if (g_pending_launch_deadline_atomic.load(std::memory_order_acquire) != 0 &&
+                ::GetForegroundWindow() == hwnd &&
+                hwnd != ::GetShellWindow()) {
+                DWORD fg_pid = 0;
+                ::GetWindowThreadProcessId(hwnd, &fg_pid);
+                if (fg_pid != 0 && fg_pid != ::GetCurrentProcessId()) {
+                    ClearPendingUserLaunchIfTokenMatches(0, /*force_clear=*/true);
+                }
+            }
             ev.type = ShellWindowEventType::WindowActivated;
             EmitEvent(ev);
             break;
+        }
 
         case EVENT_SYSTEM_MOVESIZESTART:
             active_move_size_hwnd_ = hwnd;
@@ -1266,6 +1648,7 @@ void ShellHooks::DispatchWinEvent(DWORD event, HWND hwnd) noexcept {
 
         case EVENT_OBJECT_SHOW:
             ClampMisplacedOpenWithDialog(hwnd);
+            TryPromotePendingUserLaunchWindow(hwnd);
             ev.type = ShellWindowEventType::WindowShown;
             EmitEvent(ev);
             break;
@@ -1293,6 +1676,7 @@ void ShellHooks::DispatchWinEvent(DWORD event, HWND hwnd) noexcept {
 
         case EVENT_OBJECT_UNCLOAKED:
             ClampMisplacedOpenWithDialog(hwnd);
+            TryPromotePendingUserLaunchWindow(hwnd);
             ev.type = ShellWindowEventType::WindowUncloaked;
             EmitEvent(ev);
             break;

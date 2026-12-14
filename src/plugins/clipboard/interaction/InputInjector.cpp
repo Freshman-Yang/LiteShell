@@ -634,35 +634,42 @@ bool InputInjector::RestoreForegroundTarget(HWND targetHwnd, DWORD maxWaitMs) no
     }
 
     DWORD targetPid = 0;
-    const DWORD targetTid = ::GetWindowThreadProcessId(targetHwnd, &targetPid);
-    const DWORD curTid = ::GetCurrentThreadId();
-    const HWND curFg = ::GetForegroundWindow();
-    const DWORD curFgTid = curFg ? ::GetWindowThreadProcessId(curFg, nullptr) : 0;
-
+    (void)::GetWindowThreadProcessId(targetHwnd, &targetPid);
     if (targetPid != 0) {
         (void)::AllowSetForegroundWindow(targetPid);
     }
 
-    bool attachedTarget = false;
-    bool attachedFg = false;
-    if (targetTid != 0 && targetTid != curTid) {
-        attachedTarget = (::AttachThreadInput(curTid, targetTid, TRUE) != FALSE);
-    }
-    if (curFgTid != 0 && curFgTid != curTid && curFgTid != targetTid) {
-        attachedFg = (::AttachThreadInput(curTid, curFgTid, TRUE) != FALSE);
-    }
-
+    // Prefer direct activation without AttachThreadInput so foreign thread input queues (PQ)
+    // are not detached/reallocated (which can corrupt Z-order and leave SYSCUR(WAIT) cursors).
     if (::IsIconic(targetHwnd)) {
-        ::ShowWindow(targetHwnd, SW_RESTORE);
-    }
-    (void)::BringWindowToTop(targetHwnd);
-    (void)::SetForegroundWindow(targetHwnd);
-
-    if (attachedFg) {
-        ::AttachThreadInput(curTid, curFgTid, FALSE);
-    }
-    if (attachedTarget) {
-        ::AttachThreadInput(curTid, targetTid, FALSE);
+        ::SwitchToThisWindow(targetHwnd, TRUE);
+    } else if (::SetForegroundWindow(targetHwnd) == FALSE) {
+        // Fallback: single-pair AttachThreadInput (curTid <-> curFgTid only; never 3-thread chain)
+        // with responsiveness guard and WM_SETCURSOR recovery after detach.
+        const DWORD curTid = ::GetCurrentThreadId();
+        const HWND curFg = ::GetForegroundWindow();
+        const DWORD curFgTid = curFg ? ::GetWindowThreadProcessId(curFg, nullptr) : 0;
+        bool attachedFg = false;
+        if (curFgTid != 0 && curFgTid != curTid && curFg != nullptr && !::IsHungAppWindow(curFg)) {
+            DWORD_PTR probe = 0;
+            if (::SendMessageTimeoutW(
+                    curFg, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 50, &probe) != 0) {
+                attachedFg = (::AttachThreadInput(curTid, curFgTid, TRUE) != FALSE);
+            }
+        }
+        if (::SetForegroundWindow(targetHwnd) == FALSE) {
+            ::SwitchToThisWindow(targetHwnd, TRUE);
+        }
+        if (attachedFg) {
+            ::AttachThreadInput(curTid, curFgTid, FALSE);
+            if (curFg != nullptr && ::IsWindow(curFg)) {
+                (void)::PostMessageW(
+                    curFg,
+                    WM_SETCURSOR,
+                    reinterpret_cast<WPARAM>(curFg),
+                    MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+            }
+        }
     }
 
     const ULONGLONG start = ::GetTickCount64();

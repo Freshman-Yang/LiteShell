@@ -2540,13 +2540,22 @@ void FileExplorerWindow::HandleAddressBarSubmit(const std::wstring& target_path)
                 }
             }
 
+            (void)::AllowSetForegroundWindow(ASFW_ANY);
+            const uint64_t launch_token = os::ShellHooks::NotifyUserLaunchStarted();
             os::LaunchRequest req{};
             req.target = path;
             req.working_dir = std::filesystem::path(path).parent_path().wstring();
             req.kind = os::LaunchTargetKind::Win32App;
             req.folder_sort_field = sort_field;
             req.folder_sort_ascending = sort_asc;
-            (void)os::ProcessLauncher::LaunchSync(req);
+            const auto res = os::ProcessLauncher::LaunchSync(req);
+            if (res.IsOk()) {
+                if (res.Value().process_id != 0) {
+                    os::ShellHooks::UpdateUserLaunchPid(launch_token, res.Value().process_id);
+                }
+            } else {
+                os::ShellHooks::CancelUserLaunch(launch_token);
+            }
             return;
         }
 
@@ -2557,13 +2566,22 @@ void FileExplorerWindow::HandleAddressBarSubmit(const std::wstring& target_path)
             const std::wstring extracted = ZipArchiveReader::ExtractVirtualFileToTemp(
                 zip_split->archive_path, zip_split->inner_path);
             if (!extracted.empty()) {
+                (void)::AllowSetForegroundWindow(ASFW_ANY);
+                const uint64_t launch_token = os::ShellHooks::NotifyUserLaunchStarted();
                 os::LaunchRequest req{};
                 req.target = extracted;
                 req.working_dir = std::filesystem::path(extracted).parent_path().wstring();
                 req.kind = os::LaunchTargetKind::Win32App;
                 req.folder_sort_field = sort_field;
                 req.folder_sort_ascending = sort_asc;
-                (void)os::ProcessLauncher::LaunchSync(req);
+                const auto res = os::ProcessLauncher::LaunchSync(req);
+                if (res.IsOk()) {
+                    if (res.Value().process_id != 0) {
+                        os::ShellHooks::UpdateUserLaunchPid(launch_token, res.Value().process_id);
+                    }
+                } else {
+                    os::ShellHooks::CancelUserLaunch(launch_token);
+                }
                 return;
             }
         }

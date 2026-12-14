@@ -2161,7 +2161,10 @@ void WindowTracker::MinimizeAllWindows() {
 
     // Move foreground focus to Desktop first so DXGI exclusive fullscreen apps cleanly yield
     // display ownership and background windows do not steal focus mid-minimize.
-    const HWND desktop_hwnd = ::FindWindowW(kDesktopWindowClass, nullptr);
+    HWND desktop_hwnd = ::GetShellWindow();
+    if (desktop_hwnd == nullptr || !::IsWindow(desktop_hwnd)) {
+        desktop_hwnd = ::FindWindowW(kDesktopWindowClass, nullptr);
+    }
     if (desktop_hwnd != nullptr && ::IsWindow(desktop_hwnd)) {
         ::SetForegroundWindow(desktop_hwnd);
     }
@@ -2190,23 +2193,51 @@ void WindowTracker::RestoreSnapshotWindows() {
     show_desktop_snapshot_.clear();
 
     HWND foreground_to_restore = nullptr;
+    for (const auto& entry : snapshot) {
+        if (entry.was_foreground && ::IsWindow(entry.hwnd)) {
+            foreground_to_restore = entry.hwnd;
+            break;
+        }
+    }
+    if (foreground_to_restore == nullptr) {
+        for (const auto& entry : snapshot) {
+            if (::IsWindow(entry.hwnd)) {
+                foreground_to_restore = entry.hwnd;
+                break;
+            }
+        }
+    }
 
-    // Restore from bottom of Z-order to top of Z-order so original Z-stacking is preserved
+    const bool anchor_non_topmost =
+        foreground_to_restore != nullptr &&
+        ::IsWindow(foreground_to_restore) &&
+        (::GetWindowLongPtrW(foreground_to_restore, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
+
+    // Restore non-foreground windows from bottom to top of Z-order using SW_SHOWNOACTIVATE
+    // (honors WPF_RESTORETOMAXIMIZED without activating). Because Win32k xxxShowWindow still
+    // raises an unminimized SW_SHOWNOACTIVATE window to HWND_TOP asynchronously on its thread,
+    // immediately follow with an async SetWindowPos(hwnd, foreground_to_restore, ...) on the
+    // same FIFO queue so slower background processes cannot jump above foreground_to_restore.
     for (auto it = snapshot.rbegin(); it != snapshot.rend(); ++it) {
-        if (!::IsWindow(it->hwnd)) {
+        if (!::IsWindow(it->hwnd) || it->hwnd == foreground_to_restore) {
             continue;
         }
-        const int cmd = it->was_maximized ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
-        if (it->was_foreground) {
-            foreground_to_restore = it->hwnd;
+        ::ShowWindowAsync(it->hwnd, SW_SHOWNOACTIVATE);
+        if (anchor_non_topmost &&
+            (::GetWindowLongPtrW(it->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+            (void)::SetWindowPos(
+                it->hwnd,
+                foreground_to_restore,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
-        ::ShowWindowAsync(it->hwnd, cmd);
     }
 
     if (foreground_to_restore != nullptr && ::IsWindow(foreground_to_restore)) {
         os::ShellHooks::ActivateWindowWithModalFallback(foreground_to_restore);
-    } else if (!snapshot.empty() && ::IsWindow(snapshot.front().hwnd)) {
-        os::ShellHooks::ActivateWindowWithModalFallback(snapshot.front().hwnd);
     }
 
     RefreshAllWindows();
@@ -2233,11 +2264,25 @@ void WindowTracker::ToggleMinimizeOtherWindows() {
         }
 
         if (!any_other_visible) {
+            const bool anchor_non_topmost =
+                ::IsWindow(current_fg) &&
+                (::GetWindowLongPtrW(current_fg, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
             for (auto it = minimize_others_snapshot_.rbegin();
                  it != minimize_others_snapshot_.rend();
                  ++it) {
-                if (::IsWindow(it->hwnd)) {
-                    ::ShowWindowAsync(it->hwnd, it->was_maximized ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE);
+                if (::IsWindow(it->hwnd) && it->hwnd != current_fg) {
+                    ::ShowWindowAsync(it->hwnd, SW_SHOWNOACTIVATE);
+                    if (anchor_non_topmost &&
+                        (::GetWindowLongPtrW(it->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+                        (void)::SetWindowPos(
+                            it->hwnd,
+                            current_fg,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                    }
                 }
             }
             minimize_others_snapshot_.clear();

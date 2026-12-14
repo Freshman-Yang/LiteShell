@@ -7,6 +7,7 @@
 #include "core/render/TextureResourcePool.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
+#include "os/window/ShellHooks.h"
 #include "shell_view/IconExtractionPipeline.h"
 
 #include <algorithm>
@@ -2744,6 +2745,8 @@ struct ShellContextExtensionManager::Impl {
             } else if (node.action_kind == ExtractedActionKind::StaticCommand) {
                 item.on_invoke = [cmd = std::move(node.static_cmd_line),
                                   cwd = std::move(node.static_working_dir)]() {
+                    (void)::AllowSetForegroundWindow(ASFW_ANY);
+                    (void)os::ShellHooks::NotifyUserLaunchStarted();
                     std::thread([cmd, cwd]() { LaunchExpandedCommandLine(cmd, cwd); }).detach();
                 };
             } else if (node.action_kind == ExtractedActionKind::BridgeExplorerCommand) {
@@ -2752,6 +2755,7 @@ struct ShellContextExtensionManager::Impl {
                 auto alive = host_callbacks_alive;
                 item.on_invoke = [sid, aid, alive, event_bus, desktop_model, on_refresh_cb]() {
                     (void)::AllowSetForegroundWindow(ASFW_ANY);
+                    (void)os::ShellHooks::NotifyUserLaunchStarted();
                     std::thread([sid, aid, alive, event_bus, desktop_model, on_refresh_cb]() {
                         ext_bridge::InvokeActionRequest req{};
                         req.session_id = sid;
@@ -2777,6 +2781,8 @@ struct ShellContextExtensionManager::Impl {
                 const uint32_t aid = node.sta_action_id;
                 auto alive = host_callbacks_alive;
                 item.on_invoke = [this, kind, sid, aid, alive, event_bus, desktop_model, on_refresh_cb]() {
+                    (void)::AllowSetForegroundWindow(ASFW_ANY);
+                    (void)os::ShellHooks::NotifyUserLaunchStarted();
                     PostToSta([this, kind, sid, aid, alive, event_bus, desktop_model, on_refresh_cb]() {
                         StaMenuSession* target_sess = nullptr;
                         for (auto& s : active_sessions) {
