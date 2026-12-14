@@ -297,6 +297,7 @@ private:
 
     EventBus::ScopedSubscription show_desktop_sub_;
     EventBus::ScopedSubscription pinned_changed_sub_;
+    EventBus::ScopedSubscription paths_moved_sub_;
 
     std::vector<core::PinnedAppItem> pinned_items_;
     std::vector<std::string> unpinned_group_order_;

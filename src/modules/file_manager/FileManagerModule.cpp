@@ -2503,19 +2503,23 @@ private:
                 if (!raw_bundle->window || !raw_bundle->window->GetTabBar()) {
                     return;
                 }
+                const std::wstring resolved_target =
+                    (ctx_.pinnedMgr != nullptr)
+                        ? ctx_.pinnedMgr->ResolveQuickAccessTargetForOpen(drive_root)
+                        : drive_root;
                 if (disp == SidebarOpenDisposition::CurrentTab &&
                     ctx_.configCenter != nullptr &&
                     ctx_.configCenter->GetConfig().file_manager.open_folder_in_new_window) {
                     disp = SidebarOpenDisposition::NewWindow;
                 }
                 if (disp == SidebarOpenDisposition::NewWindow) {
-                    CreateAndShowExplorerWindow(drive_root, {}, std::nullopt);
+                    CreateAndShowExplorerWindow(resolved_target, {}, std::nullopt);
                 } else if (disp == SidebarOpenDisposition::NewForegroundTab) {
-                    raw_bundle->window->GetTabBar()->AddNewTab(drive_root, true);
+                    raw_bundle->window->GetTabBar()->AddNewTab(resolved_target, true);
                 } else if (disp == SidebarOpenDisposition::NewBackgroundTab) {
-                    raw_bundle->window->GetTabBar()->AddNewTab(drive_root, false);
+                    raw_bundle->window->GetTabBar()->AddNewTab(resolved_target, false);
                 } else {
-                    raw_bundle->window->GetTabBar()->NavigateActiveTabTo(drive_root);
+                    raw_bundle->window->GetTabBar()->NavigateActiveTabTo(resolved_target);
                 }
             });
 

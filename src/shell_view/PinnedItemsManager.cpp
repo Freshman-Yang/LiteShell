@@ -5,8 +5,10 @@
 #include "os/system/ProcessLauncher.h"
 #include "shell_view/DesktopNamespaceModel.h"
 #include "shell_view/Win11StartMenuMigrator.h"
+#include "ui/controls/MessageDialogWindow.h"
 
 #include <appmodel.h>
+#include <commdlg.h>
 #include <cwctype>
 #include <propkey.h>
 #include <propsys.h>
@@ -393,6 +395,433 @@ namespace {
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
+[[nodiscard]] std::wstring CanonicalizeQuickAccessCompareKey(std::wstring_view raw_path) {
+    if (raw_path.starts_with(L"shell:") || raw_path.starts_with(L"::{")) {
+        return CanonicalizeVirtualShellPath(raw_path);
+    }
+    const std::wstring norm = NormalizePathForKnownFolderMatch(raw_path);
+    if (norm.starts_with(L"shell:") || norm.starts_with(L"::{")) {
+        return CanonicalizeVirtualShellPath(norm);
+    }
+    return norm;
+}
+
+[[nodiscard]] bool IsLocalFixedNonRootDirectoryPath(std::wstring_view norm_path) noexcept {
+    if (norm_path.size() <= 3 ||
+        std::iswalpha(norm_path[0]) == 0 ||
+        norm_path[1] != L':' ||
+        norm_path[2] != L'\\') {
+        return false;
+    }
+    const wchar_t root[4] = {
+        static_cast<wchar_t>(::towupper(norm_path[0])), L':', L'\\', L'\0'};
+    return ::GetDriveTypeW(root) == DRIVE_FIXED;
+}
+
+[[nodiscard]] bool IsPathInsideRecycleBin(std::wstring_view norm_path) noexcept {
+    constexpr std::wstring_view kRecycleSeg = L"\\$recycle.bin";
+    if (norm_path.size() < kRecycleSeg.size()) {
+        return false;
+    }
+    for (size_t i = 0; i + kRecycleSeg.size() <= norm_path.size(); ++i) {
+        if (::CompareStringOrdinal(
+                norm_path.data() + i, static_cast<int>(kRecycleSeg.size()),
+                kRecycleSeg.data(), static_cast<int>(kRecycleSeg.size()),
+                TRUE) == CSTR_EQUAL) {
+            const size_t after = i + kRecycleSeg.size();
+            if (after == norm_path.size() || norm_path[after] == L'\\') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool StartsWithFolderPrefixIgnoreCase(
+    std::wstring_view full_norm,
+    std::wstring_view prefix_norm) noexcept {
+    if (prefix_norm.empty() || full_norm.size() <= prefix_norm.size()) {
+        return false;
+    }
+    if (prefix_norm.back() != L'\\' && full_norm[prefix_norm.size()] != L'\\') {
+        return false;
+    }
+    return ::CompareStringOrdinal(
+               full_norm.data(), static_cast<int>(prefix_norm.size()),
+               prefix_norm.data(), static_cast<int>(prefix_norm.size()),
+               TRUE) == CSTR_EQUAL;
+}
+
+[[nodiscard]] bool EqualsPathIgnoreCase(
+    std::wstring_view a,
+    std::wstring_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    return ::CompareStringOrdinal(
+               a.data(), static_cast<int>(a.size()),
+               b.data(), static_cast<int>(b.size()),
+               TRUE) == CSTR_EQUAL;
+}
+
+[[nodiscard]] std::string BytesToLowerHex(const uint8_t* data, size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.resize(len * 2u);
+    for (size_t i = 0; i < len; ++i) {
+        out[i * 2u] = kHex[(data[i] >> 4) & 0xFu];
+        out[i * 2u + 1u] = kHex[data[i] & 0xFu];
+    }
+    return out;
+}
+
+[[nodiscard]] bool DecodeLowerHexBytes(std::string_view hex, uint8_t* out, size_t out_len) noexcept {
+    if (hex.size() != out_len * 2u) {
+        return false;
+    }
+    auto nibble = [](char c) noexcept -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0; i < out_len; ++i) {
+        const int hi = nibble(hex[i * 2u]);
+        const int lo = nibble(hex[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+[[nodiscard]] std::string Uint64ToLowerHex(uint64_t value) {
+    return std::format("{:016x}", value);
+}
+
+[[nodiscard]] bool ParseUint64Hex(std::string_view hex, uint64_t& out) noexcept {
+    if (hex.size() != 16u) {
+        return false;
+    }
+    uint64_t v = 0;
+    for (char c : hex) {
+        uint64_t d = 0;
+        if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(10 + (c - 'a'));
+        else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(10 + (c - 'A'));
+        else return false;
+        v = (v << 4) | d;
+    }
+    out = v;
+    return true;
+}
+
+[[nodiscard]] bool IsAllowedDirectoryReparsePoint(HANDLE h_dir, DWORD file_attrs) noexcept {
+    if ((file_attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+        return true;
+    }
+    FILE_ATTRIBUTE_TAG_INFO tag_info{};
+    if (::GetFileInformationByHandleEx(
+            h_dir, FileAttributeTagInfo, &tag_info, sizeof(tag_info)) == FALSE) {
+        return false;
+    }
+    // Allow OneDrive / Cloud Files placeholder directories (real NTFS dirs with stable FileIds)
+    // while continuing to reject symlinks, junctions, and directory mount points.
+    return (tag_info.ReparseTag & ~static_cast<ULONG>(IO_REPARSE_TAG_CLOUD_MASK)) ==
+           static_cast<ULONG>(IO_REPARSE_TAG_CLOUD);
+}
+
+[[nodiscard]] bool TryQueryLocalDirectoryFileId(
+    std::wstring_view raw_path,
+    std::string& out_vol_hex,
+    std::string& out_fid_hex) {
+    out_vol_hex.clear();
+    out_fid_hex.clear();
+    const std::wstring norm = NormalizePathForKnownFolderMatch(raw_path);
+    if (!IsLocalFixedNonRootDirectoryPath(norm)) {
+        return false;
+    }
+
+    const std::wstring ext = FileSystemUtils::ToExtendedLengthPath(norm);
+    // Open with FILE_FLAG_OPEN_REPARSE_POINT so symlinks/junctions are never dereferenced to a different target.
+    HANDLE h_dir = ::CreateFileW(
+        ext.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (h_dir == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    FILE_BASIC_INFO basic{};
+    FILE_ID_INFO fid{};
+    DWORD fs_flags = 0;
+    const bool ok =
+        (::GetFileInformationByHandleEx(h_dir, FileBasicInfo, &basic, sizeof(basic)) != FALSE) &&
+        ((basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) &&
+        IsAllowedDirectoryReparsePoint(h_dir, basic.FileAttributes) &&
+        (::GetVolumeInformationByHandleW(h_dir, nullptr, 0, nullptr, nullptr, &fs_flags, nullptr, 0) != FALSE) &&
+        ((fs_flags & FILE_SUPPORTS_OPEN_BY_FILE_ID) != 0) &&
+        (::GetFileInformationByHandleEx(h_dir, FileIdInfo, &fid, sizeof(fid)) != FALSE);
+    ::CloseHandle(h_dir);
+    if (!ok || fid.VolumeSerialNumber == 0) {
+        return false;
+    }
+
+    // Verify the directory resides on the same volume as its drive root (exclude directory-mounted volumes).
+    const wchar_t root_path[4] = {
+        static_cast<wchar_t>(::towupper(norm[0])), L':', L'\\', L'\0'};
+    HANDLE h_root = ::CreateFileW(
+        root_path,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (h_root == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    FILE_ID_INFO root_fid{};
+    const bool same_volume =
+        (::GetFileInformationByHandleEx(h_root, FileIdInfo, &root_fid, sizeof(root_fid)) != FALSE) &&
+        (root_fid.VolumeSerialNumber == fid.VolumeSerialNumber);
+    ::CloseHandle(h_root);
+    if (!same_volume) {
+        return false;
+    }
+
+    out_vol_hex = Uint64ToLowerHex(static_cast<uint64_t>(fid.VolumeSerialNumber));
+    out_fid_hex = BytesToLowerHex(fid.FileId.Identifier, sizeof(fid.FileId.Identifier));
+    return true;
+}
+
+[[nodiscard]] std::optional<std::wstring> TryResolveLocalDirectoryByFileId(
+    std::wstring_view hint_path,
+    std::string_view expected_vol_hex,
+    std::string_view file_id_hex) {
+    uint64_t expected_vol = 0;
+    FILE_ID_128 target_fid{};
+    if (!ParseUint64Hex(expected_vol_hex, expected_vol) ||
+        expected_vol == 0 ||
+        !DecodeLowerHexBytes(file_id_hex, target_fid.Identifier, sizeof(target_fid.Identifier))) {
+        return std::nullopt;
+    }
+
+    const std::wstring norm_hint = NormalizePathForKnownFolderMatch(hint_path);
+    if (!IsLocalFixedNonRootDirectoryPath(norm_hint)) {
+        return std::nullopt;
+    }
+
+    const wchar_t root_path[4] = {
+        static_cast<wchar_t>(::towupper(norm_hint[0])), L':', L'\\', L'\0'};
+    HANDLE h_vol = ::CreateFileW(
+        root_path,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (h_vol == INVALID_HANDLE_VALUE) {
+        return std::nullopt;
+    }
+
+    FILE_ID_INFO vol_info{};
+    const bool vol_ok =
+        (::GetFileInformationByHandleEx(h_vol, FileIdInfo, &vol_info, sizeof(vol_info)) != FALSE) &&
+        (static_cast<uint64_t>(vol_info.VolumeSerialNumber) == expected_vol);
+    if (!vol_ok) {
+        ::CloseHandle(h_vol);
+        return std::nullopt;
+    }
+
+    FILE_ID_DESCRIPTOR desc{};
+    desc.dwSize = sizeof(desc);
+    desc.Type = ExtendedFileIdType;
+    desc.ExtendedFileId = target_fid;
+    HANDLE h_target = ::OpenFileById(
+        h_vol,
+        &desc,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    ::CloseHandle(h_vol);
+    if (h_target == INVALID_HANDLE_VALUE) {
+        return std::nullopt;
+    }
+
+    FILE_BASIC_INFO basic{};
+    const bool is_dir =
+        (::GetFileInformationByHandleEx(h_target, FileBasicInfo, &basic, sizeof(basic)) != FALSE) &&
+        ((basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) &&
+        IsAllowedDirectoryReparsePoint(h_target, basic.FileAttributes);
+    if (!is_dir) {
+        ::CloseHandle(h_target);
+        return std::nullopt;
+    }
+
+    std::wstring buf(1024, L'\0');
+    DWORD len = ::GetFinalPathNameByHandleW(
+        h_target,
+        buf.data(),
+        static_cast<DWORD>(buf.size()),
+        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (len >= buf.size() && len <= 32768u) {
+        buf.resize(static_cast<size_t>(len) + 1u);
+        len = ::GetFinalPathNameByHandleW(
+            h_target,
+            buf.data(),
+            static_cast<DWORD>(buf.size()),
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    }
+    ::CloseHandle(h_target);
+
+    if (len == 0 || len >= buf.size()) {
+        return std::nullopt;
+    }
+    buf.resize(len);
+
+    std::wstring resolved = NormalizePathForKnownFolderMatch(buf);
+    if (!IsLocalFixedNonRootDirectoryPath(resolved) || IsPathInsideRecycleBin(resolved)) {
+        return std::nullopt;
+    }
+    return resolved;
+}
+
+void DeduplicateQuickAccessItems(std::vector<core::QuickAccessItem>& items) {
+    std::vector<uint64_t> seen_hashes;
+    seen_hashes.reserve(items.size());
+    std::erase_if(items, [&](const core::QuickAccessItem& qa) {
+        const uint64_t h = HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(qa.target_path));
+        if (std::find(seen_hashes.begin(), seen_hashes.end(), h) != seen_hashes.end()) {
+            return true;
+        }
+        seen_hashes.push_back(h);
+        return false;
+    });
+}
+
+[[nodiscard]] bool ArePinnedAppItemsEquivalent(
+    const core::PinnedAppItem& a,
+    const core::PinnedAppItem& b) {
+    if (a.target.empty() && b.target.empty() && !a.id.empty() && a.id == b.id) {
+        return true;
+    }
+    if (!a.aumid.empty() && !b.aumid.empty() &&
+        a.args == b.args &&
+        HashNormalizedPathFnv1a64(a.aumid) == HashNormalizedPathFnv1a64(b.aumid)) {
+        return true;
+    }
+    if (!a.target.empty() && !b.target.empty() && a.args == b.args) {
+        const uint64_t ha = HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(a.target));
+        const uint64_t hb = HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(b.target));
+        if (ha != 0 && ha == hb) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void EnsureUniquePinnedItemId(
+    const core::PinnedConfig& cfg,
+    core::PinnedAppItem& item,
+    events::PinTargetArea target_area,
+    bool allow_same_target_reuse_in_other_area,
+    size_t skip_same_area_index = static_cast<size_t>(-1)) {
+    if (item.id.empty()) {
+        return;
+    }
+    const auto& same_list = (target_area == events::PinTargetArea::Taskbar)
+                                ? cfg.taskbar_items
+                                : cfg.start_menu_items;
+    const auto& other_list = (target_area == events::PinTargetArea::Taskbar)
+                                 ? cfg.start_menu_items
+                                 : cfg.taskbar_items;
+
+    auto id_conflicts = [&](std::string_view cand_id) -> bool {
+        for (size_t i = 0; i < same_list.size(); ++i) {
+            if (i == skip_same_area_index) {
+                continue;
+            }
+            if (same_list[i].id == cand_id) {
+                return true;
+            }
+        }
+        for (const auto& other : other_list) {
+            if (other.id == cand_id) {
+                if (!allow_same_target_reuse_in_other_area || !ArePinnedAppItemsEquivalent(other, item)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    if (!id_conflicts(item.id)) {
+        return;
+    }
+
+    const std::string base_id = item.id;
+    for (uint32_t suffix = 2; suffix < 10000; ++suffix) {
+        std::string candidate = base_id + "_" + std::to_string(suffix);
+        if (!id_conflicts(candidate)) {
+            item.id = std::move(candidate);
+            item.icon_cache = L"cache/icons/" + FileSystemUtils::Utf8ToWide(item.id) + L".png";
+            return;
+        }
+    }
+}
+
+void DeduplicatePinnedAppItems(
+    std::vector<core::PinnedAppItem>& list,
+    std::vector<std::string>& out_removed_ids) {
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (list[i].target.empty()) {
+            continue;
+        }
+        const uint64_t target_hash =
+            HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(list[i].target));
+        if (target_hash == 0) {
+            continue;
+        }
+        for (size_t j = i + 1; j < list.size();) {
+            if (!list[j].target.empty() &&
+                list[j].args == list[i].args &&
+                HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(list[j].target)) == target_hash) {
+                out_removed_ids.push_back(list[j].id);
+                list.erase(list.begin() + static_cast<ptrdiff_t>(j));
+            } else {
+                ++j;
+            }
+        }
+    }
+}
+
+void InvalidatePinnedIconTextures(
+    core::TextureResourcePool* texture_pool,
+    std::string_view safe_id,
+    const std::filesystem::path& png_path) noexcept {
+    if (texture_pool == nullptr) {
+        return;
+    }
+    if (!png_path.empty()) {
+        texture_pool->InvalidateBySourcePath(png_path);
+    }
+    if (!safe_id.empty()) {
+        const std::wstring wide_id = FileSystemUtils::Utf8ToWide(safe_id);
+        for (uint32_t sz : {0u, 32u, 36u, 42u, 48u, 54u, 63u, 64u, 72u, 81u, 96u, 128u, 256u}) {
+            const uint64_t key = core::TextureResourcePool::ComputeTextureKey(wide_id, sz);
+            texture_pool->InvalidateKey(key);
+        }
+    }
+}
+
 bool SeedDefaultQuickAccessIfEmpty(core::PinnedConfig& cfg) {
     if (!cfg.quick_access_items.empty()) {
         return false;
@@ -460,6 +889,11 @@ bool PinnedItemsManager::Initialize(
                     EnsureMissingIconCachesBakedAsync();
                 }
             });
+
+        folder_moved_sub_ = event_bus_->SubscribeScoped<events::ShellPathsRenamedOrMovedEvent>(
+            [this](const events::ShellPathsRenamedOrMovedEvent& ev) {
+                (void)SyncPathsRenamedOrMoved(ev.pairs);
+            });
     }
 
     initialized_.store(true, std::memory_order_release);
@@ -484,6 +918,11 @@ void PinnedItemsManager::Shutdown() noexcept {
     }
     mutation_sub_.Reset();
     config_reload_sub_.Reset();
+    folder_moved_sub_.Reset();
+    {
+        std::lock_guard lock(file_id_backfill_mutex_);
+        file_id_backfill_attempted_hashes_.clear();
+    }
 }
 
 core::PinnedConfig PinnedItemsManager::GetPinnedConfigSnapshot() const {
@@ -514,8 +953,7 @@ bool PinnedItemsManager::IsPinned(
 
     const core::PinnedConfig cfg = config_center_->GetPinnedConfig();
     const std::string raw_utf8 = FileSystemUtils::WideToUtf8(path_or_aumid);
-    const std::wstring canon_query = CanonicalizeVirtualShellPath(
-        FileSystemUtils::StripExtendedLengthPrefix(path_or_aumid));
+    const std::wstring canon_query = CanonicalizeQuickAccessCompareKey(path_or_aumid);
     const std::string direct_id = ComputeShortHashId(path_or_aumid);
     const std::string canon_id = ComputeShortHashId(canon_query);
     const uint64_t query_hash = HashNormalizedPathFnv1a64(path_or_aumid);
@@ -523,7 +961,10 @@ bool PinnedItemsManager::IsPinned(
 
     auto matches_app_list_in_memory = [&](const std::vector<core::PinnedAppItem>& list) -> bool {
         for (const auto& item : list) {
-            if (item.id == raw_utf8 || item.id == direct_id || item.id == canon_id) {
+            // Exact ID lookup always matches; path-derived hash fallback applies only to items without a target path
+            // so synced-and-renamed tiles (which keep their original id for icon cache stability) never collide with old paths.
+            if (item.id == raw_utf8 ||
+                (item.target.empty() && (item.id == direct_id || item.id == canon_id))) {
                 return true;
             }
             if (!item.aumid.empty() &&
@@ -531,7 +972,7 @@ bool PinnedItemsManager::IsPinned(
                 return true;
             }
             if (!item.target.empty()) {
-                const std::wstring item_canon = CanonicalizeVirtualShellPath(item.target);
+                const std::wstring item_canon = CanonicalizeQuickAccessCompareKey(item.target);
                 if (HashNormalizedPathFnv1a64(item.target) == query_hash ||
                     HashNormalizedPathFnv1a64(item_canon) == canon_query_hash) {
                     return true;
@@ -573,16 +1014,18 @@ bool PinnedItemsManager::IsPinned(
 
     auto matches_unpacked = [&](const std::vector<core::PinnedAppItem>& list) -> bool {
         for (const auto& item : list) {
-            if (item.id == unpacked.id) {
+            if (item.target.empty() && item.id == unpacked.id) {
                 return true;
             }
             if (!unpacked.aumid.empty() && !item.aumid.empty() &&
+                item.args == unpacked.args &&
                 HashNormalizedPathFnv1a64(item.aumid) == HashNormalizedPathFnv1a64(unpacked.aumid)) {
                 return true;
             }
-            if (!unpacked.target.empty() && !item.target.empty() && item.args.empty()) {
-                const std::wstring item_canon = CanonicalizeVirtualShellPath(item.target);
-                const std::wstring unpacked_canon = CanonicalizeVirtualShellPath(unpacked.target);
+            if (!unpacked.target.empty() && !item.target.empty() &&
+                item.args == unpacked.args) {
+                const std::wstring item_canon = CanonicalizeQuickAccessCompareKey(item.target);
+                const std::wstring unpacked_canon = CanonicalizeQuickAccessCompareKey(unpacked.target);
                 if (HashNormalizedPathFnv1a64(item_canon) == HashNormalizedPathFnv1a64(unpacked_canon)) {
                     return true;
                 }
@@ -689,6 +1132,7 @@ bool PinnedItemsManager::PinItem(
         } else {
             qa.name = ExtractStemDisplayName(clean_dir);
         }
+        (void)TryQueryLocalDirectoryFileId(clean_dir, qa.volume_serial, qa.file_id);
 
         cfg.quick_access_items.push_back(std::move(qa));
         if (!config_center_->SavePinnedConfig(cfg)) {
@@ -708,11 +1152,12 @@ bool PinnedItemsManager::PinItem(
                             ? cfg.taskbar_items
                             : cfg.start_menu_items;
     for (const auto& existing : target_list) {
-        if (existing.id == unpacked.id) {
-            return true; // Already pinned
+        if (ArePinnedAppItemsEquivalent(existing, unpacked)) {
+            return true; // Already pinned (even if tile was synced/renamed while keeping old id)
         }
     }
 
+    EnsureUniquePinnedItemId(cfg, unpacked, area, true);
     const std::string item_id = unpacked.id;
     const bool is_uwp = (unpacked.type == "uwp_app");
     // Prefer extracting the 256px icon from the original shortcut/path before the user deletes it,
@@ -782,18 +1227,37 @@ bool PinnedItemsManager::UnpinItem(
     auto& target_list = (area == events::PinTargetArea::Taskbar)
                             ? cfg.taskbar_items
                             : cfg.start_menu_items;
+    const uint64_t canon_query_hash =
+        HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(id_or_target_path));
+    const uint64_t unpacked_target_hash =
+        unpacked.target.empty()
+            ? 0
+            : HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(unpacked.target));
+    const uint64_t query_aumid_hash = HashNormalizedPathFnv1a64(id_or_target_path);
+    const uint64_t unpacked_aumid_hash =
+        unpacked.aumid.empty() ? 0 : HashNormalizedPathFnv1a64(unpacked.aumid);
     std::vector<std::string> removed_ids;
     std::erase_if(target_list, [&](const core::PinnedAppItem& item) {
-        const std::wstring item_canon = CanonicalizeVirtualShellPath(item.target);
+        const uint64_t item_target_hash =
+            item.target.empty()
+                ? 0
+                : HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(item.target));
+        const uint64_t item_aumid_hash =
+            item.aumid.empty() ? 0 : HashNormalizedPathFnv1a64(item.aumid);
         const bool match =
             item.id == ascii_candidate ||
-            item.id == hash_candidate ||
-            item.id == canon_hash_candidate ||
-            item.id == unpacked_hash_candidate ||
-            (!item.target.empty() &&
-             HashNormalizedPathFnv1a64(item_canon) == HashNormalizedPathFnv1a64(canon_query)) ||
-            (!item.aumid.empty() &&
-             HashNormalizedPathFnv1a64(item.aumid) == HashNormalizedPathFnv1a64(id_or_target_path));
+            (item.target.empty() &&
+             (item.id == hash_candidate ||
+              item.id == canon_hash_candidate ||
+              item.id == unpacked_hash_candidate)) ||
+            (item_target_hash != 0 &&
+             item.args == unpacked.args &&
+             (item_target_hash == canon_query_hash ||
+              (unpacked_target_hash != 0 && item_target_hash == unpacked_target_hash))) ||
+            (item_aumid_hash != 0 &&
+             item.args == unpacked.args &&
+             (item_aumid_hash == query_aumid_hash ||
+              (unpacked_aumid_hash != 0 && item_aumid_hash == unpacked_aumid_hash)));
         if (match) {
             removed_ids.push_back(item.id);
         }
@@ -893,11 +1357,12 @@ bool PinnedItemsManager::PinRunningWindow(
                          ? cfg.taskbar_items
                          : cfg.start_menu_items;
         for (const auto& existing : list) {
-            if (existing.id == item.id) {
+            if (ArePinnedAppItemsEquivalent(existing, item)) {
                 return true;
             }
         }
 
+        EnsureUniquePinnedItemId(cfg, item, area, true);
         const std::string item_id = item.id;
         list.push_back(std::move(item));
         if (!config_center_->SavePinnedConfig(cfg)) {
@@ -950,6 +1415,145 @@ bool PinnedItemsManager::RenamePinnedItem(
 
     BroadcastPinnedChanged(static_cast<uint32_t>(area));
     return true;
+}
+
+std::optional<core::PinnedAppItem> PinnedItemsManager::RelocatePinnedItem(
+    events::PinTargetArea area,
+    std::string_view item_id,
+    std::wstring_view new_target_path) {
+    if (area == events::PinTargetArea::QuickAccess ||
+        item_id.empty() ||
+        new_target_path.empty() ||
+        config_center_ == nullptr) {
+        return std::nullopt;
+    }
+
+    core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+    auto& list = (area == events::PinTargetArea::Taskbar)
+                     ? cfg.taskbar_items
+                     : cfg.start_menu_items;
+
+    size_t entry_idx = list.size();
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (list[i].id == item_id) {
+            entry_idx = i;
+            break;
+        }
+    }
+    if (entry_idx >= list.size()) {
+        return std::nullopt;
+    }
+    if (list[entry_idx].type == "uwp_app" || list[entry_idx].type == "uri") {
+        return std::nullopt;
+    }
+
+    std::wstring resolved_target = NormalizePathForKnownFolderMatch(new_target_path);
+    std::wstring icon_source = resolved_target;
+    std::wstring resolved_args = list[entry_idx].args;
+    std::wstring resolved_working_dir;
+    std::wstring resolved_aumid;
+    std::optional<bool> resolved_run_as_admin;
+    std::wstring resolved_lnk_display_name;
+    const bool picked_lnk = EndsWithIgnoreCase(resolved_target, L".lnk");
+    if (picked_lnk) {
+        const core::PinnedAppItem unpacked = UnpackAndDecoupleTarget(resolved_target);
+        if (unpacked.target.empty()) {
+            return std::nullopt;
+        }
+        resolved_target = NormalizePathForKnownFolderMatch(unpacked.target);
+        resolved_args = unpacked.args;
+        resolved_working_dir = unpacked.working_dir;
+        resolved_aumid = unpacked.aumid;
+        resolved_run_as_admin = unpacked.run_as_admin;
+        resolved_lnk_display_name = unpacked.name;
+    }
+    if (resolved_target.empty()) {
+        return std::nullopt;
+    }
+
+    const DWORD attrs =
+        ::GetFileAttributesW(FileSystemUtils::ToExtendedLengthPath(resolved_target).c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return std::nullopt;
+    }
+    const bool target_is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const bool entry_is_folder = (list[entry_idx].type == "folder");
+    if (entry_is_folder != target_is_dir) {
+        return std::nullopt;
+    }
+
+    const uint64_t new_target_hash =
+        HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(resolved_target));
+    for (size_t j = 0; j < list.size(); ++j) {
+        if (j == entry_idx || list[j].target.empty()) {
+            continue;
+        }
+        if (list[j].args == resolved_args &&
+            HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(list[j].target)) == new_target_hash) {
+            // Target is already pinned: remove the stale duplicate entry and return the existing pin.
+            core::PinnedAppItem existing_item = list[j];
+            const std::string removed_id = list[entry_idx].id;
+            list.erase(list.begin() + static_cast<ptrdiff_t>(entry_idx));
+            if (!config_center_->SavePinnedConfig(cfg)) {
+                return std::nullopt;
+            }
+            RemoveOrphanedIconCacheIfUnused(cfg, removed_id);
+            return existing_item;
+        }
+    }
+
+    auto& entry = list[entry_idx];
+    const std::wstring old_norm = NormalizePathForKnownFolderMatch(entry.target);
+    const std::wstring old_stem = ExtractStemDisplayName(old_norm);
+    const std::wstring old_filename =
+        old_norm.empty() ? std::wstring{} : std::filesystem::path(old_norm).filename().wstring();
+
+    entry.target = resolved_target;
+    entry.args = std::move(resolved_args);
+    entry.aumid = std::move(resolved_aumid);
+    if (resolved_run_as_admin.has_value()) {
+        entry.run_as_admin = *resolved_run_as_admin;
+    }
+    if (target_is_dir) {
+        entry.working_dir.clear();
+    } else if (!resolved_working_dir.empty()) {
+        entry.working_dir = std::move(resolved_working_dir);
+    } else {
+        entry.working_dir = ProcessLauncher::ResolveWorkingDirectory(resolved_target, L"");
+    }
+
+    if (target_is_dir) {
+        if (entry.name.empty() || EqualsPathIgnoreCase(entry.name, old_stem)) {
+            if (auto known_name = TryResolveKnownFolderLocalizedName(resolved_target)) {
+                entry.name = std::move(*known_name);
+            } else {
+                entry.name = ExtractStemDisplayName(resolved_target);
+            }
+        }
+    } else if (entry.name.empty() ||
+               EqualsPathIgnoreCase(entry.name, old_stem) ||
+               EqualsPathIgnoreCase(entry.name, old_filename)) {
+        entry.name = (picked_lnk && !resolved_lnk_display_name.empty())
+                         ? std::move(resolved_lnk_display_name)
+                         : ExtractStemDisplayName(resolved_target);
+    }
+
+    // If this item's id is still shared with the other pin area (e.g. Taskbar still pins the old path),
+    // allocate a fresh unique id so rebaking cache/icons/{id}.png never clobbers the other area's icon.
+    EnsureUniquePinnedItemId(cfg, entry, area, false, entry_idx);
+
+    core::PinnedAppItem updated_copy = entry;
+    if (!config_center_->SavePinnedConfig(cfg)) {
+        return std::nullopt;
+    }
+
+    // Force-rebake the 256px icon cache and invalidate stale GPU textures for the relocated target.
+    BakeSingleItemIconAsync(
+        updated_copy.id,
+        icon_source.empty() ? updated_copy.target : std::move(icon_source),
+        false,
+        static_cast<uint32_t>(area));
+    return updated_copy;
 }
 
 bool PinnedItemsManager::ReorderPinnedItem(
@@ -1061,6 +1665,7 @@ bool PinnedItemsManager::InsertOrMoveQuickAccessItem(
     } else {
         qa.name = ExtractStemDisplayName(clean_dir);
     }
+    (void)TryQueryLocalDirectoryFileId(clean_dir, qa.volume_serial, qa.file_id);
 
     const size_t clamped_idx = (std::min)(insert_index, cfg.quick_access_items.size());
     cfg.quick_access_items.insert(
@@ -1071,6 +1676,374 @@ bool PinnedItemsManager::InsertOrMoveQuickAccessItem(
     }
     BroadcastPinnedChanged(static_cast<uint32_t>(events::PinTargetArea::QuickAccess));
     return true;
+}
+
+bool PinnedItemsManager::SyncPathsRenamedOrMoved(
+    const std::vector<events::ShellPathMovedPair>& pairs) {
+    if (config_center_ == nullptr || pairs.empty()) {
+        return false;
+    }
+
+    struct NormMovePair {
+        std::wstring old_norm;
+        std::wstring new_norm;
+        bool is_directory = true;
+    };
+
+    std::vector<NormMovePair> valid_pairs;
+    valid_pairs.reserve(pairs.size());
+    for (const auto& p : pairs) {
+        if (p.old_path.empty() || p.new_path.empty()) {
+            continue;
+        }
+        std::wstring old_norm = NormalizePathForKnownFolderMatch(p.old_path);
+        std::wstring new_norm = NormalizePathForKnownFolderMatch(p.new_path);
+        if (old_norm.empty() || new_norm.empty() ||
+            old_norm == new_norm ||
+            IsPathInsideRecycleBin(new_norm)) {
+            continue;
+        }
+        valid_pairs.push_back(NormMovePair{std::move(old_norm), std::move(new_norm), p.is_directory});
+    }
+    if (valid_pairs.empty()) {
+        return false;
+    }
+
+    // Pick at most one best matching move pair per path (exact match beats longest directory prefix),
+    // preventing O(N*M) repeated normalization and chain-applying multiple pairs within one batch.
+    auto find_best_match = [&](const std::wstring& path_norm,
+                               bool dir_pairs_only,
+                               bool& out_exact) -> const NormMovePair* {
+        const NormMovePair* best_prefix = nullptr;
+        out_exact = false;
+        for (const auto& mp : valid_pairs) {
+            if (dir_pairs_only && !mp.is_directory) {
+                continue;
+            }
+            if (EqualsPathIgnoreCase(path_norm, mp.old_norm)) {
+                out_exact = true;
+                return &mp;
+            }
+            if (mp.is_directory && StartsWithFolderPrefixIgnoreCase(path_norm, mp.old_norm)) {
+                if (best_prefix == nullptr || mp.old_norm.size() > best_prefix->old_norm.size()) {
+                    best_prefix = &mp;
+                }
+            }
+        }
+        return best_prefix;
+    };
+
+    core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+    bool any_changed = false;
+    std::vector<std::wstring> qa_paths_to_refresh_fid;
+
+    // 1. Quick Access (directories only: exact + longest ancestor prefix)
+    if (!cfg.quick_access_items.empty()) {
+        bool qa_changed = false;
+        for (auto& qa : cfg.quick_access_items) {
+            if (qa.target_path.empty() ||
+                qa.target_path.starts_with(L"shell:") ||
+                qa.target_path.starts_with(L"::{")) {
+                continue;
+            }
+            const std::wstring qa_norm = NormalizePathForKnownFolderMatch(qa.target_path);
+            bool exact = false;
+            const NormMovePair* mp = find_best_match(qa_norm, true, exact);
+            if (mp == nullptr) {
+                continue;
+            }
+            const std::wstring updated_path =
+                exact ? mp->new_norm : (mp->new_norm + qa_norm.substr(mp->old_norm.size()));
+            if (updated_path == qa_norm) {
+                continue;
+            }
+            qa.target_path = updated_path;
+            qa.id = ComputeShortHashId(updated_path);
+            if (exact) {
+                const std::wstring old_stem = ExtractStemDisplayName(mp->old_norm);
+                if (qa.name.empty() || EqualsPathIgnoreCase(qa.name, old_stem)) {
+                    if (auto known_name = TryResolveKnownFolderLocalizedName(updated_path)) {
+                        qa.name = std::move(*known_name);
+                    } else {
+                        qa.name = ExtractStemDisplayName(updated_path);
+                    }
+                }
+            }
+            // Clear stale FileId metadata (e.g. after cross-volume move) and re-query asynchronously if eligible.
+            qa.volume_serial.clear();
+            qa.file_id.clear();
+            if (IsLocalFixedNonRootDirectoryPath(updated_path)) {
+                qa_paths_to_refresh_fid.push_back(updated_path);
+            }
+            qa_changed = true;
+        }
+        if (qa_changed) {
+            DeduplicateQuickAccessItems(cfg.quick_access_items);
+            any_changed = true;
+        }
+    }
+
+    // 2. Start Menu & Taskbar pinned items (folders, files, and portable EXEs; preserves item.id & icon cache)
+    std::vector<std::string> dedup_removed_ids;
+    auto sync_app_list = [&](std::vector<core::PinnedAppItem>& list) -> bool {
+        if (list.empty()) {
+            return false;
+        }
+        bool list_changed = false;
+        for (auto& item : list) {
+            if (item.type == "uwp_app" || item.type == "uri" ||
+                item.target.empty() ||
+                item.target.starts_with(L"shell:") ||
+                item.target.starts_with(L"::{")) {
+                continue;
+            }
+            bool wd_already_updated = false;
+            const std::wstring target_norm = NormalizePathForKnownFolderMatch(item.target);
+            bool target_exact = false;
+            const NormMovePair* target_mp = find_best_match(target_norm, false, target_exact);
+            if (target_mp != nullptr) {
+                const std::wstring updated_target =
+                    target_exact
+                        ? target_mp->new_norm
+                        : (target_mp->new_norm + target_norm.substr(target_mp->old_norm.size()));
+                if (updated_target != target_norm) {
+                    item.target = updated_target;
+                    if (target_exact) {
+                        const std::wstring old_stem = ExtractStemDisplayName(target_mp->old_norm);
+                        const std::wstring old_filename =
+                            std::filesystem::path(target_mp->old_norm).filename().wstring();
+                        if (!target_mp->is_directory && !item.working_dir.empty()) {
+                            const std::wstring old_parent = NormalizePathForKnownFolderMatch(
+                                std::filesystem::path(target_mp->old_norm).parent_path().wstring());
+                            const std::wstring wd_norm = NormalizePathForKnownFolderMatch(item.working_dir);
+                            if (!old_parent.empty() && EqualsPathIgnoreCase(wd_norm, old_parent)) {
+                                item.working_dir = NormalizePathForKnownFolderMatch(
+                                    std::filesystem::path(updated_target).parent_path().wstring());
+                                wd_already_updated = true;
+                            }
+                        }
+                        // Update display name only if user has not custom-renamed the tile.
+                        if (item.type == "folder") {
+                            if (item.name.empty() || EqualsPathIgnoreCase(item.name, old_stem)) {
+                                if (auto known_name = TryResolveKnownFolderLocalizedName(updated_target)) {
+                                    item.name = std::move(*known_name);
+                                } else {
+                                    item.name = ExtractStemDisplayName(updated_target);
+                                }
+                            }
+                        } else if (item.name.empty() ||
+                                   EqualsPathIgnoreCase(item.name, old_stem) ||
+                                   EqualsPathIgnoreCase(item.name, old_filename)) {
+                            item.name = ExtractStemDisplayName(updated_target);
+                        }
+                    }
+                    list_changed = true;
+                }
+            }
+
+            // Independently synchronize working_dir against moved/renamed directories (only if not
+            // already updated by an exact file move in this same batch).
+            if (!wd_already_updated &&
+                !item.working_dir.empty() &&
+                !item.working_dir.starts_with(L"shell:") &&
+                !item.working_dir.starts_with(L"::{")) {
+                const std::wstring wd_norm = NormalizePathForKnownFolderMatch(item.working_dir);
+                bool wd_exact = false;
+                const NormMovePair* wd_mp = find_best_match(wd_norm, true, wd_exact);
+                if (wd_mp != nullptr) {
+                    const std::wstring updated_wd =
+                        wd_exact ? wd_mp->new_norm : (wd_mp->new_norm + wd_norm.substr(wd_mp->old_norm.size()));
+                    if (updated_wd != wd_norm) {
+                        item.working_dir = updated_wd;
+                        list_changed = true;
+                    }
+                }
+            }
+        }
+        if (list_changed) {
+            DeduplicatePinnedAppItems(list, dedup_removed_ids);
+        }
+        return list_changed;
+    };
+
+    if (sync_app_list(cfg.start_menu_items)) {
+        any_changed = true;
+    }
+    if (sync_app_list(cfg.taskbar_items)) {
+        any_changed = true;
+    }
+
+    if (!any_changed) {
+        return false;
+    }
+
+    // ConfigCenter::SavePinnedConfig already publishes PinnedItemsChangedEvent for all visibly changed areas.
+    if (!config_center_->SavePinnedConfig(cfg)) {
+        return false;
+    }
+    for (const auto& rem_id : dedup_removed_ids) {
+        RemoveOrphanedIconCacheIfUnused(cfg, rem_id);
+    }
+    if (!qa_paths_to_refresh_fid.empty()) {
+        {
+            std::lock_guard lock(file_id_backfill_mutex_);
+            for (const auto& p : qa_paths_to_refresh_fid) {
+                file_id_backfill_attempted_hashes_.erase(
+                    HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(p)));
+            }
+        }
+        for (auto& p : qa_paths_to_refresh_fid) {
+            ScheduleBackfillQuickAccessFileIdAsync(std::move(p));
+        }
+    }
+    return true;
+}
+
+bool PinnedItemsManager::SyncFolderRenamedOrMoved(
+    std::wstring_view old_path,
+    std::wstring_view new_path) {
+    if (old_path.empty() || new_path.empty()) {
+        return false;
+    }
+    events::ShellPathMovedPair pair{};
+    pair.old_path.assign(old_path);
+    pair.new_path.assign(new_path);
+    pair.is_directory = true;
+    return SyncPathsRenamedOrMoved({std::move(pair)});
+}
+
+void PinnedItemsManager::ScheduleBackfillQuickAccessFileIdAsync(std::wstring norm_dir_path) {
+    if (norm_dir_path.empty() ||
+        config_center_ == nullptr ||
+        thread_pool_ == nullptr ||
+        !thread_pool_->IsRunning() ||
+        event_bus_ == nullptr ||
+        !IsLocalFixedNonRootDirectoryPath(norm_dir_path)) {
+        return;
+    }
+    const auto lifetime = async_lifetime_;
+    if (!lifetime) {
+        return;
+    }
+    const uint64_t path_hash =
+        HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(norm_dir_path));
+    {
+        std::lock_guard lock(file_id_backfill_mutex_);
+        if (!file_id_backfill_attempted_hashes_.insert(path_hash).second) {
+            return;
+        }
+    }
+    thread_pool_->SubmitMta([this, lifetime, path = std::move(norm_dir_path)]() {
+        if (!lifetime->alive.load(std::memory_order_acquire) ||
+            !initialized_.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::string vol_hex;
+        std::string fid_hex;
+        if (!TryQueryLocalDirectoryFileId(path, vol_hex, fid_hex)) {
+            return;
+        }
+        if (!lifetime->alive.load(std::memory_order_acquire) || event_bus_ == nullptr) {
+            return;
+        }
+        event_bus_->PostCallbackToMainThread(
+            [this, lifetime, path, vol_hex = std::move(vol_hex), fid_hex = std::move(fid_hex)]() mutable {
+                if (!lifetime->alive.load(std::memory_order_acquire) ||
+                    !initialized_.load(std::memory_order_acquire) ||
+                    config_center_ == nullptr) {
+                    return;
+                }
+                core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+                const uint64_t target_hash =
+                    HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(path));
+                bool updated = false;
+                for (auto& qa : cfg.quick_access_items) {
+                    const uint64_t existing_hash =
+                        HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(qa.target_path));
+                    if (existing_hash == target_hash) {
+                        if (qa.volume_serial != vol_hex || qa.file_id != fid_hex) {
+                            qa.volume_serial = vol_hex;
+                            qa.file_id = fid_hex;
+                            updated = true;
+                        }
+                        break;
+                    }
+                }
+                if (updated) {
+                    // SavePinnedConfig ignores hidden FileId metadata changes when computing UI notifications.
+                    (void)config_center_->SavePinnedConfig(cfg);
+                }
+            });
+    });
+}
+
+std::wstring PinnedItemsManager::ResolveQuickAccessTargetForOpen(
+    std::wstring_view target_path) {
+    std::wstring original(target_path);
+    if (config_center_ == nullptr || original.empty()) {
+        return original;
+    }
+
+    const std::wstring norm = NormalizePathForKnownFolderMatch(original);
+    if (!IsLocalFixedNonRootDirectoryPath(norm)) {
+        return original;
+    }
+
+    core::PinnedConfig cfg = config_center_->GetPinnedConfig();
+    if (cfg.quick_access_items.empty()) {
+        return original;
+    }
+
+    const uint64_t target_hash = HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(norm));
+    size_t match_idx = cfg.quick_access_items.size();
+    for (size_t i = 0; i < cfg.quick_access_items.size(); ++i) {
+        const uint64_t existing_hash = HashNormalizedPathFnv1a64(
+            CanonicalizeQuickAccessCompareKey(cfg.quick_access_items[i].target_path));
+        if (existing_hash == target_hash) {
+            match_idx = i;
+            break;
+        }
+    }
+    if (match_idx >= cfg.quick_access_items.size()) {
+        return original;
+    }
+
+    auto& qa = cfg.quick_access_items[match_idx];
+    const DWORD attrs =
+        ::GetFileAttributesW(FileSystemUtils::ToExtendedLengthPath(norm).c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        // Lazily backfill FileId metadata off the UI thread without disrupting UI (deduplicated per session).
+        if (qa.volume_serial.empty() || qa.file_id.empty()) {
+            ScheduleBackfillQuickAccessFileIdAsync(norm);
+        }
+        return original;
+    }
+
+    if (qa.volume_serial.empty() || qa.file_id.empty()) {
+        return original;
+    }
+
+    auto resolved = TryResolveLocalDirectoryByFileId(norm, qa.volume_serial, qa.file_id);
+    if (!resolved.has_value() || *resolved == norm) {
+        return original;
+    }
+
+    const std::wstring old_leaf = ExtractStemDisplayName(norm);
+    std::wstring healed_path = std::move(*resolved);
+    qa.target_path = healed_path;
+    qa.id = ComputeShortHashId(healed_path);
+    if (qa.name.empty() || EqualsPathIgnoreCase(qa.name, old_leaf)) {
+        if (auto known_name = TryResolveKnownFolderLocalizedName(healed_path)) {
+            qa.name = std::move(*known_name);
+        } else {
+            qa.name = ExtractStemDisplayName(healed_path);
+        }
+    }
+
+    DeduplicateQuickAccessItems(cfg.quick_access_items);
+    // SavePinnedConfig automatically publishes PinnedItemsChangedEvent(QuickAccess) once.
+    (void)config_center_->SavePinnedConfig(cfg);
+    return healed_path;
 }
 
 bool PinnedItemsManager::SetPinnedItemRunAsAdmin(
@@ -1188,6 +2161,182 @@ bool PinnedItemsManager::LaunchPinnedItem(const core::PinnedAppItem& item, bool 
 
     ProcessLauncher::LaunchAsync(std::move(req));
     return true;
+}
+
+void PinnedItemsManager::LaunchPinnedItemWithSelfHealing(
+    events::PinTargetArea area,
+    const core::PinnedAppItem& item,
+    bool force_admin) {
+    if (area == events::PinTargetArea::QuickAccess) {
+        (void)LaunchPinnedItem(item, force_admin);
+        return;
+    }
+
+    auto lifetime = async_lifetime_;
+    core::PinnedAppItem item_copy = item;
+    core::EventBus* bus = event_bus_;
+
+    auto launch_or_heal = [this, lifetime, area, item_copy = std::move(item_copy), force_admin, bus]() {
+        if (lifetime == nullptr || !lifetime->alive.load(std::memory_order_acquire) ||
+            !initialized_.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        const LaunchTargetKind kind = ParseLaunchTargetKind(item_copy.type);
+        const std::wstring expanded = ProcessLauncher::ExpandEnvStrings(item_copy.target);
+        const bool is_drive_path =
+            expanded.size() >= 3 && std::iswalpha(expanded[0]) != 0 &&
+            expanded[1] == L':' && (expanded[2] == L'\\' || expanded[2] == L'/');
+        const bool is_local_checkable =
+            (kind == LaunchTargetKind::Win32App || kind == LaunchTargetKind::FolderPath) &&
+            is_drive_path &&
+            !IconExtractionPipeline::AnalyzePathRemoteCharacteristics(expanded).is_remote;
+
+        if (is_local_checkable && !ProcessLauncher::TargetExists(item_copy.target, kind)) {
+            if (bus != nullptr && !bus->IsMainThread()) {
+                bus->PostCallbackToMainThread([this, lifetime, area, item_copy, force_admin]() {
+                    if (lifetime != nullptr && lifetime->alive.load(std::memory_order_acquire) &&
+                        initialized_.load(std::memory_order_acquire)) {
+                        ShowMissingPinnedTargetSelfHealingDialog(area, item_copy, force_admin);
+                    }
+                });
+            } else {
+                ShowMissingPinnedTargetSelfHealingDialog(area, item_copy, force_admin);
+            }
+            return;
+        }
+
+        (void)LaunchPinnedItem(item_copy, force_admin);
+    };
+
+    if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+        thread_pool_->SubmitMta(std::move(launch_or_heal));
+    } else {
+        launch_or_heal();
+    }
+}
+
+void PinnedItemsManager::ShowMissingPinnedTargetSelfHealingDialog(
+    events::PinTargetArea area,
+    const core::PinnedAppItem& item,
+    bool force_admin) {
+    if (missing_target_dialog_open_) {
+        return;
+    }
+    missing_target_dialog_open_ = true;
+    struct ScopedDialogFlagReset {
+        bool& flag;
+        ~ScopedDialogFlagReset() { flag = false; }
+    } dialog_guard{missing_target_dialog_open_};
+
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    const bool is_folder = (item.type == "folder");
+    ui::MessageDialogRequest dlg{};
+    // Keep modal unowned so transient TOPMOST flyouts/taskbar never own or trap the dialog.
+    dlg.owner_hwnd = nullptr;
+    dlg.tone = ui::MessageDialogTone::Warning;
+    dlg.title = is_en ? L"Target Not Found" : std::wstring(ZhUiC(L"找不到目标项目"));
+    dlg.message = is_folder
+        ? (is_en
+               ? L"The target folder for this pinned shortcut could not be found. It may have been moved, renamed, or deleted."
+               : std::wstring(ZhUiC(L"无法找到该固定快捷方式指向的目标文件夹，该文件夹可能已被移动、重命名或删除。")))
+        : (is_en
+               ? L"The target file for this pinned shortcut could not be found. It may have been moved, renamed, or uninstalled."
+               : std::wstring(ZhUiC(L"无法找到该固定快捷方式指向的目标文件，该项目可能已被移动、重命名或卸载。")));
+    dlg.detail_box = item.target;
+    dlg.detail_monospace = true;
+    dlg.buttons = {
+        {IDYES, is_en ? L"Unpin" : std::wstring(ZhUiC(L"取消固定")), ui::MessageDialogButtonStyle::Primary},
+        {IDNO, is_en ? L"Browse..." : std::wstring(ZhUiC(L"重新定位...")), ui::MessageDialogButtonStyle::Secondary},
+        {IDCANCEL, is_en ? L"Keep" : std::wstring(ZhUiC(L"保留")), ui::MessageDialogButtonStyle::Secondary},
+    };
+    dlg.default_button_id = IDYES;
+    dlg.cancel_button_id = IDCANCEL;
+
+    const int choice = ui::MessageDialogWindow::ShowModal(dlg).button_id;
+
+    if (choice == IDYES) {
+        (void)UnpinItem(area, FileSystemUtils::Utf8ToWide(item.id));
+        return;
+    }
+
+    if (choice != IDNO) {
+        return;
+    }
+
+    std::wstring picked_path;
+    if (is_folder) {
+        Microsoft::WRL::ComPtr<IFileOpenDialog> folder_dlg;
+        if (SUCCEEDED(::CoCreateInstance(
+                CLSID_FileOpenDialog,
+                nullptr,
+                CLSCTX_INPROC_SERVER,
+                IID_PPV_ARGS(&folder_dlg))) &&
+            folder_dlg) {
+            DWORD opts = 0;
+            if (SUCCEEDED(folder_dlg->GetOptions(&opts))) {
+                (void)folder_dlg->SetOptions(
+                    opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+            }
+            if (SUCCEEDED(folder_dlg->Show(nullptr))) {
+                Microsoft::WRL::ComPtr<IShellItem> result_item;
+                if (SUCCEEDED(folder_dlg->GetResult(&result_item)) && result_item) {
+                    PWSTR raw_path = nullptr;
+                    if (SUCCEEDED(result_item->GetDisplayName(SIGDN_FILESYSPATH, &raw_path)) &&
+                        raw_path != nullptr) {
+                        picked_path.assign(raw_path);
+                        ::CoTaskMemFree(raw_path);
+                    }
+                }
+            }
+        }
+    } else {
+        wchar_t file_buf[MAX_PATH * 2]{};
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = nullptr;
+        ofn.lpstrFile = file_buf;
+        ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
+        const Language cur_lang = I18n::GetLanguage();
+        ofn.lpstrFilter = (cur_lang == Language::EnUS)
+                              ? L"Applications (*.exe)\0*.exe\0All Files (*.*)\0*.*\0"
+                              : ((cur_lang == Language::ZhTW)
+                                     ? L"應用程式 (*.exe)\0*.exe\0所有檔案 (*.*)\0*.*\0"
+                                     : L"应用程序 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0");
+        const bool is_exe_target = EndsWithIgnoreCase(item.target, L".exe");
+        ofn.nFilterIndex = is_exe_target ? 1 : 2;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
+                    OFN_EXPLORER | OFN_NODEREFERENCELINKS;
+
+        if (::GetOpenFileNameW(&ofn) != FALSE && file_buf[0] != L'\0') {
+            picked_path.assign(file_buf);
+        }
+    }
+
+    if (picked_path.empty()) {
+        return;
+    }
+
+    const auto updated_item = RelocatePinnedItem(area, item.id, picked_path);
+    if (updated_item.has_value()) {
+        (void)LaunchPinnedItem(*updated_item, force_admin);
+    } else {
+        ui::MessageDialogRequest err_dlg{};
+        err_dlg.owner_hwnd = nullptr;
+        err_dlg.tone = ui::MessageDialogTone::Warning;
+        err_dlg.title = is_en ? L"Relocation Failed" : std::wstring(ZhUiC(L"重新定位失败"));
+        err_dlg.message = is_en
+            ? L"The selected target is invalid or incompatible with this pinned item."
+            : std::wstring(ZhUiC(L"所选目标无效或与该固定项目类型不兼容，未能更新。"));
+        err_dlg.detail_box = picked_path;
+        err_dlg.detail_monospace = true;
+        err_dlg.buttons = {
+            {IDOK, is_en ? L"OK" : std::wstring(ZhUiC(L"确定")), ui::MessageDialogButtonStyle::Primary},
+        };
+        err_dlg.default_button_id = IDOK;
+        err_dlg.cancel_button_id = IDOK;
+        (void)ui::MessageDialogWindow::ShowModal(err_dlg);
+    }
 }
 
 void PinnedItemsManager::RequestStartMenuTexturesOnDemand(
@@ -1914,13 +3063,7 @@ void PinnedItemsManager::BakeSingleItemIconAsync(
             if (!lifetime->alive.load(std::memory_order_acquire)) {
                 return;
             }
-            if (texture_pool_ != nullptr) {
-                const std::wstring wide_id = FileSystemUtils::Utf8ToWide(safe_id);
-                for (uint32_t sz : {32u, 48u, 64u, 96u, 128u, 256u}) {
-                    const uint64_t key = core::TextureResourcePool::ComputeTextureKey(wide_id, sz);
-                    (void)texture_pool_->UnpinTexture(key, false);
-                }
-            }
+            InvalidatePinnedIconTextures(texture_pool_, safe_id, output_png);
             BroadcastPinnedChanged(notify_area_mask);
         }
     };
@@ -1957,13 +3100,7 @@ void PinnedItemsManager::RemoveOrphanedIconCacheIfUnused(
     std::error_code ec;
     std::filesystem::remove(png_path, ec);
 
-    if (texture_pool_ != nullptr) {
-        const std::wstring wide_id = FileSystemUtils::Utf8ToWide(safe_id);
-        for (uint32_t sz : {32u, 48u, 64u, 96u, 128u, 256u}) {
-            const uint64_t key = core::TextureResourcePool::ComputeTextureKey(wide_id, sz);
-            (void)texture_pool_->UnpinTexture(key, false);
-        }
-    }
+    InvalidatePinnedIconTextures(texture_pool_, safe_id, png_path);
 }
 
 void PinnedItemsManager::BroadcastPinnedChanged(uint32_t area_mask) {

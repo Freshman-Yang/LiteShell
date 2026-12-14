@@ -276,15 +276,19 @@ std::vector<ui::PopupMenuItem> NavigationSidebarView::BuildQuickAccessFolderCont
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
     std::vector<ui::PopupMenuItem> items;
 
+    std::wstring resolved_target_path = params.target_path;
+    if (params.pinned_mgr != nullptr && !resolved_target_path.empty()) {
+        resolved_target_path = params.pinned_mgr->ResolveQuickAccessTargetForOpen(resolved_target_path);
+    }
     const std::wstring effective_folder =
-        ResolveEffectiveQuickAccessFolderPath(params.target_path, params.desktop_model);
+        ResolveEffectiveQuickAccessFolderPath(resolved_target_path, params.desktop_model);
 
     {
         ui::PopupMenuItem open_cur{};
         open_cur.label = is_en ? L"Open" : ZhUiC(L"打开");
         open_cur.shortcut_hint = L"Enter";
         open_cur.icon = params.icon_glyph;
-        open_cur.on_invoke = [cb = params.on_navigate, path = params.target_path]() {
+        open_cur.on_invoke = [cb = params.on_navigate, path = resolved_target_path]() {
             if (cb) {
                 cb(path, SidebarOpenDisposition::CurrentTab);
             }
@@ -295,7 +299,7 @@ std::vector<ui::PopupMenuItem> NavigationSidebarView::BuildQuickAccessFolderCont
         ui::PopupMenuItem open_tab{};
         open_tab.label = is_en ? L"Open in new tab" : ZhUiC(L"在新标签页中打开");
         open_tab.icon = core::FluentIconGlyph::Add;
-        open_tab.on_invoke = [cb = params.on_navigate, path = params.target_path]() {
+        open_tab.on_invoke = [cb = params.on_navigate, path = resolved_target_path]() {
             if (cb) {
                 cb(path, SidebarOpenDisposition::NewForegroundTab);
             }
@@ -306,7 +310,7 @@ std::vector<ui::PopupMenuItem> NavigationSidebarView::BuildQuickAccessFolderCont
         ui::PopupMenuItem open_win{};
         open_win.label = is_en ? L"Open in new window" : ZhUiC(L"在新窗口中打开");
         open_win.icon = core::FluentIconGlyph::OpenInNewWindow;
-        open_win.on_invoke = [cb = params.on_navigate, path = params.target_path]() {
+        open_win.on_invoke = [cb = params.on_navigate, path = resolved_target_path]() {
             if (cb) {
                 cb(path, SidebarOpenDisposition::NewWindow);
             }
@@ -330,7 +334,7 @@ std::vector<ui::PopupMenuItem> NavigationSidebarView::BuildQuickAccessFolderCont
         unpin_qa.label = is_en ? L"Unpin from Quick access" : ZhUiC(L"从快速访问取消固定");
         unpin_qa.icon = core::FluentIconGlyph::Unpin;
         unpin_qa.on_invoke = [pinned_mgr = params.pinned_mgr,
-                              path = params.target_path,
+                              path = resolved_target_path,
                               on_after_unpin = params.on_after_unpin]() {
             (void)pinned_mgr->UnpinItem(events::PinTargetArea::QuickAccess, path);
             if (on_after_unpin) {
@@ -2638,12 +2642,12 @@ bool NavigationSidebarView::OpenPropertiesForEntry(size_t entry_index) {
         return true;
     }
     if (cur.kind == SidebarItemKind::QuickAccessFolder) {
+        std::wstring qa_path = cur.target_path;
+        if (pinned_mgr_ != nullptr && !qa_path.empty()) {
+            qa_path = pinned_mgr_->ResolveQuickAccessTargetForOpen(qa_path);
+        }
         const std::wstring effective_folder =
-            (cur.target_path == shell_view::kVirtualPathDesktop)
-                ? ((desktop_model_ != nullptr && !desktop_model_->GetPersonalDesktopPath().empty())
-                       ? desktop_model_->GetPersonalDesktopPath().wstring()
-                       : QueryKnownFolderSafe(FOLDERID_Desktop))
-                : cur.target_path;
+            ResolveEffectiveQuickAccessFolderPath(qa_path, desktop_model_);
         if (!effective_folder.empty()) {
             file_op_engine_->ShowNativePropertiesDialogAsync({effective_folder}, hwnd);
             return true;

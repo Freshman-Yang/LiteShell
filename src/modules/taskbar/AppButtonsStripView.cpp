@@ -928,7 +928,10 @@ void AppButtonsStripView::LaunchGroupNewInstance(const TaskbarAppGroup& group) {
             os::ProcessLauncher::LaunchAsync(std::move(req));
             return;
         }
-        ctx_.pinnedMgr->LaunchPinnedItem(group.pinned_item);
+        ctx_.pinnedMgr->LaunchPinnedItemWithSelfHealing(
+            events::PinTargetArea::Taskbar,
+            group.pinned_item,
+            false);
         return;
     }
 

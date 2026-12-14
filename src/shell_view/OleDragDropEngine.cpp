@@ -3256,8 +3256,14 @@ bool OleDragDropEngine::ExecuteEntityDropDelivery(
 
     switch (hit.kind) {
         case DropEntityKind::FolderOrBlankBackground:
-        case DropEntityKind::SubFolderItem:
-            return deliver_to_folder(hit.target_path);
+        case DropEntityKind::SubFolderItem: {
+            std::wstring dest_path = hit.target_path;
+            if (hit.kind == DropEntityKind::SubFolderItem &&
+                pinned_manager_ != nullptr && !dest_path.empty()) {
+                dest_path = pinned_manager_->ResolveQuickAccessTargetForOpen(dest_path);
+            }
+            return deliver_to_folder(dest_path);
+        }
 
         case DropEntityKind::ExecutableOrShortcutItem: {
             if (hit.target_path.empty() ||

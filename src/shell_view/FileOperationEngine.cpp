@@ -1018,6 +1018,54 @@ private:
            static_cast<uint64_t>(ft.dwLowDateTime);
 }
 
+void PostFolderRenamedOrMovedEvents(
+    core::EventBus* event_bus,
+    const std::vector<FileOpPairRecord>& records) {
+    if (event_bus == nullptr || records.empty()) {
+        return;
+    }
+    events::ShellPathsRenamedOrMovedEvent ev{};
+    ev.pairs.reserve(records.size());
+    for (const auto& rec : records) {
+        const std::wstring& old_p = rec.source_path;
+        const std::wstring& new_p = rec.result_path;
+        if (old_p.empty() || new_p.empty()) {
+            continue;
+        }
+        const DWORD attrs =
+            ::GetFileAttributesW(FileSystemUtils::ToExtendedLengthPath(new_p).c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            continue;
+        }
+        const bool case_only =
+            (::CompareStringOrdinal(
+                 old_p.c_str(), static_cast<int>(old_p.size()),
+                 new_p.c_str(), static_cast<int>(new_p.size()),
+                 TRUE) == CSTR_EQUAL);
+        if (!case_only &&
+            !old_p.starts_with(L"\\\\") &&
+            old_p.size() >= 3 && std::iswalpha(old_p[0]) != 0 && old_p[1] == L':') {
+            const wchar_t old_root[4] = {
+                static_cast<wchar_t>(::towupper(old_p[0])), L':', L'\\', L'\0'};
+            if (::GetDriveTypeW(old_root) != DRIVE_REMOTE) {
+                const DWORD old_attrs =
+                    ::GetFileAttributesW(FileSystemUtils::ToExtendedLengthPath(old_p).c_str());
+                if (old_attrs != INVALID_FILE_ATTRIBUTES) {
+                    continue;
+                }
+            }
+        }
+        events::ShellPathMovedPair pair{};
+        pair.old_path = old_p;
+        pair.new_path = new_p;
+        pair.is_directory = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        ev.pairs.push_back(std::move(pair));
+    }
+    if (!ev.pairs.empty()) {
+        event_bus->PostToMainThread(std::move(ev));
+    }
+}
+
 [[nodiscard]] uint64_t GetCurrentSystemFileTime100ns() noexcept {
     FILETIME ft{};
     ::GetSystemTimeAsFileTime(&ft);
@@ -1489,6 +1537,9 @@ void FileOperationEngine::MoveItemsAsync(
                 if (cookie != 0) {
                     (void)file_op->Unadvise(cookie);
                 }
+                if (!sink->pair_records.empty()) {
+                    PostFolderRenamedOrMovedEvents(event_bus_, sink->pair_records);
+                }
                 outcome.created_or_affected_paths = std::move(sink->created_paths);
                 if (record_undo && !sink->pair_records.empty()) {
                     for (auto& rec : sink->pair_records) {
@@ -1670,6 +1721,9 @@ void FileOperationEngine::RenameItemAsync(
             if (sink) {
                 if (cookie != 0) {
                     (void)file_op->Unadvise(cookie);
+                }
+                if (!sink->pair_records.empty()) {
+                    PostFolderRenamedOrMovedEvents(event_bus_, sink->pair_records);
                 }
                 outcome.created_or_affected_paths = std::move(sink->created_paths);
                 if (record_undo && !sink->pair_records.empty()) {
@@ -3480,6 +3534,7 @@ void FileOperationEngine::UndoLastAsync(HWND owner_hwnd, OperationCallback on_co
                         (void)file_op->Unadvise(cookie);
                     }
                     if (!sink->pair_records.empty()) {
+                        PostFolderRenamedOrMovedEvents(event_bus_, sink->pair_records);
                         if (tx.kind == UndoTransactionKind::Rename) {
                             outcome.created_or_affected_paths = std::move(sink->created_paths);
                         } else {
@@ -3963,6 +4018,8 @@ void FileOperationEngine::RedoLastAsync(HWND owner_hwnd, OperationCallback on_co
                                     rec.result_path = it->second;
                                 }
                             }
+                        } else if (tx.kind == UndoTransactionKind::Move || tx.kind == UndoTransactionKind::Rename) {
+                            PostFolderRenamedOrMovedEvents(event_bus_, sink->pair_records);
                         }
                     }
                     sink->Release();

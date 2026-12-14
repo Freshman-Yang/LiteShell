@@ -93,6 +93,13 @@ public:
         std::string_view item_id,
         std::wstring_view new_display_name);
 
+    // Relocates a broken Start Menu or Taskbar pinned item to a new existing target path,
+    // deduplicating against existing pins and rebaking the 256px cached icon.
+    [[nodiscard]] std::optional<core::PinnedAppItem> RelocatePinnedItem(
+        events::PinTargetArea area,
+        std::string_view item_id,
+        std::wstring_view new_target_path);
+
     // Drag-and-drop reorder within Start Menu 6x6 grid, Taskbar, or Quick Access.
     bool ReorderPinnedItem(
         events::PinTargetArea area,
@@ -108,6 +115,21 @@ public:
         size_t insert_index,
         std::wstring_view custom_display_name = {});
 
+    // Synchronizes Quick Access, Start Menu, and Taskbar entries when folders or files
+    // are renamed or moved (single batched read/save per operation).
+    bool SyncPathsRenamedOrMoved(
+        const std::vector<events::ShellPathMovedPair>& pairs);
+
+    bool SyncFolderRenamedOrMoved(
+        std::wstring_view old_path,
+        std::wstring_view new_path);
+
+    // Lazily heals a broken Quick Access folder path via NTFS/ReFS FileId right before opening,
+    // and backfills missing FileId metadata for existing pinned folders on first open.
+    // Returns the resolved target path (or the original path if unchanged / not a Quick Access item).
+    [[nodiscard]] std::wstring ResolveQuickAccessTargetForOpen(
+        std::wstring_view target_path);
+
     // Toggle "Run as administrator" flag on a Start Menu or Taskbar pinned item.
     bool SetPinnedItemRunAsAdmin(
         events::PinTargetArea area,
@@ -116,6 +138,13 @@ public:
 
     // Launches a decoupled PinnedAppItem via ProcessLauncher or FileManager navigation event.
     bool LaunchPinnedItem(const core::PinnedAppItem& item, bool force_admin = false);
+
+    // Checks local Win32/folder targets off the UI thread before launching; if missing, opens
+    // a unified Unpin / Relocate / Keep self-healing dialog on the main thread for Start Menu or Taskbar.
+    void LaunchPinnedItemWithSelfHealing(
+        events::PinTargetArea area,
+        const core::PinnedAppItem& item,
+        bool force_admin = false);
 
     // ------------------------------------------------------------------------
     // On-Demand Texture Loading & Icon Cache Pre-Baking
@@ -152,6 +181,11 @@ private:
     void RemoveOrphanedIconCacheIfUnused(
         const core::PinnedConfig& cfg,
         std::string_view removed_id);
+    void ScheduleBackfillQuickAccessFileIdAsync(std::wstring norm_dir_path);
+    void ShowMissingPinnedTargetSelfHealingDialog(
+        events::PinTargetArea area,
+        const core::PinnedAppItem& item,
+        bool force_admin);
     void BroadcastPinnedChanged(uint32_t area_mask);
 
     core::ConfigCenter* config_center_{nullptr};
@@ -162,12 +196,17 @@ private:
 
     EventBus::ScopedSubscription mutation_sub_;
     EventBus::ScopedSubscription config_reload_sub_;
+    EventBus::ScopedSubscription folder_moved_sub_;
 
     struct AsyncLifetime {
         std::atomic<bool> alive{true};
     };
     std::shared_ptr<AsyncLifetime> async_lifetime_;
 
+    std::mutex file_id_backfill_mutex_;
+    std::unordered_set<uint64_t> file_id_backfill_attempted_hashes_;
+
+    bool missing_target_dialog_open_{false};
     std::atomic<bool> initialized_{false};
 };
 

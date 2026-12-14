@@ -146,6 +146,7 @@ public:
 
     void ClearFailedFileCache() noexcept;
     void InvalidateKey(uint64_t key_hash) noexcept;
+    void InvalidateBySourcePath(const std::filesystem::path& source_path) noexcept;
 
     ID2D1Bitmap1* RequestFileTextureAsync(
         const std::filesystem::path& file_path,

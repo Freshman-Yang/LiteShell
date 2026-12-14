@@ -1109,6 +1109,65 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
 
                 if ((event_id & SHCNE_UPDATEIMAGE) != 0) {
                     ctx->global_update = true;
+                } else if ((event_id & (SHCNE_RENAMEFOLDER | SHCNE_RENAMEITEM)) != 0 &&
+                           ppidl != nullptr && ppidl[0] != nullptr && ppidl[1] != nullptr) {
+                    wchar_t old_buf[1024]{};
+                    wchar_t new_buf[1024]{};
+                    if (::SHGetPathFromIDListEx(ppidl[0], old_buf, 1024, GPFIDL_DEFAULT) != FALSE &&
+                        ::SHGetPathFromIDListEx(ppidl[1], new_buf, 1024, GPFIDL_DEFAULT) != FALSE &&
+                        old_buf[0] != L'\0' && new_buf[0] != L'\0') {
+                        std::wstring old_path(old_buf);
+                        std::wstring new_path(new_buf);
+                        const bool is_folder_event = (event_id & SHCNE_RENAMEFOLDER) != 0;
+                        bool resolved_is_dir = is_folder_event;
+                        bool should_emit = true;
+                        auto is_local_non_remote = [](const std::wstring& p) noexcept -> bool {
+                            if (p.starts_with(L"\\\\") || p.size() < 3 ||
+                                std::iswalpha(p[0]) == 0 || p[1] != L':') {
+                                return false;
+                            }
+                            const wchar_t root[4] = {
+                                static_cast<wchar_t>(::towupper(p[0])), L':', L'\\', L'\0'};
+                            return ::GetDriveTypeW(root) != DRIVE_REMOTE;
+                        };
+                        // Discard stale delayed SHCNE_RENAME* notifications (e.g., arriving after a rapid Ctrl+Z undo)
+                        // for local non-remote drives without touching remote/UNC shares.
+                        if (is_local_non_remote(new_path)) {
+                            const DWORD new_attrs = ::GetFileAttributesW(
+                                FileSystemUtils::ToExtendedLengthPath(new_path).c_str());
+                            if (new_attrs == INVALID_FILE_ATTRIBUTES ||
+                                (is_folder_event && (new_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)) {
+                                should_emit = false;
+                            } else {
+                                resolved_is_dir = (new_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                                const bool case_only_rename =
+                                    (::CompareStringOrdinal(
+                                         old_path.c_str(), static_cast<int>(old_path.size()),
+                                         new_path.c_str(), static_cast<int>(new_path.size()),
+                                         TRUE) == CSTR_EQUAL);
+                                if (!case_only_rename && is_local_non_remote(old_path)) {
+                                    const DWORD old_attrs = ::GetFileAttributesW(
+                                        FileSystemUtils::ToExtendedLengthPath(old_path).c_str());
+                                    if (old_attrs != INVALID_FILE_ATTRIBUTES) {
+                                        should_emit = false;
+                                    }
+                                }
+                            }
+                        }
+                        if (should_emit &&
+                            ctx->pipeline != nullptr &&
+                            !ctx->pipeline->shell_notify_stop_.load(std::memory_order_acquire) &&
+                            ctx->pipeline->event_bus_ != nullptr) {
+                            events::ShellPathsRenamedOrMovedEvent ev{};
+                            ev.pairs.push_back(events::ShellPathMovedPair{
+                                old_path,
+                                new_path,
+                                resolved_is_dir});
+                            ctx->pipeline->event_bus_->PostToMainThread(std::move(ev));
+                        }
+                        add_path(std::move(old_path));
+                        add_path(std::move(new_path));
+                    }
                 } else if (ppidl != nullptr && ppidl[0] != nullptr) {
                     wchar_t path_buf[MAX_PATH]{};
                     if (::SHGetPathFromIDListEx(ppidl[0], path_buf, MAX_PATH, GPFIDL_DEFAULT) != FALSE &&
@@ -1251,6 +1310,7 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
             msg_hwnd,
             SHCNRF_ShellLevel | SHCNRF_NewDelivery,
             SHCNE_UPDATEITEM | SHCNE_UPDATEDIR | SHCNE_ATTRIBUTES | SHCNE_UPDATEIMAGE |
+                SHCNE_RENAMEFOLDER | SHCNE_RENAMEITEM |
                 SHCNE_DRIVEADD | SHCNE_DRIVEREMOVED | SHCNE_MEDIAINSERTED | SHCNE_MEDIAREMOVED,
             kMsgShellChange,
             1,

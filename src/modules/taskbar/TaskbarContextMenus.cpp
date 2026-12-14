@@ -1445,7 +1445,8 @@ void TaskbarContextMenus::ShowAppGroupMenu(
             core::FluentIconGlyph::ArrowRight,
             [this, group]() { LaunchGroupInstance(group, false); });
 
-        if (!group.is_uwp && !is_inproc_file_manager && !is_inproc_settings) {
+        if (!group.is_uwp && !is_inproc_file_manager && !is_inproc_settings &&
+            group.pinned_item.type != "folder") {
             add_item(
                 SelectZhEn(L"以管理员身份运行", L"Run as administrator"),
                 core::FluentIconGlyph::ShieldAdmin,
@@ -2332,7 +2333,10 @@ void TaskbarContextMenus::LaunchGroupInstance(const TaskbarAppGroup& group, bool
             os::ProcessLauncher::LaunchAsync(std::move(req));
             return;
         }
-        ctx_.pinnedMgr->LaunchPinnedItem(group.pinned_item, as_admin);
+        ctx_.pinnedMgr->LaunchPinnedItemWithSelfHealing(
+            events::PinTargetArea::Taskbar,
+            group.pinned_item,
+            as_admin);
         return;
     }
 

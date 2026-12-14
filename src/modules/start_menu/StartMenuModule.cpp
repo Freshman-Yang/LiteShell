@@ -209,14 +209,6 @@ struct AsyncModuleLifetime {
            target[1] == L':' && (target[2] == L'\\' || target[2] == L'/');
 }
 
-[[nodiscard]] bool IsStrictLocalDrivePath(std::wstring_view target) noexcept {
-    if (!IsDriveLetterPath(target)) {
-        return false;
-    }
-    const auto remote_info = shell_view::IconExtractionPipeline::AnalyzePathRemoteCharacteristics(target);
-    return !remote_info.is_remote;
-}
-
 [[nodiscard]] bool IsSynthesizedTouchMouseMessage() noexcept {
     constexpr LPARAM kMipfMask = static_cast<LPARAM>(0xFFFFFF00ULL);
     constexpr LPARAM kMipfFromTouchOrPen = static_cast<LPARAM>(0xFF515700ULL);
@@ -1806,126 +1798,10 @@ private:
         }
 
         CloseStartMenu(true, false, true);
-
-        const std::shared_ptr<AsyncModuleLifetime> lifetime = async_lifetime_;
-        core::PinnedAppItem item_copy = item;
-        shell_view::PinnedItemsManager* pinned_mgr = ctx_.pinnedMgr;
-        core::EventBus* bus = ctx_.eventBus;
-
-        auto launch_or_heal_fn = [this, lifetime, item_copy = std::move(item_copy), force_admin, pinned_mgr, bus]() {
-            if (lifetime == nullptr || !lifetime->alive.load(std::memory_order_acquire)) {
-                return;
-            }
-
-            const os::LaunchTargetKind kind = os::ParseLaunchTargetKind(item_copy.type);
-            const std::wstring expanded = os::ProcessLauncher::ExpandEnvStrings(item_copy.target);
-            const bool is_local_checkable =
-                (kind == os::LaunchTargetKind::Win32App || kind == os::LaunchTargetKind::FolderPath) &&
-                IsStrictLocalDrivePath(expanded);
-
-            if (is_local_checkable && !os::ProcessLauncher::TargetExists(item_copy.target, kind)) {
-                if (bus != nullptr && !bus->IsMainThread()) {
-                    bus->PostCallbackToMainThread([this, lifetime, item_copy, force_admin]() {
-                        if (lifetime != nullptr && lifetime->alive.load(std::memory_order_acquire)) {
-                            HandleMissingPinnedTargetSelfHealing(item_copy, force_admin);
-                        }
-                    });
-                } else {
-                    HandleMissingPinnedTargetSelfHealing(item_copy, force_admin);
-                }
-                return;
-            }
-
-            (void)pinned_mgr->LaunchPinnedItem(item_copy, force_admin);
-        };
-
-        if (ctx_.threadPool != nullptr && ctx_.threadPool->IsRunning()) {
-            ctx_.threadPool->SubmitMta(std::move(launch_or_heal_fn));
-        } else {
-            launch_or_heal_fn();
-        }
-    }
-
-    void HandleMissingPinnedTargetSelfHealing(const core::PinnedAppItem& item, bool force_admin) {
-        ScopedPopupFocusGuard guard(popup_focus_guard_depth_);
-
-        const bool is_en = (I18n::GetLanguage() == Language::EnUS);
-        ui::MessageDialogRequest dlg{};
-        dlg.owner_hwnd = IsVisible() ? GetHwnd() : nullptr;
-        dlg.tone = ui::MessageDialogTone::Warning;
-        dlg.title = is_en ? L"Target Not Found" : std::wstring(ZhUiC(L"找不到目标项目"));
-        dlg.message = is_en
-            ? L"The target file for this pinned shortcut could not be found. It may have been moved, renamed, or uninstalled."
-            : std::wstring(ZhUiC(L"无法找到该固定快捷方式指向的目标文件，该项目可能已被移动、重命名或卸载。"));
-        dlg.detail_box = item.target;
-        dlg.detail_monospace = true;
-        dlg.buttons = {
-            {IDYES, is_en ? L"Unpin" : std::wstring(ZhUiC(L"取消固定")), ui::MessageDialogButtonStyle::Primary},
-            {IDNO, is_en ? L"Browse..." : std::wstring(ZhUiC(L"重新定位...")), ui::MessageDialogButtonStyle::Secondary},
-            {IDCANCEL, is_en ? L"Keep" : std::wstring(ZhUiC(L"保留")), ui::MessageDialogButtonStyle::Secondary},
-        };
-        dlg.default_button_id = IDYES;
-        dlg.cancel_button_id = IDCANCEL;
-
-        const int choice = ui::MessageDialogWindow::ShowModal(dlg).button_id;
-
-        if (choice == IDYES) {
-            if (ctx_.pinnedMgr != nullptr) {
-                (void)ctx_.pinnedMgr->UnpinItem(
-                    events::PinTargetArea::StartMenu,
-                    os::FileSystemUtils::Utf8ToWide(item.id));
-            }
-            return;
-        }
-
-        if (choice == IDNO) {
-            wchar_t file_buf[MAX_PATH * 2]{};
-            OPENFILENAMEW ofn{};
-            ofn.lStructSize = sizeof(ofn);
-            ofn.hwndOwner = IsVisible() ? GetHwnd() : nullptr;
-            ofn.lpstrFile = file_buf;
-            ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
-            const Language cur_lang = I18n::GetLanguage();
-            ofn.lpstrFilter = (cur_lang == Language::EnUS)
-                                  ? L"Applications (*.exe)\0*.exe\0All Files (*.*)\0*.*\0"
-                                  : ((cur_lang == Language::ZhTW)
-                                         ? L"應用程式 (*.exe)\0*.exe\0所有檔案 (*.*)\0*.*\0"
-                                         : L"应用程序 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0");
-            ofn.nFilterIndex = 1;
-            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
-
-            if (::GetOpenFileNameW(&ofn) != FALSE && file_buf[0] != L'\0') {
-                RelocatePinnedItemTarget(item.id, file_buf, force_admin);
-            }
-        }
-    }
-
-    void RelocatePinnedItemTarget(
-        std::string_view item_id,
-        std::wstring_view new_target_path,
-        bool force_admin) {
-        if (ctx_.configCenter == nullptr || ctx_.pinnedMgr == nullptr) {
-            return;
-        }
-
-        core::PinnedConfig cfg = ctx_.configCenter->GetPinnedConfig();
-        std::optional<core::PinnedAppItem> updated_item;
-
-        for (auto& entry : cfg.start_menu_items) {
-            if (entry.id == item_id) {
-                entry.target = std::wstring(new_target_path);
-                entry.working_dir = os::ProcessLauncher::ResolveWorkingDirectory(new_target_path, L"");
-                updated_item = entry;
-                break;
-            }
-        }
-
-        if (updated_item.has_value() && ctx_.configCenter->SavePinnedConfig(cfg)) {
-            ctx_.pinnedMgr->EnsureMissingIconCachesBakedAsync();
-            RefreshAllPinStates(true);
-            CloseStartMenu(true, false, true);
-            (void)ctx_.pinnedMgr->LaunchPinnedItem(*updated_item, force_admin);
-        }
+        ctx_.pinnedMgr->LaunchPinnedItemWithSelfHealing(
+            events::PinTargetArea::StartMenu,
+            item,
+            force_admin);
     }
 
     // ------------------------------------------------------------------------

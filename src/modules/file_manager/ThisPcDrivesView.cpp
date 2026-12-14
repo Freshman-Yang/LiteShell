@@ -2821,8 +2821,12 @@ void ThisPcDrivesView::OnKeyDown(ui::KeyEvent& event) {
     if (ctrl && !alt && !shift && event.virtual_key == 'V') {
         if (HasExpandedQuickFolders() && selected_quick_folder_index_.has_value() &&
             *selected_quick_folder_index_ < quick_folders_.size()) {
+            std::wstring raw_qa_path = quick_folders_[*selected_quick_folder_index_].target_path;
+            if (pinned_mgr_ != nullptr && !raw_qa_path.empty()) {
+                raw_qa_path = pinned_mgr_->ResolveQuickAccessTargetForOpen(raw_qa_path);
+            }
             const std::wstring target_dir = NavigationSidebarView::ResolveEffectiveQuickAccessFolderPath(
-                quick_folders_[*selected_quick_folder_index_].target_path, desktop_model_);
+                raw_qa_path, desktop_model_);
             if (!target_dir.empty() && file_op_engine_ != nullptr &&
                 shell_view::FileOperationEngine::CanPasteFilesFromClipboard()) {
                 const HWND hwnd = (GetHost() != nullptr) ? GetHost()->GetHwnd() : nullptr;
@@ -3581,8 +3585,12 @@ void ThisPcDrivesView::OpenPropertiesForSelectionOrThisPc() {
                           : nullptr;
     if (HasExpandedQuickFolders() && selected_quick_folder_index_.has_value() &&
         *selected_quick_folder_index_ < quick_folders_.size()) {
+        std::wstring raw_qa_path = quick_folders_[*selected_quick_folder_index_].target_path;
+        if (pinned_mgr_ != nullptr && !raw_qa_path.empty()) {
+            raw_qa_path = pinned_mgr_->ResolveQuickAccessTargetForOpen(raw_qa_path);
+        }
         const std::wstring effective_folder = NavigationSidebarView::ResolveEffectiveQuickAccessFolderPath(
-            quick_folders_[*selected_quick_folder_index_].target_path, desktop_model_);
+            raw_qa_path, desktop_model_);
         if (!effective_folder.empty()) {
             if (file_op_engine_ != nullptr) {
                 file_op_engine_->ShowNativePropertiesDialogAsync({effective_folder}, hwnd);

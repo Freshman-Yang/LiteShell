@@ -2338,6 +2338,8 @@ bool ConfigCenter::ParsePinnedTomlFile(
                         qa.id = ReadStringField(*item_tbl, "id", "", issue);
                         qa.name = ReadWideStringField(*item_tbl, "name", {}, issue);
                         qa.target_path = ReadWideStringField(*item_tbl, "target_path", {}, issue);
+                        qa.volume_serial = ReadStringField(*item_tbl, "volume_serial", "", issue);
+                        qa.file_id = ReadStringField(*item_tbl, "file_id", "", issue);
                         if (qa.id.empty() && !qa.target_path.empty()) {
                             qa.id = ComputeShortHashId(qa.target_path);
                         }
@@ -2829,25 +2831,44 @@ bool ConfigCenter::SaveThemeConfig(const ThemeConfig& new_theme, bool notify_lis
 }
 
 bool ConfigCenter::SavePinnedConfig(const PinnedConfig& new_pinned) {
-    uint32_t affected_mask = 0;
-    {
-        std::unique_lock<std::shared_mutex> lock(data_mutex_);
-        if (new_pinned.start_menu_items != pinned_config_.start_menu_items) {
-            affected_mask |= static_cast<uint32_t>(events::PinTargetArea::StartMenu);
+    auto quick_access_visibly_changed = [](const std::vector<QuickAccessItem>& a,
+                                           const std::vector<QuickAccessItem>& b) noexcept -> bool {
+        if (a.size() != b.size()) {
+            return true;
         }
-        if (new_pinned.taskbar_items != pinned_config_.taskbar_items) {
-            affected_mask |= static_cast<uint32_t>(events::PinTargetArea::Taskbar);
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i].id != b[i].id ||
+                a[i].name != b[i].name ||
+                a[i].target_path != b[i].target_path) {
+                return true;
+            }
         }
-        if (new_pinned.quick_access_items != pinned_config_.quick_access_items) {
-            affected_mask |= static_cast<uint32_t>(events::PinTargetArea::QuickAccess);
-        }
-        pinned_config_ = new_pinned;
-    }
+        return false;
+    };
 
-    const std::string serialized = SerializePinnedConfigToToml(new_pinned);
-    BeginSelfWrite(ConfigReloadDomain::Pinned);
-    const bool ok = FileSystemUtils::WriteTextFileAtomic(GetPinnedTomlPath(), serialized);
-    EndSelfWrite(ConfigReloadDomain::Pinned);
+    uint32_t affected_mask = 0;
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> save_lock(pinned_save_mutex_);
+        const std::string serialized = SerializePinnedConfigToToml(new_pinned);
+        BeginSelfWrite(ConfigReloadDomain::Pinned);
+        ok = FileSystemUtils::WriteTextFileAtomic(GetPinnedTomlPath(), serialized);
+        EndSelfWrite(ConfigReloadDomain::Pinned);
+
+        if (ok) {
+            std::unique_lock<std::shared_mutex> lock(data_mutex_);
+            if (new_pinned.start_menu_items != pinned_config_.start_menu_items) {
+                affected_mask |= static_cast<uint32_t>(events::PinTargetArea::StartMenu);
+            }
+            if (new_pinned.taskbar_items != pinned_config_.taskbar_items) {
+                affected_mask |= static_cast<uint32_t>(events::PinTargetArea::Taskbar);
+            }
+            if (quick_access_visibly_changed(new_pinned.quick_access_items, pinned_config_.quick_access_items)) {
+                affected_mask |= static_cast<uint32_t>(events::PinTargetArea::QuickAccess);
+            }
+            pinned_config_ = new_pinned;
+        }
+    }
 
     if (ok && affected_mask != 0 && event_bus_ != nullptr) {
         events::PinnedItemsChangedEvent evt{affected_mask};
@@ -3517,8 +3538,13 @@ std::string ConfigCenter::SerializePinnedConfigToToml(const PinnedConfig& cfg) {
         out += std::format(
             "name = \"{}\"\n", EscapeTomlString(FileSystemUtils::WideToUtf8(qa.name)));
         out += std::format(
-            "target_path = \"{}\"\n\n",
+            "target_path = \"{}\"\n",
             EscapeTomlString(FileSystemUtils::WideToUtf8(qa.target_path)));
+        if (!qa.volume_serial.empty() && !qa.file_id.empty()) {
+            out += std::format("volume_serial = \"{}\"\n", EscapeTomlString(qa.volume_serial));
+            out += std::format("file_id = \"{}\"\n", EscapeTomlString(qa.file_id));
+        }
+        out += "\n";
     }
 
     return out;

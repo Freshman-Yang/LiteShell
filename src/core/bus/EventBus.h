@@ -475,6 +475,16 @@ struct ShellDriveLabelChangedEvent {
     std::wstring new_label;   // Committed raw volume label (empty = default display name)
 };
 
+struct ShellPathMovedPair {
+    std::wstring old_path;
+    std::wstring new_path;
+    bool is_directory = true;
+};
+
+struct ShellPathsRenamedOrMovedEvent {
+    std::vector<ShellPathMovedPair> pairs;
+};
+
 // ----------------------------------------------------------------------------
 // 10. Shell Settings, Uninstall Confirmation & Controlled Host Exit Requests
 // ----------------------------------------------------------------------------

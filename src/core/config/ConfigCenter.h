@@ -472,6 +472,8 @@ struct QuickAccessItem {
     std::string id;
     std::wstring name;
     std::wstring target_path;
+    std::string volume_serial; // Optional 16-char lowercase hex NTFS/ReFS VolumeSerialNumber
+    std::string file_id;       // Optional 32-char lowercase hex 128-bit FILE_ID_INFO.FileId
 
     bool operator==(const QuickAccessItem&) const noexcept = default;
 };
@@ -722,6 +724,7 @@ private:
     ReloadCallback reload_callback_;
 
     mutable std::mutex self_write_mutex_;
+    mutable std::mutex pinned_save_mutex_;
     std::array<uint64_t, 4> last_self_write_tick_ms_{0, 0, 0, 0};
     std::array<uint32_t, 4> in_flight_self_writes_{0, 0, 0, 0};
 

@@ -249,6 +249,66 @@ bool WindowTracker::Initialize(
                     ReloadPinnedItems();
                 }
             });
+
+        paths_moved_sub_ = ctx_.eventBus->SubscribeScoped<events::ShellPathsRenamedOrMovedEvent>(
+            [this](const events::ShellPathsRenamedOrMovedEvent& ev) {
+                if (ev.pairs.empty() || tracked_windows_.empty()) {
+                    return;
+                }
+                auto norm_path = [](std::wstring_view raw) -> std::wstring {
+                    std::wstring out = os::FileSystemUtils::StripExtendedLengthPrefix(raw);
+                    for (wchar_t& ch : out) {
+                        if (ch == L'/') {
+                            ch = L'\\';
+                        }
+                    }
+                    while (out.size() > 3 && out.back() == L'\\') {
+                        out.pop_back();
+                    }
+                    return out;
+                };
+                bool any_updated = false;
+                for (auto& [hwnd, inst] : tracked_windows_) {
+                    (void)hwnd;
+                    if (inst.exe_path.empty()) {
+                        continue;
+                    }
+                    const std::wstring cur = norm_path(inst.exe_path);
+                    for (const auto& pair : ev.pairs) {
+                        if (pair.old_path.empty() || pair.new_path.empty()) {
+                            continue;
+                        }
+                        const std::wstring old_n = norm_path(pair.old_path);
+                        const std::wstring new_n = norm_path(pair.new_path);
+                        if (old_n.empty() || new_n.empty() || old_n == new_n) {
+                            continue;
+                        }
+                        if (cur.size() == old_n.size() &&
+                            ::CompareStringOrdinal(
+                                cur.c_str(), static_cast<int>(cur.size()),
+                                old_n.c_str(), static_cast<int>(old_n.size()),
+                                TRUE) == CSTR_EQUAL) {
+                            inst.exe_path = new_n;
+                            any_updated = true;
+                            break;
+                        }
+                        if (pair.is_directory && cur.size() > old_n.size() &&
+                            (old_n.back() == L'\\' || cur[old_n.size()] == L'\\') &&
+                            ::CompareStringOrdinal(
+                                cur.c_str(), static_cast<int>(old_n.size()),
+                                old_n.c_str(), static_cast<int>(old_n.size()),
+                                TRUE) == CSTR_EQUAL) {
+                            inst.exe_path = new_n + cur.substr(old_n.size());
+                            any_updated = true;
+                            break;
+                        }
+                    }
+                }
+                if (any_updated) {
+                    RebuildGroups();
+                    NotifyGroupsChanged();
+                }
+            });
     }
 
     ReloadPinnedItems();
@@ -259,6 +319,7 @@ bool WindowTracker::Initialize(
 void WindowTracker::Shutdown() noexcept {
     show_desktop_sub_.Reset();
     pinned_changed_sub_.Reset();
+    paths_moved_sub_.Reset();
     virtual_desktop_mgr_.Reset();
     vdm_unavailable_ = false;
     in_move_size_ = false;

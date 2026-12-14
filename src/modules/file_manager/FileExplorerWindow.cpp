@@ -2347,27 +2347,32 @@ void FileExplorerWindow::HandleNavigationRequest(
     if (target_path.empty()) {
         return;
     }
+    std::wstring resolved_path = target_path;
+    if (shell_view::PinnedItemsManager* pinned_mgr =
+            host_ctx_.contextMenuHost ? host_ctx_.contextMenuHost->GetPinnedManager() : nullptr) {
+        resolved_path = pinned_mgr->ResolveQuickAccessTargetForOpen(resolved_path);
+    }
     address_submit_token_.fetch_add(1, std::memory_order_acq_rel);
     if (disposition == SidebarOpenDisposition::NewWindow) {
         if (on_open_new_window_) {
-            on_open_new_window_(target_path, std::nullopt);
+            on_open_new_window_(resolved_path, std::nullopt);
             return;
         }
     }
     if (disposition == SidebarOpenDisposition::NewForegroundTab) {
         if (tab_bar_) {
-            tab_bar_->AddNewTab(target_path, true);
+            tab_bar_->AddNewTab(resolved_path, true);
             return;
         }
     }
     if (disposition == SidebarOpenDisposition::NewBackgroundTab) {
         if (tab_bar_) {
-            tab_bar_->AddNewTab(target_path, false);
+            tab_bar_->AddNewTab(resolved_path, false);
             return;
         }
     }
     if (tab_bar_) {
-        tab_bar_->NavigateActiveTabTo(target_path);
+        tab_bar_->NavigateActiveTabTo(resolved_path);
     }
 }
 

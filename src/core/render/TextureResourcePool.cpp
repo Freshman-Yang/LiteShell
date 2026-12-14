@@ -1145,6 +1145,68 @@ void TextureResourcePool::InvalidateKey(uint64_t key_hash) noexcept {
     }
 }
 
+void TextureResourcePool::InvalidateBySourcePath(const std::filesystem::path& source_path) noexcept {
+    if (source_path.empty()) {
+        return;
+    }
+    std::wstring target = source_path.lexically_normal().wstring();
+    auto matches_path = [&target](const std::filesystem::path& candidate) noexcept -> bool {
+        if (candidate.empty()) {
+            return false;
+        }
+        const std::wstring norm = candidate.lexically_normal().wstring();
+        return norm.size() == target.size() &&
+               ::CompareStringOrdinal(
+                   norm.c_str(), static_cast<int>(norm.size()),
+                   target.c_str(), static_cast<int>(target.size()),
+                   TRUE) == CSTR_EQUAL;
+    };
+
+    std::vector<uint64_t> evicted_keys;
+    {
+        std::unique_lock lock(pool_mutex_);
+        for (auto it = pinned_pool_.begin(); it != pinned_pool_.end();) {
+            if (matches_path(it->second.source_path)) {
+                evicted_keys.push_back(it->first);
+                pinned_total_bytes_ = (pinned_total_bytes_ >= it->second.byte_size)
+                                          ? (pinned_total_bytes_ - it->second.byte_size)
+                                          : 0;
+                it = pinned_pool_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = dynamic_pool_.begin(); it != dynamic_pool_.end();) {
+            if (matches_path(it->second.source_path)) {
+                evicted_keys.push_back(it->first);
+                dynamic_total_bytes_ = (dynamic_total_bytes_ >= it->second.byte_size)
+                                           ? (dynamic_total_bytes_ - it->second.byte_size)
+                                           : 0;
+                lru_order_.erase(it->second.lru_iterator);
+                it = dynamic_pool_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    {
+        std::lock_guard lock(in_flight_mutex_);
+        for (uint64_t k : evicted_keys) {
+            in_flight_requests_.erase(k);
+            failed_file_keys_.erase(k);
+        }
+        for (auto it = in_flight_requests_.begin(); it != in_flight_requests_.end();) {
+            if (matches_path(it->second.source_path)) {
+                failed_file_keys_.erase(it->first);
+                it = in_flight_requests_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+}
+
 bool TextureResourcePool::UnpinTexture(uint64_t key_hash, bool move_to_dynamic) {
     {
         std::lock_guard lock(in_flight_mutex_);
