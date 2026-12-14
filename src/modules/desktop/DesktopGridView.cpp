@@ -349,17 +349,11 @@ DesktopGridView::DesktopGridView(
             return ResolveAdjacentRenameTarget(cur_path, delta);
         });
 
-    rename_controller_->SetOnCommitRename(
-        [this](const shell_view::InlineRenameTarget& target, const std::wstring& new_raw_name) -> bool {
-            // Migrate coordinate key in DesktopStateStore immediately so the renamed icon
-            // keeps its exact (col, row) cell without jumping to top-left!
-            if (state_store_ != nullptr && ctx_.desktopModel != nullptr) {
-                const bool is_pub = ctx_.desktopModel->IsPathUnderPublicDesktop(target.full_path_or_id);
-                (void)state_store_->MigrateItemKeyOnRename(is_pub, target.raw_file_name, new_raw_name);
-            }
-            // Return false to let FileOperationEngine execute the actual IFileOperation rename
-            return false;
-        });
+    // Do NOT optimistically migrate DesktopStateStore coordinates before IFileOperation succeeds:
+    // if the rename fails (e.g., folder in use) or is cancelled, an unrolled migration orphans the
+    // original item and leaves its old cell claimed by the failed target name. Instead, both
+    // ReadDirectoryChangesW (FILE_ACTION_RENAMED_*) and FileOperationEngine::RenameItemAsync
+    // emit DesktopChangeKind::ItemRenamed after the rename commits, migrating in-place before Reconcile.
 
     rename_controller_->SetOnIllegalCharWarning(
         [this](const RectF& edit_bounds, std::wstring_view warning_msg) {

@@ -9,6 +9,7 @@
 #include <commctrl.h>
 #include <propkey.h>
 #include <shellapi.h>
+#include <sherrors.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <winioctl.h>
@@ -800,6 +801,29 @@ void RestoreAttributesOnReparseNodeOnly(
 }
 
 // Progress sink capturing actual post-operation paths (e.g. "- 副本" collision-renamed paths)
+[[nodiscard]] bool IsFileOpItemCommitted(HRESULT hr) noexcept {
+    if (FAILED(hr) || hr == S_FALSE) {
+        return false;
+    }
+    switch (hr) {
+        case COPYENGINE_S_NOT_HANDLED:
+        case COPYENGINE_S_USER_RETRY:
+        case COPYENGINE_S_USER_IGNORED:
+        case COPYENGINE_S_DONT_PROCESS_CHILDREN:
+        case COPYENGINE_S_ALREADY_DONE:
+        case COPYENGINE_S_PENDING:
+        case COPYENGINE_S_CLOSE_PROGRAM:
+        case COPYENGINE_S_PROGRESS_PAUSE:
+            return false;
+        default:
+            return true;
+    }
+}
+
+[[nodiscard]] bool IsFileOpMergeOrReplaceCommit(HRESULT hr) noexcept {
+    return hr == COPYENGINE_S_MERGE || hr == COPYENGINE_S_YES;
+}
+
 class FileOpSink final : public IFileOperationProgressSink {
 public:
     FileOpSink() = default;
@@ -839,17 +863,22 @@ public:
         LPCWSTR pszNewName,
         HRESULT hrRename,
         IShellItem* psiNewlyCreated) override {
-        if (SUCCEEDED(hrRename)) {
-            const std::wstring src = GetShellItemFileSystemPath(psiItem);
-            std::wstring dst = GetShellItemFileSystemPath(psiNewlyCreated);
-            if (dst.empty() && !src.empty() && pszNewName != nullptr) {
-                dst = (std::filesystem::path(src).parent_path() / pszNewName).wstring();
-            }
-            if (!dst.empty()) {
-                created_paths.push_back(dst);
-                pair_records.push_back(FileOpPairRecord{src, dst, std::nullopt});
-            }
+        if (!IsFileOpItemCommitted(hrRename)) {
+            any_item_failed_or_skipped = true;
+            return S_OK;
         }
+        const std::wstring src = GetShellItemFileSystemPath(psiItem);
+        std::wstring dst = GetShellItemFileSystemPath(psiNewlyCreated);
+        if (dst.empty() && IsFileOpMergeOrReplaceCommit(hrRename) &&
+            !src.empty() && pszNewName != nullptr && pszNewName[0] != L'\0') {
+            dst = (std::filesystem::path(src).parent_path() / pszNewName).wstring();
+        }
+        if (dst.empty()) {
+            any_item_failed_or_skipped = true;
+            return S_OK;
+        }
+        created_paths.push_back(dst);
+        pair_records.push_back(FileOpPairRecord{src, dst, std::nullopt});
         return S_OK;
     }
 
@@ -862,22 +891,26 @@ public:
         LPCWSTR pszNewName,
         HRESULT hrMove,
         IShellItem* psiNewlyCreated) override {
-        if (SUCCEEDED(hrMove)) {
-            const std::wstring src = GetShellItemFileSystemPath(psiItem);
-            std::wstring dst = GetShellItemFileSystemPath(psiNewlyCreated);
-            if (dst.empty()) {
-                const std::wstring folder = GetShellItemFileSystemPath(psiDestinationFolder);
-                if (!folder.empty() && pszNewName != nullptr && pszNewName[0] != L'\0') {
-                    dst = (std::filesystem::path(folder) / pszNewName).wstring();
-                } else if (!folder.empty() && !src.empty()) {
-                    dst = (std::filesystem::path(folder) / std::filesystem::path(src).filename()).wstring();
-                }
-            }
-            if (!dst.empty()) {
-                created_paths.push_back(dst);
-                pair_records.push_back(FileOpPairRecord{src, dst, std::nullopt});
+        if (!IsFileOpItemCommitted(hrMove)) {
+            any_item_failed_or_skipped = true;
+            return S_OK;
+        }
+        const std::wstring src = GetShellItemFileSystemPath(psiItem);
+        std::wstring dst = GetShellItemFileSystemPath(psiNewlyCreated);
+        if (dst.empty() && IsFileOpMergeOrReplaceCommit(hrMove)) {
+            const std::wstring folder = GetShellItemFileSystemPath(psiDestinationFolder);
+            if (!folder.empty() && pszNewName != nullptr && pszNewName[0] != L'\0') {
+                dst = (std::filesystem::path(folder) / pszNewName).wstring();
+            } else if (!folder.empty() && !src.empty()) {
+                dst = (std::filesystem::path(folder) / std::filesystem::path(src).filename()).wstring();
             }
         }
+        if (dst.empty()) {
+            any_item_failed_or_skipped = true;
+            return S_OK;
+        }
+        created_paths.push_back(dst);
+        pair_records.push_back(FileOpPairRecord{src, dst, std::nullopt});
         return S_OK;
     }
 
@@ -890,22 +923,26 @@ public:
         LPCWSTR pszNewName,
         HRESULT hrCopy,
         IShellItem* psiNewlyCreated) override {
-        if (SUCCEEDED(hrCopy)) {
-            const std::wstring src = GetShellItemFileSystemPath(psiItem);
-            std::wstring dst = GetShellItemFileSystemPath(psiNewlyCreated);
-            if (dst.empty()) {
-                const std::wstring folder = GetShellItemFileSystemPath(psiDestinationFolder);
-                if (!folder.empty() && pszNewName != nullptr && pszNewName[0] != L'\0') {
-                    dst = (std::filesystem::path(folder) / pszNewName).wstring();
-                } else if (!folder.empty() && !src.empty()) {
-                    dst = (std::filesystem::path(folder) / std::filesystem::path(src).filename()).wstring();
-                }
-            }
-            if (!dst.empty()) {
-                created_paths.push_back(dst);
-                pair_records.push_back(FileOpPairRecord{src, dst, std::nullopt});
+        if (!IsFileOpItemCommitted(hrCopy)) {
+            any_item_failed_or_skipped = true;
+            return S_OK;
+        }
+        const std::wstring src = GetShellItemFileSystemPath(psiItem);
+        std::wstring dst = GetShellItemFileSystemPath(psiNewlyCreated);
+        if (dst.empty() && IsFileOpMergeOrReplaceCommit(hrCopy)) {
+            const std::wstring folder = GetShellItemFileSystemPath(psiDestinationFolder);
+            if (!folder.empty() && pszNewName != nullptr && pszNewName[0] != L'\0') {
+                dst = (std::filesystem::path(folder) / pszNewName).wstring();
+            } else if (!folder.empty() && !src.empty()) {
+                dst = (std::filesystem::path(folder) / std::filesystem::path(src).filename()).wstring();
             }
         }
+        if (dst.empty()) {
+            any_item_failed_or_skipped = true;
+            return S_OK;
+        }
+        created_paths.push_back(dst);
+        pair_records.push_back(FileOpPairRecord{src, dst, std::nullopt});
         return S_OK;
     }
 
@@ -916,13 +953,15 @@ public:
         IShellItem* psiItem,
         HRESULT hrDelete,
         IShellItem* psiNewlyCreated) override {
-        if (SUCCEEDED(hrDelete)) {
-            const std::wstring src = GetShellItemFileSystemPath(psiItem);
-            const std::wstring recycled = GetShellItemFileSystemPath(psiNewlyCreated);
-            if (!src.empty()) {
-                created_paths.push_back(src);
-                pair_records.push_back(FileOpPairRecord{src, recycled, std::nullopt});
-            }
+        if (!IsFileOpItemCommitted(hrDelete)) {
+            any_item_failed_or_skipped = true;
+            return S_OK;
+        }
+        const std::wstring src = GetShellItemFileSystemPath(psiItem);
+        const std::wstring recycled = GetShellItemFileSystemPath(psiNewlyCreated);
+        if (!src.empty()) {
+            created_paths.push_back(src);
+            pair_records.push_back(FileOpPairRecord{src, recycled, std::nullopt});
         }
         return S_OK;
     }
@@ -937,22 +976,26 @@ public:
         DWORD dwFileAttributes,
         HRESULT hrNew,
         IShellItem* psiNewItem) override {
-        if (SUCCEEDED(hrNew)) {
-            std::wstring dst = GetShellItemFileSystemPath(psiNewItem);
-            if (dst.empty()) {
-                const std::wstring folder = GetShellItemFileSystemPath(psiDestinationFolder);
-                if (!folder.empty() && pszNewName != nullptr) {
-                    dst = (std::filesystem::path(folder) / pszNewName).wstring();
-                }
-            }
-            if (!dst.empty()) {
-                created_paths.push_back(dst);
-                FileOpPairRecord rec{};
-                rec.result_path = dst;
-                rec.is_directory = (dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                pair_records.push_back(std::move(rec));
+        if (!IsFileOpItemCommitted(hrNew)) {
+            any_item_failed_or_skipped = true;
+            return S_OK;
+        }
+        std::wstring dst = GetShellItemFileSystemPath(psiNewItem);
+        if (dst.empty()) {
+            const std::wstring folder = GetShellItemFileSystemPath(psiDestinationFolder);
+            if (!folder.empty() && pszNewName != nullptr && pszNewName[0] != L'\0') {
+                dst = (std::filesystem::path(folder) / pszNewName).wstring();
             }
         }
+        if (dst.empty()) {
+            any_item_failed_or_skipped = true;
+            return S_OK;
+        }
+        created_paths.push_back(dst);
+        FileOpPairRecord rec{};
+        rec.result_path = dst;
+        rec.is_directory = (dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        pair_records.push_back(std::move(rec));
         return S_OK;
     }
 
@@ -963,6 +1006,7 @@ public:
 
     std::vector<std::wstring> created_paths;
     std::vector<FileOpPairRecord> pair_records;
+    bool any_item_failed_or_skipped = false;
 
 private:
     ~FileOpSink() = default;
@@ -1328,7 +1372,8 @@ void FileOperationEngine::CopyItemsAsync(
                 BOOL aborted = FALSE;
                 (void)file_op->GetAnyOperationsAborted(&aborted);
                 outcome.any_aborted = (aborted != FALSE);
-                outcome.succeeded = SUCCEEDED(outcome.hr) && !outcome.any_aborted;
+                outcome.succeeded = SUCCEEDED(outcome.hr) && !outcome.any_aborted &&
+                                    (sink == nullptr || !sink->any_item_failed_or_skipped);
             }
 
             if (sink) {
@@ -1436,7 +1481,8 @@ void FileOperationEngine::MoveItemsAsync(
                 BOOL aborted = FALSE;
                 (void)file_op->GetAnyOperationsAborted(&aborted);
                 outcome.any_aborted = (aborted != FALSE);
-                outcome.succeeded = SUCCEEDED(outcome.hr) && !outcome.any_aborted;
+                outcome.succeeded = SUCCEEDED(outcome.hr) && !outcome.any_aborted &&
+                                    (sink == nullptr || !sink->any_item_failed_or_skipped);
             }
 
             if (sink) {
@@ -1614,7 +1660,9 @@ void FileOperationEngine::RenameItemAsync(
                 BOOL aborted = FALSE;
                 (void)file_op->GetAnyOperationsAborted(&aborted);
                 outcome.any_aborted = (aborted != FALSE);
-                outcome.succeeded = SUCCEEDED(outcome.hr) && !outcome.any_aborted;
+                outcome.succeeded = SUCCEEDED(outcome.hr) && !outcome.any_aborted &&
+                                    (sink == nullptr ||
+                                     (!sink->any_item_failed_or_skipped && !sink->pair_records.empty()));
             } else {
                 outcome.hr = hr;
             }
@@ -1640,12 +1688,20 @@ void FileOperationEngine::RenameItemAsync(
                 const std::filesystem::path parent_dir = std::filesystem::path(clean_src).parent_path();
                 if (desktop_model_->IsDesktopFolderPath(parent_dir.wstring())) {
                     const bool is_pub = desktop_model_->IsPathUnderPublicDesktop(clean_src);
+                    std::wstring committed_new_name = new_name;
+                    if (!outcome.created_or_affected_paths.empty()) {
+                        const std::wstring actual_leaf =
+                            std::filesystem::path(outcome.created_or_affected_paths.front()).filename().wstring();
+                        if (!actual_leaf.empty()) {
+                            committed_new_name = actual_leaf;
+                        }
+                    }
                     desktop_model_->RefreshNow(false);
                     if (event_bus_ != nullptr) {
                         events::DesktopNamespaceChangedEvent ev{};
                         ev.kind = events::DesktopChangeKind::ItemRenamed;
                         ev.oldName = old_name;
-                        ev.newName = new_name;
+                        ev.newName = std::move(committed_new_name);
                         ev.isPublicDesktop = is_pub;
                         event_bus_->PostToMainThread(std::move(ev));
                     }
@@ -3368,6 +3424,12 @@ void FileOperationEngine::UndoLastAsync(HWND owner_hwnd, OperationCallback on_co
                 }
                 auto file_op = op_res.Value();
 
+                auto* sink = new (std::nothrow) FileOpSink();
+                DWORD cookie = 0;
+                if (sink) {
+                    (void)file_op->Advise(sink, &cookie);
+                }
+
                 size_t staged = 0;
                 for (const auto& rec : tx.file_records) {
                     if (tx.kind == UndoTransactionKind::Move) {
@@ -3385,7 +3447,6 @@ void FileOperationEngine::UndoLastAsync(HWND owner_hwnd, OperationCallback on_co
                             if (SUCCEEDED(file_op->MoveItem(
                                     cur_item.Get(), orig_folder.Get(), orig_name.c_str(), nullptr))) {
                                 ++staged;
-                                outcome.created_or_affected_paths.push_back(rec.source_path);
                             }
                         }
                     } else if (tx.kind == UndoTransactionKind::Rename) {
@@ -3397,7 +3458,6 @@ void FileOperationEngine::UndoLastAsync(HWND owner_hwnd, OperationCallback on_co
                             cur_item) {
                             if (SUCCEEDED(file_op->RenameItem(cur_item.Get(), orig_name.c_str(), nullptr))) {
                                 ++staged;
-                                outcome.created_or_affected_paths.push_back(rec.source_path);
                             }
                         }
                     }
@@ -3408,7 +3468,28 @@ void FileOperationEngine::UndoLastAsync(HWND owner_hwnd, OperationCallback on_co
                     BOOL aborted = FALSE;
                     (void)file_op->GetAnyOperationsAborted(&aborted);
                     outcome.any_aborted = (aborted != FALSE);
-                    outcome.succeeded = SUCCEEDED(outcome.hr) && !outcome.any_aborted;
+                    outcome.succeeded =
+                        SUCCEEDED(outcome.hr) && !outcome.any_aborted &&
+                        (sink == nullptr ||
+                         (!sink->any_item_failed_or_skipped &&
+                          (tx.kind != UndoTransactionKind::Rename || !sink->pair_records.empty())));
+                }
+
+                if (sink) {
+                    if (cookie != 0) {
+                        (void)file_op->Unadvise(cookie);
+                    }
+                    if (!sink->pair_records.empty()) {
+                        if (tx.kind == UndoTransactionKind::Rename) {
+                            outcome.created_or_affected_paths = std::move(sink->created_paths);
+                        } else {
+                            outcome.created_or_affected_paths.insert(
+                                outcome.created_or_affected_paths.end(),
+                                std::make_move_iterator(sink->created_paths.begin()),
+                                std::make_move_iterator(sink->created_paths.end()));
+                        }
+                    }
+                    sink->Release();
                 }
             }
 
@@ -3443,11 +3524,22 @@ void FileOperationEngine::UndoLastAsync(HWND owner_hwnd, OperationCallback on_co
                         const std::wstring parent_dir =
                             std::filesystem::path(rec.source_path).parent_path().wstring();
                         if (desktop_model_->IsDesktopFolderPath(parent_dir)) {
+                            std::wstring actual_new_name =
+                                std::filesystem::path(rec.source_path).filename().wstring();
+                            if (!outcome.created_or_affected_paths.empty()) {
+                                const std::wstring leaf =
+                                    std::filesystem::path(outcome.created_or_affected_paths.front())
+                                        .filename()
+                                        .wstring();
+                                if (!leaf.empty()) {
+                                    actual_new_name = leaf;
+                                }
+                            }
                             desktop_model_->RefreshNow(false);
                             events::DesktopNamespaceChangedEvent ev{};
                             ev.kind = events::DesktopChangeKind::ItemRenamed;
                             ev.oldName = std::filesystem::path(rec.result_path).filename().wstring();
-                            ev.newName = std::filesystem::path(rec.source_path).filename().wstring();
+                            ev.newName = std::move(actual_new_name);
                             ev.isPublicDesktop = desktop_model_->IsPathUnderPublicDesktop(rec.source_path);
                             event_bus_->PostToMainThread(std::move(ev));
                         } else {
@@ -3738,7 +3830,9 @@ void FileOperationEngine::RedoLastAsync(HWND owner_hwnd, OperationCallback on_co
                 auto file_op = op_res.Value();
 
                 auto* sink =
-                    (tx.kind == UndoTransactionKind::DeleteToRecycleBin)
+                    (tx.kind == UndoTransactionKind::DeleteToRecycleBin ||
+                     tx.kind == UndoTransactionKind::Move ||
+                     tx.kind == UndoTransactionKind::Rename)
                         ? new (std::nothrow) FileOpSink()
                         : nullptr;
                 DWORD cookie = 0;
@@ -3765,7 +3859,6 @@ void FileOperationEngine::RedoLastAsync(HWND owner_hwnd, OperationCallback on_co
                             if (SUCCEEDED(file_op->CopyItem(
                                     src_item.Get(), dst_folder.Get(), dest_name.c_str(), nullptr))) {
                                 ++staged;
-                                outcome.created_or_affected_paths.push_back(rec.result_path);
                             }
                         }
                     } else if (tx.kind == UndoTransactionKind::Move) {
@@ -3783,7 +3876,6 @@ void FileOperationEngine::RedoLastAsync(HWND owner_hwnd, OperationCallback on_co
                             if (SUCCEEDED(file_op->MoveItem(
                                     src_item.Get(), dst_folder.Get(), dest_name.c_str(), nullptr))) {
                                 ++staged;
-                                outcome.created_or_affected_paths.push_back(rec.result_path);
                             }
                         }
                     } else if (tx.kind == UndoTransactionKind::Rename) {
@@ -3795,7 +3887,6 @@ void FileOperationEngine::RedoLastAsync(HWND owner_hwnd, OperationCallback on_co
                             src_item) {
                             if (SUCCEEDED(file_op->RenameItem(src_item.Get(), new_name.c_str(), nullptr))) {
                                 ++staged;
-                                outcome.created_or_affected_paths.push_back(rec.result_path);
                             }
                         }
                     } else if (tx.kind == UndoTransactionKind::DeleteToRecycleBin) {
@@ -3817,7 +3908,6 @@ void FileOperationEngine::RedoLastAsync(HWND owner_hwnd, OperationCallback on_co
                                 src_item) {
                                 if (SUCCEEDED(file_op->DeleteItem(src_item.Get(), nullptr))) {
                                     ++staged;
-                                    outcome.created_or_affected_paths.push_back(rec.source_path);
                                 }
                             }
                         }
@@ -3829,7 +3919,11 @@ void FileOperationEngine::RedoLastAsync(HWND owner_hwnd, OperationCallback on_co
                     BOOL aborted = FALSE;
                     (void)file_op->GetAnyOperationsAborted(&aborted);
                     outcome.any_aborted = (aborted != FALSE);
-                    outcome.succeeded = SUCCEEDED(outcome.hr) && !outcome.any_aborted && reparse_sub_ok;
+                    outcome.succeeded =
+                        SUCCEEDED(outcome.hr) && !outcome.any_aborted && reparse_sub_ok &&
+                        (sink == nullptr ||
+                         (!sink->any_item_failed_or_skipped &&
+                          (tx.kind != UndoTransactionKind::Rename || !sink->pair_records.empty())));
                 } else if (staged == 0) {
                     outcome.succeeded =
                         reparse_sub_ok && !outcome.any_aborted && !outcome.created_or_affected_paths.empty();
@@ -3847,19 +3941,27 @@ void FileOperationEngine::RedoLastAsync(HWND owner_hwnd, OperationCallback on_co
                     if (cookie != 0) {
                         (void)file_op->Unadvise(cookie);
                     }
-                    // Update recycled $R paths on re-delete so subsequent Ctrl+Z finds the new Recycle Bin entry!
-                    if (outcome.succeeded && !sink->pair_records.empty()) {
-                        std::unordered_map<uint64_t, std::wstring> new_recycled_map;
-                        for (const auto& srec : sink->pair_records) {
-                            if (!srec.source_path.empty() && !srec.result_path.empty()) {
-                                new_recycled_map[HashNormalizedPathFnv1a64(srec.source_path)] =
-                                    srec.result_path;
+                    if (!sink->created_paths.empty()) {
+                        outcome.created_or_affected_paths.insert(
+                            outcome.created_or_affected_paths.end(),
+                            std::make_move_iterator(sink->created_paths.begin()),
+                            std::make_move_iterator(sink->created_paths.end()));
+                    }
+                    if (!sink->pair_records.empty()) {
+                        if (tx.kind == UndoTransactionKind::DeleteToRecycleBin && outcome.succeeded) {
+                            // Update recycled $R paths on re-delete so subsequent Ctrl+Z finds the new Recycle Bin entry!
+                            std::unordered_map<uint64_t, std::wstring> new_recycled_map;
+                            for (const auto& srec : sink->pair_records) {
+                                if (!srec.source_path.empty() && !srec.result_path.empty()) {
+                                    new_recycled_map[HashNormalizedPathFnv1a64(srec.source_path)] =
+                                        srec.result_path;
+                                }
                             }
-                        }
-                        for (auto& rec : tx.file_records) {
-                            const auto it = new_recycled_map.find(HashNormalizedPathFnv1a64(rec.source_path));
-                            if (it != new_recycled_map.end()) {
-                                rec.result_path = it->second;
+                            for (auto& rec : tx.file_records) {
+                                const auto it = new_recycled_map.find(HashNormalizedPathFnv1a64(rec.source_path));
+                                if (it != new_recycled_map.end()) {
+                                    rec.result_path = it->second;
+                                }
                             }
                         }
                     }
@@ -3876,11 +3978,22 @@ void FileOperationEngine::RedoLastAsync(HWND owner_hwnd, OperationCallback on_co
                         const std::wstring parent_dir =
                             std::filesystem::path(rec.source_path).parent_path().wstring();
                         if (desktop_model_->IsDesktopFolderPath(parent_dir)) {
+                            std::wstring actual_new_name =
+                                std::filesystem::path(rec.result_path).filename().wstring();
+                            if (!outcome.created_or_affected_paths.empty()) {
+                                const std::wstring leaf =
+                                    std::filesystem::path(outcome.created_or_affected_paths.front())
+                                        .filename()
+                                        .wstring();
+                                if (!leaf.empty()) {
+                                    actual_new_name = leaf;
+                                }
+                            }
                             desktop_model_->RefreshNow(false);
                             events::DesktopNamespaceChangedEvent ev{};
                             ev.kind = events::DesktopChangeKind::ItemRenamed;
                             ev.oldName = std::filesystem::path(rec.source_path).filename().wstring();
-                            ev.newName = std::filesystem::path(rec.result_path).filename().wstring();
+                            ev.newName = std::move(actual_new_name);
                             ev.isPublicDesktop = desktop_model_->IsPathUnderPublicDesktop(rec.source_path);
                             event_bus_->PostToMainThread(std::move(ev));
                         } else {
