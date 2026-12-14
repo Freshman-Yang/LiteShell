@@ -30,6 +30,11 @@ struct SidebarEntry {
     bool has_chevron = false;
     bool is_expanded = false;
     bool is_loading = false;
+    bool is_hidden = false;
+    bool needs_subfolder_probe = false;
+    uint64_t parent_tree_key = 0;
+    uint64_t parent_request_gen = 0;
+    size_t child_index_in_parent = 0;
     std::string pinned_id;           // Non-empty for QuickAccessFolder from pinned.toml
     std::wstring display_name;
     std::wstring target_path;
@@ -97,6 +102,13 @@ public:
     // Rebuilds visible entries immediately from the in-memory drive label cache (zero disk I/O).
     void RefreshDriveLabelsFromCache() { RebuildVisibleEntries(); }
 
+    // Synchronizes a directory's known subfolder existence from an already-enumerated main view snapshot
+    // (zero extra I/O; refreshes expanded sidebar nodes on watcher updates).
+    void SyncDirectoryHasSubfolders(
+        std::wstring_view folder_path,
+        bool has_subfolders,
+        bool is_watcher_update);
+
     // Begins F2 inline rename if a Drive or TreeDirectory is active.
     bool BeginInlineRenameActiveItem();
 
@@ -136,9 +148,18 @@ public:
     void OnKeyDown(ui::KeyEvent& event) override;
 
 private:
+    enum class SubfolderProbeState : uint8_t {
+        Unknown = 0,
+        HasSubfolders = 1,
+        NoSubfolders = 2,
+    };
+
     struct TreeChildFolder {
         std::wstring name;
         std::wstring full_path;
+        SubfolderProbeState probe_state = SubfolderProbeState::Unknown;
+        bool is_hidden = false;
+        bool skip_auto_probe = false;
     };
 
     struct TreeNodeState {
@@ -146,6 +167,8 @@ private:
         bool is_expanded = false;
         bool is_loading = false;
         bool children_loaded = false;
+        SubfolderProbeState probe_state = SubfolderProbeState::Unknown;
+        bool probe_stale = false;
         uint64_t request_gen = 0;
         std::vector<TreeChildFolder> children;
     };
@@ -165,6 +188,11 @@ private:
     void ToggleEntryExpanded(size_t entry_index);
     void SetTreeNodeExpanded(const std::wstring& folder_path, bool expanded);
     void RequestTreeSubfoldersAsync(const std::wstring& folder_path, bool force_reload = false);
+    void RequestDriveRootProbesAsync(bool force_reprobe = false);
+    void ScheduleVisibleSubfolderProbes();
+    [[nodiscard]] static bool ResolveHasChevron(
+        const TreeNodeState* node,
+        SubfolderProbeState child_hint = SubfolderProbeState::Unknown) noexcept;
     void PruneRemovedDriveTreeNodes(DWORD present_drive_mask);
     void RefreshParentTreeNodeOfPath(std::wstring_view child_path);
 
@@ -195,6 +223,11 @@ private:
 
     bool quick_access_expanded_ = true;
     bool this_pc_expanded_ = true;
+    bool has_any_unprobed_entries_ = false;
+    uint64_t drive_probe_gen_ = 0;
+    uint64_t visible_probe_gen_ = 0;
+    size_t active_visible_probe_batches_ = 0;
+    std::unordered_set<uint64_t> in_flight_visible_probes_;
     std::unordered_map<uint64_t, TreeNodeState> tree_nodes_;
 
     std::vector<SidebarEntry> entries_;

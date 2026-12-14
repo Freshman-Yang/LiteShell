@@ -28,6 +28,101 @@ namespace {
 
 constexpr size_t kMaxSidebarSubfoldersPerNode = 2048;
 constexpr uint64_t kSidebarSubfolderScanTimeoutMs = 2500;
+constexpr size_t kSidebarInlineProbeMaxCount = 48;
+constexpr uint64_t kSidebarInlineProbeBudgetMs = 80;
+constexpr size_t kMaxVisibleProbeBatchSize = 64;
+constexpr size_t kMaxConcurrentVisibleProbes = 96;
+constexpr uint64_t kSidebarVisibleProbeTimeoutMs = 1500;
+constexpr size_t kMaxProbeEntriesPerChild = 4096;
+constexpr DWORD kFileAttributeRecallOnOpen = 0x00040000u;
+
+enum class ProbeResult : uint8_t {
+    Cancelled = 0,
+    HasSubfolders = 1,
+    NoSubfolders = 2,
+    Indeterminate = 3,
+};
+
+[[nodiscard]] bool ShouldAutoProbeChildSubfolders(std::wstring_view norm_dir) noexcept {
+    // Avoid stalling on UNC shares, mapped network drives, or optical drives.
+    if (norm_dir.size() >= 2 && norm_dir[0] == L'\\' && norm_dir[1] == L'\\') {
+        return false;
+    }
+    if (norm_dir.size() >= 2 && norm_dir[1] == L':') {
+        const wchar_t root[4] = {
+            static_cast<wchar_t>(std::towupper(norm_dir[0])),
+            L':',
+            L'\\',
+            L'\0'};
+        const UINT dtype = ::GetDriveTypeW(root);
+        return dtype != DRIVE_REMOTE && dtype != DRIVE_CDROM;
+    }
+    return false;
+}
+
+// Probes whether a directory contains at least one visible subfolder matching current view filters.
+[[nodiscard]] ProbeResult ProbeFolderHasVisibleSubfolder(
+    const std::wstring& norm_dir,
+    bool show_hidden,
+    bool show_super_hidden,
+    const std::shared_ptr<std::atomic<bool>>& alive) {
+    if (norm_dir.empty()) {
+        return ProbeResult::NoSubfolders;
+    }
+    if (alive && !alive->load(std::memory_order_acquire)) {
+        return ProbeResult::Cancelled;
+    }
+
+    std::wstring ext_dir = os::FileSystemUtils::ToExtendedLengthPath(norm_dir);
+    if (!ext_dir.empty() && ext_dir.back() != L'\\') {
+        ext_dir.push_back(L'\\');
+    }
+    const std::wstring pattern = ext_dir + L"*";
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = ::FindFirstFileExW(
+        pattern.c_str(),
+        FindExInfoBasic,
+        &fd,
+        FindExSearchLimitToDirectories,
+        nullptr,
+        FIND_FIRST_EX_LARGE_FETCH);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        return ProbeResult::NoSubfolders;
+    }
+
+    size_t inspected = 0;
+    ProbeResult result = ProbeResult::NoSubfolders;
+    do {
+        if (alive && !alive->load(std::memory_order_acquire)) {
+            result = ProbeResult::Cancelled;
+            break;
+        }
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            const std::wstring_view name(fd.cFileName);
+            if (name != L"." && name != L"..") {
+                bool visible = true;
+                if (shell_view::DesktopNamespaceModel::IsSuperHiddenFile(name, fd.dwFileAttributes)) {
+                    visible = show_super_hidden;
+                } else if ((fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0 && !show_hidden) {
+                    visible = false;
+                }
+                if (visible) {
+                    result = ProbeResult::HasSubfolders;
+                    break;
+                }
+            }
+        }
+        if (++inspected >= kMaxProbeEntriesPerChild) {
+            // Directory has too many non-folder entries before any subfolder; stay conservative.
+            result = ProbeResult::Indeterminate;
+            break;
+        }
+    } while (::FindNextFileW(hFind, &fd) != FALSE);
+
+    ::FindClose(hFind);
+    return result;
+}
 
 [[nodiscard]] bool IsSystemDriveLetter(wchar_t drive_letter) noexcept {
     const wchar_t upper = static_cast<wchar_t>(::towupper(drive_letter));
@@ -292,11 +387,39 @@ void NavigationSidebarView::Initialize(
                 if (!alive || !alive->load(std::memory_order_acquire)) {
                     return;
                 }
-                for (const auto& [key, node] : tree_nodes_) {
+                ++drive_probe_gen_;
+                ++visible_probe_gen_;
+                in_flight_visible_probes_.clear();
+                active_visible_probe_batches_ = 0;
+                bool any_non_auto_reset = false;
+                std::vector<std::wstring> expanded_paths;
+                expanded_paths.reserve(tree_nodes_.size());
+                for (auto& [key, node] : tree_nodes_) {
                     (void)key;
                     if (node.is_expanded && !node.path.empty()) {
-                        RequestTreeSubfoldersAsync(node.path, true);
+                        expanded_paths.push_back(node.path);
+                    } else {
+                        node.children_loaded = false;
+                        node.children.clear();
+                        if (!ShouldAutoProbeChildSubfolders(node.path)) {
+                            if (node.probe_state != SubfolderProbeState::Unknown) {
+                                any_non_auto_reset = true;
+                            }
+                            node.probe_state = SubfolderProbeState::Unknown;
+                            node.probe_stale = false;
+                        } else {
+                            node.probe_stale = true;
+                        }
                     }
+                }
+                if (any_non_auto_reset) {
+                    RebuildVisibleEntries();
+                }
+                for (const auto& path : expanded_paths) {
+                    RequestTreeSubfoldersAsync(path, true);
+                }
+                if (this_pc_expanded_) {
+                    RequestDriveRootProbesAsync(true);
                 }
             });
     }
@@ -308,6 +431,10 @@ void NavigationSidebarView::Shutdown() noexcept {
     if (alive_token_) {
         alive_token_->store(false, std::memory_order_release);
     }
+    ++drive_probe_gen_;
+    ++visible_probe_gen_;
+    in_flight_visible_probes_.clear();
+    active_visible_probe_batches_ = 0;
     pinned_changed_sub_.Reset();
     recycle_bin_sub_.Reset();
     view_options_sub_.Reset();
@@ -322,7 +449,7 @@ void NavigationSidebarView::SetActivePath(std::wstring path) {
 }
 
 void NavigationSidebarView::PruneRemovedDriveTreeNodes(DWORD present_drive_mask) {
-    std::erase_if(tree_nodes_, [present_drive_mask](const auto& kv) {
+    const size_t erased = std::erase_if(tree_nodes_, [present_drive_mask](const auto& kv) {
         const std::wstring& p = kv.second.path;
         if (p.size() >= 2 && p[1] == L':') {
             const wchar_t upper = static_cast<wchar_t>(std::towupper(p[0]));
@@ -333,6 +460,9 @@ void NavigationSidebarView::PruneRemovedDriveTreeNodes(DWORD present_drive_mask)
         }
         return false;
     });
+    if (erased > 0) {
+        ++drive_probe_gen_;
+    }
 }
 
 void NavigationSidebarView::RefreshParentTreeNodeOfPath(std::wstring_view child_path) {
@@ -368,22 +498,126 @@ void NavigationSidebarView::RefreshSidebarEntries() {
             }
         });
 
-    // Re-validate any currently expanded tree nodes in the background
+    // Re-validate any currently expanded tree nodes in the background, and invalidate
+    // collapsed caches (retaining local probe_state with probe_stale=true to avoid flicker,
+    // while immediately resetting non-auto-probed remote/optical nodes to Unknown).
+    ++drive_probe_gen_;
+    ++visible_probe_gen_;
+    in_flight_visible_probes_.clear();
+    active_visible_probe_batches_ = 0;
+    bool any_non_auto_reset = false;
     std::vector<std::wstring> expanded_paths;
     expanded_paths.reserve(tree_nodes_.size());
-    for (const auto& [key, node] : tree_nodes_) {
+    for (auto& [key, node] : tree_nodes_) {
         (void)key;
         if (node.is_expanded && !node.path.empty()) {
             expanded_paths.push_back(node.path);
+        } else {
+            node.children_loaded = false;
+            node.children.clear();
+            if (!ShouldAutoProbeChildSubfolders(node.path)) {
+                if (node.probe_state != SubfolderProbeState::Unknown) {
+                    any_non_auto_reset = true;
+                }
+                node.probe_state = SubfolderProbeState::Unknown;
+                node.probe_stale = false;
+            } else {
+                node.probe_stale = true;
+            }
         }
+    }
+    if (any_non_auto_reset) {
+        RebuildVisibleEntries();
     }
     for (const auto& path : expanded_paths) {
         RequestTreeSubfoldersAsync(path, true);
+    }
+    if (this_pc_expanded_) {
+        RequestDriveRootProbesAsync(true);
+    }
+}
+
+void NavigationSidebarView::SyncDirectoryHasSubfolders(
+    std::wstring_view folder_path,
+    bool has_subfolders,
+    bool is_watcher_update) {
+    if (folder_path.empty()) {
+        return;
+    }
+    const std::wstring norm = NormalizePathForMatch(folder_path);
+    const uint64_t key = ComputeTreeNodeKey(norm);
+    const SubfolderProbeState new_probe =
+        has_subfolders ? SubfolderProbeState::HasSubfolders : SubfolderProbeState::NoSubfolders;
+
+    if (auto it = tree_nodes_.find(key); it != tree_nodes_.end()) {
+        TreeNodeState& node = it->second;
+        if (node.is_expanded) {
+            if (!has_subfolders) {
+                node.children.clear();
+                node.children_loaded = true;
+                node.probe_state = SubfolderProbeState::NoSubfolders;
+                node.probe_stale = false;
+                node.is_expanded = false;
+                node.is_loading = false;
+                ++node.request_gen;
+                RebuildVisibleEntries();
+            } else if (is_watcher_update && !node.path.empty()) {
+                RequestTreeSubfoldersAsync(node.path, true);
+            }
+            return;
+        }
+
+        const bool old_has_chev = ResolveHasChevron(&node);
+        node.path = norm;
+        node.probe_state = new_probe;
+        node.probe_stale = false;
+        if (node.children_loaded && (has_subfolders == node.children.empty())) {
+            node.children_loaded = false;
+            node.children.clear();
+        }
+        const bool new_has_chev = ResolveHasChevron(&node);
+        bool visible_chevron_mismatch = false;
+        for (auto& entry : entries_) {
+            if ((entry.kind == SidebarItemKind::DriveVolume ||
+                 entry.kind == SidebarItemKind::TreeDirectory) &&
+                !entry.target_path.empty() &&
+                ComputeTreeNodeKey(entry.target_path) == key) {
+                if (entry.has_chevron != new_has_chev) {
+                    visible_chevron_mismatch = true;
+                } else {
+                    entry.needs_subfolder_probe = false;
+                }
+            }
+        }
+        if (old_has_chev != new_has_chev || visible_chevron_mismatch) {
+            RebuildVisibleEntries();
+        }
+        return;
+    }
+
+    // Only materialize a TreeNodeState if this directory is currently visible in the sidebar tree.
+    for (auto& entry : entries_) {
+        if ((entry.kind == SidebarItemKind::DriveVolume ||
+             entry.kind == SidebarItemKind::TreeDirectory) &&
+            !entry.target_path.empty() &&
+            ComputeTreeNodeKey(entry.target_path) == key) {
+            TreeNodeState& node = tree_nodes_[key];
+            node.path = norm;
+            node.probe_state = new_probe;
+            node.probe_stale = false;
+            if (entry.has_chevron != has_subfolders) {
+                RebuildVisibleEntries();
+            } else {
+                entry.needs_subfolder_probe = false;
+            }
+            return;
+        }
     }
 }
 
 void NavigationSidebarView::RebuildVisibleEntries() {
     entries_.clear();
+    has_any_unprobed_entries_ = false;
     if (!is_reordering_quick_access_) {
         qa_insert_indicator_index_.reset();
     }
@@ -483,12 +717,10 @@ void NavigationSidebarView::RebuildVisibleEntries() {
                 std::wstring label = DirectoryEnumerator::GetCachedDriveDisplayLabel(letter, dtype);
                 const uint64_t drive_key = ComputeTreeNodeKey(root_path);
                 const auto node_it = tree_nodes_.find(drive_key);
-                const bool drv_expanded = (node_it != tree_nodes_.end() && node_it->second.is_expanded);
-                const bool drv_loading = (node_it != tree_nodes_.end() && node_it->second.is_loading);
-                const bool drv_has_chev =
-                    (node_it == tree_nodes_.end() || !node_it->second.children_loaded)
-                        ? true
-                        : (!node_it->second.children.empty());
+                const TreeNodeState* node_ptr = (node_it != tree_nodes_.end()) ? &node_it->second : nullptr;
+                const bool drv_has_chev = ResolveHasChevron(node_ptr);
+                const bool drv_expanded = drv_has_chev && (node_ptr != nullptr && node_ptr->is_expanded);
+                const bool drv_loading = (node_ptr != nullptr && node_ptr->is_loading);
 
                 SidebarEntry drive_entry{};
                 drive_entry.kind = SidebarItemKind::DriveVolume;
@@ -544,15 +776,26 @@ void NavigationSidebarView::AppendExpandedSubtreeEntries(
         return;
     }
 
-    for (const auto& child : it->second.children) {
+    const bool parent_auto_probe = ShouldAutoProbeChildSubfolders(parent_path);
+    const uint64_t parent_req_gen = it->second.request_gen;
+    for (size_t idx = 0; idx < it->second.children.size(); ++idx) {
+        const auto& child = it->second.children[idx];
         const uint64_t ckey = ComputeTreeNodeKey(child.full_path);
         const auto cit = tree_nodes_.find(ckey);
-        const bool is_exp = (cit != tree_nodes_.end() && cit->second.is_expanded);
-        const bool is_load = (cit != tree_nodes_.end() && cit->second.is_loading);
-        const bool has_chev =
-            (cit == tree_nodes_.end() || !cit->second.children_loaded)
-                ? true
-                : (!cit->second.children.empty());
+        const TreeNodeState* cnode_ptr = (cit != tree_nodes_.end()) ? &cit->second : nullptr;
+        const bool has_chev = ResolveHasChevron(cnode_ptr, child.probe_state);
+        const bool is_exp = has_chev && (cnode_ptr != nullptr && cnode_ptr->is_expanded);
+        const bool is_load = (cnode_ptr != nullptr && cnode_ptr->is_loading);
+        const bool needs_probe =
+            parent_auto_probe &&
+            !child.skip_auto_probe &&
+            child.probe_state == SubfolderProbeState::Unknown &&
+            (cnode_ptr == nullptr ||
+             (!cnode_ptr->children_loaded &&
+              (cnode_ptr->probe_state == SubfolderProbeState::Unknown || cnode_ptr->probe_stale)));
+        if (needs_probe) {
+            has_any_unprobed_entries_ = true;
+        }
 
         SidebarEntry dir_entry{};
         dir_entry.kind = SidebarItemKind::TreeDirectory;
@@ -560,6 +803,11 @@ void NavigationSidebarView::AppendExpandedSubtreeEntries(
         dir_entry.has_chevron = has_chev;
         dir_entry.is_expanded = is_exp;
         dir_entry.is_loading = is_load;
+        dir_entry.is_hidden = child.is_hidden;
+        dir_entry.needs_subfolder_probe = needs_probe;
+        dir_entry.parent_tree_key = pkey;
+        dir_entry.parent_request_gen = parent_req_gen;
+        dir_entry.child_index_in_parent = idx;
         dir_entry.display_name = child.name;
         dir_entry.target_path = child.full_path;
         dir_entry.icon_glyph = is_exp ? FluentIconGlyph::FolderOpen : FluentIconGlyph::Folder;
@@ -572,6 +820,23 @@ void NavigationSidebarView::AppendExpandedSubtreeEntries(
                 max_recursion_guard - 1u);
         }
     }
+}
+
+bool NavigationSidebarView::ResolveHasChevron(
+    const TreeNodeState* node,
+    SubfolderProbeState child_hint) noexcept {
+    if (node != nullptr) {
+        if (node->children_loaded) {
+            return !node->children.empty();
+        }
+        if (node->probe_state != SubfolderProbeState::Unknown) {
+            return node->probe_state == SubfolderProbeState::HasSubfolders;
+        }
+    }
+    if (child_hint != SubfolderProbeState::Unknown) {
+        return child_hint == SubfolderProbeState::HasSubfolders;
+    }
+    return true;
 }
 
 void NavigationSidebarView::ToggleEntryExpanded(size_t entry_index) {
@@ -587,6 +852,9 @@ void NavigationSidebarView::ToggleEntryExpanded(size_t entry_index) {
     if (entry.kind == SidebarItemKind::ThisPcRoot) {
         this_pc_expanded_ = !this_pc_expanded_;
         RebuildVisibleEntries();
+        if (this_pc_expanded_) {
+            RequestDriveRootProbesAsync(false);
+        }
         return;
     }
     if (entry.kind == SidebarItemKind::DriveVolume ||
@@ -594,6 +862,9 @@ void NavigationSidebarView::ToggleEntryExpanded(size_t entry_index) {
         const uint64_t key = ComputeTreeNodeKey(entry.target_path);
         const bool currently_expanded =
             (tree_nodes_.contains(key) && tree_nodes_[key].is_expanded);
+        if (!currently_expanded && !entry.has_chevron) {
+            return;
+        }
         SetTreeNodeExpanded(entry.target_path, !currently_expanded);
     }
 }
@@ -619,11 +890,397 @@ void NavigationSidebarView::SetTreeNodeExpanded(const std::wstring& folder_path,
         return;
     }
 
+    if ((node.children_loaded && node.children.empty()) ||
+        (!node.children_loaded && !node.probe_stale &&
+         node.probe_state == SubfolderProbeState::NoSubfolders)) {
+        const bool was_expanded = node.is_expanded;
+        node.is_expanded = false;
+        node.is_loading = false;
+        if (was_expanded) {
+            RebuildVisibleEntries();
+        }
+        return;
+    }
+
     node.is_expanded = true;
     if (!node.children_loaded) {
         RequestTreeSubfoldersAsync(norm, true);
     }
     RebuildVisibleEntries();
+}
+
+void NavigationSidebarView::RequestDriveRootProbesAsync(bool force_reprobe) {
+    if (thread_pool_ == nullptr || event_bus_ == nullptr) {
+        return;
+    }
+
+    std::vector<std::pair<uint64_t, std::wstring>> targets;
+    const DWORD drive_mask = ::GetLogicalDrives();
+    for (int i = 0; i < 26; ++i) {
+        if ((drive_mask & (1u << i)) == 0) {
+            continue;
+        }
+        const wchar_t letter = static_cast<wchar_t>(L'A' + i);
+        const wchar_t root_path[4] = {letter, L':', L'\\', L'\0'};
+        const UINT dtype = ::GetDriveTypeW(root_path);
+        if (dtype != DRIVE_FIXED && dtype != DRIVE_REMOVABLE && dtype != DRIVE_RAMDISK) {
+            continue;
+        }
+        if (os::DriveStorageUtils::GetDriveBitLockerStatusCached(letter) ==
+            os::DriveBitLockerStatus::Locked) {
+            continue;
+        }
+
+        const uint64_t key = ComputeTreeNodeKey(root_path);
+        if (const auto it = tree_nodes_.find(key); it != tree_nodes_.end()) {
+            if (it->second.is_expanded || it->second.is_loading) {
+                continue;
+            }
+            if (!force_reprobe &&
+                (it->second.children_loaded ||
+                 (it->second.probe_state != SubfolderProbeState::Unknown && !it->second.probe_stale))) {
+                continue;
+            }
+        }
+        targets.emplace_back(key, std::wstring(root_path));
+    }
+
+    if (targets.empty()) {
+        return;
+    }
+
+    bool show_hidden = false;
+    bool show_super_hidden = false;
+    if (config_center_ != nullptr) {
+        const auto cfg = config_center_->GetConfig().file_manager;
+        show_hidden = cfg.show_hidden_files;
+        show_super_hidden = cfg.show_super_hidden_files;
+    }
+
+    const uint64_t probe_gen = ++drive_probe_gen_;
+    const auto alive = alive_token_;
+    core::EventBus* const ev_bus = event_bus_;
+
+    auto worker = [this, alive, ev_bus, probe_gen, show_hidden, show_super_hidden,
+                   targets = std::move(targets)]() {
+        if (!alive || !alive->load(std::memory_order_acquire) || ev_bus == nullptr) {
+            return;
+        }
+
+        os::ScopedThreadErrorMode err_guard{};
+        struct DriveProbeOutcome {
+            uint64_t key = 0;
+            std::wstring path;
+            ProbeResult result = ProbeResult::Cancelled;
+        };
+
+        std::vector<DriveProbeOutcome> outcomes;
+        outcomes.reserve(targets.size());
+        for (const auto& [key, path] : targets) {
+            if (!alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            const ProbeResult probed =
+                ProbeFolderHasVisibleSubfolder(path, show_hidden, show_super_hidden, alive);
+            if (probed == ProbeResult::Cancelled) {
+                return;
+            }
+            outcomes.push_back(DriveProbeOutcome{key, path, probed});
+        }
+
+        if (!alive->load(std::memory_order_acquire) || outcomes.empty()) {
+            return;
+        }
+
+        ev_bus->PostCallbackToMainThread(
+            [this, alive, probe_gen, outcomes = std::move(outcomes)]() {
+                if (!alive || !alive->load(std::memory_order_acquire) || drive_probe_gen_ != probe_gen) {
+                    return;
+                }
+                bool any_changed = false;
+                for (const auto& out : outcomes) {
+                    TreeNodeState& node = tree_nodes_[out.key];
+                    if (node.path.empty()) {
+                        node.path = out.path;
+                    }
+                    if (node.is_expanded || node.is_loading) {
+                        continue;
+                    }
+                    const bool old_chev = ResolveHasChevron(&node);
+                    if (out.result == ProbeResult::Indeterminate) {
+                        if (node.probe_stale) {
+                            node.probe_state = SubfolderProbeState::Unknown;
+                            node.probe_stale = false;
+                        }
+                    } else {
+                        const SubfolderProbeState st =
+                            (out.result == ProbeResult::HasSubfolders)
+                                ? SubfolderProbeState::HasSubfolders
+                                : SubfolderProbeState::NoSubfolders;
+                        node.probe_state = st;
+                        node.probe_stale = false;
+                        if (node.children_loaded &&
+                            ((st == SubfolderProbeState::HasSubfolders) == node.children.empty())) {
+                            node.children_loaded = false;
+                            node.children.clear();
+                        }
+                    }
+                    if (ResolveHasChevron(&node) != old_chev) {
+                        any_changed = true;
+                    }
+                }
+                if (any_changed) {
+                    RebuildVisibleEntries();
+                }
+            });
+    };
+
+    if (thread_pool_->IsRunning()) {
+        thread_pool_->SubmitMta(std::move(worker));
+    } else {
+        worker();
+    }
+}
+
+void NavigationSidebarView::ScheduleVisibleSubfolderProbes() {
+    if (!has_any_unprobed_entries_ ||
+        thread_pool_ == nullptr ||
+        !thread_pool_->IsRunning() ||
+        event_bus_ == nullptr) {
+        return;
+    }
+
+    const RectF local = GetLocalBounds();
+    if (local.Height() <= 1.0f || entries_.empty()) {
+        return;
+    }
+
+    if (active_visible_probe_batches_ > 0 ||
+        in_flight_visible_probes_.size() >= kMaxConcurrentVisibleProbes) {
+        return;
+    }
+
+    struct VisibleProbeTarget {
+        uint64_t parent_key = 0;
+        uint64_t parent_req_gen = 0;
+        size_t child_index = 0;
+        uint64_t child_key = 0;
+        std::wstring child_path;
+    };
+
+    const float overscan = kRowHeightDip * 8.0f;
+    const float min_y = -overscan;
+    const float max_y = local.Height() + overscan;
+    const size_t remaining_capacity =
+        (std::min)(kMaxVisibleProbeBatchSize, kMaxConcurrentVisibleProbes - in_flight_visible_probes_.size());
+
+    std::vector<VisibleProbeTarget> batch;
+    batch.reserve((std::min)(remaining_capacity, size_t{32}));
+
+    for (const auto& entry : entries_) {
+        if (entry.row_rect_local.bottom < min_y) {
+            continue;
+        }
+        if (entry.row_rect_local.top > max_y) {
+            break;
+        }
+        if (!entry.needs_subfolder_probe || entry.target_path.empty()) {
+            continue;
+        }
+        const uint64_t ckey = ComputeTreeNodeKey(entry.target_path);
+        if (in_flight_visible_probes_.contains(ckey)) {
+            continue;
+        }
+        in_flight_visible_probes_.insert(ckey);
+        batch.push_back(VisibleProbeTarget{
+            entry.parent_tree_key,
+            entry.parent_request_gen,
+            entry.child_index_in_parent,
+            ckey,
+            entry.target_path});
+        if (batch.size() >= remaining_capacity) {
+            break;
+        }
+    }
+
+    if (batch.empty()) {
+        return;
+    }
+
+    bool show_hidden = false;
+    bool show_super_hidden = false;
+    if (config_center_ != nullptr) {
+        const auto cfg = config_center_->GetConfig().file_manager;
+        show_hidden = cfg.show_hidden_files;
+        show_super_hidden = cfg.show_super_hidden_files;
+    }
+
+    const uint64_t batch_gen = visible_probe_gen_;
+    const auto alive = alive_token_;
+    core::EventBus* const ev_bus = event_bus_;
+    ++active_visible_probe_batches_;
+
+    thread_pool_->SubmitMta(
+        [this, alive, ev_bus, batch_gen, show_hidden, show_super_hidden,
+         targets = std::move(batch)]() mutable {
+            if (!alive || !alive->load(std::memory_order_acquire) || ev_bus == nullptr) {
+                return;
+            }
+
+            os::ScopedThreadErrorMode err_guard{};
+            const uint64_t start_tick = ::GetTickCount64();
+
+            struct VisibleProbeOutcome {
+                uint64_t parent_key = 0;
+                uint64_t parent_req_gen = 0;
+                size_t child_index = 0;
+                uint64_t child_key = 0;
+                ProbeResult result = ProbeResult::Cancelled;
+            };
+
+            std::vector<uint64_t> submitted_keys;
+            submitted_keys.reserve(targets.size());
+            for (const auto& t : targets) {
+                submitted_keys.push_back(t.child_key);
+            }
+
+            std::vector<VisibleProbeOutcome> outcomes;
+            outcomes.reserve(targets.size());
+            for (const auto& t : targets) {
+                if (!alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                if ((::GetTickCount64() - start_tick) >= kSidebarVisibleProbeTimeoutMs) {
+                    break;
+                }
+                const ProbeResult res = ProbeFolderHasVisibleSubfolder(
+                    t.child_path, show_hidden, show_super_hidden, alive);
+                if (res == ProbeResult::Cancelled) {
+                    return;
+                }
+                outcomes.push_back(VisibleProbeOutcome{
+                    t.parent_key, t.parent_req_gen, t.child_index, t.child_key, res});
+            }
+
+            if (!alive->load(std::memory_order_acquire)) {
+                return;
+            }
+
+            ev_bus->PostCallbackToMainThread(
+                [this, alive, batch_gen, submitted = std::move(submitted_keys),
+                 outcomes = std::move(outcomes)]() {
+                    if (!alive || !alive->load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    if (visible_probe_gen_ != batch_gen) {
+                        return;
+                    }
+                    if (active_visible_probe_batches_ > 0) {
+                        --active_visible_probe_batches_;
+                    }
+                    for (const uint64_t ckey : submitted) {
+                        in_flight_visible_probes_.erase(ckey);
+                    }
+
+                    bool any_chevron_added = false;
+                    bool any_chevron_removed = false;
+                    std::unordered_set<uint64_t> resolved_keys;
+                    std::unordered_set<uint64_t> removed_chevron_keys;
+                    resolved_keys.reserve(outcomes.size());
+
+                    for (const auto& out : outcomes) {
+                        auto pit = tree_nodes_.find(out.parent_key);
+                        if (pit == tree_nodes_.end() ||
+                            pit->second.request_gen != out.parent_req_gen ||
+                            out.child_index >= pit->second.children.size()) {
+                            continue;
+                        }
+                        auto& child = pit->second.children[out.child_index];
+                        if (ComputeTreeNodeKey(child.full_path) != out.child_key) {
+                            continue;
+                        }
+
+                        resolved_keys.insert(out.child_key);
+                        const auto cit = tree_nodes_.find(out.child_key);
+                        const TreeNodeState* cnode_ptr =
+                            (cit != tree_nodes_.end()) ? &cit->second : nullptr;
+                        const bool old_chev = ResolveHasChevron(cnode_ptr, child.probe_state);
+
+                        if (out.result == ProbeResult::Indeterminate) {
+                            child.skip_auto_probe = true;
+                            if (cit != tree_nodes_.end() &&
+                                !cit->second.is_expanded &&
+                                !cit->second.is_loading &&
+                                cit->second.probe_stale) {
+                                cit->second.probe_state = SubfolderProbeState::Unknown;
+                                cit->second.probe_stale = false;
+                            }
+                        } else {
+                            const SubfolderProbeState new_state =
+                                (out.result == ProbeResult::HasSubfolders)
+                                    ? SubfolderProbeState::HasSubfolders
+                                    : SubfolderProbeState::NoSubfolders;
+
+                            child.probe_state = new_state;
+                            if (cit != tree_nodes_.end() &&
+                                !cit->second.is_expanded &&
+                                !cit->second.is_loading) {
+                                cit->second.probe_state = new_state;
+                                cit->second.probe_stale = false;
+                                if (cit->second.children_loaded &&
+                                    ((new_state == SubfolderProbeState::HasSubfolders) ==
+                                     cit->second.children.empty())) {
+                                    cit->second.children_loaded = false;
+                                    cit->second.children.clear();
+                                }
+                            }
+                        }
+
+                        const bool new_chev = ResolveHasChevron(cnode_ptr, child.probe_state);
+                        if (!old_chev && new_chev) {
+                            any_chevron_added = true;
+                        } else if (old_chev && !new_chev) {
+                            any_chevron_removed = true;
+                            removed_chevron_keys.insert(out.child_key);
+                        }
+                    }
+
+                    if (any_chevron_added) {
+                        RebuildVisibleEntries();
+                    } else {
+                        if (!resolved_keys.empty()) {
+                            bool any_remaining = false;
+                            for (auto& entry : entries_) {
+                                if (!entry.needs_subfolder_probe &&
+                                    !(any_chevron_removed &&
+                                      entry.has_chevron &&
+                                      entry.kind == SidebarItemKind::TreeDirectory)) {
+                                    continue;
+                                }
+                                const uint64_t ekey = ComputeTreeNodeKey(entry.target_path);
+                                if (any_chevron_removed && removed_chevron_keys.contains(ekey)) {
+                                    entry.has_chevron = false;
+                                    entry.chevron_rect_local = {};
+                                    entry.needs_subfolder_probe = false;
+                                } else if (entry.needs_subfolder_probe) {
+                                    if (resolved_keys.contains(ekey)) {
+                                        entry.needs_subfolder_probe = false;
+                                    } else {
+                                        any_remaining = true;
+                                    }
+                                }
+                            }
+                            has_any_unprobed_entries_ = any_remaining;
+                            if (any_chevron_removed) {
+                                Invalidate();
+                            }
+                        }
+                        if (has_any_unprobed_entries_) {
+                            ScheduleVisibleSubfolderProbes();
+                        }
+                    }
+                });
+        });
 }
 
 void NavigationSidebarView::RequestTreeSubfoldersAsync(
@@ -710,6 +1367,9 @@ void NavigationSidebarView::RequestTreeSubfoldersAsync(
                 TreeChildFolder item{};
                 item.name = std::wstring(name);
                 item.full_path = std::move(child_full);
+                item.is_hidden = (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0;
+                item.skip_auto_probe =
+                    (fd.dwFileAttributes & (FILE_ATTRIBUTE_OFFLINE | kFileAttributeRecallOnOpen)) != 0;
                 children.push_back(std::move(item));
 
                 if (children.size() >= kMaxSidebarSubfoldersPerNode ||
@@ -728,6 +1388,39 @@ void NavigationSidebarView::RequestTreeSubfoldersAsync(
             return ::StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
         });
 
+        // Fast inline probe for the initial visible slice (capped by count & tight time budget) so
+        // normal folders and the first screen of huge directories render with zero chevron flicker;
+        // any remaining off-screen items stay Unknown and are probed on demand when scrolled into view.
+        if (!children.empty() && ShouldAutoProbeChildSubfolders(norm_dir)) {
+            const uint64_t probe_start = ::GetTickCount64();
+            size_t probed_count = 0;
+            for (auto& item : children) {
+                if (!alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (item.skip_auto_probe) {
+                    continue;
+                }
+                if (probed_count >= kSidebarInlineProbeMaxCount ||
+                    (::GetTickCount64() - probe_start) >= kSidebarInlineProbeBudgetMs) {
+                    break;
+                }
+                ++probed_count;
+                const ProbeResult probed = ProbeFolderHasVisibleSubfolder(
+                    item.full_path, show_hidden, show_super_hidden, alive);
+                if (probed == ProbeResult::Cancelled) {
+                    return;
+                }
+                if (probed == ProbeResult::HasSubfolders) {
+                    item.probe_state = SubfolderProbeState::HasSubfolders;
+                } else if (probed == ProbeResult::NoSubfolders) {
+                    item.probe_state = SubfolderProbeState::NoSubfolders;
+                } else if (probed == ProbeResult::Indeterminate) {
+                    item.skip_auto_probe = true;
+                }
+            }
+        }
+
         ev_bus->PostCallbackToMainThread(
             [this, alive, key, req_gen, norm_dir, fetched = std::move(children)]() mutable {
                 if (!alive || !alive->load(std::memory_order_acquire)) {
@@ -741,6 +1434,38 @@ void NavigationSidebarView::RequestTreeSubfoldersAsync(
                 it->second.is_loading = false;
                 it->second.children_loaded = true;
                 it->second.children = std::move(fetched);
+                it->second.probe_state = it->second.children.empty()
+                    ? SubfolderProbeState::NoSubfolders
+                    : SubfolderProbeState::HasSubfolders;
+                it->second.probe_stale = false;
+                if (it->second.children.empty()) {
+                    it->second.is_expanded = false;
+                }
+
+                for (const auto& child : it->second.children) {
+                    if (child.probe_state == SubfolderProbeState::Unknown && !child.skip_auto_probe) {
+                        continue;
+                    }
+                    const uint64_t ckey = ComputeTreeNodeKey(child.full_path);
+                    if (auto cit = tree_nodes_.find(ckey);
+                        cit != tree_nodes_.end() && !cit->second.is_expanded && !cit->second.is_loading) {
+                        if (child.probe_state == SubfolderProbeState::Unknown) {
+                            if (cit->second.probe_stale) {
+                                cit->second.probe_state = SubfolderProbeState::Unknown;
+                                cit->second.probe_stale = false;
+                            }
+                        } else {
+                            cit->second.probe_state = child.probe_state;
+                            cit->second.probe_stale = false;
+                            if (cit->second.children_loaded &&
+                                ((child.probe_state == SubfolderProbeState::HasSubfolders) ==
+                                 cit->second.children.empty())) {
+                                cit->second.children_loaded = false;
+                                cit->second.children.clear();
+                            }
+                        }
+                    }
+                }
                 RebuildVisibleEntries();
             });
     };
@@ -839,6 +1564,10 @@ void NavigationSidebarView::LayoutEntryRects() {
         v_scrollbar_->Arrange(RectF::FromXYWH(local.Width() - sb_w, 0.0f, sb_w, local.Height()));
         v_scrollbar_->SetVisible(v_scrollbar_->IsScrollable());
         smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_dip_, v_scrollbar_->GetMaxScrollOffset());
+    }
+
+    if (has_any_unprobed_entries_) {
+        ScheduleVisibleSubfolderProbes();
     }
 }
 
@@ -1104,6 +1833,7 @@ bool NavigationSidebarView::HandleHoverDwellTrigger(uint64_t hover_dwell_id) {
         if (entry.kind == SidebarItemKind::ThisPcRoot && !this_pc_expanded_) {
             this_pc_expanded_ = true;
             RebuildVisibleEntries();
+            RequestDriveRootProbesAsync(false);
             return true;
         }
     }
@@ -1232,7 +1962,7 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
             (entry.kind == SidebarItemKind::TreeDirectory &&
              file_op_engine_ != nullptr &&
              file_op_engine_->IsPathInCutGhostState(entry.target_path));
-        const float item_opacity = is_cut_ghost ? 0.50f : 1.0f;
+        const float item_opacity = (is_cut_ghost || entry.is_hidden) ? 0.50f : 1.0f;
 
         if (is_active || is_hov || is_prs) {
             const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
@@ -1577,8 +2307,9 @@ void NavigationSidebarView::OnMouseDoubleClick(ui::MouseEvent& event) {
         return;
     }
     const SidebarEntry& entry = entries_[*hit_idx];
-    // Double-clicking a drive, folder, or This PC label toggles its tree expansion!
-    if ((entry.kind == SidebarItemKind::ThisPcRoot ||
+    // Double-clicking an expandable drive, folder, or This PC label toggles its tree expansion!
+    if (entry.has_chevron &&
+        (entry.kind == SidebarItemKind::ThisPcRoot ||
          entry.kind == SidebarItemKind::DriveVolume ||
          entry.kind == SidebarItemKind::TreeDirectory) &&
         !entry.chevron_rect_local.Contains(event.local_pos_dip)) {
@@ -1901,6 +2632,9 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
                 if (kind == SidebarItemKind::ThisPcRoot) {
                     self->this_pc_expanded_ = !cur_exp;
                     self->RebuildVisibleEntries();
+                    if (self->this_pc_expanded_) {
+                        self->RequestDriveRootProbesAsync(false);
+                    }
                 } else {
                     self->SetTreeNodeExpanded(path, !cur_exp);
                 }
@@ -2012,8 +2746,13 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
                     if (auto locked = weak_self.lock()) {
                         if (res.IsOk() && res.Value().succeeded) {
                             auto* self = static_cast<NavigationSidebarView*>(locked.get());
-                            self->SetTreeNodeExpanded(parent_dir, true);
-                            self->RequestTreeSubfoldersAsync(parent_dir, true);
+                            const std::wstring norm_parent = NormalizePathForMatch(parent_dir);
+                            auto& pnode = self->tree_nodes_[ComputeTreeNodeKey(norm_parent)];
+                            pnode.path = norm_parent;
+                            pnode.children_loaded = false;
+                            pnode.probe_state = SubfolderProbeState::HasSubfolders;
+                            pnode.probe_stale = false;
+                            self->SetTreeNodeExpanded(norm_parent, true);
                         }
                     }
                 });

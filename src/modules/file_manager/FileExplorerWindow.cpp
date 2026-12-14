@@ -758,6 +758,27 @@ bool FileExplorerWindow::InitializeAndShow(
                     file_list_viewport_->RequestFocus();
                 }
             }
+            if (nav_sidebar_ &&
+                !snapshot->is_partial_progressive &&
+                !snapshot->is_search_result &&
+                !snapshot->is_zip_archive_view &&
+                (snapshot->status == EnumerationStatus::Ok ||
+                 snapshot->status == EnumerationStatus::Empty) &&
+                !snapshot->folder_path.empty() &&
+                snapshot->folder_path != shell_view::kVirtualPathDesktop &&
+                !(host_ctx_.desktopModel != nullptr &&
+                  host_ctx_.desktopModel->IsDesktopFolderPath(snapshot->folder_path))) {
+                const bool has_subfolders = std::any_of(
+                    snapshot->entries.begin(),
+                    snapshot->entries.end(),
+                    [](const DirectoryEntry& e) { return e.is_directory && !e.is_virtual_node; });
+                const bool is_real_watcher_update =
+                    snapshot->is_incremental_watcher_update && !snapshot->backing_arena_owner;
+                nav_sidebar_->SyncDirectoryHasSubfolders(
+                    snapshot->folder_path,
+                    has_subfolders,
+                    is_real_watcher_update);
+            }
             SyncCommandBarState();
             RenderFrame();
         });
