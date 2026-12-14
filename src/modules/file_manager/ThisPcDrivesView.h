@@ -28,6 +28,8 @@ enum class DriveBitLockerState : uint8_t {
 struct QuickFolderTileEntry {
     std::wstring display_title;
     std::wstring target_path;
+    std::wstring icon_path;      // Resolved physical path for native shell icon & tooltip
+    std::wstring subtitle_path;  // Parent path when leaf matches title/known name, else full path
     FluentIconGlyph icon_glyph = FluentIconGlyph::Folder;
     ColorRgba icon_color_dark{ColorRgba::FromHex("#4CC2FF")};
     ColorRgba icon_color_light{ColorRgba::FromHex("#0078D4")};
@@ -74,13 +76,13 @@ public:
     using SelectionSummaryCallback = std::function<void(const ViewportSelectionSummary& summary)>;
     using PrepareDriveEjectCallback = std::function<void(wchar_t drive_letter)>;
 
-    inline static constexpr float kSectionHeaderHeightDip = 36.0f;
-    inline static constexpr float kQuickFolderTileWidthDip = 186.0f;
-    inline static constexpr float kQuickFolderTileHeightDip = 52.0f;
+    inline static constexpr float kSectionHeaderHeightDip = 34.0f;
+    inline static constexpr float kQuickFolderTileWidthDip = 232.0f;
+    inline static constexpr float kQuickFolderTileHeightDip = 64.0f;
     inline static constexpr float kTileWidthDip = 276.0f;
     inline static constexpr float kTileHeightDip = 84.0f;
     inline static constexpr float kTileGapDip = 12.0f;
-    inline static constexpr float kContentPaddingDip = 20.0f;
+    inline static constexpr float kContentPaddingDip = 24.0f;
     inline static constexpr float kLowSpaceWarningThreshold = 0.10f; // Free space < 10% -> Danger red
     inline static constexpr uint32_t kDriveSpaceTimeoutMs = 1500;    // Offline network drive guard
 
@@ -253,6 +255,8 @@ private:
     bool show_quick_access_section_ = true;
     bool folders_section_expanded_ = true;
     bool drives_section_expanded_ = true;
+    bool hovered_folders_header_ = false;
+    bool hovered_drives_header_ = false;
     RectF folders_header_rect_doc_{};
     RectF drives_header_rect_doc_{};
 

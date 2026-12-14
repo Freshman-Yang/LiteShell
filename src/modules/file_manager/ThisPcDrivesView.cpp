@@ -559,7 +559,7 @@ void ThisPcDrivesView::PopulateQuickFolders() {
             case FluentIconGlyph::OpticalDisc:
                 return {ColorRgba::FromHex("#4CC2FF"), ColorRgba::FromHex("#0078D4")};
             default:
-                return {ColorRgba::FromHex("#F4B942"), ColorRgba::FromHex("#C98A00")};
+                return {ColorRgba::FromHex("#F5BA45"), ColorRgba::FromHex("#D9961A")};
         }
     };
 
@@ -586,14 +586,79 @@ void ThisPcDrivesView::PopulateQuickFolders() {
 
     quick_folders_.clear();
 
+    auto canonical_known_leaf = [](FluentIconGlyph glyph) -> std::wstring_view {
+        switch (glyph) {
+            case FluentIconGlyph::DesktopMonitor: return L"Desktop";
+            case FluentIconGlyph::Download:       return L"Downloads";
+            case FluentIconGlyph::Document:       return L"Documents";
+            case FluentIconGlyph::Pictures:       return L"Pictures";
+            case FluentIconGlyph::MusicNote:      return L"Music";
+            case FluentIconGlyph::Video:          return L"Videos";
+            default:                              return {};
+        }
+    };
+
+    auto format_subtitle_path = [&](const std::wstring& fs_path,
+                                    const std::wstring& display_title,
+                                    FluentIconGlyph glyph) -> std::wstring {
+        if (fs_path.empty() || StartsWithIgnoreCase(fs_path, L"shell:")) {
+            return {};
+        }
+        std::wstring p = fs_path;
+        for (wchar_t& ch : p) {
+            if (ch == L'/') {
+                ch = L'\\';
+            }
+        }
+        // Trim trailing backslashes while preserving drive root like "C:\\"
+        while (p.size() > 3 && p.back() == L'\\') {
+            p.pop_back();
+        }
+        // Drive root (e.g. "C:\\") has no parent to shorten to
+        if (p.size() <= 3) {
+            return p;
+        }
+        const size_t last_sep = p.find_last_of(L'\\');
+        if (last_sep == std::wstring::npos || last_sep + 1 >= p.size()) {
+            return p;
+        }
+        // Preserve UNC share root "\\\\Server\\Share" (do not truncate to "\\\\Server")
+        if (p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\') {
+            const size_t server_end = p.find(L'\\', 2);
+            if (server_end == std::wstring::npos || last_sep <= server_end) {
+                return p;
+            }
+        }
+
+        const std::wstring_view leaf(p.c_str() + last_sep + 1, p.size() - last_sep - 1);
+        const std::wstring_view known_leaf = canonical_known_leaf(glyph);
+        const bool leaf_matches_title =
+            (!display_title.empty() && EqualsIgnoreCase(leaf, display_title)) ||
+            (!known_leaf.empty() && EqualsIgnoreCase(leaf, known_leaf));
+        if (!leaf_matches_title) {
+            return p;
+        }
+        if (last_sep == 2 && p[1] == L':') {
+            return p.substr(0, 3); // Keep trailing backslash for drive root, e.g. "D:\\"
+        }
+        return p.substr(0, last_sep);
+    };
+
     auto append_path = [&](const std::wstring& path) {
         if (path.empty()) {
             return;
         }
         QuickFolderTileEntry entry{};
         entry.target_path = path;
+        if (EqualsIgnoreCase(path, shell_view::kVirtualPathDesktop)) {
+            std::wstring desktop_fs = query_kf(FOLDERID_Desktop);
+            entry.icon_path = desktop_fs.empty() ? path : std::move(desktop_fs);
+        } else {
+            entry.icon_path = path;
+        }
         entry.display_title = NavigationSidebarView::ResolveQuickAccessDisplayName(path);
         entry.icon_glyph = NavigationSidebarView::ResolveQuickAccessIconGlyph(path);
+        entry.subtitle_path = format_subtitle_path(entry.icon_path, entry.display_title, entry.icon_glyph);
         const auto [dark_col, light_col] = resolve_colors(entry.icon_glyph);
         entry.icon_color_dark = dark_col;
         entry.icon_color_light = light_col;
@@ -1569,36 +1634,38 @@ void ThisPcDrivesView::LayoutDriveCards() {
     }
 
     const float start_x = pad_x;
-    float cur_y = 14.0f;
+    float cur_y = 18.0f;
 
-    // 1. Quick Access Section ("快速访问 (N)")
+    // 1. Quick Access Section ("快速访问")
     if (HasVisibleQuickFolders()) {
-        folders_header_rect_doc_ = RectF::FromXYWH(start_x, cur_y, avail_w, 30.0f);
+        folders_header_rect_doc_ = RectF::FromXYWH(start_x, cur_y, avail_w, 28.0f);
         cur_y += kSectionHeaderHeightDip;
 
         if (folders_section_expanded_) {
+            constexpr float kQfGapXDip = 12.0f;
+            constexpr float kQfGapYDip = 12.0f;
             const float qf_tile_w = (avail_w > 0.0f)
                 ? (std::min)(kQuickFolderTileWidthDip, avail_w)
                 : kQuickFolderTileWidthDip;
             const int32_t qf_cols = (std::max)(
                 1,
-                static_cast<int32_t>((avail_w + 10.0f) / (qf_tile_w + 10.0f)));
+                static_cast<int32_t>((avail_w + kQfGapXDip) / (qf_tile_w + kQfGapXDip)));
             for (size_t i = 0; i < quick_folders_.size(); ++i) {
                 const int32_t col = static_cast<int32_t>(i) % qf_cols;
                 const int32_t row = static_cast<int32_t>(i) / qf_cols;
-                const float x = start_x + static_cast<float>(col) * (qf_tile_w + 10.0f);
-                const float y = cur_y + static_cast<float>(row) * (kQuickFolderTileHeightDip + 10.0f);
+                const float x = start_x + static_cast<float>(col) * (qf_tile_w + kQfGapXDip);
+                const float y = cur_y + static_cast<float>(row) * (kQuickFolderTileHeightDip + kQfGapYDip);
                 quick_folders_[i].card_rect_local =
                     RectF::FromXYWH(x, y, qf_tile_w, kQuickFolderTileHeightDip);
             }
             const int32_t qf_rows =
                 (static_cast<int32_t>(quick_folders_.size()) + qf_cols - 1) / qf_cols;
-            cur_y += static_cast<float>(qf_rows) * (kQuickFolderTileHeightDip + 10.0f) + 10.0f;
+            cur_y += static_cast<float>(qf_rows) * (kQuickFolderTileHeightDip + kQfGapYDip) + 16.0f;
         } else {
             for (auto& qf : quick_folders_) {
                 qf.card_rect_local = {};
             }
-            cur_y += 6.0f;
+            cur_y += 10.0f;
         }
     } else {
         folders_header_rect_doc_ = {};
@@ -1607,8 +1674,8 @@ void ThisPcDrivesView::LayoutDriveCards() {
         }
     }
 
-    // 2. Devices and Drives Section ("设备和驱动器 (N)")
-    drives_header_rect_doc_ = RectF::FromXYWH(start_x, cur_y, avail_w, 30.0f);
+    // 2. Devices and Drives Section ("设备和驱动器")
+    drives_header_rect_doc_ = RectF::FromXYWH(start_x, cur_y, avail_w, 28.0f);
     cur_y += kSectionHeaderHeightDip;
 
     if (drives_section_expanded_) {
@@ -1713,76 +1780,95 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
     const bool is_dark_theme = (txt_pri_col.r > 0.5f);
     const bool pane_focused = IsFocused();
 
+    const ColorRgba accent_col = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+
+    // Unified porcelain-white frosted Fluent 2 card material shared by both Quick Access & Drive cards
     auto resolve_card_fill_brush = [&](bool is_sel, bool is_hov) -> ID2D1Brush* {
         if (is_glass_mode) {
             ColorRgba base = is_dark_theme
-                ? ColorRgba{1.0f, 1.0f, 1.0f, is_hov ? 0.095f : 0.058f}
-                : ColorRgba{1.0f, 1.0f, 1.0f, is_hov ? 0.82f : 0.68f};
+                ? ColorRgba{1.0f, 1.0f, 1.0f, is_hov ? 0.112f : 0.068f}
+                : ColorRgba{1.0f, 1.0f, 1.0f, is_hov ? 0.78f : 0.62f};
             if (is_sel) {
                 if (pane_focused) {
-                    const ColorRgba sel = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
-                    const float mix = is_hov ? 0.24f : 0.18f;
+                    const float mix = is_hov ? 0.20f : 0.14f;
                     base = ColorRgba{
-                        LerpFloat(base.r, sel.r, mix),
-                        LerpFloat(base.g, sel.g, mix),
-                        LerpFloat(base.b, sel.b, mix),
-                        is_dark_theme ? (is_hov ? 0.18f : 0.14f) : (is_hov ? 0.84f : 0.72f),
+                        LerpFloat(base.r, accent_col.r, mix),
+                        LerpFloat(base.g, accent_col.g, mix),
+                        LerpFloat(base.b, accent_col.b, mix),
+                        is_dark_theme ? (is_hov ? 0.20f : 0.16f) : (is_hov ? 0.82f : 0.72f),
                     };
                 } else {
                     const ColorRgba target = is_dark_theme
                         ? ColorRgba{1.0f, 1.0f, 1.0f, 1.0f}
                         : ColorRgba{0.0f, 0.0f, 0.0f, 1.0f};
-                    const float mix = is_hov ? 0.13f : 0.095f;
+                    const float mix = is_hov ? 0.09f : 0.055f;
                     base = ColorRgba{
                         LerpFloat(base.r, target.r, mix),
                         LerpFloat(base.g, target.g, mix),
                         LerpFloat(base.b, target.b, mix),
-                        is_dark_theme ? (is_hov ? 0.145f : 0.115f) : (is_hov ? 0.84f : 0.76f),
+                        is_dark_theme ? (is_hov ? 0.145f : 0.11f) : (is_hov ? 0.78f : 0.68f),
                     };
                 }
             }
             return ctx.brushes->GetOrCreateSolidBrush(base);
         }
 
-        ColorRgba base = surf_pal.address_well;
+        // Opaque Fluent 2 subtle card elevation (never brighter than toolbar_deck in dark mode)
+        ColorRgba base = is_dark_theme
+            ? ColorRgba::FromHex(is_hov ? "#2D2D32" : "#242428")
+            : ColorRgba::FromHex(is_hov ? "#EEF0F4" : "#F7F8FA");
         if (is_sel) {
             if (pane_focused) {
-                const ColorRgba sel = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
-                const float mix = is_hov ? 0.24f : 0.18f;
+                const float mix = is_dark_theme ? (is_hov ? 0.24f : 0.18f) : (is_hov ? 0.17f : 0.12f);
                 base = ColorRgba{
-                    LerpFloat(base.r, sel.r, mix),
-                    LerpFloat(base.g, sel.g, mix),
-                    LerpFloat(base.b, sel.b, mix),
-                    (std::max)(base.a, 0.94f),
+                    LerpFloat(base.r, accent_col.r, mix),
+                    LerpFloat(base.g, accent_col.g, mix),
+                    LerpFloat(base.b, accent_col.b, mix),
+                    1.0f,
                 };
             } else {
-                const ColorRgba target = is_dark_theme
-                    ? ColorRgba{1.0f, 1.0f, 1.0f, 1.0f}
-                    : ColorRgba{0.0f, 0.0f, 0.0f, 1.0f};
-                const float mix = is_hov ? 0.13f : 0.095f;
-                base = ColorRgba{
-                    LerpFloat(base.r, target.r, mix),
-                    LerpFloat(base.g, target.g, mix),
-                    LerpFloat(base.b, target.b, mix),
-                    (std::max)(base.a, 0.94f),
-                };
+                base = is_dark_theme
+                    ? ColorRgba::FromHex(is_hov ? "#343438" : "#2E2E32")
+                    : ColorRgba::FromHex(is_hov ? "#E4E7ED" : "#E9EBF0");
             }
-        } else if (is_hov || !is_dark_theme) {
-            const ColorRgba target = is_dark_theme
-                ? ColorRgba{1.0f, 1.0f, 1.0f, 1.0f}
-                : ColorRgba{0.0f, 0.0f, 0.0f, 1.0f};
-            const float mix = is_dark_theme ? 0.055f : (is_hov ? 0.055f : 0.030f);
-            base = ColorRgba{
-                LerpFloat(base.r, target.r, mix),
-                LerpFloat(base.g, target.g, mix),
-                LerpFloat(base.b, target.b, mix),
-                (std::max)(base.a, 0.94f),
-            };
         }
         return ctx.brushes->GetOrCreateSolidBrush(base);
     };
 
-    auto draw_section_header = [&](const RectF& doc_rc, const std::wstring& title, bool expanded) {
+    // Count viewport-visible cards to stay strictly below Adreno's ~20-curve dynamic VB cliff.
+    size_t visible_qf_count = 0;
+    if (HasExpandedQuickFolders()) {
+        for (const auto& qf : quick_folders_) {
+            const RectF rc = qf.card_rect_local.Offset(0.0f, -scroll_offset_y_dip_);
+            if (!rc.IsEmpty() && rc.bottom >= 0.0f && rc.top <= local_bounds.Height()) {
+                ++visible_qf_count;
+            }
+        }
+    }
+    size_t visible_drive_count = 0;
+    if (drives_section_expanded_) {
+        for (const auto& drv : drives_) {
+            const RectF rc = drv.card_rect_local.Offset(0.0f, -scroll_offset_y_dip_);
+            if (!rc.IsEmpty() && rc.bottom >= 0.0f && rc.top <= local_bounds.Height()) {
+                ++visible_drive_count;
+            }
+        }
+    }
+    const size_t total_visible_cards = visible_qf_count + visible_drive_count;
+    const bool use_rounded_resting_cards = (total_visible_cards <= 16);
+    const bool use_pill_progress_bar =
+        use_rounded_resting_cards && (total_visible_cards + visible_drive_count * 2u <= 18u);
+
+    const ColorRgba section_title_col = is_dark_theme
+        ? ColorRgba::FromHex("#D6D9E2")
+        : ColorRgba::FromHex("#3A3E4A");
+    ID2D1Brush* section_title_brush = ctx.brushes->GetOrCreateSolidBrush(section_title_col);
+
+    auto draw_section_header = [&](const RectF& doc_rc,
+                                   const std::wstring& title,
+                                   size_t item_count,
+                                   bool expanded,
+                                   bool hovered) {
         if (doc_rc.IsEmpty()) {
             return;
         }
@@ -1790,52 +1876,96 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
         if (hdr_rc.bottom < 0.0f || hdr_rc.top > local_bounds.Height()) {
             return;
         }
-        const RectF chev_rc = RectF::FromXYWH(hdr_rc.left, hdr_rc.top + 5.0f, 20.0f, 20.0f);
+
+        const float title_x = hdr_rc.left + 22.0f;
+        const float max_title_w = (std::max)(16.0f, hdr_rc.Width() - 60.0f);
+        auto title_layout = ctx.brushes->GetOrCreateTextLayout(
+            title,
+            TextFormatRole::BodyStrong,
+            max_title_w,
+            hdr_rc.Height(),
+            true);
+
+        float count_x = title_x + 4.0f;
+        if (title_layout) {
+            DWRITE_TEXT_METRICS tm{};
+            if (SUCCEEDED(title_layout->GetMetrics(&tm))) {
+                count_x = title_x + tm.widthIncludingTrailingWhitespace + 7.0f;
+            }
+        }
+
+        const std::wstring count_str = std::to_wstring(item_count);
+        const float max_count_w = (std::max)(12.0f, hdr_rc.right - count_x - 8.0f);
+        auto count_layout = ctx.brushes->GetOrCreateTextLayout(
+            count_str,
+            TextFormatRole::Caption,
+            max_count_w,
+            hdr_rc.Height(),
+            true);
+
+        float content_right = count_x + 12.0f;
+        if (count_layout) {
+            DWRITE_TEXT_METRICS cm{};
+            if (SUCCEEDED(count_layout->GetMetrics(&cm))) {
+                content_right = count_x + cm.widthIncludingTrailingWhitespace + 8.0f;
+            }
+        }
+
+        if (hovered) {
+            const ColorRgba hov_col = is_glass_mode
+                ? (is_dark_theme ? ColorRgba{1.0f, 1.0f, 1.0f, 0.07f} : ColorRgba{1.0f, 1.0f, 1.0f, 0.40f})
+                : (is_dark_theme ? ColorRgba{1.0f, 1.0f, 1.0f, 0.055f} : ColorRgba{0.0f, 0.0f, 0.0f, 0.042f});
+            if (auto* hov_b = ctx.brushes->GetOrCreateSolidBrush(hov_col)) {
+                const float pill_left = (std::max)(0.0f, hdr_rc.left - 4.0f);
+                const float pill_right = (std::min)(hdr_rc.right, content_right);
+                ctx.dc->FillRoundedRectangle(
+                    D2D1::RoundedRect(
+                        D2D1::RectF(pill_left, hdr_rc.top + 1.0f, pill_right, hdr_rc.bottom - 1.0f),
+                        5.0f,
+                        5.0f),
+                    hov_b);
+            }
+        }
+
+        const RectF chev_rc = RectF::FromXYWH(hdr_rc.left, hdr_rc.top + 4.0f, 20.0f, 20.0f);
         ctx.brushes->DrawIconGlyph(
             ctx.dc,
             expanded ? FluentIconGlyph::ChevronDown : FluentIconGlyph::ChevronRight,
             chev_rc,
-            ThemeBrushRole::TextSecondary,
-            10.5f);
+            hovered ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextSecondary,
+            10.0f);
 
-        float text_end_x = hdr_rc.left + 26.0f;
-        if (auto layout = ctx.brushes->GetOrCreateTextLayout(
-                title,
-                TextFormatRole::BodyStrong,
-                (std::max)(16.0f, hdr_rc.Width() - 32.0f),
-                hdr_rc.Height(),
-                true)) {
+        if (title_layout) {
             ctx.dc->DrawTextLayout(
-                D2D1::Point2F(hdr_rc.left + 24.0f, hdr_rc.top),
-                layout.Get(),
-                ctx.brushes->GetBrush(ThemeBrushRole::TextPrimary),
+                D2D1::Point2F(title_x, hdr_rc.top),
+                title_layout.Get(),
+                section_title_brush ? section_title_brush : ctx.brushes->GetBrush(ThemeBrushRole::TextPrimary),
                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-            DWRITE_TEXT_METRICS tm{};
-            if (SUCCEEDED(layout->GetMetrics(&tm))) {
-                text_end_x = hdr_rc.left + 24.0f + tm.widthIncludingTrailingWhitespace + 12.0f;
-            }
         }
 
-        if (text_end_x < hdr_rc.right - 8.0f) {
-            if (auto* border = ctx.brushes->GetBrush(ThemeBrushRole::BorderSubtle)) {
-                ctx.dc->DrawLine(
-                    D2D1::Point2F(text_end_x, hdr_rc.Center().y),
-                    D2D1::Point2F(hdr_rc.right - 4.0f, hdr_rc.Center().y),
-                    border,
-                    1.0f);
-            }
+        if (count_layout && count_x < hdr_rc.right - 8.0f) {
+            ctx.dc->DrawTextLayout(
+                D2D1::Point2F(count_x, hdr_rc.top + 0.5f),
+                count_layout.Get(),
+                ctx.brushes->GetBrush(ThemeBrushRole::TextSecondary),
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
     };
 
-    // 1. Paint Quick Access Section ("快速访问 (N)")
+    // 1. Paint Quick Access Section ("快速访问") — unified porcelain frosted dual-line cards with native Win11 icons
+    const uint32_t icon_px = shell_view::ResolveTierPhysicalSizePx(
+        shell_view::IconSizeTier::Medium,
+        ctx.dpi);
+
     if (HasVisibleQuickFolders()) {
-        const std::wstring qf_header =
-            std::wstring(Tr(StringId::FileMgrQuickAccess)) + L" (" + std::to_wstring(quick_folders_.size()) + L")";
-        draw_section_header(folders_header_rect_doc_, qf_header, folders_section_expanded_);
+        draw_section_header(
+            folders_header_rect_doc_,
+            std::wstring(Tr(StringId::FileMgrQuickAccess)),
+            quick_folders_.size(),
+            folders_section_expanded_,
+            hovered_folders_header_);
 
         if (folders_section_expanded_) {
-            // Keep single-frame curved primitives strictly below Adreno's ~20-curve VB cliff.
-            const bool use_rounded_resting_cards = (drives_.size() <= 2);
             for (size_t i = 0; i < quick_folders_.size(); ++i) {
                 const auto& qf = quick_folders_[i];
                 const RectF rc = qf.card_rect_local.Offset(0.0f, -scroll_offset_y_dip_);
@@ -1850,69 +1980,114 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                 const D2D1_RECT_F card_d2d_rc = D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom);
                 if (ID2D1Brush* fill = resolve_card_fill_brush(is_sel, is_hov)) {
                     if (use_rounded_resting_cards || is_sel || is_hov) {
-                        ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(card_d2d_rc, 8.0f, 8.0f), fill);
+                        ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(card_d2d_rc, 9.0f, 9.0f), fill);
                     } else {
                         ctx.dc->FillRectangle(card_d2d_rc, fill);
                     }
                 }
-                // Use translucent fill contrast for resting/hovered grid cards;
-                // stroke only the single selected card when active-focused.
                 if (is_sel && pane_focused) {
                     if (ID2D1Brush* border_b = ctx.brushes->GetBrush(ThemeBrushRole::Accent)) {
                         const D2D1_ROUNDED_RECT rr_stroke = D2D1::RoundedRect(
                             D2D1::RectF(rc.left + 0.5f, rc.top + 0.5f, rc.right - 0.5f, rc.bottom - 0.5f),
-                            7.5f,
-                            7.5f);
+                            8.5f,
+                            8.5f);
                         ctx.dc->DrawRoundedRectangle(rr_stroke, border_b, 1.5f);
                     }
                 }
 
-                // Tinted icon plate (FillRectangle: zero extra curve tessellation) + crisp Fluent glyph
-                const ColorRgba ico_col = is_dark_theme ? qf.icon_color_dark : qf.icon_color_light;
-                const RectF badge_rc = RectF::FromXYWH(rc.left + 10.0f, rc.top + 10.0f, 32.0f, 32.0f);
-                if (auto* plate_b = ctx.brushes->GetOrCreateSolidBrush(ico_col.WithAlpha(0.14f))) {
-                    ctx.dc->FillRectangle(
-                        D2D1::RectF(badge_rc.left, badge_rc.top, badge_rc.right, badge_rc.bottom),
-                        plate_b);
-                }
-                if (auto* ico_b = ctx.brushes->GetOrCreateSolidBrush(ico_col)) {
-                    ctx.brushes->DrawIconGlyph(ctx.dc, qf.icon_glyph, badge_rc, ico_b, 18.0f);
+                // Crisp 34x34 DIP native Win11 folder/known-folder icon (fallback to bare colored glyph while loading)
+                const RectF icon_rc = RectF::FromXYWH(
+                    rc.left + 14.0f,
+                    rc.top + (rc.Height() - 34.0f) * 0.5f,
+                    34.0f,
+                    34.0f);
+                ID2D1Bitmap1* qf_bmp = nullptr;
+                if (icon_pipeline_ && !qf.icon_path.empty()) {
+                    shell_view::IconExtractionRequest req{};
+                    req.path_or_aumid = qf.icon_path;
+                    req.item_kind = shell_view::ShellItemKind::Directory;
+                    req.target_size_px = icon_px;
+                    req.allow_content_thumbnail = false;
+                    std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+                    const auto alive = alive_token_;
+                    qf_bmp = icon_pipeline_->RequestIconAsync(
+                        req,
+                        core::TextureCacheTier::DynamicLru,
+                        [weak_self, alive](uint64_t, ID2D1Bitmap1*) {
+                            if (alive && alive->load(std::memory_order_acquire)) {
+                                if (auto locked = weak_self.lock()) {
+                                    locked->Invalidate();
+                                }
+                            }
+                        });
                 }
 
-                const float txt_x = badge_rc.right + 10.0f;
-                const float txt_w = (std::max)(8.0f, rc.right - 10.0f - txt_x);
-                const std::wstring_view qf_title = qf.display_title;
+                if (qf_bmp) {
+                    const D2D1_SIZE_F bmp_sz = qf_bmp->GetSize();
+                    const RectF draw_rc = ui::LayoutEngine::FitBitmapRectInSlot(
+                        icon_rc, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Center, ctx.dpi);
+                    const D2D1_RECT_F d2d_rc = D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom);
+                    ctx.dc->DrawBitmap(
+                        qf_bmp,
+                        &d2d_rc,
+                        1.0f,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        nullptr);
+                } else {
+                    const ColorRgba ico_col = is_dark_theme ? qf.icon_color_dark : qf.icon_color_light;
+                    if (auto* ico_b = ctx.brushes->GetOrCreateSolidBrush(ico_col)) {
+                        ctx.brushes->DrawIconGlyph(ctx.dc, qf.icon_glyph, icon_rc, ico_b, 22.0f);
+                    }
+                }
+
+                const float txt_x = icon_rc.right + 11.0f;
+                const float txt_w = (std::max)(8.0f, rc.right - 12.0f - txt_x);
+                const bool has_sub = !qf.subtitle_path.empty();
+                const float title_y = has_sub ? (rc.top + 12.0f) : rc.top;
+                const float title_h = has_sub ? 20.0f : rc.Height();
                 if (auto layout = ctx.brushes->GetOrCreateTextLayout(
-                        qf_title,
-                        TextFormatRole::BodyStrong,
+                        qf.display_title,
+                        TextFormatRole::Body,
                         txt_w,
-                        rc.Height(),
+                        title_h,
                         true)) {
                     ctx.dc->DrawTextLayout(
-                        D2D1::Point2F(txt_x, rc.top),
+                        D2D1::Point2F(txt_x, title_y),
                         layout.Get(),
                         ctx.brushes->GetBrush(ThemeBrushRole::TextPrimary),
                         D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                }
+                if (has_sub) {
+                    if (auto sub_layout = ctx.brushes->GetOrCreateTextLayout(
+                            qf.subtitle_path,
+                            TextFormatRole::Caption,
+                            txt_w,
+                            18.0f,
+                            true)) {
+                        ctx.dc->DrawTextLayout(
+                            D2D1::Point2F(txt_x, rc.top + 34.0f),
+                            sub_layout.Get(),
+                            ctx.brushes->GetBrush(ThemeBrushRole::TextSecondary),
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                    }
                 }
             }
         }
     }
 
-    // 2. Paint Section Header: "设备和驱动器 (N)"
-    const std::wstring header_text =
-        (is_en ? L"Devices and drives (" : ZhUiC(L"设备和驱动器 (")) +
-        std::to_wstring(drives_.size()) + L")";
-    draw_section_header(drives_header_rect_doc_, header_text, drives_section_expanded_);
+    // 2. Paint Section Header: "设备和驱动器"
+    draw_section_header(
+        drives_header_rect_doc_,
+        is_en ? L"Devices and drives" : std::wstring(ZhUiC(L"设备和驱动器")),
+        drives_.size(),
+        drives_section_expanded_,
+        hovered_drives_header_);
 
     if (!drives_section_expanded_) {
         return;
     }
 
     // 3. Paint Grouped Win11 Drive Capacity Cards
-    const uint32_t icon_px = shell_view::ResolveTierPhysicalSizePx(
-        shell_view::IconSizeTier::Medium,
-        ctx.dpi);
-
     for (size_t i = 0; i < drives_.size(); ++i) {
         const auto& drv = drives_[i];
         const RectF card_rc = drv.card_rect_local.Offset(0.0f, -scroll_offset_y_dip_);
@@ -1923,31 +2098,31 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
         const bool is_sel = (selected_index_.has_value() && *selected_index_ == i);
         const bool is_hov = (hovered_index_.has_value() && *hovered_index_ == i);
 
-        const D2D1_ROUNDED_RECT rrect = D2D1::RoundedRect(
-            D2D1::RectF(card_rc.left, card_rc.top, card_rc.right, card_rc.bottom),
-            8.0f,
-            8.0f);
-
+        const D2D1_RECT_F card_d2d_rc = D2D1::RectF(card_rc.left, card_rc.top, card_rc.right, card_rc.bottom);
         if (ID2D1Brush* bg_brush = resolve_card_fill_brush(is_sel, is_hov)) {
-            ctx.dc->FillRoundedRectangle(rrect, bg_brush);
+            if (use_rounded_resting_cards || is_sel || is_hov) {
+                ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(card_d2d_rc, 9.0f, 9.0f), bg_brush);
+            } else {
+                ctx.dc->FillRectangle(card_d2d_rc, bg_brush);
+            }
         }
 
         if (is_sel && pane_focused) {
             if (ID2D1Brush* border_brush = ctx.brushes->GetBrush(ThemeBrushRole::Accent)) {
                 const D2D1_ROUNDED_RECT stroke_rr = D2D1::RoundedRect(
                     D2D1::RectF(card_rc.left + 0.5f, card_rc.top + 0.5f, card_rc.right - 0.5f, card_rc.bottom - 0.5f),
-                    7.5f,
-                    7.5f);
+                    8.5f,
+                    8.5f);
                 ctx.dc->DrawRoundedRectangle(stroke_rr, border_brush, 1.5f);
             }
         }
 
-        // Crisp 40x40 DIP Drive Icon
+        // Crisp 48x48 DIP Drive Icon (1:1 aligned with IconSizeTier::Medium 48px/96px at 100%/200% DPI)
         const RectF icon_rc = RectF::FromXYWH(
             card_rc.left + 14.0f,
-            card_rc.top + (card_rc.Height() - 40.0f) * 0.5f,
-            40.0f,
-            40.0f);
+            card_rc.top + (card_rc.Height() - 48.0f) * 0.5f,
+            48.0f,
+            48.0f);
         ID2D1Bitmap1* icon_bmp = nullptr;
         const bool skip_shell_icon = (drv.is_offline_or_timeout && drv.drive_type == DRIVE_REMOTE);
         if (icon_pipeline_ && !skip_shell_icon) {
@@ -1988,7 +2163,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                 fallback,
                 icon_rc,
                 ThemeBrushRole::AccentTextFill,
-                34.0f);
+                40.0f);
         }
 
         // Fallback BitLocker badge when shell bitmap has not loaded yet
@@ -2016,20 +2191,20 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
         }
 
         // Right-side content zone
-        const float text_left = icon_rc.right + 14.0f;
+        const float text_left = icon_rc.right + 13.0f;
         const float text_right = drv.is_removable_ejectable
                                      ? (card_rc.right - 36.0f)
-                                     : (card_rc.right - 14.0f);
+                                     : (card_rc.right - 16.0f);
         const float text_w = (std::max)(0.0f, text_right - text_left);
 
-        // Bold Drive Title: "本地磁盘 (C:)" (suppress underneath InlineRenameController edit box when actively renaming)
+        // Clean Regular Drive Title: "本地磁盘 (C:)" (suppress underneath InlineRenameController edit box when actively renaming)
         const bool is_renaming_drive =
             rename_controller_.IsRenaming() &&
             _wcsicmp(rename_controller_.GetActiveTarget().full_path_or_id.c_str(), drv.root_path.c_str()) == 0;
         if (!is_renaming_drive && text_w > 4.0f) {
             if (auto title_layout = ctx.brushes->GetOrCreateTextLayout(
                     drv.display_title,
-                    TextFormatRole::BodyStrong,
+                    TextFormatRole::Body,
                     text_w,
                     20.0f,
                     true)) {
@@ -2041,36 +2216,43 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
             }
         }
 
-        // Crisp 7 DIP Usage Bar (FillRectangle: Win11-style flat capacity bar, zero curve tessellation)
-        const float bar_w = (std::max)(0.0f, card_rc.right - 14.0f - text_left);
+        // Sleek 5 DIP Accent Usage Bar (2.5px pill radius when within Adreno curve budget, else crisp flat bar)
+        const float bar_w = (std::max)(0.0f, card_rc.right - 16.0f - text_left);
         const RectF bar_track_rc = RectF::FromXYWH(
             text_left,
-            card_rc.top + 39.0f,
+            card_rc.top + 40.0f,
             bar_w,
-            7.0f);
+            5.0f);
         if (bar_w > 4.0f) {
             const ColorRgba track_col = is_dark_theme
-                ? ColorRgba{1.0f, 1.0f, 1.0f, 0.14f}
-                : ColorRgba{0.0f, 0.0f, 0.0f, 0.10f};
+                ? ColorRgba{1.0f, 1.0f, 1.0f, 0.13f}
+                : ColorRgba{0.0f, 0.0f, 0.0f, 0.105f};
             if (auto* track_b = ctx.brushes->GetOrCreateSolidBrush(track_col)) {
-                ctx.dc->FillRectangle(
-                    D2D1::RectF(bar_track_rc.left, bar_track_rc.top, bar_track_rc.right, bar_track_rc.bottom),
-                    track_b);
+                const D2D1_RECT_F track_d2d =
+                    D2D1::RectF(bar_track_rc.left, bar_track_rc.top, bar_track_rc.right, bar_track_rc.bottom);
+                if (use_pill_progress_bar) {
+                    ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(track_d2d, 2.5f, 2.5f), track_b);
+                } else {
+                    ctx.dc->FillRectangle(track_d2d, track_b);
+                }
             }
 
             if (drv.capacity_ready && drv.used_ratio > 0.0f) {
-                const float fill_w = (std::max)(4.0f, bar_track_rc.Width() * drv.used_ratio);
+                const float fill_w = (std::max)(5.0f, bar_track_rc.Width() * drv.used_ratio);
                 const ThemeBrushRole fill_role = drv.is_low_space_danger
                                                      ? ThemeBrushRole::Danger
                                                      : ThemeBrushRole::Accent;
                 if (auto* fill_b = ctx.brushes->GetBrush(fill_role)) {
-                    ctx.dc->FillRectangle(
-                        D2D1::RectF(
-                            bar_track_rc.left,
-                            bar_track_rc.top,
-                            (std::min)(bar_track_rc.right, bar_track_rc.left + fill_w),
-                            bar_track_rc.bottom),
-                        fill_b);
+                    const D2D1_RECT_F fill_d2d = D2D1::RectF(
+                        bar_track_rc.left,
+                        bar_track_rc.top,
+                        (std::min)(bar_track_rc.right, bar_track_rc.left + fill_w),
+                        bar_track_rc.bottom);
+                    if (use_pill_progress_bar) {
+                        ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(fill_d2d, 2.5f, 2.5f), fill_b);
+                    } else {
+                        ctx.dc->FillRectangle(fill_d2d, fill_b);
+                    }
                 }
             }
 
@@ -2082,7 +2264,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                     18.0f,
                     true)) {
                 ctx.dc->DrawTextLayout(
-                    D2D1::Point2F(text_left, card_rc.top + 51.0f),
+                    D2D1::Point2F(text_left, card_rc.top + 52.0f),
                     cap_layout.Get(),
                     ctx.brushes->GetBrush(ThemeBrushRole::TextSecondary),
                     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
@@ -2118,21 +2300,48 @@ void ThisPcDrivesView::OnMouseMove(ui::MouseEvent& event) {
         v_scrollbar_->SetProximityExpanded(near_sb);
     }
 
-    const auto qf_hit = HitTestQuickFolderIndex(event.local_pos_dip);
-    const auto hit = qf_hit.has_value() ? std::nullopt : HitTestCardIndex(event.local_pos_dip);
+    const PointF doc_pt{event.local_pos_dip.x, event.local_pos_dip.y + scroll_offset_y_dip_};
+    const bool folders_hdr_hit =
+        !folders_header_rect_doc_.IsEmpty() && folders_header_rect_doc_.Contains(doc_pt);
+    const bool drives_hdr_hit =
+        !folders_hdr_hit &&
+        !drives_header_rect_doc_.IsEmpty() &&
+        drives_header_rect_doc_.Contains(doc_pt);
+
+    const auto qf_hit = (folders_hdr_hit || drives_hdr_hit)
+                            ? std::nullopt
+                            : HitTestQuickFolderIndex(event.local_pos_dip);
+    const auto hit = (folders_hdr_hit || drives_hdr_hit || qf_hit.has_value())
+                         ? std::nullopt
+                         : HitTestCardIndex(event.local_pos_dip);
     std::optional<size_t> ej_hit;
     if (hit.has_value() && HitTestCardEjectButton(*hit, event.local_pos_dip)) {
         ej_hit = *hit;
     }
 
-    if (qf_hit != hovered_quick_folder_index_ ||
+    if (folders_hdr_hit != hovered_folders_header_ ||
+        drives_hdr_hit != hovered_drives_header_ ||
+        qf_hit != hovered_quick_folder_index_ ||
         hit != hovered_index_ ||
         ej_hit != hovered_eject_index_) {
+        hovered_folders_header_ = folders_hdr_hit;
+        hovered_drives_header_ = drives_hdr_hit;
         hovered_quick_folder_index_ = qf_hit;
         hovered_index_ = hit;
         hovered_eject_index_ = ej_hit;
         if (ej_hit.has_value()) {
             SetTooltipText(TrZhEnC(L"弹出", L"Eject"));
+        } else if (qf_hit.has_value() && *qf_hit < quick_folders_.size()) {
+            const auto& qf = quick_folders_[*qf_hit];
+            const std::wstring& full_path =
+                (!qf.icon_path.empty() && !StartsWithIgnoreCase(qf.icon_path, L"shell:"))
+                    ? qf.icon_path
+                    : qf.target_path;
+            if (!full_path.empty() && !StartsWithIgnoreCase(full_path, L"shell:")) {
+                SetTooltipText(qf.display_title + L"\n" + full_path);
+            } else {
+                SetTooltipText(qf.display_title);
+            }
         } else {
             SetTooltipText(L"");
         }
@@ -2145,12 +2354,17 @@ void ThisPcDrivesView::OnMouseLeave(ui::MouseEvent& event) {
     if (v_scrollbar_) {
         v_scrollbar_->SetProximityExpanded(false);
     }
-    if (hovered_quick_folder_index_.has_value() ||
+    if (hovered_folders_header_ ||
+        hovered_drives_header_ ||
+        hovered_quick_folder_index_.has_value() ||
         hovered_index_.has_value() ||
         hovered_eject_index_.has_value()) {
+        hovered_folders_header_ = false;
+        hovered_drives_header_ = false;
         hovered_quick_folder_index_.reset();
         hovered_index_.reset();
         hovered_eject_index_.reset();
+        SetTooltipText(L"");
         Invalidate();
     }
 }
@@ -2793,7 +3007,7 @@ bool ThisPcDrivesView::BeginInlineRenameDrive(size_t index) {
                                  ? (card_rc.right - 36.0f)
                                  : (card_rc.right - 12.0f);
     const float edit_left = (std::min)(
-        card_rc.left + 68.0f,
+        card_rc.left + 75.0f,
         (std::max)(card_rc.left + 12.0f, edit_right - 48.0f));
     const float edit_w = (std::max)(32.0f, edit_right - edit_left);
 
@@ -2802,7 +3016,7 @@ bool ThisPcDrivesView::BeginInlineRenameDrive(size_t index) {
     target.raw_file_name = drv.volume_label;
     target.edit_bounds_dip = RectF::FromXYWH(
         edit_left,
-        card_rc.top + 8.0f,
+        card_rc.top + 10.0f,
         edit_w,
         26.0f);
     target.is_directory = true;
