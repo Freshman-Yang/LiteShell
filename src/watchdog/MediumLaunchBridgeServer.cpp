@@ -67,7 +67,8 @@ struct DynamicLaunchApis {
     using FnSHParseDisplayName = HRESULT(WINAPI*)(PCWSTR, IBindCtx*, PIDLIST_ABSOLUTE*, SFGAOF, SFGAOF*);
     using FnSHBindToObject = HRESULT(WINAPI*)(IShellFolder*, PCUIDLIST_RELATIVE, IBindCtx*, REFIID, void**);
     using FnSHCreateItemFromIDList = HRESULT(WINAPI*)(PCIDLIST_ABSOLUTE, REFIID, void**);
-    using FnILCloneFull = PIDLIST_ABSOLUTE(WINAPI*)(PCUIDLIST_ABSOLUTE);
+    // Note: ILCloneFull is an inline header wrapper in shlobj_core.h; shell32.dll exports "ILClone".
+    using FnILClone = PIDLIST_ABSOLUTE(WINAPI*)(PCUIDLIST_ABSOLUTE);
 
     HMODULE hole32{nullptr};
     HMODULE hshell32{nullptr};
@@ -78,7 +79,7 @@ struct DynamicLaunchApis {
     FnSHParseDisplayName sh_parse_display_name{nullptr};
     FnSHBindToObject sh_bind_to_object{nullptr};
     FnSHCreateItemFromIDList sh_create_item_from_idlist{nullptr};
-    FnILCloneFull il_clone_full{nullptr};
+    FnILClone il_clone{nullptr};
 
     bool Load() noexcept {
         hole32 = ::LoadLibraryExW(L"ole32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -93,7 +94,7 @@ struct DynamicLaunchApis {
             sh_parse_display_name = reinterpret_cast<FnSHParseDisplayName>(::GetProcAddress(hshell32, "SHParseDisplayName"));
             sh_bind_to_object = reinterpret_cast<FnSHBindToObject>(::GetProcAddress(hshell32, "SHBindToObject"));
             sh_create_item_from_idlist = reinterpret_cast<FnSHCreateItemFromIDList>(::GetProcAddress(hshell32, "SHCreateItemFromIDList"));
-            il_clone_full = reinterpret_cast<FnILCloneFull>(::GetProcAddress(hshell32, "ILCloneFull"));
+            il_clone = reinterpret_cast<FnILClone>(::GetProcAddress(hshell32, "ILClone"));
         }
         return shell_execute_ex != nullptr;
     }
@@ -110,6 +111,24 @@ struct DynamicLaunchApis {
     }
 };
 
+struct DynamicFolderViewApis {
+    DynamicLaunchApis::FnCoTaskMemFree co_task_mem_free{nullptr};
+    DynamicLaunchApis::FnSHBindToObject sh_bind_to_object{nullptr};
+    DynamicLaunchApis::FnSHCreateItemFromIDList sh_create_item_from_idlist{nullptr};
+    DynamicLaunchApis::FnILClone il_clone{nullptr};
+};
+
+// Process-lifetime cached APIs for persistent Watchdog in-proc launches so ole32.dll/shell32.dll
+// are never FreeLibrary'd while windows.storage.dll COM brokers or concurrent workers use them.
+[[nodiscard]] const DynamicLaunchApis& GetPersistentLaunchApis() noexcept {
+    static const DynamicLaunchApis s_apis = []() noexcept {
+        DynamicLaunchApis apis{};
+        (void)apis.Load();
+        return apis;
+    }();
+    return s_apis;
+}
+
 // Minimal dynamic-API IFolderView2 site so UWP photo/media viewers retain Next/Previous navigation
 // when launched through Medium-IL Watchdog.
 class DynamicFolderViewStub final
@@ -118,7 +137,7 @@ class DynamicFolderViewStub final
       public IColumnManager {
 public:
     DynamicFolderViewStub(
-        const DynamicLaunchApis& apis,
+        DynamicFolderViewApis apis,
         PIDLIST_ABSOLUTE folder_pidl,
         PROPERTYKEY sort_key,
         bool sort_ascending) noexcept
@@ -171,8 +190,8 @@ public:
     STDMETHODIMP SetIDList(PCIDLIST_ABSOLUTE) noexcept override { return E_NOTIMPL; }
     STDMETHODIMP GetIDList(PIDLIST_ABSOLUTE* ppidl) noexcept override {
         if (ppidl == nullptr) return E_POINTER;
-        *ppidl = (folder_pidl_ != nullptr && apis_.il_clone_full != nullptr)
-            ? apis_.il_clone_full(folder_pidl_)
+        *ppidl = (folder_pidl_ != nullptr && apis_.il_clone != nullptr)
+            ? apis_.il_clone(folder_pidl_)
             : nullptr;
         return (*ppidl != nullptr) ? S_OK : E_FAIL;
     }
@@ -322,7 +341,7 @@ public:
     STDMETHODIMP DoRename() noexcept override { return E_NOTIMPL; }
 
 private:
-    const DynamicLaunchApis& apis_;
+    DynamicFolderViewApis apis_{};
     volatile ULONG ref_count_{1};
     PIDLIST_ABSOLUTE folder_pidl_{nullptr};
     PROPERTYKEY sort_key_{kPkeyItemNameDisplay};
@@ -377,7 +396,9 @@ private:
     const std::wstring& file_path,
     uint8_t sort_field,
     bool sort_ascending) noexcept {
-    if (apis.sh_parse_display_name == nullptr || apis.co_task_mem_free == nullptr) {
+    if (apis.sh_parse_display_name == nullptr ||
+        apis.co_task_mem_free == nullptr ||
+        apis.il_clone == nullptr) {
         return nullptr;
     }
     try {
@@ -401,8 +422,13 @@ private:
             folder_pidl == nullptr) {
             return nullptr;
         }
+        DynamicFolderViewApis view_apis{};
+        view_apis.co_task_mem_free = apis.co_task_mem_free;
+        view_apis.sh_bind_to_object = apis.sh_bind_to_object;
+        view_apis.sh_create_item_from_idlist = apis.sh_create_item_from_idlist;
+        view_apis.il_clone = apis.il_clone;
         auto* view = new (std::nothrow) DynamicFolderViewStub(
-            apis, folder_pidl, MapSortFieldToPkey(sort_field), sort_ascending);
+            view_apis, folder_pidl, MapSortFieldToPkey(sort_field), sort_ascending);
         if (view == nullptr) {
             apis.co_task_mem_free(folder_pidl);
             return nullptr;
@@ -524,21 +550,23 @@ void PumpStaMessagesForMs(uint32_t duration_ms) noexcept {
 }
 
 struct LaunchExecutionContext {
-    DynamicLaunchApis apis;
+    DynamicLaunchApis owned_apis{};
+    const DynamicLaunchApis* apis{nullptr};
     HRESULT co_hr{E_FAIL};
     IUnknown* folder_site{nullptr};
-    bool needs_com_grace{false};
+    uint32_t com_grace_ms{0};
 
     void Cleanup() noexcept {
         if (folder_site != nullptr) {
             folder_site->Release();
             folder_site = nullptr;
         }
-        if (SUCCEEDED(co_hr) && apis.co_uninit != nullptr) {
-            apis.co_uninit();
+        if (SUCCEEDED(co_hr) && apis != nullptr && apis->co_uninit != nullptr) {
+            apis->co_uninit();
             co_hr = E_FAIL;
         }
-        apis.Unload();
+        apis = nullptr;
+        owned_apis.Unload();
     }
 };
 
@@ -546,7 +574,8 @@ void ExecuteLaunchPayload(
     const liteshell::launch_bridge::LaunchBridgeRequestHeader& hdr,
     const std::vector<wchar_t>& blob,
     liteshell::launch_bridge::LaunchBridgeResponse& resp,
-    LaunchExecutionContext& exec_ctx) noexcept {
+    LaunchExecutionContext& exec_ctx,
+    bool persistent_process) noexcept {
     using namespace liteshell::launch_bridge;
 
     size_t pos = 0;
@@ -563,16 +592,25 @@ void ExecuteLaunchPayload(
     const std::wstring cls = slice_str(hdr.class_chars);
 
     if (hdr.op == static_cast<uint32_t>(LaunchBridgeOp::ShellExecute)) {
-        const bool apis_loaded = exec_ctx.apis.Load();
-        if (exec_ctx.apis.co_init != nullptr) {
-            exec_ctx.co_hr = exec_ctx.apis.co_init(
+        const DynamicLaunchApis* apis = nullptr;
+        bool apis_loaded = false;
+        if (persistent_process) {
+            apis = &GetPersistentLaunchApis();
+            apis_loaded = (apis->shell_execute_ex != nullptr);
+        } else {
+            apis_loaded = exec_ctx.owned_apis.Load();
+            apis = &exec_ctx.owned_apis;
+        }
+        exec_ctx.apis = apis;
+        if (apis->co_init != nullptr) {
+            exec_ctx.co_hr = apis->co_init(
                 nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         }
-        if (apis_loaded && exec_ctx.apis.shell_execute_ex != nullptr && !file.empty()) {
+        if (apis_loaded && apis->shell_execute_ex != nullptr && !file.empty()) {
             IUnknown* folder_site = nullptr;
             if ((hdr.flags & kFlagAttachFolderSite) != 0) {
                 folder_site = TryCreateDynamicFolderSite(
-                    exec_ctx.apis,
+                    *apis,
                     file,
                     hdr.folder_sort_field,
                     (hdr.flags & kFlagFolderSortAscending) != 0);
@@ -587,7 +625,11 @@ void ExecuteLaunchPayload(
                     sei.lpClass = cls.c_str();
                 }
                 if (site_ptr != nullptr) {
-                    sei.fMask |= SEE_MASK_FLAG_HINST_IS_SITE;
+                    // Force SEE_MASK_NOASYNC whenever a non-agile STA folder_site is attached so
+                    // DelegateExecute finishes querying IFolderView2 before worker STA teardown.
+                    sei.fMask = (sei.fMask & ~SEE_MASK_ASYNCOK) |
+                                SEE_MASK_FLAG_HINST_IS_SITE |
+                                SEE_MASK_NOASYNC;
                     sei.hInstApp = reinterpret_cast<HINSTANCE>(site_ptr);
                 }
                 sei.hwnd = nullptr;
@@ -597,7 +639,7 @@ void ExecuteLaunchPayload(
                 sei.lpDirectory = dir.empty() ? nullptr : dir.c_str();
                 sei.nShow = hdr.show_cmd;
 
-                if (exec_ctx.apis.shell_execute_ex(&sei) == FALSE) {
+                if (apis->shell_execute_ex(&sei) == FALSE) {
                     err_out = ::GetLastError();
                     return false;
                 }
@@ -625,9 +667,8 @@ void ExecuteLaunchPayload(
                     has_process = false;
                     ok = invoke_once(nullptr, exec_err, child_pid, has_process);
                 }
-                if (used_folder_site) {
-                    // Keep folder_site alive during post-response COM grace period so
-                    // out-of-proc viewers (e.g. Photos) can query IFolderView2 sort order.
+                if (used_folder_site && !persistent_process) {
+                    // Keep folder_site alive during post-response COM grace period in --exec-detached.
                     exec_ctx.folder_site = folder_site;
                     folder_site = nullptr;
                 } else {
@@ -641,8 +682,20 @@ void ExecuteLaunchPayload(
             resp.succeeded = ok ? 1u : 0u;
             resp.win32_error = ok ? ERROR_SUCCESS : exec_err;
             resp.child_pid = child_pid;
-            // Asynchronous COM/DDE/protocol activations return no hProcess or rely on folder_site.
-            exec_ctx.needs_com_grace = ok && (used_folder_site || !has_process);
+            // Safety net for --exec-detached trampoline launches that still trigger async COM/DDE
+            // or packaged DelegateExecute activations without kFlagAttachFolderSite (e.g. URI
+            // protocols or .lnk shortcuts targeting AppX apps). Packaged document opens with
+            // kFlagAttachFolderSite are routed directly in persistent Watchdog so their
+            // StorageFileQueryResult COM broker lives for the full viewer session.
+            if (ok && !persistent_process) {
+                const bool packaged_launcher_loaded =
+                    (::GetModuleHandleW(L"windows.system.launcher.dll") != nullptr);
+                if (packaged_launcher_loaded || !has_process) {
+                    exec_ctx.com_grace_ms = 5000u;
+                } else if (used_folder_site) {
+                    exec_ctx.com_grace_ms = 500u;
+                }
+            }
         } else {
             resp.win32_error = ERROR_MOD_NOT_FOUND;
         }
@@ -831,6 +884,140 @@ bool TryExecuteViaDetachedTrampoline(
     return true;
 }
 
+[[nodiscard]] std::wstring ReadRegStringValueBounded(
+    HKEY root,
+    const wchar_t* subkey,
+    const wchar_t* value_name) noexcept {
+    wchar_t buf[512]{};
+    DWORD cb = sizeof(buf);
+    const LSTATUS st = ::RegGetValueW(
+        root,
+        subkey,
+        value_name,
+        RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+        nullptr,
+        buf,
+        &cb);
+    if (st != ERROR_SUCCESS || cb < sizeof(wchar_t)) {
+        return {};
+    }
+    try {
+        return std::wstring(buf);
+    } catch (...) {
+        return {};
+    }
+}
+
+[[nodiscard]] bool RegKeyHasAnyValue(HKEY root, const wchar_t* subkey, const wchar_t* value_name) noexcept {
+    HKEY key = nullptr;
+    if (::RegOpenKeyExW(root, subkey, 0, KEY_READ, &key) != ERROR_SUCCESS || key == nullptr) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD cb = 0;
+    const bool exists =
+        (::RegQueryValueExW(key, value_name, nullptr, &type, nullptr, &cb) == ERROR_SUCCESS);
+    ::RegCloseKey(key);
+    return exists;
+}
+
+[[nodiscard]] bool IsSafeRegSubkeySegment(std::wstring_view s, size_t max_len) noexcept {
+    if (s.empty() || s.size() > max_len) {
+        return false;
+    }
+    for (wchar_t ch : s) {
+        if (ch == L'\\' || ch == L'/' || ch == L'\0') {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Checks whether a ShellExecute request with kFlagAttachFolderSite resolves to a Packaged / UWP /
+// CWA file handler (e.g. Windows Photos, Media Player). Those handlers host StorageFileQueryResult
+// (NeighboringFilesQuery) in-process via windows.storage.dll for the entire lifetime of the viewer
+// session; running them inside an ephemeral --exec-detached trampoline breaks subsequent Next/Prev
+// image reads with RPC_E_DISCONNECTED once the trampoline exits.
+[[nodiscard]] bool RequiresPersistentComHost(
+    const liteshell::launch_bridge::LaunchBridgeRequestHeader& hdr,
+    const std::vector<wchar_t>& blob) noexcept {
+    using namespace liteshell::launch_bridge;
+    if (hdr.op != static_cast<uint32_t>(LaunchBridgeOp::ShellExecute) ||
+        (hdr.flags & kFlagAttachFolderSite) == 0) {
+        return false;
+    }
+
+    size_t pos = 0;
+    auto slice_sv = [&](uint32_t count) noexcept -> std::wstring_view {
+        if (count == 0 || pos + count > blob.size()) {
+            return {};
+        }
+        const std::wstring_view sv(blob.data() + pos, count);
+        pos += count;
+        return sv;
+    };
+    const std::wstring_view verb_sv = slice_sv(hdr.verb_chars);
+    const std::wstring_view file_sv = slice_sv(hdr.file_chars);
+    (void)slice_sv(hdr.params_chars);
+    (void)slice_sv(hdr.dir_chars);
+    const std::wstring_view cls_sv = slice_sv(hdr.class_chars);
+
+    try {
+        std::wstring prog_id(cls_sv);
+        if (prog_id.empty()) {
+            const size_t slash = file_sv.find_last_of(L"\\/");
+            const size_t dot = file_sv.find_last_of(L'.');
+            if (dot == std::wstring_view::npos || (slash != std::wstring_view::npos && dot < slash)) {
+                return false;
+            }
+            const std::wstring ext(file_sv.substr(dot));
+            if (ext.size() < 2 || !IsSafeRegSubkeySegment(ext, 64)) {
+                return false;
+            }
+            const std::wstring base =
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\" + ext;
+            prog_id = ReadRegStringValueBounded(
+                HKEY_CURRENT_USER, (base + L"\\UserChoiceLatest\\ProgId").c_str(), L"ProgId");
+            if (prog_id.empty()) {
+                prog_id = ReadRegStringValueBounded(
+                    HKEY_CURRENT_USER, (base + L"\\UserChoice").c_str(), L"ProgId");
+            }
+            if (prog_id.empty()) {
+                prog_id = ReadRegStringValueBounded(HKEY_CLASSES_ROOT, ext.c_str(), nullptr);
+            }
+        }
+        if (!IsSafeRegSubkeySegment(prog_id, 256)) {
+            return false;
+        }
+
+        std::wstring verb_name(verb_sv);
+        if (verb_name.empty()) {
+            verb_name = ReadRegStringValueBounded(
+                HKEY_CLASSES_ROOT, (prog_id + L"\\Shell").c_str(), nullptr);
+            if (const size_t comma = verb_name.find(L','); comma != std::wstring::npos) {
+                verb_name.resize(comma);
+            }
+            while (!verb_name.empty() && (verb_name.front() == L' ' || verb_name.front() == L'\t')) {
+                verb_name.erase(verb_name.begin());
+            }
+            while (!verb_name.empty() && (verb_name.back() == L' ' || verb_name.back() == L'\t')) {
+                verb_name.pop_back();
+            }
+            if (verb_name.empty()) {
+                verb_name = L"open";
+            }
+        }
+        if (!IsSafeRegSubkeySegment(verb_name, 64)) {
+            return false;
+        }
+        const std::wstring verb_key = prog_id + L"\\Shell\\" + verb_name;
+        return RegKeyHasAnyValue(HKEY_CLASSES_ROOT, verb_key.c_str(), L"PackageId") ||
+               RegKeyHasAnyValue(HKEY_CLASSES_ROOT, verb_key.c_str(), L"AppUserModelID");
+    } catch (...) {
+        return false;
+    }
+}
+
 void HandleClientPipeConnection(HANDLE pipe) noexcept {
     using namespace liteshell::launch_bridge;
 
@@ -880,10 +1067,11 @@ void HandleClientPipeConnection(HANDLE pipe) noexcept {
         }
 
         if (payload_ok) {
-            if (!TryExecuteViaDetachedTrampoline(hdr, blob, resp)) {
-                LaunchExecutionContext fallback_ctx{};
-                ExecuteLaunchPayload(hdr, blob, resp, fallback_ctx);
-                fallback_ctx.Cleanup();
+            const bool stay_in_watchdog = RequiresPersistentComHost(hdr, blob);
+            if (stay_in_watchdog || !TryExecuteViaDetachedTrampoline(hdr, blob, resp)) {
+                LaunchExecutionContext inproc_ctx{};
+                ExecuteLaunchPayload(hdr, blob, resp, inproc_ctx, true);
+                inproc_ctx.Cleanup();
             }
         }
     }
@@ -934,7 +1122,7 @@ int MediumLaunchBridgeServer::RunDetachedLauncherFromStdHandles() noexcept {
                 }
             }
             if (payload_ok) {
-                ExecuteLaunchPayload(hdr, blob, resp, exec_ctx);
+                ExecuteLaunchPayload(hdr, blob, resp, exec_ctx, false);
             }
         }
     }
@@ -948,8 +1136,8 @@ int MediumLaunchBridgeServer::RunDetachedLauncherFromStdHandles() noexcept {
         (void)::SetStdHandle(STD_OUTPUT_HANDLE, nullptr);
     }
 
-    if (exec_ctx.needs_com_grace) {
-        PumpStaMessagesForMs(400);
+    if (exec_ctx.com_grace_ms > 0) {
+        PumpStaMessagesForMs(exec_ctx.com_grace_ms);
     }
     exec_ctx.Cleanup();
     return resp.succeeded ? 0 : 1;
