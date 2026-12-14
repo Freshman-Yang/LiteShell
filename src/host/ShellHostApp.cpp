@@ -1209,6 +1209,9 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
                 if (night_light_service_.IsRunning()) {
                     night_light_service_.OnDisplayChange();
                 }
+                if (bluetooth_service_.IsRunning()) {
+                    bluetooth_service_.RequestRefreshAsync();
+                }
                 ScheduleTabletPostureCheck();
             }
             return 0;
@@ -1230,6 +1233,9 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
                 }
                 if (night_light_service_.IsRunning()) {
                     night_light_service_.OnDisplayChange();
+                }
+                if (bluetooth_service_.IsRunning()) {
+                    bluetooth_service_.RequestRefreshAsync();
                 }
                 event_bus_.Publish(events::SystemStatusChangedEvent{});
                 EvaluateBatteryAutoPowerSaver(/*is_threshold_change=*/false);

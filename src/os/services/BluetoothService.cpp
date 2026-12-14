@@ -3,6 +3,7 @@
 
 #include <bluetoothapis.h>
 #include <roapi.h>
+#include <devquery.h>
 
 #pragma warning(push)
 #pragma warning(disable : 4201) // nameless struct/union in ks.h / ksmedia.h
@@ -128,6 +129,10 @@ constexpr DEVPROPKEY kDevPkeyDeviceEnumeratorName = {
 constexpr DEVPROPKEY kDevPkeyDeviceContainerId = {
     {0x8c7ed206, 0x3f8a, 0x4827, {0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c}}, 2};
 
+// DEVPKEY_Device_IsPresent: {540B947E-8B40-45BC-A8A2-6A0B894CBDA2}, 5
+constexpr DEVPROPKEY kDevPkeyDeviceIsPresent = {
+    {0x540b947e, 0x8b40, 0x45bc, {0xa8, 0xa2, 0x6a, 0x0b, 0x89, 0x4c, 0xbd, 0xa2}}, 5};
+
 constexpr PROPERTYKEY kPkeyDeviceContainerId = {
     {0x8c7ed206, 0x3f8a, 0x4827, {0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c}}, 2};
 
@@ -153,9 +158,61 @@ constexpr GUID kBtHidServiceUuid = {
 constexpr DWORD kIoctlBthDisconnectDevice = 0x0041000Cu;
 
 constexpr auto kWatcherDebounceWindow = std::chrono::milliseconds(120);
+constexpr auto kPassiveRefreshDebounceWindow = std::chrono::milliseconds(150);
 constexpr auto kClassicCacheDuringBurst = std::chrono::milliseconds(1500);
 constexpr auto kBatteryCacheTtl = std::chrono::seconds(20);
+constexpr auto kEmptyGattRetryCooldown = std::chrono::seconds(2);
+constexpr auto kPostConnectSettleFirstDelay = std::chrono::milliseconds(1000);
+constexpr auto kPostConnectSettleSecondDelay = std::chrono::milliseconds(2000);
 constexpr auto kStatusMessageTtl = std::chrono::seconds(4);
+
+struct DevQueryDynamicApi {
+    HMODULE mod = nullptr;
+    bool owns_mod = false;
+
+    using PFN_DevCreateObjectQuery = HRESULT(WINAPI*)(
+        DEV_OBJECT_TYPE,
+        ULONG,
+        ULONG,
+        const DEVPROPCOMPKEY*,
+        ULONG,
+        const DEVPROP_FILTER_EXPRESSION*,
+        PDEV_QUERY_RESULT_CALLBACK,
+        PVOID,
+        PHDEVQUERY);
+    using PFN_DevCloseObjectQuery = VOID(WINAPI*)(HDEVQUERY);
+
+    PFN_DevCreateObjectQuery CreateObjectQuery = nullptr;
+    PFN_DevCloseObjectQuery CloseObjectQuery = nullptr;
+
+    DevQueryDynamicApi() noexcept {
+        mod = ::GetModuleHandleW(L"cfgmgr32.dll");
+        if (mod == nullptr) {
+            mod = ::LoadLibraryW(L"cfgmgr32.dll");
+            owns_mod = (mod != nullptr);
+        }
+        if (mod == nullptr) {
+            return;
+        }
+        CreateObjectQuery = reinterpret_cast<PFN_DevCreateObjectQuery>(
+            ::GetProcAddress(mod, "DevCreateObjectQuery"));
+        CloseObjectQuery = reinterpret_cast<PFN_DevCloseObjectQuery>(
+            ::GetProcAddress(mod, "DevCloseObjectQuery"));
+    }
+
+    ~DevQueryDynamicApi() noexcept {
+        if (owns_mod && mod != nullptr) {
+            ::FreeLibrary(mod);
+        }
+    }
+
+    DevQueryDynamicApi(const DevQueryDynamicApi&) = delete;
+    DevQueryDynamicApi& operator=(const DevQueryDynamicApi&) = delete;
+
+    [[nodiscard]] bool IsAvailable() const noexcept {
+        return CreateObjectQuery != nullptr && CloseObjectQuery != nullptr;
+    }
+};
 
 struct BluetoothDynamicApi {
     HMODULE mod = nullptr;
@@ -722,6 +779,18 @@ struct ScopedPairingDeferral {
 
 [[nodiscard]] IVector<winrt::hstring> BuildRequestedAepPropertiesIterable() {
     return winrt::single_threaded_vector<winrt::hstring>(BuildRequestedAepProperties());
+}
+
+[[nodiscard]] IVector<winrt::hstring> BuildPairedMonitorAepPropertiesIterable() {
+    // Minimal property set for passive paired-device monitoring: intentionally excludes
+    // SignalStrength/RSSI so BLE signal jitter never triggers spurious callbacks.
+    return winrt::single_threaded_vector<winrt::hstring>({
+        winrt::hstring(kPropAepIsConnected),
+        winrt::hstring(kPropAepIsPaired),
+        winrt::hstring(kPropAepDeviceAddress),
+        winrt::hstring(kPropAepContainerId),
+        winrt::hstring(kPropItemNameDisplay),
+    });
 }
 
 struct ParsedAepRecord {
@@ -1346,7 +1415,9 @@ void SyncEntryBatterySummary(BluetoothDeviceEntry& entry) {
     entry.battery_percent = entry.ResolveSummaryBatteryPercent();
 }
 
-void PopulatePnpBatteryLevels(std::vector<BluetoothDeviceEntry>& devices) noexcept {
+void PopulatePnpBatteryLevels(
+    std::vector<BluetoothDeviceEntry>& devices,
+    const std::vector<uint8_t>* query_mask = nullptr) noexcept {
     struct PnpBatteryCandidate {
         BluetoothBatteryReading reading{};
         uint64_t updated_ft = 0;
@@ -1359,6 +1430,9 @@ void PopulatePnpBatteryLevels(std::vector<BluetoothDeviceEntry>& devices) noexce
     };
     std::vector<ConnectedPairedTarget> paired_targets;
     for (size_t i = 0; i < devices.size(); ++i) {
+        if (query_mask != nullptr && (i >= query_mask->size() || (*query_mask)[i] == 0)) {
+            continue;
+        }
         if (devices[i].is_paired && devices[i].is_connected) {
             ConnectedPairedTarget t{};
             t.index = i;
@@ -2525,6 +2599,18 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
         std::chrono::steady_clock::time_point updated_at{};
     };
 
+    struct GattBatteryAttempt {
+        std::chrono::steady_clock::time_point attempted_at{};
+        bool had_readings = false;
+    };
+
+    struct BatteryDevQueryContext {
+        std::weak_ptr<Impl> owner;
+        uint64_t gen = 0;
+        std::atomic<bool> enum_completed{false};
+        std::atomic<bool> aborted{false};
+    };
+
     // State & callback lock (leaf lock: never invoke external code while held)
     mutable std::mutex state_mutex_;
     BluetoothSnapshot current_snapshot_{};
@@ -2539,9 +2625,13 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
     bool watcher_flush_scheduled_ = false;
     bool desired_discovery_before_start_ = false;
     std::chrono::steady_clock::time_point watcher_flush_deadline_{};
+    bool passive_refresh_scheduled_ = false;
+    bool passive_refresh_invalidate_battery_ = false;
+    std::chrono::steady_clock::time_point passive_refresh_deadline_{};
     bool has_status_deadline_ = false;
     std::chrono::steady_clock::time_point status_message_deadline_{};
     uint64_t active_watcher_gen_ = 0;
+    uint64_t passive_monitor_gen_ = 0;
     std::atomic<bool> stop_requested_{false};
 
     // Active pairing session lock (leaf lock)
@@ -2555,6 +2645,7 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
 
     // Worker-thread-exclusive fields
     BluetoothDynamicApi bth_api_;
+    DevQueryDynamicApi dev_query_api_;
     std::vector<Radio> bt_radios_;
     std::vector<std::pair<Radio, winrt::event_token>> radio_tokens_;
     bool adapter_supported_fallback_ = false;
@@ -2572,8 +2663,16 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
     SingleWatcherState classic_watcher_{};
     SingleWatcherState ble_watcher_{};
     BleAdvWatcherState ble_adv_watcher_{};
+    SingleWatcherState paired_classic_watcher_{};
+    SingleWatcherState paired_ble_watcher_{};
+    HDEVQUERY battery_dev_query_ = nullptr;
+    std::unique_ptr<BatteryDevQueryContext> battery_dev_query_ctx_;
     std::unordered_map<std::wstring, DeviceInformation> watched_aeps_;
     std::unordered_map<uint64_t, BleAdvRecord> ble_adv_records_;
+    std::unordered_set<std::wstring> last_connected_non_host_ids_;
+    bool has_baseline_connections_ = false;
+    uint8_t settle_checks_remaining_ = 0;
+    std::chrono::steady_clock::time_point settle_deadline_{};
 
     HBLUETOOTH_AUTHENTICATION_REGISTRATION inbound_auth_reg_ = nullptr;
     std::vector<ActivePlaybackConnection> playback_connections_;
@@ -2583,7 +2682,7 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
     std::vector<ClassicWin32DeviceRecord> cached_classic_records_;
     std::chrono::steady_clock::time_point cached_classic_time_{};
     std::unordered_map<std::wstring, CachedBattery> battery_cache_;
-    std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> gatt_battery_attempt_;
+    std::unordered_map<uint64_t, GattBatteryAttempt> gatt_battery_attempt_;
     std::unordered_map<std::wstring, BluetoothDeviceCategory> container_category_cache_;
 
     void EnqueueCommand(Command cmd) {
@@ -2618,6 +2717,24 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
             } else if (!watcher_flush_scheduled_) {
                 watcher_flush_scheduled_ = true;
                 watcher_flush_deadline_ = now + kWatcherDebounceWindow;
+            }
+        }
+        queue_cv_.notify_one();
+    }
+
+    void SchedulePassiveRefresh(uint64_t gen, bool invalidate_battery) noexcept {
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (stop_requested_.load(std::memory_order_relaxed) || gen != passive_monitor_gen_) {
+                return;
+            }
+            if (invalidate_battery) {
+                passive_refresh_invalidate_battery_ = true;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (!passive_refresh_scheduled_) {
+                passive_refresh_scheduled_ = true;
+                passive_refresh_deadline_ = now + kPassiveRefreshDebounceWindow;
             }
         }
         queue_cv_.notify_one();
@@ -3323,6 +3440,300 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
         ClearDiscoveredCache();
     }
 
+    [[nodiscard]] static bool IsSingleWatcherActive(const SingleWatcherState& ws) noexcept {
+        if (!ws.running || !ws.watcher) {
+            return false;
+        }
+        try {
+            const auto st = ws.watcher.Status();
+            return st == DeviceWatcherStatus::Started ||
+                   st == DeviceWatcherStatus::EnumerationCompleted;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    static void WINAPI OnBatteryDevQueryResult(
+        HDEVQUERY,
+        PVOID context,
+        const DEV_QUERY_RESULT_ACTION_DATA* action_data) noexcept {
+        if (context == nullptr || action_data == nullptr) {
+            return;
+        }
+        auto* ctx = static_cast<BatteryDevQueryContext*>(context);
+        if (action_data->Action == DevQueryResultStateChange) {
+            if (action_data->Data.State == DevQueryStateEnumCompleted) {
+                ctx->enum_completed.store(true, std::memory_order_release);
+            } else if (action_data->Data.State == DevQueryStateAborted) {
+                ctx->aborted.store(true, std::memory_order_release);
+                if (ctx->enum_completed.load(std::memory_order_acquire)) {
+                    if (auto self = ctx->owner.lock()) {
+                        self->SchedulePassiveRefresh(ctx->gen, false);
+                    }
+                }
+            }
+            return;
+        }
+        if ((action_data->Action == DevQueryResultAdd ||
+             action_data->Action == DevQueryResultUpdate ||
+             action_data->Action == DevQueryResultRemove) &&
+            ctx->enum_completed.load(std::memory_order_acquire)) {
+            if (auto self = ctx->owner.lock()) {
+                self->SchedulePassiveRefresh(ctx->gen, true);
+            }
+        }
+    }
+
+    void StartPairedMonitorWatcher(
+        SingleWatcherState& ws,
+        const winrt::hstring& selector,
+        uint64_t gen) noexcept {
+        if (selector.empty()) {
+            return;
+        }
+        StopSingleWatcher(ws);
+        try {
+            ws.watcher = DeviceInformation::CreateWatcher(
+                selector,
+                BuildPairedMonitorAepPropertiesIterable(),
+                DeviceInformationKind::AssociationEndpoint);
+            if (!ws.watcher) {
+                return;
+            }
+
+            auto weak_self = weak_from_this();
+            auto enum_done = std::make_shared<std::atomic<bool>>(false);
+
+            ws.added_tok = ws.watcher.Added(
+                [weak_self, enum_done, gen](const DeviceWatcher&, const DeviceInformation&) {
+                    if (enum_done->load(std::memory_order_acquire)) {
+                        if (auto self = weak_self.lock()) {
+                            self->SchedulePassiveRefresh(gen, false);
+                        }
+                    }
+                });
+
+            ws.updated_tok = ws.watcher.Updated(
+                [weak_self, enum_done, gen](const DeviceWatcher&, const DeviceInformationUpdate&) {
+                    if (enum_done->load(std::memory_order_acquire)) {
+                        if (auto self = weak_self.lock()) {
+                            self->SchedulePassiveRefresh(gen, false);
+                        }
+                    }
+                });
+
+            ws.removed_tok = ws.watcher.Removed(
+                [weak_self, enum_done, gen](const DeviceWatcher&, const DeviceInformationUpdate&) {
+                    if (enum_done->load(std::memory_order_acquire)) {
+                        if (auto self = weak_self.lock()) {
+                            self->SchedulePassiveRefresh(gen, false);
+                        }
+                    }
+                });
+
+            ws.enum_done_tok = ws.watcher.EnumerationCompleted(
+                [enum_done](const DeviceWatcher&, const IInspectable&) {
+                    enum_done->store(true, std::memory_order_release);
+                });
+
+            ws.stopped_tok = ws.watcher.Stopped(
+                [weak_self, enum_done, gen](const DeviceWatcher&, const IInspectable&) {
+                    if (enum_done->load(std::memory_order_acquire)) {
+                        if (auto self = weak_self.lock()) {
+                            self->SchedulePassiveRefresh(gen, false);
+                        }
+                    }
+                });
+
+            ws.running = true;
+            ws.watcher.Start();
+        } catch (...) {
+            StopSingleWatcher(ws);
+        }
+    }
+
+    void CloseBatteryDevQuery() noexcept {
+        if (battery_dev_query_ != nullptr) {
+            if (dev_query_api_.CloseObjectQuery != nullptr) {
+                dev_query_api_.CloseObjectQuery(battery_dev_query_);
+            }
+            battery_dev_query_ = nullptr;
+        }
+        battery_dev_query_ctx_.reset();
+    }
+
+    void StartBatteryDevQuery(uint64_t gen) noexcept {
+        if (!dev_query_api_.IsAvailable()) {
+            return;
+        }
+        if (battery_dev_query_ != nullptr) {
+            if (battery_dev_query_ctx_ &&
+                battery_dev_query_ctx_->aborted.load(std::memory_order_acquire)) {
+                CloseBatteryDevQuery();
+            } else {
+                return;
+            }
+        }
+
+        auto ctx = std::make_unique<BatteryDevQueryContext>();
+        ctx->owner = weak_from_this();
+        ctx->gen = gen;
+
+        const DEVPROPCOMPKEY req_props[] = {
+            {kDevPkeyBluetoothBattery, DEVPROP_STORE_SYSTEM, nullptr},
+            {kDevPkeyBluetoothBatteryUpdated, DEVPROP_STORE_SYSTEM, nullptr},
+        };
+
+        DEVPROP_BOOLEAN is_true = DEVPROP_TRUE;
+        const DEVPROP_FILTER_EXPRESSION filters[] = {
+            {DEVPROP_OPERATOR_EQUALS,
+             {{kDevPkeyDeviceIsPresent, DEVPROP_STORE_SYSTEM, nullptr},
+              DEVPROP_TYPE_BOOLEAN,
+              sizeof(is_true),
+              &is_true}},
+            {DEVPROP_OPERATOR_EXISTS,
+             {{kDevPkeyBluetoothBattery, DEVPROP_STORE_SYSTEM, nullptr},
+              DEVPROP_TYPE_EMPTY,
+              0,
+              nullptr}},
+        };
+
+        HDEVQUERY hq = nullptr;
+        const HRESULT hr = dev_query_api_.CreateObjectQuery(
+            DevObjectTypeDevice,
+            DevQueryFlagUpdateResults,
+            static_cast<ULONG>(_countof(req_props)),
+            req_props,
+            static_cast<ULONG>(_countof(filters)),
+            filters,
+            &Impl::OnBatteryDevQueryResult,
+            ctx.get(),
+            &hq);
+        if (SUCCEEDED(hr) && hq != nullptr) {
+            battery_dev_query_ctx_ = std::move(ctx);
+            battery_dev_query_ = hq;
+        }
+    }
+
+    void EnsurePassiveMonitorsRunning() noexcept {
+        const bool classic_ok = IsSingleWatcherActive(paired_classic_watcher_);
+        const bool ble_ok = IsSingleWatcherActive(paired_ble_watcher_);
+        const bool battery_aborted =
+            battery_dev_query_ctx_ != nullptr &&
+            battery_dev_query_ctx_->aborted.load(std::memory_order_acquire);
+        const bool battery_ok =
+            (battery_dev_query_ != nullptr && !battery_aborted) || !dev_query_api_.IsAvailable();
+        if (classic_ok && ble_ok && battery_ok) {
+            return;
+        }
+
+        uint64_t gen = 0;
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (passive_monitor_gen_ == 0) {
+                ++passive_monitor_gen_;
+            }
+            gen = passive_monitor_gen_;
+        }
+
+        if (!classic_ok) {
+            try {
+                StartPairedMonitorWatcher(
+                    paired_classic_watcher_,
+                    BluetoothDevice::GetDeviceSelectorFromPairingState(true),
+                    gen);
+            } catch (...) {
+            }
+        }
+        if (!ble_ok) {
+            try {
+                StartPairedMonitorWatcher(
+                    paired_ble_watcher_,
+                    BluetoothLEDevice::GetDeviceSelectorFromPairingState(true),
+                    gen);
+            } catch (...) {
+            }
+        }
+        if (!battery_ok) {
+            StartBatteryDevQuery(gen);
+        }
+    }
+
+    void StopPassiveMonitors() noexcept {
+        {
+            std::lock_guard lock(queue_mutex_);
+            ++passive_monitor_gen_;
+            passive_refresh_scheduled_ = false;
+            passive_refresh_invalidate_battery_ = false;
+        }
+
+        StopSingleWatcher(paired_classic_watcher_);
+        StopSingleWatcher(paired_ble_watcher_);
+        CloseBatteryDevQuery();
+        last_connected_non_host_ids_.clear();
+        has_baseline_connections_ = false;
+        settle_checks_remaining_ = 0;
+    }
+
+    [[nodiscard]] static bool DeviceNeedsPostConnectSettle(
+        const BluetoothDeviceEntry& d) noexcept {
+        if (!d.is_paired || !d.is_connected || d.IsHostPeer()) {
+            return false;
+        }
+        if (!d.ResolveSummaryBatteryPercent().has_value()) {
+            return true;
+        }
+        if (d.category == BluetoothDeviceCategory::Audio &&
+            d.audio_profiles == BluetoothAudioProfileFlags::None) {
+            return true;
+        }
+        return false;
+    }
+
+    bool UpdatePostConnectTracking(
+        const std::vector<BluetoothDeviceEntry>& devices,
+        bool battery_io_ran) noexcept {
+        std::unordered_set<std::wstring> curr_connected;
+        bool any_newly_connected = false;
+        bool any_missing_details = false;
+
+        for (const BluetoothDeviceEntry& d : devices) {
+            if (!d.is_paired || !d.is_connected || d.IsHostPeer() || d.id.empty()) {
+                continue;
+            }
+            curr_connected.insert(d.id);
+            if (has_baseline_connections_ &&
+                last_connected_non_host_ids_.find(d.id) == last_connected_non_host_ids_.end()) {
+                any_newly_connected = true;
+            }
+            if (DeviceNeedsPostConnectSettle(d)) {
+                any_missing_details = true;
+            }
+        }
+
+        const bool had_baseline = has_baseline_connections_;
+        has_baseline_connections_ = true;
+        last_connected_non_host_ids_ = std::move(curr_connected);
+
+        if (!had_baseline) {
+            settle_checks_remaining_ = 0;
+            return false;
+        }
+
+        if (any_newly_connected) {
+            if (!battery_io_ran || any_missing_details) {
+                settle_checks_remaining_ = 2;
+                settle_deadline_ = std::chrono::steady_clock::now() + kPostConnectSettleFirstDelay;
+            } else {
+                settle_checks_remaining_ = 0;
+            }
+        } else if (!any_missing_details || last_connected_non_host_ids_.empty()) {
+            settle_checks_remaining_ = 0;
+        }
+
+        return any_newly_connected;
+    }
+
     void StartSingleTransportWatcher(
         SingleWatcherState& ws,
         const winrt::hstring& selector,
@@ -3634,7 +4045,8 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
         const std::vector<ParsedAepRecord>& raw_aeps,
         const std::vector<ClassicWin32DeviceRecord>& classic_records,
         bool include_unpaired,
-        bool allow_expensive_battery_io) {
+        bool allow_expensive_battery_io,
+        bool force_battery_refresh = false) {
         struct MergedBuilder {
             BluetoothDeviceEntry entry{};
             bool has_classic_aep = false;
@@ -3998,8 +4410,10 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
 
         const auto now = std::chrono::steady_clock::now();
         bool any_connected_needs_query = false;
+        std::vector<uint8_t> needs_battery_query(out.size(), 0);
 
-        for (BluetoothDeviceEntry& d : out) {
+        for (size_t i = 0; i < out.size(); ++i) {
+            BluetoothDeviceEntry& d = out[i];
             if (!d.is_connected || d.IsHostPeer()) {
                 d.battery_percent.reset();
                 d.batteries.clear();
@@ -4024,21 +4438,27 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
                     d.battery_percent.reset();
                     d.batteries.clear();
                 }
-            } else if (cache_it != battery_cache_.end() &&
+            } else if (!force_battery_refresh &&
+                       cache_it != battery_cache_.end() &&
                        (now - cache_it->second.updated_at) < kBatteryCacheTtl) {
                 d.battery_percent = cache_it->second.percent;
                 d.batteries = cache_it->second.batteries;
             } else {
                 d.battery_percent.reset();
                 d.batteries.clear();
+                needs_battery_query[i] = 1;
                 any_connected_needs_query = true;
             }
         }
 
         if (allow_expensive_battery_io && any_connected_needs_query) {
-            PopulatePnpBatteryLevels(out);
+            PopulatePnpBatteryLevels(out, &needs_battery_query);
 
-            for (BluetoothDeviceEntry& d : out) {
+            for (size_t i = 0; i < out.size(); ++i) {
+                if (needs_battery_query[i] == 0) {
+                    continue;
+                }
+                BluetoothDeviceEntry& d = out[i];
                 if (!d.is_connected || !d.is_paired || d.IsHostPeer()) {
                     d.battery_percent.reset();
                     d.batteries.clear();
@@ -4054,11 +4474,17 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
                 const bool pnp_already_multi = d.batteries.size() > 1;
                 if (!pnp_already_multi && d.address != 0 && HasBleAepForDevice(d)) {
                     auto gatt_it = gatt_battery_attempt_.find(d.address);
-                    if (gatt_it == gatt_battery_attempt_.end() ||
-                        (now - gatt_it->second) >= kBatteryCacheTtl) {
-                        gatt_battery_attempt_[d.address] = now;
+                    const auto gatt_cooldown =
+                        (gatt_it != gatt_battery_attempt_.end() && gatt_it->second.had_readings)
+                            ? kBatteryCacheTtl
+                            : kEmptyGattRetryCooldown;
+                    if (force_battery_refresh ||
+                        gatt_it == gatt_battery_attempt_.end() ||
+                        (now - gatt_it->second.attempted_at) >= gatt_cooldown) {
                         auto gatt_readings = QueryBleGattBatteriesCached(
                             d.address, active_ble_devices_);
+                        gatt_battery_attempt_[d.address] = GattBatteryAttempt{
+                            now, !gatt_readings.empty()};
                         if (!gatt_readings.empty()) {
                             const bool gatt_richer =
                                 d.batteries.empty() ||
@@ -4086,9 +4512,13 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
 
                 auto cache_it = battery_cache_.find(d.id);
                 if (cache_it != battery_cache_.end()) {
-                    d.battery_percent = cache_it->second.percent;
-                    d.batteries = cache_it->second.batteries;
-                    cache_it->second.updated_at = now;
+                    if (force_battery_refresh ||
+                        (now - cache_it->second.updated_at) >= kBatteryCacheTtl) {
+                        battery_cache_.erase(cache_it);
+                    } else {
+                        d.battery_percent = cache_it->second.percent;
+                        d.batteries = cache_it->second.batteries;
+                    }
                 }
             }
         }
@@ -4288,7 +4718,10 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
         EnqueueCommand(std::move(conn_cmd));
     }
 
-    void RefreshState(bool force_publish, bool allow_battery_io = true) noexcept {
+    void RefreshState(
+        bool force_publish,
+        bool allow_battery_io = true,
+        bool force_battery_refresh = false) noexcept {
         PruneClosedPlaybackConnections();
 
         bool supported = false;
@@ -4304,6 +4737,7 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
             CloseAllBleConnections();
             RestoreLocalDiscoverabilityIfModified(true);
             StopDeviceWatcher();
+            StopPassiveMonitors();
             AbortActivePairingInternal(false);
             battery_cache_.clear();
             gatt_battery_attempt_.clear();
@@ -4338,6 +4772,7 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
         const bool just_enabled = !was_radio_enabled_;
         was_radio_enabled_ = true;
         EnsureLocalAdapterName(true);
+        EnsurePassiveMonitorsRunning();
 
         if (discovery_active_) {
             EnableLocalDiscoverabilityForSession();
@@ -4390,7 +4825,13 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
         cached_classic_time_ = std::chrono::steady_clock::now();
 
         auto merged_devices = BuildMergedDeviceList(
-            raw_aeps, cached_classic_records_, discovery_active_, allow_battery_io);
+            raw_aeps,
+            cached_classic_records_,
+            discovery_active_,
+            allow_battery_io,
+            force_battery_refresh);
+
+        (void)UpdatePostConnectTracking(merged_devices, allow_battery_io);
 
         if (scan_session_active_ &&
             (!HasAnyRunningDiscoveryWatcher() ||
@@ -4532,6 +4973,15 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
         }
 
         auto merged_devices = BuildMergedDeviceList(raw_aeps, cached_classic_records_, true, false);
+        const bool newly_connected_in_delta = UpdatePostConnectTracking(merged_devices, false);
+        if (newly_connected_in_delta) {
+            std::lock_guard lock(queue_mutex_);
+            passive_refresh_invalidate_battery_ = true;
+            if (!passive_refresh_scheduled_) {
+                passive_refresh_scheduled_ = true;
+                passive_refresh_deadline_ = now + kPassiveRefreshDebounceWindow;
+            }
+        }
         const bool scanning_now = discovery_active_ && scan_session_active_;
         const bool discoverable_now = discovery_active_ && enabled;
         EnsureLocalAdapterName(true);
@@ -4602,6 +5052,7 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
             CloseAllBleConnections();
             RestoreLocalDiscoverabilityIfModified(true);
             StopDeviceWatcher();
+            StopPassiveMonitors();
             AbortActivePairingInternal(false);
             battery_cache_.clear();
             gatt_battery_attempt_.clear();
@@ -4823,7 +5274,7 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
         std::optional<BluetoothDeviceEntry> updated_opt;
         bool achieved = false;
         constexpr uint32_t kPollIntervalMs = 250;
-        const uint32_t max_wait_ms = connect ? 2500u : 1250u;
+        const uint32_t max_wait_ms = connect ? 4000u : 1500u;
         uint32_t waited_ms = 0;
         bool midway_wake_sent = false;
 
@@ -4847,7 +5298,11 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
         }
 
         if (connect && achieved && !stop_requested_.load(std::memory_order_acquire)) {
-            RefreshState(false, true);
+            battery_cache_.erase(entry.id);
+            if (entry.address != 0) {
+                gatt_battery_attempt_.erase(entry.address);
+            }
+            RefreshState(false, true, true);
         }
 
         std::wstring result_msg;
@@ -5671,6 +6126,9 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
             std::vector<WatcherDelta> watcher_batch;
             bool scan_expired = false;
             bool status_expired = false;
+            bool passive_refresh_due = false;
+            bool passive_invalidate_battery = false;
+            bool settle_refresh_due = false;
 
             {
                 std::unique_lock lock(queue_mutex_);
@@ -5684,6 +6142,21 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
                     if (watcher_flush_scheduled_ && now >= watcher_flush_deadline_) {
                         watcher_batch.swap(pending_watcher_deltas_);
                         watcher_flush_scheduled_ = false;
+                        break;
+                    }
+                    if (passive_refresh_scheduled_ && now >= passive_refresh_deadline_) {
+                        passive_refresh_scheduled_ = false;
+                        passive_invalidate_battery = passive_refresh_invalidate_battery_;
+                        passive_refresh_invalidate_battery_ = false;
+                        passive_refresh_due = true;
+                        break;
+                    }
+                    if (settle_checks_remaining_ > 0 && now >= settle_deadline_) {
+                        --settle_checks_remaining_;
+                        if (settle_checks_remaining_ > 0) {
+                            settle_deadline_ = now + kPostConnectSettleSecondDelay;
+                        }
+                        settle_refresh_due = true;
                         break;
                     }
                     if (scan_session_active_ && now >= scan_deadline_) {
@@ -5711,6 +6184,12 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
 
                     if (watcher_flush_scheduled_) {
                         consider_deadline(watcher_flush_deadline_);
+                    }
+                    if (passive_refresh_scheduled_) {
+                        consider_deadline(passive_refresh_deadline_);
+                    }
+                    if (settle_checks_remaining_ > 0) {
+                        consider_deadline(settle_deadline_);
                     }
                     if (scan_session_active_) {
                         consider_deadline(scan_deadline_);
@@ -5799,6 +6278,14 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
                 ProcessWatcherDeltas(watcher_batch);
             }
 
+            if (passive_refresh_due && !stop_requested_.load(std::memory_order_acquire)) {
+                RefreshState(false, true, passive_invalidate_battery);
+            }
+
+            if (settle_refresh_due && !stop_requested_.load(std::memory_order_acquire)) {
+                RefreshState(false, true, true);
+            }
+
             if (scan_expired && !stop_requested_.load(std::memory_order_acquire)) {
                 MutateAndPublish(
                     [](BluetoothSnapshot& s) {
@@ -5826,6 +6313,7 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
 
         SyncInboundAuthRegistration(false);
         StopDeviceWatcher();
+        StopPassiveMonitors();
         AbortActivePairingInternal(false);
         RestoreLocalDiscoverabilityIfModified(false);
         CloseAllPlaybackConnections();
@@ -5876,6 +6364,8 @@ bool BluetoothService::Start(StateChangedCallback callback) {
         impl_->pending_commands_.clear();
         impl_->pending_watcher_deltas_.clear();
         impl_->watcher_flush_scheduled_ = false;
+        impl_->passive_refresh_scheduled_ = false;
+        impl_->passive_refresh_invalidate_battery_ = false;
         impl_->has_status_deadline_ = false;
         impl_->discovery_active_ = false;
         impl_->scan_session_active_ = false;
@@ -5888,6 +6378,11 @@ bool BluetoothService::Start(StateChangedCallback callback) {
             impl_->pending_commands_.push_back(Impl::Command{Impl::CommandType::Refresh});
         }
     }
+
+    // Worker thread is joined above; reset worker-exclusive passive tracking before respawn.
+    impl_->has_baseline_connections_ = false;
+    impl_->settle_checks_remaining_ = 0;
+    impl_->last_connected_non_host_ids_.clear();
 
     // Prime initial Bluetooth support & radio power state synchronously via lightweight
     // Win32/CfgMgr32 checks before spawning the async WinRT worker so the first Quick Settings
