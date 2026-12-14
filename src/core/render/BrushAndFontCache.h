@@ -480,6 +480,19 @@ public:
         DrawIconGlyph(render_target, static_cast<wchar_t>(glyph), bounds_dip, GetBrush(brush_role), icon_size_dip);
     }
 
+    // Only enables DirectWrite color-font glyph enumeration when text may contain color emoji/symbols;
+    // plain ASCII, numbers, CJK, and monochrome UI glyphs take the fast monochrome D2D path.
+    [[nodiscard]] static D2D1_DRAW_TEXT_OPTIONS ResolveDrawTextOptions(std::wstring_view text) noexcept {
+        for (const wchar_t ch : text) {
+            if ((ch >= 0xD800u && ch <= 0xDFFFu) ||
+                (ch >= 0x2000u && ch <= 0x33FFu) ||
+                ch == 0xFE0Fu) {
+                return D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+            }
+        }
+        return D2D1_DRAW_TEXT_OPTIONS_NONE;
+    }
+
 private:
     void ComputeRoleColors(const ResolvedTheme& theme, std::array<ColorRgba, static_cast<size_t>(ThemeBrushRole::Count)>& out_colors) const noexcept;
     bool RebuildSemanticTextFormats(const ResolvedTheme& theme);

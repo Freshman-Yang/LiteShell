@@ -177,6 +177,7 @@ void SwapChainSurface::ReleaseSurfaceResources() noexcept {
     swap_chain_.Reset();
     d2d_context_.Reset();
     using_dcomp_ = false;
+    swap_chain_opaque_alpha_mode_ = false;
 
     if (render_engine_ != nullptr && render_engine_->IsInitialized()) {
         auto lock = render_engine_->AcquireDeviceLock();
@@ -234,29 +235,47 @@ bool SwapChainSurface::RecreateSurfaceResources() {
     sc_desc.BufferCount = 2;
     sc_desc.Scaling = DXGI_SCALING_STRETCH;
     sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    sc_desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    sc_desc.AlphaMode = opaque_alpha_mode_ ? DXGI_ALPHA_MODE_IGNORE : DXGI_ALPHA_MODE_PREMULTIPLIED;
     sc_desc.Flags = 0;
 
     bool dcomp_bound = false;
+    bool actual_opaque_alpha = opaque_alpha_mode_;
     HRESULT device_lost_hr = S_OK;
     if (IDCompositionDevice* dcomp_dev = render_engine_->GetDCompDevice()) {
-        HRESULT hr = dxgi_factory->CreateSwapChainForComposition(
-            d3d_device,
-            &sc_desc,
-            nullptr,
-            &swap_chain_);
-        if (FAILED(hr) || !swap_chain_) {
-            if (RenderEngine::IsDeviceLostHResult(hr)) {
-                device_lost_hr = hr;
-            }
-            sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-            hr = dxgi_factory->CreateSwapChainForComposition(
+        auto try_create_dcomp_swap_chain = [&](DXGI_ALPHA_MODE alpha_mode) -> HRESULT {
+            sc_desc.AlphaMode = alpha_mode;
+            sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            HRESULT local_hr = dxgi_factory->CreateSwapChainForComposition(
                 d3d_device,
                 &sc_desc,
                 nullptr,
                 &swap_chain_);
+            if (FAILED(local_hr) || !swap_chain_) {
+                if (RenderEngine::IsDeviceLostHResult(local_hr)) {
+                    device_lost_hr = local_hr;
+                    return local_hr;
+                }
+                sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                local_hr = dxgi_factory->CreateSwapChainForComposition(
+                    d3d_device,
+                    &sc_desc,
+                    nullptr,
+                    &swap_chain_);
+                if (FAILED(local_hr) && RenderEngine::IsDeviceLostHResult(local_hr)) {
+                    device_lost_hr = local_hr;
+                }
+            }
+            return local_hr;
+        };
+
+        HRESULT hr = try_create_dcomp_swap_chain(
+            opaque_alpha_mode_ ? DXGI_ALPHA_MODE_IGNORE : DXGI_ALPHA_MODE_PREMULTIPLIED);
+        if ((FAILED(hr) || !swap_chain_) && opaque_alpha_mode_ && !FAILED(device_lost_hr)) {
+            swap_chain_.Reset();
+            hr = try_create_dcomp_swap_chain(DXGI_ALPHA_MODE_PREMULTIPLIED);
         }
         if (SUCCEEDED(hr) && swap_chain_) {
+            actual_opaque_alpha = (sc_desc.AlphaMode == DXGI_ALPHA_MODE_IGNORE);
             hr = dcomp_dev->CreateTargetForHwnd(hwnd_, TRUE, &dcomp_target_);
             if (SUCCEEDED(hr) && dcomp_target_) {
                 hr = dcomp_dev->CreateVisual(&dcomp_visual_);
@@ -322,7 +341,11 @@ bool SwapChainSurface::RecreateSurfaceResources() {
         }
         (void)dxgi_factory->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);
         using_dcomp_ = false;
+        actual_opaque_alpha = true;
     }
+
+    applied_opaque_alpha_request_ = opaque_alpha_mode_;
+    swap_chain_opaque_alpha_mode_ = dcomp_bound ? actual_opaque_alpha : true;
 
     if (!CreateBackBufferTargetBitmap()) {
         const HRESULT removed_reason = d3d_device->GetDeviceRemovedReason();
@@ -359,7 +382,9 @@ bool SwapChainSurface::CreateBackBufferTargetBitmap() {
         D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
         D2D1::PixelFormat(
             DXGI_FORMAT_B8G8R8A8_UNORM,
-            using_dcomp_ ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+            (using_dcomp_ && !swap_chain_opaque_alpha_mode_)
+                ? D2D1_ALPHA_MODE_PREMULTIPLIED
+                : D2D1_ALPHA_MODE_IGNORE),
         static_cast<float>(dpi_),
         static_cast<float>(dpi_));
 
@@ -384,6 +409,7 @@ bool SwapChainSurface::Resize(int32_t width_px, int32_t height_px, uint32_t dpi)
     const uint32_t target_dpi = (dpi > 0) ? dpi : dpi_;
 
     if (!is_suspended_ && d2d_context_ != nullptr && target_bitmap_ != nullptr && swap_chain_ != nullptr &&
+        applied_opaque_alpha_request_ == opaque_alpha_mode_ &&
         clamped_w == width_px_ && clamped_h == height_px_ && target_dpi == dpi_) {
         return true;
     }
@@ -392,7 +418,8 @@ bool SwapChainSurface::Resize(int32_t width_px, int32_t height_px, uint32_t dpi)
     height_px_ = clamped_h;
     dpi_ = target_dpi;
 
-    if (is_suspended_ || !swap_chain_ || !d2d_context_ || !target_bitmap_) {
+    if (is_suspended_ || !swap_chain_ || !d2d_context_ || !target_bitmap_ ||
+        applied_opaque_alpha_request_ != opaque_alpha_mode_) {
         return RecreateSurfaceResources();
     }
 
@@ -428,6 +455,14 @@ bool SwapChainSurface::Resize(int32_t width_px, int32_t height_px, uint32_t dpi)
     full_surface_dirty_ = true;
     dirty_rects_px_.clear();
     return true;
+}
+
+void SwapChainSurface::SetOpaqueAlphaMode(bool opaque) noexcept {
+    if (opaque_alpha_mode_ == opaque) {
+        return;
+    }
+    opaque_alpha_mode_ = opaque;
+    Invalidate();
 }
 
 void SwapChainSurface::SetDpi(uint32_t dpi) noexcept {
@@ -532,6 +567,7 @@ bool SwapChainSurface::BeginDraw(std::optional<ColorRgba> clear_color) {
     }
 
     if (is_suspended_ || !d2d_context_ || !target_bitmap_ || !swap_chain_ ||
+        applied_opaque_alpha_request_ != opaque_alpha_mode_ ||
         bound_generation_id_ != render_engine_->GetDeviceGenerationId()) {
         if (!RecreateSurfaceResources()) {
             return false;
@@ -551,8 +587,11 @@ bool SwapChainSurface::BeginDraw(std::optional<ColorRgba> clear_color) {
 
     if (clear_color.has_value()) {
         d2d_context_->Clear(ToD2DColorF(*clear_color));
-    } else if (using_dcomp_) {
-        d2d_context_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    } else {
+        d2d_context_->Clear(
+            (using_dcomp_ && !swap_chain_opaque_alpha_mode_)
+                ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f)
+                : D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
     }
 
     return true;
@@ -810,7 +849,9 @@ void SwapChainSurface::CaptureBackBufferBeforePresentLocked(
         D2D1_BITMAP_OPTIONS_NONE,
         D2D1::PixelFormat(
             DXGI_FORMAT_B8G8R8A8_UNORM,
-            using_dcomp_ ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+            (using_dcomp_ && !swap_chain_opaque_alpha_mode_)
+                ? D2D1_ALPHA_MODE_PREMULTIPLIED
+                : D2D1_ALPHA_MODE_IGNORE),
         96.0f,
         96.0f);
     ComPtr<ID2D1Bitmap1> src_bmp;

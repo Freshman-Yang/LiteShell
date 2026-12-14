@@ -74,6 +74,13 @@ public:
         return using_dcomp_;
     }
 
+    // Enables DXGI_ALPHA_MODE_IGNORE on fully opaque DirectComposition windows so DWM can
+    // promote them to Hardware Composed Independent Flip (MPO) instead of alpha-blending every frame.
+    void SetOpaqueAlphaMode(bool opaque) noexcept;
+    [[nodiscard]] bool IsOpaqueAlphaMode() const noexcept {
+        return opaque_alpha_mode_;
+    }
+
     [[nodiscard]] IDCompositionVisual* GetDCompVisual() const noexcept {
         return dcomp_visual_.Get();
     }
@@ -196,6 +203,9 @@ private:
     uint64_t bound_generation_id_{0};
 
     bool using_dcomp_{false};
+    bool opaque_alpha_mode_{false};
+    bool applied_opaque_alpha_request_{false};
+    bool swap_chain_opaque_alpha_mode_{false};
     bool is_suspended_{false};
     bool is_drawing_{false};
     bool clip_pushed_in_draw_{false};

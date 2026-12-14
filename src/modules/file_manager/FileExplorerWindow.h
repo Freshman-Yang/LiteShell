@@ -230,6 +230,7 @@ private:
     void ReleaseFrozenGdiSnapshot() noexcept;
     void PaintFrozenGdiSnapshot(HDC hdc) const noexcept;
     void ClearGdiRedirectionBitmap() noexcept;
+    [[nodiscard]] bool IsGlassBackdropActive() const noexcept;
 
     void OnActiveTabSwitched(const ExplorerTabState& active_tab, bool restore_viewport_anchor);
     void HandleNavigationRequest(const std::wstring& target_path, SidebarOpenDisposition disposition);

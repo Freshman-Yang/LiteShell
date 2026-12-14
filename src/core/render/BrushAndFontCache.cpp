@@ -2083,11 +2083,19 @@ bool BrushAndFontCache::TryDrawCustomVectorGlyph(
         // 2. Paint crisp native Segoe Fluent Icons 0xE74D outline directly on top
         if (IDWriteTextFormat* icon_format = GetOrCreateIconFormat(clamped_size)) {
             const wchar_t bin_str[2] = {static_cast<wchar_t>(FluentIconGlyph::RecycleBinEmpty), L'\0'};
-            const D2D1_RECT_F layout_rect = D2D1::RectF(
-                bounds_dip.left, bounds_dip.top, bounds_dip.right, bounds_dip.bottom);
-            render_target->DrawText(
-                bin_str, 1, icon_format, layout_rect, brush,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            if (auto layout = GetOrCreateTextLayout(
+                    std::wstring_view(bin_str, 1), icon_format, bounds_dip.Width(), bounds_dip.Height(), false)) {
+                render_target->DrawTextLayout(
+                    D2D1::Point2F(bounds_dip.left, bounds_dip.top),
+                    layout.Get(),
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE);
+            } else {
+                const D2D1_RECT_F layout_rect = D2D1::RectF(
+                    bounds_dip.left, bounds_dip.top, bounds_dip.right, bounds_dip.bottom);
+                render_target->DrawText(
+                    bin_str, 1, icon_format, layout_rect, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
         }
         return true;
     }
@@ -2134,12 +2142,34 @@ void BrushAndFontCache::DrawIconGlyph(
         return;
     }
 
-    const wchar_t glyph_str[2] = {glyph_code, L'\0'};
+    const float layout_w = bounds_dip.Width();
+    const float layout_h = bounds_dip.Height();
+    const D2D1_POINT_2F origin = D2D1::Point2F(bounds_dip.left, bounds_dip.top);
     const D2D1_RECT_F layout_rect = D2D1::RectF(
         bounds_dip.left,
         bounds_dip.top,
         bounds_dip.right,
         bounds_dip.bottom);
+
+    auto draw_cached_glyph = [&](wchar_t code, ID2D1Brush* target_brush) {
+        const wchar_t str[2] = {code, L'\0'};
+        if (auto layout = GetOrCreateTextLayout(
+                std::wstring_view(str, 1), icon_format, layout_w, layout_h, false)) {
+            render_target->DrawTextLayout(
+                origin,
+                layout.Get(),
+                target_brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE);
+            return;
+        }
+        render_target->DrawText(
+            str,
+            1,
+            icon_format,
+            layout_rect,
+            target_brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE);
+    };
 
     // For partial Wi-Fi signal levels (1..3 bars), paint a subtle full-bar background track
     // underneath in the same em-box so weak signals remain unmistakably recognizable as Wi-Fi.
@@ -2156,25 +2186,12 @@ void BrushAndFontCache::DrawIconGlyph(
                 raw_col.b,
                 std::clamp(raw_col.a * brush_op * 0.28f, 0.0f, 1.0f)};
             if (ID2D1SolidColorBrush* track_brush = GetOrCreateSolidBrush(track_col)) {
-                const wchar_t track_str[2] = {static_cast<wchar_t>(FluentIconGlyph::Wifi), L'\0'};
-                render_target->DrawText(
-                    track_str,
-                    1,
-                    icon_format,
-                    layout_rect,
-                    track_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                draw_cached_glyph(static_cast<wchar_t>(FluentIconGlyph::Wifi), track_brush);
             }
         }
     }
 
-    render_target->DrawText(
-        glyph_str,
-        1,
-        icon_format,
-        layout_rect,
-        brush,
-        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    draw_cached_glyph(glyph_code, brush);
 }
 
 } // namespace liteshell::core

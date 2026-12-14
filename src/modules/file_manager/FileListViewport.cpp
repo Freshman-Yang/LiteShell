@@ -2531,7 +2531,7 @@ void FileListViewport::PaintListOrGridItem(
                         D2D1::Point2F(name_left, item_local_rect_dip.top),
                         layout.Get(),
                         fg,
-                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                        core::BrushAndFontCache::ResolveDrawTextOptions(entry.display_name));
                 }
             }
         }
@@ -2574,7 +2574,7 @@ void FileListViewport::PaintListOrGridItem(
                     D2D1::Point2F(col_x + 8.0f, item_local_rect_dip.top),
                     layout.Get(),
                     sec_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                    core::BrushAndFontCache::ResolveDrawTextOptions(col_text));
             }
         }
         col_x += cw;

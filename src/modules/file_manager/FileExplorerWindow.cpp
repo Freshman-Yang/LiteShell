@@ -662,6 +662,10 @@ bool FileExplorerWindow::InitializeAndShow(
         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
     const SizeI client_px = GetClientSizePx();
+    if (host_ctx_.themeManager != nullptr) {
+        const auto theme = host_ctx_.themeManager->GetResolvedTheme();
+        surface_.SetOpaqueAlphaMode(!core::ThemeManager::IsGlassStyleActive(theme, true));
+    }
     if (!surface_.Initialize(
             host_ctx_.renderEngine,
             hwnd,
@@ -3040,12 +3044,22 @@ void FileExplorerWindow::ApplyThemeAndMaterial() {
             backdrop_active_ = ApplyBackdropMaterial(os::WindowBackdropMode::Blur);
         }
     }
-    widget_host_.SetForceOpaqueSurface(!backdrop_active_);
+    const bool use_opaque_surface = !IsGlassBackdropActive();
+    widget_host_.SetForceOpaqueSurface(use_opaque_surface);
+    surface_.SetOpaqueAlphaMode(use_opaque_surface);
     (void)::SetWindowThemeNonClientAttributes(GetHwnd(), wtnca_flags, WTNCA_VALIDBITS);
     widget_host_.InvalidateAll();
     if (IsVisible() && !::IsIconic(GetHwnd())) {
         RenderFrame();
     }
+}
+
+bool FileExplorerWindow::IsGlassBackdropActive() const noexcept {
+    if (host_ctx_.themeManager != nullptr) {
+        const auto theme = host_ctx_.themeManager->GetResolvedTheme();
+        return core::ThemeManager::IsGlassStyleActive(theme, backdrop_active_);
+    }
+    return backdrop_active_;
 }
 
 void FileExplorerWindow::ReleaseFrozenGdiSnapshot() noexcept {
@@ -4129,7 +4143,7 @@ void FileExplorerWindow::RenderFrame() {
         dirty_while_frozen_ = true;
         return;
     }
-    widget_host_.SetForceOpaqueSurface(!backdrop_active_);
+    widget_host_.SetForceOpaqueSurface(!IsGlassBackdropActive());
     if (command_bar_ && show_command_bar_) {
         const DWORD seq = ::GetClipboardSequenceNumber();
         if (seq != last_clipboard_seq_) {
@@ -4138,7 +4152,7 @@ void FileExplorerWindow::RenderFrame() {
                 shell_view::FileOperationEngine::CanPasteFilesFromClipboard());
         }
     }
-    if (widget_host_.RenderToSurface(ColorRgba{0.0f, 0.0f, 0.0f, 0.0f}, false)) {
+    if (widget_host_.RenderToSurface(std::nullopt, false)) {
         ::ValidateRect(GetHwnd(), nullptr);
     }
 }
