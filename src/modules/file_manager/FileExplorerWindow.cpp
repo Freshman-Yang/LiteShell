@@ -4105,6 +4105,8 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
             const bool defer_to_wm_paint =
                 ((msg == WM_MOUSEMOVE) &&
                  ((wparam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0)) ||
+                (msg == WM_MOUSEWHEEL) ||
+                (msg == WM_MOUSEHWHEEL) ||
                 (msg == WM_TIMER);
             if (!defer_to_wm_paint) {
                 RenderFrame();
@@ -4175,9 +4177,7 @@ void FileExplorerWindow::RenderFrame() {
                 shell_view::FileOperationEngine::CanPasteFilesFromClipboard());
         }
     }
-    if (widget_host_.RenderToSurface(std::nullopt, false)) {
-        ::ValidateRect(GetHwnd(), nullptr);
-    }
+    (void)widget_host_.RenderToSurface(std::nullopt, false);
 }
 
 void FileExplorerWindow::CancelSearchTrack2DebounceTimer() noexcept {

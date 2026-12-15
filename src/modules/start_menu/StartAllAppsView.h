@@ -228,6 +228,7 @@ private:
     ui::SmoothScrollController smooth_scroll_;
 
     std::unordered_set<uint64_t> pending_icon_keys_;
+    bool icon_repaint_queued_ = false;
     bool show_keyboard_focus_ring_ = false;
 
     ActivateAppCallback on_activate_app_;

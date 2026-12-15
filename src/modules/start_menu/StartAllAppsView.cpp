@@ -825,6 +825,7 @@ void StartAllAppsView::LoadFromCatalog(bool preserve_state) {
     }
 
     pending_icon_keys_.clear();
+    icon_repaint_queued_ = false;
 
     std::vector<shell_view::CatalogAppEntry> raw_entries;
     bool indexing = false;
@@ -1197,6 +1198,7 @@ void StartAllAppsView::LoadFromCatalog(bool preserve_state) {
 
 void StartAllAppsView::ResetTransientUiState() noexcept {
     pending_icon_keys_.clear();
+    icon_repaint_queued_ = false;
     if (!expanded_folder_keys_.empty()) {
         expanded_folder_keys_.clear();
         for (auto& folder : folders_) {
@@ -1273,6 +1275,7 @@ void StartAllAppsView::ReleaseAllMemory() noexcept {
     bucket_row_index_.fill(-1);
 
     pending_icon_keys_.clear();
+    icon_repaint_queued_ = false;
 
     total_content_height_dip_ = 0.0f;
     scroll_offset_dip_ = 0.0f;
@@ -1293,6 +1296,7 @@ void StartAllAppsView::ReleaseAllMemory() noexcept {
 
 void StartAllAppsView::OnDeviceLost() noexcept {
     pending_icon_keys_.clear();
+    icon_repaint_queued_ = false;
 }
 
 void StartAllAppsView::CloseJumpOverlay() {
@@ -1643,9 +1647,29 @@ void StartAllAppsView::ScheduleVisibleIcons(size_t first_row, size_t last_row) {
                     self->pending_icon_keys_.erase(ready_key);
                     ID2D1Bitmap1* placeholder =
                         (pool_ptr != nullptr) ? pool_ptr->GetPlaceholderBitmap() : nullptr;
-                    if (self->IsVisible() && !self->in_paint_pass_ &&
-                        bmp != nullptr && bmp != placeholder) {
-                        self->Invalidate();
+                    if (!self->IsVisible() || self->in_paint_pass_ ||
+                        self->jump_overlay_active_ || self->icon_repaint_queued_ ||
+                        bmp == nullptr || bmp == placeholder ||
+                        self->icon_pipeline_ == nullptr || self->rows_.empty() ||
+                        self->last_visible_first_ >= self->rows_.size() ||
+                        self->last_visible_first_ > self->last_visible_last_) {
+                        return;
+                    }
+                    const size_t vis_end =
+                        (std::min)(self->last_visible_last_, self->rows_.size() - 1);
+                    for (size_t row_idx = self->last_visible_first_; row_idx <= vis_end; ++row_idx) {
+                        const auto* vis_app = self->GetRowIconSourceApp(self->rows_[row_idx]);
+                        if (vis_app == nullptr || vis_app->action_path.empty()) {
+                            continue;
+                        }
+                        const auto vis_req = shell_view::BuildSharedAppIconRequest(
+                            vis_app->action_path,
+                            vis_app->kind == shell_view::CatalogAppKind::Uwp);
+                        if (self->icon_pipeline_->ComputeRequestKey(vis_req) == ready_key) {
+                            self->icon_repaint_queued_ = true;
+                            self->Invalidate();
+                            return;
+                        }
                     }
                 }
             });
@@ -1664,6 +1688,7 @@ void StartAllAppsView::OnPaint(const ui::PaintContext& ctx) {
 }
 
 void StartAllAppsView::PaintListView(const ui::PaintContext& ctx) {
+    icon_repaint_queued_ = false;
     const RectF local = GetLocalBounds();
     if (local.IsEmpty()) {
         return;

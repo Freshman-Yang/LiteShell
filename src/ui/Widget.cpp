@@ -34,6 +34,30 @@ KeyModifiers QueryCurrentKeyModifiers() noexcept {
     return mods;
 }
 
+KeyModifiers QueryMouseMessageKeyModifiers(WPARAM wparam) noexcept {
+    const UINT mk = GET_KEYSTATE_WPARAM(wparam);
+    KeyModifiers mods = KeyModifiers::None;
+    if ((mk & MK_CONTROL) != 0) {
+        mods = mods | KeyModifiers::Ctrl;
+    }
+    if ((mk & MK_SHIFT) != 0) {
+        mods = mods | KeyModifiers::Shift;
+    }
+    if ((::GetKeyState(VK_MENU) & 0x8000) != 0) {
+        mods = mods | KeyModifiers::Alt;
+    }
+    if ((mk & MK_LBUTTON) != 0) {
+        mods = mods | KeyModifiers::LeftButton;
+    }
+    if ((mk & MK_RBUTTON) != 0) {
+        mods = mods | KeyModifiers::RightButton;
+    }
+    if ((mk & MK_MBUTTON) != 0) {
+        mods = mods | KeyModifiers::MiddleButton;
+    }
+    return mods;
+}
+
 // ============================================================================
 // Widget Implementation
 // ============================================================================
@@ -1358,6 +1382,9 @@ bool WidgetHost::RenderToSurface(std::optional<ColorRgba> clear_color, bool wait
 
     const bool presented = surface_->EndDrawAndPresent(wait_for_vblank);
     if (presented) {
+        if (hwnd_ != nullptr && ::IsWindow(hwnd_) != FALSE) {
+            ::ValidateRect(hwnd_, nullptr);
+        }
         const auto present_now = std::chrono::steady_clock::now();
         if (has_last_present_time_) {
             const std::chrono::duration<float, std::milli> present_dt = present_now - last_present_time_;
@@ -2258,7 +2285,7 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
 
             MouseEvent ev{};
             ev.window_pos_dip = pos_dip;
-            ev.modifiers = QueryCurrentKeyModifiers();
+            ev.modifiers = QueryMouseMessageKeyModifiers(wparam);
 
             UpdateHoveredWidget(hit, ev);
 
@@ -2416,7 +2443,7 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
             if (target != nullptr && target->IsEffectivelyEnabled()) {
                 MouseEvent ev{};
                 ev.window_pos_dip = pos_dip;
-                ev.modifiers = QueryCurrentKeyModifiers();
+                ev.modifiers = QueryMouseMessageKeyModifiers(wparam);
                 const short raw_delta = GET_WHEEL_DELTA_WPARAM(wparam);
                 ev.raw_wheel_delta = static_cast<int16_t>(raw_delta);
                 ev.wheel_delta = static_cast<float>(raw_delta) /

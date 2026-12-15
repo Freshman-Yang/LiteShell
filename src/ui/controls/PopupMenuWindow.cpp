@@ -1655,9 +1655,6 @@ void PopupMenuWindow::HandleWheelInput(float wheel_delta, int16_t raw_wheel_delt
             }
         },
         raw_wheel_delta);
-    if (is_open_ && surface_.HasDirtyRegion()) {
-        PaintMenuFrame();
-    }
 }
 
 void PopupMenuWindow::EnsureItemVisible(size_t index) {
@@ -2171,6 +2168,8 @@ std::optional<LRESULT> PopupMenuWindow::HandleMessage(UINT msg, WPARAM wparam, L
             const bool defer_to_wm_paint =
                 ((msg == WM_MOUSEMOVE) &&
                  ((wparam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0)) ||
+                (msg == WM_MOUSEWHEEL) ||
+                (msg == WM_MOUSEHWHEEL) ||
                 (msg == WM_TIMER);
             if (!defer_to_wm_paint) {
                 PaintMenuFrame();
