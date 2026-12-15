@@ -2531,10 +2531,12 @@ private:
 
         auto make_pwr_item = [&](PowerMenuAction act,
                                  core::FluentIconGlyph glyph,
-                                 std::wstring label) {
+                                 std::wstring label,
+                                 std::optional<core::ThemeBrushRole> badge_role = std::nullopt) {
             ui::PopupMenuItem it{};
             it.label = std::move(label);
             it.icon = glyph;
+            it.icon_badge_role = badge_role;
             it.on_invoke = [this, lifetime, act]() {
                 if (lifetime && lifetime->alive.load(std::memory_order_acquire) &&
                     bottom_bar_ != nullptr) {
@@ -2560,7 +2562,8 @@ private:
             menu_items.push_back(make_pwr_item(
                 PowerMenuAction::UpdateAndShutdown,
                 core::FluentIconGlyph::PowerButton,
-                std::wstring(Tr(StringId::StartMenuUpdateAndShutdown))));
+                std::wstring(Tr(StringId::StartMenuUpdateAndShutdown)),
+                core::ThemeBrushRole::Warning));
             menu_items.push_back(make_pwr_item(
                 PowerMenuAction::Shutdown,
                 core::FluentIconGlyph::PowerButton,
@@ -2568,7 +2571,8 @@ private:
             menu_items.push_back(make_pwr_item(
                 PowerMenuAction::UpdateAndRestart,
                 core::FluentIconGlyph::Restart,
-                std::wstring(Tr(StringId::StartMenuUpdateAndRestart))));
+                std::wstring(Tr(StringId::StartMenuUpdateAndRestart)),
+                core::ThemeBrushRole::Warning));
             if (pending_wu == os::PendingUpdateRebootState::InstallAtShutdownOnly) {
                 menu_items.push_back(make_pwr_item(
                     PowerMenuAction::Restart,

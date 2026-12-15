@@ -412,6 +412,19 @@ public:
                 }
             }
 
+            if (item.icon_badge_role.has_value() && !item.is_checked &&
+                (bmp != nullptr || item.icon != core::FluentIconGlyph::None)) {
+                const ColorRgba badge_base = ctx.brushes->GetBrushColor(*item.icon_badge_role);
+                const ColorRgba badge_col = badge_base.WithAlpha(badge_base.a * alpha_mul);
+                if (auto* badge_br = ctx.brushes->GetOrCreateSolidBrush(badge_col)) {
+                    const D2D1_ELLIPSE dot = D2D1::Ellipse(
+                        D2D1::Point2F(icon_col_rc.right - 0.5f, icon_col_rc.Center().y - 6.5f),
+                        3.0f,
+                        3.0f);
+                    ctx.dc->FillEllipse(dot, badge_br);
+                }
+            }
+
             // 2. Right column measurement & draw: Submenu chevron OR subtle 12 DIP TextSecondary shortcut hint
             const ColorRgba sec_base = ctx.brushes->GetBrushColor(core::ThemeBrushRole::TextSecondary);
             const ColorRgba sec_col = sec_base.WithAlpha(sec_base.a * alpha_mul);

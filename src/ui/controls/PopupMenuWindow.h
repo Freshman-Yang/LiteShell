@@ -56,6 +56,7 @@ struct PopupMenuItem {
     std::wstring label;
     std::wstring shortcut_hint;
     core::FluentIconGlyph icon = core::FluentIconGlyph::None;
+    std::optional<core::ThemeBrushRole> icon_badge_role;
     ID2D1Bitmap1* bitmap_icon = nullptr;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> owned_bitmap_icon;
     bool is_separator = false;
