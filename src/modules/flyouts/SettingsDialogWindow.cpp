@@ -51,7 +51,7 @@ struct WallpaperPreviewLayout {
     float desired_btn_w) noexcept {
     WallpaperPreviewLayout out{};
     const float card_w = (std::max)(220.0f, card_right - card_left);
-    const float inner_w = (std::max)(180.0f, card_w - 28.0f);
+    const float inner_w = (std::max)(180.0f, card_w - 26.0f);
     const bool primary_is_portrait = (primary_aspect_raw < 1.0f);
     const float primary_aspect = primary_is_portrait
         ? std::clamp(primary_aspect_raw, 1.0f / 2.40f, 1.0f / 1.25f)
@@ -85,7 +85,7 @@ struct WallpaperPreviewLayout {
     }
 
     out.row_height_dip = preview_h + 24.0f;
-    out.btn_x = card_right - 14.0f - out.btn_w;
+    out.btn_x = card_right - 12.0f - out.btn_w;
     out.btn_y_rel = out.main_y_rel + out.main_h - out.btn_h;
     return out;
 }
@@ -4333,14 +4333,12 @@ private:
             SettingRow r{};
             r.kind = RowKind::Toggle;
             r.title = std::wstring(TrZhEn(L"透明效果", L"Transparency effects"));
-            r.subtitle = suppressed_by_power_saver
-                ? std::wstring(TrZhEn(
-                      L"已由节电模式临时关闭",
-                      L"Temporarily off in Energy Saver"))
-                : std::wstring(TrZhEn(
-                      L"关闭后所有窗口与面板将改为纯色不透明",
-                      L"Turn off to make all windows and panels opaque"));
-            r.height_dip = kCardRowTallHeightDip;
+            if (suppressed_by_power_saver) {
+                r.subtitle = std::wstring(TrZhEn(
+                    L"已由节电模式临时关闭",
+                    L"Temporarily off in Energy Saver"));
+            }
+            r.height_dip = r.subtitle.empty() ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
             r.toggle_on = core::ThemeManager::QueryEffectiveTransparencyEnabled();
             r.on_toggle = [this](bool on) {
                 const bool saver_active = os::PowerAndSession::IsEffectivePowerSaverActive();
@@ -4525,7 +4523,7 @@ private:
             } else {
                 const ColorRgba active_solid = theme_cfg.wallpaper.fallback_solid_color;
                 InlineActionBtn color_btn{};
-                color_btn.label = std::wstring(TrZhEn(L"选择颜色", L"Choose color"));
+                color_btn.label = FormatColorHexW(active_solid);
                 color_btn.has_color_preview = true;
                 color_btn.preview_color = active_solid;
                 color_btn.on_click = [this, active_solid](const RectI&) {
@@ -5257,7 +5255,6 @@ private:
             InlineActionBtn add_btn{};
             add_btn.label = std::wstring(TrZhEn(L"添加目录", L"Add folder"));
             add_btn.icon = core::FluentIconGlyph::Add;
-            add_btn.accent = true;
             add_btn.on_click = [this](const RectI&) {
                 if (owner_) owner_->BrowseAndAddCustomScanFolder();
             };
@@ -5909,13 +5906,12 @@ private:
                 SettingRow r{};
                 r.kind = RowKind::Dropdown;
                 r.title = std::wstring(TrZhEn(L"当前显示器", L"Select display"));
-                r.subtitle = disp.is_primary
-                    ? std::wstring(TrZhEn(L"当前主显示器", L"Primary display"))
-                    : std::format(
-                          L"{} {}",
-                          TrZhEn(L"扩展显示器 · 显示器", L"Secondary display · Display"),
-                          owner_->selected_display_index_ + 1);
-                r.height_dip = kCardRowTallHeightDip;
+                if (owner_->displays_.size() > 1) {
+                    r.subtitle = disp.is_primary
+                        ? std::wstring(TrZhEn(L"主显示器", L"Primary display"))
+                        : std::wstring(TrZhEn(L"扩展显示器", L"Secondary display"));
+                }
+                r.height_dip = r.subtitle.empty() ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
 
                 InlineActionBtn combo{};
                 combo.label = disp.friendly_name;
@@ -8574,10 +8570,7 @@ private:
                     r.title = std::wstring(TrZhEn(
                         L"低电量自动开启节电模式",
                         L"Automatically turn on energy saver at"));
-                    r.subtitle = std::wstring(TrZhEn(
-                        L"与系统节能阈值同步，低于设定电量时自动启用节电",
-                        L"Synced with Windows Energy Saver threshold"));
-                    r.height_dip = kCardRowTallHeightDip;
+                    r.height_dip = kCardRowCompactHeightDip;
 
                     InlineActionBtn combo{};
                     combo.label = FormatEnergySaverThresholdLabel(pwr.energy_saver_threshold_percent);
@@ -8616,10 +8609,7 @@ private:
                     r.title = std::wstring(TrZhEn(
                         L"接通电源后自动关闭节电模式",
                         L"Turn off energy saver when plugged in"));
-                    r.subtitle = std::wstring(TrZhEn(
-                        L"插入电源时自动恢复亮度、刷新率与界面动效",
-                        L"Restore brightness, refresh rate, and animations on AC power"));
-                    r.height_dip = kCardRowTallHeightDip;
+                    r.height_dip = kCardRowCompactHeightDip;
                     r.toggle_on = auto_disable_on_ac;
                     r.on_toggle = [this](bool on) {
                         if (!owner_ || !owner_->ctx_.configCenter) return;
@@ -11662,12 +11652,7 @@ private:
                 SettingRow r{};
                 r.kind = RowKind::Toggle;
                 r.title = std::wstring(TrZhEn(L"使用系统代理服务器", L"Use a proxy server"));
-                if (px.enabled && !px.server.empty()) {
-                    r.subtitle = px.server;
-                    r.height_dip = kCardRowTallHeightDip;
-                } else {
-                    r.height_dip = kCardRowCompactHeightDip;
-                }
+                r.height_dip = kCardRowCompactHeightDip;
                 r.toggle_on = px.enabled;
                 r.on_toggle = [this](bool on) {
                     if (!owner_) return;
@@ -12656,13 +12641,13 @@ private:
 
                 case UpdateState::Idle:
                 default: {
-                    r.subtitle = !ignored_ver_w.empty()
-                        ? (I18n::IsEnglish()
+                    if (!ignored_ver_w.empty()) {
+                        r.subtitle = I18n::IsEnglish()
                             ? std::format(L"Skipped notifications for v{}", ignored_ver_w)
-                            : ZhUiStr(std::format(L"已忽略版本 v{} 的更新提醒", ignored_ver_w)))
-                        : std::wstring(TrZhEn(
-                            L"检查是否有可用更新",
-                            L"Check for available updates"));
+                            : ZhUiStr(std::format(L"已忽略版本 v{} 的更新提醒", ignored_ver_w));
+                    } else {
+                        r.height_dip = kCardRowCompactHeightDip;
+                    }
 
                     if (!ignored_ver_w.empty()) {
                         InlineActionBtn unignore_btn{};
@@ -14431,7 +14416,7 @@ private:
     [[nodiscard]] float ComputeInlineButtonWidthDip(const InlineActionBtn& btn) const noexcept {
         float w = 0.0f;
         if (btn.has_color_preview) {
-            const float text_w = EstimateTextWidthDip(btn.label, 7.6f);
+            const float text_w = EstimateTextWidthDip(btn.label, 7.6f, core::TextFormatRole::Monospace);
             w = (std::max)(104.0f, 10.0f + 14.0f + 8.0f + text_w + 12.0f);
         } else if (btn.label.empty()) {
             w = 32.0f;
