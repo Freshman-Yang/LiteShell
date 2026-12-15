@@ -144,8 +144,14 @@ void AppButtonsStripView::UpdateGroups(std::vector<TaskbarAppGroup> groups) {
     }
 
     std::vector<SlotVisualState> retired_states;
+    ui::WidgetHost* host_for_retire = GetHost();
     for (auto it = visual_states_.begin(); it != visual_states_.end();) {
         if (!active_group_keys.contains(it->first)) {
+            if (host_for_retire != nullptr &&
+                it->second.pill_anim_handle != ui::kInvalidAnimationHandle) {
+                host_for_retire->GetAnimations().Cancel(it->second.pill_anim_handle, false);
+                it->second.pill_anim_handle = ui::kInvalidAnimationHandle;
+            }
             retired_states.push_back(it->second);
             it = visual_states_.erase(it);
         } else {
@@ -184,30 +190,57 @@ void AppButtonsStripView::UpdateGroups(std::vector<TaskbarAppGroup> groups) {
         }
     }
 
-    // Synchronize pill indicator target widths
+    // Synchronize pill indicator target widths (at most one active animation per slot so
+    // rapid 6->16->0 transitions can never let an older track overwrite the converged target).
     for (const auto& group : groups_) {
         auto& vis = visual_states_[group.group_key];
         const float target_pill = group.has_active_window
                                       ? kPillActiveWidthDip
                                       : (group.IsRunning() ? kPillIdleWidthDip : 0.0f);
-        if (std::abs(vis.pill_width_dip - target_pill) > 0.1f) {
+        const bool target_changed = (std::abs(vis.pill_target_dip - target_pill) > 0.1f);
+        const bool needs_sync =
+            target_changed ||
+            (vis.pill_anim_handle == ui::kInvalidAnimationHandle &&
+             std::abs(vis.pill_width_dip - target_pill) > 0.1f);
+        if (needs_sync) {
+            vis.pill_target_dip = target_pill;
             if (auto* host = GetHost()) {
-                const float from_val = vis.pill_width_dip;
-                const std::string key = group.group_key;
-                const float pill_step_dip = 1.0f / (std::max)(1.0f, host->GetScaleFactor());
-                host->GetAnimations().StartPacedFloat(
-                    from_val,
-                    target_pill,
-                    160.0f,
-                    ui::EasingType::EaseOutCubic,
-                    pill_step_dip,
-                    [this, key](float v) {
-                        auto it = visual_states_.find(key);
-                        if (it != visual_states_.end()) {
-                            it->second.pill_width_dip = v;
-                            Invalidate();
-                        }
-                    });
+                if (vis.pill_anim_handle != ui::kInvalidAnimationHandle) {
+                    host->GetAnimations().Cancel(vis.pill_anim_handle, false);
+                    vis.pill_anim_handle = ui::kInvalidAnimationHandle;
+                }
+                if (std::abs(vis.pill_width_dip - target_pill) <= 0.1f) {
+                    vis.pill_width_dip = target_pill;
+                } else {
+                    const float from_val = vis.pill_width_dip;
+                    const std::string key = group.group_key;
+                    const float pill_step_dip = 1.0f / (std::max)(1.0f, host->GetScaleFactor());
+                    vis.pill_anim_handle = host->GetAnimations().StartPacedFloat(
+                        from_val,
+                        target_pill,
+                        160.0f,
+                        ui::EasingType::EaseOutCubic,
+                        pill_step_dip,
+                        [this, key](float v) {
+                            auto it = visual_states_.find(key);
+                            if (it != visual_states_.end()) {
+                                it->second.pill_width_dip = v;
+                                Invalidate();
+                            }
+                        },
+                        [this, key](bool completed_naturally) {
+                            auto it = visual_states_.find(key);
+                            if (it != visual_states_.end()) {
+                                it->second.pill_anim_handle = ui::kInvalidAnimationHandle;
+                                if (completed_naturally) {
+                                    it->second.pill_width_dip = it->second.pill_target_dip;
+                                    Invalidate();
+                                }
+                            }
+                        },
+                        0.0f,
+                        reinterpret_cast<uint64_t>(this));
+                }
             } else {
                 vis.pill_width_dip = target_pill;
             }

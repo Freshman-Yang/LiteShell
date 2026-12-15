@@ -117,7 +117,9 @@ void SendCloseToWindowSafe(HWND hwnd) noexcept {
         if (target_pid != 0) {
             (void)::AllowSetForegroundWindow(target_pid);
         }
-        (void)::SetForegroundWindow(hwnd);
+        if (!::IsIconic(hwnd)) {
+            (void)::SetForegroundWindow(hwnd);
+        }
     }
     if (!::PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0)) {
         (void)::PostMessageW(hwnd, WM_CLOSE, 0, 0);

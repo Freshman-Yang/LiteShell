@@ -791,17 +791,26 @@ void WindowTracker::HandleShellWindowEvent(const os::ShellWindowEvent& event) {
                     it->second.is_minimized = (::IsIconic(hwnd) != FALSE);
                     it->second.is_maximized = (::IsZoomed(hwnd) != FALSE);
 
-                    if (event.type == os::ShellWindowEventType::WindowMinimizeEnd &&
-                        !it->second.is_minimized) {
+                    const bool state_changed =
+                        (it->second.monitor != old_mon ||
+                         it->second.is_minimized != old_min ||
+                         it->second.is_maximized != old_max);
+                    const bool restored_from_minimize =
+                        (event.type == os::ShellWindowEventType::WindowMinimizeEnd &&
+                         !it->second.is_minimized);
+
+                    if (restored_from_minimize) {
                         InvalidateShowDesktopSnapshotIfBroken(hwnd);
                         if (snapshot_retired_cb_) {
                             snapshot_retired_cb_(hwnd);
                         }
+                        if (workspace_manager_ != nullptr &&
+                            workspace_manager_->OnWindowExternallyShownOrActivated(hwnd, false)) {
+                            break;
+                        }
                     }
 
-                    if (it->second.monitor != old_mon ||
-                        it->second.is_minimized != old_min ||
-                        it->second.is_maximized != old_max) {
+                    if (state_changed) {
                         RebuildGroups();
                         if (!in_move_size_ ||
                             event.type != os::ShellWindowEventType::WindowLocationChanged) {

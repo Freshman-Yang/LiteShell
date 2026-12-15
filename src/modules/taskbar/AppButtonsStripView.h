@@ -166,6 +166,8 @@ public:
 private:
     struct SlotVisualState {
         float pill_width_dip = 0.0f;
+        float pill_target_dip = 0.0f;
+        ui::AnimationHandle pill_anim_handle = ui::kInvalidAnimationHandle;
         float hover_progress = 0.0f;
         float launch_pulse_progress = 0.0f;
         uint64_t last_launch_tick_ms = 0;

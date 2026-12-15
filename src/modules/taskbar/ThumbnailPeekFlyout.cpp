@@ -1836,21 +1836,29 @@ void ThumbnailPeekFlyout::CapturePreMinimizeSnapshot(HWND hwnd, bool force_refre
                         ::GdiFlush();
 
                         // Reject completely black unrendered captures (e.g. detached DirectComposition
-                        // swapchain / WM_ERASEBKGND BLACKNESS) so we never poison a valid snapshot.
+                        // swapchain / Chromium GPU surface before first present / WM_ERASEBKGND BLACKNESS),
+                        // insetting a few pixels so a 1px DWM border cannot pass while preserving sparse dark apps.
                         const uint8_t* raw_px = static_cast<const uint8_t*>(dib_bits);
-                        bool has_non_black_pixel = false;
-                        const int32_t step_y = (std::max)(1, dst_h / 32);
-                        const int32_t step_x = (std::max)(1, dst_w / 32);
-                        for (int32_t y = 0; y < dst_h && !has_non_black_pixel; y += step_y) {
+                        const int32_t inset_x = (std::min)(4, (std::max)(1, dst_w / 16));
+                        const int32_t inset_y = (std::min)(4, (std::max)(1, dst_h / 16));
+                        const int32_t end_x = (std::max)(inset_x + 1, dst_w - inset_x);
+                        const int32_t end_y = (std::max)(inset_y + 1, dst_h - inset_y);
+                        const int32_t step_y = (std::max)(1, (end_y - inset_y) / 24);
+                        const int32_t step_x = (std::max)(1, (end_x - inset_x) / 24);
+                        int32_t non_black_samples = 0;
+                        constexpr int32_t kMinNonBlackSamples = 2;
+                        for (int32_t y = inset_y; y < end_y && non_black_samples < kMinNonBlackSamples; y += step_y) {
                             const uint8_t* row = raw_px + static_cast<size_t>(y) * static_cast<size_t>(dst_w) * 4u;
-                            for (int32_t x = 0; x < dst_w; x += step_x) {
+                            for (int32_t x = inset_x; x < end_x; x += step_x) {
                                 const uint8_t* p = row + static_cast<size_t>(x) * 4u;
-                                if (p[0] > 2 || p[1] > 2 || p[2] > 2) {
-                                    has_non_black_pixel = true;
-                                    break;
+                                if (p[0] > 3 || p[1] > 3 || p[2] > 3) {
+                                    if (++non_black_samples >= kMinNonBlackSamples) {
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        const bool has_non_black_pixel = (non_black_samples >= kMinNonBlackSamples);
 
                         if (has_non_black_pixel) {
                             const size_t byte_count =
@@ -2008,9 +2016,11 @@ bool ThumbnailPeekFlyout::IsDwmThumbnailSourceUsable(
         return false;
     }
 
-    // When DWM has evicted/hibernated a minimized window's surface (e.g. AlwaysHibernateThumbnails == 0
-    // or GPU swapchain suspended on minimize), DwmQueryThumbnailSourceSize reports a synthetic
-    // 200x110 DIP grey-gradient iconic placeholder scaled by DPI (e.g. 250x138 @ 125% DPI).
+    // When DWM has evicted/hibernated a minimized window's surface (e.g. AlwaysHibernateThumbnails == 0,
+    // SWP_HIDEWINDOW/SWP_SHOWWINDOW while iconic, or GPU swapchain suspended), DwmQueryThumbnailSourceSize
+    // reports a synthetic grey-gradient iconic placeholder scaled by DPI:
+    //   - 200x110 DIP on older Win10/11 builds (e.g. 250x138 @ 125% DPI)
+    //   - 200x130 DIP on Win11 26H2+ (e.g. 400x260 @ 200% DPI)
     HMONITOR mon = (src_hwnd != nullptr)
         ? ::MonitorFromWindow(src_hwnd, MONITOR_DEFAULTTONEAREST)
         : nullptr;
@@ -2025,16 +2035,28 @@ bool ThumbnailPeekFlyout::IsDwmThumbnailSourceUsable(
         96u
     };
 
+    static constexpr double kKnownPlaceholderDips[][2] = {
+        {200.0, 110.0},
+        {200.0, 130.0},
+    };
+
     bool matches_dwm_placeholder_size = false;
     for (uint32_t dpi : candidate_dpis) {
         if (dpi < 96u) {
             dpi = 96u;
         }
-        const int32_t ph_w = static_cast<int32_t>(std::lround(200.0 * static_cast<double>(dpi) / 96.0));
-        const int32_t ph_h = static_cast<int32_t>(std::lround(110.0 * static_cast<double>(dpi) / 96.0));
-        if (std::abs(static_cast<int32_t>(src_size.cx) - ph_w) <= 3 &&
-            std::abs(static_cast<int32_t>(src_size.cy) - ph_h) <= 3) {
-            matches_dwm_placeholder_size = true;
+        for (const auto& ph_dip : kKnownPlaceholderDips) {
+            const int32_t ph_w =
+                static_cast<int32_t>(std::lround(ph_dip[0] * static_cast<double>(dpi) / 96.0));
+            const int32_t ph_h =
+                static_cast<int32_t>(std::lround(ph_dip[1] * static_cast<double>(dpi) / 96.0));
+            if (std::abs(static_cast<int32_t>(src_size.cx) - ph_w) <= 3 &&
+                std::abs(static_cast<int32_t>(src_size.cy) - ph_h) <= 3) {
+                matches_dwm_placeholder_size = true;
+                break;
+            }
+        }
+        if (matches_dwm_placeholder_size) {
             break;
         }
     }
@@ -3181,7 +3203,12 @@ void ThumbnailPeekFlyout::SendCloseToWindowSafe(HWND hwnd) noexcept {
         if (target_pid != 0) {
             (void)::AllowSetForegroundWindow(target_pid);
         }
-        (void)::SetForegroundWindow(hwnd);
+        // Only bring un-minimized occluded windows to foreground; calling SetForegroundWindow
+        // on an iconic window does not unminimize it and only causes a spurious active-pill flash
+        // right before SC_CLOSE destroys it.
+        if (!::IsIconic(hwnd)) {
+            (void)::SetForegroundWindow(hwnd);
+        }
     }
     if (!::PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0)) {
         (void)::PostMessageW(hwnd, WM_CLOSE, 0, 0);

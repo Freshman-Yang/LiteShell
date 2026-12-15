@@ -1343,9 +1343,12 @@ private:
                            ev.type == os::ShellWindowEventType::WindowMoveSizeEnd ||
                            ev.type == os::ShellWindowEventType::WindowMinimizeEnd))) &&
                         window_tracker_.FindWindow(ev.hwnd) != nullptr) {
-                        thumbnail_peek_flyout_.CapturePreMinimizeSnapshot(ev.hwnd);
+                        thumbnail_peek_flyout_.CapturePreMinimizeSnapshot(
+                            ev.hwnd,
+                            /*force_refresh=*/ev.type == os::ShellWindowEventType::WindowMinimizeStart);
                     } else if (ev.type == os::ShellWindowEventType::WindowDestroyed) {
-                        if (!::IsWindow(ev.hwnd) || !workspace_manager_.IsWindowParkedHidden(ev.hwnd)) {
+                        if (!::IsWindow(ev.hwnd) ||
+                            !workspace_manager_.IsWindowProtectedFromEviction(ev.hwnd)) {
                             thumbnail_peek_flyout_.RemoveCachedSnapshot(ev.hwnd);
                         }
                     }

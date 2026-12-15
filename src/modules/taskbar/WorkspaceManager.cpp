@@ -928,7 +928,11 @@ bool WorkspaceManager::SwitchToWorkspace(uint32_t target_workspace_id, bool show
             continue;
         }
         if (ws_id == active_workspace_id_) {
-            if (!IsWindowParkedHidden(hwnd)) {
+            // Skip already-minimized (WS_ICONIC) windows: they are already off-screen and
+            // filtered by workspace_id in Taskbar / Alt+Tab / Win+Tab, while toggling
+            // SWP_HIDEWINDOW -> SWP_SHOWWINDOW on an iconic window causes Win32k/DWM to
+            // evict its hibernated live composition surface into a synthetic icon placeholder.
+            if (!IsWindowParkedHidden(hwnd) && !::IsIconic(hwnd)) {
                 bool visible_or_pending_show = (::IsWindowVisible(hwnd) != FALSE);
                 if (!visible_or_pending_show) {
                     if (auto rit = recently_shown_hwnds_.find(hwnd);
@@ -1146,11 +1150,12 @@ bool WorkspaceManager::MoveWindowToWorkspace(
                     }
                 }
             }
-            if (!IsWindowParkedHidden(hwnd) && ::IsWindowVisible(hwnd)) {
+            if (!IsWindowParkedHidden(hwnd) && ::IsWindowVisible(hwnd) && !::IsIconic(hwnd)) {
                 if (before_leave_cb_) {
                     before_leave_cb_(active_workspace_id_, std::vector<HWND>{hwnd});
                 }
-                if (::IsWindow(hwnd) && !IsWindowParkedHidden(hwnd) && ::IsWindowVisible(hwnd)) {
+                if (::IsWindow(hwnd) && !IsWindowParkedHidden(hwnd) &&
+                    ::IsWindowVisible(hwnd) && !::IsIconic(hwnd)) {
                     std::unordered_set<HWND> root_set{hwnd};
                     const std::vector<HWND> owned = CollectVisibleOwnedPopups(root_set);
                     HideWindowAndOwned(hwnd, owned, ::GetTickCount64());
@@ -1269,6 +1274,46 @@ bool WorkspaceManager::OnWindowExternallyShownOrActivated(HWND hwnd, bool is_act
     const HWND root = ResolveTrackedOwnerRoot(hwnd);
     auto parked_it = parked_hidden_hwnds_.find(root);
     if (parked_it == parked_hidden_hwnds_.end()) {
+        // Minimized windows on inactive workspaces are intentionally kept out of
+        // parked_hidden_hwnds_ (no SWP_HIDEWINDOW) to preserve DWM hibernated surfaces.
+        // If such a window (or a foreground owned dialog of it) becomes visible while
+        // another workspace is active, either auto-switch on foreground activation or
+        // adopt a non-foreground root restore onto the active workspace so it never
+        // becomes a taskbar-less ghost window.
+        if (IsWindowPinnedAllWorkspaces(root) || IsWindowElevatedSticky(root)) {
+            return false;
+        }
+        const uint32_t root_ws_id = GetWindowWorkspaceId(root);
+        if (root_ws_id == 0 || root_ws_id == active_workspace_id_ ||
+            FindWorkspace(root_ws_id) == nullptr) {
+            return false;
+        }
+        const HWND check_hwnd = (hwnd != root) ? hwnd : root;
+        if (::IsIconic(check_hwnd) || !::IsWindowVisible(check_hwnd)) {
+            return false;
+        }
+        const HWND fg = ::GetForegroundWindow();
+        const bool fg_matches =
+            (fg == hwnd || fg == root || (fg != nullptr && ResolveTrackedOwnerRoot(fg) == root));
+        if (fg_matches) {
+            LS_LOG_INFO(
+                "WorkspaceManager",
+                "External activation on inactive-workspace HWND 0x{:X}; auto-switching to workspace {}",
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(root)),
+                root_ws_id);
+            if (SwitchToWorkspace(root_ws_id, true)) {
+                (void)os::ShellHooks::ActivateWindowWithModalFallback(hwnd);
+                return true;
+            }
+            return false;
+        }
+        if (!is_activation && hwnd == root) {
+            window_workspace_map_[root] = active_workspace_id_;
+            SyncRecoverySharedMemory();
+            if (state_changed_cb_) {
+                state_changed_cb_();
+            }
+        }
         return false;
     }
 
