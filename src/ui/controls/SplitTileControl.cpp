@@ -60,11 +60,12 @@ void SplitTileControl::SetToggled(bool toggled, bool animate) {
             toggle_anim_handle_ = kInvalidAnimationHandle;
         }
         if (animate) {
-            toggle_anim_handle_ = host->GetAnimations().StartFloat(
+            toggle_anim_handle_ = host->GetAnimations().StartPacedFloat(
                 toggle_blend_,
                 target,
                 140.0f,
                 EasingType::EaseOutCubic,
+                1.0f / 255.0f,
                 [this](float val) {
                     toggle_blend_ = val;
                     Invalidate();

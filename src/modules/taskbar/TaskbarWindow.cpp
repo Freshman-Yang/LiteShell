@@ -1319,11 +1319,12 @@ void TaskbarWindow::UpdateWindowBoundsForState(bool animate) {
         const float start_top = static_cast<float>(prev_bounds.top);
         const float end_top = static_cast<float>(target_bounds.top);
         const bool expanding = (end_top < start_top);
-        (void)widget_host_.GetAnimations().StartFloat(
+        (void)widget_host_.GetAnimations().StartPacedFloat(
             start_top,
             end_top,
             expanding ? 150.0f : 135.0f,
             expanding ? ui::EasingType::EaseOutExpo : ui::EasingType::EaseOutCubic,
+            1.0f,
             [this, mon_left, mon_right, mon_bottom](float cur_top_f) {
                 if (!IsValid() || is_fullscreen_retreated_) {
                     return;

@@ -289,11 +289,13 @@ void StartPinnedGridView::SetCurrentPage(size_t page_index, bool animate) {
     }
 
     std::weak_ptr<ui::Widget> weak_self = weak_from_this();
-    page_anim_handle_ = GetHost()->GetAnimations().StartFloat(
+    const float page_step_dip = 1.0f / (std::max)(1.0f, GetHost()->GetScaleFactor());
+    page_anim_handle_ = GetHost()->GetAnimations().StartPacedFloat(
         page_scroll_offset_dip_,
         target_scroll,
         200.0f,
         ui::EasingType::EaseOutCubic,
+        page_step_dip,
         [weak_self](float val) {
             if (auto locked = weak_self.lock()) {
                 auto* self = static_cast<StartPinnedGridView*>(locked.get());
@@ -307,11 +309,14 @@ void StartPinnedGridView::SetCurrentPage(size_t page_index, bool animate) {
         [weak_self, target_scroll](bool completed) {
             if (auto locked = weak_self.lock()) {
                 auto* self = static_cast<StartPinnedGridView*>(locked.get());
-                if (completed) {
-                    self->page_scroll_offset_dip_ = target_scroll;
-                }
                 self->page_anim_handle_ = ui::kInvalidAnimationHandle;
-                self->Invalidate();
+                if (completed && std::abs(self->page_scroll_offset_dip_ - target_scroll) > 0.01f) {
+                    self->page_scroll_offset_dip_ = target_scroll;
+                    if (self->IsInlineRenaming()) {
+                        self->UpdateInlineEditBounds();
+                    }
+                    self->Invalidate();
+                }
             }
         });
 }
@@ -2138,22 +2143,53 @@ void StartPinnedGridView::EnsureSlotOffsetDriverRunning() {
         return;
     }
 
+    slot_last_painted_px_.clear();
     std::weak_ptr<ui::Widget> weak_self = weak_from_this();
-    slot_shift_anim_handle_ = GetHost()->GetAnimations().StartTick(
-        [weak_self](float) -> bool {
+    slot_shift_anim_handle_ = GetHost()->GetAnimations().StartPacedTick(
+        [weak_self](float) -> ui::AnimationScheduler::TickResult {
             if (auto locked = weak_self.lock()) {
                 auto* self = static_cast<StartPinnedGridView*>(locked.get());
                 const bool still_moving = self->AdvanceSlotOffsetsToNow();
-                self->Invalidate();
-                return still_moving;
+                const float scale = (self->GetHost() != nullptr)
+                    ? (std::max)(1.0f, self->GetHost()->GetScaleFactor())
+                    : 1.0f;
+                const size_t n = self->slot_visual_offsets_dip_.size();
+                bool pixels_changed = (self->slot_last_painted_px_.size() != n);
+                if (pixels_changed) {
+                    self->slot_last_painted_px_.resize(n);
+                }
+                for (size_t i = 0; i < n; ++i) {
+                    const PointI px{
+                        static_cast<int32_t>(std::lround(self->slot_visual_offsets_dip_[i].x * scale)),
+                        static_cast<int32_t>(std::lround(self->slot_visual_offsets_dip_[i].y * scale)),
+                    };
+                    if (pixels_changed ||
+                        self->slot_last_painted_px_[i].x != px.x ||
+                        self->slot_last_painted_px_[i].y != px.y) {
+                        self->slot_last_painted_px_[i] = px;
+                        pixels_changed = true;
+                    }
+                }
+                if (pixels_changed) {
+                    self->Invalidate();
+                }
+                if (still_moving) {
+                    return pixels_changed
+                               ? ui::AnimationScheduler::TickResult::ContinueAndRender
+                               : ui::AnimationScheduler::TickResult::ContinueSkipRender;
+                }
+                return pixels_changed
+                           ? ui::AnimationScheduler::TickResult::StopAndRender
+                           : ui::AnimationScheduler::TickResult::StopNoRender;
             }
-            return false;
+            return ui::AnimationScheduler::TickResult::StopNoRender;
         },
         [weak_self](bool) {
             if (auto locked = weak_self.lock()) {
                 auto* self = static_cast<StartPinnedGridView*>(locked.get());
                 self->slot_shift_anim_handle_ = ui::kInvalidAnimationHandle;
                 self->slot_anim_clock_valid_ = false;
+                self->slot_last_painted_px_.clear();
             }
         });
 }
@@ -2163,6 +2199,7 @@ void StartPinnedGridView::StopSlotOffsetDriver() noexcept {
         GetHost()->GetAnimations().Cancel(slot_shift_anim_handle_, false);
     }
     slot_shift_anim_handle_ = ui::kInvalidAnimationHandle;
+    slot_last_painted_px_.clear();
     slot_anim_clock_valid_ = false;
 }
 

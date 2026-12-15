@@ -70,11 +70,19 @@ inline constexpr AnimationHandle kInvalidAnimationHandle = 0;
 
 class AnimationScheduler {
 public:
+    enum class TickResult : uint8_t {
+        StopNoRender = 0,       // Finish track; do not force invalidation/Present
+        StopAndRender,          // Finish track; visual state changed this frame
+        ContinueSkipRender,     // Keep track running; skip invalidation/Present this VBlank
+        ContinueAndRender,      // Keep track running; visual state changed this frame
+    };
+
     using FloatUpdateCallback = std::function<void(float value)>;
     using PointUpdateCallback = std::function<void(const PointF& value)>;
     using RectUpdateCallback = std::function<void(const RectF& value)>;
     using ColorUpdateCallback = std::function<void(const ColorRgba& value)>;
     using TickCallback = std::function<bool(float delta_ms)>;
+    using PacedTickCallback = std::function<TickResult(float delta_ms)>;
     using CompletionCallback = std::function<void(bool completed_naturally)>;
     using FrameInvalidationCallback = std::function<void()>;
     using ActiveStateChangedCallback = std::function<void(bool has_active_animations)>;
@@ -102,6 +110,20 @@ public:
         float to,
         float duration_ms,
         EasingType easing,
+        FloatUpdateCallback on_update,
+        CompletionCallback on_complete = nullptr,
+        float delay_ms = 0.0f,
+        uint64_t owner_tag = 0);
+
+    // Starts a quantized/change-gated scalar float transition that skips intermediate
+    // invalidation & Present whenever the quantized output bucket did not change.
+    // Quantizes relative to `to` so bucket 0 always snaps to exact `to` with zero tail dupes.
+    AnimationHandle StartPacedFloat(
+        float from,
+        float to,
+        float duration_ms,
+        EasingType easing,
+        float min_step,
         FloatUpdateCallback on_update,
         CompletionCallback on_complete = nullptr,
         float delay_ms = 0.0f,
@@ -147,6 +169,13 @@ public:
         CompletionCallback on_complete = nullptr,
         uint64_t owner_tag = 0);
 
+    // Starts a per-VBlank callback that may intentionally skip Present on frames without
+    // meaningful visual/physical-pixel change (ContinueSkipRender / StopNoRender).
+    AnimationHandle StartPacedTick(
+        PacedTickCallback on_tick,
+        CompletionCallback on_complete = nullptr,
+        uint64_t owner_tag = 0);
+
     // Cancels a specific animation by handle.
     bool Cancel(AnimationHandle handle, bool invoke_completion = false);
 
@@ -169,6 +198,10 @@ public:
 
     [[nodiscard]] bool HasActiveAnimations() const noexcept;
 
+    // Returns true when at least one non-cancelled track is actively animating (not merely waiting
+    // in delay_ms), allowing hosts to avoid high-frequency VSync wakeups during silent delays.
+    [[nodiscard]] bool HasActiveVisualAnimations() const noexcept;
+
     [[nodiscard]] size_t GetActiveCount() const noexcept;
 
     [[nodiscard]] bool IsRunning(AnimationHandle handle) const noexcept;
@@ -184,8 +217,9 @@ private:
         bool cancelled{false};
         bool started{false};
 
-        std::function<void(float eased_t)> evaluate_fn;
+        std::function<bool(float eased_t, bool is_final)> evaluate_fn;
         TickCallback tick_fn;
+        PacedTickCallback paced_tick_fn;
         CompletionCallback on_complete;
     };
 
@@ -194,7 +228,7 @@ private:
         float delay_ms,
         EasingType easing,
         uint64_t owner_tag,
-        std::function<void(float)> evaluate_fn,
+        std::function<bool(float, bool)> evaluate_fn,
         CompletionCallback on_complete);
 
     void NotifyActiveStateIfChanged();

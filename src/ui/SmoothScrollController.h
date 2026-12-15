@@ -32,14 +32,29 @@ public:
     using ApplyOffsetCallback = std::function<void(float new_offset_dip)>;
     using SettledCallback = std::function<void()>;
 
-    inline static constexpr float kSpringOmegaRadPerSec = 34.0f;
-    inline static constexpr float kFastFreeSpinOmegaRadPerSec = 54.0f;
+    inline static constexpr float kSpringOmegaRadPerSec = 40.0f;
+    inline static constexpr float kFastFreeSpinOmegaRadPerSec = 58.0f;
     inline static constexpr float kWheelImpulseKickRatio = 0.28f;
-    inline static constexpr float kSettlePosEpsDip = 0.35f;
-    inline static constexpr float kSettleVelEpsDipPerSec = 18.0f;
+    inline static constexpr float kSettlePosEpsDip = 0.75f;
+    inline static constexpr float kSettleVelEpsDipPerSec = 38.0f;
     inline static constexpr uint64_t kHiResStreamStickyWindowMs = 250u;
     inline static constexpr uint64_t kFastFreeSpinIntervalMs = 24u;
     inline static constexpr uint32_t kFastFreeSpinMinStreak = 3u;
+
+    // Refresh-rate-agnostic slow-tail pacing thresholds (with Schmitt hysteresis).
+    // Active scrolling ALWAYS runs at full native display refresh rate (divisor = 1)
+    // with exact 1-physical-pixel deduplication; only the imperceptible near-stop tail
+    // gently steps down on high-refresh displays and coalesces sub-DIP HiDPI steps.
+    inline static constexpr float kTail1EnterVelDipPerSec = 160.0f;
+    inline static constexpr float kTail1ExitVelDipPerSec = 220.0f;
+    inline static constexpr float kTail1EnterRemDip = 4.5f;
+    inline static constexpr float kTail1ExitRemDip = 6.5f;
+    inline static constexpr float kTail2EnterVelDipPerSec = 75.0f;
+    inline static constexpr float kTail2ExitVelDipPerSec = 110.0f;
+    inline static constexpr float kTail2EnterRemDip = 2.0f;
+    inline static constexpr float kTail2ExitRemDip = 3.5f;
+    inline static constexpr float kTail1TargetIntervalMs = 16.667f; // ~60Hz+ gentle deceleration tail on high-Hz displays
+    inline static constexpr float kTail2TargetIntervalMs = 25.0f;   // ~40Hz+ final <2 DIP creep on high-Hz displays
 
     SmoothScrollController() = default;
     ~SmoothScrollController() = default;
@@ -197,6 +212,12 @@ public:
         target_dip_ = synced_offset_dip;
         velocity_dip_per_sec_ = 0.0f;
         active_omega_rad_per_sec_ = kSpringOmegaRadPerSec;
+        ms_since_last_present_ = 0.0f;
+        last_applied_dip_ = synced_offset_dip;
+        last_applied_phys_px_ = 0;
+        has_applied_phys_px_ = false;
+        cadence_tier_ = 0u;
+        force_next_present_ = false;
     }
 
     // Updates scroll bounds (e.g. after resize or item count change) while keeping any active
@@ -368,7 +389,8 @@ private:
 
         if (std::abs(target_change) > 0.01f) {
             // Crisp direction reversal: damp opposing momentum immediately.
-            if (velocity_dip_per_sec_ * remaining < 0.0f) {
+            const bool reversed = (velocity_dip_per_sec_ * remaining < 0.0f);
+            if (reversed) {
                 velocity_dip_per_sec_ *= 0.2f;
             }
 
@@ -385,19 +407,38 @@ private:
             } else if (remaining < 0.0f) {
                 velocity_dip_per_sec_ = (std::max)(velocity_dip_per_sec_, -max_safe_vel);
             }
+
+            // Wake immediately out of slow tail or on direction reversal so native-Hz feel never lags.
+            if (was_running && (reversed || cadence_tier_ >= 1u)) {
+                cadence_tier_ = 0u;
+                force_next_present_ = true;
+            }
         }
 
         apply_cb_ = std::move(apply_offset);
 
         if (!was_running) {
+            const float scale_factor = (std::max)(0.5f, host->GetScaleFactor());
+            last_applied_dip_ = position_dip_;
+            last_applied_phys_px_ = static_cast<int64_t>(
+                std::llround(static_cast<double>(position_dip_) * static_cast<double>(scale_factor)));
+            has_applied_phys_px_ = true;
+            ms_since_last_present_ = 0.0f;
+            cadence_tier_ = 0u;
+            force_next_present_ = true;
+
             // Mark spring active during synchronous Frame-0 step so re-entrant layout/UpdateBounds
             // calls inside apply_cb_ preserve target_dip_ and velocity_dip_per_sec_.
             in_initial_step_ = true;
             // Immediate Frame-0 step matching exactly one display period so the viewport
             // begins moving on the very first frame with zero Frame-0 -> Frame-1 velocity cliff.
             const float first_step_ms =
-                std::clamp(host->GetEstimatedFrameIntervalMs(), 4.0f, 16.667f);
-            const bool keep_running = StepSpring(first_step_ms);
+                std::clamp(host->GetEstimatedFrameIntervalMs(), 2.0f, 16.667f);
+            const AnimationScheduler::TickResult first_res =
+                StepSpring(first_step_ms, scale_factor, first_step_ms);
+            const bool keep_running =
+                (first_res == AnimationScheduler::TickResult::ContinueAndRender ||
+                 first_res == AnimationScheduler::TickResult::ContinueSkipRender);
             const bool still_active = in_initial_step_;
             in_initial_step_ = false;
             if (!keep_running || !still_active) {
@@ -406,13 +447,18 @@ private:
 
             std::weak_ptr<Widget> weak_owner = owner->weak_from_this();
             const uint64_t owner_tag = reinterpret_cast<uint64_t>(owner);
-            anim_handle_ = host->GetAnimations().StartTick(
-                [this, weak_owner](float delta_ms) -> bool {
+            anim_handle_ = host->GetAnimations().StartPacedTick(
+                [this, weak_owner](float delta_ms) -> AnimationScheduler::TickResult {
                     auto locked = weak_owner.lock();
                     if (!locked) {
-                        return false;
+                        return AnimationScheduler::TickResult::StopNoRender;
                     }
-                    return StepSpring(delta_ms);
+                    WidgetHost* live_host = locked->GetHost();
+                    const float live_scale =
+                        (live_host != nullptr) ? live_host->GetScaleFactor() : 1.0f;
+                    const float live_period =
+                        (live_host != nullptr) ? live_host->GetEstimatedFrameIntervalMs() : 16.667f;
+                    return StepSpring(delta_ms, live_scale, live_period);
                 },
                 [this, weak_owner](bool) {
                     if (auto locked = weak_owner.lock()) {
@@ -425,14 +471,41 @@ private:
         return true;
     }
 
-    bool StepSpring(float delta_ms) {
+    void UpdateCadenceTier(float abs_vel, float abs_rem) noexcept {
+        if (cadence_tier_ == 2u) {
+            if (abs_vel > kTail2ExitVelDipPerSec || abs_rem > kTail2ExitRemDip) {
+                cadence_tier_ = 1u;
+            } else {
+                return;
+            }
+        } else if (abs_vel < kTail2EnterVelDipPerSec && abs_rem < kTail2EnterRemDip) {
+            cadence_tier_ = 2u;
+            return;
+        }
+
+        if (cadence_tier_ == 1u) {
+            if (abs_vel > kTail1ExitVelDipPerSec || abs_rem > kTail1ExitRemDip) {
+                cadence_tier_ = 0u;
+            }
+        } else if (abs_vel < kTail1EnterVelDipPerSec && abs_rem < kTail1EnterRemDip) {
+            cadence_tier_ = 1u;
+        }
+    }
+
+    AnimationScheduler::TickResult StepSpring(
+        float delta_ms,
+        float scale_factor,
+        float frame_period_ms) {
         if (!AreSystemAnimationsEnabled()) {
             position_dip_ = target_dip_;
             velocity_dip_per_sec_ = 0.0f;
             active_omega_rad_per_sec_ = kSpringOmegaRadPerSec;
             anim_handle_ = kInvalidAnimationHandle;
             in_initial_step_ = false;
-            if (apply_cb_) {
+            const bool need_apply =
+                !has_applied_phys_px_ || std::abs(position_dip_ - last_applied_dip_) > 0.01f;
+            if (need_apply && apply_cb_) {
+                last_applied_dip_ = position_dip_;
                 auto cb = apply_cb_;
                 cb(position_dip_);
             }
@@ -440,10 +513,13 @@ private:
                 auto settled_cb = on_settled_cb_;
                 settled_cb();
             }
-            return false;
+            return need_apply
+                       ? AnimationScheduler::TickResult::StopAndRender
+                       : AnimationScheduler::TickResult::StopNoRender;
         }
 
-        const float dt = std::clamp(delta_ms, 0.5f, 50.0f) * 0.001f;
+        const float clamped_delta_ms = std::clamp(delta_ms, 0.5f, 50.0f);
+        const float dt = clamped_delta_ms * 0.001f;
         const float omega = active_omega_rad_per_sec_;
         const float d0 = position_dip_ - target_dip_;
         const float v0 = velocity_dip_per_sec_;
@@ -465,9 +541,13 @@ private:
             }
         }
 
+        const float abs_rem = std::abs(target_dip_ - position_dip_);
+        const float abs_vel = std::abs(velocity_dip_per_sec_);
         const bool settled =
-            (std::abs(target_dip_ - position_dip_) <= kSettlePosEpsDip) &&
-            (std::abs(velocity_dip_per_sec_) <= kSettleVelEpsDipPerSec);
+            (abs_rem <= kSettlePosEpsDip) &&
+            (abs_vel <= kSettleVelEpsDipPerSec);
+
+        const float safe_scale = (std::max)(0.5f, scale_factor);
 
         if (settled) {
             position_dip_ = target_dip_;
@@ -475,19 +555,91 @@ private:
             active_omega_rad_per_sec_ = kSpringOmegaRadPerSec;
             anim_handle_ = kInvalidAnimationHandle;
             in_initial_step_ = false;
+            ms_since_last_present_ = 0.0f;
+            cadence_tier_ = 0u;
+            force_next_present_ = false;
+
+            const int64_t final_phys_px = static_cast<int64_t>(
+                std::llround(static_cast<double>(position_dip_) * static_cast<double>(safe_scale)));
+            const bool need_apply =
+                !has_applied_phys_px_ ||
+                (final_phys_px != last_applied_phys_px_) ||
+                (std::abs(position_dip_ - last_applied_dip_) > 0.05f);
+
+            if (need_apply && apply_cb_) {
+                last_applied_phys_px_ = final_phys_px;
+                last_applied_dip_ = position_dip_;
+                has_applied_phys_px_ = true;
+                auto cb = apply_cb_;
+                cb(position_dip_);
+            }
+
+            if (on_settled_cb_) {
+                auto settled_cb = on_settled_cb_;
+                settled_cb();
+            }
+
+            return need_apply
+                       ? AnimationScheduler::TickResult::StopAndRender
+                       : AnimationScheduler::TickResult::StopNoRender;
         }
+
+        // Accumulate wall time since last presented frame and update slow-tail cadence tier.
+        ms_since_last_present_ += clamped_delta_ms;
+        UpdateCadenceTier(abs_vel, abs_rem);
+
+        if (!force_next_present_ && cadence_tier_ >= 1u) {
+            const float safe_period_ms = std::clamp(frame_period_ms, 2.0f, 20.0f);
+            // Only engage tail VBlank skipping on high-refresh displays (> ~83Hz);
+            // standard 60Hz displays keep divisor = 1 and rely on exact physical-pixel gating.
+            if (safe_period_ms < 12.0f) {
+                const float desired_interval_ms =
+                    (cadence_tier_ == 1u) ? kTail1TargetIntervalMs : kTail2TargetIntervalMs;
+                const int32_t divisor = (std::max)(
+                    1, static_cast<int32_t>(std::lround(desired_interval_ms / safe_period_ms)));
+                if (divisor > 1) {
+                    const float cadence_gate_ms = (static_cast<float>(divisor) - 0.42f) * safe_period_ms;
+                    if (ms_since_last_present_ < cadence_gate_ms) {
+                        return AnimationScheduler::TickResult::ContinueSkipRender;
+                    }
+                }
+            }
+        }
+
+        // Physical-pixel change gate: skip Present when quantized physical offset did not move
+        // by at least min_delta_px (1 physical px in active motion; ~1 DIP on HiDPI slow tail).
+        const int64_t next_phys_px = static_cast<int64_t>(
+            std::llround(static_cast<double>(position_dip_) * static_cast<double>(safe_scale)));
+        const int64_t min_delta_px =
+            (cadence_tier_ >= 1u && safe_scale >= 1.5f)
+                ? (std::max)(2LL, static_cast<int64_t>(std::lround(static_cast<double>(safe_scale))))
+                : 1LL;
+        const int64_t delta_phys_px =
+            has_applied_phys_px_ ? std::llabs(next_phys_px - last_applied_phys_px_) : min_delta_px;
+
+        if (delta_phys_px < min_delta_px) {
+            return AnimationScheduler::TickResult::ContinueSkipRender;
+        }
+
+        const float snapped_dip = std::clamp(
+            static_cast<float>(static_cast<double>(next_phys_px) / static_cast<double>(safe_scale)),
+            0.0f,
+            max_dip_);
+        last_applied_phys_px_ = next_phys_px;
+        last_applied_dip_ = snapped_dip;
+        has_applied_phys_px_ = true;
+        ms_since_last_present_ = 0.0f;
+        force_next_present_ = false;
 
         if (apply_cb_) {
             auto cb = apply_cb_;
-            cb(position_dip_);
+            cb(snapped_dip);
         }
 
-        if (settled && on_settled_cb_) {
-            auto settled_cb = on_settled_cb_;
-            settled_cb();
-        }
-
-        return !settled && (anim_handle_ != kInvalidAnimationHandle || in_initial_step_);
+        const bool still_running = (anim_handle_ != kInvalidAnimationHandle || in_initial_step_);
+        return still_running
+                   ? AnimationScheduler::TickResult::ContinueAndRender
+                   : AnimationScheduler::TickResult::StopAndRender;
     }
 
     float position_dip_ = 0.0f;
@@ -495,6 +647,12 @@ private:
     float velocity_dip_per_sec_ = 0.0f;
     float max_dip_ = 0.0f;
     float active_omega_rad_per_sec_ = kSpringOmegaRadPerSec;
+    float ms_since_last_present_ = 0.0f;
+    float last_applied_dip_ = 0.0f;
+    int64_t last_applied_phys_px_ = 0;
+    bool has_applied_phys_px_ = false;
+    uint8_t cadence_tier_ = 0u;
+    bool force_next_present_ = false;
     uint64_t last_hires_input_ms_ = 0u;
     uint64_t last_discrete_input_ms_ = 0u;
     uint32_t discrete_fast_streak_ = 0u;

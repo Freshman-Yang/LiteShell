@@ -287,8 +287,9 @@ private:
     float external_drag_hover_ms_ = 0.0f;
     bool external_drag_triggered_ = false;
 
-    // Indeterminate progress animation phase [0..1)
+    // Indeterminate progress animation phase [0..1) and last painted physical pixel bucket
     float indeterminate_phase_ = 0.0f;
+    int32_t last_indeterminate_seg_px_ = -1;
 
     // Cached factory-level union border geometries (standard 40 DIP & compact 36 DIP slots)
     std::array<CachedBookPageGeometry, 2> book_page_geometries_{};

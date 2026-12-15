@@ -229,6 +229,7 @@ void TaskbarTooltipPopup::ShowResolvedTooltipNow() {
     is_pending_ = false;
     is_visible_ = true;
     opacity_ = 0.08f;
+    last_painted_alpha_byte_ = -1;
     fade_start_tick_ms_ = ::GetTickCount64();
 
     MeasureAndPositionPopup();
@@ -316,7 +317,11 @@ void TaskbarTooltipPopup::TickFadeAnimation() {
         opacity_ = 1.0f;
         ::KillTimer(GetHwnd(), kTimerIdFadeTick);
     }
-    PaintTooltipFrame();
+    const int32_t alpha_byte = static_cast<int32_t>(
+        std::lround(std::clamp(opacity_, 0.0f, 1.0f) * 255.0f));
+    if (alpha_byte != last_painted_alpha_byte_) {
+        PaintTooltipFrame();
+    }
 }
 
 void TaskbarTooltipPopup::PaintTooltipFrame() {
@@ -331,6 +336,7 @@ void TaskbarTooltipPopup::PaintTooltipFrame() {
     ID2D1DeviceContext* dc = surface_.GetDeviceContext();
     const SizeF size_dip = surface_.GetSizeDip();
     const float op = std::clamp(opacity_, 0.0f, 1.0f);
+    last_painted_alpha_byte_ = static_cast<int32_t>(std::lround(op * 255.0f));
 
     float corner_radius = kCornerRadiusDip;
     ColorRgba bg_col = ctx_.brushFontCache->GetBrushColor(core::ThemeBrushRole::BgElevated);

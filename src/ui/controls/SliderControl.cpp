@@ -744,11 +744,12 @@ void SliderControl::ShowInlineValueTransient(bool hold_until_drag_end, float hol
     }
     if (WidgetHost* host = GetHost()) {
         std::weak_ptr<Widget> weak_self = weak_from_this();
-        inline_value_anim_ = host->GetAnimations().StartFloat(
+        inline_value_anim_ = host->GetAnimations().StartPacedFloat(
             1.0f,
             0.0f,
             180.0f,
             EasingType::EaseOutQuad,
+            1.0f / 255.0f,
             [weak_self](float v) {
                 if (auto sp = weak_self.lock()) {
                     auto* self = static_cast<SliderControl*>(sp.get());
@@ -760,7 +761,7 @@ void SliderControl::ShowInlineValueTransient(bool hold_until_drag_end, float hol
                 if (auto sp = weak_self.lock()) {
                     auto* self = static_cast<SliderControl*>(sp.get());
                     self->inline_value_anim_ = kInvalidAnimationHandle;
-                    if (completed_naturally) {
+                    if (completed_naturally && self->inline_value_opacity_ > 0.001f) {
                         self->inline_value_opacity_ = 0.0f;
                         self->Invalidate();
                     }

@@ -425,6 +425,7 @@ void VirtualizedViewport::UpdateExternalDragPointer(PointF local_pos_dip) noexce
 
 void VirtualizedViewport::StopEdgeAutoScroll() noexcept {
     edge_auto_scroll_velocity_dip_per_sec_ = 0.0f;
+    edge_auto_scroll_accum_dip_ = 0.0f;
     if (auto_scroll_anim_handle_ != kInvalidAnimationHandle) {
         const AnimationHandle handle = auto_scroll_anim_handle_;
         auto_scroll_anim_handle_ = kInvalidAnimationHandle;
@@ -444,17 +445,26 @@ void VirtualizedViewport::StartOrStopEdgeAutoScrollLoop() {
     }
     if (auto* host = GetHost()) {
         // Refresh-rate-independent VSync ticker while edge auto-scrolling is active
-        // (functional drag-scroll pump via StartTick so it remains active in Power Saver).
+        // (functional drag-scroll pump via StartPacedTick so it remains active in Power Saver
+        // while skipping Present when clamped at bounds or moving < 1 physical pixel).
         std::weak_ptr<Widget> weak_self = weak_from_this();
-        auto_scroll_anim_handle_ = host->GetAnimations().StartTick(
-            [this, weak_self](float delta_ms) -> bool {
+        auto_scroll_anim_handle_ = host->GetAnimations().StartPacedTick(
+            [this, weak_self](float delta_ms) -> AnimationScheduler::TickResult {
                 auto locked = weak_self.lock();
                 if (!locked) {
-                    return false;
+                    return AnimationScheduler::TickResult::StopNoRender;
                 }
                 const float step_ms = std::clamp(delta_ms, 0.1f, 100.0f);
-                (void)TickEdgeAutoScroll(step_ms);
-                return IsEdgeAutoScrolling();
+                const bool moved = TickEdgeAutoScroll(step_ms);
+                const bool keep_running = IsEdgeAutoScrolling();
+                if (keep_running) {
+                    return moved
+                               ? AnimationScheduler::TickResult::ContinueAndRender
+                               : AnimationScheduler::TickResult::ContinueSkipRender;
+                }
+                return moved
+                           ? AnimationScheduler::TickResult::StopAndRender
+                           : AnimationScheduler::TickResult::StopNoRender;
             },
             [this, weak_self](bool) {
                 if (auto locked = weak_self.lock()) {
@@ -474,9 +484,28 @@ bool VirtualizedViewport::TickEdgeAutoScroll(float delta_ms) {
     }
 
     const float delta_scroll = edge_auto_scroll_velocity_dip_per_sec_ * (delta_ms / 1000.0f);
+    if ((edge_auto_scroll_accum_dip_ * delta_scroll) < 0.0f) {
+        edge_auto_scroll_accum_dip_ = 0.0f;
+    }
+    edge_auto_scroll_accum_dip_ += delta_scroll;
+
+    const float scale = (GetHost() != nullptr) ? (std::max)(1.0f, GetHost()->GetScaleFactor()) : 1.0f;
+    const int64_t step_px = static_cast<int64_t>(
+        std::trunc(static_cast<double>(edge_auto_scroll_accum_dip_) * static_cast<double>(scale)));
+    if (step_px == 0) {
+        return false;
+    }
+
+    const float applied_dip = static_cast<float>(static_cast<double>(step_px) / static_cast<double>(scale));
+    edge_auto_scroll_accum_dip_ -= applied_dip;
+
     const float prev_offset = scroll_offset_y_dip_;
-    ScrollByDelta(delta_scroll, false);
-    return std::abs(scroll_offset_y_dip_ - prev_offset) > 0.01f;
+    ScrollByDelta(applied_dip, false);
+    const bool moved = std::abs(scroll_offset_y_dip_ - prev_offset) > 0.01f;
+    if (!moved) {
+        edge_auto_scroll_accum_dip_ = 0.0f;
+    }
+    return moved;
 }
 
 void VirtualizedViewport::SyncScrollBarMetrics() {

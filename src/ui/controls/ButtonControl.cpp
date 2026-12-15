@@ -147,11 +147,12 @@ void ButtonControl::OnStateChanged(WidgetStateFlags old_flags, WidgetStateFlags 
             const bool host_visible =
                 (host->GetHwnd() == nullptr || ::IsWindowVisible(host->GetHwnd()) != FALSE);
             if (IsEffectivelyVisible() && host_visible) {
-                hover_anim_handle_ = host->GetAnimations().StartFloat(
+                hover_anim_handle_ = host->GetAnimations().StartPacedFloat(
                     hover_progress_,
                     target,
                     110.0f,
                     EasingType::EaseOutCubic,
+                    1.0f / 255.0f,
                     [this](float val) {
                         hover_progress_ = val;
                         Invalidate();

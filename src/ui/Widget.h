@@ -612,6 +612,7 @@ private:
     bool has_last_vsync_tick_time_ = false;
     std::chrono::steady_clock::time_point last_present_time_{};
     bool has_last_present_time_ = false;
+    bool skipped_present_since_last_render_ = false;
     float smoothed_present_interval_ms_ = 16.667f;
     std::chrono::steady_clock::time_point last_tooltip_timer_time_{};
     bool has_last_tooltip_timer_time_ = false;

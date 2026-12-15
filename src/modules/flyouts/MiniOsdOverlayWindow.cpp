@@ -332,11 +332,12 @@ void MiniOsdOverlayWindow::ShowOsd(const ShowMiniOsdEvent& event) {
         const float start_val = displayed_value_percent_;
         const float end_val = static_cast<float>(target_value_percent_);
         if (std::abs(end_val - start_val) > 0.25f) {
-            widget_host_.GetAnimations().StartFloat(
+            widget_host_.GetAnimations().StartPacedFloat(
                 start_val,
                 end_val,
                 90.0f,
                 EasingType::EaseOutCubic,
+                0.5f,
                 [this](float v) {
                     displayed_value_percent_ = v;
                     if (pill_widget_) {

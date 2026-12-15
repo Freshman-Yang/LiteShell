@@ -222,6 +222,7 @@ private:
     PointF last_pointer_local_pos_dip_{0.0f, 0.0f};
 
     float edge_auto_scroll_velocity_dip_per_sec_ = 0.0f;
+    float edge_auto_scroll_accum_dip_ = 0.0f;
     AnimationHandle auto_scroll_anim_handle_ = kInvalidAnimationHandle;
     SmoothScrollController smooth_scroll_;
 

@@ -80,6 +80,7 @@ private:
     bool is_visible_ = false;
     bool backdrop_active_ = false;
     float opacity_ = 0.0f;
+    int32_t last_painted_alpha_byte_ = -1;
     uint64_t fade_start_tick_ms_ = 0;
 
     EventBus::ScopedSubscription dismiss_all_sub_;

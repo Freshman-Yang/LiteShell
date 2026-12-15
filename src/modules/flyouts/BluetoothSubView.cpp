@@ -626,11 +626,12 @@ void BluetoothSubView::StartRefreshSpinRevolution() {
     }
     const uint64_t owner_tag = reinterpret_cast<uint64_t>(this);
     const std::weak_ptr<bool> alive_weak = lifetime_token_;
-    refresh_spin_anim_handle_ = host->GetAnimations().StartFloat(
+    refresh_spin_anim_handle_ = host->GetAnimations().StartPacedFloat(
         0.0f,
         360.0f,
         900.0f,
         EasingType::Linear,
+        6.0f,
         [this, alive_weak](float deg) {
             if (alive_weak.expired()) {
                 return;

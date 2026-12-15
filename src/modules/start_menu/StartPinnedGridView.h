@@ -43,7 +43,7 @@ public:
     inline static constexpr float kDragThresholdDip = 4.0f;
     inline static constexpr float kDragSlotHysteresisFraction = 0.14f;
     inline static constexpr float kSlotSpringDecayRate = 22.0f;
-    inline static constexpr float kSlotOffsetSnapEpsilonDip = 0.35f;
+    inline static constexpr float kSlotOffsetSnapEpsilonDip = 0.5f;
 
     StartPinnedGridView();
     ~StartPinnedGridView() override = default;
@@ -213,6 +213,7 @@ private:
     PointF drag_grab_offset_dip_{0.0f, 0.0f};
     std::vector<PointF> slot_visual_offsets_dip_;
     std::vector<PointF> slot_target_offsets_dip_;
+    std::vector<PointI> slot_last_painted_px_;
     ui::AnimationHandle slot_shift_anim_handle_ = ui::kInvalidAnimationHandle;
     std::chrono::steady_clock::time_point slot_anim_last_tick_{};
     bool slot_anim_clock_valid_ = false;

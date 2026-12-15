@@ -79,11 +79,13 @@ void ScrollBarControl::AnimateThicknessTo(float target_thickness_dip) {
             host->GetAnimations().Cancel(thickness_anim_handle_);
             thickness_anim_handle_ = kInvalidAnimationHandle;
         }
-        thickness_anim_handle_ = host->GetAnimations().StartFloat(
+        const float step_dip = 1.0f / (std::max)(1.0f, host->GetScaleFactor());
+        thickness_anim_handle_ = host->GetAnimations().StartPacedFloat(
             visual_thickness_dip_,
             target_thickness_dip,
             130.0f,
             EasingType::EaseOutCubic,
+            step_dip,
             [this](float val) {
                 SetVisualThicknessDip(val);
             },

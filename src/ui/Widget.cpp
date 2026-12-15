@@ -990,6 +990,7 @@ void WidgetHost::BindWindowAndSurface(
         StopTooltipDelayTimer(hwnd_);
         StopCaretBlinkTimer();
         has_last_present_time_ = false;
+        skipped_present_since_last_render_ = false;
     }
     hwnd_ = hwnd;
     surface_ = surface;
@@ -1086,14 +1087,16 @@ void WidgetHost::SyncFrameTimerState(std::optional<bool> visibility_override) no
                                        (::IsIconic(hwnd_) == FALSE));
     const bool tooltip_fading = tooltip_ && tooltip_->IsVisible() && tooltip_->IsAnimating();
     const bool tooltip_waiting_delay = tooltip_ && tooltip_->HasPendingTimer() && !tooltip_fading;
+    const bool anim_active_visual = animations_.HasActiveVisualAnimations();
+    const bool anim_waiting_delay = animations_.HasActiveAnimations() && !anim_active_visual;
 
     // Only engage the high-frequency VSync pacer for actual visual animations (never for
-    // silent 450ms hover tooltip delays, and never when a window already drives TickFrame itself).
+    // silent hover tooltip delays, delayed-only tracks, or externally driven hosts).
     const bool should_run_vsync =
         !external_frame_driver_ &&
         window_valid &&
         window_visible &&
-        (animations_.HasActiveAnimations() || tooltip_fading);
+        (anim_active_visual || tooltip_fading);
 
     if (should_run_vsync && !internal_timer_running_) {
         if (vsync_tick_pending_) {
@@ -1115,21 +1118,23 @@ void WidgetHost::SyncFrameTimerState(std::optional<bool> visibility_override) no
             last_vsync_tick_time_ = std::chrono::steady_clock::now();
             has_last_vsync_tick_time_ = true;
             has_last_present_time_ = false;
+            skipped_present_since_last_render_ = false;
             animations_.ResetClock();
         }
     } else if (!should_run_vsync && internal_timer_running_) {
         StopFramePacing(hwnd_);
         has_last_vsync_tick_time_ = false;
         has_last_present_time_ = false;
+        skipped_present_since_last_render_ = false;
         animations_.ResetClock();
     }
 
-    // Use a lightweight 60ms Win32 timer for silent tooltip hover delay countdowns (zero VSync wakeups).
+    // Use a lightweight 60ms Win32 timer for silent tooltip/animation delay countdowns (zero VSync wakeups).
     const bool should_run_tooltip_delay =
         !external_frame_driver_ &&
         window_valid &&
         window_visible &&
-        tooltip_waiting_delay &&
+        (tooltip_waiting_delay || anim_waiting_delay) &&
         !should_run_vsync;
     if (should_run_tooltip_delay && !tooltip_delay_timer_running_) {
         if (::SetTimer(hwnd_, kInternalTooltipTimerId, 60u, nullptr) != 0) {
@@ -1286,7 +1291,7 @@ bool WidgetHost::TickFrame(float delta_ms) {
     }
 
     SyncFrameTimerState();
-    return anim_updated || tooltip_updated;
+    return anim_updated || tooltip_updated || frame_dirty_rect_recorded_;
 }
 
 bool WidgetHost::TickVSyncFrame() {
@@ -1294,10 +1299,12 @@ bool WidgetHost::TickVSyncFrame() {
     // Predict the actual presentation time of the frame we are about to draw so that
     // asynchronous DwmFlush() wakeups beating against DXGI Present() / VRR cadence never
     // produce alternating short/long dt steps (eliminates beat-frequency judder on any display).
+    // When previous VBlanks intentionally skipped Present (paced/deduped scroll ticks), anchor
+    // directly to `now` so skipped intervals never skew predicted display phase.
     auto target_display_time = now;
-    if (has_last_present_time_) {
+    if (has_last_present_time_ && !skipped_present_since_last_render_) {
         const std::chrono::duration<float, std::milli> since_present = now - last_present_time_;
-        const float period_ms = std::clamp(smoothed_present_interval_ms_, 3.5f, 33.333f);
+        const float period_ms = std::clamp(smoothed_present_interval_ms_, 2.0f, 33.333f);
         if (since_present.count() >= 0.0f && since_present.count() < period_ms * 1.5f) {
             const auto predicted_present =
                 last_present_time_ +
@@ -1308,7 +1315,7 @@ bool WidgetHost::TickVSyncFrame() {
         }
     }
 
-    float delta_ms = std::clamp(smoothed_present_interval_ms_, 4.0f, 16.667f);
+    float delta_ms = std::clamp(smoothed_present_interval_ms_, 2.0f, 16.667f);
     if (has_last_vsync_tick_time_) {
         const std::chrono::duration<float, std::milli> elapsed =
             target_display_time - last_vsync_tick_time_;
@@ -1318,9 +1325,13 @@ bool WidgetHost::TickVSyncFrame() {
     has_last_vsync_tick_time_ = true;
 
     const bool updated = TickFrame(delta_ms);
+    if (!updated && (surface_ == nullptr || !surface_->HasDirtyRegion())) {
+        skipped_present_since_last_render_ = true;
+    }
     if (!HasActiveFrameWork()) {
         has_last_vsync_tick_time_ = false;
         has_last_present_time_ = false;
+        skipped_present_since_last_render_ = false;
     }
     return updated;
 }
@@ -1331,6 +1342,7 @@ void WidgetHost::SuspendAnimationTimer() noexcept {
     StopCaretBlinkTimer();
     has_last_vsync_tick_time_ = false;
     has_last_present_time_ = false;
+    skipped_present_since_last_render_ = false;
     animations_.ResetClock();
 }
 
@@ -1344,7 +1356,7 @@ void WidgetHost::PaintTree(const PaintContext& ctx) {
     if (tooltip_ && tooltip_->IsVisible() && !PopupMenuWindow::IsSharedMenuOpenForOwner(hwnd_)) {
         tooltip_->Paint(ctx);
     }
-    if (HasActiveFrameWork() != internal_timer_running_) {
+    if (HasActiveFrameWork() != (internal_timer_running_ || tooltip_delay_timer_running_)) {
         SyncFrameTimerState();
     }
     if (!in_render_pass_ && vsync_tick_pending_) {
@@ -1386,13 +1398,13 @@ bool WidgetHost::RenderToSurface(std::optional<ColorRgba> clear_color, bool wait
             ::ValidateRect(hwnd_, nullptr);
         }
         const auto present_now = std::chrono::steady_clock::now();
-        if (has_last_present_time_) {
+        if (has_last_present_time_ && !skipped_present_since_last_render_) {
             const std::chrono::duration<float, std::milli> present_dt = present_now - last_present_time_;
-            if (present_dt.count() >= 3.0f && present_dt.count() <= 40.0f) {
+            if (present_dt.count() >= 2.0f && present_dt.count() <= 40.0f) {
                 smoothed_present_interval_ms_ =
                     smoothed_present_interval_ms_ * 0.7f + present_dt.count() * 0.3f;
             }
-        } else if (internal_timer_running_) {
+        } else if (!has_last_present_time_ && internal_timer_running_) {
             // Anchor Frame-0 synchronous presentation (e.g. inside WM_MOUSEWHEEL) so Frame-1
             // advances by exactly one display period with zero initial phase jump.
             last_vsync_tick_time_ = present_now;
@@ -1400,6 +1412,7 @@ bool WidgetHost::RenderToSurface(std::optional<ColorRgba> clear_color, bool wait
         }
         last_present_time_ = present_now;
         has_last_present_time_ = true;
+        skipped_present_since_last_render_ = false;
     }
     if (vsync_tick_pending_) {
         vsync_tick_pending_->store(false, std::memory_order_release);
@@ -2129,7 +2142,8 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
             return 0;
         }
         if (wparam == kInternalTooltipTimerId) {
-            if (!tooltip_delay_timer_running_ || !tooltip_) {
+            if (!tooltip_delay_timer_running_ ||
+                (!tooltip_ && !animations_.HasActiveAnimations())) {
                 StopTooltipDelayTimer(hwnd);
                 return 0;
             }
@@ -2142,26 +2156,7 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
             last_tooltip_timer_time_ = now;
             has_last_tooltip_timer_time_ = true;
 
-            SizeF host_size{};
-            if (surface_ != nullptr) {
-                host_size = surface_->GetSizeDip();
-            } else if (root_) {
-                host_size = root_->GetBounds().Size();
-            }
-
-            bool tooltip_updated = false;
-            if (PopupMenuWindow::IsSharedMenuOpenForOwner(hwnd_)) {
-                if (tooltip_->IsVisible() || tooltip_->HasPendingTimer()) {
-                    DismissTooltipWithInvalidate();
-                    tooltip_updated = true;
-                }
-            } else {
-                tooltip_updated = tooltip_->Tick(delta_ms, host_size, brushes_);
-                if (tooltip_updated) {
-                    InvalidateRectDip(tooltip_->GetBoundsDip().Inflate(4.0f, 4.0f));
-                }
-            }
-            SyncFrameTimerState();
+            (void)TickFrame(delta_ms);
             return 0;
         }
         if (wparam == kInternalCaretTimerId) {

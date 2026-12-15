@@ -850,11 +850,13 @@ private:
         }
 
         std::weak_ptr<ui::Widget> weak_self = weak_from_this();
-        win11_page_anim_ = GetHost()->GetAnimations().StartFloat(
+        const float page_step_dip = 1.0f / (std::max)(1.0f, GetHost()->GetScaleFactor());
+        win11_page_anim_ = GetHost()->GetAnimations().StartPacedFloat(
             win11_scroll_offset_y_,
             target_scroll,
             200.0f,
             ui::EasingType::EaseOutCubic,
+            page_step_dip,
             [weak_self](float val) {
                 if (auto locked = weak_self.lock()) {
                     auto* self = static_cast<BentoBoardWidget*>(locked.get());
@@ -865,11 +867,11 @@ private:
             [weak_self, target_scroll](bool completed) {
                 if (auto locked = weak_self.lock()) {
                     auto* self = static_cast<BentoBoardWidget*>(locked.get());
-                    if (completed) {
-                        self->win11_scroll_offset_y_ = target_scroll;
-                    }
                     self->win11_page_anim_ = ui::kInvalidAnimationHandle;
-                    self->Invalidate();
+                    if (completed && std::abs(self->win11_scroll_offset_y_ - target_scroll) > 0.01f) {
+                        self->win11_scroll_offset_y_ = target_scroll;
+                        self->Invalidate();
+                    }
                 }
             });
     }

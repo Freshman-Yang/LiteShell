@@ -92,6 +92,29 @@ bool AnimationScheduler::HasActiveAnimations() const noexcept {
     return false;
 }
 
+bool AnimationScheduler::HasActiveVisualAnimations() const noexcept {
+    auto is_visual_active = [](const AnimationTrack& track) noexcept -> bool {
+        if (track.cancelled) {
+            return false;
+        }
+        if (track.tick_fn || track.paced_tick_fn) {
+            return true;
+        }
+        return track.elapsed_ms >= track.delay_ms;
+    };
+    for (const auto& track : animations_) {
+        if (is_visual_active(track)) {
+            return true;
+        }
+    }
+    for (const auto& track : pending_additions_) {
+        if (is_visual_active(track)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t AnimationScheduler::GetActiveCount() const noexcept {
     size_t count = 0;
     for (const auto& track : animations_) {
@@ -130,7 +153,7 @@ AnimationHandle AnimationScheduler::EnqueueTrack(
     float delay_ms,
     EasingType easing,
     uint64_t owner_tag,
-    std::function<void(float)> evaluate_fn,
+    std::function<bool(float, bool)> evaluate_fn,
     CompletionCallback on_complete) {
     if (!evaluate_fn) {
         return kInvalidAnimationHandle;
@@ -160,11 +183,11 @@ AnimationHandle AnimationScheduler::EnqueueTrack(
             ~DepthGuard() { --depth; }
         } guard{immediate_complete_depth_};
 
-        evaluate_fn(1.0f);
+        const bool updated = evaluate_fn(1.0f, true);
         if (on_complete) {
             on_complete(true);
         }
-        if (invalidation_callback_) {
+        if (updated && invalidation_callback_) {
             auto inv = invalidation_callback_;
             inv();
         }
@@ -212,8 +235,92 @@ AnimationHandle AnimationScheduler::StartFloat(
         delay_ms,
         easing,
         owner_tag,
-        [from, to, cb = std::move(on_update)](float eased_t) {
+        [from, to, cb = std::move(on_update)](float eased_t, bool) -> bool {
             cb(LerpFloat(from, to, eased_t));
+            return true;
+        },
+        std::move(on_complete));
+}
+
+AnimationHandle AnimationScheduler::StartPacedFloat(
+    float from,
+    float to,
+    float duration_ms,
+    EasingType easing,
+    float min_step,
+    FloatUpdateCallback on_update,
+    CompletionCallback on_complete,
+    float delay_ms,
+    uint64_t owner_tag) {
+    if (!on_update) {
+        return kInvalidAnimationHandle;
+    }
+    const float safe_step = (min_step > 0.0f) ? min_step : 0.0f;
+    const float lo = (std::min)(from, to);
+    const float hi = (std::max)(from, to);
+    const bool clamp_range = (easing != EasingType::EaseOutBack);
+    const int64_t initial_bucket =
+        (safe_step > 0.0f)
+            ? static_cast<int64_t>(
+                  std::llround(static_cast<double>(from - to) / static_cast<double>(safe_step)))
+            : int64_t{0};
+    const bool initially_at_final = (std::abs(from - to) <= 1e-5f);
+    return EnqueueTrack(
+        duration_ms,
+        delay_ms,
+        easing,
+        owner_tag,
+        [from,
+         to,
+         safe_step,
+         lo,
+         hi,
+         clamp_range,
+         emitted_exact_final = initially_at_final,
+         last_bucket = initial_bucket,
+         last_val = from,
+         cb = std::move(on_update)](float eased_t, bool is_final) mutable -> bool {
+            if (is_final) {
+                if (emitted_exact_final) {
+                    return false;
+                }
+                emitted_exact_final = true;
+                last_bucket = 0;
+                last_val = to;
+                cb(to);
+                return true;
+            }
+
+            const float raw = LerpFloat(from, to, eased_t);
+            if (safe_step > 0.0f) {
+                const int64_t bucket = static_cast<int64_t>(
+                    std::llround(static_cast<double>(raw - to) / static_cast<double>(safe_step)));
+                if (bucket == last_bucket) {
+                    return false;
+                }
+                float emit_val =
+                    (bucket == 0)
+                        ? to
+                        : static_cast<float>(static_cast<double>(to) +
+                                             static_cast<double>(bucket) * static_cast<double>(safe_step));
+                if (clamp_range) {
+                    emit_val = std::clamp(emit_val, lo, hi);
+                }
+                last_bucket = bucket;
+                emitted_exact_final = (bucket == 0);
+                last_val = emit_val;
+                cb(emit_val);
+                return true;
+            }
+
+            if (std::abs(raw - last_val) <= 1e-5f) {
+                return false;
+            }
+            emitted_exact_final = (std::abs(raw - to) <= 1e-5f);
+            const float emit_val = emitted_exact_final ? to : raw;
+            last_val = emit_val;
+            cb(emit_val);
+            return true;
         },
         std::move(on_complete));
 }
@@ -235,8 +342,9 @@ AnimationHandle AnimationScheduler::StartPoint(
         delay_ms,
         easing,
         owner_tag,
-        [from, to, cb = std::move(on_update)](float eased_t) {
+        [from, to, cb = std::move(on_update)](float eased_t, bool) -> bool {
             cb(LerpPoint(from, to, eased_t));
+            return true;
         },
         std::move(on_complete));
 }
@@ -258,8 +366,9 @@ AnimationHandle AnimationScheduler::StartRect(
         delay_ms,
         easing,
         owner_tag,
-        [from, to, cb = std::move(on_update)](float eased_t) {
+        [from, to, cb = std::move(on_update)](float eased_t, bool) -> bool {
             cb(LerpRect(from, to, eased_t));
+            return true;
         },
         std::move(on_complete));
 }
@@ -276,13 +385,61 @@ AnimationHandle AnimationScheduler::StartColor(
     if (!on_update) {
         return kInvalidAnimationHandle;
     }
+    auto quantize_channel = [](float c) noexcept -> uint8_t {
+        return static_cast<uint8_t>(std::lround(std::clamp(c, 0.0f, 1.0f) * 255.0f));
+    };
+    const uint32_t start_rgba =
+        (static_cast<uint32_t>(quantize_channel(from.r)) << 24u) |
+        (static_cast<uint32_t>(quantize_channel(from.g)) << 16u) |
+        (static_cast<uint32_t>(quantize_channel(from.b)) << 8u) |
+        static_cast<uint32_t>(quantize_channel(from.a));
+    const uint32_t target_rgba =
+        (static_cast<uint32_t>(quantize_channel(to.r)) << 24u) |
+        (static_cast<uint32_t>(quantize_channel(to.g)) << 16u) |
+        (static_cast<uint32_t>(quantize_channel(to.b)) << 8u) |
+        static_cast<uint32_t>(quantize_channel(to.a));
+    const bool initially_at_final =
+        (start_rgba == target_rgba) &&
+        (std::abs(from.r - to.r) <= 1e-4f) &&
+        (std::abs(from.g - to.g) <= 1e-4f) &&
+        (std::abs(from.b - to.b) <= 1e-4f) &&
+        (std::abs(from.a - to.a) <= 1e-4f);
     return EnqueueTrack(
         duration_ms,
         delay_ms,
         easing,
         owner_tag,
-        [from, to, cb = std::move(on_update)](float eased_t) {
-            cb(LerpColor(from, to, eased_t));
+        [from,
+         to,
+         target_rgba,
+         emitted_exact_final = initially_at_final,
+         last_rgba = start_rgba,
+         cb = std::move(on_update)](float eased_t, bool is_final) mutable -> bool {
+            if (is_final) {
+                if (emitted_exact_final) {
+                    return false;
+                }
+                emitted_exact_final = true;
+                last_rgba = target_rgba;
+                cb(to);
+                return true;
+            }
+            const ColorRgba c = LerpColor(from, to, eased_t);
+            const auto q = [](float ch) noexcept -> uint8_t {
+                return static_cast<uint8_t>(std::lround(std::clamp(ch, 0.0f, 1.0f) * 255.0f));
+            };
+            const uint32_t packed =
+                (static_cast<uint32_t>(q(c.r)) << 24u) |
+                (static_cast<uint32_t>(q(c.g)) << 16u) |
+                (static_cast<uint32_t>(q(c.b)) << 8u) |
+                static_cast<uint32_t>(q(c.a));
+            if (packed == last_rgba) {
+                return false;
+            }
+            last_rgba = packed;
+            emitted_exact_final = (packed == target_rgba);
+            cb(emitted_exact_final ? to : c);
+            return true;
         },
         std::move(on_complete));
 }
@@ -303,6 +460,37 @@ AnimationHandle AnimationScheduler::StartTick(
     track.delay_ms = 0.0f;
     track.duration_ms = 0.0f;
     track.tick_fn = std::move(on_tick);
+    track.on_complete = std::move(on_complete);
+
+    if (is_ticking_) {
+        pending_additions_.push_back(std::move(track));
+    } else {
+        if (!HasActiveAnimations()) {
+            has_last_tick_time_ = false;
+        }
+        animations_.push_back(std::move(track));
+        NotifyActiveStateIfChanged();
+    }
+
+    return handle;
+}
+
+AnimationHandle AnimationScheduler::StartPacedTick(
+    PacedTickCallback on_tick,
+    CompletionCallback on_complete,
+    uint64_t owner_tag) {
+    if (!on_tick) {
+        return kInvalidAnimationHandle;
+    }
+
+    const AnimationHandle handle = next_handle_++;
+    AnimationTrack track{};
+    track.handle = handle;
+    track.owner_tag = owner_tag;
+    track.elapsed_ms = 0.0f;
+    track.delay_ms = 0.0f;
+    track.duration_ms = 0.0f;
+    track.paced_tick_fn = std::move(on_tick);
     track.on_complete = std::move(on_complete);
 
     if (is_ticking_) {
@@ -478,6 +666,24 @@ bool AnimationScheduler::Tick(float delta_ms) {
             continue;
         }
 
+        if (track.paced_tick_fn) {
+            track.elapsed_ms += delta_ms;
+            track.started = true;
+            const TickResult res = track.paced_tick_fn(delta_ms);
+            if (res == TickResult::ContinueAndRender || res == TickResult::StopAndRender) {
+                any_updated = true;
+            }
+            const bool keep_running =
+                (res == TickResult::ContinueAndRender || res == TickResult::ContinueSkipRender);
+            if (!keep_running && !track.cancelled) {
+                track.cancelled = true;
+                if (track.on_complete) {
+                    completed_callbacks.push_back(std::move(track.on_complete));
+                }
+            }
+            continue;
+        }
+
         if (track.tick_fn) {
             track.elapsed_ms += delta_ms;
             track.started = true;
@@ -497,17 +703,28 @@ bool AnimationScheduler::Tick(float delta_ms) {
             continue;
         }
 
+        // When a delayed visual transition (e.g., SliderControl fade after hold_ms) crosses
+        // delay_ms on a coarse 60ms delay timer tick, clamp the initial overshoot so VSync
+        // starts the transition cleanly without an abrupt first-frame pop.
+        // Preserve immediate completion for pure delay-timer hacks (duration <= 1ms) & Power Saver.
+        if (!track.started && track.delay_ms > 0.0f && track.duration_ms > 1.0f &&
+            (track.elapsed_ms - track.delay_ms) > 16.667f) {
+            track.elapsed_ms = track.delay_ms;
+        }
+
         const float active_ms = track.elapsed_ms - track.delay_ms;
         const float raw_t = std::clamp(active_ms / track.duration_ms, 0.0f, 1.0f);
+        const bool is_final = (raw_t >= 1.0f);
         const float eased_t = EvaluateEasing(track.easing, raw_t);
 
         track.started = true;
         if (track.evaluate_fn) {
-            track.evaluate_fn(eased_t);
-            any_updated = true;
+            if (track.evaluate_fn(eased_t, is_final)) {
+                any_updated = true;
+            }
         }
 
-        if (raw_t >= 1.0f) {
+        if (is_final) {
             track.cancelled = true;
             if (track.on_complete) {
                 completed_callbacks.push_back(std::move(track.on_complete));
@@ -542,7 +759,7 @@ bool AnimationScheduler::Tick(float delta_ms) {
     }
 
     NotifyActiveStateIfChanged();
-    return any_updated || !animations_.empty();
+    return any_updated;
 }
 
 } // namespace liteshell::ui

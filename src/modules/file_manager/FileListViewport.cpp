@@ -1773,9 +1773,10 @@ void FileListViewport::PrefetchIconsForScrollTarget(
         return;
     }
     // During active fast smooth scrolling, OnPaint already defers heavy icon/thumbnail decodes
-    // until scroll settles; avoid stampeding the MTA pool with transient mid-scroll thumbnails.
+    // until scroll settles (and sets deferred_icon_fetch_during_scroll_ only when a visible item
+    // actually missed cache); avoid stampeding the MTA pool or forcing a redundant settle repaint
+    // when all visible icons are already cached.
     if (viewport_->IsFastSmoothScrolling()) {
-        deferred_icon_fetch_during_scroll_ = true;
         return;
     }
     const size_t total = snapshot_->GetVisibleCount();

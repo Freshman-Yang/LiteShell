@@ -191,14 +191,16 @@ void AppButtonsStripView::UpdateGroups(std::vector<TaskbarAppGroup> groups) {
                                       ? kPillActiveWidthDip
                                       : (group.IsRunning() ? kPillIdleWidthDip : 0.0f);
         if (std::abs(vis.pill_width_dip - target_pill) > 0.1f) {
-            if (GetHost()) {
+            if (auto* host = GetHost()) {
                 const float from_val = vis.pill_width_dip;
                 const std::string key = group.group_key;
-                GetHost()->GetAnimations().StartFloat(
+                const float pill_step_dip = 1.0f / (std::max)(1.0f, host->GetScaleFactor());
+                host->GetAnimations().StartPacedFloat(
                     from_val,
                     target_pill,
                     160.0f,
                     ui::EasingType::EaseOutCubic,
+                    pill_step_dip,
                     [this, key](float v) {
                         auto it = visual_states_.find(key);
                         if (it != visual_states_.end()) {
@@ -540,17 +542,26 @@ bool AppButtonsStripView::TickTimers(float delta_ms) {
             if (indeterminate_phase_ >= 1.0f) {
                 indeterminate_phase_ -= std::floor(indeterminate_phase_);
             }
-            for (size_t i = 0; i < groups_.size(); ++i) {
-                if (groups_[i].aggregate_progress_state == os::TaskbarProgressState::Indeterminate) {
-                    const RectF btn_rc = GetSlotViewportLocalRect(i);
-                    if (app_strip_clip_rect_dip_.IsEmpty() ||
-                        (btn_rc.right >= app_strip_clip_rect_dip_.left &&
-                         btn_rc.left <= app_strip_clip_rect_dip_.right)) {
-                        InvalidateLocalRect(btn_rc);
-                        needs_repaint = true;
+            const float scale = (GetHost() != nullptr) ? (std::max)(1.0f, GetHost()->GetScaleFactor()) : 1.0f;
+            const float travel_dip = (std::max)(1.0f, (slot_width_dip_ - 8.0f) * 0.60f);
+            const int32_t seg_px = static_cast<int32_t>(
+                std::lround(travel_dip * indeterminate_phase_ * scale));
+            if (seg_px != last_indeterminate_seg_px_) {
+                last_indeterminate_seg_px_ = seg_px;
+                for (size_t i = 0; i < groups_.size(); ++i) {
+                    if (groups_[i].aggregate_progress_state == os::TaskbarProgressState::Indeterminate) {
+                        const RectF btn_rc = GetSlotViewportLocalRect(i);
+                        if (app_strip_clip_rect_dip_.IsEmpty() ||
+                            (btn_rc.right >= app_strip_clip_rect_dip_.left &&
+                             btn_rc.left <= app_strip_clip_rect_dip_.right)) {
+                            InvalidateLocalRect(btn_rc);
+                            needs_repaint = true;
+                        }
                     }
                 }
             }
+        } else {
+            last_indeterminate_seg_px_ = -1;
         }
     }
 
@@ -861,12 +872,15 @@ void AppButtonsStripView::LaunchGroupNewInstance(const TaskbarAppGroup& group) {
 
     // Trigger smooth launch pulse animation
     if (GetHost()) {
+        vis.launch_pulse_progress = 1.0f;
+        Invalidate();
         const std::string key = group.group_key;
-        GetHost()->GetAnimations().StartFloat(
+        GetHost()->GetAnimations().StartPacedFloat(
             1.0f,
             0.0f,
             650.0f,
             ui::EasingType::EaseOutCubic,
+            1.0f / 255.0f,
             [this, key](float v) {
                 visual_states_[key].launch_pulse_progress = v;
                 Invalidate();
