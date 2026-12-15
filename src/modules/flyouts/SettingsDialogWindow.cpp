@@ -10796,6 +10796,7 @@ private:
                                 rows_.push_back(std::move(hint));
                             }
                         } else if (has_ed) {
+                            const size_t rows_before = rows_.size();
                             const bool is_virtual_tun = (ad.kind == os::NetworkAdapterKind::VirtualTun);
                             if (!is_virtual_tun) {
                                 // Network profile type (Public / Private — shown only when NLM reports a known non-domain category)
@@ -10874,11 +10875,28 @@ private:
                                 grid.buttons.push_back(std::move(copy_all));
                                 rows_.push_back(std::move(grid));
                             }
+                            if (rows_.size() == rows_before) {
+                                SettingRow hint{};
+                                hint.kind = RowKind::EmptyHint;
+                                hint.is_child_row = true;
+                                hint.title = std::wstring(TrZhEn(
+                                    L"暂无可显示的详细网络属性", L"No detailed network properties available"));
+                                hint.height_dip = 40.0f;
+                                rows_.push_back(std::move(hint));
+                            }
                         } else if (is_loading) {
                             SettingRow hint{};
                             hint.kind = RowKind::EmptyHint;
                             hint.is_child_row = true;
                             hint.title = std::wstring(TrZhEn(L"正在加载网络属性...", L"Loading network properties..."));
+                            hint.height_dip = 40.0f;
+                            rows_.push_back(std::move(hint));
+                        } else {
+                            SettingRow hint{};
+                            hint.kind = RowKind::EmptyHint;
+                            hint.is_child_row = true;
+                            hint.title = std::wstring(TrZhEn(
+                                L"暂无可显示的详细网络属性", L"No detailed network properties available"));
                             hint.height_dip = 40.0f;
                             rows_.push_back(std::move(hint));
                         }

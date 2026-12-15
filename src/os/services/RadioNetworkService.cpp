@@ -2930,9 +2930,13 @@ void QueryActiveConnectionsAndWlanInternet(
 // - Unplugged USB NICs and destroyed Wintun tunnels (CM_PROB_PHANTOM) are excluded by DIGCF_PRESENT.
 // - Secondary WDI/Wi-Fi 7 sub-ports (e.g. Qualcomm FastConnect 7800 WLAN 2..5) share one parent
 //   PnP devnode and have no own NetCfgInstanceId, so they are excluded.
-// - Hidden system pseudo-adapters (Kernel Debug, WAN Miniport) carry NCF_HIDDEN (0x8) and are excluded.
-[[nodiscard]] bool QueryPresentVisibleNetAdapterGuids(std::vector<GUID>& out_guids) noexcept {
-    out_guids.clear();
+// - Hidden system pseudo-adapters (Kernel Debug, WAN Miniport, Hyper-V vSwitch) carry NCF_HIDDEN (0x8)
+//   and are collected in out_hidden_guids so they are excluded even when OperStatus == IfOperStatusUp.
+[[nodiscard]] bool QueryPresentNetAdapterGuids(
+    std::vector<GUID>& out_visible_guids,
+    std::vector<GUID>& out_hidden_guids) noexcept {
+    out_visible_guids.clear();
+    out_hidden_guids.clear();
     static constexpr GUID kDevClassNetGuid = {
         0x4d36e972u, 0xe325u, 0x11ceu, {0xbfu, 0xc1u, 0x08u, 0x00u, 0x2bu, 0xe1u, 0x03u, 0x18u}
     };
@@ -2968,17 +2972,6 @@ void QueryActiveConnectionsAndWlanInternet(
             }
         } key_guard{hkey};
 
-        DWORD chars = 0;
-        DWORD chars_cb = sizeof(chars);
-        DWORD chars_type = 0;
-        if (::RegQueryValueExW(
-                hkey, L"Characteristics", nullptr, &chars_type,
-                reinterpret_cast<BYTE*>(&chars), &chars_cb) == ERROR_SUCCESS &&
-            chars_type == REG_DWORD &&
-            (chars & kNcfHidden) != 0) {
-            continue;
-        }
-
         wchar_t guid_buf[64]{};
         DWORD guid_cb = sizeof(guid_buf) - sizeof(wchar_t);
         DWORD guid_type = 0;
@@ -2990,8 +2983,23 @@ void QueryActiveConnectionsAndWlanInternet(
         }
         guid_buf[63] = L'\0';
         GUID aid{};
-        if (SUCCEEDED(::CLSIDFromString(guid_buf, &aid)) && !IsZeroGuid(aid)) {
-            out_guids.push_back(aid);
+        if (FAILED(::CLSIDFromString(guid_buf, &aid)) || IsZeroGuid(aid)) {
+            continue;
+        }
+
+        DWORD chars = 0;
+        DWORD chars_cb = sizeof(chars);
+        DWORD chars_type = 0;
+        const bool is_hidden =
+            (::RegQueryValueExW(
+                 hkey, L"Characteristics", nullptr, &chars_type,
+                 reinterpret_cast<BYTE*>(&chars), &chars_cb) == ERROR_SUCCESS &&
+             chars_type == REG_DWORD &&
+             (chars & kNcfHidden) != 0);
+        if (is_hidden) {
+            out_hidden_guids.push_back(aid);
+        } else {
+            out_visible_guids.push_back(aid);
         }
     }
     return true;
@@ -3098,13 +3106,23 @@ void QueryActiveConnectionsAndWlanInternet(
             }
         }
 
-        // 3. Enumerate currently present, non-hidden PnP Net adapters to distinguish real
-        //    user-disabled adapters from phantom/unplugged devices and WDI secondary Wi-Fi ports.
+        // 3. Enumerate currently present PnP Net adapters (visible vs NCF_HIDDEN) to distinguish
+        //    real user-disabled adapters from phantom/unplugged devices, WDI sub-ports, and
+        //    NCF_HIDDEN system pseudo-adapters (e.g. Hyper-V Virtual Switch Extension Adapter).
         std::vector<GUID> present_visible_guids;
-        const bool has_pnp_net_set = QueryPresentVisibleNetAdapterGuids(present_visible_guids);
+        std::vector<GUID> present_hidden_guids;
+        const bool has_pnp_net_set = QueryPresentNetAdapterGuids(present_visible_guids, present_hidden_guids);
         auto is_present_visible_pnp = [&](const GUID& gid) noexcept {
             for (const GUID& pg : present_visible_guids) {
                 if (IsSameGuid(pg, gid)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto is_present_hidden_pnp = [&](const GUID& gid) noexcept {
+            for (const GUID& hg : present_hidden_guids) {
+                if (IsSameGuid(hg, gid)) {
                     return true;
                 }
             }
@@ -3135,13 +3153,15 @@ void QueryActiveConnectionsAndWlanInternet(
                 ContainsAsciiIgnoreCase(desc, L"Wi-Fi Direct Virtual") ||
                 ContainsAsciiIgnoreCase(desc, L"Bluetooth Device (Personal Area") ||
                 ContainsAsciiIgnoreCase(desc, L"Hyper-V Virtual Ethernet") ||
+                ContainsAsciiIgnoreCase(desc, L"Hyper-V Virtual Switch") ||
                 ContainsAsciiIgnoreCase(desc, L"Npcap Loopback") ||
                 ContainsAsciiIgnoreCase(desc, L"Loopback")) {
                 return true;
             }
             if (alias.starts_with(L"Local Area Connection*") ||
                 alias.starts_with(L"本地连接*") ||
-                alias.starts_with(L"vEthernet")) {
+                alias.starts_with(L"vEthernet") ||
+                alias.starts_with(L"vSwitch")) {
                 return true;
             }
             return false;
@@ -3165,6 +3185,9 @@ void QueryActiveConnectionsAndWlanInternet(
                 continue;
             }
             if (is_noisy_system_pseudo_adapter(alias, desc)) {
+                continue;
+            }
+            if (has_pnp_net_set && is_present_hidden_pnp(row.InterfaceGuid)) {
                 continue;
             }
 
