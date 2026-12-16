@@ -1781,6 +1781,8 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
     const bool pane_focused = IsFocused();
 
     const ColorRgba accent_col = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+    const ColorRgba inactive_tint_col = ctx.brushes->GetBrushColor(
+        is_dark_theme ? ThemeBrushRole::AccentLight : ThemeBrushRole::Accent);
 
     // Unified porcelain-white frosted Fluent 2 card material shared by both Quick Access & Drive cards
     auto resolve_card_fill_brush = [&](bool is_sel, bool is_hov) -> ID2D1Brush* {
@@ -1798,16 +1800,29 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                         is_dark_theme ? (is_hov ? 0.20f : 0.16f) : (is_hov ? 0.82f : 0.72f),
                     };
                 } else {
-                    const ColorRgba target = is_dark_theme
-                        ? ColorRgba{1.0f, 1.0f, 1.0f, 1.0f}
-                        : ColorRgba{0.0f, 0.0f, 0.0f, 1.0f};
-                    const float mix = is_hov ? 0.09f : 0.055f;
-                    base = ColorRgba{
-                        LerpFloat(base.r, target.r, mix),
-                        LerpFloat(base.g, target.g, mix),
-                        LerpFloat(base.b, target.b, mix),
-                        is_dark_theme ? (is_hov ? 0.145f : 0.11f) : (is_hov ? 0.78f : 0.68f),
-                    };
+                    if (is_dark_theme) {
+                        const float mix = is_hov ? 0.18f : 0.14f;
+                        base = ColorRgba{
+                            LerpFloat(base.r, inactive_tint_col.r, mix),
+                            LerpFloat(base.g, inactive_tint_col.g, mix),
+                            LerpFloat(base.b, inactive_tint_col.b, mix),
+                            is_hov ? 0.205f : 0.165f,
+                        };
+                    } else {
+                        const ColorRgba slate_target{
+                            LerpFloat(0.18f, accent_col.r, 0.30f),
+                            LerpFloat(0.18f, accent_col.g, 0.30f),
+                            LerpFloat(0.22f, accent_col.b, 0.30f),
+                            1.0f,
+                        };
+                        const float mix = is_hov ? 0.20f : 0.15f;
+                        base = ColorRgba{
+                            LerpFloat(base.r, slate_target.r, mix),
+                            LerpFloat(base.g, slate_target.g, mix),
+                            LerpFloat(base.b, slate_target.b, mix),
+                            is_hov ? 0.84f : 0.76f,
+                        };
+                    }
                 }
             }
             return ctx.brushes->GetOrCreateSolidBrush(base);
@@ -1827,9 +1842,16 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                     1.0f,
                 };
             } else {
-                base = is_dark_theme
-                    ? ColorRgba::FromHex(is_hov ? "#343438" : "#2E2E32")
-                    : ColorRgba::FromHex(is_hov ? "#E4E7ED" : "#E9EBF0");
+                const ColorRgba anchor = is_dark_theme
+                    ? ColorRgba::FromHex(is_hov ? "#3E4148" : "#36383E")
+                    : ColorRgba::FromHex(is_hov ? "#D2D7DF" : "#DCE0E6");
+                const float mix = is_dark_theme ? 0.12f : 0.14f;
+                base = ColorRgba{
+                    LerpFloat(anchor.r, inactive_tint_col.r, mix),
+                    LerpFloat(anchor.g, inactive_tint_col.g, mix),
+                    LerpFloat(anchor.b, inactive_tint_col.b, mix),
+                    1.0f,
+                };
             }
         }
         return ctx.brushes->GetOrCreateSolidBrush(base);

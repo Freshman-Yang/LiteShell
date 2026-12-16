@@ -2419,12 +2419,7 @@ void FileListViewport::PaintListOrGridItem(
                         }
                     }
                 } else {
-                    const float inactive_alpha = is_hovered
-                        ? (is_dark ? 0.15f : 0.11f)
-                        : (is_dark ? 0.11f : 0.08f);
-                    const ColorRgba inactive_col = is_dark
-                        ? ColorRgba{1.0f, 1.0f, 1.0f, inactive_alpha}
-                        : ColorRgba{0.0f, 0.0f, 0.0f, inactive_alpha};
+                    const ColorRgba inactive_col = ui::Widget::ResolveInactiveSelectionFill(ctx.brushes, is_hovered);
                     if (auto* sel_b = ctx.brushes->GetOrCreateSolidBrush(inactive_col)) {
                         ctx.dc->FillRoundedRectangle(rr, sel_b);
                     }

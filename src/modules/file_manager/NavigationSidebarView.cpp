@@ -2129,6 +2129,15 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
             1.0f);
     }
 
+    const bool kb_mode = IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard();
+    const std::optional<size_t> kb_cur_idx = kb_mode
+        ? ((keyboard_focused_index_.has_value() && *keyboard_focused_index_ < entries_.size())
+               ? keyboard_focused_index_
+               : ResolveKeyboardCursorIndex())
+        : std::nullopt;
+    const ColorRgba txt_pri_col = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
+    const bool is_dark_theme = (txt_pri_col.r > 0.5f);
+
     for (size_t i = 0; i < entries_.size(); ++i) {
         const SidebarEntry& entry = entries_[i];
         const RectF& rc = entry.row_rect_local;
@@ -2152,11 +2161,14 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
             continue;
         }
 
-        const bool kb_mode = IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard();
-        const bool is_kb_cur = kb_mode && keyboard_focused_index_.has_value() && *keyboard_focused_index_ == i;
+        const bool is_kb_cur = kb_cur_idx.has_value() && (*kb_cur_idx == i);
         const bool is_active =
             (!entry.target_path.empty() && PathsMatch(entry.target_path, active_path_));
+        // Keep mouse navigation (!kb_mode) untouched: active folder always keeps full SelectionFill + Accent bar.
+        // Only during keyboard navigation (kb_mode) does focus shift to is_kb_cur with a single focus ring,
+        // while softening the non-cursor active folder so the two never visually collide.
         const bool show_accent_bar = kb_mode ? is_kb_cur : is_active;
+        const bool show_muted_active_bar = kb_mode && is_active && !is_kb_cur;
         const bool is_hov = (hovered_index_.has_value() && *hovered_index_ == i);
         const bool is_prs = (pressed_index_.has_value() && *pressed_index_ == i && !pressed_on_chevron_);
         const bool is_cut_ghost =
@@ -2164,6 +2176,11 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
              file_op_engine_ != nullptr &&
              file_op_engine_->IsPathInCutGhostState(entry.target_path));
         const float item_opacity = (is_cut_ghost || entry.is_hidden) ? 0.50f : 1.0f;
+        const bool is_renaming_entry =
+            rename_controller_.IsRenaming() &&
+            entry.kind != SidebarItemKind::QuickAccessFolder &&
+            !entry.target_path.empty() &&
+            _wcsicmp(rename_controller_.GetActiveTarget().full_path_or_id.c_str(), entry.target_path.c_str()) == 0;
 
         if (is_active || is_kb_cur || is_hov || is_prs) {
             const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
@@ -2172,7 +2189,7 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
                 6.0f);
             const ThemeBrushRole fill_role = is_prs
                 ? ThemeBrushRole::PressedOverlay
-                : ((is_kb_cur || is_active) ? ThemeBrushRole::SelectionFill : ThemeBrushRole::HoverOverlay);
+                : (show_accent_bar ? ThemeBrushRole::SelectionFill : ThemeBrushRole::HoverOverlay);
             if (auto* b = ctx.brushes->GetBrush(fill_role)) {
                 ctx.dc->FillRoundedRectangle(rr, b);
             }
@@ -2183,6 +2200,26 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
                 ctx.dc->FillRectangle(
                     D2D1::RectF(rc.left + 2.0f, rc.top + 8.0f, rc.left + 5.0f, rc.bottom - 8.0f),
                     accent);
+            }
+        } else if (show_muted_active_bar) {
+            const ColorRgba muted_accent =
+                ctx.brushes->GetBrushColor(ThemeBrushRole::Accent).WithAlpha(0.45f * ctx.accumulated_opacity);
+            if (auto* accent = ctx.brushes->GetOrCreateSolidBrush(muted_accent)) {
+                ctx.dc->FillRectangle(
+                    D2D1::RectF(rc.left + 2.0f, rc.top + 8.0f, rc.left + 5.0f, rc.bottom - 8.0f),
+                    accent);
+            }
+        }
+
+        if (is_kb_cur && !is_renaming_entry) {
+            ColorRgba focus_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderFocus);
+            focus_col.a *= (0.90f * ctx.accumulated_opacity);
+            if (auto* focus_brush = ctx.brushes->GetOrCreateSolidBrush(focus_col)) {
+                const D2D1_ROUNDED_RECT focus_rr = D2D1::RoundedRect(
+                    D2D1::RectF(rc.left + 0.75f, rc.top + 0.75f, rc.right - 0.75f, rc.bottom - 0.75f),
+                    5.25f,
+                    5.25f);
+                ctx.dc->DrawRoundedRectangle(focus_rr, focus_brush, 1.5f);
             }
         }
 
@@ -2214,10 +2251,8 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
         // Crisp 16 DIP Fluent / Colored Section Icon
         const float icon_left = entry.text_left_local - 26.0f;
         const RectF icon_rc = RectF::FromXYWH(icon_left, rc.top, 20.0f, rc.Height());
-        const ColorRgba txt_pri_col = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
-        const bool is_dark_theme = (txt_pri_col.r > 0.5f);
 
-        ColorRgba icon_col = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
+        ColorRgba icon_col = txt_pri_col;
         switch (entry.icon_glyph) {
             case FluentIconGlyph::Pinned:
                 icon_col = ctx.brushes->GetBrushColor(ThemeBrushRole::AccentTextFill);
@@ -2271,11 +2306,6 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
         }
 
         // Entry label text (suppress underneath InlineRenameController edit box when actively renaming)
-        const bool is_renaming_entry =
-            rename_controller_.IsRenaming() &&
-            entry.kind != SidebarItemKind::QuickAccessFolder &&
-            !entry.target_path.empty() &&
-            _wcsicmp(rename_controller_.GetActiveTarget().full_path_or_id.c_str(), entry.target_path.c_str()) == 0;
         const float text_left = entry.text_left_local;
         const float text_w = (std::max)(0.0f, rc.right - text_left - 6.0f);
         if (text_w > 4.0f && !is_renaming_entry) {

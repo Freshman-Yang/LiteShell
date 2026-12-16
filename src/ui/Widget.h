@@ -431,6 +431,12 @@ public:
     //   downward to show the full multi-line filename;
     // - CutGhost (Ctrl+X): renders at 50% opacity.
     // Returns the actual drawn bounding box in local coordinates (including expanded label height).
+    // Unified fill-only unfocused selection color (neutral-anchored muted accent tint,
+    // high readability across Light/Dark & Opaque/Glass without extra stroke primitives).
+    [[nodiscard]] static ColorRgba ResolveInactiveSelectionFill(
+        const core::BrushAndFontCache* brushes,
+        bool is_hovered) noexcept;
+
     static RectF DrawExpandableIconLabelCell(
         const PaintContext& ctx,
         const IconLabelRenderParams& params);

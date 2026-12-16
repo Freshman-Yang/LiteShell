@@ -1320,6 +1320,9 @@ void FileExplorerWindow::BuildUiTree() {
             ::PostMessageW(GetHwnd(), WM_CLOSE, 0, 0);
         }
     });
+    tab_bar_->SetOnEscapeToContent([this]() {
+        FocusActiveCenterView(true);
+    });
 
     // Wire AddressBreadcrumbBar callbacks
     address_bar_->SetOnReturnFocusToContent([this](bool from_keyboard) {
@@ -3314,6 +3317,9 @@ void FileExplorerWindow::FocusActiveCenterView(bool from_keyboard) {
 
 void FileExplorerWindow::CycleMajorPaneFocus(bool forward) {
     std::vector<ui::Widget*> panes;
+    if (tab_bar_ && tab_bar_->IsVisible() && tab_bar_->IsFocusable()) {
+        panes.push_back(tab_bar_.get());
+    }
     if (address_bar_ && address_bar_->IsVisible() && address_bar_->IsFocusable()) {
         panes.push_back(address_bar_.get());
     }
@@ -3378,7 +3384,7 @@ bool FileExplorerWindow::HandleWindowAcceleratorKey(uint32_t vk, ui::KeyModifier
     const bool editing_text =
         (dynamic_cast<ui::InlineEditBox*>(widget_host_.GetFocusedWidget()) != nullptr);
 
-    // F6 / Shift+F6: Standard Explorer major pane cycling (Address -> Command -> Nav -> Content)
+    // F6 / Shift+F6: Standard Explorer major pane cycling (Tabs -> Address -> Command -> Nav -> Content)
     if (vk == VK_F6 && !ctrl && !alt) {
         if (address_bar_ && address_bar_->IsInAddressEditMode()) {
             address_bar_->ExitAddressEditMode(false, false);

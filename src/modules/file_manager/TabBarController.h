@@ -73,6 +73,7 @@ public:
         bool cancelled)>;
     using LastTabClosedCallback = std::function<void()>;
     using WindowCommandCallback = std::function<void(uint32_t sys_command)>; // SC_MINIMIZE / SC_MAXIMIZE / SC_RESTORE / SC_CLOSE
+    using EscapeToContentCallback = std::function<void()>;
 
     inline static constexpr float kTabBarHeightDip = 40.0f;
     inline static constexpr float kTabTopMarginDip = 7.0f;
@@ -193,8 +194,10 @@ public:
     void SetOnDetachedTabDragEnd(DetachedTabDragEndCallback cb) { on_detached_drag_end_ = std::move(cb); }
     void SetOnLastTabClosed(LastTabClosedCallback cb) { on_last_tab_closed_ = std::move(cb); }
     void SetOnWindowCommand(WindowCommandCallback cb) { on_window_command_ = std::move(cb); }
+    void SetOnEscapeToContent(EscapeToContentCallback cb) { on_escape_to_content_ = std::move(cb); }
 
     // Widget overrides
+    [[nodiscard]] bool PreservesFocusOnMouseDown() const noexcept override { return true; }
     void Arrange(const RectF& final_rect_dip) override;
     [[nodiscard]] std::wstring GetTooltipTextAt(PointF local_pos_dip) const override;
     void OnPaint(const ui::PaintContext& ctx) override;
@@ -205,8 +208,21 @@ public:
     void OnMouseDoubleClick(ui::MouseEvent& event) override;
     void OnMouseWheel(ui::MouseEvent& event) override;
     void OnMouseCaptureLost() override;
+    void OnFocusGained() override;
+    void OnFocusLost() override;
+    void OnKeyDown(ui::KeyEvent& event) override;
 
 private:
+    enum class FocusStopKind : uint8_t {
+        Tab = 0,
+        TabCloseButton = 1,
+        NewTabButton = 2,
+    };
+
+    struct FocusStop {
+        FocusStopKind kind = FocusStopKind::Tab;
+        size_t tab_index = 0;
+    };
     enum class CaptionButtonKind : uint8_t {
         None = 0,
         Minimize = 1,
@@ -258,6 +274,8 @@ private:
     void EnsureTabVisible(size_t index) noexcept;
     void ScrollStripByDip(float delta_x_dip) noexcept;
     void RefreshHoverFromPoint(PointF local_pos_dip) noexcept;
+    void EnsureValidFocusStop() noexcept;
+    [[nodiscard]] std::optional<FocusStop> ResolveEffectiveFocusStop() const noexcept;
 
     void ShowTabContextMenu(size_t tab_index, PointI screen_pt);
     void CaptureCurrentTabViewportState();
@@ -279,6 +297,7 @@ private:
     bool is_new_tab_pressed_ = false;
     CaptionButtonKind hovered_caption_btn_ = CaptionButtonKind::None;
     CaptionButtonKind pressed_caption_btn_ = CaptionButtonKind::None;
+    std::optional<FocusStop> focused_stop_;
 
     // Horizontal tab drag-reorder & detached tear-off state
     bool is_tab_press_armed_ = false;
@@ -301,6 +320,7 @@ private:
     DetachedTabDragEndCallback on_detached_drag_end_;
     LastTabClosedCallback on_last_tab_closed_;
     WindowCommandCallback on_window_command_;
+    EscapeToContentCallback on_escape_to_content_;
 };
 
 } // namespace liteshell::modules::file_manager

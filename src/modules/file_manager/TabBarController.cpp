@@ -91,6 +91,7 @@ namespace {
 
 TabBarController::TabBarController() {
     SetId("filemgr.tab_bar");
+    SetFocusable(true);
     MutableLayoutConstraint().preferred_height_dip = kTabBarHeightDip;
 }
 
@@ -241,6 +242,9 @@ uint64_t TabBarController::AddNewTab(
 
     if (activate || tabs_.size() == 1) {
         active_index_ = new_index;
+        if (focused_stop_.has_value() && focused_stop_->kind != FocusStopKind::NewTabButton) {
+            focused_stop_ = FocusStop{FocusStopKind::Tab, active_index_};
+        }
         EnsureTabVisible(active_index_);
         NotifyActiveTabChanged(false);
     } else {
@@ -282,12 +286,19 @@ uint64_t TabBarController::AdoptTransferredTabAt(
     if (!activate && !tabs_.empty() && clamped_idx <= active_index_) {
         ++active_index_;
     }
+    if (focused_stop_.has_value() && focused_stop_->kind != FocusStopKind::NewTabButton &&
+        !tabs_.empty() && clamped_idx <= focused_stop_->tab_index) {
+        ++focused_stop_->tab_index;
+    }
 
     const uint64_t id = transferred_tab.tab_id;
     tabs_.insert(tabs_.begin() + static_cast<ptrdiff_t>(clamped_idx), std::move(transferred_tab));
 
     if (activate || tabs_.size() == 1) {
         active_index_ = clamped_idx;
+        if (focused_stop_.has_value() && focused_stop_->kind != FocusStopKind::NewTabButton) {
+            focused_stop_ = FocusStop{FocusStopKind::Tab, active_index_};
+        }
         EnsureTabVisible(active_index_);
         NotifyActiveTabChanged(true);
     } else {
@@ -310,6 +321,9 @@ uint64_t TabBarController::DuplicateTab(size_t tab_index) {
     const size_t insert_pos = tab_index + 1;
     tabs_.insert(tabs_.begin() + static_cast<ptrdiff_t>(insert_pos), std::move(copy));
     active_index_ = insert_pos;
+    if (focused_stop_.has_value() && focused_stop_->kind != FocusStopKind::NewTabButton) {
+        focused_stop_ = FocusStop{FocusStopKind::Tab, active_index_};
+    }
     EnsureTabVisible(active_index_);
     NotifyActiveTabChanged(true);
     Invalidate();
@@ -325,6 +339,7 @@ bool TabBarController::CloseTabByIndex(size_t tab_index) {
     if (tabs_.size() == 1) {
         tabs_.clear();
         active_index_ = 0;
+        focused_stop_.reset();
         scroll_offset_x_dip_ = 0.0f;
         pending_ensure_active_visible_ = false;
         Invalidate();
@@ -341,6 +356,16 @@ bool TabBarController::CloseTabByIndex(size_t tab_index) {
         active_index_ = tabs_.size() - 1;
     } else if (tab_index < active_index_) {
         --active_index_;
+    }
+
+    if (focused_stop_.has_value() && focused_stop_->kind != FocusStopKind::NewTabButton) {
+        if (focused_stop_->tab_index == tab_index) {
+            focused_stop_ = FocusStop{FocusStopKind::Tab, (std::min)(tab_index, tabs_.size() - 1)};
+        } else if (focused_stop_->tab_index >= tabs_.size()) {
+            focused_stop_ = FocusStop{FocusStopKind::Tab, tabs_.size() - 1};
+        } else if (tab_index < focused_stop_->tab_index) {
+            --focused_stop_->tab_index;
+        }
     }
 
     if (closing_active) {
@@ -373,6 +398,7 @@ void TabBarController::CloseOtherTabs(size_t keep_index) {
     tabs_.clear();
     tabs_.push_back(std::move(kept));
     active_index_ = 0;
+    EnsureValidFocusStop();
     scroll_offset_x_dip_ = 0.0f;
     pending_ensure_active_visible_ = false;
     NotifyActiveTabChanged(true);
@@ -387,9 +413,11 @@ void TabBarController::CloseTabsToRight(size_t base_index) {
     tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(base_index + 1), tabs_.end());
     if (active_was_right) {
         active_index_ = base_index;
+        EnsureValidFocusStop();
         EnsureTabVisible(active_index_);
         NotifyActiveTabChanged(true);
     } else {
+        EnsureValidFocusStop();
         ClampScrollOffset();
     }
     Invalidate();
@@ -411,6 +439,7 @@ std::optional<ExplorerTabState> TabBarController::DetachTabByIndex(size_t tab_in
 
     if (tabs_.empty()) {
         active_index_ = 0;
+        focused_stop_.reset();
         scroll_offset_x_dip_ = 0.0f;
         pending_ensure_active_visible_ = false;
         Invalidate();
@@ -424,6 +453,15 @@ std::optional<ExplorerTabState> TabBarController::DetachTabByIndex(size_t tab_in
         active_index_ = tabs_.size() - 1;
     } else if (tab_index < active_index_) {
         --active_index_;
+    }
+    if (focused_stop_.has_value() && focused_stop_->kind != FocusStopKind::NewTabButton) {
+        if (focused_stop_->tab_index == tab_index) {
+            focused_stop_ = FocusStop{FocusStopKind::Tab, (std::min)(tab_index, tabs_.size() - 1)};
+        } else if (focused_stop_->tab_index >= tabs_.size()) {
+            focused_stop_ = FocusStop{FocusStopKind::Tab, tabs_.size() - 1};
+        } else if (tab_index < focused_stop_->tab_index) {
+            --focused_stop_->tab_index;
+        }
     }
 
     if (was_active) {
@@ -452,6 +490,7 @@ void TabBarController::MoveTabToNewWindow(size_t tab_index) {
 
     if (tabs_.empty()) {
         active_index_ = 0;
+        focused_stop_.reset();
         scroll_offset_x_dip_ = 0.0f;
         pending_ensure_active_visible_ = false;
         on_move_to_new_window_(std::move(detached));
@@ -465,6 +504,15 @@ void TabBarController::MoveTabToNewWindow(size_t tab_index) {
         active_index_ = tabs_.size() - 1;
     } else if (tab_index < active_index_) {
         --active_index_;
+    }
+    if (focused_stop_.has_value() && focused_stop_->kind != FocusStopKind::NewTabButton) {
+        if (focused_stop_->tab_index == tab_index) {
+            focused_stop_ = FocusStop{FocusStopKind::Tab, (std::min)(tab_index, tabs_.size() - 1)};
+        } else if (focused_stop_->tab_index >= tabs_.size()) {
+            focused_stop_ = FocusStop{FocusStopKind::Tab, tabs_.size() - 1};
+        } else if (tab_index < focused_stop_->tab_index) {
+            --focused_stop_->tab_index;
+        }
     }
 
     if (was_active) {
@@ -491,6 +539,9 @@ bool TabBarController::ActivateTabByIndex(size_t tab_index) {
     }
     CaptureCurrentTabViewportState();
     active_index_ = tab_index;
+    if (focused_stop_.has_value() && focused_stop_->kind != FocusStopKind::NewTabButton) {
+        focused_stop_ = FocusStop{FocusStopKind::Tab, active_index_};
+    }
     EnsureTabVisible(active_index_);
     NotifyActiveTabChanged(true);
     Invalidate();
@@ -1421,12 +1472,28 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
         local_bounds.Height());
     core::PushPixelSnappedClip(ctx.dc, tab_clip_rect, ctx.scale_factor);
 
+    const bool kb_mode =
+        IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard();
+    const std::optional<FocusStop> kb_stop = kb_mode ? ResolveEffectiveFocusStop() : std::nullopt;
+    const std::optional<size_t> kb_focused_tab_idx =
+        (kb_stop.has_value() && kb_stop->kind == FocusStopKind::Tab && kb_stop->tab_index < tabs_.size())
+            ? std::optional<size_t>(kb_stop->tab_index)
+            : std::nullopt;
+    const std::optional<size_t> kb_focused_close_tab_idx =
+        (kb_stop.has_value() && kb_stop->kind == FocusStopKind::TabCloseButton && kb_stop->tab_index < tabs_.size())
+            ? std::optional<size_t>(kb_stop->tab_index)
+            : std::nullopt;
+    const bool kb_focused_new_tab =
+        kb_stop.has_value() && kb_stop->kind == FocusStopKind::NewTabButton;
+
     auto draw_tab_visual = [&](
         FluentIconGlyph icon_glyph,
         const std::wstring& title,
         const RectF& rect,
         bool is_active,
         bool is_hovered,
+        bool is_kb_focused,
+        bool is_kb_close_focused,
         bool is_ole_drop_target,
         bool close_hov,
         bool draw_right_separator,
@@ -1474,13 +1541,15 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
                     5.5f);
                 ctx.dc->DrawRoundedRectangle(rr_drop_stroke, drop_border, 1.0f);
             }
-        } else if (is_hovered) {
+        } else if (is_hovered || is_kb_focused || is_kb_close_focused) {
             const D2D1_ROUNDED_RECT rr_hov = D2D1::RoundedRect(
                 D2D1::RectF(rect.left + 1.0f, rect.top + 2.0f, rect.right - 1.0f, rect.bottom - 3.0f),
                 6.0f,
                 6.0f);
+            const bool kb_highlight = (is_kb_focused || is_kb_close_focused);
             const ColorRgba hov_fill = is_glass_mode
-                ? (is_dark_theme ? ColorRgba{1.0f, 1.0f, 1.0f, 0.03f} : ColorRgba{1.0f, 1.0f, 1.0f, 0.20f})
+                ? (is_dark_theme ? ColorRgba{1.0f, 1.0f, 1.0f, kb_highlight ? 0.06f : 0.03f}
+                                 : ColorRgba{1.0f, 1.0f, 1.0f, kb_highlight ? 0.30f : 0.20f})
                 : ctx.brushes->GetBrushColor(ThemeBrushRole::HoverOverlay);
             if (auto* hov_brush = ctx.brushes->GetOrCreateSolidBrush(hov_fill)) {
                 ctx.dc->FillRoundedRectangle(rr_hov, hov_brush);
@@ -1503,9 +1572,9 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
             ctx.brushes->DrawIconGlyph(ctx.dc, icon_glyph, icon_rect, icon_b, 16.0f);
         }
 
-        // 20x20 DIP Rounded Hover 'x' Close Button
+        // 20x20 DIP Rounded Hover / Keyboard-Focused 'x' Close Button
         const RectF close_rc = GetTabCloseButtonRectLocal(rect);
-        if (close_hov) {
+        if (close_hov || is_kb_close_focused) {
             if (auto* hov_brush = ctx.brushes->GetBrush(ThemeBrushRole::HoverOverlay)) {
                 ctx.dc->FillRoundedRectangle(
                     D2D1::RoundedRect(
@@ -1515,13 +1584,24 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
                     hov_brush);
             }
         }
-        if (is_active || is_hovered || close_hov || rect.Width() >= 145.0f) {
+        if (is_active || is_hovered || is_kb_focused || is_kb_close_focused || close_hov || rect.Width() >= 145.0f) {
             ctx.brushes->DrawIconGlyph(
                 ctx.dc,
                 FluentIconGlyph::ChromeClose,
                 close_rc,
-                close_hov ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextSecondary,
+                (close_hov || is_kb_close_focused) ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextSecondary,
                 9.5f);
+        }
+        if (is_kb_close_focused) {
+            ColorRgba focus_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderFocus);
+            focus_col.a *= (0.90f * ctx.accumulated_opacity);
+            if (auto* focus_brush = ctx.brushes->GetOrCreateSolidBrush(focus_col)) {
+                const D2D1_ROUNDED_RECT close_focus_rr = D2D1::RoundedRect(
+                    D2D1::RectF(close_rc.left + 0.75f, close_rc.top + 0.75f, close_rc.right - 0.75f, close_rc.bottom - 0.75f),
+                    4.0f,
+                    4.0f);
+                ctx.dc->DrawRoundedRectangle(close_focus_rr, focus_brush, 1.5f);
+            }
         }
 
         // Tab title text
@@ -1536,7 +1616,9 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
                 true);
             if (layout) {
                 ID2D1SolidColorBrush* txt_brush = ctx.brushes->GetBrush(
-                    is_active ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextSecondary);
+                    (is_active || is_kb_focused || is_kb_close_focused)
+                        ? ThemeBrushRole::TextPrimary
+                        : ThemeBrushRole::TextSecondary);
                 if (txt_brush != nullptr) {
                     ctx.dc->DrawTextLayout(
                         D2D1::Point2F(text_left, rect.top),
@@ -1544,6 +1626,24 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
                         txt_brush,
                         D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                 }
+            }
+        }
+
+        // Crisp keyboard-only focus ring (strictly gated on IsFocusFromKeyboard)
+        if (is_kb_focused) {
+            ColorRgba focus_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderFocus);
+            focus_col.a *= (0.90f * ctx.accumulated_opacity);
+            if (auto* focus_brush = ctx.brushes->GetOrCreateSolidBrush(focus_col)) {
+                const D2D1_ROUNDED_RECT rr_focus = is_active
+                    ? D2D1::RoundedRect(
+                          D2D1::RectF(rect.left + 1.25f, rect.top + 1.25f, rect.right - 1.25f, rect.bottom - 1.5f),
+                          6.75f,
+                          6.75f)
+                    : D2D1::RoundedRect(
+                          D2D1::RectF(rect.left + 1.5f, rect.top + 2.5f, rect.right - 1.5f, rect.bottom - 3.5f),
+                          5.5f,
+                          5.5f);
+                ctx.dc->DrawRoundedRectangle(rr_focus, focus_brush, 1.5f);
             }
         }
     };
@@ -1559,6 +1659,9 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
         const ExplorerTabState& tab = tabs_[idx];
         const bool is_active = (visual_active_real_idx.has_value() && *visual_active_real_idx == idx);
         const bool is_hovered = !has_merge_preview && (hovered_tab_index_.has_value() && *hovered_tab_index_ == idx);
+        const bool is_kb_focused = !has_merge_preview && (kb_focused_tab_idx.has_value() && *kb_focused_tab_idx == idx);
+        const bool is_kb_close_focused =
+            !has_merge_preview && (kb_focused_close_tab_idx.has_value() && *kb_focused_close_tab_idx == idx);
         const bool is_ole_drop_target = (ole_drop_tab_index_.has_value() && *ole_drop_tab_index_ == idx);
         const bool close_hov = !has_merge_preview && (hovered_close_tab_index_.has_value() && *hovered_close_tab_index_ == idx);
 
@@ -1569,8 +1672,15 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
             !has_merge_preview && hovered_tab_index_.has_value() &&
             !(hiding_detached_source_tab && *hovered_tab_index_ == dragged_tab_index_) &&
             (map_real_tab_to_visual_slot(*hovered_tab_index_) == vis_slot + 1);
+        const std::optional<size_t> kb_any_tab_idx =
+            kb_focused_tab_idx.has_value() ? kb_focused_tab_idx : kb_focused_close_tab_idx;
+        const bool next_is_kb_focused =
+            !has_merge_preview && kb_any_tab_idx.has_value() &&
+            !(hiding_detached_source_tab && *kb_any_tab_idx == dragged_tab_index_) &&
+            (map_real_tab_to_visual_slot(*kb_any_tab_idx) == vis_slot + 1);
         const bool draw_sep =
-            !is_active && !is_hovered && !next_is_hovered && !next_slot_is_active &&
+            !is_active && !is_hovered && !is_kb_focused && !is_kb_close_focused &&
+            !next_is_hovered && !next_is_kb_focused && !next_slot_is_active &&
             (vis_slot + 1 < total_vis_slots) &&
             !(is_dragging_tab_ && !is_detached_tab_drag_ &&
               (dragged_tab_index_ == idx || dragged_tab_index_ == idx + 1));
@@ -1581,6 +1691,8 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
             rect,
             is_active,
             is_hovered,
+            is_kb_focused,
+            is_kb_close_focused,
             is_ole_drop_target,
             close_hov,
             draw_sep,
@@ -1620,6 +1732,8 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
                 external_merge_preview_->title,
                 rc,
                 true,
+                false,
+                false,
                 false,
                 false,
                 false,
@@ -1690,6 +1804,17 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
         new_btn_rc,
         ThemeBrushRole::TextPrimary,
         12.0f);
+    if (kb_focused_new_tab && !new_btn_rc.IsEmpty()) {
+        ColorRgba focus_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderFocus);
+        focus_col.a *= (0.90f * ctx.accumulated_opacity);
+        if (auto* focus_brush = ctx.brushes->GetOrCreateSolidBrush(focus_col)) {
+            const D2D1_ROUNDED_RECT focus_rr = D2D1::RoundedRect(
+                D2D1::RectF(new_btn_rc.left + 0.75f, new_btn_rc.top + 0.75f, new_btn_rc.right - 0.75f, new_btn_rc.bottom - 0.75f),
+                5.25f,
+                5.25f);
+            ctx.dc->DrawRoundedRectangle(focus_rr, focus_brush, 1.5f);
+        }
+    }
 
     // Draw authentic Win11 right-side window caption buttons (Minimize / Maximize-Restore / Close #C42B1C)
     auto draw_caption_btn = [&](CaptionButtonKind kind, FluentIconGlyph glyph) {
@@ -2150,6 +2275,191 @@ void TabBarController::OnMouseCaptureLost() {
     is_new_tab_pressed_ = false;
     pressed_caption_btn_ = CaptionButtonKind::None;
     Invalidate();
+}
+
+void TabBarController::EnsureValidFocusStop() noexcept {
+    if (tabs_.empty()) {
+        focused_stop_.reset();
+        return;
+    }
+    if (!focused_stop_.has_value()) {
+        focused_stop_ = FocusStop{FocusStopKind::Tab, (active_index_ < tabs_.size()) ? active_index_ : 0};
+        return;
+    }
+    if (focused_stop_->kind != FocusStopKind::NewTabButton && focused_stop_->tab_index >= tabs_.size()) {
+        focused_stop_ = FocusStop{
+            FocusStopKind::Tab,
+            (active_index_ < tabs_.size()) ? active_index_ : (tabs_.size() - 1)};
+    }
+}
+
+std::optional<TabBarController::FocusStop> TabBarController::ResolveEffectiveFocusStop() const noexcept {
+    if (tabs_.empty()) {
+        return std::nullopt;
+    }
+    if (focused_stop_.has_value()) {
+        if (focused_stop_->kind == FocusStopKind::NewTabButton) {
+            return focused_stop_;
+        }
+        if (focused_stop_->tab_index < tabs_.size()) {
+            return focused_stop_;
+        }
+    }
+    return FocusStop{FocusStopKind::Tab, (active_index_ < tabs_.size()) ? active_index_ : 0};
+}
+
+void TabBarController::OnFocusGained() {
+    if (!tabs_.empty()) {
+        const size_t idx = (active_index_ < tabs_.size()) ? active_index_ : 0;
+        focused_stop_ = FocusStop{FocusStopKind::Tab, idx};
+        EnsureTabVisible(idx);
+    } else {
+        focused_stop_.reset();
+    }
+    Invalidate();
+}
+
+void TabBarController::OnFocusLost() {
+    Invalidate();
+}
+
+void TabBarController::OnKeyDown(ui::KeyEvent& event) {
+    const bool ctrl = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl);
+    const bool shift = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+    const bool alt = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Alt);
+
+    if (event.virtual_key == VK_ESCAPE && !ctrl && !alt && !shift) {
+        if (CancelActiveTabDrag()) {
+            event.handled = true;
+            return;
+        }
+        if (on_escape_to_content_) {
+            on_escape_to_content_();
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (tabs_.empty()) {
+        return;
+    }
+
+    EnsureValidFocusStop();
+    if (!focused_stop_.has_value()) {
+        return;
+    }
+
+    // Linear stop order: [Tab(0), Close(0), Tab(1), Close(1), ..., Tab(n-1), Close(n-1), NewTabButton]
+    const size_t stop_count = tabs_.size() * 2 + 1;
+    auto stop_to_linear = [&]() -> size_t {
+        if (focused_stop_->kind == FocusStopKind::NewTabButton) {
+            return tabs_.size() * 2;
+        }
+        const size_t idx = (std::min)(focused_stop_->tab_index, tabs_.size() - 1);
+        return idx * 2 + ((focused_stop_->kind == FocusStopKind::TabCloseButton) ? 1u : 0u);
+    };
+    auto apply_linear_stop = [&](size_t linear_idx) {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
+        if (linear_idx >= tabs_.size() * 2) {
+            focused_stop_ = FocusStop{FocusStopKind::NewTabButton, 0};
+        } else {
+            const size_t tab_idx = linear_idx / 2;
+            const bool is_close = ((linear_idx % 2) == 1);
+            focused_stop_ = FocusStop{
+                is_close ? FocusStopKind::TabCloseButton : FocusStopKind::Tab,
+                tab_idx};
+            EnsureTabVisible(tab_idx);
+        }
+        Invalidate();
+        event.handled = true;
+    };
+
+    if ((event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) && !ctrl && !alt) {
+        const size_t cur = stop_to_linear();
+        const size_t next = (event.virtual_key == VK_RIGHT)
+            ? ((cur + 1) % stop_count)
+            : ((cur + stop_count - 1) % stop_count);
+        apply_linear_stop(next);
+        return;
+    }
+
+    if (event.virtual_key == VK_HOME && !ctrl && !alt) {
+        apply_linear_stop(0);
+        return;
+    }
+
+    if (event.virtual_key == VK_END && !ctrl && !alt) {
+        apply_linear_stop(stop_count - 1);
+        return;
+    }
+
+    auto close_focused_tab = [&](size_t target_idx) {
+        if (target_idx >= tabs_.size()) {
+            return;
+        }
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
+        CloseTabByIndex(target_idx);
+        if (!tabs_.empty()) {
+            const size_t next_tab = (std::min)(target_idx, tabs_.size() - 1);
+            focused_stop_ = FocusStop{FocusStopKind::Tab, next_tab};
+            EnsureTabVisible(next_tab);
+            Invalidate();
+        }
+        event.handled = true;
+    };
+
+    if ((event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) && !ctrl && !alt && !shift) {
+        if (auto* h = GetHost()) {
+            h->SetFocusFromKeyboard(true);
+        }
+        const FocusStop cur_stop = *focused_stop_;
+        if (cur_stop.kind == FocusStopKind::NewTabButton) {
+            AddNewTab(shell_view::kVirtualPathThisPc, true);
+            focused_stop_ = FocusStop{FocusStopKind::NewTabButton, 0};
+            Invalidate();
+            event.handled = true;
+        } else if (cur_stop.kind == FocusStopKind::TabCloseButton && cur_stop.tab_index < tabs_.size()) {
+            close_focused_tab(cur_stop.tab_index);
+        } else if (cur_stop.kind == FocusStopKind::Tab && cur_stop.tab_index < tabs_.size()) {
+            ActivateTabByIndex(cur_stop.tab_index);
+            focused_stop_ = FocusStop{FocusStopKind::Tab, cur_stop.tab_index};
+            EnsureTabVisible(cur_stop.tab_index);
+            Invalidate();
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (event.virtual_key == VK_DELETE && !ctrl && !alt && !shift) {
+        if (focused_stop_->kind != FocusStopKind::NewTabButton && focused_stop_->tab_index < tabs_.size()) {
+            close_focused_tab(focused_stop_->tab_index);
+        }
+        return;
+    }
+
+    if ((event.virtual_key == VK_APPS || (event.virtual_key == VK_F10 && shift && !ctrl && !alt)) &&
+        focused_stop_->kind != FocusStopKind::NewTabButton &&
+        focused_stop_->tab_index < tabs_.size() &&
+        GetHost() != nullptr && GetHost()->GetHwnd() != nullptr) {
+        const size_t idx = focused_stop_->tab_index;
+        EnsureTabVisible(idx);
+        const TabStripLayout layout = ComputeTabStripLayout();
+        const RectF tab_rc = GetTabSlotRectLocal(idx, layout);
+        const float anchor_x = std::clamp(
+            tab_rc.left + 16.0f,
+            layout.viewport_left + 4.0f,
+            (std::max)(layout.viewport_left + 4.0f, layout.viewport_right - 4.0f));
+        const PointF win_pt = LocalToWindow(PointF{anchor_x, tab_rc.bottom + 2.0f});
+        const uint32_t dpi = GetHost()->GetDpi();
+        POINT pt{DipToPhysical(win_pt.x, dpi), DipToPhysical(win_pt.y, dpi)};
+        ::ClientToScreen(GetHost()->GetHwnd(), &pt);
+        ShowTabContextMenu(idx, PointI{pt.x, pt.y});
+        event.handled = true;
+    }
 }
 
 void TabBarController::ShowTabContextMenu(size_t tab_index, PointI screen_pt) {

@@ -570,6 +570,31 @@ void Widget::DrawShadowedText(
         D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
 }
 
+ColorRgba Widget::ResolveInactiveSelectionFill(
+    const core::BrushAndFontCache* brushes,
+    bool is_hovered) noexcept {
+    if (brushes == nullptr) {
+        return ColorRgba{0.5f, 0.5f, 0.5f, is_hovered ? 0.21f : 0.16f};
+    }
+    const ColorRgba txt_pri = brushes->GetBrushColor(core::ThemeBrushRole::TextPrimary);
+    const bool is_dark = (txt_pri.r > 0.5f);
+    const ColorRgba accent = brushes->GetBrushColor(
+        is_dark ? core::ThemeBrushRole::AccentLight : core::ThemeBrushRole::Accent);
+    const ColorRgba neutral = is_dark
+        ? ColorRgba{0.82f, 0.84f, 0.88f, 1.0f}
+        : ColorRgba{0.18f, 0.18f, 0.22f, 1.0f};
+    constexpr float kAccentMix = 0.30f;
+    const float alpha = is_dark
+        ? (is_hovered ? 0.23f : 0.18f)
+        : (is_hovered ? 0.21f : 0.16f);
+    return ColorRgba{
+        neutral.r + (accent.r - neutral.r) * kAccentMix,
+        neutral.g + (accent.g - neutral.g) * kAccentMix,
+        neutral.b + (accent.b - neutral.b) * kAccentMix,
+        alpha,
+    };
+}
+
 RectF Widget::DrawExpandableIconLabelCell(
     const PaintContext& ctx,
     const IconLabelRenderParams& params) {
@@ -647,14 +672,7 @@ RectF Widget::DrawExpandableIconLabelCell(
             ColorRgba fill_col{};
             if (is_selected) {
                 if (params.selection_inactive) {
-                    const ColorRgba txt_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
-                    const bool is_dark = (txt_pri.r > 0.5f);
-                    const float inactive_alpha = is_hovered
-                        ? (is_dark ? 0.15f : 0.11f)
-                        : (is_dark ? 0.11f : 0.08f);
-                    fill_col = is_dark
-                        ? ColorRgba{1.0f, 1.0f, 1.0f, inactive_alpha}
-                        : ColorRgba{0.0f, 0.0f, 0.0f, inactive_alpha};
+                    fill_col = ResolveInactiveSelectionFill(ctx.brushes, is_hovered);
                 } else {
                     fill_col = ctx.brushes->GetBrushColor(ThemeBrushRole::SelectionFill);
                 }
@@ -1963,9 +1981,12 @@ bool WidgetHost::DispatchMouseButtonDown(
             return true;
         }
     } else if (focused_widget_ != nullptr &&
-               focused_widget_->GetImeCaretRectDip().has_value() &&
-               focus_target != focused_widget_) {
-        SetFocusedWidget(focus_target, false);
+               (focused_widget_->PreservesFocusOnMouseDown() ||
+                (focused_widget_->GetImeCaretRectDip().has_value() &&
+                 focus_target != focused_widget_))) {
+        SetFocusedWidget(
+            focused_widget_->GetImeCaretRectDip().has_value() ? focus_target : nullptr,
+            false);
         if (target->GetHost() != this || !target->IsEffectivelyEnabled()) {
             return true;
         }
