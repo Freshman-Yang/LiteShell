@@ -1315,6 +1315,7 @@ public:
         rows_.clear();
         rows_.shrink_to_fit();
         updates_section_row_index_.reset();
+        notifications_section_row_index_.reset();
         content_height_dip_ = 0.0f;
         scroll_y_dip_ = 0.0f;
         smooth_scroll_.Cancel(GetHost(), 0.0f);
@@ -1439,12 +1440,26 @@ public:
         ScrollToBottom();
     }
 
+    void ScrollToNotificationsSection() noexcept {
+        if (notifications_section_row_index_.has_value() &&
+            *notifications_section_row_index_ < rows_.size()) {
+            const float target_y =
+                (std::max)(0.0f, rows_[*notifications_section_row_index_].top_dip - kContentPadTopDip);
+            scroll_y_dip_ = std::clamp(target_y, 0.0f, GetMaxScrollDip());
+            smooth_scroll_.Cancel(GetHost(), scroll_y_dip_);
+            ArrangeHotspotEditInputs();
+            return;
+        }
+        ScrollToBottom();
+    }
+
     [[nodiscard]] bool IsRebuildingRows() const noexcept { return rebuilding_rows_; }
 
     void RebuildRows() {
         ScopedFlagGuard rebuild_guard(rebuilding_rows_);
         rows_.clear();
         updates_section_row_index_.reset();
+        notifications_section_row_index_.reset();
         content_height_dip_ = 0.0f;
         if (owner_ == nullptr || owner_->mode_ == DialogMode::StandaloneUninstall) {
             Invalidate();
@@ -5073,6 +5088,7 @@ private:
                 };
                 notif_hdr_btns.push_back(std::move(clear_btn));
             }
+            notifications_section_row_index_ = rows_.size();
             AddSectionHeader(
                 std::wstring(TrZhEn(L"通知", L"Notifications")),
                 std::move(notif_hdr_btns));
@@ -5106,6 +5122,25 @@ private:
                     if (!owner_ || !owner_->ctx_.configCenter) return;
                     auto cfg = owner_->ctx_.configCenter->GetConfig();
                     cfg.flyouts.notification_do_not_disturb = on;
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.title = std::wstring(TrZhEn(L"任务栏未读标记", L"Taskbar unread indicator"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"有未读通知时在任务栏角落显示圆点",
+                    L"Show a corner dot on the taskbar for unread notifications"));
+                r.height_dip = kCardRowTallHeightDip;
+                r.toggle_on = app_cfg.flyouts.notification_show_unread_indicator;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.flyouts.notification_show_unread_indicator = on;
                     (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
                     RebuildRows();
                 };
@@ -19148,6 +19183,7 @@ private:
     SettingsDialogWindow* owner_ = nullptr;
     std::vector<SettingRow> rows_;
     std::optional<size_t> updates_section_row_index_;
+    std::optional<size_t> notifications_section_row_index_;
     bool rebuilding_rows_ = false;
     float sidebar_width_dip_ = kDefaultSidebarWidthDip;
     float content_height_dip_ = 0.0f;
@@ -19476,8 +19512,8 @@ void SettingsDialogWindow::Shutdown() noexcept {
 void SettingsDialogWindow::ShowSettings(
     HMONITOR preferred_monitor,
     std::optional<NavTab> target_tab,
-    bool scroll_to_bottom) {
-    (void)OpenInternal(DialogMode::FullSettings, preferred_monitor, target_tab, scroll_to_bottom);
+    ScrollTarget scroll_target) {
+    (void)OpenInternal(DialogMode::FullSettings, preferred_monitor, target_tab, scroll_target);
 }
 
 void SettingsDialogWindow::ShowUninstallConfirm(HMONITOR preferred_monitor) {
@@ -19518,7 +19554,7 @@ bool SettingsDialogWindow::OpenInternal(
     DialogMode desired_mode,
     HMONITOR preferred_monitor,
     std::optional<NavTab> target_tab,
-    bool scroll_to_bottom) {
+    ScrollTarget scroll_target) {
     if (browse_modal_open_) {
         if (IsValid()) {
             (void)ForceActivateWindow(GetHwnd());
@@ -19701,13 +19737,26 @@ bool SettingsDialogWindow::OpenInternal(
     };
 
     auto apply_initial_scroll = [&]() noexcept {
-        if (!scroll_to_bottom || !root_widget_) {
+        if (scroll_target == ScrollTarget::None || !root_widget_) {
             return;
         }
-        if (active_tab_ == NavTab::LiteShell) {
-            root_widget_->ScrollToUpdatesSection();
-        } else {
-            root_widget_->ScrollToBottom();
+        switch (scroll_target) {
+            case ScrollTarget::Updates:
+                root_widget_->ScrollToUpdatesSection();
+                break;
+            case ScrollTarget::Notifications:
+                root_widget_->ScrollToNotificationsSection();
+                break;
+            case ScrollTarget::Bottom:
+                if (active_tab_ == NavTab::LiteShell) {
+                    root_widget_->ScrollToUpdatesSection();
+                } else {
+                    root_widget_->ScrollToBottom();
+                }
+                break;
+            case ScrollTarget::None:
+            default:
+                break;
         }
     };
 
@@ -19767,7 +19816,7 @@ bool SettingsDialogWindow::OpenInternal(
             }
             SetZOrder(HWND_NOTOPMOST);
             is_window_maximized_ = (::IsZoomed(GetHwnd()) != FALSE);
-            if (was_iconic && scroll_to_bottom && root_widget_) {
+            if (was_iconic && scroll_target != ScrollTarget::None && root_widget_) {
                 apply_initial_scroll();
                 surface_.Invalidate();
                 widget_host_.RenderToSurface();

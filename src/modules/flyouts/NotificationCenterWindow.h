@@ -66,6 +66,7 @@ public:
     [[nodiscard]] bool IsPanelVisible() const noexcept { return is_visible_; }
     [[nodiscard]] bool ContainsScreenPoint(PointI pt) const noexcept;
     [[nodiscard]] uint32_t GetTotalCount() const noexcept { return static_cast<uint32_t>(items_.size()); }
+    [[nodiscard]] uint32_t GetUnreadCount() const noexcept;
     [[nodiscard]] bool IsDoNotDisturb() const noexcept { return do_not_disturb_; }
 
     void SetRequestCloseAllCallback(std::function<void()> cb) {
@@ -95,6 +96,7 @@ private:
         uint64_t history_id = 0;
         ShowNotificationToastEvent data;
         uint64_t created_filetime = 0;
+        bool is_unread = false;
         float height_dip = 68.0f;
         float y_content_dip = 0.0f;
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> icon_bitmap;
@@ -117,6 +119,8 @@ private:
     void RenderFrame();
 
     void ToggleDoNotDisturb();
+    void MarkAllRead() noexcept;
+    void PublishStateIfChanged(bool force = false);
     void ActivateItem(size_t index);
     void DismissItem(size_t index);
     void MuteAppFromItem(size_t index);
@@ -148,6 +152,10 @@ private:
     bool backdrop_active_ = false;
     bool tracking_mouse_leave_ = false;
     bool do_not_disturb_ = false;
+    bool has_published_state_ = false;
+    bool last_published_dnd_ = false;
+    uint32_t last_published_unread_ = 0;
+    uint32_t last_published_total_ = 0;
     float corner_radius_dip_ = 8.0f;
 
     HMONITOR active_monitor_ = nullptr;

@@ -112,8 +112,48 @@ bool NotificationCenterWindow::Initialize(const ShellHostContext& ctx) {
     ctx_ = ctx;
     if (ctx_.configCenter != nullptr) {
         ApplyConfig(ctx_.configCenter->GetConfig().flyouts);
+    } else {
+        PublishStateIfChanged(true);
     }
     return true;
+}
+
+uint32_t NotificationCenterWindow::GetUnreadCount() const noexcept {
+    uint32_t unread = 0;
+    for (const auto& item : items_) {
+        if (item.is_unread) {
+            ++unread;
+        }
+    }
+    return unread;
+}
+
+void NotificationCenterWindow::MarkAllRead() noexcept {
+    for (auto& item : items_) {
+        item.is_unread = false;
+    }
+}
+
+void NotificationCenterWindow::PublishStateIfChanged(bool force) {
+    const uint32_t unread = GetUnreadCount();
+    const uint32_t total = static_cast<uint32_t>(items_.size());
+    if (!force && has_published_state_ &&
+        last_published_dnd_ == do_not_disturb_ &&
+        last_published_unread_ == unread &&
+        last_published_total_ == total) {
+        return;
+    }
+    has_published_state_ = true;
+    last_published_dnd_ = do_not_disturb_;
+    last_published_unread_ = unread;
+    last_published_total_ = total;
+    if (ctx_.eventBus != nullptr) {
+        ctx_.eventBus->Publish(NotificationCenterStateChangedEvent{
+            do_not_disturb_,
+            unread,
+            total,
+        });
+    }
 }
 
 void NotificationCenterWindow::Shutdown() noexcept {
@@ -140,6 +180,7 @@ void NotificationCenterWindow::Shutdown() noexcept {
 
 void NotificationCenterWindow::ApplyConfig(const FlyoutsConfig& cfg) {
     do_not_disturb_ = cfg.notification_do_not_disturb;
+    PublishStateIfChanged();
     if (is_visible_) {
         RenderFrame();
     }
@@ -170,6 +211,7 @@ void NotificationCenterWindow::RecordNotification(const ShowNotificationToastEve
     item.history_id = next_history_id_++;
     item.data = event;
     item.created_filetime = created_ft;
+    item.is_unread = !(is_visible_ && !hidden_for_insufficient_space_);
     item.height_dip = MeasureItemHeightDip(item.data);
 
     // Always newest at top -> oldest at bottom
@@ -187,6 +229,7 @@ void NotificationCenterWindow::RecordNotification(const ShowNotificationToastEve
     }
 
     RecalculateContentMetrics();
+    PublishStateIfChanged();
 
     if (is_visible_) {
         scroll_offset_dip_ = 0.0f;
@@ -219,6 +262,7 @@ void NotificationCenterWindow::RemoveByWinRtId(uint32_t winrt_id) {
     pressed_item_index_ = -1;
     RecalculateContentMetrics();
     ClampScrollOffset();
+    PublishStateIfChanged();
     if (is_visible_) {
         ApplyDockedGeometry();
         RenderFrame();
@@ -251,6 +295,7 @@ void NotificationCenterWindow::RemoveByToastEvent(const ShowNotificationToastEve
     pressed_item_index_ = -1;
     RecalculateContentMetrics();
     ClampScrollOffset();
+    PublishStateIfChanged();
     if (is_visible_) {
         ApplyDockedGeometry();
         RenderFrame();
@@ -284,6 +329,7 @@ void NotificationCenterWindow::RemoveAllFromApp(
     pressed_item_index_ = -1;
     RecalculateContentMetrics();
     ClampScrollOffset();
+    PublishStateIfChanged();
     if (is_visible_) {
         ApplyDockedGeometry();
         RenderFrame();
@@ -312,6 +358,7 @@ void NotificationCenterWindow::ClearAll() {
     pressed_zone_ = HitZone::None;
     pressed_item_index_ = -1;
     RecalculateContentMetrics();
+    PublishStateIfChanged();
     if (is_visible_) {
         ApplyDockedGeometry();
         RenderFrame();
@@ -399,6 +446,8 @@ void NotificationCenterWindow::ShowDockedAbove(
 
     is_visible_ = true;
     if (!hidden_for_insufficient_space_) {
+        MarkAllRead();
+        PublishStateIfChanged();
         RenderFrame();
         Show(SW_SHOWNOACTIVATE);
         SyncDockedZOrder(/*include_show_flag=*/true);
@@ -678,6 +727,8 @@ void NotificationCenterWindow::ApplyDockedGeometry() {
     }
 
     if (is_visible_ && was_hidden_for_space) {
+        MarkAllRead();
+        PublishStateIfChanged();
         RenderFrame();
         Show(SW_SHOWNOACTIVATE);
         SyncDockedZOrder(/*include_show_flag=*/true);
@@ -809,6 +860,7 @@ void NotificationCenterWindow::ToggleDoNotDisturb() {
         cfg.flyouts.notification_do_not_disturb = do_not_disturb_;
         (void)ctx_.configCenter->SaveConfig(cfg, true);
     }
+    PublishStateIfChanged();
     DismissTooltip();
     tooltip_suppressed_zone_ = HitZone::DndButton;
     tooltip_suppressed_item_index_ = -1;
@@ -839,6 +891,7 @@ void NotificationCenterWindow::ActivateItem(size_t index) {
     pressed_item_index_ = -1;
     RecalculateContentMetrics();
     ClampScrollOffset();
+    PublishStateIfChanged();
 
     // Close Notification Center + Calendar before activating target app
     if (request_close_all_cb_) {
@@ -907,6 +960,7 @@ void NotificationCenterWindow::DismissItem(size_t index) {
     pressed_item_index_ = -1;
     RecalculateContentMetrics();
     ClampScrollOffset();
+    PublishStateIfChanged();
     if (is_visible_) {
         ApplyDockedGeometry();
         RenderFrame();

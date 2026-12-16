@@ -59,6 +59,13 @@ enum class SettingsTargetTab : uint8_t {
     LiteShell,
 };
 
+enum class SettingsTargetSection : uint8_t {
+    None = 0,
+    Bottom,
+    Updates,
+    Notifications,
+};
+
 enum class PinTargetArea : uint32_t {
     None        = 0,
     StartMenu   = 1u << 0,
@@ -204,6 +211,7 @@ struct RequestToggleFlyoutEvent {
     bool fromKeyboard{false};
     QuickSettingsTargetPage quickSettingsPage{QuickSettingsTargetPage::Main};
     SettingsTargetTab settingsTab{SettingsTargetTab::KeepCurrent};
+    SettingsTargetSection settingsSection{SettingsTargetSection::None};
     bool scrollToBottom{false};
 };
 
@@ -327,6 +335,12 @@ struct ShowNotificationToastEvent {
 
 struct DismissNotificationToastEvent {
     uint32_t winrtId{0};
+};
+
+struct NotificationCenterStateChangedEvent {
+    bool doNotDisturb{false};
+    uint32_t unreadCount{0};
+    uint32_t totalCount{0};
 };
 
 // ----------------------------------------------------------------------------
@@ -674,6 +688,7 @@ using events::FlyoutVisibilityChangedEvent;
 using events::MiniOsdKind;
 using events::MonitorDescriptor;
 using events::MonitorOcclusionChangedEvent;
+using events::NotificationCenterStateChangedEvent;
 using events::NotificationToastSource;
 using events::OcclusionState;
 using events::PinAction;

@@ -855,6 +855,41 @@ RectI TaskbarWindow::GetNotificationAreaClientRectPx() const noexcept {
 // Three-State & Pin-Open Locking State Machine
 // ============================================================================
 
+void TaskbarWindow::OnNotificationCenterStateChanged(
+    bool do_not_disturb,
+    uint32_t unread_count,
+    uint32_t total_count,
+    bool allow_repaint) {
+    if (!status_strip_) {
+        return;
+    }
+    const auto res = status_strip_->SetNotificationState(
+        do_not_disturb,
+        unread_count,
+        total_count,
+        /*notify_width_change=*/allow_repaint);
+    if (!allow_repaint || !IsValid() || is_fullscreen_retreated_) {
+        return;
+    }
+    if (res.width_changed) {
+        return;
+    }
+    if (res.visual_changed) {
+        RequestCoalescedPaint();
+    }
+}
+
+void TaskbarWindow::SetShowUnreadNotificationDot(bool show, bool allow_repaint) {
+    if (!status_strip_) {
+        return;
+    }
+    const bool visual_changed = status_strip_->SetShowUnreadNotificationDot(show);
+    if (!allow_repaint || !visual_changed || !IsValid() || is_fullscreen_retreated_) {
+        return;
+    }
+    RequestCoalescedPaint();
+}
+
 void TaskbarWindow::OnFlyoutVisibilityChanged(const events::FlyoutVisibilityChangedEvent& ev) {
     const bool matches_monitor = (ev.monitor == nullptr || ev.monitor == monitor_info_.handle);
 

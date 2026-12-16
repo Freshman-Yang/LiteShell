@@ -119,6 +119,16 @@ public:
     // Updates Pin-Open state when a shell flyout opens or closes.
     void OnFlyoutVisibilityChanged(const events::FlyoutVisibilityChangedEvent& ev);
 
+    // Updates taskbar notification/DND indicator state.
+    void OnNotificationCenterStateChanged(
+        bool do_not_disturb,
+        uint32_t unread_count,
+        uint32_t total_count,
+        bool allow_repaint = true);
+
+    // Toggles visibility of the taskbar unread notification dot.
+    void SetShowUnreadNotificationDot(bool show, bool allow_repaint = true);
+
     // Updates fullscreen retreat state when monitor occlusion changes.
     void OnMonitorOcclusionChanged(events::OcclusionState state);
 

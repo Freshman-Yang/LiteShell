@@ -64,6 +64,13 @@ public:
         Count = 11,
     };
 
+    enum class ScrollTarget : uint8_t {
+        None = 0,
+        Bottom,
+        Updates,
+        Notifications,
+    };
+
     inline static constexpr float kSettingsWidthDip = 720.0f;
     inline static constexpr float kSettingsHeightDip = 508.0f;
     inline static constexpr float kMinSettingsWidthDip = 560.0f;
@@ -84,7 +91,7 @@ public:
     void ShowSettings(
         HMONITOR preferred_monitor = nullptr,
         std::optional<NavTab> target_tab = std::nullopt,
-        bool scroll_to_bottom = false);
+        ScrollTarget scroll_target = ScrollTarget::None);
     void ShowUninstallConfirm(HMONITOR preferred_monitor = nullptr);
     void HideDialog(bool notify_bus = true);
     void ToggleSettings(
@@ -184,7 +191,7 @@ private:
         DialogMode mode,
         HMONITOR preferred_monitor,
         std::optional<NavTab> target_tab = std::nullopt,
-        bool scroll_to_bottom = false);
+        ScrollTarget scroll_target = ScrollTarget::None);
     bool EnsureWindowAndSurface(const RectI& initial_bounds_px, uint32_t initial_dpi);
     void ReleaseIdleWindowAndWidgets() noexcept;
     void ScheduleIdleTeardown() noexcept;

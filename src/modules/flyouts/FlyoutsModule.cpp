@@ -536,7 +536,8 @@ private:
                 }
 
                 // Suppress floating toast & sound when DND is active or Notification Center is already open
-                if (!is_internal && enabled && !muted && (dnd || center_open)) {
+                // (applies to internal LiteShell notifications as well; they are already recorded above).
+                if ((is_internal || (enabled && !muted)) && (dnd || center_open)) {
                     if (ev.source == NotificationToastSource::TrayBalloon) {
                         os::TrayProtocolParser::DispatchBalloonEvent(
                             ev.trayOwnerHwnd, ev.trayUid, ev.trayCallbackMsg,
@@ -873,7 +874,27 @@ private:
                 }
             }
             if (ev.mode == FlyoutToggleMode::OpenOnly) {
-                settings_window_->ShowSettings(ev.anchorMonitor, target_tab, ev.scrollToBottom);
+                SettingsDialogWindow::ScrollTarget scroll_target = SettingsDialogWindow::ScrollTarget::None;
+                switch (ev.settingsSection) {
+                    case events::SettingsTargetSection::Notifications:
+                        scroll_target = SettingsDialogWindow::ScrollTarget::Notifications;
+                        break;
+                    case events::SettingsTargetSection::Updates:
+                        scroll_target = SettingsDialogWindow::ScrollTarget::Updates;
+                        break;
+                    case events::SettingsTargetSection::Bottom:
+                        scroll_target = SettingsDialogWindow::ScrollTarget::Bottom;
+                        break;
+                    case events::SettingsTargetSection::None:
+                    default:
+                        if (ev.scrollToBottom) {
+                            scroll_target = (target_tab == SettingsDialogWindow::NavTab::LiteShell)
+                                ? SettingsDialogWindow::ScrollTarget::Updates
+                                : SettingsDialogWindow::ScrollTarget::Bottom;
+                        }
+                        break;
+                }
+                settings_window_->ShowSettings(ev.anchorMonitor, target_tab, scroll_target);
             } else {
                 settings_window_->ToggleSettings(ev.anchorMonitor, target_tab);
             }

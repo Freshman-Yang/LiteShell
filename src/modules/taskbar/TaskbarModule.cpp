@@ -75,6 +75,11 @@ public:
             return true;
         }
         ctx_ = ctx;
+        if (ctx_.configCenter != nullptr) {
+            const auto& fly_cfg = ctx_.configCenter->GetConfig().flyouts;
+            notif_dnd_active_ = fly_cfg.notification_do_not_disturb;
+            notif_show_unread_dot_ = fly_cfg.notification_show_unread_indicator;
+        }
         (void)pinned_tray_store_.Initialize(ctx_.configCenter);
         (void)usb_eject_controller_.Initialize(ctx_);
 
@@ -376,6 +381,19 @@ public:
                 }
             }
 
+            if (ctx_.configCenter != nullptr) {
+                const bool show_dot =
+                    ctx_.configCenter->GetConfig().flyouts.notification_show_unread_indicator;
+                if (notif_show_unread_dot_ != show_dot) {
+                    notif_show_unread_dot_ = show_dot;
+                    for (auto& [mon, window] : taskbar_windows_) {
+                        if (window) {
+                            window->SetShowUnreadNotificationDot(notif_show_unread_dot_);
+                        }
+                    }
+                }
+            }
+
             if (ctx_.workAreaMgr && work_area_params_changed) {
                 ctx_.workAreaMgr->SetVisibilityMode(
                     new_vis_mode,
@@ -431,6 +449,7 @@ public:
         device_recovered_sub_.Reset();
         mini_osd_sub_.Reset();
         system_status_sub_.Reset();
+        notif_state_sub_.Reset();
         tablet_posture_sub_.Reset();
 
         if (ctx_.workAreaMgr && topology_cb_id_ != 0) {
@@ -921,6 +940,9 @@ private:
                         case taskbar::StatusAreaStripView::StatusContextTarget::Battery:
                             mapped = MenuTarget::Battery;
                             break;
+                        case taskbar::StatusAreaStripView::StatusContextTarget::Dnd:
+                            mapped = MenuTarget::Dnd;
+                            break;
                         case taskbar::StatusAreaStripView::StatusContextTarget::Ime:
                             mapped = MenuTarget::Ime;
                             break;
@@ -1058,6 +1080,21 @@ private:
                 for (auto& [mon, window] : taskbar_windows_) {
                     if (window) {
                         window->SyncFrameTimerForPowerState();
+                    }
+                }
+            });
+
+        notif_state_sub_ = ctx_.eventBus->SubscribeScoped<events::NotificationCenterStateChangedEvent>(
+            [this](const events::NotificationCenterStateChangedEvent& ev) {
+                notif_dnd_active_ = ev.doNotDisturb;
+                notif_unread_count_ = ev.unreadCount;
+                notif_total_count_ = ev.totalCount;
+                for (auto& [mon, window] : taskbar_windows_) {
+                    if (window) {
+                        window->OnNotificationCenterStateChanged(
+                            notif_dnd_active_,
+                            notif_unread_count_,
+                            notif_total_count_);
                     }
                 }
             });
@@ -1232,6 +1269,11 @@ private:
 
             if (window->Initialize(ctx_, &window_tracker_, mon, tb_cfg, std::move(msg_handler))) {
                 ConfigureTaskbarWindowCallbacks(window.get());
+                window->SetShowUnreadNotificationDot(notif_show_unread_dot_, /*allow_repaint=*/false);
+                window->OnNotificationCenterStateChanged(
+                    notif_dnd_active_,
+                    notif_unread_count_,
+                    notif_total_count_);
                 if (mon.is_primary) {
                     primary_taskbar_ = window.get();
                 }
@@ -1854,6 +1896,7 @@ private:
     EventBus::ScopedSubscription flyout_vis_sub_;
     EventBus::ScopedSubscription mini_osd_sub_;
     EventBus::ScopedSubscription system_status_sub_;
+    EventBus::ScopedSubscription notif_state_sub_;
     EventBus::ScopedSubscription tablet_posture_sub_;
     EventBus::ScopedSubscription occlusion_sub_;
     EventBus::ScopedSubscription slot_action_sub_;
@@ -1862,6 +1905,10 @@ private:
     EventBus::ScopedSubscription device_recovered_sub_;
     bool last_tablet_posture_{false};
     bool suppress_overview_groups_refresh_{false};
+    bool notif_dnd_active_{false};
+    bool notif_show_unread_dot_{true};
+    uint32_t notif_unread_count_{0};
+    uint32_t notif_total_count_{0};
 };
 
 } // namespace

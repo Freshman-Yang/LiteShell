@@ -95,6 +95,7 @@ struct FlyoutsConfig {
     bool notifications_enabled{true};
     bool notification_sound_enabled{true};
     bool notification_do_not_disturb{false};
+    bool notification_show_unread_indicator{true};
     uint32_t notification_timeout_ms{5000};
     std::vector<std::string> notification_muted_apps;
     std::vector<std::string> quick_settings_tile_order{

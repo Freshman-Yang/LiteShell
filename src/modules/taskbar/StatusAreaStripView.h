@@ -16,7 +16,7 @@ namespace liteshell::modules::taskbar {
 
 // ============================================================================
 // 3.2.5 StatusAreaStripView: Right-Side Resident System Status Strip
-// Layout: [Chevron ^] [Pinned Tray Icons] [IME 中/英]
+// Layout: [Chevron ^] [Pinned Tray Icons] [DND?] [TouchKbd?] [IME 中/英?]
 //         [Wi-Fi + Volume + Battery Pill] [Clock HH:mm / yyyy-MM-dd] [Show Desktop Slice]
 // ============================================================================
 
@@ -27,6 +27,7 @@ public:
         Volume,
         Battery,
         Clock,
+        Dnd,
         Ime,
     };
 
@@ -62,6 +63,11 @@ public:
         bool width_changed = false;
     };
 
+    struct NotificationIndicatorUpdateResult {
+        bool visual_changed = false;
+        bool width_changed = false;
+    };
+
     inline static constexpr float kLeadingMarginDip = 6.0f;
     inline static constexpr float kCompactLeadingMarginDip = 6.0f;
     inline static constexpr float kTrailingMarginDip = 8.0f;
@@ -76,6 +82,8 @@ public:
     inline static constexpr float kPinnedTrayDropSlotWidthDip = 24.0f;
     inline static constexpr float kTouchKeyboardWidthDip = 24.0f;
     inline static constexpr float kCompactTouchKeyboardWidthDip = 20.0f;
+    inline static constexpr float kDndIndicatorWidthDip = 24.0f;
+    inline static constexpr float kCompactDndIndicatorWidthDip = 20.0f;
     inline static constexpr float kImeWidthDip = 24.0f;
     inline static constexpr float kCompactImeWidthDip = 20.0f;
     inline static constexpr float kImeLangCodeWidthDip = 32.0f;
@@ -95,6 +103,10 @@ public:
     inline static constexpr float kClockMaxWidthFullDip = 116.0f;
     inline static constexpr float kClockHorizontalPadDip = 12.0f;
     inline static constexpr float kClockWidthCompactDip = 40.0f;
+    inline static constexpr float kStatusIconFontSizeDip = 15.5f;
+    inline static constexpr float kCompactStatusIconFontSizeDip = 13.5f;
+    inline static constexpr float kNotificationUnreadDotRadiusDip = 2.0f;
+    inline static constexpr float kCompactNotificationUnreadDotRadiusDip = 1.65f;
     inline static constexpr float kBatteryIconFontSizeDip = 16.5f;
     inline static constexpr float kCompactClockFontSizeDip = 13.6f;
     inline static constexpr float kCompactClockOpticalOffsetYDip = -0.25f;
@@ -152,6 +164,12 @@ public:
         std::string_view date_format,
         bool date_pad_zero = true,
         bool notify_width_change = true);
+    NotificationIndicatorUpdateResult SetNotificationState(
+        bool do_not_disturb,
+        uint32_t unread_count,
+        uint32_t total_count,
+        bool notify_width_change = true) noexcept;
+    bool SetShowUnreadNotificationDot(bool show) noexcept;
     [[nodiscard]] bool IsClockShowingSecondsEffective() const noexcept {
         return show_clock_seconds_ && !is_half_hidden_mode_;
     }
@@ -298,7 +316,8 @@ public:
         const RectF& bounds_dip,
         int32_t volume_percent,
         bool is_muted,
-        bool has_endpoint = true);
+        bool has_endpoint = true,
+        float icon_font_size = kStatusIconFontSizeDip);
 
     // Widget overrides
     void Arrange(const RectF& final_rect_dip) override;
@@ -318,6 +337,7 @@ private:
         Chevron,
         PinnedTrayIcon,
         TouchKeyboard,
+        DndIndicator,
         ImeIndicator,
         SystemPill,
         ClockBox,
@@ -338,6 +358,7 @@ private:
     };
 
     [[nodiscard]] float GetImeSlotWidthDip(bool is_compact) const noexcept;
+    [[nodiscard]] float GetDndSlotWidthDip(bool is_compact) const noexcept;
     [[nodiscard]] static size_t ComputeMaxInlinePinnedSlots(float avail_width_dip) noexcept;
     [[nodiscard]] size_t ComputeAvailableInlineSlotBudget() const noexcept;
     void RecalculateSlotRects() noexcept;
@@ -360,6 +381,13 @@ private:
     [[nodiscard]] core::FluentIconGlyph ResolveBatteryGlyph() const noexcept;
     [[nodiscard]] core::ThemeBrushRole ResolveBatteryColorRole() const noexcept;
     void EnsureClockTextLayouts(core::BrushAndFontCache* brushes, bool is_compact);
+    [[nodiscard]] bool ShouldShowUnreadNotificationDot() const noexcept;
+    void PaintTaskbarUnreadIndicator(
+        const ui::PaintContext& ctx,
+        const RectF& local_bounds_dip,
+        bool is_compact) const;
+    [[nodiscard]] std::wstring FormatClockHoverTooltip() const;
+    [[nodiscard]] std::wstring FormatDndTooltip() const;
     static void ApplyClockColonSpacing(IDWriteTextLayout* layout, std::wstring_view text, float colon_spacing_dip);
     void RecomputeClockWidthDip() noexcept;
 
@@ -378,6 +406,7 @@ private:
     RectF pinned_tray_strip_rect_dip_{};
     std::vector<RectF> pinned_tray_rects_dip_;
     RectF touch_kbd_rect_dip_{};
+    RectF dnd_rect_dip_{};
     RectF ime_rect_dip_{};
     RectF system_pill_rect_dip_{};
     RectF net_icon_rect_dip_{};
@@ -433,6 +462,10 @@ private:
     bool show_clock_seconds_ = false;
     ClockDateFormat clock_date_format_ = ClockDateFormat::YyyyMmDdSlash;
     bool clock_date_pad_zero_ = true;
+    bool notification_dnd_active_ = false;
+    bool show_unread_notification_dot_ = true;
+    uint32_t notification_unread_count_ = 0;
+    uint32_t notification_total_count_ = 0;
     bool external_clock_overlay_active_ = false;
     uint64_t clock_render_epoch_ = 1;
     float full_clock_width_dip_ = kClockWidthPrimaryDip;

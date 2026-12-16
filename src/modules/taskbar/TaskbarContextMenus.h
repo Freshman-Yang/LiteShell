@@ -65,6 +65,7 @@ public:
         Volume,
         Battery,
         Clock,
+        Dnd,
         Ime,
     };
 

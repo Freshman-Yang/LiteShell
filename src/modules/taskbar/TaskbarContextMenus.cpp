@@ -1736,13 +1736,16 @@ void TaskbarContextMenus::ShowStatusAreaMenu(
         items_.push_back(std::move(entry));
     };
 
-    auto open_settings_tab = [this, monitor](events::SettingsTargetTab tab) {
+    auto open_settings_tab = [this, monitor](
+                                 events::SettingsTargetTab tab,
+                                 events::SettingsTargetSection section = events::SettingsTargetSection::None) {
         if (ctx_.eventBus != nullptr) {
             events::RequestToggleFlyoutEvent ev{};
             ev.target = events::FlyoutKind::SettingsDialog;
             ev.mode = events::FlyoutToggleMode::OpenOnly;
             ev.anchorMonitor = monitor;
             ev.settingsTab = tab;
+            ev.settingsSection = section;
             ctx_.eventBus->Publish(ev);
         }
     };
@@ -1794,6 +1797,17 @@ void TaskbarContextMenus::ShowStatusAreaMenu(
                 SelectZhEn(L"调整日期和时间", L"Adjust date and time"),
                 core::FluentIconGlyph::Clock,
                 [open_settings_tab]() { open_settings_tab(events::SettingsTargetTab::TimeAndLanguage); });
+            break;
+
+        case StatusAreaMenuTarget::Dnd:
+            add_item(
+                SelectZhEn(L"通知设置", L"Notification settings"),
+                core::FluentIconGlyph::Ringer,
+                [open_settings_tab]() {
+                    open_settings_tab(
+                        events::SettingsTargetTab::TaskbarAndPanels,
+                        events::SettingsTargetSection::Notifications);
+                });
             break;
 
         case StatusAreaMenuTarget::Ime: {

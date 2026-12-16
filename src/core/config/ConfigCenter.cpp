@@ -68,6 +68,7 @@ osd_toast_timeout_ms = 3000                     # 壳层状态/报错提示 OSD 
 notifications_enabled = true                    # 是否显示系统/应用弹窗通知 (Toast + 托盘气泡)
 notification_sound_enabled = true               # 是否在弹出通知时播放系统提示音
 notification_do_not_disturb = false             # 勿扰模式：隐藏弹窗与提示音，通知静默收入通知中心
+notification_show_unread_indicator = true       # 有未读通知时在任务栏右上角显示圆点提示
 notification_timeout_ms = 5000                  # 弹窗通知默认自动消失毫秒数 (1500..30000)
 notification_muted_apps = []                    # 已屏蔽通知的应用标识 (AUMID 或进程名)
 quick_settings_tile_order = ["wlan", "bluetooth", "hotspot", "airplane", "night_light", "keep_awake", "project", "cast", "energy_saver", "rotation_lock"]
@@ -1912,6 +1913,11 @@ bool ConfigCenter::ParseConfigTomlFile(
                 *fly, "notification_sound_enabled", cfg.flyouts.notification_sound_enabled, issue);
             cfg.flyouts.notification_do_not_disturb = ReadBoolField(
                 *fly, "notification_do_not_disturb", cfg.flyouts.notification_do_not_disturb, issue);
+            cfg.flyouts.notification_show_unread_indicator = ReadBoolField(
+                *fly,
+                "notification_show_unread_indicator",
+                cfg.flyouts.notification_show_unread_indicator,
+                issue);
             cfg.flyouts.notification_timeout_ms = ReadClampedIntField<uint32_t>(
                 *fly, "notification_timeout_ms", cfg.flyouts.notification_timeout_ms, 1500, 30000, issue);
             if (const toml::node* muted_node = fly->get("notification_muted_apps")) {
@@ -3294,6 +3300,7 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         "notifications_enabled = {}\n"
         "notification_sound_enabled = {}\n"
         "notification_do_not_disturb = {}\n"
+        "notification_show_unread_indicator = {}\n"
         "notification_timeout_ms = {}\n"
         "notification_muted_apps = {}\n"
         "quick_settings_tile_order = {}\n\n"
@@ -3373,6 +3380,7 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         cfg.flyouts.notifications_enabled,
         cfg.flyouts.notification_sound_enabled,
         cfg.flyouts.notification_do_not_disturb,
+        cfg.flyouts.notification_show_unread_indicator,
         cfg.flyouts.notification_timeout_ms,
         muted_apps_str,
         tile_order_str,

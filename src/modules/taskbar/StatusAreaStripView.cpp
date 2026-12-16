@@ -223,6 +223,78 @@ void StatusAreaStripView::SetClockDisplayOptions(
     Invalidate();
 }
 
+bool StatusAreaStripView::ShouldShowUnreadNotificationDot() const noexcept {
+    return show_unread_notification_dot_ &&
+           !notification_dnd_active_ &&
+           (notification_unread_count_ > 0);
+}
+
+bool StatusAreaStripView::SetShowUnreadNotificationDot(bool show) noexcept {
+    const bool prev_has_dot = ShouldShowUnreadNotificationDot();
+    show_unread_notification_dot_ = show;
+    const bool new_has_dot = ShouldShowUnreadNotificationDot();
+    if (prev_has_dot != new_has_dot) {
+        Invalidate();
+        return true;
+    }
+    return false;
+}
+
+StatusAreaStripView::NotificationIndicatorUpdateResult StatusAreaStripView::SetNotificationState(
+    bool do_not_disturb,
+    uint32_t unread_count,
+    uint32_t total_count,
+    bool notify_width_change) noexcept {
+    NotificationIndicatorUpdateResult res{};
+    const bool prev_dnd = notification_dnd_active_;
+    const bool prev_has_dot = ShouldShowUnreadNotificationDot();
+
+    notification_dnd_active_ = do_not_disturb;
+    notification_unread_count_ = unread_count;
+    notification_total_count_ = total_count;
+
+    if (!notification_dnd_active_) {
+        if (hovered_zone_ == HitZone::DndIndicator) {
+            hovered_zone_ = HitZone::None;
+            if (hover_tooltip_cb_) {
+                hover_tooltip_cb_({});
+            }
+        }
+        if (pressed_zone_ == HitZone::DndIndicator) {
+            pressed_zone_ = HitZone::None;
+            ReleaseCaptureIfNoActivePress();
+        }
+        if (right_pressed_zone_ == HitZone::DndIndicator) {
+            right_pressed_zone_ = HitZone::None;
+            ReleaseCaptureIfNoActivePress();
+        }
+    }
+
+    const bool new_has_dot = ShouldShowUnreadNotificationDot();
+    const bool dnd_changed = (prev_dnd != notification_dnd_active_);
+    const bool dot_changed = (prev_has_dot != new_has_dot);
+    res.width_changed = is_primary_monitor_ && dnd_changed;
+    res.visual_changed = res.width_changed || dot_changed;
+
+    if (res.width_changed) {
+        RecalculateSlotRects();
+        Invalidate();
+        if (notify_width_change && preferred_width_changed_cb_) {
+            preferred_width_changed_cb_();
+        }
+    } else if (dot_changed) {
+        Invalidate();
+    }
+    return res;
+}
+
+float StatusAreaStripView::GetDndSlotWidthDip(bool is_compact) const noexcept {
+    if (!is_primary_monitor_ || !notification_dnd_active_) {
+        return 0.0f;
+    }
+    return is_compact ? kCompactDndIndicatorWidthDip : kDndIndicatorWidthDip;
+}
+
 StatusAreaStripView::ClockDateFormat StatusAreaStripView::ParseClockDateFormat(
     std::string_view raw) noexcept {
     if (raw == "yyyy-MM-dd" || raw == "yyyy-M-d") return ClockDateFormat::YyyyMmDdDash;
@@ -659,6 +731,53 @@ std::wstring StatusAreaStripView::FormatClockTooltip(
     return (lang == Language::ZhTW) ? I18n::ToTraditionalUiString(std::move(formatted)) : formatted;
 }
 
+std::wstring StatusAreaStripView::FormatDndTooltip() const {
+    const Language lang = I18n::GetLanguage();
+    if (lang == Language::EnUS) {
+        if (notification_total_count_ == 0) {
+            return L"Do not disturb on";
+        }
+        if (notification_total_count_ == 1) {
+            return L"Do not disturb on \u00B7 1 notification";
+        }
+        return std::format(L"Do not disturb on \u00B7 {} notifications", notification_total_count_);
+    }
+    std::wstring line = (notification_total_count_ == 0)
+        ? L"勿扰模式已开启"
+        : std::format(L"勿扰模式已开启 \u00B7 {} 条通知", notification_total_count_);
+    return (lang == Language::ZhTW) ? I18n::ToTraditionalUiString(std::move(line)) : line;
+}
+
+std::wstring StatusAreaStripView::FormatClockHoverTooltip() const {
+    std::wstring out = full_clock_tooltip_;
+    const Language lang = I18n::GetLanguage();
+
+    if (notification_dnd_active_) {
+        const std::wstring line = FormatDndTooltip();
+        if (!out.empty()) {
+            out.push_back(L'\n');
+        }
+        out.append(line);
+    } else if (notification_unread_count_ > 0) {
+        std::wstring line;
+        if (lang == Language::EnUS) {
+            line = (notification_unread_count_ == 1)
+                ? L"1 unread notification"
+                : std::format(L"{} unread notifications", notification_unread_count_);
+        } else {
+            line = std::format(L"{} 条未读通知", notification_unread_count_);
+            if (lang == Language::ZhTW) {
+                line = I18n::ToTraditionalUiString(std::move(line));
+            }
+        }
+        if (!out.empty()) {
+            out.push_back(L'\n');
+        }
+        out.append(line);
+    }
+    return out;
+}
+
 std::wstring StatusAreaStripView::FormatImeTooltip(
     bool ime_is_chinese,
     Language lang) {
@@ -1076,6 +1195,8 @@ float StatusAreaStripView::GetBaseWidthWithoutPinnedTrayDip() const noexcept {
     const float pill_icon_gap = compact ? kCompactSystemPillIconGapDip : kSystemPillIconGapDip;
     const float ime_w = GetImeSlotWidthDip(compact);
     const float ime_cluster_w = (ime_w > 0.0f) ? (ime_w + gap) : 0.0f;
+    const float dnd_w = GetDndSlotWidthDip(compact);
+    const float dnd_cluster_w = (dnd_w > 0.0f) ? (dnd_w + gap) : 0.0f;
     const float touch_kbd_w =
         show_touch_keyboard_button_
             ? (compact ? kCompactTouchKeyboardWidthDip : kTouchKeyboardWidthDip)
@@ -1088,12 +1209,12 @@ float StatusAreaStripView::GetBaseWidthWithoutPinnedTrayDip() const noexcept {
         static_cast<float>(icon_count - 1) * pill_icon_gap;
 
     if (compact) {
-        // Half-hidden mode: compact right cluster [TouchKbd?] [IME?] [SystemPill] [HH:mm] without tray icons or chevron
-        return leading_pad + touch_kbd_cluster_w + ime_cluster_w + pill_w + gap + clock_w + trailing_pad;
+        // Half-hidden mode: compact right cluster [DND?] [TouchKbd?] [IME?] [SystemPill] [HH:mm] without tray icons or chevron
+        return leading_pad + dnd_cluster_w + touch_kbd_cluster_w + ime_cluster_w + pill_w + gap + clock_w + trailing_pad;
     }
 
     return leading_pad + kChevronWidthDip + gap +
-           touch_kbd_cluster_w + ime_cluster_w + pill_w + gap + clock_w + trailing_pad;
+           dnd_cluster_w + touch_kbd_cluster_w + ime_cluster_w + pill_w + gap + clock_w + trailing_pad;
 }
 
 float StatusAreaStripView::GetPreferredWidthDip() const noexcept {
@@ -1162,6 +1283,7 @@ void StatusAreaStripView::RecalculateSlotRects() noexcept {
         vol_icon_rect_dip_ = {};
         bat_icon_rect_dip_ = {};
         ime_rect_dip_ = {};
+        dnd_rect_dip_ = {};
         touch_kbd_rect_dip_ = {};
         pinned_tray_strip_rect_dip_ = {};
         pinned_tray_rects_dip_.clear();
@@ -1222,7 +1344,7 @@ void StatusAreaStripView::RecalculateSlotRects() noexcept {
         ime_rect_dip_ = {};
     }
 
-    // 4b. Touch Keyboard button (shown automatically when no physical keyboard is attached)
+    // 4b. Touch Keyboard button (kept adjacent to IME; shown automatically when no physical keyboard is attached)
     if (show_touch_keyboard_button_) {
         const float touch_kbd_w =
             is_compact ? kCompactTouchKeyboardWidthDip : kTouchKeyboardWidthDip;
@@ -1232,6 +1354,17 @@ void StatusAreaStripView::RecalculateSlotRects() noexcept {
         tray_right = (std::max)(0.0f, tk_left - gap);
     } else {
         touch_kbd_rect_dip_ = {};
+    }
+
+    // 4c. Do Not Disturb moon indicator (shown only when DND is active; sits left of [TouchKbd?][IME?])
+    const float dnd_w = GetDndSlotWidthDip(is_compact);
+    if (dnd_w > 0.0f) {
+        const float dnd_right = tray_right;
+        const float dnd_left = (std::max)(0.0f, dnd_right - dnd_w);
+        dnd_rect_dip_ = RectF{dnd_left, btn_top, dnd_right, btn_bottom};
+        tray_right = (std::max)(0.0f, dnd_left - gap);
+    } else {
+        dnd_rect_dip_ = {};
     }
 
     // 5. Inline Pinned Tray Icons & 6. Tray Overflow Chevron ('^') — hidden in half-hidden mode
@@ -1406,6 +1539,11 @@ StatusAreaStripView::HitZone StatusAreaStripView::HitTestZone(
             local_pos_dip.x >= ime_rect_dip_.left &&
             local_pos_dip.x <= ime_rect_dip_.right) {
             return HitZone::ImeIndicator;
+        }
+        if (!dnd_rect_dip_.IsEmpty() &&
+            local_pos_dip.x >= dnd_rect_dip_.left &&
+            local_pos_dip.x <= dnd_rect_dip_.right) {
+            return HitZone::DndIndicator;
         }
         if (!touch_kbd_rect_dip_.IsEmpty() &&
             local_pos_dip.x >= touch_kbd_rect_dip_.left &&
@@ -1867,6 +2005,36 @@ void StatusAreaStripView::EnsureClockTextLayouts(
     layout_seconds_slot_w_ = sec_slot_w;
 }
 
+void StatusAreaStripView::PaintTaskbarUnreadIndicator(
+    const ui::PaintContext& ctx,
+    const RectF& local_bounds_dip,
+    bool is_compact) const {
+    if (!ctx.IsValid() || !ctx.dc || !ctx.brushes || !ShouldShowUnreadNotificationDot()) {
+        return;
+    }
+    if (local_bounds_dip.Width() < 8.0f || local_bounds_dip.Height() < 10.0f) {
+        return;
+    }
+
+    ColorRgba dot_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::AccentTextFill);
+    if (dot_col.a < 0.01f) {
+        dot_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Accent);
+    }
+    auto* dot_br = ctx.brushes->GetOrCreateSolidBrush(dot_col);
+    if (dot_br == nullptr) {
+        return;
+    }
+
+    // Place in the taskbar's outer top-right trailing margin (8 DIP wide), decoupled from ClockBox.
+    // Inset slightly down-left from the extreme screen corner so it pairs with the clock without crowding it.
+    const float r = is_compact
+        ? kCompactNotificationUnreadDotRadiusDip
+        : kNotificationUnreadDotRadiusDip;
+    const float cx = local_bounds_dip.right - 5.25f;
+    const float cy = is_compact ? 6.5f : 9.0f;
+    ctx.dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), dot_br);
+}
+
 bool StatusAreaStripView::PaintClockOverlayContent(
     ID2D1DeviceContext* dc,
     core::BrushAndFontCache* brushes,
@@ -1938,12 +2106,12 @@ void StatusAreaStripView::DrawVolumeIconWithWaves(
     const RectF& bounds_dip,
     int32_t volume_percent,
     bool is_muted,
-    bool has_endpoint) {
+    bool has_endpoint,
+    float icon_font_size) {
     if (!ctx.IsValid() || bounds_dip.IsEmpty() || !ctx.dc || !ctx.brushes) {
         return;
     }
 
-    constexpr float icon_font_size = 15.5f;
     if (!has_endpoint || is_muted || volume_percent <= 0) {
         ctx.brushes->DrawIconGlyph(
             ctx.dc,
@@ -2021,8 +2189,8 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
 
     const RectF local = GetLocalBounds();
     const bool is_compact = is_half_hidden_mode_ || (local.Height() <= 30.0f);
-    // Keep icon glyph size identical across both full (48 DIP) and half-hidden (24 DIP) modes!
-    const float icon_font_size = 15.5f;
+    // Full-height (48 DIP): 15.5 DIP; half-hidden compact (24 DIP): 13.5 DIP for vertical breathing room.
+    const float icon_font_size = is_compact ? kCompactStatusIconFontSizeDip : kStatusIconFontSizeDip;
 
     auto draw_hover_plate = [&](const RectF& rc, HitZone zone, bool force_active = false) {
         if (rc.IsEmpty()) {
@@ -2171,6 +2339,17 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
                 icon_font_size);
         }
 
+        // 2c. Do Not Disturb moon indicator (shown only when DND is active; normal taskbar icon size)
+        if (!dnd_rect_dip_.IsEmpty() && notification_dnd_active_) {
+            draw_hover_plate(dnd_rect_dip_, HitZone::DndIndicator);
+            ctx.brushes->DrawIconGlyph(
+                ctx.dc,
+                core::FluentIconGlyph::Sleep,
+                dnd_rect_dip_,
+                core::ThemeBrushRole::TextPrimary,
+                icon_font_size);
+        }
+
         // 3. Win11-aligned Chinese / English Indicator ('中'/'英' @ 14.5f DIP, or 'ENG' @ 12.0f DIP)
         if (!ime_rect_dip_.IsEmpty() && ime_slot_mode_ != ImeSlotMode::Hidden) {
             draw_hover_plate(ime_rect_dip_, HitZone::ImeIndicator);
@@ -2216,7 +2395,8 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
                 vol_icon_rect_dip_,
                 audio_snapshot_.volume_percent,
                 audio_snapshot_.is_muted,
-                audio_snapshot_.has_available_endpoint);
+                audio_snapshot_.has_available_endpoint,
+                icon_font_size);
 
             if (battery_snapshot_.has_battery && !bat_icon_rect_dip_.IsEmpty()) {
                 ctx.brushes->DrawModernBatteryIcon(
@@ -2307,6 +2487,9 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
             }
         }
     }
+
+    // 7. Unread notification dot in taskbar's outer top-right corner (decoupled from ClockBox/overlay)
+    PaintTaskbarUnreadIndicator(ctx, local, is_compact);
 }
 
 // ============================================================================
@@ -2349,6 +2532,13 @@ TaskbarHoverTooltipTarget StatusAreaStripView::QueryHoverTooltipTargetAt(PointF 
             }
             break;
 
+        case HitZone::DndIndicator:
+            if (notification_dnd_active_ && !dnd_rect_dip_.IsEmpty() && !calendar_open_) {
+                out.text = FormatDndTooltip();
+                out.anchor_screen_rect = LocalDipToScreenPx(dnd_rect_dip_);
+            }
+            break;
+
         case HitZone::ImeIndicator:
             if (ime_slot_mode_ == ImeSlotMode::EnglishKeyboard) {
                 out.text = std::wstring(
@@ -2384,7 +2574,7 @@ TaskbarHoverTooltipTarget StatusAreaStripView::QueryHoverTooltipTargetAt(PointF 
 
         case HitZone::ClockBox:
             if (!calendar_open_) {
-                out.text = full_clock_tooltip_;
+                out.text = FormatClockHoverTooltip();
                 out.anchor_screen_rect = LocalDipToScreenPx(clock_rect_dip_);
             }
             break;
@@ -2569,7 +2759,7 @@ void StatusAreaStripView::OnMouseDown(ui::MouseEvent& event) {
         } else if (zone == HitZone::SystemPill) {
             ctx_.eventBus->Publish(
                 events::RequestDismissAllFlyoutsEvent{events::FlyoutKind::QuickSettings});
-        } else if (zone == HitZone::ClockBox) {
+        } else if (zone == HitZone::ClockBox || zone == HitZone::DndIndicator) {
             ctx_.eventBus->Publish(
                 events::RequestDismissAllFlyoutsEvent{events::FlyoutKind::Calendar});
         } else if (zone == HitZone::Chevron) {
@@ -2603,6 +2793,7 @@ void StatusAreaStripView::OnMouseDown(ui::MouseEvent& event) {
         CaptureMouse();
     } else if (event.button == ui::MouseButton::Right && status_context_menu_cb_ &&
                (zone == HitZone::SystemPill || zone == HitZone::ClockBox ||
+                (zone == HitZone::DndIndicator && notification_dnd_active_) ||
                 (zone == HitZone::ImeIndicator && ime_slot_mode_ != ImeSlotMode::Hidden))) {
         right_pressed_zone_ = zone;
         right_pressed_tray_index_.reset();
@@ -2622,6 +2813,7 @@ void StatusAreaStripView::OnMouseDown(ui::MouseEvent& event) {
         event.handled = true;
     } else if (event.button == ui::MouseButton::Right && status_context_menu_cb_ &&
                (zone == HitZone::SystemPill || zone == HitZone::ClockBox ||
+                (zone == HitZone::DndIndicator && notification_dnd_active_) ||
                 (zone == HitZone::ImeIndicator && ime_slot_mode_ != ImeSlotMode::Hidden))) {
         event.handled = true;
     }
@@ -2759,6 +2951,7 @@ void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
                 case HitZone::SystemPill:
                     InvokeQuickSettingsFlyout();
                     break;
+                case HitZone::DndIndicator:
                 case HitZone::ClockBox:
                     InvokeCalendarFlyout();
                     break;
@@ -2790,6 +2983,7 @@ void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
     } else if (event.button == ui::MouseButton::Right && status_context_menu_cb_) {
         if (down_right_zone != HitZone::None && down_right_zone == up_zone &&
             (up_zone == HitZone::SystemPill || up_zone == HitZone::ClockBox ||
+             (up_zone == HitZone::DndIndicator && notification_dnd_active_) ||
              (up_zone == HitZone::ImeIndicator && ime_slot_mode_ != ImeSlotMode::Hidden))) {
             if (hover_tooltip_cb_) {
                 hover_tooltip_cb_({});
@@ -2800,7 +2994,12 @@ void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
 
             StatusContextTarget target = StatusContextTarget::Clock;
             RectI anchor_rect{};
-            if (up_zone == HitZone::ImeIndicator) {
+            if (up_zone == HitZone::DndIndicator) {
+                target = StatusContextTarget::Dnd;
+                anchor_rect = !dnd_rect_dip_.IsEmpty()
+                                  ? LocalDipToScreenPx(dnd_rect_dip_)
+                                  : RectI::FromXYWH(screen_pt.x, screen_pt.y, 1, 1);
+            } else if (up_zone == HitZone::ImeIndicator) {
                 target = StatusContextTarget::Ime;
                 anchor_rect = !ime_rect_dip_.IsEmpty()
                                   ? LocalDipToScreenPx(ime_rect_dip_)
