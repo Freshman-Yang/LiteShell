@@ -141,6 +141,7 @@ struct RadioNetworkSnapshot {
 
     // Inline Wi-Fi Sub-View State
     bool wifi_scanning = false;
+    bool wifi_location_permission_denied = false;
     std::wstring wifi_connecting_ssid;
     std::wstring wifi_status_message;
     bool wifi_status_is_error = false;

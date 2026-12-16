@@ -3,6 +3,7 @@
 #include "os/protocol/TaskbarListProtocol.h"
 #include "os/protocol/TrayProtocolParser.h"
 #include "os/services/AudioEndpointService.h"
+#include "os/services/PrivacyAccessService.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/window/ShellHooks.h"
 #include "os/window/WorkAreaManager.h"
@@ -946,6 +947,15 @@ private:
                         case taskbar::StatusAreaStripView::StatusContextTarget::Ime:
                             mapped = MenuTarget::Ime;
                             break;
+                        case taskbar::StatusAreaStripView::StatusContextTarget::PrivacyLocation:
+                            mapped = MenuTarget::PrivacyLocation;
+                            break;
+                        case taskbar::StatusAreaStripView::StatusContextTarget::PrivacyMicrophone:
+                            mapped = MenuTarget::PrivacyMicrophone;
+                            break;
+                        case taskbar::StatusAreaStripView::StatusContextTarget::PrivacyCamera:
+                            mapped = MenuTarget::PrivacyCamera;
+                            break;
                         case taskbar::StatusAreaStripView::StatusContextTarget::Clock:
                         default:
                             mapped = MenuTarget::Clock;
@@ -1096,6 +1106,17 @@ private:
                             notif_unread_count_,
                             notif_total_count_);
                     }
+                }
+            });
+
+        privacy_usage_sub_ = ctx_.eventBus->SubscribeScoped<events::PrivacyUsageChangedEvent>(
+            [this](const events::PrivacyUsageChangedEvent&) {
+                if (!ctx_.privacyService) {
+                    return;
+                }
+                const auto snap = ctx_.privacyService->GetUsageSnapshot();
+                if (primary_taskbar_) {
+                    primary_taskbar_->OnPrivacyUsageChanged(snap);
                 }
             });
 
@@ -1255,6 +1276,10 @@ private:
                 ConfigureTaskbarWindowCallbacks(it->second.get());
                 if (mon.is_primary) {
                     primary_taskbar_ = it->second.get();
+                    if (ctx_.privacyService != nullptr) {
+                        it->second->OnPrivacyUsageChanged(
+                            ctx_.privacyService->GetUsageSnapshot(), /*allow_repaint=*/true);
+                    }
                 }
                 continue;
             }
@@ -1276,6 +1301,10 @@ private:
                     notif_total_count_);
                 if (mon.is_primary) {
                     primary_taskbar_ = window.get();
+                    if (ctx_.privacyService != nullptr) {
+                        window->OnPrivacyUsageChanged(
+                            ctx_.privacyService->GetUsageSnapshot(), /*allow_repaint=*/true);
+                    }
                 }
                 taskbar_windows_[mon.handle] = std::move(window);
             }
@@ -1897,6 +1926,7 @@ private:
     EventBus::ScopedSubscription mini_osd_sub_;
     EventBus::ScopedSubscription system_status_sub_;
     EventBus::ScopedSubscription notif_state_sub_;
+    EventBus::ScopedSubscription privacy_usage_sub_;
     EventBus::ScopedSubscription tablet_posture_sub_;
     EventBus::ScopedSubscription occlusion_sub_;
     EventBus::ScopedSubscription slot_action_sub_;

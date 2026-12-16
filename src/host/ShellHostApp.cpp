@@ -437,6 +437,13 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
     keep_awake_service_.Start();
     cast_service_.Start();
     notification_service_.Start();
+    privacy_service_.SetUsageChangedCallback([this](const os::PrivacyUsageSnapshot&) {
+        event_bus_.PostToMainThread(events::PrivacyUsageChangedEvent{});
+    });
+    privacy_service_.SetConsentChangedCallback([this]() {
+        event_bus_.PostToMainThread(events::PrivacyConsentChangedEvent{});
+    });
+    privacy_service_.Start();
 
     // 4. Initialize L3.5 Shared ShellView Services
     desktop_model_.Initialize(&config_center_, &event_bus_, &thread_pool_, true);
@@ -511,6 +518,7 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
     host_context_.keepAwakeService = &keep_awake_service_;
     host_context_.castService = &cast_service_;
     host_context_.notificationService = &notification_service_;
+    host_context_.privacyService = &privacy_service_;
     host_context_.desktopModel = &desktop_model_;
     host_context_.iconPipeline = &icon_pipeline_;
     host_context_.pinnedMgr = &pinned_mgr_;
@@ -826,6 +834,7 @@ void ShellHostApp::Shutdown() noexcept {
     desktop_model_.Shutdown();
 
     // 5. Shutdown L1 OS Services
+    privacy_service_.Stop();
     notification_service_.Stop();
     cast_service_.Stop();
     keep_awake_service_.Stop();

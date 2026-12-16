@@ -67,6 +67,9 @@ public:
         Clock,
         Dnd,
         Ime,
+        PrivacyLocation,
+        PrivacyMicrophone,
+        PrivacyCamera,
     };
 
     // 3. Taskbar Blank Area Right-Click Menu

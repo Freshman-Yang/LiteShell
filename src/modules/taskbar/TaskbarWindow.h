@@ -126,6 +126,11 @@ public:
         uint32_t total_count,
         bool allow_repaint = true);
 
+    // Updates taskbar real-time privacy usage indicator state (Location / Mic / Camera).
+    void OnPrivacyUsageChanged(
+        const os::PrivacyUsageSnapshot& snapshot,
+        bool allow_repaint = true);
+
     // Toggles visibility of the taskbar unread notification dot.
     void SetShowUnreadNotificationDot(bool show, bool allow_repaint = true);
 

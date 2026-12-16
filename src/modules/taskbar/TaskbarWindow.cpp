@@ -879,6 +879,23 @@ void TaskbarWindow::OnNotificationCenterStateChanged(
     }
 }
 
+void TaskbarWindow::OnPrivacyUsageChanged(
+    const os::PrivacyUsageSnapshot& snapshot,
+    bool allow_repaint) {
+    if (!status_strip_) {
+        return;
+    }
+    const bool width_changed =
+        status_strip_->SetPrivacyUsageSnapshot(snapshot, /*notify_width_change=*/allow_repaint);
+    if (!allow_repaint || !IsValid() || is_fullscreen_retreated_) {
+        return;
+    }
+    if (width_changed) {
+        return;
+    }
+    RequestCoalescedPaint();
+}
+
 void TaskbarWindow::SetShowUnreadNotificationDot(bool show, bool allow_repaint) {
     if (!status_strip_) {
         return;

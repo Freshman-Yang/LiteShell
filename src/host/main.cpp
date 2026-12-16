@@ -7,6 +7,7 @@
 #include "os/services/RadioNetworkService.h"
 #include "os/services/NetworkAdvancedService.h"
 #include "os/services/DefenderSecurityService.h"
+#include "os/services/PrivacyAccessService.h"
 #include "os/services/WindowsUpdateService.h"
 #include "host/ShellHostApp.h"
 #include <dbghelp.h>
@@ -905,6 +906,13 @@ int WINAPI wWinMain(
             }
             if (::_wcsicmp(early_argv[1], L"--defender-op") == 0) {
                 const int rc = liteshell::os::ExecuteElevatedDefenderOpCommand(
+                    early_argc,
+                    early_argv);
+                ::LocalFree(early_argv);
+                return rc;
+            }
+            if (::_wcsicmp(early_argv[1], L"--privacy-op") == 0) {
+                const int rc = liteshell::os::PrivacyAccessService::ExecuteElevatedPrivacyOpCommand(
                     early_argc,
                     early_argv);
                 ::LocalFree(early_argv);

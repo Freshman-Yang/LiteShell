@@ -295,6 +295,80 @@ float StatusAreaStripView::GetDndSlotWidthDip(bool is_compact) const noexcept {
     return is_compact ? kCompactDndIndicatorWidthDip : kDndIndicatorWidthDip;
 }
 
+bool StatusAreaStripView::SetPrivacyUsageSnapshot(
+    const os::PrivacyUsageSnapshot& snapshot,
+    bool notify_width_change) noexcept {
+    const bool prev_loc = privacy_usage_snapshot_.IsActive(os::PrivacyCapability::Location);
+    const bool prev_mic = privacy_usage_snapshot_.IsActive(os::PrivacyCapability::Microphone);
+    const bool prev_cam = privacy_usage_snapshot_.IsActive(os::PrivacyCapability::Camera);
+
+    const bool changed = !(privacy_usage_snapshot_ == snapshot);
+    if (!changed) {
+        return false;
+    }
+
+    privacy_usage_snapshot_ = snapshot;
+
+    const bool new_loc = privacy_usage_snapshot_.IsActive(os::PrivacyCapability::Location);
+    const bool new_mic = privacy_usage_snapshot_.IsActive(os::PrivacyCapability::Microphone);
+    const bool new_cam = privacy_usage_snapshot_.IsActive(os::PrivacyCapability::Camera);
+
+    auto clear_stale_interaction = [&](HitZone z, bool active) {
+        if (!active) {
+            if (hovered_zone_ == z) {
+                hovered_zone_ = HitZone::None;
+                if (hover_tooltip_cb_) {
+                    hover_tooltip_cb_({});
+                }
+            }
+            if (pressed_zone_ == z) {
+                pressed_zone_ = HitZone::None;
+                ReleaseCaptureIfNoActivePress();
+            }
+            if (right_pressed_zone_ == z) {
+                right_pressed_zone_ = HitZone::None;
+                ReleaseCaptureIfNoActivePress();
+            }
+        }
+    };
+    clear_stale_interaction(HitZone::PrivacyLocation, new_loc);
+    clear_stale_interaction(HitZone::PrivacyMicrophone, new_mic);
+    clear_stale_interaction(HitZone::PrivacyCamera, new_cam);
+
+    const bool width_changed =
+        is_primary_monitor_ && (prev_loc != new_loc || prev_mic != new_mic || prev_cam != new_cam);
+
+    if (width_changed) {
+        RecalculateSlotRects();
+        Invalidate();
+        if (notify_width_change && preferred_width_changed_cb_) {
+            preferred_width_changed_cb_();
+        }
+    } else {
+        Invalidate();
+    }
+    return width_changed;
+}
+
+float StatusAreaStripView::GetPrivacyClusterWidthDip(bool is_compact) const noexcept {
+    if (!is_primary_monitor_) {
+        return 0.0f;
+    }
+    int active_count = 0;
+    for (size_t i = 0; i < os::PrivacyUsageSnapshot::kCapCount; ++i) {
+        if (!privacy_usage_snapshot_.active_apps[i].empty()) {
+            ++active_count;
+        }
+    }
+    if (active_count <= 0) {
+        return 0.0f;
+    }
+    const float cell_w =
+        is_compact ? kCompactPrivacyIndicatorCellWidthDip : kPrivacyIndicatorCellWidthDip;
+    return static_cast<float>(active_count) * cell_w +
+           static_cast<float>(active_count - 1) * kPrivacyIndicatorCellGapDip;
+}
+
 StatusAreaStripView::ClockDateFormat StatusAreaStripView::ParseClockDateFormat(
     std::string_view raw) noexcept {
     if (raw == "yyyy-MM-dd" || raw == "yyyy-M-d") return ClockDateFormat::YyyyMmDdDash;
@@ -748,6 +822,60 @@ std::wstring StatusAreaStripView::FormatDndTooltip() const {
     return (lang == Language::ZhTW) ? I18n::ToTraditionalUiString(std::move(line)) : line;
 }
 
+std::wstring StatusAreaStripView::FormatPrivacyTooltip(os::PrivacyCapability cap) const {
+    const Language lang = I18n::GetLanguage();
+    const auto& apps = privacy_usage_snapshot_.ActiveApps(cap);
+
+    std::wstring app_list;
+    const size_t show_n = (std::min)(apps.size(), static_cast<size_t>(3));
+    for (size_t i = 0; i < show_n; ++i) {
+        if (i > 0) {
+            app_list += (lang == Language::EnUS) ? L", " : L"、";
+        }
+        app_list += apps[i].display_name;
+    }
+    if (apps.size() > show_n) {
+        app_list += (lang == Language::EnUS)
+                        ? std::format(L" +{} more", apps.size() - show_n)
+                        : std::format(L" 等 {} 个应用", apps.size());
+    }
+
+    const bool mic_muted =
+        (cap == os::PrivacyCapability::Microphone && audio_snapshot_.has_capture_endpoint &&
+         audio_snapshot_.is_mic_muted);
+
+    std::wstring line;
+    if (lang == Language::EnUS) {
+        const wchar_t* cap_en =
+            (cap == os::PrivacyCapability::Microphone)
+                ? L"Microphone"
+                : ((cap == os::PrivacyCapability::Camera) ? L"Camera" : L"Location");
+        if (app_list.empty()) {
+            line = std::format(L"{} is in use", cap_en);
+        } else {
+            line = std::format(L"{} in use by: {}", cap_en, app_list);
+        }
+        if (mic_muted) {
+            line += L" (Muted)";
+        }
+        return line;
+    }
+
+    const wchar_t* cap_zh =
+        (cap == os::PrivacyCapability::Microphone)
+            ? L"麦克风"
+            : ((cap == os::PrivacyCapability::Camera) ? L"摄像头" : L"位置");
+    if (app_list.empty()) {
+        line = std::format(L"{}正在使用中", cap_zh);
+    } else {
+        line = std::format(L"{}正在使用：{}", cap_zh, app_list);
+    }
+    if (mic_muted) {
+        line += L"（已静音）";
+    }
+    return (lang == Language::ZhTW) ? I18n::ToTraditionalUiString(std::move(line)) : line;
+}
+
 std::wstring StatusAreaStripView::FormatClockHoverTooltip() const {
     std::wstring out = full_clock_tooltip_;
     const Language lang = I18n::GetLanguage();
@@ -827,6 +955,8 @@ void StatusAreaStripView::RefreshStatusSnapshots() {
     const float prev_pref_w = GetPreferredWidthDip();
     const auto prev_net_glyph = ResolveNetworkGlyph();
     const auto prev_vol_glyph = ResolveVolumeGlyph();
+    const bool prev_mic_muted =
+        audio_snapshot_.has_capture_endpoint && audio_snapshot_.is_mic_muted;
     const os::BatteryStatusSnapshot prev_bat = battery_snapshot_;
     const std::wstring prev_time = time_text_;
     const std::wstring prev_date = date_text_;
@@ -851,7 +981,14 @@ void StatusAreaStripView::RefreshStatusSnapshots() {
         preferred_width_changed_cb_();
     }
 
+    const bool cur_mic_muted =
+        audio_snapshot_.has_capture_endpoint && audio_snapshot_.is_mic_muted;
+    const bool mic_privacy_glyph_changed =
+        (cur_mic_muted != prev_mic_muted) &&
+        privacy_usage_snapshot_.IsActive(os::PrivacyCapability::Microphone);
+
     if (ime_changed ||
+        mic_privacy_glyph_changed ||
         ResolveNetworkGlyph() != prev_net_glyph ||
         ResolveVolumeGlyph() != prev_vol_glyph ||
         battery_snapshot_ != prev_bat ||
@@ -1202,6 +1339,8 @@ float StatusAreaStripView::GetBaseWidthWithoutPinnedTrayDip() const noexcept {
             ? (compact ? kCompactTouchKeyboardWidthDip : kTouchKeyboardWidthDip)
             : 0.0f;
     const float touch_kbd_cluster_w = (touch_kbd_w > 0.0f) ? (touch_kbd_w + gap) : 0.0f;
+    const float privacy_w = GetPrivacyClusterWidthDip(compact);
+    const float privacy_cluster_w = (privacy_w > 0.0f) ? (privacy_w + gap) : 0.0f;
     const float pill_w =
         pill_pad_x * 2.0f +
         2.0f * pill_cell_w +
@@ -1209,12 +1348,12 @@ float StatusAreaStripView::GetBaseWidthWithoutPinnedTrayDip() const noexcept {
         static_cast<float>(icon_count - 1) * pill_icon_gap;
 
     if (compact) {
-        // Half-hidden mode: compact right cluster [DND?] [TouchKbd?] [IME?] [SystemPill] [HH:mm] without tray icons or chevron
-        return leading_pad + dnd_cluster_w + touch_kbd_cluster_w + ime_cluster_w + pill_w + gap + clock_w + trailing_pad;
+        // Half-hidden mode: compact right cluster [Privacy?] [DND?] [TouchKbd?] [IME?] [SystemPill] [HH:mm] without tray icons or chevron
+        return leading_pad + privacy_cluster_w + dnd_cluster_w + touch_kbd_cluster_w + ime_cluster_w + pill_w + gap + clock_w + trailing_pad;
     }
 
     return leading_pad + kChevronWidthDip + gap +
-           dnd_cluster_w + touch_kbd_cluster_w + ime_cluster_w + pill_w + gap + clock_w + trailing_pad;
+           privacy_cluster_w + dnd_cluster_w + touch_kbd_cluster_w + ime_cluster_w + pill_w + gap + clock_w + trailing_pad;
 }
 
 float StatusAreaStripView::GetPreferredWidthDip() const noexcept {
@@ -1285,6 +1424,7 @@ void StatusAreaStripView::RecalculateSlotRects() noexcept {
         ime_rect_dip_ = {};
         dnd_rect_dip_ = {};
         touch_kbd_rect_dip_ = {};
+        privacy_rects_dip_.fill({});
         pinned_tray_strip_rect_dip_ = {};
         pinned_tray_rects_dip_.clear();
         chevron_rect_dip_ = {};
@@ -1365,6 +1505,33 @@ void StatusAreaStripView::RecalculateSlotRects() noexcept {
         tray_right = (std::max)(0.0f, dnd_left - gap);
     } else {
         dnd_rect_dip_ = {};
+    }
+
+    // 4d. Real-time Privacy Usage Indicators (Location / Camera / Microphone — width 0 when idle)
+    privacy_rects_dip_.fill({});
+    const float priv_cell_w =
+        is_compact ? kCompactPrivacyIndicatorCellWidthDip : kPrivacyIndicatorCellWidthDip;
+    const std::array<os::PrivacyCapability, 3> kOrderRightToLeft = {
+        os::PrivacyCapability::Microphone,
+        os::PrivacyCapability::Camera,
+        os::PrivacyCapability::Location,
+    };
+    bool any_privacy_placed = false;
+    for (const os::PrivacyCapability cap : kOrderRightToLeft) {
+        if (!privacy_usage_snapshot_.IsActive(cap)) {
+            continue;
+        }
+        const float cell_right = any_privacy_placed
+                                     ? (std::max)(0.0f, tray_right - kPrivacyIndicatorCellGapDip)
+                                     : tray_right;
+        const float cell_left = (std::max)(0.0f, cell_right - priv_cell_w);
+        privacy_rects_dip_[static_cast<size_t>(cap)] =
+            RectF{cell_left, btn_top, cell_right, btn_bottom};
+        tray_right = cell_left;
+        any_privacy_placed = true;
+    }
+    if (any_privacy_placed) {
+        tray_right = (std::max)(0.0f, tray_right - gap);
     }
 
     // 5. Inline Pinned Tray Icons & 6. Tray Overflow Chevron ('^') — hidden in half-hidden mode
@@ -1549,6 +1716,18 @@ StatusAreaStripView::HitZone StatusAreaStripView::HitTestZone(
             local_pos_dip.x >= touch_kbd_rect_dip_.left &&
             local_pos_dip.x <= touch_kbd_rect_dip_.right) {
             return HitZone::TouchKeyboard;
+        }
+        if (const auto& r = privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Microphone)];
+            !r.IsEmpty() && local_pos_dip.x >= r.left && local_pos_dip.x <= r.right) {
+            return HitZone::PrivacyMicrophone;
+        }
+        if (const auto& r = privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Camera)];
+            !r.IsEmpty() && local_pos_dip.x >= r.left && local_pos_dip.x <= r.right) {
+            return HitZone::PrivacyCamera;
+        }
+        if (const auto& r = privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Location)];
+            !r.IsEmpty() && local_pos_dip.x >= r.left && local_pos_dip.x <= r.right) {
+            return HitZone::PrivacyLocation;
         }
         const bool is_compact = is_half_hidden_mode_ || (local.Height() <= 30.0f);
         if (!is_compact) {
@@ -2328,6 +2507,44 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
             }
         }
 
+        // 2a. Real-time Privacy Usage Indicators (Location / Camera / Microphone — clean monochrome icons)
+        auto draw_privacy_slot = [&](os::PrivacyCapability cap,
+                                     HitZone hz,
+                                     core::FluentIconGlyph glyph,
+                                     core::ThemeBrushRole icon_role) {
+            const RectF& rc = privacy_rects_dip_[static_cast<size_t>(cap)];
+            if (rc.IsEmpty() || !privacy_usage_snapshot_.IsActive(cap)) {
+                return;
+            }
+            draw_hover_plate(rc, hz);
+            ctx.brushes->DrawIconGlyph(
+                ctx.dc,
+                glyph,
+                rc,
+                icon_role,
+                icon_font_size);
+        };
+
+        draw_privacy_slot(
+            os::PrivacyCapability::Location,
+            HitZone::PrivacyLocation,
+            core::FluentIconGlyph::Location,
+            core::ThemeBrushRole::TextPrimary);
+        draw_privacy_slot(
+            os::PrivacyCapability::Camera,
+            HitZone::PrivacyCamera,
+            core::FluentIconGlyph::Camera,
+            core::ThemeBrushRole::TextPrimary);
+        {
+            const bool mic_muted =
+                audio_snapshot_.has_capture_endpoint && audio_snapshot_.is_mic_muted;
+            draw_privacy_slot(
+                os::PrivacyCapability::Microphone,
+                HitZone::PrivacyMicrophone,
+                mic_muted ? core::FluentIconGlyph::MicOff : core::FluentIconGlyph::Microphone,
+                mic_muted ? core::ThemeBrushRole::TextSecondary : core::ThemeBrushRole::TextPrimary);
+        }
+
         // 2b. Touch Keyboard button (tablet / no physical keyboard only)
         if (!touch_kbd_rect_dip_.IsEmpty() && show_touch_keyboard_button_) {
             draw_hover_plate(touch_kbd_rect_dip_, HitZone::TouchKeyboard);
@@ -2522,6 +2739,33 @@ TaskbarHoverTooltipTarget StatusAreaStripView::QueryHoverTooltipTargetAt(PointF 
                                    .wstring();
                 }
                 out.anchor_screen_rect = LocalDipToScreenPx(pinned_tray_rects_dip_[*tray_idx]);
+            }
+            break;
+
+        case HitZone::PrivacyLocation:
+            if (privacy_usage_snapshot_.IsActive(os::PrivacyCapability::Location) &&
+                !privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Location)].IsEmpty()) {
+                out.text = FormatPrivacyTooltip(os::PrivacyCapability::Location);
+                out.anchor_screen_rect = LocalDipToScreenPx(
+                    privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Location)]);
+            }
+            break;
+
+        case HitZone::PrivacyMicrophone:
+            if (privacy_usage_snapshot_.IsActive(os::PrivacyCapability::Microphone) &&
+                !privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Microphone)].IsEmpty()) {
+                out.text = FormatPrivacyTooltip(os::PrivacyCapability::Microphone);
+                out.anchor_screen_rect = LocalDipToScreenPx(
+                    privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Microphone)]);
+            }
+            break;
+
+        case HitZone::PrivacyCamera:
+            if (privacy_usage_snapshot_.IsActive(os::PrivacyCapability::Camera) &&
+                !privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Camera)].IsEmpty()) {
+                out.text = FormatPrivacyTooltip(os::PrivacyCapability::Camera);
+                out.anchor_screen_rect = LocalDipToScreenPx(
+                    privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Camera)]);
             }
             break;
 
@@ -2751,6 +2995,9 @@ void StatusAreaStripView::OnMouseDown(ui::MouseEvent& event) {
     if (ctx_.eventBus && zone != HitZone::None) {
         if (event.button == ui::MouseButton::Right ||
             zone == HitZone::PinnedTrayIcon ||
+            zone == HitZone::PrivacyLocation ||
+            zone == HitZone::PrivacyMicrophone ||
+            zone == HitZone::PrivacyCamera ||
             zone == HitZone::TouchKeyboard ||
             zone == HitZone::ImeIndicator ||
             zone == HitZone::ShowDesktopSlice) {
@@ -2793,6 +3040,8 @@ void StatusAreaStripView::OnMouseDown(ui::MouseEvent& event) {
         CaptureMouse();
     } else if (event.button == ui::MouseButton::Right && status_context_menu_cb_ &&
                (zone == HitZone::SystemPill || zone == HitZone::ClockBox ||
+                zone == HitZone::PrivacyLocation || zone == HitZone::PrivacyMicrophone ||
+                zone == HitZone::PrivacyCamera ||
                 (zone == HitZone::DndIndicator && notification_dnd_active_) ||
                 (zone == HitZone::ImeIndicator && ime_slot_mode_ != ImeSlotMode::Hidden))) {
         right_pressed_zone_ = zone;
@@ -2813,6 +3062,8 @@ void StatusAreaStripView::OnMouseDown(ui::MouseEvent& event) {
         event.handled = true;
     } else if (event.button == ui::MouseButton::Right && status_context_menu_cb_ &&
                (zone == HitZone::SystemPill || zone == HitZone::ClockBox ||
+                zone == HitZone::PrivacyLocation || zone == HitZone::PrivacyMicrophone ||
+                zone == HitZone::PrivacyCamera ||
                 (zone == HitZone::DndIndicator && notification_dnd_active_) ||
                 (zone == HitZone::ImeIndicator && ime_slot_mode_ != ImeSlotMode::Hidden))) {
         event.handled = true;
@@ -2945,6 +3196,11 @@ void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
                 case HitZone::TouchKeyboard:
                     InvokeTouchKeyboardToggle();
                     break;
+                case HitZone::PrivacyLocation:
+                case HitZone::PrivacyMicrophone:
+                case HitZone::PrivacyCamera:
+                    InvokePrivacySettings();
+                    break;
                 case HitZone::ImeIndicator:
                     ToggleForegroundImeMode();
                     break;
@@ -2983,6 +3239,8 @@ void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
     } else if (event.button == ui::MouseButton::Right && status_context_menu_cb_) {
         if (down_right_zone != HitZone::None && down_right_zone == up_zone &&
             (up_zone == HitZone::SystemPill || up_zone == HitZone::ClockBox ||
+             up_zone == HitZone::PrivacyLocation || up_zone == HitZone::PrivacyMicrophone ||
+             up_zone == HitZone::PrivacyCamera ||
              (up_zone == HitZone::DndIndicator && notification_dnd_active_) ||
              (up_zone == HitZone::ImeIndicator && ime_slot_mode_ != ImeSlotMode::Hidden))) {
             if (hover_tooltip_cb_) {
@@ -2994,7 +3252,22 @@ void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
 
             StatusContextTarget target = StatusContextTarget::Clock;
             RectI anchor_rect{};
-            if (up_zone == HitZone::DndIndicator) {
+            if (up_zone == HitZone::PrivacyLocation || up_zone == HitZone::PrivacyMicrophone ||
+                up_zone == HitZone::PrivacyCamera) {
+                const os::PrivacyCapability cap =
+                    (up_zone == HitZone::PrivacyMicrophone)
+                        ? os::PrivacyCapability::Microphone
+                        : ((up_zone == HitZone::PrivacyCamera) ? os::PrivacyCapability::Camera
+                                                               : os::PrivacyCapability::Location);
+                target = (up_zone == HitZone::PrivacyMicrophone)
+                             ? StatusContextTarget::PrivacyMicrophone
+                             : ((up_zone == HitZone::PrivacyCamera)
+                                    ? StatusContextTarget::PrivacyCamera
+                                    : StatusContextTarget::PrivacyLocation);
+                const RectF& pr = privacy_rects_dip_[static_cast<size_t>(cap)];
+                anchor_rect = !pr.IsEmpty() ? LocalDipToScreenPx(pr)
+                                            : RectI::FromXYWH(screen_pt.x, screen_pt.y, 1, 1);
+            } else if (up_zone == HitZone::DndIndicator) {
                 target = StatusContextTarget::Dnd;
                 anchor_rect = !dnd_rect_dip_.IsEmpty()
                                   ? LocalDipToScreenPx(dnd_rect_dip_)
@@ -3264,6 +3537,18 @@ void StatusAreaStripView::InvokeTouchKeyboardToggle() noexcept {
     } else {
         ime_compat::ToggleTouchKeyboard();
     }
+}
+
+void StatusAreaStripView::InvokePrivacySettings() {
+    if (!ctx_.eventBus) {
+        return;
+    }
+    events::RequestToggleFlyoutEvent ev{};
+    ev.target = events::FlyoutKind::SettingsDialog;
+    ev.mode = events::FlyoutToggleMode::OpenOnly;
+    ev.anchorMonitor = monitor_;
+    ev.settingsTab = events::SettingsTargetTab::Security;
+    ctx_.eventBus->Publish(ev);
 }
 
 void StatusAreaStripView::InvokeQuickSettingsFlyout() {

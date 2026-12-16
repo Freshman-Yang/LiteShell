@@ -3,6 +3,7 @@
 #include "os/pch.h"
 #include "os/services/BluetoothService.h"
 #include "os/services/DefenderSecurityService.h"
+#include "os/services/PrivacyAccessService.h"
 #include "os/services/GpuEncoderDiscovery.h"
 #include "os/services/InputSettingsService.h"
 #include "os/services/NetworkAdvancedService.h"
@@ -236,6 +237,13 @@ private:
     void RefreshInputSnapshot();
     const std::vector<os::InputLanguageCatalogGroup>& EnsureInputCatalogLoaded();
     void RefreshDefenderStatusAsync();
+    void RefreshPrivacyConsentAsync();
+    void SetPrivacySystemGlobalAsync(os::PrivacyCapability cap, bool allow);
+    void SetPrivacyNonPackagedAsync(os::PrivacyCapability cap, bool allow);
+    void SetPrivacyAppConsentAsync(
+        os::PrivacyCapability cap,
+        std::wstring package_family_name,
+        bool allow);
     void RefreshRecordingGpusAsync();
     void LoadDefenderAdminSnapshotAsync();
     void RunDefenderScanAsync(int scan_type, std::wstring target_path = {});
@@ -535,6 +543,8 @@ private:
     };
 
     EventBus::ScopedSubscription wallpaper_thumb_sub_;
+    EventBus::ScopedSubscription privacy_usage_sub_;
+    EventBus::ScopedSubscription privacy_consent_sub_;
     std::wstring about_wp_key_;
     uint64_t about_wp_snap_gen_ = 0;
     ColorRgba about_wp_fallback_color_{ColorRgba::FromHex("#1E1E2E")};
@@ -611,6 +621,14 @@ private:
     std::wstring defender_busy_label_;
     uint64_t defender_status_seq_ = 0;
 
+    // Privacy permissions state (Location / Microphone / Camera — strictly on-demand)
+    os::PrivacyConsentSnapshot privacy_consent_{};
+    os::PrivacyUsageSnapshot privacy_usage_{};
+    bool privacy_consent_loaded_ = false;
+    bool privacy_consent_loading_ = false;
+    bool privacy_op_busy_ = false;
+    uint64_t privacy_consent_seq_ = 0;
+
     // Windows Update tab state (strictly on-demand, zero boot footprint)
     os::WindowsUpdatePolicySnapshot wu_policy_{};
     os::WindowsUpdatePolicyBatch wu_policy_draft_{};
@@ -681,6 +699,7 @@ private:
     std::chrono::steady_clock::time_point printers_refreshed_at_{};
     std::chrono::steady_clock::time_point vpn_refreshed_at_{};
     std::chrono::steady_clock::time_point defender_refreshed_at_{};
+    std::chrono::steady_clock::time_point privacy_refreshed_at_{};
     std::chrono::steady_clock::time_point wu_refreshed_at_{};
 };
 

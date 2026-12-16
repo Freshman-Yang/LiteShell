@@ -2033,6 +2033,15 @@ bool BrushAndFontCache::TryDrawCustomVectorGlyph(
                             sink->EndFigure(D2D1_FIGURE_END_OPEN);
                             break;
                         }
+                        case FluentIconGlyph::Location: {
+                            // Win11 Settings / Fluent location arrow (steep top-left edge, near-vertical right edge)
+                            sink->BeginFigure(D2D1::Point2F(14.4f, 1.2f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddLine(D2D1::Point2F(11.7f, 14.8f));
+                            sink->AddLine(D2D1::Point2F(8.8f, 9.1f));
+                            sink->AddLine(D2D1::Point2F(1.3f, 8.2f));
+                            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                            break;
+                        }
                         default:
                             break;
                     }
@@ -2132,7 +2141,7 @@ void BrushAndFontCache::DrawIconGlyph(
         return;
     }
 
-    // Custom lightweight D2D vector icons (PUA 0xF8F0..0xF8F3, device-independent lazy path cache).
+    // Custom lightweight D2D vector icons (PUA 0xF8F0..0xF8F4, device-independent lazy path cache).
     if (TryDrawCustomVectorGlyph(render_target, glyph_code, bounds_dip, brush, icon_size_dip)) {
         return;
     }

@@ -61,6 +61,8 @@ add_library(LiteShell.OS STATIC
     services/SystemExtrasService.cpp
     services/DefenderSecurityService.h
     services/DefenderSecurityService.cpp
+    services/PrivacyAccessService.h
+    services/PrivacyAccessService.cpp
     services/WindowsUpdateService.h
     services/WindowsUpdateService.cpp
     services/InputSettingsService.h

@@ -3,6 +3,7 @@
 #include "os/pch.h"
 #include "os/protocol/TrayProtocolParser.h"
 #include "os/services/AudioEndpointService.h"
+#include "os/services/PrivacyAccessService.h"
 #include "os/services/RadioNetworkService.h"
 #include "os/system/PowerAndSession.h"
 #include "core/bus/EventBus.h"
@@ -16,7 +17,7 @@ namespace liteshell::modules::taskbar {
 
 // ============================================================================
 // 3.2.5 StatusAreaStripView: Right-Side Resident System Status Strip
-// Layout: [Chevron ^] [Pinned Tray Icons] [DND?] [TouchKbd?] [IME 中/英?]
+// Layout: [Chevron ^] [Pinned Tray Icons] [Privacy?] [DND?] [TouchKbd?] [IME 中/英?]
 //         [Wi-Fi + Volume + Battery Pill] [Clock HH:mm / yyyy-MM-dd] [Show Desktop Slice]
 // ============================================================================
 
@@ -29,6 +30,9 @@ public:
         Clock,
         Dnd,
         Ime,
+        PrivacyLocation,
+        PrivacyMicrophone,
+        PrivacyCamera,
     };
 
     using ToggleTrayOverflowCallback = std::function<void(const RectI& chevron_screen_rect)>;
@@ -84,6 +88,9 @@ public:
     inline static constexpr float kCompactTouchKeyboardWidthDip = 20.0f;
     inline static constexpr float kDndIndicatorWidthDip = 24.0f;
     inline static constexpr float kCompactDndIndicatorWidthDip = 20.0f;
+    inline static constexpr float kPrivacyIndicatorCellWidthDip = 24.0f;
+    inline static constexpr float kCompactPrivacyIndicatorCellWidthDip = 20.0f;
+    inline static constexpr float kPrivacyIndicatorCellGapDip = 2.0f;
     inline static constexpr float kImeWidthDip = 24.0f;
     inline static constexpr float kCompactImeWidthDip = 20.0f;
     inline static constexpr float kImeLangCodeWidthDip = 32.0f;
@@ -168,6 +175,9 @@ public:
         bool do_not_disturb,
         uint32_t unread_count,
         uint32_t total_count,
+        bool notify_width_change = true) noexcept;
+    bool SetPrivacyUsageSnapshot(
+        const os::PrivacyUsageSnapshot& snapshot,
         bool notify_width_change = true) noexcept;
     bool SetShowUnreadNotificationDot(bool show) noexcept;
     [[nodiscard]] bool IsClockShowingSecondsEffective() const noexcept {
@@ -336,6 +346,9 @@ private:
         None = 0,
         Chevron,
         PinnedTrayIcon,
+        PrivacyLocation,
+        PrivacyMicrophone,
+        PrivacyCamera,
         TouchKeyboard,
         DndIndicator,
         ImeIndicator,
@@ -359,6 +372,7 @@ private:
 
     [[nodiscard]] float GetImeSlotWidthDip(bool is_compact) const noexcept;
     [[nodiscard]] float GetDndSlotWidthDip(bool is_compact) const noexcept;
+    [[nodiscard]] float GetPrivacyClusterWidthDip(bool is_compact) const noexcept;
     [[nodiscard]] static size_t ComputeMaxInlinePinnedSlots(float avail_width_dip) noexcept;
     [[nodiscard]] size_t ComputeAvailableInlineSlotBudget() const noexcept;
     void RecalculateSlotRects() noexcept;
@@ -372,6 +386,7 @@ private:
 
     void ToggleForegroundImeMode() noexcept;
     void InvokeTouchKeyboardToggle() noexcept;
+    void InvokePrivacySettings();
     void InvokeQuickSettingsFlyout();
     void InvokeCalendarFlyout();
     void AdjustVolumeByWheel(float wheel_delta);
@@ -388,6 +403,7 @@ private:
         bool is_compact) const;
     [[nodiscard]] std::wstring FormatClockHoverTooltip() const;
     [[nodiscard]] std::wstring FormatDndTooltip() const;
+    [[nodiscard]] std::wstring FormatPrivacyTooltip(os::PrivacyCapability cap) const;
     static void ApplyClockColonSpacing(IDWriteTextLayout* layout, std::wstring_view text, float colon_spacing_dip);
     void RecomputeClockWidthDip() noexcept;
 
@@ -405,6 +421,7 @@ private:
     RectF chevron_anchor_rect_dip_{};
     RectF pinned_tray_strip_rect_dip_{};
     std::vector<RectF> pinned_tray_rects_dip_;
+    std::array<RectF, os::PrivacyUsageSnapshot::kCapCount> privacy_rects_dip_{};
     RectF touch_kbd_rect_dip_{};
     RectF dnd_rect_dip_{};
     RectF ime_rect_dip_{};
@@ -452,6 +469,7 @@ private:
     os::RadioNetworkSnapshot net_snapshot_{};
     os::AudioEndpointSnapshot audio_snapshot_{};
     os::BatteryStatusSnapshot battery_snapshot_{};
+    os::PrivacyUsageSnapshot privacy_usage_snapshot_{};
 
     // Inline volume wheel feedback state
     float volume_wheel_overlay_timer_ms_ = 0.0f;

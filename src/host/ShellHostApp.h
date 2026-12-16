@@ -10,6 +10,7 @@
 #include "os/services/LunarCalendarService.h"
 #include "os/services/NightLightService.h"
 #include "os/services/NotificationListenerService.h"
+#include "os/services/PrivacyAccessService.h"
 #include "os/services/RadioNetworkService.h"
 #include "os/system/StartupPipeline.h"
 #include "os/window/ShellHooks.h"
@@ -165,6 +166,7 @@ private:
     os::KeepAwakeService keep_awake_service_;
     os::CastService cast_service_;
     os::NotificationListenerService notification_service_;
+    os::PrivacyAccessService privacy_service_;
     os::StartupPipeline startup_pipeline_;
 
     // L3.5 Shared ShellView Services

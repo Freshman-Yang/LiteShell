@@ -3322,7 +3322,11 @@ void QueryActiveConnectionsAndWlanInternet(
     bool trigger_scan,
     const std::wstring& connected_ssid_hint,
     bool connected_has_internet,
-    const std::atomic<bool>& stop_flag) noexcept {
+    const std::atomic<bool>& stop_flag,
+    bool* out_access_denied = nullptr) noexcept {
+    if (out_access_denied != nullptr) {
+        *out_access_denied = false;
+    }
     std::vector<WifiNetworkEntry> results;
     WlanDynamicApi wlan;
     if (!wlan.IsValid() || !wlan.GetAvailableNetworkList) {
@@ -3335,14 +3339,20 @@ void QueryActiveConnectionsAndWlanInternet(
         return results;
     }
 
+    bool any_list_succeeded = false;
+    bool any_access_denied = false;
+
     PWLAN_INTERFACE_INFO_LIST if_list = nullptr;
     if (wlan.EnumInterfaces(client_handle, nullptr, &if_list) == ERROR_SUCCESS && if_list != nullptr) {
         if (trigger_scan && wlan.Scan != nullptr) {
             bool any_scanned = false;
             for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
-                if (wlan.Scan(client_handle, &if_list->InterfaceInfo[i].InterfaceGuid, nullptr, nullptr, nullptr) ==
-                    ERROR_SUCCESS) {
+                const DWORD scan_rc = wlan.Scan(
+                    client_handle, &if_list->InterfaceInfo[i].InterfaceGuid, nullptr, nullptr, nullptr);
+                if (scan_rc == ERROR_SUCCESS) {
                     any_scanned = true;
+                } else if (scan_rc == ERROR_ACCESS_DENIED) {
+                    any_access_denied = true;
                 }
             }
             if (any_scanned) {
@@ -3372,8 +3382,13 @@ void QueryActiveConnectionsAndWlanInternet(
             }
 
             PWLAN_AVAILABLE_NETWORK_LIST avail_list = nullptr;
-            if (wlan.GetAvailableNetworkList(client_handle, &if_guid, 0, nullptr, &avail_list) == ERROR_SUCCESS &&
-                avail_list != nullptr) {
+            const DWORD list_rc =
+                wlan.GetAvailableNetworkList(client_handle, &if_guid, 0, nullptr, &avail_list);
+            if (list_rc == ERROR_ACCESS_DENIED) {
+                any_access_denied = true;
+            }
+            if (list_rc == ERROR_SUCCESS && avail_list != nullptr) {
+                any_list_succeeded = true;
                 for (DWORD n = 0; n < avail_list->dwNumberOfItems; ++n) {
                     const WLAN_AVAILABLE_NETWORK& net = avail_list->Network[n];
                     std::wstring ssid = DecodeDot11Ssid(net.dot11Ssid);
@@ -3457,6 +3472,10 @@ void QueryActiveConnectionsAndWlanInternet(
     }
 
     wlan.CloseHandle(client_handle, nullptr);
+
+    if (out_access_denied != nullptr) {
+        *out_access_denied = (!any_list_succeeded && any_access_denied);
+    }
 
     std::sort(results.begin(), results.end(), [](const WifiNetworkEntry& a, const WifiNetworkEntry& b) {
         if (a.is_connected != b.is_connected) {
@@ -6769,7 +6788,8 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                             do_wifi_scan,
                             snap.wlan_ssid,
                             snap.wlan_has_internet,
-                            q->stop_requested);
+                            q->stop_requested,
+                            &snap.wifi_location_permission_denied);
                         if (snap.wlan_connected && snap.wlan_signal_quality > 0u) {
                             for (auto& net : snap.wifi_networks) {
                                 if (net.is_connected || (!snap.wlan_ssid.empty() && net.ssid == snap.wlan_ssid)) {

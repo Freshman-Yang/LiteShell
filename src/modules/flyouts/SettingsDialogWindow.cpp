@@ -3,6 +3,7 @@
 #include "DiagnosticBundleExporter.h"
 #include "common/I18n.h"
 #include "common/Logger.h"
+#include "os/services/AudioEndpointService.h"
 #include "os/system/PowerAndSession.h"
 #include "shell_view/IconExtractionPipeline.h"
 #include "shell_view/ShellContextExtensionManager.h"
@@ -1008,6 +1009,8 @@ public:
         std::wstring subtitle;
         std::wstring badge_text;
         uint8_t badge_tone = 0; // 0=Accent, 1=Success, 2=Warning, 3=Danger, 4=Neutral
+        std::wstring right_meta_text;
+        bool secondary_title = false;
         std::wstring hero_meta_text;
         std::vector<SpecField> spec_fields;
         bool spec_single_column = false;
@@ -1495,11 +1498,7 @@ public:
                 BuildTimeAndLanguageTab(app_cfg);
                 break;
             case NavTab::Security:
-                if (os::IsDefenderAvailable()) {
-                    BuildSecurityTab();
-                } else {
-                    BuildPersonalizationTab(app_cfg, theme_cfg);
-                }
+                BuildSecurityTab();
                 break;
             case NavTab::WindowsUpdate:
                 BuildWindowsUpdateTab();
@@ -2101,6 +2100,11 @@ public:
             if (row.requires_elevation) {
                 right_ctrl_left -= 23.0f;
             }
+            if (!row.right_meta_text.empty()) {
+                right_ctrl_left -=
+                    EstimateTextWidthDip(row.right_meta_text, 7.2f, core::TextFormatRole::Body) +
+                    14.0f;
+            }
 
             if (content_pt.x > right_ctrl_left) {
                 return {};
@@ -2118,10 +2122,13 @@ public:
                 text_x = card_left + 42.0f;
             } else if (row.alert_tone != 0u) {
                 text_x = card_left + 40.0f;
-            } else if (row.row_clickable) {
-                text_x += 20.0f;
-            } else if (row.leading_icon != core::FluentIconGlyph::None) {
-                text_x += 34.0f;
+            } else {
+                if (row.row_clickable || row.reserve_chevron_indent) {
+                    text_x += 20.0f;
+                }
+                if (row.leading_icon != core::FluentIconGlyph::None) {
+                    text_x += 34.0f;
+                }
             }
             const float avail_text_w = (std::max)(40.0f, right_ctrl_left - text_x);
 
@@ -6604,7 +6611,251 @@ private:
             owner_->GetHwnd(), placement, std::move(items));
     }
 
+    void BuildPrivacySection() {
+        if (!owner_->privacy_consent_loaded_ && !owner_->privacy_consent_loading_) {
+            owner_->RefreshPrivacyConsentAsync();
+        }
+        os::PrivacyRecentSnapshot recent_snap{};
+        if (owner_->ctx_.privacyService != nullptr) {
+            owner_->privacy_usage_ = owner_->ctx_.privacyService->GetUsageSnapshot();
+            recent_snap = owner_->ctx_.privacyService->GetRecentSnapshot();
+        }
+
+        const auto& consent = owner_->privacy_consent_;
+        const auto& usage = owner_->privacy_usage_;
+        const bool busy = owner_->privacy_op_busy_;
+
+        AddSectionHeader(std::wstring(TrZhEn(L"隐私权限", L"Privacy permissions")));
+
+        auto format_active_apps = [](const std::vector<os::PrivacyActiveApp>& apps,
+                                     size_t max_items) -> std::wstring {
+            std::wstring out;
+            const size_t n = (std::min)(apps.size(), max_items);
+            for (size_t i = 0; i < n; ++i) {
+                if (i > 0) {
+                    out += I18n::IsEnglish() ? L", " : L"、";
+                }
+                out += apps[i].display_name;
+            }
+            if (apps.size() > n) {
+                out += I18n::IsEnglish()
+                           ? std::format(L" +{} more", apps.size() - n)
+                           : ZhUiStr(std::format(L" 等 {} 个", apps.size()));
+            }
+            return out;
+        };
+
+        auto is_allowed = [](os::PrivacyConsentValue v) noexcept -> bool {
+            return v == os::PrivacyConsentValue::Allow;
+        };
+
+        struct CapUiSpec {
+            os::PrivacyCapability cap;
+            core::FluentIconGlyph icon;
+            std::wstring_view title_zh;
+            std::wstring_view title_en;
+        };
+
+        const std::array<CapUiSpec, 3> kSpecs = {{
+            {os::PrivacyCapability::Location, core::FluentIconGlyph::Location, L"位置", L"Location"},
+            {os::PrivacyCapability::Microphone, core::FluentIconGlyph::Microphone, L"麦克风", L"Microphone"},
+            {os::PrivacyCapability::Camera, core::FluentIconGlyph::Camera, L"摄像头", L"Camera"},
+        }};
+
+        for (size_t idx = 0; idx < kSpecs.size(); ++idx) {
+            const auto& spec = kSpecs[idx];
+            const auto& cap_consent = consent.Get(spec.cap);
+            const auto& active_apps = usage.ActiveApps(spec.cap);
+            const bool active = !active_apps.empty();
+            const bool sys_on = is_allowed(cap_consent.system_global);
+            const bool usr_on = is_allowed(cap_consent.user_global);
+            const bool np_on = is_allowed(cap_consent.non_packaged);
+
+            const bool mic_has_endpoint =
+                (spec.cap == os::PrivacyCapability::Microphone &&
+                 owner_->ctx_.audioService != nullptr &&
+                 owner_->ctx_.audioService->HasCaptureEndpoint());
+            const bool mic_muted =
+                mic_has_endpoint && owner_->ctx_.audioService->IsMicMuted();
+
+            // Master Row: inline device-wide toggle + click row body to expand MSIX & desktop switches
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.row_clickable = true;
+                r.row_expanded = privacy_cap_expanded_[idx];
+                r.on_row_click = [this, idx]() {
+                    privacy_cap_expanded_[idx] = !privacy_cap_expanded_[idx];
+                    RebuildRows();
+                };
+                r.leading_icon =
+                    (spec.cap == os::PrivacyCapability::Microphone && mic_muted)
+                        ? core::FluentIconGlyph::MicOff
+                        : spec.icon;
+                r.leading_icon_accent = active;
+                r.requires_elevation = true;
+                r.title = std::wstring(TrZhEn(spec.title_zh, spec.title_en));
+
+                if (active) {
+                    r.badge_text = std::wstring(TrZhEn(L"正在使用", L"In use"));
+                    r.badge_tone = 1u;
+                    r.subtitle = format_active_apps(active_apps, 2);
+                    if (mic_muted) {
+                        r.subtitle += I18n::IsEnglish() ? L" · Muted"
+                                                        : ZhUiStr(L" · 已静音");
+                    }
+                } else if (owner_->privacy_consent_loading_ && !owner_->privacy_consent_loaded_) {
+                    r.badge_text = std::wstring(TrZhEn(L"查询中", L"Loading"));
+                    r.badge_tone = 4u;
+                } else if (!cap_consent.queried) {
+                    r.badge_text = std::wstring(TrZhEn(L"不可用", L"Unavailable"));
+                    r.badge_tone = 4u;
+                } else if (cap_consent.system_locked_by_policy) {
+                    r.subtitle = std::wstring(TrZhEn(L"受系统策略锁定", L"Managed by policy"));
+                } else if (mic_muted) {
+                    r.subtitle = std::wstring(TrZhEn(L"已静音", L"Muted"));
+                }
+
+                r.height_dip = r.subtitle.empty() ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
+                r.toggle_on = sys_on;
+                r.enabled = cap_consent.queried && !busy && !cap_consent.system_locked_by_policy;
+                const auto cap_val = spec.cap;
+                r.on_toggle = [this, cap_val](bool next_allow) {
+                    if (owner_) {
+                        owner_->SetPrivacySystemGlobalAsync(cap_val, next_allow);
+                    }
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            if (!privacy_cap_expanded_[idx]) {
+                continue;
+            }
+
+            // Active apps detail when >1 app is using this capability simultaneously
+            if (active && active_apps.size() > 1) {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.is_child_row = true;
+                r.height_dip = kCardRowCompactHeightDip;
+                r.title = std::wstring(TrZhEn(L"活跃进程", L"Active apps"));
+                r.subtitle = format_active_apps(active_apps, 6);
+                r.badge_text = std::to_wstring(active_apps.size());
+                r.badge_tone = 1u;
+                rows_.push_back(std::move(r));
+            }
+
+            // Hardware microphone mute (instant, Medium-IL, no UAC)
+            if (mic_has_endpoint) {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.height_dip = kCardRowCompactHeightDip;
+                r.title = std::wstring(TrZhEn(L"麦克风静音", L"Mute microphone"));
+                r.toggle_on = mic_muted;
+                r.enabled = true;
+                r.on_toggle = [this](bool next_muted) {
+                    if (!owner_ || !owner_->ctx_.audioService) {
+                        return;
+                    }
+                    (void)owner_->ctx_.audioService->SetMicMuted(next_muted);
+                    if (owner_->ctx_.eventBus) {
+                        owner_->ctx_.eventBus->Publish(events::SystemStatusChangedEvent{});
+                    }
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            // MSIX / Store packaged app toggles
+            for (const auto& app : cap_consent.app_consents) {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.requires_elevation = consent.app_writes_require_elevation;
+                r.title = app.display_name.empty() ? app.package_family_name : app.display_name;
+                if (app.locked_by_policy) {
+                    r.subtitle = std::wstring(TrZhEn(L"受系统策略锁定", L"Managed by policy"));
+                } else if (app.value == os::PrivacyConsentValue::Prompt) {
+                    r.subtitle = std::wstring(TrZhEn(L"使用时询问", L"Ask when used"));
+                }
+                r.height_dip = r.subtitle.empty() ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
+                r.toggle_on = (app.value == os::PrivacyConsentValue::Allow);
+                r.enabled = cap_consent.queried && sys_on && !busy && !app.locked_by_policy;
+                const auto cap_val = spec.cap;
+                const std::wstring pfn = app.package_family_name;
+                r.on_toggle = [this, cap_val, pfn](bool next_allow) {
+                    if (owner_) {
+                        owner_->SetPrivacyAppConsentAsync(cap_val, pfn, next_allow);
+                    }
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            // Desktop apps (NonPackaged Win32) switch
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"允许桌面应用访问", L"Let desktop apps access"));
+                if (cap_consent.non_packaged_locked_by_policy) {
+                    r.subtitle = std::wstring(TrZhEn(L"受系统策略锁定", L"Managed by policy"));
+                } else if (!consent.user_writes_allowed) {
+                    r.subtitle = std::wstring(TrZhEn(L"仅系统设置可更改", L"Change in Windows Settings"));
+                }
+                r.height_dip = r.subtitle.empty() ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
+                r.toggle_on = np_on;
+                r.enabled = cap_consent.queried && sys_on && usr_on && !busy &&
+                            consent.user_writes_allowed && !cap_consent.non_packaged_locked_by_policy;
+                const auto cap_val = spec.cap;
+                r.on_toggle = [this, cap_val](bool next_allow) {
+                    if (owner_) {
+                        owner_->SetPrivacyNonPackagedAsync(cap_val, next_allow);
+                    }
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            // Recent activity (in-memory only; hidden when empty)
+            const auto& recent_apps = recent_snap.RecentApps(spec.cap);
+            if (!recent_apps.empty()) {
+                SettingRow hdr{};
+                hdr.kind = RowKind::ActionPair;
+                hdr.is_child_row = true;
+                hdr.secondary_title = true;
+                hdr.height_dip = 36.0f;
+                hdr.title = std::wstring(TrZhEn(L"最近活动", L"Recent activity"));
+                rows_.push_back(std::move(hdr));
+
+                for (const auto& rec : recent_apps) {
+                    SettingRow rr{};
+                    rr.kind = RowKind::ActionPair;
+                    rr.is_child_row = true;
+                    rr.height_dip = 36.0f;
+                    rr.title = rec.display_name;
+                    if (rec.is_active) {
+                        rr.badge_text = std::wstring(TrZhEn(L"正在使用", L"In use"));
+                        rr.badge_tone = 1u;
+                    }
+                    rr.right_meta_text = std::format(
+                        L"{:02}/{:02} {:02}:{:02}",
+                        rec.last_seen_local.wMonth,
+                        rec.last_seen_local.wDay,
+                        rec.last_seen_local.wHour,
+                        rec.last_seen_local.wMinute);
+                    rows_.push_back(std::move(rr));
+                }
+            }
+        }
+    }
+
     void BuildSecurityTab() {
+        BuildPrivacySection();
+
+        if (!os::IsDefenderAvailable()) {
+            return;
+        }
+
         if (!owner_->defender_status_loaded_ && !owner_->defender_status_loading_) {
             owner_->RefreshDefenderStatusAsync();
         }
@@ -14391,7 +14642,7 @@ private:
         {core::FluentIconGlyph::Bluetooth, L"蓝牙与连接", L"Bluetooth & connections"},
         {core::FluentIconGlyph::Wifi, L"网络", L"Network"},
         {core::FluentIconGlyph::Clock, L"时间与语言", L"Time & language"},
-        {core::FluentIconGlyph::ShieldAdmin, L"Windows 安全中心", L"Windows Security"},
+        {core::FluentIconGlyph::ShieldAdmin, L"隐私和安全性", L"Privacy & security"},
         {core::FluentIconGlyph::WindowsUpdate, L"Windows 更新", L"Windows Update"},
         {core::FluentIconGlyph::Info, L"关于", L"About"},
         {core::FluentIconGlyph::AllApps, L"内置工具", L"Built-in tools"},
@@ -14406,13 +14657,11 @@ private:
             NavTab::Devices,
             NavTab::Network,
             NavTab::TimeAndLanguage,
+            NavTab::Security,
+            NavTab::WindowsUpdate,
+            NavTab::About,
+            NavTab::LiteShell,
         };
-        if (os::IsDefenderAvailable()) {
-            tabs.push_back(NavTab::Security);
-        }
-        tabs.push_back(NavTab::WindowsUpdate);
-        tabs.push_back(NavTab::About);
-        tabs.push_back(NavTab::LiteShell);
         return tabs;
     }
 
@@ -17712,6 +17961,26 @@ private:
                 right_ctrl_left = (std::min)(right_ctrl_left, sh_rc.left - 8.0f);
             }
 
+            // Optional right-aligned secondary metadata (e.g. privacy recent activity timestamp)
+            if (!row.right_meta_text.empty() && text_sec) {
+                if (auto mlayout = ctx.brushes->GetOrCreateTextLayout(
+                        row.right_meta_text,
+                        core::TextFormatRole::Body,
+                        180.0f,
+                        row.height_dip,
+                        true)) {
+                    DWRITE_TEXT_METRICS mtm{};
+                    if (SUCCEEDED(mlayout->GetMetrics(&mtm))) {
+                        const float meta_w =
+                            (std::min)(180.0f, std::ceil(mtm.widthIncludingTrailingWhitespace));
+                        const float meta_x = right_ctrl_edge - meta_w;
+                        ctx.dc->DrawTextLayout(
+                            D2D1::Point2F(meta_x, row_top), mlayout.Get(), text_sec);
+                        right_ctrl_left = (std::min)(right_ctrl_left, meta_x - 12.0f);
+                    }
+                }
+            }
+
             // Left title + optional checkbox + optional badge + optional subtitle
             float text_x = card_left + (row.is_child_row ? 26.0f : 14.0f);
             if (row.checkable) {
@@ -17742,47 +18011,52 @@ private:
                     (row.alert_tone == 2u) ? core::ThemeBrushRole::Danger : core::ThemeBrushRole::Warning;
                 ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::Warning, icon_rc, icon_role, 15.0f);
                 text_x = card_left + 40.0f;
-            } else if (row.row_clickable) {
-                const RectF chev_rc = RectF::FromXYWH(text_x, row_top, 14.0f, row.height_dip);
-                if (auto* chev_br = text_sec) {
-                    ctx.brushes->DrawIconGlyph(
-                        ctx.dc,
-                        row.row_expanded ? core::FluentIconGlyph::ChevronUp : core::FluentIconGlyph::ChevronDown,
-                        chev_rc,
-                        chev_br,
-                        10.0f);
+            } else {
+                if (row.row_clickable) {
+                    const RectF chev_rc = RectF::FromXYWH(text_x, row_top, 14.0f, row.height_dip);
+                    if (auto* chev_br = text_sec) {
+                        ctx.brushes->DrawIconGlyph(
+                            ctx.dc,
+                            row.row_expanded ? core::FluentIconGlyph::ChevronUp : core::FluentIconGlyph::ChevronDown,
+                            chev_rc,
+                            chev_br,
+                            10.0f);
+                    }
+                    text_x += 20.0f;
+                } else if (row.reserve_chevron_indent) {
+                    text_x += 20.0f;
                 }
-                text_x += 20.0f;
-            } else if (row.reserve_chevron_indent) {
-                text_x += 20.0f;
-            } else if (row.leading_icon != core::FluentIconGlyph::None) {
-                const RectF icon_rc = RectF::FromXYWH(
-                    text_x,
-                    row_top + (row.height_dip - 32.0f) * 0.5f,
-                    28.0f,
-                    32.0f);
-                ID2D1SolidColorBrush* icon_br = row.leading_icon_accent
-                    ? ctx.brushes->GetBrush(core::ThemeBrushRole::AccentTextFill)
-                    : ((row.leading_icon == core::FluentIconGlyph::Add) ? text_sec : text_pri);
-                if (icon_br != nullptr) {
-                    ctx.brushes->DrawIconGlyph(
-                        ctx.dc,
-                        row.leading_icon,
-                        icon_rc,
-                        icon_br,
-                        (row.leading_icon == core::FluentIconGlyph::Add) ? 17.0f : 18.0f);
+                if (row.leading_icon != core::FluentIconGlyph::None) {
+                    const RectF icon_rc = RectF::FromXYWH(
+                        text_x,
+                        row_top + (row.height_dip - 32.0f) * 0.5f,
+                        28.0f,
+                        32.0f);
+                    ID2D1SolidColorBrush* icon_br = row.leading_icon_accent
+                        ? ctx.brushes->GetBrush(core::ThemeBrushRole::AccentTextFill)
+                        : ((row.leading_icon == core::FluentIconGlyph::Add) ? text_sec : text_pri);
+                    if (icon_br != nullptr) {
+                        ctx.brushes->DrawIconGlyph(
+                            ctx.dc,
+                            row.leading_icon,
+                            icon_rc,
+                            icon_br,
+                            (row.leading_icon == core::FluentIconGlyph::Add) ? 17.0f : 18.0f);
+                    }
+                    if (row.leading_icon_lock_badge && text_sec != nullptr) {
+                        const RectF lock_rc = RectF::FromXYWH(
+                            icon_rc.right - 10.5f, icon_rc.bottom - 12.5f, 12.0f, 12.0f);
+                        ctx.brushes->DrawIconGlyph(
+                            ctx.dc, core::FluentIconGlyph::Lock, lock_rc, text_sec, 10.0f);
+                    }
+                    text_x += 34.0f;
                 }
-                if (row.leading_icon_lock_badge && text_sec != nullptr) {
-                    const RectF lock_rc = RectF::FromXYWH(
-                        icon_rc.right - 10.5f, icon_rc.bottom - 12.5f, 12.0f, 12.0f);
-                    ctx.brushes->DrawIconGlyph(
-                        ctx.dc, core::FluentIconGlyph::Lock, lock_rc, text_sec, 10.0f);
-                }
-                text_x += 34.0f;
             }
             const float avail_text_w = (std::max)(40.0f, right_ctrl_left - text_x);
             auto* text_dis = row.enabled ? nullptr : ctx.brushes->GetBrush(core::ThemeBrushRole::TextDisabled);
-            auto* row_title_br = row.enabled ? text_pri : (text_dis ? text_dis : text_sec);
+            auto* row_title_br = row.secondary_title
+                ? text_sec
+                : (row.enabled ? text_pri : (text_dis ? text_dis : text_sec));
             auto* row_sub_br = row.enabled ? text_sec : (text_dis ? text_dis : text_sec);
 
             constexpr float kBadgeGapDip = 8.0f;
@@ -19194,6 +19468,7 @@ private:
     bool input_pinyin_expanded_ = false;
     bool input_wubi_expanded_ = false;
     bool update_notes_expanded_ = false;
+    std::array<bool, 3> privacy_cap_expanded_{false, false, false};
 
     // In-app Fluent Color Picker modal state
     float picker_h_ = 206.0f;
@@ -19456,6 +19731,30 @@ bool SettingsDialogWindow::Initialize(const ShellHostContext& ctx) {
                     }
                 }
             });
+
+        privacy_usage_sub_ = ctx_.eventBus->SubscribeScoped<events::PrivacyUsageChangedEvent>(
+            [this](const events::PrivacyUsageChangedEvent&) {
+                if (ctx_.privacyService != nullptr) {
+                    privacy_usage_ = ctx_.privacyService->GetUsageSnapshot();
+                }
+                if (is_visible_ && IsValid() && mode_ == DialogMode::FullSettings &&
+                    active_tab_ == NavTab::Security && root_widget_) {
+                    root_widget_->RebuildRows();
+                }
+            });
+
+        privacy_consent_sub_ = ctx_.eventBus->SubscribeScoped<events::PrivacyConsentChangedEvent>(
+            [this](const events::PrivacyConsentChangedEvent&) {
+                if (privacy_op_busy_) {
+                    return;
+                }
+                if (is_visible_ && IsValid() && mode_ == DialogMode::FullSettings &&
+                    active_tab_ == NavTab::Security) {
+                    RefreshPrivacyConsentAsync();
+                } else {
+                    privacy_consent_loaded_ = false;
+                }
+            });
     }
     return true;
 }
@@ -19467,6 +19766,8 @@ void SettingsDialogWindow::Shutdown() noexcept {
 
     os::OcrModelManager::Instance().SetProgressCallback({});
     wallpaper_thumb_sub_.Reset();
+    privacy_usage_sub_.Reset();
+    privacy_consent_sub_.Reset();
 
     if (alive_token_) {
         alive_token_->alive.store(false, std::memory_order_release);
@@ -19571,9 +19872,6 @@ bool SettingsDialogWindow::OpenInternal(
     if (target_tab.has_value() && *target_tab == NavTab::Launcher) {
         target_tab = NavTab::LiteShell;
     }
-    if (target_tab.has_value() && *target_tab == NavTab::Security && !os::IsDefenderAvailable()) {
-        target_tab = NavTab::Personalization;
-    }
 
     const bool was_visible = is_visible_;
     const bool mode_changed = (mode_ != desired_mode);
@@ -19589,9 +19887,6 @@ bool SettingsDialogWindow::OpenInternal(
     }
     if (active_tab_ == NavTab::Launcher) {
         active_tab_ = NavTab::LiteShell;
-    }
-    if (active_tab_ == NavTab::Security && !os::IsDefenderAvailable()) {
-        active_tab_ = NavTab::Personalization;
     }
     if (mode_ == DialogMode::StandaloneUninstall) {
         keep_user_config_ = false;
@@ -19683,7 +19978,14 @@ bool SettingsDialogWindow::OpenInternal(
         } else if (active_tab_ == NavTab::TimeAndLanguage) {
             RefreshTimeAndInputAsync(false);
         } else if (active_tab_ == NavTab::Security) {
-            if (!defender_status_loaded_ || !IsSnapshotFresh(defender_refreshed_at_, kHeavyServiceTtl)) {
+            if (ctx_.privacyService != nullptr) {
+                privacy_usage_ = ctx_.privacyService->GetUsageSnapshot();
+            }
+            if (!privacy_consent_loaded_ || !IsSnapshotFresh(privacy_refreshed_at_, kDynamicTtl)) {
+                RefreshPrivacyConsentAsync();
+            }
+            if (os::IsDefenderAvailable() &&
+                (!defender_status_loaded_ || !IsSnapshotFresh(defender_refreshed_at_, kHeavyServiceTtl))) {
                 RefreshDefenderStatusAsync();
             }
         } else if (active_tab_ == NavTab::WindowsUpdate) {
@@ -20194,6 +20496,9 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
     defender_busy_label_.shrink_to_fit();
     ++defender_status_seq_;
 
+    privacy_consent_loading_ = false;
+    ++privacy_consent_seq_;
+
     if (wu_cancel_token_) {
         wu_cancel_token_->store(true, std::memory_order_release);
         wu_cancel_token_.reset();
@@ -20313,6 +20618,10 @@ void SettingsDialogWindow::ClearCachedSnapshotsOnShutdown() noexcept {
     defender_admin_ = {};
     defender_status_loaded_ = false;
     defender_prefs_draft_ = {};
+    privacy_consent_ = {};
+    privacy_usage_ = {};
+    privacy_consent_loaded_ = false;
+    privacy_refreshed_at_ = {};
     wu_policy_ = {};
     wu_policy_draft_ = {};
     wu_catalog_ = {};
@@ -25477,6 +25786,193 @@ void SettingsDialogWindow::RefreshRecordingGpusAsync() {
     }
 }
 
+void SettingsDialogWindow::RefreshPrivacyConsentAsync() {
+    privacy_consent_loading_ = true;
+    const uint64_t req_seq = ++privacy_consent_seq_;
+    if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+        std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+        auto* bus = ctx_.eventBus;
+        ctx_.threadPool->SubmitMta([this, weak_alive, bus, req_seq]() {
+            os::PrivacyConsentSnapshot snap = os::PrivacyAccessService::QueryConsentSnapshot();
+            bus->PostCallbackToMainThread(
+                [this, weak_alive, req_seq, snap = std::move(snap)]() mutable {
+                    auto guard = weak_alive.lock();
+                    if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                        req_seq != privacy_consent_seq_) {
+                        return;
+                    }
+                    privacy_consent_ = std::move(snap);
+                    privacy_consent_loaded_ = true;
+                    privacy_consent_loading_ = false;
+                    privacy_refreshed_at_ = std::chrono::steady_clock::now();
+                    if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                        active_tab_ == NavTab::Security && root_widget_) {
+                        root_widget_->RebuildRows();
+                    }
+                });
+        });
+    } else {
+        privacy_consent_ = os::PrivacyAccessService::QueryConsentSnapshot();
+        privacy_consent_loaded_ = true;
+        privacy_consent_loading_ = false;
+        privacy_refreshed_at_ = std::chrono::steady_clock::now();
+    }
+}
+
+void SettingsDialogWindow::SetPrivacySystemGlobalAsync(os::PrivacyCapability cap, bool allow) {
+    if (privacy_op_busy_) {
+        return;
+    }
+    privacy_op_busy_ = true;
+    const uint64_t op_seq = ++privacy_consent_seq_;
+    if (root_widget_ && active_tab_ == NavTab::Security) {
+        root_widget_->RebuildRows();
+    }
+    if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+        std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+        auto* bus = ctx_.eventBus;
+        ctx_.threadPool->SubmitMta([this, weak_alive, bus, op_seq, cap, allow]() {
+            const os::PrivacyOpResult res =
+                os::PrivacyAccessService::SetSystemGlobalConsent(cap, allow);
+            os::PrivacyConsentSnapshot fresh = os::PrivacyAccessService::QueryConsentSnapshot();
+            bus->PostCallbackToMainThread(
+                [this, weak_alive, op_seq, res, fresh = std::move(fresh)]() mutable {
+                    auto guard = weak_alive.lock();
+                    if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    privacy_op_busy_ = false;
+                    if (op_seq == privacy_consent_seq_) {
+                        privacy_consent_ = std::move(fresh);
+                        privacy_consent_loaded_ = true;
+                        privacy_consent_loading_ = false;
+                        privacy_refreshed_at_ = std::chrono::steady_clock::now();
+                    }
+                    if (!res.ok && !res.user_cancelled) {
+                        ShowInlineToast(
+                            InlineToastKind::Warning,
+                            std::wstring(TrZhEn(L"更新设备级隐私权限失败", L"Failed to update device-wide privacy setting")),
+                            2600);
+                    }
+                    if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                        active_tab_ == NavTab::Security && root_widget_) {
+                        root_widget_->RebuildRows();
+                    }
+                });
+        });
+    } else {
+        privacy_op_busy_ = false;
+    }
+}
+
+void SettingsDialogWindow::SetPrivacyNonPackagedAsync(os::PrivacyCapability cap, bool allow) {
+    if (privacy_op_busy_) {
+        return;
+    }
+    privacy_op_busy_ = true;
+    const uint64_t op_seq = ++privacy_consent_seq_;
+    if (root_widget_ && active_tab_ == NavTab::Security) {
+        root_widget_->RebuildRows();
+    }
+    if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+        std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+        auto* bus = ctx_.eventBus;
+        ctx_.threadPool->SubmitMta([this, weak_alive, bus, op_seq, cap, allow]() {
+            const os::PrivacyOpResult res =
+                os::PrivacyAccessService::SetNonPackagedConsent(cap, allow);
+            os::PrivacyConsentSnapshot fresh = os::PrivacyAccessService::QueryConsentSnapshot();
+            if (res.access_denied) {
+                fresh.user_writes_allowed = false;
+            }
+            bus->PostCallbackToMainThread(
+                [this, weak_alive, op_seq, res, fresh = std::move(fresh)]() mutable {
+                    auto guard = weak_alive.lock();
+                    if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    privacy_op_busy_ = false;
+                    if (op_seq == privacy_consent_seq_) {
+                        privacy_consent_ = std::move(fresh);
+                        privacy_consent_loaded_ = true;
+                        privacy_consent_loading_ = false;
+                        privacy_refreshed_at_ = std::chrono::steady_clock::now();
+                    }
+                    if (res.access_denied) {
+                        ShowInlineToast(
+                            InlineToastKind::Warning,
+                            std::wstring(TrZhEn(
+                                L"当前系统版本已锁定桌面应用隐私写入",
+                                L"Desktop app privacy writes are restricted on this Windows build")),
+                            2800);
+                    } else if (!res.ok) {
+                        ShowInlineToast(
+                            InlineToastKind::Warning,
+                            std::wstring(TrZhEn(L"更新桌面应用隐私权限失败", L"Failed to update desktop app privacy setting")),
+                            2400);
+                    }
+                    if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                        active_tab_ == NavTab::Security && root_widget_) {
+                        root_widget_->RebuildRows();
+                    }
+                });
+        });
+    } else {
+        privacy_op_busy_ = false;
+    }
+}
+
+void SettingsDialogWindow::SetPrivacyAppConsentAsync(
+    os::PrivacyCapability cap,
+    std::wstring package_family_name,
+    bool allow) {
+    if (privacy_op_busy_) {
+        return;
+    }
+    privacy_op_busy_ = true;
+    const uint64_t op_seq = ++privacy_consent_seq_;
+    if (root_widget_ && active_tab_ == NavTab::Security) {
+        root_widget_->RebuildRows();
+    }
+    if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
+        std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+        auto* bus = ctx_.eventBus;
+        ctx_.threadPool->SubmitMta([this, weak_alive, bus, op_seq, cap, pfn = std::move(package_family_name), allow]() {
+            const os::PrivacyOpResult res =
+                os::PrivacyAccessService::SetAppConsent(cap, pfn, allow);
+            os::PrivacyConsentSnapshot fresh = os::PrivacyAccessService::QueryConsentSnapshot();
+            if (res.access_denied) {
+                fresh.user_writes_allowed = false;
+            }
+            bus->PostCallbackToMainThread(
+                [this, weak_alive, op_seq, res, fresh = std::move(fresh)]() mutable {
+                    auto guard = weak_alive.lock();
+                    if (!guard || !guard->alive.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    privacy_op_busy_ = false;
+                    if (op_seq == privacy_consent_seq_) {
+                        privacy_consent_ = std::move(fresh);
+                        privacy_consent_loaded_ = true;
+                        privacy_consent_loading_ = false;
+                        privacy_refreshed_at_ = std::chrono::steady_clock::now();
+                    }
+                    if (!res.ok && !res.user_cancelled) {
+                        ShowInlineToast(
+                            InlineToastKind::Warning,
+                            std::wstring(TrZhEn(L"更新应用权限失败", L"Failed to update app permission")),
+                            2400);
+                    }
+                    if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                        active_tab_ == NavTab::Security && root_widget_) {
+                        root_widget_->RebuildRows();
+                    }
+                });
+        });
+    } else {
+        privacy_op_busy_ = false;
+    }
+}
+
 void SettingsDialogWindow::RefreshDefenderStatusAsync() {
     if (!os::IsDefenderAvailable()) {
         return;
@@ -26570,7 +27066,14 @@ void SettingsDialogWindow::SwitchNavTabImmediate(NavTab next_tab) {
     } else if (next_tab == NavTab::TimeAndLanguage) {
         RefreshTimeAndInputAsync(false);
     } else if (next_tab == NavTab::Security) {
-        if (!defender_status_loaded_ || !IsSnapshotFresh(defender_refreshed_at_, kHeavyServiceTtl)) {
+        if (ctx_.privacyService != nullptr) {
+            privacy_usage_ = ctx_.privacyService->GetUsageSnapshot();
+        }
+        if (!privacy_consent_loaded_ || !IsSnapshotFresh(privacy_refreshed_at_, kDynamicTtl)) {
+            RefreshPrivacyConsentAsync();
+        }
+        if (os::IsDefenderAvailable() &&
+            (!defender_status_loaded_ || !IsSnapshotFresh(defender_refreshed_at_, kHeavyServiceTtl))) {
             RefreshDefenderStatusAsync();
         }
     } else if (next_tab == NavTab::WindowsUpdate) {

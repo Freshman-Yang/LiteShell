@@ -224,6 +224,8 @@ enum class FluentIconGlyph : wchar_t {
     KeepAwake          = 0xEC32, // Coffee cup (modern keep-awake glyph)
     Microphone         = 0xE720,
     MicOff             = 0xF781, // Clean single-slash MicOff2 (unified across Quick Settings & Recorder)
+    Camera             = 0xE722, // Win11 Segoe Fluent Icons camera
+    Location           = 0xF8F4, // Custom lightweight D2D vector: modern 45-degree tilted location arrow
     VolumeMixer        = 0xE9E9,
     ThemeContrast      = 0xE7A1,
     Personalize        = 0xE771, // Win11 native Personalize brush icon
@@ -548,7 +550,7 @@ private:
         float icon_size_dip);
 
     static constexpr wchar_t kCustomVectorGlyphFirst = 0xF8F0;
-    static constexpr wchar_t kCustomVectorGlyphLast  = 0xF8F3;
+    static constexpr wchar_t kCustomVectorGlyphLast  = 0xF8F4;
     static constexpr size_t kCustomVectorGlyphCount  =
         static_cast<size_t>(kCustomVectorGlyphLast - kCustomVectorGlyphFirst + 1);
 

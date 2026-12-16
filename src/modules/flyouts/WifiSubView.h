@@ -41,6 +41,7 @@ public:
     inline static constexpr float kExpandedEnterpriseHeightDip = 166.0f;
     inline static constexpr float kExpandedEnterpriseAutoHeightDip = 192.0f;
     inline static constexpr float kErrorRowHeightDip = 20.0f;
+    inline static constexpr float kLocationBannerHeightDip = 32.0f;
     inline static constexpr float kRowGapDip = 6.0f;
     inline static constexpr float kDetailsHeaderCardHeightDip = 56.0f;
     inline static constexpr float kDetailSettingRowHeightDip = 54.0f;
@@ -83,6 +84,8 @@ private:
     [[nodiscard]] RectF GetListViewportRectLocal() const noexcept;
     [[nodiscard]] RectF GetScrollbarTrackRectLocal() const noexcept;
     [[nodiscard]] bool HasHiddenNetworkRow() const noexcept;
+    [[nodiscard]] bool ShowLocationPermissionBanner() const noexcept;
+    [[nodiscard]] float GetLocationBannerOffset() const noexcept;
     [[nodiscard]] size_t GetNetworkListRowCount() const noexcept;
     [[nodiscard]] bool NeedsPasswordInputForEntry(const WifiNetworkEntry& entry) const noexcept;
     [[nodiscard]] bool NeedsEnterpriseCredentialsForEntry(const WifiNetworkEntry& entry) const noexcept;

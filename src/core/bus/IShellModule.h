@@ -21,6 +21,7 @@ class NightLightService;
 class KeepAwakeService;
 class CastService;
 class NotificationListenerService;
+class PrivacyAccessService;
 } // namespace os
 
 namespace core {
@@ -95,6 +96,7 @@ struct ShellHostContext {
     os::KeepAwakeService*                 keepAwakeService{nullptr};
     os::CastService*                      castService{nullptr};
     os::NotificationListenerService*      notificationService{nullptr};
+    os::PrivacyAccessService*             privacyService{nullptr};
     shell_view::DesktopNamespaceModel*    desktopModel{nullptr};
     shell_view::IconExtractionPipeline*   iconPipeline{nullptr};
     shell_view::PinnedItemsManager*       pinnedMgr{nullptr};

@@ -3,6 +3,7 @@
 
 #include "common/I18n.h"
 #include "os/input/InputHookThread.h"
+#include "os/services/AudioEndpointService.h"
 #include "os/services/InputSettingsService.h"
 #include "os/system/PowerAndSession.h"
 #include "os/system/ProcessLauncher.h"
@@ -1923,6 +1924,46 @@ void TaskbarContextMenus::ShowStatusAreaMenu(
                 []() { os::LaunchAdvancedKeySettings(); });
             break;
         }
+
+        case StatusAreaMenuTarget::PrivacyMicrophone: {
+            if (ctx_.audioService != nullptr && ctx_.audioService->HasCaptureEndpoint()) {
+                const bool muted = ctx_.audioService->IsMicMuted();
+                add_item(
+                    muted ? SelectZhEn(L"取消静音麦克风", L"Unmute microphone")
+                          : SelectZhEn(L"静音麦克风", L"Mute microphone"),
+                    muted ? core::FluentIconGlyph::Microphone : core::FluentIconGlyph::MicOff,
+                    [this]() {
+                        if (ctx_.audioService != nullptr) {
+                            (void)ctx_.audioService->ToggleMicMute();
+                            if (ctx_.eventBus != nullptr) {
+                                ctx_.eventBus->Publish(events::SystemStatusChangedEvent{});
+                            }
+                        }
+                    });
+                MenuItemEntry sep{};
+                sep.is_separator = true;
+                items_.push_back(std::move(sep));
+            }
+            add_item(
+                SelectZhEn(L"麦克风隐私设置", L"Microphone privacy settings"),
+                core::FluentIconGlyph::ShieldAdmin,
+                [open_settings_tab]() { open_settings_tab(events::SettingsTargetTab::Security); });
+            break;
+        }
+
+        case StatusAreaMenuTarget::PrivacyCamera:
+            add_item(
+                SelectZhEn(L"摄像头隐私设置", L"Camera privacy settings"),
+                core::FluentIconGlyph::ShieldAdmin,
+                [open_settings_tab]() { open_settings_tab(events::SettingsTargetTab::Security); });
+            break;
+
+        case StatusAreaMenuTarget::PrivacyLocation:
+            add_item(
+                SelectZhEn(L"位置隐私设置", L"Location privacy settings"),
+                core::FluentIconGlyph::ShieldAdmin,
+                [open_settings_tab]() { open_settings_tab(events::SettingsTargetTab::Security); });
+            break;
     }
 
     if (items_.empty()) {

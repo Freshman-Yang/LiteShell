@@ -447,6 +447,10 @@ struct TabletPostureChangedEvent {
     bool isTabletPosture{false};
 };
 
+struct PrivacyUsageChangedEvent {};
+
+struct PrivacyConsentChangedEvent {};
+
 // ----------------------------------------------------------------------------
 // 8. Transient Screen Capture, Screen Recording & Text Extraction (OCR)
 // ----------------------------------------------------------------------------

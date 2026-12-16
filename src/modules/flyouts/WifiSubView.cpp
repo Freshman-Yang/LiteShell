@@ -711,6 +711,17 @@ bool WifiSubView::HasHiddenNetworkRow() const noexcept {
     return snapshot_.wlan_supported && snapshot_.wlan_enabled;
 }
 
+bool WifiSubView::ShowLocationPermissionBanner() const noexcept {
+    return view_mode_ == ViewMode::NetworkList &&
+           snapshot_.wlan_supported &&
+           snapshot_.wlan_enabled &&
+           snapshot_.wifi_location_permission_denied;
+}
+
+float WifiSubView::GetLocationBannerOffset() const noexcept {
+    return ShowLocationPermissionBanner() ? (kLocationBannerHeightDip + kRowGapDip) : 0.0f;
+}
+
 size_t WifiSubView::GetNetworkListRowCount() const noexcept {
     if (!HasHiddenNetworkRow()) {
         return 0;
@@ -926,7 +937,7 @@ float WifiSubView::GetRowHeightForEntry(const WifiNetworkEntry& entry) const noe
 
 RectF WifiSubView::GetNetworkRowRectLocal(size_t index) const noexcept {
     const RectF vp = GetListViewportRectLocal();
-    float cursor_y = vp.top - scroll_offset_y_;
+    float cursor_y = vp.top - scroll_offset_y_ + GetLocationBannerOffset();
     for (size_t i = 0; i < snapshot_.wifi_networks.size(); ++i) {
         const float row_h = GetRowHeightForEntry(snapshot_.wifi_networks[i]);
         if (i == index) {
@@ -1029,7 +1040,7 @@ void WifiSubView::EnsureSelectedRowVisible() noexcept {
         if (!HasHiddenNetworkRow()) {
             return;
         }
-        float content_y = 0.0f;
+        float content_y = GetLocationBannerOffset();
         for (const auto& entry : snapshot_.wifi_networks) {
             const float h = GetRowHeightForEntry(entry);
             if (!hidden_row_selected_ && !selected_ssid_.empty() && entry.ssid == selected_ssid_) {
@@ -1124,7 +1135,7 @@ float WifiSubView::GetTotalListContentHeight() const noexcept {
         if (!HasHiddenNetworkRow()) {
             return 0.0f;
         }
-        float total = 0.0f;
+        float total = GetLocationBannerOffset();
         for (size_t i = 0; i < snapshot_.wifi_networks.size(); ++i) {
             total += GetRowHeightForEntry(snapshot_.wifi_networks[i]) + kRowGapDip;
         }
@@ -1174,7 +1185,7 @@ std::optional<size_t> WifiSubView::HitTestNetworkRow(PointF local_pt) const noex
     if (!vp.Contains(local_pt)) {
         return std::nullopt;
     }
-    float cursor_y = vp.top - scroll_offset_y_;
+    float cursor_y = vp.top - scroll_offset_y_ + GetLocationBannerOffset();
     for (size_t i = 0; i < snapshot_.wifi_networks.size(); ++i) {
         const float row_h = GetRowHeightForEntry(snapshot_.wifi_networks[i]);
         if (local_pt.y >= cursor_y && local_pt.y <= cursor_y + row_h) {
@@ -2122,6 +2133,25 @@ void WifiSubView::PaintNetworkListBody(const PaintContext& ctx, const RectF& vp)
         DWRITE_WORD_WRAPPING_NO_WRAP);
 
     float cursor_y = vp.top - scroll_offset_y_;
+
+    if (ShowLocationPermissionBanner()) {
+        const RectF hint_rc = RectF::FromXYWH(vp.left, cursor_y, vp.Width(), kLocationBannerHeightDip);
+        cursor_y += kLocationBannerHeightDip + kRowGapDip;
+
+        if (hint_rc.bottom >= vp.top - 2.0f && hint_rc.top <= vp.bottom + 2.0f && text_secondary != nullptr) {
+            if (auto hint_l = ctx.brushes->CreateTextLayout(
+                    TrZhEn(L"需要位置权限以扫描 WLAN", L"Location permission required to scan Wi-Fi"),
+                    TextFormatRole::Caption,
+                    hint_rc.Width(),
+                    hint_rc.Height(),
+                    true)) {
+                hint_l->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                ctx.dc->DrawTextLayout(
+                    D2D1::Point2F(hint_rc.left, hint_rc.top), hint_l.Get(), text_secondary);
+            }
+        }
+    }
+
     for (size_t i = 0; i < snapshot_.wifi_networks.size(); ++i) {
         const WifiNetworkEntry& entry = snapshot_.wifi_networks[i];
         const float row_h = GetRowHeightForEntry(entry);
