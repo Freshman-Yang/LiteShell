@@ -460,12 +460,13 @@ bool TaskbarWindow::Initialize(
     ole_drop_target_.Attach(raw_drop_target);
     ::RegisterDragDrop(GetHwnd(), ole_drop_target_.Get());
 
-    // Subscribe to console display power state so minute clock suspends while screen is off.
+    // Subscribe to per-session display power state (works on both local Console and RDP /
+    // Hyper-V Enhanced Session, unlike GUID_CONSOLE_DISPLAY_STATE which reports 0 on remote sessions).
     // OS Energy Saver / Power Saving / Battery % / AC-DC notifications are centrally owned by
     // ThemeManager & ShellHostApp and fanned out via SystemStatusChangedEvent in deterministic order.
     power_notify_handle_ = ::RegisterPowerSettingNotification(
         GetHwnd(),
-        &GUID_CONSOLE_DISPLAY_STATE,
+        &GUID_SESSION_DISPLAY_STATUS,
         DEVICE_NOTIFY_WINDOW_HANDLE);
 
     if (monitor_info_.is_primary && ctx_.inputHook) {
@@ -2148,7 +2149,7 @@ std::optional<LRESULT> TaskbarWindow::HandleMessage(
     } else if (msg == WM_POWERBROADCAST) {
         if (wparam == PBT_POWERSETTINGCHANGE && lparam != 0) {
             const auto* pbs = reinterpret_cast<const POWERBROADCAST_SETTING*>(lparam);
-            if (pbs->PowerSetting == GUID_CONSOLE_DISPLAY_STATE &&
+            if (pbs->PowerSetting == GUID_SESSION_DISPLAY_STATUS &&
                 pbs->DataLength >= sizeof(DWORD)) {
                 const DWORD disp_state = *reinterpret_cast<const DWORD*>(pbs->Data);
                 const bool now_off = (disp_state == 0);

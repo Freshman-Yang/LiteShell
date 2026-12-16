@@ -113,8 +113,7 @@ void WorkspaceThumbnailCompositor::CaptureWorkspaceDesktop(
         cache_.erase(cache_key);
         return;
     }
-    if (render_engine == nullptr || !render_engine->IsInitialized() ||
-        render_engine->IsUsingSoftwareRendering()) {
+    if (render_engine == nullptr || !render_engine->IsInitialized()) {
         return;
     }
     RECT mon_rc{};
@@ -689,11 +688,13 @@ bool WorkspaceThumbnailCompositor::SyncActiveTileLive(const ActiveTileSyncParams
         }
         const int32_t dl = static_cast<int32_t>(std::lround(tile_l_px + static_cast<float>(win_rc.left - work_rc.left) * sx));
         const int32_t dt = static_cast<int32_t>(std::lround(tile_t_px + static_cast<float>(win_rc.top - work_rc.top) * sy));
-        const int32_t dr = static_cast<int32_t>(std::lround(tile_l_px + static_cast<float>(win_rc.right - work_rc.left) * sx));
-        const int32_t db = static_cast<int32_t>(std::lround(tile_t_px + static_cast<float>(win_rc.bottom - work_rc.top) * sy));
-        if (dr <= dl + 1 || db <= dt + 1) {
+        const int32_t dw = static_cast<int32_t>(std::lround(static_cast<float>(win_rc.right - win_rc.left) * sx));
+        const int32_t dh = static_cast<int32_t>(std::lround(static_cast<float>(win_rc.bottom - win_rc.top) * sy));
+        if (dw <= 1 || dh <= 1) {
             continue;
         }
+        const int32_t dr = dl + dw;
+        const int32_t db = dt + dh;
         // Skip if completely outside the tile bounds.
         if (dr <= static_cast<int32_t>(std::floor(tile_l_px)) ||
             dl >= static_cast<int32_t>(std::ceil(tile_r_px)) ||
@@ -714,7 +715,7 @@ bool WorkspaceThumbnailCompositor::SyncActiveTileLive(const ActiveTileSyncParams
     bool same_order = (desired.size() == live_thumbs_.size());
     if (same_order) {
         for (size_t i = 0; i < desired.size(); ++i) {
-            if (desired[i].hwnd != live_thumbs_[i].hwnd || live_thumbs_[i].thumb == nullptr) {
+            if (desired[i].hwnd != live_thumbs_[i].hwnd) {
                 same_order = false;
                 break;
             }
@@ -723,20 +724,32 @@ bool WorkspaceThumbnailCompositor::SyncActiveTileLive(const ActiveTileSyncParams
 
     if (same_order) {
         for (size_t i = 0; i < desired.size(); ++i) {
-            if (!RectEqualsPx(desired[i].dest_px, live_thumbs_[i].last_dest_px)) {
-                DWM_THUMBNAIL_PROPERTIES props{};
-                props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE |
-                                DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
-                props.rcDestination = desired[i].dest_px;
-                props.fVisible = TRUE;
-                props.opacity = 255;
-                props.fSourceClientAreaOnly = FALSE;
-                const HRESULT hr_upd = ::DwmUpdateThumbnailProperties(live_thumbs_[i].thumb, &props);
-                if (FAILED(hr_upd)) {
+            const RECT& want = desired[i].dest_px;
+            const RECT& prev = live_thumbs_[i].last_dest_px;
+            if (live_thumbs_[i].thumb == nullptr) {
+                // Tombstone for an un-capturable window (e.g. elevated/protected); keep slot
+                // matched so healthy sibling thumbnails are not torn down every paint.
+                live_thumbs_[i].last_dest_px = want;
+                continue;
+            }
+            if (!RectEqualsPx(want, prev)) {
+                const int32_t want_w = want.right - want.left;
+                const int32_t want_h = want.bottom - want.top;
+                const int32_t prev_w = prev.right - prev.left;
+                const int32_t prev_h = prev.bottom - prev.top;
+                if (want_w != prev_w || want_h != prev_h || !live_thumbs_[i].visual) {
+                    // Shared thumbnail handles reject DwmUpdateThumbnailProperties (E_INVALIDARG);
+                    // recreate only when dimensions actually change.
                     same_order = false;
                     break;
                 }
-                live_thumbs_[i].last_dest_px = desired[i].dest_px;
+                const HRESULT hr_ox = live_thumbs_[i].visual->SetOffsetX(static_cast<float>(want.left));
+                const HRESULT hr_oy = live_thumbs_[i].visual->SetOffsetY(static_cast<float>(want.top));
+                if (FAILED(hr_ox) || FAILED(hr_oy)) {
+                    same_order = false;
+                    break;
+                }
+                live_thumbs_[i].last_dest_px = want;
                 need_commit = true;
             }
         }
@@ -748,10 +761,15 @@ bool WorkspaceThumbnailCompositor::SyncActiveTileLive(const ActiveTileSyncParams
         IDCompositionVisual* prev_visual = nullptr;
         size_t created_count = 0;
         for (const auto& item : desired) {
+            const int32_t dest_w = item.dest_px.right - item.dest_px.left;
+            const int32_t dest_h = item.dest_px.bottom - item.dest_px.top;
+            // DwmpCreateSharedThumbnailVisual strictly enforces rcDestination.left == 0 &&
+            // rcDestination.top == 0 (returning E_INVALIDARG otherwise); placement is controlled
+            // via IDCompositionVisual::SetOffsetX/Y.
             DWM_THUMBNAIL_PROPERTIES props{};
             props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE |
                             DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
-            props.rcDestination = item.dest_px;
+            props.rcDestination = RECT{0, 0, dest_w, dest_h};
             props.fVisible = TRUE;
             props.opacity = 255;
             props.fSourceClientAreaOnly = FALSE;
@@ -767,10 +785,16 @@ bool WorkspaceThumbnailCompositor::SyncActiveTileLive(const ActiveTileSyncParams
                 reinterpret_cast<VOID**>(tv.GetAddressOf()),
                 &tid);
             if (SUCCEEDED(hr) && tv && tid != nullptr) {
-                const HRESULT hr_add = thumb_container_vis_->AddVisual(
-                    tv.Get(),
-                    prev_visual != nullptr ? TRUE : FALSE,
-                    prev_visual);
+                HRESULT hr_add = tv->SetOffsetX(static_cast<float>(item.dest_px.left));
+                if (SUCCEEDED(hr_add)) {
+                    hr_add = tv->SetOffsetY(static_cast<float>(item.dest_px.top));
+                }
+                if (SUCCEEDED(hr_add)) {
+                    hr_add = thumb_container_vis_->AddVisual(
+                        tv.Get(),
+                        prev_visual != nullptr ? TRUE : FALSE,
+                        prev_visual);
+                }
                 if (SUCCEEDED(hr_add)) {
                     prev_visual = tv.Get();
                     live_thumbs_.push_back(LiveWindowThumb{
@@ -781,11 +805,22 @@ bool WorkspaceThumbnailCompositor::SyncActiveTileLive(const ActiveTileSyncParams
                     ++created_count;
                 } else {
                     (void)::DwmUnregisterThumbnail(tid);
+                    live_thumbs_.push_back(LiveWindowThumb{
+                        item.hwnd,
+                        nullptr,
+                        nullptr,
+                        item.dest_px});
                 }
             } else if (hr == E_NOTIMPL || hr == E_NOINTERFACE) {
                 shared_thumb_api_failed_ = true;
                 ReleaseLiveVisuals(params.render_engine, true);
                 return false;
+            } else {
+                live_thumbs_.push_back(LiveWindowThumb{
+                    item.hwnd,
+                    nullptr,
+                    nullptr,
+                    item.dest_px});
             }
         }
         if (created_count == 0) {
@@ -857,6 +892,8 @@ void WorkspaceThumbnailCompositor::PaintActiveTileOverlay(
         if (FAILED(hr) || !new_surf) {
             if (core::RenderEngine::IsDeviceLostHResult(hr)) {
                 (void)render_engine->HandleDeviceLost(hr, bound_device_gen_);
+            } else {
+                FlushPendingCommit(render_engine);
             }
             return;
         }
@@ -904,6 +941,8 @@ void WorkspaceThumbnailCompositor::PaintActiveTileOverlay(
             const HRESULT fail_hr = FAILED(begin_hr) ? begin_hr : end_hr;
             if (core::RenderEngine::IsDeviceLostHResult(fail_hr)) {
                 (void)render_engine->HandleDeviceLost(fail_hr, bound_device_gen_);
+            } else {
+                FlushPendingCommit(render_engine);
             }
             return;
         }
