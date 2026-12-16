@@ -24,6 +24,8 @@
 #include "UsbEjectController.h"
 #include "WindowTracker.h"
 
+#include <mutex>
+
 namespace liteshell::modules {
 
 namespace {
@@ -210,33 +212,60 @@ public:
             suppress_overview_groups_refresh_ = true;
             window_tracker_.RefreshForWorkspaceChange();
             suppress_overview_groups_refresh_ = false;
+            workspace_overview_.PruneWorkspaceThumbnails();
             workspace_overview_.OnWorkspaceStateChanged();
         });
         workspace_manager_.SetBeforeLeaveWorkspaceCallback(
-            [this](uint32_t /*leaving_ws_id*/, const std::vector<HWND>& hwnds_to_hide) {
+            [this](uint32_t leaving_ws_id, const std::vector<HWND>& hwnds_to_hide) {
                 if (shutting_down_) {
                     return;
                 }
-                // Trigger non-blocking pre-hide snapshots for uncached visible windows (capped at 4
-                // per switch so switching stays snappy, falling back to refreshing the MRU window).
-                size_t captured = 0;
-                HWND fallback_top = nullptr;
-                for (HWND h : hwnds_to_hide) {
-                    if (h != nullptr && ::IsWindow(h) && ::IsWindowVisible(h) && !::IsIconic(h)) {
-                        if (fallback_top == nullptr) {
-                            fallback_top = h;
-                        }
-                        if (!thumbnail_peek_flyout_.HasCachedSnapshot(h)) {
-                            thumbnail_peek_flyout_.CapturePreMinimizeSnapshot(h, /*force_refresh=*/true);
-                            if (++captured >= 4) {
-                                break;
+                // Capture a pure-GPU 352x198 desktop thumbnail for the leaving workspace before
+                // its windows are parked hidden (skipped when switching from inside Win+Tab,
+                // where Show() already captured the clean pre-overlay desktop).
+                if (!workspace_overview_.ShouldSuppressLeaveCapture()) {
+                    workspace_overview_.CaptureWorkspaceDesktopThumbnail(leaving_ws_id, nullptr);
+                }
+                // Capture Tier-2 snapshots synchronously (parallel off-UI-thread, <= 70ms budget)
+                // for uncached visible windows BEFORE SwitchToWorkspace parks them with SWP_HIDEWINDOW
+                // (prevents the async-worker vs SWP_HIDEWINDOW race that left inactive desktop cards
+                // on Tier-3 icon fallback; already-warmed windows cost 0 ms).
+                thumbnail_peek_flyout_.CaptureSnapshotsBeforeHideSync(hwnds_to_hide, 70u);
+            });
+        launch_cb_bridge_ = std::make_shared<LaunchCallbackBridge>();
+        launch_cb_bridge_->bus = ctx_.eventBus;
+        launch_cb_bridge_->owner = this;
+        auto launch_bridge = launch_cb_bridge_;
+        os::ShellHooks::SetUserLaunchCompletedCallback(
+            [launch_bridge = std::move(launch_bridge)](
+                uint64_t token,
+                uint32_t child_pid,
+                std::wstring resolved_exe_path,
+                std::wstring aumid) {
+                std::scoped_lock lock(launch_bridge->mutex);
+                if (!launch_bridge->alive || !launch_bridge->bus || !launch_bridge->owner) {
+                    return;
+                }
+                launch_bridge->bus->PostCallbackToMainThread(
+                    [launch_bridge,
+                     token,
+                     child_pid,
+                     exe = std::move(resolved_exe_path),
+                     aumid = std::move(aumid)]() mutable {
+                        TaskbarModule* self = nullptr;
+                        {
+                            std::scoped_lock inner_lock(launch_bridge->mutex);
+                            if (!launch_bridge->alive || !launch_bridge->owner) {
+                                return;
                             }
+                            self = launch_bridge->owner;
                         }
-                    }
-                }
-                if (captured == 0 && fallback_top != nullptr) {
-                    thumbnail_peek_flyout_.CapturePreMinimizeSnapshot(fallback_top, /*force_refresh=*/true);
-                }
+                        if (self->shutting_down_) {
+                            return;
+                        }
+                        self->workspace_manager_.OnUserAppLaunched(
+                            token, child_pid, std::move(exe), std::move(aumid));
+                    });
             });
 
         SubscribeEvents();
@@ -290,6 +319,18 @@ public:
 
         window_tracker_.RefreshAllWindows();
         started_ = true;
+
+        // Warm Tier-2 snapshots asynchronously in the background for currently visible active
+        // workspace windows so switching desktops right after startup/restart has instant
+        // previews with zero UI-thread stall.
+        const uint32_t initial_ws = workspace_manager_.GetActiveWorkspaceId();
+        for (const auto& inst : window_tracker_.GetWindowsForWorkspace(initial_ws)) {
+            if (inst.hwnd != nullptr && !inst.is_minimized &&
+                ::IsWindow(inst.hwnd) && ::IsWindowVisible(inst.hwnd) && !::IsIconic(inst.hwnd) &&
+                core::SwapChainSurface::FindByHwnd(inst.hwnd) == nullptr) {
+                thumbnail_peek_flyout_.CapturePreMinimizeSnapshot(inst.hwnd, /*force_refresh=*/false);
+            }
+        }
 
         // Restore live tray entries from a polite Host restart (e.g. Ctrl+Alt+Shift+R)
         // BEFORE broadcasting TaskbarCreated so non-TaskbarCreated apps (like NeatDM) survive.
@@ -457,6 +498,14 @@ public:
         primary_taskbar_ = nullptr;
 
         window_tracker_.SetWorkspaceManager(nullptr);
+        os::ShellHooks::SetUserLaunchCompletedCallback(nullptr);
+        if (launch_cb_bridge_) {
+            std::scoped_lock lock(launch_cb_bridge_->mutex);
+            launch_cb_bridge_->alive = false;
+            launch_cb_bridge_->bus = nullptr;
+            launch_cb_bridge_->owner = nullptr;
+        }
+        launch_cb_bridge_.reset();
         workspace_manager_.Shutdown(prepared_for_restart_);
         window_tracker_.Shutdown();
         overflow_hovered_ = false;
@@ -1330,6 +1379,10 @@ private:
                         }
                         return;
                     }
+                    const HWND prev_active =
+                        (ev.type == os::ShellWindowEventType::WindowActivated)
+                            ? window_tracker_.GetActiveWindow()
+                            : nullptr;
                     window_tracker_.HandleShellWindowEvent(ev);
                     // Transition-only snapshot policy for in-process SwapChainSurface windows:
                     // avoid synchronous UI-thread GPU readback on focus/move/restore events
@@ -1351,6 +1404,18 @@ private:
                             !workspace_manager_.IsWindowProtectedFromEviction(ev.hwnd)) {
                             thumbnail_peek_flyout_.RemoveCachedSnapshot(ev.hwnd);
                         }
+                    }
+                    // Also refresh the previously active external window when focus leaves it so
+                    // apps whose first-activation capture was rejected as a blank pre-paint frame
+                    // (e.g. Chrome/Electron) get a real rendered Tier-2 snapshot once used.
+                    if (prev_active != nullptr && prev_active != ev.hwnd &&
+                        ::IsWindow(prev_active) && ::IsWindowVisible(prev_active) &&
+                        !::IsIconic(prev_active) &&
+                        core::SwapChainSurface::FindByHwnd(prev_active) == nullptr &&
+                        window_tracker_.FindWindow(prev_active) != nullptr &&
+                        thumbnail_peek_flyout_.IsSnapshotMissingOrStale(prev_active, 5000ULL)) {
+                        thumbnail_peek_flyout_.CapturePreMinimizeSnapshot(
+                            prev_active, /*force_refresh=*/false);
                     }
                     tray_overflow_flyout_.OnShellWindowEvent(ev);
                     OnShellWindowEventForTraySession(ev);
@@ -1743,6 +1808,14 @@ private:
     bool tray_yield_mouse_was_down_ = false;
     taskbar::WorkspaceManager workspace_manager_;
     taskbar::WindowTracker window_tracker_;
+
+    struct LaunchCallbackBridge {
+        std::mutex mutex;
+        bool alive = true;
+        EventBus* bus = nullptr;
+        TaskbarModule* owner = nullptr;
+    };
+    std::shared_ptr<LaunchCallbackBridge> launch_cb_bridge_;
 
     std::unordered_map<HMONITOR, std::unique_ptr<taskbar::TaskbarWindow>> taskbar_windows_;
     taskbar::TaskbarWindow* primary_taskbar_ = nullptr;

@@ -94,6 +94,7 @@ void WorkspaceOverviewWindow::Shutdown() noexcept {
     wallpaper_bg_w_ = 0;
     wallpaper_bg_h_ = 0;
     wallpaper_thumb_key_.clear();
+    ws_thumb_compositor_.Shutdown(ctx_.renderEngine);
     surface_.Shutdown();
     Destroy();
     window_tracker_ = nullptr;
@@ -147,6 +148,8 @@ void WorkspaceOverviewWindow::OnDeviceLostRecovered() {
     icon_cache_.Clear();
     wallpaper_thumb_bitmap_.Reset();
     wallpaper_bg_bitmap_.Reset();
+    ws_thumb_compositor_.ReleaseLiveVisuals(ctx_.renderEngine, false);
+    ws_thumb_compositor_.ClearAllCachedThumbnails();
     if (is_open_) {
         if (surface_.IsValid()) {
             (void)surface_.RecreateSurfaceResources();
@@ -168,7 +171,347 @@ void WorkspaceOverviewWindow::TrimResources() noexcept {
         wallpaper_thumb_bitmap_.Reset();
         wallpaper_bg_bitmap_.Reset();
         UnregisterAllDwmThumbnails();
+        ws_thumb_compositor_.ReleaseLiveVisuals(ctx_.renderEngine, false);
         surface_.SuspendSurfaceResources();
+    }
+}
+
+void WorkspaceOverviewWindow::CaptureWorkspaceDesktopThumbnail(
+    uint32_t workspace_id,
+    HMONITOR preferred_monitor) {
+    if (workspace_id == 0 || ctx_.renderEngine == nullptr) {
+        return;
+    }
+    const HMONITOR mon = ResolveTargetMonitor(preferred_monitor);
+    const bool has_non_min = HasNonMinimizedWindowOnWorkspace(workspace_id, mon);
+    ws_thumb_compositor_.CaptureWorkspaceDesktop(
+        ctx_.renderEngine,
+        workspace_id,
+        mon,
+        has_non_min);
+}
+
+void WorkspaceOverviewWindow::PruneWorkspaceThumbnails() noexcept {
+    if (workspace_manager_ != nullptr) {
+        ws_thumb_compositor_.PruneWorkspaceCache(workspace_manager_->GetWorkspaces());
+    }
+}
+
+bool WorkspaceOverviewWindow::HasNonMinimizedWindowOnWorkspace(
+    uint32_t workspace_id,
+    HMONITOR monitor) const noexcept {
+    if (window_tracker_ == nullptr || workspace_id == 0) {
+        return false;
+    }
+    RECT work_rc{};
+    bool has_work_rc = false;
+    if (monitor != nullptr) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (::GetMonitorInfoW(monitor, &mi) != FALSE) {
+            work_rc = mi.rcWork;
+            if ((work_rc.right - work_rc.left) <= 32 || (work_rc.bottom - work_rc.top) <= 32) {
+                work_rc = mi.rcMonitor;
+            }
+            has_work_rc = true;
+        }
+    }
+
+    const HWND self_hwnd = IsValid() ? GetHwnd() : nullptr;
+    const auto instances = window_tracker_->GetWindowsForWorkspace(workspace_id);
+    for (const auto& inst : instances) {
+        if (inst.hwnd == nullptr || inst.hwnd == self_hwnd || !::IsWindow(inst.hwnd)) {
+            continue;
+        }
+        if (inst.is_minimized || ::IsIconic(inst.hwnd) != FALSE) {
+            continue;
+        }
+        if (has_work_rc) {
+            RECT win_rc{};
+            if (FAILED(::DwmGetWindowAttribute(
+                    inst.hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    &win_rc,
+                    sizeof(win_rc))) ||
+                (win_rc.right - win_rc.left) <= 0 || (win_rc.bottom - win_rc.top) <= 0) {
+                if (::GetWindowRect(inst.hwnd, &win_rc) == FALSE) {
+                    continue;
+                }
+            }
+            RECT inter{};
+            if (::IntersectRect(&inter, &win_rc, &work_rc) == FALSE) {
+                continue;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+std::vector<HWND> WorkspaceOverviewWindow::CollectActiveWorkspaceWindowsBottomToTop(
+    HMONITOR monitor) const {
+    std::vector<HWND> result;
+    if (window_tracker_ == nullptr || workspace_manager_ == nullptr) {
+        return result;
+    }
+    RECT work_rc{};
+    bool has_work_rc = false;
+    if (monitor != nullptr) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (::GetMonitorInfoW(monitor, &mi) != FALSE) {
+            work_rc = mi.rcWork;
+            if ((work_rc.right - work_rc.left) <= 32 || (work_rc.bottom - work_rc.top) <= 32) {
+                work_rc = mi.rcMonitor;
+            }
+            has_work_rc = true;
+        }
+    }
+
+    const HWND self_hwnd = IsValid() ? GetHwnd() : nullptr;
+    const uint32_t active_ws = workspace_manager_->GetActiveWorkspaceId();
+    const auto instances = window_tracker_->GetWindowsForWorkspace(active_ws);
+    std::unordered_set<HWND> eligible;
+    eligible.reserve(instances.size());
+
+    for (const auto& inst : instances) {
+        if (inst.hwnd == nullptr || inst.hwnd == self_hwnd || !::IsWindow(inst.hwnd)) {
+            continue;
+        }
+        if (inst.is_minimized || ::IsIconic(inst.hwnd) != FALSE ||
+            ::IsWindowVisible(inst.hwnd) == FALSE || os::ShellHooks::IsWindowCloaked(inst.hwnd)) {
+            continue;
+        }
+        if (has_work_rc) {
+            RECT frame_rc{};
+            if (FAILED(::DwmGetWindowAttribute(
+                    inst.hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    &frame_rc,
+                    sizeof(frame_rc))) ||
+                (frame_rc.right - frame_rc.left) <= 0 || (frame_rc.bottom - frame_rc.top) <= 0) {
+                if (::GetWindowRect(inst.hwnd, &frame_rc) == FALSE) {
+                    continue;
+                }
+            }
+            RECT inter{};
+            if (::IntersectRect(&inter, &frame_rc, &work_rc) == FALSE) {
+                continue;
+            }
+        }
+        eligible.insert(inst.hwnd);
+    }
+
+    if (eligible.empty()) {
+        return result;
+    }
+
+    struct EnumCtx {
+        const std::unordered_set<HWND>* eligible = nullptr;
+        std::vector<HWND> top_to_bottom;
+    } ectx{&eligible, {}};
+    ectx.top_to_bottom.reserve(eligible.size());
+
+    ::EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<EnumCtx*>(lp);
+            if (c->eligible->find(hwnd) != c->eligible->end()) {
+                c->top_to_bottom.push_back(hwnd);
+                if (c->top_to_bottom.size() >= c->eligible->size()) {
+                    return FALSE;
+                }
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ectx));
+
+    // Reverse top-to-bottom Z-order into bottom-to-top painter order.
+    result.assign(ectx.top_to_bottom.rbegin(), ectx.top_to_bottom.rend());
+    return result;
+}
+
+void WorkspaceOverviewWindow::SyncActiveWorkspaceLiveTile() {
+    if (!is_open_ || !IsValid() || workspace_manager_ == nullptr || !surface_.IsValid()) {
+        ws_thumb_compositor_.ReleaseLiveVisuals(ctx_.renderEngine, true);
+        return;
+    }
+
+    const WorkspaceTile* active_tile = nullptr;
+    for (const auto& tile : ws_tiles_) {
+        if (!tile.is_new_button && tile.is_active) {
+            active_tile = &tile;
+            break;
+        }
+    }
+    if (active_tile == nullptr) {
+        ws_thumb_compositor_.ReleaseLiveVisuals(ctx_.renderEngine, true);
+        return;
+    }
+
+    const uint32_t active_ws_id = workspace_manager_->GetActiveWorkspaceId();
+    if (is_dragging_card_) {
+        ws_thumb_compositor_.ReleaseLiveVisuals(ctx_.renderEngine, true);
+        return;
+    }
+
+    auto ordered = CollectActiveWorkspaceWindowsBottomToTop(target_monitor_);
+    if (ordered.empty()) {
+        ws_thumb_compositor_.ClearWorkspaceCache(active_ws_id, target_monitor_);
+        ws_thumb_compositor_.ReleaseLiveVisuals(ctx_.renderEngine, true);
+        return;
+    }
+
+    const uint32_t surface_dpi = (surface_.GetDpi() >= 96) ? surface_.GetDpi() : 96u;
+    WorkspaceThumbnailCompositor::ActiveTileSyncParams params{};
+    params.dest_hwnd = GetHwnd();
+    params.render_engine = ctx_.renderEngine;
+    params.surface = &surface_;
+    params.target_monitor = target_monitor_;
+    params.dpi = surface_dpi;
+    params.scale = static_cast<float>(surface_dpi) / 96.0f;
+    params.tile_rect_dip = active_tile->tile_rect_dip;
+    params.corner_radius_dip = 8.0f;
+    params.has_viewport_clip = ws_strip_overflow_;
+    params.viewport_clip_dip = ws_strip_viewport_dip_;
+    params.ordered_windows_bottom_to_top = std::move(ordered);
+    params.allow_live = true;
+
+    (void)ws_thumb_compositor_.SyncActiveTileLive(params);
+}
+
+void WorkspaceOverviewWindow::PaintActiveWorkspaceTileOverlay(
+    size_t tile_index,
+    bool can_close_ws,
+    bool is_dark) {
+    if (!ws_thumb_compositor_.IsLiveActive() || tile_index >= ws_tiles_.size() ||
+        !ctx_.brushFontCache || !ctx_.renderEngine) {
+        ws_thumb_compositor_.FlushPendingCommit(ctx_.renderEngine);
+        return;
+    }
+    const WorkspaceTile& tile = ws_tiles_[tile_index];
+    const bool is_hovered = hovered_ws_tile_index_.has_value() && (*hovered_ws_tile_index_ == tile_index);
+    const bool close_hot = can_close_ws && is_hovered && hovered_ws_tile_close_;
+    const uint32_t dpi = (surface_.GetDpi() >= 96) ? surface_.GetDpi() : 96u;
+
+    // Pre-fetch theme colors outside AcquireDeviceLock (pure color values, zero GPU lock).
+    const ColorRgba accent_col = ctx_.brushFontCache->GetBrushColor(core::ThemeBrushRole::Accent);
+    const ColorRgba danger_col = ctx_.brushFontCache->GetBrushColor(core::ThemeBrushRole::Danger);
+
+    auto hash_combine = [](uint64_t& h, uint64_t v) noexcept {
+        h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+    };
+    uint64_t state_hash = 0x575354494C454F56ULL;
+    hash_combine(state_hash, static_cast<uint64_t>(std::lround(tile.tile_rect_dip.left * 10.0f)));
+    hash_combine(state_hash, static_cast<uint64_t>(std::lround(tile.tile_rect_dip.top * 10.0f)));
+    hash_combine(state_hash, static_cast<uint64_t>(std::lround(tile.tile_rect_dip.Width() * 10.0f)));
+    hash_combine(state_hash, static_cast<uint64_t>(std::lround(tile.tile_rect_dip.Height() * 10.0f)));
+    hash_combine(state_hash, (is_hovered ? 1ULL : 0ULL) |
+                             (tile.is_active ? 4ULL : 0ULL) |
+                             (tile.is_previewed ? 8ULL : 0ULL) |
+                             (can_close_ws ? 16ULL : 0ULL) |
+                             (close_hot ? 32ULL : 0ULL) |
+                             (is_dark ? 64ULL : 0ULL));
+    hash_combine(state_hash, static_cast<uint64_t>(dpi));
+    hash_combine(state_hash,
+        (static_cast<uint64_t>(std::lround(accent_col.r * 255.0f)) << 24) |
+        (static_cast<uint64_t>(std::lround(accent_col.g * 255.0f)) << 16) |
+        (static_cast<uint64_t>(std::lround(accent_col.b * 255.0f)) << 8) |
+        static_cast<uint64_t>(std::lround(accent_col.a * 255.0f)));
+
+    // Pre-create DWrite text layout outside the DComp surface BeginDraw lock.
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> close_icon_layout;
+    if (can_close_ws && is_hovered && !tile.close_btn_rect_dip.IsEmpty()) {
+        if (IDWriteTextFormat* icon_fmt = ctx_.brushFontCache->GetOrCreateIconFormat(9.5f)) {
+            const wchar_t cancel_glyph[2] = {
+                static_cast<wchar_t>(core::FluentIconGlyph::Cancel),
+                L'\0'};
+            close_icon_layout = ctx_.brushFontCache->GetOrCreateTextLayout(
+                std::wstring_view(cancel_glyph, 1),
+                icon_fmt,
+                tile.close_btn_rect_dip.Width(),
+                tile.close_btn_rect_dip.Height(),
+                false);
+        }
+    }
+
+    const D2D1_RECT_F tile_d2d = D2D1::RectF(
+        tile.tile_rect_dip.left,
+        tile.tile_rect_dip.top,
+        tile.tile_rect_dip.right,
+        tile.tile_rect_dip.bottom);
+    const D2D1_ROUNDED_RECT tile_rr = D2D1::RoundedRect(tile_d2d, 8.0f, 8.0f);
+
+    ws_thumb_compositor_.PaintActiveTileOverlay(
+        ctx_.renderEngine,
+        dpi,
+        tile.tile_rect_dip,
+        state_hash,
+        [&](ID2D1DeviceContext* dc) {
+            auto make_brush = [&](const ColorRgba& c) {
+                Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br;
+                (void)dc->CreateSolidColorBrush(D2D1::ColorF(c.r, c.g, c.b, c.a), &br);
+                return br;
+            };
+
+            if (is_hovered) {
+                if (auto hover_br = make_brush(ColorRgba{1.0f, 1.0f, 1.0f, 0.10f})) {
+                    dc->FillRoundedRectangle(tile_rr, hover_br.Get());
+                }
+            }
+
+            if (tile.is_active || tile.is_previewed) {
+                const D2D1_ROUNDED_RECT ring_rr = D2D1::RoundedRect(
+                    D2D1::RectF(
+                        tile_d2d.left - 1.0f,
+                        tile_d2d.top - 1.0f,
+                        tile_d2d.right + 1.0f,
+                        tile_d2d.bottom + 1.0f),
+                    9.0f,
+                    9.0f);
+                if (auto acc_br = make_brush(accent_col)) {
+                    dc->DrawRoundedRectangle(
+                        ring_rr,
+                        acc_br.Get(),
+                        tile.is_active ? 2.25f : 1.5f);
+                }
+            }
+
+            if (can_close_ws && is_hovered) {
+                const D2D1_ROUNDED_RECT close_rr = D2D1::RoundedRect(
+                    D2D1::RectF(
+                        tile.close_btn_rect_dip.left,
+                        tile.close_btn_rect_dip.top,
+                        tile.close_btn_rect_dip.right,
+                        tile.close_btn_rect_dip.bottom),
+                    5.0f,
+                    5.0f);
+                if (auto fill_br = make_brush(close_hot ? danger_col : ColorRgba{0.10f, 0.11f, 0.13f, 0.78f})) {
+                    dc->FillRoundedRectangle(close_rr, fill_br.Get());
+                }
+                if (close_icon_layout) {
+                    if (auto white_br = make_brush(ColorRgba{1.0f, 1.0f, 1.0f, 1.0f})) {
+                        dc->DrawTextLayout(
+                            D2D1::Point2F(tile.close_btn_rect_dip.left, tile.close_btn_rect_dip.top),
+                            close_icon_layout.Get(),
+                            white_br.Get(),
+                            D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    }
+                }
+            }
+        });
+}
+
+void WorkspaceOverviewWindow::SwitchToWorkspaceFromOverview(uint32_t target_ws_id) {
+    struct ScopedSuppress {
+        bool& flag;
+        explicit ScopedSuppress(bool& f) noexcept : flag(f) { flag = true; }
+        ~ScopedSuppress() noexcept { flag = false; }
+    } suppress_guard(suppress_leave_capture_);
+
+    Dismiss();
+    if (workspace_manager_ != nullptr &&
+        target_ws_id != workspace_manager_->GetActiveWorkspaceId()) {
+        (void)workspace_manager_->SwitchToWorkspace(target_ws_id, false);
     }
 }
 
@@ -292,6 +635,11 @@ void WorkspaceOverviewWindow::Show(HMONITOR anchor_monitor) {
     } showing_guard(is_showing_);
 
     target_monitor_ = ResolveTargetMonitor(anchor_monitor);
+    if (!is_open_) {
+        // Capture a clean 352x198 GPU thumbnail of the active workspace BEFORE showing the
+        // fullscreen Win+Tab overlay (reused if the user switches away from inside Win+Tab).
+        CaptureWorkspaceDesktopThumbnail(workspace_manager_->GetActiveWorkspaceId(), target_monitor_);
+    }
     uint32_t dpi = 96;
     target_bounds_px_ = ResolveOverviewBoundsPx(target_monitor_, dpi);
 
@@ -347,6 +695,21 @@ void WorkspaceOverviewWindow::Show(HMONITOR anchor_monitor) {
     EnsureWallpaperThumbLoaded();
     RebuildDataAndLayout();
     EnsureWorkspaceTileVisible(preview_workspace_id_);
+
+    // Warm Tier-2 window snapshots asynchronously in the background while active-workspace
+    // windows are still visible behind Win+Tab so switching to another desktop never drops
+    // those cards to icon-only fallback.
+    if (thumbnail_peek_flyout_ != nullptr) {
+        for (const auto& card : cards_) {
+            const HWND h = card.instance.hwnd;
+            if (h != nullptr && !card.instance.is_minimized &&
+                ::IsWindow(h) && ::IsWindowVisible(h) && !::IsIconic(h) &&
+                core::SwapChainSurface::FindByHwnd(h) == nullptr &&
+                thumbnail_peek_flyout_->IsSnapshotMissingOrStale(h, 5000ULL)) {
+                thumbnail_peek_flyout_->CapturePreMinimizeSnapshot(h, /*force_refresh=*/false);
+            }
+        }
+    }
 
     // Register DWM live thumbnails and commit the first complete DComp frame BEFORE revealing
     // the window so DWM displays the blurred wallpaper + desktop strip on Frame 0 with zero flash.
@@ -411,6 +774,7 @@ void WorkspaceOverviewWindow::Dismiss() noexcept {
     }
 
     UnregisterAllDwmThumbnails();
+    ws_thumb_compositor_.ReleaseLiveVisuals(ctx_.renderEngine, true);
     cards_.clear();
     rows_.clear();
     top_visible_row_ = 0;
@@ -819,7 +1183,6 @@ void WorkspaceOverviewWindow::ComputeWorkspaceStripLayout() {
         WorkspaceTile tile{};
         tile.workspace_id = ws.id;
         tile.name = ws.name;
-        tile.window_count = workspace_manager_->CountWindowsOnWorkspace(ws.id);
         tile.is_new_button = false;
         tile.is_active = (ws.id == active_id);
         tile.is_previewed = (ws.id == preview_workspace_id_);
@@ -1109,9 +1472,11 @@ void WorkspaceOverviewWindow::SyncVisibleDwmThumbnails() {
         return;
     }
 
-    const bool can_use_live_dwm =
-        (preview_workspace_id_ == workspace_manager_->GetActiveWorkspaceId()) &&
-        !is_dragging_card_;
+    // Allow Tier-1 live DWM thumbnails for any card whose source window is still visible and
+    // not parked hidden via SWP_HIDEWINDOW (this includes active-workspace windows, pinned/sticky
+    // windows, AND minimized windows on inactive workspaces whose hibernated DWM live surface
+    // WorkspaceManager intentionally preserves).
+    const bool can_use_live_dwm = !is_dragging_card_;
     const float scale = (std::max)(0.5f, surface_.GetScaleFactor());
 
     for (size_t i = 0; i < cards_.size(); ++i) {
@@ -1131,6 +1496,7 @@ void WorkspaceOverviewWindow::SyncVisibleDwmThumbnails() {
 
         if (!can_use_live_dwm || !preview_in_viewport || card.dwm_known_invalid ||
             card.instance.hwnd == nullptr || !::IsWindow(card.instance.hwnd) ||
+            workspace_manager_->IsWindowParkedHidden(card.instance.hwnd) ||
             !::IsWindowVisible(card.instance.hwnd)) {
             if (card.dwm_thumbnail != nullptr) {
                 (void)::DwmUnregisterThumbnail(card.dwm_thumbnail);
@@ -1232,6 +1598,10 @@ void WorkspaceOverviewWindow::PaintFrame() {
         (void)surface_.EndDrawAndPresent(false);
         return;
     }
+
+    // Synchronize the active workspace tile's live DirectComposition layer AFTER BeginDraw()
+    // so any suspend/device-lost recreation of surface_.GetDCompVisual() has already completed.
+    SyncActiveWorkspaceLiveTile();
 
     const SizeF size_dip = surface_.GetSizeDip();
     const uint32_t dpi = (GetDpi() >= 96) ? GetDpi() : 96;
@@ -1527,6 +1897,7 @@ void WorkspaceOverviewWindow::PaintFrame() {
 
     ID2D1Bitmap1* wp_bmp = ResolveWallpaperThumbBitmap();
     const bool can_close_ws = (workspace_manager_ && workspace_manager_->GetWorkspaceCount() > 1);
+    std::optional<size_t> active_tile_overlay_index;
 
     auto draw_ws_tile = [&](size_t i, const WorkspaceTile& tile) {
         const bool is_hovered = hovered_ws_tile_index_.has_value() && (*hovered_ws_tile_index_ == i);
@@ -1600,8 +1971,42 @@ void WorkspaceOverviewWindow::PaintFrame() {
                 is_drop_target ? core::ThemeBrushRole::Accent : core::ThemeBrushRole::TextPrimary,
                 20.0f);
         } else {
-            // 16:9 Wallpaper Preview Tile
-            if (wp_bmp != nullptr) {
+            const bool is_live_active_tile = tile.is_active && ws_thumb_compositor_.IsLiveActive();
+            ID2D1Bitmap1* ws_snap_bmp = nullptr;
+            if (!is_live_active_tile &&
+                HasNonMinimizedWindowOnWorkspace(tile.workspace_id, target_monitor_)) {
+                ws_snap_bmp = ws_thumb_compositor_.GetCachedWorkspaceBitmap(
+                    ctx_.renderEngine,
+                    tile.workspace_id,
+                    target_monitor_);
+            }
+
+            // 16:9 Workspace Preview Tile (cached desktop thumbnail or wallpaper backdrop)
+            if (ws_snap_bmp != nullptr) {
+                const D2D1_SIZE_F snap_sz = ws_snap_bmp->GetSize();
+                bool drew_snap = false;
+                if (snap_sz.width > 1.0f && snap_sz.height > 1.0f) {
+                    const D2D1_BITMAP_BRUSH_PROPERTIES1 bb_props = D2D1::BitmapBrushProperties1(
+                        D2D1_EXTEND_MODE_CLAMP,
+                        D2D1_EXTEND_MODE_CLAMP,
+                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                    const D2D1_MATRIX_3X2_F xform =
+                        D2D1::Matrix3x2F::Scale(
+                            tile.tile_rect_dip.Width() / snap_sz.width,
+                            tile.tile_rect_dip.Height() / snap_sz.height) *
+                        D2D1::Matrix3x2F::Translation(tile_d2d.left, tile_d2d.top);
+                    const D2D1_BRUSH_PROPERTIES b_props = D2D1::BrushProperties(1.0f, xform);
+                    Microsoft::WRL::ComPtr<ID2D1BitmapBrush1> snap_brush;
+                    if (SUCCEEDED(dc->CreateBitmapBrush(ws_snap_bmp, &bb_props, &b_props, &snap_brush)) &&
+                        snap_brush) {
+                        dc->FillRoundedRectangle(tile_rr, snap_brush.Get());
+                        drew_snap = true;
+                    }
+                }
+                if (!drew_snap) {
+                    dc->DrawBitmap(ws_snap_bmp, tile_d2d, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                }
+            } else if (wp_bmp != nullptr) {
                 dc->DrawBitmap(wp_bmp, tile_d2d, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             } else {
                 const ColorRgba tile_fallback = wallpaper_thumb_is_solid_
@@ -1612,6 +2017,14 @@ void WorkspaceOverviewWindow::PaintFrame() {
                 }
             }
 
+            if (is_live_active_tile) {
+                // Live Ord-147 DComp thumbnail visuals sit above this wallpaper backdrop;
+                // top chrome (hover veil, accent ring, close 'x') is painted on
+                // the DComp overlay surface right after Present so nothing gets punched through.
+                active_tile_overlay_index = i;
+                return;
+            }
+
             // Subtle hover brighten or inactive dim veil
             if (is_hovered || is_drop_target) {
                 if (auto* hover_veil = ctx_.brushFontCache->GetOrCreateSolidBrush(ColorRgba{1.0f, 1.0f, 1.0f, 0.10f})) {
@@ -1620,39 +2033,6 @@ void WorkspaceOverviewWindow::PaintFrame() {
             } else if (!tile.is_active && !tile.is_previewed) {
                 if (auto* dim_veil = ctx_.brushFontCache->GetOrCreateSolidBrush(ColorRgba{0.0f, 0.0f, 0.0f, 0.22f})) {
                     dc->FillRoundedRectangle(tile_rr, dim_veil);
-                }
-            }
-
-            // Compact bottom-left window-count badge when workspace has windows
-            if (tile.window_count > 0) {
-                const std::wstring cnt_str = std::vformat(
-                    Tr(StringId::WorkspaceWindowCountFmt),
-                    std::make_wformat_args(tile.window_count));
-                const float badge_w = (std::min)(tile.tile_rect_dip.Width() - 16.0f, 76.0f);
-                const D2D1_ROUNDED_RECT badge_rr = D2D1::RoundedRect(
-                    D2D1::RectF(
-                        tile.tile_rect_dip.left + 8.0f,
-                        tile.tile_rect_dip.bottom - 26.0f,
-                        tile.tile_rect_dip.left + 8.0f + badge_w,
-                        tile.tile_rect_dip.bottom - 8.0f),
-                    4.0f,
-                    4.0f);
-                if (auto* badge_bg = ctx_.brushFontCache->GetOrCreateSolidBrush(ColorRgba{0.08f, 0.09f, 0.11f, 0.70f})) {
-                    dc->FillRoundedRectangle(badge_rr, badge_bg);
-                }
-                if (auto* badge_txt = ctx_.brushFontCache->GetOrCreateSolidBrush(ColorRgba{0.96f, 0.97f, 0.99f, 0.96f})) {
-                    if (auto cnt_layout = ctx_.brushFontCache->CreateTextLayout(
-                            cnt_str,
-                            core::TextFormatRole::Caption,
-                            badge_w - 8.0f,
-                            18.0f,
-                            true)) {
-                        cnt_layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                        dc->DrawTextLayout(
-                            D2D1::Point2F(badge_rr.rect.left + 4.0f, badge_rr.rect.top + 1.0f),
-                            cnt_layout.Get(),
-                            badge_txt);
-                    }
                 }
             }
 
@@ -1851,6 +2231,11 @@ void WorkspaceOverviewWindow::PaintFrame() {
     }
 
     (void)surface_.EndDrawAndPresent(false);
+    if (active_tile_overlay_index.has_value()) {
+        PaintActiveWorkspaceTileOverlay(*active_tile_overlay_index, can_close_ws, is_dark_bg);
+    } else {
+        ws_thumb_compositor_.FlushPendingCommit(ctx_.renderEngine);
+    }
     icon_cache_.ClearTransient();
 }
 
@@ -1861,11 +2246,8 @@ void WorkspaceOverviewWindow::ActivateCard(size_t card_index) {
     const HWND target_hwnd = cards_[card_index].instance.hwnd;
     const uint32_t target_ws = preview_workspace_id_;
 
-    Dismiss();
+    SwitchToWorkspaceFromOverview(target_ws);
 
-    if (target_ws != workspace_manager_->GetActiveWorkspaceId()) {
-        (void)workspace_manager_->SwitchToWorkspace(target_ws, false);
-    }
     if (target_hwnd != nullptr && ::IsWindow(target_hwnd)) {
         workspace_manager_->EnsureWindowShownForActivation(target_hwnd);
         if (window_tracker_ != nullptr) {
@@ -2886,9 +3268,7 @@ std::optional<LRESULT> WorkspaceOverviewWindow::HandleMessage(
                     CloseCardWindow(sel);
                 }
             } else if (vk == VK_RETURN && workspace_manager_ != nullptr) {
-                const uint32_t target_ws_id = preview_workspace_id_;
-                Dismiss();
-                (void)workspace_manager_->SwitchToWorkspace(target_ws_id, false);
+                SwitchToWorkspaceFromOverview(preview_workspace_id_);
             }
             return 0;
         }
@@ -3335,11 +3715,7 @@ std::optional<LRESULT> WorkspaceOverviewWindow::HandleMessage(
                         (void)workspace_manager_->CloseWorkspace(tile.workspace_id, false, false);
                     }
                 } else {
-                    const uint32_t target_ws_id = tile.workspace_id;
-                    Dismiss();
-                    if (workspace_manager_ != nullptr) {
-                        (void)workspace_manager_->SwitchToWorkspace(target_ws_id, false);
-                    }
+                    SwitchToWorkspaceFromOverview(tile.workspace_id);
                 }
                 return 0;
             }

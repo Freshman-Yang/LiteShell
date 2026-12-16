@@ -2553,8 +2553,14 @@ void FileExplorerWindow::HandleAddressBarSubmit(const std::wstring& target_path)
             req.folder_sort_ascending = sort_asc;
             const auto res = os::ProcessLauncher::LaunchSync(req);
             if (res.IsOk()) {
-                if (res.Value().process_id != 0) {
-                    os::ShellHooks::UpdateUserLaunchPid(launch_token, res.Value().process_id);
+                if (res.Value().process_id != 0 ||
+                    !res.Value().resolved_exe_path.empty() ||
+                    !res.Value().aumid.empty()) {
+                    os::ShellHooks::UpdateUserLaunchPid(
+                        launch_token,
+                        res.Value().process_id,
+                        res.Value().resolved_exe_path,
+                        res.Value().aumid);
                 }
             } else {
                 os::ShellHooks::CancelUserLaunch(launch_token);
@@ -2579,8 +2585,14 @@ void FileExplorerWindow::HandleAddressBarSubmit(const std::wstring& target_path)
                 req.folder_sort_ascending = sort_asc;
                 const auto res = os::ProcessLauncher::LaunchSync(req);
                 if (res.IsOk()) {
-                    if (res.Value().process_id != 0) {
-                        os::ShellHooks::UpdateUserLaunchPid(launch_token, res.Value().process_id);
+                    if (res.Value().process_id != 0 ||
+                        !res.Value().resolved_exe_path.empty() ||
+                        !res.Value().aumid.empty()) {
+                        os::ShellHooks::UpdateUserLaunchPid(
+                            launch_token,
+                            res.Value().process_id,
+                            res.Value().resolved_exe_path,
+                            res.Value().aumid);
                     }
                 } else {
                     os::ShellHooks::CancelUserLaunch(launch_token);

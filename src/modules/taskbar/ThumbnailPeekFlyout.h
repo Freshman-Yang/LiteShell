@@ -91,10 +91,26 @@ public:
     // Captures a pre-minimize last-frame bitmap snapshot for an unminimized window
     // so minimized preview cards never show black or collapsed surfaces.
     void CapturePreMinimizeSnapshot(HWND hwnd, bool force_refresh = false);
+    // Captures missing (and stale MRU) snapshots before WorkspaceManager parks windows with
+    // SWP_HIDEWINDOW. Runs external PrintWindow probes in parallel off the UI thread under a
+    // strict wall-clock budget so switching never stalls on hung apps and already-warmed windows
+    // cost 0 ms.
+    void CaptureSnapshotsBeforeHideSync(
+        const std::vector<HWND>& hwnds,
+        uint32_t max_budget_ms = 70u);
     void RemoveCachedSnapshot(HWND hwnd) noexcept;
     void TrimSnapshots() noexcept;
     [[nodiscard]] bool HasCachedSnapshot(HWND hwnd) const noexcept {
         return snapshot_cache_.find(hwnd) != snapshot_cache_.end();
+    }
+    [[nodiscard]] bool IsSnapshotMissingOrStale(HWND hwnd, uint64_t max_age_ms) const noexcept {
+        const auto it = snapshot_cache_.find(hwnd);
+        if (it == snapshot_cache_.end()) {
+            return true;
+        }
+        const uint64_t now_ms = ::GetTickCount64();
+        return now_ms < it->second.captured_tick_ms ||
+               (now_ms - it->second.captured_tick_ms) >= max_age_ms;
     }
     // Read-only GPU bitmap lookup for already-captured pre-minimize snapshots (shared with AltTabSwitcher).
     [[nodiscard]] ID2D1Bitmap1* GetCachedSnapshotBitmap(HWND hwnd);
@@ -185,6 +201,9 @@ private:
     class LivePeekOverlayWindow;
     struct AsyncSnapshotWorker;
 
+    static std::optional<CachedWindowSnapshot> CaptureExternalWindowSnapshotRaw(
+        HWND target_hwnd,
+        uint32_t probe_timeout_ms = 25u) noexcept;
     void ApplyCapturedSnapshotOnMainThread(HWND hwnd, CachedWindowSnapshot&& snap);
 
     bool EnsureWindowAndSurface();

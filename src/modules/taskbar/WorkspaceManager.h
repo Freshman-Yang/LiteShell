@@ -5,9 +5,12 @@
 #include "core/bus/EventBus.h"
 #include "core/bus/IShellModule.h"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -99,6 +102,15 @@ public:
 
     void OnWindowDestroyed(HWND hwnd) noexcept;
     bool OnWindowExternallyShownOrActivated(HWND hwnd, bool is_activation);
+    void OnUserAppLaunched(
+        uint64_t token,
+        uint32_t child_pid,
+        std::wstring resolved_exe_path,
+        std::wstring aumid);
+    void NotifyActiveWorkspaceExternalWindowActivity(
+        HWND hwnd,
+        bool is_newly_tracked) noexcept;
+    void CancelSingleInstanceLaunchWatch() noexcept;
     void PruneDeadWindows(bool sync_shm = true) noexcept;
 
     // ------------------------------------------------------------------------
@@ -131,6 +143,7 @@ private:
 
     void HideWindowAndOwned(HWND root_hwnd, const std::vector<HWND>& owned_popups, uint64_t now_tick) noexcept;
     void ShowWindowAndOwned(HWND root_hwnd, bool sync_if_responsive = false) noexcept;
+    void ScheduleDeferredNonForegroundAdopt(HWND root) noexcept;
     void SyncRecoverySharedMemory() noexcept;
     void PublishWorkspaceStateChanged(bool show_osd) const;
     bool CloseWorkspacesInto(
@@ -165,6 +178,23 @@ private:
     workspace_recovery::HostWorkspaceRecoveryWriter shm_writer_;
     StateChangedCallback state_changed_cb_;
     BeforeLeaveWorkspaceCallback before_leave_cb_;
+
+    struct DispatchBridge {
+        std::mutex mutex;
+        std::atomic<bool> alive{true};
+        EventBus* bus = nullptr;
+        WorkspaceManager* owner = nullptr;
+    };
+
+    std::shared_ptr<DispatchBridge> dispatch_bridge_;
+    std::unordered_set<HWND> pending_deferred_adopts_;
+    uint64_t launch_watch_seq_ = 0;
+    uint64_t active_launch_watch_id_ = 0;
+    uint32_t launch_watch_active_ws_ = 0;
+    HWND launch_watch_baseline_active_hwnd_ = nullptr;
+    std::wstring launch_watch_exe_path_;
+    std::wstring launch_watch_aumid_;
+    std::shared_ptr<std::atomic<bool>> launch_watch_cancel_flag_;
 };
 
 } // namespace liteshell::modules::taskbar

@@ -2627,7 +2627,7 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
                 hr);
         }
 
-        return Result<LaunchOutcome>::Ok(LaunchOutcome{pid, false});
+        return Result<LaunchOutcome>::Ok(LaunchOutcome{pid, false, {}, expanded_target});
     }
 
     // 2. URI Schemes (ms-settings:*, ms-screenclip:, https://, shell:AppsFolder\..., etc.)
@@ -3018,7 +3018,32 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
             folder_view_site.Get(),
             request.folder_sort_field,
             request.folder_sort_ascending)) {
-        return Result<LaunchOutcome>::Ok(LaunchOutcome{child_pid, false});
+        std::wstring resolved_exe;
+        if (child_pid != 0) {
+            HANDLE hp = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, child_pid);
+            if (hp != nullptr) {
+                wchar_t img[MAX_PATH * 4]{};
+                DWORD len = static_cast<DWORD>(std::size(img));
+                if (::QueryFullProcessImageNameW(hp, 0, img, &len) != FALSE && len > 0) {
+                    resolved_exe.assign(img, len);
+                }
+                ::CloseHandle(hp);
+            }
+        }
+        if (resolved_exe.empty()) {
+            const std::wstring stripped = FileSystemUtils::StripExtendedLengthPrefix(effective_target);
+            if (EndsWithCaseInsensitive(stripped, L".exe")) {
+                resolved_exe = stripped;
+            } else if (EndsWithCaseInsensitive(stripped, L".lnk") &&
+                       ::GetFileAttributesW(effective_target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                const UnpackedShortcutTarget unpacked = UnpackLnkForLaunchInSta(effective_target);
+                const std::wstring unpacked_trimmed(TrimWideWhitespace(unpacked.target_path));
+                if (EndsWithCaseInsensitive(unpacked_trimmed, L".exe")) {
+                    resolved_exe = unpacked_trimmed;
+                }
+            }
+        }
+        return Result<LaunchOutcome>::Ok(LaunchOutcome{child_pid, false, std::move(resolved_exe), {}});
     }
 
     if ((exec_err == ERROR_NO_ASSOCIATION ||
@@ -3117,8 +3142,14 @@ void ProcessLauncher::LaunchAsync(LaunchRequest request, LaunchCallback on_compl
             Result<LaunchOutcome> res = LaunchSync(req);
             if (launch_token != 0) {
                 if (res.IsOk()) {
-                    if (res.Value().process_id != 0) {
-                        ShellHooks::UpdateUserLaunchPid(launch_token, res.Value().process_id);
+                    if (res.Value().process_id != 0 ||
+                        !res.Value().resolved_exe_path.empty() ||
+                        !res.Value().aumid.empty()) {
+                        ShellHooks::UpdateUserLaunchPid(
+                            launch_token,
+                            res.Value().process_id,
+                            res.Value().resolved_exe_path,
+                            res.Value().aumid);
                     }
                 } else {
                     ShellHooks::CancelUserLaunch(launch_token);

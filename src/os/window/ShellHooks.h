@@ -126,11 +126,23 @@ public:
     // If Win32k denies foreground to the launched window while LiteShell still owns foreground
     // (such as DesktopHostWnd at HWND_BOTTOM under ForegroundLockTimeout=INT_MAX), ShellHooks
     // hands foreground cleanly to the newly shown window without AttachThreadInput or focus theft.
+    using UserLaunchCompletedCallback = std::function<void(
+        uint64_t token,
+        uint32_t child_pid,
+        std::wstring resolved_exe_path,
+        std::wstring aumid)>;
+
     static uint64_t NotifyUserLaunchStarted(
         uint32_t expected_pid = 0,
         uint32_t timeout_ms = 2500) noexcept;
-    static void UpdateUserLaunchPid(uint64_t token, uint32_t child_pid) noexcept;
+    static void UpdateUserLaunchPid(
+        uint64_t token,
+        uint32_t child_pid,
+        std::wstring_view resolved_exe_path = {},
+        std::wstring_view aumid = {}) noexcept;
     static void CancelUserLaunch(uint64_t token) noexcept;
+    [[nodiscard]] static bool MatchesPendingOrRecentUserLaunch(HWND hwnd) noexcept;
+    static void SetUserLaunchCompletedCallback(UserLaunchCompletedCallback cb);
 
 private:
     static void CALLBACK WinEventProc(

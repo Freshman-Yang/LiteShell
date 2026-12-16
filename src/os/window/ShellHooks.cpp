@@ -150,15 +150,59 @@ GetWindowBandFn GetGetWindowBandFn() noexcept {
     return ok != FALSE && exit_code != STILL_ACTIVE;
 }
 
+[[nodiscard]] std::wstring QueryProcessImagePathQuick(DWORD pid) noexcept {
+    if (pid == 0) {
+        return {};
+    }
+    HANDLE proc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (proc == nullptr) {
+        return {};
+    }
+    wchar_t img[MAX_PATH * 4]{};
+    DWORD len = static_cast<DWORD>(std::size(img));
+    std::wstring result;
+    if (::QueryFullProcessImageNameW(proc, 0, img, &len) != FALSE && len > 0) {
+        result.assign(img, len);
+    }
+    ::CloseHandle(proc);
+    return result;
+}
+
+[[nodiscard]] std::wstring_view StripExtendedPathPrefix(std::wstring_view path) noexcept {
+    if (path.size() >= 4 && path.compare(0, 4, L"\\\\?\\") == 0) {
+        return path.substr(4);
+    }
+    return path;
+}
+
+[[nodiscard]] bool EqualsImagePathIgnoreCase(
+    std::wstring_view a,
+    std::wstring_view b) noexcept {
+    const std::wstring_view sa = StripExtendedPathPrefix(a);
+    const std::wstring_view sb = StripExtendedPathPrefix(b);
+    if (sa.empty() || sa.size() != sb.size()) {
+        return false;
+    }
+    return ::_wcsnicmp(sa.data(), sb.data(), sa.size()) == 0;
+}
+
 [[nodiscard]] bool DoesWindowMatchExpectedLaunchPid(
     HWND hwnd,
     DWORD wnd_pid,
-    uint32_t expected_pid) noexcept {
-    if (expected_pid == 0) {
+    uint32_t expected_pid,
+    std::wstring_view expected_exe_path,
+    bool allow_empty_pid_wildcard = true) noexcept {
+    if (expected_pid == 0 && expected_exe_path.empty()) {
+        return allow_empty_pid_wildcard;
+    }
+    if (expected_pid != 0 && IsSameOrDescendantPid(wnd_pid, expected_pid)) {
         return true;
     }
-    if (IsSameOrDescendantPid(wnd_pid, expected_pid)) {
-        return true;
+    if (!expected_exe_path.empty()) {
+        const std::wstring wnd_img = QueryProcessImagePathQuick(wnd_pid);
+        if (EqualsImagePathIgnoreCase(wnd_img, expected_exe_path)) {
+            return true;
+        }
     }
     // UWP / packaged apps activated via IApplicationActivationManager host their UI inside
     // ApplicationFrameWindow (owned by ApplicationFrameHost.exe), while expected_pid is the
@@ -170,10 +214,17 @@ GetWindowBandFn GetGetWindowBandFn() noexcept {
             core != nullptr) {
             DWORD core_pid = 0;
             ::GetWindowThreadProcessId(core, &core_pid);
-            if (IsSameOrDescendantPid(core_pid, expected_pid)) {
+            if (expected_pid != 0 && IsSameOrDescendantPid(core_pid, expected_pid)) {
                 return true;
             }
         }
+    }
+    if (expected_pid == 0) {
+        // When ShellExecuteExW returned no process handle (child_pid == 0), launcher-wrapper
+        // shortcuts (e.g. Squirrel Update.exe --processStart App.exe) spawn a different exe than
+        // the .lnk target. Allow promotion under the short-lived shell-holds-foreground guard,
+        // while strict cross-workspace callers pass allow_empty_pid_wildcard=false.
+        return allow_empty_pid_wildcard;
     }
     // Transient stub/single-instance forwarders (e.g. Chrome/Edge/VSCode/Notepad++ opening
     // a new window in an existing instance) exit immediately after delegating via IPC.
@@ -198,12 +249,18 @@ struct PendingUserLaunchState {
     uint64_t token = 0;
     uint64_t deadline_ms = 0;
     uint32_t expected_pid = 0;
+    std::wstring expected_exe_path;
 };
 
 std::mutex g_pending_launch_mutex;
 PendingUserLaunchState g_pending_launch{};
 std::atomic<uint64_t> g_pending_launch_deadline_atomic{0};
+HWND g_recent_promoted_hwnd = nullptr;
+uint64_t g_recent_promoted_deadline_ms = 0;
+std::atomic<uint64_t> g_recent_promoted_deadline_atomic{0};
 std::atomic<uint64_t> g_next_launch_token{1};
+std::mutex g_user_launch_cb_mutex;
+ShellHooks::UserLaunchCompletedCallback g_user_launch_completed_cb;
 
 void ClearPendingUserLaunchIfTokenMatches(uint64_t token, bool force_clear = false) noexcept {
     std::scoped_lock lock(g_pending_launch_mutex);
@@ -323,11 +380,21 @@ void TryPromotePendingUserLaunchWindow(HWND hwnd) noexcept {
         return;
     }
 
-    if (!DoesWindowMatchExpectedLaunchPid(hwnd, wnd_pid, snap.expected_pid)) {
+    if (!DoesWindowMatchExpectedLaunchPid(hwnd, wnd_pid, snap.expected_pid, snap.expected_exe_path)) {
         return;
     }
 
-    ClearPendingUserLaunchIfTokenMatches(snap.token);
+    {
+        std::scoped_lock lock(g_pending_launch_mutex);
+        if (g_pending_launch.token == snap.token) {
+            g_pending_launch = {};
+            g_pending_launch_deadline_atomic.store(0, std::memory_order_release);
+        }
+        const uint64_t recent_deadline = now_ms + 500ULL;
+        g_recent_promoted_hwnd = hwnd;
+        g_recent_promoted_deadline_ms = recent_deadline;
+        g_recent_promoted_deadline_atomic.store(recent_deadline, std::memory_order_release);
+    }
     (void)::AllowSetForegroundWindow(wnd_pid);
     EnsureForegroundAndRaised(hwnd);
 }
@@ -1457,18 +1524,49 @@ uint64_t ShellHooks::NotifyUserLaunchStarted(
         g_pending_launch.token = token;
         g_pending_launch.deadline_ms = deadline;
         g_pending_launch.expected_pid = expected_pid;
+        g_pending_launch.expected_exe_path.clear();
         g_pending_launch_deadline_atomic.store(deadline, std::memory_order_release);
     }
     return token;
 }
 
-void ShellHooks::UpdateUserLaunchPid(uint64_t token, uint32_t child_pid) noexcept {
-    if (token == 0 || child_pid == 0) {
+void ShellHooks::UpdateUserLaunchPid(
+    uint64_t token,
+    uint32_t child_pid,
+    std::wstring_view resolved_exe_path,
+    std::wstring_view aumid) noexcept {
+    if (token == 0 || (child_pid == 0 && resolved_exe_path.empty() && aumid.empty())) {
         return;
     }
-    std::scoped_lock lock(g_pending_launch_mutex);
-    if (g_pending_launch.token == token) {
-        g_pending_launch.expected_pid = child_pid;
+    std::wstring exe_copy(resolved_exe_path);
+    if (exe_copy.empty() && child_pid != 0) {
+        exe_copy = QueryProcessImagePathQuick(child_pid);
+    }
+    {
+        std::scoped_lock lock(g_pending_launch_mutex);
+        if (g_pending_launch.token == token) {
+            if (child_pid != 0) {
+                g_pending_launch.expected_pid = child_pid;
+            }
+            if (!exe_copy.empty()) {
+                g_pending_launch.expected_exe_path = exe_copy;
+            }
+        }
+    }
+    // Skip callback if a newer user launch has already superseded this token.
+    if (token + 1 < g_next_launch_token.load(std::memory_order_acquire)) {
+        return;
+    }
+    UserLaunchCompletedCallback cb_copy;
+    {
+        std::scoped_lock lock(g_user_launch_cb_mutex);
+        cb_copy = g_user_launch_completed_cb;
+    }
+    if (cb_copy) {
+        try {
+            cb_copy(token, child_pid, std::move(exe_copy), std::wstring(aumid));
+        } catch (...) {
+        }
     }
 }
 
@@ -1477,6 +1575,62 @@ void ShellHooks::CancelUserLaunch(uint64_t token) noexcept {
         return;
     }
     ClearPendingUserLaunchIfTokenMatches(token);
+}
+
+bool ShellHooks::MatchesPendingOrRecentUserLaunch(HWND hwnd) noexcept {
+    if (hwnd == nullptr || !::IsWindow(hwnd)) {
+        return false;
+    }
+    const uint64_t now_ms = ::GetTickCount64();
+    const uint64_t pending_dl = g_pending_launch_deadline_atomic.load(std::memory_order_acquire);
+    const uint64_t recent_dl = g_recent_promoted_deadline_atomic.load(std::memory_order_acquire);
+    const bool pending_active = (pending_dl != 0 && now_ms <= pending_dl);
+    const bool recent_active = (recent_dl != 0 && now_ms <= recent_dl);
+    if (!pending_active && !recent_active) {
+        return false;
+    }
+
+    PendingUserLaunchState snap{};
+    HWND recent_hwnd = nullptr;
+    uint64_t recent_deadline = 0;
+    {
+        std::scoped_lock lock(g_pending_launch_mutex);
+        snap = g_pending_launch;
+        recent_hwnd = g_recent_promoted_hwnd;
+        recent_deadline = g_recent_promoted_deadline_ms;
+    }
+
+    if (recent_hwnd != nullptr && now_ms <= recent_deadline) {
+        if (hwnd == recent_hwnd) {
+            return true;
+        }
+        const HWND hwnd_root = ::GetAncestor(hwnd, GA_ROOTOWNER);
+        const HWND recent_root = ::GetAncestor(recent_hwnd, GA_ROOTOWNER);
+        if ((hwnd_root != nullptr && (hwnd_root == recent_hwnd || hwnd_root == recent_root)) ||
+            (recent_root != nullptr && recent_root == hwnd)) {
+            return true;
+        }
+    }
+
+    if (snap.token != 0 && now_ms <= snap.deadline_ms &&
+        (snap.expected_pid != 0 || !snap.expected_exe_path.empty())) {
+        DWORD wnd_pid = 0;
+        ::GetWindowThreadProcessId(hwnd, &wnd_pid);
+        if (wnd_pid != 0) {
+            return DoesWindowMatchExpectedLaunchPid(
+                hwnd,
+                wnd_pid,
+                snap.expected_pid,
+                snap.expected_exe_path,
+                /*allow_empty_pid_wildcard=*/false);
+        }
+    }
+    return false;
+}
+
+void ShellHooks::SetUserLaunchCompletedCallback(UserLaunchCompletedCallback cb) {
+    std::scoped_lock lock(g_user_launch_cb_mutex);
+    g_user_launch_completed_cb = std::move(cb);
 }
 
 void ShellHooks::ActivateOrToggleWindow(HWND hwnd) noexcept {

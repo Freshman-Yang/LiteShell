@@ -10,6 +10,8 @@
 #include <format>
 #include <fstream>
 #include <sstream>
+#include <thread>
+#include <tlhelp32.h>
 
 namespace liteshell::modules::taskbar {
 
@@ -120,6 +122,93 @@ namespace {
                &probe_res) != 0;
 }
 
+[[nodiscard]] std::wstring StripExtendedPrefix(std::wstring_view path) {
+    if (path.size() >= 4 && path.compare(0, 4, L"\\\\?\\") == 0) {
+        return std::wstring(path.substr(4));
+    }
+    return std::wstring(path);
+}
+
+[[nodiscard]] bool EqualsPathIgnoreCase(std::wstring_view a, std::wstring_view b) noexcept {
+    if (a.empty() || b.empty()) {
+        return false;
+    }
+    if (a.size() >= 4 && a.compare(0, 4, L"\\\\?\\") == 0) {
+        a.remove_prefix(4);
+    }
+    if (b.size() >= 4 && b.compare(0, 4, L"\\\\?\\") == 0) {
+        b.remove_prefix(4);
+    }
+    if (a.size() != b.size()) {
+        return false;
+    }
+    return ::_wcsnicmp(a.data(), b.data(), a.size()) == 0;
+}
+
+[[nodiscard]] std::wstring ExtractExeBaseName(std::wstring_view path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    return std::wstring((slash != std::wstring_view::npos) ? path.substr(slash + 1) : path);
+}
+
+[[nodiscard]] uint64_t FileTimeToU64(const FILETIME& ft) noexcept {
+    ULARGE_INTEGER ui{};
+    ui.LowPart = ft.dwLowDateTime;
+    ui.HighPart = ft.dwHighDateTime;
+    return ui.QuadPart;
+}
+
+[[nodiscard]] DWORD FindRecentlySpawnedMatchingPid(
+    const std::wstring& normalized_exe_path,
+    const std::wstring& exe_base_name,
+    DWORD exclude_pid,
+    uint64_t min_creation_ft_100ns) noexcept {
+    if (normalized_exe_path.empty() || exe_base_name.empty()) {
+        return 0;
+    }
+    HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    DWORD best_pid = 0;
+    uint64_t best_create_ft = 0;
+    if (::Process32FirstW(snap, &pe) != FALSE) {
+        do {
+            if (pe.th32ProcessID == 0 ||
+                pe.th32ProcessID == exclude_pid ||
+                pe.th32ParentProcessID == exclude_pid) {
+                continue;
+            }
+            if (::_wcsicmp(pe.szExeFile, exe_base_name.c_str()) != 0) {
+                continue;
+            }
+            HANDLE hp = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+            if (hp == nullptr) {
+                continue;
+            }
+            FILETIME create_ft{}, exit_ft{}, kernel_ft{}, user_ft{};
+            const bool got_times = (::GetProcessTimes(hp, &create_ft, &exit_ft, &kernel_ft, &user_ft) != FALSE);
+            wchar_t img[MAX_PATH * 4]{};
+            DWORD img_len = static_cast<DWORD>(std::size(img));
+            const bool got_img = (::QueryFullProcessImageNameW(hp, 0, img, &img_len) != FALSE && img_len > 0);
+            ::CloseHandle(hp);
+            if (!got_times || !got_img) {
+                continue;
+            }
+            const uint64_t cft = FileTimeToU64(create_ft);
+            if (cft >= min_creation_ft_100ns &&
+                EqualsPathIgnoreCase(std::wstring_view(img, img_len), normalized_exe_path) &&
+                cft >= best_create_ft) {
+                best_create_ft = cft;
+                best_pid = pe.th32ProcessID;
+            }
+        } while (::Process32NextW(snap, &pe) != FALSE);
+    }
+    ::CloseHandle(snap);
+    return best_pid;
+}
+
 } // namespace
 
 WorkspaceManager::~WorkspaceManager() noexcept {
@@ -139,6 +228,11 @@ bool WorkspaceManager::Initialize(const ShellHostContext& ctx, WindowTracker* wi
     recently_shown_hwnds_.clear();
     parked_owned_hwnds_.clear();
     pid_elevated_cache_.clear();
+    pending_deferred_adopts_.clear();
+    CancelSingleInstanceLaunchWatch();
+    dispatch_bridge_ = std::make_shared<DispatchBridge>();
+    dispatch_bridge_->bus = ctx_.eventBus;
+    dispatch_bridge_->owner = this;
     switch_depth_ = 0;
     last_pid_cache_prune_tick_ = ::GetTickCount64();
 
@@ -162,6 +256,15 @@ void WorkspaceManager::Shutdown(bool keep_hidden_for_polite_restart) noexcept {
         return;
     }
     initialized_ = false;
+    CancelSingleInstanceLaunchWatch();
+    if (dispatch_bridge_) {
+        std::scoped_lock lock(dispatch_bridge_->mutex);
+        dispatch_bridge_->alive.store(false, std::memory_order_release);
+        dispatch_bridge_->bus = nullptr;
+        dispatch_bridge_->owner = nullptr;
+    }
+    dispatch_bridge_.reset();
+    pending_deferred_adopts_.clear();
     state_changed_cb_ = nullptr;
     before_leave_cb_ = nullptr;
 
@@ -902,6 +1005,8 @@ bool WorkspaceManager::SwitchToWorkspace(uint32_t target_workspace_id, bool show
         return false;
     }
 
+    CancelSingleInstanceLaunchWatch();
+
     // Prune dead handles without flushing SHM twice (we flush once at end of switch).
     PruneDeadWindows(/*sync_shm=*/false);
 
@@ -964,7 +1069,7 @@ bool WorkspaceManager::SwitchToWorkspace(uint32_t target_workspace_id, bool show
     {
         ScopedSwitchGuard switch_guard(switch_depth_);
 
-        if (before_leave_cb_ && !hwnds_to_hide.empty()) {
+        if (before_leave_cb_) {
             before_leave_cb_(active_workspace_id_, hwnds_to_hide);
         }
 
@@ -1295,7 +1400,9 @@ bool WorkspaceManager::OnWindowExternallyShownOrActivated(HWND hwnd, bool is_act
         const HWND fg = ::GetForegroundWindow();
         const bool fg_matches =
             (fg == hwnd || fg == root || (fg != nullptr && ResolveTrackedOwnerRoot(fg) == root));
-        if (fg_matches) {
+        if (fg_matches ||
+            os::ShellHooks::MatchesPendingOrRecentUserLaunch(hwnd) ||
+            (root != hwnd && os::ShellHooks::MatchesPendingOrRecentUserLaunch(root))) {
             LS_LOG_INFO(
                 "WorkspaceManager",
                 "External activation on inactive-workspace HWND 0x{:X}; auto-switching to workspace {}",
@@ -1308,11 +1415,7 @@ bool WorkspaceManager::OnWindowExternallyShownOrActivated(HWND hwnd, bool is_act
             return false;
         }
         if (!is_activation && hwnd == root) {
-            window_workspace_map_[root] = active_workspace_id_;
-            SyncRecoverySharedMemory();
-            if (state_changed_cb_) {
-                state_changed_cb_();
-            }
+            ScheduleDeferredNonForegroundAdopt(root);
         }
         return false;
     }
@@ -1360,20 +1463,20 @@ bool WorkspaceManager::OnWindowExternallyShownOrActivated(HWND hwnd, bool is_act
             return false;
         }
         if (!fg_matches) {
-            // Parked window became visible without taking foreground (e.g. app self-unhid
-            // blocked by Foreground Lock or rejected SWP_HIDEWINDOW). Do not yank workspaces,
-            // but adopt it AND restore any parked owned dialogs onto the active workspace so
-            // modal dialogs are never permanently stranded invisible.
-            {
-                ScopedSwitchGuard switch_guard(switch_depth_);
-                ShowWindowAndOwned(root, false);
+            const bool matches_launch =
+                os::ShellHooks::MatchesPendingOrRecentUserLaunch(hwnd) ||
+                (root != hwnd && os::ShellHooks::MatchesPendingOrRecentUserLaunch(root));
+            if (!matches_launch) {
+                // Defer adoption briefly (150ms) so apps that call ShowWindow(SW_SHOW) right
+                // before SetForegroundWindow (e.g. tray icon click / external launcher / toast)
+                // still trigger auto-switch to their owning workspace, while genuinely non-foreground
+                // popups / rejected SWP_HIDEWINDOW are adopted instead of stranding invisible.
+                ScheduleDeferredNonForegroundAdopt(root);
+                return false;
             }
-            window_workspace_map_[root] = active_workspace_id_;
-            SyncRecoverySharedMemory();
-            if (state_changed_cb_) {
-                state_changed_cb_();
-            }
-            return false;
+            // Awakened during an active user launch (single-instance handoff where
+            // EVENT_OBJECT_SHOW fired before SetForegroundWindow / under Foreground Lock):
+            // fall through to auto-switch back to its owning workspace.
         }
     }
 
@@ -1398,6 +1501,383 @@ bool WorkspaceManager::OnWindowExternallyShownOrActivated(HWND hwnd, bool is_act
         return true;
     }
     return false;
+}
+
+void WorkspaceManager::ScheduleDeferredNonForegroundAdopt(HWND root) noexcept {
+    if (!initialized_ || !ctx_.eventBus || !dispatch_bridge_ || root == nullptr || !::IsWindow(root)) {
+        return;
+    }
+    if (!pending_deferred_adopts_.insert(root).second) {
+        return;
+    }
+
+    auto bridge = dispatch_bridge_;
+    try {
+        std::thread([bridge = std::move(bridge), root]() {
+            ::Sleep(150);
+            std::scoped_lock lock(bridge->mutex);
+            if (!bridge->alive.load(std::memory_order_acquire) ||
+                bridge->bus == nullptr ||
+                bridge->owner == nullptr) {
+                return;
+            }
+            bridge->bus->PostCallbackToMainThread([bridge, root]() {
+                WorkspaceManager* self = nullptr;
+                {
+                    std::scoped_lock inner_lock(bridge->mutex);
+                    if (!bridge->alive.load(std::memory_order_acquire) || bridge->owner == nullptr) {
+                        return;
+                    }
+                    self = bridge->owner;
+                }
+                if (!self->initialized_) {
+                    return;
+                }
+                self->pending_deferred_adopts_.erase(root);
+                if (self->IsSwitching() || !::IsWindow(root) || !::IsWindowVisible(root) || ::IsIconic(root)) {
+                    return;
+                }
+                if (self->IsWindowPinnedAllWorkspaces(root) || self->IsWindowElevatedSticky(root)) {
+                    return;
+                }
+                const uint32_t root_ws_id = self->GetWindowWorkspaceId(root);
+                if (root_ws_id == 0 || root_ws_id == self->active_workspace_id_ ||
+                    self->FindWorkspace(root_ws_id) == nullptr) {
+                    return;
+                }
+                const HWND fg = ::GetForegroundWindow();
+                if (fg == root || (fg != nullptr && self->ResolveTrackedOwnerRoot(fg) == root)) {
+                    LS_LOG_INFO(
+                        "WorkspaceManager",
+                        "Deferred foreground activation on inactive-workspace HWND 0x{:X}; auto-switching to workspace {}",
+                        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(root)),
+                        root_ws_id);
+                    if (self->SwitchToWorkspace(root_ws_id, true)) {
+                        (void)os::ShellHooks::ActivateWindowWithModalFallback(root);
+                    }
+                    return;
+                }
+                if (self->IsWindowParkedHidden(root)) {
+                    ScopedSwitchGuard switch_guard(self->switch_depth_);
+                    self->ShowWindowAndOwned(root, false);
+                }
+                self->window_workspace_map_[root] = self->active_workspace_id_;
+                self->SyncRecoverySharedMemory();
+                if (self->state_changed_cb_) {
+                    self->state_changed_cb_();
+                }
+            });
+        }).detach();
+    } catch (...) {
+        pending_deferred_adopts_.erase(root);
+    }
+}
+
+void WorkspaceManager::CancelSingleInstanceLaunchWatch() noexcept {
+    active_launch_watch_id_ = 0;
+    launch_watch_active_ws_ = 0;
+    launch_watch_baseline_active_hwnd_ = nullptr;
+    launch_watch_exe_path_.clear();
+    launch_watch_aumid_.clear();
+    if (launch_watch_cancel_flag_) {
+        launch_watch_cancel_flag_->store(true, std::memory_order_release);
+        launch_watch_cancel_flag_.reset();
+    }
+}
+
+void WorkspaceManager::NotifyActiveWorkspaceExternalWindowActivity(
+    HWND hwnd,
+    bool is_newly_tracked) noexcept {
+    if (active_launch_watch_id_ == 0 || hwnd == nullptr || !::IsWindow(hwnd)) {
+        return;
+    }
+    DWORD pid = 0;
+    ::GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == ::GetCurrentProcessId() || hwnd == ::GetShellWindow()) {
+        return;
+    }
+    if (is_newly_tracked) {
+        CancelSingleInstanceLaunchWatch();
+        return;
+    }
+    // If the user's launch woke an already-open window of the same app on the active workspace,
+    // or the user explicitly activated a different existing window (not just Start Menu closing
+    // and returning focus to the pre-launch window), cancel the inactive-workspace fallback.
+    if (window_tracker_ != nullptr) {
+        if (const TrackedWindowInstance* inst = window_tracker_->FindWindow(hwnd)) {
+            const bool same_exe = !launch_watch_exe_path_.empty() &&
+                                  EqualsPathIgnoreCase(inst->exe_path, launch_watch_exe_path_);
+            const bool same_aumid = !launch_watch_aumid_.empty() && !inst->aumid.empty() &&
+                                    ::_wcsicmp(inst->aumid.c_str(), launch_watch_aumid_.c_str()) == 0;
+            if (same_exe || same_aumid) {
+                CancelSingleInstanceLaunchWatch();
+                return;
+            }
+        }
+    }
+    if (hwnd != launch_watch_baseline_active_hwnd_ &&
+        ResolveTrackedOwnerRoot(hwnd) != launch_watch_baseline_active_hwnd_) {
+        CancelSingleInstanceLaunchWatch();
+    }
+}
+
+void WorkspaceManager::OnUserAppLaunched(
+    uint64_t /*token*/,
+    uint32_t child_pid,
+    std::wstring resolved_exe_path,
+    std::wstring aumid) {
+    if (!initialized_ || IsSwitching() || workspaces_.size() <= 1 ||
+        window_tracker_ == nullptr || !ctx_.eventBus || !dispatch_bridge_) {
+        return;
+    }
+    if (resolved_exe_path.empty() && aumid.empty()) {
+        return;
+    }
+
+    const std::wstring normalized_exe = StripExtendedPrefix(resolved_exe_path);
+
+    // Find the best matching window on an INACTIVE workspace (e.g. a single-instance app like
+    // NetEase Cloud Music parked hidden via SWP_HIDEWINDOW on Desktop 1, whose SetForegroundWindow
+    // silently fails on WS_VISIBLE == 0 when a second instance delegates via IPC and exits).
+    HWND best_hwnd = nullptr;
+    uint32_t best_ws_id = 0;
+    DWORD best_pid = 0;
+    bool best_is_parked_or_iconic = false;
+    uint64_t best_mru = 0;
+
+    for (const auto& [hwnd, ws_id] : window_workspace_map_) {
+        if (hwnd == nullptr || !::IsWindow(hwnd) ||
+            ws_id == 0 || ws_id == active_workspace_id_ || FindWorkspace(ws_id) == nullptr) {
+            continue;
+        }
+        if (IsWindowPinnedAllWorkspaces(hwnd) || IsWindowElevatedSticky(hwnd)) {
+            continue;
+        }
+        const TrackedWindowInstance* inst = window_tracker_->FindWindow(hwnd);
+        if (inst == nullptr) {
+            continue;
+        }
+        if (child_pid != 0 && inst->process_id == child_pid) {
+            continue;
+        }
+        const bool exe_match = !normalized_exe.empty() &&
+                               EqualsPathIgnoreCase(inst->exe_path, normalized_exe);
+        const bool aumid_match = !aumid.empty() && !inst->aumid.empty() &&
+                                 ::_wcsicmp(inst->aumid.c_str(), aumid.c_str()) == 0;
+        if (!exe_match && !aumid_match) {
+            continue;
+        }
+        const bool parked_or_iconic = IsWindowParkedHidden(hwnd) || (::IsIconic(hwnd) != FALSE);
+        if (best_hwnd == nullptr ||
+            (parked_or_iconic && !best_is_parked_or_iconic) ||
+            (parked_or_iconic == best_is_parked_or_iconic && inst->mru_sequence > best_mru)) {
+            best_hwnd = hwnd;
+            best_ws_id = ws_id;
+            best_pid = inst->process_id;
+            best_is_parked_or_iconic = parked_or_iconic;
+            best_mru = inst->mru_sequence;
+        }
+    }
+
+    if (best_hwnd == nullptr) {
+        return;
+    }
+
+    // If the app already has a visible window on the active workspace, do not yank away.
+    for (const auto& [hwnd, ws_id] : window_workspace_map_) {
+        if (ws_id != active_workspace_id_ || hwnd == nullptr || !::IsWindow(hwnd)) {
+            continue;
+        }
+        if (const TrackedWindowInstance* inst = window_tracker_->FindWindow(hwnd)) {
+            const bool exe_match = !normalized_exe.empty() &&
+                                   EqualsPathIgnoreCase(inst->exe_path, normalized_exe);
+            const bool aumid_match = !aumid.empty() && !inst->aumid.empty() &&
+                                     ::_wcsicmp(inst->aumid.c_str(), aumid.c_str()) == 0;
+            if (exe_match || aumid_match) {
+                return;
+            }
+        }
+    }
+
+    CancelSingleInstanceLaunchWatch();
+
+    const uint64_t watch_id = ++launch_watch_seq_;
+    active_launch_watch_id_ = watch_id;
+    launch_watch_active_ws_ = active_workspace_id_;
+    launch_watch_baseline_active_hwnd_ = window_tracker_->GetActiveWindow();
+    launch_watch_exe_path_ = normalized_exe;
+    launch_watch_aumid_ = aumid;
+    auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    launch_watch_cancel_flag_ = cancel_flag;
+
+    FILETIME now_ft{};
+    ::GetSystemTimeAsFileTime(&now_ft);
+    const uint64_t now_100ns = FileTimeToU64(now_ft);
+    const uint64_t min_creation_100ns = (now_100ns > 30000000ULL) ? (now_100ns - 30000000ULL) : 0ULL;
+    const std::wstring exe_base_name = ExtractExeBaseName(normalized_exe);
+
+    auto bridge = dispatch_bridge_;
+    const uint32_t expected_active_ws = active_workspace_id_;
+    const HWND baseline_fg = ::GetForegroundWindow();
+
+    try {
+        std::thread([bridge = std::move(bridge),
+                     cancel_flag = std::move(cancel_flag),
+                     watch_id,
+                     child_pid,
+                     normalized_exe,
+                     exe_base_name,
+                     best_hwnd,
+                     best_ws_id,
+                     best_pid,
+                     expected_active_ws,
+                     baseline_fg,
+                     min_creation_100ns]() {
+            const auto sleep_cancelable = [&](uint32_t total_ms) -> bool {
+                uint32_t elapsed = 0;
+                while (elapsed < total_ms) {
+                    if (!bridge->alive.load(std::memory_order_acquire) ||
+                        cancel_flag->load(std::memory_order_acquire)) {
+                        return false;
+                    }
+                    const uint32_t chunk = (std::min)(50u, total_ms - elapsed);
+                    ::Sleep(chunk);
+                    elapsed += chunk;
+                }
+                return bridge->alive.load(std::memory_order_acquire) &&
+                       !cancel_flag->load(std::memory_order_acquire);
+            };
+
+            DWORD watch_pid = child_pid;
+            if (watch_pid == 0 && !normalized_exe.empty()) {
+                watch_pid = FindRecentlySpawnedMatchingPid(
+                    normalized_exe, exe_base_name, best_pid, min_creation_100ns);
+                if (watch_pid == 0) {
+                    if (!sleep_cancelable(150u)) {
+                        return;
+                    }
+                    watch_pid = FindRecentlySpawnedMatchingPid(
+                        normalized_exe, exe_base_name, best_pid, min_creation_100ns);
+                }
+            }
+
+            if (watch_pid != 0) {
+                HANDLE hp = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, watch_pid);
+                if (hp != nullptr) {
+                    bool exited = false;
+                    uint32_t waited_ms = 0;
+                    constexpr uint32_t kMaxWaitMs = 4000u;
+                    while (waited_ms < kMaxWaitMs) {
+                        if (!bridge->alive.load(std::memory_order_acquire) ||
+                            cancel_flag->load(std::memory_order_acquire)) {
+                            ::CloseHandle(hp);
+                            return;
+                        }
+                        const DWORD wr = ::WaitForSingleObject(hp, 50u);
+                        if (wr == WAIT_OBJECT_0) {
+                            exited = true;
+                            break;
+                        }
+                        if (wr != WAIT_TIMEOUT) {
+                            ::CloseHandle(hp);
+                            return;
+                        }
+                        waited_ms += 50u;
+                    }
+                    if (!exited) {
+                        // Process stayed alive -> long-running new instance, not a single-instance forwarder.
+                        ::CloseHandle(hp);
+                        return;
+                    }
+                    DWORD exit_code = 0;
+                    const bool got_code = (::GetExitCodeProcess(hp, &exit_code) != FALSE);
+                    ::CloseHandle(hp);
+                    if (got_code && exit_code != 0) {
+                        return;
+                    }
+                } else if (::GetLastError() == ERROR_ACCESS_DENIED) {
+                    // Elevated or protected new instance that Medium IL cannot inspect:
+                    // do not mistake an inaccessible running process for a clean stub exit.
+                    return;
+                }
+                // Post-exit grace window so multi-instance IPC forwarders (e.g. Chrome/VSCode)
+                // finish creating their new window on the active workspace and cancel this watch.
+                if (!sleep_cancelable(350u)) {
+                    return;
+                }
+            } else {
+                // Stub process already exited before snapshot (or UWP/delegate launch):
+                // allow enough grace for any newly created window to show up and cancel us.
+                if (!sleep_cancelable(500u)) {
+                    return;
+                }
+            }
+
+            std::scoped_lock lock(bridge->mutex);
+            if (!bridge->alive.load(std::memory_order_acquire) ||
+                cancel_flag->load(std::memory_order_acquire) ||
+                bridge->bus == nullptr ||
+                bridge->owner == nullptr) {
+                return;
+            }
+
+            bridge->bus->PostCallbackToMainThread([bridge, watch_id, best_hwnd, best_ws_id, expected_active_ws, baseline_fg]() {
+                WorkspaceManager* self = nullptr;
+                {
+                    std::scoped_lock inner_lock(bridge->mutex);
+                    if (!bridge->alive.load(std::memory_order_acquire) || bridge->owner == nullptr) {
+                        return;
+                    }
+                    self = bridge->owner;
+                }
+                if (!self->initialized_ || self->IsSwitching()) {
+                    return;
+                }
+                if (self->active_launch_watch_id_ != watch_id || self->active_workspace_id_ != expected_active_ws) {
+                    return;
+                }
+                const HWND saved_baseline_active = self->launch_watch_baseline_active_hwnd_;
+                self->CancelSingleInstanceLaunchWatch();
+
+                if (!::IsWindow(best_hwnd) ||
+                    self->IsWindowPinnedAllWorkspaces(best_hwnd) ||
+                    self->IsWindowElevatedSticky(best_hwnd)) {
+                    return;
+                }
+                const uint32_t current_ws = self->GetWindowWorkspaceId(best_hwnd);
+                if (current_ws == 0 || current_ws == self->active_workspace_id_ ||
+                    self->FindWorkspace(current_ws) == nullptr) {
+                    return;
+                }
+                if (!self->IsWindowParkedHidden(best_hwnd) && !::IsIconic(best_hwnd) &&
+                    ::IsWindowVisible(best_hwnd)) {
+                    return;
+                }
+
+                // Abort if foreground moved to a different external app while waiting.
+                const HWND fg = ::GetForegroundWindow();
+                if (fg != nullptr && fg != baseline_fg && fg != best_hwnd &&
+                    fg != ::GetShellWindow() && fg != saved_baseline_active) {
+                    DWORD fg_pid = 0;
+                    ::GetWindowThreadProcessId(fg, &fg_pid);
+                    if (fg_pid != 0 && fg_pid != ::GetCurrentProcessId()) {
+                        return;
+                    }
+                }
+
+                LS_LOG_INFO(
+                    "WorkspaceManager",
+                    "Single-instance launch delegated to inactive-workspace HWND 0x{:X}; auto-switching to workspace {}",
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(best_hwnd)),
+                    current_ws);
+                if (self->SwitchToWorkspace(current_ws, true)) {
+                    (void)os::ShellHooks::ActivateWindowWithModalFallback(best_hwnd);
+                }
+            });
+        }).detach();
+    } catch (...) {
+        CancelSingleInstanceLaunchWatch();
+    }
 }
 
 void WorkspaceManager::PruneDeadWindows(bool sync_shm) noexcept {

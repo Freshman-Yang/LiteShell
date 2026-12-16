@@ -23,6 +23,8 @@ add_library(LiteShell.Module.Taskbar STATIC
     WorkspaceManager.cpp
     WorkspaceOverviewWindow.h
     WorkspaceOverviewWindow.cpp
+    WorkspaceThumbnailCompositor.h
+    WorkspaceThumbnailCompositor.cpp
     TaskbarContextMenus.h
     TaskbarContextMenus.cpp
     PinnedTrayStateStore.h

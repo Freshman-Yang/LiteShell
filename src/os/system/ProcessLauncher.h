@@ -42,6 +42,8 @@ struct LaunchRequest {
 struct LaunchOutcome {
     uint32_t process_id = 0;
     bool target_missing = false;
+    std::wstring resolved_exe_path;
+    std::wstring aumid;
 };
 
 class ProcessLauncher {

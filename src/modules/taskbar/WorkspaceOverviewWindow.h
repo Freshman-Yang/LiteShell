@@ -9,6 +9,7 @@
 #include "WindowCardHelpers.h"
 #include "WindowTracker.h"
 #include "WorkspaceManager.h"
+#include "WorkspaceThumbnailCompositor.h"
 #include "ui/Widget.h"
 #include "ui/controls/InlineEditBox.h"
 #include "ui/controls/ScrollBarControl.h"
@@ -104,6 +105,12 @@ public:
     void OnDeviceLostRecovered();
     void TrimResources() noexcept;
 
+    void CaptureWorkspaceDesktopThumbnail(uint32_t workspace_id, HMONITOR preferred_monitor = nullptr);
+    void PruneWorkspaceThumbnails() noexcept;
+    [[nodiscard]] bool ShouldSuppressLeaveCapture() const noexcept {
+        return suppress_leave_capture_ || is_open_;
+    }
+
 protected:
     std::optional<LRESULT> HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) override;
     void OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) override;
@@ -137,7 +144,6 @@ private:
     struct WorkspaceTile {
         uint32_t workspace_id = 0; // 0 = "+ New desktop" tile
         std::wstring name;
-        size_t window_count = 0;
         bool is_new_button = false;
         bool is_active = false;
         bool is_previewed = false;
@@ -176,6 +182,11 @@ private:
     void StopDragEdgeScrollTimer() noexcept;
     void UnregisterAllDwmThumbnails() noexcept;
     void SyncVisibleDwmThumbnails();
+    [[nodiscard]] bool HasNonMinimizedWindowOnWorkspace(uint32_t workspace_id, HMONITOR monitor) const noexcept;
+    [[nodiscard]] std::vector<HWND> CollectActiveWorkspaceWindowsBottomToTop(HMONITOR monitor) const;
+    void SyncActiveWorkspaceLiveTile();
+    void PaintActiveWorkspaceTileOverlay(size_t tile_index, bool can_close_ws, bool is_dark);
+    void SwitchToWorkspaceFromOverview(uint32_t target_ws_id);
     void PaintFrame();
 
     void SetPreviewWorkspace(uint32_t workspace_id);
@@ -217,6 +228,8 @@ private:
     EventBus::ScopedSubscription wallpaper_thumb_sub_;
 
     core::SwapChainSurface surface_;
+    WorkspaceThumbnailCompositor ws_thumb_compositor_;
+    bool suppress_leave_capture_ = false;
     std::shared_ptr<AsyncLifetime> alive_token_;
     WindowCardIconCache icon_cache_;
 

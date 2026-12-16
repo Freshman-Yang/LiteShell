@@ -609,6 +609,11 @@ void WindowTracker::HandleShellWindowEvent(const os::ShellWindowEvent& event) {
                     os::ShellHooks::IsEligibleTaskbarWindow(hwnd)) {
                     const bool is_new = (tracked_windows_.find(hwnd) == tracked_windows_.end());
                     if (UpsertTrackedWindow(hwnd, is_new)) {
+                        if (workspace_manager_ != nullptr &&
+                            workspace_manager_->GetWindowWorkspaceId(hwnd) ==
+                                workspace_manager_->GetActiveWorkspaceId()) {
+                            workspace_manager_->NotifyActiveWorkspaceExternalWindowActivity(hwnd, is_new);
+                        }
                         InvalidateShowDesktopSnapshotIfBroken(hwnd);
                         RebuildGroups();
                         UpdateMonitorAssignmentsAndOcclusion();
@@ -668,6 +673,11 @@ void WindowTracker::HandleShellWindowEvent(const os::ShellWindowEvent& event) {
                 if (UpsertTrackedWindow(hwnd, is_new)) {
                     InvalidateShowDesktopSnapshotIfBroken(hwnd);
                     changed = true;
+                }
+                if (workspace_manager_ != nullptr &&
+                    workspace_manager_->GetWindowWorkspaceId(hwnd) ==
+                        workspace_manager_->GetActiveWorkspaceId()) {
+                    workspace_manager_->NotifyActiveWorkspaceExternalWindowActivity(hwnd, is_new);
                 }
             }
 
@@ -801,9 +811,6 @@ void WindowTracker::HandleShellWindowEvent(const os::ShellWindowEvent& event) {
 
                     if (restored_from_minimize) {
                         InvalidateShowDesktopSnapshotIfBroken(hwnd);
-                        if (snapshot_retired_cb_) {
-                            snapshot_retired_cb_(hwnd);
-                        }
                         if (workspace_manager_ != nullptr &&
                             workspace_manager_->OnWindowExternallyShownOrActivated(hwnd, false)) {
                             break;
@@ -1124,9 +1131,7 @@ bool WindowTracker::UpsertTrackedWindow(
     inst.is_minimized = next_min;
     inst.is_maximized = next_max;
     inst.is_active = next_active;
-    if (was_minimized && !next_min && snapshot_retired_cb_) {
-        snapshot_retired_cb_(hwnd);
-    }
+    (void)was_minimized;
 
     // Cache HICON handle and debounce pixel extraction to avoid GetDIBits churn on HSHELL_REDRAW
     const bool is_cabinet_window = (inst.class_name == L"CabinetWClass");

@@ -845,8 +845,14 @@ bool DesktopNamespaceModel::OpenItem(const ShellNamespaceItem& item, bool force_
             req.kind = LaunchTargetKind::Win32App;
             const auto res = ProcessLauncher::LaunchSync(req);
             if (res.IsOk()) {
-                if (res.Value().process_id != 0) {
-                    os::ShellHooks::UpdateUserLaunchPid(launch_token, res.Value().process_id);
+                if (res.Value().process_id != 0 ||
+                    !res.Value().resolved_exe_path.empty() ||
+                    !res.Value().aumid.empty()) {
+                    os::ShellHooks::UpdateUserLaunchPid(
+                        launch_token,
+                        res.Value().process_id,
+                        res.Value().resolved_exe_path,
+                        res.Value().aumid);
                 }
             } else {
                 os::ShellHooks::CancelUserLaunch(launch_token);
@@ -1043,8 +1049,14 @@ bool DesktopNamespaceModel::OpenPathOrVirtualNode(
         req.target = target;
         const auto res = ProcessLauncher::LaunchSync(req);
         if (res.IsOk()) {
-            if (res.Value().process_id != 0) {
-                os::ShellHooks::UpdateUserLaunchPid(launch_token, res.Value().process_id);
+            if (res.Value().process_id != 0 ||
+                !res.Value().resolved_exe_path.empty() ||
+                !res.Value().aumid.empty()) {
+                os::ShellHooks::UpdateUserLaunchPid(
+                    launch_token,
+                    res.Value().process_id,
+                    res.Value().resolved_exe_path,
+                    res.Value().aumid);
             }
         } else {
             os::ShellHooks::CancelUserLaunch(launch_token);
