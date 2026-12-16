@@ -205,6 +205,8 @@ enum class FluentIconGlyph : wchar_t {
     RingerSilent       = 0xE7ED,
     BellOutline        = 0xF2A3, // Win11 Segoe Fluent Icons hollow notification bell
     BellFilled         = 0xF2A5, // Win11 Segoe Fluent Icons filled notification bell
+    BellSnoozeOutline  = 0xF285, // Win11 Segoe Fluent Icons hollow notification bell with zz (DND off)
+    BellSnoozeFilled   = 0xF2A8, // Win11 Segoe Fluent Icons filled notification bell with zz (DND on)
     RedEye             = 0xE7B3,
     Hide               = 0xED1A,
     QrCode             = 0xED14,

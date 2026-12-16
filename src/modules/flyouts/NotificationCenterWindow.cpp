@@ -1025,12 +1025,12 @@ void NotificationCenterWindow::RenderFrame() {
     ID2D1SolidColorBrush* subtle_text_br = brushes->GetOrCreateSolidBrush(subtle_text_col);
 
     // 2. Headerless Top-Right Controls (no title bar, no header tint, no divider)
-    //    Top-right corner: Frameless bell DND toggle (hollow when off, solid accent when on)
+    //    Top-right corner: Frameless DND bell-zz toggle (hollow U+F285 when off, filled accent U+F2A8 when on)
     //    Left of bell (when items exist): "全部清除" ghost button
     const float btn_top = 7.0f;
     float right_cursor = size_dip.width - 10.0f;
 
-    // 2A. Top-right corner: Frameless bell (hollow U+F2A3 when DND off, filled U+F2A5 when DND on)
+    // 2A. Top-right corner: Frameless DND bell with zz (hollow U+F285 when DND off, filled U+F2A8 when DND on)
     {
         constexpr float kDndBtnW = 28.0f;
         dnd_btn_rect_ = RectF::FromXYWH(
@@ -1048,10 +1048,10 @@ void NotificationCenterWindow::RenderFrame() {
         if (bell_br != nullptr) {
             brushes->DrawIconGlyph(
                 dc,
-                do_not_disturb_ ? FluentIconGlyph::BellFilled : FluentIconGlyph::BellOutline,
+                do_not_disturb_ ? FluentIconGlyph::BellSnoozeFilled : FluentIconGlyph::BellSnoozeOutline,
                 dnd_btn_rect_,
                 bell_br,
-                14.5f);
+                15.5f);
         }
     }
 
