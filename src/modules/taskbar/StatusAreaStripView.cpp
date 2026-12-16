@@ -58,6 +58,26 @@ namespace {
     return fg_hwnd;
 }
 
+// Legacy IMM32 Chinese IMEs always carry device handle prefix 0xE0xx.
+[[nodiscard]] bool IsLegacyChineseImmHkl(HKL hkl) noexcept {
+    if (hkl == nullptr) {
+        return false;
+    }
+    const ULONG_PTR raw = reinterpret_cast<ULONG_PTR>(hkl);
+    const WORD lang_id = LOWORD(raw);
+    const WORD device_id = HIWORD(raw);
+    return PRIMARYLANGID(lang_id) == LANG_CHINESE &&
+           (device_id & 0xF000u) == 0xE000u;
+}
+
+[[nodiscard]] bool IsLegacyImmHkl(HKL hkl) noexcept {
+    if (hkl == nullptr) {
+        return false;
+    }
+    const WORD device_id = HIWORD(reinterpret_cast<ULONG_PTR>(hkl));
+    return (device_id & 0xF000u) == 0xE000u;
+}
+
 // Scoped strictly to Chinese IMEs (zh-CN / zh-TW), excluding pure US keyboard attached under zh profile.
 [[nodiscard]] bool IsChineseImeHkl(HKL hkl) noexcept {
     if (hkl == nullptr) {
@@ -76,6 +96,129 @@ namespace {
         return false;
     }
     return PRIMARYLANGID(device_id) == LANG_CHINESE;
+}
+
+struct TsfKeyboardProfileSummary {
+    bool valid{false};
+    bool has_active{false};
+    TF_INPUTPROCESSORPROFILE active{};
+    int enabled_profile_count{0};
+    bool has_enabled_chinese_tip_for_hkl_lang{false};
+    std::array<HKL, 16> enabled_hkls{};
+    size_t enabled_hkl_count{0};
+    std::array<LANGID, 16> enabled_langs{};
+    size_t enabled_lang_count{0};
+
+    [[nodiscard]] bool HasEnabledHkl(HKL hkl) const noexcept {
+        for (size_t i = 0; i < enabled_hkl_count; ++i) {
+            if (enabled_hkls[i] == hkl) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool HasEnabledLang(LANGID lang_id) const noexcept {
+        for (size_t i = 0; i < enabled_lang_count; ++i) {
+            if (enabled_langs[i] == lang_id) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+// Queries enabled keyboard profiles and the active TSF profile without heap allocation.
+// Distinguishes Chinese TSF TIPs (e.g. Microsoft Pinyin) from pure 0x08040804 US keyboard layouts
+// (including layouts injected into English VMs by RDP / Hyper-V Enhanced Session).
+[[nodiscard]] TsfKeyboardProfileSummary QueryTsfKeyboardProfileSummary(LANGID hkl_lang) noexcept {
+    TsfKeyboardProfileSummary summary{};
+    Microsoft::WRL::ComPtr<ITfInputProcessorProfileMgr> mgr;
+    if (FAILED(::CoCreateInstance(
+            CLSID_TF_InputProcessorProfiles,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&mgr))) ||
+        !mgr) {
+        return summary;
+    }
+
+    TF_INPUTPROCESSORPROFILE active{};
+    if (SUCCEEDED(mgr->GetActiveProfile(GUID_TFCAT_TIP_KEYBOARD, &active)) &&
+        (active.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR ||
+         active.dwProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT)) {
+        summary.has_active = true;
+        summary.active = active;
+    }
+
+    Microsoft::WRL::ComPtr<IEnumTfInputProcessorProfiles> enumerator;
+    if (FAILED(mgr->EnumProfiles(0, &enumerator)) || !enumerator) {
+        return summary;
+    }
+
+    TF_INPUTPROCESSORPROFILE prof{};
+    ULONG fetched = 0;
+    while (enumerator->Next(1, &prof, &fetched) == S_OK && fetched == 1) {
+        if ((prof.dwFlags & TF_IPP_FLAG_ENABLED) == 0u ||
+            (prof.dwFlags & TF_IPP_FLAG_SUBSTITUTEDBYINPUTPROCESSOR) != 0u) {
+            continue;
+        }
+        if (prof.dwProfileType != TF_PROFILETYPE_INPUTPROCESSOR &&
+            prof.dwProfileType != TF_PROFILETYPE_KEYBOARDLAYOUT) {
+            continue;
+        }
+        if (prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR &&
+            !::IsEqualGUID(prof.catid, GUID_TFCAT_TIP_KEYBOARD)) {
+            continue;
+        }
+
+        ++summary.enabled_profile_count;
+
+        if (prof.langid != 0u &&
+            !summary.HasEnabledLang(prof.langid) &&
+            summary.enabled_lang_count < summary.enabled_langs.size()) {
+            summary.enabled_langs[summary.enabled_lang_count++] = prof.langid;
+        }
+        if (prof.hkl != nullptr &&
+            !summary.HasEnabledHkl(prof.hkl) &&
+            summary.enabled_hkl_count < summary.enabled_hkls.size()) {
+            summary.enabled_hkls[summary.enabled_hkl_count++] = prof.hkl;
+        }
+        if (prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR &&
+            PRIMARYLANGID(prof.langid) == LANG_CHINESE &&
+            hkl_lang != 0u &&
+            prof.langid == hkl_lang) {
+            summary.has_enabled_chinese_tip_for_hkl_lang = true;
+        }
+    }
+
+    summary.valid = true;
+    return summary;
+}
+
+[[nodiscard]] bool ResolveIsChineseIme(HKL hkl, const TsfKeyboardProfileSummary& tsf) noexcept {
+    if (hkl == nullptr) {
+        return false;
+    }
+    if (IsLegacyChineseImmHkl(hkl)) {
+        return true;
+    }
+    if (!IsChineseImeHkl(hkl)) {
+        return false;
+    }
+    if (!tsf.valid) {
+        return true;
+    }
+    const LANGID hkl_lang = LOWORD(reinterpret_cast<ULONG_PTR>(hkl));
+    if (tsf.has_active && tsf.active.langid == hkl_lang) {
+        if (tsf.active.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR) {
+            return PRIMARYLANGID(tsf.active.langid) == LANG_CHINESE;
+        }
+        if (tsf.active.dwProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT) {
+            return false;
+        }
+    }
+    return tsf.has_enabled_chinese_tip_for_hkl_lang;
 }
 
 [[nodiscard]] std::wstring TrimTooltipWhitespace(std::wstring_view raw) {
@@ -1034,24 +1177,46 @@ bool StatusAreaStripView::RefreshImeState(bool notify_width_change) noexcept {
         hkl = ::GetKeyboardLayout(0);
     }
 
-    if (!IsChineseImeHkl(hkl)) {
+    const LANGID hkl_lang = (hkl != nullptr) ? LOWORD(reinterpret_cast<ULONG_PTR>(hkl)) : 0u;
+    const TsfKeyboardProfileSummary tsf = QueryTsfKeyboardProfileSummary(hkl_lang);
+
+    if (!ResolveIsChineseIme(hkl, tsf)) {
         ime_is_chinese_ = false;
+        int distinct_layout_count = 0;
         std::array<HKL, 16> hkls{};
         const int raw_count = ::GetKeyboardLayoutList(static_cast<int>(hkls.size()), hkls.data());
-        int distinct_layout_count = 0;
-        for (int i = 0; i < raw_count; ++i) {
-            if (hkls[i] == nullptr) {
-                continue;
-            }
-            bool duplicate = false;
-            for (int j = 0; j < i; ++j) {
-                if (hkls[j] == hkls[i]) {
-                    duplicate = true;
-                    break;
+        if (tsf.valid) {
+            distinct_layout_count = tsf.enabled_profile_count;
+            for (int i = 0; i < raw_count; ++i) {
+                if (!IsLegacyImmHkl(hkls[i])) {
+                    continue;
+                }
+                bool duplicate = false;
+                for (int j = 0; j < i; ++j) {
+                    if (hkls[j] == hkls[i]) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate && !tsf.HasEnabledHkl(hkls[i])) {
+                    ++distinct_layout_count;
                 }
             }
-            if (!duplicate) {
-                ++distinct_layout_count;
+        } else {
+            for (int i = 0; i < raw_count; ++i) {
+                if (hkls[i] == nullptr) {
+                    continue;
+                }
+                bool duplicate = false;
+                for (int j = 0; j < i; ++j) {
+                    if (hkls[j] == hkls[i]) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate) {
+                    ++distinct_layout_count;
+                }
             }
         }
         ime_slot_mode_ = (distinct_layout_count >= 2)
@@ -3411,9 +3576,13 @@ void StatusAreaStripView::ToggleForegroundImeMode() noexcept {
     DWORD focus_tid = 0;
     const HWND target_hwnd = ResolveForegroundFocusWindow(&focus_tid);
     const HKL current_hkl = ::GetKeyboardLayout(focus_tid);
+    const LANGID current_lang = (current_hkl != nullptr)
+        ? LOWORD(reinterpret_cast<ULONG_PTR>(current_hkl))
+        : 0u;
+    const TsfKeyboardProfileSummary tsf = QueryTsfKeyboardProfileSummary(current_lang);
 
     if (target_hwnd != nullptr && ::IsWindow(target_hwnd) && !::IsHungAppWindow(target_hwnd)) {
-        if (IsChineseImeHkl(current_hkl)) {
+        if (ResolveIsChineseIme(current_hkl, tsf)) {
             const HWND ime_hwnd = ::ImmGetDefaultIMEWnd(target_hwnd);
             if (ime_hwnd != nullptr && ::IsWindow(ime_hwnd) && !::IsHungAppWindow(ime_hwnd)) {
                 const bool target_chinese = !ime_is_chinese_;
@@ -3510,21 +3679,28 @@ void StatusAreaStripView::ToggleForegroundImeMode() noexcept {
         }
         for (int step = 0; step < count; ++step) {
             const HKL candidate = hkls[(start_idx + step) % count];
-            if (candidate != nullptr && candidate != current_hkl) {
-                ::PostMessageW(
-                    target_hwnd,
-                    WM_INPUTLANGCHANGEREQUEST,
-                    0,
-                    reinterpret_cast<LPARAM>(candidate));
-                if (host_hwnd_ != nullptr && ::IsWindow(host_hwnd_)) {
-                    ::PostMessageW(
-                        host_hwnd_,
-                        os::InputHookThread::kDefaultImeToggleCandidateMessage,
-                        0,
-                        0);
-                }
-                break;
+            if (candidate == nullptr || candidate == current_hkl) {
+                continue;
             }
+            if (tsf.valid &&
+                !IsLegacyImmHkl(candidate) &&
+                !tsf.HasEnabledHkl(candidate) &&
+                !tsf.HasEnabledLang(LOWORD(reinterpret_cast<ULONG_PTR>(candidate)))) {
+                continue;
+            }
+            ::PostMessageW(
+                target_hwnd,
+                WM_INPUTLANGCHANGEREQUEST,
+                0,
+                reinterpret_cast<LPARAM>(candidate));
+            if (host_hwnd_ != nullptr && ::IsWindow(host_hwnd_)) {
+                ::PostMessageW(
+                    host_hwnd_,
+                    os::InputHookThread::kDefaultImeToggleCandidateMessage,
+                    0,
+                    0);
+            }
+            break;
         }
     }
 }

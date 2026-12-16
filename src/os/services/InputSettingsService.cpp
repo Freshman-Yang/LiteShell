@@ -494,6 +494,17 @@ void BroadcastIntlSettingChange() noexcept {
         &res);
 }
 
+[[nodiscard]] bool IsLegacyChineseImmHklLocal(HKL hkl) noexcept {
+    if (hkl == nullptr) {
+        return false;
+    }
+    const ULONG_PTR raw = reinterpret_cast<ULONG_PTR>(hkl);
+    const LANGID lang_id = LOWORD(raw);
+    const WORD device_id = HIWORD(raw);
+    return PRIMARYLANGID(lang_id) == LANG_CHINESE &&
+           (device_id & 0xF000u) == 0xE000u;
+}
+
 [[nodiscard]] bool IsChineseImeHklLocal(HKL hkl) noexcept {
     if (hkl == nullptr) {
         return false;
@@ -610,8 +621,14 @@ private:
     bool need_com_uninit_ = false;
 };
 
-[[nodiscard]] bool QueryActiveTsfKeyboardProfile(TF_INPUTPROCESSORPROFILE& out_prof) noexcept {
+[[nodiscard]] bool QueryActiveTsfKeyboardProfile(
+    TF_INPUTPROCESSORPROFILE& out_prof,
+    LANGID check_chinese_tip_lang,
+    bool& out_tsf_enum_valid,
+    bool& out_has_enabled_chinese_tip_for_lang) noexcept {
     out_prof = {};
+    out_tsf_enum_valid = false;
+    out_has_enabled_chinese_tip_for_lang = false;
     ScopedTsfThreadActivation tsf_guard;
     Microsoft::WRL::ComPtr<ITfInputProcessorProfileMgr> mgr;
     if (FAILED(::CoCreateInstance(
@@ -622,6 +639,27 @@ private:
         !mgr) {
         return false;
     }
+
+    Microsoft::WRL::ComPtr<IEnumTfInputProcessorProfiles> enumerator;
+    if (SUCCEEDED(mgr->EnumProfiles(0, &enumerator)) && enumerator) {
+        TF_INPUTPROCESSORPROFILE prof{};
+        ULONG fetched = 0;
+        while (enumerator->Next(1, &prof, &fetched) == S_OK && fetched == 1) {
+            if ((prof.dwFlags & TF_IPP_FLAG_ENABLED) == 0u ||
+                (prof.dwFlags & TF_IPP_FLAG_SUBSTITUTEDBYINPUTPROCESSOR) != 0u) {
+                continue;
+            }
+            if (prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR &&
+                ::IsEqualGUID(prof.catid, GUID_TFCAT_TIP_KEYBOARD) &&
+                PRIMARYLANGID(prof.langid) == LANG_CHINESE &&
+                check_chinese_tip_lang != 0u &&
+                prof.langid == check_chinese_tip_lang) {
+                out_has_enabled_chinese_tip_for_lang = true;
+            }
+        }
+        out_tsf_enum_valid = true;
+    }
+
     return SUCCEEDED(mgr->GetActiveProfile(GUID_TFCAT_TIP_KEYBOARD, &out_prof));
 }
 
@@ -1345,13 +1383,16 @@ ForegroundImeStatus QueryForegroundImeStatus(HWND target_hwnd) noexcept {
     }
     status.current_hkl = hkl;
 
-    BOOL per_app = FALSE;
-    (void)::SystemParametersInfoW(SPI_GETTHREADLOCALINPUTSETTINGS, 0, &per_app, 0);
-
     const LANGID hkl_lang = (hkl != nullptr) ? LOWORD(reinterpret_cast<ULONG_PTR>(hkl)) : 0u;
     TF_INPUTPROCESSORPROFILE tsf_prof{};
-    const bool got_tsf = QueryActiveTsfKeyboardProfile(tsf_prof);
-    if (got_tsf && (!per_app || hkl_lang == 0u || tsf_prof.langid == hkl_lang)) {
+    bool tsf_enum_valid = false;
+    bool has_enabled_chinese_tip = false;
+    const bool got_tsf = QueryActiveTsfKeyboardProfile(
+        tsf_prof, hkl_lang, tsf_enum_valid, has_enabled_chinese_tip);
+
+    if (IsLegacyChineseImmHklLocal(hkl)) {
+        status.is_chinese_ime = true;
+    } else if (got_tsf && (hkl_lang == 0u || tsf_prof.langid == hkl_lang)) {
         if (tsf_prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR) {
             status.has_active_tip = true;
             status.active_profile_id = FormatTipProfileId(
@@ -1361,10 +1402,12 @@ ForegroundImeStatus QueryForegroundImeStatus(HWND target_hwnd) noexcept {
             status.has_active_tip = false;
             status.is_chinese_ime = false;
         } else {
-            status.is_chinese_ime = IsChineseImeHklLocal(hkl);
+            status.is_chinese_ime = IsChineseImeHklLocal(hkl) &&
+                (!tsf_enum_valid || has_enabled_chinese_tip);
         }
     } else {
-        status.is_chinese_ime = IsChineseImeHklLocal(hkl);
+        status.is_chinese_ime = IsChineseImeHklLocal(hkl) &&
+            (!tsf_enum_valid || has_enabled_chinese_tip);
     }
 
     if (!status.is_chinese_ime) {
