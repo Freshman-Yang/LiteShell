@@ -1401,6 +1401,9 @@ PrivacyConsentSnapshot PrivacyAccessService::QueryConsentSnapshot() noexcept {
         // missing triggers camsvc lazy-init (SetDefaultConsent) which persists
         // defaults to both DB and registry — notably writing location\NonPackaged=Deny
         // (due to InitUserGlobalConsentDenied=1) and breaking desktop Wi-Fi scanning.
+        // Note: Desktop ("NonPackaged") consent maps to Settings' ClassicGlobal switch
+        // and must use GetUserAppConsent / SetUserAppConsent (not *WithConsentId,
+        // which targets a separate UserGlobalWithConsentID table on Win11 26H2+).
         const bool has_sys_val = ReadConsentStoreValue(HKEY_LOCAL_MACHINE, cap_name, nullptr);
         const bool has_usr_val = ReadConsentStoreValue(HKEY_CURRENT_USER, cap_name, nullptr);
         const bool has_np_val = ReadConsentStoreValue(HKEY_CURRENT_USER, cap_name, L"NonPackaged");
@@ -1455,8 +1458,7 @@ PrivacyConsentSnapshot PrivacyAccessService::QueryConsentSnapshot() noexcept {
 
         if (has_np_val && has_mgr) {
             Microsoft::WRL::ComPtr<ICamConsent> np_c;
-            if (SUCCEEDED(mgr->GetUserGlobalConsentWithConsentId(hsid.Get(), hnp.Get(), &np_c)) &&
-                np_c) {
+            if (SUCCEEDED(mgr->GetUserAppConsent(hsid.Get(), hnp.Get(), &np_c)) && np_c) {
                 read_consent(np_c.Get(), out.non_packaged, out.non_packaged_locked_by_policy);
                 out.queried = true;
             }
@@ -1635,7 +1637,7 @@ PrivacyOpResult PrivacyAccessService::SetNonPackagedConsent(
     }
     ScopedHString hsid(sid);
     ScopedHString hnp(L"NonPackaged");
-    hr = mgr->SetUserGlobalConsentWithConsentId(hsid.Get(), hnp.Get(), allow ? 1 : 2);
+    hr = mgr->SetUserAppConsent(hsid.Get(), hnp.Get(), allow ? 1 : 2);
     res.ok = SUCCEEDED(hr);
     res.access_denied = (hr == E_ACCESSDENIED);
     res.error_code = static_cast<int32_t>(hr);
