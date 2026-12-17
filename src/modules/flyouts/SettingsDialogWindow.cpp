@@ -6852,17 +6852,37 @@ private:
     void BuildSecurityTab() {
         BuildPrivacySection();
 
-        if (!os::IsDefenderAvailable()) {
-            return;
-        }
-
         if (!owner_->defender_status_loaded_ && !owner_->defender_status_loading_) {
             owner_->RefreshDefenderStatusAsync();
         }
 
+        const bool has_defender = os::IsDefenderAvailable();
         const auto& st = owner_->defender_status_;
         const auto& adm = owner_->defender_admin_;
         const bool busy = owner_->defender_op_busy_ || owner_->defender_scan_running_;
+        const bool third_party_takeover = st.third_party_av_detected;
+        const bool show_av_section = has_defender || third_party_takeover;
+        const bool defender_interactive = owner_->IsDefenderInteractive();
+        const bool defender_disabled = !defender_interactive;
+        const bool defender_passive =
+            defender_interactive && third_party_takeover &&
+            (st.operating_mode == os::DefenderOperatingMode::Passive);
+
+        auto contains_icase = [](std::wstring_view haystack, std::wstring_view needle) noexcept -> bool {
+            if (needle.empty()) return true;
+            if (haystack.size() < needle.size()) return false;
+            for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+                bool eq = true;
+                for (size_t j = 0; j < needle.size(); ++j) {
+                    if (std::towlower(haystack[i + j]) != std::towlower(needle[j])) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq) return true;
+            }
+            return false;
+        };
 
         auto format_action_label = [](uint8_t action_id, bool is_active) -> std::wstring_view {
             if (is_active) return TrZhEn(L"活跃威胁", L"Active");
@@ -6888,7 +6908,9 @@ private:
 
         // --------------------------------------------------------------------
         // Group 1: Protection overview & on-demand scans
+        // Hidden when Microsoft Defender is absent and no 3rd-party AV is registered in WSC.
         // --------------------------------------------------------------------
+        if (show_av_section) {
         AddSectionHeader(
             std::wstring(TrZhEn(L"病毒与威胁防护", L"Virus & threat protection")));
 
@@ -7038,6 +7060,170 @@ private:
                         sub_view = TrZhEn(L"可在下方设置中开启", L"Re-enable below");
                         break;
 
+                    // Third-party Antivirus (ThreatProtectionShield / WSC status codes)
+                    case 54:
+                    case 55:
+                    case 56:
+                    case 57:
+                    case 58:
+                    case 59:
+                    case 60:
+                    case 61:
+                    case 62:
+                    case 63:
+                    case 64:
+                    case 65:
+                    case 66:
+                    case 67:
+                    case 68:
+                    case 69:
+                    case 70:
+                    case 71:
+                    case 72:
+                    case 73:
+                    case 74:
+                    case 75:
+                    case 76:
+                    case 77:
+                    case 78:
+                    case 79:
+                    case 80:
+                    case 81:
+                    case 82:
+                    case 83:
+                    case 84:
+                    case 86:
+                    case 87:
+                    case 88:
+                    case 89:
+                    case 143: {
+                        std::wstring_view av_name = alert.provider_name;
+                        if (av_name.empty() &&
+                            alert.status_code != 88u && alert.status_code != 89u &&
+                            st.third_party_antivirus_products.size() == 1u &&
+                            !st.third_party_antivirus_products.front().display_name.empty()) {
+                            av_name = st.third_party_antivirus_products.front().display_name;
+                        }
+                        const std::wstring_view av_label = av_name.empty()
+                            ? TrZhEn(L"第三方防毒软件", L"Third-party antivirus")
+                            : av_name;
+                        switch (alert.status_code) {
+                            case 54:
+                                out_title = I18n::IsEnglish()
+                                    ? std::format(L"{} is turned off", av_label)
+                                    : ZhUiStr(std::format(L"{} 已关闭", av_label));
+                                sub_view = TrZhEn(L"实时防毒防护未开启", L"Antivirus protection is off");
+                                break;
+                            case 55:
+                                out_title = I18n::IsEnglish()
+                                    ? std::format(L"{} has expired", av_label)
+                                    : ZhUiStr(std::format(L"{} 授权已过期", av_label));
+                                sub_view = TrZhEn(L"请在防毒软件中续订或更新", L"Renew or update in app");
+                                break;
+                            case 56:
+                                out_title = I18n::IsEnglish()
+                                    ? std::format(L"{} definitions out of date", av_label)
+                                    : ZhUiStr(std::format(L"{} 病毒库已过期", av_label));
+                                sub_view = TrZhEn(L"请在防毒软件中更新定义库", L"Update definitions in app");
+                                break;
+                            case 57:
+                                out_title = I18n::IsEnglish()
+                                    ? std::format(L"{} is snoozed", av_label)
+                                    : ZhUiStr(std::format(L"{} 防护已暂停", av_label));
+                                sub_view = TrZhEn(L"实时防护已暂时关闭", L"Protection temporarily paused");
+                                break;
+                            case 58:
+                                out_title = I18n::IsEnglish()
+                                    ? std::format(L"{} expiring soon", av_label)
+                                    : ZhUiStr(std::format(L"{} 授权即将过期", av_label));
+                                sub_view = TrZhEn(L"请及时检查防毒软件授权", L"Check subscription in app");
+                                break;
+                            case 59:
+                                out_title = I18n::IsEnglish()
+                                    ? std::format(L"{} recommends a scan", av_label)
+                                    : ZhUiStr(std::format(L"{} 建议执行扫描", av_label));
+                                sub_view = TrZhEn(L"请在防毒软件中运行扫描", L"Run scan in antivirus app");
+                                break;
+                            case 60:
+                                out_title = I18n::IsEnglish()
+                                    ? std::format(L"{} requires a scan", av_label)
+                                    : ZhUiStr(std::format(L"{} 需要立即扫描", av_label));
+                                sub_view = TrZhEn(L"防毒软件检测到需处理项", L"Action needed in antivirus app");
+                                break;
+                            case 61:
+                                out_title = I18n::IsEnglish()
+                                    ? std::format(L"{} settings need review", av_label)
+                                    : ZhUiStr(std::format(L"{} 建议检查防护设置", av_label));
+                                sub_view = TrZhEn(L"部分防护选项建议调整", L"Review settings in app");
+                                break;
+                            case 62:
+                                out_title = I18n::IsEnglish()
+                                    ? std::format(L"{} settings require action", av_label)
+                                    : ZhUiStr(std::format(L"{} 防护设置异常", av_label));
+                                sub_view = TrZhEn(L"关键防护设置需在软件中处理", L"Fix settings in app");
+                                break;
+                            case 63:
+                                out_title = I18n::IsEnglish()
+                                    ? std::format(L"{} update recommended", av_label)
+                                    : ZhUiStr(std::format(L"{} 建议更新病毒库", av_label));
+                                sub_view = TrZhEn(L"有可用的防护或病毒库更新", L"Protection update available");
+                                break;
+                            case 64:
+                                out_title = I18n::IsEnglish()
+                                    ? std::format(L"{} update required", av_label)
+                                    : ZhUiStr(std::format(L"{} 需要更新病毒库", av_label));
+                                sub_view = TrZhEn(L"请在防毒软件中立即更新", L"Update protection in app");
+                                break;
+                            case 65:
+                            case 66:
+                            case 67:
+                            case 68:
+                                out_title = I18n::IsEnglish()
+                                    ? std::format(L"{} has recommended actions", av_label)
+                                    : ZhUiStr(std::format(L"{} 存在安全建议", av_label));
+                                sub_view = TrZhEn(L"请检查扫描、设置或病毒库更新", L"Review scan, settings, or updates");
+                                break;
+                            case 86:
+                                out_title = I18n::IsEnglish()
+                                    ? std::format(L"{} has a warning", av_label)
+                                    : ZhUiStr(std::format(L"{} 存在安全警告", av_label));
+                                sub_view = TrZhEn(L"请打开防毒软件查看详情", L"Open antivirus app for details");
+                                break;
+                            case 87:
+                                out_title = I18n::IsEnglish()
+                                    ? std::format(L"{} needs attention", av_label)
+                                    : ZhUiStr(std::format(L"{} 状态异常", av_label));
+                                sub_view = TrZhEn(L"防护已关闭或存在异常，请在软件中处理", L"Protection off or action needed");
+                                break;
+                            case 88:
+                                out_title = std::wstring(TrZhEn(
+                                    L"多个防毒软件存在安全警告",
+                                    L"Antivirus apps have warnings"));
+                                sub_view = TrZhEn(L"请检查已安装的防毒软件状态", L"Check your antivirus apps");
+                                break;
+                            case 89:
+                                out_title = std::wstring(TrZhEn(
+                                    L"多个防毒软件状态异常",
+                                    L"Antivirus apps need attention"));
+                                sub_view = TrZhEn(L"请检查已安装的防毒软件状态", L"Check your antivirus apps");
+                                break;
+                            case 143:
+                                out_title = I18n::IsEnglish()
+                                    ? std::format(L"{} status unknown", av_label)
+                                    : ZhUiStr(std::format(L"{} 状态未知", av_label));
+                                sub_view = TrZhEn(L"无法确认防毒软件运行状态", L"Unable to verify antivirus status");
+                                break;
+                            default:
+                                // 69..84: multi-subpillar error combinations
+                                out_title = I18n::IsEnglish()
+                                    ? std::format(L"{} requires attention", av_label)
+                                    : ZhUiStr(std::format(L"{} 存在多项异常需处理", av_label));
+                                sub_view = TrZhEn(L"请在防毒软件中检查扫描、设置或更新", L"Check scan, settings, or updates");
+                                break;
+                        }
+                        break;
+                    }
+
                     // Firewall & Network
                     case 25:
                     case 26:
@@ -7113,14 +7299,16 @@ private:
                 r.alert_tone = (alert.severity == os::SecurityHealthSeverity::Error) ? 2u : 1u;
                 describe_alert(alert, r.title, r.subtitle);
 
-                if (alert.pillar == os::SecurityHealthPillar::FirewallAndNetwork) {
+                if (alert.pillar == os::SecurityHealthPillar::FirewallAndNetwork &&
+                    os::IsWindowsFirewallCplAvailable()) {
                     InlineActionBtn fw_btn{};
                     fw_btn.label = std::wstring(TrZhEn(L"打开防火墙", L"Open Firewall"));
                     fw_btn.on_click = [this](const RectI&) {
                         if (owner_) owner_->LaunchWindowsFirewallCpl();
                     };
                     r.buttons.push_back(std::move(fw_btn));
-                } else if (alert.pillar == os::SecurityHealthPillar::VirusAndThreat &&
+                } else if (!defender_disabled &&
+                           alert.pillar == os::SecurityHealthPillar::VirusAndThreat &&
                            (alert.status_code == 11u || alert.status_code == 12u || alert.status_code == 18u)) {
                     InlineActionBtn upd_btn{};
                     upd_btn.label = std::wstring(TrZhEn(L"更新病毒库", L"Update definitions"));
@@ -7129,7 +7317,8 @@ private:
                         if (owner_) owner_->RunDefenderSignatureUpdateAsync();
                     };
                     r.buttons.push_back(std::move(upd_btn));
-                } else if (alert.pillar == os::SecurityHealthPillar::VirusAndThreat &&
+                } else if (!defender_disabled &&
+                           alert.pillar == os::SecurityHealthPillar::VirusAndThreat &&
                            (alert.status_code == 8u || alert.status_code == 13u || alert.status_code == 14u)) {
                     InlineActionBtn scan_btn{};
                     scan_btn.label = std::wstring(TrZhEn(L"快速扫描", L"Quick scan"));
@@ -7162,7 +7351,145 @@ private:
         }
 
         // Status summary + Quick Scan / Update Definitions (Medium-IL, no UAC)
-        {
+        if (third_party_takeover) {
+            auto format_third_party_status = [](const os::ThirdPartyAntivirusProduct& p,
+                                                std::wstring& out_badge,
+                                                std::wstring& out_sub) {
+                using S = os::AntivirusProductState;
+                using Sig = os::AntivirusSignatureState;
+                using Sub = os::AntivirusSubstatus;
+
+                const bool sub_need =
+                    p.scan_substatus == Sub::ActionNeeded ||
+                    p.settings_substatus == Sub::ActionNeeded ||
+                    p.updates_substatus == Sub::ActionNeeded;
+                const bool sub_rec =
+                    p.scan_substatus == Sub::ActionRecommended ||
+                    p.settings_substatus == Sub::ActionRecommended ||
+                    p.updates_substatus == Sub::ActionRecommended;
+
+                if (p.state == S::Off) {
+                    out_badge = std::wstring(TrZhEn(L"保护已关闭", L"Turned off"));
+                    out_sub = std::wstring(TrZhEn(
+                        L"防毒防护已交由第三方软件，但当前已关闭，请在软件中开启",
+                        L"Real-time antivirus protection is turned off — open app to turn on"));
+                } else if (p.state == S::Expired) {
+                    out_badge = std::wstring(TrZhEn(L"授权已过期", L"Expired"));
+                    out_sub = std::wstring(TrZhEn(
+                        L"防毒软件授权已过期，请在软件中续订或处理",
+                        L"Subscription expired — renew or manage in antivirus app"));
+                } else if (p.state == S::Snoozed) {
+                    if (p.signature_state == Sig::OutOfDate) {
+                        out_badge = std::wstring(TrZhEn(L"已暂停 · 病毒库过期", L"Snoozed · Out of date"));
+                        out_sub = std::wstring(TrZhEn(
+                            L"第三方实时防护已暂停且病毒库已过期，请在软件中恢复并更新",
+                            L"Protection is snoozed and definitions are out of date — open app"));
+                    } else {
+                        out_badge = std::wstring(TrZhEn(L"保护已暂停", L"Snoozed"));
+                        out_sub = std::wstring(TrZhEn(
+                            L"第三方实时防护已暂时关闭，请在软件中恢复",
+                            L"Third-party protection is snoozed — resume in antivirus app"));
+                    }
+                } else if (p.state == S::On) {
+                    if (p.signature_state == Sig::OutOfDate) {
+                        out_badge = std::wstring(TrZhEn(L"病毒库已过期", L"Definitions out of date"));
+                        out_sub = std::wstring(TrZhEn(
+                            L"已接管实时防毒防护 · 病毒库已过期，请在软件中更新",
+                            L"Providing real-time protection · Definitions out of date"));
+                    } else if (p.days_until_expired > 0u) {
+                        out_badge = std::wstring(TrZhEn(L"即将过期", L"Expiring soon"));
+                        out_sub = I18n::IsEnglish()
+                            ? std::format(L"Providing real-time protection · Expires in {} days", p.days_until_expired)
+                            : ZhUiStr(std::format(L"已接管实时防毒防护 · 授权将于 {} 天后过期", p.days_until_expired));
+                    } else if (sub_need || sub_rec) {
+                        out_badge = std::wstring(TrZhEn(L"需要关注", L"Needs attention"));
+                        out_sub = std::wstring(TrZhEn(
+                            L"已接管实时防毒防护 · 软件存在待处理的扫描、设置或更新提醒",
+                            L"Providing real-time protection · Review pending alerts in app"));
+                    } else {
+                        out_badge = std::wstring(TrZhEn(L"保护已启用", L"Protected"));
+                        out_sub = (p.signature_state == Sig::UpToDate)
+                            ? std::wstring(TrZhEn(
+                                  L"已接管实时防毒防护 · 病毒库最新",
+                                  L"Providing real-time protection · Definitions up to date"))
+                            : std::wstring(TrZhEn(
+                                  L"已接管实时防毒防护",
+                                  L"Providing real-time antivirus protection"));
+                    }
+                } else {
+                    out_badge = std::wstring(TrZhEn(L"第三方防护", L"Third-party AV"));
+                    out_sub = std::wstring(TrZhEn(
+                        L"已检测到第三方防毒软件接管，无法确认详细状态",
+                        L"Third-party antivirus detected; detailed status unavailable"));
+                }
+            };
+
+            for (const auto& prod : st.third_party_antivirus_products) {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.title = prod.display_name.empty()
+                    ? std::wstring(TrZhEn(L"第三方防毒软件", L"Third-party antivirus"))
+                    : prod.display_name;
+                r.height_dip = kCardRowTallHeightDip;
+                format_third_party_status(prod, r.badge_text, r.subtitle);
+                rows_.push_back(std::move(r));
+            }
+
+            // Secondary Microsoft Defender status row (only when Defender is installed on this OS)
+            if (has_defender) {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.title = L"Microsoft Defender";
+                r.height_dip = kCardRowTallHeightDip;
+
+                if (defender_disabled) {
+                    r.badge_text = std::wstring(TrZhEn(L"已停用", L"Disabled"));
+                    r.subtitle = std::wstring(TrZhEn(
+                        L"防毒防护已由第三方软件接管，Defender 扫描与实时防护已停用",
+                        L"Managed by third-party antivirus; Defender scans and real-time protection are disabled"));
+                } else {
+                    if (contains_icase(st.am_running_mode, L"SxS")) {
+                        r.badge_text = std::wstring(TrZhEn(L"定期扫描模式", L"Periodic scanning"));
+                    } else if (contains_icase(st.am_running_mode, L"EDR")) {
+                        r.badge_text = std::wstring(TrZhEn(L"被动模式 · EDR", L"Passive · EDR"));
+                    } else {
+                        r.badge_text = std::wstring(TrZhEn(L"被动模式", L"Passive mode"));
+                    }
+
+                    if (!owner_->defender_busy_label_.empty()) {
+                        r.subtitle = owner_->defender_busy_label_;
+                    } else if (!st.signature_version.empty()) {
+                        r.subtitle = I18n::IsEnglish()
+                            ? std::format(L"Real-time by 3rd-party · Defs {}", st.signature_version)
+                            : ZhUiStr(std::format(L"第三方提供实时防护 · 病毒库 {}", st.signature_version));
+                    } else {
+                        r.subtitle = std::wstring(TrZhEn(
+                            L"由第三方提供实时防护，Defender 仅作按需辅助",
+                            L"Real-time by third-party AV; Defender assists on demand"));
+                    }
+
+                    InlineActionBtn scan_btn{};
+                    scan_btn.label = owner_->defender_scan_running_
+                        ? std::wstring(TrZhEn(L"扫描中...", L"Scanning..."))
+                        : std::wstring(TrZhEn(L"快速扫描", L"Quick scan"));
+                    scan_btn.enabled = !busy;
+                    scan_btn.on_click = [this](const RectI&) {
+                        if (owner_) owner_->RunDefenderScanAsync(1);
+                    };
+                    r.buttons.push_back(std::move(scan_btn));
+
+                    InlineActionBtn upd_btn{};
+                    upd_btn.label = std::wstring(TrZhEn(L"更新病毒库", L"Update definitions"));
+                    upd_btn.enabled = !busy;
+                    upd_btn.on_click = [this](const RectI&) {
+                        if (owner_) owner_->RunDefenderSignatureUpdateAsync();
+                    };
+                    r.buttons.push_back(std::move(upd_btn));
+                }
+
+                rows_.push_back(std::move(r));
+            }
+        } else {
             SettingRow r{};
             r.kind = RowKind::ActionPair;
             r.title = L"Microsoft Defender";
@@ -7211,7 +7538,7 @@ private:
             scan_btn.label = owner_->defender_scan_running_
                 ? std::wstring(TrZhEn(L"扫描中...", L"Scanning..."))
                 : std::wstring(TrZhEn(L"快速扫描", L"Quick scan"));
-            scan_btn.enabled = !busy;
+            scan_btn.enabled = defender_interactive && !busy;
             scan_btn.on_click = [this](const RectI&) {
                 if (owner_) owner_->RunDefenderScanAsync(1);
             };
@@ -7219,7 +7546,7 @@ private:
 
             InlineActionBtn upd_btn{};
             upd_btn.label = std::wstring(TrZhEn(L"更新病毒库", L"Update definitions"));
-            upd_btn.enabled = !busy;
+            upd_btn.enabled = defender_interactive && !busy;
             upd_btn.on_click = [this](const RectI&) {
                 if (owner_) owner_->RunDefenderSignatureUpdateAsync();
             };
@@ -7228,8 +7555,8 @@ private:
             rows_.push_back(std::move(r));
         }
 
-        // Custom / Full scan & Cancel scan
-        {
+        // Custom / Full scan & Cancel scan (hidden when Defender is disabled under 3rd-party AV)
+        if (!defender_disabled) {
             SettingRow r{};
             r.kind = RowKind::ActionPair;
             r.title = std::wstring(TrZhEn(L"按需扫描", L"On-demand scans"));
@@ -7280,9 +7607,9 @@ private:
         }
 
         // --------------------------------------------------------------------
-        // Group 2: Quarantine
+        // Group 2: Quarantine (hidden when Defender is disabled under 3rd-party AV)
         // --------------------------------------------------------------------
-        {
+        if (!defender_disabled) {
             std::vector<InlineActionBtn> hdr_btns;
             if (adm.loaded) {
                 if (!adm.quarantine_items.empty()) {
@@ -7310,74 +7637,74 @@ private:
             AddSectionHeader(
                 std::wstring(TrZhEn(L"隔离区", L"Quarantine")),
                 std::move(hdr_btns));
-        }
 
-        if (!adm.loaded) {
-            SettingRow r{};
-            r.kind = RowKind::ActionPair;
-            r.title = std::wstring(TrZhEn(L"隔离区项目", L"Quarantined items"));
-            r.subtitle = std::wstring(TrZhEn(
-                L"需管理员权限以查看已隔离项目",
-                L"Admin permission required to view quarantined items"));
-            r.height_dip = kCardRowTallHeightDip;
-
-            InlineActionBtn btn{};
-            btn.label = owner_->defender_admin_loading_
-                ? std::wstring(TrZhEn(L"加载中...", L"Loading..."))
-                : std::wstring(TrZhEn(L"加载", L"Load"));
-            btn.icon = core::FluentIconGlyph::ShieldAdmin;
-            btn.enabled = !owner_->defender_admin_loading_ && !owner_->defender_op_busy_;
-            btn.on_click = [this](const RectI&) {
-                if (owner_) owner_->LoadDefenderAdminSnapshotAsync();
-            };
-            r.buttons.push_back(std::move(btn));
-            rows_.push_back(std::move(r));
-        } else if (adm.quarantine_items.empty()) {
-            SettingRow r{};
-            r.kind = RowKind::EmptyHint;
-            r.title = std::wstring(TrZhEn(
-                L"暂无已隔离项目",
-                L"No quarantined items"));
-            r.height_dip = 46.0f;
-            rows_.push_back(std::move(r));
-        } else {
-            for (const auto& item : adm.quarantine_items) {
+            if (!adm.loaded) {
                 SettingRow r{};
-                r.kind = RowKind::CustomScanRoot;
-                r.title = item.threat_name.empty()
-                    ? std::wstring(TrZhEn(L"已隔离项目", L"Quarantined item"))
-                    : item.threat_name;
-                const std::wstring path_disp =
-                    item.file_path.empty() ? item.raw_resource : item.file_path;
-                r.subtitle = item.quarantine_time_utc.empty()
-                    ? path_disp
-                    : std::format(L"{}  ·  {} UTC", path_disp, item.quarantine_time_utc);
+                r.kind = RowKind::ActionPair;
+                r.title = std::wstring(TrZhEn(L"隔离区项目", L"Quarantined items"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"需管理员权限以查看已隔离项目",
+                    L"Admin permission required to view quarantined items"));
                 r.height_dip = kCardRowTallHeightDip;
 
-                if (!item.file_path.empty()) {
-                    InlineActionBtn excl_restore{};
-                    excl_restore.label = std::wstring(TrZhEn(L"还原并排除", L"Restore & exclude"));
-                    excl_restore.enabled = !owner_->defender_op_busy_;
-                    excl_restore.on_click = [this, item](const RectI&) {
-                        if (owner_) owner_->RestoreDefenderQuarantineItemAsync(item, true);
-                    };
-                    r.buttons.push_back(std::move(excl_restore));
-                }
-
-                InlineActionBtn restore_only{};
-                restore_only.label = std::wstring(TrZhEn(L"还原", L"Restore"));
-                restore_only.enabled = !owner_->defender_op_busy_;
-                restore_only.on_click = [this, item](const RectI&) {
-                    if (owner_) owner_->RestoreDefenderQuarantineItemAsync(item, false);
+                InlineActionBtn btn{};
+                btn.label = owner_->defender_admin_loading_
+                    ? std::wstring(TrZhEn(L"加载中...", L"Loading..."))
+                    : std::wstring(TrZhEn(L"加载", L"Load"));
+                btn.icon = core::FluentIconGlyph::ShieldAdmin;
+                btn.enabled = !owner_->defender_admin_loading_ && !owner_->defender_op_busy_;
+                btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->LoadDefenderAdminSnapshotAsync();
                 };
-                r.buttons.push_back(std::move(restore_only));
-
+                r.buttons.push_back(std::move(btn));
                 rows_.push_back(std::move(r));
+            } else if (adm.quarantine_items.empty()) {
+                SettingRow r{};
+                r.kind = RowKind::EmptyHint;
+                r.title = std::wstring(TrZhEn(
+                    L"暂无已隔离项目",
+                    L"No quarantined items"));
+                r.height_dip = 46.0f;
+                rows_.push_back(std::move(r));
+            } else {
+                for (const auto& item : adm.quarantine_items) {
+                    SettingRow r{};
+                    r.kind = RowKind::CustomScanRoot;
+                    r.title = item.threat_name.empty()
+                        ? std::wstring(TrZhEn(L"已隔离项目", L"Quarantined item"))
+                        : item.threat_name;
+                    const std::wstring path_disp =
+                        item.file_path.empty() ? item.raw_resource : item.file_path;
+                    r.subtitle = item.quarantine_time_utc.empty()
+                        ? path_disp
+                        : std::format(L"{}  ·  {} UTC", path_disp, item.quarantine_time_utc);
+                    r.height_dip = kCardRowTallHeightDip;
+
+                    if (!item.file_path.empty()) {
+                        InlineActionBtn excl_restore{};
+                        excl_restore.label = std::wstring(TrZhEn(L"还原并排除", L"Restore & exclude"));
+                        excl_restore.enabled = !owner_->defender_op_busy_;
+                        excl_restore.on_click = [this, item](const RectI&) {
+                            if (owner_) owner_->RestoreDefenderQuarantineItemAsync(item, true);
+                        };
+                        r.buttons.push_back(std::move(excl_restore));
+                    }
+
+                    InlineActionBtn restore_only{};
+                    restore_only.label = std::wstring(TrZhEn(L"还原", L"Restore"));
+                    restore_only.enabled = !owner_->defender_op_busy_;
+                    restore_only.on_click = [this, item](const RectI&) {
+                        if (owner_) owner_->RestoreDefenderQuarantineItemAsync(item, false);
+                    };
+                    r.buttons.push_back(std::move(restore_only));
+
+                    rows_.push_back(std::move(r));
+                }
             }
         }
 
-        // Recent threat detections (Medium-IL read-only)
-        if (!st.recent_threats.empty()) {
+        // Recent threat detections (Medium-IL read-only; hidden when Defender is disabled)
+        if (!defender_disabled && !st.recent_threats.empty()) {
             AddSectionHeader(std::wstring(TrZhEn(L"保护历史记录", L"Protection history")));
             for (const auto& rec : st.recent_threats) {
                 SettingRow r{};
@@ -7396,9 +7723,9 @@ private:
         }
 
         // --------------------------------------------------------------------
-        // Group 3: Exclusions
+        // Group 3: Exclusions (hidden when Defender is disabled under 3rd-party AV)
         // --------------------------------------------------------------------
-        {
+        if (!defender_disabled) {
             std::vector<InlineActionBtn> hdr_btns;
             {
                 InlineActionBtn add_file{};
@@ -7423,77 +7750,78 @@ private:
             AddSectionHeader(
                 std::wstring(TrZhEn(L"排除项", L"Exclusions")),
                 std::move(hdr_btns));
-        }
 
-        if (!adm.loaded) {
-            SettingRow r{};
-            r.kind = RowKind::ActionPair;
-            r.title = std::wstring(TrZhEn(L"系统排除项", L"System exclusions"));
-            r.subtitle = std::wstring(TrZhEn(
-                L"需管理员权限以查看现有排除项",
-                L"Admin permission required to view exclusions"));
-            r.height_dip = kCardRowTallHeightDip;
+            if (!adm.loaded) {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.title = std::wstring(TrZhEn(L"系统排除项", L"System exclusions"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"需管理员权限以查看现有排除项",
+                    L"Admin permission required to view exclusions"));
+                r.height_dip = kCardRowTallHeightDip;
 
-            InlineActionBtn btn{};
-            btn.label = owner_->defender_admin_loading_
-                ? std::wstring(TrZhEn(L"加载中...", L"Loading..."))
-                : std::wstring(TrZhEn(L"加载", L"Load"));
-            btn.icon = core::FluentIconGlyph::ShieldAdmin;
-            btn.enabled = !owner_->defender_admin_loading_ && !owner_->defender_op_busy_;
-            btn.on_click = [this](const RectI&) {
-                if (owner_) owner_->LoadDefenderAdminSnapshotAsync();
-            };
-            r.buttons.push_back(std::move(btn));
-            rows_.push_back(std::move(r));
-        } else if (adm.exclusion_paths.empty() &&
-                   adm.exclusion_processes.empty() &&
-                   adm.exclusion_extensions.empty()) {
-            SettingRow r{};
-            r.kind = RowKind::EmptyHint;
-            r.title = std::wstring(TrZhEn(
-                L"暂无排除项",
-                L"No exclusions configured"));
-            r.height_dip = 46.0f;
-            rows_.push_back(std::move(r));
-        } else {
-            auto add_excl_rows = [&](const std::vector<std::wstring>& list,
-                                     os::DefenderExclusionKind kind,
-                                     std::wstring_view tag_zh,
-                                     std::wstring_view tag_en) {
-                for (const auto& entry : list) {
-                    SettingRow r{};
-                    r.kind = RowKind::CustomScanRoot;
-                    r.badge_text = std::wstring(TrZhEn(tag_zh, tag_en));
-                    if (kind == os::DefenderExclusionKind::Path) {
-                        r.title = ExtractFolderLeafName(entry);
-                        r.subtitle = entry;
-                        r.height_dip = kCardRowTallHeightDip;
-                    } else {
-                        r.title = entry;
-                        r.height_dip = kCardRowCompactHeightDip;
+                InlineActionBtn btn{};
+                btn.label = owner_->defender_admin_loading_
+                    ? std::wstring(TrZhEn(L"加载中...", L"Loading..."))
+                    : std::wstring(TrZhEn(L"加载", L"Load"));
+                btn.icon = core::FluentIconGlyph::ShieldAdmin;
+                btn.enabled = !owner_->defender_admin_loading_ && !owner_->defender_op_busy_;
+                btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->LoadDefenderAdminSnapshotAsync();
+                };
+                r.buttons.push_back(std::move(btn));
+                rows_.push_back(std::move(r));
+            } else if (adm.exclusion_paths.empty() &&
+                       adm.exclusion_processes.empty() &&
+                       adm.exclusion_extensions.empty()) {
+                SettingRow r{};
+                r.kind = RowKind::EmptyHint;
+                r.title = std::wstring(TrZhEn(
+                    L"暂无排除项",
+                    L"No exclusions configured"));
+                r.height_dip = 46.0f;
+                rows_.push_back(std::move(r));
+            } else {
+                auto add_excl_rows = [&](const std::vector<std::wstring>& list,
+                                         os::DefenderExclusionKind kind,
+                                         std::wstring_view tag_zh,
+                                         std::wstring_view tag_en) {
+                    for (const auto& entry : list) {
+                        SettingRow r{};
+                        r.kind = RowKind::CustomScanRoot;
+                        r.badge_text = std::wstring(TrZhEn(tag_zh, tag_en));
+                        if (kind == os::DefenderExclusionKind::Path) {
+                            r.title = ExtractFolderLeafName(entry);
+                            r.subtitle = entry;
+                            r.height_dip = kCardRowTallHeightDip;
+                        } else {
+                            r.title = entry;
+                            r.height_dip = kCardRowCompactHeightDip;
+                        }
+
+                        InlineActionBtn del_btn{};
+                        del_btn.icon = core::FluentIconGlyph::Delete;
+                        del_btn.danger = true;
+                        del_btn.enabled = !owner_->defender_op_busy_;
+                        del_btn.on_click = [this, kind, entry](const RectI&) {
+                            if (owner_) owner_->RemoveDefenderExclusionAsync(kind, entry);
+                        };
+                        r.buttons.push_back(std::move(del_btn));
+                        rows_.push_back(std::move(r));
                     }
-
-                    InlineActionBtn del_btn{};
-                    del_btn.icon = core::FluentIconGlyph::Delete;
-                    del_btn.danger = true;
-                    del_btn.enabled = !owner_->defender_op_busy_;
-                    del_btn.on_click = [this, kind, entry](const RectI&) {
-                        if (owner_) owner_->RemoveDefenderExclusionAsync(kind, entry);
-                    };
-                    r.buttons.push_back(std::move(del_btn));
-                    rows_.push_back(std::move(r));
-                }
-            };
-            add_excl_rows(adm.exclusion_paths, os::DefenderExclusionKind::Path, L"路径", L"Path");
-            add_excl_rows(adm.exclusion_processes, os::DefenderExclusionKind::Process, L"进程", L"Process");
-            add_excl_rows(adm.exclusion_extensions, os::DefenderExclusionKind::Extension, L"扩展名", L"Extension");
+                };
+                add_excl_rows(adm.exclusion_paths, os::DefenderExclusionKind::Path, L"路径", L"Path");
+                add_excl_rows(adm.exclusion_processes, os::DefenderExclusionKind::Process, L"进程", L"Process");
+                add_excl_rows(adm.exclusion_extensions, os::DefenderExclusionKind::Extension, L"扩展名", L"Extension");
+            }
         }
 
         // --------------------------------------------------------------------
         // Group 4: Defender protection & scan settings
         // Staged locally and applied in a single UAC batch to avoid per-click elevation.
+        // Hidden when Defender is disabled; real-time toggles hidden in passive mode.
         // --------------------------------------------------------------------
-        if (st.has_preferences) {
+        if (!defender_disabled && st.has_preferences) {
             const bool tamper_locked = st.tamper_protected;
             SettingsDialogWindow::DefenderPrefsDraft eff{};
             if (owner_->defender_prefs_draft_dirty_) {
@@ -7533,107 +7861,115 @@ private:
                 pref_hdr_btns.push_back(std::move(apply_btn));
             }
             AddSectionHeader(
-                std::wstring(TrZhEn(L"防护设置", L"Protection settings")),
+                defender_passive
+                    ? std::wstring(TrZhEn(L"辅助扫描设置", L"Auxiliary scan settings"))
+                    : std::wstring(TrZhEn(L"防护设置", L"Protection settings")),
                 std::move(pref_hdr_btns),
-                tamper_locked
+                defender_passive
                     ? std::wstring(TrZhEn(
-                          L"核心保护受系统篡改防护锁定",
-                          L"Core toggles are locked by Tamper Protection"))
-                    : std::wstring{});
+                          L"实时防护由第三方防毒软件提供，以下仅调整 Defender 辅助扫描选项",
+                          L"Real-time protection is managed by third-party AV; only Defender scan options apply"))
+                    : (tamper_locked
+                           ? std::wstring(TrZhEn(
+                                 L"核心保护受系统篡改防护锁定",
+                                 L"Core toggles are locked by Tamper Protection"))
+                           : std::wstring{}));
 
-            // 1. Real-time protection (read-only when Tamper Protected)
-            {
-                SettingRow r{};
-                r.kind = RowKind::Toggle;
-                r.title = std::wstring(TrZhEn(L"实时保护", L"Real-time protection"));
-                r.height_dip = kCardRowCompactHeightDip;
-                r.enabled = !tamper_locked && !owner_->defender_op_busy_;
-                r.toggle_on = !eff.disable_realtime_monitoring;
-                r.on_toggle = [this](bool on) {
-                    if (owner_) {
-                        owner_->UpdateDefenderPrefsDraft([on](SettingsDialogWindow::DefenderPrefsDraft& d) {
-                            d.disable_realtime_monitoring = !on;
-                        });
-                    }
-                };
-                rows_.push_back(std::move(r));
-            }
+            if (!defender_passive) {
+                // 1. Real-time protection (read-only when Tamper Protected)
+                {
+                    SettingRow r{};
+                    r.kind = RowKind::Toggle;
+                    r.title = std::wstring(TrZhEn(L"实时保护", L"Real-time protection"));
+                    r.height_dip = kCardRowCompactHeightDip;
+                    r.enabled = !tamper_locked && !owner_->defender_op_busy_;
+                    r.toggle_on = !eff.disable_realtime_monitoring;
+                    r.on_toggle = [this](bool on) {
+                        if (owner_) {
+                            owner_->UpdateDefenderPrefsDraft([on](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                                d.disable_realtime_monitoring = !on;
+                            });
+                        }
+                    };
+                    rows_.push_back(std::move(r));
+                }
 
-            // 2. Cloud-delivered protection (MAPSReporting: 0=Off, 1=Basic, 2=Advanced)
-            {
-                SettingRow r{};
-                r.kind = RowKind::Segmented;
-                r.title = std::wstring(TrZhEn(L"云提供的保护", L"Cloud-delivered protection"));
-                r.height_dip = kCardRowCompactHeightDip;
-                r.enabled = !tamper_locked && !owner_->defender_op_busy_;
-                r.segments = {
-                    std::wstring(TrZhEn(L"关闭", L"Off")),
-                    std::wstring(TrZhEn(L"基本", L"Basic")),
-                    std::wstring(TrZhEn(L"高级", L"Advanced")),
-                };
-                r.active_segment = (eff.maps_reporting <= 2) ? static_cast<size_t>(eff.maps_reporting) : 2;
-                r.on_segment_selected = [this](size_t idx) {
-                    if (owner_) {
-                        const uint8_t val = static_cast<uint8_t>(idx);
-                        owner_->UpdateDefenderPrefsDraft([val](SettingsDialogWindow::DefenderPrefsDraft& d) {
-                            d.maps_reporting = val;
-                        });
-                    }
-                };
-                rows_.push_back(std::move(r));
-            }
+                // 2. Cloud-delivered protection (MAPSReporting: 0=Off, 1=Basic, 2=Advanced)
+                {
+                    SettingRow r{};
+                    r.kind = RowKind::Segmented;
+                    r.title = std::wstring(TrZhEn(L"云提供的保护", L"Cloud-delivered protection"));
+                    r.height_dip = kCardRowCompactHeightDip;
+                    r.enabled = !tamper_locked && !owner_->defender_op_busy_;
+                    r.segments = {
+                        std::wstring(TrZhEn(L"关闭", L"Off")),
+                        std::wstring(TrZhEn(L"基本", L"Basic")),
+                        std::wstring(TrZhEn(L"高级", L"Advanced")),
+                    };
+                    r.active_segment = (eff.maps_reporting <= 2) ? static_cast<size_t>(eff.maps_reporting) : 2;
+                    r.on_segment_selected = [this](size_t idx) {
+                        if (owner_) {
+                            const uint8_t val = static_cast<uint8_t>(idx);
+                            owner_->UpdateDefenderPrefsDraft([val](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                                d.maps_reporting = val;
+                            });
+                        }
+                    };
+                    rows_.push_back(std::move(r));
+                }
 
-            // 3. Automatic sample submission
-            {
-                SettingRow r{};
-                r.kind = RowKind::Dropdown;
-                r.title = std::wstring(TrZhEn(L"自动样本提交", L"Automatic sample submission"));
-                r.height_dip = kCardRowCompactHeightDip;
-                InlineActionBtn btn{};
-                btn.label = std::wstring(format_samples_label(eff.submit_samples_consent));
-                btn.dropdown_chevron = true;
-                btn.enabled = !tamper_locked && !owner_->defender_op_busy_;
-                const uint8_t cur = eff.submit_samples_consent;
-                btn.on_click = [this, cur](const RectI& anchor_px) {
-                    ShowDefenderSamplesConsentMenu(cur, anchor_px);
-                };
-                r.buttons.push_back(std::move(btn));
-                rows_.push_back(std::move(r));
-            }
+                // 3. Automatic sample submission
+                {
+                    SettingRow r{};
+                    r.kind = RowKind::Dropdown;
+                    r.title = std::wstring(TrZhEn(L"自动样本提交", L"Automatic sample submission"));
+                    r.height_dip = kCardRowCompactHeightDip;
+                    InlineActionBtn btn{};
+                    btn.label = std::wstring(format_samples_label(eff.submit_samples_consent));
+                    btn.dropdown_chevron = true;
+                    btn.enabled = !tamper_locked && !owner_->defender_op_busy_;
+                    const uint8_t cur = eff.submit_samples_consent;
+                    btn.on_click = [this, cur](const RectI& anchor_px) {
+                        ShowDefenderSamplesConsentMenu(cur, anchor_px);
+                    };
+                    r.buttons.push_back(std::move(btn));
+                    rows_.push_back(std::move(r));
+                }
 
-            // 4. Behavior monitoring & Script/IOAV scanning
-            {
-                SettingRow r{};
-                r.kind = RowKind::Toggle;
-                r.title = std::wstring(TrZhEn(L"行为监视", L"Behavior monitoring"));
-                r.height_dip = kCardRowCompactHeightDip;
-                r.enabled = !tamper_locked && !owner_->defender_op_busy_;
-                r.toggle_on = !eff.disable_behavior_monitoring;
-                r.on_toggle = [this](bool on) {
-                    if (owner_) {
-                        owner_->UpdateDefenderPrefsDraft([on](SettingsDialogWindow::DefenderPrefsDraft& d) {
-                            d.disable_behavior_monitoring = !on;
-                        });
-                    }
-                };
-                rows_.push_back(std::move(r));
-            }
+                // 4. Behavior monitoring & Script/IOAV scanning
+                {
+                    SettingRow r{};
+                    r.kind = RowKind::Toggle;
+                    r.title = std::wstring(TrZhEn(L"行为监视", L"Behavior monitoring"));
+                    r.height_dip = kCardRowCompactHeightDip;
+                    r.enabled = !tamper_locked && !owner_->defender_op_busy_;
+                    r.toggle_on = !eff.disable_behavior_monitoring;
+                    r.on_toggle = [this](bool on) {
+                        if (owner_) {
+                            owner_->UpdateDefenderPrefsDraft([on](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                                d.disable_behavior_monitoring = !on;
+                            });
+                        }
+                    };
+                    rows_.push_back(std::move(r));
+                }
 
-            {
-                SettingRow r{};
-                r.kind = RowKind::Toggle;
-                r.title = std::wstring(TrZhEn(L"下载与脚本扫描", L"Downloads & script scanning"));
-                r.height_dip = kCardRowCompactHeightDip;
-                r.enabled = !tamper_locked && !owner_->defender_op_busy_;
-                r.toggle_on = !eff.disable_ioav_protection;
-                r.on_toggle = [this](bool on) {
-                    if (owner_) {
-                        owner_->UpdateDefenderPrefsDraft([on](SettingsDialogWindow::DefenderPrefsDraft& d) {
-                            d.disable_ioav_protection = !on;
-                        });
-                    }
-                };
-                rows_.push_back(std::move(r));
+                {
+                    SettingRow r{};
+                    r.kind = RowKind::Toggle;
+                    r.title = std::wstring(TrZhEn(L"下载与脚本扫描", L"Downloads & script scanning"));
+                    r.height_dip = kCardRowCompactHeightDip;
+                    r.enabled = !tamper_locked && !owner_->defender_op_busy_;
+                    r.toggle_on = !eff.disable_ioav_protection;
+                    r.on_toggle = [this](bool on) {
+                        if (owner_) {
+                            owner_->UpdateDefenderPrefsDraft([on](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                                d.disable_ioav_protection = !on;
+                            });
+                        }
+                    };
+                    rows_.push_back(std::move(r));
+                }
             }
 
             // 5. PUA Protection (0=Off, 1=Block, 2=Audit)
@@ -7663,57 +7999,59 @@ private:
                 rows_.push_back(std::move(r));
             }
 
-            // 6. Controlled Folder Access (Ransomware protection: 0=Off, 1=Enabled, 2=Audit)
-            {
-                SettingRow r{};
-                r.kind = RowKind::Segmented;
-                r.title = std::wstring(TrZhEn(L"受控文件夹访问", L"Controlled folder access"));
-                r.subtitle = std::wstring(TrZhEn(
-                    L"防止未知应用修改受保护的文件夹",
-                    L"Protect folders from unauthorized apps"));
-                r.height_dip = kCardRowTallHeightDip;
-                r.enabled = !owner_->defender_op_busy_;
-                r.segments = {
-                    std::wstring(TrZhEn(L"关闭", L"Off")),
-                    std::wstring(TrZhEn(L"启用", L"Enabled")),
-                    std::wstring(TrZhEn(L"审核", L"Audit")),
-                };
-                r.active_segment =
-                    (eff.controlled_folder_access <= 2) ? static_cast<size_t>(eff.controlled_folder_access) : 0;
-                r.on_segment_selected = [this](size_t idx) {
-                    if (owner_) {
-                        const uint8_t val = static_cast<uint8_t>(idx);
-                        owner_->UpdateDefenderPrefsDraft([val](SettingsDialogWindow::DefenderPrefsDraft& d) {
-                            d.controlled_folder_access = val;
-                        });
-                    }
-                };
-                rows_.push_back(std::move(r));
-            }
+            if (!defender_passive) {
+                // 6. Controlled Folder Access (Ransomware protection: 0=Off, 1=Enabled, 2=Audit)
+                {
+                    SettingRow r{};
+                    r.kind = RowKind::Segmented;
+                    r.title = std::wstring(TrZhEn(L"受控文件夹访问", L"Controlled folder access"));
+                    r.subtitle = std::wstring(TrZhEn(
+                        L"防止未知应用修改受保护的文件夹",
+                        L"Protect folders from unauthorized apps"));
+                    r.height_dip = kCardRowTallHeightDip;
+                    r.enabled = !owner_->defender_op_busy_;
+                    r.segments = {
+                        std::wstring(TrZhEn(L"关闭", L"Off")),
+                        std::wstring(TrZhEn(L"启用", L"Enabled")),
+                        std::wstring(TrZhEn(L"审核", L"Audit")),
+                    };
+                    r.active_segment =
+                        (eff.controlled_folder_access <= 2) ? static_cast<size_t>(eff.controlled_folder_access) : 0;
+                    r.on_segment_selected = [this](size_t idx) {
+                        if (owner_) {
+                            const uint8_t val = static_cast<uint8_t>(idx);
+                            owner_->UpdateDefenderPrefsDraft([val](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                                d.controlled_folder_access = val;
+                            });
+                        }
+                    };
+                    rows_.push_back(std::move(r));
+                }
 
-            // 7. Network Protection (0=Off, 1=Block, 2=Audit)
-            {
-                SettingRow r{};
-                r.kind = RowKind::Segmented;
-                r.title = std::wstring(TrZhEn(L"网络防护", L"Network protection"));
-                r.height_dip = kCardRowCompactHeightDip;
-                r.enabled = !owner_->defender_op_busy_;
-                r.segments = {
-                    std::wstring(TrZhEn(L"关闭", L"Off")),
-                    std::wstring(TrZhEn(L"阻止", L"Block")),
-                    std::wstring(TrZhEn(L"审核", L"Audit")),
-                };
-                r.active_segment =
-                    (eff.network_protection <= 2) ? static_cast<size_t>(eff.network_protection) : 0;
-                r.on_segment_selected = [this](size_t idx) {
-                    if (owner_) {
-                        const uint8_t val = static_cast<uint8_t>(idx);
-                        owner_->UpdateDefenderPrefsDraft([val](SettingsDialogWindow::DefenderPrefsDraft& d) {
-                            d.network_protection = val;
-                        });
-                    }
-                };
-                rows_.push_back(std::move(r));
+                // 7. Network Protection (0=Off, 1=Block, 2=Audit)
+                {
+                    SettingRow r{};
+                    r.kind = RowKind::Segmented;
+                    r.title = std::wstring(TrZhEn(L"网络防护", L"Network protection"));
+                    r.height_dip = kCardRowCompactHeightDip;
+                    r.enabled = !owner_->defender_op_busy_;
+                    r.segments = {
+                        std::wstring(TrZhEn(L"关闭", L"Off")),
+                        std::wstring(TrZhEn(L"阻止", L"Block")),
+                        std::wstring(TrZhEn(L"审核", L"Audit")),
+                    };
+                    r.active_segment =
+                        (eff.network_protection <= 2) ? static_cast<size_t>(eff.network_protection) : 0;
+                    r.on_segment_selected = [this](size_t idx) {
+                        if (owner_) {
+                            const uint8_t val = static_cast<uint8_t>(idx);
+                            owner_->UpdateDefenderPrefsDraft([val](SettingsDialogWindow::DefenderPrefsDraft& d) {
+                                d.network_protection = val;
+                            });
+                        }
+                    };
+                    rows_.push_back(std::move(r));
+                }
             }
 
             // 8. Archive scanning
@@ -7772,15 +8110,18 @@ private:
                 rows_.push_back(std::move(r));
             }
         }
+        }  // if (show_av_section)
 
         // --------------------------------------------------------------------
-        // Group 5: Classic system security tools
+        // Group 5: Classic system security tools (independent of Defender AV)
         // --------------------------------------------------------------------
-        {
+        if (os::IsWindowsFirewallCplAvailable()) {
             AddSectionHeader(std::wstring(TrZhEn(L"安全工具", L"Security tools")));
             SettingRow r{};
             r.kind = RowKind::ActionPair;
-            r.title = std::wstring(TrZhEn(L"Windows Defender 防火墙", L"Windows Defender Firewall"));
+            r.title = has_defender
+                ? std::wstring(TrZhEn(L"Windows Defender 防火墙", L"Windows Defender Firewall"))
+                : std::wstring(TrZhEn(L"Windows 防火墙", L"Windows Firewall"));
             r.height_dip = kCardRowCompactHeightDip;
             InlineActionBtn fw_btn{};
             fw_btn.label = std::wstring(TrZhEn(L"打开防火墙", L"Open Firewall"));
@@ -19989,8 +20330,7 @@ bool SettingsDialogWindow::OpenInternal(
             if (!privacy_consent_loaded_ || !IsSnapshotFresh(privacy_refreshed_at_, kDynamicTtl)) {
                 RefreshPrivacyConsentAsync();
             }
-            if (os::IsDefenderAvailable() &&
-                (!defender_status_loaded_ || !IsSnapshotFresh(defender_refreshed_at_, kHeavyServiceTtl))) {
+            if (!defender_status_loaded_ || !IsSnapshotFresh(defender_refreshed_at_, kHeavyServiceTtl)) {
                 RefreshDefenderStatusAsync();
             }
         } else if (active_tab_ == NavTab::WindowsUpdate) {
@@ -25978,10 +26318,13 @@ void SettingsDialogWindow::SetPrivacyAppConsentAsync(
     }
 }
 
+bool SettingsDialogWindow::IsDefenderInteractive() const noexcept {
+    return os::IsDefenderAvailable() &&
+           defender_status_loaded_ &&
+           defender_status_.operating_mode != os::DefenderOperatingMode::Disabled;
+}
+
 void SettingsDialogWindow::RefreshDefenderStatusAsync() {
-    if (!os::IsDefenderAvailable()) {
-        return;
-    }
     defender_status_loading_ = true;
     const uint64_t req_seq = ++defender_status_seq_;
     if (ctx_.threadPool != nullptr && ctx_.eventBus != nullptr && alive_token_) {
@@ -26000,7 +26343,8 @@ void SettingsDialogWindow::RefreshDefenderStatusAsync() {
                     defender_status_loaded_ = true;
                     defender_status_loading_ = false;
                     defender_refreshed_at_ = std::chrono::steady_clock::now();
-                    if (!defender_prefs_draft_dirty_) {
+                    if (!defender_prefs_draft_dirty_ ||
+                        defender_status_.operating_mode == os::DefenderOperatingMode::Disabled) {
                         SyncDefenderPrefsDraftFromSnapshot();
                     } else {
                         defender_prefs_draft_dirty_ = HasDefenderPrefsDraftChanges();
@@ -26016,7 +26360,8 @@ void SettingsDialogWindow::RefreshDefenderStatusAsync() {
         defender_status_loaded_ = true;
         defender_status_loading_ = false;
         defender_refreshed_at_ = std::chrono::steady_clock::now();
-        if (!defender_prefs_draft_dirty_) {
+        if (!defender_prefs_draft_dirty_ ||
+            defender_status_.operating_mode == os::DefenderOperatingMode::Disabled) {
             SyncDefenderPrefsDraftFromSnapshot();
         } else {
             defender_prefs_draft_dirty_ = HasDefenderPrefsDraftChanges();
@@ -26025,7 +26370,7 @@ void SettingsDialogWindow::RefreshDefenderStatusAsync() {
 }
 
 void SettingsDialogWindow::LoadDefenderAdminSnapshotAsync() {
-    if (!os::IsDefenderAvailable() || defender_admin_loading_) {
+    if (!IsDefenderInteractive() || defender_admin_loading_) {
         return;
     }
     defender_admin_loading_ = true;
@@ -26061,7 +26406,7 @@ void SettingsDialogWindow::LoadDefenderAdminSnapshotAsync() {
 }
 
 void SettingsDialogWindow::RunDefenderScanAsync(int scan_type, std::wstring target_path) {
-    if (!os::IsDefenderAvailable() || defender_scan_running_ || defender_op_busy_) {
+    if (!IsDefenderInteractive() || defender_scan_running_ || defender_op_busy_) {
         return;
     }
     defender_scan_running_ = true;
@@ -26117,7 +26462,7 @@ void SettingsDialogWindow::RunDefenderScanAsync(int scan_type, std::wstring targ
 }
 
 void SettingsDialogWindow::RunDefenderSignatureUpdateAsync() {
-    if (!os::IsDefenderAvailable() || defender_op_busy_ || defender_scan_running_) {
+    if (!IsDefenderInteractive() || defender_op_busy_ || defender_scan_running_) {
         return;
     }
     defender_op_busy_ = true;
@@ -26186,7 +26531,7 @@ void SettingsDialogWindow::CancelDefenderScanAsync() {
 void SettingsDialogWindow::RestoreDefenderQuarantineItemAsync(
     os::DefenderQuarantineItem item,
     bool also_add_exclusion) {
-    if (!os::IsDefenderAvailable() || defender_op_busy_) {
+    if (!IsDefenderInteractive() || defender_op_busy_) {
         return;
     }
     defender_op_busy_ = true;
@@ -26247,7 +26592,7 @@ void SettingsDialogWindow::RestoreDefenderQuarantineItemAsync(
 }
 
 void SettingsDialogWindow::RestoreAllDefenderQuarantineAsync() {
-    if (!os::IsDefenderAvailable() || defender_op_busy_) {
+    if (!IsDefenderInteractive() || defender_op_busy_) {
         return;
     }
     defender_op_busy_ = true;
@@ -26287,7 +26632,7 @@ void SettingsDialogWindow::RestoreAllDefenderQuarantineAsync() {
 }
 
 void SettingsDialogWindow::BrowseAndScanDefenderTarget(bool pick_folder) {
-    if (browse_modal_open_ || !os::IsDefenderAvailable() || defender_scan_running_ || defender_op_busy_) {
+    if (browse_modal_open_ || !IsDefenderInteractive() || defender_scan_running_ || defender_op_busy_) {
         return;
     }
     ScopedFlagGuard modal_guard(browse_modal_open_);
@@ -26306,7 +26651,7 @@ void SettingsDialogWindow::BrowseAndScanDefenderTarget(bool pick_folder) {
 }
 
 void SettingsDialogWindow::BrowseAndAddDefenderExclusion(bool pick_folder) {
-    if (browse_modal_open_ || !os::IsDefenderAvailable() || defender_op_busy_) {
+    if (browse_modal_open_ || !IsDefenderInteractive() || defender_op_busy_) {
         return;
     }
     ScopedFlagGuard modal_guard(browse_modal_open_);
@@ -26368,7 +26713,7 @@ void SettingsDialogWindow::BrowseAndAddDefenderExclusion(bool pick_folder) {
 void SettingsDialogWindow::RemoveDefenderExclusionAsync(
     os::DefenderExclusionKind kind,
     std::wstring value) {
-    if (!os::IsDefenderAvailable() || defender_op_busy_ || value.empty()) {
+    if (!IsDefenderInteractive() || defender_op_busy_ || value.empty()) {
         return;
     }
     defender_op_busy_ = true;
@@ -26418,7 +26763,7 @@ void SettingsDialogWindow::SetDefenderPreferenceAsync(
     std::wstring pref_key,
     int32_t value,
     std::wstring display_label) {
-    if (!os::IsDefenderAvailable() || defender_op_busy_) {
+    if (!IsDefenderInteractive() || defender_op_busy_) {
         return;
     }
     defender_op_busy_ = true;
@@ -26476,12 +26821,14 @@ void SettingsDialogWindow::SyncDefenderPrefsDraftFromSnapshot() {
 
 std::vector<os::DefenderPreferenceChange> SettingsDialogWindow::CollectDefenderPrefsDraftChanges() const {
     std::vector<os::DefenderPreferenceChange> changes;
-    if (!defender_status_.has_preferences) {
+    if (!defender_status_.has_preferences ||
+        defender_status_.operating_mode == os::DefenderOperatingMode::Disabled) {
         return changes;
     }
     const auto& st = defender_status_;
     const auto& dr = defender_prefs_draft_;
-    if (!st.tamper_protected) {
+    const bool is_passive = (st.operating_mode == os::DefenderOperatingMode::Passive);
+    if (!is_passive && !st.tamper_protected) {
         if (dr.disable_realtime_monitoring != st.disable_realtime_monitoring) {
             changes.push_back({L"DisableRealtimeMonitoring", dr.disable_realtime_monitoring ? 1 : 0});
         }
@@ -26501,11 +26848,13 @@ std::vector<os::DefenderPreferenceChange> SettingsDialogWindow::CollectDefenderP
     if (dr.pua_protection != st.pua_protection) {
         changes.push_back({L"PUAProtection", static_cast<int32_t>(dr.pua_protection)});
     }
-    if (dr.controlled_folder_access != st.controlled_folder_access) {
-        changes.push_back({L"EnableControlledFolderAccess", static_cast<int32_t>(dr.controlled_folder_access)});
-    }
-    if (dr.network_protection != st.network_protection) {
-        changes.push_back({L"EnableNetworkProtection", static_cast<int32_t>(dr.network_protection)});
+    if (!is_passive) {
+        if (dr.controlled_folder_access != st.controlled_folder_access) {
+            changes.push_back({L"EnableControlledFolderAccess", static_cast<int32_t>(dr.controlled_folder_access)});
+        }
+        if (dr.network_protection != st.network_protection) {
+            changes.push_back({L"EnableNetworkProtection", static_cast<int32_t>(dr.network_protection)});
+        }
     }
     if (dr.disable_archive_scanning != st.disable_archive_scanning) {
         changes.push_back({L"DisableArchiveScanning", dr.disable_archive_scanning ? 1 : 0});
@@ -26553,7 +26902,14 @@ void SettingsDialogWindow::DiscardDefenderPrefsDraft() {
 }
 
 void SettingsDialogWindow::ApplyDefenderPrefsBatchAsync(std::function<void()> on_applied) {
-    if (!os::IsDefenderAvailable() || defender_op_busy_ || !defender_prefs_draft_dirty_) {
+    if (defender_op_busy_) {
+        return;
+    }
+    if (!IsDefenderInteractive() || !defender_prefs_draft_dirty_) {
+        SyncDefenderPrefsDraftFromSnapshot();
+        if (on_applied) {
+            on_applied();
+        }
         return;
     }
     std::vector<os::DefenderPreferenceChange> changes = CollectDefenderPrefsDraftChanges();
@@ -27077,8 +27433,7 @@ void SettingsDialogWindow::SwitchNavTabImmediate(NavTab next_tab) {
         if (!privacy_consent_loaded_ || !IsSnapshotFresh(privacy_refreshed_at_, kDynamicTtl)) {
             RefreshPrivacyConsentAsync();
         }
-        if (os::IsDefenderAvailable() &&
-            (!defender_status_loaded_ || !IsSnapshotFresh(defender_refreshed_at_, kHeavyServiceTtl))) {
+        if (!defender_status_loaded_ || !IsSnapshotFresh(defender_refreshed_at_, kHeavyServiceTtl)) {
             RefreshDefenderStatusAsync();
         }
     } else if (next_tab == NavTab::WindowsUpdate) {

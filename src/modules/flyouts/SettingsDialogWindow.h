@@ -236,6 +236,7 @@ private:
     void OpenStorageDriveInExplorer(const std::wstring& root_path);
     void RefreshInputSnapshot();
     const std::vector<os::InputLanguageCatalogGroup>& EnsureInputCatalogLoaded();
+    [[nodiscard]] bool IsDefenderInteractive() const noexcept;
     void RefreshDefenderStatusAsync();
     void RefreshPrivacyConsentAsync();
     void SetPrivacySystemGlobalAsync(os::PrivacyCapability cap, bool allow);

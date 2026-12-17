@@ -4,6 +4,8 @@
 #include "common/Logger.h"
 
 #include <wbemidl.h>
+#include <wscapi.h>
+#include <iwscapi.h>
 #include <shellapi.h>
 #include <wrl/client.h>
 
@@ -105,6 +107,21 @@ private:
         return false;
     }
     return EqualsIgnoreCaseW(s.substr(s.size() - suffix.size()), suffix);
+}
+
+[[nodiscard]] bool ContainsIgnoreCaseW(std::wstring_view haystack, std::wstring_view needle) noexcept {
+    if (needle.empty()) {
+        return true;
+    }
+    if (haystack.size() < needle.size()) {
+        return false;
+    }
+    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        if (EqualsIgnoreCaseW(haystack.substr(i, needle.size()), needle)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 [[nodiscard]] std::wstring TrimWide(std::wstring_view sv) {
@@ -1417,7 +1434,8 @@ void AppendUniqueSecurityAlert(
     const SecurityHealthAlert& candidate) {
     for (auto& existing : alerts) {
         if (existing.pillar == candidate.pillar &&
-            existing.status_code == candidate.status_code) {
+            existing.status_code == candidate.status_code &&
+            EqualsIgnoreCaseW(existing.provider_name, candidate.provider_name)) {
             if (static_cast<uint8_t>(candidate.severity) >
                 static_cast<uint8_t>(existing.severity)) {
                 existing.severity = candidate.severity;
@@ -1429,6 +1447,375 @@ void AppendUniqueSecurityAlert(
         }
     }
     alerts.push_back(candidate);
+}
+
+[[nodiscard]] constexpr bool IsThirdPartyAvStatusCode(uint32_t code) noexcept {
+    // Verified against SecurityHealthCore!ThreatProtectionShield::DetermineProductStatus
+    // and GetPillarStatusEx:
+    //   54 (0x36)..84 (0x54): per-product status & substatus combinations
+    //   86 (0x56)..89 (0x59): single/multi product warning & error aggregates
+    //   143 (0x8F): third-party AV status unknown
+    return (code >= 54u && code <= 84u) || (code >= 86u && code <= 89u) || code == 143u;
+}
+
+[[nodiscard]] constexpr bool IsDefenderThreatOrRebootStatusCode(uint32_t code) noexcept {
+    return code == 6u || code == 22u || code == 9u || code == 137u;
+}
+
+[[nodiscard]] AntivirusProductState MapWscProductState(WSC_SECURITY_PRODUCT_STATE raw) noexcept {
+    switch (raw) {
+        case WSC_SECURITY_PRODUCT_STATE_ON:      return AntivirusProductState::On;
+        case WSC_SECURITY_PRODUCT_STATE_OFF:     return AntivirusProductState::Off;
+        case WSC_SECURITY_PRODUCT_STATE_SNOOZED: return AntivirusProductState::Snoozed;
+        case WSC_SECURITY_PRODUCT_STATE_EXPIRED: return AntivirusProductState::Expired;
+        default:                                 return AntivirusProductState::Unknown;
+    }
+}
+
+[[nodiscard]] AntivirusSignatureState MapWscSignatureState(WSC_SECURITY_SIGNATURE_STATUS raw) noexcept {
+    switch (raw) {
+        case WSC_SECURITY_PRODUCT_UP_TO_DATE:  return AntivirusSignatureState::UpToDate;
+        case WSC_SECURITY_PRODUCT_OUT_OF_DATE: return AntivirusSignatureState::OutOfDate;
+        default:                               return AntivirusSignatureState::Unknown;
+    }
+}
+
+[[nodiscard]] AntivirusSubstatus MapWscSubstatus(WSC_SECURITY_PRODUCT_SUBSTATUS raw) noexcept {
+    switch (raw) {
+        case WSC_SECURITY_PRODUCT_SUBSTATUS_NO_ACTION:          return AntivirusSubstatus::NoAction;
+        case WSC_SECURITY_PRODUCT_SUBSTATUS_ACTION_RECOMMENDED: return AntivirusSubstatus::ActionRecommended;
+        case WSC_SECURITY_PRODUCT_SUBSTATUS_ACTION_NEEDED:      return AntivirusSubstatus::ActionNeeded;
+        case WSC_SECURITY_PRODUCT_SUBSTATUS_NOT_SET:
+        default:                                                return AntivirusSubstatus::NotSet;
+    }
+}
+
+[[nodiscard]] bool IsBuiltInDefenderWscProduct(
+    std::wstring_view remediation_path,
+    std::wstring_view product_guid) noexcept {
+    if (StartsWithIgnoreCaseW(remediation_path, L"windowsdefender://")) {
+        return true;
+    }
+    return EqualsIgnoreCaseW(product_guid, L"{D68DDC3A-831F-4fae-9E44-DA132C1ACF46}");
+}
+
+[[nodiscard]] uint8_t ThirdPartyStateSortRank(AntivirusProductState state) noexcept {
+    switch (state) {
+        case AntivirusProductState::On:      return 0;
+        case AntivirusProductState::Snoozed: return 1;
+        case AntivirusProductState::Expired: return 2;
+        case AntivirusProductState::Off:     return 3;
+        default:                             return 4;
+    }
+}
+
+void QueryWscThirdPartyAntivirus(DefenderStatusSnapshot& snap) noexcept {
+    try {
+        ComPtr<IWSCProductList> list;
+        if (FAILED(::CoCreateInstance(
+                __uuidof(WSCProductList),
+                nullptr,
+                CLSCTX_INPROC_SERVER,
+                __uuidof(IWSCProductList),
+                reinterpret_cast<void**>(list.ReleaseAndGetAddressOf()))) ||
+            !list) {
+            return;
+        }
+        if (FAILED(list->Initialize(WSC_SECURITY_PROVIDER_ANTIVIRUS))) {
+            return;
+        }
+        snap.wsc_queried = true;
+
+        LONG count = 0;
+        if (FAILED(list->get_Count(&count)) || count <= 0) {
+            return;
+        }
+
+        auto take_bstr = [](BSTR b) -> std::wstring {
+            if (!b) return {};
+            std::wstring out(b, ::SysStringLen(b));
+            ::SysFreeString(b);
+            return TrimWide(out);
+        };
+
+        const ULONG limit = static_cast<ULONG>((std::min<LONG>)(count, 32));
+        for (ULONG i = 0; i < limit; ++i) {
+            ComPtr<IWscProduct> prod;
+            if (FAILED(list->get_Item(i, prod.ReleaseAndGetAddressOf())) || !prod) {
+                continue;
+            }
+
+            BSTR b_name = nullptr;
+            BSTR b_path = nullptr;
+            BSTR b_guid = nullptr;
+            (void)prod->get_ProductName(&b_name);
+            (void)prod->get_RemediationPath(&b_path);
+            (void)prod->get_ProductGuid(&b_guid);
+
+            std::wstring name = take_bstr(b_name);
+            std::wstring rem_path = take_bstr(b_path);
+            std::wstring guid = take_bstr(b_guid);
+
+            if (IsBuiltInDefenderWscProduct(rem_path, guid)) {
+                continue;
+            }
+
+            ThirdPartyAntivirusProduct item{};
+            item.display_name = std::move(name);
+            item.product_guid = std::move(guid);
+            item.remediation_path = std::move(rem_path);
+
+            WSC_SECURITY_PRODUCT_STATE raw_state = WSC_SECURITY_PRODUCT_STATE_OFF;
+            if (SUCCEEDED(prod->get_ProductState(&raw_state))) {
+                item.state = MapWscProductState(raw_state);
+            }
+            WSC_SECURITY_SIGNATURE_STATUS raw_sig = WSC_SECURITY_PRODUCT_UP_TO_DATE;
+            if (SUCCEEDED(prod->get_SignatureStatus(&raw_sig))) {
+                item.signature_state = MapWscSignatureState(raw_sig);
+            }
+            BOOL is_def = FALSE;
+            if (SUCCEEDED(prod->get_ProductIsDefault(&is_def))) {
+                item.is_default = (is_def != FALSE);
+            }
+
+            ComPtr<IWscProduct2> prod2;
+            if (SUCCEEDED(prod.As(&prod2)) && prod2) {
+                WSC_SECURITY_PRODUCT_SUBSTATUS sub = WSC_SECURITY_PRODUCT_SUBSTATUS_NOT_SET;
+                if (SUCCEEDED(prod2->get_AntivirusScanSubstatus(&sub))) {
+                    item.scan_substatus = MapWscSubstatus(sub);
+                }
+                sub = WSC_SECURITY_PRODUCT_SUBSTATUS_NOT_SET;
+                if (SUCCEEDED(prod2->get_AntivirusSettingsSubstatus(&sub))) {
+                    item.settings_substatus = MapWscSubstatus(sub);
+                }
+                sub = WSC_SECURITY_PRODUCT_SUBSTATUS_NOT_SET;
+                if (SUCCEEDED(prod2->get_AntivirusProtectionUpdateSubstatus(&sub))) {
+                    item.updates_substatus = MapWscSubstatus(sub);
+                }
+            }
+
+            ComPtr<IWscProduct3> prod3;
+            if (SUCCEEDED(prod.As(&prod3)) && prod3) {
+                DWORD days = 0;
+                if (SUCCEEDED(prod3->get_AntivirusDaysUntilExpired(&days)) &&
+                    days > 0u && days < 36500u) {
+                    item.days_until_expired = days;
+                }
+            }
+
+            snap.third_party_antivirus_products.push_back(std::move(item));
+        }
+
+        std::stable_sort(
+            snap.third_party_antivirus_products.begin(),
+            snap.third_party_antivirus_products.end(),
+            [](const ThirdPartyAntivirusProduct& a, const ThirdPartyAntivirusProduct& b) {
+                const uint8_t ra = ThirdPartyStateSortRank(a.state);
+                const uint8_t rb = ThirdPartyStateSortRank(b.state);
+                if (ra != rb) return ra < rb;
+                if (a.is_default != b.is_default) return a.is_default;
+                return a.display_name < b.display_name;
+            });
+    } catch (...) {
+    }
+}
+
+[[nodiscard]] DWORD QueryDefenderPassiveModeRegistry() noexcept {
+    HKEY hkey = nullptr;
+    if (::RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            L"SOFTWARE\\Microsoft\\Windows Defender",
+            0,
+            KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+            &hkey) != ERROR_SUCCESS) {
+        return 0u;
+    }
+    DWORD val = 0u;
+    DWORD type = 0u;
+    DWORD cb = sizeof(val);
+    const LONG rc = ::RegQueryValueExW(
+        hkey, L"PassiveMode", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &cb);
+    ::RegCloseKey(hkey);
+    return (rc == ERROR_SUCCESS && type == REG_DWORD) ? val : 0u;
+}
+
+void ResolveDefenderOperatingMode(DefenderStatusSnapshot& snap) noexcept {
+    if (snap.third_party_antivirus_products.empty()) {
+        snap.third_party_av_detected = false;
+        snap.operating_mode = DefenderOperatingMode::Active;
+        return;
+    }
+
+    const bool has_active_third_party = std::any_of(
+        snap.third_party_antivirus_products.begin(),
+        snap.third_party_antivirus_products.end(),
+        [](const ThirdPartyAntivirusProduct& p) {
+            return p.state == AntivirusProductState::On ||
+                   p.state == AntivirusProductState::Snoozed;
+        });
+
+    const bool is_am_normal = EqualsIgnoreCaseW(snap.am_running_mode, L"Normal");
+    const bool is_am_passive =
+        ContainsIgnoreCaseW(snap.am_running_mode, L"Passive") ||
+        EqualsIgnoreCaseW(snap.am_running_mode, L"EDR Block Mode");
+    const bool is_am_disabled =
+        EqualsIgnoreCaseW(snap.am_running_mode, L"Disabled") ||
+        EqualsIgnoreCaseW(snap.am_running_mode, L"Not running");
+
+    const DWORD reg_passive = QueryDefenderPassiveModeRegistry();
+    const bool defender_is_primary_active =
+        snap.service_running &&
+        snap.query_succeeded &&
+        (is_am_normal ||
+         (snap.am_running_mode.empty() &&
+          reg_passive == 0u &&
+          (snap.antivirus_enabled || snap.antispyware_enabled || snap.realtime_protection_enabled)));
+
+    snap.third_party_av_detected = has_active_third_party || !defender_is_primary_active;
+    if (!snap.third_party_av_detected) {
+        snap.operating_mode = DefenderOperatingMode::Active;
+        return;
+    }
+
+    if (!snap.service_running || !snap.query_succeeded || is_am_disabled) {
+        snap.operating_mode = DefenderOperatingMode::Disabled;
+        return;
+    }
+
+    if (is_am_passive || reg_passive != 0u ||
+        snap.antivirus_enabled || snap.antispyware_enabled) {
+        snap.operating_mode = DefenderOperatingMode::Passive;
+    } else {
+        snap.operating_mode = DefenderOperatingMode::Disabled;
+    }
+}
+
+[[nodiscard]] bool DeriveThirdPartyProductAlert(
+    const ThirdPartyAntivirusProduct& p,
+    uint32_t& out_code,
+    SecurityHealthSeverity& out_sev) noexcept {
+    // Follows SecurityHealthCore!ThreatProtectionShield::DetermineProductStatus precedence.
+    if (p.state == AntivirusProductState::Off) {
+        out_code = 54u;  // 0x36
+        out_sev = SecurityHealthSeverity::Error;
+        return true;
+    }
+    if (p.state == AntivirusProductState::Expired) {
+        out_code = 55u;  // 0x37
+        out_sev = SecurityHealthSeverity::Error;
+        return true;
+    }
+    if (p.signature_state == AntivirusSignatureState::OutOfDate) {
+        out_code = 56u;  // 0x38
+        out_sev = SecurityHealthSeverity::Error;
+        return true;
+    }
+    if (p.state == AntivirusProductState::Snoozed) {
+        out_code = 57u;  // 0x39
+        out_sev = SecurityHealthSeverity::Warning;
+        return true;
+    }
+    if (p.days_until_expired > 0u) {
+        out_code = 58u;  // 0x3A
+        out_sev = SecurityHealthSeverity::Warning;
+        return true;
+    }
+
+    const bool scan_err = (p.scan_substatus == AntivirusSubstatus::ActionNeeded);
+    const bool set_err = (p.settings_substatus == AntivirusSubstatus::ActionNeeded);
+    const bool upd_err = (p.updates_substatus == AntivirusSubstatus::ActionNeeded);
+    const bool scan_rec = (p.scan_substatus == AntivirusSubstatus::ActionRecommended);
+    const bool set_rec = (p.settings_substatus == AntivirusSubstatus::ActionRecommended);
+    const bool upd_rec = (p.updates_substatus == AntivirusSubstatus::ActionRecommended);
+
+    const int issue_count =
+        (scan_err || scan_rec ? 1 : 0) +
+        (set_err || set_rec ? 1 : 0) +
+        (upd_err || upd_rec ? 1 : 0);
+    if (issue_count == 0) {
+        return false;
+    }
+    if (scan_err || set_err || upd_err) {
+        out_sev = SecurityHealthSeverity::Error;
+        if (issue_count > 1) {
+            out_code = 69u;  // 0x45: multiple sub-pillars with action needed
+        } else if (scan_err) {
+            out_code = 60u;  // 0x3C
+        } else if (set_err) {
+            out_code = 62u;  // 0x3E
+        } else {
+            out_code = 64u;  // 0x40
+        }
+        return true;
+    }
+    out_sev = SecurityHealthSeverity::Warning;
+    if (issue_count > 1) {
+        out_code = 65u;  // 0x41: multiple sub-pillars with action recommended
+    } else if (scan_rec) {
+        out_code = 59u;  // 0x3B
+    } else if (set_rec) {
+        out_code = 61u;  // 0x3D
+    } else {
+        out_code = 63u;  // 0x3F
+    }
+    return true;
+}
+
+[[nodiscard]] bool EmitThirdPartyAlertsFromWsc(
+    const DefenderStatusSnapshot& snap,
+    std::vector<SecurityHealthAlert>& out_alerts) {
+    if (snap.third_party_antivirus_products.empty()) {
+        return false;
+    }
+    const bool has_any_on = std::any_of(
+        snap.third_party_antivirus_products.begin(),
+        snap.third_party_antivirus_products.end(),
+        [](const ThirdPartyAntivirusProduct& p) {
+            return p.state == AntivirusProductState::On;
+        });
+
+    bool emitted = false;
+    for (const auto& prod : snap.third_party_antivirus_products) {
+        // Matches SecurityHealthCore!ThreatProtectionShield::GetPillarStatusEx:
+        // ignore turned-off secondary products when another third-party AV is actively On.
+        if (has_any_on && prod.state == AntivirusProductState::Off) {
+            continue;
+        }
+        uint32_t code = 0u;
+        SecurityHealthSeverity sev = SecurityHealthSeverity::Warning;
+        if (DeriveThirdPartyProductAlert(prod, code, sev)) {
+            SecurityHealthAlert alert{};
+            alert.pillar = SecurityHealthPillar::VirusAndThreat;
+            alert.severity = sev;
+            alert.status_code = code;
+            alert.dismissible = false;
+            alert.provider_name = prod.display_name;
+            AppendUniqueSecurityAlert(out_alerts, alert);
+            emitted = true;
+        }
+    }
+    return emitted;
+}
+
+void FinalizeWscFallbackAlerts(DefenderStatusSnapshot& snap) noexcept {
+    if (!snap.third_party_av_detected) {
+        return;
+    }
+    snap.overall_security_health = SecurityHealthSeverity::Healthy;
+    if (EmitThirdPartyAlertsFromWsc(snap, snap.security_health_alerts)) {
+        for (const auto& alert : snap.security_health_alerts) {
+            if (static_cast<uint8_t>(alert.severity) >
+                static_cast<uint8_t>(snap.overall_security_health)) {
+                snap.overall_security_health = alert.severity;
+            }
+        }
+        std::stable_sort(
+            snap.security_health_alerts.begin(),
+            snap.security_health_alerts.end(),
+            [](const SecurityHealthAlert& a, const SecurityHealthAlert& b) {
+                return static_cast<uint8_t>(a.severity) > static_cast<uint8_t>(b.severity);
+            });
+    }
 }
 
 void QueryHardwareSubAlerts(
@@ -1729,6 +2116,7 @@ void QuerySecurityHealthAlerts(DefenderStatusSnapshot& snap) noexcept {
                 kIidDashboard,
                 reinterpret_cast<void**>(dashboard.ReleaseAndGetAddressOf()))) ||
             !dashboard) {
+            FinalizeWscFallbackAlerts(snap);
             return;
         }
 
@@ -1762,8 +2150,23 @@ void QuerySecurityHealthAlerts(DefenderStatusSnapshot& snap) noexcept {
             {0x0400u, SecurityHealthPillar::PuaProtection},
         }};
 
+        const bool third_party_takeover = snap.third_party_av_detected;
+        const bool defender_disabled =
+            third_party_takeover && (snap.operating_mode == DefenderOperatingMode::Disabled);
         bool any_dismissed_filtered = false;
+        bool emitted_third_party_alert = false;
         for (const auto& spec : kPrimaryPillars) {
+            if (third_party_takeover && spec.bitmask == 0x0002u) {
+                // Matches SecurityHealthCore!DashboardEx::GetOverallHealthStatus (mask 0x7FD):
+                // do not query raw Defender pillar alerts when a third-party AV is primary.
+                continue;
+            }
+            if (defender_disabled && spec.pillar == SecurityHealthPillar::PuaProtection) {
+                // Defender PUA shield is inactive when Defender itself is disabled under 3rd-party AV.
+                // Mark suppressed so overall_security_health recomputes from remaining pillars.
+                any_dismissed_filtered = true;
+                continue;
+            }
             if (spec.pillar == SecurityHealthPillar::DataProtection) {
                 // IDashboard::GetPillarStatus(0x0080) returns Unknown(128)/health=1 on a fresh
                 // instance until DataProtectionShield's background worker runs. Refresh
@@ -1794,14 +2197,50 @@ void QuerySecurityHealthAlerts(DefenderStatusSnapshot& snap) noexcept {
                 QueryDefenderSubAlerts(st, snap.security_health_alerts, any_dismissed_filtered);
             } else if (spec.bitmask == 0x0001u) {
                 // 0x0001 = GetThreatPillarStatus (may reflect 3rd-party AV or top-level threat status)
-                QuerySimpleDismissiblePillarAlert(
-                    SecurityHealthPillar::VirusAndThreat,
-                    kClsidDefenderBroker,
-                    kIidDefenderShield,
-                    25,
-                    st,
-                    snap.security_health_alerts,
-                    any_dismissed_filtered);
+                if (third_party_takeover) {
+                    if (IsThirdPartyAvStatusCode(st.status_code)) {
+                        bool expanded = false;
+                        if (snap.wsc_queried) {
+                            expanded = EmitThirdPartyAlertsFromWsc(snap, snap.security_health_alerts);
+                        }
+                        if (!expanded) {
+                            SecurityHealthAlert alert{};
+                            alert.pillar = SecurityHealthPillar::VirusAndThreat;
+                            alert.severity = MapNativeHealthSeverity(st.health);
+                            alert.status_code = st.status_code;
+                            alert.dismissible = false;
+                            if (st.status_code != 88u && st.status_code != 89u &&
+                                snap.third_party_antivirus_products.size() == 1u) {
+                                alert.provider_name = snap.third_party_antivirus_products.front().display_name;
+                            }
+                            AppendUniqueSecurityAlert(snap.security_health_alerts, alert);
+                        }
+                        emitted_third_party_alert = true;
+                    } else if (!defender_disabled &&
+                               IsDefenderThreatOrRebootStatusCode(st.status_code)) {
+                        QuerySimpleDismissiblePillarAlert(
+                            SecurityHealthPillar::VirusAndThreat,
+                            kClsidDefenderBroker,
+                            kIidDefenderShield,
+                            25,
+                            st,
+                            snap.security_health_alerts,
+                            any_dismissed_filtered);
+                    } else {
+                        // Suppress Defender service/realtime-off fallback codes under 3rd-party AV;
+                        // actual 3rd-party AV issues (e.g. Off/Expired) are emitted via WSC below.
+                        any_dismissed_filtered = true;
+                    }
+                } else {
+                    QuerySimpleDismissiblePillarAlert(
+                        SecurityHealthPillar::VirusAndThreat,
+                        kClsidDefenderBroker,
+                        kIidDefenderShield,
+                        25,
+                        st,
+                        snap.security_health_alerts,
+                        any_dismissed_filtered);
+                }
             } else if (spec.pillar == SecurityHealthPillar::AppAndBrowser) {
                 QuerySimpleDismissiblePillarAlert(
                     SecurityHealthPillar::AppAndBrowser,
@@ -1830,10 +2269,19 @@ void QuerySecurityHealthAlerts(DefenderStatusSnapshot& snap) noexcept {
             }
         }
 
+        // If a third-party AV has taken over and is itself turned off/expired/out-of-date
+        // (where SecurityHealthService's ThreatPillar may have fallen back to Defender),
+        // synthesize the precise third-party AV alert from WSC so the banner stays accurate.
+        if (third_party_takeover && !emitted_third_party_alert) {
+            if (EmitThirdPartyAlertsFromWsc(snap, snap.security_health_alerts)) {
+                emitted_third_party_alert = true;
+            }
+        }
+
         // Fallback sweep if overall health indicates warning/error on an unmapped leaf bitmask.
         // Always exclude known leaf pillars (0x0001..0x0400) and aggregate roll-up bits
         // (0x0800|0x1000|0x2000) so stale cached dismissals are never re-emitted.
-        if (snap.security_health_alerts.empty() && IsAlertHealth(overall_raw)) {
+        if (snap.security_health_alerts.empty() && !any_dismissed_filtered && IsAlertHealth(overall_raw)) {
             static constexpr uint32_t kKnownOrAggregateMasks = 0x3FFFu;
             for (uint32_t bit = 0; bit < 16; ++bit) {
                 const uint32_t mask = 1u << bit;
@@ -1936,6 +2384,24 @@ bool IsDefenderAvailable() noexcept {
     return s_available;
 }
 
+bool IsWindowsFirewallCplAvailable() noexcept {
+    static const bool s_available = []() noexcept {
+        wchar_t sys_dir[MAX_PATH]{};
+        const UINT len = ::GetSystemDirectoryW(sys_dir, static_cast<UINT>(std::size(sys_dir)));
+        if (len == 0 || len >= std::size(sys_dir)) {
+            return false;
+        }
+        std::wstring path(sys_dir, len);
+        if (!path.empty() && path.back() != L'\\') {
+            path.push_back(L'\\');
+        }
+        path.append(L"firewall.cpl");
+        const DWORD attrs = ::GetFileAttributesW(path.c_str());
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    }();
+    return s_available;
+}
+
 bool IsImmersiveShellRunning() noexcept {
     ScopedComInit com(COINIT_MULTITHREADED);
     static constexpr GUID kClsidImmersiveShell = {
@@ -1983,6 +2449,16 @@ DefenderStatusSnapshot QueryDefenderStatusSnapshot() noexcept {
     DefenderStatusSnapshot snap{};
     snap.available = IsDefenderAvailable();
     if (!snap.available) {
+        // Microsoft Defender is absent, but Windows Security Center (wscsvc) does not depend on
+        // WinDefend and may still report an installed third-party antivirus product.
+        snap.operating_mode = DefenderOperatingMode::Disabled;
+        try {
+            ScopedComInit com(COINIT_MULTITHREADED);
+            QueryWscThirdPartyAntivirus(snap);
+            snap.third_party_av_detected = !snap.third_party_antivirus_products.empty();
+            FinalizeWscFallbackAlerts(snap);
+        } catch (...) {
+        }
         return snap;
     }
 
@@ -1991,137 +2467,154 @@ DefenderStatusSnapshot QueryDefenderStatusSnapshot() noexcept {
 
     try {
         ScopedComInit com(COINIT_MULTITHREADED);
-        QuerySecurityHealthAlerts(snap);
-        auto svc = ConnectDefenderWmi();
-        if (!svc) {
-            return snap;
-        }
+        QueryWscThirdPartyAntivirus(snap);
 
-        ComPtr<IWbemClassObject> status_obj;
-        if (QueryFirstWmiInstance(svc.Get(), L"MSFT_MpComputerStatus", status_obj)) {
-            snap.query_succeeded = true;
-            snap.antivirus_enabled = ReadWmiBool(status_obj.Get(), L"AntivirusEnabled", false);
-            snap.realtime_protection_enabled =
-                ReadWmiBool(status_obj.Get(), L"RealTimeProtectionEnabled", false);
-            snap.behavior_monitor_enabled =
-                ReadWmiBool(status_obj.Get(), L"BehaviorMonitorEnabled", false);
-            snap.ioav_protection_enabled =
-                ReadWmiBool(status_obj.Get(), L"IoavProtectionEnabled", false);
-            snap.antispyware_enabled = ReadWmiBool(status_obj.Get(), L"AntispywareEnabled", false);
-            snap.tamper_protected = ReadWmiBool(status_obj.Get(), L"IsTamperProtected", false);
-            snap.signature_version = ReadWmiString(status_obj.Get(), L"AntivirusSignatureVersion");
-            snap.signature_last_updated =
-                FormatCimDateTimeToLocal(ReadWmiString(status_obj.Get(), L"AntivirusSignatureLastUpdated"));
-            snap.quick_scan_end_time =
-                FormatCimDateTimeToLocal(ReadWmiString(status_obj.Get(), L"QuickScanEndTime"));
-            snap.full_scan_end_time =
-                FormatCimDateTimeToLocal(ReadWmiString(status_obj.Get(), L"FullScanEndTime"));
-        }
-
-        ComPtr<IWbemClassObject> pref_obj;
-        if (QueryFirstWmiInstance(svc.Get(), L"MSFT_MpPreference", pref_obj)) {
-            snap.has_preferences = true;
-            snap.disable_realtime_monitoring =
-                ReadWmiBool(pref_obj.Get(), L"DisableRealtimeMonitoring", false);
-            snap.disable_behavior_monitoring =
-                ReadWmiBool(pref_obj.Get(), L"DisableBehaviorMonitoring", false);
-            snap.disable_ioav_protection =
-                ReadWmiBool(pref_obj.Get(), L"DisableIOAVProtection", false);
-            snap.disable_script_scanning =
-                ReadWmiBool(pref_obj.Get(), L"DisableScriptScanning", false);
-            snap.disable_archive_scanning =
-                ReadWmiBool(pref_obj.Get(), L"DisableArchiveScanning", false);
-            snap.disable_removable_drive_scanning =
-                ReadWmiBool(pref_obj.Get(), L"DisableRemovableDriveScanning", true);
-            snap.maps_reporting = ReadWmiUInt8(pref_obj.Get(), L"MAPSReporting", 0);
-            snap.submit_samples_consent = ReadWmiUInt8(pref_obj.Get(), L"SubmitSamplesConsent", 1);
-            snap.pua_protection = ReadWmiUInt8(pref_obj.Get(), L"PUAProtection", 0);
-            snap.controlled_folder_access =
-                ReadWmiUInt8(pref_obj.Get(), L"EnableControlledFolderAccess", 0);
-            snap.network_protection = ReadWmiUInt8(pref_obj.Get(), L"EnableNetworkProtection", 0);
-            snap.scan_avg_cpu_load_factor = ReadWmiUInt8(pref_obj.Get(), L"ScanAvgCPULoadFactor", 50);
-        }
-
-        // Map ThreatID -> ThreatName / Severity / IsActive from MSFT_MpThreat
-        struct ThreatMeta {
-            std::wstring name;
-            uint8_t severity_id = 0;
-            bool is_active = false;
-            std::vector<std::wstring> resources;
-        };
-        std::unordered_map<int64_t, ThreatMeta> threat_map;
-        {
-            ScopedBstr cls(L"MSFT_MpThreat");
-            ComPtr<IEnumWbemClassObject> en;
-            if (SUCCEEDED(svc->CreateInstanceEnum(
-                    cls.Get(), WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &en)) &&
-                en) {
-                for (int guard = 0; guard < 128; ++guard) {
-                    ComPtr<IWbemClassObject> item;
-                    ULONG got = 0;
-                    if (FAILED(en->Next(3000, 1, &item, &got)) || got == 0 || !item) {
-                        break;
-                    }
-                    const int64_t tid = ReadWmiInt64(item.Get(), L"ThreatID", 0);
-                    ThreatMeta meta{};
-                    meta.name = ReadWmiString(item.Get(), L"ThreatName");
-                    meta.severity_id = ReadWmiUInt8(item.Get(), L"SeverityID", 0);
-                    meta.is_active = ReadWmiBool(item.Get(), L"IsActive", false);
-                    meta.resources = ReadWmiStringArray(item.Get(), L"Resources");
-                    if (tid != 0) {
-                        threat_map[tid] = std::move(meta);
-                    }
+        // Query Defender WMI when WinDefend is running, or when no third-party AV is registered
+        // (preserving exact native Defender behavior when WinDefend is unexpectedly stopped).
+        if (snap.service_running || snap.third_party_antivirus_products.empty()) {
+            auto svc = ConnectDefenderWmi();
+            if (svc) {
+                ComPtr<IWbemClassObject> status_obj;
+                if (QueryFirstWmiInstance(svc.Get(), L"MSFT_MpComputerStatus", status_obj)) {
+                    snap.query_succeeded = true;
+                    snap.antivirus_enabled = ReadWmiBool(status_obj.Get(), L"AntivirusEnabled", false);
+                    snap.realtime_protection_enabled =
+                        ReadWmiBool(status_obj.Get(), L"RealTimeProtectionEnabled", false);
+                    snap.behavior_monitor_enabled =
+                        ReadWmiBool(status_obj.Get(), L"BehaviorMonitorEnabled", false);
+                    snap.ioav_protection_enabled =
+                        ReadWmiBool(status_obj.Get(), L"IoavProtectionEnabled", false);
+                    snap.antispyware_enabled = ReadWmiBool(status_obj.Get(), L"AntispywareEnabled", false);
+                    snap.tamper_protected = ReadWmiBool(status_obj.Get(), L"IsTamperProtected", false);
+                    snap.am_running_mode = ReadWmiString(status_obj.Get(), L"AMRunningMode");
+                    snap.signature_version = ReadWmiString(status_obj.Get(), L"AntivirusSignatureVersion");
+                    snap.signature_last_updated =
+                        FormatCimDateTimeToLocal(ReadWmiString(status_obj.Get(), L"AntivirusSignatureLastUpdated"));
+                    snap.quick_scan_end_time =
+                        FormatCimDateTimeToLocal(ReadWmiString(status_obj.Get(), L"QuickScanEndTime"));
+                    snap.full_scan_end_time =
+                        FormatCimDateTimeToLocal(ReadWmiString(status_obj.Get(), L"FullScanEndTime"));
                 }
-            }
-        }
 
-        // Enumerate MSFT_MpThreatDetection for recent protection history
-        {
-            ScopedBstr cls(L"MSFT_MpThreatDetection");
-            ComPtr<IEnumWbemClassObject> en;
-            if (SUCCEEDED(svc->CreateInstanceEnum(
-                    cls.Get(), WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &en)) &&
-                en) {
-                for (int guard = 0; guard < 64; ++guard) {
-                    ComPtr<IWbemClassObject> item;
-                    ULONG got = 0;
-                    if (FAILED(en->Next(3000, 1, &item, &got)) || got == 0 || !item) {
-                        break;
-                    }
-                    DefenderThreatRecord rec{};
-                    rec.threat_id = ReadWmiInt64(item.Get(), L"ThreatID", 0);
-                    rec.action_success = ReadWmiBool(item.Get(), L"ActionSuccess", true);
-                    rec.cleaning_action_id = ReadWmiUInt8(item.Get(), L"CleaningActionID", 0);
-                    rec.threat_status_id = ReadWmiUInt8(item.Get(), L"ThreatStatusID", 0);
-                    rec.detection_time = FormatCimDateTimeToLocal(
-                        ReadWmiString(item.Get(), L"InitialDetectionTime"));
-                    rec.resources = ReadWmiStringArray(item.Get(), L"Resources");
-                    if (auto it = threat_map.find(rec.threat_id); it != threat_map.end()) {
-                        rec.threat_name = it->second.name;
-                        rec.severity_id = it->second.severity_id;
-                        rec.is_active = it->second.is_active;
-                        if (rec.resources.empty()) {
-                            rec.resources = it->second.resources;
+                ResolveDefenderOperatingMode(snap);
+                const bool defender_disabled_under_third_party =
+                    snap.third_party_av_detected &&
+                    snap.operating_mode == DefenderOperatingMode::Disabled;
+
+                if (!defender_disabled_under_third_party) {
+                ComPtr<IWbemClassObject> pref_obj;
+                if (QueryFirstWmiInstance(svc.Get(), L"MSFT_MpPreference", pref_obj)) {
+                    snap.has_preferences = true;
+                    snap.disable_realtime_monitoring =
+                        ReadWmiBool(pref_obj.Get(), L"DisableRealtimeMonitoring", false);
+                    snap.disable_behavior_monitoring =
+                        ReadWmiBool(pref_obj.Get(), L"DisableBehaviorMonitoring", false);
+                    snap.disable_ioav_protection =
+                        ReadWmiBool(pref_obj.Get(), L"DisableIOAVProtection", false);
+                    snap.disable_script_scanning =
+                        ReadWmiBool(pref_obj.Get(), L"DisableScriptScanning", false);
+                    snap.disable_archive_scanning =
+                        ReadWmiBool(pref_obj.Get(), L"DisableArchiveScanning", false);
+                    snap.disable_removable_drive_scanning =
+                        ReadWmiBool(pref_obj.Get(), L"DisableRemovableDriveScanning", true);
+                    snap.maps_reporting = ReadWmiUInt8(pref_obj.Get(), L"MAPSReporting", 0);
+                    snap.submit_samples_consent = ReadWmiUInt8(pref_obj.Get(), L"SubmitSamplesConsent", 1);
+                    snap.pua_protection = ReadWmiUInt8(pref_obj.Get(), L"PUAProtection", 0);
+                    snap.controlled_folder_access =
+                        ReadWmiUInt8(pref_obj.Get(), L"EnableControlledFolderAccess", 0);
+                    snap.network_protection = ReadWmiUInt8(pref_obj.Get(), L"EnableNetworkProtection", 0);
+                    snap.scan_avg_cpu_load_factor = ReadWmiUInt8(pref_obj.Get(), L"ScanAvgCPULoadFactor", 50);
+                }
+
+                // Map ThreatID -> ThreatName / Severity / IsActive from MSFT_MpThreat
+                struct ThreatMeta {
+                    std::wstring name;
+                    uint8_t severity_id = 0;
+                    bool is_active = false;
+                    std::vector<std::wstring> resources;
+                };
+                std::unordered_map<int64_t, ThreatMeta> threat_map;
+                {
+                    ScopedBstr cls(L"MSFT_MpThreat");
+                    ComPtr<IEnumWbemClassObject> en;
+                    if (SUCCEEDED(svc->CreateInstanceEnum(
+                            cls.Get(), WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &en)) &&
+                        en) {
+                        for (int guard = 0; guard < 128; ++guard) {
+                            ComPtr<IWbemClassObject> item;
+                            ULONG got = 0;
+                            if (FAILED(en->Next(3000, 1, &item, &got)) || got == 0 || !item) {
+                                break;
+                            }
+                            const int64_t tid = ReadWmiInt64(item.Get(), L"ThreatID", 0);
+                            ThreatMeta meta{};
+                            meta.name = ReadWmiString(item.Get(), L"ThreatName");
+                            meta.severity_id = ReadWmiUInt8(item.Get(), L"SeverityID", 0);
+                            meta.is_active = ReadWmiBool(item.Get(), L"IsActive", false);
+                            meta.resources = ReadWmiStringArray(item.Get(), L"Resources");
+                            if (tid != 0) {
+                                threat_map[tid] = std::move(meta);
+                            }
                         }
                     }
-                    if (rec.threat_name.empty()) {
-                        rec.threat_name = std::format(L"Threat #{}", rec.threat_id);
-                    }
-                    snap.recent_threats.push_back(std::move(rec));
                 }
+
+                // Enumerate MSFT_MpThreatDetection for recent protection history
+                {
+                    ScopedBstr cls(L"MSFT_MpThreatDetection");
+                    ComPtr<IEnumWbemClassObject> en;
+                    if (SUCCEEDED(svc->CreateInstanceEnum(
+                            cls.Get(), WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &en)) &&
+                        en) {
+                        for (int guard = 0; guard < 64; ++guard) {
+                            ComPtr<IWbemClassObject> item;
+                            ULONG got = 0;
+                            if (FAILED(en->Next(3000, 1, &item, &got)) || got == 0 || !item) {
+                                break;
+                            }
+                            DefenderThreatRecord rec{};
+                            rec.threat_id = ReadWmiInt64(item.Get(), L"ThreatID", 0);
+                            rec.action_success = ReadWmiBool(item.Get(), L"ActionSuccess", true);
+                            rec.cleaning_action_id = ReadWmiUInt8(item.Get(), L"CleaningActionID", 0);
+                            rec.threat_status_id = ReadWmiUInt8(item.Get(), L"ThreatStatusID", 0);
+                            rec.detection_time = FormatCimDateTimeToLocal(
+                                ReadWmiString(item.Get(), L"InitialDetectionTime"));
+                            rec.resources = ReadWmiStringArray(item.Get(), L"Resources");
+                            if (auto it = threat_map.find(rec.threat_id); it != threat_map.end()) {
+                                rec.threat_name = it->second.name;
+                                rec.severity_id = it->second.severity_id;
+                                rec.is_active = it->second.is_active;
+                                if (rec.resources.empty()) {
+                                    rec.resources = it->second.resources;
+                                }
+                            }
+                            if (rec.threat_name.empty()) {
+                                rec.threat_name = std::format(L"Threat #{}", rec.threat_id);
+                            }
+                            snap.recent_threats.push_back(std::move(rec));
+                        }
+                    }
+                }
+
+                // Sort newest detection first and cap display list to 12 items
+                std::sort(
+                    snap.recent_threats.begin(),
+                    snap.recent_threats.end(),
+                    [](const DefenderThreatRecord& a, const DefenderThreatRecord& b) {
+                        return a.detection_time > b.detection_time;
+                    });
+                if (snap.recent_threats.size() > 12) {
+                    snap.recent_threats.resize(12);
+                }
+                }  // if (!defender_disabled_under_third_party)
+            } else {
+                ResolveDefenderOperatingMode(snap);
             }
+        } else {
+            ResolveDefenderOperatingMode(snap);
         }
 
-        // Sort newest detection first and cap display list to 12 items
-        std::sort(
-            snap.recent_threats.begin(),
-            snap.recent_threats.end(),
-            [](const DefenderThreatRecord& a, const DefenderThreatRecord& b) {
-                return a.detection_time > b.detection_time;
-            });
-        if (snap.recent_threats.size() > 12) {
-            snap.recent_threats.resize(12);
-        }
+        QuerySecurityHealthAlerts(snap);
     } catch (...) {
     }
     return snap;

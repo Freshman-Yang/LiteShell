@@ -57,12 +57,59 @@ struct SecurityHealthAlert {
     uint32_t status_code = 0;  // Native SecurityHealthService status code (e.g. 2004 = Hardware_HVCI_Off)
     bool dismissible = false;  // True when native Shield Broker supports DismissWarningState(status_code)
     bool dismiss_requires_elevation = false;  // True when SecurityHealthService stores dismissal in HKLM (UAC)
+    std::wstring provider_name;  // Optional third-party AV display name for third-party threat alerts
+};
+
+enum class AntivirusProductState : uint8_t {
+    Unknown = 0,
+    On = 1,       // WSC_SECURITY_PRODUCT_STATE_ON
+    Off = 2,      // WSC_SECURITY_PRODUCT_STATE_OFF
+    Snoozed = 3,  // WSC_SECURITY_PRODUCT_STATE_SNOOZED
+    Expired = 4,  // WSC_SECURITY_PRODUCT_STATE_EXPIRED
+};
+
+enum class AntivirusSignatureState : uint8_t {
+    Unknown = 0,
+    UpToDate = 1,   // WSC_SECURITY_PRODUCT_UP_TO_DATE
+    OutOfDate = 2,  // WSC_SECURITY_PRODUCT_OUT_OF_DATE
+};
+
+enum class AntivirusSubstatus : uint8_t {
+    NotSet = 0,             // WSC_SECURITY_PRODUCT_SUBSTATUS_NOT_SET
+    NoAction = 1,           // WSC_SECURITY_PRODUCT_SUBSTATUS_NO_ACTION
+    ActionRecommended = 2,  // WSC_SECURITY_PRODUCT_SUBSTATUS_ACTION_RECOMMENDED
+    ActionNeeded = 3,       // WSC_SECURITY_PRODUCT_SUBSTATUS_ACTION_NEEDED
+};
+
+struct ThirdPartyAntivirusProduct {
+    std::wstring display_name;
+    std::wstring product_guid;
+    std::wstring remediation_path;
+    AntivirusProductState state = AntivirusProductState::Unknown;
+    AntivirusSignatureState signature_state = AntivirusSignatureState::Unknown;
+    AntivirusSubstatus scan_substatus = AntivirusSubstatus::NotSet;
+    AntivirusSubstatus settings_substatus = AntivirusSubstatus::NotSet;
+    AntivirusSubstatus updates_substatus = AntivirusSubstatus::NotSet;
+    uint32_t days_until_expired = 0;  // Non-zero when expiring soon (from IWscProduct3)
+    bool is_default = false;
+};
+
+enum class DefenderOperatingMode : uint8_t {
+    Active = 0,    // Native Microsoft Defender primary protection (no third-party AV takeover)
+    Passive = 1,   // Third-party AV provides real-time protection; Defender assists in passive / periodic scan mode
+    Disabled = 2,  // Third-party AV has taken over; Defender is disabled / stopped
 };
 
 struct DefenderStatusSnapshot {
     bool available = false;
     bool query_succeeded = false;
     bool service_running = false;
+
+    // From Windows Security Center (IWSCProductList / WSC_SECURITY_PROVIDER_ANTIVIRUS)
+    bool wsc_queried = false;
+    bool third_party_av_detected = false;
+    DefenderOperatingMode operating_mode = DefenderOperatingMode::Active;
+    std::vector<ThirdPartyAntivirusProduct> third_party_antivirus_products;
 
     // From MSFT_MpComputerStatus
     bool antivirus_enabled = false;
@@ -71,6 +118,7 @@ struct DefenderStatusSnapshot {
     bool ioav_protection_enabled = false;
     bool antispyware_enabled = false;
     bool tamper_protected = false;
+    std::wstring am_running_mode;
     std::wstring signature_version;
     std::wstring signature_last_updated;
     std::wstring quick_scan_end_time;
@@ -133,6 +181,10 @@ struct DefenderPreferenceChange {
 // Fast (<1ms, cached) detection of whether Microsoft Defender is installed on this machine.
 // Returns false on Windows installations where Defender has been removed/stripped.
 [[nodiscard]] bool IsDefenderAvailable() noexcept;
+
+// Fast (<1ms, cached) detection of whether the Windows Firewall control panel
+// (System32\firewall.cpl) is present on this machine. Independent of Microsoft Defender AV.
+[[nodiscard]] bool IsWindowsFirewallCplAvailable() noexcept;
 
 // Checks whether a tray icon owner HWND belongs to SecurityHealthSystray.exe.
 [[nodiscard]] bool IsDefenderSystrayWindow(HWND owner_hwnd) noexcept;
