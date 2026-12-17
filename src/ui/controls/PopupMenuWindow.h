@@ -210,6 +210,7 @@ private:
     bool is_open_ = false;
     bool backdrop_active_ = false;
     bool publishing_own_dismiss_ = false;
+    bool reconciling_submenu_ = false;
     RectI target_bounds_px_{};
 
     HWND owner_hwnd_ = nullptr;

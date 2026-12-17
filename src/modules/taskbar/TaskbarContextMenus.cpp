@@ -360,7 +360,12 @@ public:
                 break;
             }
         }
-        if (hit != owner_->hovered_index_) {
+        const bool needs_submenu_open =
+            hit.has_value() && *hit < owner_->items_.size() &&
+            !owner_->items_[*hit].submenu_items.empty() &&
+            (!owner_->open_submenu_parent_index_.has_value() ||
+             *owner_->open_submenu_parent_index_ != *hit);
+        if (hit != owner_->hovered_index_ || needs_submenu_open) {
             owner_->hovered_index_ = hit;
             if (hit.has_value() && *hit < owner_->items_.size()) {
                 if (!owner_->items_[*hit].submenu_items.empty()) {
@@ -2049,25 +2054,29 @@ void TaskbarContextMenus::ReconcileSubmenuWithCursorScreenPoint(PointI screen_pt
         return;
     }
     if (!IsScreenPointInOpenSubmenuKeepAliveRegion(screen_pt)) {
-        CloseSubmenu();
         const RectI bounds = !target_bounds_px_.IsEmpty() ? target_bounds_px_ : GetWindowBounds();
+        std::optional<size_t> hit;
         if (bounds.Contains(screen_pt)) {
             const uint32_t dpi = GetDpi() > 0 ? GetDpi() : kDefaultSystemDpi;
             const PointF local_dip{
                 PhysicalToDip(screen_pt.x - bounds.left, dpi),
                 PhysicalToDip(screen_pt.y - bounds.top, dpi),
             };
-            std::optional<size_t> hit;
             for (size_t i = 0; i < items_.size(); ++i) {
                 if (!items_[i].is_separator && items_[i].item_rect_dip.Contains(local_dip)) {
                     hit = i;
                     break;
                 }
             }
-            hovered_index_ = hit;
-        } else {
-            hovered_index_.reset();
         }
+
+        hovered_index_ = hit;
+        if (hit.has_value() && *hit < items_.size() && !items_[*hit].submenu_items.empty()) {
+            OpenSubmenuForIndex(*hit);
+        } else {
+            CloseSubmenu();
+        }
+
         if (list_widget_) {
             list_widget_->Invalidate();
         }

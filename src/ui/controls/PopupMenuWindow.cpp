@@ -541,6 +541,10 @@ public:
             10.0f);
     }
 
+    [[nodiscard]] bool IsLocalPointOverScrollbar(PointF pt_dip) const noexcept {
+        return HasScrollbar() && GetScrollbarTrackRect().Contains(pt_dip);
+    }
+
     void OnMouseMove(MouseEvent& event) override {
         if (owner_ == nullptr) {
             return;
@@ -570,7 +574,15 @@ public:
             scrollbar_.UpdateHover(HasScrollbar(), sb_track, event.local_pos_dip);
         const auto hit =
             scrollbar_.hovered ? std::nullopt : owner_->HitTestItemAtLocalDip(event.local_pos_dip);
-        if (sb_hov_changed || hit != owner_->hovered_index_) {
+        const bool needs_submenu_open =
+            hit.has_value() && *hit < owner_->slots_.size() &&
+            owner_->slots_[*hit].data.is_enabled &&
+            owner_->slots_[*hit].data.HasSubmenu() &&
+            (!owner_->open_submenu_index_.has_value() ||
+             *owner_->open_submenu_index_ != *hit ||
+             !owner_->child_submenu_ ||
+             !owner_->child_submenu_->IsMenuOpen());
+        if (sb_hov_changed || hit != owner_->hovered_index_ || needs_submenu_open) {
             owner_->hovered_index_ = hit;
             if (hit.has_value() && *hit < owner_->slots_.size()) {
                 const auto& item = owner_->slots_[*hit].data;
@@ -1403,6 +1415,16 @@ void PopupMenuWindow::OpenSubmenuForIndex(size_t index, bool select_first_item) 
         }
     }
 
+    const bool has_non_separator = std::any_of(
+        slots_[index].data.submenu_items.begin(),
+        slots_[index].data.submenu_items.end(),
+        [](const PopupMenuItem& sub) noexcept { return !sub.is_separator; });
+    if (!has_non_separator) {
+        slots_[index].data.submenu_items.clear();
+        CloseChildSubmenu();
+        return;
+    }
+
     if (open_submenu_index_.has_value() && *open_submenu_index_ == index &&
         child_submenu_ && child_submenu_->IsMenuOpen()) {
         if (select_first_item && !child_submenu_->hovered_index_.has_value()) {
@@ -1423,14 +1445,19 @@ void PopupMenuWindow::OpenSubmenuForIndex(size_t index, bool select_first_item) 
         const RectI parent_bounds =
             !target_bounds_px_.IsEmpty() ? target_bounds_px_ : GetWindowBounds();
         const RectI item_px = GetItemScreenRectPx(index);
-        (void)child_submenu_->ShowAsSubmenu(
-            slots_[index].data.submenu_items,
-            parent_bounds,
-            item_px,
-            active_monitor_);
-        if (select_first_item) {
-            child_submenu_->MoveKeyboardHighlightToEdge(true);
+        if (child_submenu_->ShowAsSubmenu(
+                slots_[index].data.submenu_items,
+                parent_bounds,
+                item_px,
+                active_monitor_)) {
+            if (select_first_item) {
+                child_submenu_->MoveKeyboardHighlightToEdge(true);
+            }
+        } else {
+            CloseChildSubmenu();
         }
+    } else {
+        CloseChildSubmenu();
     }
 
     if (canvas_widget_) {
@@ -1588,26 +1615,43 @@ bool PopupMenuWindow::IsScreenPointInOpenSubmenuKeepAliveRegion(PointI screen_pt
 }
 
 void PopupMenuWindow::ReconcileSubmenuWithCursorScreenPoint(PointI screen_pt) {
-    if (!IsMenuOpen()) {
+    if (!IsMenuOpen() || reconciling_submenu_) {
         return;
     }
+    struct ReconcileGuard {
+        bool& flag;
+        explicit ReconcileGuard(bool& f) noexcept : flag(f) { flag = true; }
+        ~ReconcileGuard() noexcept { flag = false; }
+    } guard{reconciling_submenu_};
+
     if (child_submenu_ && child_submenu_->IsMenuOpen()) {
         child_submenu_->ReconcileSubmenuWithCursorScreenPoint(screen_pt);
     }
     if (open_submenu_index_.has_value() && child_submenu_ && child_submenu_->IsMenuOpen()) {
         if (!IsScreenPointInOpenSubmenuKeepAliveRegion(screen_pt)) {
-            CloseChildSubmenu();
             const RectI bounds = !target_bounds_px_.IsEmpty() ? target_bounds_px_ : GetWindowBounds();
+            std::optional<size_t> hit;
             if (bounds.Contains(screen_pt)) {
                 const uint32_t dpi = GetDpi() > 0 ? GetDpi() : kDefaultSystemDpi;
                 const PointF local_dip{
                     PhysicalToDip(screen_pt.x - bounds.left, dpi),
                     PhysicalToDip(screen_pt.y - bounds.top, dpi),
                 };
-                hovered_index_ = HitTestItemAtLocalDip(local_dip);
-            } else {
-                hovered_index_.reset();
+                const bool over_scrollbar =
+                    canvas_widget_ && canvas_widget_->IsLocalPointOverScrollbar(local_dip);
+                if (!over_scrollbar) {
+                    hit = HitTestItemAtLocalDip(local_dip);
+                }
             }
+
+            hovered_index_ = hit;
+            if (hit.has_value() && *hit < slots_.size() &&
+                slots_[*hit].data.is_enabled && slots_[*hit].data.HasSubmenu()) {
+                OpenSubmenuForIndex(*hit, false);
+            } else {
+                CloseChildSubmenu();
+            }
+
             if (canvas_widget_) {
                 canvas_widget_->Invalidate();
             }
