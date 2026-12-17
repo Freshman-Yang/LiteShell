@@ -823,7 +823,7 @@ void InvalidatePinnedIconTextures(
 }
 
 bool SeedDefaultQuickAccessIfEmpty(core::PinnedConfig& cfg) {
-    if (!cfg.quick_access_items.empty()) {
+    if (cfg.quick_access_initialized || !cfg.quick_access_items.empty()) {
         return false;
     }
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
@@ -832,11 +832,13 @@ bool SeedDefaultQuickAccessIfEmpty(core::PinnedConfig& cfg) {
         const wchar_t* en;
         std::wstring path;
     };
-    const std::array<DefaultQa, 4> defaults = {{
+    const std::array<DefaultQa, 6> defaults = {{
         {L"桌面", L"Desktop", std::wstring(kVirtualPathDesktop)},
         {L"下载", L"Downloads", QueryKnownFolderForQuickAccess(FOLDERID_Downloads)},
         {L"文档", L"Documents", QueryKnownFolderForQuickAccess(FOLDERID_Documents)},
         {L"图片", L"Pictures", QueryKnownFolderForQuickAccess(FOLDERID_Pictures)},
+        {L"音乐", L"Music", QueryKnownFolderForQuickAccess(FOLDERID_Music)},
+        {L"视频", L"Videos", QueryKnownFolderForQuickAccess(FOLDERID_Videos)},
     }};
 
     for (const auto& d : defaults) {
@@ -847,9 +849,13 @@ bool SeedDefaultQuickAccessIfEmpty(core::PinnedConfig& cfg) {
         qa.id = ComputeShortHashId(d.path);
         qa.name = is_en ? d.en : ZhUiC(d.zh);
         qa.target_path = d.path;
+        if (!d.path.starts_with(L"shell:")) {
+            (void)TryQueryLocalDirectoryFileId(d.path, qa.volume_serial, qa.file_id);
+        }
         cfg.quick_access_items.push_back(std::move(qa));
     }
-    return !cfg.quick_access_items.empty();
+    cfg.quick_access_initialized = true;
+    return true;
 }
 
 } // namespace
@@ -1135,6 +1141,7 @@ bool PinnedItemsManager::PinItem(
         (void)TryQueryLocalDirectoryFileId(clean_dir, qa.volume_serial, qa.file_id);
 
         cfg.quick_access_items.push_back(std::move(qa));
+        cfg.quick_access_initialized = true;
         if (!config_center_->SavePinnedConfig(cfg)) {
             return false;
         }
@@ -1217,6 +1224,7 @@ bool PinnedItemsManager::UnpinItem(
         if (cfg.quick_access_items.size() == before) {
             return false;
         }
+        cfg.quick_access_initialized = true;
         if (!config_center_->SavePinnedConfig(cfg)) {
             return false;
         }
@@ -1671,6 +1679,7 @@ bool PinnedItemsManager::InsertOrMoveQuickAccessItem(
     cfg.quick_access_items.insert(
         cfg.quick_access_items.begin() + static_cast<ptrdiff_t>(clamped_idx),
         std::move(qa));
+    cfg.quick_access_initialized = true;
     if (!config_center_->SavePinnedConfig(cfg)) {
         return false;
     }

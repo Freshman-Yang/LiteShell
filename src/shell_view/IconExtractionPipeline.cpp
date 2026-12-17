@@ -3501,6 +3501,7 @@ bool IconExtractionPipeline::ConfirmOpenInternetRemoteShortcut(
 Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
     const IconExtractionRequest& req) {
     ScopedComInit com_init;
+    os::ScopedThreadErrorMode err_guard{};
     const uint32_t size_px = (std::clamp)(req.target_size_px, 16u, 256u);
 
     // 1. Virtual Nodes (This PC, Recycle Bin Empty/Full, User's Files, Network)
@@ -3909,12 +3910,13 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
     // 5. Primary high-DPI extraction via IShellItemImageFactory with Cloud Placeholder SIIGBF_INCACHEONLY Guard
     const std::wstring clean_path = FileSystemUtils::StripExtendedLengthPrefix(req.path_or_aumid);
     const bool is_remote_file = AnalyzePathRemoteCharacteristics(clean_path).is_remote;
+    const bool is_drive_root = IsDriveOrShareRootPath(clean_path);
 
     // 5a. Specialized local drive icons (OS system drive Windows badge, BitLocker lock/unlock/warning,
     //     autorun.inf Windows Setup / PE USB icon, and UEFI/BIOS bootable USB exclusive icon).
     //     Runs before GetFileAttributesW/IShellItemImageFactory so locked BitLocker drives and sessions
     //     without explorer.exe MountPoints2 cache still render crisp native Windows 11 drive icons.
-    if (!is_remote_file && IsDriveOrShareRootPath(clean_path)) {
+    if (!is_remote_file && is_drive_root) {
         const wchar_t drive_letter = os::DriveStorageUtils::TryExtractDriveLetter(clean_path);
         if (drive_letter >= L'A' && drive_letter <= L'Z') {
             if (auto drive_bmp = TryExtractSpecializedDriveIconPixels(drive_letter, size_px);
@@ -3931,6 +3933,7 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
         !clean_path.starts_with(L"shell:") &&
         !clean_path.starts_with(L"::{");
     if (is_local_physical_path &&
+        !is_drive_root &&
         (effective_attrs == INVALID_FILE_ATTRIBUTES || req.item_kind == ShellItemKind::Directory)) {
         const DWORD live_attrs =
             ::GetFileAttributesW(FileSystemUtils::ToExtendedLengthPath(clean_path).c_str());
@@ -3943,7 +3946,7 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
     const bool is_physical_dir =
         is_local_physical_path &&
         !is_cloud_placeholder &&
-        !IsDriveOrShareRootPath(clean_path) &&
+        !is_drive_root &&
         (req.item_kind == ShellItemKind::Directory ||
          (effective_attrs != INVALID_FILE_ATTRIBUTES && (effective_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0));
 
@@ -3963,7 +3966,7 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
         (effective_attrs == INVALID_FILE_ATTRIBUTES || (effective_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) &&
         !clean_path.starts_with(L"::{") &&
         !StartsWithIgnoreCaseW(clean_path, L"shell:") &&
-        !IsDriveOrShareRootPath(clean_path);
+        !is_drive_root;
     const std::wstring_view ext_view = is_regular_file ? ExtractPathExtensionView(clean_path) : std::wstring_view{};
     const bool wants_content_thumbnail =
         is_regular_file &&
@@ -4020,13 +4023,14 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
     if (effective_attrs != INVALID_FILE_ATTRIBUTES ||
         clean_path.starts_with(L"::{") ||
         StartsWithIgnoreCaseW(clean_path, L"shell:") ||
-        is_remote_file) {
+        is_remote_file ||
+        is_drive_root) {
         if (auto factory_res = ExtractViaShellItemImageFactory(
                 clean_path,
                 size_px,
-                factory_allow_thumbnail,
+                is_drive_root ? false : factory_allow_thumbnail,
                 is_cloud_placeholder,
-                wants_content_thumbnail);
+                is_drive_root ? false : wants_content_thumbnail);
             factory_res.IsOk()) {
             if (is_physical_dir && factory_allow_thumbnail &&
                 IsCorruptedFolderThumbnailBitmap(factory_res.Value())) {
@@ -4057,12 +4061,42 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
         }
     }
 
-    // 6. Fallback to System ImageList (always SHGFI_USEFILEATTRIBUTES for cloud placeholders or missing files)
+    // 6. Fallback to System ImageList (always SHGFI_USEFILEATTRIBUTES for cloud placeholders or missing files,
+    //    but never collapse local drive roots such as empty CD/DVD or card-reader slots into a generic folder icon)
     const uint32_t fallback_attrs =
         (req.item_kind == ShellItemKind::Directory ||
          (effective_attrs != INVALID_FILE_ATTRIBUTES && (effective_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0))
             ? FILE_ATTRIBUTE_DIRECTORY
             : FILE_ATTRIBUTE_NORMAL;
+
+    if (!is_remote_file && is_drive_root) {
+        SHFILEINFOW sfi{};
+        if (::SHGetFileInfoW(clean_path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX) != 0) {
+            auto conv = ExtractSystemImageListIconPixels(sfi.iIcon, size_px);
+            if (conv.IsOk()) {
+                CompositeOverlaysInPlace(conv.Value(), effective_overlays);
+                return conv;
+            }
+        }
+        const wchar_t drive_letter = os::DriveStorageUtils::TryExtractDriveLetter(clean_path);
+        SHSTOCKICONID drive_stock = SIID_DRIVEUNKNOWN;
+        if (drive_letter >= L'A' && drive_letter <= L'Z') {
+            const wchar_t root[4] = {drive_letter, L':', L'\\', L'\0'};
+            switch (::GetDriveTypeW(root)) {
+                case DRIVE_CDROM:     drive_stock = SIID_DRIVECD; break;
+                case DRIVE_REMOVABLE: drive_stock = SIID_DRIVEREMOVE; break;
+                case DRIVE_REMOTE:    drive_stock = SIID_DRIVENET; break;
+                case DRIVE_RAMDISK:   drive_stock = SIID_DRIVERAM; break;
+                case DRIVE_FIXED:     drive_stock = SIID_DRIVEFIXED; break;
+                default:              drive_stock = SIID_DRIVEUNKNOWN; break;
+            }
+        }
+        auto stock_res = ExtractStockIconPixels(drive_stock, size_px);
+        if (stock_res.IsOk()) {
+            CompositeOverlaysInPlace(stock_res.Value(), effective_overlays);
+        }
+        return stock_res;
+    }
 
     if (is_cloud_placeholder || effective_attrs == INVALID_FILE_ATTRIBUTES || is_remote_file) {
         if (auto cached_res = ExtractCachedTypeIconByAttributes(clean_path, fallback_attrs, size_px);
@@ -4876,6 +4910,7 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractViaShellItemImageFact
     if (!force_cache_only &&
         !parsing_name.starts_with(L"shell:") &&
         !parsing_name.starts_with(L"::{") &&
+        !IsDriveOrShareRootPath(parsing_name) &&
         !AnalyzePathRemoteCharacteristics(parsing_name).is_remote) {
         const DWORD attrs = ::GetFileAttributesW(FileSystemUtils::ToExtendedLengthPath(parsing_name).c_str());
         if (IsCloudPlaceholderAttributes(attrs)) {

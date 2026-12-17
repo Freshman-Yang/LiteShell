@@ -2331,8 +2331,11 @@ bool ConfigCenter::ParsePinnedTomlFile(
 
     if (const toml::node* fm_node = tbl.get("file_manager")) {
         if (const auto* fm = fm_node->as_table()) {
+            pinned.quick_access_initialized =
+                ReadBoolField(*fm, "quick_access_initialized", false, issue);
             if (const toml::node* qa_node = fm->get("quick_access")) {
                 if (const auto* qa_arr = qa_node->as_array()) {
+                    pinned.quick_access_initialized = true;
                     pinned.quick_access_items.reserve(qa_arr->size());
                     for (const toml::node& elem : *qa_arr) {
                         const auto* item_tbl = elem.as_table();
@@ -3540,19 +3543,24 @@ std::string ConfigCenter::SerializePinnedConfigToToml(const PinnedConfig& cfg) {
     append_app_items("start_menu.items", cfg.start_menu_items);
     append_app_items("taskbar.items", cfg.taskbar_items);
 
-    for (const auto& qa : cfg.quick_access_items) {
-        out += "[[file_manager.quick_access]]\n";
-        out += std::format("id = \"{}\"\n", EscapeTomlString(qa.id));
-        out += std::format(
-            "name = \"{}\"\n", EscapeTomlString(FileSystemUtils::WideToUtf8(qa.name)));
-        out += std::format(
-            "target_path = \"{}\"\n",
-            EscapeTomlString(FileSystemUtils::WideToUtf8(qa.target_path)));
-        if (!qa.volume_serial.empty() && !qa.file_id.empty()) {
-            out += std::format("volume_serial = \"{}\"\n", EscapeTomlString(qa.volume_serial));
-            out += std::format("file_id = \"{}\"\n", EscapeTomlString(qa.file_id));
+    if (cfg.quick_access_items.empty() && cfg.quick_access_initialized) {
+        out += "[file_manager]\n";
+        out += "quick_access_initialized = true\n\n";
+    } else {
+        for (const auto& qa : cfg.quick_access_items) {
+            out += "[[file_manager.quick_access]]\n";
+            out += std::format("id = \"{}\"\n", EscapeTomlString(qa.id));
+            out += std::format(
+                "name = \"{}\"\n", EscapeTomlString(FileSystemUtils::WideToUtf8(qa.name)));
+            out += std::format(
+                "target_path = \"{}\"\n",
+                EscapeTomlString(FileSystemUtils::WideToUtf8(qa.target_path)));
+            if (!qa.volume_serial.empty() && !qa.file_id.empty()) {
+                out += std::format("volume_serial = \"{}\"\n", EscapeTomlString(qa.volume_serial));
+                out += std::format("file_id = \"{}\"\n", EscapeTomlString(qa.file_id));
+            }
+            out += "\n";
         }
-        out += "\n";
     }
 
     return out;

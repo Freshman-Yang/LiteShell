@@ -579,6 +579,7 @@ void ThisPcDrivesView::PopulateQuickFolders() {
     const bool has_backing_store = (pinned_mgr_ != nullptr || config_center_ != nullptr);
     std::vector<core::QuickAccessItem> qa_items;
     if (pinned_mgr_ != nullptr) {
+        pinned_mgr_->EnsureDefaultQuickAccessSeeded();
         qa_items = pinned_mgr_->GetQuickAccessItems();
     } else if (config_center_ != nullptr) {
         qa_items = config_center_->GetPinnedConfig().quick_access_items;
@@ -666,11 +667,13 @@ void ThisPcDrivesView::PopulateQuickFolders() {
     };
 
     if (!has_backing_store) {
-        const std::array<std::wstring, 4> fallback_paths = {{
+        const std::array<std::wstring, 6> fallback_paths = {{
             std::wstring(shell_view::kVirtualPathDesktop),
             query_kf(FOLDERID_Downloads),
             query_kf(FOLDERID_Documents),
             query_kf(FOLDERID_Pictures),
+            query_kf(FOLDERID_Music),
+            query_kf(FOLDERID_Videos),
         }};
         for (const auto& p : fallback_paths) {
             append_path(p);
@@ -757,7 +760,9 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
         tile.drive_type = dtype;
         tile.volume_label = DefaultVolumeTypeLabel(dtype);
         tile.display_title = tile.volume_label + L" (" + std::wstring(1, letter) + L":)";
-        tile.capacity_text = is_en ? L"Querying capacity..." : ZhUiC(L"正在读取容量...");
+        tile.capacity_text = (dtype == DRIVE_CDROM)
+                                 ? std::wstring{}
+                                 : (is_en ? L"Querying capacity..." : ZhUiC(L"正在读取容量..."));
         tile.is_removable_ejectable = (dtype == DRIVE_REMOVABLE || dtype == DRIVE_CDROM);
         tile.is_read_only_volume = (dtype == DRIVE_CDROM);
         tile.media_kind = os::DriveStorageUtils::GetDriveMediaKindCached(letter);
@@ -940,6 +945,11 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
                             if (fast_locked) {
                                 entry.bitlocker_state = DriveBitLockerState::Locked;
                                 entry.capacity_ready = false;
+                                entry.is_offline_or_timeout = false;
+                                entry.is_low_space_danger = false;
+                                entry.total_bytes = 0;
+                                entry.free_bytes = 0;
+                                entry.used_ratio = 0.0f;
                                 entry.capacity_text = is_en
                                                           ? L"BitLocker Encrypted (Double-click to unlock)"
                                                           : ZhUiC(L"BitLocker 已锁定（双击解锁）");
@@ -1069,15 +1079,25 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
                     if (final_res.is_locked_bitlocker) {
                         entry.bitlocker_state = DriveBitLockerState::Locked;
                         entry.capacity_ready = false;
+                        entry.is_offline_or_timeout = false;
+                        entry.is_low_space_danger = false;
+                        entry.total_bytes = 0;
+                        entry.free_bytes = 0;
+                        entry.used_ratio = 0.0f;
                         entry.capacity_text = is_en
                                                   ? L"BitLocker Encrypted (Double-click to unlock)"
                                                   : ZhUiC(L"BitLocker 已锁定（双击解锁）");
                     } else if (timed_out || !final_res.space_ok) {
                         entry.is_offline_or_timeout = true;
                         entry.capacity_ready = false;
-                        entry.capacity_text = (dtype == DRIVE_CDROM)
-                                                  ? (is_en ? L"Insert disc" : ZhUiC(L"请插入光盘"))
-                                                  : (is_en ? L"Offline or unavailable" : ZhUiC(L"已断开连接或不可用"));
+                        entry.total_bytes = 0;
+                        entry.free_bytes = 0;
+                        entry.used_ratio = 0.0f;
+                        if (dtype == DRIVE_CDROM) {
+                            entry.capacity_text.clear();
+                        } else {
+                            entry.capacity_text = is_en ? L"Offline or unavailable" : ZhUiC(L"已断开连接或不可用");
+                        }
                     } else {
                         entry.total_bytes = final_res.total_bytes;
                         entry.free_bytes = final_res.free_bytes;
@@ -1595,9 +1615,6 @@ void ThisPcDrivesView::Arrange(const RectF& final_rect_dip) {
         if (rename_controller_.IsRenaming()) {
             rename_controller_.CancelRename();
         }
-    }
-    if (quick_folders_.empty()) {
-        PopulateQuickFolders();
     }
     LayoutDriveCards();
 
@@ -2172,10 +2189,12 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
             const RectF draw_rc = ui::LayoutEngine::FitBitmapRectInSlot(
                 icon_rc, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Center, ctx.dpi);
             const D2D1_RECT_F d2d_rc = D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom);
+            const float icon_opacity =
+                (drv.is_offline_or_timeout && drv.drive_type != DRIVE_CDROM) ? 0.5f : 1.0f;
             ctx.dc->DrawBitmap(
                 icon_bmp,
                 &d2d_rc,
-                drv.is_offline_or_timeout ? 0.5f : 1.0f,
+                icon_opacity,
                 D2D1_INTERPOLATION_MODE_LINEAR,
                 nullptr);
         } else {
@@ -2219,6 +2238,16 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                                      : (card_rc.right - 16.0f);
         const float text_w = (std::max)(0.0f, text_right - text_left);
 
+        // Only show the capacity bar when the volume reports valid capacity (matches native Win11 Explorer:
+        // empty optical drives, locked BitLocker volumes, and offline/unready drives have no capacity bar).
+        const bool show_capacity_bar = drv.capacity_ready && drv.total_bytes > 0;
+        const bool has_secondary_text = !drv.capacity_text.empty();
+        const float title_y = show_capacity_bar
+                                  ? (card_rc.top + 13.0f)
+                                  : (has_secondary_text
+                                         ? (card_rc.top + 22.0f)
+                                         : (card_rc.top + (card_rc.Height() - 20.0f) * 0.5f));
+
         // Clean Regular Drive Title: "本地磁盘 (C:)" (suppress underneath InlineRenameController edit box when actively renaming)
         const bool is_renaming_drive =
             rename_controller_.IsRenaming() &&
@@ -2231,7 +2260,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                     20.0f,
                     true)) {
                 ctx.dc->DrawTextLayout(
-                    D2D1::Point2F(text_left, card_rc.top + 13.0f),
+                    D2D1::Point2F(text_left, title_y),
                     title_layout.Get(),
                     ctx.brushes->GetBrush(ThemeBrushRole::TextPrimary),
                     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
@@ -2240,56 +2269,64 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
 
         // Sleek 5 DIP Accent Usage Bar (2.5px pill radius when within Adreno curve budget, else crisp flat bar)
         const float bar_w = (std::max)(0.0f, card_rc.right - 16.0f - text_left);
-        const RectF bar_track_rc = RectF::FromXYWH(
-            text_left,
-            card_rc.top + 40.0f,
-            bar_w,
-            5.0f);
         if (bar_w > 4.0f) {
-            const ColorRgba track_col = is_dark_theme
-                ? ColorRgba{1.0f, 1.0f, 1.0f, 0.13f}
-                : ColorRgba{0.0f, 0.0f, 0.0f, 0.105f};
-            if (auto* track_b = ctx.brushes->GetOrCreateSolidBrush(track_col)) {
-                const D2D1_RECT_F track_d2d =
-                    D2D1::RectF(bar_track_rc.left, bar_track_rc.top, bar_track_rc.right, bar_track_rc.bottom);
-                if (use_pill_progress_bar) {
-                    ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(track_d2d, 2.5f, 2.5f), track_b);
-                } else {
-                    ctx.dc->FillRectangle(track_d2d, track_b);
-                }
-            }
-
-            if (drv.capacity_ready && drv.used_ratio > 0.0f) {
-                const float fill_w = (std::max)(5.0f, bar_track_rc.Width() * drv.used_ratio);
-                const ThemeBrushRole fill_role = drv.is_low_space_danger
-                                                     ? ThemeBrushRole::Danger
-                                                     : ThemeBrushRole::Accent;
-                if (auto* fill_b = ctx.brushes->GetBrush(fill_role)) {
-                    const D2D1_RECT_F fill_d2d = D2D1::RectF(
-                        bar_track_rc.left,
-                        bar_track_rc.top,
-                        (std::min)(bar_track_rc.right, bar_track_rc.left + fill_w),
-                        bar_track_rc.bottom);
+            if (show_capacity_bar) {
+                const RectF bar_track_rc = RectF::FromXYWH(
+                    text_left,
+                    card_rc.top + 40.0f,
+                    bar_w,
+                    5.0f);
+                const ColorRgba track_col = is_dark_theme
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, 0.13f}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, 0.105f};
+                if (auto* track_b = ctx.brushes->GetOrCreateSolidBrush(track_col)) {
+                    const D2D1_RECT_F track_d2d =
+                        D2D1::RectF(bar_track_rc.left, bar_track_rc.top, bar_track_rc.right, bar_track_rc.bottom);
                     if (use_pill_progress_bar) {
-                        ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(fill_d2d, 2.5f, 2.5f), fill_b);
+                        ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(track_d2d, 2.5f, 2.5f), track_b);
                     } else {
-                        ctx.dc->FillRectangle(fill_d2d, fill_b);
+                        ctx.dc->FillRectangle(track_d2d, track_b);
+                    }
+                }
+
+                if (drv.used_ratio > 0.0f) {
+                    const float fill_w = (std::max)(5.0f, bar_track_rc.Width() * drv.used_ratio);
+                    const ThemeBrushRole fill_role = drv.is_low_space_danger
+                                                         ? ThemeBrushRole::Danger
+                                                         : ThemeBrushRole::Accent;
+                    if (auto* fill_b = ctx.brushes->GetBrush(fill_role)) {
+                        const D2D1_RECT_F fill_d2d = D2D1::RectF(
+                            bar_track_rc.left,
+                            bar_track_rc.top,
+                            (std::min)(bar_track_rc.right, bar_track_rc.left + fill_w),
+                            bar_track_rc.bottom);
+                        if (use_pill_progress_bar) {
+                            ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(fill_d2d, 2.5f, 2.5f), fill_b);
+                        } else {
+                            ctx.dc->FillRectangle(fill_d2d, fill_b);
+                        }
                     }
                 }
             }
 
-            // Secondary Label: "XX.X GB 可用，共 XXX GB"
-            if (auto cap_layout = ctx.brushes->GetOrCreateTextLayout(
-                    drv.capacity_text,
-                    TextFormatRole::Caption,
-                    bar_track_rc.Width(),
-                    18.0f,
-                    true)) {
-                ctx.dc->DrawTextLayout(
-                    D2D1::Point2F(text_left, card_rc.top + 52.0f),
-                    cap_layout.Get(),
-                    ctx.brushes->GetBrush(ThemeBrushRole::TextSecondary),
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            // Secondary Label: "XX.X GB 可用，共 XXX GB" (or BitLocker / offline status when present)
+            if (has_secondary_text) {
+                const float secondary_y = show_capacity_bar ? (card_rc.top + 52.0f) : (card_rc.top + 44.0f);
+                const float secondary_w = show_capacity_bar ? bar_w : text_w;
+                if (secondary_w > 4.0f) {
+                    if (auto cap_layout = ctx.brushes->GetOrCreateTextLayout(
+                            drv.capacity_text,
+                            TextFormatRole::Caption,
+                            secondary_w,
+                            18.0f,
+                            true)) {
+                        ctx.dc->DrawTextLayout(
+                            D2D1::Point2F(text_left, secondary_y),
+                            cap_layout.Get(),
+                            ctx.brushes->GetBrush(ThemeBrushRole::TextSecondary),
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                    }
+                }
             }
         }
 

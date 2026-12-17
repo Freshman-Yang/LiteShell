@@ -106,7 +106,8 @@ public:
         size_t from_index,
         size_t to_index);
 
-    // Ensures default Quick Access folders (Desktop, Downloads, Documents, Pictures) are seeded if empty.
+    // Ensures default Windows 11 Quick Access system folders (Desktop, Downloads, Documents,
+    // Pictures, Music, Videos) are seeded once on fresh install.
     void EnsureDefaultQuickAccessSeeded();
 
     // Inserts a folder or moves an existing Quick Access folder to a specific gap index.

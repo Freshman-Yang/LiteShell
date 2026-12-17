@@ -483,6 +483,7 @@ struct PinnedConfig {
     std::vector<PinnedAppItem> start_menu_items;
     std::vector<PinnedAppItem> taskbar_items;
     std::vector<QuickAccessItem> quick_access_items;
+    bool quick_access_initialized{false};
 
     bool operator==(const PinnedConfig&) const noexcept = default;
 };

@@ -43,21 +43,89 @@ enum class ProbeResult : uint8_t {
     Indeterminate = 3,
 };
 
+[[nodiscard]] bool IsDriveRootPath(std::wstring_view norm_dir) noexcept {
+    return norm_dir.size() == 3 &&
+           ((norm_dir[0] >= L'A' && norm_dir[0] <= L'Z') ||
+            (norm_dir[0] >= L'a' && norm_dir[0] <= L'z')) &&
+           norm_dir[1] == L':' &&
+           norm_dir[2] == L'\\';
+}
+
+[[nodiscard]] bool ShouldAutoProbeDriveRoot(UINT dtype) noexcept {
+    return dtype == DRIVE_FIXED ||
+           dtype == DRIVE_REMOVABLE ||
+           dtype == DRIVE_RAMDISK ||
+           dtype == DRIVE_CDROM;
+}
+
 [[nodiscard]] bool ShouldAutoProbeChildSubfolders(std::wstring_view norm_dir) noexcept {
-    // Avoid stalling on UNC shares, mapped network drives, or optical drives.
+    // Avoid stalling on UNC shares, mapped network drives, or physical optical disc seeks.
     if (norm_dir.size() >= 2 && norm_dir[0] == L'\\' && norm_dir[1] == L'\\') {
         return false;
     }
     if (norm_dir.size() >= 2 && norm_dir[1] == L':') {
+        const wchar_t upper = static_cast<wchar_t>(std::towupper(norm_dir[0]));
+        const wchar_t root[4] = {upper, L':', L'\\', L'\0'};
+        const UINT dtype = ::GetDriveTypeW(root);
+        if (dtype == DRIVE_REMOTE) {
+            return false;
+        }
+        if (dtype == DRIVE_CDROM) {
+            return os::DriveStorageUtils::GetDriveMediaKindCached(upper) ==
+                   os::DriveMediaKind::OpticalVirtual;
+        }
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool ShouldAutoProbeNode(std::wstring_view norm_dir) noexcept {
+    if (IsDriveRootPath(norm_dir)) {
         const wchar_t root[4] = {
             static_cast<wchar_t>(std::towupper(norm_dir[0])),
             L':',
             L'\\',
             L'\0'};
-        const UINT dtype = ::GetDriveTypeW(root);
-        return dtype != DRIVE_REMOTE && dtype != DRIVE_CDROM;
+        return ShouldAutoProbeDriveRoot(::GetDriveTypeW(root));
     }
-    return false;
+    return ShouldAutoProbeChildSubfolders(norm_dir);
+}
+
+// Fast non-invasive optical media presence check (0ms on empty physical/virtual DVD-ROM drives).
+[[nodiscard]] bool HasOpticalDriveMediaPresent(wchar_t drive_letter) noexcept {
+    const wchar_t upper = static_cast<wchar_t>(std::towupper(drive_letter));
+    if (upper < L'A' || upper > L'Z') {
+        return false;
+    }
+    const wchar_t dev_path[7] = {L'\\', L'\\', L'.', L'\\', upper, L':', L'\0'};
+    HANDLE hDev = ::CreateFileW(
+        dev_path,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        0,
+        nullptr);
+    if (hDev == INVALID_HANDLE_VALUE) {
+        const DWORD err = ::GetLastError();
+        return err != ERROR_NOT_READY && err != ERROR_NO_MEDIA_IN_DRIVE;
+    }
+    DWORD bytes_ret = 0;
+    const BOOL ok = ::DeviceIoControl(
+        hDev,
+        IOCTL_STORAGE_CHECK_VERIFY2,
+        nullptr,
+        0,
+        nullptr,
+        0,
+        &bytes_ret,
+        nullptr);
+    const DWORD err = ok ? ERROR_SUCCESS : ::GetLastError();
+    ::CloseHandle(hDev);
+    if (ok != FALSE) {
+        return true;
+    }
+    return err != ERROR_NOT_READY && err != ERROR_NO_MEDIA_IN_DRIVE;
 }
 
 // Probes whether a directory contains at least one visible subfolder matching current view filters.
@@ -510,6 +578,10 @@ void NavigationSidebarView::Initialize(
             return false;
         });
 
+    if (pinned_mgr_ != nullptr) {
+        pinned_mgr_->EnsureDefaultQuickAccessSeeded();
+    }
+
     if (event_bus_ != nullptr) {
         pinned_changed_sub_ = event_bus_->SubscribeScoped<events::PinnedItemsChangedEvent>(
             [this, alive](const events::PinnedItemsChangedEvent& ev) {
@@ -549,7 +621,7 @@ void NavigationSidebarView::Initialize(
                     } else {
                         node.children_loaded = false;
                         node.children.clear();
-                        if (!ShouldAutoProbeChildSubfolders(node.path)) {
+                        if (!ShouldAutoProbeNode(node.path)) {
                             if (node.probe_state != SubfolderProbeState::Unknown) {
                                 any_non_auto_reset = true;
                             }
@@ -663,7 +735,7 @@ void NavigationSidebarView::RefreshSidebarEntries() {
         } else {
             node.children_loaded = false;
             node.children.clear();
-            if (!ShouldAutoProbeChildSubfolders(node.path)) {
+            if (!ShouldAutoProbeNode(node.path)) {
                 if (node.probe_state != SubfolderProbeState::Unknown) {
                     any_non_auto_reset = true;
                 }
@@ -777,6 +849,10 @@ void NavigationSidebarView::RebuildVisibleEntries() {
         prev_kb_pinned_id = entries_[prev_kb_idx].pinned_id;
     }
 
+    if (pinned_mgr_ != nullptr) {
+        pinned_mgr_->EnsureDefaultQuickAccessSeeded();
+    }
+
     entries_.clear();
     has_any_unprobed_entries_ = false;
     if (!is_reordering_quick_access_) {
@@ -797,22 +873,22 @@ void NavigationSidebarView::RebuildVisibleEntries() {
         entries_.push_back(std::move(qa_root));
 
         if (quick_access_expanded_) {
+            const bool has_backing_store = (pinned_mgr_ != nullptr || config_center_ != nullptr);
             std::vector<core::QuickAccessItem> qa_items;
             if (pinned_mgr_ != nullptr) {
-                if (pinned_mgr_->GetQuickAccessItems().empty()) {
-                    pinned_mgr_->EnsureDefaultQuickAccessSeeded();
-                }
                 qa_items = pinned_mgr_->GetQuickAccessItems();
             } else if (config_center_ != nullptr) {
                 qa_items = config_center_->GetPinnedConfig().quick_access_items;
             }
 
-            if (qa_items.empty()) {
-                const std::array<std::wstring, 4> default_paths = {{
+            if (!has_backing_store) {
+                const std::array<std::wstring, 6> default_paths = {{
                     std::wstring(shell_view::kVirtualPathDesktop),
                     QueryKnownFolderSafe(FOLDERID_Downloads),
                     QueryKnownFolderSafe(FOLDERID_Documents),
                     QueryKnownFolderSafe(FOLDERID_Pictures),
+                    QueryKnownFolderSafe(FOLDERID_Music),
+                    QueryKnownFolderSafe(FOLDERID_Videos),
                 }};
 
                 size_t idx = 0;
@@ -1108,7 +1184,13 @@ void NavigationSidebarView::RequestDriveRootProbesAsync(bool force_reprobe) {
         return;
     }
 
-    std::vector<std::pair<uint64_t, std::wstring>> targets;
+    struct DriveProbeTarget {
+        uint64_t key = 0;
+        std::wstring path;
+        wchar_t letter = 0;
+        UINT dtype = DRIVE_UNKNOWN;
+    };
+    std::vector<DriveProbeTarget> targets;
     const DWORD drive_mask = ::GetLogicalDrives();
     for (int i = 0; i < 26; ++i) {
         if ((drive_mask & (1u << i)) == 0) {
@@ -1117,7 +1199,7 @@ void NavigationSidebarView::RequestDriveRootProbesAsync(bool force_reprobe) {
         const wchar_t letter = static_cast<wchar_t>(L'A' + i);
         const wchar_t root_path[4] = {letter, L':', L'\\', L'\0'};
         const UINT dtype = ::GetDriveTypeW(root_path);
-        if (dtype != DRIVE_FIXED && dtype != DRIVE_REMOVABLE && dtype != DRIVE_RAMDISK) {
+        if (!ShouldAutoProbeDriveRoot(dtype)) {
             continue;
         }
         if (os::DriveStorageUtils::GetDriveBitLockerStatusCached(letter) ==
@@ -1136,7 +1218,7 @@ void NavigationSidebarView::RequestDriveRootProbesAsync(bool force_reprobe) {
                 continue;
             }
         }
-        targets.emplace_back(key, std::wstring(root_path));
+        targets.push_back(DriveProbeTarget{key, std::wstring(root_path), letter, dtype});
     }
 
     if (targets.empty()) {
@@ -1170,16 +1252,25 @@ void NavigationSidebarView::RequestDriveRootProbesAsync(bool force_reprobe) {
 
         std::vector<DriveProbeOutcome> outcomes;
         outcomes.reserve(targets.size());
-        for (const auto& [key, path] : targets) {
+        for (const auto& t : targets) {
             if (!alive->load(std::memory_order_acquire)) {
                 return;
             }
-            const ProbeResult probed =
-                ProbeFolderHasVisibleSubfolder(path, show_hidden, show_super_hidden, alive);
+            ProbeResult probed = ProbeResult::NoSubfolders;
+            if (t.dtype == DRIVE_CDROM) {
+                if (!HasOpticalDriveMediaPresent(t.letter)) {
+                    probed = ProbeResult::NoSubfolders;
+                } else {
+                    (void)os::DriveStorageUtils::QueryStorageDriveInfo(t.letter, nullptr, false);
+                    probed = ProbeFolderHasVisibleSubfolder(t.path, show_hidden, show_super_hidden, alive);
+                }
+            } else {
+                probed = ProbeFolderHasVisibleSubfolder(t.path, show_hidden, show_super_hidden, alive);
+            }
             if (probed == ProbeResult::Cancelled) {
                 return;
             }
-            outcomes.push_back(DriveProbeOutcome{key, path, probed});
+            outcomes.push_back(DriveProbeOutcome{t.key, t.path, probed});
         }
 
         if (!alive->load(std::memory_order_acquire) || outcomes.empty()) {
