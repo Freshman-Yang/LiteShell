@@ -216,6 +216,7 @@ private:
 
     bool is_flyout_visible_ = false;
     bool is_opening_ = false;
+    bool holding_radio_full_mode_ = false;
     bool backdrop_active_ = false;
     bool text_input_active_ = false;
     bool in_focus_mode_transition_ = false;

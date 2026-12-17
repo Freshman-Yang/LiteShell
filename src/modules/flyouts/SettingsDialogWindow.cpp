@@ -24399,7 +24399,7 @@ void SettingsDialogWindow::EnsureRadioNetworkLoaded() {
     radio_snapshot_ = ctx_.radioService->GetSnapshot();
     radio_snapshot_loaded_ = true;
     ctx_.radioService->RequestRefreshAsync();
-    if (radio_snapshot_.wlan_connected) {
+    if (radio_snapshot_.wlan_connected && !expanded_adapter_guid_.empty()) {
         ctx_.radioService->RefreshConnectionDetailsAsync();
     }
 }
@@ -24480,7 +24480,11 @@ void SettingsDialogWindow::OnRadioNetworkStateChanged(const os::RadioNetworkSnap
             RefreshAdapterDetailsAsync(expanded_adapter_guid_, true);
         }
     }
-    if ((newly_connected || ssid_changed) && ctx_.radioService != nullptr) {
+    if ((newly_connected || ssid_changed) &&
+        is_visible_ && mode_ == DialogMode::FullSettings &&
+        active_tab_ == NavTab::Network &&
+        !expanded_adapter_guid_.empty() &&
+        ctx_.radioService != nullptr) {
         ctx_.radioService->RefreshConnectionDetailsAsync();
     }
     if (is_visible_ && mode_ == DialogMode::FullSettings &&
@@ -24499,6 +24503,7 @@ void SettingsDialogWindow::SetRadioFullModeHold(bool hold) noexcept {
             ctx_.radioService->AcquireFullModeHold();
         } else {
             ctx_.radioService->ReleaseFullModeHold();
+            (void)ctx_.radioService->DowngradeToLightweightIfIdle();
         }
     }
 }

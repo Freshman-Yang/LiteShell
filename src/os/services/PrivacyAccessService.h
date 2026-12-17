@@ -167,6 +167,12 @@ public:
 
     [[nodiscard]] static const wchar_t* CapabilityApiName(PrivacyCapability cap) noexcept;
 
+    // Marks an intentional user-initiated WLAN UI query (WlanGetAvailableNetworkList /
+    // WlanGetNetworkBssList / WlanQueryInterface current_connection) that Win11 24H2+
+    // attributes to the process's "location" capability for ~5s. Suppresses self-PID
+    // location reporting only within that transient window.
+    static void NotifyExpectedSelfWlanLocationAccess() noexcept;
+
 private:
     static constexpr size_t kCapCount = static_cast<size_t>(PrivacyCapability::Count);
 

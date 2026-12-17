@@ -952,6 +952,23 @@ void EnumerateUserAppConsentsFromRegistryReadOnly(
         });
 }
 
+constexpr uint64_t kSelfWlanLocationSuppressWindowMs = 8000ULL;
+std::atomic<uint64_t> g_self_wlan_location_suppress_until_ms{0};
+
+void ExtendSelfWlanLocationSuppression() noexcept {
+    const uint64_t target = ::GetTickCount64() + kSelfWlanLocationSuppressWindowMs;
+    uint64_t cur = g_self_wlan_location_suppress_until_ms.load(std::memory_order_acquire);
+    while (cur < target &&
+           !g_self_wlan_location_suppress_until_ms.compare_exchange_weak(
+               cur, target, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    }
+}
+
+[[nodiscard]] bool IsSelfWlanLocationSuppressedNow() noexcept {
+    const uint64_t until = g_self_wlan_location_suppress_until_ms.load(std::memory_order_acquire);
+    return (until != 0) && (::GetTickCount64() <= until);
+}
+
 } // namespace
 
 // ============================================================================
@@ -965,6 +982,10 @@ const wchar_t* PrivacyAccessService::CapabilityApiName(PrivacyCapability cap) no
         case PrivacyCapability::Camera: return L"webcam";
         default: return L"location";
     }
+}
+
+void PrivacyAccessService::NotifyExpectedSelfWlanLocationAccess() noexcept {
+    ExtendSelfWlanLocationSuppression();
 }
 
 PrivacyAccessService::PrivacyAccessService() = default;
@@ -1294,6 +1315,9 @@ PrivacyUsageSnapshot PrivacyAccessService::QueryUsageSnapshotMta() noexcept {
                     mic_queried_ok = true;
                 }
                 if (items != nullptr && count > 0) {
+                    const uint32_t self_pid = static_cast<uint32_t>(::GetCurrentProcessId());
+                    const bool suppress_self_location =
+                        (cap == PrivacyCapability::Location) && IsSelfWlanLocationSuppressedNow();
                     std::unordered_set<uint32_t> seen_pids;
                     auto& dst = snap.active_apps[i];
                     dst.reserve(count);
@@ -1309,6 +1333,9 @@ PrivacyUsageSnapshot PrivacyAccessService::QueryUsageSnapshotMta() noexcept {
                             }
                             ::WindowsDeleteString(items[idx].display_name);
                             items[idx].display_name = nullptr;
+                        }
+                        if (suppress_self_location && pid == self_pid) {
+                            continue;
                         }
                         if (name.empty() && pid != 0) {
                             name = ResolveProcessFallbackName(pid);

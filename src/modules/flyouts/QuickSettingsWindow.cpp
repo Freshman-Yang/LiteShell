@@ -2575,6 +2575,12 @@ void QuickSettingsWindow::Shutdown() noexcept {
     ArmOneShotCrossPageTimer(0u);
     is_flyout_visible_ = false;
     is_opening_ = false;
+    if (holding_radio_full_mode_) {
+        holding_radio_full_mode_ = false;
+        if (ctx_.radioService != nullptr) {
+            ctx_.radioService->ReleaseFullModeHold();
+        }
+    }
     text_input_active_ = false;
     in_focus_mode_transition_ = false;
     pending_restore_foreground_ = false;
@@ -3007,6 +3013,10 @@ void QuickSettingsWindow::ShowFlyout(
         OnAudioStateChanged(ctx_.audioService->GetSnapshot());
     }
     if (ctx_.radioService != nullptr) {
+        if (!holding_radio_full_mode_) {
+            holding_radio_full_mode_ = true;
+            ctx_.radioService->AcquireFullModeHold();
+        }
         if (!ctx_.radioService->IsRunning()) {
             (void)ctx_.radioService->Start();
         } else {
@@ -3171,6 +3181,10 @@ void QuickSettingsWindow::HideFlyout(bool notify_bus) {
     pending_restore_foreground_ = false;
     surface_.SuspendSurfaceResources();
     if (ctx_.radioService != nullptr) {
+        if (holding_radio_full_mode_) {
+            holding_radio_full_mode_ = false;
+            ctx_.radioService->ReleaseFullModeHold();
+        }
         (void)ctx_.radioService->DowngradeToLightweightIfIdle();
     }
     if (ctx_.renderEngine != nullptr) {

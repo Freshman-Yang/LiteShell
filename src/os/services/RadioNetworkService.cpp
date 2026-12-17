@@ -1,4 +1,5 @@
 #include "os/pch.h"
+#include "os/services/PrivacyAccessService.h"
 #include "os/services/RadioNetworkService.h"
 
 #include <winsock2.h>
@@ -1172,6 +1173,15 @@ struct WinHttpDynamicApi {
     BOOL cur_sec_enabled = FALSE;
 
     if (wlan.IsValid() && wlan.QueryInterface != nullptr && client_handle != nullptr) {
+        struct ScopedSelfWlanLocationGuard {
+            ScopedSelfWlanLocationGuard() noexcept {
+                PrivacyAccessService::NotifyExpectedSelfWlanLocationAccess();
+            }
+            ~ScopedSelfWlanLocationGuard() noexcept {
+                PrivacyAccessService::NotifyExpectedSelfWlanLocationAccess();
+            }
+        } self_wlan_loc_guard;
+
         DWORD data_size = 0;
         PVOID data_ptr = nullptr;
         WLAN_OPCODE_VALUE_TYPE opcode_type = wlan_opcode_value_type_invalid;
@@ -2502,6 +2512,80 @@ void EnsureDusmSvcRunningIfNotDisabled() noexcept {
     }
 }
 
+// Zero-location-trigger WLAN status query: uses only WlanEnumInterfaces +
+// wlan_intf_opcode_rssi (avoids wlan_intf_opcode_current_connection, which
+// Win11 24H2+ attributes to the process's "location" capability).
+void QueryConnectedWlanStatusNoLocation(
+    uint32_t* out_signal_quality = nullptr,
+    GUID* out_interface_guid = nullptr,
+    std::vector<GUID>* out_disconnected_guids = nullptr,
+    bool* out_api_enumerated = nullptr) noexcept {
+    if (out_signal_quality) {
+        *out_signal_quality = 0;
+    }
+    if (out_interface_guid) {
+        *out_interface_guid = GUID{};
+    }
+    if (out_disconnected_guids) {
+        out_disconnected_guids->clear();
+    }
+    if (out_api_enumerated) {
+        *out_api_enumerated = false;
+    }
+    WlanDynamicApi wlan;
+    if (!wlan.IsValid()) {
+        return;
+    }
+
+    DWORD negotiated_ver = 0;
+    HANDLE client_handle = nullptr;
+    if (wlan.OpenHandle(2, nullptr, &negotiated_ver, &client_handle) == ERROR_SUCCESS && client_handle != nullptr) {
+        PWLAN_INTERFACE_INFO_LIST if_list = nullptr;
+        if (wlan.EnumInterfaces(client_handle, nullptr, &if_list) == ERROR_SUCCESS && if_list != nullptr) {
+            if (out_api_enumerated) {
+                *out_api_enumerated = true;
+            }
+            bool got_signal = false;
+            for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
+                const WLAN_INTERFACE_INFO& info = if_list->InterfaceInfo[i];
+                if (info.isState != wlan_interface_state_connected) {
+                    if (out_disconnected_guids) {
+                        out_disconnected_guids->push_back(info.InterfaceGuid);
+                    }
+                    continue;
+                }
+                if (out_interface_guid && IsZeroGuid(*out_interface_guid)) {
+                    *out_interface_guid = info.InterfaceGuid;
+                }
+                if (out_signal_quality && !got_signal && wlan.QueryInterface != nullptr) {
+                    DWORD data_size = 0;
+                    PVOID data_ptr = nullptr;
+                    WLAN_OPCODE_VALUE_TYPE opcode_type = wlan_opcode_value_type_invalid;
+                    if (wlan.QueryInterface(
+                            client_handle,
+                            &info.InterfaceGuid,
+                            wlan_intf_opcode_rssi,
+                            nullptr,
+                            &data_size,
+                            &data_ptr,
+                            &opcode_type) == ERROR_SUCCESS &&
+                        data_ptr != nullptr) {
+                        if (data_size >= sizeof(LONG)) {
+                            const LONG rssi = *static_cast<const LONG*>(data_ptr);
+                            const int clamped = std::clamp<int>(static_cast<int>(rssi), -100, -50);
+                            *out_signal_quality = static_cast<uint32_t>((clamped + 100) * 2);
+                            got_signal = true;
+                        }
+                        wlan.FreeMemory(data_ptr);
+                    }
+                }
+            }
+            wlan.FreeMemory(if_list);
+        }
+        wlan.CloseHandle(client_handle, nullptr);
+    }
+}
+
 [[nodiscard]] std::wstring QueryConnectedSsidViaWlanApi(
     uint32_t* out_signal_quality = nullptr,
     GUID* out_interface_guid = nullptr,
@@ -2547,17 +2631,20 @@ void EnsureDusmSvcRunningIfNotDisabled() noexcept {
                 if (!ssid_result.empty()) {
                     continue;
                 }
+                PrivacyAccessService::NotifyExpectedSelfWlanLocationAccess();
                 DWORD data_size = 0;
                 PVOID data_ptr = nullptr;
                 WLAN_OPCODE_VALUE_TYPE opcode_type = wlan_opcode_value_type_invalid;
-                if (wlan.QueryInterface(
+                const DWORD query_rc = wlan.QueryInterface(
                         client_handle,
                         &info.InterfaceGuid,
                         wlan_intf_opcode_current_connection,
                         nullptr,
                         &data_size,
                         &data_ptr,
-                        &opcode_type) == ERROR_SUCCESS &&
+                        &opcode_type);
+                PrivacyAccessService::NotifyExpectedSelfWlanLocationAccess();
+                if (query_rc == ERROR_SUCCESS &&
                     data_ptr != nullptr) {
                     if (data_size >= sizeof(WLAN_CONNECTION_ATTRIBUTES)) {
                         const auto* conn = static_cast<const WLAN_CONNECTION_ATTRIBUTES*>(data_ptr);
@@ -2628,11 +2715,15 @@ void QueryActiveConnectionsAndWlanInternet(
     bool& out_wlan_has_internet,
     std::vector<ActiveNetworkConnectionEntry>& out_active_connections,
     const std::vector<GUID>* ethernet_interface_guids = nullptr,
-    bool* out_ethernet_has_internet = nullptr) noexcept {
+    bool* out_ethernet_has_internet = nullptr,
+    std::wstring* out_wlan_nlm_name = nullptr) noexcept {
     out_wlan_has_internet = false;
     out_active_connections.clear();
     if (out_ethernet_has_internet != nullptr) {
         *out_ethernet_has_internet = false;
+    }
+    if (out_wlan_nlm_name != nullptr) {
+        out_wlan_nlm_name->clear();
     }
 
     struct ScopedComInit {
@@ -2769,6 +2860,11 @@ void QueryActiveConnectionsAndWlanInternet(
                         wlan_found_in_nlm = true;
                         if (has_inet) {
                             out_wlan_has_internet = true;
+                        }
+                        if (out_wlan_nlm_name != nullptr &&
+                            out_wlan_nlm_name->empty() &&
+                            !conn_name.empty()) {
+                            *out_wlan_nlm_name = conn_name;
                         }
                         if (!trimmed_wlan_ssid.empty()) {
                             conn_name = trimmed_wlan_ssid;
@@ -3381,9 +3477,11 @@ void QueryActiveConnectionsAndWlanInternet(
                 }
             }
 
+            PrivacyAccessService::NotifyExpectedSelfWlanLocationAccess();
             PWLAN_AVAILABLE_NETWORK_LIST avail_list = nullptr;
             const DWORD list_rc =
                 wlan.GetAvailableNetworkList(client_handle, &if_guid, 0, nullptr, &avail_list);
+            PrivacyAccessService::NotifyExpectedSelfWlanLocationAccess();
             if (list_rc == ERROR_ACCESS_DENIED) {
                 any_access_denied = true;
             }
@@ -3956,8 +4054,12 @@ struct WifiConnectOutcome {
 
     for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
         const GUID& cand_guid = if_list->InterfaceInfo[i].InterfaceGuid;
+        PrivacyAccessService::NotifyExpectedSelfWlanLocationAccess();
         PWLAN_AVAILABLE_NETWORK_LIST avail_list = nullptr;
-        if (wlan.GetAvailableNetworkList(client_handle, &cand_guid, 0, nullptr, &avail_list) == ERROR_SUCCESS &&
+        const DWORD avail_rc =
+            wlan.GetAvailableNetworkList(client_handle, &cand_guid, 0, nullptr, &avail_list);
+        PrivacyAccessService::NotifyExpectedSelfWlanLocationAccess();
+        if (avail_rc == ERROR_SUCCESS &&
             avail_list != nullptr) {
             bool if_found = false;
             uint32_t if_sig = 0;
@@ -4864,9 +4966,12 @@ struct WlanConnectWaitResult {
     if (wlan.GetAvailableNetworkList != nullptr) {
         for (DWORD i = 0; i < if_list->dwNumberOfItems; ++i) {
             const GUID& cand_guid = if_list->InterfaceInfo[i].InterfaceGuid;
+            PrivacyAccessService::NotifyExpectedSelfWlanLocationAccess();
             PWLAN_AVAILABLE_NETWORK_LIST avail_list = nullptr;
-            if (wlan.GetAvailableNetworkList(client_handle, &cand_guid, 0, nullptr, &avail_list) ==
-                    ERROR_SUCCESS &&
+            const DWORD avail_rc =
+                wlan.GetAvailableNetworkList(client_handle, &cand_guid, 0, nullptr, &avail_list);
+            PrivacyAccessService::NotifyExpectedSelfWlanLocationAccess();
+            if (avail_rc == ERROR_SUCCESS &&
                 avail_list != nullptr) {
                 for (DWORD n = 0; n < avail_list->dwNumberOfItems; ++n) {
                     const WLAN_AVAILABLE_NETWORK& net = avail_list->Network[n];
@@ -5312,17 +5417,20 @@ void PerformWifiForget(
 
             bool is_connected_to_target = false;
             if (info.isState == wlan_interface_state_connected && wlan.QueryInterface != nullptr) {
+                PrivacyAccessService::NotifyExpectedSelfWlanLocationAccess();
                 DWORD data_size = 0;
                 PVOID data_ptr = nullptr;
                 WLAN_OPCODE_VALUE_TYPE opcode_type = wlan_opcode_value_type_invalid;
-                if (wlan.QueryInterface(
+                const DWORD query_rc = wlan.QueryInterface(
                         client_handle,
                         &if_guid,
                         wlan_intf_opcode_current_connection,
                         nullptr,
                         &data_size,
                         &data_ptr,
-                        &opcode_type) == ERROR_SUCCESS &&
+                        &opcode_type);
+                PrivacyAccessService::NotifyExpectedSelfWlanLocationAccess();
+                if (query_rc == ERROR_SUCCESS &&
                     data_ptr != nullptr) {
                     if (data_size >= sizeof(WLAN_CONNECTION_ATTRIBUTES)) {
                         const auto* conn_attr =
@@ -5341,9 +5449,12 @@ void PerformWifiForget(
             }
 
             if (wlan.GetAvailableNetworkList != nullptr) {
+                PrivacyAccessService::NotifyExpectedSelfWlanLocationAccess();
                 PWLAN_AVAILABLE_NETWORK_LIST avail_list = nullptr;
-                if (wlan.GetAvailableNetworkList(client_handle, &if_guid, 0, nullptr, &avail_list) ==
-                        ERROR_SUCCESS &&
+                const DWORD avail_rc =
+                    wlan.GetAvailableNetworkList(client_handle, &if_guid, 0, nullptr, &avail_list);
+                PrivacyAccessService::NotifyExpectedSelfWlanLocationAccess();
+                if (avail_rc == ERROR_SUCCESS &&
                     avail_list != nullptr) {
                     for (DWORD n = 0; n < avail_list->dwNumberOfItems; ++n) {
                         const WLAN_AVAILABLE_NETWORK& net = avail_list->Network[n];
@@ -5499,7 +5610,7 @@ void QueryWlanConnectionState(
     std::vector<GUID> disconnected_wlan_guids;
     bool wlan_api_enumerated = false;
     uint32_t wlan_sig = 0;
-    std::wstring fallback_ssid = QueryConnectedSsidViaWlanApi(
+    QueryConnectedWlanStatusNoLocation(
         &wlan_sig, &wlan_guid, &disconnected_wlan_guids, &wlan_api_enumerated);
 
     if (query_wlan) {
@@ -5514,11 +5625,8 @@ void QueryWlanConnectionState(
             if (wlan_sig > 0) {
                 out_signal_quality = wlan_sig;
             }
-            if (!IsZeroGuid(wlan_guid) || !fallback_ssid.empty()) {
+            if (!IsZeroGuid(wlan_guid)) {
                 out_connected = true;
-                if (!fallback_ssid.empty()) {
-                    out_ssid = std::move(fallback_ssid);
-                }
             }
         }
     } else {
@@ -5532,6 +5640,7 @@ void QueryWlanConnectionState(
         *out_wlan_interface_guid = wlan_guid;
     }
 
+    std::wstring wlan_nlm_name;
     QueryActiveConnectionsAndWlanInternet(
         query_wlan ? out_connected : false,
         out_ssid,
@@ -5543,7 +5652,12 @@ void QueryWlanConnectionState(
         out_wlan_has_internet,
         out_active_connections,
         &ethernet_guids,
-        &out_ethernet_has_internet);
+        &out_ethernet_has_internet,
+        &wlan_nlm_name);
+
+    if (query_wlan && out_connected && out_ssid.empty() && !wlan_nlm_name.empty()) {
+        out_ssid = std::move(wlan_nlm_name);
+    }
 }
 
 [[nodiscard]] constexpr HotspotBand ToHotspotBand(TetheringWiFiBand band) noexcept {
@@ -6050,7 +6164,7 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
     std::vector<GUID> disconnected_wlan_guids;
     if (wlan_connected) {
         bool wlan_api_enumerated = false;
-        wlan_ssid = QueryConnectedSsidViaWlanApi(
+        QueryConnectedWlanStatusNoLocation(
             &wlan_sig, &wlan_guid, &disconnected_wlan_guids, &wlan_api_enumerated);
         if (wlan_api_enumerated && IsZeroGuid(wlan_guid)) {
             wlan_connected = false;
@@ -6074,6 +6188,7 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
     bool wlan_has_internet = false;
     bool ethernet_has_internet = false;
     std::vector<ActiveNetworkConnectionEntry> active_connections;
+    std::wstring wlan_nlm_name;
     QueryActiveConnectionsAndWlanInternet(
         wlan_connected,
         wlan_ssid,
@@ -6085,7 +6200,16 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
         wlan_has_internet,
         active_connections,
         &ethernet_guids,
-        &ethernet_has_internet);
+        &ethernet_has_internet,
+        &wlan_nlm_name);
+    if (wlan_connected && !wlan_nlm_name.empty()) {
+        wlan_ssid = std::move(wlan_nlm_name);
+    } else if (wlan_connected && wlan_ssid.empty()) {
+        std::lock_guard lock(state_mutex_);
+        if (current_snapshot_.wlan_connected && !current_snapshot_.wlan_ssid.empty()) {
+            wlan_ssid = current_snapshot_.wlan_ssid;
+        }
+    }
 
     bool reg_airplane_enabled = false;
     const bool has_reg_airplane = QueryAirplaneModeFromRegistry(reg_airplane_enabled);
@@ -6711,6 +6835,7 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                 };
 
                 auto refresh_all_states = [&](bool do_wifi_scan,
+                                              bool include_wifi_networks,
                                               const std::wstring& wifi_msg,
                                               const std::wstring& hotspot_msg,
                                               bool hotspot_msg_is_error,
@@ -6784,12 +6909,25 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                             snap.active_connections,
                             &wlan_constrained_hint,
                             &wlan_if_guid);
-                        snap.wifi_networks = EnumerateAvailableWifiNetworks(
-                            do_wifi_scan,
-                            snap.wlan_ssid,
-                            snap.wlan_has_internet,
-                            q->stop_requested,
-                            &snap.wifi_location_permission_denied);
+                        if (include_wifi_networks) {
+                            snap.wifi_networks = EnumerateAvailableWifiNetworks(
+                                do_wifi_scan,
+                                snap.wlan_ssid,
+                                snap.wlan_has_internet,
+                                q->stop_requested,
+                                &snap.wifi_location_permission_denied);
+                        } else {
+                            std::lock_guard lock(state_mutex_);
+                            snap.wifi_networks = current_snapshot_.wifi_networks;
+                            snap.wifi_location_permission_denied =
+                                current_snapshot_.wifi_location_permission_denied;
+                            for (auto& net : snap.wifi_networks) {
+                                const bool match =
+                                    snap.wlan_connected && !snap.wlan_ssid.empty() && net.ssid == snap.wlan_ssid;
+                                net.is_connected = match;
+                                net.has_internet = match && snap.wlan_has_internet;
+                            }
+                        }
                         if (snap.wlan_connected && snap.wlan_signal_quality > 0u) {
                             for (auto& net : snap.wifi_networks) {
                                 if (net.is_connected || (!snap.wlan_ssid.empty() && net.ssid == snap.wlan_ssid)) {
@@ -6801,11 +6939,15 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
 
                         with_wlan_handle([&](const WlanDynamicApi& wlan_api, HANDLE h_client) {
                             snap.saved_wifi_profiles = EnumerateSavedWifiProfiles(wlan_api, h_client);
-                            if (snap.wlan_connected && !IsZeroGuid(wlan_if_guid)) {
-                                snap.wifi_connection_details = QueryWifiConnectionDetails(
-                                    wlan_api, h_client, wlan_if_guid, snap.wlan_ssid);
-                            }
                         });
+
+                        if (snap.wlan_connected) {
+                            std::lock_guard lock(state_mutex_);
+                            if (!current_snapshot_.wifi_connection_details.ssid.empty() &&
+                                current_snapshot_.wifi_connection_details.ssid == snap.wlan_ssid) {
+                                snap.wifi_connection_details = current_snapshot_.wifi_connection_details;
+                            }
+                        }
 
                         if (!snap.wlan_connected || snap.wlan_has_internet) {
                             clear_captive_portal_cache();
@@ -7001,6 +7143,7 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
 
                     bool need_refresh = false;
                     bool want_wifi_scan = false;
+                    bool want_wifi_list = false;
                     bool turned_wlan_on = false;
                     bool force_portal_probe = false;
                     std::wstring pending_wifi_msg;
@@ -7023,6 +7166,7 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                         set_wlan_power(true);
                         turned_wlan_on = true;
                         want_wifi_scan = true;
+                        want_wifi_list = true;
                         need_refresh = true;
                     };
 
@@ -7031,6 +7175,7 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                         pending_wifi_msg.clear();
                         turned_wlan_on = false;
                         want_wifi_scan = false;
+                        want_wifi_list = false;
                         set_wlan_power(false);
                         need_refresh = true;
                     };
@@ -7070,6 +7215,7 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                                     }
                                 });
                                 want_wifi_scan = true;
+                                want_wifi_list = true;
                                 need_refresh = true;
                                 break;
                             }
@@ -7116,6 +7262,7 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                                         force_portal_probe = true;
                                     }
                                 }
+                                want_wifi_list = true;
                                 need_refresh = true;
                                 break;
                             }
@@ -7163,6 +7310,7 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                                         force_portal_probe = true;
                                     }
                                 }
+                                want_wifi_list = true;
                                 need_refresh = true;
                                 break;
                             }
@@ -7210,12 +7358,14 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                                         force_portal_probe = true;
                                     }
                                 }
+                                want_wifi_list = true;
                                 need_refresh = true;
                                 break;
                             }
 
                             case ActionType::SetWifiProfileAutoConnect: {
                                 PerformSetWifiProfileAutoConnect(cmd.ssid, cmd.auto_connect);
+                                want_wifi_list = true;
                                 need_refresh = true;
                                 break;
                             }
@@ -7228,13 +7378,12 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
 
                             case ActionType::RefreshConnectionDetails: {
                                 GUID cur_guid{};
-                                const std::wstring cur_ssid =
-                                    QueryConnectedSsidViaWlanApi(nullptr, &cur_guid);
+                                QueryConnectedWlanStatusNoLocation(nullptr, &cur_guid);
                                 WifiConnectionDetails next_details{};
                                 if (!IsZeroGuid(cur_guid)) {
                                     with_wlan_handle([&](const WlanDynamicApi& wlan_api, HANDLE h_client) {
                                         next_details = QueryWifiConnectionDetails(
-                                            wlan_api, h_client, cur_guid, cur_ssid);
+                                            wlan_api, h_client, cur_guid, std::wstring{});
                                     });
                                 }
                                 if (!q->stop_requested.load(std::memory_order_acquire)) {
@@ -7279,13 +7428,12 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                                             break;
                                         }
                                         GUID cur_guid{};
-                                        const std::wstring cur_ssid =
-                                            QueryConnectedSsidViaWlanApi(nullptr, &cur_guid);
+                                        QueryConnectedWlanStatusNoLocation(nullptr, &cur_guid);
                                         WifiConnectionDetails next_details{};
                                         if (!IsZeroGuid(cur_guid)) {
                                             with_wlan_handle([&](const WlanDynamicApi& wlan_api, HANDLE h_client) {
                                                 next_details = QueryWifiConnectionDetails(
-                                                    wlan_api, h_client, cur_guid, cur_ssid);
+                                                    wlan_api, h_client, cur_guid, std::wstring{});
                                             });
                                         }
                                         const bool reached_target = is_cat
@@ -7322,6 +7470,7 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                                 clear_retained_wifi_error();
                                 pending_wifi_msg.clear();
                                 PerformWifiForget(cmd.ssid, q->stop_requested);
+                                want_wifi_list = true;
                                 need_refresh = true;
                                 break;
                             }
@@ -7336,6 +7485,7 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                                         return q->stop_requested.load(std::memory_order_relaxed);
                                     });
                                 }
+                                want_wifi_list = true;
                                 need_refresh = true;
                                 break;
                             }
@@ -7623,6 +7773,7 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                         if (!q->stop_requested.load(std::memory_order_acquire)) {
                             const RadioNetworkSnapshot latest_snap = refresh_all_states(
                                 want_wifi_scan,
+                                want_wifi_list,
                                 pending_wifi_msg,
                                 pending_hotspot_msg,
                                 pending_hotspot_is_error,
