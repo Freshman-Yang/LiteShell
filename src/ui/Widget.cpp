@@ -1893,6 +1893,88 @@ namespace {
 
 } // namespace
 
+int32_t WidgetHost::ResolveEffectiveClickCountOnDown(
+    MouseButton button,
+    WPARAM wparam,
+    LPARAM lparam,
+    bool is_dblclk_msg) noexcept {
+    using Stage = PhantomDblClkGuard::Stage;
+    const LONG msg_time = ::GetMessageTime();
+
+    if (is_dblclk_msg) {
+        // On Windows 11 26H2, the first click-activation of an IME-enabled window in a
+        // fresh process causes win32k/IMM32 to deliver a single hardware press twice with
+        // identical GetMessageTime() and lParam and no intervening WM_*BUTTONUP:
+        //   1) WM_*BUTTONDOWN  with (wparam & MK_*BUTTON) == 0
+        //   2) WM_*BUTTONDBLCLK with (wparam & MK_*BUTTON) != 0
+        // Suppress the phantom duplicate DBLCLK and keep the guard armed so a genuine
+        // follow-up click (whose OS double-click state was reset) is promoted back to 2.
+        const bool awaiting_phantom =
+            (phantom_dblclk_guard_.stage == Stage::AwaitPhantomDblClk) ||
+            (phantom_dblclk_guard_.stage == Stage::AwaitPhantomDblClkNoPromote);
+        if (awaiting_phantom &&
+            phantom_dblclk_guard_.button == button &&
+            phantom_dblclk_guard_.down_msg_time == msg_time &&
+            phantom_dblclk_guard_.down_lparam == lparam) {
+            if (phantom_dblclk_guard_.stage == Stage::AwaitPhantomDblClk) {
+                phantom_dblclk_guard_.stage = Stage::AwaitButtonUp;
+            } else {
+                phantom_dblclk_guard_.Reset();
+            }
+            return 0;
+        }
+        phantom_dblclk_guard_.Reset();
+        return 2;
+    }
+
+    if (phantom_dblclk_guard_.stage == Stage::AwaitSecondDown &&
+        phantom_dblclk_guard_.button == button) {
+        const uint32_t elapsed_ms =
+            static_cast<uint32_t>(msg_time) - static_cast<uint32_t>(phantom_dblclk_guard_.down_msg_time);
+        const uint32_t dbl_time_ms = ::GetDoubleClickTime();
+        const UINT effective_dpi = (dpi_ > 0) ? dpi_ : kDefaultSystemDpi;
+        const int32_t cx_dbl = (std::max)(1, ::GetSystemMetricsForDpi(SM_CXDOUBLECLK, effective_dpi));
+        const int32_t cy_dbl = (std::max)(1, ::GetSystemMetricsForDpi(SM_CYDOUBLECLK, effective_dpi));
+        const int32_t dx = std::abs(GET_X_LPARAM(lparam) - GET_X_LPARAM(phantom_dblclk_guard_.down_lparam));
+        const int32_t dy = std::abs(GET_Y_LPARAM(lparam) - GET_Y_LPARAM(phantom_dblclk_guard_.down_lparam));
+        phantom_dblclk_guard_.Reset();
+        if (elapsed_ms <= dbl_time_ms && (dx * 2) <= cx_dbl && (dy * 2) <= cy_dbl) {
+            return 2;
+        }
+    } else {
+        phantom_dblclk_guard_.Reset();
+    }
+
+    WORD expected_mk = 0;
+    switch (button) {
+        case MouseButton::Left:     expected_mk = MK_LBUTTON; break;
+        case MouseButton::Right:    expected_mk = MK_RBUTTON; break;
+        case MouseButton::XButton1: expected_mk = MK_XBUTTON1; break;
+        case MouseButton::XButton2: expected_mk = MK_XBUTTON2; break;
+        default: break;
+    }
+    if (expected_mk != 0 && (GET_KEYSTATE_WPARAM(wparam) & expected_mk) == 0) {
+        phantom_dblclk_guard_.stage = Stage::AwaitPhantomDblClk;
+        phantom_dblclk_guard_.button = button;
+        phantom_dblclk_guard_.down_msg_time = msg_time;
+        phantom_dblclk_guard_.down_lparam = lparam;
+    }
+    return 1;
+}
+
+void WidgetHost::NotifyMouseButtonUpForPhantomGuard(MouseButton button) noexcept {
+    using Stage = PhantomDblClkGuard::Stage;
+    if (phantom_dblclk_guard_.stage == Stage::Idle ||
+        phantom_dblclk_guard_.button != button) {
+        return;
+    }
+    if (phantom_dblclk_guard_.stage == Stage::AwaitButtonUp) {
+        phantom_dblclk_guard_.stage = Stage::AwaitSecondDown;
+    } else {
+        phantom_dblclk_guard_.Reset();
+    }
+}
+
 bool WidgetHost::DispatchMouseButtonDown(
     MouseButton button,
     PointF window_pos_dip,
@@ -2396,30 +2478,37 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
         }
 
         case WM_LBUTTONDOWN:
-            DispatchMouseButtonDown(MouseButton::Left, lparam_to_dip(lparam), 1);
+        case WM_LBUTTONDBLCLK: {
+            const int32_t clicks = ResolveEffectiveClickCountOnDown(
+                MouseButton::Left, wparam, lparam, msg == WM_LBUTTONDBLCLK);
+            if (clicks > 0) {
+                DispatchMouseButtonDown(MouseButton::Left, lparam_to_dip(lparam), clicks);
+            }
             return 0;
-
-        case WM_LBUTTONDBLCLK:
-            DispatchMouseButtonDown(MouseButton::Left, lparam_to_dip(lparam), 2);
-            return 0;
+        }
 
         case WM_LBUTTONUP:
+            NotifyMouseButtonUpForPhantomGuard(MouseButton::Left);
             DispatchMouseButtonUp(MouseButton::Left, lparam_to_dip(lparam));
             return 0;
 
         case WM_RBUTTONDOWN:
-            DispatchMouseButtonDown(MouseButton::Right, lparam_to_dip(lparam), 1);
+        case WM_RBUTTONDBLCLK: {
+            const int32_t clicks = ResolveEffectiveClickCountOnDown(
+                MouseButton::Right, wparam, lparam, msg == WM_RBUTTONDBLCLK);
+            if (clicks > 0) {
+                DispatchMouseButtonDown(MouseButton::Right, lparam_to_dip(lparam), clicks);
+            }
             return 0;
-
-        case WM_RBUTTONDBLCLK:
-            DispatchMouseButtonDown(MouseButton::Right, lparam_to_dip(lparam), 2);
-            return 0;
+        }
 
         case WM_RBUTTONUP:
+            NotifyMouseButtonUpForPhantomGuard(MouseButton::Right);
             DispatchMouseButtonUp(MouseButton::Right, lparam_to_dip(lparam));
             return 0;
 
         case WM_MBUTTONDOWN:
+            phantom_dblclk_guard_.Reset();
             DispatchMouseButtonDown(MouseButton::Middle, lparam_to_dip(lparam), 1);
             return 0;
 
@@ -2432,7 +2521,11 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
             const MouseButton xbtn = (GET_XBUTTON_WPARAM(wparam) == XBUTTON1)
                                          ? MouseButton::XButton1
                                          : MouseButton::XButton2;
-            const int32_t clicks = (msg == WM_XBUTTONDBLCLK) ? 2 : 1;
+            const int32_t clicks = ResolveEffectiveClickCountOnDown(
+                xbtn, wparam, lparam, msg == WM_XBUTTONDBLCLK);
+            if (clicks == 0) {
+                return TRUE;
+            }
             if (DispatchMouseButtonDown(xbtn, lparam_to_dip(lparam), clicks)) {
                 return TRUE;
             }
@@ -2443,6 +2536,7 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
             const MouseButton xbtn = (GET_XBUTTON_WPARAM(wparam) == XBUTTON1)
                                          ? MouseButton::XButton1
                                          : MouseButton::XButton2;
+            NotifyMouseButtonUpForPhantomGuard(xbtn);
             if (DispatchMouseButtonUp(xbtn, lparam_to_dip(lparam))) {
                 return TRUE;
             }
@@ -2648,12 +2742,14 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
         }
 
         case WM_CANCELMODE: {
+            phantom_dblclk_guard_.CancelPromotion();
             CancelMouseCaptureAndPress(true);
             DismissTooltipWithInvalidate(true);
             break;
         }
 
         case WM_KILLFOCUS: {
+            phantom_dblclk_guard_.CancelPromotion();
             const bool is_no_activate =
                 (hwnd != nullptr) &&
                 ((::GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0);
@@ -2673,6 +2769,7 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
 
         case WM_SHOWWINDOW: {
             if (wparam == FALSE) {
+                phantom_dblclk_guard_.CancelPromotion();
                 tracking_mouse_leave_ = false;
                 last_mouse_pos_dip_ = PointF{-10000.0f, -10000.0f};
                 CancelMouseCaptureAndPress(true);
@@ -2707,6 +2804,7 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
         }
 
         case WM_DESTROY: {
+            phantom_dblclk_guard_.Reset();
             CancelMouseCaptureAndPress(false);
             StopFramePacing(hwnd);
             StopTooltipDelayTimer(hwnd);

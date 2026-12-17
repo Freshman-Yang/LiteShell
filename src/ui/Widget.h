@@ -570,6 +570,12 @@ private:
     inline static constexpr UINT_PTR kInternalTooltipTimerId = 0x4C554954u; // 'LUIT'
 
     void UpdateHoveredWidget(Widget* new_hovered, const MouseEvent& base_event);
+    [[nodiscard]] int32_t ResolveEffectiveClickCountOnDown(
+        MouseButton button,
+        WPARAM wparam,
+        LPARAM lparam,
+        bool is_dblclk_msg) noexcept;
+    void NotifyMouseButtonUpForPhantomGuard(MouseButton button) noexcept;
     bool DispatchMouseButtonDown(MouseButton button, PointF window_pos_dip, int32_t click_count);
     bool DispatchMouseButtonUp(MouseButton button, PointF window_pos_dip);
     void CancelMouseCaptureAndPress(bool release_os_capture) noexcept;
@@ -599,6 +605,36 @@ private:
     Widget* focused_widget_ = nullptr;
     bool focus_from_keyboard_ = false;
     uint8_t suppressed_mouse_up_mask_ = 0;
+
+    struct PhantomDblClkGuard {
+        enum class Stage : uint8_t {
+            Idle,
+            AwaitPhantomDblClk,
+            AwaitPhantomDblClkNoPromote,
+            AwaitButtonUp,
+            AwaitSecondDown,
+        };
+
+        Stage stage = Stage::Idle;
+        MouseButton button = MouseButton::None;
+        LONG down_msg_time = 0;
+        LPARAM down_lparam = 0;
+
+        void Reset() noexcept {
+            *this = {};
+        }
+
+        // Preserve in-flight phantom DBLCLK suppression across synchronous focus/mode
+        // loss during DispatchMouseButtonDown, while preventing later promotion.
+        void CancelPromotion() noexcept {
+            if (stage == Stage::AwaitPhantomDblClk ||
+                stage == Stage::AwaitPhantomDblClkNoPromote) {
+                stage = Stage::AwaitPhantomDblClkNoPromote;
+            } else {
+                Reset();
+            }
+        }
+    } phantom_dblclk_guard_{};
 
     uint32_t active_pointer_id_ = 0;
     bool external_frame_driver_ = false;
