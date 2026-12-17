@@ -7113,19 +7113,7 @@ private:
                 r.alert_tone = (alert.severity == os::SecurityHealthSeverity::Error) ? 2u : 1u;
                 describe_alert(alert, r.title, r.subtitle);
 
-                if (alert.dismissible) {
-                    InlineActionBtn dismiss_btn{};
-                    dismiss_btn.label = std::wstring(TrZhEn(L"忽略", L"Dismiss"));
-                    dismiss_btn.enabled = !owner_->defender_op_busy_;
-                    const auto pillar = alert.pillar;
-                    const uint32_t code = alert.status_code;
-                    dismiss_btn.on_click = [this, pillar, code](const RectI&) {
-                        if (owner_) {
-                            owner_->DismissSecurityHealthAlertAsync(pillar, code);
-                        }
-                    };
-                    r.buttons.push_back(std::move(dismiss_btn));
-                } else if (alert.pillar == os::SecurityHealthPillar::FirewallAndNetwork) {
+                if (alert.pillar == os::SecurityHealthPillar::FirewallAndNetwork) {
                     InlineActionBtn fw_btn{};
                     fw_btn.label = std::wstring(TrZhEn(L"打开防火墙", L"Open Firewall"));
                     fw_btn.on_click = [this](const RectI&) {
@@ -7150,6 +7138,23 @@ private:
                         if (owner_) owner_->RunDefenderScanAsync(1);
                     };
                     r.buttons.push_back(std::move(scan_btn));
+                }
+
+                if (alert.dismissible) {
+                    InlineActionBtn dismiss_btn{};
+                    dismiss_btn.label = std::wstring(TrZhEn(L"忽略", L"Dismiss"));
+                    if (alert.dismiss_requires_elevation) {
+                        dismiss_btn.icon = core::FluentIconGlyph::ShieldAdmin;
+                    }
+                    dismiss_btn.enabled = !owner_->defender_op_busy_;
+                    const auto pillar = alert.pillar;
+                    const uint32_t code = alert.status_code;
+                    dismiss_btn.on_click = [this, pillar, code](const RectI&) {
+                        if (owner_) {
+                            owner_->DismissSecurityHealthAlertAsync(pillar, code);
+                        }
+                    };
+                    r.buttons.push_back(std::move(dismiss_btn));
                 }
 
                 rows_.push_back(std::move(r));

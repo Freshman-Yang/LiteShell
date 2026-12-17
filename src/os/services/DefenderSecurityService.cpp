@@ -1298,10 +1298,87 @@ static constexpr GUID kClsidAccountProtectionBroker = {
 static constexpr GUID kIidAccountProtectionShield = {
     0x9a7cfd38, 0xcfe9, 0x403b, {0xa3, 0xc0, 0x95, 0x05, 0x82, 0xf0, 0x35, 0xc3}};
 
+static constexpr GUID kClsidAppAndBrowserBroker = {
+    0x8e67b5c5, 0xbad3, 0x4263, {0x9f, 0x80, 0xf7, 0x69, 0xd5, 0x08, 0x84, 0xf7}};
+static constexpr GUID kIidAppAndBrowserShield = {
+    0xc21f4dcd, 0x8aa1, 0x4fa9, {0xb1, 0x15, 0xd3, 0x1a, 0xe2, 0xf2, 0x24, 0x4b}};
+
+static constexpr GUID kClsidDefenderPuaBroker = {
+    0x45f2c32f, 0xed16, 0x4c94, {0x84, 0x93, 0xd7, 0x2e, 0xf9, 0x3a, 0x05, 0x1b}};
+static constexpr GUID kIidDefenderPuaShield = {
+    0x449b0374, 0xc726, 0x4ca0, {0xbd, 0xa4, 0x7b, 0xc1, 0xac, 0x20, 0x17, 0x54}};
+
+static constexpr GUID kClsidDefenderBroker = {
+    0x6ced0daa, 0x4cde, 0x49c9, {0xba, 0x3a, 0xae, 0x16, 0x3d, 0xc3, 0xd7, 0xaf}};
+static constexpr GUID kIidDefenderShield = {
+    0xff986ead, 0xf547, 0x477f, {0x8f, 0x40, 0x2d, 0xcc, 0xad, 0x2d, 0x76, 0xc0}};
+
+static constexpr GUID kClsidDataProtectionBroker = {
+    0xc8dff91d, 0xb243, 0x4797, {0xba, 0xe6, 0xc4, 0x61, 0xb6, 0x5e, 0xde, 0xd3}};
+static constexpr GUID kIidDataProtectionShield = {
+    0x6ee9fd33, 0x75be, 0x4cf0, {0xbf, 0x70, 0x3b, 0xb7, 0xb7, 0x0c, 0xec, 0x6b}};
+
+// Exact wire layout of SecurityHealthCore!Shield_CloudBackupProviderInfo (0x50 bytes).
+struct ShieldCloudBackupProviderInfoWire {
+    uint32_t flags_or_type;
+    GUID provider_id;
+    LPWSTR str1;
+    LPWSTR str2;
+    LPWSTR str3;
+    LPWSTR str4;
+    LPWSTR str5;
+    uint32_t u1;
+    uint32_t u2;
+    uint32_t u3;
+    uint32_t pad;
+};
+static_assert(offsetof(ShieldCloudBackupProviderInfoWire, provider_id) == 0x04);
+static_assert(offsetof(ShieldCloudBackupProviderInfoWire, str1) == 0x18);
+static_assert(sizeof(ShieldCloudBackupProviderInfoWire) == 0x50);
+
+void FreeCloudBackupProviderInfo(ShieldCloudBackupProviderInfoWire* info) noexcept {
+    if (!info) {
+        return;
+    }
+    ::CoTaskMemFree(info->str1);
+    ::CoTaskMemFree(info->str2);
+    ::CoTaskMemFree(info->str3);
+    ::CoTaskMemFree(info->str4);
+    ::CoTaskMemFree(info->str5);
+    ::CoTaskMemFree(info);
+}
+
 template <typename FnPtr>
 [[nodiscard]] FnPtr ReadComVtableSlot(IUnknown* obj, size_t slot) noexcept {
     auto* vtbl = *reinterpret_cast<void***>(obj);
     return reinterpret_cast<FnPtr>(vtbl[slot]);
+}
+
+enum class WarningDismissState : uint8_t {
+    NotDismissible = 0,
+    Dismissible = 1,
+    AlreadyDismissed = 2,
+};
+
+using FnShieldGetIsWarningStateDismissed = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, uint32_t, BOOL*);
+
+[[nodiscard]] WarningDismissState QueryWarningDismissState(
+    IUnknown* broker,
+    size_t is_dismissed_slot,
+    uint32_t status_code) noexcept {
+    if (!broker) {
+        return WarningDismissState::NotDismissible;
+    }
+    auto fn_is_dismissed =
+        ReadComVtableSlot<FnShieldGetIsWarningStateDismissed>(broker, is_dismissed_slot);
+    BOOL dismissed = FALSE;
+    const HRESULT hr = fn_is_dismissed(broker, status_code, &dismissed);
+    if (FAILED(hr)) {
+        return WarningDismissState::NotDismissible;
+    }
+    return (dismissed != FALSE)
+        ? WarningDismissState::AlreadyDismissed
+        : WarningDismissState::Dismissible;
 }
 
 [[nodiscard]] SecurityHealthSeverity MapNativeHealthSeverity(uint32_t raw_health) noexcept {
@@ -1318,6 +1395,23 @@ template <typename FnPtr>
     return raw_health == 4u || raw_health == 5u;
 }
 
+// Exact set from SecurityHealthCore!ShieldProvider::IsDeviceWideWarningState:
+// these dismissals are persisted machine-wide under HKLM and require admin (UAC).
+[[nodiscard]] constexpr bool IsDeviceWideWarningStateCode(uint32_t code) noexcept {
+    switch (code) {
+        case 11u: case 12u: case 13u: case 14u: case 15u: case 16u: case 17u:
+        case 21u: case 22u:
+        case 36u: case 37u: case 38u: case 39u: case 40u: case 41u: case 42u: case 43u: case 44u:
+        case 49u:
+        case 2000u: case 2004u: case 2009u: case 2014u: case 2016u: case 2018u: case 2020u:
+        case 2024u: case 2026u: case 2030u: case 2032u: case 2037u: case 2038u: case 2042u:
+        case 3001u:
+            return true;
+        default:
+            return false;
+    }
+}
+
 void AppendUniqueSecurityAlert(
     std::vector<SecurityHealthAlert>& alerts,
     const SecurityHealthAlert& candidate) {
@@ -1329,6 +1423,8 @@ void AppendUniqueSecurityAlert(
                 existing.severity = candidate.severity;
             }
             existing.dismissible = existing.dismissible || candidate.dismissible;
+            existing.dismiss_requires_elevation =
+                existing.dismiss_requires_elevation || candidate.dismiss_requires_elevation;
             return;
         }
     }
@@ -1337,7 +1433,8 @@ void AppendUniqueSecurityAlert(
 
 void QueryHardwareSubAlerts(
     const SecurityHealthPillarStatusWire& pillar_st,
-    std::vector<SecurityHealthAlert>& out_alerts) noexcept {
+    std::vector<SecurityHealthAlert>& out_alerts,
+    bool& out_filtered_dismissed) noexcept {
     ComPtr<IUnknown> hw;
     if (FAILED(::CoCreateInstance(
             kClsidHardwareShieldBroker,
@@ -1355,13 +1452,20 @@ void QueryHardwareSubAlerts(
         return;
     }
 
-    using FnGetIsDismissed = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, uint32_t, BOOL*);
-    auto fn_is_dismissed = ReadComVtableSlot<FnGetIsDismissed>(hw.Get(), 6);
-
-    auto check_dismissible = [&](uint32_t code) noexcept -> bool {
-        BOOL dismissed = TRUE;
-        const HRESULT hr = fn_is_dismissed(hw.Get(), code, &dismissed);
-        return SUCCEEDED(hr) && dismissed == FALSE;
+    auto emit_if_active = [&](const SecurityHealthPillarStatusWire& st) noexcept {
+        const WarningDismissState ds = QueryWarningDismissState(hw.Get(), 6, st.status_code);
+        if (ds == WarningDismissState::AlreadyDismissed) {
+            out_filtered_dismissed = true;
+            return;
+        }
+        SecurityHealthAlert alert{};
+        alert.pillar = SecurityHealthPillar::DeviceSecurity;
+        alert.severity = MapNativeHealthSeverity(st.health);
+        alert.status_code = st.status_code;
+        alert.dismissible = (ds == WarningDismissState::Dismissible);
+        alert.dismiss_requires_elevation =
+            alert.dismissible && IsDeviceWideWarningStateCode(st.status_code);
+        AppendUniqueSecurityAlert(out_alerts, alert);
     };
 
     bool found_sub = false;
@@ -1385,30 +1489,21 @@ void QueryHardwareSubAlerts(
         for (const uint32_t mask : kHardwareSubMasks) {
             SecurityHealthPillarStatusWire sub{};
             if (SUCCEEDED(fn_sub(hw3.Get(), mask, &sub)) && IsAlertHealth(sub.health)) {
-                SecurityHealthAlert alert{};
-                alert.pillar = SecurityHealthPillar::DeviceSecurity;
-                alert.severity = MapNativeHealthSeverity(sub.health);
-                alert.status_code = sub.status_code;
-                alert.dismissible = check_dismissible(sub.status_code);
-                AppendUniqueSecurityAlert(out_alerts, alert);
+                emit_if_active(sub);
                 found_sub = true;
             }
         }
     }
 
     if (!found_sub) {
-        SecurityHealthAlert alert{};
-        alert.pillar = SecurityHealthPillar::DeviceSecurity;
-        alert.severity = MapNativeHealthSeverity(pillar_st.health);
-        alert.status_code = pillar_st.status_code;
-        alert.dismissible = check_dismissible(pillar_st.status_code);
-        AppendUniqueSecurityAlert(out_alerts, alert);
+        emit_if_active(pillar_st);
     }
 }
 
 void QueryAccountProtectionSubAlerts(
     const SecurityHealthPillarStatusWire& pillar_st,
-    std::vector<SecurityHealthAlert>& out_alerts) noexcept {
+    std::vector<SecurityHealthAlert>& out_alerts,
+    bool& out_filtered_dismissed) noexcept {
     ComPtr<IUnknown> acct;
     if (FAILED(::CoCreateInstance(
             kClsidAccountProtectionBroker,
@@ -1428,14 +1523,22 @@ void QueryAccountProtectionSubAlerts(
 
     using FnGetSubPillar =
         HRESULT(STDMETHODCALLTYPE*)(IUnknown*, uint32_t, SecurityHealthPillarStatusWire*);
-    using FnGetIsDismissed = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, uint32_t, BOOL*);
     auto fn_sub = ReadComVtableSlot<FnGetSubPillar>(acct.Get(), 5);
-    auto fn_is_dismissed = ReadComVtableSlot<FnGetIsDismissed>(acct.Get(), 20);
 
-    auto check_dismissible = [&](uint32_t code) noexcept -> bool {
-        BOOL dismissed = TRUE;
-        const HRESULT hr = fn_is_dismissed(acct.Get(), code, &dismissed);
-        return SUCCEEDED(hr) && dismissed == FALSE;
+    auto emit_if_active = [&](const SecurityHealthPillarStatusWire& st) noexcept {
+        const WarningDismissState ds = QueryWarningDismissState(acct.Get(), 20, st.status_code);
+        if (ds == WarningDismissState::AlreadyDismissed) {
+            out_filtered_dismissed = true;
+            return;
+        }
+        SecurityHealthAlert alert{};
+        alert.pillar = SecurityHealthPillar::AccountProtection;
+        alert.severity = MapNativeHealthSeverity(st.health);
+        alert.status_code = st.status_code;
+        alert.dismissible = (ds == WarningDismissState::Dismissible);
+        alert.dismiss_requires_elevation =
+            alert.dismissible && IsDeviceWideWarningStateCode(st.status_code);
+        AppendUniqueSecurityAlert(out_alerts, alert);
     };
 
     bool found_sub = false;
@@ -1447,24 +1550,173 @@ void QueryAccountProtectionSubAlerts(
     for (const uint32_t mask : kAccountSubMasks) {
         SecurityHealthPillarStatusWire sub{};
         if (SUCCEEDED(fn_sub(acct.Get(), mask, &sub)) && IsAlertHealth(sub.health)) {
-            SecurityHealthAlert alert{};
-            alert.pillar = SecurityHealthPillar::AccountProtection;
-            alert.severity = MapNativeHealthSeverity(sub.health);
-            alert.status_code = sub.status_code;
-            alert.dismissible = check_dismissible(sub.status_code);
-            AppendUniqueSecurityAlert(out_alerts, alert);
+            emit_if_active(sub);
             found_sub = true;
         }
     }
 
     if (!found_sub) {
-        SecurityHealthAlert alert{};
-        alert.pillar = SecurityHealthPillar::AccountProtection;
-        alert.severity = MapNativeHealthSeverity(pillar_st.health);
-        alert.status_code = pillar_st.status_code;
-        alert.dismissible = check_dismissible(pillar_st.status_code);
-        AppendUniqueSecurityAlert(out_alerts, alert);
+        emit_if_active(pillar_st);
     }
+}
+
+void QueryDefenderSubAlerts(
+    const SecurityHealthPillarStatusWire& pillar_st,
+    std::vector<SecurityHealthAlert>& out_alerts,
+    bool& out_filtered_dismissed) noexcept {
+    ComPtr<IUnknown> def;
+    if (FAILED(::CoCreateInstance(
+            kClsidDefenderBroker,
+            nullptr,
+            CLSCTX_ALL | CLSCTX_NO_CODE_DOWNLOAD | CLSCTX_NO_FAILURE_LOG,
+            kIidDefenderShield,
+            reinterpret_cast<void**>(def.ReleaseAndGetAddressOf()))) ||
+        !def) {
+        SecurityHealthAlert fallback{};
+        fallback.pillar = SecurityHealthPillar::VirusAndThreat;
+        fallback.severity = MapNativeHealthSeverity(pillar_st.health);
+        fallback.status_code = pillar_st.status_code;
+        fallback.dismissible = false;
+        AppendUniqueSecurityAlert(out_alerts, fallback);
+        return;
+    }
+
+    using FnGetSubPillar =
+        HRESULT(STDMETHODCALLTYPE*)(IUnknown*, uint32_t, SecurityHealthPillarStatusWire*);
+    auto fn_sub = ReadComVtableSlot<FnGetSubPillar>(def.Get(), 20);
+
+    auto emit_if_active = [&](const SecurityHealthPillarStatusWire& st) noexcept {
+        const WarningDismissState ds = QueryWarningDismissState(def.Get(), 25, st.status_code);
+        if (ds == WarningDismissState::AlreadyDismissed) {
+            out_filtered_dismissed = true;
+            return;
+        }
+        SecurityHealthAlert alert{};
+        alert.pillar = SecurityHealthPillar::VirusAndThreat;
+        alert.severity = MapNativeHealthSeverity(st.health);
+        alert.status_code = st.status_code;
+        alert.dismissible = (ds == WarningDismissState::Dismissible);
+        alert.dismiss_requires_elevation =
+            alert.dismissible && IsDeviceWideWarningStateCode(st.status_code);
+        AppendUniqueSecurityAlert(out_alerts, alert);
+    };
+
+    bool found_sub = false;
+    static constexpr std::array<uint32_t, 3> kDefenderSubMasks = {
+        0x01u,
+        0x02u,
+        0x04u,
+    };
+    for (const uint32_t mask : kDefenderSubMasks) {
+        SecurityHealthPillarStatusWire sub{};
+        if (SUCCEEDED(fn_sub(def.Get(), mask, &sub)) && IsAlertHealth(sub.health)) {
+            emit_if_active(sub);
+            found_sub = true;
+        }
+    }
+
+    if (!found_sub) {
+        emit_if_active(pillar_st);
+    }
+}
+
+void QuerySimpleDismissiblePillarAlert(
+    SecurityHealthPillar pillar,
+    const GUID& clsid,
+    const GUID& iid,
+    size_t is_dismissed_slot,
+    const SecurityHealthPillarStatusWire& pillar_st,
+    std::vector<SecurityHealthAlert>& out_alerts,
+    bool& out_filtered_dismissed) noexcept {
+    ComPtr<IUnknown> broker;
+    WarningDismissState ds = WarningDismissState::NotDismissible;
+    if (SUCCEEDED(::CoCreateInstance(
+            clsid,
+            nullptr,
+            CLSCTX_ALL | CLSCTX_NO_CODE_DOWNLOAD | CLSCTX_NO_FAILURE_LOG,
+            iid,
+            reinterpret_cast<void**>(broker.ReleaseAndGetAddressOf()))) &&
+        broker) {
+        ds = QueryWarningDismissState(broker.Get(), is_dismissed_slot, pillar_st.status_code);
+    }
+
+    if (ds == WarningDismissState::AlreadyDismissed) {
+        out_filtered_dismissed = true;
+        return;
+    }
+
+    SecurityHealthAlert alert{};
+    alert.pillar = pillar;
+    alert.severity = MapNativeHealthSeverity(pillar_st.health);
+    alert.status_code = pillar_st.status_code;
+    alert.dismissible = (ds == WarningDismissState::Dismissible);
+    alert.dismiss_requires_elevation =
+        alert.dismissible && IsDeviceWideWarningStateCode(pillar_st.status_code);
+    AppendUniqueSecurityAlert(out_alerts, alert);
+}
+
+[[nodiscard]] bool QueryDataProtectionAlert(
+    std::vector<SecurityHealthAlert>& out_alerts,
+    bool& out_filtered_dismissed) noexcept {
+    ComPtr<IUnknown> dp;
+    if (FAILED(::CoCreateInstance(
+            kClsidDataProtectionBroker,
+            nullptr,
+            CLSCTX_ALL | CLSCTX_NO_CODE_DOWNLOAD | CLSCTX_NO_FAILURE_LOG,
+            kIidDataProtectionShield,
+            reinterpret_cast<void**>(dp.ReleaseAndGetAddressOf()))) ||
+        !dp) {
+        return false;
+    }
+
+    using FnRefreshPillarStatus = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, BOOL*);
+    using FnGetPillarStatusEx = HRESULT(STDMETHODCALLTYPE*)(
+        IUnknown*, SecurityHealthPillarStatusWire*, ShieldCloudBackupProviderInfoWire**);
+    using FnGetIsWarningStateDismissed =
+        HRESULT(STDMETHODCALLTYPE*)(IUnknown*, GUID, uint32_t, BOOL*);
+
+    auto fn_refresh = ReadComVtableSlot<FnRefreshPillarStatus>(dp.Get(), 7);
+    BOOL changed = FALSE;
+    if (FAILED(fn_refresh(dp.Get(), &changed))) {
+        return false;
+    }
+
+    auto fn_status_ex = ReadComVtableSlot<FnGetPillarStatusEx>(dp.Get(), 6);
+    SecurityHealthPillarStatusWire st{};
+    ShieldCloudBackupProviderInfoWire* info = nullptr;
+    if (FAILED(fn_status_ex(dp.Get(), &st, &info))) {
+        FreeCloudBackupProviderInfo(info);
+        return false;
+    }
+
+    // DataProtection_CloudBackupProviderSetupRequired (132) requires GUID_NULL per
+    // DataProtectionShield::ChangeWarningStateDismissalForUser.
+    GUID provider_id = GUID_NULL;
+    if (info != nullptr && st.status_code != 132u) {
+        provider_id = info->provider_id;
+    }
+    FreeCloudBackupProviderInfo(info);
+
+    if (!IsAlertHealth(st.health)) {
+        return true;
+    }
+
+    auto fn_is_dismissed = ReadComVtableSlot<FnGetIsWarningStateDismissed>(dp.Get(), 10);
+    BOOL dismissed = FALSE;
+    const HRESULT hr_dis = fn_is_dismissed(dp.Get(), provider_id, st.status_code, &dismissed);
+    if (SUCCEEDED(hr_dis) && dismissed != FALSE) {
+        out_filtered_dismissed = true;
+        return true;
+    }
+
+    SecurityHealthAlert alert{};
+    alert.pillar = SecurityHealthPillar::DataProtection;
+    alert.severity = MapNativeHealthSeverity(st.health);
+    alert.status_code = st.status_code;
+    alert.dismissible = SUCCEEDED(hr_dis);
+    alert.dismiss_requires_elevation = false;  // Per-user ChangeWarningStateDismissalForUser
+    AppendUniqueSecurityAlert(out_alerts, alert);
+    return true;
 }
 
 void QuerySecurityHealthAlerts(DefenderStatusSnapshot& snap) noexcept {
@@ -1496,8 +1748,9 @@ void QuerySecurityHealthAlerts(DefenderStatusSnapshot& snap) noexcept {
             uint32_t bitmask;
             SecurityHealthPillar pillar;
         };
-        static constexpr std::array<PillarSpec, 10> kPrimaryPillars = {{
+        static constexpr std::array<PillarSpec, 11> kPrimaryPillars = {{
             {0x0001u, SecurityHealthPillar::VirusAndThreat},
+            {0x0002u, SecurityHealthPillar::VirusAndThreat},
             {0x0004u, SecurityHealthPillar::FirewallAndNetwork},
             {0x0008u, SecurityHealthPillar::DevicePerformance},
             {0x0010u, SecurityHealthPillar::AppAndBrowser},
@@ -1509,7 +1762,19 @@ void QuerySecurityHealthAlerts(DefenderStatusSnapshot& snap) noexcept {
             {0x0400u, SecurityHealthPillar::PuaProtection},
         }};
 
+        bool any_dismissed_filtered = false;
         for (const auto& spec : kPrimaryPillars) {
+            if (spec.pillar == SecurityHealthPillar::DataProtection) {
+                // IDashboard::GetPillarStatus(0x0080) returns Unknown(128)/health=1 on a fresh
+                // instance until DataProtectionShield's background worker runs. Refresh
+                // synchronously via DataProtectionShieldBroker so active alerts (e.g. 132
+                // OneDrive backup setup) are surfaced consistently with SecurityHealthSystray.exe.
+                if (QueryDataProtectionAlert(
+                        snap.security_health_alerts, any_dismissed_filtered)) {
+                    snap.security_health_queried = true;
+                }
+                continue;
+            }
             SecurityHealthPillarStatusWire st{};
             if (FAILED(fn_pillar(dashboard.Get(), spec.bitmask, &st))) {
                 continue;
@@ -1520,9 +1785,41 @@ void QuerySecurityHealthAlerts(DefenderStatusSnapshot& snap) noexcept {
             }
 
             if (spec.pillar == SecurityHealthPillar::DeviceSecurity) {
-                QueryHardwareSubAlerts(st, snap.security_health_alerts);
+                QueryHardwareSubAlerts(st, snap.security_health_alerts, any_dismissed_filtered);
             } else if (spec.pillar == SecurityHealthPillar::AccountProtection) {
-                QueryAccountProtectionSubAlerts(st, snap.security_health_alerts);
+                QueryAccountProtectionSubAlerts(
+                    st, snap.security_health_alerts, any_dismissed_filtered);
+            } else if (spec.bitmask == 0x0002u) {
+                // 0x0002 = GetDefenderPillarStatus (IDefenderShield sub-pillars 0x01/0x02/0x04)
+                QueryDefenderSubAlerts(st, snap.security_health_alerts, any_dismissed_filtered);
+            } else if (spec.bitmask == 0x0001u) {
+                // 0x0001 = GetThreatPillarStatus (may reflect 3rd-party AV or top-level threat status)
+                QuerySimpleDismissiblePillarAlert(
+                    SecurityHealthPillar::VirusAndThreat,
+                    kClsidDefenderBroker,
+                    kIidDefenderShield,
+                    25,
+                    st,
+                    snap.security_health_alerts,
+                    any_dismissed_filtered);
+            } else if (spec.pillar == SecurityHealthPillar::AppAndBrowser) {
+                QuerySimpleDismissiblePillarAlert(
+                    SecurityHealthPillar::AppAndBrowser,
+                    kClsidAppAndBrowserBroker,
+                    kIidAppAndBrowserShield,
+                    19,
+                    st,
+                    snap.security_health_alerts,
+                    any_dismissed_filtered);
+            } else if (spec.pillar == SecurityHealthPillar::PuaProtection) {
+                QuerySimpleDismissiblePillarAlert(
+                    SecurityHealthPillar::PuaProtection,
+                    kClsidDefenderPuaBroker,
+                    kIidDefenderPuaShield,
+                    13,
+                    st,
+                    snap.security_health_alerts,
+                    any_dismissed_filtered);
             } else {
                 SecurityHealthAlert alert{};
                 alert.pillar = spec.pillar;
@@ -1533,10 +1830,16 @@ void QuerySecurityHealthAlerts(DefenderStatusSnapshot& snap) noexcept {
             }
         }
 
-        // Fallback sweep if overall health indicates warning/error on an unmapped bitmask
+        // Fallback sweep if overall health indicates warning/error on an unmapped leaf bitmask.
+        // Always exclude known leaf pillars (0x0001..0x0400) and aggregate roll-up bits
+        // (0x0800|0x1000|0x2000) so stale cached dismissals are never re-emitted.
         if (snap.security_health_alerts.empty() && IsAlertHealth(overall_raw)) {
+            static constexpr uint32_t kKnownOrAggregateMasks = 0x3FFFu;
             for (uint32_t bit = 0; bit < 16; ++bit) {
                 const uint32_t mask = 1u << bit;
+                if ((mask & kKnownOrAggregateMasks) != 0u) {
+                    continue;
+                }
                 SecurityHealthPillarStatusWire st{};
                 if (SUCCEEDED(fn_pillar(dashboard.Get(), mask, &st)) && IsAlertHealth(st.health)) {
                     SecurityHealthAlert alert{};
@@ -1547,6 +1850,20 @@ void QuerySecurityHealthAlerts(DefenderStatusSnapshot& snap) noexcept {
                     AppendUniqueSecurityAlert(snap.security_health_alerts, alert);
                 }
             }
+        }
+
+        if (!snap.security_health_alerts.empty()) {
+            if (any_dismissed_filtered) {
+                snap.overall_security_health = SecurityHealthSeverity::Healthy;
+            }
+            for (const auto& alert : snap.security_health_alerts) {
+                if (static_cast<uint8_t>(alert.severity) >
+                    static_cast<uint8_t>(snap.overall_security_health)) {
+                    snap.overall_security_health = alert.severity;
+                }
+            }
+        } else if (any_dismissed_filtered && IsAlertHealth(overall_raw)) {
+            snap.overall_security_health = SecurityHealthSeverity::Healthy;
         }
 
         // Sort Error before Warning
@@ -1851,42 +2168,106 @@ DefenderOpResult RunDefenderSignatureUpdate() noexcept {
     HRESULT& out_hr) noexcept {
     out_hr = E_INVALIDARG;
     try {
+        if (pillar == SecurityHealthPillar::DataProtection) {
+            ScopedComInit com(COINIT_MULTITHREADED);
+            ComPtr<IUnknown> dp;
+            const HRESULT hr_create = ::CoCreateInstance(
+                kClsidDataProtectionBroker,
+                nullptr,
+                CLSCTX_ALL | CLSCTX_NO_CODE_DOWNLOAD | CLSCTX_NO_FAILURE_LOG,
+                kIidDataProtectionShield,
+                reinterpret_cast<void**>(dp.ReleaseAndGetAddressOf()));
+            if (FAILED(hr_create) || !dp) {
+                out_hr = hr_create;
+                return false;
+            }
+
+            // DataProtectionShield::RefreshPillarStatus lazily initializes this->m_userSid
+            // from ComClientImpersonator; without calling it first, DismissWarningState
+            // formats the persistence key with an empty SID prefix and returns S_OK without
+            // dismissing the real user's warning state.
+            using FnRefreshPillarStatus = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, BOOL*);
+            auto fn_refresh = ReadComVtableSlot<FnRefreshPillarStatus>(dp.Get(), 7);
+            BOOL changed = FALSE;
+            const HRESULT hr_refresh = fn_refresh(dp.Get(), &changed);
+            if (FAILED(hr_refresh)) {
+                out_hr = hr_refresh;
+                return false;
+            }
+
+            GUID provider_id = GUID_NULL;
+            if (status_code != 132u) {
+                using FnGetPillarStatusEx = HRESULT(STDMETHODCALLTYPE*)(
+                    IUnknown*,
+                    SecurityHealthPillarStatusWire*,
+                    ShieldCloudBackupProviderInfoWire**);
+                auto fn_status_ex = ReadComVtableSlot<FnGetPillarStatusEx>(dp.Get(), 6);
+                SecurityHealthPillarStatusWire st{};
+                ShieldCloudBackupProviderInfoWire* info = nullptr;
+                if (SUCCEEDED(fn_status_ex(dp.Get(), &st, &info)) && info != nullptr) {
+                    provider_id = info->provider_id;
+                }
+                FreeCloudBackupProviderInfo(info);
+            }
+
+            using FnDataProtectionDismiss =
+                HRESULT(STDMETHODCALLTYPE*)(IUnknown*, GUID, uint32_t);
+            auto fn_dismiss = ReadComVtableSlot<FnDataProtectionDismiss>(dp.Get(), 9);
+            out_hr = fn_dismiss(dp.Get(), provider_id, status_code);
+            return SUCCEEDED(out_hr);
+        }
+
+        const GUID* clsid = nullptr;
+        const GUID* iid = nullptr;
+        size_t dismiss_slot = 0;
+
+        switch (pillar) {
+            case SecurityHealthPillar::DeviceSecurity:
+                clsid = &kClsidHardwareShieldBroker;
+                iid = &kIidHardwareShield;
+                dismiss_slot = 5;
+                break;
+            case SecurityHealthPillar::AccountProtection:
+                clsid = &kClsidAccountProtectionBroker;
+                iid = &kIidAccountProtectionShield;
+                dismiss_slot = 18;
+                break;
+            case SecurityHealthPillar::AppAndBrowser:
+                clsid = &kClsidAppAndBrowserBroker;
+                iid = &kIidAppAndBrowserShield;
+                dismiss_slot = 17;
+                break;
+            case SecurityHealthPillar::PuaProtection:
+                clsid = &kClsidDefenderPuaBroker;
+                iid = &kIidDefenderPuaShield;
+                dismiss_slot = 11;
+                break;
+            case SecurityHealthPillar::VirusAndThreat:
+                clsid = &kClsidDefenderBroker;
+                iid = &kIidDefenderShield;
+                dismiss_slot = 23;
+                break;
+            default:
+                return false;
+        }
+
         ScopedComInit com(COINIT_MULTITHREADED);
         using FnDismiss = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, uint32_t);
 
-        if (pillar == SecurityHealthPillar::DeviceSecurity) {
-            ComPtr<IUnknown> hw;
-            const HRESULT hr_create = ::CoCreateInstance(
-                kClsidHardwareShieldBroker,
-                nullptr,
-                CLSCTX_ALL | CLSCTX_NO_CODE_DOWNLOAD | CLSCTX_NO_FAILURE_LOG,
-                kIidHardwareShield,
-                reinterpret_cast<void**>(hw.ReleaseAndGetAddressOf()));
-            if (FAILED(hr_create) || !hw) {
-                out_hr = hr_create;
-                return false;
-            }
-            auto fn_dismiss = ReadComVtableSlot<FnDismiss>(hw.Get(), 5);
-            out_hr = fn_dismiss(hw.Get(), status_code);
-            return SUCCEEDED(out_hr);
+        ComPtr<IUnknown> broker;
+        const HRESULT hr_create = ::CoCreateInstance(
+            *clsid,
+            nullptr,
+            CLSCTX_ALL | CLSCTX_NO_CODE_DOWNLOAD | CLSCTX_NO_FAILURE_LOG,
+            *iid,
+            reinterpret_cast<void**>(broker.ReleaseAndGetAddressOf()));
+        if (FAILED(hr_create) || !broker) {
+            out_hr = hr_create;
+            return false;
         }
-
-        if (pillar == SecurityHealthPillar::AccountProtection) {
-            ComPtr<IUnknown> acct;
-            const HRESULT hr_create = ::CoCreateInstance(
-                kClsidAccountProtectionBroker,
-                nullptr,
-                CLSCTX_ALL | CLSCTX_NO_CODE_DOWNLOAD | CLSCTX_NO_FAILURE_LOG,
-                kIidAccountProtectionShield,
-                reinterpret_cast<void**>(acct.ReleaseAndGetAddressOf()));
-            if (FAILED(hr_create) || !acct) {
-                out_hr = hr_create;
-                return false;
-            }
-            auto fn_dismiss = ReadComVtableSlot<FnDismiss>(acct.Get(), 18);
-            out_hr = fn_dismiss(acct.Get(), status_code);
-            return SUCCEEDED(out_hr);
-        }
+        auto fn_dismiss = ReadComVtableSlot<FnDismiss>(broker.Get(), dismiss_slot);
+        out_hr = fn_dismiss(broker.Get(), status_code);
+        return SUCCEEDED(out_hr);
     } catch (...) {
         out_hr = E_FAIL;
     }
@@ -1904,16 +2285,26 @@ DefenderOpResult DismissSecurityHealthAlert(
         return res;
     }
 
-    // Machine-wide warnings (e.g. Hardware_HVCI_Off = 2004 stored under HKLM) require
-    // BUILTIN\Administrators membership inside SecurityHealthService and return E_ACCESSDENIED
-    // from a Medium/UIAccess token. Elevate via the unified --defender-op helper.
+    // Machine-wide warnings (e.g. Hardware_HVCI_Off = 2004, PUA = 21, SmartScreen AppRep = 49,
+    // Defender prefs = 15/16/17 stored under HKLM) require BUILTIN\Administrators membership
+    // inside SecurityHealthService and return E_ACCESSDENIED from a Medium/UIAccess token.
+    // Elevate via the unified --defender-op helper.
     if (hr == E_ACCESSDENIED && !IsCurrentProcessElevated()) {
         try {
             const std::wstring params = std::format(
                 L"--defender-op dismiss-alert {} {}",
                 static_cast<uint32_t>(pillar),
                 status_code);
-            return RunElevatedSelfDefenderOp(params, 20000);
+            res = RunElevatedSelfDefenderOp(params, 20000);
+            if (!res.ok && !res.user_cancelled) {
+                LS_LOG_WARN(
+                    "Defender",
+                    "DismissSecurityHealthAlert elevated failed: pillar={} code={} rc={}",
+                    static_cast<uint32_t>(pillar),
+                    status_code,
+                    res.exit_code);
+            }
+            return res;
         } catch (...) {
         }
     }

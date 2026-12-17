@@ -56,6 +56,7 @@ struct SecurityHealthAlert {
     SecurityHealthSeverity severity = SecurityHealthSeverity::Warning;
     uint32_t status_code = 0;  // Native SecurityHealthService status code (e.g. 2004 = Hardware_HVCI_Off)
     bool dismissible = false;  // True when native Shield Broker supports DismissWarningState(status_code)
+    bool dismiss_requires_elevation = false;  // True when SecurityHealthService stores dismissal in HKLM (UAC)
 };
 
 struct DefenderStatusSnapshot {
@@ -151,9 +152,10 @@ struct DefenderPreferenceChange {
 [[nodiscard]] DefenderOpResult RunDefenderCustomScan(const std::wstring& target_path) noexcept;
 [[nodiscard]] DefenderOpResult RunDefenderSignatureUpdate() noexcept;
 
-// Medium-IL (no UAC) native dismissal of a Windows SecurityHealthService warning
-// (DeviceSecurity / AccountProtection). Persists in SecurityHealthService and updates
-// SecurityHealthSystray.exe immediately via IDashboardSink.
+// Native dismissal of a Windows SecurityHealthService warning
+// (DeviceSecurity / AccountProtection / AppAndBrowser / PuaProtection / VirusAndThreat / DataProtection).
+// Runs in-process at Medium-IL for per-user warnings and auto-elevates via `--defender-op`
+// when SecurityHealthService requires admin privileges (device-wide HKLM warnings).
 [[nodiscard]] DefenderOpResult DismissSecurityHealthAlert(
     SecurityHealthPillar pillar,
     uint32_t status_code) noexcept;
