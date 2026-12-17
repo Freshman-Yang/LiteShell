@@ -2492,10 +2492,10 @@ private:
 
         const int32_t gap_px = DipToPhysical(6.0f, GetDpi());
         ui::PopupMenuPlacement placement{};
-        placement.anchor_pt = PointI{user_screen_rc.left, user_screen_rc.top - gap_px};
+        placement.anchor_pt = PointI{user_screen_rc.Center().x, user_screen_rc.top - gap_px};
         placement.exclude_rect = user_screen_rc;
         placement.monitor = active_monitor_;
-        placement.h_align = ui::PopupMenuAlignHorizontal::LeftAlign;
+        placement.h_align = ui::PopupMenuAlignHorizontal::CenterAlign;
         placement.v_align = ui::PopupMenuAlignVertical::BottomAlign;
         placement.min_width_dip = 88.0f;
         placement.dismiss_other_flyouts = false;

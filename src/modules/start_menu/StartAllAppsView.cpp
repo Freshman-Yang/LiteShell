@@ -582,8 +582,8 @@ void StartHeaderBarView::OnPaint(const ui::PaintContext& ctx) {
     if (auto* title_brush = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
         if (auto fmt = ctx.brushes->GetOrCreateTextFormat(
                 L"Segoe UI Variable Text",
-                14.5f,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                14.0f,
+                DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
