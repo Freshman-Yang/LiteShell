@@ -79,46 +79,44 @@ public:
     // Full-height Show Desktop hit slice reuses kTrailingMarginDip without shifting existing items.
     inline static constexpr float kShowDesktopSliceWidthDip = kTrailingMarginDip;
     inline static constexpr float kChevronWidthDip = 24.0f;
-    inline static constexpr float kCompactChevronWidthDip = 0.0f;
     inline static constexpr float kPinnedTrayCellWidthDip = 24.0f;
-    inline static constexpr float kPinnedTrayCellGapDip = 4.0f;
+    inline static constexpr float kPinnedTrayCellGapDip = 3.0f;
     inline static constexpr float kPinnedTrayIconSizeDip = 16.0f;
-    inline static constexpr float kPinnedTrayDropSlotWidthDip = 24.0f;
+    inline static constexpr size_t kMinGuaranteedInlinePinnedSlots = 2u;
     inline static constexpr float kTouchKeyboardWidthDip = 24.0f;
-    inline static constexpr float kCompactTouchKeyboardWidthDip = 20.0f;
+    inline static constexpr float kCompactTouchKeyboardWidthDip = 22.0f;
     inline static constexpr float kDndIndicatorWidthDip = 24.0f;
-    inline static constexpr float kCompactDndIndicatorWidthDip = 20.0f;
+    inline static constexpr float kCompactDndIndicatorWidthDip = 22.0f;
     inline static constexpr float kPrivacyIndicatorCellWidthDip = 24.0f;
-    inline static constexpr float kCompactPrivacyIndicatorCellWidthDip = 20.0f;
-    inline static constexpr float kPrivacyIndicatorCellGapDip = 2.0f;
+    inline static constexpr float kCompactPrivacyIndicatorCellWidthDip = 22.0f;
+    inline static constexpr float kPrivacyIndicatorCellGapDip = 3.0f;
+    inline static constexpr float kCompactPrivacyIndicatorCellGapDip = 4.0f;
     inline static constexpr float kImeWidthDip = 24.0f;
-    inline static constexpr float kCompactImeWidthDip = 20.0f;
+    inline static constexpr float kCompactImeWidthDip = 22.0f;
     inline static constexpr float kImeLangCodeWidthDip = 32.0f;
-    inline static constexpr float kCompactImeLangCodeWidthDip = 28.0f;
-    inline static constexpr float kImeIndicatorWidthCompactDip = kCompactImeWidthDip;
-    inline static constexpr float kSystemPillPadXDip = 3.0f;
-    inline static constexpr float kCompactSystemPillPadXDip = 4.0f;
+    inline static constexpr float kCompactImeLangCodeWidthDip = 30.0f;
+    inline static constexpr float kSystemPillPadXDip = 2.0f;
+    inline static constexpr float kCompactSystemPillPadXDip = 2.0f;
     inline static constexpr float kSystemPillIconCellDip = 20.0f;
     inline static constexpr float kCompactSystemPillIconCellDip = 18.0f;
     inline static constexpr float kBatteryIconCellWidthDip = 21.0f;
     inline static constexpr float kCompactBatteryIconCellWidthDip = 20.0f;
-    inline static constexpr float kSystemPillIconGapDip = 8.0f;
-    inline static constexpr float kCompactSystemPillIconGapDip = 8.5f;
+    inline static constexpr float kSystemPillIconGapDip = 7.0f;
+    inline static constexpr float kCompactSystemPillIconGapDip = 8.0f;
     inline static constexpr float kClockWidthPrimaryDip = 74.0f;
-    inline static constexpr float kClockWidthSecondaryDip = 74.0f;
     inline static constexpr float kClockMinWidthFullDip = 52.0f;
     inline static constexpr float kClockMaxWidthFullDip = 116.0f;
     inline static constexpr float kClockHorizontalPadDip = 12.0f;
-    inline static constexpr float kClockWidthCompactDip = 40.0f;
+    inline static constexpr float kClockWidthCompactDip = 44.0f;
     inline static constexpr float kStatusIconFontSizeDip = 15.5f;
-    inline static constexpr float kCompactStatusIconFontSizeDip = 13.5f;
+    inline static constexpr float kImeCharFontSizeDip = 15.0f;
+    inline static constexpr float kImeLangCodeFontSizeDip = 12.5f;
     inline static constexpr float kNotificationUnreadDotRadiusDip = 2.0f;
     inline static constexpr float kCompactNotificationUnreadDotRadiusDip = 1.65f;
-    inline static constexpr float kBatteryIconFontSizeDip = 16.5f;
-    inline static constexpr float kCompactClockFontSizeDip = 13.6f;
+    inline static constexpr float kCompactClockFontSizeDip = 14.5f;
     inline static constexpr float kCompactClockOpticalOffsetYDip = -0.25f;
     inline static constexpr float kSlotGapDip = 3.0f;
-    inline static constexpr float kCompactSlotGapDip = 3.0f;
+    inline static constexpr float kCompactSlotGapDip = 4.0f;
     inline static constexpr float kButtonCornerRadiusDip = 5.0f;
     inline static constexpr float kButtonVerticalMarginDip = 4.0f;
     inline static constexpr float kVolumeWheelPopupDurationMs = 1200.0f;
@@ -203,6 +201,16 @@ public:
         bool is_compact,
         float origin_offset_x_dip = 0.0f,
         float origin_offset_y_dip = 0.0f);
+
+    [[nodiscard]] static constexpr float ComputePinnedTrayWidthForSlotsDip(
+        size_t slot_count) noexcept {
+        if (slot_count == 0u) {
+            return 0.0f;
+        }
+        return static_cast<float>(slot_count) * kPinnedTrayCellWidthDip +
+               static_cast<float>(slot_count - 1u) * kPinnedTrayCellGapDip +
+               kSlotGapDip;
+    }
 
     [[nodiscard]] float GetPreferredWidthDip() const noexcept;
     [[nodiscard]] float GetBaseWidthWithoutPinnedTrayDip() const noexcept;

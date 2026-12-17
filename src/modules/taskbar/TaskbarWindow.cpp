@@ -720,6 +720,7 @@ void TaskbarWindow::RefreshAppGroups() {
         monitor_info_.is_primary,
         filter_current_monitor_only_);
     app_strip_->UpdateGroups(std::move(groups));
+    (void)SyncHorizontalStripBudgets();
 
     EvaluatePinOpenStateMachine();
     StartOrStopFrameTimer();
@@ -819,13 +820,80 @@ float TaskbarWindow::ComputeStatusMaxWidthBudgetDip(float taskbar_width_dip) con
     }
     const float base_w =
         status_strip_ ? status_strip_->GetBaseWidthWithoutPinnedTrayDip() : kPrimaryStatusReservedDip;
-    const float max_for_pinned = (std::min)(
+    const float hard_max_for_pinned = (std::min)(
         (std::max)(0.0f, taskbar_width_dip - kMinAppStripWidthForPinnedTrayDip),
         taskbar_width_dip * kMaxStatusAreaWidthRatio);
+
+    // Bidirectional floor + elastic pool:
+    // 1. AppStrip floor: hard_max_for_pinned guarantees >= max(200 DIP, 55% * W) even with 0 open apps.
+    // 2. PinnedTray floor: keep budget for at least kMinGuaranteedInlinePinnedSlots (2) core pinned tray
+    //    slots when the display fits, so heavy app counts never wipe pinned tray to 0 or block drag-to-pin.
+    // 3. Elastic pool: surplus width beyond AppStrip's desired standard (40 DIP unscrolled) width flows
+    //    dynamically to additional inline pinned tray slots; extra apps reclaim slots #3+ before compacting.
+    const float guaranteed_tray_w = StatusAreaStripView::ComputePinnedTrayWidthForSlotsDip(
+        StatusAreaStripView::kMinGuaranteedInlinePinnedSlots);
+    const float floor_for_pinned = (std::min)(base_w + guaranteed_tray_w, hard_max_for_pinned);
+
+    float elastic_for_pinned = hard_max_for_pinned;
+    if (app_strip_) {
+        // +1.0 DIP absorbs physical-pixel ceiling in GetStatusReservedWidthDip().
+        const float app_demand_w = (std::max)(
+            kMinAppStripWidthForPinnedTrayDip,
+            app_strip_->GetDesiredStandardWidthDip() + 1.0f);
+        elastic_for_pinned = (std::min)(
+            (std::max)(0.0f, taskbar_width_dip - app_demand_w),
+            hard_max_for_pinned);
+    }
+
+    const float max_for_pinned = (std::max)(floor_for_pinned, elastic_for_pinned);
     const float abs_max = (taskbar_width_dip > kAbsoluteMinAppStripWidthDip)
                               ? (taskbar_width_dip - kAbsoluteMinAppStripWidthDip)
                               : taskbar_width_dip;
     return std::clamp((std::max)(base_w, max_for_pinned), 0.0f, abs_max);
+}
+
+bool TaskbarWindow::SyncHorizontalStripBudgets() {
+    if (!IsValid() || !status_strip_ || !app_strip_ || is_fullscreen_retreated_) {
+        return false;
+    }
+    if (visibility_mode_ != os::TaskbarVisibilityMode::AlwaysVisible && !is_expanded_) {
+        return false;
+    }
+    const SizeF size_dip = surface_.GetSizeDip();
+    if (size_dip.width <= 0.0f || size_dip.height <= 0.0f) {
+        return false;
+    }
+
+    const float prev_status_w = status_area_widget_ ? status_area_widget_->GetBounds().Width() : 0.0f;
+
+    status_strip_->SetMaxWidthBudgetDip(ComputeStatusMaxWidthBudgetDip(size_dip.width));
+    const float reserved_right_dip = GetStatusReservedWidthDip();
+    if (std::abs(reserved_right_dip - prev_status_w) <= 0.5f) {
+        return false;
+    }
+
+    app_strip_->SetTaskbarLayoutMetrics(size_dip.width, reserved_right_dip);
+    app_strip_->SetBounds(RectF{
+        0.0f,
+        0.0f,
+        (std::max)(0.0f, size_dip.width - reserved_right_dip),
+        size_dip.height,
+    });
+    if (status_area_widget_) {
+        status_area_widget_->SetBounds(RectF{
+            (std::max)(0.0f, size_dip.width - reserved_right_dip),
+            0.0f,
+            size_dip.width,
+            size_dip.height,
+        });
+    }
+    widget_host_.UpdateLayout(size_dip);
+    widget_host_.InvalidateAll();
+
+    if (geometry_changed_cb_) {
+        geometry_changed_cb_();
+    }
+    return true;
 }
 
 float TaskbarWindow::GetStatusReservedWidthDip() const noexcept {

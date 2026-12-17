@@ -347,6 +347,7 @@ void StatusAreaStripView::SetClockDisplayOptions(
         return;
     }
 
+    const float prev_base_w = GetBaseWidthWithoutPinnedTrayDip();
     const float prev_pref_w = GetPreferredWidthDip();
     show_clock_seconds_ = show_seconds;
     clock_date_format_ = parsed_fmt;
@@ -357,9 +358,10 @@ void StatusAreaStripView::SetClockDisplayOptions(
     RecalculateSlotRects();
     ++clock_render_epoch_;
 
+    const float new_base_w = GetBaseWidthWithoutPinnedTrayDip();
     const float new_pref_w = GetPreferredWidthDip();
     if (notify_width_change &&
-        std::abs(new_pref_w - prev_pref_w) > 0.5f &&
+        (std::abs(new_base_w - prev_base_w) > 0.5f || std::abs(new_pref_w - prev_pref_w) > 0.5f) &&
         preferred_width_changed_cb_) {
         preferred_width_changed_cb_();
     }
@@ -508,8 +510,10 @@ float StatusAreaStripView::GetPrivacyClusterWidthDip(bool is_compact) const noex
     }
     const float cell_w =
         is_compact ? kCompactPrivacyIndicatorCellWidthDip : kPrivacyIndicatorCellWidthDip;
+    const float cell_gap =
+        is_compact ? kCompactPrivacyIndicatorCellGapDip : kPrivacyIndicatorCellGapDip;
     return static_cast<float>(active_count) * cell_w +
-           static_cast<float>(active_count - 1) * kPrivacyIndicatorCellGapDip;
+           static_cast<float>(active_count - 1) * cell_gap;
 }
 
 StatusAreaStripView::ClockDateFormat StatusAreaStripView::ParseClockDateFormat(
@@ -618,6 +622,7 @@ void StatusAreaStripView::SetShowTouchKeyboardButton(bool show) noexcept {
     if (show_touch_keyboard_button_ == effective_show) {
         return;
     }
+    const float prev_base_w = GetBaseWidthWithoutPinnedTrayDip();
     const float prev_pref_w = GetPreferredWidthDip();
     show_touch_keyboard_button_ = effective_show;
     if (!show_touch_keyboard_button_) {
@@ -630,8 +635,10 @@ void StatusAreaStripView::SetShowTouchKeyboardButton(bool show) noexcept {
         }
     }
     RecalculateSlotRects();
+    const float new_base_w = GetBaseWidthWithoutPinnedTrayDip();
     const float new_pref_w = GetPreferredWidthDip();
-    if (std::abs(new_pref_w - prev_pref_w) > 0.5f && preferred_width_changed_cb_) {
+    if ((std::abs(new_base_w - prev_base_w) > 0.5f || std::abs(new_pref_w - prev_pref_w) > 0.5f) &&
+        preferred_width_changed_cb_) {
         preferred_width_changed_cb_();
     }
     Invalidate();
@@ -1095,6 +1102,7 @@ void StatusAreaStripView::SetSnapshotsForTesting(
 // ============================================================================
 
 void StatusAreaStripView::RefreshStatusSnapshots() {
+    const float prev_base_w = GetBaseWidthWithoutPinnedTrayDip();
     const float prev_pref_w = GetPreferredWidthDip();
     const auto prev_net_glyph = ResolveNetworkGlyph();
     const auto prev_vol_glyph = ResolveVolumeGlyph();
@@ -1120,7 +1128,9 @@ void StatusAreaStripView::RefreshStatusSnapshots() {
     RefreshClockText();
     RecalculateSlotRects();
 
-    if (std::abs(GetPreferredWidthDip() - prev_pref_w) > 0.5f && preferred_width_changed_cb_) {
+    if ((std::abs(GetBaseWidthWithoutPinnedTrayDip() - prev_base_w) > 0.5f ||
+         std::abs(GetPreferredWidthDip() - prev_pref_w) > 0.5f) &&
+        preferred_width_changed_cb_) {
         preferred_width_changed_cb_();
     }
 
@@ -1168,6 +1178,7 @@ bool StatusAreaStripView::RefreshImeState(bool notify_width_change) noexcept {
 
     const ImeSlotMode prev_mode = ime_slot_mode_;
     const bool prev_state = ime_is_chinese_;
+    const float prev_base_w = GetBaseWidthWithoutPinnedTrayDip();
     const float prev_pref_w = GetPreferredWidthDip();
 
     DWORD focus_tid = 0;
@@ -1280,7 +1291,8 @@ bool StatusAreaStripView::RefreshImeState(bool notify_width_change) noexcept {
         }
         RecalculateSlotRects();
         if (notify_width_change &&
-            std::abs(GetPreferredWidthDip() - prev_pref_w) > 0.5f &&
+            (std::abs(GetBaseWidthWithoutPinnedTrayDip() - prev_base_w) > 0.5f ||
+             std::abs(GetPreferredWidthDip() - prev_pref_w) > 0.5f) &&
             preferred_width_changed_cb_) {
             preferred_width_changed_cb_();
         }
@@ -1365,9 +1377,11 @@ StatusAreaStripView::ClockRefreshResult StatusAreaStripView::RefreshClockText(
         full_clock_tooltip_ = FormatClockTooltip(st, cur_lang);
 
         if (lang_or_format_changed) {
+            const float prev_base_w = GetBaseWidthWithoutPinnedTrayDip();
             const float prev_pref_w = GetPreferredWidthDip();
             RecomputeClockWidthDip();
-            if (std::abs(GetPreferredWidthDip() - prev_pref_w) > 0.5f) {
+            if (std::abs(GetBaseWidthWithoutPinnedTrayDip() - prev_base_w) > 0.5f ||
+                std::abs(GetPreferredWidthDip() - prev_pref_w) > 0.5f) {
                 RecalculateSlotRects();
                 res.width_changed = true;
                 if (notify_width_change && preferred_width_changed_cb_) {
@@ -1472,7 +1486,7 @@ size_t StatusAreaStripView::ComputeAvailableInlineSlotBudget() const noexcept {
 
 void StatusAreaStripView::SetMaxWidthBudgetDip(float max_width_dip) noexcept {
     const float clamped = (std::max)(0.0f, max_width_dip);
-    if (std::abs(clamped - max_width_budget_dip_) > 0.5f) {
+    if (std::abs(clamped - max_width_budget_dip_) > 0.01f) {
         max_width_budget_dip_ = clamped;
         RecalculateSlotRects();
     }
@@ -1527,16 +1541,11 @@ float StatusAreaStripView::GetPreferredWidthDip() const noexcept {
         return base_w;
     }
 
-    float pinned_tray_w = 0.0f;
     const size_t desired_slots =
         pinned_tray_entries_.size() + (external_tray_drag_active_ ? 1u : 0u);
     const size_t max_slots = ComputeAvailableInlineSlotBudget();
     const size_t tray_slots = (std::min)(desired_slots, max_slots);
-    if (tray_slots > 0) {
-        pinned_tray_w =
-            static_cast<float>(tray_slots) * kPinnedTrayCellWidthDip +
-            static_cast<float>(tray_slots - 1) * kPinnedTrayCellGapDip + kSlotGapDip;
-    }
+    const float pinned_tray_w = ComputePinnedTrayWidthForSlotsDip(tray_slots);
 
     return base_w + pinned_tray_w;
 }
@@ -1676,6 +1685,8 @@ void StatusAreaStripView::RecalculateSlotRects() noexcept {
     privacy_rects_dip_.fill({});
     const float priv_cell_w =
         is_compact ? kCompactPrivacyIndicatorCellWidthDip : kPrivacyIndicatorCellWidthDip;
+    const float priv_cell_gap =
+        is_compact ? kCompactPrivacyIndicatorCellGapDip : kPrivacyIndicatorCellGapDip;
     const std::array<os::PrivacyCapability, 3> kOrderRightToLeft = {
         os::PrivacyCapability::Microphone,
         os::PrivacyCapability::Camera,
@@ -1687,7 +1698,7 @@ void StatusAreaStripView::RecalculateSlotRects() noexcept {
             continue;
         }
         const float cell_right = any_privacy_placed
-                                     ? (std::max)(0.0f, tray_right - kPrivacyIndicatorCellGapDip)
+                                     ? (std::max)(0.0f, tray_right - priv_cell_gap)
                                      : tray_right;
         const float cell_left = (std::max)(0.0f, cell_right - priv_cell_w);
         privacy_rects_dip_[static_cast<size_t>(cap)] =
@@ -2533,8 +2544,9 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
 
     const RectF local = GetLocalBounds();
     const bool is_compact = is_half_hidden_mode_ || (local.Height() <= 30.0f);
-    // Full-height (48 DIP): 15.5 DIP; half-hidden compact (24 DIP): 13.5 DIP for vertical breathing room.
-    const float icon_font_size = is_compact ? kCompactStatusIconFontSizeDip : kStatusIconFontSizeDip;
+    // Keep status icons at 15.5 DIP in both full-height (48 DIP) and half-hidden (24 DIP) modes
+    // for consistent optical weight and smooth expand/collapse continuity.
+    constexpr float icon_font_size = kStatusIconFontSizeDip;
 
     auto draw_hover_plate = [&](const RectF& rc, HitZone zone, bool force_active = false) {
         if (rc.IsEmpty()) {
@@ -2732,7 +2744,7 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
                 icon_font_size);
         }
 
-        // 3. Win11-aligned Chinese / English Indicator ('中'/'英' @ 14.5f DIP, or 'ENG' @ 12.0f DIP)
+        // 3. Win11-aligned Chinese / English Indicator ('中'/'英' @ 15.0f DIP, or 'ENG' @ 12.5f DIP)
         if (!ime_rect_dip_.IsEmpty() && ime_slot_mode_ != ImeSlotMode::Hidden) {
             draw_hover_plate(ime_rect_dip_, HitZone::ImeIndicator);
             const bool is_eng_kbd = (ime_slot_mode_ == ImeSlotMode::EnglishKeyboard);
@@ -2740,7 +2752,7 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
                 is_eng_kbd ? L"ENG" : (ime_is_chinese_ ? L"中" : L"英");
             if (auto* ime_fmt = ctx.brushes->GetOrCreateTextFormat(
                     L"",
-                    is_eng_kbd ? 12.0f : 14.5f,
+                    is_eng_kbd ? kImeLangCodeFontSizeDip : kImeCharFontSizeDip,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_TEXT_ALIGNMENT_CENTER,

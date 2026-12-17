@@ -32,6 +32,7 @@ public:
 
     using HoverTooltipCallback = std::function<void(const TaskbarHoverTooltipTarget& target)>;
 
+    inline static constexpr float kHorizontalMarginDip = 6.0f;
     inline static constexpr float kStartButtonSizeDip = 40.0f;
     inline static constexpr float kStandardButtonWidthDip = 40.0f;
     inline static constexpr float kCompactButtonWidthDip = 36.0f;
@@ -73,6 +74,10 @@ public:
     // Updates the total width of the taskbar and the reserved right status area width
     // so centered alignment is computed relative to the taskbar while never overlapping the status area.
     void SetTaskbarLayoutMetrics(float total_taskbar_width_dip, float right_status_reserved_width_dip);
+
+    // Returns the horizontal width required to show Start + optional TaskView + all current
+    // app groups at standard 40 DIP button width without compacting or horizontal scrolling.
+    [[nodiscard]] float GetDesiredStandardWidthDip() const noexcept;
 
     // Updates the displayed application groups for this monitor.
     void UpdateGroups(std::vector<TaskbarAppGroup> groups);

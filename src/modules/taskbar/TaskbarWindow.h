@@ -201,6 +201,7 @@ private:
     void OnAutoHideEdgePollTick();
     void UpdateWindowBoundsForState(bool animate = true);
     [[nodiscard]] float ComputeStatusMaxWidthBudgetDip(float taskbar_width_dip) const noexcept;
+    bool SyncHorizontalStripBudgets();
     void StartOrStopFrameTimer();
     void OnFrameTimerTick();
 

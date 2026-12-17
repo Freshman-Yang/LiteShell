@@ -321,19 +321,32 @@ void AppButtonsStripView::Arrange(const RectF& final_rect_dip) {
     RecalculateButtonLayout();
 }
 
+float AppButtonsStripView::GetDesiredStandardWidthDip() const noexcept {
+    const size_t n = groups_.size();
+    const float system_buttons_w_dip = show_task_view_button_
+        ? (kStandardButtonWidthDip * 2.0f + kStandardButtonGapDip)
+        : kStandardButtonWidthDip;
+    const float app_width_dip = (n > 0)
+        ? (static_cast<float>(n) * kStandardButtonWidthDip +
+           static_cast<float>(n - 1) * kStandardButtonGapDip)
+        : 0.0f;
+    const float cluster_w_dip =
+        system_buttons_w_dip + ((n > 0) ? (kStandardButtonGapDip + app_width_dip) : 0.0f);
+    return cluster_w_dip + kHorizontalMarginDip * 2.0f;
+}
+
 void AppButtonsStripView::RecalculateButtonLayout() {
     const RectF local = GetLocalBounds();
     if (local.IsEmpty()) {
         return;
     }
 
-    constexpr float kHorizontalMarginDip = 6.0f;
     const float button_top_dip = (local.Height() - kButtonHeightDip) * 0.5f;
     const float available_width_dip = (std::max)(0.0f, local.Width() - kHorizontalMarginDip * 2.0f);
 
     const size_t n = groups_.size();
 
-    // First try standard button width (44 DIP)
+    // First try standard button width (40 DIP)
     slot_width_dip_ = kStandardButtonWidthDip;
     slot_gap_dip_ = kStandardButtonGapDip;
 
