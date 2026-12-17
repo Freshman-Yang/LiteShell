@@ -22,7 +22,7 @@
 </div>
 
 - **Shell Replacement**: Directly replaces `explorer.exe` with a unified desktop, taskbar, Start menu, file manager, Quick Settings, calendar/notifications, and virtual desktops.
-- **Platform**: Windows 11 24H2 or later (Client, Build 26100+), with native x64 and ARM64 builds.
+- **Platform**: Windows 11 24H2 or later (Client, Build 26100+; 26H2 recommended), with native x64 and ARM64 builds.
 - **Native Stack**: Built in C++20 with Direct2D / D3D11 / DirectComposition and zero external runtime dependencies—no WebView2, Electron, .NET, or VC++ Redistributable required.
 - **Memory Footprint**: ~**30–50 MB** private working set after login; loads modules on demand and trims lower as Windows reclaims idle memory.
 - **Built-in Tools**: Quick launcher, clipboard history, region snipping, screen recording, and text extractor.
@@ -74,7 +74,7 @@ Shortcuts can be customized in `%APPDATA%\LiteShell\config\hotkeys.toml`.
 
 ## Installation
 
-**Requirements**: Windows 11 24H2 or later (Build 26100+, x64 / ARM64).
+**Requirements**: Windows 11 24H2 or later (Build 26100+, 26H2 recommended; x64 / ARM64).
 
 1. Download `LiteShell-win-x64.zip` or `LiteShell-win-arm64.zip` from [Releases](https://github.com/Freshman-Yang/LiteShell/releases).
 2. Extract the entire archive to a regular folder.
@@ -113,7 +113,7 @@ Build outputs and ZIP packages are written to `out\packages\`.
 
 ## Disclaimer
 
-This software is primarily tested and verified on Windows 11 24H2+ (Germanium platform) and is provided "as is", without warranty of any kind. Replacing the Windows shell modifies system configuration and registry settings; use at your own risk.
+This software is primarily developed and verified on Windows 11 26H2. While Windows 11 24H2+ (Build 26100+) is supported, full compatibility on earlier releases is not guaranteed. It is provided "as is", without warranty of any kind. Replacing the Windows shell modifies system configuration and registry settings; use at your own risk.
 
 ## License
 

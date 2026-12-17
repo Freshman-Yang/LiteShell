@@ -22,7 +22,7 @@
 </div>
 
 - **运行方式**：原生替代 `explorer.exe`，一站式接管桌面、任务栏、开始菜单、文件管理器、快捷控制面板、日历通知与虚拟桌面。
-- **运行环境**：Windows 11 24H2 及以上客户端版（Build 26100+），原生支持 x64 与 ARM64。
+- **运行环境**：Windows 11 24H2 及以上客户端版（Build 26100+，推荐 26H2），原生支持 x64 与 ARM64。
 - **技术架构**：C++20 原生实现（Direct2D / D3D11 / DirectComposition），零外部运行时依赖，无需 WebView2、Electron、.NET 或 VC++ 运行库。
 - **内存占用**：开机登录后基础常驻约 **30–50 MB**（专用工作集）；按需加载功能模块，空闲时随系统回收进一步降低。
 - **内置工具**：集成快捷启动器、剪贴板历史、区域截图、屏幕录制与文字提取工具。
@@ -74,7 +74,7 @@
 
 ## 安装部署
 
-**系统要求**：Windows 11 24H2 及以上（Build 26100+，x64 / ARM64）。
+**系统要求**：Windows 11 24H2 及以上（Build 26100+，推荐 26H2；x64 / ARM64）。
 
 1. 前往 [Releases](https://github.com/Freshman-Yang/LiteShell/releases) 下载对应架构的 `LiteShell-win-x64.zip` 或 `LiteShell-win-arm64.zip`。
 2. 将压缩包**完整解压**至常规文件夹。
@@ -113,7 +113,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Package.ps1
 
 ## 免责声明
 
-本软件主要在 Windows 11 24H2+（Germanium 平台）测试验证，按“现状”提供，不作任何明示或暗示的担保。替换系统 Shell 涉及系统注册表及策略修改，请自行评估并承担使用风险。
+本软件主要在 Windows 11 26H2 开发与验证，虽支持 24H2 及以上（Build 26100+），但不保证在早期版本上完全兼容；按“现状”提供，不作任何明示或暗示的担保。替换系统 Shell 涉及系统注册表及策略修改，请自行评估并承担使用风险。
 
 ## 开源协议
 
