@@ -1185,7 +1185,7 @@ public:
         SetColorPickerInputsVisible(false);
         ReleaseColorPickerGradientCaches();
         owner_->prompt_modal_error_.clear();
-        owner_->active_modal_ = kind;
+        owner_->SetActiveModal(kind);
         ArrangeHotspotEditInputs();
         LayoutColorPickerInputs();
         if (prompt_edit_ != nullptr) {
@@ -1220,7 +1220,7 @@ public:
             return;
         }
         owner_->color_picker_target_ = target;
-        owner_->active_modal_ = OverlayModalKind::ColorPicker;
+        owner_->SetActiveModal(OverlayModalKind::ColorPicker);
         ArrangeHotspotEditInputs();
 
         picker_initial_color_ = ColorRgba{initial_color.r, initial_color.g, initial_color.b, 1.0f};
@@ -1254,7 +1254,7 @@ public:
         ah_start_drag_offset_dip_ = 0.0f;
         ah_end_drag_offset_dip_ = 0.0f;
         ah_wheel_accum_ = 0.0f;
-        owner_->active_modal_ = OverlayModalKind::None;
+        owner_->SetActiveModal(OverlayModalKind::None);
         owner_->ClearWifiSecretModalState();
         ArrangeHotspotEditInputs();
         RequestFocus();
@@ -1276,7 +1276,7 @@ public:
         ah_focused_col_ = 0;
         hovered_ = {};
         pressed_ = {};
-        owner_->active_modal_ = OverlayModalKind::WuActiveHoursPicker;
+        owner_->SetActiveModal(OverlayModalKind::WuActiveHoursPicker);
         ArrangeHotspotEditInputs();
         RequestFocus();
         Invalidate();
@@ -1300,7 +1300,7 @@ public:
         const ColorRgba chosen = picker_current_color_;
         SetColorPickerInputsVisible(false);
         ReleaseColorPickerGradientCaches();
-        owner_->active_modal_ = OverlayModalKind::None;
+        owner_->SetActiveModal(OverlayModalKind::None);
         ArrangeHotspotEditInputs();
         RequestFocus();
         owner_->ApplyColorPickerResult(target, chosen);
@@ -1736,7 +1736,8 @@ public:
                 local,
                 TrZhEn(L"卸载 LiteShell", L"Uninstall LiteShell"),
                 core::FluentIconGlyph::Delete);
-            const RectF body_rc{18.0f, kHeaderHeightDip + 2.0f, local.Width() - 18.0f, local.Height() - 14.0f};
+            PaintModalFooterBand(ctx, local, radius, is_dark);
+            const RectF body_rc{24.0f, kHeaderHeightDip + 8.0f, local.Width() - 24.0f, local.Height()};
             PaintUninstallCardBody(ctx, body_rc, is_dark);
         } else {
             const RectF& dirty = ctx.clip_rect_dip;
@@ -2628,6 +2629,82 @@ public:
             event.handled = true;
             return;
         }
+        const bool is_standalone_uninstall = (owner_->mode_ == DialogMode::StandaloneUninstall);
+        const bool is_confirm_overlay =
+            (owner_->mode_ == DialogMode::FullSettings && IsConfirmModalKind(owner_->active_modal_));
+        const bool alt_or_ctrl =
+            ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Alt) ||
+            ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl);
+        if ((is_standalone_uninstall || is_confirm_overlay) && !alt_or_ctrl) {
+            const bool has_toggle = is_standalone_uninstall ||
+                (owner_->active_modal_ == OverlayModalKind::UninstallConfirm);
+            const int total_slots = has_toggle ? 3 : 2;
+            auto repaint_modal = [&]() {
+                if (is_standalone_uninstall) {
+                    Invalidate();
+                } else {
+                    const RectF card_rc = GetModalCardRect(GetLocalBounds()).Inflate(6.0f, 6.0f);
+                    if (!card_rc.IsEmpty()) {
+                        InvalidateLocalRect(card_rc);
+                    }
+                }
+            };
+
+            if (event.virtual_key == VK_TAB) {
+                const bool shift = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+                modal_focus_slot_ = (modal_focus_slot_ + (shift ? -1 : 1) + total_slots) % total_slots;
+                repaint_modal();
+                event.handled = true;
+                return;
+            }
+            if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+                if (modal_focus_slot_ == 2) {
+                    modal_focus_slot_ = (event.virtual_key == VK_LEFT) ? 0 : 1;
+                } else {
+                    modal_focus_slot_ = (modal_focus_slot_ == 0) ? 1 : 0;
+                }
+                repaint_modal();
+                event.handled = true;
+                return;
+            }
+            if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
+                if (has_toggle) {
+                    if (modal_focus_slot_ == 2) {
+                        modal_focus_slot_ = IsSafeDefaultCancelModal(owner_->active_modal_, owner_->mode_) ? 1 : 0;
+                    } else {
+                        modal_focus_slot_ = 2;
+                    }
+                } else {
+                    modal_focus_slot_ = (modal_focus_slot_ == 0) ? 1 : 0;
+                }
+                repaint_modal();
+                event.handled = true;
+                return;
+            }
+            if (event.virtual_key == VK_SPACE) {
+                if (has_toggle && modal_focus_slot_ == 2) {
+                    ActivateHitTarget({HitTarget::Zone::ModalKeepConfigToggle, 0, 0});
+                } else if (modal_focus_slot_ == 0) {
+                    ActivateHitTarget({HitTarget::Zone::ModalConfirmBtn, 0, 0});
+                } else {
+                    ActivateHitTarget({HitTarget::Zone::ModalCancelBtn, 0, 0});
+                }
+                event.handled = true;
+                return;
+            }
+            if (event.virtual_key == VK_RETURN) {
+                if (modal_focus_slot_ == 0) {
+                    ActivateHitTarget({HitTarget::Zone::ModalConfirmBtn, 0, 0});
+                } else if (modal_focus_slot_ == 1) {
+                    ActivateHitTarget({HitTarget::Zone::ModalCancelBtn, 0, 0});
+                } else {
+                    const int def_slot = IsSafeDefaultCancelModal(owner_->active_modal_, owner_->mode_) ? 1 : 0;
+                    ActivateHitTarget({def_slot == 0 ? HitTarget::Zone::ModalConfirmBtn : HitTarget::Zone::ModalCancelBtn, 0, 0});
+                }
+                event.handled = true;
+                return;
+            }
+        }
         if (event.virtual_key == VK_ESCAPE) {
             if (owner_->mode_ == DialogMode::FullSettings &&
                 owner_->active_modal_ != OverlayModalKind::None) {
@@ -2661,6 +2738,52 @@ public:
             }
             event.handled = true;
         }
+    }
+
+    [[nodiscard]] static bool IsConfirmModalKind(OverlayModalKind kind) noexcept {
+        switch (kind) {
+            case OverlayModalKind::UninstallConfirm:
+            case OverlayModalKind::ResolutionRevertConfirm:
+            case OverlayModalKind::ExitLiteShellConfirm:
+            case OverlayModalKind::RestoreDefaultsConfirm:
+            case OverlayModalKind::UpdateDeployConfirm:
+            case OverlayModalKind::WuUninstallConfirm:
+            case OverlayModalKind::WuRebootConfirm:
+            case OverlayModalKind::WuShutdownConfirm:
+            case OverlayModalKind::VpnDeleteConfirm:
+            case OverlayModalKind::NetResetStackConfirm:
+            case OverlayModalKind::NetResetFullConfirm:
+            case OverlayModalKind::NetRebootConfirm:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    [[nodiscard]] static bool IsSafeDefaultCancelModal(OverlayModalKind kind, DialogMode mode) noexcept {
+        if (mode == DialogMode::StandaloneUninstall) {
+            return true;
+        }
+        switch (kind) {
+            case OverlayModalKind::UninstallConfirm:
+            case OverlayModalKind::ResolutionRevertConfirm:
+            case OverlayModalKind::ExitLiteShellConfirm:
+            case OverlayModalKind::RestoreDefaultsConfirm:
+            case OverlayModalKind::WuUninstallConfirm:
+            case OverlayModalKind::VpnDeleteConfirm:
+            case OverlayModalKind::NetResetFullConfirm:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    void ResetModalFocus() noexcept {
+        if (owner_ == nullptr) {
+            modal_focus_slot_ = 1;
+            return;
+        }
+        modal_focus_slot_ = IsSafeDefaultCancelModal(owner_->active_modal_, owner_->mode_) ? 1 : 0;
     }
 
 private:
@@ -4066,8 +4189,8 @@ private:
              owner_->active_modal_ == OverlayModalKind::ProxyPacPrompt ||
              owner_->active_modal_ == OverlayModalKind::ProductKeyPrompt)) {
             const RectF card = GetModalCardRect(local);
-            const RectF inner{card.left + 18.0f, card.top + 46.0f, card.right - 18.0f, card.bottom - 16.0f};
-            prompt_edit_->SetBounds(RectF::FromXYWH(inner.left, inner.top + 54.0f, inner.Width(), 34.0f));
+            const RectF inner{card.left + 24.0f, card.top + 60.0f, card.right - 24.0f, card.bottom};
+            prompt_edit_->SetBounds(RectF::FromXYWH(inner.left, inner.top + 48.0f, inner.Width(), 34.0f));
         }
     }
 
@@ -4288,6 +4411,8 @@ private:
         return out;
     }
 
+    static constexpr float kModalFooterHeightDip = 68.0f;
+
     [[nodiscard]] RectF GetModalCardRect(const RectF& local) const noexcept {
         if (owner_ && owner_->active_modal_ == OverlayModalKind::ColorPicker) {
             return ComputeColorPickerLayout(local).card_rc;
@@ -4295,30 +4420,20 @@ private:
         if (owner_ && owner_->active_modal_ == OverlayModalKind::WuActiveHoursPicker) {
             return ComputeActiveHoursPickerLayout(local).card_rc;
         }
-        float w = (std::min)(416.0f, local.Width() - 32.0f);
-        float h = 168.0f;
+        float w = (std::min)(432.0f, local.Width() - 32.0f);
+        float h = 216.0f;
         if (owner_) {
             if (owner_->active_modal_ == OverlayModalKind::WifiPasswordQr) {
                 w = (std::min)(384.0f, local.Width() - 32.0f);
                 h = (std::min)(392.0f, local.Height() - 28.0f);
             } else if (owner_->active_modal_ == OverlayModalKind::UninstallConfirm) {
-                h = 196.0f;
-            } else if (owner_->active_modal_ == OverlayModalKind::ExitLiteShellConfirm ||
-                       owner_->active_modal_ == OverlayModalKind::UpdateDeployConfirm ||
-                       owner_->active_modal_ == OverlayModalKind::WuUninstallConfirm ||
-                       owner_->active_modal_ == OverlayModalKind::WuRebootConfirm ||
-                       owner_->active_modal_ == OverlayModalKind::WuShutdownConfirm ||
-                       owner_->active_modal_ == OverlayModalKind::VpnDeleteConfirm ||
-                       owner_->active_modal_ == OverlayModalKind::NetResetStackConfirm ||
-                       owner_->active_modal_ == OverlayModalKind::NetResetFullConfirm ||
-                       owner_->active_modal_ == OverlayModalKind::NetRebootConfirm) {
-                h = 184.0f;
+                h = 248.0f;
             } else if (owner_->active_modal_ == OverlayModalKind::RenamePcPrompt ||
                        owner_->active_modal_ == OverlayModalKind::ProxyEditPrompt ||
                        owner_->active_modal_ == OverlayModalKind::ProxyBypassPrompt ||
                        owner_->active_modal_ == OverlayModalKind::ProxyPacPrompt ||
                        owner_->active_modal_ == OverlayModalKind::ProductKeyPrompt) {
-                h = 236.0f;
+                h = 268.0f;
             }
         }
         return RectF::FromXYWH(
@@ -4331,16 +4446,24 @@ private:
     struct SimpleConfirmLayout {
         RectF cancel_btn_rc{};
         RectF confirm_btn_rc{};
+        float footer_top_y = 0.0f;
     };
 
     [[nodiscard]] static SimpleConfirmLayout ComputeSimpleConfirmLayout(const RectF& body_rc) noexcept {
         SimpleConfirmLayout out{};
-        const float btn_h = 32.0f;
-        const float btn_w = 118.0f;
-        const float btn_y = body_rc.bottom - btn_h;
-        out.confirm_btn_rc = RectF::FromXYWH(body_rc.right - btn_w, btn_y, btn_w, btn_h);
+        constexpr float kBtnH = 32.0f;
+        constexpr float kGap = 10.0f;
+        const float footer_top = body_rc.bottom - kModalFooterHeightDip;
+        const float btn_y = footer_top + (kModalFooterHeightDip - kBtnH) * 0.5f;
+        const float each_w = std::floor((std::max)(80.0f, body_rc.Width() - kGap) * 0.5f);
+        // Windows 11 ContentDialog left-to-right order: [Action (left), Cancel (right)]
+        out.confirm_btn_rc = RectF::FromXYWH(body_rc.left, btn_y, each_w, kBtnH);
         out.cancel_btn_rc = RectF::FromXYWH(
-            out.confirm_btn_rc.left - 10.0f - 96.0f, btn_y, 96.0f, btn_h);
+            body_rc.left + each_w + kGap,
+            btn_y,
+            (std::max)(40.0f, body_rc.Width() - each_w - kGap),
+            kBtnH);
+        out.footer_top_y = footer_top;
         return out;
     }
 
@@ -4364,19 +4487,18 @@ private:
         RectF toggle_pill_rc{};
         RectF cancel_btn_rc{};
         RectF confirm_btn_rc{};
+        float footer_top_y = 0.0f;
     };
 
     [[nodiscard]] static UninstallBodyLayout ComputeUninstallBodyLayout(const RectF& body_rc) noexcept {
         UninstallBodyLayout out{};
-        const float btn_h = 32.0f;
-        const float btn_w = 118.0f;
-        const float btn_y = body_rc.bottom - btn_h;
-        out.confirm_btn_rc = RectF::FromXYWH(body_rc.right - btn_w, btn_y, btn_w, btn_h);
-        out.cancel_btn_rc = RectF::FromXYWH(
-            out.confirm_btn_rc.left - 10.0f - 88.0f, btn_y, 88.0f, btn_h);
+        const auto btns = ComputeSimpleConfirmLayout(body_rc);
+        out.confirm_btn_rc = btns.confirm_btn_rc;
+        out.cancel_btn_rc = btns.cancel_btn_rc;
+        out.footer_top_y = btns.footer_top_y;
 
         const float tog_h = 38.0f;
-        const float tog_y = btn_y - 12.0f - tog_h;
+        const float tog_y = btns.footer_top_y - 16.0f - tog_h;
         out.toggle_row_rc = RectF::FromXYWH(body_rc.left, tog_y, body_rc.Width(), tog_h);
         out.toggle_pill_rc = RectF::FromXYWH(
             out.toggle_row_rc.right - 48.0f,
@@ -8441,7 +8563,7 @@ private:
             reboot_btn.accent = true;
             reboot_btn.on_click = [this](const RectI&) {
                 if (owner_) {
-                    owner_->active_modal_ = OverlayModalKind::WuRebootConfirm;
+                    owner_->SetActiveModal(OverlayModalKind::WuRebootConfirm);
                     RequestFocus();
                     Invalidate();
                 }
@@ -8453,7 +8575,7 @@ private:
             shut_btn.icon = core::FluentIconGlyph::PowerButton;
             shut_btn.on_click = [this](const RectI&) {
                 if (owner_) {
-                    owner_->active_modal_ = OverlayModalKind::WuShutdownConfirm;
+                    owner_->SetActiveModal(OverlayModalKind::WuShutdownConfirm);
                     RequestFocus();
                     Invalidate();
                 }
@@ -9038,7 +9160,7 @@ private:
                         uninst_btn.on_click = [this, item = kb](const RectI&) {
                             if (owner_) {
                                 owner_->wu_pending_uninstall_item_ = item;
-                                owner_->active_modal_ = OverlayModalKind::WuUninstallConfirm;
+                                owner_->SetActiveModal(OverlayModalKind::WuUninstallConfirm);
                                 RequestFocus();
                                 Invalidate();
                             }
@@ -12409,7 +12531,7 @@ private:
                         if (!owner_) return;
                         owner_->vpn_pending_delete_name_ = name_copy;
                         owner_->vpn_pending_delete_pbk_ = pbk_copy;
-                        owner_->active_modal_ = OverlayModalKind::VpnDeleteConfirm;
+                        owner_->SetActiveModal(OverlayModalKind::VpnDeleteConfirm);
                         ArrangeHotspotEditInputs();
                         RequestFocus();
                         Invalidate();
@@ -12602,7 +12724,7 @@ private:
                 reset_btn.enabled = !owner_->net_reset_busy_;
                 reset_btn.on_click = [this](const RectI&) {
                     if (!owner_) return;
-                    owner_->active_modal_ = OverlayModalKind::NetResetStackConfirm;
+                    owner_->SetActiveModal(OverlayModalKind::NetResetStackConfirm);
                     ArrangeHotspotEditInputs();
                     RequestFocus();
                     Invalidate();
@@ -12626,7 +12748,7 @@ private:
                 reset_btn.enabled = !owner_->net_reset_busy_;
                 reset_btn.on_click = [this](const RectI&) {
                     if (!owner_) return;
-                    owner_->active_modal_ = OverlayModalKind::NetResetFullConfirm;
+                    owner_->SetActiveModal(OverlayModalKind::NetResetFullConfirm);
                     ArrangeHotspotEditInputs();
                     RequestFocus();
                     Invalidate();
@@ -13352,7 +13474,7 @@ private:
                         deploy_btn.on_click = [this](const RectI&) {
                             if (owner_) {
                                 SetColorPickerInputsVisible(false);
-                                owner_->active_modal_ = OverlayModalKind::UpdateDeployConfirm;
+                                owner_->SetActiveModal(OverlayModalKind::UpdateDeployConfirm);
                                 Invalidate();
                             }
                         };
@@ -13571,7 +13693,7 @@ private:
             exit_btn.on_click = [this](const RectI&) {
                 if (owner_) {
                     SetColorPickerInputsVisible(false);
-                    owner_->active_modal_ = OverlayModalKind::ExitLiteShellConfirm;
+                    owner_->SetActiveModal(OverlayModalKind::ExitLiteShellConfirm);
                     Invalidate();
                 }
             };
@@ -13595,7 +13717,7 @@ private:
             reset_btn.on_click = [this](const RectI&) {
                 if (owner_) {
                     SetColorPickerInputsVisible(false);
-                    owner_->active_modal_ = OverlayModalKind::RestoreDefaultsConfirm;
+                    owner_->SetActiveModal(OverlayModalKind::RestoreDefaultsConfirm);
                     Invalidate();
                 }
             };
@@ -13618,7 +13740,7 @@ private:
                 if (owner_) {
                     SetColorPickerInputsVisible(false);
                     owner_->keep_user_config_ = false;
-                    owner_->active_modal_ = OverlayModalKind::UninstallConfirm;
+                    owner_->SetActiveModal(OverlayModalKind::UninstallConfirm);
                     Invalidate();
                 }
             };
@@ -15915,7 +16037,7 @@ private:
         }
 
         if (owner_->mode_ == DialogMode::StandaloneUninstall) {
-            const RectF body_rc{18.0f, kHeaderHeightDip + 2.0f, local.Width() - 18.0f, local.Height() - 14.0f};
+            const RectF body_rc{24.0f, kHeaderHeightDip + 8.0f, local.Width() - 24.0f, local.Height()};
             const auto ul = ComputeUninstallBodyLayout(body_rc);
             if (ul.confirm_btn_rc.Contains(pt)) {
                 return {HitTarget::Zone::ModalConfirmBtn, 0, 0};
@@ -15981,23 +16103,12 @@ private:
             if (!card_rc.Contains(pt)) {
                 return {HitTarget::Zone::ModalBackdrop, 0, 0};
             }
-            const RectF inner{
-                card_rc.left + 18.0f,
-                card_rc.top + 44.0f,
-                card_rc.right - 18.0f,
-                card_rc.bottom - 16.0f};
-            if (owner_->active_modal_ == OverlayModalKind::UninstallConfirm) {
-                const auto ul = ComputeUninstallBodyLayout(inner);
-                if (ul.confirm_btn_rc.Contains(pt)) {
-                    return {HitTarget::Zone::ModalConfirmBtn, 0, 0};
-                }
-                if (ul.cancel_btn_rc.Contains(pt)) {
-                    return {HitTarget::Zone::ModalCancelBtn, 0, 0};
-                }
-                if (ul.toggle_row_rc.Contains(pt)) {
-                    return {HitTarget::Zone::ModalKeepConfigToggle, 0, 0};
-                }
-            } else if (owner_->active_modal_ == OverlayModalKind::WifiPasswordQr) {
+            if (owner_->active_modal_ == OverlayModalKind::WifiPasswordQr) {
+                const RectF inner{
+                    card_rc.left + 18.0f,
+                    card_rc.top + 44.0f,
+                    card_rc.right - 18.0f,
+                    card_rc.bottom - 16.0f};
                 const auto ql = ComputeWifiQrLayout(inner);
                 const bool can_copy = !owner_->wifi_secret_loading_ &&
                     !owner_->wifi_secret_result_.password.empty();
@@ -16007,8 +16118,21 @@ private:
                 if (ql.close_btn_rc.Contains(pt)) {
                     return {HitTarget::Zone::ModalCancelBtn, 0, 0};
                 }
+            } else if (owner_->active_modal_ == OverlayModalKind::UninstallConfirm) {
+                const RectF content_rc{card_rc.left + 24.0f, card_rc.top + 60.0f, card_rc.right - 24.0f, card_rc.bottom};
+                const auto ul = ComputeUninstallBodyLayout(content_rc);
+                if (ul.confirm_btn_rc.Contains(pt)) {
+                    return {HitTarget::Zone::ModalConfirmBtn, 0, 0};
+                }
+                if (ul.cancel_btn_rc.Contains(pt)) {
+                    return {HitTarget::Zone::ModalCancelBtn, 0, 0};
+                }
+                if (ul.toggle_row_rc.Contains(pt)) {
+                    return {HitTarget::Zone::ModalKeepConfigToggle, 0, 0};
+                }
             } else {
-                const auto sl = ComputeSimpleConfirmLayout(inner);
+                const RectF content_rc{card_rc.left + 24.0f, card_rc.top + 60.0f, card_rc.right - 24.0f, card_rc.bottom};
+                const auto sl = ComputeSimpleConfirmLayout(content_rc);
                 if (sl.confirm_btn_rc.Contains(pt)) {
                     return {HitTarget::Zone::ModalConfirmBtn, 0, 0};
                 }
@@ -16305,10 +16429,11 @@ private:
 
             case HitTarget::Zone::ModalKeepConfigToggle:
                 owner_->keep_user_config_ = !owner_->keep_user_config_;
+                modal_focus_slot_ = 2;
                 if (owner_->mode_ == DialogMode::StandaloneUninstall) {
                     Invalidate();
                 } else {
-                    const RectF card_rc = GetModalCardRect(GetLocalBounds()).Inflate(4.0f, 4.0f);
+                    const RectF card_rc = GetModalCardRect(GetLocalBounds()).Inflate(6.0f, 6.0f);
                     if (!card_rc.IsEmpty()) {
                         InvalidateLocalRect(card_rc);
                     }
@@ -18759,6 +18884,267 @@ private:
         ctx.dc->PopAxisAlignedClip();
     }
 
+    enum class ModalBtnStyle : uint8_t {
+        Secondary = 0,
+        Primary,
+        Danger,
+    };
+
+    [[nodiscard]] static ColorRgba AdjustModalColorBrightness(const ColorRgba& c, float delta) noexcept {
+        return ColorRgba{
+            std::clamp(c.r + delta, 0.0f, 1.0f),
+            std::clamp(c.g + delta, 0.0f, 1.0f),
+            std::clamp(c.b + delta, 0.0f, 1.0f),
+            c.a,
+        };
+    }
+
+    [[nodiscard]] static ColorRgba ResolveModalHighContrastFg(const ColorRgba& bg) noexcept {
+        const float lum = 0.2126f * bg.r + 0.7152f * bg.g + 0.0722f * bg.b;
+        return (lum > 0.60f) ? ColorRgba{0.08f, 0.08f, 0.08f, 1.0f}
+                             : ColorRgba{1.0f, 1.0f, 1.0f, 1.0f};
+    }
+
+    static void DrawModalFocusRing(
+        const ui::PaintContext& ctx,
+        const RectF& target_rc,
+        float target_radius_dip,
+        bool is_dark) {
+        if (!ctx.IsValid() || target_rc.IsEmpty()) {
+            return;
+        }
+        const ColorRgba outer_col = is_dark
+            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.94f}
+            : ColorRgba{0.08f, 0.08f, 0.08f, 0.88f};
+        const ColorRgba inner_col = is_dark
+            ? ColorRgba{0.0f, 0.0f, 0.0f, 0.78f}
+            : ColorRgba{1.0f, 1.0f, 1.0f, 0.94f};
+        constexpr float kInnerOutset = 1.25f;
+        constexpr float kOuterOutset = 2.75f;
+
+        if (auto* inner_b = ctx.brushes->GetOrCreateSolidBrush(inner_col)) {
+            const float r = target_radius_dip + kInnerOutset;
+            ctx.dc->DrawRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(
+                        target_rc.left - kInnerOutset,
+                        target_rc.top - kInnerOutset,
+                        target_rc.right + kInnerOutset,
+                        target_rc.bottom + kInnerOutset),
+                    r,
+                    r),
+                inner_b,
+                1.25f);
+        }
+        if (auto* outer_b = ctx.brushes->GetOrCreateSolidBrush(outer_col)) {
+            const float r = target_radius_dip + kOuterOutset;
+            ctx.dc->DrawRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(
+                        target_rc.left - kOuterOutset,
+                        target_rc.top - kOuterOutset,
+                        target_rc.right + kOuterOutset,
+                        target_rc.bottom + kOuterOutset),
+                    r,
+                    r),
+                outer_b,
+                2.0f);
+        }
+    }
+
+    static void PaintModalFooterBand(
+        const ui::PaintContext& ctx,
+        const RectF& card_rc,
+        float corner_radius_dip,
+        bool is_dark) {
+        if (!ctx.IsValid() || card_rc.Height() <= kModalFooterHeightDip + 8.0f) {
+            return;
+        }
+        const float footer_top = card_rc.bottom - kModalFooterHeightDip;
+        const D2D1_RECT_F band_rc = D2D1::RectF(
+            card_rc.left + 1.0f,
+            footer_top,
+            card_rc.right - 1.0f,
+            card_rc.bottom - 1.0f);
+        const ColorRgba footer_bg = is_dark
+            ? ColorRgba{0.0f, 0.0f, 0.0f, 0.22f}
+            : ColorRgba{0.0f, 0.0f, 0.0f, 0.036f};
+
+        if (auto* fbr = ctx.brushes->GetOrCreateSolidBrush(footer_bg)) {
+            const float r = std::clamp(corner_radius_dip - 1.0f, 0.0f, kModalFooterHeightDip * 0.5f);
+            Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+            ctx.dc->GetFactory(&factory);
+            Microsoft::WRL::ComPtr<ID2D1PathGeometry> geo;
+            Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+            if (r > 0.5f && factory && SUCCEEDED(factory->CreatePathGeometry(&geo)) && geo &&
+                SUCCEEDED(geo->Open(&sink)) && sink) {
+                sink->BeginFigure(D2D1::Point2F(band_rc.left, band_rc.top), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(band_rc.right, band_rc.top));
+                sink->AddLine(D2D1::Point2F(band_rc.right, band_rc.bottom - r));
+                sink->AddArc(D2D1::ArcSegment(
+                    D2D1::Point2F(band_rc.right - r, band_rc.bottom),
+                    D2D1::SizeF(r, r),
+                    0.0f,
+                    D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    D2D1_ARC_SIZE_SMALL));
+                sink->AddLine(D2D1::Point2F(band_rc.left + r, band_rc.bottom));
+                sink->AddArc(D2D1::ArcSegment(
+                    D2D1::Point2F(band_rc.left, band_rc.bottom - r),
+                    D2D1::SizeF(r, r),
+                    0.0f,
+                    D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    D2D1_ARC_SIZE_SMALL));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                if (SUCCEEDED(sink->Close())) {
+                    ctx.dc->FillGeometry(geo.Get(), fbr);
+                }
+            } else {
+                ctx.dc->FillRectangle(band_rc, fbr);
+            }
+        }
+
+        if (auto* sep_br = ctx.brushes->GetBrush(core::ThemeBrushRole::BorderSubtle)) {
+            ctx.dc->DrawLine(
+                D2D1::Point2F(band_rc.left, footer_top + 0.5f),
+                D2D1::Point2F(band_rc.right, footer_top + 0.5f),
+                sep_br,
+                1.0f);
+        }
+    }
+
+    void PaintModalActionButton(
+        const ui::PaintContext& ctx,
+        std::wstring_view label,
+        ModalBtnStyle style,
+        const RectF& rc,
+        bool hovered,
+        bool pressed,
+        bool focused,
+        bool is_dark) const {
+        constexpr float kBtnRadius = 4.0f;
+        const ColorRgba accent_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Accent);
+        const ColorRgba danger_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Danger);
+        const ColorRgba txt_primary = ctx.brushes->GetBrushColor(core::ThemeBrushRole::TextPrimary);
+
+        ColorRgba fill_col{};
+        ColorRgba text_col = txt_primary;
+        std::optional<ColorRgba> stroke_col;
+        std::optional<ColorRgba> bevel_line_col;
+
+        if (style == ModalBtnStyle::Primary) {
+            fill_col = accent_col;
+            if (pressed) {
+                fill_col = AdjustModalColorBrightness(fill_col, is_dark ? -0.10f : -0.09f);
+            } else if (hovered) {
+                fill_col = AdjustModalColorBrightness(fill_col, is_dark ? -0.04f : 0.04f);
+            }
+            text_col = ResolveModalHighContrastFg(fill_col);
+            if (pressed) {
+                text_col = text_col.WithAlpha(0.78f);
+            }
+            stroke_col = is_dark
+                ? ColorRgba{1.0f, 1.0f, 1.0f, 0.10f}
+                : ColorRgba{0.0f, 0.0f, 0.0f, 0.08f};
+            bevel_line_col = ColorRgba{0.0f, 0.0f, 0.0f, is_dark ? 0.24f : 0.22f};
+        } else if (style == ModalBtnStyle::Danger) {
+            if (hovered || pressed) {
+                fill_col = pressed ? AdjustModalColorBrightness(danger_col, -0.11f) : danger_col;
+                text_col = pressed ? ColorRgba{1.0f, 1.0f, 1.0f, 0.82f}
+                                   : ColorRgba{1.0f, 1.0f, 1.0f, 1.0f};
+                stroke_col = ColorRgba{1.0f, 1.0f, 1.0f, 0.10f};
+            } else {
+                if (is_dark) {
+                    fill_col = ColorRgba{1.0f, 1.0f, 1.0f, 0.062f};
+                    stroke_col = ColorRgba{1.0f, 1.0f, 1.0f, 0.095f};
+                    bevel_line_col = ColorRgba{1.0f, 1.0f, 1.0f, 0.12f};
+                } else {
+                    fill_col = ColorRgba{1.0f, 1.0f, 1.0f, 0.72f};
+                    stroke_col = ColorRgba{0.0f, 0.0f, 0.0f, 0.09f};
+                    bevel_line_col = ColorRgba{0.0f, 0.0f, 0.0f, 0.14f};
+                }
+                text_col = is_dark ? AdjustModalColorBrightness(danger_col, 0.14f) : danger_col;
+            }
+        } else {
+            if (is_dark) {
+                const float alpha = pressed ? 0.036f : (hovered ? 0.092f : 0.062f);
+                fill_col = ColorRgba{1.0f, 1.0f, 1.0f, alpha};
+                stroke_col = ColorRgba{1.0f, 1.0f, 1.0f, hovered ? 0.15f : 0.095f};
+                if (!pressed) {
+                    bevel_line_col = ColorRgba{1.0f, 1.0f, 1.0f, 0.12f};
+                }
+            } else {
+                const float alpha = pressed ? 0.44f : (hovered ? 0.90f : 0.72f);
+                fill_col = ColorRgba{1.0f, 1.0f, 1.0f, alpha};
+                stroke_col = ColorRgba{0.0f, 0.0f, 0.0f, hovered ? 0.14f : 0.09f};
+                if (!pressed) {
+                    bevel_line_col = ColorRgba{0.0f, 0.0f, 0.0f, 0.14f};
+                }
+            }
+            text_col = pressed ? txt_primary.WithAlpha(0.75f) : txt_primary;
+        }
+
+        FillRoundedRectZeroCurve(ctx, D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom), kBtnRadius, fill_col);
+        if (stroke_col.has_value()) {
+            if (auto* st_b = ctx.brushes->GetOrCreateSolidBrush(*stroke_col)) {
+                ctx.dc->DrawRoundedRectangle(
+                    D2D1::RoundedRect(
+                        D2D1::RectF(rc.left + 0.5f, rc.top + 0.5f, rc.right - 0.5f, rc.bottom - 0.5f),
+                        kBtnRadius - 0.5f,
+                        kBtnRadius - 0.5f),
+                    st_b,
+                    1.0f);
+            }
+        }
+        if (bevel_line_col.has_value()) {
+            if (auto* bv_b = ctx.brushes->GetOrCreateSolidBrush(*bevel_line_col)) {
+                const bool is_neutral_dark_bevel = is_dark && (style != ModalBtnStyle::Primary);
+                const float edge_y = is_neutral_dark_bevel
+                    ? (rc.top + 0.5f)
+                    : (rc.bottom - 0.5f);
+                ctx.dc->DrawLine(
+                    D2D1::Point2F(rc.left + kBtnRadius, edge_y),
+                    D2D1::Point2F(rc.right - kBtnRadius, edge_y),
+                    bv_b,
+                    1.0f);
+            }
+        }
+        if (focused) {
+            DrawModalFocusRing(ctx, rc, kBtnRadius, is_dark);
+        }
+
+        const bool is_strong = (style != ModalBtnStyle::Secondary);
+        if (auto layout = ctx.brushes->CreateTextLayout(
+                label,
+                is_strong ? core::TextFormatRole::BodyStrong : core::TextFormatRole::Body,
+                (std::max)(24.0f, rc.Width() - 12.0f),
+                rc.Height(),
+                true)) {
+            (void)layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            (void)layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            (void)layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if (auto* fg_b = ctx.brushes->GetOrCreateSolidBrush(text_col)) {
+                ctx.dc->DrawTextLayout(
+                    D2D1::Point2F(rc.left + 6.0f, rc.top + (pressed ? 0.5f : 0.0f)),
+                    layout.Get(),
+                    fg_b,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+        }
+    }
+
+    void ApplyModalBodyLineSpacing(IDWriteTextLayout* layout) const noexcept {
+        if (layout == nullptr) {
+            return;
+        }
+        float base_size = 14.0f;
+        if (owner_ != nullptr && owner_->ctx_.themeManager != nullptr) {
+            base_size = std::clamp(owner_->ctx_.themeManager->GetResolvedTheme().base_font_size_dip, 10.0f, 32.0f);
+        }
+        const float line_h = std::round(base_size * 1.43f);
+        const float baseline = std::round(line_h * 0.78f);
+        (void)layout->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_h, baseline);
+    }
+
     void PaintUninstallCardBody(
         const ui::PaintContext& ctx,
         const RectF& body_rc,
@@ -18772,10 +19158,13 @@ private:
                 desc,
                 core::TextFormatRole::Body,
                 body_rc.Width(),
-                (std::max)(36.0f, ul.toggle_row_rc.top - body_rc.top - 6.0f),
+                (std::max)(36.0f, ul.toggle_row_rc.top - body_rc.top - 8.0f),
                 false)) {
-            dlayout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextSecondary)) {
+            (void)dlayout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            ApplyModalBodyLineSpacing(dlayout.Get());
+            const ColorRgba body_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::TextPrimary)
+                .WithAlpha(is_dark ? 0.90f : 0.86f);
+            if (auto* fg = ctx.brushes->GetOrCreateSolidBrush(body_col)) {
                 ctx.dc->DrawTextLayout(D2D1::Point2F(body_rc.left, body_rc.top), dlayout.Get(), fg);
             }
         }
@@ -18784,17 +19173,17 @@ private:
         const ColorRgba row_bg = is_dark
             ? ColorRgba{1.0f, 1.0f, 1.0f, 0.055f}
             : ColorRgba{0.0f, 0.0f, 0.0f, 0.04f};
-        if (auto* rbr = ctx.brushes->GetOrCreateSolidBrush(row_bg)) {
-            ctx.dc->FillRoundedRectangle(
-                D2D1::RoundedRect(
-                    D2D1::RectF(
-                        ul.toggle_row_rc.left,
-                        ul.toggle_row_rc.top,
-                        ul.toggle_row_rc.right,
-                        ul.toggle_row_rc.bottom),
-                    6.0f,
-                    6.0f),
-                rbr);
+        FillRoundedRectZeroCurve(
+            ctx,
+            D2D1::RectF(
+                ul.toggle_row_rc.left,
+                ul.toggle_row_rc.top,
+                ul.toggle_row_rc.right,
+                ul.toggle_row_rc.bottom),
+            6.0f,
+            row_bg);
+        if (modal_focus_slot_ == 2) {
+            DrawModalFocusRing(ctx, ul.toggle_row_rc, 6.0f, is_dark);
         }
 
         const std::wstring_view keep_lbl = TrZhEn(
@@ -18822,26 +19211,24 @@ private:
             hovered_.zone == HitTarget::Zone::ModalKeepConfigToggle,
             is_dark);
 
-        InlineActionBtn cancel_b{};
-        cancel_b.label = std::wstring(Tr(StringId::RunDialogCancel));
-        PaintInlineButton(
+        PaintModalActionButton(
             ctx,
-            cancel_b,
-            ul.cancel_btn_rc,
-            hovered_.zone == HitTarget::Zone::ModalCancelBtn,
-            pressed_.zone == HitTarget::Zone::ModalCancelBtn,
-            is_dark);
-
-        InlineActionBtn confirm_b{};
-        confirm_b.label = std::wstring(TrZhEn(L"确认卸载", L"Uninstall"));
-        confirm_b.icon = core::FluentIconGlyph::Delete;
-        confirm_b.danger = true;
-        PaintInlineButton(
-            ctx,
-            confirm_b,
+            TrZhEn(L"确认卸载", L"Uninstall"),
+            ModalBtnStyle::Danger,
             ul.confirm_btn_rc,
             hovered_.zone == HitTarget::Zone::ModalConfirmBtn,
             pressed_.zone == HitTarget::Zone::ModalConfirmBtn,
+            modal_focus_slot_ == 0,
+            is_dark);
+
+        PaintModalActionButton(
+            ctx,
+            Tr(StringId::RunDialogCancel),
+            ModalBtnStyle::Primary,
+            ul.cancel_btn_rc,
+            hovered_.zone == HitTarget::Zone::ModalCancelBtn,
+            pressed_.zone == HitTarget::Zone::ModalCancelBtn,
+            modal_focus_slot_ == 1,
             is_dark);
     }
 
@@ -18851,7 +19238,7 @@ private:
         std::wstring_view desc_text,
         std::wstring_view cancel_label,
         std::wstring_view confirm_label,
-        core::FluentIconGlyph confirm_icon,
+        core::FluentIconGlyph /*confirm_icon*/,
         bool is_dark) const {
         const auto sl = ComputeSimpleConfirmLayout(body_rc);
 
@@ -18859,7 +19246,7 @@ private:
                 desc_text,
                 core::TextFormatRole::Caption,
                 body_rc.Width(),
-                46.0f,
+                44.0f,
                 false)) {
             dlayout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
             dlayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
@@ -18881,33 +19268,31 @@ private:
                         is_dark ? ColorRgba::FromBytes(255, 138, 128, 255)
                                 : ColorRgba::FromBytes(196, 43, 28, 255))) {
                     ctx.dc->DrawTextLayout(
-                        D2D1::Point2F(body_rc.left + 2.0f, body_rc.top + 94.0f),
+                        D2D1::Point2F(body_rc.left + 2.0f, body_rc.top + 88.0f),
                         err_layout.Get(),
                         err_br);
                 }
             }
         }
 
-        InlineActionBtn cancel_b{};
-        cancel_b.label.assign(cancel_label);
-        PaintInlineButton(
+        PaintModalActionButton(
             ctx,
-            cancel_b,
-            sl.cancel_btn_rc,
-            hovered_.zone == HitTarget::Zone::ModalCancelBtn,
-            pressed_.zone == HitTarget::Zone::ModalCancelBtn,
-            is_dark);
-
-        InlineActionBtn confirm_b{};
-        confirm_b.label.assign(confirm_label);
-        confirm_b.icon = confirm_icon;
-        confirm_b.accent = true;
-        PaintInlineButton(
-            ctx,
-            confirm_b,
+            confirm_label,
+            ModalBtnStyle::Primary,
             sl.confirm_btn_rc,
             hovered_.zone == HitTarget::Zone::ModalConfirmBtn,
             pressed_.zone == HitTarget::Zone::ModalConfirmBtn,
+            false,
+            is_dark);
+
+        PaintModalActionButton(
+            ctx,
+            cancel_label,
+            ModalBtnStyle::Secondary,
+            sl.cancel_btn_rc,
+            hovered_.zone == HitTarget::Zone::ModalCancelBtn,
+            pressed_.zone == HitTarget::Zone::ModalCancelBtn,
+            false,
             is_dark);
     }
 
@@ -18917,9 +19302,8 @@ private:
         std::wstring_view desc_text,
         std::wstring_view cancel_label,
         std::wstring_view confirm_label,
-        core::FluentIconGlyph confirm_icon,
-        bool confirm_danger,
-        bool confirm_accent,
+        ModalBtnStyle confirm_style,
+        ModalBtnStyle cancel_style,
         bool is_dark) const {
         const auto sl = ComputeSimpleConfirmLayout(body_rc);
 
@@ -18927,35 +19311,35 @@ private:
                 desc_text,
                 core::TextFormatRole::Body,
                 body_rc.Width(),
-                (std::max)(36.0f, sl.confirm_btn_rc.top - body_rc.top - 8.0f),
+                (std::max)(36.0f, sl.footer_top_y - body_rc.top - 12.0f),
                 false)) {
-            dlayout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextSecondary)) {
+            (void)dlayout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            ApplyModalBodyLineSpacing(dlayout.Get());
+            const ColorRgba body_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::TextPrimary)
+                .WithAlpha(is_dark ? 0.90f : 0.86f);
+            if (auto* fg = ctx.brushes->GetOrCreateSolidBrush(body_col)) {
                 ctx.dc->DrawTextLayout(D2D1::Point2F(body_rc.left, body_rc.top), dlayout.Get(), fg);
             }
         }
 
-        InlineActionBtn cancel_b{};
-        cancel_b.label.assign(cancel_label);
-        PaintInlineButton(
+        PaintModalActionButton(
             ctx,
-            cancel_b,
-            sl.cancel_btn_rc,
-            hovered_.zone == HitTarget::Zone::ModalCancelBtn,
-            pressed_.zone == HitTarget::Zone::ModalCancelBtn,
-            is_dark);
-
-        InlineActionBtn confirm_b{};
-        confirm_b.label.assign(confirm_label);
-        confirm_b.icon = confirm_icon;
-        confirm_b.danger = confirm_danger;
-        confirm_b.accent = confirm_accent;
-        PaintInlineButton(
-            ctx,
-            confirm_b,
+            confirm_label,
+            confirm_style,
             sl.confirm_btn_rc,
             hovered_.zone == HitTarget::Zone::ModalConfirmBtn,
             pressed_.zone == HitTarget::Zone::ModalConfirmBtn,
+            modal_focus_slot_ == 0,
+            is_dark);
+
+        PaintModalActionButton(
+            ctx,
+            cancel_label,
+            cancel_style,
+            sl.cancel_btn_rc,
+            hovered_.zone == HitTarget::Zone::ModalCancelBtn,
+            pressed_.zone == HitTarget::Zone::ModalCancelBtn,
+            modal_focus_slot_ == 1,
             is_dark);
     }
 
@@ -19421,30 +19805,59 @@ private:
         }
 
         const RectF card = GetModalCardRect(local);
+        const bool is_wifi_qr = (owner_->active_modal_ == OverlayModalKind::WifiPasswordQr);
         const ColorRgba card_bg = is_dark
-            ? ColorRgba{0.16f, 0.16f, 0.18f, 0.98f}
-            : ColorRgba{0.98f, 0.98f, 0.99f, 0.98f};
+            ? ColorRgba{0.155f, 0.158f, 0.175f, 0.99f}
+            : ColorRgba{0.985f, 0.985f, 0.992f, 0.99f};
         const D2D1_ROUNDED_RECT crr = D2D1::RoundedRect(
             D2D1::RectF(card.left, card.top, card.right, card.bottom), 8.0f, 8.0f);
         if (auto* cbr = ctx.brushes->GetOrCreateSolidBrush(card_bg)) {
             ctx.dc->FillRoundedRectangle(crr, cbr);
         }
+        if (!is_wifi_qr) {
+            PaintModalFooterBand(ctx, card, 8.0f, is_dark);
+        }
+        if (auto* bdr = ctx.brushes->GetBrush(core::ThemeBrushRole::BorderSubtle)) {
+            ctx.dc->DrawRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(card.left + 0.5f, card.top + 0.5f, card.right - 0.5f, card.bottom - 0.5f),
+                    7.5f,
+                    7.5f),
+                bdr,
+                1.0f);
+        }
 
         std::wstring_view hdr_text;
+        core::FluentIconGlyph hdr_glyph = core::FluentIconGlyph::None;
+        core::ThemeBrushRole hdr_glyph_role = is_dark
+            ? core::ThemeBrushRole::AccentTextFill
+            : core::ThemeBrushRole::Accent;
+
         if (owner_->active_modal_ == OverlayModalKind::ResolutionRevertConfirm) {
             hdr_text = TrZhEn(L"保留这些显示设置吗？", L"Keep these display settings?");
+            hdr_glyph = core::FluentIconGlyph::Warning;
+            hdr_glyph_role = core::ThemeBrushRole::Warning;
         } else if (owner_->active_modal_ == OverlayModalKind::ExitLiteShellConfirm) {
             hdr_text = TrZhEn(L"确认退出 LiteShell？", L"Exit LiteShell?");
+            hdr_glyph = core::FluentIconGlyph::SignOut;
+            hdr_glyph_role = core::ThemeBrushRole::Warning;
         } else if (owner_->active_modal_ == OverlayModalKind::RestoreDefaultsConfirm) {
             hdr_text = TrZhEn(L"确认恢复默认配置？", L"Restore default settings?");
+            hdr_glyph = core::FluentIconGlyph::Warning;
+            hdr_glyph_role = core::ThemeBrushRole::Warning;
         } else if (owner_->active_modal_ == OverlayModalKind::UpdateDeployConfirm) {
             hdr_text = TrZhEn(L"确认更新 LiteShell？", L"Install LiteShell update?");
+            hdr_glyph = core::FluentIconGlyph::WindowsUpdate;
         } else if (owner_->active_modal_ == OverlayModalKind::WuUninstallConfirm) {
             hdr_text = TrZhEn(L"确认卸载此 Windows 更新？", L"Uninstall this Windows update?");
+            hdr_glyph = core::FluentIconGlyph::Delete;
+            hdr_glyph_role = core::ThemeBrushRole::Danger;
         } else if (owner_->active_modal_ == OverlayModalKind::WuRebootConfirm) {
             hdr_text = TrZhEn(L"立即更新并重启电脑？", L"Update and restart now?");
+            hdr_glyph = core::FluentIconGlyph::Restart;
         } else if (owner_->active_modal_ == OverlayModalKind::WuShutdownConfirm) {
             hdr_text = TrZhEn(L"立即更新并关闭电脑？", L"Update and shut down now?");
+            hdr_glyph = core::FluentIconGlyph::PowerButton;
         } else if (owner_->active_modal_ == OverlayModalKind::RenamePcPrompt) {
             hdr_text = TrZhEn(L"重命名此电脑", L"Rename your PC");
         } else if (owner_->active_modal_ == OverlayModalKind::ProxyEditPrompt) {
@@ -19455,12 +19868,19 @@ private:
             hdr_text = TrZhEn(L"设置自动配置脚本 (PAC)", L"Set up PAC script");
         } else if (owner_->active_modal_ == OverlayModalKind::VpnDeleteConfirm) {
             hdr_text = TrZhEn(L"删除 VPN 连接？", L"Delete VPN connection?");
+            hdr_glyph = core::FluentIconGlyph::Delete;
+            hdr_glyph_role = core::ThemeBrushRole::Danger;
         } else if (owner_->active_modal_ == OverlayModalKind::NetResetStackConfirm) {
             hdr_text = TrZhEn(L"重置网络协议栈？", L"Reset network stack?");
+            hdr_glyph = core::FluentIconGlyph::Warning;
+            hdr_glyph_role = core::ThemeBrushRole::Warning;
         } else if (owner_->active_modal_ == OverlayModalKind::NetResetFullConfirm) {
             hdr_text = TrZhEn(L"确认重置网络？", L"Reset network settings?");
+            hdr_glyph = core::FluentIconGlyph::Warning;
+            hdr_glyph_role = core::ThemeBrushRole::Danger;
         } else if (owner_->active_modal_ == OverlayModalKind::NetRebootConfirm) {
             hdr_text = TrZhEn(L"网络重置已完成", L"Network reset complete");
+            hdr_glyph = core::FluentIconGlyph::Restart;
         } else if (owner_->active_modal_ == OverlayModalKind::ProductKeyPrompt) {
             hdr_text = TrZhEn(L"更改 Windows 产品密钥", L"Change Windows product key");
         } else if (owner_->active_modal_ == OverlayModalKind::WifiPasswordQr) {
@@ -19471,18 +19891,38 @@ private:
                        : TrZhEn(L"WLAN 密码与二维码", L"WLAN password & QR code"));
         } else {
             hdr_text = TrZhEn(L"确认卸载 LiteShell？", L"Uninstall LiteShell?");
+            hdr_glyph = core::FluentIconGlyph::Delete;
+            hdr_glyph_role = core::ThemeBrushRole::Danger;
         }
 
-        if (auto hlayout = ctx.brushes->CreateTextLayout(
-                hdr_text, core::TextFormatRole::Subtitle, card.Width() - 36.0f, 26.0f, true)) {
-            if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
-                ctx.dc->DrawTextLayout(D2D1::Point2F(card.left + 18.0f, card.top + 14.0f), hlayout.Get(), fg);
+        if (is_wifi_qr) {
+            if (auto hlayout = ctx.brushes->CreateTextLayout(
+                    hdr_text, core::TextFormatRole::Subtitle, card.Width() - 36.0f, 26.0f, true)) {
+                if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
+                    ctx.dc->DrawTextLayout(D2D1::Point2F(card.left + 18.0f, card.top + 14.0f), hlayout.Get(), fg);
+                }
+            }
+        } else {
+            const float hdr_top = card.top + 22.0f;
+            float title_x = card.left + 24.0f;
+            if (hdr_glyph != core::FluentIconGlyph::None) {
+                const RectF icon_rc = RectF::FromXYWH(title_x, hdr_top + 3.0f, 22.0f, 22.0f);
+                ctx.brushes->DrawIconGlyph(ctx.dc, hdr_glyph, icon_rc, hdr_glyph_role, 20.0f);
+                title_x += 32.0f;
+            }
+            const float title_w = (std::max)(80.0f, card.right - 24.0f - title_x);
+            if (auto hlayout = ctx.brushes->CreateTextLayout(
+                    hdr_text, core::TextFormatRole::Title, title_w, 30.0f, true)) {
+                if (auto* fg = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
+                    ctx.dc->DrawTextLayout(D2D1::Point2F(title_x, hdr_top), hlayout.Get(), fg);
+                }
             }
         }
 
         const RectF inner{card.left + 18.0f, card.top + 44.0f, card.right - 18.0f, card.bottom - 16.0f};
+        const RectF content_rc{card.left + 24.0f, card.top + 60.0f, card.right - 24.0f, card.bottom};
         if (owner_->active_modal_ == OverlayModalKind::UninstallConfirm) {
-            PaintUninstallCardBody(ctx, inner, is_dark);
+            PaintUninstallCardBody(ctx, content_rc, is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::ResolutionRevertConfirm) {
             const int32_t sec = (std::max)(1, owner_->resolution_revert_seconds_);
             const std::wstring desc = I18n::IsEnglish()
@@ -19494,74 +19934,68 @@ private:
                       sec));
             PaintSimpleConfirmBody(
                 ctx,
-                inner,
+                content_rc,
                 desc,
                 TrZhEn(L"还原设置", L"Revert"),
                 TrZhEn(L"保留更改", L"Keep changes"),
-                core::FluentIconGlyph::CheckMark,
-                false,
-                true,
+                ModalBtnStyle::Secondary,
+                ModalBtnStyle::Primary,
                 is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::RenamePcPrompt) {
-            const RectF prompt_inner{card.left + 18.0f, card.top + 46.0f, card.right - 18.0f, card.bottom - 16.0f};
             const std::wstring_view desc = TrZhEn(
                 L"输入新的设备名称（最多 15 个字符，仅支持英文字母、数字和连字符 -），重启后生效。",
                 L"Enter a new name (up to 15 characters: letters, numbers, and hyphens). Takes effect after restart.");
             PaintTextPromptBody(
                 ctx,
-                prompt_inner,
+                content_rc,
                 desc,
                 Tr(StringId::RunDialogCancel),
                 TrZhEn(L"确定", L"Rename"),
                 core::FluentIconGlyph::CheckMark,
                 is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::ProxyEditPrompt) {
-            const RectF prompt_inner{card.left + 18.0f, card.top + 46.0f, card.right - 18.0f, card.bottom - 16.0f};
             const std::wstring_view desc = TrZhEn(
                 L"输入代理服务器地址与端口（例如 127.0.0.1:7890）。",
                 L"Enter proxy host and port (e.g. 127.0.0.1:7890).");
             PaintTextPromptBody(
                 ctx,
-                prompt_inner,
+                content_rc,
                 desc,
                 Tr(StringId::RunDialogCancel),
                 TrZhEn(L"保存", L"Save"),
                 core::FluentIconGlyph::CheckMark,
                 is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::ProxyBypassPrompt) {
-            const RectF prompt_inner{card.left + 18.0f, card.top + 46.0f, card.right - 18.0f, card.bottom - 16.0f};
             const std::wstring_view desc = TrZhEn(
                 L"输入不使用代理的地址，多个条目用分号 ; 分隔（例如 *.local;10.*）。",
                 L"Enter addresses to bypass, separated by semicolons (e.g. *.local;10.*).");
             PaintTextPromptBody(
                 ctx,
-                prompt_inner,
+                content_rc,
                 desc,
                 Tr(StringId::RunDialogCancel),
                 TrZhEn(L"保存", L"Save"),
                 core::FluentIconGlyph::CheckMark,
                 is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::ProxyPacPrompt) {
-            const RectF prompt_inner{card.left + 18.0f, card.top + 46.0f, card.right - 18.0f, card.bottom - 16.0f};
             const std::wstring_view desc = TrZhEn(
                 L"输入 PAC 脚本地址（http://、https:// 或 file://），留空则清除。",
                 L"Enter a PAC script URL (http://, https://, or file://). Leave empty to clear.");
             PaintTextPromptBody(
                 ctx,
-                prompt_inner,
+                content_rc,
                 desc,
                 Tr(StringId::RunDialogCancel),
                 TrZhEn(L"保存", L"Save"),
                 core::FluentIconGlyph::CheckMark,
                 is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::ProductKeyPrompt) {
-            const RectF prompt_inner{card.left + 18.0f, card.top + 46.0f, card.right - 18.0f, card.bottom - 16.0f};
             const std::wstring_view desc = TrZhEn(
                 L"输入 25 位 Windows 产品密钥（XXXXX-XXXXX-XXXXX-XXXXX-XXXXX），点击安装后将通过管理员权限应用。",
                 L"Enter a 25-character Windows product key (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX). Requires administrator permission.");
             PaintTextPromptBody(
                 ctx,
-                prompt_inner,
+                content_rc,
                 desc,
                 Tr(StringId::RunDialogCancel),
                 TrZhEn(L"安装密钥", L"Install"),
@@ -19723,13 +20157,12 @@ private:
                 L"Exit LiteShell and restore the default Windows desktop and taskbar. Your installation and settings stay intact, with a shortcut on the desktop to switch back.");
             PaintSimpleConfirmBody(
                 ctx,
-                inner,
+                content_rc,
                 desc,
                 Tr(StringId::RunDialogCancel),
                 TrZhEn(L"确认退出", L"Exit"),
-                core::FluentIconGlyph::SignOut,
-                true,
-                false,
+                ModalBtnStyle::Secondary,
+                ModalBtnStyle::Primary,
                 is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::RestoreDefaultsConfirm) {
             const std::wstring_view desc = TrZhEn(
@@ -19737,13 +20170,12 @@ private:
                 L"Reset general and appearance settings to defaults while keeping your wallpaper and pinned items?");
             PaintSimpleConfirmBody(
                 ctx,
-                inner,
+                content_rc,
                 desc,
                 Tr(StringId::RunDialogCancel),
                 TrZhEn(L"确认恢复", L"Restore"),
-                core::FluentIconGlyph::History,
-                true,
-                false,
+                ModalBtnStyle::Danger,
+                ModalBtnStyle::Primary,
                 is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::UpdateDeployConfirm) {
             const std::wstring tgt_w = os::FileSystemUtils::Utf8ToWide(
@@ -19757,13 +20189,12 @@ private:
                       tgt_w));
             PaintSimpleConfirmBody(
                 ctx,
-                inner,
+                content_rc,
                 desc,
                 Tr(StringId::RunDialogCancel),
                 TrZhEn(L"立即更新", L"Install now"),
-                core::FluentIconGlyph::CheckMark,
-                false,
-                true,
+                ModalBtnStyle::Primary,
+                ModalBtnStyle::Secondary,
                 is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::WuUninstallConfirm) {
             const auto& kb = owner_->wu_pending_uninstall_item_;
@@ -19779,13 +20210,12 @@ private:
                       target_lbl));
             PaintSimpleConfirmBody(
                 ctx,
-                inner,
+                content_rc,
                 desc,
                 Tr(StringId::RunDialogCancel),
                 TrZhEn(L"确认卸载", L"Uninstall"),
-                core::FluentIconGlyph::Delete,
-                true,
-                false,
+                ModalBtnStyle::Danger,
+                ModalBtnStyle::Primary,
                 is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::WuRebootConfirm) {
             const std::wstring_view desc = TrZhEn(
@@ -19793,13 +20223,12 @@ private:
                 L"Windows will apply pending updates and restart. Please save your work first.");
             PaintSimpleConfirmBody(
                 ctx,
-                inner,
+                content_rc,
                 desc,
                 Tr(StringId::RunDialogCancel),
                 TrZhEn(L"更新并重启", L"Update & restart"),
-                core::FluentIconGlyph::Restart,
-                false,
-                true,
+                ModalBtnStyle::Primary,
+                ModalBtnStyle::Secondary,
                 is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::WuShutdownConfirm) {
             const std::wstring_view desc = TrZhEn(
@@ -19807,13 +20236,12 @@ private:
                 L"Windows will apply pending updates and shut down. Please save your work first.");
             PaintSimpleConfirmBody(
                 ctx,
-                inner,
+                content_rc,
                 desc,
                 Tr(StringId::RunDialogCancel),
                 TrZhEn(L"更新并关机", L"Update & shut down"),
-                core::FluentIconGlyph::PowerButton,
-                false,
-                true,
+                ModalBtnStyle::Primary,
+                ModalBtnStyle::Secondary,
                 is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::VpnDeleteConfirm) {
             const std::wstring desc = I18n::IsEnglish()
@@ -19821,13 +20249,12 @@ private:
                 : ZhUiStr(std::format(L"确认删除 VPN 连接“{}”？", owner_->vpn_pending_delete_name_));
             PaintSimpleConfirmBody(
                 ctx,
-                inner,
+                content_rc,
                 desc,
                 Tr(StringId::RunDialogCancel),
                 TrZhEn(L"删除", L"Delete"),
-                core::FluentIconGlyph::Delete,
-                true,
-                false,
+                ModalBtnStyle::Danger,
+                ModalBtnStyle::Primary,
                 is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::NetResetStackConfirm) {
             const std::wstring_view desc = TrZhEn(
@@ -19835,13 +20262,12 @@ private:
                 L"Resets Winsock and TCP/IP stack without removing adapters or saved Wi-Fi. A restart is recommended.");
             PaintSimpleConfirmBody(
                 ctx,
-                inner,
+                content_rc,
                 desc,
                 Tr(StringId::RunDialogCancel),
                 TrZhEn(L"立即重置", L"Reset now"),
-                core::FluentIconGlyph::ShieldAdmin,
-                false,
-                true,
+                ModalBtnStyle::Primary,
+                ModalBtnStyle::Secondary,
                 is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::NetResetFullConfirm) {
             const std::wstring_view desc = TrZhEn(
@@ -19849,13 +20275,12 @@ private:
                 L"Cleans up and reinstalls all network adapters and resets custom IP/DNS settings. A restart is required.");
             PaintSimpleConfirmBody(
                 ctx,
-                inner,
+                content_rc,
                 desc,
                 Tr(StringId::RunDialogCancel),
                 TrZhEn(L"立即重置", L"Reset now"),
-                core::FluentIconGlyph::ShieldAdmin,
-                true,
-                false,
+                ModalBtnStyle::Danger,
+                ModalBtnStyle::Primary,
                 is_dark);
         } else if (owner_->active_modal_ == OverlayModalKind::NetRebootConfirm) {
             const std::wstring_view desc = TrZhEn(
@@ -19863,13 +20288,12 @@ private:
                 L"Network reset has been queued. Save your work and restart your PC to finish reinstalling adapters.");
             PaintSimpleConfirmBody(
                 ctx,
-                inner,
+                content_rc,
                 desc,
                 TrZhEn(L"稍后重启", L"Restart later"),
                 TrZhEn(L"立即重启", L"Restart now"),
-                core::FluentIconGlyph::Restart,
-                false,
-                true,
+                ModalBtnStyle::Primary,
+                ModalBtnStyle::Secondary,
                 is_dark);
         }
     }
@@ -20020,6 +20444,10 @@ private:
     float ah_start_drag_offset_dip_ = 0.0f;
     float ah_end_drag_offset_dip_ = 0.0f;
     float ah_wheel_accum_ = 0.0f;
+
+    // Keyboard focus slot for confirmation overlay modals & StandaloneUninstall
+    // (explicitly reset by SetActiveModal / OpenInternal; never mutated during paint)
+    int modal_focus_slot_ = 1;
 
     HitTarget hovered_{};
     HitTarget pressed_{};
@@ -20298,7 +20726,7 @@ void SettingsDialogWindow::Shutdown() noexcept {
     is_opening_ = false;
     is_dragging_window_ = false;
     browse_modal_open_ = false;
-    active_modal_ = OverlayModalKind::None;
+    SetActiveModal(OverlayModalKind::None);
     inline_toast_kind_ = InlineToastKind::None;
     inline_toast_message_.clear();
     ReleaseAboutWallpaperPreview(false);
@@ -20316,6 +20744,16 @@ void SettingsDialogWindow::Shutdown() noexcept {
     DestroyWindowIcons();
 }
 
+void SettingsDialogWindow::SetActiveModal(OverlayModalKind kind) noexcept {
+    active_modal_ = kind;
+    if (root_widget_) {
+        root_widget_->ResetModalFocus();
+        if (SettingsRootWidget::IsConfirmModalKind(kind)) {
+            root_widget_->RequestFocus();
+        }
+    }
+}
+
 void SettingsDialogWindow::ShowSettings(
     HMONITOR preferred_monitor,
     std::optional<NavTab> target_tab,
@@ -20329,10 +20767,11 @@ void SettingsDialogWindow::ShowUninstallConfirm(HMONITOR preferred_monitor) {
             RevertPendingResolutionChange();
         }
         keep_user_config_ = false;
-        active_modal_ = OverlayModalKind::UninstallConfirm;
+        SetActiveModal(OverlayModalKind::UninstallConfirm);
         if (root_widget_) {
             root_widget_->SetColorPickerInputsVisible(false);
             root_widget_->ArrangeHotspotEditInputs();
+            root_widget_->RequestFocus();
             root_widget_->Invalidate();
         }
         if (surface_.IsValid()) {
@@ -20396,14 +20835,14 @@ bool SettingsDialogWindow::OpenInternal(
     }
     if (mode_ == DialogMode::StandaloneUninstall) {
         keep_user_config_ = false;
-        active_modal_ = OverlayModalKind::None;
+        SetActiveModal(OverlayModalKind::None);
         if (root_widget_) {
             root_widget_->SetColorPickerInputsVisible(false);
         }
     } else if (mode_changed || tab_changed ||
                (has_target_tab && active_modal_ != OverlayModalKind::None &&
                 active_modal_ != OverlayModalKind::ResolutionRevertConfirm)) {
-        active_modal_ = OverlayModalKind::None;
+        SetActiveModal(OverlayModalKind::None);
         if (root_widget_) {
             root_widget_->SetColorPickerInputsVisible(false);
             if (mode_changed || tab_changed) {
@@ -20637,7 +21076,9 @@ bool SettingsDialogWindow::OpenInternal(
             if (mode_changed || tab_changed) {
                 root_widget_->ResetScroll();
             }
+            root_widget_->ResetModalFocus();
             root_widget_->RebuildRows();
+            root_widget_->RequestFocus();
         }
         zero_redirection_surface();
         surface_.Invalidate();
@@ -20709,7 +21150,7 @@ void SettingsDialogWindow::HideDialog(bool notify_bus) {
     is_window_maximized_ = false;
     tracking_nc_mouse_leave_ = false;
     nc_max_btn_pressed_ = false;
-    active_modal_ = OverlayModalKind::None;
+    SetActiveModal(OverlayModalKind::None);
     inline_toast_kind_ = InlineToastKind::None;
     inline_toast_message_.clear();
     ReleaseAboutWallpaperPreview(false);
@@ -22746,9 +23187,9 @@ void SettingsDialogWindow::RequestDisableVolumeEncryption(
                   L"确定要关闭「{}」的设备加密吗？需要管理员权限，后台解密可能需要几分钟时间。",
                   drive_label));
         req.buttons.push_back(ui::MessageDialogButton{
-            2, std::wstring(TrZhEn(L"取消", L"Cancel")), ui::MessageDialogButtonStyle::Secondary});
-        req.buttons.push_back(ui::MessageDialogButton{
             1, std::wstring(TrZhEn(L"关闭加密", L"Turn off")), ui::MessageDialogButtonStyle::Danger});
+        req.buttons.push_back(ui::MessageDialogButton{
+            2, std::wstring(TrZhEn(L"取消", L"Cancel")), ui::MessageDialogButtonStyle::Primary});
         req.default_button_id = 2;
         req.cancel_button_id = 2;
 
@@ -22926,9 +23367,10 @@ void SettingsDialogWindow::ArmDisplayRevertConfirmation(
     revert_display_devmode_ = prev_dm;
     has_pending_resolution_revert_ = true;
     resolution_revert_seconds_ = kResolutionRevertTimeoutSeconds;
-    active_modal_ = OverlayModalKind::ResolutionRevertConfirm;
+    SetActiveModal(OverlayModalKind::ResolutionRevertConfirm);
     if (root_widget_) {
         root_widget_->SetColorPickerInputsVisible(false);
+        root_widget_->RequestFocus();
     }
 
     user_dragged_position_ = false;
@@ -23040,7 +23482,7 @@ void SettingsDialogWindow::ConfirmPendingResolutionChange() {
     has_pending_resolution_revert_ = false;
     revert_display_device_.clear();
     if (active_modal_ == OverlayModalKind::ResolutionRevertConfirm) {
-        active_modal_ = OverlayModalKind::None;
+        SetActiveModal(OverlayModalKind::None);
     }
     if (root_widget_) {
         root_widget_->Invalidate();
@@ -23075,7 +23517,7 @@ void SettingsDialogWindow::RevertPendingResolutionChange() {
     }
 
     if (active_modal_ == OverlayModalKind::ResolutionRevertConfirm) {
-        active_modal_ = OverlayModalKind::None;
+        SetActiveModal(OverlayModalKind::None);
     }
 
     if (is_visible_ && IsValid()) {
@@ -24760,7 +25202,7 @@ void SettingsDialogWindow::RequestWifiProfilePasswordModal(const std::wstring& p
     if (root_widget_) {
         root_widget_->SetColorPickerInputsVisible(false);
     }
-    active_modal_ = OverlayModalKind::WifiPasswordQr;
+    SetActiveModal(OverlayModalKind::WifiPasswordQr);
     if (root_widget_) {
         root_widget_->ArrangeHotspotEditInputs();
         root_widget_->Invalidate();
@@ -24782,7 +25224,7 @@ void SettingsDialogWindow::RequestWifiProfilePasswordModal(const std::wstring& p
                 wifi_secret_loading_ = false;
                 if (!res.ok) {
                     const bool cancelled = res.uac_cancelled;
-                    active_modal_ = OverlayModalKind::None;
+                    SetActiveModal(OverlayModalKind::None);
                     ClearWifiSecretModalState();
                     if (!cancelled) {
                         ShowToastWarning(std::wstring(TrZhEn(
@@ -25677,7 +26119,7 @@ void SettingsDialogWindow::ExecuteConfirmedNetResetFull() {
             net_reset_busy_ = false;
             if (ok) {
                 if (is_visible_ && mode_ == DialogMode::FullSettings && root_widget_) {
-                    active_modal_ = OverlayModalKind::NetRebootConfirm;
+                    SetActiveModal(OverlayModalKind::NetRebootConfirm);
                     root_widget_->SetColorPickerInputsVisible(false);
                     root_widget_->ArrangeHotspotEditInputs();
                     root_widget_->RebuildRows();
@@ -25969,7 +26411,7 @@ void SettingsDialogWindow::ExportDiagnosticBundleWithToast() {
 }
 
 void SettingsDialogWindow::ExecuteConfirmedRestoreDefaults() {
-    active_modal_ = OverlayModalKind::None;
+    SetActiveModal(OverlayModalKind::None);
     if (root_widget_) {
         root_widget_->SetColorPickerInputsVisible(false);
     }
@@ -26009,7 +26451,7 @@ void SettingsDialogWindow::RequestHostRestart() {
 }
 
 void SettingsDialogWindow::ExecuteConfirmedExitLiteShell() {
-    active_modal_ = OverlayModalKind::None;
+    SetActiveModal(OverlayModalKind::None);
     HideDialog(true);
     if (ctx_.eventBus != nullptr) {
         ctx_.eventBus->Publish(events::RequestHostExitEvent{HostExitCode::FallbackToExplorer});
@@ -26026,7 +26468,7 @@ void SettingsDialogWindow::ExecuteConfirmedUninstall() {
         if (mode_ == DialogMode::StandaloneUninstall) {
             HideDialog(true);
         } else {
-            active_modal_ = OverlayModalKind::None;
+            SetActiveModal(OverlayModalKind::None);
             if (root_widget_) {
                 root_widget_->Invalidate();
             }
@@ -26081,7 +26523,7 @@ void SettingsDialogWindow::OnUpdateStateChanged(const UpdateSnapshot& snapshot) 
     update_snapshot_ = snapshot;
     if (active_modal_ == OverlayModalKind::UpdateDeployConfirm &&
         snapshot.state != UpdateState::ReadyToDeploy) {
-        active_modal_ = OverlayModalKind::None;
+        SetActiveModal(OverlayModalKind::None);
     }
     if (is_visible_ && mode_ == DialogMode::FullSettings && active_tab_ == NavTab::LiteShell && root_widget_) {
         root_widget_->RebuildRows();
@@ -26169,7 +26611,7 @@ void SettingsDialogWindow::OnOcrDownloadProgressMainThread(const os::OcrDownload
 }
 
 void SettingsDialogWindow::ExecuteConfirmedUpdateDeploy() {
-    active_modal_ = OverlayModalKind::None;
+    SetActiveModal(OverlayModalKind::None);
     if (update_service_ == nullptr) {
         if (root_widget_) {
             root_widget_->Invalidate();
@@ -27646,11 +28088,11 @@ void SettingsDialogWindow::RequestSwitchNavTab(NavTab next_tab) {
             L"「防护设置」中有尚未应用的更改，是否立即应用（需要管理员权限）？",
             L"You have unapplied changes in Protection settings. Apply them now (requires administrator permission)?"));
         req.buttons.push_back(ui::MessageDialogButton{
-            3, std::wstring(TrZhEn(L"取消", L"Cancel")), ui::MessageDialogButtonStyle::Secondary});
+            1, std::wstring(TrZhEn(L"应用", L"Apply")), ui::MessageDialogButtonStyle::Primary});
         req.buttons.push_back(ui::MessageDialogButton{
             2, std::wstring(TrZhEn(L"放弃更改", L"Discard")), ui::MessageDialogButtonStyle::Secondary});
         req.buttons.push_back(ui::MessageDialogButton{
-            1, std::wstring(TrZhEn(L"应用", L"Apply")), ui::MessageDialogButtonStyle::Primary});
+            3, std::wstring(TrZhEn(L"取消", L"Cancel")), ui::MessageDialogButtonStyle::Secondary});
         req.default_button_id = 1;
         req.cancel_button_id = 3;
 
@@ -27690,11 +28132,11 @@ void SettingsDialogWindow::RequestSwitchNavTab(NavTab next_tab) {
             L"「更新策略」中有尚未应用的更改，是否立即应用（需要管理员权限）？",
             L"You have unapplied changes in Update policies. Apply them now (requires administrator permission)?"));
         req.buttons.push_back(ui::MessageDialogButton{
-            3, std::wstring(TrZhEn(L"取消", L"Cancel")), ui::MessageDialogButtonStyle::Secondary});
+            1, std::wstring(TrZhEn(L"应用", L"Apply")), ui::MessageDialogButtonStyle::Primary});
         req.buttons.push_back(ui::MessageDialogButton{
             2, std::wstring(TrZhEn(L"放弃更改", L"Discard")), ui::MessageDialogButtonStyle::Secondary});
         req.buttons.push_back(ui::MessageDialogButton{
-            1, std::wstring(TrZhEn(L"应用", L"Apply")), ui::MessageDialogButtonStyle::Primary});
+            3, std::wstring(TrZhEn(L"取消", L"Cancel")), ui::MessageDialogButtonStyle::Secondary});
         req.default_button_id = 1;
         req.cancel_button_id = 3;
 
@@ -27739,11 +28181,11 @@ void SettingsDialogWindow::RequestCloseWithUnsavedCheck() {
             L"「防护设置」中有尚未应用的更改，关闭前是否立即应用（需要管理员权限）？",
             L"You have unapplied changes in Protection settings. Apply them before closing (requires administrator permission)?"));
         req.buttons.push_back(ui::MessageDialogButton{
-            3, std::wstring(TrZhEn(L"取消", L"Cancel")), ui::MessageDialogButtonStyle::Secondary});
+            1, std::wstring(TrZhEn(L"应用并关闭", L"Apply & close")), ui::MessageDialogButtonStyle::Primary});
         req.buttons.push_back(ui::MessageDialogButton{
             2, std::wstring(TrZhEn(L"放弃并关闭", L"Discard & close")), ui::MessageDialogButtonStyle::Secondary});
         req.buttons.push_back(ui::MessageDialogButton{
-            1, std::wstring(TrZhEn(L"应用并关闭", L"Apply & close")), ui::MessageDialogButtonStyle::Primary});
+            3, std::wstring(TrZhEn(L"取消", L"Cancel")), ui::MessageDialogButtonStyle::Secondary});
         req.default_button_id = 1;
         req.cancel_button_id = 3;
 
@@ -27782,11 +28224,11 @@ void SettingsDialogWindow::RequestCloseWithUnsavedCheck() {
             L"「更新策略」中有尚未应用的更改，关闭前是否立即应用（需要管理员权限）？",
             L"You have unapplied changes in Update policies. Apply them before closing (requires administrator permission)?"));
         req.buttons.push_back(ui::MessageDialogButton{
-            3, std::wstring(TrZhEn(L"取消", L"Cancel")), ui::MessageDialogButtonStyle::Secondary});
+            1, std::wstring(TrZhEn(L"应用并关闭", L"Apply & close")), ui::MessageDialogButtonStyle::Primary});
         req.buttons.push_back(ui::MessageDialogButton{
             2, std::wstring(TrZhEn(L"放弃并关闭", L"Discard & close")), ui::MessageDialogButtonStyle::Secondary});
         req.buttons.push_back(ui::MessageDialogButton{
-            1, std::wstring(TrZhEn(L"应用并关闭", L"Apply & close")), ui::MessageDialogButtonStyle::Primary});
+            3, std::wstring(TrZhEn(L"取消", L"Cancel")), ui::MessageDialogButtonStyle::Secondary});
         req.default_button_id = 1;
         req.cancel_button_id = 3;
 

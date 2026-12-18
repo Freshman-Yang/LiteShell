@@ -77,8 +77,8 @@ public:
     inline static constexpr float kMinSettingsWidthDip = 560.0f;
     inline static constexpr float kMinSettingsHeightDip = 380.0f;
 
-    inline static constexpr float kUninstallWidthDip = 420.0f;
-    inline static constexpr float kUninstallHeightDip = 228.0f;
+    inline static constexpr float kUninstallWidthDip = 432.0f;
+    inline static constexpr float kUninstallHeightDip = 256.0f;
 
     inline static constexpr float kWorkAreaMarginDip = 24.0f;
     inline static constexpr float kCornerRadiusDip = 8.0f;
@@ -196,6 +196,7 @@ private:
     bool EnsureWindowAndSurface(const RectI& initial_bounds_px, uint32_t initial_dpi);
     void ReleaseIdleWindowAndWidgets() noexcept;
     void ScheduleIdleTeardown() noexcept;
+    void SetActiveModal(OverlayModalKind kind) noexcept;
 
     [[nodiscard]] HMONITOR ResolveTargetMonitor(HMONITOR preferred_monitor) const noexcept;
     [[nodiscard]] RectI ComputeCenteredBounds(

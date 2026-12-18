@@ -19,22 +19,22 @@ namespace {
 
 constexpr wchar_t kMessageDialogWindowClassName[] = L"LiteShell_MessageDialogWnd";
 
-constexpr float kDefaultDialogWidthDip = 424.0f;
-constexpr float kWideDialogWidthDip = 460.0f;
+constexpr float kDefaultDialogWidthDip = 432.0f;
+constexpr float kWideDialogWidthDip = 472.0f;
 constexpr float kMinDialogWidthDip = 320.0f;
 constexpr float kOuterPadXDip = 24.0f;
-constexpr float kTopPadDip = 20.0f;
-constexpr float kContentBottomPadDip = 20.0f;
-constexpr float kFooterHeightDip = 64.0f;
+constexpr float kTopPadDip = 24.0f;
+constexpr float kContentBottomPadDip = 24.0f;
+constexpr float kFooterHeightDip = 72.0f;
 
-constexpr float kToneBadgeSizeDip = 32.0f;
-constexpr float kToneBadgeRadiusDip = 8.0f;
-constexpr float kTitleIconGapDip = 12.0f;
-constexpr float kCloseBtnSizeDip = 30.0f;
-constexpr float kCloseBtnInsetDip = 10.0f;
+constexpr float kHeaderIconBoxDip = 22.0f;
+constexpr float kHeaderIconGlyphDip = 20.0f;
+constexpr float kTitleIconGapDip = 10.0f;
+constexpr float kCloseBtnSizeDip = 28.0f;
+constexpr float kCloseBtnRightInsetDip = 14.0f;
 
 constexpr float kSectionGapDip = 12.0f;
-constexpr float kSubtitleGapDip = 8.0f;
+constexpr float kSubtitleGapDip = 6.0f;
 constexpr float kDetailPadXDip = 12.0f;
 constexpr float kDetailPadYDip = 10.0f;
 constexpr float kDetailCornerRadiusDip = 6.0f;
@@ -46,11 +46,11 @@ constexpr float kCheckboxBoxSizeDip = 16.0f;
 constexpr float kCheckboxLabelGapDip = 8.0f;
 
 constexpr float kButtonHeightDip = 32.0f;
-constexpr float kButtonCornerRadiusDip = 5.0f;
-constexpr float kButtonGapDip = 8.0f;
-constexpr float kButtonPadXDip = 18.0f;
-constexpr float kButtonMinWidthDip = 88.0f;
-constexpr float kButtonMinWidthTwoDip = 96.0f;
+constexpr float kButtonCornerRadiusDip = 4.0f;
+constexpr float kButtonGapDip = 10.0f;
+constexpr float kButtonPadXDip = 16.0f;
+constexpr float kButtonMinWidthSingleDip = 140.0f;
+constexpr float kButtonMinWidthMultiDip = 88.0f;
 
 struct SharedDialogState {
     std::mutex mutex;
@@ -108,6 +108,120 @@ void UnregisterActiveDialogHwnd(HWND hwnd) noexcept {
         std::clamp(c.b + delta, 0.0f, 1.0f),
         c.a,
     };
+}
+
+// Draws Win11 WinUI 3 double-stroke concentric focus visual (inner contrast backing +
+// outer high-contrast ring) so focus is unmistakable on Primary, Danger, and Secondary
+// buttons across Light/Dark themes and arbitrary system accent colors.
+void DrawWin11FocusRing(
+    ID2D1DeviceContext* dc,
+    core::BrushAndFontCache* brushes,
+    const RectF& target_rc,
+    float target_radius_dip,
+    bool is_dark) {
+    if (dc == nullptr || brushes == nullptr || target_rc.IsEmpty()) {
+        return;
+    }
+
+    const ColorRgba outer_col = is_dark
+        ? ColorRgba{1.0f, 1.0f, 1.0f, 0.94f}
+        : ColorRgba{0.08f, 0.08f, 0.08f, 0.88f};
+    const ColorRgba inner_col = is_dark
+        ? ColorRgba{0.0f, 0.0f, 0.0f, 0.78f}
+        : ColorRgba{1.0f, 1.0f, 1.0f, 0.94f};
+
+    constexpr float kInnerOutset = 1.25f;
+    constexpr float kOuterOutset = 2.75f;
+
+    if (auto* inner_b = brushes->GetOrCreateSolidBrush(inner_col)) {
+        const float r = target_radius_dip + kInnerOutset;
+        dc->DrawRoundedRectangle(
+            D2D1::RoundedRect(
+                D2D1::RectF(
+                    target_rc.left - kInnerOutset,
+                    target_rc.top - kInnerOutset,
+                    target_rc.right + kInnerOutset,
+                    target_rc.bottom + kInnerOutset),
+                r,
+                r),
+            inner_b,
+            1.25f);
+    }
+
+    if (auto* outer_b = brushes->GetOrCreateSolidBrush(outer_col)) {
+        const float r = target_radius_dip + kOuterOutset;
+        dc->DrawRoundedRectangle(
+            D2D1::RoundedRect(
+                D2D1::RectF(
+                    target_rc.left - kOuterOutset,
+                    target_rc.top - kOuterOutset,
+                    target_rc.right + kOuterOutset,
+                    target_rc.bottom + kOuterOutset),
+                r,
+                r),
+            outer_b,
+            2.0f);
+    }
+}
+
+// Fills a rectangle with sharp top corners and rounded bottom corners so the recessed
+// ContentDialog footer strip stays strictly inside the rounded card contour.
+void FillBottomRoundedRect(
+    ID2D1DeviceContext* dc,
+    const D2D1_RECT_F& rect,
+    float bottom_radius_dip,
+    ID2D1Brush* brush) {
+    if (dc == nullptr || brush == nullptr || rect.right <= rect.left || rect.bottom <= rect.top) {
+        return;
+    }
+
+    const float max_r = (std::min)((rect.right - rect.left) * 0.5f, (rect.bottom - rect.top));
+    const float r = std::clamp(bottom_radius_dip, 0.0f, (std::max)(0.0f, max_r));
+    if (r <= 0.5f) {
+        dc->FillRectangle(rect, brush);
+        return;
+    }
+
+    Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+    dc->GetFactory(&factory);
+    if (!factory) {
+        dc->FillRectangle(rect, brush);
+        return;
+    }
+
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> geo;
+    if (FAILED(factory->CreatePathGeometry(&geo)) || !geo) {
+        dc->FillRectangle(rect, brush);
+        return;
+    }
+
+    Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geo->Open(&sink)) || !sink) {
+        dc->FillRectangle(rect, brush);
+        return;
+    }
+
+    sink->BeginFigure(D2D1::Point2F(rect.left, rect.top), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(rect.right, rect.top));
+    sink->AddLine(D2D1::Point2F(rect.right, rect.bottom - r));
+    sink->AddArc(D2D1::ArcSegment(
+        D2D1::Point2F(rect.right - r, rect.bottom),
+        D2D1::SizeF(r, r),
+        0.0f,
+        D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        D2D1_ARC_SIZE_SMALL));
+    sink->AddLine(D2D1::Point2F(rect.left + r, rect.bottom));
+    sink->AddArc(D2D1::ArcSegment(
+        D2D1::Point2F(rect.left, rect.bottom - r),
+        D2D1::SizeF(r, r),
+        0.0f,
+        D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        D2D1_ARC_SIZE_SMALL));
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+
+    if (SUCCEEDED(sink->Close())) {
+        dc->FillGeometry(geo.Get(), brush);
+    }
 }
 
 [[nodiscard]] core::FluentIconGlyph ResolveToneGlyph(
@@ -246,11 +360,36 @@ public:
         }
         checkbox_checked_ = req_.checkbox_initial;
 
-        // Resolve initial focused button index from default_button_id
-        focused_slot_ = ResolveButtonSlotById(req_.default_button_id);
-        if (focused_slot_ < 0 && !req_.buttons.empty()) {
-            focused_slot_ = static_cast<int>(req_.buttons.size()) - 1;
+        // Resolve default button slot and enforce Win11 ContentDialog semantic consistency:
+        // The solid Theme Accent (Primary) fill must ALWAYS belong exclusively to the default
+        // (Enter) button so visual emphasis never contradicts keyboard Enter behavior.
+        default_slot_ = ResolveButtonSlotById(req_.default_button_id);
+        if (default_slot_ < 0 && !req_.buttons.empty()) {
+            for (size_t i = 0; i < req_.buttons.size(); ++i) {
+                if (req_.buttons[i].style == MessageDialogButtonStyle::Primary) {
+                    default_slot_ = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (default_slot_ < 0) {
+                default_slot_ = static_cast<int>(req_.buttons.size()) - 1;
+            }
+            req_.default_button_id = req_.buttons[static_cast<size_t>(default_slot_)].id;
         }
+
+        if (default_slot_ >= 0 && static_cast<size_t>(default_slot_) < req_.buttons.size()) {
+            for (size_t i = 0; i < req_.buttons.size(); ++i) {
+                if (static_cast<int>(i) != default_slot_ &&
+                    req_.buttons[i].style == MessageDialogButtonStyle::Primary) {
+                    req_.buttons[i].style = MessageDialogButtonStyle::Secondary;
+                }
+            }
+            if (req_.buttons[static_cast<size_t>(default_slot_)].style == MessageDialogButtonStyle::Secondary) {
+                req_.buttons[static_cast<size_t>(default_slot_)].style = MessageDialogButtonStyle::Primary;
+            }
+        }
+
+        focused_slot_ = default_slot_;
     }
 
     ~ModalDialogInstance() noexcept override {
@@ -597,6 +736,19 @@ private:
         (void)layout->SetWordWrapping(
             emergency_break ? DWRITE_WORD_WRAPPING_EMERGENCY_BREAK : DWRITE_WORD_WRAPPING_WRAP);
 
+        if (role == core::TextFormatRole::Body ||
+            role == core::TextFormatRole::BodyStrong ||
+            role == core::TextFormatRole::Monospace) {
+            float base_size = 14.0f;
+            if (services_.theme_manager != nullptr) {
+                base_size = std::clamp(services_.theme_manager->GetResolvedTheme().base_font_size_dip, 10.0f, 32.0f);
+            }
+            const float font_sz = (role == core::TextFormatRole::Monospace) ? (std::max)(12.0f, base_size - 1.0f) : base_size;
+            const float line_h = std::round(font_sz * 1.43f);
+            const float baseline = std::round(line_h * 0.78f);
+            (void)layout->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_h, baseline);
+        }
+
         DWRITE_TEXT_METRICS metrics{};
         if (SUCCEEDED(layout->GetMetrics(&metrics)) && out_measured_height_dip != nullptr) {
             *out_measured_height_dip = (std::min)(max_height_dip, std::ceil(metrics.height));
@@ -609,41 +761,58 @@ private:
         const float content_right = dialog_width_dip_ - kOuterPadXDip;
         const float content_width = (std::max)(120.0f, content_right - content_left);
 
-        // Close button at top-right
-        close_btn_rect_ = RectF::FromXYWH(
-            dialog_width_dip_ - kCloseBtnInsetDip - kCloseBtnSizeDip,
-            kCloseBtnInsetDip,
-            kCloseBtnSizeDip,
-            kCloseBtnSizeDip);
-
-        // Header: Tone badge + Title
+        // Header: Borderless semantic glyph + 20 DIP Win11 Title + aligned top-right Close (X)
         float cur_y = kTopPadDip;
-        tone_badge_rect_ = RectF::FromXYWH(content_left, cur_y, kToneBadgeSizeDip, kToneBadgeSizeDip);
-
-        const float title_left = tone_badge_rect_.right + kTitleIconGapDip;
-        const float title_right = close_btn_rect_.left - 8.0f;
+        const float close_x = dialog_width_dip_ - kCloseBtnRightInsetDip - kCloseBtnSizeDip;
+        const float title_left = content_left + kHeaderIconBoxDip + kTitleIconGapDip;
+        const float title_right = close_x - 8.0f;
         const float title_width = (std::max)(80.0f, title_right - title_left);
 
-        float title_h = 22.0f;
+        float title_h = 26.0f;
         title_layout_ = MakeWrappedLayout(
             req_.title,
-            core::TextFormatRole::Subtitle,
+            core::TextFormatRole::Title,
             title_width,
-            48.0f,
+            60.0f,
             /*emergency_break=*/false,
             /*ellipsis_trim=*/true,
             &title_h);
-        if (title_h < 22.0f) {
-            title_h = 22.0f;
+        if (title_h < 24.0f) {
+            title_h = 24.0f;
         }
 
-        const float header_h = (std::max)(kToneBadgeSizeDip, title_h);
-        const float title_y = cur_y + (header_h - title_h) * 0.5f;
-        title_rect_ = RectF::FromXYWH(title_left, title_y, title_width, title_h);
-        // Vertically center the badge with the first line of the title when title wraps to 2 lines
-        if (title_h > kToneBadgeSizeDip) {
-            tone_badge_rect_ = RectF::FromXYWH(content_left, cur_y + 2.0f, kToneBadgeSizeDip, kToneBadgeSizeDip);
+        float title_first_line_h = title_h;
+        if (title_layout_) {
+            DWRITE_LINE_METRICS line_metrics[2]{};
+            UINT32 line_count = 0;
+            const HRESULT hr = title_layout_->GetLineMetrics(line_metrics, 2, &line_count);
+            if (SUCCEEDED(hr) && line_count >= 1 && line_metrics[0].height > 1.0f) {
+                title_first_line_h = line_metrics[0].height;
+            } else if (hr == E_NOT_SUFFICIENT_BUFFER && line_count > 2) {
+                std::vector<DWRITE_LINE_METRICS> all_metrics(line_count);
+                if (SUCCEEDED(title_layout_->GetLineMetrics(all_metrics.data(), line_count, &line_count)) &&
+                    line_count >= 1 && all_metrics[0].height > 1.0f) {
+                    title_first_line_h = all_metrics[0].height;
+                }
+            }
         }
+
+        const float header_h = (std::max)(kHeaderIconBoxDip, title_h);
+        const float title_y = cur_y + ((title_h < kHeaderIconBoxDip) ? (kHeaderIconBoxDip - title_h) * 0.5f : 0.0f);
+        title_rect_ = RectF::FromXYWH(title_left, title_y, title_width, title_h);
+
+        // Center both the borderless semantic glyph and the close button on Title line 1's centerline
+        const float first_line_center_y = title_y + title_first_line_h * 0.5f;
+        tone_icon_rect_ = RectF::FromXYWH(
+            content_left,
+            first_line_center_y - kHeaderIconBoxDip * 0.5f + 0.5f,
+            kHeaderIconBoxDip,
+            kHeaderIconBoxDip);
+        close_btn_rect_ = RectF::FromXYWH(
+            close_x,
+            (std::max)(10.0f, first_line_center_y - kCloseBtnSizeDip * 0.5f),
+            kCloseBtnSizeDip,
+            kCloseBtnSizeDip);
 
         cur_y += header_h;
 
@@ -720,12 +889,12 @@ private:
             cur_y += 14.0f;
             const float text_left = content_left + kCheckboxBoxSizeDip + kCheckboxLabelGapDip;
             const float text_max_w = (std::max)(80.0f, content_right - text_left);
-            float cb_text_h = 18.0f;
+            float cb_text_h = 20.0f;
             checkbox_layout_ = MakeWrappedLayout(
                 req_.checkbox_label,
                 core::TextFormatRole::Body,
                 text_max_w,
-                40.0f,
+                44.0f,
                 /*emergency_break=*/false,
                 /*ellipsis_trim=*/true,
                 &cb_text_h);
@@ -754,23 +923,23 @@ private:
         footer_top_dip_ = cur_y;
         dialog_height_dip_ = footer_top_dip_ + kFooterHeightDip;
 
-        // Measure and arrange footer buttons (right-aligned)
+        // Measure and arrange footer buttons (Win11 WinUI 3 ContentDialog proportions):
+        // - 2+ buttons span content_width evenly when labels fit (gracefully reallocating if one is extra wide)
+        // - 1 button right-aligned at balanced half-width / min 140 DIP
         const size_t n = req_.buttons.size();
         button_rects_.assign(n, RectF{});
         button_layouts_.clear();
         button_layouts_.resize(n);
 
-        const float min_btn_w = (n == 2) ? kButtonMinWidthTwoDip : kButtonMinWidthDip;
-        std::vector<float> desired_widths(n, min_btn_w);
-        float total_w = 0.0f;
-
+        std::vector<float> min_needed_widths(n, kButtonMinWidthMultiDip);
         for (size_t i = 0; i < n; ++i) {
             float label_w = 48.0f;
             if (services_.brush_cache != nullptr) {
+                const bool is_strong = (req_.buttons[i].style != MessageDialogButtonStyle::Secondary);
                 auto measure_layout = services_.brush_cache->CreateTextLayout(
                     req_.buttons[i].label,
-                    core::TextFormatRole::Body,
-                    220.0f,
+                    is_strong ? core::TextFormatRole::BodyStrong : core::TextFormatRole::Body,
+                    240.0f,
                     kButtonHeightDip,
                     /*enable_ellipsis_trimming=*/false);
                 if (measure_layout) {
@@ -780,36 +949,71 @@ private:
                     }
                 }
             }
-            desired_widths[i] = (std::max)(min_btn_w, label_w + kButtonPadXDip * 2.0f);
-            total_w += desired_widths[i];
-        }
-        if (n > 1) {
-            total_w += kButtonGapDip * static_cast<float>(n - 1);
+            const float floor_w = (n == 1) ? kButtonMinWidthSingleDip : kButtonMinWidthMultiDip;
+            min_needed_widths[i] = (std::max)(floor_w, label_w + kButtonPadXDip * 2.0f);
         }
 
-        const float max_footer_w = content_width;
-        if (total_w > max_footer_w && total_w > 1.0f) {
-            const float gaps = (n > 1) ? (kButtonGapDip * static_cast<float>(n - 1)) : 0.0f;
-            const float avail_btns = (std::max)(60.0f, max_footer_w - gaps);
-            const float raw_btns = total_w - gaps;
-            const float scale = avail_btns / (std::max)(1.0f, raw_btns);
-            total_w = gaps;
+        std::vector<float> final_widths(n, 0.0f);
+        float total_w = 0.0f;
+        const float gaps = (n > 1) ? (kButtonGapDip * static_cast<float>(n - 1)) : 0.0f;
+
+        if (n == 1) {
+            const float half_w = std::floor((content_width - kButtonGapDip) * 0.5f);
+            final_widths[0] = (std::min)(content_width, (std::max)(half_w, min_needed_widths[0]));
+            total_w = final_widths[0];
+        } else if (n > 1) {
+            const float avail_btns = (std::max)(60.0f, content_width - gaps);
+            const float equal_w = std::floor(avail_btns / static_cast<float>(n));
+            bool all_fit_equal = true;
             for (size_t i = 0; i < n; ++i) {
-                desired_widths[i] = (std::max)(56.0f, std::floor(desired_widths[i] * scale));
-                total_w += desired_widths[i];
+                if (min_needed_widths[i] > equal_w) {
+                    all_fit_equal = false;
+                    break;
+                }
+            }
+
+            if (all_fit_equal) {
+                float used = 0.0f;
+                for (size_t i = 0; i < n; ++i) {
+                    final_widths[i] = (i + 1 == n) ? (avail_btns - used) : equal_w;
+                    used += final_widths[i];
+                }
+                total_w = used + gaps;
+            } else {
+                float raw_sum = 0.0f;
+                for (float w : min_needed_widths) {
+                    raw_sum += w;
+                }
+                if (raw_sum <= avail_btns) {
+                    const float extra = (avail_btns - raw_sum) / static_cast<float>(n);
+                    float used = 0.0f;
+                    for (size_t i = 0; i < n; ++i) {
+                        final_widths[i] = (i + 1 == n) ? (avail_btns - used) : std::floor(min_needed_widths[i] + extra);
+                        used += final_widths[i];
+                    }
+                    total_w = used + gaps;
+                } else {
+                    const float scale = avail_btns / (std::max)(1.0f, raw_sum);
+                    float used = 0.0f;
+                    for (size_t i = 0; i < n; ++i) {
+                        final_widths[i] = (std::max)(56.0f, std::floor(min_needed_widths[i] * scale));
+                        used += final_widths[i];
+                    }
+                    total_w = used + gaps;
+                }
             }
         }
 
         const float btn_y = footer_top_dip_ + (kFooterHeightDip - kButtonHeightDip) * 0.5f;
-        float btn_x = content_right - total_w;
+        float btn_x = (n == 1) ? (content_right - total_w) : content_left;
         for (size_t i = 0; i < n; ++i) {
-            button_rects_[i] = RectF::FromXYWH(btn_x, btn_y, desired_widths[i], kButtonHeightDip);
+            button_rects_[i] = RectF::FromXYWH(btn_x, btn_y, final_widths[i], kButtonHeightDip);
             if (services_.brush_cache != nullptr) {
                 const bool is_strong = (req_.buttons[i].style != MessageDialogButtonStyle::Secondary);
                 auto btn_layout = services_.brush_cache->CreateTextLayout(
                     req_.buttons[i].label,
                     is_strong ? core::TextFormatRole::BodyStrong : core::TextFormatRole::Body,
-                    (std::max)(24.0f, desired_widths[i] - 12.0f),
+                    (std::max)(24.0f, final_widths[i] - 12.0f),
                     kButtonHeightDip,
                     /*enable_ellipsis_trimming=*/true);
                 if (btn_layout) {
@@ -819,7 +1023,7 @@ private:
                 }
                 button_layouts_[i] = std::move(btn_layout);
             }
-            btn_x += desired_widths[i] + kButtonGapDip;
+            btn_x += final_widths[i] + kButtonGapDip;
         }
     }
 
@@ -862,6 +1066,7 @@ private:
                 break;
             case HitKind::Checkbox:
                 checkbox_checked_ = !checkbox_checked_;
+                focused_slot_ = CheckboxFocusSlot();
                 RequestRepaint();
                 break;
             case HitKind::ActionButton:
@@ -888,13 +1093,10 @@ private:
             case VK_RETURN: {
                 if (focused_slot_ >= 0 && focused_slot_ < btn_count) {
                     FinishWithButton(req_.buttons[static_cast<size_t>(focused_slot_)].id);
-                } else {
-                    const int def_slot = ResolveButtonSlotById(req_.default_button_id);
-                    if (def_slot >= 0 && def_slot < btn_count) {
-                        FinishWithButton(req_.buttons[static_cast<size_t>(def_slot)].id);
-                    } else if (btn_count > 0) {
-                        FinishWithButton(req_.buttons.back().id);
-                    }
+                } else if (default_slot_ >= 0 && default_slot_ < btn_count) {
+                    FinishWithButton(req_.buttons[static_cast<size_t>(default_slot_)].id);
+                } else if (btn_count > 0) {
+                    FinishWithButton(req_.buttons.back().id);
                 }
                 return;
             }
@@ -902,7 +1104,6 @@ private:
             case VK_SPACE: {
                 if (cb_slot >= 0 && focused_slot_ == cb_slot) {
                     checkbox_checked_ = !checkbox_checked_;
-                    keyboard_focus_visible_ = true;
                     RequestRepaint();
                 } else if (focused_slot_ >= 0 && focused_slot_ < btn_count) {
                     FinishWithButton(req_.buttons[static_cast<size_t>(focused_slot_)].id);
@@ -919,7 +1120,6 @@ private:
                     } else {
                         focused_slot_ = (focused_slot_ + step + total_slots) % total_slots;
                     }
-                    keyboard_focus_visible_ = true;
                     RequestRepaint();
                 }
                 return;
@@ -933,7 +1133,6 @@ private:
                     } else {
                         focused_slot_ = (focused_slot_ - 1 + btn_count) % btn_count;
                     }
-                    keyboard_focus_visible_ = true;
                     RequestRepaint();
                 }
                 return;
@@ -947,7 +1146,6 @@ private:
                     } else {
                         focused_slot_ = (focused_slot_ + 1) % btn_count;
                     }
-                    keyboard_focus_visible_ = true;
                     RequestRepaint();
                 }
                 return;
@@ -1013,13 +1211,15 @@ private:
             D2D1::RectF(local.left + 1.0f, local.top + 1.0f, local.right - 1.0f, local.bottom - 1.0f),
             surface_.GetScaleFactor());
 
-        // 2. Subtle Win11 ContentDialog recessed footer band
+        // 2. Subtle Win11 ContentDialog recessed footer band (strictly bottom-rounded)
         const ColorRgba footer_bg = is_dark
-            ? ColorRgba{0.0f, 0.0f, 0.0f, 0.22f}
-            : ColorRgba{0.0f, 0.0f, 0.0f, 0.038f};
+            ? ColorRgba{0.0f, 0.0f, 0.0f, 0.20f}
+            : ColorRgba{0.0f, 0.0f, 0.0f, 0.036f};
         if (auto* footer_brush = brushes->GetOrCreateSolidBrush(footer_bg)) {
-            dc->FillRectangle(
+            FillBottomRoundedRect(
+                dc,
                 D2D1::RectF(local.left + 1.0f, footer_top_dip_, local.right - 1.0f, local.bottom - 1.0f),
+                (std::max)(0.0f, corner_radius_dip_ - 1.0f),
                 footer_brush);
         }
 
@@ -1032,7 +1232,7 @@ private:
                 1.0f);
         }
 
-        // 3. Tone badge icon (left of title)
+        // 3. Clean borderless semantic glyph inline with Title (no box/badge backdrop)
         ColorRgba tone_color = brushes->GetBrushColor(core::ThemeBrushRole::Accent);
         switch (req_.tone) {
             case MessageDialogTone::Warning:
@@ -1050,26 +1250,13 @@ private:
                 break;
         }
 
-        const ColorRgba badge_bg = tone_color.WithAlpha(is_dark ? 0.16f : 0.12f);
-        if (auto* badge_bg_brush = brushes->GetOrCreateSolidBrush(badge_bg)) {
-            dc->FillRoundedRectangle(
-                D2D1::RoundedRect(
-                    D2D1::RectF(
-                        tone_badge_rect_.left,
-                        tone_badge_rect_.top,
-                        tone_badge_rect_.right,
-                        tone_badge_rect_.bottom),
-                    kToneBadgeRadiusDip,
-                    kToneBadgeRadiusDip),
-                badge_bg_brush);
-        }
-        if (auto* badge_glyph_brush = brushes->GetOrCreateSolidBrush(tone_color)) {
+        if (auto* glyph_brush = brushes->GetOrCreateSolidBrush(tone_color)) {
             brushes->DrawIconGlyph(
                 dc,
                 ResolveToneGlyph(req_.tone, req_.custom_icon),
-                tone_badge_rect_,
-                badge_glyph_brush,
-                16.0f);
+                tone_icon_rect_,
+                glyph_brush,
+                kHeaderIconGlyphDip);
         }
 
         // 4. Top-right Close (X) button
@@ -1087,21 +1274,21 @@ private:
                                 close_btn_rect_.top,
                                 close_btn_rect_.right,
                                 close_btn_rect_.bottom),
-                            5.0f,
-                            5.0f),
+                            4.0f,
+                            4.0f),
                         hb);
                 }
             }
             const auto icon_role = (close_hovered || close_pressed)
                 ? core::ThemeBrushRole::TextPrimary
                 : core::ThemeBrushRole::TextSecondary;
-            brushes->DrawIconGlyph(dc, core::FluentIconGlyph::ChromeClose, close_btn_rect_, icon_role, 10.5f);
+            brushes->DrawIconGlyph(dc, core::FluentIconGlyph::ChromeClose, close_btn_rect_, icon_role, 10.0f);
         }
 
         // 5. Title, Optional Subtitle, Main Body
         const ColorRgba txt_primary = brushes->GetBrushColor(core::ThemeBrushRole::TextPrimary);
         auto* title_brush = brushes->GetOrCreateSolidBrush(txt_primary);
-        auto* body_brush = brushes->GetOrCreateSolidBrush(txt_primary.WithAlpha(is_dark ? 0.86f : 0.84f));
+        auto* body_brush = brushes->GetOrCreateSolidBrush(txt_primary.WithAlpha(is_dark ? 0.90f : 0.86f));
 
         if (title_layout_ && title_brush != nullptr) {
             dc->DrawTextLayout(
@@ -1197,20 +1384,8 @@ private:
             }
 
             const int cb_slot = CheckboxFocusSlot();
-            if (keyboard_focus_visible_ && cb_slot >= 0 && focused_slot_ == cb_slot) {
-                if (auto* focus_b = brushes->GetBrush(core::ThemeBrushRole::BorderFocus)) {
-                    dc->DrawRoundedRectangle(
-                        D2D1::RoundedRect(
-                            D2D1::RectF(
-                                checkbox_hit_rect_.left + 0.5f,
-                                checkbox_hit_rect_.top + 0.5f,
-                                checkbox_hit_rect_.right - 0.5f,
-                                checkbox_hit_rect_.bottom - 0.5f),
-                            4.0f,
-                            4.0f),
-                        focus_b,
-                        1.5f);
-                }
+            if (is_window_active_ && cb_slot >= 0 && focused_slot_ == cb_slot) {
+                DrawWin11FocusRing(dc, brushes, checkbox_hit_rect_, 4.0f, is_dark);
             }
         }
 
@@ -1225,38 +1400,71 @@ private:
             const bool is_hovered = (hovered_.kind == HitKind::ActionButton && hovered_.index == idx);
             const bool is_pressed = (pressed_.kind == HitKind::ActionButton && pressed_.index == idx);
             const bool is_focused = (focused_slot_ == idx);
+            const bool is_default_btn = (idx == default_slot_);
 
             ColorRgba fill_col{};
             ColorRgba text_col = txt_primary;
             std::optional<ColorRgba> stroke_col;
+            std::optional<ColorRgba> bevel_line_col;
 
             if (btn.style == MessageDialogButtonStyle::Primary) {
                 fill_col = accent_col;
                 if (is_pressed) {
-                    fill_col = AdjustBrightness(fill_col, is_dark ? -0.09f : -0.08f);
+                    fill_col = AdjustBrightness(fill_col, is_dark ? -0.10f : -0.09f);
                 } else if (is_hovered) {
-                    fill_col = AdjustBrightness(fill_col, is_dark ? 0.06f : -0.04f);
+                    fill_col = AdjustBrightness(fill_col, is_dark ? -0.04f : 0.04f);
                 }
                 text_col = ResolveHighContrastForeground(fill_col);
-            } else if (btn.style == MessageDialogButtonStyle::Danger) {
-                fill_col = danger_col;
                 if (is_pressed) {
-                    fill_col = AdjustBrightness(fill_col, -0.10f);
-                } else if (is_hovered) {
-                    fill_col = AdjustBrightness(fill_col, 0.05f);
+                    text_col = text_col.WithAlpha(0.78f);
                 }
-                text_col = ColorRgba{1.0f, 1.0f, 1.0f, 1.0f};
+                stroke_col = is_dark
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, 0.10f}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, 0.08f};
+                bevel_line_col = ColorRgba{0.0f, 0.0f, 0.0f, is_dark ? 0.24f : 0.22f};
+            } else if (btn.style == MessageDialogButtonStyle::Danger) {
+                // Solid danger fill when hovered/pressed or explicitly default; at rest, use a clean
+                // neutral Win11 secondary surface with crisp danger-red text (no colored border clash
+                // against the outer focus ring).
+                if (is_default_btn || is_hovered || is_pressed) {
+                    fill_col = danger_col;
+                    if (is_pressed) {
+                        fill_col = AdjustBrightness(fill_col, -0.11f);
+                    } else if (is_hovered && is_default_btn) {
+                        fill_col = AdjustBrightness(fill_col, 0.05f);
+                    }
+                    text_col = is_pressed ? ColorRgba{1.0f, 1.0f, 1.0f, 0.82f}
+                                          : ColorRgba{1.0f, 1.0f, 1.0f, 1.0f};
+                    stroke_col = ColorRgba{1.0f, 1.0f, 1.0f, 0.10f};
+                } else {
+                    if (is_dark) {
+                        fill_col = ColorRgba{1.0f, 1.0f, 1.0f, 0.062f};
+                        stroke_col = ColorRgba{1.0f, 1.0f, 1.0f, 0.095f};
+                        bevel_line_col = ColorRgba{1.0f, 1.0f, 1.0f, 0.12f};
+                    } else {
+                        fill_col = ColorRgba{1.0f, 1.0f, 1.0f, 0.72f};
+                        stroke_col = ColorRgba{0.0f, 0.0f, 0.0f, 0.09f};
+                        bevel_line_col = ColorRgba{0.0f, 0.0f, 0.0f, 0.14f};
+                    }
+                    text_col = is_dark ? AdjustBrightness(danger_col, 0.14f) : danger_col;
+                }
             } else {
                 if (is_dark) {
-                    const float alpha = is_pressed ? 0.045f : (is_hovered ? 0.115f : 0.068f);
+                    const float alpha = is_pressed ? 0.036f : (is_hovered ? 0.092f : 0.062f);
                     fill_col = ColorRgba{1.0f, 1.0f, 1.0f, alpha};
-                    stroke_col = ColorRgba{1.0f, 1.0f, 1.0f, is_hovered ? 0.18f : 0.11f};
+                    stroke_col = ColorRgba{1.0f, 1.0f, 1.0f, is_hovered ? 0.15f : 0.095f};
+                    if (!is_pressed) {
+                        bevel_line_col = ColorRgba{1.0f, 1.0f, 1.0f, 0.12f};
+                    }
                 } else {
-                    const float alpha = is_pressed ? 0.50f : (is_hovered ? 0.90f : 0.72f);
+                    const float alpha = is_pressed ? 0.44f : (is_hovered ? 0.90f : 0.72f);
                     fill_col = ColorRgba{1.0f, 1.0f, 1.0f, alpha};
-                    stroke_col = ColorRgba{0.0f, 0.0f, 0.0f, is_hovered ? 0.16f : 0.10f};
+                    stroke_col = ColorRgba{0.0f, 0.0f, 0.0f, is_hovered ? 0.14f : 0.09f};
+                    if (!is_pressed) {
+                        bevel_line_col = ColorRgba{0.0f, 0.0f, 0.0f, 0.14f};
+                    }
                 }
-                text_col = txt_primary;
+                text_col = is_pressed ? txt_primary.WithAlpha(0.75f) : txt_primary;
             }
 
             const D2D1_ROUNDED_RECT btn_rr = D2D1::RoundedRect(
@@ -1279,31 +1487,30 @@ private:
                 }
             }
 
-            // Show crisp Win11 focus ring when navigated via keyboard, or subtle cue on focused Secondary default button
-            if (is_focused && (keyboard_focus_visible_ || btn.style == MessageDialogButtonStyle::Secondary)) {
-                const ColorRgba ring_col = keyboard_focus_visible_
-                    ? brushes->GetBrushColor(core::ThemeBrushRole::BorderFocus)
-                    : accent_col.WithAlpha(is_dark ? 0.55f : 0.65f);
-                if (auto* ring_b = brushes->GetOrCreateSolidBrush(ring_col)) {
-                    const float inset = keyboard_focus_visible_ ? -1.5f : 0.75f;
-                    dc->DrawRoundedRectangle(
-                        D2D1::RoundedRect(
-                            D2D1::RectF(
-                                rc.left + inset,
-                                rc.top + inset,
-                                rc.right - inset,
-                                rc.bottom - inset),
-                            kButtonCornerRadiusDip + (keyboard_focus_visible_ ? 1.5f : -0.5f),
-                            kButtonCornerRadiusDip + (keyboard_focus_visible_ ? 1.5f : -0.5f)),
-                        ring_b,
-                        keyboard_focus_visible_ ? 1.8f : 1.25f);
+            if (bevel_line_col.has_value()) {
+                if (auto* bv_b = brushes->GetOrCreateSolidBrush(*bevel_line_col)) {
+                    const bool is_neutral_dark_bevel =
+                        is_dark && (btn.style != MessageDialogButtonStyle::Primary);
+                    const float edge_y = is_neutral_dark_bevel
+                        ? (rc.top + 0.5f)
+                        : (rc.bottom - 0.5f);
+                    dc->DrawLine(
+                        D2D1::Point2F(rc.left + kButtonCornerRadiusDip, edge_y),
+                        D2D1::Point2F(rc.right - kButtonCornerRadiusDip, edge_y),
+                        bv_b,
+                        1.0f);
                 }
+            }
+
+            if (is_window_active_ && is_focused) {
+                DrawWin11FocusRing(dc, brushes, rc, kButtonCornerRadiusDip, is_dark);
             }
 
             if (i < button_layouts_.size() && button_layouts_[i]) {
                 if (auto* txt_b = brushes->GetOrCreateSolidBrush(text_col)) {
+                    const float press_y_offset = is_pressed ? 0.5f : 0.0f;
                     dc->DrawTextLayout(
-                        D2D1::Point2F(rc.left + 6.0f, rc.top),
+                        D2D1::Point2F(rc.left + 6.0f, rc.top + press_y_offset),
                         button_layouts_[i].Get(),
                         txt_b,
                         D2D1_DRAW_TEXT_OPTIONS_NONE);
@@ -1342,7 +1549,6 @@ private:
     bool backdrop_active_ = false;
     bool is_window_active_ = true;
     bool tracking_mouse_leave_ = false;
-    bool keyboard_focus_visible_ = false;
     bool checkbox_checked_ = false;
     bool finished_ = false;
 
@@ -1352,7 +1558,7 @@ private:
     float footer_top_dip_ = 156.0f;
 
     RectF close_btn_rect_{};
-    RectF tone_badge_rect_{};
+    RectF tone_icon_rect_{};
     RectF title_rect_{};
     RectF subtitle_rect_{};
     RectF body_rect_{};
@@ -1372,6 +1578,7 @@ private:
 
     HitTarget hovered_{};
     HitTarget pressed_{};
+    int default_slot_ = -1;
     int focused_slot_ = -1;
     MessageDialogResult result_{};
 };
