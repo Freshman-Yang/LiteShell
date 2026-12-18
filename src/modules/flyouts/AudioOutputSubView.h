@@ -150,6 +150,7 @@ private:
     [[nodiscard]] RectF GetAppExpandButtonRect(const RectF& card_rc) const noexcept;
     [[nodiscard]] RectF GetAppRoutingPillRect(const RectF& card_rc, bool is_output) const noexcept;
     [[nodiscard]] std::optional<ViewportHit> HitTestViewport(PointF viewport_local_pt) const noexcept;
+    [[nodiscard]] RectF GetViewportHitRectLocal(ViewportHit hit) const noexcept;
     [[nodiscard]] std::wstring GetViewportTooltipAt(PointF viewport_local_pt) const;
     [[nodiscard]] std::wstring ResolveAssignedDeviceDisplayName(
         const std::wstring& mm_device_id,

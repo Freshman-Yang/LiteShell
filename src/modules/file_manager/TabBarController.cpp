@@ -1355,6 +1355,10 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
     if (!ctx.IsValid()) {
         return;
     }
+    if (!ctx.clip_rect_dip.IsEmpty() &&
+        !GetWindowBounds().Inflate(2.0f, 2.0f).Intersects(ctx.clip_rect_dip)) {
+        return;
+    }
 
     const RectF local_bounds = GetLocalBounds();
     if (local_bounds.IsEmpty()) {

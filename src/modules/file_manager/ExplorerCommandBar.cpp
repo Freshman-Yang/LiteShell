@@ -199,10 +199,25 @@ ExplorerCommandBar::ExplorerCommandBar() {
 void ExplorerCommandBar::SyncState(const ExplorerCommandBarState& state) {
     const bool layout_changed =
         (state_.location_kind != state.location_kind) ||
-        ((state_.selected_count > 0) != (state.selected_count > 0)) ||
+        ((state_.location_kind == ExplorerLocationKind::RecycleBin) &&
+         ((state_.selected_count > 0) != (state.selected_count > 0))) ||
         (state_.ejectable_drive_letter != state.ejectable_drive_letter) ||
         (state_.is_zip_archive != state.is_zip_archive);
+    const bool visual_changed =
+        layout_changed ||
+        ((state_.selected_count > 0) != (state.selected_count > 0)) ||
+        (state_.can_paste != state.can_paste) ||
+        (state_.can_rename != state.can_rename) ||
+        (state_.is_read_only_volume != state.is_read_only_volume) ||
+        ((state_.view_mode == FileExplorerViewMode::Details) !=
+         (state.view_mode == FileExplorerViewMode::Details)) ||
+        ((state_.location_kind == ExplorerLocationKind::RecycleBin) &&
+         ((state_.total_items > 0) != (state.total_items > 0))) ||
+        (state_.preview_pane_open != state.preview_pane_open);
     state_ = state;
+    if (!visual_changed) {
+        return;
+    }
     ApplyStateToButtons();
     if (layout_changed && !GetLocalBounds().IsEmpty()) {
         Arrange(GetBounds());
@@ -1084,6 +1099,10 @@ void ExplorerCommandBar::OnPaint(const ui::PaintContext& ctx) {
     if (!ctx.IsValid()) {
         return;
     }
+    if (!ctx.clip_rect_dip.IsEmpty() &&
+        !GetWindowBounds().Inflate(2.0f, 2.0f).Intersects(ctx.clip_rect_dip)) {
+        return;
+    }
 
     const RectF local = GetLocalBounds();
     const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
@@ -1117,6 +1136,10 @@ void ExplorerCommandBar::OnPaint(const ui::PaintContext& ctx) {
 
 void ExplorerCommandBar::OnPaintOverlay(const ui::PaintContext& ctx) {
     if (!ctx.IsValid()) {
+        return;
+    }
+    if (!ctx.clip_rect_dip.IsEmpty() &&
+        !GetWindowBounds().Inflate(2.0f, 2.0f).Intersects(ctx.clip_rect_dip)) {
         return;
     }
 

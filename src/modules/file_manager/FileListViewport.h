@@ -240,6 +240,13 @@ private:
     void HandleItemCheckboxClick(size_t display_index, const ui::MouseEvent& event);
     void ToggleSelectAllFromHeader();
     void UpdateHoveredItemCheckbox(PointF viewport_local_pos_dip);
+    void InvalidateDetailsHeaderRect();
+    void InvalidateViewportItemPair(std::optional<size_t> old_index, std::optional<size_t> new_index);
+    void InvalidateHeaderCheckboxIfStateChanged(
+        size_t prev_selected_count,
+        size_t new_selected_count,
+        size_t total_visible);
+    void SetDropHighlightedIndex(std::optional<size_t> next_highlight);
 
     void SyncViewportModeAndMetrics();
     void SyncHorizontalScrollBar();

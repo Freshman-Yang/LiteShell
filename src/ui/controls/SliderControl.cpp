@@ -60,13 +60,22 @@ void SliderControl::Invalidate() {
         return;
     }
     const RectF local_rc = GetLocalBounds();
-    // Include floating value bubble overhang above/below and horizontally past track edges
-    InvalidateLocalRect(RectF{
-        -24.0f,
-        -34.0f,
-        local_rc.Width() + 24.0f,
-        local_rc.Height() + 34.0f,
-    });
+    if (visual_style_ == SliderVisualStyle::Standard && show_value_bubble_ && is_dragging_) {
+        // Include floating value bubble overhang above/below and horizontally past track edges
+        InvalidateLocalRect(RectF{
+            -24.0f,
+            -34.0f,
+            local_rc.Width() + 24.0f,
+            local_rc.Height() + 34.0f,
+        });
+        return;
+    }
+    if (visual_style_ == SliderVisualStyle::Standard) {
+        // Cover thumb hover/drag halo overhang around track edges
+        InvalidateLocalRect(local_rc.Inflate(4.0f, 4.0f));
+        return;
+    }
+    InvalidateLocalRect(local_rc);
 }
 
 bool SliderControl::IsTrailingButtonInteractive() const noexcept {
@@ -198,6 +207,12 @@ SizeF SliderControl::Measure(const SizeF& available_size_dip) {
 void SliderControl::OnPaint(const PaintContext& ctx) {
     if (!ctx.IsValid()) {
         return;
+    }
+    if (!ctx.clip_rect_dip.IsEmpty()) {
+        const float margin = (visual_style_ == SliderVisualStyle::Standard) ? 4.0f : 1.0f;
+        if (!GetWindowBounds().Inflate(margin, margin).Intersects(ctx.clip_rect_dip)) {
+            return;
+        }
     }
 
     const bool is_enabled = IsEffectivelyEnabled();
@@ -670,6 +685,13 @@ void SliderControl::OnPaintOverlay(const PaintContext& ctx) {
     const float max_left = (std::max)(min_left, local_rc.Width() + 8.0f - bubble_w);
     const float bubble_left = std::clamp(thumb_center.x - bubble_w * 0.5f, min_left, max_left);
     const RectF bubble_rc = RectF::FromXYWH(bubble_left, bubble_y, bubble_w, kBubbleH);
+    if (!ctx.clip_rect_dip.IsEmpty()) {
+        const RectF win_bounds = GetWindowBounds();
+        const RectF win_bubble = bubble_rc.Offset(win_bounds.left, win_bounds.top).Inflate(1.5f, 1.5f);
+        if (!win_bubble.Intersects(ctx.clip_rect_dip)) {
+            return;
+        }
+    }
 
     const bool is_dark_theme = (ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary).r > 0.5f);
     const ColorRgba bg_col = is_dark_theme
@@ -898,10 +920,11 @@ void SliderControl::OnMouseUp(MouseEvent& event) {
     }
 
     if (is_dragging_) {
+        // Invalidate while is_dragging_ is still true so the disappearing value bubble rect is cleared
+        Invalidate();
         is_dragging_ = false;
         ReleaseMouseCapture();
         ShowInlineValueTransient(false, 420.0f);
-        Invalidate();
         event.handled = true;
     }
 }
@@ -909,13 +932,14 @@ void SliderControl::OnMouseUp(MouseEvent& event) {
 void SliderControl::OnMouseCaptureLost() {
     if (is_dragging_ || is_leading_pressed_ || is_trailing_pressed_) {
         const bool was_dragging = is_dragging_;
+        // Invalidate before clearing is_dragging_ so any active value bubble overhang is erased
+        Invalidate();
         is_dragging_ = false;
         is_leading_pressed_ = false;
         is_trailing_pressed_ = false;
         if (was_dragging) {
             ShowInlineValueTransient(false, 420.0f);
         }
-        Invalidate();
     }
 }
 

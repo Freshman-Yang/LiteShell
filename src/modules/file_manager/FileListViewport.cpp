@@ -313,8 +313,9 @@ public:
 
     void OnMouseLeave(ui::MouseEvent& event) override {
         if (owner_ != nullptr && owner_->hovered_checkbox_index_.has_value()) {
+            const auto prev_cb = owner_->hovered_checkbox_index_;
             owner_->hovered_checkbox_index_.reset();
-            owner_->Invalidate();
+            owner_->InvalidateViewportItemPair(prev_cb, std::nullopt);
         }
         ui::VirtualizedViewport::OnMouseLeave(event);
     }
@@ -2023,6 +2024,13 @@ void FileListViewport::OnPaintOverlay(const ui::PaintContext& ctx) {
 void FileListViewport::PaintDetailsHeaderBar(const ui::PaintContext& ctx) {
     const RectF local = GetLocalBounds();
     const RectF hdr_rect = RectF::FromXYWH(0.0f, 0.0f, local.Width(), kDetailsHeaderHeightDip);
+    if (!ctx.clip_rect_dip.IsEmpty()) {
+        const RectF win_bounds = GetWindowBounds();
+        const RectF hdr_win = hdr_rect.Offset(win_bounds.left, win_bounds.top);
+        if (!hdr_win.Inflate(2.0f, 2.0f).Intersects(ctx.clip_rect_dip)) {
+            return;
+        }
+    }
 
     const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
     if (auto* surf = ctx.brushes->GetOrCreateSolidBrush(surf_pal.details_header)) {
@@ -2793,9 +2801,12 @@ void FileListViewport::HandleItemCheckboxClick(size_t display_index, const ui::M
 
     const DirectoryEntry& entry = snapshot_->GetSortedEntry(display_index);
     const bool has_shift = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
+    const auto prev_focused = focused_display_index_;
+    const size_t prev_sel_count = selected_id_hashes_.size();
+    const bool is_shift_range = (has_shift && selection_anchor_index_.has_value());
 
     shift_range_active_ = false;
-    if (has_shift && selection_anchor_index_.has_value()) {
+    if (is_shift_range) {
         InvalidateSelectionSummaryCache();
         const size_t lo = (std::min)(*selection_anchor_index_, display_index);
         const size_t hi = (std::max)(*selection_anchor_index_, display_index);
@@ -2822,7 +2833,18 @@ void FileListViewport::HandleItemCheckboxClick(size_t display_index, const ui::M
     }
 
     NotifySelectionChanged();
-    Invalidate();
+    const size_t new_sel_count = selected_id_hashes_.size();
+    const bool sole_border_changed =
+        (view_mode_ == FileExplorerViewMode::Details) &&
+        ((prev_sel_count == 1 && new_sel_count > 1) ||
+         (prev_sel_count > 1 && new_sel_count == 1));
+    if (is_shift_range || sole_border_changed) {
+        Invalidate();
+    } else {
+        InvalidateViewportItemPair(prev_focused, display_index);
+        InvalidateHeaderCheckboxIfStateChanged(
+            prev_sel_count, new_sel_count, snapshot_->GetVisibleCount());
+    }
 }
 
 void FileListViewport::ToggleSelectAllFromHeader() {
@@ -2837,14 +2859,57 @@ void FileListViewport::ToggleSelectAllFromHeader() {
     }
 }
 
+void FileListViewport::InvalidateDetailsHeaderRect() {
+    const RectF local = GetLocalBounds();
+    if (!local.IsEmpty()) {
+        InvalidateLocalRect(
+            RectF::FromXYWH(0.0f, 0.0f, local.Width(), kDetailsHeaderHeightDip).Inflate(2.0f, 2.0f));
+    }
+}
+
+void FileListViewport::InvalidateViewportItemPair(
+    std::optional<size_t> old_index,
+    std::optional<size_t> new_index) {
+    if (viewport_) {
+        viewport_->InvalidateItemPair(old_index, new_index);
+    } else {
+        Invalidate();
+    }
+}
+
+void FileListViewport::InvalidateHeaderCheckboxIfStateChanged(
+    size_t prev_selected_count,
+    size_t new_selected_count,
+    size_t total_visible) {
+    if (view_mode_ != FileExplorerViewMode::Details || !show_item_checkboxes_) {
+        return;
+    }
+    const bool prev_empty = (prev_selected_count == 0);
+    const bool new_empty = (new_selected_count == 0);
+    const bool prev_all = (total_visible > 0 && prev_selected_count >= total_visible);
+    const bool new_all = (total_visible > 0 && new_selected_count >= total_visible);
+    if (prev_empty != new_empty || prev_all != new_all) {
+        InvalidateLocalRect(GetHeaderSelectAllCheckboxRectDip().Inflate(2.0f, 2.0f));
+    }
+}
+
+void FileListViewport::SetDropHighlightedIndex(std::optional<size_t> next_highlight) {
+    if (drop_highlighted_index_ != next_highlight) {
+        const auto prev = drop_highlighted_index_;
+        drop_highlighted_index_ = next_highlight;
+        InvalidateViewportItemPair(prev, drop_highlighted_index_);
+    }
+}
+
 void FileListViewport::UpdateHoveredItemCheckbox(PointF viewport_local_pos_dip) {
     std::optional<size_t> next_cb;
     if (show_item_checkboxes_ && !IsPointInDetailsRightBlankZone(viewport_local_pos_dip)) {
         next_cb = HitTestItemCheckboxAtViewportPoint(viewport_local_pos_dip);
     }
     if (next_cb != hovered_checkbox_index_) {
+        const auto prev_cb = hovered_checkbox_index_;
         hovered_checkbox_index_ = next_cb;
-        Invalidate();
+        InvalidateViewportItemPair(prev_cb, hovered_checkbox_index_);
     }
 }
 
@@ -2898,14 +2963,14 @@ void FileListViewport::OnMouseMove(ui::MouseEvent& event) {
         const auto div_idx = HitTestHeaderDividerIndex(pt);
         if (div_idx != hovered_divider_col_) {
             hovered_divider_col_ = div_idx;
-            Invalidate();
+            InvalidateDetailsHeaderRect();
         }
         if (div_idx.has_value()) {
             SetCursor(ui::CursorType::SizeWE);
             if (hovered_header_col_.has_value() || hovered_header_checkbox_) {
                 hovered_header_col_.reset();
                 hovered_header_checkbox_ = false;
-                Invalidate();
+                InvalidateDetailsHeaderRect();
             }
             event.handled = true;
             return;
@@ -2917,7 +2982,7 @@ void FileListViewport::OnMouseMove(ui::MouseEvent& event) {
             if (!hovered_header_checkbox_ || hovered_header_col_.has_value()) {
                 hovered_header_checkbox_ = true;
                 hovered_header_col_.reset();
-                Invalidate();
+                InvalidateDetailsHeaderRect();
             }
             event.handled = true;
             return;
@@ -2926,7 +2991,7 @@ void FileListViewport::OnMouseMove(ui::MouseEvent& event) {
         if (col_idx != hovered_header_col_ || hovered_header_checkbox_) {
             hovered_header_checkbox_ = false;
             hovered_header_col_ = col_idx;
-            Invalidate();
+            InvalidateDetailsHeaderRect();
         }
         event.handled = true;
         return;
@@ -2936,7 +3001,7 @@ void FileListViewport::OnMouseMove(ui::MouseEvent& event) {
         hovered_header_col_.reset();
         hovered_divider_col_.reset();
         hovered_header_checkbox_ = false;
-        Invalidate();
+        InvalidateDetailsHeaderRect();
     }
     SetCursor(ui::CursorType::Arrow);
 
@@ -2952,13 +3017,20 @@ void FileListViewport::OnMouseMove(ui::MouseEvent& event) {
 
 void FileListViewport::OnMouseLeave(ui::MouseEvent& event) {
     (void)event;
-    if (hovered_header_col_.has_value() || hovered_divider_col_.has_value() ||
-        hovered_header_checkbox_ || hovered_checkbox_index_.has_value()) {
+    const bool had_hdr_hover =
+        hovered_header_col_.has_value() || hovered_divider_col_.has_value() || hovered_header_checkbox_;
+    const auto prev_cb_idx = hovered_checkbox_index_;
+    if (had_hdr_hover || prev_cb_idx.has_value()) {
         hovered_header_col_.reset();
         hovered_divider_col_.reset();
         hovered_header_checkbox_ = false;
         hovered_checkbox_index_.reset();
-        Invalidate();
+        if (had_hdr_hover) {
+            InvalidateDetailsHeaderRect();
+        }
+        if (prev_cb_idx.has_value()) {
+            InvalidateViewportItemPair(prev_cb_idx, std::nullopt);
+        }
     }
     SetCursor(ui::CursorType::Arrow);
 }
@@ -3166,6 +3238,14 @@ void FileListViewport::HandleItemClick(size_t display_index, const ui::MouseEven
     const bool has_shift = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift);
     const bool has_alt = ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Alt);
 
+    const auto prev_focused = focused_display_index_;
+    const size_t prev_sel_count = selected_id_hashes_.size();
+    const size_t total_vis = snapshot_->GetVisibleCount();
+    const bool prev_sole_was_focused =
+        (prev_sel_count == 1 && prev_focused.has_value() && *prev_focused < total_vis &&
+         selected_id_hashes_.contains(snapshot_->GetSortedEntry(*prev_focused).id_hash));
+    bool can_narrow_invalidate = false;
+
     shift_range_active_ = false;
     if (has_shift && selection_anchor_index_.has_value()) {
         InvalidateSelectionSummaryCache();
@@ -3194,9 +3274,11 @@ void FileListViewport::HandleItemClick(size_t display_index, const ui::MouseEven
         }
         focused_display_index_ = display_index;
         selection_anchor_index_ = display_index;
+        can_narrow_invalidate = true;
     } else {
         const bool was_sole_selected =
             (selected_id_hashes_.size() == 1 && selected_id_hashes_.contains(entry.id_hash));
+        can_narrow_invalidate = (prev_sel_count == 0) || prev_sole_was_focused || was_sole_selected;
         selected_id_hashes_.clear();
         selected_id_hashes_.insert(entry.id_hash);
         cached_selected_files_bytes_ = entry.is_directory ? 0ULL : entry.file_size;
@@ -3228,7 +3310,9 @@ void FileListViewport::HandleItemClick(size_t display_index, const ui::MouseEven
 
                 if (held_ms >= dbl_ms) {
                     NotifySelectionChanged();
-                    Invalidate();
+                    InvalidateViewportItemPair(prev_focused, display_index);
+                    InvalidateHeaderCheckboxIfStateChanged(
+                        prev_sel_count, selected_id_hashes_.size(), total_vis);
                     HandleSlowRenameTimer();
                     return;
                 }
@@ -3245,7 +3329,18 @@ void FileListViewport::HandleItemClick(size_t display_index, const ui::MouseEven
     }
 
     NotifySelectionChanged();
-    Invalidate();
+    const size_t new_sel_count = selected_id_hashes_.size();
+    const bool sole_border_changed =
+        (view_mode_ == FileExplorerViewMode::Details) &&
+        ((prev_sel_count == 1 && new_sel_count > 1) ||
+         (prev_sel_count > 1 && new_sel_count == 1));
+    if (can_narrow_invalidate && !sole_border_changed) {
+        InvalidateViewportItemPair(prev_focused, display_index);
+        InvalidateHeaderCheckboxIfStateChanged(
+            prev_sel_count, new_sel_count, total_vis);
+    } else {
+        Invalidate();
+    }
 }
 
 void FileListViewport::HandleItemDoubleClick(size_t display_index, const ui::MouseEvent& event) {
@@ -4738,6 +4833,9 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
             h->SetFocusFromKeyboard(true);
         }
         const size_t count = snapshot_->GetVisibleCount();
+        const auto prev_focused = focused_display_index_;
+        const size_t prev_sel_count = selected_id_hashes_.size();
+        const float prev_scroll_y = viewport_ ? viewport_->GetScrollOffsetY() : 0.0f;
         const size_t idx = (focused_display_index_.has_value() && *focused_display_index_ < count)
             ? *focused_display_index_
             : 0;
@@ -4763,7 +4861,20 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
             viewport_->EnsureItemVisible(idx, false);
         }
         NotifySelectionChanged();
-        Invalidate();
+        const size_t new_sel_count = selected_id_hashes_.size();
+        const bool sole_border_changed =
+            (view_mode_ == FileExplorerViewMode::Details) &&
+            ((prev_sel_count == 1 && new_sel_count > 1) ||
+             (prev_sel_count > 1 && new_sel_count == 1));
+        const bool scroll_changed =
+            viewport_ && std::abs(viewport_->GetScrollOffsetY() - prev_scroll_y) > 0.01f;
+        if (scroll_changed || sole_border_changed) {
+            Invalidate();
+        } else {
+            InvalidateViewportItemPair(prev_focused, idx);
+            InvalidateHeaderCheckboxIfStateChanged(
+                prev_sel_count, new_sel_count, count);
+        }
         event.handled = true;
         return;
     }
@@ -4795,7 +4906,13 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
             h->SetFocusFromKeyboard(true);
         }
         const size_t count = snapshot_->GetVisibleCount();
+        const auto prev_focused = focused_display_index_;
+        const size_t prev_sel_count = selected_id_hashes_.size();
+        const float prev_scroll_y = viewport_ ? viewport_->GetScrollOffsetY() : 0.0f;
         const bool had_focus_item = focused_display_index_.has_value() && *focused_display_index_ < count;
+        const bool prev_sole_was_focused =
+            (prev_sel_count == 1 && had_focus_item &&
+             selected_id_hashes_.contains(snapshot_->GetSortedEntry(*focused_display_index_).id_hash));
         size_t cur = had_focus_item ? *focused_display_index_ : 0;
         size_t next = cur;
 
@@ -4833,14 +4950,19 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
             next = (std::min)(count - 1, cur + page_step);
         }
 
+        bool can_narrow_invalidate = false;
         focused_display_index_ = next;
         if (ctrl && !shift) {
             // Ctrl+Arrow moves focus cursor without altering existing selections (for Space multi-toggle)
             shift_range_active_ = false;
+            can_narrow_invalidate = true;
         } else if (!shift) {
+            const DirectoryEntry& next_entry = snapshot_->GetSortedEntry(next);
+            const bool was_sole_next =
+                (prev_sel_count == 1 && selected_id_hashes_.contains(next_entry.id_hash));
+            can_narrow_invalidate = (prev_sel_count == 0) || prev_sole_was_focused || was_sole_next;
             selection_anchor_index_ = next;
             selected_id_hashes_.clear();
-            const DirectoryEntry& next_entry = snapshot_->GetSortedEntry(next);
             selected_id_hashes_.insert(next_entry.id_hash);
             cached_selected_files_bytes_ = next_entry.is_directory ? 0ULL : next_entry.file_size;
             selection_summary_cache_valid_ = true;
@@ -4907,7 +5029,15 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
             viewport_->EnsureItemVisible(next, false);
         }
         NotifySelectionChanged();
-        Invalidate();
+        const bool scroll_changed =
+            viewport_ && std::abs(viewport_->GetScrollOffsetY() - prev_scroll_y) > 0.01f;
+        if (can_narrow_invalidate && !scroll_changed) {
+            InvalidateViewportItemPair(prev_focused, next);
+            InvalidateHeaderCheckboxIfStateChanged(
+                prev_sel_count, selected_id_hashes_.size(), count);
+        } else {
+            Invalidate();
+        }
         event.handled = true;
     }
 }
@@ -4990,10 +5120,7 @@ shell_view::DropTargetHitResult FileListViewport::HitTestOleDropTarget(
         return res;
     }
     if (snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume) {
-        if (drop_highlighted_index_.has_value()) {
-            drop_highlighted_index_.reset();
-            Invalidate();
-        }
+        SetDropHighlightedIndex(std::nullopt);
         return res;
     }
 
@@ -5047,10 +5174,7 @@ shell_view::DropTargetHitResult FileListViewport::HitTestOleDropTarget(
                     res.target_path = desktop_model_->GetUserProfilePath().wstring();
                     res.target_display_name = std::wstring(item.display_name);
                 }
-                if (next_highlight != drop_highlighted_index_) {
-                    drop_highlighted_index_ = next_highlight;
-                    Invalidate();
-                }
+                SetDropHighlightedIndex(next_highlight);
                 return res;
             }
 
@@ -5059,10 +5183,7 @@ shell_view::DropTargetHitResult FileListViewport::HitTestOleDropTarget(
                 res.kind = shell_view::DropEntityKind::SubFolderItem;
                 res.target_path = std::wstring(item.full_path);
                 res.target_display_name = std::wstring(item.display_name);
-                if (next_highlight != drop_highlighted_index_) {
-                    drop_highlighted_index_ = next_highlight;
-                    Invalidate();
-                }
+                SetDropHighlightedIndex(next_highlight);
                 return res;
             }
             if (item.is_shortcut) {
@@ -5085,10 +5206,7 @@ shell_view::DropTargetHitResult FileListViewport::HitTestOleDropTarget(
                         ? std::wstring(item.full_path)
                         : resolved.resolved_target;
                     res.target_display_name = std::wstring(item.display_name);
-                    if (next_highlight != drop_highlighted_index_) {
-                        drop_highlighted_index_ = next_highlight;
-                        Invalidate();
-                    }
+                    SetDropHighlightedIndex(next_highlight);
                     return res;
                 }
                 // Non-folder / non-exe shortcuts (.url or document .lnk) fall through to current folder
@@ -5097,19 +5215,13 @@ shell_view::DropTargetHitResult FileListViewport::HitTestOleDropTarget(
                 res.kind = shell_view::DropEntityKind::ExecutableOrShortcutItem;
                 res.target_path = std::wstring(item.full_path);
                 res.target_display_name = std::wstring(item.display_name);
-                if (next_highlight != drop_highlighted_index_) {
-                    drop_highlighted_index_ = next_highlight;
-                    Invalidate();
-                }
+                SetDropHighlightedIndex(next_highlight);
                 return res;
             }
         }
     }
 
-    if (drop_highlighted_index_.has_value()) {
-        drop_highlighted_index_.reset();
-        Invalidate();
-    }
+    SetDropHighlightedIndex(std::nullopt);
 
     res.kind = shell_view::DropEntityKind::FolderOrBlankBackground;
     if (snapshot_->folder_path == shell_view::kVirtualPathDesktop) {
@@ -5131,10 +5243,7 @@ void FileListViewport::StopOleDragEdgeAutoScroll() noexcept {
     ole_drag_cached_count_ = 0;
     ole_drag_cached_first_path_.clear();
     ole_drag_source_hashes_.clear();
-    if (drop_highlighted_index_.has_value()) {
-        drop_highlighted_index_.reset();
-        Invalidate();
-    }
+    SetDropHighlightedIndex(std::nullopt);
 }
 
 } // namespace liteshell::modules::file_manager

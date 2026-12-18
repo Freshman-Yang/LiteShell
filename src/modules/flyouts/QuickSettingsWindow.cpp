@@ -217,6 +217,15 @@ public:
         return true;
     }
 
+    void Invalidate() override {
+        if (is_dragging_tile_) {
+            // Floating dragged tile may overhang board bounds by up to 6-8 DIP; match OnPaint's 10 DIP guard (+2 DIP in InvalidateLocalRect)
+            InvalidateLocalRect(GetLocalBounds().Inflate(8.0f, 8.0f));
+        } else {
+            Widget::Invalidate();
+        }
+    }
+
     void ResetInteractionState(bool reset_page = false) noexcept {
         if (is_dragging_tile_ && owner_ != nullptr && !pre_drag_order_.empty()) {
             owner_->small_tile_order_ = pre_drag_order_;
@@ -395,15 +404,18 @@ public:
 
         const HitTarget next = HitTestPoint(event.local_pos_dip);
         if (next != hovered_hit_) {
+            const HitTarget prev = hovered_hit_;
             hovered_hit_ = next;
-            Invalidate();
+            InvalidateHitTarget(prev);
+            InvalidateHitTarget(next);
         }
     }
 
     void OnMouseLeave(MouseEvent& /*event*/) override {
         if (!is_dragging_tile_ && hovered_hit_.kind != HitKind::None) {
+            const HitTarget prev = hovered_hit_;
             hovered_hit_ = HitTarget{};
-            Invalidate();
+            InvalidateHitTarget(prev);
         }
     }
 
@@ -434,13 +446,13 @@ public:
                 pre_drag_order_.clear();
             }
             CaptureMouse();
-            Invalidate();
+            InvalidateHitTarget(ht);
             event.handled = true;
         } else if (event.button == MouseButton::Right) {
             pressed_right_hit_ = ht;
             pressed_left_hit_ = HitTarget{};
             CaptureMouse();
-            Invalidate();
+            InvalidateHitTarget(ht);
             event.handled = true;
         }
     }
@@ -467,14 +479,21 @@ public:
                 if (order_changed) {
                     owner_->PersistSmallTileOrder();
                 }
-                Invalidate();
+                InvalidateLocalRect(GetLocalBounds().Inflate(8.0f, 8.0f));
                 event.handled = true;
                 return;
             }
 
+            const HitTarget prev_hovered = hovered_hit_;
             const HitTarget released = HitTestPoint(event.local_pos_dip);
             hovered_hit_ = released;
-            Invalidate();
+            InvalidateHitTarget(pressed);
+            if (prev_hovered != pressed) {
+                InvalidateHitTarget(prev_hovered);
+            }
+            if (released != pressed && released != prev_hovered) {
+                InvalidateHitTarget(released);
+            }
             const bool is_win11 = (owner_->layout_style_ == QuickSettingsLayoutStyle::Win11);
             const bool same_non_split_small_tile =
                 !is_win11 &&
@@ -492,7 +511,10 @@ public:
             ReleaseMouseCapture();
 
             const HitTarget released = HitTestPoint(event.local_pos_dip);
-            Invalidate();
+            InvalidateHitTarget(pressed);
+            if (released != pressed) {
+                InvalidateHitTarget(released);
+            }
             const bool same_small_tile =
                 (pressed.kind == HitKind::TileIcon || pressed.kind == HitKind::TileLabel) &&
                 (released.kind == HitKind::TileIcon || released.kind == HitKind::TileLabel) &&
@@ -512,12 +534,20 @@ public:
         if (pressed_left_hit_.kind != HitKind::None ||
             pressed_right_hit_.kind != HitKind::None ||
             is_dragging_tile_) {
+            const bool was_dragging = is_dragging_tile_;
+            const HitTarget prev_left = pressed_left_hit_;
+            const HitTarget prev_right = pressed_right_hit_;
             pressed_left_hit_ = HitTarget{};
             pressed_right_hit_ = HitTarget{};
             is_dragging_tile_ = false;
             drag_tile_.reset();
             pre_drag_order_.clear();
-            Invalidate();
+            if (was_dragging) {
+                InvalidateLocalRect(GetLocalBounds().Inflate(8.0f, 8.0f));
+            } else {
+                InvalidateHitTarget(prev_left);
+                InvalidateHitTarget(prev_right);
+            }
         }
     }
 
@@ -677,6 +707,10 @@ public:
 
     void OnPaint(const PaintContext& ctx) override {
         if (!ctx.IsValid() || owner_ == nullptr) {
+            return;
+        }
+        if (!ctx.clip_rect_dip.IsEmpty() &&
+            !GetWindowBounds().Inflate(10.0f, 10.0f).Intersects(ctx.clip_rect_dip)) {
             return;
         }
 
@@ -931,6 +965,46 @@ private:
         return -1;
     }
 
+    void InvalidateHitTarget(const HitTarget& ht) {
+        if (owner_ == nullptr || ht.kind == HitKind::None) {
+            return;
+        }
+        const auto m = owner_->ComputeMainLayoutMetrics();
+        RectF rc{};
+        switch (ht.kind) {
+            case HitKind::WlanCircle:
+            case HitKind::WlanRow:
+                rc = GetWlanPillRect(m);
+                break;
+            case HitKind::BtCircle:
+            case HitKind::BtRow:
+                rc = GetBtPillRect(m);
+                break;
+            case HitKind::TileIcon:
+            case HitKind::TileLabel: {
+                const int slot = FindVisibleTileSlot(m, ht.tile_id);
+                if (slot >= 0) {
+                    rc = GetSmallTileCellRect(m, slot);
+                    if (m.style == QuickSettingsLayoutStyle::Win11) {
+                        rc.top -= win11_scroll_offset_y_;
+                        rc.bottom -= win11_scroll_offset_y_;
+                    }
+                }
+                break;
+            }
+            case HitKind::Win11PageDot: {
+                const float grid_w = GetWin11GridWidth(m);
+                rc = RectF::FromXYWH(grid_w + 2.0f, 0.0f, 16.0f, m.board_h);
+                break;
+            }
+            case HitKind::None:
+                return;
+        }
+        if (!rc.IsEmpty()) {
+            InvalidateLocalRect(rc.Inflate(2.0f, 2.0f));
+        }
+    }
+
     [[nodiscard]] std::optional<int> HitTestWin11PageDotForDrag(
         const MainLayoutMetrics& m,
         PointF pt) const noexcept {
@@ -1082,11 +1156,19 @@ private:
         const bool show_kb_focus =
             IsFocused() && (GetHost() != nullptr && GetHost()->IsFocusFromKeyboard());
         const int conn_count = (metrics.show_wlan ? 1 : 0) + (metrics.show_bt ? 1 : 0);
-        wlan_sub_truncated_ = false;
-        bt_sub_truncated_ = false;
-        cast_label_truncated_ = false;
-        wlan_live_tooltip_.clear();
-        bt_live_tooltip_.clear();
+        const bool has_clip = !ctx.clip_rect_dip.IsEmpty();
+        const RectF win_bounds = GetWindowBounds();
+        const RectF local_clip = has_clip
+            ? ctx.clip_rect_dip.Offset(-win_bounds.left, -win_bounds.top).Inflate(2.0f, 2.0f)
+            : RectF{};
+        if (!metrics.show_wlan) {
+            wlan_sub_truncated_ = false;
+            wlan_live_tooltip_.clear();
+        }
+        if (!metrics.show_bt) {
+            bt_sub_truncated_ = false;
+            bt_live_tooltip_.clear();
+        }
 
         auto* fmt_conn_single = ctx.brushes->GetOrCreateTextFormat(
             L"", 13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -1201,49 +1283,59 @@ private:
 
         int next_conn_focus = 0;
         if (metrics.show_wlan) {
-            std::wstring wlan_live;
-            if (owner_->radio_snapshot_.wlan_enabled &&
-                owner_->radio_snapshot_.wlan_connected &&
-                !owner_->radio_snapshot_.wlan_ssid.empty()) {
-                wlan_live = owner_->radio_snapshot_.wlan_ssid;
+            const int wlan_focus = next_conn_focus++;
+            const RectF wlan_rc = GetWlanPillRect(metrics);
+            if (!has_clip || wlan_rc.Intersects(local_clip)) {
+                wlan_sub_truncated_ = false;
+                std::wstring wlan_live;
+                if (owner_->radio_snapshot_.wlan_enabled &&
+                    owner_->radio_snapshot_.wlan_connected &&
+                    !owner_->radio_snapshot_.wlan_ssid.empty()) {
+                    wlan_live = owner_->radio_snapshot_.wlan_ssid;
+                }
+                wlan_live_tooltip_ = wlan_live;
+                const FluentIconGlyph wlan_glyph =
+                    (owner_->radio_snapshot_.wlan_enabled && owner_->radio_snapshot_.wlan_connected)
+                        ? core::ResolveWifiSignalGlyph(owner_->radio_snapshot_.wlan_signal_quality)
+                        : FluentIconGlyph::Wifi;
+                draw_conn_card(
+                    wlan_rc,
+                    wlan_focus,
+                    HitKind::WlanCircle,
+                    HitKind::WlanRow,
+                    wlan_glyph,
+                    L"WLAN",
+                    wlan_live,
+                    owner_->radio_snapshot_.wlan_enabled,
+                    &wlan_sub_truncated_);
             }
-            wlan_live_tooltip_ = wlan_live;
-            const FluentIconGlyph wlan_glyph =
-                (owner_->radio_snapshot_.wlan_enabled && owner_->radio_snapshot_.wlan_connected)
-                    ? core::ResolveWifiSignalGlyph(owner_->radio_snapshot_.wlan_signal_quality)
-                    : FluentIconGlyph::Wifi;
-            draw_conn_card(
-                GetWlanPillRect(metrics),
-                next_conn_focus++,
-                HitKind::WlanCircle,
-                HitKind::WlanRow,
-                wlan_glyph,
-                L"WLAN",
-                wlan_live,
-                owner_->radio_snapshot_.wlan_enabled,
-                &wlan_sub_truncated_);
         }
 
         if (metrics.show_bt) {
-            std::wstring bt_live;
-            if (owner_->bluetooth_snapshot_.enabled &&
-                !owner_->bluetooth_snapshot_.primary_connected_name.empty()) {
-                bt_live = owner_->bluetooth_snapshot_.primary_connected_name;
-                if (owner_->bluetooth_snapshot_.connected_count > 1) {
-                    bt_live += std::format(L" (+{})", owner_->bluetooth_snapshot_.connected_count - 1);
+            const int bt_focus = next_conn_focus++;
+            const RectF bt_rc = GetBtPillRect(metrics);
+            if (!has_clip || bt_rc.Intersects(local_clip)) {
+                bt_sub_truncated_ = false;
+                std::wstring bt_live;
+                if (owner_->bluetooth_snapshot_.enabled &&
+                    !owner_->bluetooth_snapshot_.primary_connected_name.empty()) {
+                    bt_live = owner_->bluetooth_snapshot_.primary_connected_name;
+                    if (owner_->bluetooth_snapshot_.connected_count > 1) {
+                        bt_live += std::format(L" (+{})", owner_->bluetooth_snapshot_.connected_count - 1);
+                    }
                 }
+                bt_live_tooltip_ = bt_live;
+                draw_conn_card(
+                    bt_rc,
+                    bt_focus,
+                    HitKind::BtCircle,
+                    HitKind::BtRow,
+                    FluentIconGlyph::Bluetooth,
+                    TrZhEnC(L"蓝牙", L"Bluetooth"),
+                    bt_live,
+                    owner_->bluetooth_snapshot_.enabled,
+                    &bt_sub_truncated_);
             }
-            bt_live_tooltip_ = bt_live;
-            draw_conn_card(
-                GetBtPillRect(metrics),
-                next_conn_focus++,
-                HitKind::BtCircle,
-                HitKind::BtRow,
-                FluentIconGlyph::Bluetooth,
-                TrZhEnC(L"蓝牙", L"Bluetooth"),
-                bt_live,
-                owner_->bluetooth_snapshot_.enabled,
-                &bt_sub_truncated_);
         }
 
         // 4-Column Minimalist Modular Tiles (78x52 R=12 pure-icon tile + external label below)
@@ -1367,6 +1459,9 @@ private:
         for (size_t i = 0; i < metrics.visible_tiles.size(); ++i) {
             const SmallTileId id = metrics.visible_tiles[i];
             const RectF cell = GetSmallTileCellRect(metrics, static_cast<int>(i));
+            if (has_clip && !cell.Intersects(local_clip)) {
+                continue;
+            }
             if (is_dragging_tile_ && drag_tile_.has_value() && *drag_tile_ == id) {
                 const ColorRgba slot_bg = ColorRgba{
                     accent_raw.r, accent_raw.g, accent_raw.b, (is_dark ? 0.18f : 0.14f) * op};
@@ -1541,6 +1636,11 @@ private:
         EnsureValidWin11Page(metrics);
         const float grid_w = GetWin11GridWidth(metrics);
         const float scroll_y = win11_scroll_offset_y_;
+        const bool has_clip = !ctx.clip_rect_dip.IsEmpty();
+        const RectF win_bounds = GetWindowBounds();
+        const RectF local_clip = has_clip
+            ? ctx.clip_rect_dip.Offset(-win_bounds.left, -win_bounds.top).Inflate(2.0f, 2.0f)
+            : RectF{};
 
         auto get_scrolled_cell = [&](int slot) noexcept -> RectF {
             RectF rc = GetWin11GridCellRect(metrics, slot);
@@ -1559,6 +1659,9 @@ private:
             const SmallTileId id = metrics.visible_tiles[i];
             const RectF cell = get_scrolled_cell(grid_slot);
             if (cell.bottom < -2.0f || cell.top > metrics.board_h + 2.0f) {
+                continue;
+            }
+            if (has_clip && !cell.Intersects(local_clip)) {
                 continue;
             }
             if (is_dragging_tile_ && drag_tile_.has_value() && *drag_tile_ == id) {
@@ -1603,7 +1706,7 @@ private:
 
         // Right-side vertical pagination indicator dots (Win11 24H2 / StartPinnedGridView style)
         const int page_count = GetWin11PageCount(metrics);
-        if (page_count > 1) {
+        if (page_count > 1 && (!has_clip || local_clip.right >= grid_w + 2.0f)) {
             const float cx = grid_w + 9.0f;
             const float total_h = static_cast<float>(page_count) * kWin11PageDotSpacingDip;
             const float start_y = metrics.board_h * 0.5f - total_h * 0.5f;
@@ -2110,21 +2213,30 @@ public:
         const ColorRgba border_raw = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderSubtle);
 
         if (metrics.style == QuickSettingsLayoutStyle::Win11) {
+            const bool has_clip = !ctx.clip_rect_dip.IsEmpty();
+            const RectF win_bounds = GetWindowBounds();
+            const RectF local_clip = has_clip
+                ? ctx.clip_rect_dip.Offset(-win_bounds.left, -win_bounds.top)
+                : RectF{};
+
             // 1. Hairline divider between 3xN tile grid and thin-track sliders
             if (metrics.board_h > 0.5f) {
                 const float div_y = LayoutEngine::SnapDipToPixel(metrics.divider_y, ctx.dpi);
-                if (auto* div_b = ctx.brushes->GetOrCreateSolidBrush(border_raw.WithAlpha(border_raw.a * 0.55f * op))) {
-                    ctx.dc->DrawLine(
-                        D2D1::Point2F(metrics.outer_pad, div_y),
-                        D2D1::Point2F(local.Width() - metrics.outer_pad, div_y),
-                        div_b,
-                        1.0f);
+                if (!has_clip || (local_clip.bottom >= div_y - 1.5f && local_clip.top <= div_y + 1.5f)) {
+                    if (auto* div_b = ctx.brushes->GetOrCreateSolidBrush(border_raw.WithAlpha(border_raw.a * 0.55f * op))) {
+                        ctx.dc->DrawLine(
+                            D2D1::Point2F(metrics.outer_pad, div_y),
+                            D2D1::Point2F(local.Width() - metrics.outer_pad, div_y),
+                            div_b,
+                            1.0f);
+                    }
                 }
             }
 
             // 2. Recessed 48 DIP Win11 Footer Tray clipped cleanly inside bottom rounded corners
             const float tray_y = LayoutEngine::SnapDipToPixel(metrics.footer_tray_top, ctx.dpi);
-            if (tray_y < local.Height() - 1.0f) {
+            if (tray_y < local.Height() - 1.0f &&
+                (!has_clip || local_clip.bottom >= tray_y - 1.5f)) {
                 const float r = owner_->corner_radius_dip_;
                 const D2D1_ROUNDED_RECT outer_rr = D2D1::RoundedRect(
                     D2D1::RectF(0.0f, 0.0f, local.Width(), local.Height()),
@@ -2263,29 +2375,51 @@ public:
             translucent_glass = (bg_col.a < 0.94f);
         }
         bg_col.a *= ctx.accumulated_opacity;
+        const bool has_clip = !ctx.clip_rect_dip.IsEmpty();
+        const bool clip_avoids_corners =
+            has_clip &&
+            ((ctx.clip_rect_dip.top >= main_rc.top + radius + 1.0f &&
+              ctx.clip_rect_dip.bottom <= main_rc.bottom - radius - 1.0f) ||
+             (ctx.clip_rect_dip.left >= main_rc.left + radius + 1.0f &&
+              ctx.clip_rect_dip.right <= main_rc.right - radius - 1.0f));
         if (ID2D1SolidColorBrush* bg_brush = ctx.brushes->GetOrCreateSolidBrush(bg_col)) {
-            ctx.dc->FillRoundedRectangle(main_rr, bg_brush);
+            if (clip_avoids_corners) {
+                // Hardware scissor already constrains pixels to the dirty rect; FillRectangle avoids corner tessellation
+                ctx.dc->FillRectangle(
+                    D2D1::RectF(main_rc.left, main_rc.top, main_rc.right, main_rc.bottom),
+                    bg_brush);
+            } else {
+                ctx.dc->FillRoundedRectangle(main_rr, bg_brush);
+            }
         }
 
-        // ONLY the outermost flyout card gets a 1px DrawRoundedRectangle border.
-        // When DWM hardware chrome/rounding is unavailable (radius <= 0.5, e.g. Basic Display Driver),
-        // fall back to BorderSubtle instead of the bright white glass inner rim so there is no stark
-        // white outer box without DWM's drop shadow.
-        const bool is_dark = (ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary).r > 0.5f);
-        const ColorRgba raw_border = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderSubtle);
-        const ColorRgba border_col = qs_style::ResolveGlassInnerRimColor(
-            is_dark,
-            translucent_glass && radius > 0.5f,
-            raw_border,
-            ctx.accumulated_opacity);
-        if (ID2D1SolidColorBrush* border_brush = ctx.brushes->GetOrCreateSolidBrush(border_col)) {
-            ctx.dc->DrawRoundedRectangle(
-                D2D1::RoundedRect(
-                    D2D1::RectF(main_rc.left + 0.5f, main_rc.top + 0.5f, main_rc.right - 0.5f, main_rc.bottom - 0.5f),
-                    (std::max)(0.0f, radius - 0.5f),
-                    (std::max)(0.0f, radius - 0.5f)),
-                border_brush,
-                1.0f);
+        const bool clip_strictly_interior =
+            clip_avoids_corners &&
+            ctx.clip_rect_dip.left >= main_rc.left + 2.5f &&
+            ctx.clip_rect_dip.top >= main_rc.top + 2.5f &&
+            ctx.clip_rect_dip.right <= main_rc.right - 2.5f &&
+            ctx.clip_rect_dip.bottom <= main_rc.bottom - 2.5f;
+        if (!clip_strictly_interior) {
+            // ONLY the outermost flyout card gets a 1px DrawRoundedRectangle border.
+            // When DWM hardware chrome/rounding is unavailable (radius <= 0.5, e.g. Basic Display Driver),
+            // fall back to BorderSubtle instead of the bright white glass inner rim so there is no stark
+            // white outer box without DWM's drop shadow.
+            const bool is_dark = (ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary).r > 0.5f);
+            const ColorRgba raw_border = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderSubtle);
+            const ColorRgba border_col = qs_style::ResolveGlassInnerRimColor(
+                is_dark,
+                translucent_glass && radius > 0.5f,
+                raw_border,
+                ctx.accumulated_opacity);
+            if (ID2D1SolidColorBrush* border_brush = ctx.brushes->GetOrCreateSolidBrush(border_col)) {
+                ctx.dc->DrawRoundedRectangle(
+                    D2D1::RoundedRect(
+                        D2D1::RectF(main_rc.left + 0.5f, main_rc.top + 0.5f, main_rc.right - 0.5f, main_rc.bottom - 0.5f),
+                        (std::max)(0.0f, radius - 0.5f),
+                        (std::max)(0.0f, radius - 0.5f)),
+                    border_brush,
+                    1.0f);
+            }
         }
     }
 
@@ -2517,6 +2651,7 @@ bool QuickSettingsWindow::EnsureWindowAndSurface() {
 
     if (!surface_.IsValid()) {
         const SizeI client_px = GetClientSizePx();
+        surface_.SetDirtyRectEnabled(true);
         if (!surface_.Initialize(
                 ctx_.renderEngine,
                 GetHwnd(),
@@ -3492,6 +3627,8 @@ void QuickSettingsWindow::OnAudioPeakMetersChanged(const AudioPeakMeterSnapshot&
 }
 
 void QuickSettingsWindow::OnBrightnessStateChanged(const DisplayBrightnessSnapshot& snapshot) {
+    const bool visibility_changed =
+        !brightness_slider_ || (brightness_slider_->IsVisible() != snapshot.is_supported);
     brightness_snapshot_ = snapshot;
 
     if (brightness_slider_) {
@@ -3505,7 +3642,11 @@ void QuickSettingsWindow::OnBrightnessStateChanged(const DisplayBrightnessSnapsh
         }
     }
 
-    SyncDynamicLayoutAndHeight(is_flyout_visible_);
+    if (visibility_changed) {
+        SyncDynamicLayoutAndHeight(is_flyout_visible_);
+    } else if (is_flyout_visible_ && surface_.IsValid() && surface_.HasDirtyRegion()) {
+        widget_host_.RenderToSurface();
+    }
 }
 
 void QuickSettingsWindow::OnNightLightStateChanged(const NightLightSnapshot& snapshot) {

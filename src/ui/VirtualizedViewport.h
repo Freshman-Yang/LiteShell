@@ -56,6 +56,7 @@ public:
     inline static constexpr float kEdgeAutoScrollZoneDip = 32.0f;       // 32 DIP top/bottom edge zone
     inline static constexpr float kMaxAutoScrollSpeedDipPerSec = 1400.0f;
     inline static constexpr float kScrollBarProximityZoneDip = 28.0f;
+    inline static constexpr float kGridExpandedLabelOverflowDip = 168.0f;
 
     VirtualizedViewport();
     ~VirtualizedViewport() override = default;
@@ -119,6 +120,9 @@ public:
     // Computes O(1) item bounds in Document Space or Viewport Local Space.
     [[nodiscard]] RectF GetItemDocumentRect(size_t item_index) const noexcept;
     [[nodiscard]] RectF GetItemViewportLocalRect(size_t item_index) const noexcept;
+    [[nodiscard]] RectF GetItemVisualDirtyRectLocal(size_t item_index) const noexcept;
+    void InvalidateItemIndex(size_t item_index);
+    void InvalidateItemPair(std::optional<size_t> old_index, std::optional<size_t> new_index);
 
     // O(1) item hit-testing in Document Space or Viewport Local Space.
     [[nodiscard]] std::optional<size_t> HitTestItemAtDocumentPoint(PointF doc_pt_dip) const noexcept;

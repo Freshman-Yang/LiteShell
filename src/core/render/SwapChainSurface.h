@@ -8,7 +8,8 @@ namespace liteshell::core {
 // ============================================================================
 // 4.1.1 Per-Window DirectComposition Transparent SwapChain Surface
 // Wraps IDXGISwapChain1 (premultiplied alpha), IDCompositionTarget/Visual,
-// ID2D1DeviceContext, and Event-Driven Dirty-Rectangle Present1 submission.
+// ID2D1DeviceContext, and full-frame FLIP_DISCARD presentation (with dirty-rect
+// tracking ready for opt-in FLIP_SEQUENTIAL + Present1 partial redraws).
 // ============================================================================
 
 class SwapChainSurface {
@@ -100,40 +101,67 @@ public:
     bool RecreateSurfaceResources();
 
     // ------------------------------------------------------------------------
-    // Dirty-Rectangle Tracking (Event-Driven Present)
+    // Dirty-Rectangle Tracking (Opt-In FLIP_SEQUENTIAL + Present1 Partial Redraw)
     // ------------------------------------------------------------------------
+
+    // Enables or disables opt-in FLIP_SEQUENTIAL + Present1(pDirtyRects) partial redraws.
+    // Defaults to false (full-frame FLIP_DISCARD + Present) for zero risk on animated windows.
+    void SetDirtyRectEnabled(bool enabled) noexcept;
+    [[nodiscard]] bool IsDirtyRectEnabled() const noexcept {
+        return dirty_rect_mode_enabled_;
+    }
+    [[nodiscard]] bool IsDirtyRectActive() const noexcept {
+        return dirty_rect_mode_enabled_ && swap_chain_flip_sequential_;
+    }
 
     // Marks the entire window surface dirty.
     void Invalidate() noexcept;
 
-    // Accumulates a dirty rectangle in DIP coordinates.
+    // Accumulates a dirty rectangle in DIP coordinates (coalesced to full surface
+    // when dirty-rect mode is disabled).
     void InvalidateRect(const RectF& dip_rect) noexcept;
 
-    // Accumulates a dirty rectangle in physical pixel coordinates.
+    // Accumulates a dirty rectangle in physical pixel coordinates (coalesced to full
+    // surface when dirty-rect mode is disabled).
     void InvalidateRectPx(const RectI& px_rect) noexcept;
 
     [[nodiscard]] bool HasDirtyRegion() const noexcept {
-        return full_surface_dirty_ || !dirty_rects_px_.empty();
+        return full_surface_dirty_ || !pending_dirty_bounds_px_.IsEmpty();
     }
 
     [[nodiscard]] bool IsFullSurfaceDirty() const noexcept {
-        return full_surface_dirty_ || first_present_after_resize_;
+        if (is_drawing_) {
+            return frame_is_full_redraw_;
+        }
+        if (!HasDirtyRegion()) {
+            return false;
+        }
+        if (full_surface_dirty_ || first_present_after_resize_) {
+            return true;
+        }
+        return IsDirtyRectActive() &&
+               (full_init_frames_remaining_ > 0 ||
+                (prev_frame_dirty_bounds_px_.left <= 0 &&
+                 prev_frame_dirty_bounds_px_.top <= 0 &&
+                 prev_frame_dirty_bounds_px_.right >= width_px_ &&
+                 prev_frame_dirty_bounds_px_.bottom >= height_px_));
     }
 
     [[nodiscard]] RectI GetDirtyBoundsPx() const noexcept;
     [[nodiscard]] RectF GetDirtyBoundsDip() const noexcept;
 
     // ------------------------------------------------------------------------
-    // Frame Drawing & Dirty-Rect Present1 Pipeline
+    // Frame Drawing & Present Pipeline
     // ------------------------------------------------------------------------
 
     // Begins drawing on the window's D2D1DeviceContext.
-    // Automatically checks for device generation changes, applies dirty-rect clip
-    // if partial redraw is active, and clears the active region if clear_color is set.
+    // Automatically checks for device generation changes and clears the render target
+    // (full target in default FLIP_DISCARD mode; hardware-scissored to dirty[N-1]|dirty[N]
+    // when opt-in FLIP_SEQUENTIAL dirty-rect mode is active).
     bool BeginDraw(
         std::optional<ColorRgba> clear_color = ColorRgba{0.0f, 0.0f, 0.0f, 0.0f});
 
-    // Ends D2D drawing and submits the swap chain via Present1 with dirty rectangles.
+    // Ends D2D drawing and submits the swap chain via Present() or Present1(pDirtyRects).
     // If a GPU device reset is detected, automatically invokes RenderEngine::HandleDeviceLost.
     bool EndDrawAndPresent(bool wait_for_vblank = false);
 
@@ -194,6 +222,8 @@ private:
         PendingRawBgraCapture& req,
         ID3D11DeviceContext* d3d_ctx) noexcept;
     [[nodiscard]] RectI ClampToSurfacePx(const RectI& rect) const noexcept;
+    [[nodiscard]] static RectI UnionRectPx(const RectI& a, const RectI& b) noexcept;
+    void ResetDirtyRectHistory() noexcept;
 
     RenderEngine* render_engine_{nullptr};
     HWND hwnd_{nullptr};
@@ -206,13 +236,21 @@ private:
     bool opaque_alpha_mode_{false};
     bool applied_opaque_alpha_request_{false};
     bool swap_chain_opaque_alpha_mode_{false};
+    bool dirty_rect_mode_enabled_{false};
+    bool applied_dirty_rect_mode_{false};
+    bool swap_chain_flip_sequential_{false};
     bool is_suspended_{false};
     bool is_drawing_{false};
     bool clip_pushed_in_draw_{false};
     bool first_present_after_resize_{true};
     bool full_surface_dirty_{true};
+    uint8_t full_init_frames_remaining_{0};
+    RectI pending_dirty_bounds_px_{};
+    RectI prev_frame_dirty_bounds_px_{};
+    bool frame_is_full_redraw_{true};
+    RectI frame_caller_dirty_bounds_px_{};
+    RectI frame_redraw_bounds_px_{};
     int64_t frame_begin_qpc_{0};
-    std::vector<RECT> dirty_rects_px_;
     PendingSnapshotCapture* pending_capture_{nullptr};
     PendingRawBgraCapture* pending_raw_capture_{nullptr};
 

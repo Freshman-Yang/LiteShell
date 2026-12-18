@@ -83,8 +83,25 @@ public:
             ? std::nullopt
             : owner_->HitTestViewport(event.local_pos_dip);
         if (hit != owner_->hovered_hit_ || sb_hover_changed) {
+            const auto prev_hit = owner_->hovered_hit_;
             owner_->hovered_hit_ = hit;
-            Invalidate();
+            if (sb_hover_changed) {
+                InvalidateLocalRect(track_rc.Inflate(2.0f, 2.0f));
+            }
+            if (prev_hit != hit) {
+                if (prev_hit.has_value()) {
+                    const RectF r = owner_->GetViewportHitRectLocal(*prev_hit);
+                    if (!r.IsEmpty()) {
+                        InvalidateLocalRect(r.Inflate(2.0f, 2.0f));
+                    }
+                }
+                if (hit.has_value()) {
+                    const RectF r = owner_->GetViewportHitRectLocal(*hit);
+                    if (!r.IsEmpty()) {
+                        InvalidateLocalRect(r.Inflate(2.0f, 2.0f));
+                    }
+                }
+            }
         }
     }
 
@@ -93,17 +110,16 @@ public:
         if (owner_ == nullptr) {
             return;
         }
-        bool changed = false;
         if (!owner_->scrollbar_.dragging && owner_->scrollbar_.hovered) {
             owner_->scrollbar_.hovered = false;
-            changed = true;
+            InvalidateLocalRect(owner_->GetScrollbarTrackRectLocal().Inflate(2.0f, 2.0f));
         }
         if (owner_->hovered_hit_.has_value()) {
+            const RectF r = owner_->GetViewportHitRectLocal(*owner_->hovered_hit_);
             owner_->hovered_hit_.reset();
-            changed = true;
-        }
-        if (changed) {
-            Invalidate();
+            if (!r.IsEmpty()) {
+                InvalidateLocalRect(r.Inflate(2.0f, 2.0f));
+            }
         }
     }
 
@@ -133,7 +149,12 @@ public:
         if (hit.has_value()) {
             owner_->pressed_hit_ = hit;
             CaptureMouse();
-            Invalidate();
+            const RectF r = owner_->GetViewportHitRectLocal(*hit);
+            if (!r.IsEmpty()) {
+                InvalidateLocalRect(r.Inflate(2.0f, 2.0f));
+            } else {
+                Invalidate();
+            }
             event.handled = true;
         }
     }
@@ -146,10 +167,17 @@ public:
         if (owner_->scrollbar_.HandleMouseUp(
                 owner_->GetMaxScrollY() > 0.5f, track_rc, event.local_pos_dip)) {
             ReleaseMouseCapture();
-            owner_->hovered_hit_ = owner_->scrollbar_.hovered
+            const auto next_hit = owner_->scrollbar_.hovered
                 ? std::nullopt
                 : owner_->HitTestViewport(event.local_pos_dip);
-            Invalidate();
+            owner_->hovered_hit_ = next_hit;
+            InvalidateLocalRect(track_rc.Inflate(2.0f, 2.0f));
+            if (next_hit.has_value()) {
+                const RectF r = owner_->GetViewportHitRectLocal(*next_hit);
+                if (!r.IsEmpty()) {
+                    InvalidateLocalRect(r.Inflate(2.0f, 2.0f));
+                }
+            }
             event.handled = true;
             return;
         }
@@ -162,7 +190,12 @@ public:
             if (released.has_value() && *released == pressed) {
                 owner_->HandleViewportHitClicked(pressed);
             } else {
-                Invalidate();
+                const RectF r = owner_->GetViewportHitRectLocal(pressed);
+                if (!r.IsEmpty()) {
+                    InvalidateLocalRect(r.Inflate(2.0f, 2.0f));
+                } else {
+                    Invalidate();
+                }
             }
             event.handled = true;
         }
@@ -172,18 +205,19 @@ public:
         if (owner_ == nullptr) {
             return;
         }
-        bool changed = false;
         if (owner_->scrollbar_.dragging) {
             owner_->scrollbar_.dragging = false;
             owner_->scrollbar_.hovered = false;
-            changed = true;
+            InvalidateLocalRect(owner_->GetScrollbarTrackRectLocal().Inflate(2.0f, 2.0f));
         }
         if (owner_->pressed_hit_.has_value()) {
+            const RectF r = owner_->GetViewportHitRectLocal(*owner_->pressed_hit_);
             owner_->pressed_hit_.reset();
-            changed = true;
-        }
-        if (changed) {
-            Invalidate();
+            if (!r.IsEmpty()) {
+                InvalidateLocalRect(r.Inflate(2.0f, 2.0f));
+            } else {
+                Invalidate();
+            }
         }
     }
 
@@ -794,6 +828,53 @@ std::optional<AudioOutputSubView::ViewportHit> AudioOutputSubView::HitTestViewpo
     return std::nullopt;
 }
 
+RectF AudioOutputSubView::GetViewportHitRectLocal(ViewportHit hit) const noexcept {
+    if (!scroll_viewport_) {
+        return {};
+    }
+    const RectF vp_local = scroll_viewport_->GetLocalBounds();
+    const float content_x = kHorizontalPaddingDip;
+    const float content_w = (std::max)(80.0f, vp_local.Width() - kHorizontalPaddingDip * 2.0f);
+    const SectionMetrics m = ComputeSectionMetrics();
+    const float step = kRowHeightDip + kRowGapDip;
+
+    if (hit.kind == ViewportHitKind::OutputDeviceRow) {
+        if (hit.index < devices_.size()) {
+            const float row_y = m.devices_list_y + static_cast<float>(hit.index) * step - scroll_offset_y_;
+            return RectF::FromXYWH(content_x, row_y, content_w, kRowHeightDip);
+        }
+        return {};
+    }
+    if (hit.kind == ViewportHitKind::CaptureDeviceRow) {
+        if (hit.index < capture_devices_.size()) {
+            const float row_y = m.capture_list_y + static_cast<float>(hit.index) * step - scroll_offset_y_;
+            return RectF::FromXYWH(content_x, row_y, content_w, kRowHeightDip);
+        }
+        return {};
+    }
+    if (hit.index < app_sessions_.size()) {
+        float cursor_y = m.apps_list_y - scroll_offset_y_;
+        for (size_t i = 0; i < hit.index; ++i) {
+            cursor_y += GetAppCardHeight(app_sessions_[i]) + kAppCardGapDip;
+        }
+        const RectF card_rc = RectF::FromXYWH(
+            content_x,
+            cursor_y,
+            content_w,
+            GetAppCardHeight(app_sessions_[hit.index]));
+        if (hit.kind == ViewportHitKind::AppExpandToggle) {
+            return GetAppExpandButtonRect(card_rc);
+        }
+        if (hit.kind == ViewportHitKind::AppOutputDevicePill) {
+            return GetAppRoutingPillRect(card_rc, true);
+        }
+        if (hit.kind == ViewportHitKind::AppInputDevicePill) {
+            return GetAppRoutingPillRect(card_rc, false);
+        }
+    }
+    return {};
+}
+
 std::wstring AudioOutputSubView::GetViewportTooltipAt(PointF viewport_local_pt) const {
     const auto hit = HitTestViewport(viewport_local_pt);
     if (!hit.has_value()) {
@@ -1095,6 +1176,13 @@ void AudioOutputSubView::OnPaint(const PaintContext& ctx) {
     }
 
     const RectF local = GetLocalBounds();
+    if (!ctx.clip_rect_dip.IsEmpty()) {
+        const RectF win = GetWindowBounds();
+        const RectF local_clip = ctx.clip_rect_dip.Offset(-win.left, -win.top);
+        if (local_clip.top > kHeaderHeightDip + 1.5f) {
+            return;
+        }
+    }
     const float op = ctx.accumulated_opacity;
 
     auto mod_brush = [&](ThemeBrushRole role, float extra_a = 1.0f) -> ID2D1SolidColorBrush* {
@@ -1141,6 +1229,17 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
     }
 
     const RectF vp = scroll_viewport_->GetLocalBounds();
+    float clip_top = -2.0f;
+    float clip_bottom = vp.bottom + 2.0f;
+    if (!ctx.clip_rect_dip.IsEmpty()) {
+        const RectF vp_win = scroll_viewport_->GetWindowBounds();
+        const RectF local_clip = ctx.clip_rect_dip.Offset(-vp_win.left, -vp_win.top);
+        if (local_clip.bottom < -2.0f || local_clip.top > vp.bottom + 2.0f) {
+            return;
+        }
+        clip_top = (std::max)(clip_top, local_clip.top - 2.0f);
+        clip_bottom = (std::min)(clip_bottom, local_clip.bottom + 2.0f);
+    }
     const float op = ctx.accumulated_opacity;
     const bool is_dark_theme = (ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary).r > 0.5f);
 
@@ -1202,7 +1301,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
     // Section 1: 输出设备 (Output device)
     // ------------------------------------------------------------------------
     const float dev_cap_y = m.devices_caption_y - scroll_offset_y_;
-    if (text_secondary != nullptr && dev_cap_y + kSectionCaptionHeightDip >= 0.0f && dev_cap_y <= vp.bottom) {
+    if (text_secondary != nullptr && dev_cap_y + kSectionCaptionHeightDip >= clip_top && dev_cap_y <= clip_bottom) {
         if (auto cap_layout = ctx.brushes->GetOrCreateTextLayout(
                 TrZhEnC(L"输出设备", L"Output device"),
                 caption_fmt,
@@ -1216,7 +1315,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
     if (devices_.empty()) {
         const float empty_y = m.devices_list_y - scroll_offset_y_;
         const RectF empty_rc = RectF::FromXYWH(content_x, empty_y, content_w, kRowHeightDip);
-        if (empty_rc.bottom >= -2.0f && empty_rc.top <= vp.bottom + 2.0f) {
+        if (empty_rc.bottom >= clip_top && empty_rc.top <= clip_bottom) {
             if (text_secondary != nullptr) {
                 if (auto empty_layout = ctx.brushes->GetOrCreateTextLayout(
                         TrZhEnC(L"未检测到可用的音频输出设备", L"No audio output devices found"),
@@ -1234,7 +1333,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
                                 static_cast<float>(i) * (kRowHeightDip + kRowGapDip) -
                                 scroll_offset_y_;
             const RectF row_rc = RectF::FromXYWH(content_x, row_y, content_w, kRowHeightDip);
-            if (row_rc.bottom < -2.0f || row_rc.top > vp.bottom + 2.0f) {
+            if (row_rc.bottom < clip_top || row_rc.top > clip_bottom) {
                 continue;
             }
 
@@ -1289,8 +1388,8 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
     if (m.show_capture_section) {
         const float cap_caption_y = m.capture_caption_y - scroll_offset_y_;
         if (text_secondary != nullptr &&
-            cap_caption_y + kSectionCaptionHeightDip >= 0.0f &&
-            cap_caption_y <= vp.bottom) {
+            cap_caption_y + kSectionCaptionHeightDip >= clip_top &&
+            cap_caption_y <= clip_bottom) {
             if (auto cap_layout = ctx.brushes->GetOrCreateTextLayout(
                     TrZhEn(L"输入设备（麦克风）", L"Input device (Microphone)"),
                     caption_fmt,
@@ -1309,7 +1408,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
                                 static_cast<float>(i) * (kRowHeightDip + kRowGapDip) -
                                 scroll_offset_y_;
             const RectF row_rc = RectF::FromXYWH(content_x, row_y, content_w, kRowHeightDip);
-            if (row_rc.bottom < -2.0f || row_rc.top > vp.bottom + 2.0f) {
+            if (row_rc.bottom < clip_top || row_rc.top > clip_bottom) {
                 continue;
             }
 
@@ -1362,7 +1461,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
     // Section 3: 应用音量合成器 (App volume mixer)
     // ------------------------------------------------------------------------
     const float app_cap_y = m.apps_caption_y - scroll_offset_y_;
-    if (text_secondary != nullptr && app_cap_y + kSectionCaptionHeightDip >= 0.0f && app_cap_y <= vp.bottom) {
+    if (text_secondary != nullptr && app_cap_y + kSectionCaptionHeightDip >= clip_top && app_cap_y <= clip_bottom) {
         if (auto cap_layout = ctx.brushes->GetOrCreateTextLayout(
                 TrZhEnC(L"应用音量合成器", L"App volume mixer"),
                 caption_fmt,
@@ -1376,7 +1475,7 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
     if (app_sessions_.empty()) {
         const float empty_y = m.apps_list_y - scroll_offset_y_;
         const RectF empty_rc = RectF::FromXYWH(content_x, empty_y, content_w, kAppCardHeightDip);
-        if (empty_rc.bottom >= -2.0f && empty_rc.top <= vp.bottom + 2.0f) {
+        if (empty_rc.bottom >= clip_top && empty_rc.top <= clip_bottom) {
             if (text_secondary != nullptr) {
                 if (auto empty_layout = ctx.brushes->GetOrCreateTextLayout(
                         TrZhEnC(L"当前没有发声的应用", L"No active audio apps"),
@@ -1402,7 +1501,8 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
         const RectF card_rc = RectF::FromXYWH(content_x, cursor_y, content_w, card_h);
         cursor_y += card_h + kAppCardGapDip;
 
-        if (card_rc.bottom < -2.0f || card_rc.top > vp.bottom + 2.0f) {
+        const float card_paint_top = is_expanded ? (card_rc.top - 2.0f) : card_rc.top;
+        if (card_rc.bottom < clip_top || card_paint_top > clip_bottom) {
             continue;
         }
 
@@ -1624,9 +1724,18 @@ void AudioOutputSubView::PaintScrollOverlay(const PaintContext& ctx) {
         return;
     }
 
+    const RectF track_rc = GetScrollbarTrackRectLocal();
+    if (!ctx.clip_rect_dip.IsEmpty()) {
+        const RectF vp_win = scroll_viewport_->GetWindowBounds();
+        const RectF local_clip = ctx.clip_rect_dip.Offset(-vp_win.left, -vp_win.top);
+        if (local_clip.right < track_rc.left - 2.0f) {
+            return;
+        }
+    }
+
     scrollbar_.Paint(
         ctx,
-        GetScrollbarTrackRectLocal(),
+        track_rc,
         m.total_content_h,
         vp.Height(),
         scroll_offset_y_,
@@ -1972,7 +2081,11 @@ void AudioOutputSubView::ScrollByWheelDelta(
                 if (viewport_cursor_pt.has_value()) {
                     hovered_hit_ = HitTestViewport(*viewport_cursor_pt);
                 }
-                Invalidate();
+                if (scroll_viewport_) {
+                    scroll_viewport_->Invalidate();
+                } else {
+                    Invalidate();
+                }
             }
         },
         raw_wheel_delta);

@@ -230,6 +230,8 @@ private:
         const TaskbarAppGroup& group,
         const RectF& btn_rect_dip);
     void DrawOverflowIndicators(const ui::PaintContext& ctx);
+    void InvalidateSlotByIndex(size_t index) noexcept;
+    void InvalidateSlotByKey(const std::string& group_key) noexcept;
 
     ShellHostContext ctx_{};
     WindowTracker* window_tracker_ = nullptr;

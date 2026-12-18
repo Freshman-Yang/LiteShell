@@ -1008,9 +1008,10 @@ private:
         }
 
         // Clip interior to rounded card bounds (clean footer strip edges)
-        dc->PushAxisAlignedClip(
+        core::PushPixelSnappedClip(
+            dc,
             D2D1::RectF(local.left + 1.0f, local.top + 1.0f, local.right - 1.0f, local.bottom - 1.0f),
-            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            surface_.GetScaleFactor());
 
         // 2. Subtle Win11 ContentDialog recessed footer band
         const ColorRgba footer_bg = is_dark

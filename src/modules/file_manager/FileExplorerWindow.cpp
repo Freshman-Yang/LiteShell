@@ -212,7 +212,8 @@ public:
         if (owner_->IsPreviewEffectivelyVisible() &&
             (!owner_->preview_pane_widget_ || !owner_->preview_pane_widget_->IsVisible())) {
             const RectF& prc = owner_->preview_zone_rect_dip_;
-            if (!prc.IsEmpty()) {
+            if (!prc.IsEmpty() &&
+                (ctx.clip_rect_dip.IsEmpty() || prc.Inflate(2.0f, 2.0f).Intersects(ctx.clip_rect_dip))) {
                 if (auto* surf = ctx.brushes->GetOrCreateSolidBrush(surf_pal.preview_canvas)) {
                     ctx.dc->FillRectangle(
                         D2D1::RectF(prc.left, prc.top, prc.right, prc.bottom),
@@ -254,7 +255,8 @@ public:
 
         // Paint Bottom Status Bar (anchored footer across both "blur" and "win11" styles)
         const RectF& sb_rc = owner_->status_bar_rect_dip_;
-        if (!sb_rc.IsEmpty()) {
+        if (!sb_rc.IsEmpty() &&
+            (ctx.clip_rect_dip.IsEmpty() || sb_rc.Inflate(2.0f, 2.0f).Intersects(ctx.clip_rect_dip))) {
             if (surf_pal.status_bar.a > 0.001f) {
                 if (auto* surf = ctx.brushes->GetOrCreateSolidBrush(surf_pal.status_bar)) {
                     ctx.dc->FillRectangle(
@@ -321,7 +323,8 @@ public:
             const RectF& sp_rc = (sp_kind == ActiveSplitterDrag::LeftNavSplitter)
                 ? owner_->left_splitter_rect_dip_
                 : owner_->right_splitter_rect_dip_;
-            if (!sp_rc.IsEmpty()) {
+            if (!sp_rc.IsEmpty() &&
+                (ctx.clip_rect_dip.IsEmpty() || sp_rc.Inflate(2.0f, 2.0f).Intersects(ctx.clip_rect_dip))) {
                 ColorRgba col = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
                 if (owner_->active_splitter_drag_ == ActiveSplitterDrag::None) {
                     col.a *= 0.55f;
@@ -345,7 +348,7 @@ public:
             owner_->splitter_drag_start_x_dip_ = pt.x;
             owner_->splitter_drag_start_width_dip_ = owner_->nav_sidebar_width_dip_;
             CaptureMouse();
-            Invalidate();
+            InvalidateSplitterRect(ActiveSplitterDrag::LeftNavSplitter);
             event.handled = true;
             return;
         }
@@ -354,7 +357,7 @@ public:
             owner_->splitter_drag_start_x_dip_ = pt.x;
             owner_->splitter_drag_start_width_dip_ = owner_->preview_pane_width_dip_;
             CaptureMouse();
-            Invalidate();
+            InvalidateSplitterRect(ActiveSplitterDrag::RightPreviewSplitter);
             event.handled = true;
         }
     }
@@ -372,8 +375,10 @@ public:
                 next_hov = ActiveSplitterDrag::RightPreviewSplitter;
             }
             if (next_hov != hovered_splitter_) {
+                const ActiveSplitterDrag prev_hov = hovered_splitter_;
                 hovered_splitter_ = next_hov;
-                Invalidate();
+                InvalidateSplitterRect(prev_hov);
+                InvalidateSplitterRect(next_hov);
             }
             return;
         }
@@ -404,9 +409,10 @@ public:
         if (owner_ != nullptr &&
             owner_->active_splitter_drag_ != ActiveSplitterDrag::None &&
             event.button == ui::MouseButton::Left) {
+            const ActiveSplitterDrag ended_drag = owner_->active_splitter_drag_;
             owner_->active_splitter_drag_ = ActiveSplitterDrag::None;
             ReleaseMouseCapture();
-            Invalidate();
+            InvalidateSplitterRect(ended_drag);
             event.handled = true;
         }
     }
@@ -442,8 +448,9 @@ public:
     void OnMouseLeave(ui::MouseEvent& event) override {
         (void)event;
         if (hovered_splitter_ != ActiveSplitterDrag::None) {
+            const ActiveSplitterDrag prev_hov = hovered_splitter_;
             hovered_splitter_ = ActiveSplitterDrag::None;
-            Invalidate();
+            InvalidateSplitterRect(prev_hov);
         }
     }
 
@@ -452,6 +459,18 @@ public:
     }
 
 private:
+    void InvalidateSplitterRect(ActiveSplitterDrag sp_kind) {
+        if (owner_ == nullptr || sp_kind == ActiveSplitterDrag::None) {
+            return;
+        }
+        const RectF& sp_rc = (sp_kind == ActiveSplitterDrag::LeftNavSplitter)
+            ? owner_->left_splitter_rect_dip_
+            : owner_->right_splitter_rect_dip_;
+        if (!sp_rc.IsEmpty()) {
+            InvalidateLocalRect(sp_rc.Inflate(2.0f, 2.0f));
+        }
+    }
+
     FileExplorerWindow* owner_ = nullptr;
     ActiveSplitterDrag hovered_splitter_ = ActiveSplitterDrag::None;
 };
@@ -666,6 +685,7 @@ bool FileExplorerWindow::InitializeAndShow(
         const auto theme = host_ctx_.themeManager->GetResolvedTheme();
         surface_.SetOpaqueAlphaMode(!core::ThemeManager::IsGlassStyleActive(theme, true));
     }
+    surface_.SetDirtyRectEnabled(true);
     if (!surface_.Initialize(
             host_ctx_.renderEngine,
             hwnd,
@@ -2774,9 +2794,11 @@ void FileExplorerWindow::UpdateStatusBarSummary(const ViewportSelectionSummary& 
             summary.total_items,
             summary.selected_count);
     }
-    status_bar_left_text_ = buf;
-    if (root_widget_) {
-        root_widget_->InvalidateLocalRect(status_bar_rect_dip_);
+    if (status_bar_left_text_ != std::wstring_view(buf)) {
+        status_bar_left_text_ = buf;
+        if (root_widget_) {
+            root_widget_->InvalidateLocalRect(status_bar_rect_dip_);
+        }
     }
     SyncCommandBarState();
 }

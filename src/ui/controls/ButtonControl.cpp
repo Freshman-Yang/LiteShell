@@ -178,6 +178,10 @@ void ButtonControl::OnPaint(const PaintContext& ctx) {
     if (local_rc.IsEmpty()) {
         return;
     }
+    if (!ctx.clip_rect_dip.IsEmpty() &&
+        !GetWindowBounds().Inflate(1.0f, 1.0f).Intersects(ctx.clip_rect_dip)) {
+        return;
+    }
 
     const bool is_enabled = IsEffectivelyEnabled();
     const bool is_hovered = IsHovered() && is_enabled;

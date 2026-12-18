@@ -1634,13 +1634,14 @@ void WorkspaceOverviewWindow::PaintFrame() {
     }
 
     // 1. Main Window Card Grid (clipped to grid_viewport_dip_)
-    dc->PushAxisAlignedClip(
+    core::PushPixelSnappedClip(
+        dc,
         D2D1::RectF(
             grid_viewport_dip_.left - 4.0f,
             grid_viewport_dip_.top - 4.0f,
             grid_viewport_dip_.right + 4.0f,
             grid_viewport_dip_.bottom + 4.0f),
-        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        surface_.GetScaleFactor());
 
     if (cards_.empty()) {
         const float cx = grid_viewport_dip_.left + grid_viewport_dip_.Width() * 0.5f;

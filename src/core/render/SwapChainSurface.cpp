@@ -134,7 +134,8 @@ void SwapChainSurface::SuspendSurfaceResources(bool trim_dxgi) noexcept {
     bound_generation_id_ = 0;
     first_present_after_resize_ = true;
     full_surface_dirty_ = true;
-    dirty_rects_px_.clear();
+    pending_dirty_bounds_px_ = {};
+    ResetDirtyRectHistory();
     if (render_engine_ != nullptr && hwnd_ != nullptr) {
         is_suspended_ = true;
         if (had_active_resources && trim_dxgi) {
@@ -178,6 +179,7 @@ void SwapChainSurface::ReleaseSurfaceResources() noexcept {
     d2d_context_.Reset();
     using_dcomp_ = false;
     swap_chain_opaque_alpha_mode_ = false;
+    swap_chain_flip_sequential_ = false;
 
     if (render_engine_ != nullptr && render_engine_->IsInitialized()) {
         auto lock = render_engine_->AcquireDeviceLock();
@@ -224,6 +226,15 @@ bool SwapChainSurface::RecreateSurfaceResources() {
         return false;
     }
 
+    const DXGI_SWAP_EFFECT preferred_swap_effect =
+        dirty_rect_mode_enabled_
+            ? DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+            : DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    const DXGI_SWAP_EFFECT fallback_swap_effect =
+        dirty_rect_mode_enabled_
+            ? DXGI_SWAP_EFFECT_FLIP_DISCARD
+            : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+
     DXGI_SWAP_CHAIN_DESC1 sc_desc{};
     sc_desc.Width = static_cast<UINT>((std::max)(1, width_px_));
     sc_desc.Height = static_cast<UINT>((std::max)(1, height_px_));
@@ -234,7 +245,7 @@ bool SwapChainSurface::RecreateSurfaceResources() {
     sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sc_desc.BufferCount = 2;
     sc_desc.Scaling = DXGI_SCALING_STRETCH;
-    sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sc_desc.SwapEffect = preferred_swap_effect;
     sc_desc.AlphaMode = opaque_alpha_mode_ ? DXGI_ALPHA_MODE_IGNORE : DXGI_ALPHA_MODE_PREMULTIPLIED;
     sc_desc.Flags = 0;
 
@@ -244,7 +255,7 @@ bool SwapChainSurface::RecreateSurfaceResources() {
     if (IDCompositionDevice* dcomp_dev = render_engine_->GetDCompDevice()) {
         auto try_create_dcomp_swap_chain = [&](DXGI_ALPHA_MODE alpha_mode) -> HRESULT {
             sc_desc.AlphaMode = alpha_mode;
-            sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            sc_desc.SwapEffect = preferred_swap_effect;
             HRESULT local_hr = dxgi_factory->CreateSwapChainForComposition(
                 d3d_device,
                 &sc_desc,
@@ -255,7 +266,7 @@ bool SwapChainSurface::RecreateSurfaceResources() {
                     device_lost_hr = local_hr;
                     return local_hr;
                 }
-                sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                sc_desc.SwapEffect = fallback_swap_effect;
                 local_hr = dxgi_factory->CreateSwapChainForComposition(
                     d3d_device,
                     &sc_desc,
@@ -307,6 +318,7 @@ bool SwapChainSurface::RecreateSurfaceResources() {
     // Fallback to CreateSwapChainForHwnd if DirectComposition binding was not possible
     // (e.g. window created without WS_EX_NOREDIRECTIONBITMAP in test harnesses).
     if (!dcomp_bound) {
+        sc_desc.SwapEffect = preferred_swap_effect;
         sc_desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         sc_desc.Scaling = DXGI_SCALING_NONE;
         HRESULT hr = dxgi_factory->CreateSwapChainForHwnd(
@@ -346,6 +358,8 @@ bool SwapChainSurface::RecreateSurfaceResources() {
 
     applied_opaque_alpha_request_ = opaque_alpha_mode_;
     swap_chain_opaque_alpha_mode_ = dcomp_bound ? actual_opaque_alpha : true;
+    applied_dirty_rect_mode_ = dirty_rect_mode_enabled_;
+    swap_chain_flip_sequential_ = (sc_desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
 
     if (!CreateBackBufferTargetBitmap()) {
         const HRESULT removed_reason = d3d_device->GetDeviceRemovedReason();
@@ -360,7 +374,8 @@ bool SwapChainSurface::RecreateSurfaceResources() {
     is_suspended_ = false;
     first_present_after_resize_ = true;
     full_surface_dirty_ = true;
-    dirty_rects_px_.clear();
+    pending_dirty_bounds_px_ = {};
+    ResetDirtyRectHistory();
     return true;
 }
 
@@ -410,6 +425,7 @@ bool SwapChainSurface::Resize(int32_t width_px, int32_t height_px, uint32_t dpi)
 
     if (!is_suspended_ && d2d_context_ != nullptr && target_bitmap_ != nullptr && swap_chain_ != nullptr &&
         applied_opaque_alpha_request_ == opaque_alpha_mode_ &&
+        applied_dirty_rect_mode_ == dirty_rect_mode_enabled_ &&
         clamped_w == width_px_ && clamped_h == height_px_ && target_dpi == dpi_) {
         return true;
     }
@@ -419,7 +435,8 @@ bool SwapChainSurface::Resize(int32_t width_px, int32_t height_px, uint32_t dpi)
     dpi_ = target_dpi;
 
     if (is_suspended_ || !swap_chain_ || !d2d_context_ || !target_bitmap_ ||
-        applied_opaque_alpha_request_ != opaque_alpha_mode_) {
+        applied_opaque_alpha_request_ != opaque_alpha_mode_ ||
+        applied_dirty_rect_mode_ != dirty_rect_mode_enabled_) {
         return RecreateSurfaceResources();
     }
 
@@ -453,7 +470,8 @@ bool SwapChainSurface::Resize(int32_t width_px, int32_t height_px, uint32_t dpi)
 
     first_present_after_resize_ = true;
     full_surface_dirty_ = true;
-    dirty_rects_px_.clear();
+    pending_dirty_bounds_px_ = {};
+    ResetDirtyRectHistory();
     return true;
 }
 
@@ -463,6 +481,16 @@ void SwapChainSurface::SetOpaqueAlphaMode(bool opaque) noexcept {
     }
     opaque_alpha_mode_ = opaque;
     Invalidate();
+    ResetDirtyRectHistory();
+}
+
+void SwapChainSurface::SetDirtyRectEnabled(bool enabled) noexcept {
+    if (dirty_rect_mode_enabled_ == enabled) {
+        return;
+    }
+    dirty_rect_mode_enabled_ = enabled;
+    Invalidate();
+    ResetDirtyRectHistory();
 }
 
 void SwapChainSurface::SetDpi(uint32_t dpi) noexcept {
@@ -474,11 +502,20 @@ void SwapChainSurface::SetDpi(uint32_t dpi) noexcept {
         d2d_context_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
     }
     Invalidate();
+    ResetDirtyRectHistory();
+}
+
+void SwapChainSurface::ResetDirtyRectHistory() noexcept {
+    full_init_frames_remaining_ = 2;
+    prev_frame_dirty_bounds_px_ = {};
+    frame_is_full_redraw_ = true;
+    frame_caller_dirty_bounds_px_ = {};
+    frame_redraw_bounds_px_ = {};
 }
 
 void SwapChainSurface::Invalidate() noexcept {
     full_surface_dirty_ = true;
-    dirty_rects_px_.clear();
+    pending_dirty_bounds_px_ = {};
 }
 
 void SwapChainSurface::InvalidateRect(const RectF& dip_rect) noexcept {
@@ -506,11 +543,18 @@ void SwapChainSurface::InvalidateRectPx(const RectI& px_rect) noexcept {
         return;
     }
 
-    // Coalesce any valid dirty region to a full-surface redraw so BeginDraw() always issues
-    // an unclipped full-target ClearRenderTargetView. On tile-based UMA GPUs (e.g. Qualcomm
-    // Adreno on Surface Pro 11), partial-target preserve passes force GMEM unresolve and pin
-    // ~65 MB of 8 MB / 16 MB VidMm ring/binning slabs on the shared D3D11 device.
-    Invalidate();
+    if (!IsDirtyRectActive()) {
+        Invalidate();
+        return;
+    }
+
+    if (clamped.left == 0 && clamped.top == 0 &&
+        clamped.right == width_px_ && clamped.bottom == height_px_) {
+        Invalidate();
+        return;
+    }
+
+    pending_dirty_bounds_px_ = UnionRectPx(pending_dirty_bounds_px_, clamped);
 }
 
 RectI SwapChainSurface::ClampToSurfacePx(const RectI& rect) const noexcept {
@@ -524,26 +568,37 @@ RectI SwapChainSurface::ClampToSurfacePx(const RectI& rect) const noexcept {
     return RectI{l, t, r, b};
 }
 
-RectI SwapChainSurface::GetDirtyBoundsPx() const noexcept {
-    if (full_surface_dirty_ || first_present_after_resize_) {
-        return RectI{0, 0, width_px_, height_px_};
+RectI SwapChainSurface::UnionRectPx(const RectI& a, const RectI& b) noexcept {
+    if (a.IsEmpty()) {
+        return b;
     }
-    if (dirty_rects_px_.empty()) {
+    if (b.IsEmpty()) {
+        return a;
+    }
+    return RectI{
+        (std::min)(a.left, b.left),
+        (std::min)(a.top, b.top),
+        (std::max)(a.right, b.right),
+        (std::max)(a.bottom, b.bottom),
+    };
+}
+
+RectI SwapChainSurface::GetDirtyBoundsPx() const noexcept {
+    if (is_drawing_) {
+        return frame_is_full_redraw_
+                   ? RectI{0, 0, width_px_, height_px_}
+                   : frame_redraw_bounds_px_;
+    }
+    if (!HasDirtyRegion()) {
         return {};
     }
+    if (IsFullSurfaceDirty()) {
+        return RectI{0, 0, width_px_, height_px_};
+    }
 
-    RectI bounds{
-        dirty_rects_px_.front().left,
-        dirty_rects_px_.front().top,
-        dirty_rects_px_.front().right,
-        dirty_rects_px_.front().bottom,
-    };
-    for (size_t i = 1; i < dirty_rects_px_.size(); ++i) {
-        const RECT& rc = dirty_rects_px_[i];
-        bounds.left = (std::min)(bounds.left, static_cast<int32_t>(rc.left));
-        bounds.top = (std::min)(bounds.top, static_cast<int32_t>(rc.top));
-        bounds.right = (std::max)(bounds.right, static_cast<int32_t>(rc.right));
-        bounds.bottom = (std::max)(bounds.bottom, static_cast<int32_t>(rc.bottom));
+    RectI bounds = pending_dirty_bounds_px_;
+    if (IsDirtyRectActive() && !prev_frame_dirty_bounds_px_.IsEmpty()) {
+        bounds = UnionRectPx(bounds, prev_frame_dirty_bounds_px_);
     }
     return ClampToSurfacePx(bounds);
 }
@@ -568,6 +623,7 @@ bool SwapChainSurface::BeginDraw(std::optional<ColorRgba> clear_color) {
 
     if (is_suspended_ || !d2d_context_ || !target_bitmap_ || !swap_chain_ ||
         applied_opaque_alpha_request_ != opaque_alpha_mode_ ||
+        applied_dirty_rect_mode_ != dirty_rect_mode_enabled_ ||
         bound_generation_id_ != render_engine_->GetDeviceGenerationId()) {
         if (!RecreateSurfaceResources()) {
             return false;
@@ -578,12 +634,59 @@ bool SwapChainSurface::BeginDraw(std::optional<ColorRgba> clear_color) {
         full_surface_dirty_ = true;
     }
 
+    frame_caller_dirty_bounds_px_ =
+        full_surface_dirty_
+            ? RectI{0, 0, width_px_, height_px_}
+            : ClampToSurfacePx(pending_dirty_bounds_px_);
+
+    // Allow partial redraw up to 85% surface area so large-window scrollable viewports
+    // (e.g. FileExplorer ~64-75%, Settings ~70-80%) still skip surrounding static chrome
+    // (tab/address/command bars, sidebars, status bar) during 120Hz smooth scrolling.
+    constexpr int64_t kPartialRedrawMaxAreaPct = 85;
+    bool use_partial =
+        IsDirtyRectActive() &&
+        !first_present_after_resize_ &&
+        full_init_frames_remaining_ == 0 &&
+        !full_surface_dirty_ &&
+        pending_capture_ == nullptr &&
+        pending_raw_capture_ == nullptr;
+
+    RectI redraw_px{};
+    if (use_partial) {
+        // Double-buffered FLIP_SEQUENTIAL backbuffer holds frame N-2, so redraw the
+        // historical union dirty[N-1] | dirty[N] and fall back to full redraw if > kPartialRedrawMaxAreaPct.
+        redraw_px = ClampToSurfacePx(
+            UnionRectPx(frame_caller_dirty_bounds_px_, prev_frame_dirty_bounds_px_));
+        const int64_t surface_area =
+            static_cast<int64_t>(width_px_) * static_cast<int64_t>(height_px_);
+        const int64_t redraw_area =
+            static_cast<int64_t>(redraw_px.Width()) * static_cast<int64_t>(redraw_px.Height());
+        if (redraw_px.IsEmpty() || surface_area <= 0 ||
+            (redraw_area * 100) > (surface_area * kPartialRedrawMaxAreaPct)) {
+            use_partial = false;
+        }
+    }
+
+    frame_is_full_redraw_ = !use_partial;
+    frame_redraw_bounds_px_ = use_partial ? redraw_px : RectI{0, 0, width_px_, height_px_};
+
     d2d_context_->BeginDraw();
     d2d_context_->SetTransform(D2D1::Matrix3x2F::Identity());
     is_drawing_ = true;
     clip_pushed_in_draw_ = false;
     frame_begin_qpc_ =
         Logger::Instance().IsEnabled(LogLevel::Warn) ? Logger::NowQpcTicks() : 0;
+
+    if (!frame_is_full_redraw_) {
+        const RectF dirty_dip{
+            PhysicalToDip(frame_redraw_bounds_px_.left, dpi_),
+            PhysicalToDip(frame_redraw_bounds_px_.top, dpi_),
+            PhysicalToDip(frame_redraw_bounds_px_.right, dpi_),
+            PhysicalToDip(frame_redraw_bounds_px_.bottom, dpi_),
+        };
+        core::PushPixelSnappedClip(d2d_context_.Get(), dirty_dip, GetScaleFactor());
+        clip_pushed_in_draw_ = true;
+    }
 
     if (clear_color.has_value()) {
         d2d_context_->Clear(ToD2DColorF(*clear_color));
@@ -609,6 +712,7 @@ bool SwapChainSurface::EndDrawAndPresent(bool wait_for_vblank) {
 
     HRESULT hr = S_OK;
     bool end_draw_failed = false;
+    bool fell_back_to_full_present = false;
     const int64_t present_start_qpc = (frame_begin_qpc_ != 0) ? Logger::NowQpcTicks() : 0;
     {
         std::optional<RenderEngine::ScopedDeviceLock> device_lock;
@@ -635,7 +739,26 @@ bool SwapChainSurface::EndDrawAndPresent(bool wait_for_vblank) {
                 pending_raw_capture_ = nullptr;
             }
             const UINT sync_interval = wait_for_vblank ? 1u : 0u;
-            hr = swap_chain_->Present(sync_interval, 0);
+            if (IsDirtyRectActive() && !frame_is_full_redraw_ && !frame_redraw_bounds_px_.IsEmpty()) {
+                RECT dirty_rc{
+                    frame_redraw_bounds_px_.left,
+                    frame_redraw_bounds_px_.top,
+                    frame_redraw_bounds_px_.right,
+                    frame_redraw_bounds_px_.bottom,
+                };
+                DXGI_PRESENT_PARAMETERS present_params{};
+                present_params.DirtyRectsCount = 1;
+                present_params.pDirtyRects = &dirty_rc;
+                present_params.pScrollRect = nullptr;
+                present_params.pScrollOffset = nullptr;
+                hr = swap_chain_->Present1(sync_interval, 0, &present_params);
+                if (hr == DXGI_ERROR_INVALID_CALL) {
+                    hr = swap_chain_->Present(sync_interval, 0);
+                    fell_back_to_full_present = true;
+                }
+            } else {
+                hr = swap_chain_->Present(sync_interval, 0);
+            }
         }
     }
 
@@ -647,6 +770,7 @@ bool SwapChainSurface::EndDrawAndPresent(bool wait_for_vblank) {
         if (RenderEngine::IsDeviceLostHResult(hr) && render_engine_ != nullptr) {
             (void)render_engine_->HandleDeviceLost(hr, bound_generation_id_);
         }
+        ResetDirtyRectHistory();
         Invalidate();
         return false;
     }
@@ -675,9 +799,19 @@ bool SwapChainSurface::EndDrawAndPresent(bool wait_for_vblank) {
         }
     }
 
+    if (fell_back_to_full_present) {
+        ResetDirtyRectHistory();
+    } else {
+        if (full_init_frames_remaining_ > 0) {
+            --full_init_frames_remaining_;
+        }
+        prev_frame_dirty_bounds_px_ =
+            IsDirtyRectActive() ? frame_caller_dirty_bounds_px_ : RectI{};
+    }
+
     first_present_after_resize_ = false;
     full_surface_dirty_ = false;
-    dirty_rects_px_.clear();
+    pending_dirty_bounds_px_ = {};
     return true;
 }
 

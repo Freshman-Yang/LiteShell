@@ -328,7 +328,6 @@ void StatusAreaStripView::SetCompactMode(bool compact) noexcept {
         return;
     }
     is_half_hidden_mode_ = compact;
-    ++clock_render_epoch_;
     (void)RefreshClockText(false);
     RecalculateSlotRects();
 }
@@ -356,7 +355,6 @@ void StatusAreaStripView::SetClockDisplayOptions(
     (void)RefreshClockText(false);
     RecomputeClockWidthDip();
     RecalculateSlotRects();
-    ++clock_render_epoch_;
 
     const float new_base_w = GetBaseWidthWithoutPinnedTrayDip();
     const float new_pref_w = GetPreferredWidthDip();
@@ -379,7 +377,8 @@ bool StatusAreaStripView::SetShowUnreadNotificationDot(bool show) noexcept {
     show_unread_notification_dot_ = show;
     const bool new_has_dot = ShouldShowUnreadNotificationDot();
     if (prev_has_dot != new_has_dot) {
-        Invalidate();
+        const bool is_compact = is_half_hidden_mode_ || (GetLocalBounds().Height() <= 30.0f);
+        InvalidateLocalRect(GetUnreadDotLocalRectDip(is_compact));
         return true;
     }
     return false;
@@ -428,7 +427,8 @@ StatusAreaStripView::NotificationIndicatorUpdateResult StatusAreaStripView::SetN
             preferred_width_changed_cb_();
         }
     } else if (dot_changed) {
-        Invalidate();
+        const bool is_compact = is_half_hidden_mode_ || (GetLocalBounds().Height() <= 30.0f);
+        InvalidateLocalRect(GetUnreadDotLocalRectDip(is_compact));
     }
     return res;
 }
@@ -684,7 +684,7 @@ void StatusAreaStripView::SetChevronExpanded(bool expanded) {
         if (expanded && hover_tooltip_cb_) {
             hover_tooltip_cb_({});
         }
-        Invalidate();
+        InvalidateZone(HitZone::Chevron);
     }
 }
 
@@ -1108,9 +1108,6 @@ void StatusAreaStripView::RefreshStatusSnapshots() {
     const auto prev_vol_glyph = ResolveVolumeGlyph();
     const bool prev_mic_muted =
         audio_snapshot_.has_capture_endpoint && audio_snapshot_.is_mic_muted;
-    const os::BatteryStatusSnapshot prev_bat = battery_snapshot_;
-    const std::wstring prev_time = time_text_;
-    const std::wstring prev_date = date_text_;
 
     if (ctx_.radioService) {
         net_snapshot_ = ctx_.radioService->GetSnapshot();
@@ -1124,13 +1121,14 @@ void StatusAreaStripView::RefreshStatusSnapshots() {
     }
 
     RefreshBatteryState();
-    const bool ime_changed = RefreshImeState(false);
-    RefreshClockText();
+    (void)RefreshImeState(false);
+    const ClockRefreshResult clock_res = RefreshClockText();
     RecalculateSlotRects();
 
-    if ((std::abs(GetBaseWidthWithoutPinnedTrayDip() - prev_base_w) > 0.5f ||
-         std::abs(GetPreferredWidthDip() - prev_pref_w) > 0.5f) &&
-        preferred_width_changed_cb_) {
+    const bool width_changed =
+        (std::abs(GetBaseWidthWithoutPinnedTrayDip() - prev_base_w) > 0.5f ||
+         std::abs(GetPreferredWidthDip() - prev_pref_w) > 0.5f);
+    if (width_changed && preferred_width_changed_cb_) {
         preferred_width_changed_cb_();
     }
 
@@ -1140,14 +1138,22 @@ void StatusAreaStripView::RefreshStatusSnapshots() {
         (cur_mic_muted != prev_mic_muted) &&
         privacy_usage_snapshot_.IsActive(os::PrivacyCapability::Microphone);
 
-    if (ime_changed ||
-        mic_privacy_glyph_changed ||
-        ResolveNetworkGlyph() != prev_net_glyph ||
-        ResolveVolumeGlyph() != prev_vol_glyph ||
-        battery_snapshot_ != prev_bat ||
-        time_text_ != prev_time ||
-        date_text_ != prev_date) {
+    if (width_changed) {
         Invalidate();
+        return;
+    }
+
+    if (mic_privacy_glyph_changed) {
+        InvalidateZone(HitZone::PrivacyMicrophone);
+    }
+    if (ResolveNetworkGlyph() != prev_net_glyph) {
+        InvalidateLocalRect(net_icon_rect_dip_.IsEmpty() ? system_pill_rect_dip_ : net_icon_rect_dip_);
+    }
+    if (ResolveVolumeGlyph() != prev_vol_glyph) {
+        InvalidateLocalRect(vol_icon_rect_dip_.IsEmpty() ? system_pill_rect_dip_ : vol_icon_rect_dip_);
+    }
+    if (clock_res.text_changed) {
+        InvalidateClockRect();
     }
 }
 
@@ -1158,14 +1164,20 @@ bool StatusAreaStripView::RefreshBatteryState() noexcept {
 
     const os::BatteryStatusSnapshot prev_bat = battery_snapshot_;
     battery_snapshot_ = os::PowerAndSession::QueryBatteryStatus();
-    if (battery_snapshot_.has_battery != prev_bat.has_battery) {
+    const bool presence_changed = (battery_snapshot_.has_battery != prev_bat.has_battery);
+    if (presence_changed) {
         RecalculateSlotRects();
         if (preferred_width_changed_cb_) {
             preferred_width_changed_cb_();
         }
     }
     if (battery_snapshot_ != prev_bat) {
-        Invalidate();
+        if (presence_changed) {
+            Invalidate();
+        } else {
+            InvalidateLocalRect(
+                bat_icon_rect_dip_.IsEmpty() ? system_pill_rect_dip_ : bat_icon_rect_dip_);
+        }
         return true;
     }
     return false;
@@ -1299,7 +1311,11 @@ bool StatusAreaStripView::RefreshImeState(bool notify_width_change) noexcept {
     }
 
     if (visual_changed) {
-        Invalidate();
+        if (mode_changed || ime_rect_dip_.IsEmpty()) {
+            Invalidate();
+        } else {
+            InvalidateLocalRect(ime_rect_dip_);
+        }
         return true;
     }
     return false;
@@ -1391,11 +1407,73 @@ StatusAreaStripView::ClockRefreshResult StatusAreaStripView::RefreshClockText(
         }
     }
 
-    if (res.text_changed) {
-        ++clock_render_epoch_;
-    }
-
     return res;
+}
+
+void StatusAreaStripView::InvalidateClockRect() noexcept {
+    if (!clock_rect_dip_.IsEmpty()) {
+        InvalidateLocalRect(clock_rect_dip_);
+    } else {
+        Invalidate();
+    }
+}
+
+RectF StatusAreaStripView::GetHitZoneLocalRectDip(
+    HitZone zone,
+    std::optional<size_t> tray_idx) const noexcept {
+    switch (zone) {
+        case HitZone::Chevron:
+            return chevron_rect_dip_;
+        case HitZone::PinnedTrayIcon:
+            if (tray_idx.has_value() && *tray_idx < pinned_tray_rects_dip_.size()) {
+                return pinned_tray_rects_dip_[*tray_idx];
+            }
+            return pinned_tray_strip_rect_dip_;
+        case HitZone::PrivacyLocation:
+            return privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Location)];
+        case HitZone::PrivacyMicrophone:
+            return privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Microphone)];
+        case HitZone::PrivacyCamera:
+            return privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Camera)];
+        case HitZone::TouchKeyboard:
+            return touch_kbd_rect_dip_;
+        case HitZone::DndIndicator:
+            return dnd_rect_dip_;
+        case HitZone::ImeIndicator:
+            return ime_rect_dip_;
+        case HitZone::SystemPill:
+            return system_pill_rect_dip_;
+        case HitZone::ClockBox:
+            return clock_rect_dip_;
+        case HitZone::ShowDesktopSlice:
+            return show_desktop_rect_dip_;
+        case HitZone::None:
+        default:
+            return {};
+    }
+}
+
+void StatusAreaStripView::InvalidateZone(
+    HitZone zone,
+    std::optional<size_t> tray_idx) noexcept {
+    const RectF rc = GetHitZoneLocalRectDip(zone, tray_idx);
+    if (!rc.IsEmpty()) {
+        InvalidateLocalRect(rc);
+    }
+}
+
+RectF StatusAreaStripView::GetUnreadDotLocalRectDip(bool is_compact) const noexcept {
+    const RectF local = GetLocalBounds();
+    if (local.Width() < 8.0f || local.Height() < 10.0f) {
+        return {};
+    }
+    const float r = is_compact
+        ? kCompactNotificationUnreadDotRadiusDip
+        : kNotificationUnreadDotRadiusDip;
+    const float cx = local.right - 5.25f;
+    const float cy = is_compact ? 6.5f : 9.0f;
+    const float pad = r + 2.0f;
+    return RectF{cx - pad, cy - pad, cx + pad, cy + pad};
 }
 
 bool StatusAreaStripView::TickTimers(float delta_ms) {
@@ -1404,6 +1482,8 @@ bool StatusAreaStripView::TickTimers(float delta_ms) {
     if (volume_wheel_overlay_timer_ms_ > 0.0f) {
         volume_wheel_overlay_timer_ms_ = (std::max)(0.0f, volume_wheel_overlay_timer_ms_ - delta_ms);
         if (volume_wheel_overlay_timer_ms_ <= 0.0f) {
+            InvalidateLocalRect(
+                vol_icon_rect_dip_.IsEmpty() ? system_pill_rect_dip_ : vol_icon_rect_dip_);
             visual_changed = true;
         }
     }
@@ -1436,13 +1516,15 @@ bool StatusAreaStripView::TickTimers(float delta_ms) {
     }
 
     const auto clock_res = RefreshClockText();
-    if (clock_res.text_changed && !external_clock_overlay_active_) {
+    if (clock_res.text_changed) {
+        if (clock_res.width_changed) {
+            Invalidate();
+        } else {
+            InvalidateClockRect();
+        }
         visual_changed = true;
     }
 
-    if (visual_changed) {
-        Invalidate();
-    }
     return visual_changed;
 }
 
@@ -2390,72 +2472,6 @@ void StatusAreaStripView::PaintTaskbarUnreadIndicator(
     ctx.dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), dot_br);
 }
 
-bool StatusAreaStripView::PaintClockOverlayContent(
-    ID2D1DeviceContext* dc,
-    core::BrushAndFontCache* brushes,
-    const ColorRgba& text_color,
-    bool is_compact,
-    float origin_offset_x_dip,
-    float origin_offset_y_dip) {
-    if (dc == nullptr || brushes == nullptr || clock_rect_dip_.IsEmpty()) {
-        return false;
-    }
-
-    EnsureClockTextLayouts(brushes, is_compact);
-
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> text_br;
-    const D2D1_COLOR_F d2d_color = D2D1::ColorF(
-        text_color.r, text_color.g, text_color.b, text_color.a);
-    if (FAILED(dc->CreateSolidColorBrush(d2d_color, &text_br)) || !text_br) {
-        return false;
-    }
-
-    if (is_compact) {
-        if (cached_time_layout_) {
-            dc->DrawTextLayout(
-                D2D1::Point2F(
-                    origin_offset_x_dip,
-                    origin_offset_y_dip + kCompactClockOpticalOffsetYDip),
-                cached_time_layout_.Get(),
-                text_br.Get(),
-                D2D1_DRAW_TEXT_OPTIONS_NONE);
-        }
-    } else {
-        const float line_w = (std::max)(1.0f, clock_rect_dip_.Width() - 10.0f);
-        const float time_line_w = (std::max)(1.0f, line_w - layout_seconds_slot_w_);
-        const float half_h = clock_rect_dip_.Height() * 0.5f;
-        if (cached_time_layout_) {
-            dc->DrawTextLayout(
-                D2D1::Point2F(
-                    origin_offset_x_dip + 4.0f,
-                    origin_offset_y_dip + 2.0f),
-                cached_time_layout_.Get(),
-                text_br.Get(),
-                D2D1_DRAW_TEXT_OPTIONS_NONE);
-        }
-        if (cached_seconds_layout_) {
-            dc->DrawTextLayout(
-                D2D1::Point2F(
-                    origin_offset_x_dip + 4.0f + time_line_w,
-                    origin_offset_y_dip + 2.0f),
-                cached_seconds_layout_.Get(),
-                text_br.Get(),
-                D2D1_DRAW_TEXT_OPTIONS_NONE);
-        }
-        if (cached_date_layout_) {
-            dc->DrawTextLayout(
-                D2D1::Point2F(
-                    origin_offset_x_dip + 4.0f,
-                    origin_offset_y_dip + half_h - 1.0f),
-                cached_date_layout_.Get(),
-                text_br.Get(),
-                D2D1_DRAW_TEXT_OPTIONS_NONE);
-        }
-    }
-
-    return true;
-}
-
 void StatusAreaStripView::DrawVolumeIconWithWaves(
     const ui::PaintContext& ctx,
     const RectF& bounds_dip,
@@ -2548,6 +2564,17 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
     // for consistent optical weight and smooth expand/collapse continuity.
     constexpr float icon_font_size = kStatusIconFontSizeDip;
 
+    const bool has_clip = !ctx.clip_rect_dip.IsEmpty();
+    RectF local_clip{};
+    if (has_clip) {
+        const PointF tl = WindowToLocal(ctx.clip_rect_dip.TopLeft());
+        const PointF br = WindowToLocal(PointF{ctx.clip_rect_dip.right, ctx.clip_rect_dip.bottom});
+        local_clip = RectF{tl.x, tl.y, br.x, br.y};
+    }
+    auto intersects_clip = [&](const RectF& rc) noexcept -> bool {
+        return !has_clip || rc.Intersects(local_clip);
+    };
+
     auto draw_hover_plate = [&](const RectF& rc, HitZone zone, bool force_active = false) {
         if (rc.IsEmpty()) {
             return;
@@ -2573,7 +2600,7 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
     if (is_primary_monitor_) {
         // 1. Tray Overflow Chevron ('^') & 2. Inline Pinned System Tray Icons — visible only in full-height mode
         if (!is_compact) {
-            if (!chevron_rect_dip_.IsEmpty()) {
+            if (!chevron_rect_dip_.IsEmpty() && intersects_clip(chevron_rect_dip_)) {
                 draw_hover_plate(
                     chevron_rect_dip_,
                     HitZone::Chevron,
@@ -2587,99 +2614,102 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
                     12.0f);
             }
 
-            const bool clip_pinned_strip = !pinned_tray_strip_rect_dip_.IsEmpty();
-            if (clip_pinned_strip) {
-                ctx.dc->PushAxisAlignedClip(
-                    D2D1::RectF(
+            const bool has_pinned_strip = !pinned_tray_strip_rect_dip_.IsEmpty();
+            if (has_pinned_strip && intersects_clip(pinned_tray_strip_rect_dip_)) {
+                core::PushPixelSnappedClip(
+                    ctx.dc,
+                    RectF{
                         pinned_tray_strip_rect_dip_.left,
                         0.0f,
                         pinned_tray_strip_rect_dip_.right,
-                        local.Height()),
-                    D2D1_ANTIALIAS_MODE_ALIASED);
-            }
+                        local.Height(),
+                    },
+                    ctx.scale_factor);
 
-            if (external_tray_drag_active_ && clip_pinned_strip) {
-                const float drop_x =
-                    pinned_tray_strip_rect_dip_.left +
-                    static_cast<float>(external_drop_insert_index_) * (kPinnedTrayCellWidthDip + kPinnedTrayCellGapDip);
-                const RectF drop_rc = ui::LayoutEngine::SnapRectToPixels(
-                    RectF::FromXYWH(
-                        drop_x + 2.0f,
-                        pinned_tray_strip_rect_dip_.top + 4.0f,
-                        kPinnedTrayCellWidthDip - 4.0f,
-                        pinned_tray_strip_rect_dip_.Height() - 8.0f),
-                    ctx.dpi);
-                ColorRgba fill_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Accent);
-                fill_col.a = 0.22f;
-                if (auto* fill_br = ctx.brushes->GetOrCreateSolidBrush(fill_col)) {
-                    ctx.dc->FillRoundedRectangle(
-                        D2D1::RoundedRect(
-                            D2D1::RectF(drop_rc.left, drop_rc.top, drop_rc.right, drop_rc.bottom),
-                            5.0f,
-                            5.0f),
-                        fill_br);
-                }
-                if (auto* acc_br = ctx.brushes->GetBrush(core::ThemeBrushRole::Accent)) {
-                    ctx.dc->DrawRoundedRectangle(
-                        D2D1::RoundedRect(
-                            D2D1::RectF(drop_rc.left, drop_rc.top, drop_rc.right, drop_rc.bottom),
-                            5.0f,
-                            5.0f),
-                        acc_br,
-                        1.25f);
-                }
-            }
-
-            for (size_t i = 0; i < pinned_tray_entries_.size() && i < pinned_tray_rects_dip_.size(); ++i) {
-                const RectF cell_rc = ui::LayoutEngine::SnapRectToPixels(pinned_tray_rects_dip_[i], ctx.dpi);
-                const bool cell_hovered =
-                    (hovered_zone_ == HitZone::PinnedTrayIcon &&
-                     hovered_tray_index_.has_value() && *hovered_tray_index_ == i);
-                const bool cell_pressed =
-                    (pressed_zone_ == HitZone::PinnedTrayIcon &&
-                     pressed_tray_index_.has_value() && *pressed_tray_index_ == i);
-                const bool being_dragged = (is_dragging_pinned_tray_ && drag_current_tray_index_ == i);
-
-                if ((cell_hovered || cell_pressed) && !being_dragged) {
-                    if (auto* plate_br = ctx.brushes->GetBrush(
-                            cell_pressed ? core::ThemeBrushRole::PressedOverlay
-                                         : core::ThemeBrushRole::HoverOverlay)) {
+                if (external_tray_drag_active_) {
+                    const float drop_x =
+                        pinned_tray_strip_rect_dip_.left +
+                        static_cast<float>(external_drop_insert_index_) * (kPinnedTrayCellWidthDip + kPinnedTrayCellGapDip);
+                    const RectF drop_rc = ui::LayoutEngine::SnapRectToPixels(
+                        RectF::FromXYWH(
+                            drop_x + 2.0f,
+                            pinned_tray_strip_rect_dip_.top + 4.0f,
+                            kPinnedTrayCellWidthDip - 4.0f,
+                            pinned_tray_strip_rect_dip_.Height() - 8.0f),
+                        ctx.dpi);
+                    ColorRgba fill_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Accent);
+                    fill_col.a = 0.22f;
+                    if (auto* fill_br = ctx.brushes->GetOrCreateSolidBrush(fill_col)) {
                         ctx.dc->FillRoundedRectangle(
                             D2D1::RoundedRect(
-                                D2D1::RectF(cell_rc.left, cell_rc.top, cell_rc.right, cell_rc.bottom),
-                                kButtonCornerRadiusDip,
-                                kButtonCornerRadiusDip),
-                            plate_br);
+                                D2D1::RectF(drop_rc.left, drop_rc.top, drop_rc.right, drop_rc.bottom),
+                                5.0f,
+                                5.0f),
+                            fill_br);
+                    }
+                    if (auto* acc_br = ctx.brushes->GetBrush(core::ThemeBrushRole::Accent)) {
+                        ctx.dc->DrawRoundedRectangle(
+                            D2D1::RoundedRect(
+                                D2D1::RectF(drop_rc.left, drop_rc.top, drop_rc.right, drop_rc.bottom),
+                                5.0f,
+                                5.0f),
+                            acc_br,
+                            1.25f);
                     }
                 }
 
-                const RectF icon_rc = ui::LayoutEngine::SnapRectToPixels(
-                    RectF::FromXYWH(
-                        cell_rc.Center().x - kPinnedTrayIconSizeDip * 0.5f,
-                        cell_rc.Center().y - kPinnedTrayIconSizeDip * 0.5f,
-                        kPinnedTrayIconSizeDip,
-                        kPinnedTrayIconSizeDip),
-                    ctx.dpi);
-                const float icon_alpha =
-                    being_dragged ? (drag_outside_to_unpin_ ? 0.25f : 0.45f) : 1.0f;
+                for (size_t i = 0; i < pinned_tray_entries_.size() && i < pinned_tray_rects_dip_.size(); ++i) {
+                    if (!intersects_clip(pinned_tray_rects_dip_[i])) {
+                        continue;
+                    }
+                    const RectF cell_rc = ui::LayoutEngine::SnapRectToPixels(pinned_tray_rects_dip_[i], ctx.dpi);
+                    const bool cell_hovered =
+                        (hovered_zone_ == HitZone::PinnedTrayIcon &&
+                         hovered_tray_index_.has_value() && *hovered_tray_index_ == i);
+                    const bool cell_pressed =
+                        (pressed_zone_ == HitZone::PinnedTrayIcon &&
+                         pressed_tray_index_.has_value() && *pressed_tray_index_ == i);
+                    const bool being_dragged = (is_dragging_pinned_tray_ && drag_current_tray_index_ == i);
 
-                if (ID2D1Bitmap1* bmp = ResolvePinnedTrayBitmap(pinned_tray_entries_[i])) {
-                    ctx.dc->DrawBitmap(
-                        bmp,
-                        D2D1::RectF(icon_rc.left, icon_rc.top, icon_rc.right, icon_rc.bottom),
-                        icon_alpha,
-                        D2D1_INTERPOLATION_MODE_LINEAR);
-                } else {
-                    ctx.brushes->DrawIconGlyph(
-                        ctx.dc,
-                        core::FluentIconGlyph::AppWindow,
-                        icon_rc,
-                        core::ThemeBrushRole::TextSecondary,
-                        15.5f);
+                    if ((cell_hovered || cell_pressed) && !being_dragged) {
+                        if (auto* plate_br = ctx.brushes->GetBrush(
+                                cell_pressed ? core::ThemeBrushRole::PressedOverlay
+                                             : core::ThemeBrushRole::HoverOverlay)) {
+                            ctx.dc->FillRoundedRectangle(
+                                D2D1::RoundedRect(
+                                    D2D1::RectF(cell_rc.left, cell_rc.top, cell_rc.right, cell_rc.bottom),
+                                    kButtonCornerRadiusDip,
+                                    kButtonCornerRadiusDip),
+                                plate_br);
+                        }
+                    }
+
+                    const RectF icon_rc = ui::LayoutEngine::SnapRectToPixels(
+                        RectF::FromXYWH(
+                            cell_rc.Center().x - kPinnedTrayIconSizeDip * 0.5f,
+                            cell_rc.Center().y - kPinnedTrayIconSizeDip * 0.5f,
+                            kPinnedTrayIconSizeDip,
+                            kPinnedTrayIconSizeDip),
+                        ctx.dpi);
+                    const float icon_alpha =
+                        being_dragged ? (drag_outside_to_unpin_ ? 0.25f : 0.45f) : 1.0f;
+
+                    if (ID2D1Bitmap1* bmp = ResolvePinnedTrayBitmap(pinned_tray_entries_[i])) {
+                        ctx.dc->DrawBitmap(
+                            bmp,
+                            D2D1::RectF(icon_rc.left, icon_rc.top, icon_rc.right, icon_rc.bottom),
+                            icon_alpha,
+                            D2D1_INTERPOLATION_MODE_LINEAR);
+                    } else {
+                        ctx.brushes->DrawIconGlyph(
+                            ctx.dc,
+                            core::FluentIconGlyph::AppWindow,
+                            icon_rc,
+                            core::ThemeBrushRole::TextSecondary,
+                            15.5f);
+                    }
                 }
-            }
 
-            if (clip_pinned_strip) {
                 ctx.dc->PopAxisAlignedClip();
             }
         }
@@ -2690,7 +2720,7 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
                                      core::FluentIconGlyph glyph,
                                      core::ThemeBrushRole icon_role) {
             const RectF& rc = privacy_rects_dip_[static_cast<size_t>(cap)];
-            if (rc.IsEmpty() || !privacy_usage_snapshot_.IsActive(cap)) {
+            if (rc.IsEmpty() || !privacy_usage_snapshot_.IsActive(cap) || !intersects_clip(rc)) {
                 return;
             }
             draw_hover_plate(rc, hz);
@@ -2723,7 +2753,8 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
         }
 
         // 2b. Touch Keyboard button (tablet / no physical keyboard only)
-        if (!touch_kbd_rect_dip_.IsEmpty() && show_touch_keyboard_button_) {
+        if (!touch_kbd_rect_dip_.IsEmpty() && show_touch_keyboard_button_ &&
+            intersects_clip(touch_kbd_rect_dip_)) {
             draw_hover_plate(touch_kbd_rect_dip_, HitZone::TouchKeyboard);
             ctx.brushes->DrawIconGlyph(
                 ctx.dc,
@@ -2734,7 +2765,7 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
         }
 
         // 2c. Do Not Disturb moon indicator (shown only when DND is active; normal taskbar icon size)
-        if (!dnd_rect_dip_.IsEmpty() && notification_dnd_active_) {
+        if (!dnd_rect_dip_.IsEmpty() && notification_dnd_active_ && intersects_clip(dnd_rect_dip_)) {
             draw_hover_plate(dnd_rect_dip_, HitZone::DndIndicator);
             ctx.brushes->DrawIconGlyph(
                 ctx.dc,
@@ -2745,7 +2776,8 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
         }
 
         // 3. Win11-aligned Chinese / English Indicator ('中'/'英' @ 15.0f DIP, or 'ENG' @ 12.5f DIP)
-        if (!ime_rect_dip_.IsEmpty() && ime_slot_mode_ != ImeSlotMode::Hidden) {
+        if (!ime_rect_dip_.IsEmpty() && ime_slot_mode_ != ImeSlotMode::Hidden &&
+            intersects_clip(ime_rect_dip_)) {
             draw_hover_plate(ime_rect_dip_, HitZone::ImeIndicator);
             const bool is_eng_kbd = (ime_slot_mode_ == ImeSlotMode::EnglishKeyboard);
             const std::wstring_view ime_label =
@@ -2775,24 +2807,29 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
         }
 
         // 4. Network / Volume / Battery Status Pill Group
-        draw_hover_plate(system_pill_rect_dip_, HitZone::SystemPill);
-        {
-            ctx.brushes->DrawIconGlyph(
-                ctx.dc,
-                ResolveNetworkGlyph(),
-                net_icon_rect_dip_,
-                core::ThemeBrushRole::TextPrimary,
-                icon_font_size);
+        if (!system_pill_rect_dip_.IsEmpty() && intersects_clip(system_pill_rect_dip_)) {
+            draw_hover_plate(system_pill_rect_dip_, HitZone::SystemPill);
+            if (!net_icon_rect_dip_.IsEmpty() && intersects_clip(net_icon_rect_dip_)) {
+                ctx.brushes->DrawIconGlyph(
+                    ctx.dc,
+                    ResolveNetworkGlyph(),
+                    net_icon_rect_dip_,
+                    core::ThemeBrushRole::TextPrimary,
+                    icon_font_size);
+            }
 
-            DrawVolumeIconWithWaves(
-                ctx,
-                vol_icon_rect_dip_,
-                audio_snapshot_.volume_percent,
-                audio_snapshot_.is_muted,
-                audio_snapshot_.has_available_endpoint,
-                icon_font_size);
+            if (!vol_icon_rect_dip_.IsEmpty() && intersects_clip(vol_icon_rect_dip_)) {
+                DrawVolumeIconWithWaves(
+                    ctx,
+                    vol_icon_rect_dip_,
+                    audio_snapshot_.volume_percent,
+                    audio_snapshot_.is_muted,
+                    audio_snapshot_.has_available_endpoint,
+                    icon_font_size);
+            }
 
-            if (battery_snapshot_.has_battery && !bat_icon_rect_dip_.IsEmpty()) {
+            if (battery_snapshot_.has_battery && !bat_icon_rect_dip_.IsEmpty() &&
+                intersects_clip(bat_icon_rect_dip_)) {
                 ctx.brushes->DrawModernBatteryIcon(
                     ctx.dc,
                     bat_icon_rect_dip_,
@@ -2802,9 +2839,9 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
         }
     }
 
-    // 5. Clock & Date (Cached TextLayouts; rendered inline only when DComp overlay is inactive)
-    draw_hover_plate(clock_rect_dip_, HitZone::ClockBox);
-    if (!external_clock_overlay_active_) {
+    // 5. Clock & Date (Cached TextLayouts; unified inline rendering with dirty-rect partial redraw)
+    if (!clock_rect_dip_.IsEmpty() && intersects_clip(clock_rect_dip_)) {
+        draw_hover_plate(clock_rect_dip_, HitZone::ClockBox);
         EnsureClockTextLayouts(ctx.brushes, is_compact);
 
         if (auto* text_br = ctx.brushes->GetBrush(core::ThemeBrushRole::TextPrimary)) {
@@ -2854,7 +2891,7 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
     }
 
     // 6. Win11-style Show Desktop vertical indicator line (hidden normally, shown on hover/press)
-    if (!is_compact && !show_desktop_rect_dip_.IsEmpty()) {
+    if (!is_compact && !show_desktop_rect_dip_.IsEmpty() && intersects_clip(show_desktop_rect_dip_)) {
         const bool show_desktop_pressed = (pressed_zone_ == HitZone::ShowDesktopSlice);
         const bool show_desktop_hovered = (hovered_zone_ == HitZone::ShowDesktopSlice);
         if (show_desktop_hovered || show_desktop_pressed) {
@@ -2882,8 +2919,11 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
         }
     }
 
-    // 7. Unread notification dot in taskbar's outer top-right corner (decoupled from ClockBox/overlay)
-    PaintTaskbarUnreadIndicator(ctx, local, is_compact);
+    // 7. Unread notification dot in taskbar's outer top-right corner
+    const RectF unread_dot_rc = GetUnreadDotLocalRectDip(is_compact);
+    if (!unread_dot_rc.IsEmpty() && intersects_clip(unread_dot_rc)) {
+        PaintTaskbarUnreadIndicator(ctx, local, is_compact);
+    }
 }
 
 // ============================================================================
@@ -3093,13 +3133,20 @@ void StatusAreaStripView::OnMouseMove(ui::MouseEvent& event) {
     if (zone != hovered_zone_ ||
         new_tray_idx != hovered_tray_index_ ||
         new_pill_sub != hovered_pill_sub_) {
+        const HitZone prev_zone = hovered_zone_;
+        const auto prev_tray_idx = hovered_tray_index_;
+        const bool visual_hover_changed =
+            (zone != prev_zone) || (new_tray_idx != prev_tray_idx);
         hovered_zone_ = zone;
         hovered_tray_index_ = new_tray_idx;
         hovered_pill_sub_ = new_pill_sub;
         tray_hover_elapsed_ms_ = 0.0f;
         tray_hover_dispatched_ = false;
         last_hover_move_pos_dip_ = pos;
-        Invalidate();
+        if (visual_hover_changed) {
+            InvalidateZone(prev_zone, prev_tray_idx);
+            InvalidateZone(zone, new_tray_idx);
+        }
     } else {
         const float move_dist =
             std::abs(pos.x - last_hover_move_pos_dip_.x) +
@@ -3144,14 +3191,22 @@ void StatusAreaStripView::OnMouseLeave(ui::MouseEvent& event) {
         if (hovered_zone_ != HitZone::None ||
             (!is_captured && !lbutton_down && pressed_zone_ != HitZone::None) ||
             hovered_tray_index_.has_value()) {
+            const HitZone prev_hovered = hovered_zone_;
+            const auto prev_hovered_tray = hovered_tray_index_;
+            const HitZone prev_pressed = pressed_zone_;
+            const auto prev_pressed_tray = pressed_tray_index_;
             hovered_zone_ = HitZone::None;
             hovered_pill_sub_ = PillSubZone::None;
             hovered_tray_index_.reset();
-            if (!is_captured && !lbutton_down) {
+            const bool cleared_press = (!is_captured && !lbutton_down);
+            if (cleared_press) {
                 pressed_zone_ = HitZone::None;
                 pressed_tray_index_.reset();
             }
-            Invalidate();
+            InvalidateZone(prev_hovered, prev_hovered_tray);
+            if (cleared_press && prev_pressed != HitZone::None) {
+                InvalidateZone(prev_pressed, prev_pressed_tray);
+            }
         }
         if (hover_tooltip_cb_) {
             hover_tooltip_cb_({});
@@ -3200,17 +3255,17 @@ void StatusAreaStripView::OnMouseDown(ui::MouseEvent& event) {
             drag_outside_to_unpin_ = false;
         }
         CaptureMouse();
-        Invalidate();
+        InvalidateZone(zone, tray_idx);
     } else if (event.button == ui::MouseButton::Middle && zone == HitZone::PinnedTrayIcon) {
         middle_pressed_zone_ = zone;
         middle_pressed_tray_index_ = tray_idx;
         CaptureMouse();
-        Invalidate();
+        InvalidateZone(zone, tray_idx);
     } else if (event.button == ui::MouseButton::Right && zone == HitZone::PinnedTrayIcon) {
         right_pressed_zone_ = zone;
         right_pressed_tray_index_ = tray_idx;
         CaptureMouse();
-        Invalidate();
+        InvalidateZone(zone, tray_idx);
     } else if (event.button == ui::MouseButton::Middle && zone == HitZone::SystemPill) {
         middle_pressed_zone_ = zone;
         middle_pressed_tray_index_.reset();
@@ -3274,7 +3329,20 @@ void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
     PillSubZone up_pill_sub = PillSubZone::None;
     const HitZone up_zone = HitTestZone(event.local_pos_dip, &up_tray, &up_pill_sub);
 
-    Invalidate();
+    if (was_dragging_tray) {
+        Invalidate();
+    } else {
+        if (event.button == ui::MouseButton::Left) {
+            InvalidateZone(down_zone, down_tray);
+        } else if (event.button == ui::MouseButton::Middle) {
+            InvalidateZone(down_middle_zone, down_middle_tray);
+        } else if (event.button == ui::MouseButton::Right) {
+            InvalidateZone(down_right_zone, down_right_tray);
+        }
+        if (up_zone != HitZone::None) {
+            InvalidateZone(up_zone, up_tray);
+        }
+    }
 
     if (event.button == ui::MouseButton::Left && was_dragging_tray) {
         POINT cursor_pt{};
@@ -3410,7 +3478,8 @@ void StatusAreaStripView::OnMouseUp(ui::MouseEvent& event) {
                 osd_ev.valuePercent = audio_snapshot_.volume_percent;
                 ctx_.eventBus->Publish(osd_ev);
             }
-            Invalidate();
+            InvalidateLocalRect(
+                vol_icon_rect_dip_.IsEmpty() ? system_pill_rect_dip_ : vol_icon_rect_dip_);
             event.handled = true;
         }
     } else if (event.button == ui::MouseButton::Right && status_context_menu_cb_) {
@@ -3495,6 +3564,13 @@ void StatusAreaStripView::OnMouseCaptureLost() {
         right_pressed_zone_ != HitZone::None || pressed_tray_index_.has_value() ||
         middle_pressed_tray_index_.has_value() || right_pressed_tray_index_.has_value() ||
         is_dragging_pinned_tray_) {
+        const HitZone prev_left = pressed_zone_;
+        const auto prev_left_tray = pressed_tray_index_;
+        const HitZone prev_mid = middle_pressed_zone_;
+        const auto prev_mid_tray = middle_pressed_tray_index_;
+        const HitZone prev_right = right_pressed_zone_;
+        const auto prev_right_tray = right_pressed_tray_index_;
+        const bool was_dragging = is_dragging_pinned_tray_;
         pressed_zone_ = HitZone::None;
         middle_pressed_zone_ = HitZone::None;
         right_pressed_zone_ = HitZone::None;
@@ -3503,7 +3579,13 @@ void StatusAreaStripView::OnMouseCaptureLost() {
         right_pressed_tray_index_.reset();
         is_dragging_pinned_tray_ = false;
         drag_outside_to_unpin_ = false;
-        Invalidate();
+        if (was_dragging) {
+            Invalidate();
+        } else {
+            InvalidateZone(prev_left, prev_left_tray);
+            InvalidateZone(prev_mid, prev_mid_tray);
+            InvalidateZone(prev_right, prev_right_tray);
+        }
     }
 }
 
@@ -3675,7 +3757,7 @@ void StatusAreaStripView::ToggleForegroundImeMode() noexcept {
                         0,
                         0);
                 }
-                Invalidate();
+                InvalidateZone(HitZone::ImeIndicator);
                 return;
             }
         }
@@ -3799,7 +3881,7 @@ void StatusAreaStripView::AdjustVolumeByWheel(float wheel_delta) {
         osd_ev.valuePercent = audio_snapshot_.volume_percent;
         ctx_.eventBus->Publish(osd_ev);
     }
-    Invalidate();
+    InvalidateLocalRect(vol_icon_rect_dip_.IsEmpty() ? system_pill_rect_dip_ : vol_icon_rect_dip_);
 }
 
 std::wstring StatusAreaStripView::GetTooltipTextAt(PointF local_pos_dip) const {
