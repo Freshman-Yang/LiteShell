@@ -2586,6 +2586,125 @@ void QueryConnectedWlanStatusNoLocation(
     }
 }
 
+// Zero-location-trigger connected WLAN SSID query via WinRT NetworkInformation.
+// Empirically verified on Win11 24H2/26H2: WlanConnectionProfileDetails::GetConnectedSsid()
+// returns the authoritative 802.11 SSID (unlike NLM INetwork::GetName() which appends " 2"
+// deduplication suffixes) without triggering camsvc location capability attribution.
+[[nodiscard]] std::wstring QueryConnectedWlanSsidViaWinRtNoLocation(
+    const GUID& wlan_interface_guid) noexcept {
+    struct ScopedComInit {
+        bool should_uninit = false;
+        bool usable = false;
+
+        ScopedComInit() noexcept {
+            const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            if (hr == S_OK || hr == S_FALSE) {
+                should_uninit = true;
+                usable = true;
+            } else if (hr == RPC_E_CHANGED_MODE) {
+                should_uninit = false;
+                usable = true;
+            }
+        }
+
+        ~ScopedComInit() noexcept {
+            if (should_uninit) {
+                ::CoUninitialize();
+            }
+        }
+
+        ScopedComInit(const ScopedComInit&) = delete;
+        ScopedComInit& operator=(const ScopedComInit&) = delete;
+    };
+
+    try {
+        ScopedComInit com_init;
+        if (!com_init.usable) {
+            return {};
+        }
+
+        const bool has_target_guid = !IsZeroGuid(wlan_interface_guid);
+        const winrt::guid target_guid(wlan_interface_guid);
+
+        auto extract_ssid = [](const ConnectionProfile& profile, bool allow_profile_name_fallback) -> std::wstring {
+            std::wstring ssid;
+            if (auto wlan_details = profile.WlanConnectionProfileDetails()) {
+                ssid = std::wstring(wlan_details.GetConnectedSsid());
+            }
+            if (ssid.empty() && allow_profile_name_fallback) {
+                ssid = std::wstring(profile.ProfileName());
+            }
+            return ssid;
+        };
+
+        auto matches_guid = [&](const ConnectionProfile& profile) -> bool {
+            if (!has_target_guid) {
+                return true;
+            }
+            if (auto adapter = profile.NetworkAdapter()) {
+                return adapter.NetworkAdapterId() == target_guid;
+            }
+            return false;
+        };
+
+        std::wstring guid_transient_ssid;
+        std::wstring other_adapter_ssid;
+        auto inspect = [&](const ConnectionProfile& profile) -> std::wstring {
+            if (!profile || !profile.IsWlanConnectionProfile()) {
+                return {};
+            }
+            const auto level = profile.GetNetworkConnectivityLevel();
+            const bool guid_match = matches_guid(profile);
+            if (level == NetworkConnectivityLevel::None) {
+                if (has_target_guid && guid_match && guid_transient_ssid.empty()) {
+                    std::wstring transient_ssid = extract_ssid(profile, false);
+                    if (!transient_ssid.empty()) {
+                        guid_transient_ssid = std::move(transient_ssid);
+                    }
+                }
+                return {};
+            }
+            std::wstring ssid = extract_ssid(profile, true);
+            if (ssid.empty()) {
+                return {};
+            }
+            if (guid_match) {
+                return ssid;
+            }
+            if (other_adapter_ssid.empty()) {
+                other_adapter_ssid = std::move(ssid);
+            }
+            return {};
+        };
+
+        try {
+            if (ConnectionProfile internet_profile = NetworkInformation::GetInternetConnectionProfile()) {
+                std::wstring ssid = inspect(internet_profile);
+                if (!ssid.empty()) {
+                    return ssid;
+                }
+            }
+        } catch (...) {
+        }
+
+        if (auto profiles = NetworkInformation::GetConnectionProfiles()) {
+            for (const auto& profile : profiles) {
+                try {
+                    std::wstring ssid = inspect(profile);
+                    if (!ssid.empty()) {
+                        return ssid;
+                    }
+                } catch (...) {
+                }
+            }
+        }
+
+        return !guid_transient_ssid.empty() ? guid_transient_ssid : other_adapter_ssid;
+    } catch (...) {
+        return {};
+    }
+}
+
 [[nodiscard]] std::wstring QueryConnectedSsidViaWlanApi(
     uint32_t* out_signal_quality = nullptr,
     GUID* out_interface_guid = nullptr,
@@ -2838,6 +2957,7 @@ void QueryActiveConnectionsAndWlanInternet(
                     }
 
                     std::wstring conn_name;
+                    std::wstring conn_desc;
                     Microsoft::WRL::ComPtr<INetwork> net;
                     if (SUCCEEDED(conn->GetNetwork(&net)) && net) {
                         BSTR bstr_name = nullptr;
@@ -2849,10 +2969,23 @@ void QueryActiveConnectionsAndWlanInternet(
                             conn_name = TrimWhitespace(
                                 std::wstring_view(bstr_name, ::SysStringLen(bstr_name)));
                         }
+                        if (is_wlan_adapter ||
+                            (wlan_connected && IsZeroGuid(wlan_interface_guid) && !trimmed_wlan_ssid.empty())) {
+                            BSTR bstr_desc = nullptr;
+                            if (SUCCEEDED(net->GetDescription(&bstr_desc)) && bstr_desc != nullptr) {
+                                struct BstrGuard {
+                                    BSTR ptr;
+                                    ~BstrGuard() noexcept { ::SysFreeString(ptr); }
+                                } bstr_guard{bstr_desc};
+                                conn_desc = TrimWhitespace(
+                                    std::wstring_view(bstr_desc, ::SysStringLen(bstr_desc)));
+                            }
+                        }
                     }
 
                     if (!is_wlan_adapter && wlan_connected && IsZeroGuid(wlan_interface_guid) &&
-                        !trimmed_wlan_ssid.empty() && conn_name == trimmed_wlan_ssid) {
+                        !trimmed_wlan_ssid.empty() &&
+                        (conn_name == trimmed_wlan_ssid || conn_desc == trimmed_wlan_ssid)) {
                         is_wlan_adapter = true;
                     }
 
@@ -2861,13 +2994,20 @@ void QueryActiveConnectionsAndWlanInternet(
                         if (has_inet) {
                             out_wlan_has_internet = true;
                         }
+                        // NLM GetName() appends deduplication suffixes like "<SSID> 2" when multiple
+                        // network profiles exist for the same SSID; GetDescription() preserves the
+                        // original SSID. Prefer GetDescription() as the NLM fallback name.
+                        const std::wstring& nlm_wlan_display =
+                            !conn_desc.empty() ? conn_desc : conn_name;
                         if (out_wlan_nlm_name != nullptr &&
                             out_wlan_nlm_name->empty() &&
-                            !conn_name.empty()) {
-                            *out_wlan_nlm_name = conn_name;
+                            !nlm_wlan_display.empty()) {
+                            *out_wlan_nlm_name = nlm_wlan_display;
                         }
                         if (!trimmed_wlan_ssid.empty()) {
                             conn_name = trimmed_wlan_ssid;
+                        } else if (!conn_desc.empty()) {
+                            conn_name = conn_desc;
                         }
                     } else if (is_ethernet_adapter) {
                         ethernet_found_in_nlm = true;
@@ -6169,6 +6309,8 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
         if (wlan_api_enumerated && IsZeroGuid(wlan_guid)) {
             wlan_connected = false;
             wlan_sig = 0;
+        } else {
+            wlan_ssid = QueryConnectedWlanSsidViaWinRtNoLocation(wlan_guid);
         }
     }
     if (!wlan_connected && !wlan_all_guids.empty()) {
@@ -6202,7 +6344,7 @@ void RadioNetworkService::RefreshLightweightConnectivity() noexcept {
         &ethernet_guids,
         &ethernet_has_internet,
         &wlan_nlm_name);
-    if (wlan_connected && !wlan_nlm_name.empty()) {
+    if (wlan_connected && wlan_ssid.empty() && !wlan_nlm_name.empty()) {
         wlan_ssid = std::move(wlan_nlm_name);
     } else if (wlan_connected && wlan_ssid.empty()) {
         std::lock_guard lock(state_mutex_);

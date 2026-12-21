@@ -428,7 +428,7 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
     // Start lightweight essential boot services:
     // - AudioEndpointService (event-driven CoreAudio COM callbacks for volume keys & taskbar pill)
     // - DisplayBrightnessService (fast \\.\LCD IOCTL + async WMI/DDC-CI worker for brightness keys & slider)
-    // - RadioNetworkService lightweight IP interface monitor (zero WinRT/Bluetooth/Tethering/threads)
+    // - RadioNetworkService lightweight IP interface monitor (zero-thread, event-driven; on-demand WinRT SSID lookup only when WLAN is connected)
     // Heavy WinRT services (full RadioNetworkService, BluetoothService) are deferred until QuickSettings opens!
     radio_service_.StartLightweightMonitor();
     audio_service_.Start();

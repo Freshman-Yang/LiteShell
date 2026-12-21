@@ -219,7 +219,9 @@ public:
     // One-shot elevated helper entry invoked via `LiteShell.Host.exe --net-apply ...`.
     [[nodiscard]] static int ExecuteElevatedNetApplyCommand(int argc, wchar_t** argv) noexcept;
 
-    // Lightweight zero-thread, zero-WinRT connectivity monitor for Taskbar network icon.
+    // Lightweight zero-thread, event-driven connectivity monitor for Taskbar network icon
+    // (uses on-demand WinRT NetworkInformation SSID lookup only when WLAN is connected,
+    // without spawning a worker thread or subscribing to WinRT radio/network events).
     void StartLightweightMonitor();
     void RefreshLightweightIfNeeded() noexcept;
     bool DowngradeToLightweightIfIdle() noexcept;
