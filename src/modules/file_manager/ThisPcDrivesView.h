@@ -110,6 +110,10 @@ public:
     void RefreshDrivesAsync();
     void RefreshQuickFolders();
     void SetShowQuickAccessSection(bool show);
+
+    // Lightweight startup warmup of local DRIVE_FIXED labels, capacity, and BitLocker status
+    // (zero GPU allocation; never touches remote or optical drives).
+    static void WarmUpLocalDrivesCacheAsync(core::ThreadPool* thread_pool);
     [[nodiscard]] bool IsQuickAccessSectionVisible() const noexcept {
         return show_quick_access_section_;
     }
@@ -211,6 +215,7 @@ private:
         return HasVisibleQuickFolders() && folders_section_expanded_;
     }
     void PopulateQuickFolders();
+    void PrefetchVisibleIcons();
     void LayoutDriveCards();
     void EnsureSelectionVisible();
     [[nodiscard]] std::optional<size_t> HitTestQuickFolderIndex(PointF local_pos_dip) const noexcept;

@@ -30,6 +30,69 @@ namespace {
 // never accumulate unbounded kernel-blocked threads.
 std::array<std::atomic<bool>, 26> g_remote_drive_probe_inflight{};
 
+struct CachedDriveMetrics {
+    bool valid = false;
+    UINT drive_type = DRIVE_UNKNOWN;
+    std::wstring volume_label;
+    std::wstring fs_name;
+    uint64_t total_bytes = 0;
+    uint64_t free_bytes = 0;
+    bool space_ok = false;
+    bool is_locked_bitlocker = false;
+    bool is_removable_ejectable = false;
+    bool is_virtual_disk = false;
+    bool is_read_only_volume = false;
+    os::DriveMediaKind media_kind = os::DriveMediaKind::FixedLocal;
+};
+
+std::mutex g_drive_metrics_cache_mutex;
+std::array<CachedDriveMetrics, 26> g_drive_metrics_cache{};
+
+void UpdateCachedDriveMetricsSlot(wchar_t letter, const CachedDriveMetrics& metrics) {
+    const wchar_t upper = static_cast<wchar_t>(std::towupper(letter));
+    if (upper < L'A' || upper > L'Z') {
+        return;
+    }
+    std::lock_guard lock(g_drive_metrics_cache_mutex);
+    g_drive_metrics_cache[static_cast<size_t>(upper - L'A')] = metrics;
+}
+
+void UpdateCachedDriveLabelSlot(wchar_t letter, const std::wstring& new_label) {
+    const wchar_t upper = static_cast<wchar_t>(std::towupper(letter));
+    if (upper < L'A' || upper > L'Z') {
+        return;
+    }
+    std::lock_guard lock(g_drive_metrics_cache_mutex);
+    auto& slot = g_drive_metrics_cache[static_cast<size_t>(upper - L'A')];
+    if (slot.valid) {
+        slot.volume_label = new_label;
+    }
+}
+
+void InvalidateCachedDriveMetricsSlot(wchar_t letter) {
+    const wchar_t upper = static_cast<wchar_t>(std::towupper(letter));
+    if (upper < L'A' || upper > L'Z') {
+        return;
+    }
+    std::lock_guard lock(g_drive_metrics_cache_mutex);
+    g_drive_metrics_cache[static_cast<size_t>(upper - L'A')] = CachedDriveMetrics{};
+}
+
+[[nodiscard]] std::optional<CachedDriveMetrics> TryGetCachedDriveMetricsSlot(
+    wchar_t letter,
+    UINT expected_drive_type) {
+    const wchar_t upper = static_cast<wchar_t>(std::towupper(letter));
+    if (upper < L'A' || upper > L'Z') {
+        return std::nullopt;
+    }
+    std::lock_guard lock(g_drive_metrics_cache_mutex);
+    const auto& slot = g_drive_metrics_cache[static_cast<size_t>(upper - L'A')];
+    if (!slot.valid || slot.drive_type != expected_drive_type) {
+        return std::nullopt;
+    }
+    return slot;
+}
+
 [[nodiscard]] std::wstring FormatBytesUnit(uint64_t bytes) {
     constexpr double kKB = 1024.0;
     constexpr double kMB = kKB * 1024.0;
@@ -475,6 +538,7 @@ void ThisPcDrivesView::Initialize(
                 }
                 auto* self = static_cast<ThisPcDrivesView*>(locked.get());
                 const wchar_t upper = static_cast<wchar_t>(std::towupper(ev.drive_letter));
+                UpdateCachedDriveLabelSlot(upper, ev.new_label);
                 for (auto& drv : self->drives_) {
                     if (drv.drive_letter == upper) {
                         drv.volume_label = ev.new_label.empty()
@@ -704,9 +768,159 @@ void ThisPcDrivesView::PopulateQuickFolders() {
     }
 }
 
+void ThisPcDrivesView::WarmUpLocalDrivesCacheAsync(core::ThreadPool* thread_pool) {
+    if (thread_pool == nullptr) {
+        return;
+    }
+    thread_pool->SubmitMta([]() {
+        os::ScopedThreadErrorMode err_guard{};
+        const DWORD mask = ::GetLogicalDrives();
+        for (wchar_t letter = L'A'; letter <= L'Z'; ++letter) {
+            if ((mask & (1u << (letter - L'A'))) == 0) {
+                continue;
+            }
+            const std::wstring root = {letter, L':', L'\\'};
+            const UINT dtype = ::GetDriveTypeW(root.c_str());
+            if (dtype != DRIVE_FIXED) {
+                continue;
+            }
+
+            CachedDriveMetrics cached{};
+            cached.valid = true;
+            cached.drive_type = dtype;
+            cached.media_kind = os::DriveMediaKind::FixedLocal;
+
+            wchar_t vol_name[MAX_PATH + 1]{};
+            wchar_t fs_name[MAX_PATH + 1]{};
+            DWORD serial = 0;
+            DWORD max_comp = 0;
+            DWORD fs_flags = 0;
+            if (::GetVolumeInformationW(
+                    root.c_str(),
+                    vol_name,
+                    MAX_PATH,
+                    &serial,
+                    &max_comp,
+                    &fs_flags,
+                    fs_name,
+                    MAX_PATH)) {
+                cached.volume_label = vol_name;
+                cached.fs_name = fs_name;
+                if ((fs_flags & FILE_READ_ONLY_VOLUME) != 0) {
+                    cached.is_read_only_volume = true;
+                }
+            } else if (::GetLastError() == static_cast<DWORD>(0x80310000u)) {
+                cached.is_locked_bitlocker = true;
+            }
+
+            ULARGE_INTEGER free_avail{};
+            ULARGE_INTEGER total_num{};
+            ULARGE_INTEGER total_free{};
+            if (::GetDiskFreeSpaceExW(root.c_str(), &free_avail, &total_num, &total_free)) {
+                cached.total_bytes = total_num.QuadPart;
+                cached.free_bytes = free_avail.QuadPart;
+                cached.space_ok = (cached.total_bytes > 0);
+            } else if (::GetLastError() == static_cast<DWORD>(0x80310000u)) {
+                cached.is_locked_bitlocker = true;
+            }
+
+            const auto sinfo = os::DriveStorageUtils::QueryStorageDriveInfo(letter, nullptr, false);
+            cached.is_removable_ejectable = sinfo.is_ejectable;
+            cached.is_virtual_disk = sinfo.is_virtual_disk;
+            cached.is_read_only_volume = cached.is_read_only_volume || sinfo.is_read_only_volume;
+            cached.media_kind = sinfo.media_kind;
+
+            const auto bl_status = os::DriveStorageUtils::QueryVolumeBitLockerStatus(letter, dtype);
+            if (bl_status == os::DriveBitLockerStatus::Locked) {
+                cached.is_locked_bitlocker = true;
+            }
+            os::DriveStorageUtils::UpdateCachedBitLockerStatus(letter, bl_status);
+            os::DriveStorageUtils::UpdateCachedDriveInfo(
+                letter,
+                dtype,
+                cached.media_kind,
+                cached.is_virtual_disk,
+                cached.is_removable_ejectable,
+                cached.is_read_only_volume);
+            DirectoryEnumerator::UpdateCachedDriveLabel(letter, cached.volume_label);
+            if (!cached.is_removable_ejectable && !cached.is_virtual_disk &&
+                (cached.space_ok || cached.is_locked_bitlocker)) {
+                UpdateCachedDriveMetricsSlot(letter, cached);
+            }
+        }
+    });
+}
+
+void ThisPcDrivesView::PrefetchVisibleIcons() {
+    if (!icon_pipeline_ || GetHost() == nullptr || !IsEffectivelyVisible()) {
+        return;
+    }
+
+    uint32_t dpi = 96u;
+    if (const auto* host = GetHost(); host != nullptr && host->GetDpi() > 0) {
+        dpi = host->GetDpi();
+    } else if (const uint32_t sys_dpi = ::GetDpiForSystem(); sys_dpi > 0) {
+        dpi = sys_dpi;
+    }
+
+    const uint32_t icon_px = shell_view::ResolveTierPhysicalSizePx(
+        shell_view::IconSizeTier::Medium,
+        dpi);
+    const uint64_t owner_id = reinterpret_cast<uint64_t>(this);
+    const auto alive = alive_token_;
+    std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+
+    auto make_on_ready = [weak_self, alive]() {
+        return [weak_self, alive](uint64_t, ID2D1Bitmap1*) {
+            if (alive && alive->load(std::memory_order_acquire)) {
+                if (auto locked = weak_self.lock()) {
+                    locked->Invalidate();
+                }
+            }
+        };
+    };
+
+    if (drives_section_expanded_) {
+        for (const auto& drv : drives_) {
+            if (drv.is_offline_or_timeout && drv.drive_type == DRIVE_REMOTE) {
+                continue;
+            }
+            shell_view::IconExtractionRequest req{};
+            req.path_or_aumid = drv.root_path;
+            req.item_kind = shell_view::ShellItemKind::Directory;
+            req.target_size_px = icon_px;
+            req.allow_content_thumbnail = false;
+            req.callback_owner_id = owner_id;
+            (void)icon_pipeline_->RequestIconAsync(
+                req,
+                core::TextureCacheTier::DynamicLru,
+                make_on_ready());
+        }
+    }
+
+    if (HasExpandedQuickFolders()) {
+        for (const auto& qf : quick_folders_) {
+            if (qf.icon_path.empty()) {
+                continue;
+            }
+            shell_view::IconExtractionRequest req{};
+            req.path_or_aumid = qf.icon_path;
+            req.item_kind = shell_view::ShellItemKind::Directory;
+            req.target_size_px = icon_px;
+            req.allow_content_thumbnail = false;
+            req.callback_owner_id = owner_id;
+            (void)icon_pipeline_->RequestIconAsync(
+                req,
+                core::TextureCacheTier::DynamicLru,
+                make_on_ready());
+        }
+    }
+}
+
 void ThisPcDrivesView::RefreshQuickFolders() {
     PopulateQuickFolders();
     LayoutDriveCards();
+    PrefetchVisibleIcons();
     NotifySelectionSummary();
     Invalidate();
 }
@@ -723,6 +937,9 @@ void ThisPcDrivesView::SetShowQuickAccessSection(bool show) {
         right_pressed_folders_header_ = false;
     }
     LayoutDriveCards();
+    if (show_quick_access_section_) {
+        PrefetchVisibleIcons();
+    }
     NotifySelectionSummary();
     Invalidate();
 }
@@ -768,8 +985,9 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
         tile.media_kind = os::DriveStorageUtils::GetDriveMediaKindCached(letter);
         tile.bitlocker_state = MapBitLockerStatusToState(
             os::DriveStorageUtils::GetDriveBitLockerStatusCached(letter));
-        // Preserve already-known capacity/label on subsequent refreshes instead of flashing
-        // back to "Querying capacity..." while background probe runs.
+        // Preserve already-known capacity/label on subsequent refreshes (or process-wide cache on
+        // first open / new windows) instead of flashing "Querying capacity..." while probing.
+        bool seeded_from_prev = false;
         for (const auto& prev_drive : drives_) {
             if (prev_drive.drive_letter == letter && prev_drive.drive_type == dtype) {
                 tile.volume_label = prev_drive.volume_label;
@@ -785,7 +1003,37 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
                 tile.is_removable_ejectable = prev_drive.is_removable_ejectable;
                 tile.is_virtual_disk = prev_drive.is_virtual_disk;
                 tile.is_read_only_volume = prev_drive.is_read_only_volume;
+                seeded_from_prev = true;
                 break;
+            }
+        }
+        if (!seeded_from_prev) {
+            if (auto cached = TryGetCachedDriveMetricsSlot(letter, dtype); cached.has_value()) {
+                tile.volume_label = cached->volume_label.empty()
+                                        ? DefaultVolumeTypeLabel(dtype)
+                                        : cached->volume_label;
+                tile.display_title = tile.volume_label + L" (" + std::wstring(1, letter) + L":)";
+                tile.file_system_name = cached->fs_name;
+                tile.is_removable_ejectable = cached->is_removable_ejectable;
+                tile.is_virtual_disk = cached->is_virtual_disk;
+                tile.is_read_only_volume = cached->is_read_only_volume;
+                tile.media_kind = cached->media_kind;
+                if (cached->is_locked_bitlocker) {
+                    tile.bitlocker_state = DriveBitLockerState::Locked;
+                    tile.capacity_ready = false;
+                    tile.capacity_text = is_en
+                                             ? L"BitLocker Encrypted (Double-click to unlock)"
+                                             : ZhUiC(L"BitLocker 已锁定（双击解锁）");
+                } else if (cached->space_ok && cached->total_bytes > 0) {
+                    tile.total_bytes = cached->total_bytes;
+                    tile.free_bytes = cached->free_bytes;
+                    tile.capacity_ready = true;
+                    const double free_ratio =
+                        static_cast<double>(tile.free_bytes) / static_cast<double>(tile.total_bytes);
+                    tile.used_ratio = static_cast<float>(std::clamp(1.0 - free_ratio, 0.0, 1.0));
+                    tile.is_low_space_danger = (free_ratio < static_cast<double>(kLowSpaceWarningThreshold));
+                    tile.capacity_text = FormatCapacitySummaryText(tile.free_bytes, tile.total_bytes);
+                }
             }
         }
         initial_drives.push_back(std::move(tile));
@@ -800,6 +1048,7 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
     Invalidate();
 
     if (!thread_pool_ || !event_bus_) {
+        PrefetchVisibleIcons();
         return;
     }
 
@@ -1003,6 +1252,25 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
                 if (dtype != DRIVE_REMOTE) {
                     DirectoryEnumerator::UpdateCachedDriveLabel(letter, res.volume_label);
                 }
+                if (dtype == DRIVE_FIXED && !res.is_usb_ejectable && !res.is_virtual_disk &&
+                    (res.space_ok || res.is_locked_bitlocker)) {
+                    CachedDriveMetrics cached{};
+                    cached.valid = true;
+                    cached.drive_type = dtype;
+                    cached.volume_label = res.volume_label;
+                    cached.fs_name = res.fs_name;
+                    cached.total_bytes = res.total_bytes;
+                    cached.free_bytes = res.free_bytes;
+                    cached.space_ok = res.space_ok;
+                    cached.is_locked_bitlocker = res.is_locked_bitlocker;
+                    cached.is_removable_ejectable = res.is_usb_ejectable;
+                    cached.is_virtual_disk = res.is_virtual_disk;
+                    cached.is_read_only_volume = res.is_read_only_volume;
+                    cached.media_kind = res.media_kind;
+                    UpdateCachedDriveMetricsSlot(letter, cached);
+                } else {
+                    InvalidateCachedDriveMetricsSlot(letter);
+                }
 
                 try {
                     probe_promise->set_value(std::move(res));
@@ -1088,6 +1356,7 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
                                                   ? L"BitLocker Encrypted (Double-click to unlock)"
                                                   : ZhUiC(L"BitLocker 已锁定（双击解锁）");
                     } else if (timed_out || !final_res.space_ok) {
+                        InvalidateCachedDriveMetricsSlot(letter);
                         entry.is_offline_or_timeout = true;
                         entry.capacity_ready = false;
                         entry.total_bytes = 0;
@@ -1131,6 +1400,10 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
                 });
         });
     }
+
+    // Submit icon prefetch AFTER drive probes so LIFO worker deques decode visible
+    // Quick Access & drive icons first without waiting behind BitLocker/storage queries.
+    PrefetchVisibleIcons();
 }
 
 void ThisPcDrivesView::OnDeviceChange(WPARAM wparam, LPARAM lparam) {
@@ -1144,6 +1417,7 @@ void ThisPcDrivesView::OnDeviceChange(WPARAM wparam, LPARAM lparam) {
             for (int i = 0; i < 26; ++i) {
                 if ((unit_mask & (1u << i)) != 0) {
                     const wchar_t letter = static_cast<wchar_t>(L'A' + i);
+                    InvalidateCachedDriveMetricsSlot(letter);
                     os::DriveStorageUtils::InvalidateCachedDriveInfo(letter);
                     if (icon_pipeline_ != nullptr) {
                         icon_pipeline_->InvalidatePath(std::wstring{letter, L':', L'\\'});
@@ -2047,6 +2321,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                     req.item_kind = shell_view::ShellItemKind::Directory;
                     req.target_size_px = icon_px;
                     req.allow_content_thumbnail = false;
+                    req.callback_owner_id = reinterpret_cast<uint64_t>(this);
                     std::weak_ptr<ui::Widget> weak_self = weak_from_this();
                     const auto alive = alive_token_;
                     qf_bmp = icon_pipeline_->RequestIconAsync(
@@ -2059,6 +2334,9 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                                 }
                             }
                         });
+                    if (qf_bmp && icon_pipeline_->IsPlaceholderBitmap(qf_bmp)) {
+                        qf_bmp = nullptr;
+                    }
                 }
 
                 if (qf_bmp) {
@@ -2170,6 +2448,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
             req.item_kind = shell_view::ShellItemKind::Directory;
             req.target_size_px = icon_px;
             req.allow_content_thumbnail = false;
+            req.callback_owner_id = reinterpret_cast<uint64_t>(this);
             std::weak_ptr<ui::Widget> weak_self = weak_from_this();
             const auto alive = alive_token_;
             icon_bmp = icon_pipeline_->RequestIconAsync(
@@ -2182,6 +2461,9 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                         }
                     }
                 });
+            if (icon_bmp && icon_pipeline_->IsPlaceholderBitmap(icon_bmp)) {
+                icon_bmp = nullptr;
+            }
         }
 
         if (icon_bmp) {

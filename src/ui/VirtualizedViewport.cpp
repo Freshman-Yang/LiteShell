@@ -401,6 +401,7 @@ void VirtualizedViewport::ApplyScrollOffsetImmediate(float scroll_y_dip) {
 }
 
 void VirtualizedViewport::ScrollToOffset(float scroll_y_dip, bool animate) {
+    const float prev_offset = scroll_offset_y_dip_;
     const float clamped = std::clamp(scroll_y_dip, 0.0f, GetMaxScrollOffsetY());
     if (animate) {
         smooth_scroll_.ScrollTo(
@@ -410,15 +411,26 @@ void VirtualizedViewport::ScrollToOffset(float scroll_y_dip, bool animate) {
             clamped,
             true,
             [this](float val) { ApplyScrollOffsetImmediate(val); });
+        if (on_scroll_target_changed_cb_ && std::abs(clamped - prev_offset) >= 1.0f) {
+            on_scroll_target_changed_cb_(clamped, (clamped >= prev_offset) ? 1.0f : -1.0f);
+        }
         return;
     }
 
     smooth_scroll_.Cancel(GetHost(), clamped);
     ApplyScrollOffsetImmediate(clamped);
+    if (on_scroll_target_changed_cb_ &&
+        (!v_scrollbar_ || !v_scrollbar_->IsDraggingThumb()) &&
+        std::abs(clamped - prev_offset) >= 1.0f) {
+        on_scroll_target_changed_cb_(clamped, (clamped >= prev_offset) ? 1.0f : -1.0f);
+    }
 }
 
 void VirtualizedViewport::ScrollByDelta(float delta_y_dip, bool animate) {
     if (animate) {
+        const float prev_target = smooth_scroll_.IsAnimating()
+            ? smooth_scroll_.GetTargetOffset()
+            : scroll_offset_y_dip_;
         smooth_scroll_.ScrollByDelta(
             this,
             scroll_offset_y_dip_,
@@ -426,6 +438,14 @@ void VirtualizedViewport::ScrollByDelta(float delta_y_dip, bool animate) {
             delta_y_dip,
             true,
             [this](float val) { ApplyScrollOffsetImmediate(val); });
+        if (on_scroll_target_changed_cb_) {
+            const float new_target = smooth_scroll_.IsAnimating()
+                ? smooth_scroll_.GetTargetOffset()
+                : scroll_offset_y_dip_;
+            if (std::abs(new_target - prev_target) >= 1.0f) {
+                on_scroll_target_changed_cb_(new_target, (delta_y_dip >= 0.0f) ? 1.0f : -1.0f);
+            }
+        }
         return;
     }
     ScrollToOffset(scroll_offset_y_dip_ + delta_y_dip, false);

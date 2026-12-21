@@ -241,8 +241,7 @@ struct ScopedComInit {
         req.item_kind == ShellItemKind::VirtualControlPanel ||
         req.item_kind == ShellItemKind::VirtualUserFolder ||
         req.item_kind == ShellItemKind::VirtualNetwork ||
-        req.item_kind == ShellItemKind::ShortcutLnk ||
-        req.item_kind == ShellItemKind::ShortcutUrl) {
+        req.item_kind == ShellItemKind::ShortcutLnk) {
         return false;
     }
     if (req.is_uwp_aumid || req.path_or_aumid.empty() ||
@@ -265,13 +264,91 @@ struct ScopedComInit {
                   (req.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
     if (!out_is_dir) {
         out_ext_view = ExtractPathExtensionView(req.path_or_aumid);
-        if (EqualsIgnoreCaseW(out_ext_view, L".lnk") ||
-            EqualsIgnoreCaseW(out_ext_view, L".url")) {
+        if (EqualsIgnoreCaseW(out_ext_view, L".lnk")) {
             out_ext_view = {};
             return false;
         }
     }
     return true;
+}
+
+enum class DriveFastFallbackKind : uint8_t {
+    None = 0,
+    OsFixed,
+    OsBitLockerUnlocked,
+    OsBitLockerSuspended,
+    Fixed,
+    FixedBitLockerLocked,
+    FixedBitLockerUnlocked,
+    FixedBitLockerSuspended,
+    Removable,
+    RemovableBitLockerLocked,
+    RemovableBitLockerUnlocked,
+    RemovableBitLockerSuspended,
+    Optical,
+    Network,
+    RamDisk,
+};
+
+[[nodiscard]] DriveFastFallbackKind ResolveDriveFastFallbackKind(
+    const IconExtractionRequest& req) noexcept {
+    if (req.is_uwp_aumid || req.path_or_aumid.empty() ||
+        !IsDriveOrShareRootPath(req.path_or_aumid)) {
+        return DriveFastFallbackKind::None;
+    }
+
+    const wchar_t letter = os::DriveStorageUtils::TryExtractDriveLetter(req.path_or_aumid);
+    if (letter == 0) {
+        return DriveFastFallbackKind::Network;
+    }
+
+    const wchar_t root[4] = {letter, L':', L'\\', L'\0'};
+    const UINT dtype = ::GetDriveTypeW(root);
+    switch (dtype) {
+    case DRIVE_REMOTE:
+        return DriveFastFallbackKind::Network;
+    case DRIVE_CDROM:
+        return DriveFastFallbackKind::Optical;
+    case DRIVE_RAMDISK:
+        return DriveFastFallbackKind::RamDisk;
+    case DRIVE_REMOVABLE: {
+        const auto bl = os::DriveStorageUtils::GetDriveBitLockerStatusCached(letter);
+        if (bl == os::DriveBitLockerStatus::Locked) {
+            return DriveFastFallbackKind::RemovableBitLockerLocked;
+        }
+        if (bl == os::DriveBitLockerStatus::Unlocked) {
+            return DriveFastFallbackKind::RemovableBitLockerUnlocked;
+        }
+        if (bl == os::DriveBitLockerStatus::Suspended) {
+            return DriveFastFallbackKind::RemovableBitLockerSuspended;
+        }
+        return DriveFastFallbackKind::Removable;
+    }
+    case DRIVE_FIXED: {
+        const auto bl = os::DriveStorageUtils::GetDriveBitLockerStatusCached(letter);
+        if (bl == os::DriveBitLockerStatus::Locked) {
+            return DriveFastFallbackKind::FixedBitLockerLocked;
+        }
+        if (os::DriveStorageUtils::IsSystemDriveLetter(letter)) {
+            if (bl == os::DriveBitLockerStatus::Unlocked) {
+                return DriveFastFallbackKind::OsBitLockerUnlocked;
+            }
+            if (bl == os::DriveBitLockerStatus::Suspended) {
+                return DriveFastFallbackKind::OsBitLockerSuspended;
+            }
+            return DriveFastFallbackKind::OsFixed;
+        }
+        if (bl == os::DriveBitLockerStatus::Unlocked) {
+            return DriveFastFallbackKind::FixedBitLockerUnlocked;
+        }
+        if (bl == os::DriveBitLockerStatus::Suspended) {
+            return DriveFastFallbackKind::FixedBitLockerSuspended;
+        }
+        return DriveFastFallbackKind::Fixed;
+    }
+    default:
+        return DriveFastFallbackKind::Fixed;
+    }
 }
 
 [[nodiscard]] uint16_t ReadLeU16(const uint8_t* p) noexcept {
@@ -871,6 +948,54 @@ void IconExtractionPipeline::ClearCache() noexcept {
     }
 }
 
+void IconExtractionPipeline::PruneEvictedMetadata() noexcept {
+    {
+        std::lock_guard lock(in_flight_mutex_);
+        failed_keys_.clear();
+    }
+
+    core::TextureResourcePool* pool = texture_pool_;
+    if (pool == nullptr) {
+        return;
+    }
+
+    {
+        std::lock_guard lock(ext_keys_mutex_);
+        for (auto it = ext_cached_keys_.begin(); it != ext_cached_keys_.end();) {
+            auto& keys = it->second;
+            std::erase_if(keys, [pool](uint64_t k) {
+                return pool->FindTexture(k) == nullptr;
+            });
+            if (keys.empty()) {
+                it = ext_cached_keys_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    {
+        std::lock_guard lock(path_keys_mutex_);
+        for (auto it = path_cached_keys_.begin(); it != path_cached_keys_.end();) {
+            auto& keys = it->second;
+            std::erase_if(keys, [pool](uint64_t k) {
+                return pool->FindTexture(k) == nullptr;
+            });
+            if (keys.empty()) {
+                it = path_cached_keys_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        std::erase_if(path_last_folder_stamp_, [this](const auto& kv) {
+            return path_cached_keys_.find(kv.first) == path_cached_keys_.end();
+        });
+        std::erase_if(path_fresh_folder_stamp_, [this](const auto& kv) {
+            return path_cached_keys_.find(kv.first) == path_cached_keys_.end();
+        });
+    }
+}
+
 void IconExtractionPipeline::RecordExtensionCachedKey(
     std::wstring_view ext_view,
     uint64_t key_hash) noexcept {
@@ -1457,14 +1582,39 @@ bool IconExtractionPipeline::CanUsePureSharedTypeIcon(const IconExtractionReques
     return true;
 }
 
+[[nodiscard]] std::optional<core::CpuBitmapData> ExtractSystemDllIconPixels(
+    const wchar_t* dll_filename,
+    int positive_resource_id,
+    uint32_t size_px);
+
+[[nodiscard]] uint64_t HashDriveSharedTypeIconKey(
+    DriveFastFallbackKind drive_kind,
+    uint32_t size_px,
+    IconOverlayFlags overlay_flags) noexcept {
+    uint64_t h = 0x5D2B8A91C4E7301FULL;
+    h ^= static_cast<uint64_t>(drive_kind) * 0xBF58476D1CE4E5B9ULL;
+    h *= kFnv1aPrime64;
+    h ^= static_cast<uint64_t>(size_px) * 0x9E3779B97F4A7C15ULL;
+    h *= kFnv1aPrime64;
+    h ^= static_cast<uint64_t>(overlay_flags) << 24;
+    h *= kFnv1aPrime64;
+    return (h != 0) ? h : 1ULL;
+}
+
 uint64_t IconExtractionPipeline::ComputeSharedTypeIconKey(const IconExtractionRequest& req) noexcept {
+    const uint32_t size_px = (std::clamp)(req.target_size_px, 16u, 256u);
+
+    const DriveFastFallbackKind drive_kind = ResolveDriveFastFallbackKind(req);
+    if (drive_kind != DriveFastFallbackKind::None) {
+        return HashDriveSharedTypeIconKey(drive_kind, size_px, req.overlay_flags);
+    }
+
     bool is_dir = false;
     std::wstring_view ext_view;
     if (!IsEligibleForTypeIconFallback(req, is_dir, ext_view)) {
         return 0;
     }
 
-    const uint32_t size_px = (std::clamp)(req.target_size_px, 16u, 256u);
     uint64_t h = 0x79FE1C0D55AA33CCULL;
     h ^= is_dir ? 0xD1DF01DE55AA1122ULL : 0xF11EF11EAA553344ULL;
     h *= kFnv1aPrime64;
@@ -1495,6 +1645,63 @@ ID2D1Bitmap1* IconExtractionPipeline::GetOrCreateFastTypeFallbackBitmap(
         return nullptr;
     }
 
+    const uint32_t size_px = (std::clamp)(req.target_size_px, 16u, 256u);
+    const DriveFastFallbackKind drive_kind = ResolveDriveFastFallbackKind(req);
+    if (drive_kind != DriveFastFallbackKind::None) {
+        const uint64_t type_key = HashDriveSharedTypeIconKey(drive_kind, size_px, req.overlay_flags);
+        if (type_key == 0) {
+            return nullptr;
+        }
+        if (ID2D1Bitmap1* cached = texture_pool_->FindTexture(type_key); cached != nullptr) {
+            return cached;
+        }
+
+        core::CpuBitmapData cpu_bmp{};
+        int imageres_id = 0;
+        SHSTOCKICONID stock_id = SIID_DRIVEFIXED;
+        switch (drive_kind) {
+        case DriveFastFallbackKind::OsFixed:                     imageres_id = 36; break;
+        case DriveFastFallbackKind::OsBitLockerUnlocked:         imageres_id = 1033; break;
+        case DriveFastFallbackKind::OsBitLockerSuspended:        imageres_id = 1034; break;
+        case DriveFastFallbackKind::FixedBitLockerLocked:        imageres_id = 1031; break;
+        case DriveFastFallbackKind::FixedBitLockerUnlocked:      imageres_id = 1030; break;
+        case DriveFastFallbackKind::FixedBitLockerSuspended:     imageres_id = 1032; break;
+        case DriveFastFallbackKind::RemovableBitLockerLocked:    imageres_id = 1036; break;
+        case DriveFastFallbackKind::RemovableBitLockerUnlocked:  imageres_id = 1035; break;
+        case DriveFastFallbackKind::RemovableBitLockerSuspended: imageres_id = 1037; break;
+        case DriveFastFallbackKind::Removable:                   stock_id = SIID_DRIVEREMOVE; break;
+        case DriveFastFallbackKind::Optical:                     stock_id = SIID_DRIVECD; break;
+        case DriveFastFallbackKind::Network:                     stock_id = SIID_DRIVENET; break;
+        case DriveFastFallbackKind::RamDisk:                     stock_id = SIID_DRIVERAM; break;
+        case DriveFastFallbackKind::Fixed:
+        default:                                                 stock_id = SIID_DRIVEFIXED; break;
+        }
+
+        if (imageres_id > 0) {
+            if (auto dll_bmp = ExtractSystemDllIconPixels(L"imageres.dll", imageres_id, size_px);
+                dll_bmp.has_value() && dll_bmp->IsValid()) {
+                cpu_bmp = std::move(*dll_bmp);
+            }
+        }
+        if (!cpu_bmp.IsValid()) {
+            auto stock_res = ExtractStockIconPixels(stock_id, size_px);
+            if (stock_res.IsOk() && stock_res.Value().IsValid()) {
+                cpu_bmp = std::move(stock_res.Value());
+            }
+        }
+        if (!cpu_bmp.IsValid()) {
+            return nullptr;
+        }
+
+        CompositeOverlaysInPlace(cpu_bmp, req.overlay_flags);
+        (void)cache_tier;
+        return texture_pool_->PutTextureFromPixels(
+            type_key,
+            cpu_bmp,
+            core::TextureCacheTier::SharedTypeIcon,
+            false);
+    }
+
     bool is_dir = false;
     std::wstring_view ext_view;
     if (!IsEligibleForTypeIconFallback(req, is_dir, ext_view)) {
@@ -1510,7 +1717,6 @@ ID2D1Bitmap1* IconExtractionPipeline::GetOrCreateFastTypeFallbackBitmap(
         return cached;
     }
 
-    const uint32_t size_px = (std::clamp)(req.target_size_px, 16u, 256u);
     const uint32_t type_attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
     auto cpu_res = ExtractCachedTypeIconByAttributes(
         is_dir ? std::wstring_view{} : ext_view,
@@ -1540,6 +1746,13 @@ ID2D1Bitmap1* IconExtractionPipeline::FindCachedTexture(uint64_t key_hash) const
         return nullptr;
     }
     return texture_pool_->FindTexture(key_hash);
+}
+
+bool IconExtractionPipeline::IsPlaceholderBitmap(const ID2D1Bitmap1* bmp) const noexcept {
+    if (bmp == nullptr || texture_pool_ == nullptr) {
+        return false;
+    }
+    return bmp == texture_pool_->GetPlaceholderBitmap();
 }
 
 ID2D1Bitmap1* IconExtractionPipeline::TryGetCachedOrFastTypeIcon(
@@ -1611,22 +1824,31 @@ ID2D1Bitmap1* IconExtractionPipeline::RequestIconAsync(
             return texture_pool_->GetPlaceholderBitmap();
         }
         auto [it, inserted] = in_flight_callbacks_.try_emplace(key_hash);
-        if (on_ready) {
+        if (on_ready || req.cancel_token != nullptr) {
             constexpr size_t kMaxCallbacksPerInFlightKey = 8;
             bool replaced = false;
             if (req.callback_owner_id != 0) {
                 for (auto& existing : it->second) {
                     if (existing.owner_id == req.callback_owner_id) {
-                        existing.callback = std::move(on_ready);
+                        if (on_ready) {
+                            existing.callback = std::move(on_ready);
+                        }
+                        existing.cancel_token = req.cancel_token;
+                        existing.cancel_generation = req.cancel_generation;
                         replaced = true;
                         break;
                     }
                 }
             }
+            if (!replaced && it->second.size() >= kMaxCallbacksPerInFlightKey) {
+                std::erase_if(it->second, IsPendingCallbackCancelled);
+            }
             if (!replaced && it->second.size() < kMaxCallbacksPerInFlightKey) {
                 it->second.push_back(PendingCallback{
                     .owner_id = req.callback_owner_id,
                     .callback = std::move(on_ready),
+                    .cancel_token = req.cancel_token,
+                    .cancel_generation = req.cancel_generation,
                 });
             }
         }
@@ -1741,12 +1963,19 @@ ID2D1Bitmap1* IconExtractionPipeline::RequestIconAsync(
             generation_token_.load(std::memory_order_acquire) != gen) {
             return;
         }
-        // Viewport/page scrolled or navigated away before worker began: drop cleanly without decoding
-        // or polluting DynamicLru, and release in_flight_callbacks_ so revisiting can re-request.
-        if (cancel_token && cancel_token->load(std::memory_order_acquire) != cancel_generation) {
+        // Viewport/page scrolled or navigated away before worker began: drop cleanly only if
+        // every registered waiter for this key has cancelled (re-requesting with a newer
+        // cancel_generation seamlessly revives the in-flight task).
+        {
             std::lock_guard lock(in_flight_mutex_);
-            in_flight_callbacks_.erase(key_hash);
-            return;
+            auto it = in_flight_callbacks_.find(key_hash);
+            if (it == in_flight_callbacks_.end() ||
+                AreAllPendingCallbacksCancelled(it->second, cancel_token, cancel_generation)) {
+                if (it != in_flight_callbacks_.end()) {
+                    in_flight_callbacks_.erase(it);
+                }
+                return;
+            }
         }
         deliver_result(ExtractIconCpuBitmapSync(worker_req));
     };
@@ -1825,7 +2054,7 @@ void IconExtractionPipeline::EnqueueCompletedUpload(
 }
 
 void IconExtractionPipeline::DrainCompletedUploadsOnMainThread() {
-    constexpr size_t kMaxUploadsPerSlice = 16;
+    constexpr size_t kMaxUploadsPerSlice = 32;
 
     std::vector<CompletedIconUpload> batch;
     batch.reserve(kMaxUploadsPerSlice);
@@ -1854,14 +2083,13 @@ void IconExtractionPipeline::DrainCompletedUploadsOnMainThread() {
 
             std::vector<PendingCallback> callbacks;
             bool skip_cancelled_upload = false;
-            const bool is_cancelled =
-                item.cancel_token &&
-                item.cancel_token->load(std::memory_order_acquire) != item.cancel_generation;
-
-            if (is_cancelled) {
+            {
                 std::lock_guard lock(in_flight_mutex_);
                 if (auto it = in_flight_callbacks_.find(item.key_hash); it != in_flight_callbacks_.end()) {
-                    if (it->second.size() <= 1u) {
+                    if (AreAllPendingCallbacksCancelled(
+                            it->second,
+                            item.cancel_token,
+                            item.cancel_generation)) {
                         in_flight_callbacks_.erase(it);
                         skip_cancelled_upload = true;
                     }
@@ -1913,7 +2141,7 @@ void IconExtractionPipeline::DrainCompletedUploadsOnMainThread() {
             }
 
             for (auto& pending : callbacks) {
-                if (pending.callback) {
+                if (pending.callback && !IsPendingCallbackCancelled(pending)) {
                     pending.callback(item.key_hash, uploaded);
                 }
             }

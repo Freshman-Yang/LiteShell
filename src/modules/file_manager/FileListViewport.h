@@ -283,6 +283,7 @@ private:
         shift_range_active_ = false;
     }
     void RequestCoalescedIconRepaint();
+    [[nodiscard]] uint32_t ResolveCurrentDpi() const noexcept;
     [[nodiscard]] shell_view::IconExtractionRequest BuildIconExtractionRequest(
         const DirectoryEntry& entry,
         uint32_t dpi) const;
@@ -329,6 +330,7 @@ private:
     std::shared_ptr<std::atomic<uint64_t>> icon_cancel_gen_ = std::make_shared<std::atomic<uint64_t>>(1);
     float last_icon_window_scroll_y_dip_ = 0.0f;
     float last_prefetch_target_y_dip_ = -1.0f;
+    bool suppress_scroll_prefetch_ = false;
     uint32_t last_paint_dpi_ = 96u;
 
     // Per-viewport hot icon key cache (eliminates per-cell wstring alloc & path analysis at 180Hz)

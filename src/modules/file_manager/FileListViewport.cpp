@@ -552,7 +552,9 @@ FileListViewport::FileListViewport()
     });
 
     viewport_->SetOnScrollTargetChanged([this](float target_offset_y_dip, float direction_sign) {
-        PrefetchIconsForScrollTarget(target_offset_y_dip, direction_sign);
+        if (!suppress_scroll_prefetch_) {
+            PrefetchIconsForScrollTarget(target_offset_y_dip, direction_sign);
+        }
     });
 
     h_scrollbar_ = std::make_shared<ui::ScrollBarControl>(ui::ScrollOrientation::Horizontal);
@@ -1257,8 +1259,12 @@ void FileListViewport::BindSnapshot(
         CancelSlowRenameTimer();
     }
 
-    // Restore or center scroll position
+    // Restore or center scroll position while suppressing intermediate scroll-target
+    // prefetches (which could otherwise prefetch with an inverted direction or at y=0
+    // before EnsureItemVisible jumps to the focused item).
+    deferred_icon_fetch_during_scroll_ = false;
     if (viewport_) {
+        suppress_scroll_prefetch_ = true;
         if (is_incremental) {
             viewport_->ScrollToOffset(prev_scroll_y, false);
         } else if (center_selected_item && focused_display_index_.has_value()) {
@@ -1276,9 +1282,17 @@ void FileListViewport::BindSnapshot(
         } else {
             viewport_->ScrollToOffset(0.0f, false);
         }
+        suppress_scroll_prefetch_ = false;
+        last_icon_window_scroll_y_dip_ = viewport_->GetScrollOffsetY();
     }
 
     SyncHorizontalScrollBar();
+    // Reset prefetch tracking so opening a new folder always warms Frame-1 icons once
+    // at the final restored scroll offset instead of waiting for WM_PAINT or first scroll.
+    last_prefetch_target_y_dip_ = -1.0f;
+    if (viewport_ && visible_count > 0) {
+        PrefetchIconsForScrollTarget(viewport_->GetScrollOffsetY(), 1.0f);
+    }
 
     // Auto-activate inline rename if a newly created folder is awaiting rename (Ctrl+Shift+N)
     if (!pending_auto_rename_created_path_.empty() && snapshot_ && visible_count > 0) {
@@ -1379,6 +1393,10 @@ void FileListViewport::SetViewMode(FileExplorerViewMode mode, bool notify_callba
     }
     SyncViewportModeAndMetrics();
     SyncHorizontalScrollBar();
+    if (viewport_ && snapshot_ && snapshot_->GetVisibleCount() > 0) {
+        last_icon_window_scroll_y_dip_ = viewport_->GetScrollOffsetY();
+        PrefetchIconsForScrollTarget(viewport_->GetScrollOffsetY(), 1.0f);
+    }
     Invalidate();
 
     if (notify_callback && on_view_mode_changed_) {
@@ -1692,6 +1710,10 @@ void FileListViewport::Arrange(const RectF& final_rect_dip) {
 
     const RectF local = GetLocalBounds();
     LayoutViewportAndScrollBars();
+    if (viewport_ && last_prefetch_target_y_dip_ < 0.0f &&
+        snapshot_ && snapshot_->GetVisibleCount() > 0) {
+        PrefetchIconsForScrollTarget(viewport_->GetScrollOffsetY(), 1.0f);
+    }
 
     if (btn_request_admin_) {
         constexpr float kBtnW = 190.0f;
@@ -1767,21 +1789,30 @@ shell_view::IconExtractionRequest FileListViewport::BuildIconExtractionRequest(
     return req;
 }
 
+uint32_t FileListViewport::ResolveCurrentDpi() const noexcept {
+    if (const auto* host = GetHost(); host != nullptr && host->GetDpi() > 0) {
+        return host->GetDpi();
+    }
+    if (last_paint_dpi_ > 0) {
+        return last_paint_dpi_;
+    }
+    const uint32_t sys_dpi = ::GetDpiForSystem();
+    return (sys_dpi > 0) ? sys_dpi : 96u;
+}
+
 void FileListViewport::PrefetchIconsForScrollTarget(
     float target_offset_y_dip,
     float direction_sign) {
     if (icon_pipeline_ == nullptr || !snapshot_ || !viewport_) {
         return;
     }
-    // During active fast smooth scrolling, OnPaint already defers heavy icon/thumbnail decodes
-    // until scroll settles (and sets deferred_icon_fetch_during_scroll_ only when a visible item
-    // actually missed cache); avoid stampeding the MTA pool or forcing a redundant settle repaint
-    // when all visible icons are already cached.
-    if (viewport_->IsFastSmoothScrolling()) {
-        return;
-    }
     const size_t total = snapshot_->GetVisibleCount();
     if (total == 0) {
+        return;
+    }
+    const float raw_vp_h = viewport_->GetViewportContentLocalRect().Height();
+    if (raw_vp_h < 32.0f) {
+        // Viewport has not been arranged yet; Arrange() will invoke prefetch once sized.
         return;
     }
     if (last_prefetch_target_y_dip_ >= 0.0f &&
@@ -1790,63 +1821,132 @@ void FileListViewport::PrefetchIconsForScrollTarget(
     }
     last_prefetch_target_y_dip_ = target_offset_y_dip;
 
-    const float vp_h = (std::max)(200.0f, viewport_->GetViewportContentLocalRect().Height());
+    const uint32_t dpi = ResolveCurrentDpi();
+    const float vp_h = (std::max)(200.0f, raw_vp_h);
     if (icon_cancel_gen_ &&
-        std::abs(target_offset_y_dip - last_icon_window_scroll_y_dip_) > vp_h * 2.0f) {
+        std::abs(target_offset_y_dip - last_icon_window_scroll_y_dip_) > vp_h * 1.5f) {
         icon_cancel_gen_->fetch_add(1, std::memory_order_acq_rel);
         last_icon_window_scroll_y_dip_ = target_offset_y_dip;
     }
     const uint64_t cancel_gen =
         icon_cancel_gen_ ? icon_cancel_gen_->load(std::memory_order_acquire) : 0u;
 
-    // Look ahead along the scroll direction around the analytical spring landing viewport
-    // so thumbnails and custom icons are already decoded by the time the scroll settles.
-    // Grid views pack 6..10 items per row, so 1 row lookahead already matches Details' 4 rows.
+    // Prefetch the exact analytical landing viewport first, plus directional lookahead rows,
+    // so icons and thumbnails decode during the ~120-160ms smooth-scroll flight instead of
+    // waiting until scrolling stops.
     const bool is_grid = (view_mode_ != FileExplorerViewMode::Details);
     const uint32_t leading_rows = is_grid ? 1u : ((direction_sign < 0.0f) ? 4u : 1u);
-    const uint32_t trailing_rows = is_grid ? 1u : ((direction_sign >= 0.0f) ? 4u : 1u);
-    const ui::VisibleIndexRange target_range =
+    const uint32_t trailing_rows = is_grid ? 2u : ((direction_sign >= 0.0f) ? 5u : 1u);
+    const ui::VisibleIndexRange core_range =
+        viewport_->ComputeVisibleIndexRangeAtOffset(target_offset_y_dip, 0u, 0u);
+    const ui::VisibleIndexRange ext_range =
         viewport_->ComputeVisibleIndexRangeAtOffset(
             target_offset_y_dip, leading_rows, trailing_rows);
-    const size_t end_idx = (std::min)(target_range.end_index, total);
 
-    const auto alive = alive_token_;
+    const size_t core_first = (std::min)(core_range.first_index, total);
+    const size_t core_end = (std::min)(core_range.end_index, total);
+    const size_t ext_first = (std::min)(ext_range.first_index, total);
+    const size_t ext_end = (std::min)(ext_range.end_index, total);
+
     const uint64_t snap_gen = snapshot_->generation_id;
-    const uint32_t max_prefetch = is_grid ? 12u : 24u;
-    uint32_t dispatched = 0u;
-    const bool key_cache_valid =
-        (icon_key_cache_snap_gen_ == snap_gen &&
-         icon_key_cache_view_mode_ == view_mode_ &&
-         icon_key_cache_dpi_ == last_paint_dpi_);
+    if (icon_key_cache_snap_gen_ != snap_gen ||
+        icon_key_cache_view_mode_ != view_mode_ ||
+        icon_key_cache_dpi_ != dpi) {
+        icon_key_cache_.clear();
+        icon_key_cache_snap_gen_ = snap_gen;
+        icon_key_cache_view_mode_ = view_mode_;
+        icon_key_cache_dpi_ = dpi;
+    }
 
-    for (size_t idx = target_range.first_index; idx < end_idx && dispatched < max_prefetch; ++idx) {
+    struct PendingPrefetchItem {
+        size_t idx = 0;
+        shell_view::IconExtractionRequest req{};
+    };
+
+    const uint32_t max_core = is_grid ? 48u : 40u;
+    const uint32_t max_total = is_grid ? 60u : 52u;
+    std::vector<PendingPrefetchItem> core_reqs;
+    std::vector<PendingPrefetchItem> extra_reqs;
+    core_reqs.reserve((std::min)(static_cast<size_t>(max_core), core_end - core_first));
+    extra_reqs.reserve(16u);
+
+    auto collect_item = [&](size_t idx, std::vector<PendingPrefetchItem>& out, uint32_t limit) {
+        if (out.size() >= limit) {
+            return;
+        }
         const DirectoryEntry& entry_ref = snapshot_->GetSortedEntry(idx);
-        if (key_cache_valid) {
+        const bool can_cache_key = (entry_ref.kind != shell_view::ShellItemKind::VirtualRecycleBin);
+        if (can_cache_key) {
             if (auto it = icon_key_cache_.find(entry_ref.id_hash); it != icon_key_cache_.end()) {
                 const uint64_t lookup_key = it->second.pure_shared_type
                                                 ? it->second.fallback_type_key
                                                 : it->second.primary_key;
                 if (lookup_key != 0 && icon_pipeline_->FindCachedTexture(lookup_key) != nullptr) {
-                    continue;
+                    return;
                 }
             }
         }
-        shell_view::IconExtractionRequest req = BuildIconExtractionRequest(entry_ref, last_paint_dpi_);
+
+        shell_view::IconExtractionRequest req = BuildIconExtractionRequest(entry_ref, dpi);
         if (icon_cancel_gen_) {
             req.cancel_token = icon_cancel_gen_;
             req.cancel_generation = cancel_gen;
         }
+        if (can_cache_key && !icon_key_cache_.contains(entry_ref.id_hash)) {
+            if (icon_key_cache_.size() >= 2048u) {
+                icon_key_cache_.clear();
+            }
+            CachedIconKeySlot slot{};
+            slot.pure_shared_type = shell_view::IconExtractionPipeline::CanUsePureSharedTypeIcon(req);
+            slot.fallback_type_key = shell_view::IconExtractionPipeline::ComputeSharedTypeIconKey(req);
+            slot.primary_key = slot.pure_shared_type
+                                   ? slot.fallback_type_key
+                                   : icon_pipeline_->ComputeRequestKey(req);
+            icon_key_cache_[entry_ref.id_hash] = slot;
+        }
+
         bool needs_async = false;
         (void)icon_pipeline_->TryGetCachedOrFastTypeIcon(
             req,
             core::TextureCacheTier::DynamicLru,
             &needs_async);
         if (!needs_async) {
-            continue;
+            return;
         }
-        ++dispatched;
+        out.push_back(PendingPrefetchItem{idx, std::move(req)});
+    };
+
+    for (size_t idx = core_first; idx < core_end; ++idx) {
+        collect_item(idx, core_reqs, max_core);
+    }
+
+    const uint32_t extra_budget =
+        (core_reqs.size() < max_total)
+            ? static_cast<uint32_t>(max_total - core_reqs.size())
+            : 0u;
+    if (extra_budget > 0u) {
+        if (direction_sign >= 0.0f) {
+            for (size_t idx = core_end; idx < ext_end && extra_reqs.size() < extra_budget; ++idx) {
+                collect_item(idx, extra_reqs, extra_budget);
+            }
+            for (size_t idx = core_first; idx > ext_first && extra_reqs.size() < extra_budget; --idx) {
+                collect_item(idx - 1u, extra_reqs, extra_budget);
+            }
+        } else {
+            for (size_t idx = core_first; idx > ext_first && extra_reqs.size() < extra_budget; --idx) {
+                collect_item(idx - 1u, extra_reqs, extra_budget);
+            }
+            for (size_t idx = core_end; idx < ext_end && extra_reqs.size() < extra_budget; ++idx) {
+                collect_item(idx, extra_reqs, extra_budget);
+            }
+        }
+    }
+
+    const auto alive = alive_token_;
+    auto dispatch_item = [&](const PendingPrefetchItem& item) {
+        const size_t idx = item.idx;
         (void)icon_pipeline_->RequestIconAsync(
-            req,
+            item.req,
             core::TextureCacheTier::DynamicLru,
             [this, alive, snap_gen, idx](uint64_t, ID2D1Bitmap1*) {
                 if (!alive || !alive->load(std::memory_order_acquire) || !snapshot_ || !viewport_) {
@@ -1860,6 +1960,20 @@ void FileListViewport::PrefetchIconsForScrollTarget(
                     RequestCoalescedIconRepaint();
                 }
             });
+    };
+
+    // ThreadPool MTA workers pop their local deques LIFO: wake idle workers with the top
+    // 3 landing items first, push lookahead rows underneath, then push remaining landing
+    // items in reverse so visible landing rows decode top-to-bottom before off-screen rows.
+    const size_t immediate_core = (std::min)(size_t{3}, core_reqs.size());
+    for (size_t i = 0; i < immediate_core; ++i) {
+        dispatch_item(core_reqs[i]);
+    }
+    for (size_t i = extra_reqs.size(); i > 0; --i) {
+        dispatch_item(extra_reqs[i - 1u]);
+    }
+    for (size_t i = core_reqs.size(); i > immediate_core; --i) {
+        dispatch_item(core_reqs[i - 1u]);
     }
 }
 
@@ -2220,13 +2334,18 @@ void FileListViewport::PaintListOrGridItem(
         if (!resolved_from_key_cache) {
             shell_view::IconExtractionRequest req = BuildIconExtractionRequest(entry, ctx.dpi);
 
-            // Cancel stale off-screen icon/thumbnail decodes when user rapidly jumps > 2 viewport heights.
+            // Cancel stale off-screen icon/thumbnail decodes when user jumps > 2 viewport heights
+            // outside of an active smooth-scroll animation (during smooth scroll,
+            // PrefetchIconsForScrollTarget owns the landing window and cancellation token so
+            // mid-flight paints never cancel the landing prefetch!).
             if (viewport_ && icon_cancel_gen_) {
-                const float cur_scroll_y = viewport_->GetScrollOffsetY();
-                const float vp_h = (std::max)(200.0f, viewport_->GetViewportContentLocalRect().Height());
-                if (std::abs(cur_scroll_y - last_icon_window_scroll_y_dip_) > vp_h * 2.0f) {
-                    icon_cancel_gen_->fetch_add(1, std::memory_order_acq_rel);
-                    last_icon_window_scroll_y_dip_ = cur_scroll_y;
+                if (!viewport_->IsSmoothScrolling()) {
+                    const float cur_scroll_y = viewport_->GetScrollOffsetY();
+                    const float vp_h = (std::max)(200.0f, viewport_->GetViewportContentLocalRect().Height());
+                    if (std::abs(cur_scroll_y - last_icon_window_scroll_y_dip_) > vp_h * 2.0f) {
+                        icon_cancel_gen_->fetch_add(1, std::memory_order_acq_rel);
+                        last_icon_window_scroll_y_dip_ = cur_scroll_y;
+                    }
                 }
                 req.cancel_token = icon_cancel_gen_;
                 req.cancel_generation = icon_cancel_gen_->load(std::memory_order_acquire);

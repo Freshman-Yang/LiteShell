@@ -176,6 +176,9 @@ public:
 
     void Shutdown() noexcept;
     void ClearCache() noexcept;
+    // Prunes negative failure cache and dead tracking keys whose textures were evicted
+    // (preserving metadata for still-resident Pinned textures such as Desktop icons).
+    void PruneEvictedMetadata() noexcept;
     void InvalidateExtensionIcons(std::wstring_view ext_with_dot) noexcept;
     void InvalidatePath(std::wstring_view path) noexcept;
     void InvalidatePaths(std::span<const std::wstring> paths) noexcept;
@@ -189,6 +192,9 @@ public:
 
     // Lock-light direct TextureResourcePool lookup by pre-computed key hash (zero allocations).
     [[nodiscard]] ID2D1Bitmap1* FindCachedTexture(uint64_t key_hash) const noexcept;
+
+    // True when bmp is the fallback translucent placeholder texture (not a real icon or fast-type icon).
+    [[nodiscard]] bool IsPlaceholderBitmap(const ID2D1Bitmap1* bmp) const noexcept;
 
     // Queries or asynchronously extracts an icon for a ShellNamespaceItem into TextureResourcePool.
     // Desktop items default to TextureCacheTier::Pinned; File Manager items use DynamicLru.
@@ -376,7 +382,30 @@ private:
     struct PendingCallback {
         uint64_t owner_id = 0;
         IconReadyCallback callback;
+        std::shared_ptr<const std::atomic<uint64_t>> cancel_token;
+        uint64_t cancel_generation = 0;
     };
+
+    [[nodiscard]] static bool IsPendingCallbackCancelled(const PendingCallback& cb) noexcept {
+        return cb.cancel_token &&
+               cb.cancel_token->load(std::memory_order_acquire) != cb.cancel_generation;
+    }
+
+    [[nodiscard]] static bool AreAllPendingCallbacksCancelled(
+        const std::vector<PendingCallback>& callbacks,
+        const std::shared_ptr<const std::atomic<uint64_t>>& fallback_token,
+        uint64_t fallback_gen) noexcept {
+        if (callbacks.empty()) {
+            return fallback_token &&
+                   fallback_token->load(std::memory_order_acquire) != fallback_gen;
+        }
+        for (const auto& cb : callbacks) {
+            if (!IsPendingCallbackCancelled(cb)) {
+                return false;
+            }
+        }
+        return true;
+    }
     struct CompletedIconUpload {
         uint64_t gen = 0;
         uint64_t key_hash = 0;

@@ -2188,6 +2188,7 @@ public:
         if (ctx_.threadPool) {
             RegisterShellWindowsOnSta();
             RegisterDirectoryAndDriveShellVerbs();
+            ThisPcDrivesView::WarmUpLocalDrivesCacheAsync(ctx_.threadPool);
             verbs_registered_ = true;
         }
     }

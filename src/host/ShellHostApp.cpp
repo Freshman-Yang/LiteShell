@@ -1756,6 +1756,7 @@ void ShellHostApp::PerformDelayedResourceTrim() noexcept {
     // Desktop & Taskbar pinned textures remain untouched in TextureCacheTier::Pinned.
     texture_pool_.TrimDynamicPool(0);
     texture_pool_.TrimSharedTypePool(0);
+    icon_pipeline_.PruneEvictedMetadata();
     brush_font_cache_.TrimTransientCaches();
     render_engine_.TrimDxgiDevice();
     winrt::clear_factory_cache();

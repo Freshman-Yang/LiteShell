@@ -189,10 +189,13 @@ public:
         return IsAnimating() ? velocity_dip_per_sec_ : 0.0f;
     }
 
-    // True while actively gliding so transient rows use cached/fast-type icons
-    // instead of triggering mid-scroll async decode spikes; exact icons fill in on settle.
+    // True only during genuinely high-velocity / long-distance glides so transient
+    // off-screen-bound rows don't flood the MTA decode pool, while short scrolls and
+    // deceleration tails decode visible icons immediately instead of waiting for settle.
     [[nodiscard]] bool IsFastScrolling() const noexcept {
-        return IsAnimating();
+        return IsAnimating() &&
+               (std::abs(target_dip_ - position_dip_) > 220.0f ||
+                std::abs(velocity_dip_per_sec_) > 1800.0f);
     }
 
     [[nodiscard]] float GetTargetOffset() const noexcept {

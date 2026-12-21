@@ -171,6 +171,7 @@ public:
 
     using ScrollTargetCallback = std::function<void(float target_offset_y_dip, float direction_sign)>;
     [[nodiscard]] ScrollBarControl* GetVerticalScrollBar() const noexcept { return v_scrollbar_.get(); }
+    [[nodiscard]] bool IsSmoothScrolling() const noexcept { return smooth_scroll_.IsAnimating(); }
     [[nodiscard]] bool IsFastSmoothScrolling() const noexcept { return smooth_scroll_.IsFastScrolling(); }
     void SetOnSmoothScrollSettled(SmoothScrollController::SettledCallback cb) {
         smooth_scroll_.SetOnSettledCallback(std::move(cb));
