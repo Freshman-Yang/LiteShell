@@ -2042,6 +2042,67 @@ bool BrushAndFontCache::TryDrawCustomVectorGlyph(
                             sink->EndFigure(D2D1_FIGURE_END_CLOSED);
                             break;
                         }
+                        case FluentIconGlyph::ThemeSun: {
+                            // Full-bleed optically centered horizon sunrise (matches footer em-box & optical balance)
+                            // Upper sun semicircle: center (8.0, 10.7), radius 4.7
+                            sink->BeginFigure(D2D1::Point2F(3.3f, 10.7f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddArc(D2D1::ArcSegment(
+                                D2D1::Point2F(12.7f, 10.7f),
+                                D2D1::SizeF(4.7f, 4.7f),
+                                0.0f,
+                                D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                D2D1_ARC_SIZE_SMALL));
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            // Main horizon line
+                            sink->BeginFigure(D2D1::Point2F(0.8f, 10.7f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddLine(D2D1::Point2F(15.2f, 10.7f));
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            // Subtle reflection line below horizon
+                            sink->BeginFigure(D2D1::Point2F(4.4f, 13.9f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddLine(D2D1::Point2F(11.6f, 13.9f));
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            // Three crisp upward sun rays (top, top-left, top-right)
+                            sink->BeginFigure(D2D1::Point2F(8.0f, 1.2f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddLine(D2D1::Point2F(8.0f, 3.7f));
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            sink->BeginFigure(D2D1::Point2F(1.2f, 4.2f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddLine(D2D1::Point2F(3.1f, 6.1f));
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            sink->BeginFigure(D2D1::Point2F(14.8f, 4.2f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddLine(D2D1::Point2F(12.9f, 6.1f));
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            break;
+                        }
+                        case FluentIconGlyph::ThemeMoon: {
+                            // Full-bleed optically centered starry crescent moon (optical centroid Y ~ 8.05)
+                            // Exact intersection of outer circle C1(7.60, 8.15, r=6.25) and inner circle C2(11.30, 4.45, r=5.25)
+                            sink->BeginFigure(D2D1::Point2F(6.673f, 1.969f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddArc(D2D1::ArcSegment(
+                                D2D1::Point2F(13.781f, 9.077f),
+                                D2D1::SizeF(6.25f, 6.25f),
+                                0.0f,
+                                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                                D2D1_ARC_SIZE_LARGE));
+                            sink->AddArc(D2D1::ArcSegment(
+                                D2D1::Point2F(6.673f, 1.969f),
+                                D2D1::SizeF(5.25f, 5.25f),
+                                0.0f,
+                                D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                D2D1_ARC_SIZE_SMALL));
+                            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                            // Primary 4-point sparkle star at (12.2, 2.8)
+                            sink->BeginFigure(D2D1::Point2F(12.2f, 1.2f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddLine(D2D1::Point2F(12.2f, 4.4f));
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            sink->BeginFigure(D2D1::Point2F(10.6f, 2.8f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddLine(D2D1::Point2F(13.8f, 2.8f));
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            // Secondary subtle star dot at (14.7, 5.8) via round-cap micro-stroke
+                            sink->BeginFigure(D2D1::Point2F(14.67f, 5.8f), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink->AddLine(D2D1::Point2F(14.73f, 5.8f));
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            break;
+                        }
                         default:
                             break;
                     }
@@ -2115,7 +2176,11 @@ bool BrushAndFontCache::TryDrawCustomVectorGlyph(
 
     ComPtr<ID2D1StrokeStyle> round_stroke = GetOrCreateRoundStrokeStyle();
     const float unit_stroke_w =
-        (glyph_code == static_cast<wchar_t>(FluentIconGlyph::ShortcutArrow)) ? 1.02f : 0.98f;
+        (glyph_code == static_cast<wchar_t>(FluentIconGlyph::ShortcutArrow) ||
+         glyph_code == static_cast<wchar_t>(FluentIconGlyph::ThemeSun) ||
+         glyph_code == static_cast<wchar_t>(FluentIconGlyph::ThemeMoon))
+            ? 1.02f
+            : 0.98f;
 
     D2D1_MATRIX_3X2_F prev_transform{};
     render_target->GetTransform(&prev_transform);
@@ -2141,7 +2206,7 @@ void BrushAndFontCache::DrawIconGlyph(
         return;
     }
 
-    // Custom lightweight D2D vector icons (PUA 0xF8F0..0xF8F4, device-independent lazy path cache).
+    // Custom lightweight D2D vector icons (PUA 0xF8F0..0xF8F6, device-independent lazy path cache).
     if (TryDrawCustomVectorGlyph(render_target, glyph_code, bounds_dip, brush, icon_size_dip)) {
         return;
     }

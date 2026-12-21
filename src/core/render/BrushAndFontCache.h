@@ -229,8 +229,8 @@ enum class FluentIconGlyph : wchar_t {
     VolumeMixer        = 0xE9E9,
     ThemeContrast      = 0xE7A1,
     Personalize        = 0xE771, // Win11 native Personalize brush icon
-    ThemeSun           = 0xE706, // Light mode sun
-    ThemeMoon          = 0xEC46, // Dark mode soft crescent moon
+    ThemeSun           = 0xF8F5, // Custom lightweight D2D vector: minimalist horizon sunrise (Light mode)
+    ThemeMoon          = 0xF8F6, // Custom lightweight D2D vector: crescent moon + sparkle stars (Dark mode)
 };
 
 [[nodiscard]] constexpr FluentIconGlyph ResolveWifiSignalGlyph(
@@ -550,7 +550,7 @@ private:
         float icon_size_dip);
 
     static constexpr wchar_t kCustomVectorGlyphFirst = 0xF8F0;
-    static constexpr wchar_t kCustomVectorGlyphLast  = 0xF8F4;
+    static constexpr wchar_t kCustomVectorGlyphLast  = 0xF8F6;
     static constexpr size_t kCustomVectorGlyphCount  =
         static_cast<size_t>(kCustomVectorGlyphLast - kCustomVectorGlyphFirst + 1);
 
