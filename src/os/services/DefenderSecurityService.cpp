@@ -1365,10 +1365,200 @@ void FreeCloudBackupProviderInfo(ShieldCloudBackupProviderInfoWire* info) noexce
     ::CoTaskMemFree(info);
 }
 
-template <typename FnPtr>
-[[nodiscard]] FnPtr ReadComVtableSlot(IUnknown* obj, size_t slot) noexcept {
-    auto* vtbl = *reinterpret_cast<void***>(obj);
-    return reinterpret_cast<FnPtr>(vtbl[slot]);
+constexpr uint32_t kComNumMethodsUnqueried = 0u;
+constexpr uint32_t kComNumMethodsAbsent = 0xFFFFFFFEu;
+constexpr uint32_t kComNumMethodsTransientError = 0xFFFFFFFFu;
+std::atomic<bool> g_security_health_com_faulted{false};
+
+[[nodiscard]] uint32_t QueryComInterfaceNumMethodsFromRegistry(const GUID& iid) noexcept {
+    wchar_t guid_buf[64]{};
+    const int guid_len = ::StringFromGUID2(iid, guid_buf, static_cast<int>(std::size(guid_buf)));
+    if (guid_len <= 1) {
+        return kComNumMethodsTransientError;
+    }
+
+    wchar_t subkey[128]{};
+    const int written = ::swprintf_s(subkey, L"Interface\\%s\\NumMethods", guid_buf);
+    if (written <= 0) {
+        return kComNumMethodsTransientError;
+    }
+
+    DWORD type = 0;
+    wchar_t val_buf[32]{};
+    DWORD cb = sizeof(val_buf);
+    const LSTATUS st = ::RegGetValueW(
+        HKEY_CLASSES_ROOT,
+        subkey,
+        nullptr,
+        RRF_RT_REG_SZ | RRF_RT_REG_DWORD,
+        &type,
+        val_buf,
+        &cb);
+    if (st == ERROR_FILE_NOT_FOUND || st == ERROR_PATH_NOT_FOUND) {
+        return kComNumMethodsAbsent;
+    }
+    if (st != ERROR_SUCCESS) {
+        return kComNumMethodsTransientError;
+    }
+
+    unsigned long parsed = 0;
+    if (type == REG_DWORD && cb >= sizeof(DWORD)) {
+        DWORD dw = 0;
+        std::memcpy(&dw, val_buf, sizeof(dw));
+        parsed = dw;
+    } else if (type == REG_SZ) {
+        val_buf[std::size(val_buf) - 1] = L'\0';
+        if (val_buf[0] < L'0' || val_buf[0] > L'9') {
+            return kComNumMethodsAbsent;
+        }
+        wchar_t* end = nullptr;
+        parsed = ::wcstoul(val_buf, &end, 10);
+        if (end == val_buf || *end != L'\0') {
+            return kComNumMethodsAbsent;
+        }
+    } else {
+        return kComNumMethodsAbsent;
+    }
+
+    if (parsed < 3ul || parsed > 4096ul) {
+        return kComNumMethodsAbsent;
+    }
+    return static_cast<uint32_t>(parsed);
+}
+
+[[nodiscard]] bool ValidateSecurityHealthComSlot(const GUID& iid, size_t slot) noexcept {
+    if (slot < 3u) {
+        return false;
+    }
+
+    static constexpr std::array<const GUID*, 8> kKnownIids = {{
+        &kIidDashboard,
+        &kIidHardwareShield,
+        &kIidHardwareShield3,
+        &kIidAccountProtectionShield,
+        &kIidAppAndBrowserShield,
+        &kIidDefenderPuaShield,
+        &kIidDefenderShield,
+        &kIidDataProtectionShield,
+    }};
+    static std::array<std::atomic<uint32_t>, 8> s_cached_num_methods{};
+    static std::array<std::atomic<bool>, 8> s_logged_mismatch{};
+
+    size_t idx = kKnownIids.size();
+    for (size_t i = 0; i < kKnownIids.size(); ++i) {
+        if (::IsEqualGUID(*kKnownIids[i], iid)) {
+            idx = i;
+            break;
+        }
+    }
+
+    uint32_t num_methods = kComNumMethodsTransientError;
+    if (idx < kKnownIids.size()) {
+        num_methods = s_cached_num_methods[idx].load(std::memory_order_acquire);
+        if (num_methods == kComNumMethodsUnqueried) {
+            num_methods = QueryComInterfaceNumMethodsFromRegistry(iid);
+            if (num_methods != kComNumMethodsTransientError) {
+                s_cached_num_methods[idx].store(num_methods, std::memory_order_release);
+            }
+        }
+    } else {
+        num_methods = QueryComInterfaceNumMethodsFromRegistry(iid);
+    }
+
+    // Only fail closed when NumMethods is explicitly registered and proves slot is out-of-bounds.
+    // If the optional NumMethods key is absent or transiently unreadable (e.g. servicing/PackagedCom),
+    // fall through to the SEH guard rather than breaking working COM interfaces.
+    if (num_methods == kComNumMethodsAbsent || num_methods == kComNumMethodsTransientError) {
+        return true;
+    }
+
+    if (slot >= num_methods) {
+        if (idx < kKnownIids.size() &&
+            !s_logged_mismatch[idx].exchange(true, std::memory_order_acq_rel)) {
+            try {
+                wchar_t guid_buf[64]{};
+                (void)::StringFromGUID2(iid, guid_buf, static_cast<int>(std::size(guid_buf)));
+                LS_LOG_WARN(
+                    "Defender",
+                    "SecurityHealth COM slot out of bounds (iid={} slot={} num_methods={})",
+                    WideToUtf8(guid_buf),
+                    slot,
+                    num_methods);
+            } catch (...) {
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] LONG FilterSecurityHealthComException(DWORD code) noexcept {
+    switch (code) {
+        case EXCEPTION_ACCESS_VIOLATION:
+        case EXCEPTION_IN_PAGE_ERROR:
+        case EXCEPTION_ILLEGAL_INSTRUCTION:
+        case EXCEPTION_PRIV_INSTRUCTION:
+        case EXCEPTION_DATATYPE_MISALIGNMENT:
+        case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
+            return EXCEPTION_EXECUTE_HANDLER;
+        default:
+            return EXCEPTION_CONTINUE_SEARCH;
+    }
+}
+
+template <typename FnPtr, typename... Args>
+[[nodiscard]] __declspec(noinline) HRESULT InvokeSecurityHealthComSlotSeh(
+    IUnknown* obj,
+    size_t slot,
+    DWORD& out_exception_code,
+    Args... args) noexcept {
+    static_assert((std::is_trivially_destructible_v<Args> && ...));
+    __try {
+        void* const volatile* vtbl =
+            *reinterpret_cast<void* const volatile* const volatile*>(obj);
+        if (!vtbl) {
+            return E_POINTER;
+        }
+        void* fn_raw = vtbl[slot];
+        if (!fn_raw) {
+            return E_NOTIMPL;
+        }
+        return reinterpret_cast<FnPtr>(fn_raw)(obj, args...);
+    } __except (FilterSecurityHealthComException(::GetExceptionCode())) {
+        out_exception_code = ::GetExceptionCode();
+        return E_UNEXPECTED;
+    }
+}
+
+template <typename FnPtr, typename... Args>
+[[nodiscard]] HRESULT InvokeSecurityHealthComSlot(
+    IUnknown* obj,
+    const GUID& iid,
+    size_t slot,
+    Args... args) noexcept {
+    if (!obj || g_security_health_com_faulted.load(std::memory_order_acquire)) {
+        return E_ABORT;
+    }
+    if (!ValidateSecurityHealthComSlot(iid, slot)) {
+        return E_NOINTERFACE;
+    }
+    DWORD exc_code = 0;
+    const HRESULT hr = InvokeSecurityHealthComSlotSeh<FnPtr>(obj, slot, exc_code, args...);
+    if (exc_code != 0u && !g_security_health_com_faulted.exchange(true, std::memory_order_acq_rel)) {
+        try {
+            wchar_t guid_buf[64]{};
+            (void)::StringFromGUID2(iid, guid_buf, static_cast<int>(std::size(guid_buf)));
+            LS_LOG_WARN(
+                "Defender",
+                "SecurityHealth COM call tripped SEH guard (iid={} slot={} exc=0x{:08X}); "
+                "disabling SecurityHealth COM for this session",
+                WideToUtf8(guid_buf),
+                slot,
+                static_cast<uint32_t>(exc_code));
+        } catch (...) {
+        }
+    }
+    return hr;
 }
 
 enum class WarningDismissState : uint8_t {
@@ -1381,15 +1571,15 @@ using FnShieldGetIsWarningStateDismissed = HRESULT(STDMETHODCALLTYPE*)(IUnknown*
 
 [[nodiscard]] WarningDismissState QueryWarningDismissState(
     IUnknown* broker,
+    const GUID& iid,
     size_t is_dismissed_slot,
     uint32_t status_code) noexcept {
     if (!broker) {
         return WarningDismissState::NotDismissible;
     }
-    auto fn_is_dismissed =
-        ReadComVtableSlot<FnShieldGetIsWarningStateDismissed>(broker, is_dismissed_slot);
     BOOL dismissed = FALSE;
-    const HRESULT hr = fn_is_dismissed(broker, status_code, &dismissed);
+    const HRESULT hr = InvokeSecurityHealthComSlot<FnShieldGetIsWarningStateDismissed>(
+        broker, iid, is_dismissed_slot, status_code, &dismissed);
     if (FAILED(hr)) {
         return WarningDismissState::NotDismissible;
     }
@@ -1840,7 +2030,8 @@ void QueryHardwareSubAlerts(
     }
 
     auto emit_if_active = [&](const SecurityHealthPillarStatusWire& st) noexcept {
-        const WarningDismissState ds = QueryWarningDismissState(hw.Get(), 6, st.status_code);
+        const WarningDismissState ds =
+            QueryWarningDismissState(hw.Get(), kIidHardwareShield, 6, st.status_code);
         if (ds == WarningDismissState::AlreadyDismissed) {
             out_filtered_dismissed = true;
             return;
@@ -1863,7 +2054,6 @@ void QueryHardwareSubAlerts(
         hw3) {
         using FnGetSubPillar =
             HRESULT(STDMETHODCALLTYPE*)(IUnknown*, uint32_t, SecurityHealthPillarStatusWire*);
-        auto fn_sub = ReadComVtableSlot<FnGetSubPillar>(hw3.Get(), 44);
         static constexpr std::array<uint32_t, 7> kHardwareSubMasks = {
             0x01u,  // SecureBoot
             0x02u,  // SecurityProcessor (TPM)
@@ -1875,7 +2065,9 @@ void QueryHardwareSubAlerts(
         };
         for (const uint32_t mask : kHardwareSubMasks) {
             SecurityHealthPillarStatusWire sub{};
-            if (SUCCEEDED(fn_sub(hw3.Get(), mask, &sub)) && IsAlertHealth(sub.health)) {
+            if (SUCCEEDED(InvokeSecurityHealthComSlot<FnGetSubPillar>(
+                    hw3.Get(), kIidHardwareShield3, 44, mask, &sub)) &&
+                IsAlertHealth(sub.health)) {
                 emit_if_active(sub);
                 found_sub = true;
             }
@@ -1910,10 +2102,10 @@ void QueryAccountProtectionSubAlerts(
 
     using FnGetSubPillar =
         HRESULT(STDMETHODCALLTYPE*)(IUnknown*, uint32_t, SecurityHealthPillarStatusWire*);
-    auto fn_sub = ReadComVtableSlot<FnGetSubPillar>(acct.Get(), 5);
 
     auto emit_if_active = [&](const SecurityHealthPillarStatusWire& st) noexcept {
-        const WarningDismissState ds = QueryWarningDismissState(acct.Get(), 20, st.status_code);
+        const WarningDismissState ds =
+            QueryWarningDismissState(acct.Get(), kIidAccountProtectionShield, 20, st.status_code);
         if (ds == WarningDismissState::AlreadyDismissed) {
             out_filtered_dismissed = true;
             return;
@@ -1936,7 +2128,9 @@ void QueryAccountProtectionSubAlerts(
     };
     for (const uint32_t mask : kAccountSubMasks) {
         SecurityHealthPillarStatusWire sub{};
-        if (SUCCEEDED(fn_sub(acct.Get(), mask, &sub)) && IsAlertHealth(sub.health)) {
+        if (SUCCEEDED(InvokeSecurityHealthComSlot<FnGetSubPillar>(
+                acct.Get(), kIidAccountProtectionShield, 5, mask, &sub)) &&
+            IsAlertHealth(sub.health)) {
             emit_if_active(sub);
             found_sub = true;
         }
@@ -1970,10 +2164,10 @@ void QueryDefenderSubAlerts(
 
     using FnGetSubPillar =
         HRESULT(STDMETHODCALLTYPE*)(IUnknown*, uint32_t, SecurityHealthPillarStatusWire*);
-    auto fn_sub = ReadComVtableSlot<FnGetSubPillar>(def.Get(), 20);
 
     auto emit_if_active = [&](const SecurityHealthPillarStatusWire& st) noexcept {
-        const WarningDismissState ds = QueryWarningDismissState(def.Get(), 25, st.status_code);
+        const WarningDismissState ds =
+            QueryWarningDismissState(def.Get(), kIidDefenderShield, 25, st.status_code);
         if (ds == WarningDismissState::AlreadyDismissed) {
             out_filtered_dismissed = true;
             return;
@@ -1996,7 +2190,9 @@ void QueryDefenderSubAlerts(
     };
     for (const uint32_t mask : kDefenderSubMasks) {
         SecurityHealthPillarStatusWire sub{};
-        if (SUCCEEDED(fn_sub(def.Get(), mask, &sub)) && IsAlertHealth(sub.health)) {
+        if (SUCCEEDED(InvokeSecurityHealthComSlot<FnGetSubPillar>(
+                def.Get(), kIidDefenderShield, 20, mask, &sub)) &&
+            IsAlertHealth(sub.health)) {
             emit_if_active(sub);
             found_sub = true;
         }
@@ -2024,7 +2220,7 @@ void QuerySimpleDismissiblePillarAlert(
             iid,
             reinterpret_cast<void**>(broker.ReleaseAndGetAddressOf()))) &&
         broker) {
-        ds = QueryWarningDismissState(broker.Get(), is_dismissed_slot, pillar_st.status_code);
+        ds = QueryWarningDismissState(broker.Get(), iid, is_dismissed_slot, pillar_st.status_code);
     }
 
     if (ds == WarningDismissState::AlreadyDismissed) {
@@ -2062,17 +2258,20 @@ void QuerySimpleDismissiblePillarAlert(
     using FnGetIsWarningStateDismissed =
         HRESULT(STDMETHODCALLTYPE*)(IUnknown*, GUID, uint32_t, BOOL*);
 
-    auto fn_refresh = ReadComVtableSlot<FnRefreshPillarStatus>(dp.Get(), 7);
     BOOL changed = FALSE;
-    if (FAILED(fn_refresh(dp.Get(), &changed))) {
+    if (FAILED(InvokeSecurityHealthComSlot<FnRefreshPillarStatus>(
+            dp.Get(), kIidDataProtectionShield, 7, &changed))) {
         return false;
     }
 
-    auto fn_status_ex = ReadComVtableSlot<FnGetPillarStatusEx>(dp.Get(), 6);
     SecurityHealthPillarStatusWire st{};
     ShieldCloudBackupProviderInfoWire* info = nullptr;
-    if (FAILED(fn_status_ex(dp.Get(), &st, &info))) {
-        FreeCloudBackupProviderInfo(info);
+    const HRESULT hr_ex = InvokeSecurityHealthComSlot<FnGetPillarStatusEx>(
+        dp.Get(), kIidDataProtectionShield, 6, &st, &info);
+    if (FAILED(hr_ex)) {
+        if (hr_ex != E_UNEXPECTED && !g_security_health_com_faulted.load(std::memory_order_acquire)) {
+            FreeCloudBackupProviderInfo(info);
+        }
         return false;
     }
 
@@ -2088,9 +2287,9 @@ void QuerySimpleDismissiblePillarAlert(
         return true;
     }
 
-    auto fn_is_dismissed = ReadComVtableSlot<FnGetIsWarningStateDismissed>(dp.Get(), 10);
     BOOL dismissed = FALSE;
-    const HRESULT hr_dis = fn_is_dismissed(dp.Get(), provider_id, st.status_code, &dismissed);
+    const HRESULT hr_dis = InvokeSecurityHealthComSlot<FnGetIsWarningStateDismissed>(
+        dp.Get(), kIidDataProtectionShield, 10, provider_id, st.status_code, &dismissed);
     if (SUCCEEDED(hr_dis) && dismissed != FALSE) {
         out_filtered_dismissed = true;
         return true;
@@ -2107,6 +2306,10 @@ void QuerySimpleDismissiblePillarAlert(
 }
 
 void QuerySecurityHealthAlerts(DefenderStatusSnapshot& snap) noexcept {
+    if (g_security_health_com_faulted.load(std::memory_order_acquire)) {
+        FinalizeWscFallbackAlerts(snap);
+        return;
+    }
     try {
         ComPtr<IUnknown> dashboard;
         if (FAILED(::CoCreateInstance(
@@ -2123,11 +2326,10 @@ void QuerySecurityHealthAlerts(DefenderStatusSnapshot& snap) noexcept {
         using FnGetPillarStatus =
             HRESULT(STDMETHODCALLTYPE*)(IUnknown*, uint32_t, SecurityHealthPillarStatusWire*);
         using FnGetOverallHealth = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, uint32_t*);
-        auto fn_pillar = ReadComVtableSlot<FnGetPillarStatus>(dashboard.Get(), 6);
-        auto fn_overall = ReadComVtableSlot<FnGetOverallHealth>(dashboard.Get(), 7);
 
         uint32_t overall_raw = 0;
-        if (SUCCEEDED(fn_overall(dashboard.Get(), &overall_raw))) {
+        if (SUCCEEDED(InvokeSecurityHealthComSlot<FnGetOverallHealth>(
+                dashboard.Get(), kIidDashboard, 7, &overall_raw))) {
             snap.security_health_queried = true;
             snap.overall_security_health = MapNativeHealthSeverity(overall_raw);
         }
@@ -2156,6 +2358,9 @@ void QuerySecurityHealthAlerts(DefenderStatusSnapshot& snap) noexcept {
         bool any_dismissed_filtered = false;
         bool emitted_third_party_alert = false;
         for (const auto& spec : kPrimaryPillars) {
+            if (g_security_health_com_faulted.load(std::memory_order_acquire)) {
+                break;
+            }
             if (third_party_takeover && spec.bitmask == 0x0002u) {
                 // Matches SecurityHealthCore!DashboardEx::GetOverallHealthStatus (mask 0x7FD):
                 // do not query raw Defender pillar alerts when a third-party AV is primary.
@@ -2179,7 +2384,8 @@ void QuerySecurityHealthAlerts(DefenderStatusSnapshot& snap) noexcept {
                 continue;
             }
             SecurityHealthPillarStatusWire st{};
-            if (FAILED(fn_pillar(dashboard.Get(), spec.bitmask, &st))) {
+            if (FAILED(InvokeSecurityHealthComSlot<FnGetPillarStatus>(
+                    dashboard.Get(), kIidDashboard, 6, spec.bitmask, &st))) {
                 continue;
             }
             snap.security_health_queried = true;
@@ -2289,7 +2495,9 @@ void QuerySecurityHealthAlerts(DefenderStatusSnapshot& snap) noexcept {
                     continue;
                 }
                 SecurityHealthPillarStatusWire st{};
-                if (SUCCEEDED(fn_pillar(dashboard.Get(), mask, &st)) && IsAlertHealth(st.health)) {
+                if (SUCCEEDED(InvokeSecurityHealthComSlot<FnGetPillarStatus>(
+                        dashboard.Get(), kIidDashboard, 6, mask, &st)) &&
+                    IsAlertHealth(st.health)) {
                     SecurityHealthAlert alert{};
                     alert.pillar = SecurityHealthPillar::Unknown;
                     alert.severity = MapNativeHealthSeverity(st.health);
@@ -2321,6 +2529,9 @@ void QuerySecurityHealthAlerts(DefenderStatusSnapshot& snap) noexcept {
             [](const SecurityHealthAlert& a, const SecurityHealthAlert& b) {
                 return static_cast<uint8_t>(a.severity) > static_cast<uint8_t>(b.severity);
             });
+        if (!snap.security_health_queried) {
+            FinalizeWscFallbackAlerts(snap);
+        }
     } catch (...) {
     }
 }
@@ -2660,6 +2871,10 @@ DefenderOpResult RunDefenderSignatureUpdate() noexcept {
     uint32_t status_code,
     HRESULT& out_hr) noexcept {
     out_hr = E_INVALIDARG;
+    if (g_security_health_com_faulted.load(std::memory_order_acquire)) {
+        out_hr = E_ABORT;
+        return false;
+    }
     try {
         if (pillar == SecurityHealthPillar::DataProtection) {
             ScopedComInit com(COINIT_MULTITHREADED);
@@ -2680,9 +2895,9 @@ DefenderOpResult RunDefenderSignatureUpdate() noexcept {
             // formats the persistence key with an empty SID prefix and returns S_OK without
             // dismissing the real user's warning state.
             using FnRefreshPillarStatus = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, BOOL*);
-            auto fn_refresh = ReadComVtableSlot<FnRefreshPillarStatus>(dp.Get(), 7);
             BOOL changed = FALSE;
-            const HRESULT hr_refresh = fn_refresh(dp.Get(), &changed);
+            const HRESULT hr_refresh = InvokeSecurityHealthComSlot<FnRefreshPillarStatus>(
+                dp.Get(), kIidDataProtectionShield, 7, &changed);
             if (FAILED(hr_refresh)) {
                 out_hr = hr_refresh;
                 return false;
@@ -2694,19 +2909,23 @@ DefenderOpResult RunDefenderSignatureUpdate() noexcept {
                     IUnknown*,
                     SecurityHealthPillarStatusWire*,
                     ShieldCloudBackupProviderInfoWire**);
-                auto fn_status_ex = ReadComVtableSlot<FnGetPillarStatusEx>(dp.Get(), 6);
                 SecurityHealthPillarStatusWire st{};
                 ShieldCloudBackupProviderInfoWire* info = nullptr;
-                if (SUCCEEDED(fn_status_ex(dp.Get(), &st, &info)) && info != nullptr) {
+                const HRESULT hr_ex = InvokeSecurityHealthComSlot<FnGetPillarStatusEx>(
+                    dp.Get(), kIidDataProtectionShield, 6, &st, &info);
+                if (SUCCEEDED(hr_ex) && info != nullptr) {
                     provider_id = info->provider_id;
                 }
-                FreeCloudBackupProviderInfo(info);
+                if (hr_ex != E_UNEXPECTED &&
+                    !g_security_health_com_faulted.load(std::memory_order_acquire)) {
+                    FreeCloudBackupProviderInfo(info);
+                }
             }
 
             using FnDataProtectionDismiss =
                 HRESULT(STDMETHODCALLTYPE*)(IUnknown*, GUID, uint32_t);
-            auto fn_dismiss = ReadComVtableSlot<FnDataProtectionDismiss>(dp.Get(), 9);
-            out_hr = fn_dismiss(dp.Get(), provider_id, status_code);
+            out_hr = InvokeSecurityHealthComSlot<FnDataProtectionDismiss>(
+                dp.Get(), kIidDataProtectionShield, 9, provider_id, status_code);
             return SUCCEEDED(out_hr);
         }
 
@@ -2758,8 +2977,8 @@ DefenderOpResult RunDefenderSignatureUpdate() noexcept {
             out_hr = hr_create;
             return false;
         }
-        auto fn_dismiss = ReadComVtableSlot<FnDismiss>(broker.Get(), dismiss_slot);
-        out_hr = fn_dismiss(broker.Get(), status_code);
+        out_hr = InvokeSecurityHealthComSlot<FnDismiss>(
+            broker.Get(), *iid, dismiss_slot, status_code);
         return SUCCEEDED(out_hr);
     } catch (...) {
         out_hr = E_FAIL;
