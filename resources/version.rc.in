@@ -39,7 +39,7 @@ BEGIN
             VALUE "FileDescription", LITESHELL_FILE_DESCRIPTION
             VALUE "FileVersion", "@PROJECT_VERSION@.0"
             VALUE "InternalName", LITESHELL_INTERNAL_NAME
-            VALUE "LegalCopyright", "Copyright (C) 2026 LiteShell Contributors"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Freshman-Yang"
             VALUE "OriginalFilename", LITESHELL_ORIGINAL_FILENAME
             VALUE "ProductName", "LiteShell Windows 11 Custom Shell"
             VALUE "ProductVersion", "@PROJECT_VERSION@.0"

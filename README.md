@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/C%2B%2B20-00599C?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20" />
   <img src="https://img.shields.io/badge/Win32%20%2F%20WinRT-0078D4?style=flat-square" alt="Win32 / WinRT" />
   <img src="https://img.shields.io/badge/Direct2D%20%2F%20D3D11%20%2F%20DComp-0284C7?style=flat-square" alt="Direct2D / D3D11 / DirectComposition" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-14B8A6?style=flat-square" alt="MIT License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-14B8A6?style=flat-square" alt="GPL-3.0 License" /></a>
 </p>
 
 <p>
@@ -117,4 +117,6 @@ This software is primarily developed and verified on Windows 11 26H2. While Wind
 
 ## License
 
-Licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for third-party open-source attributions.
+Copyright (c) 2026 Freshman-Yang.
+
+Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0`). For closed-source or commercial licensing inquiries, please contact the author via [GitHub](https://github.com/Freshman-Yang). See [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for third-party open-source attributions.
