@@ -353,75 +353,77 @@ public:
                     ctx.brushes->GetBrushColor(base_fg_role).a * alpha_mul);
             ID2D1Brush* fg_brush = ctx.brushes->GetOrCreateSolidBrush(fg_color);
 
-            // 1. Crisp 16 DIP icon column (inset 8 DIP from pill left edge)
-            constexpr float kIconBoxDip = 16.0f;
-            const RectF icon_col_rc{
-                rc.left + 8.0f,
-                rc.top,
-                rc.left + 8.0f + kIconBoxDip,
-                rc.bottom};
-            const RectF glyph_draw_rc = icon_col_rc.Inflate(2.0f, 0.0f);
-            ID2D1Bitmap1* bmp = item.bitmap_icon != nullptr ? item.bitmap_icon : item.owned_bitmap_icon.Get();
+            // 1. Crisp 16 DIP icon column (only when any item in this menu has an icon or check)
+            if (owner_->has_leading_column_) {
+                constexpr float kIconBoxDip = 16.0f;
+                const RectF icon_col_rc{
+                    rc.left + 8.0f,
+                    rc.top,
+                    rc.left + 8.0f + kIconBoxDip,
+                    rc.bottom};
+                const RectF glyph_draw_rc = icon_col_rc.Inflate(2.0f, 0.0f);
+                ID2D1Bitmap1* bmp = item.bitmap_icon != nullptr ? item.bitmap_icon : item.owned_bitmap_icon.Get();
 
-            if (item.is_checked) {
-                const ColorRgba accent_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::AccentTextFill)
-                                                 .WithAlpha(alpha_mul);
-                if (auto* accent_br = ctx.brushes->GetOrCreateSolidBrush(accent_col)) {
-                    if (item.is_radio_check) {
-                        const PointF center = icon_col_rc.Center();
-                        ctx.dc->FillEllipse(
-                            D2D1::Ellipse(D2D1::Point2F(center.x, center.y), 3.5f, 3.5f),
-                            accent_br);
-                    } else {
+                if (item.is_checked) {
+                    const ColorRgba accent_col = ctx.brushes->GetBrushColor(core::ThemeBrushRole::AccentTextFill)
+                                                     .WithAlpha(alpha_mul);
+                    if (auto* accent_br = ctx.brushes->GetOrCreateSolidBrush(accent_col)) {
+                        if (item.is_radio_check) {
+                            const PointF center = icon_col_rc.Center();
+                            ctx.dc->FillEllipse(
+                                D2D1::Ellipse(D2D1::Point2F(center.x, center.y), 3.5f, 3.5f),
+                                accent_br);
+                        } else {
+                            ctx.brushes->DrawIconGlyph(
+                                ctx.dc,
+                                core::FluentIconGlyph::CheckMark,
+                                glyph_draw_rc,
+                                accent_br,
+                                13.5f);
+                        }
+                    }
+                } else if (bmp != nullptr) {
+                    const float bx = LayoutEngine::SnapDipToPixel(
+                        icon_col_rc.Center().x - kIconBoxDip * 0.5f, ctx.dpi);
+                    const float by = LayoutEngine::SnapDipToPixel(
+                        icon_col_rc.Center().y - kIconBoxDip * 0.5f, ctx.dpi);
+                    const RectF icon_box_rc = RectF::FromXYWH(bx, by, kIconBoxDip, kIconBoxDip);
+                    const D2D1_SIZE_F bmp_sz = bmp->GetSize();
+                    const RectF draw_rc = LayoutEngine::FitBitmapRectInSlot(
+                        icon_box_rc, bmp_sz.width, bmp_sz.height, AspectFitVerticalAlign::Center, ctx.dpi);
+                    const D2D1_RECT_F bmp_rc = D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom);
+                    ctx.dc->DrawBitmap(
+                        bmp,
+                        &bmp_rc,
+                        alpha_mul,
+                        D2D1_INTERPOLATION_MODE_LINEAR);
+                } else if (item.icon != core::FluentIconGlyph::None && fg_brush != nullptr) {
+                    const ColorRgba icon_col =
+                        item.is_danger
+                            ? fg_color
+                            : ctx.brushes->GetBrushColor(core::ThemeBrushRole::TextSecondary)
+                                  .WithAlpha(ctx.brushes->GetBrushColor(core::ThemeBrushRole::TextSecondary).a * alpha_mul);
+                    if (auto* icon_br = ctx.brushes->GetOrCreateSolidBrush(icon_col)) {
                         ctx.brushes->DrawIconGlyph(
                             ctx.dc,
-                            core::FluentIconGlyph::CheckMark,
+                            item.icon,
                             glyph_draw_rc,
-                            accent_br,
-                            13.5f);
+                            icon_br,
+                            15.0f);
                     }
                 }
-            } else if (bmp != nullptr) {
-                const float bx = LayoutEngine::SnapDipToPixel(
-                    icon_col_rc.Center().x - kIconBoxDip * 0.5f, ctx.dpi);
-                const float by = LayoutEngine::SnapDipToPixel(
-                    icon_col_rc.Center().y - kIconBoxDip * 0.5f, ctx.dpi);
-                const RectF icon_box_rc = RectF::FromXYWH(bx, by, kIconBoxDip, kIconBoxDip);
-                const D2D1_SIZE_F bmp_sz = bmp->GetSize();
-                const RectF draw_rc = LayoutEngine::FitBitmapRectInSlot(
-                    icon_box_rc, bmp_sz.width, bmp_sz.height, AspectFitVerticalAlign::Center, ctx.dpi);
-                const D2D1_RECT_F bmp_rc = D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom);
-                ctx.dc->DrawBitmap(
-                    bmp,
-                    &bmp_rc,
-                    alpha_mul,
-                    D2D1_INTERPOLATION_MODE_LINEAR);
-            } else if (item.icon != core::FluentIconGlyph::None && fg_brush != nullptr) {
-                const ColorRgba icon_col =
-                    item.is_danger
-                        ? fg_color
-                        : ctx.brushes->GetBrushColor(core::ThemeBrushRole::TextSecondary)
-                              .WithAlpha(ctx.brushes->GetBrushColor(core::ThemeBrushRole::TextSecondary).a * alpha_mul);
-                if (auto* icon_br = ctx.brushes->GetOrCreateSolidBrush(icon_col)) {
-                    ctx.brushes->DrawIconGlyph(
-                        ctx.dc,
-                        item.icon,
-                        glyph_draw_rc,
-                        icon_br,
-                        15.0f);
-                }
-            }
 
-            if (item.icon_badge_role.has_value() && !item.is_checked &&
-                (bmp != nullptr || item.icon != core::FluentIconGlyph::None)) {
-                const ColorRgba badge_base = ctx.brushes->GetBrushColor(*item.icon_badge_role);
-                const ColorRgba badge_col = badge_base.WithAlpha(badge_base.a * alpha_mul);
-                if (auto* badge_br = ctx.brushes->GetOrCreateSolidBrush(badge_col)) {
-                    const D2D1_ELLIPSE dot = D2D1::Ellipse(
-                        D2D1::Point2F(icon_col_rc.right - 0.5f, icon_col_rc.Center().y - 6.5f),
-                        3.0f,
-                        3.0f);
-                    ctx.dc->FillEllipse(dot, badge_br);
+                if (item.icon_badge_role.has_value() && !item.is_checked &&
+                    (bmp != nullptr || item.icon != core::FluentIconGlyph::None)) {
+                    const ColorRgba badge_base = ctx.brushes->GetBrushColor(*item.icon_badge_role);
+                    const ColorRgba badge_col = badge_base.WithAlpha(badge_base.a * alpha_mul);
+                    if (auto* badge_br = ctx.brushes->GetOrCreateSolidBrush(badge_col)) {
+                        const D2D1_ELLIPSE dot = D2D1::Ellipse(
+                            D2D1::Point2F(icon_col_rc.right - 0.5f, icon_col_rc.Center().y - 6.5f),
+                            3.0f,
+                            3.0f);
+                        ctx.dc->FillEllipse(dot, badge_br);
+                    }
                 }
             }
 
@@ -472,7 +474,7 @@ public:
             }
 
             // 3. Label column
-            const float text_left = rc.left + 32.0f;
+            const float text_left = rc.left + (owner_->has_leading_column_ ? 32.0f : 10.0f);
             const float text_right = rc.right - right_reserve;
             if (text_right > text_left && fg_brush != nullptr && !item.label.empty()) {
                 const core::TextFormatRole fmt_role =
@@ -1005,6 +1007,7 @@ bool PopupMenuWindow::ShowWithPlacement(
     for (auto& it : cleaned) {
         slots_.push_back(LayoutItemSlot{std::move(it), RectF{}});
     }
+    has_leading_column_ = ComputeHasLeadingColumn();
 
     hovered_index_.reset();
     pressed_index_.reset();
@@ -1071,6 +1074,7 @@ bool PopupMenuWindow::ShowAsSubmenu(
     for (auto& it : cleaned) {
         slots_.push_back(LayoutItemSlot{std::move(it), RectF{}});
     }
+    has_leading_column_ = ComputeHasLeadingColumn();
 
     hovered_index_.reset();
     pressed_index_.reset();
@@ -1161,6 +1165,21 @@ void PopupMenuWindow::DismissIfOwnedBy(HWND owner_hwnd) noexcept {
     }
 }
 
+bool PopupMenuWindow::ComputeHasLeadingColumn() const noexcept {
+    for (const auto& slot : slots_) {
+        if (slot.data.is_separator) {
+            continue;
+        }
+        if (slot.data.is_checked ||
+            slot.data.bitmap_icon != nullptr ||
+            slot.data.owned_bitmap_icon != nullptr ||
+            slot.data.icon != core::FluentIconGlyph::None) {
+            return true;
+        }
+    }
+    return false;
+}
+
 float PopupMenuWindow::MeasureIdealMenuWidthDip(
     uint32_t /*dpi*/,
     float min_w_dip,
@@ -1222,8 +1241,9 @@ float PopupMenuWindow::MeasureIdealMenuWidthDip(
             trailing_w = 14.0f + (hint_w + 22.0f);
         }
 
+        const float leading_w = has_leading_column_ ? 32.0f : 10.0f;
         const float row_needed =
-            kItemHorzMarginDip * 2.0f + 32.0f + label_w + trailing_w;
+            kItemHorzMarginDip * 2.0f + leading_w + label_w + trailing_w;
         max_row_w = (std::max)(max_row_w, row_needed);
     }
     return std::clamp(max_row_w, min_w_dip, (std::max)(min_w_dip, max_w_dip));
@@ -1330,7 +1350,7 @@ void PopupMenuWindow::LayoutAndPositionSubmenu(
     const uint32_t dpi = os::Win32Window::GetDpiForMonitorSafe(monitor);
     widget_host_.SetDpi(dpi);
 
-    const float width_dip = MeasureIdealMenuWidthDip(dpi, 184.0f, 320.0f);
+    const float width_dip = MeasureIdealMenuWidthDip(dpi, 96.0f, 320.0f);
 
     float y_cursor_dip = kOuterPaddingDip;
     for (auto& slot : slots_) {

@@ -530,6 +530,26 @@ void QueryDisplayColorProfileGroup(
     } else if (def_name != nullptr) {
         ::LocalFree(def_name);
     }
+
+    // Windows WCS stores the active default profile by moving it to the end of
+    // the REG_MULTI_SZ association list (mscms!SetLastStringInMultiSz). Sort
+    // deterministically so switching the default profile never shuffles UI order.
+    std::sort(
+        out_profiles.begin(),
+        out_profiles.end(),
+        [](const DisplayColorProfileEntry& a, const DisplayColorProfileEntry& b) {
+            const int name_cmp = ::StrCmpLogicalW(a.display_name.c_str(), b.display_name.c_str());
+            if (name_cmp != 0) {
+                return name_cmp < 0;
+            }
+            const int file_ci_cmp = ::CompareStringOrdinal(
+                a.file_name.c_str(), -1, b.file_name.c_str(), -1, TRUE);
+            if (file_ci_cmp != CSTR_EQUAL) {
+                return file_ci_cmp == CSTR_LESS_THAN;
+            }
+            return ::CompareStringOrdinal(
+                a.file_name.c_str(), -1, b.file_name.c_str(), -1, FALSE) == CSTR_LESS_THAN;
+        });
 }
 
 // Power Overlay & Timeout GUIDs

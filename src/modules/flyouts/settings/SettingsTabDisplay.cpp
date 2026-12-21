@@ -1311,7 +1311,7 @@ void SettingsDialogWindow::SettingsRootWidget::ShowColorProfileDropdownMenu(
             add_item.label = std::wstring(TrZhEn(L"添加配置文件", L"Add profile"));
 
             ui::PopupMenuItem add_sdr{};
-            add_sdr.label = std::wstring(TrZhEn(L"添加为 SDR 配置文件...", L"Add as SDR profile..."));
+            add_sdr.label = std::wstring(TrZhEn(L"添加为 SDR 配置文件", L"Add as SDR profile"));
             add_sdr.on_invoke = [this, alive, dev_name]() {
                 if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
                 owner_->BrowseAndAddDisplayColorProfile(dev_name, false);
@@ -1319,14 +1319,14 @@ void SettingsDialogWindow::SettingsRootWidget::ShowColorProfileDropdownMenu(
             add_item.submenu_items.push_back(std::move(add_sdr));
 
             ui::PopupMenuItem add_hdr{};
-            add_hdr.label = std::wstring(TrZhEn(L"添加为 HDR 配置文件...", L"Add as HDR profile..."));
+            add_hdr.label = std::wstring(TrZhEn(L"添加为 HDR 配置文件", L"Add as HDR profile"));
             add_hdr.on_invoke = [this, alive, dev_name]() {
                 if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
                 owner_->BrowseAndAddDisplayColorProfile(dev_name, true);
             };
             add_item.submenu_items.push_back(std::move(add_hdr));
         } else {
-            add_item.label = std::wstring(TrZhEn(L"添加配置文件...", L"Add profile..."));
+            add_item.label = std::wstring(TrZhEn(L"添加配置文件", L"Add profile"));
             add_item.on_invoke = [this, alive, dev_name]() {
                 if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
                 owner_->BrowseAndAddDisplayColorProfile(dev_name, false);

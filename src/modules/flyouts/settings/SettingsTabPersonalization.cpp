@@ -381,8 +381,8 @@ void SettingsDialogWindow::SettingsRootWidget::BuildPersonalizationTab(
                 r.title = std::wstring(TrZhEn(L"竖屏壁纸", L"Portrait wallpaper"));
                 if (!has_portrait_wp) {
                     r.subtitle = std::wstring(TrZhEn(
-                        L"跟随横屏壁纸（自动居中裁剪）",
-                        L"Follows landscape wallpaper (center-cropped)"));
+                        L"跟随横屏壁纸",
+                        L"Follows landscape wallpaper"));
                 }
                 r.height_dip = has_portrait_wp ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
 
@@ -519,8 +519,8 @@ void SettingsDialogWindow::SettingsRootWidget::BuildPersonalizationTab(
                 r.title = std::wstring(TrZhEn(L"竖屏锁屏", L"Portrait lock screen"));
                 if (!has_portrait_lock) {
                     r.subtitle = std::wstring(TrZhEn(
-                        L"跟随横屏锁屏（旋转屏幕时自动切换）",
-                        L"Follows landscape lock screen (auto-switches on rotation)"));
+                        L"跟随横屏锁屏",
+                        L"Follows landscape lock screen"));
                 }
                 r.height_dip = has_portrait_lock ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
 

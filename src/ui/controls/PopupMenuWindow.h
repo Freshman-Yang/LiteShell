@@ -172,6 +172,7 @@ private:
         const RectI& parent_window_bounds,
         const RectI& parent_item_screen_rect,
         HMONITOR monitor);
+    [[nodiscard]] bool ComputeHasLeadingColumn() const noexcept;
     float MeasureIdealMenuWidthDip(uint32_t dpi, float min_w_dip, float max_w_dip) const;
 
     void OpenSubmenuForIndex(size_t index, bool select_first_item);
@@ -211,6 +212,7 @@ private:
     bool backdrop_active_ = false;
     bool publishing_own_dismiss_ = false;
     bool reconciling_submenu_ = false;
+    bool has_leading_column_ = false;
     RectI target_bounds_px_{};
 
     HWND owner_hwnd_ = nullptr;
