@@ -57,6 +57,32 @@ constexpr float kAutoCollapsePreviewWindowWidthDip = 640.0f;
            HashNormalizedPathFnv1a64(DirectoryEnumerator::NormalizeDirectoryPath(b));
 }
 
+[[nodiscard]] bool SnapshotContainsAllTargetPaths(
+    const DirectorySnapshot& snap,
+    std::span<const std::wstring> targets) noexcept {
+    if (targets.empty()) {
+        return true;
+    }
+    const size_t count = snap.GetVisibleCount();
+    for (const auto& t : targets) {
+        if (t.empty()) {
+            continue;
+        }
+        const uint64_t h = HashNormalizedPathFnv1a64(t);
+        bool found = false;
+        for (size_t i = 0; i < count; ++i) {
+            if (snap.GetSortedEntry(i).id_hash == h) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] bool HasNonWhitespace(std::wstring_view sv) noexcept {
     for (wchar_t ch : sv) {
         if (std::iswspace(static_cast<wint_t>(ch)) == 0) {
@@ -772,7 +798,8 @@ bool FileExplorerWindow::InitializeAndShow(
             if (file_list_viewport_) {
                 const bool restore = pending_restore_anchor_ || snapshot->is_incremental_watcher_update;
                 const bool should_focus_after_center =
-                    pending_center_selection_ && !snapshot->is_partial_progressive;
+                    pending_center_selection_ && !snapshot->is_partial_progressive &&
+                    !snapshot->is_incremental_watcher_update;
                 file_list_viewport_->BindSnapshot(
                     snapshot,
                     restore,
@@ -780,7 +807,30 @@ bool FileExplorerWindow::InitializeAndShow(
                     pending_select_paths_,
                     pending_focused_path_,
                     pending_center_selection_);
-                if (!snapshot->is_partial_progressive) {
+                if (snapshot->is_incremental_watcher_update) {
+                    if (!pending_select_paths_.empty() &&
+                        SnapshotContainsAllTargetPaths(*snapshot, pending_select_paths_)) {
+                        const bool center = pending_center_selection_;
+                        file_list_viewport_->SelectAndScrollToPaths(pending_select_paths_, center);
+                        pending_restore_anchor_ = false;
+                        pending_scroll_y_dip_ = 0.0f;
+                        pending_select_paths_.clear();
+                        pending_focused_path_.clear();
+                        pending_center_selection_ = false;
+                        if (center) {
+                            file_list_viewport_->RequestFocus();
+                        }
+                    } else if (!snapshot->is_partial_progressive && !snapshot->backing_arena_owner) {
+                        // A completed watcher refresh performed a full directory scan (and cancelled
+                        // any prior non-incremental refresh); clear pending state so missing targets
+                        // cannot leave pending_select_paths_ / pending_center_selection_ stuck.
+                        pending_restore_anchor_ = false;
+                        pending_scroll_y_dip_ = 0.0f;
+                        pending_select_paths_.clear();
+                        pending_focused_path_.clear();
+                        pending_center_selection_ = false;
+                    }
+                } else if (!snapshot->is_partial_progressive) {
                     pending_restore_anchor_ = false;
                     pending_scroll_y_dip_ = 0.0f;
                     pending_select_paths_.clear();
@@ -2204,11 +2254,15 @@ void FileExplorerWindow::OnActiveTabSwitched(
     };
 
     // If the tab already has a complete cached snapshot matching active_tab.current_path
-    // (tab switch or "Move Tab to New Window"), bind immediately with 0 disk enumeration I/O!
+    // (tab switch or "Move Tab to New Window"), bind immediately with 0 disk enumeration I/O,
+    // unless a pending /select target is absent from the cached snapshot (e.g. newly downloaded file).
     if (active_tab.cached_snapshot &&
         !active_tab.cached_snapshot->is_partial_progressive &&
         !active_tab.cached_snapshot->is_search_result &&
-        NormalizedFolderPathsEqual(active_tab.cached_snapshot->folder_path, active_tab.current_path)) {
+        NormalizedFolderPathsEqual(active_tab.cached_snapshot->folder_path, active_tab.current_path) &&
+        (!pending_center_selection_ ||
+         pending_select_paths_.empty() ||
+         SnapshotContainsAllTargetPaths(*active_tab.cached_snapshot, pending_select_paths_))) {
         ensure_file_list_center_visible();
         file_list_viewport_->BindSnapshot(
             active_tab.cached_snapshot,
@@ -2664,17 +2718,23 @@ void FileExplorerWindow::NavigateAndSelect(
 
             // If tab_bar_ stayed on an already-active tab (ActivateTabByIndex was a no-op) or bound
             // a synchronous cached snapshot, apply centered highlight & keyboard focus immediately!
+            // If the newly created/downloaded target is not in cur_snap yet, trigger an async refresh
+            // while keeping pending_select_paths_ armed so it gets selected when the snapshot arrives.
             if (!sel_vec.empty() && file_list_viewport_) {
                 const auto cur_snap = file_list_viewport_->GetSnapshot();
                 if (cur_snap && !cur_snap->is_partial_progressive &&
                     NormalizedFolderPathsEqual(cur_snap->folder_path, folder_or_virtual_path)) {
-                    pending_restore_anchor_ = false;
-                    pending_scroll_y_dip_ = 0.0f;
-                    pending_select_paths_.clear();
-                    pending_focused_path_.clear();
-                    pending_center_selection_ = false;
-                    file_list_viewport_->SelectAndScrollToPaths(sel_vec, true);
-                    file_list_viewport_->RequestFocus();
+                    if (SnapshotContainsAllTargetPaths(*cur_snap, sel_vec)) {
+                        pending_restore_anchor_ = false;
+                        pending_scroll_y_dip_ = 0.0f;
+                        pending_select_paths_.clear();
+                        pending_focused_path_.clear();
+                        pending_center_selection_ = false;
+                        file_list_viewport_->SelectAndScrollToPaths(sel_vec, true);
+                        file_list_viewport_->RequestFocus();
+                    } else {
+                        enumerator_.RefreshCurrentDirectoryAsync(false);
+                    }
                 }
             }
             os::ShellHooks::ActivateWindowWithModalFallback(GetHwnd());

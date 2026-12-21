@@ -36,8 +36,12 @@ constexpr GUID kClsidShellWindows = {
     0x9BA05972, 0xF6A8, 0x11CF, {0xA4, 0x42, 0x00, 0xA0, 0xC9, 0x0A, 0x8F, 0x39}};
 constexpr GUID kIidIShellWindows = {
     0x85CB6900, 0x4D95, 0x11CF, {0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85}};
+constexpr GUID kIidIWebBrowser = {
+    0xEAB22AC1, 0x30C1, 0x11CF, {0xA7, 0xEB, 0x00, 0x00, 0xC0, 0x5B, 0xAE, 0x0B}};
 constexpr GUID kIidIWebBrowserApp = {
     0x0002DF05, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+constexpr GUID kIidIOleWindow = {
+    0x00000114, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 constexpr GUID kIidIServiceProvider = {
     0x6D5140C1, 0x7436, 0x11CE, {0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA}};
 constexpr GUID kIidIShellBrowser = {
@@ -612,6 +616,7 @@ struct MediumSelectSession {
     PIDLIST_ABSOLUTE folder_pidl{nullptr};
     std::wstring folder_path;
     std::vector<std::wstring> selected_paths;
+    bool allow_dispatch{false};
     bool dispatched{false};
 
     ~MediumSelectSession() noexcept {
@@ -622,24 +627,47 @@ struct MediumSelectSession {
         }
     }
 
-    void AddChildPidl(PCITEMID_CHILD child) {
-        if (!api || !child || !folder_pidl) return;
+    void RecordSelectedChild(PCUITEMID_CHILD child, SVSIF flags) {
+        if (dispatched) return;
+        if ((flags & SVSI_DESELECTOTHERS) != 0) {
+            selected_paths.clear();
+        }
+        if ((flags & SVSI_SELECT) == 0 || !api || !child || !folder_pidl) {
+            return;
+        }
         PIDLIST_ABSOLUTE full = CombinePidlsDynamic(*api, folder_pidl, child);
         if (!full) return;
         std::wstring p = ConvertPidlToPathDynamic(*api, full);
         api->co_free(full);
         if (!p.empty()) {
             selected_paths.push_back(std::move(p));
+            allow_dispatch = true;
         }
     }
 
     void Flush() noexcept {
-        if (dispatched) return;
+        if (!allow_dispatch || dispatched) return;
         dispatched = true;
-        if (!selected_paths.empty()) {
-            ForwardCommandToHostPipe(L"LiteShell.Host.exe /select," + QuoteArg(selected_paths.front()));
-        } else if (!folder_path.empty()) {
-            ForwardCommandToHostPipe(L"LiteShell.Host.exe " + QuoteArg(folder_path));
+        try {
+            if (!selected_paths.empty()) {
+                std::wstring cmd = L"LiteShell.Host.exe";
+                for (const auto& p : selected_paths) {
+                    if (p.empty()) continue;
+                    std::wstring token = L" /select," + QuoteArg(p);
+                    if (cmd.size() + token.size() > liteshell::kMaxIpcCommandChars) {
+                        break;
+                    }
+                    cmd += token;
+                }
+                if (cmd.size() > 18) {
+                    ForwardCommandToHostPipe(cmd);
+                    return;
+                }
+            }
+            if (!folder_path.empty()) {
+                ForwardCommandToHostPipe(L"LiteShell.Host.exe " + QuoteArg(folder_path));
+            }
+        } catch (...) {
         }
     }
 };
@@ -648,10 +676,18 @@ class MediumShellViewStub final : public IShellView {
 public:
     explicit MediumShellViewStub(std::shared_ptr<MediumSelectSession> s) : session_(std::move(s)) {}
 
+    ~MediumShellViewStub() noexcept {
+        if (session_ && !session_->selected_paths.empty()) {
+            session_->Flush();
+        }
+    }
+
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override {
         if (!ppv) return E_POINTER;
         *ppv = nullptr;
-        if (IsEqualGuidInline(riid, kIidIUnknown) || IsEqualGuidInline(riid, kIidIShellView)) {
+        if (IsEqualGuidInline(riid, kIidIUnknown) ||
+            IsEqualGuidInline(riid, kIidIOleWindow) ||
+            IsEqualGuidInline(riid, kIidIShellView)) {
             *ppv = static_cast<IShellView*>(this);
             AddRef();
             return S_OK;
@@ -677,9 +713,9 @@ public:
     STDMETHODIMP AddPropertySheetPages(DWORD, LPFNSVADDPROPSHEETPAGE, LPARAM) noexcept override { return E_NOTIMPL; }
     STDMETHODIMP SaveViewState() noexcept override { return S_OK; }
     STDMETHODIMP SelectItem(PCUITEMID_CHILD pidlItem, SVSIF uFlags) noexcept override {
-        if (session_ && pidlItem && (uFlags & SVSI_SELECT) != 0) {
+        if (session_) {
             try {
-                session_->AddChildPidl(pidlItem);
+                session_->RecordSelectedChild(pidlItem, uFlags);
             } catch (...) {
             }
         }
@@ -703,12 +739,15 @@ public:
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override {
         if (!ppv) return E_POINTER;
         *ppv = nullptr;
-        if (IsEqualGuidInline(riid, kIidIUnknown) || IsEqualGuidInline(riid, kIidIDispatch) ||
+        if (IsEqualGuidInline(riid, kIidIUnknown) ||
+            IsEqualGuidInline(riid, kIidIDispatch) ||
+            IsEqualGuidInline(riid, kIidIWebBrowser) ||
             IsEqualGuidInline(riid, kIidIWebBrowserApp)) {
             *ppv = static_cast<IWebBrowserApp*>(this);
         } else if (IsEqualGuidInline(riid, kIidIServiceProvider)) {
             *ppv = static_cast<IServiceProvider*>(this);
-        } else if (IsEqualGuidInline(riid, kIidIShellBrowser)) {
+        } else if (IsEqualGuidInline(riid, kIidIOleWindow) ||
+                   IsEqualGuidInline(riid, kIidIShellBrowser)) {
             *ppv = static_cast<IShellBrowser*>(this);
         } else {
             return E_NOINTERFACE;
@@ -741,7 +780,14 @@ public:
     STDMETHODIMP get_Application(IDispatch** pp) noexcept override { if (pp) *pp = nullptr; return E_NOTIMPL; }
     STDMETHODIMP get_Parent(IDispatch** pp) noexcept override { if (pp) *pp = nullptr; return E_NOTIMPL; }
     STDMETHODIMP get_Container(IDispatch** pp) noexcept override { if (pp) *pp = nullptr; return E_NOTIMPL; }
-    STDMETHODIMP get_Document(IDispatch** pp) noexcept override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    STDMETHODIMP get_Document(IDispatch** pp) noexcept override {
+        if (!pp) return E_POINTER;
+        // Win11 SHOpenFolderAndSelectItems calls IWebBrowserApp::get_Document()
+        // then IServiceProvider::QueryService(IID_IFolderView, IID_IShellView) -> SelectItem.
+        *pp = static_cast<IDispatch*>(static_cast<IWebBrowserApp*>(this));
+        AddRef();
+        return S_OK;
+    }
     STDMETHODIMP get_TopLevelContainer(VARIANT_BOOL* p) noexcept override { if (p) *p = VARIANT_TRUE; return S_OK; }
     STDMETHODIMP get_Type(BSTR* p) noexcept override { if (p) *p = nullptr; return E_NOTIMPL; }
     STDMETHODIMP get_Left(long* p) noexcept override { if (p) *p = 0; return S_OK; }
@@ -761,8 +807,11 @@ public:
     STDMETHODIMP GetProperty(BSTR, VARIANT*) noexcept override { return E_NOTIMPL; }
     STDMETHODIMP get_Name(BSTR* p) noexcept override { if (p) *p = nullptr; return E_NOTIMPL; }
     STDMETHODIMP get_HWND(SHANDLE_PTR* p) noexcept override {
-        if (p) *p = reinterpret_cast<SHANDLE_PTR>(dummy_hwnd_);
-        return S_OK;
+        if (!p) return E_POINTER;
+        *p = 0;
+        // Returning E_FAIL skips ShowWindow/SetForegroundWindow on our hidden message-only stub
+        // HWND; the real FileExplorerWindow activates itself when dispatched on the Host UI thread.
+        return E_FAIL;
     }
     STDMETHODIMP get_FullName(BSTR* p) noexcept override { if (p) *p = nullptr; return E_NOTIMPL; }
     STDMETHODIMP get_Path(BSTR* p) noexcept override { if (p) *p = nullptr; return E_NOTIMPL; }
@@ -789,6 +838,11 @@ public:
         }
         if (IsEqualGuidInline(guidService, kIidIFolderView) ||
             IsEqualGuidInline(guidService, kIidIShellView)) {
+            if (!IsEqualGuidInline(riid, kIidIUnknown) &&
+                !IsEqualGuidInline(riid, kIidIOleWindow) &&
+                !IsEqualGuidInline(riid, kIidIShellView)) {
+                return E_NOINTERFACE;
+            }
             auto* view = new (std::nothrow) MediumShellViewStub(session_);
             if (!view) return E_OUTOFMEMORY;
             const HRESULT hr = view->QueryInterface(riid, ppv);
@@ -1020,6 +1074,7 @@ public:
         std::wstring folder_path;
         try {
             folder_path = ConvertPidlToPathDynamic(*api_, folder_pidl);
+            const bool had_explicit_pidl = !folder_path.empty();
             if (folder_path.empty() && swClass == SWC_DESKTOP) {
                 if (folder_pidl) {
                     api_->co_free(folder_pidl);
@@ -1041,6 +1096,7 @@ public:
             session->api = api_;
             session->folder_pidl = folder_pidl;
             session->folder_path = std::move(folder_path);
+            session->allow_dispatch = had_explicit_pidl;
             folder_pidl = nullptr;
 
             if ((swfwOptions & SWFO_NEEDDISPATCH) != 0 && ppdispOut) {
@@ -1050,6 +1106,7 @@ public:
                 return S_OK;
             }
 
+            session->allow_dispatch = true;
             session->Flush();
             return S_OK;
         } catch (...) {

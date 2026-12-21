@@ -1734,7 +1734,8 @@ void ShellHostApp::HandleExternalCommandLine(std::wstring_view raw_command_line)
     bool next_is_root_target = false;
     bool saw_internal_dash_switch = false;
     bool force_native_explorer_passthrough = false;
-    std::wstring select_target_path;
+    bool has_unquoted_split_tail = false;
+    std::vector<std::wstring> select_target_paths;
     std::wstring folder_target_path;
 
     for (int i = 1; i < argc; ++i) {
@@ -1770,7 +1771,10 @@ void ShellHostApp::HandleExternalCommandLine(std::wstring_view raw_command_line)
         }
 
         if (next_is_select_target) {
-            select_target_path = TrimWideQuotesAndSpaces(arg);
+            std::wstring target = TrimWideQuotesAndSpaces(arg);
+            if (!target.empty()) {
+                select_target_paths.push_back(std::move(target));
+            }
             next_is_select_target = false;
             continue;
         }
@@ -1837,7 +1841,10 @@ void ShellHostApp::HandleExternalCommandLine(std::wstring_view raw_command_line)
                 cleaned.remove_prefix(1);
             }
             if (!cleaned.empty()) {
-                select_target_path = TrimWideQuotesAndSpaces(cleaned);
+                std::wstring target = TrimWideQuotesAndSpaces(cleaned);
+                if (!target.empty()) {
+                    select_target_paths.push_back(std::move(target));
+                }
             } else {
                 next_is_select_target = true;
             }
@@ -1856,8 +1863,13 @@ void ShellHostApp::HandleExternalCommandLine(std::wstring_view raw_command_line)
             continue;
         }
 
-        if (!cleaned.empty() && folder_target_path.empty()) {
-            folder_target_path = TrimWideQuotesAndSpaces(cleaned);
+        if (!cleaned.empty()) {
+            if (!select_target_paths.empty()) {
+                has_unquoted_split_tail = true;
+            }
+            if (folder_target_path.empty()) {
+                folder_target_path = TrimWideQuotesAndSpaces(cleaned);
+            }
         }
     }
 
@@ -1868,22 +1880,63 @@ void ShellHostApp::HandleExternalCommandLine(std::wstring_view raw_command_line)
         return;
     }
 
-    if (!select_target_path.empty()) {
-        while (select_target_path.size() > 3 &&
-               (select_target_path.back() == L'\\' || select_target_path.back() == L'/')) {
-            select_target_path.pop_back();
+    if (!select_target_paths.empty()) {
+        // Recover unquoted "/select,C:\My Folder\file.ext" paths split by CommandLineToArgvW.
+        // Guarded by has_unquoted_split_tail and local-path check so normal quoted /select,
+        // SHOpenFolderAndSelectItems, multi-select, and UNC shares do zero UI-thread disk I/O.
+        if (has_unquoted_split_tail &&
+            select_target_paths.size() == 1 &&
+            !select_target_paths.front().starts_with(L"\\\\") &&
+            ::GetFileAttributesW(select_target_paths.front().c_str()) == INVALID_FILE_ATTRIBUTES) {
+            std::wstring lower_cmd(raw_command_line);
+            for (wchar_t& ch : lower_cmd) {
+                ch = static_cast<wchar_t>(::towlower(ch));
+            }
+            const size_t sel_pos = lower_cmd.find(L"/select");
+            if (sel_pos != std::wstring::npos) {
+                size_t cur = sel_pos + 7;
+                while (cur < raw_command_line.size() &&
+                       (raw_command_line[cur] == L',' || raw_command_line[cur] == L' ' ||
+                        raw_command_line[cur] == L'=')) {
+                    ++cur;
+                }
+                if (cur < raw_command_line.size() && raw_command_line[cur] != L'"') {
+                    size_t end = raw_command_line.find(L" /", cur);
+                    if (end == std::wstring_view::npos) {
+                        end = raw_command_line.size();
+                    }
+                    std::wstring candidate = TrimWideQuotesAndSpaces(
+                        raw_command_line.substr(cur, end - cur));
+                    if (candidate.size() > select_target_paths.front().size() &&
+                        ::GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        select_target_paths.front() = std::move(candidate);
+                    }
+                }
+            }
         }
-        if (IsAllowedNavigationTargetPath(select_target_path) &&
-            !IsExternalExplorerOnlyTarget(select_target_path)) {
-            std::filesystem::path target_fs(select_target_path);
+
+        std::vector<std::wstring> allowed_selects;
+        allowed_selects.reserve(select_target_paths.size());
+        for (auto& sel : select_target_paths) {
+            while (sel.size() > 3 && (sel.back() == L'\\' || sel.back() == L'/')) {
+                sel.pop_back();
+            }
+            if (!sel.empty() &&
+                IsAllowedNavigationTargetPath(sel) &&
+                !IsExternalExplorerOnlyTarget(sel)) {
+                allowed_selects.push_back(std::move(sel));
+            }
+        }
+        if (!allowed_selects.empty()) {
+            std::filesystem::path target_fs(allowed_selects.front());
             std::wstring parent_dir = target_fs.parent_path().wstring();
             if (parent_dir.empty()) {
-                parent_dir = select_target_path;
+                parent_dir = allowed_selects.front();
             }
 
             events::RequestNavigateAndSelectEvent ev{};
             ev.folderOrVirtualPath = std::move(parent_dir);
-            ev.selectItemPaths.push_back(std::move(select_target_path));
+            ev.selectItemPaths = std::move(allowed_selects);
             ev.forceNewWindow = false;
             ev.openInNewTab = true;
             event_bus_.PostToMainThread(std::move(ev));
