@@ -45,6 +45,8 @@ param(
 
     [switch]$ElevatedRollbackOnly,
 
+    [switch]$PostStageOnly,
+
     [switch]$Yes
 )
 
@@ -103,6 +105,7 @@ if ([Environment]::Is64BitOperatingSystem -and (-not [Environment]::Is64BitProce
     }
     if ($ElevatedStageOnly) { $relaunchArgs += "-ElevatedStageOnly" }
     if ($ElevatedRollbackOnly) { $relaunchArgs += "-ElevatedRollbackOnly" }
+    if ($PostStageOnly) { $relaunchArgs += "-PostStageOnly" }
     if ($Yes) { $relaunchArgs += "-Yes" }
 
     & $sysnativePs @relaunchArgs
@@ -400,6 +403,14 @@ public static class LiteShellDeployWin32 {
             }
         }
         return false;
+    }
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+
+    public static bool ScheduleDeleteOnReboot(string path) {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        const uint MOVEFILE_DELAY_UNTIL_REBOOT = 0x00000004;
+        return MoveFileExW(path, null, MOVEFILE_DELAY_UNTIL_REBOOT);
     }
 }
 "@
@@ -1888,7 +1899,9 @@ function Deploy-And-SignBinaries {
         [Parameter(Mandatory = $true)]
         [string]$ArchLabel,
         [bool]$SuppressAutoRestartShell = $true,
-        [int]$SessionId = -1
+        [int]$SessionId = -1,
+        [string]$SetupSourcePath = "",
+        [string]$DeployScriptSourcePath = ""
     )
 
     Write-Host ""
@@ -1900,6 +1913,23 @@ function Deploy-And-SignBinaries {
         New-Item -ItemType Directory -Path $TargetDeployDir -Force | Out-Null
     }
 
+    # Best-effort cleanup of stale artifacts from interrupted prior deployments
+    $currentScriptFull = [System.IO.Path]::GetFullPath($PSCommandPath)
+    $sourcePayloadFull = if ([string]::IsNullOrWhiteSpace($SourcePayloadDir)) { "" } else { [System.IO.Path]::GetFullPath($SourcePayloadDir) }
+    foreach ($stalePattern in @(".staging_*", ".rollback_*", ".update_stage_*", "LiteShell.Setup.exe.old_*")) {
+        foreach ($staleItem in @(Get-ChildItem -LiteralPath $TargetDeployDir -Filter $stalePattern -Force -ErrorAction SilentlyContinue)) {
+            $stalePrefix = $staleItem.FullName.TrimEnd('\') + '\'
+            if ($currentScriptFull.StartsWith($stalePrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
+                (-not [string]::IsNullOrWhiteSpace($sourcePayloadFull) -and $sourcePayloadFull.StartsWith($stalePrefix, [System.StringComparison]::OrdinalIgnoreCase))) {
+                continue
+            }
+            try {
+                Remove-Item -LiteralPath $staleItem.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            } catch {
+            }
+        }
+    }
+
     $hostSrc = Join-Path $SourcePayloadDir "LiteShell.Host.exe"
     $watchdogSrc = Join-Path $SourcePayloadDir "LiteShell.Watchdog.exe"
     $workerSrc = Join-Path $SourcePayloadDir "LiteShell.Worker.exe"
@@ -1908,7 +1938,12 @@ function Deploy-And-SignBinaries {
     $watchdogDst = Join-Path $TargetDeployDir "LiteShell.Watchdog.exe"
     $workerDst = Join-Path $TargetDeployDir "LiteShell.Worker.exe"
     $uninstallDst = Join-Path $TargetDeployDir "Uninstall.ps1"
+    $setupDst = Join-Path $TargetDeployDir "LiteShell.Setup.exe"
+    $deployDst = Join-Path $TargetDeployDir "Deploy.ps1"
     $staleRestoreDst = Join-Path $TargetDeployDir "Restore-Explorer.ps1"
+
+    $hasSetupSrc = (-not [string]::IsNullOrWhiteSpace($SetupSourcePath)) -and (Test-Path -LiteralPath $SetupSourcePath -PathType Leaf)
+    $hasDeploySrc = (-not [string]::IsNullOrWhiteSpace($DeployScriptSourcePath)) -and (Test-Path -LiteralPath $DeployScriptSourcePath -PathType Leaf)
 
     # Phase 1: Stage & Authenticode-sign inside a temporary subfolder BEFORE stopping any running
     # LiteShell instance or modifying live binaries, so copy/signing failures leave the desktop intact.
@@ -1926,22 +1961,36 @@ function Deploy-And-SignBinaries {
     $watchdogStaged = Join-Path $stagingDir "LiteShell.Watchdog.exe"
     $workerStaged = Join-Path $stagingDir "LiteShell.Worker.exe"
     $uninstallStaged = Join-Path $stagingDir "Uninstall.ps1"
+    $setupStaged = Join-Path $stagingDir "LiteShell.Setup.exe"
+    $deployStaged = Join-Path $stagingDir "Deploy.ps1"
 
     try {
         Copy-FileWithRetry -Source $hostSrc -Destination $hostStaged
         Copy-FileWithRetry -Source $watchdogSrc -Destination $watchdogStaged
         Copy-FileWithRetry -Source $workerSrc -Destination $workerStaged
         Copy-FileWithRetry -Source $UninstallSourcePath -Destination $uninstallStaged
+        if ($hasSetupSrc) {
+            Copy-FileWithRetry -Source $SetupSourcePath -Destination $setupStaged
+        }
+        if ($hasDeploySrc) {
+            Copy-FileWithRetry -Source $DeployScriptSourcePath -Destination $deployStaged
+        }
 
         # Clear Mark-of-the-Web (Zone.Identifier) inherited from browser-downloaded ZIP archives
         # before Authenticode signing and Winlogon\Shell registration.
-        foreach ($stagedFile in @($hostStaged, $watchdogStaged, $workerStaged, $uninstallStaged)) {
+        $filesToUnblock = @($hostStaged, $watchdogStaged, $workerStaged, $uninstallStaged)
+        if ($hasSetupSrc) { $filesToUnblock += $setupStaged }
+        if ($hasDeploySrc) { $filesToUnblock += $deployStaged }
+        foreach ($stagedFile in $filesToUnblock) {
             try {
                 Unblock-File -LiteralPath $stagedFile -ErrorAction SilentlyContinue
             } catch {
             }
         }
 
+        # Only Authenticode-sign core runtime executables (Host/Watchdog/Worker).
+        # Intentionally do NOT sign LiteShell.Setup.exe (uiAccess="false") or Deploy.ps1 with the
+        # local UIAccess root cert so Setup.exe can never be abused as a signed proxy binary.
         if ($SignForUIAccess) {
             $cert = Ensure-UIAccessCodeSigningCert
             foreach ($bin in @($hostStaged, $watchdogStaged, $workerStaged)) {
@@ -1967,7 +2016,7 @@ function Deploy-And-SignBinaries {
 
         $backedUpFiles = @()
         New-Item -ItemType Directory -Path $rollbackDir -Force | Out-Null
-        foreach ($liveFile in @($hostDst, $watchdogDst, $workerDst, $uninstallDst)) {
+        foreach ($liveFile in @($hostDst, $watchdogDst, $workerDst, $uninstallDst, $deployDst)) {
             if (Test-Path -LiteralPath $liveFile -PathType Leaf) {
                 $backupTarget = Join-Path $rollbackDir (Split-Path -Leaf $liveFile)
                 Copy-FileWithRetry -Source $liveFile -Destination $backupTarget
@@ -1975,13 +2024,47 @@ function Deploy-And-SignBinaries {
             }
         }
 
+        $setupRenamedAside = ""
         try {
             Copy-FileWithRetry -Source $hostStaged -Destination $hostDst
             Copy-FileWithRetry -Source $watchdogStaged -Destination $watchdogDst
             Copy-FileWithRetry -Source $workerStaged -Destination $workerDst
             Copy-FileWithRetry -Source $uninstallStaged -Destination $uninstallDst
+            if ($hasDeploySrc) {
+                Copy-FileWithRetry -Source $deployStaged -Destination $deployDst
+            }
+            if ($hasSetupSrc) {
+                # Rename-aside pattern: during hot-update, LiteShell.Setup.exe is actively executing,
+                # so Windows rejects in-place overwrite with ERROR_SHARING_VIOLATION, while NTFS
+                # permits renaming the running image before placing the upgraded binary.
+                if (Test-Path -LiteralPath $setupDst -PathType Leaf) {
+                    $setupOldPath = Join-Path $TargetDeployDir ("LiteShell.Setup.exe.old_" + $PID)
+                    if (Test-Path -LiteralPath $setupOldPath) {
+                        Remove-Item -LiteralPath $setupOldPath -Force -ErrorAction SilentlyContinue
+                    }
+                    Move-Item -LiteralPath $setupDst -Destination $setupOldPath -Force
+                    $setupRenamedAside = $setupOldPath
+                }
+                Copy-FileWithRetry -Source $setupStaged -Destination $setupDst
+                if (-not [string]::IsNullOrWhiteSpace($setupRenamedAside) -and (Test-Path -LiteralPath $setupRenamedAside)) {
+                    try {
+                        Remove-Item -LiteralPath $setupRenamedAside -Force -ErrorAction Stop
+                    } catch {
+                        [void][LiteShellDeployWin32]::ScheduleDeleteOnReboot($setupRenamedAside)
+                    }
+                }
+            }
         } catch {
             Write-Warning "[Deploy] Failed to swap staged binaries into '$TargetDeployDir'; restoring previous binaries..."
+            if (-not [string]::IsNullOrWhiteSpace($setupRenamedAside) -and (Test-Path -LiteralPath $setupRenamedAside)) {
+                try {
+                    if (Test-Path -LiteralPath $setupDst) {
+                        Remove-Item -LiteralPath $setupDst -Force -ErrorAction SilentlyContinue
+                    }
+                    Move-Item -LiteralPath $setupRenamedAside -Destination $setupDst -Force -ErrorAction SilentlyContinue
+                } catch {
+                }
+            }
             foreach ($entry in $backedUpFiles) {
                 try {
                     Copy-FileWithRetry -Source $entry.Backup -Destination $entry.Live
@@ -2314,10 +2397,28 @@ try {
     $explicitPayloadDir = (-not [string]::IsNullOrWhiteSpace($PayloadDir))
     $isRepoScriptsDir = Test-Path -LiteralPath (Join-Path $PSScriptRoot "..\CMakeLists.txt") -PathType Leaf
 
+    # Security Guard: When Deploy.ps1 is located inside an installed directory (co-located
+    # LiteShell.Host.exe without a release payload\ folder), only allow -PostStageOnly or
+    # -ElevatedRollbackOnly (handled above). Never allow arbitrary -PayloadDir elevation/signing.
+    $isInstalledDeployDir = (-not $isRepoScriptsDir) -and
+        (Test-Path -LiteralPath (Join-Path $PSScriptRoot "LiteShell.Host.exe") -PathType Leaf) -and
+        (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot "payload") -PathType Container))
+    if ($isInstalledDeployDir -and (-not $PostStageOnly)) {
+        throw "Installed Deploy.ps1 only supports -PostStageOnly or -ElevatedRollbackOnly. Refusing arbitrary payload deployment from an installed directory."
+    }
+    if ($isInstalledDeployDir -and $PostStageOnly) {
+        $DeployDir = $PSScriptRoot
+    }
+
+    $uiLang = Get-DeployUiLanguage
+    $setupPayloadExe = ""
+    $useUIAccess = (-not $NoUIAccess)
+    $suppressAutoRestart = (-not $NoRegisterWinlogon)
+
+    if (-not $PostStageOnly) {
     # -------------------------------------------------------------------------
     # Defense 2: Must-Extract-First Guard & Payload Resolution
     # -------------------------------------------------------------------------
-    $uiLang = Get-DeployUiLanguage
     if (-not $explicitPayloadDir) {
         if ((Test-IsTemporaryArchivePreviewPath -CandidatePath $PSScriptRoot) -or
             (Test-IsTemporaryArchivePreviewPath -CandidatePath $PSCommandPath)) {
@@ -2377,6 +2478,19 @@ try {
     $uninstallPayloadPs1 = Join-Path $PayloadDir "Uninstall.ps1"
     $cfgDefaultsDir = Join-Path $PayloadDir "resources\config_defaults"
     $cfgDefaultMain = Join-Path $cfgDefaultsDir "config.toml"
+
+    # Locate co-packaged LiteShell.Setup.exe (lives at package root next to Deploy.ps1)
+    $setupCandidates = @(
+        (Join-Path (Split-Path -Parent $PayloadDir) "LiteShell.Setup.exe"),
+        (Join-Path $PSScriptRoot "LiteShell.Setup.exe"),
+        (Join-Path $PayloadDir "LiteShell.Setup.exe")
+    )
+    foreach ($cand in $setupCandidates) {
+        if ((-not [string]::IsNullOrWhiteSpace($cand)) -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
+            $setupPayloadExe = [System.IO.Path]::GetFullPath($cand)
+            break
+        }
+    }
 
     foreach ($requiredBin in @($hostPayloadExe, $watchdogPayloadExe, $workerPayloadExe)) {
         if (-not (Test-Path -LiteralPath $requiredBin -PathType Leaf)) {
@@ -2441,9 +2555,6 @@ try {
         }
     }
 
-    $useUIAccess = (-not $NoUIAccess)
-    $suppressAutoRestart = (-not $NoRegisterWinlogon)
-
     # -------------------------------------------------------------------------
     # Elevated Child Stage Mode (-ElevatedStageOnly)
     # -------------------------------------------------------------------------
@@ -2458,8 +2569,18 @@ try {
             -SignForUIAccess $useUIAccess `
             -ArchLabel $nativeOsArch `
             -SuppressAutoRestartShell $suppressAutoRestart `
-            -SessionId $TargetSessionId
+            -SessionId $TargetSessionId `
+            -SetupSourcePath $setupPayloadExe `
+            -DeployScriptSourcePath $PSCommandPath
         exit 0
+    }
+    } else {
+        # -PostStageOnly: Binaries were already verified, staged, and signed by elevated
+        # LiteShell.Setup.exe. Verify installed targets exist before Medium-IL activation.
+        if ((-not (Test-Path -LiteralPath (Join-Path $DeployDir "LiteShell.Host.exe") -PathType Leaf)) -or
+            (-not (Test-Path -LiteralPath (Join-Path $DeployDir "LiteShell.Watchdog.exe") -PathType Leaf))) {
+            throw "PostStageOnly failed: LiteShell binaries not found in '$DeployDir'."
+        }
     }
 
     # -------------------------------------------------------------------------
@@ -2483,8 +2604,14 @@ try {
         $InteractiveUserSid = $sessionAccount.UserSid
     }
 
-    $isLiteShellActive = Test-IsLiteShellActiveInSession -SessionId $targetSessionId
-    $isCrossShellSwitch = (-not $isLiteShellActive)
+    if ($PostStageOnly) {
+        # Elevated hot-update staging already stopped the previous LiteShell instance before swapping binaries.
+        $isLiteShellActive = $true
+        $isCrossShellSwitch = $false
+    } else {
+        $isLiteShellActive = Test-IsLiteShellActiveInSession -SessionId $targetSessionId
+        $isCrossShellSwitch = (-not $isLiteShellActive)
+    }
     $uiLang = Get-DeployUiLanguage
 
     if ($isCrossShellSwitch -and $NoRegisterWinlogon) {
@@ -2518,6 +2645,9 @@ try {
     }
 
     $didModifyMachineRegistry = $false
+    if ($PostStageOnly) {
+        $didModifyMachineRegistry = $suppressAutoRestart
+    } else {
     $isAdminNow = Test-IsAdministrator
     $needsElevationForStage = $useUIAccess -or $suppressAutoRestart
     if ((-not $isAdminNow) -and (-not $needsElevationForStage)) {
@@ -2548,6 +2678,7 @@ try {
         }
         if ($NoUIAccess) { $argList += "-NoUIAccess" }
         if ($NoRegisterWinlogon) { $argList += "-NoRegisterWinlogon" }
+        if ($Yes) { $argList += "-Yes" }
 
         $elevatedProc = $null
         try {
@@ -2570,8 +2701,11 @@ try {
             -SignForUIAccess $useUIAccess `
             -ArchLabel $nativeOsArch `
             -SuppressAutoRestartShell $suppressAutoRestart `
-            -SessionId $targetSessionId
+            -SessionId $targetSessionId `
+            -SetupSourcePath $setupPayloadExe `
+            -DeployScriptSourcePath $PSCommandPath
         $didModifyMachineRegistry = $suppressAutoRestart -and $isAdminNow
+    }
     }
 
     # -------------------------------------------------------------------------
@@ -2750,8 +2884,10 @@ try {
             Write-Host $_.ScriptStackTrace -ForegroundColor DarkRed
         }
         Write-Host "======================================================================" -ForegroundColor Red
-        Write-Host "Closing elevated helper window in 5 seconds..." -ForegroundColor Yellow
-        Start-Sleep -Seconds 5
+        if (-not $Yes) {
+            Write-Host "Closing elevated helper window in 5 seconds..." -ForegroundColor Yellow
+            Start-Sleep -Seconds 5
+        }
         exit 1
     }
 

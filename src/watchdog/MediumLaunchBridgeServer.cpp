@@ -714,7 +714,7 @@ void ExecuteLaunchPayload(
                     nullptr,
                     nullptr,
                     FALSE,
-                    CREATE_DEFAULT_ERROR_MODE,
+                    CREATE_DEFAULT_ERROR_MODE | (hdr.show_cmd == SW_HIDE ? CREATE_NO_WINDOW : 0),
                     nullptr,
                     cwd,
                     &si,

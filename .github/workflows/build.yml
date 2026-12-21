@@ -138,13 +138,38 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Verify Release ZIP Archives & Generate SHA256SUMS
+      - name: Verify Release ZIP Archives, Generate SHA256SUMS & Sign Manifest
+        env:
+          LITESHELL_RELEASE_SIGNING_KEY: ${{ secrets.LITESHELL_RELEASE_SIGNING_KEY }}
         run: |
           ls -lh release-assets/LiteShell-win-*.zip
           test -f release-assets/LiteShell-win-x64.zip
           test -f release-assets/LiteShell-win-arm64.zip
-          (cd release-assets && sha256sum LiteShell-win-x64.zip LiteShell-win-arm64.zip > SHA256SUMS.txt)
+          VERSION="${GITHUB_REF_NAME#v}"
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Invalid release tag version: ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+          {
+            echo "# version: ${VERSION}"
+            (cd release-assets && sha256sum LiteShell-win-x64.zip LiteShell-win-arm64.zip)
+          } > release-assets/SHA256SUMS.txt
           cat release-assets/SHA256SUMS.txt
+          if [ -z "${LITESHELL_RELEASE_SIGNING_KEY}" ]; then
+            echo "Missing required secret LITESHELL_RELEASE_SIGNING_KEY" >&2
+            exit 1
+          fi
+          umask 077
+          trap 'rm -f /tmp/liteshell-release-signing.pem' EXIT
+          printf '%s\n' "${LITESHELL_RELEASE_SIGNING_KEY}" > /tmp/liteshell-release-signing.pem
+          openssl dgst -sha256 \
+            -sigopt rsa_padding_mode:pss \
+            -sigopt rsa_pss_saltlen:digest \
+            -sign /tmp/liteshell-release-signing.pem \
+            -out release-assets/SHA256SUMS.txt.sig \
+            release-assets/SHA256SUMS.txt
+          test -s release-assets/SHA256SUMS.txt.sig
+          ls -lh release-assets/SHA256SUMS.txt.sig
 
       - name: Publish Release
         uses: softprops/action-gh-release@v2
@@ -152,4 +177,5 @@ jobs:
           files: |
             release-assets/LiteShell-win-*.zip
             release-assets/SHA256SUMS.txt
+            release-assets/SHA256SUMS.txt.sig
           generate_release_notes: true

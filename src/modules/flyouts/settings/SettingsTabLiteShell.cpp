@@ -839,8 +839,8 @@ void SettingsDialogWindow::SettingsRootWidget::BuildLiteShellTab(const core::App
                 r.height_dip = kCardRowTallHeightDip + 6.0f;
                 r.progress_ratio = 1.0f;
                 r.subtitle = std::wstring(TrZhEn(
-                    L"正在校验并解压更新包...",
-                    L"Verifying and extracting package..."));
+                    L"正在校验更新包签名...",
+                    L"Verifying update package signature..."));
 
                 InlineActionBtn cancel_btn{};
                 cancel_btn.label = std::wstring(Tr(StringId::RunDialogCancel));

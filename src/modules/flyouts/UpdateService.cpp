@@ -1,9 +1,9 @@
 #include "UpdateService.h"
 
-#include "os/system/ProcessLauncher.h"
+#include "common/MediumLaunchBridgeProtocol.h"
+#include "common/UpdateSignatureVerifier.h"
 #include "os/system/FileSystemUtils.h"
 
-#include <bcrypt.h>
 #include <shlobj.h>
 #include <winhttp.h>
 
@@ -13,7 +13,6 @@
 #include <fstream>
 #include <optional>
 #include <thread>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -28,75 +27,7 @@ namespace {
 inline constexpr std::wstring_view kGithubApiLatestUrl =
     L"https://api.github.com/repos/Freshman-Yang/LiteShell/releases/latest";
 
-inline constexpr uint64_t kMaxApiResponseBytes = 1024ULL * 1024ULL;       // 1 MB
-inline constexpr uint64_t kMaxChecksumResponseBytes = 64ULL * 1024ULL;    // 64 KB
-inline constexpr uint64_t kMaxPackageDownloadBytes = 256ULL * 1024ULL * 1024ULL; // 256 MB
-
-struct SemVer {
-    uint32_t major{0};
-    uint32_t minor{0};
-    uint32_t patch{0};
-
-    [[nodiscard]] bool operator>(const SemVer& rhs) const noexcept {
-        return std::tie(major, minor, patch) > std::tie(rhs.major, rhs.minor, rhs.patch);
-    }
-};
-
-[[nodiscard]] std::optional<SemVer> ParseSemVer(std::string_view raw) noexcept {
-    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) {
-        raw.remove_prefix(1);
-    }
-    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' || raw.back() == '\n')) {
-        raw.remove_suffix(1);
-    }
-    if (!raw.empty() && (raw.front() == 'v' || raw.front() == 'V')) {
-        raw.remove_prefix(1);
-    }
-    if (raw.empty()) {
-        return std::nullopt;
-    }
-
-    std::array<uint32_t, 3> parts{0, 0, 0};
-    size_t part_idx = 0;
-    size_t pos = 0;
-    while (pos < raw.size() && part_idx < 3) {
-        if (!std::isdigit(static_cast<unsigned char>(raw[pos]))) {
-            return std::nullopt;
-        }
-        uint64_t val = 0;
-        while (pos < raw.size() && std::isdigit(static_cast<unsigned char>(raw[pos]))) {
-            val = val * 10 + static_cast<uint64_t>(raw[pos] - '0');
-            if (val > 999999ULL) {
-                return std::nullopt;
-            }
-            ++pos;
-        }
-        parts[part_idx++] = static_cast<uint32_t>(val);
-        if (pos == raw.size()) {
-            break;
-        }
-        if (raw[pos] == '.') {
-            ++pos;
-            if (pos == raw.size()) {
-                return std::nullopt;
-            }
-        } else {
-            return std::nullopt;
-        }
-    }
-    if (pos != raw.size() || part_idx < 2) {
-        return std::nullopt;
-    }
-    return SemVer{parts[0], parts[1], parts[2]};
-}
-
-[[nodiscard]] std::string NormalizeVersionString(std::string_view raw) {
-    const auto parsed = ParseSemVer(raw);
-    if (!parsed.has_value()) {
-        return {};
-    }
-    return std::format("{}.{}.{}", parsed->major, parsed->minor, parsed->patch);
-}
+inline constexpr uint64_t kMaxApiResponseBytes = 1024ULL * 1024ULL; // 1 MB
 
 [[nodiscard]] std::wstring Utf8ToWide(std::string_view utf8) {
     if (utf8.empty()) {
@@ -1048,114 +979,18 @@ private:
 }
 
 // ============================================================================
-// SHA-256 Verification & File / Archive Helpers
+// SHA-256 Verification & File Helpers
 // ============================================================================
 
-[[nodiscard]] std::string ParseExpectedSha256ForAsset(
-    std::string_view sums_text,
-    std::string_view asset_name) {
-    const std::string target_lower = WideToLowerAscii(asset_name);
-    size_t pos = 0;
-    while (pos < sums_text.size()) {
-        size_t eol = sums_text.find('\n', pos);
-        if (eol == std::string_view::npos) {
-            eol = sums_text.size();
-        }
-        std::string_view line = sums_text.substr(pos, eol - pos);
-        pos = (eol < sums_text.size()) ? (eol + 1) : sums_text.size();
-
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
-            line.remove_suffix(1);
-        }
-        if (line.size() < 66) {
-            continue;
-        }
-        const std::string_view hex = line.substr(0, 64);
-        bool valid_hex = true;
-        for (char c : hex) {
-            if (!std::isxdigit(static_cast<unsigned char>(c))) {
-                valid_hex = false;
-                break;
-            }
-        }
-        if (!valid_hex) {
-            continue;
-        }
-        std::string_view rest = line.substr(64);
-        while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t' || rest.front() == '*')) {
-            rest.remove_prefix(1);
-        }
-        // Handle optional path prefix like "./LiteShell-win-arm64.zip"
-        if (const size_t slash = rest.find_last_of("/\\"); slash != std::string_view::npos) {
-            rest = rest.substr(slash + 1);
-        }
-        if (WideToLowerAscii(rest) == target_lower) {
-            return WideToLowerAscii(hex);
-        }
-    }
-    return {};
-}
-
 [[nodiscard]] std::string ComputeFileSha256Hex(const std::filesystem::path& file_path) {
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    auto cleanup = [&]() noexcept {
-        if (hash != nullptr) ::BCryptDestroyHash(hash);
-        if (alg != nullptr) ::BCryptCloseAlgorithmProvider(alg, 0);
-    };
-
-    if (!BCRYPT_SUCCESS(::BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0))) {
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    uint64_t file_size = 0;
+    if (!update_security::SafeOpenRegularFileNoReparse(
+            file_path.c_str(), update_security::kMaxUpdateZipBytes, hFile, file_size)) {
         return {};
     }
-    DWORD hash_len = 0;
-    DWORD cb_res = 0;
-    if (!BCRYPT_SUCCESS(::BCryptGetProperty(
-            alg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hash_len), sizeof(hash_len), &cb_res, 0)) ||
-        hash_len != 32) {
-        cleanup();
-        return {};
-    }
-    if (!BCRYPT_SUCCESS(::BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0))) {
-        cleanup();
-        return {};
-    }
-
-    std::ifstream in(file_path, std::ios::binary);
-    if (!in.is_open()) {
-        cleanup();
-        return {};
-    }
-    std::array<char, 65536> buf{};
-    while (in.good()) {
-        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-        const std::streamsize got = in.gcount();
-        if (got > 0) {
-            if (!BCRYPT_SUCCESS(::BCryptHashData(
-                    hash, reinterpret_cast<PUCHAR>(buf.data()), static_cast<ULONG>(got), 0))) {
-                cleanup();
-                return {};
-            }
-        }
-    }
-    if (in.bad()) {
-        cleanup();
-        return {};
-    }
-
-    std::array<uint8_t, 32> digest{};
-    if (!BCRYPT_SUCCESS(::BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0))) {
-        cleanup();
-        return {};
-    }
-    cleanup();
-
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string hex;
-    hex.reserve(64);
-    for (uint8_t b : digest) {
-        hex.push_back(kHex[b >> 4]);
-        hex.push_back(kHex[b & 0x0F]);
-    }
+    std::string hex = update_security::ComputeFileHandleSha256Hex(hFile, update_security::kMaxUpdateZipBytes);
+    ::CloseHandle(hFile);
     return hex;
 }
 
@@ -1179,110 +1014,95 @@ private:
     return base / L"LiteShell" / L"updates";
 }
 
-[[nodiscard]] bool VerifyExtractedPackageDir(
-    const std::filesystem::path& extract_dir,
-    std::filesystem::path& out_deploy_script) {
+[[nodiscard]] bool WriteBytesAtomically(
+    const std::filesystem::path& target_path,
+    std::string_view data) {
     std::error_code ec;
-    const auto check_root = [&](const std::filesystem::path& root) -> bool {
-        const auto deploy = root / L"Deploy.ps1";
-        const auto host_exe = root / L"payload" / L"LiteShell.Host.exe";
-        const auto watchdog_exe = root / L"payload" / L"LiteShell.Watchdog.exe";
-        if (std::filesystem::is_regular_file(deploy, ec) &&
-            std::filesystem::is_regular_file(host_exe, ec) &&
-            std::filesystem::is_regular_file(watchdog_exe, ec)) {
-            out_deploy_script = deploy;
-            return true;
+    const std::filesystem::path part_path = target_path.wstring() + L".part";
+    std::filesystem::remove(part_path, ec);
+    {
+        std::ofstream out(part_path, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            return false;
         }
+        out.write(data.data(), static_cast<std::streamsize>(data.size()));
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            std::filesystem::remove(part_path, ec);
+            return false;
+        }
+    }
+    ec.clear();
+    std::filesystem::remove(target_path, ec);
+    ec.clear();
+    std::filesystem::rename(part_path, target_path, ec);
+    if (ec) {
+        std::filesystem::remove(part_path, ec);
         return false;
-    };
-
-    if (check_root(extract_dir)) {
-        return true;
     }
-    // Also support archives that contain a single top-level folder (e.g. LiteShell-win-arm64/)
-    for (const auto& entry : std::filesystem::directory_iterator(extract_dir, ec)) {
-        if (entry.is_directory(ec) && check_root(entry.path())) {
-            return true;
-        }
-    }
-    return false;
+    return true;
 }
 
-[[nodiscard]] bool ExtractZipWithSystemTar(
-    const std::filesystem::path& working_dir,
-    std::wstring_view zip_rel_name,
-    std::wstring_view dest_rel_name,
-    const std::atomic<bool>& cancel_flag,
-    const std::atomic<bool>& shutting_down) {
-    wchar_t sys_dir_buf[MAX_PATH]{};
-    const UINT sys_len = ::GetSystemDirectoryW(sys_dir_buf, MAX_PATH);
-    const std::filesystem::path sys_dir =
-        (sys_len > 0 && sys_len < MAX_PATH)
-            ? std::filesystem::path(std::wstring_view(sys_dir_buf, sys_len))
-            : std::filesystem::path(L"C:\\Windows\\System32");
-
-    std::filesystem::path tar_exe = sys_dir / L"tar.exe";
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(tar_exe, ec)) {
-        return false;
-    }
-
-    // Use working_dir + ASCII relative names to avoid ANSI argv path issues in System32\tar.exe.
-    std::wstring cmd = L"\"";
-    cmd += tar_exe.wstring();
-    cmd += L"\" -xf \"";
-    cmd += zip_rel_name;
-    cmd += L"\" -C \"";
-    cmd += dest_rel_name;
-    cmd += L"\"";
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-
-    PROCESS_INFORMATION pi{};
-    if (!::CreateProcessW(
-            tar_exe.c_str(),
-            cmd.data(),
-            nullptr,
-            nullptr,
-            FALSE,
-            CREATE_NO_WINDOW,
-            nullptr,
-            working_dir.c_str(),
-            &si,
-            &pi)) {
-        return false;
-    }
-
-    bool ok = false;
-    const uint64_t deadline_ms = ::GetTickCount64() + 60000ULL;
-    while (true) {
-        if (cancel_flag.load(std::memory_order_acquire) ||
-            shutting_down.load(std::memory_order_acquire)) {
-            ::TerminateProcess(pi.hProcess, 1);
-            ::WaitForSingleObject(pi.hProcess, 3000);
+[[nodiscard]] std::filesystem::path ResolveInstalledSetupExePath() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) {
+            return {};
+        }
+        if (len < buf.size() - 1) {
+            buf.resize(len);
             break;
         }
-        const DWORD wr = ::WaitForSingleObject(pi.hProcess, 150);
-        if (wr == WAIT_OBJECT_0) {
-            DWORD exit_code = 1;
-            if (::GetExitCodeProcess(pi.hProcess, &exit_code) && exit_code == 0) {
-                ok = true;
+        if (buf.size() >= 32768) {
+            return {};
+        }
+        buf.resize(buf.size() * 2, L'\0');
+    }
+    const std::filesystem::path host_dir = std::filesystem::path(buf).parent_path();
+    if (host_dir.empty()) {
+        return {};
+    }
+    const std::filesystem::path setup_exe = host_dir / L"LiteShell.Setup.exe";
+    const DWORD attrs = ::GetFileAttributesW(setup_exe.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        return {};
+    }
+    return setup_exe;
+}
+
+[[nodiscard]] std::wstring QuoteCommandLineArg(std::wstring_view arg) {
+    const bool needs_quotes =
+        arg.empty() || arg.find_first_of(L" \t\n\v\"") != std::wstring_view::npos;
+    if (!needs_quotes) {
+        return std::wstring(arg);
+    }
+    std::wstring out;
+    out.reserve(arg.size() + 4);
+    out.push_back(L'"');
+    size_t backslashes = 0;
+    for (wchar_t ch : arg) {
+        if (ch == L'\\') {
+            ++backslashes;
+        } else if (ch == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            if (backslashes > 0) {
+                out.append(backslashes, L'\\');
+                backslashes = 0;
             }
-            break;
-        }
-        if (::GetTickCount64() >= deadline_ms) {
-            ::TerminateProcess(pi.hProcess, 1);
-            ::WaitForSingleObject(pi.hProcess, 3000);
-            break;
+            out.push_back(ch);
         }
     }
-
-    ::CloseHandle(pi.hThread);
-    ::CloseHandle(pi.hProcess);
-    return ok;
+    if (backslashes > 0) {
+        out.append(backslashes * 2, L'\\');
+    }
+    out.push_back(L'"');
+    return out;
 }
 
 [[nodiscard]] std::string TryWideToAscii(std::wstring_view ws) {
@@ -1326,6 +1146,7 @@ struct UpdateService::SharedState {
         std::string target_version,
         std::string download_url,
         std::string sha256_url,
+        std::string sig_url,
         uint64_t expected_size);
 };
 
@@ -1365,11 +1186,12 @@ void UpdateService::SharedState::RunCheckWorker(
                     state->snapshot.error = err;
                     state->snapshot.download_url.clear();
                     state->snapshot.sha256_url.clear();
+                    state->snapshot.sig_url.clear();
                     state->snapshot.release_notes_zh.clear();
                     state->snapshot.release_notes_en.clear();
                     state->snapshot.release_url.clear();
                     state->snapshot.expected_size = 0;
-                    state->snapshot.deploy_script_path.clear();
+                    state->snapshot.update_package_dir.clear();
                 }
                 snap = state->snapshot;
             }
@@ -1391,7 +1213,7 @@ void UpdateService::SharedState::RunCheckWorker(
             return;
         }
 
-        const std::string latest_norm = NormalizeVersionString(rel.tag_name);
+        const std::string latest_norm = update_security::NormalizeSemVerString(rel.tag_name);
         if (latest_norm.empty()) {
             commit_error(UpdateErrorKind::NetworkFailed);
             return;
@@ -1406,11 +1228,12 @@ void UpdateService::SharedState::RunCheckWorker(
                 state->snapshot.latest_version = latest_norm;
                 state->snapshot.download_url.clear();
                 state->snapshot.sha256_url.clear();
+                state->snapshot.sig_url.clear();
                 state->snapshot.release_notes_zh.clear();
                 state->snapshot.release_notes_en.clear();
                 state->snapshot.release_url.clear();
                 state->snapshot.expected_size = 0;
-                state->snapshot.deploy_script_path.clear();
+                state->snapshot.update_package_dir.clear();
                 state->snapshot.deploy_launched = false;
                 state->snapshot.error = UpdateErrorKind::None;
                 state->snapshot.state = is_auto ? UpdateState::Idle : UpdateState::UpToDate;
@@ -1424,6 +1247,7 @@ void UpdateService::SharedState::RunCheckWorker(
         std::string matched_url;
         uint64_t matched_size = 0;
         std::string sha256_url;
+        std::string sig_url;
 
         for (const auto& asset : rel.assets) {
             const std::string name_lower = WideToLowerAscii(asset.name);
@@ -1432,10 +1256,14 @@ void UpdateService::SharedState::RunCheckWorker(
                 matched_size = asset.size;
             } else if (name_lower == "sha256sums.txt") {
                 sha256_url = asset.download_url;
+            } else if (name_lower == "sha256sums.txt.sig") {
+                sig_url = asset.download_url;
             }
         }
 
-        if (matched_url.empty() || !matched_url.starts_with("https://")) {
+        if (matched_url.empty() || !matched_url.starts_with("https://") ||
+            sha256_url.empty() || !sha256_url.starts_with("https://") ||
+            sig_url.empty() || !sig_url.starts_with("https://")) {
             commit_error(UpdateErrorKind::NoMatchingAsset);
             return;
         }
@@ -1446,14 +1274,21 @@ void UpdateService::SharedState::RunCheckWorker(
         std::string release_url =
             rel.html_url.starts_with("https://github.com/") ? rel.html_url : std::string{};
 
-        // Reuse atomically-renamed extracted folder if already verified for this version
-        std::filesystem::path existing_deploy;
+        // Reuse cached ZIP package only after full cryptographic signature, version, and SHA-256 verification.
+        // Never trust or reuse pre-extracted scripts under %LOCALAPPDATA%.
         const auto updates_root = GetUpdatesRootDir();
         if (!updates_root.empty()) {
-            const auto extract_dir = updates_root / ("v" + latest_norm) / L"extracted";
+            const auto version_dir = updates_root / ("v" + latest_norm);
             std::error_code ec;
-            if (std::filesystem::is_directory(extract_dir, ec) &&
-                VerifyExtractedPackageDir(extract_dir, existing_deploy)) {
+            const auto legacy_extract = version_dir / L"extracted";
+            if (std::filesystem::exists(legacy_extract, ec)) {
+                std::filesystem::remove_all(legacy_extract, ec);
+            }
+            std::string verified_ver;
+            std::string verified_sha;
+            if (std::filesystem::is_directory(version_dir, ec) &&
+                update_security::VerifyUpdatePackageDirectory(
+                    version_dir.wstring(), current_ver, latest_norm, verified_ver, verified_sha)) {
                 UpdateSnapshot snap;
                 {
                     std::scoped_lock lock(state->mutex);
@@ -1461,13 +1296,14 @@ void UpdateService::SharedState::RunCheckWorker(
                     state->snapshot.latest_version = latest_norm;
                     state->snapshot.download_url = matched_url;
                     state->snapshot.sha256_url = sha256_url;
+                    state->snapshot.sig_url = sig_url;
                     state->snapshot.release_notes_zh = std::move(release_notes_zh);
                     state->snapshot.release_notes_en = std::move(release_notes_en);
                     state->snapshot.release_url = std::move(release_url);
                     state->snapshot.expected_size = matched_size;
                     state->snapshot.downloaded_bytes = matched_size;
                     state->snapshot.total_bytes = matched_size;
-                    state->snapshot.deploy_script_path = existing_deploy;
+                    state->snapshot.update_package_dir = version_dir;
                     state->snapshot.deploy_launched = false;
                     state->snapshot.error = UpdateErrorKind::None;
                     state->snapshot.state = UpdateState::ReadyToDeploy;
@@ -1485,13 +1321,14 @@ void UpdateService::SharedState::RunCheckWorker(
             state->snapshot.latest_version = latest_norm;
             state->snapshot.download_url = std::move(matched_url);
             state->snapshot.sha256_url = std::move(sha256_url);
+            state->snapshot.sig_url = std::move(sig_url);
             state->snapshot.release_notes_zh = std::move(release_notes_zh);
             state->snapshot.release_notes_en = std::move(release_notes_en);
             state->snapshot.release_url = std::move(release_url);
             state->snapshot.expected_size = matched_size;
             state->snapshot.downloaded_bytes = 0;
             state->snapshot.total_bytes = matched_size;
-            state->snapshot.deploy_script_path.clear();
+            state->snapshot.update_package_dir.clear();
             state->snapshot.deploy_launched = false;
             state->snapshot.error = UpdateErrorKind::None;
             state->snapshot.state = UpdateState::Available;
@@ -1539,6 +1376,7 @@ void UpdateService::SharedState::RunDownloadWorker(
     std::string target_version,
     std::string download_url,
     std::string sha256_url,
+    std::string sig_url,
     uint64_t expected_size) {
     try {
         auto is_stopped = [&]() noexcept {
@@ -1590,8 +1428,10 @@ void UpdateService::SharedState::RunDownloadWorker(
         const auto version_dir = updates_root / ("v" + target_version);
         const auto zip_part_path = version_dir / (asset_name + ".part");
         const auto zip_path = version_dir / asset_name;
-        const auto extract_tmp_dir = version_dir / L"extracted.tmp";
-        const auto extract_dir = version_dir / L"extracted";
+        const auto manifest_path = version_dir / update_security::kManifestFileNameW;
+        const auto sig_path = version_dir / update_security::kSignatureFileNameW;
+        const auto legacy_extract_dir = version_dir / L"extracted";
+        const auto legacy_extract_tmp_dir = version_dir / L"extracted.tmp";
 
         std::error_code ec;
         std::filesystem::create_directories(version_dir, ec);
@@ -1623,7 +1463,7 @@ void UpdateService::SharedState::RunDownloadWorker(
         }
 
         const uint64_t total_expected = (content_len > 0) ? content_len : expected_size;
-        if (total_expected > kMaxPackageDownloadBytes) {
+        if (total_expected > update_security::kMaxUpdateZipBytes) {
             finish_error(UpdateErrorKind::DownloadFailed);
             return;
         }
@@ -1667,7 +1507,7 @@ void UpdateService::SharedState::RunDownloadWorker(
                     break;
                 }
                 downloaded += bytes_read;
-                if (downloaded > kMaxPackageDownloadBytes) {
+                if (downloaded > update_security::kMaxUpdateZipBytes) {
                     out.close();
                     std::filesystem::remove(zip_part_path, ec);
                     finish_error(UpdateErrorKind::DownloadFailed);
@@ -1732,31 +1572,72 @@ void UpdateService::SharedState::RunDownloadWorker(
             state->NotifyStateChanged(snap);
         }
 
-        // 2. Fail-closed SHA-256 verification against Release SHA256SUMS.txt
-        if (sha256_url.empty() || !sha256_url.starts_with("https://")) {
+        // 2. Fail-closed pinned RSA-3072 PSS signature + version + SHA-256 verification
+        if (sha256_url.empty() || !sha256_url.starts_with("https://") ||
+            sig_url.empty() || !sig_url.starts_with("https://")) {
             std::filesystem::remove(zip_part_path, ec);
             finish_error(UpdateErrorKind::ChecksumMismatch);
             return;
         }
+        std::string sums_body;
+        std::string sig_body;
         {
             DWORD sums_status = 0;
-            std::string sums_body;
+            DWORD sig_status = 0;
             if (!FetchHttpsText(
                     Utf8ToWide(sha256_url),
                     L"",
-                    kMaxChecksumResponseBytes,
+                    update_security::kMaxManifestBytes,
                     sums_status,
                     sums_body,
                     &state->http_abort,
+                    true) ||
+                !FetchHttpsText(
+                    Utf8ToWide(sig_url),
+                    L"",
+                    update_security::kMaxSignatureBytes,
+                    sig_status,
+                    sig_body,
+                    &state->http_abort,
                     true)) {
+                std::filesystem::remove(zip_part_path, ec);
+                if (is_stopped()) {
+                    finish_cancelled();
+                } else {
+                    finish_error(UpdateErrorKind::ChecksumMismatch);
+                }
+                return;
+            }
+
+            const std::span<const uint8_t> manifest_span(
+                reinterpret_cast<const uint8_t*>(sums_body.data()), sums_body.size());
+            const std::span<const uint8_t> sig_span(
+                reinterpret_cast<const uint8_t*>(sig_body.data()), sig_body.size());
+            if (!update_security::VerifyPinnedManifestSignature(manifest_span, sig_span)) {
                 std::filesystem::remove(zip_part_path, ec);
                 finish_error(UpdateErrorKind::ChecksumMismatch);
                 return;
             }
-            const std::string expected_hex = ParseExpectedSha256ForAsset(sums_body, asset_name);
-            const std::string actual_hex =
-                expected_hex.empty() ? std::string{} : ComputeFileSha256Hex(zip_part_path);
-            if (expected_hex.empty() || actual_hex.empty() || actual_hex != expected_hex) {
+
+            std::string signed_version;
+            std::string expected_hex;
+            if (!update_security::ParseSignedManifest(sums_body, asset_name, signed_version, expected_hex)) {
+                std::filesystem::remove(zip_part_path, ec);
+                finish_error(UpdateErrorKind::ChecksumMismatch);
+                return;
+            }
+
+            const std::string target_norm = update_security::NormalizeSemVerString(target_version);
+            const std::string cur_ver = UpdateService::GetCurrentVersionString();
+            if (target_norm.empty() || signed_version != target_norm ||
+                !UpdateService::IsNewerVersion(signed_version, cur_ver)) {
+                std::filesystem::remove(zip_part_path, ec);
+                finish_error(UpdateErrorKind::ChecksumMismatch);
+                return;
+            }
+
+            const std::string actual_hex = ComputeFileSha256Hex(zip_part_path);
+            if (actual_hex.empty() || actual_hex != expected_hex) {
                 std::filesystem::remove(zip_part_path, ec);
                 finish_error(UpdateErrorKind::ChecksumMismatch);
                 return;
@@ -1769,55 +1650,24 @@ void UpdateService::SharedState::RunDownloadWorker(
             return;
         }
 
-        std::filesystem::remove(zip_path, ec);
-        std::filesystem::rename(zip_part_path, zip_path, ec);
-        if (ec) {
+        // Remove any legacy extracted folders; extraction now happens strictly inside
+        // the elevated Admin-only staging folder under %ProgramFiles%\LiteShell.
+        std::filesystem::remove_all(legacy_extract_dir, ec);
+        std::filesystem::remove_all(legacy_extract_tmp_dir, ec);
+
+        if (!WriteBytesAtomically(manifest_path, sums_body) ||
+            !WriteBytesAtomically(sig_path, sig_body)) {
             std::filesystem::remove(zip_part_path, ec);
             finish_error(UpdateErrorKind::DownloadFailed);
             return;
         }
 
-        // 3. Extract ZIP into extracted.tmp, verify, then atomically rename to extracted
-        std::filesystem::remove_all(extract_tmp_dir, ec);
+        std::filesystem::remove(zip_path, ec);
         ec.clear();
-        std::filesystem::create_directories(extract_tmp_dir, ec);
-        if (ec || !ExtractZipWithSystemTar(
-                      version_dir,
-                      Utf8ToWide(asset_name),
-                      L"extracted.tmp",
-                      state->http_abort.cancel_download,
-                      state->http_abort.shutting_down)) {
-            std::filesystem::remove_all(extract_tmp_dir, ec);
-            finish_error(UpdateErrorKind::ExtractFailed);
-            return;
-        }
-
-        if (is_stopped()) {
-            std::filesystem::remove_all(extract_tmp_dir, ec);
-            finish_cancelled();
-            return;
-        }
-
-        std::filesystem::path tmp_deploy_script;
-        if (!VerifyExtractedPackageDir(extract_tmp_dir, tmp_deploy_script)) {
-            std::filesystem::remove_all(extract_tmp_dir, ec);
-            finish_error(UpdateErrorKind::DeployScriptMissing);
-            return;
-        }
-
-        std::filesystem::remove_all(extract_dir, ec);
-        ec.clear();
-        std::filesystem::rename(extract_tmp_dir, extract_dir, ec);
+        std::filesystem::rename(zip_part_path, zip_path, ec);
         if (ec) {
-            std::filesystem::remove_all(extract_tmp_dir, ec);
-            finish_error(UpdateErrorKind::ExtractFailed);
-            return;
-        }
-
-        std::filesystem::path deploy_script;
-        if (!VerifyExtractedPackageDir(extract_dir, deploy_script)) {
-            std::filesystem::remove_all(extract_dir, ec);
-            finish_error(UpdateErrorKind::DeployScriptMissing);
+            std::filesystem::remove(zip_part_path, ec);
+            finish_error(UpdateErrorKind::DownloadFailed);
             return;
         }
 
@@ -1831,7 +1681,7 @@ void UpdateService::SharedState::RunDownloadWorker(
             state->snapshot.state = UpdateState::ReadyToDeploy;
             state->snapshot.error = UpdateErrorKind::None;
             state->snapshot.deploy_launched = false;
-            state->snapshot.deploy_script_path = std::move(deploy_script);
+            state->snapshot.update_package_dir = version_dir;
             snap = state->snapshot;
         }
         state->NotifyStateChanged(snap);
@@ -1865,7 +1715,7 @@ void UpdateService::Shutdown() noexcept {
 }
 
 std::string UpdateService::GetCurrentVersionString() {
-    std::string norm = NormalizeVersionString(LITESHELL_VERSION_STR);
+    std::string norm = update_security::NormalizeSemVerString(LITESHELL_VERSION_STR);
     if (norm.empty()) {
         return "1.0.0";
     }
@@ -1873,20 +1723,11 @@ std::string UpdateService::GetCurrentVersionString() {
 }
 
 std::string_view UpdateService::GetTargetAssetFileName() noexcept {
-#if defined(_M_ARM64) || defined(__aarch64__)
-    return "LiteShell-win-arm64.zip";
-#else
-    return "LiteShell-win-x64.zip";
-#endif
+    return update_security::GetNativeTargetAssetFileName();
 }
 
 bool UpdateService::IsNewerVersion(std::string_view candidate, std::string_view current) noexcept {
-    const auto cand_ver = ParseSemVer(candidate);
-    const auto cur_ver = ParseSemVer(current);
-    if (!cand_ver.has_value() || !cur_ver.has_value()) {
-        return false;
-    }
-    return *cand_ver > *cur_ver;
+    return update_security::IsStrictlyNewerSemVer(candidate, current);
 }
 
 UpdateSnapshot UpdateService::GetSnapshot() const {
@@ -1958,6 +1799,7 @@ void UpdateService::StartDownloadAsync() {
     std::string target_version;
     std::string download_url;
     std::string sha256_url;
+    std::string sig_url;
     uint64_t expected_size = 0;
     UpdateSnapshot snap;
 
@@ -1974,10 +1816,11 @@ void UpdateService::StartDownloadAsync() {
         state_->snapshot.deploy_launched = false;
         state_->snapshot.downloaded_bytes = 0;
         state_->snapshot.total_bytes = state_->snapshot.expected_size;
-        state_->snapshot.deploy_script_path.clear();
+        state_->snapshot.update_package_dir.clear();
         target_version = state_->snapshot.latest_version;
         download_url = state_->snapshot.download_url;
         sha256_url = state_->snapshot.sha256_url;
+        sig_url = state_->snapshot.sig_url;
         expected_size = state_->snapshot.expected_size;
         snap = state_->snapshot;
     }
@@ -1988,12 +1831,14 @@ void UpdateService::StartDownloadAsync() {
                  target_version = std::move(target_version),
                  download_url = std::move(download_url),
                  sha256_url = std::move(sha256_url),
+                 sig_url = std::move(sig_url),
                  expected_size]() mutable {
         SharedState::RunDownloadWorker(
             state,
             std::move(target_version),
             std::move(download_url),
             std::move(sha256_url),
+            std::move(sig_url),
             expected_size);
     }).detach();
 }
@@ -2019,8 +1864,8 @@ void UpdateService::DeleteDownloadedUpdateAsync() {
             state_->snapshot.deploy_launched) {
             return;
         }
-        target_version = NormalizeVersionString(state_->snapshot.latest_version);
-        state_->snapshot.deploy_script_path.clear();
+        target_version = update_security::NormalizeSemVerString(state_->snapshot.latest_version);
+        state_->snapshot.update_package_dir.clear();
         state_->snapshot.downloaded_bytes = 0;
         state_->snapshot.deploy_launched = false;
         state_->snapshot.error = UpdateErrorKind::None;
@@ -2062,28 +1907,31 @@ void UpdateService::DeleteDownloadedUpdateAsync() {
 }
 
 bool UpdateService::LaunchHotDeploy() {
-    std::filesystem::path script_path;
+    std::filesystem::path package_dir;
     {
         std::scoped_lock lock(state_->mutex);
         if (state_->snapshot.state != UpdateState::ReadyToDeploy ||
-            state_->snapshot.deploy_script_path.empty()) {
+            state_->snapshot.update_package_dir.empty()) {
             return false;
         }
         if (state_->snapshot.deploy_launched) {
             return true;
         }
-        script_path = state_->snapshot.deploy_script_path;
+        package_dir = state_->snapshot.update_package_dir;
         state_->snapshot.deploy_launched = true;
     }
 
+    const std::filesystem::path setup_exe = ResolveInstalledSetupExePath();
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(script_path, ec)) {
+    if (setup_exe.empty() || !std::filesystem::is_directory(package_dir, ec)) {
         UpdateSnapshot snap;
         {
             std::scoped_lock lock(state_->mutex);
             state_->snapshot.deploy_launched = false;
             state_->snapshot.state = UpdateState::Error;
-            state_->snapshot.error = UpdateErrorKind::DeployScriptMissing;
+            state_->snapshot.error = setup_exe.empty()
+                ? UpdateErrorKind::DeployLaunchFailed
+                : UpdateErrorKind::DeployScriptMissing;
             snap = state_->snapshot;
         }
         state_->NotifyStateChanged(snap);
@@ -2097,40 +1945,100 @@ bool UpdateService::LaunchHotDeploy() {
             ? std::filesystem::path(std::wstring_view(sys_dir_buf, sys_len))
             : std::filesystem::path(L"C:\\Windows\\System32");
 
-    std::filesystem::path ps_exe = sys_dir / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
-    if (!std::filesystem::is_regular_file(ps_exe, ec)) {
-        ps_exe = L"powershell.exe";
-    }
-
-    std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"";
-    args += script_path.wstring();
-    args += L"\" -Yes";
-
-    os::LaunchRequest req{};
-    req.target = ps_exe.wstring();
-    req.arguments = std::move(args);
-    // Use System32 as working_dir so Deploy.ps1 doesn't lock extracted\ while the new host cleans up old versions.
-    req.working_dir = sys_dir.wstring();
-    req.kind = os::LaunchTargetKind::Win32App;
-    req.show_cmd = SW_HIDE;
+    std::wstring cmd_line = QuoteCommandLineArg(setup_exe.wstring());
+    cmd_line += L" --hot-update ";
+    cmd_line += QuoteCommandLineArg(package_dir.wstring());
 
     auto state = state_;
-    os::ProcessLauncher::LaunchAsync(
-        std::move(req),
-        [state](const Result<os::LaunchOutcome>& res) {
-            if (res.IsOk() || !state || state->http_abort.shutting_down.load(std::memory_order_acquire)) {
+    std::thread([state,
+                 setup_exe = setup_exe.wstring(),
+                 cmd_line = std::move(cmd_line),
+                 sys_dir = sys_dir.wstring()]() mutable {
+        auto report_result = [&](UpdateState new_state, UpdateErrorKind new_err) {
+            if (!state || state->http_abort.shutting_down.load(std::memory_order_acquire)) {
                 return;
             }
             UpdateSnapshot snap;
             {
                 std::scoped_lock lock(state->mutex);
                 state->snapshot.deploy_launched = false;
-                state->snapshot.state = UpdateState::Error;
-                state->snapshot.error = UpdateErrorKind::DeployLaunchFailed;
+                state->snapshot.state = new_state;
+                state->snapshot.error = new_err;
                 snap = state->snapshot;
             }
             state->NotifyStateChanged(snap);
-        });
+        };
+
+        HANDLE hChildProcess = nullptr;
+        bool bridge_ok = false;
+        DWORD bridge_err = ERROR_SUCCESS;
+        uint32_t bridge_pid = 0;
+        const auto bridge_status = launch_bridge::TryCreateProcessViaMediumBridge(
+            cmd_line, sys_dir, SW_HIDE, bridge_ok, bridge_err, bridge_pid, false);
+
+        if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
+            if (!bridge_ok || bridge_pid == 0) {
+                report_result(UpdateState::Error, UpdateErrorKind::DeployLaunchFailed);
+                return;
+            }
+            hChildProcess = ::OpenProcess(
+                SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, bridge_pid);
+            if (hChildProcess == nullptr) {
+                report_result(UpdateState::Error, UpdateErrorKind::DeployLaunchFailed);
+                return;
+            }
+        } else {
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+
+            PROCESS_INFORMATION pi{};
+            std::vector<wchar_t> mutable_cmd(cmd_line.begin(), cmd_line.end());
+            mutable_cmd.push_back(L'\0');
+
+            if (::CreateProcessW(
+                    setup_exe.c_str(),
+                    mutable_cmd.data(),
+                    nullptr,
+                    nullptr,
+                    FALSE,
+                    CREATE_NO_WINDOW,
+                    nullptr,
+                    sys_dir.c_str(),
+                    &si,
+                    &pi) == FALSE) {
+                report_result(UpdateState::Error, UpdateErrorKind::DeployLaunchFailed);
+                return;
+            }
+            ::CloseHandle(pi.hThread);
+            hChildProcess = pi.hProcess;
+        }
+
+        ::WaitForSingleObject(hChildProcess, INFINITE);
+
+        DWORD exit_code = 6;
+        if (::GetExitCodeProcess(hChildProcess, &exit_code) == FALSE) {
+            exit_code = 6;
+        }
+        ::CloseHandle(hChildProcess);
+
+        if (exit_code == 0) {
+            // Normal hot-upgrade terminates this Host process before reaching here; if still alive, reset flag.
+            report_result(UpdateState::ReadyToDeploy, UpdateErrorKind::None);
+        } else if (exit_code == 2) {
+            // User canceled UAC prompt: restore ReadyToDeploy so the Update button remains usable.
+            report_result(UpdateState::ReadyToDeploy, UpdateErrorKind::None);
+        } else if (exit_code == 3) {
+            report_result(UpdateState::Error, UpdateErrorKind::ChecksumMismatch);
+        } else if (exit_code == 4) {
+            report_result(UpdateState::Error, UpdateErrorKind::DeployScriptMissing);
+        } else if (exit_code == 5) {
+            report_result(UpdateState::Error, UpdateErrorKind::ExtractFailed);
+        } else {
+            report_result(UpdateState::Error, UpdateErrorKind::DeployLaunchFailed);
+        }
+    }).detach();
     return true;
 }
 

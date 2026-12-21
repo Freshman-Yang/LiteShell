@@ -46,13 +46,14 @@ struct UpdateSnapshot {
     std::string latest_version;
     std::string download_url;
     std::string sha256_url;
+    std::string sig_url;
     std::string release_notes_zh;
     std::string release_notes_en;
     std::string release_url;
     uint64_t expected_size{0};
     uint64_t downloaded_bytes{0};
     uint64_t total_bytes{0};
-    std::filesystem::path deploy_script_path;
+    std::filesystem::path update_package_dir;
 };
 
 class UpdateService final {
@@ -93,7 +94,8 @@ public:
     // and reverts state to Available (or Idle if download metadata is absent).
     void DeleteDownloadedUpdateAsync();
 
-    // Launches the verified extracted Deploy.ps1 -Yes in a detached Medium-IL PowerShell process.
+    // Launches the protected installed LiteShell.Setup.exe --hot-update against the verified
+    // update archive directory and monitors exit code for UAC cancellation / failure recovery.
     [[nodiscard]] bool LaunchHotDeploy();
 
 private:

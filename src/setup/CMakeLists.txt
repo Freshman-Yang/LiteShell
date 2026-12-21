@@ -32,9 +32,19 @@ add_executable(LiteShell.Setup
 
 target_compile_features(LiteShell.Setup PRIVATE cxx_std_20)
 
+target_include_directories(LiteShell.Setup
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/src"
+)
+
 target_link_libraries(LiteShell.Setup
     PRIVATE
         kernel32
+        user32
+        advapi32
+        shell32
+        bcrypt
+        crypt32
 )
 
 if(MSVC)

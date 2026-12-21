@@ -71,6 +71,7 @@ target_link_libraries(LiteShell.Module.Flyouts
     PRIVATE
         winhttp
         bcrypt
+        crypt32
         winmm
 )
 
