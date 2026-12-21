@@ -1,6 +1,7 @@
 #include "os/pch.h"
 #include "settings/SettingsDialogInternal.h"
 
+#include <dbt.h>
 #include <winrt/base.h>
 
 namespace liteshell::modules {
@@ -247,7 +248,9 @@ std::optional<std::wstring> RunShellFileOrFolderDialog(
     bool pick_folder,
     const std::wstring& title,
     const std::wstring& initial_path,
-    bool images_only) {
+    bool images_only,
+    std::wstring_view custom_filter_label,
+    std::wstring_view custom_filter_spec) {
     Logger::ScopedSlowOpSuppress slow_op_suppress;
     std::optional<std::wstring> chosen;
     Microsoft::WRL::ComPtr<IFileOpenDialog> dlg;
@@ -277,7 +280,16 @@ std::optional<std::wstring> RunShellFileOrFolderDialog(
 
     if (!pick_folder) {
         const std::wstring all_label(TrZhEn(L"所有文件", L"All Files"));
-        if (images_only) {
+        if (!custom_filter_label.empty() && !custom_filter_spec.empty()) {
+            const std::wstring custom_lbl(custom_filter_label);
+            const std::wstring custom_spec(custom_filter_spec);
+            const COMDLG_FILTERSPEC filters[2] = {
+                {custom_lbl.c_str(), custom_spec.c_str()},
+                {all_label.c_str(), L"*.*"},
+            };
+            (void)dlg->SetFileTypes(2, filters);
+            (void)dlg->SetFileTypeIndex(1);
+        } else if (images_only) {
             const std::wstring img_label(TrZhEn(L"图片文件", L"Image Files"));
             const COMDLG_FILTERSPEC filters[2] = {
                 {img_label.c_str(), L"*.jpg;*.jpeg;*.png;*.bmp;*.webp;*.jfif"},
@@ -854,7 +866,7 @@ bool SettingsDialogWindow::Initialize(const ShellHostContext& ctx) {
                     active_tab_ == NavTab::Security) {
                     RefreshPrivacyConsentAsync();
                 } else {
-                    privacy_consent_loaded_ = false;
+                    privacy_refreshed_at_ = {};
                 }
             });
     }
@@ -878,6 +890,7 @@ void SettingsDialogWindow::Shutdown() noexcept {
 
     ++lifecycle_seq_;
     SetRadioFullModeHold(false);
+    UpdateTabRegWatch(false);
     ClearWifiSecretModalState();
     wifi_connect_mode_ = WifiConnectMode::None;
     wifi_connect_ssid_.clear();
@@ -903,6 +916,9 @@ void SettingsDialogWindow::Shutdown() noexcept {
     if (IsValid()) {
         ::KillTimer(GetHwnd(), kResolutionRevertTimerId);
         ::KillTimer(GetHwnd(), kInlineToastTimerId);
+        ::KillTimer(GetHwnd(), kTabRegRefreshTimerId);
+        ::KillTimer(GetHwnd(), kDeviceChangeRefreshTimerId);
+        UnregisterPowerNotifications();
         ui::PopupMenuWindow::Shared().DismissIfOwnedBy(GetHwnd());
         Hide();
     }
@@ -925,8 +941,14 @@ void SettingsDialogWindow::SetActiveModal(OverlayModalKind kind) noexcept {
 void SettingsDialogWindow::ShowSettings(
     HMONITOR preferred_monitor,
     std::optional<NavTab> target_tab,
-    ScrollTarget scroll_target) {
-    (void)OpenInternal(DialogMode::FullSettings, preferred_monitor, target_tab, scroll_target);
+    ScrollTarget scroll_target,
+    std::string anchor_key) {
+    (void)OpenInternal(
+        DialogMode::FullSettings,
+        preferred_monitor,
+        target_tab,
+        scroll_target,
+        std::move(anchor_key));
 }
 
 void SettingsDialogWindow::ShowUninstallConfirm(HMONITOR preferred_monitor) {
@@ -968,7 +990,8 @@ bool SettingsDialogWindow::OpenInternal(
     DialogMode desired_mode,
     HMONITOR preferred_monitor,
     std::optional<NavTab> target_tab,
-    ScrollTarget scroll_target) {
+    ScrollTarget scroll_target,
+    std::string anchor_key) {
     if (browse_modal_open_) {
         if (IsValid()) {
             (void)ForceActivateWindow(GetHwnd());
@@ -1036,6 +1059,8 @@ bool SettingsDialogWindow::OpenInternal(
 
     const bool desired_resizable = (mode_ == DialogMode::FullSettings);
     if (IsValid() && window_is_resizable_mode_ != desired_resizable) {
+        UpdateTabRegWatch(false);
+        UnregisterPowerNotifications();
         widget_host_.SuspendAnimationTimer();
         widget_host_.GetAnimations().CancelAll(false);
         widget_host_.SetFocusedWidget(nullptr);
@@ -1064,65 +1089,15 @@ bool SettingsDialogWindow::OpenInternal(
     }
 
     if (mode_ == DialogMode::FullSettings) {
-        constexpr auto kDynamicTtl = std::chrono::seconds(30);
-        constexpr auto kHeavyServiceTtl = std::chrono::seconds(120);
-        constexpr auto kStaticHwTtl = std::chrono::seconds(300);
-        if (active_tab_ == NavTab::Personalization) {
-            RefreshLockScreenInfoAsync(false);
-            EnsurePersonalizationWallpapersLoaded(true);
-            EnsurePersonalizationLockScreenLoaded(false);
-        } else if (active_tab_ == NavTab::Display) {
-            RefreshDisplayAndPowerAsync(false);
-            if (!storage_overview_loaded_ || !IsSnapshotFresh(storage_overview_refreshed_at_, kDynamicTtl)) {
-                RefreshStorageOverviewAsync();
-            }
-        } else if (active_tab_ == NavTab::Devices) {
-            RefreshHardwareAsync(false);
-            if (!printers_loaded_ || !IsSnapshotFresh(printers_refreshed_at_, kDynamicTtl)) {
-                RefreshPrintersAsync();
-            }
-            EnsureBluetoothLoaded();
-        } else if (active_tab_ == NavTab::Network) {
-            RefreshProxyAsync(false);
-            EnsureRadioNetworkLoaded();
-            if (!vpn_loaded_ || !IsSnapshotFresh(vpn_refreshed_at_, kDynamicTtl)) {
-                RefreshVpnEntriesAsync();
-            }
-        } else if (active_tab_ == NavTab::TimeAndLanguage) {
-            RefreshTimeAndInputAsync(false);
-        } else if (active_tab_ == NavTab::Security) {
-            if (ctx_.privacyService != nullptr) {
-                privacy_usage_ = ctx_.privacyService->GetUsageSnapshot();
-            }
-            if (!privacy_consent_loaded_ || !IsSnapshotFresh(privacy_refreshed_at_, kDynamicTtl)) {
-                RefreshPrivacyConsentAsync();
-            }
-            if (!defender_status_loaded_ || !IsSnapshotFresh(defender_refreshed_at_, kHeavyServiceTtl)) {
-                RefreshDefenderStatusAsync();
-            }
-        } else if (active_tab_ == NavTab::WindowsUpdate) {
-            if (!wu_loaded_ || !IsSnapshotFresh(wu_refreshed_at_, kHeavyServiceTtl)) {
-                RefreshWindowsUpdateSnapshotAsync(false);
-            }
-        } else if (active_tab_ == NavTab::About) {
-            RefreshDeviceAboutAsync(false);
-            if (!activation_loading_ &&
-                (!activation_snapshot_.queried || !activation_snapshot_.query_succeeded ||
-                 activation_snapshot_.status != os::WindowsLicenseStatus::Licensed)) {
-                RefreshWindowsActivationAsync();
-            }
-        } else if (active_tab_ == NavTab::LiteShell) {
-            if (update_service_ != nullptr) {
-                update_snapshot_ = update_service_->GetSnapshot();
-            }
-            if ((!recording_gpus_loaded_ || !IsSnapshotFresh(recording_gpus_refreshed_at_, kStaticHwTtl)) &&
-                !recording_gpus_loading_) {
-                RefreshRecordingGpusAsync();
-            }
-        }
+        // Re-ensure power notifications are registered even when reopening before idle teardown.
+        RegisterPowerNotifications();
+        RefreshActiveTabOnEnter(active_tab_, !was_visible);
         SetRadioFullModeHold(active_tab_ == NavTab::Network);
+        UpdateTabRegWatch(true);
     } else {
+        UnregisterPowerNotifications();
         SetRadioFullModeHold(false);
+        UpdateTabRegWatch(false);
     }
 
     if (!was_visible || mode_changed) {
@@ -1151,7 +1126,14 @@ bool SettingsDialogWindow::OpenInternal(
     };
 
     auto apply_initial_scroll = [&]() noexcept {
-        if (scroll_target == ScrollTarget::None || !root_widget_) {
+        if (!root_widget_) {
+            return;
+        }
+        if (!anchor_key.empty()) {
+            root_widget_->NavigateToAnchorKey(anchor_key);
+            return;
+        }
+        if (scroll_target == ScrollTarget::None) {
             return;
         }
         switch (scroll_target) {
@@ -1230,7 +1212,7 @@ bool SettingsDialogWindow::OpenInternal(
             }
             SetZOrder(HWND_NOTOPMOST);
             is_window_maximized_ = (::IsZoomed(GetHwnd()) != FALSE);
-            if (was_iconic && scroll_target != ScrollTarget::None && root_widget_) {
+            if (was_iconic && (scroll_target != ScrollTarget::None || !anchor_key.empty()) && root_widget_) {
                 apply_initial_scroll();
                 surface_.Invalidate();
                 widget_host_.RenderToSurface();
@@ -1294,6 +1276,7 @@ void SettingsDialogWindow::HideDialog(bool notify_bus) {
     is_visible_ = false;
     is_opening_ = false;
     SetRadioFullModeHold(false);
+    UpdateTabRegWatch(false);
     ClearWifiSecretModalState();
     if (root_widget_) {
         root_widget_->ExitWifiConnectMode(false);
@@ -1330,6 +1313,9 @@ void SettingsDialogWindow::HideDialog(bool notify_bus) {
     if (IsValid()) {
         ::KillTimer(GetHwnd(), kResolutionRevertTimerId);
         ::KillTimer(GetHwnd(), kInlineToastTimerId);
+        ::KillTimer(GetHwnd(), kTabRegRefreshTimerId);
+        ::KillTimer(GetHwnd(), kDeviceChangeRefreshTimerId);
+        UnregisterPowerNotifications();
         ui::PopupMenuWindow::Shared().DismissIfOwnedBy(GetHwnd());
         Hide();
     }
@@ -1377,6 +1363,7 @@ bool SettingsDialogWindow::EnsureWindowAndSurface(
             return false;
         }
         window_is_resizable_mode_ = resizable;
+        RegisterPowerNotifications();
 
         if (resizable) {
             HWND hwnd = GetHwnd();
@@ -1477,6 +1464,7 @@ bool SettingsDialogWindow::EnsureWindowAndSurface(
                 (std::max)(1, client_px.width),
                 (std::max)(1, client_px.height),
                 surf_dpi)) {
+            UnregisterPowerNotifications();
             Destroy();
             return false;
         }
@@ -1565,6 +1553,9 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
     product_key_installing_ = false;
     ++activation_query_seq_;
     SetRadioFullModeHold(false);
+    UpdateTabRegWatch(false);
+    ++shell_ext_scan_seq_;
+    shell_ext_scanning_ = false;
     ClearWifiSecretModalState();
     wifi_networks_expanded_ = false;
     wifi_networks_show_all_ = false;
@@ -1648,6 +1639,7 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
     os::OcrModelManager::Instance().SetProgressCallback({});
 
     surface_.Shutdown();
+    UnregisterPowerNotifications();
     Destroy();
     backdrop_active_ = false;
 
@@ -1697,6 +1689,9 @@ void SettingsDialogWindow::ClearCachedSnapshotsOnShutdown() noexcept {
     touchpad_snapshot_ = {};
     mouse_snapshot_ = {};
     mouse_snapshot_loaded_ = false;
+    accessibility_snapshot_ = {};
+    kbd_mouse_extras_ = {};
+    accessibility_loaded_ = false;
     hardware_loaded_ = false;
     printers_snapshot_ = {};
     printers_loaded_ = false;
@@ -1878,20 +1873,127 @@ void SettingsDialogWindow::RefreshThemeAndMaterial(bool reapply_material) {
     }
 }
 
-void SettingsDialogWindow::OnPowerSaverStateMaybeChanged() {
-    const bool now_saver = os::PowerAndSession::IsEffectivePowerSaverActive();
-    if (now_saver == last_known_power_saver_active_) {
+void SettingsDialogWindow::RegisterPowerNotifications() noexcept {
+    UnregisterPowerNotifications();
+    if (!IsValid() || mode_ != DialogMode::FullSettings) {
         return;
     }
+    static constexpr GUID kGuidActivePowerScheme = {
+        0x31F9F286u, 0x5084u, 0x42FEu, {0xB7u, 0x20u, 0x2Bu, 0x02u, 0x64u, 0x99u, 0x37u, 0x63u}
+    };
+    HWND hwnd = GetHwnd();
+    power_scheme_notify_ = ::RegisterPowerSettingNotification(
+        hwnd, &kGuidActivePowerScheme, DEVICE_NOTIFY_WINDOW_HANDLE);
+    power_personality_notify_ = ::RegisterPowerSettingNotification(
+        hwnd, &GUID_POWERSCHEME_PERSONALITY, DEVICE_NOTIFY_WINDOW_HANDLE);
+    power_saving_notify_ = ::RegisterPowerSettingNotification(
+        hwnd, &GUID_POWER_SAVING_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
+}
+
+void SettingsDialogWindow::UnregisterPowerNotifications() noexcept {
+    if (power_scheme_notify_ != nullptr) {
+        (void)::UnregisterPowerSettingNotification(power_scheme_notify_);
+        power_scheme_notify_ = nullptr;
+    }
+    if (power_personality_notify_ != nullptr) {
+        (void)::UnregisterPowerSettingNotification(power_personality_notify_);
+        power_personality_notify_ = nullptr;
+    }
+    if (power_saving_notify_ != nullptr) {
+        (void)::UnregisterPowerSettingNotification(power_saving_notify_);
+        power_saving_notify_ = nullptr;
+    }
+}
+
+void SettingsDialogWindow::OnDoNotDisturbStateChanged() {
+    if (!is_visible_ || mode_ != DialogMode::FullSettings || !root_widget_) {
+        return;
+    }
+    if (active_tab_ == NavTab::TaskbarAndPanels) {
+        root_widget_->RebuildRows();
+    }
+}
+
+bool SettingsDialogWindow::GetEffectiveDoNotDisturb() const {
+    if (get_effective_dnd_cb_) {
+        return get_effective_dnd_cb_();
+    }
+    if (ctx_.configCenter != nullptr) {
+        return ctx_.configCenter->GetConfig().flyouts.notification_do_not_disturb;
+    }
+    return false;
+}
+
+void SettingsDialogWindow::SetEffectiveDoNotDisturb(bool enabled) {
+    if (set_effective_dnd_cb_) {
+        set_effective_dnd_cb_(enabled);
+        return;
+    }
+    if (ctx_.configCenter != nullptr) {
+        auto cfg = ctx_.configCenter->GetConfig();
+        cfg.flyouts.notification_do_not_disturb = enabled;
+        (void)ctx_.configCenter->SaveConfig(cfg, true);
+    }
+}
+
+void SettingsDialogWindow::SetDoNotDisturbScheduleEnabled(bool enabled) {
+    if (set_dnd_schedule_enabled_cb_) {
+        set_dnd_schedule_enabled_cb_(enabled);
+        return;
+    }
+    if (ctx_.configCenter != nullptr) {
+        auto cfg = ctx_.configCenter->GetConfig();
+        cfg.flyouts.notification_dnd_schedule_enabled = enabled;
+        (void)ctx_.configCenter->SaveConfig(cfg, true);
+    }
+}
+
+void SettingsDialogWindow::OnPowerSaverStateMaybeChanged() {
+    const bool now_saver = os::PowerAndSession::IsEffectivePowerSaverActive();
+    const bool saver_changed = (now_saver != last_known_power_saver_active_);
     last_known_power_saver_active_ = now_saver;
-    system_power_refreshed_at_ = {};
+    if (saver_changed) {
+        system_power_refreshed_at_ = {};
+    }
     if (!is_visible_ || mode_ != DialogMode::FullSettings || !root_widget_) {
         return;
     }
     if (active_tab_ == NavTab::Display) {
-        RefreshDisplayAndPowerAsync(true);
+        const os::PowerSettingsSnapshot next_pwr = os::QueryPowerSettings();
+        const bool power_changed =
+            next_pwr.mode != power_snapshot_.mode ||
+            next_pwr.ac_mode != power_snapshot_.ac_mode ||
+            next_pwr.dc_mode != power_snapshot_.dc_mode ||
+            next_pwr.active_scheme_is_balanced != power_snapshot_.active_scheme_is_balanced ||
+            next_pwr.active_scheme_name != power_snapshot_.active_scheme_name ||
+            next_pwr.ac_screen_timeout_sec != power_snapshot_.ac_screen_timeout_sec ||
+            next_pwr.dc_screen_timeout_sec != power_snapshot_.dc_screen_timeout_sec ||
+            next_pwr.ac_sleep_timeout_sec != power_snapshot_.ac_sleep_timeout_sec ||
+            next_pwr.dc_sleep_timeout_sec != power_snapshot_.dc_sleep_timeout_sec ||
+            next_pwr.energy_saver_threshold_percent != power_snapshot_.energy_saver_threshold_percent ||
+            next_pwr.ac_power_button_action != power_snapshot_.ac_power_button_action ||
+            next_pwr.dc_power_button_action != power_snapshot_.dc_power_button_action ||
+            next_pwr.ac_lid_close_action != power_snapshot_.ac_lid_close_action ||
+            next_pwr.dc_lid_close_action != power_snapshot_.dc_lid_close_action ||
+            next_pwr.ac_console_lock != power_snapshot_.ac_console_lock ||
+            next_pwr.dc_console_lock != power_snapshot_.dc_console_lock;
+        if (saver_changed || power_changed) {
+            power_snapshot_ = next_pwr;
+            system_power_snapshots_loaded_ = true;
+            system_power_refreshed_at_ = std::chrono::steady_clock::now();
+            root_widget_->RebuildRows();
+        }
+    } else if (saver_changed && active_tab_ == NavTab::Personalization) {
         root_widget_->RebuildRows();
-    } else if (active_tab_ == NavTab::Personalization) {
+    }
+}
+
+void SettingsDialogWindow::OnAudioStateChanged(const os::AudioEndpointSnapshot& snapshot) {
+    const bool changed = !has_last_known_mic_muted_ || (last_known_mic_muted_ != snapshot.is_mic_muted);
+    last_known_mic_muted_ = snapshot.is_mic_muted;
+    has_last_known_mic_muted_ = true;
+    if (changed && is_visible_ && mode_ == DialogMode::FullSettings &&
+        active_tab_ == NavTab::Security && root_widget_) {
         root_widget_->RebuildRows();
     }
 }
@@ -1919,7 +2021,6 @@ void SettingsDialogWindow::OnDeviceLostRecovered() {
 void SettingsDialogWindow::OnDisplayTopologyChanged() {
     displays_refreshed_at_ = {};
     recording_gpus_refreshed_at_ = {};
-    recording_gpus_loaded_ = false;
     recording_gpus_loading_ = false;
     ++recording_gpus_seq_;
     if (!is_visible_ || !IsValid()) {
@@ -1946,6 +2047,468 @@ void SettingsDialogWindow::OnDisplayTopologyChanged() {
         RefreshRecordingGpusAsync();
     }
     RepositionOnActiveMonitor();
+}
+
+void CALLBACK SettingsDialogWindow::OnTabRegChanged(
+    PVOID context,
+    BOOLEAN /*timer_or_wait_fired*/) noexcept {
+    auto* slot = static_cast<TabRegWatchSlot*>(context);
+    if (slot == nullptr) {
+        return;
+    }
+    if (slot->event != nullptr && slot->key != nullptr) {
+        (void)::RegNotifyChangeKeyValue(
+            slot->key,
+            slot->watch_subtree,
+            slot->notify_filter,
+            slot->event,
+            TRUE);
+    }
+    const HWND hwnd = slot->target_hwnd;
+    if (hwnd != nullptr && ::IsWindow(hwnd)) {
+        (void)::PostMessageW(hwnd, kMsgTabRegChanged, 0, 0);
+    }
+}
+
+void SettingsDialogWindow::UpdateTabRegWatch(bool active) noexcept {
+    const bool want_active = active && mode_ == DialogMode::FullSettings && IsValid();
+    if (want_active && tab_reg_watch_active_ && tab_reg_watch_tab_ == active_tab_ &&
+        !color_filtering_watching_parent_) {
+        return;
+    }
+
+    // Tear down any previous tab's registry watches first (blocks until in-flight callbacks finish).
+    tab_reg_watch_active_ = false;
+    color_filtering_watching_parent_ = false;
+    for (auto& slot : tab_reg_watches_) {
+        if (slot.wait_handle != nullptr) {
+            (void)::UnregisterWaitEx(slot.wait_handle, INVALID_HANDLE_VALUE);
+            slot.wait_handle = nullptr;
+        }
+        if (slot.event != nullptr) {
+            ::CloseHandle(slot.event);
+            slot.event = nullptr;
+        }
+        if (slot.key != nullptr) {
+            ::RegCloseKey(slot.key);
+            slot.key = nullptr;
+        }
+        slot.target_hwnd = nullptr;
+        slot.watch_subtree = TRUE;
+        slot.notify_filter = 0;
+    }
+    if (IsValid()) {
+        ::KillTimer(GetHwnd(), kTabRegRefreshTimerId);
+    }
+
+    if (!want_active) {
+        return;
+    }
+
+    const HWND target_hwnd = GetHwnd();
+    size_t next_slot = 0;
+    auto arm_slot = [&](HKEY root,
+                        const wchar_t* const* subkeys,
+                        size_t count,
+                        BOOL watch_subtree,
+                        DWORD notify_filter) noexcept -> bool {
+        if (next_slot >= tab_reg_watches_.size()) {
+            return false;
+        }
+        HKEY hkey = nullptr;
+        for (size_t i = 0; i < count; ++i) {
+            if (::RegOpenKeyExW(
+                    root,
+                    subkeys[i],
+                    0,
+                    KEY_NOTIFY | KEY_WOW64_64KEY,
+                    &hkey) == ERROR_SUCCESS) {
+                break;
+            }
+            hkey = nullptr;
+        }
+        if (hkey == nullptr) {
+            return false;
+        }
+        // Auto-reset event ensures RegisterWaitForSingleObject never re-triggers while callback runs.
+        HANDLE ev = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (ev == nullptr) {
+            ::RegCloseKey(hkey);
+            return false;
+        }
+        TabRegWatchSlot& slot = tab_reg_watches_[next_slot];
+        slot.key = hkey;
+        slot.event = ev;
+        slot.target_hwnd = target_hwnd;
+        slot.watch_subtree = watch_subtree;
+        slot.notify_filter = notify_filter | REG_NOTIFY_THREAD_AGNOSTIC;
+        if (::RegNotifyChangeKeyValue(
+                slot.key,
+                slot.watch_subtree,
+                slot.notify_filter,
+                slot.event,
+                TRUE) != ERROR_SUCCESS ||
+            ::RegisterWaitForSingleObject(
+                &slot.wait_handle,
+                slot.event,
+                &SettingsDialogWindow::OnTabRegChanged,
+                &slot,
+                INFINITE,
+                WT_EXECUTEDEFAULT) == FALSE) {
+            ::CloseHandle(slot.event);
+            slot.event = nullptr;
+            ::RegCloseKey(slot.key);
+            slot.key = nullptr;
+            slot.wait_handle = nullptr;
+            slot.target_hwnd = nullptr;
+            slot.notify_filter = 0;
+            return false;
+        }
+        ++next_slot;
+        return true;
+    };
+
+    constexpr DWORD kTreeFilter = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET;
+    constexpr DWORD kValueFilter = REG_NOTIFY_CHANGE_LAST_SET;
+
+    switch (active_tab_) {
+        case NavTab::Personalization: {
+            static constexpr const wchar_t* kLockScreenHkcu[] = {
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Lock Screen",
+            };
+            static constexpr const wchar_t* kLockScreenPolicy[] = {
+                L"SOFTWARE\\Policies\\Microsoft\\Windows\\System",
+            };
+            arm_slot(HKEY_CURRENT_USER, kLockScreenHkcu, std::size(kLockScreenHkcu), TRUE, kTreeFilter);
+            arm_slot(HKEY_LOCAL_MACHINE, kLockScreenPolicy, std::size(kLockScreenPolicy), FALSE, kValueFilter);
+            break;
+        }
+        case NavTab::Display: {
+            static constexpr const wchar_t* kIcmHkcu[] = {
+                L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ICM\\ProfileAssociations\\Display",
+                L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ICM\\ProfileAssociations",
+                L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ICM",
+            };
+            static constexpr const wchar_t* kDisplayClassHklm[] = {
+                L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e96e-e325-11ce-bfc1-08002be10318}",
+            };
+            static constexpr const wchar_t* kGraphicsHklm[] = {
+                L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+            };
+            static constexpr const wchar_t* kGameBarHkcu[] = {
+                L"Software\\Microsoft\\GameBar",
+            };
+            static constexpr const wchar_t* kDxGpuHkcu[] = {
+                L"Software\\Microsoft\\DirectX\\UserGpuPreferences",
+            };
+            static constexpr const wchar_t* kStorageSenseHkcu[] = {
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\StorageSense\\Parameters\\StoragePolicy",
+            };
+            static constexpr const wchar_t* kPowerSchemesHklm[] = {
+                L"SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes",
+            };
+            arm_slot(HKEY_CURRENT_USER, kIcmHkcu, std::size(kIcmHkcu), TRUE, kTreeFilter);
+            arm_slot(HKEY_LOCAL_MACHINE, kDisplayClassHklm, std::size(kDisplayClassHklm), TRUE, kTreeFilter);
+            arm_slot(HKEY_LOCAL_MACHINE, kGraphicsHklm, std::size(kGraphicsHklm), FALSE, kValueFilter);
+            arm_slot(HKEY_CURRENT_USER, kGameBarHkcu, std::size(kGameBarHkcu), FALSE, kValueFilter);
+            arm_slot(HKEY_CURRENT_USER, kDxGpuHkcu, std::size(kDxGpuHkcu), FALSE, kValueFilter);
+            arm_slot(HKEY_CURRENT_USER, kStorageSenseHkcu, std::size(kStorageSenseHkcu), FALSE, kValueFilter);
+            arm_slot(HKEY_LOCAL_MACHINE, kPowerSchemesHklm, std::size(kPowerSchemesHklm), TRUE, kTreeFilter);
+            break;
+        }
+        case NavTab::Devices: {
+            static constexpr const wchar_t* kColorFilterHkcu[] = {
+                L"Software\\Microsoft\\ColorFiltering",
+            };
+            static constexpr const wchar_t* kColorFilterParent[] = {
+                L"Software\\Microsoft",
+            };
+            static constexpr const wchar_t* kPrintersHklm[] = {
+                L"SYSTEM\\CurrentControlSet\\Control\\Print\\Printers",
+            };
+            static constexpr const wchar_t* kDefaultPrinterHkcu[] = {
+                L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows",
+            };
+            if (!arm_slot(HKEY_CURRENT_USER, kColorFilterHkcu, std::size(kColorFilterHkcu), FALSE, kValueFilter)) {
+                if (arm_slot(
+                        HKEY_CURRENT_USER,
+                        kColorFilterParent,
+                        std::size(kColorFilterParent),
+                        FALSE,
+                        REG_NOTIFY_CHANGE_NAME)) {
+                    color_filtering_watching_parent_ = true;
+                }
+            }
+            arm_slot(HKEY_LOCAL_MACHINE, kPrintersHklm, std::size(kPrintersHklm), TRUE, kTreeFilter);
+            arm_slot(HKEY_CURRENT_USER, kDefaultPrinterHkcu, std::size(kDefaultPrinterHkcu), FALSE, kValueFilter);
+            break;
+        }
+        case NavTab::Network: {
+            static constexpr const wchar_t* kInternetSettingsHkcu[] = {
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+            };
+            arm_slot(HKEY_CURRENT_USER, kInternetSettingsHkcu, std::size(kInternetSettingsHkcu), FALSE, kValueFilter);
+            break;
+        }
+        case NavTab::TimeAndLanguage: {
+            static constexpr const wchar_t* kUserProfileHkcu[] = {
+                L"Control Panel\\International\\User Profile",
+            };
+            static constexpr const wchar_t* kImeSettingsChs[] = {
+                L"Software\\Microsoft\\InputMethod\\Settings\\CHS",
+            };
+            static constexpr const wchar_t* kImeCandChs[] = {
+                L"Software\\Microsoft\\InputMethod\\CandidateWindow\\CHS",
+            };
+            static constexpr const wchar_t* kW32TimeHklm[] = {
+                L"SYSTEM\\CurrentControlSet\\Services\\W32Time\\Parameters",
+            };
+            arm_slot(HKEY_CURRENT_USER, kUserProfileHkcu, std::size(kUserProfileHkcu), TRUE, kTreeFilter);
+            arm_slot(HKEY_CURRENT_USER, kImeSettingsChs, std::size(kImeSettingsChs), TRUE, kTreeFilter);
+            arm_slot(HKEY_CURRENT_USER, kImeCandChs, std::size(kImeCandChs), TRUE, kTreeFilter);
+            arm_slot(HKEY_LOCAL_MACHINE, kW32TimeHklm, std::size(kW32TimeHklm), FALSE, kValueFilter);
+            break;
+        }
+        case NavTab::Security: {
+            static constexpr const wchar_t* kDefenderHklm[] = {
+                L"SOFTWARE\\Microsoft\\Windows Defender",
+            };
+            static constexpr const wchar_t* kFirewallHklm[] = {
+                L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy",
+            };
+            arm_slot(HKEY_LOCAL_MACHINE, kDefenderHklm, std::size(kDefenderHklm), TRUE, kTreeFilter);
+            arm_slot(HKEY_LOCAL_MACHINE, kFirewallHklm, std::size(kFirewallHklm), TRUE, kTreeFilter);
+            break;
+        }
+        case NavTab::WindowsUpdate: {
+            static constexpr const wchar_t* kWuUxHklm[] = {
+                L"SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings",
+            };
+            static constexpr const wchar_t* kWuPolicySettingsHklm[] = {
+                L"SOFTWARE\\Microsoft\\WindowsUpdate\\UpdatePolicy\\Settings",
+            };
+            static constexpr const wchar_t* kWuPoliciesHklm[] = {
+                L"SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate",
+            };
+            static constexpr const wchar_t* kWuAutoUpdateHklm[] = {
+                L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update",
+            };
+            arm_slot(HKEY_LOCAL_MACHINE, kWuUxHklm, std::size(kWuUxHklm), FALSE, kValueFilter);
+            arm_slot(HKEY_LOCAL_MACHINE, kWuPolicySettingsHklm, std::size(kWuPolicySettingsHklm), FALSE, kValueFilter);
+            arm_slot(HKEY_LOCAL_MACHINE, kWuPoliciesHklm, std::size(kWuPoliciesHklm), TRUE, kTreeFilter);
+            arm_slot(HKEY_LOCAL_MACHINE, kWuAutoUpdateHklm, std::size(kWuAutoUpdateHklm), TRUE, kTreeFilter);
+            break;
+        }
+        case NavTab::About: {
+            static constexpr const wchar_t* kComputerNameHklm[] = {
+                L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName",
+            };
+            arm_slot(HKEY_LOCAL_MACHINE, kComputerNameHklm, std::size(kComputerNameHklm), FALSE, kValueFilter);
+            break;
+        }
+        default:
+            break;
+    }
+
+    tab_reg_watch_tab_ = active_tab_;
+    tab_reg_watch_active_ = (next_slot > 0);
+}
+
+void SettingsDialogWindow::HandleTabRegWatchDebounce() {
+    if (!is_visible_ || mode_ != DialogMode::FullSettings) {
+        return;
+    }
+    switch (active_tab_) {
+        case NavTab::Personalization:
+            RefreshLockScreenInfoAsync(true);
+            EnsurePersonalizationLockScreenLoaded(true);
+            break;
+        case NavTab::Display:
+            RefreshDisplayAndPowerAsync(true);
+            break;
+        case NavTab::Devices:
+            if (color_filtering_watching_parent_) {
+                HKEY probe = nullptr;
+                if (::RegOpenKeyExW(
+                        HKEY_CURRENT_USER,
+                        L"Software\\Microsoft\\ColorFiltering",
+                        0,
+                        KEY_NOTIFY | KEY_WOW64_64KEY,
+                        &probe) == ERROR_SUCCESS) {
+                    ::RegCloseKey(probe);
+                    UpdateTabRegWatch(true);
+                }
+            }
+            if (SyncLiveDeviceInputSnapshots() && root_widget_) {
+                root_widget_->RebuildRows();
+            }
+            RefreshPrintersAsync();
+            break;
+        case NavTab::Network:
+            RefreshProxyAsync(true);
+            break;
+        case NavTab::TimeAndLanguage:
+            RefreshTimeAndInputAsync(true);
+            break;
+        case NavTab::Security:
+            if (!defender_status_loading_) {
+                RefreshDefenderStatusAsync();
+            }
+            break;
+        case NavTab::WindowsUpdate:
+            RefreshWindowsUpdatePolicyOnly();
+            break;
+        case NavTab::About:
+            RefreshDeviceAboutAsync(true);
+            break;
+        default:
+            break;
+    }
+}
+
+void SettingsDialogWindow::HandleDeviceChangeDebounce() {
+    if (!is_visible_ || mode_ != DialogMode::FullSettings) {
+        return;
+    }
+    switch (active_tab_) {
+        case NavTab::Display:
+            RefreshStorageOverviewAsync();
+            break;
+        case NavTab::Devices:
+            RefreshPrintersAsync();
+            break;
+        case NavTab::About:
+            RefreshDeviceAboutAsync(true);
+            break;
+        case NavTab::LiteShell:
+            recording_gpus_refreshed_at_ = {};
+            if (!recording_gpus_loading_) {
+                RefreshRecordingGpusAsync();
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+void SettingsDialogWindow::RefreshShellExtensionsCatalogAsync() {
+    if (shell_ext_scanning_ || ctx_.threadPool == nullptr || ctx_.eventBus == nullptr || !alive_token_) {
+        return;
+    }
+    shell_ext_scanning_ = true;
+    const uint64_t seq = ++shell_ext_scan_seq_;
+    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
+    auto* bus = ctx_.eventBus;
+    ctx_.threadPool->SubmitMta([this, weak_alive, bus, seq]() {
+        shell_view::ShellContextExtensionManager::Instance().RefreshCatalog();
+        bus->PostCallbackToMainThread([this, weak_alive, seq]() {
+            auto guard = weak_alive.lock();
+            if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                seq != shell_ext_scan_seq_) {
+                return;
+            }
+            shell_ext_scanning_ = false;
+            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                active_tab_ == NavTab::TaskbarAndPanels && root_widget_) {
+                root_widget_->RebuildRows();
+            }
+        });
+    });
+}
+
+void SettingsDialogWindow::RefreshActiveTabOnEnter(NavTab tab, bool is_fresh_open) {
+    if (is_fresh_open) {
+        displays_refreshed_at_ = {};
+        system_power_refreshed_at_ = {};
+        storage_overview_refreshed_at_ = {};
+        hardware_refreshed_at_ = {};
+        printers_refreshed_at_ = {};
+        datetime_refreshed_at_ = {};
+        input_refreshed_at_ = {};
+        proxy_refreshed_at_ = {};
+        vpn_refreshed_at_ = {};
+        lock_screen_refreshed_at_ = {};
+        privacy_refreshed_at_ = {};
+        defender_refreshed_at_ = {};
+        wu_refreshed_at_ = {};
+        device_about_refreshed_at_ = {};
+        recording_gpus_refreshed_at_ = {};
+    }
+
+    constexpr auto kHeavyServiceTtl = std::chrono::seconds(120);
+    constexpr auto kStaticHwTtl = std::chrono::seconds(300);
+
+    switch (tab) {
+        case NavTab::Personalization:
+            RefreshLockScreenInfoAsync(true);
+            EnsurePersonalizationWallpapersLoaded(true);
+            EnsurePersonalizationLockScreenLoaded(false);
+            break;
+        case NavTab::TaskbarAndPanels:
+            if (ctx_.configCenter != nullptr &&
+                ctx_.configCenter->GetConfig().file_manager.enable_third_party_context_menu) {
+                RefreshShellExtensionsCatalogAsync();
+            }
+            break;
+        case NavTab::Display:
+            RefreshDisplayAndPowerAsync(true);
+            RefreshStorageOverviewAsync();
+            break;
+        case NavTab::Devices:
+            RefreshHardwareAsync(true);
+            RefreshMouseSettingsSnapshot();
+            RefreshAccessibilityAndInputExtras();
+            RefreshPrintersAsync();
+            EnsureBluetoothLoaded();
+            break;
+        case NavTab::Network:
+            RefreshProxyAsync(true);
+            EnsureRadioNetworkLoaded();
+            RefreshVpnEntriesAsync();
+            if (!expanded_adapter_guid_.empty()) {
+                RefreshAdapterDetailsAsync(expanded_adapter_guid_, true);
+            }
+            break;
+        case NavTab::TimeAndLanguage:
+            RefreshTimeAndInputAsync(true);
+            break;
+        case NavTab::Security:
+            if (ctx_.privacyService != nullptr) {
+                privacy_usage_ = ctx_.privacyService->GetUsageSnapshot();
+            }
+            RefreshPrivacyConsentAsync();
+            if (!defender_status_loading_) {
+                RefreshDefenderStatusAsync();
+            }
+            break;
+        case NavTab::WindowsUpdate:
+            RefreshWindowsUpdatePolicyOnly(false);
+            if (!wu_loaded_ || !IsSnapshotFresh(wu_refreshed_at_, kHeavyServiceTtl)) {
+                RefreshWindowsUpdateSnapshotAsync(false, false);
+            }
+            break;
+        case NavTab::About:
+            RefreshDeviceAboutAsync(true);
+            if (!activation_loading_ &&
+                (is_fresh_open || !activation_snapshot_.queried ||
+                 !activation_snapshot_.query_succeeded ||
+                 activation_snapshot_.status != os::WindowsLicenseStatus::Licensed)) {
+                RefreshWindowsActivationAsync();
+            }
+            break;
+        case NavTab::LiteShell:
+            if (update_service_ != nullptr) {
+                update_snapshot_ = update_service_->GetSnapshot();
+            }
+            ocr_download_snapshot_ = os::OcrModelManager::Instance().GetSnapshot();
+            if ((!recording_gpus_loaded_ || !IsSnapshotFresh(recording_gpus_refreshed_at_, kStaticHwTtl)) &&
+                !recording_gpus_loading_) {
+                RefreshRecordingGpusAsync();
+            }
+            break;
+        default:
+            break;
+    }
 }
 
 HMONITOR SettingsDialogWindow::ResolveTargetMonitor(HMONITOR preferred_monitor) const noexcept {
@@ -2132,6 +2695,9 @@ void SettingsDialogWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested
             ::ValidateRect(GetHwnd(), nullptr);
         }
     }
+    if (is_visible_ && mode_ == DialogMode::FullSettings && active_tab_ == NavTab::Display) {
+        RefreshDisplayAndPowerAsync(true);
+    }
 }
 
 void SettingsDialogWindow::OnPaint() {
@@ -2311,13 +2877,127 @@ std::optional<LRESULT> SettingsDialogWindow::HandleMessage(
         return TRUE;
     }
 
-    if (msg == WM_SETTINGCHANGE &&
-        (wparam == SPI_SETCLIENTAREAANIMATION || (wparam == 0 && lparam == 0))) {
-        os::PowerAndSession::InvalidateSystemUiAnimationCache();
+    if (msg == WM_TIMECHANGE) {
         if (is_visible_ && mode_ == DialogMode::FullSettings &&
-            active_tab_ == NavTab::Personalization && root_widget_) {
-            root_widget_->RebuildRows();
+            active_tab_ == NavTab::TimeAndLanguage) {
+            RefreshTimeAndInputAsync(true);
         }
+        return 0;
+    }
+
+    if (msg == WM_INPUTLANGCHANGE) {
+        if (is_visible_ && mode_ == DialogMode::FullSettings &&
+            active_tab_ == NavTab::TimeAndLanguage) {
+            RefreshTimeAndInputAsync(true);
+        }
+        // Must fall through to DefWindowProcW so child EDIT controls receive WM_INPUTLANGCHANGE.
+    }
+
+    if (msg == WM_DEVICECHANGE) {
+        if ((wparam == DBT_DEVICEARRIVAL || wparam == DBT_DEVICEREMOVECOMPLETE ||
+             wparam == DBT_DEVNODES_CHANGED) &&
+            is_visible_ && mode_ == DialogMode::FullSettings && IsValid()) {
+            if (active_tab_ == NavTab::Display || active_tab_ == NavTab::Devices ||
+                active_tab_ == NavTab::About || active_tab_ == NavTab::LiteShell) {
+                (void)::SetTimer(GetHwnd(), kDeviceChangeRefreshTimerId, 250, nullptr);
+            }
+        }
+    }
+
+    if (msg == WM_SPOOLERSTATUS) {
+        if (is_visible_ && mode_ == DialogMode::FullSettings &&
+            active_tab_ == NavTab::Devices && IsValid()) {
+            (void)::SetTimer(GetHwnd(), kDeviceChangeRefreshTimerId, 250, nullptr);
+        }
+    }
+
+    if (msg == WM_SETTINGCHANGE) {
+        const wchar_t* area = reinterpret_cast<const wchar_t*>(lparam);
+        if (wparam == SPI_SETCLIENTAREAANIMATION || (wparam == 0 && lparam == 0)) {
+            os::PowerAndSession::InvalidateSystemUiAnimationCache();
+            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                active_tab_ == NavTab::Personalization && root_widget_) {
+                root_widget_->RebuildRows();
+            }
+        }
+        if (is_visible_ && mode_ == DialogMode::FullSettings && root_widget_) {
+            if (active_tab_ == NavTab::Devices) {
+                if (SyncLiveDeviceInputSnapshots()) {
+                    root_widget_->RebuildRows();
+                }
+                if (area != nullptr &&
+                    (::_wcsicmp(area, L"devices") == 0 || ::_wcsicmp(area, L"windows") == 0)) {
+                    RefreshPrintersAsync();
+                }
+            } else if (active_tab_ == NavTab::TimeAndLanguage &&
+                       (wparam == SPI_SETDEFAULTINPUTLANG ||
+                        wparam == SPI_SETTHREADLOCALINPUTSETTINGS ||
+                        area == nullptr ||
+                        ::_wcsicmp(area, L"intl") == 0 || ::_wcsicmp(area, L"Policy") == 0)) {
+                RefreshTimeAndInputAsync(true);
+            } else if (active_tab_ == NavTab::Network &&
+                       (area == nullptr || ::_wcsicmp(area, L"Internet Settings") == 0)) {
+                RefreshProxyAsync(true);
+            }
+        }
+        if (wparam == SPI_SETCLIENTAREAANIMATION || (wparam == 0 && lparam == 0)) {
+            return 0;
+        }
+    }
+
+    if (msg == WM_ACTIVATE && LOWORD(wparam) != WA_INACTIVE) {
+        const HWND prev_hwnd = reinterpret_cast<HWND>(lparam);
+        DWORD prev_pid = 0;
+        if (prev_hwnd != nullptr) {
+            (void)::GetWindowThreadProcessId(prev_hwnd, &prev_pid);
+        }
+        const bool from_external_window =
+            (prev_hwnd == nullptr || prev_pid != ::GetCurrentProcessId());
+        if (from_external_window && is_visible_ && !is_opening_ &&
+            mode_ == DialogMode::FullSettings &&
+            active_modal_ == OverlayModalKind::None && root_widget_) {
+            switch (active_tab_) {
+                case NavTab::Devices:
+                    if (SyncLiveDeviceInputSnapshots()) {
+                        root_widget_->RebuildRows();
+                    }
+                    RefreshHardwareAsync(true);
+                    break;
+                case NavTab::Display:
+                    RefreshDisplayAndPowerAsync(true);
+                    break;
+                case NavTab::TimeAndLanguage:
+                    RefreshTimeAndInputAsync(true);
+                    break;
+                case NavTab::Network:
+                    RefreshProxyAsync(true);
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    if (msg == kMsgTabRegChanged) {
+        if (is_visible_ && mode_ == DialogMode::FullSettings && IsValid()) {
+            (void)::SetTimer(GetHwnd(), kTabRegRefreshTimerId, 180, nullptr);
+        }
+        return 0;
+    }
+
+    if (msg == WM_TIMER && wparam == kTabRegRefreshTimerId) {
+        if (IsValid()) {
+            ::KillTimer(GetHwnd(), kTabRegRefreshTimerId);
+        }
+        HandleTabRegWatchDebounce();
+        return 0;
+    }
+
+    if (msg == WM_TIMER && wparam == kDeviceChangeRefreshTimerId) {
+        if (IsValid()) {
+            ::KillTimer(GetHwnd(), kDeviceChangeRefreshTimerId);
+        }
+        HandleDeviceChangeDebounce();
         return 0;
     }
 
@@ -2431,12 +3111,33 @@ void SettingsDialogWindow::PrewarmSettingsStatesAsync(NavTab priority_tab) {
     const bool need_rec_gpus =
         (!recording_gpus_loaded_ || !IsSnapshotFresh(recording_gpus_refreshed_at_, kStaticHwTtl)) &&
         !recording_gpus_loading_;
+    const bool need_privacy = (priority_tab != NavTab::Security) &&
+        (!privacy_consent_loaded_ || !IsSnapshotFresh(privacy_refreshed_at_, kDynamicTtl)) &&
+        !privacy_consent_loading_ && !privacy_op_busy_;
+    const bool need_defender = (priority_tab != NavTab::Security) &&
+        (!defender_status_loaded_ || !IsSnapshotFresh(defender_refreshed_at_, kDynamicTtl)) &&
+        !defender_status_loading_;
+    const bool need_storage = (priority_tab != NavTab::Display) &&
+        (!storage_overview_loaded_ || !IsSnapshotFresh(storage_overview_refreshed_at_, kDynamicTtl)) &&
+        !storage_overview_loading_;
+    const bool need_printers = (priority_tab != NavTab::Devices) &&
+        (!printers_loaded_ || !IsSnapshotFresh(printers_refreshed_at_, kDynamicTtl)) &&
+        !printers_loading_;
+    const bool need_vpn = (priority_tab != NavTab::Network) &&
+        (!vpn_loaded_ || !IsSnapshotFresh(vpn_refreshed_at_, kDynamicTtl));
+    const bool need_activation = (priority_tab != NavTab::About) &&
+        (!activation_snapshot_.queried ||
+         !activation_snapshot_.query_succeeded ||
+         activation_snapshot_.status != os::WindowsLicenseStatus::Licensed) &&
+        !activation_loading_;
 
     if (need_rec_gpus) {
         RefreshRecordingGpusAsync();
     }
 
-    if (!need_lock && !need_disp_pwr && !need_hw && !need_proxy && !need_time_input && !need_about) {
+    if (!need_lock && !need_disp_pwr && !need_hw && !need_proxy && !need_time_input && !need_about &&
+        !need_privacy && !need_defender && !need_storage && !need_printers && !need_vpn &&
+        !need_activation) {
         return;
     }
     if (prewarm_in_flight_) {
@@ -2451,11 +3152,143 @@ void SettingsDialogWindow::PrewarmSettingsStatesAsync(NavTab priority_tab) {
 
     ctx_.threadPool->SubmitMta(
         [this, weak_alive, bus, seq, is_english,
-         need_lock, need_disp_pwr, need_hw, need_proxy, need_time_input, need_about]() {
+         need_lock, need_disp_pwr, need_hw, need_proxy, need_time_input, need_about,
+         need_privacy, need_defender, need_storage, need_printers, need_vpn, need_activation]() {
             auto is_still_alive = [&]() -> bool {
                 auto g = weak_alive.lock();
                 return g && g->alive.load(std::memory_order_acquire);
             };
+
+            if (need_privacy && is_still_alive()) {
+                auto snap = os::PrivacyAccessService::QueryConsentSnapshot();
+                bus->PostCallbackToMainThread(
+                    [this, weak_alive, seq, snap = std::move(snap)]() mutable {
+                        auto guard = weak_alive.lock();
+                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                            seq != prewarm_seq_) {
+                            return;
+                        }
+                        if (!privacy_consent_loading_ && !privacy_op_busy_) {
+                            privacy_consent_ = std::move(snap);
+                            privacy_consent_loaded_ = true;
+                            privacy_refreshed_at_ = std::chrono::steady_clock::now();
+                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                                active_tab_ == NavTab::Security && root_widget_) {
+                                root_widget_->RebuildRows();
+                            }
+                        }
+                    });
+            }
+
+            if (need_storage && is_still_alive()) {
+                auto snap = os::QueryStorageOverview();
+                bus->PostCallbackToMainThread(
+                    [this, weak_alive, seq, snap = std::move(snap)]() mutable {
+                        auto guard = weak_alive.lock();
+                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                            seq != prewarm_seq_) {
+                            return;
+                        }
+                        if (!storage_overview_loading_) {
+                            storage_overview_ = std::move(snap);
+                            storage_overview_loaded_ = true;
+                            storage_overview_refreshed_at_ = std::chrono::steady_clock::now();
+                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                                active_tab_ == NavTab::Display && root_widget_) {
+                                root_widget_->RebuildRows();
+                            }
+                        }
+                    });
+            }
+
+            if (need_printers && is_still_alive()) {
+                auto snap = os::QueryPrintersSnapshot();
+                bus->PostCallbackToMainThread(
+                    [this, weak_alive, seq, snap = std::move(snap)]() mutable {
+                        auto guard = weak_alive.lock();
+                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                            seq != prewarm_seq_) {
+                            return;
+                        }
+                        if (!printers_loading_) {
+                            printers_snapshot_ = std::move(snap);
+                            printers_loaded_ = true;
+                            printers_refreshed_at_ = std::chrono::steady_clock::now();
+                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                                active_tab_ == NavTab::Devices && root_widget_) {
+                                root_widget_->RebuildRows();
+                            }
+                        }
+                    });
+            }
+
+            if (need_vpn && is_still_alive()) {
+                auto entries = os::QueryVpnEntries();
+                bus->PostCallbackToMainThread(
+                    [this, weak_alive, seq, entries = std::move(entries)]() mutable {
+                        auto guard = weak_alive.lock();
+                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                            seq != prewarm_seq_) {
+                            return;
+                        }
+                        const bool changed = !vpn_loaded_ || (vpn_entries_ != entries);
+                        vpn_entries_ = std::move(entries);
+                        vpn_loaded_ = true;
+                        vpn_refreshed_at_ = std::chrono::steady_clock::now();
+                        if (changed && is_visible_ && mode_ == DialogMode::FullSettings &&
+                            active_tab_ == NavTab::Network && root_widget_ &&
+                            active_modal_ == OverlayModalKind::None &&
+                            !vpn_adding_) {
+                            root_widget_->RebuildRows();
+                        }
+                    });
+            }
+
+            if (need_activation && is_still_alive()) {
+                auto snap = os::QueryWindowsActivationSnapshot();
+                bus->PostCallbackToMainThread(
+                    [this, weak_alive, seq, snap = std::move(snap)]() mutable {
+                        auto guard = weak_alive.lock();
+                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                            seq != prewarm_seq_) {
+                            return;
+                        }
+                        if (!activation_loading_) {
+                            activation_snapshot_ = std::move(snap);
+                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                                active_tab_ == NavTab::About && root_widget_) {
+                                root_widget_->RebuildRows();
+                            }
+                        }
+                    });
+            }
+
+            if (need_defender && is_still_alive()) {
+                auto snap = os::QueryDefenderStatusSnapshot();
+                bus->PostCallbackToMainThread(
+                    [this, weak_alive, seq, snap = std::move(snap)]() mutable {
+                        auto guard = weak_alive.lock();
+                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
+                            seq != prewarm_seq_) {
+                            return;
+                        }
+                        if (!defender_status_loading_) {
+                            defender_status_ = std::move(snap);
+                            defender_status_loaded_ = true;
+                            defender_refreshed_at_ = std::chrono::steady_clock::now();
+                            if (!defender_prefs_draft_dirty_ ||
+                                defender_status_.operating_mode == os::DefenderOperatingMode::Disabled) {
+                                SyncDefenderPrefsDraftFromSnapshot();
+                            } else {
+                                defender_prefs_draft_dirty_ = HasDefenderPrefsDraftChanges();
+                            }
+                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                                active_tab_ == NavTab::Security && root_widget_) {
+                                root_widget_->RebuildRows();
+                            }
+                        }
+                    });
+            }
 
             if (need_disp_pwr && is_still_alive()) {
                 auto disps = CollectDisplaySnapshots(is_english);
@@ -2761,62 +3594,8 @@ void SettingsDialogWindow::SwitchNavTabImmediate(NavTab next_tab) {
     }
     active_tab_ = next_tab;
     SetRadioFullModeHold(is_visible_ && mode_ == DialogMode::FullSettings && next_tab == NavTab::Network);
-    constexpr auto kDynamicTtl = std::chrono::seconds(30);
-    constexpr auto kHeavyServiceTtl = std::chrono::seconds(120);
-    constexpr auto kStaticHwTtl = std::chrono::seconds(300);
-    if (next_tab == NavTab::Personalization) {
-        RefreshLockScreenInfoAsync(false);
-        EnsurePersonalizationWallpapersLoaded(true);
-        EnsurePersonalizationLockScreenLoaded(false);
-    } else if (next_tab == NavTab::Display) {
-        RefreshDisplayAndPowerAsync(false);
-        if (!storage_overview_loaded_ || !IsSnapshotFresh(storage_overview_refreshed_at_, kDynamicTtl)) {
-            RefreshStorageOverviewAsync();
-        }
-    } else if (next_tab == NavTab::Devices) {
-        RefreshHardwareAsync(false);
-        if (!printers_loaded_ || !IsSnapshotFresh(printers_refreshed_at_, kDynamicTtl)) {
-            RefreshPrintersAsync();
-        }
-        EnsureBluetoothLoaded();
-    } else if (next_tab == NavTab::Network) {
-        RefreshProxyAsync(false);
-        EnsureRadioNetworkLoaded();
-        if (!vpn_loaded_ || !IsSnapshotFresh(vpn_refreshed_at_, kDynamicTtl)) {
-            RefreshVpnEntriesAsync();
-        }
-    } else if (next_tab == NavTab::TimeAndLanguage) {
-        RefreshTimeAndInputAsync(false);
-    } else if (next_tab == NavTab::Security) {
-        if (ctx_.privacyService != nullptr) {
-            privacy_usage_ = ctx_.privacyService->GetUsageSnapshot();
-        }
-        if (!privacy_consent_loaded_ || !IsSnapshotFresh(privacy_refreshed_at_, kDynamicTtl)) {
-            RefreshPrivacyConsentAsync();
-        }
-        if (!defender_status_loaded_ || !IsSnapshotFresh(defender_refreshed_at_, kHeavyServiceTtl)) {
-            RefreshDefenderStatusAsync();
-        }
-    } else if (next_tab == NavTab::WindowsUpdate) {
-        if (!wu_loaded_ || !IsSnapshotFresh(wu_refreshed_at_, kHeavyServiceTtl)) {
-            RefreshWindowsUpdateSnapshotAsync(false);
-        }
-    } else if (next_tab == NavTab::About) {
-        RefreshDeviceAboutAsync(false);
-        if (!activation_loading_ &&
-            (!activation_snapshot_.queried || !activation_snapshot_.query_succeeded ||
-             activation_snapshot_.status != os::WindowsLicenseStatus::Licensed)) {
-            RefreshWindowsActivationAsync();
-        }
-    } else if (next_tab == NavTab::LiteShell) {
-        if (update_service_ != nullptr) {
-            update_snapshot_ = update_service_->GetSnapshot();
-        }
-        if ((!recording_gpus_loaded_ || !IsSnapshotFresh(recording_gpus_refreshed_at_, kStaticHwTtl)) &&
-            !recording_gpus_loading_) {
-            RefreshRecordingGpusAsync();
-        }
-    }
+    UpdateTabRegWatch(is_visible_ && mode_ == DialogMode::FullSettings);
+    RefreshActiveTabOnEnter(next_tab, false);
     if (root_widget_) {
         root_widget_->ResetScroll();
         root_widget_->RebuildRows();

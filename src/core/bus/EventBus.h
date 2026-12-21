@@ -212,6 +212,7 @@ struct RequestToggleFlyoutEvent {
     QuickSettingsTargetPage quickSettingsPage{QuickSettingsTargetPage::Main};
     SettingsTargetTab settingsTab{SettingsTargetTab::KeepCurrent};
     SettingsTargetSection settingsSection{SettingsTargetSection::None};
+    std::string settingsAnchorKey{};
     bool scrollToBottom{false};
 };
 

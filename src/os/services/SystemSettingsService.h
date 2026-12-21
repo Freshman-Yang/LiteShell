@@ -12,6 +12,11 @@ namespace liteshell::os {
 // - Printers & Scanners (Safe Read-Only Spooler SCM Check + Lazy winspool.drv)
 // ============================================================================
 
+struct DisplayColorProfileEntry {
+    std::wstring file_name;    // Installed filename under spool\drivers\color, e.g. L"sRGB Color Space Profile.icm"
+    std::wstring display_name; // Human-readable ICC description (desc/mluc), fallback to filename stem
+};
+
 struct DisplayAdvancedInfo {
     std::wstring gdi_device_name;
     bool is_primary{false};
@@ -25,15 +30,37 @@ struct DisplayAdvancedInfo {
     uint32_t recommended_dpi_percent{100};
     bool hdr_supported{false};
     bool hdr_enabled{false};
+    bool wcg_supported{false};          // Windows 11 Auto Color Management (ACM / WCG)
+    bool wcg_enabled{false};
     bool drr_supported{false};
     bool drr_enabled{false};
     uint32_t drr_virtual_hz{0};
     uint32_t drr_physical_hz{0};
+    std::wstring default_sdr_color_profile_file;
+    std::wstring default_sdr_color_profile_name;
+    std::vector<DisplayColorProfileEntry> sdr_color_profiles;
+    std::wstring default_hdr_color_profile_file;
+    std::wstring default_hdr_color_profile_name;
+    std::vector<DisplayColorProfileEntry> hdr_color_profiles;
 };
 
 [[nodiscard]] DisplayAdvancedInfo QueryDisplayAdvancedInfo(std::wstring_view gdi_device_name);
 [[nodiscard]] bool SetDisplayDpiScale(std::wstring_view gdi_device_name, uint32_t target_dpi_percent);
 [[nodiscard]] bool SetDisplayHdrEnabled(std::wstring_view gdi_device_name, bool enabled);
+[[nodiscard]] bool SetDisplayWcgEnabled(std::wstring_view gdi_device_name, bool enabled);
+[[nodiscard]] bool SetDisplayColorProfileDefault(
+    std::wstring_view gdi_device_name,
+    std::wstring_view profile_file_name,
+    bool is_hdr_profile);
+[[nodiscard]] bool AddDisplayColorProfileAssociation(
+    std::wstring_view gdi_device_name,
+    std::wstring_view profile_file_or_path,
+    bool is_hdr_profile,
+    bool set_as_default = true);
+[[nodiscard]] bool RemoveDisplayColorProfileAssociation(
+    std::wstring_view gdi_device_name,
+    std::wstring_view profile_file_name,
+    bool is_hdr_profile);
 [[nodiscard]] bool SetDisplayDrrEnabled(std::wstring_view gdi_device_name, bool enabled);
 [[nodiscard]] bool SetDisplayOrientation(
     std::wstring_view gdi_device_name,
@@ -57,6 +84,8 @@ enum class PowerButtonAction : uint8_t {
 struct PowerSettingsSnapshot {
     bool overlay_supported{false};
     bool split_mode_supported{false};
+    bool active_scheme_is_balanced{true};
+    std::wstring active_scheme_name;
     PowerPerformanceMode mode{PowerPerformanceMode::Balanced};
     PowerPerformanceMode ac_mode{PowerPerformanceMode::Balanced};
     PowerPerformanceMode dc_mode{PowerPerformanceMode::Balanced};
@@ -112,6 +141,8 @@ struct TouchpadSettingsSnapshot {
     uint32_t cursor_speed{10};             // 1..20
     bool feedback_supported{false};
     bool feedback_enabled{false};
+
+    bool operator==(const TouchpadSettingsSnapshot&) const noexcept = default;
 };
 
 [[nodiscard]] TouchpadSettingsSnapshot QueryTouchpadSettings();
@@ -152,14 +183,36 @@ void LaunchPrinterPreferences(std::wstring_view printer_name);
 void LaunchPrinterProperties(std::wstring_view printer_name);
 void LaunchScannerWizard();
 
+// ---------------------------------------------------------------------------
+// Multi-display topology (QueryDisplayConfig / SetDisplayConfig)
+// ---------------------------------------------------------------------------
+enum class DisplayTopologyMode : uint8_t {
+    Internal = 0, // PC screen only
+    Clone    = 1, // Duplicate
+    Extend   = 2, // Extend
+    External = 3, // Second screen only
+};
+
+[[nodiscard]] uint32_t CountAvailableDisplayTargets() noexcept;
+[[nodiscard]] DisplayTopologyMode QueryDisplayTopologyMode() noexcept;
+[[nodiscard]] uint32_t ToSetDisplayConfigFlag(DisplayTopologyMode mode) noexcept;
+[[nodiscard]] bool ApplyDisplayTopologyMode(DisplayTopologyMode mode) noexcept;
+
 } // namespace liteshell::os
 
 namespace liteshell {
+using os::ApplyDisplayTopologyMode;
 using os::ApplyTouchpadSettings;
+using os::CountAvailableDisplayTargets;
 using os::DisplayAdvancedInfo;
+using os::DisplayTopologyMode;
+using os::QueryDisplayTopologyMode;
+using os::ToSetDisplayConfigFlag;
 using os::LaunchPrinterAddWizard;
 using os::LaunchPrinterPreferences;
 using os::LaunchPrinterProperties;
+using os::AddDisplayColorProfileAssociation;
+using os::DisplayColorProfileEntry;
 using os::LaunchPrinterQueue;
 using os::LaunchScannerWizard;
 using os::PowerButtonAction;
@@ -172,12 +225,15 @@ using os::QueryEnergySaverBatteryThresholdPercent;
 using os::QueryPowerSettings;
 using os::QueryPrintersSnapshot;
 using os::QueryTouchpadSettings;
+using os::RemoveDisplayColorProfileAssociation;
 using os::SetConsoleLockOnWake;
 using os::SetDefaultPrinterByName;
+using os::SetDisplayColorProfileDefault;
 using os::SetDisplayDpiScale;
 using os::SetDisplayDrrEnabled;
 using os::SetDisplayHdrEnabled;
 using os::SetDisplayOrientation;
+using os::SetDisplayWcgEnabled;
 using os::SetEnergySaverBatteryThresholdPercent;
 using os::SetLidCloseAction;
 using os::SetPowerButtonAction;

@@ -67,6 +67,8 @@ add_library(LiteShell.OS STATIC
     services/WindowsUpdateService.cpp
     services/InputSettingsService.h
     services/InputSettingsService.cpp
+    services/AccessibilityAndInputService.h
+    services/AccessibilityAndInputService.cpp
     services/OcrModelManager.h
     services/OcrModelManager.cpp
     services/GpuEncoderDiscovery.h

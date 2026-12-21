@@ -154,12 +154,16 @@ void SettingsDialogWindow::SettingsRootWidget::CloseActiveModal() {
     Invalidate();
 }
 
-void SettingsDialogWindow::SettingsRootWidget::OpenActiveHoursPickerModal(int32_t start_hour, int32_t end_hour) {
+void SettingsDialogWindow::SettingsRootWidget::OpenActiveHoursPickerModal(
+    int32_t start_hour,
+    int32_t end_hour,
+    SettingsDialogWindow::TimeRangePickerTarget target) {
     if (owner_ == nullptr) {
         return;
     }
     SetColorPickerInputsVisible(false);
     ReleaseColorPickerGradientCaches();
+    owner_->time_range_picker_target_ = target;
     ah_start_hour_ = ((start_hour % 24) + 24) % 24;
     ah_end_hour_ = ((end_hour % 24) + 24) % 24;
     ah_dragging_col_ = -1;
@@ -181,7 +185,18 @@ void SettingsDialogWindow::SettingsRootWidget::CommitActiveHoursPickerModal() {
     }
     const int32_t s = ah_start_hour_;
     const int32_t e = ah_end_hour_;
+    const auto target = owner_->time_range_picker_target_;
     CloseActiveModal();
+    if (target == SettingsDialogWindow::TimeRangePickerTarget::DndSchedule) {
+        if (owner_->ctx_.configCenter != nullptr) {
+            auto cfg = owner_->ctx_.configCenter->GetConfig();
+            cfg.flyouts.notification_dnd_schedule_start_hour = static_cast<uint32_t>(s);
+            cfg.flyouts.notification_dnd_schedule_end_hour = static_cast<uint32_t>(e);
+            (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+        }
+        RebuildRows();
+        return;
+    }
     owner_->SetWindowsUpdateUxPrefAsync(L"active_hours", s, e);
 }
 
@@ -420,6 +435,27 @@ void SettingsDialogWindow::SettingsRootWidget::ScrollToNotificationsSection() no
         return;
     }
     ScrollToBottom();
+}
+
+void SettingsDialogWindow::SettingsRootWidget::NavigateToAnchorKey(const std::string& anchor_key) {
+    if (anchor_key.empty() || !owner_) {
+        return;
+    }
+    if (anchor_key == "accessibility") {
+        accessibility_expanded_ = true;
+        owner_->RefreshAccessibilityAndInputExtras();
+        RebuildRows();
+    }
+    for (const auto& row : rows_) {
+        if (row.anchor_key == anchor_key) {
+            const float target_y = (std::max)(0.0f, row.top_dip - kContentPadTopDip);
+            scroll_y_dip_ = std::clamp(target_y, 0.0f, GetMaxScrollDip());
+            smooth_scroll_.Cancel(GetHost(), scroll_y_dip_);
+            ArrangeHotspotEditInputs();
+            Invalidate();
+            return;
+        }
+    }
 }
 
 void SettingsDialogWindow::SettingsRootWidget::RebuildRows() {
@@ -1038,6 +1074,11 @@ std::wstring SettingsDialogWindow::SettingsRootWidget::GetTooltipTextAt(PointF l
             }
         } else if (row.kind == RowKind::Toggle) {
             right_ctrl_left = row.toggle_rect_dip.left - 12.0f;
+            for (const auto& btn : row.buttons) {
+                if (!btn.hidden) {
+                    right_ctrl_left = (std::min)(right_ctrl_left, btn.hit_rect_dip.left - 10.0f);
+                }
+            }
         } else if (row.kind == RowKind::Disclosure) {
             right_ctrl_left = card_right - 14.0f - 20.0f - 10.0f;
         } else if (!row.buttons.empty()) {
@@ -2030,6 +2071,10 @@ int32_t SettingsDialogWindow::SettingsRootWidget::GetActiveHoursSpan() const noe
 
 bool SettingsDialogWindow::SettingsRootWidget::IsActiveHoursSpanValid() const noexcept {
     const int32_t span = GetActiveHoursSpan();
+    if (owner_ != nullptr &&
+        owner_->time_range_picker_target_ == SettingsDialogWindow::TimeRangePickerTarget::DndSchedule) {
+        return span >= 1 && span <= 23;
+    }
     return span >= 1 && span <= 18;
 }
 
@@ -2345,6 +2390,20 @@ void SettingsDialogWindow::SettingsRootWidget::LayoutRowCoordinates() {
                 row.top_dip + (row.height_dip - 20.0f) * 0.5f,
                 40.0f,
                 20.0f);
+            if (!row.buttons.empty()) {
+                float right_cursor = row.toggle_rect_dip.left - 12.0f;
+                constexpr float kBtnH = 28.0f;
+                const float btn_y = row.top_dip + (row.height_dip - kBtnH) * 0.5f;
+                for (size_t b = row.buttons.size(); b > 0; --b) {
+                    auto& btn = row.buttons[b - 1];
+                    if (btn.hidden) {
+                        continue;
+                    }
+                    const float bw = ComputeInlineButtonWidthDip(btn);
+                    btn.hit_rect_dip = RectF::FromXYWH(right_cursor - bw, btn_y, bw, kBtnH);
+                    right_cursor -= (bw + 8.0f);
+                }
+            }
         } else if (row.kind == RowKind::ButtonStrip && !row.buttons.empty()) {
             const float content_left = card_left + 14.0f;
             const float content_right = (std::max)(content_left + 80.0f, card_right - 14.0f);
@@ -3129,6 +3188,12 @@ SettingsDialogWindow::SettingsRootWidget::HitTarget SettingsDialogWindow::Settin
                     row.toggle_rect_dip.bottom + 6.0f};
                 if (toggle_hit.Contains(content_pt)) {
                     return {HitTarget::Zone::RowToggle, i, 0};
+                }
+            }
+            for (size_t b = 0; b < row.buttons.size(); ++b) {
+                const auto& btn = row.buttons[b];
+                if (!btn.hidden && btn.enabled && btn.hit_rect_dip.Contains(content_pt)) {
+                    return {HitTarget::Zone::RowButton, i, b};
                 }
             }
             if (row.row_clickable && row.on_row_click) {
@@ -5450,6 +5515,19 @@ void SettingsDialogWindow::SettingsRootWidget::PaintContentViewport(
             const bool hov = row.enabled &&
                 (hovered_.zone == HitTarget::Zone::RowToggle && hovered_.primary_index == i);
             PaintToggleSwitch(ctx, trc, row.toggle_on, hov, is_dark, under_modal, row.enabled);
+            for (size_t b = 0; b < row.buttons.size(); ++b) {
+                if (row.buttons[b].hidden) {
+                    continue;
+                }
+                const RectF brc = row.buttons[b].hit_rect_dip.Offset(ox, oy);
+                right_ctrl_edge = (std::min)(right_ctrl_edge, brc.left);
+                right_ctrl_left = (std::min)(right_ctrl_left, brc.left - 10.0f);
+                const bool bhov = (hovered_.zone == HitTarget::Zone::RowButton &&
+                                   hovered_.primary_index == i && hovered_.secondary_index == b);
+                const bool bprs = (pressed_.zone == HitTarget::Zone::RowButton &&
+                                   pressed_.primary_index == i && pressed_.secondary_index == b);
+                PaintInlineButton(ctx, row.buttons[b], brc, bhov, bprs, is_dark, under_modal);
+            }
         } else if (row.kind == RowKind::Disclosure) {
             const bool hov = row.enabled &&
                 (hovered_.zone == HitTarget::Zone::RowToggle && hovered_.primary_index == i);
@@ -6536,9 +6614,13 @@ void SettingsDialogWindow::SettingsRootWidget::PaintActiveHoursPickerModal(
     const ColorRgba accent = ctx.brushes->GetBrushColor(core::ThemeBrushRole::Accent);
 
     // Title
+    const bool is_dnd_picker =
+        (owner_ != nullptr &&
+         owner_->time_range_picker_target_ == SettingsDialogWindow::TimeRangePickerTarget::DndSchedule);
     if (text_pri) {
         if (auto layout = ctx.brushes->CreateTextLayout(
-                TrZhEn(L"活跃时间", L"Active hours"),
+                is_dnd_picker ? TrZhEn(L"勿扰时间", L"Quiet hours")
+                              : TrZhEn(L"活跃时间", L"Active hours"),
                 core::TextFormatRole::Subtitle,
                 ahl.title_rc.Width(),
                 ahl.title_rc.Height(),
@@ -6658,10 +6740,12 @@ void SettingsDialogWindow::SettingsRootWidget::PaintActiveHoursPickerModal(
 
     // Live duration line
     const int32_t span = GetActiveHoursSpan();
-    const bool valid = (span >= 1 && span <= 18);
+    const bool valid = IsActiveHoursSpanValid();
     std::wstring status_text;
     if (!valid) {
-        status_text = std::wstring(TrZhEn(L"时长需为 1–18 小时", L"Must be 1–18 hours"));
+        status_text = std::wstring(
+            is_dnd_picker ? TrZhEn(L"开始与结束时间不能相同", L"Start and end times can't be the same")
+                          : TrZhEn(L"时长需为 1–18 小时", L"Must be 1–18 hours"));
     } else {
         const bool overnight = (ah_end_hour_ < ah_start_hour_);
         if (I18n::IsEnglish()) {

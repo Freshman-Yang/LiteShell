@@ -1,6 +1,8 @@
 #pragma once
 
 #include "os/pch.h"
+#include "os/services/AccessibilityAndInputService.h"
+#include "os/services/AudioEndpointService.h"
 #include "os/services/BluetoothService.h"
 #include "os/services/DefenderSecurityService.h"
 #include "os/services/PrivacyAccessService.h"
@@ -92,7 +94,8 @@ public:
     void ShowSettings(
         HMONITOR preferred_monitor = nullptr,
         std::optional<NavTab> target_tab = std::nullopt,
-        ScrollTarget scroll_target = ScrollTarget::None);
+        ScrollTarget scroll_target = ScrollTarget::None,
+        std::string anchor_key = {});
     void ShowUninstallConfirm(HMONITOR preferred_monitor = nullptr);
     void HideDialog(bool notify_bus = true);
     void ToggleSettings(
@@ -117,9 +120,19 @@ public:
     }
 
     void SetUpdateService(UpdateService* update_service) noexcept;
+    void SetDoNotDisturbCallbacks(
+        std::function<bool()> get_effective_cb,
+        std::function<void(bool)> set_effective_cb,
+        std::function<void(bool)> set_schedule_enabled_cb) {
+        get_effective_dnd_cb_ = std::move(get_effective_cb);
+        set_effective_dnd_cb_ = std::move(set_effective_cb);
+        set_dnd_schedule_enabled_cb_ = std::move(set_schedule_enabled_cb);
+    }
+    void OnDoNotDisturbStateChanged();
     void OnUpdateStateChanged(const UpdateSnapshot& snapshot);
     void OnRadioNetworkStateChanged(const os::RadioNetworkSnapshot& snapshot);
     void OnBluetoothStateChanged(const os::BluetoothSnapshot& snapshot);
+    void OnAudioStateChanged(const os::AudioEndpointSnapshot& snapshot);
 
 protected:
     std::optional<LRESULT> HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) override;
@@ -159,6 +172,11 @@ private:
         SolidWallpaper = 1,
     };
 
+    enum class TimeRangePickerTarget : uint8_t {
+        WuActiveHours = 0,
+        DndSchedule = 1,
+    };
+
     enum class InlineToastKind : uint8_t {
         None = 0,
         Info,
@@ -192,8 +210,11 @@ private:
         DialogMode mode,
         HMONITOR preferred_monitor,
         std::optional<NavTab> target_tab = std::nullopt,
-        ScrollTarget scroll_target = ScrollTarget::None);
+        ScrollTarget scroll_target = ScrollTarget::None,
+        std::string anchor_key = {});
     bool EnsureWindowAndSurface(const RectI& initial_bounds_px, uint32_t initial_dpi);
+    void RegisterPowerNotifications() noexcept;
+    void UnregisterPowerNotifications() noexcept;
     void ReleaseIdleWindowAndWidgets() noexcept;
     void ScheduleIdleTeardown() noexcept;
     void SetActiveModal(OverlayModalKind kind) noexcept;
@@ -266,7 +287,8 @@ private:
     void LaunchWindowsFirewallCpl();
 
     // Windows Update tab async operations & modal confirmations
-    void RefreshWindowsUpdateSnapshotAsync(bool online_scan = false);
+    void RefreshWindowsUpdatePolicyOnly(bool rebuild_now = true);
+    void RefreshWindowsUpdateSnapshotAsync(bool online_scan = false, bool rebuild_now = true);
     void CancelWindowsUpdateScanOrInstall();
     void SetWindowsUpdatePauseAsync(int32_t days, bool extend_from_current, bool then_scan = false);
     void SetWindowsUpdateUxPrefAsync(std::wstring pref_key, int32_t v1, int32_t v2);
@@ -285,7 +307,9 @@ private:
     bool ApplySelectedDisplayRefreshRate(uint32_t new_hz);
     bool ApplySelectedDisplayResolution(uint32_t width, uint32_t height);
     bool ApplySelectedDisplayOrientation(uint32_t new_orientation);
+    bool ApplySelectedDisplayTopology(os::DisplayTopologyMode mode);
     void ArmDisplayRevertConfirmation(std::wstring dev_name, const DEVMODEW& prev_dm);
+    void ArmTopologyRevertConfirmation(os::DisplayTopologyMode prev_mode);
     void ConfirmPendingResolutionChange();
     void RevertPendingResolutionChange();
 
@@ -309,6 +333,8 @@ private:
     void ToggleLockScreenPolicyAsync(uint8_t policy_kind, bool enable);
     void RefreshLockScreenInfo();
     void RefreshMouseSettingsSnapshot();
+    void RefreshAccessibilityAndInputExtras();
+    [[nodiscard]] bool SyncLiveDeviceInputSnapshots();
     void RefreshDateTimeSnapshot();
     void RefreshProxySnapshot();
     void RefreshDeviceAboutSnapshot();
@@ -321,6 +347,12 @@ private:
     void EnsureRadioNetworkLoaded();
     void EnsureBluetoothLoaded();
     void SetRadioFullModeHold(bool hold) noexcept;
+    void RefreshActiveTabOnEnter(NavTab tab, bool is_fresh_open);
+    void RefreshShellExtensionsCatalogAsync();
+    void UpdateTabRegWatch(bool active) noexcept;
+    void HandleTabRegWatchDebounce();
+    void HandleDeviceChangeDebounce();
+    static void CALLBACK OnTabRegChanged(PVOID context, BOOLEAN timer_or_wait_fired) noexcept;
     void OpenQuickSettingsPage(events::QuickSettingsTargetPage page);
     void LaunchBluetoothFileTransfer();
     void RequestToggleNetworkAdapter(const std::wstring& alias, bool enable);
@@ -369,6 +401,7 @@ private:
     void DestroyWindowIcons() noexcept;
     void BrowseAndAddCustomScanFolder();
     void BrowseScreenCaptureSaveDir(bool is_record);
+    void BrowseAndAddDisplayColorProfile(std::wstring dev_name, bool is_hdr_profile);
     void OpenConfigFolderInFileManager();
     void OpenLogsFolderInFileManager();
     void ClearLogsAndDumpsWithToast();
@@ -409,15 +442,25 @@ private:
     bool tracking_nc_mouse_leave_ = false;
     bool nc_max_btn_pressed_ = false;
     SizeF saved_normal_size_dip_{kSettingsWidthDip, kSettingsHeightDip};
+    [[nodiscard]] bool GetEffectiveDoNotDisturb() const;
+    void SetEffectiveDoNotDisturb(bool enabled);
+    void SetDoNotDisturbScheduleEnabled(bool enabled);
+
     OverlayModalKind active_modal_ = OverlayModalKind::None;
     ColorPickerTarget color_picker_target_ = ColorPickerTarget::AccentColor;
+    TimeRangePickerTarget time_range_picker_target_ = TimeRangePickerTarget::WuActiveHours;
+    std::function<bool()> get_effective_dnd_cb_;
+    std::function<void(bool)> set_effective_dnd_cb_;
+    std::function<void(bool)> set_dnd_schedule_enabled_cb_;
     bool keep_user_config_ = false;
     bool uninstall_launched_ = false;
 
     bool has_pending_resolution_revert_ = false;
+    bool revert_is_topology_ = false;
     int32_t resolution_revert_seconds_ = 15;
     std::wstring revert_display_device_;
     DEVMODEW revert_display_devmode_{};
+    os::DisplayTopologyMode revert_display_topology_ = os::DisplayTopologyMode::Internal;
 
     POINT drag_start_cursor_screen_{0, 0};
     RectI drag_start_window_bounds_{};
@@ -430,6 +473,8 @@ private:
 
     std::vector<DisplayAdapterSnapshot> displays_;
     size_t selected_display_index_ = 0;
+    uint32_t display_target_count_ = 1u;
+    os::DisplayTopologyMode display_topology_mode_ = os::DisplayTopologyMode::Internal;
     os::TouchpadSettingsSnapshot touchpad_snapshot_{};
     os::PrintersSnapshot printers_snapshot_{};
     bool hardware_loaded_ = false;
@@ -526,6 +571,9 @@ private:
     bool lock_screen_policy_busy_ = false;
     os::MouseSettingsSnapshot mouse_snapshot_{};
     bool mouse_snapshot_loaded_ = false;
+    os::AccessibilitySettingsSnapshot accessibility_snapshot_{};
+    os::KeyboardAndMouseExtraSnapshot kbd_mouse_extras_{};
+    bool accessibility_loaded_ = false;
     os::DateTimeSnapshot datetime_snapshot_{};
     bool datetime_loaded_ = false;
     bool datetime_syncing_ = false;
@@ -581,6 +629,23 @@ private:
     os::RadioNetworkSnapshot radio_snapshot_{};
     bool radio_snapshot_loaded_ = false;
     bool holding_radio_full_mode_ = false;
+    struct TabRegWatchSlot {
+        HKEY key = nullptr;
+        HANDLE event = nullptr;
+        HANDLE wait_handle = nullptr;
+        HWND target_hwnd = nullptr;
+        BOOL watch_subtree = TRUE;
+        DWORD notify_filter = 0;
+    };
+    static constexpr size_t kMaxTabRegWatchSlots = 8;
+    std::array<TabRegWatchSlot, kMaxTabRegWatchSlots> tab_reg_watches_{};
+    bool tab_reg_watch_active_ = false;
+    NavTab tab_reg_watch_tab_ = NavTab::Personalization;
+    bool color_filtering_watching_parent_ = false;
+    bool last_known_mic_muted_ = false;
+    bool has_last_known_mic_muted_ = false;
+    uint64_t shell_ext_scan_seq_ = 0;
+    bool shell_ext_scanning_ = false;
     std::wstring adapter_busy_alias_;
     bool wifi_secret_loading_ = false;
     uint64_t wifi_secret_seq_ = 0;
@@ -594,6 +659,9 @@ private:
     std::wstring prompt_modal_error_;
     HICON window_icon_big_ = nullptr;
     HICON window_icon_small_ = nullptr;
+    HPOWERNOTIFY power_scheme_notify_ = nullptr;
+    HPOWERNOTIFY power_personality_notify_ = nullptr;
+    HPOWERNOTIFY power_saving_notify_ = nullptr;
 
     // Microsoft Defender Security tab state (only queried on demand when Defender is present)
     struct DefenderPrefsDraft {

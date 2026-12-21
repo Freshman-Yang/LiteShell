@@ -214,14 +214,45 @@ void SettingsDialogWindow::SettingsRootWidget::BuildTaskbarAndPanelsTab(const co
                 L"静音并隐藏弹窗，通知仅收纳到通知中心",
                 L"Silence banners and sounds; keep notifications in Notification Center"));
             r.height_dip = kCardRowTallHeightDip;
-            r.toggle_on = app_cfg.flyouts.notification_do_not_disturb;
+            r.toggle_on = owner_ ? owner_->GetEffectiveDoNotDisturb()
+                                 : app_cfg.flyouts.notification_do_not_disturb;
             r.on_toggle = [this](bool on) {
-                if (!owner_ || !owner_->ctx_.configCenter) return;
-                auto cfg = owner_->ctx_.configCenter->GetConfig();
-                cfg.flyouts.notification_do_not_disturb = on;
-                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                if (!owner_) return;
+                owner_->SetEffectiveDoNotDisturb(on);
                 RebuildRows();
             };
+            rows_.push_back(std::move(r));
+        }
+
+        {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(L"定时勿扰", L"Schedule do not disturb"));
+            r.height_dip = kCardRowCompactHeightDip;
+            r.toggle_on = app_cfg.flyouts.notification_dnd_schedule_enabled;
+            r.on_toggle = [this](bool on) {
+                if (!owner_) return;
+                owner_->SetDoNotDisturbScheduleEnabled(on);
+                RebuildRows();
+            };
+            if (app_cfg.flyouts.notification_dnd_schedule_enabled) {
+                const int32_t start_h = static_cast<int32_t>(
+                    app_cfg.flyouts.notification_dnd_schedule_start_hour % 24u);
+                const int32_t end_h = static_cast<int32_t>(
+                    app_cfg.flyouts.notification_dnd_schedule_end_hour % 24u);
+
+                InlineActionBtn time_btn{};
+                time_btn.label = std::format(L"{:02d}:00 – {:02d}:00", start_h, end_h);
+                time_btn.dropdown_chevron = true;
+                time_btn.min_width_dip = 124.0f;
+                time_btn.on_click = [this, start_h, end_h](const RectI&) {
+                    OpenActiveHoursPickerModal(
+                        start_h,
+                        end_h,
+                        SettingsDialogWindow::TimeRangePickerTarget::DndSchedule);
+                };
+                r.buttons.push_back(std::move(time_btn));
+            }
             rows_.push_back(std::move(r));
         }
 
@@ -241,6 +272,29 @@ void SettingsDialogWindow::SettingsRootWidget::BuildTaskbarAndPanelsTab(const co
                 (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
                 RebuildRows();
             };
+            rows_.push_back(std::move(r));
+        }
+
+        {
+            const uint32_t cur_ms = std::clamp(app_cfg.flyouts.notification_timeout_ms, 1500u, 30000u);
+            const uint32_t cur_sec = (cur_ms + 500u) / 1000u;
+            SettingRow r{};
+            r.kind = RowKind::Dropdown;
+            r.title = std::wstring(TrZhEn(L"通知弹窗时长", L"Notification duration"));
+            r.height_dip = kCardRowCompactHeightDip;
+
+            InlineActionBtn combo{};
+            if (cur_ms == 5000u) {
+                combo.label = std::wstring(TrZhEn(L"5 秒 (默认)", L"5 s (Default)"));
+            } else {
+                combo.label = std::format(L"{} {}", cur_sec, TrZhEn(L"秒", L"s"));
+            }
+            combo.dropdown_chevron = true;
+            combo.min_width_dip = 112.0f;
+            combo.on_click = [this, cur_ms](const RectI& anchor_px) {
+                ShowNotificationTimeoutDropdownMenu(cur_ms, anchor_px);
+            };
+            r.buttons.push_back(std::move(combo));
             rows_.push_back(std::move(r));
         }
 
@@ -456,6 +510,50 @@ void SettingsDialogWindow::SettingsRootWidget::ShowClockDateFormatDropdownMenu(
     placement.anchor_pt = PointI{anchor_px.left, anchor_px.bottom + 2};
     placement.exclude_rect = anchor_px;
     placement.monitor = owner_->active_monitor_;
+    placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+    placement.dismiss_other_flyouts = false;
+    (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+        owner_->GetHwnd(), placement, std::move(items));
+}
+
+void SettingsDialogWindow::SettingsRootWidget::ShowNotificationTimeoutDropdownMenu(
+    uint32_t current_ms,
+    const RectI& anchor_px) {
+    if (!owner_) return;
+    EnsureSharedPopupReady();
+
+    static constexpr std::array<uint32_t, 6> kPresetsMs = {
+        3000u, 5000u, 7000u, 10000u, 15000u, 30000u,
+    };
+    std::vector<ui::PopupMenuItem> items;
+    items.reserve(kPresetsMs.size());
+    auto alive = owner_->alive_token_;
+    for (const uint32_t ms : kPresetsMs) {
+        const uint32_t sec = ms / 1000u;
+        ui::PopupMenuItem item{};
+        item.label = (ms == 5000u)
+            ? std::wstring(TrZhEn(L"5 秒 (默认)", L"5 s (Default)"))
+            : std::format(L"{} {}", sec, TrZhEn(L"秒", L"s"));
+        item.is_checked = (current_ms == ms);
+        item.is_radio_check = true;
+        item.on_invoke = [this, alive, ms]() {
+            if (!alive || !alive->alive.load(std::memory_order_acquire) ||
+                !owner_ || !owner_->ctx_.configCenter) {
+                return;
+            }
+            auto cfg = owner_->ctx_.configCenter->GetConfig();
+            cfg.flyouts.notification_timeout_ms = ms;
+            (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            RebuildRows();
+        };
+        items.push_back(std::move(item));
+    }
+
+    ui::PopupMenuPlacement placement{};
+    placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+    placement.exclude_rect = anchor_px;
+    placement.monitor = owner_->active_monitor_;
+    placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
     placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
     placement.dismiss_other_flyouts = false;
     (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(

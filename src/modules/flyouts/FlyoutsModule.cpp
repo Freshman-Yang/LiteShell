@@ -154,6 +154,11 @@ public:
                     notification_center_window_->HidePanel();
                 }
             });
+            notification_center_window_->SetDndStateChangedCallback([this](bool) {
+                if (settings_window_) {
+                    settings_window_->OnDoNotDisturbStateChanged();
+                }
+            });
         }
 
         if (run_dialog_window_) {
@@ -173,6 +178,26 @@ public:
         if (settings_window_) {
             settings_window_->Initialize(ctx_);
             settings_window_->SetUpdateService(update_service_.get());
+            settings_window_->SetDoNotDisturbCallbacks(
+                [this]() {
+                    if (notification_center_window_) {
+                        return notification_center_window_->IsDoNotDisturb();
+                    }
+                    if (ctx_.configCenter != nullptr) {
+                        return ctx_.configCenter->GetConfig().flyouts.notification_do_not_disturb;
+                    }
+                    return false;
+                },
+                [this](bool on) {
+                    if (notification_center_window_) {
+                        notification_center_window_->SetDoNotDisturb(on);
+                    }
+                },
+                [this](bool on) {
+                    if (notification_center_window_) {
+                        notification_center_window_->SetDoNotDisturbScheduleEnabled(on);
+                    }
+                });
             settings_window_->SetVisibilityChangedCallback([this](bool visible, HMONITOR mon) {
                 PublishVisibilityChanged(FlyoutKind::SettingsDialog, visible, mon);
             });
@@ -505,7 +530,9 @@ private:
                 if (ctx_.configCenter != nullptr) {
                     const auto cfg = ctx_.configCenter->GetConfig();
                     enabled = cfg.flyouts.notifications_enabled;
-                    dnd = cfg.flyouts.notification_do_not_disturb;
+                    dnd = notification_center_window_
+                        ? notification_center_window_->IsDoNotDisturb()
+                        : cfg.flyouts.notification_do_not_disturb;
                     if (!is_internal && !cfg.flyouts.notification_muted_apps.empty()) {
                         auto to_low = [](std::wstring_view sv) {
                             std::wstring out;
@@ -650,6 +677,9 @@ private:
 
         system_status_sub_ = ctx_.eventBus->SubscribeScoped<events::SystemStatusChangedEvent>(
             [this](const events::SystemStatusChangedEvent&) {
+                if (notification_center_window_) {
+                    notification_center_window_->ReevaluateDoNotDisturbSchedule();
+                }
                 if (quick_settings_window_) {
                     quick_settings_window_->OnExternalPowerSaverStateChanged();
                 }
@@ -894,7 +924,8 @@ private:
                         }
                         break;
                 }
-                settings_window_->ShowSettings(ev.anchorMonitor, target_tab, scroll_target);
+                settings_window_->ShowSettings(
+                    ev.anchorMonitor, target_tab, scroll_target, ev.settingsAnchorKey);
             } else {
                 settings_window_->ToggleSettings(ev.anchorMonitor, target_tab);
             }
@@ -927,6 +958,9 @@ private:
                     }
                     if (quick_settings_window_) {
                         quick_settings_window_->OnAudioStateChanged(snapshot);
+                    }
+                    if (settings_window_) {
+                        settings_window_->OnAudioStateChanged(snapshot);
                     }
                     if (ctx_.eventBus != nullptr) {
                         ctx_.eventBus->Publish(events::SystemStatusChangedEvent{});

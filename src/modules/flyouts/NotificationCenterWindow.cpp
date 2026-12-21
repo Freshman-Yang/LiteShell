@@ -36,6 +36,57 @@ constexpr float kScrollWheelStepDip = 48.0f;
 constexpr UINT_PTR kTooltipTimerId = 1;
 constexpr UINT kTooltipDelayMs = 350;
 
+[[nodiscard]] bool IsHourInDndWindow(int32_t hour, int32_t start_hour, int32_t end_hour) noexcept {
+    if (start_hour == end_hour) {
+        return false;
+    }
+    return (start_hour < end_hour)
+        ? (hour >= start_hour && hour < end_hour)
+        : (hour >= start_hour || hour < end_hour);
+}
+
+[[nodiscard]] uint32_t MsUntilNextDndBoundary(
+    const SYSTEMTIME& local, int32_t start_hour, int32_t end_hour, bool in_window) noexcept {
+    constexpr int64_t kMsPerDay = 86400000LL;
+    const int64_t now_ms =
+        ((static_cast<int64_t>(local.wHour) * 60LL + local.wMinute) * 60LL + local.wSecond) * 1000LL +
+        local.wMilliseconds;
+    const int64_t target_ms = static_cast<int64_t>(in_window ? end_hour : start_hour) * 3600000LL;
+    int64_t delta = target_ms - now_ms;
+    if (delta <= 0) {
+        delta += kMsPerDay;
+    }
+    return static_cast<uint32_t>(std::clamp<int64_t>(delta + 100LL, 250LL, 60000LL));
+}
+
+[[nodiscard]] int64_t DaysFromCivilDate(int32_t y, uint32_t m, uint32_t d) noexcept {
+    y -= (m <= 2u) ? 1 : 0;
+    const int32_t era = (y >= 0 ? y : y - 399) / 400;
+    const uint32_t yoe = static_cast<uint32_t>(y - era * 400);
+    const uint32_t doy = (153u * (m + (m > 2u ? static_cast<uint32_t>(-3) : 9u)) + 2u) / 5u + d - 1u;
+    const uint32_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    return static_cast<int64_t>(era) * 146097LL + static_cast<int64_t>(doe) - 719468LL;
+}
+
+[[nodiscard]] int64_t ComputeDndSchedulePeriodKey(
+    const SYSTEMTIME& local,
+    int32_t start_hour,
+    int32_t end_hour,
+    bool in_window) noexcept {
+    int64_t anchor_day = DaysFromCivilDate(local.wYear, local.wMonth, local.wDay);
+    const int32_t hour = static_cast<int32_t>(local.wHour);
+    if (start_hour > end_hour) {
+        if (in_window && hour < end_hour) {
+            --anchor_day;
+        }
+    } else {
+        if (!in_window && hour < start_hour) {
+            --anchor_day;
+        }
+    }
+    return (anchor_day << 1) | (in_window ? 1LL : 0LL);
+}
+
 [[nodiscard]] std::wstring ToLowerWideLocal(std::wstring_view sv) {
     std::wstring out;
     out.reserve(sv.size());
@@ -110,6 +161,13 @@ NotificationCenterWindow::~NotificationCenterWindow() noexcept {
 
 bool NotificationCenterWindow::Initialize(const ShellHostContext& ctx) {
     ctx_ = ctx;
+    alive_token_ = std::make_shared<std::atomic<bool>>(true);
+    if (schedule_timer_ == nullptr) {
+        schedule_timer_ = ::CreateThreadpoolTimer(
+            &NotificationCenterWindow::OnScheduleTimerCallback,
+            this,
+            nullptr);
+    }
     if (ctx_.configCenter != nullptr) {
         ApplyConfig(ctx_.configCenter->GetConfig().flyouts);
     } else {
@@ -157,6 +215,14 @@ void NotificationCenterWindow::PublishStateIfChanged(bool force) {
 }
 
 void NotificationCenterWindow::Shutdown() noexcept {
+    if (alive_token_) {
+        alive_token_->store(false, std::memory_order_release);
+    }
+    StopScheduleTimer();
+    if (schedule_timer_ != nullptr) {
+        ::CloseThreadpoolTimer(schedule_timer_);
+        schedule_timer_ = nullptr;
+    }
     DismissTooltip();
     is_visible_ = false;
     tracking_mouse_leave_ = false;
@@ -179,11 +245,159 @@ void NotificationCenterWindow::Shutdown() noexcept {
 }
 
 void NotificationCenterWindow::ApplyConfig(const FlyoutsConfig& cfg) {
-    do_not_disturb_ = cfg.notification_do_not_disturb;
+    const int32_t next_start = static_cast<int32_t>(cfg.notification_dnd_schedule_start_hour % 24u);
+    const int32_t next_end = static_cast<int32_t>(cfg.notification_dnd_schedule_end_hour % 24u);
+    const bool schedule_changed =
+        (dnd_schedule_enabled_ != cfg.notification_dnd_schedule_enabled) ||
+        (dnd_schedule_start_hour_ != next_start) ||
+        (dnd_schedule_end_hour_ != next_end);
+
+    if (schedule_changed) {
+        last_schedule_in_window_.reset();
+        last_schedule_period_key_.reset();
+    }
+
+    manual_do_not_disturb_ = cfg.notification_do_not_disturb;
+    dnd_schedule_enabled_ = cfg.notification_dnd_schedule_enabled;
+    dnd_schedule_start_hour_ = next_start;
+    dnd_schedule_end_hour_ = next_end;
+
+    EvaluateDoNotDisturbSchedule(!has_published_state_);
+}
+
+void NotificationCenterWindow::UpdateScheduleTimer(uint32_t delay_ms) noexcept {
+    if (schedule_timer_ == nullptr) {
+        return;
+    }
+    const uint32_t clamped_ms = std::clamp(delay_ms, 250u, 60000u);
+    ULARGE_INTEGER uli{};
+    uli.QuadPart = static_cast<ULONGLONG>(-static_cast<LONGLONG>(clamped_ms) * 10000LL);
+    FILETIME due{};
+    due.dwLowDateTime = uli.LowPart;
+    due.dwHighDateTime = uli.HighPart;
+    ::SetThreadpoolTimer(schedule_timer_, &due, 0, 100);
+}
+
+void NotificationCenterWindow::StopScheduleTimer() noexcept {
+    if (schedule_timer_ != nullptr) {
+        ::SetThreadpoolTimer(schedule_timer_, nullptr, 0, 0);
+        ::WaitForThreadpoolTimerCallbacks(schedule_timer_, TRUE);
+    }
+}
+
+void CALLBACK NotificationCenterWindow::OnScheduleTimerCallback(
+    PTP_CALLBACK_INSTANCE /*instance*/,
+    PVOID context,
+    PTP_TIMER /*timer*/) noexcept {
+    auto* self = static_cast<NotificationCenterWindow*>(context);
+    if (self == nullptr) {
+        return;
+    }
+    auto token = self->alive_token_;
+    if (!token || !token->load(std::memory_order_acquire) || self->ctx_.eventBus == nullptr) {
+        return;
+    }
+    self->ctx_.eventBus->PostCallbackToMainThread([self, token]() {
+        if (!token || !token->load(std::memory_order_acquire)) {
+            return;
+        }
+        self->ReevaluateDoNotDisturbSchedule();
+    });
+}
+
+void NotificationCenterWindow::EvaluateDoNotDisturbSchedule(bool force_publish) {
+    bool next_dnd = manual_do_not_disturb_;
+    if (dnd_schedule_enabled_ && dnd_schedule_start_hour_ != dnd_schedule_end_hour_) {
+        SYSTEMTIME st{};
+        ::GetLocalTime(&st);
+        const bool in_window = IsHourInDndWindow(
+            static_cast<int32_t>(st.wHour), dnd_schedule_start_hour_, dnd_schedule_end_hour_);
+        const int64_t period_key = ComputeDndSchedulePeriodKey(
+            st, dnd_schedule_start_hour_, dnd_schedule_end_hour_, in_window);
+        UpdateScheduleTimer(MsUntilNextDndBoundary(st, dnd_schedule_start_hour_, dnd_schedule_end_hour_, in_window));
+
+        if (!last_schedule_in_window_.has_value() ||
+            *last_schedule_in_window_ != in_window ||
+            !last_schedule_period_key_.has_value() ||
+            *last_schedule_period_key_ != period_key) {
+            last_schedule_in_window_ = in_window;
+            last_schedule_period_key_ = period_key;
+            next_dnd = in_window;
+        } else {
+            next_dnd = do_not_disturb_;
+        }
+    } else {
+        last_schedule_in_window_.reset();
+        last_schedule_period_key_.reset();
+        if (schedule_timer_ != nullptr) {
+            ::SetThreadpoolTimer(schedule_timer_, nullptr, 0, 0);
+        }
+    }
+
+    const bool changed = (next_dnd != do_not_disturb_);
+    do_not_disturb_ = next_dnd;
+    PublishStateIfChanged(force_publish);
+
+    if (changed && dnd_state_changed_cb_) {
+        dnd_state_changed_cb_(do_not_disturb_);
+    }
+    if (changed && is_visible_) {
+        RenderFrame();
+    }
+}
+
+void NotificationCenterWindow::ReevaluateDoNotDisturbSchedule() {
+    EvaluateDoNotDisturbSchedule(false);
+}
+
+void NotificationCenterWindow::SetDoNotDisturb(bool enabled) {
+    if (enabled == do_not_disturb_) {
+        return;
+    }
+
+    do_not_disturb_ = enabled;
+    if (!dnd_schedule_enabled_ || dnd_schedule_start_hour_ == dnd_schedule_end_hour_) {
+        manual_do_not_disturb_ = enabled;
+        if (ctx_.configCenter != nullptr) {
+            AppConfig cfg = ctx_.configCenter->GetConfig();
+            if (cfg.flyouts.notification_do_not_disturb != enabled) {
+                cfg.flyouts.notification_do_not_disturb = enabled;
+                (void)ctx_.configCenter->SaveConfig(cfg, true);
+            }
+        }
+    } else if (!enabled && manual_do_not_disturb_ && ctx_.configCenter != nullptr) {
+        manual_do_not_disturb_ = false;
+        AppConfig cfg = ctx_.configCenter->GetConfig();
+        if (cfg.flyouts.notification_do_not_disturb) {
+            cfg.flyouts.notification_do_not_disturb = false;
+            (void)ctx_.configCenter->SaveConfig(cfg, true);
+        }
+    }
+
     PublishStateIfChanged();
+    if (dnd_state_changed_cb_) {
+        dnd_state_changed_cb_(do_not_disturb_);
+    }
     if (is_visible_) {
         RenderFrame();
     }
+}
+
+void NotificationCenterWindow::SetDoNotDisturbScheduleEnabled(bool enabled) {
+    if (ctx_.configCenter == nullptr) {
+        return;
+    }
+    AppConfig cfg = ctx_.configCenter->GetConfig();
+    const bool keep_manual_on = (!enabled && do_not_disturb_ && !last_schedule_in_window_.value_or(false));
+    last_schedule_in_window_.reset();
+    last_schedule_period_key_.reset();
+
+    cfg.flyouts.notification_dnd_schedule_enabled = enabled;
+    cfg.flyouts.notification_do_not_disturb = keep_manual_on;
+    manual_do_not_disturb_ = keep_manual_on;
+    dnd_schedule_enabled_ = enabled;
+    (void)ctx_.configCenter->SaveConfig(cfg, true);
+    EvaluateDoNotDisturbSchedule(false);
 }
 
 void NotificationCenterWindow::RecordNotification(const ShowNotificationToastEvent& event) {
@@ -854,19 +1068,10 @@ ID2D1Bitmap1* NotificationCenterWindow::EnsureItemIconBitmap(HistoryItem& item) 
 }
 
 void NotificationCenterWindow::ToggleDoNotDisturb() {
-    do_not_disturb_ = !do_not_disturb_;
-    if (ctx_.configCenter != nullptr) {
-        AppConfig cfg = ctx_.configCenter->GetConfig();
-        cfg.flyouts.notification_do_not_disturb = do_not_disturb_;
-        (void)ctx_.configCenter->SaveConfig(cfg, true);
-    }
-    PublishStateIfChanged();
+    SetDoNotDisturb(!do_not_disturb_);
     DismissTooltip();
     tooltip_suppressed_zone_ = HitZone::DndButton;
     tooltip_suppressed_item_index_ = -1;
-    if (is_visible_) {
-        RenderFrame();
-    }
 }
 
 void NotificationCenterWindow::ActivateItem(size_t index) {
@@ -1897,6 +2102,10 @@ std::optional<LRESULT> NotificationCenterWindow::HandleMessage(
             }
             return 0;
         }
+
+        case WM_TIMECHANGE:
+            ReevaluateDoNotDisturbSchedule();
+            return 0;
 
         case WM_CLOSE:
             if (request_close_all_cb_) {

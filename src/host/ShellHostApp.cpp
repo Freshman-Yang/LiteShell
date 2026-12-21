@@ -1279,6 +1279,13 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
             }
             return 0;
 
+        case WM_TIMECHANGE:
+            if (night_light_service_.IsRunning()) {
+                night_light_service_.OnTimeChanged();
+            }
+            event_bus_.Publish(events::SystemStatusChangedEvent{});
+            return 0;
+
         case WM_SETTINGCHANGE:
             work_area_mgr_.OnDisplayOrSettingChange(msg, wparam, lparam);
             theme_manager_.HandleSystemBroadcastMessage(msg, wparam, lparam);

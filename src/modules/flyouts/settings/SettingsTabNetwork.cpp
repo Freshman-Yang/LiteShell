@@ -1475,7 +1475,7 @@ void SettingsDialogWindow::SettingsRootWidget::BuildNetworkTab() {
                                 ExitNetIpDnsEditMode(false);
                             }
                             owner_->expanded_adapter_guid_ = guid_copy;
-                            owner_->RefreshAdapterDetailsAsync(guid_copy, false);
+                            owner_->RefreshAdapterDetailsAsync(guid_copy, true);
                             if (is_wifi_ad && owner_->ctx_.radioService != nullptr) {
                                 owner_->ctx_.radioService->RefreshConnectionDetailsAsync();
                             }
@@ -2844,7 +2844,8 @@ void SettingsDialogWindow::OnRadioNetworkStateChanged(const os::RadioNetworkSnap
                     net_edit_error_.clear();
                 }
             }
-        } else if (expanded_is_wifi && (newly_connected || ssid_changed)) {
+        } else if (is_visible_ && mode_ == DialogMode::FullSettings &&
+                   active_tab_ == NavTab::Network) {
             RefreshAdapterDetailsAsync(expanded_adapter_guid_, true);
         }
     }
@@ -2856,8 +2857,11 @@ void SettingsDialogWindow::OnRadioNetworkStateChanged(const os::RadioNetworkSnap
         ctx_.radioService->RefreshConnectionDetailsAsync();
     }
     if (is_visible_ && mode_ == DialogMode::FullSettings &&
-        active_tab_ == NavTab::Network && root_widget_) {
-        root_widget_->RebuildRows();
+        active_tab_ == NavTab::Network) {
+        RefreshVpnEntriesAsync();
+        if (root_widget_) {
+            root_widget_->RebuildRows();
+        }
     }
 }
 

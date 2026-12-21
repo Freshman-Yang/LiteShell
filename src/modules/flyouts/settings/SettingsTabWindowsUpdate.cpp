@@ -878,7 +878,18 @@ void SettingsDialogWindow::SettingsRootWidget::BuildWindowsUpdateTab() {
     }
 }
 
-void SettingsDialogWindow::RefreshWindowsUpdateSnapshotAsync(bool online_scan) {
+void SettingsDialogWindow::RefreshWindowsUpdatePolicyOnly(bool rebuild_now) {
+    wu_policy_ = os::QueryWindowsUpdatePolicySnapshot();
+    if (!wu_policy_draft_dirty_) {
+        SyncWuPolicyDraftFromSnapshot();
+    }
+    if (rebuild_now && is_visible_ && mode_ == DialogMode::FullSettings &&
+        active_tab_ == NavTab::WindowsUpdate && root_widget_) {
+        root_widget_->RebuildRows();
+    }
+}
+
+void SettingsDialogWindow::RefreshWindowsUpdateSnapshotAsync(bool online_scan, bool rebuild_now) {
     // Immediate fast registry snapshot (<5ms) so Pause / Policies / Pending Reboot appear instantly
     wu_policy_ = os::QueryWindowsUpdatePolicySnapshot();
     if (online_scan) {
@@ -897,7 +908,7 @@ void SettingsDialogWindow::RefreshWindowsUpdateSnapshotAsync(bool online_scan) {
     wu_cancel_token_ = cancel_tok;
     const uint64_t req_seq = ++wu_query_seq_;
 
-    if (is_visible_ && mode_ == DialogMode::FullSettings &&
+    if (rebuild_now && is_visible_ && mode_ == DialogMode::FullSettings &&
         active_tab_ == NavTab::WindowsUpdate && root_widget_) {
         root_widget_->RebuildRows();
     }

@@ -142,8 +142,20 @@ void SettingsDialogWindow::SettingsRootWidget::BuildDisplayTab() {
             rows_.push_back(std::move(r));
         }
 
-        // Group 3: Refresh rate & color
-        AddSectionHeader(std::wstring(TrZhEn(L"刷新率与色彩", L"Refresh rate & color")));
+        // Group 3: Refresh rate & color (with colorcpl.exe shortcut button)
+        {
+            std::vector<InlineActionBtn> color_hdr_btns;
+            InlineActionBtn cpl_btn{};
+            cpl_btn.label = std::wstring(TrZhEn(L"颜色管理", L"Color management"));
+            cpl_btn.icon = core::FluentIconGlyph::ControlPanel;
+            cpl_btn.on_click = [](const RectI&) {
+                LaunchHardwareTool(L"colorcpl.exe");
+            };
+            color_hdr_btns.push_back(std::move(cpl_btn));
+            AddSectionHeader(
+                std::wstring(TrZhEn(L"刷新率与色彩", L"Refresh rate & color")),
+                std::move(color_hdr_btns));
+        }
 
         // 6. Refresh Rate
         {
@@ -237,6 +249,83 @@ void SettingsDialogWindow::SettingsRootWidget::BuildDisplayTab() {
                     RebuildRows();
                 };
             }
+            rows_.push_back(std::move(r));
+        }
+
+        // 9. Automatically manage color for apps (Windows 11 ACM / WCG)
+        {
+            const std::wstring dev_name = disp.device_name;
+            const bool hdr_on = disp.adv.hdr_supported && disp.adv.hdr_enabled;
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.title = std::wstring(TrZhEn(
+                L"自动管理应用的颜色",
+                L"Automatically manage color for apps"));
+            r.enabled = disp.adv.wcg_supported && !hdr_on;
+            r.toggle_on = disp.adv.wcg_supported && !hdr_on && disp.adv.wcg_enabled;
+            if (hdr_on) {
+                r.subtitle = std::wstring(TrZhEn(
+                    L"使用 HDR 时不可更改",
+                    L"Unavailable while HDR is on"));
+            } else if (!disp.adv.wcg_supported) {
+                r.subtitle = std::wstring(TrZhEn(
+                    L"当前显示器不支持",
+                    L"Not supported on this display"));
+            }
+            r.height_dip = r.subtitle.empty() ? kCardRowCompactHeightDip : kCardRowTallHeightDip;
+            if (r.enabled) {
+                r.on_toggle = [this, dev_name](bool next) {
+                    if (!owner_) return;
+                    if (!os::SetDisplayWcgEnabled(dev_name, next)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"无法更改颜色管理设置",
+                            L"Failed to update color management")));
+                    }
+                    owner_->RefreshDisplaySnapshots();
+                    RebuildRows();
+                };
+            }
+            rows_.push_back(std::move(r));
+        }
+
+        // 10. Color Profile (single compact row; dropdown groups SDR/HDR on demand)
+        {
+            const bool hdr_active = disp.adv.hdr_enabled;
+            const std::wstring& primary_name = hdr_active
+                ? disp.adv.default_hdr_color_profile_name
+                : disp.adv.default_sdr_color_profile_name;
+            const std::wstring& secondary_name = hdr_active
+                ? disp.adv.default_sdr_color_profile_name
+                : disp.adv.default_hdr_color_profile_name;
+
+            std::wstring combo_label;
+            if (!primary_name.empty()) {
+                combo_label = primary_name;
+            } else if (!secondary_name.empty()) {
+                combo_label = (hdr_active ? L"SDR \u00B7 " : L"HDR \u00B7 ") + secondary_name;
+            } else {
+                combo_label = std::wstring(TrZhEn(L"系统默认", L"System default"));
+            }
+
+            SettingRow r{};
+            r.kind = RowKind::Dropdown;
+            r.title = std::wstring(TrZhEn(L"颜色配置文件", L"Color profile"));
+            r.height_dip = kCardRowCompactHeightDip;
+
+            InlineActionBtn combo{};
+            combo.label = std::move(combo_label);
+            if (!disp.adv.default_sdr_color_profile_name.empty() &&
+                !disp.adv.default_hdr_color_profile_name.empty()) {
+                combo.tooltip =
+                    L"SDR: " + disp.adv.default_sdr_color_profile_name +
+                    L"\nHDR: " + disp.adv.default_hdr_color_profile_name;
+            }
+            combo.dropdown_chevron = true;
+            combo.enabled = true;
+            combo.on_click = [this](const RectI& anchor_px) {
+                ShowColorProfileDropdownMenu(anchor_px);
+            };
+            r.buttons.push_back(std::move(combo));
             rows_.push_back(std::move(r));
         }
     }
@@ -1141,6 +1230,212 @@ void SettingsDialogWindow::SettingsRootWidget::ShowRefreshRateDropdownMenu(const
     placement.dismiss_other_flyouts = false;
     (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
         owner_->GetHwnd(), placement, std::move(items));
+}
+
+void SettingsDialogWindow::SettingsRootWidget::ShowColorProfileDropdownMenu(
+    const RectI& anchor_px) {
+    if (!owner_ || owner_->selected_display_index_ >= owner_->displays_.size()) return;
+    EnsureSharedPopupReady();
+
+    const auto& disp = owner_->displays_[owner_->selected_display_index_];
+    const std::wstring dev_name = disp.device_name;
+    const auto& sdr_list = disp.adv.sdr_color_profiles;
+    const auto& hdr_list = disp.adv.hdr_color_profiles;
+    const std::wstring& sdr_def = disp.adv.default_sdr_color_profile_file;
+    const std::wstring& hdr_def = disp.adv.default_hdr_color_profile_file;
+    const bool has_sdr = !sdr_list.empty();
+    const bool has_hdr = !hdr_list.empty();
+    const bool hdr_supported = disp.adv.hdr_supported;
+    auto alive = owner_->alive_token_;
+
+    std::vector<ui::PopupMenuItem> items;
+
+    auto append_profile_group = [&](bool is_hdr_profile,
+                                    const std::vector<os::DisplayColorProfileEntry>& profiles,
+                                    const std::wstring& cur_def_file,
+                                    bool show_header) {
+        if (show_header) {
+            ui::PopupMenuItem header{};
+            header.label = is_hdr_profile
+                ? std::wstring(TrZhEn(L"HDR 配置文件", L"HDR profiles"))
+                : std::wstring(TrZhEn(L"SDR 配置文件", L"SDR profiles"));
+            header.is_enabled = false;
+            items.push_back(std::move(header));
+        }
+        for (const auto& prof : profiles) {
+            ui::PopupMenuItem item{};
+            item.label = prof.display_name;
+            item.is_checked =
+                !cur_def_file.empty() &&
+                (::_wcsicmp(prof.file_name.c_str(), cur_def_file.c_str()) == 0);
+            item.is_radio_check = true;
+            const std::wstring target_file = prof.file_name;
+            item.on_invoke = [this, alive, dev_name, target_file, is_hdr_profile]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                if (!os::SetDisplayColorProfileDefault(dev_name, target_file, is_hdr_profile)) {
+                    owner_->ShowToastWarning(std::wstring(TrZhEn(
+                        L"无法切换颜色配置文件",
+                        L"Failed to switch color profile")));
+                }
+                owner_->RefreshDisplaySnapshots();
+                RebuildRows();
+            };
+            items.push_back(std::move(item));
+        }
+    };
+
+    if (!has_sdr && !has_hdr) {
+        ui::PopupMenuItem empty_item{};
+        empty_item.label = std::wstring(TrZhEn(L"暂无配置文件", L"No profiles added"));
+        empty_item.is_enabled = false;
+        items.push_back(std::move(empty_item));
+    } else {
+        if (has_sdr) {
+            append_profile_group(false, sdr_list, sdr_def, hdr_supported || has_hdr);
+        }
+        if (has_sdr && has_hdr) {
+            items.push_back(ui::PopupMenuItem::Separator());
+        }
+        if (has_hdr) {
+            append_profile_group(true, hdr_list, hdr_def, true);
+        }
+    }
+
+    items.push_back(ui::PopupMenuItem::Separator());
+
+    // Add profile action (submenu for SDR / HDR on HDR-capable displays; direct picker otherwise)
+    {
+        ui::PopupMenuItem add_item{};
+        add_item.icon = core::FluentIconGlyph::Add;
+        if (hdr_supported) {
+            add_item.label = std::wstring(TrZhEn(L"添加配置文件", L"Add profile"));
+
+            ui::PopupMenuItem add_sdr{};
+            add_sdr.label = std::wstring(TrZhEn(L"添加为 SDR 配置文件...", L"Add as SDR profile..."));
+            add_sdr.on_invoke = [this, alive, dev_name]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                owner_->BrowseAndAddDisplayColorProfile(dev_name, false);
+            };
+            add_item.submenu_items.push_back(std::move(add_sdr));
+
+            ui::PopupMenuItem add_hdr{};
+            add_hdr.label = std::wstring(TrZhEn(L"添加为 HDR 配置文件...", L"Add as HDR profile..."));
+            add_hdr.on_invoke = [this, alive, dev_name]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                owner_->BrowseAndAddDisplayColorProfile(dev_name, true);
+            };
+            add_item.submenu_items.push_back(std::move(add_hdr));
+        } else {
+            add_item.label = std::wstring(TrZhEn(L"添加配置文件...", L"Add profile..."));
+            add_item.on_invoke = [this, alive, dev_name]() {
+                if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+                owner_->BrowseAndAddDisplayColorProfile(dev_name, false);
+            };
+        }
+        items.push_back(std::move(add_item));
+    }
+
+    // Remove current profile action
+    const bool has_sdr_def = !sdr_def.empty();
+    const bool has_hdr_def = !hdr_def.empty();
+    auto make_remove_handler = [this, alive, dev_name](std::wstring target_file, bool is_hdr_profile) {
+        return [this, alive, dev_name, target_file = std::move(target_file), is_hdr_profile]() {
+            if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+            if (!os::RemoveDisplayColorProfileAssociation(dev_name, target_file, is_hdr_profile)) {
+                owner_->ShowToastWarning(std::wstring(TrZhEn(
+                    L"无法移除颜色配置文件",
+                    L"Failed to remove color profile")));
+            }
+            owner_->RefreshDisplaySnapshots();
+            RebuildRows();
+        };
+    };
+
+    if (has_sdr_def && has_hdr_def) {
+        ui::PopupMenuItem remove_menu{};
+        remove_menu.label = std::wstring(TrZhEn(L"移除当前配置", L"Remove current profile"));
+        remove_menu.icon = core::FluentIconGlyph::Delete;
+        remove_menu.is_danger = true;
+
+        ui::PopupMenuItem rm_sdr{};
+        rm_sdr.label = std::wstring(TrZhEn(L"移除当前 SDR 配置", L"Remove current SDR profile"));
+        rm_sdr.is_danger = true;
+        rm_sdr.on_invoke = make_remove_handler(sdr_def, false);
+        remove_menu.submenu_items.push_back(std::move(rm_sdr));
+
+        ui::PopupMenuItem rm_hdr{};
+        rm_hdr.label = std::wstring(TrZhEn(L"移除当前 HDR 配置", L"Remove current HDR profile"));
+        rm_hdr.is_danger = true;
+        rm_hdr.on_invoke = make_remove_handler(hdr_def, true);
+        remove_menu.submenu_items.push_back(std::move(rm_hdr));
+
+        items.push_back(std::move(remove_menu));
+    } else if (has_sdr_def || has_hdr_def) {
+        const bool rm_is_hdr = has_hdr_def;
+        ui::PopupMenuItem remove_item{};
+        remove_item.label = std::wstring(TrZhEn(L"移除当前配置", L"Remove current profile"));
+        remove_item.icon = core::FluentIconGlyph::Delete;
+        remove_item.is_danger = true;
+        remove_item.on_invoke = make_remove_handler(rm_is_hdr ? hdr_def : sdr_def, rm_is_hdr);
+        items.push_back(std::move(remove_item));
+    }
+
+    ui::PopupMenuPlacement placement{};
+    placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+    placement.exclude_rect = anchor_px;
+    placement.monitor = owner_->active_monitor_;
+    placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+    placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+    placement.max_width_dip = 460.0f;
+    placement.dismiss_other_flyouts = false;
+    (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+        owner_->GetHwnd(), placement, std::move(items));
+}
+
+void SettingsDialogWindow::BrowseAndAddDisplayColorProfile(
+    std::wstring dev_name,
+    bool is_hdr_profile) {
+    if (browse_modal_open_ || dev_name.empty()) {
+        return;
+    }
+
+    ScopedFlagGuard modal_guard(browse_modal_open_);
+    used_shell_file_dialog_ = true;
+
+    const bool hdr_supported =
+        (selected_display_index_ < displays_.size()) &&
+        displays_[selected_display_index_].adv.hdr_supported;
+    const std::wstring title(is_hdr_profile
+        ? TrZhEn(L"添加为 HDR 颜色配置文件", L"Add as HDR color profile")
+        : (hdr_supported
+            ? TrZhEn(L"添加为 SDR 颜色配置文件", L"Add as SDR color profile")
+            : TrZhEn(L"添加颜色配置文件", L"Add color profile")));
+    const std::wstring filter_lbl(TrZhEn(L"颜色配置文件", L"Color Profiles"));
+    const auto picked = RunShellFileOrFolderDialog(
+        GetHwnd(),
+        false,
+        title,
+        {},
+        false,
+        filter_lbl,
+        L"*.icc;*.icm");
+    ::CoFreeUnusedLibrariesEx(0, 0);
+
+    if (!picked.has_value() || picked->empty()) {
+        return;
+    }
+
+    if (!os::AddDisplayColorProfileAssociation(dev_name, *picked, is_hdr_profile, true)) {
+        ShowToastWarning(std::wstring(TrZhEn(
+            L"无法添加该颜色配置文件",
+            L"Failed to add color profile")));
+        return;
+    }
+
+    RefreshDisplaySnapshots();
+    if (root_widget_) {
+        root_widget_->RebuildRows();
+    }
 }
 
 void SettingsDialogWindow::SettingsRootWidget::ShowDpiScaleDropdownMenu(const RectI& anchor_px) {

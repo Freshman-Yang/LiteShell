@@ -689,9 +689,14 @@ void HotkeyRouter::DispatchHotkeyAction(uint32_t raw_action_id) {
             break;
         }
         case HotkeyActionId::OpenAccessibility: {
-            events::RequestDismissAllFlyoutsEvent dismiss{};
-            event_bus_->Publish(dismiss);
-            os::ProcessLauncher::OpenUriAsync(L"ms-settings:easeofaccess");
+            events::RequestToggleFlyoutEvent ev{};
+            ev.target = events::FlyoutKind::SettingsDialog;
+            ev.mode = events::FlyoutToggleMode::OpenOnly;
+            ev.anchorMonitor = active_mon;
+            ev.fromKeyboard = true;
+            ev.settingsTab = events::SettingsTargetTab::Devices;
+            ev.settingsAnchorKey = "accessibility";
+            event_bus_->Publish(ev);
             break;
         }
         case HotkeyActionId::OpenProjectDisplay: {

@@ -78,7 +78,16 @@ public:
         ctx_ = ctx;
         if (ctx_.configCenter != nullptr) {
             const auto& fly_cfg = ctx_.configCenter->GetConfig().flyouts;
-            notif_dnd_active_ = fly_cfg.notification_do_not_disturb;
+            const uint32_t s = fly_cfg.notification_dnd_schedule_start_hour % 24u;
+            const uint32_t e = fly_cfg.notification_dnd_schedule_end_hour % 24u;
+            if (fly_cfg.notification_dnd_schedule_enabled && s != e) {
+                SYSTEMTIME st{};
+                ::GetLocalTime(&st);
+                const uint32_t h = st.wHour;
+                notif_dnd_active_ = (s < e) ? (h >= s && h < e) : (h >= s || h < e);
+            } else {
+                notif_dnd_active_ = fly_cfg.notification_do_not_disturb;
+            }
             notif_show_unread_dot_ = fly_cfg.notification_show_unread_indicator;
         }
         (void)pinned_tray_store_.Initialize(ctx_.configCenter);

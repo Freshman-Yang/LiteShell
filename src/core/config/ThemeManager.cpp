@@ -520,8 +520,12 @@ bool ThemeManager::HandleSystemBroadcastMessage(
         return ReapplyAllWindowMaterials(/*force_republish_wnf=*/true);
     }
 
-    if (msg == WM_DWMCOLORIZATIONCOLORCHANGED ||
-        msg == WM_SYSCOLORCHANGE) {
+    if (msg == WM_DWMCOLORIZATIONCOLORCHANGED) {
+        return RefreshTheme(/*force_broadcast=*/false);
+    }
+
+    if (msg == WM_SYSCOLORCHANGE) {
+        SyncExternalSystemChangesToConfig(/*sync_color_mode=*/false, /*sync_wallpaper=*/true);
         return RefreshTheme(/*force_broadcast=*/false);
     }
 
@@ -1664,6 +1668,7 @@ ResolvedTheme ThemeManager::ComputeResolvedTheme(const ThemeConfig& cfg) const {
         resolved.is_dark_mode = QuerySystemDarkMode();
     }
     resolved.system_transparency_enabled = QueryEffectiveTransparencyEnabled();
+    resolved.color_prevalence = QuerySystemColorPrevalence();
 
     // 2. Resolve Accent Color & Win11 Dark/Light Tonal Shades
     const SystemAccentPalette accent_pal = cfg.mode.use_system_accent

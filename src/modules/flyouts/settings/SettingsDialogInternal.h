@@ -96,6 +96,9 @@ inline constexpr wchar_t kPersonalizeRegSubKey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 inline constexpr UINT_PTR kResolutionRevertTimerId = 0x5101;
 inline constexpr UINT_PTR kInlineToastTimerId = 0x5102;
+inline constexpr UINT_PTR kTabRegRefreshTimerId = 0x5103;
+inline constexpr UINT_PTR kDeviceChangeRefreshTimerId = 0x5104;
+inline constexpr UINT kMsgTabRegChanged = WM_APP + 0x41;
 inline constexpr int32_t kResolutionRevertTimeoutSeconds = 15;
 inline constexpr float kHeaderHeightDip = 46.0f;
 inline constexpr float kDefaultSidebarWidthDip = 186.0f;
@@ -141,7 +144,9 @@ struct ScopedFlagGuard final {
     bool pick_folder,
     const std::wstring& title,
     const std::wstring& initial_path,
-    bool images_only = true);
+    bool images_only = true,
+    std::wstring_view custom_filter_label = {},
+    std::wstring_view custom_filter_spec = {});
 [[nodiscard]] uint8_t FloatChannelToByte(float c) noexcept;
 [[nodiscard]] std::string FormatColorHex(ColorRgba color);
 [[nodiscard]] std::wstring FormatColorHexW(ColorRgba color);
@@ -248,6 +253,7 @@ public:
     };
     struct SettingRow {
         RowKind kind = RowKind::Toggle;
+        std::string anchor_key;
         std::wstring title;
         std::wstring subtitle;
         std::wstring badge_text;
@@ -363,7 +369,11 @@ public:
     void OpenColorPickerModal(ColorPickerTarget target, ColorRgba initial_color);
     void ReleaseColorPickerGradientCaches() noexcept;
     void CloseActiveModal();
-    void OpenActiveHoursPickerModal(int32_t start_hour, int32_t end_hour);
+    void OpenActiveHoursPickerModal(
+        int32_t start_hour,
+        int32_t end_hour,
+        SettingsDialogWindow::TimeRangePickerTarget target =
+            SettingsDialogWindow::TimeRangePickerTarget::WuActiveHours);
     void CommitActiveHoursPickerModal();
     void CommitColorPickerModal();
     void ClearAllRows() noexcept;
@@ -396,6 +406,7 @@ public:
     void ScrollToBottom() noexcept;
     void ScrollToUpdatesSection() noexcept;
     void ScrollToNotificationsSection() noexcept;
+    void NavigateToAnchorKey(const std::string& anchor_key);
     [[nodiscard]] bool IsRebuildingRows() const noexcept { return rebuilding_rows_; }
     void RebuildRows();
     void Arrange(const RectF& final_rect_dip) override;
@@ -593,6 +604,7 @@ private:
     void ShowRecordingGpuDropdownMenu(const std::string& current_gpu_id, const RectI& anchor_px);
     void ShowMonitorDropdownMenu(const RectI& anchor_px);
     void ShowRefreshRateDropdownMenu(const RectI& anchor_px);
+    void ShowColorProfileDropdownMenu(const RectI& anchor_px);
     void ShowWallpaperFitDropdownMenu(core::WallpaperFitMode current_fit, const RectI& anchor_px);
     void ShowDpiScaleDropdownMenu(const RectI& anchor_px);
     void ShowOrientationDropdownMenu(const RectI& anchor_px);
@@ -609,6 +621,8 @@ private:
         const RectI& anchor_px,
         std::function<void(uint32_t)> on_pick);
     void ShowResolutionDropdownMenu(const RectI& anchor_px);
+    void ShowDisplayTopologyDropdownMenu(const RectI& anchor_px);
+    void ShowNotificationTimeoutDropdownMenu(uint32_t current_ms, const RectI& anchor_px);
     [[nodiscard]] static std::wstring FormatPowerButtonActionLabel(os::PowerButtonAction act);
     void ShowPowerButtonActionDropdownMenu(
         os::PowerButtonAction current,
@@ -620,6 +634,10 @@ private:
     void ShowStorageSenseDaysMenu(uint32_t current, bool is_downloads, const RectI& anchor_px);
     void ShowMouseSpeedDropdownMenu(const RectI& anchor_px);
     void ShowMouseWheelLinesDropdownMenu(const RectI& anchor_px);
+    void ShowMouseDoubleClickDropdownMenu(const RectI& anchor_px);
+    void ShowKeyboardDelayDropdownMenu(const RectI& anchor_px);
+    void ShowKeyboardSpeedDropdownMenu(const RectI& anchor_px);
+    void ShowCaretBlinkDropdownMenu(const RectI& anchor_px);
     void ShowTimeZoneDropdownMenu(const RectI& anchor_px);
     void ApplyTouchpadMutation(std::function<void(os::TouchpadSettingsSnapshot&)> mutator);
     void ShowTouchpadSensitivityDropdownMenu(const RectI& anchor_px);
@@ -827,6 +845,8 @@ private:
     bool is_window_maximized_ = false;
     bool nc_max_btn_hovered_ = false;
     bool nc_max_btn_pressed_ = false;
+    bool accessibility_expanded_ = false;
+    bool keyboard_expanded_ = false;
     struct CornerDiskCacheEntry {
         uint32_t r_px = 0;
         uint32_t premul_bgra = 0;

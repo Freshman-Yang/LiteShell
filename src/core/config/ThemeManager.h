@@ -28,6 +28,7 @@ struct SystemAccentPalette {
 struct ResolvedTheme {
     bool is_dark_mode{true};
     bool system_transparency_enabled{true};
+    bool color_prevalence{false};
     ColorRgba accent_base{ColorRgba::FromHex("#0078D4")};
     ColorRgba accent_color{ColorRgba::FromHex("#4CC2FF")};
     ColorRgba accent_light{ColorRgba::FromHex("#99EBFF")};

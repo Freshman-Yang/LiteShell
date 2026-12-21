@@ -68,9 +68,15 @@ public:
     [[nodiscard]] uint32_t GetTotalCount() const noexcept { return static_cast<uint32_t>(items_.size()); }
     [[nodiscard]] uint32_t GetUnreadCount() const noexcept;
     [[nodiscard]] bool IsDoNotDisturb() const noexcept { return do_not_disturb_; }
+    void SetDoNotDisturb(bool enabled);
+    void SetDoNotDisturbScheduleEnabled(bool enabled);
+    void ReevaluateDoNotDisturbSchedule();
 
     void SetRequestCloseAllCallback(std::function<void()> cb) {
         request_close_all_cb_ = std::move(cb);
+    }
+    void SetDndStateChangedCallback(std::function<void(bool)> cb) {
+        dnd_state_changed_cb_ = std::move(cb);
     }
 
     void RefreshThemeAndMaterial();
@@ -119,6 +125,13 @@ private:
     void RenderFrame();
 
     void ToggleDoNotDisturb();
+    void EvaluateDoNotDisturbSchedule(bool force_publish = false);
+    void UpdateScheduleTimer(uint32_t delay_ms) noexcept;
+    void StopScheduleTimer() noexcept;
+    static void CALLBACK OnScheduleTimerCallback(
+        PTP_CALLBACK_INSTANCE instance,
+        PVOID context,
+        PTP_TIMER timer) noexcept;
     void MarkAllRead() noexcept;
     void PublishStateIfChanged(bool force = false);
     void ActivateItem(size_t index);
@@ -152,6 +165,15 @@ private:
     bool backdrop_active_ = false;
     bool tracking_mouse_leave_ = false;
     bool do_not_disturb_ = false;
+    bool manual_do_not_disturb_ = false;
+    bool dnd_schedule_enabled_ = false;
+    int32_t dnd_schedule_start_hour_ = 22;
+    int32_t dnd_schedule_end_hour_ = 7;
+    std::optional<bool> last_schedule_in_window_;
+    std::optional<int64_t> last_schedule_period_key_;
+    std::shared_ptr<std::atomic<bool>> alive_token_{std::make_shared<std::atomic<bool>>(true)};
+    PTP_TIMER schedule_timer_ = nullptr;
+    std::function<void(bool)> dnd_state_changed_cb_;
     bool has_published_state_ = false;
     bool last_published_dnd_ = false;
     uint32_t last_published_unread_ = 0;

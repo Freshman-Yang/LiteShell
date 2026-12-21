@@ -2199,28 +2199,41 @@ void LauncherFlyoutWindow::ExecuteItem(const SearchItem& item) {
     }
 
     if (item.type == AppItemType::Settings || item.type == AppItemType::Command) {
+        std::wstring base_action = item.action_path;
+        std::string anchor_key;
+        if (const size_t hash_pos = base_action.find(L'#'); hash_pos != std::wstring::npos) {
+            const std::wstring w_anchor = base_action.substr(hash_pos + 1);
+            base_action.resize(hash_pos);
+            anchor_key.reserve(w_anchor.size());
+            for (const wchar_t ch : w_anchor) {
+                if (ch >= 0x20 && ch < 0x7F) {
+                    anchor_key.push_back(static_cast<char>(ch));
+                }
+            }
+        }
+
         std::optional<events::SettingsTargetTab> target_tab;
-        if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings") ||
-            EqualsIgnoreCaseWide(item.action_path, L"internal://settings/personalization")) {
+        if (EqualsIgnoreCaseWide(base_action, L"internal://settings") ||
+            EqualsIgnoreCaseWide(base_action, L"internal://settings/personalization")) {
             target_tab = events::SettingsTargetTab::Personalization;
-        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/taskbar")) {
+        } else if (EqualsIgnoreCaseWide(base_action, L"internal://settings/taskbar")) {
             target_tab = events::SettingsTargetTab::TaskbarAndPanels;
-        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/display")) {
+        } else if (EqualsIgnoreCaseWide(base_action, L"internal://settings/display")) {
             target_tab = events::SettingsTargetTab::Display;
-        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/devices")) {
+        } else if (EqualsIgnoreCaseWide(base_action, L"internal://settings/devices")) {
             target_tab = events::SettingsTargetTab::Devices;
-        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/network")) {
+        } else if (EqualsIgnoreCaseWide(base_action, L"internal://settings/network")) {
             target_tab = events::SettingsTargetTab::Network;
-        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/time-language")) {
+        } else if (EqualsIgnoreCaseWide(base_action, L"internal://settings/time-language")) {
             target_tab = events::SettingsTargetTab::TimeAndLanguage;
-        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/security")) {
+        } else if (EqualsIgnoreCaseWide(base_action, L"internal://settings/security")) {
             target_tab = events::SettingsTargetTab::Security;
-        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/windows-update")) {
+        } else if (EqualsIgnoreCaseWide(base_action, L"internal://settings/windows-update")) {
             target_tab = events::SettingsTargetTab::WindowsUpdate;
-        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/about")) {
+        } else if (EqualsIgnoreCaseWide(base_action, L"internal://settings/about")) {
             target_tab = events::SettingsTargetTab::About;
-        } else if (EqualsIgnoreCaseWide(item.action_path, L"internal://settings/liteshell") ||
-                   EqualsIgnoreCaseWide(item.action_path, L"internal://settings/launcher")) {
+        } else if (EqualsIgnoreCaseWide(base_action, L"internal://settings/liteshell") ||
+                   EqualsIgnoreCaseWide(base_action, L"internal://settings/launcher")) {
             target_tab = events::SettingsTargetTab::LiteShell;
         }
 
@@ -2234,6 +2247,7 @@ void LauncherFlyoutWindow::ExecuteItem(const SearchItem& item) {
                 ev.mode = events::FlyoutToggleMode::OpenOnly;
                 ev.anchorMonitor = mon;
                 ev.settingsTab = *target_tab;
+                ev.settingsAnchorKey = std::move(anchor_key);
                 ctx_.eventBus->Publish(ev);
             }
             return;

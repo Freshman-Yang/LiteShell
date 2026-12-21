@@ -244,6 +244,41 @@ void SettingsDialogWindow::SettingsRootWidget::BuildDevicesTab() {
             r.buttons.push_back(std::move(combo));
             rows_.push_back(std::move(r));
         }
+
+        // 5. Mouse double-click speed (Dropdown with concrete ms + default, SPI_SETDOUBLECLICKTIME)
+        {
+            if (!owner_->accessibility_loaded_) {
+                owner_->RefreshAccessibilityAndInputExtras();
+            }
+            const uint32_t dbl_ms = owner_->kbd_mouse_extras_.double_click_time_ms;
+            SettingRow r{};
+            r.kind = RowKind::Dropdown;
+            r.title = std::wstring(TrZhEn(L"鼠标双击速度", L"Double-click speed"));
+            r.height_dip = kCardRowCompactHeightDip;
+
+            InlineActionBtn combo{};
+            switch (dbl_ms) {
+                case 900u:
+                    combo.label = std::wstring(TrZhEn(L"900 ms · 最慢", L"900 ms · Slowest"));
+                    break;
+                case 500u:
+                    combo.label = std::wstring(TrZhEn(L"500 ms (默认)", L"500 ms (Default)"));
+                    break;
+                case 200u:
+                    combo.label = std::wstring(TrZhEn(L"200 ms · 最快", L"200 ms · Fastest"));
+                    break;
+                default:
+                    combo.label = std::format(L"{} ms", dbl_ms);
+                    break;
+            }
+            combo.dropdown_chevron = true;
+            combo.min_width_dip = 128.0f;
+            combo.on_click = [this](const RectI& anchor_px) {
+                ShowMouseDoubleClickDropdownMenu(anchor_px);
+            };
+            r.buttons.push_back(std::move(combo));
+            rows_.push_back(std::move(r));
+        }
     }
 
     // Group 8: Printers & scanners
@@ -281,7 +316,7 @@ void SettingsDialogWindow::SettingsRootWidget::BuildDevicesTab() {
             std::move(prt_hdr_btns));
 
         const auto& prt = owner_->printers_snapshot_;
-        if (owner_->printers_loading_ && prt.printers.empty()) {
+        if (owner_->printers_loading_ && !owner_->printers_loaded_) {
             SettingRow hint{};
             hint.kind = RowKind::EmptyHint;
             hint.title = std::wstring(TrZhEn(
@@ -369,10 +404,399 @@ void SettingsDialogWindow::SettingsRootWidget::BuildDevicesTab() {
             input_hdr_btns.push_back(std::move(sound_btn));
         }
         AddSectionHeader(
-            std::wstring(TrZhEn(L"其他设备", L"Other devices")),
-            std::move(input_hdr_btns),
-            {},
-            true);
+            std::wstring(TrZhEn(L"键盘与防误触", L"Keyboard & accessibility")),
+            std::move(input_hdr_btns));
+
+        if (!owner_->accessibility_loaded_) {
+            owner_->RefreshAccessibilityAndInputExtras();
+        }
+        const auto& acc = owner_->accessibility_snapshot_;
+        const auto& km = owner_->kbd_mouse_extras_;
+
+        // Disclosure 1: Accessibility & anti-misclick (Win+U target)
+        {
+            SettingRow r{};
+            r.kind = RowKind::Disclosure;
+            r.anchor_key = "accessibility";
+            r.title = std::wstring(TrZhEn(L"辅助功能与防误触", L"Accessibility & anti-misclick"));
+            r.subtitle = std::wstring(TrZhEn(
+                L"粘滞键、筛选键、切换键与防误触热键",
+                L"Sticky, Filter, Toggle keys & hotkey guards"));
+            if (acc.color_filter_active) {
+                r.badge_text = std::wstring(TrZhEn(L"滤镜已开", L"Filter on"));
+                r.badge_tone = 2;
+            }
+            r.height_dip = kCardRowTallHeightDip;
+            r.toggle_on = accessibility_expanded_;
+            r.on_toggle = [this](bool next) {
+                accessibility_expanded_ = next;
+                if (owner_ && next) {
+                    owner_->RefreshAccessibilityAndInputExtras();
+                }
+                RebuildRows();
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        if (accessibility_expanded_) {
+            // 1. Sticky Keys
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"粘滞键", L"Sticky Keys"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"允许逐个按下组合键",
+                    L"Press modifier keys one at a time"));
+                r.height_dip = kCardRowTallHeightDip;
+                r.toggle_on = acc.sticky_keys_on;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_) return;
+                    const auto& a = owner_->accessibility_snapshot_;
+                    if (!os::SetStickyKeysOptions(on, a.sticky_keys_hotkey, a.sticky_keys_audible)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"粘滞键设置失败", L"Failed to update Sticky Keys")));
+                    }
+                    owner_->RefreshAccessibilityAndInputExtras();
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"连按 5 次 Shift 启动粘滞键", L"5x Shift shortcut for Sticky Keys"));
+                r.height_dip = kCardRowCompactHeightDip;
+                r.toggle_on = acc.sticky_keys_hotkey;
+                r.on_toggle = [this](bool hotkey_on) {
+                    if (!owner_) return;
+                    const auto& a = owner_->accessibility_snapshot_;
+                    if (!os::SetStickyKeysOptions(a.sticky_keys_on, hotkey_on, a.sticky_keys_audible)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"粘滞键热键设置失败", L"Failed to update Sticky Keys shortcut")));
+                    }
+                    owner_->RefreshAccessibilityAndInputExtras();
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"粘滞键提示音", L"Sticky Keys sound"));
+                r.height_dip = kCardRowCompactHeightDip;
+                r.toggle_on = acc.sticky_keys_audible;
+                r.on_toggle = [this](bool aud) {
+                    if (!owner_) return;
+                    const auto& a = owner_->accessibility_snapshot_;
+                    if (!os::SetStickyKeysOptions(a.sticky_keys_on, a.sticky_keys_hotkey, aud)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"粘滞键提示音设置失败", L"Failed to update Sticky Keys sound")));
+                    }
+                    owner_->RefreshAccessibilityAndInputExtras();
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            // 2. Filter Keys
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"筛选键", L"Filter Keys"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"忽略短暂或重复按键",
+                    L"Ignore brief or repeated keystrokes"));
+                r.height_dip = kCardRowTallHeightDip;
+                r.toggle_on = acc.filter_keys_on;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_) return;
+                    const auto& a = owner_->accessibility_snapshot_;
+                    if (!os::SetFilterKeysOptions(on, a.filter_keys_hotkey)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"筛选键设置失败", L"Failed to update Filter Keys")));
+                    }
+                    owner_->RefreshAccessibilityAndInputExtras();
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"长按右 Shift 8 秒启动筛选键", L"Hold Right Shift (8s) for Filter Keys"));
+                r.height_dip = kCardRowCompactHeightDip;
+                r.toggle_on = acc.filter_keys_hotkey;
+                r.on_toggle = [this](bool hotkey_on) {
+                    if (!owner_) return;
+                    const auto& a = owner_->accessibility_snapshot_;
+                    if (!os::SetFilterKeysOptions(a.filter_keys_on, hotkey_on)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"筛选键热键设置失败", L"Failed to update Filter Keys shortcut")));
+                    }
+                    owner_->RefreshAccessibilityAndInputExtras();
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            // 3. Toggle Keys
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"切换键", L"Toggle Keys"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"按下锁定键时播放提示音",
+                    L"Play a tone when pressing locking keys"));
+                r.height_dip = kCardRowTallHeightDip;
+                r.toggle_on = acc.toggle_keys_on;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_) return;
+                    const auto& a = owner_->accessibility_snapshot_;
+                    if (!os::SetToggleKeysOptions(on, a.toggle_keys_hotkey)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"切换键设置失败", L"Failed to update Toggle Keys")));
+                    }
+                    owner_->RefreshAccessibilityAndInputExtras();
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"长按 Num Lock 5 秒启动切换键", L"Hold Num Lock (5s) for Toggle Keys"));
+                r.height_dip = kCardRowCompactHeightDip;
+                r.toggle_on = acc.toggle_keys_hotkey;
+                r.on_toggle = [this](bool hotkey_on) {
+                    if (!owner_) return;
+                    const auto& a = owner_->accessibility_snapshot_;
+                    if (!os::SetToggleKeysOptions(a.toggle_keys_on, hotkey_on)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"切换键热键设置失败", L"Failed to update Toggle Keys shortcut")));
+                    }
+                    owner_->RefreshAccessibilityAndInputExtras();
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            // 4. High Contrast hotkey guard
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"高对比度快捷键", L"High contrast shortcut"));
+                r.subtitle = std::wstring(TrZhEn(
+                    L"左 Alt + 左 Shift + PrtSc",
+                    L"Left Alt + Left Shift + PrtSc"));
+                r.height_dip = kCardRowTallHeightDip;
+                r.toggle_on = acc.high_contrast_hotkey;
+                r.on_toggle = [this](bool hotkey_on) {
+                    if (!owner_) return;
+                    if (!os::SetHighContrastHotkeyActive(hotkey_on)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"高对比度快捷键设置失败", L"Failed to update high contrast shortcut")));
+                    }
+                    owner_->RefreshAccessibilityAndInputExtras();
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            // 5. Color Filter hotkey & emergency disable
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"颜色滤镜快捷键", L"Color filter shortcut"));
+                r.subtitle = L"Win + Ctrl + C";
+                r.height_dip = kCardRowTallHeightDip;
+                r.toggle_on = acc.color_filter_hotkey;
+                r.on_toggle = [this](bool hotkey_on) {
+                    if (!owner_) return;
+                    if (!os::SetColorFilterHotkeyEnabled(hotkey_on)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"颜色滤镜快捷键设置失败", L"Failed to update color filter shortcut")));
+                    }
+                    owner_->RefreshAccessibilityAndInputExtras();
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+            if (acc.color_filter_active) {
+                SettingRow r{};
+                r.kind = RowKind::ActionPair;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"颜色滤镜已开启", L"Color filter is on"));
+                r.height_dip = kCardRowCompactHeightDip;
+                InlineActionBtn off_btn{};
+                off_btn.label = std::wstring(TrZhEn(L"关闭", L"Turn off"));
+                off_btn.accent = true;
+                off_btn.on_click = [this](const RectI&) {
+                    if (!owner_) return;
+                    if (!os::DisableColorFilterNow()) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"关闭颜色滤镜失败", L"Failed to disable color filter")));
+                    } else {
+                        owner_->ShowToastInfo(std::wstring(TrZhEn(
+                            L"已关闭颜色滤镜", L"Color filter turned off")));
+                    }
+                    owner_->RefreshAccessibilityAndInputExtras();
+                    RebuildRows();
+                };
+                r.buttons.push_back(std::move(off_btn));
+                rows_.push_back(std::move(r));
+            }
+        }
+
+        // Disclosure 2: Keyboard & cursor (compact Dropdowns + Toggle, zero sliders)
+        {
+            SettingRow r{};
+            r.kind = RowKind::Disclosure;
+            r.title = std::wstring(TrZhEn(L"键盘与光标", L"Keyboard & cursor"));
+            r.subtitle = std::wstring(TrZhEn(
+                L"重复延迟、重复速率与光标闪烁",
+                L"Repeat delay, repeat rate & cursor blink"));
+            r.height_dip = kCardRowTallHeightDip;
+            r.toggle_on = keyboard_expanded_;
+            r.on_toggle = [this](bool next) {
+                keyboard_expanded_ = next;
+                if (owner_ && next) {
+                    owner_->RefreshAccessibilityAndInputExtras();
+                }
+                RebuildRows();
+            };
+            rows_.push_back(std::move(r));
+        }
+
+        if (keyboard_expanded_) {
+            // Repeat delay (0..3 -> 0.25s, 0.5s, 0.75s, 1.0s)
+            {
+                SettingRow r{};
+                r.kind = RowKind::Dropdown;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"重复延迟", L"Repeat delay"));
+                r.height_dip = kCardRowCompactHeightDip;
+
+                InlineActionBtn combo{};
+                switch (km.keyboard_delay) {
+                    case 0u:
+                        combo.label = std::wstring(TrZhEn(L"0.25 秒 · 最短", L"0.25 s · Shortest"));
+                        break;
+                    case 1u:
+                        combo.label = std::wstring(TrZhEn(L"0.5 秒 (默认)", L"0.5 s (Default)"));
+                        break;
+                    case 2u:
+                        combo.label = std::wstring(TrZhEn(L"0.75 秒", L"0.75 s"));
+                        break;
+                    case 3u:
+                    default:
+                        combo.label = std::wstring(TrZhEn(L"1.0 秒 · 最长", L"1.0 s · Longest"));
+                        break;
+                }
+                combo.dropdown_chevron = true;
+                combo.min_width_dip = 136.0f;
+                combo.on_click = [this](const RectI& anchor_px) {
+                    ShowKeyboardDelayDropdownMenu(anchor_px);
+                };
+                r.buttons.push_back(std::move(combo));
+                rows_.push_back(std::move(r));
+            }
+
+            // Repeat rate (0..31 -> ~2.5..30 chars/sec)
+            {
+                SettingRow r{};
+                r.kind = RowKind::Dropdown;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"重复速率", L"Repeat rate"));
+                r.height_dip = kCardRowCompactHeightDip;
+
+                InlineActionBtn combo{};
+                switch (km.keyboard_speed) {
+                    case 0u:
+                        combo.label = std::wstring(TrZhEn(L"约 3 字/秒 · 最慢", L"~3 chars/s · Slowest"));
+                        break;
+                    case 31u:
+                        combo.label = std::wstring(TrZhEn(L"约 30 字/秒 (默认)", L"~30 chars/s (Default)"));
+                        break;
+                    default: {
+                        const int cps = static_cast<int>(
+                            std::lround(2.5 + static_cast<double>(km.keyboard_speed) * (27.5 / 31.0)));
+                        combo.label = I18n::IsEnglish()
+                            ? std::format(L"~{} chars/s", cps)
+                            : ZhUiStr(std::format(L"约 {} 字/秒", cps));
+                        break;
+                    }
+                }
+                combo.dropdown_chevron = true;
+                combo.min_width_dip = 148.0f;
+                combo.on_click = [this](const RectI& anchor_px) {
+                    ShowKeyboardSpeedDropdownMenu(anchor_px);
+                };
+                r.buttons.push_back(std::move(combo));
+                rows_.push_back(std::move(r));
+            }
+
+            // Cursor blink toggle
+            const bool blink_on = (km.caret_blink_rate_ms >= 0);
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"光标闪烁", L"Cursor blink"));
+                r.height_dip = kCardRowCompactHeightDip;
+                r.toggle_on = blink_on;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_) return;
+                    if (!os::SetCaretBlinkRateMs(on ? 530 : -1)) {
+                        owner_->ShowToastWarning(std::wstring(TrZhEn(
+                            L"光标闪烁设置失败", L"Failed to update cursor blink")));
+                    }
+                    owner_->RefreshAccessibilityAndInputExtras();
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            // Cursor blink speed (only when blink is enabled)
+            if (blink_on) {
+                SettingRow r{};
+                r.kind = RowKind::Dropdown;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"光标闪烁速度", L"Cursor blink speed"));
+                r.height_dip = kCardRowCompactHeightDip;
+
+                InlineActionBtn combo{};
+                switch (km.caret_blink_rate_ms) {
+                    case 1000:
+                        combo.label = std::wstring(TrZhEn(L"1000 ms · 最慢", L"1000 ms · Slowest"));
+                        break;
+                    case 530:
+                        combo.label = std::wstring(TrZhEn(L"530 ms (默认)", L"530 ms (Default)"));
+                        break;
+                    case 200:
+                        combo.label = std::wstring(TrZhEn(L"200 ms · 最快", L"200 ms · Fastest"));
+                        break;
+                    default:
+                        combo.label = std::format(L"{} ms", km.caret_blink_rate_ms);
+                        break;
+                }
+                combo.dropdown_chevron = true;
+                combo.min_width_dip = 128.0f;
+                combo.on_click = [this](const RectI& anchor_px) {
+                    ShowCaretBlinkDropdownMenu(anchor_px);
+                };
+                r.buttons.push_back(std::move(combo));
+                rows_.push_back(std::move(r));
+            }
+        }
     }
 }
 
@@ -1165,7 +1589,240 @@ void SettingsDialogWindow::RefreshHardwareAsync(bool force) {
 void SettingsDialogWindow::RefreshMouseSettingsSnapshot() {
     mouse_snapshot_ = os::QueryMouseSettings();
     mouse_snapshot_loaded_ = true;
-    hardware_refreshed_at_ = std::chrono::steady_clock::now();
+}
+
+void SettingsDialogWindow::RefreshAccessibilityAndInputExtras() {
+    accessibility_snapshot_ = os::QueryAccessibilitySettings();
+    kbd_mouse_extras_ = os::QueryKeyboardAndMouseExtras();
+    accessibility_loaded_ = true;
+}
+
+bool SettingsDialogWindow::SyncLiveDeviceInputSnapshots() {
+    const os::TouchpadSettingsSnapshot next_tp = os::QueryTouchpadSettings();
+    const os::MouseSettingsSnapshot next_ms = os::QueryMouseSettings();
+    const os::AccessibilitySettingsSnapshot next_acc = os::QueryAccessibilitySettings();
+    const os::KeyboardAndMouseExtraSnapshot next_km = os::QueryKeyboardAndMouseExtras();
+
+    const bool touchpad_changed = !hardware_loaded_ || !(next_tp == touchpad_snapshot_);
+    const bool mouse_changed = !mouse_snapshot_loaded_ ||
+        next_ms.swap_buttons != mouse_snapshot_.swap_buttons ||
+        next_ms.pointer_speed != mouse_snapshot_.pointer_speed ||
+        next_ms.enhance_pointer_precision != mouse_snapshot_.enhance_pointer_precision ||
+        next_ms.wheel_scroll_lines != mouse_snapshot_.wheel_scroll_lines;
+    const bool extras_changed = !accessibility_loaded_ ||
+        !(next_acc == accessibility_snapshot_) ||
+        !(next_km == kbd_mouse_extras_);
+
+    touchpad_snapshot_ = next_tp;
+    hardware_loaded_ = true;
+    mouse_snapshot_ = next_ms;
+    mouse_snapshot_loaded_ = true;
+    accessibility_snapshot_ = next_acc;
+    kbd_mouse_extras_ = next_km;
+    accessibility_loaded_ = true;
+    return touchpad_changed || mouse_changed || extras_changed;
+}
+
+void SettingsDialogWindow::SettingsRootWidget::ShowMouseDoubleClickDropdownMenu(
+    const RectI& anchor_px) {
+    if (!owner_) return;
+    EnsureSharedPopupReady();
+
+    struct Opt {
+        uint32_t ms;
+        const wchar_t* zh;
+        const wchar_t* en;
+    };
+    static constexpr std::array<Opt, 8> kOpts = {{
+        {900u, L"900 ms · 最慢",  L"900 ms · Slowest"},
+        {800u, L"800 ms",         L"800 ms"},
+        {700u, L"700 ms",         L"700 ms"},
+        {600u, L"600 ms",         L"600 ms"},
+        {500u, L"500 ms (默认)",  L"500 ms (Default)"},
+        {400u, L"400 ms",         L"400 ms"},
+        {300u, L"300 ms",         L"300 ms"},
+        {200u, L"200 ms · 最快",  L"200 ms · Fastest"},
+    }};
+    const uint32_t current = owner_->kbd_mouse_extras_.double_click_time_ms;
+    std::vector<ui::PopupMenuItem> items;
+    items.reserve(kOpts.size());
+    auto alive = owner_->alive_token_;
+    for (const auto& opt : kOpts) {
+        ui::PopupMenuItem it{};
+        it.label = std::wstring(TrZhEn(opt.zh, opt.en));
+        it.is_checked = (current == opt.ms);
+        it.is_radio_check = true;
+        const uint32_t val = opt.ms;
+        it.on_invoke = [this, alive, val]() {
+            if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+            if (!os::SetMouseDoubleClickTimeMs(val)) {
+                owner_->ShowToastWarning(std::wstring(TrZhEn(
+                    L"鼠标双击速度设置失败", L"Failed to update double-click speed")));
+            }
+            owner_->RefreshAccessibilityAndInputExtras();
+            RebuildRows();
+        };
+        items.push_back(std::move(it));
+    }
+
+    ui::PopupMenuPlacement placement{};
+    placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+    placement.exclude_rect = anchor_px;
+    placement.monitor = owner_->active_monitor_;
+    placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+    placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+    placement.dismiss_other_flyouts = false;
+    (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+        owner_->GetHwnd(), placement, std::move(items));
+}
+
+void SettingsDialogWindow::SettingsRootWidget::ShowKeyboardDelayDropdownMenu(
+    const RectI& anchor_px) {
+    if (!owner_) return;
+    EnsureSharedPopupReady();
+
+    struct Opt {
+        uint32_t delay;
+        const wchar_t* zh;
+        const wchar_t* en;
+    };
+    static constexpr std::array<Opt, 4> kOpts = {{
+        {0u, L"0.25 秒 · 最短",  L"0.25 s · Shortest"},
+        {1u, L"0.5 秒 (默认)",   L"0.5 s (Default)"},
+        {2u, L"0.75 秒",         L"0.75 s"},
+        {3u, L"1.0 秒 · 最长",   L"1.0 s · Longest"},
+    }};
+    const uint32_t current = owner_->kbd_mouse_extras_.keyboard_delay;
+    std::vector<ui::PopupMenuItem> items;
+    items.reserve(kOpts.size());
+    auto alive = owner_->alive_token_;
+    for (const auto& opt : kOpts) {
+        ui::PopupMenuItem it{};
+        it.label = std::wstring(TrZhEn(opt.zh, opt.en));
+        it.is_checked = (current == opt.delay);
+        it.is_radio_check = true;
+        const uint32_t val = opt.delay;
+        it.on_invoke = [this, alive, val]() {
+            if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+            if (!os::SetKeyboardRepeatDelay(val)) {
+                owner_->ShowToastWarning(std::wstring(TrZhEn(
+                    L"重复延迟设置失败", L"Failed to update repeat delay")));
+            }
+            owner_->RefreshAccessibilityAndInputExtras();
+            RebuildRows();
+        };
+        items.push_back(std::move(it));
+    }
+
+    ui::PopupMenuPlacement placement{};
+    placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+    placement.exclude_rect = anchor_px;
+    placement.monitor = owner_->active_monitor_;
+    placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+    placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+    placement.dismiss_other_flyouts = false;
+    (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+        owner_->GetHwnd(), placement, std::move(items));
+}
+
+void SettingsDialogWindow::SettingsRootWidget::ShowKeyboardSpeedDropdownMenu(
+    const RectI& anchor_px) {
+    if (!owner_) return;
+    EnsureSharedPopupReady();
+
+    struct Opt {
+        uint32_t speed;
+        const wchar_t* zh;
+        const wchar_t* en;
+    };
+    static constexpr std::array<Opt, 5> kOpts = {{
+        {0u,  L"约 3 字/秒 · 最慢",   L"~3 chars/s · Slowest"},
+        {6u,  L"约 8 字/秒",          L"~8 chars/s"},
+        {14u, L"约 15 字/秒",         L"~15 chars/s"},
+        {22u, L"约 22 字/秒",         L"~22 chars/s"},
+        {31u, L"约 30 字/秒 (默认)",  L"~30 chars/s (Default)"},
+    }};
+    const uint32_t current = owner_->kbd_mouse_extras_.keyboard_speed;
+    std::vector<ui::PopupMenuItem> items;
+    items.reserve(kOpts.size());
+    auto alive = owner_->alive_token_;
+    for (const auto& opt : kOpts) {
+        ui::PopupMenuItem it{};
+        it.label = std::wstring(TrZhEn(opt.zh, opt.en));
+        it.is_checked = (current == opt.speed);
+        it.is_radio_check = true;
+        const uint32_t val = opt.speed;
+        it.on_invoke = [this, alive, val]() {
+            if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+            if (!os::SetKeyboardRepeatSpeed(val)) {
+                owner_->ShowToastWarning(std::wstring(TrZhEn(
+                    L"重复速率设置失败", L"Failed to update repeat rate")));
+            }
+            owner_->RefreshAccessibilityAndInputExtras();
+            RebuildRows();
+        };
+        items.push_back(std::move(it));
+    }
+
+    ui::PopupMenuPlacement placement{};
+    placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+    placement.exclude_rect = anchor_px;
+    placement.monitor = owner_->active_monitor_;
+    placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+    placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+    placement.dismiss_other_flyouts = false;
+    (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+        owner_->GetHwnd(), placement, std::move(items));
+}
+
+void SettingsDialogWindow::SettingsRootWidget::ShowCaretBlinkDropdownMenu(
+    const RectI& anchor_px) {
+    if (!owner_) return;
+    EnsureSharedPopupReady();
+
+    struct Opt {
+        int32_t ms;
+        const wchar_t* zh;
+        const wchar_t* en;
+    };
+    static constexpr std::array<Opt, 5> kOpts = {{
+        {1000, L"1000 ms · 最慢", L"1000 ms · Slowest"},
+        {800,  L"800 ms",         L"800 ms"},
+        {530,  L"530 ms (默认)",  L"530 ms (Default)"},
+        {350,  L"350 ms",         L"350 ms"},
+        {200,  L"200 ms · 最快",  L"200 ms · Fastest"},
+    }};
+    const int32_t current = owner_->kbd_mouse_extras_.caret_blink_rate_ms;
+    std::vector<ui::PopupMenuItem> items;
+    items.reserve(kOpts.size());
+    auto alive = owner_->alive_token_;
+    for (const auto& opt : kOpts) {
+        ui::PopupMenuItem it{};
+        it.label = std::wstring(TrZhEn(opt.zh, opt.en));
+        it.is_checked = (current == opt.ms);
+        it.is_radio_check = true;
+        const int32_t val = opt.ms;
+        it.on_invoke = [this, alive, val]() {
+            if (!alive || !alive->alive.load(std::memory_order_acquire) || !owner_) return;
+            if (!os::SetCaretBlinkRateMs(val)) {
+                owner_->ShowToastWarning(std::wstring(TrZhEn(
+                    L"光标闪烁速度设置失败", L"Failed to update cursor blink speed")));
+            }
+            owner_->RefreshAccessibilityAndInputExtras();
+            RebuildRows();
+        };
+        items.push_back(std::move(it));
+    }
+
+    ui::PopupMenuPlacement placement{};
+    placement.anchor_pt = PointI{anchor_px.right, anchor_px.bottom + 2};
+    placement.exclude_rect = anchor_px;
+    placement.monitor = owner_->active_monitor_;
+    placement.h_align = ui::PopupMenuAlignHorizontal::RightAlign;
+    placement.min_width_dip = ComputeDropdownMenuMinWidthDip(anchor_px);
+    placement.dismiss_other_flyouts = false;
+    (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+        owner_->GetHwnd(), placement, std::move(items));
 }
 
 void SettingsDialogWindow::EnsureBluetoothLoaded() {

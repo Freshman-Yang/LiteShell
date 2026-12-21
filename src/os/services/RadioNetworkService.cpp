@@ -6692,6 +6692,11 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                             sq->Enqueue(QueuedCommand{ActionType::Refresh});
                             return;
                         }
+                        if (code == wlan_notification_acm_profile_change ||
+                            code == wlan_notification_acm_profile_name_change) {
+                            sq->Enqueue(QueuedCommand{ActionType::Refresh});
+                            return;
+                        }
                         if (code != wlan_notification_acm_connection_attempt_fail &&
                             code != wlan_notification_acm_connection_complete &&
                             code != wlan_notification_acm_disconnected) {
@@ -6787,9 +6792,11 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
 
                 enumerate_radios();
 
-                // Zero-polling IP interface change watch in full mode so external adapter
-                // disable/enable (e.g. ncpa.cpl) updates the Settings Network tab immediately.
+                // Zero-polling IP interface & unicast IP address change watches in full mode so
+                // external adapter disable/enable (e.g. ncpa.cpl) and IP/DHCP changes update the
+                // Settings Network tab immediately.
                 HANDLE full_ip_notify_handle = nullptr;
+                HANDLE full_unicast_notify_handle = nullptr;
                 struct FullIpChangeCtx {
                     std::weak_ptr<SharedQueue> weak_q;
                 } full_ip_change_ctx{weak_q};
@@ -6806,6 +6813,18 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                             sq->Enqueue(QueuedCommand{ActionType::Refresh});
                         }
                     }
+                    static VOID NETIOAPI_API_ UnicastCallback(
+                        PVOID caller_ctx,
+                        PMIB_UNICASTIPADDRESS_ROW,
+                        MIB_NOTIFICATION_TYPE) noexcept {
+                        auto* ctx = static_cast<FullIpChangeCtx*>(caller_ctx);
+                        if (ctx == nullptr) {
+                            return;
+                        }
+                        if (auto sq = ctx->weak_q.lock()) {
+                            sq->Enqueue(QueuedCommand{ActionType::Refresh});
+                        }
+                    }
                 };
                 (void)::NotifyIpInterfaceChange(
                     AF_UNSPEC,
@@ -6813,6 +6832,12 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                     &full_ip_change_ctx,
                     FALSE,
                     &full_ip_notify_handle);
+                (void)::NotifyUnicastIpAddressChange(
+                    AF_UNSPEC,
+                    &FullIpChangeThunk::UnicastCallback,
+                    &full_ip_change_ctx,
+                    FALSE,
+                    &full_unicast_notify_handle);
 
                 // Zero-polling registry watch for external Airplane Mode changes
                 // (HKLM\SYSTEM\CurrentControlSet\Control\RadioManagement\SystemRadioState).
@@ -7934,6 +7959,10 @@ bool RadioNetworkService::Start(StateChangedCallback callback) {
                     }
                 }
 
+                if (full_unicast_notify_handle != nullptr) {
+                    ::CancelMibChangeNotify2(full_unicast_notify_handle);
+                    full_unicast_notify_handle = nullptr;
+                }
                 if (full_ip_notify_handle != nullptr) {
                     ::CancelMibChangeNotify2(full_ip_notify_handle);
                     full_ip_notify_handle = nullptr;

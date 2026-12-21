@@ -25,7 +25,9 @@ constexpr UINT32 kDisplayConfigDeviceInfoGetAdvancedColorInfo = 9u;
 constexpr UINT32 kDisplayConfigDeviceInfoSetAdvancedColorState = 10u;
 constexpr UINT32 kDisplayConfigDeviceInfoGetAdvancedColorInfo2 = 15u;
 constexpr UINT32 kDisplayConfigDeviceInfoSetHdrState = 16u;
+constexpr UINT32 kDisplayConfigDeviceInfoSetWcgState = 17u;
 
+constexpr UINT32 kAdvancedColorModeWcg = 1u;
 constexpr UINT32 kAdvancedColorModeHdr = 2u;
 
 constexpr std::array<uint32_t, 12> kWindowsDpiScales = {
@@ -69,10 +71,466 @@ struct DisplayConfigSetHdrStateLocal {
     UINT32 value;
 };
 
+struct DisplayConfigSetWcgStateLocal {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    UINT32 value;
+};
+
 static_assert(sizeof(DisplayConfigGetAdvancedColorInfoLocal) == sizeof(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO));
 static_assert(sizeof(DisplayConfigSetAdvancedColorStateLocal) == sizeof(DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE));
 static_assert(sizeof(DisplayConfigGetAdvancedColorInfo2Local) == 36u);
 static_assert(sizeof(DisplayConfigSetHdrStateLocal) == 24u);
+static_assert(sizeof(DisplayConfigSetWcgStateLocal) == 24u);
+
+// Minimal SDK-independent WCS / ICM ABI definitions (mscms.dll)
+constexpr DWORD kWcsScopeSystemWide = 0u;
+constexpr DWORD kWcsScopeCurrentUser = 1u;
+constexpr DWORD kColorProfileTypeIcc = 0u;
+constexpr DWORD kColorProfileSubTypeStandardDisplay = 7u;  // CPST_STANDARD_DISPLAY_COLOR_MODE
+constexpr DWORD kColorProfileSubTypeExtendedDisplay = 8u;  // CPST_EXTENDED_DISPLAY_COLOR_MODE
+constexpr DWORD kIcmClassMonitor = 0x6D6E7472u;            // 'mntr'
+constexpr DWORD kIcmTagDesc = 0x64657363u;                 // 'desc'
+constexpr DWORD kIcmProfileFilename = 1u;
+constexpr DWORD kIcmProfileRead = 1u;
+constexpr DWORD kIcmEnumTypeVersion = 0x0300u;
+constexpr DWORD kIcmEtDeviceName = 0x00000001u;
+constexpr DWORD kIcmEtStandardDisplayColor = 0x00020000u;
+constexpr DWORD kIcmEtExtendedDisplayColor = 0x00040000u;
+
+struct IcmProfileLocal {
+    DWORD dwType;
+    PVOID pProfileData;
+    DWORD cbDataSize;
+};
+
+struct IcmEnumTypeWLocal {
+    DWORD dwSize;
+    DWORD dwVersion;
+    DWORD dwFields;
+    PCWSTR pDeviceName;
+    DWORD dwMediaType;
+    DWORD dwDitheringMode;
+    DWORD dwResolution[2];
+    DWORD dwCMMType;
+    DWORD dwClass;
+    DWORD dwDataColorSpace;
+    DWORD dwConnectionSpace;
+    DWORD dwSignature;
+    DWORD dwPlatform;
+    DWORD dwProfileFlags;
+    DWORD dwManufacturer;
+    DWORD dwModel;
+    DWORD dwAttributes[2];
+    DWORD dwRenderingIntent;
+    DWORD dwCreator;
+    DWORD dwDeviceClass;
+};
+
+struct MscmsApi {
+    using FnGetDisplayUserScope = HRESULT(WINAPI*)(LUID, UINT32, DWORD*);
+    using FnGetDisplayList = HRESULT(WINAPI*)(DWORD, LUID, UINT32, LPWSTR**, PDWORD);
+    using FnGetDisplayDefault = HRESULT(WINAPI*)(DWORD, LUID, UINT32, DWORD, DWORD, LPWSTR*);
+    using FnAddDisplayAssociation = HRESULT(WINAPI*)(DWORD, PCWSTR, LUID, UINT32, BOOL, BOOL);
+    using FnRemoveDisplayAssociation = HRESULT(WINAPI*)(DWORD, PCWSTR, LUID, UINT32, BOOL);
+    using FnSetDisplayDefaultAssociation = HRESULT(WINAPI*)(DWORD, PCWSTR, DWORD, DWORD, LUID, UINT32);
+    using FnWcsSetUsePerUserProfiles = BOOL(WINAPI*)(PCWSTR, DWORD, BOOL);
+    using FnWcsEnumColorProfilesSize = BOOL(WINAPI*)(DWORD, IcmEnumTypeWLocal*, PDWORD);
+    using FnWcsEnumColorProfiles = BOOL(WINAPI*)(DWORD, IcmEnumTypeWLocal*, PBYTE, DWORD, PDWORD);
+    using FnInstallColorProfileW = BOOL(WINAPI*)(PCWSTR, PCWSTR);
+    using FnOpenColorProfileW = HANDLE(WINAPI*)(IcmProfileLocal*, DWORD, DWORD, DWORD);
+    using FnCloseColorProfile = BOOL(WINAPI*)(HANDLE);
+    using FnGetColorProfileElement = BOOL(WINAPI*)(HANDLE, DWORD, DWORD, PDWORD, PVOID, PBOOL);
+    using FnInternalRefreshCalibration = BOOL(WINAPI*)(PCWSTR, DWORD);
+
+    HMODULE module{nullptr};
+    FnGetDisplayUserScope get_display_user_scope{nullptr};
+    FnGetDisplayList get_display_list{nullptr};
+    FnGetDisplayDefault get_display_default{nullptr};
+    FnAddDisplayAssociation add_display_association{nullptr};
+    FnRemoveDisplayAssociation remove_display_association{nullptr};
+    FnSetDisplayDefaultAssociation set_display_default_association{nullptr};
+    FnWcsSetUsePerUserProfiles wcs_set_use_per_user_profiles{nullptr};
+    FnWcsEnumColorProfilesSize wcs_enum_color_profiles_size{nullptr};
+    FnWcsEnumColorProfiles wcs_enum_color_profiles{nullptr};
+    FnInstallColorProfileW install_color_profile{nullptr};
+    FnOpenColorProfileW open_color_profile{nullptr};
+    FnCloseColorProfile close_color_profile{nullptr};
+    FnGetColorProfileElement get_color_profile_element{nullptr};
+    FnInternalRefreshCalibration internal_refresh_calibration{nullptr};
+
+    MscmsApi() noexcept {
+        module = ::LoadLibraryExW(L"mscms.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (module == nullptr) {
+            return;
+        }
+        get_display_user_scope = reinterpret_cast<FnGetDisplayUserScope>(
+            ::GetProcAddress(module, "ColorProfileGetDisplayUserScope"));
+        get_display_list = reinterpret_cast<FnGetDisplayList>(
+            ::GetProcAddress(module, "ColorProfileGetDisplayList"));
+        get_display_default = reinterpret_cast<FnGetDisplayDefault>(
+            ::GetProcAddress(module, "ColorProfileGetDisplayDefault"));
+        add_display_association = reinterpret_cast<FnAddDisplayAssociation>(
+            ::GetProcAddress(module, "ColorProfileAddDisplayAssociation"));
+        remove_display_association = reinterpret_cast<FnRemoveDisplayAssociation>(
+            ::GetProcAddress(module, "ColorProfileRemoveDisplayAssociation"));
+        set_display_default_association = reinterpret_cast<FnSetDisplayDefaultAssociation>(
+            ::GetProcAddress(module, "ColorProfileSetDisplayDefaultAssociation"));
+        wcs_set_use_per_user_profiles = reinterpret_cast<FnWcsSetUsePerUserProfiles>(
+            ::GetProcAddress(module, "WcsSetUsePerUserProfiles"));
+        wcs_enum_color_profiles_size = reinterpret_cast<FnWcsEnumColorProfilesSize>(
+            ::GetProcAddress(module, "WcsEnumColorProfilesSize"));
+        wcs_enum_color_profiles = reinterpret_cast<FnWcsEnumColorProfiles>(
+            ::GetProcAddress(module, "WcsEnumColorProfiles"));
+        install_color_profile = reinterpret_cast<FnInstallColorProfileW>(
+            ::GetProcAddress(module, "InstallColorProfileW"));
+        open_color_profile = reinterpret_cast<FnOpenColorProfileW>(
+            ::GetProcAddress(module, "OpenColorProfileW"));
+        close_color_profile = reinterpret_cast<FnCloseColorProfile>(
+            ::GetProcAddress(module, "CloseColorProfile"));
+        get_color_profile_element = reinterpret_cast<FnGetColorProfileElement>(
+            ::GetProcAddress(module, "GetColorProfileElement"));
+        internal_refresh_calibration = reinterpret_cast<FnInternalRefreshCalibration>(
+            ::GetProcAddress(module, "InternalRefreshCalibration"));
+    }
+
+    [[nodiscard]] bool CanQueryDisplayProfiles() const noexcept {
+        return get_display_user_scope != nullptr &&
+               get_display_list != nullptr &&
+               get_display_default != nullptr;
+    }
+
+    [[nodiscard]] bool CanModifyDisplayProfiles() const noexcept {
+        return get_display_user_scope != nullptr &&
+               add_display_association != nullptr &&
+               remove_display_association != nullptr &&
+               set_display_default_association != nullptr &&
+               wcs_set_use_per_user_profiles != nullptr;
+    }
+};
+
+[[nodiscard]] const MscmsApi& GetMscmsApi() noexcept {
+    static const MscmsApi api{};
+    return api;
+}
+
+[[nodiscard]] bool IsSupportedIccExtension(std::wstring_view file_name) noexcept {
+    const size_t dot = file_name.rfind(L'.');
+    if (dot == std::wstring_view::npos) {
+        return false;
+    }
+    const std::wstring_view ext = file_name.substr(dot);
+    return (ext.size() == 4u) &&
+           ((::_wcsnicmp(ext.data(), L".icc", 4u) == 0) ||
+            (::_wcsnicmp(ext.data(), L".icm", 4u) == 0));
+}
+
+[[nodiscard]] std::wstring TrimWString(std::wstring_view sv) {
+    size_t start = 0u;
+    while (start < sv.size() && (sv[start] == L'\0' || std::iswspace(sv[start]) != 0)) {
+        ++start;
+    }
+    size_t end = sv.size();
+    while (end > start && (sv[end - 1u] == L'\0' || std::iswspace(sv[end - 1u]) != 0)) {
+        --end;
+    }
+    return std::wstring(sv.substr(start, end - start));
+}
+
+[[nodiscard]] std::wstring FallbackProfileLabelFromFileName(std::wstring_view file_name) {
+    const size_t slash = file_name.find_last_of(L"\\/");
+    const std::wstring_view leaf =
+        (slash == std::wstring_view::npos) ? file_name : file_name.substr(slash + 1u);
+    const size_t dot = leaf.rfind(L'.');
+    if (dot != std::wstring_view::npos && dot > 0u) {
+        return std::wstring(leaf.substr(0u, dot));
+    }
+    return std::wstring(leaf);
+}
+
+[[nodiscard]] uint32_t ReadBe32(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 24u) |
+           (static_cast<uint32_t>(p[1]) << 16u) |
+           (static_cast<uint32_t>(p[2]) << 8u) |
+           static_cast<uint32_t>(p[3]);
+}
+
+[[nodiscard]] uint16_t ReadBe16(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8u) | static_cast<uint16_t>(p[1]));
+}
+
+[[nodiscard]] std::wstring ReadIccProfileDisplayName(const MscmsApi& api, std::wstring_view file_name) {
+    std::wstring fallback = FallbackProfileLabelFromFileName(file_name);
+    if (file_name.empty() ||
+        api.open_color_profile == nullptr ||
+        api.close_color_profile == nullptr ||
+        api.get_color_profile_element == nullptr) {
+        return fallback;
+    }
+
+    std::wstring mutable_name(file_name);
+    IcmProfileLocal prof{};
+    prof.dwType = kIcmProfileFilename;
+    prof.pProfileData = mutable_name.data();
+    prof.cbDataSize = static_cast<DWORD>((mutable_name.size() + 1u) * sizeof(wchar_t));
+    HANDLE h_prof = api.open_color_profile(&prof, kIcmProfileRead, FILE_SHARE_READ, OPEN_EXISTING);
+    if (h_prof == nullptr) {
+        return fallback;
+    }
+
+    std::wstring parsed;
+    DWORD elem_size = 0u;
+    BOOL is_ref = FALSE;
+    (void)api.get_color_profile_element(h_prof, kIcmTagDesc, 0u, &elem_size, nullptr, &is_ref);
+    if (elem_size >= 16u && elem_size <= 65536u) {
+        std::vector<uint8_t> buf(elem_size);
+        if (api.get_color_profile_element(
+                h_prof, kIcmTagDesc, 0u, &elem_size, buf.data(), &is_ref) != FALSE &&
+            elem_size >= 16u) {
+            if (buf[0] == 'd' && buf[1] == 'e' && buf[2] == 's' && buf[3] == 'c') {
+                const uint32_t ascii_len = ReadBe32(buf.data() + 8u);
+                if (ascii_len > 0u && ascii_len <= elem_size - 12u) {
+                    size_t valid_len = ascii_len;
+                    while (valid_len > 0u && buf[12u + valid_len - 1u] == 0u) {
+                        --valid_len;
+                    }
+                    if (valid_len > 0u) {
+                        const int wlen = ::MultiByteToWideChar(
+                            CP_ACP,
+                            0,
+                            reinterpret_cast<const char*>(buf.data() + 12u),
+                            static_cast<int>(valid_len),
+                            nullptr,
+                            0);
+                        if (wlen > 0) {
+                            std::wstring tmp(static_cast<size_t>(wlen), L'\0');
+                            (void)::MultiByteToWideChar(
+                                CP_ACP,
+                                0,
+                                reinterpret_cast<const char*>(buf.data() + 12u),
+                                static_cast<int>(valid_len),
+                                tmp.data(),
+                                wlen);
+                            parsed = TrimWString(tmp);
+                        }
+                    }
+                }
+            } else if (buf[0] == 'm' && buf[1] == 'l' && buf[2] == 'u' && buf[3] == 'c') {
+                const uint32_t rec_count = ReadBe32(buf.data() + 8u);
+                const uint32_t rec_size = ReadBe32(buf.data() + 12u);
+                if (rec_count > 0u && rec_size >= 12u && rec_count <= 256u) {
+                    const LANGID ui_lang = ::GetUserDefaultUILanguage();
+                    const bool prefer_zh = (PRIMARYLANGID(ui_lang) == LANG_CHINESE);
+                    int best_score = -1;
+                    std::wstring best_str;
+                    for (uint32_t i = 0u; i < rec_count; ++i) {
+                        const size_t rec_off = 16u + static_cast<size_t>(i) * rec_size;
+                        if (rec_off + 12u > elem_size) {
+                            break;
+                        }
+                        const uint16_t lang_code = ReadBe16(buf.data() + rec_off);
+                        const uint32_t str_bytes = ReadBe32(buf.data() + rec_off + 4u);
+                        const uint32_t str_off = ReadBe32(buf.data() + rec_off + 8u);
+                        if (str_bytes < 2u || (str_bytes & 1u) != 0u ||
+                            str_off > elem_size || str_bytes > elem_size - str_off) {
+                            continue;
+                        }
+                        const size_t wchar_cnt = str_bytes / 2u;
+                        std::wstring cand;
+                        cand.reserve(wchar_cnt);
+                        for (size_t c = 0u; c < wchar_cnt; ++c) {
+                            const wchar_t ch =
+                                static_cast<wchar_t>(ReadBe16(buf.data() + str_off + c * 2u));
+                            if (ch != L'\0') {
+                                cand.push_back(ch);
+                            }
+                        }
+                        cand = TrimWString(cand);
+                        if (cand.empty()) {
+                            continue;
+                        }
+                        int score = 1;
+                        if (prefer_zh && lang_code == 0x7A68u /* 'zh' */) {
+                            score = 3;
+                        } else if (lang_code == 0x656Eu /* 'en' */) {
+                            score = 2;
+                        }
+                        if (score > best_score) {
+                            best_score = score;
+                            best_str = std::move(cand);
+                        }
+                    }
+                    parsed = std::move(best_str);
+                }
+            }
+        }
+    }
+
+    (void)api.close_color_profile(h_prof);
+    return parsed.empty() ? fallback : parsed;
+}
+
+[[nodiscard]] std::wstring ResolveMonitorWcsDeviceId(std::wstring_view gdi_device_name) {
+    if (gdi_device_name.empty()) {
+        return {};
+    }
+    const std::wstring gdi_str(gdi_device_name);
+    DISPLAY_DEVICEW mon{};
+    mon.cb = sizeof(mon);
+    for (DWORD idx = 0u; ::EnumDisplayDevicesW(gdi_str.c_str(), idx, &mon, 0u) != FALSE; ++idx) {
+        if ((mon.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0u && mon.DeviceID[0] != L'\0') {
+            return std::wstring(mon.DeviceID);
+        }
+    }
+    mon = {};
+    mon.cb = sizeof(mon);
+    if (::EnumDisplayDevicesW(gdi_str.c_str(), 0u, &mon, 0u) != FALSE && mon.DeviceID[0] != L'\0') {
+        return std::wstring(mon.DeviceID);
+    }
+    return {};
+}
+
+[[nodiscard]] bool EnsureDisplayPerUserColorScope(
+    const MscmsApi& api,
+    std::wstring_view gdi_device_name,
+    LUID target_adapter_id,
+    UINT32 source_id) {
+    if (!api.CanModifyDisplayProfiles()) {
+        return false;
+    }
+    DWORD scope = kWcsScopeSystemWide;
+    if (SUCCEEDED(api.get_display_user_scope(target_adapter_id, source_id, &scope)) &&
+        scope == kWcsScopeCurrentUser) {
+        return true;
+    }
+
+    const std::wstring mon_dev_id = ResolveMonitorWcsDeviceId(gdi_device_name);
+    if (mon_dev_id.empty()) {
+        return false;
+    }
+    if (api.wcs_set_use_per_user_profiles(mon_dev_id.c_str(), kIcmClassMonitor, TRUE) == FALSE) {
+        return false;
+    }
+    scope = kWcsScopeSystemWide;
+    return SUCCEEDED(api.get_display_user_scope(target_adapter_id, source_id, &scope)) &&
+           scope == kWcsScopeCurrentUser;
+}
+
+void RefreshDisplayColorCalibration(const MscmsApi& api) noexcept {
+    if (api.internal_refresh_calibration != nullptr) {
+        (void)api.internal_refresh_calibration(nullptr, 0u);
+    }
+}
+
+void AppendUniqueColorProfileEntry(
+    const MscmsApi& api,
+    std::vector<DisplayColorProfileEntry>& out_list,
+    std::wstring_view file_name) {
+    if (file_name.empty()) {
+        return;
+    }
+    const std::wstring fname_str(file_name);
+    for (const auto& existing : out_list) {
+        if (::_wcsicmp(existing.file_name.c_str(), fname_str.c_str()) == 0) {
+            return;
+        }
+    }
+    DisplayColorProfileEntry entry{};
+    entry.file_name = fname_str;
+    entry.display_name = ReadIccProfileDisplayName(api, fname_str);
+    out_list.push_back(std::move(entry));
+}
+
+void QueryDisplayColorProfileGroup(
+    const MscmsApi& api,
+    DWORD scope,
+    const std::wstring& monitor_wcs_dev_id,
+    LUID target_adapter_id,
+    UINT32 source_id,
+    bool is_hdr_group,
+    bool matches_active_mode,
+    std::vector<DisplayColorProfileEntry>& out_profiles,
+    std::wstring& out_default_file,
+    std::wstring& out_default_name) {
+    out_profiles.clear();
+    out_default_file.clear();
+    out_default_name.clear();
+
+    if (!monitor_wcs_dev_id.empty() &&
+        api.wcs_enum_color_profiles_size != nullptr &&
+        api.wcs_enum_color_profiles != nullptr) {
+        IcmEnumTypeWLocal et{};
+        et.dwSize = sizeof(et);
+        et.dwVersion = kIcmEnumTypeVersion;
+        et.dwFields = kIcmEtDeviceName |
+                      (is_hdr_group ? kIcmEtExtendedDisplayColor : kIcmEtStandardDisplayColor);
+        et.pDeviceName = monitor_wcs_dev_id.c_str();
+
+        DWORD buf_bytes = 0u;
+        if (api.wcs_enum_color_profiles_size(scope, &et, &buf_bytes) != FALSE &&
+            buf_bytes > sizeof(wchar_t) && buf_bytes <= 4u * 1024u * 1024u) {
+            std::vector<BYTE> raw_buf(buf_bytes);
+            DWORD count = 0u;
+            if (api.wcs_enum_color_profiles(scope, &et, raw_buf.data(), buf_bytes, &count) != FALSE) {
+                const wchar_t* cur = reinterpret_cast<const wchar_t*>(raw_buf.data());
+                const wchar_t* const end = cur + (buf_bytes / sizeof(wchar_t));
+                while (cur < end && *cur != L'\0') {
+                    const size_t max_len = static_cast<size_t>(end - cur);
+                    const size_t len = ::wcsnlen(cur, max_len);
+                    AppendUniqueColorProfileEntry(api, out_profiles, std::wstring_view(cur, len));
+                    if (len >= max_len) {
+                        break;
+                    }
+                    cur += len + 1u;
+                }
+            }
+        }
+    }
+
+    // Fallback to ColorProfileGetDisplayList for the currently active mode if WcsEnum returned empty
+    if (out_profiles.empty() && matches_active_mode && api.get_display_list != nullptr) {
+        LPWSTR* raw_list = nullptr;
+        DWORD raw_count = 0u;
+        if (SUCCEEDED(api.get_display_list(
+                scope, target_adapter_id, source_id, &raw_list, &raw_count)) &&
+            raw_list != nullptr) {
+            out_profiles.reserve(raw_count);
+            for (DWORD i = 0u; i < raw_count; ++i) {
+                if (raw_list[i] != nullptr && raw_list[i][0] != L'\0') {
+                    AppendUniqueColorProfileEntry(api, out_profiles, raw_list[i]);
+                }
+            }
+            ::LocalFree(raw_list);
+        }
+    }
+
+    const DWORD sub_type = is_hdr_group
+        ? kColorProfileSubTypeExtendedDisplay
+        : kColorProfileSubTypeStandardDisplay;
+    LPWSTR def_name = nullptr;
+    if (SUCCEEDED(api.get_display_default(
+            scope,
+            target_adapter_id,
+            source_id,
+            kColorProfileTypeIcc,
+            sub_type,
+            &def_name)) &&
+        def_name != nullptr && def_name[0] != L'\0') {
+        out_default_file.assign(def_name);
+        AppendUniqueColorProfileEntry(api, out_profiles, def_name);
+        for (const auto& entry : out_profiles) {
+            if (::_wcsicmp(entry.file_name.c_str(), def_name) == 0) {
+                out_default_name = entry.display_name;
+                break;
+            }
+        }
+        if (out_default_name.empty()) {
+            out_default_name = ReadIccProfileDisplayName(api, def_name);
+        }
+        ::LocalFree(def_name);
+    } else if (def_name != nullptr) {
+        ::LocalFree(def_name);
+    }
+}
 
 // Power Overlay & Timeout GUIDs
 constexpr GUID kGuidOverlayBestPowerEfficiency = {
@@ -463,14 +921,17 @@ struct DrrVirtualRateCandidate {
     return std::nullopt;
 }
 
-struct HdrQueryState {
-    bool supported{false};
-    bool enabled{false};
+struct DisplayColorQueryState {
+    bool hdr_supported{false};
+    bool hdr_enabled{false};
+    bool wcg_supported{false};
+    bool wcg_enabled{false};
     bool used_v2{false};
 };
 
-[[nodiscard]] HdrQueryState QueryPathHdrState(const DISPLAYCONFIG_PATH_INFO& path) noexcept {
-    HdrQueryState state{};
+[[nodiscard]] DisplayColorQueryState QueryPathColorState(
+    const DISPLAYCONFIG_PATH_INFO& path) noexcept {
+    DisplayColorQueryState state{};
     DisplayConfigGetAdvancedColorInfo2Local color2{};
     color2.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(
         kDisplayConfigDeviceInfoGetAdvancedColorInfo2);
@@ -480,13 +941,18 @@ struct HdrQueryState {
     if (::DisplayConfigGetDeviceInfo(&color2.header) == ERROR_SUCCESS) {
         // bit 3 = advancedColorLimitedByPolicy,
         // bit 4 = highDynamicRangeSupported, bit 5 = highDynamicRangeUserEnabled,
-        // activeColorMode == 2 = DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR
+        // bit 6 = wideColorSupported (ACM), bit 7 = wideColorUserEnabled (ACM),
+        // activeColorMode: 0=SDR, 1=WCG(ACM), 2=HDR
         state.used_v2 = true;
         const bool limited_by_policy = ((color2.value & 0x8u) != 0u);
-        state.supported = !limited_by_policy && ((color2.value & 0x10u) != 0u);
-        state.enabled =
-            state.supported &&
+        state.hdr_supported = !limited_by_policy && ((color2.value & 0x10u) != 0u);
+        state.hdr_enabled =
+            state.hdr_supported &&
             (color2.activeColorMode == kAdvancedColorModeHdr || (color2.value & 0x20u) != 0u);
+        state.wcg_supported = !limited_by_policy && ((color2.value & 0x40u) != 0u);
+        state.wcg_enabled =
+            state.wcg_supported &&
+            (color2.activeColorMode == kAdvancedColorModeWcg || (color2.value & 0x80u) != 0u);
         return state;
     }
 
@@ -501,8 +967,8 @@ struct HdrQueryState {
         // bit 2 = wideColorEnforced, bit 3 = advancedColorForceDisabled
         const bool wcg_enforced = ((color1.value & 0x4u) != 0u);
         const bool force_disabled = ((color1.value & 0x8u) != 0u);
-        state.supported = !force_disabled && !wcg_enforced && ((color1.value & 0x1u) != 0u);
-        state.enabled = state.supported && ((color1.value & 0x2u) != 0u);
+        state.hdr_supported = !force_disabled && !wcg_enforced && ((color1.value & 0x1u) != 0u);
+        state.hdr_enabled = state.hdr_supported && ((color1.value & 0x2u) != 0u);
     }
     return state;
 }
@@ -630,11 +1096,49 @@ DisplayAdvancedInfo QueryDisplayAdvancedInfo(std::wstring_view gdi_device_name) 
         }
     }
 
-    // 2. HDR (prefer type = 15 GET_ADVANCED_COLOR_INFO_2, fallback to type = 9)
+    // 2. HDR & Auto Color Management (ACM / WCG)
     {
-        const HdrQueryState hdr_state = QueryPathHdrState(path);
-        info.hdr_supported = hdr_state.supported;
-        info.hdr_enabled = hdr_state.enabled;
+        const DisplayColorQueryState color_state = QueryPathColorState(path);
+        info.hdr_supported = color_state.hdr_supported;
+        info.hdr_enabled = color_state.hdr_enabled;
+        info.wcg_supported = color_state.wcg_supported;
+        info.wcg_enabled = color_state.wcg_enabled;
+    }
+
+    // 2.5 Display Color Profiles (independent SDR and HDR profile lists via WCS / mscms.dll)
+    {
+        const MscmsApi& api = GetMscmsApi();
+        if (api.CanQueryDisplayProfiles()) {
+            DWORD scope = kWcsScopeSystemWide;
+            if (SUCCEEDED(api.get_display_user_scope(
+                    path.targetInfo.adapterId, path.sourceInfo.id, &scope))) {
+                const std::wstring mon_dev_id = ResolveMonitorWcsDeviceId(gdi_device_name);
+                QueryDisplayColorProfileGroup(
+                    api,
+                    scope,
+                    mon_dev_id,
+                    path.targetInfo.adapterId,
+                    path.sourceInfo.id,
+                    false,
+                    !info.hdr_enabled,
+                    info.sdr_color_profiles,
+                    info.default_sdr_color_profile_file,
+                    info.default_sdr_color_profile_name);
+                if (info.hdr_supported) {
+                    QueryDisplayColorProfileGroup(
+                        api,
+                        scope,
+                        mon_dev_id,
+                        path.targetInfo.adapterId,
+                        path.sourceInfo.id,
+                        true,
+                        info.hdr_enabled,
+                        info.hdr_color_profiles,
+                        info.default_hdr_color_profile_file,
+                        info.default_hdr_color_profile_name);
+                }
+            }
+        }
     }
 
     // 3. Dynamic Refresh Rate (DRR) based on current selected refresh rate & hardware VRR state
@@ -735,15 +1239,15 @@ bool SetDisplayHdrEnabled(std::wstring_view gdi_device_name, bool enabled) {
         return false;
     }
     const auto& path = ccd.paths[*path_idx_opt];
-    const HdrQueryState hdr_state = QueryPathHdrState(path);
-    if (!hdr_state.supported) {
+    const DisplayColorQueryState color_state = QueryPathColorState(path);
+    if (!color_state.hdr_supported) {
         return false;
     }
-    if (hdr_state.enabled == enabled) {
+    if (color_state.hdr_enabled == enabled) {
         return true;
     }
 
-    if (hdr_state.used_v2) {
+    if (color_state.used_v2) {
         DisplayConfigSetHdrStateLocal hdr_set{};
         hdr_set.header.type =
             static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(kDisplayConfigDeviceInfoSetHdrState);
@@ -762,6 +1266,200 @@ bool SetDisplayHdrEnabled(std::wstring_view gdi_device_name, bool enabled) {
     adv_set.header.id = path.targetInfo.id;
     adv_set.value = enabled ? 1u : 0u;
     return ::DisplayConfigSetDeviceInfo(&adv_set.header) == ERROR_SUCCESS;
+}
+
+bool SetDisplayWcgEnabled(std::wstring_view gdi_device_name, bool enabled) {
+    if (gdi_device_name.empty()) {
+        return false;
+    }
+
+    ActiveCcdConfig ccd{};
+    if (!QueryActiveCcdConfig(false, ccd)) {
+        return false;
+    }
+    const auto path_idx_opt = FindPathIndexByGdiDeviceName(ccd.paths, gdi_device_name);
+    if (!path_idx_opt.has_value()) {
+        return false;
+    }
+    const auto& path = ccd.paths[*path_idx_opt];
+    const DisplayColorQueryState color_state = QueryPathColorState(path);
+    if (!color_state.used_v2 || !color_state.wcg_supported || color_state.hdr_enabled) {
+        return false;
+    }
+    if (color_state.wcg_enabled == enabled) {
+        return true;
+    }
+
+    DisplayConfigSetWcgStateLocal wcg_set{};
+    wcg_set.header.type =
+        static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(kDisplayConfigDeviceInfoSetWcgState);
+    wcg_set.header.size = sizeof(wcg_set);
+    wcg_set.header.adapterId = path.targetInfo.adapterId;
+    wcg_set.header.id = path.targetInfo.id;
+    wcg_set.value = enabled ? 1u : 0u;
+    return ::DisplayConfigSetDeviceInfo(&wcg_set.header) == ERROR_SUCCESS;
+}
+
+bool SetDisplayColorProfileDefault(
+    std::wstring_view gdi_device_name,
+    std::wstring_view profile_file_name,
+    bool is_hdr_profile) {
+    if (gdi_device_name.empty() || profile_file_name.empty()) {
+        return false;
+    }
+    const MscmsApi& api = GetMscmsApi();
+    if (!api.CanModifyDisplayProfiles()) {
+        return false;
+    }
+
+    ActiveCcdConfig ccd{};
+    if (!QueryActiveCcdConfig(false, ccd)) {
+        return false;
+    }
+    const auto path_idx_opt = FindPathIndexByGdiDeviceName(ccd.paths, gdi_device_name);
+    if (!path_idx_opt.has_value()) {
+        return false;
+    }
+    const auto& path = ccd.paths[*path_idx_opt];
+    if (!EnsureDisplayPerUserColorScope(
+            api, gdi_device_name, path.targetInfo.adapterId, path.sourceInfo.id)) {
+        return false;
+    }
+
+    const DWORD sub_type = is_hdr_profile
+        ? kColorProfileSubTypeExtendedDisplay
+        : kColorProfileSubTypeStandardDisplay;
+    const std::wstring name_str(profile_file_name);
+    if (FAILED(api.set_display_default_association(
+            kWcsScopeCurrentUser,
+            name_str.c_str(),
+            kColorProfileTypeIcc,
+            sub_type,
+            path.targetInfo.adapterId,
+            path.sourceInfo.id))) {
+        return false;
+    }
+    RefreshDisplayColorCalibration(api);
+    return true;
+}
+
+bool AddDisplayColorProfileAssociation(
+    std::wstring_view gdi_device_name,
+    std::wstring_view profile_file_or_path,
+    bool is_hdr_profile,
+    bool set_as_default) {
+    if (gdi_device_name.empty() || profile_file_or_path.empty()) {
+        return false;
+    }
+    const MscmsApi& api = GetMscmsApi();
+    if (!api.CanModifyDisplayProfiles()) {
+        return false;
+    }
+
+    std::wstring installed_name;
+    const bool looks_like_path =
+        (profile_file_or_path.find(L'\\') != std::wstring_view::npos) ||
+        (profile_file_or_path.find(L'/') != std::wstring_view::npos);
+    if (looks_like_path) {
+        if (!IsSupportedIccExtension(profile_file_or_path) || api.install_color_profile == nullptr) {
+            return false;
+        }
+        const std::wstring full_path(profile_file_or_path);
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(full_path, ec)) {
+            return false;
+        }
+        if (api.install_color_profile(nullptr, full_path.c_str()) == FALSE) {
+            return false;
+        }
+        installed_name = std::filesystem::path(full_path).filename().wstring();
+    } else {
+        installed_name.assign(profile_file_or_path);
+    }
+    if (installed_name.empty()) {
+        return false;
+    }
+
+    ActiveCcdConfig ccd{};
+    if (!QueryActiveCcdConfig(false, ccd)) {
+        return false;
+    }
+    const auto path_idx_opt = FindPathIndexByGdiDeviceName(ccd.paths, gdi_device_name);
+    if (!path_idx_opt.has_value()) {
+        return false;
+    }
+    const auto& path = ccd.paths[*path_idx_opt];
+    if (!EnsureDisplayPerUserColorScope(
+            api, gdi_device_name, path.targetInfo.adapterId, path.sourceInfo.id)) {
+        return false;
+    }
+
+    const BOOL is_adv_color = is_hdr_profile ? TRUE : FALSE;
+    const HRESULT hr_add = api.add_display_association(
+        kWcsScopeCurrentUser,
+        installed_name.c_str(),
+        path.targetInfo.adapterId,
+        path.sourceInfo.id,
+        set_as_default ? TRUE : FALSE,
+        is_adv_color);
+    if (FAILED(hr_add)) {
+        return false;
+    }
+
+    if (set_as_default) {
+        const DWORD sub_type = is_hdr_profile
+            ? kColorProfileSubTypeExtendedDisplay
+            : kColorProfileSubTypeStandardDisplay;
+        (void)api.set_display_default_association(
+            kWcsScopeCurrentUser,
+            installed_name.c_str(),
+            kColorProfileTypeIcc,
+            sub_type,
+            path.targetInfo.adapterId,
+            path.sourceInfo.id);
+    }
+    RefreshDisplayColorCalibration(api);
+    return true;
+}
+
+bool RemoveDisplayColorProfileAssociation(
+    std::wstring_view gdi_device_name,
+    std::wstring_view profile_file_name,
+    bool is_hdr_profile) {
+    if (gdi_device_name.empty() || profile_file_name.empty()) {
+        return false;
+    }
+    const MscmsApi& api = GetMscmsApi();
+    if (!api.CanModifyDisplayProfiles()) {
+        return false;
+    }
+
+    ActiveCcdConfig ccd{};
+    if (!QueryActiveCcdConfig(false, ccd)) {
+        return false;
+    }
+    const auto path_idx_opt = FindPathIndexByGdiDeviceName(ccd.paths, gdi_device_name);
+    if (!path_idx_opt.has_value()) {
+        return false;
+    }
+    const auto& path = ccd.paths[*path_idx_opt];
+    if (!EnsureDisplayPerUserColorScope(
+            api, gdi_device_name, path.targetInfo.adapterId, path.sourceInfo.id)) {
+        return false;
+    }
+
+    const BOOL is_adv_color = is_hdr_profile ? TRUE : FALSE;
+    const std::wstring name_str(profile_file_name);
+    if (FAILED(api.remove_display_association(
+            kWcsScopeCurrentUser,
+            name_str.c_str(),
+            path.targetInfo.adapterId,
+            path.sourceInfo.id,
+            is_adv_color))) {
+        return false;
+    }
+    RefreshDisplayColorCalibration(api);
+    return true;
 }
 
 bool SetDisplayDrrEnabled(std::wstring_view gdi_device_name, bool enabled) {
@@ -994,6 +1692,27 @@ PowerSettingsSnapshot QueryPowerSettings() {
     GUID* active_scheme = nullptr;
     if (::PowerGetActiveScheme(nullptr, &active_scheme) == ERROR_SUCCESS &&
         active_scheme != nullptr) {
+        snap.active_scheme_is_balanced = GuidsEqual(*active_scheme, kGuidSchemeBalanced);
+        DWORD name_bytes = 0;
+        if (::PowerReadFriendlyName(nullptr, active_scheme, nullptr, nullptr, nullptr, &name_bytes) ==
+                ERROR_SUCCESS &&
+            name_bytes >= sizeof(wchar_t)) {
+            std::wstring name_buf((name_bytes + sizeof(wchar_t) - 1u) / sizeof(wchar_t), L'\0');
+            DWORD buf_bytes = static_cast<DWORD>(name_buf.size() * sizeof(wchar_t));
+            if (::PowerReadFriendlyName(
+                    nullptr,
+                    active_scheme,
+                    nullptr,
+                    nullptr,
+                    reinterpret_cast<PUCHAR>(name_buf.data()),
+                    &buf_bytes) == ERROR_SUCCESS) {
+                name_buf.resize(buf_bytes / sizeof(wchar_t));
+                while (!name_buf.empty() && name_buf.back() == L'\0') {
+                    name_buf.pop_back();
+                }
+                snap.active_scheme_name = std::move(name_buf);
+            }
+        }
         DWORD val = 0;
         if (::PowerReadACValueIndex(
                 nullptr, active_scheme, &kGuidVideoSubgroup, &kGuidVideoPowerdownTimeout, &val) ==
@@ -1804,6 +2523,117 @@ void LaunchScannerWizard() {
     req.target = L"wiaacmgr.exe";
     req.kind = LaunchTargetKind::Win32App;
     ProcessLauncher::LaunchAsync(std::move(req));
+}
+
+uint32_t CountAvailableDisplayTargets() noexcept {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        UINT32 path_count = 0;
+        UINT32 mode_count = 0;
+        if (::GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &path_count, &mode_count) != ERROR_SUCCESS ||
+            path_count == 0) {
+            return 0;
+        }
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(std::max<UINT32>(mode_count, 1u));
+        const LONG qret = ::QueryDisplayConfig(
+            QDC_ALL_PATHS,
+            &path_count,
+            paths.data(),
+            &mode_count,
+            modes.data(),
+            nullptr);
+        if (qret == ERROR_INSUFFICIENT_BUFFER) {
+            continue;
+        }
+        if (qret != ERROR_SUCCESS) {
+            return 0;
+        }
+
+        struct TargetKey {
+            LONG high;
+            DWORD low;
+            UINT32 id;
+            bool operator==(const TargetKey&) const noexcept = default;
+        };
+        std::vector<TargetKey> unique_targets;
+        unique_targets.reserve(4);
+        for (UINT32 i = 0; i < path_count; ++i) {
+            const auto& ti = paths[i].targetInfo;
+            if (!ti.targetAvailable) {
+                continue;
+            }
+            const TargetKey key{ti.adapterId.HighPart, ti.adapterId.LowPart, ti.id};
+            if (std::find(unique_targets.begin(), unique_targets.end(), key) == unique_targets.end()) {
+                unique_targets.push_back(key);
+            }
+        }
+        return static_cast<uint32_t>(unique_targets.size());
+    }
+    return 0;
+}
+
+DisplayTopologyMode QueryDisplayTopologyMode() noexcept {
+    if (CountAvailableDisplayTargets() == 1) {
+        return DisplayTopologyMode::Internal;
+    }
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        UINT32 path_count = 0;
+        UINT32 mode_count = 0;
+        if (::GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &path_count, &mode_count) != ERROR_SUCCESS ||
+            path_count == 0) {
+            break;
+        }
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(std::max<UINT32>(mode_count, 1u));
+        DISPLAYCONFIG_TOPOLOGY_ID current_topology = DISPLAYCONFIG_TOPOLOGY_INTERNAL;
+        const LONG qret = ::QueryDisplayConfig(
+            QDC_DATABASE_CURRENT,
+            &path_count,
+            paths.data(),
+            &mode_count,
+            modes.data(),
+            &current_topology);
+        if (qret == ERROR_INSUFFICIENT_BUFFER) {
+            continue;
+        }
+        if (qret == ERROR_SUCCESS) {
+            switch (current_topology) {
+                case DISPLAYCONFIG_TOPOLOGY_CLONE:
+                    return DisplayTopologyMode::Clone;
+                case DISPLAYCONFIG_TOPOLOGY_EXTEND:
+                    return DisplayTopologyMode::Extend;
+                case DISPLAYCONFIG_TOPOLOGY_EXTERNAL:
+                    return DisplayTopologyMode::External;
+                case DISPLAYCONFIG_TOPOLOGY_INTERNAL:
+                default:
+                    return DisplayTopologyMode::Internal;
+            }
+        }
+        break;
+    }
+    return DisplayTopologyMode::Internal;
+}
+
+uint32_t ToSetDisplayConfigFlag(DisplayTopologyMode mode) noexcept {
+    switch (mode) {
+        case DisplayTopologyMode::Clone:
+            return SDC_APPLY | SDC_TOPOLOGY_CLONE;
+        case DisplayTopologyMode::Extend:
+            return SDC_APPLY | SDC_TOPOLOGY_EXTEND;
+        case DisplayTopologyMode::External:
+            return SDC_APPLY | SDC_TOPOLOGY_EXTERNAL;
+        case DisplayTopologyMode::Internal:
+        default:
+            return SDC_APPLY | SDC_TOPOLOGY_INTERNAL;
+    }
+}
+
+bool ApplyDisplayTopologyMode(DisplayTopologyMode mode) noexcept {
+    if (mode != DisplayTopologyMode::Internal && CountAvailableDisplayTargets() <= 1u) {
+        return false;
+    }
+    return ::SetDisplayConfig(0, nullptr, 0, nullptr, ToSetDisplayConfigFlag(mode)) == ERROR_SUCCESS;
 }
 
 } // namespace liteshell::os
