@@ -184,6 +184,7 @@ public:
         SetVisible(false);
 
         viewport_ = std::make_shared<ui::VirtualizedViewport>();
+        viewport_->SetFocusable(false);
         viewport_->SetViewMode(ui::VirtualizedViewMode::List);
         viewport_->SetListRowHeight(kRowHeightDip, 0.0f);
         viewport_->SetOverscanRows(2);
