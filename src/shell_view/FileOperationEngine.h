@@ -145,7 +145,8 @@ public:
         HWND owner_hwnd = nullptr,
         OperationCallback on_complete = nullptr,
         bool record_undo = true,
-        std::vector<std::optional<std::pair<int32_t, int32_t>>> saved_desktop_coords = {});
+        std::vector<std::optional<std::pair<int32_t, int32_t>>> saved_desktop_coords = {},
+        bool capture_affected_paths = false);
 
     // Creates a new folder (Ctrl+Shift+N) or file inside parent_folder, auto-resolving name collisions.
     void CreateNewItemAsync(

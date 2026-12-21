@@ -4562,6 +4562,7 @@ void FileListViewport::DeleteSelectedItems(bool permanent) {
     }
     HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
     const auto alive = alive_token_;
+    const bool capture_affected_paths = snapshot_->is_search_result;
     file_op_engine_->DeleteItemsAsync(
         paths,
         permanent,
@@ -4610,7 +4611,10 @@ void FileListViewport::DeleteSelectedItems(bool permanent) {
             if (on_refresh_requested_) {
                 on_refresh_requested_();
             }
-        });
+        },
+        true,
+        {},
+        capture_affected_paths);
 }
 
 void FileListViewport::ShowPropertiesForSelectedOrFolder() {

@@ -235,6 +235,11 @@ std::atomic<bool> g_suppress_reparse_delete_confirm{false};
     ReparseLinkSnapshot& out_snap) {
     out_snap = {};
     const std::wstring ext_path = FileSystemUtils::ToExtendedLengthPath(clean_path);
+    const DWORD attrs = ::GetFileAttributesW(ext_path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+        return false;
+    }
+
     HANDLE h = ::CreateFileW(
         ext_path.c_str(),
         FILE_READ_ATTRIBUTES,
@@ -957,11 +962,18 @@ public:
             any_item_failed_or_skipped = true;
             return S_OK;
         }
+        if (!capture_created_paths && !capture_pair_records) {
+            return S_OK;
+        }
         const std::wstring src = GetShellItemFileSystemPath(psiItem);
-        const std::wstring recycled = GetShellItemFileSystemPath(psiNewlyCreated);
         if (!src.empty()) {
-            created_paths.push_back(src);
-            pair_records.push_back(FileOpPairRecord{src, recycled, std::nullopt});
+            if (capture_created_paths) {
+                created_paths.push_back(src);
+            }
+            if (capture_pair_records) {
+                const std::wstring recycled = GetShellItemFileSystemPath(psiNewlyCreated);
+                pair_records.push_back(FileOpPairRecord{src, recycled, std::nullopt});
+            }
         }
         return S_OK;
     }
@@ -1004,6 +1016,8 @@ public:
     STDMETHODIMP PauseTimer() override { return S_OK; }
     STDMETHODIMP ResumeTimer() override { return S_OK; }
 
+    bool capture_created_paths = true;
+    bool capture_pair_records = true;
     std::vector<std::wstring> created_paths;
     std::vector<FileOpPairRecord> pair_records;
     bool any_item_failed_or_skipped = false;
@@ -1231,6 +1245,241 @@ void CaptureCreatedItemBaseline(FileOpPairRecord& rec) noexcept {
     dlg.default_button_id = IDCANCEL;
     dlg.cancel_button_id = IDCANCEL;
     return ui::MessageDialogWindow::ShowModal(dlg).button_id == IDYES;
+}
+
+[[nodiscard]] bool TrySplitParentAndChildName(
+    std::wstring_view clean_path,
+    std::wstring& out_parent,
+    std::wstring& out_child) {
+    const auto is_sep = [](wchar_t ch) noexcept { return ch == L'\\' || ch == L'/'; };
+    while (clean_path.size() > 3 && is_sep(clean_path.back())) {
+        clean_path.remove_suffix(1);
+    }
+
+    const bool is_drive_abs =
+        clean_path.size() >= 3 &&
+        ((clean_path[0] >= L'A' && clean_path[0] <= L'Z') ||
+         (clean_path[0] >= L'a' && clean_path[0] <= L'z')) &&
+        clean_path[1] == L':' &&
+        is_sep(clean_path[2]);
+    const bool is_unc_abs =
+        clean_path.size() >= 5 && is_sep(clean_path[0]) && is_sep(clean_path[1]);
+    if (!is_drive_abs && !is_unc_abs) {
+        return false;
+    }
+
+    const size_t sep = clean_path.find_last_of(L"\\/");
+    if (sep == std::wstring_view::npos || sep == 0 || sep + 1 >= clean_path.size()) {
+        return false;
+    }
+
+    const std::wstring_view parent_view = clean_path.substr(0, sep);
+    const std::wstring_view child_view = clean_path.substr(sep + 1);
+    if (child_view.empty() || child_view == L"." || child_view == L"..") {
+        return false;
+    }
+
+    if (is_unc_abs) {
+        // Require non-empty "\\server\share" before child_view (reject "\\server", "\\server\share", "\\server\\share").
+        const size_t server_end = parent_view.find_first_of(L"\\/", 2);
+        if (server_end == std::wstring_view::npos || server_end <= 2 ||
+            server_end + 1 >= parent_view.size() || is_sep(parent_view[server_end + 1])) {
+            return false;
+        }
+    }
+
+    out_parent.assign(parent_view);
+    if (out_parent.size() == 2 && out_parent[1] == L':') {
+        out_parent.push_back(L'\\');
+    }
+    out_child.assign(child_view);
+    return true;
+}
+
+[[nodiscard]] size_t StageOrdinaryPathsForDelete(
+    IFileOperation* file_op,
+    const std::vector<std::wstring>& ordinary_paths) {
+    if (file_op == nullptr || ordinary_paths.empty()) {
+        return 0;
+    }
+
+    const auto stage_single_path = [file_op](const std::wstring& path) -> bool {
+        Microsoft::WRL::ComPtr<IShellItem> item;
+        return SUCCEEDED(::SHCreateItemFromParsingName(
+                   path.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+               item && SUCCEEDED(file_op->DeleteItem(item.Get(), nullptr));
+    };
+
+    size_t staged_count = 0;
+    constexpr size_t kChunkSize = 4096u;
+    constexpr size_t kBatchDeleteArrayThreshold = 64u;
+
+    if (ordinary_paths.size() == 1u) {
+        return stage_single_path(ordinary_paths[0]) ? 1u : 0u;
+    }
+
+    struct ChildEntry {
+        std::wstring child_name;
+        const std::wstring* full_path = nullptr;
+    };
+    struct ParentGroup {
+        std::wstring parent_dir;
+        std::vector<ChildEntry> children;
+    };
+
+    std::vector<ParentGroup> groups;
+    std::unordered_map<uint64_t, size_t> group_index_by_hash;
+    std::vector<std::wstring> fallback_paths;
+
+    for (const auto& clean_p : ordinary_paths) {
+        std::wstring parent_dir;
+        std::wstring child_name;
+        if (!TrySplitParentAndChildName(clean_p, parent_dir, child_name)) {
+            fallback_paths.push_back(clean_p);
+            continue;
+        }
+        const uint64_t ph = HashNormalizedPathFnv1a64(parent_dir);
+        auto it = group_index_by_hash.find(ph);
+        if (it != group_index_by_hash.end() &&
+            ::_wcsicmp(groups[it->second].parent_dir.c_str(), parent_dir.c_str()) == 0) {
+            groups[it->second].children.push_back(ChildEntry{std::move(child_name), &clean_p});
+        } else if (it == group_index_by_hash.end()) {
+            const size_t idx = groups.size();
+            ParentGroup g{};
+            g.parent_dir = std::move(parent_dir);
+            g.children.push_back(ChildEntry{std::move(child_name), &clean_p});
+            groups.push_back(std::move(g));
+            group_index_by_hash.emplace(ph, idx);
+        } else {
+            // Hash collision guard: fall back safely without merging distinct parents
+            fallback_paths.push_back(clean_p);
+        }
+    }
+
+    // Bind each multi-item parent IShellFolder once and stage relative child PIDLs in chunks.
+    for (auto& group : groups) {
+        if (group.children.size() < 2u) {
+            fallback_paths.push_back(*group.children[0].full_path);
+            continue;
+        }
+
+        PIDLIST_ABSOLUTE parent_pidl = ::ILCreateFromPathW(group.parent_dir.c_str());
+        Microsoft::WRL::ComPtr<IShellFolder> parent_folder;
+        if (parent_pidl == nullptr ||
+            FAILED(::SHBindToObject(
+                nullptr, parent_pidl, nullptr, IID_PPV_ARGS(&parent_folder))) ||
+            !parent_folder) {
+            if (parent_pidl != nullptr) {
+                ::ILFree(parent_pidl);
+            }
+            for (const auto& entry : group.children) {
+                fallback_paths.push_back(*entry.full_path);
+            }
+            continue;
+        }
+
+        std::vector<PCUITEMID_CHILD> child_pidls;
+        child_pidls.reserve(group.children.size());
+        for (auto& entry : group.children) {
+            PIDLIST_RELATIVE rel_pidl = nullptr;
+            if (SUCCEEDED(parent_folder->ParseDisplayName(
+                    nullptr, nullptr, entry.child_name.data(), nullptr, &rel_pidl, nullptr)) &&
+                rel_pidl != nullptr) {
+                const auto* next_id = (rel_pidl->mkid.cb != 0) ? ::ILGetNext(rel_pidl) : nullptr;
+                if (next_id != nullptr && next_id->mkid.cb == 0) {
+                    child_pidls.push_back(rel_pidl);
+                } else {
+                    ::ILFree(rel_pidl);
+                    fallback_paths.push_back(*entry.full_path);
+                }
+            } else {
+                fallback_paths.push_back(*entry.full_path);
+            }
+        }
+
+        for (size_t offset = 0; offset < child_pidls.size(); offset += kChunkSize) {
+            const UINT chunk_count = static_cast<UINT>(
+                (std::min)(kChunkSize, child_pidls.size() - offset));
+            Microsoft::WRL::ComPtr<IShellItemArray> item_array;
+            const HRESULT hr_arr = ::SHCreateShellItemArray(
+                parent_pidl,
+                parent_folder.Get(),
+                chunk_count,
+                child_pidls.data() + offset,
+                &item_array);
+            if (SUCCEEDED(hr_arr) && item_array &&
+                SUCCEEDED(file_op->DeleteItems(item_array.Get()))) {
+                staged_count += chunk_count;
+            } else {
+                for (size_t k = 0; k < chunk_count; ++k) {
+                    Microsoft::WRL::ComPtr<IShellItem> item;
+                    if (SUCCEEDED(::SHCreateItemWithParent(
+                            parent_pidl,
+                            parent_folder.Get(),
+                            child_pidls[offset + k],
+                            IID_PPV_ARGS(&item))) &&
+                        item && SUCCEEDED(file_op->DeleteItem(item.Get(), nullptr))) {
+                        ++staged_count;
+                    }
+                }
+            }
+        }
+
+        for (PCUITEMID_CHILD child_pidl : child_pidls) {
+            ::ILFree(const_cast<PITEMID_CHILD>(child_pidl));
+        }
+        ::ILFree(parent_pidl);
+    }
+
+    if (fallback_paths.size() > kBatchDeleteArrayThreshold) {
+        std::vector<LPCITEMIDLIST> pidls;
+        pidls.reserve(fallback_paths.size());
+        std::vector<std::wstring> parse_fallback;
+        for (const auto& clean_p : fallback_paths) {
+            if (PIDLIST_ABSOLUTE pidl = ::ILCreateFromPathW(clean_p.c_str())) {
+                pidls.push_back(pidl);
+            } else {
+                parse_fallback.push_back(clean_p);
+            }
+        }
+        for (size_t offset = 0; offset < pidls.size(); offset += kChunkSize) {
+            const UINT chunk_count = static_cast<UINT>(
+                (std::min)(kChunkSize, pidls.size() - offset));
+            Microsoft::WRL::ComPtr<IShellItemArray> item_array;
+            const HRESULT hr_arr = ::SHCreateShellItemArrayFromIDLists(
+                chunk_count,
+                pidls.data() + offset,
+                &item_array);
+            if (SUCCEEDED(hr_arr) && item_array &&
+                SUCCEEDED(file_op->DeleteItems(item_array.Get()))) {
+                staged_count += chunk_count;
+            } else {
+                for (size_t k = 0; k < chunk_count; ++k) {
+                    Microsoft::WRL::ComPtr<IShellItem> item;
+                    if (SUCCEEDED(::SHCreateItemFromIDList(pidls[offset + k], IID_PPV_ARGS(&item))) &&
+                        item && SUCCEEDED(file_op->DeleteItem(item.Get(), nullptr))) {
+                        ++staged_count;
+                    }
+                }
+            }
+        }
+        for (LPCITEMIDLIST pidl : pidls) {
+            ::ILFree(const_cast<PIDLIST_ABSOLUTE>(pidl));
+        }
+        for (const auto& clean_p : parse_fallback) {
+            if (stage_single_path(clean_p)) {
+                ++staged_count;
+            }
+        }
+    } else {
+        for (const auto& clean_p : fallback_paths) {
+            if (stage_single_path(clean_p)) {
+                ++staged_count;
+            }
+        }
+    }
+
+    return staged_count;
 }
 
 [[nodiscard]] Result<Microsoft::WRL::ComPtr<IFileOperation>> CreateConfiguredFileOperation(
@@ -1775,7 +2024,8 @@ void FileOperationEngine::DeleteItemsAsync(
     HWND owner_hwnd,
     OperationCallback on_complete,
     bool record_undo,
-    std::vector<std::optional<std::pair<int32_t, int32_t>>> saved_desktop_coords) {
+    std::vector<std::optional<std::pair<int32_t, int32_t>>> saved_desktop_coords,
+    bool capture_affected_paths) {
     // Defense: strictly block deleting any system virtual node (Recycle Bin, This PC, UserFolder, Network, Desktop)
     for (size_t i = item_paths.size(); i > 0; --i) {
         const size_t idx = i - 1;
@@ -1802,7 +2052,8 @@ void FileOperationEngine::DeleteItemsAsync(
          permanent,
          owner_hwnd,
          record_undo,
-         coords = std::move(saved_desktop_coords)]() -> Result<FileOperationOutcome> {
+         coords = std::move(saved_desktop_coords),
+         capture_affected_paths]() -> Result<FileOperationOutcome> {
             struct ReparseTargetEntry {
                 std::wstring clean_path;
                 ReparseLinkSnapshot snapshot;
@@ -1849,7 +2100,9 @@ void FileOperationEngine::DeleteItemsAsync(
                     bool uac_cancelled = false;
                     if (UnlinkSingleReparseNode(
                             entry.clean_path, entry.snapshot, owner_hwnd, uac_cancelled)) {
-                        outcome.created_or_affected_paths.push_back(entry.clean_path);
+                        if (capture_affected_paths) {
+                            outcome.created_or_affected_paths.push_back(entry.clean_path);
+                        }
                         FileOpPairRecord rec{};
                         rec.source_path = entry.clean_path;
                         rec.saved_desktop_grid_pos = entry.desktop_coord;
@@ -1891,72 +2144,21 @@ void FileOperationEngine::DeleteItemsAsync(
                 }
                 auto file_op = op_res.Value();
 
-                auto* sink = new (std::nothrow) FileOpSink();
+                const bool need_undo_records = (!permanent && record_undo);
+                const bool need_sink = need_undo_records || capture_affected_paths;
+
+                FileOpSink* sink = nullptr;
                 DWORD cookie = 0;
-                if (sink) {
-                    (void)file_op->Advise(sink, &cookie);
-                }
-
-                size_t staged_count = 0;
-                constexpr size_t kBatchDeleteArrayThreshold = 64u;
-                if (ordinary_paths.size() > kBatchDeleteArrayThreshold) {
-                    // Stage large deletions via IShellItemArray + DeleteItems to avoid 10,000
-                    // individual SHCreateItemFromParsingName + DeleteItem COM round-trips on STA.
-                    std::vector<LPCITEMIDLIST> pidls;
-                    pidls.reserve(ordinary_paths.size());
-                    std::vector<std::wstring> fallback_paths;
-                    for (const auto& clean_p : ordinary_paths) {
-                        if (PIDLIST_ABSOLUTE pidl = ::ILCreateFromPathW(clean_p.c_str())) {
-                            pidls.push_back(pidl);
-                        } else {
-                            fallback_paths.push_back(clean_p);
-                        }
-                    }
-
-                    // Submit in chunks (4096 max per array to keep COM marshaling lean)
-                    constexpr size_t kChunkSize = 4096u;
-                    for (size_t offset = 0; offset < pidls.size(); offset += kChunkSize) {
-                        const UINT chunk_count = static_cast<UINT>(
-                            (std::min)(kChunkSize, pidls.size() - offset));
-                        Microsoft::WRL::ComPtr<IShellItemArray> item_array;
-                        const HRESULT hr_arr = ::SHCreateShellItemArrayFromIDLists(
-                            chunk_count,
-                            pidls.data() + offset,
-                            &item_array);
-                        if (SUCCEEDED(hr_arr) && item_array &&
-                            SUCCEEDED(file_op->DeleteItems(item_array.Get()))) {
-                            staged_count += chunk_count;
-                        } else {
-                            // Fallback for any chunk that couldn't be staged as an array
-                            for (size_t k = 0; k < chunk_count; ++k) {
-                                Microsoft::WRL::ComPtr<IShellItem> item;
-                                if (SUCCEEDED(::SHCreateItemFromIDList(pidls[offset + k], IID_PPV_ARGS(&item))) &&
-                                    item && SUCCEEDED(file_op->DeleteItem(item.Get(), nullptr))) {
-                                    ++staged_count;
-                                }
-                            }
-                        }
-                    }
-                    for (LPCITEMIDLIST pidl : pidls) {
-                        ::ILFree(const_cast<PIDLIST_ABSOLUTE>(pidl));
-                    }
-                    for (const auto& clean_p : fallback_paths) {
-                        Microsoft::WRL::ComPtr<IShellItem> item;
-                        if (SUCCEEDED(::SHCreateItemFromParsingName(clean_p.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
-                            item && SUCCEEDED(file_op->DeleteItem(item.Get(), nullptr))) {
-                            ++staged_count;
-                        }
-                    }
-                } else {
-                    for (const auto& clean_p : ordinary_paths) {
-                        Microsoft::WRL::ComPtr<IShellItem> item;
-                        if (SUCCEEDED(::SHCreateItemFromParsingName(clean_p.c_str(), nullptr, IID_PPV_ARGS(&item))) && item) {
-                            if (SUCCEEDED(file_op->DeleteItem(item.Get(), nullptr))) {
-                                ++staged_count;
-                            }
-                        }
+                if (need_sink) {
+                    sink = new (std::nothrow) FileOpSink();
+                    if (sink) {
+                        sink->capture_created_paths = capture_affected_paths;
+                        sink->capture_pair_records = need_undo_records;
+                        (void)file_op->Advise(sink, &cookie);
                     }
                 }
+
+                const size_t staged_count = StageOrdinaryPathsForDelete(file_op.Get(), ordinary_paths);
 
                 if (staged_count > 0) {
                     outcome.hr = file_op->PerformOperations();
@@ -1970,10 +2172,12 @@ void FileOperationEngine::DeleteItemsAsync(
                     if (cookie != 0) {
                         (void)file_op->Unadvise(cookie);
                     }
-                    for (auto& p : sink->created_paths) {
-                        outcome.created_or_affected_paths.push_back(std::move(p));
+                    if (capture_affected_paths) {
+                        for (auto& p : sink->created_paths) {
+                            outcome.created_or_affected_paths.push_back(std::move(p));
+                        }
                     }
-                    if (!permanent && record_undo && !sink->pair_records.empty()) {
+                    if (need_undo_records && !sink->pair_records.empty()) {
                         for (auto& rec : sink->pair_records) {
                             const auto it = coord_map.find(HashNormalizedPathFnv1a64(rec.source_path));
                             if (it != coord_map.end()) {
