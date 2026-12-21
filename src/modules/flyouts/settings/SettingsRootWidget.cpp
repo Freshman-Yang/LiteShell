@@ -4321,25 +4321,28 @@ void SettingsDialogWindow::SettingsRootWidget::PaintContentViewport(
             const D2D1_RECT_F main_rc = D2D1::RectF(main_x, main_y, main_x + main_w, main_y + main_h);
 
             auto draw_thumb_entry = [&](WallpaperThumbEntry& entry, const D2D1_RECT_F& dest_rc) -> bool {
-                if (entry.pixels.empty() || entry.px_w == 0u || entry.px_h == 0u) {
+                if ((entry.pixels.empty() && !entry.bitmap) || entry.px_w == 0u || entry.px_h == 0u) {
                     return false;
                 }
                 if (entry.bitmap_dc != ctx.dc) {
                     entry.bitmap.Reset();
                     entry.bitmap_dc = ctx.dc;
                 }
-                if (!entry.bitmap) {
+                if (!entry.bitmap && !entry.pixels.empty()) {
                     D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
                         D2D1_BITMAP_OPTIONS_NONE,
                         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
                         96.0f,
                         96.0f);
-                    (void)ctx.dc->CreateBitmap(
-                        D2D1::SizeU(entry.px_w, entry.px_h),
-                        entry.pixels.data(),
-                        entry.px_w * 4u,
-                        &props,
-                        &entry.bitmap);
+                    if (SUCCEEDED(ctx.dc->CreateBitmap(
+                            D2D1::SizeU(entry.px_w, entry.px_h),
+                            entry.pixels.data(),
+                            entry.px_w * 4u,
+                            &props,
+                            &entry.bitmap)) && entry.bitmap) {
+                        entry.pixels.clear();
+                        entry.pixels.shrink_to_fit();
+                    }
                 }
                 if (entry.bitmap) {
                     ctx.dc->DrawBitmap(
@@ -4585,23 +4588,26 @@ void SettingsDialogWindow::SettingsRootWidget::PaintContentViewport(
                         : owner_->pers_wp_recent_;
                     if (tile.recent_index < gallery_entries.size()) {
                         auto& entry = gallery_entries[tile.recent_index];
-                        if (!entry.pixels.empty() && entry.px_w > 0u && entry.px_h > 0u) {
+                        if ((!entry.pixels.empty() || entry.bitmap) && entry.px_w > 0u && entry.px_h > 0u) {
                             if (entry.bitmap_dc != ctx.dc) {
                                 entry.bitmap.Reset();
                                 entry.bitmap_dc = ctx.dc;
                             }
-                            if (!entry.bitmap) {
+                            if (!entry.bitmap && !entry.pixels.empty()) {
                                 D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
                                     D2D1_BITMAP_OPTIONS_NONE,
                                     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
                                     96.0f,
                                     96.0f);
-                                (void)ctx.dc->CreateBitmap(
-                                    D2D1::SizeU(entry.px_w, entry.px_h),
-                                    entry.pixels.data(),
-                                    entry.px_w * 4u,
-                                    &props,
-                                    &entry.bitmap);
+                                if (SUCCEEDED(ctx.dc->CreateBitmap(
+                                        D2D1::SizeU(entry.px_w, entry.px_h),
+                                        entry.pixels.data(),
+                                        entry.px_w * 4u,
+                                        &props,
+                                        &entry.bitmap)) && entry.bitmap) {
+                                    entry.pixels.clear();
+                                    entry.pixels.shrink_to_fit();
+                                }
                             }
                             if (entry.bitmap) {
                                 ctx.dc->DrawBitmap(
@@ -4664,24 +4670,27 @@ void SettingsDialogWindow::SettingsRootWidget::PaintContentViewport(
                     thumb_x, thumb_y, thumb_x + thumb_w, thumb_y + thumb_h);
 
                 bool drew_wp_bitmap = false;
-                if (!owner_->about_wp_pixels_.empty() &&
+                if ((!owner_->about_wp_pixels_.empty() || owner_->about_wp_bitmap_) &&
                     owner_->about_wp_px_w_ > 0u && owner_->about_wp_px_h_ > 0u) {
                     if (owner_->about_wp_bitmap_dc_ != ctx.dc) {
                         owner_->about_wp_bitmap_.Reset();
                         owner_->about_wp_bitmap_dc_ = ctx.dc;
                     }
-                    if (!owner_->about_wp_bitmap_) {
+                    if (!owner_->about_wp_bitmap_ && !owner_->about_wp_pixels_.empty()) {
                         D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
                             D2D1_BITMAP_OPTIONS_NONE,
                             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
                             96.0f,
                             96.0f);
-                        (void)ctx.dc->CreateBitmap(
-                            D2D1::SizeU(owner_->about_wp_px_w_, owner_->about_wp_px_h_),
-                            owner_->about_wp_pixels_.data(),
-                            owner_->about_wp_px_w_ * 4u,
-                            &props,
-                            &owner_->about_wp_bitmap_);
+                        if (SUCCEEDED(ctx.dc->CreateBitmap(
+                                D2D1::SizeU(owner_->about_wp_px_w_, owner_->about_wp_px_h_),
+                                owner_->about_wp_pixels_.data(),
+                                owner_->about_wp_px_w_ * 4u,
+                                &props,
+                                &owner_->about_wp_bitmap_)) && owner_->about_wp_bitmap_) {
+                            owner_->about_wp_pixels_.clear();
+                            owner_->about_wp_pixels_.shrink_to_fit();
+                        }
                     }
                     if (owner_->about_wp_bitmap_) {
                         ctx.dc->DrawBitmap(

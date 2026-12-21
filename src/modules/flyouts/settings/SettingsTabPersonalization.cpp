@@ -1466,7 +1466,7 @@ void SettingsDialogWindow::EnsurePersonalizationWallpapersLoaded(bool force_refr
     if (preview_params_changed ||
         pers_wp_main_waiting_shared_ ||
         ::_wcsicmp(pers_wp_main_.path.c_str(), primary_path.c_str()) != 0 ||
-        (pers_wp_main_.pixels.empty() && !pers_wp_main_.failed && !primary_path.empty())) {
+        (pers_wp_main_.pixels.empty() && !pers_wp_main_.bitmap && !pers_wp_main_.failed && !primary_path.empty())) {
         bool main_resolved = false;
         if (!primary_path.empty() && shared_snap &&
             shared_snap->mode == core::WallpaperMode::Image &&
@@ -1527,7 +1527,7 @@ void SettingsDialogWindow::EnsurePersonalizationWallpapersLoaded(bool force_refr
         pers_wp_portrait_.pixels.shrink_to_fit();
     } else if (preview_params_changed ||
                ::_wcsicmp(pers_wp_portrait_.path.c_str(), secondary_path.c_str()) != 0 ||
-               (pers_wp_portrait_.pixels.empty() && !pers_wp_portrait_.failed)) {
+               (pers_wp_portrait_.pixels.empty() && !pers_wp_portrait_.bitmap && !pers_wp_portrait_.failed)) {
         pers_wp_portrait_ = {};
         pers_wp_portrait_.path = secondary_path;
         jobs.push_back({DecodeJob::Target::Portrait, 0, secondary_path, sec_px_w, sec_px_h, 10.0f, fit_mode, fallback_col});
@@ -1542,7 +1542,7 @@ void SettingsDialogWindow::EnsurePersonalizationWallpapersLoaded(bool force_refr
         bool reused = false;
         for (auto& old : pers_wp_recent_) {
             if (::_wcsicmp(old.path.c_str(), p.c_str()) == 0 &&
-                !old.pixels.empty() &&
+                (!old.pixels.empty() || old.bitmap != nullptr) &&
                 old.px_w == rec_px_w && old.px_h == rec_px_h) {
                 next_recent.push_back(std::move(old));
                 reused = true;
@@ -1816,7 +1816,7 @@ void SettingsDialogWindow::EnsurePersonalizationLockScreenLoaded(bool force_refr
 
     if (dims_changed ||
         ::_wcsicmp(pers_lock_main_.path.c_str(), primary_path.c_str()) != 0 ||
-        (pers_lock_main_.pixels.empty() && !pers_lock_main_.failed && !primary_path.empty())) {
+        (pers_lock_main_.pixels.empty() && !pers_lock_main_.bitmap && !pers_lock_main_.failed && !primary_path.empty())) {
         pers_lock_main_ = {};
         pers_lock_main_.path = primary_path;
         if (!primary_path.empty()) {
@@ -1829,7 +1829,7 @@ void SettingsDialogWindow::EnsurePersonalizationLockScreenLoaded(bool force_refr
         pers_lock_secondary_.pixels.shrink_to_fit();
     } else if (dims_changed ||
                ::_wcsicmp(pers_lock_secondary_.path.c_str(), secondary_path.c_str()) != 0 ||
-               (pers_lock_secondary_.pixels.empty() && !pers_lock_secondary_.failed)) {
+               (pers_lock_secondary_.pixels.empty() && !pers_lock_secondary_.bitmap && !pers_lock_secondary_.failed)) {
         pers_lock_secondary_ = {};
         pers_lock_secondary_.path = secondary_path;
         jobs.push_back({LockDecodeJob::Target::Secondary, 0, secondary_path, sec_px_w, sec_px_h, 10.0f});
@@ -1842,7 +1842,7 @@ void SettingsDialogWindow::EnsurePersonalizationLockScreenLoaded(bool force_refr
         bool reused = false;
         for (auto& old : pers_lock_recent_) {
             if (::_wcsicmp(old.path.c_str(), p.c_str()) == 0 &&
-                !old.pixels.empty() &&
+                (!old.pixels.empty() || old.bitmap != nullptr) &&
                 old.px_w == rec_px_w && old.px_h == rec_px_h) {
                 next_recent.push_back(std::move(old));
                 reused = true;

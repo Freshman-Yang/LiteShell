@@ -596,7 +596,7 @@ void SettingsDialogWindow::EnsureAboutWallpaperPreviewLoaded() {
             if (snap->fit_mode == core::WallpaperFitMode::Fill && snap_orient_matches) {
                 if (::_wcsicmp(about_wp_key_.c_str(), desired_key.c_str()) == 0 &&
                     about_wp_snap_gen_ == snap->generation &&
-                    !about_wp_is_solid_ && !about_wp_pixels_.empty()) {
+                    !about_wp_is_solid_ && (!about_wp_pixels_.empty() || about_wp_bitmap_ != nullptr)) {
                     return;
                 }
                 std::vector<uint8_t> derived = core::CropAndScalePbgra(
@@ -628,7 +628,7 @@ void SettingsDialogWindow::EnsureAboutWallpaperPreviewLoaded() {
     }
 
     if (::_wcsicmp(about_wp_key_.c_str(), desired_key.c_str()) == 0 && !about_wp_is_solid_ &&
-        (!about_wp_pixels_.empty() || about_wp_loading_)) {
+        (!about_wp_pixels_.empty() || about_wp_bitmap_ != nullptr || about_wp_loading_)) {
         return;
     }
 

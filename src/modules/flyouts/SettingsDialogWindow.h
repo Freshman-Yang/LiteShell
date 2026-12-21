@@ -242,7 +242,6 @@ private:
     void RefreshTimeAndInputAsync(bool force = false);
     void RefreshProxyAsync(bool force = false);
     void RefreshDeviceAboutAsync(bool force = false);
-    void PrewarmSettingsStatesAsync(NavTab priority_tab);
     void ClearCachedSnapshotsOnShutdown() noexcept;
     [[nodiscard]] static bool IsSnapshotFresh(
         std::chrono::steady_clock::time_point ts,
@@ -748,14 +747,12 @@ private:
     bool time_input_loading_ = false;
     bool proxy_loading_ = false;
     bool device_about_loading_ = false;
-    bool prewarm_in_flight_ = false;
     uint64_t lock_screen_query_seq_ = 0;
     uint64_t display_power_query_seq_ = 0;
     uint64_t hardware_query_seq_ = 0;
     uint64_t time_input_query_seq_ = 0;
     uint64_t proxy_query_seq_ = 0;
     uint64_t device_about_query_seq_ = 0;
-    uint64_t prewarm_seq_ = 0;
     std::chrono::steady_clock::time_point displays_refreshed_at_{};
     std::chrono::steady_clock::time_point system_power_refreshed_at_{};
     std::chrono::steady_clock::time_point hardware_refreshed_at_{};

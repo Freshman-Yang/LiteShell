@@ -1011,11 +1011,22 @@ bool SettingsDialogWindow::OpenInternal(
 
     const bool was_visible = is_visible_;
     const bool mode_changed = (mode_ != desired_mode);
+    const NavTab prev_tab = active_tab_;
     const bool has_target_tab =
         (desired_mode == DialogMode::FullSettings && target_tab.has_value());
     const bool tab_changed = has_target_tab && (active_tab_ != *target_tab);
     if ((mode_changed || tab_changed) && has_pending_resolution_revert_) {
         RevertPendingResolutionChange();
+    }
+    if (mode_changed || tab_changed) {
+        if (prev_tab == NavTab::Personalization) {
+            ReleasePersonalizationWallpaperPreviews(false);
+            if (root_widget_) {
+                root_widget_->ReleaseColorPickerGradientCaches();
+            }
+        } else if (prev_tab == NavTab::About) {
+            ReleaseAboutWallpaperPreview(false);
+        }
     }
     mode_ = desired_mode;
     if (tab_changed) {
@@ -1073,6 +1084,9 @@ bool SettingsDialogWindow::OpenInternal(
         widget_host_.BindWindowAndSurface(nullptr, nullptr, nullptr, nullptr, nullptr);
         surface_.Shutdown();
         Destroy();
+        DestroyWindowIcons();
+        ReleaseAboutWallpaperPreview(false);
+        ReleasePersonalizationWallpaperPreviews(false);
         backdrop_active_ = false;
         is_window_maximized_ = false;
         tracking_nc_mouse_leave_ = false;
@@ -1243,10 +1257,6 @@ bool SettingsDialogWindow::OpenInternal(
 
     is_opening_ = false;
 
-    if (mode_ == DialogMode::FullSettings) {
-        PrewarmSettingsStatesAsync(active_tab_);
-    }
-
     if (visibility_changed_cb_) {
         visibility_changed_cb_(true, active_monitor_);
     }
@@ -1392,6 +1402,11 @@ bool SettingsDialogWindow::EnsureWindowAndSurface(
                                 return;
                             }
                             window_icons_loading_ = false;
+                            if (!IsValid() || !window_is_resizable_mode_) {
+                                if (big_ic != nullptr) ::DestroyIcon(big_ic);
+                                if (small_ic != nullptr) ::DestroyIcon(small_ic);
+                                return;
+                            }
                             if (window_icon_big_ == nullptr) {
                                 window_icon_big_ = big_ic;
                             } else if (big_ic != nullptr) {
@@ -1402,15 +1417,13 @@ bool SettingsDialogWindow::EnsureWindowAndSurface(
                             } else if (small_ic != nullptr) {
                                 ::DestroyIcon(small_ic);
                             }
-                            if (IsValid() && window_is_resizable_mode_) {
-                                if (window_icon_big_ != nullptr) {
-                                    (void)::SendMessageW(
-                                        GetHwnd(), WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(window_icon_big_));
-                                }
-                                if (window_icon_small_ != nullptr) {
-                                    (void)::SendMessageW(
-                                        GetHwnd(), WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(window_icon_small_));
-                                }
+                            if (window_icon_big_ != nullptr) {
+                                (void)::SendMessageW(
+                                    GetHwnd(), WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(window_icon_big_));
+                            }
+                            if (window_icon_small_ != nullptr) {
+                                (void)::SendMessageW(
+                                    GetHwnd(), WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(window_icon_small_));
                             }
                         });
                     });
@@ -1520,13 +1533,11 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
     widget_host_.SetInvalidateCallback(nullptr);
     widget_host_.BindWindowAndSurface(nullptr, nullptr, nullptr, nullptr, nullptr);
 
-    // Stop any in-flight background prewarm/scans and release heavy UI/GPU resources (HWND,
-    // SwapChain, D2D bitmaps, wallpaper pixel buffers, widget rows, transient edit/catalog lists).
-    // Lightweight prewarmed OS state snapshots (~20-30 KB, zero handles/VRAM) are intentionally
-    // preserved across close/reopen so reopening & tab switching never stall on OS queries;
-    // ClearCachedSnapshotsOnShutdown() frees them completely at process exit.
-    ++prewarm_seq_;
-    prewarm_in_flight_ = false;
+    // Stop any in-flight background scans and release heavy UI/GPU resources (HWND,
+    // SwapChain, D2D bitmaps, wallpaper pixel buffers, widget rows, HICONs, transient lists).
+    // Lightweight visited-tab OS state snapshots (~20-30 KB, zero handles/VRAM) are preserved
+    // across close/reopen so revisiting tabs stays instant; ClearCachedSnapshotsOnShutdown()
+    // frees them completely at process exit.
     printers_loading_ = false;
     ++printers_query_seq_;
     recording_gpus_loading_ = false;
@@ -1641,6 +1652,7 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
     surface_.Shutdown();
     UnregisterPowerNotifications();
     Destroy();
+    DestroyWindowIcons();
     backdrop_active_ = false;
 
     if (ctx_.brushFontCache != nullptr) {
@@ -1652,9 +1664,19 @@ void SettingsDialogWindow::ReleaseIdleWindowAndWidgets() noexcept {
         ::CoFreeUnusedLibrariesEx(0, 0);
         ::CoFreeUnusedLibrariesEx(0, 0);
     }
+    if (used_winrt_apis_) {
+        used_winrt_apis_ = false;
+        winrt::clear_factory_cache();
+    }
 
     if (ctx_.renderEngine != nullptr) {
         ctx_.renderEngine->TrimDxgiDevice();
+    }
+    {
+        HEAP_OPTIMIZE_RESOURCES_INFORMATION opt{};
+        opt.Version = HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION;
+        opt.Flags = 0;
+        (void)::HeapSetInformation(nullptr, HeapOptimizeResources, &opt, sizeof(opt));
     }
     if (ctx_.eventBus != nullptr) {
         ctx_.eventBus->Publish(events::RequestIdleMemoryTrimEvent{});
@@ -1769,8 +1791,6 @@ void SettingsDialogWindow::TrimResources() {
     }
 
     widget_host_.SuspendAnimationTimer();
-    ++prewarm_seq_;
-    prewarm_in_flight_ = false;
     input_catalog_.clear();
     input_catalog_.shrink_to_fit();
     input_catalog_loaded_ = false;
@@ -2005,10 +2025,18 @@ void SettingsDialogWindow::OnDeviceLostRecovered() {
     if (root_widget_) {
         root_widget_->ReleaseCornerSpriteCache();
     }
-    ReleaseAboutWallpaperPreview(true);
-    ReleasePersonalizationWallpaperPreviews(true);
+    ReleaseAboutWallpaperPreview(false);
+    ReleasePersonalizationWallpaperPreviews(false);
     surface_.RecreateSurfaceResources();
     widget_host_.UpdateLayout(surface_.GetSizeDip());
+    if (is_visible_ && mode_ == DialogMode::FullSettings) {
+        if (active_tab_ == NavTab::Personalization) {
+            EnsurePersonalizationWallpapersLoaded(false);
+            EnsurePersonalizationLockScreenLoaded(false);
+        } else if (active_tab_ == NavTab::About) {
+            EnsureAboutWallpaperPreviewLoaded();
+        }
+    }
     if (root_widget_) {
         root_widget_->Invalidate();
     }
@@ -2820,6 +2848,7 @@ std::optional<LRESULT> SettingsDialogWindow::HandleMessage(
         } else if (msg == WM_SIZE) {
             const int32_t w_px = (std::max)(1, static_cast<int32_t>(LOWORD(lparam)));
             const int32_t h_px = (std::max)(1, static_cast<int32_t>(HIWORD(lparam)));
+            const bool was_maximized = is_window_maximized_;
             const bool is_max = (wparam == SIZE_MAXIMIZED);
             is_window_maximized_ = is_max;
             ui::PopupMenuWindow::Shared().DismissIfOwnedBy(GetHwnd());
@@ -2830,9 +2859,29 @@ std::optional<LRESULT> SettingsDialogWindow::HandleMessage(
                 if (root_widget_ != nullptr) {
                     root_widget_->ReleaseColorPickerGradientCaches();
                 }
+                ReleaseAboutWallpaperPreview(false);
+                ReleasePersonalizationWallpaperPreviews(false);
                 surface_.SuspendSurfaceResources();
             } else if (surface_.IsValid()) {
+                const bool was_suspended = surface_.IsSuspended();
+                ID2D1DeviceContext* prev_dc = surface_.GetDeviceContext();
                 surface_.Resize(w_px, h_px, GetDpi());
+                if (was_suspended || surface_.GetDeviceContext() != prev_dc) {
+                    ReleaseAboutWallpaperPreview(false);
+                    ReleasePersonalizationWallpaperPreviews(false);
+                    if (is_visible_ && mode_ == DialogMode::FullSettings) {
+                        if (active_tab_ == NavTab::Personalization) {
+                            EnsurePersonalizationWallpapersLoaded(false);
+                            EnsurePersonalizationLockScreenLoaded(false);
+                        } else if (active_tab_ == NavTab::About) {
+                            EnsureAboutWallpaperPreviewLoaded();
+                        }
+                    }
+                }
+                if (was_maximized && !is_max && wparam == SIZE_RESTORED &&
+                    ctx_.renderEngine != nullptr) {
+                    ctx_.renderEngine->TrimDxgiDevice();
+                }
                 widget_host_.SetDpi(GetDpi());
                 widget_host_.UpdateLayout(surface_.GetSizeDip());
                 if (!is_opening_ && is_visible_) {
@@ -3081,381 +3130,6 @@ std::optional<LRESULT> SettingsDialogWindow::HandleMessage(
     return os::Win32Window::HandleMessage(msg, wparam, lparam);
 }
 
-void SettingsDialogWindow::PrewarmSettingsStatesAsync(NavTab priority_tab) {
-    if (ctx_.threadPool == nullptr || ctx_.eventBus == nullptr || !alive_token_) {
-        return;
-    }
-    constexpr auto kDynamicTtl = std::chrono::seconds(30);
-    constexpr auto kStaticHwTtl = std::chrono::seconds(300);
-
-    const bool need_lock = (priority_tab != NavTab::Personalization) &&
-        (!lock_screen_loaded_ || !IsSnapshotFresh(lock_screen_refreshed_at_, kDynamicTtl)) &&
-        !lock_screen_loading_;
-    const bool need_disp_pwr = (priority_tab != NavTab::Display) &&
-        (!displays_loaded_ || !IsSnapshotFresh(displays_refreshed_at_, kDynamicTtl) ||
-         !system_power_snapshots_loaded_ || !IsSnapshotFresh(system_power_refreshed_at_, kDynamicTtl)) &&
-        !display_power_loading_;
-    const bool need_hw = (priority_tab != NavTab::Devices) &&
-        (!hardware_loaded_ || !IsSnapshotFresh(hardware_refreshed_at_, kDynamicTtl)) &&
-        !hardware_loading_;
-    const bool need_proxy = (priority_tab != NavTab::Network) &&
-        (!proxy_loaded_ || !IsSnapshotFresh(proxy_refreshed_at_, kDynamicTtl)) &&
-        !proxy_loading_;
-    const bool need_time_input = (priority_tab != NavTab::TimeAndLanguage) &&
-        (!datetime_loaded_ || !IsSnapshotFresh(datetime_refreshed_at_, kDynamicTtl) ||
-         !input_snapshot_loaded_ || !IsSnapshotFresh(input_refreshed_at_, kDynamicTtl)) &&
-        !time_input_loading_;
-    const bool need_about = (priority_tab != NavTab::About) &&
-        (!device_about_loaded_ || !IsSnapshotFresh(device_about_refreshed_at_, kStaticHwTtl)) &&
-        !device_about_loading_;
-    const bool need_rec_gpus =
-        (!recording_gpus_loaded_ || !IsSnapshotFresh(recording_gpus_refreshed_at_, kStaticHwTtl)) &&
-        !recording_gpus_loading_;
-    const bool need_privacy = (priority_tab != NavTab::Security) &&
-        (!privacy_consent_loaded_ || !IsSnapshotFresh(privacy_refreshed_at_, kDynamicTtl)) &&
-        !privacy_consent_loading_ && !privacy_op_busy_;
-    const bool need_defender = (priority_tab != NavTab::Security) &&
-        (!defender_status_loaded_ || !IsSnapshotFresh(defender_refreshed_at_, kDynamicTtl)) &&
-        !defender_status_loading_;
-    const bool need_storage = (priority_tab != NavTab::Display) &&
-        (!storage_overview_loaded_ || !IsSnapshotFresh(storage_overview_refreshed_at_, kDynamicTtl)) &&
-        !storage_overview_loading_;
-    const bool need_printers = (priority_tab != NavTab::Devices) &&
-        (!printers_loaded_ || !IsSnapshotFresh(printers_refreshed_at_, kDynamicTtl)) &&
-        !printers_loading_;
-    const bool need_vpn = (priority_tab != NavTab::Network) &&
-        (!vpn_loaded_ || !IsSnapshotFresh(vpn_refreshed_at_, kDynamicTtl));
-    const bool need_activation = (priority_tab != NavTab::About) &&
-        (!activation_snapshot_.queried ||
-         !activation_snapshot_.query_succeeded ||
-         activation_snapshot_.status != os::WindowsLicenseStatus::Licensed) &&
-        !activation_loading_;
-
-    if (need_rec_gpus) {
-        RefreshRecordingGpusAsync();
-    }
-
-    if (!need_lock && !need_disp_pwr && !need_hw && !need_proxy && !need_time_input && !need_about &&
-        !need_privacy && !need_defender && !need_storage && !need_printers && !need_vpn &&
-        !need_activation) {
-        return;
-    }
-    if (prewarm_in_flight_) {
-        return;
-    }
-
-    prewarm_in_flight_ = true;
-    const uint64_t seq = ++prewarm_seq_;
-    const bool is_english = I18n::IsEnglish();
-    std::weak_ptr<AsyncLifetime> weak_alive = alive_token_;
-    auto* bus = ctx_.eventBus;
-
-    ctx_.threadPool->SubmitMta(
-        [this, weak_alive, bus, seq, is_english,
-         need_lock, need_disp_pwr, need_hw, need_proxy, need_time_input, need_about,
-         need_privacy, need_defender, need_storage, need_printers, need_vpn, need_activation]() {
-            auto is_still_alive = [&]() -> bool {
-                auto g = weak_alive.lock();
-                return g && g->alive.load(std::memory_order_acquire);
-            };
-
-            if (need_privacy && is_still_alive()) {
-                auto snap = os::PrivacyAccessService::QueryConsentSnapshot();
-                bus->PostCallbackToMainThread(
-                    [this, weak_alive, seq, snap = std::move(snap)]() mutable {
-                        auto guard = weak_alive.lock();
-                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                            seq != prewarm_seq_) {
-                            return;
-                        }
-                        if (!privacy_consent_loading_ && !privacy_op_busy_) {
-                            privacy_consent_ = std::move(snap);
-                            privacy_consent_loaded_ = true;
-                            privacy_refreshed_at_ = std::chrono::steady_clock::now();
-                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
-                                active_tab_ == NavTab::Security && root_widget_) {
-                                root_widget_->RebuildRows();
-                            }
-                        }
-                    });
-            }
-
-            if (need_storage && is_still_alive()) {
-                auto snap = os::QueryStorageOverview();
-                bus->PostCallbackToMainThread(
-                    [this, weak_alive, seq, snap = std::move(snap)]() mutable {
-                        auto guard = weak_alive.lock();
-                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                            seq != prewarm_seq_) {
-                            return;
-                        }
-                        if (!storage_overview_loading_) {
-                            storage_overview_ = std::move(snap);
-                            storage_overview_loaded_ = true;
-                            storage_overview_refreshed_at_ = std::chrono::steady_clock::now();
-                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
-                                active_tab_ == NavTab::Display && root_widget_) {
-                                root_widget_->RebuildRows();
-                            }
-                        }
-                    });
-            }
-
-            if (need_printers && is_still_alive()) {
-                auto snap = os::QueryPrintersSnapshot();
-                bus->PostCallbackToMainThread(
-                    [this, weak_alive, seq, snap = std::move(snap)]() mutable {
-                        auto guard = weak_alive.lock();
-                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                            seq != prewarm_seq_) {
-                            return;
-                        }
-                        if (!printers_loading_) {
-                            printers_snapshot_ = std::move(snap);
-                            printers_loaded_ = true;
-                            printers_refreshed_at_ = std::chrono::steady_clock::now();
-                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
-                                active_tab_ == NavTab::Devices && root_widget_) {
-                                root_widget_->RebuildRows();
-                            }
-                        }
-                    });
-            }
-
-            if (need_vpn && is_still_alive()) {
-                auto entries = os::QueryVpnEntries();
-                bus->PostCallbackToMainThread(
-                    [this, weak_alive, seq, entries = std::move(entries)]() mutable {
-                        auto guard = weak_alive.lock();
-                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                            seq != prewarm_seq_) {
-                            return;
-                        }
-                        const bool changed = !vpn_loaded_ || (vpn_entries_ != entries);
-                        vpn_entries_ = std::move(entries);
-                        vpn_loaded_ = true;
-                        vpn_refreshed_at_ = std::chrono::steady_clock::now();
-                        if (changed && is_visible_ && mode_ == DialogMode::FullSettings &&
-                            active_tab_ == NavTab::Network && root_widget_ &&
-                            active_modal_ == OverlayModalKind::None &&
-                            !vpn_adding_) {
-                            root_widget_->RebuildRows();
-                        }
-                    });
-            }
-
-            if (need_activation && is_still_alive()) {
-                auto snap = os::QueryWindowsActivationSnapshot();
-                bus->PostCallbackToMainThread(
-                    [this, weak_alive, seq, snap = std::move(snap)]() mutable {
-                        auto guard = weak_alive.lock();
-                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                            seq != prewarm_seq_) {
-                            return;
-                        }
-                        if (!activation_loading_) {
-                            activation_snapshot_ = std::move(snap);
-                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
-                                active_tab_ == NavTab::About && root_widget_) {
-                                root_widget_->RebuildRows();
-                            }
-                        }
-                    });
-            }
-
-            if (need_defender && is_still_alive()) {
-                auto snap = os::QueryDefenderStatusSnapshot();
-                bus->PostCallbackToMainThread(
-                    [this, weak_alive, seq, snap = std::move(snap)]() mutable {
-                        auto guard = weak_alive.lock();
-                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                            seq != prewarm_seq_) {
-                            return;
-                        }
-                        if (!defender_status_loading_) {
-                            defender_status_ = std::move(snap);
-                            defender_status_loaded_ = true;
-                            defender_refreshed_at_ = std::chrono::steady_clock::now();
-                            if (!defender_prefs_draft_dirty_ ||
-                                defender_status_.operating_mode == os::DefenderOperatingMode::Disabled) {
-                                SyncDefenderPrefsDraftFromSnapshot();
-                            } else {
-                                defender_prefs_draft_dirty_ = HasDefenderPrefsDraftChanges();
-                            }
-                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
-                                active_tab_ == NavTab::Security && root_widget_) {
-                                root_widget_->RebuildRows();
-                            }
-                        }
-                    });
-            }
-
-            if (need_disp_pwr && is_still_alive()) {
-                auto disps = CollectDisplaySnapshots(is_english);
-                auto pwr = os::QueryPowerSettings();
-                auto gfx = os::QueryGraphicsSettings();
-                auto sense = os::QueryStorageSenseSettings();
-                bus->PostCallbackToMainThread(
-                    [this, weak_alive, seq,
-                     disps = std::move(disps),
-                     pwr = std::move(pwr),
-                     gfx = std::move(gfx),
-                     sense = std::move(sense)]() mutable {
-                        auto guard = weak_alive.lock();
-                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                            seq != prewarm_seq_) {
-                            return;
-                        }
-                        if (!display_power_loading_) {
-                            ApplyCollectedDisplaySnapshots(std::move(disps));
-                            power_snapshot_ = std::move(pwr);
-                            graphics_snapshot_ = std::move(gfx);
-                            graphics_loaded_ = true;
-                            storage_sense_ = std::move(sense);
-                            storage_sense_loaded_ = true;
-                            system_power_snapshots_loaded_ = true;
-                            system_power_refreshed_at_ = std::chrono::steady_clock::now();
-                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
-                                active_tab_ == NavTab::Display && root_widget_) {
-                                root_widget_->RebuildRows();
-                            }
-                        }
-                    });
-            }
-
-            if (need_hw && is_still_alive()) {
-                auto tp = os::QueryTouchpadSettings();
-                auto ms = os::QueryMouseSettings();
-                bus->PostCallbackToMainThread(
-                    [this, weak_alive, seq, tp = std::move(tp), ms = std::move(ms)]() mutable {
-                        auto guard = weak_alive.lock();
-                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                            seq != prewarm_seq_) {
-                            return;
-                        }
-                        if (!hardware_loading_) {
-                            touchpad_snapshot_ = std::move(tp);
-                            mouse_snapshot_ = std::move(ms);
-                            mouse_snapshot_loaded_ = true;
-                            hardware_loaded_ = true;
-                            hardware_refreshed_at_ = std::chrono::steady_clock::now();
-                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
-                                active_tab_ == NavTab::Devices && root_widget_) {
-                                root_widget_->RebuildRows();
-                            }
-                        }
-                    });
-            }
-
-            if (need_proxy && is_still_alive()) {
-                auto px = os::QuerySystemProxy();
-                bus->PostCallbackToMainThread(
-                    [this, weak_alive, seq, px = std::move(px)]() mutable {
-                        auto guard = weak_alive.lock();
-                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                            seq != prewarm_seq_) {
-                            return;
-                        }
-                        if (!proxy_loading_) {
-                            proxy_snapshot_ = std::move(px);
-                            proxy_loaded_ = true;
-                            proxy_refreshed_at_ = std::chrono::steady_clock::now();
-                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
-                                active_tab_ == NavTab::Network && root_widget_ &&
-                                active_modal_ == OverlayModalKind::None &&
-                                wifi_connect_mode_ == WifiConnectMode::None &&
-                                !hotspot_editing_ &&
-                                net_edit_mode_ == NetEditMode::None &&
-                                !vpn_adding_) {
-                                root_widget_->RebuildRows();
-                            }
-                        }
-                    });
-            }
-
-            if (need_time_input && is_still_alive()) {
-                auto dt = os::QueryDateTimeSnapshot();
-                auto inp = os::QueryInputSettingsSnapshot();
-                bus->PostCallbackToMainThread(
-                    [this, weak_alive, seq, dt = std::move(dt), inp = std::move(inp)]() mutable {
-                        auto guard = weak_alive.lock();
-                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                            seq != prewarm_seq_) {
-                            return;
-                        }
-                        if (!time_input_loading_) {
-                            const auto now = std::chrono::steady_clock::now();
-                            datetime_snapshot_ = std::move(dt);
-                            datetime_loaded_ = true;
-                            datetime_refreshed_at_ = now;
-                            input_snapshot_ = std::move(inp);
-                            input_snapshot_loaded_ = true;
-                            input_refreshed_at_ = now;
-                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
-                                active_tab_ == NavTab::TimeAndLanguage && root_widget_) {
-                                root_widget_->RebuildRows();
-                            }
-                        }
-                    });
-            }
-
-            if (need_about && is_still_alive()) {
-                auto dev = os::QueryDeviceAboutSnapshot();
-                bus->PostCallbackToMainThread(
-                    [this, weak_alive, seq, dev = std::move(dev)]() mutable {
-                        auto guard = weak_alive.lock();
-                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                            seq != prewarm_seq_) {
-                            return;
-                        }
-                        if (!device_about_loading_) {
-                            device_about_ = std::move(dev);
-                            device_about_loaded_ = true;
-                            device_about_refreshed_at_ = std::chrono::steady_clock::now();
-                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
-                                active_tab_ == NavTab::About && root_widget_) {
-                                root_widget_->RebuildRows();
-                            }
-                        }
-                    });
-            }
-
-            if (need_lock && is_still_alive()) {
-                auto info = os::QueryLockScreenWallpaperInfo();
-                bus->PostCallbackToMainThread(
-                    [this, weak_alive, seq, info = std::move(info)]() mutable {
-                        auto guard = weak_alive.lock();
-                        if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                            seq != prewarm_seq_) {
-                            return;
-                        }
-                        if (!lock_screen_loading_) {
-                            used_winrt_apis_ = true;
-                            lock_screen_info_ = std::move(info);
-                            lock_screen_loaded_ = true;
-                            lock_screen_refreshed_at_ = std::chrono::steady_clock::now();
-                            if (is_visible_ && mode_ == DialogMode::FullSettings &&
-                                active_tab_ == NavTab::Personalization) {
-                                EnsurePersonalizationLockScreenLoaded(true);
-                                if (root_widget_) {
-                                    root_widget_->RebuildRows();
-                                }
-                            }
-                        }
-                    });
-            }
-
-            bus->PostCallbackToMainThread([this, weak_alive, seq]() {
-                auto guard = weak_alive.lock();
-                if (!guard || !guard->alive.load(std::memory_order_acquire) ||
-                    seq != prewarm_seq_) {
-                    return;
-                }
-                prewarm_in_flight_ = false;
-            });
-        });
-}
-
 void SettingsDialogWindow::DestroyWindowIcons() noexcept {
     if (window_icon_big_ != nullptr) {
         ::DestroyIcon(window_icon_big_);
@@ -3578,7 +3252,8 @@ void SettingsDialogWindow::SwitchNavTabImmediate(NavTab next_tab) {
     if (active_tab_ == next_tab) {
         return;
     }
-    if (active_tab_ == NavTab::Network && root_widget_) {
+    const NavTab prev_tab = active_tab_;
+    if (prev_tab == NavTab::Network && root_widget_) {
         if (wifi_connect_mode_ != WifiConnectMode::None) {
             root_widget_->ExitWifiConnectMode(false);
         }
@@ -3591,6 +3266,17 @@ void SettingsDialogWindow::SwitchNavTabImmediate(NavTab next_tab) {
         if (vpn_adding_ && !vpn_create_busy_) {
             root_widget_->ExitVpnAddMode(false);
         }
+    }
+    if (prev_tab == NavTab::Personalization) {
+        ReleasePersonalizationWallpaperPreviews(false);
+        if (root_widget_) {
+            root_widget_->ReleaseColorPickerGradientCaches();
+        }
+    } else if (prev_tab == NavTab::About) {
+        ReleaseAboutWallpaperPreview(false);
+    }
+    if (ctx_.brushFontCache != nullptr) {
+        ctx_.brushFontCache->ClearTextLayoutCache();
     }
     active_tab_ = next_tab;
     SetRadioFullModeHold(is_visible_ && mode_ == DialogMode::FullSettings && next_tab == NavTab::Network);
