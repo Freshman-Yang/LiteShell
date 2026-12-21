@@ -208,13 +208,14 @@ HotspotSubView::HotspotSubView() {
     toggle_pwd_btn_->SetPadding(ThicknessF{4.0f, 2.0f});
     toggle_pwd_btn_->SetCornerRadius(5.0f);
     toggle_pwd_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
+        const bool preserve_kb = (GetHost() != nullptr) && GetHost()->IsFocusFromKeyboard();
         show_password_ = !show_password_;
         if (password_edit_) {
             password_edit_->SetPasswordMode(!show_password_);
         }
         ArrangeBodyControls();
-        if (is_editing_ && password_edit_ && password_edit_->IsVisible()) {
-            password_edit_->RequestFocus();
+        if (!preserve_kb && is_editing_ && password_edit_ && password_edit_->IsVisible()) {
+            password_edit_->RequestFocus(false);
         }
         Invalidate();
     });
@@ -543,15 +544,18 @@ void HotspotSubView::EnterEditMode() {
         password_edit_->SetText(snapshot_.hotspot_passphrase, false);
     }
 
+    const bool preserve_kb = (GetHost() != nullptr) && GetHost()->IsFocusFromKeyboard();
     ArrangeBodyControls();
     if (ssid_edit_ && ssid_edit_->IsVisible()) {
-        ssid_edit_->RequestFocus();
+        ScrollBodyWidgetIntoView(ssid_edit_.get());
+        ssid_edit_->RequestFocus(preserve_kb);
         ssid_edit_->SelectAll();
     }
     Invalidate();
 }
 
 void HotspotSubView::ExitEditMode(bool restore_focus_to_self) {
+    const bool preserve_kb = (GetHost() != nullptr) && GetHost()->IsFocusFromKeyboard();
     if (ssid_edit_) {
         ssid_edit_->CancelActiveImeComposition();
     }
@@ -568,7 +572,11 @@ void HotspotSubView::ExitEditMode(bool restore_focus_to_self) {
         smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
         ArrangeBodyControls();
         if (restore_focus_to_self && IsEffectivelyVisible()) {
-            RequestFocus();
+            if (edit_btn_ && edit_btn_->IsVisible() && edit_btn_->IsEnabled()) {
+                edit_btn_->RequestFocus(preserve_kb);
+            } else {
+                RequestFocus(preserve_kb);
+            }
         }
         Invalidate();
     }
@@ -578,6 +586,7 @@ void HotspotSubView::SubmitEditSave() {
     if (!is_editing_) {
         return;
     }
+    const bool preserve_kb = (GetHost() != nullptr) && GetHost()->IsFocusFromKeyboard();
 
     const std::wstring ssid = ssid_edit_ ? ssid_edit_->GetText() : std::wstring{};
     const std::wstring passphrase = password_edit_ ? password_edit_->GetText() : std::wstring{};
@@ -591,7 +600,8 @@ void HotspotSubView::SubmitEditSave() {
         smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
         ArrangeBodyControls();
         if (ssid_edit_ && ssid_edit_->IsVisible()) {
-            ssid_edit_->RequestFocus();
+            ScrollBodyWidgetIntoView(ssid_edit_.get());
+            ssid_edit_->RequestFocus(preserve_kb);
         }
         Invalidate();
         return;
@@ -606,7 +616,8 @@ void HotspotSubView::SubmitEditSave() {
         smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
         ArrangeBodyControls();
         if (password_edit_ && password_edit_->IsVisible()) {
-            password_edit_->RequestFocus();
+            ScrollBodyWidgetIntoView(password_edit_.get());
+            password_edit_->RequestFocus(preserve_kb);
         }
         Invalidate();
         return;
@@ -635,7 +646,11 @@ void HotspotSubView::SubmitEditSave() {
     }
 
     if (IsEffectivelyVisible()) {
-        RequestFocus();
+        if (edit_btn_ && edit_btn_->IsVisible() && edit_btn_->IsEnabled()) {
+            edit_btn_->RequestFocus(preserve_kb);
+        } else {
+            RequestFocus(preserve_kb);
+        }
     }
     Invalidate();
 }
@@ -889,6 +904,10 @@ void HotspotSubView::OnPaint(const PaintContext& ctx) {
     qs_style::DrawToggleSwitch(
         ctx.dc, ctx.brushes, sw_rc, snapshot_.hotspot_enabled, CanToggleHotspotSwitch(),
         is_dark_theme, switch_hovered_, switch_pressed_, op);
+    if (IsKbFocusRingVisible() && CanToggleHotspotSwitch()) {
+        qs_style::DrawKeyboardFocusRing(
+            ctx.dc, ctx.brushes, sw_rc.Inflate(3.0f, 3.0f), sw_rc.Height() * 0.5f + 3.0f, op);
+    }
 
     // 3. Header Bottom 1px Divider (No Footer Divider)
     if (divider_brush != nullptr) {
@@ -1214,9 +1233,10 @@ void HotspotSubView::OnMouseUp(MouseEvent& event) {
     }
     switch_pressed_ = false;
     ReleaseMouseCapture();
-    if (CanToggleHotspotSwitch() &&
-        GetToggleSwitchRectLocal().Contains(event.local_pos_dip) &&
-        ctx_.radioService != nullptr) {
+    const bool hit_sw = CanToggleHotspotSwitch() &&
+        GetToggleSwitchRectLocal().Contains(event.local_pos_dip);
+    switch_hovered_ = hit_sw;
+    if (hit_sw && ctx_.radioService != nullptr) {
         ctx_.radioService->ToggleHotspotAsync();
     }
     Invalidate();
@@ -1253,7 +1273,81 @@ void HotspotSubView::OnMouseWheel(MouseEvent& event) {
     }
 }
 
+void HotspotSubView::OnFocusGained() {
+    Invalidate();
+}
+
+void HotspotSubView::OnFocusLost() {
+    Invalidate();
+}
+
+bool HotspotSubView::IsKbFocusRingVisible() const noexcept {
+    return IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard();
+}
+
+void HotspotSubView::ScrollBodyWidgetIntoView(Widget* w) {
+    if (w == nullptr || !body_viewport_ || w->GetParent() != body_viewport_.get()) {
+        return;
+    }
+    const float vp_h = body_viewport_->GetLocalBounds().Height();
+    if (vp_h <= 1.0f) {
+        return;
+    }
+    const RectF rc = w->GetBounds();
+    float target = scroll_offset_y_;
+    if (rc.bottom > vp_h - 6.0f) {
+        target = scroll_offset_y_ + (rc.bottom - (vp_h - 6.0f));
+    } else if (rc.top < 6.0f) {
+        target = scroll_offset_y_ - (6.0f - rc.top);
+    }
+    const float clamped = std::clamp(target, 0.0f, GetMaxScrollY());
+    if (std::abs(clamped - scroll_offset_y_) > 0.25f) {
+        scroll_offset_y_ = clamped;
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+        ArrangeBodyControls();
+    }
+}
+
 void HotspotSubView::OnKeyDown(KeyEvent& event) {
+    auto is_usable = [](const auto& w) -> bool {
+        return w && w->IsVisible() && w->IsEnabled();
+    };
+    Widget* cur_focus = (GetHost() != nullptr) ? GetHost()->GetFocusedWidget() : nullptr;
+    const bool focus_in_edit =
+        (cur_focus != nullptr &&
+         (cur_focus == ssid_edit_.get() || cur_focus == password_edit_.get()));
+
+    if (event.virtual_key == VK_TAB) {
+        std::vector<Widget*> stops;
+        if (is_usable(back_btn_)) stops.push_back(back_btn_.get());
+        if (is_usable(refresh_btn_)) stops.push_back(refresh_btn_.get());
+        if (CanToggleHotspotSwitch()) stops.push_back(this);
+        if (is_usable(ssid_edit_)) stops.push_back(ssid_edit_.get());
+        if (is_usable(password_edit_)) stops.push_back(password_edit_.get());
+        if (is_usable(toggle_pwd_btn_)) stops.push_back(toggle_pwd_btn_.get());
+        if (is_usable(edit_btn_)) stops.push_back(edit_btn_.get());
+        for (const auto& b : band_btns_) {
+            if (is_usable(b)) stops.push_back(b.get());
+        }
+        if (is_usable(save_btn_)) stops.push_back(save_btn_.get());
+        if (is_usable(cancel_btn_)) stops.push_back(cancel_btn_.get());
+
+        if (!stops.empty()) {
+            const bool forward = !HasKeyModifier(event.modifiers, KeyModifiers::Shift);
+            size_t next_pos = forward ? 0 : (stops.size() - 1);
+            for (size_t i = 0; i < stops.size(); ++i) {
+                if (stops[i] == cur_focus) {
+                    next_pos = forward ? ((i + 1) % stops.size()) : ((i + stops.size() - 1) % stops.size());
+                    break;
+                }
+            }
+            ScrollBodyWidgetIntoView(stops[next_pos]);
+            stops[next_pos]->RequestFocus(true);
+        }
+        event.handled = true;
+        return;
+    }
+
     if (event.virtual_key == VK_ESCAPE) {
         if (is_editing_) {
             ExitEditMode(true);
@@ -1264,13 +1358,62 @@ void HotspotSubView::OnKeyDown(KeyEvent& event) {
             on_back_requested_();
         }
         event.handled = true;
-    } else if (event.virtual_key == VK_BACK) {
-        if (!is_editing_) {
-            if (on_back_requested_) {
-                on_back_requested_();
-            }
-            event.handled = true;
+        return;
+    }
+
+    if (focus_in_edit) {
+        return;
+    }
+
+    if (event.virtual_key == VK_BACK) {
+        if (is_editing_) {
+            ExitEditMode(true);
+        } else if (on_back_requested_) {
+            on_back_requested_();
         }
+        event.handled = true;
+        return;
+    }
+
+    if ((event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) && cur_focus == this) {
+        if (auto* host = GetHost()) host->SetFocusFromKeyboard(true);
+        if (CanToggleHotspotSwitch() && ctx_.radioService != nullptr) {
+            ctx_.radioService->ToggleHotspotAsync();
+        }
+        Invalidate();
+        event.handled = true;
+        return;
+    }
+
+    if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT ||
+        event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
+        std::vector<Widget*> stops;
+        if (is_usable(back_btn_)) stops.push_back(back_btn_.get());
+        if (is_usable(refresh_btn_)) stops.push_back(refresh_btn_.get());
+        if (CanToggleHotspotSwitch()) stops.push_back(this);
+        if (is_usable(ssid_edit_)) stops.push_back(ssid_edit_.get());
+        if (is_usable(password_edit_)) stops.push_back(password_edit_.get());
+        if (is_usable(toggle_pwd_btn_)) stops.push_back(toggle_pwd_btn_.get());
+        if (is_usable(edit_btn_)) stops.push_back(edit_btn_.get());
+        for (const auto& b : band_btns_) {
+            if (is_usable(b)) stops.push_back(b.get());
+        }
+        if (is_usable(save_btn_)) stops.push_back(save_btn_.get());
+        if (is_usable(cancel_btn_)) stops.push_back(cancel_btn_.get());
+
+        if (!stops.empty()) {
+            const bool forward = (event.virtual_key == VK_RIGHT || event.virtual_key == VK_DOWN);
+            size_t next_pos = forward ? 0 : (stops.size() - 1);
+            for (size_t i = 0; i < stops.size(); ++i) {
+                if (stops[i] == cur_focus) {
+                    next_pos = forward ? ((i + 1) % stops.size()) : ((i + stops.size() - 1) % stops.size());
+                    break;
+                }
+            }
+            ScrollBodyWidgetIntoView(stops[next_pos]);
+            stops[next_pos]->RequestFocus(true);
+        }
+        event.handled = true;
     }
 }
 

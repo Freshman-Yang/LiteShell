@@ -2376,6 +2376,13 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
             }
 
             const PointF pos_dip = lparam_to_dip(lparam);
+            if (focus_from_keyboard_ && last_mouse_pos_dip_.x > -9000.0f) {
+                const float dx = pos_dip.x - last_mouse_pos_dip_.x;
+                const float dy = pos_dip.y - last_mouse_pos_dip_.y;
+                if ((dx * dx + dy * dy) >= 4.0f) {
+                    SetFocusFromKeyboard(false);
+                }
+            }
             last_mouse_pos_dip_ = pos_dip;
 
             Widget* hit = root_->HitTest(pos_dip);

@@ -73,8 +73,22 @@ public:
     void OnMouseWheel(MouseEvent& event) override;
     void OnMouseCaptureLost() override;
     void OnKeyDown(KeyEvent& event) override;
+    void OnFocusGained() override;
+    void OnFocusLost() override;
 
 private:
+    enum class KbFocusKind : uint8_t {
+        None = 0,
+        HeaderToggle = 1,
+        NetworkRow = 2,
+        HiddenSecurityPill = 3,
+        AutoConnectCheckbox = 4,
+        KnownRow = 5,
+        DetailCategory = 6,
+        DetailMetered = 7,
+        DetailRow = 8,
+    };
+
     struct DetailPropertyRow {
         std::wstring label;
         std::wstring value;
@@ -123,6 +137,13 @@ private:
     void ArrangeHeaderAndFooter();
     void HideAllInlineControls();
     void EnsureSelectedRowVisible() noexcept;
+    [[nodiscard]] bool IsKbFocusRingVisible() const noexcept;
+    void EnsureValidKbFocus() noexcept;
+    void ScrollNetworkRowIntoView(size_t idx);
+    void ScrollKnownRowIntoView(size_t idx);
+    void ScrollDetailRowIntoView(size_t idx);
+    void ScrollRectIntoView(const RectF& rc);
+    void FocusCustomTarget(KbFocusKind kind, size_t idx = 0, bool from_kb = true);
     void CollapseSelection();
     void ArrangeInlineControls();
     void SubmitConnectForSelected();
@@ -172,6 +193,8 @@ private:
     std::optional<size_t> hovered_index_;
     std::optional<size_t> pressed_index_;
     std::optional<size_t> right_pressed_index_;
+    KbFocusKind kb_focus_kind_ = KbFocusKind::None;
+    size_t kb_focus_index_ = 0;
     bool switch_hovered_ = false;
     bool switch_pressed_ = false;
     float scroll_offset_y_ = 0.0f;

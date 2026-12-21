@@ -58,6 +58,8 @@ public:
     void OnMouseCaptureLost() override;
     void OnMouseWheel(MouseEvent& event) override;
     void OnKeyDown(KeyEvent& event) override;
+    void OnFocusGained() override;
+    void OnFocusLost() override;
 
 private:
     class BodyViewportWidget;
@@ -81,6 +83,8 @@ private:
     void ExitEditMode(bool restore_focus_to_self);
     void SubmitEditSave();
     void ArrangeBodyControls();
+    void ScrollBodyWidgetIntoView(Widget* w);
+    [[nodiscard]] bool IsKbFocusRingVisible() const noexcept;
     void PaintBodyContent(const PaintContext& ctx);
 
     ShellHostContext ctx_{};

@@ -186,12 +186,44 @@ public:
         if (owner_ == nullptr || !owner_->HasActivePairingModal()) {
             return;
         }
+        if (event.virtual_key == VK_TAB) {
+            std::vector<Widget*> stops;
+            if (owner_->pin_edit_ && owner_->pin_edit_->IsVisible() && owner_->pin_edit_->IsEnabled()) {
+                stops.push_back(owner_->pin_edit_.get());
+            }
+            if (owner_->modal_accept_btn_ && owner_->modal_accept_btn_->IsVisible() && owner_->modal_accept_btn_->IsEnabled()) {
+                stops.push_back(owner_->modal_accept_btn_.get());
+            }
+            if (owner_->modal_cancel_btn_ && owner_->modal_cancel_btn_->IsVisible() && owner_->modal_cancel_btn_->IsEnabled()) {
+                stops.push_back(owner_->modal_cancel_btn_.get());
+            }
+            if (!stops.empty()) {
+                Widget* cur = (GetHost() != nullptr) ? GetHost()->GetFocusedWidget() : nullptr;
+                const bool forward = !HasKeyModifier(event.modifiers, KeyModifiers::Shift);
+                size_t next_idx = forward ? 0 : (stops.size() - 1);
+                for (size_t i = 0; i < stops.size(); ++i) {
+                    if (stops[i] == cur) {
+                        next_idx = forward ? ((i + 1) % stops.size()) : ((i + stops.size() - 1) % stops.size());
+                        break;
+                    }
+                }
+                stops[next_idx]->RequestFocus(true);
+            }
+            event.handled = true;
+            return;
+        }
         if (event.virtual_key == VK_ESCAPE) {
             owner_->SubmitPairingCancel();
             event.handled = true;
             return;
         }
         if (event.virtual_key == VK_RETURN) {
+            Widget* cur = (GetHost() != nullptr) ? GetHost()->GetFocusedWidget() : nullptr;
+            if (cur == owner_->modal_cancel_btn_.get()) {
+                owner_->SubmitPairingCancel();
+                event.handled = true;
+                return;
+            }
             const BluetoothPairingMode mode = owner_->snapshot_.pairing_prompt.mode;
             if (mode == BluetoothPairingMode::ConfirmPinMatch ||
                 mode == BluetoothPairingMode::ProvidePin) {
@@ -200,7 +232,9 @@ public:
             event.handled = true;
             return;
         }
-        if (event.virtual_key == VK_BACK) {
+        if (event.virtual_key == VK_BACK ||
+            event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
+            event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
             event.handled = true;
         }
     }
@@ -555,6 +589,7 @@ void BluetoothSubView::UpdateSnapshot(const BluetoothSnapshot& snapshot) {
     SyncRefreshSpinAnimation();
 
     if (modal_active && IsEffectivelyVisible()) {
+        const bool preserve_kb = (GetHost() != nullptr) && GetHost()->IsFocusFromKeyboard();
         Widget* cur_focus = (GetHost() != nullptr) ? GetHost()->GetFocusedWidget() : nullptr;
         const bool focus_in_modal =
             (cur_focus != nullptr) &&
@@ -565,13 +600,18 @@ void BluetoothSubView::UpdateSnapshot(const BluetoothSnapshot& snapshot) {
         if (is_new_modal_request || !focus_in_modal) {
             if (snapshot_.pairing_prompt.mode == BluetoothPairingMode::ProvidePin &&
                 pin_edit_ && pin_edit_->IsVisible()) {
-                pin_edit_->RequestFocus();
+                pin_edit_->RequestFocus(preserve_kb);
+            } else if (modal_accept_btn_ && modal_accept_btn_->IsVisible() && modal_accept_btn_->IsEnabled()) {
+                modal_accept_btn_->RequestFocus(preserve_kb);
+            } else if (modal_cancel_btn_ && modal_cancel_btn_->IsVisible() && modal_cancel_btn_->IsEnabled()) {
+                modal_cancel_btn_->RequestFocus(preserve_kb);
             } else if (pairing_modal_ && pairing_modal_->IsVisible()) {
-                pairing_modal_->RequestFocus();
+                pairing_modal_->RequestFocus(preserve_kb);
             }
         }
     } else if (modal_just_closed && IsEffectivelyVisible()) {
-        RequestFocus();
+        const bool preserve_kb = (GetHost() != nullptr) && GetHost()->IsFocusFromKeyboard();
+        RequestFocus(preserve_kb);
     }
 
     Invalidate();
@@ -1025,8 +1065,12 @@ void BluetoothSubView::SwitchViewMode(ViewMode mode, bool restore_focus) {
     UpdateModeChrome();
     ArrangeFooterButton();
     SyncRefreshSpinAnimation();
+    kb_focus_kind_ = (view_mode_ == ViewMode::DeviceDetails) ? KbFocusKind::DetailRow : KbFocusKind::DeviceRow;
+    kb_focus_index_ = 0;
+    kb_focus_action_ = InlineActionKind::Properties;
     if (restore_focus && IsEffectivelyVisible() && !HasActivePairingModal()) {
-        RequestFocus();
+        const bool preserve_kb = (GetHost() != nullptr) && GetHost()->IsFocusFromKeyboard();
+        RequestFocus(preserve_kb);
     }
     Invalidate();
 }
@@ -1682,6 +1726,10 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
         qs_style::DrawToggleSwitch(
             ctx.dc, ctx.brushes, sw_rc, snapshot_.enabled, CanToggleRadioSwitch(),
             is_dark_theme, switch_hovered_, switch_pressed_, op);
+        if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::HeaderToggle && CanToggleRadioSwitch()) {
+            qs_style::DrawKeyboardFocusRing(
+                ctx.dc, ctx.brushes, sw_rc.Inflate(3.0f, 3.0f), sw_rc.Height() * 0.5f + 3.0f, op);
+        }
     }
 
     // Header & Footer 1px Dividers
@@ -1852,6 +1900,9 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
         } else {
             qs_style::PaintFramelessRowBackground(
                 ctx.dc, ctx.brushes, row_rc, false, is_hovered, is_pressed, op, 6.0f);
+        }
+        if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::DeviceRow && kb_focus_index_ == i) {
+            qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
         }
 
         // Left category glyph (18 DIP): Accent (connected) / TextPrimary (paired) / TextSecondary (available)
@@ -2116,6 +2167,16 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
                 draw_inline_card_button(primary_rc, primary_label, primary_style, !busy, pri_hov, pri_prs);
             }
             draw_inline_card_button(unpair_rc, unpair_label, unpair_style, !busy, unp_hov, unp_prs);
+            if (!busy && IsKbFocusRingVisible() &&
+                kb_focus_kind_ == KbFocusKind::InlineAction && kb_focus_index_ == i) {
+                if (kb_focus_action_ == InlineActionKind::Properties) {
+                    qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, props_rc, 5.0f, op);
+                } else if (kb_focus_action_ == InlineActionKind::Primary && show_primary_action) {
+                    qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, primary_rc, 5.0f, op);
+                } else if (kb_focus_action_ == InlineActionKind::Unpair) {
+                    qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, unpair_rc, 5.0f, op);
+                }
+            }
         }
     }
 
@@ -2331,6 +2392,9 @@ void BluetoothSubView::PaintDeviceDetailsBody(const PaintContext& ctx, const Rec
                 if (auto* hv_br = mod_brush(ThemeBrushRole::HoverOverlay)) {
                     ctx.dc->FillRoundedRectangle(row_rr, hv_br);
                 }
+            }
+            if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::DetailRow && kb_focus_index_ == i) {
+                qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
             }
 
             const float text_x = row_rc.left + 12.0f;
@@ -2884,6 +2948,173 @@ void BluetoothSubView::OnMouseWheel(MouseEvent& event) {
     }
 }
 
+void BluetoothSubView::OnFocusGained() {
+    EnsureValidKbFocus();
+    Invalidate();
+}
+
+void BluetoothSubView::OnFocusLost() {
+    Invalidate();
+}
+
+bool BluetoothSubView::IsKbFocusRingVisible() const noexcept {
+    return IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard();
+}
+
+void BluetoothSubView::ScrollDeviceRowIntoView(size_t idx) {
+    const size_t count = snapshot_.devices.size();
+    if (idx >= count) {
+        return;
+    }
+    const RectF vp = GetListViewportRectLocal();
+    float row_top = vp.top - scroll_offset_y_;
+    float row_h = kCollapsedRowHeightDip;
+    for (size_t i = 0; i <= idx; ++i) {
+        row_h = GetRowHeightForEntry(snapshot_.devices[i]);
+        if (i < idx) {
+            row_top += row_h + kRowGapDip;
+        }
+    }
+    if (row_top + row_h > vp.bottom) {
+        scroll_offset_y_ = std::clamp(scroll_offset_y_ + (row_top + row_h - vp.bottom), 0.0f, GetMaxScrollY());
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+    } else if (row_top < vp.top) {
+        scroll_offset_y_ = std::clamp(scroll_offset_y_ - (vp.top - row_top), 0.0f, GetMaxScrollY());
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+    }
+}
+
+void BluetoothSubView::ScrollDetailRowIntoView(size_t idx) {
+    const RectF vp = GetListViewportRectLocal();
+    const float row_top =
+        vp.top + GetDetailRowsStartOffsetInContent() - scroll_offset_y_ +
+        static_cast<float>(idx) * (kDetailRowHeightDip + kDetailRowGapDip);
+    const float row_bottom = row_top + kDetailRowHeightDip;
+    if (row_bottom > vp.bottom) {
+        scroll_offset_y_ = std::clamp(scroll_offset_y_ + (row_bottom - vp.bottom), 0.0f, GetMaxScrollY());
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+    } else if (row_top < vp.top) {
+        scroll_offset_y_ = std::clamp(scroll_offset_y_ - (vp.top - row_top), 0.0f, GetMaxScrollY());
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+    }
+}
+
+void BluetoothSubView::EnsureValidKbFocus() noexcept {
+    if (view_mode_ == ViewMode::DeviceDetails) {
+        const BluetoothDeviceEntry* dev = FindDetailsDevice();
+        const size_t row_count = (dev != nullptr) ? BuildDeviceDetailRows(*dev).size() : 0;
+        if (row_count == 0) {
+            kb_focus_kind_ = KbFocusKind::None;
+            kb_focus_index_ = 0;
+            return;
+        }
+        kb_focus_kind_ = KbFocusKind::DetailRow;
+        if (kb_focus_index_ >= row_count) {
+            kb_focus_index_ = row_count - 1;
+        }
+        return;
+    }
+
+    const bool has_devices = snapshot_.supported && snapshot_.enabled && !snapshot_.devices.empty();
+    if (kb_focus_kind_ == KbFocusKind::HeaderToggle) {
+        if (CanToggleRadioSwitch()) {
+            return;
+        }
+        kb_focus_kind_ = KbFocusKind::None;
+    }
+
+    if (kb_focus_kind_ == KbFocusKind::DeviceRow || kb_focus_kind_ == KbFocusKind::InlineAction) {
+        if (!has_devices) {
+            kb_focus_kind_ = CanToggleRadioSwitch() ? KbFocusKind::HeaderToggle : KbFocusKind::None;
+            kb_focus_index_ = 0;
+            return;
+        }
+        if (kb_focus_index_ >= snapshot_.devices.size()) {
+            kb_focus_index_ = snapshot_.devices.size() - 1;
+        }
+        if (kb_focus_kind_ == KbFocusKind::InlineAction) {
+            const auto& dev = snapshot_.devices[kb_focus_index_];
+            const bool expanded =
+                dev.is_paired &&
+                (dev.is_connected || (!selected_device_id_.empty() && dev.id == selected_device_id_));
+            const bool show_primary = dev.is_connected || dev.CanManualConnect();
+            if (!expanded || IsDeviceInteractionBusy() ||
+                (kb_focus_action_ == InlineActionKind::Primary && !show_primary)) {
+                kb_focus_kind_ = KbFocusKind::DeviceRow;
+            }
+        }
+        return;
+    }
+
+    if (has_devices) {
+        kb_focus_kind_ = KbFocusKind::DeviceRow;
+        kb_focus_index_ = 0;
+    } else if (CanToggleRadioSwitch()) {
+        kb_focus_kind_ = KbFocusKind::HeaderToggle;
+    } else {
+        kb_focus_kind_ = KbFocusKind::None;
+    }
+}
+
+void BluetoothSubView::FocusCustomTarget(
+    KbFocusKind kind,
+    size_t idx,
+    InlineActionKind action,
+    bool from_kb) {
+    kb_focus_kind_ = kind;
+    kb_focus_index_ = idx;
+    kb_focus_action_ = action;
+    EnsureValidKbFocus();
+    RequestFocus(from_kb);
+    if (kb_focus_kind_ == KbFocusKind::DeviceRow || kb_focus_kind_ == KbFocusKind::InlineAction) {
+        ScrollDeviceRowIntoView(kb_focus_index_);
+    } else if (kb_focus_kind_ == KbFocusKind::DetailRow) {
+        ScrollDetailRowIntoView(kb_focus_index_);
+    }
+    Invalidate();
+}
+
+void BluetoothSubView::ExecuteInlineAction(size_t row_index, InlineActionKind kind) {
+    if (IsDeviceInteractionBusy() || row_index >= snapshot_.devices.size()) {
+        return;
+    }
+    const BluetoothDeviceEntry& dev = snapshot_.devices[row_index];
+    if (!dev.is_paired) {
+        return;
+    }
+    if (kind == InlineActionKind::Properties) {
+        confirming_unpair_id_.clear();
+        OpenDeviceDetails(dev.id);
+        return;
+    }
+    if (ctx_.bluetoothService == nullptr) {
+        return;
+    }
+    if (kind == InlineActionKind::Primary) {
+        confirming_unpair_id_.clear();
+        if (dev.is_connected) {
+            ctx_.bluetoothService->DisconnectDeviceAsync(dev.id);
+        } else if (dev.CanManualConnect()) {
+            ctx_.bluetoothService->ConnectDeviceAsync(dev.id);
+        }
+    } else if (kind == InlineActionKind::Unpair) {
+        if (confirming_unpair_id_ != dev.id) {
+            confirming_unpair_id_ = dev.id;
+        } else {
+            const std::wstring target_id = dev.id;
+            confirming_unpair_id_.clear();
+            if (selected_device_id_ == target_id) {
+                selected_device_id_.clear();
+            }
+            ctx_.bluetoothService->UnpairDeviceAsync(target_id);
+            const float max_scroll = GetMaxScrollY();
+            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+            smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
+        }
+    }
+    Invalidate();
+}
+
 void BluetoothSubView::OnKeyDown(KeyEvent& event) {
     if (HasActivePairingModal()) {
         if (pairing_modal_) {
@@ -2892,9 +3123,146 @@ void BluetoothSubView::OnKeyDown(KeyEvent& event) {
         return;
     }
 
+    auto is_widget_usable = [](const std::shared_ptr<ButtonControl>& w) -> bool {
+        return w && w->IsVisible() && w->IsEnabled();
+    };
+    Widget* cur_focus = (GetHost() != nullptr) ? GetHost()->GetFocusedWidget() : nullptr;
+
+    if (event.virtual_key == VK_TAB) {
+        struct Stop {
+            Widget* widget{nullptr};
+            KbFocusKind kind{KbFocusKind::None};
+            size_t idx{0};
+            InlineActionKind action{InlineActionKind::Properties};
+        };
+        std::vector<Stop> stops;
+        if (view_mode_ == ViewMode::DeviceDetails) {
+            if (is_widget_usable(back_btn_)) stops.push_back({back_btn_.get()});
+            if (is_widget_usable(copy_all_btn_)) stops.push_back({copy_all_btn_.get()});
+            const BluetoothDeviceEntry* dev = FindDetailsDevice();
+            const size_t row_count = (dev != nullptr) ? BuildDeviceDetailRows(*dev).size() : 0;
+            if (row_count > 0) {
+                const size_t idx = (kb_focus_kind_ == KbFocusKind::DetailRow && kb_focus_index_ < row_count)
+                    ? kb_focus_index_ : 0;
+                stops.push_back({nullptr, KbFocusKind::DetailRow, idx});
+            }
+        } else {
+            if (is_widget_usable(back_btn_)) stops.push_back({back_btn_.get()});
+            if (CanToggleRadioSwitch()) stops.push_back({nullptr, KbFocusKind::HeaderToggle, 0});
+            if (is_widget_usable(refresh_btn_)) stops.push_back({refresh_btn_.get()});
+            if (snapshot_.supported && snapshot_.enabled && !snapshot_.devices.empty()) {
+                const size_t row_idx =
+                    ((kb_focus_kind_ == KbFocusKind::DeviceRow || kb_focus_kind_ == KbFocusKind::InlineAction) &&
+                     kb_focus_index_ < snapshot_.devices.size())
+                        ? kb_focus_index_
+                        : 0;
+                stops.push_back({nullptr, KbFocusKind::DeviceRow, row_idx});
+                const auto& dev = snapshot_.devices[row_idx];
+                const bool expanded =
+                    dev.is_paired &&
+                    (dev.is_connected || (!selected_device_id_.empty() && dev.id == selected_device_id_));
+                if (expanded && !IsDeviceInteractionBusy()) {
+                    stops.push_back({nullptr, KbFocusKind::InlineAction, row_idx, InlineActionKind::Properties});
+                    if (dev.is_connected || dev.CanManualConnect()) {
+                        stops.push_back({nullptr, KbFocusKind::InlineAction, row_idx, InlineActionKind::Primary});
+                    }
+                    stops.push_back({nullptr, KbFocusKind::InlineAction, row_idx, InlineActionKind::Unpair});
+                }
+            }
+            if (is_widget_usable(file_transfer_btn_)) stops.push_back({file_transfer_btn_.get()});
+            if (is_widget_usable(hardware_devices_btn_)) stops.push_back({hardware_devices_btn_.get()});
+        }
+
+        if (!stops.empty()) {
+            const bool forward = !HasKeyModifier(event.modifiers, KeyModifiers::Shift);
+            size_t next_pos = forward ? 0 : (stops.size() - 1);
+            for (size_t i = 0; i < stops.size(); ++i) {
+                const bool match = (stops[i].widget != nullptr)
+                    ? (cur_focus == stops[i].widget)
+                    : (cur_focus == this && kb_focus_kind_ == stops[i].kind &&
+                       (stops[i].kind != KbFocusKind::InlineAction || kb_focus_action_ == stops[i].action));
+                if (match) {
+                    next_pos = forward ? ((i + 1) % stops.size()) : ((i + stops.size() - 1) % stops.size());
+                    break;
+                }
+            }
+            const Stop& dst = stops[next_pos];
+            if (dst.widget != nullptr) {
+                dst.widget->RequestFocus(true);
+            } else {
+                FocusCustomTarget(dst.kind, dst.idx, dst.action, true);
+            }
+        }
+        event.handled = true;
+        return;
+    }
+
     if (view_mode_ == ViewMode::DeviceDetails) {
         if (event.virtual_key == VK_ESCAPE || event.virtual_key == VK_BACK) {
             SwitchViewMode(ViewMode::DeviceList, true);
+            event.handled = true;
+            return;
+        }
+        const BluetoothDeviceEntry* dev = FindDetailsDevice();
+        const auto rows = (dev != nullptr) ? BuildDeviceDetailRows(*dev) : std::vector<DetailPropertyRow>{};
+        if (cur_focus == back_btn_.get() || cur_focus == copy_all_btn_.get()) {
+            if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+                if (cur_focus == back_btn_.get() && is_widget_usable(copy_all_btn_)) {
+                    copy_all_btn_->RequestFocus(true);
+                } else if (cur_focus == copy_all_btn_.get() && is_widget_usable(back_btn_)) {
+                    back_btn_->RequestFocus(true);
+                }
+                event.handled = true;
+                return;
+            }
+            if (event.virtual_key == VK_DOWN && !rows.empty()) {
+                FocusCustomTarget(KbFocusKind::DetailRow, 0, InlineActionKind::Properties, true);
+                event.handled = true;
+                return;
+            }
+            if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
+                event.handled = true;
+                return;
+            }
+            return;
+        }
+        if (rows.empty()) {
+            return;
+        }
+        if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
+            event.virtual_key == VK_HOME || event.virtual_key == VK_END) {
+            const size_t count = rows.size();
+            if (event.virtual_key == VK_UP && kb_focus_kind_ == KbFocusKind::DetailRow && kb_focus_index_ == 0 &&
+                is_widget_usable(back_btn_)) {
+                back_btn_->RequestFocus(true);
+                event.handled = true;
+                return;
+            }
+            size_t next = 0;
+            if (event.virtual_key == VK_HOME) {
+                next = 0;
+            } else if (event.virtual_key == VK_END) {
+                next = count - 1;
+            } else if (kb_focus_kind_ == KbFocusKind::DetailRow && kb_focus_index_ < count) {
+                next = (event.virtual_key == VK_UP)
+                    ? (kb_focus_index_ - 1)
+                    : (std::min)(count - 1, kb_focus_index_ + 1);
+            } else {
+                next = (event.virtual_key == VK_UP) ? (count - 1) : 0;
+            }
+            FocusCustomTarget(KbFocusKind::DetailRow, next, InlineActionKind::Properties, true);
+            event.handled = true;
+            return;
+        }
+        if ((event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) &&
+            cur_focus == this && kb_focus_kind_ == KbFocusKind::DetailRow && kb_focus_index_ < rows.size()) {
+            if (auto* host = GetHost()) host->SetFocusFromKeyboard(true);
+            if (CopyTextToClipboard(rows[kb_focus_index_].value)) {
+                copied_row_index_ = kb_focus_index_;
+                copied_all_ = false;
+                ScheduleCopiedFeedbackReset();
+                Invalidate();
+            }
             event.handled = true;
         }
         return;
@@ -2914,6 +3282,9 @@ void BluetoothSubView::OnKeyDown(KeyEvent& event) {
         }
         if (!selected_device_id_.empty()) {
             selected_device_id_.clear();
+            if (kb_focus_kind_ == KbFocusKind::InlineAction) {
+                kb_focus_kind_ = KbFocusKind::DeviceRow;
+            }
             Invalidate();
             event.handled = true;
             return;
@@ -2933,67 +3304,260 @@ void BluetoothSubView::OnKeyDown(KeyEvent& event) {
         return;
     }
 
-    if (!snapshot_.enabled || !snapshot_.supported || snapshot_.devices.empty()) {
-        return;
-    }
-
+    const bool has_devices = snapshot_.supported && snapshot_.enabled && !snapshot_.devices.empty();
     const size_t count = snapshot_.devices.size();
-    if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
-        size_t next = 0;
-        if (hovered_index_.has_value() && *hovered_index_ < count) {
-            next = (event.virtual_key == VK_UP)
-                       ? ((*hovered_index_ + count - 1) % count)
-                       : ((*hovered_index_ + 1) % count);
+
+    // Header / Footer child button navigation: arrows transfer real focus cleanly!
+    const bool focus_on_header_btn = (cur_focus == back_btn_.get() || cur_focus == refresh_btn_.get());
+    const bool focus_on_footer_btn = (cur_focus == file_transfer_btn_.get() || cur_focus == hardware_devices_btn_.get());
+    if (focus_on_header_btn || focus_on_footer_btn) {
+        if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+            const bool go_right = (event.virtual_key == VK_RIGHT);
+            if (focus_on_header_btn) {
+                if (cur_focus == back_btn_.get() && go_right) {
+                    if (CanToggleRadioSwitch()) {
+                        FocusCustomTarget(KbFocusKind::HeaderToggle, 0, InlineActionKind::Properties, true);
+                    } else if (is_widget_usable(refresh_btn_)) {
+                        refresh_btn_->RequestFocus(true);
+                    }
+                } else if (cur_focus == refresh_btn_.get() && !go_right) {
+                    if (CanToggleRadioSwitch()) {
+                        FocusCustomTarget(KbFocusKind::HeaderToggle, 0, InlineActionKind::Properties, true);
+                    } else if (is_widget_usable(back_btn_)) {
+                        back_btn_->RequestFocus(true);
+                    }
+                }
+            } else {
+                if (cur_focus == file_transfer_btn_.get() && go_right && is_widget_usable(hardware_devices_btn_)) {
+                    hardware_devices_btn_->RequestFocus(true);
+                } else if (cur_focus == hardware_devices_btn_.get() && !go_right && is_widget_usable(file_transfer_btn_)) {
+                    file_transfer_btn_->RequestFocus(true);
+                }
+            }
+            event.handled = true;
+            return;
         }
-        hovered_index_ = next;
-        const RectF vp = GetListViewportRectLocal();
-        float row_top = vp.top - scroll_offset_y_;
-        float row_h = kCollapsedRowHeightDip;
-        for (size_t i = 0; i <= next && i < count; ++i) {
-            row_h = GetRowHeightForEntry(snapshot_.devices[i]);
-            if (i < next) {
-                row_top += row_h + kRowGapDip;
+        if (event.virtual_key == VK_DOWN && focus_on_header_btn) {
+            if (has_devices) {
+                FocusCustomTarget(KbFocusKind::DeviceRow, 0, InlineActionKind::Properties, true);
+            } else if (is_widget_usable(file_transfer_btn_)) {
+                file_transfer_btn_->RequestFocus(true);
+            } else if (is_widget_usable(hardware_devices_btn_)) {
+                hardware_devices_btn_->RequestFocus(true);
+            }
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_UP && focus_on_footer_btn) {
+            if (has_devices) {
+                FocusCustomTarget(KbFocusKind::DeviceRow, count - 1, InlineActionKind::Properties, true);
+            } else if (CanToggleRadioSwitch()) {
+                FocusCustomTarget(KbFocusKind::HeaderToggle, 0, InlineActionKind::Properties, true);
+            } else if (is_widget_usable(back_btn_)) {
+                back_btn_->RequestFocus(true);
+            }
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
+            event.handled = true;
+            return;
+        }
+        return;
+    }
+
+    // Focus is on BluetoothSubView itself (or root fallback)
+    EnsureValidKbFocus();
+
+    if (kb_focus_kind_ == KbFocusKind::HeaderToggle) {
+        if (event.virtual_key == VK_LEFT && is_widget_usable(back_btn_)) {
+            back_btn_->RequestFocus(true);
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_RIGHT && is_widget_usable(refresh_btn_)) {
+            refresh_btn_->RequestFocus(true);
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_DOWN) {
+            if (has_devices) {
+                FocusCustomTarget(KbFocusKind::DeviceRow, 0, InlineActionKind::Properties, true);
+            } else if (is_widget_usable(file_transfer_btn_)) {
+                file_transfer_btn_->RequestFocus(true);
+            } else if (is_widget_usable(hardware_devices_btn_)) {
+                hardware_devices_btn_->RequestFocus(true);
+            }
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) {
+            if (auto* host = GetHost()) host->SetFocusFromKeyboard(true);
+            if (CanToggleRadioSwitch() && ctx_.bluetoothService != nullptr) {
+                ctx_.bluetoothService->ToggleEnabledAsync();
+            }
+            Invalidate();
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_UP || event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (!has_devices) {
+        if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
+            event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+            if (CanToggleRadioSwitch()) {
+                FocusCustomTarget(KbFocusKind::HeaderToggle, 0, InlineActionKind::Properties, true);
+            } else if (is_widget_usable(back_btn_)) {
+                back_btn_->RequestFocus(true);
+            }
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+        const BluetoothDeviceEntry& dev = snapshot_.devices[kb_focus_index_];
+        const bool expanded =
+            dev.is_paired &&
+            (dev.is_connected || (!selected_device_id_.empty() && dev.id == selected_device_id_));
+        if (expanded && !IsDeviceInteractionBusy()) {
+            std::vector<InlineActionKind> acts;
+            acts.push_back(InlineActionKind::Properties);
+            if (dev.is_connected || dev.CanManualConnect()) {
+                acts.push_back(InlineActionKind::Primary);
+            }
+            acts.push_back(InlineActionKind::Unpair);
+
+            if (kb_focus_kind_ == KbFocusKind::DeviceRow) {
+                if (event.virtual_key == VK_RIGHT) {
+                    FocusCustomTarget(KbFocusKind::InlineAction, kb_focus_index_, acts.front(), true);
+                }
+            } else if (kb_focus_kind_ == KbFocusKind::InlineAction) {
+                size_t pos = 0;
+                for (size_t i = 0; i < acts.size(); ++i) {
+                    if (acts[i] == kb_focus_action_) {
+                        pos = i;
+                        break;
+                    }
+                }
+                if (event.virtual_key == VK_RIGHT && pos + 1 < acts.size()) {
+                    FocusCustomTarget(KbFocusKind::InlineAction, kb_focus_index_, acts[pos + 1], true);
+                } else if (event.virtual_key == VK_LEFT) {
+                    if (pos > 0) {
+                        FocusCustomTarget(KbFocusKind::InlineAction, kb_focus_index_, acts[pos - 1], true);
+                    } else {
+                        FocusCustomTarget(KbFocusKind::DeviceRow, kb_focus_index_, InlineActionKind::Properties, true);
+                    }
+                }
             }
         }
-        if (row_top + row_h > vp.bottom) {
-            scroll_offset_y_ = std::clamp(scroll_offset_y_ + (row_top + row_h - vp.bottom), 0.0f, GetMaxScrollY());
-            smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
-        } else if (row_top < vp.top) {
-            scroll_offset_y_ = std::clamp(scroll_offset_y_ - (vp.top - row_top), 0.0f, GetMaxScrollY());
-            smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
-        }
-        Invalidate();
         event.handled = true;
         return;
     }
 
-    if ((event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) &&
-        hovered_index_.has_value() && *hovered_index_ < count) {
-        const BluetoothDeviceEntry& dev = snapshot_.devices[*hovered_index_];
-        confirming_unpair_id_.clear();
-        const bool busy = IsDeviceInteractionBusy();
-        if (!dev.is_paired) {
-            if (!busy && ctx_.bluetoothService != nullptr) {
-                selected_device_id_.clear();
-                ctx_.bluetoothService->PairDeviceAsync(dev.id);
+    if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
+        event.virtual_key == VK_HOME || event.virtual_key == VK_END ||
+        event.virtual_key == VK_PRIOR || event.virtual_key == VK_NEXT) {
+        const bool was_custom_row =
+            (cur_focus == this && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard() &&
+             (kb_focus_kind_ == KbFocusKind::DeviceRow || kb_focus_kind_ == KbFocusKind::InlineAction));
+        size_t next = kb_focus_index_;
+        if (event.virtual_key == VK_HOME) {
+            next = 0;
+        } else if (event.virtual_key == VK_END) {
+            next = count - 1;
+        } else if (event.virtual_key == VK_PRIOR) {
+            next = (kb_focus_index_ > 5) ? (kb_focus_index_ - 5) : 0;
+        } else if (event.virtual_key == VK_NEXT) {
+            next = (std::min)(count - 1, kb_focus_index_ + 5);
+        } else if (event.virtual_key == VK_UP) {
+            if (!was_custom_row) {
+                next = count - 1;
+            } else if (kb_focus_index_ == 0) {
+                if (CanToggleRadioSwitch()) {
+                    FocusCustomTarget(KbFocusKind::HeaderToggle, 0, InlineActionKind::Properties, true);
+                } else if (is_widget_usable(back_btn_)) {
+                    back_btn_->RequestFocus(true);
+                }
+                event.handled = true;
+                return;
+            } else {
+                next = kb_focus_index_ - 1;
             }
-        } else if (dev.is_connected) {
-            if (!busy && ctx_.bluetoothService != nullptr) {
-                ctx_.bluetoothService->DisconnectDeviceAsync(dev.id);
+        } else { // VK_DOWN
+            if (!was_custom_row) {
+                next = 0;
+            } else if (kb_focus_index_ + 1 >= count) {
+                if (is_widget_usable(file_transfer_btn_)) {
+                    file_transfer_btn_->RequestFocus(true);
+                } else if (is_widget_usable(hardware_devices_btn_)) {
+                    hardware_devices_btn_->RequestFocus(true);
+                }
+                event.handled = true;
+                return;
+            } else {
+                next = kb_focus_index_ + 1;
             }
-        } else if (selected_device_id_ == dev.id) {
-            if (!busy && ctx_.bluetoothService != nullptr) {
-                ctx_.bluetoothService->ConnectDeviceAsync(dev.id);
-            }
-        } else {
-            selected_device_id_ = dev.id;
-            const float max_scroll = GetMaxScrollY();
-            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
-            smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
-            EnsureExpandedRowVisible();
         }
-        Invalidate();
+        FocusCustomTarget(KbFocusKind::DeviceRow, next, InlineActionKind::Properties, true);
         event.handled = true;
+        return;
+    }
+
+    const bool shift_held = HasKeyModifier(event.modifiers, KeyModifiers::Shift);
+    if ((event.virtual_key == VK_APPS || (event.virtual_key == VK_F10 && shift_held)) &&
+        cur_focus == this &&
+        (kb_focus_kind_ == KbFocusKind::DeviceRow || kb_focus_kind_ == KbFocusKind::InlineAction) &&
+        kb_focus_index_ < count) {
+        if (auto* host = GetHost()) host->SetFocusFromKeyboard(true);
+        const BluetoothDeviceEntry& dev = snapshot_.devices[kb_focus_index_];
+        if (dev.is_paired) {
+            ShowPairedDeviceContextMenu(dev.id);
+        }
+        event.handled = true;
+        return;
+    }
+
+    if ((event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) && cur_focus == this) {
+        if (auto* host = GetHost()) host->SetFocusFromKeyboard(true);
+        if (kb_focus_kind_ == KbFocusKind::InlineAction && kb_focus_index_ < count) {
+            ExecuteInlineAction(kb_focus_index_, kb_focus_action_);
+            event.handled = true;
+            return;
+        }
+        if (kb_focus_kind_ == KbFocusKind::DeviceRow && kb_focus_index_ < count) {
+            const BluetoothDeviceEntry& dev = snapshot_.devices[kb_focus_index_];
+            confirming_unpair_id_.clear();
+            const bool busy = IsDeviceInteractionBusy();
+            if (!dev.is_paired) {
+                if (!busy && ctx_.bluetoothService != nullptr) {
+                    selected_device_id_.clear();
+                    ctx_.bluetoothService->PairDeviceAsync(dev.id);
+                }
+            } else if (dev.is_connected) {
+                if (!busy && ctx_.bluetoothService != nullptr) {
+                    ctx_.bluetoothService->DisconnectDeviceAsync(dev.id);
+                }
+            } else if (selected_device_id_ == dev.id) {
+                if (!busy && dev.CanManualConnect() && ctx_.bluetoothService != nullptr) {
+                    ctx_.bluetoothService->ConnectDeviceAsync(dev.id);
+                } else {
+                    selected_device_id_.clear();
+                }
+            } else {
+                selected_device_id_ = dev.id;
+                const float max_scroll = GetMaxScrollY();
+                scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+                smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
+                EnsureExpandedRowVisible();
+            }
+            Invalidate();
+            event.handled = true;
+        }
     }
 }
 

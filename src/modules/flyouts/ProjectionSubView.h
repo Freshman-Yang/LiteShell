@@ -37,6 +37,7 @@ public:
 
     void Initialize(const ShellHostContext& ctx);
     void OnSubViewShown() noexcept;
+    void OnSubViewHidden() noexcept;
     void RefreshCurrentTopology() noexcept;
     bool ApplyTopologyMode(ProjectionTopologyMode mode) noexcept;
 
@@ -62,13 +63,19 @@ public:
     void OnMouseLeave(MouseEvent& event) override;
     void OnMouseDown(MouseEvent& event) override;
     void OnMouseUp(MouseEvent& event) override;
+    void OnMouseCaptureLost() override;
     void OnMouseWheel(MouseEvent& event) override;
     void OnKeyDown(KeyEvent& event) override;
+    void OnFocusGained() override;
+    void OnFocusLost() override;
 
 private:
     [[nodiscard]] RectF GetListViewportRectLocal() const noexcept;
     [[nodiscard]] float GetMaxScrollY() const noexcept;
     [[nodiscard]] std::optional<size_t> HitTestOptionRow(PointF local_pt) const noexcept;
+    [[nodiscard]] bool IsKbFocusRingVisible() const noexcept;
+    void ScrollOptionIntoView(size_t idx);
+    void FocusOption(size_t idx, bool from_kb = true);
 
     ShellHostContext ctx_{};
     ProjectionTopologyMode active_mode_ = ProjectionTopologyMode::Internal;
@@ -76,6 +83,7 @@ private:
 
     std::optional<size_t> hovered_index_;
     std::optional<size_t> pressed_index_;
+    size_t kb_focus_index_ = 0;
     ui::SmoothScrollController smooth_scroll_;
     float scroll_offset_y_ = 0.0f;
 

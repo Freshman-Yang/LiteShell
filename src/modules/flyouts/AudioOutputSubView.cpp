@@ -1350,6 +1350,10 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
             if (dev.is_default) {
                 qs_style::PaintRowAccentIndicator(ctx.dc, ctx.brushes, row_rc, op);
             }
+            if (IsKbFocusRingVisible() && kb_focus_hit_.has_value() &&
+                kb_focus_hit_->kind == ViewportHitKind::OutputDeviceRow && kb_focus_hit_->index == i) {
+                qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
+            }
 
             const RectF icon_rc = RectF::FromXYWH(row_rc.left + 10.0f, row_rc.top, 22.0f, row_rc.Height());
             ID2D1SolidColorBrush* icon_br = (dev.is_default && accent_brush != nullptr)
@@ -1424,6 +1428,10 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
                 ctx.dc, ctx.brushes, row_rc, dev.is_default, is_hovered, is_pressed, op, 6.0f);
             if (dev.is_default) {
                 qs_style::PaintRowAccentIndicator(ctx.dc, ctx.brushes, row_rc, op);
+            }
+            if (IsKbFocusRingVisible() && kb_focus_hit_.has_value() &&
+                kb_focus_hit_->kind == ViewportHitKind::CaptureDeviceRow && kb_focus_hit_->index == i) {
+                qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
             }
 
             const RectF icon_rc = RectF::FromXYWH(row_rc.left + 10.0f, row_rc.top, 22.0f, row_rc.Height());
@@ -1601,6 +1609,10 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
                     chev_fg,
                     10.5f);
             }
+            if (IsKbFocusRingVisible() && kb_focus_hit_.has_value() &&
+                kb_focus_hit_->kind == ViewportHitKind::AppExpandToggle && kb_focus_hit_->index == i) {
+                qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, chev_rc, 5.0f, op);
+            }
         }
 
         // Expanded per-app Output & Input frameless device routing rows
@@ -1632,6 +1644,10 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
 
                 qs_style::PaintFramelessRowBackground(
                     ctx.dc, ctx.brushes, row_rc, false, row_hovered, row_pressed, op, 6.0f);
+                if (IsKbFocusRingVisible() && kb_focus_hit_.has_value() &&
+                    kb_focus_hit_->kind == row_kind && kb_focus_hit_->index == i) {
+                    qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
+                }
 
                 const bool has_custom_binding = !dev_id.empty();
                 const RectF glyph_rc = RectF::FromXYWH(row_rc.left + 4.0f, row_rc.top, 16.0f, row_rc.Height());
@@ -2158,6 +2174,99 @@ void AudioOutputSubView::OnMouseWheel(MouseEvent& event) {
     }
 }
 
+void AudioOutputSubView::OnFocusGained() {
+    EnsureValidKbFocus();
+    Invalidate();
+}
+
+void AudioOutputSubView::OnFocusLost() {
+    Invalidate();
+}
+
+bool AudioOutputSubView::IsKbFocusRingVisible() const noexcept {
+    return IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard();
+}
+
+bool AudioOutputSubView::IsViewportHitValid(ViewportHit hit) const noexcept {
+    switch (hit.kind) {
+        case ViewportHitKind::OutputDeviceRow:
+            return hit.index < devices_.size();
+        case ViewportHitKind::CaptureDeviceRow:
+            return ShouldShowCaptureSection() && hit.index < capture_devices_.size();
+        case ViewportHitKind::AppExpandToggle:
+            return hit.index < app_sessions_.size() && !app_sessions_[hit.index].is_system_sounds;
+        case ViewportHitKind::AppOutputDevicePill:
+        case ViewportHitKind::AppInputDevicePill:
+            return hit.index < app_sessions_.size() && IsSessionExpanded(app_sessions_[hit.index]);
+        default:
+            return false;
+    }
+}
+
+void AudioOutputSubView::ScrollContentBandIntoView(float content_top, float content_h) {
+    const float vp_h = GetViewportHeightDip();
+    if (vp_h <= 1.0f) {
+        return;
+    }
+    const float top_in_vp = content_top - scroll_offset_y_;
+    const float bottom_in_vp = top_in_vp + content_h;
+    float target = scroll_offset_y_;
+    if (bottom_in_vp > vp_h - 4.0f) {
+        target = scroll_offset_y_ + (bottom_in_vp - (vp_h - 4.0f));
+    } else if (top_in_vp < 4.0f) {
+        target = scroll_offset_y_ - (4.0f - top_in_vp);
+    }
+    const float clamped = std::clamp(target, 0.0f, GetMaxScrollY());
+    if (std::abs(clamped - scroll_offset_y_) > 0.25f) {
+        scroll_offset_y_ = clamped;
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+    }
+    LayoutSessionSliders();
+}
+
+void AudioOutputSubView::EnsureValidKbFocus() noexcept {
+    if (kb_focus_hit_.has_value() && IsViewportHitValid(*kb_focus_hit_)) {
+        return;
+    }
+    if (!devices_.empty()) {
+        size_t def_idx = 0;
+        for (size_t i = 0; i < devices_.size(); ++i) {
+            if (devices_[i].is_default) {
+                def_idx = i;
+                break;
+            }
+        }
+        kb_focus_hit_ = ViewportHit{ViewportHitKind::OutputDeviceRow, def_idx};
+        return;
+    }
+    if (ShouldShowCaptureSection() && !capture_devices_.empty()) {
+        size_t def_idx = 0;
+        for (size_t i = 0; i < capture_devices_.size(); ++i) {
+            if (capture_devices_[i].is_default) {
+                def_idx = i;
+                break;
+            }
+        }
+        kb_focus_hit_ = ViewportHit{ViewportHitKind::CaptureDeviceRow, def_idx};
+        return;
+    }
+    kb_focus_hit_.reset();
+}
+
+void AudioOutputSubView::FocusViewportHit(ViewportHit hit, bool from_kb) {
+    if (!IsViewportHitValid(hit)) {
+        return;
+    }
+    kb_focus_hit_ = hit;
+    if (hit.kind == ViewportHitKind::OutputDeviceRow || hit.kind == ViewportHitKind::CaptureDeviceRow) {
+        EnsureDeviceRowVisible(hit);
+    } else {
+        EnsureAppCardVisible(hit.index);
+    }
+    RequestFocus(from_kb);
+    Invalidate();
+}
+
 void AudioOutputSubView::OnKeyDown(KeyEvent& event) {
     if (event.virtual_key == VK_ESCAPE || event.virtual_key == VK_BACK) {
         if (on_back_requested_) {
@@ -2167,67 +2276,236 @@ void AudioOutputSubView::OnKeyDown(KeyEvent& event) {
         return;
     }
 
+    Widget* cur_focus = (GetHost() != nullptr) ? GetHost()->GetFocusedWidget() : nullptr;
+    const SectionMetrics m = ComputeSectionMetrics();
     const size_t output_count = devices_.size();
-    const size_t capture_count = ShouldShowCaptureSection() ? capture_devices_.size() : 0;
-    const size_t total_count = output_count + capture_count;
-    if (total_count == 0) {
-        return;
-    }
+    const size_t capture_count = m.show_capture_section ? capture_devices_.size() : 0;
 
-    auto index_to_hit = [&](size_t flat_idx) -> ViewportHit {
-        if (flat_idx < output_count) {
-            return ViewportHit{ViewportHitKind::OutputDeviceRow, flat_idx};
+    if (event.virtual_key == VK_TAB) {
+        struct Stop {
+            Widget* widget{nullptr};
+            std::optional<ViewportHit> hit{};
+            bool has_band{false};
+            float band_y{0.0f};
+            float band_h{0.0f};
+        };
+        std::vector<Stop> stops;
+        if (back_btn_ && back_btn_->IsVisible() && back_btn_->IsEnabled()) {
+            stops.push_back({back_btn_.get()});
         }
-        return ViewportHit{ViewportHitKind::CaptureDeviceRow, flat_idx - output_count};
-    };
-
-    if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
-        size_t cur = 0;
-        if (hovered_hit_.has_value()) {
-            if (hovered_hit_->kind == ViewportHitKind::OutputDeviceRow && hovered_hit_->index < output_count) {
-                cur = hovered_hit_->index;
-            } else if (hovered_hit_->kind == ViewportHitKind::CaptureDeviceRow && hovered_hit_->index < capture_count) {
-                cur = output_count + hovered_hit_->index;
+        if (refresh_btn_ && refresh_btn_->IsVisible() && refresh_btn_->IsEnabled()) {
+            stops.push_back({refresh_btn_.get()});
+        }
+        if (output_count > 0) {
+            size_t out_idx = 0;
+            if (kb_focus_hit_.has_value() &&
+                kb_focus_hit_->kind == ViewportHitKind::OutputDeviceRow &&
+                kb_focus_hit_->index < output_count) {
+                out_idx = kb_focus_hit_->index;
+            } else {
+                for (size_t i = 0; i < output_count; ++i) {
+                    if (devices_[i].is_default) { out_idx = i; break; }
+                }
             }
-        } else {
-            bool found_default = false;
-            for (size_t i = 0; i < output_count; ++i) {
-                if (devices_[i].is_default) {
-                    cur = i;
-                    found_default = true;
+            stops.push_back({nullptr, ViewportHit{ViewportHitKind::OutputDeviceRow, out_idx}});
+        }
+        if (m.show_output_slider && output_volume_slider_ && output_volume_slider_->IsEnabled()) {
+            stops.push_back({output_volume_slider_.get(), std::nullopt, true, m.output_slider_row_y, kAppSliderHeightDip});
+        }
+        if (capture_count > 0) {
+            size_t cap_idx = 0;
+            if (kb_focus_hit_.has_value() &&
+                kb_focus_hit_->kind == ViewportHitKind::CaptureDeviceRow &&
+                kb_focus_hit_->index < capture_count) {
+                cap_idx = kb_focus_hit_->index;
+            } else {
+                for (size_t i = 0; i < capture_count; ++i) {
+                    if (capture_devices_[i].is_default) { cap_idx = i; break; }
+                }
+            }
+            stops.push_back({nullptr, ViewportHit{ViewportHitKind::CaptureDeviceRow, cap_idx}});
+        }
+        if (m.show_capture_section && m.show_mic_slider && mic_volume_slider_ && mic_volume_slider_->IsEnabled()) {
+            stops.push_back({mic_volume_slider_.get(), std::nullopt, true, m.mic_slider_row_y, kAppSliderHeightDip});
+        }
+        if (reset_apps_btn_ && reset_apps_btn_->IsEnabled()) {
+            stops.push_back({reset_apps_btn_.get(), std::nullopt, true, m.apps_caption_y, kSectionCaptionHeightDip});
+        }
+        float app_y = m.apps_list_y;
+        for (size_t i = 0; i < app_sessions_.size(); ++i) {
+            const auto& sess = app_sessions_[i];
+            const float card_h = GetAppCardHeight(sess);
+            if (!sess.is_system_sounds) {
+                stops.push_back({nullptr, ViewportHit{ViewportHitKind::AppExpandToggle, i}});
+            }
+            auto it = session_sliders_.find(sess.session_id);
+            if (it != session_sliders_.end() && it->second && it->second->IsEnabled()) {
+                stops.push_back({it->second.get(), std::nullopt, true, app_y, card_h});
+            }
+            if (IsSessionExpanded(sess)) {
+                stops.push_back({nullptr, ViewportHit{ViewportHitKind::AppOutputDevicePill, i}});
+                stops.push_back({nullptr, ViewportHit{ViewportHitKind::AppInputDevicePill, i}});
+            }
+            app_y += card_h + kAppCardGapDip;
+        }
+
+        if (!stops.empty()) {
+            const bool forward = !HasKeyModifier(event.modifiers, KeyModifiers::Shift);
+            size_t next_pos = forward ? 0 : (stops.size() - 1);
+            for (size_t i = 0; i < stops.size(); ++i) {
+                const bool match = (stops[i].widget != nullptr)
+                    ? (cur_focus == stops[i].widget)
+                    : (cur_focus == this && kb_focus_hit_.has_value() && stops[i].hit.has_value() &&
+                       kb_focus_hit_->kind == stops[i].hit->kind &&
+                       (kb_focus_hit_->kind == ViewportHitKind::OutputDeviceRow ||
+                        kb_focus_hit_->kind == ViewportHitKind::CaptureDeviceRow ||
+                        kb_focus_hit_->index == stops[i].hit->index));
+                if (match) {
+                    next_pos = forward ? ((i + 1) % stops.size()) : ((i + stops.size() - 1) % stops.size());
                     break;
                 }
             }
-            if (!found_default) {
-                for (size_t i = 0; i < capture_count; ++i) {
-                    if (capture_devices_[i].is_default) {
-                        cur = output_count + i;
-                        break;
-                    }
+            const Stop& dst = stops[next_pos];
+            if (dst.widget != nullptr) {
+                if (dst.has_band) {
+                    ScrollContentBandIntoView(dst.band_y, dst.band_h);
                 }
+                dst.widget->RequestFocus(true);
+            } else if (dst.hit.has_value()) {
+                FocusViewportHit(*dst.hit, true);
             }
         }
-        const size_t next = (event.virtual_key == VK_UP)
-            ? ((cur + total_count - 1) % total_count)
-            : ((cur + 1) % total_count);
-        const ViewportHit next_hit = index_to_hit(next);
-        hovered_hit_ = next_hit;
-        EnsureDeviceRowVisible(next_hit);
-        Invalidate();
         event.handled = true;
         return;
     }
 
-    if (event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) {
-        if (hovered_hit_.has_value()) {
-            const bool valid =
-                (hovered_hit_->kind == ViewportHitKind::OutputDeviceRow && hovered_hit_->index < output_count) ||
-                (hovered_hit_->kind == ViewportHitKind::CaptureDeviceRow && hovered_hit_->index < capture_count);
-            if (valid) {
-                HandleViewportHitClicked(*hovered_hit_);
-                event.handled = true;
+    // Header / reset button arrow handoff: transfer real focus cleanly!
+    if (cur_focus == back_btn_.get() || cur_focus == refresh_btn_.get() || cur_focus == reset_apps_btn_.get()) {
+        if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+            if (cur_focus == back_btn_.get() && refresh_btn_ && refresh_btn_->IsVisible() && refresh_btn_->IsEnabled()) {
+                refresh_btn_->RequestFocus(true);
+            } else if (cur_focus == refresh_btn_.get() && back_btn_ && back_btn_->IsVisible() && back_btn_->IsEnabled()) {
+                back_btn_->RequestFocus(true);
+            }
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_DOWN) {
+            if (cur_focus == reset_apps_btn_.get()) {
+                if (!app_sessions_.empty()) {
+                    if (!app_sessions_[0].is_system_sounds) {
+                        FocusViewportHit(ViewportHit{ViewportHitKind::AppExpandToggle, 0}, true);
+                    } else if (auto it = session_sliders_.find(app_sessions_[0].session_id);
+                               it != session_sliders_.end() && it->second) {
+                        ScrollContentBandIntoView(m.apps_list_y, GetAppCardHeight(app_sessions_[0]));
+                        it->second->RequestFocus(true);
+                    }
+                }
+            } else if (output_count > 0) {
+                FocusViewportHit(ViewportHit{ViewportHitKind::OutputDeviceRow, 0}, true);
+            } else if (capture_count > 0) {
+                FocusViewportHit(ViewportHit{ViewportHitKind::CaptureDeviceRow, 0}, true);
+            }
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_UP) {
+            if (cur_focus == reset_apps_btn_.get()) {
+                if (m.show_capture_section && m.show_mic_slider && mic_volume_slider_) {
+                    ScrollContentBandIntoView(m.mic_slider_row_y, kAppSliderHeightDip);
+                    mic_volume_slider_->RequestFocus(true);
+                } else if (capture_count > 0) {
+                    FocusViewportHit(ViewportHit{ViewportHitKind::CaptureDeviceRow, capture_count - 1}, true);
+                } else if (output_count > 0) {
+                    FocusViewportHit(ViewportHit{ViewportHitKind::OutputDeviceRow, output_count - 1}, true);
+                }
+            }
+            event.handled = true;
+            return;
+        }
+        return;
+    }
+
+    // Do not intercept keys meant for focused sliders!
+    if (cur_focus != nullptr && cur_focus != this) {
+        return;
+    }
+
+    // Build flat custom navigable list for Up/Down/Home/End inside AudioOutputSubView
+    std::vector<ViewportHit> nav_hits;
+    for (size_t i = 0; i < output_count; ++i) {
+        nav_hits.push_back({ViewportHitKind::OutputDeviceRow, i});
+    }
+    for (size_t i = 0; i < capture_count; ++i) {
+        nav_hits.push_back({ViewportHitKind::CaptureDeviceRow, i});
+    }
+    for (size_t i = 0; i < app_sessions_.size(); ++i) {
+        if (!app_sessions_[i].is_system_sounds) {
+            nav_hits.push_back({ViewportHitKind::AppExpandToggle, i});
+        }
+        if (IsSessionExpanded(app_sessions_[i])) {
+            nav_hits.push_back({ViewportHitKind::AppOutputDevicePill, i});
+            nav_hits.push_back({ViewportHitKind::AppInputDevicePill, i});
+        }
+    }
+    if (nav_hits.empty()) {
+        return;
+    }
+
+    if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
+        event.virtual_key == VK_HOME || event.virtual_key == VK_END ||
+        event.virtual_key == VK_PRIOR || event.virtual_key == VK_NEXT) {
+        const bool had_kb = (cur_focus == this && GetHost() != nullptr &&
+                             GetHost()->IsFocusFromKeyboard() && kb_focus_hit_.has_value());
+        size_t cur_pos = 0;
+        bool found = false;
+        if (kb_focus_hit_.has_value()) {
+            for (size_t i = 0; i < nav_hits.size(); ++i) {
+                if (nav_hits[i] == *kb_focus_hit_) {
+                    cur_pos = i;
+                    found = true;
+                    break;
+                }
             }
         }
+        size_t next_pos = 0;
+        if (event.virtual_key == VK_HOME) {
+            next_pos = 0;
+        } else if (event.virtual_key == VK_END) {
+            next_pos = nav_hits.size() - 1;
+        } else if (event.virtual_key == VK_PRIOR) {
+            next_pos = (found && cur_pos > 4) ? (cur_pos - 4) : 0;
+        } else if (event.virtual_key == VK_NEXT) {
+            next_pos = found ? (std::min)(nav_hits.size() - 1, cur_pos + 4) : 0;
+        } else if (event.virtual_key == VK_UP) {
+            if (!had_kb || !found) {
+                next_pos = nav_hits.size() - 1;
+            } else if (cur_pos == 0) {
+                if (back_btn_ && back_btn_->IsVisible() && back_btn_->IsEnabled()) {
+                    back_btn_->RequestFocus(true);
+                }
+                event.handled = true;
+                return;
+            } else {
+                next_pos = cur_pos - 1;
+            }
+        } else { // VK_DOWN
+            if (!had_kb || !found) {
+                next_pos = 0;
+            } else {
+                next_pos = (std::min)(nav_hits.size() - 1, cur_pos + 1);
+            }
+        }
+        FocusViewportHit(nav_hits[next_pos], true);
+        event.handled = true;
+        return;
+    }
+
+    if ((event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) &&
+        cur_focus == this && kb_focus_hit_.has_value() && IsViewportHitValid(*kb_focus_hit_)) {
+        if (auto* host = GetHost()) host->SetFocusFromKeyboard(true);
+        HandleViewportHitClicked(*kb_focus_hit_);
+        event.handled = true;
     }
 }
 

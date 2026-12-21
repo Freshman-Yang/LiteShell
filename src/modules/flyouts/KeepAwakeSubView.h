@@ -11,10 +11,10 @@ namespace liteshell::modules {
 
 // ============================================================================
 // Inline "<- 保持唤醒" Sub-View inside Quick Settings (Apple Bento Fill-First)
-// - Header (48 DIP): Back button + Title
-// - Keep Screen On Bento Card (50 DIP, radius 12 DIP): Monitor icon + Pill Toggle
-// - Mode List: 5 compact 42 DIP Bento radio rows (radius 10 DIP) with live
-//   remaining time badge on active Interval mode and trailing CheckMark
+// - Header (48 DIP): Back button + Title + Master Pill Toggle
+// - Mode List: 4 compact 42 DIP frameless radio rows with live remaining time
+//   badge on active Interval mode and trailing CheckMark
+// - Keep Screen On Row (44 DIP): Monochrome Icon + Label + Pill Toggle
 // ============================================================================
 
 class KeepAwakeSubView : public Widget {
@@ -24,16 +24,17 @@ public:
     inline static constexpr float kHeaderHeightDip = 48.0f;
     inline static constexpr float kHorizontalPaddingDip = 16.0f;
     inline static constexpr float kBodyTopGapDip = 10.0f;
-    inline static constexpr float kScreenCardHeightDip = 50.0f;
     inline static constexpr float kSectionGapDip = 10.0f;
     inline static constexpr float kModeRowHeightDip = 42.0f;
     inline static constexpr float kModeRowGapDip = 6.0f;
+    inline static constexpr float kScreenRowHeightDip = 44.0f;
 
     KeepAwakeSubView();
     ~KeepAwakeSubView() override = default;
 
     void Initialize(const ShellHostContext& ctx);
     void OnSubViewShown();
+    void OnSubViewHidden();
     void OnKeepAwakeStateChanged(const KeepAwakeSnapshot& snapshot);
 
     void SetOnBackRequested(SimpleCallback cb) {
@@ -51,34 +52,43 @@ public:
     void OnMouseCaptureLost() override;
     void OnMouseWheel(MouseEvent& event) override;
     void OnKeyDown(KeyEvent& event) override;
+    void OnFocusGained() override;
+    void OnFocusLost() override;
 
 private:
     enum class HitZone : uint8_t {
         None = 0,
-        KeepScreenOnCard,
+        HeaderToggleSwitch,
+        KeepScreenOnSwitch,
         ModeRow0,
         ModeRow1,
         ModeRow2,
         ModeRow3,
-        ModeRow4,
     };
 
+    [[nodiscard]] RectF GetHeaderToggleSwitchRectLocal() const noexcept;
     [[nodiscard]] RectF GetBodyViewportRectLocal() const noexcept;
     [[nodiscard]] float GetMaxScrollY() const noexcept;
-    [[nodiscard]] RectF GetScreenToggleCardRectLocal() const noexcept;
     [[nodiscard]] RectF GetModeRowRectLocal(size_t index) const noexcept;
+    [[nodiscard]] RectF GetScreenToggleRowRectLocal() const noexcept;
+    [[nodiscard]] RectF GetScreenToggleSwitchRectLocal() const noexcept;
     [[nodiscard]] HitZone HitTestLocal(PointF local_pt) const noexcept;
     [[nodiscard]] bool IsModeRowActive(size_t index) const noexcept;
-    [[nodiscard]] size_t GetActiveModeRowIndex() const noexcept;
+    [[nodiscard]] std::optional<size_t> GetActiveModeRowIndex() const noexcept;
 
+    void ToggleMaster();
     void ToggleKeepScreenOn();
     void ApplyModeRow(size_t index);
+    [[nodiscard]] bool IsKbFocusRingVisible() const noexcept;
+    void ScrollZoneIntoView(HitZone zone);
+    void FocusZone(HitZone zone, bool from_kb = true);
 
     ShellHostContext ctx_{};
     KeepAwakeSnapshot snapshot_{};
 
     HitZone hovered_zone_ = HitZone::None;
     HitZone pressed_zone_ = HitZone::None;
+    HitZone kb_focus_zone_ = HitZone::HeaderToggleSwitch;
     ui::SmoothScrollController smooth_scroll_;
     float scroll_offset_y_ = 0.0f;
 

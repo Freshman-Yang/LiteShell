@@ -130,7 +130,7 @@ WifiSubView::WifiSubView() {
             return;
         }
         if (password_edit_ && password_edit_->IsVisible() && password_edit_->IsEnabled()) {
-            password_edit_->RequestFocus();
+            password_edit_->RequestFocus(true);
         } else {
             SubmitConnectForSelected();
         }
@@ -138,7 +138,7 @@ WifiSubView::WifiSubView() {
     secondary_edit_->SetOnCancel([this](InlineEditBox*) {
         CollapseSelection();
         if (IsEffectivelyVisible()) {
-            RequestFocus();
+            RequestFocus(true);
         }
     });
 
@@ -168,7 +168,7 @@ WifiSubView::WifiSubView() {
     password_edit_->SetOnCancel([this](InlineEditBox*) {
         CollapseSelection();
         if (IsEffectivelyVisible()) {
-            RequestFocus();
+            RequestFocus(true);
         }
     });
 
@@ -191,9 +191,10 @@ WifiSubView::WifiSubView() {
     cancel_btn_->SetCornerRadius(6.0f);
     cancel_btn_->SetVisible(false);
     cancel_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
+        const bool preserve_kb = (GetHost() != nullptr) && GetHost()->IsFocusFromKeyboard();
         CollapseSelection();
         if (IsEffectivelyVisible()) {
-            RequestFocus();
+            RequestFocus(preserve_kb);
         }
     });
 
@@ -360,8 +361,13 @@ void WifiSubView::SwitchViewMode(ViewMode mode, bool restore_focus) {
     UpdateModeChrome();
     ArrangeHeaderAndFooter();
     ArrangeInlineControls();
+    kb_focus_kind_ = (view_mode_ == ViewMode::KnownNetworks)
+        ? KbFocusKind::KnownRow
+        : ((view_mode_ == ViewMode::ConnectionDetails) ? KbFocusKind::DetailRow : KbFocusKind::NetworkRow);
+    kb_focus_index_ = 0;
     if (restore_focus && IsEffectivelyVisible()) {
-        RequestFocus();
+        const bool preserve_kb = (GetHost() != nullptr) && GetHost()->IsFocusFromKeyboard();
+        RequestFocus(preserve_kb);
     }
     Invalidate();
 }
@@ -2045,6 +2051,10 @@ void WifiSubView::OnPaint(const PaintContext& ctx) {
         qs_style::DrawToggleSwitch(
             ctx.dc, ctx.brushes, sw_rc, snapshot_.wlan_enabled, snapshot_.wlan_supported,
             is_dark_theme, switch_hovered_, switch_pressed_, op);
+        if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::HeaderToggle && snapshot_.wlan_supported) {
+            qs_style::DrawKeyboardFocusRing(
+                ctx.dc, ctx.brushes, sw_rc.Inflate(3.0f, 3.0f), sw_rc.Height() * 0.5f + 3.0f, op);
+        }
     }
 
     // Header & Footer 1px Dividers
@@ -2183,6 +2193,9 @@ void WifiSubView::PaintNetworkListBody(const PaintContext& ctx, const RectF& vp)
                 ctx.dc->FillRoundedRectangle(row_rr, hv_br);
             }
         }
+        if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::NetworkRow && kb_focus_index_ == i) {
+            qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
+        }
 
         // Left Accent indicator pill for connected network
         if (entry.is_connected && accent_brush != nullptr) {
@@ -2289,6 +2302,9 @@ void WifiSubView::PaintNetworkListBody(const PaintContext& ctx, const RectF& vp)
         if (const auto cb_rc = GetAutoConnectCheckboxRectForRow(entry, row_rc)) {
             PaintAutoConnectCheckbox(
                 ctx, *cb_rc, auto_connect_checked_, auto_connect_hovered_, auto_connect_pressed_, false, op);
+            if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::AutoConnectCheckbox) {
+                qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, cb_rc->Inflate(2.0f, 1.0f), 4.0f, op);
+            }
         }
     }
 
@@ -2318,6 +2334,9 @@ void WifiSubView::PaintNetworkListBody(const PaintContext& ctx, const RectF& vp)
                 if (auto* hv_br = mod_brush(ThemeBrushRole::HoverOverlay)) {
                     ctx.dc->FillRoundedRectangle(row_rr, hv_br);
                 }
+            }
+            if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::NetworkRow && kb_focus_index_ == hidden_idx) {
+                qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
             }
 
             const RectF icon_rc = RectF::FromXYWH(row_rc.left + 12.0f, row_rc.top + 12.0f, 28.0f, 32.0f);
@@ -2384,6 +2403,9 @@ void WifiSubView::PaintNetworkListBody(const PaintContext& ctx, const RectF& vp)
                 if (auto* pill_bd = mod_brush(ThemeBrushRole::BorderSubtle)) {
                     ctx.dc->DrawRoundedRectangle(pill_rr, pill_bd, 1.0f);
                 }
+                if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::HiddenSecurityPill) {
+                    qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, pill_rc, 6.0f, op);
+                }
                 if (text_primary != nullptr) {
                     if (auto val_l = ctx.brushes->CreateTextLayout(
                             ResolveHiddenSecurityLabel(hidden_security_),
@@ -2402,6 +2424,9 @@ void WifiSubView::PaintNetworkListBody(const PaintContext& ctx, const RectF& vp)
                 PaintAutoConnectCheckbox(
                     ctx, cb_rc, auto_connect_checked_, auto_connect_hovered_, auto_connect_pressed_,
                     is_hidden_connecting, op);
+                if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::AutoConnectCheckbox && !is_hidden_connecting) {
+                    qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, cb_rc.Inflate(2.0f, 1.0f), 4.0f, op);
+                }
 
                 // Validation / connection error message
                 const std::wstring err_msg = GetHiddenRowErrorMessage();
@@ -2505,6 +2530,9 @@ void WifiSubView::PaintKnownNetworksBody(const PaintContext& ctx, const RectF& v
                 ctx.dc->FillRoundedRectangle(row_rr, hv_br);
             }
         }
+        if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::KnownRow && kb_focus_index_ == i) {
+            qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
+        }
 
         const RectF icon_rc = RectF::FromXYWH(row_rc.left + 12.0f, row_rc.top + 12.0f, 28.0f, 32.0f);
         ID2D1SolidColorBrush* icon_br = (is_connected_profile && accent_brush != nullptr)
@@ -2568,6 +2596,10 @@ void WifiSubView::PaintKnownNetworksBody(const PaintContext& ctx, const RectF& v
                 !entry.is_group_policy && auto_connect_pressed_,
                 entry.is_group_policy,
                 op);
+            if (!entry.is_group_policy && IsKbFocusRingVisible() &&
+                kb_focus_kind_ == KbFocusKind::AutoConnectCheckbox) {
+                qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, cb_rc->Inflate(2.0f, 1.0f), 4.0f, op);
+            }
         }
     }
 
@@ -2761,6 +2793,9 @@ void WifiSubView::PaintConnectionDetailsBody(const PaintContext& ctx, const Rect
                 if (auto* pill_bd = mod_brush(ThemeBrushRole::BorderSubtle)) {
                     ctx.dc->DrawRoundedRectangle(pill_rr, pill_bd, 1.0f);
                 }
+                if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::DetailCategory) {
+                    qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, pill_rc, 6.0f, op);
+                }
 
                 const RectF shield_rc = RectF::FromXYWH(
                     pill_rc.left + 8.0f,
@@ -2858,6 +2893,9 @@ void WifiSubView::PaintConnectionDetailsBody(const PaintContext& ctx, const Rect
                 qs_style::DrawToggleSwitch(
                     ctx.dc, ctx.brushes, sw_rc, d.is_metered, true,
                     is_dark_theme, detail_metered_hovered_, detail_metered_pressed_, op);
+                if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::DetailMetered) {
+                    qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
+                }
             }
         }
     }
@@ -2917,6 +2955,9 @@ void WifiSubView::PaintConnectionDetailsBody(const PaintContext& ctx, const Rect
             if (auto* hv_br = mod_brush(ThemeBrushRole::HoverOverlay)) {
                 ctx.dc->FillRoundedRectangle(row_rr, hv_br);
             }
+        }
+        if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::DetailRow && kb_focus_index_ == i) {
+            qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
         }
 
         const float text_x = row_rc.left + 12.0f;
@@ -3561,15 +3602,292 @@ void WifiSubView::OnMouseCaptureLost() {
     }
 }
 
+void WifiSubView::OnFocusGained() {
+    EnsureValidKbFocus();
+    Invalidate();
+}
+
+void WifiSubView::OnFocusLost() {
+    Invalidate();
+}
+
+bool WifiSubView::IsKbFocusRingVisible() const noexcept {
+    return IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard();
+}
+
+void WifiSubView::ScrollRectIntoView(const RectF& rc) {
+    const RectF vp = GetListViewportRectLocal();
+    if (rc.bottom > vp.bottom) {
+        scroll_offset_y_ = std::clamp(scroll_offset_y_ + (rc.bottom - vp.bottom), 0.0f, GetMaxScrollY());
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+        ArrangeInlineControls();
+    } else if (rc.top < vp.top) {
+        scroll_offset_y_ = std::clamp(scroll_offset_y_ - (vp.top - rc.top), 0.0f, GetMaxScrollY());
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+        ArrangeInlineControls();
+    }
+}
+
+void WifiSubView::ScrollNetworkRowIntoView(size_t idx) {
+    if (idx < GetNetworkListRowCount()) {
+        ScrollRectIntoView(GetNetworkRowRectLocal(idx));
+    }
+}
+
+void WifiSubView::ScrollKnownRowIntoView(size_t idx) {
+    if (idx < snapshot_.saved_wifi_profiles.size()) {
+        ScrollRectIntoView(GetKnownProfileRowRectLocal(idx));
+    }
+}
+
+void WifiSubView::ScrollDetailRowIntoView(size_t idx) {
+    const RectF vp = GetListViewportRectLocal();
+    const float row_top =
+        vp.top + GetDetailRowsStartOffsetInContent() - scroll_offset_y_ +
+        static_cast<float>(idx) * (kDetailRowHeightDip + kDetailRowGapDip);
+    ScrollRectIntoView(RectF::FromXYWH(vp.left, row_top, vp.Width(), kDetailRowHeightDip));
+}
+
+void WifiSubView::EnsureValidKbFocus() noexcept {
+    if (view_mode_ == ViewMode::ConnectionDetails) {
+        const auto rows = BuildConnectionDetailRows();
+        if (kb_focus_kind_ == KbFocusKind::DetailCategory && GetDetailCategoryButtonRectLocal().has_value()) {
+            return;
+        }
+        if (kb_focus_kind_ == KbFocusKind::DetailMetered && GetDetailMeteredRowRectLocal().has_value()) {
+            return;
+        }
+        if (kb_focus_kind_ == KbFocusKind::DetailRow && !rows.empty()) {
+            if (kb_focus_index_ >= rows.size()) {
+                kb_focus_index_ = rows.size() - 1;
+            }
+            return;
+        }
+        if (GetDetailCategoryButtonRectLocal().has_value()) {
+            kb_focus_kind_ = KbFocusKind::DetailCategory;
+        } else if (GetDetailMeteredRowRectLocal().has_value()) {
+            kb_focus_kind_ = KbFocusKind::DetailMetered;
+        } else if (!rows.empty()) {
+            kb_focus_kind_ = KbFocusKind::DetailRow;
+            kb_focus_index_ = 0;
+        } else {
+            kb_focus_kind_ = KbFocusKind::None;
+        }
+        return;
+    }
+
+    if (view_mode_ == ViewMode::KnownNetworks) {
+        const size_t count = snapshot_.saved_wifi_profiles.size();
+        if (kb_focus_kind_ == KbFocusKind::AutoConnectCheckbox && GetActiveAutoConnectCheckboxRectLocal().has_value()) {
+            return;
+        }
+        if (count == 0) {
+            kb_focus_kind_ = KbFocusKind::None;
+            kb_focus_index_ = 0;
+            return;
+        }
+        kb_focus_kind_ = KbFocusKind::KnownRow;
+        if (kb_focus_index_ >= count) {
+            kb_focus_index_ = count - 1;
+        }
+        return;
+    }
+
+    // NetworkList
+    if (kb_focus_kind_ == KbFocusKind::HeaderToggle && snapshot_.wlan_supported) {
+        return;
+    }
+    if (kb_focus_kind_ == KbFocusKind::HiddenSecurityPill && GetActiveHiddenSecurityPillRectLocal().has_value()) {
+        return;
+    }
+    if (kb_focus_kind_ == KbFocusKind::AutoConnectCheckbox && GetActiveAutoConnectCheckboxRectLocal().has_value()) {
+        return;
+    }
+    const size_t count = HasHiddenNetworkRow() ? GetNetworkListRowCount() : 0;
+    if (kb_focus_kind_ == KbFocusKind::NetworkRow && count > 0) {
+        if (kb_focus_index_ >= count) {
+            kb_focus_index_ = count - 1;
+        }
+        return;
+    }
+    if (count > 0) {
+        kb_focus_kind_ = KbFocusKind::NetworkRow;
+        kb_focus_index_ = 0;
+    } else if (snapshot_.wlan_supported) {
+        kb_focus_kind_ = KbFocusKind::HeaderToggle;
+    } else {
+        kb_focus_kind_ = KbFocusKind::None;
+    }
+}
+
+void WifiSubView::FocusCustomTarget(KbFocusKind kind, size_t idx, bool from_kb) {
+    kb_focus_kind_ = kind;
+    kb_focus_index_ = idx;
+    EnsureValidKbFocus();
+    RequestFocus(from_kb);
+    switch (kb_focus_kind_) {
+        case KbFocusKind::NetworkRow:
+            ScrollNetworkRowIntoView(kb_focus_index_);
+            break;
+        case KbFocusKind::HiddenSecurityPill:
+            if (auto rc = GetActiveHiddenSecurityPillRectLocal()) ScrollRectIntoView(*rc);
+            break;
+        case KbFocusKind::AutoConnectCheckbox:
+            if (auto rc = GetActiveAutoConnectCheckboxRectLocal()) ScrollRectIntoView(*rc);
+            break;
+        case KbFocusKind::KnownRow:
+            ScrollKnownRowIntoView(kb_focus_index_);
+            break;
+        case KbFocusKind::DetailCategory:
+            if (auto rc = GetDetailCategoryButtonRectLocal()) ScrollRectIntoView(*rc);
+            break;
+        case KbFocusKind::DetailMetered:
+            if (auto rc = GetDetailMeteredRowRectLocal()) ScrollRectIntoView(*rc);
+            break;
+        case KbFocusKind::DetailRow:
+            ScrollDetailRowIntoView(kb_focus_index_);
+            break;
+        default:
+            break;
+    }
+    Invalidate();
+}
+
 void WifiSubView::OnKeyDown(KeyEvent& event) {
+    auto is_usable = [](const auto& w) -> bool {
+        return w && w->IsVisible() && w->IsEnabled();
+    };
+    Widget* cur_focus = (GetHost() != nullptr) ? GetHost()->GetFocusedWidget() : nullptr;
+    const bool focus_in_edit =
+        (cur_focus != nullptr &&
+         (cur_focus == secondary_edit_.get() || cur_focus == password_edit_.get()));
+
+    if (event.virtual_key == VK_TAB) {
+        struct Stop {
+            Widget* widget{nullptr};
+            KbFocusKind kind{KbFocusKind::None};
+            size_t idx{0};
+        };
+        std::vector<Stop> stops;
+        if (view_mode_ == ViewMode::ConnectionDetails) {
+            if (is_usable(back_btn_)) stops.push_back({back_btn_.get()});
+            if (is_usable(copy_all_btn_)) stops.push_back({copy_all_btn_.get()});
+            if (GetDetailCategoryButtonRectLocal().has_value()) {
+                stops.push_back({nullptr, KbFocusKind::DetailCategory, 0});
+            }
+            if (GetDetailMeteredRowRectLocal().has_value()) {
+                stops.push_back({nullptr, KbFocusKind::DetailMetered, 0});
+            }
+            const auto rows = BuildConnectionDetailRows();
+            if (!rows.empty()) {
+                const size_t idx = (kb_focus_kind_ == KbFocusKind::DetailRow && kb_focus_index_ < rows.size())
+                    ? kb_focus_index_ : 0;
+                stops.push_back({nullptr, KbFocusKind::DetailRow, idx});
+            }
+        } else if (view_mode_ == ViewMode::KnownNetworks) {
+            if (is_usable(back_btn_)) stops.push_back({back_btn_.get()});
+            const size_t count = snapshot_.saved_wifi_profiles.size();
+            if (count > 0) {
+                const size_t idx = (kb_focus_kind_ == KbFocusKind::KnownRow && kb_focus_index_ < count)
+                    ? kb_focus_index_ : 0;
+                stops.push_back({nullptr, KbFocusKind::KnownRow, idx});
+                if (GetActiveAutoConnectCheckboxRectLocal().has_value()) {
+                    bool gp = false;
+                    for (const auto& p : snapshot_.saved_wifi_profiles) {
+                        if (p.profile_name == selected_known_profile_) {
+                            gp = p.is_group_policy;
+                            break;
+                        }
+                    }
+                    if (!gp) {
+                        stops.push_back({nullptr, KbFocusKind::AutoConnectCheckbox, idx});
+                    }
+                }
+                if (is_usable(primary_action_btn_)) stops.push_back({primary_action_btn_.get()});
+            }
+        } else {
+            if (is_usable(back_btn_)) stops.push_back({back_btn_.get()});
+            if (snapshot_.wlan_supported) stops.push_back({nullptr, KbFocusKind::HeaderToggle, 0});
+            if (is_usable(refresh_btn_)) stops.push_back({refresh_btn_.get()});
+            const size_t count = HasHiddenNetworkRow() ? GetNetworkListRowCount() : 0;
+            if (count > 0) {
+                const size_t idx = (kb_focus_kind_ == KbFocusKind::NetworkRow && kb_focus_index_ < count)
+                    ? kb_focus_index_ : 0;
+                stops.push_back({nullptr, KbFocusKind::NetworkRow, idx});
+                if (GetActiveHiddenSecurityPillRectLocal().has_value()) {
+                    stops.push_back({nullptr, KbFocusKind::HiddenSecurityPill, idx});
+                }
+                if (is_usable(secondary_edit_)) stops.push_back({secondary_edit_.get()});
+                if (is_usable(password_edit_)) stops.push_back({password_edit_.get()});
+                if (GetActiveAutoConnectCheckboxRectLocal().has_value()) {
+                    const bool hidden_conn = hidden_row_selected_ && !hidden_connecting_ssid_.empty() &&
+                        snapshot_.wifi_connecting_ssid == hidden_connecting_ssid_;
+                    if (!hidden_conn) {
+                        stops.push_back({nullptr, KbFocusKind::AutoConnectCheckbox, idx});
+                    }
+                }
+                if (is_usable(primary_action_btn_)) stops.push_back({primary_action_btn_.get()});
+                if (is_usable(cancel_btn_)) stops.push_back({cancel_btn_.get()});
+                if (is_usable(portal_btn_)) stops.push_back({portal_btn_.get()});
+                if (is_usable(details_btn_)) stops.push_back({details_btn_.get()});
+            }
+            if (is_usable(known_networks_btn_)) stops.push_back({known_networks_btn_.get()});
+            if (is_usable(more_settings_btn_)) stops.push_back({more_settings_btn_.get()});
+        }
+
+        if (!stops.empty()) {
+            const bool forward = !HasKeyModifier(event.modifiers, KeyModifiers::Shift);
+            size_t next_pos = forward ? 0 : (stops.size() - 1);
+            for (size_t i = 0; i < stops.size(); ++i) {
+                const bool match = (stops[i].widget != nullptr)
+                    ? (cur_focus == stops[i].widget)
+                    : (cur_focus == this && kb_focus_kind_ == stops[i].kind);
+                if (match) {
+                    next_pos = forward ? ((i + 1) % stops.size()) : ((i + stops.size() - 1) % stops.size());
+                    break;
+                }
+            }
+            const Stop& dst = stops[next_pos];
+            if (dst.widget != nullptr) {
+                dst.widget->RequestFocus(true);
+            } else {
+                FocusCustomTarget(dst.kind, dst.idx, true);
+            }
+        }
+        event.handled = true;
+        return;
+    }
+
+    // Never steal arrow/backspace/space/enter from active text inputs!
+    if (focus_in_edit) {
+        if (event.virtual_key == VK_ESCAPE) {
+            CollapseSelection();
+            FocusCustomTarget(KbFocusKind::NetworkRow, kb_focus_index_, true);
+            event.handled = true;
+        }
+        return;
+    }
+
     if (event.virtual_key == VK_ESCAPE || event.virtual_key == VK_BACK) {
+        if (view_mode_ == ViewMode::KnownNetworks) {
+            if (!selected_known_profile_.empty()) {
+                CollapseSelection();
+                FocusCustomTarget(KbFocusKind::KnownRow, kb_focus_index_, true);
+                event.handled = true;
+                return;
+            }
+            SwitchViewMode(ViewMode::NetworkList, true);
+            event.handled = true;
+            return;
+        }
         if (view_mode_ != ViewMode::NetworkList) {
             SwitchViewMode(ViewMode::NetworkList, true);
             event.handled = true;
             return;
         }
-        if ((!selected_ssid_.empty() || hidden_row_selected_) && event.virtual_key == VK_ESCAPE) {
+        if (!selected_ssid_.empty() || hidden_row_selected_) {
             CollapseSelection();
+            FocusCustomTarget(KbFocusKind::NetworkRow, kb_focus_index_, true);
             event.handled = true;
             return;
         }
@@ -3580,172 +3898,511 @@ void WifiSubView::OnKeyDown(KeyEvent& event) {
         return;
     }
 
+    if (view_mode_ == ViewMode::ConnectionDetails) {
+        const auto rows = BuildConnectionDetailRows();
+        const bool has_cat = GetDetailCategoryButtonRectLocal().has_value();
+        const bool has_met = GetDetailMeteredRowRectLocal().has_value();
+
+        if (cur_focus == back_btn_.get() || cur_focus == copy_all_btn_.get()) {
+            if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+                if (cur_focus == back_btn_.get() && is_usable(copy_all_btn_)) {
+                    copy_all_btn_->RequestFocus(true);
+                } else if (cur_focus == copy_all_btn_.get() && is_usable(back_btn_)) {
+                    back_btn_->RequestFocus(true);
+                }
+                event.handled = true;
+                return;
+            }
+            if (event.virtual_key == VK_DOWN) {
+                if (has_cat) FocusCustomTarget(KbFocusKind::DetailCategory, 0, true);
+                else if (has_met) FocusCustomTarget(KbFocusKind::DetailMetered, 0, true);
+                else if (!rows.empty()) FocusCustomTarget(KbFocusKind::DetailRow, 0, true);
+                event.handled = true;
+                return;
+            }
+            if (event.virtual_key == VK_UP) {
+                event.handled = true;
+            }
+            return;
+        }
+
+        EnsureValidKbFocus();
+        if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
+            event.virtual_key == VK_HOME || event.virtual_key == VK_END) {
+            if (event.virtual_key == VK_HOME) {
+                if (has_cat) FocusCustomTarget(KbFocusKind::DetailCategory, 0, true);
+                else if (has_met) FocusCustomTarget(KbFocusKind::DetailMetered, 0, true);
+                else if (!rows.empty()) FocusCustomTarget(KbFocusKind::DetailRow, 0, true);
+                event.handled = true;
+                return;
+            }
+            if (event.virtual_key == VK_END) {
+                if (!rows.empty()) FocusCustomTarget(KbFocusKind::DetailRow, rows.size() - 1, true);
+                else if (has_met) FocusCustomTarget(KbFocusKind::DetailMetered, 0, true);
+                else if (has_cat) FocusCustomTarget(KbFocusKind::DetailCategory, 0, true);
+                event.handled = true;
+                return;
+            }
+            if (kb_focus_kind_ == KbFocusKind::DetailCategory) {
+                if (event.virtual_key == VK_UP && is_usable(back_btn_)) {
+                    back_btn_->RequestFocus(true);
+                } else if (event.virtual_key == VK_DOWN) {
+                    if (has_met) FocusCustomTarget(KbFocusKind::DetailMetered, 0, true);
+                    else if (!rows.empty()) FocusCustomTarget(KbFocusKind::DetailRow, 0, true);
+                }
+            } else if (kb_focus_kind_ == KbFocusKind::DetailMetered) {
+                if (event.virtual_key == VK_UP) {
+                    if (has_cat) FocusCustomTarget(KbFocusKind::DetailCategory, 0, true);
+                    else if (is_usable(back_btn_)) back_btn_->RequestFocus(true);
+                } else if (event.virtual_key == VK_DOWN && !rows.empty()) {
+                    FocusCustomTarget(KbFocusKind::DetailRow, 0, true);
+                }
+            } else if (kb_focus_kind_ == KbFocusKind::DetailRow && !rows.empty()) {
+                if (event.virtual_key == VK_UP) {
+                    if (kb_focus_index_ > 0) {
+                        FocusCustomTarget(KbFocusKind::DetailRow, kb_focus_index_ - 1, true);
+                    } else if (has_met) {
+                        FocusCustomTarget(KbFocusKind::DetailMetered, 0, true);
+                    } else if (has_cat) {
+                        FocusCustomTarget(KbFocusKind::DetailCategory, 0, true);
+                    } else if (is_usable(back_btn_)) {
+                        back_btn_->RequestFocus(true);
+                    }
+                } else if (kb_focus_index_ + 1 < rows.size()) {
+                    FocusCustomTarget(KbFocusKind::DetailRow, kb_focus_index_ + 1, true);
+                }
+            }
+            event.handled = true;
+            return;
+        }
+
+        if ((event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) && cur_focus == this) {
+            if (auto* host = GetHost()) host->SetFocusFromKeyboard(true);
+            if (kb_focus_kind_ == KbFocusKind::DetailCategory && has_cat && ctx_.radioService != nullptr) {
+                const WifiConnectionDetails& d = snapshot_.wifi_connection_details;
+                const WifiNetworkCategory target_cat = (d.network_category == WifiNetworkCategory::Public)
+                    ? WifiNetworkCategory::Private
+                    : WifiNetworkCategory::Public;
+                ctx_.radioService->SetWifiNetworkCategoryAsync(d.adapter_guid, target_cat);
+            } else if (kb_focus_kind_ == KbFocusKind::DetailMetered && has_met && ctx_.radioService != nullptr) {
+                const WifiConnectionDetails& d = snapshot_.wifi_connection_details;
+                ctx_.radioService->SetWifiMeteredAsync(d.profile_name, !d.is_metered, d.adapter_guid);
+            } else if (kb_focus_kind_ == KbFocusKind::DetailRow && kb_focus_index_ < rows.size()) {
+                if (CopyTextToClipboard(rows[kb_focus_index_].value)) {
+                    copied_detail_index_ = kb_focus_index_;
+                    copied_all_ = false;
+                    ScheduleCopiedFeedbackReset();
+                }
+            }
+            Invalidate();
+            event.handled = true;
+        }
+        return;
+    }
+
     if (view_mode_ == ViewMode::KnownNetworks) {
         const size_t count = snapshot_.saved_wifi_profiles.size();
+        if (cur_focus == back_btn_.get()) {
+            if (event.virtual_key == VK_DOWN && count > 0) {
+                FocusCustomTarget(KbFocusKind::KnownRow, 0, true);
+                event.handled = true;
+            } else if (event.virtual_key == VK_UP || event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+                event.handled = true;
+            }
+            return;
+        }
+        if (cur_focus == primary_action_btn_.get()) {
+            if (event.virtual_key == VK_UP && count > 0) {
+                FocusCustomTarget(KbFocusKind::KnownRow, (std::min)(kb_focus_index_, count - 1), true);
+                event.handled = true;
+            } else if (event.virtual_key == VK_DOWN && kb_focus_index_ + 1 < count) {
+                FocusCustomTarget(KbFocusKind::KnownRow, kb_focus_index_ + 1, true);
+                event.handled = true;
+            }
+            return;
+        }
         if (count == 0) {
             return;
         }
-        if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
-            size_t next = 0;
-            if (hovered_index_.has_value() && *hovered_index_ < count) {
-                next = (event.virtual_key == VK_UP)
-                    ? ((*hovered_index_ + count - 1) % count)
-                    : ((*hovered_index_ + 1) % count);
-            } else if (!selected_known_profile_.empty()) {
-                for (size_t i = 0; i < count; ++i) {
-                    if (snapshot_.saved_wifi_profiles[i].profile_name == selected_known_profile_) {
-                        next = (event.virtual_key == VK_UP)
-                            ? ((i + count - 1) % count)
-                            : ((i + 1) % count);
-                        break;
-                    }
+        EnsureValidKbFocus();
+        if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
+            event.virtual_key == VK_HOME || event.virtual_key == VK_END ||
+            event.virtual_key == VK_PRIOR || event.virtual_key == VK_NEXT) {
+            const bool was_row =
+                (cur_focus == this && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard() &&
+                 kb_focus_kind_ == KbFocusKind::KnownRow);
+            size_t next = kb_focus_index_;
+            if (event.virtual_key == VK_HOME) {
+                next = 0;
+            } else if (event.virtual_key == VK_END) {
+                next = count - 1;
+            } else if (event.virtual_key == VK_PRIOR) {
+                next = (kb_focus_index_ > 5) ? (kb_focus_index_ - 5) : 0;
+            } else if (event.virtual_key == VK_NEXT) {
+                next = (std::min)(count - 1, kb_focus_index_ + 5);
+            } else if (event.virtual_key == VK_UP) {
+                if (!was_row && kb_focus_kind_ != KbFocusKind::AutoConnectCheckbox) {
+                    next = count - 1;
+                } else if (kb_focus_kind_ == KbFocusKind::AutoConnectCheckbox) {
+                    next = (std::min)(kb_focus_index_, count - 1);
+                } else if (kb_focus_index_ == 0) {
+                    if (is_usable(back_btn_)) back_btn_->RequestFocus(true);
+                    event.handled = true;
+                    return;
+                } else {
+                    next = kb_focus_index_ - 1;
+                }
+            } else {
+                if (!was_row && kb_focus_kind_ != KbFocusKind::AutoConnectCheckbox) {
+                    next = 0;
+                } else {
+                    next = (std::min)(count - 1, kb_focus_index_ + 1);
                 }
             }
-            hovered_index_ = next;
-            const RectF vp = GetListViewportRectLocal();
-            const RectF row_rc = GetKnownProfileRowRectLocal(next);
-            if (row_rc.bottom > vp.bottom) {
-                scroll_offset_y_ = std::clamp(scroll_offset_y_ + (row_rc.bottom - vp.bottom), 0.0f, GetMaxScrollY());
-                smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
-            } else if (row_rc.top < vp.top) {
-                scroll_offset_y_ = std::clamp(scroll_offset_y_ - (vp.top - row_rc.top), 0.0f, GetMaxScrollY());
-                smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+            FocusCustomTarget(KbFocusKind::KnownRow, next, true);
+            event.handled = true;
+            return;
+        }
+        const bool shift_held = HasKeyModifier(event.modifiers, KeyModifiers::Shift);
+        if ((event.virtual_key == VK_APPS || (event.virtual_key == VK_F10 && shift_held)) &&
+            cur_focus == this && kb_focus_index_ < count) {
+            if (auto* host = GetHost()) host->SetFocusFromKeyboard(true);
+            const auto& entry = snapshot_.saved_wifi_profiles[kb_focus_index_];
+            if (!entry.is_group_policy) {
+                ShowNetworkContextMenu(entry.profile_name, false);
             }
+            event.handled = true;
+            return;
+        }
+        if ((event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) && cur_focus == this) {
+            if (auto* host = GetHost()) host->SetFocusFromKeyboard(true);
+            if (kb_focus_kind_ == KbFocusKind::AutoConnectCheckbox) {
+                auto it = std::find_if(
+                    snapshot_.saved_wifi_profiles.begin(),
+                    snapshot_.saved_wifi_profiles.end(),
+                    [this](const SavedWifiProfileEntry& p) {
+                        return p.profile_name == selected_known_profile_;
+                    });
+                if (it != snapshot_.saved_wifi_profiles.end() && !it->is_group_policy) {
+                    it->is_auto_connect = !it->is_auto_connect;
+                    if (ctx_.radioService != nullptr) {
+                        ctx_.radioService->SetWifiProfileAutoConnectAsync(it->profile_name, it->is_auto_connect);
+                    }
+                    Invalidate();
+                }
+            } else if (kb_focus_index_ < count) {
+                const auto& entry = snapshot_.saved_wifi_profiles[kb_focus_index_];
+                if (selected_known_profile_ == entry.profile_name) {
+                    CollapseSelection();
+                } else {
+                    selected_known_profile_ = entry.profile_name;
+                    EnsureSelectedRowVisible();
+                    ArrangeInlineControls();
+                    if (is_usable(primary_action_btn_)) {
+                        primary_action_btn_->RequestFocus(true);
+                    }
+                    Invalidate();
+                }
+            }
+            event.handled = true;
+        }
+        return;
+    }
+
+    // NetworkList mode
+    const size_t count = HasHiddenNetworkRow() ? GetNetworkListRowCount() : 0;
+    const bool focus_on_header_btn = (cur_focus == back_btn_.get() || cur_focus == refresh_btn_.get());
+    const bool focus_on_footer_btn = (cur_focus == known_networks_btn_.get() || cur_focus == more_settings_btn_.get());
+    const bool focus_on_inline_btn =
+        (cur_focus == primary_action_btn_.get() || cur_focus == cancel_btn_.get() ||
+         cur_focus == portal_btn_.get() || cur_focus == details_btn_.get());
+
+    if (focus_on_header_btn || focus_on_footer_btn) {
+        if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+            const bool go_right = (event.virtual_key == VK_RIGHT);
+            if (focus_on_header_btn) {
+                if (cur_focus == back_btn_.get() && go_right) {
+                    if (snapshot_.wlan_supported) {
+                        FocusCustomTarget(KbFocusKind::HeaderToggle, 0, true);
+                    } else if (is_usable(refresh_btn_)) {
+                        refresh_btn_->RequestFocus(true);
+                    }
+                } else if (cur_focus == refresh_btn_.get() && !go_right) {
+                    if (snapshot_.wlan_supported) {
+                        FocusCustomTarget(KbFocusKind::HeaderToggle, 0, true);
+                    } else if (is_usable(back_btn_)) {
+                        back_btn_->RequestFocus(true);
+                    }
+                }
+            } else {
+                if (cur_focus == known_networks_btn_.get() && go_right && is_usable(more_settings_btn_)) {
+                    more_settings_btn_->RequestFocus(true);
+                } else if (cur_focus == more_settings_btn_.get() && !go_right && is_usable(known_networks_btn_)) {
+                    known_networks_btn_->RequestFocus(true);
+                }
+            }
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_DOWN && focus_on_header_btn) {
+            if (count > 0) {
+                FocusCustomTarget(KbFocusKind::NetworkRow, 0, true);
+            } else if (is_usable(known_networks_btn_)) {
+                known_networks_btn_->RequestFocus(true);
+            } else if (is_usable(more_settings_btn_)) {
+                more_settings_btn_->RequestFocus(true);
+            }
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_UP && focus_on_footer_btn) {
+            if (count > 0) {
+                FocusCustomTarget(KbFocusKind::NetworkRow, count - 1, true);
+            } else if (snapshot_.wlan_supported) {
+                FocusCustomTarget(KbFocusKind::HeaderToggle, 0, true);
+            } else if (is_usable(back_btn_)) {
+                back_btn_->RequestFocus(true);
+            }
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
+            event.handled = true;
+            return;
+        }
+        return;
+    }
+
+    if (focus_on_inline_btn) {
+        if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+            std::vector<Widget*> inline_btns;
+            if (is_usable(primary_action_btn_)) inline_btns.push_back(primary_action_btn_.get());
+            if (is_usable(cancel_btn_)) inline_btns.push_back(cancel_btn_.get());
+            if (is_usable(portal_btn_)) inline_btns.push_back(portal_btn_.get());
+            if (is_usable(details_btn_)) inline_btns.push_back(details_btn_.get());
+            for (size_t i = 0; i < inline_btns.size(); ++i) {
+                if (inline_btns[i] == cur_focus) {
+                    if (event.virtual_key == VK_RIGHT && i + 1 < inline_btns.size()) {
+                        inline_btns[i + 1]->RequestFocus(true);
+                    } else if (event.virtual_key == VK_LEFT && i > 0) {
+                        inline_btns[i - 1]->RequestFocus(true);
+                    }
+                    break;
+                }
+            }
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_UP && count > 0) {
+            FocusCustomTarget(KbFocusKind::NetworkRow, (std::min)(kb_focus_index_, count - 1), true);
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_DOWN) {
+            if (kb_focus_index_ + 1 < count) {
+                FocusCustomTarget(KbFocusKind::NetworkRow, kb_focus_index_ + 1, true);
+            } else if (is_usable(known_networks_btn_)) {
+                known_networks_btn_->RequestFocus(true);
+            } else if (is_usable(more_settings_btn_)) {
+                more_settings_btn_->RequestFocus(true);
+            }
+            event.handled = true;
+            return;
+        }
+        return;
+    }
+
+    EnsureValidKbFocus();
+    if (kb_focus_kind_ == KbFocusKind::HeaderToggle) {
+        if (event.virtual_key == VK_LEFT && is_usable(back_btn_)) {
+            back_btn_->RequestFocus(true);
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_RIGHT && is_usable(refresh_btn_)) {
+            refresh_btn_->RequestFocus(true);
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_DOWN) {
+            if (count > 0) {
+                FocusCustomTarget(KbFocusKind::NetworkRow, 0, true);
+            } else if (is_usable(known_networks_btn_)) {
+                known_networks_btn_->RequestFocus(true);
+            } else if (is_usable(more_settings_btn_)) {
+                more_settings_btn_->RequestFocus(true);
+            }
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) {
+            if (auto* host = GetHost()) host->SetFocusFromKeyboard(true);
+            if (snapshot_.wlan_supported && ctx_.radioService != nullptr) {
+                ctx_.radioService->ToggleWlanAsync();
+            }
+            Invalidate();
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_UP || event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (count == 0) {
+        return;
+    }
+
+    if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
+        event.virtual_key == VK_HOME || event.virtual_key == VK_END ||
+        event.virtual_key == VK_PRIOR || event.virtual_key == VK_NEXT) {
+        const bool was_row =
+            (cur_focus == this && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard() &&
+             kb_focus_kind_ == KbFocusKind::NetworkRow);
+        size_t next = kb_focus_index_;
+        if (event.virtual_key == VK_HOME) {
+            next = 0;
+        } else if (event.virtual_key == VK_END) {
+            next = count - 1;
+        } else if (event.virtual_key == VK_PRIOR) {
+            next = (kb_focus_index_ > 5) ? (kb_focus_index_ - 5) : 0;
+        } else if (event.virtual_key == VK_NEXT) {
+            next = (std::min)(count - 1, kb_focus_index_ + 5);
+        } else if (event.virtual_key == VK_UP) {
+            if (kb_focus_kind_ == KbFocusKind::AutoConnectCheckbox ||
+                kb_focus_kind_ == KbFocusKind::HiddenSecurityPill) {
+                next = (std::min)(kb_focus_index_, count - 1);
+            } else if (!was_row) {
+                next = count - 1;
+            } else if (kb_focus_index_ == 0) {
+                if (snapshot_.wlan_supported) {
+                    FocusCustomTarget(KbFocusKind::HeaderToggle, 0, true);
+                } else if (is_usable(back_btn_)) {
+                    back_btn_->RequestFocus(true);
+                }
+                event.handled = true;
+                return;
+            } else {
+                next = kb_focus_index_ - 1;
+            }
+        } else {
+            if (!was_row && kb_focus_kind_ == KbFocusKind::NetworkRow) {
+                next = 0;
+            } else if (kb_focus_index_ + 1 >= count) {
+                if (is_usable(known_networks_btn_)) {
+                    known_networks_btn_->RequestFocus(true);
+                } else if (is_usable(more_settings_btn_)) {
+                    more_settings_btn_->RequestFocus(true);
+                }
+                event.handled = true;
+                return;
+            } else {
+                next = kb_focus_index_ + 1;
+            }
+        }
+        FocusCustomTarget(KbFocusKind::NetworkRow, next, true);
+        event.handled = true;
+        return;
+    }
+
+    const bool shift_held = HasKeyModifier(event.modifiers, KeyModifiers::Shift);
+    if ((event.virtual_key == VK_APPS || (event.virtual_key == VK_F10 && shift_held)) &&
+        cur_focus == this && kb_focus_kind_ == KbFocusKind::NetworkRow &&
+        kb_focus_index_ < snapshot_.wifi_networks.size()) {
+        if (auto* host = GetHost()) host->SetFocusFromKeyboard(true);
+        const WifiNetworkEntry& entry = snapshot_.wifi_networks[kb_focus_index_];
+        if (entry.is_connected || entry.has_saved_profile) {
+            const std::wstring target = !entry.profile_name.empty() ? entry.profile_name : entry.ssid;
+            ShowNetworkContextMenu(target, entry.is_connected);
+        }
+        event.handled = true;
+        return;
+    }
+
+    if ((event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) && cur_focus == this) {
+        if (auto* host = GetHost()) host->SetFocusFromKeyboard(true);
+        if (kb_focus_kind_ == KbFocusKind::HiddenSecurityPill) {
+            hidden_security_ = NextHiddenSecurity(hidden_security_);
+            local_error_ssid_.clear();
+            local_error_message_.clear();
+            EnsureSelectedRowVisible();
             ArrangeInlineControls();
             Invalidate();
             event.handled = true;
             return;
         }
-        if ((event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) &&
-            hovered_index_.has_value() && *hovered_index_ < count) {
-            const auto& entry = snapshot_.saved_wifi_profiles[*hovered_index_];
-            if (selected_known_profile_ == entry.profile_name) {
-                CollapseSelection();
+        if (kb_focus_kind_ == KbFocusKind::AutoConnectCheckbox) {
+            auto_connect_checked_ = !auto_connect_checked_;
+            Invalidate();
+            event.handled = true;
+            return;
+        }
+        if (kb_focus_kind_ == KbFocusKind::NetworkRow && kb_focus_index_ < count) {
+            const size_t idx = kb_focus_index_;
+            if (idx == snapshot_.wifi_networks.size()) {
+                if (hidden_row_selected_) {
+                    SubmitHiddenNetworkConnect();
+                } else {
+                    selected_ssid_.clear();
+                    hidden_row_selected_ = true;
+                    hidden_connecting_ssid_.clear();
+                    local_error_ssid_.clear();
+                    local_error_message_.clear();
+                    needs_password_input_ = false;
+                    hide_auto_connect_for_selection_ = false;
+                    was_selected_connecting_ = false;
+                    auto_connect_checked_ = true;
+                    if (secondary_edit_) {
+                        secondary_edit_->SetText(L"", false);
+                    }
+                    if (password_edit_) {
+                        password_edit_->SetText(L"", false);
+                        password_edit_->SetPasswordMode(true);
+                    }
+                    EnsureSelectedRowVisible();
+                    ArrangeInlineControls();
+                    if (is_usable(secondary_edit_)) {
+                        secondary_edit_->RequestFocus(true);
+                    }
+                    Invalidate();
+                }
             } else {
-                selected_known_profile_ = entry.profile_name;
-                EnsureSelectedRowVisible();
-                ArrangeInlineControls();
-                Invalidate();
+                const WifiNetworkEntry& entry = snapshot_.wifi_networks[idx];
+                if (!hidden_row_selected_ && selected_ssid_ == entry.ssid) {
+                    SubmitConnectForSelected();
+                } else {
+                    hidden_row_selected_ = false;
+                    hidden_connecting_ssid_.clear();
+                    selected_ssid_ = entry.ssid;
+                    local_error_ssid_.clear();
+                    local_error_message_.clear();
+                    needs_password_input_ = NeedsPasswordInputForEntry(entry);
+                    hide_auto_connect_for_selection_ = false;
+                    was_selected_connecting_ = (!snapshot_.wifi_connecting_ssid.empty() &&
+                        snapshot_.wifi_connecting_ssid == entry.ssid);
+                    auto_connect_checked_ = entry.has_saved_profile ? entry.is_auto_connect : true;
+                    if (secondary_edit_) {
+                        secondary_edit_->SetText(L"", false);
+                    }
+                    if (password_edit_) {
+                        password_edit_->SetText(L"", false);
+                        password_edit_->SetPasswordMode(true);
+                    }
+                    EnsureSelectedRowVisible();
+                    ArrangeInlineControls();
+                    if (NeedsEnterpriseCredentialsForEntry(entry) && is_usable(secondary_edit_)) {
+                        secondary_edit_->RequestFocus(true);
+                    } else if (needs_password_input_ && is_usable(password_edit_)) {
+                        password_edit_->RequestFocus(true);
+                    } else if (is_usable(primary_action_btn_)) {
+                        primary_action_btn_->RequestFocus(true);
+                    }
+                    Invalidate();
+                }
             }
             event.handled = true;
         }
-        return;
-    }
-
-    if (view_mode_ != ViewMode::NetworkList || !HasHiddenNetworkRow()) {
-        return;
-    }
-
-    const size_t count = GetNetworkListRowCount();
-    if (count == 0) {
-        return;
-    }
-
-    if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
-        size_t next = 0;
-        if (hovered_index_.has_value() && *hovered_index_ < count) {
-            next = (event.virtual_key == VK_UP)
-                ? ((*hovered_index_ + count - 1) % count)
-                : ((*hovered_index_ + 1) % count);
-        } else if (hidden_row_selected_) {
-            const size_t cur = snapshot_.wifi_networks.size();
-            next = (event.virtual_key == VK_UP)
-                ? ((cur + count - 1) % count)
-                : ((cur + 1) % count);
-        } else if (!selected_ssid_.empty()) {
-            for (size_t i = 0; i < snapshot_.wifi_networks.size(); ++i) {
-                if (snapshot_.wifi_networks[i].ssid == selected_ssid_) {
-                    next = (event.virtual_key == VK_UP)
-                        ? ((i + count - 1) % count)
-                        : ((i + 1) % count);
-                    break;
-                }
-            }
-        }
-        hovered_index_ = next;
-        const RectF vp = GetListViewportRectLocal();
-        const RectF row_rc = GetNetworkRowRectLocal(next);
-        if (row_rc.bottom > vp.bottom) {
-            scroll_offset_y_ = std::clamp(scroll_offset_y_ + (row_rc.bottom - vp.bottom), 0.0f, GetMaxScrollY());
-            smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
-        } else if (row_rc.top < vp.top) {
-            scroll_offset_y_ = std::clamp(scroll_offset_y_ - (vp.top - row_rc.top), 0.0f, GetMaxScrollY());
-            smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
-        }
-        ArrangeInlineControls();
-        Invalidate();
-        event.handled = true;
-        return;
-    }
-
-    if ((event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) &&
-        hovered_index_.has_value() && *hovered_index_ < count) {
-        const size_t idx = *hovered_index_;
-        if (idx == snapshot_.wifi_networks.size()) {
-            if (hidden_row_selected_) {
-                SubmitHiddenNetworkConnect();
-            } else {
-                selected_ssid_.clear();
-                hidden_row_selected_ = true;
-                hidden_connecting_ssid_.clear();
-                local_error_ssid_.clear();
-                local_error_message_.clear();
-                needs_password_input_ = false;
-                hide_auto_connect_for_selection_ = false;
-                was_selected_connecting_ = false;
-                auto_connect_checked_ = true;
-                if (secondary_edit_) {
-                    secondary_edit_->SetText(L"", false);
-                }
-                if (password_edit_) {
-                    password_edit_->SetText(L"", false);
-                    password_edit_->SetPasswordMode(true);
-                }
-                EnsureSelectedRowVisible();
-                ArrangeInlineControls();
-                if (secondary_edit_ && secondary_edit_->IsVisible() && secondary_edit_->IsEnabled()) {
-                    secondary_edit_->RequestFocus();
-                }
-                Invalidate();
-            }
-        } else {
-            const WifiNetworkEntry& entry = snapshot_.wifi_networks[idx];
-            if (!hidden_row_selected_ && selected_ssid_ == entry.ssid) {
-                SubmitConnectForSelected();
-            } else {
-                hidden_row_selected_ = false;
-                hidden_connecting_ssid_.clear();
-                selected_ssid_ = entry.ssid;
-                local_error_ssid_.clear();
-                local_error_message_.clear();
-                needs_password_input_ = false;
-                needs_password_input_ = NeedsPasswordInputForEntry(entry);
-                hide_auto_connect_for_selection_ = false;
-                was_selected_connecting_ = (!snapshot_.wifi_connecting_ssid.empty() &&
-                    snapshot_.wifi_connecting_ssid == entry.ssid);
-                auto_connect_checked_ = entry.has_saved_profile ? entry.is_auto_connect : true;
-                if (secondary_edit_) {
-                    secondary_edit_->SetText(L"", false);
-                }
-                if (password_edit_) {
-                    password_edit_->SetText(L"", false);
-                    password_edit_->SetPasswordMode(true);
-                }
-                EnsureSelectedRowVisible();
-                ArrangeInlineControls();
-                if (NeedsEnterpriseCredentialsForEntry(entry) && secondary_edit_ &&
-                    secondary_edit_->IsVisible() && secondary_edit_->IsEnabled()) {
-                    secondary_edit_->RequestFocus();
-                } else if (needs_password_input_ && password_edit_ &&
-                           password_edit_->IsVisible() && password_edit_->IsEnabled()) {
-                    password_edit_->RequestFocus();
-                } else if (primary_action_btn_ && primary_action_btn_->IsVisible() && primary_action_btn_->IsEnabled()) {
-                    primary_action_btn_->RequestFocus();
-                }
-                Invalidate();
-            }
-        }
-        event.handled = true;
     }
 }
 

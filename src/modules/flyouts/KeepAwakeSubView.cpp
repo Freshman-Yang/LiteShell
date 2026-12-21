@@ -14,13 +14,22 @@ struct KeepAwakeModeSpec {
     const wchar_t* label_en;
 };
 
-constexpr std::array<KeepAwakeModeSpec, 5> kKeepAwakeModes = {{
-    {KeepAwakeMode::Off, 0, FluentIconGlyph::PowerButton, L"关闭", L"Off"},
+constexpr std::array<KeepAwakeModeSpec, 4> kKeepAwakeModes = {{
     {KeepAwakeMode::Indefinite, 0, FluentIconGlyph::KeepAwake, L"一直保持唤醒", L"Keep awake indefinitely"},
     {KeepAwakeMode::Interval, 30, FluentIconGlyph::Timer, L"保持 30 分钟", L"For 30 minutes"},
     {KeepAwakeMode::Interval, 60, FluentIconGlyph::Timer, L"保持 1 小时", L"For 1 hour"},
     {KeepAwakeMode::Interval, 120, FluentIconGlyph::Timer, L"保持 2 小时", L"For 2 hours"},
 }};
+
+constexpr float kToggleHitPadDip = 6.0f;
+
+[[nodiscard]] constexpr RectF ExpandToggleHitRect(const RectF& rc) noexcept {
+    return RectF{
+        rc.left - kToggleHitPadDip,
+        rc.top - kToggleHitPadDip,
+        rc.right + kToggleHitPadDip,
+        rc.bottom + kToggleHitPadDip};
+}
 
 } // namespace
 
@@ -68,6 +77,17 @@ void KeepAwakeSubView::OnKeepAwakeStateChanged(const KeepAwakeSnapshot& snapshot
     Invalidate();
 }
 
+RectF KeepAwakeSubView::GetHeaderToggleSwitchRectLocal() const noexcept {
+    const RectF local = GetLocalBounds();
+    constexpr float kW = qs_style::kSwitchWidthDip;
+    constexpr float kH = qs_style::kSwitchHeightDip;
+    return RectF::FromXYWH(
+        local.Width() - kHorizontalPaddingDip - kW,
+        (kHeaderHeightDip - kH) * 0.5f,
+        kW,
+        kH);
+}
+
 RectF KeepAwakeSubView::GetBodyViewportRectLocal() const noexcept {
     const RectF local = GetLocalBounds();
     const float top = kHeaderHeightDip + 1.0f;
@@ -81,47 +101,61 @@ RectF KeepAwakeSubView::GetBodyViewportRectLocal() const noexcept {
 float KeepAwakeSubView::GetMaxScrollY() const noexcept {
     constexpr float kTotalContentH =
         kBodyTopGapDip +
-        kScreenCardHeightDip +
-        kSectionGapDip +
         static_cast<float>(kKeepAwakeModes.size()) * kModeRowHeightDip +
         static_cast<float>(kKeepAwakeModes.size() - 1) * kModeRowGapDip +
+        kSectionGapDip * 2.0f +
+        kScreenRowHeightDip +
         12.0f;
     const RectF vp = GetBodyViewportRectLocal();
     return (std::max)(0.0f, kTotalContentH - vp.Height());
-}
-
-RectF KeepAwakeSubView::GetScreenToggleCardRectLocal() const noexcept {
-    const RectF vp = GetBodyViewportRectLocal();
-    const float w = (std::max)(80.0f, vp.Width() - kHorizontalPaddingDip * 2.0f);
-    return RectF::FromXYWH(
-        kHorizontalPaddingDip,
-        vp.top + kBodyTopGapDip - scroll_offset_y_,
-        w,
-        kScreenCardHeightDip);
 }
 
 RectF KeepAwakeSubView::GetModeRowRectLocal(size_t index) const noexcept {
     if (index >= kKeepAwakeModes.size()) {
         return {};
     }
-    const RectF toggle_rc = GetScreenToggleCardRectLocal();
-    const float list_top = toggle_rc.bottom + kSectionGapDip;
+    const RectF vp = GetBodyViewportRectLocal();
+    const float w = (std::max)(80.0f, vp.Width() - kHorizontalPaddingDip * 2.0f);
+    const float list_top = vp.top + kBodyTopGapDip - scroll_offset_y_;
     const float row_y = list_top + static_cast<float>(index) * (kModeRowHeightDip + kModeRowGapDip);
-    return RectF::FromXYWH(toggle_rc.left, row_y, toggle_rc.Width(), kModeRowHeightDip);
+    return RectF::FromXYWH(kHorizontalPaddingDip, row_y, w, kModeRowHeightDip);
+}
+
+RectF KeepAwakeSubView::GetScreenToggleRowRectLocal() const noexcept {
+    const RectF last_row = GetModeRowRectLocal(kKeepAwakeModes.size() - 1);
+    return RectF::FromXYWH(
+        last_row.left,
+        last_row.bottom + kSectionGapDip * 2.0f,
+        last_row.Width(),
+        kScreenRowHeightDip);
+}
+
+RectF KeepAwakeSubView::GetScreenToggleSwitchRectLocal() const noexcept {
+    const RectF row_rc = GetScreenToggleRowRectLocal();
+    constexpr float kW = qs_style::kSwitchWidthDip;
+    constexpr float kH = qs_style::kSwitchHeightDip;
+    return RectF::FromXYWH(
+        row_rc.right - kW,
+        row_rc.top + (row_rc.Height() - kH) * 0.5f,
+        kW,
+        kH);
 }
 
 KeepAwakeSubView::HitZone KeepAwakeSubView::HitTestLocal(PointF local_pt) const noexcept {
+    if (ExpandToggleHitRect(GetHeaderToggleSwitchRectLocal()).Contains(local_pt)) {
+        return HitZone::HeaderToggleSwitch;
+    }
     const RectF vp = GetBodyViewportRectLocal();
     if (!vp.Contains(local_pt)) {
         return HitZone::None;
-    }
-    if (GetScreenToggleCardRectLocal().Contains(local_pt)) {
-        return HitZone::KeepScreenOnCard;
     }
     for (size_t i = 0; i < kKeepAwakeModes.size(); ++i) {
         if (GetModeRowRectLocal(i).Contains(local_pt)) {
             return static_cast<HitZone>(static_cast<uint8_t>(HitZone::ModeRow0) + i);
         }
+    }
+    if (ExpandToggleHitRect(GetScreenToggleSwitchRectLocal()).Contains(local_pt)) {
+        return HitZone::KeepScreenOnSwitch;
     }
     return HitZone::None;
 }
@@ -140,13 +174,29 @@ bool KeepAwakeSubView::IsModeRowActive(size_t index) const noexcept {
     return true;
 }
 
-size_t KeepAwakeSubView::GetActiveModeRowIndex() const noexcept {
+std::optional<size_t> KeepAwakeSubView::GetActiveModeRowIndex() const noexcept {
     for (size_t i = 0; i < kKeepAwakeModes.size(); ++i) {
         if (IsModeRowActive(i)) {
             return i;
         }
     }
-    return 0;
+    return std::nullopt;
+}
+
+void KeepAwakeSubView::ToggleMaster() {
+    if (ctx_.keepAwakeService != nullptr) {
+        if (snapshot_.IsActive()) {
+            ctx_.keepAwakeService->SetOff();
+        } else {
+            ctx_.keepAwakeService->SetIndefinite();
+        }
+        OnKeepAwakeStateChanged(ctx_.keepAwakeService->GetSnapshot());
+    } else {
+        snapshot_.mode = snapshot_.IsActive() ? KeepAwakeMode::Off : KeepAwakeMode::Indefinite;
+        snapshot_.total_minutes = 0;
+        snapshot_.remaining_minutes = 0;
+        Invalidate();
+    }
 }
 
 void KeepAwakeSubView::ToggleKeepScreenOn() {
@@ -238,18 +288,29 @@ void KeepAwakeSubView::OnPaint(const PaintContext& ctx) {
     ID2D1SolidColorBrush* divider_brush = mod_brush(ThemeBrushRole::BorderSubtle);
 
     // ------------------------------------------------------------------------
-    // 1. Header: Back button (child) + Title + 1px Divider
+    // 1. Header: Back button (child) + Title + Master Pill Toggle + 1px Divider
     // ------------------------------------------------------------------------
+    const RectF header_sw_rc = GetHeaderToggleSwitchRectLocal();
+    const bool header_sw_hov = (hovered_zone_ == HitZone::HeaderToggleSwitch);
+    const bool header_sw_prs = (pressed_zone_ == HitZone::HeaderToggleSwitch);
+
     const float title_x = kHorizontalPaddingDip + 34.0f;
     if (text_primary != nullptr) {
         if (auto tl = ctx.brushes->GetOrCreateTextLayout(
                 TrZhEnC(L"保持唤醒", L"Keep awake"),
                 TextFormatRole::Body,
-                (std::max)(80.0f, local.Width() - title_x - kHorizontalPaddingDip),
+                (std::max)(80.0f, header_sw_rc.left - 10.0f - title_x),
                 kHeaderHeightDip,
                 true)) {
             ctx.dc->DrawTextLayout(D2D1::Point2F(title_x, 0.0f), tl.Get(), text_primary);
         }
+    }
+
+    qs_style::DrawToggleSwitch(
+        ctx.dc, ctx.brushes, header_sw_rc, snapshot_.IsActive(), true, is_dark_theme, header_sw_hov, header_sw_prs, op);
+    if (IsKbFocusRingVisible() && kb_focus_zone_ == HitZone::HeaderToggleSwitch) {
+        qs_style::DrawKeyboardFocusRing(
+            ctx.dc, ctx.brushes, header_sw_rc.Inflate(3.0f, 3.0f), header_sw_rc.Height() * 0.5f + 3.0f, op);
     }
 
     if (divider_brush != nullptr) {
@@ -264,81 +325,7 @@ void KeepAwakeSubView::OnPaint(const PaintContext& ctx) {
     core::PushPixelSnappedClip(ctx.dc, vp, ctx.scale_factor);
 
     // ------------------------------------------------------------------------
-    // 2. Keep Screen On Toggle Row (Wi-Fi style frameless, no resting box)
-    // ------------------------------------------------------------------------
-    const RectF card_rc = GetScreenToggleCardRectLocal();
-    if (card_rc.bottom >= vp.top - 2.0f && card_rc.top <= vp.bottom + 2.0f) {
-        const bool card_hov = (hovered_zone_ == HitZone::KeepScreenOnCard);
-        const bool card_prs = (pressed_zone_ == HitZone::KeepScreenOnCard);
-
-        qs_style::PaintFramelessRowBackground(
-            ctx.dc, ctx.brushes, card_rc, false, card_hov, card_prs, op, 6.0f);
-
-        // Left monitor icon badge (30x30 DIP)
-        const RectF icon_badge_rc = RectF::FromXYWH(
-            card_rc.left + 12.0f,
-            card_rc.top + (card_rc.Height() - 30.0f) * 0.5f,
-            30.0f,
-            30.0f);
-        const ColorRgba badge_bg = snapshot_.keep_screen_on
-            ? ctx.brushes->GetBrushColor(ThemeBrushRole::Accent).WithAlpha((is_dark_theme ? 0.22f : 0.14f) * op)
-            : (is_dark_theme ? ColorRgba{1.0f, 1.0f, 1.0f, 0.09f * op}
-                             : ColorRgba{0.0f, 0.0f, 0.0f, 0.06f * op});
-        if (auto* badge_br = ctx.brushes->GetOrCreateSolidBrush(badge_bg)) {
-            ctx.dc->FillRoundedRectangle(
-                D2D1::RoundedRect(
-                    D2D1::RectF(icon_badge_rc.left, icon_badge_rc.top, icon_badge_rc.right, icon_badge_rc.bottom),
-                    15.0f,
-                    15.0f),
-                badge_br);
-        }
-        ID2D1SolidColorBrush* mon_fg = snapshot_.keep_screen_on ? accent_brush : text_primary;
-        if (mon_fg != nullptr) {
-            ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::SecondScreen, icon_badge_rc, mon_fg, 15.0f);
-        }
-
-        // Right unified pill toggle switch (40x20 DIP, Fill-only)
-        constexpr float kSwitchW = qs_style::kSwitchWidthDip;
-        constexpr float kSwitchH = qs_style::kSwitchHeightDip;
-        const RectF sw_rc = RectF::FromXYWH(
-            card_rc.right - 12.0f - kSwitchW,
-            card_rc.top + (card_rc.Height() - kSwitchH) * 0.5f,
-            kSwitchW,
-            kSwitchH);
-        qs_style::DrawToggleSwitch(
-            ctx.dc, ctx.brushes, sw_rc, snapshot_.keep_screen_on, true, is_dark_theme, card_hov, card_prs, op);
-
-        // Title & Subtitle
-        const float text_x = icon_badge_rc.right + 10.0f;
-        const float text_w = (std::max)(40.0f, sw_rc.left - 10.0f - text_x);
-        if (text_primary != nullptr) {
-            if (auto tl = ctx.brushes->GetOrCreateTextLayout(
-                    TrZhEnC(L"保持屏幕常亮", L"Keep screen on"),
-                    TextFormatRole::Body,
-                    text_w,
-                    20.0f,
-                    true)) {
-                ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, card_rc.top + 7.0f), tl.Get(), text_primary);
-            }
-        }
-        if (text_secondary != nullptr) {
-            if (auto sl = ctx.brushes->GetOrCreateTextLayout(
-                    TrZhEnC(L"开启后同时阻止自动息屏", L"Also prevent display sleep"),
-                    TextFormatRole::Caption,
-                    text_w,
-                    16.0f,
-                    true)) {
-                ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, card_rc.top + 27.0f), sl.Get(), text_secondary);
-            }
-        }
-        if (divider_brush != nullptr) {
-            const float sep_y = LayoutEngine::SnapDipToPixel(card_rc.bottom + 5.0f, ctx.dpi);
-            ctx.dc->DrawLine(D2D1::Point2F(card_rc.left + 6.0f, sep_y), D2D1::Point2F(card_rc.right - 6.0f, sep_y), divider_brush, 1.0f);
-        }
-    }
-
-    // ------------------------------------------------------------------------
-    // 3. Mode List (5 compact 42 DIP frameless radio rows, Wi-Fi list style)
+    // 2. Mode List (4 compact 42 DIP frameless radio rows, Wi-Fi list style)
     // ------------------------------------------------------------------------
     for (size_t i = 0; i < kKeepAwakeModes.size(); ++i) {
         const auto& spec = kKeepAwakeModes[i];
@@ -356,6 +343,9 @@ void KeepAwakeSubView::OnPaint(const PaintContext& ctx) {
             ctx.dc, ctx.brushes, row_rc, is_active, is_hov, is_prs, op, 6.0f);
         if (is_active) {
             qs_style::PaintRowAccentIndicator(ctx.dc, ctx.brushes, row_rc, op);
+        }
+        if (IsKbFocusRingVisible() && kb_focus_zone_ == zone) {
+            qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
         }
 
         // Row leading glyph
@@ -425,19 +415,6 @@ void KeepAwakeSubView::OnPaint(const PaintContext& ctx) {
                 }
             }
             right_limit = badge_rc.left - 8.0f;
-        } else if (spec.mode == KeepAwakeMode::Off && text_secondary != nullptr) {
-            const float hint_w = is_en ? 114.0f : 104.0f;
-            const RectF hint_rc = RectF::FromXYWH(right_limit - hint_w, row_rc.top, hint_w, row_rc.Height());
-            if (auto hl = ctx.brushes->CreateTextLayout(
-                    TrZhEnC(L"遵循系统电源计划", L"System power plan"),
-                    TextFormatRole::Caption,
-                    hint_rc.Width(),
-                    hint_rc.Height(),
-                    true)) {
-                hl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                ctx.dc->DrawTextLayout(D2D1::Point2F(hint_rc.left, hint_rc.top), hl.Get(), text_secondary);
-            }
-            right_limit = hint_rc.left - 8.0f;
         }
 
         // Row label (regular Body weight even when active)
@@ -451,6 +428,54 @@ void KeepAwakeSubView::OnPaint(const PaintContext& ctx) {
                     row_rc.Height(),
                     true)) {
                 ctx.dc->DrawTextLayout(D2D1::Point2F(label_x, row_rc.top), ll.Get(), text_primary);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Keep Screen On Row (Divider + Monochrome Icon + Label + Pill Toggle)
+    // ------------------------------------------------------------------------
+    const RectF screen_rc = GetScreenToggleRowRectLocal();
+    if (divider_brush != nullptr) {
+        const float sep_y = LayoutEngine::SnapDipToPixel(screen_rc.top - kSectionGapDip, ctx.dpi);
+        if (sep_y >= vp.top - 2.0f && sep_y <= vp.bottom + 2.0f) {
+            ctx.dc->DrawLine(
+                D2D1::Point2F(screen_rc.left + 6.0f, sep_y),
+                D2D1::Point2F(screen_rc.right - 6.0f, sep_y),
+                divider_brush,
+                1.0f);
+        }
+    }
+
+    if (screen_rc.bottom >= vp.top - 2.0f && screen_rc.top <= vp.bottom + 2.0f) {
+        const RectF icon_rc = RectF::FromXYWH(
+            screen_rc.left + 12.0f,
+            screen_rc.top,
+            22.0f,
+            screen_rc.Height());
+        if (text_secondary != nullptr) {
+            ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::SecondScreen, icon_rc, text_secondary, 15.0f);
+        }
+
+        const RectF sw_rc = GetScreenToggleSwitchRectLocal();
+        const bool sw_hov = (hovered_zone_ == HitZone::KeepScreenOnSwitch);
+        const bool sw_prs = (pressed_zone_ == HitZone::KeepScreenOnSwitch);
+        qs_style::DrawToggleSwitch(
+            ctx.dc, ctx.brushes, sw_rc, snapshot_.keep_screen_on, true, is_dark_theme, sw_hov, sw_prs, op);
+        if (IsKbFocusRingVisible() && kb_focus_zone_ == HitZone::KeepScreenOnSwitch) {
+            qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, screen_rc, 6.0f, op);
+        }
+
+        const float text_x = icon_rc.right + 8.0f;
+        const float text_w = (std::max)(40.0f, sw_rc.left - 10.0f - text_x);
+        if (text_primary != nullptr) {
+            if (auto tl = ctx.brushes->GetOrCreateTextLayout(
+                    TrZhEnC(L"保持屏幕常亮", L"Keep screen on"),
+                    TextFormatRole::Body,
+                    text_w,
+                    screen_rc.Height(),
+                    true)) {
+                ctx.dc->DrawTextLayout(D2D1::Point2F(text_x, screen_rc.top), tl.Get(), text_primary);
             }
         }
     }
@@ -504,7 +529,9 @@ void KeepAwakeSubView::OnMouseUp(MouseEvent& event) {
     hovered_zone_ = released;
 
     if (released == armed) {
-        if (armed == HitZone::KeepScreenOnCard) {
+        if (armed == HitZone::HeaderToggleSwitch) {
+            ToggleMaster();
+        } else if (armed == HitZone::KeepScreenOnSwitch) {
             ToggleKeepScreenOn();
         } else {
             const size_t idx = static_cast<size_t>(
@@ -546,6 +573,55 @@ void KeepAwakeSubView::OnMouseWheel(MouseEvent& event) {
     }
 }
 
+void KeepAwakeSubView::OnSubViewHidden() {
+    hovered_zone_ = HitZone::None;
+    pressed_zone_ = HitZone::None;
+    smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+}
+
+void KeepAwakeSubView::OnFocusGained() {
+    if (kb_focus_zone_ == HitZone::None) {
+        kb_focus_zone_ = HitZone::HeaderToggleSwitch;
+    }
+    Invalidate();
+}
+
+void KeepAwakeSubView::OnFocusLost() {
+    Invalidate();
+}
+
+bool KeepAwakeSubView::IsKbFocusRingVisible() const noexcept {
+    return IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard();
+}
+
+void KeepAwakeSubView::ScrollZoneIntoView(HitZone zone) {
+    if (zone == HitZone::None || zone == HitZone::HeaderToggleSwitch) {
+        return;
+    }
+    const RectF vp = GetBodyViewportRectLocal();
+    const RectF rc = (zone == HitZone::KeepScreenOnSwitch)
+        ? GetScreenToggleRowRectLocal()
+        : GetModeRowRectLocal(static_cast<size_t>(
+              static_cast<uint8_t>(zone) - static_cast<uint8_t>(HitZone::ModeRow0)));
+    if (rc.bottom > vp.bottom) {
+        scroll_offset_y_ = std::clamp(scroll_offset_y_ + (rc.bottom - vp.bottom), 0.0f, GetMaxScrollY());
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+    } else if (rc.top < vp.top) {
+        scroll_offset_y_ = std::clamp(scroll_offset_y_ - (vp.top - rc.top), 0.0f, GetMaxScrollY());
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+    }
+}
+
+void KeepAwakeSubView::FocusZone(HitZone zone, bool from_kb) {
+    if (zone == HitZone::None) {
+        return;
+    }
+    kb_focus_zone_ = zone;
+    ScrollZoneIntoView(zone);
+    RequestFocus(from_kb);
+    Invalidate();
+}
+
 void KeepAwakeSubView::OnKeyDown(KeyEvent& event) {
     if (event.virtual_key == VK_ESCAPE || event.virtual_key == VK_BACK) {
         if (on_back_requested_) {
@@ -555,31 +631,127 @@ void KeepAwakeSubView::OnKeyDown(KeyEvent& event) {
         return;
     }
 
-    if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
-        size_t cur = GetActiveModeRowIndex();
-        if (static_cast<uint8_t>(hovered_zone_) >= static_cast<uint8_t>(HitZone::ModeRow0)) {
-            cur = static_cast<size_t>(
-                static_cast<uint8_t>(hovered_zone_) - static_cast<uint8_t>(HitZone::ModeRow0));
+    Widget* cur_focus = (GetHost() != nullptr) ? GetHost()->GetFocusedWidget() : nullptr;
+    const bool back_usable = (back_btn_ && back_btn_->IsVisible() && back_btn_->IsEnabled());
+    static constexpr std::array<HitZone, 6> kNavOrder = {
+        HitZone::HeaderToggleSwitch,
+        HitZone::ModeRow0,
+        HitZone::ModeRow1,
+        HitZone::ModeRow2,
+        HitZone::ModeRow3,
+        HitZone::KeepScreenOnSwitch,
+    };
+
+    if (event.virtual_key == VK_TAB) {
+        struct Stop {
+            Widget* widget{nullptr};
+            HitZone zone{HitZone::None};
+        };
+        std::vector<Stop> stops;
+        if (back_usable) stops.push_back({back_btn_.get()});
+        stops.push_back({nullptr, HitZone::HeaderToggleSwitch});
+        HitZone mode_zone = HitZone::ModeRow0;
+        if (static_cast<uint8_t>(kb_focus_zone_) >= static_cast<uint8_t>(HitZone::ModeRow0)) {
+            mode_zone = kb_focus_zone_;
+        } else if (const auto active_row = GetActiveModeRowIndex(); active_row.has_value()) {
+            mode_zone = static_cast<HitZone>(static_cast<uint8_t>(HitZone::ModeRow0) + *active_row);
         }
-        const size_t count = kKeepAwakeModes.size();
-        const size_t next = (event.virtual_key == VK_UP)
-            ? ((cur + count - 1) % count)
-            : ((cur + 1) % count);
-        hovered_zone_ = static_cast<HitZone>(static_cast<uint8_t>(HitZone::ModeRow0) + next);
-        Invalidate();
+        stops.push_back({nullptr, mode_zone});
+        stops.push_back({nullptr, HitZone::KeepScreenOnSwitch});
+
+        const bool forward = !HasKeyModifier(event.modifiers, KeyModifiers::Shift);
+        size_t next_pos = forward ? 0 : (stops.size() - 1);
+        for (size_t i = 0; i < stops.size(); ++i) {
+            const bool match = (stops[i].widget != nullptr)
+                ? (cur_focus == stops[i].widget)
+                : (cur_focus == this &&
+                   ((stops[i].zone == kb_focus_zone_) ||
+                    (static_cast<uint8_t>(stops[i].zone) >= static_cast<uint8_t>(HitZone::ModeRow0) &&
+                     static_cast<uint8_t>(kb_focus_zone_) >= static_cast<uint8_t>(HitZone::ModeRow0))));
+            if (match) {
+                next_pos = forward ? ((i + 1) % stops.size()) : ((i + stops.size() - 1) % stops.size());
+                break;
+            }
+        }
+        if (stops[next_pos].widget != nullptr) {
+            stops[next_pos].widget->RequestFocus(true);
+        } else {
+            FocusZone(stops[next_pos].zone, true);
+        }
         event.handled = true;
         return;
     }
 
-    if (event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) {
-        if (hovered_zone_ == HitZone::KeepScreenOnCard) {
-            ToggleKeepScreenOn();
-        } else {
-            size_t idx = GetActiveModeRowIndex();
-            if (static_cast<uint8_t>(hovered_zone_) >= static_cast<uint8_t>(HitZone::ModeRow0)) {
-                idx = static_cast<size_t>(
-                    static_cast<uint8_t>(hovered_zone_) - static_cast<uint8_t>(HitZone::ModeRow0));
+    if (cur_focus == back_btn_.get()) {
+        if (event.virtual_key == VK_RIGHT) {
+            FocusZone(HitZone::HeaderToggleSwitch, true);
+        } else if (event.virtual_key == VK_DOWN) {
+            FocusZone(HitZone::ModeRow0, true);
+        }
+        if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT ||
+            event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+        if (kb_focus_zone_ == HitZone::HeaderToggleSwitch && event.virtual_key == VK_LEFT && back_usable) {
+            back_btn_->RequestFocus(true);
+        }
+        event.handled = true;
+        return;
+    }
+
+    if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
+        event.virtual_key == VK_HOME || event.virtual_key == VK_END) {
+        const bool was_kb = (cur_focus == this && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard());
+        if (event.virtual_key == VK_HOME) {
+            FocusZone(kNavOrder.front(), true);
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_END) {
+            FocusZone(kNavOrder.back(), true);
+            event.handled = true;
+            return;
+        }
+        size_t cur = 0;
+        bool found = false;
+        for (size_t i = 0; i < kNavOrder.size(); ++i) {
+            if (kb_focus_zone_ == kNavOrder[i]) {
+                cur = i;
+                found = true;
+                break;
             }
+        }
+        if (!was_kb || !found) {
+            FocusZone((event.virtual_key == VK_UP) ? kNavOrder.back() : kNavOrder.front(), true);
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_UP && cur == 0 && back_usable) {
+            back_btn_->RequestFocus(true);
+            event.handled = true;
+            return;
+        }
+        const size_t next = (event.virtual_key == VK_UP)
+            ? ((cur + kNavOrder.size() - 1u) % kNavOrder.size())
+            : ((cur + 1u) % kNavOrder.size());
+        FocusZone(kNavOrder[next], true);
+        event.handled = true;
+        return;
+    }
+
+    if ((event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) && cur_focus == this) {
+        if (auto* host = GetHost()) host->SetFocusFromKeyboard(true);
+        if (kb_focus_zone_ == HitZone::HeaderToggleSwitch) {
+            ToggleMaster();
+        } else if (kb_focus_zone_ == HitZone::KeepScreenOnSwitch) {
+            ToggleKeepScreenOn();
+        } else if (static_cast<uint8_t>(kb_focus_zone_) >= static_cast<uint8_t>(HitZone::ModeRow0)) {
+            const size_t idx = static_cast<size_t>(
+                static_cast<uint8_t>(kb_focus_zone_) - static_cast<uint8_t>(HitZone::ModeRow0));
             ApplyModeRow(idx);
         }
         event.handled = true;

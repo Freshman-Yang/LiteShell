@@ -84,6 +84,8 @@ public:
     void OnPaint(const PaintContext& ctx) override;
     void OnMouseWheel(MouseEvent& event) override;
     void OnKeyDown(KeyEvent& event) override;
+    void OnFocusGained() override;
+    void OnFocusLost() override;
 
 private:
     class ContentViewport;
@@ -169,6 +171,11 @@ private:
     void ScrollByWheelDelta(float wheel_delta, int16_t raw_wheel_delta, std::optional<PointF> viewport_cursor_pt);
     void EnsureDeviceRowVisible(ViewportHit hit);
     void EnsureAppCardVisible(size_t session_index);
+    void ScrollContentBandIntoView(float content_top, float content_h);
+    [[nodiscard]] bool IsKbFocusRingVisible() const noexcept;
+    [[nodiscard]] bool IsViewportHitValid(ViewportHit hit) const noexcept;
+    void EnsureValidKbFocus() noexcept;
+    void FocusViewportHit(ViewportHit hit, bool from_kb = true);
     void ApplyStyleToSlider(SliderControl* slider) const;
     void SyncOutputSliderVisuals();
     void SyncMicSliderVisuals();
@@ -204,6 +211,7 @@ private:
 
     std::optional<ViewportHit> hovered_hit_;
     std::optional<ViewportHit> pressed_hit_;
+    std::optional<ViewportHit> kb_focus_hit_;
     ui::InlineVerticalScrollbar scrollbar_;
     ui::SmoothScrollController smooth_scroll_;
     float scroll_offset_y_ = 0.0f;

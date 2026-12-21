@@ -1,6 +1,7 @@
 #include "os/pch.h"
 #include "ProjectionSubView.h"
 #include "QuickSettingsStyle.h"
+#include "os/services/SystemSettingsService.h"
 
 namespace liteshell::modules {
 
@@ -82,106 +83,34 @@ void ProjectionSubView::OnSubViewShown() noexcept {
 }
 
 uint32_t ProjectionSubView::CountAvailableDisplayTargets() noexcept {
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        UINT32 path_count = 0;
-        UINT32 mode_count = 0;
-        if (::GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &path_count, &mode_count) != ERROR_SUCCESS ||
-            path_count == 0) {
-            return 0;
-        }
-        std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
-        std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
-        const LONG qret = ::QueryDisplayConfig(
-            QDC_ALL_PATHS,
-            &path_count,
-            paths.data(),
-            &mode_count,
-            modes.data(),
-            nullptr);
-        if (qret == ERROR_INSUFFICIENT_BUFFER) {
-            continue;
-        }
-        if (qret != ERROR_SUCCESS) {
-            return 0;
-        }
-
-        struct TargetKey {
-            LONG high;
-            DWORD low;
-            UINT32 id;
-            bool operator==(const TargetKey&) const noexcept = default;
-        };
-        std::vector<TargetKey> unique_targets;
-        unique_targets.reserve(4);
-        for (UINT32 i = 0; i < path_count; ++i) {
-            const auto& ti = paths[i].targetInfo;
-            if (!ti.targetAvailable) {
-                continue;
-            }
-            const TargetKey key{ti.adapterId.HighPart, ti.adapterId.LowPart, ti.id};
-            if (std::find(unique_targets.begin(), unique_targets.end(), key) == unique_targets.end()) {
-                unique_targets.push_back(key);
-            }
-        }
-        return static_cast<uint32_t>(unique_targets.size());
-    }
-    return 0;
+    return os::CountAvailableDisplayTargets();
 }
 
 ProjectionTopologyMode ProjectionSubView::QuerySystemTopologyMode() noexcept {
-    if (CountAvailableDisplayTargets() == 1) {
-        return ProjectionTopologyMode::Internal;
+    switch (os::QueryDisplayTopologyMode()) {
+        case os::DisplayTopologyMode::Clone:
+            return ProjectionTopologyMode::Clone;
+        case os::DisplayTopologyMode::Extend:
+            return ProjectionTopologyMode::Extend;
+        case os::DisplayTopologyMode::External:
+            return ProjectionTopologyMode::External;
+        case os::DisplayTopologyMode::Internal:
+        default:
+            return ProjectionTopologyMode::Internal;
     }
-
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        UINT32 path_count = 0;
-        UINT32 mode_count = 0;
-        if (::GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &path_count, &mode_count) != ERROR_SUCCESS ||
-            path_count == 0) {
-            break;
-        }
-        std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
-        std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
-        DISPLAYCONFIG_TOPOLOGY_ID current_topology = DISPLAYCONFIG_TOPOLOGY_INTERNAL;
-        const LONG qret = ::QueryDisplayConfig(
-            QDC_DATABASE_CURRENT,
-            &path_count,
-            paths.data(),
-            &mode_count,
-            modes.data(),
-            &current_topology);
-        if (qret == ERROR_INSUFFICIENT_BUFFER) {
-            continue;
-        }
-        if (qret == ERROR_SUCCESS) {
-            switch (current_topology) {
-                case DISPLAYCONFIG_TOPOLOGY_CLONE:
-                    return ProjectionTopologyMode::Clone;
-                case DISPLAYCONFIG_TOPOLOGY_EXTEND:
-                    return ProjectionTopologyMode::Extend;
-                case DISPLAYCONFIG_TOPOLOGY_EXTERNAL:
-                    return ProjectionTopologyMode::External;
-                case DISPLAYCONFIG_TOPOLOGY_INTERNAL:
-                default:
-                    return ProjectionTopologyMode::Internal;
-            }
-        }
-        break;
-    }
-    return ProjectionTopologyMode::Internal;
 }
 
 UINT32 ProjectionSubView::ToSetDisplayConfigFlag(ProjectionTopologyMode mode) noexcept {
     switch (mode) {
         case ProjectionTopologyMode::Clone:
-            return SDC_APPLY | SDC_TOPOLOGY_CLONE;
+            return os::ToSetDisplayConfigFlag(os::DisplayTopologyMode::Clone);
         case ProjectionTopologyMode::Extend:
-            return SDC_APPLY | SDC_TOPOLOGY_EXTEND;
+            return os::ToSetDisplayConfigFlag(os::DisplayTopologyMode::Extend);
         case ProjectionTopologyMode::External:
-            return SDC_APPLY | SDC_TOPOLOGY_EXTERNAL;
+            return os::ToSetDisplayConfigFlag(os::DisplayTopologyMode::External);
         case ProjectionTopologyMode::Internal:
         default:
-            return SDC_APPLY | SDC_TOPOLOGY_INTERNAL;
+            return os::ToSetDisplayConfigFlag(os::DisplayTopologyMode::Internal);
     }
 }
 
@@ -364,6 +293,9 @@ void ProjectionSubView::OnPaint(const PaintContext& ctx) {
         if (is_active) {
             qs_style::PaintRowAccentIndicator(ctx.dc, ctx.brushes, row_rc, op);
         }
+        if (IsKbFocusRingVisible() && kb_focus_index_ == i) {
+            qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
+        }
 
         // Option Icon
         const RectF icon_rc = RectF::FromXYWH(row_rc.left + 12.0f, row_rc.top, 26.0f, row_rc.Height());
@@ -442,13 +374,67 @@ void ProjectionSubView::OnMouseUp(MouseEvent& event) {
         ReleaseMouseCapture();
 
         const auto released = HitTestOptionRow(event.local_pos_dip);
+        hovered_index_ = released;
         if (released.has_value() && *released == idx && idx < kProjectionOptions.size()) {
+            kb_focus_index_ = idx;
             (void)ApplyTopologyMode(kProjectionOptions[idx].mode);
         } else {
             Invalidate();
         }
         event.handled = true;
     }
+}
+
+void ProjectionSubView::OnMouseCaptureLost() {
+    if (pressed_index_.has_value()) {
+        pressed_index_.reset();
+        Invalidate();
+    }
+}
+
+void ProjectionSubView::OnSubViewHidden() noexcept {
+    hovered_index_.reset();
+    pressed_index_.reset();
+    smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+}
+
+void ProjectionSubView::OnFocusGained() {
+    if (kb_focus_index_ >= kProjectionOptions.size()) {
+        kb_focus_index_ = static_cast<size_t>(active_mode_);
+    }
+    Invalidate();
+}
+
+void ProjectionSubView::OnFocusLost() {
+    Invalidate();
+}
+
+bool ProjectionSubView::IsKbFocusRingVisible() const noexcept {
+    return IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard();
+}
+
+void ProjectionSubView::ScrollOptionIntoView(size_t idx) {
+    const RectF vp = GetListViewportRectLocal();
+    const float row_top = vp.top - scroll_offset_y_ +
+        static_cast<float>(idx) * (kOptionRowHeightDip + kOptionRowGapDip);
+    const float row_bottom = row_top + kOptionRowHeightDip;
+    if (row_bottom > vp.bottom) {
+        scroll_offset_y_ = std::clamp(scroll_offset_y_ + (row_bottom - vp.bottom), 0.0f, GetMaxScrollY());
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+    } else if (row_top < vp.top) {
+        scroll_offset_y_ = std::clamp(scroll_offset_y_ - (vp.top - row_top), 0.0f, GetMaxScrollY());
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+    }
+}
+
+void ProjectionSubView::FocusOption(size_t idx, bool from_kb) {
+    if (idx >= kProjectionOptions.size()) {
+        return;
+    }
+    kb_focus_index_ = idx;
+    ScrollOptionIntoView(idx);
+    RequestFocus(from_kb);
+    Invalidate();
 }
 
 void ProjectionSubView::OnMouseWheel(MouseEvent& event) {
@@ -482,23 +468,66 @@ void ProjectionSubView::OnKeyDown(KeyEvent& event) {
         return;
     }
 
-    if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
-        const size_t cur = hovered_index_.value_or(static_cast<size_t>(active_mode_));
-        const size_t count = kProjectionOptions.size();
-        const size_t next = (event.virtual_key == VK_UP)
-            ? ((cur + count - 1) % count)
-            : ((cur + 1) % count);
-        hovered_index_ = next;
-        Invalidate();
+    Widget* cur_focus = (GetHost() != nullptr) ? GetHost()->GetFocusedWidget() : nullptr;
+    const bool back_usable = (back_btn_ && back_btn_->IsVisible() && back_btn_->IsEnabled());
+    const size_t count = kProjectionOptions.size();
+
+    if (event.virtual_key == VK_TAB) {
+        if (cur_focus == back_btn_.get()) {
+            FocusOption(std::min(kb_focus_index_, count - 1), true);
+        } else if (back_usable) {
+            back_btn_->RequestFocus(true);
+        } else {
+            FocusOption(std::min(kb_focus_index_, count - 1), true);
+        }
         event.handled = true;
         return;
     }
 
-    if (event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) {
-        const size_t idx = hovered_index_.value_or(static_cast<size_t>(active_mode_));
-        if (idx < kProjectionOptions.size()) {
-            (void)ApplyTopologyMode(kProjectionOptions[idx].mode);
+    if (cur_focus == back_btn_.get()) {
+        if (event.virtual_key == VK_DOWN) {
+            FocusOption(0, true);
         }
+        if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
+            event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+            event.handled = true;
+        }
+        return;
+    }
+
+    if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+        event.handled = true;
+        return;
+    }
+
+    if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
+        event.virtual_key == VK_HOME || event.virtual_key == VK_END) {
+        const bool was_kb = (cur_focus == this && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard());
+        size_t cur = was_kb ? std::min(kb_focus_index_, count - 1) : static_cast<size_t>(active_mode_);
+        size_t next = cur;
+        if (event.virtual_key == VK_HOME) {
+            next = 0;
+        } else if (event.virtual_key == VK_END) {
+            next = count - 1;
+        } else if (event.virtual_key == VK_UP) {
+            if (was_kb && cur == 0 && back_usable) {
+                back_btn_->RequestFocus(true);
+                event.handled = true;
+                return;
+            }
+            next = (cur > 0) ? (cur - 1) : (count - 1);
+        } else {
+            next = (cur + 1 < count) ? (cur + 1) : 0;
+        }
+        FocusOption(next, true);
+        event.handled = true;
+        return;
+    }
+
+    if ((event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) && cur_focus == this) {
+        if (auto* host = GetHost()) host->SetFocusFromKeyboard(true);
+        const size_t idx = std::min(kb_focus_index_, count - 1);
+        (void)ApplyTopologyMode(kProjectionOptions[idx].mode);
         event.handled = true;
     }
 }

@@ -12,6 +12,9 @@ using PFN_InternalSetDeviceTemperature =
 constexpr wchar_t kRegistrySubKey[] = L"Software\\LiteShell\\QuickSettings";
 constexpr wchar_t kRegValueEnabled[] = L"NightLightEnabled";
 constexpr wchar_t kRegValueKelvin[] = L"NightLightKelvin";
+constexpr wchar_t kRegValueScheduleEnabled[] = L"NightLightScheduleEnabled";
+constexpr wchar_t kRegValueScheduleStartHour[] = L"NightLightScheduleStartHour";
+constexpr wchar_t kRegValueScheduleEndHour[] = L"NightLightScheduleEndHour";
 
 constexpr int32_t kKelvinStepPerPercent = 42; // (6000 - 1800) / 100
 constexpr float kMinDriverKelvin = 1200.0f;
@@ -19,6 +22,33 @@ constexpr float kNeutralKelvinF = static_cast<float>(NightLightService::kNeutral
 
 constexpr int kTransitionSteps = 14;
 constexpr auto kTransitionStepInterval = std::chrono::milliseconds(20); // ~280ms total
+
+[[nodiscard]] constexpr int32_t NormalizeHour(int32_t h) noexcept {
+    return ((h % 24) + 24) % 24;
+}
+
+[[nodiscard]] bool IsHourInWindow(int32_t hour, int32_t start_hour, int32_t end_hour) noexcept {
+    if (start_hour == end_hour) {
+        return false;
+    }
+    return (start_hour < end_hour)
+        ? (hour >= start_hour && hour < end_hour)
+        : (hour >= start_hour || hour < end_hour);
+}
+
+[[nodiscard]] uint32_t MsUntilNextBoundary(
+    const SYSTEMTIME& local, int32_t start_hour, int32_t end_hour, bool in_window) noexcept {
+    constexpr int64_t kMsPerDay = 86400000LL;
+    const int64_t now_ms =
+        ((static_cast<int64_t>(local.wHour) * 60LL + local.wMinute) * 60LL + local.wSecond) * 1000LL +
+        local.wMilliseconds;
+    const int64_t target_ms = static_cast<int64_t>(in_window ? end_hour : start_hour) * 3600000LL;
+    int64_t delta = target_ms - now_ms;
+    if (delta <= 0) {
+        delta += kMsPerDay;
+    }
+    return static_cast<uint32_t>(std::clamp<int64_t>(delta + 100LL, 250LL, 60000LL));
+}
 
 class ScopedDC final {
 public:
@@ -116,9 +146,16 @@ std::vector<std::wstring> EnumerateMonitorDeviceNames() noexcept {
     return devices;
 }
 
-void LoadPersistedState(bool& out_enabled, int32_t& out_kelvin) noexcept {
-    out_enabled = false;
-    out_kelvin = NightLightService::kDefaultWarmKelvin;
+struct PersistedNightLightState {
+    bool manual_enabled = false;
+    int32_t kelvin = NightLightService::kDefaultWarmKelvin;
+    bool schedule_enabled = false;
+    int32_t schedule_start_hour = NightLightService::kDefaultScheduleStartHour;
+    int32_t schedule_end_hour = NightLightService::kDefaultScheduleEndHour;
+};
+
+void LoadPersistedState(PersistedNightLightState& out) noexcept {
+    out = {};
 
     HKEY key = nullptr;
     if (::RegOpenKeyExW(HKEY_CURRENT_USER, kRegistrySubKey, 0, KEY_READ, &key) != ERROR_SUCCESS ||
@@ -126,39 +163,38 @@ void LoadPersistedState(bool& out_enabled, int32_t& out_kelvin) noexcept {
         return;
     }
 
-    DWORD enabled_dw = 0;
-    DWORD enabled_size = sizeof(enabled_dw);
-    if (::RegGetValueW(
-            key,
-            nullptr,
-            kRegValueEnabled,
-            RRF_RT_REG_DWORD,
-            nullptr,
-            &enabled_dw,
-            &enabled_size) == ERROR_SUCCESS) {
-        out_enabled = (enabled_dw != 0);
-    }
+    auto read_dword = [key](const wchar_t* name, DWORD& value) noexcept -> bool {
+        DWORD sz = sizeof(value);
+        return ::RegGetValueW(key, nullptr, name, RRF_RT_REG_DWORD, nullptr, &value, &sz) == ERROR_SUCCESS;
+    };
 
-    DWORD kelvin_dw = 0;
-    DWORD kelvin_size = sizeof(kelvin_dw);
-    if (::RegGetValueW(
-            key,
-            nullptr,
-            kRegValueKelvin,
-            RRF_RT_REG_DWORD,
-            nullptr,
-            &kelvin_dw,
-            &kelvin_size) == ERROR_SUCCESS) {
-        out_kelvin = std::clamp(
-            static_cast<int32_t>(kelvin_dw),
+    DWORD dw = 0;
+    if (read_dword(kRegValueEnabled, dw)) {
+        out.manual_enabled = (dw != 0);
+    }
+    if (read_dword(kRegValueKelvin, dw)) {
+        out.kelvin = std::clamp(
+            static_cast<int32_t>(dw),
             NightLightService::kMinWarmKelvin,
             NightLightService::kMaxWarmKelvin);
+    }
+    if (read_dword(kRegValueScheduleEnabled, dw)) {
+        out.schedule_enabled = (dw != 0);
+    }
+    if (read_dword(kRegValueScheduleStartHour, dw)) {
+        out.schedule_start_hour = NormalizeHour(static_cast<int32_t>(dw));
+    }
+    if (read_dword(kRegValueScheduleEndHour, dw)) {
+        out.schedule_end_hour = NormalizeHour(static_cast<int32_t>(dw));
+    }
+    if (out.schedule_start_hour == out.schedule_end_hour) {
+        out.schedule_end_hour = (out.schedule_start_hour + 10) % 24;
     }
 
     (void)::RegCloseKey(key);
 }
 
-void SavePersistedState(bool enabled, int32_t kelvin) noexcept {
+void SavePersistedState(const PersistedNightLightState& state) noexcept {
     HKEY key = nullptr;
     if (::RegCreateKeyExW(
             HKEY_CURRENT_USER,
@@ -174,26 +210,32 @@ void SavePersistedState(bool enabled, int32_t kelvin) noexcept {
         return;
     }
 
-    const DWORD enabled_dw = enabled ? 1u : 0u;
-    const DWORD kelvin_dw = static_cast<DWORD>(std::clamp(
-        kelvin,
-        NightLightService::kMinWarmKelvin,
-        NightLightService::kMaxWarmKelvin));
+    auto write_dword = [key](const wchar_t* name, DWORD value) noexcept {
+        (void)::RegSetValueExW(
+            key,
+            name,
+            0,
+            REG_DWORD,
+            reinterpret_cast<const BYTE*>(&value),
+            sizeof(value));
+    };
 
-    (void)::RegSetValueExW(
-        key,
-        kRegValueEnabled,
-        0,
-        REG_DWORD,
-        reinterpret_cast<const BYTE*>(&enabled_dw),
-        sizeof(enabled_dw));
-    (void)::RegSetValueExW(
-        key,
+    const int32_t start_h = NormalizeHour(state.schedule_start_hour);
+    int32_t end_h = NormalizeHour(state.schedule_end_hour);
+    if (start_h == end_h) {
+        end_h = (start_h + 10) % 24;
+    }
+
+    write_dword(kRegValueEnabled, state.manual_enabled ? 1u : 0u);
+    write_dword(
         kRegValueKelvin,
-        0,
-        REG_DWORD,
-        reinterpret_cast<const BYTE*>(&kelvin_dw),
-        sizeof(kelvin_dw));
+        static_cast<DWORD>(std::clamp(
+            state.kelvin,
+            NightLightService::kMinWarmKelvin,
+            NightLightService::kMaxWarmKelvin)));
+    write_dword(kRegValueScheduleEnabled, state.schedule_enabled ? 1u : 0u);
+    write_dword(kRegValueScheduleStartHour, static_cast<DWORD>(start_h));
+    write_dword(kRegValueScheduleEndHour, static_cast<DWORD>(end_h));
 
     (void)::RegCloseKey(key);
 }
@@ -210,32 +252,59 @@ struct NightLightService::Impl final {
         Shutdown();
     }
 
+    void QueuePersistLocked() noexcept {
+        pending_persist_ = true;
+        persist_state_.manual_enabled = manual_enabled_;
+        persist_state_.kelvin = snapshot_.temperature_kelvin;
+        persist_state_.schedule_enabled = snapshot_.schedule_enabled;
+        persist_state_.schedule_start_hour = snapshot_.schedule_start_hour;
+        persist_state_.schedule_end_hour = snapshot_.schedule_end_hour;
+    }
+
     bool Initialize(StateChangedCallback cb) {
         LoadMscmsExports();
 
-        bool loaded_enabled = false;
-        int32_t loaded_kelvin = kDefaultWarmKelvin;
-        LoadPersistedState(loaded_enabled, loaded_kelvin);
-        const int32_t loaded_strength = KelvinToStrengthPercent(loaded_kelvin);
+        PersistedNightLightState loaded{};
+        LoadPersistedState(loaded);
+        const int32_t loaded_strength = KelvinToStrengthPercent(loaded.kelvin);
+
+        SYSTEMTIME st{};
+        ::GetLocalTime(&st);
 
         {
             std::lock_guard lock(mutex_);
             if (cb) {
                 state_changed_cb_ = std::move(cb);
             }
+            manual_enabled_ = loaded.manual_enabled;
+            bool initial_enabled = manual_enabled_;
+            if (loaded.schedule_enabled && loaded.schedule_start_hour != loaded.schedule_end_hour) {
+                const bool in_win = IsHourInWindow(
+                    static_cast<int32_t>(st.wHour),
+                    loaded.schedule_start_hour,
+                    loaded.schedule_end_hour);
+                last_schedule_in_window_ = in_win;
+                initial_enabled = in_win;
+            } else {
+                last_schedule_in_window_.reset();
+            }
+
             snapshot_.is_supported = true;
-            snapshot_.enabled = loaded_enabled;
-            snapshot_.temperature_kelvin = loaded_kelvin;
+            snapshot_.enabled = initial_enabled;
+            snapshot_.temperature_kelvin = loaded.kelvin;
             snapshot_.strength_percent = loaded_strength;
+            snapshot_.schedule_enabled = loaded.schedule_enabled;
+            snapshot_.schedule_start_hour = loaded.schedule_start_hour;
+            snapshot_.schedule_end_hour = loaded.schedule_end_hour;
 
             stop_requested_ = false;
             current_applied_kelvin_ = kNeutralKelvinF;
-            target_kelvin_ = loaded_enabled ? static_cast<float>(loaded_kelvin) : kNeutralKelvinF;
-            pending_apply_ = loaded_enabled;
-            pending_animate_ = loaded_enabled;
+            target_kelvin_ = initial_enabled ? static_cast<float>(loaded.kelvin) : kNeutralKelvinF;
+            pending_apply_ = initial_enabled;
+            pending_animate_ = initial_enabled;
             pending_persist_ = false;
-            persist_enabled_ = loaded_enabled;
-            persist_kelvin_ = loaded_kelvin;
+            pending_schedule_check_ = false;
+            persist_state_ = loaded;
             notify_initial_snapshot_ = (state_changed_cb_ != nullptr);
             ++request_generation_;
         }
@@ -265,22 +334,37 @@ struct NightLightService::Impl final {
 
         // Flush any unpersisted preference change before releasing resources.
         bool flush_persist = false;
-        bool flush_enabled = false;
-        int32_t flush_kelvin = kDefaultWarmKelvin;
+        PersistedNightLightState flush_state{};
         {
             std::lock_guard lock(mutex_);
             if (pending_persist_) {
                 flush_persist = true;
-                flush_enabled = persist_enabled_;
-                flush_kelvin = persist_kelvin_;
+                flush_state = persist_state_;
                 pending_persist_ = false;
             }
         }
         if (flush_persist) {
-            SavePersistedState(flush_enabled, flush_kelvin);
+            SavePersistedState(flush_state);
         }
 
         UnloadMscmsExports();
+    }
+
+    void ApplyManualEnabledLocked(bool next_enabled, bool animate) noexcept {
+        if (!snapshot_.schedule_enabled || snapshot_.schedule_start_hour == snapshot_.schedule_end_hour) {
+            manual_enabled_ = next_enabled;
+            QueuePersistLocked();
+        } else if (!next_enabled && manual_enabled_) {
+            manual_enabled_ = false;
+            QueuePersistLocked();
+        }
+
+        snapshot_.enabled = next_enabled;
+        target_kelvin_ =
+            next_enabled ? static_cast<float>(snapshot_.temperature_kelvin) : kNeutralKelvinF;
+        pending_apply_ = true;
+        pending_animate_ = animate;
+        ++request_generation_;
     }
 
     void SetEnabled(bool enabled, bool animate) {
@@ -288,27 +372,21 @@ struct NightLightService::Impl final {
         StateChangedCallback cb_copy;
         bool notify_worker = false;
         bool persist_sync = false;
+        PersistedNightLightState sync_state{};
 
         {
             std::lock_guard lock(mutex_);
             if (snapshot_.enabled == enabled) {
                 return;
             }
-            snapshot_.enabled = enabled;
-            target_kelvin_ =
-                enabled ? static_cast<float>(snapshot_.temperature_kelvin) : kNeutralKelvinF;
-            pending_apply_ = true;
-            pending_animate_ = animate;
-            pending_persist_ = true;
-            persist_enabled_ = enabled;
-            persist_kelvin_ = snapshot_.temperature_kelvin;
-            ++request_generation_;
+            ApplyManualEnabledLocked(enabled, animate);
 
             snap_copy = snapshot_;
             cb_copy = state_changed_cb_;
             notify_worker = worker_thread_.joinable();
-            persist_sync = !notify_worker;
+            persist_sync = !notify_worker && pending_persist_;
             if (persist_sync) {
+                sync_state = persist_state_;
                 pending_persist_ = false;
             }
         }
@@ -316,7 +394,7 @@ struct NightLightService::Impl final {
         if (notify_worker) {
             cv_.notify_one();
         } else if (persist_sync) {
-            SavePersistedState(snap_copy.enabled, snap_copy.temperature_kelvin);
+            SavePersistedState(sync_state);
         }
 
         InvokeCallback(cb_copy, snap_copy);
@@ -327,25 +405,18 @@ struct NightLightService::Impl final {
         StateChangedCallback cb_copy;
         bool notify_worker = false;
         bool persist_sync = false;
+        PersistedNightLightState sync_state{};
 
         {
             std::lock_guard lock(mutex_);
-            const bool next_enabled = !snapshot_.enabled;
-            snapshot_.enabled = next_enabled;
-            target_kelvin_ =
-                next_enabled ? static_cast<float>(snapshot_.temperature_kelvin) : kNeutralKelvinF;
-            pending_apply_ = true;
-            pending_animate_ = animate;
-            pending_persist_ = true;
-            persist_enabled_ = next_enabled;
-            persist_kelvin_ = snapshot_.temperature_kelvin;
-            ++request_generation_;
+            ApplyManualEnabledLocked(!snapshot_.enabled, animate);
 
             snap_copy = snapshot_;
             cb_copy = state_changed_cb_;
             notify_worker = worker_thread_.joinable();
-            persist_sync = !notify_worker;
+            persist_sync = !notify_worker && pending_persist_;
             if (persist_sync) {
+                sync_state = persist_state_;
                 pending_persist_ = false;
             }
         }
@@ -353,7 +424,7 @@ struct NightLightService::Impl final {
         if (notify_worker) {
             cv_.notify_one();
         } else if (persist_sync) {
-            SavePersistedState(snap_copy.enabled, snap_copy.temperature_kelvin);
+            SavePersistedState(sync_state);
         }
 
         InvokeCallback(cb_copy, snap_copy);
@@ -367,6 +438,7 @@ struct NightLightService::Impl final {
         StateChangedCallback cb_copy;
         bool notify_worker = false;
         bool persist_sync = false;
+        PersistedNightLightState sync_state{};
 
         {
             std::lock_guard lock(mutex_);
@@ -376,9 +448,7 @@ struct NightLightService::Impl final {
 
             snapshot_.strength_percent = clamped;
             snapshot_.temperature_kelvin = kelvin;
-            pending_persist_ = true;
-            persist_enabled_ = snapshot_.enabled;
-            persist_kelvin_ = kelvin;
+            QueuePersistLocked();
 
             if (snapshot_.enabled) {
                 target_kelvin_ = static_cast<float>(kelvin);
@@ -390,8 +460,9 @@ struct NightLightService::Impl final {
             snap_copy = snapshot_;
             cb_copy = state_changed_cb_;
             notify_worker = worker_thread_.joinable();
-            persist_sync = !notify_worker;
+            persist_sync = !notify_worker && pending_persist_;
             if (persist_sync) {
+                sync_state = persist_state_;
                 pending_persist_ = false;
             }
         }
@@ -399,22 +470,161 @@ struct NightLightService::Impl final {
         if (notify_worker) {
             cv_.notify_one();
         } else if (persist_sync) {
-            SavePersistedState(snap_copy.enabled, snap_copy.temperature_kelvin);
+            SavePersistedState(sync_state);
         }
 
         InvokeCallback(cb_copy, snap_copy);
+    }
+
+    void SetScheduleEnabled(bool enabled) {
+        NightLightSnapshot snap_copy{};
+        StateChangedCallback cb_copy;
+        bool notify_worker = false;
+        bool persist_sync = false;
+        PersistedNightLightState sync_state{};
+
+        SYSTEMTIME st{};
+        ::GetLocalTime(&st);
+
+        {
+            std::lock_guard lock(mutex_);
+            if (snapshot_.schedule_enabled == enabled) {
+                return;
+            }
+            bool next_enabled = false;
+            if (enabled) {
+                manual_enabled_ = false;
+                const bool in_win = IsHourInWindow(
+                    static_cast<int32_t>(st.wHour),
+                    snapshot_.schedule_start_hour,
+                    snapshot_.schedule_end_hour);
+                last_schedule_in_window_ = in_win;
+                next_enabled = in_win;
+            } else {
+                const bool keep_manual_on =
+                    (snapshot_.enabled && !last_schedule_in_window_.value_or(false));
+                manual_enabled_ = keep_manual_on;
+                last_schedule_in_window_.reset();
+                next_enabled = manual_enabled_;
+            }
+
+            snapshot_.schedule_enabled = enabled;
+            if (next_enabled != snapshot_.enabled) {
+                snapshot_.enabled = next_enabled;
+                target_kelvin_ =
+                    next_enabled ? static_cast<float>(snapshot_.temperature_kelvin) : kNeutralKelvinF;
+                pending_apply_ = true;
+                pending_animate_ = true;
+                ++request_generation_;
+            }
+            QueuePersistLocked();
+
+            snap_copy = snapshot_;
+            cb_copy = state_changed_cb_;
+            notify_worker = worker_thread_.joinable();
+            persist_sync = !notify_worker && pending_persist_;
+            if (persist_sync) {
+                sync_state = persist_state_;
+                pending_persist_ = false;
+            }
+        }
+
+        if (notify_worker) {
+            cv_.notify_one();
+        } else if (persist_sync) {
+            SavePersistedState(sync_state);
+        }
+
+        InvokeCallback(cb_copy, snap_copy);
+    }
+
+    void SetScheduleHours(int32_t start_hour, int32_t end_hour) {
+        const int32_t s = NormalizeHour(start_hour);
+        const int32_t e = NormalizeHour(end_hour);
+        if (s == e) {
+            return;
+        }
+
+        NightLightSnapshot snap_copy{};
+        StateChangedCallback cb_copy;
+        bool notify_worker = false;
+        bool persist_sync = false;
+        PersistedNightLightState sync_state{};
+
+        SYSTEMTIME st{};
+        ::GetLocalTime(&st);
+
+        {
+            std::lock_guard lock(mutex_);
+            if (snapshot_.schedule_start_hour == s && snapshot_.schedule_end_hour == e) {
+                return;
+            }
+            snapshot_.schedule_start_hour = s;
+            snapshot_.schedule_end_hour = e;
+
+            if (snapshot_.schedule_enabled) {
+                const bool in_win = IsHourInWindow(static_cast<int32_t>(st.wHour), s, e);
+                last_schedule_in_window_ = in_win;
+                if (in_win != snapshot_.enabled) {
+                    snapshot_.enabled = in_win;
+                    target_kelvin_ =
+                        in_win ? static_cast<float>(snapshot_.temperature_kelvin) : kNeutralKelvinF;
+                    pending_apply_ = true;
+                    pending_animate_ = true;
+                    ++request_generation_;
+                }
+            }
+            QueuePersistLocked();
+
+            snap_copy = snapshot_;
+            cb_copy = state_changed_cb_;
+            notify_worker = worker_thread_.joinable();
+            persist_sync = !notify_worker && pending_persist_;
+            if (persist_sync) {
+                sync_state = persist_state_;
+                pending_persist_ = false;
+            }
+        }
+
+        if (notify_worker) {
+            cv_.notify_one();
+        } else if (persist_sync) {
+            SavePersistedState(sync_state);
+        }
+
+        InvokeCallback(cb_copy, snap_copy);
+    }
+
+    void OnTimeChanged() {
+        bool should_notify = false;
+        {
+            std::lock_guard lock(mutex_);
+            if (snapshot_.schedule_enabled && worker_thread_.joinable()) {
+                pending_schedule_check_ = true;
+                should_notify = true;
+            }
+        }
+        if (should_notify) {
+            cv_.notify_one();
+        }
     }
 
     void OnDisplayChange() {
         bool should_notify = false;
         {
             std::lock_guard lock(mutex_);
-            if (snapshot_.enabled && worker_thread_.joinable()) {
-                target_kelvin_ = static_cast<float>(snapshot_.temperature_kelvin);
-                pending_apply_ = true;
-                pending_animate_ = false;
-                ++request_generation_;
-                should_notify = true;
+            if (worker_thread_.joinable()) {
+                if (snapshot_.schedule_enabled) {
+                    pending_schedule_check_ = true;
+                    should_notify = true;
+                }
+                if (snapshot_.enabled) {
+                    target_kelvin_ = static_cast<float>(snapshot_.temperature_kelvin);
+                    pending_apply_ = true;
+                    pending_animate_ = false;
+                    ++request_generation_;
+                    should_notify = true;
+                }
             }
         }
         if (should_notify) {
@@ -517,27 +727,75 @@ struct NightLightService::Impl final {
             uint64_t gen = 0;
 
             bool do_persist = false;
-            bool persist_enabled = false;
-            int32_t persist_kelvin = kDefaultWarmKelvin;
+            PersistedNightLightState persist_copy{};
+
+            bool notify_schedule_change = false;
+            NightLightSnapshot schedule_snap_copy{};
+            StateChangedCallback schedule_cb_copy;
 
             {
                 std::unique_lock lock(mutex_);
-                cv_.wait(lock, [this]() {
-                    return stop_requested_ || pending_apply_ || pending_persist_;
-                });
+                auto has_work = [this]() {
+                    return stop_requested_ || pending_apply_ || pending_persist_ || pending_schedule_check_;
+                };
+
+                if (!has_work()) {
+                    if (snapshot_.schedule_enabled &&
+                        snapshot_.schedule_start_hour != snapshot_.schedule_end_hour) {
+                        SYSTEMTIME st{};
+                        ::GetLocalTime(&st);
+                        const bool in_win = IsHourInWindow(
+                            static_cast<int32_t>(st.wHour),
+                            snapshot_.schedule_start_hour,
+                            snapshot_.schedule_end_hour);
+                        if (last_schedule_in_window_.has_value() &&
+                            *last_schedule_in_window_ == in_win) {
+                            const uint32_t wait_ms = MsUntilNextBoundary(
+                                st, snapshot_.schedule_start_hour, snapshot_.schedule_end_hour, in_win);
+                            (void)cv_.wait_for(lock, std::chrono::milliseconds(wait_ms), has_work);
+                        }
+                    } else {
+                        cv_.wait(lock, has_work);
+                    }
+                }
 
                 if (stop_requested_) {
                     if (pending_persist_) {
                         do_persist = true;
-                        persist_enabled = persist_enabled_;
-                        persist_kelvin = persist_kelvin_;
+                        persist_copy = persist_state_;
                         pending_persist_ = false;
                     }
                     lock.unlock();
                     if (do_persist) {
-                        SavePersistedState(persist_enabled, persist_kelvin);
+                        SavePersistedState(persist_copy);
                     }
                     break;
+                }
+
+                pending_schedule_check_ = false;
+                if (snapshot_.schedule_enabled &&
+                    snapshot_.schedule_start_hour != snapshot_.schedule_end_hour) {
+                    SYSTEMTIME st{};
+                    ::GetLocalTime(&st);
+                    const bool in_win = IsHourInWindow(
+                        static_cast<int32_t>(st.wHour),
+                        snapshot_.schedule_start_hour,
+                        snapshot_.schedule_end_hour);
+                    if (!last_schedule_in_window_.has_value() || *last_schedule_in_window_ != in_win) {
+                        last_schedule_in_window_ = in_win;
+                        if (in_win != snapshot_.enabled) {
+                            snapshot_.enabled = in_win;
+                            target_kelvin_ = in_win
+                                ? static_cast<float>(snapshot_.temperature_kelvin)
+                                : kNeutralKelvinF;
+                            pending_apply_ = true;
+                            pending_animate_ = true;
+                            ++request_generation_;
+                            notify_schedule_change = (state_changed_cb_ != nullptr);
+                            schedule_snap_copy = snapshot_;
+                            schedule_cb_copy = state_changed_cb_;
+                        }
+                    }
                 }
 
                 if (pending_apply_) {
@@ -551,10 +809,13 @@ struct NightLightService::Impl final {
 
                 if (pending_persist_) {
                     do_persist = true;
-                    persist_enabled = persist_enabled_;
-                    persist_kelvin = persist_kelvin_;
+                    persist_copy = persist_state_;
                     pending_persist_ = false;
                 }
+            }
+
+            if (notify_schedule_change) {
+                InvokeCallback(schedule_cb_copy, schedule_snap_copy);
             }
 
             if (do_apply) {
@@ -563,12 +824,12 @@ struct NightLightService::Impl final {
                     ApplyTemperatureToAllMonitors(target);
                     current_applied_kelvin_ = target;
                     if (do_persist) {
-                        SavePersistedState(persist_enabled, persist_kelvin);
+                        SavePersistedState(persist_copy);
                         do_persist = false;
                     }
                 } else {
                     if (do_persist) {
-                        SavePersistedState(persist_enabled, persist_kelvin);
+                        SavePersistedState(persist_copy);
                         do_persist = false;
                     }
                     for (int step = 1; step <= kTransitionSteps; ++step) {
@@ -597,7 +858,7 @@ struct NightLightService::Impl final {
             }
 
             if (do_persist) {
-                SavePersistedState(persist_enabled, persist_kelvin);
+                SavePersistedState(persist_copy);
             }
         }
     }
@@ -612,6 +873,8 @@ struct NightLightService::Impl final {
 
     NightLightSnapshot snapshot_{};
     StateChangedCallback state_changed_cb_;
+    bool manual_enabled_ = false;
+    std::optional<bool> last_schedule_in_window_;
 
     float current_applied_kelvin_ = kNeutralKelvinF;
     float target_kelvin_ = kNeutralKelvinF;
@@ -619,8 +882,8 @@ struct NightLightService::Impl final {
     bool pending_apply_ = false;
     bool pending_animate_ = false;
     bool pending_persist_ = false;
-    bool persist_enabled_ = false;
-    int32_t persist_kelvin_ = kDefaultWarmKelvin;
+    bool pending_schedule_check_ = false;
+    PersistedNightLightState persist_state_{};
     bool notify_initial_snapshot_ = false;
     uint64_t request_generation_ = 0;
 };
@@ -678,6 +941,18 @@ void NightLightService::ToggleEnabled(bool animate) {
 
 void NightLightService::SetStrengthPercent(int32_t strength_percent) {
     impl_->SetStrengthPercent(strength_percent);
+}
+
+void NightLightService::SetScheduleEnabled(bool enabled) {
+    impl_->SetScheduleEnabled(enabled);
+}
+
+void NightLightService::SetScheduleHours(int32_t start_hour, int32_t end_hour) {
+    impl_->SetScheduleHours(start_hour, end_hour);
+}
+
+void NightLightService::OnTimeChanged() {
+    impl_->OnTimeChanged();
 }
 
 void NightLightService::OnDisplayChange() {

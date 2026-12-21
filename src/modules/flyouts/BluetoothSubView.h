@@ -81,8 +81,18 @@ public:
     void OnMouseCaptureLost() override;
     void OnMouseWheel(MouseEvent& event) override;
     void OnKeyDown(KeyEvent& event) override;
+    void OnFocusGained() override;
+    void OnFocusLost() override;
 
 private:
+    enum class KbFocusKind : uint8_t {
+        None = 0,
+        HeaderToggle = 1,
+        DeviceRow = 2,
+        InlineAction = 3,
+        DetailRow = 4,
+    };
+
     enum class InlineActionKind : uint8_t {
         None = 0,
         Primary = 1,
@@ -161,6 +171,16 @@ private:
     void ArrangeFooterButton();
     void ArrangePairingModalControls();
     void EnsureExpandedRowVisible();
+    void ScrollDeviceRowIntoView(size_t idx);
+    void ScrollDetailRowIntoView(size_t idx);
+    [[nodiscard]] bool IsKbFocusRingVisible() const noexcept;
+    void EnsureValidKbFocus() noexcept;
+    void FocusCustomTarget(
+        KbFocusKind kind,
+        size_t idx = 0,
+        InlineActionKind action = InlineActionKind::Properties,
+        bool from_kb = true);
+    void ExecuteInlineAction(size_t row_index, InlineActionKind kind);
     void SubmitPairingAccept();
     void SubmitPairingCancel();
 
@@ -189,6 +209,9 @@ private:
     std::optional<size_t> hovered_index_;
     std::optional<size_t> pressed_index_;
     std::optional<size_t> right_pressed_index_;
+    KbFocusKind kb_focus_kind_ = KbFocusKind::None;
+    size_t kb_focus_index_ = 0;
+    InlineActionKind kb_focus_action_ = InlineActionKind::Properties;
     bool switch_hovered_ = false;
     bool switch_pressed_ = false;
     float scroll_offset_y_ = 0.0f;

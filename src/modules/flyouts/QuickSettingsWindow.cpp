@@ -238,6 +238,7 @@ public:
         drag_tile_.reset();
         pre_drag_order_.clear();
         if (reset_page) {
+            kb_focus_index_ = 0;
             ResetWin11Page();
         }
     }
@@ -589,10 +590,28 @@ public:
         }
 
         kb_focus_index_ = std::clamp(kb_focus_index_, 0, total_items - 1);
+        auto mark_kb = [this]() {
+            if (auto* host = GetHost()) {
+                host->SetFocusFromKeyboard(true);
+            }
+        };
+
+        if (event.virtual_key == VK_HOME || event.virtual_key == VK_END) {
+            mark_kb();
+            const int next = (event.virtual_key == VK_HOME) ? 0 : (total_items - 1);
+            kb_focus_index_ = next;
+            if (is_win11) {
+                SetWin11Page(metrics, kb_focus_index_ / kWin11TilesPerPage, true);
+            }
+            Invalidate();
+            event.handled = true;
+            return;
+        }
 
         if (is_win11 && (event.virtual_key == VK_PRIOR || event.virtual_key == VK_NEXT)) {
             const int page_count = GetWin11PageCount(metrics);
             if (page_count > 1) {
+                mark_kb();
                 const int dir = (event.virtual_key == VK_NEXT) ? 1 : -1;
                 const int next_page = std::clamp(win11_current_page_ + dir, 0, page_count - 1);
                 if (next_page != win11_current_page_) {
@@ -610,6 +629,7 @@ public:
         }
 
         if (event.virtual_key == VK_LEFT) {
+            mark_kb();
             if (kb_focus_index_ > 0) {
                 --kb_focus_index_;
                 if (is_win11) {
@@ -621,6 +641,7 @@ public:
             return;
         }
         if (event.virtual_key == VK_RIGHT) {
+            mark_kb();
             if (kb_focus_index_ + 1 < total_items) {
                 ++kb_focus_index_;
                 if (is_win11) {
@@ -632,6 +653,7 @@ public:
             return;
         }
         if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
+            mark_kb();
             const int delta_dir = (event.virtual_key == VK_DOWN) ? 1 : -1;
             if (is_win11) {
                 const int next = kb_focus_index_ + delta_dir * 3;
@@ -678,6 +700,7 @@ public:
         if (!is_activate_key && !is_context_key) {
             return;
         }
+        mark_kb();
 
         HitTarget primary_ht{};
         HitTarget secondary_ht{};
@@ -2281,7 +2304,7 @@ class QuickSettingsWindow::QuickSettingsRootWidget : public Widget {
 public:
     explicit QuickSettingsRootWidget(QuickSettingsWindow* owner)
         : owner_(owner) {
-        SetFocusable(true);
+        SetFocusable(false);
     }
 
     [[nodiscard]] float GetMaxScrollY() const noexcept {
@@ -2447,51 +2470,44 @@ public:
     }
 
     void OnKeyDown(KeyEvent& event) override {
+        Widget* focused = owner_->widget_host_.GetFocusedWidget();
+        const bool focus_at_root = (focused == nullptr || focused == this);
         if (owner_->IsModalInteractionLocked() && owner_->bluetooth_subview_) {
-            owner_->bluetooth_subview_->OnKeyDown(event);
+            if (focus_at_root) {
+                owner_->bluetooth_subview_->OnKeyDown(event);
+            }
             event.handled = true;
             return;
         }
-        if (owner_->active_subview_ == QuickSettingsSubView::Wifi && owner_->wifi_subview_) {
-            owner_->wifi_subview_->OnKeyDown(event);
-            if (event.handled) {
-                return;
+        if (owner_->active_subview_ != QuickSettingsSubView::Main) {
+            if (focus_at_root) {
+                if (Widget* active_sv = owner_->GetSubViewWidget(owner_->active_subview_)) {
+                    active_sv->OnKeyDown(event);
+                    if (event.handled) {
+                        return;
+                    }
+                }
             }
-        }
-        if (owner_->active_subview_ == QuickSettingsSubView::Bluetooth && owner_->bluetooth_subview_) {
-            owner_->bluetooth_subview_->OnKeyDown(event);
-            if (event.handled) {
-                return;
+            if (event.virtual_key == VK_ESCAPE || event.virtual_key == VK_BACK) {
+                owner_->SwitchToSubView(QuickSettingsSubView::Main, true);
+                event.handled = true;
             }
-        }
-        if (owner_->active_subview_ == QuickSettingsSubView::Hotspot && owner_->hotspot_subview_) {
-            owner_->hotspot_subview_->OnKeyDown(event);
-            if (event.handled) {
-                return;
-            }
-        }
-        if (owner_->active_subview_ == QuickSettingsSubView::Cast && owner_->cast_subview_) {
-            owner_->cast_subview_->OnKeyDown(event);
-            if (event.handled) {
-                return;
-            }
+            return;
         }
         if (event.virtual_key == VK_ESCAPE) {
-            if (owner_->active_subview_ != QuickSettingsSubView::Main) {
-                owner_->SwitchToSubView(QuickSettingsSubView::Main, true);
-            } else {
-                owner_->HideFlyout(true);
-            }
-            event.handled = true;
-            return;
-        }
-        if (event.virtual_key == VK_BACK && owner_->active_subview_ != QuickSettingsSubView::Main) {
-            owner_->SwitchToSubView(QuickSettingsSubView::Main, true);
+            owner_->HideFlyout(true);
             event.handled = true;
             return;
         }
         if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT ||
             event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
+            if (focus_at_root || focused == owner_->main_controls_container_.get()) {
+                if (owner_->bento_board_ && owner_->bento_board_->IsEffectivelyEnabled()) {
+                    owner_->widget_host_.SetFocusedWidget(owner_->bento_board_.get(), true);
+                    event.handled = true;
+                    return;
+                }
+            }
             if (owner_->widget_host_.MoveFocusByDirection(event.virtual_key)) {
                 event.handled = true;
             }
@@ -3090,6 +3106,21 @@ void QuickSettingsWindow::NotifySubViewHidden(QuickSettingsSubView view) {
                 cast_subview_->OnSubViewHidden();
             }
             break;
+        case QuickSettingsSubView::NightLight:
+            if (night_light_subview_) {
+                night_light_subview_->OnSubViewHidden();
+            }
+            break;
+        case QuickSettingsSubView::KeepAwake:
+            if (keep_awake_subview_) {
+                keep_awake_subview_->OnSubViewHidden();
+            }
+            break;
+        case QuickSettingsSubView::Projection:
+            if (projection_subview_) {
+                projection_subview_->OnSubViewHidden();
+            }
+            break;
         default:
             break;
     }
@@ -3238,14 +3269,18 @@ void QuickSettingsWindow::ShowFlyout(
 
     if (from_keyboard) {
         if (Widget* active_w = GetSubViewWidget(active_subview_); active_w != nullptr && active_subview_ != QuickSettingsSubView::Main) {
-            active_w->RequestFocus();
+            active_w->RequestFocus(true);
         } else if (bento_board_ && bento_board_->IsEffectivelyEnabled()) {
             widget_host_.SetFocusedWidget(bento_board_.get(), true);
         } else {
             (void)widget_host_.MoveFocusByTab(true);
         }
-    } else if (root_widget_) {
-        root_widget_->RequestFocus();
+    } else {
+        if (Widget* active_w = GetSubViewWidget(active_subview_); active_w != nullptr && active_subview_ != QuickSettingsSubView::Main) {
+            active_w->RequestFocus(false);
+        } else {
+            widget_host_.SetFocusedWidget(nullptr, false);
+        }
     }
     if (surface_.HasDirtyRegion()) {
         widget_host_.RenderToSurface();
@@ -3278,6 +3313,9 @@ void QuickSettingsWindow::HideFlyout(bool notify_bus) {
     }
     if (cast_subview_) {
         cast_subview_->OnSubViewHidden();
+    }
+    if (night_light_subview_) {
+        night_light_subview_->OnSubViewHidden();
     }
     if (bento_board_) {
         bento_board_->ResetInteractionState(true);
@@ -3973,6 +4011,7 @@ void QuickSettingsWindow::SwitchToSubView(QuickSettingsSubView target_view, bool
     if (active_subview_ == target_view) {
         return;
     }
+    const bool preserve_kb_focus = widget_host_.IsFocusFromKeyboard();
     ui::PopupMenuWindow::Shared().DismissIfOwnedBy(GetHwnd());
     widget_host_.DismissTooltipWithInvalidate();
     widget_host_.ResetPointerState(true);
@@ -4000,8 +4039,16 @@ void QuickSettingsWindow::SwitchToSubView(QuickSettingsSubView target_view, bool
     (void)animate;
     (void)prev_view;
 
-    if (incoming != nullptr && is_flyout_visible_) {
-        incoming->RequestFocus();
+    if (is_flyout_visible_) {
+        if (target_view == QuickSettingsSubView::Main) {
+            if (bento_board_ && bento_board_->IsEffectivelyEnabled()) {
+                widget_host_.SetFocusedWidget(bento_board_.get(), preserve_kb_focus);
+            } else {
+                widget_host_.SetFocusedWidget(nullptr, false);
+            }
+        } else if (incoming != nullptr) {
+            incoming->RequestFocus(preserve_kb_focus);
+        }
     }
     if (root_widget_) {
         root_widget_->Invalidate();

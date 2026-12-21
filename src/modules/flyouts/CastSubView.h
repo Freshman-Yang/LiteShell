@@ -66,8 +66,16 @@ public:
     void OnPaint(const PaintContext& ctx) override;
     void OnMouseWheel(MouseEvent& event) override;
     void OnKeyDown(KeyEvent& event) override;
+    void OnFocusGained() override;
+    void OnFocusLost() override;
 
 private:
+    enum class KbFocusKind : uint8_t {
+        None = 0,
+        UibcRow = 1,
+        DeviceRow = 2,
+    };
+
     class BodyViewportWidget;
     class PinEditBox;
     friend class BodyViewportWidget;
@@ -103,6 +111,11 @@ private:
     void ApplyQuickTopologyMode(ProjectionTopologyMode mode);
     void RefreshTopologyIndicator() noexcept;
     void ArrangeBodyControls();
+    void ScrollViewportRectIntoView(const RectF& vp_rc);
+    void ScrollBodyWidgetIntoView(Widget* w);
+    [[nodiscard]] bool IsKbFocusRingVisible() const noexcept;
+    void EnsureValidKbFocus() noexcept;
+    void FocusCustomTarget(KbFocusKind kind, size_t idx = 0, bool from_kb = true);
     void PaintBodyContent(const PaintContext& ctx);
 
     ShellHostContext ctx_{};
@@ -115,6 +128,8 @@ private:
     bool uibc_pressed_ = false;
     std::optional<size_t> hovered_device_index_;
     std::optional<size_t> pressed_device_index_;
+    KbFocusKind kb_focus_kind_ = KbFocusKind::None;
+    size_t kb_focus_index_ = 0;
 
     float scroll_offset_y_ = 0.0f;
     ui::InlineVerticalScrollbar scrollbar_;

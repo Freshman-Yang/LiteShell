@@ -13,6 +13,9 @@ struct NightLightSnapshot {
     bool enabled = false;
     int32_t temperature_kelvin = 3690; // 1800..6000 (warm target; 6500 when off)
     int32_t strength_percent = 55;     // 0..100 (0% = 6000K, 100% = 1800K)
+    bool schedule_enabled = false;
+    int32_t schedule_start_hour = 21;  // 0..23
+    int32_t schedule_end_hour = 7;     // 0..23
 };
 
 class NightLightService {
@@ -24,6 +27,8 @@ public:
     static constexpr int32_t kMaxWarmKelvin = 6000;
     static constexpr int32_t kDefaultStrengthPercent = 55;
     static constexpr int32_t kDefaultWarmKelvin = 3690;
+    static constexpr int32_t kDefaultScheduleStartHour = 21;
+    static constexpr int32_t kDefaultScheduleEndHour = 7;
 
     NightLightService();
     ~NightLightService() noexcept;
@@ -51,6 +56,13 @@ public:
     // Sets warm tint strength in [0, 100] (0% = 6000K, 100% = 1800K).
     // Applies immediately when enabled and persists to registry.
     void SetStrengthPercent(int32_t strength_percent);
+
+    // Enables/disables daily scheduled Night Light and configures [start_hour, end_hour).
+    void SetScheduleEnabled(bool enabled);
+    void SetScheduleHours(int32_t start_hour, int32_t end_hour);
+
+    // Re-evaluates schedule on system clock/timezone change (WM_TIMECHANGE).
+    void OnTimeChanged();
 
     // Re-applies the active color temperature on display hotplug or resume from sleep
     // (invoke on WM_DISPLAYCHANGE / PBT_APMRESUMEAUTOMATIC).

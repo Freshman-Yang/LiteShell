@@ -225,4 +225,27 @@ inline void DrawToggleSwitch(
     }
 }
 
+inline void DrawKeyboardFocusRing(
+    ID2D1DeviceContext* dc,
+    BrushAndFontCache* brushes,
+    const RectF& rc,
+    float radius_dip,
+    float opacity = 1.0f) noexcept {
+    if (dc == nullptr || brushes == nullptr || rc.IsEmpty() || opacity <= 0.01f) {
+        return;
+    }
+    const RectF r = rc.Inflate(-0.75f, -0.75f);
+    if (r.IsEmpty()) {
+        return;
+    }
+    const ColorRgba col = brushes->GetBrushColor(ThemeBrushRole::BorderFocus).WithAlpha(opacity);
+    if (auto* focus_b = brushes->GetOrCreateSolidBrush(col)) {
+        const float rad = (std::max)(1.0f, radius_dip);
+        dc->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(r.left, r.top, r.right, r.bottom), rad, rad),
+            focus_b,
+            1.5f);
+    }
+}
+
 } // namespace liteshell::modules::qs_style

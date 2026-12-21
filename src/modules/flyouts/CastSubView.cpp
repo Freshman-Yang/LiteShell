@@ -76,7 +76,7 @@ public:
 
     void OnFocusLost() override {
         InlineEditBox::OnFocusLost();
-        if (owner_ != nullptr && owner_->snapshot_.ceremony_kind != CastCeremonyKind::PinEntry) {
+        if (owner_ != nullptr) {
             owner_->SetTextInputActiveInternal(false);
         }
     }
@@ -256,7 +256,9 @@ public:
         if (owner_->uibc_pressed_) {
             owner_->uibc_pressed_ = false;
             ReleaseMouseCapture();
-            if (owner_->HitTestUibcRowInViewport(event.local_pos_dip)) {
+            const bool hit_uibc = owner_->HitTestUibcRowInViewport(event.local_pos_dip);
+            owner_->uibc_hovered_ = hit_uibc;
+            if (hit_uibc) {
                 if (owner_->ctx_.castService != nullptr) {
                     owner_->ctx_.castService->SetAllowRemoteInputAsync(!owner_->snapshot_.uibc_enabled);
                 }
@@ -272,6 +274,7 @@ public:
             ReleaseMouseCapture();
 
             const auto released = owner_->HitTestDeviceRowInViewport(event.local_pos_dip);
+            owner_->hovered_device_index_ = released;
             if (released.has_value() && *released == idx && idx < owner_->snapshot_.devices.size()) {
                 const auto& dev = owner_->snapshot_.devices[idx];
                 if (!dev.is_connected && !dev.is_connecting && owner_->ctx_.castService != nullptr) {
@@ -441,8 +444,9 @@ void CastSubView::OnSubViewShown() {
 
     if (snapshot_.ceremony_kind == CastCeremonyKind::PinEntry &&
         pin_edit_ && pin_edit_->IsVisible()) {
+        const bool preserve_kb = (GetHost() != nullptr) && GetHost()->IsFocusFromKeyboard();
         SetTextInputActiveInternal(true);
-        pin_edit_->RequestFocus();
+        pin_edit_->RequestFocus(preserve_kb);
     }
 }
 
@@ -509,8 +513,9 @@ void CastSubView::OnCastStateChanged(const CastSnapshot& snapshot) {
 
     if (subview_visible_ && entered_pin_entry &&
         pin_edit_ && pin_edit_->IsVisible()) {
+        const bool preserve_kb = (GetHost() != nullptr) && GetHost()->IsFocusFromKeyboard();
         SetTextInputActiveInternal(true);
-        pin_edit_->RequestFocus();
+        pin_edit_->RequestFocus(preserve_kb);
     }
 
     Invalidate();
@@ -527,13 +532,14 @@ void CastSubView::SetTextInputActiveInternal(bool active) {
 }
 
 void CastSubView::CancelPinInput(bool restore_focus_to_self) {
+    const bool preserve_kb = (GetHost() != nullptr) && GetHost()->IsFocusFromKeyboard();
     if (pin_edit_) {
         pin_edit_->CancelActiveImeComposition();
         pin_edit_->SetText(L"", false);
     }
     SetTextInputActiveInternal(false);
     if (restore_focus_to_self && IsEffectivelyVisible()) {
-        RequestFocus();
+        RequestFocus(preserve_kb);
     }
 }
 
@@ -541,9 +547,10 @@ void CastSubView::SubmitCeremonyPin() {
     if (snapshot_.ceremony_kind != CastCeremonyKind::PinEntry || !pin_edit_) {
         return;
     }
+    const bool preserve_kb = (GetHost() != nullptr) && GetHost()->IsFocusFromKeyboard();
     const std::wstring pin = pin_edit_->GetText();
     if (pin.empty()) {
-        pin_edit_->RequestFocus();
+        pin_edit_->RequestFocus(preserve_kb);
         return;
     }
 
@@ -555,7 +562,7 @@ void CastSubView::SubmitCeremonyPin() {
         ctx_.castService->SubmitCeremonyPinAsync(pin);
     }
     if (IsEffectivelyVisible()) {
-        RequestFocus();
+        RequestFocus(preserve_kb);
     }
     Invalidate();
 }
@@ -1044,6 +1051,9 @@ void CastSubView::PaintBodyContent(const PaintContext& ctx) {
 
                     qs_style::DrawToggleSwitch(
                         ctx.dc, ctx.brushes, sw_rc, snapshot_.uibc_enabled, true, is_dark_theme, uibc_hovered_, uibc_pressed_, op);
+                    if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::UibcRow) {
+                        qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, uibc_rc, 8.0f, op);
+                    }
                 }
             }
         }
@@ -1259,6 +1269,9 @@ void CastSubView::PaintBodyContent(const PaintContext& ctx) {
                 is_pressed,
                 op,
                 6.0f);
+            if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::DeviceRow && kb_focus_index_ == i) {
+                qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
+            }
 
             // Left accent indicator pill when connected
             if (dev.is_connected && accent_brush != nullptr) {
@@ -1347,9 +1360,146 @@ void CastSubView::OnMouseWheel(MouseEvent& event) {
     }
 }
 
+void CastSubView::OnFocusGained() {
+    EnsureValidKbFocus();
+    Invalidate();
+}
+
+void CastSubView::OnFocusLost() {
+    Invalidate();
+}
+
+bool CastSubView::IsKbFocusRingVisible() const noexcept {
+    return IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard();
+}
+
+void CastSubView::ScrollViewportRectIntoView(const RectF& vp_rc) {
+    if (!body_viewport_) {
+        return;
+    }
+    const float vp_h = body_viewport_->GetLocalBounds().Height();
+    if (vp_h <= 1.0f) {
+        return;
+    }
+    float target = scroll_offset_y_;
+    if (vp_rc.bottom > vp_h - 6.0f) {
+        target = scroll_offset_y_ + (vp_rc.bottom - (vp_h - 6.0f));
+    } else if (vp_rc.top < 6.0f) {
+        target = scroll_offset_y_ - (6.0f - vp_rc.top);
+    }
+    const float clamped = std::clamp(target, 0.0f, GetMaxScrollY());
+    if (std::abs(clamped - scroll_offset_y_) > 0.25f) {
+        scroll_offset_y_ = clamped;
+        smooth_scroll_.Cancel(GetHost(), scroll_offset_y_);
+        ArrangeBodyControls();
+    }
+}
+
+void CastSubView::ScrollBodyWidgetIntoView(Widget* w) {
+    if (w == nullptr || !body_viewport_ || w->GetParent() != body_viewport_.get()) {
+        return;
+    }
+    ScrollViewportRectIntoView(w->GetBounds());
+}
+
+void CastSubView::EnsureValidKbFocus() noexcept {
+    const BodyLayout layout = ComputeBodyLayout();
+    if (kb_focus_kind_ == KbFocusKind::UibcRow && layout.has_uibc_row) {
+        return;
+    }
+    if (kb_focus_kind_ == KbFocusKind::DeviceRow && !snapshot_.devices.empty()) {
+        if (kb_focus_index_ >= snapshot_.devices.size()) {
+            kb_focus_index_ = snapshot_.devices.size() - 1;
+        }
+        return;
+    }
+    if (!snapshot_.devices.empty()) {
+        kb_focus_kind_ = KbFocusKind::DeviceRow;
+        kb_focus_index_ = 0;
+    } else if (layout.has_uibc_row) {
+        kb_focus_kind_ = KbFocusKind::UibcRow;
+        kb_focus_index_ = 0;
+    } else {
+        kb_focus_kind_ = KbFocusKind::None;
+        kb_focus_index_ = 0;
+    }
+}
+
+void CastSubView::FocusCustomTarget(KbFocusKind kind, size_t idx, bool from_kb) {
+    kb_focus_kind_ = kind;
+    kb_focus_index_ = idx;
+    EnsureValidKbFocus();
+    const BodyLayout layout = ComputeBodyLayout();
+    if (kb_focus_kind_ == KbFocusKind::UibcRow && layout.has_uibc_row) {
+        RectF rc = layout.uibc_row_rc;
+        rc.top -= scroll_offset_y_;
+        rc.bottom -= scroll_offset_y_;
+        ScrollViewportRectIntoView(rc);
+    } else if (kb_focus_kind_ == KbFocusKind::DeviceRow && kb_focus_index_ < snapshot_.devices.size()) {
+        ScrollViewportRectIntoView(GetDeviceRowRectInViewport(layout, kb_focus_index_));
+    }
+    RequestFocus(from_kb);
+    Invalidate();
+}
+
 void CastSubView::OnKeyDown(KeyEvent& event) {
+    auto is_usable = [](const auto& w) -> bool {
+        return w && w->IsVisible() && w->IsEnabled();
+    };
+    Widget* cur_focus = (GetHost() != nullptr) ? GetHost()->GetFocusedWidget() : nullptr;
+    const bool focus_in_pin = (cur_focus != nullptr && cur_focus == pin_edit_.get());
+    const BodyLayout layout = ComputeBodyLayout();
+
+    if (event.virtual_key == VK_TAB) {
+        struct Stop {
+            Widget* widget{nullptr};
+            KbFocusKind kind{KbFocusKind::None};
+            size_t idx{0};
+        };
+        std::vector<Stop> stops;
+        if (is_usable(back_btn_)) stops.push_back({back_btn_.get()});
+        if (is_usable(refresh_btn_)) stops.push_back({refresh_btn_.get()});
+        if (is_usable(disconnect_btn_)) stops.push_back({disconnect_btn_.get()});
+        for (const auto& b : topology_btns_) {
+            if (is_usable(b)) stops.push_back({b.get()});
+        }
+        if (layout.has_uibc_row) {
+            stops.push_back({nullptr, KbFocusKind::UibcRow, 0});
+        }
+        if (is_usable(pin_edit_)) stops.push_back({pin_edit_.get()});
+        if (is_usable(pin_submit_btn_)) stops.push_back({pin_submit_btn_.get()});
+        if (!snapshot_.devices.empty()) {
+            const size_t idx = (kb_focus_kind_ == KbFocusKind::DeviceRow && kb_focus_index_ < snapshot_.devices.size())
+                ? kb_focus_index_ : 0;
+            stops.push_back({nullptr, KbFocusKind::DeviceRow, idx});
+        }
+
+        if (!stops.empty()) {
+            const bool forward = !HasKeyModifier(event.modifiers, KeyModifiers::Shift);
+            size_t next_pos = forward ? 0 : (stops.size() - 1);
+            for (size_t i = 0; i < stops.size(); ++i) {
+                const bool match = (stops[i].widget != nullptr)
+                    ? (cur_focus == stops[i].widget)
+                    : (cur_focus == this && kb_focus_kind_ == stops[i].kind);
+                if (match) {
+                    next_pos = forward ? ((i + 1) % stops.size()) : ((i + stops.size() - 1) % stops.size());
+                    break;
+                }
+            }
+            const Stop& dst = stops[next_pos];
+            if (dst.widget != nullptr) {
+                ScrollBodyWidgetIntoView(dst.widget);
+                dst.widget->RequestFocus(true);
+            } else {
+                FocusCustomTarget(dst.kind, dst.idx, true);
+            }
+        }
+        event.handled = true;
+        return;
+    }
+
     if (event.virtual_key == VK_ESCAPE) {
-        if (text_input_active_) {
+        if (focus_in_pin || text_input_active_) {
             CancelPinInput(true);
         } else if (on_back_requested_) {
             on_back_requested_();
@@ -1358,11 +1508,163 @@ void CastSubView::OnKeyDown(KeyEvent& event) {
         return;
     }
 
-    if (event.virtual_key == VK_BACK && !text_input_active_) {
+    if (focus_in_pin) {
+        return;
+    }
+
+    if (event.virtual_key == VK_BACK) {
         if (on_back_requested_) {
             on_back_requested_();
         }
         event.handled = true;
+        return;
+    }
+
+    // Header & body button arrow handoff: transfer real focus cleanly!
+    if (cur_focus != nullptr && cur_focus != this) {
+        if (cur_focus == back_btn_.get() || cur_focus == refresh_btn_.get()) {
+            if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) {
+                if (cur_focus == back_btn_.get() && is_usable(refresh_btn_)) {
+                    refresh_btn_->RequestFocus(true);
+                } else if (cur_focus == refresh_btn_.get() && is_usable(back_btn_)) {
+                    back_btn_->RequestFocus(true);
+                }
+                event.handled = true;
+                return;
+            }
+            if (event.virtual_key == VK_DOWN) {
+                if (is_usable(disconnect_btn_)) {
+                    ScrollBodyWidgetIntoView(disconnect_btn_.get());
+                    disconnect_btn_->RequestFocus(true);
+                } else if (layout.has_uibc_row) {
+                    FocusCustomTarget(KbFocusKind::UibcRow, 0, true);
+                } else if (!snapshot_.devices.empty()) {
+                    FocusCustomTarget(KbFocusKind::DeviceRow, 0, true);
+                }
+                event.handled = true;
+                return;
+            }
+            if (event.virtual_key == VK_UP) {
+                event.handled = true;
+            }
+            return;
+        }
+        for (size_t t = 0; t < topology_btns_.size(); ++t) {
+            if (cur_focus == topology_btns_[t].get()) {
+                if (event.virtual_key == VK_LEFT && t > 0 && is_usable(topology_btns_[t - 1])) {
+                    topology_btns_[t - 1]->RequestFocus(true);
+                    event.handled = true;
+                } else if (event.virtual_key == VK_RIGHT && t + 1 < topology_btns_.size() && is_usable(topology_btns_[t + 1])) {
+                    topology_btns_[t + 1]->RequestFocus(true);
+                    event.handled = true;
+                } else if (event.virtual_key == VK_UP && is_usable(disconnect_btn_)) {
+                    ScrollBodyWidgetIntoView(disconnect_btn_.get());
+                    disconnect_btn_->RequestFocus(true);
+                    event.handled = true;
+                } else if (event.virtual_key == VK_DOWN) {
+                    if (layout.has_uibc_row) FocusCustomTarget(KbFocusKind::UibcRow, 0, true);
+                    else if (!snapshot_.devices.empty()) FocusCustomTarget(KbFocusKind::DeviceRow, 0, true);
+                    event.handled = true;
+                }
+                return;
+            }
+        }
+        if (cur_focus == disconnect_btn_.get()) {
+            if (event.virtual_key == VK_UP && is_usable(back_btn_)) {
+                back_btn_->RequestFocus(true);
+                event.handled = true;
+            } else if (event.virtual_key == VK_DOWN) {
+                if (is_usable(topology_btns_[0])) {
+                    ScrollBodyWidgetIntoView(topology_btns_[0].get());
+                    topology_btns_[0]->RequestFocus(true);
+                } else if (layout.has_uibc_row) {
+                    FocusCustomTarget(KbFocusKind::UibcRow, 0, true);
+                } else if (!snapshot_.devices.empty()) {
+                    FocusCustomTarget(KbFocusKind::DeviceRow, 0, true);
+                }
+                event.handled = true;
+            }
+            return;
+        }
+        return;
+    }
+
+    EnsureValidKbFocus();
+    if (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
+        event.virtual_key == VK_HOME || event.virtual_key == VK_END) {
+        const size_t count = snapshot_.devices.size();
+        const bool was_kb = (cur_focus == this && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard());
+        if (event.virtual_key == VK_HOME) {
+            if (layout.has_uibc_row) FocusCustomTarget(KbFocusKind::UibcRow, 0, true);
+            else if (count > 0) FocusCustomTarget(KbFocusKind::DeviceRow, 0, true);
+            event.handled = true;
+            return;
+        }
+        if (event.virtual_key == VK_END) {
+            if (count > 0) FocusCustomTarget(KbFocusKind::DeviceRow, count - 1, true);
+            else if (layout.has_uibc_row) FocusCustomTarget(KbFocusKind::UibcRow, 0, true);
+            event.handled = true;
+            return;
+        }
+        if (kb_focus_kind_ == KbFocusKind::UibcRow) {
+            if (event.virtual_key == VK_UP) {
+                if (is_usable(topology_btns_[0])) {
+                    ScrollBodyWidgetIntoView(topology_btns_[0].get());
+                    topology_btns_[0]->RequestFocus(true);
+                } else if (is_usable(disconnect_btn_)) {
+                    ScrollBodyWidgetIntoView(disconnect_btn_.get());
+                    disconnect_btn_->RequestFocus(true);
+                } else if (is_usable(back_btn_)) {
+                    back_btn_->RequestFocus(true);
+                }
+            } else if (count > 0) {
+                FocusCustomTarget(KbFocusKind::DeviceRow, 0, true);
+            }
+            event.handled = true;
+            return;
+        }
+        if (kb_focus_kind_ == KbFocusKind::DeviceRow && count > 0) {
+            if (event.virtual_key == VK_UP) {
+                if (!was_kb) {
+                    FocusCustomTarget(KbFocusKind::DeviceRow, count - 1, true);
+                } else if (kb_focus_index_ > 0) {
+                    FocusCustomTarget(KbFocusKind::DeviceRow, kb_focus_index_ - 1, true);
+                } else if (layout.has_uibc_row) {
+                    FocusCustomTarget(KbFocusKind::UibcRow, 0, true);
+                } else if (is_usable(back_btn_)) {
+                    back_btn_->RequestFocus(true);
+                }
+            } else {
+                if (!was_kb) {
+                    FocusCustomTarget(KbFocusKind::DeviceRow, 0, true);
+                } else if (kb_focus_index_ + 1 < count) {
+                    FocusCustomTarget(KbFocusKind::DeviceRow, kb_focus_index_ + 1, true);
+                }
+            }
+            event.handled = true;
+            return;
+        }
+        return;
+    }
+
+    if ((event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) && cur_focus == this) {
+        if (auto* host = GetHost()) host->SetFocusFromKeyboard(true);
+        if (kb_focus_kind_ == KbFocusKind::UibcRow && layout.has_uibc_row) {
+            if (ctx_.castService != nullptr) {
+                ctx_.castService->SetAllowRemoteInputAsync(!snapshot_.uibc_enabled);
+            }
+            Invalidate();
+            event.handled = true;
+            return;
+        }
+        if (kb_focus_kind_ == KbFocusKind::DeviceRow && kb_focus_index_ < snapshot_.devices.size()) {
+            const auto& dev = snapshot_.devices[kb_focus_index_];
+            if (!dev.is_connected && !dev.is_connecting && ctx_.castService != nullptr) {
+                ctx_.castService->ConnectDeviceAsync(dev.aep_id, dev.display_name);
+            }
+            Invalidate();
+            event.handled = true;
+        }
     }
 }
 

@@ -953,22 +953,47 @@ void SliderControl::OnMouseWheel(MouseEvent& event) {
 }
 
 void SliderControl::OnKeyDown(KeyEvent& event) {
-    if (!IsEffectivelyEnabled() || !track_enabled_) {
+    if (!IsEffectivelyEnabled()) {
+        return;
+    }
+    auto mark_kb = [this]() {
+        if (auto* host = GetHost()) {
+            host->SetFocusFromKeyboard(true);
+        }
+    };
+    if (event.virtual_key == VK_SPACE || event.virtual_key == VK_RETURN) {
+        mark_kb();
+        const bool shift_held = HasKeyModifier(event.modifiers, KeyModifiers::Shift);
+        if (event.virtual_key == VK_RETURN && shift_held && has_trailing_icon_ && on_trailing_clicked_) {
+            auto cb = on_trailing_clicked_;
+            cb(this);
+        } else if (has_leading_icon_ && leading_icon_clickable_ && track_enabled_ && on_leading_clicked_) {
+            auto cb = on_leading_clicked_;
+            cb(this);
+        }
+        event.handled = true;
+        return;
+    }
+    if (!track_enabled_) {
         return;
     }
     if (event.virtual_key == VK_LEFT || event.virtual_key == VK_DOWN) {
+        mark_kb();
         SetValue(value_ - wheel_step_, true, true);
         ShowInlineValueTransient(false, 800.0f);
         event.handled = true;
     } else if (event.virtual_key == VK_RIGHT || event.virtual_key == VK_UP) {
+        mark_kb();
         SetValue(value_ + wheel_step_, true, true);
         ShowInlineValueTransient(false, 800.0f);
         event.handled = true;
     } else if (event.virtual_key == VK_HOME) {
+        mark_kb();
         SetValue(min_value_, true, true);
         ShowInlineValueTransient(false, 800.0f);
         event.handled = true;
     } else if (event.virtual_key == VK_END) {
+        mark_kb();
         SetValue(max_value_, true, true);
         ShowInlineValueTransient(false, 800.0f);
         event.handled = true;
