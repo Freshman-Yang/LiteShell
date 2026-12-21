@@ -1814,7 +1814,7 @@ void LauncherFlyoutWindow::ExecuteContextMenuCommand(int index, UINT cmdId) {
                 : (std::wstring(ZhUiC(L"确定要卸载 \"")) + appName + std::wstring(ZhUiC(L"\" 及其相关信息吗？")));
             dlg.buttons = {
                 {IDYES, isEn ? L"Uninstall" : std::wstring(ZhUiC(L"卸载")), ui::MessageDialogButtonStyle::Danger},
-                {IDCANCEL, isEn ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+                {IDCANCEL, isEn ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Primary},
             };
             dlg.default_button_id = IDCANCEL;
             dlg.cancel_button_id = IDCANCEL;
@@ -2175,8 +2175,8 @@ void LauncherFlyoutWindow::ExecuteItem(const SearchItem& item) {
                 ? L"Exit LiteShell and restore the default Windows desktop and taskbar. Your installation and settings stay intact, with a shortcut on the desktop to switch back."
                 : std::wstring(ZhUiC(L"将退出 LiteShell 并恢复 Windows 默认桌面与任务栏，不会卸载程序或清除配置；桌面将保留切回快捷方式。"));
             dlg.buttons = {
-                {IDYES, isEn ? L"Exit" : std::wstring(ZhUiC(L"确认退出")), ui::MessageDialogButtonStyle::Primary},
-                {IDCANCEL, isEn ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+                {IDYES, isEn ? L"Exit" : std::wstring(ZhUiC(L"确认退出")), ui::MessageDialogButtonStyle::Secondary},
+                {IDCANCEL, isEn ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Primary},
             };
             dlg.default_button_id = IDCANCEL;
             dlg.cancel_button_id = IDCANCEL;

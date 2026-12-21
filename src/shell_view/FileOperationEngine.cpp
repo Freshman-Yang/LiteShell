@@ -1225,8 +1225,8 @@ void CaptureCreatedItemBaseline(FileOpPairRecord& rec) noexcept {
         ? L"The created or copied item has been modified since creation (or contains files). Continuing will move it to the Recycle Bin."
         : std::wstring(ZhUiC(L"该文件或文件夹在创建后已被修改（或已包含内容），继续撤销将把它移入回收站。"));
     dlg.buttons = {
-        {IDYES, is_en ? L"Continue Undo" : std::wstring(ZhUiC(L"继续撤销")), ui::MessageDialogButtonStyle::Primary},
-        {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+        {IDYES, is_en ? L"Continue Undo" : std::wstring(ZhUiC(L"继续撤销")), ui::MessageDialogButtonStyle::Secondary},
+        {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Primary},
     };
     dlg.default_button_id = IDCANCEL;
     dlg.cancel_button_id = IDCANCEL;

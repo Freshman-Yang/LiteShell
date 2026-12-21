@@ -2056,7 +2056,7 @@ private:
                             : (std::wstring(ZhUiC(L"确定要卸载 \"")) + app_name + std::wstring(ZhUiC(L"\" 及其相关信息吗？")));
                         dlg.buttons = {
                             {IDYES, is_en ? L"Uninstall" : std::wstring(ZhUiC(L"卸载")), ui::MessageDialogButtonStyle::Danger},
-                            {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+                            {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Primary},
                         };
                         dlg.default_button_id = IDCANCEL;
                         dlg.cancel_button_id = IDCANCEL;
@@ -2359,7 +2359,7 @@ private:
                             : (std::wstring(ZhUiC(L"确定要卸载 \"")) + app_name + std::wstring(ZhUiC(L"\" 及其相关信息吗？")));
                         dlg.buttons = {
                             {IDYES, is_en ? L"Uninstall" : std::wstring(ZhUiC(L"卸载")), ui::MessageDialogButtonStyle::Danger},
-                            {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+                            {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Primary},
                         };
                         dlg.default_button_id = IDCANCEL;
                         dlg.cancel_button_id = IDCANCEL;

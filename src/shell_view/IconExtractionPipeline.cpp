@@ -2698,7 +2698,7 @@ bool IconExtractionPipeline::ConfirmOpenInternetRemoteShortcut(
     dlg.detail_monospace = true;
     dlg.buttons = {
         {IDYES, is_en ? L"Open Anyway" : std::wstring(ZhUiC(L"仍要打开")), ui::MessageDialogButtonStyle::Danger},
-        {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+        {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Primary},
     };
     dlg.default_button_id = IDCANCEL;
     dlg.cancel_button_id = IDCANCEL;

@@ -1139,7 +1139,7 @@ void RecycleBinView::DeleteSelectedPermanentlyAsync() {
         : std::wstring(ZhUiC(L"确定要永久删除这些选定项目吗？此操作无法撤销。"));
     dlg.buttons = {
         {IDYES, is_en ? L"Delete" : std::wstring(ZhUiC(L"永久删除")), ui::MessageDialogButtonStyle::Danger},
-        {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+        {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Primary},
     };
     dlg.default_button_id = IDCANCEL;
     dlg.cancel_button_id = IDCANCEL;
