@@ -231,7 +231,7 @@ ID2D1Bitmap1* WindowCardIconCache::ResolveCardIconBitmap(
 
         if (!req.path_or_aumid.empty()) {
             req.target_size_px = static_cast<uint32_t>(
-                (std::max)(32, DipToPhysical(desired_dip, (dpi >= 96) ? dpi : 96)));
+                std::clamp(DipToPhysical(desired_dip, (dpi >= 96) ? dpi : 96), 16, 256));
             req.allow_content_thumbnail = false;
             if (ID2D1Bitmap1* hi_bmp = ctx.iconPipeline->RequestIconAsync(
                     req,

@@ -1118,15 +1118,22 @@ void AltTabSwitcherWindow::PaintFrame() {
         // Header: App icon + ellipsized title + hover/selected close button
         const float icon_left = card.card_rect_dip.left + 10.0f;
         const float icon_top = card.card_rect_dip.top + (header_height_dip_ - header_icon_dip_) * 0.5f;
+        const RectF icon_snap = ui::LayoutEngine::SnapRectSizePreservingToPixels(
+            RectF::FromXYWH(icon_left, icon_top, header_icon_dip_, header_icon_dip_), dpi);
         const D2D1_RECT_F icon_rc = D2D1::RectF(
-            icon_left, icon_top, icon_left + header_icon_dip_, icon_top + header_icon_dip_);
+            icon_snap.left, icon_snap.top, icon_snap.right, icon_snap.bottom);
 
-        if (ID2D1Bitmap1* icon_bmp = ResolveCardIconBitmap(card.instance, dpi, header_icon_dip_ + 4.0f)) {
+        if (ID2D1Bitmap1* icon_bmp = ResolveCardIconBitmap(card.instance, dpi, header_icon_dip_)) {
+            const D2D1_SIZE_U bmp_px = icon_bmp->GetPixelSize();
+            const uint32_t dest_px =
+                static_cast<uint32_t>((std::max)(1, DipToPhysical(header_icon_dip_, dpi)));
+            const bool exact_1to1 = (bmp_px.width == dest_px && bmp_px.height == dest_px);
             dc->DrawBitmap(
                 icon_bmp,
                 icon_rc,
                 1.0f,
-                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                           : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         } else {
             ctx_.brushFontCache->DrawIconGlyph(
                 dc,
@@ -1207,7 +1214,7 @@ void AltTabSwitcherWindow::PaintFrame() {
                 const float fallback_icon_dip =
                     (preview_height_dip_ >= kCompactPreviewHeightDip) ? 56.0f : 44.0f;
                 const PointF center = pbox.Center();
-                const RectF fb_rc = ui::LayoutEngine::SnapRectToPixels(
+                const RectF fb_rc = ui::LayoutEngine::SnapRectSizePreservingToPixels(
                     RectF::FromXYWH(
                         center.x - fallback_icon_dip * 0.5f,
                         center.y - fallback_icon_dip * 0.5f,
@@ -1215,11 +1222,16 @@ void AltTabSwitcherWindow::PaintFrame() {
                         fallback_icon_dip),
                     dpi);
                 if (ID2D1Bitmap1* hi_icon = ResolveCardIconBitmap(card.instance, dpi, fallback_icon_dip)) {
+                    const D2D1_SIZE_U bmp_px = hi_icon->GetPixelSize();
+                    const uint32_t dest_px =
+                        static_cast<uint32_t>((std::max)(1, DipToPhysical(fallback_icon_dip, dpi)));
+                    const bool exact_1to1 = (bmp_px.width == dest_px && bmp_px.height == dest_px);
                     dc->DrawBitmap(
                         hi_icon,
                         D2D1::RectF(fb_rc.left, fb_rc.top, fb_rc.right, fb_rc.bottom),
                         0.96f,
-                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                        exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                                   : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
                 } else {
                     ctx_.brushFontCache->DrawIconGlyph(
                         dc,

@@ -4,6 +4,7 @@
 #include "os/services/NotificationListenerService.h"
 #include "os/system/FileSystemUtils.h"
 #include "common/I18n.h"
+#include "ui/LayoutEngine.h"
 
 #include <windowsx.h>
 #include <algorithm>
@@ -1463,13 +1464,25 @@ void NotificationCenterWindow::RenderFrame() {
             }
 
             // Row 1: 18x18 app icon + app name + relative time / hover action buttons
+            const uint32_t dpi = (GetDpi() >= 96) ? GetDpi() : 96;
             const float icon_x = item.card_rect.left + kCardPadXDip;
             const float icon_y = meta_top + (kMetaRowHeightDip - kIconBoxDip) * 0.5f;
+            const RectF icon_snap = ui::LayoutEngine::SnapRectSizePreservingToPixels(
+                RectF::FromXYWH(icon_x, icon_y, kIconBoxDip, kIconBoxDip), dpi);
             const D2D1_RECT_F icon_dest = D2D1::RectF(
-                icon_x, icon_y, icon_x + kIconBoxDip, icon_y + kIconBoxDip);
+                icon_snap.left, icon_snap.top, icon_snap.right, icon_snap.bottom);
 
             if (ID2D1Bitmap1* bmp = EnsureItemIconBitmap(item)) {
-                dc->DrawBitmap(bmp, icon_dest, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
+                const D2D1_SIZE_U bmp_px = bmp->GetPixelSize();
+                const uint32_t dest_px =
+                    static_cast<uint32_t>((std::max)(1, DipToPhysical(kIconBoxDip, dpi)));
+                const bool exact_1to1 = (bmp_px.width == dest_px && bmp_px.height == dest_px);
+                dc->DrawBitmap(
+                    bmp,
+                    icon_dest,
+                    1.0f,
+                    exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                               : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             } else {
                 ColorRgba badge_bg = accent_subtle;
                 ThemeBrushRole glyph_role = ThemeBrushRole::AccentTextFill;

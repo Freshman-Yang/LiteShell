@@ -383,20 +383,32 @@ public:
                         }
                     }
                 } else if (bmp != nullptr) {
-                    const float bx = LayoutEngine::SnapDipToPixel(
-                        icon_col_rc.Center().x - kIconBoxDip * 0.5f, ctx.dpi);
-                    const float by = LayoutEngine::SnapDipToPixel(
-                        icon_col_rc.Center().y - kIconBoxDip * 0.5f, ctx.dpi);
-                    const RectF icon_box_rc = RectF::FromXYWH(bx, by, kIconBoxDip, kIconBoxDip);
+                    const RectF icon_box_rc = LayoutEngine::SnapRectSizePreservingToPixels(
+                        RectF::FromXYWH(
+                            icon_col_rc.Center().x - kIconBoxDip * 0.5f,
+                            icon_col_rc.Center().y - kIconBoxDip * 0.5f,
+                            kIconBoxDip,
+                            kIconBoxDip),
+                        ctx.dpi);
+                    const D2D1_SIZE_U bmp_px = bmp->GetPixelSize();
                     const D2D1_SIZE_F bmp_sz = bmp->GetSize();
-                    const RectF draw_rc = LayoutEngine::FitBitmapRectInSlot(
-                        icon_box_rc, bmp_sz.width, bmp_sz.height, AspectFitVerticalAlign::Center, ctx.dpi);
+                    const bool is_square_bmp = (bmp_px.width == bmp_px.height);
+                    const RectF draw_rc = is_square_bmp
+                                              ? icon_box_rc
+                                              : LayoutEngine::FitBitmapRectInSlot(
+                                                    icon_box_rc, bmp_sz.width, bmp_sz.height, AspectFitVerticalAlign::Center, ctx.dpi);
+                    const uint32_t dest_w_px =
+                        static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Width(), ctx.dpi)));
+                    const uint32_t dest_h_px =
+                        static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Height(), ctx.dpi)));
+                    const bool exact_1to1 = (bmp_px.width == dest_w_px && bmp_px.height == dest_h_px);
                     const D2D1_RECT_F bmp_rc = D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom);
                     ctx.dc->DrawBitmap(
                         bmp,
                         &bmp_rc,
                         alpha_mul,
-                        D2D1_INTERPOLATION_MODE_LINEAR);
+                        exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                                   : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
                 } else if (item.icon != core::FluentIconGlyph::None && fg_brush != nullptr) {
                     const ColorRgba icon_col =
                         item.is_danger

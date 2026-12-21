@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "ui/controls/ButtonControl.h"
+#include "ui/LayoutEngine.h"
 
 namespace liteshell::ui {
 
@@ -311,11 +312,19 @@ void ButtonControl::OnPaint(const PaintContext& ctx) {
                 ctx.dpi,
                 ctx.accumulated_opacity * (is_enabled ? 1.0f : 0.45f));
         } else if (icon_bitmap_ != nullptr) {
+            const RectF snapped = LayoutEngine::SnapRectSizePreservingToPixels(shifted, ctx.dpi);
+            const D2D1_SIZE_U bmp_px = icon_bitmap_->GetPixelSize();
+            const uint32_t dest_w_px =
+                static_cast<uint32_t>((std::max)(1, DipToPhysical(snapped.Width(), ctx.dpi)));
+            const uint32_t dest_h_px =
+                static_cast<uint32_t>((std::max)(1, DipToPhysical(snapped.Height(), ctx.dpi)));
+            const bool exact_1to1 = (bmp_px.width == dest_w_px && bmp_px.height == dest_h_px);
             ctx.dc->DrawBitmap(
                 icon_bitmap_,
-                D2D1::RectF(shifted.left, shifted.top, shifted.right, shifted.bottom),
+                D2D1::RectF(snapped.left, snapped.top, snapped.right, snapped.bottom),
                 ctx.accumulated_opacity,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                           : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         } else if (has_icon_glyph_ && icon_brush != nullptr) {
             ctx.brushes->DrawIconGlyph(ctx.dc, icon_glyph_, shifted, icon_brush, icon_size_dip_);
         }

@@ -10,6 +10,7 @@
 #include "os/window/WorkAreaManager.h"
 #include "shell_view/DesktopNamespaceModel.h"
 #include "shell_view/IconExtractionPipeline.h"
+#include "ui/LayoutEngine.h"
 #include "ui/controls/PopupMenuWindow.h"
 
 #include <algorithm>
@@ -1710,11 +1711,23 @@ void WorkspaceOverviewWindow::PaintFrame() {
             const float icon_sz = card_header_icon_dip_;
             const float icon_l = card.card_rect_dip.left + 10.0f;
             const float icon_t = card.card_rect_dip.top + (card_header_height_dip_ - icon_sz) * 0.5f;
-            const D2D1_RECT_F icon_rc = D2D1::RectF(icon_l, icon_t, icon_l + icon_sz, icon_t + icon_sz);
+            const RectF icon_snap = ui::LayoutEngine::SnapRectSizePreservingToPixels(
+                RectF::FromXYWH(icon_l, icon_t, icon_sz, icon_sz), dpi);
+            const D2D1_RECT_F icon_rc = D2D1::RectF(
+                icon_snap.left, icon_snap.top, icon_snap.right, icon_snap.bottom);
 
-            ID2D1Bitmap1* icon_bmp = ResolveCardIconBitmap(card.instance, dpi, icon_sz + 4.0f);
+            ID2D1Bitmap1* icon_bmp = ResolveCardIconBitmap(card.instance, dpi, icon_sz);
             if (icon_bmp != nullptr) {
-                dc->DrawBitmap(icon_bmp, icon_rc, is_drag_src ? 0.35f : 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                const D2D1_SIZE_U bmp_px = icon_bmp->GetPixelSize();
+                const uint32_t dest_px =
+                    static_cast<uint32_t>((std::max)(1, DipToPhysical(icon_sz, dpi)));
+                const bool exact_1to1 = (bmp_px.width == dest_px && bmp_px.height == dest_px);
+                dc->DrawBitmap(
+                    icon_bmp,
+                    icon_rc,
+                    is_drag_src ? 0.35f : 1.0f,
+                    exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                               : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             } else {
                 ctx_.brushFontCache->DrawIconGlyph(
                     dc,
@@ -1824,18 +1837,25 @@ void WorkspaceOverviewWindow::PaintFrame() {
                     const float fb_half = fb_sz * 0.5f;
                     const float cx = card.preview_box_rect_dip.left + card.preview_box_rect_dip.Width() * 0.5f;
                     const float cy = card.preview_box_rect_dip.top + card.preview_box_rect_dip.Height() * 0.5f;
+                    const RectF fb_snap = ui::LayoutEngine::SnapRectSizePreservingToPixels(
+                        RectF::FromXYWH(cx - fb_half, cy - fb_half, fb_sz, fb_sz), dpi);
                     ID2D1Bitmap1* big_icon = ResolveCardIconBitmap(card.instance, dpi, fb_sz);
                     if (big_icon != nullptr) {
+                        const D2D1_SIZE_U bmp_px = big_icon->GetPixelSize();
+                        const uint32_t dest_px =
+                            static_cast<uint32_t>((std::max)(1, DipToPhysical(fb_sz, dpi)));
+                        const bool exact_1to1 = (bmp_px.width == dest_px && bmp_px.height == dest_px);
                         dc->DrawBitmap(
                             big_icon,
-                            D2D1::RectF(cx - fb_half, cy - fb_half, cx + fb_half, cy + fb_half),
+                            D2D1::RectF(fb_snap.left, fb_snap.top, fb_snap.right, fb_snap.bottom),
                             is_drag_src ? 0.35f : 0.95f,
-                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                            exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                                       : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
                     } else {
                         ctx_.brushFontCache->DrawIconGlyph(
                             dc,
                             core::FluentIconGlyph::AppWindow,
-                            RectF::FromXYWH(cx - fb_half, cy - fb_half, fb_sz, fb_sz),
+                            fb_snap,
                             core::ThemeBrushRole::TextSecondary,
                             (card_preview_height_dip_ >= kCompactPreviewHeightDip) ? 28.0f : 22.0f);
                     }

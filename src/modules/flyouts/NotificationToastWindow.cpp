@@ -5,6 +5,7 @@
 #include "os/system/FileSystemUtils.h"
 #include "core/async/ThreadPool.h"
 #include "common/I18n.h"
+#include "ui/LayoutEngine.h"
 
 #include <mmsystem.h>
 #include <windowsx.h>
@@ -1080,13 +1081,25 @@ void NotificationToastWindow::RenderFrame() {
         };
 
         // Left app icon (32x32 centered vertically in upper body)
+        const uint32_t dpi = (GetDpi() >= 96) ? GetDpi() : 96;
         const float icon_x = card_x + kCardPadX;
         const float icon_y = card_y + (card_h - kIconBoxDip) * 0.5f;
+        const RectF icon_snap = ui::LayoutEngine::SnapRectSizePreservingToPixels(
+            RectF::FromXYWH(icon_x, icon_y, kIconBoxDip, kIconBoxDip), dpi);
         const D2D1_RECT_F icon_dest = D2D1::RectF(
-            icon_x, icon_y, icon_x + kIconBoxDip, icon_y + kIconBoxDip);
+            icon_snap.left, icon_snap.top, icon_snap.right, icon_snap.bottom);
 
         if (ID2D1Bitmap1* bmp = EnsureCardIconBitmap(card)) {
-            dc->DrawBitmap(bmp, icon_dest, op, D2D1_INTERPOLATION_MODE_LINEAR);
+            const D2D1_SIZE_U bmp_px = bmp->GetPixelSize();
+            const uint32_t dest_px =
+                static_cast<uint32_t>((std::max)(1, DipToPhysical(kIconBoxDip, dpi)));
+            const bool exact_1to1 = (bmp_px.width == dest_px && bmp_px.height == dest_px);
+            dc->DrawBitmap(
+                bmp,
+                icon_dest,
+                op,
+                exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                           : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         } else {
             // Clean tinted circular fallback badge
             ColorRgba badge_bg = brushes->GetBrushColor(ThemeBrushRole::AccentSubtle);

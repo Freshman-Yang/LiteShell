@@ -713,16 +713,23 @@ public:
             // 2. Card / Row Header: App Icon (16 DIP) + Window Title + '×' Close Button
             const float icon_left = card.card_rect_dip.left + (is_list ? 10.0f : 8.0f);
             const float icon_top = card.card_rect_dip.top + (header_h - 16.0f) * 0.5f;
+            const RectF icon_snap = ui::LayoutEngine::SnapRectSizePreservingToPixels(
+                RectF::FromXYWH(icon_left, icon_top, 16.0f, 16.0f), ctx.dpi);
             const D2D1_RECT_F icon_rc = D2D1::RectF(
-                icon_left, icon_top, icon_left + 16.0f, icon_top + 16.0f);
+                icon_snap.left, icon_snap.top, icon_snap.right, icon_snap.bottom);
 
             if (ID2D1Bitmap1* icon_bmp =
-                    owner_->ResolveCardHighResIconBitmap(card.instance, ctx.dpi, 20.0f)) {
+                    owner_->ResolveCardHighResIconBitmap(card.instance, ctx.dpi, 16.0f)) {
+                const D2D1_SIZE_U bmp_px = icon_bmp->GetPixelSize();
+                const uint32_t dest_px =
+                    static_cast<uint32_t>((std::max)(1, DipToPhysical(16.0f, ctx.dpi)));
+                const bool exact_1to1 = (bmp_px.width == dest_px && bmp_px.height == dest_px);
                 ctx.dc->DrawBitmap(
                     icon_bmp,
                     icon_rc,
                     1.0f,
-                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                    exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                               : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             } else {
                 ctx.brushes->DrawIconGlyph(
                     ctx.dc,
@@ -811,7 +818,7 @@ public:
                     const float cx = pbox.Center().x;
                     const float cy = pbox.Center().y;
 
-                    const RectF fb_icon_rc = ui::LayoutEngine::SnapRectToPixels(
+                    const RectF fb_icon_rc = ui::LayoutEngine::SnapRectSizePreservingToPixels(
                         RectF::FromXYWH(
                             cx - kFallbackIconDip * 0.5f,
                             cy - kFallbackIconDip * 0.5f,
@@ -820,11 +827,16 @@ public:
                         ctx.dpi);
                     if (ID2D1Bitmap1* hi_icon =
                             owner_->ResolveCardHighResIconBitmap(card.instance, ctx.dpi, kFallbackIconDip)) {
+                        const D2D1_SIZE_U bmp_px = hi_icon->GetPixelSize();
+                        const uint32_t dest_px =
+                            static_cast<uint32_t>((std::max)(1, DipToPhysical(kFallbackIconDip, ctx.dpi)));
+                        const bool exact_1to1 = (bmp_px.width == dest_px && bmp_px.height == dest_px);
                         ctx.dc->DrawBitmap(
                             hi_icon,
                             D2D1::RectF(fb_icon_rc.left, fb_icon_rc.top, fb_icon_rc.right, fb_icon_rc.bottom),
                             0.96f,
-                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                            exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                                       : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
                     } else {
                         ctx.brushes->DrawIconGlyph(
                             ctx.dc,
@@ -871,22 +883,27 @@ public:
                     const float icon_dim = (std::min)(
                         kThumbBtnIconDip,
                         (std::max)(8.0f, (std::min)(btn_rc.Width(), btn_rc.Height()) - 4.0f));
-                    const RectF icon_snap = ui::LayoutEngine::SnapRectToPixels(
+                    const RectF tb_icon_snap = ui::LayoutEngine::SnapRectSizePreservingToPixels(
                         RectF::FromXYWH(
                             btn_rc.Center().x - icon_dim * 0.5f,
                             btn_rc.Center().y - icon_dim * 0.5f,
                             icon_dim,
                             icon_dim),
                         ctx.dpi);
+                    const D2D1_SIZE_U bmp_px = btn_bmp->GetPixelSize();
+                    const uint32_t dest_px =
+                        static_cast<uint32_t>((std::max)(1, DipToPhysical(icon_dim, ctx.dpi)));
+                    const bool exact_1to1 = (bmp_px.width == dest_px && bmp_px.height == dest_px);
                     const float opacity = btn.IsDisabled()
                                               ? 0.38f
                                               : (btn_pressed ? 0.80f : 1.0f);
                     ctx.dc->DrawBitmap(
                         btn_bmp,
                         D2D1::RectF(
-                            icon_snap.left, icon_snap.top, icon_snap.right, icon_snap.bottom),
+                            tb_icon_snap.left, tb_icon_snap.top, tb_icon_snap.right, tb_icon_snap.bottom),
                         opacity,
-                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                        exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                                   : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
                 }
             }
         }
@@ -2590,7 +2607,7 @@ ID2D1Bitmap1* ThumbnailPeekFlyout::ResolveCardHighResIconBitmap(
 
         if (!req.path_or_aumid.empty()) {
             req.target_size_px = static_cast<uint32_t>(
-                (std::max)(32, DipToPhysical(desired_dip, (dpi >= 96) ? dpi : 96)));
+                std::clamp(DipToPhysical(desired_dip, (dpi >= 96) ? dpi : 96), 16, 256));
             req.allow_content_thumbnail = false;
             if (ID2D1Bitmap1* hi_bmp = ctx_.iconPipeline->RequestIconAsync(
                     req,

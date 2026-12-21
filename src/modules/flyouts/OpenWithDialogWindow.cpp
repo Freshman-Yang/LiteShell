@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "OpenWithDialogWindow.h"
+#include "ui/LayoutEngine.h"
 #include "ui/SmoothScrollController.h"
 #include "ui/controls/ScrollBarControl.h"
 
@@ -886,11 +887,17 @@ private:
                 const shell_view::OpenWithAppEntry& app = owner_->apps_[sel_idx];
 
                 if (app.bitmap_icon != nullptr) {
+                    const RectF icon_snap = ui::LayoutEngine::SnapRectSizePreservingToPixels(icon_rc, ctx.dpi);
+                    const D2D1_SIZE_U bmp_px = app.bitmap_icon->GetPixelSize();
+                    const uint32_t dest_px =
+                        static_cast<uint32_t>((std::max)(1, DipToPhysical(kAppIconSizeDip, ctx.dpi)));
+                    const bool exact_1to1 = (bmp_px.width == dest_px && bmp_px.height == dest_px);
                     ctx.dc->DrawBitmap(
                         app.bitmap_icon.Get(),
-                        D2D1::RectF(icon_rc.left, icon_rc.top, icon_rc.right, icon_rc.bottom),
+                        D2D1::RectF(icon_snap.left, icon_snap.top, icon_snap.right, icon_snap.bottom),
                         op,
-                        D2D1_INTERPOLATION_MODE_LINEAR);
+                        exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                                   : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
                 } else if (secondary_brush != nullptr) {
                     ctx.brushes->DrawIconGlyph(
                         ctx.dc,
@@ -1241,8 +1248,8 @@ void OpenWithDialogWindow::UpdateControlsState() {
 }
 
 uint32_t OpenWithDialogWindow::ComputeIconPixelSize(uint32_t dpi) noexcept {
-    const int safe_dpi = (dpi > 0) ? static_cast<int>(dpi) : static_cast<int>(kDefaultSystemDpi);
-    return static_cast<uint32_t>(std::clamp(::MulDiv(28, safe_dpi, 96), 24, 64));
+    const uint32_t safe_dpi = (dpi >= 96) ? dpi : kDefaultSystemDpi;
+    return static_cast<uint32_t>(std::clamp(DipToPhysical(kAppIconSizeDip, safe_dpi), 16, 256));
 }
 
 void OpenWithDialogWindow::RebuildAppIconsForCurrentDpi() {
