@@ -735,7 +735,7 @@ void LauncherFlyoutWindow::UpdateDpiResources() {
     m_dwriteFactory->CreateTextFormat(
         uiFontName,
         nullptr,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL,
         16.0f * m_dpiScale,
@@ -853,6 +853,11 @@ void LauncherFlyoutWindow::RebuildVisibleItemLayouts() {
                 maxTextW,
                 nameH,
                 m_visibleLayouts[i].nameLayout.put());
+            if (item.type == AppItemType::Calculator && m_visibleLayouts[i].nameLayout) {
+                const DWRITE_TEXT_RANGE fullRange{0, static_cast<UINT32>(item.name.length())};
+                (void)m_visibleLayouts[i].nameLayout->SetFontWeight(
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD, fullRange);
+            }
         }
         if (!item.action_path.empty()) {
             m_dwriteFactory->CreateTextLayout(
