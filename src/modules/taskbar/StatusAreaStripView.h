@@ -50,6 +50,7 @@ public:
         bool is_double_click,
         PointI screen_pt)>;
     using TrayPopupActiveQueryCallback = std::function<bool()>;
+    using TrayPopupBeforeClickCallback = std::function<void(uint64_t click_tick_ms)>;
 
     enum class ClockDateFormat : uint8_t {
         YyyyMmDdSlash = 0, // "yyyy/MM/dd"
@@ -239,6 +240,10 @@ public:
 
     void SetTrayPopupActiveQueryCallback(TrayPopupActiveQueryCallback cb) {
         tray_popup_active_query_cb_ = std::move(cb);
+    }
+
+    void SetTrayPopupBeforeClickCallback(TrayPopupBeforeClickCallback cb) {
+        tray_popup_before_click_cb_ = std::move(cb);
     }
 
     [[nodiscard]] RectI GetChevronScreenRect() const noexcept;
@@ -522,6 +527,7 @@ private:
     StatusContextMenuCallback status_context_menu_cb_;
     PinnedTrayInvokeCallback pinned_tray_invoke_cb_;
     TrayPopupActiveQueryCallback tray_popup_active_query_cb_;
+    TrayPopupBeforeClickCallback tray_popup_before_click_cb_;
 };
 
 } // namespace liteshell::modules::taskbar

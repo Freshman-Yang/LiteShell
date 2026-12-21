@@ -429,9 +429,12 @@ public:
             const bool menu_was_active =
                 owner_->session_tracker_->IsYielding() &&
                 owner_->session_tracker_->IsTrayMenuOrPopupActive();
+            const HWND active_popup = menu_was_active
+                ? owner_->session_tracker_->GetActiveForegroundPopupHwnd()
+                : nullptr;
             owner_->session_tracker_->MarkSupersededByNewTrayClick(owner_->last_tray_click_tick_ms_);
             if (menu_was_active) {
-                os::TrayProtocolParser::DismissActiveTrayMenuIfAny();
+                os::TrayProtocolParser::DismissActiveTrayMenuIfAny(active_popup);
             }
         }
         if (owner_->hover_tooltip_cb_) {

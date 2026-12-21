@@ -11,7 +11,6 @@
 #include "os/services/WindowsUpdateService.h"
 #include "host/ShellHostApp.h"
 #include <dbghelp.h>
-#include <sddl.h>
 
 namespace {
 
@@ -23,24 +22,244 @@ void LockWorkingDirectoryToSystem32() noexcept {
     }
 }
 
-// Lowers only the Host process kernel object's Mandatory Label to Medium IL (ME, NO_WRITE_UP)
-// while keeping the process DACL restricted to Current User + Admins + SYSTEM and keeping Host's
-// own token at Medium+UIAccess. This allows Medium-IL Watchdog.exe (uiAccess="false") to capture
-// MiniDumps and terminate a hung Host without ERROR_ACCESS_DENIED.
-void RelaxProcessMandatoryLabelForSameUserWatchdog() noexcept {
-    PSECURITY_DESCRIPTOR label_sd = nullptr;
-    if (::ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"S:(ML;;NW;;;ME)",
-            SDDL_REVISION_1,
-            &label_sd,
-            nullptr) != FALSE &&
-        label_sd != nullptr) {
-        (void)::SetKernelObjectSecurity(
-            ::GetCurrentProcess(),
-            LABEL_SECURITY_INFORMATION,
-            label_sd);
-        ::LocalFree(label_sd);
+[[nodiscard]] bool QueryProcessUserSidBytes(HANDLE hproc, std::vector<BYTE>& out_buf) noexcept {
+    out_buf.clear();
+    if (hproc == nullptr) {
+        return false;
     }
+    HANDLE token = nullptr;
+    if (::OpenProcessToken(hproc, TOKEN_QUERY, &token) == FALSE || token == nullptr) {
+        return false;
+    }
+    DWORD needed = 0;
+    (void)::GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+    if (needed == 0) {
+        ::CloseHandle(token);
+        return false;
+    }
+    out_buf.resize(needed);
+    const BOOL ok = ::GetTokenInformation(token, TokenUser, out_buf.data(), needed, &needed);
+    ::CloseHandle(token);
+    if (ok == FALSE) {
+        out_buf.clear();
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool QueryWin32ImagePath(HANDLE hproc, std::wstring& out_path) noexcept {
+    out_path.clear();
+    wchar_t buf[1024]{};
+    DWORD len = static_cast<DWORD>(std::size(buf));
+    if (::QueryFullProcessImageNameW(hproc, 0, buf, &len) == FALSE || len == 0) {
+        return false;
+    }
+    out_path.assign(buf, len);
+    return true;
+}
+
+// Hands off a strictly restricted handle (PROCESS_TERMINATE | SYNCHRONIZE |
+// PROCESS_QUERY_LIMITED_INFORMATION) to the verified co-located LiteShell.Watchdog.exe
+// supervisor so Watchdog can force-terminate a hung Host while Host keeps its native
+// MediumPlus (0x2010) Mandatory Label and blocks Medium-IL injection.
+void RegisterRestrictedTerminateHandleWithWatchdog() noexcept {
+    const DWORD self_pid = ::GetCurrentProcessId();
+    const uint32_t self_session = liteshell::host::ShellHostApp::GetCurrentSessionId();
+    const std::wstring pipe_name =
+        liteshell::BuildSessionWatchdogHostControlPipeName(self_session);
+
+    HANDLE h_pipe = INVALID_HANDLE_VALUE;
+    const uint64_t connect_deadline = ::GetTickCount64() + 600ULL;
+    while (true) {
+        h_pipe = ::CreateFileW(
+            pipe_name.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            nullptr);
+        if (h_pipe != INVALID_HANDLE_VALUE) {
+            break;
+        }
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND) {
+            // Standalone Host invocation without Watchdog supervisor.
+            return;
+        }
+        if (err != ERROR_PIPE_BUSY || ::GetTickCount64() >= connect_deadline) {
+            return;
+        }
+        (void)::WaitNamedPipeW(pipe_name.c_str(), 100);
+    }
+
+    struct ScopedHandle {
+        HANDLE h{nullptr};
+        bool is_invalid_sentinel{false};
+        ~ScopedHandle() noexcept {
+            if (is_invalid_sentinel) {
+                if (h != INVALID_HANDLE_VALUE && h != nullptr) {
+                    ::CloseHandle(h);
+                }
+            } else if (h != nullptr) {
+                ::CloseHandle(h);
+            }
+        }
+    };
+    ScopedHandle pipe_guard{h_pipe, true};
+
+    DWORD server_pid = 0;
+    if (::GetNamedPipeServerProcessId(h_pipe, &server_pid) == FALSE ||
+        server_pid == 0 ||
+        server_pid == self_pid) {
+        return;
+    }
+
+    DWORD server_session = 0;
+    if (::ProcessIdToSessionId(server_pid, &server_session) == FALSE ||
+        server_session != self_session) {
+        return;
+    }
+
+    HANDLE h_watchdog = ::OpenProcess(
+        PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION,
+        FALSE,
+        server_pid);
+    if (h_watchdog == nullptr) {
+        return;
+    }
+    ScopedHandle watchdog_guard{h_watchdog, false};
+
+    std::wstring self_exe;
+    std::wstring server_exe;
+    if (!QueryWin32ImagePath(::GetCurrentProcess(), self_exe) ||
+        !QueryWin32ImagePath(h_watchdog, server_exe)) {
+        return;
+    }
+    const size_t slash_pos = self_exe.find_last_of(L'\\');
+    if (slash_pos == std::wstring::npos) {
+        return;
+    }
+    const std::wstring expected_watchdog_exe =
+        self_exe.substr(0, slash_pos + 1) + liteshell::kWatchdogExecutableName;
+    if (::_wcsicmp(server_exe.c_str(), expected_watchdog_exe.c_str()) != 0) {
+        LS_LOG_WARN(
+            "Host",
+            "Rejected Watchdog control pipe peer with unexpected executable path (pid={})",
+            static_cast<unsigned long>(server_pid));
+        return;
+    }
+
+    std::vector<BYTE> self_sid_buf;
+    std::vector<BYTE> server_sid_buf;
+    if (!QueryProcessUserSidBytes(::GetCurrentProcess(), self_sid_buf) ||
+        !QueryProcessUserSidBytes(h_watchdog, server_sid_buf)) {
+        return;
+    }
+    const auto* self_user = reinterpret_cast<const TOKEN_USER*>(self_sid_buf.data());
+    const auto* server_user = reinterpret_cast<const TOKEN_USER*>(server_sid_buf.data());
+    if (::EqualSid(self_user->User.Sid, server_user->User.Sid) == FALSE) {
+        LS_LOG_WARN(
+            "Host",
+            "Rejected Watchdog control pipe peer with mismatched user SID (pid={})",
+            static_cast<unsigned long>(server_pid));
+        return;
+    }
+
+    HANDLE io_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (io_event == nullptr) {
+        return;
+    }
+    ScopedHandle io_event_guard{io_event, false};
+
+    constexpr DWORD kRestrictedRights =
+        PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+    HANDLE dup_in_watchdog = nullptr;
+    if (::DuplicateHandle(
+            ::GetCurrentProcess(),
+            ::GetCurrentProcess(),
+            h_watchdog,
+            &dup_in_watchdog,
+            kRestrictedRights,
+            FALSE,
+            0) == FALSE ||
+        dup_in_watchdog == nullptr) {
+        LS_LOG_WARN(
+            "Host",
+            "DuplicateHandle into Watchdog failed (pid={}, err={})",
+            static_cast<unsigned long>(server_pid),
+            static_cast<unsigned long>(::GetLastError()));
+        return;
+    }
+
+    auto close_remote_dup = [&]() noexcept {
+        (void)::DuplicateHandle(
+            h_watchdog,
+            dup_in_watchdog,
+            nullptr,
+            nullptr,
+            0,
+            FALSE,
+            DUPLICATE_CLOSE_SOURCE);
+    };
+
+    auto overlapped_io = [&](bool is_write, void* buf, DWORD len, DWORD& out_xfer, DWORD timeout_ms) noexcept -> bool {
+        out_xfer = 0;
+        (void)::ResetEvent(io_event);
+        OVERLAPPED ov{};
+        ov.hEvent = io_event;
+        const BOOL ok = is_write
+            ? ::WriteFile(h_pipe, buf, len, &out_xfer, &ov)
+            : ::ReadFile(h_pipe, buf, len, &out_xfer, &ov);
+        if (ok != FALSE) {
+            return ::GetOverlappedResult(h_pipe, &ov, &out_xfer, FALSE) != FALSE;
+        }
+        if (::GetLastError() != ERROR_IO_PENDING) {
+            return false;
+        }
+        if (::WaitForSingleObject(io_event, timeout_ms) != WAIT_OBJECT_0) {
+            (void)::CancelIoEx(h_pipe, &ov);
+            DWORD dummy = 0;
+            (void)::GetOverlappedResult(h_pipe, &ov, &dummy, TRUE);
+            return false;
+        }
+        return ::GetOverlappedResult(h_pipe, &ov, &out_xfer, FALSE) != FALSE;
+    };
+
+    liteshell::WatchdogHostControlHandoffMessage msg{
+        liteshell::kWatchdogHostControlMagic,
+        liteshell::kWatchdogHostControlVersion,
+        self_pid,
+        0u,
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dup_in_watchdog))};
+    DWORD bytes_written = 0;
+    if (!overlapped_io(true, &msg, static_cast<DWORD>(sizeof(msg)), bytes_written, 500) ||
+        bytes_written != sizeof(msg)) {
+        close_remote_dup();
+        return;
+    }
+
+    liteshell::WatchdogHostControlHandoffAck ack{};
+    DWORD bytes_read = 0;
+    const bool ack_ok =
+        overlapped_io(false, &ack, static_cast<DWORD>(sizeof(ack)), bytes_read, 2000) &&
+        bytes_read == sizeof(ack) &&
+        ack.magic == liteshell::kWatchdogHostControlMagic &&
+        ack.version == liteshell::kWatchdogHostControlVersion &&
+        ack.accepted == 1u;
+    if (!ack_ok) {
+        close_remote_dup();
+        LS_LOG_WARN(
+            "Host",
+            "Watchdog did not accept restricted terminate handle (watchdog_pid={})",
+            static_cast<unsigned long>(server_pid));
+        return;
+    }
+
+    LS_LOG_INFO(
+        "Host",
+        "Registered restricted terminate handle with Watchdog (watchdog_pid={})",
+        static_cast<unsigned long>(server_pid));
 }
 
 [[nodiscard]] bool HasCommandLineSwitch(
@@ -931,8 +1150,6 @@ int WINAPI wWinMain(
         }
     }
 
-    RelaxProcessMandatoryLabelForSameUserWatchdog();
-
     // 2. Enable Per-Monitor DPI Awareness V2 & Crash MiniDump handler
     ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
@@ -991,6 +1208,11 @@ int WINAPI wWinMain(
         liteshell::kHostLogFileName,
         liteshell::kMaxHostLogBytes,
         liteshell::Logger::ReadConfiguredLogLevelFromDisk());
+
+    // Register a strictly restricted (PROCESS_TERMINATE | SYNCHRONIZE |
+    // PROCESS_QUERY_LIMITED_INFORMATION) handle with the verified co-located Watchdog
+    // supervisor while keeping Host's native MediumPlus Mandatory Label intact.
+    RegisterRestrictedTerminateHandleWithWatchdog();
 
     // Normalize any degraded inherited scheduling priority (CPU/IO/Memory/EcoQoS) back to Normal
     // so child processes and background ThreadPool workers inherit clean Normal priority, and

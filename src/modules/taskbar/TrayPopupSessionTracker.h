@@ -103,6 +103,7 @@ public:
         RECT* out_rc = nullptr) const;
     [[nodiscard]] bool IsNativeMenuOrMenuModeActive() const noexcept;
     [[nodiscard]] bool IsTrayMenuOrPopupActive() const noexcept;
+    [[nodiscard]] HWND GetActiveForegroundPopupHwnd() const noexcept;
     [[nodiscard]] bool IsPointInsideActiveTrayMenu(PointI screen_pt) const noexcept;
 
     [[nodiscard]] bool ShouldTreatAsOpenedAppWindow(

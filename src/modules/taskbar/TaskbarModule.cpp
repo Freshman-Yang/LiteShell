@@ -992,6 +992,22 @@ private:
                     [this]() -> bool {
                         return !shutting_down_ && tray_popup_session_.IsTrayMenuOrPopupActive();
                     });
+                status_strip->SetTrayPopupBeforeClickCallback(
+                    [this](uint64_t click_tick_ms) {
+                        if (shutting_down_ || !tray_popup_session_.IsActive()) {
+                            return;
+                        }
+                        const bool menu_was_active =
+                            tray_popup_session_.IsYielding() &&
+                            tray_popup_session_.IsTrayMenuOrPopupActive();
+                        const HWND active_popup = menu_was_active
+                            ? tray_popup_session_.GetActiveForegroundPopupHwnd()
+                            : nullptr;
+                        tray_popup_session_.MarkSupersededByNewTrayClick(click_tick_ms);
+                        if (menu_was_active) {
+                            os::TrayProtocolParser::DismissActiveTrayMenuIfAny(active_popup);
+                        }
+                    });
                 status_strip->SetPinnedTrayDragCallbacks(
                     [this, window](const os::TrayIconEntry& entry, PointI screen_pt) {
                         if (shutting_down_) {
@@ -1042,6 +1058,7 @@ private:
                 status_strip->SetPinnedTrayStateStore(nullptr);
                 status_strip->SetPinnedTrayInvokeCallback(nullptr);
                 status_strip->SetTrayPopupActiveQueryCallback(nullptr);
+                status_strip->SetTrayPopupBeforeClickCallback(nullptr);
                 status_strip->SetPinnedTrayDragCallbacks(nullptr, nullptr);
                 window->SetGeometryChangedCallback(nullptr);
             }

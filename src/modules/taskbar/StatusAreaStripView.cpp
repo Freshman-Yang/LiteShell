@@ -3282,10 +3282,12 @@ void StatusAreaStripView::OnMouseDown(ui::MouseEvent& event) {
     }
 
     if (zone == HitZone::PinnedTrayIcon) {
-        if (tray_popup_active_query_cb_ && tray_popup_active_query_cb_()) {
+        last_tray_click_tick_ms_ = ::GetTickCount64();
+        if (tray_popup_before_click_cb_) {
+            tray_popup_before_click_cb_(last_tray_click_tick_ms_);
+        } else if (tray_popup_active_query_cb_ && tray_popup_active_query_cb_()) {
             os::TrayProtocolParser::DismissActiveTrayMenuIfAny();
         }
-        last_tray_click_tick_ms_ = ::GetTickCount64();
         event.handled = true;
         return;
     }

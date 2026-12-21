@@ -1777,7 +1777,7 @@ void RunDialogWindow::ShowFlyout(HMONITOR target_monitor, bool from_keyboard) {
     }
 }
 
-void RunDialogWindow::HideFlyout(bool notify_bus) {
+void RunDialogWindow::HideFlyout(bool notify_bus, bool preserve_foreground_for_launch) {
     DisarmModifierPollTimer();
     ++autocomplete_seq_;
 
@@ -1785,6 +1785,8 @@ void RunDialogWindow::HideFlyout(bool notify_bus) {
         TrimResources();
         return;
     }
+
+    const bool owned_foreground = IsValid() && (::GetForegroundWindow() == GetHwnd());
 
     ++lifecycle_seq_;
     pending_teardown_seq_ = 0;
@@ -1807,7 +1809,21 @@ void RunDialogWindow::HideFlyout(bool notify_bus) {
     }
 
     if (IsValid()) {
+        if (preserve_foreground_for_launch && owned_foreground) {
+            const HWND shell_wnd = ::GetShellWindow();
+            if (shell_wnd != nullptr && shell_wnd != GetHwnd() &&
+                ::IsWindow(shell_wnd) != FALSE && ::IsWindowVisible(shell_wnd) != FALSE) {
+                DWORD shell_pid = 0;
+                (void)::GetWindowThreadProcessId(shell_wnd, &shell_pid);
+                if (shell_pid == ::GetCurrentProcessId()) {
+                    (void)::SetForegroundWindow(shell_wnd);
+                }
+            }
+        }
         Hide();
+        if (preserve_foreground_for_launch) {
+            (void)::AllowSetForegroundWindow(ASFW_ANY);
+        }
     }
     TrimResources();
 
@@ -2383,7 +2399,7 @@ void RunDialogWindow::NavigateInLiteShell(
     std::wstring_view raw_cmd,
     std::wstring folder_or_virtual_path) {
     const std::wstring cmd_copy(raw_cmd);
-    HideFlyout(true);
+    HideFlyout(true, true);
     RecordMruEntry(cmd_copy);
 
     if (ctx_.eventBus != nullptr) {
@@ -2453,7 +2469,7 @@ void RunDialogWindow::ExecuteCurrentInput(bool run_as_admin) {
         const std::wstring rest_unquoted = UnquoteSingleToken(rest_expanded);
 
         if (shell_view::IsControlPanelVirtualPath(rest_unquoted)) {
-            HideFlyout(true);
+            HideFlyout(true, true);
             os::LaunchRequest cp_req{};
             cp_req.target = rest_unquoted;
             cp_req.working_dir = user_home;
@@ -2659,7 +2675,7 @@ void RunDialogWindow::ExecuteCurrentInput(bool run_as_admin) {
     }
 
     // Hide & reclaim surface/GPU resources immediately on Enter/OK
-    HideFlyout(true);
+    HideFlyout(true, true);
 
     os::LaunchRequest req{};
     req.target = std::move(target);

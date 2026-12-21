@@ -569,6 +569,25 @@ bool TrayPopupSessionTracker::IsTrayMenuOrPopupActive() const noexcept {
     return false;
 }
 
+HWND TrayPopupSessionTracker::GetActiveForegroundPopupHwnd() const noexcept {
+    if (!IsYielding()) {
+        return nullptr;
+    }
+
+    const HWND fg_hwnd = ::GetForegroundWindow();
+    if (fg_hwnd != nullptr && ::IsWindowVisible(fg_hwnd) != FALSE &&
+        IsActiveInvocationPopupWindow(fg_hwnd)) {
+        return fg_hwnd;
+    }
+
+    if (latched_popup_hwnd_ != nullptr && ::IsWindowVisible(latched_popup_hwnd_) != FALSE &&
+        IsActiveInvocationPopupWindow(latched_popup_hwnd_)) {
+        return latched_popup_hwnd_;
+    }
+
+    return nullptr;
+}
+
 bool TrayPopupSessionTracker::IsPointInsideActiveTrayMenu(PointI screen_pt) const noexcept {
     if (in_process_menu_owner_hwnd_ != nullptr) {
         if (ui::PopupMenuWindow::IsSharedMenuOpenForOwner(in_process_menu_owner_hwnd_)) {

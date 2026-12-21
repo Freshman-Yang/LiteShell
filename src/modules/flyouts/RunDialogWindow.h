@@ -48,7 +48,7 @@ public:
     void Shutdown() noexcept;
 
     void ShowFlyout(HMONITOR target_monitor, bool from_keyboard = false);
-    void HideFlyout(bool notify_bus = true);
+    void HideFlyout(bool notify_bus = true, bool preserve_foreground_for_launch = false);
     void ToggleFlyout(HMONITOR target_monitor, const RECT& anchor_btn_rect, bool from_keyboard);
 
     [[nodiscard]] bool IsFlyoutVisible() const noexcept { return is_flyout_visible_; }

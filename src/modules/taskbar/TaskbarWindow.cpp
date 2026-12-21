@@ -1022,8 +1022,10 @@ void TaskbarWindow::OnMonitorOcclusionChanged(events::OcclusionState state) {
     }
     occlusion_state_ = state;
 
-    // Automatically retreat and suspend clock timer when running fullscreen exclusive game/video
-    const bool should_retreat = (state == events::OcclusionState::FullscreenExclusiveGame);
+    // Automatically retreat and suspend clock timer when running fullscreen exclusive game/video or RDP/VM
+    const bool should_retreat =
+        (state == events::OcclusionState::FullscreenExclusiveGame ||
+         state == events::OcclusionState::FullscreenRemoteOrVm);
     if (is_fullscreen_retreated_ != should_retreat) {
         is_fullscreen_retreated_ = should_retreat;
         if (is_fullscreen_retreated_) {
@@ -1040,11 +1042,11 @@ void TaskbarWindow::OnMonitorOcclusionChanged(events::OcclusionState state) {
             ::KillTimer(GetHwnd(), kTimerIdImeProbeStage1);
             ::KillTimer(GetHwnd(), kTimerIdImeProbeStage2);
             if (tray_z_order_yielded_ || tray_yield_timer_running_) {
-                ::KillTimer(GetHwnd(), kTimerIdTrayYieldWatch);
-                tray_yield_timer_running_ = false;
-                tray_z_order_yielded_ = false;
                 if (non_tray_interaction_cb_) {
                     non_tray_interaction_cb_();
+                }
+                if (tray_z_order_yielded_ || tray_yield_timer_running_) {
+                    SetTrayZOrderYielded(false);
                 }
             }
             SyncAutoHideEdgePollTimer();
@@ -1060,6 +1062,12 @@ void TaskbarWindow::OnMonitorOcclusionChanged(events::OcclusionState state) {
             ArmMinuteAlignedClockTimer();
             EvaluatePinOpenStateMachine();
             UpdateWindowBoundsForState(false);
+            if (!tray_z_order_yielded_ && IsValid() &&
+                (::GetWindowLongPtrW(GetHwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+                SetZOrder(
+                    HWND_TOPMOST,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+            }
             SyncAutoHideEdgePollTimer();
             StartOrStopFrameTimer();
             PaintTaskbarFrame();
@@ -1712,7 +1720,8 @@ void TaskbarWindow::StartOrStopFrameTimer() {
         !is_fullscreen_retreated_ &&
         !is_display_off_ &&
         IsVisible() &&
-        occlusion_state_ != events::OcclusionState::FullscreenExclusiveGame;
+        occlusion_state_ != events::OcclusionState::FullscreenExclusiveGame &&
+        occlusion_state_ != events::OcclusionState::FullscreenRemoteOrVm;
 
     const bool need_high_freq_timer =
         can_tick &&
@@ -1754,7 +1763,8 @@ void TaskbarWindow::StartOrStopFrameTimer() {
 
 void TaskbarWindow::OnFrameTimerTick() {
     if (is_fullscreen_retreated_ || is_display_off_ || !IsVisible() ||
-        occlusion_state_ == events::OcclusionState::FullscreenExclusiveGame) {
+        occlusion_state_ == events::OcclusionState::FullscreenExclusiveGame ||
+        occlusion_state_ == events::OcclusionState::FullscreenRemoteOrVm) {
         StartOrStopFrameTimer();
         return;
     }
@@ -1958,16 +1968,23 @@ std::optional<LRESULT> TaskbarWindow::HandleMessage(
                         ::KillTimer(GetHwnd(), kTimerIdImeProbeStage1);
                         ::KillTimer(GetHwnd(), kTimerIdImeProbeStage2);
                         if (tray_z_order_yielded_ || tray_yield_timer_running_) {
-                            ::KillTimer(GetHwnd(), kTimerIdTrayYieldWatch);
-                            tray_yield_timer_running_ = false;
-                            tray_z_order_yielded_ = false;
                             if (non_tray_interaction_cb_) {
                                 non_tray_interaction_cb_();
+                            }
+                            if (tray_z_order_yielded_ || tray_yield_timer_running_) {
+                                SetTrayZOrderYielded(false);
                             }
                         }
                         SyncAutoHideEdgePollTimer();
                         StartOrStopFrameTimer();
                     } else {
+                        if (!tray_z_order_yielded_ && !is_fullscreen_retreated_ && IsValid() &&
+                            IsVisible() &&
+                            (::GetWindowLongPtrW(GetHwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+                            SetZOrder(
+                                HWND_TOPMOST,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+                        }
                         if (status_strip_) {
                             status_strip_->RefreshClockText();
                             status_strip_->RefreshBatteryState();

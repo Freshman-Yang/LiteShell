@@ -42,6 +42,38 @@ inline constexpr wchar_t kWatchdogExtBridgePipeName[] =
     return name;
 }
 
+// Session-scoped named pipe hosted by Medium-IL LiteShell.Watchdog.exe so UIAccess Host
+// (which stays at MediumPlus Mandatory Label) can hand off a strictly restricted process
+// handle (PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION) for
+// emergency force-termination of a hung Host without exposing Host to Medium-IL injection.
+inline constexpr wchar_t kWatchdogHostControlPipeName[] =
+    L"\\\\.\\pipe\\LiteShell_Watchdog_HostControl";
+
+[[nodiscard]] inline std::wstring BuildSessionWatchdogHostControlPipeName(uint32_t session_id) {
+    std::wstring name(kWatchdogHostControlPipeName);
+    name += L"_S";
+    name += std::to_wstring(session_id);
+    return name;
+}
+
+inline constexpr uint32_t kWatchdogHostControlMagic = 0x4C534843u; // "LSHC"
+inline constexpr uint32_t kWatchdogHostControlVersion = 1u;
+
+struct WatchdogHostControlHandoffMessage {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t host_pid;
+    uint32_t reserved;
+    uint64_t handle_value;
+};
+
+struct WatchdogHostControlHandoffAck {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t accepted;
+    uint32_t reserved;
+};
+
 // IPC safety limits (max UTF-16 characters per message & max concurrent pipe server instances).
 inline constexpr size_t kMaxIpcCommandChars = 4096;
 inline constexpr uint32_t kMaxIpcPipeInstances = 8;

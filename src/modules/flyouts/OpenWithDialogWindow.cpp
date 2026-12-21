@@ -1490,13 +1490,15 @@ void OpenWithDialogWindow::ShowForFile(
     }
 }
 
-void OpenWithDialogWindow::HideFlyout(bool notify_bus) {
+void OpenWithDialogWindow::HideFlyout(bool notify_bus, bool preserve_foreground_for_launch) {
     DisarmActivityWatchTimer();
 
     if (!is_flyout_visible_) {
         TrimResources();
         return;
     }
+
+    const bool owned_foreground = IsValid() && (::GetForegroundWindow() == GetHwnd());
 
     ++lifecycle_seq_;
     pending_teardown_seq_ = 0;
@@ -1513,7 +1515,21 @@ void OpenWithDialogWindow::HideFlyout(bool notify_bus) {
     }
 
     if (IsValid()) {
+        if (preserve_foreground_for_launch && owned_foreground) {
+            const HWND shell_wnd = ::GetShellWindow();
+            if (shell_wnd != nullptr && shell_wnd != GetHwnd() &&
+                ::IsWindow(shell_wnd) != FALSE && ::IsWindowVisible(shell_wnd) != FALSE) {
+                DWORD shell_pid = 0;
+                (void)::GetWindowThreadProcessId(shell_wnd, &shell_pid);
+                if (shell_pid == ::GetCurrentProcessId()) {
+                    (void)::SetForegroundWindow(shell_wnd);
+                }
+            }
+        }
         Hide();
+        if (preserve_foreground_for_launch) {
+            (void)::AllowSetForegroundWindow(ASFW_ANY);
+        }
     }
     TrimResources();
 
@@ -1721,7 +1737,7 @@ void OpenWithDialogWindow::ExecuteSelectedApp(bool set_always) {
     const std::wstring target_file = file_path_;
     const shell_view::OpenWithAppEntry chosen_entry = apps_[static_cast<size_t>(selected_index_)];
 
-    HideFlyout(true);
+    HideFlyout(true, true);
 
     shell_view::OpenWithManager::InvokeAppForFile(
         target_file,
