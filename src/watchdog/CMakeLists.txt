@@ -34,6 +34,8 @@ add_executable(LiteShell.Watchdog WIN32
     MediumShellBridgeServer.cpp
     MediumLaunchBridgeServer.h
     MediumLaunchBridgeServer.cpp
+    MediumWorkerBrokerServer.h
+    MediumWorkerBrokerServer.cpp
     ShellInstaller.h
     ShellInstaller.cpp
     "${LITESHELL_WATCHDOG_VERSION_RC}"

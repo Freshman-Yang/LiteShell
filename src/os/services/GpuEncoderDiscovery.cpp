@@ -74,7 +74,7 @@ using FnMFTEnum2 = HRESULT(STDAPICALLTYPE*)(
 }
 
 [[nodiscard]] ComPtr<IDXGIFactory1> CreateFactory1Dynamic() noexcept {
-    HMODULE dxgi_mod = ::LoadLibraryW(L"dxgi.dll");
+    HMODULE dxgi_mod = ::LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (dxgi_mod == nullptr) {
         return nullptr;
     }
@@ -99,7 +99,7 @@ struct DynamicMfProber {
     bool started{false};
 
     DynamicMfProber() noexcept {
-        mod = ::LoadLibraryW(L"mfplat.dll");
+        mod = ::LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (mod == nullptr) {
             return;
         }

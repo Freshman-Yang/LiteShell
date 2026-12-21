@@ -75,6 +75,11 @@ public:
     void Terminate() noexcept;
 
 private:
+    [[nodiscard]] bool LaunchViaWatchdogBroker(
+        std::wstring_view mode_switch,
+        HANDLE extra_inheritable_handle,
+        std::wstring_view extra_handle_arg_name);
+
     void CloseAllHandles() noexcept;
 
     HANDLE job_{nullptr};

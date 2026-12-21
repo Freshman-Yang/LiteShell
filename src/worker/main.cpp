@@ -199,15 +199,7 @@ int RunProbeOcrMode(HANDLE in_pipe, HANDLE out_pipe) {
         return 2;
     }
 
-    ByteReader r(req_bytes);
-    std::wstring custom_ort_dll;
-    if (!r.ReadWString(custom_ort_dll)) {
-        return 3;
-    }
-
-    os::OcrModelPaths paths{};
-    paths.custom_ort_dll = std::move(custom_ort_dll);
-    const bool available = os::OcrModelManager::ProbeRuntimeInProcess(paths);
+    const bool available = os::OcrModelManager::ProbeRuntimeInProcess();
 
     ByteWriter w;
     w.WriteU8(available ? 1u : 0u);
@@ -269,7 +261,6 @@ int RunOcrMode(HANDLE in_pipe, HANDLE out_pipe, HANDLE shm_handle) {
     std::wstring det_model;
     std::wstring rec_model;
     std::wstring dict_file;
-    std::wstring custom_ort_dll;
 
     if (!r.ReadU8(lang_u8) ||
         !r.ReadI32(width_px) ||
@@ -282,8 +273,7 @@ int RunOcrMode(HANDLE in_pipe, HANDLE out_pipe, HANDLE shm_handle) {
         !r.ReadI32(sel_local.bottom) ||
         !r.ReadWString(det_model) ||
         !r.ReadWString(rec_model) ||
-        !r.ReadWString(dict_file) ||
-        !r.ReadWString(custom_ort_dll)) {
+        !r.ReadWString(dict_file)) {
         return 12;
     }
 
@@ -315,7 +305,6 @@ int RunOcrMode(HANDLE in_pipe, HANDLE out_pipe, HANDLE shm_handle) {
     paths.det_model = std::move(det_model);
     paths.rec_model = std::move(rec_model);
     paths.dict_file = std::move(dict_file);
-    paths.custom_ort_dll = std::move(custom_ort_dll);
 
     std::atomic<bool> alive_flag{true};
     std::vector<PpOcrTextBox> boxes;
@@ -601,6 +590,7 @@ int RunRecordMode(HANDLE in_pipe, HANDLE out_pipe) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    ::SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     Logger::PrepareCrashDumpsDirectory(kMaxRetainedMiniDumps);
     ::SetUnhandledExceptionFilter(&WorkerUnhandledExceptionFilter);

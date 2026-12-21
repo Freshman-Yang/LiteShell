@@ -27,7 +27,6 @@ struct OcrModelPaths {
     std::filesystem::path det_model;
     std::filesystem::path rec_model;
     std::filesystem::path dict_file;
-    std::filesystem::path custom_ort_dll;
 };
 
 struct OcrDownloadSnapshot {
@@ -51,9 +50,9 @@ public:
 
     [[nodiscard]] OcrModelPaths ResolvePaths() const;
 
-    // Checks whether ONNX Runtime (custom ocr\onnxruntime.dll or Win11 System32\onnxruntime.dll)
-    // is present and exposes OrtApi v17. Delegates to an ephemeral LiteShell.Worker.exe --probe-ocr
-    // child process so LiteShell.Host.exe never loads onnxruntime.dll in-process.
+    // Checks whether inbox Windows 11 System32\onnxruntime.dll is present and exposes OrtApi v17.
+    // Delegates to an ephemeral Medium-IL LiteShell.Worker.exe --probe-ocr child process so
+    // LiteShell.Host.exe never loads onnxruntime.dll in-process.
     [[nodiscard]] bool IsRuntimeAvailable() const noexcept;
 
     // Non-blocking cache read for UI threads (returns std::nullopt until IsRuntimeAvailable()
@@ -61,7 +60,7 @@ public:
     [[nodiscard]] std::optional<bool> GetCachedRuntimeAvailable() const noexcept;
 
     // Direct in-process probe invoked exclusively inside LiteShell.Worker.exe --probe-ocr.
-    [[nodiscard]] static bool ProbeRuntimeInProcess(const OcrModelPaths& paths) noexcept;
+    [[nodiscard]] static bool ProbeRuntimeInProcess() noexcept;
 
     // Returns true iff all required PP-OCRv5 model/dict files exist and are non-empty.
     [[nodiscard]] bool AreModelsInstalled() const noexcept;

@@ -84,7 +84,6 @@ bool RunPpOcrOnSnapshot(
     w.WriteWString(paths.det_model.wstring());
     w.WriteWString(paths.rec_model.wstring());
     w.WriteWString(paths.dict_file.wstring());
-    w.WriteWString(paths.custom_ort_dll.wstring());
 
     if (!worker.SendFrame(worker::WorkerMessageType::OcrRunRequest, w.Data())) {
         worker.Terminate();

@@ -200,18 +200,11 @@ public:
     ~OrtRuntimeContext() { Release(); }
 
     [[nodiscard]] bool Initialize(const os::OcrModelPaths& paths) {
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(paths.custom_ort_dll, ec)) {
-            module_ = ::LoadLibraryExW(
-                paths.custom_ort_dll.c_str(),
-                nullptr,
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-        }
+        // Strictly load inbox System32\onnxruntime.dll; never load unsigned DLLs from
+        // user-writable directories.
+        module_ = ::LoadLibraryExW(L"onnxruntime.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!module_) {
-            module_ = ::LoadLibraryExW(L"onnxruntime.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        }
-        if (!module_) {
-            LS_LOG_WARN("PpOcrEngine", "Failed to load onnxruntime.dll");
+            LS_LOG_WARN("PpOcrEngine", "Failed to load System32\\onnxruntime.dll");
             return false;
         }
 

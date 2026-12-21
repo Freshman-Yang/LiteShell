@@ -1,7 +1,9 @@
 #include "os/pch.h"
 #include "os/system/WorkerProcess.h"
 
+#include "common/Constants.h"
 #include "common/Logger.h"
+#include "common/MediumLaunchBridgeProtocol.h"
 
 #include <array>
 #include <format>
@@ -25,6 +27,112 @@ namespace {
         nullptr);
 }
 
+[[nodiscard]] bool QueryProcessUserSidBytes(HANDLE hproc, std::vector<BYTE>& out_buf) noexcept {
+    out_buf.clear();
+    if (hproc == nullptr) {
+        return false;
+    }
+    HANDLE token = nullptr;
+    if (::OpenProcessToken(hproc, TOKEN_QUERY, &token) == FALSE || token == nullptr) {
+        return false;
+    }
+    DWORD needed = 0;
+    (void)::GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+    if (needed == 0) {
+        ::CloseHandle(token);
+        return false;
+    }
+    out_buf.resize(needed);
+    const BOOL ok = ::GetTokenInformation(token, TokenUser, out_buf.data(), needed, &needed);
+    ::CloseHandle(token);
+    if (ok == FALSE) {
+        out_buf.clear();
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool QueryWin32ImagePath(HANDLE hproc, std::wstring& out_path) noexcept {
+    out_path.clear();
+    wchar_t buf[1024]{};
+    DWORD len = static_cast<DWORD>(std::size(buf));
+    if (::QueryFullProcessImageNameW(hproc, 0, buf, &len) == FALSE || len == 0) {
+        return false;
+    }
+    out_path.assign(buf, len);
+    return true;
+}
+
+[[nodiscard]] bool PipeOverlappedIoAll(
+    HANDLE pipe,
+    HANDLE io_event,
+    bool is_write,
+    void* buf,
+    DWORD total_bytes,
+    DWORD timeout_ms) noexcept {
+    auto* ptr = static_cast<uint8_t*>(buf);
+    DWORD done = 0;
+    const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+
+    while (done < total_bytes) {
+        const ULONGLONG now = ::GetTickCount64();
+        if (now >= deadline) {
+            return false;
+        }
+        const DWORD remaining_ms = static_cast<DWORD>(deadline - now);
+
+        (void)::ResetEvent(io_event);
+        OVERLAPPED ov{};
+        ov.hEvent = io_event;
+
+        DWORD chunk = 0;
+        const BOOL ok = is_write
+            ? ::WriteFile(pipe, ptr + done, total_bytes - done, nullptr, &ov)
+            : ::ReadFile(pipe, ptr + done, total_bytes - done, nullptr, &ov);
+
+        if (ok == FALSE) {
+            const DWORD err = ::GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                return false;
+            }
+            const DWORD wr = ::WaitForSingleObject(io_event, remaining_ms);
+            if (wr != WAIT_OBJECT_0) {
+                (void)::CancelIoEx(pipe, &ov);
+                if (::GetOverlappedResult(pipe, &ov, &chunk, TRUE) != FALSE && chunk > 0) {
+                    done += chunk;
+                    if (done >= total_bytes) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+        if (::GetOverlappedResult(pipe, &ov, &chunk, FALSE) == FALSE || chunk == 0) {
+            return false;
+        }
+        done += chunk;
+    }
+    return true;
+}
+
+[[nodiscard]] HANDLE CreateKillOnCloseJob() noexcept {
+    HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
+    if (job == nullptr) {
+        return nullptr;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+    jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (::SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &jeli,
+            sizeof(jeli)) == FALSE) {
+        ::CloseHandle(job);
+        return nullptr;
+    }
+    return job;
+}
+
 } // namespace
 
 WorkerProcess::~WorkerProcess() noexcept {
@@ -43,6 +151,374 @@ std::filesystem::path WorkerProcess::ResolveWorkerExecutablePath() {
     return std::filesystem::path(exe_path).parent_path() / L"LiteShell.Worker.exe";
 }
 
+bool WorkerProcess::LaunchViaWatchdogBroker(
+    std::wstring_view mode_switch,
+    HANDLE extra_inheritable_handle,
+    std::wstring_view extra_handle_arg_name) {
+    worker::WorkerLaunchMode mode{};
+    if (!worker::TryParseWorkerLaunchMode(mode_switch, mode)) {
+        LS_LOG_WARN(
+            "WorkerProcess",
+            "Rejected unsupported worker mode for Watchdog broker: {}",
+            Logger::WideToUtf8(mode_switch));
+        return false;
+    }
+
+    const bool has_shm =
+        (extra_inheritable_handle != nullptr && extra_inheritable_handle != INVALID_HANDLE_VALUE);
+    if (has_shm && (mode != worker::WorkerLaunchMode::Ocr || extra_handle_arg_name != L"--shm")) {
+        LS_LOG_WARN("WorkerProcess", "Rejected unexpected extra handle for Watchdog broker");
+        return false;
+    }
+
+    HANDLE job = CreateKillOnCloseJob();
+    if (job == nullptr) {
+        return false;
+    }
+
+    // Create anonymous IPC pipes (non-inheritable locally; duplicated into Watchdog).
+    HANDLE child_read_in = nullptr;
+    HANDLE host_write_in = nullptr;
+    if (::CreatePipe(&child_read_in, &host_write_in, nullptr, 64u * 1024u) == FALSE) {
+        ::CloseHandle(job);
+        return false;
+    }
+
+    HANDLE host_read_out = nullptr;
+    HANDLE child_write_out = nullptr;
+    if (::CreatePipe(&host_read_out, &child_write_out, nullptr, 64u * 1024u) == FALSE) {
+        ::CloseHandle(child_read_in);
+        ::CloseHandle(host_write_in);
+        ::CloseHandle(job);
+        return false;
+    }
+
+    auto cleanup_local = [&]() noexcept {
+        if (child_read_in != nullptr) {
+            ::CloseHandle(child_read_in);
+            child_read_in = nullptr;
+        }
+        if (child_write_out != nullptr) {
+            ::CloseHandle(child_write_out);
+            child_write_out = nullptr;
+        }
+        if (host_write_in != nullptr) {
+            ::CloseHandle(host_write_in);
+            host_write_in = nullptr;
+        }
+        if (host_read_out != nullptr) {
+            ::CloseHandle(host_read_out);
+            host_read_out = nullptr;
+        }
+        if (job != nullptr) {
+            ::CloseHandle(job);
+            job = nullptr;
+        }
+    };
+
+    const DWORD self_pid = ::GetCurrentProcessId();
+    DWORD self_session = 0;
+    (void)::ProcessIdToSessionId(self_pid, &self_session);
+    const std::wstring pipe_name =
+        worker::BuildSessionWorkerBrokerPipeName(static_cast<uint32_t>(self_session));
+
+    HANDLE io_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (io_event == nullptr) {
+        cleanup_local();
+        return false;
+    }
+
+    struct ScopedHandle {
+        HANDLE h{nullptr};
+        bool invalid_sentinel{false};
+        ~ScopedHandle() noexcept { Reset(); }
+        void Reset(HANDLE next = nullptr) noexcept {
+            if (invalid_sentinel) {
+                if (h != INVALID_HANDLE_VALUE && h != nullptr) {
+                    ::CloseHandle(h);
+                }
+                h = (next != nullptr) ? next : INVALID_HANDLE_VALUE;
+            } else {
+                if (h != nullptr) {
+                    ::CloseHandle(h);
+                }
+                h = next;
+            }
+        }
+    };
+    ScopedHandle io_event_guard{io_event, false};
+
+    std::wstring self_exe;
+    if (!QueryWin32ImagePath(::GetCurrentProcess(), self_exe)) {
+        cleanup_local();
+        return false;
+    }
+    const size_t slash_pos = self_exe.find_last_of(L'\\');
+    if (slash_pos == std::wstring::npos) {
+        cleanup_local();
+        return false;
+    }
+    const std::wstring expected_watchdog_exe =
+        self_exe.substr(0, slash_pos + 1) + liteshell::kWatchdogExecutableName;
+    const std::wstring expected_worker_exe =
+        self_exe.substr(0, slash_pos + 1) + L"LiteShell.Worker.exe";
+
+    std::vector<BYTE> self_sid_buf;
+    if (!QueryProcessUserSidBytes(::GetCurrentProcess(), self_sid_buf)) {
+        cleanup_local();
+        return false;
+    }
+    const auto* self_user = reinterpret_cast<const TOKEN_USER*>(self_sid_buf.data());
+
+    ScopedHandle pipe_guard{INVALID_HANDLE_VALUE, true};
+    ScopedHandle watchdog_guard{nullptr, false};
+    DWORD last_connect_err = ERROR_SUCCESS;
+
+    const ULONGLONG connect_deadline = ::GetTickCount64() + 1000ULL;
+    while (true) {
+        HANDLE h_try = ::CreateFileW(
+            pipe_name.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            nullptr);
+        if (h_try == INVALID_HANDLE_VALUE) {
+            last_connect_err = ::GetLastError();
+            if ((last_connect_err != ERROR_PIPE_BUSY && last_connect_err != ERROR_FILE_NOT_FOUND) ||
+                ::GetTickCount64() >= connect_deadline) {
+                LS_LOG_WARN(
+                    "WorkerProcess",
+                    "Failed to connect to Medium-IL Watchdog worker broker (mode={}, err={})",
+                    Logger::WideToUtf8(mode_switch),
+                    static_cast<unsigned long>(last_connect_err));
+                cleanup_local();
+                return false;
+            }
+            if (last_connect_err == ERROR_PIPE_BUSY) {
+                (void)::WaitNamedPipeW(pipe_name.c_str(), 100u);
+            } else {
+                ::Sleep(30u);
+            }
+            continue;
+        }
+        pipe_guard.Reset(h_try);
+
+        // Verify peer is the co-located, same-session, same-user LiteShell.Watchdog.exe.
+        DWORD server_pid = 0;
+        DWORD server_session = 0;
+        if (::GetNamedPipeServerProcessId(pipe_guard.h, &server_pid) == FALSE ||
+            server_pid == 0 ||
+            server_pid == self_pid ||
+            ::ProcessIdToSessionId(server_pid, &server_session) == FALSE ||
+            server_session != self_session) {
+            cleanup_local();
+            return false;
+        }
+
+        HANDLE h_wd = ::OpenProcess(
+            PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION,
+            FALSE,
+            server_pid);
+        if (h_wd == nullptr) {
+            LS_LOG_WARN(
+                "WorkerProcess",
+                "Failed to open Watchdog for worker handle duplication (pid={}, err={})",
+                static_cast<unsigned long>(server_pid),
+                static_cast<unsigned long>(::GetLastError()));
+            cleanup_local();
+            return false;
+        }
+        watchdog_guard.Reset(h_wd);
+
+        std::wstring server_exe;
+        if (!QueryWin32ImagePath(watchdog_guard.h, server_exe)) {
+            cleanup_local();
+            return false;
+        }
+        if (::_wcsicmp(server_exe.c_str(), expected_watchdog_exe.c_str()) != 0) {
+            LS_LOG_WARN(
+                "WorkerProcess",
+                "Rejected Watchdog worker broker peer with unexpected image path (pid={})",
+                static_cast<unsigned long>(server_pid));
+            cleanup_local();
+            return false;
+        }
+
+        std::vector<BYTE> server_sid_buf;
+        if (!QueryProcessUserSidBytes(watchdog_guard.h, server_sid_buf)) {
+            cleanup_local();
+            return false;
+        }
+        const auto* server_user = reinterpret_cast<const TOKEN_USER*>(server_sid_buf.data());
+        if (::EqualSid(self_user->User.Sid, server_user->User.Sid) == FALSE) {
+            LS_LOG_WARN(
+                "WorkerProcess",
+                "Rejected Watchdog worker broker peer with mismatched user SID (pid={})",
+                static_cast<unsigned long>(server_pid));
+            cleanup_local();
+            return false;
+        }
+
+        // Wait for Watchdog Ready ack before duplicating any pipe/SHM handles into Watchdog.
+        // Retries briefly if Watchdog closed pre-Ready (e.g. startup PID publication race or saturation).
+        worker::WorkerBrokerReady ready{};
+        if (PipeOverlappedIoAll(
+                pipe_guard.h, io_event, false, &ready, static_cast<DWORD>(sizeof(ready)), 1000u) &&
+            ready.magic == worker::kWorkerBrokerMagic &&
+            ready.version == worker::kWorkerBrokerVersion) {
+            break;
+        }
+
+        pipe_guard.Reset();
+        watchdog_guard.Reset();
+        if (::GetTickCount64() >= connect_deadline) {
+            LS_LOG_WARN(
+                "WorkerProcess",
+                "Watchdog worker broker closed before Ready handshake (mode={})",
+                Logger::WideToUtf8(mode_switch));
+            cleanup_local();
+            return false;
+        }
+        ::Sleep(30u);
+    }
+
+    HANDLE h_pipe = pipe_guard.h;
+    HANDLE h_watchdog = watchdog_guard.h;
+
+    HANDLE wd_in_pipe = nullptr;
+    HANDLE wd_out_pipe = nullptr;
+    HANDLE wd_shm_handle = nullptr;
+
+    auto close_remote_dups = [&]() noexcept {
+        if (wd_in_pipe != nullptr) {
+            (void)::DuplicateHandle(h_watchdog, wd_in_pipe, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+            wd_in_pipe = nullptr;
+        }
+        if (wd_out_pipe != nullptr) {
+            (void)::DuplicateHandle(h_watchdog, wd_out_pipe, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+            wd_out_pipe = nullptr;
+        }
+        if (wd_shm_handle != nullptr) {
+            (void)::DuplicateHandle(h_watchdog, wd_shm_handle, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+            wd_shm_handle = nullptr;
+        }
+    };
+
+    const HANDLE self_proc = ::GetCurrentProcess();
+    if (::DuplicateHandle(
+            self_proc, child_read_in, h_watchdog, &wd_in_pipe, 0, FALSE, DUPLICATE_SAME_ACCESS) == FALSE ||
+        ::DuplicateHandle(
+            self_proc, child_write_out, h_watchdog, &wd_out_pipe, 0, FALSE, DUPLICATE_SAME_ACCESS) == FALSE) {
+        close_remote_dups();
+        cleanup_local();
+        return false;
+    }
+
+    if (has_shm) {
+        // Grant strictly read-only section mapping access to the Medium-IL OCR worker.
+        if (::DuplicateHandle(
+                self_proc,
+                extra_inheritable_handle,
+                h_watchdog,
+                &wd_shm_handle,
+                FILE_MAP_READ,
+                FALSE,
+                0) == FALSE) {
+            close_remote_dups();
+            cleanup_local();
+            return false;
+        }
+    }
+
+    // Close Host's copies of child pipe ends immediately; Watchdog/Worker own them now.
+    ::CloseHandle(child_read_in);
+    child_read_in = nullptr;
+    ::CloseHandle(child_write_out);
+    child_write_out = nullptr;
+
+    worker::WorkerBrokerLaunchRequest req{};
+    req.mode = static_cast<uint32_t>(mode);
+    req.flags = has_shm ? worker::kWorkerBrokerFlagHasShm : 0u;
+    req.in_pipe_handle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(wd_in_pipe));
+    req.out_pipe_handle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(wd_out_pipe));
+    req.shm_handle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(wd_shm_handle));
+
+    if (!PipeOverlappedIoAll(h_pipe, io_event, true, &req, static_cast<DWORD>(sizeof(req)), 2000u)) {
+        close_remote_dups();
+        cleanup_local();
+        return false;
+    }
+
+    worker::WorkerBrokerLaunchResponse resp{};
+    if (!PipeOverlappedIoAll(h_pipe, io_event, false, &resp, static_cast<DWORD>(sizeof(resp)), 5000u) ||
+        resp.magic != worker::kWorkerBrokerMagic ||
+        resp.version != worker::kWorkerBrokerVersion ||
+        resp.succeeded == 0 ||
+        resp.worker_pid == 0) {
+        LS_LOG_WARN(
+            "WorkerProcess",
+            "Watchdog worker broker failed to spawn LiteShell.Worker.exe (mode={}, err={})",
+            Logger::WideToUtf8(mode_switch),
+            static_cast<unsigned long>(resp.win32_error));
+        cleanup_local();
+        return false;
+    }
+
+    // Open the suspended Medium-IL Worker, verify its image path, and bind it to Host's Job Object
+    // before instructing Watchdog to resume its primary thread.
+    HANDLE worker_proc = ::OpenProcess(
+        PROCESS_SET_QUOTA | PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+        FALSE,
+        resp.worker_pid);
+    bool verified_worker = false;
+    if (worker_proc != nullptr) {
+        std::wstring worker_img;
+        if (QueryWin32ImagePath(worker_proc, worker_img) &&
+            ::_wcsicmp(worker_img.c_str(), expected_worker_exe.c_str()) == 0) {
+            verified_worker = true;
+        }
+    }
+
+    if (!verified_worker) {
+        worker::WorkerBrokerResumeAck abort_ack{};
+        abort_ack.resume = 0u;
+        (void)PipeOverlappedIoAll(
+            h_pipe, io_event, true, &abort_ack, static_cast<DWORD>(sizeof(abort_ack)), 1000u);
+        if (worker_proc != nullptr) {
+            ::CloseHandle(worker_proc);
+        }
+        cleanup_local();
+        return false;
+    }
+
+    if (::AssignProcessToJobObject(job, worker_proc) == FALSE) {
+        LS_LOG_WARN(
+            "WorkerProcess",
+            "AssignProcessToJobObject failed for brokered worker (err={}); falling back to direct process lifecycle",
+            static_cast<unsigned long>(::GetLastError()));
+        ::CloseHandle(job);
+        job = nullptr;
+    }
+
+    worker::WorkerBrokerResumeAck resume_ack{};
+    resume_ack.resume = 1u;
+    if (!PipeOverlappedIoAll(
+            h_pipe, io_event, true, &resume_ack, static_cast<DWORD>(sizeof(resume_ack)), 2000u)) {
+        (void)::TerminateProcess(worker_proc, 1u);
+        ::CloseHandle(worker_proc);
+        cleanup_local();
+        return false;
+    }
+
+    job_ = job;
+    process_ = worker_proc;
+    host_write_pipe_ = host_write_in;
+    host_read_pipe_ = host_read_out;
+    return true;
+}
+
 bool WorkerProcess::Launch(
     std::wstring_view mode_switch,
     HANDLE extra_inheritable_handle,
@@ -59,19 +535,19 @@ bool WorkerProcess::Launch(
         return false;
     }
 
-    // 1. Create KILL_ON_JOB_CLOSE Job Object so the worker can never survive as an orphan.
-    HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
-    if (job == nullptr) {
-        return false;
+    // Security invariant: when Host runs with TokenUIAccess=1, LiteShell.Worker.exe MUST be
+    // spawned via the Medium-IL Watchdog broker so the worker never inherits UIAccess=1.
+    // Fail closed if the broker is unavailable rather than spawning a UIAccess worker.
+    if (launch_bridge::IsCurrentProcessUiAccess()) {
+        return LaunchViaWatchdogBroker(
+            mode_switch,
+            extra_inheritable_handle,
+            extra_handle_arg_name);
     }
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
-    jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if (::SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &jeli,
-            sizeof(jeli)) == FALSE) {
-        ::CloseHandle(job);
+
+    // 1. Create KILL_ON_JOB_CLOSE Job Object so the worker can never survive as an orphan.
+    HANDLE job = CreateKillOnCloseJob();
+    if (job == nullptr) {
         return false;
     }
 
@@ -117,21 +593,27 @@ bool WorkerProcess::Launch(
     (void)::InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
     std::vector<uint8_t> attr_buf(attr_size);
     auto* attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+    bool attr_initialized = false;
     bool attr_ok = false;
     if (attr_size > 0 &&
-        ::InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size) != FALSE &&
-        ::UpdateProcThreadAttribute(
-            attr_list,
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            inherit_list.data(),
-            inherit_list.size() * sizeof(HANDLE),
-            nullptr,
-            nullptr) != FALSE) {
-        attr_ok = true;
+        ::InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size) != FALSE) {
+        attr_initialized = true;
+        if (::UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inherit_list.data(),
+                inherit_list.size() * sizeof(HANDLE),
+                nullptr,
+                nullptr) != FALSE) {
+            attr_ok = true;
+        }
     }
 
     if (!attr_ok) {
+        if (attr_initialized) {
+            ::DeleteProcThreadAttributeList(attr_list);
+        }
         if (nul_handle != nullptr && nul_handle != INVALID_HANDLE_VALUE) {
             ::CloseHandle(nul_handle);
         }
@@ -168,6 +650,10 @@ bool WorkerProcess::Launch(
     siex.StartupInfo.hStdError = (nul_handle != INVALID_HANDLE_VALUE) ? nul_handle : nullptr;
     siex.lpAttributeList = attr_list;
 
+    wchar_t sys_dir[MAX_PATH]{};
+    const UINT sys_len = ::GetSystemDirectoryW(sys_dir, static_cast<UINT>(std::size(sys_dir)));
+    const wchar_t* cwd = (sys_len > 0 && sys_len < std::size(sys_dir)) ? sys_dir : nullptr;
+
     PROCESS_INFORMATION pi{};
     const DWORD create_flags =
         CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT;
@@ -179,7 +665,7 @@ bool WorkerProcess::Launch(
         TRUE,
         create_flags,
         nullptr,
-        nullptr,
+        cwd,
         &siex.StartupInfo,
         &pi);
 

@@ -362,21 +362,11 @@ OcrModelPaths OcrModelManager::ResolvePaths() const {
     paths.det_model = paths.root_dir / kPpOcrV5Specs[0].file_name;
     paths.rec_model = paths.root_dir / kPpOcrV5Specs[1].file_name;
     paths.dict_file = paths.root_dir / kPpOcrV5Specs[2].file_name;
-    paths.custom_ort_dll = paths.root_dir / L"onnxruntime.dll";
     return paths;
 }
 
-bool OcrModelManager::ProbeRuntimeInProcess(const OcrModelPaths& paths) noexcept {
+bool OcrModelManager::ProbeRuntimeInProcess() noexcept {
     try {
-        std::error_code ec;
-        if (!paths.custom_ort_dll.empty() &&
-            std::filesystem::is_regular_file(paths.custom_ort_dll, ec)) {
-            if (ProbeOrtDll(
-                    paths.custom_ort_dll.c_str(),
-                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) {
-                return true;
-            }
-        }
         return ProbeOrtDll(L"onnxruntime.dll", LOAD_LIBRARY_SEARCH_SYSTEM32);
     } catch (...) {
         return false;
@@ -398,13 +388,11 @@ bool OcrModelManager::IsRuntimeAvailable() const noexcept {
     }
 
     bool ok = false;
+    bool got_probe_result = false;
     try {
-        const OcrModelPaths paths = ResolvePaths();
         WorkerProcess worker;
         if (worker.Launch(L"--probe-ocr")) {
-            worker::ByteWriter w;
-            w.WriteWString(paths.custom_ort_dll.wstring());
-            if (worker.SendFrame(worker::WorkerMessageType::ProbeOcrRequest, w.Data())) {
+            if (worker.SendFrame(worker::WorkerMessageType::ProbeOcrRequest)) {
                 worker.CloseWritePipe();
                 worker::WorkerMessageType resp_type{};
                 std::vector<uint8_t> resp_payload;
@@ -414,6 +402,7 @@ bool OcrModelManager::IsRuntimeAvailable() const noexcept {
                     uint8_t avail = 0;
                     if (r.ReadU8(avail)) {
                         ok = (avail != 0);
+                        got_probe_result = true;
                     }
                 }
             }
@@ -423,7 +412,9 @@ bool OcrModelManager::IsRuntimeAvailable() const noexcept {
         ok = false;
     }
 
-    runtime_available_cache_.store(ok ? 1 : 0, std::memory_order_release);
+    if (got_probe_result) {
+        runtime_available_cache_.store(ok ? 1 : 0, std::memory_order_release);
+    }
     return ok;
 }
 

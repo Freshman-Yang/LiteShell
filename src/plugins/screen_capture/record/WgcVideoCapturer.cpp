@@ -770,7 +770,7 @@ private:
 class ScopedHighResTimer final {
 public:
     ScopedHighResTimer() noexcept {
-        winmm_ = ::LoadLibraryW(L"winmm.dll");
+        winmm_ = ::LoadLibraryExW(L"winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (winmm_ != nullptr) {
             using FnPeriod = UINT(WINAPI*)(UINT);
             auto* begin_fn = reinterpret_cast<FnPeriod>(::GetProcAddress(winmm_, "timeBeginPeriod"));

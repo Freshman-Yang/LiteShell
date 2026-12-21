@@ -23,6 +23,7 @@
 #include "watchdog/EmergencyHotkeys.h"
 #include "watchdog/MediumShellBridgeServer.h"
 #include "watchdog/MediumLaunchBridgeServer.h"
+#include "watchdog/MediumWorkerBrokerServer.h"
 #include "watchdog/MsixExtBridgeServer.h"
 #include "watchdog/ShellInstaller.h"
 
@@ -1140,6 +1141,10 @@ int WINAPI wWinMain(
     liteshell::watchdog::MediumLaunchBridgeServer launch_bridge;
     launch_bridge.Start();
 
+    // Start Medium-IL Worker broker so UIAccess Host launches LiteShell.Worker.exe at clean Medium IL (UIAccess=0).
+    liteshell::watchdog::MediumWorkerBrokerServer worker_broker;
+    worker_broker.Start();
+
     // 6. Supervisor Loop with Bounded Logon Retry & 10s / 3-Crash Sliding Window Circuit Breaker
     std::deque<uint64_t> crash_timestamps_ms;
     bool keep_supervising = true;
@@ -1280,6 +1285,7 @@ int WINAPI wWinMain(
         }
 
         shell_bridge.SetHostProcessId(pi.dwProcessId);
+        worker_broker.SetHostProcessId(pi.dwProcessId);
         LS_LOG_INFO("Watchdog", "Supervised Host launched (pid={})", static_cast<unsigned long>(pi.dwProcessId));
 
         const uint64_t launch_tick_ms = ::GetTickCount64();
@@ -1524,6 +1530,7 @@ int WINAPI wWinMain(
         }
 
         shell_bridge.SetHostProcessId(0);
+        worker_broker.SetHostProcessId(0);
         host_control_pipe.CancelAndDisconnect();
 
         if (host_terminate_handle != nullptr) {
@@ -1538,6 +1545,7 @@ int WINAPI wWinMain(
         }
     }
 
+    worker_broker.Stop();
     launch_bridge.Stop();
     shell_bridge.Stop();
     msix_ext_bridge.Stop();
