@@ -1651,45 +1651,160 @@ function Copy-FileWithRetry {
     }
 }
 
-function Ensure-UIAccessCodeSigningCert {
-    $certSubject = "CN=LiteShell Local UIAccess Root"
-    $minValidUntil = (Get-Date).AddDays(30)
-    $cert = Get-ChildItem -Path Cert:\LocalMachine\My |
-        Where-Object {
-            $_.Subject -eq $certSubject -and
-            $_.HasPrivateKey -and
-            $_.NotAfter -gt $minValidUntil -and
-            (($_.EnhancedKeyUsageList.Count -eq 0) -or ($_.EnhancedKeyUsageList.ObjectId -contains "1.3.6.1.5.5.7.3.3"))
-        } |
-        Sort-Object NotAfter -Descending |
-        Select-Object -First 1
-
-    if ($null -eq $cert) {
-        $cert = New-SelfSignedCertificate `
-            -Type CodeSigningCert `
-            -Subject $certSubject `
-            -KeyAlgorithm RSA `
-            -KeyLength 2048 `
-            -HashAlgorithm SHA256 `
-            -CertStoreLocation "Cert:\LocalMachine\My" `
-            -NotAfter (Get-Date).AddYears(10)
-        Write-Host "[Sign] Created self-signed UIAccess certificate: $($cert.Thumbprint)" -ForegroundColor Green
-    } else {
-        Write-Host "[Sign] Reusing UIAccess certificate: $($cert.Thumbprint)" -ForegroundColor Green
+function Remove-CertificatePrivateKeyMaterial {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate
+    )
+    if (-not $Certificate.HasPrivateKey) {
+        return $true
     }
+    try {
+        $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($Certificate)
+        if ($null -ne $rsa) {
+            try {
+                if ($rsa -is [System.Security.Cryptography.RSACng]) {
+                    $rsa.Key.Delete()
+                    return $true
+                }
+                if ($rsa -is [System.Security.Cryptography.RSACryptoServiceProvider]) {
+                    $rsa.PersistKeyInCsp = $false
+                    $rsa.Clear()
+                    return $true
+                }
+            } finally {
+                try { $rsa.Dispose() } catch {}
+            }
+        }
+    } catch {
+    }
+    try {
+        $pk = $Certificate.PrivateKey
+        if ($null -ne $pk -and $pk -is [System.Security.Cryptography.RSACryptoServiceProvider]) {
+            $pk.PersistKeyInCsp = $false
+            $pk.Clear()
+            return $true
+        }
+    } catch {
+    }
+    return $false
+}
 
-    foreach ($storeName in @("Root", "TrustedPublisher")) {
-        $storePath = "Cert:\LocalMachine\$storeName"
-        $existing = Get-ChildItem -Path $storePath | Where-Object { $_.Thumbprint -eq $cert.Thumbprint }
-        if ($null -eq $existing) {
-            $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($storeName, "LocalMachine")
-            $store.Open("ReadWrite")
-            $store.Add($cert)
-            $store.Close()
-            Write-Host "[Sign] Trusted certificate in LocalMachine\$storeName" -ForegroundColor Green
+function Remove-UIAccessCertificatesFromStore {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$StoreName,
+        [string]$CertSubject = "CN=LiteShell Local UIAccess Root",
+        [string]$OnlyThumbprint = "",
+        [string]$KeepThumbprint = "",
+        [switch]$DeletePrivateKey
+    )
+
+    $store = $null
+    try {
+        $store = New-Object System.Security.Cryptography.X509Certificates.X509Store(
+            $StoreName,
+            [System.Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine
+        )
+        $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+        $toRemove = @($store.Certificates | Where-Object {
+            if (-not [string]::IsNullOrWhiteSpace($OnlyThumbprint)) {
+                $_.Thumbprint -ieq $OnlyThumbprint
+            } else {
+                ($_.Subject -eq $CertSubject) -and
+                ([string]::IsNullOrWhiteSpace($KeepThumbprint) -or ($_.Thumbprint -ine $KeepThumbprint))
+            }
+        })
+        foreach ($item in $toRemove) {
+            if ($DeletePrivateKey) {
+                [void](Remove-CertificatePrivateKeyMaterial -Certificate $item)
+            }
+            $store.Remove($item)
+        }
+    } finally {
+        if ($null -ne $store) {
+            try { $store.Close() } catch {}
+        }
+    }
+}
+
+function New-EphemeralUIAccessCodeSigningCert {
+    $certSubject = "CN=LiteShell Local UIAccess Root"
+    $cert = New-SelfSignedCertificate `
+        -Type CodeSigningCert `
+        -Subject $certSubject `
+        -KeyAlgorithm RSA `
+        -KeyLength 2048 `
+        -HashAlgorithm SHA256 `
+        -KeyExportPolicy NonExportable `
+        -CertStoreLocation "Cert:\LocalMachine\My" `
+        -NotAfter (Get-Date).AddYears(10)
+    Write-Host "[Sign] Created ephemeral 10-year UIAccess certificate: $($cert.Thumbprint)" -ForegroundColor Green
+
+    # Import ONLY public certificate bytes into Root & TrustedPublisher (HasPrivateKey = $false)
+    $publicCert = $null
+    try {
+        $publicCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 (,$cert.RawData)
+        foreach ($storeName in @("Root", "TrustedPublisher")) {
+            $store = $null
+            try {
+                $store = New-Object System.Security.Cryptography.X509Certificates.X509Store(
+                    $storeName,
+                    [System.Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine
+                )
+                $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+                $existing = @($store.Certificates | Where-Object { $_.Thumbprint -ieq $publicCert.Thumbprint })
+                if ($existing.Count -eq 0) {
+                    $store.Add($publicCert)
+                    Write-Host "[Sign] Trusted public certificate in LocalMachine\$storeName" -ForegroundColor Green
+                }
+            } finally {
+                if ($null -ne $store) {
+                    try { $store.Close() } catch {}
+                }
+            }
+        }
+    } catch {
+        [void](Remove-CertificatePrivateKeyMaterial -Certificate $cert)
+        foreach ($cleanupStore in @("My", "Root", "TrustedPublisher")) {
+            try { Remove-UIAccessCertificatesFromStore -StoreName $cleanupStore -OnlyThumbprint $cert.Thumbprint } catch {}
+        }
+        try { $cert.Dispose() } catch {}
+        throw
+    } finally {
+        if ($null -ne $publicCert) {
+            try { $publicCert.Dispose() } catch {}
         }
     }
     return $cert
+}
+
+function Remove-EphemeralUIAccessPrivateKey {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate
+    )
+    $thumbprint = $Certificate.Thumbprint
+    $keyDeleted = Remove-CertificatePrivateKeyMaterial -Certificate $Certificate
+    Remove-UIAccessCertificatesFromStore -StoreName "My" -OnlyThumbprint $thumbprint
+    if ($keyDeleted) {
+        Write-Host "[Sign] Destroyed ephemeral UIAccess private key ($thumbprint) from LocalMachine\My" -ForegroundColor Green
+    } else {
+        Write-Warning "[Sign] Removed cert ($thumbprint) from LocalMachine\My, but underlying CNG/CSP private key deletion did not confirm success."
+    }
+}
+
+function Remove-StaleUIAccessCertificates {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$KeepThumbprint
+    )
+    # Remove any legacy private-key certs left in LocalMachine\My from prior versions
+    Remove-UIAccessCertificatesFromStore -StoreName "My" -DeletePrivateKey
+    # Prune superseded public certs from Root and TrustedPublisher after swap succeeds
+    foreach ($storeName in @("Root", "TrustedPublisher")) {
+        Remove-UIAccessCertificatesFromStore -StoreName $storeName -KeepThumbprint $KeepThumbprint -DeletePrivateKey
+    }
 }
 
 function Start-LiteShellInInteractiveSession {
@@ -1964,6 +2079,8 @@ function Deploy-And-SignBinaries {
     $setupStaged = Join-Path $stagingDir "LiteShell.Setup.exe"
     $deployStaged = Join-Path $stagingDir "Deploy.ps1"
 
+    $newSigningCertThumbprint = ""
+    $swapCompleted = $false
     try {
         Copy-FileWithRetry -Source $hostSrc -Destination $hostStaged
         Copy-FileWithRetry -Source $watchdogSrc -Destination $watchdogStaged
@@ -1991,18 +2108,44 @@ function Deploy-And-SignBinaries {
         # Only Authenticode-sign core runtime executables (Host/Watchdog/Worker).
         # Intentionally do NOT sign LiteShell.Setup.exe (uiAccess="false") or Deploy.ps1 with the
         # local UIAccess root cert so Setup.exe can never be abused as a signed proxy binary.
+        # Use an ephemeral non-exportable 10-year key: destroy the private key right after signing
+        # while keeping only the public certificate trusted in Root/TrustedPublisher.
         if ($SignForUIAccess) {
-            $cert = Ensure-UIAccessCodeSigningCert
-            foreach ($bin in @($hostStaged, $watchdogStaged, $workerStaged)) {
-                $sig = Set-AuthenticodeSignature -FilePath $bin -Certificate $cert -HashAlgorithm SHA256
-                if ($sig.Status -ne "Valid") {
-                    throw "Authenticode signing failed for '$bin': $($sig.StatusMessage)"
+            $cert = $null
+            $signingSucceeded = $false
+            try {
+                $cert = New-EphemeralUIAccessCodeSigningCert
+                $newSigningCertThumbprint = $cert.Thumbprint
+                foreach ($bin in @($hostStaged, $watchdogStaged, $workerStaged)) {
+                    $sig = Set-AuthenticodeSignature -FilePath $bin -Certificate $cert -HashAlgorithm SHA256
+                    if ($sig.Status -ne "Valid") {
+                        throw "Authenticode signing failed for '$bin': $($sig.StatusMessage)"
+                    }
+                    $verifySig = Get-AuthenticodeSignature -FilePath $bin
+                    if ($verifySig.Status -ne "Valid") {
+                        throw "Authenticode verification failed for '$bin': $($verifySig.StatusMessage)"
+                    }
+                    Write-Host "[Sign] Signed '$(Split-Path -Leaf $bin)' ($($verifySig.Status))" -ForegroundColor Green
                 }
-                $verifySig = Get-AuthenticodeSignature -FilePath $bin
-                if ($verifySig.Status -ne "Valid") {
-                    throw "Authenticode verification failed for '$bin': $($verifySig.StatusMessage)"
+                $signingSucceeded = $true
+            } finally {
+                if ($null -ne $cert) {
+                    try {
+                        Remove-EphemeralUIAccessPrivateKey -Certificate $cert
+                    } catch {
+                        Write-Warning "[Sign] Failed to destroy ephemeral UIAccess private key ($($cert.Thumbprint)): $($_.Exception.Message)"
+                    }
+                    try { $cert.Dispose() } catch {}
                 }
-                Write-Host "[Sign] Signed '$(Split-Path -Leaf $bin)' ($($verifySig.Status))" -ForegroundColor Green
+                if ((-not $signingSucceeded) -and (-not [string]::IsNullOrWhiteSpace($newSigningCertThumbprint))) {
+                    foreach ($storeName in @("Root", "TrustedPublisher")) {
+                        try {
+                            Remove-UIAccessCertificatesFromStore -StoreName $storeName -OnlyThumbprint $newSigningCertThumbprint
+                        } catch {
+                        }
+                    }
+                    $newSigningCertThumbprint = ""
+                }
             }
         }
 
@@ -2054,6 +2197,7 @@ function Deploy-And-SignBinaries {
                     }
                 }
             }
+            $swapCompleted = $true
         } catch {
             Write-Warning "[Deploy] Failed to swap staged binaries into '$TargetDeployDir'; restoring previous binaries..."
             if (-not [string]::IsNullOrWhiteSpace($setupRenamedAside) -and (Test-Path -LiteralPath $setupRenamedAside)) {
@@ -2072,6 +2216,15 @@ function Deploy-And-SignBinaries {
                 }
             }
             throw
+        }
+
+        # Swap succeeded: prune superseded local UIAccess certs (and any legacy LocalMachine\My private keys)
+        if (-not [string]::IsNullOrWhiteSpace($newSigningCertThumbprint)) {
+            try {
+                Remove-StaleUIAccessCertificates -KeepThumbprint $newSigningCertThumbprint
+            } catch {
+                Write-Warning "[Sign] Failed to prune superseded UIAccess certificates: $($_.Exception.Message)"
+            }
         }
 
         if ((Test-Path -LiteralPath $staleRestoreDst) -and
@@ -2098,6 +2251,14 @@ function Deploy-And-SignBinaries {
             }
         }
     } finally {
+        if ((-not $swapCompleted) -and (-not [string]::IsNullOrWhiteSpace($newSigningCertThumbprint))) {
+            foreach ($storeName in @("Root", "TrustedPublisher")) {
+                try {
+                    Remove-UIAccessCertificatesFromStore -StoreName $storeName -OnlyThumbprint $newSigningCertThumbprint
+                } catch {
+                }
+            }
+        }
         if (Test-Path -LiteralPath $stagingDir) {
             Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
         }

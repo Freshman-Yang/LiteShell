@@ -1346,6 +1346,45 @@ function Clear-MachineShellPrograms {
     }
 }
 
+function Remove-CertificatePrivateKeyMaterial {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate
+    )
+    if (-not $Certificate.HasPrivateKey) {
+        return $true
+    }
+    try {
+        $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($Certificate)
+        if ($null -ne $rsa) {
+            try {
+                if ($rsa -is [System.Security.Cryptography.RSACng]) {
+                    $rsa.Key.Delete()
+                    return $true
+                }
+                if ($rsa -is [System.Security.Cryptography.RSACryptoServiceProvider]) {
+                    $rsa.PersistKeyInCsp = $false
+                    $rsa.Clear()
+                    return $true
+                }
+            } finally {
+                try { $rsa.Dispose() } catch {}
+            }
+        }
+    } catch {
+    }
+    try {
+        $pk = $Certificate.PrivateKey
+        if ($null -ne $pk -and $pk -is [System.Security.Cryptography.RSACryptoServiceProvider]) {
+            $pk.PersistKeyInCsp = $false
+            $pk.Clear()
+            return $true
+        }
+    } catch {
+    }
+    return $false
+}
+
 function Remove-LiteShellCertificates {
     $certSubject = "CN=LiteShell Local UIAccess Root"
     foreach ($location in @(
@@ -1360,6 +1399,7 @@ function Remove-LiteShellCertificates {
                 $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
                 $toRemove = @($store.Certificates | Where-Object { $_.Subject -eq $certSubject })
                 foreach ($cert in $toRemove) {
+                    [void](Remove-CertificatePrivateKeyMaterial -Certificate $cert)
                     $store.Remove($cert)
                     Write-Host "[Uninstall] Removed UIAccess certificate ($($cert.Thumbprint)) from $locName\$storeName." -ForegroundColor Green
                 }
@@ -1369,6 +1409,7 @@ function Remove-LiteShellCertificates {
                     Get-ChildItem -LiteralPath $psStorePath -ErrorAction SilentlyContinue |
                         Where-Object { $_.Subject -eq $certSubject } |
                         ForEach-Object {
+                            [void](Remove-CertificatePrivateKeyMaterial -Certificate $_)
                             Remove-Item -LiteralPath $_.PSPath -Force -ErrorAction SilentlyContinue
                         }
                 }
