@@ -142,6 +142,7 @@ private:
         bool is_separator = false;
         std::wstring label;
         std::wstring shortcut_hint;
+        wchar_t mnemonic_key = 0; // Uppercase ASCII 'A'..'Z' mnemonic for Win+X keyboard dispatch
         core::FluentIconGlyph icon = core::FluentIconGlyph::Document;
         bool has_icon = false;
         bool is_checked = false;
@@ -156,8 +157,9 @@ private:
 
     bool EnsureWindowAndSurface();
     bool EnsureSubmenuWindow();
-    void OpenSubmenuForIndex(size_t parent_index);
+    void OpenSubmenuForIndex(size_t parent_index, bool select_first_item = false);
     void CloseSubmenu() noexcept;
+    bool HandleKeyDown(WPARAM vk);
     [[nodiscard]] bool IsScreenPointInOpenSubmenuKeepAliveRegion(PointI screen_pt) const noexcept;
     void ReconcileSubmenuWithCursorScreenPoint(PointI screen_pt);
     void NotifyCombinedHoverState();

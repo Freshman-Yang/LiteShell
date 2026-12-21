@@ -217,11 +217,11 @@ toggle_quick_settings = "Win+A"                 # 切换快捷控制面板
 toggle_calendar = "Win+N"                       # 切换日历与时钟面板
 open_winx_menu = "Win+X"                        # 弹出开始按钮超级快捷菜单
 
-# 系统工具桥接
-open_run_dialog = "Win+R"                       # 调用 shell32.dll #61 RunFileDlg 原生运行框
-open_system_settings = "Win+I"                  # 拉起 ms-settings:
-screen_snip = "Win+Shift+S"                     # 拉起 ms-screenclip: 原生区域截图
-screen_snip_alt = "PrintScreen"                 # PrtSc 键同样唤起 ms-screenclip: 原生区域截图
+# 系统工具与截屏插件
+open_run_dialog = "Win+R"                       # 切换内建运行对话框
+open_system_settings = "Win+I"                  # 打开 LiteShell 设置面板
+screen_snip = "Win+Shift+S"                     # 唤起内建区域截图
+screen_snip_alt = "PrintScreen"                 # PrtSc 键同样唤起内建区域截图
 
 # 桌面与任务栏窗口调度
 show_desktop = "Win+D"                          # 切换显示桌面快照栈

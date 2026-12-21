@@ -1,7 +1,11 @@
 #include "os/pch.h"
 #include "plugins/screen_capture/ScreenCapturePlugin.h"
 
+#include "common/I18n.h"
+#include "core/async/ThreadPool.h"
 #include "core/bus/EventBus.h"
+#include "core/config/ConfigCenter.h"
+#include "os/system/FileSystemUtils.h"
 #include "plugins/screen_capture/common/CaptureCommon.h"
 #include "plugins/screen_capture/ocr/TextExtractSession.h"
 #include "plugins/screen_capture/record/RecordSession.h"
@@ -201,6 +205,100 @@ private:
         }
 
         CancelDelayedIdleTrim();
+
+        if (ev.kind == events::ScreenCaptureKind::FullScreenSave) {
+            auto snap = screen_capture::CaptureVirtualDesktopSnapshot(ctx_.renderEngine);
+            if (!snap.IsValid()) {
+                events::ShowMiniOsdEvent osd{};
+                osd.kind = events::MiniOsdKind::ToastError;
+                osd.messageText = std::wstring(TrZhEn(L"截图失败", L"Screenshot failed"));
+                osd.durationMs = 2500;
+                ctx_.eventBus->Publish(osd);
+                TrimIfIdle();
+                return;
+            }
+            const uint32_t img_w = static_cast<uint32_t>(snap.width);
+            const uint32_t img_h = static_cast<uint32_t>(snap.height);
+            std::vector<uint8_t> png_bytes;
+            IWICImagingFactory* wic_factory =
+                (ctx_.renderEngine != nullptr) ? ctx_.renderEngine->GetWicFactory() : nullptr;
+            const bool encoded =
+                (wic_factory != nullptr) &&
+                screen_capture::EncodeSnapshotToPngBytes(wic_factory, snap, png_bytes, /*is_opaque=*/true) &&
+                !png_bytes.empty();
+            snap.pixels_pbgra.clear();
+            snap.pixels_pbgra.shrink_to_fit();
+
+            if (!encoded) {
+                events::ShowMiniOsdEvent osd{};
+                osd.kind = events::MiniOsdKind::ToastError;
+                osd.messageText = std::wstring(TrZhEn(L"截图失败", L"Screenshot failed"));
+                osd.durationMs = 2500;
+                ctx_.eventBus->Publish(osd);
+                TrimIfIdle();
+                return;
+            }
+
+            png_bytes.shrink_to_fit();
+            const bool copied = screen_capture::WritePngAndDelayedDibToClipboard(
+                png_bytes, img_w, img_h);
+
+            std::wstring custom_dir;
+            if (ctx_.configCenter != nullptr) {
+                custom_dir = ctx_.configCenter->GetConfig().screen_capture_plugin.snip_save_dir;
+            }
+            core::EventBus* event_bus = ctx_.eventBus;
+            auto save_task = [bytes = std::move(png_bytes),
+                              custom_dir = std::move(custom_dir),
+                              copied,
+                              event_bus]() mutable {
+                bool saved = false;
+                const std::filesystem::path save_dir =
+                    screen_capture::ResolveScreenshotsSaveDir(custom_dir, true);
+                if (!save_dir.empty() && !bytes.empty()) {
+                    const std::filesystem::path out_path =
+                        screen_capture::BuildUniqueTimestampedFilePath(
+                            save_dir,
+                            TrZhEn(L"屏幕截图", L"Screenshot"),
+                            L".png");
+                    saved = os::FileSystemUtils::WriteFileAtomic(
+                        out_path, bytes.data(), bytes.size());
+                }
+                bytes.clear();
+                bytes.shrink_to_fit();
+                if (event_bus != nullptr) {
+                    events::ShowMiniOsdEvent osd{};
+                    if (saved && copied) {
+                        osd.kind = events::MiniOsdKind::ToastSuccess;
+                        osd.messageText = std::wstring(
+                            TrZhEn(L"全屏截图已复制并保存", L"Fullscreen screenshot copied & saved"));
+                        osd.durationMs = 2000;
+                    } else if (saved) {
+                        osd.kind = events::MiniOsdKind::ToastSuccess;
+                        osd.messageText = std::wstring(
+                            TrZhEn(L"全屏截图已保存", L"Fullscreen screenshot saved"));
+                        osd.durationMs = 2000;
+                    } else if (copied) {
+                        osd.kind = events::MiniOsdKind::ToastWarning;
+                        osd.messageText = std::wstring(
+                            TrZhEn(L"全屏截图已复制，但保存失败", L"Screenshot copied, save failed"));
+                        osd.durationMs = 2500;
+                    } else {
+                        osd.kind = events::MiniOsdKind::ToastError;
+                        osd.messageText = std::wstring(TrZhEn(L"截图失败", L"Screenshot failed"));
+                        osd.durationMs = 2500;
+                    }
+                    event_bus->PostToMainThread(std::move(osd));
+                }
+            };
+            if (ctx_.threadPool != nullptr) {
+                ctx_.threadPool->SubmitMta(std::move(save_task));
+            } else {
+                save_task();
+            }
+            TrimIfIdle();
+            return;
+        }
 
         if (ev.kind == events::ScreenCaptureKind::Record) {
             if (record_session_ != nullptr) {

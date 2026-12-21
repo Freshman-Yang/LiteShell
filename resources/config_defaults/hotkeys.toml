@@ -22,11 +22,14 @@ open_winx_menu = "Win+X"                        # 弹出开始按钮超级快捷
 
 # 系统工具与截屏插件
 open_run_dialog = "Win+R"                       # 切换内建运行对话框
-open_system_settings = "Win+I"                  # 打开控制面板 (control.exe)
+open_system_settings = "Win+I"                  # 打开 LiteShell 设置面板
 screen_snip = "Win+Shift+S"                     # 唤起内建区域截图
 screen_snip_alt = "PrintScreen"                 # PrtSc 键同样唤起内建区域截图
 # 说明：未被上方自定义占用的内置快捷组合还会自动生效：
-#   Win+Q (启动器别名)、Win+P (投影)、Win+K (投放)、Win+Shift+R (屏幕录制)、Win+Shift+T (OCR 文本提取)
+#   Win+Q (启动器别名)、Win+Pause (关于)、Win+U (辅助功能)、Win+P (投影)、Win+K (投放)、
+#   Win+Ctrl+V (音频输出/混音器)、Win+Alt+K (麦克风静音)、Win+Ctrl+C (颜色滤镜)、Win+Ctrl+O (屏幕键盘)、
+#   Win+PrtSc (全屏截图并保存)、Win+Shift+R (屏幕录制)、Win+Shift+T (OCR 文本提取)、
+#   Win+Alt+Up/Down (上下半屏贴靠)、Win+Shift+Up/Down (垂直拉伸/还原)、Ctrl+Alt+Tab (粘滞窗口切换)
 
 # 桌面与任务栏窗口调度
 show_desktop = "Win+D"                          # 切换显示桌面快照栈

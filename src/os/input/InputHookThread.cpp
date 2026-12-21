@@ -143,9 +143,15 @@ std::atomic<InputHookThread*> g_active_hook_instance{nullptr};
 
 [[nodiscard]] constexpr bool IsTransientFlyoutNavigationChord(
     uint8_t active_mods,
-    DWORD vk) noexcept {
+    DWORD vk,
+    bool accept_mnemonics) noexcept {
     if ((active_mods & (kModWin | kModAlt)) != 0) {
         return false;
+    }
+    if (accept_mnemonics &&
+        (active_mods == kModNone || active_mods == kModShift) &&
+        vk >= 'A' && vk <= 'Z') {
+        return true;
     }
     switch (vk) {
         case VK_ESCAPE:
@@ -834,6 +840,7 @@ LRESULT InputHookThread::HandleKeyboardHook(
                 lalt_down_.load(std::memory_order_relaxed) ||
                 ralt_down_.load(std::memory_order_relaxed);
             if (!still_alt_down &&
+                !alt_tab_sticky_.load(std::memory_order_acquire) &&
                 alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
                 PostAltTabCommand(AltTabHookCommand::Commit);
             }
@@ -900,7 +907,9 @@ LRESULT InputHookThread::HandleKeyboardHook(
         swallowed_key_down_[vk] = false;
         if (transient_nav_key_down_[vk]) {
             transient_nav_key_down_[vk] = false;
-            const HWND nav_hwnd = transient_nav_hwnd_.load(std::memory_order_acquire);
+            ::AcquireSRWLockShared(&transient_nav_lock_);
+            const HWND nav_hwnd = transient_nav_hwnd_;
+            ::ReleaseSRWLockShared(&transient_nav_lock_);
             if (nav_hwnd != nullptr && ::IsWindow(nav_hwnd) != FALSE) {
                 LPARAM up_lp = 1 | (static_cast<LPARAM>(kbd->scanCode & 0xFFu) << 16) |
                                (1LL << 30) | (1LL << 31);
@@ -947,11 +956,12 @@ LRESULT InputHookThread::HandleKeyboardHook(
             UnhookMouseHookIfActive();
         }
 
-        // Custom Alt+Tab switcher state machine (pure Alt+Tab / Alt+Shift+Tab + modal navigation).
+        // Custom Alt+Tab / Ctrl+Alt+Tab switcher state machine (modal + sticky navigation).
         // Must run in WH_KEYBOARD_LL because Windows reserves MOD_ALT+VK_TAB from RegisterHotKey.
         {
             const bool session_active = alt_tab_session_active_.load(std::memory_order_acquire);
-            if (session_active && (active_mods & kModAlt) == 0) {
+            const bool sticky_active = alt_tab_sticky_.load(std::memory_order_acquire);
+            if (session_active && !sticky_active && (active_mods & kModAlt) == 0) {
                 if (alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
                     PostAltTabCommand(AltTabHookCommand::Commit);
                 }
@@ -967,10 +977,12 @@ LRESULT InputHookThread::HandleKeyboardHook(
 
                 if (session_active) {
                     if (!alt_tab_ready || !host_responsive) {
+                        alt_tab_sticky_.store(false, std::memory_order_release);
                         if (alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
                             PostAltTabCommand(AltTabHookCommand::Cancel);
                         }
-                    } else if (vk == VK_TAB && (active_mods & (kModCtrl | kModWin)) == 0) {
+                    } else if (vk == VK_TAB && (active_mods & kModWin) == 0 &&
+                               (sticky_active || (active_mods & kModCtrl) == 0)) {
                         swallowed_key_down_[vk] = true;
                         transient_nav_key_down_[vk] = false;
                         PostAltTabCommand(
@@ -979,16 +991,24 @@ LRESULT InputHookThread::HandleKeyboardHook(
                                 : AltTabHookCommand::StepForward);
                         return 1;
                     } else if (vk == VK_ESCAPE) {
+                        alt_tab_sticky_.store(false, std::memory_order_release);
                         alt_tab_session_active_.store(false, std::memory_order_release);
                         swallowed_key_down_[vk] = true;
                         transient_nav_key_down_[vk] = false;
                         PostAltTabCommand(AltTabHookCommand::Cancel);
                         return 1;
                     } else if (vk == VK_RETURN || vk == VK_SPACE) {
+                        alt_tab_sticky_.store(false, std::memory_order_release);
                         alt_tab_session_active_.store(false, std::memory_order_release);
                         swallowed_key_down_[vk] = true;
                         transient_nav_key_down_[vk] = false;
                         PostAltTabCommand(AltTabHookCommand::Commit);
+                        return 1;
+                    } else if ((vk == VK_DELETE || vk == 'W') &&
+                               (active_mods & (kModCtrl | kModWin)) == 0) {
+                        swallowed_key_down_[vk] = true;
+                        transient_nav_key_down_[vk] = false;
+                        PostAltTabCommand(AltTabHookCommand::CloseSelected);
                         return 1;
                     } else if (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN ||
                                vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT) {
@@ -1006,26 +1026,36 @@ LRESULT InputHookThread::HandleKeyboardHook(
                         PostAltTabCommand(nav_cmd);
                         return 1;
                     } else {
+                        alt_tab_sticky_.store(false, std::memory_order_release);
                         if (alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
                             PostAltTabCommand(AltTabHookCommand::Cancel);
                         }
                     }
                 } else if (vk == VK_TAB &&
                            (active_mods & kModAlt) != 0 &&
-                           (active_mods & (kModCtrl | kModWin)) == 0 &&
+                           (active_mods & kModWin) == 0 &&
                            alt_tab_ready &&
                            host_responsive &&
                            !IsForegroundFullscreenPassthroughClient()) {
+                    const bool is_sticky = (active_mods & kModCtrl) != 0;
+                    alt_tab_sticky_.store(is_sticky, std::memory_order_release);
                     alt_tab_session_active_.store(true, std::memory_order_release);
                     // Inject unassigned mask key 0xE8 while Alt is held so releasing Alt
                     // never activates the foreground application's menu bar / ribbon KeyTips.
                     InjectDummyMaskKey();
                     swallowed_key_down_[vk] = true;
                     transient_nav_key_down_[vk] = false;
-                    PostAltTabCommand(
-                        (active_mods & kModShift) != 0
-                            ? AltTabHookCommand::StepBackward
-                            : AltTabHookCommand::StepForward);
+                    if (is_sticky) {
+                        PostAltTabCommand(
+                            (active_mods & kModShift) != 0
+                                ? AltTabHookCommand::StepBackwardSticky
+                                : AltTabHookCommand::StepForwardSticky);
+                    } else {
+                        PostAltTabCommand(
+                            (active_mods & kModShift) != 0
+                                ? AltTabHookCommand::StepBackward
+                                : AltTabHookCommand::StepForward);
+                    }
                     return 1;
                 }
             }
@@ -1073,12 +1103,27 @@ LRESULT InputHookThread::HandleKeyboardHook(
             return 1; // Intercept primary key & disarm kernel Start Menu trigger
         }
 
-        // Route navigation keys to an open non-activating shell flyout (StartMenu, QuickSettings, Calendar)
-        // when it is visible and not currently holding foreground focus for text/IME input.
-        if (HWND nav_hwnd = transient_nav_hwnd_.load(std::memory_order_acquire); nav_hwnd != nullptr) {
+        // Route navigation/mnemonic keys to an open non-activating shell flyout (StartMenu,
+        // QuickSettings, Calendar, Win+X / context menus) without stealing focus.
+        HWND nav_hwnd = nullptr;
+        bool nav_accept_mnemonics = false;
+        uint64_t nav_gen = 0;
+        ::AcquireSRWLockShared(&transient_nav_lock_);
+        nav_hwnd = transient_nav_hwnd_;
+        nav_accept_mnemonics = transient_nav_accept_mnemonics_;
+        nav_gen = transient_nav_gen_;
+        ::ReleaseSRWLockShared(&transient_nav_lock_);
+
+        if (nav_hwnd != nullptr) {
             if (!::IsWindow(nav_hwnd) || !::IsWindowVisible(nav_hwnd)) {
-                ClearTransientNavigationWindow(nav_hwnd);
-            } else if (IsTransientFlyoutNavigationChord(active_mods, vk)) {
+                ::AcquireSRWLockExclusive(&transient_nav_lock_);
+                if (transient_nav_hwnd_ == nav_hwnd && transient_nav_gen_ == nav_gen) {
+                    transient_nav_hwnd_ = nullptr;
+                    transient_nav_accept_mnemonics_ = false;
+                    ++transient_nav_gen_;
+                }
+                ::ReleaseSRWLockExclusive(&transient_nav_lock_);
+            } else if (IsTransientFlyoutNavigationChord(active_mods, vk, nav_accept_mnemonics)) {
                 const uint64_t hb_ms = last_main_heartbeat_ms_.load(std::memory_order_relaxed);
                 const uint64_t now_ms = ::GetTickCount64();
                 const bool host_responsive =
@@ -1134,6 +1179,7 @@ void InputHookThread::ResetModifierTracking() noexcept {
     lshift_down_.store(false, std::memory_order_relaxed);
     rshift_down_.store(false, std::memory_order_relaxed);
     win_cycle_state_.store(WinKeyCycleState::Idle, std::memory_order_release);
+    alt_tab_sticky_.store(false, std::memory_order_release);
     if (alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
         PostAltTabCommand(AltTabHookCommand::Cancel);
     }

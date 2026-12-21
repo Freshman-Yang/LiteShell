@@ -112,7 +112,7 @@ private:
     bool EnsureMessageWindow();
     bool EnsureSurface();
     void HandleHookCommand(os::AltTabHookCommand cmd);
-    void BeginSession(bool forward);
+    void BeginSession(bool forward, bool sticky = false);
     void ShowSwitcherWindow();
     void CommitSelection();
     void CancelSession() noexcept;
@@ -162,8 +162,10 @@ private:
 
     bool enabled_ = true;
     bool session_active_ = false;
+    bool sticky_session_ = false;
     bool is_shown_ = false;
     bool backdrop_active_ = false;
+    HWND initial_foreground_hwnd_ = nullptr;
 
     HMONITOR target_monitor_ = nullptr;
     RectI target_work_area_px_{};

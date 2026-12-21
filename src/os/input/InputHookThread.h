@@ -40,6 +40,9 @@ enum class AltTabHookCommand : uint32_t {
     PageDown = 10,
     Commit = 11,
     Cancel = 12,
+    CloseSelected = 13,
+    StepForwardSticky = 14,
+    StepBackwardSticky = 15,
 };
 
 class InputHookThread {
@@ -115,15 +118,24 @@ public:
             expected_hwnd, nullptr, std::memory_order_acq_rel);
     }
 
-    // Registers/clears a non-activating transient shell flyout (StartMenu, QuickSettings, Calendar)
-    // to receive navigation keystrokes without stealing foreground focus from desktop apps.
-    void SetTransientNavigationWindow(HWND nav_hwnd) noexcept {
-        transient_nav_hwnd_.store(nav_hwnd, std::memory_order_release);
+    // Registers/clears a non-activating transient shell flyout (StartMenu, QuickSettings, Calendar,
+    // Win+X / context menus) to receive navigation keystrokes without stealing foreground focus.
+    void SetTransientNavigationWindow(HWND nav_hwnd, bool accept_mnemonics = false) noexcept {
+        ::AcquireSRWLockExclusive(&transient_nav_lock_);
+        transient_nav_hwnd_ = nav_hwnd;
+        transient_nav_accept_mnemonics_ = (nav_hwnd != nullptr) && accept_mnemonics;
+        ++transient_nav_gen_;
+        ::ReleaseSRWLockExclusive(&transient_nav_lock_);
     }
 
     void ClearTransientNavigationWindow(HWND expected_hwnd) noexcept {
-        transient_nav_hwnd_.compare_exchange_strong(
-            expected_hwnd, nullptr, std::memory_order_acq_rel);
+        ::AcquireSRWLockExclusive(&transient_nav_lock_);
+        if (transient_nav_hwnd_ == expected_hwnd) {
+            transient_nav_hwnd_ = nullptr;
+            transient_nav_accept_mnemonics_ = false;
+            ++transient_nav_gen_;
+        }
+        ::ReleaseSRWLockExclusive(&transient_nav_lock_);
     }
 
     // Registers/clears the lightweight custom Alt+Tab switcher target window.
@@ -140,18 +152,21 @@ public:
         if (alt_tab_target_hwnd_.compare_exchange_strong(
                 expected_hwnd, nullptr, std::memory_order_acq_rel)) {
             alt_tab_session_active_.store(false, std::memory_order_release);
+            alt_tab_sticky_.store(false, std::memory_order_release);
         }
     }
 
     void SetAltTabEnabled(bool enabled) noexcept {
         alt_tab_enabled_.store(enabled, std::memory_order_release);
         if (!enabled && alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
+            alt_tab_sticky_.store(false, std::memory_order_release);
             PostAltTabCommand(AltTabHookCommand::Cancel);
         }
     }
 
     void EndAltTabSessionFromUi() noexcept {
         alt_tab_session_active_.store(false, std::memory_order_release);
+        alt_tab_sticky_.store(false, std::memory_order_release);
     }
 
     // Updates the lock-free pre-hashed process name whitelist for fullscreen RDP/VM passthrough.
@@ -238,11 +253,15 @@ private:
     std::atomic<UINT> notify_msg_{kDefaultHotkeyWindowMessage};
     std::atomic<HWND> ime_observer_hwnd_{nullptr};
     std::atomic<UINT> ime_observer_msg_{kDefaultImeToggleCandidateMessage};
-    std::atomic<HWND> transient_nav_hwnd_{nullptr};
+    mutable SRWLOCK transient_nav_lock_ = SRWLOCK_INIT;
+    HWND transient_nav_hwnd_ = nullptr;
+    bool transient_nav_accept_mnemonics_ = false;
+    uint64_t transient_nav_gen_ = 0;
     std::atomic<HWND> alt_tab_target_hwnd_{nullptr};
     std::atomic<UINT> alt_tab_msg_{kDefaultAltTabMessage};
     std::atomic<bool> alt_tab_enabled_{false};
     std::atomic<bool> alt_tab_session_active_{false};
+    std::atomic<bool> alt_tab_sticky_{false};
     std::atomic<bool> single_win_enabled_{true};
     std::atomic<bool> win_passthrough_enabled_{true};
     std::atomic<uint64_t> last_main_heartbeat_ms_{0};

@@ -192,6 +192,7 @@ private:
     core::EventBus::ScopedSubscription device_recovered_sub_;
     core::EventBus::ScopedSubscription idle_trim_sub_;
     core::EventBus::ScopedSubscription power_saver_policy_sub_;
+    core::EventBus::ScopedSubscription mic_mute_sub_;
     uint64_t work_area_topology_cb_id_{0};
     uint32_t gpu_hw_upgrade_retries_left_{0};
 

@@ -52,15 +52,15 @@
 | `Win + N` | 切换日历与时钟面板 |
 | `Win + X` | 打开开始按钮快捷菜单（WinX） |
 | `Win + R` | 打开运行对话框 |
-| `Win + I` | 打开控制面板（`control.exe`） |
+| `Win + I` | 打开设置面板 |
 | `Win + P` / `Win + K` | 打开快捷控制面板中的投影 / 投放页面 |
-| `Win + Shift + S` / `PrintScreen` | 区域截图 |
+| `Win + Shift + S` / `PrintScreen` / `Win + PrtSc` | 区域截图 / 静默全屏截图并保存 |
 | `Win + Shift + R` | 屏幕录制 |
 | `Win + Shift + T` | OCR 文本提取 |
 | `Win + D` | 显示 / 还原桌面 |
 | `Win + M` / `Win + Shift + M` | 最小化 / 还原所有窗口 |
 | `Win + Home` | 最小化除当前窗口外的其他窗口 |
-| `Alt + Tab` | 切换窗口（`+Shift` 反向） |
+| `Alt + Tab` | 切换窗口（`+Shift` 反向，`+Ctrl` 保持开启） |
 | `Win + Tab` | 打开 / 关闭任务视图（虚拟桌面） |
 | `Win + Ctrl + ←` / `→` | 切换上 / 下一个虚拟桌面 |
 | `Win + Ctrl + D` / `F4` | 新建 / 关闭当前虚拟桌面 |
@@ -70,7 +70,7 @@
 | `Ctrl + Alt + Shift + R` | 强制重启 `LiteShell.Host.exe` |
 | `Ctrl + Alt + Shift + E` | 退出 LiteShell 并恢复原生 `explorer.exe` |
 
-快捷键可在 `%APPDATA%\LiteShell\config\hotkeys.toml` 中自定义。
+完整默认快捷键列表与自定义配置见 `%APPDATA%\LiteShell\config\hotkeys.toml`。
 
 ## 安装部署
 

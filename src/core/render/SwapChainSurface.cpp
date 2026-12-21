@@ -815,6 +815,58 @@ bool SwapChainSurface::EndDrawAndPresent(bool wait_for_vblank) {
     return true;
 }
 
+void SwapChainSurface::WaitForPendingGpuWork(uint32_t timeout_ms) noexcept {
+    if (!IsValid() || is_suspended_ || is_drawing_ || !swap_chain_ ||
+        render_engine_ == nullptr || !render_engine_->IsInitialized()) {
+        return;
+    }
+
+    ComPtr<ID3D11Query> event_query;
+    {
+        auto device_lock = render_engine_->AcquireDeviceLock();
+        ID3D11DeviceContext* d3d_ctx = device_lock.GetD3DImmediateContext();
+        if (d3d_ctx == nullptr) {
+            return;
+        }
+        ComPtr<ID3D11Device> d3d_dev;
+        d3d_ctx->GetDevice(&d3d_dev);
+        if (!d3d_dev) {
+            return;
+        }
+        D3D11_QUERY_DESC qd{};
+        qd.Query = D3D11_QUERY_EVENT;
+        if (FAILED(d3d_dev->CreateQuery(&qd, &event_query)) || !event_query) {
+            return;
+        }
+        d3d_ctx->End(event_query.Get());
+        d3d_ctx->Flush();
+    }
+
+    const int64_t start_qpc = Logger::NowQpcTicks();
+    const double max_ms = static_cast<double>(timeout_ms);
+    for (;;) {
+        HRESULT hr = S_OK;
+        BOOL completed = FALSE;
+        {
+            auto device_lock = render_engine_->AcquireDeviceLock();
+            ID3D11DeviceContext* d3d_ctx = device_lock.GetD3DImmediateContext();
+            if (d3d_ctx == nullptr) {
+                return;
+            }
+            hr = d3d_ctx->GetData(
+                event_query.Get(), &completed, sizeof(completed), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        }
+        if (hr != S_FALSE) {
+            return;
+        }
+        const double elapsed_ms = Logger::QpcElapsedMs(start_qpc, Logger::NowQpcTicks());
+        if (elapsed_ms >= max_ms) {
+            return;
+        }
+        ::Sleep(elapsed_ms < 2.0 ? 0u : 1u);
+    }
+}
+
 bool SwapChainSurface::CaptureDownsampledPbgra(
     int32_t max_width,
     int32_t max_height,

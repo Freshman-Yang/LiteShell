@@ -9,6 +9,7 @@
 #include "core/render/RenderEngine.h"
 #include "core/render/SwapChainSurface.h"
 #include "core/render/TextureResourcePool.h"
+#include "os/system/PowerAndSession.h"
 #include "os/window/ShellHooks.h"
 #include "os/window/Win32Window.h"
 #define TaskbarVisibilityMode OsTaskbarVisibilityMode
@@ -20,6 +21,7 @@
 #include "shell_view/NativeContextMenuHost.h"
 #include "shell_view/OleDragDropEngine.h"
 #include "shell_view/PinnedItemsManager.h"
+#include "ui/controls/MessageDialogWindow.h"
 #include "DesktopGridView.h"
 #include "DesktopStateStore.h"
 #include "WallpaperRenderer.h"
@@ -461,6 +463,20 @@ protected:
                 break;
             }
 
+            case WM_SYSCOMMAND: {
+                if ((wparam & 0xFFF0u) == SC_CLOSE) {
+                    ShowDesktopShutdownDialog();
+                    return 0;
+                }
+                break;
+            }
+
+            case WM_CLOSE: {
+                // Swallow external WM_CLOSE so desktop host windows are never destroyed;
+                // interactive Alt+F4 is handled above via WM_SYSCOMMAND(SC_CLOSE).
+                return 0;
+            }
+
             case WM_CONTEXTMENU: {
                 if (is_occluded_ || grid_view_ == nullptr) {
                     return 0;
@@ -694,6 +710,63 @@ private:
         tile_target_bitmap_.Reset();
         tile_d2d_context_.Reset();
         tile_device_generation_ = 0;
+    }
+
+    void ShowDesktopShutdownDialog() {
+        static bool s_shutdown_dialog_open = false;
+        if (s_shutdown_dialog_open) {
+            return;
+        }
+        s_shutdown_dialog_open = true;
+
+        if (grid_view_ != nullptr) {
+            grid_view_->CancelInlineRenameIfActive();
+        }
+
+        constexpr int kBtnShutdown = 101;
+        constexpr int kBtnRestart = 102;
+        constexpr int kBtnSleep = 103;
+        constexpr int kBtnCancel = IDCANCEL;
+
+        ui::MessageDialogRequest req{};
+        req.owner_hwnd = nullptr;
+        req.tone = ui::MessageDialogTone::Question;
+        req.custom_icon = core::FluentIconGlyph::PowerButton;
+        req.title = std::wstring(TrZhEn(L"关闭 Windows", L"Shut Down Windows"));
+        req.message = std::wstring(TrZhEn(
+            L"你希望计算机执行什么操作？按 Enter 键立即关机，或使用方向键切换选项。",
+            L"What do you want the computer to do? Press Enter to shut down, or use arrow keys to choose."));
+        req.buttons = {
+            ui::MessageDialogButton{
+                kBtnShutdown,
+                std::wstring(Tr(StringId::StartMenuShutdown)),
+                ui::MessageDialogButtonStyle::Primary},
+            ui::MessageDialogButton{
+                kBtnRestart,
+                std::wstring(Tr(StringId::StartMenuRestart)),
+                ui::MessageDialogButtonStyle::Secondary},
+            ui::MessageDialogButton{
+                kBtnSleep,
+                std::wstring(Tr(StringId::StartMenuSleep)),
+                ui::MessageDialogButtonStyle::Secondary},
+            ui::MessageDialogButton{
+                kBtnCancel,
+                std::wstring(TrZhEn(L"取消", L"Cancel")),
+                ui::MessageDialogButtonStyle::Secondary},
+        };
+        req.default_button_id = kBtnShutdown;
+        req.cancel_button_id = kBtnCancel;
+
+        const auto res = ui::MessageDialogWindow::ShowModal(req);
+        s_shutdown_dialog_open = false;
+
+        if (res.button_id == kBtnShutdown) {
+            (void)os::PowerAndSession::ShutdownSystem(os::PowerAndSession::IsShiftKeyPressed());
+        } else if (res.button_id == kBtnRestart) {
+            (void)os::PowerAndSession::RestartSystem(os::PowerAndSession::IsShiftKeyPressed());
+        } else if (res.button_id == kBtnSleep) {
+            (void)os::PowerAndSession::EnterSleep();
+        }
     }
 
     bool EnsureTileRenderResources() noexcept {

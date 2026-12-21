@@ -1026,6 +1026,7 @@ bool PopupMenuWindow::ShowWithPlacement(
     is_open_ = true;
 
     PaintMenuFrame();
+    surface_.WaitForPendingGpuWork();
     Show(SW_SHOWNOACTIVATE);
     SetZOrder(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
@@ -1089,6 +1090,7 @@ bool PopupMenuWindow::ShowAsSubmenu(
 
     is_open_ = true;
     PaintMenuFrame();
+    surface_.WaitForPendingGpuWork();
     Show(SW_SHOWNOACTIVATE);
     SetZOrder(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     return true;

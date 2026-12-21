@@ -315,6 +315,37 @@ bool DisableColorFilterNow() noexcept {
     return ok;
 }
 
+bool ToggleColorFilterIfHotkeyEnabled(bool* out_new_active) noexcept {
+    const auto snap = QueryAccessibilitySettings();
+    if (!snap.color_filter_hotkey) {
+        return false;
+    }
+    if (snap.color_filter_active) {
+        const bool ok = DisableColorFilterNow();
+        if (out_new_active != nullptr) {
+            *out_new_active = false;
+        }
+        return ok;
+    }
+    if (!WriteHkcuDword(kColorFilteringSubKey, L"Active", 1u)) {
+        return false;
+    }
+    std::wstring at_config;
+    (void)ReadHkcuString(kAccessibilitySubKey, L"Configuration", at_config);
+    if (!ConfigContainsColorFiltering(at_config)) {
+        if (!at_config.empty()) {
+            at_config.push_back(L',');
+        }
+        at_config.append(L"colorfiltering");
+        (void)WriteHkcuString(kAccessibilitySubKey, L"Configuration", at_config);
+    }
+    TriggerAtBrokerSilent();
+    if (out_new_active != nullptr) {
+        *out_new_active = true;
+    }
+    return true;
+}
+
 KeyboardAndMouseExtraSnapshot QueryKeyboardAndMouseExtras() noexcept {
     KeyboardAndMouseExtraSnapshot snap{};
 

@@ -376,6 +376,10 @@ struct RequestTaskbarSlotActionEvent {
     SlotModifier mod{SlotModifier::None};
 };
 
+struct RequestMicMuteToggleEvent {
+    HMONITOR anchorMonitor{nullptr};
+};
+
 enum class CustomDragSnapAction : uint8_t {
     None = 0,
     MaximizeOnMonitor = 1,
@@ -460,6 +464,7 @@ enum class ScreenCaptureKind : uint8_t {
     Snip = 0,
     Record = 1,
     TextExtract = 2,
+    FullScreenSave = 3,
 };
 
 struct RequestScreenCaptureEvent {
@@ -709,6 +714,7 @@ using events::RequestPinItemMutationEvent;
 using events::RequestShellUninstallEvent;
 using events::RequestShowDesktopToggleEvent;
 using events::RequestScreenCaptureEvent;
+using events::RequestMicMuteToggleEvent;
 using events::RequestTaskbarSlotActionEvent;
 using events::RequestToggleFlyoutEvent;
 using events::RequestWorkspaceActionEvent;

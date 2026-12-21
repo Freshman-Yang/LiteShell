@@ -40,6 +40,7 @@ struct KeyboardAndMouseExtraSnapshot {
 [[nodiscard]] bool SetHighContrastHotkeyActive(bool hotkey_active) noexcept;
 [[nodiscard]] bool SetColorFilterHotkeyEnabled(bool hotkey_enabled) noexcept;
 [[nodiscard]] bool DisableColorFilterNow() noexcept;
+[[nodiscard]] bool ToggleColorFilterIfHotkeyEnabled(bool* out_new_active = nullptr) noexcept;
 
 [[nodiscard]] KeyboardAndMouseExtraSnapshot QueryKeyboardAndMouseExtras() noexcept;
 [[nodiscard]] bool SetMouseDoubleClickTimeMs(uint32_t ms) noexcept;

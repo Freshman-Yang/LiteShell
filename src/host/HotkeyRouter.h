@@ -65,6 +65,17 @@ enum class HotkeyActionId : uint32_t {
     EmergencyRestartHost = 40,
     EmergencyFallbackExplorer = 41,
 
+    // Additional Native Win11 Shell Hotkeys
+    OpenAudioOutput = 45,          // Win+Ctrl+V
+    ToggleMicMute = 46,            // Win+Alt+K
+    ToggleColorFilter = 47,        // Win+Ctrl+C
+    OpenOnScreenKeyboard = 48,     // Win+Ctrl+O
+    FullScreenScreenshot = 49,     // Win+PrtSc
+    SnapTopHalf = 52,              // Win+Alt+Up
+    SnapBottomHalf = 53,           // Win+Alt+Down
+    StretchVertical = 54,          // Win+Shift+Up
+    RestoreOrMinimizeVertical = 55,// Win+Shift+Down
+
     // Taskbar Slots 1~10 (0..9) x 4 Modifiers (None, Shift, Ctrl, Alt) => 100..139
     TaskbarSlotBase = 100,
     TaskbarSlotMax = 139,

@@ -1,6 +1,8 @@
 #include "os/pch.h"
+#include "common/I18n.h"
 #include "common/Logger.h"
 #include "host/HotkeyRouter.h"
+#include "os/services/AccessibilityAndInputService.h"
 #include "shell_view/DesktopNamespaceModel.h"
 
 namespace liteshell::host {
@@ -351,6 +353,42 @@ void HotkeyRouter::ReloadBindings(bool report_conflicts_osd) {
         os::HotkeyChord{os::kModWin, 'G'},
         "open_game_bar",
         HotkeyActionId::OpenGameBar);
+    register_if_unoccupied(
+        os::HotkeyChord{static_cast<uint8_t>(os::kModWin | os::kModCtrl), 'V'},
+        "open_audio_output",
+        HotkeyActionId::OpenAudioOutput);
+    register_if_unoccupied(
+        os::HotkeyChord{static_cast<uint8_t>(os::kModWin | os::kModAlt), 'K'},
+        "toggle_mic_mute",
+        HotkeyActionId::ToggleMicMute);
+    register_if_unoccupied(
+        os::HotkeyChord{static_cast<uint8_t>(os::kModWin | os::kModCtrl), 'C'},
+        "toggle_color_filter",
+        HotkeyActionId::ToggleColorFilter);
+    register_if_unoccupied(
+        os::HotkeyChord{static_cast<uint8_t>(os::kModWin | os::kModCtrl), 'O'},
+        "open_on_screen_keyboard",
+        HotkeyActionId::OpenOnScreenKeyboard);
+    register_if_unoccupied(
+        os::HotkeyChord{os::kModWin, static_cast<uint8_t>(VK_SNAPSHOT)},
+        "full_screen_screenshot",
+        HotkeyActionId::FullScreenScreenshot);
+    register_if_unoccupied(
+        os::HotkeyChord{static_cast<uint8_t>(os::kModWin | os::kModAlt), static_cast<uint8_t>(VK_UP)},
+        "snap_top_half",
+        HotkeyActionId::SnapTopHalf);
+    register_if_unoccupied(
+        os::HotkeyChord{static_cast<uint8_t>(os::kModWin | os::kModAlt), static_cast<uint8_t>(VK_DOWN)},
+        "snap_bottom_half",
+        HotkeyActionId::SnapBottomHalf);
+    register_if_unoccupied(
+        os::HotkeyChord{static_cast<uint8_t>(os::kModWin | os::kModShift), static_cast<uint8_t>(VK_UP)},
+        "stretch_vertical",
+        HotkeyActionId::StretchVertical);
+    register_if_unoccupied(
+        os::HotkeyChord{static_cast<uint8_t>(os::kModWin | os::kModShift), static_cast<uint8_t>(VK_DOWN)},
+        "restore_or_minimize_vertical",
+        HotkeyActionId::RestoreOrMinimizeVertical);
 
     // Win + 1~9/0 (+Shift/Ctrl/Alt) Taskbar first 10 slot hotkeys
     if (options_.enable_taskbar_num_hotkeys) {
@@ -650,12 +688,12 @@ void HotkeyRouter::DispatchHotkeyAction(uint32_t raw_action_id) {
             request_flyout_toggle(events::FlyoutKind::RunDialog);
             break;
         case HotkeyActionId::OpenSystemSettings: {
-            events::RequestDismissAllFlyoutsEvent dismiss{};
-            event_bus_->Publish(dismiss);
-            os::LaunchRequest req{};
-            req.target = L"control.exe";
-            req.kind = os::LaunchTargetKind::Win32App;
-            os::ProcessLauncher::LaunchAsync(std::move(req));
+            events::RequestToggleFlyoutEvent ev{};
+            ev.target = events::FlyoutKind::SettingsDialog;
+            ev.mode = events::FlyoutToggleMode::OpenOnly;
+            ev.anchorMonitor = active_mon;
+            ev.fromKeyboard = true;
+            event_bus_->Publish(ev);
             break;
         }
         case HotkeyActionId::ScreenSnip: {
@@ -682,10 +720,20 @@ void HotkeyRouter::DispatchHotkeyAction(uint32_t raw_action_id) {
             event_bus_->Publish(events::RequestScreenCaptureEvent{events::ScreenCaptureKind::TextExtract});
             break;
         }
-        case HotkeyActionId::OpenAboutSettings: {
+        case HotkeyActionId::FullScreenScreenshot: {
             events::RequestDismissAllFlyoutsEvent dismiss{};
             event_bus_->Publish(dismiss);
-            os::ProcessLauncher::OpenUriAsync(L"ms-settings:about");
+            event_bus_->Publish(events::RequestScreenCaptureEvent{events::ScreenCaptureKind::FullScreenSave});
+            break;
+        }
+        case HotkeyActionId::OpenAboutSettings: {
+            events::RequestToggleFlyoutEvent ev{};
+            ev.target = events::FlyoutKind::SettingsDialog;
+            ev.mode = events::FlyoutToggleMode::OpenOnly;
+            ev.anchorMonitor = active_mon;
+            ev.fromKeyboard = true;
+            ev.settingsTab = events::SettingsTargetTab::About;
+            event_bus_->Publish(ev);
             break;
         }
         case HotkeyActionId::OpenAccessibility: {
@@ -725,6 +773,76 @@ void HotkeyRouter::DispatchHotkeyAction(uint32_t raw_action_id) {
             os::ProcessLauncher::OpenUriAsync(L"ms-gamebar://");
             break;
         }
+        case HotkeyActionId::OpenAudioOutput: {
+            events::RequestToggleFlyoutEvent ev{};
+            ev.target = events::FlyoutKind::QuickSettings;
+            ev.mode = events::FlyoutToggleMode::Toggle;
+            ev.anchorMonitor = active_mon;
+            ev.fromKeyboard = true;
+            ev.quickSettingsPage = events::QuickSettingsTargetPage::AudioOutput;
+            event_bus_->Publish(ev);
+            break;
+        }
+        case HotkeyActionId::ToggleMicMute: {
+            events::RequestMicMuteToggleEvent ev{};
+            ev.anchorMonitor = active_mon;
+            event_bus_->Publish(ev);
+            break;
+        }
+        case HotkeyActionId::ToggleColorFilter: {
+            core::EventBus* bus = event_bus_;
+            auto run_toggle = [bus]() {
+                bool now_active = false;
+                if (os::ToggleColorFilterIfHotkeyEnabled(&now_active) && bus != nullptr) {
+                    events::ShowMiniOsdEvent osd{};
+                    osd.kind = events::MiniOsdKind::ToastSuccess;
+                    osd.messageText = std::wstring(
+                        now_active
+                            ? TrZhEn(L"颜色滤镜已开启", L"Color filters enabled")
+                            : TrZhEn(L"颜色滤镜已关闭", L"Color filters disabled"));
+                    osd.durationMs = 1500;
+                    bus->PostToMainThread(std::move(osd));
+                }
+            };
+            if (thread_pool_ != nullptr) {
+                thread_pool_->SubmitMta(std::move(run_toggle));
+            } else {
+                run_toggle();
+            }
+            break;
+        }
+        case HotkeyActionId::OpenOnScreenKeyboard: {
+            HWND osk_hwnd = ::FindWindowW(L"OSKMainClass", nullptr);
+            if (osk_hwnd != nullptr && ::IsWindow(osk_hwnd) != FALSE) {
+                ::PostMessageW(osk_hwnd, WM_CLOSE, 0, 0);
+            } else {
+                os::LaunchRequest req{};
+                req.target = L"osk.exe";
+                req.kind = os::LaunchTargetKind::Win32App;
+                os::ProcessLauncher::LaunchAsync(std::move(req));
+            }
+            break;
+        }
+        case HotkeyActionId::SnapTopHalf:
+            if (snap_manager_ != nullptr) {
+                snap_manager_->SnapForegroundTopHalf();
+            }
+            break;
+        case HotkeyActionId::SnapBottomHalf:
+            if (snap_manager_ != nullptr) {
+                snap_manager_->SnapForegroundBottomHalf();
+            }
+            break;
+        case HotkeyActionId::StretchVertical:
+            if (snap_manager_ != nullptr) {
+                snap_manager_->StretchForegroundVertically();
+            }
+            break;
+        case HotkeyActionId::RestoreOrMinimizeVertical:
+            if (snap_manager_ != nullptr) {
+                snap_manager_->RestoreOrMinimizeForegroundVertically();
+            }
+            break;
 
         case HotkeyActionId::ShowDesktop:
             request_batch_arrange(events::WindowBatchArrangeMode::ToggleShowDesktop);

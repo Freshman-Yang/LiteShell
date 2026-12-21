@@ -52,15 +52,15 @@
 | `Win + N` | Toggle Calendar & Clock |
 | `Win + X` | Open Quick Link Menu (WinX) |
 | `Win + R` | Open Run Dialog |
-| `Win + I` | Open Control Panel (`control.exe`) |
+| `Win + I` | Open Settings |
 | `Win + P` / `Win + K` | Open Project / Cast in Quick Settings |
-| `Win + Shift + S` / `PrintScreen` | Screen Snip |
+| `Win + Shift + S` / `PrintScreen` / `Win + PrtSc` | Screen Snip / Instant Fullscreen Screenshot & Save |
 | `Win + Shift + R` | Screen Recording |
 | `Win + Shift + T` | OCR Text Extractor |
 | `Win + D` | Toggle Show Desktop |
 | `Win + M` / `Win + Shift + M` | Minimize All / Restore All Windows |
 | `Win + Home` | Minimize Other Windows |
-| `Alt + Tab` | Switch Windows (`+Shift` reverse) |
+| `Alt + Tab` | Switch Windows (`+Shift` reverse, `+Ctrl` keep open) |
 | `Win + Tab` | Toggle Task View (Virtual Desktops) |
 | `Win + Ctrl + ←` / `→` | Switch Virtual Desktop |
 | `Win + Ctrl + D` / `F4` | Create / Close Virtual Desktop |
@@ -70,7 +70,7 @@
 | `Ctrl + Alt + Shift + R` | Force Restart `LiteShell.Host.exe` |
 | `Ctrl + Alt + Shift + E` | Exit LiteShell & Restore `explorer.exe` |
 
-Shortcuts can be customized in `%APPDATA%\LiteShell\config\hotkeys.toml`.
+See `%APPDATA%\LiteShell\config\hotkeys.toml` for the full default shortcut list and customization.
 
 ## Installation
 

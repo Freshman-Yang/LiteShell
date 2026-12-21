@@ -21,11 +21,14 @@ enum class WindowSnapState : uint8_t {
     Normal = 0,
     SnappedLeft,
     SnappedRight,
+    SnappedTop,
+    SnappedBottom,
     SnappedTopLeft,
     SnappedBottomLeft,
     SnappedTopRight,
     SnappedBottomRight,
     SnappedCustomZone,
+    VerticallyStretched,
     Maximized,
 };
 
@@ -57,13 +60,17 @@ public:
     void CancelActiveSnapDrag() noexcept;
 
     // ------------------------------------------------------------------------
-    // 3.7.3 Keyboard Snap State Machine Actions (Win + Left / Right / Up / Down)
+    // 3.7.3 Keyboard Snap State Machine Actions (Win + Arrows / Alt+Up/Down / Shift+Up/Down)
     // ------------------------------------------------------------------------
 
     bool SnapForegroundLeft();
     bool SnapForegroundRight();
     bool SnapForegroundUpOrMaximize();
     bool SnapForegroundDownOrMinimize();
+    bool SnapForegroundTopHalf();
+    bool SnapForegroundBottomHalf();
+    bool StretchForegroundVertically();
+    bool RestoreOrMinimizeForegroundVertically();
 
     // ------------------------------------------------------------------------
     // 3.7.4 Cross-Monitor DPI-Adaptive Migration (Win + Shift + Left / Right)

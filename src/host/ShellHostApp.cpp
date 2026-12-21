@@ -309,10 +309,42 @@ ShellHostApp::~ShellHostApp() noexcept {
     Shutdown();
 }
 
+void DismissStartupFeedbackCursorEarly() noexcept {
+    // 1. Initialize this UI thread's Win32k PQ cursor from kernel default SYSCUR(WAIT) to IDC_ARROW
+    //    so newly shown shell windows (e.g. DesktopHostWnd) never flash IDC_WAIT before the first WM_SETCURSOR.
+    ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
+
+    // 2. Watchdog spawns UIAccess Host via ShellExecuteExW (AppInfo), which sets STARTF_FORCEONFEEDBACK
+    //    (W32PF_APPSTARTING) for ~5s. Because all LiteShell shell windows use WS_EX_NOACTIVATE / SW_SHOWNOACTIVATE,
+    //    W32PF_APPSTARTING otherwise stays armed and flashes IDC_APPSTARTING on every StartMenu / PopupMenu show.
+    //    Showing a 1x1 invisible WS_DISABLED tool window with SW_SHOW clears W32PF_APPSTARTING immediately
+    //    without stealing foreground focus or emitting any visible/taskbar artifact.
+    if (HWND tmp = ::CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+            L"STATIC",
+            L"",
+            WS_POPUP | WS_DISABLED,
+            -32000,
+            -32000,
+            1,
+            1,
+            nullptr,
+            nullptr,
+            ::GetModuleHandleW(nullptr),
+            nullptr);
+        tmp != nullptr) {
+        (void)::SetLayeredWindowAttributes(tmp, 0, 0, LWA_ALPHA);
+        (void)::ShowWindow(tmp, SW_SHOW);
+        (void)::DestroyWindow(tmp);
+    }
+}
+
 bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
     if (initialized_) {
         return true;
     }
+
+    DismissStartupFeedbackCursorEarly();
 
     exit_code_.store(ToExitCodeValue(HostExitCode::CleanExit), std::memory_order_release);
     lifecycle_active_ = true;
@@ -557,6 +589,30 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
             EvaluateBatteryAutoPowerSaver(ev.thresholdChanged);
         });
 
+    mic_mute_sub_ = event_bus_.SubscribeScoped<events::RequestMicMuteToggleEvent>(
+        [this](const events::RequestMicMuteToggleEvent&) {
+            if (!audio_service_.HasCaptureEndpoint()) {
+                events::ShowMiniOsdEvent osd{};
+                osd.kind = events::MiniOsdKind::ToastWarning;
+                osd.messageText = std::wstring(
+                    TrZhEn(L"未检测到麦克风设备", L"No microphone detected"));
+                osd.durationMs = 1500;
+                event_bus_.Publish(osd);
+                return;
+            }
+            if (audio_service_.ToggleMicMute()) {
+                const bool muted = audio_service_.IsMicMuted();
+                events::ShowMiniOsdEvent osd{};
+                osd.kind = muted ? events::MiniOsdKind::Muted : events::MiniOsdKind::ToastSuccess;
+                osd.messageText = std::wstring(
+                    muted
+                        ? TrZhEn(L"麦克风已静音", L"Microphone muted")
+                        : TrZhEn(L"麦克风已取消静音", L"Microphone unmuted"));
+                osd.durationMs = 1400;
+                event_bus_.Publish(osd);
+            }
+        });
+
     os::ProcessLauncher::SetUnassociatedFileCallback(
         [this](const std::wstring& file_path) {
             if (file_path.empty()) {
@@ -794,6 +850,7 @@ void ShellHostApp::Shutdown() noexcept {
     host_exit_sub_.Reset();
     device_recovered_sub_.Reset();
     idle_trim_sub_.Reset();
+    mic_mute_sub_.Reset();
     os::ProcessLauncher::SetUnassociatedFileCallback(nullptr);
     os::ProcessLauncher::SetWindowsDefenderUiCallback(nullptr);
 

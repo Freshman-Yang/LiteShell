@@ -963,6 +963,7 @@ int WINAPI wWinMain(
 
                 STARTUPINFOW si{};
                 si.cb = sizeof(si);
+                si.dwFlags = STARTF_FORCEOFFFEEDBACK;
 
                 launched = ::CreateProcessW(
                     host_exe.c_str(),

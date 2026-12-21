@@ -48,11 +48,14 @@ void UnmaximizeOrRestoreBeforePlacement(HWND hwnd) noexcept {
     switch (state) {
         case WindowSnapState::SnappedLeft:
         case WindowSnapState::SnappedRight:
+        case WindowSnapState::SnappedTop:
+        case WindowSnapState::SnappedBottom:
         case WindowSnapState::SnappedTopLeft:
         case WindowSnapState::SnappedBottomLeft:
         case WindowSnapState::SnappedTopRight:
         case WindowSnapState::SnappedBottomRight:
         case WindowSnapState::SnappedCustomZone:
+        case WindowSnapState::VerticallyStretched:
             return true;
         default:
             return false;
@@ -410,6 +413,10 @@ RectI WindowSnapManager::ComputeTargetQuadrantRect(
             return RectI{work_area.left, work_area.top, mid_x, work_area.bottom};
         case WindowSnapState::SnappedRight:
             return RectI{mid_x, work_area.top, work_area.right, work_area.bottom};
+        case WindowSnapState::SnappedTop:
+            return RectI{work_area.left, work_area.top, work_area.right, mid_y};
+        case WindowSnapState::SnappedBottom:
+            return RectI{work_area.left, mid_y, work_area.right, work_area.bottom};
         case WindowSnapState::SnappedTopLeft:
             return RectI{work_area.left, work_area.top, mid_x, mid_y};
         case WindowSnapState::SnappedBottomLeft:
@@ -840,6 +847,8 @@ bool WindowSnapManager::SnapForegroundUpOrMaximize() {
             return ApplySnapStateToWindow(hwnd, record, WindowSnapState::SnappedLeft, cur_mon);
         case WindowSnapState::SnappedBottomRight:
             return ApplySnapStateToWindow(hwnd, record, WindowSnapState::SnappedRight, cur_mon);
+        case WindowSnapState::SnappedBottom:
+            return RestoreWindowToNormal(hwnd, record);
         case WindowSnapState::SnappedTopLeft:
         case WindowSnapState::SnappedTopRight:
         case WindowSnapState::Normal:
@@ -887,6 +896,10 @@ bool WindowSnapManager::SnapForegroundDownOrMinimize() {
                 return ApplySnapStateToWindow(hwnd, record, WindowSnapState::SnappedLeft, cur_mon);
             case WindowSnapState::SnappedTopRight:
                 return ApplySnapStateToWindow(hwnd, record, WindowSnapState::SnappedRight, cur_mon);
+            case WindowSnapState::SnappedTop:
+            case WindowSnapState::SnappedBottom:
+            case WindowSnapState::VerticallyStretched:
+                return RestoreWindowToNormal(hwnd, record);
             case WindowSnapState::SnappedBottomLeft:
             case WindowSnapState::SnappedBottomRight:
             case WindowSnapState::Normal:
@@ -896,6 +909,153 @@ bool WindowSnapManager::SnapForegroundDownOrMinimize() {
     }
 
     // Minimize to taskbar and transfer focus to the next MRU window.
+    record.state = WindowSnapState::Normal;
+    record.last_programmatic_move_tick_ms = ::GetTickCount64();
+    ::ShowWindowAsync(hwnd, SW_MINIMIZE);
+    ActivateNextMruWindow(hwnd, cur_mon.monitor);
+    return true;
+}
+
+bool WindowSnapManager::SnapForegroundTopHalf() {
+    PruneDeadWindows();
+
+    const HWND hwnd = ::GetForegroundWindow();
+    if (!IsSnapEligibleWindow(hwnd)) {
+        return false;
+    }
+
+    const auto monitors = QueryOrderedMonitors();
+    if (monitors.empty()) {
+        return false;
+    }
+
+    auto& record = tracked_windows_[hwnd];
+    record.hwnd = hwnd;
+    SyncLiveWindowState(hwnd, record);
+
+    const OrderedMonitorEntry cur_mon = ResolveWindowMonitor(hwnd, monitors);
+    if (record.state == WindowSnapState::SnappedBottom) {
+        return RestoreWindowToNormal(hwnd, record);
+    }
+    return ApplySnapStateToWindow(hwnd, record, WindowSnapState::SnappedTop, cur_mon);
+}
+
+bool WindowSnapManager::SnapForegroundBottomHalf() {
+    PruneDeadWindows();
+
+    const HWND hwnd = ::GetForegroundWindow();
+    if (!IsSnapEligibleWindow(hwnd)) {
+        return false;
+    }
+
+    const auto monitors = QueryOrderedMonitors();
+    if (monitors.empty()) {
+        return false;
+    }
+
+    auto& record = tracked_windows_[hwnd];
+    record.hwnd = hwnd;
+    SyncLiveWindowState(hwnd, record);
+
+    const OrderedMonitorEntry cur_mon = ResolveWindowMonitor(hwnd, monitors);
+    if (record.state == WindowSnapState::SnappedTop) {
+        return RestoreWindowToNormal(hwnd, record);
+    }
+    return ApplySnapStateToWindow(hwnd, record, WindowSnapState::SnappedBottom, cur_mon);
+}
+
+bool WindowSnapManager::StretchForegroundVertically() {
+    PruneDeadWindows();
+
+    const HWND hwnd = ::GetForegroundWindow();
+    if (!IsSnapEligibleWindow(hwnd)) {
+        return false;
+    }
+
+    const auto monitors = QueryOrderedMonitors();
+    if (monitors.empty()) {
+        return false;
+    }
+
+    auto& record = tracked_windows_[hwnd];
+    record.hwnd = hwnd;
+    SyncLiveWindowState(hwnd, record);
+
+    const OrderedMonitorEntry cur_mon = ResolveWindowMonitor(hwnd, monitors);
+    const bool was_zoomed = (::IsZoomed(hwnd) != FALSE);
+    CapturePreSnapRestoreRect(hwnd, record);
+
+    record.last_programmatic_move_tick_ms = ::GetTickCount64();
+    UnmaximizeOrRestoreBeforePlacement(hwnd);
+
+    int32_t target_left = 0;
+    int32_t target_right = 0;
+    if (was_zoomed && !record.pre_snap_restore_rect.IsEmpty()) {
+        // Avoid reading a stale maximized DWM extended frame rect right after async restore.
+        target_left = record.pre_snap_restore_rect.left;
+        target_right = record.pre_snap_restore_rect.right;
+    } else {
+        RECT ext_rc{};
+        if (FAILED(::DwmGetWindowAttribute(
+                hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext_rc, sizeof(ext_rc))) ||
+            ext_rc.right <= ext_rc.left) {
+            if (::GetWindowRect(hwnd, &ext_rc) == FALSE) {
+                return false;
+            }
+        }
+        target_left = ext_rc.left;
+        target_right = ext_rc.right;
+    }
+
+    const RectI visible_target{
+        target_left,
+        cur_mon.work_area_rect.top,
+        target_right,
+        cur_mon.work_area_rect.bottom,
+    };
+    const RectI compensated = ComputeDwmCompensatedRect(hwnd, visible_target);
+    record.state = WindowSnapState::VerticallyStretched;
+    record.monitor = cur_mon.monitor;
+    record.last_applied_snapped_rect = compensated;
+    record.last_programmatic_move_tick_ms = ::GetTickCount64();
+
+    return ::SetWindowPos(
+               hwnd,
+               nullptr,
+               compensated.left,
+               compensated.top,
+               compensated.Width(),
+               compensated.Height(),
+               SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) != FALSE;
+}
+
+bool WindowSnapManager::RestoreOrMinimizeForegroundVertically() {
+    PruneDeadWindows();
+
+    const HWND hwnd = ::GetForegroundWindow();
+    if (!IsMinimizableWindow(hwnd)) {
+        return false;
+    }
+
+    const auto monitors = QueryOrderedMonitors();
+    const OrderedMonitorEntry cur_mon = ResolveWindowMonitor(hwnd, monitors);
+
+    auto& record = tracked_windows_[hwnd];
+    record.hwnd = hwnd;
+    SyncLiveWindowState(hwnd, record);
+
+    if (::IsZoomed(hwnd) != FALSE || record.state == WindowSnapState::Maximized) {
+        record.state = WindowSnapState::Normal;
+        record.last_programmatic_move_tick_ms = ::GetTickCount64();
+        ::ShowWindowAsync(hwnd, SW_RESTORE);
+        return true;
+    }
+
+    if (record.state == WindowSnapState::VerticallyStretched ||
+        IsSnappedQuadrantState(record.state)) {
+        return RestoreWindowToNormal(hwnd, record);
+    }
+
     record.state = WindowSnapState::Normal;
     record.last_programmatic_move_tick_ms = ::GetTickCount64();
     ::ShowWindowAsync(hwnd, SW_MINIMIZE);
@@ -987,6 +1147,39 @@ bool WindowSnapManager::MoveForegroundToAdjacentMonitor(int32_t direction) {
     }
 
     // Case 2: Snapped quadrant window migration
+    if (record.state == WindowSnapState::VerticallyStretched) {
+        if (!record.pre_snap_restore_rect.IsEmpty()) {
+            record.pre_snap_restore_rect = map_rect_to_dst(record.pre_snap_restore_rect);
+        }
+        RECT ext_rc{};
+        if (FAILED(::DwmGetWindowAttribute(
+                hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext_rc, sizeof(ext_rc))) ||
+            ext_rc.right <= ext_rc.left) {
+            if (::GetWindowRect(hwnd, &ext_rc) == FALSE) {
+                return false;
+            }
+        }
+        const RectI mapped = map_rect_to_dst(os::Win32Window::FromWin32Rect(ext_rc));
+        const RectI visible_target{
+            mapped.left,
+            dst_mon.work_area_rect.top,
+            mapped.right,
+            dst_mon.work_area_rect.bottom,
+        };
+        const RectI compensated = ComputeDwmCompensatedRect(hwnd, visible_target);
+        record.monitor = dst_mon.monitor;
+        record.last_applied_snapped_rect = compensated;
+        record.last_programmatic_move_tick_ms = ::GetTickCount64();
+        return ::SetWindowPos(
+                   hwnd,
+                   nullptr,
+                   compensated.left,
+                   compensated.top,
+                   compensated.Width(),
+                   compensated.Height(),
+                   SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) != FALSE;
+    }
+
     if (IsSnappedQuadrantState(record.state)) {
         if (!record.pre_snap_restore_rect.IsEmpty()) {
             record.pre_snap_restore_rect = map_rect_to_dst(record.pre_snap_restore_rect);
@@ -1319,7 +1512,27 @@ void WindowSnapManager::RearrangeSnappedWindowsForMonitor(
             continue;
         }
 
-        const RectI visible_target = ComputeRecordTargetRect(record, work_area);
+        RectI visible_target{};
+        if (record.state == WindowSnapState::VerticallyStretched) {
+            RECT ext_rc{};
+            if (FAILED(::DwmGetWindowAttribute(
+                    hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext_rc, sizeof(ext_rc))) ||
+                ext_rc.right <= ext_rc.left) {
+                if (::GetWindowRect(hwnd, &ext_rc) == FALSE) {
+                    continue;
+                }
+            }
+            const int32_t w = (std::min)(
+                static_cast<int32_t>(ext_rc.right - ext_rc.left),
+                work_area.Width());
+            const int32_t x = std::clamp(
+                static_cast<int32_t>(ext_rc.left),
+                work_area.left,
+                (std::max)(work_area.left, work_area.right - w));
+            visible_target = RectI{x, work_area.top, x + w, work_area.bottom};
+        } else {
+            visible_target = ComputeRecordTargetRect(record, work_area);
+        }
         const RectI compensated = ComputeDwmCompensatedRect(hwnd, visible_target);
         record.last_applied_snapped_rect = compensated;
         record.last_programmatic_move_tick_ms = ::GetTickCount64();

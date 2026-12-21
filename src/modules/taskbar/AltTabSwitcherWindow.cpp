@@ -186,11 +186,19 @@ void AltTabSwitcherWindow::HandleHookCommand(os::AltTabHookCommand cmd) {
 
     switch (cmd) {
         case os::AltTabHookCommand::StepForward:
-        case os::AltTabHookCommand::StepBackward: {
-            const bool forward = (cmd == os::AltTabHookCommand::StepForward);
+        case os::AltTabHookCommand::StepBackward:
+        case os::AltTabHookCommand::StepForwardSticky:
+        case os::AltTabHookCommand::StepBackwardSticky: {
+            const bool forward = (cmd == os::AltTabHookCommand::StepForward ||
+                                  cmd == os::AltTabHookCommand::StepForwardSticky);
+            const bool sticky = (cmd == os::AltTabHookCommand::StepForwardSticky ||
+                                 cmd == os::AltTabHookCommand::StepBackwardSticky);
             if (!session_active_) {
-                BeginSession(forward);
+                BeginSession(forward, sticky);
             } else {
+                if (sticky) {
+                    sticky_session_ = true;
+                }
                 StepSelection(forward ? 1 : -1);
                 if (!is_shown_) {
                     ShowSwitcherWindow();
@@ -202,6 +210,17 @@ void AltTabSwitcherWindow::HandleHookCommand(os::AltTabHookCommand cmd) {
                     PaintFrame();
                 }
             }
+            break;
+        }
+
+        case os::AltTabHookCommand::CloseSelected: {
+            if (!session_active_ || cards_.empty() || selected_index_ >= cards_.size()) {
+                return;
+            }
+            if (!is_shown_) {
+                ShowSwitcherWindow();
+            }
+            CloseCardWindow(selected_index_);
             break;
         }
 
@@ -238,7 +257,7 @@ void AltTabSwitcherWindow::HandleHookCommand(os::AltTabHookCommand cmd) {
     }
 }
 
-void AltTabSwitcherWindow::BeginSession(bool forward) {
+void AltTabSwitcherWindow::BeginSession(bool forward, bool sticky) {
     std::vector<TrackedWindowInstance> mru_windows = window_tracker_->GetTrackedWindowsSortedByMru();
     if (mru_windows.empty()) {
         if (ctx_.inputHook) {
@@ -281,9 +300,13 @@ void AltTabSwitcherWindow::BeginSession(bool forward) {
     pressed_card_index_.reset();
     pressed_close_button_ = false;
     session_active_ = true;
+    sticky_session_ = sticky;
+    initial_foreground_hwnd_ = raw_fg;
     is_shown_ = false;
 
-    if (IsValid()) {
+    if (sticky_session_) {
+        ShowSwitcherWindow();
+    } else if (IsValid()) {
         ::SetTimer(GetHwnd(), kTimerIdShowDelay, kShowDelayMs, nullptr);
     }
 }
@@ -414,6 +437,8 @@ void AltTabSwitcherWindow::CloseSessionAndCleanup() noexcept {
 
     const bool was_shown = is_shown_;
     session_active_ = false;
+    sticky_session_ = false;
+    initial_foreground_hwnd_ = nullptr;
     is_shown_ = false;
 
     if (was_shown) {
@@ -1327,7 +1352,7 @@ std::optional<LRESULT> AltTabSwitcherWindow::HandleMessage(
             if (wparam == kTimerIdShowDelay) {
                 ::KillTimer(GetHwnd(), kTimerIdShowDelay);
                 if (session_active_ && !is_shown_) {
-                    if ((::GetAsyncKeyState(VK_MENU) & 0x8000) == 0) {
+                    if (!sticky_session_ && (::GetAsyncKeyState(VK_MENU) & 0x8000) == 0) {
                         CommitSelection();
                     } else {
                         ShowSwitcherWindow();
@@ -1336,8 +1361,42 @@ std::optional<LRESULT> AltTabSwitcherWindow::HandleMessage(
                 return 0;
             }
             if (wparam == kTimerIdAltAliveGuard) {
-                if (session_active_ && (::GetAsyncKeyState(VK_MENU) & 0x8000) == 0) {
-                    CommitSelection();
+                if (session_active_) {
+                    if (!sticky_session_) {
+                        if ((::GetAsyncKeyState(VK_MENU) & 0x8000) == 0) {
+                            CommitSelection();
+                        }
+                    } else if (is_shown_) {
+                        const HWND cur_fg = ::GetForegroundWindow();
+                        bool fg_changed = false;
+                        if (cur_fg != nullptr && cur_fg != GetHwnd() &&
+                            cur_fg != initial_foreground_hwnd_) {
+                            if (initial_foreground_hwnd_ != nullptr &&
+                                ::IsWindow(initial_foreground_hwnd_) != FALSE &&
+                                ::IsWindowVisible(initial_foreground_hwnd_) != FALSE &&
+                                ::IsIconic(initial_foreground_hwnd_) == FALSE) {
+                                fg_changed = true;
+                            } else {
+                                // Previous foreground window was closed/minimized (e.g. via Delete/W);
+                                // re-anchor without cancelling sticky mode.
+                                initial_foreground_hwnd_ = cur_fg;
+                            }
+                        }
+                        bool clicked_outside = false;
+                        const bool any_mouse_down =
+                            ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+                            ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
+                            ((::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+                        if (any_mouse_down) {
+                            POINT pt{};
+                            if (::GetCursorPos(&pt) != FALSE) {
+                                clicked_outside = !GetWindowBounds().Contains(PointI{pt.x, pt.y});
+                            }
+                        }
+                        if (fg_changed || clicked_outside) {
+                            CancelSession();
+                        }
+                    }
                 }
                 return 0;
             }

@@ -165,6 +165,11 @@ public:
     // If a GPU device reset is detected, automatically invokes RenderEngine::HandleDeviceLost.
     bool EndDrawAndPresent(bool wait_for_vblank = false);
 
+    // Flushes and waits (up to timeout_ms) for submitted GPU work on the shared D3D11
+    // immediate context to retire before showing a hidden translucent popup window,
+    // preventing DWM Acrylic from flashing an empty glass frame ahead of cold D2D/DWrite GPU work.
+    void WaitForPendingGpuWork(uint32_t timeout_ms = 80) noexcept;
+
     // ------------------------------------------------------------------------
     // In-Process DirectComposition Snapshot Capture (Preserves True Alpha)
     // ------------------------------------------------------------------------
