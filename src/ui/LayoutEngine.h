@@ -157,6 +157,25 @@ public:
     [[nodiscard]] static float SnapDipToPixel(float dip, uint32_t dpi = kDefaultSystemDpi) noexcept;
     [[nodiscard]] static RectF SnapRectToPixels(const RectF& rect_dip, uint32_t dpi = kDefaultSystemDpi) noexcept;
 
+    // Snap origin (left, top) to physical pixel boundaries while preserving exact DipToPhysical
+    // width and height, preventing ±1px rounding drift across any display DPI (100%-500%+).
+    [[nodiscard]] static inline RectF SnapRectSizePreservingToPixels(
+        const RectF& rect_dip,
+        uint32_t dpi = kDefaultSystemDpi) noexcept {
+        if (rect_dip.Width() <= 0.0f || rect_dip.Height() <= 0.0f) {
+            return SnapRectToPixels(rect_dip, dpi);
+        }
+        const float scale = GetDpiScaleFactor(dpi);
+        if (scale <= 0.0f) {
+            return rect_dip;
+        }
+        const float l_px = std::round(rect_dip.left * scale);
+        const float t_px = std::round(rect_dip.top * scale);
+        const float w_px = static_cast<float>((std::max)(1, DipToPhysical(rect_dip.Width(), dpi)));
+        const float h_px = static_cast<float>((std::max)(1, DipToPhysical(rect_dip.Height(), dpi)));
+        return RectF{l_px / scale, t_px / scale, (l_px + w_px) / scale, (t_px + h_px) / scale};
+    }
+
     // Aspect-fits a bitmap of size (content_w, content_h) inside slot_dip without stretching.
     // Horizontally centered; vertically centered or bottom-aligned to slot_dip.bottom.
     [[nodiscard]] static inline RectF FitBitmapRectInSlot(

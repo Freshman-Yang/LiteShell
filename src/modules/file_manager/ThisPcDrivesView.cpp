@@ -863,9 +863,10 @@ void ThisPcDrivesView::PrefetchVisibleIcons() {
         dpi = sys_dpi;
     }
 
-    const uint32_t icon_px = shell_view::ResolveTierPhysicalSizePx(
+    const uint32_t drive_icon_px = shell_view::ResolveTierPhysicalSizePx(
         shell_view::IconSizeTier::Medium,
         dpi);
+    const uint32_t qf_icon_px = static_cast<uint32_t>(std::clamp(DipToPhysical(34.0f, dpi), 16, 256));
     const uint64_t owner_id = reinterpret_cast<uint64_t>(this);
     const auto alive = alive_token_;
     std::weak_ptr<ui::Widget> weak_self = weak_from_this();
@@ -888,7 +889,7 @@ void ThisPcDrivesView::PrefetchVisibleIcons() {
             shell_view::IconExtractionRequest req{};
             req.path_or_aumid = drv.root_path;
             req.item_kind = shell_view::ShellItemKind::Directory;
-            req.target_size_px = icon_px;
+            req.target_size_px = drive_icon_px;
             req.allow_content_thumbnail = false;
             req.callback_owner_id = owner_id;
             (void)icon_pipeline_->RequestIconAsync(
@@ -906,7 +907,7 @@ void ThisPcDrivesView::PrefetchVisibleIcons() {
             shell_view::IconExtractionRequest req{};
             req.path_or_aumid = qf.icon_path;
             req.item_kind = shell_view::ShellItemKind::Directory;
-            req.target_size_px = icon_px;
+            req.target_size_px = qf_icon_px;
             req.allow_content_thumbnail = false;
             req.callback_owner_id = owner_id;
             (void)icon_pipeline_->RequestIconAsync(
@@ -2269,6 +2270,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
     const uint32_t icon_px = shell_view::ResolveTierPhysicalSizePx(
         shell_view::IconSizeTier::Medium,
         ctx.dpi);
+    const uint32_t qf_icon_px = static_cast<uint32_t>(std::clamp(DipToPhysical(34.0f, ctx.dpi), 16, 256));
 
     if (HasVisibleQuickFolders()) {
         draw_section_header(
@@ -2319,7 +2321,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                     shell_view::IconExtractionRequest req{};
                     req.path_or_aumid = qf.icon_path;
                     req.item_kind = shell_view::ShellItemKind::Directory;
-                    req.target_size_px = icon_px;
+                    req.target_size_px = qf_icon_px;
                     req.allow_content_thumbnail = false;
                     req.callback_owner_id = reinterpret_cast<uint64_t>(this);
                     std::weak_ptr<ui::Widget> weak_self = weak_from_this();
@@ -2340,15 +2342,25 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                 }
 
                 if (qf_bmp) {
+                    const D2D1_SIZE_U bmp_px = qf_bmp->GetPixelSize();
                     const D2D1_SIZE_F bmp_sz = qf_bmp->GetSize();
-                    const RectF draw_rc = ui::LayoutEngine::FitBitmapRectInSlot(
-                        icon_rc, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Center, ctx.dpi);
+                    const bool is_square_bmp = (bmp_px.width == bmp_px.height);
+                    const RectF draw_rc = is_square_bmp
+                                              ? ui::LayoutEngine::SnapRectSizePreservingToPixels(icon_rc, ctx.dpi)
+                                              : ui::LayoutEngine::FitBitmapRectInSlot(
+                                                    icon_rc, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Center, ctx.dpi);
+                    const uint32_t dest_w_px =
+                        static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Width(), ctx.dpi)));
+                    const uint32_t dest_h_px =
+                        static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Height(), ctx.dpi)));
+                    const bool exact_1to1 = (bmp_px.width == dest_w_px && bmp_px.height == dest_h_px);
                     const D2D1_RECT_F d2d_rc = D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom);
                     ctx.dc->DrawBitmap(
                         qf_bmp,
                         &d2d_rc,
                         1.0f,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                                   : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
                         nullptr);
                 } else {
                     const ColorRgba ico_col = is_dark_theme ? qf.icon_color_dark : qf.icon_color_light;
@@ -2467,9 +2479,18 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
         }
 
         if (icon_bmp) {
+            const D2D1_SIZE_U bmp_px = icon_bmp->GetPixelSize();
             const D2D1_SIZE_F bmp_sz = icon_bmp->GetSize();
-            const RectF draw_rc = ui::LayoutEngine::FitBitmapRectInSlot(
-                icon_rc, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Center, ctx.dpi);
+            const bool is_square_bmp = (bmp_px.width == bmp_px.height);
+            const RectF draw_rc = is_square_bmp
+                                      ? ui::LayoutEngine::SnapRectSizePreservingToPixels(icon_rc, ctx.dpi)
+                                      : ui::LayoutEngine::FitBitmapRectInSlot(
+                                            icon_rc, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Center, ctx.dpi);
+            const uint32_t dest_w_px =
+                static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Width(), ctx.dpi)));
+            const uint32_t dest_h_px =
+                static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Height(), ctx.dpi)));
+            const bool exact_1to1 = (bmp_px.width == dest_w_px && bmp_px.height == dest_h_px);
             const D2D1_RECT_F d2d_rc = D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom);
             const float icon_opacity =
                 (drv.is_offline_or_timeout && drv.drive_type != DRIVE_CDROM) ? 0.5f : 1.0f;
@@ -2477,7 +2498,8 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                 icon_bmp,
                 &d2d_rc,
                 icon_opacity,
-                D2D1_INTERPOLATION_MODE_LINEAR,
+                exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                           : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
                 nullptr);
         } else {
             const FluentIconGlyph fallback = ResolveDriveFallbackGlyph(drv.drive_type, drv.media_kind);

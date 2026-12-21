@@ -68,12 +68,7 @@ enum class IconSizeTier : uint8_t {
     IconSizeTier tier,
     uint32_t dpi = kDefaultSystemDpi) noexcept {
     const int32_t raw_px = DipToPhysical(GetIconTierBaseDip(tier), dpi);
-    if (raw_px <= 32) return 32;
-    if (raw_px <= 48) return 48;
-    if (raw_px <= 64) return 64;
-    if (raw_px <= 96) return 96;
-    if (raw_px <= 128) return 128;
-    return 256;
+    return static_cast<uint32_t>(std::clamp(raw_px, 16, 256));
 }
 
 enum class IconOverlayFlags : uint8_t {

@@ -171,7 +171,7 @@ void StartPinnedGridView::RefreshItemsFromManager(bool request_textures_if_visib
     if (request_textures_if_visible) {
         const uint32_t dpi = (GetHost() != nullptr) ? GetHost()->GetDpi() : kDefaultSystemDpi;
         const uint32_t target_px = static_cast<uint32_t>(
-            (std::max)(48, DipToPhysical(kIconSizeDip, dpi)));
+            (std::max)(24, DipToPhysical(kIconSizeDip, dpi)));
         std::weak_ptr<ui::Widget> weak_self = weak_from_this();
         pinned_mgr_->RequestStartMenuTexturesOnDemand(
             target_px,
@@ -1743,7 +1743,7 @@ ID2D1Bitmap1* StartPinnedGridView::ResolveOrRequestItemIcon(
     }
 
     const uint32_t target_px = static_cast<uint32_t>(
-        (std::max)(48, DipToPhysical(kIconSizeDip, ctx.dpi)));
+        (std::max)(24, DipToPhysical(kIconSizeDip, ctx.dpi)));
 
     // Recycle Bin must always reflect live empty/full state instead of a statically baked PNG.
     if (shell_view::IsRecycleBinVirtualPath(item.target)) {
@@ -2344,15 +2344,25 @@ void StartPinnedGridView::PaintGridCell(
     ID2D1Bitmap1* icon_bmp = ResolveOrRequestItemIcon(ctx, item);
     RectF badge_anchor_rc = icon_rc;
     if (icon_bmp != nullptr && (texture_pool_ == nullptr || icon_bmp != texture_pool_->GetPlaceholderBitmap())) {
+        const D2D1_SIZE_U bmp_px = icon_bmp->GetPixelSize();
         const D2D1_SIZE_F bmp_sz = icon_bmp->GetSize();
-        const RectF draw_rc = ui::LayoutEngine::FitBitmapRectInSlot(
-            icon_rc, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Center, ctx.dpi);
+        const bool is_square_bmp = (bmp_px.width == bmp_px.height);
+        const RectF draw_rc = (!is_pressed && is_square_bmp)
+                                  ? ui::LayoutEngine::SnapRectSizePreservingToPixels(icon_rc, ctx.dpi)
+                                  : ui::LayoutEngine::FitBitmapRectInSlot(
+                                        icon_rc, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Center, ctx.dpi);
+        const uint32_t dest_w_px =
+            static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Width(), ctx.dpi)));
+        const uint32_t dest_h_px =
+            static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Height(), ctx.dpi)));
+        const bool exact_1to1 = !is_pressed && (bmp_px.width == dest_w_px && bmp_px.height == dest_h_px);
         badge_anchor_rc = draw_rc;
         ctx.dc->DrawBitmap(
             icon_bmp,
             D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom),
             (is_dragged_ghost ? 0.88f : 1.0f) * ctx.accumulated_opacity,
-            D2D1_INTERPOLATION_MODE_LINEAR);
+            exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                       : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
     } else {
         ColorRgba ic = ctx.brushes->GetBrushColor(ThemeBrushRole::AccentTextFill);
         ic.a *= ctx.accumulated_opacity;

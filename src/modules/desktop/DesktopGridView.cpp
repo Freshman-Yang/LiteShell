@@ -2411,7 +2411,7 @@ void DesktopGridView::PaintDragGhostPreview(const ui::PaintContext& ctx) {
         }
     }
 
-    const RectF icon_rc = ui::LayoutEngine::SnapRectToPixels(
+    const RectF icon_rc = ui::LayoutEngine::SnapRectSizePreservingToPixels(
         RectF::FromXYWH(
             ghost_rc.left + (ghost_w - icon_dip) * 0.5f,
             ghost_rc.top + 6.0f,
@@ -2419,15 +2419,25 @@ void DesktopGridView::PaintDragGhostPreview(const ui::PaintContext& ctx) {
             icon_dip),
         ctx.dpi);
     if (ghost_bmp != nullptr) {
+        const D2D1_SIZE_U bmp_px = ghost_bmp->GetPixelSize();
         const D2D1_SIZE_F bmp_sz = ghost_bmp->GetSize();
-        const RectF draw_rc = ui::LayoutEngine::FitBitmapRectInSlot(
-            icon_rc, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Bottom, ctx.dpi);
+        const bool is_square_bmp = (bmp_px.width == bmp_px.height);
+        const RectF draw_rc = is_square_bmp
+                                  ? icon_rc
+                                  : ui::LayoutEngine::FitBitmapRectInSlot(
+                                        icon_rc, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Bottom, ctx.dpi);
+        const uint32_t dest_w_px =
+            static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Width(), ctx.dpi)));
+        const uint32_t dest_h_px =
+            static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Height(), ctx.dpi)));
+        const bool exact_1to1 = (bmp_px.width == dest_w_px && bmp_px.height == dest_h_px);
         const D2D1_RECT_F d2d_icon_rc = D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom);
         ctx.dc->DrawBitmap(
             ghost_bmp,
             &d2d_icon_rc,
             0.82f,
-            D2D1_INTERPOLATION_MODE_LINEAR,
+            exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                       : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
             nullptr);
     } else if (auto* fg_b = ctx.brushes->GetOrCreateSolidBrush(
                    ctx.brushes->GetBrushColor(core::ThemeBrushRole::AccentLight).WithAlpha(0.80f))) {
@@ -2697,7 +2707,7 @@ void DesktopGridView::PaintSingleDesktopItem(
     }
 
     // 2. Crisp pixel-snapped bicubic icon rendering
-    const RectF icon_rect = ui::LayoutEngine::SnapRectToPixels(
+    const RectF icon_rect = ui::LayoutEngine::SnapRectSizePreservingToPixels(
         RectF::FromXYWH(
             vis.cell_bounds_dip.left + (cell_w - icon_size_dip) * 0.5f,
             vis.cell_bounds_dip.top + kDesktopCellTopPadDip,
@@ -2706,9 +2716,18 @@ void DesktopGridView::PaintSingleDesktopItem(
         ctx.dpi);
 
     if (icon_bmp != nullptr) {
+        const D2D1_SIZE_U bmp_px = icon_bmp->GetPixelSize();
         const D2D1_SIZE_F bmp_sz = icon_bmp->GetSize();
-        const RectF draw_rc = ui::LayoutEngine::FitBitmapRectInSlot(
-            icon_rect, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Bottom, ctx.dpi);
+        const bool is_square_bmp = (bmp_px.width == bmp_px.height);
+        const RectF draw_rc = is_square_bmp
+                                  ? icon_rect
+                                  : ui::LayoutEngine::FitBitmapRectInSlot(
+                                        icon_rect, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Bottom, ctx.dpi);
+        const uint32_t dest_w_px =
+            static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Width(), ctx.dpi)));
+        const uint32_t dest_h_px =
+            static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Height(), ctx.dpi)));
+        const bool exact_1to1 = (bmp_px.width == dest_w_px && bmp_px.height == dest_h_px);
         const D2D1_RECT_F d2d_icon_rc = D2D1::RectF(
             draw_rc.left,
             draw_rc.top,
@@ -2718,7 +2737,8 @@ void DesktopGridView::PaintSingleDesktopItem(
             icon_bmp,
             &d2d_icon_rc,
             item_opacity,
-            D2D1_INTERPOLATION_MODE_LINEAR,
+            exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                       : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
             nullptr);
     } else {
         const ColorRgba icon_col =

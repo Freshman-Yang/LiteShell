@@ -1335,15 +1335,23 @@ void LauncherFlyoutWindow::OnPaint(const RECT& /*rcPaint*/) {
             }
 
             // 绘制左侧 36x36 应用图标 (ItemLeft 12 + PaddingLeft 8 + IconMarginLeft 4 = 24 DIP)
-            const float iconLeft = 24.0f * s;
-            const float iconTop = itemTop + (64.0f - 36.0f) * 0.5f * s;
+            const float iconSizePx = (std::max)(1.0f, std::round(36.0f * s));
+            const float iconLeft = std::round(24.0f * s);
+            const float iconTop = std::round(itemTop + (64.0f - 36.0f) * 0.5f * s);
             const D2D1_RECT_F iconRect = D2D1::RectF(
-                iconLeft, iconTop, iconLeft + 36.0f * s, iconTop + 36.0f * s);
+                iconLeft, iconTop, iconLeft + iconSizePx, iconTop + iconSizePx);
 
             if (ID2D1Bitmap* pIcon =
                     LauncherIconManager::GetIcon(item, dc, m_hwnd)) {
+                const D2D1_SIZE_U bmpPx = pIcon->GetPixelSize();
+                const uint32_t destPx = static_cast<uint32_t>(iconSizePx);
+                const bool exact1to1 = (bmpPx.width == destPx && bmpPx.height == destPx);
                 dc->DrawBitmap(
-                    pIcon, iconRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    pIcon,
+                    iconRect,
+                    1.0f,
+                    exact1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                              : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             } else if (ctx_.brushFontCache != nullptr || m_itemGlyphFormat) {
                 wchar_t glyph = 0;
                 if (item.type == AppItemType::Calculator) {

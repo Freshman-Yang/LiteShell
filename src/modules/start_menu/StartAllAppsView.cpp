@@ -1856,7 +1856,12 @@ void StartAllAppsView::PaintListView(const ui::PaintContext& ctx) {
 
         const float icon_x = row_rc.left + 10.0f + indent;
         const float icon_y = row_rc.top + (row_rc.Height() - kIconSizeDip) * 0.5f;
-        const RectF icon_rc = RectF::FromXYWH(icon_x, icon_y, kIconSizeDip, kIconSizeDip);
+        const RectF icon_rc = ui::LayoutEngine::SnapRectSizePreservingToPixels(
+            RectF::FromXYWH(icon_x, icon_y, kIconSizeDip, kIconSizeDip), ctx.dpi);
+        const uint32_t icon_dest_w_px =
+            static_cast<uint32_t>((std::max)(1, DipToPhysical(icon_rc.Width(), ctx.dpi)));
+        const uint32_t icon_dest_h_px =
+            static_cast<uint32_t>((std::max)(1, DipToPhysical(icon_rc.Height(), ctx.dpi)));
 
         if (row.kind == RowKind::FolderItem) {
             const auto& folder = folders_[top_entries_[row.top_index].folder_index];
@@ -1867,11 +1872,14 @@ void StartAllAppsView::PaintListView(const ui::PaintContext& ctx) {
                 folder_bmp = FindCachedIcon(folder.children[primary_idx]);
             }
             if (folder_bmp != nullptr) {
+                const D2D1_SIZE_U bmp_px = folder_bmp->GetPixelSize();
+                const bool exact_1to1 = (bmp_px.width == icon_dest_w_px && bmp_px.height == icon_dest_h_px);
                 ctx.dc->DrawBitmap(
                     folder_bmp,
                     D2D1::RectF(icon_rc.left, icon_rc.top, icon_rc.right, icon_rc.bottom),
                     ctx.accumulated_opacity,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                               : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             } else {
                 ctx.brushes->DrawIconGlyph(
                     ctx.dc,
@@ -1903,11 +1911,14 @@ void StartAllAppsView::PaintListView(const ui::PaintContext& ctx) {
                 10.0f);
         } else if (const auto* app = GetRowAppEntry(row); app != nullptr) {
             if (ID2D1Bitmap1* bmp = FindCachedIcon(*app); bmp != nullptr) {
+                const D2D1_SIZE_U bmp_px = bmp->GetPixelSize();
+                const bool exact_1to1 = (bmp_px.width == icon_dest_w_px && bmp_px.height == icon_dest_h_px);
                 ctx.dc->DrawBitmap(
                     bmp,
                     D2D1::RectF(icon_rc.left, icon_rc.top, icon_rc.right, icon_rc.bottom),
                     ctx.accumulated_opacity,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                               : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             } else {
                 ctx.brushes->DrawIconGlyph(
                     ctx.dc,

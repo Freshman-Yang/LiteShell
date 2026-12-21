@@ -64,6 +64,7 @@ void StartBottomBarView::SetUserDisplayOptions(bool hide_avatar, bool hide_name)
             texture_pool_->InvalidateKey(avatar_texture_key_);
         }
         avatar_texture_key_ = 0;
+        avatar_loaded_px_ = 0;
     }
 
     Invalidate();
@@ -99,11 +100,16 @@ void StartBottomBarView::RefreshUserProfileAsync() {
         return;
     }
 
+    const uint32_t dpi = (GetHost() != nullptr) ? GetHost()->GetDpi() : kDefaultSystemDpi;
+    const uint32_t avatar_px = static_cast<uint32_t>(
+        (std::max)(24, DipToPhysical(kAvatarDiameterDip, dpi)));
+
     if (profile_loaded_once_) {
-        if (!want_avatar) {
+        if (!want_avatar || !user_profile_.HasCustomAvatar()) {
             return;
         }
-        if (avatar_texture_key_ != 0 && texture_pool_ != nullptr &&
+        if (avatar_loaded_px_ == avatar_px &&
+            avatar_texture_key_ != 0 && texture_pool_ != nullptr &&
             texture_pool_->FindTexture(avatar_texture_key_) != nullptr) {
             return;
         }
@@ -114,9 +120,6 @@ void StartBottomBarView::RefreshUserProfileAsync() {
         return;
     }
 
-    const uint32_t dpi = (GetHost() != nullptr) ? GetHost()->GetDpi() : kDefaultSystemDpi;
-    const uint32_t avatar_px = static_cast<uint32_t>(
-        (std::max)(64, DipToPhysical(kAvatarDiameterDip, dpi)));
     const uint32_t decode_bound_px = avatar_px * 3u;
 
     std::weak_ptr<ui::Widget> weak_self = weak_from_this();
@@ -139,6 +142,7 @@ void StartBottomBarView::RefreshUserProfileAsync() {
         }
 
         auto apply_on_main = [weak_self,
+                              avatar_px,
                               profile = std::move(info),
                               avatar_data = std::move(circular_avatar)]() mutable {
             auto locked = weak_self.lock();
@@ -149,6 +153,7 @@ void StartBottomBarView::RefreshUserProfileAsync() {
             self->profile_query_in_flight_.store(false, std::memory_order_release);
             self->profile_loaded_once_ = true;
             self->user_profile_ = std::move(profile);
+            self->avatar_loaded_px_ = avatar_px;
 
             if (!self->hide_user_avatar_ && avatar_data.IsValid() && self->texture_pool_ != nullptr) {
                 const uint64_t key = core::TextureResourcePool::ComputeTextureKey(
@@ -533,25 +538,40 @@ void StartBottomBarView::OnPaint(const PaintContext& ctx) {
             ? (user_rc.Center().x - kAvatarDiameterDip * 0.5f)
             : (user_rc.left + 6.0f);
         const float avatar_y = user_rc.Center().y - kAvatarDiameterDip * 0.5f;
-        const RectF avatar_rc = RectF::FromXYWH(
-            avatar_x, avatar_y, kAvatarDiameterDip, kAvatarDiameterDip);
+        const RectF avatar_rc = ui::LayoutEngine::SnapRectSizePreservingToPixels(
+            RectF::FromXYWH(avatar_x, avatar_y, kAvatarDiameterDip, kAvatarDiameterDip),
+            ctx.dpi);
         avatar_right_edge = avatar_rc.right;
         const D2D1_ELLIPSE avatar_ellipse = D2D1::Ellipse(
             D2D1::Point2F(avatar_rc.Center().x, avatar_rc.Center().y),
-            kAvatarDiameterDip * 0.5f,
-            kAvatarDiameterDip * 0.5f);
+            avatar_rc.Width() * 0.5f,
+            avatar_rc.Height() * 0.5f);
 
         ID2D1Bitmap1* avatar_bmp = nullptr;
         if (!hide_user_avatar_ && avatar_texture_key_ != 0 && texture_pool_ != nullptr) {
             avatar_bmp = texture_pool_->FindTexture(avatar_texture_key_);
         }
+        const uint32_t desired_avatar_px = static_cast<uint32_t>(
+            (std::max)(24, DipToPhysical(kAvatarDiameterDip, ctx.dpi)));
+        if (!hide_user_avatar_ && profile_loaded_once_ && user_profile_.HasCustomAvatar() &&
+            (avatar_loaded_px_ != desired_avatar_px ||
+             (avatar_texture_key_ != 0 && avatar_bmp == nullptr))) {
+            RefreshUserProfileAsync();
+        }
 
         if (avatar_bmp != nullptr) {
+            const D2D1_SIZE_U bmp_px = avatar_bmp->GetPixelSize();
+            const uint32_t dest_w_px =
+                static_cast<uint32_t>((std::max)(1, DipToPhysical(avatar_rc.Width(), ctx.dpi)));
+            const uint32_t dest_h_px =
+                static_cast<uint32_t>((std::max)(1, DipToPhysical(avatar_rc.Height(), ctx.dpi)));
+            const bool exact_1to1 = (bmp_px.width == dest_w_px && bmp_px.height == dest_h_px);
             ctx.dc->DrawBitmap(
                 avatar_bmp,
                 D2D1::RectF(avatar_rc.left, avatar_rc.top, avatar_rc.right, avatar_rc.bottom),
                 ctx.accumulated_opacity,
-                D2D1_INTERPOLATION_MODE_LINEAR);
+                exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                           : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             ColorRgba ring_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderSubtle);
             ring_col.a *= ctx.accumulated_opacity;
             if (auto* ring_br = ctx.brushes->GetOrCreateSolidBrush(ring_col)) {

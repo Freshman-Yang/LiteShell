@@ -708,15 +708,25 @@ RectF Widget::DrawExpandableIconLabelCell(
     const RectF icon_rect = RectF::FromXYWH(icon_x, icon_y, params.icon_size_dip, params.icon_size_dip);
 
     if (params.icon_bitmap != nullptr) {
+        const D2D1_SIZE_U bmp_px = params.icon_bitmap->GetPixelSize();
         const D2D1_SIZE_F bmp_sz = params.icon_bitmap->GetSize();
-        const RectF draw_rc = LayoutEngine::FitBitmapRectInSlot(
-            icon_rect, bmp_sz.width, bmp_sz.height, AspectFitVerticalAlign::Bottom, ctx.dpi);
+        const bool is_square_bmp = (bmp_px.width == bmp_px.height);
+        const RectF draw_rc = is_square_bmp
+                                  ? LayoutEngine::SnapRectSizePreservingToPixels(icon_rect, ctx.dpi)
+                                  : LayoutEngine::FitBitmapRectInSlot(
+                                        icon_rect, bmp_sz.width, bmp_sz.height, AspectFitVerticalAlign::Bottom, ctx.dpi);
+        const uint32_t dest_w_px =
+            static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Width(), ctx.dpi)));
+        const uint32_t dest_h_px =
+            static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Height(), ctx.dpi)));
+        const bool exact_1to1 = (bmp_px.width == dest_w_px && bmp_px.height == dest_h_px);
         const D2D1_RECT_F d2d_rc = D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom);
         ctx.dc->DrawBitmap(
             params.icon_bitmap,
             &d2d_rc,
             item_opacity,
-            D2D1_INTERPOLATION_MODE_LINEAR,
+            exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                       : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
             nullptr);
     } else {
         ColorRgba icon_col = ctx.brushes->GetBrushColor(ThemeBrushRole::AccentLight).WithAlpha(item_opacity);

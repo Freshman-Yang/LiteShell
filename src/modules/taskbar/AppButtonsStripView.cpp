@@ -1661,7 +1661,7 @@ ID2D1Bitmap1* AppButtonsStripView::ResolveGroupIconBitmap(
         return nullptr;
     }
 
-    const uint32_t target_px = static_cast<uint32_t>((std::max)(32, DipToPhysical(kAppIconSizeDip, dpi)));
+    const uint32_t target_px = static_cast<uint32_t>((std::max)(16, DipToPhysical(kAppIconSizeDip, dpi)));
 
     auto bind_tracked_icon_key = [&](uint64_t new_key, bool is_unpinned_or_runtime) noexcept {
         if (vis_state.cached_icon_key != 0 &&
@@ -2170,6 +2170,7 @@ void AppButtonsStripView::DrawAppSlotButton(
 
     // 3. Application Icon (pixel-snapped 24 DIP Fluent icon with subtle press/pulse bounce)
     const float icon_scale = is_pressed ? 0.88f : (1.0f - 0.08f * vis.launch_pulse_progress);
+    const bool icon_animating = is_pressed || (vis.launch_pulse_progress > 0.01f);
     const float draw_icon_size = kAppIconSizeDip * icon_scale;
     const PointF center = rc.Center();
     RectF icon_rc = RectF::FromXYWH(
@@ -2177,17 +2178,24 @@ void AppButtonsStripView::DrawAppSlotButton(
         center.y - draw_icon_size * 0.5f - 1.0f,
         draw_icon_size,
         draw_icon_size);
-    if (!is_pressed && vis.launch_pulse_progress <= 0.01f) {
-        icon_rc = ui::LayoutEngine::SnapRectToPixels(icon_rc, ctx.dpi);
+    const int32_t exact_icon_px = (std::max)(16, DipToPhysical(kAppIconSizeDip, ctx.dpi));
+    if (!icon_animating) {
+        icon_rc = ui::LayoutEngine::SnapRectSizePreservingToPixels(icon_rc, ctx.dpi);
     }
 
     ID2D1Bitmap1* icon_bmp = ResolveGroupIconBitmap(group, vis, ctx.dpi);
     if (icon_bmp != nullptr) {
+        const D2D1_SIZE_U bmp_px = icon_bmp->GetPixelSize();
+        const bool exact_1to1 =
+            !icon_animating &&
+            bmp_px.width == static_cast<uint32_t>(exact_icon_px) &&
+            bmp_px.height == static_cast<uint32_t>(exact_icon_px);
         ctx.dc->DrawBitmap(
             icon_bmp,
             D2D1::RectF(icon_rc.left, icon_rc.top, icon_rc.right, icon_rc.bottom),
             1.0f,
-            D2D1_INTERPOLATION_MODE_LINEAR);
+            exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                       : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
     } else {
         const bool is_folder_like =
             (group.pinned_item.type == "folder" || group.aumid == kFileManagerAumid);
@@ -2209,16 +2217,23 @@ void AppButtonsStripView::DrawAppSlotButton(
     // 4. ITaskbarList3 Overlay Icon Badge at bottom-right of app icon
     if (ID2D1Bitmap1* overlay_bmp = ResolveGroupOverlayBitmap(group, vis)) {
         constexpr float kOverlaySizeDip = 12.0f;
-        const RectF overlay_rc = RectF::FromXYWH(
-            icon_rc.right - kOverlaySizeDip + 2.0f,
-            icon_rc.bottom - kOverlaySizeDip + 2.0f,
-            kOverlaySizeDip,
-            kOverlaySizeDip);
+        const RectF overlay_rc = ui::LayoutEngine::SnapRectSizePreservingToPixels(
+            RectF::FromXYWH(
+                icon_rc.right - kOverlaySizeDip + 2.0f,
+                icon_rc.bottom - kOverlaySizeDip + 2.0f,
+                kOverlaySizeDip,
+                kOverlaySizeDip),
+            ctx.dpi);
+        const D2D1_SIZE_U overlay_px = overlay_bmp->GetPixelSize();
+        const uint32_t dest_w_px = static_cast<uint32_t>((std::max)(1, DipToPhysical(overlay_rc.Width(), ctx.dpi)));
+        const uint32_t dest_h_px = static_cast<uint32_t>((std::max)(1, DipToPhysical(overlay_rc.Height(), ctx.dpi)));
+        const bool overlay_1to1 = (overlay_px.width == dest_w_px && overlay_px.height == dest_h_px);
         ctx.dc->DrawBitmap(
             overlay_bmp,
             D2D1::RectF(overlay_rc.left, overlay_rc.top, overlay_rc.right, overlay_rc.bottom),
             1.0f,
-            D2D1_INTERPOLATION_MODE_LINEAR);
+            overlay_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                         : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
     }
 
     // 5. ITaskbarList3 Progress Bar

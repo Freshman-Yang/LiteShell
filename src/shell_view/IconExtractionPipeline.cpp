@@ -1053,8 +1053,9 @@ void IconExtractionPipeline::InvalidateExtensionIcons(std::wstring_view ext_with
             probe.item_kind = ShellItemKind::File;
             probe.file_attributes = FILE_ATTRIBUTE_NORMAL;
 
-            static constexpr std::array<uint32_t, 10> kCommonSizes = {
-                16u, 20u, 24u, 32u, 40u, 48u, 64u, 96u, 128u, 256u};
+            static constexpr uint32_t kCommonSizes[] = {
+                16u, 18u, 20u, 23u, 24u, 27u, 30u, 32u, 34u, 36u, 40u, 43u, 45u, 48u,
+                51u, 54u, 56u, 60u, 64u, 68u, 72u, 80u, 84u, 96u, 108u, 120u, 128u, 144u, 168u, 192u, 256u};
             for (uint32_t sz : kCommonSizes) {
                 probe.target_size_px = sz;
                 for (uint8_t ov = 0; ov < 16u; ++ov) {

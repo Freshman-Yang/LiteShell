@@ -1571,7 +1571,6 @@ private:
             grid_view_->RefreshItemsFromManager(true);
         }
         if (bottom_bar_ != nullptr) {
-            bottom_bar_->RefreshUserProfileAsync();
             bottom_bar_->SetPendingUpdateReboot(
                 os::QueryPendingUpdateRebootStateFast() != os::PendingUpdateRebootState::None);
         }
@@ -1584,6 +1583,9 @@ private:
         last_deactivate_tick_ms_ = 0;
 
         RepositionOnMonitor(active_monitor_);
+        if (bottom_bar_ != nullptr) {
+            bottom_bar_->RefreshUserProfileAsync();
+        }
         ApplyCurrentThemeAndMaterial();
 
         if (root_widget_ != nullptr) {

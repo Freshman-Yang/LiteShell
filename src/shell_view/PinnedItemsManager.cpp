@@ -815,7 +815,7 @@ void InvalidatePinnedIconTextures(
     }
     if (!safe_id.empty()) {
         const std::wstring wide_id = FileSystemUtils::Utf8ToWide(safe_id);
-        for (uint32_t sz : {0u, 32u, 36u, 42u, 48u, 54u, 63u, 64u, 72u, 81u, 96u, 128u, 256u}) {
+        for (uint32_t sz : {0u, 24u, 30u, 32u, 36u, 42u, 45u, 48u, 54u, 60u, 63u, 64u, 72u, 81u, 84u, 90u, 96u, 108u, 120u, 126u, 128u, 144u, 180u, 256u}) {
             const uint64_t key = core::TextureResourcePool::ComputeTextureKey(wide_id, sz);
             texture_pool->InvalidateKey(key);
         }

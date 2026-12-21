@@ -1751,7 +1751,7 @@ shell_view::IconExtractionRequest FileListViewport::BuildIconExtractionRequest(
     req.item_kind = entry.kind;
     if (view_mode_ == FileExplorerViewMode::Details) {
         const int32_t raw_px = DipToPhysical(kDetailsRowIconSizeDip, dpi);
-        req.target_size_px = (raw_px <= 32) ? 32u : ((raw_px <= 48) ? 48u : 64u);
+        req.target_size_px = static_cast<uint32_t>(std::clamp(raw_px, 16, 256));
     } else {
         const shell_view::IconSizeTier tier = MapViewModeToIconTier(view_mode_);
         req.target_size_px = shell_view::ResolveTierPhysicalSizePx(tier, dpi);
@@ -2592,15 +2592,25 @@ void FileListViewport::PaintListOrGridItem(
             kDetailsRowIconSizeDip);
 
         if (icon_bmp != nullptr) {
+            const D2D1_SIZE_U bmp_px = icon_bmp->GetPixelSize();
             const D2D1_SIZE_F bmp_sz = icon_bmp->GetSize();
-            const RectF draw_rc = ui::LayoutEngine::FitBitmapRectInSlot(
-                icon_rc, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Center, ctx.dpi);
+            const bool is_square_bmp = (bmp_px.width == bmp_px.height);
+            const RectF draw_rc = is_square_bmp
+                                      ? ui::LayoutEngine::SnapRectSizePreservingToPixels(icon_rc, ctx.dpi)
+                                      : ui::LayoutEngine::FitBitmapRectInSlot(
+                                            icon_rc, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Center, ctx.dpi);
+            const uint32_t dest_w_px =
+                static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Width(), ctx.dpi)));
+            const uint32_t dest_h_px =
+                static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Height(), ctx.dpi)));
+            const bool exact_1to1 = (bmp_px.width == dest_w_px && bmp_px.height == dest_h_px);
             const D2D1_RECT_F d2d_rc = D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom);
             ctx.dc->DrawBitmap(
                 icon_bmp,
                 &d2d_rc,
                 content_opacity,
-                D2D1_INTERPOLATION_MODE_LINEAR,
+                exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                           : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
                 nullptr);
         } else {
             const ColorRgba txt_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);

@@ -2684,7 +2684,7 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
                         }
                     }
 
-                    const RectF icon_rc = ui::LayoutEngine::SnapRectToPixels(
+                    const RectF icon_rc = ui::LayoutEngine::SnapRectSizePreservingToPixels(
                         RectF::FromXYWH(
                             cell_rc.Center().x - kPinnedTrayIconSizeDip * 0.5f,
                             cell_rc.Center().y - kPinnedTrayIconSizeDip * 0.5f,
@@ -2695,11 +2695,18 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
                         being_dragged ? (drag_outside_to_unpin_ ? 0.25f : 0.45f) : 1.0f;
 
                     if (ID2D1Bitmap1* bmp = ResolvePinnedTrayBitmap(pinned_tray_entries_[i])) {
+                        const D2D1_SIZE_U bmp_px = bmp->GetPixelSize();
+                        const uint32_t dest_w_px =
+                            static_cast<uint32_t>((std::max)(1, DipToPhysical(icon_rc.Width(), ctx.dpi)));
+                        const uint32_t dest_h_px =
+                            static_cast<uint32_t>((std::max)(1, DipToPhysical(icon_rc.Height(), ctx.dpi)));
+                        const bool exact_1to1 = (bmp_px.width == dest_w_px && bmp_px.height == dest_h_px);
                         ctx.dc->DrawBitmap(
                             bmp,
                             D2D1::RectF(icon_rc.left, icon_rc.top, icon_rc.right, icon_rc.bottom),
                             icon_alpha,
-                            D2D1_INTERPOLATION_MODE_LINEAR);
+                            exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                                       : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
                     } else {
                         ctx.brushes->DrawIconGlyph(
                             ctx.dc,

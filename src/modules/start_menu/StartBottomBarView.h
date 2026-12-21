@@ -151,6 +151,7 @@ private:
 
     os::UserProfileInfo user_profile_{};
     uint64_t avatar_texture_key_ = 0;
+    uint32_t avatar_loaded_px_ = 0;
     std::atomic<bool> profile_query_in_flight_{false};
     bool profile_loaded_once_ = false;
     bool paint_top_divider_ = false;
