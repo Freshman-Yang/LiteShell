@@ -690,8 +690,8 @@ void ExecuteLaunchPayload(
             if (ok && !persistent_process) {
                 const bool packaged_launcher_loaded =
                     (::GetModuleHandleW(L"windows.system.launcher.dll") != nullptr);
-                if (packaged_launcher_loaded || !has_process) {
-                    exec_ctx.com_grace_ms = 5000u;
+                if (!has_process) {
+                    exec_ctx.com_grace_ms = packaged_launcher_loaded ? 5000u : 400u;
                 } else if (used_folder_site) {
                     exec_ctx.com_grace_ms = 500u;
                 }
@@ -933,11 +933,12 @@ bool TryExecuteViaDetachedTrampoline(
     return true;
 }
 
-// Checks whether a ShellExecute request with kFlagAttachFolderSite resolves to a Packaged / UWP /
-// CWA file handler (e.g. Windows Photos, Media Player). Those handlers host StorageFileQueryResult
-// (NeighboringFilesQuery) in-process via windows.storage.dll for the entire lifetime of the viewer
-// session; running them inside an ephemeral --exec-detached trampoline breaks subsequent Next/Prev
-// image reads with RPC_E_DISCONNECTED once the trampoline exits.
+// Checks whether a ShellExecute request with kFlagAttachFolderSite targets a packaged media
+// viewer (e.g. Windows Photos, Windows Media Player) that hosts StorageFileQueryResult
+// (NeighboringFilesQuery) in-process via windows.storage.dll for the entire viewer session.
+// Non-media DesktopAppX apps (such as Notepad, Paint, or Snipping Tool) MUST NOT take this
+// path: DesktopAppX spawns child processes directly under the caller, and windowless launcher
+// stubs (like Notepad's forwarder) would collapse under LiteShell.Watchdog.exe in Task Manager.
 [[nodiscard]] bool RequiresPersistentComHost(
     const liteshell::launch_bridge::LaunchBridgeRequestHeader& hdr,
     const std::vector<wchar_t>& blob) noexcept {
@@ -962,18 +963,18 @@ bool TryExecuteViaDetachedTrampoline(
     (void)slice_sv(hdr.dir_chars);
     const std::wstring_view cls_sv = slice_sv(hdr.class_chars);
 
+    if (!IsMediaNeighboringPath(file_sv)) {
+        return false;
+    }
+
     try {
         std::wstring prog_id(cls_sv);
         if (prog_id.empty()) {
-            const size_t slash = file_sv.find_last_of(L"\\/");
-            const size_t dot = file_sv.find_last_of(L'.');
-            if (dot == std::wstring_view::npos || (slash != std::wstring_view::npos && dot < slash)) {
+            const std::wstring_view ext_sv = detail::ExtractFileExtensionView(file_sv);
+            if (ext_sv.size() < 2 || !IsSafeRegSubkeySegment(ext_sv, 64)) {
                 return false;
             }
-            const std::wstring ext(file_sv.substr(dot));
-            if (ext.size() < 2 || !IsSafeRegSubkeySegment(ext, 64)) {
-                return false;
-            }
+            const std::wstring ext(ext_sv);
             const std::wstring base =
                 L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\" + ext;
             prog_id = ReadRegStringValueBounded(
@@ -1011,8 +1012,36 @@ bool TryExecuteViaDetachedTrampoline(
             return false;
         }
         const std::wstring verb_key = prog_id + L"\\Shell\\" + verb_name;
-        return RegKeyHasAnyValue(HKEY_CLASSES_ROOT, verb_key.c_str(), L"PackageId") ||
-               RegKeyHasAnyValue(HKEY_CLASSES_ROOT, verb_key.c_str(), L"AppUserModelID");
+        const std::wstring cmd_key = verb_key + L"\\command";
+        const std::wstring delegate_clsid =
+            ReadRegStringValueBounded(HKEY_CLASSES_ROOT, cmd_key.c_str(), L"DelegateExecute");
+
+        // Positive match for pure UWP / AppContainer file activation ({4ED3A719-...}):
+        // Windows activates these out-of-proc via svchost.exe (never parented under Watchdog),
+        // and they rely on an in-proc windows.storage.dll StorageFileQueryResult broker.
+        constexpr std::wstring_view kUwpAssocLaunchClsid =
+            L"{4ED3A719-CEA8-4BD9-910D-E252F997AFC2}";
+        if (detail::EqualsAsciiIgnoreCaseW(delegate_clsid, kUwpAssocLaunchClsid) &&
+            RegKeyHasAnyValue(HKEY_CLASSES_ROOT, verb_key.c_str(), L"ActivatableClassId")) {
+            return true;
+        }
+
+        // DesktopAppX file activation ({BFEC0C93-...}) spawns directly under the caller;
+        // only allow Windows Photos (which consumes NeighboringFilesQuery, owns a top-level
+        // window on cold start, exits cleanly on close / warm handoff, and never collapses
+        // under LiteShell in Task Manager). All other DesktopAppX apps (Notepad, Paint,
+        // Snipping Tool, third-party editors/viewers) always use --exec-detached.
+        constexpr std::wstring_view kDesktopAppXFileClsid =
+            L"{BFEC0C93-0B7D-4F2C-B09C-AFFFC4BDAE78}";
+        if (!detail::EqualsAsciiIgnoreCaseW(delegate_clsid, kDesktopAppXFileClsid)) {
+            return false;
+        }
+        const std::wstring package_id =
+            ReadRegStringValueBounded(HKEY_CLASSES_ROOT, verb_key.c_str(), L"PackageId");
+        const std::wstring aumid =
+            ReadRegStringValueBounded(HKEY_CLASSES_ROOT, verb_key.c_str(), L"AppUserModelID");
+        return detail::StartsWithAsciiIgnoreCaseW(package_id, L"Microsoft.Windows.Photos_") ||
+               detail::StartsWithAsciiIgnoreCaseW(aumid, L"Microsoft.Windows.Photos_");
     } catch (...) {
         return false;
     }

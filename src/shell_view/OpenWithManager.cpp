@@ -1656,6 +1656,7 @@ void AppendArchiveManagerFallbacks(CandidateAppCollector& collector) {
 
     const std::wstring work_dir =
         os::ProcessLauncher::ResolveWorkingDirectory(clean_file, {});
+    const bool attach_folder_site = launch_bridge::IsMediaNeighboringPath(clean_file);
     bool bridge_was_available = false;
     for (const wchar_t* verb : {static_cast<const wchar_t*>(nullptr), L"open"}) {
         bool bridge_ok = false;
@@ -1670,7 +1671,7 @@ void AppendArchiveManagerFallbacks(CandidateAppCollector& collector) {
             SEE_MASK_CLASSNAME | SEE_MASK_NOCLOSEPROCESS |
                 SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
             SW_SHOWNORMAL,
-            true,
+            attach_folder_site,
             0,
             true,
             bridge_ok,

@@ -2887,10 +2887,12 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
             (file_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
             const std::wstring lower_ext = ExtractLowercaseFileExtension(effective_target);
             if (!IsSelfExecutingOrSystemExtension(lower_ext)) {
-                folder_view_site = TryCreateFolderViewSiteForFile(
-                    effective_target,
-                    request.folder_sort_field,
-                    request.folder_sort_ascending);
+                if (launch_bridge::IsMediaNeighboringPath(effective_target)) {
+                    folder_view_site = TryCreateFolderViewSiteForFile(
+                        effective_target,
+                        request.folder_sort_field,
+                        request.folder_sort_ascending);
+                }
                 // Step A: LiteShell user-bound "Always" override
                 bool has_liteshell_override = false;
                 if (IsSafeRegistryExtensionKey(lower_ext)) {

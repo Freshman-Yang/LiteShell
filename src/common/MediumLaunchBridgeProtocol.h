@@ -93,11 +93,36 @@ namespace detail {
         return false;
     }
     for (size_t i = 0; i < a.size(); ++i) {
-        if (std::towlower(a[i]) != std::towlower(b[i])) {
+        wchar_t ca = a[i];
+        wchar_t cb = b[i];
+        if (ca >= L'A' && ca <= L'Z') ca = static_cast<wchar_t>(ca - L'A' + L'a');
+        if (cb >= L'A' && cb <= L'Z') cb = static_cast<wchar_t>(cb - L'A' + L'a');
+        if (ca != cb) {
             return false;
         }
     }
     return true;
+}
+
+[[nodiscard]] inline bool StartsWithAsciiIgnoreCaseW(std::wstring_view s, std::wstring_view prefix) noexcept {
+    if (s.size() < prefix.size()) {
+        return false;
+    }
+    return EqualsAsciiIgnoreCaseW(s.substr(0, prefix.size()), prefix);
+}
+
+[[nodiscard]] inline std::wstring_view ExtractFileExtensionView(std::wstring_view path) noexcept {
+    if (path.empty() || path.back() == L'\\' || path.back() == L'/') {
+        return {};
+    }
+    const size_t sep = path.find_last_of(L"\\/:");
+    const std::wstring_view filename =
+        (sep == std::wstring_view::npos) ? path : path.substr(sep + 1);
+    const size_t dot = filename.rfind(L'.');
+    if (dot == std::wstring_view::npos || dot + 1 >= filename.size()) {
+        return {};
+    }
+    return filename.substr(dot);
 }
 
 [[nodiscard]] inline bool WriteAllPipe(HANDLE pipe, const void* data, DWORD bytes) noexcept {
@@ -246,6 +271,69 @@ namespace detail {
 }
 
 } // namespace detail
+
+// Returns true if the file path's extension is an image, video, or audio media format whose
+// viewer may consume IFolderView2 / NeighboringFilesQuery (Next/Previous navigation).
+[[nodiscard]] inline bool IsMediaNeighboringPath(std::wstring_view file_path) noexcept {
+    const std::wstring_view ext = detail::ExtractFileExtensionView(file_path);
+    if (ext.size() < 2 || ext.size() > 64 || ext.front() != L'.') {
+        return false;
+    }
+    for (wchar_t ch : ext) {
+        if (ch < 0x20 || ch == L'\\' || ch == L'/' || ch == L':') {
+            return false;
+        }
+    }
+
+    static constexpr std::wstring_view kKnownMediaExts[] = {
+        L".jpg",  L".jpeg", L".png",  L".bmp",  L".gif",  L".webp", L".tif",  L".tiff",
+        L".ico",  L".heic", L".heif", L".avif", L".jxl",  L".jxr",  L".wdp",  L".hdp",
+        L".raw",  L".cr2",  L".cr3",  L".nef",  L".arw",  L".dng",  L".orf",  L".rw2",
+        L".raf",  L".pef",  L".srw",
+        L".mp4",  L".m4v",  L".mkv",  L".avi",  L".mov",  L".wmv",  L".webm", L".flv",
+        L".mpg",  L".mpeg", L".3gp",  L".3g2",  L".m2ts", L".mts",  L".asf",
+        L".mp3",  L".wav",  L".flac", L".aac",  L".ogg",  L".opus", L".m4a",  L".wma",
+        L".alac", L".aiff", L".aif",
+    };
+    for (const std::wstring_view known : kKnownMediaExts) {
+        if (detail::EqualsAsciiIgnoreCaseW(ext, known)) {
+            return true;
+        }
+    }
+
+    wchar_t ext_key[65]{};
+    std::memcpy(ext_key, ext.data(), ext.size() * sizeof(wchar_t));
+    ext_key[ext.size()] = L'\0';
+
+    wchar_t val[128]{};
+    DWORD cb = sizeof(val);
+    if (::RegGetValueW(
+            HKEY_CLASSES_ROOT, ext_key, L"PerceivedType",
+            RRF_RT_REG_SZ | RRF_NOEXPAND, nullptr, val, &cb) == ERROR_SUCCESS &&
+        cb >= sizeof(wchar_t)) {
+        const std::wstring_view pt(val);
+        if (detail::EqualsAsciiIgnoreCaseW(pt, L"image") ||
+            detail::EqualsAsciiIgnoreCaseW(pt, L"video") ||
+            detail::EqualsAsciiIgnoreCaseW(pt, L"audio")) {
+            return true;
+        }
+    }
+
+    cb = sizeof(val);
+    if (::RegGetValueW(
+            HKEY_CLASSES_ROOT, ext_key, L"Content Type",
+            RRF_RT_REG_SZ | RRF_NOEXPAND, nullptr, val, &cb) == ERROR_SUCCESS &&
+        cb >= sizeof(wchar_t)) {
+        const std::wstring_view ct(val);
+        if (detail::StartsWithAsciiIgnoreCaseW(ct, L"image/") ||
+            detail::StartsWithAsciiIgnoreCaseW(ct, L"video/") ||
+            detail::StartsWithAsciiIgnoreCaseW(ct, L"audio/")) {
+            return true;
+        }
+    }
+
+    return false;
+}
 
 // Routes non-elevated ShellExecuteExW launches through Medium-IL LiteShell.Watchdog.exe when
 // the calling process runs with UIAccess=1, preventing child apps (Notepad, Terminal, Paint, etc.)
