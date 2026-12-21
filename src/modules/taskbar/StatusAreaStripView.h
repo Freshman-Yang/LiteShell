@@ -185,22 +185,7 @@ public:
     [[nodiscard]] ClockDateFormat GetClockDateFormat() const noexcept { return clock_date_format_; }
     [[nodiscard]] float GetFullClockWidthDip() const noexcept { return full_clock_width_dip_; }
     [[nodiscard]] RectF GetClockLocalRectDip() const noexcept { return clock_rect_dip_; }
-    void SetExternalClockOverlayActive(bool active) noexcept {
-        external_clock_overlay_active_ = active;
-    }
-    [[nodiscard]] bool IsExternalClockOverlayActive() const noexcept {
-        return external_clock_overlay_active_;
-    }
-    [[nodiscard]] uint64_t GetClockRenderEpoch() const noexcept {
-        return clock_render_epoch_;
-    }
-    bool PaintClockOverlayContent(
-        ID2D1DeviceContext* dc,
-        core::BrushAndFontCache* brushes,
-        const ColorRgba& text_color,
-        bool is_compact,
-        float origin_offset_x_dip = 0.0f,
-        float origin_offset_y_dip = 0.0f);
+    void InvalidateClockRect() noexcept;
 
     [[nodiscard]] static constexpr float ComputePinnedTrayWidthForSlotsDip(
         size_t slot_count) noexcept {
@@ -384,6 +369,13 @@ private:
     [[nodiscard]] static size_t ComputeMaxInlinePinnedSlots(float avail_width_dip) noexcept;
     [[nodiscard]] size_t ComputeAvailableInlineSlotBudget() const noexcept;
     void RecalculateSlotRects() noexcept;
+    [[nodiscard]] RectF GetHitZoneLocalRectDip(
+        HitZone zone,
+        std::optional<size_t> tray_idx = std::nullopt) const noexcept;
+    void InvalidateZone(
+        HitZone zone,
+        std::optional<size_t> tray_idx = std::nullopt) noexcept;
+    [[nodiscard]] RectF GetUnreadDotLocalRectDip(bool is_compact) const noexcept;
     [[nodiscard]] HitZone HitTestZone(
         PointF local_pos_dip,
         std::optional<size_t>* out_tray_index = nullptr,
@@ -492,8 +484,6 @@ private:
     bool show_unread_notification_dot_ = true;
     uint32_t notification_unread_count_ = 0;
     uint32_t notification_total_count_ = 0;
-    bool external_clock_overlay_active_ = false;
-    uint64_t clock_render_epoch_ = 1;
     float full_clock_width_dip_ = kClockWidthPrimaryDip;
     float seconds_slot_width_dip_ = 15.0f;
     uint16_t cached_year_ = 0xFFFF;

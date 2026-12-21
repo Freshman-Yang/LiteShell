@@ -132,10 +132,66 @@ void VirtualizedViewport::SetRecycledWidgetPool(
     Invalidate();
 }
 
+RectF VirtualizedViewport::GetItemVisualDirtyRectLocal(size_t item_index) const noexcept {
+    if (item_index >= item_count_) {
+        return {};
+    }
+    const RectF content_rc = GetViewportContentLocalRect();
+    if (content_rc.IsEmpty()) {
+        return {};
+    }
+    RectF rc = GetItemViewportLocalRect(item_index);
+    if (rc.IsEmpty()) {
+        return {};
+    }
+    if (view_mode_ == VirtualizedViewMode::Grid) {
+        rc.left -= 4.0f;
+        rc.top -= 4.0f;
+        rc.right += 4.0f;
+        rc.bottom += kGridExpandedLabelOverflowDip;
+    } else {
+        rc = rc.Inflate(2.0f, 2.0f);
+    }
+    return rc.Intersect(content_rc.Inflate(2.0f, 2.0f));
+}
+
+void VirtualizedViewport::InvalidateItemIndex(size_t item_index) {
+    const RectF rc = GetItemVisualDirtyRectLocal(item_index);
+    if (!rc.IsEmpty()) {
+        InvalidateLocalRect(rc);
+    }
+}
+
+void VirtualizedViewport::InvalidateItemPair(
+    std::optional<size_t> old_index,
+    std::optional<size_t> new_index) {
+    const RectF r1 = old_index.has_value() ? GetItemVisualDirtyRectLocal(*old_index) : RectF{};
+    const RectF r2 = new_index.has_value() ? GetItemVisualDirtyRectLocal(*new_index) : RectF{};
+    if (r1.IsEmpty() && r2.IsEmpty()) {
+        return;
+    }
+    if (r1.IsEmpty()) {
+        InvalidateLocalRect(r2);
+        return;
+    }
+    if (r2.IsEmpty()) {
+        InvalidateLocalRect(r1);
+        return;
+    }
+    const RectF combined{
+        (std::min)(r1.left, r2.left),
+        (std::min)(r1.top, r2.top),
+        (std::max)(r1.right, r2.right),
+        (std::max)(r1.bottom, r2.bottom),
+    };
+    InvalidateLocalRect(combined);
+}
+
 void VirtualizedViewport::SetHoveredItemIndex(std::optional<size_t> index) {
     if (hovered_item_index_ != index) {
+        const std::optional<size_t> prev = hovered_item_index_;
         hovered_item_index_ = index;
-        Invalidate();
+        InvalidateItemPair(prev, hovered_item_index_);
     }
 }
 
@@ -596,6 +652,16 @@ void VirtualizedViewport::OnPaint(const PaintContext& ctx) {
         return;
     }
 
+    const bool has_clip = !ctx.clip_rect_dip.IsEmpty();
+    RectF local_clip{};
+    if (has_clip) {
+        const RectF win_bounds = GetWindowBounds();
+        local_clip = ctx.clip_rect_dip.Offset(-win_bounds.left, -win_bounds.top);
+        if (!content_rc.Inflate(2.0f, 2.0f).Intersects(local_clip)) {
+            return;
+        }
+    }
+
     core::PushPixelSnappedClip(ctx.dc, content_rc, ctx.scale_factor);
 
     const VisibleIndexRange range = ComputeVisibleIndexRange();
@@ -619,6 +685,21 @@ void VirtualizedViewport::OnPaint(const PaintContext& ctx) {
         }
 
         const RectF item_rc = GetItemViewportLocalRect(idx);
+        if (has_clip) {
+            RectF visual_rc = item_rc.Inflate(2.0f, 2.0f);
+            if (view_mode_ == VirtualizedViewMode::Grid &&
+                (HasWidgetState(state, WidgetStateFlags::Selected) ||
+                 HasWidgetState(state, WidgetStateFlags::Hovered) ||
+                 HasWidgetState(state, WidgetStateFlags::Focused))) {
+                visual_rc.left -= 2.0f;
+                visual_rc.top -= 2.0f;
+                visual_rc.right += 2.0f;
+                visual_rc.bottom += (kGridExpandedLabelOverflowDip - 2.0f);
+            }
+            if (!visual_rc.Intersects(local_clip)) {
+                continue;
+            }
+        }
         item_paint_cb_(ctx, idx, item_rc, state);
     }
 
@@ -630,7 +711,18 @@ void VirtualizedViewport::OnPaint(const PaintContext& ctx) {
             state = state | WidgetStateFlags::Pressed;
         }
         const RectF item_rc = GetItemViewportLocalRect(idx);
-        item_paint_cb_(ctx, idx, item_rc, state);
+        bool should_paint = true;
+        if (has_clip) {
+            RectF visual_rc = item_rc;
+            visual_rc.left -= 4.0f;
+            visual_rc.top -= 4.0f;
+            visual_rc.right += 4.0f;
+            visual_rc.bottom += kGridExpandedLabelOverflowDip;
+            should_paint = visual_rc.Intersects(local_clip);
+        }
+        if (should_paint) {
+            item_paint_cb_(ctx, idx, item_rc, state);
+        }
     }
 
     ctx.dc->PopAxisAlignedClip();
@@ -754,13 +846,14 @@ void VirtualizedViewport::OnMouseDown(MouseEvent& event) {
         clicked_on_mouse_down_ = false;
         pending_ole_drag_ = false;
         marquee_box_.End();
+        const auto prev_pressed = pressed_item_index_;
         if (hit_idx.has_value()) {
             pressed_item_index_ = hit_idx;
             CaptureMouse();
         } else {
             pressed_item_index_.reset();
         }
-        Invalidate();
+        InvalidateItemPair(prev_pressed, pressed_item_index_);
         event.handled = true;
         return;
     }
@@ -787,6 +880,7 @@ void VirtualizedViewport::OnMouseDown(MouseEvent& event) {
     clicked_on_mouse_down_ = false;
 
     if (hit_idx.has_value()) {
+        const auto prev_pressed = pressed_item_index_;
         pressed_item_index_ = hit_idx;
         if (start_ole_drag_zone) {
             pending_ole_drag_ = true;
@@ -807,7 +901,7 @@ void VirtualizedViewport::OnMouseDown(MouseEvent& event) {
                     cb(*hit_idx, event);
                 }
             }
-            Invalidate();
+            InvalidateItemPair(prev_pressed, pressed_item_index_);
         } else {
             // Empty space right of filename, Date/Type/Size columns, or leftmost 8 DIP margin of a row:
             // keep pressed_item_index_ so a click (< 4 DIP movement) selects the row, while dragging >= 4 DIP
@@ -818,7 +912,7 @@ void VirtualizedViewport::OnMouseDown(MouseEvent& event) {
                 event.modifiers,
                 false);
             CaptureMouse();
-            Invalidate();
+            InvalidateItemPair(prev_pressed, pressed_item_index_);
         }
     } else {
         // Blank area below all items -> Arm Marquee Selection Box
@@ -877,7 +971,7 @@ void VirtualizedViewport::OnMouseUp(MouseEvent& event) {
         const auto hit_idx = HitTestItemAtViewportLocalPoint(event.local_pos_dip);
         const auto pressed_idx = pressed_item_index_;
         pressed_item_index_.reset();
-        Invalidate();
+        InvalidateItemPair(pressed_idx, std::nullopt);
         if (pressed_idx.has_value() && *pressed_idx < item_count_ &&
             hit_idx == pressed_idx && item_click_cb_) {
             auto cb = item_click_cb_;
@@ -898,14 +992,15 @@ void VirtualizedViewport::OnMouseUp(MouseEvent& event) {
         (hit_idx == pressed_item_index_ || within_click_slop)) {
         const size_t clicked_idx = *pressed_item_index_;
         pressed_item_index_.reset();
-        Invalidate();
+        InvalidateItemIndex(clicked_idx);
         if (!was_clicked_on_down && item_click_cb_) {
             auto cb = item_click_cb_;
             cb(clicked_idx, event);
         }
     } else {
+        const auto prev_pressed = pressed_item_index_;
         pressed_item_index_.reset();
-        Invalidate();
+        InvalidateItemPair(prev_pressed, std::nullopt);
         // Clicking empty space without dragging clears selection if Replace mode
         if (!hit_idx.has_value() && marquee_selection_cb_ &&
             !HasKeyModifier(event.modifiers, KeyModifiers::Ctrl) &&
@@ -949,7 +1044,7 @@ void VirtualizedViewport::OnMouseWheel(MouseEvent& event) {
                                : (std::max)(48.0f, cached_grid_metrics_.row_step_dip * 0.5f);
     const float notch_dist = SmoothScrollController::ComputeWheelNotchDistanceDip(
         row_step, GetViewportContentLocalRect().Height());
-    smooth_scroll_.HandleWheel(
+    const bool wheel_handled = smooth_scroll_.HandleWheel(
         this,
         scroll_offset_y_dip_,
         GetMaxScrollOffsetY(),
@@ -958,7 +1053,7 @@ void VirtualizedViewport::OnMouseWheel(MouseEvent& event) {
         [this](float val) { ApplyScrollOffsetImmediate(val); },
         event.raw_wheel_delta);
     if (on_scroll_target_changed_cb_) {
-        const float target_y = smooth_scroll_.IsAnimating()
+        const float target_y = (wheel_handled || smooth_scroll_.IsAnimating())
             ? smooth_scroll_.GetTargetOffset()
             : scroll_offset_y_dip_;
         const float dir_sign = (event.wheel_delta < 0.0f) ? 1.0f : -1.0f;
@@ -975,8 +1070,13 @@ void VirtualizedViewport::OnMouseCaptureLost() {
     clicked_on_mouse_down_ = false;
     middle_pressed_item_index_.reset();
     if (pressed_item_index_.has_value() || was_marquee_active) {
+        const auto prev_pressed = pressed_item_index_;
         pressed_item_index_.reset();
-        Invalidate();
+        if (was_marquee_active) {
+            Invalidate();
+        } else {
+            InvalidateItemPair(prev_pressed, std::nullopt);
+        }
     }
 }
 

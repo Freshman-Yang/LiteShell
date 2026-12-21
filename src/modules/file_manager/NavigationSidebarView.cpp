@@ -2203,6 +2203,16 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
     }
 
     const RectF local_bounds = GetLocalBounds();
+    const bool has_clip = !ctx.clip_rect_dip.IsEmpty();
+    RectF local_clip{};
+    if (has_clip) {
+        const RectF win_bounds = GetWindowBounds();
+        local_clip = ctx.clip_rect_dip.Offset(-win_bounds.left, -win_bounds.top);
+        if (!local_bounds.Inflate(2.0f, 2.0f).Intersects(local_clip)) {
+            return;
+        }
+    }
+
     const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
     if (surf_pal.nav_sidebar.a > 0.001f) {
         if (auto* bg_br = ctx.brushes->GetOrCreateSolidBrush(surf_pal.nav_sidebar)) {
@@ -2239,7 +2249,9 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
              entry.kind == SidebarItemKind::RecycleBin) &&
             border_brush != nullptr) {
             const float sep_y = rc.top - 4.5f;
-            if (sep_y >= 0.0f && sep_y <= local_bounds.Height()) {
+            const bool sep_in_clip =
+                !has_clip || (sep_y >= local_clip.top - 2.0f && sep_y <= local_clip.bottom + 2.0f);
+            if (sep_y >= 0.0f && sep_y <= local_bounds.Height() && sep_in_clip) {
                 ctx.dc->DrawLine(
                     D2D1::Point2F(rc.left + 6.0f, sep_y),
                     D2D1::Point2F(rc.right - 6.0f, sep_y),
@@ -2249,6 +2261,9 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
         }
 
         if (rc.bottom < 0.0f || rc.top > local_bounds.Height()) {
+            continue;
+        }
+        if (has_clip && !rc.Inflate(2.0f, 2.0f).Intersects(local_clip)) {
             continue;
         }
 
@@ -2494,9 +2509,28 @@ void NavigationSidebarView::OnMouseMove(ui::MouseEvent& event) {
     }
 
     if (new_hov != hovered_index_ || new_hov_chev != hovered_chevron_) {
+        const auto prev_hov = hovered_index_;
         hovered_index_ = new_hov;
         hovered_chevron_ = new_hov_chev;
-        Invalidate();
+        const RectF r1 = (prev_hov.has_value() && *prev_hov < entries_.size())
+            ? entries_[*prev_hov].row_rect_local
+            : RectF{};
+        const RectF r2 = (hovered_index_.has_value() && *hovered_index_ < entries_.size())
+            ? entries_[*hovered_index_].row_rect_local
+            : RectF{};
+        if (!r1.IsEmpty() && !r2.IsEmpty()) {
+            const RectF combined{
+                (std::min)(r1.left, r2.left),
+                (std::min)(r1.top, r2.top),
+                (std::max)(r1.right, r2.right),
+                (std::max)(r1.bottom, r2.bottom),
+            };
+            InvalidateLocalRect(combined.Inflate(2.0f, 2.0f));
+        } else if (!r1.IsEmpty()) {
+            InvalidateLocalRect(r1.Inflate(2.0f, 2.0f));
+        } else if (!r2.IsEmpty()) {
+            InvalidateLocalRect(r2.Inflate(2.0f, 2.0f));
+        }
     }
 }
 
@@ -2510,9 +2544,13 @@ void NavigationSidebarView::OnMouseLeave(ui::MouseEvent& event) {
         Invalidate();
     }
     if (hovered_index_.has_value() || hovered_chevron_) {
+        const auto prev_hov = hovered_index_;
         hovered_index_.reset();
         hovered_chevron_ = false;
-        Invalidate();
+        if (prev_hov.has_value() && *prev_hov < entries_.size() &&
+            !entries_[*prev_hov].row_rect_local.IsEmpty()) {
+            InvalidateLocalRect(entries_[*prev_hov].row_rect_local.Inflate(2.0f, 2.0f));
+        }
     }
 }
 

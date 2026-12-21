@@ -1141,16 +1141,10 @@ public:
                     };
                     const HitTarget hit = HitTestAt(local_pt);
                     if (hit != hovered_) {
-                        const bool both_in_content =
-                            IsContentAreaZone(hovered_.zone) && IsContentAreaZone(hit.zone);
+                        const HitTarget prev_hovered = hovered_;
                         hovered_ = hit;
                         SetCursor(IsInteractiveZone(hit.zone) ? ui::CursorType::Hand : ui::CursorType::Arrow);
-                        if (both_in_content) {
-                            need_content_repaint = true;
-                        } else {
-                            Invalidate();
-                            need_content_repaint = false;
-                        }
+                        InvalidateHitTargetDiff(prev_hovered, hovered_);
                     }
                 }
             }
@@ -1349,6 +1343,100 @@ public:
         centered_format_cache_.fill({});
     }
 
+    [[nodiscard]] static constexpr RectF UnionRectF(const RectF& a, const RectF& b) noexcept {
+        if (a.IsEmpty()) {
+            return b;
+        }
+        if (b.IsEmpty()) {
+            return a;
+        }
+        return RectF{
+            (std::min)(a.left, b.left),
+            (std::min)(a.top, b.top),
+            (std::max)(a.right, b.right),
+            (std::max)(a.bottom, b.bottom),
+        };
+    }
+
+    [[nodiscard]] RectF GetHitTargetBoundsLocal(const HitTarget& hit) const {
+        switch (hit.zone) {
+            case HitTarget::Zone::None:
+            case HitTarget::Zone::ModalBackdrop:
+            case HitTarget::Zone::ColorPickerSvArea:
+            case HitTarget::Zone::ColorPickerHueBar:
+                return {};
+
+            case HitTarget::Zone::CloseButton:
+                return GetCloseButtonRectLocal();
+
+            case HitTarget::Zone::MinimizeButton:
+                return GetMinimizeButtonRectLocal();
+
+            case HitTarget::Zone::NavItem: {
+                const auto visible_tabs = GetVisibleNavTabs();
+                for (size_t vis_idx = 0; vis_idx < visible_tabs.size(); ++vis_idx) {
+                    if (static_cast<size_t>(visible_tabs[vis_idx]) == hit.primary_index) {
+                        return GetNavItemRect(vis_idx);
+                    }
+                }
+                return {};
+            }
+
+            case HitTarget::Zone::ScrollbarThumb:
+                return GetScrollbarTrackRect(GetContentViewportRect());
+
+            case HitTarget::Zone::RowSegment:
+            case HitTarget::Zone::RowToggle:
+            case HitTarget::Zone::RowCheckbox:
+            case HitTarget::Zone::RowButton:
+            case HitTarget::Zone::RowBody:
+            case HitTarget::Zone::SpecGridCell:
+            case HitTarget::Zone::GridCellButton:
+            case HitTarget::Zone::WallpaperGalleryItem: {
+                if (hit.primary_index >= rows_.size()) {
+                    return {};
+                }
+                const RectF vp = GetContentViewportRect();
+                const auto [card_col_left, card_col_right] = GetCardColumnBoundsDip(vp);
+                const auto& row = rows_[hit.primary_index];
+                const float row_top = vp.top - scroll_y_dip_ + row.top_dip;
+                const RectF row_rc{
+                    vp.left + card_col_left,
+                    row_top,
+                    vp.left + card_col_right,
+                    row_top + row.height_dip,
+                };
+                return row_rc.Inflate(4.0f, 4.0f).Intersect(vp);
+            }
+
+            case HitTarget::Zone::ModalKeepConfigToggle:
+            case HitTarget::Zone::ModalCancelBtn:
+            case HitTarget::Zone::ModalConfirmBtn:
+            case HitTarget::Zone::ColorPickerPreset:
+            case HitTarget::Zone::ActiveHoursWheel: {
+                const RectF local = GetLocalBounds();
+                if (owner_ != nullptr && owner_->mode_ == DialogMode::StandaloneUninstall) {
+                    return local;
+                }
+                return GetModalCardRect(local).Inflate(4.0f, 4.0f);
+            }
+        }
+        return {};
+    }
+
+    void InvalidateHitTargetDiff(
+        const HitTarget& a,
+        const HitTarget& b,
+        bool include_scrollbar = false) {
+        RectF dirty = UnionRectF(GetHitTargetBoundsLocal(a), GetHitTargetBoundsLocal(b));
+        if (include_scrollbar) {
+            dirty = UnionRectF(dirty, GetScrollbarTrackRect(GetContentViewportRect()));
+        }
+        if (!dirty.IsEmpty()) {
+            InvalidateLocalRect(dirty);
+        }
+    }
+
     [[nodiscard]] static bool IsContentAreaZone(HitTarget::Zone zone) noexcept {
         return zone != HitTarget::Zone::CloseButton &&
                zone != HitTarget::Zone::MinimizeButton &&
@@ -1536,7 +1624,10 @@ public:
         if (nc_max_btn_hovered_ != hovered || nc_max_btn_pressed_ != pressed) {
             nc_max_btn_hovered_ = hovered;
             nc_max_btn_pressed_ = pressed;
-            Invalidate();
+            const RectF max_rc = GetMaximizeButtonRectLocal();
+            if (!max_rc.IsEmpty()) {
+                InvalidateLocalRect(max_rc);
+            }
         }
     }
 
@@ -1720,7 +1811,10 @@ public:
             } else {
                 ah_end_drag_offset_dip_ = dy;
             }
-            Invalidate();
+            const RectF card_rc = ComputeActiveHoursPickerLayout(GetLocalBounds()).card_rc.Inflate(4.0f, 4.0f);
+            if (!card_rc.IsEmpty()) {
+                InvalidateLocalRect(card_rc);
+            }
             event.handled = true;
             return;
         }
@@ -1758,18 +1852,21 @@ public:
             scrollbar_.UpdateHover(HasScrollbar(), sb_track, event.local_pos_dip);
         const HitTarget hit = HitTestAt(event.local_pos_dip);
         if (hit != hovered_ || sb_hov_changed) {
+            const HitTarget prev_hovered = hovered_;
             hovered_ = hit;
             SetCursor(IsInteractiveZone(hit.zone) ? ui::CursorType::Hand : ui::CursorType::Arrow);
-            Invalidate();
+            InvalidateHitTargetDiff(prev_hovered, hovered_, sb_hov_changed);
         }
         event.handled = true;
     }
 
     void OnMouseLeave(ui::MouseEvent& event) override {
         if (hovered_.zone != HitTarget::Zone::None || scrollbar_.hovered) {
+            const HitTarget prev_hovered = hovered_;
+            const bool prev_sb_hovered = scrollbar_.hovered;
             hovered_ = {};
             scrollbar_.hovered = false;
-            Invalidate();
+            InvalidateHitTargetDiff(prev_hovered, hovered_, prev_sb_hovered);
         }
         event.handled = true;
     }
@@ -2245,7 +2342,10 @@ public:
                     ah_end_drag_offset_dip_ = 0.0f;
                     pressed_ = {};
                     CaptureMouse();
-                    Invalidate();
+                    const RectF card_rc = ahl.card_rc.Inflate(4.0f, 4.0f);
+                    if (!card_rc.IsEmpty()) {
+                        InvalidateLocalRect(card_rc);
+                    }
                     event.handled = true;
                     return;
                 }
@@ -2302,9 +2402,10 @@ public:
 
         const HitTarget hit = HitTestAt(event.local_pos_dip);
         if (hit.zone != HitTarget::Zone::None) {
+            const HitTarget prev_pressed = pressed_;
             pressed_ = hit;
             CaptureMouse();
-            Invalidate();
+            InvalidateHitTargetDiff(prev_pressed, pressed_);
             event.handled = true;
         }
     }
@@ -2336,8 +2437,14 @@ public:
                     }
                 }
             }
+            const HitTarget prev_hovered = hovered_;
             hovered_ = HitTestAt(event.local_pos_dip);
-            Invalidate();
+            RectF dirty = ComputeActiveHoursPickerLayout(GetLocalBounds()).card_rc.Inflate(4.0f, 4.0f);
+            dirty = UnionRectF(dirty, GetHitTargetBoundsLocal(prev_hovered));
+            dirty = UnionRectF(dirty, GetHitTargetBoundsLocal(hovered_));
+            if (!dirty.IsEmpty()) {
+                InvalidateLocalRect(dirty);
+            }
             event.handled = true;
             return;
         }
@@ -2346,27 +2453,42 @@ public:
             dragging_sv_ = false;
             dragging_hue_ = false;
             ReleaseMouseCapture();
+            const HitTarget prev_hovered = hovered_;
             hovered_ = HitTestAt(event.local_pos_dip);
-            Invalidate();
+            RectF dirty = ComputeColorPickerLayout(GetLocalBounds()).card_rc.Inflate(4.0f, 4.0f);
+            dirty = UnionRectF(dirty, GetHitTargetBoundsLocal(prev_hovered));
+            dirty = UnionRectF(dirty, GetHitTargetBoundsLocal(hovered_));
+            if (!dirty.IsEmpty()) {
+                InvalidateLocalRect(dirty);
+            }
             event.handled = true;
             return;
         }
 
         const RectF vp = GetContentViewportRect();
-        if (scrollbar_.HandleMouseUp(HasScrollbar(), GetScrollbarTrackRect(vp), event.local_pos_dip)) {
+        const RectF sb_track = GetScrollbarTrackRect(vp);
+        if (scrollbar_.HandleMouseUp(HasScrollbar(), sb_track, event.local_pos_dip)) {
             ReleaseMouseCapture();
-            Invalidate();
+            if (!sb_track.IsEmpty()) {
+                InvalidateLocalRect(sb_track);
+            }
             event.handled = true;
             return;
         }
 
         const HitTarget down_hit = pressed_;
+        const HitTarget prev_hovered = hovered_;
         pressed_ = {};
         ReleaseMouseCapture();
 
         const HitTarget up_hit = HitTestAt(event.local_pos_dip);
         hovered_ = up_hit;
-        Invalidate();
+        const RectF dirty = UnionRectF(
+            GetHitTargetBoundsLocal(down_hit),
+            UnionRectF(GetHitTargetBoundsLocal(prev_hovered), GetHitTargetBoundsLocal(up_hit)));
+        if (!dirty.IsEmpty()) {
+            InvalidateLocalRect(dirty);
+        }
 
         if (down_hit.zone != HitTarget::Zone::None && down_hit == up_hit) {
             ActivateHitTarget(up_hit);
@@ -2412,7 +2534,10 @@ public:
             }
             if (steps != 0) {
                 StepActiveHour(target_col, steps);
-                Invalidate();
+                const RectF card_rc = ahl.card_rc.Inflate(4.0f, 4.0f);
+                if (!card_rc.IsEmpty()) {
+                    InvalidateLocalRect(card_rc);
+                }
             }
             event.handled = true;
             return;
@@ -2447,15 +2572,10 @@ public:
             event.raw_wheel_delta);
         const HitTarget hit = HitTestAt(event.local_pos_dip);
         if (hit != hovered_) {
-            const bool both_in_content =
-                IsContentAreaZone(hovered_.zone) && IsContentAreaZone(hit.zone);
+            const HitTarget prev_hovered = hovered_;
             hovered_ = hit;
             SetCursor(IsInteractiveZone(hit.zone) ? ui::CursorType::Hand : ui::CursorType::Arrow);
-            if (both_in_content) {
-                InvalidateContentViewport();
-            } else {
-                Invalidate();
-            }
+            InvalidateHitTargetDiff(prev_hovered, hovered_);
         }
         event.handled = true;
     }
@@ -2468,19 +2588,28 @@ public:
             owner_->active_modal_ == OverlayModalKind::WuActiveHoursPicker) {
             if (event.virtual_key == VK_UP) {
                 StepActiveHour(ah_focused_col_, -1);
-                Invalidate();
+                const RectF card_rc = ComputeActiveHoursPickerLayout(GetLocalBounds()).card_rc.Inflate(4.0f, 4.0f);
+                if (!card_rc.IsEmpty()) {
+                    InvalidateLocalRect(card_rc);
+                }
                 event.handled = true;
                 return;
             }
             if (event.virtual_key == VK_DOWN) {
                 StepActiveHour(ah_focused_col_, 1);
-                Invalidate();
+                const RectF card_rc = ComputeActiveHoursPickerLayout(GetLocalBounds()).card_rc.Inflate(4.0f, 4.0f);
+                if (!card_rc.IsEmpty()) {
+                    InvalidateLocalRect(card_rc);
+                }
                 event.handled = true;
                 return;
             }
             if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT || event.virtual_key == VK_TAB) {
                 ah_focused_col_ = (ah_focused_col_ == 0) ? 1 : 0;
-                Invalidate();
+                const RectF card_rc = ComputeActiveHoursPickerLayout(GetLocalBounds()).card_rc.Inflate(4.0f, 4.0f);
+                if (!card_rc.IsEmpty()) {
+                    InvalidateLocalRect(card_rc);
+                }
                 event.handled = true;
                 return;
             }
@@ -3908,7 +4037,10 @@ private:
         prompt_edit_->SetOnTextChanged([this](ui::InlineEditBox*, const std::wstring&) {
             if (owner_ != nullptr && !owner_->prompt_modal_error_.empty()) {
                 owner_->prompt_modal_error_.clear();
-                Invalidate();
+                const RectF card_rc = GetModalCardRect(GetLocalBounds()).Inflate(4.0f, 4.0f);
+                if (!card_rc.IsEmpty()) {
+                    InvalidateLocalRect(card_rc);
+                }
             }
         });
         prompt_edit_->SetOnCommit([this](ui::InlineEditBox*, const std::wstring&) {
@@ -3968,7 +4100,10 @@ private:
         picker_s_ = hsv.s;
         picker_v_ = hsv.v;
         SyncColorPickerInputs(skip_box);
-        Invalidate();
+        const RectF card_rc = ComputeColorPickerLayout(GetLocalBounds()).card_rc.Inflate(4.0f, 4.0f);
+        if (!card_rc.IsEmpty()) {
+            InvalidateLocalRect(card_rc);
+        }
     }
 
     void UpdateColorPickerFromSvPoint(PointF pt_dip) {
@@ -3980,7 +4115,10 @@ private:
         picker_v_ = std::clamp(1.0f - (pt_dip.y - cp.sv_rect.top) / cp.sv_rect.Height(), 0.0f, 1.0f);
         picker_current_color_ = HsvToRgb(picker_h_, picker_s_, picker_v_);
         SyncColorPickerInputs(nullptr);
-        Invalidate();
+        const RectF card_rc = cp.card_rc.Inflate(4.0f, 4.0f);
+        if (!card_rc.IsEmpty()) {
+            InvalidateLocalRect(card_rc);
+        }
     }
 
     void UpdateColorPickerFromHuePoint(PointF pt_dip) {
@@ -3992,7 +4130,10 @@ private:
         picker_h_ = t * 359.99f;
         picker_current_color_ = HsvToRgb(picker_h_, picker_s_, picker_v_);
         SyncColorPickerInputs(nullptr);
-        Invalidate();
+        const RectF card_rc = cp.card_rc.Inflate(4.0f, 4.0f);
+        if (!card_rc.IsEmpty()) {
+            InvalidateLocalRect(card_rc);
+        }
     }
 
     [[nodiscard]] static bool IsInteractiveZone(HitTarget::Zone z) noexcept {
@@ -16164,7 +16305,14 @@ private:
 
             case HitTarget::Zone::ModalKeepConfigToggle:
                 owner_->keep_user_config_ = !owner_->keep_user_config_;
-                Invalidate();
+                if (owner_->mode_ == DialogMode::StandaloneUninstall) {
+                    Invalidate();
+                } else {
+                    const RectF card_rc = GetModalCardRect(GetLocalBounds()).Inflate(4.0f, 4.0f);
+                    if (!card_rc.IsEmpty()) {
+                        InvalidateLocalRect(card_rc);
+                    }
+                }
                 return;
 
             case HitTarget::Zone::ModalCancelBtn:
@@ -16331,11 +16479,15 @@ private:
         const ui::PaintContext& ctx,
         const RectF& /*local*/,
         bool is_dark) const {
+        const bool has_clip = !ctx.clip_rect_dip.IsEmpty();
         const auto visible_tabs = GetVisibleNavTabs();
         for (size_t vis_idx = 0; vis_idx < visible_tabs.size(); ++vis_idx) {
             const NavTab tab_id = visible_tabs[vis_idx];
             const size_t tab_raw = static_cast<size_t>(tab_id);
             const RectF rc = GetNavItemRect(vis_idx);
+            if (has_clip && !rc.Inflate(2.0f, kNavDividerHeightDip + 2.0f).Intersects(ctx.clip_rect_dip)) {
+                continue;
+            }
             if (HasNavDividerBefore(tab_id)) {
                 const float div_y = rc.top - (kNavDividerHeightDip + kNavRowGapDip) * 0.5f;
                 const ColorRgba div_col = is_dark
@@ -16644,9 +16796,14 @@ private:
         const RectF& /*local*/,
         bool is_dark) const {
         const RectF vp = GetContentViewportRect();
-        // Pixel-snapped hardware scissor clip via core::PushPixelSnappedClip (avoids 16 MB
-        // intermediate AA clip mask + 65 MB Adreno pool on fractional DPI scales like 200%/225%).
+        // Pixel-snapped hardware scissor clip via core::PushPixelSnappedClip (keeps D2D on
+        // RSSetScissorRects and avoids unreclaimable CPU Private Commit retention from repeated
+        // fractional-pixel PER_PRIMITIVE clips; Design.md §4.2).
         core::PushPixelSnappedClip(ctx.dc, vp, ctx.scale_factor);
+
+        const bool has_clip = !ctx.clip_rect_dip.IsEmpty();
+        const float vis_top = has_clip ? (std::max)(vp.top, ctx.clip_rect_dip.top) : vp.top;
+        const float vis_bot = has_clip ? (std::min)(vp.bottom, ctx.clip_rect_dip.bottom) : vp.bottom;
 
         const float ox = vp.left;
         const float oy = vp.top - scroll_y_dip_;
@@ -16661,7 +16818,7 @@ private:
                 const std::wstring_view page_title =
                     TrZhEn(kNavTabs[tab_idx].zh, kNavTabs[tab_idx].en);
                 const float title_y = oy + kContentPadTopDip;
-                if (title_y + 36.0f >= vp.top && title_y <= vp.bottom) {
+                if (title_y + 36.0f >= vis_top - 2.0f && title_y <= vis_bot + 2.0f) {
                     if (auto layout = ctx.brushes->GetOrCreateTextLayout(
                             page_title,
                             core::TextFormatRole::Header,
@@ -16711,7 +16868,7 @@ private:
                 }
                 const float g_top = oy + rows_[idx].top_dip;
                 const float g_bot = oy + rows_[end_idx].top_dip + rows_[end_idx].height_dip;
-                if (g_bot > vp.top && g_top < vp.bottom) {
+                if (g_bot > vis_top - 2.0f && g_top < vis_bot + 2.0f) {
                     const D2D1_RECT_F group_rc = D2D1::RectF(card_left, g_top, card_right, g_bot);
                     if (under_modal) {
                         if (card_br) ctx.dc->FillRectangle(group_rc, card_br);
@@ -16732,7 +16889,7 @@ private:
             const auto& row = rows_[i];
             const float row_top = oy + row.top_dip;
             const float row_bot = row_top + row.height_dip;
-            if (row_bot <= vp.top || row_top >= vp.bottom) {
+            if (row_bot <= vis_top - 2.0f || row_top >= vis_bot + 2.0f) {
                 continue;
             }
 
@@ -18585,15 +18742,18 @@ private:
 
         // Right scrollbar thumb
         if (HasScrollbar()) {
-            scrollbar_.Paint(
-                ctx,
-                GetScrollbarTrackRect(vp),
-                content_height_dip_,
-                vp.Height(),
-                scroll_y_dip_,
-                vp.right,
-                ui::ScrollbarStyle::kFlyoutRightInsetDip,
-                28.0f);
+            const RectF sb_track = GetScrollbarTrackRect(vp);
+            if (!has_clip || ctx.clip_rect_dip.Intersects(sb_track.Inflate(2.0f, 2.0f))) {
+                scrollbar_.Paint(
+                    ctx,
+                    sb_track,
+                    content_height_dip_,
+                    vp.Height(),
+                    scroll_y_dip_,
+                    vp.right,
+                    ui::ScrollbarStyle::kFlyoutRightInsetDip,
+                    28.0f);
+            }
         }
 
         ctx.dc->PopAxisAlignedClip();
@@ -20701,6 +20861,7 @@ bool SettingsDialogWindow::EnsureWindowAndSurface(
     if (!surface_.IsValid()) {
         const SizeI client_px = GetClientSizePx();
         const uint32_t surf_dpi = (initial_dpi > 0) ? initial_dpi : GetDpi();
+        surface_.SetDirtyRectEnabled(mode_ == DialogMode::FullSettings);
         if (!surface_.Initialize(
                 ctx_.renderEngine,
                 GetHwnd(),

@@ -1201,9 +1201,7 @@ void NotificationCenterWindow::RenderFrame() {
             kTopActionHeightDip,
             size_dip.width,
             (std::max)(0.0f, size_dip.height - kTopActionHeightDip));
-        dc->PushAxisAlignedClip(
-            D2D1::RectF(list_clip.left, list_clip.top, list_clip.right, list_clip.bottom),
-            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        core::PushPixelSnappedClip(dc, list_clip, surface_.GetScaleFactor());
 
         const ColorRgba card_base_bg = is_dark_theme
             ? ColorRgba{1.0f, 1.0f, 1.0f, 0.055f}

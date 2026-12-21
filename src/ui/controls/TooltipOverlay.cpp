@@ -248,9 +248,7 @@ void TooltipOverlay::Paint(const PaintContext& ctx) {
         true);
     if (layout) {
         if (auto* text_brush = ctx.brushes->GetOrCreateSolidBrush(text_color)) {
-            ctx.dc->PushAxisAlignedClip(
-                D2D1::RectF(text_rect.left, text_rect.top, text_rect.right, text_rect.bottom),
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            core::PushPixelSnappedClip(ctx.dc, text_rect, ctx.scale_factor);
             ctx.dc->DrawTextLayout(
                 D2D1::Point2F(text_rect.left, text_rect.top),
                 layout.Get(),

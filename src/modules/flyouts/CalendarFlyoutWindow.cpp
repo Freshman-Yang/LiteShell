@@ -145,6 +145,37 @@ public:
         return RectF::FromXYWH(x, y, col_w, row_h);
     }
 
+    [[nodiscard]] RectF GetActiveCellRectLocal(size_t index) const noexcept {
+        const RectF grid = GetActiveGridRectLocal();
+        if (owner_ == nullptr || owner_->view_mode_ == CalendarViewMode::MonthDays) {
+            return GetCellBoundsInGrid(grid, index, 0.0f);
+        }
+        const size_t cols = 4;
+        const size_t rows = (owner_->view_mode_ == CalendarViewMode::YearMonths) ? 3 : 4;
+        if (index >= cols * rows) {
+            return {};
+        }
+        const float col_w = grid.Width() / static_cast<float>(cols);
+        const float row_h = grid.Height() / static_cast<float>(rows);
+        const size_t col = index % cols;
+        const size_t row = index / cols;
+        return RectF::FromXYWH(
+            grid.left + static_cast<float>(col) * col_w,
+            grid.top + static_cast<float>(row) * row_h,
+            col_w,
+            row_h);
+    }
+
+    void InvalidateCellLocalRect(std::optional<size_t> index) {
+        if (!index.has_value()) {
+            return;
+        }
+        const RectF rc = GetActiveCellRectLocal(*index);
+        if (!rc.IsEmpty()) {
+            InvalidateLocalRect(rc.Inflate(2.0f, 2.0f));
+        }
+    }
+
     [[nodiscard]] RectF GetCellPillRectInGrid(const RectF& grid_rc, size_t index, float y_shift_dip) const noexcept {
         if (index >= 42) {
             return {};
@@ -244,20 +275,42 @@ public:
                 theme, core::ShellSurfaceKind::Flyout, owner_->backdrop_active_, false);
         }
         bg_col.a *= op;
+        const bool has_clip = !ctx.clip_rect_dip.IsEmpty();
+        const bool clip_avoids_corners =
+            has_clip &&
+            ((ctx.clip_rect_dip.top >= local.top + radius + 1.0f &&
+              ctx.clip_rect_dip.bottom <= local.bottom - radius - 1.0f) ||
+             (ctx.clip_rect_dip.left >= local.left + radius + 1.0f &&
+              ctx.clip_rect_dip.right <= local.right - radius - 1.0f));
         if (ID2D1SolidColorBrush* bg_brush = ctx.brushes->GetOrCreateSolidBrush(bg_col)) {
-            ctx.dc->FillRoundedRectangle(card_rr, bg_brush);
+            if (clip_avoids_corners) {
+                // Hardware scissor constrains pixels to dirty rect; FillRectangle avoids corner tessellation
+                ctx.dc->FillRectangle(
+                    D2D1::RectF(local.left, local.top, local.right, local.bottom),
+                    bg_brush);
+            } else {
+                ctx.dc->FillRoundedRectangle(card_rr, bg_brush);
+            }
         }
 
-        ColorRgba border_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderSubtle);
-        border_col.a *= op;
-        if (ID2D1SolidColorBrush* border_brush = ctx.brushes->GetOrCreateSolidBrush(border_col)) {
-            ctx.dc->DrawRoundedRectangle(
-                D2D1::RoundedRect(
-                    D2D1::RectF(local.left + 0.5f, local.top + 0.5f, local.right - 0.5f, local.bottom - 0.5f),
-                    radius,
-                    radius),
-                border_brush,
-                1.0f);
+        const bool clip_strictly_interior =
+            clip_avoids_corners &&
+            ctx.clip_rect_dip.left >= local.left + 2.5f &&
+            ctx.clip_rect_dip.top >= local.top + 2.5f &&
+            ctx.clip_rect_dip.right <= local.right - 2.5f &&
+            ctx.clip_rect_dip.bottom <= local.bottom - 2.5f;
+        if (!clip_strictly_interior) {
+            ColorRgba border_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderSubtle);
+            border_col.a *= op;
+            if (ID2D1SolidColorBrush* border_brush = ctx.brushes->GetOrCreateSolidBrush(border_col)) {
+                ctx.dc->DrawRoundedRectangle(
+                    D2D1::RoundedRect(
+                        D2D1::RectF(local.left + 0.5f, local.top + 0.5f, local.right - 0.5f, local.bottom - 0.5f),
+                        radius,
+                        radius),
+                    border_brush,
+                    1.0f);
+            }
         }
 
         core::PushPixelSnappedClip(
@@ -274,141 +327,164 @@ public:
         };
 
         // 1. Top Header Banner: Hero Clock + Return-to-Today Pill + Date & Lunar Subtitle
-        PaintTopHeaderBanner(ctx, local, op, body_alpha, is_dark_theme);
+        if (!has_clip || ctx.clip_rect_dip.top <= kHeaderHeightDip + 1.5f) {
+            PaintTopHeaderBanner(ctx, local, op, body_alpha, is_dark_theme);
+        }
 
         // 2. Collapsible Body (Month Nav Bar + Weekday Strip + 6x7 Month Grid)
-        if (body_alpha > 0.01f && local.Height() > kHeaderHeightDip + 4.0f) {
+        if (body_alpha > 0.01f && local.Height() > kHeaderHeightDip + 4.0f &&
+            (!has_clip || ctx.clip_rect_dip.bottom >= kHeaderHeightDip - 1.5f)) {
             const float body_y_shift = -10.0f * owner_->collapse_progress_;
 
-            if (ID2D1SolidColorBrush* div_br = make_brush(ThemeBrushRole::BorderSubtle, body_alpha * 0.5f)) {
-                const float y_px = LayoutEngine::SnapDipToPixel(kHeaderHeightDip, ctx.dpi);
-                ctx.dc->DrawLine(
-                    D2D1::Point2F(16.0f, y_px),
-                    D2D1::Point2F(local.right - 16.0f, y_px),
-                    div_br,
-                    1.0f);
-            }
-
-            core::PushPixelSnappedClip(
-                ctx.dc,
-                D2D1::RectF(local.left + 1.0f, kHeaderHeightDip + 1.0f, local.right - 1.0f, local.bottom - 1.0f),
-                ctx.scale_factor);
-
-            ID2D1SolidColorBrush* body_primary = make_brush(ThemeBrushRole::TextPrimary, body_alpha);
-            ID2D1SolidColorBrush* body_secondary = make_brush(ThemeBrushRole::TextSecondary, body_alpha);
-
-            // 2A. Interactive Month/Year/Decade Navigation Title Pill Button (y = 92 .. 130 DIP, x = 20 .. 240 DIP)
-            const RectF nav_btn_rc = GetNavTitleButtonRectLocal();
-            const bool can_step_up = (owner_->view_mode_ != CalendarViewMode::DecadeYears);
-            if (can_step_up && (nav_title_hovered_ || nav_title_pressed_)) {
-                ColorRgba pill_col = ctx.brushes->GetBrushColor(
-                    nav_title_pressed_ ? ThemeBrushRole::PressedOverlay : ThemeBrushRole::HoverOverlay);
-                pill_col.a *= (op * body_alpha);
-                if (auto* pill_br = ctx.brushes->GetOrCreateSolidBrush(pill_col)) {
-                    ctx.dc->FillRoundedRectangle(
-                        D2D1::RoundedRect(
-                            D2D1::RectF(nav_btn_rc.left, nav_btn_rc.top, nav_btn_rc.right, nav_btn_rc.bottom),
-                            6.0f,
-                            6.0f),
-                        pill_br);
+            if (!has_clip ||
+                (ctx.clip_rect_dip.bottom >= kHeaderHeightDip - 1.5f &&
+                 ctx.clip_rect_dip.top <= kHeaderHeightDip + 1.5f)) {
+                if (ID2D1SolidColorBrush* div_br = make_brush(ThemeBrushRole::BorderSubtle, body_alpha * 0.5f)) {
+                    const float y_px = LayoutEngine::SnapDipToPixel(kHeaderHeightDip, ctx.dpi);
+                    ctx.dc->DrawLine(
+                        D2D1::Point2F(16.0f, y_px),
+                        D2D1::Point2F(local.right - 16.0f, y_px),
+                        div_br,
+                        1.0f);
                 }
             }
 
-            if (body_primary != nullptr && !owner_->month_nav_title_text_.empty()) {
-                IDWriteTextFormat* nav_fmt = ctx.brushes->GetOrCreateTextFormat(
-                    L"", 15.5f,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                if (auto nav_layout = ctx.brushes->CreateTextLayout(
-                        owner_->month_nav_title_text_,
-                        nav_fmt,
-                        220.0f,
-                        kNavBarHeightDip,
-                        true)) {
-                    ctx.dc->DrawTextLayout(
-                        D2D1::Point2F(20.0f, kNavBarTopDip + body_y_shift),
-                        nav_layout.Get(),
-                        body_primary);
+            if (!has_clip || ctx.clip_rect_dip.bottom >= kHeaderHeightDip + 0.5f) {
+                core::PushPixelSnappedClip(
+                    ctx.dc,
+                    D2D1::RectF(local.left + 1.0f, kHeaderHeightDip + 1.0f, local.right - 1.0f, local.bottom - 1.0f),
+                    ctx.scale_factor);
 
-                    if (can_step_up && body_secondary != nullptr) {
-                        DWRITE_TEXT_METRICS tm{};
-                        if (SUCCEEDED(nav_layout->GetMetrics(&tm))) {
-                            const float caret_x = 20.0f + tm.widthIncludingTrailingWhitespace + 6.0f;
-                            const float caret_y = kNavBarTopDip + body_y_shift + (kNavBarHeightDip - 16.0f) * 0.5f + 1.0f;
-                            ctx.brushes->DrawIconGlyph(
-                                ctx.dc,
-                                FluentIconGlyph::ChevronDown,
-                                RectF::FromXYWH(caret_x, caret_y, 14.0f, 16.0f),
-                                body_secondary,
-                                9.5f);
+                ID2D1SolidColorBrush* body_primary = make_brush(ThemeBrushRole::TextPrimary, body_alpha);
+                ID2D1SolidColorBrush* body_secondary = make_brush(ThemeBrushRole::TextSecondary, body_alpha);
+
+                // 2A. Interactive Month/Year/Decade Navigation Title Pill Button (y = 92 .. 130 DIP, x = 20 .. 240 DIP)
+                const float nav_top = kNavBarTopDip + body_y_shift;
+                if (!has_clip ||
+                    (ctx.clip_rect_dip.bottom >= nav_top - 2.0f &&
+                     ctx.clip_rect_dip.top <= nav_top + kNavBarHeightDip + 2.0f)) {
+                    const RectF nav_btn_rc = GetNavTitleButtonRectLocal();
+                    const bool can_step_up = (owner_->view_mode_ != CalendarViewMode::DecadeYears);
+                    if (can_step_up && (nav_title_hovered_ || nav_title_pressed_)) {
+                        ColorRgba pill_col = ctx.brushes->GetBrushColor(
+                            nav_title_pressed_ ? ThemeBrushRole::PressedOverlay : ThemeBrushRole::HoverOverlay);
+                        pill_col.a *= (op * body_alpha);
+                        if (auto* pill_br = ctx.brushes->GetOrCreateSolidBrush(pill_col)) {
+                            ctx.dc->FillRoundedRectangle(
+                                D2D1::RoundedRect(
+                                    D2D1::RectF(nav_btn_rc.left, nav_btn_rc.top, nav_btn_rc.right, nav_btn_rc.bottom),
+                                    6.0f,
+                                    6.0f),
+                                pill_br);
                         }
                     }
-                }
-            }
 
-            if (owner_->view_mode_ == CalendarViewMode::MonthDays) {
-                // 2B. Weekday Header Row (y = 132 .. 158 DIP, 7 columns)
-                static constexpr const wchar_t* kWeekdaysMonZh[7] = {L"一", L"二", L"三", L"四", L"五", L"六", L"日"};
-                static constexpr const wchar_t* kWeekdaysSunZh[7] = {L"日", L"一", L"二", L"三", L"四", L"五", L"六"};
-                static constexpr const wchar_t* kWeekdaysMonEn[7] = {L"Mo", L"Tu", L"We", L"Th", L"Fr", L"Sa", L"Su"};
-                static constexpr const wchar_t* kWeekdaysSunEn[7] = {L"Su", L"Mo", L"Tu", L"We", L"Th", L"Fr", L"Sa"};
+                    if (body_primary != nullptr && !owner_->month_nav_title_text_.empty()) {
+                        IDWriteTextFormat* nav_fmt = ctx.brushes->GetOrCreateTextFormat(
+                            L"", 15.5f,
+                            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                            DWRITE_FONT_STYLE_NORMAL,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        if (auto nav_layout = ctx.brushes->CreateTextLayout(
+                                owner_->month_nav_title_text_,
+                                nav_fmt,
+                                220.0f,
+                                kNavBarHeightDip,
+                                true)) {
+                            ctx.dc->DrawTextLayout(
+                                D2D1::Point2F(20.0f, nav_top),
+                                nav_layout.Get(),
+                                body_primary);
 
-                const bool is_en = (I18n::GetLanguage() == Language::EnUS);
-                const wchar_t* const* weekday_labels = owner_->monday_first_
-                    ? (is_en ? kWeekdaysMonEn : kWeekdaysMonZh)
-                    : (is_en ? kWeekdaysSunEn : kWeekdaysSunZh);
-
-                const RectF base_grid = GetGridClipRectLocal();
-                const RectF shifted_grid = base_grid.Offset(0.0f, body_y_shift);
-                const float col_w = shifted_grid.Width() / 7.0f;
-                const float weekday_top = kWeekdayTopDip + body_y_shift;
-
-                ID2D1SolidColorBrush* wd_weekday_br = make_brush(ThemeBrushRole::TextPrimary, body_alpha * 0.78f);
-                ID2D1SolidColorBrush* wd_weekend_br = make_brush(ThemeBrushRole::TextSecondary, body_alpha * 0.85f);
-                IDWriteTextFormat* wd_fmt = ctx.brushes->GetOrCreateTextFormat(
-                    L"", 12.5f,
-                    DWRITE_FONT_WEIGHT_MEDIUM,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                for (int32_t col = 0; col < 7; ++col) {
-                    const bool is_weekend = owner_->monday_first_
-                        ? (col == 5 || col == 6)
-                        : (col == 0 || col == 6);
-                    ID2D1SolidColorBrush* wd_br = is_weekend ? wd_weekend_br : wd_weekday_br;
-                    if (wd_br != nullptr) {
-                        const float col_x = shifted_grid.left + static_cast<float>(col) * col_w;
-                        if (auto wd_layout = ctx.brushes->GetOrCreateTextLayout(
-                                weekday_labels[col], wd_fmt, col_w, kWeekdayBarHeightDip, false)) {
-                            ctx.dc->DrawTextLayout(D2D1::Point2F(col_x, weekday_top), wd_layout.Get(), wd_br);
+                            if (can_step_up && body_secondary != nullptr) {
+                                DWRITE_TEXT_METRICS tm{};
+                                if (SUCCEEDED(nav_layout->GetMetrics(&tm))) {
+                                    const float caret_x = 20.0f + tm.widthIncludingTrailingWhitespace + 6.0f;
+                                    const float caret_y = nav_top + (kNavBarHeightDip - 16.0f) * 0.5f + 1.0f;
+                                    ctx.brushes->DrawIconGlyph(
+                                        ctx.dc,
+                                        FluentIconGlyph::ChevronDown,
+                                        RectF::FromXYWH(caret_x, caret_y, 14.0f, 16.0f),
+                                        body_secondary,
+                                        9.5f);
+                                }
+                            }
                         }
                     }
                 }
 
-                // 2C. Axis-Aligned Clipped Month Grid Viewport (y = 160 .. 426 DIP, x = 14 .. 346 DIP)
-                core::PushPixelSnappedClip(ctx.dc, shifted_grid, ctx.scale_factor);
+                if (owner_->view_mode_ == CalendarViewMode::MonthDays) {
+                    const RectF base_grid = GetGridClipRectLocal();
+                    const RectF shifted_grid = base_grid.Offset(0.0f, body_y_shift);
+                    const float weekday_top = kWeekdayTopDip + body_y_shift;
 
-                PaintMonthGridLayer(
-                    ctx, shifted_grid, owner_->cells_, 0.0f,
-                    body_alpha, is_dark_theme, true);
+                    // 2B. Weekday Header Row (y = 132 .. 158 DIP, 7 columns)
+                    if (!has_clip ||
+                        (ctx.clip_rect_dip.bottom >= weekday_top - 2.0f &&
+                         ctx.clip_rect_dip.top <= weekday_top + kWeekdayBarHeightDip + 2.0f)) {
+                        static constexpr const wchar_t* kWeekdaysMonZh[7] = {L"一", L"二", L"三", L"四", L"五", L"六", L"日"};
+                        static constexpr const wchar_t* kWeekdaysSunZh[7] = {L"日", L"一", L"二", L"三", L"四", L"五", L"六"};
+                        static constexpr const wchar_t* kWeekdaysMonEn[7] = {L"Mo", L"Tu", L"We", L"Th", L"Fr", L"Sa", L"Su"};
+                        static constexpr const wchar_t* kWeekdaysSunEn[7] = {L"Su", L"Mo", L"Tu", L"We", L"Th", L"Fr", L"Sa"};
 
-                ctx.dc->PopAxisAlignedClip(); // Grid viewport clip
-            } else {
-                const RectF active_grid = GetActiveGridRectLocal().Offset(0.0f, body_y_shift);
-                core::PushPixelSnappedClip(ctx.dc, active_grid, ctx.scale_factor);
+                        const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+                        const wchar_t* const* weekday_labels = owner_->monday_first_
+                            ? (is_en ? kWeekdaysMonEn : kWeekdaysMonZh)
+                            : (is_en ? kWeekdaysSunEn : kWeekdaysSunZh);
 
-                if (owner_->view_mode_ == CalendarViewMode::YearMonths) {
-                    PaintYearMonthsGrid(ctx, active_grid, body_alpha, is_dark_theme);
+                        const float col_w = shifted_grid.Width() / 7.0f;
+
+                        ID2D1SolidColorBrush* wd_weekday_br = make_brush(ThemeBrushRole::TextPrimary, body_alpha * 0.78f);
+                        ID2D1SolidColorBrush* wd_weekend_br = make_brush(ThemeBrushRole::TextSecondary, body_alpha * 0.85f);
+                        IDWriteTextFormat* wd_fmt = ctx.brushes->GetOrCreateTextFormat(
+                            L"", 12.5f,
+                            DWRITE_FONT_WEIGHT_MEDIUM,
+                            DWRITE_FONT_STYLE_NORMAL,
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        for (int32_t col = 0; col < 7; ++col) {
+                            const bool is_weekend = owner_->monday_first_
+                                ? (col == 5 || col == 6)
+                                : (col == 0 || col == 6);
+                            ID2D1SolidColorBrush* wd_br = is_weekend ? wd_weekend_br : wd_weekday_br;
+                            if (wd_br != nullptr) {
+                                const float col_x = shifted_grid.left + static_cast<float>(col) * col_w;
+                                if (auto wd_layout = ctx.brushes->GetOrCreateTextLayout(
+                                        weekday_labels[col], wd_fmt, col_w, kWeekdayBarHeightDip, false)) {
+                                    ctx.dc->DrawTextLayout(D2D1::Point2F(col_x, weekday_top), wd_layout.Get(), wd_br);
+                                }
+                            }
+                        }
+                    }
+
+                    // 2C. Axis-Aligned Clipped Month Grid Viewport (y = 160 .. 426 DIP, x = 14 .. 346 DIP)
+                    if (!has_clip || ctx.clip_rect_dip.Intersects(shifted_grid.Inflate(2.0f, 2.0f))) {
+                        core::PushPixelSnappedClip(ctx.dc, shifted_grid, ctx.scale_factor);
+
+                        PaintMonthGridLayer(
+                            ctx, shifted_grid, owner_->cells_, 0.0f,
+                            body_alpha, is_dark_theme, true);
+
+                        ctx.dc->PopAxisAlignedClip(); // Grid viewport clip
+                    }
                 } else {
-                    PaintDecadeYearsGrid(ctx, active_grid, body_alpha, is_dark_theme);
+                    const RectF active_grid = GetActiveGridRectLocal().Offset(0.0f, body_y_shift);
+                    if (!has_clip || ctx.clip_rect_dip.Intersects(active_grid.Inflate(2.0f, 2.0f))) {
+                        core::PushPixelSnappedClip(ctx.dc, active_grid, ctx.scale_factor);
+
+                        if (owner_->view_mode_ == CalendarViewMode::YearMonths) {
+                            PaintYearMonthsGrid(ctx, active_grid, body_alpha, is_dark_theme);
+                        } else {
+                            PaintDecadeYearsGrid(ctx, active_grid, body_alpha, is_dark_theme);
+                        }
+
+                        ctx.dc->PopAxisAlignedClip();
+                    }
                 }
 
-                ctx.dc->PopAxisAlignedClip();
+                ctx.dc->PopAxisAlignedClip(); // Body clip
             }
-
-            ctx.dc->PopAxisAlignedClip(); // Body clip
         }
 
         ctx.dc->PopAxisAlignedClip(); // Outer card clip
@@ -423,7 +499,7 @@ public:
                               GetNavTitleButtonRectLocal().Contains(event.local_pos_dip);
         if (over_nav != nav_title_hovered_) {
             nav_title_hovered_ = over_nav;
-            Invalidate();
+            InvalidateLocalRect(GetNavTitleButtonRectLocal().Inflate(2.0f, 2.0f));
         }
 
         if (pointer_down_ && owner_->view_mode_ == CalendarViewMode::MonthDays) {
@@ -448,8 +524,10 @@ public:
 
         const auto hit = HitTestCellIndex(event.local_pos_dip);
         if (hit != hovered_cell_index_) {
+            const auto prev = hovered_cell_index_;
             hovered_cell_index_ = hit;
-            Invalidate();
+            InvalidateCellLocalRect(prev);
+            InvalidateCellLocalRect(hit);
         }
     }
 
@@ -457,10 +535,19 @@ public:
         (void)event;
         if (!pointer_down_ &&
             (hovered_cell_index_.has_value() || pressed_cell_index_.has_value() || nav_title_hovered_)) {
+            const auto prev_hovered = hovered_cell_index_;
+            const auto prev_pressed = pressed_cell_index_;
+            const bool prev_nav = nav_title_hovered_;
             hovered_cell_index_.reset();
             pressed_cell_index_.reset();
             nav_title_hovered_ = false;
-            Invalidate();
+            InvalidateCellLocalRect(prev_hovered);
+            if (prev_pressed != prev_hovered) {
+                InvalidateCellLocalRect(prev_pressed);
+            }
+            if (prev_nav) {
+                InvalidateLocalRect(GetNavTitleButtonRectLocal().Inflate(2.0f, 2.0f));
+            }
         }
     }
 
@@ -477,7 +564,7 @@ public:
                 GetNavTitleButtonRectLocal().Contains(event.local_pos_dip)) {
                 nav_title_pressed_ = true;
                 CaptureMouse();
-                Invalidate();
+                InvalidateLocalRect(GetNavTitleButtonRectLocal().Inflate(2.0f, 2.0f));
                 event.handled = true;
                 return;
             }
@@ -488,7 +575,7 @@ public:
                 drag_start_y_ = event.local_pos_dip.y;
                 pressed_cell_index_ = HitTestCellIndex(event.local_pos_dip);
                 CaptureMouse();
-                Invalidate();
+                InvalidateCellLocalRect(pressed_cell_index_);
                 event.handled = true;
             }
         }
@@ -501,7 +588,7 @@ public:
             if (owner_ != nullptr && GetNavTitleButtonRectLocal().Contains(event.local_pos_dip)) {
                 owner_->StepUpViewLevel();
             } else {
-                Invalidate();
+                InvalidateLocalRect(GetNavTitleButtonRectLocal().Inflate(2.0f, 2.0f));
             }
             event.handled = true;
             return;
@@ -529,7 +616,7 @@ public:
                 if (released.has_value() && *released == *pressed) {
                     owner_->SelectCellAtIndex(*pressed);
                 } else {
-                    Invalidate();
+                    InvalidateCellLocalRect(pressed);
                 }
             } else {
                 Invalidate();
@@ -673,8 +760,11 @@ private:
         ID2D1SolidColorBrush* hdr_text_secondary = ctx.brushes->GetOrCreateSolidBrush(col_secondary);
         ID2D1SolidColorBrush* hdr_accent = ctx.brushes->GetOrCreateSolidBrush(col_accent);
 
+        const bool has_clip = !ctx.clip_rect_dip.IsEmpty();
+
         // Circular "今" button (x = 310..338, y = 18..46, 28x28, radius 14.0)
-        if (owner_->today_jump_btn_ && owner_->today_jump_btn_->IsVisible()) {
+        if (owner_->today_jump_btn_ && owner_->today_jump_btn_->IsVisible() &&
+            (!has_clip || ctx.clip_rect_dip.Intersects(RectF{308.0f, 16.0f, 340.0f, 48.0f}))) {
             const D2D1_ROUNDED_RECT today_circle_rr = D2D1::RoundedRect(
                 D2D1::RectF(310.0f, 18.0f, 338.0f, 46.0f),
                 14.0f,
@@ -714,7 +804,8 @@ private:
         }
 
         // Line 1: Unified HH:mm:ss Hero Clock (y = 14 .. 50 DIP, x = 20 DIP)
-        if (hdr_text_primary != nullptr) {
+        if (hdr_text_primary != nullptr &&
+            (!has_clip || ctx.clip_rect_dip.Intersects(RectF{18.0f, 12.0f, 302.0f, 52.0f}))) {
             const std::wstring hms_str = std::format(
                 L"{:02d}:{:02d}:{:02d}",
                 owner_->current_local_time_.wHour,
@@ -735,7 +826,8 @@ private:
 
         // Line 2: Single-Line Date + Lunar Subtitle (y = 56 .. 78 DIP, x = 20 .. 340 DIP)
         const float hdr_text_w = 320.0f;
-        if (hdr_text_secondary != nullptr && !owner_->header_secondary_text_.empty()) {
+        if (hdr_text_secondary != nullptr && !owner_->header_secondary_text_.empty() &&
+            (!has_clip || ctx.clip_rect_dip.Intersects(RectF{18.0f, 54.0f, 342.0f, 80.0f}))) {
             IDWriteTextFormat* sub_fmt = ctx.brushes->GetOrCreateTextFormat(
                 L"",
                 13.5f,
@@ -803,11 +895,15 @@ private:
             L"", 10.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
+        const bool has_clip = !ctx.clip_rect_dip.IsEmpty();
         for (size_t idx = 0; idx < 42; ++idx) {
             const CalendarCellData& cell = grid_cells[idx];
             const RectF cell_rc = GetCellBoundsInGrid(grid_rc, idx, y_shift_dip);
             const RectF pill_rc = GetCellPillRectInGrid(grid_rc, idx, y_shift_dip);
             if (cell_rc.bottom < grid_rc.top - 2.0f || cell_rc.top > grid_rc.bottom + 2.0f) {
+                continue;
+            }
+            if (has_clip && !ctx.clip_rect_dip.Intersects(cell_rc.Inflate(2.0f, 2.0f))) {
                 continue;
             }
 
@@ -957,6 +1053,7 @@ private:
         const float col_w = grid_rc.Width() / 4.0f;
         const float row_h = grid_rc.Height() / 3.0f;
 
+        const bool has_clip = !ctx.clip_rect_dip.IsEmpty();
         for (size_t idx = 0; idx < 12; ++idx) {
             const int32_t m = static_cast<int32_t>(idx) + 1;
             const size_t col = idx % 4;
@@ -966,6 +1063,9 @@ private:
             const float pill_w = (std::min)(72.0f, col_w - 8.0f);
             const float pill_h = (std::min)(54.0f, row_h - 10.0f);
             const RectF pill_rc = RectF::FromXYWH(cx - pill_w * 0.5f, cy - pill_h * 0.5f, pill_w, pill_h);
+            if (has_clip && !ctx.clip_rect_dip.Intersects(pill_rc.Inflate(2.0f, 2.0f))) {
+                continue;
+            }
             const float pill_r = 10.0f;
             const D2D1_ROUNDED_RECT pill_rr = D2D1::RoundedRect(
                 D2D1::RectF(pill_rc.left, pill_rc.top, pill_rc.right, pill_rc.bottom),
@@ -1063,6 +1163,7 @@ private:
         const float col_w = grid_rc.Width() / 4.0f;
         const float row_h = grid_rc.Height() / 4.0f;
 
+        const bool has_clip = !ctx.clip_rect_dip.IsEmpty();
         for (size_t idx = 0; idx < 16; ++idx) {
             const int32_t y_val = decade_start - 1 + static_cast<int32_t>(idx);
             const bool in_decade = (y_val >= decade_start && y_val <= decade_start + 9);
@@ -1075,6 +1176,9 @@ private:
             const float pill_w = (std::min)(72.0f, col_w - 8.0f);
             const float pill_h = (std::min)(46.0f, row_h - 8.0f);
             const RectF pill_rc = RectF::FromXYWH(cx - pill_w * 0.5f, cy - pill_h * 0.5f, pill_w, pill_h);
+            if (has_clip && !ctx.clip_rect_dip.Intersects(pill_rc.Inflate(2.0f, 2.0f))) {
+                continue;
+            }
             const float pill_r = 10.0f;
             const D2D1_ROUNDED_RECT pill_rr = D2D1::RoundedRect(
                 D2D1::RectF(pill_rc.left, pill_rc.top, pill_rc.right, pill_rc.bottom),
@@ -1203,6 +1307,7 @@ bool CalendarFlyoutWindow::EnsureWindowAndSurface() {
 
     if (!surface_.IsValid()) {
         const SizeI client_px = GetClientSizePx();
+        surface_.SetDirtyRectEnabled(true);
         if (!surface_.Initialize(
                 ctx_.renderEngine,
                 GetHwnd(),
@@ -2313,8 +2418,10 @@ std::optional<LRESULT> CalendarFlyoutWindow::HandleMessage(
                         if (date_changed) {
                             root_widget_->Invalidate();
                         } else {
+                            // Only HH:mm:ss changes on normal second ticks; stays well below the 60% partial-redraw
+                            // cutoff even in collapsed mode (360x88) and clears divider / Line 2 / today chip.
                             root_widget_->InvalidateLocalRect(
-                                RectF::FromXYWH(0.0f, 0.0f, kFlyoutWidthDip, kHeaderHeightDip));
+                                RectF::FromXYWH(18.0f, 12.0f, 284.0f, 40.0f));
                         }
                     }
                 } else {

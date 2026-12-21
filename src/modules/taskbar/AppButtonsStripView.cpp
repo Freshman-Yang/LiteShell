@@ -129,11 +129,46 @@ void AppButtonsStripView::SetTaskbarLayoutMetrics(
     Invalidate();
 }
 
+void AppButtonsStripView::InvalidateSlotByIndex(size_t index) noexcept {
+    if (index >= groups_.size()) {
+        return;
+    }
+    const RectF btn_rc = GetSlotViewportLocalRect(index);
+    if (btn_rc.IsEmpty()) {
+        return;
+    }
+    if (!app_strip_clip_rect_dip_.IsEmpty()) {
+        const RectF visible_rc = btn_rc.Intersect(app_strip_clip_rect_dip_);
+        if (!visible_rc.IsEmpty()) {
+            InvalidateLocalRect(visible_rc);
+        }
+        return;
+    }
+    InvalidateLocalRect(btn_rc);
+}
+
+void AppButtonsStripView::InvalidateSlotByKey(const std::string& group_key) noexcept {
+    for (size_t i = 0; i < groups_.size(); ++i) {
+        if (groups_[i].group_key == group_key) {
+            InvalidateSlotByIndex(i);
+            return;
+        }
+    }
+}
+
 void AppButtonsStripView::UpdateGroups(std::vector<TaskbarAppGroup> groups) {
     std::string prev_hovered_group_key;
     if (hovered_slot_index_.has_value() && *hovered_slot_index_ < groups_.size()) {
         prev_hovered_group_key = groups_[*hovered_slot_index_].group_key;
     }
+
+    const std::vector<TaskbarAppGroup> prev_groups = std::move(groups_);
+    const RectF prev_start_rect = start_button_rect_dip_;
+    const RectF prev_tv_rect = task_view_button_rect_dip_;
+    const RectF prev_clip_rect = app_strip_clip_rect_dip_;
+    const float prev_slot_w = slot_width_dip_;
+    const float prev_slot_gap = slot_gap_dip_;
+    const float prev_scroll_x = scroll_offset_x_dip_;
 
     groups_ = std::move(groups);
 
@@ -225,7 +260,7 @@ void AppButtonsStripView::UpdateGroups(std::vector<TaskbarAppGroup> groups) {
                             auto it = visual_states_.find(key);
                             if (it != visual_states_.end()) {
                                 it->second.pill_width_dip = v;
-                                Invalidate();
+                                InvalidateSlotByKey(key);
                             }
                         },
                         [this, key](bool completed_naturally) {
@@ -234,7 +269,7 @@ void AppButtonsStripView::UpdateGroups(std::vector<TaskbarAppGroup> groups) {
                                 it->second.pill_anim_handle = ui::kInvalidAnimationHandle;
                                 if (completed_naturally) {
                                     it->second.pill_width_dip = it->second.pill_target_dip;
-                                    Invalidate();
+                                    InvalidateSlotByKey(key);
                                 }
                             }
                         },
@@ -275,7 +310,73 @@ void AppButtonsStripView::UpdateGroups(std::vector<TaskbarAppGroup> groups) {
     }
 
     RecalculateButtonLayout();
-    Invalidate();
+
+    auto rect_nearly_eq = [](const RectF& a, const RectF& b) noexcept {
+        return std::abs(a.left - b.left) < 0.05f &&
+               std::abs(a.top - b.top) < 0.05f &&
+               std::abs(a.right - b.right) < 0.05f &&
+               std::abs(a.bottom - b.bottom) < 0.05f;
+    };
+
+    bool same_order_and_layout =
+        !is_reordering_ &&
+        prev_groups.size() == groups_.size() &&
+        rect_nearly_eq(prev_start_rect, start_button_rect_dip_) &&
+        rect_nearly_eq(prev_tv_rect, task_view_button_rect_dip_) &&
+        rect_nearly_eq(prev_clip_rect, app_strip_clip_rect_dip_) &&
+        std::abs(prev_slot_w - slot_width_dip_) < 0.05f &&
+        std::abs(prev_slot_gap - slot_gap_dip_) < 0.05f &&
+        std::abs(prev_scroll_x - scroll_offset_x_dip_) < 0.05f;
+
+    if (same_order_and_layout) {
+        for (size_t i = 0; i < groups_.size(); ++i) {
+            if (prev_groups[i].group_key != groups_[i].group_key) {
+                same_order_and_layout = false;
+                break;
+            }
+        }
+    }
+
+    if (!same_order_and_layout) {
+        Invalidate();
+        return;
+    }
+
+    auto primary_icon_hash = [](const TaskbarAppGroup& g) noexcept -> uint64_t {
+        if (const auto* p = g.GetPrimaryInstance()) {
+            return p->runtime_icon_bitmap.IsValid() ? p->runtime_icon_bitmap.pixel_hash : 0u;
+        }
+        return 0u;
+    };
+    auto quantize_progress = [](float ratio) noexcept -> int32_t {
+        return static_cast<int32_t>(std::lround(std::clamp(ratio, 0.0f, 1.0f) * 256.0f));
+    };
+
+    for (size_t i = 0; i < groups_.size(); ++i) {
+        const auto& a = prev_groups[i];
+        const auto& b = groups_[i];
+        const bool slot_visual_changed =
+            (a.is_pinned != b.is_pinned) ||
+            (a.pinned_item.icon_cache != b.pinned_item.icon_cache) ||
+            (a.pinned_item.type != b.pinned_item.type) ||
+            (a.exe_or_target_path != b.exe_or_target_path) ||
+            (a.aumid != b.aumid) ||
+            (a.is_uwp != b.is_uwp) ||
+            (a.IsRunning() != b.IsRunning()) ||
+            ((a.GetInstanceCount() >= 2) != (b.GetInstanceCount() >= 2)) ||
+            (a.has_active_window != b.has_active_window) ||
+            (a.has_flashing_window != b.has_flashing_window) ||
+            (a.has_dynamic_runtime_icon != b.has_dynamic_runtime_icon) ||
+            (a.aggregate_progress_state != b.aggregate_progress_state) ||
+            (quantize_progress(a.aggregate_progress_ratio) !=
+             quantize_progress(b.aggregate_progress_ratio)) ||
+            (a.active_overlay_bitmap.IsValid() != b.active_overlay_bitmap.IsValid()) ||
+            (a.active_overlay_bitmap.pixel_hash != b.active_overlay_bitmap.pixel_hash) ||
+            (primary_icon_hash(a) != primary_icon_hash(b));
+        if (slot_visual_changed) {
+            InvalidateSlotByIndex(i);
+        }
+    }
 }
 
 void AppButtonsStripView::NotifyFlyoutVisibilityChanged(
@@ -287,11 +388,23 @@ void AppButtonsStripView::NotifyFlyoutVisibilityChanged(
             last_start_menu_dismiss_tick_ms_ =
                 (timestamp_ms != 0) ? timestamp_ms : ::GetTickCount64();
         }
-        start_menu_visible_ = is_visible;
-        Invalidate();
+        if (start_menu_visible_ != is_visible) {
+            start_menu_visible_ = is_visible;
+            if (!start_button_rect_dip_.IsEmpty()) {
+                InvalidateLocalRect(start_button_rect_dip_);
+            } else {
+                Invalidate();
+            }
+        }
     } else if (kind == events::FlyoutKind::TaskView) {
-        task_view_visible_ = is_visible;
-        Invalidate();
+        if (task_view_visible_ != is_visible) {
+            task_view_visible_ = is_visible;
+            if (!task_view_button_rect_dip_.IsEmpty()) {
+                InvalidateLocalRect(task_view_button_rect_dip_);
+            } else {
+                Invalidate();
+            }
+        }
     } else if (kind == events::FlyoutKind::WinXMenu) {
         SetContextMenuOpenState(is_visible);
     }
@@ -694,22 +807,41 @@ void AppButtonsStripView::OnExternalDragOver(PointF window_pos_dip) {
     const std::optional<size_t> on_slot = HitTestAppSlot(local_pos);
 
     if (on_start != external_drag_on_start_ || on_slot != external_drag_slot_index_) {
+        const bool prev_start = external_drag_on_start_;
+        const auto prev_slot = external_drag_slot_index_;
         external_drag_on_start_ = on_start;
         external_drag_slot_index_ = on_slot;
         external_drag_hover_ms_ = 0.0f;
         external_drag_triggered_ = false;
-        Invalidate();
+        if (prev_start != on_start && !start_button_rect_dip_.IsEmpty()) {
+            InvalidateLocalRect(start_button_rect_dip_);
+        }
+        if (prev_slot != on_slot) {
+            if (prev_slot.has_value()) {
+                InvalidateSlotByIndex(*prev_slot);
+            }
+            if (on_slot.has_value()) {
+                InvalidateSlotByIndex(*on_slot);
+            }
+        }
     }
 }
 
 void AppButtonsStripView::OnExternalDragLeave() noexcept {
     if (external_drag_active_) {
+        const bool prev_start = external_drag_on_start_;
+        const auto prev_slot = external_drag_slot_index_;
         external_drag_active_ = false;
         external_drag_on_start_ = false;
         external_drag_slot_index_.reset();
         external_drag_hover_ms_ = 0.0f;
         external_drag_triggered_ = false;
-        Invalidate();
+        if (prev_start && !start_button_rect_dip_.IsEmpty()) {
+            InvalidateLocalRect(start_button_rect_dip_);
+        }
+        if (prev_slot.has_value()) {
+            InvalidateSlotByIndex(*prev_slot);
+        }
     }
 }
 
@@ -919,8 +1051,8 @@ void AppButtonsStripView::LaunchGroupNewInstance(const TaskbarAppGroup& group) {
     // Trigger smooth launch pulse animation
     if (GetHost()) {
         vis.launch_pulse_progress = 1.0f;
-        Invalidate();
         const std::string key = group.group_key;
+        InvalidateSlotByKey(key);
         GetHost()->GetAnimations().StartPacedFloat(
             1.0f,
             0.0f,
@@ -929,7 +1061,7 @@ void AppButtonsStripView::LaunchGroupNewInstance(const TaskbarAppGroup& group) {
             1.0f / 255.0f,
             [this, key](float v) {
                 visual_states_[key].launch_pulse_progress = v;
-                Invalidate();
+                InvalidateSlotByKey(key);
             });
     }
 
@@ -1107,6 +1239,9 @@ void AppButtonsStripView::OnMouseMove(ui::MouseEvent& event) {
     if (new_start_hover != start_hovered_ ||
         new_task_view_hover != task_view_hovered_ ||
         new_slot_hover != hovered_slot_index_) {
+        const bool prev_start = start_hovered_;
+        const bool prev_tv = task_view_hovered_;
+        const auto prev_slot = hovered_slot_index_;
         start_hovered_ = new_start_hover;
         task_view_hovered_ = new_task_view_hover;
         hovered_slot_index_ = new_slot_hover;
@@ -1141,7 +1276,20 @@ void AppButtonsStripView::OnMouseMove(ui::MouseEvent& event) {
                 hover_tooltip_cb_(QueryHoverTooltipTargetAt(pos));
             }
         }
-        Invalidate();
+        if (prev_start != new_start_hover && !start_button_rect_dip_.IsEmpty()) {
+            InvalidateLocalRect(start_button_rect_dip_);
+        }
+        if (prev_tv != new_task_view_hover && !task_view_button_rect_dip_.IsEmpty()) {
+            InvalidateLocalRect(task_view_button_rect_dip_);
+        }
+        if (prev_slot != new_slot_hover) {
+            if (prev_slot.has_value()) {
+                InvalidateSlotByIndex(*prev_slot);
+            }
+            if (new_slot_hover.has_value()) {
+                InvalidateSlotByIndex(*new_slot_hover);
+            }
+        }
     } else {
         const float move_dist =
             std::abs(pos.x - last_hover_move_pos_dip_.x) +
@@ -1165,12 +1313,23 @@ void AppButtonsStripView::OnMouseMove(ui::MouseEvent& event) {
 void AppButtonsStripView::OnMouseLeave(ui::MouseEvent& event) {
     last_hover_move_pos_dip_ = PointF{-10000.0f, -10000.0f};
     if (start_hovered_ || task_view_hovered_ || hovered_slot_index_.has_value()) {
+        const bool prev_start = start_hovered_;
+        const bool prev_tv = task_view_hovered_;
+        const auto prev_slot = hovered_slot_index_;
         start_hovered_ = false;
         task_view_hovered_ = false;
         hovered_slot_index_.reset();
         slot_hover_elapsed_ms_ = 0.0f;
         hover_preview_latched_for_slot_ = false;
-        Invalidate();
+        if (prev_start && !start_button_rect_dip_.IsEmpty()) {
+            InvalidateLocalRect(start_button_rect_dip_);
+        }
+        if (prev_tv && !task_view_button_rect_dip_.IsEmpty()) {
+            InvalidateLocalRect(task_view_button_rect_dip_);
+        }
+        if (prev_slot.has_value()) {
+            InvalidateSlotByIndex(*prev_slot);
+        }
     }
     if (hover_tooltip_cb_) {
         hover_tooltip_cb_({});
@@ -1196,7 +1355,11 @@ void AppButtonsStripView::OnMouseDown(ui::MouseEvent& event) {
             }
             start_pressed_ = true;
             CaptureMouse();
-            Invalidate();
+            if (!start_button_rect_dip_.IsEmpty()) {
+                InvalidateLocalRect(start_button_rect_dip_);
+            } else {
+                Invalidate();
+            }
             event.handled = true;
             return;
         }
@@ -1208,7 +1371,11 @@ void AppButtonsStripView::OnMouseDown(ui::MouseEvent& event) {
             }
             task_view_pressed_ = true;
             CaptureMouse();
-            Invalidate();
+            if (!task_view_button_rect_dip_.IsEmpty()) {
+                InvalidateLocalRect(task_view_button_rect_dip_);
+            } else {
+                Invalidate();
+            }
             event.handled = true;
             return;
         }
@@ -1232,7 +1399,7 @@ void AppButtonsStripView::OnMouseDown(ui::MouseEvent& event) {
             is_reordering_ = false;
             reorder_drag_offset_x_dip_ = 0.0f;
             CaptureMouse();
-            Invalidate();
+            InvalidateSlotByIndex(*hit_slot);
             event.handled = true;
             return;
         }
@@ -1287,7 +1454,11 @@ void AppButtonsStripView::OnMouseUp(ui::MouseEvent& event) {
         if (start_pressed_) {
             start_pressed_ = false;
             release_capture_if_idle();
-            Invalidate();
+            if (!start_button_rect_dip_.IsEmpty()) {
+                InvalidateLocalRect(start_button_rect_dip_);
+            } else {
+                Invalidate();
+            }
             if (HitTestStartButton(pos)) {
                 InvokeStartButtonLeftClick();
             }
@@ -1298,7 +1469,11 @@ void AppButtonsStripView::OnMouseUp(ui::MouseEvent& event) {
         if (task_view_pressed_) {
             task_view_pressed_ = false;
             release_capture_if_idle();
-            Invalidate();
+            if (!task_view_button_rect_dip_.IsEmpty()) {
+                InvalidateLocalRect(task_view_button_rect_dip_);
+            } else {
+                Invalidate();
+            }
             if (HitTestTaskViewButton(pos)) {
                 InvokeTaskViewButtonLeftClick();
             }
@@ -1315,7 +1490,11 @@ void AppButtonsStripView::OnMouseUp(ui::MouseEvent& event) {
             is_reordering_ = false;
             reorder_drag_offset_x_dip_ = 0.0f;
             release_capture_if_idle();
-            Invalidate();
+            if (was_reordering) {
+                Invalidate();
+            } else {
+                InvalidateSlotByIndex(slot_idx);
+            }
 
             if (was_reordering) {
                 hover_preview_latched_for_slot_ = true;
@@ -1380,6 +1559,10 @@ void AppButtonsStripView::OnMouseUp(ui::MouseEvent& event) {
 void AppButtonsStripView::OnMouseCaptureLost() {
     if (start_pressed_ || right_pressed_start_ || task_view_pressed_ ||
         pressed_slot_index_.has_value() || right_pressed_slot_index_.has_value() || is_reordering_) {
+        const bool prev_start = start_pressed_;
+        const bool prev_tv = task_view_pressed_;
+        const auto prev_slot = pressed_slot_index_;
+        const bool was_reordering = is_reordering_;
         start_pressed_ = false;
         right_pressed_start_ = false;
         task_view_pressed_ = false;
@@ -1388,7 +1571,19 @@ void AppButtonsStripView::OnMouseCaptureLost() {
         peek_was_open_for_pressed_slot_ = false;
         is_reordering_ = false;
         reorder_drag_offset_x_dip_ = 0.0f;
-        Invalidate();
+        if (was_reordering) {
+            Invalidate();
+        } else {
+            if (prev_start && !start_button_rect_dip_.IsEmpty()) {
+                InvalidateLocalRect(start_button_rect_dip_);
+            }
+            if (prev_tv && !task_view_button_rect_dip_.IsEmpty()) {
+                InvalidateLocalRect(task_view_button_rect_dip_);
+            }
+            if (prev_slot.has_value()) {
+                InvalidateSlotByIndex(*prev_slot);
+            }
+        }
     }
 }
 
@@ -1538,13 +1733,14 @@ ID2D1Bitmap1* AppButtonsStripView::ResolveGroupIconBitmap(
             if (ID2D1Bitmap1* existing = ctx_.texturePool->FindTexture(key)) {
                 return existing;
             }
+            const std::string key_copy = group.group_key;
             if (ID2D1Bitmap1* loaded = ctx_.texturePool->RequestFileTextureAsync(
                     key,
                     cached_png,
                     target_px,
                     target_px,
                     core::TextureCacheTier::Pinned,
-                    [this](uint64_t, ID2D1Bitmap1*) { Invalidate(); })) {
+                    [this, key_copy](uint64_t, ID2D1Bitmap1*) { InvalidateSlotByKey(key_copy); })) {
                 return loaded;
             }
             if (ID2D1Bitmap1* rt_fallback = resolve_runtime_fallback()) {
@@ -1583,10 +1779,11 @@ ID2D1Bitmap1* AppButtonsStripView::ResolveGroupIconBitmap(
         if (!req.path_or_aumid.empty()) {
             const uint64_t pipe_key = ctx_.iconPipeline->ComputeRequestKey(req);
             bind_tracked_icon_key(pipe_key, !group.is_pinned);
+            const std::string key_copy = group.group_key;
             if (ID2D1Bitmap1* loaded = ctx_.iconPipeline->RequestIconAsync(
                     req,
                     core::TextureCacheTier::Pinned,
-                    [this](uint64_t, ID2D1Bitmap1*) { Invalidate(); })) {
+                    [this, key_copy](uint64_t, ID2D1Bitmap1*) { InvalidateSlotByKey(key_copy); })) {
                 return loaded;
             }
         }

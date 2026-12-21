@@ -57,10 +57,10 @@ public:
     }
     void SetTrackEnabled(bool enabled) noexcept {
         track_enabled_ = enabled;
+        Invalidate();
         if (!enabled && is_dragging_) {
             is_dragging_ = false;
         }
-        Invalidate();
     }
     [[nodiscard]] bool IsTrackEnabled() const noexcept { return track_enabled_; }
     void SetMutedAppearance(bool muted) noexcept {

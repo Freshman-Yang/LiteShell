@@ -181,7 +181,8 @@ public:
     }
 
     [[nodiscard]] bool IsAnimating() const noexcept {
-        return anim_handle_ != kInvalidAnimationHandle || in_initial_step_;
+        return !direct_coalescing_active_ &&
+               (anim_handle_ != kInvalidAnimationHandle || in_initial_step_);
     }
 
     [[nodiscard]] float GetVelocityDipPerSec() const noexcept {
@@ -218,6 +219,8 @@ public:
         has_applied_phys_px_ = false;
         cadence_tier_ = 0u;
         force_next_present_ = false;
+        direct_coalescing_active_ = false;
+        direct_idle_ticks_ = 0u;
     }
 
     // Updates scroll bounds (e.g. after resize or item count change) while keeping any active
@@ -228,11 +231,23 @@ public:
             Cancel(host, 0.0f);
             return;
         }
-        if (IsAnimating()) {
-            position_dip_ = std::clamp(current_offset_dip, 0.0f, max_dip_);
+        const float clamped_cur = std::clamp(current_offset_dip, 0.0f, max_dip_);
+        if (IsAnimating() || direct_coalescing_active_) {
+            position_dip_ = clamped_cur;
             target_dip_ = std::clamp(target_dip_, 0.0f, max_dip_);
+            if (direct_coalescing_active_ && std::abs(clamped_cur - last_applied_dip_) > 1e-4f) {
+                last_applied_dip_ = clamped_cur;
+                if (host != nullptr) {
+                    const float scale_factor = (std::max)(0.5f, host->GetScaleFactor());
+                    last_applied_phys_px_ = static_cast<int64_t>(
+                        std::llround(static_cast<double>(clamped_cur) * static_cast<double>(scale_factor)));
+                    has_applied_phys_px_ = true;
+                } else {
+                    has_applied_phys_px_ = false;
+                }
+            }
         } else {
-            position_dip_ = std::clamp(current_offset_dip, 0.0f, max_dip_);
+            position_dip_ = clamped_cur;
             target_dip_ = position_dip_;
             velocity_dip_per_sec_ = 0.0f;
         }
@@ -280,14 +295,18 @@ public:
 
         if (!animate || owner == nullptr || host == nullptr) {
             // Direct 1:1 mode (PTP / Hi-Res / Power Saver / Reduced Motion):
-            // always anchor to current visible offset so taking over mid-spring never jumps.
-            const float direct_target = std::clamp(current_offset_dip + delta_dip, 0.0f, max_dip_);
-            Cancel(host, direct_target);
-            if (apply_offset && std::abs(direct_target - current_offset_dip) > 0.05f) {
-                apply_offset(direct_target);
-                return true;
-            }
-            return false;
+            // zero-lag Frame-0 onset + VSync-coalesced 1:1 flush so 125Hz-1000Hz input streams
+            // never submit overwritten mid-VBlank duplicate Presents.
+            return ApplyDirectCoalescedDelta(
+                owner,
+                host,
+                current_offset_dip,
+                delta_dip,
+                std::move(apply_offset));
+        }
+
+        if (direct_coalescing_active_) {
+            Cancel(host, std::clamp(current_offset_dip, 0.0f, max_dip_));
         }
 
         const bool was_running =
@@ -322,6 +341,9 @@ public:
         ApplyOffsetCallback apply_offset) {
         max_dip_ = (std::max)(0.0f, max_scroll_dip);
         WidgetHost* host = (owner != nullptr) ? owner->GetHost() : nullptr;
+        if (direct_coalescing_active_) {
+            Cancel(host, std::clamp(current_offset_dip, 0.0f, max_dip_));
+        }
         const bool was_running =
             (anim_handle_ != kInvalidAnimationHandle) &&
             (host != nullptr) &&
@@ -347,6 +369,158 @@ public:
     }
 
 private:
+    bool ApplyDirectCoalescedDelta(
+        Widget* owner,
+        WidgetHost* host,
+        float current_offset_dip,
+        float delta_dip,
+        ApplyOffsetCallback apply_offset) {
+        if (!apply_offset) {
+            return false;
+        }
+
+        const bool can_vsync_coalesce =
+            (owner != nullptr) &&
+            (host != nullptr) &&
+            (host->GetHwnd() != nullptr) &&
+            (::IsWindowVisible(host->GetHwnd()) != FALSE) &&
+            (::IsIconic(host->GetHwnd()) == FALSE);
+        if (!can_vsync_coalesce) {
+            const float direct_target = std::clamp(current_offset_dip + delta_dip, 0.0f, max_dip_);
+            Cancel(host, direct_target);
+            if (std::abs(direct_target - current_offset_dip) > 0.05f) {
+                apply_offset(direct_target);
+                return true;
+            }
+            return false;
+        }
+
+        const bool was_direct_running =
+            direct_coalescing_active_ &&
+            (anim_handle_ != kInvalidAnimationHandle) &&
+            host->GetAnimations().IsRunning(anim_handle_);
+
+        if (!was_direct_running) {
+            // Cancel any prior spring animation so taking over mid-spring anchors cleanly
+            // to the current visible offset with zero jump.
+            Cancel(host, std::clamp(current_offset_dip, 0.0f, max_dip_));
+            const float direct_target = std::clamp(current_offset_dip + delta_dip, 0.0f, max_dip_);
+            if (std::abs(direct_target - current_offset_dip) <= 0.05f) {
+                return false;
+            }
+
+            const float scale_factor = (std::max)(0.5f, host->GetScaleFactor());
+            position_dip_ = direct_target;
+            target_dip_ = direct_target;
+            last_applied_dip_ = direct_target;
+            last_applied_phys_px_ = static_cast<int64_t>(
+                std::llround(static_cast<double>(direct_target) * static_cast<double>(scale_factor)));
+            has_applied_phys_px_ = true;
+            direct_coalescing_active_ = true;
+            direct_idle_ticks_ = 0u;
+            apply_cb_ = std::move(apply_offset);
+
+            in_initial_step_ = true;
+            {
+                auto cb = apply_cb_;
+                cb(direct_target);
+            }
+            const bool still_active = in_initial_step_ && direct_coalescing_active_;
+            in_initial_step_ = false;
+            if (!still_active) {
+                return true;
+            }
+
+            std::weak_ptr<Widget> weak_owner = owner->weak_from_this();
+            const uint64_t owner_tag = reinterpret_cast<uint64_t>(owner);
+            anim_handle_ = host->GetAnimations().StartPacedTick(
+                [this, weak_owner](float) -> AnimationScheduler::TickResult {
+                    auto locked = weak_owner.lock();
+                    if (!locked) {
+                        return AnimationScheduler::TickResult::StopNoRender;
+                    }
+                    WidgetHost* live_host = locked->GetHost();
+                    const float live_scale =
+                        (live_host != nullptr) ? live_host->GetScaleFactor() : 1.0f;
+                    return StepDirectCoalesce(live_scale);
+                },
+                [this, weak_owner](bool) {
+                    if (auto locked = weak_owner.lock()) {
+                        anim_handle_ = kInvalidAnimationHandle;
+                        direct_coalescing_active_ = false;
+                        direct_idle_ticks_ = 0u;
+                    }
+                },
+                owner_tag);
+            return true;
+        }
+
+        target_dip_ = std::clamp(target_dip_ + delta_dip, 0.0f, max_dip_);
+        apply_cb_ = std::move(apply_offset);
+        direct_idle_ticks_ = 0u;
+        return std::abs(target_dip_ - last_applied_dip_) > 0.05f;
+    }
+
+    AnimationScheduler::TickResult StepDirectCoalesce(float scale_factor) {
+        if (!direct_coalescing_active_) {
+            anim_handle_ = kInvalidAnimationHandle;
+            direct_idle_ticks_ = 0u;
+            return AnimationScheduler::TickResult::StopNoRender;
+        }
+
+        const float safe_scale = (std::max)(0.5f, scale_factor);
+        const float clamped_target = std::clamp(target_dip_, 0.0f, max_dip_);
+        target_dip_ = clamped_target;
+        const bool has_pending = std::abs(clamped_target - last_applied_dip_) > 0.05f;
+        if (has_pending) {
+            const int64_t next_phys_px = static_cast<int64_t>(
+                std::llround(static_cast<double>(clamped_target) * static_cast<double>(safe_scale)));
+            const bool crossed_phys_px =
+                !has_applied_phys_px_ || (next_phys_px != last_applied_phys_px_);
+            if (crossed_phys_px) {
+                position_dip_ = clamped_target;
+                last_applied_phys_px_ = next_phys_px;
+                last_applied_dip_ = clamped_target;
+                has_applied_phys_px_ = true;
+                direct_idle_ticks_ = 0u;
+                if (apply_cb_) {
+                    auto cb = apply_cb_;
+                    cb(clamped_target);
+                }
+                if (!direct_coalescing_active_) {
+                    return AnimationScheduler::TickResult::StopNoRender;
+                }
+                return AnimationScheduler::TickResult::ContinueAndRender;
+            }
+        }
+
+        if (++direct_idle_ticks_ >= 3u) {
+            direct_coalescing_active_ = false;
+            direct_idle_ticks_ = 0u;
+            anim_handle_ = kInvalidAnimationHandle;
+            if (has_pending) {
+                position_dip_ = clamped_target;
+                last_applied_dip_ = clamped_target;
+                last_applied_phys_px_ = static_cast<int64_t>(
+                    std::llround(static_cast<double>(clamped_target) * static_cast<double>(safe_scale)));
+                has_applied_phys_px_ = true;
+                if (apply_cb_) {
+                    auto cb = apply_cb_;
+                    cb(clamped_target);
+                }
+            }
+            if (on_settled_cb_) {
+                auto settled_cb = on_settled_cb_;
+                settled_cb();
+            }
+            return has_pending
+                ? AnimationScheduler::TickResult::StopAndRender
+                : AnimationScheduler::TickResult::StopNoRender;
+        }
+
+        return AnimationScheduler::TickResult::ContinueSkipRender;
+    }
+
     bool DriveToTarget(
         Widget* owner,
         WidgetHost* host,
@@ -658,6 +832,8 @@ private:
     uint32_t discrete_fast_streak_ = 0u;
     int8_t last_discrete_sign_ = 0;
     bool in_initial_step_ = false;
+    bool direct_coalescing_active_ = false;
+    uint8_t direct_idle_ticks_ = 0u;
     AnimationHandle anim_handle_ = kInvalidAnimationHandle;
     ApplyOffsetCallback apply_cb_;
     SettledCallback on_settled_cb_;

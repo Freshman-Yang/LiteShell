@@ -475,7 +475,14 @@ void InlineEditBox::RefreshAutoHeight() {
     const float max_h = (std::max)(min_h, auto_max_height_dip_);
     const float clamped_h = std::clamp(raw_h, min_h, max_h);
     if (std::abs(bounds_dip_.Height() - clamped_h) >= 0.5f) {
+        const RectF old_bounds = bounds_dip_;
+        if (auto* parent = GetParent()) {
+            parent->InvalidateLocalRect(old_bounds.Inflate(4.0f, 4.0f));
+        } else {
+            Invalidate();
+        }
         SetBounds(RectF::FromXYWH(bounds_dip_.left, bounds_dip_.top, bounds_dip_.Width(), clamped_h));
+        Invalidate();
     }
 }
 
@@ -986,6 +993,10 @@ void InlineEditBox::OnPaint(const PaintContext& ctx) {
     if (!ctx.IsValid()) {
         return;
     }
+    if (!ctx.clip_rect_dip.IsEmpty() &&
+        !GetWindowBounds().Inflate(2.0f, 2.0f).Intersects(ctx.clip_rect_dip)) {
+        return;
+    }
 
     const RectF local_rc = GetLocalBounds();
     if (local_rc.IsEmpty()) {
@@ -1123,7 +1134,8 @@ void InlineEditBox::OnPaint(const PaintContext& ctx) {
 
     EnsureCaretVisible(ctx.brushes);
 
-    // Pixel-snapped hardware scissor clip (avoids D2D intermediate AA clip mask + Adreno 65 MB slab)
+    // Pixel-snapped hardware scissor clip (keeps D2D on RSSetScissorRects and avoids
+    // CPU Private Commit retention from repeated fractional-pixel PER_PRIMITIVE clips; Design.md §4.2)
     {
         const float scale = (ctx.scale_factor > 0.1f) ? ctx.scale_factor : 1.0f;
         D2D1_MATRIX_3X2_F clip_xf{};
