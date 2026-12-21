@@ -158,7 +158,6 @@ private:
     bool m_isScrollbarHovered = false;
     bool m_isDraggingScrollbar = false;
     float m_scrollbarGrabOffsetPx = 0.0f;
-    float m_scrollbarDragStartOffsetDip = 0.0f;
     bool m_isTrackingMouse = false;
     bool m_isShowing = false;
     bool m_isHiding = false;

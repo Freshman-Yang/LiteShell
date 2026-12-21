@@ -237,25 +237,6 @@ void ScrollBarControl::OnMouseMove(MouseEvent& event) {
 
     const RectF local_rc = GetLocalBounds();
     const bool is_vert = (orientation_ == ScrollOrientation::Vertical);
-
-    // 150 DIP anti-drop horizontal/perpendicular drag tolerance.
-    // While within 150 DIP of the scrollbar bounds on the cross axis, thumb tracks smoothly;
-    // if cursor strays further than 150 DIP away, revert to drag_start_scroll_offset_dip_ without losing capture.
-    const float cross_pos = is_vert ? event.local_pos_dip.x : event.local_pos_dip.y;
-    const float cross_size = is_vert ? local_rc.Width() : local_rc.Height();
-    float cross_deviation = 0.0f;
-    if (cross_pos < 0.0f) {
-        cross_deviation = -cross_pos;
-    } else if (cross_pos > cross_size) {
-        cross_deviation = cross_pos - cross_size;
-    }
-
-    if (cross_deviation > kDragToleranceDip) {
-        NotifyScrollChanged(drag_start_scroll_offset_dip_);
-        event.handled = true;
-        return;
-    }
-
     const RectF thumb_rc = ComputeThumbLocalRect();
     const float thumb_len = is_vert ? thumb_rc.Height() : thumb_rc.Width();
     const float usable_track = (std::max)(

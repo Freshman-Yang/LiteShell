@@ -27,7 +27,6 @@ struct ScrollbarStyle {
     inline static constexpr float kMinThumbLengthDip = 24.0f;
     inline static constexpr float kHitTrackWidthDip = 12.0f;
     inline static constexpr float kFlyoutRightInsetDip = 2.5f;
-    inline static constexpr float kDragToleranceDip = 150.0f;
 
     [[nodiscard]] static constexpr float ResolveThicknessDip(ScrollbarVisualState state) noexcept {
         switch (state) {
@@ -70,13 +69,11 @@ struct InlineVerticalScrollbar {
     bool hovered = false;
     bool dragging = false;
     float drag_grab_offset_dip = 0.0f;
-    float drag_start_scroll_dip = 0.0f;
 
     void Reset() noexcept {
         hovered = false;
         dragging = false;
         drag_grab_offset_dip = 0.0f;
-        drag_start_scroll_dip = 0.0f;
     }
 
     [[nodiscard]] ScrollbarVisualState GetVisualState() const noexcept {
@@ -162,7 +159,6 @@ struct InlineVerticalScrollbar {
             track_rc, content_height_dip, viewport_height_dip, in_out_scroll_dip, min_thumb_dip);
         dragging = true;
         hovered = true;
-        drag_start_scroll_dip = in_out_scroll_dip;
         if (local_pt.y >= thumb_rc.top && local_pt.y <= thumb_rc.bottom) {
             drag_grab_offset_dip = local_pt.y - thumb_rc.top;
         } else {
@@ -196,22 +192,12 @@ struct InlineVerticalScrollbar {
         if (max_scroll <= 0.5f || track_rc.IsEmpty()) {
             return true;
         }
-        float cross_dev = 0.0f;
-        if (local_pt.x < track_rc.left) {
-            cross_dev = track_rc.left - local_pt.x;
-        } else if (local_pt.x > track_rc.right) {
-            cross_dev = local_pt.x - track_rc.right;
-        }
-
-        float next_scroll = drag_start_scroll_dip;
-        if (cross_dev <= ScrollbarStyle::kDragToleranceDip) {
-            const float thumb_h = ComputeThumbHeight(
-                track_rc.Height(), content_height_dip, viewport_height_dip, min_thumb_dip);
-            const float travel = (std::max)(1.0f, track_rc.Height() - thumb_h);
-            const float rel_y = std::clamp(
-                local_pt.y - drag_grab_offset_dip - track_rc.top, 0.0f, travel);
-            next_scroll = std::clamp((rel_y / travel) * max_scroll, 0.0f, max_scroll);
-        }
+        const float thumb_h = ComputeThumbHeight(
+            track_rc.Height(), content_height_dip, viewport_height_dip, min_thumb_dip);
+        const float travel = (std::max)(1.0f, track_rc.Height() - thumb_h);
+        const float rel_y = std::clamp(
+            local_pt.y - drag_grab_offset_dip - track_rc.top, 0.0f, travel);
+        const float next_scroll = std::clamp((rel_y / travel) * max_scroll, 0.0f, max_scroll);
         if (std::abs(next_scroll - in_out_scroll_dip) > 0.05f) {
             in_out_scroll_dip = next_scroll;
             if (out_scroll_changed != nullptr) {
@@ -271,13 +257,11 @@ struct InlineHorizontalScrollbar {
     bool hovered = false;
     bool dragging = false;
     float drag_grab_offset_dip = 0.0f;
-    float drag_start_scroll_dip = 0.0f;
 
     void Reset() noexcept {
         hovered = false;
         dragging = false;
         drag_grab_offset_dip = 0.0f;
-        drag_start_scroll_dip = 0.0f;
     }
 
     [[nodiscard]] ScrollbarVisualState GetVisualState() const noexcept {
@@ -363,7 +347,6 @@ struct InlineHorizontalScrollbar {
             track_rc, content_width_dip, viewport_width_dip, in_out_scroll_dip, min_thumb_dip);
         dragging = true;
         hovered = true;
-        drag_start_scroll_dip = in_out_scroll_dip;
         if (local_pt.x >= thumb_rc.left && local_pt.x <= thumb_rc.right) {
             drag_grab_offset_dip = local_pt.x - thumb_rc.left;
         } else {
@@ -397,22 +380,12 @@ struct InlineHorizontalScrollbar {
         if (max_scroll <= 0.5f || track_rc.IsEmpty()) {
             return true;
         }
-        float cross_dev = 0.0f;
-        if (local_pt.y < track_rc.top) {
-            cross_dev = track_rc.top - local_pt.y;
-        } else if (local_pt.y > track_rc.bottom) {
-            cross_dev = local_pt.y - track_rc.bottom;
-        }
-
-        float next_scroll = drag_start_scroll_dip;
-        if (cross_dev <= ScrollbarStyle::kDragToleranceDip) {
-            const float thumb_w = ComputeThumbWidth(
-                track_rc.Width(), content_width_dip, viewport_width_dip, min_thumb_dip);
-            const float travel = (std::max)(1.0f, track_rc.Width() - thumb_w);
-            const float rel_x = std::clamp(
-                local_pt.x - drag_grab_offset_dip - track_rc.left, 0.0f, travel);
-            next_scroll = std::clamp((rel_x / travel) * max_scroll, 0.0f, max_scroll);
-        }
+        const float thumb_w = ComputeThumbWidth(
+            track_rc.Width(), content_width_dip, viewport_width_dip, min_thumb_dip);
+        const float travel = (std::max)(1.0f, track_rc.Width() - thumb_w);
+        const float rel_x = std::clamp(
+            local_pt.x - drag_grab_offset_dip - track_rc.left, 0.0f, travel);
+        const float next_scroll = std::clamp((rel_x / travel) * max_scroll, 0.0f, max_scroll);
         if (std::abs(next_scroll - in_out_scroll_dip) > 0.05f) {
             in_out_scroll_dip = next_scroll;
             if (out_scroll_changed != nullptr) {
@@ -469,7 +442,7 @@ struct InlineHorizontalScrollbar {
 
 // ============================================================================
 // 4.1.3 ScrollBarControl: 3 -> 5 -> 6 DIP Dynamic Modern Capsule ScrollBar
-// Supports 150 DIP anti-drop perpendicular drag tolerance & track jump.
+// Supports unrestricted main-axis thumb dragging & track jump.
 // ============================================================================
 
 class ScrollBarControl : public Widget {
@@ -482,7 +455,6 @@ public:
     inline static constexpr float kTrackSlotThicknessDip = 14.0f;
     inline static constexpr float kEdgeMarginDip = 4.0f;
     inline static constexpr float kMinThumbLengthDip = ScrollbarStyle::kMinThumbLengthDip;
-    inline static constexpr float kDragToleranceDip = ScrollbarStyle::kDragToleranceDip;
 
     explicit ScrollBarControl(ScrollOrientation orientation = ScrollOrientation::Vertical);
     ~ScrollBarControl() override = default;

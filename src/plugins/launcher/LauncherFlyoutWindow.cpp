@@ -2913,8 +2913,6 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
                     const float s = m_dpiScale;
                     const int totalCount = static_cast<int>(m_results.size());
                     const float maxScrollDip = GetMaxScrollOffsetDip();
-                    const float trackLeft = (m_windowWidthDip - ui::ScrollbarStyle::kHitTrackWidthDip) * s;
-                    const float trackRight = m_windowWidthDip * s;
                     const float trackTop = 89.0f * s;
                     const float trackHeight = (m_maxVisibleItems * kItemStepDip - 8.0f) * s;
                     const float minThumb = (std::min)(ui::ScrollbarStyle::kMinThumbLengthDip * s, trackHeight);
@@ -2924,21 +2922,11 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
                         trackHeight);
                     const float travel = (std::max)(1.0f, trackHeight - thumbHeight);
 
-                    float crossDev = 0.0f;
-                    if (pt.x < trackLeft) {
-                        crossDev = trackLeft - static_cast<float>(pt.x);
-                    } else if (pt.x > trackRight) {
-                        crossDev = static_cast<float>(pt.x) - trackRight;
-                    }
-
-                    float nextOffsetDip = m_scrollbarDragStartOffsetDip;
-                    if (crossDev <= ui::ScrollbarStyle::kDragToleranceDip * s) {
-                        const float relY = std::clamp(
-                            static_cast<float>(pt.y) - m_scrollbarGrabOffsetPx - trackTop,
-                            0.0f,
-                            travel);
-                        nextOffsetDip = std::clamp((relY / travel) * maxScrollDip, 0.0f, maxScrollDip);
-                    }
+                    const float relY = std::clamp(
+                        static_cast<float>(pt.y) - m_scrollbarGrabOffsetPx - trackTop,
+                        0.0f,
+                        travel);
+                    const float nextOffsetDip = std::clamp((relY / travel) * maxScrollDip, 0.0f, maxScrollDip);
                     if (std::abs(nextOffsetDip - m_scrollOffsetDip) > 0.05f) {
                         SetScrollOffsetDipImmediate(nextOffsetDip, true);
                         ::InvalidateRect(m_hwnd, nullptr, FALSE);
@@ -3029,7 +3017,6 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
                 m_isDraggingScrollbar = true;
                 m_isScrollbarHovered = true;
                 m_hoveredIndex = -1;
-                m_scrollbarDragStartOffsetDip = m_scrollOffsetDip;
 
                 if (pt.y >= thumbTop && pt.y <= thumbTop + thumbHeight) {
                     m_scrollbarGrabOffsetPx = static_cast<float>(pt.y) - thumbTop;
