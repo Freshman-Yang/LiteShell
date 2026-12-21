@@ -40,6 +40,18 @@ add_library(LiteShell.Module.Flyouts STATIC
     OpenWithDialogWindow.cpp
     SettingsDialogWindow.h
     SettingsDialogWindow.cpp
+    settings/SettingsDialogInternal.h
+    settings/SettingsRootWidget.cpp
+    settings/SettingsTabPersonalization.cpp
+    settings/SettingsTabTaskbar.cpp
+    settings/SettingsTabDisplay.cpp
+    settings/SettingsTabDevices.cpp
+    settings/SettingsTabNetwork.cpp
+    settings/SettingsTabTimeLanguage.cpp
+    settings/SettingsTabSecurity.cpp
+    settings/SettingsTabWindowsUpdate.cpp
+    settings/SettingsTabAbout.cpp
+    settings/SettingsTabLiteShell.cpp
     DiagnosticBundleExporter.h
     DiagnosticBundleExporter.cpp
     UpdateService.h
