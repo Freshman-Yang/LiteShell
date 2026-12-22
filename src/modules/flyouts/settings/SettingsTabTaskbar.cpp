@@ -208,29 +208,37 @@ void SettingsDialogWindow::SettingsRootWidget::BuildTaskbarAndPanelsTab(const co
 
         {
             SettingRow r{};
-            r.kind = RowKind::Toggle;
-            r.row_clickable = true;
-            r.row_expanded = dnd_rules_expanded_;
-            r.on_row_click = [this]() {
-                dnd_rules_expanded_ = !dnd_rules_expanded_;
-                RebuildRows();
-            };
+            r.kind = RowKind::Disclosure;
             r.title = std::wstring(TrZhEn(L"勿扰模式", L"Do not disturb"));
             r.subtitle = std::wstring(TrZhEn(
                 L"静音并隐藏弹窗，通知仅收纳到通知中心",
                 L"Silence banners and sounds; keep notifications in Notification Center"));
             r.height_dip = kCardRowTallHeightDip;
-            r.toggle_on = owner_ ? owner_->GetEffectiveDoNotDisturb()
-                                 : app_cfg.flyouts.notification_do_not_disturb;
-            r.on_toggle = [this](bool on) {
-                if (!owner_) return;
-                owner_->SetEffectiveDoNotDisturb(on);
+            r.toggle_on = dnd_rules_expanded_;
+            r.on_toggle = [this](bool next) {
+                dnd_rules_expanded_ = next;
                 RebuildRows();
             };
             rows_.push_back(std::move(r));
         }
 
         if (dnd_rules_expanded_) {
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"开启勿扰模式", L"Turn on do not disturb"));
+                r.height_dip = kCardRowCompactHeightDip;
+                r.toggle_on = owner_ ? owner_->GetEffectiveDoNotDisturb()
+                                     : app_cfg.flyouts.notification_do_not_disturb;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_) return;
+                    owner_->SetEffectiveDoNotDisturb(on);
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
             {
                 SettingRow r{};
                 r.kind = RowKind::Toggle;
@@ -422,6 +430,12 @@ void SettingsDialogWindow::SettingsRootWidget::BuildTaskbarAndPanelsTab(const co
         {
             SettingRow r{};
             r.kind = RowKind::Toggle;
+            r.row_clickable = true;
+            r.row_expanded = context_menu_ext_expanded_;
+            r.on_row_click = [this]() {
+                context_menu_ext_expanded_ = !context_menu_ext_expanded_;
+                RebuildRows();
+            };
             r.title = std::wstring(TrZhEn(L"启用第三方右键扩展", L"Enable third-party context menu items"));
             r.subtitle = std::wstring(TrZhEn(
                 L"显示其他软件注册的右键菜单项（如压缩、终端、编辑器等）",
@@ -438,7 +452,7 @@ void SettingsDialogWindow::SettingsRootWidget::BuildTaskbarAndPanelsTab(const co
             rows_.push_back(std::move(r));
         }
 
-        if (app_cfg.file_manager.enable_third_party_context_menu) {
+        if (context_menu_ext_expanded_) {
             const auto extensions =
                 shell_view::ShellContextExtensionManager::Instance().GetCatalogSnapshot(false);
             if (extensions.empty()) {

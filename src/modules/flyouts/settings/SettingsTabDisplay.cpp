@@ -1069,6 +1069,12 @@ void SettingsDialogWindow::SettingsRootWidget::BuildStorageSection() {
     {
         SettingRow r{};
         r.kind = RowKind::Toggle;
+        r.row_clickable = true;
+        r.row_expanded = storage_sense_expanded_;
+        r.on_row_click = [this]() {
+            storage_sense_expanded_ = !storage_sense_expanded_;
+            RebuildRows();
+        };
         r.title = std::wstring(TrZhEn(L"存储感知", L"Storage Sense"));
         r.toggle_on = sense.enabled;
         r.height_dip = kCardRowCompactHeightDip;
@@ -1085,7 +1091,7 @@ void SettingsDialogWindow::SettingsRootWidget::BuildStorageSection() {
         };
         rows_.push_back(std::move(r));
 
-        if (sense.enabled) {
+        if (storage_sense_expanded_) {
             auto format_cadence = [](uint32_t c) -> std::wstring {
                 switch (c) {
                     case 1:  return std::wstring(TrZhEn(L"每天", L"Every day"));

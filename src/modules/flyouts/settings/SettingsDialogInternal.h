@@ -794,6 +794,14 @@ private:
     bool input_wubi_expanded_ = false;
     bool update_notes_expanded_ = false;
     bool dnd_rules_expanded_ = false;
+    bool context_menu_ext_expanded_ = false;
+    bool storage_sense_expanded_ = false;
+    bool desktop_icons_expanded_ = false;
+    bool launcher_roots_expanded_ = false;
+    bool clipboard_component_expanded_ = false;
+    bool snip_component_expanded_ = false;
+    bool recording_component_expanded_ = false;
+    bool ocr_component_expanded_ = false;
     std::array<bool, 3> privacy_cap_expanded_{false, false, false};
     // In-app Fluent Color Picker modal state
     float picker_h_ = 206.0f;

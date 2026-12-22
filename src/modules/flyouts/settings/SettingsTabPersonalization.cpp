@@ -232,6 +232,82 @@ void SettingsDialogWindow::SettingsRootWidget::BuildPersonalizationTab(
         rows_.push_back(std::move(r));
     }
 
+    // 7. Desktop icons (collapsible disclosure merged into Theme & appearance)
+    {
+        SettingRow r{};
+        r.kind = RowKind::Disclosure;
+        r.title = std::wstring(TrZhEn(L"桌面图标", L"Desktop icons"));
+        r.height_dip = kCardRowCompactHeightDip;
+        r.toggle_on = desktop_icons_expanded_;
+        r.on_toggle = [this](bool next_val) {
+            desktop_icons_expanded_ = next_val;
+            RebuildRows();
+        };
+        rows_.push_back(std::move(r));
+    }
+
+    if (desktop_icons_expanded_) {
+        auto add_desktop_icon_toggle = [&](std::wstring label, bool current_val, auto mutator) {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.is_child_row = true;
+            r.title = std::move(label);
+            r.height_dip = kCardRowCompactHeightDip;
+            r.toggle_on = current_val;
+            r.on_toggle = [this, mutator](bool on) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto cfg = owner_->ctx_.configCenter->GetConfig();
+                mutator(cfg.desktop, on);
+                (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+            };
+            rows_.push_back(std::move(r));
+        };
+
+        add_desktop_icon_toggle(
+            std::wstring(Tr(StringId::DesktopThisPc)),
+            app_cfg.desktop.show_this_pc,
+            [](core::DesktopConfig& d, bool v) { d.show_this_pc = v; });
+
+        add_desktop_icon_toggle(
+            std::wstring(Tr(StringId::DesktopRecycleBin)),
+            app_cfg.desktop.show_recycle_bin,
+            [](core::DesktopConfig& d, bool v) { d.show_recycle_bin = v; });
+
+        add_desktop_icon_toggle(
+            std::wstring(Tr(StringId::DesktopControlPanel)),
+            app_cfg.desktop.show_control_panel,
+            [](core::DesktopConfig& d, bool v) { d.show_control_panel = v; });
+
+        add_desktop_icon_toggle(
+            std::wstring(Tr(StringId::DesktopUserFolder)),
+            app_cfg.desktop.show_user_folder,
+            [](core::DesktopConfig& d, bool v) { d.show_user_folder = v; });
+
+        add_desktop_icon_toggle(
+            std::wstring(Tr(StringId::DesktopNetwork)),
+            app_cfg.desktop.show_network,
+            [](core::DesktopConfig& d, bool v) { d.show_network = v; });
+
+        {
+            SettingRow r{};
+            r.kind = RowKind::Toggle;
+            r.is_child_row = true;
+            r.title = std::wstring(TrZhEn(L"快捷方式角标", L"Shortcut arrow overlay"));
+            r.subtitle = std::wstring(TrZhEn(
+                L"显示桌面快捷方式左下角的小箭头",
+                L"Show the small arrow badge on desktop shortcuts"));
+            r.height_dip = kCardRowTallHeightDip;
+            r.toggle_on = theme_cfg.wallpaper.show_shortcut_arrow;
+            r.on_toggle = [this](bool on) {
+                if (!owner_ || !owner_->ctx_.configCenter) return;
+                auto th = owner_->ctx_.configCenter->GetThemeConfig();
+                th.wallpaper.show_shortcut_arrow = on;
+                (void)owner_->ctx_.configCenter->SaveThemeConfig(th, true);
+            };
+            rows_.push_back(std::move(r));
+        }
+    }
+
     // Group 2: Desktop background
     AddSectionHeader(std::wstring(TrZhEn(L"桌面背景", L"Desktop background")));
 
@@ -580,67 +656,6 @@ void SettingsDialogWindow::SettingsRootWidget::BuildPersonalizationTab(
             };
             rows_.push_back(std::move(r));
         }
-    }
-
-    // Group 3: Desktop icons
-    AddSectionHeader(std::wstring(TrZhEn(L"桌面图标", L"Desktop icons")));
-
-    auto add_desktop_icon_toggle = [&](std::wstring label, bool current_val, auto mutator) {
-        SettingRow r{};
-        r.kind = RowKind::Toggle;
-        r.title = std::move(label);
-        r.height_dip = kCardRowCompactHeightDip;
-        r.toggle_on = current_val;
-        r.on_toggle = [this, mutator](bool on) {
-            if (!owner_ || !owner_->ctx_.configCenter) return;
-            auto cfg = owner_->ctx_.configCenter->GetConfig();
-            mutator(cfg.desktop, on);
-            (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
-        };
-        rows_.push_back(std::move(r));
-    };
-
-    add_desktop_icon_toggle(
-        std::wstring(Tr(StringId::DesktopThisPc)),
-        app_cfg.desktop.show_this_pc,
-        [](core::DesktopConfig& d, bool v) { d.show_this_pc = v; });
-
-    add_desktop_icon_toggle(
-        std::wstring(Tr(StringId::DesktopRecycleBin)),
-        app_cfg.desktop.show_recycle_bin,
-        [](core::DesktopConfig& d, bool v) { d.show_recycle_bin = v; });
-
-    add_desktop_icon_toggle(
-        std::wstring(Tr(StringId::DesktopControlPanel)),
-        app_cfg.desktop.show_control_panel,
-        [](core::DesktopConfig& d, bool v) { d.show_control_panel = v; });
-
-    add_desktop_icon_toggle(
-        std::wstring(Tr(StringId::DesktopUserFolder)),
-        app_cfg.desktop.show_user_folder,
-        [](core::DesktopConfig& d, bool v) { d.show_user_folder = v; });
-
-    add_desktop_icon_toggle(
-        std::wstring(Tr(StringId::DesktopNetwork)),
-        app_cfg.desktop.show_network,
-        [](core::DesktopConfig& d, bool v) { d.show_network = v; });
-
-    {
-        SettingRow r{};
-        r.kind = RowKind::Toggle;
-        r.title = std::wstring(TrZhEn(L"快捷方式角标", L"Shortcut arrow overlay"));
-        r.subtitle = std::wstring(TrZhEn(
-            L"显示桌面快捷方式左下角的小箭头",
-            L"Show the small arrow badge on desktop shortcuts"));
-        r.height_dip = kCardRowTallHeightDip;
-        r.toggle_on = theme_cfg.wallpaper.show_shortcut_arrow;
-        r.on_toggle = [this](bool on) {
-            if (!owner_ || !owner_->ctx_.configCenter) return;
-            auto th = owner_->ctx_.configCenter->GetThemeConfig();
-            th.wallpaper.show_shortcut_arrow = on;
-            (void)owner_->ctx_.configCenter->SaveThemeConfig(th, true);
-        };
-        rows_.push_back(std::move(r));
     }
 }
 

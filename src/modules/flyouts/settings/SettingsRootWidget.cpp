@@ -1075,8 +1075,21 @@ std::wstring SettingsDialogWindow::SettingsRootWidget::GetTooltipTextAt(PointF l
         } else if (row.kind == RowKind::Toggle) {
             right_ctrl_left = row.toggle_rect_dip.left - 12.0f;
             for (const auto& btn : row.buttons) {
-                if (!btn.hidden) {
-                    right_ctrl_left = (std::min)(right_ctrl_left, btn.hit_rect_dip.left - 10.0f);
+                if (btn.hidden) {
+                    continue;
+                }
+                right_ctrl_left = (std::min)(right_ctrl_left, btn.hit_rect_dip.left - 10.0f);
+                if ((!btn.label.empty() || !btn.tooltip.empty()) && btn.hit_rect_dip.Contains(content_pt)) {
+                    if (!btn.tooltip.empty()) {
+                        return btn.tooltip;
+                    }
+                    const float avail_w =
+                        ComputeInlineButtonTextAvailWidthDip(btn, btn.hit_rect_dip.Width());
+                    if (IsTextTruncatedDip(
+                            btn.label, core::TextFormatRole::Caption, avail_w, btn.hit_rect_dip.Height())) {
+                        return btn.label;
+                    }
+                    return {};
                 }
             }
         } else if (row.kind == RowKind::Disclosure) {
