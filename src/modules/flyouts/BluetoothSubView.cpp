@@ -1335,7 +1335,7 @@ float BluetoothSubView::GetTotalListContentHeight() const noexcept {
         return total;
     }
 
-    if (snapshot_.devices.empty()) {
+    if (!snapshot_.supported || !snapshot_.enabled || snapshot_.devices.empty()) {
         return 0.0f;
     }
     float total = 0.0f;

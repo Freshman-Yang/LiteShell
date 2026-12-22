@@ -4741,13 +4741,41 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
             AbortActivePairingInternal(false);
             battery_cache_.clear();
             gatt_battery_attempt_.clear();
+
+            std::vector<BluetoothDeviceEntry> paired_devices;
+            if (supported) {
+                std::vector<ParsedAepRecord> raw_aeps;
+                const auto paired_infos = QueryPairedAepInfos();
+                raw_aeps.reserve(paired_infos.size());
+                for (const DeviceInformation& di : paired_infos) {
+                    if (auto parsed = ParseDeviceInformationAep(di)) {
+                        parsed->is_connected = false;
+                        raw_aeps.push_back(std::move(*parsed));
+                    }
+                }
+                paired_devices = BuildMergedDeviceList(
+                    raw_aeps,
+                    {},
+                    /*include_unpaired=*/false,
+                    /*allow_battery_io=*/false,
+                    /*force_battery_refresh=*/false);
+                for (auto& dev : paired_devices) {
+                    dev.is_connected = false;
+                    dev.audio_profiles = BluetoothAudioProfileFlags::None;
+                    dev.battery_percent.reset();
+                    dev.batteries.clear();
+                }
+            }
+
             MutateAndPublish(
                 [&](BluetoothSnapshot& s) {
                     has_completed_full_probe_ = true;
+                    const bool dev_changed = !DeviceListsEqual(s.devices, paired_devices);
                     const bool changed =
+                        dev_changed ||
                         s.supported != supported || s.enabled != false || s.scanning != false ||
                         s.discoverable != false || s.local_adapter_name != cached_local_adapter_name_ ||
-                        s.connected != false || !s.devices.empty() || s.pairing_prompt.IsActive();
+                        s.connected != false || s.pairing_prompt.IsActive();
                     s.supported = supported;
                     s.enabled = false;
                     s.scanning = false;
@@ -4762,7 +4790,7 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
                     s.primary_connected_audio_profiles = BluetoothAudioProfileFlags::None;
                     s.primary_connected_batteries.clear();
                     s.pairing_prompt = {};
-                    s.devices.clear();
+                    s.devices = std::move(paired_devices);
                     return changed;
                 },
                 force_publish);
@@ -5175,6 +5203,12 @@ struct BluetoothService::Impl : public std::enable_shared_from_this<Impl> {
         bool connect,
         bool auto_after_pair = false) noexcept {
         if (device_id.empty() || HasActivePairing() || IsDeviceActionBusy()) {
+            return;
+        }
+        bool supported = false;
+        bool enabled = false;
+        QueryRadioPowerState(supported, enabled);
+        if (!enabled) {
             return;
         }
 

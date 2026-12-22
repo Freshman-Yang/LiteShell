@@ -869,11 +869,9 @@ void SettingsDialogWindow::SettingsRootWidget::BuildBluetoothSection() {
         rows_.push_back(std::move(r));
     }
 
-    if (!bt.enabled) {
-        return;
-    }
-
     // 2. Paired devices (connected first)
+    // Keep paired devices visible even when Bluetooth radio is turned off,
+    // matching Windows 11 Settings so users can still inspect or remove them.
     std::vector<const os::BluetoothDeviceEntry*> paired_devices;
     paired_devices.reserve(bt.devices.size());
     for (const auto& dev : bt.devices) {
@@ -1035,7 +1033,7 @@ void SettingsDialogWindow::SettingsRootWidget::BuildBluetoothSection() {
             conn_btn.label = dev.is_connected
                 ? std::wstring(TrZhEn(L"断开", L"Disconnect"))
                 : std::wstring(TrZhEn(L"连接", L"Connect"));
-            conn_btn.enabled = !is_busy;
+            conn_btn.enabled = bt.enabled && !is_busy;
             const std::wstring dev_id = dev.id;
             const bool currently_connected = dev.is_connected;
             conn_btn.on_click = [this, dev_id, currently_connected](const RectI&) {
