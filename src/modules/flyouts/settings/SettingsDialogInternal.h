@@ -793,6 +793,7 @@ private:
     bool input_pinyin_expanded_ = false;
     bool input_wubi_expanded_ = false;
     bool update_notes_expanded_ = false;
+    bool dnd_rules_expanded_ = false;
     std::array<bool, 3> privacy_cap_expanded_{false, false, false};
     // In-app Fluent Color Picker modal state
     float picker_h_ = 206.0f;

@@ -384,6 +384,7 @@ public:
         show_notif_sub_.Reset();
         dismiss_notif_sub_.Reset();
         topology_changed_sub_.Reset();
+        monitor_occlusion_sub_.Reset();
         workarea_changed_sub_.Reset();
         theme_changed_sub_.Reset();
         system_status_sub_.Reset();
@@ -592,9 +593,12 @@ private:
             });
 
         topology_changed_sub_ = ctx_.eventBus->SubscribeScoped<DisplayTopologyChangedEvent>(
-            [this](const DisplayTopologyChangedEvent&) {
+            [this](const DisplayTopologyChangedEvent& ev) {
                 if (ctx_.brightnessService != nullptr && ctx_.brightnessService->IsRunning()) {
                     ctx_.brightnessService->OnDisplayChange();
+                }
+                if (notification_center_window_) {
+                    notification_center_window_->OnDisplayTopologyChanged(ev.monitors);
                 }
                 if (calendar_window_) {
                     calendar_window_->RepositionOnActiveMonitor();
@@ -617,6 +621,13 @@ private:
                 }
                 if (settings_window_) {
                     settings_window_->OnDisplayTopologyChanged();
+                }
+            });
+
+        monitor_occlusion_sub_ = ctx_.eventBus->SubscribeScoped<MonitorOcclusionChangedEvent>(
+            [this](const MonitorOcclusionChangedEvent& ev) {
+                if (notification_center_window_) {
+                    notification_center_window_->OnMonitorOcclusionChanged(ev.monitor, ev.state);
                 }
             });
 
@@ -1268,6 +1279,7 @@ private:
     EventBus::ScopedSubscription show_notif_sub_;
     EventBus::ScopedSubscription dismiss_notif_sub_;
     EventBus::ScopedSubscription topology_changed_sub_;
+    EventBus::ScopedSubscription monitor_occlusion_sub_;
     EventBus::ScopedSubscription workarea_changed_sub_;
     EventBus::ScopedSubscription theme_changed_sub_;
     EventBus::ScopedSubscription system_status_sub_;

@@ -15,6 +15,8 @@
 
 #include <deque>
 #include <functional>
+#include <unordered_map>
+#include <vector>
 
 namespace liteshell::modules {
 
@@ -71,6 +73,9 @@ public:
     void SetDoNotDisturb(bool enabled);
     void SetDoNotDisturbScheduleEnabled(bool enabled);
     void ReevaluateDoNotDisturbSchedule();
+    void OnMonitorOcclusionChanged(HMONITOR monitor, OcclusionState state);
+    void OnDisplayTopologyChanged(const std::vector<MonitorDescriptor>& monitors);
+    void OnDisplayConfigChanged();
 
     void SetRequestCloseAllCallback(std::function<void()> cb) {
         request_close_all_cb_ = std::move(cb);
@@ -125,13 +130,25 @@ private:
     void RenderFrame();
 
     void ToggleDoNotDisturb();
-    void EvaluateDoNotDisturbSchedule(bool force_publish = false);
+    void EvaluateDoNotDisturbRules(bool force_publish = false);
+    void RefreshDuplicatingDisplayState() noexcept;
+    void SeedFullscreenOcclusionFromMonitors() noexcept;
+    [[nodiscard]] bool HasFullscreenMonitor() const noexcept;
+    void SyncDisplayConfigWnfSubscription() noexcept;
+    void UnsubscribeDisplayConfigWnf() noexcept;
     void UpdateScheduleTimer(uint32_t delay_ms) noexcept;
     void StopScheduleTimer() noexcept;
     static void CALLBACK OnScheduleTimerCallback(
         PTP_CALLBACK_INSTANCE instance,
         PVOID context,
         PTP_TIMER timer) noexcept;
+    static LONG NTAPI OnDisplayConfigWnfCallback(
+        uint64_t state_name,
+        uint32_t change_stamp,
+        void* type_id,
+        void* callback_context,
+        const void* buffer,
+        uint32_t length) noexcept;
     void MarkAllRead() noexcept;
     void PublishStateIfChanged(bool force = false);
     void ActivateItem(size_t index);
@@ -160,6 +177,7 @@ private:
     ShellHostContext ctx_{};
     SwapChainSurface surface_;
 
+    bool initialized_ = false;
     bool is_visible_ = false;
     bool hidden_for_insufficient_space_ = false;
     bool backdrop_active_ = false;
@@ -169,10 +187,20 @@ private:
     bool dnd_schedule_enabled_ = false;
     int32_t dnd_schedule_start_hour_ = 22;
     int32_t dnd_schedule_end_hour_ = 7;
-    std::optional<bool> last_schedule_in_window_;
+    bool dnd_when_duplicating_ = true;
+    bool dnd_when_fullscreen_ = true;
+    bool dnd_after_feature_update_ = true;
+    bool duplicating_display_active_ = false;
+    bool duplicating_suppressed_ = false;
+    bool fullscreen_suppressed_ = false;
+    bool post_feature_update_active_ = false;
+    bool post_update_suppressed_ = false;
     std::optional<int64_t> last_schedule_period_key_;
+    std::optional<bool> schedule_manual_override_;
+    std::unordered_map<HMONITOR, OcclusionState> monitor_occlusion_;
     std::shared_ptr<std::atomic<bool>> alive_token_{std::make_shared<std::atomic<bool>>(true)};
     PTP_TIMER schedule_timer_ = nullptr;
+    void* display_config_wnf_sub_ = nullptr;
     std::function<void(bool)> dnd_state_changed_cb_;
     bool has_published_state_ = false;
     bool last_published_dnd_ = false;

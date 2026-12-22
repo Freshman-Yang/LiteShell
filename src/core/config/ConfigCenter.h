@@ -98,6 +98,9 @@ struct FlyoutsConfig {
     bool notification_dnd_schedule_enabled{false};
     uint32_t notification_dnd_schedule_start_hour{22};
     uint32_t notification_dnd_schedule_end_hour{7};
+    bool notification_dnd_when_duplicating{true};
+    bool notification_dnd_when_fullscreen{true};
+    bool notification_dnd_after_feature_update{true};
     bool notification_show_unread_indicator{true};
     uint32_t notification_timeout_ms{5000};
     std::vector<std::string> notification_muted_apps;

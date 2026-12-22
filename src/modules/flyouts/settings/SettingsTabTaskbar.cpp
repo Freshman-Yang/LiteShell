@@ -209,6 +209,12 @@ void SettingsDialogWindow::SettingsRootWidget::BuildTaskbarAndPanelsTab(const co
         {
             SettingRow r{};
             r.kind = RowKind::Toggle;
+            r.row_clickable = true;
+            r.row_expanded = dnd_rules_expanded_;
+            r.on_row_click = [this]() {
+                dnd_rules_expanded_ = !dnd_rules_expanded_;
+                RebuildRows();
+            };
             r.title = std::wstring(TrZhEn(L"勿扰模式", L"Do not disturb"));
             r.subtitle = std::wstring(TrZhEn(
                 L"静音并隐藏弹窗，通知仅收纳到通知中心",
@@ -224,18 +230,19 @@ void SettingsDialogWindow::SettingsRootWidget::BuildTaskbarAndPanelsTab(const co
             rows_.push_back(std::move(r));
         }
 
-        {
-            SettingRow r{};
-            r.kind = RowKind::Toggle;
-            r.title = std::wstring(TrZhEn(L"定时勿扰", L"Schedule do not disturb"));
-            r.height_dip = kCardRowCompactHeightDip;
-            r.toggle_on = app_cfg.flyouts.notification_dnd_schedule_enabled;
-            r.on_toggle = [this](bool on) {
-                if (!owner_) return;
-                owner_->SetDoNotDisturbScheduleEnabled(on);
-                RebuildRows();
-            };
-            if (app_cfg.flyouts.notification_dnd_schedule_enabled) {
+        if (dnd_rules_expanded_) {
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"定时勿扰", L"Schedule do not disturb"));
+                r.height_dip = kCardRowCompactHeightDip;
+                r.toggle_on = app_cfg.flyouts.notification_dnd_schedule_enabled;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_) return;
+                    owner_->SetDoNotDisturbScheduleEnabled(on);
+                    RebuildRows();
+                };
                 const int32_t start_h = static_cast<int32_t>(
                     app_cfg.flyouts.notification_dnd_schedule_start_hour % 24u);
                 const int32_t end_h = static_cast<int32_t>(
@@ -252,8 +259,61 @@ void SettingsDialogWindow::SettingsRootWidget::BuildTaskbarAndPanelsTab(const co
                         SettingsDialogWindow::TimeRangePickerTarget::DndSchedule);
                 };
                 r.buttons.push_back(std::move(time_btn));
+                rows_.push_back(std::move(r));
             }
-            rows_.push_back(std::move(r));
+
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"投影屏幕时", L"When duplicating your display"));
+                r.height_dip = kCardRowCompactHeightDip;
+                r.toggle_on = app_cfg.flyouts.notification_dnd_when_duplicating;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.flyouts.notification_dnd_when_duplicating = on;
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(L"全屏应用时", L"When using full-screen apps"));
+                r.height_dip = kCardRowCompactHeightDip;
+                r.toggle_on = app_cfg.flyouts.notification_dnd_when_fullscreen;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.flyouts.notification_dnd_when_fullscreen = on;
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
+
+            {
+                SettingRow r{};
+                r.kind = RowKind::Toggle;
+                r.is_child_row = true;
+                r.title = std::wstring(TrZhEn(
+                    L"Windows 功能更新后的第一小时",
+                    L"First hour after a Windows feature update"));
+                r.height_dip = kCardRowCompactHeightDip;
+                r.toggle_on = app_cfg.flyouts.notification_dnd_after_feature_update;
+                r.on_toggle = [this](bool on) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.flyouts.notification_dnd_after_feature_update = on;
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                    RebuildRows();
+                };
+                rows_.push_back(std::move(r));
+            }
         }
 
         {

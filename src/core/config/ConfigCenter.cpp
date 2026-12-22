@@ -71,6 +71,9 @@ notification_do_not_disturb = false             # 勿扰模式：隐藏弹窗与
 notification_dnd_schedule_enabled = false       # 是否按设定时段自动开启勿扰模式
 notification_dnd_schedule_start_hour = 22       # 定时勿扰开始小时 (0..23)
 notification_dnd_schedule_end_hour = 7          # 定时勿扰结束小时 (0..23)
+notification_dnd_when_duplicating = true        # 投影屏幕（复制显示）时自动开启勿扰模式
+notification_dnd_when_fullscreen = true         # 在全屏模式下使用应用（含全屏游戏）时自动开启勿扰模式
+notification_dnd_after_feature_update = true    # Windows 功能更新后的第一小时自动开启勿扰模式
 notification_show_unread_indicator = true       # 有未读通知时在任务栏右上角显示圆点提示
 notification_timeout_ms = 5000                  # 弹窗通知默认自动消失毫秒数 (1500..30000)
 notification_muted_apps = []                    # 已屏蔽通知的应用标识 (AUMID 或进程名)
@@ -1946,6 +1949,21 @@ bool ConfigCenter::ParseConfigTomlFile(
                 cfg.flyouts.notification_dnd_schedule_end_hour =
                     (cfg.flyouts.notification_dnd_schedule_start_hour + 9u) % 24u;
             }
+            cfg.flyouts.notification_dnd_when_duplicating = ReadBoolField(
+                *fly,
+                "notification_dnd_when_duplicating",
+                cfg.flyouts.notification_dnd_when_duplicating,
+                issue);
+            cfg.flyouts.notification_dnd_when_fullscreen = ReadBoolField(
+                *fly,
+                "notification_dnd_when_fullscreen",
+                cfg.flyouts.notification_dnd_when_fullscreen,
+                issue);
+            cfg.flyouts.notification_dnd_after_feature_update = ReadBoolField(
+                *fly,
+                "notification_dnd_after_feature_update",
+                cfg.flyouts.notification_dnd_after_feature_update,
+                issue);
             cfg.flyouts.notification_show_unread_indicator = ReadBoolField(
                 *fly,
                 "notification_show_unread_indicator",
@@ -3339,6 +3357,9 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         "notification_dnd_schedule_enabled = {}\n"
         "notification_dnd_schedule_start_hour = {}\n"
         "notification_dnd_schedule_end_hour = {}\n"
+        "notification_dnd_when_duplicating = {}\n"
+        "notification_dnd_when_fullscreen = {}\n"
+        "notification_dnd_after_feature_update = {}\n"
         "notification_show_unread_indicator = {}\n"
         "notification_timeout_ms = {}\n"
         "notification_muted_apps = {}\n"
@@ -3422,6 +3443,9 @@ std::string ConfigCenter::SerializeAppConfigToToml(const AppConfig& cfg) {
         cfg.flyouts.notification_dnd_schedule_enabled,
         cfg.flyouts.notification_dnd_schedule_start_hour,
         cfg.flyouts.notification_dnd_schedule_end_hour,
+        cfg.flyouts.notification_dnd_when_duplicating,
+        cfg.flyouts.notification_dnd_when_fullscreen,
+        cfg.flyouts.notification_dnd_after_feature_update,
         cfg.flyouts.notification_show_unread_indicator,
         cfg.flyouts.notification_timeout_ms,
         muted_apps_str,

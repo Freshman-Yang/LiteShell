@@ -288,7 +288,7 @@ NightLightSubView::HitZone NightLightSubView::HitTestLocal(PointF local_pt) cons
             return static_cast<HitZone>(static_cast<uint8_t>(HitZone::Preset0) + i);
         }
     }
-    if (snapshot_.schedule_enabled && GetScheduleTimeButtonRectLocal().Contains(local_pt)) {
+    if (GetScheduleTimeButtonRectLocal().Contains(local_pt)) {
         return HitZone::ScheduleTimeButton;
     }
     if (ExpandToggleHitRect(GetScheduleToggleSwitchRectLocal()).Contains(local_pt)) {
@@ -374,9 +374,7 @@ void NightLightSubView::CloseSchedulePicker() {
     picker_wheel_accum_ = 0.0f;
     hovered_zone_ = HitZone::None;
     pressed_zone_ = HitZone::None;
-    if (snapshot_.schedule_enabled) {
-        kb_focus_zone_ = HitZone::ScheduleTimeButton;
-    }
+    kb_focus_zone_ = HitZone::ScheduleTimeButton;
     if (IsEffectivelyVisible()) {
         RequestFocus(preserve_kb);
     }
@@ -654,10 +652,9 @@ void NightLightSubView::OnPaint(const PaintContext& ctx) {
             ctx.dc, ctx.brushes, sched_sw_rc.Inflate(3.0f, 3.0f), sched_sw_rc.Height() * 0.5f + 3.0f, op);
     }
 
-    float sched_text_right = sched_sw_rc.left - 10.0f;
-    if (snapshot_.schedule_enabled) {
-        const RectF time_btn_rc = GetScheduleTimeButtonRectLocal();
-        sched_text_right = time_btn_rc.left - 8.0f;
+    const RectF time_btn_rc = GetScheduleTimeButtonRectLocal();
+    const float sched_text_right = time_btn_rc.left - 8.0f;
+    {
         const bool time_hov = !picker_open_ && (hovered_zone_ == HitZone::ScheduleTimeButton);
         const bool time_prs = !picker_open_ && (pressed_zone_ == HitZone::ScheduleTimeButton);
 
@@ -1211,9 +1208,6 @@ bool NightLightSubView::IsKbFocusRingVisible() const noexcept {
 }
 
 void NightLightSubView::EnsureValidKbFocus() noexcept {
-    if (kb_focus_zone_ == HitZone::ScheduleTimeButton && !snapshot_.schedule_enabled) {
-        kb_focus_zone_ = HitZone::ScheduleToggleSwitch;
-    }
     if (kb_focus_zone_ == HitZone::None ||
         static_cast<uint8_t>(kb_focus_zone_) >= static_cast<uint8_t>(HitZone::PickerBackdrop)) {
         kb_focus_zone_ = HitZone::HeaderToggleSwitch;
@@ -1339,7 +1333,7 @@ void NightLightSubView::OnKeyDown(KeyEvent& event) {
         stops.push_back({nullptr, HitZone::Preset0});
         stops.push_back({nullptr, HitZone::Preset1});
         stops.push_back({nullptr, HitZone::Preset2});
-        if (snapshot_.schedule_enabled) stops.push_back({nullptr, HitZone::ScheduleTimeButton});
+        stops.push_back({nullptr, HitZone::ScheduleTimeButton});
         stops.push_back({nullptr, HitZone::ScheduleToggleSwitch});
 
         const bool forward = !HasKeyModifier(event.modifiers, KeyModifiers::Shift);
@@ -1422,7 +1416,7 @@ void NightLightSubView::OnKeyDown(KeyEvent& event) {
                     if (slider_usable) strength_slider_->RequestFocus(true);
                     else FocusZone(HitZone::HeaderToggleSwitch, true);
                 } else if (event.virtual_key == VK_DOWN) {
-                    FocusZone(snapshot_.schedule_enabled ? HitZone::ScheduleTimeButton : HitZone::ScheduleToggleSwitch, true);
+                    FocusZone(HitZone::ScheduleTimeButton, true);
                 }
                 break;
             }
@@ -1434,7 +1428,7 @@ void NightLightSubView::OnKeyDown(KeyEvent& event) {
                 }
                 break;
             case HitZone::ScheduleToggleSwitch:
-                if (event.virtual_key == VK_LEFT && snapshot_.schedule_enabled) {
+                if (event.virtual_key == VK_LEFT) {
                     FocusZone(HitZone::ScheduleTimeButton, true);
                 } else if (event.virtual_key == VK_UP) {
                     FocusZone(HitZone::Preset2, true);
@@ -1463,9 +1457,7 @@ void NightLightSubView::OnKeyDown(KeyEvent& event) {
                 ApplyPreset(2);
                 break;
             case HitZone::ScheduleTimeButton:
-                if (snapshot_.schedule_enabled) {
-                    OpenSchedulePicker();
-                }
+                OpenSchedulePicker();
                 break;
             case HitZone::ScheduleToggleSwitch:
                 ToggleSchedule();

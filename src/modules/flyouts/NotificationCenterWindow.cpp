@@ -2,6 +2,7 @@
 #include "NotificationCenterWindow.h"
 #include "os/protocol/TrayProtocolParser.h"
 #include "os/services/NotificationListenerService.h"
+#include "os/services/SystemSettingsService.h"
 #include "os/system/FileSystemUtils.h"
 #include "common/I18n.h"
 #include "ui/LayoutEngine.h"
@@ -36,6 +37,57 @@ constexpr float kHeaderBtnHeightDip = 26.0f;
 constexpr float kScrollWheelStepDip = 48.0f;
 constexpr UINT_PTR kTooltipTimerId = 1;
 constexpr UINT kTooltipDelayMs = 350;
+
+// Kernel-published WNF_DX_DISPLAY_CONFIG_CHANGE_NOTIFICATION (same trigger used by
+// Windows 11 QuietHours.dll QuietMomentPresentation; fires without explorer.exe).
+constexpr uint64_t kWnfDxDisplayConfigChange = 0x41C61629A3BC5835ULL;
+constexpr uint64_t kFileTimeUnixEpochOffset = 116444736000000000ULL;
+constexpr uint64_t kFeatureUpdateQuietWindowSec = 3600ULL;
+constexpr uint64_t kFeatureUpdateQuietWindowMs = kFeatureUpdateQuietWindowSec * 1000ULL;
+
+using PfnDisplayWnfCallback = LONG(NTAPI*)(
+    uint64_t state_name,
+    uint32_t change_stamp,
+    void* type_id,
+    void* callback_context,
+    const void* buffer,
+    uint32_t length);
+
+using PfnRtlSubscribeWnfStateChangeNotification = LONG(NTAPI*)(
+    void** subscription,
+    uint64_t state_name,
+    uint32_t change_stamp,
+    PfnDisplayWnfCallback callback,
+    void* callback_context,
+    void* type_id,
+    uint32_t serialization_group,
+    uint32_t flags);
+
+using PfnRtlUnsubscribeWnfNotificationWaitForCompletion = LONG(NTAPI*)(void* subscription);
+
+struct DisplayWnfApi {
+    PfnRtlSubscribeWnfStateChangeNotification subscribe = nullptr;
+    PfnRtlUnsubscribeWnfNotificationWaitForCompletion unsubscribe = nullptr;
+};
+
+[[nodiscard]] const DisplayWnfApi& GetDisplayWnfApi() noexcept {
+    static const DisplayWnfApi api = []() noexcept {
+        DisplayWnfApi a{};
+        if (HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll")) {
+            a.subscribe = reinterpret_cast<PfnRtlSubscribeWnfStateChangeNotification>(
+                ::GetProcAddress(ntdll, "RtlSubscribeWnfStateChangeNotification"));
+            a.unsubscribe = reinterpret_cast<PfnRtlUnsubscribeWnfNotificationWaitForCompletion>(
+                ::GetProcAddress(ntdll, "RtlUnsubscribeWnfNotificationWaitForCompletion"));
+        }
+        return a;
+    }();
+    return api;
+}
+
+[[nodiscard]] bool IsFullscreenOcclusion(OcclusionState state) noexcept {
+    return state == OcclusionState::FullscreenExclusiveGame ||
+           state == OcclusionState::FullscreenRemoteOrVm;
+}
 
 [[nodiscard]] bool IsHourInDndWindow(int32_t hour, int32_t start_hour, int32_t end_hour) noexcept {
     if (start_hour == end_hour) {
@@ -106,6 +158,93 @@ constexpr UINT kTooltipDelayMs = 350;
     return uli.QuadPart;
 }
 
+// Checks whether Windows is within the first hour after a feature update (Post-OOBE):
+// 1) HKCU\...\Notifications\QuietHours\PostOOBETimer\FirstRunTime (Unix time_t seconds,
+//    maintained by WpnUserService / QuietHours.dll on first sign-in after update);
+// 2) HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\InstallTime (UTC FILETIME) or
+//    InstallDate (Unix seconds), updated by Windows Setup on every feature update.
+// Returns remaining quiet milliseconds (0 when outside the 1-hour window).
+[[nodiscard]] uint32_t ComputePostFeatureUpdateRemainingMs() noexcept {
+    const uint64_t now_ft = GetCurrentUtcFileTime();
+    const uint64_t now_unix = (now_ft >= kFileTimeUnixEpochOffset)
+        ? ((now_ft - kFileTimeUnixEpochOffset) / 10000000ULL)
+        : 0ULL;
+
+    uint32_t remaining_ms = 0;
+
+    // Source 1: WpnUserService PostOOBETimer\FirstRunTime (8-byte Unix time_t)
+    {
+        int64_t first_run_unix = 0;
+        DWORD cb = sizeof(first_run_unix);
+        if (::RegGetValueW(
+                HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\QuietHours\\PostOOBETimer",
+                L"FirstRunTime",
+                RRF_RT_REG_BINARY | RRF_RT_REG_QWORD,
+                nullptr,
+                &first_run_unix,
+                &cb) == ERROR_SUCCESS &&
+            cb == sizeof(first_run_unix) &&
+            first_run_unix > 0 &&
+            now_unix >= static_cast<uint64_t>(first_run_unix)) {
+            const uint64_t elapsed_sec = now_unix - static_cast<uint64_t>(first_run_unix);
+            if (elapsed_sec < kFeatureUpdateQuietWindowSec) {
+                const uint32_t rem = static_cast<uint32_t>(
+                    (kFeatureUpdateQuietWindowSec - elapsed_sec) * 1000ULL);
+                remaining_ms = (std::max)(remaining_ms, rem);
+            }
+        }
+    }
+
+    // Source 2: CurrentVersion\InstallTime (UTC FILETIME) -> fallback InstallDate (Unix seconds)
+    {
+        uint64_t install_ft = 0;
+        DWORD cb = sizeof(install_ft);
+        if (::RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                L"InstallTime",
+                RRF_RT_REG_QWORD,
+                nullptr,
+                &install_ft,
+                &cb) == ERROR_SUCCESS &&
+            cb == sizeof(install_ft) &&
+            install_ft > 0) {
+            if (now_ft >= install_ft) {
+                const uint64_t elapsed_ms = (now_ft - install_ft) / 10000ULL;
+                if (elapsed_ms < kFeatureUpdateQuietWindowMs) {
+                    const uint32_t rem = static_cast<uint32_t>(
+                        kFeatureUpdateQuietWindowMs - elapsed_ms);
+                    remaining_ms = (std::max)(remaining_ms, rem);
+                }
+            }
+        } else {
+            DWORD install_date = 0;
+            DWORD cb_date = sizeof(install_date);
+            if (::RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                    L"InstallDate",
+                    RRF_RT_REG_DWORD,
+                    nullptr,
+                    &install_date,
+                    &cb_date) == ERROR_SUCCESS &&
+                cb_date == sizeof(install_date) &&
+                install_date > 0 &&
+                now_unix >= static_cast<uint64_t>(install_date)) {
+                const uint64_t elapsed_sec = now_unix - static_cast<uint64_t>(install_date);
+                if (elapsed_sec < kFeatureUpdateQuietWindowSec) {
+                    const uint32_t rem = static_cast<uint32_t>(
+                        (kFeatureUpdateQuietWindowSec - elapsed_sec) * 1000ULL);
+                    remaining_ms = (std::max)(remaining_ms, rem);
+                }
+            }
+        }
+    }
+
+    return remaining_ms;
+}
+
 [[nodiscard]] bool SameAppIdentity(
     std::wstring_view a_id,
     std::wstring_view a_name,
@@ -162,6 +301,7 @@ NotificationCenterWindow::~NotificationCenterWindow() noexcept {
 
 bool NotificationCenterWindow::Initialize(const ShellHostContext& ctx) {
     ctx_ = ctx;
+    initialized_ = true;
     alive_token_ = std::make_shared<std::atomic<bool>>(true);
     if (schedule_timer_ == nullptr) {
         schedule_timer_ = ::CreateThreadpoolTimer(
@@ -172,7 +312,10 @@ bool NotificationCenterWindow::Initialize(const ShellHostContext& ctx) {
     if (ctx_.configCenter != nullptr) {
         ApplyConfig(ctx_.configCenter->GetConfig().flyouts);
     } else {
-        PublishStateIfChanged(true);
+        SyncDisplayConfigWnfSubscription();
+        RefreshDuplicatingDisplayState();
+        SeedFullscreenOcclusionFromMonitors();
+        EvaluateDoNotDisturbRules(true);
     }
     return true;
 }
@@ -194,6 +337,9 @@ void NotificationCenterWindow::MarkAllRead() noexcept {
 }
 
 void NotificationCenterWindow::PublishStateIfChanged(bool force) {
+    if (ctx_.eventBus == nullptr) {
+        return;
+    }
     const uint32_t unread = GetUnreadCount();
     const uint32_t total = static_cast<uint32_t>(items_.size());
     if (!force && has_published_state_ &&
@@ -206,24 +352,26 @@ void NotificationCenterWindow::PublishStateIfChanged(bool force) {
     last_published_dnd_ = do_not_disturb_;
     last_published_unread_ = unread;
     last_published_total_ = total;
-    if (ctx_.eventBus != nullptr) {
-        ctx_.eventBus->Publish(NotificationCenterStateChangedEvent{
-            do_not_disturb_,
-            unread,
-            total,
-        });
-    }
+    ctx_.eventBus->Publish(NotificationCenterStateChangedEvent{
+        do_not_disturb_,
+        unread,
+        total,
+    });
 }
 
 void NotificationCenterWindow::Shutdown() noexcept {
+    initialized_ = false;
+    has_published_state_ = false;
     if (alive_token_) {
         alive_token_->store(false, std::memory_order_release);
     }
+    UnsubscribeDisplayConfigWnf();
     StopScheduleTimer();
     if (schedule_timer_ != nullptr) {
         ::CloseThreadpoolTimer(schedule_timer_);
         schedule_timer_ = nullptr;
     }
+    monitor_occlusion_.clear();
     DismissTooltip();
     is_visible_ = false;
     tracking_mouse_leave_ = false;
@@ -252,18 +400,185 @@ void NotificationCenterWindow::ApplyConfig(const FlyoutsConfig& cfg) {
         (dnd_schedule_enabled_ != cfg.notification_dnd_schedule_enabled) ||
         (dnd_schedule_start_hour_ != next_start) ||
         (dnd_schedule_end_hour_ != next_end);
+    const bool dup_rule_changed = (dnd_when_duplicating_ != cfg.notification_dnd_when_duplicating);
+    const bool fs_rule_changed = (dnd_when_fullscreen_ != cfg.notification_dnd_when_fullscreen);
+    const bool update_rule_changed =
+        (dnd_after_feature_update_ != cfg.notification_dnd_after_feature_update);
 
     if (schedule_changed) {
-        last_schedule_in_window_.reset();
         last_schedule_period_key_.reset();
+        schedule_manual_override_.reset();
+    }
+    if (dup_rule_changed) {
+        duplicating_suppressed_ = false;
+    }
+    if (fs_rule_changed) {
+        fullscreen_suppressed_ = false;
+    }
+    if (update_rule_changed) {
+        post_update_suppressed_ = false;
     }
 
     manual_do_not_disturb_ = cfg.notification_do_not_disturb;
     dnd_schedule_enabled_ = cfg.notification_dnd_schedule_enabled;
     dnd_schedule_start_hour_ = next_start;
     dnd_schedule_end_hour_ = next_end;
+    dnd_when_duplicating_ = cfg.notification_dnd_when_duplicating;
+    dnd_when_fullscreen_ = cfg.notification_dnd_when_fullscreen;
+    dnd_after_feature_update_ = cfg.notification_dnd_after_feature_update;
 
-    EvaluateDoNotDisturbSchedule(!has_published_state_);
+    SyncDisplayConfigWnfSubscription();
+    if (!has_published_state_ || dup_rule_changed) {
+        RefreshDuplicatingDisplayState();
+    }
+    if (!has_published_state_ || (fs_rule_changed && dnd_when_fullscreen_)) {
+        SeedFullscreenOcclusionFromMonitors();
+    }
+
+    EvaluateDoNotDisturbRules(!has_published_state_);
+}
+
+void NotificationCenterWindow::RefreshDuplicatingDisplayState() noexcept {
+    if (!dnd_when_duplicating_) {
+        duplicating_display_active_ = false;
+        return;
+    }
+    duplicating_display_active_ =
+        (os::QueryDisplayTopologyMode() == os::DisplayTopologyMode::Clone);
+}
+
+void NotificationCenterWindow::SeedFullscreenOcclusionFromMonitors() noexcept {
+    if (ctx_.workAreaMgr == nullptr) {
+        return;
+    }
+    const auto& monitors = ctx_.workAreaMgr->GetMonitors();
+    for (const auto& mon : monitors) {
+        if (mon.handle == nullptr) {
+            continue;
+        }
+        if (monitor_occlusion_.find(mon.handle) == monitor_occlusion_.end()) {
+            const bool is_fs = os::WorkAreaManager::IsMonitorRunningFullscreenApp(mon.handle);
+            monitor_occlusion_[mon.handle] =
+                is_fs ? OcclusionState::FullscreenExclusiveGame : OcclusionState::Normal;
+        }
+    }
+}
+
+bool NotificationCenterWindow::HasFullscreenMonitor() const noexcept {
+    for (const auto& [mon, state] : monitor_occlusion_) {
+        (void)mon;
+        if (IsFullscreenOcclusion(state)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void NotificationCenterWindow::SyncDisplayConfigWnfSubscription() noexcept {
+    if (!dnd_when_duplicating_) {
+        UnsubscribeDisplayConfigWnf();
+        return;
+    }
+    if (display_config_wnf_sub_ != nullptr) {
+        return;
+    }
+    const DisplayWnfApi& wnf = GetDisplayWnfApi();
+    if (wnf.subscribe == nullptr || wnf.unsubscribe == nullptr) {
+        return;
+    }
+    const LONG st = wnf.subscribe(
+        &display_config_wnf_sub_,
+        kWnfDxDisplayConfigChange,
+        0,
+        &NotificationCenterWindow::OnDisplayConfigWnfCallback,
+        this,
+        nullptr,
+        0,
+        0);
+    if (st < 0) {
+        display_config_wnf_sub_ = nullptr;
+    }
+}
+
+void NotificationCenterWindow::UnsubscribeDisplayConfigWnf() noexcept {
+    if (display_config_wnf_sub_ == nullptr) {
+        return;
+    }
+    const DisplayWnfApi& wnf = GetDisplayWnfApi();
+    if (wnf.unsubscribe != nullptr) {
+        (void)wnf.unsubscribe(display_config_wnf_sub_);
+    }
+    display_config_wnf_sub_ = nullptr;
+}
+
+LONG NTAPI NotificationCenterWindow::OnDisplayConfigWnfCallback(
+    uint64_t /*state_name*/,
+    uint32_t /*change_stamp*/,
+    void* /*type_id*/,
+    void* callback_context,
+    const void* /*buffer*/,
+    uint32_t /*length*/) noexcept {
+    auto* self = static_cast<NotificationCenterWindow*>(callback_context);
+    if (self == nullptr) {
+        return 0;
+    }
+    auto token = self->alive_token_;
+    if (!token || !token->load(std::memory_order_acquire) || self->ctx_.eventBus == nullptr) {
+        return 0;
+    }
+    self->ctx_.eventBus->PostCallbackToMainThread([self, token]() {
+        if (!token || !token->load(std::memory_order_acquire)) {
+            return;
+        }
+        self->OnDisplayConfigChanged();
+    });
+    return 0;
+}
+
+void NotificationCenterWindow::OnDisplayConfigChanged() {
+    RefreshDuplicatingDisplayState();
+    EvaluateDoNotDisturbRules(false);
+}
+
+void NotificationCenterWindow::OnDisplayTopologyChanged(
+    const std::vector<MonitorDescriptor>& monitors) {
+    if (!monitors.empty()) {
+        for (auto it = monitor_occlusion_.begin(); it != monitor_occlusion_.end(); ) {
+            const bool still_present = std::any_of(
+                monitors.begin(),
+                monitors.end(),
+                [h = it->first](const MonitorDescriptor& m) noexcept { return m.monitor == h; });
+            if (!still_present) {
+                it = monitor_occlusion_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (const auto& mon : monitors) {
+            if (mon.monitor != nullptr &&
+                monitor_occlusion_.find(mon.monitor) == monitor_occlusion_.end()) {
+                const bool is_fs = os::WorkAreaManager::IsMonitorRunningFullscreenApp(mon.monitor);
+                monitor_occlusion_[mon.monitor] =
+                    is_fs ? OcclusionState::FullscreenExclusiveGame : OcclusionState::Normal;
+            }
+        }
+    }
+    if (!initialized_) {
+        return;
+    }
+    RefreshDuplicatingDisplayState();
+    EvaluateDoNotDisturbRules(false);
+}
+
+void NotificationCenterWindow::OnMonitorOcclusionChanged(HMONITOR monitor, OcclusionState state) {
+    if (monitor == nullptr) {
+        return;
+    }
+    monitor_occlusion_[monitor] = state;
+    if (!initialized_) {
+        return;
+    }
+    EvaluateDoNotDisturbRules(false);
 }
 
 void NotificationCenterWindow::UpdateScheduleTimer(uint32_t delay_ms) noexcept {
@@ -306,8 +621,11 @@ void CALLBACK NotificationCenterWindow::OnScheduleTimerCallback(
     });
 }
 
-void NotificationCenterWindow::EvaluateDoNotDisturbSchedule(bool force_publish) {
-    bool next_dnd = manual_do_not_disturb_;
+void NotificationCenterWindow::EvaluateDoNotDisturbRules(bool force_publish) {
+    uint32_t next_timer_ms = 0;
+
+    // 1. Scheduled quiet hours
+    bool eff_schedule = false;
     if (dnd_schedule_enabled_ && dnd_schedule_start_hour_ != dnd_schedule_end_hour_) {
         SYSTEMTIME st{};
         ::GetLocalTime(&st);
@@ -315,25 +633,56 @@ void NotificationCenterWindow::EvaluateDoNotDisturbSchedule(bool force_publish) 
             static_cast<int32_t>(st.wHour), dnd_schedule_start_hour_, dnd_schedule_end_hour_);
         const int64_t period_key = ComputeDndSchedulePeriodKey(
             st, dnd_schedule_start_hour_, dnd_schedule_end_hour_, in_window);
-        UpdateScheduleTimer(MsUntilNextDndBoundary(st, dnd_schedule_start_hour_, dnd_schedule_end_hour_, in_window));
+        next_timer_ms = MsUntilNextDndBoundary(
+            st, dnd_schedule_start_hour_, dnd_schedule_end_hour_, in_window);
 
-        if (!last_schedule_in_window_.has_value() ||
-            *last_schedule_in_window_ != in_window ||
-            !last_schedule_period_key_.has_value() ||
-            *last_schedule_period_key_ != period_key) {
-            last_schedule_in_window_ = in_window;
-            last_schedule_period_key_ = period_key;
-            next_dnd = in_window;
-        } else {
-            next_dnd = do_not_disturb_;
+        if (last_schedule_period_key_.has_value() && *last_schedule_period_key_ != period_key) {
+            schedule_manual_override_.reset();
         }
+        last_schedule_period_key_ = period_key;
+        eff_schedule = schedule_manual_override_.value_or(in_window);
     } else {
-        last_schedule_in_window_.reset();
         last_schedule_period_key_.reset();
-        if (schedule_timer_ != nullptr) {
-            ::SetThreadpoolTimer(schedule_timer_, nullptr, 0, 0);
-        }
+        schedule_manual_override_.reset();
     }
+
+    // 2. Duplicating display (projection)
+    const bool dup_active = dnd_when_duplicating_ && duplicating_display_active_;
+    if (!dup_active) {
+        duplicating_suppressed_ = false;
+    }
+
+    // 3. Fullscreen app (including fullscreen / borderless-fullscreen games)
+    const bool fs_active = dnd_when_fullscreen_ && HasFullscreenMonitor();
+    if (!fs_active) {
+        fullscreen_suppressed_ = false;
+    }
+
+    // 4. First hour after Windows feature update
+    uint32_t post_update_remaining_ms = 0;
+    if (dnd_after_feature_update_) {
+        post_update_remaining_ms = ComputePostFeatureUpdateRemainingMs();
+    }
+    post_feature_update_active_ = (post_update_remaining_ms > 0);
+    if (!post_feature_update_active_) {
+        post_update_suppressed_ = false;
+    }
+    if (post_update_remaining_ms > 0) {
+        const uint32_t clamped = std::clamp(post_update_remaining_ms + 100u, 250u, 60000u);
+        next_timer_ms = (next_timer_ms == 0) ? clamped : (std::min)(next_timer_ms, clamped);
+    }
+
+    if (next_timer_ms > 0) {
+        UpdateScheduleTimer(next_timer_ms);
+    } else if (schedule_timer_ != nullptr) {
+        ::SetThreadpoolTimer(schedule_timer_, nullptr, 0, 0);
+    }
+
+    const bool eff_dup = dup_active && !duplicating_suppressed_;
+    const bool eff_fs = fs_active && !fullscreen_suppressed_;
+    const bool eff_post_update = post_feature_update_active_ && !post_update_suppressed_;
+
+    const bool next_dnd = manual_do_not_disturb_ || eff_schedule || eff_dup || eff_fs || eff_post_update;
 
     const bool changed = (next_dnd != do_not_disturb_);
     do_not_disturb_ = next_dnd;
@@ -348,7 +697,7 @@ void NotificationCenterWindow::EvaluateDoNotDisturbSchedule(bool force_publish) 
 }
 
 void NotificationCenterWindow::ReevaluateDoNotDisturbSchedule() {
-    EvaluateDoNotDisturbSchedule(false);
+    EvaluateDoNotDisturbRules(false);
 }
 
 void NotificationCenterWindow::SetDoNotDisturb(bool enabled) {
@@ -356,32 +705,69 @@ void NotificationCenterWindow::SetDoNotDisturb(bool enabled) {
         return;
     }
 
-    do_not_disturb_ = enabled;
-    if (!dnd_schedule_enabled_ || dnd_schedule_start_hour_ == dnd_schedule_end_hour_) {
-        manual_do_not_disturb_ = enabled;
-        if (ctx_.configCenter != nullptr) {
-            AppConfig cfg = ctx_.configCenter->GetConfig();
-            if (cfg.flyouts.notification_do_not_disturb != enabled) {
-                cfg.flyouts.notification_do_not_disturb = enabled;
-                (void)ctx_.configCenter->SaveConfig(cfg, true);
+    const bool has_valid_schedule =
+        dnd_schedule_enabled_ && dnd_schedule_start_hour_ != dnd_schedule_end_hour_;
+    if (enabled) {
+        duplicating_suppressed_ = false;
+        fullscreen_suppressed_ = false;
+        post_update_suppressed_ = false;
+
+        if (!has_valid_schedule) {
+            manual_do_not_disturb_ = true;
+            if (ctx_.configCenter != nullptr) {
+                AppConfig cfg = ctx_.configCenter->GetConfig();
+                if (!cfg.flyouts.notification_do_not_disturb) {
+                    cfg.flyouts.notification_do_not_disturb = true;
+                    (void)ctx_.configCenter->SaveConfig(cfg, true);
+                }
             }
+        } else {
+            SYSTEMTIME st{};
+            ::GetLocalTime(&st);
+            const bool in_window = IsHourInDndWindow(
+                static_cast<int32_t>(st.wHour), dnd_schedule_start_hour_, dnd_schedule_end_hour_);
+            last_schedule_period_key_ = ComputeDndSchedulePeriodKey(
+                st, dnd_schedule_start_hour_, dnd_schedule_end_hour_, in_window);
+            schedule_manual_override_ = true;
         }
-    } else if (!enabled && manual_do_not_disturb_ && ctx_.configCenter != nullptr) {
-        manual_do_not_disturb_ = false;
-        AppConfig cfg = ctx_.configCenter->GetConfig();
-        if (cfg.flyouts.notification_do_not_disturb) {
-            cfg.flyouts.notification_do_not_disturb = false;
-            (void)ctx_.configCenter->SaveConfig(cfg, true);
+    } else {
+        if (has_valid_schedule) {
+            SYSTEMTIME st{};
+            ::GetLocalTime(&st);
+            const bool in_window = IsHourInDndWindow(
+                static_cast<int32_t>(st.wHour), dnd_schedule_start_hour_, dnd_schedule_end_hour_);
+            last_schedule_period_key_ = ComputeDndSchedulePeriodKey(
+                st, dnd_schedule_start_hour_, dnd_schedule_end_hour_, in_window);
+            if (in_window) {
+                schedule_manual_override_ = false;
+            } else {
+                schedule_manual_override_.reset();
+            }
+        } else {
+            schedule_manual_override_.reset();
+        }
+        if (dnd_when_duplicating_ && duplicating_display_active_) {
+            duplicating_suppressed_ = true;
+        }
+        if (dnd_when_fullscreen_ && HasFullscreenMonitor()) {
+            fullscreen_suppressed_ = true;
+        }
+        if (dnd_after_feature_update_ && post_feature_update_active_) {
+            post_update_suppressed_ = true;
+        }
+        if (manual_do_not_disturb_) {
+            manual_do_not_disturb_ = false;
+            if (ctx_.configCenter != nullptr) {
+                AppConfig cfg = ctx_.configCenter->GetConfig();
+                if (cfg.flyouts.notification_do_not_disturb) {
+                    cfg.flyouts.notification_do_not_disturb = false;
+                    (void)ctx_.configCenter->SaveConfig(cfg, true);
+                }
+            }
         }
     }
 
-    PublishStateIfChanged();
-    if (dnd_state_changed_cb_) {
-        dnd_state_changed_cb_(do_not_disturb_);
-    }
-    if (is_visible_) {
-        RenderFrame();
-    }
+    EvaluateDoNotDisturbRules(false);
 }
 
 void NotificationCenterWindow::SetDoNotDisturbScheduleEnabled(bool enabled) {
@@ -389,16 +775,17 @@ void NotificationCenterWindow::SetDoNotDisturbScheduleEnabled(bool enabled) {
         return;
     }
     AppConfig cfg = ctx_.configCenter->GetConfig();
-    const bool keep_manual_on = (!enabled && do_not_disturb_ && !last_schedule_in_window_.value_or(false));
-    last_schedule_in_window_.reset();
+    const bool keep_manual_on =
+        (!enabled && (manual_do_not_disturb_ || schedule_manual_override_.value_or(false)));
     last_schedule_period_key_.reset();
+    schedule_manual_override_.reset();
 
     cfg.flyouts.notification_dnd_schedule_enabled = enabled;
     cfg.flyouts.notification_do_not_disturb = keep_manual_on;
     manual_do_not_disturb_ = keep_manual_on;
     dnd_schedule_enabled_ = enabled;
     (void)ctx_.configCenter->SaveConfig(cfg, true);
-    EvaluateDoNotDisturbSchedule(false);
+    EvaluateDoNotDisturbRules(false);
 }
 
 void NotificationCenterWindow::RecordNotification(const ShowNotificationToastEvent& event) {
