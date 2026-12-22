@@ -853,6 +853,31 @@ bool ShellInstaller::SetWinlogonAutoRestartShell(bool enabled) noexcept {
     return st == ERROR_SUCCESS;
 }
 
+bool ShellInstaller::IsWinlogonAutoRestartShellSuppressed() noexcept {
+    HKEY hklm_winlogon = nullptr;
+    if (::RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            kWinlogonRegSubKey,
+            0,
+            KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+            &hklm_winlogon) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    DWORD type = 0;
+    DWORD val = 1u;
+    DWORD cb = sizeof(val);
+    const LSTATUS st = ::RegQueryValueExW(
+        hklm_winlogon,
+        kAutoRestartShellValueName,
+        nullptr,
+        &type,
+        reinterpret_cast<LPBYTE>(&val),
+        &cb);
+    ::RegCloseKey(hklm_winlogon);
+    return st == ERROR_SUCCESS && type == REG_DWORD && cb == sizeof(val) && val == 0u;
+}
+
 namespace {
 
 bool PruneManagedShellProgramsSubtree(HKEY parent_key, const std::wstring& subkey_name, int depth = 0) noexcept {
@@ -944,53 +969,19 @@ bool PruneManagedShellProgramsSubtree(HKEY parent_key, const std::wstring& subke
     return false;
 }
 
-} // namespace
-
-bool ShellInstaller::SetWinlogonShellDesktopSwitchHandling(
-    bool enabled,
-    const std::filesystem::path& watchdog_exe) noexcept {
-    if (!enabled) {
-        HKEY hprograms = nullptr;
-        if (::RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                kWinlogonShellProgramsSubKey,
-                0,
-                KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | DELETE | KEY_WOW64_64KEY,
-                &hprograms) != ERROR_SUCCESS) {
-            return false;
-        }
-
-        std::vector<std::wstring> subkeys;
-        for (DWORD idx = 0;; ++idx) {
-            wchar_t name_buf[MAX_PATH * 2]{};
-            DWORD name_cch = static_cast<DWORD>(std::size(name_buf));
-            if (::RegEnumKeyExW(
-                    hprograms,
-                    idx,
-                    name_buf,
-                    &name_cch,
-                    nullptr,
-                    nullptr,
-                    nullptr,
-                    nullptr) != ERROR_SUCCESS) {
-                break;
-            }
-            subkeys.emplace_back(name_buf, name_cch);
-        }
-
-        for (const auto& sk : subkeys) {
-            (void)PruneManagedShellProgramsSubtree(hprograms, sk, 0);
-        }
-        ::RegCloseKey(hprograms);
-        return true;
+[[nodiscard]] std::vector<std::wstring> BuildShellProgramsCandidateRelPaths(
+    const std::filesystem::path& watchdog_exe) {
+    const std::filesystem::path eff_watchdog =
+        watchdog_exe.empty() ? ShellInstaller::GetCurrentExecutablePath() : watchdog_exe;
+    const std::wstring clean_full_path = StripOuterQuotesAndWhitespace(eff_watchdog.wstring());
+    if (clean_full_path.empty()) {
+        return {};
     }
 
-    const std::filesystem::path eff_watchdog =
-        watchdog_exe.empty() ? GetCurrentExecutablePath() : watchdog_exe;
-    const std::wstring clean_full_path = StripOuterQuotesAndWhitespace(eff_watchdog.wstring());
-    const std::wstring quoted_shell_cmd = FormatWinlogonShellCommand(eff_watchdog);
+    const std::filesystem::path clean_path(clean_full_path);
+    const std::wstring quoted_shell_cmd = ShellInstaller::FormatWinlogonShellCommand(clean_path);
     const std::wstring basename =
-        eff_watchdog.has_filename() ? eff_watchdog.filename().wstring() : std::wstring(kWatchdogExecutableName);
+        clean_path.has_filename() ? clean_path.filename().wstring() : std::wstring(kWatchdogExecutableName);
 
     std::vector<std::wstring> candidate_rel_paths;
     if (!basename.empty()) {
@@ -1001,48 +992,146 @@ bool ShellInstaller::SetWinlogonShellDesktopSwitchHandling(
         // and backslashes) into "Software\Microsoft\Windows NT\CurrentVersion\Winlogon\ShellPrograms\%s"!
         candidate_rel_paths.push_back(quoted_shell_cmd);
     }
-    if (!clean_full_path.empty() && clean_full_path != basename) {
+    if (clean_full_path != basename) {
         candidate_rel_paths.push_back(clean_full_path);
     }
+    return candidate_rel_paths;
+}
 
-    bool any_written = false;
-    for (const auto& rel : candidate_rel_paths) {
-        const std::wstring full_subkey =
-            std::wstring(kWinlogonShellProgramsSubKey) + L"\\" + rel;
-        HKEY hkey = nullptr;
-        DWORD disp = 0;
-        if (::RegCreateKeyExW(
-                HKEY_LOCAL_MACHINE,
-                full_subkey.c_str(),
-                0,
-                nullptr,
-                REG_OPTION_NON_VOLATILE,
-                KEY_SET_VALUE | KEY_WOW64_64KEY,
-                nullptr,
-                &hkey,
-                &disp) == ERROR_SUCCESS) {
-            const DWORD one = 1u;
-            const LSTATUS st1 = ::RegSetValueExW(
-                hkey,
-                kHandlesShellDesktopSwitchEventValueName,
-                0,
-                REG_DWORD,
-                reinterpret_cast<const BYTE*>(&one),
-                sizeof(one));
-            (void)::RegSetValueExW(
-                hkey,
-                kManagedMarkerValueName,
-                0,
-                REG_DWORD,
-                reinterpret_cast<const BYTE*>(&one),
-                sizeof(one));
-            ::RegCloseKey(hkey);
-            if (st1 == ERROR_SUCCESS) {
-                any_written = true;
+} // namespace
+
+bool ShellInstaller::SetWinlogonShellDesktopSwitchHandling(
+    bool enabled,
+    const std::filesystem::path& watchdog_exe) noexcept {
+    try {
+        if (!enabled) {
+            HKEY hprograms = nullptr;
+            if (::RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    kWinlogonShellProgramsSubKey,
+                    0,
+                    KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | DELETE | KEY_WOW64_64KEY,
+                    &hprograms) != ERROR_SUCCESS) {
+                return false;
+            }
+
+            std::vector<std::wstring> subkeys;
+            for (DWORD idx = 0;; ++idx) {
+                wchar_t name_buf[MAX_PATH * 2]{};
+                DWORD name_cch = static_cast<DWORD>(std::size(name_buf));
+                if (::RegEnumKeyExW(
+                        hprograms,
+                        idx,
+                        name_buf,
+                        &name_cch,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        nullptr) != ERROR_SUCCESS) {
+                    break;
+                }
+                subkeys.emplace_back(name_buf, name_cch);
+            }
+
+            for (const auto& sk : subkeys) {
+                (void)PruneManagedShellProgramsSubtree(hprograms, sk, 0);
+            }
+            ::RegCloseKey(hprograms);
+            return true;
+        }
+
+        const std::vector<std::wstring> candidate_rel_paths =
+            BuildShellProgramsCandidateRelPaths(watchdog_exe);
+        if (candidate_rel_paths.empty()) {
+            return false;
+        }
+
+        bool all_written = true;
+        for (const auto& rel : candidate_rel_paths) {
+            const std::wstring full_subkey =
+                std::wstring(kWinlogonShellProgramsSubKey) + L"\\" + rel;
+            HKEY hkey = nullptr;
+            DWORD disp = 0;
+            if (::RegCreateKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    full_subkey.c_str(),
+                    0,
+                    nullptr,
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE | KEY_WOW64_64KEY,
+                    nullptr,
+                    &hkey,
+                    &disp) == ERROR_SUCCESS) {
+                const DWORD one = 1u;
+                const LSTATUS st1 = ::RegSetValueExW(
+                    hkey,
+                    kHandlesShellDesktopSwitchEventValueName,
+                    0,
+                    REG_DWORD,
+                    reinterpret_cast<const BYTE*>(&one),
+                    sizeof(one));
+                (void)::RegSetValueExW(
+                    hkey,
+                    kManagedMarkerValueName,
+                    0,
+                    REG_DWORD,
+                    reinterpret_cast<const BYTE*>(&one),
+                    sizeof(one));
+                ::RegCloseKey(hkey);
+                if (st1 != ERROR_SUCCESS) {
+                    all_written = false;
+                }
+            } else {
+                all_written = false;
             }
         }
+        return all_written;
+    } catch (...) {
+        return false;
     }
-    return any_written;
+}
+
+bool ShellInstaller::IsWinlogonShellDesktopSwitchRegistered(
+    const std::filesystem::path& watchdog_exe) noexcept {
+    try {
+        const std::vector<std::wstring> candidate_rel_paths =
+            BuildShellProgramsCandidateRelPaths(watchdog_exe);
+        if (candidate_rel_paths.empty()) {
+            return false;
+        }
+
+        for (const auto& rel : candidate_rel_paths) {
+            const std::wstring full_subkey =
+                std::wstring(kWinlogonShellProgramsSubKey) + L"\\" + rel;
+            HKEY hkey = nullptr;
+            if (::RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    full_subkey.c_str(),
+                    0,
+                    KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+                    &hkey) != ERROR_SUCCESS) {
+                return false;
+            }
+
+            DWORD type = 0;
+            DWORD val = 0;
+            DWORD cb = sizeof(val);
+            const LSTATUS st = ::RegQueryValueExW(
+                hkey,
+                kHandlesShellDesktopSwitchEventValueName,
+                nullptr,
+                &type,
+                reinterpret_cast<LPBYTE>(&val),
+                &cb);
+            ::RegCloseKey(hkey);
+            if (st != ERROR_SUCCESS || type != REG_DWORD || cb != sizeof(val) || val != 1u) {
+                return false;
+            }
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 bool ShellInstaller::InstallShellToRegistryRoot(

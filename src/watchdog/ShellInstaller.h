@@ -60,12 +60,15 @@ public:
     // Best-effort update of HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\AutoRestartShell
     // (0 when LiteShell is installed so winlogon never auto-respawns explorer.exe; 1 on restore).
     static bool SetWinlogonAutoRestartShell(bool enabled) noexcept;
+    [[nodiscard]] static bool IsWinlogonAutoRestartShellSuppressed() noexcept;
 
     // Best-effort registration/cleanup of HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\ShellPrograms
     // HandlesShellDesktopSwitchEvent = 1 so userinit.exe does not prematurely signal ShellDesktopSwitchEvent
     // before LiteShell.Host.exe has painted the desktop wallpaper (preventing cold-boot #141414 black flash).
     static bool SetWinlogonShellDesktopSwitchHandling(
         bool enabled,
+        const std::filesystem::path& watchdog_exe = {}) noexcept;
+    [[nodiscard]] static bool IsWinlogonShellDesktopSwitchRegistered(
         const std::filesystem::path& watchdog_exe = {}) noexcept;
 
     // Validates co-located LiteShell.Host.exe, sets HKCU Winlogon\Shell to

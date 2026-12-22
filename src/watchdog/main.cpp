@@ -812,6 +812,125 @@ bool IsLiteShellAlreadyRunningInSession() noexcept {
     return ::GetLastError() == ERROR_ACCESS_DENIED;
 }
 
+[[nodiscard]] bool IsCurrentWatchdogProcessElevated() noexcept {
+    HANDLE token = nullptr;
+    if (::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE || token == nullptr) {
+        return false;
+    }
+    TOKEN_ELEVATION elev{};
+    DWORD cb = sizeof(elev);
+    const BOOL ok = ::GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &cb);
+    ::CloseHandle(token);
+    return ok != FALSE && elev.TokenIsElevated != 0;
+}
+
+int HandleRepairWinlogonHklmCommand() noexcept {
+    liteshell::Logger::Instance().Initialize(
+        L"LiteShell.Watchdog",
+        liteshell::kWatchdogLogFileName,
+        liteshell::kMaxWatchdogLogBytes,
+        liteshell::Logger::ReadConfiguredLogLevelFromDisk());
+
+    const bool auto_restart_ok = ShellInstaller::SetWinlogonAutoRestartShell(false);
+    const bool desktop_switch_ok = ShellInstaller::SetWinlogonShellDesktopSwitchHandling(true);
+    if (auto_restart_ok && desktop_switch_ok) {
+        LS_LOG_INFO(
+            "Installer",
+            "RepairWinlogonHklm succeeded (AutoRestartShell=0, HandlesShellDesktopSwitchEvent=1)");
+    } else {
+        LS_LOG_WARN(
+            "Installer",
+            "RepairWinlogonHklm incomplete (auto_restart_ok={}, desktop_switch_ok={})",
+            auto_restart_ok,
+            desktop_switch_ok);
+    }
+    liteshell::Logger::Instance().Shutdown();
+    return (auto_restart_ok && desktop_switch_ok) ? 0 : 1;
+}
+
+void RepairWinlogonHklmIfMissingViaElevation() noexcept {
+    const bool desktop_switch_ok = ShellInstaller::IsWinlogonShellDesktopSwitchRegistered();
+    const bool auto_restart_suppressed = ShellInstaller::IsWinlogonAutoRestartShellSuppressed();
+    if (desktop_switch_ok && auto_restart_suppressed) {
+        return;
+    }
+    if (IsCurrentWatchdogProcessElevated()) {
+        LS_LOG_WARN(
+            "Installer",
+            "HKLM Winlogon registration still missing while elevated (desktop_switch_ok={}, auto_restart_suppressed={})",
+            desktop_switch_ok,
+            auto_restart_suppressed);
+        return;
+    }
+
+    const std::filesystem::path self_exe = ShellInstaller::GetCurrentExecutablePath();
+    if (self_exe.empty()) {
+        return;
+    }
+    const std::wstring self_exe_w = self_exe.wstring();
+
+    LS_LOG_INFO(
+        "Installer",
+        "HKLM Winlogon registration missing (desktop_switch_ok={}, auto_restart_suppressed={}); requesting elevation to repair",
+        desktop_switch_ok,
+        auto_restart_suppressed);
+
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb = L"runas";
+    sei.lpFile = self_exe_w.c_str();
+    sei.lpParameters = liteshell::kArgRepairWinlogonHklm;
+    sei.nShow = SW_HIDE;
+
+    bool launched = false;
+    DWORD launch_err = ERROR_SUCCESS;
+    {
+        ScopedDynamicComApartment com_guard;
+        launched = InvokeShellExecuteExDynamic(&sei);
+        if (!launched) {
+            launch_err = ::GetLastError();
+        }
+    }
+
+    if (!launched) {
+        if (launch_err == ERROR_CANCELLED) {
+            LS_LOG_WARN("Installer", "User cancelled UAC for HKLM Winlogon repair");
+        } else {
+            LS_LOG_WARN(
+                "Installer",
+                "Failed to launch elevated HKLM Winlogon repair (err={})",
+                static_cast<unsigned long>(launch_err));
+        }
+        return;
+    }
+
+    if (sei.hProcess != nullptr) {
+        const DWORD wait_rc = ::WaitForSingleObject(sei.hProcess, 15000);
+        if (wait_rc == WAIT_OBJECT_0) {
+            DWORD exit_code = 1;
+            (void)::GetExitCodeProcess(sei.hProcess, &exit_code);
+            if (exit_code == 0) {
+                LS_LOG_INFO("Installer", "Elevated HKLM Winlogon repair succeeded");
+            } else {
+                LS_LOG_WARN(
+                    "Installer",
+                    "Elevated HKLM Winlogon repair failed (exit_code={})",
+                    static_cast<unsigned long>(exit_code));
+            }
+        } else if (wait_rc == WAIT_TIMEOUT) {
+            LS_LOG_WARN("Installer", "Timed out waiting for elevated HKLM Winlogon repair");
+        } else {
+            LS_LOG_WARN(
+                "Installer",
+                "WaitForSingleObject failed for elevated HKLM Winlogon repair (rc={}, err={})",
+                static_cast<unsigned long>(wait_rc),
+                static_cast<unsigned long>(::GetLastError()));
+        }
+        ::CloseHandle(sei.hProcess);
+    }
+}
+
 int HandleSwitchToLiteShellCommand() noexcept {
     const WatchdogUiLang ui_lang = DetectWatchdogUiLang();
 
@@ -861,6 +980,7 @@ int HandleSwitchToLiteShellCommand() noexcept {
     }
 
     LS_LOG_INFO("Installer", "SwitchToLiteShell re-registered HKCU Winlogon\\Shell (deferred verbs)");
+    RepairWinlogonHklmIfMissingViaElevation();
     liteshell::Logger::Instance().Shutdown();
 
     const wchar_t* prompt_msg =
@@ -955,13 +1075,14 @@ int WINAPI wWinMain(
     liteshell::Logger::PrepareCrashDumpsDirectory(liteshell::kMaxRetainedMiniDumps);
     ::SetUnhandledExceptionFilter(&WatchdogUnhandledExceptionFilter);
 
-    // 2. Parse CLI management switches (--install / --defer-directory-verbs / --uninstall / --restore-explorer / --no-launch / --switch-to-liteshell)
+    // 2. Parse CLI management switches (--install / --defer-directory-verbs / --uninstall / --restore-explorer / --no-launch / --switch-to-liteshell / --repair-winlogon-hklm)
     bool req_install = false;
     bool req_dismiss_explorer = false;
     bool req_defer_directory_verbs = false;
     bool req_restore = false;
     bool no_launch_explorer = false;
     bool req_switch_to_liteshell = false;
+    bool req_repair_winlogon_hklm = false;
     const std::vector<std::wstring> args =
         ShellInstaller::SplitCommandLineArgs(::GetCommandLineW());
     for (size_t i = 1; i < args.size(); ++i) {
@@ -979,7 +1100,13 @@ int WINAPI wWinMain(
             no_launch_explorer = true;
         } else if (::_wcsicmp(arg, liteshell::kArgSwitchToLiteShell) == 0) {
             req_switch_to_liteshell = true;
+        } else if (::_wcsicmp(arg, liteshell::kArgRepairWinlogonHklm) == 0) {
+            req_repair_winlogon_hklm = true;
         }
+    }
+
+    if (req_repair_winlogon_hklm) {
+        return HandleRepairWinlogonHklmCommand();
     }
 
     if (req_switch_to_liteshell) {
