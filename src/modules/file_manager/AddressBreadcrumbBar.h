@@ -6,6 +6,7 @@
 #include "ui/controls/ButtonControl.h"
 #include "ui/controls/InlineEditBox.h"
 #include "ui/controls/PopupMenuWindow.h"
+#include "shell_view/IconExtractionPipeline.h"
 #include "modules/file_manager/DirectoryEnumerator.h"
 
 namespace liteshell::modules::file_manager {
@@ -44,6 +45,7 @@ public:
     void BindEnumerator(DirectoryEnumerator* enumerator) noexcept {
         enumerator_ = enumerator;
     }
+    void BindIconPipeline(shell_view::IconExtractionPipeline* icon_pipeline) noexcept;
 
     // Binds the top-level window root container so the virtualized '>' subfolder
     // dropdown overlay can float cleanly above all five layout zones.
@@ -171,6 +173,7 @@ private:
 
     std::shared_ptr<std::atomic<bool>> alive_token_;
     DirectoryEnumerator* enumerator_ = nullptr;
+    shell_view::IconExtractionPipeline* icon_pipeline_ = nullptr;
     ui::Widget* overlay_container_ = nullptr;
     std::shared_ptr<SubfolderDropdownOverlay> subfolder_overlay_;
     std::wstring current_path_;

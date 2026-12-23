@@ -1189,6 +1189,10 @@ void FileExplorerWindow::CloseAndDestroy() noexcept {
         address_bar_->DismissSubfolderPopup();
         address_bar_->BindPopupOverlayContainer(nullptr);
         address_bar_->BindEnumerator(nullptr);
+        address_bar_->BindIconPipeline(nullptr);
+    }
+    if (tab_bar_) {
+        tab_bar_->BindIconPipeline(nullptr);
     }
     if (nav_sidebar_) {
         nav_sidebar_->Shutdown();
@@ -1263,7 +1267,9 @@ void FileExplorerWindow::BuildUiTree() {
     nav_sidebar_ = std::make_shared<NavigationSidebarView>();
     file_list_viewport_ = std::make_shared<FileListViewport>();
 
+    tab_bar_->BindIconPipeline(host_ctx_.iconPipeline);
     address_bar_->BindEnumerator(&enumerator_);
+    address_bar_->BindIconPipeline(host_ctx_.iconPipeline);
     address_bar_->SetPreviewPaneOpen(preview_pane_open_);
 
     nav_sidebar_->Initialize(
@@ -1273,7 +1279,8 @@ void FileExplorerWindow::BuildUiTree() {
         host_ctx_.pinnedMgr,
         host_ctx_.desktopModel,
         host_ctx_.fileOpEngine,
-        host_ctx_.contextMenuHost);
+        host_ctx_.contextMenuHost,
+        host_ctx_.iconPipeline);
 
     file_list_viewport_->Initialize(
         host_ctx_.configCenter,
@@ -1900,7 +1907,9 @@ void FileExplorerWindow::BuildUiTree() {
             if (physical_dir == shell_view::kVirtualPathDesktop && host_ctx_.desktopModel != nullptr) {
                 physical_dir = host_ctx_.desktopModel->GetPersonalDesktopPath().wstring();
             }
-            if (physical_dir.starts_with(L"shell:") || physical_dir.starts_with(L"::{")) {
+            if (physical_dir.starts_with(L"shell:") ||
+                physical_dir.starts_with(L"::{") ||
+                shell_view::IsLinuxWslRootPath(physical_dir)) {
                 physical_dir.clear();
             }
         }
@@ -1916,7 +1925,11 @@ void FileExplorerWindow::BuildUiTree() {
                 if (selected_paths.size() == 1 && !st.is_zip_archive) {
                     const std::wstring clean_sel =
                         os::FileSystemUtils::StripExtendedLengthPrefix(selected_paths[0]);
-                    if (!clean_sel.empty() && !clean_sel.starts_with(L"shell:") && !clean_sel.starts_with(L"::{")) {
+                    if (shell_view::IsLinuxWslDistroRootPath(clean_sel)) {
+                        pin_target_dir = shell_view::CanonicalizeLinuxWslPath(clean_sel);
+                    } else if (!clean_sel.empty() && !clean_sel.starts_with(L"shell:") &&
+                               !clean_sel.starts_with(L"::{") &&
+                               !shell_view::IsLinuxWslRootPath(clean_sel)) {
                         const DWORD attrs = ::GetFileAttributesW(
                             os::FileSystemUtils::ToExtendedLengthPath(clean_sel).c_str());
                         if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
@@ -2533,8 +2546,14 @@ void FileExplorerWindow::HandleAddressBarSubmit(const std::wstring& target_path)
                p == shell_view::kClsidRecycleBin ||
                p == shell_view::kVirtualPathDesktop ||
                p == shell_view::kVirtualPathNetwork ||
-               p == shell_view::kClsidNetwork;
+               p == shell_view::kClsidNetwork ||
+               shell_view::IsLinuxWslRootPath(p);
     };
+
+    if (shell_view::IsLinuxWslRootPath(target_path)) {
+        post_navigate(std::wstring(shell_view::kVirtualPathLinux));
+        return;
+    }
 
     auto work = [alive,
                  path = target_path,
@@ -4455,6 +4474,7 @@ shell_view::DropTargetHitResult FileExplorerWindow::HitTestWindowOleDrop(
                 !IsSpecialVirtualViewPath(active->current_path) &&
                 active->current_path != shell_view::kVirtualPathNetwork &&
                 active->current_path != shell_view::kClsidNetwork &&
+                !shell_view::IsLinuxWslRootPath(active->current_path) &&
                 !shell_view::IsControlPanelVirtualPath(active->current_path)) {
                 res.kind = shell_view::DropEntityKind::FolderOrBlankBackground;
                 res.target_path = active->current_path;

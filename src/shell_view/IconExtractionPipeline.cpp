@@ -241,13 +241,15 @@ struct ScopedComInit {
         req.item_kind == ShellItemKind::VirtualControlPanel ||
         req.item_kind == ShellItemKind::VirtualUserFolder ||
         req.item_kind == ShellItemKind::VirtualNetwork ||
+        req.item_kind == ShellItemKind::VirtualLinux ||
         req.item_kind == ShellItemKind::ShortcutLnk) {
         return false;
     }
     if (req.is_uwp_aumid || req.path_or_aumid.empty() ||
         req.path_or_aumid.starts_with(L"::{") ||
         StartsWithIgnoreCaseW(req.path_or_aumid, L"shell:") ||
-        IsControlPanelVirtualPath(req.path_or_aumid)) {
+        IsControlPanelVirtualPath(req.path_or_aumid) ||
+        IsLinuxWslRootPath(req.path_or_aumid)) {
         return false;
     }
     if (req.path_or_aumid.find(L'!') != std::wstring::npos &&
@@ -293,6 +295,9 @@ enum class DriveFastFallbackKind : uint8_t {
 [[nodiscard]] DriveFastFallbackKind ResolveDriveFastFallbackKind(
     const IconExtractionRequest& req) noexcept {
     if (req.is_uwp_aumid || req.path_or_aumid.empty() ||
+        req.item_kind == ShellItemKind::VirtualLinux ||
+        IsLinuxWslRootPath(req.path_or_aumid) ||
+        IsLinuxWslDistroRootPath(req.path_or_aumid) ||
         !IsDriveOrShareRootPath(req.path_or_aumid)) {
         return DriveFastFallbackKind::None;
     }
@@ -3770,6 +3775,46 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
         if (auto res = ExtractStockIconPixels(SIID_FOLDERFRONT, size_px); res.IsOk()) {
             return res;
         }
+    } else if (req.item_kind == ShellItemKind::VirtualLinux ||
+               IsLinuxWslRootPath(req.path_or_aumid)) {
+        wchar_t sys_dir[MAX_PATH]{};
+        const UINT sys_len = ::GetSystemDirectoryW(sys_dir, MAX_PATH);
+        const std::wstring wsl_exe =
+            (sys_len > 0 && sys_len < MAX_PATH)
+                ? (std::wstring(sys_dir, sys_len) + L"\\wsl.exe")
+                : L"C:\\Windows\\System32\\wsl.exe";
+        if (auto wsl_bmp = ExtractIconPixelsFromFileAndIndex(wsl_exe, 0, size_px);
+            wsl_bmp.has_value() && wsl_bmp->IsValid()) {
+            return Result<core::CpuBitmapData>::Ok(std::move(*wsl_bmp));
+        }
+        wchar_t pf_dir[MAX_PATH]{};
+        const DWORD pf_len = ::GetEnvironmentVariableW(L"ProgramFiles", pf_dir, MAX_PATH);
+        const std::wstring store_wsl_exe =
+            (pf_len > 0 && pf_len < MAX_PATH)
+                ? (std::wstring(pf_dir, pf_len) + L"\\WSL\\wsl.exe")
+                : L"C:\\Program Files\\WSL\\wsl.exe";
+        if (auto wsl_bmp = ExtractIconPixelsFromFileAndIndex(store_wsl_exe, 0, size_px);
+            wsl_bmp.has_value() && wsl_bmp->IsValid()) {
+            return Result<core::CpuBitmapData>::Ok(std::move(*wsl_bmp));
+        }
+        // Always terminate VirtualLinux here so it never falls through to UNC/Shell network probing.
+        return ExtractStockIconPixels(SIID_WORLD, size_px);
+    } else if (IsLinuxWslDistroRootPath(req.path_or_aumid)) {
+        // Resolve the native network-share folder icon (imageres.dll,-143 on Win11) via
+        // SHGFI_USEFILEATTRIBUTES: zero WSL2 VM wakeup and skips failing IShellItemImageFactory.
+        const std::wstring canonical = CanonicalizeLinuxWslPath(req.path_or_aumid);
+        SHFILEINFOW sfi{};
+        if (::SHGetFileInfoW(
+                canonical.c_str(),
+                FILE_ATTRIBUTE_DIRECTORY,
+                &sfi,
+                sizeof(sfi),
+                SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) != 0) {
+            if (auto conv = ExtractSystemImageListIconPixels(sfi.iIcon, size_px); conv.IsOk()) {
+                CompositeOverlaysInPlace(conv.Value(), req.overlay_flags);
+                return conv;
+            }
+        }
     } else if (req.item_kind == ShellItemKind::VirtualControlPanel ||
                IsControlPanelVirtualPath(req.path_or_aumid) ||
                IsControlPanelExecutablePath(req.path_or_aumid)) {
@@ -4377,6 +4422,10 @@ Status IconExtractionPipeline::Bake256PngToCacheFile(
         req.item_kind = ShellItemKind::VirtualUserFolder;
     } else if (target_or_aumid == kVirtualPathNetwork || target_or_aumid == kClsidNetwork) {
         req.item_kind = ShellItemKind::VirtualNetwork;
+    } else if (IsLinuxWslRootPath(target_or_aumid)) {
+        req.item_kind = ShellItemKind::VirtualLinux;
+        req.path_or_aumid = std::wstring(kVirtualPathLinux);
+        req.is_uwp_aumid = false;
     } else if (IsControlPanelVirtualPath(target_or_aumid) ||
                IsControlPanelExecutablePath(target_or_aumid)) {
         req.item_kind = ShellItemKind::VirtualControlPanel;

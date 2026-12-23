@@ -4,6 +4,7 @@
 #include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
+#include "ui/LayoutEngine.h"
 #include "ui/controls/PopupMenuWindow.h"
 #include <cwctype>
 
@@ -19,7 +20,13 @@ namespace {
     while (!s.empty() && std::iswspace(s.back())) {
         s.pop_back();
     }
-    if (s.empty() || s.starts_with(L"shell:") || s.starts_with(L"::{")) {
+    if (s.empty() || s.starts_with(L"shell:")) {
+        return s;
+    }
+    if (shell_view::IsLinuxWslPath(s)) {
+        return shell_view::CanonicalizeLinuxWslPath(s);
+    }
+    if (s.starts_with(L"::{")) {
         return s;
     }
     if (s.starts_with(L"\\\\?\\UNC\\")) {
@@ -95,6 +102,75 @@ TabBarController::TabBarController() {
     MutableLayoutConstraint().preferred_height_dip = kTabBarHeightDip;
 }
 
+bool TabBarController::TryDrawSystemPathIcon(
+    const ui::PaintContext& ctx,
+    shell_view::IconExtractionPipeline* icon_pipeline,
+    ui::Widget* owner_widget,
+    std::wstring_view target_path,
+    const RectF& slot_rect_dip,
+    float icon_size_dip,
+    float opacity) {
+    if (!shell_view::IsLinuxWslRootPath(target_path) ||
+        icon_pipeline == nullptr ||
+        ctx.dc == nullptr ||
+        owner_widget == nullptr ||
+        icon_size_dip <= 0.0f) {
+        return false;
+    }
+
+    const uint32_t target_px = static_cast<uint32_t>(
+        std::clamp(DipToPhysical(icon_size_dip, ctx.dpi), 16, 256));
+    shell_view::IconExtractionRequest req{};
+    req.path_or_aumid = std::wstring(shell_view::kVirtualPathLinux);
+    req.item_kind = shell_view::ShellItemKind::VirtualLinux;
+    req.target_size_px = target_px;
+    req.file_attributes = INVALID_FILE_ATTRIBUTES;
+    req.allow_content_thumbnail = false;
+    req.suppress_auto_overlays = true;
+    req.callback_owner_id = reinterpret_cast<uint64_t>(owner_widget);
+
+    std::weak_ptr<ui::Widget> weak_owner = owner_widget->weak_from_this();
+    ID2D1Bitmap1* bmp = icon_pipeline->RequestIconAsync(
+        req,
+        core::TextureCacheTier::Pinned,
+        [weak_owner](uint64_t, ID2D1Bitmap1*) {
+            if (auto locked = weak_owner.lock()) {
+                locked->Invalidate();
+            }
+        });
+    if (bmp == nullptr || icon_pipeline->IsPlaceholderBitmap(bmp)) {
+        return false;
+    }
+
+    const PointF c = slot_rect_dip.Center();
+    const RectF raw_box = RectF::FromXYWH(
+        c.x - icon_size_dip * 0.5f,
+        c.y - icon_size_dip * 0.5f,
+        icon_size_dip,
+        icon_size_dip);
+    const D2D1_SIZE_U bmp_px = bmp->GetPixelSize();
+    const D2D1_SIZE_F bmp_sz = bmp->GetSize();
+    const bool is_square_bmp = (bmp_px.width == bmp_px.height);
+    const RectF draw_rc = is_square_bmp
+                              ? ui::LayoutEngine::SnapRectSizePreservingToPixels(raw_box, ctx.dpi)
+                              : ui::LayoutEngine::FitBitmapRectInSlot(
+                                    raw_box, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Center, ctx.dpi);
+    const uint32_t dest_w_px =
+        static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Width(), ctx.dpi)));
+    const uint32_t dest_h_px =
+        static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Height(), ctx.dpi)));
+    const bool exact_1to1 = (bmp_px.width == dest_w_px && bmp_px.height == dest_h_px);
+    const D2D1_RECT_F d2d_rc = D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom);
+    ctx.dc->DrawBitmap(
+        bmp,
+        &d2d_rc,
+        std::clamp(opacity, 0.0f, 1.0f),
+        exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                   : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+        nullptr);
+    return true;
+}
+
 std::wstring TabBarController::ResolvePathDisplayTitle(std::wstring_view path) {
     const std::wstring stripped = os::FileSystemUtils::StripExtendedLengthPrefix(path);
     if (stripped.empty() ||
@@ -116,6 +192,9 @@ std::wstring TabBarController::ResolvePathDisplayTitle(std::wstring_view path) {
     if (stripped == shell_view::kVirtualPathNetwork ||
         stripped == shell_view::kClsidNetwork) {
         return std::wstring(Tr(StringId::DesktopNetwork));
+    }
+    if (shell_view::IsLinuxWslRootPath(stripped)) {
+        return L"Linux";
     }
 
     // Drive root check (e.g. "C:\" or "C:") — pure O(1) memory lookup, zero UI thread disk/SMB stall!
@@ -149,6 +228,12 @@ FluentIconGlyph TabBarController::ResolvePathIconGlyph(std::wstring_view path) n
     if (path == shell_view::kVirtualPathUserFiles || path == shell_view::kClsidUserFiles) {
         return FluentIconGlyph::UserFolder;
     }
+    if (shell_view::IsLinuxWslRootPath(path)) {
+        return FluentIconGlyph::Terminal;
+    }
+    if (shell_view::IsLinuxWslDistroRootPath(path)) {
+        return FluentIconGlyph::Folder;
+    }
     if ((path.size() == 2 && path[1] == L':') ||
         (path.size() == 3 && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/'))) {
         const auto media = os::DriveStorageUtils::GetDriveMediaKindCached(path[0]);
@@ -174,8 +259,13 @@ std::wstring TabBarController::ResolveParentPath(std::wstring_view path) {
         stripped == shell_view::kClsidThisPc ||
         stripped == shell_view::kVirtualPathRecycleBin ||
         stripped == shell_view::kClsidRecycleBin ||
-        stripped == shell_view::kVirtualPathDesktop) {
+        stripped == shell_view::kVirtualPathDesktop ||
+        shell_view::IsLinuxWslRootPath(stripped)) {
         return {};
+    }
+
+    if (shell_view::IsLinuxWslDistroRootPath(stripped)) {
+        return std::wstring(shell_view::kVirtualPathLinux);
     }
 
     std::wstring trimmed = stripped;
@@ -1491,6 +1581,7 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
         kb_stop.has_value() && kb_stop->kind == FocusStopKind::NewTabButton;
 
     auto draw_tab_visual = [&](
+        std::wstring_view tab_path,
         FluentIconGlyph icon_glyph,
         const std::wstring& title,
         const RectF& rect,
@@ -1570,10 +1661,13 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
                 1.0f);
         }
 
-        // Crisp 16 DIP Tab Icon Glyph
+        // Crisp 16 DIP Tab Icon Glyph (or Pinned native system icon via IconExtractionPipeline)
         const RectF icon_rect = RectF::FromXYWH(rect.left + 11.0f, rect.top, 18.0f, rect.Height());
-        if (ID2D1Brush* icon_b = resolve_tab_icon_brush(icon_glyph, is_active)) {
-            ctx.brushes->DrawIconGlyph(ctx.dc, icon_glyph, icon_rect, icon_b, 16.0f);
+        if (!TryDrawSystemPathIcon(
+                ctx, icon_pipeline_, this, tab_path, icon_rect, 16.0f, ctx.accumulated_opacity)) {
+            if (ID2D1Brush* icon_b = resolve_tab_icon_brush(icon_glyph, is_active)) {
+                ctx.brushes->DrawIconGlyph(ctx.dc, icon_glyph, icon_rect, icon_b, 16.0f);
+            }
         }
 
         // 20x20 DIP Rounded Hover / Keyboard-Focused 'x' Close Button
@@ -1690,6 +1784,7 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
               (dragged_tab_index_ == idx || dragged_tab_index_ == idx + 1));
 
         draw_tab_visual(
+            tab.current_path,
             tab.icon_glyph,
             tab.title,
             rect,
@@ -1732,6 +1827,7 @@ void TabBarController::OnPaint(const ui::PaintContext& ctx) {
         const RectF rc = GetTabSlotRectLocal(merge_ins_slot, layout);
         if (is_rect_in_viewport(rc)) {
             draw_tab_visual(
+                std::wstring_view{},
                 external_merge_preview_->icon_glyph,
                 external_merge_preview_->title,
                 rc,

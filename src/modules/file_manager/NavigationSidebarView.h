@@ -9,6 +9,7 @@
 #include "ui/controls/ScrollBarControl.h"
 #include "shell_view/DesktopNamespaceModel.h"
 #include "shell_view/FileOperationEngine.h"
+#include "shell_view/IconExtractionPipeline.h"
 #include "shell_view/InlineRenameController.h"
 #include "shell_view/NativeContextMenuHost.h"
 #include "shell_view/OleDragDropEngine.h"
@@ -23,6 +24,8 @@ enum class SidebarItemKind : uint8_t {
     DriveVolume = 3,
     TreeDirectory = 4,
     RecycleBin = 5,
+    LinuxRoot = 6,
+    LinuxDistro = 7,
 };
 
 struct SidebarEntry {
@@ -107,7 +110,8 @@ public:
         shell_view::PinnedItemsManager* pinned_mgr,
         shell_view::DesktopNamespaceModel* desktop_model,
         shell_view::FileOperationEngine* file_op_engine,
-        shell_view::NativeContextMenuHost* context_menu_host);
+        shell_view::NativeContextMenuHost* context_menu_host,
+        shell_view::IconExtractionPipeline* icon_pipeline = nullptr);
 
     void Shutdown() noexcept;
 
@@ -245,6 +249,7 @@ private:
     shell_view::DesktopNamespaceModel* desktop_model_ = nullptr;
     shell_view::FileOperationEngine* file_op_engine_ = nullptr;
     shell_view::NativeContextMenuHost* context_menu_host_ = nullptr;
+    shell_view::IconExtractionPipeline* icon_pipeline_ = nullptr;
 
     core::EventBus::ScopedSubscription pinned_changed_sub_;
     core::EventBus::ScopedSubscription recycle_bin_sub_;
@@ -252,6 +257,7 @@ private:
 
     bool quick_access_expanded_ = true;
     bool this_pc_expanded_ = true;
+    bool linux_expanded_ = false;
     bool has_any_unprobed_entries_ = false;
     uint64_t drive_probe_gen_ = 0;
     uint64_t visible_probe_gen_ = 0;

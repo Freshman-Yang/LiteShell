@@ -95,7 +95,8 @@ std::atomic<bool> g_suppress_reparse_delete_confirm{false};
            EqualsIgnoreCase(path, kClsidUserFiles) ||
            EqualsIgnoreCase(path, kVirtualPathNetwork) ||
            EqualsIgnoreCase(path, kClsidNetwork) ||
-           EqualsIgnoreCase(path, kVirtualPathDesktop);
+           EqualsIgnoreCase(path, kVirtualPathDesktop) ||
+           IsLinuxWslRootPath(path);
 }
 
 [[nodiscard]] std::wstring EncodeUtf16LeBase64(std::wstring_view script) {
@@ -648,6 +649,8 @@ void RestoreAttributesOnReparseNodeOnly(
     } else if (EqualsIgnoreCase(target_path, kVirtualPathNetwork) ||
                EqualsIgnoreCase(target_path, kClsidNetwork)) {
         base_label = std::wstring(Tr(StringId::DesktopNetwork));
+    } else if (IsLinuxWslRootPath(target_path)) {
+        base_label = L"Linux";
     } else {
         const std::filesystem::path tp(target_path);
         if (!tp.filename().empty()) {
@@ -1341,7 +1344,7 @@ void CaptureCreatedItemBaseline(FileOpPairRecord& rec) noexcept {
         const uint64_t ph = HashNormalizedPathFnv1a64(parent_dir);
         auto it = group_index_by_hash.find(ph);
         if (it != group_index_by_hash.end() &&
-            ::_wcsicmp(groups[it->second].parent_dir.c_str(), parent_dir.c_str()) == 0) {
+            ArePathsEqualCaseAware(groups[it->second].parent_dir, parent_dir)) {
             groups[it->second].children.push_back(ChildEntry{std::move(child_name), &clean_p});
         } else if (it == group_index_by_hash.end()) {
             const size_t idx = groups.size();

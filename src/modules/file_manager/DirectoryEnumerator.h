@@ -245,6 +245,32 @@ public:
         core::EventBus* event_bus,
         std::function<void()> on_updated = nullptr);
 
+    // WSL / Linux Namespace (Plan 9 Network Provider, zero VM wakeup)
+    struct WslDistroInfo {
+        std::wstring name;      // e.g. L"Ubuntu"
+        std::wstring root_path; // e.g. L"\\\\wsl.localhost\\Ubuntu"
+
+        bool operator==(const WslDistroInfo& other) const noexcept {
+            return name == other.name && root_path == other.root_path;
+        }
+    };
+
+    // Fast registry check (respects System.IsPinnedToNameSpaceTree == 0 opt-out).
+    [[nodiscard]] static bool IsWslLinuxNamespaceRegistered() noexcept;
+
+    // Enumerates installed WSL distros via native WNetOpenEnumW("Plan 9 Network Provider")
+    // without waking up stopped WSL2 VMs. Must be called off the UI thread.
+    [[nodiscard]] static std::vector<WslDistroInfo> EnumerateWslDistros();
+
+    // O(1) in-memory read of the last enumerated WSL distros (zero I/O on UI thread).
+    [[nodiscard]] static std::vector<WslDistroInfo> GetCachedWslDistros();
+
+    // Asynchronously refreshes cached WSL distros on the MTA thread pool.
+    static void RefreshWslDistrosAsync(
+        core::ThreadPool* thread_pool,
+        core::EventBus* event_bus,
+        std::function<void()> on_updated = nullptr);
+
     // Formats file size ("1.25 MB", "512 B"). Strictly returns empty L"" for directories.
     [[nodiscard]] static std::wstring FormatFileSizeForDisplay(
         uint64_t size_bytes,

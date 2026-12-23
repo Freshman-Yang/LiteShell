@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/DualTrackSearchEngine.h"
+#include "shell_view/DesktopNamespaceModel.h"
 #include "os/system/DriveStorageUtils.h"
 #include "common/Hash.h"
 #include "os/system/FileSystemUtils.h"
@@ -88,7 +89,9 @@ namespace {
 }
 
 [[nodiscard]] bool CanRecurseFolderPath(const std::wstring& folder_path) noexcept {
-    if (folder_path.empty() || folder_path.starts_with(L"::{")) {
+    if (folder_path.empty() ||
+        folder_path.starts_with(L"::{") ||
+        shell_view::IsLinuxWslRootPath(folder_path)) {
         return false;
     }
     if (StartsWithAsciiCaseInsensitive(folder_path, L"shell:")) {

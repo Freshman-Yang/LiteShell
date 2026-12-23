@@ -38,6 +38,130 @@ struct ProcessDriveLabelCache {
     std::atomic<bool> refresh_in_flight{false};
 };
 
+struct ProcessWslDistroCache {
+    std::shared_mutex mutex;
+    std::vector<DirectoryEnumerator::WslDistroInfo> distros;
+    bool populated = false;
+    std::atomic<bool> refresh_in_flight{false};
+};
+
+ProcessWslDistroCache& GetGlobalWslDistroCache() {
+    static ProcessWslDistroCache s_cache;
+    return s_cache;
+}
+
+[[nodiscard]] bool ReadRegDwordValue(
+    HKEY root,
+    const wchar_t* subkey,
+    const wchar_t* value_name,
+    DWORD& out_val) noexcept {
+    DWORD val = 0;
+    DWORD cb = sizeof(val);
+    DWORD type = 0;
+    const LSTATUS st = ::RegGetValueW(
+        root,
+        subkey,
+        value_name,
+        RRF_RT_REG_DWORD,
+        &type,
+        &val,
+        &cb);
+    if (st == ERROR_SUCCESS && type == REG_DWORD) {
+        out_val = val;
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool EnumerateWslDistrosFromRoot(
+    const wchar_t* server_root,
+    std::vector<DirectoryEnumerator::WslDistroInfo>& out) {
+    if (server_root == nullptr || server_root[0] == L'\0') {
+        return false;
+    }
+    std::wstring remote_name(server_root);
+    std::wstring provider_name(L"Plan 9 Network Provider");
+
+    NETRESOURCEW nr{};
+    nr.dwScope = RESOURCE_GLOBALNET;
+    nr.dwType = RESOURCETYPE_DISK;
+    nr.dwDisplayType = RESOURCEDISPLAYTYPE_SERVER;
+    nr.dwUsage = RESOURCEUSAGE_CONTAINER;
+    nr.lpRemoteName = remote_name.data();
+    nr.lpProvider = provider_name.data();
+
+    HANDLE hEnum = nullptr;
+    const DWORD open_rc = ::WNetOpenEnumW(
+        RESOURCE_GLOBALNET,
+        RESOURCETYPE_DISK,
+        0,
+        &nr,
+        &hEnum);
+    if (open_rc != NO_ERROR || hEnum == nullptr) {
+        return false;
+    }
+
+    std::vector<uint8_t> buf(16384u);
+    std::unordered_set<uint64_t> seen_hashes;
+    bool completed_cleanly = false;
+    while (true) {
+        DWORD count = static_cast<DWORD>(-1);
+        DWORD buf_size = static_cast<DWORD>(buf.size());
+        const DWORD enum_rc = ::WNetEnumResourceW(hEnum, &count, buf.data(), &buf_size);
+        if (enum_rc == ERROR_MORE_DATA && buf_size > buf.size() && buf_size <= (1024u * 1024u)) {
+            buf.resize(buf_size);
+            continue;
+        }
+        if (enum_rc == ERROR_NO_MORE_ITEMS) {
+            completed_cleanly = true;
+            break;
+        }
+        if (enum_rc != NO_ERROR) {
+            break;
+        }
+        const auto* items = reinterpret_cast<const NETRESOURCEW*>(buf.data());
+        for (DWORD i = 0; i < count; ++i) {
+            if (items[i].lpRemoteName == nullptr || items[i].lpRemoteName[0] == L'\0') {
+                continue;
+            }
+            std::wstring remote = shell_view::CanonicalizeLinuxWslPath(items[i].lpRemoteName);
+            while (remote.size() > 2 && (remote.back() == L'\\' || remote.back() == L'/')) {
+                remote.pop_back();
+            }
+            const size_t sep = remote.find_last_of(L"\\/");
+            if (sep == std::wstring::npos || sep + 1 >= remote.size()) {
+                continue;
+            }
+            std::wstring distro_name = remote.substr(sep + 1);
+            if (distro_name.empty()) {
+                continue;
+            }
+            const uint64_t h = HashNormalizedPathFnv1a64(remote);
+            if (!seen_hashes.insert(h).second) {
+                continue;
+            }
+            out.push_back(DirectoryEnumerator::WslDistroInfo{
+                std::move(distro_name),
+                std::move(remote),
+            });
+        }
+    }
+    ::WNetCloseEnum(hEnum);
+
+    if (!completed_cleanly && out.empty()) {
+        return false;
+    }
+
+    std::sort(
+        out.begin(),
+        out.end(),
+        [](const DirectoryEnumerator::WslDistroInfo& a,
+           const DirectoryEnumerator::WslDistroInfo& b) {
+            return ::StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
+        });
+    return true;
+}
+
 ProcessDriveLabelCache& GetGlobalDriveLabelCache() {
     static ProcessDriveLabelCache s_drive_cache;
     return s_drive_cache;
@@ -191,6 +315,9 @@ void ContiguousStringArena::Clear() noexcept {
 // ============================================================================
 
 std::wstring DirectoryEnumerator::NormalizeDirectoryPath(std::wstring_view raw_path) {
+    if (shell_view::IsLinuxWslPath(raw_path)) {
+        return shell_view::CanonicalizeLinuxWslPath(raw_path);
+    }
     std::wstring stripped = os::FileSystemUtils::StripExtendedLengthPrefix(raw_path);
     for (wchar_t& ch : stripped) {
         if (ch == L'/') {
@@ -462,6 +589,138 @@ void DirectoryEnumerator::RefreshDriveLabelsAsync(
     });
 }
 
+bool DirectoryEnumerator::IsWslLinuxNamespaceRegistered() noexcept {
+    constexpr wchar_t kLinuxClsidSubKey[] =
+        L"Software\\Classes\\CLSID\\{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}";
+    constexpr wchar_t kPinnedVal[] = L"System.IsPinnedToNameSpaceTree";
+
+    // Respect per-user opt-out first if explicitly set in HKCU.
+    DWORD val = 0;
+    if (ReadRegDwordValue(HKEY_CURRENT_USER, kLinuxClsidSubKey, kPinnedVal, val)) {
+        return val != 0;
+    }
+    if (ReadRegDwordValue(HKEY_LOCAL_MACHINE, kLinuxClsidSubKey, kPinnedVal, val)) {
+        return val != 0;
+    }
+    // Fallback for legacy WSL1/Lxss installations where CLSID might not be pinned yet.
+    HKEY hLxss = nullptr;
+    if (::RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Lxss",
+            0,
+            KEY_READ,
+            &hLxss) == ERROR_SUCCESS &&
+        hLxss != nullptr) {
+        DWORD subkey_count = 0;
+        const bool has_subkeys =
+            (::RegQueryInfoKeyW(
+                 hLxss, nullptr, nullptr, nullptr, &subkey_count,
+                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) &&
+            (subkey_count > 0);
+        ::RegCloseKey(hLxss);
+        return has_subkeys;
+    }
+    return false;
+}
+
+std::vector<DirectoryEnumerator::WslDistroInfo> DirectoryEnumerator::EnumerateWslDistros() {
+    os::ScopedThreadErrorMode err_guard{};
+    std::vector<WslDistroInfo> distros;
+    bool ok = EnumerateWslDistrosFromRoot(shell_view::kVirtualPathLinux, distros);
+    if (!ok || distros.empty()) {
+        std::vector<WslDistroInfo> legacy;
+        if (EnumerateWslDistrosFromRoot(L"\\\\wsl$", legacy)) {
+            ok = true;
+            if (!legacy.empty()) {
+                distros = std::move(legacy);
+            }
+        }
+    }
+
+    if (ok && IsWslLinuxNamespaceRegistered()) {
+        auto& cache = GetGlobalWslDistroCache();
+        std::unique_lock write_lock(cache.mutex);
+        cache.distros = distros;
+        cache.populated = true;
+    }
+    return distros;
+}
+
+std::vector<DirectoryEnumerator::WslDistroInfo> DirectoryEnumerator::GetCachedWslDistros() {
+    auto& cache = GetGlobalWslDistroCache();
+    std::shared_lock read_lock(cache.mutex);
+    return cache.distros;
+}
+
+void DirectoryEnumerator::RefreshWslDistrosAsync(
+    core::ThreadPool* thread_pool,
+    core::EventBus* event_bus,
+    std::function<void()> on_updated) {
+    if (thread_pool == nullptr || !thread_pool->IsRunning()) {
+        return;
+    }
+    auto& cache = GetGlobalWslDistroCache();
+    if (!IsWslLinuxNamespaceRegistered()) {
+        bool changed = false;
+        {
+            std::unique_lock write_lock(cache.mutex);
+            if (!cache.distros.empty() || !cache.populated) {
+                cache.distros.clear();
+                cache.populated = true;
+                changed = true;
+            }
+        }
+        if (changed && on_updated) {
+            if (event_bus != nullptr && !event_bus->IsMainThread()) {
+                event_bus->PostCallbackToMainThread(std::move(on_updated));
+            } else {
+                on_updated();
+            }
+        }
+        return;
+    }
+
+    bool expected = false;
+    if (!cache.refresh_in_flight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    thread_pool->SubmitMta([event_bus, on_updated = std::move(on_updated)]() mutable {
+        auto& c = GetGlobalWslDistroCache();
+        os::ScopedThreadErrorMode err_guard{};
+        std::vector<WslDistroInfo> fresh;
+        bool ok = EnumerateWslDistrosFromRoot(shell_view::kVirtualPathLinux, fresh);
+        if (!ok || fresh.empty()) {
+            std::vector<WslDistroInfo> legacy;
+            if (EnumerateWslDistrosFromRoot(L"\\\\wsl$", legacy)) {
+                ok = true;
+                if (!legacy.empty()) {
+                    fresh = std::move(legacy);
+                }
+            }
+        }
+
+        bool changed = false;
+        if (ok) {
+            std::unique_lock write_lock(c.mutex);
+            if (!c.populated || c.distros != fresh) {
+                c.distros = std::move(fresh);
+                c.populated = true;
+                changed = true;
+            }
+        }
+        c.refresh_in_flight.store(false, std::memory_order_release);
+
+        if (changed && on_updated) {
+            if (event_bus != nullptr && !event_bus->IsMainThread()) {
+                event_bus->PostCallbackToMainThread(std::move(on_updated));
+            } else {
+                on_updated();
+            }
+        }
+    });
+}
+
 std::wstring DirectoryEnumerator::FormatFileSizeForDisplay(
     uint64_t size_bytes,
     bool is_directory) {
@@ -621,6 +880,12 @@ void DirectoryEnumerator::SortEntryIndices(
                 if (a.is_directory && b.is_directory) {
                     // When sorting by Size, top folders secondary-sort by Name.
                     cmp = ::StrCmpLogicalW(a.display_name.data(), b.display_name.data());
+                    if (cmp == 0) {
+                        cmp = ::StrCmpLogicalW(a.raw_name.data(), b.raw_name.data());
+                    }
+                    if (cmp == 0) {
+                        cmp = a.raw_name.compare(b.raw_name);
+                    }
                     return cmp < 0;
                 }
                 if (a.file_size != b.file_size) {
@@ -653,6 +918,10 @@ void DirectoryEnumerator::SortEntryIndices(
             cmp = ::StrCmpLogicalW(a.display_name.data(), b.display_name.data());
             if (cmp == 0) {
                 cmp = ::StrCmpLogicalW(a.raw_name.data(), b.raw_name.data());
+            }
+            if (cmp == 0) {
+                // Deterministic tie-breaker for case-sensitive Linux/WSL siblings (e.g. "Makefile" vs "makefile").
+                cmp = a.raw_name.compare(b.raw_name);
             }
         }
 
@@ -1013,7 +1282,9 @@ void DirectoryEnumerator::AdoptCachedSnapshotAndWatch(
         watch_dir = desktop_model_ != nullptr
             ? desktop_model_->GetPersonalDesktopPath().wstring()
             : std::wstring{};
-    } else if (watch_dir.starts_with(L"shell:") || watch_dir.starts_with(L"::{")) {
+    } else if (watch_dir.starts_with(L"shell:") ||
+               watch_dir.starts_with(L"::{") ||
+               shell_view::IsLinuxWslRootPath(watch_dir)) {
         watch_dir.clear();
     }
 
@@ -1390,6 +1661,39 @@ void DirectoryEnumerator::ExecuteScanOnMta(
         return;
     }
 
+    // Virtual WSL / Linux root ("\\wsl.localhost") via Plan 9 Network Provider (zero VM wakeup)
+    if (shell_view::IsLinuxWslRootPath(folder_path)) {
+        StopDirectoryWatcher();
+        snapshot->folder_path = std::wstring(shell_view::kVirtualPathLinux);
+        snapshot->is_read_only_volume = true;
+        const std::vector<WslDistroInfo> distros = EnumerateWslDistros();
+        if (!lifetime->alive.load(std::memory_order_acquire) ||
+            lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
+            return;
+        }
+        snapshot->entries.reserve(distros.size());
+        const std::wstring_view distro_type_label = TrZhEn(L"Linux 发行版", L"Linux distribution");
+        for (const auto& distro : distros) {
+            DirectoryEntry entry{};
+            entry.id_hash = HashNormalizedPathFnv1a64(distro.root_path);
+            entry.full_path = snapshot->string_arena.Allocate(distro.root_path);
+            entry.raw_name = snapshot->string_arena.Allocate(distro.name);
+            entry.display_name = entry.raw_name;
+            entry.type_name = snapshot->string_arena.Allocate(distro_type_label);
+            // Standard directory attributes; Windows Shell resolves \\wsl.localhost\<Distro>
+            // to the native network-share folder icon (imageres.dll,-143) without waking WSL.
+            entry.file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+            entry.visual_name_weight = ComputeVisualLengthWeight(entry.display_name);
+            entry.is_directory = true;
+            entry.kind = shell_view::ShellItemKind::Directory;
+            snapshot->entries.push_back(entry);
+        }
+        SortEntryIndices(snapshot->entries, snapshot->sorted_indices, sort_field, sort_ascending, folders_first);
+        snapshot->status = snapshot->entries.empty() ? EnumerationStatus::Empty : EnumerationStatus::Ok;
+        deliver_to_main(snapshot);
+        return;
+    }
+
     // Standard or Extended-Length Physical / UNC Directory Scan
     snapshot->is_read_only_volume = os::DriveStorageUtils::IsPathOnReadOnlyVolume(folder_path);
     os::ScopedThreadErrorMode enum_err_guard{};
@@ -1412,7 +1716,9 @@ void DirectoryEnumerator::ExecuteScanOnMta(
         DWORD err = ::GetLastError();
 
         // Deep-Water Guard 4: SMB/NAS Interactive Credential Authentication
+        // (Skip for WSL Plan 9 paths, which do not use SMB interactive credentials.)
         if (shell_view::NativeContextMenuHost::IsNetworkUncPath(folder_path) &&
+            !shell_view::IsLinuxWslPath(folder_path) &&
             (err == ERROR_ACCESS_DENIED ||
              err == ERROR_LOGON_FAILURE ||
              err == ERROR_INVALID_PASSWORD ||
@@ -1742,6 +2048,11 @@ void DirectoryEnumerator::EnumerateSubfoldersAsync(
                 subfolders.emplace_back(
                     GetCachedDriveDisplayLabel(letter, dtype),
                     std::wstring(root_path));
+            }
+        } else if (shell_view::IsLinuxWslRootPath(parent_path)) {
+            const std::vector<WslDistroInfo> distros = EnumerateWslDistros();
+            for (const auto& d : distros) {
+                subfolders.emplace_back(d.name, d.root_path);
             }
         } else {
             std::wstring actual_dir = parent_path;

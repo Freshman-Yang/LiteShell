@@ -1,6 +1,7 @@
 #include "os/pch.h"
 #include "modules/file_manager/FileManagerStateStore.h"
 #include "modules/file_manager/DirectoryEnumerator.h"
+#include "shell_view/DesktopNamespaceModel.h"
 #include "common/Constants.h"
 #include "os/system/FileSystemUtils.h"
 #include <charconv>
@@ -84,13 +85,7 @@ bool TryParseBool(std::string_view sv, bool& out_val) noexcept {
 }
 
 [[nodiscard]] bool PathsEqualOrdinalIgnoreCase(std::wstring_view a, std::wstring_view b) noexcept {
-    return a.size() == b.size() &&
-           ::CompareStringOrdinal(
-               a.data(),
-               static_cast<int>(a.size()),
-               b.data(),
-               static_cast<int>(b.size()),
-               TRUE) == CSTR_EQUAL;
+    return shell_view::ArePathsEqualCaseAware(a, b);
 }
 
 [[nodiscard]] std::string WideToUtf8(std::wstring_view wide) {

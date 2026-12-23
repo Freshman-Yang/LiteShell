@@ -184,6 +184,9 @@ namespace {
     if (raw == kClsidNetwork || raw == kVirtualPathNetwork) {
         return std::wstring(kVirtualPathNetwork);
     }
+    if (IsLinuxWslPath(raw)) {
+        return CanonicalizeLinuxWslPath(raw);
+    }
     if (IsControlPanelVirtualPath(raw)) {
         return std::wstring(kVirtualPathControlPanel);
     }
@@ -211,6 +214,9 @@ namespace {
     }
     if (stripped == kVirtualPathNetwork || stripped == kClsidNetwork) {
         return std::wstring(Tr(StringId::DesktopNetwork));
+    }
+    if (IsLinuxWslRootPath(stripped)) {
+        return L"Linux";
     }
     if (stripped == kVirtualPathDesktop) {
         return is_en ? L"Desktop" : ZhUiC(L"桌面");
@@ -358,6 +364,9 @@ namespace {
 }
 
 [[nodiscard]] std::wstring NormalizePathForKnownFolderMatch(std::wstring_view raw) {
+    if (IsLinuxWslPath(raw)) {
+        return CanonicalizeLinuxWslPath(raw);
+    }
     std::wstring s = FileSystemUtils::StripExtendedLengthPrefix(TrimQuotesAndSpaces(raw));
     for (wchar_t& ch : s) {
         if (ch == L'/') {
@@ -385,6 +394,13 @@ namespace {
         clean_dir == kClsidUserFiles) {
         return true;
     }
+    if (IsLinuxWslRootPath(clean_dir)) {
+        return false;
+    }
+    if (IsLinuxWslDistroRootPath(clean_dir)) {
+        // Avoid GetFileAttributesW on UI thread which would cold-boot a stopped WSL2 VM.
+        return true;
+    }
     if (clean_dir.starts_with(L"shell:") ||
         clean_dir.starts_with(L"::{") ||
         IsControlPanelVirtualPath(clean_dir)) {
@@ -396,10 +412,16 @@ namespace {
 }
 
 [[nodiscard]] std::wstring CanonicalizeQuickAccessCompareKey(std::wstring_view raw_path) {
+    if (IsLinuxWslPath(raw_path)) {
+        return CanonicalizeLinuxWslPath(raw_path);
+    }
     if (raw_path.starts_with(L"shell:") || raw_path.starts_with(L"::{")) {
         return CanonicalizeVirtualShellPath(raw_path);
     }
     const std::wstring norm = NormalizePathForKnownFolderMatch(raw_path);
+    if (IsLinuxWslPath(norm)) {
+        return CanonicalizeLinuxWslPath(norm);
+    }
     if (norm.starts_with(L"shell:") || norm.starts_with(L"::{")) {
         return CanonicalizeVirtualShellPath(norm);
     }
@@ -435,21 +457,6 @@ namespace {
         }
     }
     return false;
-}
-
-[[nodiscard]] bool StartsWithFolderPrefixIgnoreCase(
-    std::wstring_view full_norm,
-    std::wstring_view prefix_norm) noexcept {
-    if (prefix_norm.empty() || full_norm.size() <= prefix_norm.size()) {
-        return false;
-    }
-    if (prefix_norm.back() != L'\\' && full_norm[prefix_norm.size()] != L'\\') {
-        return false;
-    }
-    return ::CompareStringOrdinal(
-               full_norm.data(), static_cast<int>(prefix_norm.size()),
-               prefix_norm.data(), static_cast<int>(prefix_norm.size()),
-               TRUE) == CSTR_EQUAL;
 }
 
 [[nodiscard]] bool EqualsPathIgnoreCase(
@@ -1118,14 +1125,18 @@ bool PinnedItemsManager::PinItem(
                 clean_dir = unpacked.target;
             }
         }
+        if (IsLinuxWslPath(clean_dir)) {
+            clean_dir = CanonicalizeLinuxWslPath(clean_dir);
+        }
         if (!IsValidQuickAccessDirectoryTarget(clean_dir)) {
             return false;
         }
 
         const std::string qa_id = ComputeShortHashId(clean_dir);
+        const uint64_t clean_hash = HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(clean_dir));
         for (const auto& existing : cfg.quick_access_items) {
             if (existing.id == qa_id ||
-                HashNormalizedPathFnv1a64(existing.target_path) == HashNormalizedPathFnv1a64(clean_dir)) {
+                HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(existing.target_path)) == clean_hash) {
                 return true; // Already pinned
             }
         }
@@ -1630,14 +1641,17 @@ bool PinnedItemsManager::InsertOrMoveQuickAccessItem(
             clean_dir = unpacked.target;
         }
     }
+    if (IsLinuxWslPath(clean_dir)) {
+        clean_dir = CanonicalizeLinuxWslPath(clean_dir);
+    }
 
     const std::string qa_id = ComputeShortHashId(clean_dir);
-    const uint64_t clean_hash = HashNormalizedPathFnv1a64(CanonicalizeVirtualShellPath(clean_dir));
+    const uint64_t clean_hash = HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(clean_dir));
 
     for (size_t old_idx = 0; old_idx < cfg.quick_access_items.size(); ++old_idx) {
         const auto& existing = cfg.quick_access_items[old_idx];
         const uint64_t existing_hash =
-            HashNormalizedPathFnv1a64(CanonicalizeVirtualShellPath(existing.target_path));
+            HashNormalizedPathFnv1a64(CanonicalizeQuickAccessCompareKey(existing.target_path));
         if (existing.id == qa_id || existing_hash == clean_hash) {
             size_t target_idx = (std::min)(insert_index, cfg.quick_access_items.size());
             if (old_idx < target_idx && target_idx > 0) {
@@ -1722,24 +1736,49 @@ bool PinnedItemsManager::SyncPathsRenamedOrMoved(
     // preventing O(N*M) repeated normalization and chain-applying multiple pairs within one batch.
     auto find_best_match = [&](const std::wstring& path_norm,
                                bool dir_pairs_only,
-                               bool& out_exact) -> const NormMovePair* {
+                               bool& out_exact,
+                               size_t& out_matched_len) -> const NormMovePair* {
         const NormMovePair* best_prefix = nullptr;
+        size_t best_prefix_len = 0;
         out_exact = false;
+        out_matched_len = 0;
         for (const auto& mp : valid_pairs) {
             if (dir_pairs_only && !mp.is_directory) {
                 continue;
             }
-            if (EqualsPathIgnoreCase(path_norm, mp.old_norm)) {
+            if (ArePathsEqualCaseAware(path_norm, mp.old_norm)) {
                 out_exact = true;
+                out_matched_len = path_norm.size();
                 return &mp;
             }
-            if (mp.is_directory && StartsWithFolderPrefixIgnoreCase(path_norm, mp.old_norm)) {
+            size_t matched_len = 0;
+            if (mp.is_directory &&
+                IsPathEqualOrDescendantCaseAware(path_norm, mp.old_norm, &matched_len) &&
+                matched_len < path_norm.size()) {
                 if (best_prefix == nullptr || mp.old_norm.size() > best_prefix->old_norm.size()) {
                     best_prefix = &mp;
+                    best_prefix_len = matched_len;
                 }
             }
         }
+        out_matched_len = best_prefix_len;
         return best_prefix;
+    };
+
+    auto rebase_matched_path = [](const std::wstring& new_base,
+                                  const std::wstring& path_norm,
+                                  bool exact,
+                                  size_t matched_len) -> std::wstring {
+        if (exact) {
+            return new_base;
+        }
+        std::wstring_view tail = std::wstring_view(path_norm).substr(matched_len);
+        std::wstring out = new_base;
+        if (!out.empty() && !tail.empty() && out.back() != L'\\' && tail.front() != L'\\') {
+            out.push_back(L'\\');
+        }
+        out.append(tail);
+        return out;
     };
 
     core::PinnedConfig cfg = config_center_->GetPinnedConfig();
@@ -1757,12 +1796,13 @@ bool PinnedItemsManager::SyncPathsRenamedOrMoved(
             }
             const std::wstring qa_norm = NormalizePathForKnownFolderMatch(qa.target_path);
             bool exact = false;
-            const NormMovePair* mp = find_best_match(qa_norm, true, exact);
+            size_t matched_len = 0;
+            const NormMovePair* mp = find_best_match(qa_norm, true, exact, matched_len);
             if (mp == nullptr) {
                 continue;
             }
             const std::wstring updated_path =
-                exact ? mp->new_norm : (mp->new_norm + qa_norm.substr(mp->old_norm.size()));
+                rebase_matched_path(mp->new_norm, qa_norm, exact, matched_len);
             if (updated_path == qa_norm) {
                 continue;
             }
@@ -1809,12 +1849,13 @@ bool PinnedItemsManager::SyncPathsRenamedOrMoved(
             bool wd_already_updated = false;
             const std::wstring target_norm = NormalizePathForKnownFolderMatch(item.target);
             bool target_exact = false;
-            const NormMovePair* target_mp = find_best_match(target_norm, false, target_exact);
+            size_t target_matched_len = 0;
+            const NormMovePair* target_mp =
+                find_best_match(target_norm, false, target_exact, target_matched_len);
             if (target_mp != nullptr) {
                 const std::wstring updated_target =
-                    target_exact
-                        ? target_mp->new_norm
-                        : (target_mp->new_norm + target_norm.substr(target_mp->old_norm.size()));
+                    rebase_matched_path(
+                        target_mp->new_norm, target_norm, target_exact, target_matched_len);
                 if (updated_target != target_norm) {
                     item.target = updated_target;
                     if (target_exact) {
@@ -1825,7 +1866,7 @@ bool PinnedItemsManager::SyncPathsRenamedOrMoved(
                             const std::wstring old_parent = NormalizePathForKnownFolderMatch(
                                 std::filesystem::path(target_mp->old_norm).parent_path().wstring());
                             const std::wstring wd_norm = NormalizePathForKnownFolderMatch(item.working_dir);
-                            if (!old_parent.empty() && EqualsPathIgnoreCase(wd_norm, old_parent)) {
+                            if (!old_parent.empty() && ArePathsEqualCaseAware(wd_norm, old_parent)) {
                                 item.working_dir = NormalizePathForKnownFolderMatch(
                                     std::filesystem::path(updated_target).parent_path().wstring());
                                 wd_already_updated = true;
@@ -1858,10 +1899,11 @@ bool PinnedItemsManager::SyncPathsRenamedOrMoved(
                 !item.working_dir.starts_with(L"::{")) {
                 const std::wstring wd_norm = NormalizePathForKnownFolderMatch(item.working_dir);
                 bool wd_exact = false;
-                const NormMovePair* wd_mp = find_best_match(wd_norm, true, wd_exact);
+                size_t wd_matched_len = 0;
+                const NormMovePair* wd_mp = find_best_match(wd_norm, true, wd_exact, wd_matched_len);
                 if (wd_mp != nullptr) {
                     const std::wstring updated_wd =
-                        wd_exact ? wd_mp->new_norm : (wd_mp->new_norm + wd_norm.substr(wd_mp->old_norm.size()));
+                        rebase_matched_path(wd_mp->new_norm, wd_norm, wd_exact, wd_matched_len);
                     if (updated_wd != wd_norm) {
                         item.working_dir = updated_wd;
                         list_changed = true;

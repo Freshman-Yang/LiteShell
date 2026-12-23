@@ -4,6 +4,7 @@
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
 #include "modules/file_manager/DirectoryEnumerator.h"
+#include "shell_view/DesktopNamespaceModel.h"
 #include "shell_view/IconExtractionPipeline.h"
 
 namespace liteshell::modules::file_manager {
@@ -602,12 +603,7 @@ void PreviewPaneHost::UnloadIfMatchingPath(std::wstring_view target_path) noexce
     }
     const std::wstring clean_active = os::FileSystemUtils::StripExtendedLengthPrefix(active_file_path_);
     const std::wstring clean_target = os::FileSystemUtils::StripExtendedLengthPrefix(target_path);
-    if (::CompareStringOrdinal(
-            clean_active.data(),
-            static_cast<int>(clean_active.size()),
-            clean_target.data(),
-            static_cast<int>(clean_target.size()),
-            TRUE) == CSTR_EQUAL) {
+    if (shell_view::ArePathsEqualCaseAware(clean_active, clean_target)) {
         UnloadCurrentPreviewSync(400);
     }
 }
@@ -621,27 +617,8 @@ void PreviewPaneHost::UnloadIfMatchingAnyPath(std::span<const std::wstring> targ
         if (p.empty()) {
             continue;
         }
-        std::wstring clean_p = os::FileSystemUtils::StripExtendedLengthPrefix(p);
-        if (::CompareStringOrdinal(
-                clean_active.data(),
-                static_cast<int>(clean_active.size()),
-                clean_p.data(),
-                static_cast<int>(clean_p.size()),
-                TRUE) == CSTR_EQUAL) {
-            UnloadCurrentPreviewSync(400);
-            return;
-        }
-        // Also unload if renaming/deleting an ancestor folder containing active_file_path_
-        if (!clean_p.empty() && clean_p.back() != L'\\') {
-            clean_p.push_back(L'\\');
-        }
-        if (clean_active.size() > clean_p.size() &&
-            ::CompareStringOrdinal(
-                clean_active.data(),
-                static_cast<int>(clean_p.size()),
-                clean_p.data(),
-                static_cast<int>(clean_p.size()),
-                TRUE) == CSTR_EQUAL) {
+        const std::wstring clean_p = os::FileSystemUtils::StripExtendedLengthPrefix(p);
+        if (shell_view::IsPathEqualOrDescendantCaseAware(clean_active, clean_p)) {
             UnloadCurrentPreviewSync(400);
             return;
         }

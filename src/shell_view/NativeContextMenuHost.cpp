@@ -47,7 +47,7 @@ namespace {
 }
 
 [[nodiscard]] bool IsVirtualShellNodePath(std::wstring_view path) noexcept {
-    if (path.starts_with(L"::{") || IsControlPanelVirtualPath(path)) {
+    if (path.starts_with(L"::{") || IsControlPanelVirtualPath(path) || IsLinuxWslRootPath(path)) {
         return true;
     }
     if (path.size() >= 6) {
@@ -1993,7 +1993,7 @@ namespace {
         }
         if (out_parent_dir.empty()) {
             out_parent_dir = parent;
-        } else if (::_wcsicmp(out_parent_dir.c_str(), parent.c_str()) != 0) {
+        } else if (!ArePathsEqualCaseAware(out_parent_dir, parent)) {
             return false;
         }
         out_leaf_names.push_back(leaf);
@@ -2321,27 +2321,83 @@ void NativeContextMenuHost::LaunchTerminalInDirectory(
     wchar_t wt_path[MAX_PATH]{};
     const DWORD wt_found = ::SearchPathW(nullptr, L"wt.exe", nullptr, MAX_PATH, wt_path, nullptr);
 
+    auto escape_for_wt_win_dir = [](std::wstring_view raw) {
+        std::wstring out;
+        out.reserve(raw.size() + 4);
+        for (const wchar_t ch : raw) {
+            // wt.exe splits subcommands on ';' even inside quotes; escape as '\;'
+            if (ch == L';') {
+                out += L"\\;";
+            } else {
+                out.push_back(ch);
+            }
+        }
+        if (out.ends_with(L'\\')) {
+            out.push_back(L'.');
+        }
+        return out;
+    };
+
+    auto quote_win32_arg = [](std::wstring_view raw, bool escape_wt_semicolon) {
+        std::wstring out;
+        out.reserve(raw.size() + 8);
+        out.push_back(L'"');
+        size_t backslashes = 0;
+        for (const wchar_t ch : raw) {
+            if (ch == L'\\') {
+                ++backslashes;
+            } else if (ch == L'"') {
+                out.append(backslashes * 2 + 1, L'\\');
+                out.push_back(L'"');
+                backslashes = 0;
+            } else if (escape_wt_semicolon && ch == L';') {
+                out.append(backslashes, L'\\');
+                backslashes = 0;
+                out += L"\\;";
+            } else {
+                out.append(backslashes, L'\\');
+                backslashes = 0;
+                out.push_back(ch);
+            }
+        }
+        out.append(backslashes * 2, L'\\');
+        out.push_back(L'"');
+        return out;
+    };
+
     os::LaunchRequest req{};
     req.kind = os::LaunchTargetKind::Win32App;
     req.run_as_admin = run_as_admin;
+
+    // For WSL paths, open the target distribution's native Linux shell directly in the matching
+    // POSIX directory (zero UNC/Z: drive workarounds). Use --distribution instead of -d so wt.exe
+    // never confuses it with its own -d (--startingDirectory) option.
+    std::wstring wsl_distro;
+    std::wstring wsl_posix;
+    if (!clean_dir.empty() && TryParseLinuxWslPath(clean_dir, &wsl_distro, &wsl_posix)) {
+        req.working_dir = os::ProcessLauncher::ExpandEnvStrings(L"%USERPROFILE%");
+        if (wt_found > 0 && wt_found < MAX_PATH) {
+            req.target = wt_path;
+            req.arguments = L"wsl.exe --distribution " + quote_win32_arg(wsl_distro, true) +
+                            L" --cd " + quote_win32_arg(wsl_posix, true);
+        } else {
+            req.target = L"wsl.exe";
+            req.arguments = L"--distribution " + quote_win32_arg(wsl_distro, false) +
+                            L" --cd " + quote_win32_arg(wsl_posix, false);
+        }
+        os::ProcessLauncher::LaunchAsync(std::move(req));
+        return;
+    }
+
+    if (IsLinuxWslRootPath(clean_dir)) {
+        clean_dir.clear();
+    }
+
     req.working_dir = clean_dir;
     if (wt_found > 0 && wt_found < MAX_PATH) {
         req.target = wt_path;
         if (!clean_dir.empty()) {
-            std::wstring wt_dir;
-            wt_dir.reserve(clean_dir.size() + 4);
-            for (const wchar_t ch : clean_dir) {
-                // wt.exe splits subcommands on ';' even inside quotes; escape as '\;'
-                if (ch == L';') {
-                    wt_dir += L"\\;";
-                } else {
-                    wt_dir.push_back(ch);
-                }
-            }
-            if (wt_dir.ends_with(L'\\')) {
-                wt_dir.push_back(L'.');
-            }
-            req.arguments = L"-d \"" + wt_dir + L"\"";
+            req.arguments = L"-d \"" + escape_for_wt_win_dir(clean_dir) + L"\"";
         }
     } else {
         req.target = L"powershell.exe";
@@ -3038,37 +3094,44 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         }
 
         if (!physical_paths.empty()) {
-            // Avoid O(N) synchronous GetFileAttributesW syscalls on UI thread for large multi-selections;
-            // ShellContextExtensionManager skips third-party handlers above large_selection_threshold anyway.
-            constexpr size_t kMaxSyncAttrProbeCount = 64u;
-            bool multi_all_dirs = (physical_paths.size() <= kMaxSyncAttrProbeCount);
-            bool multi_all_files = (physical_paths.size() <= kMaxSyncAttrProbeCount);
-            if (physical_paths.size() <= kMaxSyncAttrProbeCount) {
-                for (const auto& pp : physical_paths) {
-                    const DWORD attrs = ::GetFileAttributesW(
-                        os::FileSystemUtils::ToExtendedLengthPath(pp).c_str());
-                    const bool is_dir = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
-                    if (is_dir) {
-                        multi_all_files = false;
-                    } else {
-                        multi_all_dirs = false;
-                    }
-                    if (!multi_all_dirs && !multi_all_files) {
-                        break;
-                    }
-                }
-            }
-            append_third_party_extensions(
-                menu_items, physical_paths, false, multi_all_dirs, multi_all_files);
-
             // Share a single heap-allocated path vector across all menu closures instead of 6x deep copies.
             auto shared_phys = std::make_shared<std::vector<std::wstring>>(physical_paths);
             bool any_read_only = false;
+            bool any_wsl_distro_root = false;
             for (const auto& p : *shared_phys) {
-                if (os::DriveStorageUtils::IsPathOnReadOnlyVolume(p)) {
+                if (IsLinuxWslRootPath(p) || IsLinuxWslDistroRootPath(p)) {
                     any_read_only = true;
+                    any_wsl_distro_root = true;
                     break;
                 }
+                if (os::DriveStorageUtils::IsPathOnReadOnlyVolume(p)) {
+                    any_read_only = true;
+                }
+            }
+
+            // Avoid O(N) synchronous GetFileAttributesW syscalls on UI thread for large multi-selections
+            // and never probe WSL distro roots (would cold-boot stopped WSL2 VMs on UI thread).
+            if (!any_wsl_distro_root) {
+                constexpr size_t kMaxSyncAttrProbeCount = 64u;
+                bool multi_all_dirs = (physical_paths.size() <= kMaxSyncAttrProbeCount);
+                bool multi_all_files = (physical_paths.size() <= kMaxSyncAttrProbeCount);
+                if (physical_paths.size() <= kMaxSyncAttrProbeCount) {
+                    for (const auto& pp : physical_paths) {
+                        const DWORD attrs = ::GetFileAttributesW(
+                            os::FileSystemUtils::ToExtendedLengthPath(pp).c_str());
+                        const bool is_dir = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+                        if (is_dir) {
+                            multi_all_files = false;
+                        } else {
+                            multi_all_dirs = false;
+                        }
+                        if (!multi_all_dirs && !multi_all_files) {
+                            break;
+                        }
+                    }
+                }
+                append_third_party_extensions(
+                    menu_items, physical_paths, false, multi_all_dirs, multi_all_files);
             }
 
             // Built-in Windows 11 Compress to > (ZIP / 7z / TAR) & Send to
@@ -3079,14 +3142,16 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
                         org_items.push_back(std::move(*compress_sub));
                     }
                 }
-                if (auto send_to = BuildSendToSubmenuItem(
-                        *shared_phys,
-                        owner_hwnd,
-                        thread_pool,
-                        file_op,
-                        desktop_model,
-                        render_engine)) {
-                    org_items.push_back(std::move(*send_to));
+                if (!any_wsl_distro_root) {
+                    if (auto send_to = BuildSendToSubmenuItem(
+                            *shared_phys,
+                            owner_hwnd,
+                            thread_pool,
+                            file_op,
+                            desktop_model,
+                            render_engine)) {
+                        org_items.push_back(std::move(*send_to));
+                    }
                 }
                 if (!org_items.empty()) {
                     append_separator_if_needed(menu_items);
@@ -3113,14 +3178,16 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
                     menu_items.push_back(std::move(cut_m));
                 }
 
-                ui::PopupMenuItem copy_m{};
-                copy_m.label = is_en ? L"Copy" : ZhUiC(L"复制");
-                copy_m.shortcut_hint = L"Ctrl+C";
-                copy_m.icon = core::FluentIconGlyph::Copy;
-                copy_m.on_invoke = [file_op, shared_phys, owner_hwnd]() {
-                    (void)file_op->WriteFilesToClipboard(*shared_phys, false, SanitizeOwnerHwnd(owner_hwnd));
-                };
-                menu_items.push_back(std::move(copy_m));
+                if (!any_wsl_distro_root) {
+                    ui::PopupMenuItem copy_m{};
+                    copy_m.label = is_en ? L"Copy" : ZhUiC(L"复制");
+                    copy_m.shortcut_hint = L"Ctrl+C";
+                    copy_m.icon = core::FluentIconGlyph::Copy;
+                    copy_m.on_invoke = [file_op, shared_phys, owner_hwnd]() {
+                        (void)file_op->WriteFilesToClipboard(*shared_phys, false, SanitizeOwnerHwnd(owner_hwnd));
+                    };
+                    menu_items.push_back(std::move(copy_m));
+                }
             }
 
             ui::PopupMenuItem copy_paths_m{};
@@ -3551,6 +3618,82 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             open_path_default(path_copy, true, 0);
         };
         menu_items.push_back(std::move(open_virt));
+        return menu_items;
+    }
+
+    // Object Type 11b: WSL / Linux Distribution Root (e.g. "\\wsl.localhost\Ubuntu")
+    if (IsLinuxWslDistroRootPath(clean_primary)) {
+        const std::wstring distro_root = CanonicalizeLinuxWslPath(clean_primary);
+
+        ui::PopupMenuItem open_it{};
+        open_it.label = is_en ? L"Open" : ZhUiC(L"打开");
+        open_it.shortcut_hint = L"Enter";
+        open_it.icon = core::FluentIconGlyph::FolderOpen;
+        open_it.is_default = false;
+        open_it.on_invoke = [open_path_default, distro_root]() {
+            open_path_default(distro_root, true, 0);
+        };
+        menu_items.push_back(std::move(open_it));
+
+        if (in_file_manager) {
+            ui::PopupMenuItem open_tab{};
+            open_tab.label = is_en ? L"Open in new tab" : ZhUiC(L"在新标签页中打开");
+            open_tab.icon = core::FluentIconGlyph::Add;
+            open_tab.on_invoke = [open_path_default, distro_root]() {
+                open_path_default(distro_root, true, 1);
+            };
+            menu_items.push_back(std::move(open_tab));
+        }
+
+        ui::PopupMenuItem open_win{};
+        open_win.label = is_en ? L"Open in new window" : ZhUiC(L"在新窗口中打开");
+        open_win.icon = core::FluentIconGlyph::OpenInNewWindow;
+        open_win.on_invoke = [open_path_default, distro_root]() {
+            open_path_default(distro_root, true, 2);
+        };
+        menu_items.push_back(std::move(open_win));
+
+        append_separator_if_needed(menu_items);
+
+        if (pinned_mgr != nullptr) {
+            if (auto pin_qa = make_pin_item(events::PinTargetArea::QuickAccess, distro_root)) {
+                menu_items.push_back(std::move(*pin_qa));
+            }
+        }
+        {
+            ui::PopupMenuItem term_it{};
+            term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
+            term_it.icon = core::FluentIconGlyph::Terminal;
+            term_it.on_invoke = [distro_root]() { LaunchTerminalInDirectory(distro_root); };
+            menu_items.push_back(std::move(term_it));
+        }
+        {
+            ui::PopupMenuItem copy_path{};
+            copy_path.label = is_en ? L"Copy as path" : ZhUiC(L"复制路径");
+            copy_path.shortcut_hint = L"Ctrl+Shift+C";
+            copy_path.icon = core::FluentIconGlyph::ClipboardList;
+            copy_path.on_invoke = [distro_root, owner_hwnd]() {
+                const std::array<std::wstring, 1> single{distro_root};
+                (void)FileOperationEngine::CopyQuotedPathsToClipboard(single, SanitizeOwnerHwnd(owner_hwnd));
+            };
+            menu_items.push_back(std::move(copy_path));
+        }
+
+        if (file_op != nullptr && FileOperationEngine::CanPasteFilesFromClipboard()) {
+            append_separator_if_needed(menu_items);
+            ui::PopupMenuItem paste_it{};
+            paste_it.label = is_en ? L"Paste" : ZhUiC(L"粘贴");
+            paste_it.shortcut_hint = L"Ctrl+V";
+            paste_it.icon = core::FluentIconGlyph::Paste;
+            paste_it.on_invoke = [file_op, distro_root, owner_hwnd]() {
+                (void)file_op->PasteFilesFromClipboardAsync(
+                    distro_root,
+                    SanitizeOwnerHwnd(owner_hwnd));
+            };
+            menu_items.push_back(std::move(paste_it));
+        }
+
+        append_properties_item({distro_root});
         return menu_items;
     }
 

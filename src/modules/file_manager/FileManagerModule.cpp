@@ -515,6 +515,9 @@ struct ParsedExplorerCommand {
         EqualsCaseInsensitiveAsciiW(path_str, L"shell:::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}")) {
         return std::wstring(shell_view::kVirtualPathNetwork);
     }
+    if (shell_view::IsLinuxWslRootPath(path_str)) {
+        return std::wstring(shell_view::kVirtualPathLinux);
+    }
 
     if (IsExternalSystemShellPath(path_str)) {
         if (out_open_externally != nullptr) {
@@ -546,6 +549,10 @@ struct ParsedExplorerCommand {
             if (EqualsCaseInsensitiveAsciiW(parsing_name, shell_view::kClsidNetwork)) {
                 ::CoTaskMemFree(pidl);
                 return std::wstring(shell_view::kVirtualPathNetwork);
+            }
+            if (shell_view::IsLinuxWslRootPath(parsing_name)) {
+                ::CoTaskMemFree(pidl);
+                return std::wstring(shell_view::kVirtualPathLinux);
             }
             if (IsExternalSystemShellPath(parsing_name)) {
                 ::CoTaskMemFree(pidl);

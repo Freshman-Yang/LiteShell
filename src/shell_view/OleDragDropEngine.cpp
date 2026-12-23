@@ -91,6 +91,9 @@ namespace {
 }
 
 [[nodiscard]] std::wstring NormalizeDirectoryForComparison(std::wstring_view raw_dir) {
+    if (IsLinuxWslPath(raw_dir)) {
+        return CanonicalizeLinuxWslPath(raw_dir);
+    }
     std::wstring clean = FileSystemUtils::StripExtendedLengthPrefix(raw_dir);
     for (wchar_t& ch : clean) {
         if (ch == L'/') {
@@ -104,34 +107,6 @@ namespace {
         clean.push_back(L'\\');
     }
     return clean;
-}
-
-[[nodiscard]] bool StartsWithPathPrefixIgnoreCase(
-    std::wstring_view path,
-    std::wstring_view prefix) noexcept {
-    if (prefix.empty() || path.size() < prefix.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < prefix.size(); ++i) {
-        wchar_t a = path[i];
-        wchar_t b = prefix[i];
-        if (a == L'/') a = L'\\';
-        if (b == L'/') b = L'\\';
-        if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a - L'A' + L'a');
-        if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b - L'A' + L'a');
-        if (a != b) {
-            return false;
-        }
-    }
-    if (path.size() == prefix.size()) {
-        return true;
-    }
-    const wchar_t last_prefix = prefix.back();
-    if (last_prefix == L'\\' || last_prefix == L'/') {
-        return true;
-    }
-    const wchar_t next_ch = path[prefix.size()];
-    return next_ch == L'\\' || next_ch == L'/';
 }
 
 struct DirectoryIdentity {
@@ -192,6 +167,39 @@ using PathBoolCache = std::unordered_map<std::wstring, bool>;
     const std::wstring clean_dir = NormalizeDirectoryForComparison(raw_dir_path);
     if (clean_dir.empty() || IsVirtualNodePath(clean_dir)) {
         return {};
+    }
+
+    // WSL Plan 9 UNC paths: lowercase host+distro for volume/share identity while preserving
+    // Linux VFS subpath case-sensitivity so sibling dirs like "Foo" and "foo" never collide.
+    if (IsLinuxWslPath(clean_dir)) {
+        std::wstring distro;
+        std::wstring posix;
+        if (!TryParseLinuxWslPath(clean_dir, &distro, &posix)) {
+            return {};
+        }
+        std::wstring distro_lower = distro;
+        for (wchar_t& ch : distro_lower) {
+            if (ch >= L'A' && ch <= L'Z') {
+                ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            }
+        }
+        std::wstring canon = std::wstring(kVirtualPathLinux) + L"\\" + distro_lower;
+        if (posix.size() > 1) {
+            canon.reserve(canon.size() + posix.size());
+            for (const wchar_t ch : posix) {
+                canon.push_back((ch == L'/') ? L'\\' : ch);
+            }
+        }
+        if (session_cache != nullptr) {
+            if (const auto it = session_cache->find(canon); it != session_cache->end()) {
+                return it->second;
+            }
+        }
+        DirectoryIdentity id{L"unc:\\\\wsl.localhost\\" + distro_lower, canon};
+        if (session_cache != nullptr) {
+            (*session_cache)[canon] = id;
+        }
+        return id;
     }
 
     std::wstring cache_key = clean_dir;
@@ -392,11 +400,11 @@ using PathBoolCache = std::unordered_map<std::wstring, bool>;
         if (IsVirtualNodePath(raw_src)) {
             continue;
         }
-        const std::wstring clean_src = FileSystemUtils::StripExtendedLengthPrefix(raw_src);
+        const std::wstring clean_src = NormalizeDirectoryForComparison(raw_src);
         if (clean_src.empty()) {
             continue;
         }
-        if (StartsWithPathPrefixIgnoreCase(clean_dest, clean_src)) {
+        if (IsPathEqualOrDescendantCaseAware(clean_dest, clean_src)) {
             return true;
         }
         // Regular files can never contain target_folder; skip CreateFileW + GetFinalPathNameByHandleW on files!
@@ -410,7 +418,7 @@ using PathBoolCache = std::unordered_map<std::wstring, bool>;
         if (!dst_id.canonical_dir.empty()) {
             const DirectoryIdentity src_id = ResolveDirectoryIdentity(clean_src, session_cache);
             if (!src_id.canonical_dir.empty() &&
-                StartsWithPathPrefixIgnoreCase(dst_id.canonical_dir, src_id.canonical_dir)) {
+                IsPathEqualOrDescendantCaseAware(dst_id.canonical_dir, src_id.canonical_dir)) {
                 return true;
             }
         }
@@ -938,6 +946,18 @@ void WriteDropDescriptionToDataObject(
         lookup_path = kClsidUserFiles;
     } else if (lookup_path == kVirtualPathNetwork) {
         lookup_path = kClsidNetwork;
+    } else if (IsLinuxWslRootPath(lookup_path)) {
+        wchar_t sys_dir[MAX_PATH]{};
+        const UINT sys_len = ::GetSystemDirectoryW(sys_dir, MAX_PATH);
+        const std::wstring wsl_exe =
+            (sys_len > 0 && sys_len < MAX_PATH)
+                ? (std::wstring(sys_dir, sys_len) + L"\\wsl.exe")
+                : L"C:\\Windows\\System32\\wsl.exe";
+        HICON h_large = nullptr;
+        if (::ExtractIconExW(wsl_exe.c_str(), 0, &h_large, nullptr, 1) > 0 && h_large != nullptr) {
+            return h_large;
+        }
+        lookup_path = kClsidLinux;
     }
 
     if (IsVirtualNodePath(lookup_path)) {
@@ -962,7 +982,9 @@ void WriteDropDescriptionToDataObject(
     SHFILEINFOW sfi{};
     // Avoid blocking UI thread on UNC shares by querying shell icon via attributes on remote paths
     if (clean.starts_with(L"\\\\")) {
-        const bool looks_file = (clean.find_last_of(L'.') > clean.find_last_of(L"\\/"));
+        // WSL distro names often contain dots (e.g. "Ubuntu-22.04"); always treat distro roots as folders.
+        const bool is_wsl_distro = IsLinuxWslDistroRootPath(clean);
+        const bool looks_file = !is_wsl_distro && (clean.find_last_of(L'.') > clean.find_last_of(L"\\/"));
         if (::SHGetFileInfoW(
                 clean.c_str(),
                 looks_file ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_DIRECTORY,

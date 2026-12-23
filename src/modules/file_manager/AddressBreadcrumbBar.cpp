@@ -58,10 +58,110 @@ namespace {
     }
 
     std::wstring work_dir = os::FileSystemUtils::StripExtendedLengthPrefix(current_path);
-    if (work_dir.empty() || work_dir.starts_with(L"shell:") || work_dir.starts_with(L"::{")) {
+    if (work_dir.empty() || work_dir.starts_with(L"shell:") || work_dir.starts_with(L"::{") ||
+        shell_view::IsLinuxWslRootPath(work_dir)) {
         return os::ProcessLauncher::ExpandEnvStrings(L"%USERPROFILE%");
     }
     return work_dir;
+}
+
+[[nodiscard]] std::wstring EscapeForWindowsTerminalArg(std::wstring_view raw) {
+    std::wstring out;
+    out.reserve(raw.size() + 4);
+    for (const wchar_t ch : raw) {
+        if (ch == L';') {
+            out += L"\\;";
+        } else {
+            out.push_back(ch);
+        }
+    }
+    if (out.ends_with(L'\\')) {
+        out.push_back(L'.');
+    }
+    return out;
+}
+
+[[nodiscard]] std::wstring QuoteWin32CommandLineArg(
+    std::wstring_view raw,
+    bool escape_wt_semicolon) {
+    std::wstring out;
+    out.reserve(raw.size() + 8);
+    out.push_back(L'"');
+    size_t backslashes = 0;
+    for (const wchar_t ch : raw) {
+        if (ch == L'\\') {
+            ++backslashes;
+        } else if (ch == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else if (escape_wt_semicolon && ch == L';') {
+            out.append(backslashes, L'\\');
+            backslashes = 0;
+            out += L"\\;";
+        } else {
+            out.append(backslashes, L'\\');
+            backslashes = 0;
+            out.push_back(ch);
+        }
+    }
+    out.append(backslashes * 2, L'\\');
+    out.push_back(L'"');
+    return out;
+}
+
+[[nodiscard]] std::wstring CollapseAndCanonicalizeLinuxWslPath(std::wstring_view raw_path) {
+    if (shell_view::IsLinuxWslRootPath(raw_path)) {
+        return std::wstring(shell_view::kVirtualPathLinux);
+    }
+    std::wstring path(raw_path);
+    for (wchar_t& ch : path) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+    }
+    if (path.size() >= 8 &&
+        path[0] == L'\\' && path[1] == L'\\' && path[2] == L'?' && path[3] == L'\\' &&
+        (path[4] == L'U' || path[4] == L'u') &&
+        (path[5] == L'N' || path[5] == L'n') &&
+        (path[6] == L'C' || path[6] == L'c') &&
+        path[7] == L'\\') {
+        path = L"\\\\" + path.substr(8);
+    }
+    if (!path.starts_with(L"\\\\")) {
+        return path;
+    }
+    const size_t host_end = path.find(L'\\', 2);
+    if (host_end == std::wstring::npos) {
+        return std::wstring(shell_view::kVirtualPathLinux);
+    }
+
+    std::vector<std::wstring> parts;
+    size_t pos = host_end + 1;
+    while (pos < path.size()) {
+        size_t next = path.find(L'\\', pos);
+        if (next == std::wstring::npos) {
+            next = path.size();
+        }
+        const std::wstring_view seg(path.data() + pos, next - pos);
+        if (!seg.empty() && seg != L".") {
+            if (seg == L"..") {
+                if (!parts.empty()) {
+                    parts.pop_back();
+                }
+            } else {
+                parts.emplace_back(seg);
+            }
+        }
+        pos = next + 1;
+    }
+
+    std::wstring out(shell_view::kVirtualPathLinux);
+    for (const auto& seg : parts) {
+        out.push_back(L'\\');
+        out.append(seg);
+    }
+    return out;
 }
 
 [[nodiscard]] bool StartsWithCaseInsensitiveAsciiW(
@@ -208,6 +308,10 @@ public:
                 }
             });
         AddChild(viewport_);
+    }
+
+    void BindIconPipeline(shell_view::IconExtractionPipeline* icon_pipeline) noexcept {
+        icon_pipeline_ = icon_pipeline;
     }
 
     void SetOnSelect(SelectCallback cb) {
@@ -461,11 +565,14 @@ private:
         } else {
             icon_glyph = TabBarController::ResolvePathIconGlyph(target_path);
         }
-        const ThemeBrushRole icon_role =
-            (icon_glyph == FluentIconGlyph::Folder || icon_glyph == FluentIconGlyph::FolderOpen)
-                ? ThemeBrushRole::AccentTextFill
-                : (hovered ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextSecondary);
-        ctx.brushes->DrawIconGlyph(ctx.dc, icon_glyph, icon_rc, icon_role, 14.0f);
+        if (!TabBarController::TryDrawSystemPathIcon(
+                ctx, icon_pipeline_, this, target_path, icon_rc, 14.0f, ctx.accumulated_opacity)) {
+            const ThemeBrushRole icon_role =
+                (icon_glyph == FluentIconGlyph::Folder || icon_glyph == FluentIconGlyph::FolderOpen)
+                    ? ThemeBrushRole::AccentTextFill
+                    : (hovered ? ThemeBrushRole::TextPrimary : ThemeBrushRole::TextSecondary);
+            ctx.brushes->DrawIconGlyph(ctx.dc, icon_glyph, icon_rc, icon_role, 14.0f);
+        }
 
         const float text_x = icon_rc.right + 8.0f;
         const float text_w = (std::max)(8.0f, item_rc.right - 8.0f - text_x);
@@ -483,6 +590,7 @@ private:
     }
 
     RectF card_rect_local_{};
+    shell_view::IconExtractionPipeline* icon_pipeline_ = nullptr;
     std::shared_ptr<ui::VirtualizedViewport> viewport_;
     std::vector<std::pair<std::wstring, std::wstring>> items_;
     std::optional<size_t> focused_index_;
@@ -693,6 +801,14 @@ AddressBreadcrumbBar::~AddressBreadcrumbBar() {
     }
 }
 
+void AddressBreadcrumbBar::BindIconPipeline(
+    shell_view::IconExtractionPipeline* icon_pipeline) noexcept {
+    icon_pipeline_ = icon_pipeline;
+    if (subfolder_overlay_) {
+        subfolder_overlay_->BindIconPipeline(icon_pipeline);
+    }
+}
+
 void AddressBreadcrumbBar::BindPopupOverlayContainer(ui::Widget* root_overlay_container) {
     if (overlay_container_ == root_overlay_container) {
         return;
@@ -704,6 +820,7 @@ void AddressBreadcrumbBar::BindPopupOverlayContainer(ui::Widget* root_overlay_co
     if (overlay_container_ != nullptr) {
         if (!subfolder_overlay_) {
             subfolder_overlay_ = std::make_shared<SubfolderDropdownOverlay>();
+            subfolder_overlay_->BindIconPipeline(icon_pipeline_);
             subfolder_overlay_->SetOnSelect([this](const std::wstring& path, bool open_in_new_tab, bool from_keyboard) {
                 if (open_in_new_tab && on_navigate_new_tab_) {
                     on_navigate_new_tab_(path);
@@ -1150,6 +1267,46 @@ std::vector<BreadcrumbSegment> AddressBreadcrumbBar::BuildBreadcrumbSegments(
         return out;
     }
 
+    if (shell_view::IsLinuxWslPath(stripped)) {
+        BreadcrumbSegment linux_seg{};
+        linux_seg.label = L"Linux";
+        linux_seg.target_path = shell_view::kVirtualPathLinux;
+        linux_seg.has_chevron = true;
+        out.push_back(std::move(linux_seg));
+
+        if (shell_view::IsLinuxWslRootPath(stripped)) {
+            return out;
+        }
+
+        // Canonicalize to \\wsl.localhost prefix and split distro + subfolders
+        const std::wstring canonical_wsl = shell_view::CanonicalizeLinuxWslPath(stripped);
+        const size_t root_len = std::wstring_view(shell_view::kVirtualPathLinux).size();
+        if (canonical_wsl.size() <= root_len + 1) {
+            return out;
+        }
+        std::wstring accum(shell_view::kVirtualPathLinux);
+        size_t pos = root_len + 1;
+        while (pos < canonical_wsl.size()) {
+            size_t next_sep = canonical_wsl.find(L'\\', pos);
+            if (next_sep == std::wstring::npos) {
+                next_sep = canonical_wsl.size();
+            }
+            const std::wstring part = canonical_wsl.substr(pos, next_sep - pos);
+            if (!part.empty()) {
+                accum.push_back(L'\\');
+                accum.append(part);
+
+                BreadcrumbSegment seg{};
+                seg.label = part;
+                seg.target_path = accum;
+                seg.has_chevron = true;
+                out.push_back(std::move(seg));
+            }
+            pos = next_sep + 1;
+        }
+        return out;
+    }
+
     // UNC Share Path ("\\Server\Share\Folder")
     if (stripped.size() >= 2 && stripped[0] == L'\\' && stripped[1] == L'\\') {
         size_t pos = 2;
@@ -1208,6 +1365,10 @@ bool AddressBreadcrumbBar::IsTerminalLaunchCommand(
         if (out_executable) *out_executable = L"wt.exe";
         return true;
     }
+    if (lower == L"wsl" || lower == L"wsl.exe" || lower == L"bash" || lower == L"bash.exe") {
+        if (out_executable) *out_executable = L"wsl.exe";
+        return true;
+    }
     return false;
 }
 
@@ -1220,7 +1381,7 @@ void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
         return;
     }
 
-    // 1. Check Strict Bare-Command Terminal Launch (cmd / powershell / pwsh / wt)
+    // 1. Check Strict Bare-Command Terminal Launch (cmd / powershell / pwsh / wt / wsl / bash)
     std::wstring term_exe;
     if (IsTerminalLaunchCommand(trimmed, &term_exe)) {
         std::wstring work_dir = ResolvePhysicalWorkingDirectoryForTerminal(current_path_);
@@ -1233,35 +1394,72 @@ void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
         req.target = term_exe;
         req.kind = os::LaunchTargetKind::Win32App;
 
-        if (term_exe == L"wt.exe") {
-            // Escape ';' as '\;' (wt.exe splits subcommands on ';' even inside quotes) and
-            // append '.' if work_dir ends with '\' so CommandLineToArgvW won't escape '\"'.
-            std::wstring wt_dir;
-            wt_dir.reserve(work_dir.size() + 4);
-            for (const wchar_t ch : work_dir) {
-                if (ch == L';') {
-                    wt_dir += L"\\;";
+        if (term_exe == L"wsl.exe") {
+            const std::wstring user_profile = os::ProcessLauncher::ExpandEnvStrings(L"%USERPROFILE%");
+            std::wstring wsl_distro;
+            std::wstring wsl_posix;
+            const bool in_wsl_distro =
+                shell_view::TryParseLinuxWslPath(current_path_, &wsl_distro, &wsl_posix);
+            const bool safe_wsl =
+                in_wsl_distro &&
+                !ContainsControlChars(wsl_distro) &&
+                !ContainsControlChars(wsl_posix);
+
+            wchar_t wt_path[MAX_PATH]{};
+            const DWORD wt_found =
+                ::SearchPathW(nullptr, L"wt.exe", nullptr, MAX_PATH, wt_path, nullptr);
+            const bool use_wt = (wt_found > 0 && wt_found < MAX_PATH);
+            req.working_dir = user_profile;
+            if (use_wt) {
+                req.target = wt_path;
+                if (safe_wsl) {
+                    req.arguments = L"wsl.exe --distribution " +
+                                    QuoteWin32CommandLineArg(wsl_distro, true) +
+                                    L" --cd " +
+                                    QuoteWin32CommandLineArg(wsl_posix, true);
+                } else if (!shell_view::IsLinuxWslRootPath(current_path_) &&
+                           !work_dir.empty() && !work_dir.starts_with(L"\\\\")) {
+                    req.arguments = L"wsl.exe --cd \"" + EscapeForWindowsTerminalArg(work_dir) + L"\"";
                 } else {
-                    wt_dir.push_back(ch);
+                    req.arguments = L"wsl.exe";
+                }
+            } else {
+                if (safe_wsl) {
+                    req.arguments = L"--distribution " +
+                                    QuoteWin32CommandLineArg(wsl_distro, false) +
+                                    L" --cd " +
+                                    QuoteWin32CommandLineArg(wsl_posix, false);
+                } else if (!shell_view::IsLinuxWslRootPath(current_path_) &&
+                           !work_dir.empty() && !work_dir.starts_with(L"\\\\")) {
+                    std::wstring cd_dir = work_dir;
+                    if (cd_dir.ends_with(L'\\')) {
+                        cd_dir.push_back(L'.');
+                    }
+                    req.arguments = L"--cd \"" + cd_dir + L"\"";
                 }
             }
-            if (wt_dir.ends_with(L'\\')) {
-                wt_dir.push_back(L'.');
-            }
+        } else if (term_exe == L"wt.exe") {
+            // Escape ';' as '\;' (wt.exe splits subcommands on ';' even inside quotes) and
+            // append '.' if work_dir ends with '\' so CommandLineToArgvW won't escape '\"'.
             req.working_dir = work_dir;
-            req.arguments = L"-d \"" + wt_dir + L"\"";
+            req.arguments = L"-d \"" + EscapeForWindowsTerminalArg(work_dir) + L"\"";
         } else if (term_exe == L"cmd.exe" && work_dir.starts_with(L"\\\\")) {
-            // cmd.exe rejects UNC paths as lpCurrentDirectory; mount safely via pushd.
-            // Skip pushd if UNC path contains '%' to prevent cmd.exe %VAR% expansion.
-            std::wstring unc_dir = work_dir;
-            while (unc_dir.size() > 2 && unc_dir.back() == L'\\') {
-                unc_dir.pop_back();
-            }
-            if (unc_dir.find(L'%') == std::wstring::npos) {
-                req.working_dir = os::ProcessLauncher::ExpandEnvStrings(L"%SystemRoot%\\System32");
-                req.arguments = L"/k pushd \"" + unc_dir + L"\"";
-            } else {
+            if (shell_view::IsLinuxWslPath(work_dir)) {
+                // cmd.exe does not support UNC working directories; never mount a lingering Z:
+                // drive via pushd for WSL paths (use 'wsl'/'wt'/'powershell' for WSL cwd).
                 req.working_dir = os::ProcessLauncher::ExpandEnvStrings(L"%USERPROFILE%");
+            } else {
+                // Non-WSL UNC share: mount via pushd unless '%' could trigger env expansion.
+                std::wstring unc_dir = work_dir;
+                while (unc_dir.size() > 2 && unc_dir.back() == L'\\') {
+                    unc_dir.pop_back();
+                }
+                if (unc_dir.find(L'%') == std::wstring::npos) {
+                    req.working_dir = os::ProcessLauncher::ExpandEnvStrings(L"%SystemRoot%\\System32");
+                    req.arguments = L"/k pushd \"" + unc_dir + L"\"";
+                } else {
+                    req.working_dir = os::ProcessLauncher::ExpandEnvStrings(L"%USERPROFILE%");
+                }
             }
         } else {
             req.working_dir = std::move(work_dir);
@@ -1302,6 +1500,10 @@ void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
         lower == L"shell:networkplacesfolder" ||
         EqualsCaseInsensitiveAsciiW(trimmed, shell_view::kClsidNetwork)) {
         if (on_navigate_) on_navigate_(shell_view::kVirtualPathNetwork);
+        return;
+    }
+    if (lower == L"linux") {
+        if (on_navigate_) on_navigate_(shell_view::kVirtualPathLinux);
         return;
     }
 
@@ -1352,6 +1554,10 @@ void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
             if (on_navigate_) on_navigate_(shell_view::kVirtualPathNetwork);
             return;
         }
+        if (shell_view::IsLinuxWslRootPath(expanded)) {
+            if (on_navigate_) on_navigate_(shell_view::kVirtualPathLinux);
+            return;
+        }
 
         PIDLIST_ABSOLUTE pidl = nullptr;
         if (SUCCEEDED(::SHParseDisplayName(expanded.c_str(), nullptr, &pidl, 0, nullptr)) &&
@@ -1377,6 +1583,11 @@ void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
             if (EqualsCaseInsensitiveAsciiW(parsing_name, shell_view::kClsidNetwork)) {
                 ::CoTaskMemFree(pidl);
                 if (on_navigate_) on_navigate_(shell_view::kVirtualPathNetwork);
+                return;
+            }
+            if (shell_view::IsLinuxWslRootPath(parsing_name)) {
+                ::CoTaskMemFree(pidl);
+                if (on_navigate_) on_navigate_(shell_view::kVirtualPathLinux);
                 return;
             }
             if (IsExternalShellAddressPath(parsing_name)) {
@@ -1422,6 +1633,17 @@ void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
 
     // 6. Normalize separators, resolve relative paths against current folder, and collapse '.'/'..'
     if (!expanded.starts_with(L"shell:") && !expanded.starts_with(L"::{")) {
+        // Inside WSL, collapse repeated leading POSIX slashes (e.g. "//etc" -> "/etc")
+        // unless the user explicitly typed a WSL UNC prefix ("//wsl.localhost/..." or "//wsl$/...").
+        if (shell_view::IsLinuxWslPath(current_path_) &&
+            expanded.size() >= 2 && expanded[0] == L'/' && expanded[1] == L'/' &&
+            !shell_view::IsLinuxWslPath(expanded)) {
+            size_t first_non_slash = 0;
+            while (first_non_slash < expanded.size() && expanded[first_non_slash] == L'/') {
+                ++first_non_slash;
+            }
+            expanded = L"/" + expanded.substr(first_non_slash);
+        }
         for (wchar_t& ch : expanded) {
             if (ch == L'/') {
                 ch = L'\\';
@@ -1452,7 +1674,40 @@ void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
                         expanded = std::move(joined);
                     }
                 } else if (expanded.starts_with(L"\\")) {
-                    if (base_dir.size() >= 2 && std::iswalpha(base_dir[0]) && base_dir[1] == L':') {
+                    std::wstring wsl_distro_root;
+                    if (shell_view::TryParseLinuxWslPath(
+                            base_dir, nullptr, nullptr, &wsl_distro_root)) {
+                        // POSIX absolute path (e.g. "/etc", "/", or "/../etc") inside a WSL distro:
+                        // clamp '..' at the distro root so "/../etc" never pops the distro name.
+                        std::vector<std::wstring> posix_parts;
+                        size_t p = 1;
+                        while (p < expanded.size()) {
+                            size_t next = expanded.find(L'\\', p);
+                            if (next == std::wstring::npos) {
+                                next = expanded.size();
+                            }
+                            const std::wstring_view seg(expanded.data() + p, next - p);
+                            if (!seg.empty() && seg != L".") {
+                                if (seg == L"..") {
+                                    if (!posix_parts.empty()) {
+                                        posix_parts.pop_back();
+                                    }
+                                } else {
+                                    posix_parts.emplace_back(seg);
+                                }
+                            }
+                            p = next + 1;
+                        }
+                        expanded = std::move(wsl_distro_root);
+                        for (const auto& seg : posix_parts) {
+                            expanded.push_back(L'\\');
+                            expanded.append(seg);
+                        }
+                    } else if (shell_view::IsLinuxWslRootPath(base_dir)) {
+                        expanded = (expanded.size() <= 1)
+                            ? std::wstring(shell_view::kVirtualPathLinux)
+                            : (std::wstring(shell_view::kVirtualPathLinux) + expanded);
+                    } else if (base_dir.size() >= 2 && std::iswalpha(base_dir[0]) && base_dir[1] == L':') {
                         expanded = base_dir.substr(0, 2) + expanded;
                     }
                 } else {
@@ -1466,19 +1721,23 @@ void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
             }
         }
 
-        const bool is_rooted =
-            (expanded.size() >= 3 && std::iswalpha(expanded[0]) &&
-             expanded[1] == L':' && expanded[2] == L'\\') ||
-            (expanded.starts_with(L"\\\\") && !expanded.starts_with(L"\\\\?\\"));
-        if (is_rooted && ContainsDotPathSegment(expanded)) {
-            const DWORD full_len = ::GetFullPathNameW(expanded.c_str(), 0, nullptr, nullptr);
-            if (full_len > 0 && full_len < 32768) {
-                std::wstring resolved(static_cast<size_t>(full_len), L'\0');
-                const DWORD copied =
-                    ::GetFullPathNameW(expanded.c_str(), full_len, resolved.data(), nullptr);
-                if (copied > 0 && copied < full_len) {
-                    resolved.resize(static_cast<size_t>(copied));
-                    expanded = std::move(resolved);
+        if (shell_view::IsLinuxWslPath(expanded)) {
+            expanded = CollapseAndCanonicalizeLinuxWslPath(expanded);
+        } else {
+            const bool is_rooted =
+                (expanded.size() >= 3 && std::iswalpha(expanded[0]) &&
+                 expanded[1] == L':' && expanded[2] == L'\\') ||
+                (expanded.starts_with(L"\\\\") && !expanded.starts_with(L"\\\\?\\"));
+            if (is_rooted && ContainsDotPathSegment(expanded)) {
+                const DWORD full_len = ::GetFullPathNameW(expanded.c_str(), 0, nullptr, nullptr);
+                if (full_len > 0 && full_len < 32768) {
+                    std::wstring resolved(static_cast<size_t>(full_len), L'\0');
+                    const DWORD copied =
+                        ::GetFullPathNameW(expanded.c_str(), full_len, resolved.data(), nullptr);
+                    if (copied > 0 && copied < full_len) {
+                        resolved.resize(static_cast<size_t>(copied));
+                        expanded = std::move(resolved);
+                    }
                 }
             }
         }
@@ -1508,6 +1767,7 @@ std::optional<std::wstring> AddressBreadcrumbBar::HitTestBreadcrumbDropTarget(
                 seg.target_path != shell_view::kVirtualPathThisPc &&
                 seg.target_path != shell_view::kClsidThisPc &&
                 seg.target_path != shell_view::kVirtualPathRecycleBin &&
+                !shell_view::IsLinuxWslRootPath(seg.target_path) &&
                 !ZipArchiveReader::SplitZipVirtualPath(seg.target_path).has_value()) {
                 return seg.target_path;
             }
@@ -1935,13 +2195,16 @@ void AddressBreadcrumbBar::OnPaint(const ui::PaintContext& ctx) {
         20.0f,
         breadcrumb_box_rect_local_.Height());
     const FluentIconGlyph lead_glyph = TabBarController::ResolvePathIconGlyph(current_path_);
-    ID2D1Brush* lead_icon_brush = ctx.brushes->GetBrush(ThemeBrushRole::AccentTextFill);
-    if (lead_glyph == FluentIconGlyph::Folder || lead_glyph == FluentIconGlyph::FolderOpen) {
-        lead_icon_brush = ctx.brushes->GetOrCreateSolidBrush(
-            is_dark_theme ? ColorRgba::FromHex("#F5BA45") : ColorRgba::FromHex("#D9961A"));
-    }
-    if (lead_icon_brush != nullptr) {
-        ctx.brushes->DrawIconGlyph(ctx.dc, lead_glyph, lead_icon_rc, lead_icon_brush, 15.0f);
+    if (!TabBarController::TryDrawSystemPathIcon(
+            ctx, icon_pipeline_, this, current_path_, lead_icon_rc, 15.0f, ctx.accumulated_opacity)) {
+        ID2D1Brush* lead_icon_brush = ctx.brushes->GetBrush(ThemeBrushRole::AccentTextFill);
+        if (lead_glyph == FluentIconGlyph::Folder || lead_glyph == FluentIconGlyph::FolderOpen) {
+            lead_icon_brush = ctx.brushes->GetOrCreateSolidBrush(
+                is_dark_theme ? ColorRgba::FromHex("#F5BA45") : ColorRgba::FromHex("#D9961A"));
+        }
+        if (lead_icon_brush != nullptr) {
+            ctx.brushes->DrawIconGlyph(ctx.dc, lead_glyph, lead_icon_rc, lead_icon_brush, 15.0f);
+        }
     }
 
     // Draw leading '...' overflow capsule and '>' separator when ancestor segments are elided

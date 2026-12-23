@@ -264,20 +264,6 @@ void ApplySearchHighlightToLayout(
            lower_ext == L".cmd" || lower_ext == L".msi";
 }
 
-[[nodiscard]] bool StartsWithOrdinalIgnoreCase(
-    std::wstring_view text,
-    std::wstring_view prefix) noexcept {
-    if (prefix.empty() || text.size() < prefix.size()) {
-        return false;
-    }
-    return ::CompareStringOrdinal(
-               text.data(),
-               static_cast<int>(prefix.size()),
-               prefix.data(),
-               static_cast<int>(prefix.size()),
-               TRUE) == CSTR_EQUAL;
-}
-
 } // namespace
 
 class FileListViewport::FileListInnerViewport final : public ui::VirtualizedViewport {
@@ -1099,28 +1085,36 @@ void FileListViewport::ApplyPostRenameSnapshotUpdate(
 
     // If a subfolder was renamed while displaying recursive search results, update descendant paths too
     if (updated.is_directory && next_snap->is_search_result) {
-        std::wstring old_dir_prefix = clean_old_path;
-        if (!old_dir_prefix.ends_with(L'\\')) {
-            old_dir_prefix.push_back(L'\\');
-        }
-        std::wstring new_dir_prefix = clean_new_path;
-        if (!new_dir_prefix.ends_with(L'\\')) {
-            new_dir_prefix.push_back(L'\\');
+        std::wstring new_dir_base = clean_new_path;
+        while (new_dir_base.size() > 3 && (new_dir_base.back() == L'\\' || new_dir_base.back() == L'/')) {
+            new_dir_base.pop_back();
         }
         for (size_t i = 0; i < next_snap->entries.size(); ++i) {
             if (i == *matched_entry_idx) {
                 continue;
             }
             DirectoryEntry& child = next_snap->entries[i];
-            if (StartsWithOrdinalIgnoreCase(child.full_path, old_dir_prefix)) {
-                const uint64_t prev_child_hash = child.id_hash;
-                std::wstring rebased_child = new_dir_prefix;
-                rebased_child.append(child.full_path.substr(old_dir_prefix.size()));
-                const uint64_t next_child_hash = HashNormalizedPathFnv1a64(rebased_child);
-                child.id_hash = next_child_hash;
-                child.full_path = next_snap->string_arena.Allocate(rebased_child);
-                if (selected_id_hashes_.erase(prev_child_hash) > 0) {
-                    selected_id_hashes_.insert(next_child_hash);
+            size_t matched_prefix_len = 0;
+            if (shell_view::IsPathEqualOrDescendantCaseAware(
+                    child.full_path, clean_old_path, &matched_prefix_len) &&
+                matched_prefix_len < child.full_path.size()) {
+                std::wstring_view rel_tail = child.full_path.substr(matched_prefix_len);
+                while (!rel_tail.empty() && (rel_tail.front() == L'\\' || rel_tail.front() == L'/')) {
+                    rel_tail.remove_prefix(1);
+                }
+                if (!rel_tail.empty()) {
+                    const uint64_t prev_child_hash = child.id_hash;
+                    std::wstring rebased_child = new_dir_base;
+                    if (!rebased_child.empty() && rebased_child.back() != L'\\') {
+                        rebased_child.push_back(L'\\');
+                    }
+                    rebased_child.append(rel_tail);
+                    const uint64_t next_child_hash = HashNormalizedPathFnv1a64(rebased_child);
+                    child.id_hash = next_child_hash;
+                    child.full_path = next_snap->string_arena.Allocate(rebased_child);
+                    if (selected_id_hashes_.erase(prev_child_hash) > 0) {
+                        selected_id_hashes_.insert(next_child_hash);
+                    }
                 }
             }
         }
@@ -2401,13 +2395,9 @@ void FileListViewport::PaintListOrGridItem(
 
     const bool is_being_renamed =
         rename_controller_.IsRenaming() &&
-        rename_controller_.GetActiveTarget().full_path_or_id.size() == entry.full_path.size() &&
-        ::CompareStringOrdinal(
-            rename_controller_.GetActiveTarget().full_path_or_id.data(),
-            static_cast<int>(rename_controller_.GetActiveTarget().full_path_or_id.size()),
-            entry.full_path.data(),
-            static_cast<int>(entry.full_path.size()),
-            TRUE) == CSTR_EQUAL;
+        shell_view::ArePathsEqualCaseAware(
+            rename_controller_.GetActiveTarget().full_path_or_id,
+            entry.full_path);
 
     // ------------------------------------------------------------------------
     // Grid Modes (Medium / Large / ExtraLarge Icons)
@@ -3718,7 +3708,9 @@ void FileListViewport::StartOutboundOleDrag(size_t anchor_display_index) {
     drag_paths.reserve(selected_id_hashes_.size());
     bool any_virtual = anchor_entry.is_virtual_node ||
                        anchor_entry.full_path.starts_with(L"shell:") ||
-                       anchor_entry.full_path.starts_with(L"::{");
+                       anchor_entry.full_path.starts_with(L"::{") ||
+                       shell_view::IsLinuxWslRootPath(anchor_entry.full_path) ||
+                       shell_view::IsLinuxWslDistroRootPath(anchor_entry.full_path);
     drag_paths.emplace_back(anchor_entry.full_path);
     for (size_t i = 0; i < snapshot_->GetVisibleCount(); ++i) {
         if (i == anchor_display_index) {
@@ -3726,7 +3718,9 @@ void FileListViewport::StartOutboundOleDrag(size_t anchor_display_index) {
         }
         const DirectoryEntry& e = snapshot_->GetSortedEntry(i);
         if (selected_id_hashes_.contains(e.id_hash)) {
-            if (e.is_virtual_node || e.full_path.starts_with(L"shell:") || e.full_path.starts_with(L"::{")) {
+            if (e.is_virtual_node || e.full_path.starts_with(L"shell:") || e.full_path.starts_with(L"::{") ||
+                shell_view::IsLinuxWslRootPath(e.full_path) ||
+                shell_view::IsLinuxWslDistroRootPath(e.full_path)) {
                 any_virtual = true;
             }
             drag_paths.emplace_back(e.full_path);
@@ -4469,10 +4463,16 @@ void FileListViewport::CopySelectedToClipboard(bool is_cut) {
     if (file_op_engine_ == nullptr) {
         return;
     }
+    if (snapshot_ && shell_view::IsLinuxWslRootPath(snapshot_->folder_path)) {
+        return;
+    }
     if (is_cut && snapshot_ && snapshot_->is_read_only_volume) {
         return;
     }
-    const auto paths = GetSelectedPaths();
+    std::vector<std::wstring> paths = GetSelectedPaths();
+    std::erase_if(paths, [](const std::wstring& p) {
+        return shell_view::IsLinuxWslRootPath(p) || shell_view::IsLinuxWslDistroRootPath(p);
+    });
     if (!paths.empty()) {
         if (snapshot_ && snapshot_->is_zip_archive_view) {
             const std::vector<std::wstring> staged =
@@ -5252,7 +5252,8 @@ shell_view::DropTargetHitResult FileListViewport::HitTestOleDropTarget(
     if (!snapshot_ || !viewport_) {
         return res;
     }
-    if (snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume) {
+    const bool is_linux_root = shell_view::IsLinuxWslRootPath(snapshot_->folder_path);
+    if (snapshot_->is_zip_archive_view || (snapshot_->is_read_only_volume && !is_linux_root)) {
         SetDropHighlightedIndex(std::nullopt);
         return res;
     }
@@ -5355,6 +5356,9 @@ shell_view::DropTargetHitResult FileListViewport::HitTestOleDropTarget(
     }
 
     SetDropHighlightedIndex(std::nullopt);
+    if (is_linux_root) {
+        return res;
+    }
 
     res.kind = shell_view::DropEntityKind::FolderOrBlankBackground;
     if (snapshot_->folder_path == shell_view::kVirtualPathDesktop) {

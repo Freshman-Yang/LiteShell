@@ -59,9 +59,12 @@ enum class ProbeResult : uint8_t {
 }
 
 [[nodiscard]] bool ShouldAutoProbeChildSubfolders(std::wstring_view norm_dir) noexcept {
-    // Avoid stalling on UNC shares, mapped network drives, or physical optical disc seeks.
+    // Allow probing children inside an already-expanded WSL distro (local 9p loopback; VM is
+    // already running because the parent was explicitly expanded). Still block the Linux root
+    // itself and all non-WSL UNC shares to avoid VM cold-boots or network stalls.
     if (norm_dir.size() >= 2 && norm_dir[0] == L'\\' && norm_dir[1] == L'\\') {
-        return false;
+        return shell_view::IsLinuxWslPath(norm_dir) &&
+               !shell_view::IsLinuxWslRootPath(norm_dir);
     }
     if (norm_dir.size() >= 2 && norm_dir[1] == L':') {
         const wchar_t upper = static_cast<wchar_t>(std::towupper(norm_dir[0]));
@@ -87,6 +90,10 @@ enum class ProbeResult : uint8_t {
             L'\\',
             L'\0'};
         return ShouldAutoProbeDriveRoot(::GetDriveTypeW(root));
+    }
+    // Never auto-probe a collapsed WSL distro root (would cold-boot a stopped WSL2 VM).
+    if (shell_view::IsLinuxWslDistroRootPath(norm_dir)) {
+        return false;
     }
     return ShouldAutoProbeChildSubfolders(norm_dir);
 }
@@ -236,6 +243,9 @@ enum class ProbeResult : uint8_t {
 }
 
 [[nodiscard]] std::wstring NormalizePathForMatch(std::wstring_view raw) {
+    if (shell_view::IsLinuxWslPath(raw)) {
+        return shell_view::CanonicalizeLinuxWslPath(raw);
+    }
     std::wstring s = os::FileSystemUtils::StripExtendedLengthPrefix(raw);
     for (wchar_t& ch : s) {
         if (ch == L'/') {
@@ -271,20 +281,9 @@ enum class ProbeResult : uint8_t {
     if (candidate_path.empty() || ancestor_path.empty()) {
         return false;
     }
-    std::wstring cand = NormalizePathForMatch(candidate_path);
-    std::wstring anc = NormalizePathForMatch(ancestor_path);
-    if (cand.size() < anc.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < anc.size(); ++i) {
-        if (std::towupper(cand[i]) != std::towupper(anc[i])) {
-            return false;
-        }
-    }
-    if (cand.size() == anc.size()) {
-        return true;
-    }
-    return (anc.back() == L'\\') || (cand[anc.size()] == L'\\');
+    const std::wstring cand = NormalizePathForMatch(candidate_path);
+    const std::wstring anc = NormalizePathForMatch(ancestor_path);
+    return shell_view::IsPathEqualOrDescendantCaseAware(cand, anc);
 }
 
 [[nodiscard]] std::wstring ResolveQuickAccessDisplayName(std::wstring_view path) {
@@ -504,7 +503,8 @@ void NavigationSidebarView::Initialize(
     shell_view::PinnedItemsManager* pinned_mgr,
     shell_view::DesktopNamespaceModel* desktop_model,
     shell_view::FileOperationEngine* file_op_engine,
-    shell_view::NativeContextMenuHost* context_menu_host) {
+    shell_view::NativeContextMenuHost* context_menu_host,
+    shell_view::IconExtractionPipeline* icon_pipeline) {
     config_center_ = config_center;
     event_bus_ = event_bus;
     thread_pool_ = thread_pool;
@@ -512,6 +512,7 @@ void NavigationSidebarView::Initialize(
     desktop_model_ = desktop_model;
     file_op_engine_ = file_op_engine;
     context_menu_host_ = context_menu_host;
+    icon_pipeline_ = icon_pipeline;
 
     if (desktop_model_ != nullptr) {
         recycle_bin_empty_ = desktop_model_->IsRecycleBinEmpty();
@@ -661,6 +662,7 @@ void NavigationSidebarView::Shutdown() noexcept {
     rename_controller_.CancelRename();
     on_navigate_ = nullptr;
     on_before_eject_drive_ = nullptr;
+    icon_pipeline_ = nullptr;
 }
 
 void NavigationSidebarView::SetActivePath(std::wstring path) {
@@ -689,7 +691,8 @@ void NavigationSidebarView::RefreshParentTreeNodeOfPath(std::wstring_view child_
     const std::wstring parent = TabBarController::ResolveParentPath(child_path);
     if (parent.empty() ||
         parent == shell_view::kVirtualPathThisPc ||
-        parent == shell_view::kClsidThisPc) {
+        parent == shell_view::kClsidThisPc ||
+        shell_view::IsLinuxWslRootPath(parent)) {
         RebuildVisibleEntries();
         return;
     }
@@ -710,6 +713,16 @@ void NavigationSidebarView::RefreshSidebarEntries() {
     // Refresh drive volume labels asynchronously without blocking UI or calling GetDiskFreeSpaceExW
     const auto alive = alive_token_;
     DirectoryEnumerator::RefreshDriveLabelsAsync(
+        thread_pool_,
+        event_bus_,
+        [this, alive]() {
+            if (alive && alive->load(std::memory_order_acquire)) {
+                RebuildVisibleEntries();
+            }
+        });
+
+    // Refresh installed WSL distros asynchronously via Plan 9 Network Provider (zero VM wakeup)
+    DirectoryEnumerator::RefreshWslDistrosAsync(
         thread_pool_,
         event_bus_,
         [this, alive]() {
@@ -799,6 +812,7 @@ void NavigationSidebarView::SyncDirectoryHasSubfolders(
         bool visible_chevron_mismatch = false;
         for (auto& entry : entries_) {
             if ((entry.kind == SidebarItemKind::DriveVolume ||
+                 entry.kind == SidebarItemKind::LinuxDistro ||
                  entry.kind == SidebarItemKind::TreeDirectory) &&
                 !entry.target_path.empty() &&
                 ComputeTreeNodeKey(entry.target_path) == key) {
@@ -818,6 +832,7 @@ void NavigationSidebarView::SyncDirectoryHasSubfolders(
     // Only materialize a TreeNodeState if this directory is currently visible in the sidebar tree.
     for (auto& entry : entries_) {
         if ((entry.kind == SidebarItemKind::DriveVolume ||
+             entry.kind == SidebarItemKind::LinuxDistro ||
              entry.kind == SidebarItemKind::TreeDirectory) &&
             !entry.target_path.empty() &&
             ComputeTreeNodeKey(entry.target_path) == key) {
@@ -980,7 +995,53 @@ void NavigationSidebarView::RebuildVisibleEntries() {
     }
 
     // ------------------------------------------------------------------------
-    // Root 3: Recycle Bin (depth = 0, no redundant section header)
+    // Root 3: Linux / WSL (Shown only when installed distros are detected; zero VM wakeup)
+    // ------------------------------------------------------------------------
+    if (const auto wsl_distros = DirectoryEnumerator::GetCachedWslDistros();
+        !wsl_distros.empty()) {
+        SidebarEntry linux_root{};
+        linux_root.kind = SidebarItemKind::LinuxRoot;
+        linux_root.depth = 0;
+        linux_root.has_chevron = true;
+        linux_root.is_expanded = linux_expanded_;
+        linux_root.display_name = L"Linux";
+        linux_root.target_path = shell_view::kVirtualPathLinux;
+        linux_root.icon_glyph = FluentIconGlyph::Terminal;
+        entries_.push_back(std::move(linux_root));
+
+        if (linux_expanded_) {
+            for (const auto& distro : wsl_distros) {
+                const uint64_t distro_key = ComputeTreeNodeKey(distro.root_path);
+                const auto node_it = tree_nodes_.find(distro_key);
+                const TreeNodeState* node_ptr =
+                    (node_it != tree_nodes_.end()) ? &node_it->second : nullptr;
+                const bool distro_has_chev = ResolveHasChevron(node_ptr);
+                const bool distro_expanded =
+                    distro_has_chev && (node_ptr != nullptr && node_ptr->is_expanded);
+                const bool distro_loading = (node_ptr != nullptr && node_ptr->is_loading);
+
+                SidebarEntry distro_entry{};
+                distro_entry.kind = SidebarItemKind::LinuxDistro;
+                distro_entry.depth = 1;
+                distro_entry.has_chevron = distro_has_chev;
+                distro_entry.is_expanded = distro_expanded;
+                distro_entry.is_loading = distro_loading;
+                distro_entry.needs_subfolder_probe = false; // Never auto-probe (avoid cold-booting stopped WSL2 VM)
+                distro_entry.display_name = distro.name;
+                distro_entry.target_path = distro.root_path;
+                distro_entry.icon_glyph =
+                    distro_expanded ? FluentIconGlyph::FolderOpen : FluentIconGlyph::Folder;
+                entries_.push_back(std::move(distro_entry));
+
+                if (distro_expanded) {
+                    AppendExpandedSubtreeEntries(distro.root_path, 2, 32);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Root 4: Recycle Bin (depth = 0, no redundant section header)
     // ------------------------------------------------------------------------
     {
         SidebarEntry rb{};
@@ -1127,7 +1188,13 @@ void NavigationSidebarView::ToggleEntryExpanded(size_t entry_index) {
         }
         return;
     }
+    if (entry.kind == SidebarItemKind::LinuxRoot) {
+        linux_expanded_ = !linux_expanded_;
+        RebuildVisibleEntries();
+        return;
+    }
     if (entry.kind == SidebarItemKind::DriveVolume ||
+        entry.kind == SidebarItemKind::LinuxDistro ||
         entry.kind == SidebarItemKind::TreeDirectory) {
         const uint64_t key = ComputeTreeNodeKey(entry.target_path);
         const bool currently_expanded =
@@ -1795,6 +1862,7 @@ void NavigationSidebarView::LayoutEntryRects() {
         auto& entry = entries_[i];
         if (i > 0 &&
             (entry.kind == SidebarItemKind::ThisPcRoot ||
+             entry.kind == SidebarItemKind::LinuxRoot ||
              entry.kind == SidebarItemKind::RecycleBin)) {
             y += 9.0f; // Space for subtle group divider line
         }
@@ -2062,6 +2130,7 @@ shell_view::DropTargetHitResult NavigationSidebarView::HitTestDropTarget(
             return res;
         }
         if (entry.kind == SidebarItemKind::DriveVolume ||
+            entry.kind == SidebarItemKind::LinuxDistro ||
             entry.kind == SidebarItemKind::TreeDirectory) {
             if (!os::DriveStorageUtils::IsPathOnReadOnlyVolume(entry.target_path)) {
                 res.kind = shell_view::DropEntityKind::SubFolderItem;
@@ -2071,6 +2140,15 @@ shell_view::DropTargetHitResult NavigationSidebarView::HitTestDropTarget(
             if (entry.has_chevron && !entry.is_expanded) {
                 res.hover_dwell_id =
                     kNavHoverDwellTagPrefix | (ComputeTreeNodeKey(entry.target_path) & 0x00FFFFFFFFFFFFFFULL);
+            }
+            return res;
+        }
+        if (entry.kind == SidebarItemKind::LinuxRoot) {
+            res.target_display_name = entry.display_name;
+            if (!linux_expanded_) {
+                res.hover_dwell_id =
+                    kNavHoverDwellTagPrefix |
+                    (ComputeTreeNodeKey(shell_view::kVirtualPathLinux) & 0x00FFFFFFFFFFFFFFULL);
             }
             return res;
         }
@@ -2110,9 +2188,15 @@ bool NavigationSidebarView::HandleHoverDwellTrigger(uint64_t hover_dwell_id) {
         }
         // Hovering dragged files over a collapsed tree node auto-expands its folder tree!
         if ((entry.kind == SidebarItemKind::DriveVolume ||
+             entry.kind == SidebarItemKind::LinuxDistro ||
              entry.kind == SidebarItemKind::TreeDirectory) &&
             entry.has_chevron && !entry.is_expanded) {
             SetTreeNodeExpanded(entry.target_path, true);
+            return true;
+        }
+        if (entry.kind == SidebarItemKind::LinuxRoot && !linux_expanded_) {
+            linux_expanded_ = true;
+            RebuildVisibleEntries();
             return true;
         }
         if (entry.kind == SidebarItemKind::ThisPcRoot && !this_pc_expanded_) {
@@ -2243,9 +2327,10 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
         const SidebarEntry& entry = entries_[i];
         const RectF& rc = entry.row_rect_local;
 
-        // Subtle group separator above "This PC" and "Recycle Bin" roots
+        // Subtle group separator above "This PC", "Linux", and "Recycle Bin" roots
         if (i > 0 &&
             (entry.kind == SidebarItemKind::ThisPcRoot ||
+             entry.kind == SidebarItemKind::LinuxRoot ||
              entry.kind == SidebarItemKind::RecycleBin) &&
             border_brush != nullptr) {
             const float sep_y = rc.top - 4.5f;
@@ -2286,7 +2371,9 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
             rename_controller_.IsRenaming() &&
             entry.kind != SidebarItemKind::QuickAccessFolder &&
             !entry.target_path.empty() &&
-            _wcsicmp(rename_controller_.GetActiveTarget().full_path_or_id.c_str(), entry.target_path.c_str()) == 0;
+            shell_view::ArePathsEqualCaseAware(
+                rename_controller_.GetActiveTarget().full_path_or_id,
+                entry.target_path);
 
         if (is_active || is_kb_cur || is_hov || is_prs) {
             const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
@@ -2391,6 +2478,7 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
             case FluentIconGlyph::OpticalDisc:
             case FluentIconGlyph::NetworkDrive:
             case FluentIconGlyph::NetworkGlobe:
+            case FluentIconGlyph::Terminal:
             case FluentIconGlyph::RecycleBinEmpty:
             case FluentIconGlyph::RecycleBinFull:
                 icon_col = ctx.brushes->GetBrushColor(ThemeBrushRole::AccentTextFill);
@@ -2402,13 +2490,22 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
                 break;
         }
         icon_col.a *= item_opacity * ctx.accumulated_opacity;
-        if (auto* icon_b = ctx.brushes->GetOrCreateSolidBrush(icon_col)) {
-            ctx.brushes->DrawIconGlyph(
-                ctx.dc,
-                entry.icon_glyph,
+        if (!TabBarController::TryDrawSystemPathIcon(
+                ctx,
+                icon_pipeline_,
+                this,
+                entry.target_path,
                 icon_rc,
-                icon_b,
-                16.0f);
+                16.0f,
+                item_opacity * ctx.accumulated_opacity)) {
+            if (auto* icon_b = ctx.brushes->GetOrCreateSolidBrush(icon_col)) {
+                ctx.brushes->DrawIconGlyph(
+                    ctx.dc,
+                    entry.icon_glyph,
+                    icon_rc,
+                    icon_b,
+                    16.0f);
+            }
         }
 
         // Entry label text (suppress underneath InlineRenameController edit box when actively renaming)
@@ -2668,10 +2765,12 @@ void NavigationSidebarView::OnMouseDoubleClick(ui::MouseEvent& event) {
         return;
     }
     const SidebarEntry& entry = entries_[*hit_idx];
-    // Double-clicking an expandable drive, folder, or This PC label toggles its tree expansion!
+    // Double-clicking an expandable drive, folder, Linux, or This PC label toggles its tree expansion!
     if (entry.has_chevron &&
         (entry.kind == SidebarItemKind::ThisPcRoot ||
          entry.kind == SidebarItemKind::DriveVolume ||
+         entry.kind == SidebarItemKind::LinuxRoot ||
+         entry.kind == SidebarItemKind::LinuxDistro ||
          entry.kind == SidebarItemKind::TreeDirectory) &&
         !entry.chevron_rect_local.Contains(event.local_pos_dip)) {
         ToggleEntryExpanded(*hit_idx);
@@ -2813,7 +2912,9 @@ bool NavigationSidebarView::OpenPropertiesForEntry(size_t entry_index) {
         }
         return false;
     }
-    if (cur.kind == SidebarItemKind::DriveVolume || cur.kind == SidebarItemKind::TreeDirectory) {
+    if (cur.kind == SidebarItemKind::DriveVolume ||
+        cur.kind == SidebarItemKind::LinuxDistro ||
+        cur.kind == SidebarItemKind::TreeDirectory) {
         if (!cur.target_path.empty()) {
             file_op_engine_->ShowNativePropertiesDialogAsync({cur.target_path}, hwnd);
             return true;
@@ -3042,7 +3143,8 @@ void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
             std::wstring dest_path;
             if (cur.kind == SidebarItemKind::DriveVolume && cur.drive_type != DRIVE_CDROM) {
                 dest_path = cur.target_path;
-            } else if (cur.kind == SidebarItemKind::TreeDirectory) {
+            } else if (cur.kind == SidebarItemKind::LinuxDistro ||
+                       cur.kind == SidebarItemKind::TreeDirectory) {
                 dest_path = cur.target_path;
             } else if (cur.kind == SidebarItemKind::QuickAccessFolder) {
                 dest_path =
@@ -3199,10 +3301,12 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
 
     std::vector<ui::PopupMenuItem> items;
 
-    // Optional Expand / Collapse item for expandable tree nodes (This PC, Drive, TreeDirectory)
+    // Optional Expand / Collapse item for expandable tree nodes (This PC, Drive, Linux, Distro, TreeDirectory)
     if (entry.has_chevron &&
         (entry.kind == SidebarItemKind::ThisPcRoot ||
          entry.kind == SidebarItemKind::DriveVolume ||
+         entry.kind == SidebarItemKind::LinuxRoot ||
+         entry.kind == SidebarItemKind::LinuxDistro ||
          entry.kind == SidebarItemKind::TreeDirectory)) {
         ui::PopupMenuItem exp_it{};
         exp_it.label = entry.is_expanded
@@ -3220,6 +3324,9 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
                     if (self->this_pc_expanded_) {
                         self->RequestDriveRootProbesAsync(false);
                     }
+                } else if (kind == SidebarItemKind::LinuxRoot) {
+                    self->linux_expanded_ = !cur_exp;
+                    self->RebuildVisibleEntries();
                 } else {
                     self->SetTreeNodeExpanded(path, !cur_exp);
                 }
@@ -3232,7 +3339,8 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
         ui::PopupMenuItem open_cur{};
         open_cur.label = is_en ? L"Open" : ZhUiC(L"打开");
         open_cur.shortcut_hint = L"Enter";
-        open_cur.icon = (entry.kind == SidebarItemKind::RecycleBin)
+        open_cur.icon = (entry.kind == SidebarItemKind::RecycleBin ||
+                         entry.kind == SidebarItemKind::LinuxRoot)
                             ? core::FluentIconGlyph::FolderOpen
                             : entry.icon_glyph;
         open_cur.on_invoke = [weak_self, path = entry.target_path]() {
@@ -3274,7 +3382,8 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
         items.push_back(std::move(open_win));
     }
 
-    if (entry.kind == SidebarItemKind::TreeDirectory) {
+    if (entry.kind == SidebarItemKind::TreeDirectory ||
+        entry.kind == SidebarItemKind::LinuxDistro) {
         ui::PopupMenuItem term_it{};
         term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
         term_it.icon = core::FluentIconGlyph::Terminal;
@@ -3587,6 +3696,71 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
                 shell_view::NativeContextMenuHost::InvokeFormatDriveDialog(thread_pool, hwnd, letter);
             };
             items.push_back(std::move(fmt_it));
+        }
+
+        items.push_back(ui::PopupMenuItem::Separator());
+
+        {
+            ui::PopupMenuItem prop_it{};
+            prop_it.label = is_en ? L"Properties" : ZhUiC(L"属性");
+            prop_it.shortcut_hint = L"Alt+Enter";
+            prop_it.icon = core::FluentIconGlyph::Properties;
+            prop_it.on_invoke = [file_op, path = entry.target_path, hwnd]() {
+                if (file_op != nullptr) {
+                    file_op->ShowNativePropertiesDialogAsync({path}, hwnd);
+                }
+            };
+            items.push_back(std::move(prop_it));
+        }
+    } else if (entry.kind == SidebarItemKind::LinuxRoot) {
+        ui::PopupMenuItem refresh_it{};
+        refresh_it.label = is_en ? L"Refresh" : ZhUiC(L"刷新");
+        refresh_it.icon = core::FluentIconGlyph::Refresh;
+        refresh_it.on_invoke = [weak_self]() {
+            if (auto locked = weak_self.lock()) {
+                static_cast<NavigationSidebarView*>(locked.get())->RefreshSidebarEntries();
+            }
+        };
+        items.push_back(std::move(refresh_it));
+    } else if (entry.kind == SidebarItemKind::LinuxDistro) {
+        if (pinned_mgr != nullptr) {
+            const bool in_qa = pinned_mgr->IsPinned(events::PinTargetArea::QuickAccess, entry.target_path);
+            ui::PopupMenuItem qa_it{};
+            qa_it.label = in_qa ? (is_en ? L"Unpin from Quick access" : ZhUiC(L"从快速访问取消固定"))
+                                : (is_en ? L"Pin to Quick access" : ZhUiC(L"固定到快速访问"));
+            qa_it.icon = in_qa ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin;
+            qa_it.on_invoke = [weak_self, pinned_mgr, path = entry.target_path, name = entry.display_name]() {
+                (void)pinned_mgr->TogglePinItem(events::PinTargetArea::QuickAccess, path, name);
+                if (auto locked = weak_self.lock()) {
+                    static_cast<NavigationSidebarView*>(locked.get())->RebuildVisibleEntries();
+                }
+            };
+            items.push_back(std::move(qa_it));
+        }
+
+        items.push_back(make_new_folder_item(entry.target_path));
+
+        if (file_op != nullptr && shell_view::FileOperationEngine::CanPasteFilesFromClipboard()) {
+            ui::PopupMenuItem paste_it{};
+            paste_it.label = is_en ? L"Paste" : ZhUiC(L"粘贴");
+            paste_it.shortcut_hint = L"Ctrl+V";
+            paste_it.icon = core::FluentIconGlyph::Paste;
+            paste_it.on_invoke = [file_op, path = entry.target_path, hwnd]() {
+                (void)file_op->PasteFilesFromClipboardAsync(path, hwnd);
+            };
+            items.push_back(std::move(paste_it));
+        }
+
+        {
+            ui::PopupMenuItem copy_path{};
+            copy_path.label = is_en ? L"Copy as path" : ZhUiC(L"复制路径");
+            copy_path.shortcut_hint = L"Ctrl+Shift+C";
+            copy_path.icon = core::FluentIconGlyph::ClipboardList;
+            copy_path.on_invoke = [path = entry.target_path, hwnd]() {
+                const std::array<std::wstring, 1> single{path};
+                (void)shell_view::FileOperationEngine::CopyQuotedPathsToClipboard(single, hwnd);
+            };
+            items.push_back(std::move(copy_path));
         }
 
         items.push_back(ui::PopupMenuItem::Separator());

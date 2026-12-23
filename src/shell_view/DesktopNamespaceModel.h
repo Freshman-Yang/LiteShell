@@ -1,6 +1,7 @@
 #pragma once
 
 #include "os/pch.h"
+#include "common/Hash.h"
 #include "core/async/ThreadPool.h"
 #include "core/bus/EventBus.h"
 #include "core/config/ConfigCenter.h"
@@ -23,6 +24,7 @@ enum class ShellItemKind : uint8_t {
     VirtualControlPanel,
     VirtualUserFolder,
     VirtualNetwork,
+    VirtualLinux,
 };
 
 enum class ShellSortField : uint8_t {
@@ -85,6 +87,7 @@ inline constexpr wchar_t kVirtualPathRecycleBin[] = L"shell:RecycleBinFolder";
 inline constexpr wchar_t kVirtualPathUserFiles[] = L"shell:UsersFilesFolder";
 inline constexpr wchar_t kVirtualPathNetwork[] = L"shell:NetworkPlacesFolder";
 inline constexpr wchar_t kVirtualPathControlPanel[] = L"shell:ControlPanelFolder";
+inline constexpr wchar_t kVirtualPathLinux[] = L"\\\\wsl.localhost";
 
 inline constexpr wchar_t kClsidThisPc[] = L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 inline constexpr wchar_t kClsidRecycleBin[] = L"::{645FF040-5081-101B-9F08-00AA002F954E}";
@@ -93,6 +96,282 @@ inline constexpr wchar_t kClsidNetwork[] = L"::{F02C1A0D-BE21-4350-88B0-7367FC96
 inline constexpr wchar_t kClsidControlPanel[] = L"::{26EE0668-A00A-44D7-9371-BEB064C98683}";
 inline constexpr wchar_t kClsidControlPanelIcons[] = L"::{21EC2020-3AEA-1069-A2DD-08002B30309D}";
 inline constexpr wchar_t kClsidControlPanelCategory[] = L"::{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}";
+inline constexpr wchar_t kClsidLinux[] = L"::{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}";
+
+namespace detail {
+
+[[nodiscard]] inline std::wstring_view TrimQuotedPathView(std::wstring_view path) noexcept {
+    while (!path.empty() &&
+           (path.front() == L' ' || path.front() == L'\t' || path.front() == L'"')) {
+        path.remove_prefix(1);
+    }
+    while (!path.empty() &&
+           (path.back() == L' ' || path.back() == L'\t' || path.back() == L'"')) {
+        path.remove_suffix(1);
+    }
+    return path;
+}
+
+[[nodiscard]] inline bool IsLinuxClsidPath(std::wstring_view trimmed) noexcept {
+    return EqualsCaseInsensitiveAsciiW(trimmed, kClsidLinux) ||
+           EqualsCaseInsensitiveAsciiW(trimmed, L"shell:::{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}") ||
+           EqualsCaseInsensitiveAsciiW(trimmed, L"{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}");
+}
+
+// Strips "\\?\UNC\", "\\", or "//" plus "wsl.localhost" / "wsl$" host prefix.
+// On success, out_tail contains whatever follows the host (empty or starting with a separator).
+[[nodiscard]] inline bool TryStripLinuxWslHostPrefix(
+    std::wstring_view trimmed,
+    std::wstring_view& out_tail) noexcept {
+    out_tail = {};
+    if (trimmed.size() >= 8 &&
+        (trimmed[0] == L'\\' || trimmed[0] == L'/') &&
+        (trimmed[1] == L'\\' || trimmed[1] == L'/') &&
+        trimmed[2] == L'?' &&
+        (trimmed[3] == L'\\' || trimmed[3] == L'/') &&
+        EqualsCaseInsensitiveAsciiW(trimmed.substr(4, 3), L"UNC") &&
+        (trimmed[7] == L'\\' || trimmed[7] == L'/')) {
+        trimmed.remove_prefix(8);
+    } else if (trimmed.size() >= 2 &&
+               (trimmed[0] == L'\\' || trimmed[0] == L'/') &&
+               (trimmed[1] == L'\\' || trimmed[1] == L'/')) {
+        trimmed.remove_prefix(2);
+    } else {
+        return false;
+    }
+
+    const size_t sep = trimmed.find_first_of(L"\\/");
+    const std::wstring_view host = (sep == std::wstring_view::npos) ? trimmed : trimmed.substr(0, sep);
+    if (!EqualsCaseInsensitiveAsciiW(host, L"wsl.localhost") &&
+        !EqualsCaseInsensitiveAsciiW(host, L"wsl$")) {
+        return false;
+    }
+    out_tail = (sep == std::wstring_view::npos) ? std::wstring_view{} : trimmed.substr(sep);
+    return true;
+}
+
+} // namespace detail
+
+[[nodiscard]] inline bool IsLinuxWslRootPath(std::wstring_view path) noexcept {
+    const std::wstring_view trimmed = detail::TrimQuotedPathView(path);
+    if (trimmed.empty()) {
+        return false;
+    }
+    if (detail::IsLinuxClsidPath(trimmed)) {
+        return true;
+    }
+    std::wstring_view tail;
+    if (!detail::TryStripLinuxWslHostPrefix(trimmed, tail)) {
+        return false;
+    }
+    while (!tail.empty() && (tail.front() == L'\\' || tail.front() == L'/')) {
+        tail.remove_prefix(1);
+    }
+    return tail.empty();
+}
+
+[[nodiscard]] inline bool IsLinuxWslPath(std::wstring_view path) noexcept {
+    const std::wstring_view trimmed = detail::TrimQuotedPathView(path);
+    if (trimmed.empty()) {
+        return false;
+    }
+    if (detail::IsLinuxClsidPath(trimmed)) {
+        return true;
+    }
+    std::wstring_view tail;
+    return detail::TryStripLinuxWslHostPrefix(trimmed, tail);
+}
+
+[[nodiscard]] inline bool IsLinuxWslDistroRootPath(
+    std::wstring_view path,
+    std::wstring* out_distro_name = nullptr) noexcept {
+    const std::wstring_view trimmed = detail::TrimQuotedPathView(path);
+    std::wstring_view tail;
+    if (!detail::TryStripLinuxWslHostPrefix(trimmed, tail)) {
+        return false;
+    }
+    while (!tail.empty() && (tail.front() == L'\\' || tail.front() == L'/')) {
+        tail.remove_prefix(1);
+    }
+    while (!tail.empty() && (tail.back() == L'\\' || tail.back() == L'/')) {
+        tail.remove_suffix(1);
+    }
+    if (tail.empty() || tail.find_first_of(L"\\/") != std::wstring_view::npos) {
+        return false;
+    }
+    if (out_distro_name != nullptr) {
+        out_distro_name->assign(tail);
+    }
+    return true;
+}
+
+// Parses a WSL distribution path (e.g. "\\wsl.localhost\Ubuntu\etc\apt" or "\\wsl$\Ubuntu")
+// into its distribution name, POSIX path ("/etc/apt" or "/"), and canonical distro root
+// ("\\wsl.localhost\Ubuntu"). Returns false for the Linux root itself or non-WSL paths.
+[[nodiscard]] inline bool TryParseLinuxWslPath(
+    std::wstring_view path,
+    std::wstring* out_distro_name,
+    std::wstring* out_posix_path = nullptr,
+    std::wstring* out_canonical_distro_root = nullptr) {
+    const std::wstring_view trimmed = detail::TrimQuotedPathView(path);
+    std::wstring_view rest;
+    if (!detail::TryStripLinuxWslHostPrefix(trimmed, rest)) {
+        return false;
+    }
+    while (!rest.empty() && (rest.front() == L'\\' || rest.front() == L'/')) {
+        rest.remove_prefix(1);
+    }
+    if (rest.empty()) {
+        return false;
+    }
+    const size_t distro_sep = rest.find_first_of(L"\\/");
+    const std::wstring_view distro =
+        (distro_sep == std::wstring_view::npos) ? rest : rest.substr(0, distro_sep);
+    if (distro.empty()) {
+        return false;
+    }
+    if (out_distro_name != nullptr) {
+        out_distro_name->assign(distro);
+    }
+    if (out_canonical_distro_root != nullptr) {
+        out_canonical_distro_root->assign(kVirtualPathLinux);
+        out_canonical_distro_root->push_back(L'\\');
+        out_canonical_distro_root->append(distro);
+    }
+    if (out_posix_path != nullptr) {
+        std::wstring posix(L"/");
+        if (distro_sep != std::wstring_view::npos) {
+            std::wstring_view tail = rest.substr(distro_sep + 1);
+            while (!tail.empty() && (tail.front() == L'\\' || tail.front() == L'/')) {
+                tail.remove_prefix(1);
+            }
+            while (!tail.empty() && (tail.back() == L'\\' || tail.back() == L'/')) {
+                tail.remove_suffix(1);
+            }
+            bool prev_slash = false;
+            for (const wchar_t ch : tail) {
+                if (ch == L'\\' || ch == L'/') {
+                    if (!prev_slash) {
+                        posix.push_back(L'/');
+                        prev_slash = true;
+                    }
+                } else {
+                    posix.push_back(ch);
+                    prev_slash = false;
+                }
+            }
+        }
+        *out_posix_path = std::move(posix);
+    }
+    return true;
+}
+
+// Canonicalizes any WSL path ("\\wsl$\Ubuntu\etc/", "//wsl.localhost/Ubuntu") into the
+// canonical "\\wsl.localhost" form while preserving Linux case-sensitivity for distro & subpaths.
+[[nodiscard]] inline std::wstring CanonicalizeLinuxWslPath(std::wstring_view path) {
+    if (IsLinuxWslRootPath(path)) {
+        return std::wstring(kVirtualPathLinux);
+    }
+    std::wstring distro;
+    std::wstring posix;
+    std::wstring distro_root;
+    if (!TryParseLinuxWslPath(path, &distro, &posix, &distro_root)) {
+        return std::wstring(path);
+    }
+    if (posix.size() <= 1) {
+        return distro_root;
+    }
+    std::wstring result = std::move(distro_root);
+    result.reserve(result.size() + posix.size());
+    for (const wchar_t ch : posix) {
+        result.push_back((ch == L'/') ? L'\\' : ch);
+    }
+    return result;
+}
+
+// Case-awareness-preserving path equality across Windows (ordinal case-insensitive) and
+// WSL Plan 9 Linux paths (case-insensitive host/distro, strictly case-sensitive Linux subpath).
+[[nodiscard]] inline bool ArePathsEqualCaseAware(
+    std::wstring_view a,
+    std::wstring_view b) noexcept {
+    if (IsLinuxWslPath(a) || IsLinuxWslPath(b)) {
+        if (IsLinuxWslRootPath(a) && IsLinuxWslRootPath(b)) {
+            return true;
+        }
+        return AreWslNormalizedPathsEqual(
+            detail::TrimQuotedPathView(a),
+            detail::TrimQuotedPathView(b));
+    }
+    if (a.size() != b.size()) {
+        return false;
+    }
+    return ::CompareStringOrdinal(
+               a.data(),
+               static_cast<int>(a.size()),
+               b.data(),
+               static_cast<int>(b.size()),
+               TRUE) == CSTR_EQUAL;
+}
+
+// Case-awareness-preserving equal-or-descendant path check across Windows and WSL paths.
+// When matched and out_matched_prefix_len != nullptr, writes the exact offset in `candidate`
+// right after the matched ancestor component (before any trailing separator, or at drive-root end).
+[[nodiscard]] inline bool IsPathEqualOrDescendantCaseAware(
+    std::wstring_view candidate,
+    std::wstring_view ancestor,
+    size_t* out_matched_prefix_len = nullptr) noexcept {
+    if (candidate.empty() || ancestor.empty()) {
+        return false;
+    }
+    if (IsLinuxWslPath(candidate) || IsLinuxWslPath(ancestor)) {
+        if (IsLinuxWslRootPath(ancestor)) {
+            if (!IsLinuxWslPath(candidate)) {
+                return false;
+            }
+            if (out_matched_prefix_len != nullptr) {
+                liteshell::detail::WslPathSplitView sc{};
+                if (liteshell::detail::TrySplitWslPathView(candidate, sc)) {
+                    *out_matched_prefix_len = sc.host_end_offset;
+                } else {
+                    *out_matched_prefix_len = candidate.size();
+                }
+            }
+            return true;
+        }
+        return IsWslPathEqualOrDescendant(candidate, ancestor, out_matched_prefix_len);
+    }
+
+    // Strip redundant trailing separators from non-root Windows ancestor ("C:\Foo\" -> "C:\Foo")
+    // while keeping drive root "C:\".
+    while (ancestor.size() > 3 && (ancestor.back() == L'\\' || ancestor.back() == L'/')) {
+        ancestor.remove_suffix(1);
+    }
+    if (candidate.size() < ancestor.size()) {
+        return false;
+    }
+    const bool anc_ends_sep = (ancestor.back() == L'\\' || ancestor.back() == L'/');
+    if (::CompareStringOrdinal(
+            candidate.data(),
+            static_cast<int>(ancestor.size()),
+            ancestor.data(),
+            static_cast<int>(ancestor.size()),
+            TRUE) != CSTR_EQUAL) {
+        return false;
+    }
+    if (candidate.size() == ancestor.size()) {
+        if (out_matched_prefix_len != nullptr) {
+            *out_matched_prefix_len = ancestor.size();
+        }
+        return true;
+    }
+    if (!anc_ends_sep && candidate[ancestor.size()] != L'\\' && candidate[ancestor.size()] != L'/') {
+        return false;
+    }
+    if (out_matched_prefix_len != nullptr) {
+        *out_matched_prefix_len = ancestor.size();
+    }
+    return true;
+}
 
 [[nodiscard]] inline bool IsRecycleBinVirtualPath(std::wstring_view path) noexcept {
     while (!path.empty() &&
@@ -384,11 +663,13 @@ private:
 
 namespace liteshell {
 using shell_view::DesktopNamespaceModel;
+using shell_view::kClsidLinux;
 using shell_view::kClsidNetwork;
 using shell_view::kClsidRecycleBin;
 using shell_view::kClsidThisPc;
 using shell_view::kClsidUserFiles;
 using shell_view::kVirtualPathDesktop;
+using shell_view::kVirtualPathLinux;
 using shell_view::kVirtualPathNetwork;
 using shell_view::kVirtualPathRecycleBin;
 using shell_view::kVirtualPathThisPc;

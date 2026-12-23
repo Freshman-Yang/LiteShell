@@ -49,9 +49,257 @@ inline constexpr uint64_t kFnv1aOffsetBasis = kFnv1aOffsetBasis64;
     return hash;
 }
 
-// Case-insensitive & slash-normalized 64-bit FNV-1a hash for Windows file paths and targets.
+namespace detail {
+
+[[nodiscard]] constexpr bool IsPathSepW(wchar_t ch) noexcept {
+    return ch == L'\\' || ch == L'/';
+}
+
+[[nodiscard]] constexpr wchar_t ToLowerAsciiCharW(wchar_t ch) noexcept {
+    return (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch - L'A' + L'a') : ch;
+}
+
+[[nodiscard]] constexpr bool EqualsAsciiIgnoreCaseW(
+    std::wstring_view a,
+    std::wstring_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (ToLowerAsciiCharW(a[i]) != ToLowerAsciiCharW(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+constexpr void FeedFnv1aWChar(uint64_t& hash, wchar_t wch) noexcept {
+    const auto code = static_cast<uint16_t>(wch);
+    hash ^= static_cast<uint64_t>(code & 0xFFu);
+    hash *= kFnv1aPrime64;
+    hash ^= static_cast<uint64_t>((code >> 8) & 0xFFu);
+    hash *= kFnv1aPrime64;
+}
+
+struct WslPathSplitView {
+    std::wstring_view distro;
+    std::wstring_view subpath;
+    size_t host_end_offset = 0;
+    size_t distro_end_offset = 0;
+    size_t subpath_start_offset = 0;
+};
+
+// Zero-allocation constexpr parser for WSL Plan 9 UNC paths:
+//   \\wsl.localhost\<distro>\<subpath>, \\wsl$\<distro>\<subpath>,
+//   \\?\UNC\wsl.localhost\<distro>\<subpath>, \\?\UNC\wsl$\<distro>\<subpath>
+// (and forward-slash equivalents).
+// Fast-rejects 99%+ of ordinary Windows paths ("C:\...", "shell:...") on the first character.
+[[nodiscard]] constexpr bool TrySplitWslPathView(
+    std::wstring_view path,
+    WslPathSplitView& out) noexcept {
+    out = {};
+    if (path.size() < 6 || !IsPathSepW(path[0]) || !IsPathSepW(path[1])) {
+        return false;
+    }
+
+    size_t host_start = 2;
+    if (path.size() >= 12 &&
+        path[2] == L'?' && IsPathSepW(path[3]) &&
+        EqualsAsciiIgnoreCaseW(path.substr(4, 3), L"UNC") &&
+        IsPathSepW(path[7])) {
+        host_start = 8;
+    }
+
+    size_t host_end = host_start;
+    while (host_end < path.size() && !IsPathSepW(path[host_end])) {
+        ++host_end;
+    }
+    const std::wstring_view host = path.substr(host_start, host_end - host_start);
+    if (!EqualsAsciiIgnoreCaseW(host, L"wsl.localhost") &&
+        !EqualsAsciiIgnoreCaseW(host, L"wsl$")) {
+        return false;
+    }
+
+    out.host_end_offset = host_end;
+    size_t pos = host_end;
+    while (pos < path.size() && IsPathSepW(path[pos])) {
+        ++pos;
+    }
+    if (pos >= path.size()) {
+        out.distro_end_offset = host_end;
+        out.subpath_start_offset = path.size();
+        return true;
+    }
+
+    const size_t distro_start = pos;
+    while (pos < path.size() && !IsPathSepW(path[pos])) {
+        ++pos;
+    }
+    out.distro = path.substr(distro_start, pos - distro_start);
+    out.distro_end_offset = pos;
+
+    while (pos < path.size() && IsPathSepW(path[pos])) {
+        ++pos;
+    }
+    size_t sub_end = path.size();
+    while (sub_end > pos && IsPathSepW(path[sub_end - 1])) {
+        --sub_end;
+    }
+    out.subpath_start_offset = pos;
+    if (sub_end > pos) {
+        out.subpath = path.substr(pos, sub_end - pos);
+    }
+    return true;
+}
+
+} // namespace detail
+
+// Checks whether a path is a WSL Plan 9 UNC path ("\\wsl.localhost\..." / "\\wsl$\..." / "\\?\UNC\wsl...").
+[[nodiscard]] constexpr bool IsWslUncPathView(std::wstring_view path) noexcept {
+    detail::WslPathSplitView split{};
+    return detail::TrySplitWslPathView(path, split);
+}
+
+// WSL-aware equality for Plan 9 UNC paths:
+// - Host ("wsl.localhost" / "wsl$") and distribution name are case-insensitive & alias-canonicalized.
+// - Linux VFS subpath components are strictly case-sensitive with collapsed '/'/'\' separators.
+[[nodiscard]] constexpr bool AreWslNormalizedPathsEqual(
+    std::wstring_view a,
+    std::wstring_view b) noexcept {
+    detail::WslPathSplitView sa{};
+    detail::WslPathSplitView sb{};
+    if (!detail::TrySplitWslPathView(a, sa) || !detail::TrySplitWslPathView(b, sb)) {
+        return false;
+    }
+    if (!detail::EqualsAsciiIgnoreCaseW(sa.distro, sb.distro)) {
+        return false;
+    }
+    size_t ia = 0;
+    size_t ib = 0;
+    while (ia < sa.subpath.size() && ib < sb.subpath.size()) {
+        const bool sep_a = detail::IsPathSepW(sa.subpath[ia]);
+        const bool sep_b = detail::IsPathSepW(sb.subpath[ib]);
+        if (sep_a != sep_b) {
+            return false;
+        }
+        if (sep_a) {
+            while (ia < sa.subpath.size() && detail::IsPathSepW(sa.subpath[ia])) {
+                ++ia;
+            }
+            while (ib < sb.subpath.size() && detail::IsPathSepW(sb.subpath[ib])) {
+                ++ib;
+            }
+        } else {
+            if (sa.subpath[ia] != sb.subpath[ib]) {
+                return false;
+            }
+            ++ia;
+            ++ib;
+        }
+    }
+    return ia == sa.subpath.size() && ib == sb.subpath.size();
+}
+
+// WSL-aware equal-or-descendant check for Plan 9 UNC paths.
+// When matched and out_matched_prefix_len != nullptr, writes the exact offset in `candidate`
+// immediately after the matched ancestor component (before any trailing separator).
+[[nodiscard]] constexpr bool IsWslPathEqualOrDescendant(
+    std::wstring_view candidate,
+    std::wstring_view ancestor,
+    size_t* out_matched_prefix_len = nullptr) noexcept {
+    detail::WslPathSplitView sc{};
+    detail::WslPathSplitView sa{};
+    if (!detail::TrySplitWslPathView(candidate, sc) || !detail::TrySplitWslPathView(ancestor, sa)) {
+        return false;
+    }
+    if (sa.distro.empty()) {
+        if (out_matched_prefix_len != nullptr) {
+            *out_matched_prefix_len = sc.host_end_offset;
+        }
+        return true;
+    }
+    if (!detail::EqualsAsciiIgnoreCaseW(sc.distro, sa.distro)) {
+        return false;
+    }
+    if (sa.subpath.empty()) {
+        if (out_matched_prefix_len != nullptr) {
+            *out_matched_prefix_len = sc.distro_end_offset;
+        }
+        return true;
+    }
+    size_t ic = 0;
+    size_t ia = 0;
+    while (ia < sa.subpath.size()) {
+        if (ic >= sc.subpath.size()) {
+            return false;
+        }
+        const bool sep_a = detail::IsPathSepW(sa.subpath[ia]);
+        const bool sep_c = detail::IsPathSepW(sc.subpath[ic]);
+        if (sep_a != sep_c) {
+            return false;
+        }
+        if (sep_a) {
+            while (ia < sa.subpath.size() && detail::IsPathSepW(sa.subpath[ia])) {
+                ++ia;
+            }
+            while (ic < sc.subpath.size() && detail::IsPathSepW(sc.subpath[ic])) {
+                ++ic;
+            }
+        } else {
+            if (sc.subpath[ic] != sa.subpath[ia]) {
+                return false;
+            }
+            ++ic;
+            ++ia;
+        }
+    }
+    if (ic < sc.subpath.size() && !detail::IsPathSepW(sc.subpath[ic])) {
+        return false;
+    }
+    if (out_matched_prefix_len != nullptr) {
+        *out_matched_prefix_len = sc.subpath_start_offset + ic;
+    }
+    return true;
+}
+
+// Slash-normalized 64-bit FNV-1a hash for Windows & WSL file paths and targets.
+// - Ordinary Windows paths & virtual identifiers: ASCII case-insensitive, '/' normalized to '\'.
+// - WSL Plan 9 UNC paths ("\\wsl.localhost\...", "\\wsl$\...", "\\?\UNC\wsl..."):
+//   host canonicalized to "\\wsl.localhost", distro name ASCII-lowercased, and Linux VFS subpath
+//   hashed strictly case-sensitively with collapsed separators.
 [[nodiscard]] constexpr uint64_t HashNormalizedPathFnv1a64(
     std::wstring_view path, uint64_t seed = kFnv1aOffsetBasis64) noexcept {
+    detail::WslPathSplitView wsl{};
+    if (detail::TrySplitWslPathView(path, wsl)) {
+        uint64_t hash = seed;
+        constexpr std::wstring_view kCanonWslHost = L"\\\\wsl.localhost";
+        for (const wchar_t wch : kCanonWslHost) {
+            detail::FeedFnv1aWChar(hash, wch);
+        }
+        if (!wsl.distro.empty()) {
+            detail::FeedFnv1aWChar(hash, L'\\');
+            for (const wchar_t wch : wsl.distro) {
+                detail::FeedFnv1aWChar(hash, detail::ToLowerAsciiCharW(wch));
+            }
+        }
+        if (!wsl.subpath.empty()) {
+            detail::FeedFnv1aWChar(hash, L'\\');
+            bool prev_sep = false;
+            for (const wchar_t wch : wsl.subpath) {
+                if (detail::IsPathSepW(wch)) {
+                    if (!prev_sep) {
+                        detail::FeedFnv1aWChar(hash, L'\\');
+                        prev_sep = true;
+                    }
+                } else {
+                    detail::FeedFnv1aWChar(hash, wch);
+                    prev_sep = false;
+                }
+            }
+        }
+        return hash;
+    }
+
     uint64_t hash = seed;
     for (wchar_t wch : path) {
         if (wch == L'/') {
@@ -59,11 +307,7 @@ inline constexpr uint64_t kFnv1aOffsetBasis = kFnv1aOffsetBasis64;
         } else if (wch >= L'A' && wch <= L'Z') {
             wch = static_cast<wchar_t>(wch - L'A' + L'a');
         }
-        const auto code = static_cast<uint16_t>(wch);
-        hash ^= static_cast<uint64_t>(code & 0xFFu);
-        hash *= kFnv1aPrime64;
-        hash ^= static_cast<uint64_t>((code >> 8) & 0xFFu);
-        hash *= kFnv1aPrime64;
+        detail::FeedFnv1aWChar(hash, wch);
     }
     return hash;
 }

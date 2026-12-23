@@ -199,7 +199,9 @@ bool InlineRenameController::BeginRename(
          target.full_path_or_id == kVirtualPathUserFiles ||
          target.full_path_or_id == kClsidUserFiles ||
          target.full_path_or_id == kVirtualPathNetwork ||
-         target.full_path_or_id == kClsidNetwork)) {
+         target.full_path_or_id == kClsidNetwork ||
+         IsLinuxWslRootPath(target.full_path_or_id) ||
+         IsLinuxWslDistroRootPath(target.full_path_or_id))) {
         return false;
     }
 

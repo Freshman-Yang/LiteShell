@@ -2,6 +2,7 @@
 
 #include "os/pch.h"
 #include "ui/Widget.h"
+#include "shell_view/IconExtractionPipeline.h"
 #include "shell_view/OleDragDropEngine.h"
 #include "modules/file_manager/DirectoryEnumerator.h"
 
@@ -182,6 +183,17 @@ public:
     void ClearOleDragHover() noexcept;
 
     // Static Path Title & Icon Resolution
+    void BindIconPipeline(shell_view::IconExtractionPipeline* icon_pipeline) noexcept {
+        icon_pipeline_ = icon_pipeline;
+    }
+    [[nodiscard]] static bool TryDrawSystemPathIcon(
+        const ui::PaintContext& ctx,
+        shell_view::IconExtractionPipeline* icon_pipeline,
+        ui::Widget* owner_widget,
+        std::wstring_view target_path,
+        const RectF& slot_rect_dip,
+        float icon_size_dip,
+        float opacity);
     [[nodiscard]] static std::wstring ResolvePathDisplayTitle(std::wstring_view path);
     [[nodiscard]] static FluentIconGlyph ResolvePathIconGlyph(std::wstring_view path) noexcept;
     [[nodiscard]] static std::wstring ResolveParentPath(std::wstring_view path);
@@ -282,6 +294,7 @@ private:
     void NotifyActiveTabChanged(bool restore_viewport_anchor);
 
     std::vector<ExplorerTabState> tabs_;
+    shell_view::IconExtractionPipeline* icon_pipeline_ = nullptr;
     size_t active_index_ = 0;
     uint64_t next_tab_id_ = 1;
 
