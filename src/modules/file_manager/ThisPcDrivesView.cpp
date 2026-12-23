@@ -1926,11 +1926,18 @@ void ThisPcDrivesView::LayoutDriveCards() {
     }
 
     const float start_x = pad_x;
+    const float pill_left = (std::max)(0.0f, start_x - 4.0f);
+    const float max_pill_w = (std::max)(1.0f, start_x + avail_w - pill_left);
     float cur_y = 18.0f;
 
     // 1. Quick Access Section ("快速访问")
     if (HasVisibleQuickFolders()) {
-        folders_header_rect_doc_ = RectF::FromXYWH(start_x, cur_y, avail_w, 28.0f);
+        const float prev_w = folders_header_rect_doc_.IsEmpty() ? 120.0f : folders_header_rect_doc_.Width();
+        folders_header_rect_doc_ = RectF::FromXYWH(
+            pill_left,
+            cur_y + 1.0f,
+            (std::min)(max_pill_w, prev_w),
+            26.0f);
         cur_y += kSectionHeaderHeightDip;
 
         if (folders_section_expanded_) {
@@ -1967,7 +1974,12 @@ void ThisPcDrivesView::LayoutDriveCards() {
     }
 
     // 2. Devices and Drives Section ("设备和驱动器")
-    drives_header_rect_doc_ = RectF::FromXYWH(start_x, cur_y, avail_w, 28.0f);
+    const float prev_drives_w = drives_header_rect_doc_.IsEmpty() ? 140.0f : drives_header_rect_doc_.Width();
+    drives_header_rect_doc_ = RectF::FromXYWH(
+        pill_left,
+        cur_y + 1.0f,
+        (std::min)(max_pill_w, prev_drives_w),
+        26.0f);
     cur_y += kSectionHeaderHeightDip;
 
     if (drives_section_expanded_) {
@@ -2178,7 +2190,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
         : ColorRgba::FromHex("#3A3E4A");
     ID2D1Brush* section_title_brush = ctx.brushes->GetOrCreateSolidBrush(section_title_col);
 
-    auto draw_section_header = [&](const RectF& doc_rc,
+    auto draw_section_header = [&](RectF& doc_rc,
                                    const std::wstring& title,
                                    size_t item_count,
                                    bool expanded,
@@ -2186,18 +2198,23 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
         if (doc_rc.IsEmpty()) {
             return;
         }
-        const RectF hdr_rc = doc_rc.Offset(0.0f, -scroll_offset_y_dip_);
-        if (hdr_rc.bottom < 0.0f || hdr_rc.top > local_bounds.Height()) {
+        const float row_top = doc_rc.top - 1.0f - scroll_offset_y_dip_;
+        const float row_bottom = row_top + 28.0f;
+        if (row_bottom < 0.0f || row_top > local_bounds.Height()) {
             return;
         }
 
-        const float title_x = hdr_rc.left + 22.0f;
-        const float max_title_w = (std::max)(16.0f, hdr_rc.Width() - 60.0f);
+        const float hdr_left = doc_rc.left + 4.0f;
+        const float row_right = (std::max)(
+            hdr_left + 16.0f,
+            local_bounds.Width() - ui::ScrollBarControl::kTrackSlotThicknessDip - 8.0f);
+        const float title_x = hdr_left + 22.0f;
+        const float max_title_w = (std::max)(16.0f, (row_right - hdr_left) - 60.0f);
         auto title_layout = ctx.brushes->GetOrCreateTextLayout(
             title,
             TextFormatRole::BodyStrong,
             max_title_w,
-            hdr_rc.Height(),
+            28.0f,
             true);
 
         float count_x = title_x + 4.0f;
@@ -2209,12 +2226,12 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
         }
 
         const std::wstring count_str = std::to_wstring(item_count);
-        const float max_count_w = (std::max)(12.0f, hdr_rc.right - count_x - 8.0f);
+        const float max_count_w = (std::max)(12.0f, row_right - count_x - 8.0f);
         auto count_layout = ctx.brushes->GetOrCreateTextLayout(
             count_str,
             TextFormatRole::Caption,
             max_count_w,
-            hdr_rc.Height(),
+            28.0f,
             true);
 
         float content_right = count_x + 12.0f;
@@ -2225,23 +2242,24 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
             }
         }
 
+        const float pill_right = (std::max)(doc_rc.left + 1.0f, (std::min)(row_right, content_right));
+        doc_rc.right = pill_right;
+
         if (hovered) {
             const ColorRgba hov_col = is_glass_mode
                 ? (is_dark_theme ? ColorRgba{1.0f, 1.0f, 1.0f, 0.07f} : ColorRgba{1.0f, 1.0f, 1.0f, 0.40f})
                 : (is_dark_theme ? ColorRgba{1.0f, 1.0f, 1.0f, 0.055f} : ColorRgba{0.0f, 0.0f, 0.0f, 0.042f});
             if (auto* hov_b = ctx.brushes->GetOrCreateSolidBrush(hov_col)) {
-                const float pill_left = (std::max)(0.0f, hdr_rc.left - 4.0f);
-                const float pill_right = (std::min)(hdr_rc.right, content_right);
                 ctx.dc->FillRoundedRectangle(
                     D2D1::RoundedRect(
-                        D2D1::RectF(pill_left, hdr_rc.top + 1.0f, pill_right, hdr_rc.bottom - 1.0f),
+                        D2D1::RectF(doc_rc.left, row_top + 1.0f, pill_right, row_bottom - 1.0f),
                         5.0f,
                         5.0f),
                     hov_b);
             }
         }
 
-        const RectF chev_rc = RectF::FromXYWH(hdr_rc.left, hdr_rc.top + 4.0f, 20.0f, 20.0f);
+        const RectF chev_rc = RectF::FromXYWH(hdr_left, row_top + 4.0f, 20.0f, 20.0f);
         ctx.brushes->DrawIconGlyph(
             ctx.dc,
             expanded ? FluentIconGlyph::ChevronDown : FluentIconGlyph::ChevronRight,
@@ -2251,15 +2269,15 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
 
         if (title_layout) {
             ctx.dc->DrawTextLayout(
-                D2D1::Point2F(title_x, hdr_rc.top),
+                D2D1::Point2F(title_x, row_top),
                 title_layout.Get(),
                 section_title_brush ? section_title_brush : ctx.brushes->GetBrush(ThemeBrushRole::TextPrimary),
                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
 
-        if (count_layout && count_x < hdr_rc.right - 8.0f) {
+        if (count_layout && count_x < row_right - 8.0f) {
             ctx.dc->DrawTextLayout(
-                D2D1::Point2F(count_x, hdr_rc.top + 0.5f),
+                D2D1::Point2F(count_x, row_top + 0.5f),
                 count_layout.Get(),
                 ctx.brushes->GetBrush(ThemeBrushRole::TextSecondary),
                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
