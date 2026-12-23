@@ -2149,18 +2149,4 @@ void PreviewPaneHost::OnMouseWheel(ui::MouseEvent& event) {
     event.handled = true;
 }
 
-void PreviewPaneHost::OnMouseMove(ui::MouseEvent& event) {
-    if (v_scrollbar_ && v_scrollbar_->IsVisible()) {
-        const bool near_sb = (GetBounds().Width() - event.local_pos_dip.x) <= 28.0f;
-        v_scrollbar_->SetProximityExpanded(near_sb);
-    }
-}
-
-void PreviewPaneHost::OnMouseLeave(ui::MouseEvent& event) {
-    (void)event;
-    if (v_scrollbar_) {
-        v_scrollbar_->SetProximityExpanded(false);
-    }
-}
-
 } // namespace liteshell::modules::file_manager

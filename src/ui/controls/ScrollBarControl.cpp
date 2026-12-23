@@ -35,6 +35,9 @@ void ScrollBarControl::SetMetrics(
         content_size_dip_ = next_content;
         viewport_size_dip_ = next_viewport;
         scroll_offset_dip_ = next_offset;
+        if (!IsScrollable() && !is_dragging_thumb_) {
+            AnimateThicknessTo(kCollapsedThicknessDip);
+        }
         Invalidate();
     }
 }
@@ -55,34 +58,32 @@ void ScrollBarControl::SetVisualThicknessDip(float thickness_dip) {
     }
 }
 
-void ScrollBarControl::SetProximityExpanded(bool expanded) {
-    if (is_proximity_expanded_ == expanded) {
-        return;
-    }
-    is_proximity_expanded_ = expanded;
-    AnimateThicknessTo(ResolveTargetThicknessDip());
-}
-
 float ScrollBarControl::ResolveTargetThicknessDip() const noexcept {
     if (is_dragging_thumb_) {
         return kExpandedThicknessDip;
     }
-    if (IsHovered() || is_proximity_expanded_) {
+    if (IsHovered()) {
         return kHoveredThicknessDip;
     }
     return kCollapsedThicknessDip;
 }
 
 void ScrollBarControl::AnimateThicknessTo(float target_thickness_dip) {
+    const float clamped_target =
+        std::clamp(target_thickness_dip, kCollapsedThicknessDip, kExpandedThicknessDip);
     if (auto* host = GetHost()) {
         if (thickness_anim_handle_ != kInvalidAnimationHandle) {
             host->GetAnimations().Cancel(thickness_anim_handle_);
             thickness_anim_handle_ = kInvalidAnimationHandle;
         }
+        if (std::abs(visual_thickness_dip_ - clamped_target) <= 0.05f) {
+            visual_thickness_dip_ = clamped_target;
+            return;
+        }
         const float step_dip = 1.0f / (std::max)(1.0f, host->GetScaleFactor());
         thickness_anim_handle_ = host->GetAnimations().StartPacedFloat(
             visual_thickness_dip_,
-            target_thickness_dip,
+            clamped_target,
             130.0f,
             EasingType::EaseOutCubic,
             step_dip,
@@ -95,7 +96,7 @@ void ScrollBarControl::AnimateThicknessTo(float target_thickness_dip) {
             0.0f,
             reinterpret_cast<uint64_t>(this));
     } else {
-        SetVisualThicknessDip(target_thickness_dip);
+        SetVisualThicknessDip(clamped_target);
     }
 }
 
@@ -231,7 +232,11 @@ void ScrollBarControl::OnMouseDown(MouseEvent& event) {
 }
 
 void ScrollBarControl::OnMouseMove(MouseEvent& event) {
-    if (!is_dragging_thumb_ || !IsScrollable()) {
+    if (!IsScrollable()) {
+        return;
+    }
+    if (!is_dragging_thumb_) {
+        event.handled = true;
         return;
     }
 

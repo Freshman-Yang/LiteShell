@@ -2657,12 +2657,6 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
 }
 
 void ThisPcDrivesView::OnMouseMove(ui::MouseEvent& event) {
-    if (v_scrollbar_) {
-        const bool near_sb =
-            (GetBounds().Width() - event.local_pos_dip.x) <= 28.0f;
-        v_scrollbar_->SetProximityExpanded(near_sb);
-    }
-
     const PointF doc_pt{event.local_pos_dip.x, event.local_pos_dip.y + scroll_offset_y_dip_};
     const bool folders_hdr_hit =
         !folders_header_rect_doc_.IsEmpty() && folders_header_rect_doc_.Contains(doc_pt);
@@ -2714,9 +2708,6 @@ void ThisPcDrivesView::OnMouseMove(ui::MouseEvent& event) {
 
 void ThisPcDrivesView::OnMouseLeave(ui::MouseEvent& event) {
     (void)event;
-    if (v_scrollbar_) {
-        v_scrollbar_->SetProximityExpanded(false);
-    }
     if (hovered_folders_header_ ||
         hovered_drives_header_ ||
         hovered_quick_folder_index_.has_value() ||

@@ -161,7 +161,6 @@ public:
     void EjectRemovableDriveAsync(wchar_t drive_letter);
 
     // Widget overrides
-    [[nodiscard]] ui::CursorType GetCursorAt(PointF local_pos_dip) const noexcept override;
     void Arrange(const RectF& final_rect_dip) override;
     [[nodiscard]] std::wstring GetTooltipTextAt(PointF local_pos_dip) const override;
     void OnPaint(const ui::PaintContext& ctx) override;

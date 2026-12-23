@@ -55,7 +55,6 @@ public:
 
     inline static constexpr float kEdgeAutoScrollZoneDip = 32.0f;       // 32 DIP top/bottom edge zone
     inline static constexpr float kMaxAutoScrollSpeedDipPerSec = 1400.0f;
-    inline static constexpr float kScrollBarProximityZoneDip = 28.0f;
     inline static constexpr float kGridExpandedLabelOverflowDip = 168.0f;
 
     VirtualizedViewport();

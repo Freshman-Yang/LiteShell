@@ -94,8 +94,6 @@ public:
     void Arrange(const RectF& final_rect_dip) override;
     void OnPaint(const ui::PaintContext& ctx) override;
     void OnMouseWheel(ui::MouseEvent& event) override;
-    void OnMouseMove(ui::MouseEvent& event) override;
-    void OnMouseLeave(ui::MouseEvent& event) override;
 
 private:
     struct StaHostState;

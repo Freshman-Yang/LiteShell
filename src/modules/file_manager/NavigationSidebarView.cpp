@@ -1829,14 +1829,6 @@ void NavigationSidebarView::RequestTreeSubfoldersAsync(
     }
 }
 
-ui::CursorType NavigationSidebarView::GetCursorAt(PointF local_pos_dip) const noexcept {
-    const float w = GetBounds().Width();
-    if (w > 16.0f && local_pos_dip.x >= w - 3.5f) {
-        return ui::CursorType::SizeWE;
-    }
-    return Widget::GetCursorAt(local_pos_dip);
-}
-
 void NavigationSidebarView::Arrange(const RectF& final_rect_dip) {
     const RectF prev_bounds = GetBounds();
     Widget::Arrange(final_rect_dip);
@@ -2570,10 +2562,6 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
 void NavigationSidebarView::OnMouseMove(ui::MouseEvent& event) {
     const PointF pt = event.local_pos_dip;
 
-    if (v_scrollbar_ && v_scrollbar_->IsScrollable()) {
-        v_scrollbar_->SetProximityExpanded((GetBounds().Width() - pt.x) <= 28.0f);
-    }
-
     // Handle Quick Access vertical drag reordering
     if (is_reordering_quick_access_ &&
         reorder_source_entry_index_ < entries_.size()) {
@@ -2633,9 +2621,6 @@ void NavigationSidebarView::OnMouseMove(ui::MouseEvent& event) {
 
 void NavigationSidebarView::OnMouseLeave(ui::MouseEvent& event) {
     (void)event;
-    if (v_scrollbar_) {
-        v_scrollbar_->SetProximityExpanded(false);
-    }
     if (!is_reordering_quick_access_ && qa_insert_indicator_index_.has_value()) {
         qa_insert_indicator_index_.reset();
         Invalidate();

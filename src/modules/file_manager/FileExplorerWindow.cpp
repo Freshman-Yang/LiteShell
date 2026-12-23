@@ -172,10 +172,15 @@ public:
 
     [[nodiscard]] ui::CursorType GetCursorAt(PointF local_pos_dip) const noexcept override {
         if (owner_ != nullptr) {
-            if (owner_->active_splitter_drag_ != ActiveSplitterDrag::None ||
-                owner_->left_splitter_rect_dip_.Contains(local_pos_dip) ||
-                (owner_->IsPreviewEffectivelyVisible() &&
-                 owner_->right_splitter_rect_dip_.Contains(local_pos_dip))) {
+            if (owner_->active_splitter_drag_ != ActiveSplitterDrag::None) {
+                return ui::CursorType::SizeWE;
+            }
+            const bool popup_open =
+                owner_->address_bar_ && owner_->address_bar_->IsSubfolderPopupOpen();
+            if (!popup_open &&
+                (owner_->left_splitter_rect_dip_.Contains(local_pos_dip) ||
+                 (owner_->IsPreviewEffectivelyVisible() &&
+                  owner_->right_splitter_rect_dip_.Contains(local_pos_dip)))) {
                 return ui::CursorType::SizeWE;
             }
         }

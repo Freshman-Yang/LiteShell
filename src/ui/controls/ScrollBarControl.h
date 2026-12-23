@@ -485,14 +485,12 @@ public:
         delegate_wheel_to_parent_ = delegate;
     }
 
-    // Visual width/thickness interpolation (4.0 DIP <-> 12.0 DIP).
+    // Visual width/thickness interpolation (3.0 -> 5.0 -> 6.0 DIP).
     void SetVisualThicknessDip(float thickness_dip);
     [[nodiscard]] float GetVisualThicknessDip() const noexcept { return visual_thickness_dip_; }
 
-    // Notifies proximity when cursor is near the scrollbar edge in parent viewport.
-    void SetProximityExpanded(bool expanded);
     [[nodiscard]] bool IsExpanded() const noexcept {
-        return is_proximity_expanded_ || IsHovered() || is_dragging_thumb_;
+        return IsHovered() || is_dragging_thumb_;
     }
 
     [[nodiscard]] RectF ComputeThumbLocalRect() const noexcept;
@@ -521,7 +519,6 @@ private:
     float visual_thickness_dip_ = kCollapsedThicknessDip;
     AnimationHandle thickness_anim_handle_ = kInvalidAnimationHandle;
 
-    bool is_proximity_expanded_ = false;
     bool is_dragging_thumb_ = false;
     bool delegate_wheel_to_parent_ = false;
     PointF drag_start_local_pos_dip_{0.0f, 0.0f};

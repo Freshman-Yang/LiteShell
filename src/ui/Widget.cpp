@@ -1865,12 +1865,18 @@ void WidgetHost::UpdateHoveredWidget(Widget* new_hovered, const MouseEvent& base
 
 void WidgetHost::ApplyWidgetCursor(Widget* target, PointF window_pos_dip) noexcept {
     CursorType desired = CursorType::Arrow;
-    for (Widget* cur = target; cur != nullptr; cur = cur->GetParent()) {
-        if (cur->IsEffectivelyEnabled()) {
-            const CursorType candidate = cur->GetCursorAt(cur->WindowToLocal(window_pos_dip));
-            if (candidate != CursorType::Arrow) {
-                desired = candidate;
-                break;
+    if (target != nullptr && target == captured_widget_) {
+        if (target->IsEffectivelyEnabled()) {
+            desired = target->GetCursorAt(target->WindowToLocal(window_pos_dip));
+        }
+    } else {
+        for (Widget* cur = target; cur != nullptr; cur = cur->GetParent()) {
+            if (cur->IsEffectivelyEnabled()) {
+                const CursorType candidate = cur->GetCursorAt(cur->WindowToLocal(window_pos_dip));
+                if (candidate != CursorType::Arrow) {
+                    desired = candidate;
+                    break;
+                }
             }
         }
     }

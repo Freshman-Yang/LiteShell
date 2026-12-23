@@ -769,14 +769,6 @@ void VirtualizedViewport::OnPaintOverlay(const PaintContext& ctx) {
 void VirtualizedViewport::OnMouseMove(MouseEvent& event) {
     last_pointer_local_pos_dip_ = event.local_pos_dip;
 
-    // Proximity expansion for vertical scrollbar (4 DIP -> 12 DIP when within 28 DIP of right edge)
-    if (v_scrollbar_ && v_scrollbar_->IsScrollable()) {
-        const float dist_to_right = GetLocalBounds().Width() - event.local_pos_dip.x;
-        const bool near_right = dist_to_right >= 0.0f && dist_to_right <= kScrollBarProximityZoneDip &&
-                                event.local_pos_dip.y >= header_height_dip_;
-        v_scrollbar_->SetProximityExpanded(near_right);
-    }
-
     // Handle active or armed Marquee Selection / OLE Drag initiation
     if (pending_ole_drag_ && pressed_item_index_.has_value()) {
         const float dx = std::abs(event.local_pos_dip.x - press_down_local_pos_dip_.x);
@@ -821,9 +813,6 @@ void VirtualizedViewport::OnMouseMove(MouseEvent& event) {
 
 void VirtualizedViewport::OnMouseLeave(MouseEvent& event) {
     (void)event;
-    if (v_scrollbar_) {
-        v_scrollbar_->SetProximityExpanded(false);
-    }
     if (!marquee_box_.IsArmed()) {
         SetHoveredItemIndex(std::nullopt);
     }
