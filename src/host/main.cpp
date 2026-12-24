@@ -3,6 +3,7 @@
 #include "common/Logger.h"
 #include "common/ProcessPriority.h"
 #include "common/WorkspaceRecoveryShm.h"
+#include "os/system/DriveStorageUtils.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/services/RadioNetworkService.h"
 #include "os/services/NetworkAdvancedService.h"
@@ -492,8 +493,10 @@ void ClearManagedShellRegistryEntriesFromHost() noexcept {
         ::RegCloseKey(hklm_wl);
     }
 
-    // 3. Remove LiteShell-managed Directory and Drive open verb overrides
-    auto remove_verb = [](const wchar_t* cmd_sub_key, const wchar_t* shell_sub_key) noexcept {
+    // 3. Remove LiteShell-managed shell verb overrides
+    auto remove_verb = [](const wchar_t* cmd_sub_key,
+                          const wchar_t* shell_sub_key,
+                          const wchar_t* verb_name) noexcept {
         bool cmd_was_managed = false;
         HKEY hkey = nullptr;
         if (::RegOpenKeyExW(HKEY_CURRENT_USER, cmd_sub_key, 0, KEY_QUERY_VALUE, &hkey) == ERROR_SUCCESS) {
@@ -518,8 +521,32 @@ void ClearManagedShellRegistryEntriesFromHost() noexcept {
                 0,
                 KEY_QUERY_VALUE | KEY_SET_VALUE,
                 &hshell) == ERROR_SUCCESS) {
-            if (cmd_was_managed) {
-                ::RegDeleteKeyW(hshell, L"open");
+            if (cmd_was_managed && verb_name != nullptr && verb_name[0] != L'\0') {
+                const std::wstring verb_sub_key = std::wstring(shell_sub_key) + L"\\" + verb_name;
+                bool verb_was_managed = false;
+                HKEY hverb = nullptr;
+                if (::RegOpenKeyExW(
+                        HKEY_CURRENT_USER, verb_sub_key.c_str(), 0, KEY_QUERY_VALUE, &hverb) == ERROR_SUCCESS) {
+                    DWORD verb_marker = 0;
+                    DWORD verb_cb = sizeof(verb_marker);
+                    DWORD verb_type = 0;
+                    verb_was_managed =
+                        (::RegQueryValueExW(
+                             hverb,
+                             L"LiteShellManaged",
+                             nullptr,
+                             &verb_type,
+                             reinterpret_cast<LPBYTE>(&verb_marker),
+                             &verb_cb) == ERROR_SUCCESS &&
+                         verb_type == REG_DWORD &&
+                         verb_marker == 1u);
+                    ::RegCloseKey(hverb);
+                }
+                if (verb_was_managed) {
+                    ::RegDeleteTreeW(HKEY_CURRENT_USER, verb_sub_key.c_str());
+                } else {
+                    ::RegDeleteKeyW(hshell, verb_name);
+                }
             }
 
             DWORD shell_marker = 0;
@@ -571,16 +598,44 @@ void ClearManagedShellRegistryEntriesFromHost() noexcept {
     };
     remove_verb(
         L"Software\\Classes\\Directory\\shell\\open\\command",
-        L"Software\\Classes\\Directory\\shell");
+        L"Software\\Classes\\Directory\\shell",
+        L"open");
     remove_verb(
         L"Software\\Classes\\Directory\\shell\\explore\\command",
-        L"Software\\Classes\\Directory\\shell");
+        L"Software\\Classes\\Directory\\shell",
+        L"explore");
     remove_verb(
         L"Software\\Classes\\Drive\\shell\\open\\command",
-        L"Software\\Classes\\Drive\\shell");
+        L"Software\\Classes\\Drive\\shell",
+        L"open");
     remove_verb(
         L"Software\\Classes\\Drive\\shell\\explore\\command",
-        L"Software\\Classes\\Drive\\shell");
+        L"Software\\Classes\\Drive\\shell",
+        L"explore");
+    remove_verb(
+        L"Software\\Classes\\CompressedFolder\\shell\\open\\command",
+        L"Software\\Classes\\CompressedFolder\\shell",
+        L"open");
+    remove_verb(
+        L"Software\\Classes\\CompressedFolder\\shell\\explore\\command",
+        L"Software\\Classes\\CompressedFolder\\shell",
+        L"explore");
+    remove_verb(
+        L"Software\\Classes\\Windows.IsoFile\\shell\\open\\command",
+        L"Software\\Classes\\Windows.IsoFile\\shell",
+        L"open");
+    remove_verb(
+        L"Software\\Classes\\Windows.IsoFile\\shell\\mount\\command",
+        L"Software\\Classes\\Windows.IsoFile\\shell",
+        L"mount");
+    remove_verb(
+        L"Software\\Classes\\Windows.VhdFile\\shell\\open\\command",
+        L"Software\\Classes\\Windows.VhdFile\\shell",
+        L"open");
+    remove_verb(
+        L"Software\\Classes\\Windows.VhdFile\\shell\\mount\\command",
+        L"Software\\Classes\\Windows.VhdFile\\shell",
+        L"mount");
     (void)liteshell::ime_compat::RestoreManagedImeAtRoot(HKEY_CURRENT_USER, true);
 }
 
@@ -1139,6 +1194,13 @@ int WINAPI wWinMain(
             }
             if (::_wcsicmp(early_argv[1], L"--wu-op") == 0) {
                 const int rc = liteshell::os::ExecuteElevatedWindowsUpdateOpCommand(
+                    early_argc,
+                    early_argv);
+                ::LocalFree(early_argv);
+                return rc;
+            }
+            if (::_wcsicmp(early_argv[1], L"--vdisk-op") == 0) {
+                const int rc = liteshell::os::DriveStorageUtils::ExecuteElevatedVirtualDiskOpCommand(
                     early_argc,
                     early_argv);
                 ::LocalFree(early_argv);

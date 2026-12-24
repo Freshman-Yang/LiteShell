@@ -4169,15 +4169,69 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         mount_item.icon = os::DriveStorageUtils::IsVhdImageExtension(ext)
             ? core::FluentIconGlyph::HardDrive
             : core::FluentIconGlyph::OpticalDisc;
-        mount_item.on_invoke = [thread_pool, owner_hwnd, path_copy = clean_primary]() {
+        mount_item.on_invoke = [thread_pool,
+                                event_bus,
+                                open_folder_cb,
+                                owner_hwnd,
+                                path_copy = clean_primary]() {
             const HWND safe_owner = SanitizeOwnerHwnd(owner_hwnd);
-            auto mount_fn = [path_copy, safe_owner]() {
-                (void)os::DriveStorageUtils::MountDiskImageSync(path_copy, safe_owner);
+            auto mount_fn = [path_copy, safe_owner, event_bus, open_folder_cb]() {
+                const os::DiskImageMountResult res =
+                    os::DriveStorageUtils::MountDiskImageSync(path_copy, safe_owner);
+                if (res.user_cancelled || event_bus == nullptr) {
+                    return;
+                }
+                const bool is_en_now = (I18n::GetLanguage() == Language::EnUS);
+                if (res.succeeded) {
+                    if (!res.drive_letters.empty()) {
+                        const wchar_t drv = res.drive_letters.front();
+                        const std::wstring drive_root{drv, L':', L'\\'};
+                        if (open_folder_cb) {
+                            event_bus->PostCallbackToMainThread(
+                                [open_folder_cb, drive_root]() {
+                                    open_folder_cb(drive_root, 0);
+                                });
+                        } else {
+                            events::RequestNavigateAndSelectEvent nav_ev{};
+                            nav_ev.folderOrVirtualPath = drive_root;
+                            event_bus->PostToMainThread(std::move(nav_ev));
+                        }
+                        if (res.mounted_read_only && !res.already_mounted &&
+                            os::DriveStorageUtils::IsVhdImagePath(path_copy)) {
+                            events::ShowMiniOsdEvent osd{};
+                            osd.kind = events::MiniOsdKind::ToastWarning;
+                            osd.durationMs = 2600;
+                            osd.messageText = is_en_now
+                                ? (std::wstring(L"Mounted virtual disk as read-only (") + drv + L":)")
+                                : (std::wstring(ZhUi(L"已以只读方式装载虚拟硬盘 (")) + drv + L":)");
+                            event_bus->PostToMainThread(std::move(osd));
+                        }
+                    } else if (res.has_no_drive_letter) {
+                        events::ShowMiniOsdEvent osd{};
+                        osd.kind = events::MiniOsdKind::ToastWarning;
+                        osd.durationMs = 3500;
+                        osd.messageText = is_en_now
+                            ? L"Disc image mounted, but no drive letter was assigned"
+                            : std::wstring(ZhUi(L"镜像已装载，但未分配盘符（可能未分区、未初始化或为非 Windows 文件系统）"));
+                        event_bus->PostToMainThread(std::move(osd));
+                    }
+                } else {
+                    events::ShowMiniOsdEvent osd{};
+                    osd.kind = events::MiniOsdKind::ToastError;
+                    osd.durationMs = 3500;
+                    osd.messageText = os::DriveStorageUtils::FormatDiskImageMountErrorMessage(
+                        res.last_error, is_en_now);
+                    event_bus->PostToMainThread(std::move(osd));
+                }
             };
-            if (thread_pool != nullptr && thread_pool->IsRunning()) {
-                thread_pool->SubmitSta(std::move(mount_fn));
-            } else {
+            // Run on a dedicated worker thread instead of the single shared STA ThreadPool thread so
+            // an open VHD/VHDX UAC prompt or helper wait never stalls file ops, previews, or shutdown.
+            if (thread_pool != nullptr && !thread_pool->IsRunning()) {
+                return;
+            }
+            try {
                 std::thread(std::move(mount_fn)).detach();
+            } catch (...) {
             }
         };
         menu_items.push_back(std::move(mount_item));

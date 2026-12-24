@@ -25,6 +25,7 @@ struct ViewportSelectionSummary {
     size_t selected_count = 0;
     uint64_t selected_files_bytes = 0; // Strictly sums selected files only, 0 for folders
     std::wstring single_selected_path;
+    bool single_selected_is_directory = false;
 };
 
 // ============================================================================
@@ -156,6 +157,7 @@ public:
 
     // Callbacks
     void SetOnNavigateFolder(NavigateFolderCallback cb) { on_navigate_folder_ = std::move(cb); }
+    void SetOnMountDiskImage(NavigateFolderCallback cb) { on_mount_disk_image_ = std::move(cb); }
     void SetOnSelectionSummaryChanged(SelectionSummaryCallback cb) { on_selection_summary_ = std::move(cb); }
     void SetOnSortChanged(SortChangedCallback cb) { on_sort_changed_ = std::move(cb); }
     void SetOnViewModeChanged(ViewModeChangedCallback cb) { on_view_mode_changed_ = std::move(cb); }
@@ -393,6 +395,7 @@ private:
     core::EventBus::ScopedSubscription tablet_posture_sub_;
 
     NavigateFolderCallback on_navigate_folder_;
+    NavigateFolderCallback on_mount_disk_image_;
     SelectionSummaryCallback on_selection_summary_;
     SortChangedCallback on_sort_changed_;
     ViewModeChangedCallback on_view_mode_changed_;

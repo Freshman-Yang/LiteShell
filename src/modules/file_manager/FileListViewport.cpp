@@ -3546,6 +3546,13 @@ void FileListViewport::ActivateEntryAtIndex(
         return;
     }
 
+    if (on_mount_disk_image_ &&
+        os::DriveStorageUtils::IsDiskImageExtension(entry.extension) &&
+        os::ProcessLauncher::ShouldMountDiskImageOnOpen(entry.extension)) {
+        on_mount_disk_image_(std::wstring(entry.full_path), disposition);
+        return;
+    }
+
     if (desktop_model_ != nullptr && entry.is_shortcut) {
         (void)desktop_model_->OpenPathOrVirtualNode(
             entry.full_path,
@@ -4200,6 +4207,7 @@ ViewportSelectionSummary FileListViewport::ComputeSelectionSummary() const {
             sum.selected_count = 1u;
             sum.selected_files_bytes = focused.is_directory ? 0ULL : focused.file_size;
             sum.single_selected_path = std::wstring(focused.full_path);
+            sum.single_selected_is_directory = focused.is_directory;
             return sum;
         }
     }
@@ -4219,8 +4227,10 @@ ViewportSelectionSummary FileListViewport::ComputeSelectionSummary() const {
             }
             if (sum.selected_count == 1) {
                 sum.single_selected_path = std::wstring(e.full_path);
+                sum.single_selected_is_directory = e.is_directory;
             } else {
                 sum.single_selected_path.clear();
+                sum.single_selected_is_directory = false;
             }
         }
     }

@@ -640,6 +640,48 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
             event_bus_.PostToMainThread(ev);
         });
 
+    os::ProcessLauncher::SetDiskImageMountResultCallback(
+        [this](const os::DiskImageMountResult& res, const std::wstring& image_path) {
+            if (res.user_cancelled) {
+                return;
+            }
+            const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+            if (res.succeeded) {
+                if (!res.drive_letters.empty()) {
+                    const wchar_t drv = res.drive_letters.front();
+                    events::RequestNavigateAndSelectEvent nav_ev{};
+                    nav_ev.folderOrVirtualPath = std::wstring{drv, L':', L'\\'};
+                    event_bus_.PostToMainThread(std::move(nav_ev));
+
+                    if (res.mounted_read_only && !res.already_mounted &&
+                        os::DriveStorageUtils::IsVhdImagePath(image_path)) {
+                        events::ShowMiniOsdEvent osd{};
+                        osd.kind = events::MiniOsdKind::ToastWarning;
+                        osd.durationMs = 2600;
+                        osd.messageText = is_en
+                            ? (std::wstring(L"Mounted virtual disk as read-only (") + drv + L":)")
+                            : (std::wstring(ZhUi(L"已以只读方式装载虚拟硬盘 (")) + drv + L":)");
+                        event_bus_.PostToMainThread(std::move(osd));
+                    }
+                } else if (res.has_no_drive_letter) {
+                    events::ShowMiniOsdEvent osd{};
+                    osd.kind = events::MiniOsdKind::ToastWarning;
+                    osd.durationMs = 3500;
+                    osd.messageText = is_en
+                        ? L"Disc image mounted, but no drive letter was assigned"
+                        : std::wstring(ZhUi(L"镜像已装载，但未分配盘符（可能未分区、未初始化或为非 Windows 文件系统）"));
+                    event_bus_.PostToMainThread(std::move(osd));
+                }
+            } else {
+                events::ShowMiniOsdEvent osd{};
+                osd.kind = events::MiniOsdKind::ToastError;
+                osd.durationMs = 3500;
+                osd.messageText = os::DriveStorageUtils::FormatDiskImageMountErrorMessage(
+                    res.last_error, is_en);
+                event_bus_.PostToMainThread(std::move(osd));
+            }
+        });
+
     // 9. Ensure any lingering Explorer shell (Progman / Shell_TrayWnd) is gracefully dismissed
     //    BEFORE DesktopModule calls SetShellWindow and TaskbarModule claims Shell_TrayWnd /
     //    SetTaskmanWindow (enforces Single-Shell Sovereignty).
@@ -853,6 +895,7 @@ void ShellHostApp::Shutdown() noexcept {
     mic_mute_sub_.Reset();
     os::ProcessLauncher::SetUnassociatedFileCallback(nullptr);
     os::ProcessLauncher::SetWindowsDefenderUiCallback(nullptr);
+    os::ProcessLauncher::SetDiskImageMountResultCallback(nullptr);
 
     // 2. Shutdown all 7 L4 modules in strict reverse order
     const bool is_polite_restart =
@@ -2028,6 +2071,14 @@ void ShellHostApp::HandleExternalCommandLine(std::wstring_view raw_command_line)
             return;
         }
         if (IsAllowedNavigationTargetPath(folder_target_path)) {
+            if (os::DriveStorageUtils::IsDiskImagePath(folder_target_path)) {
+                const DWORD attrs = ::GetFileAttributesW(
+                    os::FileSystemUtils::ToExtendedLengthPath(folder_target_path).c_str());
+                if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    os::ProcessLauncher::MountDiskImageAsync(std::move(folder_target_path));
+                    return;
+                }
+            }
             events::RequestNavigateAndSelectEvent ev{};
             ev.folderOrVirtualPath = std::move(folder_target_path);
             ev.forceNewWindow = false;

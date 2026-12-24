@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace liteshell::os {
 
@@ -82,6 +83,17 @@ struct DriveEjectResult {
     DriveEjectVetoDetail veto{};
 };
 
+struct DiskImageMountResult {
+    bool succeeded = false;
+    bool already_mounted = false;      // Image was already attached; existing drive(s) returned
+    bool mounted_read_only = false;    // Mounted read-only (ISO/IMG or read-only VHD/VHDX fallback)
+    bool user_cancelled = false;       // User cancelled UAC prompt on VHD/VHDX mount
+    bool has_no_drive_letter = false;  // Attached cleanly, but no Windows drive letter assigned
+    DWORD last_error = ERROR_SUCCESS;
+    std::wstring physical_path;        // e.g. \\.\CDROM0 or \\.\PhysicalDrive1
+    std::vector<wchar_t> drive_letters; // Uppercase 'A'-'Z' belonging to this virtual disk
+};
+
 class DriveStorageUtils {
 public:
     // Extracts an uppercase drive letter ('A'-'Z') from a filesystem path (handles \\?\ prefix).
@@ -94,6 +106,7 @@ public:
     [[nodiscard]] static bool IsDiskImageExtension(std::wstring_view ext_lower) noexcept;
     [[nodiscard]] static bool IsVhdImageExtension(std::wstring_view ext_lower) noexcept;
     [[nodiscard]] static bool IsDiskImagePath(std::wstring_view path) noexcept;
+    [[nodiscard]] static bool IsVhdImagePath(std::wstring_view path) noexcept;
 
     // Queries storage bus, virtual disk status, ejectability, and optional DEVINST / backing image.
     [[nodiscard]] static StorageDriveInfo QueryStorageDriveInfo(
@@ -134,18 +147,36 @@ public:
     [[nodiscard]] static bool IsDriveReadOnlyCached(wchar_t drive_letter) noexcept;
     [[nodiscard]] static bool IsPathOnReadOnlyVolume(std::wstring_view path) noexcept;
 
-    // Mounts an .iso, .img, .vhd, or .vhdx disk image using Windows' native Disc Image Mount
-    // handler (explicit SEE_MASK_CLASSNAME so 3rd-party .iso associations never break "Mount"),
-    // falling back to virtdisk.dll OpenVirtualDisk + AttachVirtualDisk when needed.
-    [[nodiscard]] static bool MountDiskImageSync(
+    // Mounts an .iso, .img, .vhd, or .vhdx disk image using pure Win32 virtdisk.dll
+    // (zero explorer.exe, zero ShellExecuteEx "mount" verb):
+    //  - Already-mounted check runs in-process at Medium IL (no duplicate ISO mounts / no redundant UAC).
+    //  - .iso / .img attach directly in-process at Medium IL (no UAC).
+    //  - .vhd / .vhdx attach directly if elevated, or via one-shot `LiteShell.Host.exe --vdisk-op mount`.
+    [[nodiscard]] static DiskImageMountResult MountDiskImageSync(
         const std::wstring& image_path,
-        HWND owner_hwnd = nullptr,
-        DWORD* out_error = nullptr);
+        HWND owner_hwnd = nullptr);
+
+    // Formats a localized user-facing error message for a failed disk image mount error code.
+    [[nodiscard]] static std::wstring FormatDiskImageMountErrorMessage(
+        DWORD win32_error,
+        bool is_english);
+
+    // Enumerates all currently mounted uppercase drive letters ('A'-'Z') sharing the same
+    // underlying physical/virtual storage device as drive_letter (e.g. multi-partition VHD/VHDX).
+    [[nodiscard]] static std::vector<wchar_t> EnumerateSiblingDriveLettersOnSameDisk(
+        wchar_t drive_letter);
+
+    // One-shot elevated CLI helper entry point for `LiteShell.Host.exe --vdisk-op <mount|detach> ...`.
+    [[nodiscard]] static int ExecuteElevatedVirtualDiskOpCommand(
+        int argc,
+        wchar_t** argv) noexcept;
 
     // Unified eject/detach for:
-    //  - Mounted VHD/VHDX (virtdisk.dll DetachVirtualDisk -> native Shell IContextMenu "eject" verb)
-    //  - Mounted ISO / physical optical drives (IOCTL_STORAGE_EJECT_MEDIA -> virtdisk/Shell fallback)
-    //  - Removable USB / SD / USB-SSD enclosures (CM_Request_Device_EjectW -> volume lock/dismount/eject)
+    //  - Mounted VHD/VHDX (lock/dismount sibling volumes + virtdisk.dll DetachVirtualDisk;
+    //    self-elevates via `--vdisk-op detach` when running at Medium IL; zero explorer.exe)
+    //  - Mounted ISO/IMG (Medium-IL virtdisk.dll DetachVirtualDisk first -> IOCTL fallback)
+    //  - Physical optical drives (IOCTL_STORAGE_EJECT_MEDIA)
+    //  - Removable USB / SD / USB-SSD enclosures (CfgMgr32 -> volume lock/dismount/eject)
     [[nodiscard]] static DriveEjectResult TryEjectOrDetachDrive(
         wchar_t drive_letter,
         HWND owner_hwnd = nullptr);

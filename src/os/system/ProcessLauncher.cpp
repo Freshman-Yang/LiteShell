@@ -1719,6 +1719,21 @@ ProcessLauncher::WindowsDefenderUiCallback& GetWindowsDefenderUiCallbackSlot() {
     return GetWindowsDefenderUiCallbackSlot();
 }
 
+std::mutex& GetDiskImageMountResultCallbackMutex() {
+    static std::mutex s_mutex;
+    return s_mutex;
+}
+
+ProcessLauncher::DiskImageMountResultCallback& GetDiskImageMountResultCallbackSlot() {
+    static ProcessLauncher::DiskImageMountResultCallback s_callback;
+    return s_callback;
+}
+
+[[nodiscard]] ProcessLauncher::DiskImageMountResultCallback CopyDiskImageMountResultCallback() {
+    std::lock_guard<std::mutex> lock(GetDiskImageMountResultCallbackMutex());
+    return GetDiskImageMountResultCallbackSlot();
+}
+
 [[nodiscard]] bool TryInvokeWindowsDefenderFallbackUi() {
     if (!IsDefenderAvailable()) {
         return false;
@@ -2413,6 +2428,58 @@ void ProcessLauncher::SetWindowsDefenderUiCallback(WindowsDefenderUiCallback cal
     GetWindowsDefenderUiCallbackSlot() = std::move(callback);
 }
 
+void ProcessLauncher::SetDiskImageMountResultCallback(DiskImageMountResultCallback callback) {
+    std::lock_guard<std::mutex> lock(GetDiskImageMountResultCallbackMutex());
+    GetDiskImageMountResultCallbackSlot() = std::move(callback);
+}
+
+bool ProcessLauncher::ShouldMountDiskImageOnOpen(std::wstring_view ext_lower) {
+    std::wstring ext(ext_lower);
+    for (wchar_t& ch : ext) {
+        ch = static_cast<wchar_t>(::towlower(ch));
+    }
+    if (!DriveStorageUtils::IsDiskImageExtension(ext)) {
+        return false;
+    }
+
+    // Respect LiteShell's own "Open with -> Always" association override first
+    // (same priority as LaunchSync Step A) so File Manager and Desktop stay consistent.
+    if (IsSafeRegistryExtensionKey(ext)) {
+        const std::wstring assoc_subkey = L"Software\\LiteShell\\FileAssociations\\" + ext;
+        HKEY raw_assoc = nullptr;
+        if (::RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                assoc_subkey.c_str(),
+                0,
+                KEY_READ,
+                &raw_assoc) == ERROR_SUCCESS &&
+            raw_assoc != nullptr) {
+            const std::wstring def_kind = ReadHkcuRegSzValue(raw_assoc, L"DefaultKind");
+            const std::wstring def_target =
+                ExpandEnvStrings(ReadHkcuRegSzValue(raw_assoc, L"DefaultTarget"));
+            const std::wstring def_prog_id = ReadHkcuRegSzValue(raw_assoc, L"DefaultProgId");
+            ::RegCloseKey(raw_assoc);
+
+            const bool unsupported_override =
+                (EqualsCaseInsensitiveWide(def_kind, L"exe") &&
+                 IsExplorerExecutablePath(def_target)) ||
+                (!EqualsCaseInsensitiveWide(def_kind, L"exe") &&
+                 (IsUnsupportedShellAppIdentifier(def_target) ||
+                  IsProgIdUnsupportedShellHandler(def_prog_id)));
+            if (!unsupported_override && (!def_target.empty() || !def_prog_id.empty())) {
+                return !EqualsCaseInsensitiveWide(def_kind, L"exe") &&
+                       (EqualsCaseInsensitiveWide(def_prog_id, L"Windows.IsoFile") ||
+                        EqualsCaseInsensitiveWide(def_prog_id, L"Windows.VhdFile"));
+            }
+        }
+    }
+
+    const std::wstring cur_prog_id = QueryCurrentDefaultProgIdForExt(ext);
+    return cur_prog_id.empty() ||
+           EqualsCaseInsensitiveWide(cur_prog_id, L"Windows.IsoFile") ||
+           EqualsCaseInsensitiveWide(cur_prog_id, L"Windows.VhdFile");
+}
+
 std::wstring ProcessLauncher::ExpandEnvStrings(std::wstring_view input) {
     if (input.empty()) {
         return {};
@@ -2975,23 +3042,21 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
                 // Step B: Intercept unassociated, extensionless, or unsupported stock-shell files -> Custom Open-With Dialog
                 if (!has_liteshell_override) {
                     // Disk images (.iso/.img/.vhd/.vhdx) with stock Windows.IsoFile / Windows.VhdFile
-                    // association mount via MountDiskImageSync (preserving UAC parent HWND and error UI).
-                    if (!effective_run_as_admin && DriveStorageUtils::IsDiskImageExtension(lower_ext)) {
-                        const std::wstring cur_prog_id = QueryCurrentDefaultProgIdForExt(lower_ext);
-                        if (cur_prog_id.empty() ||
-                            EqualsCaseInsensitiveWide(cur_prog_id, L"Windows.IsoFile") ||
-                            EqualsCaseInsensitiveWide(cur_prog_id, L"Windows.VhdFile")) {
-                            DWORD mount_err = ERROR_SUCCESS;
-                            if (DriveStorageUtils::MountDiskImageSync(
-                                    effective_target, ::GetForegroundWindow(), &mount_err) ||
-                                mount_err == ERROR_CANCELLED) {
-                                return Result<LaunchOutcome>::Ok(LaunchOutcome{0, false});
-                            }
-                            return Result<LaunchOutcome>::Err(
-                                ErrorCode::Win32Error,
-                                L"MountDiskImageSync failed",
-                                static_cast<int32_t>(mount_err));
+                    // (or no) association mount via pure Win32 virtdisk.dll (zero explorer.exe).
+                    if (!effective_run_as_admin && ShouldMountDiskImageOnOpen(lower_ext)) {
+                        const DiskImageMountResult mount_res =
+                            DriveStorageUtils::MountDiskImageSync(
+                                effective_target, ::GetForegroundWindow());
+                        if (auto cb = CopyDiskImageMountResultCallback(); cb) {
+                            cb(mount_res, effective_target);
                         }
+                        if (mount_res.succeeded || mount_res.user_cancelled) {
+                            return Result<LaunchOutcome>::Ok(LaunchOutcome{0, false});
+                        }
+                        return Result<LaunchOutcome>::Err(
+                            ErrorCode::Win32Error,
+                            L"MountDiskImageSync failed",
+                            static_cast<int32_t>(mount_res.last_error));
                     }
 
                     const bool is_unassociated =
@@ -3186,6 +3251,42 @@ void ProcessLauncher::OpenUriAsync(std::wstring uri, LaunchCallback on_complete)
     req.target = std::move(uri);
     req.kind = LaunchTargetKind::UriScheme;
     LaunchAsync(std::move(req), std::move(on_complete));
+}
+
+void ProcessLauncher::MountDiskImageAsync(std::wstring image_path, HWND owner_hwnd) {
+    if (image_path.empty()) {
+        return;
+    }
+
+    static std::atomic<ULONGLONG> s_last_mount_tick{0};
+    static std::atomic<int> s_active_mount_count{0};
+    if (!TryAcquireActionSlot(s_last_mount_tick, s_active_mount_count, 150ULL, 4)) {
+        return;
+    }
+
+    try {
+        std::thread([path = std::move(image_path), owner_hwnd]() mutable {
+            struct Guard {
+                ~Guard() noexcept {
+                    s_active_mount_count.fetch_sub(1, std::memory_order_acq_rel);
+                }
+            } guard;
+
+            ScopedComInitializer com_guard;
+            const std::wstring effective = ExpandEnvStrings(path);
+            const HWND effective_owner = owner_hwnd ? owner_hwnd : ::GetForegroundWindow();
+            const DiskImageMountResult res =
+                DriveStorageUtils::MountDiskImageSync(effective, effective_owner);
+            if (auto cb = CopyDiskImageMountResultCallback(); cb) {
+                try {
+                    cb(res, effective);
+                } catch (...) {
+                }
+            }
+        }).detach();
+    } catch (...) {
+        s_active_mount_count.fetch_sub(1, std::memory_order_acq_rel);
+    }
 }
 
 void ProcessLauncher::RunAsAdminAsync(

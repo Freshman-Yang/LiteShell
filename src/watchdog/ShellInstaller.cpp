@@ -43,6 +43,18 @@ constexpr wchar_t kCompressedFolderExploreCmdSubKey[] =
     L"Software\\Classes\\CompressedFolder\\shell\\explore\\command";
 constexpr wchar_t kCompressedFolderShellSubKey[] =
     L"Software\\Classes\\CompressedFolder\\shell";
+constexpr wchar_t kIsoFileMountCmdSubKey[] =
+    L"Software\\Classes\\Windows.IsoFile\\shell\\mount\\command";
+constexpr wchar_t kIsoFileOpenCmdSubKey[] =
+    L"Software\\Classes\\Windows.IsoFile\\shell\\open\\command";
+constexpr wchar_t kIsoFileShellSubKey[] =
+    L"Software\\Classes\\Windows.IsoFile\\shell";
+constexpr wchar_t kVhdFileMountCmdSubKey[] =
+    L"Software\\Classes\\Windows.VhdFile\\shell\\mount\\command";
+constexpr wchar_t kVhdFileOpenCmdSubKey[] =
+    L"Software\\Classes\\Windows.VhdFile\\shell\\open\\command";
+constexpr wchar_t kVhdFileShellSubKey[] =
+    L"Software\\Classes\\Windows.VhdFile\\shell";
 constexpr wchar_t kExplorerAppPathSubKey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\explorer.exe";
 constexpr wchar_t kManagedMarkerValueName[] = L"LiteShellManaged";
@@ -65,8 +77,10 @@ constexpr wchar_t kManagedMarkerValueName[] = L"LiteShellManaged";
 
 void WriteManagedShellDefaultVerbAtRoot(
     HKEY user_root,
-    const std::wstring& shell_sub_key) noexcept {
-    if (user_root == nullptr || shell_sub_key.empty()) {
+    const std::wstring& shell_sub_key,
+    const wchar_t* default_verb = L"open") noexcept {
+    if (user_root == nullptr || shell_sub_key.empty() ||
+        default_verb == nullptr || default_verb[0] == L'\0') {
         return;
     }
 
@@ -118,21 +132,21 @@ void WriteManagedShellDefaultVerbAtRoot(
             existing_def[std::size(existing_def) - 1] = L'\0';
             if (existing_def[0] == L'\0' ||
                 ::_wcsicmp(existing_def, L"none") == 0 ||
-                ::_wcsicmp(existing_def, L"open") == 0) {
+                ::_wcsicmp(existing_def, default_verb) == 0) {
                 can_set_default = true;
             }
         }
     }
 
     if (can_set_default) {
-        constexpr wchar_t kOpenVerb[] = L"open";
+        const DWORD verb_bytes = static_cast<DWORD>((::wcslen(default_verb) + 1) * sizeof(wchar_t));
         ::RegSetValueExW(
             hshell,
             nullptr,
             0,
             REG_SZ,
-            reinterpret_cast<const BYTE*>(kOpenVerb),
-            sizeof(kOpenVerb));
+            reinterpret_cast<const BYTE*>(default_verb),
+            verb_bytes);
 
         const DWORD marker = 1u;
         ::RegSetValueExW(
@@ -154,7 +168,8 @@ bool WriteRegistryCommandKeyAtRoot(
     const std::wstring& command_str,
     const wchar_t* verb_name = L"open",
     bool set_default_open_verb = true,
-    bool programmatic_access_only = false) noexcept {
+    bool programmatic_access_only = false,
+    bool shadow_explorer_command_handler = false) noexcept {
     if (user_root == nullptr || sub_key.empty()) {
         return false;
     }
@@ -252,7 +267,8 @@ bool WriteRegistryCommandKeyAtRoot(
     ::RegCloseKey(hkey);
 
     if (status == ERROR_SUCCESS && !shell_sub_key.empty()) {
-        if (programmatic_access_only && verb_name != nullptr && verb_name[0] != L'\0') {
+        if ((programmatic_access_only || shadow_explorer_command_handler) &&
+            verb_name != nullptr && verb_name[0] != L'\0') {
             const std::wstring verb_sub_key = shell_sub_key + L"\\" + verb_name;
             HKEY hverb = nullptr;
             if (::RegCreateKeyExW(
@@ -266,13 +282,27 @@ bool WriteRegistryCommandKeyAtRoot(
                     &hverb,
                     nullptr) == ERROR_SUCCESS) {
                 constexpr wchar_t kEmptyVal[] = L"";
-                ::RegSetValueExW(
-                    hverb,
-                    L"ProgrammaticAccessOnly",
-                    0,
-                    REG_SZ,
-                    reinterpret_cast<const BYTE*>(kEmptyVal),
-                    sizeof(kEmptyVal));
+                if (programmatic_access_only) {
+                    ::RegSetValueExW(
+                        hverb,
+                        L"ProgrammaticAccessOnly",
+                        0,
+                        REG_SZ,
+                        reinterpret_cast<const BYTE*>(kEmptyVal),
+                        sizeof(kEmptyVal));
+                }
+                if (shadow_explorer_command_handler) {
+                    // Shadow HKLM's ExplorerCommandHandler ({9ab3b1c9-3225-4bb4-93b6-bfb3c0d93743})
+                    // with an empty REG_SZ so HKCR merged view invokes LiteShell's command instead
+                    // of Explorer's built-in mount COM handler.
+                    ::RegSetValueExW(
+                        hverb,
+                        L"ExplorerCommandHandler",
+                        0,
+                        REG_SZ,
+                        reinterpret_cast<const BYTE*>(kEmptyVal),
+                        sizeof(kEmptyVal));
+                }
                 ::RegSetValueExW(
                     hverb,
                     kManagedMarkerValueName,
@@ -284,7 +314,10 @@ bool WriteRegistryCommandKeyAtRoot(
             }
         }
         if (set_default_open_verb) {
-            WriteManagedShellDefaultVerbAtRoot(user_root, shell_sub_key);
+            WriteManagedShellDefaultVerbAtRoot(
+                user_root,
+                shell_sub_key,
+                (verb_name != nullptr && verb_name[0] != L'\0') ? verb_name : L"open");
         }
     }
     return status == ERROR_SUCCESS;
@@ -413,7 +446,8 @@ bool WriteRegistryCommandKey(
     const std::wstring& command_str,
     const wchar_t* verb_name = L"open",
     bool set_default_open_verb = true,
-    bool programmatic_access_only = false) noexcept {
+    bool programmatic_access_only = false,
+    bool shadow_explorer_command_handler = false) noexcept {
     return sub_key != nullptr &&
            shell_sub_key != nullptr &&
            WriteRegistryCommandKeyAtRoot(
@@ -423,7 +457,8 @@ bool WriteRegistryCommandKey(
                command_str,
                verb_name,
                set_default_open_verb,
-               programmatic_access_only);
+               programmatic_access_only,
+               shadow_explorer_command_handler);
 }
 
 void RemoveManagedCommandTree(
@@ -1260,6 +1295,40 @@ bool ShellInstaller::InstallShellToRegistryRoot(
             L"explore",
             false,
             true);
+        (void)WriteRegistryCommandKeyAtRoot(
+            user_root,
+            base + L"Windows.IsoFile\\shell\\mount\\command",
+            base + L"Windows.IsoFile\\shell",
+            open_cmd,
+            L"mount",
+            true,
+            false,
+            true);
+        (void)WriteRegistryCommandKeyAtRoot(
+            user_root,
+            base + L"Windows.IsoFile\\shell\\open\\command",
+            base + L"Windows.IsoFile\\shell",
+            open_cmd,
+            L"open",
+            false,
+            true);
+        (void)WriteRegistryCommandKeyAtRoot(
+            user_root,
+            base + L"Windows.VhdFile\\shell\\mount\\command",
+            base + L"Windows.VhdFile\\shell",
+            open_cmd,
+            L"mount",
+            true,
+            false,
+            true);
+        (void)WriteRegistryCommandKeyAtRoot(
+            user_root,
+            base + L"Windows.VhdFile\\shell\\open\\command",
+            base + L"Windows.VhdFile\\shell",
+            open_cmd,
+            L"open",
+            false,
+            true);
         if (::_wcsicmp(classes_root_subkey, kClassesRegSubKey) == 0) {
             WriteExplorerAppPathAtRoot(user_root, host_exe);
         }
@@ -1339,6 +1408,26 @@ void ShellInstaller::ClearManagedShellFromRegistryRoot(
             base + L"CompressedFolder\\shell\\open\\command",
             base + L"CompressedFolder\\shell",
             L"open");
+        RemoveManagedCommandTreeAtRoot(
+            user_root,
+            base + L"Windows.IsoFile\\shell\\open\\command",
+            base + L"Windows.IsoFile\\shell",
+            L"open");
+        RemoveManagedCommandTreeAtRoot(
+            user_root,
+            base + L"Windows.IsoFile\\shell\\mount\\command",
+            base + L"Windows.IsoFile\\shell",
+            L"mount");
+        RemoveManagedCommandTreeAtRoot(
+            user_root,
+            base + L"Windows.VhdFile\\shell\\open\\command",
+            base + L"Windows.VhdFile\\shell",
+            L"open");
+        RemoveManagedCommandTreeAtRoot(
+            user_root,
+            base + L"Windows.VhdFile\\shell\\mount\\command",
+            base + L"Windows.VhdFile\\shell",
+            L"mount");
         if (::_wcsicmp(classes_root_subkey, kClassesRegSubKey) == 0) {
             RemoveManagedExplorerAppPathAtRoot(user_root);
         }
@@ -1492,6 +1581,10 @@ void ShellInstaller::EnsureDirectoryVerbsIfActiveWinlogonShell() noexcept {
     (void)WriteRegistryCommandKey(kDriveExploreCmdSubKey, kDriveShellSubKey, open_cmd, L"explore", false, true);
     (void)WriteRegistryCommandKey(kCompressedFolderOpenCmdSubKey, kCompressedFolderShellSubKey, open_cmd, L"open", true, false);
     (void)WriteRegistryCommandKey(kCompressedFolderExploreCmdSubKey, kCompressedFolderShellSubKey, open_cmd, L"explore", false, true);
+    (void)WriteRegistryCommandKey(kIsoFileMountCmdSubKey, kIsoFileShellSubKey, open_cmd, L"mount", true, false, true);
+    (void)WriteRegistryCommandKey(kIsoFileOpenCmdSubKey, kIsoFileShellSubKey, open_cmd, L"open", false, true);
+    (void)WriteRegistryCommandKey(kVhdFileMountCmdSubKey, kVhdFileShellSubKey, open_cmd, L"mount", true, false, true);
+    (void)WriteRegistryCommandKey(kVhdFileOpenCmdSubKey, kVhdFileShellSubKey, open_cmd, L"open", false, true);
     WriteExplorerAppPathAtRoot(HKEY_CURRENT_USER, host_exe);
 }
 
@@ -1502,6 +1595,10 @@ void ShellInstaller::RestoreDirectoryVerbsOnly() noexcept {
     RemoveManagedCommandTree(kDriveOpenCmdSubKey, kDriveShellSubKey, L"open");
     RemoveManagedCommandTree(kCompressedFolderExploreCmdSubKey, kCompressedFolderShellSubKey, L"explore");
     RemoveManagedCommandTree(kCompressedFolderOpenCmdSubKey, kCompressedFolderShellSubKey, L"open");
+    RemoveManagedCommandTree(kIsoFileOpenCmdSubKey, kIsoFileShellSubKey, L"open");
+    RemoveManagedCommandTree(kIsoFileMountCmdSubKey, kIsoFileShellSubKey, L"mount");
+    RemoveManagedCommandTree(kVhdFileOpenCmdSubKey, kVhdFileShellSubKey, L"open");
+    RemoveManagedCommandTree(kVhdFileMountCmdSubKey, kVhdFileShellSubKey, L"mount");
     RemoveManagedExplorerAppPathAtRoot(HKEY_CURRENT_USER);
 }
 

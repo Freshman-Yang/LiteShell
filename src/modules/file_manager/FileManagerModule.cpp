@@ -2458,22 +2458,27 @@ private:
 
     void PrepareAllWindowsForDriveEject(wchar_t drive_letter) {
         // Step 1: Internal Handle Automatic Yielding
-        // Redirect all tabs on drive_letter back to "This PC", stop directory watchers,
-        // and unload any active preview handler on that drive.
-        for (auto& bundle : windows_) {
-            if (!bundle || !bundle->window) {
-                continue;
-            }
-            if (bundle->preview_pane) {
-                bundle->preview_pane->UnloadIfUnderDrive(drive_letter);
-            }
-            if (auto* enumerator = bundle->window->GetDirectoryEnumerator()) {
-                if (IsPathOnDriveLetter(enumerator->GetCurrentFolderPath(), drive_letter)) {
-                    enumerator->StopWatchingAndCancel();
+        // Redirect all tabs on drive_letter (and any sibling partitions sharing the same
+        // physical/virtual disk, e.g. multi-partition VHD/VHDX) back to "This PC", stop
+        // directory watchers, and unload any active preview handler on those drives.
+        const std::vector<wchar_t> target_drives =
+            os::DriveStorageUtils::EnumerateSiblingDriveLettersOnSameDisk(drive_letter);
+        for (wchar_t drv : target_drives) {
+            for (auto& bundle : windows_) {
+                if (!bundle || !bundle->window) {
+                    continue;
                 }
-            }
-            if (auto* tab_bar = bundle->window->GetTabBar()) {
-                (void)tab_bar->EvacuateTabsOnDrive(drive_letter);
+                if (bundle->preview_pane) {
+                    bundle->preview_pane->UnloadIfUnderDrive(drv);
+                }
+                if (auto* enumerator = bundle->window->GetDirectoryEnumerator()) {
+                    if (IsPathOnDriveLetter(enumerator->GetCurrentFolderPath(), drv)) {
+                        enumerator->StopWatchingAndCancel();
+                    }
+                }
+                if (auto* tab_bar = bundle->window->GetTabBar()) {
+                    (void)tab_bar->EvacuateTabsOnDrive(drv);
+                }
             }
         }
     }

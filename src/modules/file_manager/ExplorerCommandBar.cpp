@@ -1,4 +1,5 @@
 #include "os/pch.h"
+#include "os/system/DriveStorageUtils.h"
 #include "modules/file_manager/ExplorerCommandBar.h"
 #include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "common/I18n.h"
@@ -140,6 +141,18 @@ ExplorerCommandBar::ExplorerCommandBar() {
         }
     });
 
+    btn_mount_ = MakeDropdownCmdButton(
+        FluentIconGlyph::OpticalDisc,
+        is_en ? L"Mount" : ZhUiC(L"装载"),
+        is_en ? L"Mount disc image" : ZhUiC(L"装载磁盘镜像"),
+        false);
+    btn_mount_->SetVisible(false);
+    btn_mount_->SetOnClick([this](ui::ButtonControl*, const ui::MouseEvent&) {
+        if (on_mount_image_ && !state_.mountable_image_path.empty()) {
+            on_mount_image_(state_.mountable_image_path);
+        }
+    });
+
     btn_empty_bin_ = MakeDropdownCmdButton(
         FluentIconGlyph::Delete,
         std::wstring(Tr(StringId::FileMgrEmptyRecycleBin)),
@@ -189,6 +202,7 @@ ExplorerCommandBar::ExplorerCommandBar() {
     AddChild(btn_sort_);
     AddChild(btn_view_);
     AddChild(btn_eject_);
+    AddChild(btn_mount_);
     AddChild(btn_empty_bin_);
     AddChild(btn_restore_bin_);
     AddChild(btn_more_);
@@ -203,9 +217,11 @@ void ExplorerCommandBar::SyncState(const ExplorerCommandBarState& state) {
         ((state_.location_kind == ExplorerLocationKind::RecycleBin) &&
          ((state_.selected_count > 0) != (state.selected_count > 0))) ||
         (state_.ejectable_drive_letter != state.ejectable_drive_letter) ||
+        (state_.mountable_image_path.empty() != state.mountable_image_path.empty()) ||
         (state_.is_zip_archive != state.is_zip_archive);
     const bool visual_changed =
         layout_changed ||
+        (state_.mountable_image_path != state.mountable_image_path) ||
         ((state_.selected_count > 0) != (state.selected_count > 0)) ||
         (state_.can_paste != state.can_paste) ||
         (state_.can_rename != state.can_rename) ||
@@ -257,6 +273,11 @@ void ExplorerCommandBar::RefreshLocalizedText() {
     if (btn_eject_) {
         btn_eject_->SetText(is_en ? L"Eject" : ZhUiC(L"弹出"));
     }
+    if (btn_mount_) {
+        btn_mount_->SetText(is_en ? L"Mount" : ZhUiC(L"装载"));
+        btn_mount_->SetTooltipText(
+            is_en ? L"Mount disc image" : ZhUiC(L"装载磁盘镜像"));
+    }
     if (btn_empty_bin_) {
         btn_empty_bin_->SetText(std::wstring(Tr(StringId::FileMgrEmptyRecycleBin)));
         btn_empty_bin_->SetTooltipText(
@@ -290,6 +311,7 @@ void ExplorerCommandBar::ApplyStateToButtons() {
     const bool is_writable_normal = is_normal && !state_.is_zip_archive && !state_.is_read_only_volume;
     const bool has_sel = (state_.selected_count > 0);
     const bool has_eject = (state_.ejectable_drive_letter != 0);
+    const bool has_mount = !state_.mountable_image_path.empty();
     const bool supports_preview = (is_normal || is_search);
 
     if (btn_new_) {
@@ -331,6 +353,19 @@ void ExplorerCommandBar::ApplyStateToButtons() {
                 is_en
                     ? (std::wstring(L"Eject drive (") + drv + L":)")
                     : (std::wstring(ZhUiC(L"弹出驱动器 (")) + drv + L":)"));
+        }
+    }
+    if (btn_mount_) {
+        btn_mount_->SetEnabled(has_mount);
+        if (has_mount) {
+            const bool is_vhd = os::DriveStorageUtils::IsVhdImagePath(state_.mountable_image_path);
+            btn_mount_->SetIconGlyph(
+                is_vhd ? FluentIconGlyph::HardDrive : FluentIconGlyph::OpticalDisc,
+                15.0f);
+            btn_mount_->SetTooltipText(
+                is_en
+                    ? (is_vhd ? L"Mount virtual hard disk" : L"Mount disc image")
+                    : std::wstring(ZhUiC(is_vhd ? L"装载虚拟硬盘" : L"装载磁盘镜像")));
         }
     }
     if (btn_empty_bin_) {
@@ -865,6 +900,22 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildMoreMenuItems() {
                 items.push_back(std::move(it));
                 break;
             }
+            case CommandSlot::Mount: {
+                ui::PopupMenuItem it{};
+                const std::wstring img_path = state_.mountable_image_path;
+                it.label = is_en ? L"Mount" : ZhUiC(L"装载");
+                it.icon = os::DriveStorageUtils::IsVhdImagePath(img_path)
+                    ? FluentIconGlyph::HardDrive
+                    : FluentIconGlyph::OpticalDisc;
+                it.is_enabled = btn_mount_ && btn_mount_->IsEnabled() && !img_path.empty();
+                it.on_invoke = [this, weak_self, img_path]() {
+                    if (!weak_self.expired() && on_mount_image_ && !img_path.empty()) {
+                        on_mount_image_(img_path);
+                    }
+                };
+                items.push_back(std::move(it));
+                break;
+            }
             case CommandSlot::EmptyBin: {
                 ui::PopupMenuItem it{};
                 it.label = std::wstring(Tr(StringId::FileMgrEmptyRecycleBin));
@@ -937,6 +988,7 @@ void ExplorerCommandBar::Arrange(const RectF& final_rect_dip) {
     hide_btn(btn_sort_);
     hide_btn(btn_view_);
     hide_btn(btn_eject_);
+    hide_btn(btn_mount_);
     hide_btn(btn_empty_bin_);
     hide_btn(btn_restore_bin_);
     hide_btn(btn_more_);
@@ -964,6 +1016,7 @@ void ExplorerCommandBar::Arrange(const RectF& final_rect_dip) {
     };
 
     const bool has_eject = (state_.ejectable_drive_letter != 0);
+    const bool has_mount = !state_.mountable_image_path.empty();
     switch (state_.location_kind) {
         case ExplorerLocationKind::RecycleBin:
             push_item(CommandSlot::Cut, 1, btn_cut_, true);
@@ -977,7 +1030,9 @@ void ExplorerCommandBar::Arrange(const RectF& final_rect_dip) {
         case ExplorerLocationKind::ThisPc:
             push_item(CommandSlot::Rename, 1, btn_rename_, true);
             push_item(CommandSlot::View, 2, btn_view_, false);
-            if (has_eject) {
+            if (has_mount) {
+                push_item(CommandSlot::Mount, 3, btn_mount_, false);
+            } else if (has_eject) {
                 push_item(CommandSlot::Eject, 3, btn_eject_, false);
             }
             break;
@@ -993,7 +1048,9 @@ void ExplorerCommandBar::Arrange(const RectF& final_rect_dip) {
             push_item(CommandSlot::Delete, 1, btn_delete_, true);
             push_item(CommandSlot::Sort, 2, btn_sort_, false);
             push_item(CommandSlot::View, 2, btn_view_, false);
-            if (has_eject) {
+            if (has_mount) {
+                push_item(CommandSlot::Mount, 3, btn_mount_, false);
+            } else if (has_eject) {
                 push_item(CommandSlot::Eject, 3, btn_eject_, false);
             }
             break;
@@ -1188,7 +1245,7 @@ void ExplorerCommandBar::OnPaintOverlay(const ui::PaintContext& ctx) {
 }
 
 std::vector<ui::ButtonControl*> ExplorerCommandBar::CollectNavigableButtons() const {
-    const std::array<ui::ButtonControl*, 13> ordered = {
+    const std::array<ui::ButtonControl*, 14> ordered = {
         btn_new_.get(),
         btn_cut_.get(),
         btn_copy_.get(),
@@ -1197,6 +1254,7 @@ std::vector<ui::ButtonControl*> ExplorerCommandBar::CollectNavigableButtons() co
         btn_delete_.get(),
         btn_sort_.get(),
         btn_view_.get(),
+        btn_mount_.get(),
         btn_eject_.get(),
         btn_empty_bin_.get(),
         btn_restore_bin_.get(),

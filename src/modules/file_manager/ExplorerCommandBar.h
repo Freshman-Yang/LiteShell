@@ -33,6 +33,7 @@ struct ExplorerCommandBarState {
     bool is_zip_archive = false;
     bool is_read_only_volume = false;
     wchar_t ejectable_drive_letter = 0;
+    std::wstring mountable_image_path;
 
     FileExplorerViewMode view_mode = FileExplorerViewMode::Details;
     shell_view::ShellSortField sort_field = shell_view::ShellSortField::Name;
@@ -66,6 +67,7 @@ public:
     using ViewModeCallback = std::function<void(FileExplorerViewMode mode)>;
     using BoolToggleCallback = std::function<void(bool enabled)>;
     using EjectDriveCallback = std::function<void(wchar_t drive_letter)>;
+    using MountImageCallback = std::function<void(const std::wstring& image_path)>;
 
     inline static constexpr float kBarHeightDip = 42.0f;
     inline static constexpr float kControlHeightDip = 32.0f;
@@ -107,6 +109,7 @@ public:
     [[nodiscard]] ui::ButtonControl* GetEmptyRecycleBinButton() const noexcept { return btn_empty_bin_.get(); }
     [[nodiscard]] ui::ButtonControl* GetRestoreRecycleBinButton() const noexcept { return btn_restore_bin_.get(); }
     [[nodiscard]] ui::ButtonControl* GetEjectDriveButton() const noexcept { return btn_eject_.get(); }
+    [[nodiscard]] ui::ButtonControl* GetMountImageButton() const noexcept { return btn_mount_.get(); }
     [[nodiscard]] bool HasOverflowItems() const noexcept { return !overflow_slots_.empty(); }
 
     // Callbacks
@@ -133,6 +136,7 @@ public:
         on_toggle_this_pc_quick_access_ = std::move(cb);
     }
     void SetOnEjectDriveClicked(EjectDriveCallback cb) { on_eject_drive_ = std::move(cb); }
+    void SetOnMountImageClicked(MountImageCallback cb) { on_mount_image_ = std::move(cb); }
     void SetOnEscapeToContent(SimpleCommandCallback cb) { on_escape_to_content_ = std::move(cb); }
 
     void FocusFromKeyboard(bool from_end = false);
@@ -157,8 +161,9 @@ private:
         Sort = 6,
         View = 7,
         Eject = 8,
-        EmptyBin = 9,
-        RestoreBin = 10,
+        Mount = 9,
+        EmptyBin = 10,
+        RestoreBin = 11,
     };
 
     void ApplyStateToButtons();
@@ -188,6 +193,7 @@ private:
 
     // Contextual actions (placed after View)
     std::shared_ptr<ui::ButtonControl> btn_eject_;
+    std::shared_ptr<ui::ButtonControl> btn_mount_;
     std::shared_ptr<ui::ButtonControl> btn_empty_bin_;
     std::shared_ptr<ui::ButtonControl> btn_restore_bin_;
 
@@ -220,6 +226,7 @@ private:
     BoolToggleCallback on_toggle_nav_pane_;
     BoolToggleCallback on_toggle_this_pc_quick_access_;
     EjectDriveCallback on_eject_drive_;
+    MountImageCallback on_mount_image_;
     SimpleCommandCallback on_escape_to_content_;
 };
 

@@ -759,7 +759,16 @@ function Clear-LiteShellDirectoryAndDriveVerbs {
         return
     }
 
-    foreach ($cls in @("Directory", "Drive", "CompressedFolder")) {
+    $classVerbSets = @(
+        @{ Class = "Directory";        Verbs = @("open", "explore"); DefaultVerb = "open" }
+        @{ Class = "Drive";            Verbs = @("open", "explore"); DefaultVerb = "open" }
+        @{ Class = "CompressedFolder"; Verbs = @("open", "explore"); DefaultVerb = "open" }
+        @{ Class = "Windows.IsoFile";  Verbs = @("mount", "open");   DefaultVerb = "mount" }
+        @{ Class = "Windows.VhdFile";  Verbs = @("mount", "open");   DefaultVerb = "mount" }
+    )
+    foreach ($entry in $classVerbSets) {
+        $cls = $entry.Class
+        $defaultVerb = $entry.DefaultVerb
         $clsKey = $null
         $shellKey = $null
         try {
@@ -773,7 +782,7 @@ function Clear-LiteShellDirectoryAndDriveVerbs {
             }
 
             $removedAnyVerb = $false
-            foreach ($verb in @("open", "explore")) {
+            foreach ($verb in $entry.Verbs) {
                 $verbKey = $shellKey.OpenSubKey($verb, $false)
                 if ($null -ne $verbKey) {
                     $isVerbManaged = $false
@@ -812,13 +821,13 @@ function Clear-LiteShellDirectoryAndDriveVerbs {
             $hasShellManaged = ($valNames -contains "LiteShellManaged")
             $shellDef = [string]$shellKey.GetValue("", "")
 
-            $remainingOpen = $shellKey.OpenSubKey("open", $false)
-            $openStillExists = ($null -ne $remainingOpen)
-            if ($null -ne $remainingOpen) {
-                $remainingOpen.Dispose()
+            $remainingDefault = $shellKey.OpenSubKey($defaultVerb, $false)
+            $defaultStillExists = ($null -ne $remainingDefault)
+            if ($null -ne $remainingDefault) {
+                $remainingDefault.Dispose()
             }
 
-            if ($hasShellManaged -or (($shellDef -ieq "open") -and (-not $openStillExists))) {
+            if ($hasShellManaged -or (($shellDef -ieq $defaultVerb) -and (-not $defaultStillExists))) {
                 $shellKey.DeleteValue("", $false)
                 $shellKey.DeleteValue("LiteShellManaged", $false)
                 $AnyAssocChanged.Value = $true
@@ -834,7 +843,7 @@ function Clear-LiteShellDirectoryAndDriveVerbs {
             $shellKey.Dispose()
             $shellKey = $null
 
-            if ($canDeleteShellKey -and ($removedAnyVerb -or $hasShellManaged -or ($shellDef -ieq "open"))) {
+            if ($canDeleteShellKey -and ($removedAnyVerb -or $hasShellManaged -or ($shellDef -ieq $defaultVerb))) {
                 $clsKey.DeleteSubKey("shell", $false)
             }
         } catch {

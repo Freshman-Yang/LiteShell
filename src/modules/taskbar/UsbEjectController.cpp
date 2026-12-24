@@ -83,6 +83,38 @@ constexpr DEVPROPKEY kDevPkeyBusReportedDeviceDesc = {
            ::_wcsicmp(svc.c_str(), L"USBEHCI") == 0;
 }
 
+// Virtual disk images (ISO/IMG/VHD/VHDX) mounted via Microsoft's VHD loopback HBA
+// (service "vhdmp" / root "vdrvroot") expose CM_DEVCAP_EJECTSUPPORTED without
+// CM_DEVCAP_REMOVABLE and reject CM_Request_Device_EjectW with PNP_VetoIllegalDeviceRequest.
+// Match Windows 11 native Safely Remove Hardware: exclude them from the USB hardware tray
+// (they are ejected cleanly from File Manager via virtdisk.dll DetachVirtualDisk).
+[[nodiscard]] bool IsVirtualDiskLoopbackDevice(DEVINST dev) {
+    DEVINST cur = dev;
+    for (int depth = 0; depth < 4 && cur != 0; ++depth) {
+        const std::wstring svc = GetDevNodeRegistryString(cur, CM_DRP_SERVICE);
+        if (::_wcsicmp(svc.c_str(), L"vhdmp") == 0 ||
+            ::_wcsicmp(svc.c_str(), L"vdrvroot") == 0) {
+            return true;
+        }
+        DEVINST parent = 0;
+        if (::CM_Get_Parent(&parent, cur, 0) != CR_SUCCESS) {
+            break;
+        }
+        cur = parent;
+    }
+    return false;
+}
+
+// CM_Get_Device_IDW returns uppercase device instance IDs while CM_Get_Device_ID_ListW
+// returns mixed-case IDs; normalize to uppercase before map lookups/deduplication.
+[[nodiscard]] std::wstring NormalizeDevInstKey(std::wstring_view id) {
+    std::wstring key(id);
+    for (wchar_t& ch : key) {
+        ch = static_cast<wchar_t>(::towupper(ch));
+    }
+    return key;
+}
+
 [[nodiscard]] bool HasRemovableStorageCap(DEVINST dev) noexcept {
     ULONG status = 0;
     ULONG problem = 0;
@@ -941,6 +973,10 @@ std::vector<EjectableUsbDevice> UsbEjectController::EnumerateEjectableDevices() 
                 continue;
             }
 
+            if (IsVirtualDiskLoopbackDevice(dev_data.DevInst)) {
+                continue;
+            }
+
             // Walk up parent chain to find top-level removable ancestor (stopping before USB hubs)
             DEVINST cur = dev_data.DevInst;
             DEVINST eject_target = HasRemovableStorageCap(cur) ? cur : 0;
@@ -964,14 +1000,15 @@ std::vector<EjectableUsbDevice> UsbEjectController::EnumerateEjectableDevices() 
                 continue;
             }
             std::wstring target_id(target_id_buf);
+            const std::wstring target_key = NormalizeDevInstKey(target_id);
 
-            auto it = by_target_id.find(target_id);
+            auto it = by_target_id.find(target_key);
             if (it == by_target_id.end()) {
                 EjectableUsbDevice dev{};
                 dev.dev_inst_id = target_id;
                 dev.display_name = GetBestDeviceDisplayName(dev_data.DevInst, eject_target);
-                insertion_order.push_back(target_id);
-                it = by_target_id.emplace(target_id, std::move(dev)).first;
+                insertion_order.push_back(target_key);
+                it = by_target_id.emplace(target_key, std::move(dev)).first;
             }
 
             HANDLE hd = ::CreateFileW(
@@ -1016,7 +1053,9 @@ std::vector<EjectableUsbDevice> UsbEjectController::EnumerateEjectableDevices() 
                         &dev, const_cast<DEVINSTID_W>(p), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) {
                     continue;
                 }
-                if (!IsStrictNonStorageHotPlug(dev) || IsUsbHubService(dev)) {
+                if (!IsStrictNonStorageHotPlug(dev) ||
+                    IsUsbHubService(dev) ||
+                    IsVirtualDiskLoopbackDevice(dev)) {
                     continue;
                 }
                 // Skip if an ancestor is already listed (e.g. a storage USB parent) or hotplug
@@ -1026,7 +1065,7 @@ std::vector<EjectableUsbDevice> UsbEjectController::EnumerateEjectableDevices() 
                 for (int depth = 0; depth < 6 && ::CM_Get_Parent(&parent, cur, 0) == CR_SUCCESS; ++depth) {
                     wchar_t parent_id_buf[MAX_DEVICE_ID_LEN]{};
                     if (::CM_Get_Device_IDW(parent, parent_id_buf, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS &&
-                        by_target_id.find(parent_id_buf) != by_target_id.end()) {
+                        by_target_id.find(NormalizeDevInstKey(parent_id_buf)) != by_target_id.end()) {
                         has_hotplug_ancestor = true;
                         break;
                     }
@@ -1040,12 +1079,13 @@ std::vector<EjectableUsbDevice> UsbEjectController::EnumerateEjectableDevices() 
                     continue;
                 }
                 std::wstring id_str(p);
-                if (by_target_id.find(id_str) == by_target_id.end()) {
+                const std::wstring id_key = NormalizeDevInstKey(id_str);
+                if (by_target_id.find(id_key) == by_target_id.end()) {
                     EjectableUsbDevice item{};
-                    item.dev_inst_id = id_str;
+                    item.dev_inst_id = std::move(id_str);
                     item.display_name = GetBestDeviceDisplayName(dev, dev);
-                    insertion_order.push_back(id_str);
-                    by_target_id.emplace(std::move(id_str), std::move(item));
+                    insertion_order.push_back(id_key);
+                    by_target_id.emplace(id_key, std::move(item));
                 }
             }
         }

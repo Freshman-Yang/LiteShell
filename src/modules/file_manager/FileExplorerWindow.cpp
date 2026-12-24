@@ -1505,6 +1505,11 @@ void FileExplorerWindow::BuildUiTree() {
             HandleNavigationRequest(path, disp);
         });
 
+    file_list_viewport_->SetOnMountDiskImage(
+        [this](const std::wstring& image_path, SidebarOpenDisposition disp) {
+            MountDiskImageAsync(image_path, disp);
+        });
+
     file_list_viewport_->SetOnSelectionSummaryChanged(
         [this](const ViewportSelectionSummary& sum) {
             UpdateStatusBarSummary(sum);
@@ -1623,6 +1628,9 @@ void FileExplorerWindow::BuildUiTree() {
         } else if (nav_sidebar_) {
             nav_sidebar_->EjectRemovableDriveAsync(drive_letter);
         }
+    });
+    command_bar_->SetOnMountImageClicked([this](const std::wstring& image_path) {
+        MountDiskImageAsync(image_path, SidebarOpenDisposition::CurrentTab);
     });
     command_bar_->SetOnFolderSortChanged([this](shell_view::ShellSortField field, bool asc) {
         ApplyFolderSortOrder(field, asc);
@@ -3085,7 +3093,13 @@ void FileExplorerWindow::SyncCommandBarState() {
         st.can_rename = (st.selected_count == 1) && !is_zip && !is_read_only;
         st.can_paste = (loc == ExplorerLocationKind::NormalFolder) && !is_zip && !is_read_only &&
                        shell_view::FileOperationEngine::CanPasteFilesFromClipboard();
-        if (loc == ExplorerLocationKind::NormalFolder && !is_zip && st.selected_count == 0) {
+        if (!is_zip &&
+            st.selected_count == 1 &&
+            !latest_selection_summary_.single_selected_is_directory &&
+            !latest_selection_summary_.single_selected_path.empty() &&
+            os::DriveStorageUtils::IsDiskImagePath(latest_selection_summary_.single_selected_path)) {
+            st.mountable_image_path = latest_selection_summary_.single_selected_path;
+        } else if (loc == ExplorerLocationKind::NormalFolder && !is_zip && st.selected_count == 0) {
             const wchar_t drv = os::DriveStorageUtils::TryExtractDriveLetter(current_path);
             if (drv >= L'A' && drv <= L'Z') {
                 bool ejectable = false;
@@ -3119,6 +3133,80 @@ void FileExplorerWindow::SyncCommandBarState() {
             address_bar_->SetEjectDriveActionState(
                 !show_command_bar_ ? st.ejectable_drive_letter : 0);
         }
+    }
+}
+
+void FileExplorerWindow::MountDiskImageAsync(
+    const std::wstring& image_path,
+    SidebarOpenDisposition disposition) {
+    if (image_path.empty() || !os::DriveStorageUtils::IsDiskImagePath(image_path)) {
+        return;
+    }
+
+    const HWND owner_hwnd = IsValid() ? GetHwnd() : nullptr;
+    const auto alive = alive_token_;
+    core::EventBus* const ev_bus = host_ctx_.eventBus;
+
+    auto task = [this, alive, ev_bus, owner_hwnd, image_path, disposition]() {
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return;
+        }
+
+        const os::DiskImageMountResult res =
+            os::DriveStorageUtils::MountDiskImageSync(image_path, owner_hwnd);
+
+        if (!alive->load(std::memory_order_acquire) || res.user_cancelled || ev_bus == nullptr) {
+            return;
+        }
+
+        const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+        if (res.succeeded) {
+            if (!res.drive_letters.empty()) {
+                const wchar_t drv = res.drive_letters.front();
+                const std::wstring drive_root{drv, L':', L'\\'};
+                ev_bus->PostCallbackToMainThread([this, alive, drive_root, disposition]() {
+                    if (!alive || !alive->load(std::memory_order_acquire) || !IsValid()) {
+                        return;
+                    }
+                    HandleNavigationRequest(drive_root, disposition);
+                });
+                if (res.mounted_read_only && !res.already_mounted &&
+                    os::DriveStorageUtils::IsVhdImagePath(image_path)) {
+                    events::ShowMiniOsdEvent osd{};
+                    osd.kind = events::MiniOsdKind::ToastWarning;
+                    osd.durationMs = 2600;
+                    osd.messageText = is_en
+                        ? (std::wstring(L"Mounted virtual disk as read-only (") + drv + L":)")
+                        : (std::wstring(ZhUi(L"已以只读方式装载虚拟硬盘 (")) + drv + L":)");
+                    ev_bus->PostToMainThread(std::move(osd));
+                }
+            } else if (res.has_no_drive_letter) {
+                events::ShowMiniOsdEvent osd{};
+                osd.kind = events::MiniOsdKind::ToastWarning;
+                osd.durationMs = 3500;
+                osd.messageText = is_en
+                    ? L"Disc image mounted, but no drive letter was assigned"
+                    : std::wstring(ZhUi(L"镜像已装载，但未分配盘符（可能未分区、未初始化或为非 Windows 文件系统）"));
+                ev_bus->PostToMainThread(std::move(osd));
+            }
+        } else {
+            events::ShowMiniOsdEvent osd{};
+            osd.kind = events::MiniOsdKind::ToastError;
+            osd.durationMs = 3500;
+            osd.messageText = os::DriveStorageUtils::FormatDiskImageMountErrorMessage(
+                res.last_error, is_en);
+            ev_bus->PostToMainThread(std::move(osd));
+        }
+    };
+
+    // Run on a dedicated worker thread instead of the single shared STA ThreadPool thread so
+    // an open VHD/VHDX UAC prompt or helper wait never stalls file ops, previews, or shutdown.
+    if (host_ctx_.threadPool != nullptr && !host_ctx_.threadPool->IsRunning()) {
+        return;
+    }
+    try {
+        std::thread(std::move(task)).detach();
+    } catch (...) {
     }
 }
 

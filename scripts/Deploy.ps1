@@ -1055,10 +1055,18 @@ function Clear-DirectoryVerbsAndAppPathsAtRoot {
         return
     }
 
-    foreach ($cls in @("Directory", "Drive", "CompressedFolder")) {
+    $classVerbSets = @(
+        @{ Class = "Directory";        Verbs = @("open", "explore") }
+        @{ Class = "Drive";            Verbs = @("open", "explore") }
+        @{ Class = "CompressedFolder"; Verbs = @("open", "explore") }
+        @{ Class = "Windows.IsoFile";  Verbs = @("mount", "open") }
+        @{ Class = "Windows.VhdFile";  Verbs = @("mount", "open") }
+    )
+    foreach ($entry in $classVerbSets) {
+        $cls = $entry.Class
         $shellKey = Join-Path $UserHiveRoot "Software\Classes\$cls\shell"
         $removedAnyCmd = $false
-        foreach ($verb in @("open", "explore")) {
+        foreach ($verb in $entry.Verbs) {
             $verbKey = Join-Path $shellKey $verb
             $cmdKey = Join-Path $verbKey "command"
             if (Test-Path -LiteralPath $cmdKey) {
@@ -1172,6 +1180,52 @@ function Sync-UserWinlogonShellRegistry {
             $shellDef = if ($null -ne $shellProps) { [string]$shellProps.'(default)' } else { "" }
             if ($shellManaged -or [string]::IsNullOrWhiteSpace($shellDef) -or ($shellDef -ieq "none") -or ($shellDef -ieq "open")) {
                 Set-ItemProperty -LiteralPath $shellKey -Name "(Default)" -Value "open" -Type String
+                Set-ItemProperty -LiteralPath $shellKey -Name "LiteShellManaged" -Value 1 -Type DWord
+            }
+        }
+    }
+
+    foreach ($imgCls in @("Windows.IsoFile", "Windows.VhdFile")) {
+        $shellKey = Join-Path $userHiveRoot "Software\Classes\$imgCls\shell"
+        if (-not (Test-Path -LiteralPath $shellKey)) {
+            New-Item -Path $shellKey -Force | Out-Null
+        }
+        $wroteMountVerb = $false
+        foreach ($verb in @("mount", "open")) {
+            $verbKey = Join-Path $shellKey $verb
+            $cmdKey = Join-Path $verbKey "command"
+            if (Test-Path -LiteralPath $cmdKey) {
+                $existingProps = Get-ItemProperty -LiteralPath $cmdKey -ErrorAction SilentlyContinue
+                $isManaged = ($null -ne $existingProps) -and ($null -ne $existingProps.LiteShellManaged) -and ([int]$existingProps.LiteShellManaged -eq 1)
+                if (-not $isManaged) {
+                    $existingDef = if ($null -ne $existingProps) { [string]$existingProps.'(default)' } else { "" }
+                    $existingDelegate = if ($null -ne $existingProps) { [string]$existingProps.DelegateExecute } else { "" }
+                    if (((-not [string]::IsNullOrWhiteSpace($existingDef)) -and ($existingDef -notmatch "(?i)liteshell")) -or
+                        (-not [string]::IsNullOrWhiteSpace($existingDelegate))) {
+                        continue
+                    }
+                }
+            } else {
+                New-Item -Path $cmdKey -Force | Out-Null
+            }
+            if ($verb -eq "mount") {
+                Set-ItemProperty -LiteralPath $verbKey -Name "ExplorerCommandHandler" -Value "" -Type String
+                Set-ItemProperty -LiteralPath $verbKey -Name "LiteShellManaged" -Value 1 -Type DWord
+                $wroteMountVerb = $true
+            } else {
+                Set-ItemProperty -LiteralPath $verbKey -Name "ProgrammaticAccessOnly" -Value "" -Type String
+                Set-ItemProperty -LiteralPath $verbKey -Name "LiteShellManaged" -Value 1 -Type DWord
+            }
+            Set-ItemProperty -LiteralPath $cmdKey -Name "(Default)" -Value $openCmd -Type String
+            Set-ItemProperty -LiteralPath $cmdKey -Name "LiteShellManaged" -Value 1 -Type DWord
+            Set-ItemProperty -LiteralPath $cmdKey -Name "DelegateExecute" -Value "" -Type String
+        }
+        if ($wroteMountVerb) {
+            $shellProps = Get-ItemProperty -LiteralPath $shellKey -ErrorAction SilentlyContinue
+            $shellManaged = ($null -ne $shellProps) -and ($null -ne $shellProps.LiteShellManaged) -and ([int]$shellProps.LiteShellManaged -eq 1)
+            $shellDef = if ($null -ne $shellProps) { [string]$shellProps.'(default)' } else { "" }
+            if ($shellManaged -or [string]::IsNullOrWhiteSpace($shellDef) -or ($shellDef -ieq "none") -or ($shellDef -ieq "mount")) {
+                Set-ItemProperty -LiteralPath $shellKey -Name "(Default)" -Value "mount" -Type String
                 Set-ItemProperty -LiteralPath $shellKey -Name "LiteShellManaged" -Value 1 -Type DWord
             }
         }

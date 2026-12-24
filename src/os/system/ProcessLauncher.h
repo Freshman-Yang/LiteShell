@@ -1,6 +1,7 @@
 #pragma once
 
 #include "os/pch.h"
+#include "os/system/DriveStorageUtils.h"
 
 namespace liteshell::os {
 
@@ -51,9 +52,18 @@ public:
     using LaunchCallback = std::function<void(const Result<LaunchOutcome>&)>;
     using UnassociatedFileCallback = std::function<void(const std::wstring& file_path)>;
     using WindowsDefenderUiCallback = std::function<void()>;
+    using DiskImageMountResultCallback = std::function<void(
+        const DiskImageMountResult& result,
+        const std::wstring& image_path)>;
 
     static void SetUnassociatedFileCallback(UnassociatedFileCallback callback);
     static void SetWindowsDefenderUiCallback(WindowsDefenderUiCallback callback);
+    static void SetDiskImageMountResultCallback(DiskImageMountResultCallback callback);
+
+    // True when a disk image extension (.iso/.img/.vhd/.vhdx) uses the stock Windows
+    // Disc Image association (or has no association), so double-click/Enter should mount it
+    // natively instead of launching a third-party archiver (e.g. 7-Zip/WinRAR).
+    [[nodiscard]] static bool ShouldMountDiskImageOnOpen(std::wstring_view ext_lower);
 
     // Expands "%ProgramFiles%", "%SystemRoot%", "%APPDATA%", etc.
     [[nodiscard]] static std::wstring ExpandEnvStrings(std::wstring_view input);
@@ -86,6 +96,10 @@ public:
     static void OpenUriAsync(
         std::wstring uri,
         LaunchCallback on_complete = nullptr);
+
+    static void MountDiskImageAsync(
+        std::wstring image_path,
+        HWND owner_hwnd = nullptr);
 
     static void RunAsAdminAsync(
         std::wstring file_path,

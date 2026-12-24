@@ -161,6 +161,9 @@ public:
     [[nodiscard]] FileListViewport* GetFileListViewport() const noexcept { return file_list_viewport_.get(); }
     [[nodiscard]] DirectoryEnumerator* GetDirectoryEnumerator() noexcept { return &enumerator_; }
     void SyncCommandBarState();
+    void MountDiskImageAsync(
+        const std::wstring& image_path,
+        SidebarOpenDisposition disposition = SidebarOpenDisposition::CurrentTab);
 
     // Callbacks for FileManagerModule & Part B components
     void SetOnOpenNewWindow(OpenNewWindowCallback cb) { on_open_new_window_ = std::move(cb); }
