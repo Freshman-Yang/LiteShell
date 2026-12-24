@@ -333,6 +333,18 @@ private:
         shell_view::ShellSortField sort_field,
         bool sort_ascending,
         bool is_incremental_update,
+        HWND auth_owner_hwnd,
+        bool allow_interactive_auth = true);
+
+    void DispatchUncHostScanAsync(
+        std::shared_ptr<std::atomic<bool>> alive,
+        std::shared_ptr<AsyncLifetimeState> lifetime,
+        uint64_t request_token,
+        std::wstring canonical_host,
+        shell_view::ShellSortField sort_field,
+        bool sort_ascending,
+        bool is_incremental_update,
+        bool allow_interactive_auth,
         HWND auth_owner_hwnd);
 
     void PopulateDesktopVirtualSnapshot(
@@ -361,6 +373,7 @@ private:
     std::wstring current_folder_path_;
     shell_view::ShellSortField current_sort_field_{shell_view::ShellSortField::Name};
     bool current_sort_ascending_{true};
+    HWND last_auth_owner_hwnd_{nullptr};
     SnapshotReadyCallback snapshot_ready_cb_;
 
     std::mutex watcher_mutex_;

@@ -51,7 +51,9 @@ namespace {
     if (StartsWithIgnoreCase(path, L"shell:AppsFolder")) {
         return false; // AppsFolder launches UWP/packaged apps rather than opening a folder view
     }
-    return StartsWithIgnoreCase(path, L"shell:") || path.starts_with(L"::{");
+    return StartsWithIgnoreCase(path, L"shell:") ||
+           path.starts_with(L"::{") ||
+           IsUncHostRootPath(path);
 }
 
 [[nodiscard]] bool IsExecutableExtension(std::wstring_view lower_ext) noexcept {
@@ -756,7 +758,10 @@ bool DesktopNamespaceModel::OpenItem(const ShellNamespaceItem& item, bool force_
             if (event_bus_ == nullptr) {
                 return false;
             }
-            PublishNavigateEvent(event_bus_, parsed.target_path, force_new_window);
+            std::wstring nav_dest = IsUncHostRootPath(parsed.target_path)
+                ? CanonicalizeUncHostRootPath(parsed.target_path)
+                : parsed.target_path;
+            PublishNavigateEvent(event_bus_, std::move(nav_dest), force_new_window);
             return true;
         }
 
@@ -776,7 +781,10 @@ bool DesktopNamespaceModel::OpenItem(const ShellNamespaceItem& item, bool force_
                 if (IsVirtualFolderNavigationPath(expanded)) {
                     os::ShellHooks::CancelUserLaunch(launch_token);
                     if (lifetime && lifetime->alive.load(std::memory_order_acquire)) {
-                        PublishNavigateEvent(bus, expanded, force_new_window);
+                        std::wstring nav_dest = IsUncHostRootPath(expanded)
+                            ? CanonicalizeUncHostRootPath(expanded)
+                            : expanded;
+                        PublishNavigateEvent(bus, std::move(nav_dest), force_new_window);
                     }
                     return;
                 }
@@ -961,7 +969,10 @@ bool DesktopNamespaceModel::OpenPathOrVirtualNode(
         if (event_bus_ == nullptr) {
             return false;
         }
-        PublishNavigateEvent(event_bus_, std::wstring(path_or_virtual), force_new_window);
+        std::wstring nav_dest = IsUncHostRootPath(path_or_virtual)
+            ? CanonicalizeUncHostRootPath(path_or_virtual)
+            : std::wstring(path_or_virtual);
+        PublishNavigateEvent(event_bus_, std::move(nav_dest), force_new_window);
         return true;
     }
 

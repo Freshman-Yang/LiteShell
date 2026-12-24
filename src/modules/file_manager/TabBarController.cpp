@@ -26,6 +26,9 @@ namespace {
     if (shell_view::IsLinuxWslPath(s)) {
         return shell_view::CanonicalizeLinuxWslPath(s);
     }
+    if (shell_view::IsUncHostRootPath(s)) {
+        return shell_view::CanonicalizeUncHostRootPath(s);
+    }
     if (s.starts_with(L"::{")) {
         return s;
     }
@@ -196,6 +199,9 @@ std::wstring TabBarController::ResolvePathDisplayTitle(std::wstring_view path) {
     if (shell_view::IsLinuxWslRootPath(stripped)) {
         return L"Linux";
     }
+    if (shell_view::IsUncHostRootPath(stripped)) {
+        return shell_view::CanonicalizeUncHostRootPath(stripped);
+    }
 
     // Drive root check (e.g. "C:\" or "C:") — pure O(1) memory lookup, zero UI thread disk/SMB stall!
     if ((stripped.size() == 2 && stripped[1] == L':') ||
@@ -234,6 +240,12 @@ FluentIconGlyph TabBarController::ResolvePathIconGlyph(std::wstring_view path) n
     if (shell_view::IsLinuxWslDistroRootPath(path)) {
         return FluentIconGlyph::Folder;
     }
+    if (shell_view::IsUncHostRootPath(path)) {
+        return FluentIconGlyph::NetworkGlobe;
+    }
+    if (shell_view::IsUncShareRootPath(path)) {
+        return FluentIconGlyph::Folder;
+    }
     if ((path.size() == 2 && path[1] == L':') ||
         (path.size() == 3 && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/'))) {
         const auto media = os::DriveStorageUtils::GetDriveMediaKindCached(path[0]);
@@ -260,12 +272,16 @@ std::wstring TabBarController::ResolveParentPath(std::wstring_view path) {
         stripped == shell_view::kVirtualPathRecycleBin ||
         stripped == shell_view::kClsidRecycleBin ||
         stripped == shell_view::kVirtualPathDesktop ||
-        shell_view::IsLinuxWslRootPath(stripped)) {
+        shell_view::IsLinuxWslRootPath(stripped) ||
+        shell_view::IsUncHostRootPath(stripped)) {
         return {};
     }
 
     if (shell_view::IsLinuxWslDistroRootPath(stripped)) {
         return std::wstring(shell_view::kVirtualPathLinux);
+    }
+    if (std::wstring unc_host; shell_view::TryParseUncShareRootPath(stripped, &unc_host)) {
+        return L"\\\\" + unc_host;
     }
 
     std::wstring trimmed = stripped;
@@ -280,14 +296,10 @@ std::wstring TabBarController::ResolveParentPath(std::wstring_view path) {
         return std::wstring(shell_view::kVirtualPathThisPc);
     }
 
-    // UNC root check ("\\Server\Share")
+    // UNC host root ("\\Server") has no parent; share root ("\\Server\Share") goes up to "\\Server"
     if (trimmed.size() >= 2 && trimmed[0] == L'\\' && trimmed[1] == L'\\') {
         const size_t first_sep = trimmed.find(L'\\', 2);
         if (first_sep == std::wstring::npos) {
-            return {};
-        }
-        const size_t second_sep = trimmed.find(L'\\', first_sep + 1);
-        if (second_sep == std::wstring::npos) {
             return {};
         }
     }

@@ -569,6 +569,12 @@ FileListViewport::FileListViewport()
     btn_request_admin_->SetCornerRadius(6.0f);
     btn_request_admin_->SetVisible(false);
     btn_request_admin_->SetOnClick([this](ui::ButtonControl*, const ui::MouseEvent&) {
+        if (snapshot_ && snapshot_->status == EnumerationStatus::NetworkAuthRequired) {
+            if (on_refresh_requested_) {
+                on_refresh_requested_();
+            }
+            return;
+        }
         RequestRestrictedFolderAccessAsync();
     });
 
@@ -1176,11 +1182,26 @@ void FileListViewport::BindSnapshot(
     const size_t visible_count = snapshot_ ? snapshot_->GetVisibleCount() : 0;
 
     if (btn_request_admin_) {
-        btn_request_admin_->SetVisible(
+        const bool show_auth_btn =
+            snapshot_ && snapshot_->status == EnumerationStatus::NetworkAuthRequired;
+        const bool show_admin_btn =
             snapshot_ &&
             snapshot_->status == EnumerationStatus::AccessDenied &&
             !snapshot_->is_zip_archive_view &&
-            !shell_view::NativeContextMenuHost::IsNetworkUncPath(snapshot_->folder_path));
+            !shell_view::NativeContextMenuHost::IsNetworkUncPath(snapshot_->folder_path);
+        const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+        if (show_auth_btn) {
+            btn_request_admin_->SetText(is_en ? L"Enter credentials" : ZhUiC(L"输入凭据"));
+            btn_request_admin_->SetIconGlyph(FluentIconGlyph::Lock, 16.0f);
+            btn_request_admin_->SetVisible(true);
+        } else if (show_admin_btn) {
+            btn_request_admin_->SetText(
+                is_en ? L"Request Administrator Access" : ZhUiC(L"获取管理员权限"));
+            btn_request_admin_->SetIconGlyph(FluentIconGlyph::ShieldAdmin, 16.0f);
+            btn_request_admin_->SetVisible(true);
+        } else {
+            btn_request_admin_->SetVisible(false);
+        }
     }
 
     if (!is_incremental) {
@@ -2036,7 +2057,13 @@ void FileListViewport::OnPaintOverlay(const ui::PaintContext& ctx) {
         FluentIconGlyph hint_glyph = FluentIconGlyph::FolderOpen;
         ThemeBrushRole glyph_role = ThemeBrushRole::TextDisabled;
 
-        if (snapshot_ && snapshot_->status == EnumerationStatus::AccessDenied) {
+        if (snapshot_ && snapshot_->status == EnumerationStatus::NetworkAuthRequired) {
+            hint_text = is_en
+                ? L"Network credentials are required to access this location."
+                : ZhUiC(L"访问此网络位置需要输入凭据");
+            hint_glyph = FluentIconGlyph::Lock;
+            glyph_role = ThemeBrushRole::Warning;
+        } else if (snapshot_ && snapshot_->status == EnumerationStatus::AccessDenied) {
             if (snapshot_->is_zip_archive_view) {
                 hint_text = is_en
                     ? L"You don't currently have permission to access this archive."
@@ -2061,8 +2088,15 @@ void FileListViewport::OnPaintOverlay(const ui::PaintContext& ctx) {
             hint_glyph = FluentIconGlyph::ErrorBadge;
             glyph_role = ThemeBrushRole::Danger;
         } else if (snapshot_ && snapshot_->status == EnumerationStatus::PathNotFound) {
-            hint_text = is_en ? L"The specified folder does not exist." : ZhUiC(L"无法找到指定的路径");
-            hint_glyph = FluentIconGlyph::ErrorBadge;
+            if (shell_view::IsUncHostRootPath(snapshot_->folder_path)) {
+                hint_text = is_en
+                    ? L"Cannot connect to the network host."
+                    : ZhUiC(L"无法连接到指定的网络主机");
+                hint_glyph = FluentIconGlyph::NetworkOffline;
+            } else {
+                hint_text = is_en ? L"The specified folder does not exist." : ZhUiC(L"无法找到指定的路径");
+                hint_glyph = FluentIconGlyph::ErrorBadge;
+            }
             glyph_role = ThemeBrushRole::Danger;
         } else if (snapshot_ && snapshot_->status == EnumerationStatus::IoError) {
             const DWORD io_err = static_cast<DWORD>(snapshot_->win32_error_code);
@@ -2090,15 +2124,19 @@ void FileListViewport::OnPaintOverlay(const ui::PaintContext& ctx) {
             hint_text = is_en ? L"No items match your search." : ZhUiC(L"未找到匹配项");
             hint_glyph = FluentIconGlyph::Search;
         } else if (snapshot_) {
-            hint_text = is_en ? L"This folder is empty." : ZhUiC(L"此文件夹为空");
-            hint_glyph = FluentIconGlyph::FolderOpen;
+            if (shell_view::IsUncHostRootPath(snapshot_->folder_path)) {
+                hint_text = is_en
+                    ? L"No shared folders are available on this host."
+                    : ZhUiC(L"此主机上没有可用的共享文件夹");
+                hint_glyph = FluentIconGlyph::NetworkGlobe;
+            } else {
+                hint_text = is_en ? L"This folder is empty." : ZhUiC(L"此文件夹为空");
+                hint_glyph = FluentIconGlyph::FolderOpen;
+            }
         }
 
         if (!hint_text.empty() && local.Width() > 64.0f && local.Height() > 80.0f) {
-            const float center_y = (snapshot_ &&
-                                    snapshot_->status == EnumerationStatus::AccessDenied &&
-                                    !snapshot_->is_zip_archive_view &&
-                                    !shell_view::NativeContextMenuHost::IsNetworkUncPath(snapshot_->folder_path))
+            const float center_y = (btn_request_admin_ && btn_request_admin_->IsVisible())
                 ? (local.Height() * 0.5f - 28.0f)
                 : (local.Height() * 0.5f);
             const RectF glyph_rc = RectF::FromXYWH(
@@ -3717,7 +3755,9 @@ void FileListViewport::StartOutboundOleDrag(size_t anchor_display_index) {
                        anchor_entry.full_path.starts_with(L"shell:") ||
                        anchor_entry.full_path.starts_with(L"::{") ||
                        shell_view::IsLinuxWslRootPath(anchor_entry.full_path) ||
-                       shell_view::IsLinuxWslDistroRootPath(anchor_entry.full_path);
+                       shell_view::IsLinuxWslDistroRootPath(anchor_entry.full_path) ||
+                       shell_view::IsUncHostRootPath(anchor_entry.full_path) ||
+                       shell_view::IsUncShareRootPath(anchor_entry.full_path);
     drag_paths.emplace_back(anchor_entry.full_path);
     for (size_t i = 0; i < snapshot_->GetVisibleCount(); ++i) {
         if (i == anchor_display_index) {
@@ -3727,7 +3767,9 @@ void FileListViewport::StartOutboundOleDrag(size_t anchor_display_index) {
         if (selected_id_hashes_.contains(e.id_hash)) {
             if (e.is_virtual_node || e.full_path.starts_with(L"shell:") || e.full_path.starts_with(L"::{") ||
                 shell_view::IsLinuxWslRootPath(e.full_path) ||
-                shell_view::IsLinuxWslDistroRootPath(e.full_path)) {
+                shell_view::IsLinuxWslDistroRootPath(e.full_path) ||
+                shell_view::IsUncHostRootPath(e.full_path) ||
+                shell_view::IsUncShareRootPath(e.full_path)) {
                 any_virtual = true;
             }
             drag_paths.emplace_back(e.full_path);
@@ -4360,7 +4402,8 @@ void FileListViewport::CreateNewFolderInCurrentDirectory() {
     if (dir == shell_view::kVirtualPathDesktop && desktop_model_ != nullptr) {
         dir = desktop_model_->GetPersonalDesktopPath().wstring();
     }
-    if (dir.empty() || dir.starts_with(L"shell:") || dir.starts_with(L"::{")) {
+    if (dir.empty() || dir.starts_with(L"shell:") || dir.starts_with(L"::{") ||
+        shell_view::IsUncHostRootPath(dir)) {
         return;
     }
 
@@ -4396,7 +4439,8 @@ void FileListViewport::CreateNewFileInCurrentDirectory(std::wstring default_file
     if (dir == shell_view::kVirtualPathDesktop && desktop_model_ != nullptr) {
         dir = desktop_model_->GetPersonalDesktopPath().wstring();
     }
-    if (dir.empty() || dir.starts_with(L"shell:") || dir.starts_with(L"::{")) {
+    if (dir.empty() || dir.starts_with(L"shell:") || dir.starts_with(L"::{") ||
+        shell_view::IsUncHostRootPath(dir)) {
         return;
     }
 
@@ -4428,7 +4472,8 @@ void FileListViewport::LaunchNewShortcutWizardInCurrentDirectory() {
     if (dir == shell_view::kVirtualPathDesktop && desktop_model_ != nullptr) {
         dir = desktop_model_->GetPersonalDesktopPath().wstring();
     }
-    if (dir.empty() || dir.starts_with(L"shell:") || dir.starts_with(L"::{")) {
+    if (dir.empty() || dir.starts_with(L"shell:") || dir.starts_with(L"::{") ||
+        shell_view::IsUncHostRootPath(dir)) {
         return;
     }
     std::wstring wizard_target = dir;
@@ -4452,7 +4497,8 @@ std::vector<ui::PopupMenuItem> FileListViewport::BuildNewItemMenuItems() {
     if (dir == shell_view::kVirtualPathDesktop && desktop_model_ != nullptr) {
         dir = desktop_model_->GetPersonalDesktopPath().wstring();
     }
-    if (dir.empty() || dir.starts_with(L"shell:") || dir.starts_with(L"::{")) {
+    if (dir.empty() || dir.starts_with(L"shell:") || dir.starts_with(L"::{") ||
+        shell_view::IsUncHostRootPath(dir)) {
         return {};
     }
     HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
@@ -4473,7 +4519,9 @@ void FileListViewport::CopySelectedToClipboard(bool is_cut) {
     if (file_op_engine_ == nullptr) {
         return;
     }
-    if (snapshot_ && shell_view::IsLinuxWslRootPath(snapshot_->folder_path)) {
+    if (snapshot_ &&
+        (shell_view::IsLinuxWslRootPath(snapshot_->folder_path) ||
+         shell_view::IsUncHostRootPath(snapshot_->folder_path))) {
         return;
     }
     if (is_cut && snapshot_ && snapshot_->is_read_only_volume) {
@@ -4481,7 +4529,10 @@ void FileListViewport::CopySelectedToClipboard(bool is_cut) {
     }
     std::vector<std::wstring> paths = GetSelectedPaths();
     std::erase_if(paths, [](const std::wstring& p) {
-        return shell_view::IsLinuxWslRootPath(p) || shell_view::IsLinuxWslDistroRootPath(p);
+        return shell_view::IsLinuxWslRootPath(p) ||
+               shell_view::IsLinuxWslDistroRootPath(p) ||
+               shell_view::IsUncHostRootPath(p) ||
+               shell_view::IsUncShareRootPath(p);
     });
     if (!paths.empty()) {
         if (snapshot_ && snapshot_->is_zip_archive_view) {
@@ -4512,7 +4563,8 @@ void FileListViewport::PasteFromClipboardIntoCurrentDirectory() {
     if (dir == shell_view::kVirtualPathDesktop && desktop_model_ != nullptr) {
         dir = desktop_model_->GetPersonalDesktopPath().wstring();
     }
-    if (dir.empty() || dir.starts_with(L"shell:") || dir.starts_with(L"::{")) {
+    if (dir.empty() || dir.starts_with(L"shell:") || dir.starts_with(L"::{") ||
+        shell_view::IsUncHostRootPath(dir)) {
         return;
     }
     HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
@@ -4638,10 +4690,13 @@ void FileListViewport::ShowPropertiesForSelectedOrFolder() {
         if (dir == shell_view::kVirtualPathDesktop && desktop_model_ != nullptr) {
             dir = desktop_model_->GetPersonalDesktopPath().wstring();
         }
-        if (!dir.empty()) {
+        if (!dir.empty() && !shell_view::IsUncHostRootPath(dir)) {
             paths.push_back(std::move(dir));
         }
     }
+    std::erase_if(paths, [](const std::wstring& p) {
+        return shell_view::IsUncHostRootPath(p);
+    });
     if (!paths.empty()) {
         file_op_engine_->ShowNativePropertiesDialogAsync(std::move(paths), hwnd);
     }
@@ -5262,8 +5317,11 @@ shell_view::DropTargetHitResult FileListViewport::HitTestOleDropTarget(
     if (!snapshot_ || !viewport_) {
         return res;
     }
-    const bool is_linux_root = shell_view::IsLinuxWslRootPath(snapshot_->folder_path);
-    if (snapshot_->is_zip_archive_view || (snapshot_->is_read_only_volume && !is_linux_root)) {
+    const bool is_virtual_share_container =
+        shell_view::IsLinuxWslRootPath(snapshot_->folder_path) ||
+        shell_view::IsUncHostRootPath(snapshot_->folder_path);
+    if (snapshot_->is_zip_archive_view ||
+        (snapshot_->is_read_only_volume && !is_virtual_share_container)) {
         SetDropHighlightedIndex(std::nullopt);
         return res;
     }
@@ -5366,7 +5424,7 @@ shell_view::DropTargetHitResult FileListViewport::HitTestOleDropTarget(
     }
 
     SetDropHighlightedIndex(std::nullopt);
-    if (is_linux_root) {
+    if (is_virtual_share_container) {
         return res;
     }
 

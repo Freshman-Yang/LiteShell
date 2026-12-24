@@ -187,6 +187,13 @@ namespace {
     if (IsLinuxWslPath(raw)) {
         return CanonicalizeLinuxWslPath(raw);
     }
+    if (IsUncHostRootPath(raw)) {
+        return CanonicalizeUncHostRootPath(raw);
+    }
+    if (std::wstring canonical_share;
+        TryParseUncShareRootPath(raw, nullptr, nullptr, &canonical_share)) {
+        return canonical_share;
+    }
     if (IsControlPanelVirtualPath(raw)) {
         return std::wstring(kVirtualPathControlPanel);
     }
@@ -217,6 +224,13 @@ namespace {
     }
     if (IsLinuxWslRootPath(stripped)) {
         return L"Linux";
+    }
+    if (IsUncHostRootPath(stripped)) {
+        return CanonicalizeUncHostRootPath(stripped);
+    }
+    if (std::wstring unc_share;
+        TryParseUncShareRootPath(stripped, nullptr, &unc_share)) {
+        return unc_share;
     }
     if (stripped == kVirtualPathDesktop) {
         return is_en ? L"Desktop" : ZhUiC(L"桌面");
@@ -367,6 +381,13 @@ namespace {
     if (IsLinuxWslPath(raw)) {
         return CanonicalizeLinuxWslPath(raw);
     }
+    if (IsUncHostRootPath(raw)) {
+        return CanonicalizeUncHostRootPath(raw);
+    }
+    if (std::wstring canonical_share;
+        TryParseUncShareRootPath(raw, nullptr, nullptr, &canonical_share)) {
+        return canonical_share;
+    }
     std::wstring s = FileSystemUtils::StripExtendedLengthPrefix(TrimQuotesAndSpaces(raw));
     for (wchar_t& ch : s) {
         if (ch == L'/') {
@@ -401,6 +422,10 @@ namespace {
         // Avoid GetFileAttributesW on UI thread which would cold-boot a stopped WSL2 VM.
         return true;
     }
+    if (IsUncHostRootPath(clean_dir) || IsUncShareRootPath(clean_dir)) {
+        // Allow pinning UNC hosts and shares to Quick Access with zero UI-thread network I/O.
+        return true;
+    }
     if (clean_dir.starts_with(L"shell:") ||
         clean_dir.starts_with(L"::{") ||
         IsControlPanelVirtualPath(clean_dir)) {
@@ -415,12 +440,26 @@ namespace {
     if (IsLinuxWslPath(raw_path)) {
         return CanonicalizeLinuxWslPath(raw_path);
     }
+    if (IsUncHostRootPath(raw_path)) {
+        return CanonicalizeUncHostRootPath(raw_path);
+    }
+    if (std::wstring canonical_share;
+        TryParseUncShareRootPath(raw_path, nullptr, nullptr, &canonical_share)) {
+        return canonical_share;
+    }
     if (raw_path.starts_with(L"shell:") || raw_path.starts_with(L"::{")) {
         return CanonicalizeVirtualShellPath(raw_path);
     }
     const std::wstring norm = NormalizePathForKnownFolderMatch(raw_path);
     if (IsLinuxWslPath(norm)) {
         return CanonicalizeLinuxWslPath(norm);
+    }
+    if (IsUncHostRootPath(norm)) {
+        return CanonicalizeUncHostRootPath(norm);
+    }
+    if (std::wstring canonical_share;
+        TryParseUncShareRootPath(norm, nullptr, nullptr, &canonical_share)) {
+        return canonical_share;
     }
     if (norm.starts_with(L"shell:") || norm.starts_with(L"::{")) {
         return CanonicalizeVirtualShellPath(norm);

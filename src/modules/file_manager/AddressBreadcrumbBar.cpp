@@ -59,7 +59,8 @@ namespace {
 
     std::wstring work_dir = os::FileSystemUtils::StripExtendedLengthPrefix(current_path);
     if (work_dir.empty() || work_dir.starts_with(L"shell:") || work_dir.starts_with(L"::{") ||
-        shell_view::IsLinuxWslRootPath(work_dir)) {
+        shell_view::IsLinuxWslRootPath(work_dir) ||
+        shell_view::IsUncHostRootPath(work_dir)) {
         return os::ProcessLauncher::ExpandEnvStrings(L"%USERPROFILE%");
     }
     return work_dir;
@@ -1418,6 +1419,7 @@ void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
                                     L" --cd " +
                                     QuoteWin32CommandLineArg(wsl_posix, true);
                 } else if (!shell_view::IsLinuxWslRootPath(current_path_) &&
+                           !shell_view::IsUncHostRootPath(current_path_) &&
                            !work_dir.empty() && !work_dir.starts_with(L"\\\\")) {
                     req.arguments = L"wsl.exe --cd \"" + EscapeForWindowsTerminalArg(work_dir) + L"\"";
                 } else {
@@ -1430,6 +1432,7 @@ void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
                                     L" --cd " +
                                     QuoteWin32CommandLineArg(wsl_posix, false);
                 } else if (!shell_view::IsLinuxWslRootPath(current_path_) &&
+                           !shell_view::IsUncHostRootPath(current_path_) &&
                            !work_dir.empty() && !work_dir.starts_with(L"\\\\")) {
                     std::wstring cd_dir = work_dir;
                     if (cd_dir.ends_with(L'\\')) {
@@ -1707,6 +1710,12 @@ void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
                         expanded = (expanded.size() <= 1)
                             ? std::wstring(shell_view::kVirtualPathLinux)
                             : (std::wstring(shell_view::kVirtualPathLinux) + expanded);
+                    } else if (shell_view::IsUncHostRootPath(base_dir)) {
+                        const std::wstring unc_host_root =
+                            shell_view::CanonicalizeUncHostRootPath(base_dir);
+                        expanded = (expanded.size() <= 1)
+                            ? unc_host_root
+                            : (unc_host_root + expanded);
                     } else if (base_dir.size() >= 2 && std::iswalpha(base_dir[0]) && base_dir[1] == L':') {
                         expanded = base_dir.substr(0, 2) + expanded;
                     }
@@ -1768,6 +1777,7 @@ std::optional<std::wstring> AddressBreadcrumbBar::HitTestBreadcrumbDropTarget(
                 seg.target_path != shell_view::kClsidThisPc &&
                 seg.target_path != shell_view::kVirtualPathRecycleBin &&
                 !shell_view::IsLinuxWslRootPath(seg.target_path) &&
+                !shell_view::IsUncHostRootPath(seg.target_path) &&
                 !ZipArchiveReader::SplitZipVirtualPath(seg.target_path).has_value()) {
                 return seg.target_path;
             }

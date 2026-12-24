@@ -91,7 +91,8 @@ namespace {
 [[nodiscard]] bool CanRecurseFolderPath(const std::wstring& folder_path) noexcept {
     if (folder_path.empty() ||
         folder_path.starts_with(L"::{") ||
-        shell_view::IsLinuxWslRootPath(folder_path)) {
+        shell_view::IsLinuxWslRootPath(folder_path) ||
+        shell_view::IsUncHostRootPath(folder_path)) {
         return false;
     }
     if (StartsWithAsciiCaseInsensitive(folder_path, L"shell:")) {

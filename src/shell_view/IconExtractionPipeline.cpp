@@ -249,7 +249,9 @@ struct ScopedComInit {
         req.path_or_aumid.starts_with(L"::{") ||
         StartsWithIgnoreCaseW(req.path_or_aumid, L"shell:") ||
         IsControlPanelVirtualPath(req.path_or_aumid) ||
-        IsLinuxWslRootPath(req.path_or_aumid)) {
+        IsLinuxWslRootPath(req.path_or_aumid) ||
+        IsUncHostRootPath(req.path_or_aumid) ||
+        IsUncShareRootPath(req.path_or_aumid)) {
         return false;
     }
     if (req.path_or_aumid.find(L'!') != std::wstring::npos &&
@@ -298,6 +300,8 @@ enum class DriveFastFallbackKind : uint8_t {
         req.item_kind == ShellItemKind::VirtualLinux ||
         IsLinuxWslRootPath(req.path_or_aumid) ||
         IsLinuxWslDistroRootPath(req.path_or_aumid) ||
+        IsUncHostRootPath(req.path_or_aumid) ||
+        IsUncShareRootPath(req.path_or_aumid) ||
         !IsDriveOrShareRootPath(req.path_or_aumid)) {
         return DriveFastFallbackKind::None;
     }
@@ -3815,6 +3819,42 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
                 return conv;
             }
         }
+    } else if (IsUncHostRootPath(req.path_or_aumid)) {
+        // Resolve the native server icon via SHGFI_USEFILEATTRIBUTES (0ms, zero network I/O)
+        // so unreachable hosts never stall IShellItemImageFactory or fall back to generic folders.
+        const std::wstring canonical = CanonicalizeUncHostRootPath(req.path_or_aumid);
+        SHFILEINFOW sfi{};
+        if (::SHGetFileInfoW(
+                canonical.c_str(),
+                FILE_ATTRIBUTE_DIRECTORY,
+                &sfi,
+                sizeof(sfi),
+                SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) != 0) {
+            if (auto conv = ExtractSystemImageListIconPixels(sfi.iIcon, size_px); conv.IsOk()) {
+                CompositeOverlaysInPlace(conv.Value(), req.overlay_flags);
+                return conv;
+            }
+        }
+        return ExtractStockIconPixels(SIID_SERVER, size_px);
+    } else if (IsUncShareRootPath(req.path_or_aumid)) {
+        // Resolve the native shared-folder icon via SHGFI_USEFILEATTRIBUTES (0ms, zero SMB I/O).
+        std::wstring canonical;
+        if (!TryParseUncShareRootPath(req.path_or_aumid, nullptr, nullptr, &canonical)) {
+            canonical = req.path_or_aumid;
+        }
+        SHFILEINFOW sfi{};
+        if (::SHGetFileInfoW(
+                canonical.c_str(),
+                FILE_ATTRIBUTE_DIRECTORY,
+                &sfi,
+                sizeof(sfi),
+                SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) != 0) {
+            if (auto conv = ExtractSystemImageListIconPixels(sfi.iIcon, size_px); conv.IsOk()) {
+                CompositeOverlaysInPlace(conv.Value(), req.overlay_flags);
+                return conv;
+            }
+        }
+        return ExtractStockIconPixels(SIID_FOLDER, size_px);
     } else if (req.item_kind == ShellItemKind::VirtualControlPanel ||
                IsControlPanelVirtualPath(req.path_or_aumid) ||
                IsControlPanelExecutablePath(req.path_or_aumid)) {
@@ -4425,6 +4465,17 @@ Status IconExtractionPipeline::Bake256PngToCacheFile(
     } else if (IsLinuxWslRootPath(target_or_aumid)) {
         req.item_kind = ShellItemKind::VirtualLinux;
         req.path_or_aumid = std::wstring(kVirtualPathLinux);
+        req.is_uwp_aumid = false;
+    } else if (IsUncHostRootPath(target_or_aumid)) {
+        req.item_kind = ShellItemKind::Directory;
+        req.path_or_aumid = CanonicalizeUncHostRootPath(target_or_aumid);
+        req.file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+        req.is_uwp_aumid = false;
+    } else if (std::wstring canonical_share;
+               TryParseUncShareRootPath(target_or_aumid, nullptr, nullptr, &canonical_share)) {
+        req.item_kind = ShellItemKind::Directory;
+        req.path_or_aumid = std::move(canonical_share);
+        req.file_attributes = FILE_ATTRIBUTE_DIRECTORY;
         req.is_uwp_aumid = false;
     } else if (IsControlPanelVirtualPath(target_or_aumid) ||
                IsControlPanelExecutablePath(target_or_aumid)) {

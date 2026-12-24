@@ -518,6 +518,9 @@ struct ParsedExplorerCommand {
     if (shell_view::IsLinuxWslRootPath(path_str)) {
         return std::wstring(shell_view::kVirtualPathLinux);
     }
+    if (shell_view::IsUncHostRootPath(path_str)) {
+        return shell_view::CanonicalizeUncHostRootPath(path_str);
+    }
 
     if (IsExternalSystemShellPath(path_str)) {
         if (out_open_externally != nullptr) {

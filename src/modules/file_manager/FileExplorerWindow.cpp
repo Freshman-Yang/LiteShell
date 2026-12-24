@@ -1762,12 +1762,74 @@ void FileExplorerWindow::BuildUiTree() {
         }
 
         if (st.location_kind == ExplorerLocationKind::ThisPc) {
-            const wchar_t fmt_drv = custom_cmd_adapter_.get_selected_formattable_drive_letter
-                ? custom_cmd_adapter_.get_selected_formattable_drive_letter()
-                : 0;
-            if (fmt_drv != 0) {
-                items.push_back(make_format_item(fmt_drv));
+            const bool is_unc_host = shell_view::IsUncHostRootPath(st.current_path);
+            if (is_unc_host) {
+                std::vector<std::wstring> selected_paths;
+                if (file_list_viewport_ && file_list_viewport_->IsVisible()) {
+                    selected_paths = file_list_viewport_->GetSelectedPaths();
+                }
+
+                shell_view::PinnedItemsManager* pinned_mgr =
+                    host_ctx_.contextMenuHost ? host_ctx_.contextMenuHost->GetPinnedManager()
+                                              : nullptr;
+                if (pinned_mgr != nullptr) {
+                    std::wstring pin_target_dir;
+                    if (selected_paths.size() == 1) {
+                        const std::wstring clean_sel =
+                            os::FileSystemUtils::StripExtendedLengthPrefix(selected_paths[0]);
+                        if (std::wstring canonical_share;
+                            shell_view::TryParseUncShareRootPath(
+                                clean_sel, nullptr, nullptr, &canonical_share)) {
+                            pin_target_dir = std::move(canonical_share);
+                        } else if (shell_view::IsUncHostRootPath(clean_sel)) {
+                            pin_target_dir = shell_view::CanonicalizeUncHostRootPath(clean_sel);
+                        }
+                    } else if (st.selected_count == 0) {
+                        pin_target_dir = shell_view::CanonicalizeUncHostRootPath(st.current_path);
+                    }
+
+                    if (!pin_target_dir.empty()) {
+                        const bool in_qa = pinned_mgr->IsPinned(
+                            events::PinTargetArea::QuickAccess, pin_target_dir);
+                        ui::PopupMenuItem qa_it{};
+                        qa_it.label = in_qa
+                            ? (en ? L"Unpin from Quick access" : ZhUiC(L"从快速访问取消固定"))
+                            : (en ? L"Pin to Quick access" : ZhUiC(L"固定到快速访问"));
+                        qa_it.icon = in_qa ? FluentIconGlyph::Unpin : FluentIconGlyph::Pin;
+                        qa_it.on_invoke = [pinned_mgr, pin_target_dir]() {
+                            (void)pinned_mgr->TogglePinItem(
+                                events::PinTargetArea::QuickAccess, pin_target_dir);
+                        };
+                        items.push_back(std::move(qa_it));
+                    }
+                }
+
+                {
+                    ui::PopupMenuItem copy_path{};
+                    copy_path.label = en ? L"Copy as path" : ZhUiC(L"复制路径");
+                    copy_path.shortcut_hint = L"Ctrl+Shift+C";
+                    copy_path.icon = FluentIconGlyph::ClipboardList;
+                    copy_path.on_invoke = [this, has_sel = (st.selected_count > 0)]() {
+                        if (file_list_viewport_ && file_list_viewport_->IsVisible()) {
+                            if (has_sel) {
+                                file_list_viewport_->CopySelectedPathsAsQuotedText();
+                            } else {
+                                file_list_viewport_->CopyCurrentFolderPathAsQuotedText();
+                            }
+                        }
+                    };
+                    items.push_back(std::move(copy_path));
+                }
+
                 push_sep_if_needed();
+            } else {
+                const wchar_t fmt_drv = custom_cmd_adapter_.get_selected_formattable_drive_letter
+                    ? custom_cmd_adapter_.get_selected_formattable_drive_letter()
+                    : 0;
+                if (fmt_drv != 0) {
+                    items.push_back(make_format_item(fmt_drv));
+                    push_sep_if_needed();
+                }
             }
             {
                 ui::PopupMenuItem map_it{};
@@ -1803,14 +1865,16 @@ void FileExplorerWindow::BuildUiTree() {
                 };
                 items.push_back(std::move(disc_it));
             }
-            push_sep_if_needed();
-            {
-                ui::PopupMenuItem prop_it{};
-                prop_it.label = en ? L"Properties" : ZhUiC(L"属性");
-                prop_it.shortcut_hint = L"Alt+Enter";
-                prop_it.icon = FluentIconGlyph::Properties;
-                prop_it.on_invoke = [this]() { ShowPropertiesForActiveView(); };
-                items.push_back(std::move(prop_it));
+            if (!is_unc_host) {
+                push_sep_if_needed();
+                {
+                    ui::PopupMenuItem prop_it{};
+                    prop_it.label = en ? L"Properties" : ZhUiC(L"属性");
+                    prop_it.shortcut_hint = L"Alt+Enter";
+                    prop_it.icon = FluentIconGlyph::Properties;
+                    prop_it.on_invoke = [this]() { ShowPropertiesForActiveView(); };
+                    items.push_back(std::move(prop_it));
+                }
             }
             return items;
         }
@@ -1922,7 +1986,8 @@ void FileExplorerWindow::BuildUiTree() {
             }
             if (physical_dir.starts_with(L"shell:") ||
                 physical_dir.starts_with(L"::{") ||
-                shell_view::IsLinuxWslRootPath(physical_dir)) {
+                shell_view::IsLinuxWslRootPath(physical_dir) ||
+                shell_view::IsUncHostRootPath(physical_dir)) {
                 physical_dir.clear();
             }
         }
@@ -1940,6 +2005,12 @@ void FileExplorerWindow::BuildUiTree() {
                         os::FileSystemUtils::StripExtendedLengthPrefix(selected_paths[0]);
                     if (shell_view::IsLinuxWslDistroRootPath(clean_sel)) {
                         pin_target_dir = shell_view::CanonicalizeLinuxWslPath(clean_sel);
+                    } else if (shell_view::IsUncHostRootPath(clean_sel)) {
+                        pin_target_dir = shell_view::CanonicalizeUncHostRootPath(clean_sel);
+                    } else if (std::wstring canonical_share;
+                               shell_view::TryParseUncShareRootPath(
+                                   clean_sel, nullptr, nullptr, &canonical_share)) {
+                        pin_target_dir = std::move(canonical_share);
                     } else if (!clean_sel.empty() && !clean_sel.starts_with(L"shell:") &&
                                !clean_sel.starts_with(L"::{") &&
                                !shell_view::IsLinuxWslRootPath(clean_sel)) {
@@ -1951,6 +2022,8 @@ void FileExplorerWindow::BuildUiTree() {
                     }
                 } else if (st.selected_count == 0 && !physical_dir.empty()) {
                     pin_target_dir = physical_dir;
+                } else if (st.selected_count == 0 && shell_view::IsUncHostRootPath(st.current_path)) {
+                    pin_target_dir = shell_view::CanonicalizeUncHostRootPath(st.current_path);
                 }
 
                 if (!pin_target_dir.empty()) {
@@ -2560,11 +2633,16 @@ void FileExplorerWindow::HandleAddressBarSubmit(const std::wstring& target_path)
                p == shell_view::kVirtualPathDesktop ||
                p == shell_view::kVirtualPathNetwork ||
                p == shell_view::kClsidNetwork ||
-               shell_view::IsLinuxWslRootPath(p);
+               shell_view::IsLinuxWslRootPath(p) ||
+               shell_view::IsUncHostRootPath(p);
     };
 
     if (shell_view::IsLinuxWslRootPath(target_path)) {
         post_navigate(std::wstring(shell_view::kVirtualPathLinux));
+        return;
+    }
+    if (shell_view::IsUncHostRootPath(target_path)) {
+        post_navigate(shell_view::CanonicalizeUncHostRootPath(target_path));
         return;
     }
 
@@ -3083,10 +3161,11 @@ void FileExplorerWindow::SyncCommandBarState() {
         }
     } else if (loc == ExplorerLocationKind::ThisPc) {
         st.can_paste = false;
-        st.can_rename = custom_cmd_adapter_.can_rename_custom_selection
+        const bool custom_visible = (custom_center_view_ != nullptr && custom_center_view_->IsVisible());
+        st.can_rename = (custom_visible && custom_cmd_adapter_.can_rename_custom_selection)
             ? custom_cmd_adapter_.can_rename_custom_selection()
             : false;
-        st.ejectable_drive_letter = custom_cmd_adapter_.get_selected_ejectable_drive_letter
+        st.ejectable_drive_letter = (custom_visible && custom_cmd_adapter_.get_selected_ejectable_drive_letter)
             ? custom_cmd_adapter_.get_selected_ejectable_drive_letter()
             : 0;
     } else {
@@ -4568,6 +4647,7 @@ shell_view::DropTargetHitResult FileExplorerWindow::HitTestWindowOleDrop(
                 active->current_path != shell_view::kVirtualPathNetwork &&
                 active->current_path != shell_view::kClsidNetwork &&
                 !shell_view::IsLinuxWslRootPath(active->current_path) &&
+                !shell_view::IsUncHostRootPath(active->current_path) &&
                 !shell_view::IsControlPanelVirtualPath(active->current_path)) {
                 res.kind = shell_view::DropEntityKind::FolderOrBlankBackground;
                 res.target_path = active->current_path;

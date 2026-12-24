@@ -384,7 +384,8 @@ std::vector<ui::PopupMenuItem> NavigationSidebarView::BuildQuickAccessFolderCont
         };
         items.push_back(std::move(open_win));
     }
-    {
+    const bool is_unc_host = shell_view::IsUncHostRootPath(effective_folder);
+    if (!is_unc_host) {
         ui::PopupMenuItem term_it{};
         term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
         term_it.icon = core::FluentIconGlyph::Terminal;
@@ -427,37 +428,39 @@ std::vector<ui::PopupMenuItem> NavigationSidebarView::BuildQuickAccessFolderCont
         items.push_back(std::move(pin_start));
     }
 
-    if (auto send_to = shell_view::NativeContextMenuHost::BuildSendToSubmenuItem(
-            std::span<const std::wstring>(&effective_folder, 1),
-            params.owner_hwnd,
-            params.thread_pool,
-            params.file_op_engine,
-            params.desktop_model,
-            params.render_engine)) {
-        items.push_back(std::move(*send_to));
-    }
+    if (!is_unc_host) {
+        if (auto send_to = shell_view::NativeContextMenuHost::BuildSendToSubmenuItem(
+                std::span<const std::wstring>(&effective_folder, 1),
+                params.owner_hwnd,
+                params.thread_pool,
+                params.file_op_engine,
+                params.desktop_model,
+                params.render_engine)) {
+            items.push_back(std::move(*send_to));
+        }
 
-    items.push_back(ui::PopupMenuItem::Separator());
+        items.push_back(ui::PopupMenuItem::Separator());
 
-    {
-        ui::PopupMenuItem prop_it{};
-        prop_it.label = is_en ? L"Properties" : ZhUiC(L"属性");
-        prop_it.shortcut_hint = L"Alt+Enter";
-        prop_it.icon = core::FluentIconGlyph::Properties;
-        prop_it.on_invoke = [file_op = params.file_op_engine,
-                             effective_folder,
-                             hwnd = params.owner_hwnd]() {
-            if (effective_folder.empty()) {
-                return;
-            }
-            const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
-            if (file_op != nullptr) {
-                file_op->ShowNativePropertiesDialogAsync({effective_folder}, valid_owner);
-            } else {
-                ::SHObjectProperties(valid_owner, SHOP_FILEPATH, effective_folder.c_str(), nullptr);
-            }
-        };
-        items.push_back(std::move(prop_it));
+        {
+            ui::PopupMenuItem prop_it{};
+            prop_it.label = is_en ? L"Properties" : ZhUiC(L"属性");
+            prop_it.shortcut_hint = L"Alt+Enter";
+            prop_it.icon = core::FluentIconGlyph::Properties;
+            prop_it.on_invoke = [file_op = params.file_op_engine,
+                                 effective_folder,
+                                 hwnd = params.owner_hwnd]() {
+                if (effective_folder.empty()) {
+                    return;
+                }
+                const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                if (file_op != nullptr) {
+                    file_op->ShowNativePropertiesDialogAsync({effective_folder}, valid_owner);
+                } else {
+                    ::SHObjectProperties(valid_owner, SHOP_FILEPATH, effective_folder.c_str(), nullptr);
+                }
+            };
+            items.push_back(std::move(prop_it));
+        }
     }
 
     return items;
@@ -2116,9 +2119,11 @@ shell_view::DropTargetHitResult NavigationSidebarView::HitTestDropTarget(
             return res;
         }
         if (entry.kind == SidebarItemKind::QuickAccessFolder) {
-            res.kind = shell_view::DropEntityKind::SubFolderItem;
-            res.target_path = entry.target_path;
-            res.target_display_name = entry.display_name;
+            if (!shell_view::IsUncHostRootPath(entry.target_path)) {
+                res.kind = shell_view::DropEntityKind::SubFolderItem;
+                res.target_path = entry.target_path;
+                res.target_display_name = entry.display_name;
+            }
             return res;
         }
         if (entry.kind == SidebarItemKind::DriveVolume ||
@@ -2891,7 +2896,7 @@ bool NavigationSidebarView::OpenPropertiesForEntry(size_t entry_index) {
         }
         const std::wstring effective_folder =
             ResolveEffectiveQuickAccessFolderPath(qa_path, desktop_model_);
-        if (!effective_folder.empty()) {
+        if (!effective_folder.empty() && !shell_view::IsUncHostRootPath(effective_folder)) {
             file_op_engine_->ShowNativePropertiesDialogAsync({effective_folder}, hwnd);
             return true;
         }
@@ -3132,12 +3137,14 @@ void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
                        cur.kind == SidebarItemKind::TreeDirectory) {
                 dest_path = cur.target_path;
             } else if (cur.kind == SidebarItemKind::QuickAccessFolder) {
-                dest_path =
-                    (cur.target_path == shell_view::kVirtualPathDesktop)
-                        ? ((desktop_model_ != nullptr && !desktop_model_->GetPersonalDesktopPath().empty())
-                               ? desktop_model_->GetPersonalDesktopPath().wstring()
-                               : QueryKnownFolderSafe(FOLDERID_Desktop))
-                        : cur.target_path;
+                if (!shell_view::IsUncHostRootPath(cur.target_path)) {
+                    dest_path =
+                        (cur.target_path == shell_view::kVirtualPathDesktop)
+                            ? ((desktop_model_ != nullptr && !desktop_model_->GetPersonalDesktopPath().empty())
+                                   ? desktop_model_->GetPersonalDesktopPath().wstring()
+                                   : QueryKnownFolderSafe(FOLDERID_Desktop))
+                            : cur.target_path;
+                }
             }
             if (!dest_path.empty()) {
                 const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;

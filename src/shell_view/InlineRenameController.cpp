@@ -201,7 +201,9 @@ bool InlineRenameController::BeginRename(
          target.full_path_or_id == kVirtualPathNetwork ||
          target.full_path_or_id == kClsidNetwork ||
          IsLinuxWslRootPath(target.full_path_or_id) ||
-         IsLinuxWslDistroRootPath(target.full_path_or_id))) {
+         IsLinuxWslDistroRootPath(target.full_path_or_id) ||
+         IsUncHostRootPath(target.full_path_or_id) ||
+         IsUncShareRootPath(target.full_path_or_id))) {
         return false;
     }
 

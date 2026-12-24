@@ -96,7 +96,9 @@ std::atomic<bool> g_suppress_reparse_delete_confirm{false};
            EqualsIgnoreCase(path, kVirtualPathNetwork) ||
            EqualsIgnoreCase(path, kClsidNetwork) ||
            EqualsIgnoreCase(path, kVirtualPathDesktop) ||
-           IsLinuxWslRootPath(path);
+           IsLinuxWslRootPath(path) ||
+           IsUncHostRootPath(path) ||
+           IsUncShareRootPath(path);
 }
 
 [[nodiscard]] std::wstring EncodeUtf16LeBase64(std::wstring_view script) {
@@ -651,6 +653,11 @@ void RestoreAttributesOnReparseNodeOnly(
         base_label = std::wstring(Tr(StringId::DesktopNetwork));
     } else if (IsLinuxWslRootPath(target_path)) {
         base_label = L"Linux";
+    } else if (std::wstring unc_host; TryParseUncHostRootPath(target_path, &unc_host)) {
+        base_label = std::move(unc_host);
+    } else if (std::wstring unc_share;
+               TryParseUncShareRootPath(target_path, nullptr, &unc_share)) {
+        base_label = std::move(unc_share);
     } else {
         const std::filesystem::path tp(target_path);
         if (!tp.filename().empty()) {
@@ -2252,9 +2259,9 @@ void FileOperationEngine::CreateNewItemAsync(
     HWND owner_hwnd,
     OperationCallback on_complete,
     bool record_undo) {
-    if (parent_folder.empty()) {
+    if (parent_folder.empty() || IsUncHostRootPath(parent_folder)) {
         if (on_complete) {
-            on_complete(Result<FileOperationOutcome>::Err(ErrorCode::InvalidArgument, L"Empty parent folder"));
+            on_complete(Result<FileOperationOutcome>::Err(ErrorCode::InvalidArgument, L"Invalid parent folder"));
         }
         return;
     }
@@ -3294,7 +3301,9 @@ bool FileOperationEngine::PasteFilesFromClipboardAsync(
     std::wstring destination_folder,
     HWND owner_hwnd,
     OperationCallback on_complete) {
-    if (!CanPasteFilesFromClipboard()) {
+    if (!CanPasteFilesFromClipboard() ||
+        destination_folder.empty() ||
+        IsUncHostRootPath(destination_folder)) {
         return false;
     }
 

@@ -47,7 +47,10 @@ namespace {
 }
 
 [[nodiscard]] bool IsVirtualShellNodePath(std::wstring_view path) noexcept {
-    if (path.starts_with(L"::{") || IsControlPanelVirtualPath(path) || IsLinuxWslRootPath(path)) {
+    if (path.starts_with(L"::{") ||
+        IsControlPanelVirtualPath(path) ||
+        IsLinuxWslRootPath(path) ||
+        IsUncHostRootPath(path)) {
         return true;
     }
     if (path.size() >= 6) {
@@ -2389,7 +2392,7 @@ void NativeContextMenuHost::LaunchTerminalInDirectory(
         return;
     }
 
-    if (IsLinuxWslRootPath(clean_dir)) {
+    if (IsLinuxWslRootPath(clean_dir) || IsUncHostRootPath(clean_dir)) {
         clean_dir.clear();
     }
 
@@ -3099,7 +3102,10 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             bool any_read_only = false;
             bool any_wsl_distro_root = false;
             for (const auto& p : *shared_phys) {
-                if (IsLinuxWslRootPath(p) || IsLinuxWslDistroRootPath(p)) {
+                if (IsLinuxWslRootPath(p) ||
+                    IsLinuxWslDistroRootPath(p) ||
+                    IsUncHostRootPath(p) ||
+                    IsUncShareRootPath(p)) {
                     any_read_only = true;
                     any_wsl_distro_root = true;
                     break;
@@ -3694,6 +3700,74 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         }
 
         append_properties_item({distro_root});
+        return menu_items;
+    }
+
+    // Object Type 11c: UNC Share Root (e.g. "\\server\Public")
+    if (std::wstring share_root;
+        TryParseUncShareRootPath(clean_primary, nullptr, nullptr, &share_root)) {
+        ui::PopupMenuItem open_it{};
+        open_it.label = is_en ? L"Open" : ZhUiC(L"打开");
+        open_it.shortcut_hint = L"Enter";
+        open_it.icon = core::FluentIconGlyph::FolderOpen;
+        open_it.is_default = false;
+        open_it.on_invoke = [open_path_default, share_root]() {
+            open_path_default(share_root, true, 0);
+        };
+        menu_items.push_back(std::move(open_it));
+
+        if (in_file_manager) {
+            ui::PopupMenuItem open_tab{};
+            open_tab.label = is_en ? L"Open in new tab" : ZhUiC(L"在新标签页中打开");
+            open_tab.icon = core::FluentIconGlyph::Add;
+            open_tab.on_invoke = [open_path_default, share_root]() {
+                open_path_default(share_root, true, 1);
+            };
+            menu_items.push_back(std::move(open_tab));
+        }
+
+        ui::PopupMenuItem open_win{};
+        open_win.label = is_en ? L"Open in new window" : ZhUiC(L"在新窗口中打开");
+        open_win.icon = core::FluentIconGlyph::OpenInNewWindow;
+        open_win.on_invoke = [open_path_default, share_root]() {
+            open_path_default(share_root, true, 2);
+        };
+        menu_items.push_back(std::move(open_win));
+
+        append_separator_if_needed(menu_items);
+
+        if (pinned_mgr != nullptr) {
+            if (auto pin_qa = make_pin_item(events::PinTargetArea::QuickAccess, share_root)) {
+                menu_items.push_back(std::move(*pin_qa));
+            }
+        }
+        {
+            ui::PopupMenuItem copy_path{};
+            copy_path.label = is_en ? L"Copy as path" : ZhUiC(L"复制路径");
+            copy_path.shortcut_hint = L"Ctrl+Shift+C";
+            copy_path.icon = core::FluentIconGlyph::ClipboardList;
+            copy_path.on_invoke = [share_root, owner_hwnd]() {
+                const std::array<std::wstring, 1> single{share_root};
+                (void)FileOperationEngine::CopyQuotedPathsToClipboard(single, SanitizeOwnerHwnd(owner_hwnd));
+            };
+            menu_items.push_back(std::move(copy_path));
+        }
+
+        if (file_op != nullptr && FileOperationEngine::CanPasteFilesFromClipboard()) {
+            append_separator_if_needed(menu_items);
+            ui::PopupMenuItem paste_it{};
+            paste_it.label = is_en ? L"Paste" : ZhUiC(L"粘贴");
+            paste_it.shortcut_hint = L"Ctrl+V";
+            paste_it.icon = core::FluentIconGlyph::Paste;
+            paste_it.on_invoke = [file_op, share_root, owner_hwnd]() {
+                (void)file_op->PasteFilesFromClipboardAsync(
+                    share_root,
+                    SanitizeOwnerHwnd(owner_hwnd));
+            };
+            menu_items.push_back(std::move(paste_it));
+        }
+
+        append_properties_item({share_root});
         return menu_items;
     }
 

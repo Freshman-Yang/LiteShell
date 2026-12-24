@@ -66,7 +66,8 @@ ExplorerLocationKind ExplorerCommandBar::ClassifyLocationPath(
     }
     if (stripped == shell_view::kVirtualPathNetwork ||
         stripped == shell_view::kClsidNetwork ||
-        shell_view::IsLinuxWslRootPath(stripped)) {
+        shell_view::IsLinuxWslRootPath(stripped) ||
+        shell_view::IsUncHostRootPath(stripped)) {
         return ExplorerLocationKind::ThisPc;
     }
     return ExplorerLocationKind::NormalFolder;

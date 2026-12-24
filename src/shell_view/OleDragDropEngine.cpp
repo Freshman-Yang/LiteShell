@@ -780,7 +780,10 @@ void WriteDwordToDataObject(IDataObject* data_obj, CLIPFORMAT cf, DWORD value) n
     }
     if (clean == kVirtualPathDesktop ||
         clean == kVirtualPathUserFiles ||
-        clean == kClsidUserFiles) {
+        clean == kClsidUserFiles ||
+        IsUncHostRootPath(clean) ||
+        IsUncShareRootPath(clean) ||
+        IsLinuxWslDistroRootPath(clean)) {
         return true;
     }
     if (IsVirtualNodePath(clean) || IsControlPanelVirtualPath(clean)) {
@@ -982,9 +985,13 @@ void WriteDropDescriptionToDataObject(
     SHFILEINFOW sfi{};
     // Avoid blocking UI thread on UNC shares by querying shell icon via attributes on remote paths
     if (clean.starts_with(L"\\\\")) {
-        // WSL distro names often contain dots (e.g. "Ubuntu-22.04"); always treat distro roots as folders.
-        const bool is_wsl_distro = IsLinuxWslDistroRootPath(clean);
-        const bool looks_file = !is_wsl_distro && (clean.find_last_of(L'.') > clean.find_last_of(L"\\/"));
+        // WSL distro names and UNC host/share names often contain dots (e.g. "Ubuntu-22.04",
+        // "\\192.168.1.10", "\\nas\share.v1"); always treat these roots as directories.
+        const bool is_root_dir =
+            IsLinuxWslDistroRootPath(clean) ||
+            IsUncHostRootPath(clean) ||
+            IsUncShareRootPath(clean);
+        const bool looks_file = !is_root_dir && (clean.find_last_of(L'.') > clean.find_last_of(L"\\/"));
         if (::SHGetFileInfoW(
                 clean.c_str(),
                 looks_file ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_DIRECTORY,

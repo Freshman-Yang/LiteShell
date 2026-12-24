@@ -162,6 +162,214 @@ ProcessWslDistroCache& GetGlobalWslDistroCache() {
     return true;
 }
 
+struct ScopedComMtaInit {
+    bool initialized = false;
+    ScopedComMtaInit() noexcept {
+        const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        initialized = (hr == S_OK || hr == S_FALSE);
+    }
+    ~ScopedComMtaInit() noexcept {
+        if (initialized) {
+            ::CoUninitialize();
+        }
+    }
+    ScopedComMtaInit(const ScopedComMtaInit&) = delete;
+    ScopedComMtaInit& operator=(const ScopedComMtaInit&) = delete;
+};
+
+struct UncHostShareEntry {
+    std::wstring name;
+    std::wstring full_path;
+};
+
+[[nodiscard]] bool IsUncAuthError(DWORD err) noexcept {
+    switch (err) {
+    case ERROR_ACCESS_DENIED:
+    case ERROR_INVALID_PASSWORD:
+    case ERROR_SESSION_CREDENTIAL_CONFLICT:
+    case ERROR_NOT_AUTHENTICATED:
+    case ERROR_NO_SUCH_LOGON_SESSION:
+    case ERROR_LOGON_FAILURE:
+    case ERROR_ACCOUNT_RESTRICTION:
+    case ERROR_LOGON_TYPE_NOT_GRANTED:
+    case ERROR_BAD_USERNAME:
+        return true;
+    default:
+        return false;
+    }
+}
+
+[[nodiscard]] bool IsUncNotFoundError(DWORD err) noexcept {
+    switch (err) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_INVALID_DRIVE:
+    case ERROR_INVALID_NAME:
+    case ERROR_BAD_PATHNAME:
+    case ERROR_FILENAME_EXCED_RANGE:
+    case ERROR_BAD_NETPATH:
+    case ERROR_NO_NET_OR_BAD_PATH:
+    case ERROR_BAD_NET_NAME:
+    case ERROR_DEV_NOT_EXIST:
+    case ERROR_NETWORK_UNREACHABLE:
+    case ERROR_HOST_UNREACHABLE:
+    case ERROR_NO_NETWORK:
+        return true;
+    default:
+        return false;
+    }
+}
+
+[[nodiscard]] DWORD EnumerateUncHostSharesOnce(
+    const std::wstring& canonical_host,
+    const std::function<bool()>& is_cancelled,
+    std::vector<UncHostShareEntry>& out_shares) {
+    out_shares.clear();
+    if (canonical_host.empty()) {
+        return ERROR_BAD_PATHNAME;
+    }
+
+    std::wstring remote_name = canonical_host;
+    NETRESOURCEW nr{};
+    nr.dwScope = RESOURCE_GLOBALNET;
+    nr.dwType = RESOURCETYPE_ANY;
+    nr.dwDisplayType = RESOURCEDISPLAYTYPE_SERVER;
+    nr.dwUsage = RESOURCEUSAGE_CONTAINER;
+    nr.lpRemoteName = remote_name.data();
+    nr.lpProvider = nullptr;
+
+    HANDLE hEnum = nullptr;
+    const DWORD open_rc = ::WNetOpenEnumW(
+        RESOURCE_GLOBALNET,
+        RESOURCETYPE_DISK,
+        0,
+        &nr,
+        &hEnum);
+    if (open_rc != NO_ERROR || hEnum == nullptr) {
+        return (open_rc == ERROR_NO_MORE_ITEMS) ? NO_ERROR
+                                                : (open_rc != NO_ERROR ? open_rc : ERROR_GEN_FAILURE);
+    }
+
+    std::vector<uint8_t> buf(16384u);
+    std::unordered_set<uint64_t> seen_hashes;
+    DWORD final_rc = NO_ERROR;
+    while (true) {
+        if (is_cancelled && is_cancelled()) {
+            final_rc = ERROR_CANCELLED;
+            break;
+        }
+        DWORD count = static_cast<DWORD>(-1);
+        DWORD buf_size = static_cast<DWORD>(buf.size());
+        const DWORD enum_rc = ::WNetEnumResourceW(hEnum, &count, buf.data(), &buf_size);
+        if (enum_rc == ERROR_MORE_DATA && buf_size > buf.size() && buf_size <= (1024u * 1024u)) {
+            buf.resize(buf_size);
+            continue;
+        }
+        if (enum_rc == ERROR_NO_MORE_ITEMS) {
+            final_rc = NO_ERROR;
+            break;
+        }
+        if (enum_rc != NO_ERROR) {
+            final_rc = enum_rc;
+            break;
+        }
+        if (count == 0) {
+            final_rc = NO_ERROR;
+            break;
+        }
+        const auto* items = reinterpret_cast<const NETRESOURCEW*>(buf.data());
+        for (DWORD i = 0; i < count; ++i) {
+            const NETRESOURCEW& item = items[i];
+            if (item.lpRemoteName == nullptr || item.lpRemoteName[0] == L'\0') {
+                continue;
+            }
+            if (item.dwType != RESOURCETYPE_DISK && item.dwType != RESOURCETYPE_ANY) {
+                continue;
+            }
+            if (item.dwDisplayType == RESOURCEDISPLAYTYPE_SHAREADMIN) {
+                continue;
+            }
+            std::wstring share_name;
+            if (!shell_view::TryParseUncShareRootPath(item.lpRemoteName, nullptr, &share_name)) {
+                continue;
+            }
+            if (share_name.empty() || share_name.back() == L'$') {
+                continue;
+            }
+            std::wstring full_path = canonical_host;
+            full_path.push_back(L'\\');
+            full_path.append(share_name);
+            const uint64_t h = HashNormalizedPathFnv1a64(full_path);
+            if (!seen_hashes.insert(h).second) {
+                continue;
+            }
+            out_shares.push_back(UncHostShareEntry{
+                std::move(share_name),
+                std::move(full_path),
+            });
+        }
+    }
+    ::WNetCloseEnum(hEnum);
+    return final_rc;
+}
+
+[[nodiscard]] DWORD EnumerateUncHostSharesWithOptionalAuth(
+    const std::wstring& canonical_host,
+    bool allow_interactive_auth,
+    HWND auth_owner_hwnd,
+    const std::function<bool()>& is_cancelled,
+    std::vector<UncHostShareEntry>& out_shares) {
+    os::ScopedThreadErrorMode err_guard{};
+    DWORD rc = EnumerateUncHostSharesOnce(canonical_host, is_cancelled, out_shares);
+    if (rc == NO_ERROR || !allow_interactive_auth || !IsUncAuthError(rc)) {
+        return rc;
+    }
+    if (is_cancelled && is_cancelled()) {
+        return ERROR_CANCELLED;
+    }
+
+    // Modern Windows 11 CredUI (CredentialUIBroker) relies on COM; detached worker threads
+    // start without COM initialized.
+    ScopedComMtaInit com_init{};
+    const HWND valid_owner =
+        (auth_owner_hwnd != nullptr && ::IsWindow(auth_owner_hwnd) != FALSE)
+            ? auth_owner_hwnd
+            : nullptr;
+
+    // Standard SMB/Lanman hosts authenticate host-level share enumeration against \\host\IPC$,
+    // whereas WebDAV redirector hosts ("\\host@SSL" / "\\host@port") do not expose IPC$.
+    // Choosing the matching target first prevents double CredUI prompts under CONNECT_PROMPT.
+    const bool looks_like_webdav = (canonical_host.find(L'@') != std::wstring::npos);
+    std::wstring primary_target = looks_like_webdav ? canonical_host : (canonical_host + L"\\IPC$");
+    std::wstring fallback_target = looks_like_webdav ? (canonical_host + L"\\IPC$") : canonical_host;
+
+    NETRESOURCEW auth_nr{};
+    auth_nr.dwType = RESOURCETYPE_ANY;
+    auth_nr.lpRemoteName = primary_target.data();
+    DWORD auth_rc = ::WNetAddConnection3W(
+        valid_owner,
+        &auth_nr,
+        nullptr,
+        nullptr,
+        CONNECT_INTERACTIVE | CONNECT_PROMPT);
+    if (auth_rc == ERROR_BAD_NET_NAME || auth_rc == ERROR_BAD_DEV_TYPE) {
+        auth_nr.lpRemoteName = fallback_target.data();
+        auth_rc = ::WNetAddConnection3W(
+            valid_owner,
+            &auth_nr,
+            nullptr,
+            nullptr,
+            CONNECT_INTERACTIVE | CONNECT_PROMPT);
+    }
+    if (auth_rc != NO_ERROR) {
+        return auth_rc;
+    }
+    if (is_cancelled && is_cancelled()) {
+        return ERROR_CANCELLED;
+    }
+    return EnumerateUncHostSharesOnce(canonical_host, is_cancelled, out_shares);
+}
+
 ProcessDriveLabelCache& GetGlobalDriveLabelCache() {
     static ProcessDriveLabelCache s_drive_cache;
     return s_drive_cache;
@@ -317,6 +525,9 @@ void ContiguousStringArena::Clear() noexcept {
 std::wstring DirectoryEnumerator::NormalizeDirectoryPath(std::wstring_view raw_path) {
     if (shell_view::IsLinuxWslPath(raw_path)) {
         return shell_view::CanonicalizeLinuxWslPath(raw_path);
+    }
+    if (shell_view::IsUncHostRootPath(raw_path)) {
+        return shell_view::CanonicalizeUncHostRootPath(raw_path);
     }
     std::wstring stripped = os::FileSystemUtils::StripExtendedLengthPrefix(raw_path);
     for (wchar_t& ch : stripped) {
@@ -1043,6 +1254,23 @@ void DirectoryEnumerator::NavigateAndEnumerateAsync(
         current_folder_path_ = normalized_path;
         current_sort_field_ = sort_field;
         current_sort_ascending_ = sort_ascending;
+        if (auth_owner_hwnd != nullptr) {
+            last_auth_owner_hwnd_ = auth_owner_hwnd;
+        }
+    }
+
+    if (shell_view::IsUncHostRootPath(normalized_path)) {
+        DispatchUncHostScanAsync(
+            alive,
+            lifetime,
+            token,
+            shell_view::CanonicalizeUncHostRootPath(normalized_path),
+            sort_field,
+            sort_ascending,
+            false,
+            true,
+            auth_owner_hwnd);
+        return;
     }
 
     if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
@@ -1097,11 +1325,13 @@ void DirectoryEnumerator::RefreshCurrentDirectoryAsync(bool incremental_watcher_
     std::wstring folder_path;
     shell_view::ShellSortField sort_field = shell_view::ShellSortField::Name;
     bool sort_ascending = true;
+    HWND auth_owner_hwnd = nullptr;
     {
         std::shared_lock lock(snapshot_mutex_);
         folder_path = current_folder_path_;
         sort_field = current_sort_field_;
         sort_ascending = current_sort_ascending_;
+        auth_owner_hwnd = incremental_watcher_update ? nullptr : last_auth_owner_hwnd_;
     }
     if (folder_path.empty()) {
         return;
@@ -1109,6 +1339,21 @@ void DirectoryEnumerator::RefreshCurrentDirectoryAsync(bool incremental_watcher_
 
     const uint64_t token =
         lifetime->active_request_token.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    if (shell_view::IsUncHostRootPath(folder_path)) {
+        DispatchUncHostScanAsync(
+            alive,
+            lifetime,
+            token,
+            shell_view::CanonicalizeUncHostRootPath(folder_path),
+            sort_field,
+            sort_ascending,
+            incremental_watcher_update,
+            !incremental_watcher_update,
+            auth_owner_hwnd);
+        return;
+    }
+
     if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
         thread_pool_->SubmitMta([this,
                                  alive,
@@ -1117,7 +1362,8 @@ void DirectoryEnumerator::RefreshCurrentDirectoryAsync(bool incremental_watcher_
                                  path = std::move(folder_path),
                                  sort_field,
                                  sort_ascending,
-                                 incremental_watcher_update]() mutable {
+                                 incremental_watcher_update,
+                                 auth_owner_hwnd]() mutable {
             if (!alive || !alive->load(std::memory_order_acquire)) {
                 return;
             }
@@ -1136,7 +1382,7 @@ void DirectoryEnumerator::RefreshCurrentDirectoryAsync(bool incremental_watcher_
                 sort_field,
                 sort_ascending,
                 incremental_watcher_update,
-                nullptr);
+                auth_owner_hwnd);
         });
     } else {
         ExecuteScanOnMta(
@@ -1146,7 +1392,166 @@ void DirectoryEnumerator::RefreshCurrentDirectoryAsync(bool incremental_watcher_
             sort_field,
             sort_ascending,
             incremental_watcher_update,
-            nullptr);
+            auth_owner_hwnd);
+    }
+}
+
+void DirectoryEnumerator::DispatchUncHostScanAsync(
+    std::shared_ptr<std::atomic<bool>> alive,
+    std::shared_ptr<AsyncLifetimeState> lifetime,
+    uint64_t request_token,
+    std::wstring canonical_host,
+    shell_view::ShellSortField sort_field,
+    bool sort_ascending,
+    bool is_incremental_update,
+    bool allow_interactive_auth,
+    HWND auth_owner_hwnd) {
+    // Stop any existing physical directory watcher asynchronously without stalling the UI thread.
+    if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+        thread_pool_->SubmitMta([this, alive, lifetime, request_token]() {
+            if (!alive || !alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            ScopedMtaTaskGuard task_guard(lifetime);
+            if (!task_guard.entered) {
+                return;
+            }
+            if (!alive->load(std::memory_order_acquire) ||
+                !lifetime->alive.load(std::memory_order_acquire) ||
+                lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
+                return;
+            }
+            StopDirectoryWatcher();
+        });
+    } else {
+        StopDirectoryWatcher();
+    }
+
+    core::EventBus* const ev_bus = event_bus_;
+    auto run_unc_scan = [this,
+                         alive = std::move(alive),
+                         lifetime = std::move(lifetime),
+                         ev_bus,
+                         request_token,
+                         canonical_host = std::move(canonical_host),
+                         sort_field,
+                         sort_ascending,
+                         is_incremental_update,
+                         allow_interactive_auth,
+                         auth_owner_hwnd]() mutable {
+        // NOTE: This runs on a detached worker thread without ScopedMtaTaskGuard so offline
+        // hosts or open CredUI prompts never block DirectoryEnumerator::Shutdown() or exhaust
+        // the fixed MTA pool. Never dereference `this` on this thread; only touch `this` inside
+        // the main-thread callback after verifying `alive` and `lifetime`.
+        auto is_cancelled = [&alive, &lifetime, request_token]() noexcept {
+            return !alive || !alive->load(std::memory_order_acquire) ||
+                   !lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
+                   lifetime->active_request_token.load(std::memory_order_acquire) != request_token;
+        };
+        if (is_cancelled()) {
+            return;
+        }
+
+        auto snapshot = std::make_shared<DirectorySnapshot>();
+        snapshot->generation_id = request_token;
+        snapshot->folder_path = canonical_host;
+        snapshot->sort_field = sort_field;
+        snapshot->sort_ascending = sort_ascending;
+        snapshot->is_incremental_watcher_update = is_incremental_update;
+        snapshot->is_read_only_volume = true;
+
+        std::vector<UncHostShareEntry> shares;
+        const DWORD rc = EnumerateUncHostSharesWithOptionalAuth(
+            canonical_host,
+            allow_interactive_auth,
+            auth_owner_hwnd,
+            is_cancelled,
+            shares);
+
+        if (is_cancelled()) {
+            return;
+        }
+
+        if (rc == NO_ERROR) {
+            snapshot->entries.reserve(shares.size());
+            const std::wstring_view share_type_label = TrZhEn(L"共享文件夹", L"Network share");
+            for (const auto& share : shares) {
+                DirectoryEntry entry{};
+                entry.id_hash = HashNormalizedPathFnv1a64(share.full_path);
+                entry.full_path = snapshot->string_arena.Allocate(share.full_path);
+                entry.raw_name = snapshot->string_arena.Allocate(share.name);
+                entry.display_name = entry.raw_name;
+                entry.type_name = snapshot->string_arena.Allocate(share_type_label);
+                entry.file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+                entry.visual_name_weight = ComputeVisualLengthWeight(entry.display_name);
+                entry.is_directory = true;
+                entry.kind = shell_view::ShellItemKind::Directory;
+                snapshot->entries.push_back(entry);
+            }
+            const bool folders_first = (sort_field != shell_view::ShellSortField::DateAdded);
+            SortEntryIndices(
+                snapshot->entries,
+                snapshot->sorted_indices,
+                sort_field,
+                sort_ascending,
+                folders_first);
+            snapshot->status =
+                snapshot->entries.empty() ? EnumerationStatus::Empty : EnumerationStatus::Ok;
+            snapshot->win32_error_code = 0;
+        } else {
+            snapshot->win32_error_code = static_cast<int32_t>(rc);
+            if (rc == ERROR_CANCELLED || IsUncAuthError(rc)) {
+                snapshot->status = EnumerationStatus::NetworkAuthRequired;
+            } else if (IsUncNotFoundError(rc)) {
+                snapshot->status = EnumerationStatus::PathNotFound;
+            } else {
+                snapshot->status = EnumerationStatus::IoError;
+            }
+        }
+
+        if (is_cancelled()) {
+            return;
+        }
+
+        auto deliver_main = [this, alive, lifetime, request_token, snap = std::move(snapshot)]() {
+            if (!alive || !alive->load(std::memory_order_acquire) ||
+                !lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
+                lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
+                return;
+            }
+            SnapshotReadyCallback cb;
+            {
+                std::unique_lock lock(snapshot_mutex_);
+                current_snapshot_ = snap;
+                cb = snapshot_ready_cb_;
+            }
+            if (cb) {
+                cb(snap);
+            }
+        };
+
+        // Synchronize the O(1) EventBus handoff with Shutdown() via lifetime->task_mutex
+        // so Shutdown() can never return while a detached thread is touching ev_bus.
+        bool posted_async = false;
+        {
+            std::lock_guard<std::mutex> lock(lifetime->task_mutex);
+            if (is_cancelled()) {
+                return;
+            }
+            if (ev_bus != nullptr && !ev_bus->IsMainThread()) {
+                ev_bus->PostCallbackToMainThread(std::move(deliver_main));
+                posted_async = true;
+            }
+        }
+        if (!posted_async) {
+            deliver_main();
+        }
+    };
+
+    if (ev_bus != nullptr) {
+        std::thread(std::move(run_unc_scan)).detach();
+    } else {
+        run_unc_scan();
     }
 }
 
@@ -1211,6 +1616,8 @@ void DirectoryEnumerator::ResortCurrentSnapshotAsync(
         next_snap->win32_error_code = base_snapshot->win32_error_code;
         next_snap->is_search_result = base_snapshot->is_search_result;
         next_snap->is_downloads_root = base_snapshot->is_downloads_root;
+        next_snap->is_zip_archive_view = base_snapshot->is_zip_archive_view;
+        next_snap->is_read_only_volume = base_snapshot->is_read_only_volume;
         next_snap->is_incremental_watcher_update = true;
         next_snap->backing_arena_owner = base_snapshot->backing_arena_owner
             ? base_snapshot->backing_arena_owner
@@ -1284,7 +1691,8 @@ void DirectoryEnumerator::AdoptCachedSnapshotAndWatch(
             : std::wstring{};
     } else if (watch_dir.starts_with(L"shell:") ||
                watch_dir.starts_with(L"::{") ||
-               shell_view::IsLinuxWslRootPath(watch_dir)) {
+               shell_view::IsLinuxWslRootPath(watch_dir) ||
+               shell_view::IsUncHostRootPath(watch_dir)) {
         watch_dir.clear();
     }
 
@@ -1489,7 +1897,8 @@ void DirectoryEnumerator::ExecuteScanOnMta(
     shell_view::ShellSortField sort_field,
     bool sort_ascending,
     bool is_incremental_update,
-    HWND auth_owner_hwnd) {
+    HWND auth_owner_hwnd,
+    bool allow_interactive_auth) {
     const auto alive = alive_token_;
     if (!alive ||
         !alive->load(std::memory_order_acquire) ||
@@ -1716,30 +2125,160 @@ void DirectoryEnumerator::ExecuteScanOnMta(
         DWORD err = ::GetLastError();
 
         // Deep-Water Guard 4: SMB/NAS Interactive Credential Authentication
-        // (Skip for WSL Plan 9 paths, which do not use SMB interactive credentials.)
-        if (shell_view::NativeContextMenuHost::IsNetworkUncPath(folder_path) &&
+        // (Skip for WSL Plan 9 paths, passive watcher refreshes, and post-auth retries.)
+        bool auth_cancelled_or_failed = false;
+        if (allow_interactive_auth &&
+            !is_incremental_update &&
+            shell_view::NativeContextMenuHost::IsNetworkUncPath(folder_path) &&
             !shell_view::IsLinuxWslPath(folder_path) &&
-            (err == ERROR_ACCESS_DENIED ||
-             err == ERROR_LOGON_FAILURE ||
-             err == ERROR_INVALID_PASSWORD ||
-             err == ERROR_BAD_NETPATH ||
-             err == ERROR_SESSION_CREDENTIAL_CONFLICT ||
-             err == ERROR_NO_SUCH_LOGON_SESSION)) {
+            IsUncAuthError(err)) {
             if (!lifetime->alive.load(std::memory_order_acquire) ||
                 lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
                 return;
             }
             std::wstring share_root = ExtractUncShareRoot(folder_path);
+            if (ev_bus != nullptr) {
+                // Offload blocking CredUI onto a detached thread without holding ScopedMtaTaskGuard
+                // so closing the window or shutting down while CredUI is open never deadlocks the UI
+                // thread in DirectoryEnumerator::Shutdown() or starves the fixed MTA pool.
+                StopDirectoryWatcher();
+                std::thread([this,
+                             alive,
+                             lifetime,
+                             ev_bus,
+                             request_token,
+                             folder_path = std::move(folder_path),
+                             share_root = std::move(share_root),
+                             sort_field,
+                             sort_ascending,
+                             auth_owner_hwnd]() mutable {
+                    ScopedComMtaInit com_init{};
+                    os::ScopedThreadErrorMode auth_err_guard{};
+                    NETRESOURCEW nr{};
+                    nr.dwType = RESOURCETYPE_DISK;
+                    nr.lpRemoteName = share_root.data();
+
+                    const HWND valid_owner =
+                        (auth_owner_hwnd != nullptr && ::IsWindow(auth_owner_hwnd) != FALSE)
+                            ? auth_owner_hwnd
+                            : nullptr;
+                    const DWORD net_res = ::WNetAddConnection3W(
+                        valid_owner,
+                        &nr,
+                        nullptr,
+                        nullptr,
+                        CONNECT_INTERACTIVE | CONNECT_PROMPT);
+
+                    auto main_continuation = [this,
+                                              alive,
+                                              lifetime,
+                                              request_token,
+                                              folder_path = std::move(folder_path),
+                                              sort_field,
+                                              sort_ascending,
+                                              auth_owner_hwnd,
+                                              net_res]() mutable {
+                        if (!alive || !alive->load(std::memory_order_acquire) ||
+                            !lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
+                            lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
+                            return;
+                        }
+                        if (net_res == NO_ERROR) {
+                            if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+                                thread_pool_->SubmitMta([this,
+                                                         alive,
+                                                         lifetime,
+                                                         request_token,
+                                                         path = std::move(folder_path),
+                                                         sort_field,
+                                                         sort_ascending,
+                                                         auth_owner_hwnd]() mutable {
+                                    if (!alive || !alive->load(std::memory_order_acquire)) {
+                                        return;
+                                    }
+                                    ScopedMtaTaskGuard task_guard(lifetime);
+                                    if (!task_guard.entered) {
+                                        return;
+                                    }
+                                    if (!alive->load(std::memory_order_acquire) ||
+                                        !lifetime->alive.load(std::memory_order_acquire) ||
+                                        lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
+                                        return;
+                                    }
+                                    ExecuteScanOnMta(
+                                        lifetime,
+                                        request_token,
+                                        std::move(path),
+                                        sort_field,
+                                        sort_ascending,
+                                        false,
+                                        auth_owner_hwnd,
+                                        false);
+                                });
+                            } else {
+                                ExecuteScanOnMta(
+                                    lifetime,
+                                    request_token,
+                                    std::move(folder_path),
+                                    sort_field,
+                                    sort_ascending,
+                                    false,
+                                    auth_owner_hwnd,
+                                    false);
+                            }
+                            return;
+                        }
+
+                        auto err_snap = std::make_shared<DirectorySnapshot>();
+                        err_snap->generation_id = request_token;
+                        err_snap->folder_path = std::move(folder_path);
+                        err_snap->sort_field = sort_field;
+                        err_snap->sort_ascending = sort_ascending;
+                        err_snap->is_read_only_volume = true;
+                        err_snap->win32_error_code = static_cast<int32_t>(net_res);
+                        if (net_res == ERROR_CANCELLED || IsUncAuthError(net_res)) {
+                            err_snap->status = EnumerationStatus::NetworkAuthRequired;
+                        } else if (IsUncNotFoundError(net_res)) {
+                            err_snap->status = EnumerationStatus::PathNotFound;
+                        } else {
+                            err_snap->status = EnumerationStatus::IoError;
+                        }
+                        SnapshotReadyCallback cb;
+                        {
+                            std::unique_lock lock(snapshot_mutex_);
+                            current_snapshot_ = err_snap;
+                            cb = snapshot_ready_cb_;
+                        }
+                        if (cb) {
+                            cb(err_snap);
+                        }
+                    };
+
+                    std::lock_guard<std::mutex> lock(lifetime->task_mutex);
+                    if (!alive || !alive->load(std::memory_order_acquire) ||
+                        !lifetime->alive.load(std::memory_order_acquire) ||
+                        lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
+                        return;
+                    }
+                    ev_bus->PostCallbackToMainThread(std::move(main_continuation));
+                }).detach();
+                return;
+            }
+
             NETRESOURCEW nr{};
             nr.dwType = RESOURCETYPE_DISK;
             nr.lpRemoteName = share_root.data();
 
-            const DWORD net_res = ::WNetAddConnection2W(
+            const HWND valid_owner =
+                (auth_owner_hwnd != nullptr && ::IsWindow(auth_owner_hwnd) != FALSE)
+                    ? auth_owner_hwnd
+                    : nullptr;
+            const DWORD net_res = ::WNetAddConnection3W(
+                valid_owner,
                 &nr,
                 nullptr,
                 nullptr,
                 CONNECT_INTERACTIVE | CONNECT_PROMPT);
-            (void)auth_owner_hwnd;
             if (net_res == NO_ERROR) {
                 hFind = ::FindFirstFileExW(
                     search_pattern.c_str(),
@@ -1751,6 +2290,9 @@ void DirectoryEnumerator::ExecuteScanOnMta(
                 if (hFind == INVALID_HANDLE_VALUE) {
                     err = ::GetLastError();
                 }
+            } else {
+                err = net_res;
+                auth_cancelled_or_failed = (net_res == ERROR_CANCELLED || IsUncAuthError(net_res));
             }
         }
 
@@ -1778,22 +2320,19 @@ void DirectoryEnumerator::ExecuteScanOnMta(
             StopDirectoryWatcher();
             snapshot->win32_error_code = static_cast<int32_t>(err);
             snapshot->is_read_only_volume = true;
-            if (err == ERROR_ACCESS_DENIED ||
-                err == ERROR_PRIVILEGE_NOT_HELD ||
-                err == ERROR_LOGON_FAILURE ||
-                err == ERROR_INVALID_PASSWORD) {
+            const bool is_network_unc =
+                shell_view::NativeContextMenuHost::IsNetworkUncPath(folder_path) &&
+                !shell_view::IsLinuxWslPath(folder_path);
+            if (auth_cancelled_or_failed || (is_network_unc && IsUncAuthError(err))) {
+                snapshot->status = EnumerationStatus::NetworkAuthRequired;
+            } else if (err == ERROR_ACCESS_DENIED ||
+                       err == ERROR_PRIVILEGE_NOT_HELD ||
+                       err == ERROR_LOGON_FAILURE ||
+                       err == ERROR_INVALID_PASSWORD) {
                 snapshot->status = EnumerationStatus::AccessDenied;
             } else if (err == ERROR_DIRECTORY) {
                 snapshot->status = EnumerationStatus::NotADirectory;
-            } else if (err == ERROR_FILE_NOT_FOUND ||
-                       err == ERROR_PATH_NOT_FOUND ||
-                       err == ERROR_INVALID_DRIVE ||
-                       err == ERROR_INVALID_NAME ||
-                       err == ERROR_BAD_PATHNAME ||
-                       err == ERROR_FILENAME_EXCED_RANGE ||
-                       err == ERROR_BAD_NETPATH ||
-                       err == ERROR_BAD_NET_NAME ||
-                       err == ERROR_DEV_NOT_EXIST) {
+            } else if (IsUncNotFoundError(err)) {
                 snapshot->status = EnumerationStatus::PathNotFound;
             } else {
                 snapshot->status = EnumerationStatus::IoError;
@@ -1982,6 +2521,87 @@ void DirectoryEnumerator::EnumerateSubfoldersAsync(
     core::ConfigCenter* const cfg_center = config_center_;
     core::EventBus* const ev_bus = event_bus_;
     shell_view::DesktopNamespaceModel* const desk_model = desktop_model_;
+
+    // UNC host root ("\\host") breadcrumb '>' chevron: run non-interactive MPR share enumeration
+    // on a detached worker so offline hosts never block Shutdown() or starve the MTA pool.
+    if (shell_view::IsUncHostRootPath(parent_folder_path)) {
+        std::wstring canonical_host = shell_view::CanonicalizeUncHostRootPath(parent_folder_path);
+        auto unc_task = [alive,
+                         lifetime,
+                         ev_bus,
+                         parent_path = std::move(parent_folder_path),
+                         canonical_host = std::move(canonical_host),
+                         cb = std::move(on_complete),
+                         timeout_ms,
+                         max_subfolders]() mutable {
+            const uint64_t start_tick = ::GetTickCount64();
+            auto is_cancelled = [&alive, &lifetime, start_tick, timeout_ms]() noexcept {
+                return !alive || !alive->load(std::memory_order_acquire) ||
+                       !lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
+                       (::GetTickCount64() - start_tick) >= timeout_ms;
+            };
+            if (is_cancelled()) {
+                return;
+            }
+            std::vector<UncHostShareEntry> shares;
+            const DWORD rc = EnumerateUncHostSharesWithOptionalAuth(
+                canonical_host,
+                false,
+                nullptr,
+                is_cancelled,
+                shares);
+            if (!alive || !alive->load(std::memory_order_acquire) ||
+                !lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
+                (::GetTickCount64() - start_tick) > (static_cast<uint64_t>(timeout_ms) + 250u)) {
+                return;
+            }
+            std::vector<std::pair<std::wstring, std::wstring>> subfolders;
+            if (rc == NO_ERROR) {
+                subfolders.reserve((std::min)(shares.size(), max_subfolders));
+                for (const auto& s : shares) {
+                    if (subfolders.size() >= max_subfolders) {
+                        break;
+                    }
+                    subfolders.emplace_back(s.name, s.full_path);
+                }
+                std::sort(subfolders.begin(), subfolders.end(), [](const auto& a, const auto& b) {
+                    return ::StrCmpLogicalW(a.first.c_str(), b.first.c_str()) < 0;
+                });
+            }
+            auto deliver = [alive,
+                            lifetime,
+                            parent_path = std::move(parent_path),
+                            subfolders = std::move(subfolders),
+                            cb = std::move(cb)]() mutable {
+                if (!alive || !alive->load(std::memory_order_acquire) ||
+                    !lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                cb(parent_path, std::move(subfolders));
+            };
+            bool posted_async = false;
+            {
+                std::lock_guard<std::mutex> lock(lifetime->task_mutex);
+                if (!alive || !alive->load(std::memory_order_acquire) ||
+                    !lifetime->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (ev_bus != nullptr && !ev_bus->IsMainThread()) {
+                    ev_bus->PostCallbackToMainThread(std::move(deliver));
+                    posted_async = true;
+                }
+            }
+            if (!posted_async) {
+                deliver();
+            }
+        };
+        if (ev_bus != nullptr) {
+            std::thread(std::move(unc_task)).detach();
+        } else {
+            unc_task();
+        }
+        return;
+    }
 
     auto task = [alive,
                  lifetime,

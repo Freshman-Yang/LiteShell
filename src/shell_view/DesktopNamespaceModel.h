@@ -289,6 +289,184 @@ namespace detail {
     return result;
 }
 
+namespace detail {
+
+[[nodiscard]] inline bool IsValidUncComponent(std::wstring_view comp) noexcept {
+    if (comp.empty() || comp == L"." || comp == L"..") {
+        return false;
+    }
+    for (const wchar_t ch : comp) {
+        if (ch < 0x20 || ch == L'<' || ch == L'>' || ch == L':' ||
+            ch == L'"' || ch == L'|' || ch == L'?' || ch == L'*') {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool TryStripUncPrefix(
+    std::wstring_view path,
+    std::wstring_view& out_rest) noexcept {
+    const std::wstring_view trimmed = TrimQuotedPathView(path);
+    if (trimmed.size() < 3) {
+        return false;
+    }
+    const auto is_sep = [](wchar_t ch) noexcept { return ch == L'\\' || ch == L'/'; };
+    if (!is_sep(trimmed[0]) || !is_sep(trimmed[1]) || is_sep(trimmed[2])) {
+        return false;
+    }
+    // Exclude device paths ("\\.\...") and handle extended-length UNC ("\\?\UNC\...").
+    if (trimmed[2] == L'.' && (trimmed.size() == 3 || is_sep(trimmed[3]))) {
+        return false;
+    }
+    if (trimmed[2] == L'?' && (trimmed.size() == 3 || is_sep(trimmed[3]))) {
+        if (trimmed.size() >= 8 &&
+            is_sep(trimmed[3]) &&
+            (trimmed[4] == L'U' || trimmed[4] == L'u') &&
+            (trimmed[5] == L'N' || trimmed[5] == L'n') &&
+            (trimmed[6] == L'C' || trimmed[6] == L'c') &&
+            is_sep(trimmed[7])) {
+            out_rest = trimmed.substr(8);
+            return !out_rest.empty() && !is_sep(out_rest[0]);
+        }
+        return false;
+    }
+    out_rest = trimmed.substr(2);
+    return !out_rest.empty();
+}
+
+} // namespace detail
+
+// Parses a generic UNC host root ("\\server", "\\192.168.1.10\", "//nas/", "\\?\UNC\server").
+// Strictly excludes WSL Plan 9 paths ("\\wsl.localhost", "\\wsl$") and device paths.
+[[nodiscard]] inline bool TryParseUncHostRootPath(
+    std::wstring_view path,
+    std::wstring* out_host = nullptr,
+    std::wstring* out_canonical = nullptr) {
+    if (IsLinuxWslPath(path)) {
+        return false;
+    }
+    std::wstring_view rest;
+    if (!detail::TryStripUncPrefix(path, rest)) {
+        return false;
+    }
+    while (!rest.empty() && (rest.back() == L'\\' || rest.back() == L'/')) {
+        rest.remove_suffix(1);
+    }
+    if (rest.empty() || rest.find_first_of(L"\\/") != std::wstring_view::npos) {
+        return false;
+    }
+    if (!detail::IsValidUncComponent(rest)) {
+        return false;
+    }
+    if (out_host != nullptr) {
+        out_host->assign(rest);
+    }
+    if (out_canonical != nullptr) {
+        out_canonical->assign(L"\\\\");
+        out_canonical->append(rest);
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool IsUncHostRootPath(std::wstring_view path) noexcept {
+    if (IsLinuxWslPath(path)) {
+        return false;
+    }
+    std::wstring_view rest;
+    if (!detail::TryStripUncPrefix(path, rest)) {
+        return false;
+    }
+    while (!rest.empty() && (rest.back() == L'\\' || rest.back() == L'/')) {
+        rest.remove_suffix(1);
+    }
+    if (rest.empty() || rest.find_first_of(L"\\/") != std::wstring_view::npos) {
+        return false;
+    }
+    return detail::IsValidUncComponent(rest);
+}
+
+[[nodiscard]] inline std::wstring CanonicalizeUncHostRootPath(std::wstring_view path) {
+    std::wstring canonical;
+    if (TryParseUncHostRootPath(path, nullptr, &canonical)) {
+        return canonical;
+    }
+    return std::wstring(path);
+}
+
+// Parses a generic UNC share root ("\\server\share", "\\192.168.1.10\Public\", "\\?\UNC\server\share").
+// Strictly excludes WSL Plan 9 paths ("\\wsl.localhost\Ubuntu") and deeper subpaths ("\\server\share\sub").
+[[nodiscard]] inline bool TryParseUncShareRootPath(
+    std::wstring_view path,
+    std::wstring* out_host = nullptr,
+    std::wstring* out_share = nullptr,
+    std::wstring* out_canonical = nullptr) {
+    if (IsLinuxWslPath(path)) {
+        return false;
+    }
+    std::wstring_view rest;
+    if (!detail::TryStripUncPrefix(path, rest)) {
+        return false;
+    }
+    while (!rest.empty() && (rest.back() == L'\\' || rest.back() == L'/')) {
+        rest.remove_suffix(1);
+    }
+    const size_t sep = rest.find_first_of(L"\\/");
+    if (sep == std::wstring_view::npos) {
+        return false;
+    }
+    const std::wstring_view host = rest.substr(0, sep);
+    std::wstring_view tail = rest.substr(sep + 1);
+    while (!tail.empty() && (tail.front() == L'\\' || tail.front() == L'/')) {
+        tail.remove_prefix(1);
+    }
+    if (tail.empty() || tail.find_first_of(L"\\/") != std::wstring_view::npos) {
+        return false;
+    }
+    if (!detail::IsValidUncComponent(host) || !detail::IsValidUncComponent(tail)) {
+        return false;
+    }
+    if (out_host != nullptr) {
+        out_host->assign(host);
+    }
+    if (out_share != nullptr) {
+        out_share->assign(tail);
+    }
+    if (out_canonical != nullptr) {
+        out_canonical->assign(L"\\\\");
+        out_canonical->append(host);
+        out_canonical->push_back(L'\\');
+        out_canonical->append(tail);
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool IsUncShareRootPath(std::wstring_view path) noexcept {
+    if (IsLinuxWslPath(path)) {
+        return false;
+    }
+    std::wstring_view rest;
+    if (!detail::TryStripUncPrefix(path, rest)) {
+        return false;
+    }
+    while (!rest.empty() && (rest.back() == L'\\' || rest.back() == L'/')) {
+        rest.remove_suffix(1);
+    }
+    const size_t sep = rest.find_first_of(L"\\/");
+    if (sep == std::wstring_view::npos) {
+        return false;
+    }
+    const std::wstring_view host = rest.substr(0, sep);
+    std::wstring_view tail = rest.substr(sep + 1);
+    while (!tail.empty() && (tail.front() == L'\\' || tail.front() == L'/')) {
+        tail.remove_prefix(1);
+    }
+    if (tail.empty() || tail.find_first_of(L"\\/") != std::wstring_view::npos) {
+        return false;
+    }
+    return detail::IsValidUncComponent(host) && detail::IsValidUncComponent(tail);
+}
+
 // Case-awareness-preserving path equality across Windows (ordinal case-insensitive) and
 // WSL Plan 9 Linux paths (case-insensitive host/distro, strictly case-sensitive Linux subpath).
 [[nodiscard]] inline bool ArePathsEqualCaseAware(
